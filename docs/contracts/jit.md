@@ -2127,9 +2127,14 @@ capacity exit or malformed index resumes at the writer with the computed value:
 the callback is not repeated.
 
 A `find`, `findIndex`, `findLast`, `findLastIndex`, `some`, `every`, `forEach`,
-`map` or `filter` call with one callback, on an array of at most `WINDOW_MAX` (16)
+`map` or `filter` call with one callback, on an array of at most `WINDOW_MAX` (12)
 items, runs the trusted window body (`findIn` … `filterIn` in `callback-array.ts`)
 inside another recording, so the trace unrolls its loop and inlines the callback.
+The bodies' code has `JitPolicy::BOUNDED_LOOPS`: side, entry and stitch recordings
+unroll its counted loop too, so a call over an array of another length continues in
+a side trace instead of stopping at the loop header. A `map` or `filter` result
+starts with room for the whole traversal (`newResult`). A callback the trace made
+(`NEWFUNC`) and passed in needs no code guard while no Python ran since: it stays sunk.
 The call still guards the resolved native, the actual receiver and the callback's
 code, and calls `js_can_window` at every execution: the length bound, for `map` and
 `filter` the default species, and no observer that would see the body's frames.

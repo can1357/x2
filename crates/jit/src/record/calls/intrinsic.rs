@@ -219,14 +219,15 @@ fn typed_fill(rec: &mut Recorder, _: Intrinsic, first: Input, args: Range<usize>
 /// starting there on a full result takes the real, allocating native.
 fn append_result(rec: &mut Recorder, _: Intrinsic, first: Input, args: Range<usize>) -> RecResult<Option<IrRef>> {
     let Some(list) = Gc::<List>::exact(first.value(rec)) else { return Ok(None); };
-    if args.len() != 1 || (rec.side && rec.count == 1 && list::len(list) == list::capacity(list)) {
+    // A full result grows through the native writer, as the interpreter grows it, so the
+    // capacities the trace meets are the ones it recorded.
+    if args.len() != 1 || list::len(list) == list::capacity(list) {
         return Ok(None);
     }
     let items = first.get(rec)?;
     if rec.ty(items) != IrType::LIST { return Ok(None); }
     let item = access::value_ref(rec, args.start)?;
-    // A kernel's preallocated result has room; a window body's starts empty.
-    access::append(rec, list.value(runtime(rec)), items, item)?;
+    access::append_with_room(rec, items, item)?;
     rec.kval(Value::UNDEFINED).map(Some)
 }
 

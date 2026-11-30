@@ -163,9 +163,9 @@ fn cached_array_species(rt: &Rt, items: Gc<List>) -> bool {
     Gc::<Type>::downcast(ctor).is_some_and(|ty| ty.version.get() == guard.class_version)
 }
 
-/// The longest array a trace runs a window body over: the recorder unrolls its loop, and a
-/// longer traversal takes the native method's own loop kernel.
-pub const WINDOW_MAX: usize = 16;
+/// The longest array a trace runs a window body over: the recorder unrolls its loop (within
+/// its unroll limit), and a longer traversal takes the native method's own loop kernel.
+pub const WINDOW_MAX: usize = 12;
 
 /// Whether a trace may run the window body of a callback method over `array` now, checked
 /// *without* consulting guest properties: an array of at most [`WINDOW_MAX`] items (with the

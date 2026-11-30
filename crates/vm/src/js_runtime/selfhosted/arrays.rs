@@ -79,22 +79,25 @@ pub(in crate::js_runtime) fn warm_windows(rt: &mut Rt) -> PyResult<()> {
         return Ok(());
     }
     let module = super::library::intrinsic(super::vm_of(rt), MODULE)?;
-    abi::rooted(rt, Window::ALL.len() + 3, |rt, roots| {
+    abi::rooted(rt, Window::ALL.len() + 4, |rt, roots| {
         roots.set(0, module);
         for (index, window) in Window::ALL.into_iter().enumerate() {
             let key = super::name(rt, window.export())?;
             let body = objects::attribute::getattr(rt, roots[0], key)?;
-            roots.set(index + 3, body);
+            roots.set(index + 4, body);
             let function = Gc::<crate::function::Function>::exact(body).expect("trusted window body");
             crate::function::prepare(super::vm_of(rt), function)?;
+            // Its short loop is unrolled into the recordings of its callers' traces.
+            function.code().add_jit_policy(crate::code::JitPolicy::BOUNDED_LOOPS);
         }
         let key = super::name(rt, "bindResultWriters")?;
         let bind = objects::attribute::getattr(rt, roots[0], key)?;
         roots.set(0, bind);
         roots.set(1, kernel_native(rt, &DEFINE, &DEFINE_DEF)?);
         roots.set(2, kernel_native(rt, &APPEND, &APPEND_DEF)?);
-        objects::call::call(rt, roots[0], &[roots[1], roots[2]], Value::NONE)?;
-        let bodies = objects::tuple::from_slice(rt, &roots[3..])?;
+        roots.set(3, kernel_native(rt, &NEW_RESULT, &NEW_RESULT_DEF)?);
+        objects::call::call(rt, roots[0], &[roots[1], roots[2], roots[3]], Value::NONE)?;
+        let bodies = objects::tuple::from_slice(rt, &roots[4..])?;
         super::vm_of(rt).set_state(&WINDOWS, bodies);
         Ok(())
     })
@@ -125,6 +128,11 @@ static APPEND_DEF: MethodDef = positional("appendResult", 2, append)
     .with_sig(&APPEND_SIG).as_intrinsic(objects::Intrinsic::JsAppendResult);
 value_entry!(append_entry, append, out, value);
 
+static NEW_RESULT: StateKey = StateKey::new("js.array_kernel_new_result");
+static NEW_RESULT_SIG: NativeSig = value_sig(new_result_entry as *const (), V1);
+static NEW_RESULT_DEF: MethodDef = positional("newResult", 1, new_result).with_sig(&NEW_RESULT_SIG);
+value_entry!(new_result_entry, new_result, length);
+
 static IS_ARRAY: StateKey = StateKey::new("js.array_kernel_is_array");
 static IS_ARRAY_SIG: NativeSig = value_sig(is_array_entry as *const (), V1);
 static IS_ARRAY_DEF: MethodDef = positional("isMappedArray", 1, is_array)
@@ -140,6 +148,13 @@ value_entry!(flatten_entry, flatten, out, value);
 /// Whether this definition is the private writer after a flatMap callback.
 pub fn is_flat_map_writer(def: &MethodDef) -> bool {
     core::ptr::eq(def, &FLATTEN_DEF)
+}
+
+/// A window body's fresh, empty result with room for `length` elements (at most
+/// `WINDOW_MAX`): a `map` or `filter` result then grows no storage.
+fn new_result(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let length = args.first().filter(|n| n.is_int()).map_or(0, |n| n.as_int().clamp(0, crate::js_runtime::protos::WINDOW_MAX as i64) as usize);
+    Ok(list::with_capacity(rt, length)?.value(rt))
 }
 
 fn is_array(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

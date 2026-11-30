@@ -134,6 +134,9 @@ impl JitPolicy {
     /// Trusted self-hosted implementation of a native builtin. Its scaffolding
     /// is not a guest call site and does not count toward Error.stackTraceLimit.
     pub(crate) const NATIVE_BUILTIN: Self = Self(8);
+    /// Every loop of this code runs a few iterations, counted at its header (the array
+    /// window bodies): a recording of any kind unrolls them rather than stopping there.
+    pub const BOUNDED_LOOPS: Self = Self(32);
 
     /// Whether every bit of `other` is set.
     #[must_use]

@@ -3764,9 +3764,11 @@ impl Recorder {
         // short loops (nbody's `advance`) becomes one trace. That holds for the loops of a
         // function the loop calls, too (ADR 0161): every loop of an inlined callee is nested
         // in the trace's own.
+        // Code whose loops are all short (an array window body) unrolls in any recording.
+        let bounded = self.code.jit_policy().contains(vm::code::JitPolicy::BOUNDED_LOOPS);
         let small_trip = backward && !failed_inner
-            && (self.is_loop_root() || (!self.frames.is_empty() && (self.entry || self.stitch)))
-            && if self.frames.is_empty() {
+            && (bounded || self.is_loop_root() || (!self.frames.is_empty() && (self.entry || self.stitch)))
+            && if self.frames.is_empty() && !bounded {
                 // Only a loop nested in the trace's own (an enclosing loop is left, not
                 // unrolled).
                 offset > self.header
@@ -3787,10 +3789,10 @@ impl Recorder {
             && (backward || self.code.loops().contains(&offset))
             && self.unrolled_at(offset) < LOOP_UNROLL
             // SAFETY: the recording's thread has its engine registered for its life.
-            && unsafe { Engine::of(vm) }.is_some_and(|engine| {
+            && (bounded || unsafe { Engine::of(vm) }.is_some_and(|engine| {
                 let at = self.code.at(offset);
                 engine.short_inner_trace(at) || engine.unroll_inner(at)
-            });
+            }));
         let short_inner = short_inner || small_trip || short_loop;
         // A side trace whose exit resumed at a compiled loop's own header records through
         // that anchor (its saved instruction) and links back to it when it comes round.
@@ -3918,6 +3920,7 @@ impl Recorder {
         // A loop around the root's own loop is recorded through, though: one of its
         // iterations leads back to the root's anchor, where the side trace links.
         let outer_header = self.side
+            && !bounded
             && !inlined
             && header
             && !anchor

@@ -1662,7 +1662,15 @@ fn inline_js(
         && (!code.has_flags(CodeFlags::METHOD) || rec.code().has_flags(CodeFlags::JS));
     let shift = usize::from(implicit_this);
     if shift > params { return refused("malformed JS function"); }
-    let typed = if code.has_flags(CodeFlags::NESTED) || function.entry().is_null() {
+    // A closure this trace made of this prepared code, unseen by guest code since: its code
+    // and entry are the construction's, so it needs no guard (and stays sinkable).
+    let fresh = !function.entry().is_null()
+        && super::fresh_function::Recipe::of(rec.ir(), actual)
+            .is_some_and(|recipe| rec.ir().const_bits(recipe.code) == Some(code.value(runtime(rec)).to_bits()))
+        && super::fresh_function::private(rec.ir(), actual);
+    let typed = if fresh {
+        actual
+    } else if code.has_flags(CodeFlags::NESTED) || function.entry().is_null() {
         guard_linked_closure(rec, actual, code)?
     } else {
         // A function defined at the top level is made once per evaluation of its module:

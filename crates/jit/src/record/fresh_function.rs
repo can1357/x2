@@ -7,7 +7,7 @@ use objects::Gc;
 use vm::function::Function;
 
 use super::{Abort, RecResult, Recorder, access};
-use crate::ir::{Field, IrBuf, IrOp, IrRef, IrType};
+use crate::ir::{CallId, Field, IrBuf, IrOp, IrRef, IrType};
 
 /// The code, optional inputs, and cells of a `NEWFUNC` (at most two window words).
 pub(super) struct Recipe {
@@ -41,13 +41,17 @@ impl Recipe {
 }
 
 /// A move or an inlined wrapper passing an argument preserves its SSA ref. Any earlier IR
-/// use of the new function could have exposed it, and an opaque call could have published
-/// the frame. In either case leave identity and version checks to ordinary call recording.
+/// use of the new function could have exposed it, and an opaque call that runs Python could
+/// have handed the published frame's function to guest code. In either case leave identity
+/// and version checks to ordinary call recording. Any other helper (a read, an allocation,
+/// whose collection only queues finalizers, or a raise, which leaves the trace) neither sees
+/// nor exposes it.
 pub(super) fn private(ir: &IrBuf, function: IrRef) -> bool {
     ((function.0 + 1)..ir.nins().0).all(|index| {
         let ins = ir.ins(IrRef(index));
-        ins.op1 != function.0 && ins.op2 != function.0
-            && ins.op() != IrOp::CALLG && !ins.op().is_call()
+        ins.op1 != function.0 && ins.op2 != function.0 && ins.op() != IrOp::CALLG
+            && !(ins.op().is_call()
+                && crate::helpers::info(CallId(ins.op2)).effects.contains(crate::ir::Effects::PYTHON))
     })
 }
 

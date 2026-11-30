@@ -13,11 +13,17 @@ type DefineIndex = (result: ArrayValue[], index: number, value: ArrayValue) => v
 // without replaying a callback.
 let defineResult: DefineIndex;
 let appendResult: (out: ArrayValue[], value: ArrayValue) => void;
+let newResult: (length: number) => ArrayValue[];
 
 /** Hands the window bodies the native result writers; the runtime calls it once, at load. */
-export function bindResultWriters(define: DefineIndex, append: (out: ArrayValue[], value: ArrayValue) => void): void {
+export function bindResultWriters(
+    define: DefineIndex,
+    append: (out: ArrayValue[], value: ArrayValue) => void,
+    create: (length: number) => ArrayValue[],
+): void {
     defineResult = define;
     appendResult = append;
+    newResult = create;
 }
 
 export function findIn(source: ArrayValue[], cb: Visitor): ArrayValue {
@@ -78,7 +84,7 @@ export function forEachIn(source: ArrayValue[], cb: Visitor): undefined {
 
 export function mapIn(source: ArrayValue[], cb: Visitor): ArrayValue[] {
     const length = source.length;
-    const out: ArrayValue[] = [];
+    const out = newResult(length);
     for (let i = 0; i < length; ++i) {
         if (i in source) defineResult(out, i, cb(source[i], i, source));
     }
@@ -89,7 +95,7 @@ export function mapIn(source: ArrayValue[], cb: Visitor): ArrayValue[] {
 
 export function filterIn(source: ArrayValue[], cb: Visitor): ArrayValue[] {
     const length = source.length;
-    const out: ArrayValue[] = [];
+    const out = newResult(length);
     for (let i = 0; i < length; ++i) {
         if (!(i in source)) continue;
         const value = source[i];
