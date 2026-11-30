@@ -1393,8 +1393,9 @@ The reference interpreter does exactly this (`interp` exits, `deferred_store`).
 A side trace entered through its parent exit's head (compile.rs `head_parent`: no generator
 markers, or a seeded step-C start) inherits the exit's sunk objects instead of having the head
 materialise them, when `ir::inherit::plan(exit)` accepts the exit: every sunk object an exact
-tuple, list or list/tuple iterator whose replayed stores are items or `seqit.*` fields, no
-wide int anywhere in the exit, no generator object or image slot entry naming a sunk object,
+tuple, list or list/tuple iterator whose replayed stores are items or `seqit.*` fields, or a
+closure (`NEWFUNC`, replayed with its code and spec constants, which the recording roots, and
+its parent and window values, each a boxed value or an object), no wide int anywhere in the exit, no generator object or image slot entry naming a sunk object,
 every delayed store that names one a generator image store of it (§11.4), no cycle among the
 objects. The recorder (`record::inherit`) sets `IrBuf::inherits`; the head then skips its
 unsink call and writes `ir::inherit::inherit_entries(exit)` as slot entries, after its room
@@ -1404,7 +1405,8 @@ Raw field values are constants of the record and need no slot.
 
 The side trace's IR, before anything that may collect:
 1. Unchecked `SLOAD`s (flag `PARENT`) of the inherit slots: `val` for items and `Value`
-   fields, `tuple`/`list` for an iterator's sequence, `obj` for a generator. A collection or
+   fields, `tuple`/`list` for an iterator's sequence, `obj` for a generator, the exit's object
+   type (else `val`) for a closure's parent and window values. A collection or
    call refills the stack above the loop frame's top (§6.2), so these loads come first. The
    head writes the inherit slots without raising `th.high_water`; each collection clears
    the margin above the mark that covers them (`ExitSnapshot::head_extent`,
@@ -1412,6 +1414,8 @@ The side trace's IR, before anything that may collect:
    loads' order (`ir::verify::verify_inherit_loads`).
 2. The **first copy**: each object allocated after the objects it stores or iterates, its
    stores right after it. The slot map names it in the slots whose exit entry was the object.
+   These instructions publish snapshot 0's root pc (`ir::snap::published_pc`): the side trace
+   may start inside inlined frames, whose own pc is not the loop frame's.
 3. **Snapshot 0** at the exit pc, its map led by `S g@k=v~` entries for the exit's delayed image
    stores of the first copy.
 4. The **second copy** (same instructions; its allocations' snapshot is snapshot 0), then the

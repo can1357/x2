@@ -11,7 +11,7 @@
 //! image stores the parent delayed are made for real. The sink pass removes it too when it
 //! does not escape.
 
-use abi::Kind;
+use abi::{Kind, Value};
 
 use crate::ir::ops::SLOAD_PARENT;
 use crate::ir::sunk::SunkTarget;
@@ -47,6 +47,15 @@ enum Shape {
         tuple: bool,
         /// The iterated sequence.
         sequence: Source,
+    },
+    /// `NEWFUNC`: a closure of the code constant `code` ([`SunkKind::Function`]).
+    Function {
+        /// The code constant, rooted by the recording ([`Plan::codes`]).
+        code: Value,
+        /// The spec constant's int payload.
+        spec: i64,
+        /// The parent function and the two window values.
+        args: [Source; 3],
     },
 }
 
@@ -204,12 +213,13 @@ fn visit(objects: &[Object], k: usize, state: &mut [u8], order: &mut Vec<u16>) -
     }
     state[k] = 1;
     let object = &objects[k];
-    let sequence = match object.shape {
-        Shape::Iter { sequence, .. } => Some(sequence),
-        Shape::Tuple(_) | Shape::List(_) => None,
+    let made_of = match object.shape {
+        Shape::Iter { sequence, .. } => vec![sequence],
+        Shape::Function { args, .. } => args.to_vec(),
+        Shape::Tuple(_) | Shape::List(_) => Vec::new(),
     };
     let stored = object.writes.iter().map(|write| write.source());
-    for source in sequence.into_iter().chain(stored) {
+    for source in made_of.into_iter().chain(stored) {
         if let Source::Sunk(j) = source {
             visit(objects, usize::from(j), state, order)?;
         }
@@ -221,8 +231,8 @@ fn visit(objects: &[Object], k: usize, state: &mut [u8], order: &mut Vec<u16>) -
 
 /// How a side trace headed by `snapshot`'s exit replays its sunk objects, when it can.
 ///
-/// Every object is an exact tuple, list or list/tuple iterator whose stores are items or
-/// iterator fields, no value is a wide int, no generator object or image slot entry names an
+/// Every object is an exact tuple, list, list/tuple iterator or closure (its arguments
+/// boxed values or objects) whose stores are items or iterator fields, no value is a wide int, no generator object or image slot entry names an
 /// object, and every delayed store that names one is a generator image store of it. `None`
 /// also when the exit sinks nothing.
 pub fn plan(snapshot: &ExitSnapshot) -> Option<Plan> {
@@ -247,6 +257,18 @@ pub fn plan(snapshot: &ExitSnapshot) -> Option<Plan> {
                 tuple,
                 sequence: sequence(snapshot, &mut loads, tuple, value)?,
             },
+            SunkKind::Function { code, spec, args } => {
+                let mut sources = [Source::Raw(0); 3];
+                for (source, arg) in sources.iter_mut().zip(args) {
+                    let ty = match arg.ty {
+                        BoxType::Value => IrType::VAL,
+                        BoxType::Ptr(kind) => IrType::of_heap_kind(kind)?,
+                        _ => return None,
+                    };
+                    *source = loads.value(arg.ty, arg.loc, ty)?;
+                }
+                Shape::Function { code, spec, args: sources }
+            }
             _ => return None,
         };
         let mut writes = Vec::with_capacity(record.stores.len());
@@ -401,6 +423,15 @@ impl Plan {
         &self.slots
     }
 
+    /// The code constants of the replayed closures, which the recording roots before
+    /// [`Self::build`] names them.
+    pub fn codes(&self) -> impl Iterator<Item = Value> + '_ {
+        self.objects.iter().filter_map(|object| match object.shape {
+            Shape::Function { code, .. } => Some(code),
+            _ => None,
+        })
+    }
+
     /// The inherit slots' loads: unchecked `SLOAD`s flagged parent, emitted before anything
     /// that may collect (a collection refills the stack above the loop frame's top).
     ///
@@ -431,18 +462,31 @@ impl Plan {
         for &k in &self.order {
             let k = usize::from(k);
             let object = &self.objects[k];
+            let source = |source: Source, refs: &[IrRef]| match source {
+                Source::Load(i) => loaded[i],
+                Source::Sunk(j) => refs[usize::from(j)],
+                Source::Raw(_) => IrRef::NONE_OPERAND,
+            };
             let alloc = match object.shape {
                 Shape::Tuple(n) => emit(opt, buf, IrOp::NEWTUPLE, IrType::TUPLE.guarded(), n, 0)?,
                 Shape::List(n) => emit(opt, buf, IrOp::NEWLIST, IrType::LIST.guarded(), n, 0)?,
                 Shape::Iter { tuple, sequence } => {
-                    let sequence = match sequence {
-                        Source::Load(i) => loaded[i],
-                        Source::Sunk(j) => refs[usize::from(j)],
-                        Source::Raw(_) => IrRef::NONE_OPERAND,
-                    };
+                    let sequence = source(sequence, &refs);
                     let t = IrType::OBJ.guarded();
                     let kind = u16::from(tuple);
                     emit(opt, buf, IrOp::NEWITER, t, sequence.0, kind)?
+                }
+                // The recorder's chain (`record::access::make_function`).
+                Shape::Function { code, spec, args } => {
+                    let mut chain = match IrType::of_heap_kind(code.kind()) {
+                        Some(t) => buf.kobj(t, code.to_bits() & Value::PAYLOAD_MASK)?,
+                        None => buf.kval(code.to_bits())?,
+                    };
+                    let spec = buf.ki64(spec)?;
+                    for arg in [spec, source(args[0], &refs), source(args[1], &refs), source(args[2], &refs)] {
+                        chain = emit(opt, buf, IrOp::CARG, IrType::NIL, chain.0, arg.0)?;
+                    }
+                    emit(opt, buf, IrOp::NEWFUNC, IrType::FUNC.guarded(), chain.0, 0)?
                 }
             };
             refs[k] = alloc;

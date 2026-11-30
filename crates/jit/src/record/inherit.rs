@@ -104,6 +104,9 @@ impl Recorder {
             let class = rt.ty(made).header_ptr().as_ptr() as u64;
             self.ir.note_iter_class(kind, class);
         }
+        for code in plan.codes() {
+            self.kobj(code)?;
+        }
         let loaded = full(plan.load(&mut self.opt, &mut self.ir))?;
         let first = full(plan.build(&mut self.opt, &mut self.ir, &loaded))?;
         for &(slot, object) in plan.slots() {

@@ -281,8 +281,9 @@ impl FrameData {
 ///
 /// See jit-ir.md §6, §5.7, §5.8: the pc of its snapshot; inside inlined function frames
 /// the loop frame's call instruction (the outermost marker's `resume - 1`); inside an inlined
-/// generator body the consumer's `ITER_NEXT` (the marker's `resume`); the trace's start pc
-/// before the first snapshot.
+/// generator body the consumer's `ITER_NEXT` (the marker's `resume`). Before the first
+/// snapshot (a side trace's head replaying its parent's sunk objects) the trace is at its
+/// start, inlined frames included, which snapshot 0 records; the start pc without one.
 pub fn published_pc(buf: &IrBuf, r: IrRef) -> u32 {
     let n = buf.snapshot_at(r).unwrap_or(0);
     if buf.snaps().is_empty() {
