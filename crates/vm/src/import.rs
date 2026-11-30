@@ -8,6 +8,8 @@
 //! `FileFinder` keeps CPython's listing of its directory (`_path_cache`, refreshed when the
 //! directory's mtime changes or after `invalidate_caches()`) and stats only listed names;
 //! `PathFinder` invalidation visits custom entry finders and refreshes namespace paths.
+//! The source loader's `exec_module` runs a registered native library module in place of a
+//! pinned standard-library file (`port`, ADR 0217).
 use core::hint::cold_path;
 
 use crate::gil::Wait;
@@ -30,6 +32,7 @@ use std::sync::LazyLock;
 mod lazy;
 mod locks;
 mod owned;
+mod port;
 
 pub use lazy::{
     LAZY_IMPORT_TYPE, init_lazy_imports, is_lazy, lazy_import_builtin, lazy_imports_all,
@@ -37,6 +40,10 @@ pub use lazy::{
 };
 pub(crate) use lazy::{import_eager, is_resolving, load_lazy_submodule};
 pub use locks::ModuleLocks;
+pub use port::{
+    LibraryPort, NativeStdlib, PortModule, exec_members, load_members, register_port,
+    set_native_stdlib,
+};
 
 /// `IMPORT_NAME` with its C operand: `level << 2 | mode` (PEP 810 mode: 0 plain, 1 `lazy`,
 /// 2 never lazy).
@@ -5219,6 +5226,10 @@ fn loader_exec_module(rt: &mut Rt, this: Value, module: Value) -> PyResult<Value
     let path = text(path).unwrap_or_default();
     // SAFETY: native methods receive the current interpreter's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
+    if let Some(port) = port::port_for(vm, module, name, Path::new(&path)) {
+        port::exec(vm, port, module, Path::new(&path))?;
+        return Ok(Value::NONE);
+    }
     execute_source(vm, module, Path::new(&path))?;
     install_stdlib_listing(vm, module, Path::new(&path))?;
     point_sysconfig_at_x2_headers(vm, module, Path::new(&path))?;

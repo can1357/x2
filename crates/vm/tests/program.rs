@@ -1003,6 +1003,47 @@ fn x2_leaves_turns_the_leaf_accelerators_off() {
     rejected(&["-c", "pass"], &variable("no"), "X2_LEAVES");
 }
 
+/// `-X native_stdlib` and `X2_NATIVE_STDLIB` take `on`, `off` or module names; the option wins
+/// over the variable, `-E` ignores the variable, and anything else is a fatal start-up error.
+#[test]
+fn native_stdlib_chooses_the_ports_that_run() {
+    use vm::import::NativeStdlib;
+    let variable = |value: &'static str| {
+        move |name: &str| (name == "X2_NATIVE_STDLIB").then(|| value.to_owned())
+    };
+    let setting = |items: &[&str], env: &dyn Fn(&str) -> Option<String>| {
+        invocation(items, env).native_stdlib
+    };
+    let except = |names: &[&str]| NativeStdlib::Except(names.iter().map(|&name| name.to_owned()).collect());
+    assert_eq!(setting(&["-c", "pass"], &no_environment), NativeStdlib::On);
+    assert_eq!(setting(&["-X", "native_stdlib=off", "-c", "pass"], &no_environment), NativeStdlib::Off);
+    assert_eq!(
+        setting(&["-X", "native_stdlib=json,http.client", "-c", "pass"], &no_environment),
+        except(&["json", "http.client"])
+    );
+    assert_eq!(setting(&["-c", "pass"], &variable("enum")), except(&["enum"]));
+    assert_eq!(setting(&["-X", "native_stdlib=on", "-c", "pass"], &variable("off")), NativeStdlib::On);
+    assert_eq!(setting(&["-E", "-c", "pass"], &variable("off")), NativeStdlib::On);
+    let rejected = |items: &[&str], env: &dyn Fn(&str) -> Option<String>, origin: &str| {
+        match parse_command_line(&args(items), env) {
+            Err(CliError::Fatal(message)) => assert_eq!(
+                message,
+                format!(
+                    "Fatal Python error: config_init_native_stdlib: {origin}: invalid value; \
+                     expected 'on', 'off' or a comma-separated list of module names\n\
+                     Python runtime state: preinitialized\n\n"
+                ),
+                "{items:?}"
+            ),
+            other => panic!("expected a fatal error for {items:?}, got {other:?}"),
+        }
+    };
+    rejected(&["-X", "native_stdlib", "-c", "pass"], &no_environment, "-X native_stdlib");
+    rejected(&["-X", "native_stdlib=json,", "-c", "pass"], &no_environment, "-X native_stdlib");
+    rejected(&["-X", "native_stdlib=1json", "-c", "pass"], &no_environment, "-X native_stdlib");
+    rejected(&["-c", "pass"], &variable("http..client"), "X2_NATIVE_STDLIB");
+}
+
 /// `-X lazy_imports`/`PYTHON_LAZY_IMPORTS` take `all` or `normal`; `-X pathconfig_warnings`
 /// takes 0, 1 or an empty value.
 /// One rejected lazy-imports setting: arguments, environment lookup and the fatal error.

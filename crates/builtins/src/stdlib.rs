@@ -3,7 +3,9 @@
 //! Each submodule reimplements one of CPython's native (C) modules and exposes
 //! `init(vm) -> PyResult<Value>`, which builds the module object. [`register`] enters every
 //! initialiser in the interpreter's native-module table; a module is created the first time
-//! Python code imports it, so none of them costs anything at start-up.
+//! Python code imports it, so none of them costs anything at start-up. Native library modules
+//! (ports of the pinned library's Python modules, [`port`]) are entered here too, with
+//! [`vm::import::register_port`].
 //! Emscripten omits modules requiring host processes, native extensions, or host libraries.
 
 use vm::VmThread;
@@ -73,6 +75,7 @@ pub mod multiprocessing;
 pub mod opcode;
 pub mod operator;
 pub mod pickle;
+pub mod port;
 pub mod posix;
 #[cfg(not(target_os = "emscripten"))]
 pub mod posixshmem;

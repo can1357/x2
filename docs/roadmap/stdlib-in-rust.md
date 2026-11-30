@@ -396,6 +396,15 @@ Prerequisite of every port. None of it touches `crates/jit`.
    - Tests: a test port of a small module in `crates/builtins/tests/`: metadata equal to the
      source module's, `reload`, `runpy`, the switch, `X2_STDLIB`.
    - Accept: an empty port imports in ≤ 10 µs.
+   - Status (awaiting build; ADR 0217): `vm::import::{LibraryPort, register_port,
+     PortModule, NativeStdlib, set_native_stdlib}` in `crates/vm/src/import/port.rs` (the
+     loader hook, the once-per-process pin decision, the switch, the implementation-import
+     `__getattr__`/`__dir__`), `-X native_stdlib`/`X2_NATIVE_STDLIB` in `program.rs`,
+     `crates/builtins/src/stdlib/port.rs`; tests `crates/builtins/tests/port_kit.rs` (a
+     `colorsys` port against its source) and `native_stdlib_chooses_the_ports_that_run`. An
+     empty port costs the import's find and module creation: 8–9 µs warm on HEAD for a
+     library module (`colorsys` import 25.4 µs less its `exec_module` 16.5 µs), plus one
+     dict store.
 2. **Rust classes for Python, protocol calls, module cells.**
    - Files: `crates/pybi` (the `open` form for `py`), `crates/vm/src/binding.rs`,
      `crates/vm/src/binding/open.rs`, `class.rs`, a Python property cache next to
@@ -422,6 +431,13 @@ Prerequisite of every port. None of it touches `crates/jit`.
      named like the upstream file, so tracebacks and `inspect.getsource` show its lines
      where the text is unchanged.
    - Accept: 50 functions are instantiated in ≤ 20 µs.
+   - Status (awaiting build; ADR 0217): `build_port_members` in `build.rs` and
+     `src/stdlib/port/prepare.rs` (shared with the build; `build_interp_glue` compiles through
+     its `embed`), `port::members::{Members, instantiate, compile}` with one generated static
+     per `members.py`; `# port:` header and forward `# line N` directives keep upstream line
+     numbers. Estimate for 50 functions: 11–13 µs on HEAD for loading a 50-function blob and
+     creating the functions (`exec_module` of a cached 50-`def` module less an empty one; the
+     embedded image skips the file read and checksum included there).
 4. **Class factories in Rust: `enum`.** The first port, because other ports build enums.
    - Today: 974 µs to import; class creation 59–1,034 µs (above).
    - Files: new `crates/builtins/src/stdlib/enum_.rs` (+ `enum_/`).

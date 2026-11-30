@@ -265,6 +265,9 @@ pub struct Invocation {
     /// library modules refuse to import, so those modules run their Python reference code
     /// (`docs/contracts/builtins.md`, "Leaf accelerators").
     pub leaves_off: bool,
+    /// `-X native_stdlib` or `X2_NATIVE_STDLIB`: which native library modules run in place of
+    /// their upstream source (ADR 0217, [`import::set_native_stdlib`]).
+    pub native_stdlib: import::NativeStdlib,
 }
 
 /// The outcome of [`parse_command_line`].
@@ -405,6 +408,9 @@ pub const HELP_XOPTIONS: &str = "The following implementation-specific options a
 -X x2_leaves=[on|off]: off makes the _x2_* accelerators of library modules
          refuse to import, so the modules run their Python code (x2 only);
          also X2_LEAVES
+-X native_stdlib=[on|off|NAME,...]: off makes every standard-library module x2
+         builds in Rust run its Python source instead; a list of module names does
+         that for those modules (x2 only); also X2_NATIVE_STDLIB
 ";
 
 /// `--help-env`: CPython 3.15's text for the environment variables x2 honours.
@@ -440,6 +446,8 @@ X2_MP_START_METHOD: the start method multiprocessing uses by default
                   (-X mp_start_method)
 X2_LEAVES       : off makes library accelerators refuse to import
                   (-X x2_leaves)
+X2_NATIVE_STDLIB: off, or module names, runs those library modules from their
+                  Python source (-X native_stdlib)
 PYTHONNOUSERSITE: disable user site directory (-s)
 PYTHONOPTIMIZE  : enable level 1 optimizations (-O)
 PYTHONPROFILEIMPORTTIME: show how long each import takes (-X importtime)
@@ -1026,6 +1034,13 @@ fn parse_python_command_line(
             }
         }
     }
+    let native_stdlib = match xoption(&xoptions, NATIVE_STDLIB_OPTION) {
+        Some(value) => native_stdlib_setting(value.text(), "-X native_stdlib")?,
+        None => match environment(NATIVE_STDLIB_VARIABLE) {
+            Some(value) => native_stdlib_setting(Some(&value), NATIVE_STDLIB_VARIABLE)?,
+            None => import::NativeStdlib::On,
+        },
+    };
     let leaves_off = match xoption(&xoptions, LEAVES_OPTION) {
         Some(value) => leaves_setting(value.text(), "-X x2_leaves")?,
         None => match environment(LEAVES_VARIABLE) {
@@ -1133,6 +1148,7 @@ fn parse_python_command_line(
         no_addons: false,
         experimental_stream_iter: false,
         leaves_off,
+        native_stdlib,
     })))
 }
 
@@ -1428,6 +1444,40 @@ const LEAVES_OPTION: &str = "x2_leaves";
 
 /// The environment variable of [`LEAVES_OPTION`]; the option wins over it.
 const LEAVES_VARIABLE: &str = "X2_LEAVES";
+
+/// The `-X` option that chooses which native library modules run (ADR 0217).
+const NATIVE_STDLIB_OPTION: &str = "native_stdlib";
+
+/// The environment variable of [`NATIVE_STDLIB_OPTION`]; the option wins over it.
+const NATIVE_STDLIB_VARIABLE: &str = "X2_NATIVE_STDLIB";
+
+/// A `native_stdlib` setting: `on`, `off`, or a comma-separated list of the module names whose
+/// ports stay off; anything else, a bare `-X native_stdlib` included, is refused before the
+/// program starts.
+fn native_stdlib_setting(value: Option<&str>, origin: &str) -> Result<import::NativeStdlib, CliError> {
+    match value {
+        Some("on") => Ok(import::NativeStdlib::On),
+        Some("off") => Ok(import::NativeStdlib::Off),
+        Some(names) if names.split(',').all(is_module_name) => Ok(import::NativeStdlib::Except(
+            names.split(',').map(str::to_owned).collect(),
+        )),
+        _ => Err(fatal(
+            "config_init_native_stdlib",
+            &format!(
+                "{origin}: invalid value; expected 'on', 'off' or a comma-separated list of module names"
+            ),
+            "preinitialized",
+        )),
+    }
+}
+
+/// Whether `name` is a dotted module name: identifiers joined by dots.
+fn is_module_name(name: &str) -> bool {
+    name.split('.').all(|part| {
+        part.chars().next().is_some_and(|first| first == '_' || first.is_alphabetic())
+            && part.chars().all(|c| c == '_' || c.is_alphanumeric())
+    })
+}
 
 /// Whether an `x2_leaves` setting turns the leaf accelerators off: `off` does, `on` does not;
 /// any other value, a bare `-X x2_leaves` included, is refused before the program starts.
@@ -1781,6 +1831,7 @@ fn decode_flags(encoded: i64) -> Flags {
 /// be created; `RuntimeError` when a default `multiprocessing` start method is asked for
 /// (ADR 0169) and x2's own modules, which honour it, cannot be imported.
 pub fn configure(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
+    import::set_native_stdlib(vm, &invocation.native_stdlib)?;
     if let Some(path) = &invocation.record_file {
         vm.set_record_file(path)?;
     }

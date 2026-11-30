@@ -215,6 +215,48 @@ Natives that other code needs unconditionally (`_x2` introspection, `_x2_sqlite3
 (`cargo x corpus`, a second pass over the cases of owned modules) and
 `cargo x cpython-suite --modes=default,interp,noleaves` check both ways.
 
+## Native library modules and `-X native_stdlib` (ADR 0217)
+
+A *port* builds a Python module of the pinned standard library in Rust
+(docs/roadmap/stdlib-in-rust.md, "What a port is"). It is a `vm::import::LibraryPort` next to
+its Rust under `crates/builtins/src/stdlib/`, entered by `stdlib::register` with
+`vm::import::register_port`:
+
+- `name`: the dotted module name; `doc`: the upstream docstring (`__doc__`, left `None` under
+  `-OO`); `imports`: `(attribute, module)` for each module the upstream source binds only for
+  its implementation; `exec(vm, &PortModule)`: fills the module in upstream order.
+- The import system finds and creates the module exactly as for the source file (spec with
+  `origin`, `cached` and the source loader, `__file__`, `__path__` of a package, the module in
+  `sys.modules` while `exec` runs). The source loader's `exec_module` runs the port when the
+  file is the pinned library's (or x2's own one, ADR 0165) and the switch allows it. The module
+  is not in `sys.builtin_module_names`.
+- `importlib.reload` and `exec_module` on a fresh module of the same spec run the port again on
+  that module object; names it does not set survive a reload. `get_code` compiles the file, so
+  `runpy`, `python -m`, `inspect.getsource(module)` and a spec for the file under another
+  name see the upstream source.
+- With `imports`, the module's dict holds a native `__getattr__` (imports and binds an
+  implementation import on its first read; other names raise the module's ordinary
+  `AttributeError`) and `__dir__` (the namespace without the two hooks, plus the unread
+  imports). Names upstream re-exports from another module are real attributes, set by `exec`.
+- Precompiled members: `crates/builtins/src/stdlib/<dir>/members.py` begins with
+  `# port: <module>` and holds only `def`, `async def` and `class` statements; `# line N` places
+  what follows at line `N` (forward only) so code carries the upstream line numbers. The build
+  script prepares, compiles and verifies each file and embeds it as the `Members` static
+  `port::members::<DIR>` (directory name in capitals). `port::members::instantiate(vm, module,
+  &STATIC)` runs the unit with the module's dict as globals and locals, every code object named
+  like the module's file (`PortModule::filename`), so functions have `__globals__` of the
+  module, their upstream `co_firstlineno`, and their lines in tracebacks and
+  `inspect.getsource`. Under `-O`/`-OO` the text is compiled at that level instead.
+
+`-X native_stdlib=off` (or `X2_NATIVE_STDLIB=off`) runs every module from its source; a
+comma-separated list of module names (`-X native_stdlib=json,http.client`) runs those from
+source; `on` is the default. The option wins over the variable, `-E`/`-I` ignore the variable,
+and any other value is a fatal start-up error. It is applied per interpreter by
+`program::configure` (subinterpreters inherit it). A process started with `X2_STDLIB` set, or
+whose library directory is not the pin or a copy carrying the build's bootstrap digest
+(ADR 0176), runs no port at all; this is decided once per process. A program prints the same
+with ports on and off.
+
 ## `_socket` and `select` (ADR 0032)
 
 `crates/builtins/src/stdlib/socket.rs` (+ `socket/{address,constants,message,object,resolver}.rs`),

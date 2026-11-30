@@ -1332,7 +1332,11 @@ validated first, then the first `-X cpu_count` overrides it),
 from `sys._xoptions` and the environment; `configure` raises `RuntimeError` when it is given and
 x2's own modules cannot be imported), `-X x2_leaves`/`X2_LEAVES` (`on` or `off`; x2's own
 setting, ADR 0214: `off` sets `Invocation::leaves_off`, which keeps the `_x2_*` leaf
-accelerators out of the native-module table, docs/contracts/builtins.md)). UTF-8 mode
+accelerators out of the native-module table, docs/contracts/builtins.md),
+`-X native_stdlib`/`X2_NATIVE_STDLIB` (`on`, `off` or comma-separated module names; x2's own
+setting, ADR 0217: `Invocation::native_stdlib`, which `configure` applies with
+`import::set_native_stdlib`, keeps the named native library modules, or all, from running in
+place of their source, docs/contracts/builtins.md)). UTF-8 mode
 is on by default (PEP 686): `Flags::utf8_mode` is false only for `-X utf8=0`/`PYTHONUTF8=0`, and
 `Flags::default()` has it on. `Flags::lazy_imports` is `-X lazy_imports=all`/`PYTHON_LAZY_IMPORTS=all`
 (`sys.flags.lazy_imports` 1, else -1; the importer's initial `sys.get_lazy_imports()` mode).

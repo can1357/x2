@@ -4,7 +4,7 @@ use abi::Value;
 use objects::dict;
 use objects::string::Str;
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Type, attribute, attrs, call,
+    BuiltinType, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Raised, Rt, Type, attribute, attrs, call,
     intern, list, number, repr, string,
 };
 
@@ -297,6 +297,16 @@ fn getattribute(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
     if let Some(fallback) = fallback {
         return call::call(rt, fallback, &[name], Value::NONE);
     }
+    Err(missing_attribute(rt, this, name)?)
+}
+
+/// The `AttributeError` for `name` missing from the module `this` (its `name` and `obj` set),
+/// worded as CPython's `module_getattro`: a partially initialized module and a submodule still
+/// being imported get the circular-import hints. Also raised by the `__getattr__` of a native
+/// library module ([`crate::import::LibraryPort`]) for names that are not its imports.
+pub(crate) fn missing_attribute(rt: &mut Rt, this: Value, name: Value) -> PyResult<Raised> {
+    let module = Gc::<module::Module>::downcast(this).expect("module receiver");
+    let ns = module::namespace(module);
     let module_name = dict::get_str(
         ns,
         Gc::<Str>::downcast(rt.name(Name::DunderName)).expect("name"),
@@ -321,7 +331,7 @@ fn getattribute(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
     } else {
         format!("module has no attribute '{attr}'")
     };
-    Err(attrs::attribute_error(rt, this, name, message))
+    Ok(attrs::attribute_error(rt, this, name, message))
 }
 
 /// `module.name` or `None` on an `AttributeError` (`PyObject_GetOptionalAttr`): CPython's

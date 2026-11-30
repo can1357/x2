@@ -507,6 +507,8 @@ pub struct Interpreter {
     native_modules: BTreeMap<&'static str, NativeModule>,
     /// Native `internal:` JavaScript namespace initializers (Rust only).
     pub(crate) js_internal_modules: BTreeMap<&'static str, crate::native::NativeInit>,
+    /// Native library modules by module name ([`crate::import::register_port`]; Rust only).
+    pub(crate) library_ports: BTreeMap<&'static str, &'static crate::import::LibraryPort>,
     /// The native modules whose initializer has run in this interpreter
     /// ([`Self::init_native`]).
     natives_initialized: BTreeSet<&'static str>,
@@ -741,6 +743,7 @@ impl Interpreter {
             finalizing: false,
             native_modules: BTreeMap::new(),
             js_internal_modules: BTreeMap::new(),
+            library_ports: BTreeMap::new(),
             natives_initialized: BTreeSet::new(),
             native_reinit: 0,
             superseded_types: Vec::new(),
