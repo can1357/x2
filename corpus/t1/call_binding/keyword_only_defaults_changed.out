@@ -1,0 +1,17 @@
+x2-expect 1
+source 84d606125d9c6a6cf2702fb43ee62f85bfc4309919caa0abf116c711e852a3bd
+exit 0
+exception -
+stdout 654
+(0, 1, 2, 3, 4, [])
+loads() missing 3 required keyword-only arguments: 'hook', 'parse_float', and 'parse_int'
+loads() missing 4 required keyword-only arguments: 'cls', 'hook', 'parse_float', and 'parse_int'
+mixed() missing 1 required keyword-only argument: 'd'
+required() missing 1 required keyword-only argument: 'key'
+required() got an unexpected keyword argument 'key2'. Did you mean 'key'?
+mixed() got multiple values for argument 'c'
+mixed() missing 1 required positional argument: 'a'
+required() takes 1 positional argument but 2 were given
+(1, 20, 30, (), 0, 5, [])
+mixed() missing 1 required keyword-only argument: 'd'
+(1, 20, 30, (), 4, 50, [])

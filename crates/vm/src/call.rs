@@ -1621,6 +1621,16 @@ unsafe fn bind(
             }
             return Ok(());
         }
+        // SAFETY: the target window fits (above); caller contract for `args`.
+        if !code.has_flags(CodeFlags::JS)
+            && unsafe { bind_defaults(&mut vm.rt, function, &code, receiver, args, nargs, kwnames, frame.add(base))? }
+        {
+            if let Some(slot) = code.locals_slot() {
+                // SAFETY: room checked above; stack slots never need a barrier.
+                unsafe { frame.add(slot).write(function.globals()) };
+            }
+            return Ok(());
+        }
     }
     rooted(&mut vm.rt, given + count, |rt: &mut Rt, slots| {
         let (mut inputs, mut params) = slots.split_at_mut(given);
@@ -1649,6 +1659,165 @@ unsafe fn bind(
         Ok(())
     })
 }
+
+/// [`bind`] of a Python call straight into the frame's parameter slots `params`, without
+/// temporary roots, when every parameter takes a positional argument, a keyword argument
+/// whose (interned) name is the parameter's own name object, a positional default, a
+/// keyword-only default found by identity as the next entry of `__kwdefaults__` (as
+/// `MAKE_FUNCTION` builds it, in parameter order under the interned names), an empty `*args`
+/// or a new `**kwargs` dict holding the keywords no parameter is named by. `false`
+/// otherwise, with the arguments untouched: the general binder then decides (a keyword equal
+/// to a parameter's name but another string object, more than [`FAST_KEYWORDS`] keywords, a
+/// renamed or reordered `__kwdefaults__`, extra positional arguments, missing or duplicate
+/// ones and their errors).
+///
+/// The only allocations are the `**kwargs` dict and its entries, after every check and before
+/// any argument moves; they run no Python (`str` keys) and the heap does not move objects, so
+/// the defaults read before them stay valid.
+///
+/// # Safety
+/// `params` has room for the code's parameters; `args` holds `nargs` readable values (the
+/// last `len(kwnames)` named by `kwnames`), the caller's rooted call window or rooted scratch,
+/// which may overlap `params`.
+#[inline(never)]
+unsafe fn bind_defaults(
+    rt: &mut Rt,
+    function: Gc<Function>,
+    code: &Code,
+    receiver: Option<Value>,
+    args: *const Value,
+    nargs: usize,
+    kwnames: Value,
+    params: *mut Value,
+) -> PyResult<bool> {
+    let argcount = code.argcount();
+    let kwonly = code.kwonly();
+    let total = argcount + kwonly;
+    let names = Gc::<Tuple>::exact(kwnames);
+    let names = names.as_ref().map_or(&[][..], tuple::as_slice);
+    if names.len() > FAST_KEYWORDS || names.len() > nargs {
+        return Ok(false);
+    }
+    let positional = nargs - names.len();
+    let given = positional + usize::from(receiver.is_some());
+    if given > argcount {
+        return Ok(false);
+    }
+    // The parameter each keyword names, by identity with the interned parameter name; a
+    // keyword equal to no parameter's name past the positional-only ones goes to `**kwargs`
+    // (`EXTRA`).
+    let param_name = |slot: usize| code.slot_name(code.param_base() + slot);
+    let var_keyword = code.has_flags(CodeFlags::VARKEYWORDS);
+    let mut targets = [0_usize; FAST_KEYWORDS];
+    for (index, &name) in names.iter().enumerate() {
+        let slot = match (code.posonly().max(given)..total).find(|&slot| param_name(slot) == name) {
+            Some(slot) => slot,
+            None if var_keyword && !names_a_parameter(code, name) => EXTRA,
+            None => return Ok(false),
+        };
+        if slot != EXTRA && targets[..index].contains(&slot) {
+            return Ok(false);
+        }
+        targets[index] = slot;
+    }
+    let targets = &targets[..names.len()];
+    let defaults = Gc::<Tuple>::downcast(function.defaults());
+    let defaults = defaults.as_ref().map_or(&[][..], tuple::as_slice);
+    let first_default = argcount.checked_sub(defaults.len());
+    if !(given..argcount).all(|slot| targets.contains(&slot) || first_default.is_some_and(|first| slot >= first)) {
+        return Ok(false);
+    }
+    // Each keyword-only parameter's default: the next entry of `__kwdefaults__` (which lists
+    // only the parameters that have one) when it is that parameter's; a parameter without
+    // one needs its keyword argument.
+    if kwonly > FAST_KWONLY {
+        return Ok(false);
+    }
+    let mut kwonly_defaults = [Value::UNBOUND; FAST_KWONLY];
+    if kwonly != 0 {
+        let kwdefaults = Gc::<Dict>::downcast(function.kwdefaults());
+        let mut entry = 0;
+        for (index, default) in kwonly_defaults.iter_mut().enumerate().take(kwonly) {
+            let slot = argcount + index;
+            if let Some(value) = kwdefaults.and_then(|kwdefaults| dict::identical_entry(kwdefaults, entry, param_name(slot))) {
+                *default = value;
+                entry += 1;
+            } else if !targets.contains(&slot) {
+                return Ok(false);
+            }
+        }
+    }
+    let kwargs = if var_keyword {
+        let kwargs = dict::new(rt)?;
+        let dict = Gc::<Dict>::exact(kwargs).expect("a fresh dict");
+        for (index, &name) in names.iter().enumerate() {
+            if targets[index] == EXTRA {
+                // SAFETY: caller contract: the keyword values are readable and untouched yet.
+                let value = unsafe { args.add(positional + index).read() };
+                // A `str` key hashes and compares natively: no Python runs.
+                dict::setitem(rt, dict, name, value)?;
+            }
+        }
+        Some(kwargs)
+    } else {
+        None
+    };
+    // SAFETY: caller contract. The keyword values are read before anything is written (the
+    // parameter slots may overlap them); a native-stack array keeps them visible to the
+    // conservative scan. Then a memmove for the positional overlap and the values past them.
+    // Nothing collects from here to the frame push, and the allocation above ran no Python,
+    // so `__defaults__` and `__kwdefaults__` still hold the values checked.
+    unsafe {
+        let mut values = [Value::UNBOUND; FAST_KEYWORDS];
+        for (index, value) in values.iter_mut().enumerate().take(names.len()) {
+            *value = args.add(positional + index).read();
+        }
+        match receiver {
+            Some(receiver) => prepend_receiver(params, args, positional, receiver),
+            None if !ptr::eq(params, args) => ptr::copy(args, params, positional),
+            None => {}
+        }
+        for slot in given..argcount {
+            let default = first_default.and_then(|first| defaults.get(slot.wrapping_sub(first)));
+            let default = default.copied().unwrap_or(Value::UNBOUND);
+            params.add(slot).write(default);
+        }
+        params.add(argcount).copy_from_nonoverlapping(kwonly_defaults.as_ptr(), kwonly);
+        for (&slot, &value) in targets.iter().zip(&values) {
+            if slot != EXTRA {
+                params.add(slot).write(value);
+            }
+        }
+        let mut next = total;
+        if code.has_flags(CodeFlags::VARARGS) {
+            params.add(next).write(rt.shared().consts.empty_tuple);
+            next += 1;
+        }
+        if let Some(kwargs) = kwargs {
+            params.add(next).write(kwargs);
+            next += 1;
+        }
+        debug_assert_eq!(next, code.param_count(), "parameter layout");
+    }
+    Ok(true)
+}
+
+/// The most keywords [`bind_defaults`] places; a call passing more takes the general binder.
+const FAST_KEYWORDS: usize = 8;
+/// [`bind_defaults`]' target of a keyword that `**kwargs` collects.
+const EXTRA: usize = usize::MAX;
+
+/// Whether the `str` keyword `name` equals the name of a parameter of `code` that takes
+/// keywords (past the positional-only ones): such a keyword is no `**kwargs` entry.
+fn names_a_parameter(code: &Code, name: Value) -> bool {
+    let Some(name) = Gc::<Str>::exact(name) else { return true };
+    (code.posonly()..code.argcount() + code.kwonly()).any(|slot| {
+        Gc::<Str>::exact(code.slot_name(code.param_base() + slot)).is_none_or(|param| string::eq(param, name))
+    })
+}
+
+/// The most keyword-only parameters [`bind_defaults`] binds.
+const FAST_KWONLY: usize = 16;
 
 /// [`bind`]'s generator target: writes `params` to `object`'s slot image from slot `base`.
 /// Out of line, so that the barriered stores do not crowd the frame target's binding.
