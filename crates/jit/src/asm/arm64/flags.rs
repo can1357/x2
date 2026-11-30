@@ -102,12 +102,12 @@ fn keeps_flags(ir: &IrBuf, nan: &Payloads, ins: IrIns) -> bool {
     }
 }
 
-/// The flag runs of a trace, indexed by ref: walking forward, a compare whose pair the last
-/// flag-setting instruction compared (either way round) links to it; an instruction whose
-/// code may write the flags ends the run. A guard always starts a run (it is emitted as
-/// written, so it cannot follow another's orientation).
+/// The flag runs of a trace, indexed by instruction number ([`IrRef::ins_number`]): walking
+/// forward, a compare whose pair the last flag-setting instruction compared (either way round)
+/// links to it; an instruction whose code may write the flags ends the run. A guard always
+/// starts a run (it is emitted as written, so it cannot follow another's orientation).
 pub(super) fn links(ir: &IrBuf, nan: &Payloads) -> Vec<FlagLink> {
-    let mut links = vec![FlagLink::default(); usize::from(ir.nins().0)];
+    let mut links = vec![FlagLink::default(); usize::from(ir.nins().ins_number())];
     // The last compare of the current run and the run's pair, in the run's orientation.
     let mut last: Option<(IrRef, bool, IrRef, IrRef)> = None;
     // The `LOOP`, once passed: the body's `fuseref`.
@@ -131,7 +131,7 @@ pub(super) fn links(ir: &IrBuf, nan: &Payloads) -> Vec<FlagLink> {
             Some((pred, run_fp, a, b)) if !always && run_fp == fp && (a, b) == (y, x) => (pred, true),
             _ => (IrRef(0), false),
         };
-        links[usize::from(r.0)] = FlagLink { pred: pred.0, swapped };
+        links[usize::from(r.ins_number())] = FlagLink { pred: pred.0, swapped };
         let (a, b) = if swapped { (y, x) } else { (x, y) };
         last = Some((r, fp, a, b));
     }
@@ -140,7 +140,7 @@ pub(super) fn links(ir: &IrBuf, nan: &Payloads) -> Vec<FlagLink> {
 
 /// The link of compare `r` (default when the pre-pass did not see it).
 pub(super) fn link(cx: &Cx<'_, '_>, r: IrRef) -> FlagLink {
-    cx.be.flag_links.get(usize::from(r.0)).copied().unwrap_or_default()
+    cx.be.flag_links.get(usize::from(r.ins_number())).copied().unwrap_or_default()
 }
 
 /// True when an earlier compare of `r`'s run is sure to be assembled: a guard, or a

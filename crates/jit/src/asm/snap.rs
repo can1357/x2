@@ -88,9 +88,9 @@ impl<B: Backend> Asm<'_, B> {
         if snap.is_sync() {
             return Ok(());
         }
-        let entries = self.ir.snap_entries(snapno).to_vec();
+        // Entries are read one at a time (each a copy): allocating values borrows `self`.
         let mut index = 0;
-        while let Some(entry) = entries.get(index) {
+        while let Some(&entry) = self.ir.snap_entries(snapno).get(index) {
             if entry.is_frame() {
                 // A generator marker's object is restored too (jit-ir.md §5.8).
                 if entry.is_gen() && !entry.value().is_const() {
@@ -616,6 +616,10 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
     let renames = &Renames::new(ir);
     let mut out = Vec::with_capacity(ir.snaps().len());
     let loads = checked_loads(ir);
+    // Scratch buffers reused across exits: each exit's records are copied out at their exact
+    // length (they live as long as the trace), so building them costs no growth or shrink.
+    let mut restore: Vec<RestoreEntry> = Vec::new();
+    let mut typed: Vec<(u32, IrType)> = Vec::new();
     for (n, snap) in ir.snaps().iter().enumerate() {
         let snapno = n as u32;
         // A snapshot no exit leaves through has no locations (nothing allocated it).
@@ -691,7 +695,7 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
                     .ok_or(AsmError::BadIr("SINK entry without a sunk allocation"))?;
                 let object =
                     u16::try_from(object).map_err(|_| AsmError::BadIr("too many sunk objects"))?;
-                exit.entries.push(RestoreEntry {
+                restore.push(RestoreEntry {
                     slot: entry.slot(),
                     ty: BoxType::Value,
                     loc: Loc::Sunk(object),
@@ -699,12 +703,14 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
                 continue;
             }
             let (loc, ty) = location(ir, renames, snapno, entry.value())?;
-            exit.entries.push(RestoreEntry {
+            restore.push(RestoreEntry {
                 slot: entry.slot(),
                 ty,
                 loc,
             });
         }
+        exit.entries = restore.as_slice().to_vec();
+        restore.clear();
         // The exit writes the inlined frames as real frames: the high-water mark it raises
         // covers each one's whole frame, as a frame push does, not only the live slots at the
         // exit pc (the interpreter then writes any of the innermost frame's registers).
@@ -717,10 +723,9 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
             innermost.suspend = callee.ret_pc;
         }
         if taken && exit.kind == ExitKind::Guard && exit.generators.is_empty() {
-            exit.typed = typed_slots(ir, snap.ins, &exit, &loads);
+            exit.typed = typed_slots(snap.ins, &exit, &loads, &mut typed);
         }
         // The records live as long as the trace: they keep no growth slack.
-        exit.entries.shrink_to_fit();
         exit.frames.shrink_to_fit();
         exit.sunk.shrink_to_fit();
         out.push(exit);
@@ -754,22 +759,28 @@ fn checked_loads(ir: &IrBuf) -> Vec<(IrRef, u32, IrType)> {
 /// [`ExitSnapshot::typed`] of the exit `exit` whose snapshot covers refs from `ins`: its
 /// loop-frame entries of an int, float or heap type, and the `loads` before it of slots it
 /// does not restore (the frame still holds what was loaded).
-fn typed_slots(ir: &IrBuf, ins: IrRef, exit: &ExitSnapshot, loads: &[(IrRef, u32, IrType)]) -> Vec<(u32, IrType)> {
+fn typed_slots(
+    ins: IrRef,
+    exit: &ExitSnapshot,
+    loads: &[(IrRef, u32, IrType)],
+    out: &mut Vec<(u32, IrType)>,
+) -> Vec<(u32, IrType)> {
     let floor = exit.frames.first().map_or(u32::MAX, |frame| frame.base_slot);
-    let mut out: Vec<(u32, IrType)> = exit
-        .entries
-        .iter()
-        .filter(|entry| entry.slot < floor && !matches!(entry.loc, Loc::Sunk(_) | Loc::Const(_)))
-        .filter_map(|entry| {
-            let t = match entry.ty {
-                BoxType::Int => IrType::INT,
-                BoxType::Float => IrType::FLT,
-                BoxType::Ptr(kind) => IrType::of_heap_kind(kind)?,
-                _ => return None,
-            };
-            Some((entry.slot, t))
-        })
-        .collect();
+    out.clear();
+    out.extend(
+        exit.entries
+            .iter()
+            .filter(|entry| entry.slot < floor && !matches!(entry.loc, Loc::Sunk(_) | Loc::Const(_)))
+            .filter_map(|entry| {
+                let t = match entry.ty {
+                    BoxType::Int => IrType::INT,
+                    BoxType::Float => IrType::FLT,
+                    BoxType::Ptr(kind) => IrType::of_heap_kind(kind)?,
+                    _ => return None,
+                };
+                Some((entry.slot, t))
+            }),
+    );
     for &(r, slot, t) in loads {
         if r < ins
             && slot < floor
@@ -779,9 +790,7 @@ fn typed_slots(ir: &IrBuf, ins: IrRef, exit: &ExitSnapshot, loads: &[(IrRef, u32
             out.push((slot, t));
         }
     }
-    let _ = ir;
-    out.shrink_to_fit();
-    out
+    out.as_slice().to_vec()
 }
 
 /// The [`StoreRecord`] of the deferred-store entry `entry` of exit `snapno` (jit-ir.md §5.10):

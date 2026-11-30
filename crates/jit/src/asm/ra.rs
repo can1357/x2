@@ -151,10 +151,17 @@ impl<B: Backend> Asm<'_, B> {
     /// Notes the instruction being assembled as the last use of `r`, unless a later one is
     /// known (the backward pass meets a value's last use first).
     fn note_use(&mut self, r: IrRef) {
-        let last = &mut self.last_use[usize::from(r.0)];
-        if *last == 0 {
+        let index = self.ref_index(r);
+        if let Some(last) = self.last_use.get_mut(index)
+            && *last == 0
+        {
             *last = self.curins.0;
         }
+    }
+
+    /// The last use of `r` noted so far (0: not met yet).
+    pub(crate) fn last_use(&self, r: IrRef) -> u16 {
+        self.last_use.get(self.ref_index(r)).copied().unwrap_or(0)
     }
 
     /// Sets the register of `r`.
@@ -193,13 +200,16 @@ impl<B: Backend> Asm<'_, B> {
 
     /// The register hint of `r`, if any.
     pub(crate) fn hint(&self, r: IrRef) -> Option<Reg> {
-        let hint = self.hints[usize::from(r.0)];
+        let hint = self.hints.get(self.ref_index(r)).copied().unwrap_or(RID_NONE);
         has_reg(hint).then_some(hint)
     }
 
     /// Sets the register hint of `r`.
     pub fn set_hint(&mut self, r: IrRef, reg: Reg) {
-        self.hints[usize::from(r.0)] = reg;
+        let index = self.ref_index(r);
+        if let Some(hint) = self.hints.get_mut(index) {
+            *hint = reg;
+        }
     }
 
     /// The ref occupying `reg` (meaningful when `reg` is not free).
@@ -273,7 +283,7 @@ impl<B: Backend> Asm<'_, B> {
         if self.free_spills.is_empty() || r.is_const() || self.ir.op(r) == IrOp::PHI {
             return None;
         }
-        let last = self.last_use[usize::from(r.0)];
+        let last = self.last_use(r);
         if self.loopref.0 != 0 && r < self.loopref && last > self.loopref.0 {
             return None;
         }

@@ -470,6 +470,9 @@ pub struct Asm<'a, B: Backend> {
     pub(crate) occupants: [u16; 64],
     /// Use weights and allocation flags indexed by ref minus `first_ref`.
     uses: Vec<UseInfo>,
+    /// The lowest ref of the trace (its last constant) once constants are prepared: the
+    /// origin of the per-ref tables `uses`, `hints` and `last_use`, which cover the refs up
+    /// to `orignins` (each assembly sizes them to its trace, not to the whole ref space).
     first_ref: u16,
     /// Original IR positions of unconditional clobbers, in forward order.
     clobbers: Vec<IrRef>,
@@ -477,12 +480,12 @@ pub struct Asm<'a, B: Backend> {
     runtime_calls: Vec<IrRef>,
     /// The left (pre-roll) PHI operand of each PHI register.
     pub(crate) phireg: [IrRef; 64],
-    /// Register hints by ref.
+    /// Register hints by ref minus `first_ref`.
     pub(crate) hints: Vec<Reg>,
     /// The next unused spill slot.
     pub(crate) next_spill: u16,
-    /// By ref: the last instruction that uses its value, which is where the backward pass
-    /// first gave it a register or a spill slot (0: not met yet).
+    /// By ref minus `first_ref`: the last instruction that uses its value, which is where the
+    /// backward pass first gave it a register or a spill slot (0: not met yet).
     pub(crate) last_use: Vec<u16>,
     /// Spill slots whose value's definition the pass has gone past, each with its floor: the
     /// lowest instruction at or after which the slot is known to hold nothing live (the
@@ -1308,9 +1311,9 @@ pub fn assemble<B: Backend>(
         clobbers: Vec::new(),
         runtime_calls: Vec::new(),
         phireg: [IrRef(0); 64],
-        hints: vec![RID_NONE; 0x1_0000],
+        hints: Vec::new(),
         next_spill: 1 + window,
-        last_use: vec![0; 0x1_0000],
+        last_use: Vec::new(),
         free_spills: Vec::new(),
         cleared_spills: Vec::new(),
         excluded: RegSet::EMPTY,
@@ -1373,7 +1376,10 @@ impl<B: Backend> Asm<'_, B> {
     fn run(&mut self, nsnap: u32) -> Result<(), AsmError> {
         B::prepare_constants(self)?;
         self.first_ref = self.ir.nk().0;
-        self.uses.resize(usize::from(self.orignins.0 - self.first_ref), UseInfo::default());
+        let refs = usize::from(self.orignins.0 - self.first_ref);
+        self.uses.resize(refs, UseInfo::default());
+        self.hints.resize(refs, RID_NONE);
+        self.last_use.resize(refs, 0);
         self.ir.assembled = true;
         B::setup(self, nsnap)?;
         self.setup_regsp();
@@ -1476,7 +1482,7 @@ impl<B: Backend> Asm<'_, B> {
                 let ins = self.ir.ins(r);
                 let slot = ins.s();
                 (slot != 0 && !matches!(ins.op(), IrOp::PHI | IrOp::RENAME)).then(|| {
-                    let last = self.last_use[usize::from(r.0)].max(r.0);
+                    let last = self.last_use(r).max(r.0);
                     (slot, r.0, last)
                 })
             })
@@ -1495,6 +1501,11 @@ impl<B: Backend> Asm<'_, B> {
             return Err(AsmError::SpillOverlap);
         }
         Ok(())
+    }
+
+    /// The index of `r` in the per-ref tables (out of range for refs outside them).
+    fn ref_index(&self, r: IrRef) -> usize {
+        usize::from(r.0.wrapping_sub(self.first_ref))
     }
 
     fn use_info(&self, r: IrRef) -> UseInfo {
