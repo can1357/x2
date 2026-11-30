@@ -19,6 +19,8 @@ use vm::{TypeKey, VmThread};
 
 use super::json::{Bound, missing};
 
+pub mod port;
+
 /// Registry identity of `_queue.SimpleQueue`.
 pub static SIMPLE_QUEUE_TYPE: TypeKey = TypeKey::new("_queue.SimpleQueue");
 /// Registry identity of `_queue.Empty`.

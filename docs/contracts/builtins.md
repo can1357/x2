@@ -442,6 +442,25 @@ The sources define Python versions of what their native modules then replace (`p
 `reduce`, `OrderedDict`, every `operator` function, ...); the ports do not make them, and
 the names keep the source's namespace positions. `tests/stdlib_functools_collections_port.rs`
 compares one report of the five modules with and without the ports.
+Ports (roadmap "Phase 3"):
+
+- `threading` (`stdlib/threading.rs`, members `stdlib/threading/members.py`): `Condition`,
+  `Semaphore`, `BoundedSemaphore` and `Event` are Rust open classes following upstream line by
+  line over the same instance attributes (`_lock`, `_waiters`, `_cond`, `_flag`, `_value`,
+  `_initial_value`); a `_thread.lock` or exact `_thread.RLock` under them is driven directly
+  (`thread::acquire_lock`, `release_lock`), any other lock and every overridable method
+  (`wait`, `notify`, `notify_all`, `_is_owned`, `_release_save`, `_acquire_restore`) through
+  the protocol. `Thread`, `Timer`, `_MainThread`, `_DummyThread`, `Barrier`, the `RLock`
+  factory, `_RLock`, the hooks and module functions, `_shutdown` and `_after_fork` are the
+  upstream source, precompiled. The module body's statements (the `_thread` aliases,
+  `_active`, `_limbo`, `_dangling`, `_main_thread`, the `os.register_at_fork` handler) run in
+  `exec` in upstream order, and the namespace keeps the source's order.
+- `queue` (`stdlib/queue/port.rs`, members `stdlib/queue/members.py`): `Queue`,
+  `PriorityQueue` and `LifoQueue` in Rust over upstream's attributes, `_init`, `_qsize`,
+  `_put` and `_get` through the protocol, `threading`, `time`, `Empty`, `Full` and `ShutDown`
+  read as module globals at call time; `Full`, `ShutDown` and `_PySimpleQueue` precompiled.
+  `types` is an implementation import; `deque`, `heappush` and `heappop` are the objects of
+  `_collections` and `_heapq`.
 
 ## `_socket` and `select` (ADR 0032)
 

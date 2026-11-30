@@ -766,6 +766,11 @@ Waits for T6 (`stdlib/thread.rs`); owner PoolsPickleGil.
 - Tests: `test_threading` (times out today), `test_threading_local`, `test_queue`,
   `test_thread`, `corpus/t6/threading_mod`.
 - Effort L; risk high (shutdown and fork ordering).
+- Status: stage 1 landed as a port of both modules: the four synchronisation classes and the
+  three queues in Rust, every other member precompiled from upstream
+  (`crates/cli/tests/threading_port.rs` compares each case with the source). Stage 2 moves
+  `Thread`, `Timer`, `_MainThread`, `_DummyThread`, `Barrier` and the module functions into
+  Rust and replaces the per-waiter locks of `Condition.wait` with the native wait queue.
 
 **3.15 `concurrent.futures`.** Import 378 → ≤ 60 µs, and `logging` (1.0 ms plus `traceback`,
 `string`, …) is not loaded; `submit` + `result` ≤ CPython's. After 3.14; owner PoolsPickleGil.

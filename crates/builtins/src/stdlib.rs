@@ -129,6 +129,7 @@ pub mod system_library;
 #[cfg(not(target_os = "emscripten"))]
 pub mod termios;
 pub mod thread;
+pub mod threading;
 pub mod time;
 pub mod tokenize;
 pub mod tracemalloc;
@@ -199,6 +200,8 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     register_native(vm, "_posixshmem", posixshmem::init);
     register_native(vm, "_statistics", statistics::init);
     register_native(vm, "_queue", queue::init);
+    vm::import::register_port(vm, &threading::PORT);
+    vm::import::register_port(vm, &queue::port::PORT);
     register_native(vm, "zlib", zlib::init);
     register_native(vm, "unicodedata", unicodedata::init);
     register_native(vm, "_tracemalloc", tracemalloc::init);
