@@ -33,11 +33,20 @@ use crate::size_class::{CLASS_COUNT, SizeClass};
 /// Bytes per arena chunk; chunks are aligned to their size inside the reservation.
 pub const ARENA_SIZE: usize = 1 << ARENA_SHIFT;
 
-// Adjacent mprotect calls can leave separate VM map entries on macOS, each copied at fork.
-// Commit 2 MiB at a time there; untouched pages still need no physical backing. Windows
+// Adjacent mprotect calls can leave separate VM map entries on macOS, each copied at fork,
+// and each costs a system call: Linux spent 20 µs committing a small program's 56 chunks one
+// at a time, 3 µs in 2 MiB batches. Commit 2 MiB at a time on Unix; untouched pages still
+// need no physical backing, and the reservation is `MAP_NORESERVE` on Linux. Windows
 // commits inside one reservation without splitting it, but charges each committed chunk
-// against the commit limit, so it commits one at a time like Linux.
-const COMMIT_CHUNKS: usize = if cfg!(target_os = "macos") { 8 } else { 1 };
+// against the commit limit, so it commits one at a time.
+const COMMIT_CHUNKS: usize = if cfg!(windows) { 1 } else { 8 };
+
+/// Address space the reservation maps at first; the rest of it is claimed and mapped in
+/// place as the heap grows ([`Arenas::map_through`]), each step at least doubling the mapped
+/// part. macOS charges by the mapped size, at creation and again at exit; `1 GiB` costs
+/// about a microsecond, where the whole default `64 GiB` cost about 0.1 ms per process.
+// Tests map four chunks first, so every test heap past them grows its mapping.
+const INITIAL_MAPPED: usize = if cfg!(test) { 4 * ARENA_SIZE } else { 1 << 30 };
 
 /// The fixed-point shift of [`Arena::slot_of`]'s reciprocal multiplication.
 const MAGIC_SHIFT: u32 = 40;
@@ -623,7 +632,8 @@ impl Arenas {
             .max(ARENA_SIZE)
             .checked_next_multiple_of(ARENA_SIZE)
             .ok_or(HeapError::TooLarge { bytes })?;
-        let region = Mapping::map_low(bytes, ARENA_SIZE, Access::Reserved)?;
+        let region =
+            Mapping::map_growable(bytes.min(INITIAL_MAPPED), bytes, ARENA_SIZE, Access::Reserved)?;
         Ok(Self::adopt(Spare {
             region,
             used: 0,
@@ -648,7 +658,7 @@ impl Arenas {
             let mut spares = SPARES.lock().unwrap_or_else(PoisonError::into_inner);
             let found = spares
                 .iter()
-                .rposition(|spare| spare.region.size() == rounded);
+                .rposition(|spare| spare.region.claimed() == rounded);
             found.map(|index| spares.swap_remove(index))
         };
         let mut arenas = match spare {
@@ -661,7 +671,7 @@ impl Arenas {
 
     fn adopt(spare: Spare) -> Self {
         Self {
-            chunk_capacity: spare.region.size() / ARENA_SIZE,
+            chunk_capacity: spare.region.claimed() / ARENA_SIZE,
             region: ManuallyDrop::new(spare.region),
             recycle: false,
             committed_end: spare.committed_end,
@@ -972,7 +982,14 @@ impl Arenas {
                     return Err(error);
                 }
             } else if chunk == self.committed_end {
-                let count = COMMIT_CHUNKS.min(self.chunk_capacity - chunk);
+                let mut count = COMMIT_CHUNKS.min(self.chunk_capacity - chunk);
+                if let Err(error) = self.map_through(chunk + count) {
+                    // The part already mapped may still hold this chunk.
+                    count = count.min((self.region.size() / ARENA_SIZE).saturating_sub(chunk));
+                    if count == 0 {
+                        return Err(error);
+                    }
+                }
                 self.region.commit(chunk * ARENA_SIZE, count * ARENA_SIZE)?;
                 self.committed_end += count;
             }
@@ -1035,6 +1052,38 @@ impl Arenas {
             let arena = self.cached_chunks.pop().expect("an excess chunk");
             self.decommit_chunk(arena.chunk);
         }
+    }
+
+    /// Maps the reservation through its first `chunks` chunks (at most the capacity), so they
+    /// can be committed: grows the mapped part in place to at least twice its size.
+    ///
+    /// # Errors
+    /// The system's refusal, or [`HeapError::ReservationFull`] when a foreign mapping took
+    /// the claimed range past the mapped part: the capacity then ends there.
+    pub(crate) fn map_through(&mut self, chunks: usize) -> Result<(), HeapError> {
+        let end = chunks * ARENA_SIZE;
+        let mapped = self.region.size();
+        if end <= mapped {
+            return Ok(());
+        }
+        cold_path();
+        let claimed = self.region.claimed();
+        debug_assert!(end <= claimed, "chunk {chunks} past the reservation");
+        let wanted = end.max(2 * mapped).min(claimed);
+        // A refusal of the doubled size may still leave room for the chunks needed now.
+        let grown = match self.region.grow(wanted, Access::Reserved) {
+            Err(HeapError::Os { .. }) if wanted > end => self.region.grow(end, Access::Reserved),
+            grown => grown,
+        };
+        grown.map_err(|error| {
+            self.chunk_capacity = self.region.claimed() / ARENA_SIZE;
+            match error {
+                HeapError::AddressSpace { .. } => HeapError::ReservationFull {
+                    reserved: self.region.size(),
+                },
+                error => error,
+            }
+        })
     }
 
     fn decommit_chunk(&mut self, chunk: usize) {
@@ -1486,6 +1535,57 @@ mod tests {
                 assert_eq!(slot, offset / bytes, "class {bytes}, offset {offset:#x}");
             }
         }
+    }
+
+    /// Arenas past the first mapped part come from the same reservation, contiguous with
+    /// the earlier ones, and every chunk's objects are found by address.
+    #[test]
+    fn arenas_past_the_initial_mapping_extend_the_reservation_in_place() {
+        let mut arenas = Arenas::reserve(64 * ARENA_SIZE).expect("reserve");
+        let start = arenas.span().start;
+        assert!(arenas.span().len() < 64 * ARENA_SIZE, "maps only a prefix at first");
+        let class = SizeClass::for_size(48).expect("small");
+        let bases: Vec<usize> = (0..40)
+            .map(|_| {
+                let arena = arenas.open_arena(class).expect("open");
+                // SAFETY: the descriptor is live and owned by `arenas`.
+                unsafe { arena.as_ref() }.base.addr().get()
+            })
+            .collect();
+        assert_eq!(arenas.span().start, start);
+        for (chunk, &base) in bases.iter().enumerate() {
+            assert_eq!(base, start + chunk * ARENA_SIZE);
+            assert!(arenas.span().contains(&(base + ARENA_SIZE - 1)));
+            assert!(arenas.locate(base + 8).is_some_and(|(arena, _)| !arena.is_null()));
+            // SAFETY: the chunk is committed, writable and holds no object.
+            unsafe { core::ptr::with_exposed_provenance_mut::<u8>(base).write_bytes(1, ARENA_SIZE) };
+        }
+    }
+
+    /// A foreign mapping right past the mapped part stops the growth: the arenas already
+    /// mapped stay usable, and the next one past them reports the reservation full.
+    #[cfg(all(unix, not(target_os = "emscripten")))]
+    #[test]
+    fn a_foreign_mapping_in_the_claim_ends_the_reservation_there() {
+        let mut arenas = Arenas::reserve(64 * ARENA_SIZE).expect("reserve");
+        let mapped = arenas.span().len() / ARENA_SIZE;
+        let end = arenas.span().end;
+        let foreign = pal::memory::allocate_near(end, ARENA_SIZE, pal::memory::Access::Reserved)
+            .expect("foreign mapping");
+        if foreign.addr().get() == end {
+            let class = SizeClass::for_size(48).expect("small");
+            for _ in 0..mapped {
+                arenas.open_arena(class).expect("a mapped chunk");
+            }
+            assert!(matches!(
+                arenas.open_arena(class),
+                Err(crate::error::HeapError::ReservationFull { reserved }) if reserved == mapped * ARENA_SIZE
+            ));
+            assert_eq!(arenas.span().end, end, "the foreign mapping is not the heap's");
+            assert!(arenas.open_arena(class).is_err(), "and the capacity stays there");
+        }
+        // SAFETY: the foreign mapping was created above and nothing refers to it.
+        unsafe { pal::memory::release(foreign, ARENA_SIZE) }.expect("release");
     }
 
     #[test]
