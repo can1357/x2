@@ -2360,6 +2360,14 @@ as: the callee's identity and definition-word guards; a method descriptor's rece
 builtin's bound `self` as a constant) and the values boxed; the call; `ERRCHK` when it may
 raise. Nothing declines, so there is no `MISSING` guard: a leaf call is not a generic step and
 does not count toward `mostly fallback`.
+A declaration may restrict the arguments for which the body is a leaf
+(`MethodDef::as_leaf_when(effects, &[LeafArg])`): an immediate `int` in a range (the
+recorder converts it with `CONV int→i64` and guards `GE`/`LE` on bounds narrower than an
+immediate's), an `int` or `float`, an exact `str` (its tag), an exact `bytes` (`hdr.type`,
+and `FLOAD bytes.len` guarded `LE` the bound when one is declared), an exact `str` or `bytes`
+(the recorded one), or anything. A call passing more arguments than the list names, or an
+argument of another kind at recording, keeps the generic call; the slot paths below take
+only leaves without argument kinds.
 A wrong declaration is a miscompile: an undeclared write is reordered past loads, an
 undeclared allocation collects without the pc published.
 

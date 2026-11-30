@@ -8,8 +8,8 @@
 use abi::Value;
 use objects::string::Str;
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Type, TypeFlags, buffer,
-    bytes, call, container, dict, int, intern, number, string, tuple,
+    BuiltinType, Exc, Gc, LeafArg, MethodDef, NativeFn, PyResult, Raised, Rt, SigEffects, Type,
+    TypeFlags, buffer, bytes, call, container, dict, int, intern, number, string, tuple,
 };
 use vm::{TypeKey, VmThread};
 
@@ -1370,8 +1370,10 @@ fn crc32_function(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResu
 static METHODS: &[MethodDef] = &[
     MethodDef::method("a2b_uu", NativeFn::OneArg(a2b_uu)),
     MethodDef::method("b2a_uu", NativeFn::Keywords(b2a_uu)),
-    MethodDef::method("a2b_base64", NativeFn::Keywords(a2b_base64)),
-    MethodDef::method("b2a_base64", NativeFn::Keywords(b2a_base64)),
+    MethodDef::method("a2b_base64", NativeFn::Keywords(a2b_base64))
+        .as_leaf_when(LEAF_EFFECTS, ASCII_DATA),
+    MethodDef::method("b2a_base64", NativeFn::Keywords(b2a_base64))
+        .as_leaf_when(LEAF_EFFECTS, BINARY_DATA),
     MethodDef::method("a2b_base32", NativeFn::Keywords(a2b_base32)),
     MethodDef::method("b2a_base32", NativeFn::Keywords(b2a_base32)),
     MethodDef::method("a2b_ascii85", NativeFn::Keywords(a2b_ascii85)),
@@ -1380,12 +1382,31 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("b2a_base85", NativeFn::Keywords(b2a_base85)),
     MethodDef::method("a2b_qp", NativeFn::Keywords(a2b_qp)),
     MethodDef::method("b2a_qp", NativeFn::Keywords(b2a_qp)),
-    MethodDef::method("a2b_hex", NativeFn::Keywords(a2b_hex)),
-    MethodDef::method("unhexlify", NativeFn::Keywords(unhexlify)),
-    MethodDef::method("b2a_hex", NativeFn::Keywords(b2a_hex)),
-    MethodDef::method("hexlify", NativeFn::Keywords(hexlify)),
-    MethodDef::method("crc_hqx", NativeFn::Keywords(crc_hqx)),
-    MethodDef::method("crc32", NativeFn::Keywords(crc32_function)),
+    MethodDef::method("a2b_hex", NativeFn::Keywords(a2b_hex)).as_leaf_when(LEAF_EFFECTS, ASCII_DATA),
+    MethodDef::method("unhexlify", NativeFn::Keywords(unhexlify)).as_leaf_when(LEAF_EFFECTS, ASCII_DATA),
+    MethodDef::method("b2a_hex", NativeFn::Keywords(b2a_hex)).as_leaf_when(LEAF_EFFECTS, BINARY_DATA),
+    MethodDef::method("hexlify", NativeFn::Keywords(hexlify)).as_leaf_when(LEAF_EFFECTS, BINARY_DATA),
+    MethodDef::method("crc_hqx", NativeFn::Keywords(crc_hqx)).as_leaf_when(LEAF_EFFECTS, CHECKSUM),
+    MethodDef::method("crc32", NativeFn::Keywords(crc32_function)).as_leaf_when(LEAF_EFFECTS, CHECKSUM),
+];
+
+// Leaf declarations (`MethodDef::as_leaf_when`, ADR 0223). On these arguments the bodies
+// export an exact `bytes` or read an exact `str` (no Python), convert in-range ints whose
+// `__index__` is themselves (no `DeprecationWarning`), keep the GIL, and allocate their
+// result; `binascii.Error` and `ValueError` are raised lazily (`Rt::raise_class`), so no
+// exception class runs Python inside the call. A second argument (`sep`, `ignorechars`)
+// makes the call generic.
+
+/// What the leaves may do: allocate their result, raise.
+const LEAF_EFFECTS: SigEffects = SigEffects::ALLOCATES.union(SigEffects::THROWS);
+/// `b2a_*` data: an exact `bytes`.
+const BINARY_DATA: &[LeafArg] = &[LeafArg::Bytes { max_len: u32::MAX }];
+/// `a2b_*` data: an exact `str` or `bytes`.
+const ASCII_DATA: &[LeafArg] = &[LeafArg::StrOrBytes];
+/// A checksum's data and start value, the range `clinic::u32_mask` takes without warning.
+const CHECKSUM: &[LeafArg] = &[
+    LeafArg::Bytes { max_len: u32::MAX },
+    LeafArg::Int { min: i32::MIN as i64, max: u32::MAX as i64 },
 ];
 
 /// A heap exception class `module.name` deriving from `base` (`PyErr_NewException`).

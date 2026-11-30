@@ -304,7 +304,7 @@ const LEAF_ARGS: &[ArgKind] = &[
 /// (`Value::ERR` with the exception pending). `None` when `def` declares no leaf or the
 /// table is full.
 pub fn leaf(def: &'static MethodDef) -> Option<CallId> {
-    let declared = def.leaf?;
+    let declared = def.leaf?.effects;
     let table: &'static CallTable = &super::TABLE;
     // A definition's address is aligned, so its leaf row's key differs from its sig row's.
     let key = core::ptr::from_ref(def).addr() | 1;

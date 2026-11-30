@@ -743,11 +743,12 @@ pub struct MethodDef {
     /// positional arguments passes `Value::UNBOUND` as the receiver, so the body's binder
     /// reports the missing `self` (or takes it by keyword) as a Python function would.
     pub any_receiver: bool,
-    /// A leaf declaration ([`MethodDef::as_leaf`]): the boxed body runs no Python, inspects
-    /// no frame, does not release the GIL, and has at most these effects
-    /// ([`crate::SigEffects`]; never `CALLBACKS`). Compiled code then calls the boxed body
-    /// itself, as a call with those effects, instead of stepping the interpreter's `CALL`.
-    pub leaf: Option<crate::SigEffects>,
+    /// A leaf declaration ([`MethodDef::as_leaf`], [`MethodDef::as_leaf_when`]): for
+    /// arguments of the declared kinds the boxed body runs no Python, inspects no frame,
+    /// does not release the GIL, and has at most the declared effects. Compiled code then
+    /// calls the boxed body itself, as a call with those effects, instead of stepping the
+    /// interpreter's `CALL`.
+    pub leaf: Option<crate::Leaf>,
     /// Data for shared bodies ([`NativeFn::Foreign`], [`MethodKind::ForeignGetSet`]): the
     /// address of the C definition they run; 0 for every other definition.
     pub data: usize,
@@ -1019,12 +1020,23 @@ impl MethodDef {
     ///
     /// # Panics
     /// At compile time, for `CALLBACKS`.
-    pub const fn as_leaf(mut self, effects: crate::SigEffects) -> Self {
+    pub const fn as_leaf(self, effects: crate::SigEffects) -> Self {
+        self.as_leaf_when(effects, &[])
+    }
+
+    /// Declares the boxed body a leaf with at most `effects` for calls whose positional
+    /// arguments are of the kinds `args` lists ([`crate::LeafArg`]: an in-range immediate
+    /// int, a number, an exact `str`, a short exact `bytes`, anything), as [`Self::as_leaf`]
+    /// does for all arguments. Compiled code guards the kinds; other calls stay generic.
+    ///
+    /// # Panics
+    /// At compile time, for `CALLBACKS`.
+    pub const fn as_leaf_when(mut self, effects: crate::SigEffects, args: &'static [crate::LeafArg]) -> Self {
         assert!(
             !effects.contains(crate::SigEffects::CALLBACKS),
             "a leaf runs no guest code"
         );
-        self.leaf = Some(effects);
+        self.leaf = Some(crate::Leaf { effects, args });
         self
     }
 

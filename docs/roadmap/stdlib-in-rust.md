@@ -1045,6 +1045,12 @@ owners while HANDOFF's T3–T5 are open; schedule it after them.
    - Accept: of the 136 kernels, none ends in `mostly fallback` because of a native, and none
      is slower than CPython.
    - JavaScript: the retrofit table of `docs/roadmap/bun-compat.md` ("JIT-visible natives").
+   - Status (awaiting build): leaf declarations take argument kinds
+     (`MethodDef::as_leaf_when`, `objects::LeafArg`). Declared: `zlib.crc32`/`adler32`
+     (exact `bytes` up to the 5 KiB GIL-release size, a start value in `u32_mask`'s quiet
+     range), `binascii.hexlify`/`b2a_hex`/`b2a_base64` (exact `bytes`),
+     `unhexlify`/`a2b_hex`/`a2b_base64` (exact `str` or `bytes`), `crc32`/`crc_hqx`; tested by
+     `crates/cli/tests/jit_leaf_families.rs`.
 3. **Native iterators in traces.**
    - Design: the `__next__` of `itertools` iterators (`chain`, `islice`, `repeat`, `starmap`,
      `accumulate`, `zip_longest`, `product`, `permutations`, `combinations`, `groupby`,

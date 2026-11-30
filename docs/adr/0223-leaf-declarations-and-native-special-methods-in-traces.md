@@ -29,6 +29,11 @@ Python `_pydatetime`, and would still be a generic step once native.
    the receiver, of an arity the body takes, fixed at recording (`descr::def_takes`). Nothing
    declines, so no decline guard and no `MISSING` exit; the `pc` is published only when the
    declared effects allocate or raise.
+   Most library natives are leaves only for some arguments (an
+   `__index__`, a buffer export or a GIL release for long input runs otherwise), so
+   `as_leaf_when(effects, &[LeafArg])` names per position the kinds the trace guards: an
+   immediate int in a range, a number, an exact `str`, an exact `bytes` up to a length, an
+   exact `str` or `bytes`, or anything. Other calls stay generic.
 2. **Native slots** (`len()`, truth, `x[k]`) call a slot's typed entry over `Value`s, else
    its leaf body, else its trace body, under the receiver's type guard and the slot's
    definition-word guard.

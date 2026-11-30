@@ -920,7 +920,7 @@ pub(super) fn direct_native(
 /// and `count` more boxed arguments: a typed entry taking values, or a leaf body.
 pub(super) fn has_direct_slot(slot: Value, count: usize) -> bool {
     descr::native_def(slot).is_some_and(|def| {
-        typed::takes_values(def, count + 1).is_some() || declared::callable(def, count)
+        typed::takes_values(def, count + 1).is_some() || declared::slot_callable(def, count)
     })
 }
 
@@ -3715,6 +3715,7 @@ fn accepts(rec: &Recorder, leaf: Leaf, args: &[Value], slots: Range<usize>) -> b
         (Leaf::Len, [x]) => {
             matches!(x.kind(), Kind::List | Kind::Tuple | Kind::Dict | Kind::Str)
                 || exact_set(rt, *x)
+                || objects::bytes::exact_type(rt, *x).is_some()
                 || access::dict_slot(rt, *x, Slot::Len).is_some()
                 || native_len(rt, *x).is_some()
         }
@@ -3971,6 +3972,18 @@ fn emit_leaf(
             }
             if let Some(len) = native_len(runtime(rec), values[0]) {
                 return emit_native_len(rec, first, len);
+            }
+            if let Some(ty) = objects::bytes::exact_type(runtime(rec), values[0]) {
+                // An exact `bytes` or `bytearray` (its type guarded): its length field.
+                let object = heap_ref(rec, first)?.ok_or(Abort("len of an immediate"))?;
+                guard_type_is(rec, object, runtime(rec).ty(ty))?;
+                let len = access::bytes_len(rec, object, ty)?;
+                return rec.emit(
+                    IrOp::CONV,
+                    IrType::INT.guarded(),
+                    len.0,
+                    conv_mode(IrType::I64, IrType::INT),
+                );
             }
             if exact_set(runtime(rec), values[0]) {
                 // The exact type guarded (a subclass may define `__len__`), its count read.
@@ -4373,10 +4386,10 @@ pub(super) fn native_operator_call(
     let typed = typed::takes_values(step.def, 2).filter(|sig| {
         rec.depth() == 0 || !sig.effects.contains(objects::SigEffects::CALLBACKS)
     });
-    if typed.is_none() && !declared::callable(step.def, 1) {
+    if typed.is_none() && !declared::slot_callable(step.def, 1) {
         return Ok(None);
     }
-    let effects = typed.map(|sig| sig.effects).or(step.def.leaf);
+    let effects = typed.map(|sig| sig.effects).or(step.def.leaf.map(|leaf| leaf.effects));
     let repeatable = effects.is_some_and(|effects| {
         !effects.contains(SigEffects::WRITES) && !effects.contains(SigEffects::CALLBACKS)
     });

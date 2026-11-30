@@ -191,3 +191,49 @@ impl NativeSig {
         self.effects.contains(SigEffects::THROWS)
     }
 }
+
+/// A leaf declaration (`MethodDef::as_leaf`, ADR 0223): the boxed body runs no Python,
+/// inspects no frame and keeps the GIL for every call whose positional arguments (after the
+/// receiver) are of the kinds `args` lists, with at most `effects`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Leaf {
+    /// What the body may do besides computing its result (never `CALLBACKS`).
+    pub effects: SigEffects,
+    /// The kind of each positional argument for which the body is a leaf; a call passing
+    /// more arguments than listed is no leaf call. Empty: any arguments.
+    pub args: &'static [LeafArg],
+}
+
+/// The kind of value for which a leaf's body is a leaf at one argument position: compiled
+/// code guards it and otherwise takes the generic call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeafArg {
+    /// Any value: the body converts nothing at this position.
+    Any,
+    /// An immediate `int` (not a `bool`) in `min..=max`: an integer conversion
+    /// (`__index__`) runs no Python on it, and no range warning or error is issued.
+    Int {
+        /// The smallest value.
+        min: i64,
+        /// The largest value.
+        max: i64,
+    },
+    /// An immediate `int` or a `float`: a float conversion runs no Python.
+    Number,
+    /// An exact `str`.
+    Str,
+    /// An exact `bytes` of at most `max_len` bytes: the buffer export runs no Python, and a
+    /// body that releases the GIL for long input does not.
+    Bytes {
+        /// The longest length.
+        max_len: u32,
+    },
+    /// An exact `str` or an exact `bytes` (the one recorded is guarded), of any length: the
+    /// `a2b_*` functions' data.
+    StrOrBytes,
+}
+
+impl LeafArg {
+    /// An immediate `int` of any value.
+    pub const INT: Self = Self::Int { min: i64::MIN, max: i64::MAX };
+}

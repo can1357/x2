@@ -16,8 +16,8 @@ use gc::Tracer;
 use libc::off_t;
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Type, TypeFlags, buffer,
-    bytes, int, intern, native, string,
+    BuiltinType, Exc, Gc, LeafArg, MethodDef, NativeFn, PyResult, Raised, Rt, SigEffects, Type,
+    TypeFlags, buffer, bytes, int, intern, native, string,
 };
 use vm::{TypeKey, VmThread};
 
@@ -1759,13 +1759,25 @@ static ZLIB_DECOMPRESSOR_METHODS: &[MethodDef] = &[
     MethodDef::getter("unused_data", zlib_unused_data),
 ];
 
+/// The arguments for which `crc32`/`adler32` are leaves: exact `bytes` no longer than
+/// [`CHECKSUM_RELEASE_SIZE`] (exported without Python, summed with the GIL held), and a
+/// start value whose `__index__` is itself and that `clinic::u32_mask` takes without its
+/// out-of-range `DeprecationWarning`.
+const CHECKSUM_LEAF: &[LeafArg] = &[
+    LeafArg::Bytes { max_len: CHECKSUM_RELEASE_SIZE as u32 },
+    LeafArg::Int { min: i32::MIN as i64, max: u32::MAX as i64 },
+];
+
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("adler32", NativeFn::Keywords(adler32_function)),
+    // The buffer export may allocate, and so raise `MemoryError`.
+    MethodDef::method("adler32", NativeFn::Keywords(adler32_function))
+        .as_leaf_when(SigEffects::ALLOCATES.union(SigEffects::THROWS), CHECKSUM_LEAF),
     MethodDef::method(
         "adler32_combine",
         NativeFn::Keywords(adler32_combine_function),
     ),
-    MethodDef::method("crc32", NativeFn::Keywords(crc32_function)),
+    MethodDef::method("crc32", NativeFn::Keywords(crc32_function))
+        .as_leaf_when(SigEffects::ALLOCATES.union(SigEffects::THROWS), CHECKSUM_LEAF),
     MethodDef::method("crc32_combine", NativeFn::Keywords(crc32_combine_function)),
     MethodDef::method("__getattr__", NativeFn::Keywords(module_getattr)),
     MethodDef::method("compress", NativeFn::Keywords(compress)),

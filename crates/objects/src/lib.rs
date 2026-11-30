@@ -148,7 +148,7 @@ pub use layout::{
     release_buffer,
 };
 pub use names::{Name, Slot};
-pub use native_sig::{NativeSig, SigArg, SigEffects, SigRet};
+pub use native_sig::{Leaf, LeafArg, NativeSig, SigArg, SigEffects, SigRet};
 pub use number::{BinOp, UnaryOp};
 pub use registry::{BuiltinSpec, BuiltinType, BuiltinTypes};
 pub use runtime::{
