@@ -310,7 +310,9 @@ its Rust under `crates/builtins/src/stdlib/`, entered by `stdlib::register` with
   their conditions evaluated against the port's globals); `# line N` places what follows
   at line `N` (forward only) so code carries the upstream line numbers. The build
   script prepares, compiles and verifies each file and embeds it as the `Members` static
-  `port::members::<DIR>` (directory name in capitals). `port::members::instantiate(vm, module,
+  `port::members::<DIR>` (directory name in capitals; a nested directory joins its path with
+  `_`: `multiprocessing/pool/members.py` is `MULTIPROCESSING_POOL`).
+  `port::members::instantiate(vm, module,
   &STATIC)` runs the unit with the module's dict as globals and locals, every code object named
   like the module's file (`PortModule::filename`), so functions have `__globals__` of the
   module, their upstream `co_firstlineno`, and their lines in tracebacks and
@@ -464,6 +466,12 @@ Ports (roadmap "Phase 3"):
   `_put` and `_get` through the protocol, `threading`, `time`, `Empty`, `Full` and `ShutDown`
   read as module globals at call time; `Full`, `ShutDown` and `_PySimpleQueue` precompiled.
   `deque`, `heappush` and `heappop` are the objects of `_collections` and `_heapq`.
+- `multiprocessing.pool` (`stdlib/multiprocessing/pool.rs`, members
+  `stdlib/multiprocessing/pool/members.py`): `ExceptionWithTraceback` is a Rust open class
+  reading `traceback` through the module, which binds it as an implementation import on first
+  read (a task that raised); every other member is upstream, precompiled, and the module-level
+  imports and constants are set by `exec`. Importing the pool (as `Pool()` does) loads no
+  `traceback`.
 - `_weakrefset` (`stdlib/weakrefset.rs`, members `stdlib/weakrefset/members.py`): `WeakSet`
   is the upstream class, precompiled; `ref` is `_weakref.ref` and `GenericAlias` the native
   type `types` re-exports, so neither it nor `threading` (`_dangling = WeakSet()`) imports

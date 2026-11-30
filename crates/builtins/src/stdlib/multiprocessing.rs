@@ -7,6 +7,9 @@
 //! raises `NotImplementedError`, and `release` checks over-release only for `maxvalue == 1`
 //! (`flags['HAVE_BROKEN_SEM_GETVALUE']`). A wait interrupted by a signal runs the Python
 //! signal handlers and resumes, or raises what they raised.
+//!
+//! The ports of the `multiprocessing` package's modules (ADR 0217) are its submodules:
+//! [`pool`].
 
 use core::cell::Cell;
 use core::ffi::{c_int, c_uint};
@@ -22,6 +25,8 @@ use vm::{TypeKey, VmThread};
 
 use super::clinic::{self, Signature};
 use super::release::{self, Detached};
+
+pub mod pool;
 
 /// Registry identity of `_multiprocessing.SemLock`.
 pub static SEM_LOCK: TypeKey = TypeKey::new("_multiprocessing.SemLock");

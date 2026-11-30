@@ -828,6 +828,9 @@ Owner PoolsPickleGil. After 3.14–3.16.
 - Accept: `pool16.py` ≤ 30 ms (62.5 ms; the forks are 10 ms); 1,000 round trips through
   `Pool(1)` ≤ 50 ms (195–270 ms; CPython 61–71 ms); knucleotide and spectral-norm −15 ms each.
 - Effort XL (two commits: connection/queues/synchronize, then pool); risk high.
+- Status: `multiprocessing.pool` is ported with its members precompiled and `traceback` an
+  implementation import (`ExceptionWithTraceback` in Rust), which takes `traceback` (4.6 ms on
+  HEAD) out of `Pool()`'s imports.
 
 **3.18 `logging`.** Import 1,033 → ≤ 100 µs; a record to a `StreamHandler` 2.8 → ≤ 0.8 µs.
 - Files: new `logging/{mod.rs,record.rs,logger.rs,handler.rs,formatter.rs}`.

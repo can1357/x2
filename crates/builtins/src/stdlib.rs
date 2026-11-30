@@ -204,6 +204,7 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     vm::import::register_port(vm, &threading::PORT);
     vm::import::register_port(vm, &queue::port::PORT);
     vm::import::register_port(vm, &weakrefset::PORT);
+    vm::import::register_port(vm, &multiprocessing::pool::PORT);
     register_native(vm, "zlib", zlib::init);
     register_native(vm, "unicodedata", unicodedata::init);
     register_native(vm, "_tracemalloc", tracemalloc::init);

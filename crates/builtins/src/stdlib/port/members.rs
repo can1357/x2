@@ -5,7 +5,8 @@
 //! `src/stdlib/<dir>/members.py`, derived from the upstream source (the format is in
 //! `port/prepare.rs`). The build script prepares and verifies every such file and embeds it as
 //! a [`Members`] static named after the directory in capitals (`src/stdlib/enum_/members.py`
-//! becomes `ENUM_`); a port passes its static to [`instantiate`] from its `exec`.
+//! becomes `ENUM_`, a nested `src/stdlib/multiprocessing/pool/members.py` becomes
+//! `MULTIPROCESSING_POOL`); a port passes its static to [`instantiate`] from its `exec`.
 
 use std::borrow::Cow;
 
