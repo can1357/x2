@@ -29,6 +29,27 @@ pub fn exception_matches(vm: &mut VmThread, exception: Value, class: Value) -> P
     Ok(matches_target(&vm.rt, exception, class))
 }
 
+/// [`exception_matches`] without the error: `None` when a member of `target` is no exception
+/// class (the caller then raises through [`exception_matches`]). Reads only, calls nothing
+/// out of line: the fast `EXC_MATCH` answers with it.
+#[inline(always)]
+pub(crate) fn matches_quick(rt: &Rt, exception: Value, target: Value) -> Option<bool> {
+    let class = |value: Value| {
+        Gc::<Type>::downcast(value).filter(|class| class.has_flags(TypeFlags::BASE_EXC_SUBCLASS))
+    };
+    let ty = rt.type_of(exception);
+    if let Some(classes) = Gc::<Tuple>::downcast(target) {
+        // Every member is validated before the answer, as `validate_target` does.
+        let mut found = false;
+        for &member in tuple::as_slice(&classes) {
+            found |= mro::is_subtype(ty, class(member)?);
+        }
+        Some(found)
+    } else {
+        Some(mro::is_subtype(ty, class(target)?))
+    }
+}
+
 fn validate_target(rt: &mut Rt, target: Value, kind: MatchKind) -> PyResult<()> {
     // CPython validates every member as an exception class before checking the
     // except-star prohibition, even when an earlier member is a group class.

@@ -6,7 +6,7 @@
 
 use abi::{Ctl, St, Thread, Value};
 use compiler::opflags::{ASSERT_NO_MESSAGE, RAISE_CAUSE, RAISE_EXC, RAISE_JS};
-use objects::{Exc, to_abi};
+use objects::{Exc, Rt, to_abi};
 
 use crate::dunder;
 use crate::exc;
@@ -98,7 +98,14 @@ pub unsafe fn EXC_LEAVE(st: &mut St, o: impl Operands) -> Ctl {
 pub unsafe fn EXC_MATCH(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: B and C are verified registers (H1).
     let (exception, target) = unsafe { (st.r(o.b()), st.r(o.c())) };
-    let result = slow!(st, o, match_slow(st.th, exception, target));
+    // A valid target matches by MRO reads alone; only an invalid one raises out of line.
+    // SAFETY: the driver owns the runtime; the probe reads types only.
+    let rt = unsafe { Rt::from_thread_ref(st.th) };
+    let result = if let Some(found) = exc::matches_quick(rt, exception, target) {
+        Value::from_bool(found)
+    } else {
+        slow!(st, o, match_slow(st.th, exception, target))
+    };
     // SAFETY: A is a verified register, written only after success (H2).
     unsafe { st.w(o.a(), result) };
     Ctl::Next
