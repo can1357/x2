@@ -1640,14 +1640,19 @@ unsafe fn bind(
                     ptr::copy_nonoverlapping(params.as_ptr(), frame.add(base), count);
                 }
             }
-            Target::Image(object) => {
-                for (index, &value) in params.iter().enumerate() {
-                    object.set_slot(rt, base + index, value);
-                }
-            }
+            Target::Image(object) => write_image(rt, object, base, &params),
         }
         Ok(())
     })
+}
+
+/// [`bind`]'s generator target: writes `params` to `object`'s slot image from slot `base`.
+/// Out of line, so that the barriered stores do not crowd the frame target's binding.
+#[inline(never)]
+fn write_image(rt: &Rt, object: AnyGen, base: usize, params: &[Value]) {
+    for (index, &value) in params.iter().enumerate() {
+        object.set_slot(rt, base + index, value);
+    }
 }
 
 /// The binding rules (CPython's `initialize_locals`) from `inputs` into `params` (the
@@ -1698,10 +1703,14 @@ fn bind_params(
                     format_args!("{qualname}() keywords must be strings"),
                 ));
             };
+            // Two distinct interned strings differ: such a pair needs no comparison call.
+            let key_interned = string::is_interned(key);
             let found = (posonly..total).find(|&slot| {
                 let name = param_name(slot);
                 name == keyword
-                    || Gc::<Str>::downcast(name).is_some_and(|name| string::eq(name, key))
+                    || Gc::<Str>::downcast(name).is_some_and(|name| {
+                        !(key_interned && string::is_interned(name)) && string::eq(name, key)
+                    })
             });
             if let Some(slot) = found {
                 if !params[slot].is_unbound() {
