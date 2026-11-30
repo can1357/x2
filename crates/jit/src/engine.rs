@@ -4088,18 +4088,25 @@ impl Engine {
                     })
                 })
             });
-        // Only a return to the start needs this exception. At an anchor the word
-        // holds its patch; its saved byte tells whether the instruction is a RETURN.
-        let returns = (root_start || side_start) && {
-            // SAFETY: restore published the resume instruction.
-            let byte = unsafe { resume.read() }.op_byte();
-            let op = if vm::jit_api::is_anchor(byte) {
-                self.saved_byte(resume).and_then(Op::from_u8)
+        // Only a return to the start needs this exception. A restored exit into the loop
+        // frame resumes at its snapshot pc, whose instruction the trace knows; elsewhere, at
+        // an anchor the word holds its patch, and its saved byte tells whether it is a RETURN.
+        let in_frame = snapshot.kind != ExitKind::Sync
+            && snapshot.frames.is_empty()
+            && snapshot.generators.is_empty();
+        let returns = (root_start || side_start)
+            && if in_frame {
+                trace.resumes_at_return(exitno)
             } else {
-                Op::from_u8(byte)
+                // SAFETY: restore published the resume instruction.
+                let byte = unsafe { resume.read() }.op_byte();
+                let op = if vm::jit_api::is_anchor(byte) {
+                    self.saved_byte(resume).and_then(Op::from_u8)
+                } else {
+                    Op::from_u8(byte)
+                };
+                matches!(op, Some(Op::RETURN | Op::RETURN_NONE))
             };
-            matches!(op, Some(Op::RETURN | Op::RETURN_NONE))
-        };
         let no_progress = side_start && !returns;
         if trace.kind == AnchorKind::Entry && trace.parent.is_none() && exitno == 0 {
             self.note_entry_guard_exit(&trace);
