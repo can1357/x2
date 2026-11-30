@@ -2656,6 +2656,12 @@ base of the other region:
   external cells over another's bytes, may overlap one another; raw memory of unknown region
   may overlap them.
 
+- *Native payloads*: `FREF k hdr.type` of a constant native object `k` (a brand table's slot
+  count and slot pointer), at any offset: inside an object that holds no inline value and no
+  item of a known array, so only a field (which may be the object's own) stays `May`. A brand
+  table's insertion goes through a call that may store; a collection moves entries within the
+  slots but never the slot count or pointer.
+
 Any other raw base (`FLOAD th.base`, a loaded pointer, a pointer constant against a non-constant
 address) may alias everything; an `Item` of an unknown base may alias any raw address.
 

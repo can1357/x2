@@ -827,6 +827,7 @@ pub fn alias_at(buf: &IrBuf, a: Loc, b: Loc, at: Option<IrRef>) -> Alias {
             match region(buf, raw_parts(buf, ptr).0) {
                 Region::Unknown => Alias::May,
                 Region::DictBuffer if holds_dict_entries(buf, other) => Alias::May,
+                Region::NativePayload if matches!(other, Loc::Field { .. }) => Alias::May,
                 _ => Alias::No,
             }
         }
@@ -865,6 +866,11 @@ enum Region {
     /// buffer or set table. Views of one buffer may overlap each other, and raw memory of
     /// unknown region may overlap them.
     ByteBuffer,
+    /// The payload of a constant native object (`FREF k hdr.type` at any offset, `k` a
+    /// `Native`'s constant: a brand table's slot count and buffer): inside an object no
+    /// instance inline value and no item of a known array lives in. A field may be the
+    /// object's own.
+    NativePayload,
     /// Anything else, including the heap.
     Unknown,
 }
@@ -906,6 +912,14 @@ fn region(buf: &IrBuf, base: IrRef) -> Region {
     } else if byte_buffer(buf, base) {
         // Variable offsets are a view's byte offset and a checked element index.
         Region::ByteBuffer
+    } else if !base.is_const()
+        && ins.op() == IrOp::FREF
+        && ins.op2 == Field::HdrType as u16
+        && buf.op(ins.ref1()) == IrOp::KOBJ
+        && buf.const_bits(ins.ref1())
+            .is_some_and(|bits| objects::Gc::<objects::native::Native>::downcast(abi::Value::from_bits(bits)).is_some())
+    {
+        Region::NativePayload
     } else {
         Region::Unknown
     }
