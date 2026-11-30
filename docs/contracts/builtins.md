@@ -320,6 +320,38 @@ whose library directory is not the pin or a copy carrying the build's bootstrap 
 (ADR 0176), runs no port at all; this is decided once per process. A program prints the same
 with ports on and off.
 
+### `enum` (the first port)
+
+`crates/builtins/src/stdlib/enum_.rs` (+ `enum_/{basic,dict,meta,enums,flag,simple,support}.rs`
+and `enum_/members.py`) builds `enum` in `enum.py`'s order. `nonmember`, `member`, the
+`_not_given`/`_auto_null` sentinels, `auto`, `enum.property`, `_proto_member`, `EnumDict`,
+`EnumType`, `Enum`, `ReprEnum`, `IntEnum`, `StrEnum`, `FlagBoundary`, `Flag` and `IntFlag`
+are `#[native(py, open)]` classes; the enumerations among them are made by `EnumType` itself
+(`__prepare__` returns an `EnumDict`, `_proto_member.__set_name__` makes each member while
+`type.__new__` runs), so user class bodies run every hook in the source's order. `Flag` and
+`IntFlag` get their `boundary=` as `_boundary_` right after creation (same value, same
+namespace position). `_simple_enum` is native; `EnumCheck` is made by it from the members
+file's class. The natives read `enum`'s globals at call time from the namespace the port last
+executed in the interpreter.
+
+Python in `members.py`, with the source's line numbers: `EnumType.__iter__`,
+`__reversed__`, `_create_`, `_convert_` and `__signature__`; `Flag.__iter__`,
+`_iter_member_by_value_` (also `_iter_member_`) and `_iter_member_by_def_`;
+`pickle_by_global_name` (also `_reduce_ex_by_global_name`), `pickle_by_enum_name`,
+`global_enum`, `global_enum_repr`, `global_flag_repr`, `global_str`, `_dataclass_repr`,
+`unique`, `verify`, `bin`, `show_flag_values`, `_iter_bits_lsb`, `_high_bit`,
+`_make_class_unpicklable`, `_test_simple_enum`, `_old_convert_` and the module's private
+predicates (`_is_dunder`, `_is_sunder`, `_is_private`, `_is_descriptor`,
+`_is_internal_class`, `_is_single_bit`). The natives use Rust copies of those predicates:
+rebinding them in the module does not change `EnumDict` or `_simple_enum`.
+
+Visible differences, as the plan accepts: the Rust methods are builtins (`Enum.name.fget`,
+`Flag.__or__`, `EnumType.__call__`, ...); a namespace entry the source holds as a plain
+function and a port holds as a `staticmethod` around a builtin (`__new__`,
+`_generate_next_value_`, the saved `__new_member__`) reads the same through the class.
+`tests/stdlib_enum_port.rs` compares one report of surface and behavior with and without
+the port.
+
 ## `_socket` and `select` (ADR 0032)
 
 `crates/builtins/src/stdlib/socket.rs` (+ `socket/{address,constants,message,object,resolver}.rs`),

@@ -49,6 +49,10 @@ purpose. Executing a Python file for them at import would cost what the port sav
    `AttributeError` of a module without `__getattr__` (`name` and `obj` set, the
    circular-import wording while initialising). `vars(module)` shows the two hooks and lacks
    the unread imports.
+   A port built on a native module the source imports with a pure-Python fallback lists it in
+   `LibraryPort::natives`; while `sys.modules` blocks that module (maps it to `None`, as
+   `test.support.import_helper.import_fresh_module(..., blocked=[...])` does) the source runs
+   instead, so the module gets the source's fallback definitions.
 4. **The switch.** `-X native_stdlib=on|off|NAME,...` (or `X2_NATIVE_STDLIB`; the option wins,
    `-E`/`-I` ignore the variable, other values are fatal at start-up) is applied per
    interpreter by `program::configure` (`vm::import::set_native_stdlib`): `off` runs every

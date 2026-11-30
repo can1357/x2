@@ -29,6 +29,7 @@ pub mod collections;
 mod compression;
 pub mod contextvars;
 pub mod csv;
+pub mod enum_;
 #[cfg(not(target_os = "emscripten"))]
 pub mod ctypes;
 #[cfg(not(target_os = "emscripten"))]
@@ -139,6 +140,7 @@ mod bun_compression;
 /// frozen into `sys.builtin_module_names`. With `leaves_off` (`-X x2_leaves=off`) the leaf
 /// accelerators ([`register_leaf`]) are left out.
 pub fn register(vm: &mut VmThread, leaves_off: bool) {
+    vm::import::register_port(vm, &enum_::PORT);
     register_native(vm, "_abc", abc::init);
     register_native(vm, "_bisect", bisect::init);
     register_native(vm, "_blake2", blake2::init);

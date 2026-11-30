@@ -160,6 +160,7 @@ static COLORSYS: LibraryPort = LibraryPort {
     name: "colorsys",
     doc: Some(DOC),
     imports: &[],
+    natives: &[],
     exec: exec_colorsys,
 };
 
@@ -168,6 +169,7 @@ static COLORSYS_WITH_IMPORTS: LibraryPort = LibraryPort {
     name: "colorsys",
     doc: Some(DOC),
     imports: &[("fractions", "fractions"), ("_shutil", "shutil")],
+    natives: &[],
     exec: exec_colorsys,
 };
 

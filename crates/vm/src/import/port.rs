@@ -45,6 +45,12 @@ pub struct LibraryPort {
     /// the module's `__getattr__` imports one when its attribute is first read and binds it,
     /// and the module's `__dir__` lists them.
     pub imports: &'static [(&'static str, &'static str)],
+    /// The native modules the port is built on where the source imports them with a
+    /// pure-Python fallback (`try: from _stat import * except ImportError: ...`). While
+    /// `sys.modules` blocks one (holds `None`, as `test.support.import_helper.
+    /// import_fresh_module(name, blocked=[...])` arranges), the source runs instead, so the
+    /// module gets the source's fallback definitions.
+    pub natives: &'static [&'static str],
     /// Builds the module's contents, in upstream order.
     pub exec: fn(&mut VmThread, &PortModule<'_>) -> PyResult<()>,
 }
@@ -120,7 +126,25 @@ pub(super) fn port_for(
     }
     Gc::<module::Module>::downcast(module)?;
     let port = vm.interpreter().library_ports.get(text(name)?.as_str()).copied()?;
-    (*PINNED && enabled(vm, port.name) && is_upstream_file(port.name, path)).then_some(port)
+    (*PINNED && enabled(vm, port.name) && is_upstream_file(port.name, path) && !blocked(vm, port))
+        .then_some(port)
+}
+
+/// Whether `sys.modules` blocks one of `port`'s [`LibraryPort::natives`] (maps it to `None`).
+fn blocked(vm: &VmThread, port: &LibraryPort) -> bool {
+    if port.natives.is_empty() {
+        return false;
+    }
+    let Some(modules) = Gc::<Dict>::downcast(vm.modules()) else {
+        return false;
+    };
+    let mut cursor = 0;
+    while let Some((key, value)) = dict::next_item(modules, &mut cursor) {
+        if value == Value::NONE && text(key).is_some_and(|name| port.natives.contains(&name.as_str())) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the interpreter's switch lets the port of `name` run.

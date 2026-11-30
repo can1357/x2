@@ -468,6 +468,13 @@ Prerequisite of every port. None of it touches `crates/jit`.
      `test_http` enum cases, `test_re` flag cases.
    - Accept: import ≤ 60 µs; four-member `IntEnum` ≤ 10 µs, `IntFlag` ≤ 15 µs, 60 members
      ≤ 80 µs; `E(1)`, `E['B']` and `E.A.value` no slower than today.
+   - Status (awaiting build; on the P1.2 patches): `crates/builtins/src/stdlib/enum_.rs`
+     (+ `enum_/`), registered with `register_port`; what stays Python is listed in
+     docs/contracts/builtins.md ("`enum` (the first port)"). Test:
+     `crates/builtins/tests/stdlib_enum_port.rs` (port against source, one report).
+     Estimates, unmeasured: import ≈ 85 µs of enum's own time (13 Rust classes, 9
+     enumerations through `EnumType`, the members file) plus `types`; class creation
+     dominated by `type.__new__` and one protocol call per hook.
    - Depends on items 1–3. Effort XL; risk high.
 
 ## P2 — Engine cost of cold code
