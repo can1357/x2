@@ -247,6 +247,18 @@ pub struct Cursor {
     epoch: u64,
 }
 
+impl Cursor {
+    /// The cursor's `(position, sequence number, epoch)`, as an iterator object stores them.
+    pub(in crate::js_runtime) const fn parts(self) -> (usize, u64, u64) {
+        (self.pos, self.seq, self.epoch)
+    }
+
+    /// The cursor with these [`Self::parts`].
+    pub(in crate::js_runtime) const fn from_parts(pos: usize, seq: u64, epoch: u64) -> Self {
+        Self { seq, pos, epoch }
+    }
+}
+
 /// One bit per live entry; higher levels mark nonempty words in the level below.
 struct LiveIndex(Vec<Vec<u64>>);
 
@@ -342,6 +354,10 @@ pub(super) const TRACE_ENTRY_LAYOUT: [i64; 4] = [
     offset_of!(Entry, hash) as i64,
 ];
 
+/// Offset of the sequence number word (`u64`) in an entry ([`TRACE_ENTRY_LAYOUT`]'s
+/// address): a step past the entry sets its cursor's sequence number to one more.
+pub(super) const TRACE_ENTRY_SEQ_OFFSET: i64 = offset_of!(Entry, seq) as i64;
+
 /// A probe result for one normalized query. A heap query need not be the stored key
 /// (and no deleted entry roots a key): its bits are comparable only in the same GC
 /// epoch, as in the compact dict's shape-index cache. Never trace or dereference them.
@@ -383,6 +399,9 @@ pub(super) struct Table {
     /// Counts the times entry positions moved (compaction, `clear`) or one past the end was
     /// freed for another entry (dropping the newest).
     epoch: Cell<u64>,
+    /// The number of entries, holes included (the entry vector's length), for compiled code
+    /// that steps a cursor; kept equal to it by every change of that length.
+    count: Cell<usize>,
     trace_layout: Cell<TraceLayout>,
 }
 
@@ -493,6 +512,12 @@ impl Table {
     /// the first one (every earlier entry is a hole), so a trace reads the first key or value
     /// at `entries + head * stride`.
     pub(super) const HEAD_OFFSET: i64 = (size_of::<native::Native>() + offset_of!(Self, head)) as i64;
+
+    /// Fixed offset of the native-sized entry count, holes included.
+    pub(super) const COUNT_OFFSET: i64 = (size_of::<native::Native>() + offset_of!(Self, count)) as i64;
+
+    /// Fixed offset of the `u64` epoch a cursor's position is valid in.
+    pub(super) const EPOCH_OFFSET: i64 = (size_of::<native::Native>() + offset_of!(Self, epoch)) as i64;
 
     /// Fixed offset of the published entry buffer address ([`TraceLayout`]).
     pub(super) const ENTRIES_OFFSET: i64 =
@@ -660,6 +685,7 @@ impl Table {
         spare.write(Entry { key: key.value, value: Cell::new(value), hash: key.hash, seq });
         // SAFETY: the entry at `pos` was written just above, inside the capacity.
         unsafe { entries.set_len(pos + 1) };
+        self.count.set(pos + 1);
         self.next_seq.set(seq + 1);
         // SAFETY: `peek` gave an empty slot of this index, which is not empty (`live * 2`
         // exceeds a length of zero).
@@ -811,6 +837,7 @@ impl Table {
         let seq = self.next_seq.get();
         self.next_seq.set(seq + 1);
         entries.push(Entry { key: key.value, value: Cell::new(value), hash: key.hash, seq });
+        self.count.set(pos + 1);
 
         slots[slot] = index;
         self.remember(rt, key.value, slot, index);
@@ -883,6 +910,7 @@ impl Table {
             // a stack) never compacts. Its position will name the next entry, so cursors past
             // it re-find theirs by sequence number.
             entries.pop();
+            self.count.set(pos);
             self.epoch.set(self.epoch.get() + 1);
             self.head.set(self.head.get().min(pos));
             self.live.set(live);
@@ -935,6 +963,7 @@ impl Table {
         self.hint.set(Hint::default());
         self.live.set(0);
         self.head.set(0);
+        self.count.set(0);
         self.epoch.set(self.epoch.get() + 1);
         self.refresh_trace_layout();
         native::sync_external::<Self>(rt, &owner);
@@ -946,16 +975,9 @@ impl Table {
         Cursor { seq: 0, pos: self.head.get(), epoch: self.epoch.get() }
     }
 
-    /// The step a trace takes: the address of the live entry at `cursor` (its words at
-    /// [`TRACE_ENTRY_LAYOUT`]) while the entry positions have not moved since its last step,
-    /// advancing it past the entry as [`Self::next`] does. `None`, leaving `cursor` alone, for
-    /// a moved table, a hole (the step builds the live index) or the end; [`Self::next`]
-    /// decides those.
-    pub(super) fn trace_step(&self, cursor: &mut Cursor) -> Option<usize> {
-        self.live_step(cursor, |entry| core::ptr::from_ref(entry).addr())
-    }
-
-    /// As `trace_step`, but copy the two live values before the table can be mutated.
+    /// The live entry at `cursor` while the entry positions have not moved since its last
+    /// step, copied before the table can be mutated, advancing `cursor` past it as
+    /// [`Self::next`] does; `None`, leaving `cursor` alone, for a moved table, a hole or the end.
     pub(super) fn pair_step(&self, cursor: &mut Cursor) -> Option<(Value, Value)> {
         self.live_step(cursor, |entry| (entry.key, entry.value.get()))
     }
@@ -974,10 +996,38 @@ impl Table {
         Some(read(entry))
     }
 
-    /// Whether [`Self::trace_step`] takes an entry at `cursor` now.
-    pub(super) fn trace_steps(&self, cursor: Cursor) -> bool {
-        cursor.epoch == self.epoch.get()
-            && self.entries.borrow().get(cursor.pos).is_some_and(Entry::is_live)
+    /// What [`Self::next`] does at `cursor` when compiled code can tell from the cursor's
+    /// position alone (its epoch current): `Some(true)` when it passes the live entry there,
+    /// `Some(false)` when the position is at or past the last entry and it ends. `None` for a
+    /// moved table or a hole there.
+    pub(super) fn trace_position(&self, cursor: Cursor) -> Option<bool> {
+        if cursor.epoch != self.epoch.get() {
+            return None;
+        }
+        match self.entries.borrow().get(cursor.pos) {
+            Some(entry) => entry.is_live().then_some(true),
+            None => Some(false),
+        }
+    }
+
+    /// The live entries [`Self::next`] still passes from `cursor` unless the table changes,
+    /// when the counts tell: past the end, at or before the head, or with no hole after the
+    /// head. `None` for a cursor among holes or of an older epoch that already passed entries.
+    pub(super) fn left(&self, cursor: Cursor) -> Option<usize> {
+        let (count, live, head) = (self.count.get(), self.live.get(), self.head.get());
+        if cursor.epoch != self.epoch.get() {
+            return (cursor.seq == 0).then_some(live);
+        }
+        let pos = cursor.pos.max(head);
+        if pos >= count {
+            Some(0)
+        } else if pos == head {
+            Some(live)
+        } else if count - head == live {
+            Some(count - pos)
+        } else {
+            None
+        }
     }
 
     /// The next live entry at or after `cursor`, advancing it past the entry.
@@ -1044,6 +1094,7 @@ impl Table {
             // Reindexing below replaces the whole slot table, so no backward shift is needed.
             entries[pos].key = Value::UNBOUND;
             entries.retain(Entry::is_live);
+            self.count.set(entries.len());
             // A table that deletes as fast as it appends (an LRU cache) refills the same
             // capacity before its next compaction: only a much smaller table gives memory back.
             let wanted = (live * 2).max(8);
@@ -1090,6 +1141,7 @@ mod tests {
         let entries = table.entries.borrow();
         let indexed = slots.iter().filter(|&&pos| pos != EMPTY).count();
         assert_eq!(indexed, table.len());
+        assert_eq!(table.count.get(), entries.len(), "the published entry count");
         assert!(slots.iter().filter(|&&pos| pos != EMPTY).all(|&pos| entries[pos as usize].is_live()));
     }
 
@@ -1161,6 +1213,63 @@ mod tests {
             assert_eq!(table.get(rt, keys[2]), Some(keys[2].value));
             assert_eq!(table.get(rt, keys[3]), Some(Value::TRUE));
             assert_eq!(table.get(rt, new_key), Some(Value::FALSE));
+        });
+    }
+
+    /// What compiled code reads off a cursor matches the walk: [`Table::left`] counts the
+    /// entries [`Table::next`] still yields, and [`Table::trace_position`] predicts its step
+    /// (the live entry at the position, or the end), through deletions ahead of and behind
+    /// the cursor, re-insertions, compaction and `clear`.
+    #[test]
+    fn cursor_counts_and_positions_predict_the_walk() {
+        let mut vm = crate::Interpreter::new(Default::default()).expect("interpreter");
+        let rt = &mut vm.main_context_mut().rt;
+        let ty = super::super::private_type(rt, &super::super::TABLE_TYPE).expect("table type");
+        abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, super::native::alloc(rt, ty, Table::default()).expect("table"));
+            let owner = roots[0];
+            let table = super::of(&owner);
+            let key = |n: i64| Key { value: Value::int(n).unwrap(), hash: n as u64 * 0x9e37_79b9 };
+            for n in 0..64 {
+                table.set(rt, owner, key(n), key(n).value).unwrap();
+            }
+            let check = |rt: &mut super::Rt, cursor: Cursor| {
+                let mut walk = cursor;
+                let mut rest = 0;
+                while table.next(rt, owner, &mut walk).is_some() {
+                    rest += 1;
+                }
+                if let Some(left) = table.left(cursor) {
+                    assert_eq!(left, rest, "left at {:?}", cursor.parts());
+                }
+                let mut step = cursor;
+                let (pos, _, _) = cursor.parts();
+                match table.trace_position(cursor) {
+                    Some(true) => {
+                        assert!(table.next(rt, owner, &mut step).is_some());
+                        assert_eq!(step.parts().0, pos + 1);
+                    }
+                    Some(false) => assert!(table.next(rt, owner, &mut step).is_none()),
+                    None => {}
+                }
+            };
+            let mut cursor = table.start();
+            assert_eq!(table.left(cursor), Some(64));
+            for round in 0..200_i64 {
+                check(rt, cursor);
+                match round % 7 {
+                    0 => { table.delete(rt, owner, key((round * 5) % 64)); }
+                    1 => { table.set(rt, owner, key((round * 5) % 64), Value::TRUE).unwrap(); }
+                    2 => { table.set(rt, owner, key(100 + round), Value::FALSE).unwrap(); }
+                    3 if round % 50 == 3 => table.clear(rt, owner),
+                    _ => {}
+                }
+                check(rt, cursor);
+                if table.next(rt, owner, &mut cursor).is_none() {
+                    cursor = table.start();
+                }
+            }
+            assert_index_live(table);
         });
     }
 
@@ -1297,6 +1406,7 @@ mod tests {
                 .enumerate()
                 .map(|(seq, key)| Entry { key, value: Cell::new(key), hash: 0, seq: seq as u64 }),
         );
+        table.count.set(3);
         let mut cursor = Cursor::default();
         let mut built = false;
         assert_eq!(table.advance(&mut cursor, &mut built), Some((Value::TRUE, Value::TRUE)));

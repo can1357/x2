@@ -20,6 +20,10 @@
 //!   and of an array iterator nothing behind the guards that no `return` method exists
 //!   ([`js_runtime::array_iterator_close_keys`]); `ArraySpread` of a list extends the target
 //!   through `list_extend`.
+//! - `LoopIter` of an exact `Map`/`Set` whose iteration runs no code makes the native binding
+//!   of a fresh iterator over its table, both `NEWOBJ`s ([`crate::record::table_iter`]), so a
+//!   loop that only steps them sinks them; `LoopIter` of a `Map`/`Set` iterator that answers
+//!   its own builtin `@@iterator` makes its native binding.
 //! - `Enum` (`for … in`) of a JS object dictionary, list or str is the `js_for_in` helper
 //!   (making the key iterator runs no user code then; its steps are the iterator class's
 //!   `iternext_fast`).
@@ -92,6 +96,17 @@ pub(in crate::record) fn record(
             let Some(keys) = keys_version(rec, proto) else { return Ok(false) };
             let Some(iter_keys) = keys_version(rec, iter_proto) else { return Ok(false) };
             Plan::Text { class, proto, keys, iter_proto, iter_keys, next, builtin }
+        }
+        (JsControlOp::LoopIter, None, _) if let Some(plan) = js_runtime::table_loop_plan(rt, observed)
+            && !rt.heap().alloc_observed() =>
+        {
+            let Some(iter_keys) = keys_version(rec, plan.iter_proto) else { return Ok(false) };
+            Plan::Table(plan, iter_keys)
+        }
+        (JsControlOp::LoopIter, None, _) if !rt.heap().alloc_observed()
+            && let Some(plan) = js_runtime::table_self_plan(access::runtime_mut(rec), observed) =>
+        {
+            Plan::TableSelf(plan)
         }
         (JsControlOp::ArrayIntact, None, _) if js_runtime::default_array_iteration(rt) => Plan::Intact,
         (JsControlOp::BindNext | JsControlOp::BindSkip, Some(_), Some(index))
@@ -199,6 +214,45 @@ pub(in crate::record) fn record(
             }
             rec.emit(IrOp::OBAR, IrType::NIL, it.0, 0)?;
             it
+        }
+        Plan::Table(plan, iter_keys) => {
+            helpers::guard_unobserved_allocs(rec)?;
+            // The exact class at its version pins its `@@iterator`; no own property (and no
+            // replaced prototype) precedes it.
+            let receiver = rec.get(object)?;
+            access::guard_type_version(rec, receiver, plan.class.version.get())?;
+            if !access::guard_pristine_native(rec, object, observed)? {
+                return Ok(false);
+            }
+            let leaf = if plan.map { js_runtime::JsLeaf::MapEntries } else { js_runtime::JsLeaf::SetKeys };
+            let table = access::js_table(rec, leaf, (Some(object), observed))?;
+            let live = access::versioned_entry(rec, plan.iter_proto, iter_keys, plan.next)?;
+            calls::guard_identity(rec, live, plan.builtin)?;
+            let pick = if plan.map { js_runtime::IteratorPick::Entries } else { js_runtime::IteratorPick::Values };
+            let it = crate::record::table_iter::make(rec, table, plan.iterator, pick)?;
+            native_binding(rec, plan.binding, it)?
+        }
+        Plan::TableSelf(plan) => {
+            helpers::guard_unobserved_allocs(rec)?;
+            let it = rec.get(object)?;
+            // An iterator this trace made that no code has seen has no own properties.
+            if !crate::record::table_iter::unseen(rec, it, plan.iterator, plan.binding)? {
+                crate::record::table_iter::guard_class(rec, it, plan.iterator)?;
+                if !access::guard_pristine_native(rec, object, observed)? {
+                    return Ok(false);
+                }
+            }
+            // The family prototype's keys pin its `next` and its lack of an `@@iterator`; it
+            // inherits the builtin `@@iterator` that answers the receiver.
+            let live = access::versioned_entry(rec, plan.family, plan.family_keys, plan.next)?;
+            calls::guard_identity(rec, live, plan.builtin)?;
+            let rt = access::runtime(rec);
+            let family = rec.kobj(plan.family.value(rt))?;
+            let link = rec.emit(IrOp::FLOAD, IrType::VAL, family.0, Field::DictPrototype as u16)?;
+            calls::guard_identity(rec, link, plan.parent.value(rt))?;
+            let method = access::versioned_entry(rec, plan.parent, plan.parent_keys, plan.self_index)?;
+            calls::guard_identity(rec, method, plan.self_method)?;
+            native_binding(rec, plan.binding, it)?
         }
         Plan::Switch(slot) => {
             let keys = rec.get(slot)?;
@@ -342,6 +396,11 @@ enum Plan {
     /// `BindStart`/`LoopIter` of a list: the list itself for a pattern of the count it holds
     /// (`Some`), else a new array iterator.
     Start(Option<usize>),
+    /// `LoopIter` of an exact `Map`/`Set`: a fresh iterator over its table in a native
+    /// binding, with the iterator prototype's keys version.
+    Table(js_runtime::TableLoopPlan, u32),
+    /// `LoopIter` of a `Map`/`Set` iterator that iterates itself: its native binding.
+    TableSelf(js_runtime::TableSelfPlan),
     /// A native string iterator with guarded acquisition.
     Text { class: Gc<Type>, proto: Gc<Dict>, keys: u32, iter_proto: Gc<Dict>, iter_keys: u32, next: u32, builtin: Value },
     /// `ArrayIntact` while the builtin array iteration holds.
@@ -500,6 +559,23 @@ fn field_ref(rec: &mut Recorder, it: IrRef, field: u32) -> RecResult<IrRef> {
 
 /// Stores the immediate `value` (an index or `None`: no write barrier) into field `field` of
 /// the array iterator `it`.
+/// A fresh native binding (`BINDING_NATIVE`) of the class `class` stepping the iterator
+/// `source`, as `LoopIter` makes it; the sink pass removes it when only the trace sees it.
+fn native_binding(rec: &mut Recorder, class: Gc<Type>, source: IrRef) -> RecResult<IrRef> {
+    let class_ref = rec.kobj(class.value(access::runtime(rec)))?;
+    let binding = rec.emit(IrOp::NEWOBJ, IrType::OBJ.guarded(), class_ref.0, 0)?;
+    access::note_instance_shape(rec, class, class_ref);
+    let none = rec.kval(Value::NONE)?;
+    let kind = rec.kint(js_runtime::BINDING_NATIVE)?;
+    let zero = rec.kint(0)?;
+    for (field, value) in [(js_runtime::BINDING_SOURCE, source), (js_runtime::BINDING_NEXT, none),
+        (js_runtime::BINDING_KIND, kind), (js_runtime::BINDING_INDEX, zero)] {
+        store_field(rec, binding, field, value)?;
+    }
+    rec.emit(IrOp::OBAR, IrType::NIL, binding.0, 0)?;
+    Ok(binding)
+}
+
 fn store_field(rec: &mut Recorder, it: IrRef, field: u32, value: IrRef) -> RecResult<()> {
     let at = field_ref(rec, it, field)?;
     rec.emit(IrOp::ISTORE, IrType::NIL, at.0, value.0)?;

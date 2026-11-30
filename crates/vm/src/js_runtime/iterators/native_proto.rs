@@ -148,6 +148,26 @@ impl NativeKind {
         // SAFETY: `find_fast` just resolved this entry index.
         is_self(unsafe { dict::value_at(parent, index) })
     }
+
+    /// The proof [`Self::iterates_itself`] keeps while it holds: the family prototype and its
+    /// keys version, `%IteratorPrototype%` and its keys version, and the entry index and value
+    /// of the latter's `@@iterator`. A trace guards each, with the family's prototype link.
+    pub(in crate::js_runtime) fn self_proof(self, rt: &mut Rt) -> Option<(Gc<Dict>, u32, Gc<Dict>, u32, u32, Value)> {
+        if !self.iterates_itself(rt) {
+            return None;
+        }
+        let family = Gc::<Dict>::downcast(self.prototype(rt))?;
+        let parent = Gc::<Dict>::exact(js::state_rt(rt, &super::ITERATOR_PROTO))?;
+        // SAFETY: JS helpers execute on the thread owning this Rt.
+        let (family_version, parent_version, index) =
+            unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_native_self[self as usize].get();
+        if family_version == 0 || family.keys_version.get() != family_version || parent.keys_version.get() != parent_version {
+            return None;
+        }
+        // SAFETY: the unique nonzero keys version still identifies the entry at `index`.
+        let method = unsafe { dict::value_at(parent, index) };
+        Some((family, family_version, parent, parent_version, index, method))
+    }
 }
 
 pub(in crate::js_runtime) fn native_kind(rt: &Rt, object: Value) -> Option<NativeKind> {

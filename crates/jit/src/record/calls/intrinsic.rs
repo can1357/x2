@@ -66,6 +66,7 @@ pub(super) fn record(
         ArrayAt | TypedArrayAt | IsArray => array,
         JsDefineResultIndex => define_result_index,
         JsAppendResult => append_result,
+        CollectionForEachStep => collection_step,
         TypedArrayFill => typed_fill,
         JsHasOwn | JsHasOwnProperty | JsObjectKeys | JsOwnKeys | JsOwnSymbols | JsOwnDescriptor => property,
         IsFinite | IsNan => float_predicate,
@@ -229,6 +230,43 @@ fn append_result(rec: &mut Recorder, _: Intrinsic, first: Input, args: Range<usi
     let item = access::value_ref(rec, args.start)?;
     access::append_with_room(rec, items, item)?;
     rec.kval(Value::UNDEFINED).map(Some)
+}
+
+/// The `Map`/`Set` `forEach` kernel's cursor step (`step(cursor, pair)`) in IR: the private
+/// iterator's step ([`crate::record::table_iter::take`]) writing the entry into the private
+/// two-item pair, `true`; at the end `false`, the iterator done as the native step leaves it.
+fn collection_step(rec: &mut Recorder, _: Intrinsic, first: Input, args: Range<usize>) -> RecResult<Option<IrRef>> {
+    use crate::record::table_iter;
+    use vm::js_runtime::{IteratorPick, JsLeaf};
+    let Input::Slot(cursor_slot) = first else { return Ok(None) };
+    if args.len() != 1 { return Ok(None) }
+    let pair_slot = args.start;
+    let Some((class, IteratorPick::Entries, step)) = JsLeaf::iterator_step(runtime(rec), first.value(rec)) else {
+        return Ok(None);
+    };
+    if !Gc::<List>::exact(rec.value(pair_slot)).is_some_and(|pair| list::len(pair) == 2) {
+        return Ok(None);
+    }
+    let pair = rec.get(pair_slot)?;
+    if rec.ty(pair) != IrType::LIST { return Ok(None) }
+    let Some(it) = access::heap_ref(rec, cursor_slot)? else { return Ok(None) };
+    table_iter::guard_class(rec, it, class)?;
+    access::guard_dense_list(rec, pair)?;
+    let length = rec.emit(IrOp::FLOAD, IrType::I64, pair.0, crate::ir::Field::ListLen as u16)?;
+    let two = rec.ki64(2)?;
+    rec.guard(IrOp::EQ, length, two)?;
+    let Some(taken) = table_iter::take(rec, it, step, true)? else {
+        return rec.kval(Value::FALSE).map(Some);
+    };
+    let items = rec.emit(IrOp::FLOAD, IrType::PTR, pair.0, crate::ir::Field::ListItems as u16)?;
+    for (index, word) in (0_i64..).zip([taken.key, taken.value.expect("values loaded")]) {
+        let index = rec.ki64(index)?;
+        let at = access::aref(rec, items, index)?;
+        rec.emit(IrOp::ASTORE, IrType::NIL, at.0, word.0)?;
+        access::item_barrier(rec, pair, index, word)?;
+    }
+    taken.commit(rec)?;
+    rec.kval(Value::TRUE).map(Some)
 }
 
 /// A window body's fresh result with room for its source's length (`newResult(n)`): `NEWLIST

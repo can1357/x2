@@ -776,6 +776,9 @@ pub enum Intrinsic {
     JsDefineResultIndex,
     /// Trusted filter output writer: append the accepted value to the private result.
     JsAppendResult,
+    /// Trusted `Map`/`Set` `forEach` cursor step: the next entry of the private iterator into
+    /// the private `[key, value]` pair, `true`, or `false` at the end.
+    CollectionForEachStep,
     /// JavaScript `Array.prototype.at` on an exact dense array.
     ArrayAt,
     /// `%TypedArray%.prototype.at` on an in-bounds fixed-length numeric view.

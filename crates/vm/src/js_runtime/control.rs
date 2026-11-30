@@ -665,6 +665,104 @@ pub fn string_iterator_plan(rt: &Rt) -> Option<(Gc<Type>, Gc<Dict>, u32, Value)>
     Some((class, proto, slot, method))
 }
 
+/// What a trace needs to make, as the interpreter's `LoopIter` does, the binding of an exact
+/// `Map` or `Set` whose iteration runs no code ([`super::collections::plain_iteration`]): a
+/// fresh iterator over its table stepped natively ([`BINDING_NATIVE`]).
+#[derive(Clone, Copy, Debug)]
+pub struct TableLoopPlan {
+    /// Whether the collection is a `Map` (iterating its entries) or a `Set` (its values).
+    pub map: bool,
+    /// The collection's exact class, whose version pins its `@@iterator`.
+    pub class: Gc<Type>,
+    /// The iterator class: fields `JsLeaf::ITERATOR_*` inline, no slots.
+    pub iterator: Gc<Type>,
+    /// The binding class: fields [`BINDING_SOURCE`] … inline, no slots.
+    pub binding: Gc<Type>,
+    /// The iterator prototype, the entry index of its `next` and the builtin `next` there,
+    /// whose keys version and entry value the trace guards.
+    pub iter_proto: Gc<Dict>,
+    /// See [`Self::iter_proto`].
+    pub next: u32,
+    /// See [`Self::iter_proto`].
+    pub builtin: Value,
+}
+
+/// The [`TableLoopPlan`] of `value` when `LoopIter` of it makes a native binding of a fresh
+/// iterator without running code and its table exists; `None` otherwise.
+pub fn table_loop_plan(rt: &Rt, value: Value) -> Option<TableLoopPlan> {
+    let map = super::collections::plain_iteration(rt, value)?;
+    super::collections::trace_storage(rt, value, map)?;
+    let class = rt.type_of(value);
+    if class.version.get() == 0 {
+        return None;
+    }
+    let iterator = super::collections::trace_iterator_type(rt, map)?;
+    let binding = super::type_rt(rt, &BIND_TYPE)?;
+    let layout = instance::fresh_layout(binding)?;
+    if layout.fields_offset != abi::GcHeader::SIZE || layout.capacity != 0 {
+        return None;
+    }
+    let kind = if map { NativeKind::Map } else { NativeKind::Set };
+    let (iter_proto, next, builtin) = kind.next_slot(rt)?;
+    Some(TableLoopPlan { map, class, iterator, binding, iter_proto, next, builtin })
+}
+
+/// What a trace needs to make, as the interpreter's `LoopIter` does, the native binding of a
+/// `Map`/`Set` iterator ([`BINDING_NATIVE`]) whose own `@@iterator` answers itself without
+/// running code (`for (const k of map.keys())`).
+#[derive(Clone, Copy, Debug)]
+pub struct TableSelfPlan {
+    /// The iterator's exact class: fields `JsLeaf::ITERATOR_*` inline, no slots.
+    pub iterator: Gc<Type>,
+    /// The binding class: fields [`BINDING_SOURCE`] … inline, no slots.
+    pub binding: Gc<Type>,
+    /// The iterator family's prototype and its keys version, which pin its builtin `next`
+    /// (entry [`Self::next`], value [`Self::builtin`]) and its lack of an own `@@iterator`.
+    pub family: Gc<Dict>,
+    /// See [`Self::family`].
+    pub family_keys: u32,
+    /// See [`Self::family`].
+    pub next: u32,
+    /// See [`Self::family`].
+    pub builtin: Value,
+    /// `%IteratorPrototype%`, the family prototype's prototype, and its keys version, which
+    /// pin its `@@iterator` (entry [`Self::self_index`], the builtin [`Self::self_method`]).
+    pub parent: Gc<Dict>,
+    /// See [`Self::parent`].
+    pub parent_keys: u32,
+    /// See [`Self::parent`].
+    pub self_index: u32,
+    /// See [`Self::parent`].
+    pub self_method: Value,
+}
+
+/// The [`TableSelfPlan`] of `value` when `LoopIter` of it binds the `Map`/`Set` iterator
+/// itself natively without running code; `None` otherwise.
+pub fn table_self_plan(rt: &mut Rt, value: Value) -> Option<TableSelfPlan> {
+    if !super::collections::is_iterator(rt, value) || super::native_expando::storage(rt, value).is_some() {
+        return None;
+    }
+    let iterator = rt.type_of(value);
+    let map = super::collections::trace_iterator_type(rt, true) == Some(iterator);
+    if super::collections::trace_iterator_type(rt, map) != Some(iterator) {
+        return None;
+    }
+    let kind = if map { NativeKind::Map } else { NativeKind::Set };
+    let (family, family_keys, parent, parent_keys, self_index, self_method) = kind.self_proof(rt)?;
+    let (proto, next, builtin) = kind.next_slot(rt)?;
+    if proto != family {
+        return None;
+    }
+    let binding = super::type_rt(rt, &BIND_TYPE)?;
+    let layout = instance::fresh_layout(binding)?;
+    if layout.fields_offset != abi::GcHeader::SIZE || layout.capacity != 0 {
+        return None;
+    }
+    Some(TableSelfPlan {
+        iterator, binding, family, family_keys, next, builtin, parent, parent_keys, self_index, self_method,
+    })
+}
+
 /// An existing binding whose captured step is the builtin string step; its
 /// public `next` may already have changed without affecting its captured method.
 pub fn text_binding(rt: &Rt, value: Value) -> Option<(Gc<Type>, TextStep)> {
@@ -826,6 +924,12 @@ fn fresh_array_binding(rt: &mut Rt, items: Gc<List>) -> PyResult<Value> {
 /// Append a JS iterable to a fresh literal or argument array. A still-default dense
 /// list iterator cannot invoke user code, so its source can be copied in bulk.
 pub(crate) fn spread_into(rt: &mut Rt, target: Gc<List>, source: Value) -> PyResult<()> {
+    if let Some(map) = plain_table(rt, source) {
+        return super::collections::drain_plain(rt, source, map, |rt, value| list::append(rt, target, value));
+    }
+    if self_table_iterator(rt, source) {
+        return super::collections::drain_iterator(rt, source, |rt, value| list::append(rt, target, value));
+    }
     if let Some(binding) = quick_binding(rt, source) {
         return drain_binding(rt, binding?, |rt, value| list::append(rt, target, value));
     }
@@ -877,8 +981,29 @@ pub(super) fn for_each_value(
             Ok(())
         });
     }
+    if let Some(map) = plain_table(rt, source) {
+        // `method` is the collection's own builtin `@@iterator`, which `plain_table` checks.
+        return super::collections::drain_plain(rt, source, map, visit);
+    }
     let iterator = bind_start_method(rt, source, None, method)?;
     drain_binding(rt, iterator, visit)
+}
+
+/// Whether `source` is a `Map`/`Set` iterator that [`quick_binding`] binds natively without
+/// running code: no own properties, the builtin `@@iterator` answering itself and its
+/// family's builtin `next` ([`super::collections::drain_iterator`] steps it directly).
+fn self_table_iterator(rt: &mut Rt, source: Value) -> bool {
+    matches!(iterators::native_kind(rt, source), Some(kind @ (NativeKind::Map | NativeKind::Set))
+        if super::native_expando::storage(rt, source).is_none() && kind.iterates_itself(rt) && kind.pristine_next(rt))
+}
+
+/// Whether iterating `source` runs no code and makes a native binding of a fresh `Map`
+/// (`Some(true)`) or `Set` (`Some(false)`) iterator ([`super::collections::plain_iteration`],
+/// the builtin `next` in place), which [`super::collections::drain_plain`] walks without the
+/// iterator or binding.
+fn plain_table(rt: &Rt, source: Value) -> Option<bool> {
+    let map = super::collections::plain_iteration(rt, source)?;
+    (if map { NativeKind::Map } else { NativeKind::Set }).pristine_next(rt).then_some(map)
 }
 
 /// Visits the values of the binding `iterator` until it is done; a failed visit closes it.
@@ -1125,7 +1250,7 @@ pub(super) fn bind_close(rt: &mut Rt, state: Value) -> PyResult<()> {
 }
 
 
-fn iterator_close_source(rt: &mut Rt, iterator: Value) -> PyResult<()> {
+pub(super) fn iterator_close_source(rt: &mut Rt, iterator: Value) -> PyResult<()> {
     let close = get_prop(rt, iterator, state_rt(rt, &RETURN_NAME))?;
     if close.is_undefined() || close.is_none() {
         return Ok(());

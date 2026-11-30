@@ -17,8 +17,8 @@
 //! loop body's `UNPACK` targets when the interpreter fuses the two ([`fused_row`]; the loop
 //! is then anchored after its `UNPACK` header, jit.md §7); otherwise into a `NEWTUPLE` (the
 //! sink pass removes it when it does not escape). Other leaf-sourced rows use the
-//! `iter_next_leaf` helper. A JS `Map`/`Set` iterator steps through the
-//! `js_table_iter_entry` helper and loads the entry's words ([`js_collection_next`]).
+//! `iter_next_leaf` helper. A JS `Map`/`Set` iterator steps through its fields and its
+//! table's entries ([`js_collection_next`], [`super::table_iter`]).
 //! `GET_ITER` runs once before the loop and goes through `CALLG`; generators abort, other
 //! native iterators go through `CALLG`.
 
@@ -28,7 +28,7 @@ use objects::range::{self, RangeIter};
 use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, Rt, Type, TypeFlags};
 use vm::generator::{AnyGen, GenKind, GenState};
-use vm::js_runtime::{self, IteratorPick, JsLeaf};
+use vm::js_runtime::{self, JsLeaf};
 
 use super::access::{
     aref, as_wide, byte_at, bytes_len, gen_frame_guards, guard_type_is, heap_ref, k32, ki64, kptr,
@@ -38,7 +38,6 @@ use super::{
     Abort, AboveResult, FreshKind, Insn, IterCallKind, Pending, RecResult, Recorder, generic,
 };
 use crate::helpers::{self, ir_ok};
-use crate::helpers::natives;
 use crate::ir::ops::{NEWITER_RANGE, XLOAD_VALUE, XLOAD_WIDTH};
 use crate::ir::{Field, IrOp, IrRef, IrType};
 
@@ -323,20 +322,19 @@ pub(super) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
 }
 
-/// `ITER_NEXT` over a JS `Map`/`Set` iterator whose step takes an entry now
-/// ([`JsLeaf::iterator_plan`]): its exact class guarded, for `entries` the `NEWLIST` row
-/// first (the allocation precedes the step's store, jit-ir.md §6.2; sunk unless it escapes),
-/// then the `js_table_iter_entry` helper, its address guarded nonzero (the end, a hole, a
-/// table that moved its entries or another pick exit to the re-executed instruction, nothing
-/// moved), and the entry's words loaded right after it (nothing runs in between): the key,
-/// the value or the `[key, value]` row to A. `Ok(false)` with nothing emitted otherwise.
+/// `ITER_NEXT` over a JS `Map`/`Set` iterator whose next step a trace takes in IR
+/// ([`JsLeaf::iterator_step`]), or over the native binding state stepping one: the binding's
+/// class and kind guarded and its source loaded, the iterator's class guarded, then the step
+/// ([`super::table_iter::step`]): its item to A, or at the end the loop's exit
+/// (`Pending::IterEnd`, A not written; a binding then becomes done as the interpreter leaves
+/// it). `Ok(false)` with nothing emitted otherwise.
 fn js_collection_next(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
     let observed = rec.value(insn.b);
     let rt = runtime(rec);
     // A `for … of` loop steps a `Map`/`Set` iterator through a native binding state.
     let binding = js_runtime::native_binding(rt, observed);
     let iterator = binding.map_or(observed, |(_, source)| source);
-    let Some((class, pick)) = JsLeaf::iterator_plan(rt, iterator) else {
+    let Some((class, pick, step)) = JsLeaf::iterator_step(rt, iterator) else {
         return Ok(false);
     };
     let Some(state) = heap_ref(rec, insn.b)? else {
@@ -346,37 +344,18 @@ fn js_collection_next(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
         Some((binding_class, _)) => binding_source(rec, state, binding_class)?,
         None => state,
     };
-    guard_type_is(rec, it, class)?;
-    let row = match pick {
-        IteratorPick::Entries => Some(rec.emit(IrOp::NEWLIST, IrType::LIST.guarded(), 2, 0)?),
-        IteratorPick::Keys | IteratorPick::Values => None,
-    };
-    let mode = ki64(rec, pick as i64)?;
-    let entry = helpers::call(rec, natives::JS_TABLE_ITER_ENTRY, &[it, mode])?;
-    let declined = kptr(rec, 0)?;
-    rec.guard(IrOp::NE, entry, declined)?;
-    let [_, key_offset, value_offset, _] = JsLeaf::ITERATOR_ENTRY_LAYOUT;
-    let mut word = |offset| -> RecResult<IrRef> {
-        let offset = ki64(rec, offset)?;
-        let at = rec.emit(IrOp::ADD, IrType::PTR, entry.0, offset.0)?;
-        rec.emit(IrOp::XLOAD, IrType::VAL, at.0, XLOAD_VALUE | XLOAD_WORD)
-    };
-    let item = match (pick, row) {
-        (IteratorPick::Keys, _) => word(key_offset)?,
-        (IteratorPick::Values, _) => word(value_offset)?,
-        (IteratorPick::Entries, row) => {
-            let row = row.expect("an entries step allocates its row");
-            let words = [word(key_offset)?, word(value_offset)?];
-            let items = rec.emit(IrOp::FLOAD, IrType::PTR, row.0, Field::ListItems as u16)?;
-            for (index, value) in (0_i64..).zip(words) {
-                let index = ki64(rec, index)?;
-                let at = aref(rec, items, index)?;
-                rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
+    super::table_iter::guard_class(rec, it, class)?;
+    match super::table_iter::step(rec, it, pick, step)? {
+        Some(item) => rec.set(insn.a, item),
+        None => {
+            if binding.is_some() {
+                let kind_at = rec.emit(IrOp::IREF, IrType::PTR, state.0, js_runtime::BINDING_KIND as u16)?;
+                let done = kval(rec, Value::int(js_runtime::BINDING_DONE).expect("small"))?;
+                rec.emit(IrOp::ISTORE, IrType::NIL, kind_at.0, done.0)?;
             }
-            row
+            rec.pending = Pending::IterEnd;
         }
-    };
-    rec.set(insn.a, item);
+    }
     Ok(true)
 }
 

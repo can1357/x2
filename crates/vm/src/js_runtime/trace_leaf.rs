@@ -9,6 +9,7 @@ use objects::{Gc, MethodDef, PyResult, Rt, Type};
 use super::{collections, globals, protos, weak_collections};
 
 pub use super::collections::Pick as IteratorPick;
+use super::collections::TableStep;
 
 /// A supported JS builtin, identified by its immutable definition, not a property name.
 #[allow(missing_docs)]
@@ -560,27 +561,42 @@ impl JsLeaf {
         collections::iterator_next(rt, iterator)
     }
 
-    /// For a `Map`/`Set` iterator whose next step a trace can take in IR
-    /// ([`Self::iterator_entry`], then the entry's words at [`Self::ITERATOR_ENTRY_LAYOUT`]):
-    /// its exact class, which the trace guards, and what it yields.
-    pub fn iterator_plan(rt: &Rt, iterator: Value) -> Option<(Gc<Type>, IteratorPick)> {
-        collections::trace_iterator_plan(rt, iterator)
+    /// The class of the `Map` (`map`) or `Set` iterators a trace makes in IR (fields
+    /// `ITERATOR_*` inline, no slots); `None` before the first one exists.
+    pub fn iterator_type(rt: &Rt, map: bool) -> Option<Gc<Type>> {
+        collections::trace_iterator_type(rt, map)
     }
 
-    /// Entry stride and offsets of the key, value and hash words of an
-    /// [`Self::iterator_entry`] address.
+    /// For a `Map`/`Set` iterator whose next step a trace can take in IR: its exact class
+    /// (fields `ITERATOR_*` inline, no slots), what it yields and what the step does
+    /// ([`collections::trace_table_step`]).
+    pub fn iterator_step(rt: &Rt, iterator: Value) -> Option<(Gc<Type>, IteratorPick, TableStep)> {
+        collections::trace_table_step(rt, iterator)
+    }
+
+    /// Entry stride and offsets of the key, value and hash words of an entry, at
+    /// `entries + position * stride` (`entries` at [`Self::TABLE_ENTRIES_OFFSET`]).
     pub const ITERATOR_ENTRY_LAYOUT: [i64; 4] = collections::TRACE_ENTRY_LAYOUT;
-
-    /// One step of a `Map`/`Set` iterator yielding `pick` (an [`IteratorPick`] as `i64`):
-    /// the address of the entry passed, or 0 with nothing changed when the step needs the
-    /// interpreter. The entry stays valid until its table next changes.
-    ///
-    /// # Safety
-    /// `iterator` is of the exact class [`Self::iterator_plan`] gave.
-    pub unsafe fn iterator_entry(iterator: Value, pick: i64) -> usize {
-        // SAFETY: caller contract.
-        unsafe { collections::trace_iterator_entry(iterator, pick) }
-    }
+    /// Offset of an entry's `u64` sequence number in [`Self::ITERATOR_ENTRY_LAYOUT`]'s terms:
+    /// a step past the entry leaves the iterator's sequence number one more.
+    pub const ITERATOR_ENTRY_SEQ: i64 = collections::TRACE_ENTRY_SEQ_OFFSET;
+    /// Byte offset of a guarded table's entry count (holes included, native-sized).
+    pub const TABLE_COUNT_OFFSET: i64 = collections::TABLE_COUNT_OFFSET;
+    /// Byte offset of a guarded table's `u64` epoch: an iterator's position is valid while its
+    /// epoch field equals it.
+    pub const TABLE_EPOCH_OFFSET: i64 = collections::TABLE_EPOCH_OFFSET;
+    /// Field of a `Map`/`Set` iterator holding its table, `None` once it is done.
+    pub const ITERATOR_TABLE: u32 = collections::ITER_TABLE;
+    /// Field of a `Map`/`Set` iterator holding its entry position (an int).
+    pub const ITERATOR_POS: u32 = collections::ITER_POS;
+    /// Field of a `Map`/`Set` iterator holding its sequence number (an int).
+    pub const ITERATOR_SEQ: u32 = collections::ITER_SEQ;
+    /// Field of a `Map`/`Set` iterator holding the epoch its position is valid in (an int).
+    pub const ITERATOR_EPOCH: u32 = collections::ITER_EPOCH;
+    /// Field of a `Map`/`Set` iterator holding its [`IteratorPick`] (an int).
+    pub const ITERATOR_PICK: u32 = collections::ITER_PICK;
+    /// Field of a `Map`/`Set` iterator counting the items it yielded (an int).
+    pub const ITERATOR_STEPS: u32 = collections::ITER_STEPS;
 }
 
 /// A primitive whose ToNumber/ToString cannot invoke a JS or Python callback.

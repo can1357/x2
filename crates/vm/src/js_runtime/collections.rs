@@ -8,13 +8,10 @@
 
 mod table;
 
-use std::cell::Cell;
-
 use abi::{Thread, Value};
-use gc::Tracer;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
-use objects::native::{self, NativeObject};
+use objects::native;
 use objects::string::{self, Str};
 use objects::typeobj::{IterNextFn, Type};
 use objects::{
@@ -88,11 +85,13 @@ fn make_private_type(rt: &mut Rt, key: &'static TypeKey) -> PyResult<Gc<Type>> {
     };
     let base = rt.ty(BuiltinType::Object);
     let create = if tag.is_some() { super::native_expando::new_type } else { typeops::new_static_type };
+    // An iterator keeps its state in inline fields a trace can read, write and sink.
+    let layout = if tag.is_some() { instance::layout(ITER_FIELDS) } else { native::layout(0) };
     let ty = create(rt, &typeops::StaticTypeSpec {
         name,
         module: "js",
         doc: None,
-        layout: native::layout(0),
+        layout,
         flags: TypeFlags::NONE,
         methods: if tag.is_some() { ITERATOR_METHODS } else { &[] },
     }, &[base])?;
@@ -140,6 +139,14 @@ pub(super) fn install_symbols(rt: &mut Rt) -> PyResult<()> {
 /// or `Set` (its `values()`) without own properties (which also excludes a changed
 /// prototype) whose class still holds its builtin `@@iterator`. `None` for any other value.
 pub(super) fn plain_iterator(rt: &mut Rt, value: Value) -> Option<PyResult<Value>> {
+    let map = plain_iteration(rt, value)?;
+    Some(new_iterator(rt, value, if map { Pick::Entries } else { Pick::Values }))
+}
+
+/// Whether getting the iterator of `value` runs no code ([`plain_iterator`]): `Some(true)` for
+/// such a `Map`, `Some(false)` for a `Set`, `None` for any other value. The class's version
+/// pins the `@@iterator` it checks.
+pub(super) fn plain_iteration(rt: &Rt, value: Value) -> Option<bool> {
     if !value.is_obj() {
         return None;
     }
@@ -157,10 +164,16 @@ pub(super) fn plain_iterator(rt: &mut Rt, value: Value) -> Option<PyResult<Value
     // Each class is its own prototype: its namespace holds `@@iterator` before any base.
     let key = super::symbols::iterator(rt, false);
     let method = dict::lookup_fast(rt, super::type_namespace(ty), key)??;
-    if method != super::state_rt(rt, original) {
-        return None;
-    }
-    Some(new_iterator(rt, value, if map { Pick::Entries } else { Pick::Values }))
+    (method == super::state_rt(rt, original)).then_some(map)
+}
+
+/// The class of the `Map` (`map`) or `Set` iterators when it exists and keeps its fields at
+/// the fixed offsets of a class without inline slots, which a trace that makes or steps one
+/// relies on.
+pub(super) fn trace_iterator_type(rt: &Rt, map: bool) -> Option<Gc<Type>> {
+    let class = type_rt(rt, if map { &MAP_ITERATOR_TYPE } else { &SET_ITERATOR_TYPE })?;
+    let layout = instance::fresh_layout(class)?;
+    (layout.capacity == 0 && layout.fields_offset == abi::GcHeader::SIZE).then_some(class)
 }
 
 /// Whether `value` is a native `Map`/`Set` iterator, stepped without its JS `next`.
@@ -539,10 +552,10 @@ static FOR_EACH_STEP: MethodDef =
         args: &[SigArg::Value, SigArg::Value],
         ret: SigRet::Value,
         effects: SigEffects::WRITES.union(SigEffects::THROWS).union(SigEffects::ALLOCATES),
-    });
+    }).as_intrinsic(objects::Intrinsic::CollectionForEachStep);
 
 fn for_each_step(rt: &mut Rt, _: Value, cursor: Value, pair: Value) -> PyResult<Value> {
-    let iterator = iterator_of(rt, &cursor)?;
+    let iterator = iterator_of(rt, cursor)?;
     let pair = Gc::<List>::exact(pair)
         .filter(|list| list::len(*list) == 2)
         .ok_or_else(|| type_error(rt, "Expected an internal collection entry pair"))?;
@@ -624,22 +637,23 @@ pub enum Pick {
     Entries,
 }
 
-/// A live `Map`/`Set` iterator: it sees entries added before it reaches them and skips
-/// deleted ones; once exhausted it stays done.
-struct Iter {
-    table: Value,
-    pick: Pick,
-    cursor: Cell<Cursor>,
-    done: Cell<bool>,
-}
-
-// SAFETY: `trace` reports the only GC edge, the table, which is never reassigned; the cells
-// hold plain data; dropping frees nothing.
-unsafe impl NativeObject for Iter {
-    fn trace(&self, tracer: &mut Tracer) {
-        tracer.value(self.table);
-    }
-}
+/// Fields of a live `Map`/`Set` iterator, an instance of its class with no inline slots: it
+/// sees entries added before it reaches them and skips deleted ones; once exhausted it stays
+/// done. Its cursor is the table position, sequence number and epoch of [`Cursor::parts`].
+///
+/// The table it walks, `None` once it is exhausted.
+pub const ITER_TABLE: u32 = 0;
+/// The cursor's entry position (an int).
+pub const ITER_POS: u32 = 1;
+/// The cursor's sequence number: one more than the last entry's passed (an int).
+pub const ITER_SEQ: u32 = 2;
+/// The table epoch the position is valid in (an int).
+pub const ITER_EPOCH: u32 = 3;
+/// What it yields, a [`Pick`] (an int).
+pub const ITER_PICK: u32 = 4;
+/// The items it has yielded (an int).
+pub const ITER_STEPS: u32 = 5;
+const ITER_FIELDS: u16 = 6;
 
 pub(super) static ITERATOR_METHODS: &[MethodDef] = &[
     MethodDef::method("__iter__", NativeFn::NoArgs(iterator_iter)),
@@ -657,61 +671,130 @@ pub(super) fn new_iterator(rt: &mut Rt, this: Value, pick: Pick) -> PyResult<Val
 fn alloc_iterator(rt: &mut Rt, table: Value, map: bool, pick: Pick) -> PyResult<Value> {
     let ty = private_type(rt, if map { &MAP_ITERATOR_TYPE } else { &SET_ITERATOR_TYPE })?;
     let cursor = table::of(&table).start();
-    let iterator = Iter { table, pick, cursor: Cell::new(cursor), done: Cell::new(false) };
-    // SAFETY: the iterator's only edge, `table`, is a `Value` held inline in the payload.
-    unsafe { native::alloc_direct(rt, ty, iterator) }
+    let iterator = abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, table);
+        instance::new(rt, ty)
+    })?;
+    instance::set_field(rt, iterator, ITER_TABLE, table);
+    let it = Iter(iterator);
+    it.store(cursor);
+    it.set_word(ITER_PICK, int_value(pick as i64));
+    it.set_word(ITER_STEPS, int_value(0));
+    Ok(iterator)
 }
 
-/// The iterator payload of `this`.
-fn iterator_of<'v>(rt: &mut Rt, this: &'v Value) -> PyResult<&'v Iter> {
-    native::get::<Iter>(this).ok_or_else(|| type_error(rt, "not a Map or Set iterator"))
+/// A `Map`/`Set` iterator ([`is_iterator`]), its fields read and written in place: an
+/// instance of its class, which has [`ITER_FIELDS`] fields.
+#[derive(Clone, Copy)]
+struct Iter(Value);
+
+impl Iter {
+    /// `value` as a `Map`/`Set` iterator, when it is one.
+    fn of(rt: &Rt, value: Value) -> Option<Self> {
+        is_iterator(rt, value).then_some(Self(value))
+    }
+
+    fn word(self, field: u32) -> Value {
+        // SAFETY: an iterator's class has `ITER_FIELDS` fields (`Self` holds only iterators).
+        unsafe { instance::field_unchecked(self.0, field) }
+    }
+
+    /// Stores an immediate in field `field`: no barrier is needed.
+    fn set_word(self, field: u32, value: Value) {
+        // SAFETY: as in `word`; every caller stores an int, a float or `None`.
+        unsafe { instance::set_immediate_field_unchecked(self.0, field, value) }
+    }
+
+    /// The table it walks, `None` once it is done.
+    fn table(self) -> Value {
+        self.word(ITER_TABLE)
+    }
+
+    fn cursor(self) -> Cursor {
+        let word = |field| self.word(field).as_int().max(0) as u64;
+        Cursor::from_parts(word(ITER_POS) as usize, word(ITER_SEQ), word(ITER_EPOCH))
+    }
+
+    fn store(self, cursor: Cursor) {
+        let (pos, seq, epoch) = cursor.parts();
+        self.set_word(ITER_POS, int_value(pos as i64));
+        self.set_word(ITER_SEQ, int_value(seq as i64));
+        self.set_word(ITER_EPOCH, int_value(epoch as i64));
+    }
+
+    fn pick(self) -> Pick {
+        match self.word(ITER_PICK).as_int() {
+            0 => Pick::Keys,
+            1 => Pick::Values,
+            _ => Pick::Entries,
+        }
+    }
+
+    fn steps(self) -> i64 {
+        self.word(ITER_STEPS).as_int()
+    }
+
+    /// Records a step past an entry to `cursor`, the `steps`-th item.
+    fn advance(self, cursor: Cursor, steps: i64) {
+        self.store(cursor);
+        self.set_word(ITER_STEPS, int_value(steps));
+    }
+
+    /// The entry it passes next, advancing it; `None`, marking it done, at the end.
+    fn next_entry(self, rt: &mut Rt) -> Option<(Value, Value)> {
+        let table = self.table();
+        if table.is_none() {
+            return None;
+        }
+        let mut cursor = self.cursor();
+        let Some(entry) = table::of(&table).next(rt, table, &mut cursor) else {
+            self.set_word(ITER_TABLE, Value::NONE);
+            return None;
+        };
+        self.advance(cursor, self.steps() + 1);
+        Some(entry)
+    }
+}
+
+/// `this` when it is a `Map`/`Set` iterator, else the `TypeError` of a foreign receiver.
+fn iterator_of(rt: &mut Rt, this: Value) -> PyResult<Iter> {
+    Iter::of(rt, this).ok_or_else(|| type_error(rt, "not a Map or Set iterator"))
 }
 
 fn iterator_iter(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    iterator_of(rt, &this)?;
-    Ok(this)
-}
-
-impl Iter {
-    fn next_entry(&self, rt: &mut Rt) -> Option<(Value, Value)> {
-        if self.done.get() {
-            return None;
-        }
-        let mut cursor = self.cursor.get();
-        let Some(entry) = table::of(&self.table).next(rt, self.table, &mut cursor) else {
-            self.done.set(true);
-            return None;
-        };
-        self.cursor.set(cursor);
-        Some(entry)
-    }
+    iterator_of(rt, this).map(|it| it.0)
 }
 
 /// Try one nonallocating entry step. Misses (including holes, compaction and the end)
 /// do not advance the cursor: normal `iterator_step` reconciles it against the live table.
 pub(super) fn next_entry_pair(rt: &Rt, this: Value) -> Option<(Value, Value)> {
-    if !is_iterator(rt, this) { return None }
-    let iterator = native::get::<Iter>(&this)?;
-    if iterator.pick != Pick::Entries || iterator.done.get() {
+    let it = Iter::of(rt, this).filter(|it| it.pick() == Pick::Entries)?;
+    let table = it.table();
+    if table.is_none() {
         return None;
     }
-    let mut cursor = iterator.cursor.get();
-    let pair = table::of(&iterator.table).pair_step(&mut cursor)?;
-    iterator.cursor.set(cursor);
+    let mut cursor = it.cursor();
+    let pair = table::of(&table).pair_step(&mut cursor)?;
+    it.advance(cursor, it.steps() + 1);
     Some(pair)
+}
+
+/// The item of the entry `(key, value)` an iterator yielding `pick` passed.
+fn item(rt: &mut Rt, pick: Pick, (key, value): (Value, Value)) -> PyResult<Value> {
+    match pick {
+        Pick::Keys => Ok(key),
+        Pick::Values => Ok(value),
+        Pick::Entries => list::from_slice(rt, &[key, value]),
+    }
 }
 
 /// The iterator's next item, `None` once exhausted.
 fn iterator_step(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
-    let iterator = iterator_of(rt, &this)?;
-    let Some((key, value)) = iterator.next_entry(rt) else {
-        return Ok(None);
-    };
-    Ok(Some(match iterator.pick {
-        Pick::Keys => key,
-        Pick::Values => value,
-        Pick::Entries => list::from_slice(rt, &[key, value])?,
-    }))
+    let it = iterator_of(rt, this)?;
+    match it.next_entry(rt) {
+        Some(entry) => item(rt, it.pick(), entry).map(Some),
+        None => Ok(None),
+    }
 }
 
 fn iterator_dunder_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -734,27 +817,129 @@ pub(super) fn iterator_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
 /// # Errors
 /// Allocation failure.
 pub(super) fn preview_entries(rt: &mut Rt, value: Value) -> PyResult<Option<Value>> {
-    if !is_iterator(rt, value) {
+    let Some(it) = Iter::of(rt, value) else {
         return Ok(None);
-    }
-    let iterator = iterator_of(rt, &value)?;
-    let (table, pick, cursor, done) = (iterator.table, iterator.pick, iterator.cursor.get(), iterator.done.get());
-    let map = type_rt(rt, &MAP_ITERATOR_TYPE) == Some(rt.type_of(value));
-    let copy = alloc_iterator(rt, table, map, pick)?;
-    abi::rooted(rt, 3, |rt, roots| {
+    };
+    let pick = it.pick();
+    let ty = rt.type_of(value);
+    abi::rooted(rt, 4, |rt, roots| {
+        roots.set(3, value);
+        let copy = instance::new(rt, ty)?;
         roots.set(0, copy);
-        let copied = iterator_of(rt, &copy)?;
-        copied.cursor.set(cursor);
-        copied.done.set(done);
+        for field in [ITER_TABLE, ITER_POS, ITER_SEQ, ITER_EPOCH, ITER_PICK, ITER_STEPS] {
+            let word = instance::field(rt, roots[3], field);
+            instance::set_field(rt, copy, field, word);
+        }
         let items = list::with_capacity(rt, 0)?;
         roots.set(1, items.value(rt));
-        while let Some(item) = iterator_step(rt, copy)? {
+        while let Some(item) = iterator_step(rt, roots[0])? {
             roots.set(2, item);
             list::append(rt, items, item)?;
         }
         let key_value = Value::from_bool(matches!(pick, Pick::Entries));
         list::from_slice(rt, &[items.value(rt), key_value]).map(Some)
     })
+}
+
+/// Visits what a loop draining the native binding of a fresh iterator of the `Map` (`map`:
+/// its `[key, value]` entries) or `Set` (its values) `source` visits, stepping a cursor over
+/// its table instead: it follows the same live entries, additions and deletions `visit` makes
+/// included. The iterator, which nothing could see before, is made only when `visit` fails:
+/// at the position reached, to be closed as the binding's would be before the error rethrows.
+///
+/// # Errors
+/// Allocation failure; `visit`'s error.
+pub(super) fn drain_plain(
+    rt: &mut Rt,
+    source: Value,
+    map: bool,
+    mut visit: impl FnMut(&mut Rt, Value) -> PyResult<()>,
+) -> PyResult<()> {
+    let table = storage(rt, source)?;
+    let pick = if map { Pick::Entries } else { Pick::Values };
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, table);
+        let mut cursor = table::of(&table).start();
+        let mut steps = 0;
+        while let Some(entry) = table::of(&table).next(rt, table, &mut cursor) {
+            steps += 1;
+            let item = item(rt, pick, entry)?;
+            roots.set(1, item);
+            if visit(rt, item).is_err() {
+                roots.set(1, rt.take_exception());
+                if let Ok(iterator) = alloc_iterator(rt, table, map, pick) {
+                    Iter(iterator).advance(cursor, steps);
+                    let _ = super::control::iterator_close_source(rt, iterator);
+                }
+                rt.clear_exception();
+                return Err(rt.raise_value(roots[1]));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Visits the items the `Map`/`Set` iterator `iterator` still yields, as a loop draining its
+/// native binding does, with `visit` running no guest code (a spread's append): its cursor
+/// steps in a local and the iterator's fields are written once, at the end, or before it is
+/// closed when `visit` fails. A step's own failure (allocating an entry row) leaves the
+/// iterator where that step left it, as the binding's step would.
+///
+/// # Errors
+/// Allocation failure; `visit`'s error.
+pub(super) fn drain_iterator(
+    rt: &mut Rt,
+    iterator: Value,
+    mut visit: impl FnMut(&mut Rt, Value) -> PyResult<()>,
+) -> PyResult<()> {
+    let it = iterator_of(rt, iterator)?;
+    let table = it.table();
+    if table.is_none() {
+        return Ok(());
+    }
+    let pick = it.pick();
+    abi::rooted(rt, 2, |rt, roots| {
+        // The iterator holds the table.
+        roots.set(0, iterator);
+        let mut cursor = it.cursor();
+        let mut steps = it.steps();
+        while let Some(entry) = table::of(&table).next(rt, table, &mut cursor) {
+            steps += 1;
+            let item = item(rt, pick, entry).inspect_err(|_| it.advance(cursor, steps))?;
+            roots.set(1, item);
+            if visit(rt, item).is_err() {
+                it.advance(cursor, steps);
+                roots.set(1, rt.take_exception());
+                let _ = super::control::iterator_close_source(rt, iterator);
+                rt.clear_exception();
+                return Err(rt.raise_value(roots[1]));
+            }
+        }
+        it.set_word(ITER_STEPS, int_value(steps));
+        it.set_word(ITER_TABLE, Value::NONE);
+        Ok(())
+    })
+}
+
+/// The items the `Map`/`Set` iterator `it` (or the native binding stepping one) has yielded,
+/// `None` for any other value: one more per item, unchanged by the step that ends it.
+/// Loop-progress heuristics read it.
+pub fn table_iterator_steps(rt: &Rt, it: Value) -> Option<usize> {
+    let it = super::control::native_binding(rt, it).map_or(it, |(_, source)| source);
+    Iter::of(rt, it).map(|it| it.steps().max(0) as usize)
+}
+
+/// The items the `Map`/`Set` iterator `it` (or the native binding stepping one) will still
+/// yield unless its table changes (no step runs guest code), 0 once it is done; `None` for any
+/// other value, or when only a walk over the holes ahead of it could tell.
+pub fn table_iterator_left(rt: &Rt, it: Value) -> Option<usize> {
+    let it = super::control::native_binding(rt, it).map_or(it, |(_, source)| source);
+    let it = Iter::of(rt, it)?;
+    let table = it.table();
+    if table.is_none() {
+        return Some(0);
+    }
+    table::of(&table).left(it.cursor())
 }
 
 /// Whether `value` is a JS `Map`.
@@ -931,20 +1116,50 @@ pub(super) fn trace_iterator_class(rt: &Rt, this: Value) -> Option<Gc<Type>> {
     is_iterator(rt, this).then(|| rt.type_of(this))
 }
 
-/// What a trace step of the `Map`/`Set` iterator `this` yields when
-/// [`trace_iterator_entry`] takes an entry now: its exact class (the trace guards it) and pick.
-pub(super) fn trace_iterator_plan(rt: &Rt, this: Value) -> Option<(Gc<Type>, Pick)> {
-    if !is_iterator(rt, this) {
-        return None;
-    }
-    let iterator = native::get::<Iter>(&this)?;
-    let steps = !iterator.done.get() && table::of(&iterator.table).trace_steps(iterator.cursor.get());
-    steps.then(|| (rt.type_of(this), iterator.pick))
+/// What the next step of a `Map`/`Set` iterator does, for a trace that takes it in IR.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TableStep {
+    /// It yields the live entry at its position.
+    Item,
+    /// Its position is past the last entry: it ends (and drops its table).
+    End,
+    /// It is already done.
+    Done,
 }
 
-/// Entry stride and offsets of the key, value and hash words of the entry address
-/// [`trace_iterator_entry`] returns.
+/// The exact class, pick and next step of the `Map`/`Set` iterator `this` when a trace can
+/// take that step in IR: its fields at the fixed offsets of a class without inline slots,
+/// and its cursor valid in its table's epoch, standing on a live entry or past the last one.
+/// `None` otherwise (a hole or a compacted table needs the interpreter's step).
+pub(super) fn trace_table_step(rt: &Rt, this: Value) -> Option<(Gc<Type>, Pick, TableStep)> {
+    let it = Iter::of(rt, this)?;
+    let class = rt.type_of(this);
+    if trace_iterator_type(rt, type_rt(rt, &MAP_ITERATOR_TYPE) == Some(class)) != Some(class) {
+        return None;
+    }
+    let pick = it.pick();
+    let table = it.table();
+    if table.is_none() {
+        return Some((class, pick, TableStep::Done));
+    }
+    let step = table::of(&table).trace_position(it.cursor())?;
+    Some((class, pick, if step { TableStep::Item } else { TableStep::End }))
+}
+
+/// Entry stride and offsets of the key, value and hash words of an entry, from
+/// [`TABLE_ENTRIES_OFFSET`]'s buffer address plus the position times the stride.
 pub(super) const TRACE_ENTRY_LAYOUT: [i64; 4] = table::TRACE_ENTRY_LAYOUT;
+
+/// Offset of an entry's sequence number word (`u64`) in [`TRACE_ENTRY_LAYOUT`]'s terms.
+pub(super) const TRACE_ENTRY_SEQ_OFFSET: i64 = table::TRACE_ENTRY_SEQ_OFFSET;
+
+/// The entry count (holes included) of a guarded private table, as a byte offset from its
+/// GC header: a cursor position at or past it ends the walk.
+pub(super) const TABLE_COUNT_OFFSET: i64 = Table::COUNT_OFFSET;
+
+/// The `u64` epoch of a guarded private table, as a byte offset from its GC header: a
+/// cursor's position is valid while it equals the cursor's epoch.
+pub(super) const TABLE_EPOCH_OFFSET: i64 = Table::EPOCH_OFFSET;
 
 /// The live count of a guarded private table, as a byte offset from its GC header.
 pub(super) const TABLE_LIVE_OFFSET: i64 = Table::LIVE_OFFSET;
@@ -955,27 +1170,6 @@ pub(super) const TABLE_HEAD_OFFSET: i64 = Table::HEAD_OFFSET;
 
 /// The entry buffer address of a guarded private table, as a byte offset from its GC header.
 pub(super) const TABLE_ENTRIES_OFFSET: i64 = Table::ENTRIES_OFFSET;
-
-/// One step of the iterator `this` yielding `pick` (a [`Pick`] as `i64`): the address of the entry it passes, or 0,
-/// with nothing changed, when the step needs the interpreter (another pick, the end, a hole,
-/// a table that moved its entries). The entry is valid until the table next changes.
-///
-/// # Safety
-/// `this` is of the exact class [`trace_iterator_plan`] gave.
-pub(super) unsafe fn trace_iterator_entry(this: Value, pick: i64) -> usize {
-    // SAFETY: caller contract; only `alloc_iterator` instantiates the iterator classes.
-    let iterator = unsafe { native::get_unchecked::<Iter>(&this) };
-    if iterator.done.get() || iterator.pick as i64 != pick {
-        return 0;
-    }
-    let mut cursor = iterator.cursor.get();
-    // SAFETY: an iterator's table is always a storage table.
-    let Some(address) = unsafe { guarded(&iterator.table) }.trace_step(&mut cursor) else {
-        return 0;
-    };
-    iterator.cursor.set(cursor);
-    address
-}
 
 /// The table of `storage`.
 ///

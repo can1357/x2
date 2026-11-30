@@ -56,6 +56,7 @@ mod slice_use;
 mod split_count;
 mod split_join;
 mod str_order;
+mod table_iter;
 mod unstable;
 
 use core::any::Any;

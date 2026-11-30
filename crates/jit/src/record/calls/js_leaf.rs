@@ -376,6 +376,21 @@ fn on_table(
             .is_some_and(|size| size.is_int() && size.as_int() == 0);
         iter_first::producer(rec, insn, table, leaf == MapValues, empty);
     }
+    let pick = match leaf {
+        MapKeys | SetKeys => Some(vm::js_runtime::IteratorPick::Keys),
+        MapValues => Some(vm::js_runtime::IteratorPick::Values),
+        MapEntries | SetEntries => Some(vm::js_runtime::IteratorPick::Entries),
+        _ => None,
+    };
+    if let Some(pick) = pick
+        && let Some(class) = JsLeaf::iterator_type(runtime(rec), matches!(leaf, MapKeys | MapValues | MapEntries))
+        && !runtime(rec).heap().alloc_observed()
+    {
+        // A fresh iterator as the interpreter makes one, which the sink pass removes when
+        // only the trace's steps see it: no allocation observer may miss it.
+        helpers::guard_unobserved_allocs(rec)?;
+        return crate::record::table_iter::make(rec, table, class, pick);
+    }
     let [a0, a1] = operands(rec, args)?;
     let result = helpers::call(rec, id, &[selector, table, a0, a1])?;
     if !matches!(leaf, MapSet | SetAdd | WeakMapSet | WeakSetAdd) {

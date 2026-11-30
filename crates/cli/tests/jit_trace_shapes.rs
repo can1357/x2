@@ -529,6 +529,17 @@ fn javascript_array_destructuring_traces() {
     assert!(!listing.contains("CALLG"), "a generic step:\n{listing}");
 }
 
+/// `for … of` over Map/Set iterators steps the table in IR: no generic interpreter step and
+/// no call steps an iterator.
+#[test]
+fn javascript_map_set_loops_step_in_ir() {
+    let listing = ir_listing(data!("jit_shape_map_set_loops.js"));
+    assert!(listing.lines().any(|line| line == "2970000 1980000"), "{listing}");
+    for call in ["CALLG", "call:js_table_iter"] {
+        assert!(!listing.contains(call), "{call} in a Map/Set loop:\n{listing}");
+    }
+}
+
 /// Starred unpacking of lists and tuples records without a generic interpreter step, and a
 /// list growing keeps its slice right.
 #[test]

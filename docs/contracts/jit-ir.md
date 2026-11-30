@@ -473,6 +473,7 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | | `ITER_NEXT_LIST ITER_NEXT_TUPLE` | P13: `FLOAD seqit.sequence` (UNBOX list/tuple), `FLOAD seqit.index`, length guard, `ALOAD`, `FSTORE seqit.index` +1 |
 | | `ITER_NEXT_STR` (one-byte str) | `FLOAD seqit.sequence` (typed `str`, guarded: a released iterator exits), `FLOAD seqit.index`, `ABC str.length`, `str.state & (6 \| Str::PREFIX_FLAG) == 0` (one-byte units held inline: wide strs and append-buffer prefixes exit, even under an ASCII iterator); unit = `XLOAD u8 [FREF str.data + index]`, item = guarded `str` `ALOAD` of the runtime's shared one-character str table (`KPTR rt.consts.latin1_chars`, filled at start-up, never changed) at the unit; `FSTORE seqit.index` +1 after every guard. Recorded exhausted or over a wider str: the `str_next` helper |
 | | `ITER_NEXT_NATIVE ITER_NEXT_STR` | exact `enumerate`/`zip` over list/tuple/small-range iterators: inlined, every guard (each source's exhaustion, the count's int guard and `ADDOV`) before every store (each leaf's index, the count), snapshot pc = the `ITER_NEXT`; the row as `NEWTUPLE` + `ASTORE`s when the jump target is a matching `UNPACK`, else `iter_next_leaf`; fused (below): no tuple; other natives: G |
+| | `ITER_NEXT ITER_NEXT_NATIVE` (JS `Map`/`Set` iterator, or the native binding stepping one) | iterator class guarded (none for its own `NEWOBJ`), binding class and `BINDING_NATIVE` kind guarded; `ILOAD` table (`None` = done: guarded, the loop exits); guard the iterator's epoch field = the table's epoch word; position vs. the table's entry count: past it, `ISTORE` table `None` (and binding kind `DONE`) and exit the loop; else `ABC`, the entry's key `XLOAD` guarded not `UNBOUND` (a hole exits; the interpreter re-finds the position), value and sequence words, then `ISTORE` position+1, sequence+1, steps+1; an `entries` item is a `NEWLIST` row emitted before those stores. `LoopIter` of an exact `Map`/`Set` (class version, no expando, iterator prototype's `next` guarded) and `keys()`/`values()`/`entries()` make the iterator as `NEWOBJ` + `ISTORE`s (`table_iter::make`), the binding likewise, so a loop that only steps them sinks them |
 | | `ITER_NEXT_GEN GET_AITER AITER_NEXT YIELD GET_AWAITABLE SEND RESUME` | abort |
 | arithmetic | `ADD/SUB/MUL/TRUEDIV/FLOORDIV/MOD/POW/LSHIFT/RSHIFT/AND/XOR/OR` × `VV VK KV` and in-place `I…VV I…VK` | int×int: `ADDOV SUBOV MULOV FLOORDIV MOD PSHL PSAR BAND BXOR BOR`; flt or mixed: `CONV int→flt` + `ADD SUB MUL`, `/` → `NE b, 0.0` + `DIV` (int `/` converts both), flt `// %` and `**` → `CALLN` helpers (P13); int `**` small exponents P14; other kinds G |
 | | `MATMUL…` | G |
@@ -1568,14 +1569,15 @@ pub struct Effects(u16); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE
   can forward across the call. This lets sinking remove an iterator used only to build a list
   with `list_append`; link snapshots and escaping iterators still require real objects.
 - `STORE_TABLE` (with `STORE`, without `PYTHON`): every write stays inside the private
-  native payloads of JS collections (`Map`/`Set`/`WeakMap`/`WeakSet` tables, `Map`/`Set`
-  iterators), the Rust buffers they own and fresh objects (a key str's hash cache may fill).
-  A load survives unless it reads an item of an array of unknown owner, raw memory of unknown
-  region, or a constant native object's payload. *Obligation:* `js_table_read`'s store
-  siblings `js_table_store`, `js_table_delete`, `js_table_append`, `js_table_remove` and
-  `js_table_iter_next` hash keys in Rust (`Key::fast`: no `__hash__`/`__eq__`, no getter) and
-  write only the table, its iterator and the result object; `WeakMap`/`WeakSet` stores check
-  the key's kind without calling anything.
+  native payloads of JS collection tables (`Map`/`Set`/`WeakMap`/`WeakSet`), the Rust
+  buffers they own and fresh objects (a key str's hash cache may fill). A load survives
+  unless it reads an item of an array of unknown owner, raw memory of unknown region, or a
+  constant native object's payload. *Obligation:* `js_table_read`'s store siblings
+  `js_table_store`, `js_table_delete`, `js_table_append` and `js_table_remove` hash keys in
+  Rust (`Key::fast`: no `__hash__`/`__eq__`, no getter) and write only the table;
+  `WeakMap`/`WeakSet` stores check the key's kind without calling anything. A `Map`/`Set`
+  iterator is an instance whose fields traces read and write (`ILOAD`/`ISTORE`), so
+  `js_table_iter_next`, which advances one, is a general `STORE`.
 - `LOAD_DICT` (with `LOAD` alone): the helper reads only dict memory and immutable memory.
   Its CSE floor (`opt::fold`) is the last memory store, `CALLG`, `LREV`, collecting op that
   may run code, or helper call that may write a dict (`Effects::may_write_dicts`: `PYTHON`, or

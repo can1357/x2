@@ -123,9 +123,11 @@ fn shared_intrinsics_handle_boundaries_and_guard_exits() {
 #[test]
 fn collection_loops_and_computed_affixes_step_in_ir() {
     let blocks = ir_blocks(data!("jit_collection_loops.js"));
-    for kernel in [":js_table_iter_entry", ":js_str_affix", ":js_empty_collection"] {
+    for kernel in [":js_str_affix", ":js_empty_collection"] {
         assert!(blocks.iter().any(|b| b.contains(kernel)), "no {kernel}");
     }
+    // Map/Set iterators step in IR: their table's entries are loaded, no helper steps them.
+    assert!(!blocks.iter().any(|b| b.contains(":js_table_iter")), "a Map/Set iterator step call");
 }
 
 #[test]

@@ -29,6 +29,7 @@ mod callback;
 mod collections;
 pub use collections::{empty_collection_plan, trace_empty_collection, trace_table_append, trace_table_delete};
 pub use collections::{Cursor as CollectionCursor, is_map, next_entry as next_collection_entry, quick_size as collection_size};
+pub use collections::{TableStep, table_iterator_left, table_iterator_steps};
 pub(crate) mod commonjs;
 mod control;
 mod date;
@@ -254,7 +255,8 @@ pub use web::{btoa_string, try_atob_string};
 pub(crate) use control::{ArrayBindingGuard, next_binding_pair, spread_into};
 pub use control::{
     BINDING_DONE, BINDING_INDEX, BINDING_KIND, BINDING_NATIVE, BINDING_NEXT, BINDING_SOURCE, BINDING_TEXT,
-    TextStep, array_iterator_close_keys, array_iterator_next_plan, binds_directly, string_iterator_plan, text_binding,
+    TableLoopPlan, TextStep, array_iterator_close_keys, array_iterator_next_plan, binds_directly, string_iterator_plan,
+    TableSelfPlan, table_loop_plan, table_self_plan, text_binding,
     control_quick, default_array_iteration, finish_for_in, for_in_end, for_in_iterator,
     for_in_key_available, native_binding, next_for_in_key, plain_for_in_source, switch_lookup,
 };

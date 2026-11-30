@@ -93,13 +93,10 @@ super::js_helpers!(natives;
         Effects::STORE.with(Effects::STORE_TABLE)),
     /// Map/Set keys, values and entries: a fresh iterator over a guarded receiver table.
     JS_TABLE_ITER => ("js_table_iter", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
-    /// `next()` of a Map/Set iterator whose exact class the trace guarded.
+    /// `next()` of a Map/Set iterator whose exact class the trace guarded. It writes the
+    /// iterator's fields, which traces read and write as IR fields: a general store.
     JS_TABLE_ITER_NEXT => ("js_table_iter_next", table_iter_next, &[TH, VL], IrType::VAL,
-        ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_TABLE)),
-    /// A `for … of` step of a Map/Set iterator whose exact class the trace guarded: the
-    /// address of the entry it passes, or 0 (nothing changed) for a step the interpreter takes.
-    JS_TABLE_ITER_ENTRY => ("js_table_iter_entry", table_iter_entry, &[VL, ArgKind::I64], IrType::PTR,
-        Effects::STORE.with(Effects::STORE_ITER)),
+        ALLOC_RAISE.with(Effects::STORE)),
     /// `startsWith`/`endsWith` (I64 nonzero) of a str needle without a position, on strs
     /// the trace typed: a boolean.
     JS_STR_AFFIX => ("js_str_affix", str_affix, &[ArgKind::Ptr, ArgKind::Ptr, ArgKind::I64], IrType::VAL,
@@ -349,15 +346,6 @@ unsafe extern "C" fn table_leaf(th: *mut Thread, leaf: JsLeaf, storage: Value, k
     let rt = unsafe { runtime(th) };
     // SAFETY: caller contract.
     to_abi(unsafe { leaf.run_on_table(rt, storage, key, value) })
-}
-
-/// [`JS_TABLE_ITER_ENTRY`].
-///
-/// # Safety
-/// The trace guarded the iterator's exact class ([`JsLeaf::iterator_plan`]).
-unsafe extern "C" fn table_iter_entry(iterator: Value, pick: i64) -> usize {
-    // SAFETY: caller contract.
-    unsafe { JsLeaf::iterator_entry(iterator, pick) }
 }
 
 extern "C" fn str_index_of(text: Gc<objects::string::Str>, pattern: Gc<objects::string::Str>, pos: i64) -> i64 {
