@@ -310,7 +310,16 @@ fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
     let mut roots = abi::RootRange::new(&raw const this, 1);
     // SAFETY: this and roots stay at fixed addresses until every return rejoins below.
     unsafe { rt.thread_mut().link_roots(&raw mut roots) };
+    // A file `close` withdrew from finalization is open again, and so are the streams over
+    // it that withdrew while it was closed.
+    let reopened = marked_closed(rt, this);
     let result = initialize(rt, this, args, names);
+    if reopened && result.is_ok() {
+        if rt.type_of(this).has_flags(TypeFlags::HAS_FINALIZER) {
+            rt.register_finalizer(this);
+        }
+        reregister_streams_over(rt, this);
+    }
     // SAFETY: the range was linked above and initialize cannot bypass this unlink.
     unsafe { rt.thread_mut().unlink_roots(&raw mut roots) };
     result
@@ -492,7 +501,22 @@ fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
     if let Some(exception) = flush_error {
         return Err(rt.raise_value(exception));
     }
+    // `IOBase`'s finalizer could only find it closed until `__init__` opens it again, which
+    // registers it again: withdrawn, a dead closed file is freed by the first collection
+    // that finds it, as CPython's reference counting frees it.
+    if !finalized(this) {
+        let name = closed_name(rt)?;
+        let file_io = ty(rt, &FILE_IO);
+        if reads_native_closed(rt, this, name, file_io) {
+            withdraw_finalizer(rt, this);
+        }
+    }
     Ok(Value::NONE)
+}
+
+/// For [`super::closed_until_reinit`]: whether `value` is a `FileIO` without a descriptor.
+pub(super) fn is_closed(value: Value) -> bool {
+    native::get::<File>(&value).is_some_and(|file| file.descriptor.get() < 0)
 }
 
 pub(super) fn closed(rt: &mut Rt, this: Value) -> PyResult<Value> {

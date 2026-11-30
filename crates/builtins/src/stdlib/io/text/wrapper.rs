@@ -394,7 +394,16 @@ fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
     state(&this).has_read.set(false);
     state(&this).pending.borrow_mut().clear();
     state(&this).initialized.set(true);
+    // A wrapper `close` withdrew from finalization is open again, and so are the streams
+    // over it that withdrew while it was closed.
+    let reopened = super::super::marked_closed(rt, this);
     super::super::mark_open(rt, this);
+    if reopened {
+        if rt.type_of(this).has_flags(TypeFlags::HAS_FINALIZER) {
+            rt.register_finalizer(this);
+        }
+        super::super::reregister_streams_over(rt, this);
+    }
     Ok(Value::NONE)
 }
 
@@ -1691,8 +1700,46 @@ fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
         if !flush_error.is_none() {
             return Err(rt.raise_value(flush_error));
         }
+        if super::super::marked_closed(rt, this) && !super::super::finalized(this) {
+            withdraw_closed(rt, this, buffer)?;
+        }
         result
     })
+}
+
+/// After a successful `close()`: withdraws the wrapper from finalization
+/// ([`super::super::withdraw_over`]) when `IOBase`'s finalizer could only find it closed: its
+/// `closed` is `TextIOWrapper`'s, which reads the buffer's, and the buffer stays closed until
+/// reinitialized. Reinitializing the wrapper, or a native layer under it, registers it again.
+fn withdraw_closed(rt: &mut Rt, this: Value, buffer: Value) -> PyResult<()> {
+    let name = super::super::closed_name(rt)?;
+    let native = super::super::ty(rt, &TEXT_IO_WRAPPER);
+    if super::super::reads_native_closed(rt, this, name, native) {
+        super::super::withdraw_over(rt, this, buffer)?;
+    }
+    Ok(())
+}
+
+/// For [`super::super::closed_until_reinit`]: the buffer under `this` and `TextIOWrapper`
+/// when `this` is a ready wrapper marked closed by its `close()`.
+pub(in crate::stdlib::io) fn inner_layer(rt: &mut Rt, this: Value) -> Option<(Value, Gc<Type>)> {
+    let stream = native::get::<Text>(&this)?;
+    if !stream.initialized.get() || stream.detached.get() || !super::super::marked_closed(rt, this)
+    {
+        return None;
+    }
+    let buffer = stream.buffer.get();
+    Some((buffer, super::super::ty(rt, &TEXT_IO_WRAPPER)))
+}
+
+/// Whether `value` is a text wrapper.
+pub(in crate::stdlib::io) fn is_wrapper(value: Value) -> bool {
+    native::get::<Text>(&value).is_some()
+}
+
+/// The buffer of the text wrapper `value`, if it is one.
+pub(in crate::stdlib::io) fn buffer_of(value: Value) -> Option<Value> {
+    native::get::<Text>(&value).map(|stream| stream.buffer.get())
 }
 
 fn detach(rt: &mut Rt, this: Value) -> PyResult<Value> {

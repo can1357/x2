@@ -714,6 +714,114 @@ pub(super) fn withdraw_finalizer(rt: &mut Rt, this: Value) {
     objects::finalize::withdraw_native_finalizer(rt, this, io_base);
 }
 
+/// Set once a stream withdrew from finalization because a native layer under it (a `FileIO`,
+/// a buffered stream) was closed ([`closed_until_reinit`]): reinitializing such a layer then
+/// registers the streams over it again ([`reregister_streams_over`]).
+static INNER_RELIED: StateKey = StateKey::new("_io.inner_relied");
+
+/// The deepest chain of layers [`closed_until_reinit`] follows (a text wrapper over a
+/// buffered stream over a raw stream, with room for one more).
+const LAYER_DEPTH: usize = 4;
+
+/// Whether `object` is closed as `IOBase`'s finalizer reads it, `closed` true, and stays so
+/// until something reinitializes it or a native layer under it: a plain `IOBase` subclass
+/// instance closed for good ([`base_closed_for_good`]), a `FileIO` without a descriptor, or a
+/// buffered stream or text wrapper over such a layer, each read through its own native
+/// `closed`, and each native one marked closed by its `close()` ([`mark_closed`]). Only
+/// `__init__` clears that mark, and it registers the streams over a layer it reopens again
+/// ([`reregister_streams_over`]), so a stream may withdraw while the layers under it are
+/// closed ([`withdraw_over`]).
+pub(super) fn closed_until_reinit(rt: &mut Rt, object: Value, name: Gc<string::Str>) -> bool {
+    let mut layer = object;
+    for _ in 0..LAYER_DEPTH {
+        if base_closed_for_good(rt, layer, name) {
+            return true;
+        }
+        if !marked_closed(rt, layer) {
+            return false;
+        }
+        if file::is_closed(layer) {
+            let file_io = ty(rt, &file::FILE_IO);
+            return reads_native_closed(rt, layer, name, file_io);
+        }
+        let Some((inner, native)) = buffered::inner_layer(rt, layer)
+            .or_else(|| text::inner_layer(rt, layer))
+        else {
+            return false;
+        };
+        if !reads_native_closed(rt, layer, name, native) {
+            return false;
+        }
+        layer = inner;
+    }
+    false
+}
+
+/// After `this` (a buffered stream or text wrapper read through its own native `closed`)
+/// closed successfully: withdraws it from finalization when the layer under it, `inner`, is
+/// closed until reinitialized ([`closed_until_reinit`]), as its finalizer could only find it
+/// closed.
+pub(super) fn withdraw_over(rt: &mut Rt, this: Value, inner: Value) -> PyResult<()> {
+    let name = closed_name(rt)?;
+    if !closed_until_reinit(rt, inner, name) {
+        return Ok(());
+    }
+    if !base::is_plain(inner) {
+        // SAFETY: native I/O methods receive the runtime embedded in a live VmThread.
+        let vm = unsafe { VmThread::from_rt(rt) };
+        if vm.state(&INNER_RELIED).is_unbound() {
+            vm.set_state(&INNER_RELIED, Value::TRUE);
+        }
+    }
+    withdraw_finalizer(rt, this);
+    Ok(())
+}
+
+/// After `this`, a native layer, was reinitialized: registers for finalization again every
+/// buffered stream or text wrapper over it (through any layers) whose class has a finalizer,
+/// in case one withdrew while `this` was closed ([`withdraw_over`]); its finalizer could
+/// find it open now. A full collection first frees the streams over it that are already
+/// dead: they died closed, so their finalizers would have done nothing (CPython frees them
+/// by reference counting). Costs nothing until a stream withdrew over a native layer.
+pub(super) fn reregister_streams_over(rt: &mut Rt, this: Value) {
+    // SAFETY: native I/O methods receive the runtime embedded in a live VmThread.
+    if unsafe { VmThread::from_rt(rt) }.state(&INNER_RELIED).is_unbound() {
+        return;
+    }
+    rt.collect();
+    let mut streams = Vec::new();
+    rt.heap().visit_objects(|object| {
+        // SAFETY: the heap visits allocated objects; boxing one neither allocates nor runs
+        // Python.
+        let value = unsafe { rt.box_object(object) };
+        if buffered::is_buffered(value) || text::is_wrapper(value) {
+            streams.push(value);
+        }
+    });
+    // Registration neither allocates nor collects, so the values stay valid.
+    for stream in streams {
+        let mut layer = stream;
+        for _ in 0..LAYER_DEPTH {
+            let Some(inner) = buffered::raw_of(layer).or_else(|| text::buffer_of(layer)) else {
+                break;
+            };
+            if inner == this {
+                if rt.type_of(stream).has_flags(TypeFlags::HAS_FINALIZER) {
+                    rt.register_finalizer(stream);
+                }
+                break;
+            }
+            layer = inner;
+        }
+    }
+}
+
+/// Whether the I/O object `this` was marked closed by its `close()` ([`mark_closed`]) and
+/// not reinitialized since; false for any other object.
+pub(super) fn marked_closed(rt: &Rt, this: Value) -> bool {
+    rt.fields(this).is_some_and(|fields| fields.get(1) == Value::TRUE)
+}
+
 pub(super) fn mark_open(rt: &Rt, this: Value) {
     rt.fields(this)
         .expect("I/O fields")

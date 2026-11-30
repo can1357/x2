@@ -15,6 +15,29 @@ use crate::{ErrArg, Exc, Gc, PyResult, Rt};
 /// Capacity the young list keeps across a collection.
 const YOUNG_RETAINED: usize = 256;
 
+/// Entries the canonical strings' map and young list first make room for: about what an
+/// interpreter's start-up interns (1,300 names without `site`, 2,200 with it, 3,700 for a
+/// JS main), so the table is sized once instead of doubling through a dozen sizes and
+/// leaving each smaller one behind as freed, dirty memory.
+const INITIAL_ENTRIES: usize = 2048;
+
+/// [`INITIAL_ENTRIES`] for the statically spelled names: room for 1,792 (the table they fill
+/// at start-up).
+const INITIAL_STATICS: usize = 1024;
+
+/// Reserves room for one more entry in `map`, `initial` at once when it never had room.
+fn reserve_one<K: core::hash::Hash + Eq, V, S: core::hash::BuildHasher>(
+    map: &mut HashMap<K, V, S>,
+    initial: usize,
+) -> bool {
+    map.try_reserve(if map.capacity() == 0 { initial } else { 1 }).is_ok()
+}
+
+/// [`reserve_one`] for a young list.
+fn reserve_young<T>(young: &mut Vec<T>, initial: usize) -> bool {
+    young.try_reserve(if young.capacity() == 0 { initial } else { 1 }).is_ok()
+}
+
 /// A weak table of exact strings, keyed by their cached keyed content hash.
 ///
 /// Keyed 64-bit hashes almost never collide, so the main map holds one string per hash in a
@@ -204,7 +227,9 @@ pub fn intern_static(rt: &mut Rt, spelling: &'static str) -> PyResult<Value> {
     }
     let value = intern_str(rt, spelling)?;
     let interned = &mut rt.shared_mut().interned;
-    if interned.statics.try_reserve(1).is_ok() && interned.young_statics.try_reserve(1).is_ok() {
+    if reserve_one(&mut interned.statics, INITIAL_STATICS)
+        && reserve_young(&mut interned.young_statics, INITIAL_STATICS)
+    {
         interned.statics.insert(address, (spelling.len(), value));
         interned.young_statics.push(value);
     } else {
@@ -283,7 +308,9 @@ pub fn intern(rt: &mut Rt, text: Gc<Str>) -> PyResult<Value> {
 fn insert(rt: &mut Rt, text: Gc<Str>, hash: i64) -> PyResult<Value> {
     let value = text.value(rt);
     let table = &mut rt.shared_mut().interned;
-    if table.buckets.try_reserve(1).is_err() || table.young.try_reserve(1).is_err() {
+    if !reserve_one(&mut table.buckets, INITIAL_ENTRIES)
+        || !reserve_young(&mut table.young, INITIAL_ENTRIES)
+    {
         return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
     }
     if let Entry::Vacant(slot) = table.buckets.entry(hash) {

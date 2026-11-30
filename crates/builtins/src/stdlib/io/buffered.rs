@@ -479,11 +479,15 @@ fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
         rt.clear_exception();
     }
     state(&this).initialized.set(true);
-    // A stream `close` withdrew from finalization (`withdraw_closed`) is open again.
-    let reopened = rt.fields(this).expect("I/O fields").get(1) == Value::TRUE;
+    // A stream `close` withdrew from finalization (`withdraw_closed`) is open again, and
+    // so are the streams over it that withdrew while it was closed.
+    let reopened = super::marked_closed(rt, this);
     super::mark_open(rt, this);
-    if reopened && rt.type_of(this).has_flags(TypeFlags::HAS_FINALIZER) {
-        rt.register_finalizer(this);
+    if reopened {
+        if rt.type_of(this).has_flags(TypeFlags::HAS_FINALIZER) {
+            rt.register_finalizer(this);
+        }
+        super::reregister_streams_over(rt, this);
     }
     Ok(Value::NONE)
 }
@@ -1972,28 +1976,55 @@ fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 /// After a successful `close()`: withdraws the stream from finalization
-/// ([`super::withdraw_finalizer`]) when `IOBase`'s finalizer could only find it closed: its
-/// `closed` is this native type's, which reads the raw stream's, and that raw stream is closed
-/// for good ([`super::base_closed_for_good`]). Reinitializing the stream registers it again.
+/// ([`super::withdraw_over`]) when `IOBase`'s finalizer could only find it closed: its
+/// `closed` is this native type's, which reads the raw stream's, and that raw stream stays
+/// closed until reinitialized ([`super::closed_until_reinit`]). Reinitializing the stream, or
+/// a native raw stream under it, registers it again.
 fn withdraw_closed(rt: &mut Rt, this: Value) -> PyResult<()> {
     let stream = state(&this);
     let raw = stream.raw.get();
-    if !stream.initialized.get() || !super::base::is_plain(raw) {
+    if !stream.initialized.get() {
         return Ok(());
     }
-    let key = match stream.kind {
-        Kind::Reader => &BUFFERED_READER,
-        Kind::Writer => &BUFFERED_WRITER,
-        Kind::Random => &BUFFERED_RANDOM,
-    };
-    let native = ty(rt, key);
+    let native = native_type(rt, stream.kind);
     let name = super::closed_name(rt)?;
-    if super::reads_native_closed(rt, this, name, native)
-        && super::base_closed_for_good(rt, raw, name)
-    {
-        super::withdraw_finalizer(rt, this);
+    if super::reads_native_closed(rt, this, name, native) {
+        super::withdraw_over(rt, this, raw)?;
     }
     Ok(())
+}
+
+/// The native class of a buffered stream of `kind`.
+fn native_type(rt: &mut Rt, kind: Kind) -> Gc<Type> {
+    ty(
+        rt,
+        match kind {
+            Kind::Reader => &BUFFERED_READER,
+            Kind::Writer => &BUFFERED_WRITER,
+            Kind::Random => &BUFFERED_RANDOM,
+        },
+    )
+}
+
+/// For [`super::closed_until_reinit`]: the raw stream under `this` and this stream's native
+/// class when `this` is an initialized buffered stream marked closed by its `close()`.
+pub(super) fn inner_layer(rt: &mut Rt, this: Value) -> Option<(Value, Gc<Type>)> {
+    let stream = native::get::<Buffered>(&this)?;
+    if !stream.initialized.get() || !super::marked_closed(rt, this) {
+        return None;
+    }
+    let (raw, kind) = (stream.raw.get(), stream.kind);
+    Some((raw, native_type(rt, kind)))
+}
+
+/// Whether `value` is a buffered stream (not a pair).
+pub(super) fn is_buffered(value: Value) -> bool {
+    native::get::<Buffered>(&value).is_some()
+}
+
+/// The raw stream of the buffered stream `value`, if it is one.
+pub(super) fn raw_of(value: Value) -> Option<Value> {
+    native::get::<Buffered>(&value).map(|stream| stream.raw.get())
 }
 
 fn detach(rt: &mut Rt, this: Value) -> PyResult<Value> {

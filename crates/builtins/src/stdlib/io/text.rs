@@ -36,6 +36,8 @@ pub(super) fn is_standard(this: Value) -> bool {
     wrapper::is_standard(this)
 }
 
+pub(super) use wrapper::{buffer_of, inner_layer, is_wrapper};
+
 pub use codec::CODEC as TEXT_CODEC;
 pub use wrapper::{exact_pair_fits, exact_write, exact_write_pair, exact_write_plan};
 pub(crate) use wrapper::{exact_print_fits, exact_write_print};

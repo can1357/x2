@@ -1233,7 +1233,7 @@ pub fn compile_module(
         && !vm.has_audit_callbacks()
         && crate::program::flags(vm).verbose == 0
         && pycache_prefix(vm).is_none()
-        && fs::read(path).is_ok_and(|current| current == original)
+        && same_contents(path, original)
     {
         // SAFETY: build_startup_modules pairs source with its verified embedded image.
         // The loader's real module/spec and ordinary execution (including sitecustomize)
@@ -1249,6 +1249,39 @@ pub fn compile_module(
         };
         compile_bytes(vm, &raw, filename, *options, module)
     })
+}
+
+/// Whether the file at `path` holds exactly `expected`: its size first, then its bytes in
+/// chunks through one stack buffer, so checking the start-up modules' sources (tens of KiB
+/// each, every launch) leaves no freed heap buffer behind to dirty fresh pages.
+fn same_contents(path: &Path, expected: &[u8]) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    if !file
+        .metadata()
+        .is_ok_and(|metadata| metadata.len() == expected.len() as u64)
+    {
+        return false;
+    }
+    let mut chunk = [0_u8; 16 << 10];
+    let mut rest = expected;
+    while !rest.is_empty() {
+        let want = rest.len().min(chunk.len());
+        match file.read(&mut chunk[..want]) {
+            Ok(0) => return false,
+            Ok(read) => {
+                let (head, tail) = rest.split_at(read);
+                if head != &chunk[..read] {
+                    return false;
+                }
+                rest = tail;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 fn startup_image(filename: &str) -> Option<(&'static [u8], &'static [u8])> {
