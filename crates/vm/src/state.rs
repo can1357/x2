@@ -1003,6 +1003,7 @@ impl VmThread {
         self.rt.set_import_hook(import_hook);
         self.rt.set_unraisable_hook(unraisable_hook);
         self.rt.set_generator_next_hook(generator_next_hook);
+        self.rt.set_call_window_floor(call_window_floor);
         traceback::init(self)
     }
 
@@ -3480,6 +3481,13 @@ fn generator_next_hook(rt: &mut Rt, iterator: Value) -> PyResult<Option<Value>> 
             Err(vm.rt.raise_value(exception))
         }
     }
+}
+
+/// The runtime's [`objects::runtime::CallWindowFloor`]: the innermost untraced driver floor.
+fn call_window_floor(rt: &Rt) -> *const u8 {
+    // SAFETY: every runtime this crate installs the hook on is the `rt` of a live VmThread,
+    // only read here.
+    unsafe { VmThread::from_rt_ref(rt) }.untraced_driver_native_sp()
 }
 
 /// The runtime's unraisable hook: an exception the objects crate cannot propagate (a

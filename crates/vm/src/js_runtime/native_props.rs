@@ -67,8 +67,14 @@ fn default_length(def: &MethodDef) -> i64 {
     match body {
         NativeFn::OneArg(_) | NativeFn::OneArgWithFrameOrigin(_) | NativeFn::JsOneArg(_) => 1,
         NativeFn::JsTwoArgs(_) => 2,
-        NativeFn::Positional { min, .. } => i64::from(min),
-        NativeFn::NoArgs(_) | NativeFn::JsNoArgs(_) | NativeFn::Keywords(_) | NativeFn::Foreign(_) => 0,
+        NativeFn::Positional { min, .. } | NativeFn::PositionalWithFrameOrigin { min, .. } => {
+            i64::from(min)
+        }
+        NativeFn::NoArgs(_)
+        | NativeFn::NoArgsWithFrameOrigin(_)
+        | NativeFn::JsNoArgs(_)
+        | NativeFn::Keywords(_)
+        | NativeFn::Foreign(_) => 0,
     }
 }
 

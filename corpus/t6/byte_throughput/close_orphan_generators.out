@@ -1,0 +1,15 @@
+x2-expect 1
+source bfe6e1125836fc17c9b532f7e82651471484f96110f25a75b77e1a2cbcdd3972
+exit 0
+exception -
+stdout 183
+loop-1
+closed ['loop finally']
+shared-1
+closed ['loop finally']
+shared-2
+['loop finally', 'shared finally']
+['delegate finally', 'outer finally']
+True True
+None None [('a', 1)] 50
+{}

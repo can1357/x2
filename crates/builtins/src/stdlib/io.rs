@@ -20,6 +20,17 @@ macro_rules! io_noargs {
         })
     };
 }
+/// `io_noargs!` passing the call's provenance (`NativeFn::NoArgsWithFrameOrigin`).
+macro_rules! io_noargs_frame {
+    ($payload:ty, $function:path) => {
+        objects::NativeFn::NoArgsWithFrameOrigin(|rt, this, from_frame| {
+            crate::stdlib::io::validate_payload::<$payload>(rt, this)?;
+            let result = ($function)(rt, this, from_frame);
+            crate::stdlib::io::sync_payload::<$payload>(rt, this)?;
+            result
+        })
+    };
+}
 macro_rules! io_onearg {
     ($payload:ty, $function:path) => {
         objects::NativeFn::OneArg(|rt, this, value| {
@@ -48,6 +59,21 @@ macro_rules! io_positional {
             f: |rt, this, args| {
                 crate::stdlib::io::validate_payload::<$payload>(rt, this)?;
                 let result = ($function)(rt, this, args);
+                crate::stdlib::io::sync_payload::<$payload>(rt, this)?;
+                result
+            },
+        }
+    };
+}
+/// `io_positional!` passing the call's provenance (`NativeFn::PositionalWithFrameOrigin`).
+macro_rules! io_positional_frame {
+    ($payload:ty, $minimum:expr, $maximum:expr, $function:path) => {
+        objects::NativeFn::PositionalWithFrameOrigin {
+            min: $minimum,
+            max: $maximum,
+            f: |rt, this, args, from_frame| {
+                crate::stdlib::io::validate_payload::<$payload>(rt, this)?;
+                let result = ($function)(rt, this, args, from_frame);
                 crate::stdlib::io::sync_payload::<$payload>(rt, this)?;
                 result
             },

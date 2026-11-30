@@ -61,8 +61,10 @@ link its caller's. It cost 19% on `try_except` and doubled `raise_frames`.
   cleanup handler (a handler starting with `EXC_LEAVE`, or with `EXC_ENTER` and
   `WITH_EXIT`) ends there, as CPython's `RERAISE` with an oparg restores `lasti`. Any other
   instruction (the `RERAISE` ending a `finally` body, a `RETURN`) is the final position. The
-  `RETURN` of a generator's frame and an exception leaving it record the final slots and
-  position in the generator's frame object (`traceback::generator_finished`).
+  `RETURN` of a generator's frame and an exception leaving it hand the final slots (a copy,
+  read as a popped frame's) and position to the generator's frame object, which then no
+  longer belongs to the generator (`f_generator` is `None`), as CPython's `take_ownership`
+  (`traceback::generator_finished`).
 - **Running frames' positions and callers are read from the stack.** `f_lineno` of a running
   frame's object is the instruction the frame executes (the call it is in, below the
   innermost frame); while tracing, the tracer positions the objects it hands out, as before.

@@ -768,10 +768,15 @@ unsafe fn note_raised(vm: &VmThread, base: *mut Value, pc: u32) {
 
 /// The generator `object`'s frame at `base`, executing `pc`, is left for good.
 ///
-/// By a return, or an exception leaving it. When the object has a frame object, the frame's
-/// fixed slots become the image it shows and its final position is recorded
-/// ([`final_offset`]), so it keeps the last locals and line, as CPython's frame object does;
-/// otherwise nothing is done.
+/// By a return, or an exception leaving it. When the object has a frame object, the frame
+/// object takes the final locals over, as CPython's `take_ownership` does: it receives a copy
+/// of the fixed slots (read as a popped frame's, [`release_frame_object`]) and its final
+/// position ([`final_offset`]), and no longer belongs to the generator (`f_generator` is
+/// `None`, `gi_frame` was already). The generator keeps no reference to its frame, so what
+/// only the frame held becomes garbage with the generator still alive, and the frame object
+/// lives only as long as something (a traceback) refers to it. Otherwise nothing is done.
+/// Never fails: a pending exception is preserved; an allocation failure leaves the frame
+/// object without locals.
 ///
 /// # Safety
 /// `base` is `object`'s running `GEN` frame, still intact, and `pc` points into its code.
@@ -786,14 +791,31 @@ pub unsafe fn generator_finished(
         return;
     }
     let code = object.func().code();
-    for index in 0..code.nlocals().min(object.nslots()) {
-        // SAFETY: caller contract: the frame's fixed slots are intact.
-        object.set_slot(&vm.rt, index, unsafe { base.add(index).read() });
-    }
     let raised = field(&vm.rt, frame, F_PC);
     // SAFETY: caller contract.
     let offset = unsafe { final_offset(raised, &code, pc) };
     set_field(&vm.rt, frame, F_PC, offset);
+    let pending = vm.rt.is_pending().then(|| vm.rt.take_exception());
+    let fixed = (code.nlocals() as usize).min(object.nslots());
+    // SAFETY: caller contract: the frame's fixed slots are intact; they stay on the value
+    // stack (rooted) while the copy is made.
+    let mut slots = unsafe { core::slice::from_raw_parts(base, fixed) }.to_vec();
+    if let Some(first) = slots.first_mut() {
+        // Slot 0 holds the generator itself, which the frame object does not own.
+        *first = Value::UNBOUND;
+    }
+    match list::from_slice(&mut vm.rt, &slots) {
+        Ok(copy) => set_field(&vm.rt, frame, F_LOCALS, copy),
+        Err(_) => {
+            cold_path();
+            vm.rt.clear_exception();
+        }
+    }
+    set_field(&vm.rt, frame, F_GENERATOR, Value::NONE);
+    object.set_frame(&vm.rt, Value::NONE);
+    if let Some(exception) = pending {
+        let _ = vm.rt.raise_value(exception);
+    }
 }
 
 /// Published slow path of `RETURN` from a frame that has a frame object: hands its slots

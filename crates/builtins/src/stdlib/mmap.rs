@@ -436,10 +436,11 @@ fn mmap_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult
 // ---------------------------------------------------------------------------------------
 // Methods.
 
-fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
+fn close(rt: &mut Rt, this: Value, from_frame: bool) -> PyResult<Value> {
     let object = payload(rt, &this)?;
     // Unreachable views are collected first (ADR 0120).
-    if object.exports.held(rt) > 0 {
+    // SAFETY: this body holds only its receiver; the certificate is the dispatch's.
+    if unsafe { object.exports.held_from_frame(rt, from_frame) } > 0 {
         return Err(rt.raise(Exc::BufferError, "cannot close exported pointers exist"));
     }
     let fd = object.fd.replace(-1);
@@ -728,11 +729,13 @@ fn set_name(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
 }
 
 #[cfg(target_os = "linux")]
-fn resize(rt: &mut Rt, this: Value, size: Value) -> PyResult<Value> {
+fn resize(rt: &mut Rt, this: Value, size: Value, from_frame: bool) -> PyResult<Value> {
     let object = payload(rt, &this)?;
     let mapping = valid(rt, object)?;
     let new_size = ssize(rt, size)?;
-    if object.exports.held(rt) > 0 {
+    // SAFETY: past the conversion this body holds only its receiver and Rust data; the
+    // certificate is the dispatch's.
+    if unsafe { object.exports.held_from_frame(rt, from_frame) } > 0 {
         return Err(rt.raise(
             Exc::BufferError,
             "mmap can't resize with extant buffers exported.",
@@ -896,8 +899,8 @@ fn enter(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(this)
 }
 
-fn exit(rt: &mut Rt, this: Value, _args: &[Value]) -> PyResult<Value> {
-    close(rt, this)
+fn exit(rt: &mut Rt, this: Value, _args: &[Value], from_frame: bool) -> PyResult<Value> {
+    close(rt, this, from_frame)
 }
 
 fn length(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -1082,7 +1085,7 @@ static BUFFER_PROCS: BufferProcs = BufferProcs::new(export);
 
 static METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(mmap_new)),
-    MethodDef::method("close", NativeFn::NoArgs(close)),
+    MethodDef::method("close", NativeFn::NoArgsWithFrameOrigin(close)),
     MethodDef::getter("closed", closed),
     MethodDef::method(
         "find",
@@ -1128,7 +1131,7 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("read_byte", NativeFn::NoArgs(read_byte)),
     MethodDef::method("readline", NativeFn::NoArgs(readline)),
     #[cfg(target_os = "linux")]
-    MethodDef::method("resize", NativeFn::OneArg(resize)),
+    MethodDef::method("resize", NativeFn::OneArgWithFrameOrigin(resize)),
     MethodDef::method(
         "seek",
         NativeFn::Positional {
@@ -1146,7 +1149,7 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("__enter__", NativeFn::NoArgs(enter)),
     MethodDef::method(
         "__exit__",
-        NativeFn::Positional {
+        NativeFn::PositionalWithFrameOrigin {
             min: 3,
             max: 3,
             f: exit,

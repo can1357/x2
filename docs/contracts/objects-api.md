@@ -1505,9 +1505,12 @@ The common native buffer entry points are:
   reentering Python. `ctypes.from_buffer_copy` uses this to pin before converting the
   offset, audit the real export address/length/offset, then copy only the requested record.
 - `buffer::ExportCounter::held(rt)` checks activity, collecting the young generation and
-  then doing a full collection only while acquisitions remain. `held_with_major(rt, collect)`
-  uses the same check and minor collection but lets the caller supply the full collection;
-  it must not run Python, and the caller must meet its rooting requirements.
+  then doing a full collection only while acquisitions remain. `unsafe held_from_frame(rt,
+  from_frame)` is the same check for a body its dispatch certified as called directly from a
+  bytecode call window (`NativeFn::{NoArgs,OneArg,Positional}WithFrameOrigin`): both
+  collections then scan the native stack only from the innermost untraced driver floor
+  (`Rt::call_window_floor`) up, so obsolete words below it do not keep views alive. The
+  caller must hold nothing but its rooted receiver and arguments (and Rust data) there.
 - `buffer::memoryview(rt, exporter) -> PyResult<Value>` implements `memoryview(exporter)`.
   `buffer::memoryview_with_flags(rt, exporter, flags)` creates a view from exactly one
   acquisition with the consumer's precise flags; it does not reacquire with `FULL_RO`.

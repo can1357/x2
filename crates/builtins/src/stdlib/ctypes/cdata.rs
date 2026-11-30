@@ -427,8 +427,13 @@ pub fn set_value(
     keep_ref(rt, target, index, keep)
 }
 
-/// `_ctypes.resize(obj, size)`.
-pub fn resize(rt: &mut Rt, object: Value, size: isize) -> PyResult<()> {
+/// `_ctypes.resize(obj, size)`; `from_frame` certifies a direct call from a bytecode call
+/// window ([`objects::buffer::ExportCounter::held_from_frame`]).
+///
+/// # Safety
+/// When `from_frame` is true, the caller holds no heap value but `object` and its rooted
+/// arguments.
+pub unsafe fn resize(rt: &mut Rt, object: Value, size: isize, from_frame: bool) -> PyResult<()> {
     let Some(info) = stginfo::from_object(rt, object) else {
         return Err(rt.raise(Exc::TypeError, "expected ctypes instance"));
     };
@@ -446,7 +451,9 @@ pub fn resize(rt: &mut Rt, object: Value, size: isize) -> PyResult<()> {
         ));
     }
     // Unreachable views are collected first (ADR 0120).
-    if data.exports.held(rt) != 0 {
+    // SAFETY: the type's layout information is reachable from the rooted `object`; the
+    // certificate is the caller's.
+    if unsafe { data.exports.held_from_frame(rt, from_frame) } != 0 {
         return Err(rt.raise(
             Exc::BufferError,
             "Existing exports of data: object cannot be re-sized",

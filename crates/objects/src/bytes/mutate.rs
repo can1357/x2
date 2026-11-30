@@ -376,13 +376,17 @@ pub(super) fn delitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     }
     Ok(Value::NONE)
 }
-pub(super) fn append(rt: &mut Rt, this: Value, item: Value) -> PyResult<Value> {
+/// `bytearray.append(item)`; `from_frame` as for [`resize`].
+pub(super) fn append(rt: &mut Rt, this: Value, item: Value, from_frame: bool) -> PyResult<Value> {
     let b = byte(rt, item)?;
     let obj = array(this);
     let n = obj.len.get();
     let Some(needed) = n.checked_add(1) else {
         return Err(rt.raise(Exc::MemoryError, ""));
     };
+    // SAFETY: past `item.__index__()` this body holds only its receiver and a byte; the
+    // certificate is the dispatch's.
+    unsafe { super::check_exports_from_frame(rt, obj, from_frame) }?;
     reserve(rt, obj, needed)?;
     // SAFETY: reserve ensures room and no callbacks intervene.
     unsafe { obj.data.get().add(n).write(b) };
@@ -398,13 +402,27 @@ pub(super) fn trace_append(
     let &[item] = args else {
         return None;
     };
-    (names.is_none() && item.is_int_or_bool()).then(|| append(rt, this, item))
+    (names.is_none() && item.is_int_or_bool()).then(|| append(rt, this, item, false))
 }
 
-pub(super) fn extend(rt: &mut Rt, this: Value, items: Value) -> PyResult<Value> {
+/// `bytearray.extend(items)`; `from_frame` as for [`resize`].
+pub(super) fn extend(rt: &mut Rt, this: Value, items: Value, from_frame: bool) -> PyResult<Value> {
     let obj = array(this);
     if items == this {
+        if obj.len.get() != 0 {
+            // SAFETY: this body holds only its receiver; the certificate is the dispatch's.
+            unsafe { super::check_exports_from_frame(rt, obj, from_frame) }?;
+        }
         repeat_array(rt, obj, 2)?;
+        return Ok(Value::NONE);
+    }
+    if rt.is_exact(items, BuiltinType::Bytes) || rt.is_exact(items, BuiltinType::ByteArray) {
+        if super::len(items).is_some_and(|len| len != 0) {
+            // SAFETY: the bytes to append live in `items`, an argument the call window
+            // roots; nothing else is held. The certificate is the dispatch's.
+            unsafe { super::check_exports_from_frame(rt, obj, from_frame) }?;
+        }
+        extend_buffer(rt, obj, items, Some(obj.len.get()))?;
         return Ok(Value::NONE);
     }
     if super::has_buffer(rt, items)? {
@@ -432,6 +450,11 @@ pub(super) fn extend(rt: &mut Rt, this: Value, items: Value) -> PyResult<Value> 
         other => other?,
     };
     let n = obj.len.get();
+    if !data.is_empty() {
+        // SAFETY: the collected bytes are a Rust vector; past the iteration this body holds
+        // only its receiver and argument. The certificate is the dispatch's.
+        unsafe { super::check_exports_from_frame(rt, obj, from_frame) }?;
+    }
     splice(rt, obj, n, n, &data)?;
     Ok(Value::NONE)
 }
@@ -520,10 +543,14 @@ fn repeat_array(rt: &mut Rt, obj: Gc<ByteArray>, count: usize) -> PyResult<()> {
     }
     Ok(())
 }
-pub(super) fn insert(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+/// `bytearray.insert(index, item)`; `from_frame` as for [`resize`].
+pub(super) fn insert(rt: &mut Rt, this: Value, args: &[Value], from_frame: bool) -> PyResult<Value> {
     let index = ssize(rt, args[0])?;
     let b = byte(rt, args[1])?;
     let obj = array(this);
+    // SAFETY: past the conversions this body holds only its receiver and Rust integers;
+    // the certificate is the dispatch's.
+    unsafe { super::check_exports_from_frame(rt, obj, from_frame) }?;
     let len = obj.len.get();
     let index = if index < 0 {
         len.saturating_sub(index.unsigned_abs())
@@ -533,7 +560,8 @@ pub(super) fn insert(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value
     splice(rt, obj, index, index, &[b])?;
     Ok(Value::NONE)
 }
-pub(super) fn pop(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+/// `bytearray.pop([index])`; `from_frame` as for [`resize`].
+pub(super) fn pop(rt: &mut Rt, this: Value, args: &[Value], from_frame: bool) -> PyResult<Value> {
     let index = if args.is_empty() {
         -1
     } else {
@@ -546,18 +574,25 @@ pub(super) fn pop(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let Some(index) = normalized(index, obj.len.get()) else {
         return Err(rt.raise(Exc::IndexError, "pop index out of range"));
     };
+    // SAFETY: past the conversion this body holds only its receiver and Rust integers; the
+    // certificate is the dispatch's.
+    unsafe { super::check_exports_from_frame(rt, obj, from_frame) }?;
     // SAFETY: validated current index.
     let b = unsafe { obj.data.get().add(index).read() };
     splice(rt, obj, index, index + 1, &[])?;
     Ok(Value::int(i64::from(b)).expect("byte fits"))
 }
-pub(super) fn remove(rt: &mut Rt, this: Value, item: Value) -> PyResult<Value> {
+/// `bytearray.remove(item)`; `from_frame` as for [`resize`].
+pub(super) fn remove(rt: &mut Rt, this: Value, item: Value, from_frame: bool) -> PyResult<Value> {
     let b = byte(rt, item)?;
     let obj = array(this);
     let view = receiver(this);
     let Some(index) = view.data().iter().position(|&x| x == b) else {
         return Err(rt.raise(Exc::ValueError, "value not found in bytearray"));
     };
+    // SAFETY: past the conversion this body holds only its receiver and Rust integers; the
+    // certificate is the dispatch's.
+    unsafe { super::check_exports_from_frame(rt, obj, from_frame) }?;
     splice(rt, obj, index, index + 1, &[])?;
     Ok(Value::NONE)
 }
@@ -574,13 +609,20 @@ pub(super) fn reverse(_rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
     Ok(Value::NONE)
 }
-pub(super) fn clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
+/// `bytearray.clear()`; `from_frame` as for [`resize`].
+pub(super) fn clear(rt: &mut Rt, this: Value, from_frame: bool) -> PyResult<Value> {
     let obj = array(this);
+    if obj.len.get() != 0 {
+        // SAFETY: this body holds only its receiver; the certificate is the dispatch's.
+        unsafe { super::check_exports_from_frame(rt, obj, from_frame) }?;
+    }
     check_resize(rt, obj, 0)?;
     obj.discard(rt);
     Ok(Value::NONE)
 }
-pub(super) fn resize(rt: &mut Rt, this: Value, size: Value) -> PyResult<Value> {
+/// `bytearray.resize(size)`; `from_frame` certifies a direct call from a bytecode call
+/// window ([`crate::typeobj::NativeFn::OneArgWithFrameOrigin`]).
+pub(super) fn resize(rt: &mut Rt, this: Value, size: Value, from_frame: bool) -> PyResult<Value> {
     let n = ssize(rt, size)?;
     if n < 0 {
         return Err(rt.raise(
@@ -594,6 +636,9 @@ pub(super) fn resize(rt: &mut Rt, this: Value, size: Value) -> PyResult<Value> {
     if n == old {
         return Ok(Value::NONE);
     }
+    // SAFETY: past `size.__index__()` this body holds only its receiver and Rust integers;
+    // the certificate is the dispatch's.
+    unsafe { super::check_exports_from_frame(rt, obj, from_frame) }?;
     if n > old {
         reserve(rt, obj, n)?;
         // SAFETY: newly exposed bytes lie inside capacity and contain no references.

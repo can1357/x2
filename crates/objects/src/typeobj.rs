@@ -525,12 +525,17 @@ impl fmt::Display for TypeName {
 pub enum NativeFn {
     /// `f(self)` (`METH_NOARGS`).
     NoArgs(fn(&mut Rt, Value) -> PyResult<Value>),
+    /// `f(self, from_frame)` (`METH_NOARGS`), with the immediate call's provenance, as
+    /// [`NativeFn::OneArgWithFrameOrigin`].
+    NoArgsWithFrameOrigin(fn(&mut Rt, Value, bool) -> PyResult<Value>),
     /// `f(self, x)` (`METH_O`).
     OneArg(fn(&mut Rt, Value, Value) -> PyResult<Value>),
     /// `f(self, x, from_frame)` (`METH_O`), with the immediate call's provenance.
     ///
     /// `from_frame` certifies a published bytecode call window, not the absence of a
     /// suspended trace. Native dispatch that did not prove the call window passes `false`.
+    /// Bodies that resize an exporter use it to collect obsolete views from the driver floor
+    /// up ([`crate::buffer::ExportCounter::held_from_frame`]).
     OneArgWithFrameOrigin(fn(&mut Rt, Value, Value, bool) -> PyResult<Value>),
     /// `f(self)` for a JS native; ignores all positional arguments.
     JsNoArgs(fn(&mut Rt, Value) -> PyResult<Value>),
@@ -547,6 +552,16 @@ pub enum NativeFn {
         max: u16,
         /// The body; receives exactly the positional arguments.
         f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>,
+    },
+    /// [`NativeFn::Positional`] with the immediate call's provenance, as
+    /// [`NativeFn::OneArgWithFrameOrigin`].
+    PositionalWithFrameOrigin {
+        /// Fewest positional arguments accepted.
+        min: u16,
+        /// Most positional arguments accepted, or [`NativeFn::VARARGS`].
+        max: u16,
+        /// The body; receives exactly the positional arguments and `from_frame`.
+        f: fn(&mut Rt, Value, &[Value], bool) -> PyResult<Value>,
     },
     /// `f(self, args, kwnames)`: vectorcall form. `args` holds the positional arguments
     /// followed by one value per keyword; `kwnames` is a `tuple` of the keyword names, or
@@ -567,12 +582,16 @@ impl fmt::Debug for NativeFn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::NoArgs(_) => f.write_str("NoArgs"),
+            Self::NoArgsWithFrameOrigin(_) => f.write_str("NoArgsWithFrameOrigin"),
             Self::OneArg(_) => f.write_str("OneArg"),
             Self::OneArgWithFrameOrigin(_) => f.write_str("OneArgWithFrameOrigin"),
             Self::JsNoArgs(_) => f.write_str("JsNoArgs"),
             Self::JsOneArg(_) => f.write_str("JsOneArg"),
             Self::JsTwoArgs(_) => f.write_str("JsTwoArgs"),
             Self::Positional { min, max, .. } => write!(f, "Positional({min}..={max})"),
+            Self::PositionalWithFrameOrigin { min, max, .. } => {
+                write!(f, "PositionalWithFrameOrigin({min}..={max})")
+            }
             Self::Keywords(_) => f.write_str("Keywords"),
             Self::Foreign(_) => f.write_str("Foreign"),
         }

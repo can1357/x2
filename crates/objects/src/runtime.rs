@@ -89,6 +89,15 @@ pub type CDictMake =
 /// suppressing mode; it handles modules only.
 pub type ModuleGetattrOpt = fn(&mut Rt, Value, Value) -> PyResult<Option<Value>>;
 
+/// The native-stack floor a native method called directly from bytecode may collect from
+/// (`vm`'s innermost untraced driver floor), or null when it must scan the whole stack.
+///
+/// Installed by the vm; read only by bodies whose dispatch certified their call window
+/// ([`crate::typeobj::NativeFn::OneArgWithFrameOrigin`] and its siblings), through
+/// [`crate::buffer::ExportCounter::held_from_frame`]. It must not allocate, raise or run
+/// Python.
+pub type CallWindowFloor = fn(&Rt) -> *const u8;
+
 /// Tells the JIT that an object compiled code depends on changed: a ready type got a new
 /// version, or a dict marked with [`crate::dict::watch_keys_for_jit`] changed its keys.
 ///
@@ -262,6 +271,8 @@ pub struct RtShared {
     /// The generator-consume hook, once `vm` installed it.
     pub(crate) generator_consume_hook: Option<GeneratorConsumeHook>,
     pub(crate) module_getattr_opt: Option<ModuleGetattrOpt>,
+    /// The call-window floor, once `vm` installed it ([`CallWindowFloor`]).
+    pub(crate) call_window_floor: Option<CallWindowFloor>,
     pub(crate) generic_alias_hook: Option<GenericAliasHook>,
     pub(crate) caller_globals_hook: Option<CallerGlobalsHook>,
     pub(crate) foreign_doc_hook: Option<crate::typeobj::ForeignDocFn>,
@@ -393,6 +404,7 @@ impl RtShared {
             generator_next_hook: None,
             generator_consume_hook: None,
             module_getattr_opt: None,
+            call_window_floor: None,
             generic_alias_hook: None,
             caller_globals_hook: None,
             foreign_doc_hook: None,
@@ -852,6 +864,20 @@ impl Rt {
     /// Installs the generic-alias constructor (the builtins' generics, at startup).
     pub const fn set_generic_alias_hook(&mut self, hook: GenericAliasHook) {
         self.shared.get_mut().generic_alias_hook = Some(hook);
+    }
+
+    /// Installs the call-window floor ([`CallWindowFloor`]; `vm`, at startup).
+    pub const fn set_call_window_floor(&mut self, hook: CallWindowFloor) {
+        self.shared.get_mut().call_window_floor = Some(hook);
+    }
+
+    /// The floor a native method certified as called from a bytecode call window may
+    /// collect from ([`CallWindowFloor`]); null when there is none or no hook is installed.
+    pub fn call_window_floor(&self) -> *const u8 {
+        self.shared
+            .get()
+            .call_window_floor
+            .map_or(core::ptr::null(), |floor| floor(self))
     }
 
     /// Installs the optional module attribute lookup (`vm`, at startup).

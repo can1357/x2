@@ -613,7 +613,24 @@ fn exact_array(rt: &mut Rt, code: Code, data: Vec<u8>) -> PyResult<Value> {
 /// Refuses a size change while a reachable consumer holds an export (ADR 0120: unreachable
 /// views are collected first). `array` belongs to a rooted object (the receiver).
 fn resize_check(rt: &mut Rt, array: &ArrayObject) -> PyResult<()> {
-    if array.storage.exports.held(rt) != 0 {
+    // SAFETY: no certificate is claimed.
+    unsafe { resize_check_from_frame(rt, array, false) }
+}
+
+/// [`resize_check`] in a method its dispatch certified as called directly from a bytecode
+/// call window (`from_frame`): obsolete native stack words do not keep views alive
+/// ([`objects::buffer::ExportCounter::held_from_frame`]).
+///
+/// # Safety
+/// When `from_frame` is true, the calling body holds no heap value but its rooted receiver
+/// and arguments (and registered roots).
+unsafe fn resize_check_from_frame(
+    rt: &mut Rt,
+    array: &ArrayObject,
+    from_frame: bool,
+) -> PyResult<()> {
+    // SAFETY: caller contract.
+    if unsafe { array.storage.exports.held_from_frame(rt, from_frame) } != 0 {
         return Err(rt.raise(
             Exc::BufferError,
             "cannot resize an array that is exporting buffers",
@@ -725,7 +742,7 @@ fn array_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResul
                 || rt.has_type_flags(init, TypeFlags::BYTEARRAY_SUBCLASS)
             {
                 let data = buffer::to_vec(rt, init)?;
-                frombytes_data(rt, this, &data)?;
+                frombytes_data(rt, this, &data, false)?;
             } else if let Some(source) = payload(&init)
                 && source.code.same(code)
             {
@@ -736,7 +753,7 @@ fn array_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResul
                     .borrow_mut()
                     .extend_from_slice(&data);
             } else {
-                extend_iterable(rt, this, init)?;
+                extend_iterable(rt, this, init, false)?;
             }
         }
         sync(rt, this);
@@ -752,13 +769,15 @@ fn append_points(array: &ArrayObject, points: &[u32]) {
 }
 
 /// Appends every item of `iterable`, converting each; nothing is appended on error after
-/// the failing item (CPython appends item by item, so earlier items stay).
-fn extend_iterable(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<()> {
+/// the failing item (CPython appends item by item, so earlier items stay). `from_frame` as
+/// for [`insert_value`].
+fn extend_iterable(rt: &mut Rt, this: Value, iterable: Value, from_frame: bool) -> PyResult<()> {
     rooted(rt, 2, |rt, slots| {
         slots.set(0, container::iter(rt, iterable)?);
         while let Some(item) = container::next(rt, slots[0])? {
             slots.set(1, item);
-            insert_value(rt, this, isize::MAX, slots[1])?;
+            // The iterator and the item are registered roots.
+            insert_value(rt, this, isize::MAX, slots[1], from_frame)?;
         }
         Ok(())
     })
@@ -768,12 +787,22 @@ fn extend_iterable(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<()> {
 /// then stores the item. A float too large for `e` passes the conversion and fails the
 /// store, so, as in CPython, the new slot stays with the bytes the move left in it (zeros
 /// at the end, a copy of the shifted neighbour elsewhere) and `OverflowError` is raised.
-fn insert_value(rt: &mut Rt, this: Value, position: isize, value: Value) -> PyResult<()> {
+/// `from_frame` certifies that the caller holds no heap value but the receiver and rooted
+/// values ([`resize_check_from_frame`]).
+fn insert_value(
+    rt: &mut Rt,
+    this: Value,
+    position: isize,
+    value: Value,
+    from_frame: bool,
+) -> PyResult<()> {
     let code = this_array(&this).code;
     let elem = to_elem(rt, code, value)?;
     let word = encode_elem(code, elem);
     let array = this_array(&this);
-    resize_check(rt, array)?;
+    // SAFETY: past the conversion this body holds Rust data only; the certificate is the
+    // caller's.
+    unsafe { resize_check_from_frame(rt, array, from_frame) }?;
     let length = len_of(array) as isize;
     let position = if position < 0 {
         (position + length).max(0)
@@ -797,7 +826,9 @@ fn insert_value(rt: &mut Rt, this: Value, position: isize, value: Value) -> PyRe
     Ok(())
 }
 
-fn frombytes_data(rt: &mut Rt, this: Value, data: &[u8]) -> PyResult<()> {
+/// Appends the machine values `data` (a Rust buffer); `from_frame` certifies that the caller
+/// holds no heap value but the receiver and its arguments ([`resize_check_from_frame`]).
+fn frombytes_data(rt: &mut Rt, this: Value, data: &[u8], from_frame: bool) -> PyResult<()> {
     let array = this_array(&this);
     if !data.len().is_multiple_of(array.code.size) {
         return Err(rt.raise(Exc::ValueError, "bytes length not a multiple of item size"));
@@ -805,7 +836,8 @@ fn frombytes_data(rt: &mut Rt, this: Value, data: &[u8]) -> PyResult<()> {
     if data.is_empty() {
         return Ok(());
     }
-    resize_check(rt, array)?;
+    // SAFETY: `data` is Rust-owned; the certificate is the caller's.
+    unsafe { resize_check_from_frame(rt, array, from_frame) }?;
     array.storage.data.borrow_mut().extend_from_slice(data);
     sync(rt, this);
     Ok(())
@@ -1144,9 +1176,12 @@ fn index(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     }
 }
 
-fn remove(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
+fn remove(rt: &mut Rt, this: Value, value: Value, from_frame: bool) -> PyResult<Value> {
     match find(rt, this, value, 0, usize::MAX)? {
         Some(found) => {
+            // SAFETY: past the search this body holds only its receiver and argument; the
+            // certificate is the dispatch's.
+            unsafe { resize_check_from_frame(rt, this_array(&this), from_frame) }?;
             delete_positions(rt, this, found as isize, 1, 1)?;
             Ok(Value::NONE)
         }
@@ -1154,18 +1189,18 @@ fn remove(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     }
 }
 
-fn append(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
-    insert_value(rt, this, isize::MAX, value)?;
+fn append(rt: &mut Rt, this: Value, value: Value, from_frame: bool) -> PyResult<Value> {
+    insert_value(rt, this, isize::MAX, value, from_frame)?;
     Ok(Value::NONE)
 }
 
-fn insert(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+fn insert(rt: &mut Rt, this: Value, args: &[Value], from_frame: bool) -> PyResult<Value> {
     let position = number::index_isize(rt, args[0], None)?;
-    insert_value(rt, this, position, args[1])?;
+    insert_value(rt, this, position, args[1], from_frame)?;
     Ok(Value::NONE)
 }
 
-fn pop(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+fn pop(rt: &mut Rt, this: Value, args: &[Value], from_frame: bool) -> PyResult<Value> {
     let requested = match args.first() {
         Some(&value) => number::index_isize(rt, value, None)?,
         None => -1,
@@ -1184,7 +1219,9 @@ fn pop(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         return Err(rt.raise(Exc::IndexError, "pop index out of range"));
     }
     let elem = elem_at(array, position as usize);
-    resize_check(rt, array)?;
+    // SAFETY: past the conversion this body holds Rust data only; the certificate is the
+    // dispatch's.
+    unsafe { resize_check_from_frame(rt, array, from_frame) }?;
     let value = elem_value(rt, elem)?;
     rooted(rt, 1, |rt, slots| {
         slots.set(0, value);
@@ -1193,16 +1230,16 @@ fn pop(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     })
 }
 
-fn extend_method(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
+fn extend_method(rt: &mut Rt, this: Value, iterable: Value, from_frame: bool) -> PyResult<Value> {
     if let Some(source) = payload(&iterable) {
         if !source.code.same(this_array(&this).code) {
             return Err(rt.raise(Exc::TypeError, "can only extend with array of same kind"));
         }
         let data = source.storage.data.borrow().clone();
-        frombytes_data(rt, this, &data)?;
+        frombytes_data(rt, this, &data, from_frame)?;
         return Ok(Value::NONE);
     }
-    extend_iterable(rt, this, iterable)?;
+    extend_iterable(rt, this, iterable, from_frame)?;
     Ok(Value::NONE)
 }
 
@@ -1236,7 +1273,7 @@ fn inplace_concat(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
         return Err(rt.raise(Exc::TypeError, "can only extend with array of same kind"));
     }
     let data = source.storage.data.borrow().clone();
-    frombytes_data(rt, this, &data)?;
+    frombytes_data(rt, this, &data, false)?;
     Ok(this)
 }
 
@@ -1468,13 +1505,13 @@ fn tobytes(rt: &mut Rt, this: Value) -> PyResult<Value> {
     bytes::from_bytes(rt, &data)
 }
 
-fn frombytes(rt: &mut Rt, this: Value, data: Value) -> PyResult<Value> {
+fn frombytes(rt: &mut Rt, this: Value, data: Value, from_frame: bool) -> PyResult<Value> {
     let data = buffer::to_vec(rt, data)?;
-    frombytes_data(rt, this, &data)?;
+    frombytes_data(rt, this, &data, from_frame)?;
     Ok(Value::NONE)
 }
 
-fn fromlist(rt: &mut Rt, this: Value, items: Value) -> PyResult<Value> {
+fn fromlist(rt: &mut Rt, this: Value, items: Value, from_frame: bool) -> PyResult<Value> {
     let Some(items) = Gc::<list::List>::downcast(items) else {
         return Err(rt.raise(Exc::TypeError, "arg must be list"));
     };
@@ -1486,7 +1523,7 @@ fn fromlist(rt: &mut Rt, this: Value, items: Value) -> PyResult<Value> {
         words.extend_from_slice(&word[..code.size]);
         index += 1;
     }
-    frombytes_data(rt, this, &words)?;
+    frombytes_data(rt, this, &words, from_frame)?;
     Ok(Value::NONE)
 }
 
@@ -1513,7 +1550,7 @@ fn tounicode(rt: &mut Rt, this: Value) -> PyResult<Value> {
     string::from_code_points(rt, &points)
 }
 
-fn fromunicode(rt: &mut Rt, this: Value, text: Value) -> PyResult<Value> {
+fn fromunicode(rt: &mut Rt, this: Value, text: Value, from_frame: bool) -> PyResult<Value> {
     let Some(text) = Gc::<Str>::downcast(text) else {
         let name = rt.type_name(text);
         return Err(rt.raise(
@@ -1530,7 +1567,9 @@ fn fromunicode(rt: &mut Rt, this: Value, text: Value) -> PyResult<Value> {
     }
     let points: Vec<u32> = string::code_points(text).collect();
     if !points.is_empty() {
-        resize_check(rt, array)?;
+        // SAFETY: the code points are Rust data and `text` is the rooted argument; the
+        // certificate is the dispatch's.
+        unsafe { resize_check_from_frame(rt, array, from_frame) }?;
         append_points(array, &points);
         sync(rt, this);
     }
@@ -1557,7 +1596,7 @@ fn fromfile(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             _ => Err(rt.raise(Exc::TypeError, "read() didn't return bytes")),
         }
     })?;
-    frombytes_data(rt, this, &data)?;
+    frombytes_data(rt, this, &data, false)?;
     if data.len() != wanted {
         return Err(rt.raise(Exc::EOFError, "read() didn't return enough bytes"));
     }
@@ -1613,12 +1652,13 @@ fn reverse(_: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
-fn clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
+fn clear(rt: &mut Rt, this: Value, from_frame: bool) -> PyResult<Value> {
     let array = this_array(&this);
     if array.storage.data.borrow().is_empty() {
         return Ok(Value::NONE);
     }
-    resize_check(rt, array)?;
+    // SAFETY: this body holds only its receiver; the certificate is the dispatch's.
+    unsafe { resize_check_from_frame(rt, array, from_frame) }?;
     array.storage.data.borrow_mut().clear();
     sync(rt, this);
     Ok(Value::NONE)
@@ -2098,14 +2138,14 @@ static ARRAY_METHODS: &[MethodDef] = &[
         .with_doc(
             "__release_buffer__($self, buffer, /)\n--\n\nRelease the buffer object that exposes the underlying memory of the object.",
         ),
-    MethodDef::method("append", NativeFn::OneArg(append))
+    MethodDef::method("append", NativeFn::OneArgWithFrameOrigin(append))
         .with_doc("append($self, v, /)\n--\n\nAppend new value v to the end of the array."),
     MethodDef::method("buffer_info", NativeFn::NoArgs(buffer_info)).with_doc(
         "buffer_info($self, /)\n--\n\nReturn a tuple (address, length) giving the current memory address and the length in items of the buffer used to hold array's contents.",
     ),
     MethodDef::method("byteswap", NativeFn::NoArgs(byteswap))
         .with_doc("byteswap($self, /)\n--\n\nByteswap all items of the array."),
-    MethodDef::method("clear", NativeFn::NoArgs(clear))
+    MethodDef::method("clear", NativeFn::NoArgsWithFrameOrigin(clear))
         .with_doc("clear($self, /)\n--\n\nRemove all items from the array."),
     MethodDef::method("__copy__", NativeFn::NoArgs(copy))
         .with_doc("__copy__($self, /)\n--\n\nReturn a copy of the array."),
@@ -2113,10 +2153,10 @@ static ARRAY_METHODS: &[MethodDef] = &[
         .with_doc("count($self, v, /)\n--\n\nReturn number of occurrences of v in the array."),
     MethodDef::method("__deepcopy__", NativeFn::OneArg(deepcopy))
         .with_doc("__deepcopy__($self, unused, /)\n--\n\nReturn a copy of the array."),
-    MethodDef::method("extend", NativeFn::OneArg(extend_method)).with_doc(
+    MethodDef::method("extend", NativeFn::OneArgWithFrameOrigin(extend_method)).with_doc(
         "extend($self, bb, /)\n--\n\nAppend items to the end of the array.",
     ),
-    MethodDef::method("frombytes", NativeFn::OneArg(frombytes)).with_doc(
+    MethodDef::method("frombytes", NativeFn::OneArgWithFrameOrigin(frombytes)).with_doc(
         "frombytes($self, buffer, /)\n--\n\nAppends items from the string, interpreting it as an array of machine values, as if it had been read from a file using the fromfile() method.",
     ),
     MethodDef::method(
@@ -2128,9 +2168,9 @@ static ARRAY_METHODS: &[MethodDef] = &[
         },
     )
     .with_doc("fromfile($self, f, n, /)\n--\n\nRead n objects from the file object f and append them to the end of the array."),
-    MethodDef::method("fromlist", NativeFn::OneArg(fromlist))
+    MethodDef::method("fromlist", NativeFn::OneArgWithFrameOrigin(fromlist))
         .with_doc("fromlist($self, list, /)\n--\n\nAppend items to array from list."),
-    MethodDef::method("fromunicode", NativeFn::OneArg(fromunicode)).with_doc(
+    MethodDef::method("fromunicode", NativeFn::OneArgWithFrameOrigin(fromunicode)).with_doc(
         "fromunicode($self, ustr, /)\n--\n\nExtends this array with data from the unicode string ustr.",
     ),
     MethodDef::method(
@@ -2145,7 +2185,7 @@ static ARRAY_METHODS: &[MethodDef] = &[
     .with_doc("index($self, v, start=0, stop=sys.maxsize, /)\n--\n\nReturn index of first occurrence of v in the array."),
     MethodDef::method(
         "insert",
-        NativeFn::Positional {
+        NativeFn::PositionalWithFrameOrigin {
             min: 2,
             max: 2,
             f: insert,
@@ -2154,7 +2194,7 @@ static ARRAY_METHODS: &[MethodDef] = &[
     .with_doc("insert($self, i, v, /)\n--\n\nInsert a new item v into the array before position i."),
     MethodDef::method(
         "pop",
-        NativeFn::Positional {
+        NativeFn::PositionalWithFrameOrigin {
             min: 0,
             max: 1,
             f: pop,
@@ -2163,7 +2203,7 @@ static ARRAY_METHODS: &[MethodDef] = &[
     .with_doc("pop($self, i=-1, /)\n--\n\nReturn the i-th element and delete it from the array."),
     MethodDef::method("__reduce_ex__", NativeFn::OneArg(reduce_ex))
         .with_doc("__reduce_ex__($self, value, /)\n--\n\nReturn state information for pickling."),
-    MethodDef::method("remove", NativeFn::OneArg(remove))
+    MethodDef::method("remove", NativeFn::OneArgWithFrameOrigin(remove))
         .with_doc("remove($self, v, /)\n--\n\nRemove the first occurrence of v in the array."),
     MethodDef::method("reverse", NativeFn::NoArgs(reverse))
         .with_doc("reverse($self, /)\n--\n\nReverse the order of the items in the array."),

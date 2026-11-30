@@ -219,7 +219,19 @@ fn text_live(rt: &mut Rt, this: Value) -> PyResult<()> {
 /// Refuses a change of the buffer while a reachable view of it exists (unreachable views are
 /// collected first, ADR 0120).
 fn unexported(rt: &mut Rt, this: Value) -> PyResult<()> {
-    if binary(&this).storage.exports.held(rt) != 0 {
+    // SAFETY: no certificate is claimed.
+    unsafe { unexported_from_frame(rt, this, false) }
+}
+/// [`unexported`] in a method certified as called directly from a bytecode call window
+/// (`from_frame`): obsolete native stack words do not keep views alive
+/// ([`objects::buffer::ExportCounter::held_from_frame`]).
+///
+/// # Safety
+/// When `from_frame` is true, the calling body holds no heap value but its rooted receiver
+/// and arguments.
+unsafe fn unexported_from_frame(rt: &mut Rt, this: Value, from_frame: bool) -> PyResult<()> {
+    // SAFETY: caller contract.
+    if unsafe { binary(&this).storage.exports.held_from_frame(rt, from_frame) } != 0 {
         Err(rt.raise(
             Exc::BufferError,
             "Existing exports of data: object cannot be re-sized",
@@ -422,8 +434,9 @@ pub(super) fn bytes_closed(rt: &mut Rt, this: Value) -> PyResult<Value> {
 pub(super) fn bytes_closed_direct(this: Value) -> Option<bool> {
     Some(native::get::<BytesIo>(&this)?.closed.get())
 }
-fn bytes_close(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    unexported(rt, this)?;
+fn bytes_close(rt: &mut Rt, this: Value, from_frame: bool) -> PyResult<Value> {
+    // SAFETY: this body holds only its receiver; the certificate is the dispatch's.
+    unsafe { unexported_from_frame(rt, this, from_frame) }?;
     let stream = binary(&this);
     stream.closed.set(true);
     *stream.storage.data.borrow_mut() = Vec::new();
@@ -740,10 +753,9 @@ fn bytes_write_export(
 ) -> PyResult<Value> {
     // Reclaim unreachable views before acquiring the source, which can run Python and
     // may itself pin this stream (ADR 0120). No data pointer is live yet.
-    binary(&this)
-        .storage
-        .exports
-        .held_with_major(rt, |rt| collect_write_exports(rt, from_frame));
+    // SAFETY: this body holds only its receiver and argument, both rooted by the call
+    // window when the dispatch certified it.
+    unsafe { binary(&this).storage.exports.held_from_frame(rt, from_frame) };
     buffer::with_contiguous_export(rt, source, |rt, span| {
         // SAFETY: `span` is pinned for this call; no Python runs while copying its bytes.
         let input = unsafe { &*span };
@@ -756,21 +768,6 @@ fn bytes_write_export(
         }
         int::from_i64(rt, length as i64)
     })
-}
-
-#[cold]
-fn collect_write_exports(rt: &mut Rt, from_frame: bool) {
-    if from_frame {
-        // SAFETY: only direct bytecode dispatch passes `true`, so Rt belongs to a VmThread.
-        let floor = unsafe { VmThread::from_rt(rt) }.untraced_driver_native_sp();
-        if !floor.is_null() {
-            // SAFETY: the published call window roots receiver and source. The direct call
-            // has neither acquired a buffer nor invoked callbacks, and no trace is running.
-            unsafe { rt.heap_mut().collect_at_native_floor(floor) };
-            return;
-        }
-    }
-    rt.collect();
 }
 
 fn bytes_write_span<const CHECK_EXPORTS: bool>(
@@ -886,9 +883,11 @@ fn bytes_seek(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     stream.position.set(position as usize);
     int::from_i64(rt, position)
 }
-fn bytes_truncate(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+fn bytes_truncate(rt: &mut Rt, this: Value, args: &[Value], from_frame: bool) -> PyResult<Value> {
     binary_live(rt, this)?;
-    unexported(rt, this)?;
+    // SAFETY: this body holds only its receiver and arguments; the certificate is the
+    // dispatch's.
+    unsafe { unexported_from_frame(rt, this, from_frame) }?;
     let value = optional(args);
     let length = if value.is_missing() || value.is_none() {
         binary(&this).position.get() as i64
@@ -896,7 +895,8 @@ fn bytes_truncate(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         super::integer(rt, value)?
     };
     binary_live(rt, this)?;
-    unexported(rt, this)?;
+    // SAFETY: as above, past the conversion of the size to a Rust integer.
+    unsafe { unexported_from_frame(rt, this, from_frame) }?;
     if length < 0 {
         return Err(rt.raise(Exc::ValueError, format!("negative size value {length}")));
     }
@@ -1625,7 +1625,7 @@ static BYTES_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(bytes_new)),
     MethodDef::method("__init__", io_keywords!(BytesIo, bytes_init)),
     MethodDef::getter("closed", bytes_closed),
-    MethodDef::method("close", io_noargs!(BytesIo, bytes_close)),
+    MethodDef::method("close", io_noargs_frame!(BytesIo, bytes_close)),
     MethodDef::method("flush", io_noargs!(BytesIo, bytes_flush)),
     MethodDef::method("isatty", io_noargs!(BytesIo, bytes_isatty)),
     MethodDef::method("readable", io_noargs!(BytesIo, bytes_capability)),
@@ -1673,7 +1673,7 @@ static BYTES_METHODS: &[MethodDef] = &[
             f: bytes_seek,
         },
     ),
-    MethodDef::method("truncate", io_positional!(BytesIo, 0, 1, bytes_truncate)),
+    MethodDef::method("truncate", io_positional_frame!(BytesIo, 0, 1, bytes_truncate)),
     MethodDef::method("__getstate__", io_noargs!(BytesIo, bytes_getstate)),
     MethodDef::method("__setstate__", io_onearg!(BytesIo, bytes_setstate)),
     MethodDef::method("__sizeof__", io_noargs!(BytesIo, bytes_sizeof)),

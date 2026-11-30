@@ -1,0 +1,25 @@
+x2-expect 1
+source fdb5a2f9d6daa7aecc840e9768414e27fd93d08c54f95012323c9075ccb31390
+exit 0
+exception -
+stdout 797
+bytearray(b'ab\x00\x00\x00\x00')
+resize no error b'\x00\x00'
+append 5 BufferError: Existing exports of data: object cannot be re-sized
+extend 6 BufferError: Existing exports of data: object cannot be re-sized
+extend-list 5 BufferError: Existing exports of data: object cannot be re-sized
+insert 5 BufferError: Existing exports of data: object cannot be re-sized
+pop 3 BufferError: Existing exports of data: object cannot be re-sized
+remove 3 BufferError: Existing exports of data: object cannot be re-sized
+clear no error b''
+append [1, 2, 3, 4]
+extend [1, 2, 3, 4, 5]
+frombytes [1, 2, 3, 4, 5, 0]
+fromlist [1, 2, 3, 4, 5, 0, 6]
+insert [7, 1, 2, 3, 4, 5, 0, 6]
+pop [7, 1, 2, 3, 4, 5, 0]
+remove [1, 2, 3, 4, 5, 0]
+clear []
+4 b'0123'
+BytesIO Existing exports of data: object cannot be re-sized
+True

@@ -544,6 +544,7 @@ fn call_def_impl<const FROM_FRAME: bool>(
     };
     Some(match function {
         NativeFn::NoArgs(f) if args.is_empty() => f(rt, self_),
+        NativeFn::NoArgsWithFrameOrigin(f) if args.is_empty() => f(rt, self_, FROM_FRAME),
         NativeFn::OneArg(f) if args.len() == 1 => f(rt, self_, args[0]),
         NativeFn::OneArgWithFrameOrigin(f) if args.len() == 1 => f(rt, self_, args[0], FROM_FRAME),
         NativeFn::JsNoArgs(f) => f(rt, self_),
@@ -554,6 +555,12 @@ fn call_def_impl<const FROM_FRAME: bool>(
                 && (max == NativeFn::VARARGS || args.len() <= usize::from(max)) =>
         {
             f(rt, self_, args)
+        }
+        NativeFn::PositionalWithFrameOrigin { min, max, f }
+            if args.len() >= usize::from(min)
+                && (max == NativeFn::VARARGS || args.len() <= usize::from(max)) =>
+        {
+            f(rt, self_, args, FROM_FRAME)
         }
         NativeFn::Keywords(f) => f(rt, self_, args, Value::NONE),
         NativeFn::Foreign(f) => f(rt, def, self_, args, Value::NONE),
@@ -1015,12 +1022,15 @@ fn invoke<const FROM_FRAME: bool>(
     }
     match nf {
         NativeFn::NoArgs(f) if given == 0 => f(rt, self_),
+        NativeFn::NoArgsWithFrameOrigin(f) if given == 0 => f(rt, self_, FROM_FRAME),
         NativeFn::OneArg(f) if given == 1 => f(rt, self_, args[0]),
         NativeFn::OneArgWithFrameOrigin(f) if given == 1 => f(rt, self_, args[0], FROM_FRAME),
         NativeFn::JsNoArgs(f) => f(rt, self_),
         NativeFn::JsOneArg(f) => f(rt, self_, js_arg(args, 0)),
         NativeFn::JsTwoArgs(f) => f(rt, self_, js_arg(args, 0), js_arg(args, 1)),
-        NativeFn::NoArgs(_) => invoke_error(rt, callee, style, given, InvokeError::NoArgs),
+        NativeFn::NoArgs(_) | NativeFn::NoArgsWithFrameOrigin(_) => {
+            invoke_error(rt, callee, style, given, InvokeError::NoArgs)
+        }
         NativeFn::OneArg(_) | NativeFn::OneArgWithFrameOrigin(_) => {
             invoke_error(rt, callee, style, given, InvokeError::OneArg)
         }
@@ -1036,6 +1046,19 @@ fn invoke<const FROM_FRAME: bool>(
                 );
             }
             f(rt, self_, args)
+        }
+        NativeFn::PositionalWithFrameOrigin { min, max, f } => {
+            let (min, max) = (usize::from(min), usize::from(max));
+            if given < min || (max != usize::from(NativeFn::VARARGS) && given > max) {
+                return invoke_error(
+                    rt,
+                    callee,
+                    style,
+                    given,
+                    InvokeError::Positional { min, max },
+                );
+            }
+            f(rt, self_, args, FROM_FRAME)
         }
         NativeFn::Keywords(_) | NativeFn::Foreign(_) => unreachable!("handled above"),
     }

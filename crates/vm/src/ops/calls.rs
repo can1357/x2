@@ -704,6 +704,8 @@ const METHOD_KEYWORDS: u8 = 6;
 // Both native forms reserve this ABI byte for the interpreter's stateless argument window.
 // Leave `aux` as NATIVE_FUNCTION / AUX_NO_SELF: compiled tiers use those plans for NativeSig.
 const NATIVE_TYPED_WINDOW: u8 = 7;
+const METHOD_NO_ARGS_FRAME: u8 = 8;
+const METHOD_POSITIONAL_FRAME: u8 = 9;
 
 /// A standalone builtin has no defining type and no bound receiver beyond a module.
 /// The marker is a hint, not a cached entry: `set_native_def` can replace the definition.
@@ -748,6 +750,9 @@ fn native_method_plan(
             NativeFn::NoArgs(f) if nargs == 0 => {
                 (core::mem::transmute::<_, DirectConstruct>(f), METHOD_NO_ARGS)
             }
+            NativeFn::NoArgsWithFrameOrigin(f) if nargs == 0 => {
+                (core::mem::transmute::<_, DirectConstruct>(f), METHOD_NO_ARGS_FRAME)
+            }
             NativeFn::JsOneArg(f) => (core::mem::transmute::<_, DirectConstruct>(f), METHOD_ONE_ARG),
             NativeFn::OneArg(f) if nargs == 1 => {
                 (core::mem::transmute::<_, DirectConstruct>(f), METHOD_ONE_ARG)
@@ -761,6 +766,12 @@ fn native_method_plan(
                     && (max == NativeFn::VARARGS || nargs <= usize::from(max)) =>
             {
                 (core::mem::transmute::<_, DirectConstruct>(f), METHOD_POSITIONAL)
+            }
+            NativeFn::PositionalWithFrameOrigin { min, max, f }
+                if nargs >= usize::from(min)
+                    && (max == NativeFn::VARARGS || nargs <= usize::from(max)) =>
+            {
+                (core::mem::transmute::<_, DirectConstruct>(f), METHOD_POSITIONAL_FRAME)
             }
             NativeFn::Keywords(f) => (core::mem::transmute::<_, DirectConstruct>(f), METHOD_KEYWORDS),
             // Foreign entries take their definition as an additional argument. Arity
@@ -2754,6 +2765,12 @@ unsafe fn direct_method(
                 core::mem::transmute::<_, fn(_, _, _, Value) -> _>(entry)(rt, receiver, arg(0), arg(1))
             }
             METHOD_POSITIONAL => core::mem::transmute::<_, fn(_, _, &[_]) -> _>(entry)(rt, receiver, args),
+            METHOD_NO_ARGS_FRAME => {
+                core::mem::transmute::<_, fn(_, _, bool) -> _>(entry)(rt, receiver, true)
+            }
+            METHOD_POSITIONAL_FRAME => {
+                core::mem::transmute::<_, fn(_, _, &[_], bool) -> _>(entry)(rt, receiver, args, true)
+            }
             METHOD_KEYWORDS => {
                 core::mem::transmute::<_, fn(_, _, &[_], _) -> _>(entry)(rt, receiver, args, Value::NONE)
             }

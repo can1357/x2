@@ -150,8 +150,8 @@ fn send(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
 fn next(rt: &mut Rt, this: Value) -> PyResult<Value> {
     send(rt, this, Value::NONE)
 }
-fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    generator::close(vm_of(rt), gen_of(this))
+fn close(rt: &mut Rt, this: Value, from_frame: bool) -> PyResult<Value> {
+    generator::close_method(vm_of(rt), gen_of(this), from_frame)
 }
 
 fn arity(rt: &mut Rt, name: &str, count: usize) -> PyResult<()> {
@@ -280,7 +280,7 @@ fn wrapper_throw(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     throw(rt, field(rt, this, TARGET), args)
 }
 fn wrapper_close(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    close(rt, field(rt, this, TARGET))
+    close(rt, field(rt, this, TARGET), false)
 }
 
 fn init_hooks(vm: &mut VmThread, object: AnyGen) -> PyResult<()> {
@@ -918,7 +918,7 @@ fn anext_step(rt: &mut Rt, this: Value, step: AnextStep<'_>) -> PyResult<Value> 
         AnextStep::Send(args) => call::call_method(rt, iterator, Name::Send, args),
         AnextStep::Throw(args) if coroutine => throw(rt, iterator, args),
         AnextStep::Throw(args) => call::call_method(rt, iterator, Name::Throw, args),
-        AnextStep::Close if coroutine => close(rt, iterator),
+        AnextStep::Close if coroutine => close(rt, iterator, false),
         AnextStep::Close => call::call_method(rt, iterator, Name::Close, &[]),
     };
     match result {
@@ -1256,7 +1256,7 @@ const GENERATOR_METHODS: &[MethodDef] = gen_methods![
             f: throw
         }
     ),
-    MethodDef::method("close", NativeFn::NoArgs(close)),
+    MethodDef::method("close", NativeFn::NoArgsWithFrameOrigin(close)),
     MethodDef::getter("gi_code", code),
     MethodDef::getter("gi_running", running),
     MethodDef::getter("gi_suspended", suspended),
@@ -1275,7 +1275,7 @@ const COROUTINE_METHODS: &[MethodDef] = gen_methods![
             f: throw
         }
     ),
-    MethodDef::method("close", NativeFn::NoArgs(close)),
+    MethodDef::method("close", NativeFn::NoArgsWithFrameOrigin(close)),
     MethodDef::getter("cr_code", code),
     MethodDef::getter("cr_running", running),
     MethodDef::getter("cr_suspended", suspended),

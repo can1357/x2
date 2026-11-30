@@ -529,13 +529,15 @@ fn bad_cdata(rt: &mut Rt, function: &str, argument: &str, value: Value) -> Raise
     )
 }
 
-fn resize(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+fn resize(rt: &mut Rt, _: Value, args: &[Value], from_frame: bool) -> PyResult<Value> {
     let object = args[0];
     if cdata::get(&object).is_none() {
         return Err(bad_cdata(rt, "resize", "argument 1", object));
     }
     let size = super::clinic::ssize(rt, args[1], 0)?;
-    cdata::resize(rt, object, size)?;
+    // SAFETY: past the conversion this body holds only its rooted arguments; the
+    // certificate is the dispatch's.
+    unsafe { cdata::resize(rt, object, size, from_frame) }?;
     Ok(Value::NONE)
 }
 
@@ -767,7 +769,7 @@ static MODULE_METHODS: &[MethodDef] = &[
     MethodDef::method("buffer_info", NativeFn::OneArg(buffer_info)),
     MethodDef::method(
         "resize",
-        NativeFn::Positional {
+        NativeFn::PositionalWithFrameOrigin {
             min: 2,
             max: 2,
             f: resize,

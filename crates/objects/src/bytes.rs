@@ -315,10 +315,28 @@ pub fn bytearray_exports(array: Gc<ByteArray>) -> *const ExportCounter {
 }
 
 fn check_exports(rt: &mut Rt, array: Gc<ByteArray>) -> PyResult<()> {
+    // SAFETY: no certificate is claimed.
+    unsafe { check_exports_from_frame(rt, array, false) }
+}
+
+/// [`check_exports`] in a resizing method that its dispatch certified as called directly
+/// from a bytecode call window (`from_frame`): views only obsolete native stack words
+/// refer to are released first ([`ExportCounter::held_from_frame`]).
+///
+/// # Safety
+/// As for [`ExportCounter::held_from_frame`]: when `from_frame` is true, the calling body
+/// holds no heap value but its rooted receiver and arguments.
+#[inline]
+unsafe fn check_exports_from_frame(
+    rt: &mut Rt,
+    array: Gc<ByteArray>,
+    from_frame: bool,
+) -> PyResult<()> {
     let counter = array.exports.get();
     // SAFETY: a nonnull counter is owned by a strong reference in the live array, which
-    // stays rooted across the collections `held` may run (kept in this frame below).
-    let held = !counter.is_null() && unsafe { &*counter }.held(rt) != 0;
+    // stays rooted across the collections `held` may run (kept in this frame below); the
+    // certificate is the caller's.
+    let held = !counter.is_null() && unsafe { (*counter).held_from_frame(rt, from_frame) } != 0;
     core::hint::black_box(array);
     if held {
         return Err(rt.raise(
@@ -626,7 +644,7 @@ pub fn take_read(rt: &mut Rt, buffer: Value, read: usize) -> PyResult<Value> {
     let (base, len, cap) = (array.base.get(), array.len.get(), array.cap.get());
     if base.is_null() || array.data.get() != base || cap != len + 1 || read > len {
         let filled = Value::int(read as i64).expect("read size within the buffer size");
-        mutate::resize(rt, buffer, filled)?;
+        mutate::resize(rt, buffer, filled, false)?;
         return mutate::take_bytes(rt, buffer, &[]);
     }
     check_exports(rt, array)?;
@@ -1579,7 +1597,7 @@ fn array_init(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<V
     {
         let iterator = constructor_iterator(rt, source, "bytearray")?;
         while let Some(item) = container::next(rt, iterator)? {
-            mutate::append(rt, this, item)?;
+            mutate::append(rt, this, item, false)?;
         }
         return Ok(Value::NONE);
     }
@@ -1686,11 +1704,12 @@ static ARRAY_METHODS: &[MethodDef] = common_methods![
     MethodDef::method("__iadd__", NativeFn::OneArg(mutate::iadd)).as_sequence_slot(),
     MethodDef::method("__imul__", NativeFn::OneArg(mutate::imul)).as_sequence_slot(),
     MethodDef::method("__alloc__", NativeFn::NoArgs(mutate::alloc)),
-    MethodDef::method("append", NativeFn::OneArg(mutate::append)).with_trace(mutate::trace_append),
-    MethodDef::method("extend", NativeFn::OneArg(mutate::extend)),
+    MethodDef::method("append", NativeFn::OneArgWithFrameOrigin(mutate::append))
+        .with_trace(mutate::trace_append),
+    MethodDef::method("extend", NativeFn::OneArgWithFrameOrigin(mutate::extend)),
     MethodDef::method(
         "insert",
-        NativeFn::Positional {
+        NativeFn::PositionalWithFrameOrigin {
             min: 2,
             max: 2,
             f: mutate::insert
@@ -1698,16 +1717,16 @@ static ARRAY_METHODS: &[MethodDef] = common_methods![
     ),
     MethodDef::method(
         "pop",
-        NativeFn::Positional {
+        NativeFn::PositionalWithFrameOrigin {
             min: 0,
             max: 1,
             f: mutate::pop
         }
     ),
-    MethodDef::method("remove", NativeFn::OneArg(mutate::remove)),
+    MethodDef::method("remove", NativeFn::OneArgWithFrameOrigin(mutate::remove)),
     MethodDef::method("reverse", NativeFn::NoArgs(mutate::reverse)),
-    MethodDef::method("clear", NativeFn::NoArgs(mutate::clear)),
-    MethodDef::method("resize", NativeFn::OneArg(mutate::resize)),
+    MethodDef::method("clear", NativeFn::NoArgsWithFrameOrigin(mutate::clear)),
+    MethodDef::method("resize", NativeFn::OneArgWithFrameOrigin(mutate::resize)),
     MethodDef::method("copy", NativeFn::NoArgs(mutate::copy)),
     MethodDef::method(
         "take_bytes",

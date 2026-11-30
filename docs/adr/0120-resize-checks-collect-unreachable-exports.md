@@ -40,13 +40,19 @@ per-instruction liveness tables (dead temporaries and returned frames' slots are
   (`resize`, `close`) and `ctypes.resize`. `memoryview.release()` already collected before
   refusing (gh-142664 follow-up).
 - The collections ordinarily scan the whole native stack and registers (`Heap::collect_young`,
-  then `Rt::collect`). `BytesIO.write` uses the innermost driver floor for its full collection
-  only when its immediate native invocation has a published call window and no JIT trace is
-  running on the mutator. Before checking the export count again it still acquires the source
-  normally. The limited scan runs before that acquisition: the excluded frames need only the
-  rooted callee, receiver, source and arguments. Suspended native callers above a nested
-  driver and independent native buffer leases remain live. The collection otherwise behaves
-  like `Rt::collect`, not Python's explicit `gc.collect()`.
+  then `Rt::collect`). A resizing method its dispatch certifies as called directly from a
+  bytecode call window (`NativeFn::{NoArgs,OneArg,Positional}WithFrameOrigin`, `from_frame`)
+  checks through `ExportCounter::held_from_frame`: when no JIT trace is running, both
+  collections scan the native stack only from the innermost driver floor up
+  (`Rt::call_window_floor`), as `gc.collect()` does, so the obsolete words the dispatch and
+  the method's own frames left below it (the temporaries of
+  `os.readinto(fd, memoryview(b)[n:])`) keep no view alive. Each such check sits where the
+  body holds nothing but its rooted receiver and arguments, registered roots and Rust data
+  (after its argument conversions, before it acquires any other buffer). The certified
+  methods: `bytearray.resize/append/extend/insert/pop/remove/clear`,
+  `array.array.append/extend/frombytes/fromlist/fromunicode/insert/pop/remove/clear`,
+  `BytesIO.write/truncate/close`, `mmap.close/resize/__exit__` and `ctypes.resize`. The
+  collection otherwise behaves like `Rt::collect`, not Python's explicit `gc.collect()`.
 - Safety at the call sites. A collection frees only unreachable objects and moves nothing.
   What the frames above the check hold when it runs: the exporter and the arguments (rooted
   by the caller's frame or conservatively), Rust-owned byte vectors, and slices into the
@@ -65,18 +71,13 @@ per-instruction liveness tables (dead temporaries and returned frames' slots are
 - Deviation: a view kept only by cyclic garbage no longer blocks the resize (CPython raises
   until its cycle collector runs).
 - Residual difference: a stale conservative root can still block a resize that CPython
-  allows. The direct `BytesIO.write` path excludes the eleven obsolete stack words seen
-  on dbg-1110 in `bytes_write`, `descr::call_native` and `CALL_METHOD`; it does not exclude
-  callee-saved registers or native frames above the driver. A write executed from a live
-  JIT trace or called by another native function still scans the whole stack and may see a
-  stale view. Neither path is generally safe to restrict: a trace may have spill-only
-  roots, and the native caller may use or publish a view held only in its locals. Other
-  resize checks keep the whole-stack scan, including `bytearray`'s `+=` fast path
-  (`inplace_concat_exact`). For example, a module-level loop
-  `while n := f(fd, memoryview(b)[i:]): …` followed by `b.resize(i)` could still raise on
-  w36-linux unless preceded by `gc.collect()`. `bytesio_views_closed.py` covers the direct
-  discarded view, and `bytesio_native_owners.py` covers the suspended dictionary update
-  and the slice's independent native lease.
+  allows where no certificate applies: a resize run from a live JIT trace or called by
+  another native function (which may use or publish a view held only in its locals), and
+  the slot paths (`del b[i:j]`, slice assignment, `+=`, `*=`, including `bytearray`'s
+  `inplace_concat_exact`), which handlers call without a certificate. Callee-saved registers
+  are still scanned. `temporary_view_resizes.py` covers the certified methods,
+  `bytesio_views_closed.py` the direct discarded view, and `bytesio_native_owners.py` the
+  suspended dictionary update and the slice's independent native lease.
 - Cost: nothing while no export is active (one load and compare, inlined). An operation
   refused because a live view exists pays a minor and a full collection each time it is
   tried: bounded by the live heap per refused call, not by how often the program retried;

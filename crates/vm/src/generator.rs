@@ -2803,6 +2803,67 @@ pub fn close(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
     }
 }
 
+/// `close()` called as a method of a generator or coroutine: [`close`], then the prompt
+/// finalization CPython's reference counting gives what the closed frame held alone.
+///
+/// A suspended generator or coroutine left in the closed object's image (the iterator of a
+/// `for` loop the frame was in, a local), other than the delegate [`close`] closes itself,
+/// dies with the frame in CPython and runs its `finally` blocks at once (`os.fwalk` closing
+/// its directory descriptors when the generator wrapping it is closed). When the image held
+/// one that needs finalization, a collection runs after the close and the queued finalizers
+/// run before this returns; one still referenced elsewhere is left alone. `from_frame`
+/// certifies a direct call from a bytecode call window: the collection then scans the native
+/// stack from the driver floor up, so obsolete stack words do not keep the orphan alive.
+pub fn close_method(vm: &mut VmThread, object: AnyGen, from_frame: bool) -> PyResult<Value> {
+    let orphans = object.state() == GenState::Suspended && holds_finalizable(object);
+    let result = close(vm, object)?;
+    if !orphans || object.state() != GenState::Finished {
+        return Ok(result);
+    }
+    cold_path();
+    rooted(vm, 1, |vm, slots| {
+        slots.set(0, result);
+        // SAFETY: the receiver is rooted by its call window when `from_frame` is true (the
+        // dispatch's certificate) and the result by the slot; nothing else is held.
+        unsafe { finalize_orphans(vm, from_frame) }?;
+        Ok(slots[0])
+    })
+}
+
+/// Whether the image of the suspended `object` holds another suspended generator or
+/// coroutine registered for finalization, besides the delegate of a `yield from`.
+fn holds_finalizable(object: AnyGen) -> bool {
+    let delegate = object.delegating_yield().map(|a| a - 1);
+    let top = object.image_top();
+    (1..top).filter(|&index| Some(index) != delegate).any(|index| {
+        AnyGen::downcast(object.image_slot(index)).is_some_and(|held| {
+            held.state() == GenState::Suspended && held.flags() & FINALIZER_REGISTERED != 0
+        })
+    })
+}
+
+/// Collects (from the driver floor up when `from_frame` certifies it) and runs the
+/// finalizers the collection queued ([`close_method`]).
+///
+/// # Safety
+/// When `from_frame` is true, no native frame below the driver floor holds the only
+/// reference to a heap object still needed.
+#[cold]
+unsafe fn finalize_orphans(vm: &mut VmThread, from_frame: bool) -> PyResult<()> {
+    let floor = if from_frame {
+        vm.untraced_driver_native_sp()
+    } else {
+        ptr::null()
+    };
+    if floor.is_null() {
+        vm.rt.collect();
+    } else {
+        // SAFETY: caller contract.
+        unsafe { vm.rt.heap_mut().collect_at_native_floor(floor) };
+    }
+    vm.service_collector_queues()
+}
+
 /// Finalizes a generator.
 ///
 /// CPython's `_PyGen_Finalize`, for the collector's finalizer queue (PLAN.md §2.3, Phase 7)

@@ -122,28 +122,60 @@ impl ExportCounter {
     /// native stack is scanned conservatively, as by an allocation-triggered collection.
     #[inline]
     pub fn held(&self, rt: &mut Rt) -> usize {
-        self.held_with_major(rt, Rt::collect)
-    }
-
-    /// As [`Self::held`], with a caller-supplied full collection when the minor leaves exports.
-    ///
-    /// `collect` must run a full collection without running Python. The caller must uphold
-    /// any additional rooting requirements of the collector it supplies.
-    #[inline]
-    pub fn held_with_major(&self, rt: &mut Rt, collect: impl FnOnce(&mut Rt)) -> usize {
         if self.active.get() == 0 {
             return 0;
         }
-        self.collect_held(rt, collect)
+        self.collect_held(rt)
+    }
+
+    /// As [`Self::held`], for a check in a native method whose dispatch certified that it
+    /// was called directly from a bytecode call window (`from_frame`, passed by
+    /// [`crate::typeobj::NativeFn::OneArgWithFrameOrigin`] and its siblings).
+    ///
+    /// Then the collections scan the native stack only from the innermost untraced driver
+    /// floor up ([`Rt::call_window_floor`]), as an explicit `gc.collect()` does: obsolete
+    /// words the dispatch and the method's own frames left below it (the temporary views of
+    /// `os.readinto(fd, memoryview(b)[n:])`, ADR 0120) do not keep views alive. Without
+    /// the certificate, or while a JIT trace runs, it is [`Self::held`].
+    ///
+    /// # Safety
+    /// When `from_frame` is true, no native frame below the driver floor holds the only
+    /// reference to a heap object still needed: the calling body holds nothing but its
+    /// receiver and arguments (rooted by the call window) and plain Rust data at this point.
+    #[inline]
+    pub unsafe fn held_from_frame(&self, rt: &mut Rt, from_frame: bool) -> usize {
+        if self.active.get() == 0 {
+            return 0;
+        }
+        self.collect_held_from_frame(rt, from_frame)
     }
 
     #[cold]
-    fn collect_held(&self, rt: &mut Rt, collect: impl FnOnce(&mut Rt)) -> usize {
+    fn collect_held_from_frame(&self, rt: &mut Rt, from_frame: bool) -> usize {
+        let floor = if from_frame {
+            rt.call_window_floor()
+        } else {
+            core::ptr::null()
+        };
+        if floor.is_null() {
+            return self.collect_held(rt);
+        }
+        rt.heap_mut().collect_young_with_native_floor(floor);
+        if self.active.get() == 0 {
+            return 0;
+        }
+        // SAFETY: caller contract: everything below the floor is rooted elsewhere.
+        unsafe { rt.heap_mut().collect_at_native_floor(floor) };
+        self.active.get()
+    }
+
+    #[cold]
+    fn collect_held(&self, rt: &mut Rt) -> usize {
         rt.heap_mut().collect_young();
         if self.active.get() == 0 {
             return 0;
         }
-        collect(rt);
+        rt.collect();
         self.active.get()
     }
     /// Counts one acquisition without a lease (a C consumer's `Py_buffer`, released by
