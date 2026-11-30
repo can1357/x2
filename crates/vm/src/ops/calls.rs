@@ -100,6 +100,12 @@ pub unsafe fn CALL(st: &mut St, o: impl Operands) -> Ctl {
         // SAFETY: callee is the exact runtime intrinsic and the X word is fetched.
         return unsafe { js_new_call(st, o, owner, site) };
     }
+    if owner.has_flags(CodeFlags::JS)
+        // SAFETY: the X word is fetched and the window verified.
+        && let Some(ctl) = unsafe { enter_js_loose(st, o, callee) }
+    {
+        return ctl;
+    }
     // SAFETY: the verified window contains the callee and positional arguments.
     let result = unsafe { call::call_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE) };
     // Specialisation does not allocate or run Python. It uses the saved caller code
@@ -147,6 +153,39 @@ unsafe fn enter_js_reference(st: &mut St, o: impl Operands, count: usize) -> Opt
     }
     Some(ctl)
 }
+
+/// A plain call from JS code, `f(a, b, c)`, of a JS function with simple parameters and no
+/// `this` (an arrow, or a function that never reads `this`: its fast arity is
+/// [`NO_FAST_ARITY`] otherwise) that declares another count: binds as the JS binder does,
+/// extra arguments dropped and missing ones `undefined`, and enters the function in the
+/// call window. An exact count takes the specialised call instead; `None` before any
+/// effect.
+///
+/// # Safety
+/// Handler-body contract; the X word is fetched and the call window verified.
+#[inline]
+unsafe fn enter_js_loose(st: &mut St, o: impl Operands, callee: Value) -> Option<Ctl> {
+    let function = Gc::<Function>::exact(callee)?;
+    let params = function.fast_arity();
+    if params == NO_FAST_ARITY || usize::from(params) == o.c() || !function.code().has_flags(CodeFlags::JS) {
+        return None;
+    }
+    let params = usize::from(params);
+    let window = o.b();
+    // SAFETY: handler-body contract; as in `enter_js_reference`.
+    if unsafe { VmThread::from_thread_ref(st.th) }.tracing_active()
+        || st.base.wrapping_add(window + params) > unsafe { (*st.th).stack_end }
+    {
+        return None;
+    }
+    for i in o.c()..params {
+        // SAFETY: the stack has room for the parameters (checked above).
+        unsafe { st.base.add(window + i).write(Value::UNDEFINED) };
+    }
+    // SAFETY: the window holds `params` arguments after the frame header's room.
+    Some(unsafe { frame::enter_py(st, o, o.a(), window, params, callee) })
+}
+
 
 /// The original Function.prototype.call on an exact user function has the same
 /// argument window as an explicit reference call. The resolved native (not its name)

@@ -1761,6 +1761,13 @@ fn string_char(rt: &Rt, object: Value, key: Value) -> Option<Value> {
 /// code). `None` leaves the operator to `has_property`.
 #[inline(always)]
 pub(super) fn has_property(rt: &Rt, key: Value, object: Value, leaf: bool) -> Option<bool> {
+    // An array's own element: a present index of an exact list (the generic walk answers
+    // holes and indices past the end, which a prototype may hold).
+    if let Some(items) = Gc::<List>::exact(object) {
+        let index = usize::try_from(key.is_int().then(|| key.as_int())?).ok()?;
+        return (index < list::len(items) && (!list::has_holes(items) || list::has_own_index(items, index)))
+            .then_some(true);
+    }
     let map = Gc::<Dict>::exact(object)?;
     if !key.is_str() || dict::metadata(map).is_some() {
         return None;

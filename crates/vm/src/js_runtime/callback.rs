@@ -6,17 +6,20 @@
 //! interpreter's own non-allocating operation while that needs no user code (numbers, strict
 //! equality); a comparator `a - b` or `b - a` over numbers sorts them natively, and `reduce`
 //! folds an array without holes in one loop while the operation stays inline. A predicate
-//! body `return x OP c` (or `x.name OP c`) of its first parameter and one captured variable,
-//! `id => id === wanted`, runs the same way for every builtin calling it. A callback
+//! body `return x OP c` (or `x.name OP c`) of its first parameter and one captured variable
+//! or constant, `id => id === wanted` or `entry => entry.weight * 2`, and a projection
+//! `return x.name`, `entry => entry.enabled`, run the same way for every builtin calling it,
+//! without a frame. A callback
 //! goes through [`RepeatedJsCall`], which reuses a validated entry frame or falls back to
 //! ordinary `call_this` dispatch for an exotic callable.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::ops::Range;
 
-use abi::{Op, Value};
+use abi::{Ins, Op, Value};
 use compiler::CellSource;
-use compiler::opflags::{JS_OP_ADD, JS_OP_SUB};
+use compiler::opflags::{JS_BINOP_K_LEFT, JS_OP_ADD, JS_OP_SUB};
+use objects::dict::{self, Dict};
 use objects::list::{self, List, SortLess};
 use objects::tuple::{self, Tuple};
 use objects::{Gc, PyResult, Rt};
@@ -51,80 +54,153 @@ fn first_param(code: Gc<Code>) -> usize {
     usize::from(code.has_flags(F::JS_THIS) || code.has_flags(F::METHOD))
 }
 
-/// A whole body `return x OP c` or `return c OP x`, where `x` is the first parameter or
-/// one property `x.name` of it and `c` a variable captured from an enclosing scope:
-/// `id => id === wanted`, `item => item.id !== wanted`.
-#[derive(Clone, Copy)]
-struct Captured {
-    kind: u32,
-    /// The enclosing scope's binding, rooted by the callback's closure tuple.
-    cell: Gc<ClosureCell>,
-    /// Whether the captured variable is the left operand.
-    captured_left: bool,
+/// A whole body of the first parameter `x` short enough to evaluate without a frame:
+/// `return x.name` (`entry => entry.enabled`), or `return x OP y` (either order) where `x` is
+/// the parameter or one property `x.name` of it and `y` a variable captured from an
+/// enclosing scope or a constant: `id => id === wanted`, `item => item.id !== wanted`,
+/// `entry => entry.weight * 2`.
+struct Inline {
     /// `x.name` reads own data properties only; every other read enters JS.
     field: Option<Value>,
+    /// The operation and its other operand, with whether that operand is on the left.
+    op: Option<(u32, Other, bool)>,
+    /// The last compact string shape `x` had and the inline slot of `name` in it: the items
+    /// of one array are usually literals of one shape.
+    slot: Cell<(u16, u32)>,
 }
 
-impl Captured {
+/// The second operand of an [`Inline`] body.
+#[derive(Clone, Copy)]
+enum Other {
+    /// The enclosing scope's binding, rooted by the callback's closure tuple.
+    Cell(Gc<ClosureCell>),
+    /// A constant of the callback's code, which the code keeps alive.
+    Constant(Value),
+}
+
+impl Inline {
     fn of(callback: Value) -> Option<Self> {
         let function = Gc::<Function>::exact(callback)?;
         let code = function.code();
         let param = first_param(code);
-        // Cell descriptors and property names need the prepared code; the first call
-        // prepares it.
+        // Cell descriptors, constants and property names need the prepared code; the first
+        // call prepares it.
         if !plain_body_flags(code) || code.argcount() <= param || !code.is_prepared() {
             return None;
         }
-        let (enter, load, operand, field, op, kind, ret) =
-            if let Some([enter, load, op, kind, ret]) = code.short_body() {
-                (enter, load, param, None, op, kind, ret)
+        // `x.name` into a register other than the parameter's: the read's register and name.
+        let read = |ins: Ins| {
+            (ins.op() == Some(Op::JS_GET_PROP) && ins.b() == param && ins.a() != param)
+                .then(|| (ins.a(), code.attr_name(ins.c())))
+        };
+        // `JS_BINOP_K` of `operand` (its X word `kind`): the operation and its constant.
+        let constant = |op: Ins, kind: Ins, operand: usize| {
+            if op.op() != Some(Op::JS_BINOP_K) || op.b() != operand {
+                return None;
+            }
+            let flags = kind.bits();
+            let k = *code.consts().get(op.c())?;
+            Some((flags & !JS_BINOP_K_LEFT, Other::Constant(k), flags & JS_BINOP_K_LEFT != 0))
+        };
+        if let Some([enter, get, ret]) = code.short_body() {
+            // `x.name`.
+            let (register, name) = read(get)?;
+            return (enter.op() == Some(Op::ENTER) && ret.op() == Some(Op::RETURN) && ret.a() == register)
+                .then(|| Self { field: Some(name), op: None, slot: Cell::new((0, 0)) });
+        }
+        let (enter, field, op, other, ret) = if let Some([enter, op, kind, ret]) = code.short_body() {
+            // `x OP k`.
+            (enter, None, op, constant(op, kind, param)?, ret)
+        } else if let Some([enter, a, b, kind, ret]) = code.short_body() {
+            if let Some((register, name)) = read(a) {
+                // `x.name OP k`.
+                (enter, Some(name), b, constant(b, kind, register)?, ret)
             } else {
-                let [enter, a, b, op, kind, ret] = code.short_body()?;
-                let (load, read) = if a.op() == Some(Op::LOAD_CELL) { (a, b) } else { (b, a) };
-                if read.op() != Some(Op::JS_GET_PROP) || read.b() != param || read.a() == param
-                    || read.a() == load.a()
-                {
+                // `x OP c` of a captured `c`.
+                let (load, op) = (a, b);
+                if load.op() != Some(Op::LOAD_CELL) || load.a() == param {
                     return None;
                 }
-                (enter, load, read.a(), Some(code.attr_name(read.c())), op, kind, ret)
-            };
-        if enter.op() != Some(Op::ENTER)
-            || load.op() != Some(Op::LOAD_CELL)
-            || op.op() != Some(Op::JS_BINOP)
-            || ret.op() != Some(Op::RETURN)
-            || ret.a() != op.a()
-            || load.a() == param
+                let left = Self::captured_left(op, load.a(), param)?;
+                (enter, None, op, (kind.bits(), Self::cell(function, code, load)?, left), ret)
+            }
+        } else {
+            // `x.name OP c` of a captured `c`.
+            let [enter, a, b, op, kind, ret] = code.short_body()?;
+            let (load, get) = if a.op() == Some(Op::LOAD_CELL) { (a, b) } else { (b, a) };
+            let (register, name) = read(get)?;
+            if load.op() != Some(Op::LOAD_CELL) || load.a() == param || register == load.a() {
+                return None;
+            }
+            let left = Self::captured_left(op, load.a(), register)?;
+            (enter, Some(name), op, (kind.bits(), Self::cell(function, code, load)?, left), ret)
+        };
+        (enter.op() == Some(Op::ENTER) && ret.op() == Some(Op::RETURN) && ret.a() == op.a())
+            .then(|| Self { field, op: Some(other), slot: Cell::new((0, 0)) })
+    }
+
+    /// The own data property `key` of `x`, or `None` when it needs the interpreter (an
+    /// accessor, an inherited or missing property, a lazy import, a non-dict). A compact
+    /// string shape (which no descriptor or lazy import has) is read at the slot remembered
+    /// for it.
+    #[inline(always)]
+    fn field(&self, rt: &Rt, x: Value, key: Value) -> Option<Value> {
+        let map = Gc::<Dict>::exact(x)?;
+        let shape = map.shape.strings();
+        let (seen, index) = self.slot.get();
+        if shape != 0 && shape == seen {
+            // SAFETY: this shape fixes the ordinal of the live own string slot of `key`.
+            return Some(unsafe { dict::inline_value_at(map, index) });
+        }
+        let value = super::lazy_globals::own_data(rt, x, key).filter(|value| !rt.is_lazy_import(*value))?;
+        if shape != 0
+            && let Some(Some(index)) = Gc::<objects::string::Str>::exact(key).and_then(|key| dict::shared_string_index(rt, map, key))
+            && let Ok(index) = u32::try_from(index)
         {
+            self.slot.set((shape, index));
+        }
+        Some(value)
+    }
+
+    /// Whether the captured register `load` is the left operand of the `JS_BINOP` `op` over it
+    /// and `operand`; `None` when `op` is not that.
+    fn captured_left(op: Ins, load: usize, operand: usize) -> Option<bool> {
+        if op.op() != Some(Op::JS_BINOP) {
             return None;
         }
-        let captured_left = if (op.b(), op.c()) == (load.a(), operand) {
-            true
-        } else if (op.b(), op.c()) == (operand, load.a()) {
-            false
-        } else {
-            return None;
-        };
+        match (op.b(), op.c()) {
+            pair if pair == (load, operand) => Some(true),
+            pair if pair == (operand, load) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The closure cell the `LOAD_CELL` `load` of `function` reads.
+    fn cell(function: Gc<Function>, code: Gc<Code>, load: Ins) -> Option<Other> {
         let CellSource::Closure(index) = code.cells().get(load.d())?.source else { return None };
         let closure = Gc::<Tuple>::exact(function.closure())?;
-        let cell = Gc::<ClosureCell>::downcast(tuple::item_at(closure, index as usize)?)?;
-        Some(Self { kind: kind.bits(), cell, captured_left, field })
+        Some(Other::Cell(Gc::<ClosureCell>::downcast(tuple::item_at(closure, index as usize)?)?))
     }
 
     /// The body's result for the first argument `x`, or `None` when the read or the
     /// operation needs the interpreter (an accessor, an inherited or missing property, an
     /// unset binding, coercion).
     #[inline(always)]
-    fn apply(self, rt: &Rt, x: Value) -> Option<Value> {
-        let captured = self.cell.get();
-        if captured.is_unbound() {
-            return None;
-        }
+    fn apply(&self, rt: &Rt, x: Value) -> Option<Value> {
         let x = match self.field {
             None => x,
-            Some(key) => super::lazy_globals::own_data(rt, x, key).filter(|value| !rt.is_lazy_import(*value))?,
+            Some(key) => self.field(rt, x, key)?,
         };
-        let (left, right) = if self.captured_left { (captured, x) } else { (x, captured) };
-        crate::ops::js::fast_binop(self.kind, left, right)
+        let Some((kind, other, other_left)) = self.op else { return Some(x) };
+        let other = match other {
+            Other::Cell(cell) => cell.get(),
+            Other::Constant(k) => k,
+        };
+        if other.is_unbound() {
+            return None;
+        }
+        let (left, right) = if other_left { (other, x) } else { (x, other) };
+        crate::ops::js::fast_binop(kind, left, right)
     }
 }
 
@@ -226,7 +302,7 @@ impl Binop {
 /// A builtin's callback with its receiver (`thisArg`), classified once.
 pub(super) struct Callback {
     binop: Option<Binop>,
-    captured: Option<Captured>,
+    inline: Option<Inline>,
     /// Only this builtin call reaches the cache, and never from inside one of its own calls.
     repeated: RefCell<RepeatedJsCall>,
 }
@@ -237,7 +313,7 @@ impl Callback {
     pub(super) fn new(value: Value, this: Value) -> Self {
         Self {
             binop: None,
-            captured: Captured::of(value),
+            inline: Inline::of(value),
             repeated: RefCell::new(RepeatedJsCall::new(value, this)),
         }
     }
@@ -260,9 +336,9 @@ impl Callback {
     /// What the callback raises.
     #[inline]
     pub(super) fn call(&self, rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
-        if let Some(captured) = self.captured
+        if let Some(inline) = &self.inline
             && !vm_of(rt).local.trace.active()
-            && let Some(result) = captured.apply(rt, args.first().copied().unwrap_or(Value::UNDEFINED))
+            && let Some(result) = inline.apply(rt, args.first().copied().unwrap_or(Value::UNDEFINED))
         {
             return Ok(result);
         }
