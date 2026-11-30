@@ -225,7 +225,8 @@ fn append_result(rec: &mut Recorder, _: Intrinsic, first: Input, args: Range<usi
     let items = first.get(rec)?;
     if rec.ty(items) != IrType::LIST { return Ok(None); }
     let item = access::value_ref(rec, args.start)?;
-    access::append_with_room(rec, items, item)?;
+    // A kernel's preallocated result has room; a window body's starts empty.
+    access::append(rec, list.value(runtime(rec)), items, item)?;
     rec.kval(Value::UNDEFINED).map(Some)
 }
 

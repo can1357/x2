@@ -12,29 +12,100 @@ use crate::js_runtime::{arg, int_value, type_error};
 use crate::registry::StateKey;
 
 const MODULE: &str = "internal:callback-array";
-static FILTER_ONE: StateKey = StateKey::new("js.array_kernel_filter_one");
+/// The window bodies by [`Window`] index once loaded; `TRUE` after the first request.
+static WINDOWS: StateKey = StateKey::new("js.array_window_bodies");
 
-/// Prepare on reuse outside the recorder, which must not run guest code just
-/// to discover a builtin's implementation.
-pub(in crate::js_runtime) fn warm_filter_one(rt: &mut Rt) -> PyResult<()> {
-    let state = super::state_rt(rt, &FILTER_ONE);
+/// A native `Array.prototype` callback method whose call `source.method(cb)` a trace may run
+/// as the bytecode of its window body (`findIn` … `filterIn` in `callback-array.ts`), so the
+/// trace inlines the loop and the callback instead of calling the native.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Window { Find, FindIndex, FindLast, FindLastIndex, Some, Every, ForEach, Map, Filter }
+
+impl Window {
+    const ALL: [Self; 9] = [
+        Self::Find, Self::FindIndex, Self::FindLast, Self::FindLastIndex, Self::Some, Self::Every,
+        Self::ForEach, Self::Map, Self::Filter,
+    ];
+
+    /// The window of the `Array.prototype` method named `name`.
+    pub fn of(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|window| window.method() == name)
+    }
+
+    const fn method(self) -> &'static str {
+        match self {
+            Self::Find => "find",
+            Self::FindIndex => "findIndex",
+            Self::FindLast => "findLast",
+            Self::FindLastIndex => "findLastIndex",
+            Self::Some => "some",
+            Self::Every => "every",
+            Self::ForEach => "forEach",
+            Self::Map => "map",
+            Self::Filter => "filter",
+        }
+    }
+
+    const fn export(self) -> &'static str {
+        match self {
+            Self::Find => "findIn",
+            Self::FindIndex => "findIndexIn",
+            Self::FindLast => "findLastIn",
+            Self::FindLastIndex => "findLastIndexIn",
+            Self::Some => "someIn",
+            Self::Every => "everyIn",
+            Self::ForEach => "forEachIn",
+            Self::Map => "mapIn",
+            Self::Filter => "filterIn",
+        }
+    }
+
+    /// Whether the method creates its result with `ArraySpeciesCreate`, which the body
+    /// replaces with an array literal: only right under the default species.
+    pub const fn species(self) -> bool {
+        matches!(self, Self::Map | Self::Filter)
+    }
+}
+
+/// Loads the window bodies on the second request, outside the recorder, which must not run
+/// guest code just to discover a builtin's implementation.
+pub(in crate::js_runtime) fn warm_windows(rt: &mut Rt) -> PyResult<()> {
+    let state = super::state_rt(rt, &WINDOWS);
+    if state.is_tuple() {
+        return Ok(());
+    }
     if state.is_unbound() {
-        super::vm_of(rt).set_state(&FILTER_ONE, Value::TRUE);
+        super::vm_of(rt).set_state(&WINDOWS, Value::TRUE);
         return Ok(());
     }
     let module = super::library::intrinsic(super::vm_of(rt), MODULE)?;
-    let key = super::name(rt, "filterOne")?;
-    let body = objects::attribute::getattr(rt, module, key)?;
-    let function = Gc::<crate::function::Function>::exact(body).expect("trusted filter body");
-    crate::function::prepare(super::vm_of(rt), function)?;
-    super::vm_of(rt).set_state(&FILTER_ONE, body);
-    Ok(())
+    abi::rooted(rt, Window::ALL.len() + 3, |rt, roots| {
+        roots.set(0, module);
+        for (index, window) in Window::ALL.into_iter().enumerate() {
+            let key = super::name(rt, window.export())?;
+            let body = objects::attribute::getattr(rt, roots[0], key)?;
+            roots.set(index + 3, body);
+            let function = Gc::<crate::function::Function>::exact(body).expect("trusted window body");
+            crate::function::prepare(super::vm_of(rt), function)?;
+        }
+        let key = super::name(rt, "bindResultWriters")?;
+        let bind = objects::attribute::getattr(rt, roots[0], key)?;
+        roots.set(0, bind);
+        roots.set(1, kernel_native(rt, &DEFINE, &DEFINE_DEF)?);
+        roots.set(2, kernel_native(rt, &APPEND, &APPEND_DEF)?);
+        objects::call::call(rt, roots[0], &[roots[1], roots[2]], Value::NONE)?;
+        let bodies = objects::tuple::from_slice(rt, &roots[3..])?;
+        super::vm_of(rt).set_state(&WINDOWS, bodies);
+        Ok(())
+    })
 }
 
-pub(in crate::js_runtime) fn filter_one(rt: &Rt) -> Option<Value> {
-    let body = super::state_rt(rt, &FILTER_ONE);
-    body.is_func().then_some(body)
+/// The loaded window body of `window`, if [`warm_windows`] loaded them.
+pub(in crate::js_runtime) fn window_body(rt: &Rt, window: Window) -> Option<Value> {
+    let bodies = Gc::<objects::tuple::Tuple>::exact(super::state_rt(rt, &WINDOWS))?;
+    Some(objects::tuple::item(bodies, window as usize))
 }
+
 static MAP: CallbackKernel = CallbackKernel::array(MODULE, "map");
 static FILTER: CallbackKernel = CallbackKernel::array(MODULE, "filter");
 static FLAT_MAP: CallbackKernel = CallbackKernel::array(MODULE, "flatMap");

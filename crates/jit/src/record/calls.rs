@@ -434,16 +434,18 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let given = insn.c + usize::from(!no_self);
         return inline_python(rec, insn, callee_slot, callee, window, given, !no_self);
     }
+    // `source.find(cb)` and the other callback methods with a window body: the trace runs
+    // the body's bytecode, so it inlines the loop and the callback, not a native call.
     if insn.c == 1 && insn.next == insn.pc + 2 && receiver.is_list()
         && let Some(def) = descr::native_def(callee)
-        && let Some(body) = vm::js_runtime::single_filter_body(runtime(rec), def, receiver)
+        && let Some((body, species)) = vm::js_runtime::window_body(runtime(rec), def, receiver)
         && let Some(callback) = Gc::<Function>::exact(rec.value(insn.b + 1))
         && callback.code().has_flags(CodeFlags::JS) && !callback.code().is_resumable()
         && (!callback.code().has_flags(CodeFlags::METHOD) || callback.code().has_flags(CodeFlags::JS_THIS))
     {
         guard_target(rec, callee_slot, callee, def)?;
         let arg = rec.get(insn.b + 1)?;
-        if rec.ty(arg) != IrType::FUNC { return Err(Abort("untyped filter callback")); }
+        if rec.ty(arg) != IrType::FUNC { return Err(Abort("untyped array callback")); }
         let observed = callback.code().value(runtime(rec));
         let k = rec.kobj(observed)?;
         if super::fresh_function::Recipe::of(rec.ir(), arg).is_none_or(|recipe| recipe.code != k) {
@@ -452,7 +454,8 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             rec.guard(IrOp::EQ, code, expected)?;
         }
         let array = value_ref(rec, insn.b)?;
-        let ok = helpers::call(rec, helpers::natives::JS_CAN_SINGLE_FILTER, &[array])?;
+        let species = rec.ki64(i64::from(species))?;
+        let ok = helpers::call(rec, helpers::natives::JS_CAN_WINDOW, &[array, species])?;
         let one = rec.ki64(1)?;
         rec.guard(IrOp::EQ, ok, one)?;
         let start = rec.code().at(insn.pc);

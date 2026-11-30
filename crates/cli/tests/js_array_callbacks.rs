@@ -62,5 +62,5 @@ fn singleton_filter_records_arbitrary_predicates_without_replay() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(stdout.lines().any(|line| line == "single ok"));
-    assert!(stdout.contains("call:js_can_single_filter"), "no guest singleton implementation:\n{stdout}");
+    assert!(stdout.contains("call:js_can_window"), "no guest singleton implementation:\n{stdout}");
 }

@@ -163,13 +163,19 @@ fn cached_array_species(rt: &Rt, items: Gc<List>) -> bool {
     Gc::<Type>::downcast(ctor).is_some_and(|ty| ty.version.get() == guard.class_version)
 }
 
-/// Check *without* consulting guest properties. On a failed guard the whole
-/// builtin, including species and callback validation, runs as normal.
-pub fn can_trace_single_filter(rt: &Rt, array: Value) -> bool {
+/// The longest array a trace runs a window body over: the recorder unrolls its loop, and a
+/// longer traversal takes the native method's own loop kernel.
+pub const WINDOW_MAX: usize = 16;
+
+/// Whether a trace may run the window body of a callback method over `array` now, checked
+/// *without* consulting guest properties: an array of at most [`WINDOW_MAX`] items (with the
+/// default species when `species`), and no observer that would see the body's frames. On a
+/// failed guard the whole builtin, including species and callback validation, runs as normal.
+pub fn can_trace_window(rt: &Rt, array: Value, species: bool) -> bool {
     // SAFETY: this is a JS builtin on the active interpreter thread.
     let vm = unsafe { VmThread::from_rt_ref(rt) };
     Gc::<List>::exact(array).is_some_and(|items|
-        list::len(items) == 1 && list::has_own_index(items, 0) && cached_array_species(rt, items))
+        list::len(items) <= WINDOW_MAX && (!species || cached_array_species(rt, items)))
         && !rt.heap().alloc_observed() && !vm.tracing_active()
         && !crate::cpu_profile::active() && !vm.config().step_reenter && !vm.config().cache_stats
         && matches!(vm.config().record, crate::state::Record::Off)
@@ -179,12 +185,14 @@ pub fn can_trace_single_filter(rt: &Rt, array: Value) -> bool {
         && rt.th.depth.saturating_add(2) < rt.th.recursion_limit()
 }
 
-/// The self-hosted `filterOne` body a trace may call in place of `Array.prototype.filter` on
-/// `array`: `None` unless `def` is the intrinsic `filter` and [`can_trace_single_filter`] holds.
-pub fn single_filter_body(rt: &Rt, def: &MethodDef, array: Value) -> Option<Value> {
-    if def.name != "filter" || !ARRAY_METHODS.as_ptr_range().contains(&core::ptr::from_ref(def))
-        || !can_trace_single_filter(rt, array) { return None; }
-    callback_arrays::filter_one(rt)
+/// The window body a trace may run in place of the intrinsic `Array.prototype` method `def`
+/// called on `array` with one callback, and whether it needs the default species (the
+/// argument of [`can_trace_window`], which must hold); `None` for any other method.
+pub fn window_body(rt: &Rt, def: &MethodDef, array: Value) -> Option<(Value, bool)> {
+    if !ARRAY_METHODS.as_ptr_range().contains(&core::ptr::from_ref(def)) { return None; }
+    let window = callback_arrays::Window::of(def.name)?;
+    if !can_trace_window(rt, array, window.species()) { return None; }
+    Some((callback_arrays::window_body(rt, window)?, window.species()))
 }
 
 /// Whether `ArraySpeciesCreate(items, n)` is `ArrayCreate(n)`: `items` has no own
@@ -325,6 +333,10 @@ fn visit(rt: &mut Rt, callback: &Callback, value: Value, index: usize, array: Va
 /// The callback argument (`args[1]`) of an iteration method with its `thisArg` (`args[2]`).
 fn iteration_callback(rt: &mut Rt, args: &[Value]) -> PyResult<Callback> {
     let callback = callable(rt, arg(args, 1))?;
+    if args.len() == 2 && callback.is_func() && vm_of(rt).config().jit {
+        // A trace may run such a call as its window body: load the bodies outside the recorder.
+        callback_arrays::warm_windows(rt)?;
+    }
     Ok(Callback::new(callback, arg(args, 2)))
 }
 
@@ -1072,11 +1084,6 @@ fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     let callback = iteration_callback(rt, args)?;
     if len == 1 {
-        if args.len() == 2 && args[1].is_func() && vm_of(rt).config().jit
-            && callback_arrays::filter_one(rt).is_none() && can_trace_single_filter(rt, args[0])
-        {
-            callback_arrays::warm_filter_one(rt)?;
-        }
         let Some(value) = present_item(rt, items, 0)? else { return list::from_slice(rt, &[]); };
         return abi::rooted(rt, 1, |rt, root| {
             root.set(0, value); // The callback may remove its argument from the receiver.

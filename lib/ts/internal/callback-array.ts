@@ -5,12 +5,97 @@ type ArrayValue = any;
 type Visitor = (value: ArrayValue, index: number, source: ArrayValue[]) => ArrayValue;
 type DefineIndex = (result: ArrayValue[], index: number, value: ArrayValue) => void;
 
-// The native method and trace guard already validated a singleton with an own
-// data element, default species and no thisArg. The bytecode frame preserves
-// `value` if the callback mutates its source; a side exit never replays it.
-export function filterOne(source: ArrayValue[], cb: Visitor): ArrayValue[] {
-    const value = source[0];
-    return cb(value, 0, source) ? [value] : [];
+// Window bodies: a trace runs one in place of the native call `source.method(cb)`, its
+// receiver and callback straight from the call window. The recorder proved `source` an
+// array (with the default species for map and filter), `cb` an ordinary function and no
+// thisArg. The length is read once, as the native reads it; the bytecode frames keep each
+// visited value if the callback mutates its source, and a side exit resumes the loop
+// without replaying a callback.
+let defineResult: DefineIndex;
+let appendResult: (out: ArrayValue[], value: ArrayValue) => void;
+
+/** Hands the window bodies the native result writers; the runtime calls it once, at load. */
+export function bindResultWriters(define: DefineIndex, append: (out: ArrayValue[], value: ArrayValue) => void): void {
+    defineResult = define;
+    appendResult = append;
+}
+
+export function findIn(source: ArrayValue[], cb: Visitor): ArrayValue {
+    const length = source.length;
+    for (let i = 0; i < length; ++i) {
+        const value = source[i];
+        if (cb(value, i, source)) return value;
+    }
+    return undefined;
+}
+
+export function findIndexIn(source: ArrayValue[], cb: Visitor): number {
+    const length = source.length;
+    for (let i = 0; i < length; ++i) {
+        if (cb(source[i], i, source)) return i;
+    }
+    return -1;
+}
+
+export function findLastIn(source: ArrayValue[], cb: Visitor): ArrayValue {
+    for (let i = source.length - 1; i >= 0; --i) {
+        const value = source[i];
+        if (cb(value, i, source)) return value;
+    }
+    return undefined;
+}
+
+export function findLastIndexIn(source: ArrayValue[], cb: Visitor): number {
+    for (let i = source.length - 1; i >= 0; --i) {
+        if (cb(source[i], i, source)) return i;
+    }
+    return -1;
+}
+
+export function someIn(source: ArrayValue[], cb: Visitor): boolean {
+    const length = source.length;
+    for (let i = 0; i < length; ++i) {
+        if (i in source && cb(source[i], i, source)) return true;
+    }
+    return false;
+}
+
+export function everyIn(source: ArrayValue[], cb: Visitor): boolean {
+    const length = source.length;
+    for (let i = 0; i < length; ++i) {
+        if (i in source && !cb(source[i], i, source)) return false;
+    }
+    return true;
+}
+
+export function forEachIn(source: ArrayValue[], cb: Visitor): undefined {
+    const length = source.length;
+    for (let i = 0; i < length; ++i) {
+        if (i in source) cb(source[i], i, source);
+    }
+    return undefined;
+}
+
+export function mapIn(source: ArrayValue[], cb: Visitor): ArrayValue[] {
+    const length = source.length;
+    const out: ArrayValue[] = [];
+    for (let i = 0; i < length; ++i) {
+        if (i in source) defineResult(out, i, cb(source[i], i, source));
+    }
+    // Trailing holes: ArraySpeciesCreate made the result `length` long.
+    if (out.length !== length) out.length = length;
+    return out;
+}
+
+export function filterIn(source: ArrayValue[], cb: Visitor): ArrayValue[] {
+    const length = source.length;
+    const out: ArrayValue[] = [];
+    for (let i = 0; i < length; ++i) {
+        if (!(i in source)) continue;
+        const value = source[i];
+        if (cb(value, i, source)) appendResult(out, value);
+    }
+    return out;
 }
 
 export function map(source: ArrayValue[], length: number, cb: Visitor, out: ArrayValue[], put: DefineIndex): void {

@@ -23,8 +23,9 @@ super::js_helpers!(natives;
         ALLOC_RAISE.with(Effects::STORE)),
     /// Callback-free deep equality on live data; UNBOUND replays an observable comparison.
     JS_DEEP_EQUALS => ("js_deep_equals", deep_equals, &[TH, VL, VL, VL], IrType::VAL, Effects::LOAD),
-    /// Dense singleton with an unobservable default species.
-    JS_CAN_SINGLE_FILTER => ("js_can_single_filter", single_filter, &[TH, VL], IrType::I64, Effects::LOAD),
+    /// Whether a callback method's window body may run over this array now (`species`: with
+    /// an unobservable default species); `can_trace_window`.
+    JS_CAN_WINDOW => ("js_can_window", can_window, &[TH, VL, ArgKind::I64], IrType::I64, Effects::LOAD),
     /// Fixed-arity math, string, and read-only array/object operations.
     JS_LEAF => ("js_leaf", fixed, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
     /// A non-global literal match on an exact string; only the result is allocated.
@@ -251,8 +252,9 @@ unsafe extern "C" fn deep_equals(th: *mut Thread, a: Value, b: Value, strict: Va
         .map_or(Value::UNBOUND, Value::from_bool).to_bits()
 }
 
-unsafe extern "C" fn single_filter(th: *mut Thread, receiver: Value) -> i64 {
-    i64::from(vm::js_runtime::can_trace_single_filter(unsafe { runtime(th) }, receiver))
+unsafe extern "C" fn can_window(th: *mut Thread, receiver: Value, species: i64) -> i64 {
+    // SAFETY: the running trace owns the thread.
+    i64::from(vm::js_runtime::can_trace_window(unsafe { runtime(th) }, receiver, species != 0))
 }
 
 unsafe extern "C" fn regexp_replace(th: *mut Thread, subject: Value, pattern: Value, replacement: Value) -> u64 {

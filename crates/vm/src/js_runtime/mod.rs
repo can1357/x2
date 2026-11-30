@@ -254,7 +254,7 @@ pub use control::{
     for_in_key_available, native_binding, next_for_in_key, plain_for_in_source, switch_lookup,
 };
 pub(crate) use protos::ArraySpeciesGuard;
-pub use protos::{can_trace_single_filter, single_filter_body};
+pub use protos::{can_trace_window, window_body};
 pub use selfhosted::arrays::is_flat_map_writer;
 pub use protos::{
     has_affix as js_has_affix, ARRAY_ITER_INDEX, ARRAY_ITER_KIND, ARRAY_ITER_SOURCE, ARRAY_ITER_VALUES, array_iterator_type, repeat_text,
