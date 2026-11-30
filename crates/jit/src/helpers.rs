@@ -2445,8 +2445,10 @@ unsafe extern "C" fn gen_withdraw(th: *mut Thread, g: Value) {
 
 /// [`STR_EQ`].
 extern "C" fn str_eq(a: Value, b: Value) -> u64 {
+    // Most compared strs differ in length: decide those without the call.
     let equal = a == b
-        || matches!((Gc::<Str>::exact(a), Gc::<Str>::exact(b)), (Some(a), Some(b)) if string::eq(a, b));
+        || matches!((Gc::<Str>::exact(a), Gc::<Str>::exact(b)),
+            (Some(a), Some(b)) if string::len(a) == string::len(b) && string::eq(a, b));
     Value::from_bool(equal).to_bits()
 }
 
