@@ -16,6 +16,7 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
+use core::hint::cold_path;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::alloc::System;
@@ -85,6 +86,7 @@ impl Bump {
             self.retire();
             let base = BASE.load(Ordering::Relaxed);
             if base.is_null() {
+                cold_path();
                 return None;
             }
             let chunk = claim()?;

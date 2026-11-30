@@ -17,6 +17,7 @@
 //! Generations live in place. A minor visits only arenas a cursor allocated from or the
 //! previous minor left with objects kept young for finalization.
 
+use core::hint::cold_path;
 use core::mem::{self, ManuallyDrop};
 use core::ops::Range;
 use core::ptr::{self, NonNull};
@@ -444,6 +445,7 @@ impl Arena {
                 }
             }
             if poison {
+                cold_path();
                 for bit in Bits(dead) {
                     let slot = self.slot(word * 64 + bit).cast::<u8>();
                     // SAFETY: a dead object's slot, `class.bytes()` long inside the chunk; it

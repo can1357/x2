@@ -25,6 +25,7 @@ pub use log::{CollectionLog, CollectionRecord};
 use core::arch::naked_asm;
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
+use core::hint::cold_path;
 use core::mem::MaybeUninit;
 use core::num::NonZeroU64;
 use core::ptr::{self, NonNull};
@@ -615,6 +616,7 @@ impl Heap {
     const fn refresh_limits(&mut self) {
         let budget = self.nursery.bytes as u64;
         if let Some(at) = self.config.collect_at {
+            cold_path();
             self.bytes_limit = u64::MAX;
             self.objects_limit = if self.collect_at_fired {
                 u64::MAX
@@ -625,6 +627,7 @@ impl Heap {
             self.bytes_limit = u64::MAX;
             self.objects_limit = u64::MAX;
         } else if self.config.stress {
+            cold_path();
             self.bytes_limit = 0;
             self.objects_limit = 0;
         } else if self.marking {
@@ -1106,6 +1109,7 @@ impl Heap {
         assert!(!self.collecting, "allocation during a collection");
         let class = SizeClass::for_size(size);
         let release = if self.observer.is_some() {
+            cold_path();
             Release::Needed
         } else {
             release
@@ -1117,6 +1121,7 @@ impl Heap {
             large::mapped_size(size)?
         };
         if self.collection_due(bytes) {
+            cold_path();
             self.entry_roots = Some(roots);
             if self.config.collect_at.is_some() {
                 self.collect_at_fired = true;
@@ -1171,6 +1176,7 @@ impl Heap {
                     let object = Self::write_header(slot, kind, ty, layout);
                     self.trim_cursors();
                     if let Some(observer) = self.observer {
+                        cold_path();
                         (observer.allocated)(object, size);
                     }
                     // Large objects were zeroed above when their pages were reused.
@@ -1180,6 +1186,7 @@ impl Heap {
                     return Ok(object);
                 }
                 Err(_) if !collected => {
+                    cold_path();
                     self.entry_roots = Some(roots);
                     self.collect();
                     self.entry_roots = None;
@@ -1187,7 +1194,10 @@ impl Heap {
                     self.note_committed();
                     collected = true;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    cold_path();
+                    return Err(error);
+                }
             }
         }
     }
@@ -1210,6 +1220,7 @@ impl Heap {
     /// Maximum additional grant within both limits, always allowing the pending object.
     fn slots_allowed(&self, slot_bytes: usize) -> usize {
         if self.observer.is_some() {
+            cold_path();
             return 1;
         }
         let by_bytes =
@@ -1226,6 +1237,7 @@ impl Heap {
         if self.stats.bytes_allocated > self.bytes_limit
             || self.stats.objects_allocated > self.objects_limit
         {
+            cold_path();
             self.release_cursor_slots();
         }
     }
@@ -1449,6 +1461,7 @@ impl Heap {
         // demotion existed: lowering them here would postpone majors whenever a native frame
         // pins the old buffer through the next minor.
         if self.large.demote(header) {
+            cold_path();
             // SAFETY: the old buffer is still allocated; it is young from now on, so it
             // carries neither `OLD` nor `WATCH` (buffers are never remembered).
             unsafe {

@@ -19,6 +19,7 @@
 #[cfg(not(target_os = "emscripten"))]
 use core::arch::naked_asm;
 use core::ffi::c_void;
+use core::hint::cold_path;
 use core::mem;
 use core::ops::Range;
 use core::ptr::{self, NonNull};
@@ -318,11 +319,11 @@ impl<'a> Roots<'a> {
         let Some(header) = NonNull::new(object.cast::<GcHeader>()) else {
             return;
         };
-        if let Some(search) = self.search.as_deref_mut()
-            && search.found.is_none()
-            && header.addr().get() == search.target
-        {
-            search.found = Some(0);
+        if let Some(search) = self.search.as_deref_mut() {
+            cold_path();
+            if search.found.is_none() && header.addr().get() == search.target {
+                search.found = Some(0);
+            }
         }
         if self.kind == CollectionKind::Minor
             && self
