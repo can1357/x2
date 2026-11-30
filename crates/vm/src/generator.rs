@@ -1842,6 +1842,7 @@ pub unsafe fn suspend<O: Operands>(st: &mut St, o: O, value: Value, send_slot: u
     // SAFETY: the header words of a GEN frame were written by `push_frame`.
     let info = unsafe { FrameInfo::from_value(frame::header(st.base, INFO_SLOT)) };
     if info.flags() & (INFO_JS_NEXT | INFO_JS_ASYNC_RESUMER | INFO_JOB_RESUMER) != 0 {
+        cold_path();
         // Iterator-result allocation and a JS request's or job's completion belong to the
         // published generic handler.
         generic!(st, o);
@@ -1858,6 +1859,7 @@ pub unsafe fn suspend<O: Operands>(st: &mut St, o: O, value: Value, send_slot: u
         && object.kind() == GenKind::AsyncGenerator
         && crate::js_runtime::is_primitive(value)
     {
+        cold_path();
         generic!(st, o);
         // SAFETY: the header identifies a scheduler-owned resumption and `st.pc` is
         // the verified successor of the current YIELD.

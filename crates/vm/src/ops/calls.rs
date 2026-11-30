@@ -1805,7 +1805,9 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     };
     // SAFETY: the code owns the record.
     let cache = unsafe { *site };
+    // The JS plans below are tested in their own `aux` branches, cold for Python's calls.
     if matches!(cache.aux, NATIVE_JS_NEW_CLASS | NATIVE_JS_NEW_FUNCTION | NATIVE_JS_NEW_NATIVE) {
+        cold_path();
         if cache.aux == NATIVE_JS_NEW_CLASS
             // SAFETY: the X word was fetched; the window is verified.
             && let Some(ctl) = unsafe { js_new_class_quick(st, o, callee, &cache) }
@@ -1837,65 +1839,71 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     }
     // A JS `catch` entry receiving an exception of a type it saw caught as it is, or a
     // constructor result that cannot throw.
-    if (cache.aux == NATIVE_JS_UNWRAP || cache.aux == NATIVE_JS_CONSTRUCTOR_RESULT)
-        && callee == cache.cached
-        && cache.version != quicken::POISON
-        // SAFETY: B..B+C is the verified argument window of this call; the answer only
-        // reads, and the runtime borrow ends with it.
-        && let Some(value) = unsafe {
-            let args = slice::from_raw_parts(st.base.wrapping_add(o.b()).cast_const(), o.c());
-            js_helper_quick(Rt::from_thread_ref(st.th), cache.aux, args)
-        }
-    {
-        quicken::plans::taken(Op::CALL_NATIVE, "js_helper");
-        // SAFETY: A is a verified register.
-        unsafe { st.w(o.a(), value) };
-        return Ctl::Next;
-    }
-    // A private field, method or brand check read inline; a private getter runs as a frame.
-    if cache.aux == NATIVE_JS_PRIVATE
-        && callee == cache.cached
-        && cache.version != quicken::POISON
-    {
-        // SAFETY: B..B+C is the verified argument window of this call; both answers only
-        // read, and the runtime borrow ends with them.
-        let args = unsafe { slice::from_raw_parts(st.base.wrapping_add(o.b()).cast_const(), o.c()) };
-        // SAFETY: `st.th` is the running runtime; the stores allocate nothing.
-        let quick = js_runtime::private_quick(args)
-            .or_else(|| js_runtime::private_quick_write(unsafe { Rt::from_thread_ref(st.th) }, args));
-        if let Some(value) = quick {
-            quicken::plans::taken(Op::CALL_NATIVE, "js_private");
+    if cache.aux == NATIVE_JS_UNWRAP || cache.aux == NATIVE_JS_CONSTRUCTOR_RESULT {
+        cold_path();
+        if callee == cache.cached
+            && cache.version != quicken::POISON
+            // SAFETY: B..B+C is the verified argument window of this call; the answer only
+            // reads, and the runtime borrow ends with it.
+            && let Some(value) = unsafe {
+                let args = slice::from_raw_parts(st.base.wrapping_add(o.b()).cast_const(), o.c());
+                js_helper_quick(Rt::from_thread_ref(st.th), cache.aux, args)
+            }
+        {
+            quicken::plans::taken(Op::CALL_NATIVE, "js_helper");
             // SAFETY: A is a verified register.
             unsafe { st.w(o.a(), value) };
             return Ctl::Next;
         }
-        generic!(st, o);
-        if let Some((getter, takes_receiver)) = js_runtime::private_getter(args) {
-            quicken::plans::taken(Op::CALL_NATIVE, "js_private_getter");
-            let receiver = [args[1]];
-            let inputs: &[Value] = if takes_receiver { &receiver } else { &[] };
-            // SAFETY: the getter's exact arity is `inputs.len()`; the call is one
-            // instruction whose X word was fetched.
-            return unsafe { frame::enter_py_above(st, o, getter, inputs, AfterCall::Write(o.a())) };
+    }
+    // A private field, method or brand check read inline; a private getter runs as a frame.
+    if cache.aux == NATIVE_JS_PRIVATE {
+        cold_path();
+        if callee == cache.cached && cache.version != quicken::POISON {
+            // SAFETY: B..B+C is the verified argument window of this call; both answers only
+            // read, and the runtime borrow ends with them.
+            let args =
+                unsafe { slice::from_raw_parts(st.base.wrapping_add(o.b()).cast_const(), o.c()) };
+            let quick = js_runtime::private_quick(args).or_else(|| {
+                // SAFETY: `st.th` is the running runtime; the stores allocate nothing.
+                js_runtime::private_quick_write(unsafe { Rt::from_thread_ref(st.th) }, args)
+            });
+            if let Some(value) = quick {
+                quicken::plans::taken(Op::CALL_NATIVE, "js_private");
+                // SAFETY: A is a verified register.
+                unsafe { st.w(o.a(), value) };
+                return Ctl::Next;
+            }
+            generic!(st, o);
+            if let Some((getter, takes_receiver)) = js_runtime::private_getter(args) {
+                quicken::plans::taken(Op::CALL_NATIVE, "js_private_getter");
+                let receiver = [args[1]];
+                let inputs: &[Value] = if takes_receiver { &receiver } else { &[] };
+                // SAFETY: the getter's exact arity is `inputs.len()`; the call is one
+                // instruction whose X word was fetched.
+                return unsafe {
+                    frame::enter_py_above(st, o, getter, inputs, AfterCall::Write(o.a()))
+                };
+            }
         }
     }
     // A JS control call answered inline (`js_runtime::control_quick`: an array destructured
     // by direct indexing, the array-iteration check). Every other operation calls the helper.
-    if cache.aux == NATIVE_JS_CONTROL
-        && callee == cache.cached
-        && cache.version != quicken::POISON
-    {
-        // SAFETY: B..B+C is the verified argument window of this call; the answer only
-        // reads, and the runtime borrow ends with it.
-        let quick = unsafe {
-            let args = slice::from_raw_parts(st.base.wrapping_add(o.b()) as *const Value, o.c());
-            js_runtime::control_quick(Rt::from_thread_ref(st.th), args)
-        };
-        if let Some(value) = quick {
-            quicken::plans::taken(Op::CALL_NATIVE, "js_control");
-            // SAFETY: A is a verified register.
-            unsafe { st.w(o.a(), value) };
-            return Ctl::Next;
+    if cache.aux == NATIVE_JS_CONTROL {
+        cold_path();
+        if callee == cache.cached && cache.version != quicken::POISON {
+            // SAFETY: B..B+C is the verified argument window of this call; the answer only
+            // reads, and the runtime borrow ends with it.
+            let quick = unsafe {
+                let args = slice::from_raw_parts(st.base.wrapping_add(o.b()).cast_const(), o.c());
+                js_runtime::control_quick(Rt::from_thread_ref(st.th), args)
+            };
+            if let Some(value) = quick {
+                quicken::plans::taken(Op::CALL_NATIVE, "js_control");
+                // SAFETY: A is a verified register.
+                unsafe { st.w(o.a(), value) };
+                return Ctl::Next;
+            }
         }
     }
     // `next(g)` of an exact generator that can be resumed: its frame runs in this driver, a

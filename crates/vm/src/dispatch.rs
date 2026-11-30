@@ -868,7 +868,13 @@ macro_rules! fuse_threaded_successor {
     };
     (IADDVK_ONE, $($arg:ident),+) => { fuse_threaded_successor!(@python $($arg),+) };
     (ISUBVK_ONE, $($arg:ident),+) => { fuse_threaded_successor!(@python $($arg),+) };
-    (LOAD_CELL, $($arg:ident),+) => { fuse_threaded_successor!(@emit_js_br_cmp $($arg),+) };
+    // Python runs `LOAD_CELL` hot too: its JS-only fusion is laid out off the hot path.
+    (LOAD_CELL, $st:ident, $next:ident, $dispatch:ident) => {
+        if $next.op_byte() == Op::JS_BR_CMP as u8 {
+            ::core::hint::cold_path();
+            fuse_threaded_successor!(@emit_js_br_cmp $st, $next, $dispatch)
+        }
+    };
     ($other:ident, $($arg:ident),+) => {};
 }
 
