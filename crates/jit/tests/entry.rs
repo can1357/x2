@@ -222,7 +222,7 @@ impl Fixture {
             generators: Vec::new(),
             stores: Vec::new(),
             spill_top: 0,
-            typed: Vec::new(),
+            typed: Default::default(),
         }];
         let handler = jit::entry::exit_handler_address() as u64;
         self.engine()
@@ -265,7 +265,7 @@ impl Fixture {
             generators: Vec::new(),
             stores: Vec::new(),
             spill_top: 0,
-            typed: Vec::new(),
+            typed: Default::default(),
         })
     }
 
@@ -792,7 +792,7 @@ fn link_polls_resume_the_destination_in_its_own_frame_without_claiming_its_slot(
             generators: Vec::new(),
             stores: Vec::new(),
             spill_top: 0,
-            typed: Vec::new(),
+            typed: Default::default(),
         };
         let target_id = fixture.install_exiting_trace_at(
             TraceSpec {
@@ -1030,7 +1030,7 @@ fn exits_materialise_sunk_objects() {
             generators: Vec::new(),
             stores: Vec::new(),
             spill_top: 0,
-            typed: Vec::new(),
+            typed: Default::default(),
         });
         let result = fixture.call_value("f", 10);
         let tuple = Gc::<Tuple>::exact(result).expect("f returned the sunk tuple");

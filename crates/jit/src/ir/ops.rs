@@ -389,7 +389,8 @@ macro_rules! irop_enum {
                 }
             }
 
-            /// The table row.
+            /// The table row (a table load where inlined: every pass asks it per instruction).
+            #[inline]
             pub const fn info(self) -> OpInfo {
                 match self {
                     $( Self::$name => OpInfo {

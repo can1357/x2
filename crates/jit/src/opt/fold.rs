@@ -148,16 +148,31 @@ macro_rules! fold_rules {
     };
 }
 
-/// [`RULES`] grouped by opcode and then by key specificity, each group in table order: an
-/// instruction's rules are found without scanning every other opcode's, and each pass of
-/// [`Fold::run_rules`] scans only the rules of its kind of key.
-static RULES_BY_OP: LazyLock<Vec<[Vec<&'static Rule>; 4]>> = LazyLock::new(|| {
-    let mut by_op: Vec<[Vec<&'static Rule>; 4]> = (0..IrOp::COUNT).map(|_| Default::default()).collect();
+/// The key and handler of one [`Rule`], as [`Fold::run_rules`] scans them.
+#[derive(Clone, Copy)]
+struct Keyed {
+    left: Pat,
+    right: Pat,
+    f: RuleFn,
+}
+
+/// [`RULES`] by opcode, most specific key first (both operands, then the right one, then the
+/// left one, then neither), each kind in table order: an instruction's rules are found
+/// without scanning every other opcode's, and lie back to back.
+static RULES_BY_OP: LazyLock<Box<[Box<[Keyed]>]>> = LazyLock::new(|| {
+    let mut by_op: Vec<Vec<(usize, Keyed)>> = (0..IrOp::COUNT).map(|_| Vec::new()).collect();
     for rule in RULES {
+        // Bit 0: the left key is `any`; bit 1: the right key is.
         let pass = usize::from(rule.left == Pat::Any) | (usize::from(rule.right == Pat::Any) << 1);
-        by_op[rule.op as usize][pass].push(rule);
+        by_op[rule.op as usize].push((pass, Keyed { left: rule.left, right: rule.right, f: rule.f }));
     }
     by_op
+        .into_iter()
+        .map(|mut rules| {
+            rules.sort_by_key(|&(pass, _)| pass);
+            rules.into_iter().map(|(_, keyed)| keyed).collect()
+        })
+        .collect()
 });
 
 fold_rules! {
@@ -434,21 +449,18 @@ impl Fold<'_> {
 
     /// Runs the rules once, from the most to the least specific key.
     fn run_rules(&mut self) -> Fx {
-        let passes = &RULES_BY_OP[self.op() as usize];
-        if passes.iter().all(Vec::is_empty) {
+        let rules = &RULES_BY_OP[self.op() as usize];
+        if rules.is_empty() {
             return Fx::Next;
         }
         let (left, right) = self.key();
-        // Pass `k` holds the rules whose left (bit 0) and right (bit 1) keys are `any`.
-        for (pass, rules) in passes.iter().enumerate() {
-            let want_left = if pass & 1 != 0 { Pat::Any } else { left };
-            let want_right = if pass & 2 != 0 { Pat::Any } else { right };
-            for rule in rules {
-                if rule.left == want_left && rule.right == want_right {
-                    let fx = (rule.f)(self);
-                    if fx != Fx::Next || self.error.is_some() {
-                        return fx;
-                    }
+        for rule in rules {
+            if (rule.left == Pat::Any || rule.left == left)
+                && (rule.right == Pat::Any || rule.right == right)
+            {
+                let fx = (rule.f)(self);
+                if fx != Fx::Next || self.error.is_some() {
+                    return fx;
                 }
             }
         }

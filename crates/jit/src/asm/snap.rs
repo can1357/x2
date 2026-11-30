@@ -8,6 +8,7 @@
 //! them must be spilled ([`Asm::snap_prep`]).
 
 use abi::Value;
+use std::sync::Arc;
 
 use crate::asm::{Asm, AsmError, Backend, UseInfo, has_reg};
 use crate::ir::sunk::SunkTarget;
@@ -620,6 +621,9 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
     // length (they live as long as the trace), so building them costs no growth or shrink.
     let mut restore: Vec<RestoreEntry> = Vec::new();
     let mut typed: Vec<(u32, IrType)> = Vec::new();
+    // Consecutive exits often leave the same typed slots: they share one list.
+    let none: Arc<[(u32, IrType)]> = Arc::from([]);
+    let mut shared = Arc::clone(&none);
     for (n, snap) in ir.snaps().iter().enumerate() {
         let snapno = n as u32;
         // A snapshot no exit leaves through has no locations (nothing allocated it).
@@ -638,7 +642,7 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
             generators: Vec::new(),
             stores: Vec::new(),
             spill_top: 0,
-            typed: Vec::new(),
+            typed: Arc::clone(&none),
         };
         // Every object the exit materialises (its SINK entries' and the sunk objects they
         // refer to), in record order.
@@ -723,7 +727,11 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
             innermost.suspend = callee.ret_pc;
         }
         if taken && exit.kind == ExitKind::Guard && exit.generators.is_empty() {
-            exit.typed = typed_slots(snap.ins, &exit, &loads, &mut typed);
+            typed_slots(snap.ins, &exit, &loads, &mut typed);
+            if shared[..] != typed[..] {
+                shared = Arc::from(typed.as_slice());
+            }
+            exit.typed = Arc::clone(&shared);
         }
         // The records live as long as the trace: they keep no growth slack.
         exit.frames.shrink_to_fit();
@@ -758,13 +766,13 @@ fn checked_loads(ir: &IrBuf) -> Vec<(IrRef, u32, IrType)> {
 
 /// [`ExitSnapshot::typed`] of the exit `exit` whose snapshot covers refs from `ins`: its
 /// loop-frame entries of an int, float or heap type, and the `loads` before it of slots it
-/// does not restore (the frame still holds what was loaded).
+/// does not restore (the frame still holds what was loaded), written to `out`.
 fn typed_slots(
     ins: IrRef,
     exit: &ExitSnapshot,
     loads: &[(IrRef, u32, IrType)],
     out: &mut Vec<(u32, IrType)>,
-) -> Vec<(u32, IrType)> {
+) {
     let floor = exit.frames.first().map_or(u32::MAX, |frame| frame.base_slot);
     out.clear();
     out.extend(
@@ -781,16 +789,17 @@ fn typed_slots(
                 Some((entry.slot, t))
             }),
     );
-    for &(r, slot, t) in loads {
-        if r < ins
-            && slot < floor
+    // The loads are in ref order. A slot an entry restores is skipped, so only the loads
+    // taken so far can repeat one.
+    let restored = out.len();
+    for &(_, slot, t) in loads.iter().take_while(|&&(r, _, _)| r < ins) {
+        if slot < floor
             && !exit.entries.iter().any(|entry| entry.slot == slot)
-            && !out.iter().any(|&(s, _)| s == slot)
+            && !out[restored..].iter().any(|&(s, _)| s == slot)
         {
             out.push((slot, t));
         }
     }
-    out.as_slice().to_vec()
 }
 
 /// The [`StoreRecord`] of the deferred-store entry `entry` of exit `snapno` (jit-ir.md §5.10):

@@ -253,8 +253,9 @@ pub struct ExitSnapshot {
     /// The loop frame's slots this guard exit leaves holding a value of a known IR type: the
     /// int, float and heap entries it restores, and the slots the trace loaded with a type
     /// check before it and leaves as they were. A side trace's first loads of them need no
-    /// type check ([`crate::asm::snap::exit_snapshots`]).
-    pub typed: Vec<(u32, crate::ir::IrType)>,
+    /// type check ([`crate::asm::snap::exit_snapshots`]). Exits leaving the same slots share
+    /// one list.
+    pub typed: std::sync::Arc<[(u32, crate::ir::IrType)]>,
 }
 
 /// The largest margin collections clear above the high-water mark (2 KB;

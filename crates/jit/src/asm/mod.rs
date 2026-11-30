@@ -1262,6 +1262,72 @@ impl Hoisted {
     }
 }
 
+/// The per-ref and per-snapshot tables of an assembly, parked emptied per thread for the next
+/// one: a later trace's assembly fills memory an earlier one grew and touched instead of
+/// allocating its own.
+#[derive(Default)]
+struct Tables {
+    uses: Vec<UseInfo>,
+    hints: Vec<Reg>,
+    last_use: Vec<u16>,
+    snappos: Vec<usize>,
+    snaprefs: Vec<IrRef>,
+    clobbers: Vec<IrRef>,
+    runtime_calls: Vec<IrRef>,
+    free_spills: Vec<(u8, u16)>,
+    cleared_spills: Vec<(u8, u16)>,
+    nan_boxed: Vec<IrRef>,
+}
+
+thread_local! {
+    static TABLES: core::cell::Cell<Option<Tables>> = const { core::cell::Cell::new(None) };
+}
+
+impl Tables {
+    /// The most refs (or snapshots) of parked tables: a larger trace's go back to the
+    /// allocator.
+    const MAX_KEPT: usize = 1 << 12;
+
+    /// Parked tables, or empty ones.
+    fn take() -> Self {
+        TABLES
+            .try_with(core::cell::Cell::take)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    /// Empties the tables of `cx` and parks them for the next assembly.
+    fn park<B: Backend>(cx: &mut Asm<'_, B>) {
+        if cx.uses.capacity() > Self::MAX_KEPT || cx.snappos.capacity() > Self::MAX_KEPT {
+            return;
+        }
+        let mut tables = Self {
+            uses: core::mem::take(&mut cx.uses),
+            hints: core::mem::take(&mut cx.hints),
+            last_use: core::mem::take(&mut cx.last_use),
+            snappos: core::mem::take(&mut cx.snappos),
+            snaprefs: core::mem::take(&mut cx.snaprefs),
+            clobbers: core::mem::take(&mut cx.clobbers),
+            runtime_calls: core::mem::take(&mut cx.runtime_calls),
+            free_spills: core::mem::take(&mut cx.free_spills),
+            cleared_spills: core::mem::take(&mut cx.cleared_spills),
+            nan_boxed: core::mem::take(&mut cx.nan_boxed),
+        };
+        tables.uses.clear();
+        tables.hints.clear();
+        tables.last_use.clear();
+        tables.snappos.clear();
+        tables.snaprefs.clear();
+        tables.clobbers.clear();
+        tables.runtime_calls.clear();
+        tables.free_spills.clear();
+        tables.cleared_spills.clear();
+        tables.nan_boxed.clear();
+        let _ = TABLES.try_with(|slot| slot.set(Some(tables)));
+    }
+}
+
 /// Assembles `ir` with backend `be`; returns the result and the backend (its emitter holds
 /// the code).
 pub fn assemble<B: Backend>(
@@ -1297,6 +1363,9 @@ pub fn assemble<B: Backend>(
         .ok_or(AsmError::SpillOverflow)?;
     let first_ref = ir.nk().0;
     let nan = crate::ir::nan::Payloads::new(ir, Some(input.calls));
+    let tables = Tables::take();
+    let mut snappos = tables.snappos;
+    snappos.resize(nsnap, 0);
     let mut cx = Asm {
         ir,
         be,
@@ -1306,16 +1375,16 @@ pub fn assemble<B: Backend>(
         weak: RegSet::EMPTY,
         phiset: RegSet::EMPTY,
         occupants: [0; 64],
-        uses: Vec::new(),
+        uses: tables.uses,
         first_ref,
-        clobbers: Vec::new(),
-        runtime_calls: Vec::new(),
+        clobbers: tables.clobbers,
+        runtime_calls: tables.runtime_calls,
         phireg: [IrRef(0); 64],
-        hints: Vec::new(),
+        hints: tables.hints,
         next_spill: 1 + window,
-        last_use: Vec::new(),
-        free_spills: Vec::new(),
-        cleared_spills: Vec::new(),
+        last_use: tables.last_use,
+        free_spills: tables.free_spills,
+        cleared_spills: tables.cleared_spills,
         excluded: RegSet::EMPTY,
         curins: orignins,
         orignins,
@@ -1326,15 +1395,15 @@ pub fn assemble<B: Backend>(
         snapref: orignins,
         snapalloc: false,
         snaprename: orignins,
-        snaprefs: Vec::new(),
+        snaprefs: tables.snaprefs,
         loopsnapno: 0,
         mcloop: None,
-        snappos: vec![0; nsnap],
+        snappos,
         marks: input.marks.then(Marks::default),
         data: None,
         hoisted: Hoisted::default(),
         nan,
-        nan_boxed: Vec::new(),
+        nan_boxed: tables.nan_boxed,
     };
     cx.run(nsnap as u32)?;
     let start = cx.be.pos();
@@ -1354,6 +1423,7 @@ pub fn assemble<B: Backend>(
     for snapshot in &mut snapshots {
         snapshot.spill_top = spill_top;
     }
+    Tables::park(&mut cx);
     let roots = snap::roots(cx.ir);
     let marks = cx.marks.take();
     let mut assembled = Assembled {

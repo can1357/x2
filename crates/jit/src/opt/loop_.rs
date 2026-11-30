@@ -514,6 +514,8 @@ fn unroll(
     let mut after_callg = false;
     // Body copies proved not to overflow: exact plain arithmetic ([`widen`]).
     let mut exact: Vec<IrRef> = Vec::new();
+    // The body copy of the snapshot being substituted ([`subst_snap`]).
+    let mut nmap: Vec<SnapEntry> = Vec::new();
     // Only the fixed slots which a backedge value could complete, until the first
     // CALLG. A value once dead at a publication cannot be inherited again at a
     // later input without an intervening definition providing the SSA source.
@@ -534,7 +536,7 @@ fn unroll(
             let merge = first_callg.is_none_or(|callg| buf.snaps()[osnap].ins <= callg);
             let fallback = if merge { loopmap } else { &[] };
             drop_exitless(buf, lp);
-            subst_snap(buf, osnap as u32, fallback, &state, merge_fixed, &kept)?;
+            subst_snap(buf, osnap as u32, fallback, &state, merge_fixed, &kept, &mut nmap)?;
             osnap += 1;
         }
         let ir = buf.ins(IrRef(ins));
@@ -1161,8 +1163,8 @@ fn induction_range_bounds(
             narrow::terms(buf, key, ascending, |x| narrow::invariant_value(buf, loopmap, x))
                 .and_then(|terms| {
                     terms
-                        .into_iter()
-                        .map(|t| {
+                        .iter()
+                        .map(|&t| {
                             let Some(_) = t.base else {
                                 return (t.offset >= 0).then_some(Member::Constant(t.offset));
                             };
@@ -1450,6 +1452,7 @@ const fn emitted(folded: Folded) -> Result<IrRef, LoopError> {
 /// Frame markers and their data words are copied as they are (a function marker's function is
 /// a constant; a generator marker's object is substituted); the loop map only completes the
 /// loop frame, which ends below the first function marker's header words. A `SNAP_SYNC` snapshot restores nothing and is copied as is.
+/// The copy is built in `nmap`, scratch the caller reuses across snapshots.
 fn subst_snap(
     buf: &mut IrBuf,
     n: u32,
@@ -1457,13 +1460,14 @@ fn subst_snap(
     state: &Unroll,
     fixed: Option<&LiveSets>,
     kept: &[u64],
+    nmap: &mut Vec<SnapEntry>,
 ) -> Result<(), LoopError> {
     let osnap: SnapShot = buf.snaps()[n as usize];
     if osnap.is_sync() {
         buf.snapshot(osnap.pc, osnap.topslot, osnap.depth, osnap.flags, &[])?;
         return Ok(());
     }
-    let omap = buf.snap_entries(n).to_vec();
+    let omap = buf.snap_entries(n);
     // An absent fixed slot may be dead here, not merely unchanged since the
     // pre-roll. Do not resurrect its backedge value on this side exit.
     let row = fixed.and_then(|sets| {
@@ -1482,7 +1486,7 @@ fn subst_snap(
         }
         Ok(true)
     };
-    let mut nmap = Vec::with_capacity(omap.len() + loopmap.len());
+    nmap.clear();
     let mut ln = 0;
     let mut in_loop_frame = true;
     let mut index = 0;
@@ -1539,14 +1543,14 @@ fn subst_snap(
     } else {
         nmap.extend_from_slice(&loopmap[ln..]);
     }
-    let highest = value_entries(&nmap)
+    let highest = value_entries(nmap)
         .map(|e| e.slot() + 1)
         .max()
         .unwrap_or(0);
     let top = u16::try_from(highest)
         .unwrap_or(u16::MAX)
         .max(osnap.topslot);
-    buf.snapshot(osnap.pc, top, osnap.depth, osnap.flags, &nmap)?;
+    buf.snapshot(osnap.pc, top, osnap.depth, osnap.flags, nmap)?;
     Ok(())
 }
 
@@ -1645,9 +1649,11 @@ fn emit_phis(
                 }
             }
         }
+        let mut refs: Vec<IrRef> = Vec::new();
         for n in onsnap..buf.snaps().len() {
-            let refs: Vec<IrRef> = snapshot_refs(buf.snap_entries(n as u32)).collect();
-            for r in refs {
+            refs.clear();
+            refs.extend(snapshot_refs(buf.snap_entries(n as u32)));
+            for &r in &refs {
                 flag(buf, r, 0, mark);
             }
         }

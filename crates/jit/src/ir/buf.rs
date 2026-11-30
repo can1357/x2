@@ -32,7 +32,7 @@ impl fmt::Display for IrError {
 const MIN_CONST_REF: u16 = 1;
 
 /// The IR of one trace.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub struct IrBuf {
     /// Trace number.
     pub id: u32,
@@ -74,6 +74,113 @@ pub struct IrBuf {
     allocation_shapes: Vec<(IrRef, u32)>,
     /// The sites `PROF` op1 names (`--cpu-prof`); the installed trace keeps them.
     pub sample_sites: Vec<SampleSite>,
+}
+
+/// The emptied vectors of a dropped [`IrBuf`], parked per thread for the next buffer: a
+/// recording (and the copy each assembly attempt works on) writes into memory an earlier trace
+/// already grew and touched instead of allocating and regrowing its own. A trace's buffers
+/// live from its recording to its installation.
+struct Spare {
+    consts: Vec<IrIns>,
+    insts: Vec<IrIns>,
+    snaps: Vec<SnapShot>,
+    snapmap: Vec<SnapEntry>,
+}
+
+thread_local! {
+    /// Room for a compile's buffers: the recorded one, its unoptimised copy (the fallback
+    /// when loop optimisation fails) and the copy an assembly attempt works on.
+    static SPARES: [core::cell::Cell<Option<Spare>>; 3] =
+        const { [const { core::cell::Cell::new(None) }; 3] };
+}
+
+impl Spare {
+    /// The most slots of a kind a parked buffer may hold: a larger trace's memory goes back
+    /// to the allocator.
+    const MAX_SLOTS: usize = 1 << 12;
+
+    /// Parked vectors, or fresh ones with room for a typical trace (a strip-unrolled loop
+    /// body of a few dozen instructions and its snapshots).
+    fn take() -> Self {
+        SPARES
+            .try_with(|slots| slots.iter().find_map(core::cell::Cell::take))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Self {
+                consts: Vec::with_capacity(64),
+                insts: Vec::with_capacity(256),
+                snaps: Vec::with_capacity(32),
+                snapmap: Vec::with_capacity(256),
+            })
+    }
+}
+
+impl Drop for IrBuf {
+    fn drop(&mut self) {
+        if self.insts.capacity() > Spare::MAX_SLOTS
+            || self.snapmap.capacity() > Spare::MAX_SLOTS
+            || self.consts.capacity() > Spare::MAX_SLOTS
+            || self.snaps.capacity() > Spare::MAX_SLOTS
+        {
+            return;
+        }
+        let mut spare = Spare {
+            consts: core::mem::take(&mut self.consts),
+            insts: core::mem::take(&mut self.insts),
+            snaps: core::mem::take(&mut self.snaps),
+            snapmap: core::mem::take(&mut self.snapmap),
+        };
+        spare.consts.clear();
+        spare.insts.clear();
+        spare.snaps.clear();
+        spare.snapmap.clear();
+        // With every place taken, this buffer's vectors are freed.
+        let _ = SPARES.try_with(|slots| {
+            if let Some(free) = slots.iter().find(|slot| {
+                let parked = slot.take();
+                let empty = parked.is_none();
+                slot.set(parked);
+                empty
+            }) {
+                free.set(Some(spare));
+            }
+        });
+    }
+}
+
+impl Clone for IrBuf {
+    /// A copy in parked vectors when there are some ([`Spare`]).
+    fn clone(&self) -> Self {
+        let Spare {
+            mut consts,
+            mut insts,
+            mut snaps,
+            mut snapmap,
+        } = Spare::take();
+        consts.extend_from_slice(&self.consts);
+        insts.extend_from_slice(&self.insts);
+        snaps.extend_from_slice(&self.snaps);
+        snapmap.extend_from_slice(&self.snapmap);
+        Self {
+            id: self.id,
+            start_pc: self.start_pc,
+            assembled: self.assembled,
+            sink_tags: self.sink_tags,
+            inherits: self.inherits,
+            consts,
+            insts,
+            chain: self.chain,
+            snaps,
+            snapmap,
+            range_bounds: self.range_bounds.clone(),
+            counter_bounds: self.counter_bounds.clone(),
+            first_rename: self.first_rename,
+            iter_classes: self.iter_classes,
+            char_table: self.char_table,
+            allocation_shapes: self.allocation_shapes.clone(),
+            sample_sites: self.sample_sites.clone(),
+        }
+    }
 }
 
 /// The index bounds of a loop, proved once in the pre-roll.
@@ -120,17 +227,23 @@ impl IrBuf {
     /// An empty trace: the fixed constants `None`, `False`, `True` and the instructions
     /// `BASE` (op1 `parent`, op2 `exitno`) and `TH`.
     pub fn new(id: u32, start_pc: u32, parent: u16, exitno: u16) -> Self {
+        let Spare {
+            consts,
+            insts,
+            snaps,
+            snapmap,
+        } = Spare::take();
         let mut buf = Self {
             id,
             start_pc,
             assembled: false,
             sink_tags: false,
             inherits: false,
-            consts: Vec::new(),
-            insts: Vec::new(),
+            consts,
+            insts,
             chain: [0; IrOp::COUNT],
-            snaps: Vec::new(),
-            snapmap: Vec::new(),
+            snaps,
+            snapmap,
             range_bounds: Vec::new(),
             counter_bounds: Vec::new(),
             first_rename: None,
@@ -878,6 +991,22 @@ mod tests {
             buf.const_refs(),
             vec![IrRef::NONE, IrRef::FALSE, IrRef::TRUE]
         );
+    }
+
+    #[test]
+    fn a_buffer_made_from_parked_vectors_starts_empty() {
+        let fresh = IrBuf::new(2, 9, 1, 3);
+        for _ in 0..4 {
+            let mut used = IrBuf::new(1, 0, 0, 0);
+            let k = used.kint(7).expect("room");
+            used.emit(IrOp::ADD, IrType::INT, k.0, k.0).expect("room");
+            used.snapshot(5, 3, 0, 0, &[SnapEntry::new(1, k, 0)]).expect("room");
+            let copy = used.clone();
+            assert_eq!(copy, used);
+            drop(used);
+            drop(copy);
+        }
+        assert_eq!(IrBuf::new(2, 9, 1, 3), fresh);
     }
 
     #[test]

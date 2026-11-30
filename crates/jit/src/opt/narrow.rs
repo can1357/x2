@@ -392,15 +392,24 @@ pub(super) fn terms(
     key: IrRef,
     stop: impl Fn(IrRef) -> bool,
     invariant: impl Fn(IrRef) -> bool,
-) -> Option<Vec<Term>> {
+) -> Option<Terms> {
     /// Keeps `scale * limit` and the offset far inside `i64` for any guest int `limit`.
     const MAX_SCALE: i64 = 1 << 12;
     let start = Term { base: None, scale: 1, offset: 0, inv: None, apart: None, selected: false };
-    let mut out = Vec::new();
-    let mut work = vec![(key, start, false)];
-    while let Some((x, acc, peeled)) = work.pop() {
+    let mut out = Terms { items: [start; 2], len: 0 };
+    // At most the two arms of the one `SELECT` are pending.
+    let mut work = [(key, start, false); 2];
+    let mut pending: usize = 1;
+    while let Some(top) = pending.checked_sub(1) {
+        pending = top;
+        let (x, acc, peeled) = work[top];
+        let mut push = |item| {
+            *work.get_mut(pending)? = item;
+            pending += 1;
+            Some(())
+        };
         if peeled && stop(x) {
-            out.push(Term { base: Some(x), ..acc });
+            out.push(Term { base: Some(x), ..acc })?;
             continue;
         }
         if let Some(k) = kint(buf, x) {
@@ -409,7 +418,7 @@ pub(super) fn terms(
             if !acc.selected || acc.inv.is_some() || offset.unsigned_abs() > Value::INT_MAX.unsigned_abs() {
                 return None;
             }
-            out.push(Term { offset, ..acc });
+            out.push(Term { offset, ..acc })?;
             continue;
         }
         if x.is_const() {
@@ -433,8 +442,8 @@ pub(super) fn terms(
             let apart = Some((test.ref1(), test.ref2()));
             let arm = |apart| Term { apart, selected: true, ..acc };
             let (a, b) = (buf.ins(pair).ref1(), buf.ins(pair).ref2());
-            work.push((a, arm(if eq { None } else { apart }), true));
-            work.push((b, arm(if eq { apart } else { None }), true));
+            push((a, arm(if eq { None } else { apart }), true))?;
+            push((b, arm(if eq { apart } else { None }), true))?;
             continue;
         }
         if !ins.t.is_guard() {
@@ -472,9 +481,33 @@ pub(super) fn terms(
         if scale > MAX_SCALE || offset.unsigned_abs() > Value::INT_MAX.unsigned_abs() {
             return None;
         }
-        work.push((next, Term { scale, offset, inv, ..acc }, true));
+        push((next, Term { scale, offset, inv, ..acc }, true))?;
     }
     Some(out)
+}
+
+/// The [`terms`] of a key: one per arm of its `SELECT`, or the one without.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Terms {
+    items: [Term; 2],
+    len: usize,
+}
+
+impl Terms {
+    /// Adds a term; `None` past the two arms.
+    fn push(&mut self, term: Term) -> Option<()> {
+        *self.items.get_mut(self.len)? = term;
+        self.len += 1;
+        Some(())
+    }
+}
+
+impl core::ops::Deref for Terms {
+    type Target = [Term];
+
+    fn deref(&self) -> &[Term] {
+        &self.items[..self.len]
+    }
 }
 
 /// The phase admitting a term's `base` before `r` ([`admitted`]), strict where the term's arm
