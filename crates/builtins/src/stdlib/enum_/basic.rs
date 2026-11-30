@@ -7,13 +7,13 @@ use objects::{BuiltinType, Exc};
 use vm::binding::{PyResult, Rt, This, Value, native};
 
 use super::support::{
-    ALL_BITS, ATTR_TYPE, AUTO_NULL, CLSNAME, CLS_TYPE, DUNDER_NAME, FDEL, FGET, FLAG_MASK,
+    ALL_BITS, ATTR_TYPE,  CLSNAME, CLS_TYPE, DUNDER_NAME, FDEL, FGET, FLAG_MASK,
     G_FLAG, HASHABLE_VALUES, INIT, ITEMS, MEMBER, MEMBER_MAP, MEMBER_NAMES, MEMBER_TYPE, NAME,
     NAME_, NEW_MEMBER, OBJCLASS, SINGLES_MASK, SORT_ORDER, UNHASHABLE_VALUES,
     UNHASHABLE_VALUES_MAP, USE_ARGS, VALUE, VALUE_, VALUE2MEMBER_MAP, ADD_MEMBER, append,
     binary, bit_length, builtin, call, call_method, chain, contains, eq, exception, get, global,
     has, is_a, is_single_bit, isinstance, issubclass, iter, lookup, new_list, next, ones,
-    percent_r, repr_text, set, setdefault, state, tuple, tuple_items, unpack,
+    percent_r, repr_text, set, setdefault, tuple, tuple_items, unpack,
 };
 
 /// `enum.nonmember`.
@@ -73,7 +73,9 @@ impl Auto {
     fn __init__(this: This, rt: &mut Rt, value: Option<Value>) -> PyResult<()> {
         let value = match value {
             Some(value) => value,
-            None => state(rt, &AUTO_NULL),
+            // The source binds the default at definition time; the module's `_auto_null`
+            // is never rebound, so reading it now gives the same object.
+            None => global(rt, this.value(), &super::support::G_AUTO_NULL)?,
         };
         set(rt, this.value(), &VALUE, value)
     }
@@ -293,7 +295,7 @@ fn set_name(rt: &mut Rt, this: Value, enum_class: Value, member_name: Value) -> 
     let count = super::support::len(rt, names)?;
     set(rt, enum_member, &SORT_ORDER, super::support::small(count as i64))?;
 
-    let flag = global(rt, &G_FLAG)?;
+    let flag = global(rt, this, &G_FLAG)?;
     let is_flag = !flag.is_none() && issubclass(rt, enum_class, flag)?;
     if is_flag {
         if is_a(rt, value, BuiltinType::Int) {
@@ -378,14 +380,14 @@ fn existing_member(rt: &mut Rt, enum_class: Value, value: Value) -> PyResult<Opt
     }
 }
 
-/// `auto()`, for class bodies built in Rust.
+/// `auto()` of the module being built, for class bodies built in Rust.
 pub(super) fn new_auto(rt: &mut Rt) -> PyResult<Value> {
-    let auto = global(rt, &super::support::G_AUTO)?;
+    let auto = super::support::building_global(rt, &super::support::G_AUTO)?;
     call(rt, auto, &[])
 }
 
 /// `isinstance(value, auto)`.
-pub(super) fn is_auto(rt: &mut Rt, value: Value) -> PyResult<bool> {
-    let auto = global(rt, &super::support::G_AUTO)?;
+pub(super) fn is_auto(rt: &mut Rt, owner: Value, value: Value) -> PyResult<bool> {
+    let auto = global(rt, owner, &super::support::G_AUTO)?;
     isinstance(rt, value, auto)
 }

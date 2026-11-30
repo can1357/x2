@@ -222,6 +222,47 @@ class Glob(IntFlag):
 enum.global_enum(Glob)
 note('global', repr(Glob.G1 | Glob.G2), str(Glob.G1))
 
+
+def fresh_module(name):
+    """`name` imported anew next to the cached module, which is restored afterwards."""
+    saved = sys.modules.pop(name)
+    try:
+        return __import__(name)
+    finally:
+        sys.modules[name] = saved
+
+fresh = fresh_module('enum')
+note('fresh identity', fresh is enum, fresh.Enum is Enum, fresh.EnumType is EnumType, fresh.STRICT is STRICT)
+class OldFlag(enum.Flag):
+    R = 1
+    G = 2
+class NewFlag(fresh.Flag):
+    R = 1
+    G = 2
+note('fresh flags', OldFlag(3), NewFlag(3), type(OldFlag).__module__, type(NewFlag) is fresh.EnumType,
+     OldFlag._boundary_ is enum.STRICT, NewFlag._boundary_ is fresh.STRICT)
+attempt('old flag bad', lambda: OldFlag(8))
+attempt('new flag bad', lambda: NewFlag(8))
+class NewKeep(fresh.IntFlag):
+    A = 1
+note('fresh keep', NewKeep(9), ~NewKeep.A, NewKeep(9) in NewKeep)
+class NewAuto(fresh.Enum):
+    A = fresh.auto()
+    B = fresh.auto()
+    C = fresh.nonmember(5)
+    @fresh.member
+    def D(self):
+        return 1
+note('fresh auto', list(NewAuto)[:2], NewAuto.C, NewAuto.D.value.__name__, isinstance(NewAuto.A, fresh.Enum),
+     isinstance(NewAuto.A, enum.Enum))
+note('fresh functional', list(fresh.Enum('Fn', 'X Y')), fresh.Enum('Fn', 'X Y').__module__,
+     list(fresh.IntFlag('Bits', 'P Q')), fresh.Enum('Fn', 'X')['X'] is not None)
+note('fresh checks', fresh.EnumCheck is not enum.EnumCheck, fresh.UNIQUE in fresh.EnumCheck,
+     fresh.verify(fresh.UNIQUE)(NewAuto) is NewAuto)
+attempt('fresh missing value', lambda: NewAuto(42))
+attempt('fresh extend', lambda: type('Ext', (NewAuto,), {}))
+note('old still', list(Color), Color(1), OldFlag.R | OldFlag.G)
+
 builtins.PORT_REPORT = out
 "#;
 

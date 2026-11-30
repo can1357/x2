@@ -86,7 +86,7 @@ impl ExceptionWithTraceback {
     #[native(signature = "(self, exc, tb)")]
     fn __init__(this: This, rt: &mut Rt, exc: Value, tb: Value) -> PyResult<()> {
         // tb = traceback.format_exception(type(exc), exc, tb)
-        let traceback = TRACEBACK.get(rt)?;
+        let traceback = TRACEBACK.get_for(rt, this.value())?;
         let kind = rt.type_of(exc).value(rt);
         let lines = protocol::call_method(rt, traceback, &FORMAT_EXCEPTION, &[kind, exc, tb], Value::NONE)?;
         // tb = ''.join(tb)
@@ -101,7 +101,7 @@ impl ExceptionWithTraceback {
 
     fn __reduce__(this: This, rt: &mut Rt) -> PyResult<Value> {
         // return rebuild_exc, (self.exc, self.tb)
-        let rebuild = REBUILD_EXC.get(rt)?;
+        let rebuild = REBUILD_EXC.get_for(rt, this.value())?;
         let exc = protocol::getattr(rt, this.value(), &EXC)?;
         let tb = protocol::getattr(rt, this.value(), &TB)?;
         let args = tuple::from_slice(rt, &[exc, tb])?;
@@ -145,7 +145,7 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     let counter = objects::call::call(&mut vm.rt, count, &[], Value::NONE)?;
     bind(vm, target, "job_counter", counter)?;
 
-    let class = ExceptionWithTraceback::PY.create(vm)?;
+    let class = ExceptionWithTraceback::PY.create(vm, target)?;
     bind(vm, target, "ExceptionWithTraceback", class)?;
     // Every function and class that stays Python, at its upstream line.
     members::instantiate(vm, target, &members::MULTIPROCESSING_POOL)?;

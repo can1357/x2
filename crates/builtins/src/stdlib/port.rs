@@ -8,7 +8,7 @@
 //! stay Python with [`members::instantiate`]. `stdlib::register` enters each port with
 //! [`vm::import::register_port`]; the source loader runs it (docs/contracts/builtins.md,
 //! "Native library modules"). A port's natives read its module's globals at call time through
-//! [`Globals`], as the source reads them.
+//! [`global`], from their receiver's defining module, as the source reads them.
 
 pub mod members;
 mod prepare;
@@ -17,49 +17,88 @@ use objects::dict::{self, Dict};
 use objects::list::List;
 use objects::string::Str;
 use objects::{Exc, Gc, PyResult, Rt, intern};
-use vm::binding::{Name, Value};
+use vm::binding::{Name, Value, protocol};
+use vm::import::PortModule;
 use vm::{StateKey, VmThread};
 
-/// Where a port's natives find its module's globals: the namespace the port last executed in
-/// the interpreter (a reload executes in the same one; a fresh import of the module replaces
-/// it). One `static` per port.
-#[derive(Debug)]
-pub struct Globals {
-    state: StateKey,
+/// The module whose port `exec` is running (innermost first): the owner of the globals that
+/// data attributes and other code run while the module is built read, before the classes
+/// carry their defining module ([`vm::binding::OpenClass::create`] records it after building).
+static BUILDING: StateKey = StateKey::new("port.building");
+
+/// Runs `build` as the body of the port `exec` of `target`: while it runs, [`building_global`]
+/// and [`building_namespace`] read `target`'s globals. The previous module being built (an
+/// outer port whose `exec` imported this one) is restored afterwards.
+///
+/// # Errors
+/// What `build` raises.
+pub fn building<R>(
+    vm: &mut VmThread,
+    target: &PortModule<'_>,
+    build: impl FnOnce(&mut VmThread) -> PyResult<R>,
+) -> PyResult<R> {
+    let outer = vm.state(&BUILDING);
+    vm.set_state(&BUILDING, target.module);
+    let result = build(vm);
+    vm.set_state(&BUILDING, outer);
+    result
 }
 
-impl Globals {
-    /// The globals of the module `module`.
-    pub const fn new(module: &'static str) -> Self {
-        Self { state: StateKey::new(module) }
-    }
+/// The namespace of the module `owner` belongs to ([`vm::binding::protocol::defining_module`]):
+/// a port's native passes its receiver (an instance or class of the port's classes, or the
+/// module itself for a module-level native).
+///
+/// # Errors
+/// `SystemError` when no port module claims `owner`.
+pub fn namespace(rt: &mut Rt, owner: Value) -> PyResult<Gc<Dict>> {
+    protocol::defining_module(rt, owner)
+        .map(|(_, namespace)| namespace)
+        .ok_or_else(|| rt.raise(Exc::SystemError, "the object belongs to no port module"))
+}
 
-    /// Makes `namespace` the one the natives read; the port's `exec` calls it first.
-    pub fn bind(&'static self, vm: &mut VmThread, namespace: Gc<Dict>) {
-        vm.set_state(&self.state, namespace.value(&vm.rt));
-    }
+/// The global `name` of the module `owner` belongs to, read now, as the source's code reads a
+/// global of its own module (see [`namespace`]).
+///
+/// # Errors
+/// `NameError` when the module has no such global; `SystemError` as [`namespace`].
+pub fn global(rt: &mut Rt, owner: Value, name: &'static Name) -> PyResult<Value> {
+    let namespace = namespace(rt, owner)?;
+    let key = name.get(rt)?;
+    let key = Gc::<Str>::exact(key).expect("names are exact strings");
+    dict::get_str(namespace, key)
+        .ok_or_else(|| rt.raise(Exc::NameError, format!("name '{}' is not defined", name.text())))
+}
 
-    /// The module's namespace.
-    ///
-    /// # Errors
-    /// `SystemError` before the port ran in this interpreter.
-    pub fn namespace(&'static self, rt: &mut Rt) -> PyResult<Gc<Dict>> {
-        // SAFETY: natives run in the VmThread whose runtime they receive.
-        let held = unsafe { VmThread::from_rt(rt) }.state(&self.state);
-        Gc::<Dict>::downcast(held).ok_or_else(|| rt.raise(Exc::SystemError, "the module is not initialized"))
+/// The module being built ([`building`]).
+///
+/// # Errors
+/// `SystemError` outside a port's `exec`.
+fn building_module(rt: &mut Rt) -> PyResult<Value> {
+    // SAFETY: natives run in the VmThread whose runtime they receive.
+    let module = unsafe { VmThread::from_rt(rt) }.state(&BUILDING);
+    if module.is_unbound() || module == Value::NONE {
+        return Err(rt.raise(Exc::SystemError, "no port module is being built"));
     }
+    Ok(module)
+}
 
-    /// The global `name`, read now.
-    ///
-    /// # Errors
-    /// `NameError` when the module has no such global, as the source's read raises.
-    pub fn get(&'static self, rt: &mut Rt, name: &'static Name) -> PyResult<Value> {
-        let namespace = self.namespace(rt)?;
-        let key = name.get(rt)?;
-        let key = Gc::<Str>::exact(key).expect("names are exact strings");
-        dict::get_str(namespace, key)
-            .ok_or_else(|| rt.raise(Exc::NameError, format!("name '{}' is not defined", name.text())))
-    }
+/// The namespace of the module being built ([`building`]).
+///
+/// # Errors
+/// `SystemError` outside a port's `exec`.
+pub fn building_namespace(rt: &mut Rt) -> PyResult<Gc<Dict>> {
+    let module = building_module(rt)?;
+    namespace(rt, module)
+}
+
+/// The global `name` of the module being built ([`building`]): for code that runs while a
+/// port's classes are made (a data attribute's value), before they carry their module.
+///
+/// # Errors
+/// As [`global`]; `SystemError` outside a port's `exec`.
+pub fn building_global(rt: &mut Rt, name: &'static Name) -> PyResult<Value> {
+    let module = building_module(rt)?;
+    global(rt, module, name)
 }
 
 /// Binds the names of `order` that `namespace` lacks to `None`, so a module the port builds

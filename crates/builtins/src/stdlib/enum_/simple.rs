@@ -46,20 +46,20 @@ static DUNDER_WEAKREF: Name = Name::new("__weakref__");
 static DUNDER_DOC: Name = Name::new("__doc__");
 
 /// `_simple_enum(etype=Enum, *, boundary=None, use_args=None)`.
-fn simple_enum(rt: &mut Rt, _module: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
+fn simple_enum(rt: &mut Rt, module: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
     let bound = bind::<3>(rt, &SIGNATURE, Value::NONE, args, kwnames)?;
     let given = |value: Value| (!value.is_missing()).then_some(value);
     let etype = match given(bound.params[0]) {
         Some(etype) => etype,
-        None => global(rt, &G_ENUM)?,
+        None => global(rt, module, &G_ENUM)?,
     };
     let boundary = given(bound.params[1]).unwrap_or(Value::NONE);
     let use_args = given(bound.params[2]).unwrap_or(Value::NONE);
-    let closure = list::from_slice(rt, &[etype, boundary, use_args])?;
+    let closure = list::from_slice(rt, &[etype, boundary, use_args, module])?;
     let decorator = descr::new_native_function(rt, &CONVERT_CLASS, closure)?;
-    let namespace = super::support::namespace(rt)?.value(rt);
-    if let Some(module) = get_opt(rt, namespace, &DUNDER_NAME)? {
-        descr::set_native_module(rt, decorator, module);
+    let namespace = super::support::namespace(rt, module)?.value(rt);
+    if let Some(name) = get_opt(rt, namespace, &DUNDER_NAME)? {
+        descr::set_native_module(rt, decorator, name);
     }
     Ok(decorator)
 }
@@ -73,6 +73,8 @@ fn convert_class(rt: &mut Rt, closure: Value, cls: Value) -> PyResult<Value> {
     let class_name = get(rt, cls, &DUNDER_NAME)?;
     let class_text = text(class_name);
     let mut use_args = item(closure, 2);
+    // The module `_simple_enum` was called from: the globals the decorator reads.
+    let module = item(closure, 3);
     if use_args.is_none() {
         use_args = get(rt, etype, &USE_ARGS)?;
         list::setitem(rt, closure, small(2), use_args)?;
@@ -111,7 +113,7 @@ fn convert_class(rt: &mut Rt, closure: Value, cls: Value) -> PyResult<Value> {
     put(rt, body, &MEMBER_TYPE, member_type)?;
     let value_repr = get(rt, etype, &VALUE_REPR)?;
     put(rt, body, &VALUE_REPR, value_repr)?;
-    let flag = global(rt, &G_FLAG)?;
+    let flag = global(rt, module, &G_FLAG)?;
     if issubclass(rt, etype, flag)? {
         let chosen = if super::support::truthy(rt, boundary)? { boundary } else { get(rt, etype, &BOUNDARY)? };
         put(rt, body, &BOUNDARY, chosen)?;
@@ -193,11 +195,11 @@ fn convert_class(rt: &mut Rt, closure: Value, cls: Value) -> PyResult<Value> {
         let entries = iter(rt, entries)?;
         while let Some(entry) = next(rt, entries)? {
             let [name, mut value] = unpack::<2>(rt, entry)?;
-            let auto = global(rt, &G_AUTO)?;
+            let auto = global(rt, module, &G_AUTO)?;
             if isinstance(rt, value, auto)? {
                 // The source reads `auto.value` here: the class has no such attribute.
                 let class_value = get(rt, auto, &VALUE)?;
-                let auto_null = global(rt, &G_AUTO_NULL)?;
+                let auto_null = global(rt, module, &G_AUTO_NULL)?;
                 if class_value == auto_null {
                     let count = len(rt, member_names)?;
                     value = call(rt, gnv, &[name, small(1), small(count as i64), last_values])?;
@@ -245,10 +247,10 @@ fn convert_class(rt: &mut Rt, closure: Value, cls: Value) -> PyResult<Value> {
         let entries = iter(rt, entries)?;
         while let Some(entry) = next(rt, entries)? {
             let [name, mut value] = unpack::<2>(rt, entry)?;
-            let auto = global(rt, &G_AUTO)?;
+            let auto = global(rt, module, &G_AUTO)?;
             if isinstance(rt, value, auto)? {
                 let current = get(rt, value, &VALUE)?;
-                let auto_null = global(rt, &G_AUTO_NULL)?;
+                let auto_null = global(rt, module, &G_AUTO_NULL)?;
                 if current == auto_null {
                     let count = len(rt, member_names)?;
                     let generated = call(rt, gnv, &[name, small(1), small(count as i64), last_values])?;
@@ -292,7 +294,7 @@ fn convert_class(rt: &mut Rt, closure: Value, cls: Value) -> PyResult<Value> {
         let current = get(rt, enum_class, &NEW)?;
         set(rt, enum_class, &NEW_MEMBER_DUNDER, current)?;
     }
-    let enum_base = global(rt, &G_ENUM)?;
+    let enum_base = global(rt, module, &G_ENUM)?;
     let enum_new = get(rt, enum_base, &NEW)?;
     set(rt, enum_class, &NEW, enum_new)?;
     Ok(enum_class)

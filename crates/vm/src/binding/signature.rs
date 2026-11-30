@@ -115,6 +115,20 @@ pub fn bind<'a, const N: usize>(
     let positional = shift + given;
     let argcount = usize::from(signature.positional);
     let posonly = usize::from(signature.positional_only);
+    // The common call: every parameter passed by position, nothing to collect or check.
+    if keywords == 0
+        && positional == N
+        && argcount == N
+        && !signature.var_positional
+        && !signature.var_keyword
+    {
+        let mut values = [Value::UNBOUND; N];
+        if shift == 1 {
+            values[0] = receiver;
+        }
+        values[shift..].copy_from_slice(&args[..given]);
+        return Ok(Bound { params: values, rest: &[], keywords: Value::NONE });
+    }
     let mut values = [Value::UNBOUND; N];
     if shift == 1 {
         values[0] = receiver;

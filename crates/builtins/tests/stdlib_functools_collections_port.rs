@@ -200,6 +200,41 @@ note('blocked _functools', type(py_functools.partial).__module__, type(py_functo
 py_collections = fresh('collections', ['_collections'])
 note('blocked _collections', py_collections.OrderedDict.__module__, type(py_collections._count_elements).__name__)
 
+
+def fresh_module(name):
+    """`name` imported anew next to the cached module, which is restored afterwards."""
+    saved = sys.modules.pop(name)
+    try:
+        return __import__(name)
+    finally:
+        sys.modules[name] = saved
+
+fresh_f = fresh_module('functools')
+note('fresh functools', fresh_f is functools, fresh_f.partial is functools.partial, fresh_f.reduce is functools.reduce,
+     fresh_f.WRAPPER_ASSIGNMENTS == functools.WRAPPER_ASSIGNMENTS, fresh_f._CacheInfo is functools._CacheInfo)
+@fresh_f.lru_cache(maxsize=4)
+def doubled(x):
+    return 2 * x
+doubled(1); doubled(1)
+note('fresh lru', doubled.cache_info(), type(doubled.cache_info()) is fresh_f._CacheInfo)
+@fresh_f.total_ordering
+class FreshOrder:
+    def __init__(self, v): self.v = v
+    def __eq__(self, other): return self.v == other.v
+    def __lt__(self, other): return self.v < other.v
+note('fresh ordering', FreshOrder(1) >= FreshOrder(0), FreshOrder.__ge__ is fresh_f._ge_from_lt)
+@fresh_f.singledispatch
+def shown(arg):
+    return 'object'
+@shown.register
+def _(arg: int):
+    return 'int'
+note('fresh dispatch', shown(1), shown('x'), fresh_f.cached_property is not functools.cached_property)
+fresh_c = fresh_module('collections')
+Pair = fresh_c.namedtuple('Pair', 'a b')
+note('fresh collections', fresh_c.OrderedDict is collections.OrderedDict, Pair(1, 2), Pair.__module__,
+     fresh_c.Counter('aab').most_common(1), fresh_c.Counter is not collections.Counter)
+
 builtins.PORT_REPORT = out
 "#;
 

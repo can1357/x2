@@ -7,11 +7,11 @@ use vm::binding::{Gc, PyResult, Rt, This, Value, native, protocol};
 
 use super::basic::is_auto;
 use super::support::{
-    AUTO_CALLED, AUTO_NULL, CLS_NAME, FUNC, G_MEMBER, G_NONMEMBER, G_PROPERTY,
+    AUTO_CALLED,  CLS_NAME, FUNC, G_MEMBER, G_NONMEMBER, G_PROPERTY,
     GENERATE_NEXT_VALUE_PRIVATE, IGNORE, INIT, ITEMS, KEYS, LAST_VALUES, MEMBER_NAMES_PRIVATE,
     SETITEM, VALUE, append, call, call_method, contains, eq, get, global, is_a, is_descriptor,
     is_dunder, is_internal_class, is_private, is_sunder, isinstance, iter, key_text, len, new_dict,
-    new_list, new_str, next, repr_text, set, setitem, small, split_names, state, to_list, tuple,
+    new_list, new_str, next, repr_text, set, setitem, small, split_names, to_list, tuple,
     tuple_items, unpack,
 };
 
@@ -61,7 +61,7 @@ impl EnumDict {
     #[native(attr)]
     fn member_names(rt: &mut Rt) -> PyResult<Value> {
         let fget = descr::new_native_function(rt, &MEMBER_NAMES_FGET, Value::NONE)?;
-        let property = global(rt, &G_PROPERTY)?;
+        let property = super::support::building_global(rt, &G_PROPERTY)?;
         call(rt, property, &[fget])
     }
 
@@ -140,7 +140,7 @@ fn set_item(rt: &mut Rt, this: Value, mut key: Value, mut value: Value) -> PyRes
     if contains(rt, ignore, key)? {
         return store(rt, this, key, value);
     }
-    let nonmember = global(rt, &G_NONMEMBER)?;
+    let nonmember = global(rt, this, &G_NONMEMBER)?;
     if isinstance(rt, value, nonmember)? {
         // unwrap value here; it won't be processed by the below `else`
         value = get(rt, value, &VALUE)?;
@@ -208,14 +208,14 @@ fn new_member(rt: &mut Rt, this: Value, key: Value, mut value: Value) -> PyResul
         // enum overwriting a descriptor?
         return Err(already_defined(rt, this, key));
     }
-    let member = global(rt, &G_MEMBER)?;
+    let member = global(rt, this, &G_MEMBER)?;
     if isinstance(rt, value, member)? {
         // unwrap value here -- it will become a member
         value = get(rt, value, &VALUE)?;
     }
     let mut non_auto_store = true;
     let mut single = false;
-    if is_auto(rt, value)? {
+    if is_auto(rt, this, value)? {
         single = true;
         value = tuple(rt, &[value])?;
     }
@@ -223,7 +223,7 @@ fn new_member(rt: &mut Rt, this: Value, key: Value, mut value: Value) -> PyResul
         let items = tuple_items(value).expect("a tuple");
         let mut any_auto = false;
         for &item in &items {
-            if is_auto(rt, item)? {
+            if is_auto(rt, this, item)? {
                 any_auto = true;
                 break;
             }
@@ -235,10 +235,10 @@ fn new_member(rt: &mut Rt, this: Value, key: Value, mut value: Value) -> PyResul
             let kind = super::support::type_of(rt, value);
             for item in items {
                 let mut item = item;
-                if is_auto(rt, item)? {
+                if is_auto(rt, this, item)? {
                     non_auto_store = false;
                     let current = get(rt, item, &VALUE)?;
-                    let auto_null = state(rt, &AUTO_NULL);
+                    let auto_null = global(rt, this, &super::support::G_AUTO_NULL)?;
                     if eq(rt, current, auto_null)? {
                         let generate = get(rt, this, &GENERATE_NEXT_VALUE_PRIVATE)?;
                         let names = get(rt, this, &MEMBER_NAMES_PRIVATE)?;

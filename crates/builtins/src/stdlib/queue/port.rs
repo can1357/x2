@@ -22,8 +22,8 @@ use vm::import::{LibraryPort, PortModule};
 
 use crate::stdlib::port::members;
 use crate::stdlib::threading::{
-    arithmetic, bind, compares, import, notify_all_on, notify_on, reorder, small, wait_on,
-    with_block,
+    arithmetic, bind, compares, from_import, import, notify_all_on, notify_on, reorder, small,
+    wait_on, with_block,
 };
 
 /// The port, registered by `stdlib::register`.
@@ -87,9 +87,9 @@ static EMPTY: Global = Global::new("queue", "Empty");
 static FULL: Global = Global::new("queue", "Full");
 static SHUTDOWN: Global = Global::new("queue", "ShutDown");
 
-/// `raise X` of the module global `exception` (a class, or an instance).
-fn raise_global(rt: &mut Rt, exception: &'static Global) -> objects::Raised {
-    let value = match exception.get(rt) {
+/// `raise X` of the global `exception` (a class, or an instance) of `this`'s module.
+fn raise_global(rt: &mut Rt, this: Value, exception: &'static Global) -> objects::Raised {
+    let value = match exception.get_for(rt, this) {
         Ok(value) => value,
         Err(raised) => return raised,
     };
@@ -127,9 +127,9 @@ fn shut_down(rt: &mut Rt, this: Value) -> PyResult<bool> {
     number::truthy(rt, flag)
 }
 
-/// `time()` of the module's current `time` global.
-fn now(rt: &mut Rt) -> PyResult<Value> {
-    let time = TIME.get(rt)?;
+/// `time()` of the current `time` global of `this`'s module.
+fn now(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let time = TIME.get_for(rt, this)?;
     call::call(rt, time, &[], Value::NONE)
 }
 
@@ -170,26 +170,26 @@ impl Queue {
         // mutex must be held whenever the queue is mutating. All methods that acquire mutex
         // must release it before returning. mutex is shared between the three conditions,
         // so acquiring and releasing the conditions also acquires and releases mutex.
-        let threading = THREADING.get(rt)?;
+        let threading = THREADING.get_for(rt, this)?;
         let lock = protocol::getattr(rt, threading, &LOCK)?;
         let mutex = call::call(rt, lock, &[], Value::NONE)?;
         protocol::setattr(rt, this, &MUTEX, mutex)?;
         // Notify not_empty whenever an item is added to the queue; a thread waiting to get
         // is notified then.
         let mutex = protocol::getattr(rt, this, &MUTEX)?;
-        let threading = THREADING.get(rt)?;
+        let threading = THREADING.get_for(rt, this)?;
         let not_empty = new_condition(rt, threading, mutex)?;
         protocol::setattr(rt, this, &NOT_EMPTY, not_empty)?;
         // Notify not_full whenever an item is removed from the queue; a thread waiting to
         // put is notified then.
         let mutex = protocol::getattr(rt, this, &MUTEX)?;
-        let threading = THREADING.get(rt)?;
+        let threading = THREADING.get_for(rt, this)?;
         let not_full = new_condition(rt, threading, mutex)?;
         protocol::setattr(rt, this, &NOT_FULL, not_full)?;
         // Notify all_tasks_done whenever the number of unfinished tasks drops to zero;
         // thread waiting to join() is notified to resume
         let mutex = protocol::getattr(rt, this, &MUTEX)?;
-        let threading = THREADING.get(rt)?;
+        let threading = THREADING.get_for(rt, this)?;
         let all_tasks_done = new_condition(rt, threading, mutex)?;
         protocol::setattr(rt, this, &ALL_TASKS_DONE, all_tasks_done)?;
         protocol::setattr(rt, this, &UNFINISHED_TASKS, small(0))?;
@@ -343,7 +343,7 @@ impl Queue {
     #[native(signature = "(self, maxsize)")]
     fn _init(this: This, rt: &mut Rt, _maxsize: Value) -> PyResult<()> {
         // Initialize the queue representation
-        let deque = DEQUE.get(rt)?;
+        let deque = DEQUE.get_for(rt, this.value())?;
         let storage = call::call(rt, deque, &[], Value::NONE)?;
         protocol::setattr(rt, this.value(), &QUEUE, storage)
     }
@@ -418,10 +418,10 @@ fn wait_until(
     endtime: Value,
     exception: &'static Global,
 ) -> PyResult<()> {
-    let current = now(rt)?;
+    let current = now(rt, this)?;
     let remaining = arithmetic(rt, endtime, BinOp::Sub, current)?;
     if compares(rt, remaining, RichOp::Le, Value::from_f64(0.0))? {
-        return Err(raise_global(rt, exception));
+        return Err(raise_global(rt, this, exception));
     }
     let cond = condition(rt, this, cond)?;
     wait_on(rt, cond, Some(remaining)).map(drop)
@@ -433,31 +433,31 @@ impl Queue {
         let cond = condition(rt, this, &NOT_FULL)?;
         with_block(rt, cond, |rt| {
             if shut_down(rt, this)? {
-                return Err(raise_global(rt, &SHUTDOWN));
+                return Err(raise_global(rt, this, &SHUTDOWN));
             }
             let maxsize = protocol::getattr(rt, this, &MAXSIZE)?;
             if compares(rt, maxsize, RichOp::Gt, small(0))? {
                 if !number::truthy(rt, block)? {
                     if at_capacity(rt, this)? {
-                        return Err(raise_global(rt, &FULL));
+                        return Err(raise_global(rt, this, &FULL));
                     }
                 } else if timeout.is_none() {
                     while at_capacity(rt, this)? {
                         let cond = condition(rt, this, &NOT_FULL)?;
                         wait_on(rt, cond, None)?;
                         if shut_down(rt, this)? {
-                            return Err(raise_global(rt, &SHUTDOWN));
+                            return Err(raise_global(rt, this, &SHUTDOWN));
                         }
                     }
                 } else if compares(rt, timeout, RichOp::Lt, small(0))? {
                     return Err(rt.raise(Exc::ValueError, "'timeout' must be a non-negative number"));
                 } else {
-                    let current = now(rt)?;
+                    let current = now(rt, this)?;
                     let endtime = arithmetic(rt, current, BinOp::Add, timeout)?;
                     while at_capacity(rt, this)? {
                         wait_until(rt, &NOT_FULL, this, endtime, &FULL)?;
                         if shut_down(rt, this)? {
-                            return Err(raise_global(rt, &SHUTDOWN));
+                            return Err(raise_global(rt, this, &SHUTDOWN));
                         }
                     }
                 }
@@ -477,29 +477,29 @@ impl Queue {
         let cond = condition(rt, this, &NOT_EMPTY)?;
         let item = with_block(rt, cond, |rt| {
             if shut_down(rt, this)? && is_empty(rt, this)? {
-                return Err(raise_global(rt, &SHUTDOWN));
+                return Err(raise_global(rt, this, &SHUTDOWN));
             }
             if !number::truthy(rt, block)? {
                 if is_empty(rt, this)? {
-                    return Err(raise_global(rt, &EMPTY));
+                    return Err(raise_global(rt, this, &EMPTY));
                 }
             } else if timeout.is_none() {
                 while is_empty(rt, this)? {
                     let cond = condition(rt, this, &NOT_EMPTY)?;
                     wait_on(rt, cond, None)?;
                     if shut_down(rt, this)? && is_empty(rt, this)? {
-                        return Err(raise_global(rt, &SHUTDOWN));
+                        return Err(raise_global(rt, this, &SHUTDOWN));
                     }
                 }
             } else if compares(rt, timeout, RichOp::Lt, small(0))? {
                 return Err(rt.raise(Exc::ValueError, "'timeout' must be a non-negative number"));
             } else {
-                let current = now(rt)?;
+                let current = now(rt, this)?;
                 let endtime = arithmetic(rt, current, BinOp::Add, timeout)?;
                 while is_empty(rt, this)? {
                     wait_until(rt, &NOT_EMPTY, this, endtime, &EMPTY)?;
                     if shut_down(rt, this)? && is_empty(rt, this)? {
-                        return Err(raise_global(rt, &SHUTDOWN));
+                        return Err(raise_global(rt, this, &SHUTDOWN));
                     }
                 }
             }
@@ -530,13 +530,13 @@ impl PriorityQueue {
 
     #[native(signature = "(self, item)")]
     fn _put(this: This, rt: &mut Rt, item: Value) -> PyResult<()> {
-        let push = HEAPPUSH.get(rt)?;
+        let push = HEAPPUSH.get_for(rt, this.value())?;
         let storage = protocol::getattr(rt, this.value(), &QUEUE)?;
         call::call(rt, push, &[storage, item], Value::NONE).map(drop)
     }
 
     fn _get(this: This, rt: &mut Rt) -> PyResult<Value> {
-        let pop = HEAPPOP.get(rt)?;
+        let pop = HEAPPOP.get_for(rt, this.value())?;
         let storage = protocol::getattr(rt, this.value(), &QUEUE)?;
         call::call(rt, pop, &[storage], Value::NONE)
     }
@@ -590,9 +590,10 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     let time = import(vm, "time")?;
     let monotonic = read(vm, time, "monotonic")?;
     bind(vm, target, "time", monotonic)?;
-    let native = import(vm, "_queue")?;
-    let simple = read(vm, native, "SimpleQueue")?;
-    bind(vm, target, "SimpleQueue", simple)?;
+    // try: from _queue import SimpleQueue
+    // except ImportError: SimpleQueue = None
+    let simple = from_import(vm, "_queue", "SimpleQueue")?;
+    bind(vm, target, "SimpleQueue", simple.unwrap_or(Value::NONE))?;
     let all = list::from_slice(&mut vm.rt, &[])?;
     let items = Gc::<list::List>::exact(all).expect("a fresh list");
     for name in ["Empty", "Full", "ShutDown", "Queue", "PriorityQueue", "LifoQueue", "SimpleQueue"] {
@@ -600,16 +601,26 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
         list::append(&mut vm.rt, items, name)?;
     }
     bind(vm, target, "__all__", all)?;
-    let empty = read(vm, native, "Empty")?;
-    bind(vm, target, "Empty", empty)?;
+    // try: from _queue import Empty
+    // except ImportError: class Empty(Exception): ... (a member, at its upstream line)
+    let empty = from_import(vm, "_queue", "Empty")?;
     for (name, class) in [("Queue", Queue::PY), ("PriorityQueue", PriorityQueue::PY), ("LifoQueue", LifoQueue::PY)] {
-        let made = class.create(vm)?;
+        let made = class.create(vm, target)?;
         bind(vm, target, name, made)?;
     }
-    // `Full`, `ShutDown` and `_PySimpleQueue`, at their upstream lines.
+    // `Empty` (the fallback), `Full`, `ShutDown` and `_PySimpleQueue`, at their upstream lines.
     members::instantiate(vm, target, &members::QUEUE)?;
+    if let Some(empty) = empty {
+        bind(vm, target, "Empty", empty)?;
+    }
+    // if SimpleQueue is None: SimpleQueue = _PySimpleQueue
+    if simple.is_none() {
+        let fallback = read(vm, target.module, "_PySimpleQueue")?;
+        bind(vm, target, "SimpleQueue", fallback)?;
+    }
     reorder(vm, target, ORDER)
 }
+
 
 /// `module.name`.
 fn read(vm: &mut VmThread, module: Value, name: &str) -> PyResult<Value> {

@@ -362,12 +362,17 @@ pub(crate) fn is_lock(rt: &mut Rt, value: Value) -> bool {
     rt.type_of(value) == lock
 }
 
+/// Whether a [`is_lock`] lock is held: what `lock.acquire(False)` failing reports, without
+/// taking and releasing it.
+pub(crate) fn lock_held(rt: &Rt, lock: Value) -> bool {
+    count(rt, lock) != 0
+}
+
 /// Whether `value` is exactly a `_thread.RLock` (not a subclass, which may override methods).
 pub(crate) fn is_exact_rlock(rt: &mut Rt, value: Value) -> bool {
     let rlock = registered(rt, &RLOCK_TYPE);
     rt.type_of(value) == rlock
 }
-
 
 /// `lock.acquire(blocking, timeout)` of a [`is_lock`] or [`is_exact_rlock`] lock, the
 /// arguments already valid: `duration` is `-1.0` (no timeout) or a non-negative number of
@@ -381,12 +386,10 @@ pub(crate) fn release_lock(rt: &mut Rt, this: Value) -> PyResult<()> {
     release(rt, this).map(drop)
 }
 
-/// `lock.acquire(True, timeout)`'s conversion of `timeout` (a number of seconds, or `None` for
-/// no timeout) to the `duration` [`acquire_lock`] takes, with its errors.
+/// `lock.acquire(True, timeout)`'s conversion of `timeout` (a real number of seconds; `-1`
+/// for no timeout) to the `duration` [`acquire_lock`] takes, with its errors (`NaN`, negative,
+/// out of range, not a number).
 pub(crate) fn lock_timeout(rt: &mut Rt, value: Value) -> PyResult<f64> {
-    if value.is_none() {
-        return Ok(-1.0);
-    }
     let duration = timeout(rt, value)?;
     if duration < 0.0 && duration != -1.0 {
         return Err(rt.raise(

@@ -15,7 +15,7 @@ use vm::VmThread;
 use vm::binding::{Name, This, Value, native, protocol};
 use vm::import::{LibraryPort, PortModule};
 
-use super::port::{Globals, attr, bind, import, members, reserve, spread_keywords};
+use super::port::{attr, bind, global, import, members, reserve, spread_keywords};
 
 /// The `abc` port.
 pub static PORT: LibraryPort = LibraryPort {
@@ -25,9 +25,6 @@ pub static PORT: LibraryPort = LibraryPort {
     natives: &["_abc"],
     exec,
 };
-
-/// The globals of `abc` the natives read.
-static GLOBALS: Globals = Globals::new("abc");
 
 /// The `ABCMeta` holder of the members file, whose debugging helpers the Rust class takes.
 static HOLDER: vm::StateKey = vm::StateKey::new("abc.holder");
@@ -75,7 +72,6 @@ static CACHES_CLEAR: Name = Name::new("_abc_caches_clear");
 /// Builds `abc` in `target`.
 fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     let namespace = target.namespace;
-    GLOBALS.bind(vm, namespace);
     reserve(vm, namespace, &ORDER)?;
     members::instantiate(vm, target, &members::ABC_)?;
     let key = objects::intern::intern_static(&mut vm.rt, "ABCMeta")?;
@@ -87,9 +83,9 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
         let value = attr(vm, native, name)?;
         bind(vm, namespace, name, value)?;
     }
-    let meta = AbcMeta::PY.create(vm)?;
+    let meta = AbcMeta::PY.create(vm, target)?;
     bind(vm, namespace, "ABCMeta", meta)?;
-    let abc = Abc::PY.create(vm)?;
+    let abc = Abc::PY.create(vm, target)?;
     bind(vm, namespace, "ABC", abc)
 }
 
@@ -105,9 +101,9 @@ fn held(rt: &mut Rt, name: &'static Name) -> PyResult<Value> {
         .ok_or_else(|| rt.raise(objects::Exc::SystemError, format!("abc members lack {}", name.text())))
 }
 
-/// `_abc.<name>(args...)` through the module's global.
-fn call_global(rt: &mut Rt, name: &'static Name, args: &[Value]) -> PyResult<Value> {
-    let function = GLOBALS.get(rt, name)?;
+/// `_abc.<name>(args...)` through the global of the `abc` module `owner` belongs to.
+fn call_global(rt: &mut Rt, owner: Value, name: &'static Name, args: &[Value]) -> PyResult<Value> {
+    let function = global(rt, owner, name)?;
     objects::call::call(rt, function, args, Value::NONE)
 }
 
@@ -125,7 +121,7 @@ impl AbcMeta {
         let mut args = vec![mcls, name, bases, namespace];
         let kwnames = spread_keywords(rt, &mut args, kwargs)?;
         let cls = found.call(rt, &args, kwnames)?;
-        call_global(rt, &ABC_INIT, &[cls])?;
+        call_global(rt, mcls, &ABC_INIT, &[cls])?;
         Ok(cls)
     }
 

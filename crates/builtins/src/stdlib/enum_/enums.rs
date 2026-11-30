@@ -175,12 +175,12 @@ pub(super) fn member_field(fget: Value) -> Option<&'static Name> {
 /// `enum.property(getter)`.
 fn member_property(rt: &mut Rt, getter: &'static MethodDef) -> PyResult<Value> {
     let fget = descr::new_native_function(rt, getter, Value::NONE)?;
-    let module = super::support::namespace(rt)?;
+    let module = crate::stdlib::port::building_namespace(rt)?;
     let key = super::support::DUNDER_NAME.get(rt)?;
     if let Some(name) = objects::dict::lookup(rt, module, key)? {
         descr::set_native_module(rt, fget, name);
     }
-    let property = global(rt, &G_PROPERTY)?;
+    let property = super::support::building_global(rt, &G_PROPERTY)?;
     call(rt, property, &[fget])
 }
 
@@ -258,10 +258,10 @@ pub(super) fn enum_new(rt: &mut Rt, cls: Value, value: Value) -> PyResult<Value>
     if isinstance(rt, result, cls)? {
         return Ok(result);
     }
-    let flag = global(rt, &G_FLAG)?;
+    let flag = global(rt, cls, &G_FLAG)?;
     if !flag.is_none() && issubclass(rt, cls, flag)? {
         let boundary = get(rt, cls, &BOUNDARY)?;
-        let eject = global(rt, &G_EJECT)?;
+        let eject = global(rt, cls, &G_EJECT)?;
         if boundary == eject && is_a(rt, result, BuiltinType::Int) {
             return Ok(result);
         }
@@ -397,7 +397,7 @@ fn member_dir(rt: &mut Rt, this: Value) -> PyResult<Value> {
             }
         }
     }
-    let property = global(rt, &G_PROPERTY)?;
+    let property = global(rt, this, &G_PROPERTY)?;
     let mro = super::support::call_method(rt, class, &MRO_METHOD, &[])?;
     let mro = collect(rt, mro)?;
     for index in 0..objects::list::len(mro) {

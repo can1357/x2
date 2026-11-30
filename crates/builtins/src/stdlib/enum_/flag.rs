@@ -21,7 +21,6 @@ static ITER_MEMBER_BY_VALUE: Name = Name::new("_iter_member_by_value_");
 static ITER_MEMBER_BY_DEF_HELD: Name = Name::new("_iter_member_by_def_");
 static DUNDER_ITER: Name = Name::new("__iter__");
 static MAX: Name = Name::new("max");
-static HIGH_BIT: Name = Name::new("_high_bit");
 static JOIN: Name = Name::new("join");
 
 /// `enum.Flag`.
@@ -199,8 +198,12 @@ fn generate_next_value(rt: &mut Rt, start: Value, count: Value, last_values: Val
     }
     let max = builtin_function(rt, &MAX)?;
     let last_value = call(rt, max, &[last_values])?;
-    let high_bit = global(rt, &HIGH_BIT)?;
-    let high_bit = match call(rt, high_bit, &[last_value]) {
+    // `_high_bit(last_value)`, as a Rust copy (`value.bit_length() - 1`): this staticmethod
+    // has no receiver to find its module's globals through, as the module's other private
+    // helpers it uses (docs/contracts/builtins.md, "`enum`").
+    let high_bit = super::support::bit_length(rt, last_value)
+        .and_then(|bits| binary(rt, BinOp::Sub, bits, small(1)));
+    let high_bit = match high_bit {
         Ok(bit) => bit,
         Err(_) if rt.pending_matches(Exc::Exception) => {
             let handled = rt.take_exception();
@@ -232,10 +235,10 @@ fn missing(rt: &mut Rt, cls: Value, value: Value) -> PyResult<Value> {
     let mut value = value;
     let mut neg_value = Value::NONE;
     let boundary = get(rt, cls, &BOUNDARY)?;
-    let strict = global(rt, &G_STRICT)?;
-    let conform = global(rt, &G_CONFORM)?;
-    let eject = global(rt, &G_EJECT)?;
-    let keep = global(rt, &G_KEEP)?;
+    let strict = global(rt, cls, &G_STRICT)?;
+    let conform = global(rt, cls, &G_CONFORM)?;
+    let eject = global(rt, cls, &G_EJECT)?;
+    let keep = global(rt, cls, &G_KEEP)?;
     let low = number::unary_op(rt, UnaryOp::Invert, all_bits)?;
     let in_range = compare_bool(rt, low, value, RichOp::Le)? && compare_bool(rt, value, all_bits, RichOp::Le)?;
     let skipped = if in_range {
@@ -252,7 +255,7 @@ fn missing(rt: &mut Rt, cls: Value, value: Value) -> PyResult<Value> {
             let max_bits = if compare_bool(rt, mask_bits, value_bits, RichOp::Gt)? { mask_bits } else { value_bits };
             let shown_cls = repr_text(rt, cls)?;
             let shown_value = repr_text(rt, value)?;
-            let bin = global(rt, &G_BIN)?;
+            let bin = global(rt, cls, &G_BIN)?;
             let given = call(rt, bin, &[value, max_bits])?;
             let given = str_text(rt, given)?;
             let allowed = call(rt, bin, &[flag_mask, max_bits])?;
@@ -299,7 +302,7 @@ fn missing(rt: &mut Rt, cls: Value, value: Value) -> PyResult<Value> {
         let class_name = str_text(rt, class_name)?;
         let shown_value = repr_text(rt, value)?;
         let shown_unknown = repr_text(rt, unknown)?;
-        let bin = global(rt, &G_BIN)?;
+        let bin = global(rt, cls, &G_BIN)?;
         let bits = call(rt, bin, &[unknown])?;
         let bits = str_text(rt, bits)?;
         return Err(rt.raise(
@@ -435,8 +438,8 @@ fn invert(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let inverted = get(rt, this, &INVERTED)?;
     if inverted.is_none() {
         let boundary = get(rt, this, &BOUNDARY)?;
-        let eject = global(rt, &G_EJECT)?;
-        let keep = global(rt, &G_KEEP)?;
+        let eject = global(rt, this, &G_EJECT)?;
+        let keep = global(rt, this, &G_KEEP)?;
         let value = get(rt, this, &VALUE_)?;
         let flipped = number::unary_op(rt, UnaryOp::Invert, value)?;
         let target = if in_pair(rt, boundary, eject, keep)? {

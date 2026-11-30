@@ -450,7 +450,7 @@ impl Condition {
         let lock = match lock {
             Some(lock) if !lock.is_none() => lock,
             _ => {
-                let factory = RLOCK.get(rt)?;
+                let factory = RLOCK.get_for(rt, this)?;
                 call::call(rt, factory, &[], Value::NONE)?
             }
         };
@@ -467,7 +467,7 @@ impl Condition {
                 protocol::setattr(rt, this, name, method)?;
             }
         }
-        let deque = DEQUE.get(rt)?;
+        let deque = DEQUE.get_for(rt, this)?;
         let waiters = call::call(rt, deque, &[], Value::NONE)?;
         protocol::setattr(rt, this, &WAITERS, waiters)
     }
@@ -517,6 +517,11 @@ impl Condition {
         // Return True if lock is owned by current_thread. This method is called only if
         // _lock doesn't have _is_owned().
         let lock = protocol::getattr(rt, this.value(), &LOCK_ATTR)?;
+        if thread::is_lock(rt, lock) {
+            // `acquire(False)` fails exactly when the lock is held; reading that does not
+            // take and release it.
+            return Ok(thread::lock_held(rt, lock));
+        }
         let acquired = lock_acquire(rt, lock, false, None)?;
         if number::truthy(rt, acquired)? {
             lock_release(rt, lock)?;
@@ -541,12 +546,12 @@ impl Condition {
             if !waittime.is_none() {
                 match endtime {
                     None => {
-                        let time = TIME.get(rt)?;
+                        let time = TIME.get_for(rt, this)?;
                         let now = call::call(rt, time, &[], Value::NONE)?;
                         endtime = Some(arithmetic(rt, now, BinOp::Add, waittime)?);
                     }
                     Some(end) => {
-                        let time = TIME.get(rt)?;
+                        let time = TIME.get_for(rt, this)?;
                         let now = call::call(rt, time, &[], Value::NONE)?;
                         waittime = arithmetic(rt, end, BinOp::Sub, now)?;
                         if compares(rt, waittime, RichOp::Le, small(0))? {
@@ -616,7 +621,7 @@ impl Condition {
         if !Self::owned(rt, this)? {
             return Err(rt.raise(Exc::RuntimeError, "cannot wait on un-acquired lock"));
         }
-        let allocate = ALLOCATE_LOCK.get(rt)?;
+        let allocate = ALLOCATE_LOCK.get_for(rt, this)?;
         let waiter = call::call(rt, allocate, &[], Value::NONE)?;
         lock_acquire(rt, waiter, true, None)?;
         let waiters = protocol::getattr(rt, this, &WAITERS)?;
@@ -630,10 +635,11 @@ impl Condition {
                 let acquired = if timeout.is_none() {
                     lock_acquire(rt, waiter, true, None)?;
                     Value::TRUE
-                } else if compares(rt, timeout, RichOp::Gt, small(0))? {
-                    lock_acquire(rt, waiter, true, Some(timeout))?
-                } else {
+                } else if compares(rt, timeout, RichOp::Le, small(0))? {
                     lock_acquire(rt, waiter, false, None)?
+                } else {
+                    // A NaN timeout is rejected by acquire().
+                    lock_acquire(rt, waiter, true, Some(timeout))?
                 };
                 gotit.set(number::truthy(rt, acquired)?);
                 Ok(acquired)
@@ -688,11 +694,11 @@ impl Condition {
 
 // ── Semaphore, BoundedSemaphore ────────────────────────────────────────────────────────
 
-/// A new `Condition(Lock())` through the module's current globals.
-fn new_condition(rt: &mut Rt) -> PyResult<Value> {
-    let lock = LOCK.get(rt)?;
+/// A new `Condition(Lock())` through the current globals of `this`'s module.
+fn new_condition(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let lock = LOCK.get_for(rt, this)?;
     let lock = call::call(rt, lock, &[], Value::NONE)?;
-    let condition = CONDITION.get(rt)?;
+    let condition = CONDITION.get_for(rt, this)?;
     call::call(rt, condition, &[lock], Value::NONE)
 }
 
@@ -707,7 +713,7 @@ impl Semaphore {
         if compares(rt, value, RichOp::Lt, small(0))? {
             return Err(rt.raise(Exc::ValueError, "semaphore initial value must be >= 0"));
         }
-        let cond = new_condition(rt)?;
+        let cond = new_condition(rt, this.value())?;
         protocol::setattr(rt, this.value(), &COND, cond)?;
         protocol::setattr(rt, this.value(), &VALUE, value)
     }
@@ -750,7 +756,7 @@ impl Semaphore {
                     break;
                 }
                 if !timeout.is_none() {
-                    let time = TIME.get(rt)?;
+                    let time = TIME.get_for(rt, this)?;
                     let now = call::call(rt, time, &[], Value::NONE)?;
                     match endtime {
                         None => endtime = Some(arithmetic(rt, now, BinOp::Add, timeout)?),
@@ -860,7 +866,7 @@ pub(crate) struct Event;
 #[native(py, open, module = "threading", firstlineno = 586, fields = ["_cond", "_flag"], doc = "Class implementing event objects.\n\nEvents manage a flag that can be set to true with the set() method and reset\nto false with the clear() method. The wait() method blocks until the flag is\ntrue.  The flag is initially false.\n\n")]
 impl Event {
     fn __init__(this: This, rt: &mut Rt) -> PyResult<()> {
-        let cond = new_condition(rt)?;
+        let cond = new_condition(rt, this.value())?;
         protocol::setattr(rt, this.value(), &COND, cond)?;
         protocol::setattr(rt, this.value(), &FLAG, Value::FALSE)
     }
@@ -951,6 +957,22 @@ pub(crate) fn import(vm: &mut VmThread, name: &str) -> PyResult<Value> {
     vm::import::import_module(vm, key)
 }
 
+/// `from module import name`, or `None` where the source's `except ImportError` takes over:
+/// the module cannot be imported (missing, or blocked as `sys.modules[module] = None`) or has
+/// no such name.
+pub(crate) fn from_import(vm: &mut VmThread, module: &str, name: &str) -> PyResult<Option<Value>> {
+    let module = match import(vm, module) {
+        Ok(module) => module,
+        Err(_) if vm.rt.catch(Exc::ImportError) => return Ok(None),
+        Err(raised) => return Err(raised),
+    };
+    match read(&mut vm.rt, module, name) {
+        Ok(value) => Ok(Some(value)),
+        Err(_) if vm.rt.catch(Exc::AttributeError) => Ok(None),
+        Err(raised) => Err(raised),
+    }
+}
+
 /// `namespace[name] = value`.
 pub(crate) fn bind(vm: &mut VmThread, target: &PortModule<'_>, name: &str, value: Value) -> PyResult<()> {
     let key = intern::intern_str(&mut vm.rt, name)?;
@@ -1008,8 +1030,15 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     let itertools = import(vm, "itertools")?;
     let count = read(&mut vm.rt, itertools, "count")?;
     bind(vm, target, "_count", count)?;
-    let collections = import(vm, "_collections")?;
-    let deque = read(&mut vm.rt, collections, "deque")?;
+    // try: from _collections import deque as _deque
+    // except ImportError: from collections import deque as _deque
+    let deque = match from_import(vm, "_collections", "deque")? {
+        Some(deque) => deque,
+        None => {
+            let collections = import(vm, "collections")?;
+            read(&mut vm.rt, collections, "deque")?
+        }
+    };
     bind(vm, target, "_deque", deque)?;
 
     let all = list::from_slice(&mut vm.rt, &[])?;
@@ -1053,7 +1082,15 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     bind(vm, target, "_CRLock", rlock)?;
     let timeout_max = read(&mut vm.rt, thread_module, "TIMEOUT_MAX")?;
     bind(vm, target, "TIMEOUT_MAX", timeout_max)?;
-    let local = read(&mut vm.rt, thread_module, "_local")?;
+    // try: from _thread import _local as local
+    // except ImportError: from _threading_local import local
+    let local = match read_optional(&mut vm.rt, thread_module, "_local")? {
+        Some(local) => local,
+        None => {
+            let fallback = import(vm, "_threading_local")?;
+            read(&mut vm.rt, fallback, "local")?
+        }
+    };
     bind(vm, target, "local", local)?;
     bind(vm, target, "_profile_hook", Value::NONE)?;
     bind(vm, target, "_trace_hook", Value::NONE)?;
@@ -1066,7 +1103,7 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
         ("BoundedSemaphore", BoundedSemaphore::PY),
         ("Event", Event::PY),
     ] {
-        let made = class.create(vm)?;
+        let made = class.create(vm, target)?;
         bind(vm, target, name, made)?;
     }
 

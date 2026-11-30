@@ -34,6 +34,7 @@
 use abi::Value;
 use objects::{MethodDef, PyResult, Rt};
 
+use crate::import::PortModule;
 use crate::registry::TypeKey;
 use crate::state::VmThread;
 
@@ -299,31 +300,43 @@ impl PyOpenClass {
         })
     }
 
-    /// Builds a new class in `vm`'s interpreter, which becomes the one [`Self::install`]
-    /// returns. A port's module initializer calls it for each of its classes in upstream
-    /// order, so that `importlib.reload` makes new classes as re-running the source does.
-    /// Binding the class to a module is the caller's step.
+    /// Builds a new class of the port module `target` in `vm`'s interpreter, which becomes the
+    /// one [`Self::install`] returns. A port's module initializer calls it for each of its
+    /// classes in upstream order, so that `importlib.reload` makes new classes as re-running
+    /// the source does. The class records `target` as its defining module, whose globals its
+    /// natives read ([`crate::binding::protocol::Global::get_for`]); binding the class to a
+    /// name in the module is the caller's step.
     ///
     /// # Errors
     /// What resolving a base or the metaclass raises (an import, a missing attribute), what
     /// `__prepare__`, a data attribute's function, `__set_name__`, `__init_subclass__` or
     /// the metaclass raise; `TypeError` for an incompatible layout or metaclass.
-    pub fn create(&'static self, vm: &mut VmThread) -> PyResult<Value> {
-        let class = crate::class::build_open(vm, self)?;
+    pub fn create(&'static self, vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<Value> {
+        let class = self.build(vm)?;
         if let Some(ty) = objects::Gc::<objects::Type>::downcast(class) {
-            vm.register_type(&self.key, ty);
+            super::protocol::record_defining_module(&mut vm.rt, ty, target.module, target.namespace)?;
         }
         Ok(class)
     }
 
-    /// The interpreter's current class, built by the first call (or [`Self::create`]).
+    /// The interpreter's current class, built by the first call (or [`Self::create`]); a class
+    /// built here belongs to no port module.
     ///
     /// # Errors
     /// As [`Self::create`].
     pub fn install(&'static self, vm: &mut VmThread) -> PyResult<Value> {
         match vm.registered_type(&self.key) {
             Some(ty) => Ok(ty.value(&vm.rt)),
-            None => self.create(vm),
+            None => self.build(vm),
         }
+    }
+
+    /// Builds the class and registers it as the interpreter's current one.
+    fn build(&'static self, vm: &mut VmThread) -> PyResult<Value> {
+        let class = crate::class::build_open(vm, self)?;
+        if let Some(ty) = objects::Gc::<objects::Type>::downcast(class) {
+            vm.register_type(&self.key, ty);
+        }
+        Ok(class)
     }
 }

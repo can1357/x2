@@ -814,8 +814,13 @@ fn port(vm: &mut VmThread) -> PyResult<()> {
         ("Registry", Registry::PY),
         ("Meter", Meter::PY),
     ];
+    let target = import::PortModule {
+        module: value,
+        namespace: module::namespace(created),
+        filename: "porttest.py",
+    };
     for (name, class) in classes {
-        let made = class.create(vm)?;
+        let made = class.create(vm, &target)?;
         let key = intern::intern_static(&mut vm.rt, name)?;
         dict::setitem(&mut vm.rt, module::namespace(created), key, made)?;
     }
@@ -1066,7 +1071,12 @@ fn creating_an_open_class_again_replaces_the_installed_one() {
     with_guest(|vm, _, _| {
         port(vm).unwrap_or_else(|_| panic!("porting: {}", support::describe_pending(vm)));
         let first = Server::PY.install(vm).expect("installed");
-        let second = Server::PY.create(vm).expect("created again");
+        let name = intern::intern_static(&mut vm.rt, "porttest").expect("interned");
+        let modules = Gc::<Dict>::downcast(vm.modules()).expect("sys.modules is a dict");
+        let module = dict::lookup(&mut vm.rt, modules, name).expect("lookup").expect("ported");
+        let namespace = module::namespace(Gc::<module::Module>::downcast(module).expect("a module"));
+        let target = import::PortModule { module, namespace, filename: "porttest.py" };
+        let second = Server::PY.create(vm, &target).expect("created again");
         assert_ne!(first, second, "a reload builds a new class");
         assert_eq!(Server::PY.install(vm).ok(), Some(second));
     });

@@ -142,8 +142,12 @@ const ORDER: [&str; 55] = [
 
 /// Builds `enum` in `target`.
 fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
+    port::building(vm, target, |vm| build(vm, target))
+}
+
+/// The body of [`exec`].
+fn build(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     let namespace = target.namespace;
-    support::GLOBALS.bind(vm, namespace);
     port::reserve(vm, namespace, &ORDER)?;
     // import sys
     // import builtins as bltns
@@ -165,8 +169,8 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     for name in ["Enum", "Flag", "EJECT", "ReprEnum"] {
         bind(vm, namespace, name, Value::NONE)?;
     }
-    create(vm, namespace, "nonmember", basic::NonMember::PY)?;
-    create(vm, namespace, "member", basic::Member::PY)?;
+    create(vm, target, "nonmember", basic::NonMember::PY)?;
+    create(vm, target, "member", basic::Member::PY)?;
     members::instantiate(vm, target, &members::ENUM_)?;
     // The holders of the members file leave the namespace until the Rust classes of their
     // names are made.
@@ -179,29 +183,27 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
         objects::dict::setitem(&mut vm.rt, namespace, key, Value::NONE)?;
     }
     vm.set_state(&support::HOLDERS, holders);
-    let not_given = basic::NotGiven::PY.create(vm)?;
+    let not_given = basic::NotGiven::PY.create(vm, target)?;
     let not_given = objects::call::call(&mut vm.rt, not_given, &[], Value::NONE)?;
     bind(vm, namespace, "_not_given", not_given)?;
-    vm.set_state(&support::NOT_GIVEN, not_given);
-    let auto_null = basic::AutoNull::PY.create(vm)?;
+    let auto_null = basic::AutoNull::PY.create(vm, target)?;
     let auto_null = objects::call::call(&mut vm.rt, auto_null, &[], Value::NONE)?;
     bind(vm, namespace, "_auto_null", auto_null)?;
-    vm.set_state(&support::AUTO_NULL, auto_null);
-    create(vm, namespace, "auto", basic::Auto::PY)?;
-    create(vm, namespace, "property", basic::Property::PY)?;
-    create(vm, namespace, "_proto_member", basic::ProtoMember::PY)?;
-    let enum_dict = create(vm, namespace, "EnumDict", dict::EnumDict::PY)?;
+    create(vm, target, "auto", basic::Auto::PY)?;
+    create(vm, target, "property", basic::Property::PY)?;
+    create(vm, target, "_proto_member", basic::ProtoMember::PY)?;
+    let enum_dict = create(vm, target, "EnumDict", dict::EnumDict::PY)?;
     bind(vm, namespace, "_EnumDict", enum_dict)?;
-    let enum_type = create(vm, namespace, "EnumType", meta::EnumType::PY)?;
+    let enum_type = create(vm, target, "EnumType", meta::EnumType::PY)?;
     bind(vm, namespace, "EnumMeta", enum_type)?;
-    create(vm, namespace, "Enum", enums::Enum::PY)?;
-    create(vm, namespace, "ReprEnum", enums::ReprEnum::PY)?;
-    create(vm, namespace, "IntEnum", enums::IntEnum::PY)?;
-    let str_enum = create(vm, namespace, "StrEnum", enums::StrEnum::PY)?;
+    create(vm, target, "Enum", enums::Enum::PY)?;
+    create(vm, target, "ReprEnum", enums::ReprEnum::PY)?;
+    create(vm, target, "IntEnum", enums::IntEnum::PY)?;
+    let str_enum = create(vm, target, "StrEnum", enums::StrEnum::PY)?;
     let key = intern::intern_static(&mut vm.rt, "pickle_by_global_name")?;
     let by_global_name = objects::dict::lookup(&mut vm.rt, namespace, key)?.unwrap_or(Value::NONE);
     bind(vm, namespace, "_reduce_ex_by_global_name", by_global_name)?;
-    let boundary = create(vm, namespace, "FlagBoundary", enums::FlagBoundary::PY)?;
+    let boundary = create(vm, target, "FlagBoundary", enums::FlagBoundary::PY)?;
     // STRICT, CONFORM, EJECT, KEEP = FlagBoundary
     let [strict, conform, eject, keep] = support::unpack::<4>(&mut vm.rt, boundary)?;
     for (name, value) in [("STRICT", strict), ("CONFORM", conform), ("EJECT", eject), ("KEEP", keep)] {
@@ -209,9 +211,9 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     }
     // class Flag(Enum, boundary=STRICT) and class IntFlag(int, ReprEnum, Flag, boundary=KEEP):
     // the boundary is the class's `_boundary_`, which creation left in the same place.
-    let flag = create(vm, namespace, "Flag", flag::Flag::PY)?;
+    let flag = create(vm, target, "Flag", flag::Flag::PY)?;
     support::set(&mut vm.rt, flag, &support::BOUNDARY, strict)?;
-    let int_flag = create(vm, namespace, "IntFlag", flag::IntFlag::PY)?;
+    let int_flag = create(vm, target, "IntFlag", flag::IntFlag::PY)?;
     support::set(&mut vm.rt, int_flag, &support::BOUNDARY, keep)?;
     let module = target.module;
     let simple_enum = descr::new_native_function(&mut vm.rt, &simple::SIMPLE_ENUM, module)?;
@@ -235,11 +237,11 @@ static ENUM_CHECK: vm::binding::Name = vm::binding::Name::new("EnumCheck");
 /// Makes `class` and binds it as `name`.
 fn create(
     vm: &mut VmThread,
-    namespace: Gc<Dict>,
+    target: &PortModule<'_>,
     name: &'static str,
     class: &'static vm::binding::PyOpenClass,
 ) -> PyResult<Value> {
-    let made = class.create(vm)?;
-    bind(vm, namespace, name, made)?;
+    let made = class.create(vm, target)?;
+    bind(vm, target.namespace, name, made)?;
     Ok(made)
 }

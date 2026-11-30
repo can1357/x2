@@ -1,4 +1,8 @@
 # port: queue
+# line 27
+class Empty(Exception):
+    'Exception raised by Queue.get(block=0)/get_nowait().'
+    pass
 # line 31
 class Full(Exception):
     'Exception raised by Queue.put(block=0)/put_nowait().'

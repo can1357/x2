@@ -14,16 +14,6 @@ use objects::{
 use vm::binding::{Gc, Name, PyResult, Rt, Value, protocol};
 use vm::{StateKey, VmThread};
 
-/// The globals of `enum` the natives read at call time (`Flag`, `EJECT`, `auto`, ...).
-pub(super) static GLOBALS: crate::stdlib::port::Globals = crate::stdlib::port::Globals::new("enum");
-
-/// The `_auto_null` sentinel, `auto.__init__`'s default (bound when the class is made, as the
-/// source's default is).
-pub(super) static AUTO_NULL: StateKey = StateKey::new("enum._auto_null");
-
-/// The `_not_given` sentinel, `EnumType.__call__`'s default for `names`.
-pub(super) static NOT_GIVEN: StateKey = StateKey::new("enum._not_given");
-
 /// The classes of the members file that hold Python methods of Rust classes (`EnumType`,
 /// `Flag`) and the class `_simple_enum` converts into `EnumCheck`, by name.
 pub(super) static HOLDERS: StateKey = StateKey::new("enum.holders");
@@ -150,6 +140,7 @@ names! {
     G_KEEP = "KEEP";
     G_BIN = "bin";
     G_AUTO_NULL = "_auto_null";
+    G_NOT_GIVEN = "_not_given";
 }
 
 /// The interpreter of `rt`.
@@ -163,15 +154,22 @@ pub(super) fn state(rt: &mut Rt, key: &'static StateKey) -> Value {
     vm(rt).state(key)
 }
 
-/// The module namespace the natives read globals from.
-pub(super) fn namespace(rt: &mut Rt) -> PyResult<Gc<Dict>> {
-    GLOBALS.namespace(rt)
+/// The namespace of the `enum` module `owner` belongs to: a native passes its receiver (a
+/// member, an enumeration, `EnumType` or another class of the port, or the module).
+pub(super) fn namespace(rt: &mut Rt, owner: Value) -> PyResult<Gc<Dict>> {
+    crate::stdlib::port::namespace(rt, owner)
 }
 
-/// The module global `name`, read at call time as the source reads it; `NameError` when the
-/// module has no such name.
-pub(super) fn global(rt: &mut Rt, name: &'static Name) -> PyResult<Value> {
-    GLOBALS.get(rt, name)
+/// The global `name` of the `enum` module `owner` belongs to, read at call time as the source
+/// reads it; `NameError` when the module has no such name.
+pub(super) fn global(rt: &mut Rt, owner: Value, name: &'static Name) -> PyResult<Value> {
+    crate::stdlib::port::global(rt, owner, name)
+}
+
+/// The global `name` of the `enum` module being built: for data attributes, whose value is
+/// computed while their class is made.
+pub(super) fn building_global(rt: &mut Rt, name: &'static Name) -> PyResult<Value> {
+    crate::stdlib::port::building_global(rt, name)
 }
 
 /// The holder class `name` of the members file.

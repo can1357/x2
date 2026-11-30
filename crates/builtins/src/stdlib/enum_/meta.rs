@@ -15,14 +15,14 @@ use super::support::{
     G_PROPERTY, G_DYNAMIC_CLASS_ATTRIBUTE, G_PROTO_MEMBER, G_REPR_ENUM, GENERATE_NEXT_VALUE,
     GET, GET_METHOD, GET_MIXINS, HASHABLE_VALUES, INIT_SUBCLASS, INVERTED, ITEMS, ITER_MEMBER,
     ITER_MEMBER_BY_DEF, MEMBER, MEMBER_MAP, MEMBER_NAMES, MEMBER_NAMES_PRIVATE, MEMBER_TYPE, MRO,
-    NEW, NEW_MEMBER, NEW_MEMBER_DUNDER, NOTES, NOT_GIVEN, POP, PRIVATE_DEL, PRIVATE_GET,
+    NEW, NEW_MEMBER, NEW_MEMBER_DUNDER, NOTES, G_NOT_GIVEN, POP, PRIVATE_DEL, PRIVATE_GET,
     PRIVATE_SET, REPR_FLAG, SETATTR, SETDEFAULT, SET_NAME, SINGLES_MASK, UNHASHABLE_VALUES,
     UNHASHABLE_VALUES_MAP, UPDATE, USE_ARGS, VALUE, VALUE_, VALUE2MEMBER_MAP, VALUE_REPR, ATTR_TYPE,
     CLS_TYPE, append, binary, builtin, builtin_function, call, call_kw, call_method, collect,
     compare_bool, contains, eq, get, get_opt, get_or_none, getitem, global, held, in_pair,
     is_a, is_descriptor, is_single_bit, isinstance, issubclass, item, iter, len, ne,
     new_dict, new_list, new_str, next, own, owns, repr_text, set, set_named, setitem, small,
-    sorted, split_names, state, str_text, truthy, tuple, type_of, unpack,
+    sorted, split_names, str_text, truthy, tuple, type_of, unpack,
 };
 
 /// `enum.EnumType`.
@@ -137,7 +137,7 @@ impl EnumType {
     #[native(doc = "\nReturns a mapping of member name->value.\n\nThis mapping lists all enum members, including aliases.  Note that\nthis is a read-only view of the internal mapping.\n")]
     fn __members__(this: This, rt: &mut Rt) -> PyResult<Value> {
         let map = get(rt, this.value(), &MEMBER_MAP)?;
-        let proxy = global(rt, &G_MAPPING_PROXY_TYPE)?;
+        let proxy = global(rt, this.value(), &G_MAPPING_PROXY_TYPE)?;
         call(rt, proxy, &[map])
     }
 
@@ -145,7 +145,7 @@ impl EnumType {
     #[native(signature = "(cls)")]
     fn __repr__(this: This, rt: &mut Rt) -> PyResult<String> {
         let cls = this.value();
-        let flag = global(rt, &G_FLAG)?;
+        let flag = global(rt, this.value(), &G_FLAG)?;
         let kind = if !flag.is_none() && issubclass(rt, cls, flag)? { "flag" } else { "enum" };
         let name = get(rt, cls, &DUNDER_NAME)?;
         Ok(format!("<{kind} {}>", super::support::percent_r(rt, name)?))
@@ -186,8 +186,8 @@ impl EnumType {
 
     /// Refuses to extend an enumeration that has members.
     #[native(class, signature = "(mcls, class_name, bases)")]
-    fn _check_for_existing_members_(_this: This, rt: &mut Rt, class_name: Value, bases: Value) -> PyResult<()> {
-        check_for_existing_members(rt, class_name, bases)
+    fn _check_for_existing_members_(this: This, rt: &mut Rt, class_name: Value, bases: Value) -> PyResult<()> {
+        check_for_existing_members(rt, this.value(), class_name, bases)
     }
 
     /// The member type and the first enumeration of `bases`.
@@ -198,21 +198,21 @@ impl EnumType {
 
     /// The `__repr__` of the members' values.
     #[native(class, signature = "(mcls, class_name, bases)")]
-    fn _find_data_repr_(_this: This, rt: &mut Rt, class_name: Value, bases: Value) -> PyResult<Value> {
+    fn _find_data_repr_(this: This, rt: &mut Rt, class_name: Value, bases: Value) -> PyResult<Value> {
         let _ = class_name;
-        find_data_repr(rt, bases)
+        find_data_repr(rt, this.value(), bases)
     }
 
     /// The data type mixed into `bases`, or `None`.
     #[native(class, signature = "(mcls, class_name, bases)")]
-    fn _find_data_type_(_this: This, rt: &mut Rt, class_name: Value, bases: Value) -> PyResult<Value> {
-        find_data_type(rt, class_name, bases)
+    fn _find_data_type_(this: This, rt: &mut Rt, class_name: Value, bases: Value) -> PyResult<Value> {
+        find_data_type(rt, this.value(), class_name, bases)
     }
 
     /// The `__new__` that makes the members, whether to save it, whether it takes arguments.
     #[native(class, signature = "(mcls, classdict, member_type, first_enum)", doc = "\nReturns the __new__ to be used for creating the enum members.\n\nclassdict: the class dictionary given to __new__\nmember_type: the data type whose __new__ will be used by default\nfirst_enum: enumeration to check for an overriding __new__\n")]
-    fn _find_new_(_this: This, rt: &mut Rt, classdict: Value, member_type: Value, first_enum: Value) -> PyResult<Value> {
-        find_new(rt, classdict, member_type, first_enum)
+    fn _find_new_(this: This, rt: &mut Rt, classdict: Value, member_type: Value, first_enum: Value) -> PyResult<Value> {
+        find_new(rt, this.value(), classdict, member_type, first_enum)
     }
 
     /// Binds `member` as `name` on the class and in `_member_map_`.
@@ -225,7 +225,7 @@ impl EnumType {
     #[native(attr)]
     fn __signature__(rt: &mut Rt) -> PyResult<Value> {
         let fget = held(rt, &HOLDER, &SIGNATURE)?;
-        let property = global(rt, &G_PROPERTY)?;
+        let property = super::support::building_global(rt, &G_PROPERTY)?;
         call(rt, property, &[fget])
     }
 }
@@ -255,7 +255,7 @@ fn prepare(rt: &mut Rt, metacls: Value, cls: Value, bases: Value) -> PyResult<Va
     // check that previous enum members do not exist
     call_method(rt, metacls, &CHECK_FOR_EXISTING_MEMBERS, &[cls, bases])?;
     // create the namespace dict
-    let enum_dict = global(rt, &G_ENUM_DICT)?;
+    let enum_dict = global(rt, metacls, &G_ENUM_DICT)?;
     let enum_dict = call(rt, enum_dict, &[cls])?;
     // inherit previous flags and _generate_next_value_ function
     let mixins = call_method(rt, metacls, &GET_MIXINS, &[cls, bases])?;
@@ -334,7 +334,7 @@ fn new(
     put(rt, body, &NEW_MEMBER, new_member)?;
     put(rt, body, &USE_ARGS, use_args)?;
     // convert future enum members into temporary _proto_members
-    let proto = global(rt, &G_PROTO_MEMBER)?;
+    let proto = global(rt, metacls, &G_PROTO_MEMBER)?;
     let names = iter(rt, member_names)?;
     while let Some(name) = next(rt, names)? {
         let value = getitem(rt, classdict, name)?;
@@ -366,7 +366,7 @@ fn new(
     put(rt, body, &ALL_BITS, small(0))?;
     put(rt, body, &INVERTED, Value::NONE)?;
     // check for negative flag values and invert if found (using _proto_members)
-    let flag = global(rt, &G_FLAG)?;
+    let flag = global(rt, metacls, &G_FLAG)?;
     if !flag.is_none() && truthy(rt, bases)? {
         let last = getitem(rt, bases, small(-1))?;
         if issubclass(rt, last, flag)? {
@@ -399,7 +399,7 @@ fn new(
     // it
     //
     // Also, special handling for ReprEnum
-    let repr_enum = global(rt, &G_REPR_ENUM)?;
+    let repr_enum = global(rt, metacls, &G_REPR_ENUM)?;
     let object = builtin(rt, BuiltinType::Object);
     if !repr_enum.is_none() && contains(rt, bases, repr_enum)? {
         if member_type == object {
@@ -443,7 +443,7 @@ fn new(
         }
     }
     // for Flag, add __or__, __and__, __xor__, and __invert__
-    let flag = global(rt, &G_FLAG)?;
+    let flag = global(rt, metacls, &G_FLAG)?;
     let is_flag = !flag.is_none() && issubclass(rt, enum_class, flag)?;
     if is_flag {
         for name in FLAG_OPERATORS {
@@ -457,7 +457,7 @@ fn new(
     }
     // replace any other __new__ with our own (as long as Enum is not None,
     // anyway) -- again, this is to support pickle
-    let enum_base = global(rt, &G_ENUM)?;
+    let enum_base = global(rt, metacls, &G_ENUM)?;
     if !enum_base.is_none() {
         // if the user defined their own __new__, save it before it gets
         // clobbered in case they subclass later
@@ -646,7 +646,9 @@ fn enum_call(
     values: &[Value],
     options: [Value; 5],
 ) -> PyResult<Value> {
-    let not_given = state(rt, &NOT_GIVEN);
+    // The source binds the default at definition time; the module's `_not_given` is never
+    // rebound, so reading it now gives the same object.
+    let not_given = global(rt, cls, &G_NOT_GIVEN)?;
     let names = names.filter(|names| *names != not_given);
     let map = get(rt, cls, &MEMBER_MAP)?;
     if truthy(rt, map)? {
@@ -710,7 +712,7 @@ fn enum_contains(rt: &mut Rt, cls: Value, value: Value) -> PyResult<bool> {
     if isinstance(rt, value, cls)? {
         return Ok(true);
     }
-    let flag = global(rt, &G_FLAG)?;
+    let flag = global(rt, cls, &G_FLAG)?;
     if issubclass(rt, cls, flag)? {
         match call_method(rt, cls, &super::support::MISSING, &[value]) {
             Ok(result) => return isinstance(rt, result, cls),
@@ -728,7 +730,7 @@ fn enum_contains(rt: &mut Rt, cls: Value, value: Value) -> PyResult<bool> {
 
 /// `EnumType.__dir__`.
 fn enum_dir(rt: &mut Rt, cls: Value) -> PyResult<Value> {
-    let flag = global(rt, &G_FLAG)?;
+    let flag = global(rt, cls, &G_FLAG)?;
     let members = if issubclass(rt, cls, flag)? {
         let map = get(rt, cls, &MEMBER_MAP)?;
         let keys = call_method(rt, map, &super::support::KEYS, &[])?;
@@ -774,8 +776,8 @@ fn enum_dir(rt: &mut Rt, cls: Value) -> PyResult<Value> {
 static DUNDER_DIR_BUILTIN: vm::binding::Name = vm::binding::Name::new("dir");
 
 /// `EnumType._check_for_existing_members_`.
-fn check_for_existing_members(rt: &mut Rt, class_name: Value, bases: Value) -> PyResult<()> {
-    let enum_type = global(rt, &G_ENUM_TYPE)?;
+fn check_for_existing_members(rt: &mut Rt, owner: Value, class_name: Value, bases: Value) -> PyResult<()> {
+    let enum_type = global(rt, owner, &G_ENUM_TYPE)?;
     let chains = iter(rt, bases)?;
     while let Some(chain) = next(rt, chains)? {
         let mro = get(rt, chain, &MRO)?;
@@ -799,13 +801,13 @@ fn check_for_existing_members(rt: &mut Rt, class_name: Value, bases: Value) -> P
 fn get_mixins(rt: &mut Rt, mcls: Value, class_name: Value, bases: Value) -> PyResult<Value> {
     let object = builtin(rt, BuiltinType::Object);
     if !truthy(rt, bases)? {
-        let enum_base = global(rt, &G_ENUM)?;
+        let enum_base = global(rt, mcls, &G_ENUM)?;
         return tuple(rt, &[object, enum_base]);
     }
     // ensure final parent class is an Enum derivative, find any concrete
     // data type, and check that Enum has no members
     let first_enum = getitem(rt, bases, small(-1))?;
-    let enum_type = global(rt, &G_ENUM_TYPE)?;
+    let enum_type = global(rt, mcls, &G_ENUM_TYPE)?;
     if !isinstance(rt, first_enum, enum_type)? {
         return Err(rt.raise(
             Exc::TypeError,
@@ -818,8 +820,8 @@ fn get_mixins(rt: &mut Rt, mcls: Value, class_name: Value, bases: Value) -> PyRe
 }
 
 /// `EnumType._find_data_repr_`.
-fn find_data_repr(rt: &mut Rt, bases: Value) -> PyResult<Value> {
-    let enum_type = global(rt, &G_ENUM_TYPE)?;
+fn find_data_repr(rt: &mut Rt, owner: Value, bases: Value) -> PyResult<Value> {
+    let enum_type = global(rt, owner, &G_ENUM_TYPE)?;
     let object = builtin(rt, BuiltinType::Object);
     let repr_key = DUNDER_REPR.get(rt)?;
     let chains = iter(rt, bases)?;
@@ -842,7 +844,7 @@ fn find_data_repr(rt: &mut Rt, bases: Value) -> PyResult<Value> {
                     let params = own(rt, base, params_key)?.unwrap_or(Value::NONE);
                     let shows = get(rt, params, &REPR_FLAG)?;
                     if truthy(rt, shows)? {
-                        return global(rt, &G_DATACLASS_REPR);
+                        return global(rt, owner, &G_DATACLASS_REPR);
                     }
                 }
                 return Ok(repr);
@@ -853,8 +855,8 @@ fn find_data_repr(rt: &mut Rt, bases: Value) -> PyResult<Value> {
 }
 
 /// `EnumType._find_data_type_`.
-fn find_data_type(rt: &mut Rt, class_name: Value, bases: Value) -> PyResult<Value> {
-    let enum_type = global(rt, &G_ENUM_TYPE)?;
+fn find_data_type(rt: &mut Rt, owner: Value, class_name: Value, bases: Value) -> PyResult<Value> {
+    let enum_type = global(rt, owner, &G_ENUM_TYPE)?;
     let object = builtin(rt, BuiltinType::Object);
     let data_types = pyset::new(rt)?;
     let found = Gc::<pyset::Set>::downcast(data_types).expect("a new set");
@@ -896,7 +898,7 @@ fn find_data_type(rt: &mut Rt, class_name: Value, bases: Value) -> PyResult<Valu
 }
 
 /// `EnumType._find_new_`.
-fn find_new(rt: &mut Rt, classdict: Value, member_type: Value, first_enum: Value) -> PyResult<Value> {
+fn find_new(rt: &mut Rt, owner: Value, classdict: Value, member_type: Value, first_enum: Value) -> PyResult<Value> {
     // now find the correct __new__, checking to see of one was defined
     // by the user; also check earlier enum classes in case a __new__ was
     // saved as __new_member__
@@ -905,7 +907,7 @@ fn find_new(rt: &mut Rt, classdict: Value, member_type: Value, first_enum: Value
     // should __new__ be saved as __new_member__ later?
     let save_new = !first_enum.is_none() && !new.is_none();
     let object = builtin(rt, BuiltinType::Object);
-    let enum_base = global(rt, &G_ENUM)?;
+    let enum_base = global(rt, owner, &G_ENUM)?;
     let object_new = get(rt, object, &NEW)?;
     let enum_new = get(rt, enum_base, &NEW)?;
     if new.is_none() {
@@ -954,8 +956,8 @@ fn add_member(rt: &mut Rt, cls: Value, name: Value, member: Value) -> PyResult<(
     let mut found_descriptor = Value::NONE;
     let mut descriptor_type: Option<&'static str> = None;
     let mut class_type = Value::NONE;
-    let property = global(rt, &G_PROPERTY)?;
-    let dynamic = global(rt, &G_DYNAMIC_CLASS_ATTRIBUTE)?;
+    let property = global(rt, cls, &G_PROPERTY)?;
+    let dynamic = global(rt, cls, &G_DYNAMIC_CLASS_ATTRIBUTE)?;
     let kinds = tuple(rt, &[property, dynamic])?;
     let mro = get(rt, cls, &MRO)?;
     let mro = collect(rt, mro)?;

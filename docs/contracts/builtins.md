@@ -152,6 +152,13 @@ impl EventEmitter {
   reads its dict through a cell holding the entry's index under the dict's keys version, so
   module-attribute assignment and `mock.patch` take effect at the next read; a dict whose keys
   changed is looked up again, a name it lacks goes to the module's attribute protocol.
+  A port reads its own module's globals with `get_for(rt, owner)`, passing the native's
+  `self`, `cls` or (a module-level native, made with the module as its `self`) its module:
+  `OpenClass::create(vm, &PortModule)` records the port module on each class it builds
+  (`Type::native_data`), and `protocol::defining_module` finds it on the first recorded class
+  of the owner's MRO (or its type's), so two module objects of one name
+  (`import_fresh_module` next to the cached module) each see their own globals, as a Python
+  function sees its `__globals__`. `install` builds a class of no port module.
 
 ## `_x2`: x2-native introspection (ADRs 0031, 0204, 0206, 0207 and 0208)
 
@@ -338,8 +345,12 @@ are `#[native(py, open)]` classes; the enumerations among them are made by `Enum
 `type.__new__` runs), so user class bodies run every hook in the source's order. `Flag` and
 `IntFlag` get their `boundary=` as `_boundary_` right after creation (same value, same
 namespace position). `_simple_enum` is native; `EnumCheck` is made by it from the members
-file's class. The natives read `enum`'s globals at call time from the namespace the port last
-executed in the interpreter.
+file's class. The natives read `enum`'s globals at call time from the module their receiver
+belongs to (`port::global`, below), so an `enum` imported anew next to the cached one keeps
+its own globals; data attributes computed while a class is made read the module being built
+(`port::building`). `Flag._generate_next_value_` (a staticmethod, with no receiver) uses a
+Rust copy of `_high_bit`; `auto()`'s and `EnumType.__call__`'s defaults (`_auto_null`,
+`_not_given`) are read from the module when called.
 
 Python in `members.py`, with the source's line numbers: `EnumType.__iter__`,
 `__reversed__`, `_create_`, `_convert_` and `__signature__`; `Flag.__iter__`,
@@ -387,9 +398,13 @@ the three are ports.
   classes, in the source's order; registries and the cache token end as the source leaves
   them.
 
-`port::Globals` is how a port's natives read the module's globals (enum's natives use it
-too; `port` also has the helpers the ports share for module-level statements: `reserve`,
-`bind`, `star` for `from m import *`, `str_list`, `builtin`, `resolve`). Visible
+`port::global(rt, owner, &NAME)` is how a port's natives read their module's globals: the
+module `owner` (the native's `self`, `cls`, or the module for a module-level native) belongs
+to, through `protocol::defining_module` (the "Module globals" item above). `port::building`
+wraps a port's `exec` so that code run while its classes are made (data attributes) reads
+the module being built (`building_global`). `port` also has the helpers the ports share
+for module-level statements: `reserve`, `bind`, `star` for `from m import *`, `str_list`,
+`builtin`, `resolve`. Visible
 differences, as the plan accepts: `ABCMeta.__new__` is a builtin.
 `tests/stdlib_abc_types_port.rs` compares one report of the three modules with and without
 the ports.

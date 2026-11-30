@@ -395,3 +395,155 @@ print(repr(WeakSet()).startswith('set()') or repr(WeakSet()))
     assert_eq!(run(probe, &[]), "False\n");
     assert_eq!(run(probe, &["-X", "native_stdlib=off"]), "True\n");
 }
+
+/// Timeouts reach the lock's own validation as in the source: `NaN` raises `ValueError`
+/// (CPython 3.15's `Condition.wait` blocks for any positive or `NaN` timeout), negative ones
+/// poll, infinite and huge ones overflow, and non-numbers raise `TypeError`, through
+/// `Condition`, `Event`, `Semaphore` and `Queue`.
+#[test]
+fn timeouts_are_validated_as_the_source_validates_them() {
+    same_as_source(r#"
+import sys, threading, queue
+def show(label, fn):
+    try:
+        print(label, repr(fn()))
+    except Exception as e:
+        print(label, type(e).__name__, e)
+values = [float('nan'), -1, -0.5, 0, 0.0, 1e-6, float('inf'), 1e300, '1']
+c = threading.Condition()
+for t in values:
+    with c:
+        show(f'Condition.wait({t!r})', lambda: c.wait(t))
+    with c:
+        show(f'Condition.wait_for({t!r})', lambda: c.wait_for(lambda: False, t))
+e = threading.Event()
+for t in values:
+    show(f'Event.wait({t!r})', lambda: e.wait(t))
+e.set()
+show('set Event.wait(nan)', lambda: e.wait(float('nan')))
+s = threading.Semaphore(0)
+for t in values:
+    show(f'Semaphore.acquire({t!r})', lambda: s.acquire(True, t))
+show('Semaphore.acquire(False, 1)', lambda: s.acquire(False, 1))
+q = queue.Queue(1)
+for t in values:
+    show(f'Queue.get({t!r})', lambda: q.get(True, t))
+q.put(1)
+for t in values:
+    show(f'Queue.put({t!r})', lambda: q.put(2, True, t))
+lk = threading.Lock()
+c2 = threading.Condition(lk)
+with c2:
+    show('Condition(Lock).wait(nan)', lambda: c2.wait(float('nan')))
+    show('Condition(Lock).wait(-1)', lambda: c2.wait(-1))
+rl = threading.RLock()
+c3 = threading.Condition(rl)
+with c3:
+    with c3:
+        show('Condition(RLock) nested wait(0.001)', lambda: c3.wait(0.001))
+    show('still owned', lambda: rl._is_owned())
+"#);
+}
+
+/// With `_queue` blocked (`test_queue`'s `import_fresh_module('queue', blocked=['_queue'])`),
+/// the port falls back as the source does: `Empty` is the module's own class and
+/// `SimpleQueue` is `_PySimpleQueue`.
+#[test]
+fn queue_without_its_native_module_falls_back_as_the_source_does() {
+    same_as_source(r#"
+import sys
+sys.modules['_queue'] = None
+import queue
+print(queue.SimpleQueue is queue._PySimpleQueue, queue.Empty.__module__, queue.Empty.__qualname__, queue.Empty.__doc__)
+print([k for k in vars(queue) if not k.startswith('__')])
+q = queue.SimpleQueue()
+q.put(1); q.put(2)
+print(q.get(), q.get_nowait(), q.qsize(), q.empty())
+try:
+    q.get(timeout=0.001)
+except queue.Empty as e:
+    print('Empty', type(e).__mro__[1].__name__)
+try:
+    queue.Queue().get_nowait()
+except queue.Empty:
+    print('Queue raises the fallback Empty')
+print(queue.SimpleQueue[int])
+"#);
+}
+
+/// A module imported fresh next to the cached one (as `import_fresh_module` does): each
+/// module's Rust classes read their own module's globals, the exceptions they raise, the
+/// `deque`, `Lock` and `_allocate_lock` they call, patched in one module only.
+#[test]
+fn fresh_modules_read_their_own_globals() {
+    same_as_source(r#"
+import importlib.util, sys
+import queue as cached_queue
+import threading as cached_threading
+
+def fresh(name):
+    spec = importlib.util.find_spec(name)
+    module = importlib.util.module_from_spec(spec)
+    saved = sys.modules[name]
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules[name] = saved
+    return module
+
+fresh_queue = fresh('queue')
+print(fresh_queue is not cached_queue, fresh_queue.ShutDown is not cached_queue.ShutDown)
+for m in (fresh_queue, cached_queue):
+    q = m.Queue()
+    q.shutdown()
+    try:
+        q.put(1)
+    except Exception as e:
+        print('ShutDown', type(e) is m.ShutDown)
+    try:
+        m.Queue().get_nowait()
+    except Exception as e:
+        print('Empty', type(e) is m.Empty)
+    try:
+        q = m.Queue(1)
+        q.put(1)
+        q.put_nowait(2)
+    except Exception as e:
+        print('Full', type(e) is m.Full)
+    p = m.PriorityQueue()
+    p.put(3); p.put(1)
+    print('priority', p.get())
+
+calls = []
+real_deque = fresh_queue.deque
+def counting_deque(*args):
+    calls.append('deque')
+    return real_deque(*args)
+fresh_queue.deque = counting_deque
+fresh_queue.Queue(); cached_queue.Queue()
+print('fresh deque calls', calls)
+
+fresh_threading = fresh('threading')
+print(fresh_threading.Event is not cached_threading.Event)
+made = []
+real_lock = fresh_threading.Lock
+def counting_lock():
+    made.append('Lock')
+    return real_lock()
+fresh_threading.Lock = counting_lock
+fresh_threading.Event(); cached_threading.Event(); fresh_threading.Semaphore(); cached_threading.Semaphore()
+print('fresh Lock calls', made)
+allocated = []
+real_allocate = fresh_threading._allocate_lock
+def counting_allocate():
+    allocated.append('waiter')
+    return real_allocate()
+fresh_threading._allocate_lock = counting_allocate
+for m in (fresh_threading, cached_threading):
+    c = m.Condition()
+    with c:
+        c.wait(0)
+print('fresh waiter locks', allocated)
+"#);
+}
