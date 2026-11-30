@@ -6,7 +6,6 @@
 //! containing constructs that cannot be represented losslessly return `None` from
 //! [`compile_sre`] and fall back to the SRE bytecode interpreter.
 
-use std::sync::LazyLock;
 
 use objects::PyResult;
 use regex::charset::{CaseFold, CharSet, MAX_CODEPOINT};
@@ -18,45 +17,11 @@ use vm::VmThread;
 use super::engine::{Hit, Mode};
 use super::{Code, Subject};
 
-/// Cached Unicode category charsets built once per process for SRE category translation.
-struct SreCategories {
-    uni_digit: CharSet,
-    uni_space: CharSet,
-    uni_word: CharSet,
-    uni_linebreak: CharSet,
-}
-
-static SRE_CATS: LazyLock<SreCategories> = LazyLock::new(|| {
-    let build = |pred: fn(u32) -> bool| -> CharSet {
-        let mut ranges = Vec::new();
-        let mut in_run = false;
-        let mut start = 0u32;
-        for cp in 0..=MAX_CODEPOINT {
-            if pred(cp) {
-                if !in_run {
-                    start = cp;
-                    in_run = true;
-                }
-            } else if in_run {
-                ranges.push((start, cp - 1));
-                in_run = false;
-            }
-        }
-        if in_run {
-            ranges.push((start, MAX_CODEPOINT));
-        }
-        CharSet::from_ranges(ranges)
-    };
-    SreCategories {
-        uni_digit: build(unicode::isdecimal),
-        uni_space: build(unicode::isspace),
-        uni_word: build(|c| c == 95 || unicode::isalnum(c)),
-        uni_linebreak: build(unicode::is_linebreak),
-    }
-});
-
 /// Translates a validated SRE bytecode stream into a [`CompiledRegex`], or `None` if it
 /// contains locale-sensitive or non-structured opcodes that must remain on the interpreter.
+///
+/// The SRE words are the pattern's portable tier, and callers translate only once its work
+/// pays for the native tiers (`regex::tier`), so the result uses them from its first match.
 pub(super) fn compile_sre(code: Code<'_>, groups: usize) -> Option<CompiledRegex> {
     // The validated interpreter is iterative. Do not feed arbitrarily large or deeply
     // nested hand-crafted `_sre.compile` programs to the recursive HIR pipeline.
@@ -65,13 +30,15 @@ pub(super) fn compile_sre(code: Code<'_>, groups: usize) -> Option<CompiledRegex
         return None;
     }
     let root = translate_seq(code, code.entry(), code.len().checked_sub(1)?, 0)?;
-    Some(CompiledRegex::from_hir(Hir {
+    let compiled = CompiledRegex::from_hir(Hir {
         root,
         captures: groups,
         names: Vec::new(),
         dialect: Dialect::Python,
         track_lastindex: groups > 0,
-    }))
+    });
+    compiled.warmup().warm_up();
+    Some(compiled)
 }
 
 /// Executes a JIT-compiled SRE pattern with cooperative VM polling.
@@ -468,10 +435,10 @@ fn translate_category(kind: u32) -> Option<Atom> {
         2 => regex::charset::ascii_space_set(),
         4 => regex::charset::ascii_word_set(),
         6 => CharSet::single(0x0A),
-        10 => SRE_CATS.uni_digit.clone(),
-        12 => SRE_CATS.uni_space.clone(),
-        14 => SRE_CATS.uni_word.clone(),
-        16 => SRE_CATS.uni_linebreak.clone(),
+        10 => regex::charset::unicode_digit_set(),
+        12 => regex::charset::unicode_space_set(),
+        14 => regex::charset::unicode_word_set(),
+        16 => regex::charset::unicode_linebreak_set(),
         // 8 = LOCALE word -> stay on interpreter.
         _ => return None,
     };

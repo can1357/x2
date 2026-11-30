@@ -23,11 +23,57 @@ use regex::jit::{
 };
 use regex::{BytesRegex, CompiledRegex, ExecStop, MatchOptions, Regex, RegexBuilder};
 
-fn compile_with_dialect(pattern: &str, dialect: Dialect) -> CompiledRegex {
+/// A pattern as its front end builds it: cold, answering from the interpreter first.
+fn cold_with_dialect(pattern: &str, dialect: Dialect) -> CompiledRegex {
     let mut hir = regex::parser::parse(pattern, regex::parser::ParseFlags::new()).expect("parse");
     hir.dialect = dialect;
     hir.track_lastindex = matches!(dialect, Dialect::Python);
     CompiledRegex::from_hir(hir)
+}
+
+/// A pattern whose lazy DFA and JIT are in use from its first match, so the tests below
+/// exercise those tiers.
+fn compile_with_dialect(pattern: &str, dialect: Dialect) -> CompiledRegex {
+    let compiled = cold_with_dialect(pattern, dialect);
+    compiled.warmup().warm_up();
+    compiled
+}
+
+#[test]
+fn cold_patterns_use_the_interpreter_until_their_work_pays_for_the_compiled_tier() {
+    let span = |m: Option<regex::MatchResult>| m.map(|m| (m.start, m.end));
+    let opts = MatchOptions::default();
+    let short = b"xxabababc";
+    let input = Input::Latin1(short);
+    let re = cold_with_dialect(r"(a|b)*c", Dialect::Rust);
+    assert_eq!(span(re.exec(input, 0, short.len(), opts)), Some((2, 9)));
+    assert!(!re.warmup().is_warm());
+    #[cfg(not(target_family = "wasm"))]
+    assert!(re.try_exec_jit_slice(input, 0, short.len(), opts).is_none());
+    // The same answers while the interpreter's steps add up, and after.
+    for _ in 0..10_000 {
+        if re.warmup().is_warm() {
+            break;
+        }
+        assert_eq!(span(re.exec(input, 0, short.len(), opts)), Some((2, 9)));
+    }
+    assert!(re.warmup().is_warm());
+    assert_eq!(span(re.exec(input, 0, short.len(), opts)), Some((2, 9)));
+    #[cfg(not(target_family = "wasm"))]
+    assert!(re.try_exec_jit_slice(input, 0, short.len(), opts).is_some());
+
+    // One search long enough to pay for the compiled tier prepares it before running.
+    let mut long = b"ab".repeat(regex::tier::LONG_SEARCH / 2);
+    long.push(b'x');
+    let fresh = cold_with_dialect(r"(a|b)*c", Dialect::Rust);
+    assert!(fresh.exec(Input::Latin1(&long), 0, long.len(), opts).is_none());
+    assert!(fresh.warmup().is_warm());
+    // An anchored match over as long a span, failing at once, does not.
+    long.reverse();
+    let anchored = cold_with_dialect(r"(a|b)*c", Dialect::Rust);
+    let at_start = MatchOptions { anchored: true, ..opts };
+    assert!(anchored.exec(Input::Latin1(&long), 0, long.len(), at_start).is_none());
+    assert!(!anchored.warmup().is_warm());
 }
 
 #[test]

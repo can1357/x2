@@ -52,3 +52,23 @@ fn leaves_off_runs_the_reference_code() {
     assert_eq!(stdout(&["-X", "x2_leaves=off", "-c", REPORT], None), off);
     assert_eq!(stdout(&["-c", REPORT], Some("off")), off);
 }
+
+/// Reports whether x2's `re` bound `_x2_re.compile_source`, and what a pattern compiled
+/// through it (or, without the leaf, through `re._compiler`) shows: the same either way.
+const RE_REPORT: &str = r"import pickle, re
+print(re._compile_source is not None)
+p = re.compile(r'(?P<word>\w+)-(\d+)', re.I)
+print(p.pattern, p.flags, p.groups, dict(p.groupindex), p.match('Ab-12').groups())
+print(pickle.loads(pickle.dumps(p)) is p, re.compile(b'[a-z]+', re.L).flags)
+";
+
+const RE_PATTERN: &str = "(?P<word>\\w+)-(\\d+) 34 2 {'word': 1} ('Ab', '12')\nFalse 4\n";
+
+#[test]
+fn re_compiles_the_same_with_and_without_its_leaf() {
+    assert_eq!(stdout(&["-c", RE_REPORT], None), format!("True\n{RE_PATTERN}"));
+    assert_eq!(
+        stdout(&["-X", "x2_leaves=off", "-c", RE_REPORT], None),
+        format!("False\n{RE_PATTERN}")
+    );
+}

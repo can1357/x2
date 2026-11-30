@@ -533,24 +533,58 @@ impl Program {
         end: usize,
         opts: MatchOptions,
         poll_interval: u32,
-        mut poll: F,
+        poll: F,
     ) -> ExecStop<E>
+    where
+        F: FnMut() -> Result<(), E>,
+    {
+        self.exec_counted(input, start, end, opts, poll_interval, poll).0
+    }
+
+    /// [`Self::exec_with_poll`], also returning the number of VM steps it took: the work the
+    /// tier policy ([`crate::tier`]) charges to the pattern.
+    pub(crate) fn exec_counted<E, F>(
+        &self,
+        input: Input<'_>,
+        start: usize,
+        end: usize,
+        opts: MatchOptions,
+        poll_interval: u32,
+        mut poll: F,
+    ) -> (ExecStop<E>, usize)
     where
         F: FnMut() -> Result<(), E>,
     {
         let end = end.min(input.len());
         let Some(start) = search_start(input, start, end, opts.anchored, self.dialect) else {
-            return ExecStop::NoMatch;
+            return (ExecStop::NoMatch, 0);
         };
         if self.anchored_start && start != 0 {
-            return ExecStop::NoMatch;
+            return (ExecStop::NoMatch, 0);
         }
         let mut timer = Timer {
             budget: opts.budget,
             period: poll_interval,
             left: poll_interval,
             poll: &mut poll,
+            steps: 0,
         };
+        let stop = self.run_timed(input, start, end, opts, &mut timer);
+        (stop, timer.steps)
+    }
+
+    /// The search loop of [`Self::exec_counted`] over a clamped, aligned `start..end`.
+    fn run_timed<E, F>(
+        &self,
+        input: Input<'_>,
+        start: usize,
+        end: usize,
+        opts: MatchOptions,
+        timer: &mut Timer<'_, F>,
+    ) -> ExecStop<E>
+    where
+        F: FnMut() -> Result<(), E>,
+    {
         let mut vm = Vm {
             prog: self,
             input,
@@ -566,7 +600,7 @@ impl Program {
         };
         let mut at = start;
         while at <= end && end - at >= self.min_len {
-            match vm.run(at, start, opts, &mut timer) {
+            match vm.run(at, start, opts, timer) {
                 Ok(Some(to)) => {
                     vm.regs[0] = at;
                     vm.regs[1] = to;
@@ -636,11 +670,14 @@ struct Timer<'a, F> {
     period: u32,
     left: u32,
     poll: &'a mut F,
+    /// Steps taken so far.
+    steps: usize,
 }
 
 impl<E, F: FnMut() -> Result<(), E>> Timer<'_, F> {
     #[inline]
     fn tick(&mut self) -> Result<(), Stopped<E>> {
+        self.steps = self.steps.wrapping_add(1);
         if let Some(rem) = &mut self.budget {
             if *rem <= 0 {
                 return Err(Stopped::Budget);

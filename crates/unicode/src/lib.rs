@@ -559,5 +559,31 @@ pub fn casefold(cp: u32) -> CaseMapping {
     mapping(cp, include_bytes!("tables/casefold.bin"), 65, 90, 32)
 }
 
+/// The non-ASCII code points with an entry in a mapping table, ascending.
+fn mapped(data: &'static [u8]) -> impl Iterator<Item = u32> {
+    data.chunks_exact(17)
+        .map(|entry| u32_at(entry, 0))
+        .filter(|&cp| cp >= 128)
+}
+
+/// The non-ASCII code points [`lower`] can map to something else, ascending: it maps every
+/// other code point of 128 and above to itself. Whole-range case tables enumerate these
+/// instead of looking up every code point.
+pub fn lower_mapped() -> impl Iterator<Item = u32> {
+    mapped(include_bytes!("tables/lower.bin"))
+}
+
+/// The non-ASCII code points [`upper`] can map to something else, ascending (as
+/// [`lower_mapped`]).
+pub fn upper_mapped() -> impl Iterator<Item = u32> {
+    mapped(include_bytes!("tables/upper.bin"))
+}
+
+/// The non-ASCII code points [`casefold`] can map to something else, ascending (as
+/// [`lower_mapped`]).
+pub fn casefold_mapped() -> impl Iterator<Item = u32> {
+    mapped(include_bytes!("tables/casefold.bin"))
+}
+
 #[cfg(test)]
 mod tests;

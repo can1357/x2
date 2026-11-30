@@ -9,7 +9,6 @@
 //! and `(?imsx-imsx:...)`, and lookarounds `(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`.
 
 use core::fmt;
-use std::sync::LazyLock;
 
 use crate::charset::{self, CaseFold, CharSet, MAX_CODEPOINT};
 use crate::hir::{Assertion, Atom, Dialect, Expr, Hir};
@@ -774,26 +773,21 @@ impl Parser<'_> {
         if !self.flags.unicode {
             return charset::ascii_digits();
         }
-        static DIGITS: LazyLock<CharSet> =
-            LazyLock::new(|| unicode_predicate_set(unicode::isdecimal));
-        DIGITS.clone()
+        charset::unicode_digit_set()
     }
 
     fn word_set(&self) -> CharSet {
         if !self.flags.unicode {
             return charset::ascii_word_set();
         }
-        static WORD: LazyLock<CharSet> =
-            LazyLock::new(|| unicode_predicate_set(charset::is_unicode_word));
-        WORD.clone()
+        charset::unicode_word_set()
     }
 
     fn space_set(&self) -> CharSet {
         if !self.flags.unicode {
             return charset::ascii_space_set();
         }
-        static SPACE: LazyLock<CharSet> = LazyLock::new(|| unicode_predicate_set(unicode::isspace));
-        SPACE.clone()
+        charset::unicode_space_set()
     }
 
     fn parse_unicode_property(&mut self) -> Result<CharSet, ParseError> {
@@ -824,27 +818,6 @@ impl Parser<'_> {
 enum ClassItem {
     Char(u32),
     Set(CharSet),
-}
-
-fn unicode_predicate_set(pred: fn(u32) -> bool) -> CharSet {
-    let mut ranges: Vec<(u32, u32)> = Vec::new();
-    let mut in_run = false;
-    let mut start = 0u32;
-    for cp in 0..=MAX_CODEPOINT {
-        if pred(cp) {
-            if !in_run {
-                start = cp;
-                in_run = true;
-            }
-        } else if in_run {
-            ranges.push((start, cp - 1));
-            in_run = false;
-        }
-    }
-    if in_run {
-        ranges.push((start, MAX_CODEPOINT));
-    }
-    CharSet::from_ranges(ranges)
 }
 
 fn unicode_property(name: &str) -> Option<CharSet> {
@@ -890,31 +863,14 @@ fn unicode_property(name: &str) -> Option<CharSet> {
         _ => None,
     };
     if let Some(cats) = cats {
-        let mut ranges = Vec::new();
-        let mut in_run = false;
-        let mut start = 0u32;
-        for cp in 0..=MAX_CODEPOINT {
-            if cats.contains(&unicode::category(cp)) {
-                if !in_run {
-                    start = cp;
-                    in_run = true;
-                }
-            } else if in_run {
-                ranges.push((start, cp - 1));
-                in_run = false;
-            }
-        }
-        if in_run {
-            ranges.push((start, MAX_CODEPOINT));
-        }
-        return Some(CharSet::from_ranges(ranges));
+        return Some(charset::record_property_set(|cp| cats.contains(&unicode::category(cp))));
     }
     match name {
         "ASCII" => Some(CharSet::from_ranges(vec![(0, 0x7F)])),
         "Any" => Some(CharSet::all(MAX_CODEPOINT)),
-        "Lower" | "Lowercase" => Some(unicode_predicate_set(unicode::islower)),
-        "Upper" | "Uppercase" => Some(unicode_predicate_set(unicode::isupper)),
-        "White_Space" | "space" => Some(unicode_predicate_set(unicode::isspace)),
+        "Lower" | "Lowercase" => Some(charset::record_property_set(unicode::islower)),
+        "Upper" | "Uppercase" => Some(charset::record_property_set(unicode::isupper)),
+        "White_Space" | "space" => Some(charset::record_property_set(unicode::isspace)),
         "ASCII_Hex_Digit" | "AHex" => Some(CharSet::from_ranges(vec![
             (u32::from(b'0'), u32::from(b'9')),
             (u32::from(b'A'), u32::from(b'F')),

@@ -526,10 +526,9 @@ fn run_match(
     if start > end {
         return Ok(None);
     }
-    // Tier into the native regex JIT once the pattern is reused or scanning a non-trivial span.
-    let uses = pattern.uses.get().saturating_add(1);
-    pattern.uses.set(uses);
-    if uses >= 2 || end - start >= 64 {
+    // The SRE words are the portable tier: prepare `crates/regex` only once this pattern's
+    // work pays for it (`regex::tier`), or before a search long enough to pay alone.
+    if pattern.warmup.ready(matches!(mode, Mode::Search), end - start) {
         let compiled = pattern
             .jit
             .get_or_init(|| super::jit::compile_sre(Code(&pattern.code), groups));
@@ -551,9 +550,11 @@ fn run_match(
     }
     SCRATCH.with(|storage| {
         let mut scratch = storage.take().unwrap_or_default();
+        let mut steps = MatchSteps { count: 0, traced };
         let result = run_with_scratch(
-            vm, pattern, subject, start, end, groups, mode, must_advance, traced, &mut scratch,
+            vm, pattern, subject, start, end, groups, mode, must_advance, &mut steps, &mut scratch,
         );
+        pattern.warmup.charge(steps.count);
         scratch.alternatives.clear();
         // Do not pin arbitrarily large, one-off matches to the thread's lifetime.
         if scratch.state.marks.capacity() > 256 {
@@ -583,15 +584,14 @@ fn run_with_scratch(
     groups: usize,
     mode: Mode,
     must_advance: bool,
-    traced: bool,
+    steps: &mut MatchSteps,
     scratch: &mut Scratch,
 ) -> Result<Option<Hit>, MatchStop> {
-    let mut steps = MatchSteps { count: 0, traced };
     let code = Code(&pattern.code);
     let entry = code.entry();
     // The search prefix can service polls internally. A short traced match can
     // use the same ordered search without that optimization.
-    let filter = if !traced && matches!(mode, Mode::Search) {
+    let filter = if !steps.traced && matches!(mode, Mode::Search) {
         pattern.prefix.as_ref()
     } else {
         None
@@ -715,7 +715,7 @@ fn run_with_scratch(
                         at,
                         stop,
                         end,
-                        &mut steps,
+                        steps,
                     )?;
                     state.tasks.push(Task::Code { pc, stop });
                 }
@@ -828,7 +828,7 @@ fn run_with_scratch(
                                 pc + 1,
                                 state.pos,
                                 end,
-                                &mut steps,
+                                steps,
                             )? {
                                 Some(at) => {
                                     next = enter_branch(
@@ -840,7 +840,7 @@ fn run_with_scratch(
                                         at,
                                         stop,
                                         end,
-                                        &mut steps,
+                                        steps,
                                     )?;
                                 }
                                 None => failed = true,
@@ -947,7 +947,7 @@ fn run_with_scratch(
                                 && subject.narrow(&vm.rt).is_some()
                             {
                                 state.pos = until_byte(
-                                    vm, subject, state.pos, target, delimiter, &mut steps,
+                                    vm, subject, state.pos, target, delimiter, steps,
                                 )?;
                             } else {
                                 while state.pos < target {

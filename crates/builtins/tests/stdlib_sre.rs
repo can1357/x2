@@ -6554,3 +6554,198 @@ for pattern, flags, subject, matches, found, split, substituted in rows:
 ",
     );
 }
+
+/// `_x2_re.compile_source` against `re._compiler.compile`, the Python parser and compiler it
+/// stands in for, over every pattern a call of `re` spells out in the standard library and a
+/// corpus of syntax corner cases, each with several flag sets: where the Python code raises
+/// or warns the native compiler declines; where it compiles, both give the same SRE words,
+/// flags, groups and `groupindex`. The native compiler may leave a pattern to the Python
+/// code only for `\N{...}`, a non-ASCII group name or nesting beyond its depth limit.
+#[test]
+fn native_compiler_matches_the_python_compiler_on_library_patterns() {
+    let mut interp = interpreter(vm::Driver::Match, gc::Stress::Off);
+    run(
+        interp.main_context_mut(),
+        r#"
+import ast, os, re, warnings
+from re import _compiler
+from _x2_re import compile_source
+
+CALLS = {'compile', 'match', 'prefixmatch', 'search', 'fullmatch', 'sub', 'subn', 'split',
+         'findall', 'finditer'}
+
+def flag_value(node):
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    if isinstance(node, ast.Attribute) and isinstance(getattr(re, node.attr, None), int):
+        return int(getattr(re, node.attr))
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        left, right = flag_value(node.left), flag_value(node.right)
+        return None if left is None or right is None else left | right
+    return None
+
+def library_patterns(path):
+    try:
+        with open(path, 'rb') as file:
+            tree = ast.parse(file.read())
+    except (SyntaxError, ValueError):
+        return
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in CALLS and node.args):
+            continue
+        first = node.args[0]
+        if not (isinstance(first, ast.Constant) and type(first.value) in (str, bytes)):
+            continue
+        flags = 0
+        if node.func.attr == 'compile' and len(node.args) > 1:
+            flags = flag_value(node.args[1])
+        for keyword in node.keywords:
+            if keyword.arg == 'flags':
+                flags = flag_value(keyword.value)
+        if flags is not None:
+            yield first.value, flags
+
+library = set()
+for root, dirs, files in os.walk(os.path.dirname(os.__file__)):
+    dirs[:] = sorted(d for d in dirs if d not in ('site-packages', '__pycache__', 'test'))
+    for name in sorted(files):
+        if name.endswith('.py'):
+            library.update(library_patterns(os.path.join(root, name)))
+assert len(library) > 250, len(library)
+
+CORNERS = [
+    'abc', 'a|b', 'a|b|c', 'ab|ac', 'abc|abd|aef', '(a)|b', 'a|', '|a', '', 'a*', 'a*?', 'a*+',
+    'a{2,5}', 'a{,5}', 'a{3,}', 'a{3}', 'a{', 'a{1', 'a{1,', 'a{,}', 'x{}', '{1,2}x', 'a{2,1}',
+    'a{4294967295}', 'a{4294967294}', 'a{99999999999999999999}', '(?:ab)*', '(?:a|b)+?',
+    '(?i:a)*', '(ab)*c', '(?>a+)b', '(?>a|ab)c', 'a++b', 'a?+', '^abc$', '(?m)^a$', r'\Aa\Z',
+    r'\ba\B', r'\bfoo\b', r'a\z', '[abc]', '[^abc]', '[a-z0-9_]', r'[^\W\d]', r'[\s\S]',
+    r'[^\s\S]', r'[\d\D]x', '[]a]', '[^]a]', '[a-]', r'[\w-]', '[-a]', r'[a\-z]',
+    r'[\x00-\x7f]', r'[\u0100-\u01ff]', r'[\U00010000-\U0010ffff]', r'[^\x00-\uffff]',
+    r'[\u0100\u0200\u0300\u0400]', '[a-ce-gi-k]', '[a-cx-z0-9A-C]', '[a-z]-[0-9]',
+    'é', '[éÉ]', 'ß', 'ſ', 'K', 'µ', 'ǅ', 'İ', 'ı', 'Σσς', 'ﬅ', '\u1c80', '[\u1c80-\u1c88]',
+    '[i-k]', '[s-t]', '[À-ÿ]', '[ϐ-ϖ]', '[a-zA-Z]', '[^a]', '[^ſ]', 'ab[cd]ef', '[\U0001f600]',
+    '[\U0001f600-\U0001f64f a]', '\U0001d400\U0001d41a', '(?P<name>a)(?P=name)',
+    r'(?P<a>x)(?P<b>y)\2\1', '(a)(?(1)b|c)', '(?P<g>a)?(?(g)b|c)', '(a)?(?(1)b)',
+    '(a)(?(1)b|)', '(?(1)a|b)(c)', '(?(2)a|b)(c)', '(?(0)a)', '(a)(?(1)b|c|d)',
+    '(?<=ab)c', '(?<!a|b)c', '(?<=(a))b', r'(?<=\d{3})x', '(?<=a+)b', '(?<=a|bc)d', '(?=a)a',
+    '(?!a)b', '(?!)', '(?<!)a', '(?=)', '(a)(?<=\\1)', '(?<=(?P<x>a))(?P=x)',
+    '(?x) a b # comment\n c', '(?x)[ ]a\\ b', '(?x)a#\\', '(?s).', r'(?a)\w', '(?i)[a-z]+',
+    '(?i)ab|cd', '(?-i:a)', '(?i)(?-i:a)b', '(?im-sx:a.)', r'(?u)\w', '(?ai)k', '(?a:b)c',
+    '(?-a:b)', '(?a)(?u)a', '(?au)a', '(?L)a', 'x(?i)y', '(?i)x(?m)y', '(?i', '(?x', '(?-)',
+    '(?i-:a)', '(?i-i:a)', '(?q)', '(?P', '(?Px)', '(?P<a', '(?P<a>', '(?P<>a)', '(?P<1a>b)',
+    '(?P<a>b)(?P<a>c)', '(?P=a)', '(?P<a>(?P=a))', r'\1', r'(a)\1', r'(a)\10', r'(a)\2', r'\0',
+    r'\07', r'\141', r'\400', r'\x41', r'\x4', r'\u0041', r'\U00000041', r'\U00110000',
+    r'\N{LATIN SMALL LETTER A}', r'\t\n\r\f\v\a\\', r'\q', r'\-', '\\é', r'[\b]', r'[\A]',
+    r'[\8]', r'[\377]', r'[\400]', '(?#comment)a', 'a(?#x', '(?P<é>a)', '(a', 'a)', '*a', 'a**',
+    'a*{2}', '[[:alpha:]]', '[a--b]', '[a&&b]', '[a||b]', '[a~~b]', '[a-\\d]', '[z-a]', '[',
+    '[a', '\\', '(?<x)', '(?<', '(?', '(' * 120 + ')' * 120, '(' * 50 + 'a' + ')' * 50,
+    'a' * 300, '(a|b|c|d|e)*f', '((a)|b)+', '(?:(a)|b)*?c', r'\d+\.\d*', r'[\d.]+', '.*',
+    '.+?$', 'x*$', '(?:)*', '(?:a|)*', '(?:x?)*y', '(a|b)*?c', '(a*)*', '(a*)+', '(a|ab)(c|bcd)(d*)',
+    '(?i)(a|b)\\1', '(?i)[^\\W\\d_]+', '(?i)ﬀ|ﬁ', '(?a)[\\w\\s]', '(?=a)*', '^*', '\\b*',
+]
+
+def reference(pattern, flags):
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        try:
+            return _compiler.compile(pattern, flags)
+        except Exception:
+            return None
+
+def left_on_purpose(pattern):
+    if isinstance(pattern, bytes):
+        return b'(' * 51 in pattern
+    return ('\\N{' in pattern or '(' * 51 in pattern
+            or re.search(r'\(\?(P[<=]|\()[^>)]*[^\x00-\x7f]', pattern) is not None)
+
+cases = set(library)
+for pattern in CORNERS:
+    for flags in (0, re.I, re.M | re.S, re.X, re.A, re.A | re.I, re.I | re.M, re.L, re.U):
+        cases.add((pattern, int(flags)))
+    try:
+        data = pattern.encode('latin-1')
+    except UnicodeEncodeError:
+        continue
+    for flags in (0, re.I, re.L, re.L | re.I, re.A | re.I, re.U, re.X):
+        cases.add((data, int(flags)))
+
+compared = declined = 0
+for pattern, flags in sorted(cases, key=repr):
+    native = compile_source(pattern, flags)
+    expected = reference(pattern, flags)
+    if expected is None:
+        assert native is None, ('compiled what Python rejects', pattern, flags)
+        declined += 1
+    elif native is None:
+        assert left_on_purpose(pattern), ('declined', pattern, flags)
+    else:
+        assert native == expected, ('program', pattern, flags)
+        assert type(native.pattern) is type(expected.pattern), ('pattern', pattern, flags)
+        assert native.flags == expected.flags, ('flags', pattern, flags, native.flags)
+        assert native.groups == expected.groups, ('groups', pattern, flags)
+        assert list(native.groupindex.items()) == list(expected.groupindex.items()), (
+            'groupindex', pattern, flags)
+        compared += 1
+assert compared > 1000 and declined > 100, (compared, declined)
+
+# Arguments the native compiler leaves to the Python code.
+assert compile_source('a', re.DEBUG) is None
+assert compile_source('a', True) is None
+assert compile_source('a', -1) is None
+assert compile_source('a', 1 << 40) is None
+assert compile_source(bytearray(b'a'), 0) is None
+class Text(str):
+    pass
+assert compile_source(Text('a'), 0) is None
+assert compile_source(1, 0) is None
+"#,
+    );
+}
+
+/// x2's `re` compiles through `_x2_re` without changing what `re` shows: the cache, the
+/// pattern's attributes, pickling, errors and warnings, and a replaced `_compiler.compile`.
+#[test]
+fn owned_re_keeps_cache_pickling_errors_and_replacements() {
+    let mut interp = interpreter(vm::Driver::Match, gc::Stress::On);
+    run(
+        interp.main_context_mut(),
+        r#"
+import pickle, re, warnings
+from re import _compiler
+re.purge()
+p = re.compile(r'(?P<first>\w+) (?P<last>\w+)', re.I)
+assert p is re.compile(r'(?P<first>\w+) (?P<last>\w+)', re.I)
+assert (p.flags, p.groups, dict(p.groupindex)) == (re.I | re.U, 2, {'first': 1, 'last': 2})
+assert pickle.loads(pickle.dumps(p)) == p
+assert p.match('Ada Lovelace').group('last') == 'Lovelace'
+try:
+    re.compile('a(b')
+except re.PatternError as error:
+    assert (error.msg, error.pos, error.lineno, error.colno) == (
+        'missing ), unterminated subpattern', 1, 1, 2)
+else:
+    raise AssertionError('no PatternError')
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter('always')
+    re.compile('[[a]')
+assert [type(w.message) for w in caught] == [FutureWarning]
+calls = []
+standard = _compiler.compile
+def spy(pattern, flags):
+    calls.append(pattern)
+    return standard(pattern, flags)
+_compiler.compile = spy
+try:
+    re.compile('spied')
+finally:
+    _compiler.compile = standard
+assert calls == ['spied']
+re.purge()
+for i in range(re._MAXCACHE + 5):
+    re.compile('x%d' % i)
+assert len(re._cache) == re._MAXCACHE
+assert next(iter(re._cache))[1] == 'x5'
+"#,
+    );
+}

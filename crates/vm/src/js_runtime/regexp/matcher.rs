@@ -342,7 +342,8 @@ struct Matcher<'a> {
 pub(super) fn exec(program: &Program, input: Input<'_>, start: usize, sticky: bool) -> Option<Vec<usize>> {
     let opts = MatchOptions { anchored: sticky, ..MatchOptions::default() };
     let captures = program.captures;
-    let (program, start) = match &program.engine {
+    // `tier`: the shared engine whose tier policy the backtracker below reports its work to.
+    let (program, start, tier) = match &program.engine {
         Engine::Regular(compiled) => {
             // UTF-16 is variable-width. Don't scan the whole subject to prove it's BMP
             // on every call: match directly over pairs and lone surrogates.
@@ -354,7 +355,7 @@ pub(super) fn exec(program: &Program, input: Input<'_>, start: usize, sticky: bo
             return res.map(|m| m.captures);
         }
         #[cfg(target_family = "wasm")]
-        Engine::Extended { fallback } => (fallback, start),
+        Engine::Extended { fallback } => (fallback, start, None::<&CompiledRegex>),
         #[cfg(not(target_family = "wasm"))]
         Engine::Extended { native, fallback } => {
             let mut from = start;
@@ -375,7 +376,7 @@ pub(super) fn exec(program: &Program, input: Input<'_>, start: usize, sticky: bo
                     JitStatus::Bail => from = resume,
                 }
             }
-            (fallback, from)
+            (fallback, from, native.as_ref())
         }
     };
     let mut matcher = Matcher {
@@ -390,6 +391,7 @@ pub(super) fn exec(program: &Program, input: Input<'_>, start: usize, sticky: bo
         _ => None,
     };
     let mut at = start;
+    let mut found = None;
     while at <= input.len() {
         if sticky || literal.is_none_or(|c| at < input.len() && input.raw_unit(at) == c) {
             matcher.captures.fill(UNSET);
@@ -397,7 +399,8 @@ pub(super) fn exec(program: &Program, input: Input<'_>, start: usize, sticky: bo
             if let Some(end) = matcher.run(0, at) {
                 matcher.captures[0] = at;
                 matcher.captures[1] = end;
-                return Some(matcher.captures);
+                found = Some(end);
+                break;
             }
         }
         if sticky {
@@ -405,7 +408,11 @@ pub(super) fn exec(program: &Program, input: Input<'_>, start: usize, sticky: bo
         }
         at = input.advance_one(at, input.len());
     }
-    None
+    // This backtracker is the pattern's portable tier: charge the units it scanned.
+    if let Some(native) = tier {
+        native.warmup().charge(found.unwrap_or(input.len()).saturating_sub(start) + 1);
+    }
+    found.map(|_| matcher.captures)
 }
 
 const fn is_word(c: u32, extended: bool) -> bool {

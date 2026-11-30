@@ -15,6 +15,7 @@ use vm::{TypeKey, VmThread};
 mod engine;
 mod jit;
 mod prefix;
+mod source;
 mod validate;
 use engine::{Hit, Mode};
 
@@ -58,8 +59,8 @@ struct PatternData {
     prefix: Option<prefix::Prefix>,
     /// Lazily built JIT-backed regex engine (translated from validated SRE bytecode).
     jit: std::sync::OnceLock<Option<regex::CompiledRegex>>,
-    /// Number of match invocations seen so far; triggers lazy JIT compilation once warm.
-    uses: core::cell::Cell<u32>,
+    /// The SRE steps matches have taken, towards preparing [`Self::jit`] (`regex::tier`).
+    warmup: regex::tier::Warmup,
 }
 
 // SAFETY: the bytecode, prefix, and CompiledRegex own only scalar/native Rust storage, with no GC edges.
@@ -1535,17 +1536,11 @@ fn char_arg(rt: &mut Rt, value: Value) -> PyResult<i64> {
 }
 fn ascii_iscased(rt: &mut Rt, _this: Value, value: Value) -> PyResult<Value> {
     let ch = char_arg(rt, value)?;
-    Ok(boolean((65..=90).contains(&ch) || (97..=122).contains(&ch)))
+    Ok(boolean(source::ascii_iscased(ch as u32)))
 }
 fn unicode_iscased(rt: &mut Rt, _this: Value, value: Value) -> PyResult<Value> {
-    let ch = char_arg(rt, value)? as u32;
-    if ch > 0x10ffff {
-        return Ok(Value::FALSE);
-    }
-    let lower = engine::lower(ch);
-    let upper = unicode::upper(ch);
-    let upper = upper.as_slice().first().copied().unwrap_or(ch);
-    Ok(boolean(lower != ch || upper != ch))
+    let ch = char_arg(rt, value)?;
+    Ok(boolean(source::unicode_iscased(ch as u32)))
 }
 fn ascii_tolower(rt: &mut Rt, _this: Value, value: Value) -> PyResult<Value> {
     let ch = char_arg(rt, value)?;
@@ -1639,45 +1634,143 @@ fn compile(rt: &mut Rt, _this: Value, args: &[Value], names: Value) -> PyResult<
     if !(0..=1_073_741_823).contains(&groups) || !validate::valid(Code(&words), groups as usize) {
         return Err(rt.raise(Exc::RuntimeError, "invalid SRE code"));
     }
+    let mapping = Gc::<dict::Dict>::downcast(groupindex).expect("validated dict");
+    let index = (dict::len(mapping) != 0).then_some((groupindex, indexgroup));
+    new_pattern(rt, pattern, flags, words, groups as usize, index)
+}
+
+/// A `re.Pattern` running the validated SRE `words`. `index` is the rooted
+/// `(groupindex, indexgroup)` pair of a pattern that names a group; without one the pattern
+/// gets an empty `groupindex` and `indexgroup`.
+fn new_pattern(
+    rt: &mut Rt,
+    pattern: Value,
+    flags: i64,
+    words: Vec<u32>,
+    groups: usize,
+    index: Option<(Value, Value)>,
+) -> PyResult<Value> {
     // SAFETY: u32 has no padding; every byte in the initialized vector is valid
     // to read, and the slice is used only while that vector is borrowed.
     let raw = unsafe {
         core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * size_of::<u32>())
     };
     let code_hash = hashing::hash_bytes(rt, raw);
-    // SAFETY: the caller's runtime is the first field of its VM.
-    let vm = unsafe { VmThread::from_rt(rt) };
-    let ty = vm.registered_type(&PATTERN_TYPE).expect("SRE initialized");
-    let result = native::alloc(
-        &mut vm.rt,
-        ty,
-        PatternData {
-            prefix: prefix::Prefix::compile(Code(&words), groups as usize),
-            code: words,
-            code_hash,
-            jit: std::sync::OnceLock::new(),
-            uses: core::cell::Cell::new(0),
-        },
-    )?;
-    let rt = &mut vm.rt;
-    set(rt, result, P_PATTERN, pattern);
-    set(rt, result, P_FLAGS, Value::int(flags).expect("flags fit"));
-    set(
-        rt,
-        result,
-        P_GROUPS,
-        Value::int(groups as i64).expect("groups fit"),
-    );
-    let mapping = Gc::<dict::Dict>::downcast(groupindex).expect("validated dict");
-    if dict::len(mapping) == 0 {
-        let empty = dict::new(rt)?;
-        set(rt, result, P_GROUPINDEX, empty);
-        set(rt, result, P_INDEXGROUP, rt.shared().consts.empty_tuple);
-    } else {
+    try_rooted(rt, 1, |rt, roots| {
+        let (groupindex, indexgroup) = match index {
+            Some(pair) => pair,
+            None => {
+                let empty = dict::new(rt)?;
+                roots.set(0, empty);
+                (empty, rt.shared().consts.empty_tuple)
+            }
+        };
+        // SAFETY: the caller's runtime is the first field of its VM.
+        let vm = unsafe { VmThread::from_rt(rt) };
+        let ty = vm.registered_type(&PATTERN_TYPE).expect("SRE initialized");
+        let result = native::alloc(
+            &mut vm.rt,
+            ty,
+            PatternData {
+                prefix: prefix::Prefix::compile(Code(&words), groups),
+                code: words,
+                code_hash,
+                jit: std::sync::OnceLock::new(),
+                warmup: regex::tier::Warmup::new(),
+            },
+        )?;
+        let rt = &mut vm.rt;
+        set(rt, result, P_PATTERN, pattern);
+        set(rt, result, P_FLAGS, Value::int(flags).expect("flags fit"));
+        set(
+            rt,
+            result,
+            P_GROUPS,
+            Value::int(groups as i64).expect("groups fit"),
+        );
         set(rt, result, P_GROUPINDEX, groupindex);
         set(rt, result, P_INDEXGROUP, indexgroup);
+        Ok(result)
+    })
+}
+
+/// Creates `_x2_re`, the leaf accelerator behind x2's own `re` (ADR 0216): its one
+/// function, `compile_source`, stands in for `re._compiler.compile` on a cache miss of
+/// `re._compile`.
+pub fn init_leaf(vm: &mut VmThread) -> PyResult<Value> {
+    let module = crate::module::new(vm, "_x2_re")?;
+    static COMPILE_SOURCE: MethodDef = MethodDef::method(
+        "compile_source",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: compile_source,
+        },
+    );
+    crate::module::native(&mut vm.rt, module, &COMPILE_SOURCE)?;
+    Ok(module)
+}
+
+/// `_x2_re.compile_source(pattern, flags)`: the `re.Pattern` `re._compiler.compile(pattern,
+/// flags)` returns, compiled from source in Rust ([`source`]), or `None` where that would
+/// raise or warn, or for a pattern left to it, which then compiles it itself. Only an exact
+/// `str` or `bytes` pattern and an exact `int` of flags in the C `int` range are compiled,
+/// and only once `_sre` (which owns `re.Pattern`) has been imported.
+fn compile_source(rt: &mut Rt, _this: Value, args: &[Value]) -> PyResult<Value> {
+    let [pattern, flags] = [args[0], args[1]];
+    // SAFETY: the caller's runtime is the first field of its VM.
+    let sre_ready = unsafe { VmThread::from_rt(rt) }
+        .registered_type(&PATTERN_TYPE)
+        .is_some();
+    if !sre_ready || !rt.is_exact(flags, BuiltinType::Int) {
+        return Ok(Value::NONE);
     }
-    Ok(result)
+    let Some(flags) = int::to_i64(flags)
+        .and_then(|flags| u32::try_from(flags).ok())
+        .filter(|&flags| i32::try_from(flags).is_ok())
+    else {
+        return Ok(Value::NONE);
+    };
+    let (points, text): (Vec<u32>, bool) = if rt.is_exact(pattern, BuiltinType::Str) {
+        let text = Gc::<string::Str>::downcast(pattern).expect("exact str");
+        (string::code_points(text).collect(), true)
+    } else if rt.is_exact(pattern, BuiltinType::Bytes) {
+        let data = Gc::<bytes::Bytes>::downcast(pattern).expect("exact bytes");
+        (bytes::as_bytes(&data).iter().map(|&byte| u32::from(byte)).collect(), false)
+    } else {
+        return Ok(Value::NONE);
+    };
+    let Some(compiled) = source::compile(&points, text, flags) else {
+        return Ok(Value::NONE);
+    };
+    debug_assert!(validate::valid(Code(&compiled.code), compiled.groups));
+    let flags = i64::from(compiled.flags);
+    if compiled.names.is_empty() {
+        return new_pattern(rt, pattern, flags, compiled.code, compiled.groups, None);
+    }
+    try_rooted(rt, 3, |rt, roots| {
+        let groupindex = dict::new(rt)?;
+        roots.set(0, groupindex);
+        let mapping = Gc::<dict::Dict>::downcast(groupindex).expect("new dict");
+        let mut indexgroup = vec![Value::NONE; compiled.groups + 1];
+        for (name, group) in &compiled.names {
+            let key = string::from_str(rt, name)?;
+            roots.set(1, key);
+            dict::setitem(rt, mapping, key, Value::int(*group as i64).expect("group fits"))?;
+            // The dictionary keeps the name alive from here on.
+            indexgroup[*group] = key;
+        }
+        let indexgroup = tuple::from_slice(rt, &indexgroup)?;
+        roots.set(2, indexgroup);
+        new_pattern(
+            rt,
+            pattern,
+            flags,
+            compiled.code,
+            compiled.groups,
+            Some((groupindex, indexgroup)),
+        )
+    })
 }
 
 fn template(rt: &mut Rt, _this: Value, args: &[Value]) -> PyResult<Value> {

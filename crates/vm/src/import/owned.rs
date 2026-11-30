@@ -50,6 +50,7 @@ const SOURCES: &[Source] = sources![
     "multiprocessing/context.py",
     "email/parser.py",
     "http/client.py",
+    "re/__init__.py",
 ];
 
 /// The modules [`SOURCES`] provides in place of the standard library's, or beside them when
@@ -68,6 +69,7 @@ const MODULES: &[&str] = &[
     "multiprocessing.context",
     "email.parser",
     "http.client",
+    "re",
 ];
 
 /// FNV-1a over every path and text of [`SOURCES`], each followed by a zero byte.

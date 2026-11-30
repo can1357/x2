@@ -21,9 +21,14 @@
 //!    case-folded backreferences, and periodic poll hooks. Selective failure memoization
 //!    avoids exponential re-exploration on regular patterns such as `(a+)+b`. Searches
 //!    depending on captured text can instead be bounded or interrupted by the caller.
+//!
+//! The lazy DFA and the native JIT are prepared only once the pattern has done enough work
+//! in the interpreter to pay for them ([`tier`]); until then the prefilter and the
+//! interpreter answer.
 
 pub mod analysis;
 pub mod charset;
+mod classes;
 pub mod dfa;
 pub mod hir;
 pub mod input;
@@ -34,6 +39,7 @@ pub mod jit;
 pub mod mcode;
 pub mod parser;
 mod stream;
+pub mod tier;
 pub use stream::RegexStream;
 
 use std::borrow::Cow;
@@ -119,6 +125,8 @@ pub struct CompiledRegex {
     jit_4: OnceLock<Option<JitMatcher>>,
     /// Name -> list of 1-based capture indices (shared with [`Captures`] / [`BytesCaptures`]).
     name_map: Arc<HashMap<String, Vec<usize>>>,
+    /// Whether the lazy DFA and the JIT may be prepared yet.
+    warmup: tier::Warmup,
 }
 
 /// A pattern of one code unit between optional one-unit lookarounds (`(?<=\d)\.(?=\d)`), as
@@ -240,7 +248,37 @@ impl CompiledRegex {
             #[cfg(not(target_family = "wasm"))]
             jit_4: OnceLock::new(),
             name_map: Arc::new(name_map),
+            warmup: tier::Warmup::new(),
         }
+    }
+
+    /// The pattern's progress towards its lazy DFA and native JIT ([`tier`]). A front end
+    /// whose own portable tier has already paid for them calls [`tier::Warmup::warm_up`].
+    #[inline]
+    pub const fn warmup(&self) -> &tier::Warmup {
+        &self.warmup
+    }
+
+    /// The interpreter over `[start,end)`, charging its steps to the pattern while it is cold.
+    fn exec_portable<E>(
+        &self,
+        input: Input<'_>,
+        start: usize,
+        end: usize,
+        opts: MatchOptions,
+        poll_interval: u32,
+        poll: impl FnMut() -> Result<(), E>,
+    ) -> ExecStop<E> {
+        if self.warmup.is_warm() {
+            return self
+                .program
+                .exec_with_poll(input, start, end, opts, poll_interval, poll);
+        }
+        let (stop, steps) = self
+            .program
+            .exec_counted(input, start, end, opts, poll_interval, poll);
+        self.warmup.charge(steps);
+        stop
     }
 
     /// Starts an independent exact search at offset zero. Returns `None` for patterns
@@ -372,7 +410,10 @@ impl CompiledRegex {
                 }
                 from = candidate;
             }
-            if let Some(dfa) = self.dfa(opts.anchored || self.analysis.anchored_start) {
+            if self.analysis.dfa_eligible
+                && self.warmup.ready(!opts.anchored, end - from)
+                && let Some(dfa) = self.dfa(opts.anchored || self.analysis.anchored_start)
+            {
                 return dfa.first_match_end(bytes, from, end).is_some();
             }
         }
@@ -646,8 +687,7 @@ impl CompiledRegex {
                 }
             }
         }
-        self.program
-            .exec_with_poll(input, from, end, opts, poll_interval, poll)
+        self.exec_portable(input, from, end, opts, poll_interval, poll)
     }
 
     /// Runs one bounded host JIT invocation, without fallback or polling. Returns `None` for
@@ -685,6 +725,10 @@ impl CompiledRegex {
             Input::Ucs4(_) => CharWidth::Four,
             _ => return None,
         };
+        // A cold pattern answers from the interpreter, which charges the work it does.
+        if !self.warmup.ready(!opts.anchored, end.saturating_sub(start)) {
+            return None;
+        }
         let jit = self.jit_for_width(width)?;
         let budget = opts.budget.unwrap_or(budget_limit).min(budget_limit);
         if budget <= 0 {
@@ -780,7 +824,11 @@ impl CompiledRegex {
                 }
             }
         }
-        self.program.exec(input, from, end, opts)
+        match self.exec_portable(input, from, end, opts, 0, || Ok::<(), core::convert::Infallible>(())) {
+            ExecStop::Matched(m) => Some(m),
+            ExecStop::NoMatch | ExecStop::Budget { .. } => None,
+            ExecStop::PollError(never) => match never {},
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]

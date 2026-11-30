@@ -425,6 +425,54 @@ pub fn js_space_set() -> CharSet {
     ])
 }
 
+/// Python's Unicode `\\d`: the decimal digits (`str.isdecimal`, CPython's
+/// `Py_UNICODE_ISDECIMAL`), from the generated table of `classes.rs`.
+pub fn unicode_digit_set() -> CharSet {
+    CharSet::from_ranges(crate::classes::DIGIT.to_vec())
+}
+
+/// Python's Unicode `\\s`: whitespace (`str.isspace`, `Py_UNICODE_ISSPACE`).
+pub fn unicode_space_set() -> CharSet {
+    CharSet::from_ranges(crate::classes::SPACE.to_vec())
+}
+
+/// Python's Unicode `\\w`: `_` and the alphanumerics ([`is_unicode_word`]).
+pub fn unicode_word_set() -> CharSet {
+    CharSet::from_ranges(crate::classes::WORD.to_vec())
+}
+
+/// `_sre`'s Unicode line breaks: where `str.splitlines` splits (`Py_UNICODE_ISLINEBREAK`).
+pub fn unicode_linebreak_set() -> CharSet {
+    CharSet::from_ranges(crate::classes::LINEBREAK.to_vec())
+}
+
+/// The code points whose Unicode property record satisfies `test`, such as
+/// [`unicode::isdecimal`], [`unicode::isalnum`] or a [`unicode::category`] test.
+///
+/// Built from the runs of [`unicode::record_runs`], testing one code point per run, so `test`
+/// must depend only on a code point's property record (category, bidi class, the `str`
+/// predicates and case flags), not on its case mappings or value.
+pub fn record_property_set(test: impl Fn(u32) -> bool) -> CharSet {
+    let [set] = record_property_sets([&test]);
+    set
+}
+
+/// [`record_property_set`] for several tests in one pass over the property records.
+pub fn record_property_sets<const N: usize>(tests: [&dyn Fn(u32) -> bool; N]) -> [CharSet; N] {
+    let mut sets: [CharSet; N] = core::array::from_fn(|_| CharSet::new());
+    unicode::record_runs(|first, last| {
+        for (test, set) in tests.iter().zip(&mut sets) {
+            if test(first) {
+                match set.ranges.last_mut() {
+                    Some(previous) if previous.1 + 1 == first => previous.1 = last,
+                    _ => set.ranges.push((first, last)),
+                }
+            }
+        }
+    });
+    sets
+}
+
 /// Expands a [`CharSet`] so every code point `c` in `0..=0x10FFFF` whose folded form matches
 /// any member of `self` is included (closed under case equivalence).
 pub fn close_case_fold(set: &CharSet, fold: CaseFold) -> CharSet {
@@ -469,26 +517,59 @@ pub(crate) fn preimage(set: &CharSet, fold: CaseFold) -> CharSet {
     CharSet::from_ranges(ranges)
 }
 
+/// The code points `fold` changes, ascending, each with its folded form.
+///
+/// Only ASCII and the code points with an entry in the case table `fold` reads can change,
+/// so the tables are built from those (a few thousand) rather than from every code point.
 fn case_changes(fold: CaseFold) -> &'static [(u32, u32)] {
     type Changes = Vec<(u32, u32)>;
-    fn build(fold: CaseFold, end: u32) -> Changes {
-        (0..=end)
+    fn build(fold: CaseFold, mapped: impl Iterator<Item = u32>) -> Changes {
+        (0..128)
+            .chain(mapped)
             .filter_map(|cp| {
                 let target = fold_char(cp, fold);
                 (target != cp).then_some((cp, target))
             })
             .collect()
     }
-    static ASCII: LazyLock<Changes> = LazyLock::new(|| build(CaseFold::Ascii, 127));
+    static ASCII: LazyLock<Changes> = LazyLock::new(|| build(CaseFold::Ascii, core::iter::empty()));
     static PYTHON: LazyLock<Changes> =
-        LazyLock::new(|| build(CaseFold::PythonUnicode, MAX_CODEPOINT));
-    static LEGACY: LazyLock<Changes> = LazyLock::new(|| build(CaseFold::JsLegacy, 65535));
-    static UNICODE: LazyLock<Changes> = LazyLock::new(|| build(CaseFold::JsUnicode, MAX_CODEPOINT));
+        LazyLock::new(|| build(CaseFold::PythonUnicode, unicode::lower_mapped()));
+    static LEGACY: LazyLock<Changes> =
+        LazyLock::new(|| build(CaseFold::JsLegacy, unicode::upper_mapped()));
+    static UNICODE: LazyLock<Changes> =
+        LazyLock::new(|| build(CaseFold::JsUnicode, unicode::casefold_mapped()));
     match fold {
         CaseFold::None => &[],
         CaseFold::Ascii => &ASCII,
         CaseFold::PythonUnicode => &PYTHON,
         CaseFold::JsLegacy => &LEGACY,
         CaseFold::JsUnicode => &UNICODE,
+    }
+}
+
+#[cfg(test)]
+mod class_tables {
+    use super::{CharSet, is_unicode_word, record_property_sets};
+
+    /// The generated tables of Python's classes are the `unicode` crate's predicates, which
+    /// the interpreters test one code point at a time: every tier agrees on every code point.
+    #[test]
+    fn class_tables_match_the_unicode_predicates() {
+        let computed = record_property_sets([
+            &unicode::isdecimal,
+            &unicode::isspace,
+            &is_unicode_word,
+            &unicode::is_linebreak,
+        ]);
+        let tables: [CharSet; 4] = [
+            super::unicode_digit_set(),
+            super::unicode_space_set(),
+            super::unicode_word_set(),
+            super::unicode_linebreak_set(),
+        ];
+        for (set, table) in computed.iter().zip(&tables) {
+            assert_eq!(set.ranges(), table.ranges());
+        }
     }
 }

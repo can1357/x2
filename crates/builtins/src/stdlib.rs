@@ -256,6 +256,7 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     vm::js_runtime::register_internal(vm, "internal:x2", x2_introspect::js_module);
     vm::js_runtime::register_internal(vm, "internal:bun-compression", bun_compression::module);
     register_leaf(vm, leaves_off, "_x2_http", http::init);
+    register_leaf(vm, leaves_off, "_x2_re", sre::init_leaf);
     register_native(vm, "_collections", collections::init);
     register_native(vm, "_contextvars", contextvars::init);
     register_native(vm, "_functools", functools::init);

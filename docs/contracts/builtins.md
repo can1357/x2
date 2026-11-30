@@ -769,8 +769,15 @@ memory limit follows OpenSSL (`128·r·(N+p+2)` bytes against `maxmem`, default 
   `INFO` hints. On one-byte subjects, selective class/alternation prefixes can reject
   sixteen starts at a time using SSSE3 or NEON, thirty-two with AVX2. Surviving
   candidates still pass the scalar prefix check in left-to-right order; captures and
-  continuations run in the backtracking engine. Reused patterns and longer searches can
-  tier up from SRE words to `crates/regex`.
+  continuations run in the backtracking engine. A pattern tiers up from SRE words to
+  `crates/regex` only once its matches have taken `regex::tier::WARM_WORK` SRE steps, or
+  for an unanchored search spanning at least `regex::tier::LONG_SEARCH` units (ADR 0216);
+  JavaScript `RegExp` and the Rust API follow the same policy between `crates/regex`'s
+  interpreter (or the JavaScript backtracker) and its lazy DFA and JIT. The leaf
+  `_x2_re.compile_source(pattern, flags)` behind x2's `re` (ADR 0216) returns the pattern
+  `re._compiler.compile` would, compiled in Rust, for an exact `str`/`bytes` pattern and
+  exact `int` flags, or `None` wherever the Python compiler would raise or warn, for
+  `re.DEBUG`, `\N{...}`, non-ASCII group names and nesting deeper than 50 groups.
   Its AArch64 and x86-64 kernels specialize on one-, two-, or four-byte units and have a
   bounded backtracking stack. Unsupported SRE translations (including locale-dependent
   predicates) stay on SRE; a native bailout is not a negative match.
