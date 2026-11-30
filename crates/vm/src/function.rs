@@ -426,20 +426,22 @@ pub fn new(
         roots.set(0, code.value(rt));
         roots.set(1, doc);
         let ty = rt.ty(BuiltinType::Function);
-        rt.alloc::<Function>(ty, size_of::<Function>())
+        // SAFETY: every member is written below, before anything allocates or traces it.
+        unsafe { rt.alloc_uninit::<Function>(ty, size_of::<Function>()) }
     })?;
-    let rt = &mut vm.rt;
     // Nothing below allocates, so the half-built function is never traced in between.
     function.link_code(code);
     function.version.set(version);
-    let module_key = Gc::<Str>::exact(rt.name(Name::DunderName));
+    function.shown_code.set(None);
+    let module_key = Gc::<Str>::exact(vm.rt.name(Name::DunderName));
     // CPython reads `__name__` with `PyDict_GetItem`: a dict subclass's storage, no
     // `__getitem__`.
     let table = Gc::<Dict>::downcast(globals).or_else(|| dict::frozen_storage(globals));
     let module = match (table, module_key) {
-        (Some(globals), Some(key)) => dict::get_str(globals, key).unwrap_or(Value::NONE),
+        (Some(globals), Some(key)) => module_name(vm, globals, key),
         _ => Value::NONE,
     };
+    let rt = &mut vm.rt;
     // Each member named directly (a loop over `(field, value)` pairs dispatched every store
     // through `cell`'s match); the immediates need no barrier.
     function.globals.set(rt, function, globals);
@@ -458,6 +460,23 @@ pub fn new(
         .set(rt, function, rt.shared().consts.empty_tuple);
     notify(vm, FunctionEvent::Create, function, Value::UNBOUND);
     Ok(function)
+}
+
+/// `globals['__name__']`, the module of a function [`new`] makes. The entry index is cached
+/// under the dict's keys version ([`Interpreter::function_module`], which pins it), so
+/// closures made over and over in one module need no probe.
+fn module_name(vm: &mut VmThread, globals: Gc<Dict>, key: Gc<Str>) -> Value {
+    let (cached, index) = vm.interpreter().function_module.get();
+    if cached != 0 && cached == globals.keys_version.get() {
+        // SAFETY: `index` came from `str_entry_index` on the dict whose nonzero keys
+        // version still matches.
+        return unsafe { dict::value_at(globals, index) };
+    }
+    let Some(index) = dict::str_entry_index(globals, key) else { return Value::NONE };
+    let version = dict::keys_version(&mut vm.rt, globals);
+    vm.interpreter().function_module.set((version, index));
+    // SAFETY: a fresh index of this unchanged dict.
+    unsafe { dict::value_at(globals, index) }
 }
 
 /// Stores a value member behind the barrier; `__defaults__`, `__kwdefaults__` and

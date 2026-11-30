@@ -523,6 +523,9 @@ pub struct Interpreter {
     pub(crate) js_field: Cell<NameSlot>,
     /// Own data slots of versioned ordinary JS dictionaries, shared by all named reads.
     pub(crate) js_named: core::cell::OnceCell<Box<[Cell<NameSlot>]>>,
+    /// The keys version of the globals a function was last made with and the entry index of
+    /// their `__name__` (`function::new`); version 0 proves nothing.
+    pub(crate) function_module: Cell<(u32, u32)>,
     /// Versioned proof of the inner protocol of a fresh, dense JS array binding.
     pub(crate) js_array_binding: Cell<crate::js_runtime::ArrayBindingGuard>,
     /// Per native iterator family (`NativeKind` order), the prototype's keys version and
@@ -692,6 +695,7 @@ impl Interpreter {
             name_cache: [const { Cell::new(NameSlot::EMPTY) }; NAME_SLOTS],
             js_field: Cell::new(NameSlot::EMPTY),
             js_named: core::cell::OnceCell::new(),
+            function_module: Cell::new((0, 0)),
             js_array_binding: Cell::default(),
             js_native_next: Default::default(),
             js_native_self: Default::default(),
