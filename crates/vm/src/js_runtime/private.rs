@@ -135,6 +135,14 @@ pub fn trace_slot(slot: usize, obj: Value, token: Value) -> Option<(Value, i64, 
     Some((brand.entries, offset, value))
 }
 
+/// The weak table of the brand `token` holding `obj`'s record among its hashed entries, and
+/// the offsets of what a trace's probe of them reads (`weak_collections::hashed_slots`).
+pub fn trace_hashed(obj: Value, token: Value) -> Option<(Value, i64, i64)> {
+    let brand = native::get::<Brand>(&token)?;
+    let (base, shift) = weak_collections::hashed_slots(brand.entries, obj)?;
+    Some((brand.entries, base, shift))
+}
+
 /// The weak table of the brand `token` holding `obj`'s record, when `obj` has one: a trace
 /// guards the brand, then reads elements of the record [`trace_record`] finds.
 pub fn trace_table(obj: Value, token: Value) -> Option<Value> {

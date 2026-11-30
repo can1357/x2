@@ -1210,11 +1210,17 @@ fn private_element(
     use crate::ir::ops::{XLOAD_VALUE, XLOAD_WIDTH};
     let Some(table) = vm::js_runtime::private_table(receiver, token) else { return Ok(None) };
     guard_identity(rec, brand, token)?;
+    let hashed = vm::js_runtime::private_hashed(receiver, token);
     let table = rec.kobj(table)?;
     let object = rec.boxed(object)?;
-    let record = helpers::call(rec, helpers::members::JS_PRIVATE_RECORD, &[table, object])?;
-    let missing = rec.kval(Value::MISSING)?;
-    rec.guard(IrOp::NE, record, missing)?;
+    let record = if let Some((_, base, shift)) = hashed {
+        hashed_record(rec, table, object, base, shift)?
+    } else {
+        let record = helpers::call(rec, helpers::members::JS_PRIVATE_RECORD, &[table, object])?;
+        let missing = rec.kval(Value::MISSING)?;
+        rec.guard(IrOp::NE, record, missing)?;
+        record
+    };
     let record = rec.emit(IrOp::UNBOX, IrType::TUPLE.guarded(), record.0, 0)?;
     let items = rec.emit(IrOp::FREF, IrType::PTR, record.0, Field::TupleItem0 as u16)?;
     let byte = rec.ki64((slot * 8) as i64)?;
@@ -1224,6 +1230,54 @@ fn private_element(
     let absent = rec.kval(Value::UNBOUND)?;
     rec.guard(IrOp::NE, element, absent)?;
     Ok(Some(element))
+}
+
+/// The value of `object`'s entry in the weak table `table` read in place, as
+/// `weak_collections::Entries::find` finds it when the entry is in its home slot or the next
+/// one: the slots' address and shift (at byte offsets `base` and `shift` of the table) give
+/// the home slot of `object`'s bits; a receiver further along exits.
+fn hashed_record(rec: &mut Recorder, table: IrRef, object: IrRef, base: i64, shift: i64) -> RecResult<IrRef> {
+    use crate::ir::ops::{XLOAD_VALUE, XLOAD_WIDTH, conv_mode};
+    // Inserting reallocates the slots and a collection moves entries back along their runs:
+    // the loads are ordinary ones, which a store or a call that may store kills.
+    let header = rec.emit(IrOp::FREF, IrType::PTR, table.0, Field::HdrType as u16)?;
+    let field = |rec: &mut Recorder, offset: i64, ty: IrType, width: u16| -> RecResult<IrRef> {
+        let byte = rec.ki64(offset)?;
+        let at = rec.emit(IrOp::ADD, IrType::PTR, header.0, byte.0)?;
+        rec.emit(IrOp::XLOAD, ty, at.0, width)
+    };
+    // No slots until the first insertion: shift 0 then, and never again after.
+    let shift = field(rec, shift, IrType::U32, 2)?;
+    let zero = access::k32(rec, 0)?;
+    rec.guard(IrOp::NE, shift, zero)?;
+    let slots = field(rec, base, IrType::PTR, 3)?;
+    let shift = rec.emit(IrOp::CONV, IrType::I64, shift.0, conv_mode(IrType::U32, IrType::I64))?;
+    let key = rec.emit(IrOp::CONV, IrType::I64, object.0, conv_mode(IrType::VAL, IrType::I64))?;
+    let four = rec.ki64(4)?;
+    let golden = rec.ki64(0x9E37_79B9_7F4A_7C15_u64.cast_signed())?;
+    let scaled = rec.emit(IrOp::BSHR, IrType::I64, key.0, four.0)?;
+    let scaled = rec.emit(IrOp::MUL, IrType::I64, scaled.0, golden.0)?;
+    let home = rec.emit(IrOp::BSHR, IrType::I64, scaled.0, shift.0)?;
+    let slot = |rec: &mut Recorder, index: IrRef| -> RecResult<IrRef> {
+        let byte = rec.emit(IrOp::BSHL, IrType::I64, index.0, four.0)?;
+        rec.emit(IrOp::ADD, IrType::PTR, slots.0, byte.0)
+    };
+    let at_home = slot(rec, home)?;
+    let first = rec.emit(IrOp::XLOAD, IrType::I64, at_home.0, 3)?;
+    let one = rec.ki64(1)?;
+    let ones = rec.ki64(-1)?;
+    let mask = rec.emit(IrOp::BSHR, IrType::I64, ones.0, shift.0)?;
+    let next = rec.emit(IrOp::ADD, IrType::I64, home.0, one.0)?;
+    let next = rec.emit(IrOp::BAND, IrType::I64, next.0, mask.0)?;
+    let at_first = rec.emit(IrOp::CMPEQ, IrType::BOOL, first.0, key.0)?;
+    let pair = rec.emit(IrOp::CARG, IrType::NIL, home.0, next.0)?;
+    let index = rec.emit(IrOp::SELECT, IrType::I64, at_first.0, pair.0)?;
+    let at = slot(rec, index)?;
+    let stored = rec.emit(IrOp::XLOAD, IrType::I64, at.0, 3)?;
+    rec.guard(IrOp::EQ, stored, key)?;
+    let eight = rec.ki64(8)?;
+    let value = rec.emit(IrOp::ADD, IrType::PTR, at.0, eight.0)?;
+    rec.emit(IrOp::XLOAD, IrType::VAL, value.0, XLOAD_WIDTH | XLOAD_VALUE)
 }
 
 /// Pins the function and guards its current code and defaults.

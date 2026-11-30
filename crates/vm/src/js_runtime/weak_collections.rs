@@ -43,11 +43,15 @@ const STORAGE: u32 = 0;
 /// Entries by the `Value` bits of their heap-object key: open addressing with linear probing
 /// and backward-shift deletion, so a lookup (a private read's per-receiver record) is a
 /// multiply, a shift and a scan of adjacent slots, inlined at its caller, and removal leaves
-/// no tombstones. Never more than three quarters full.
+/// no tombstones. Never more than half full, so most entries are in their home slot or the
+/// next, where compiled code probes them.
 #[derive(Default)]
 struct Entries {
     /// `(key bits, value)`; `EMPTY` keys are free. A power of two long, or empty.
     slots: Box<[(u64, Value)]>,
+    /// The address of the first of `slots`, 0 while there are none: what a compiled probe
+    /// reads ([`hashed_slots`]).
+    base: usize,
     /// `64 - log2(slots.len())`: a hash's top bits pick the home slot.
     shift: u32,
     len: usize,
@@ -100,7 +104,7 @@ impl Entries {
             }
             return replace;
         }
-        if (self.len + 1) * 4 > self.slots.len() * 3 {
+        if (self.len + 1) * 2 > self.slots.len() {
             self.grow();
         }
         let mask = self.slots.len() - 1;
@@ -116,6 +120,7 @@ impl Entries {
     fn grow(&mut self) {
         let size = (self.slots.len() * 2).max(8);
         let old = core::mem::replace(&mut self.slots, vec![(EMPTY, Value::NONE); size].into_boxed_slice());
+        self.base = self.slots.as_ptr().addr();
         self.shift = 64 - size.trailing_zeros();
         let mask = size - 1;
         for &(key, value) in old.iter().filter(|(key, _)| *key != EMPTY) {
@@ -353,6 +358,27 @@ pub(super) fn single_slot(map: Value, key: Value) -> Option<(i64, Value)> {
     let [seen, value] = table.single.get();
     (seen == key && !key.is_unbound() && table.entries.borrow().is_empty())
         .then(|| ((table.single.as_ptr().addr() - map.addr()) as i64, value))
+}
+
+/// The offsets in this nonmoving native object of the fields a compiled probe of its entries
+/// reads, the slots' address and the shift ([`Entries::home`]), when `key` is one of the
+/// entries, in its home slot or the next (where the probe looks). The slots only ever grow:
+/// once allocated, they are never empty again.
+pub(super) fn hashed_slots(map: Value, key: Value) -> Option<(i64, i64)> {
+    let table = native::get::<WeakTable>(&map)?;
+    {
+        let entries = table.entries.borrow();
+        let bits = key.to_bits();
+        let at = entries.find(bits)?;
+        let home = entries.home(bits);
+        if at != home && at != (home + 1) & (entries.slots.len() - 1) {
+            return None;
+        }
+    }
+    let entries = table.entries.as_ptr();
+    // SAFETY: field addresses of the live entries; nothing is read.
+    let (base, shift) = unsafe { ((&raw const (*entries).base).addr(), (&raw const (*entries).shift).addr()) };
+    Some(((base - map.addr()) as i64, (shift - map.addr()) as i64))
 }
 
 /// Number of live identities in a runtime-owned weak table. Used to bound the

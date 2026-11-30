@@ -510,6 +510,7 @@ fn fill(
 /// `globals['__name__']`, the module of a function [`new`] makes. The entry index is cached
 /// under the dict's keys version ([`Interpreter::function_module`], which pins it), so
 /// closures made over and over in one module need no probe.
+#[inline(always)]
 fn module_name(vm: &mut VmThread, globals: Gc<Dict>, key: Gc<Str>) -> Value {
     let (cached, index) = vm.interpreter().function_module.get();
     if cached != 0 && cached == globals.keys_version.get() {

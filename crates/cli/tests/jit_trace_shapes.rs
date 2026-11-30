@@ -677,15 +677,22 @@ fn javascript_template_parts_convert_and_pad_as_node_does() {
         "no string build in the traces"
     );
 }
-/// Object spread, rest and literal definition, private writes, `new` of a class constructor
-/// that reads `arguments`, and native leaves all record inside inlined frames.
+/// Object spread, rest and literal definition, private writes and reads, `new` of a class
+/// constructor that reads `arguments`, and native leaves all record inside inlined frames.
 #[test]
 fn javascript_inline_intrinsics() {
     let program = data!("jit_shape_js_inline_intrinsics.js");
     let listing = ir_listing(program);
-    for helper in ["js_original_arguments", "js_native_four", "js_private_record", "js_numeric_leaf"] {
+    for helper in ["js_original_arguments", "js_native_four", "js_numeric_leaf"] {
         assert!(listing.contains(&format!("call:{helper}")), "missing {helper}\n{listing}");
     }
+    // A private read finds the record through the helper or probes the brand's table in
+    // place, hashing the receiver with the table's multiplier.
+    let probe = format!("KI64 {}", 0x9E37_79B9_7F4A_7C15_u64.cast_signed());
+    assert!(
+        listing.contains("call:js_private_record") || listing.contains(&probe),
+        "no private record lookup\n{listing}"
+    );
 }
 
 /// Small numeric diamonds record both arms: values merge with SELECT (floats, ints, bools)
