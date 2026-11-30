@@ -240,9 +240,14 @@ pub struct Binding<'p> {
     pub capture: Option<std::num::NonZeroU32>,
     /// A captured loop-head binding whose fresh cell can be deferred until escape.
     pub lazy_cell: bool,
-    /// A captured parameter that nothing writes after its function's entry: its owner keeps
+    /// A captured binding no closure can see change: a parameter nothing writes after its
+    /// function's entry, or a `const` every capturing closure is made after. Its owner keeps
     /// it in its slot and closures hold its value (`CellSource::Value`), not a cell.
     pub by_value: bool,
+    /// For a `const` of a declaration statement in a block or body (not a loop head or a
+    /// `switch` case), the end of that statement: closures made after it see the value.
+    /// 0 otherwise.
+    pub init_end: u32,
     /// Whether it lives in the module namespace (`LOAD_GLOBAL`/`STORE_GLOBAL`).
     pub global: bool,
     /// Extra module globals every store to it also writes (`export { a as b }`).
@@ -268,8 +273,12 @@ pub struct FuncScope {
     /// This body can inspect locals dynamically (eval/debugger), including code from
     /// a constructor's instance initializers when it runs those at `super()` in an arrow.
     pub keep_all_locals: bool,
-    /// Every formal parameter is a plain identifier, without a default or `...rest`.
-    pub simple_params: bool,
+    /// No closure is made while the parameters are bound (in a default or a pattern).
+    pub closure_free_params: bool,
+    /// The function's source start (0 for scopes without their own syntax node).
+    pub start: u32,
+    /// A function declaration, made when its scope is entered.
+    pub hoisted: bool,
     /// The `this` binding, in slot `base()`, when the function has one.
     pub this_binding: Option<BindingId>,
     /// The original arguments, materialized only when the implicit binding is referenced.
@@ -781,6 +790,8 @@ struct Analyzer<'p> {
     /// shadowing over-approximates). A parameter none of whose function's code writes it
     /// is captured by value.
     writes: Vec<(FuncId, Cow<'p, str>)>,
+    /// Hoisting the declarations of a `switch`'s cases.
+    hoisting_cases: bool,
     error: Option<CompileError>,
     /// The exported member names of every block of each namespace binding: a block reads
     /// and writes the other blocks' exports as properties of the namespace object.
@@ -837,6 +848,7 @@ impl<'p> Analyzer<'p> {
             script,
             deferred_const_uses,
             writes: Vec::new(),
+            hoisting_cases: false,
             error: None,
             ns_exports: FastMap::default(),
             enum_members: FastMap::default(),
@@ -869,7 +881,9 @@ impl<'p> Analyzer<'p> {
             is_async,
             is_generator,
             keep_all_locals: false,
-            simple_params: false,
+            closure_free_params: false,
+            start: 0,
+            hoisted: false,
             this_binding: None,
             arguments: None,
             new_target: None,
@@ -999,6 +1013,7 @@ impl<'p> Analyzer<'p> {
             capture: None,
             lazy_cell: false,
             by_value: false,
+            init_end: 0,
             global: false,
             mirrors: Vec::new(),
             ns_mirror: None,
@@ -1412,15 +1427,17 @@ impl<'p> Analyzer<'p> {
 
     fn hoist_lexical_stmt(&mut self, stmt: &'p Stmt<'p>, exported: bool) {
         match stmt {
-            Stmt::VarDecl { kind, decls, .. } if *kind != VarKind::Var => {
+            Stmt::VarDecl { kind, decls, span } if *kind != VarKind::Var => {
                 let kind = if kind.is_const() {
                     BindKind::Const
                 } else {
                     BindKind::Let
                 };
+                let init_end = if kind == BindKind::Const && !self.hoisting_cases { span.end } else { 0 };
                 for decl in *decls {
                     visit_pattern_names(&decl.pat, &mut |name| {
-                        self.declare(name, kind, exported);
+                        let binding = self.declare(name, kind, exported);
+                        self.t.bindings[binding].init_end = init_end;
                     });
                 }
             }
@@ -1604,6 +1621,12 @@ impl<'p> Analyzer<'p> {
     }
 
     fn params(&mut self, func: FuncId, params: &'p [Param<'p>]) {
+        let funcs = self.t.funcs.len();
+        self.bind_params(func, params);
+        self.t.funcs[func].closure_free_params = self.t.funcs.len() == funcs;
+    }
+
+    fn bind_params(&mut self, func: FuncId, params: &'p [Param<'p>]) {
         let mut patterns = Vec::new();
         let mut has_initializers = false;
         self.t.funcs[func].params.reserve(params.len() - usize::from(params.last().is_some_and(|p| p.is_rest)));
@@ -1625,8 +1648,6 @@ impl<'p> Analyzer<'p> {
                 scope.params.push(binding);
             }
         }
-        let scope = &mut self.t.funcs[func];
-        scope.simple_params = patterns.is_empty() && !has_initializers && scope.rest.is_none();
         if patterns.is_empty() && !has_initializers {
             return;
         }
@@ -1673,6 +1694,7 @@ impl<'p> Analyzer<'p> {
         is_generator: bool,
     ) -> FuncId {
         let func = self.new_func(kind, is_async, is_generator);
+        self.t.funcs[func].start = key;
         self.t.func_of.insert(key, func);
         if kind.always_this() {
             self.ensure_this(func);
@@ -2138,7 +2160,7 @@ impl<'p> Analyzer<'p> {
                 self.var_decls(decls);
             }
             Stmt::FuncDecl(decl) => {
-                self.function(
+                let func = self.function(
                     FuncKind::Function,
                     decl.span.start,
                     decl.params,
@@ -2146,6 +2168,7 @@ impl<'p> Analyzer<'p> {
                     decl.is_async,
                     decl.is_generator,
                 );
+                self.t.funcs[func].hoisted = true;
             }
             Stmt::ClassDecl(decl) => self.class(
                 decl.span.start,
@@ -2286,9 +2309,12 @@ impl<'p> Analyzer<'p> {
                     FrameKey::Block(BlockKey::Switch(span.start)),
                     ExportTarget::None,
                 );
+                // A case can run without the declarations of the cases before it.
+                self.hoisting_cases = true;
                 for case in *cases {
                     self.hoist_lexical(case.body);
                 }
+                self.hoisting_cases = false;
                 for case in *cases {
                     if let Some(test) = &case.test {
                         self.expr(test);
@@ -2383,7 +2409,7 @@ impl<'p> Analyzer<'p> {
             ExportDecl::Named { .. } | ExportDecl::All { .. } | ExportDecl::Declare(_) => {}
             ExportDecl::DefaultExpr(expr) => self.expr(expr),
             ExportDecl::DefaultFunc(func) => {
-                self.function(
+                let func = self.function(
                     FuncKind::Function,
                     func.span.start,
                     func.params,
@@ -2391,6 +2417,8 @@ impl<'p> Analyzer<'p> {
                     func.is_async,
                     func.is_generator,
                 );
+                // Made on entry to the module, as a declaration is.
+                self.t.funcs[func].hoisted = true;
             }
             ExportDecl::DefaultClass(class) => self.class(
                 class.span.start,
@@ -2836,11 +2864,14 @@ impl<'p> Analyzer<'p> {
 
     // ── captures and slots ──────────────────────────────────────────────────────
 
-    /// Marks the captured parameters closures may hold by value ([`Binding::by_value`]): of
-    /// a function whose parameters are all plain identifiers, without `arguments` (whose
-    /// elements alias them) and without code that inspects locals dynamically anywhere in it,
-    /// a parameter declared once that no code of the function or of a function nested in it
-    /// may write ([`Analyzer::writes`]).
+    /// Marks the captured bindings closures may hold by value ([`Binding::by_value`]), of a
+    /// function without code that inspects locals dynamically anywhere in it:
+    /// - a parameter declared once that no code of the function or of a function nested in it
+    ///   may write ([`Analyzer::writes`]), when the function has no `arguments` (whose
+    ///   elements alias the parameters) and makes no closure while binding them;
+    /// - a `const` ([`Binding::init_end`]) whose capturing closures, the functions nested
+    ///   directly in its owner that capture it, all start after its declaration and none is a
+    ///   hoisted function declaration: each is made after the value is there.
     fn settle_by_value(&mut self) {
         let funcs = &self.t.funcs;
         let mut dynamic = vec![false; funcs.len()];
@@ -2851,27 +2882,28 @@ impl<'p> Analyzer<'p> {
                 current = funcs[func].parent;
             }
         }
+        let eligible = |binding: &Binding<'p>| {
+            binding.capture.is_some()
+                && !binding.lazy_cell
+                && !binding.global
+                && binding.mirrors.is_empty()
+                && binding.ns_mirror.is_none()
+                && !dynamic[binding.owner]
+        };
         let mut candidates: FastMap<(FuncId, &str), BindingId> = FastMap::default();
         for (id, scope) in funcs.iter().enumerate() {
-            if !scope.simple_params || scope.arguments.is_some() || dynamic[id] {
+            if !scope.closure_free_params || scope.arguments.is_some() || dynamic[id] {
                 continue;
             }
             for &param in &scope.params {
                 let entry = &self.t.bindings[param];
                 if entry.kind == BindKind::Param
-                    && entry.capture.is_some()
-                    && !entry.lazy_cell
-                    && !entry.global
-                    && entry.mirrors.is_empty()
-                    && entry.ns_mirror.is_none()
+                    && eligible(entry)
                     && scope.params.iter().filter(|&&other| other == param).count() == 1
                 {
                     candidates.insert((id, entry.name.as_ref()), param);
                 }
             }
-        }
-        if candidates.is_empty() {
-            return;
         }
         for (func, name) in &self.writes {
             let mut current = Some(*func);
@@ -2880,11 +2912,25 @@ impl<'p> Analyzer<'p> {
                 current = funcs[func].parent;
             }
         }
-        let chosen: Vec<BindingId> = candidates.into_values().collect();
+        let mut chosen: Vec<BindingId> = candidates.into_values().collect();
+        let mut consts: FastMap<BindingId, bool> = FastMap::default();
+        for scope in funcs {
+            let Some(parent) = scope.parent else { continue };
+            for &binding in &scope.free {
+                let entry = &self.t.bindings[binding];
+                if entry.owner != parent || entry.kind != BindKind::Const || entry.init_end == 0 || !eligible(entry) {
+                    continue;
+                }
+                let after = !scope.hoisted && scope.start >= entry.init_end;
+                consts.entry(binding).and_modify(|ok| *ok &= after).or_insert(after);
+            }
+        }
+        chosen.extend(consts.into_iter().filter_map(|(binding, ok)| ok.then_some(binding)));
         for binding in chosen {
             self.t.bindings[binding].by_value = true;
         }
     }
+
 
     fn finish(mut self) -> ScopeTable<'p> {
         // A cell required by an early closure stays observable through Python's

@@ -236,7 +236,7 @@ fn shape(rec: &Recorder, insn: &Insn, method: &str, js: bool) -> Option<Shape> {
     let load = if js { Op::JS_LOAD_METHOD } else { Op::LOAD_METHOD };
     if js && next.op == Op::LOAD_CELL && next.a != left {
         let index = next.d as usize;
-        if !matches!(code.cells().get(index)?.source, compiler::CellSource::Closure(_)) {
+        if !matches!(code.cells().get(index)?.source, compiler::CellSource::Closure(_) | compiler::CellSource::Value(_)) {
             return None;
         }
         let consumer = decode(code, next.next)?;

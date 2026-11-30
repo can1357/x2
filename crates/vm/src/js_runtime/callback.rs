@@ -74,7 +74,8 @@ struct Inline {
 enum Other {
     /// The enclosing scope's binding, rooted by the callback's closure tuple.
     Cell(Gc<ClosureCell>),
-    /// A constant of the callback's code, which the code keeps alive.
+    /// A constant of the callback's code or a value it captured, which the code or the
+    /// callback's closure tuple keeps alive.
     Constant(Value),
 }
 
@@ -175,11 +176,17 @@ impl Inline {
         }
     }
 
-    /// The closure cell the `LOAD_CELL` `load` of `function` reads.
+    /// What the `LOAD_CELL` `load` of `function` reads: a closure cell, or a captured value
+    /// (never changing, so a constant).
     fn cell(function: Gc<Function>, code: Gc<Code>, load: Ins) -> Option<Other> {
-        let CellSource::Closure(index) = code.cells().get(load.d())?.source else { return None };
         let closure = Gc::<Tuple>::exact(function.closure())?;
-        Some(Other::Cell(Gc::<ClosureCell>::downcast(tuple::item_at(closure, index as usize)?)?))
+        match code.cells().get(load.d())?.source {
+            CellSource::Closure(index) => {
+                Some(Other::Cell(Gc::<ClosureCell>::downcast(tuple::item_at(closure, index as usize)?)?))
+            }
+            CellSource::Value(index) => Some(Other::Constant(tuple::item_at(closure, index as usize)?)),
+            CellSource::Slot(_) | CellSource::LazySlot(_) => None,
+        }
     }
 
     /// The body's result for the first argument `x`, or `None` when the read or the

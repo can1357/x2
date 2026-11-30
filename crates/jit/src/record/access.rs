@@ -4485,6 +4485,14 @@ fn captured_value(rec: &mut Recorder, index: usize) -> RecResult<Option<IrRef>> 
 /// A cell read participating in a fused group. Do not stage the LOAD_CELL
 /// destination: all guards still resume before the original producer.
 pub(super) fn captured_operand(rec: &mut Recorder, index: usize, ty: IrType) -> RecResult<IrRef> {
+    if let Some(value) = captured_value(rec, index)? {
+        // A captured value is the operand, checked as `ty` when it is still boxed.
+        return match rec.ty(value).base() {
+            base if base == ty.base() => Ok(value),
+            IrType::VAL => rec.emit(IrOp::UNBOX, ty.guarded(), value.0, 0),
+            _ => Err(Abort("captured value of another type")),
+        };
+    }
     let Some((cell, _)) = cell_ref(rec, index, true)? else {
         return Err(Abort("fused operation lost its capture"));
     };

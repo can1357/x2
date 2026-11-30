@@ -82,7 +82,7 @@ use std::sync::Arc;
 use abi::{GcHeader, Ins, ObjKind, Op, St, Thread, Value};
 use compiler::cache::{Blob, CachedStr, ConstView, NarrowPosition, Record, Records, UnitView};
 use compiler::{
-    CallSite, CellDesc, CellSource, CodeFlags, CodeUnit, ConstIdx, Constant, ExceptionEntry,
+    CallSite, CellDesc, CodeFlags, CodeUnit, ConstIdx, Constant, ExceptionEntry,
     FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, LiveCode, LiveSets, Location, NameIdx,
     PositionEntry,
 };
@@ -1168,7 +1168,7 @@ impl Code {
 
     /// The number of closure cells from the loaded table or its deferred input.
     pub fn free_count(&self) -> usize {
-        let is_free = |cell: CellDesc| matches!(cell.source, CellSource::Closure(_));
+        let is_free = |cell: CellDesc| cell.source.closure_entry().is_some();
         let pending = self.pending.get();
         if let Some(unit) = self.pending_unit() {
             return unit

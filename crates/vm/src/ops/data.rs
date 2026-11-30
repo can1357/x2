@@ -124,6 +124,14 @@ fn contents(raw: Value, lazy: Option<usize>) -> Value {
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn LOAD_CELL(st: &mut St, o: impl Operands) -> Ctl {
+    // A captured value is the value: never empty, read with no further test.
+    // SAFETY: D is a verified U operand and A a verified register.
+    unsafe {
+        if let CellSource::Value(index) = running_code(st).cells().get_unchecked(o.d()).source {
+            st.w(o.a(), closure_entry(st, index));
+            return Ctl::Next;
+        }
+    }
     // SAFETY: D is a verified U operand.
     let (raw, lazy) = unsafe { resolve_cell(st, o.d()) };
     let value = contents(raw, lazy);

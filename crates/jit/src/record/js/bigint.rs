@@ -250,7 +250,7 @@ fn register_product(rec: &mut Recorder, producer: &Insn, a: IrRef, b: IrRef) {
         let index = next.d as usize;
         if next.a == producer.a || op.op != Op::JS_BINOP || op.c != next.a
             || !rec.code().cells().get(index).is_some_and(|d| matches!(d.source,
-                compiler::CellSource::Slot(_) | compiler::CellSource::Closure(_)))
+                compiler::CellSource::Slot(_) | compiler::CellSource::Closure(_) | compiler::CellSource::Value(_)))
         {
             return;
         }

@@ -932,11 +932,12 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// Gives every captured binding of `bindings` owned here a fresh, empty cell.
+    /// Gives every captured binding of `bindings` owned here a fresh, empty cell (none for
+    /// one captured by value, which stays in its slot).
     pub(crate) fn fresh_cells(&mut self, bindings: &[BindingId]) {
         for &binding in bindings {
             let entry = &self.t.bindings[binding];
-            if entry.capture.is_some() && !entry.global && entry.owner == self.func() {
+            if entry.capture.is_some() && !entry.by_value && !entry.global && entry.owner == self.func() {
                 let slot = Reg::new(entry.slot);
                 let flags = if entry.lazy_cell { MAKE_CELL_LAZY_EMPTY } else { 0 };
                 self.e().ad(Op::MAKE_CELL, slot, Flags(flags));

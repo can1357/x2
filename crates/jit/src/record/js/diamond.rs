@@ -790,25 +790,28 @@ fn global(rec: &mut Recorder, state: &mut State, insn: &Insn) -> RecResult<bool>
     Ok(true)
 }
 
-/// `LOAD_CELL` of a closure or frame cell, through the ordinary load: its contents (a callee).
+/// `LOAD_CELL` of a closure or frame cell or a captured value, through the ordinary load: its
+/// contents (a callee).
 fn cell(rec: &mut Recorder, state: &mut State, insn: &Insn) -> RecResult<bool> {
     let code = rec.code();
     let Some(desc) = code.cells().get(insn.d as usize).copied() else {
         return Ok(false);
     };
-    let cell = match desc.source {
-        CellSource::Slot(slot) if !state.slots.iter().any(|w| w.0 == slot as usize) => rec.value(slot as usize),
-        CellSource::Closure(entry) => {
-            // SAFETY: every running frame's header holds an exact function.
-            let function = unsafe { frame_function(access::frame_function_value(rec)) };
-            match Gc::<Tuple>::exact(function.closure()).and_then(|closure| tuple::item_at(closure, entry as usize)) {
-                Some(cell) => cell,
-                None => return Ok(false),
-            }
-        }
-        _ => return Ok(false),
+    let entry = |rec: &Recorder, entry: u32| {
+        // SAFETY: every running frame's header holds an exact function.
+        let function = unsafe { frame_function(access::frame_function_value(rec)) };
+        Gc::<Tuple>::exact(function.closure()).and_then(|closure| tuple::item_at(closure, entry as usize))
     };
-    let Some(value) = Gc::<vm::cell::ClosureCell>::downcast(cell).map(|cell| cell.get()) else {
+    let contents = |cell: Option<Value>| cell.and_then(Gc::<vm::cell::ClosureCell>::downcast).map(|cell| cell.get());
+    let value = match desc.source {
+        CellSource::Slot(slot) if !state.slots.iter().any(|w| w.0 == slot as usize) => {
+            contents(Some(rec.value(slot as usize)))
+        }
+        CellSource::Closure(index) => contents(entry(rec, index)),
+        CellSource::Value(index) => entry(rec, index),
+        _ => None,
+    };
+    let Some(value) = value else {
         return Ok(false);
     };
     if value.is_unbound() {

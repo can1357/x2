@@ -341,7 +341,7 @@ impl<'a> Cx<'a> {
         let func = self.func();
         t.blocks.get(&key).into_iter().flatten().filter_map(move |&id| {
             let b = &t.bindings[id];
-            (b.owner == func && b.capture.is_none() && !b.global && b.ns_mirror.is_none()
+            (b.owner == func && (b.capture.is_none() || b.by_value) && !b.global && b.ns_mirror.is_none()
                 && b.mirrors.is_empty()
                 && matches!(b.kind, scope::BindKind::Let | scope::BindKind::Const | scope::BindKind::Class | scope::BindKind::Function))
                 .then_some(b.slot)
