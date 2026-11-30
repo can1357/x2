@@ -620,6 +620,14 @@ module.
   `Abort` re-arms the anchor's hot counter from a 64-slot penalty cache: 72 at the first
   abort, then doubled plus 4 random bits, blacklisted above 60000 (LuaJIT `penalty_pc`).
   Blacklisting is an address set plus a counter of 65535; no bytecode changes.
+- That per-anchor and per-code state (penalties, blacklist, retirements, waits, nests, the
+  failure budgets, the baseline tier's refusals) is keyed by addresses, so it goes when its
+  code object dies: every way into it notes the code (`Engine::note_code`), and each
+  collection's `sweep_weak` forgets the state of noted codes it finds dead, before their
+  memory can hold a new code object (at once, or at the next `note_code` while the state is
+  in use). A new code object at a dead one's address starts afresh: 300 fresh copies of a
+  module take the same path, where 170 of them once inherited a dead copy's penalties.
+  Anchors root their code and never go this way.
 - `install_trace(spec, assemble)` (`TraceSpec`: code, anchor, kind) patches the anchor first
   (refusals leave nothing), runs the assembler in the reservation with the new trace id (it
   returns `Placed`: buffer offsets of the first byte and the entry, the offset of exit stub

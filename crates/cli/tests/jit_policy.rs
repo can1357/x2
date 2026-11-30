@@ -1,8 +1,9 @@
 //! Trace-engine policy under `--jit=on` (docs/contracts/jit.md §10.5): loops that run while a
 //! module is being imported wait, a loop's first trip in its code's first activation waits, a
 //! loop over a chain of generators deeper than its trace is given up instead of being unrolled
-//! through side traces, code a running trace's helper calls records, and a JavaScript loop
-//! whose hot count spreads over much allocation does not record.
+//! through side traces, code a running trace's helper calls records, a fresh code object at
+//! a dead one's address starts with none of its loop state, and a JavaScript loop whose hot
+//! count spreads over much allocation does not record.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -386,6 +387,60 @@ for (let action = 0; action < 40; action++) {
 }
 console.log(sum, hot(20000));
 ";
+
+/// A module whose import runs a loop that ends one pass after its first trip at
+/// `--jit-hotloop=20`.
+const ENDING: &str = "\
+def table(n):
+    t = 0
+    for i in range(n):
+        t += (i * 7) & 15
+    return t
+RESULT = table(21)
+";
+
+/// Loads 300 fresh copies of `x2_policy_ending`, collecting now and then so that dead copies'
+/// code objects are freed and their memory reused by later ones.
+const COPIES: &str = "\
+import gc, importlib.util, sys
+sys.path.insert(0, sys.argv[1])
+spec = importlib.util.find_spec('x2_policy_ending')
+total = 0
+for copy in range(300):
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    total += module.RESULT
+    del module
+    if copy % 10 == 0:
+        gc.collect()
+print(total)
+";
+
+/// Per-anchor state (penalties, the count of recordings that left a loop) belongs to a code
+/// object: a fresh copy allocated where a dead one was takes the same path as the first copy,
+/// instead of inheriting the dead one's penalties (170 of 300 copies used to, 10 of them
+/// blacklisted at once).
+#[test]
+fn a_fresh_code_object_does_not_inherit_a_dead_ones_loop_state() {
+    let dir = scratch("copies");
+    std::fs::write(dir.join("x2_policy_ending.py"), ENDING).expect("write the module");
+    let script = dir.join("copies.py");
+    std::fs::write(&script, COPIES).expect("write the script");
+    let output = Command::new(env!("CARGO_BIN_EXE_x2"))
+        .args(["--jit=on", "--jit-hotloop=20", "--jit-dump=trace"])
+        .arg(&script)
+        .arg(&dir)
+        .env("PYTHONHASHSEED", "0")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .expect("run x2");
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "x2 failed: {stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "47400\n");
+    assert_eq!(stderr.matches(": loop ends").count(), 300, "every copy's loop ends alike: {stderr}");
+    assert!(!stderr.contains("(blacklisted)"), "no copy inherits a blacklisting penalty: {stderr}");
+}
 
 #[test]
 fn javascript_trips_spread_over_much_allocation_do_not_record() {

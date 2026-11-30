@@ -1886,6 +1886,19 @@ impl Tier {
         Some(state.runtime.map(|stubs| RuntimeBlock { stubs, start, len }))
     }
 
+    /// Drops the refusals and deferrals of the code objects at the addresses `dead` accepts
+    /// (dead ones: a new code object allocated there must not inherit them). False when the
+    /// tier's state is in use. Records root their code, which is never dead.
+    pub(crate) fn forget_codes(&self, dead: impl Fn(usize) -> bool) -> bool {
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            return false;
+        };
+        state.refused.retain(|&code| !dead(code));
+        state.deferred.retain(|&code, _| !dead(code));
+        state.refused_loops.retain(|&(code, _)| !dead(code));
+        true
+    }
+
     /// Reports the compiled code objects as collector roots (their records point into them).
     pub fn report_roots(&self, roots: &mut Roots<'_>) {
         let Ok(state) = self.state.try_borrow() else {

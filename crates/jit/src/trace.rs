@@ -1069,6 +1069,15 @@ impl Penalties {
             .map(|slot| slot.reason)
     }
 
+    /// Forgets the penalties of the anchors `keep` rejects (those of dead code objects).
+    pub fn retain(&mut self, keep: impl Fn(usize) -> bool) {
+        for slot in &mut self.slots {
+            if slot.anchor != 0 && !keep(slot.anchor) {
+                *slot = PenaltySlot { anchor: 0, value: 0, reason: Abort("") };
+            }
+        }
+    }
+
     /// Forgets every penalty (a full flush).
     pub const fn clear(&mut self) {
         *self = Self::new();

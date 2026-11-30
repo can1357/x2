@@ -265,6 +265,7 @@ fn compile_baseline(rt: &mut Rt, function: Value) -> Result<(), Fault> {
         if engine.flush_pending.get() {
             return Err(Fault::runtime("cannot compile baseline while a JIT flush is pending"));
         }
+        engine.note_code(code);
         let slot = tier
             .compile_now(engine, code)
             .ok_or_else(|| Fault::runtime("cannot compile baseline"))?;

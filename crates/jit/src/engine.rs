@@ -1021,6 +1021,78 @@ impl State {
     fn trace(&self, id: u32) -> Option<&Rc<Trace>> {
         self.traces.get(id.wrapping_sub(self.first_id) as usize)
     }
+
+    /// Drops what the state remembers of the dead code objects `dead` ([`KeyedCode`]): the
+    /// per-anchor and per-code entries keyed by the addresses they occupied, which a new code
+    /// object allocated there would otherwise inherit. Anchors, their armed stitches and the
+    /// codes that handed a nest their trips are kept: they root their code, which is live.
+    fn forget_codes(&mut self, dead: &DeadCodes) {
+        let gone = |pc: &usize| dead.holds_word(*pc);
+        self.penalties.retain(|anchor| !dead.holds_word(anchor));
+        self.blacklist.retain(|pc| !gone(pc));
+        self.retires.retain(|pc, _| !gone(pc));
+        self.retrains.retain(|pc, _| !gone(pc));
+        self.short_loops.retain(|pc| !gone(pc));
+        self.deferred.retain(|pc| !gone(pc));
+        self.nests.retain(|pc| !gone(pc));
+        self.no_nest.retain(|pc| !gone(pc));
+        self.failed_inner.retain(|pc, inner| !gone(pc) && !gone(inner));
+        self.no_apart.retain(|pc| !gone(pc));
+        self.handed.retain(|pc, _| !gone(pc));
+        self.nest_waits.retain(|pc, _| !gone(pc));
+        self.prompt.retain(|pc| !gone(pc));
+        self.stalled_stitches.retain(|pc| !gone(pc));
+        self.unprofitable.retain(|pc, _| !gone(pc));
+        self.left.retain(|pc, _| !gone(pc));
+        self.watched.retain(|pc, _| !gone(pc));
+        self.import_waits.retain(|pc, _| !gone(pc));
+        self.first_waits.retain(|pc| !gone(pc));
+        self.trip_clock.retain(|pc, _| !gone(pc));
+        self.productive.retain(|code| !dead.holds_code(*code));
+        self.failures.retain(|code, _| !dead.holds_code(*code));
+        self.barren.retain(|code| !dead.holds_code(*code));
+    }
+}
+
+/// A code object whose addresses key per-anchor or per-code engine state: its own address
+/// and its execution copy's words, `[words, words_end)` ([`Engine::note_code`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeyedCode {
+    /// The code object's address.
+    pub(crate) code: usize,
+    /// The execution copy's first word.
+    pub(crate) words: usize,
+    /// One past its last byte.
+    pub(crate) words_end: usize,
+}
+
+/// Code objects that died, ordered for lookups by address ([`State::forget_codes`]).
+pub(crate) struct DeadCodes {
+    /// Execution-copy ranges, by start (they never overlap).
+    words: Vec<(usize, usize)>,
+    /// Code object addresses, ascending.
+    codes: Vec<usize>,
+}
+
+impl DeadCodes {
+    fn new(dead: &[KeyedCode]) -> Self {
+        let mut words: Vec<(usize, usize)> = dead.iter().map(|code| (code.words, code.words_end)).collect();
+        words.sort_unstable();
+        let mut codes: Vec<usize> = dead.iter().map(|code| code.code).collect();
+        codes.sort_unstable();
+        Self { words, codes }
+    }
+
+    /// Whether `pc` lies in a dead code's execution copy.
+    pub(crate) fn holds_word(&self, pc: usize) -> bool {
+        let after = self.words.partition_point(|&(start, _)| start <= pc);
+        after.checked_sub(1).is_some_and(|at| pc < self.words[at].1)
+    }
+
+    /// Whether `code` is a dead code object's address.
+    pub(crate) fn holds_code(&self, code: usize) -> bool {
+        self.codes.binary_search(&code).is_ok()
+    }
 }
 
 /// The JIT engine of one interpreter; see the module docs.
@@ -1085,6 +1157,12 @@ pub struct Engine {
     /// Installs, aborts and compile time by code object address
     /// ([`JitEngine::code_counters`]); entries of dead code objects go in `sweep_weak`.
     pub(crate) code_counters: RefCell<WordMap<usize, CodeCounters>>,
+    /// The code objects whose addresses may key engine or baseline state, by code address
+    /// ([`Self::note_code`]); `sweep_weak` moves the dead ones to `dead_codes`.
+    pub(crate) keyed_codes: RefCell<WordMap<usize, KeyedCode>>,
+    /// Dead code objects whose state is still to be forgotten ([`Self::forget_dead_codes`]):
+    /// the state was in use when the collector found them dead.
+    pub(crate) dead_codes: RefCell<Vec<KeyedCode>>,
     /// The objects each trace depends on and the traces' validity cells (`crate::deps`).
     pub(crate) deps: crate::deps::Deps,
     /// The baseline tier (`--baseline`, docs/design/baseline-tier.md); its function-entry
@@ -1259,6 +1337,8 @@ impl Engine {
             recording_began: Cell::new(0),
             weak_flushes: Cell::new(0),
             code_counters: RefCell::new(WordMap::default()),
+            keyed_codes: RefCell::new(WordMap::default()),
+            dead_codes: RefCell::new(Vec::new()),
             deps: crate::deps::Deps::new(),
             baseline: None,
             events: crate::introspect::events::Queue::default(),
@@ -1480,6 +1560,7 @@ impl Engine {
         code: Gc<Code>,
         base: *mut Value,
     ) -> bool {
+        self.note_code(code);
         self.reclaim_baseline(vm, tier);
         let pc = code.at(0).addr();
         if self.flush_pending.get() {
@@ -1527,6 +1608,7 @@ impl Engine {
     /// the interpreter executes ENTER (so it can record), and an entry trace still owns
     /// word zero. A trace at word one, e.g. a loop, also takes precedence.
     fn install_floor(&self, vm: &VmThread, tier: &crate::baseline::Tier, code: Gc<Code>) -> bool {
+        self.note_code(code);
         if !self.recording_allowed.get() || self.flush_pending.get() || code.canon().len() < 2 {
             return false;
         }
@@ -1545,6 +1627,7 @@ impl Engine {
     /// running frame and later arrivals move to baseline code at the header (design §9.2)
     /// through a `JLOOP` anchor with the tier's OSR slot.
     fn baseline_osr(&self, vm: &VmThread, tier: &crate::baseline::Tier, code: Gc<Code>, offset: u32) {
+        self.note_code(code);
         self.reclaim_baseline(vm, tier);
         let pc = code.at(offset).addr();
         if self.flush_pending.get() {
@@ -1603,6 +1686,7 @@ impl Engine {
     /// Publishes baseline slots at call returns and JS suspension continuations,
     /// leaving any installed trace in control of its boundary.
     pub(crate) fn baseline_reentry(&self, tier: &crate::baseline::Tier, code: Gc<Code>) {
+        self.note_code(code);
         if self.flush_pending.get() {
             return;
         }
@@ -1738,6 +1822,48 @@ impl Engine {
     /// Whether the anchor at `pc` will never start a trace again.
     pub fn is_blacklisted(&self, pc: *const Ins) -> bool {
         self.state.borrow().blacklist.contains(&pc.addr())
+    }
+
+    /// Notes that `code`'s addresses (its own and its execution copy's words) may now key
+    /// engine or baseline state, so that this state goes when the code dies (`sweep_weak`)
+    /// instead of being inherited by the next code object allocated there. Every way into
+    /// that state passes here first (trips, parks, stitches, side starts, baseline tier
+    /// calls), which also forgets the state of codes found dead since.
+    pub(crate) fn note_code(&self, code: Gc<Code>) {
+        self.forget_dead_codes();
+        let address = code.as_ptr().addr();
+        // Never borrowed across a collection: `sweep_weak` always finds it free.
+        let mut codes = self.keyed_codes.borrow_mut();
+        codes.entry(address).or_insert_with(|| {
+            let words = code.at(0).addr();
+            KeyedCode { code: address, words, words_end: words + code.canon().len() * size_of::<Ins>() }
+        });
+    }
+
+    /// Forgets the state of the dead code objects in `dead_codes`, unless the state is in use
+    /// (then the next [`Self::note_code`] does).
+    pub(crate) fn forget_dead_codes(&self) {
+        let Ok(mut pending) = self.dead_codes.try_borrow_mut() else {
+            return;
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let dead = DeadCodes::new(&pending);
+        let (Ok(mut state), Ok(mut callers), Ok(mut trips)) = (
+            self.state.try_borrow_mut(),
+            self.caller_hits.try_borrow_mut(),
+            self.unoptimized_trips.try_borrow_mut(),
+        ) else {
+            return;
+        };
+        if self.baseline.as_ref().is_some_and(|tier| !tier.forget_codes(|code| dead.holds_code(code))) {
+            return;
+        }
+        state.forget_codes(&dead);
+        callers.retain(|pc, _| !dead.holds_word(*pc));
+        trips.retain(|pc, _| !dead.holds_word(*pc));
+        pending.clear();
     }
 
     /// A barren code object cannot start another recording until a trace flush. Its hot
@@ -2195,6 +2321,7 @@ impl Engine {
     /// Sets the hot count of the anchor at word `anchor` of `code` of kind `kind` to `count`:
     /// the code's loop or entry counter, or an armed stitch anchor's countdown.
     pub(crate) fn park(&self, code: Gc<Code>, kind: AnchorKind, anchor: u32, count: u16) {
+        self.note_code(code);
         match kind {
             AnchorKind::Loop => {
                 // A header the trace engine gave up belongs to the baseline tier: its next
@@ -2243,6 +2370,7 @@ impl Engine {
     /// A baseline return slot gives way to the trace stitch.
     /// Nothing when the word is already traced/armed, blacklisted, or cannot be patched.
     fn arm_stitch(&self, code: Gc<Code>, cont: u32) {
+        self.note_code(code);
         let pc = code.at(cont).addr();
         // A loop header's own anchor takes over there. A baseline-only body
         // must keep its continuation slot rather than arming a doomed trace.
@@ -2362,6 +2490,7 @@ impl Engine {
     /// chains of calls still get continuation traces. For the recorder, before it gives up
     /// such a start.
     pub fn move_stitch(&self, code: Gc<Code>, from: u32, to: u32) {
+        self.note_code(code);
         let pc = code.at(from).addr();
         {
             let mut state = self.state.borrow_mut();
@@ -2554,6 +2683,7 @@ impl Engine {
     /// A trip of the anchor `start`: hands it to the compiler unless it is traced already,
     /// blacklisted, or the engine is inhibited.
     fn trip(&self, vm: &mut VmThread, start: &TraceStart) {
+        self.note_code(start.code);
         // A flush that waited for running traces (entered directly, so nothing told the
         // engine when they left) completes at the next trip with none on the stack.
         self.reap();
@@ -2865,6 +2995,7 @@ impl Engine {
 
     /// Notes that a recording of `start` begins (its time is accounted when it ends).
     fn began_recording(&self, start: &TraceStart) {
+        self.note_code(start.code);
         if crate::perf::wants_markers() {
             self.recording_began.set(crate::perf::now());
         }
@@ -4549,6 +4680,11 @@ impl Engine {
             *hits = hits.saturating_add(1);
             *hits
         };
+        // This runs at every slow entry: the code is noted once, with its site's first hit
+        // (the entry goes with the code, so a later hit's code is noted already).
+        if hits == 1 {
+            self.note_code(code);
+        }
         let threshold = if code.has_flags(compiler::CodeFlags::JS) && !self.options.stress {
             u32::from(JS_STITCH_WARMUP)
         } else {
@@ -5515,6 +5651,7 @@ impl JitEngine for Engine {
         base: *mut Value,
     ) {
         self.count(|stats| &mut stats.loop_trips);
+        self.note_code(code);
         // The interpreter passes a loop header of `code`'s execution copy.
         let anchor = ((header.addr() - code.at(0).addr()) / size_of::<Ins>()) as u32;
         if !code.has_flags(compiler::CodeFlags::OPTIMIZED)
@@ -5612,6 +5749,7 @@ impl JitEngine for Engine {
 
     fn entry_trip(&self, vm: &mut VmThread, code: Gc<Code>, base: *mut Value) {
         self.count(|stats| &mut stats.entry_trips);
+        self.note_code(code);
         // (A generator or coroutine trips at its first resume, `ENTER` at word 0 in its `GEN`
         // frame; its entry trace ends at a `YIELD`, the recorder's stitch.)
         let traces = ENTRY_TRACES
@@ -5919,6 +6057,19 @@ impl JitEngine for Engine {
                     .is_some_and(|object| liveness.is_object_live(object))
             });
         }
+        // The state keyed by dead code objects' addresses goes before they are freed and the
+        // addresses reused (at once, or at the next `note_code` if the state is in use).
+        if let (Ok(mut codes), Ok(mut dead)) = (self.keyed_codes.try_borrow_mut(), self.dead_codes.try_borrow_mut()) {
+            codes.retain(|&addr, code| {
+                let live = NonNull::new(addr as *mut GcHeader)
+                    .is_some_and(|object| liveness.is_object_live(object));
+                if !live {
+                    dead.push(*code);
+                }
+                live
+            });
+        }
+        self.forget_dead_codes();
         if liveness.kind() != CollectionKind::Major {
             return;
         }
