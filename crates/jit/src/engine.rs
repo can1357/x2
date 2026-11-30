@@ -4975,6 +4975,43 @@ impl Engine {
         root.side_sites.borrow().iter().filter(|&&site| site == (pc.addr(), depth)).count()
     }
 
+    /// Side traces `root`'s tree may install resuming inside the inlined `frames`, at `pc`
+    /// of the innermost: [`MAX_SITE_SIDES`] for each copy of the site in the root, whose
+    /// strip-unrolled body repeats an inlined callee once per recorded iteration with exits
+    /// of its own. Inside a window body (`JitPolicy::BOUNDED_LOOPS`), whose loop any trace
+    /// of the tree unrolls, as many as it may unroll iterations. (The loop frame's own sites
+    /// keep [`MAX_SITE_SIDES`]: a polymorphic header grows chains there, `site_full`.)
+    fn site_limit(root: &Trace, pc: *const Ins, frames: &[crate::trace::FrameRecord]) -> usize {
+        let depth = frames.len();
+        let copies = root
+            .snapshots
+            .iter()
+            .filter(|snapshot| {
+                snapshot.frames.len() == depth
+                    && snapshot
+                        .frames
+                        .last()
+                        .map_or(Some(root.code), |frame| frame.function.code())
+                        .is_some_and(|code| code.at(snapshot.pc) == pc)
+            })
+            .count();
+        // The body after `LOOP` copies the recorded iterations, with exits of its own: one
+        // copy of the site in each.
+        let copies = if root.layout.get().is_some_and(|layout| layout.loop_start.is_some()) {
+            copies.div_ceil(2)
+        } else {
+            copies
+        };
+        let window = frames.iter().any(|frame| {
+            frame
+                .function
+                .code()
+                .is_some_and(|code| code.jit_policy().contains(vm::code::JitPolicy::BOUNDED_LOOPS))
+        });
+        let copies = if window { copies.max(crate::record::LOOP_UNROLL as usize) } else { copies.max(1) };
+        MAX_SITE_SIDES * copies
+    }
+
     /// Whether `root`'s tree used its [`MAX_SITE_SIDES`] side traces resuming at `pc` of
     /// `code`. Return links of a frame returning into its own code are exempt: recursion needs
     /// one per self-call (binarytrees' `createTree` returns into both of its calls and into
@@ -5068,20 +5105,8 @@ impl Engine {
             && if snapshot.frames.is_empty() {
                 unsafe { Self::site_full(root, trace.code, (resume, 0), vm.rt.thread().base) }
             } else {
-                // A frame of a loop the trace unrolls whatever its trip count (window
-                // bodies, `JitPolicy::BOUNDED_LOOPS`) repeats each of its sites once per
-                // unrolled iteration, each with its own exits.
-                let unrolled = snapshot.frames.iter().any(|frame| {
-                    frame.function.code().is_some_and(|code| {
-                        code.jit_policy().contains(vm::code::JitPolicy::BOUNDED_LOOPS)
-                    })
-                });
-                let limit = if unrolled {
-                    MAX_SITE_SIDES * crate::record::LOOP_UNROLL as usize
-                } else {
-                    MAX_SITE_SIDES
-                };
-                Self::site_sides(root, (resume, snapshot.frames.len())) >= limit
+                Self::site_sides(root, (resume, snapshot.frames.len()))
+                    >= Self::site_limit(root, resume, &snapshot.frames)
             };
         if site_full
             || root.side_sites.borrow().len() >= MAX_SIDE || root.side_bytes.get() >= MAX_SIDE_BYTES

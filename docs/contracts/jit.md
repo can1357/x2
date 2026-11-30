@@ -680,9 +680,13 @@ module.
   also limits compilation in trees with a few large side traces. Within one tree at most
   two sides install at a resume instruction (including starts inside inlined functions,
   distinguished by code address and inlined-frame depth, so recursion unrolled to several
-  depths gets a budget per depth). A start inside a frame of `JitPolicy::BOUNDED_LOOPS` code
-  (window bodies, whose loop every recording unrolls) gets `LOOP_UNROLL` times that budget:
-  each unrolled iteration repeats the site with exits of its own. Return links of an outermost frame returning into its own
+  depths gets a budget per depth). A start inside inlined frames gets that budget for each
+  copy of its site in the root: a strip-unrolled body (and its copy after `LOOP`, counted
+  once) repeats an inlined callee once per recorded iteration, each with exits of its own
+  (a filter callback whose verdict varies per item). Inside a frame of
+  `JitPolicy::BOUNDED_LOOPS` code (window bodies, whose loop every recording unrolls) it gets
+  at least `LOOP_UNROLL` times the budget. The loop frame's own sites keep two: more sides
+  at a polymorphic header grew longer chains (richards 20% slower). Return links of an outermost frame returning into its own
   code are exempt: recursion needs one per self-call (PLB binarytrees' `createTree` returns
   into both its calls and `main`; capped, it ran 2.7× slower). So are exits of a branch's
   outcome guard (`SNAP_BRANCH`, `ExitSnapshot::branch`): each side is another path through the
