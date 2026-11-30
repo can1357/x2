@@ -349,7 +349,7 @@ registered as `select`. They serve CPython's unchanged `socket.py`, `selectors.p
   `socket.sendto`, `socket.sendmsg`, `socket.getaddrinfo`, `socket.gethostbyname` (also
   `gethostbyname_ex`), `socket.gethostbyaddr`, `socket.gethostname`, `socket.sethostname`,
   `socket.getnameinfo`, `socket.getservbyname`, `socket.getservbyport`.
-- `select.select` uses `select(2)` (`FD_SETSIZE` limit); `select.poll()` objects keep
+- `select.select` uses `select(2)` (`FD_SETSIZE` limit; a zero timeout keeps the GIL, as `poll(0)` does, ADR 0211); `select.poll()` objects keep
   registrations in insertion order; `kqueue`/`kevent` exist on macOS, `epoll` on Linux.
   `select.error is OSError`.
 - Buffers are pinned once per call (`PinnedView`, so a `bytearray` cannot resize while the GIL

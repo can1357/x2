@@ -55,6 +55,24 @@ on the HEAD binary, Apple M4 Max, `X2_MP_START_METHOD=fork` as the PLB entries r
      `sendall` chunks keep the released path: Darwin's `send` waits despite `MSG_DONTWAIT` when
      the send buffer has no room, which would hold the GIL against the thread draining the peer.
 
+3. **`multiprocessing.connection.wait` uses `select(2)` on macOS** (x2's own `connection.py`).
+   `Pool`'s worker handler waits on the result pipe, its change notifier and every worker's
+   sentinel, and checks the notifier with a zero-timeout wait, each time it wakes. It wakes for
+   every result that the result handler has not read yet: about 16 times per `starmap` of 16
+   chunks in x2 (CPython 3.13: about 4, its threads being slower to come back to the wait).
+   macOS's `poll(2)` registers and removes a kernel event per descriptor per call: about 10 µs
+   for these few pipes, against under 1 µs for `select(2)`, so `poll` was 45% of the handler
+   thread's CPU time and the GIL it took meanwhile was missing from the threads doing the work.
+   `wait` now calls `select.select` when that reports exactly what the selector path would:
+   distinct descriptors below `FD_SETSIZE` that are open (`EBADF` falls back to the selector
+   path with the time left, which reports the closed descriptor as ready as before; duplicates
+   and bad objects raise there as before). Results come back in `object_list` order, as before.
+   Linux keeps `poll(2)`, which is cheap there. `select.select` with a zero timeout no longer
+   releases the GIL, as `select.poll().poll(0)` already did not.
+
+   Measured on `snp_pool.py` (fork, interleaved runs of HEAD with the new `wait` swapped in):
+   minimum 69.3 → 56.3 ms, median 75.6 → 63.2 ms; warm `starmap` 0.61 → 0.45 ms.
+
 ## Consequences
 
 - Python-visible results do not change: the same values, exceptions and messages; only

@@ -295,7 +295,7 @@ fn select(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
                 tv_usec: (microseconds % 1_000_000) as libc::suseconds_t,
             }
         });
-        let result = release::released(rt, || {
+        let mut syscall = || {
             let [read, write, except] = &mut sets;
             // SAFETY: the three sets and the optional timeval are writable for the call.
             release::check(unsafe {
@@ -309,7 +309,14 @@ fn select(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
                         .map_or(core::ptr::null_mut(), core::ptr::from_mut),
                 )
             })
-        });
+        };
+        // A zero timeout cannot block: releasing the GIL around it would only let another
+        // thread take it (ADR 0211), as `poll(0)` does not.
+        let result = if step == Some(0) {
+            syscall()
+        } else {
+            release::released(rt, syscall)
+        };
         match result {
             Ok(count) => {
                 // SAFETY: `fd` is within `0..FD_SETSIZE` and `sets[0]` is initialised.

@@ -1233,6 +1233,7 @@ if sys.platform == 'win32':
 
 else:
 
+    import select
     import selectors
 
     # poll/select have the advantage of not requiring any extra file
@@ -1243,12 +1244,50 @@ else:
     else:
         _WaitSelector = selectors.SelectSelector
 
+    # x2: macOS's poll(2) registers and removes a kernel event for every
+    # descriptor of every call (about 10 us for the few pipes of a Pool's worker
+    # handler, which waits once per result), where select(2) costs well under
+    # one. select(2) serves the call whenever it reports the same objects:
+    # distinct, open descriptors below FD_SETSIZE; anything else goes the
+    # selector way, which raises or reports what CPython's does (ADR 0211).
+    _select_wait = sys.platform == 'darwin'
+    _FD_SETSIZE = 1024  # <sys/select.h> on macOS
+
+    def _wait_select(object_list, timeout):
+        """The objects of object_list that select(2) found readable, and the
+        timeout left; None instead of the objects when select(2) cannot serve
+        the call."""
+        fds = [selectors._fileobj_to_fd(obj) for obj in object_list]
+        if len(set(fds)) != len(fds) or max(fds, default=-1) >= _FD_SETSIZE:
+            return None, timeout
+        if timeout is not None:
+            deadline = time.monotonic() + timeout
+        while True:
+            try:
+                ready, _, _ = select.select(
+                    fds, (), (), None if timeout is None else max(timeout, 0))
+            except OSError as e:
+                if e.errno != errno.EBADF:
+                    raise
+                return None, timeout
+            if ready:
+                ready = set(ready)
+                return [obj for obj, fd in zip(object_list, fds) if fd in ready], timeout
+            if timeout is not None:
+                timeout = deadline - time.monotonic()
+                if timeout < 0:
+                    return [], timeout
+
     def wait(object_list, timeout=None):
         '''
         Wait till an object in object_list is ready/readable.
 
         Returns list of those objects in object_list which are ready/readable.
         '''
+        if _select_wait:
+            ready, timeout = _wait_select(object_list, timeout)
+            if ready is not None:
+                return ready
         with _WaitSelector() as selector:
             for obj in object_list:
                 selector.register(obj, selectors.EVENT_READ)

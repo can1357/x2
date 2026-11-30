@@ -1,7 +1,7 @@
 //! Pickling and the GIL-keeping calls of ADR 0211, checked against CPython: the bytes
 //! `pickle` writes for the builtin types every pool task carries, the results and errors of
 //! socket receives and `sendall` that first try without releasing the GIL, and
-//! `waitpid(WNOHANG)`, which never releases it.
+//! `waitpid(WNOHANG)`, which never releases it; and `multiprocessing.connection.wait`.
 //!
 //! Expected values are CPython 3.15.2's for the same scripts (3.13 writes the same pickles).
 
@@ -159,4 +159,46 @@ fn waitpid_without_hang_probes_a_running_child_then_reaps_it() {
         run("waitpid.py", script, &[]),
         "(0, 0)\nTrue 3\nChildProcessError\n"
     );
+}
+
+/// `multiprocessing.connection.wait` over pipes, sockets and `Connection`s: zero, negative and
+/// positive timeouts, result order, hang-up, a duplicate descriptor, a closed one, a bad object, a
+/// descriptor past `FD_SETSIZE` and a wake-up from another thread. macOS serves it with
+/// `select(2)` where that reports the same objects and falls back to the selector otherwise
+/// (ADR 0211).
+const WAIT: &str = r#"import os, time, socket, threading
+from multiprocessing import Pipe
+from multiprocessing.connection import wait
+r, w = Pipe(duplex=False)
+print('idle', wait([r], 0), wait([r], -1))
+t = time.monotonic(); print('timeout', wait([r], 0.05), time.monotonic() - t >= 0.05)
+w.send(1)
+print('ready', wait([r]) == [r], wait([r, w], 0) == [r])
+a, b = socket.socketpair()
+fa, fb = os.pipe()
+os.write(fb, b'x')
+print('order', wait([a, fa, r], 0) == [fa, r])
+b.close()
+print('hangup', wait([a], 0) == [a])
+try:
+    wait([r, r.fileno()], 0)
+except KeyError:
+    print('duplicate KeyError')
+x, y = os.pipe(); os.close(x)
+print('closed', wait([x, fa], 0) == [x, fa])
+try:
+    wait([object()], 0)
+except ValueError as e:
+    print('bad', str(e).startswith('Invalid file object'))
+high = os.dup2(fa, 2000)
+print('past FD_SETSIZE', wait([high], 0) == [high])
+os.read(fa, 1)
+threading.Timer(0.05, lambda: os.write(fb, b'y')).start()
+t = time.monotonic(); print('woken', wait([fa]) == [fa], time.monotonic() - t > 0.03)
+"#;
+
+#[test]
+fn connection_wait_reports_what_cpython_reports() {
+    let expected = "idle [] []\ntimeout [] True\nready True True\norder True\nhangup True\nduplicate KeyError\nclosed True\nbad True\npast FD_SETSIZE True\nwoken True True\n";
+    assert_eq!(run("wait.py", WAIT, &[]), expected);
 }
