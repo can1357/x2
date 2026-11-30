@@ -1,6 +1,7 @@
 //! Literal constants: the pool behind `Constant` nodes, Python strings with
 //! lone surrogates, and exact integers of any size.
 
+use core::hint::cold_path;
 use std::fmt;
 use std::ops::Range;
 
@@ -320,13 +321,18 @@ impl ConstPool {
                 .and_then(|n| n.checked_add(u64::from(digit(byte))))
             {
                 Some(next) => small = next,
-                None => break,
+                None => {
+                    cold_path();
+                    break;
+                }
             }
             rest = tail;
         }
         if rest.is_empty() {
             return self.int(small);
         }
+        // A literal past `u64::MAX`.
+        cold_path();
         let start = self.limbs.len();
         self.limbs
             .extend_from_slice(&[small as u32, (small >> 32) as u32]);

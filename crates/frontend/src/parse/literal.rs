@@ -1,5 +1,6 @@
 //! Numeric constants, string escapes, and f/t-string replacement fields.
 
+use core::hint::cold_path;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::mem;
@@ -127,6 +128,7 @@ impl<'src> Parser<'src> {
             }
         } else {
             if imaginary {
+                cold_path();
                 return Err(self.error(token.span, "invalid imaginary literal"));
             }
             let (original, digits) = if radix == 10 {
@@ -135,15 +137,18 @@ impl<'src> Parser<'src> {
                 (&spelling[2..], &digits[2..])
             };
             if !valid_integer_digits(original, radix) {
+                cold_path();
                 return Err(self.error(token.span, "invalid integer literal"));
             }
             if radix == 10 {
                 if digits.bytes().any(|byte| byte != b'0')
                     && let Some(message) = crate::int_literal_too_long(digits.len())
                 {
+                    cold_path();
                     return Err(self.error(token.span, &message));
                 }
                 if digits.starts_with('0') && digits.bytes().any(|byte| byte != b'0') {
+                    cold_path();
                     return Err(self.error(
                         token.span,
                         "leading zeros in decimal integer literals are not permitted",
@@ -438,6 +443,8 @@ impl<'src> Parser<'src> {
         {
             return;
         }
+        // A number touching a keyword is rare in any source.
+        cold_path();
         let lower = spelling.to_ascii_lowercase();
         let kind = if lower.starts_with("0x") {
             "hexadecimal"
@@ -919,12 +926,14 @@ fn valid_integer_digits(mut digits: &str, radix: u32) -> bool {
     for byte in digits.bytes() {
         if byte == b'_' {
             if needs_digit {
+                cold_path();
                 return false;
             }
             needs_digit = true;
         } else if char::from(byte).is_digit(radix) {
             needs_digit = false;
         } else {
+            cold_path();
             return false;
         }
     }

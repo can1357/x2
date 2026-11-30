@@ -9,6 +9,8 @@ mod options_tests;
 #[cfg(test)]
 mod tests;
 
+use core::hint::cold_path;
+
 use crate::ast::{
     Alias, Arg, Arguments, Ast, Constant, Expr, ExprContext, ExprId, Keyword, List, Mod, Name,
     Stmt, StmtId, TypeParam,
@@ -189,6 +191,7 @@ impl Builder<'_> {
         }
         let class_text = self.ast[class].trim_start_matches('_');
         if class_text.is_empty() {
+            cold_path();
             return name;
         }
         let text = format!("_{class_text}{text}");
@@ -199,6 +202,7 @@ impl Builder<'_> {
 
     fn check_name(&self, name: Name, span: Span, context: ExprContext) -> Result<()> {
         if &self.ast[name] == "__debug__" {
+            cold_path();
             match context {
                 ExprContext::Store => return Err(self.error(span, "cannot assign to __debug__")),
                 ExprContext::Del => return Err(self.error(span, "cannot delete __debug__")),
@@ -227,6 +231,7 @@ impl Builder<'_> {
             .map_or(SymbolFlags::empty(), |symbol| symbol.flags);
         // CPython names the parameter as written, before mangling.
         if flags.contains(SymbolFlags::DEF_PARAM) && old.contains(SymbolFlags::DEF_PARAM) {
+            cold_path();
             let message = format!(
                 "duplicate parameter '{}' in function definition",
                 &self.ast[name]
@@ -248,6 +253,7 @@ impl Builder<'_> {
         let mut combined = old | flags;
         if self.blocks[id.index()].iter_target {
             if combined.intersects(SymbolFlags::DEF_GLOBAL | SymbolFlags::DEF_NONLOCAL) {
+                cold_path();
                 let message = format!(
                     "comprehension inner loop cannot rebind assignment expression target '{}'",
                     &self.ast[name]

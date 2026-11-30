@@ -75,6 +75,7 @@ mod stmt;
 
 pub use literal::take_named_escape;
 
+use core::hint::cold_path;
 use std::cell::Cell;
 use std::mem;
 
@@ -328,6 +329,7 @@ impl<'src> Parser<'src> {
     #[inline(always)]
     fn nested_rule(&self) -> PResult<()> {
         if crate::stack::below(self.stack_limit) {
+            cold_path();
             Err(crate::stack::parser_overflow())
         } else {
             Ok(())
@@ -516,6 +518,7 @@ impl<'src> Parser<'src> {
     fn identifier(&mut self) -> PResult<(Name, Span)> {
         let token = self.peek();
         if token.kind != TokenKind::Name || token.keyword.is_some_and(|kw| !kw.is_soft()) {
+            cold_path();
             return Err(self.invalid_syntax());
         }
         self.bump();

@@ -8,6 +8,7 @@ pub use decode::{
     DecodeError, DecodeOptions, SourceDecoder, SourceKind, decode, decode_with_options,
 };
 
+use core::hint::cold_path;
 use std::cmp::Ordering;
 use std::fmt::Write;
 
@@ -678,31 +679,14 @@ impl Lexer<'_, '_> {
             self.open(byte, lo)?;
         } else if matches!(kind, TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace) {
             let Some(opening) = self.brackets.pop() else {
+                cold_path();
                 return Err(self.tok_error(&format!("unmatched '{}'", char::from(byte))));
             };
             if !matches!(
                 (opening.byte, byte),
                 (b'(', b')') | (b'[', b']') | (b'{', b'}')
             ) {
-                // The replacement field's own `{` (CPython's "unmatched" for f"{a)}").
-                if let Some(Mode::Field { literal, level }) = self.modes.last()
-                    && *level == self.brackets.len() + 1
-                {
-                    let prefix = if literal.template { 't' } else { 'f' };
-                    return Err(self.tok_error(&format!(
-                        "{prefix}-string: unmatched '{}'",
-                        char::from(byte)
-                    )));
-                }
-                let mut message = format!(
-                    "closing parenthesis '{}' does not match opening parenthesis '{}'",
-                    char::from(byte),
-                    char::from(opening.byte)
-                );
-                if opening.line != self.line {
-                    write!(message, " on line {}", opening.line).expect("writing to a String");
-                }
-                return Err(self.tok_error(&message));
+                return Err(self.mismatched_bracket(opening, byte));
             }
         }
         self.at += width;
@@ -710,8 +694,34 @@ impl Lexer<'_, '_> {
         Ok(())
     }
 
+    /// The error for the closing bracket `byte` after `opening` (already popped).
+    #[cold]
+    #[inline(never)]
+    fn mismatched_bracket(&self, opening: Bracket, byte: u8) -> SyntaxError {
+        // The replacement field's own `{` (CPython's "unmatched" for f"{a)}").
+        if let Some(Mode::Field { literal, level }) = self.modes.last()
+            && *level == self.brackets.len() + 1
+        {
+            let prefix = if literal.template { 't' } else { 'f' };
+            return self.tok_error(&format!(
+                "{prefix}-string: unmatched '{}'",
+                char::from(byte)
+            ));
+        }
+        let mut message = format!(
+            "closing parenthesis '{}' does not match opening parenthesis '{}'",
+            char::from(byte),
+            char::from(opening.byte)
+        );
+        if opening.line != self.line {
+            write!(message, " on line {}", opening.line).expect("writing to a String");
+        }
+        self.tok_error(&message)
+    }
+
     fn open(&mut self, byte: u8, at: usize) -> Result<(), SyntaxError> {
         if self.brackets.len() == 200 {
+            cold_path();
             return Err(self.tok_error("too many nested parentheses"));
         }
         self.brackets.push(Bracket {
@@ -738,15 +748,22 @@ impl Lexer<'_, '_> {
                     self.at += 1;
                     count += 1;
                 }
-                Some(byte) if byte.is_ascii_digit() => return Err(self.invalid_digit(byte, kind)),
+                Some(byte) if byte.is_ascii_digit() => {
+                    cold_path();
+                    return Err(self.invalid_digit(byte, kind));
+                }
                 Some(b'_') => {
                     self.at += 1;
                     match self.byte() {
                         Some(byte) if digit(byte, radix) => {}
                         Some(byte) if byte.is_ascii_digit() => {
+                            cold_path();
                             return Err(self.invalid_digit(byte, kind));
                         }
-                        _ => return Err(self.number_error(kind, self.at - 1)),
+                        _ => {
+                            cold_path();
+                            return Err(self.number_error(kind, self.at - 1));
+                        }
                     }
                 }
                 _ => return Ok(count),
@@ -813,6 +830,7 @@ impl Lexer<'_, '_> {
             if matches!(self.byte(), Some(b'+' | b'-')) {
                 self.at += 1;
                 if !self.byte().is_some_and(|byte| byte.is_ascii_digit()) {
+                    cold_path();
                     return Err(self.number_error("decimal", self.at - 1));
                 }
                 self.digits(10, "decimal")?;
@@ -838,6 +856,7 @@ impl Lexer<'_, '_> {
                     .iter()
                     .any(|byte| matches!(byte, b'1'..=b'9'))
             {
+                cold_path();
                 return Err(Self::error_at(
                     "leading zeros in decimal integer literals are not permitted; use an 0o prefix for octal integers",
                     self.line,
@@ -847,6 +866,7 @@ impl Lexer<'_, '_> {
             if self.bytes[lo] != b'0'
                 && let Some(message) = crate::int_literal_too_long(digits)
             {
+                cold_path();
                 return Err(Self::error_at(&message, self.line, lo));
             }
         }
@@ -868,6 +888,7 @@ impl Lexer<'_, '_> {
             .byte()
             .is_some_and(|byte| byte.is_ascii() && CLASSES[byte as usize] & IDENT_CONTINUE != 0)
         {
+            cold_path();
             for word in ["and", "else", "for", "if", "in", "is", "not", "or"] {
                 if self.src[self.at..].starts_with(word)
                     && self.keyword_boundary(self.at + word.len())

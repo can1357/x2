@@ -1,5 +1,7 @@
 //! Expression grammar, argument lists and assignment targets.
 
+use core::hint::cold_path;
+
 use super::{PResult, Parser, Snapshot, is_generic};
 use crate::ast::{
     Arg, Arguments, ArgumentsId, BoolOp, CmpOp, Comprehension, ConstId, Constant, ConstantKind,
@@ -68,6 +70,7 @@ impl Parser<'_> {
         }
         let body = self.disjunction()?;
         if let Some(error) = self.legacy_statement(body) {
+            cold_path();
             return Err(error);
         }
         if self.eat_keyword(Keyword::If).is_none() {
@@ -81,9 +84,11 @@ impl Parser<'_> {
         self.expect_keyword(Keyword::Else)?;
         // `invalid_if_expression`: no expression starts with `*` or `**`.
         if self.at(TokenKind::Star) {
+            cold_path();
             return Err(self.error_here("cannot unpack only part of a conditional expression"));
         }
         if self.at(TokenKind::DoubleStar) {
+            cold_path();
             return Err(self
                 .error_here("cannot use dict unpacking on only part of a conditional expression"));
         }
@@ -175,6 +180,7 @@ impl Parser<'_> {
         }
         let value = self.expression()?;
         if self.at(TokenKind::ColonEqual) {
+            cold_path();
             let message = format!(
                 "cannot use assignment expressions with {}",
                 super::stmt::expr_name(&self.ast, value)
@@ -182,6 +188,7 @@ impl Parser<'_> {
             return Err(self.error(self.ast.span(value), &message));
         }
         if self.at(TokenKind::Equal) {
+            cold_path();
             // No valid rule continues an expression with `=`: CPython's second pass reaches
             // `invalid_named_expression` here.
             let at = self.snapshot();
@@ -399,6 +406,7 @@ impl Parser<'_> {
             }
         }
         if token.kind == TokenKind::NotEqual && self.barry {
+            cold_path();
             return Err(self.error(token.span, "with Barry as BDFL, use '<>' instead of '!='"));
         }
         Ok(self.plain_comparison_operator())
@@ -451,11 +459,15 @@ impl Parser<'_> {
                 Ok(right) => right,
                 // `invalid_arithmetic`: `sum ('+'|'-'|'*'|'/'|'%'|'//'|'@') 'not' inversion`.
                 Err(error) if level >= 4 => {
+                    cold_path();
                     return Err(self
                         .not_after_operator(after, Self::inversion)
                         .unwrap_or(error));
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    cold_path();
+                    return Err(error);
+                }
             };
             left = self
                 .ast
@@ -553,17 +565,7 @@ impl Parser<'_> {
                     self.bump();
                     let slice = self.slices()?;
                     if !self.at(TokenKind::Rsqb) {
-                        // The last subscript element's `invalid_expression`: a missing comma.
-                        let failure = self.invalid_syntax();
-                        let last = match self.ast[slice] {
-                            Expr::Tuple { elts, .. } if !self.is_enclosed(self.ast.span(slice)) => {
-                                self.ast[elts].last().copied()
-                            }
-                            _ => Some(slice),
-                        };
-                        return Err(last
-                            .and_then(|last| self.missing_comma(last))
-                            .unwrap_or(failure));
+                        return Err(self.unclosed_subscript(slice));
                     }
                     self.bump();
                     self.ast.new_expr(
@@ -578,6 +580,22 @@ impl Parser<'_> {
                 _ => return Ok(value),
             };
         }
+    }
+
+    /// The last subscript element's `invalid_expression` when no `]` follows `slice`: a
+    /// missing comma.
+    #[cold]
+    #[inline(never)]
+    fn unclosed_subscript(&mut self, slice: ExprId) -> SyntaxError {
+        let failure = self.invalid_syntax();
+        let last = match self.ast[slice] {
+            Expr::Tuple { elts, .. } if !self.is_enclosed(self.ast.span(slice)) => {
+                self.ast[elts].last().copied()
+            }
+            _ => Some(slice),
+        };
+        last.and_then(|last| self.missing_comma(last))
+            .unwrap_or(failure)
     }
 
     fn atom(&mut self) -> PResult<ExprId> {

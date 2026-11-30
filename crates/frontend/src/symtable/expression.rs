@@ -1,5 +1,7 @@
 //! Expression scopes, comprehension bindings and structural-pattern captures.
 
+use core::hint::cold_path;
+
 use crate::ast::{Comprehension, Expr, ExprContext, ExprId, List, Pattern, PatternId};
 use crate::scope::{ScopeFlags, ScopeId, ScopeKey, ScopeKind, SymbolFlags};
 use crate::token::Span;
@@ -23,6 +25,7 @@ impl Builder<'_> {
 
     pub(super) fn expression(&mut self, id: ExprId) -> Result<()> {
         if crate::stack::below(self.stack_limit) {
+            cold_path();
             return Err(crate::stack::compile_overflow());
         }
         let span = self.ast.span(id);
@@ -97,6 +100,7 @@ impl Builder<'_> {
                         .flags
                         .intersects(ScopeFlags::COROUTINE | ScopeFlags::COMPREHENSION)
                     {
+                        cold_path();
                         return Err(self.error(span, "'await' outside async function"));
                     }
                 }
