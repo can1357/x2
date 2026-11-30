@@ -371,6 +371,7 @@ fn char_value(rt: &mut Rt, point: u32) -> PyResult<Value> {
     string::from_code_points(rt, &[point])
 }
 
+#[inline]
 fn elem_value(rt: &mut Rt, elem: Elem) -> PyResult<Value> {
     match elem {
         Elem::Int(value) => int::from_i128(rt, value),
@@ -824,6 +825,7 @@ fn elem_at(array: &ArrayObject, index: usize) -> Elem {
     read(array.code, &array.storage.data.borrow(), index)
 }
 
+#[inline]
 fn normalize(rt: &mut Rt, key: Value, array: &ArrayObject, message: &str) -> PyResult<usize> {
     let index = if key.is_int_or_bool() && let Ok(index) = isize::try_from(key.as_int()) {
         index
@@ -2041,9 +2043,10 @@ fn counted_contiguous(this: Value, flags: BufferFlags) -> Option<CountedContiguo
         buf,
         len,
         itemsize,
+        // Computed either way, so the request is a select rather than a branch.
         format: flags
             .contains(BufferFlags::FORMAT)
-            .then(|| array.code.format()),
+            .then_some(array.code.format()),
         shape,
         counter: &raw const storage.exports,
     })

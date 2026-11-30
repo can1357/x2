@@ -271,7 +271,8 @@ fn search_values(rt: &Rt, items: &[Value], item: Value, side: Side) -> Option<us
     }
 }
 
-#[inline(always)]
+// Each side is its own function: a program's searches mostly use one of them.
+#[inline(never)]
 fn search_side<const RIGHT: bool>(rt: &Rt, items: &[Value], item: Value) -> Option<usize> {
     if item.is_float() {
         return float::bisect(items, item.as_f64(), RIGHT);

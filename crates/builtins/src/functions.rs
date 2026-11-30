@@ -1090,7 +1090,18 @@ impl SumState {
 
     /// Adds `item` when that needs no Python (exact ints, bools and floats); `false`, with
     /// nothing changed, otherwise.
+    #[inline]
     fn native(&mut self, rt: &mut Rt, item: Value) -> PyResult<bool> {
+        if self.ints.active && item.is_int_or_bool() {
+            self.add_i64(self.ints.total, item.as_int());
+            return Ok(true);
+        }
+        self.native_rest(rt, item)
+    }
+
+    /// [`Self::native`] past an immediate int added to the running machine-int total.
+    #[inline(never)]
+    fn native_rest(&mut self, rt: &mut Rt, item: Value) -> PyResult<bool> {
         let number = |value: Value| value.is_int_or_bool() || value.is_bigint();
         if number(item)
             && let Some(item) = int::to_i64(item)
