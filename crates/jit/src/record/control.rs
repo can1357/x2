@@ -145,9 +145,9 @@ fn plain_object_truth(rec: &mut Recorder, slot: usize, value: Value) -> RecResul
     }))
 }
 
-/// The truth of slot `slot` of the current frame (a `filter` predicate's result) as it is
-/// now, guarded ([`truth`]); a value whose truth needs a call (`__bool__`, `__len__`) ends the
-/// recording.
+/// The truth of slot `slot` of the current frame (a `filter` predicate's result, an `all` or
+/// `any` item) as it is now, guarded ([`truth`]); a value whose truth needs a call
+/// (`__bool__`, `__len__`) ends the recording.
 pub(super) fn guard_result_truth(rec: &mut Recorder, slot: usize) -> RecResult<bool> {
     let value = rec.value(slot);
     let scratch = truth(rec, slot)?.ok_or(Abort("call into Python: truth of a filter result"))?;

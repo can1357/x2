@@ -594,18 +594,9 @@ impl Recorder {
         let item = self.get(insn.a)?;
         match kind {
             ConsumerKind::All | ConsumerKind::Any => {
-                let truth = match value.kind() {
-                    Kind::Bool => value.as_bool(),
-                    Kind::None => false,
-                    Kind::Int => {
-                        let truth = value.as_int() != 0;
-                        let zero = self.kint(0)?;
-                        let op = if truth { IrOp::NE } else { IrOp::EQ };
-                        self.guard(op, item, zero)?;
-                        truth
-                    }
-                    _ => return Err(Abort("consumer item needs its truth protocol")),
-                };
+                // Guarded as a branch guards its operand: a comparison's result is a `bool`
+                // only known at run time (`all(c == 0 for c in comps)`).
+                let truth = super::control::guard_result_truth(self, insn.a)?;
                 if truth == (kind == ConsumerKind::Any) {
                     let result = self.constant(Value::from_bool(truth))?;
                     if let Some(consumer) = &mut self.consumer {
