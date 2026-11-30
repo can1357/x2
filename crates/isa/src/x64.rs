@@ -651,6 +651,7 @@ struct Insn {
 }
 
 impl Insn {
+    #[inline]
     const fn new() -> Self {
         Self {
             bytes: [0; 16],
@@ -658,6 +659,7 @@ impl Insn {
         }
     }
 
+    #[inline]
     const fn byte(&mut self, byte: u8) {
         self.bytes[self.len] = byte;
         self.len += 1;
@@ -677,22 +679,26 @@ impl Insn {
         self.bytes(&value.to_le_bytes());
     }
 
+    #[inline]
     const fn i8(&mut self, value: i8) {
         self.byte(value as u8);
     }
 }
 
 /// Whether `value` fits a sign-extended 8-bit immediate or displacement.
+#[inline]
 const fn fits_i8(value: i64) -> bool {
     value as i8 as i64 == value
 }
 
 /// Whether `value` fits a sign-extended 32-bit immediate or displacement.
+#[inline]
 const fn fits_i32(value: i64) -> bool {
     value as i32 as i64 == value
 }
 
 /// The signed distance from `from` to `to` as a 64-bit two's-complement value.
+#[inline]
 const fn distance(from: u64, to: u64) -> i64 {
     to.wrapping_sub(from) as i64
 }
@@ -719,6 +725,7 @@ pub struct Emitter<'a> {
 impl<'a> Emitter<'a> {
     /// An emitter over `buf`, which will execute at address `origin` (the address of
     /// `buf[0]`); the cursor starts at the end of the buffer.
+    #[inline]
     pub const fn new(buf: &'a mut [u8], origin: u64) -> Self {
         let pos = buf.len();
         Self {
@@ -730,21 +737,25 @@ impl<'a> Emitter<'a> {
     }
 
     /// The buffer offset of the most recently emitted byte (the start of the code so far).
+    #[inline]
     pub const fn pos(&self) -> usize {
         self.pos
     }
 
     /// The execution address of [`Emitter::pos`]: the end of the next instruction emitted.
+    #[inline]
     pub const fn addr(&self) -> u64 {
         self.addr_of(self.pos)
     }
 
     /// The execution address of buffer offset `pos`.
+    #[inline]
     pub const fn addr_of(&self, pos: usize) -> u64 {
         self.origin.wrapping_add(pos as u64)
     }
 
     /// Whether an instruction has failed to fit (see [`EmitError::Full`]).
+    #[inline]
     pub const fn is_full(&self) -> bool {
         self.full
     }
@@ -755,6 +766,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Ends emission, returning the start offset of the code or [`EmitError::Full`].
+    #[inline]
     pub const fn finish(self) -> Result<usize, EmitError> {
         if self.full {
             Err(EmitError::Full)

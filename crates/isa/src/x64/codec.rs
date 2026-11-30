@@ -125,6 +125,7 @@ impl Moffs {
         self
     }
 
+    #[inline]
     pub(super) const fn write(self, s: &mut Insn) {
         if self.address.addr32 {
             s.bytes(&(self.offset as u32).to_le_bytes());
@@ -166,6 +167,7 @@ pub(super) enum Rm {
 macro_rules! regmem {
     ($($reg:ident),+) => {$(
         impl RegMem<$reg> {
+            #[inline]
             pub(super) const fn rm(self) -> Rm {
                 match self { Self::Reg(r) => Rm::Reg(r.0), Self::Mem(m) => Rm::Mem(m) }
             }
@@ -176,6 +178,7 @@ regmem!(Gpr, ByteReg, Xmm, Ymm, Mm);
 
 impl Rm {
     /// REX.X/B plus byte-register constraints (bits 7 and 6).
+    #[inline]
     const fn flags(self) -> u8 {
         match self {
             Self::None => 0,

@@ -157,16 +157,19 @@ impl Gpr {
     pub const LR: Self = Self(30);
 
     /// The register `x<n>` for `n` in `0..=30`.
+    #[inline]
     pub const fn x(n: u8) -> Option<Self> {
         if n <= 30 { Some(Self(n)) } else { None }
     }
 
     /// The 5-bit field value (31 for both `sp` and the zero register).
+    #[inline]
     pub const fn code(self) -> u32 {
         if self.0 > 30 { 31 } else { self.0 as u32 }
     }
 
     /// The register field for an operand where code 31 means the zero register, not `sp`.
+    #[inline]
     pub const fn code_zr(self) -> Result<u32, EmitError> {
         if self.is_sp() {
             Err(EmitError::Register)
@@ -176,6 +179,7 @@ impl Gpr {
     }
 
     /// The register field for an operand where code 31 means `sp`, not the zero register.
+    #[inline]
     pub const fn code_sp(self) -> Result<u32, EmitError> {
         if self.is_zr() {
             Err(EmitError::Register)
@@ -185,14 +189,17 @@ impl Gpr {
     }
 
     /// The register number `0..=30`, or `None` for `sp` and the zero register.
+    #[inline]
     pub const fn number(self) -> Option<u8> {
         if self.0 <= 30 { Some(self.0) } else { None }
     }
 
+    #[inline]
     const fn is_sp(self) -> bool {
         self.0 == 32
     }
 
+    #[inline]
     const fn is_zr(self) -> bool {
         self.0 == 33
     }
@@ -204,11 +211,13 @@ pub struct Fpr(u8);
 
 impl Fpr {
     /// The register `d<n>` for `n` in `0..=31`.
+    #[inline]
     pub const fn d(n: u8) -> Option<Self> {
         if n <= 31 { Some(Self(n)) } else { None }
     }
 
     /// The 5-bit field value.
+    #[inline]
     pub const fn code(self) -> u32 {
         self.0 as u32
     }
@@ -225,6 +234,7 @@ pub enum Width {
 
 impl Width {
     /// The number of bits.
+    #[inline]
     pub const fn bits(self) -> u32 {
         match self {
             Self::W => 32,
@@ -389,12 +399,14 @@ macro_rules! tri {
     };
 }
 
+#[inline]
 const fn fits_signed(value: i64, bits: u32) -> bool {
     let limit = 1i64 << (bits - 1);
     value >= -limit && value < limit
 }
 
 /// The low `bits` bits of `value`.
+#[inline]
 const fn field(value: i64, bits: u32) -> u32 {
     (value as u64 & ((1u64 << bits) - 1)) as u32
 }
