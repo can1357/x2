@@ -830,6 +830,20 @@ fn method_proto_start(rt: &mut Rt, object: Value, key: Value) -> Option<ProtoSta
     }
 }
 
+/// The method a load plan of `obj.name` stages with `obj` as its receiver: a method
+/// descriptor the type pins, or a plain class attribute that takes `this` as a JS method does
+/// (a native prototype method of an open class, ADR 0200), which the slow path also calls with
+/// the receiver ([`js_runtime::binds_receiver`]).
+fn receiver_method(plan: LoadPlan) -> Option<(u32, Value, ShadowCheck)> {
+    match plan {
+        LoadPlan::Method { type_version, function, shadow } => Some((type_version, function, shadow)),
+        LoadPlan::ClassValue { type_version, value, shadow } if js_runtime::binds_receiver(value) => {
+            Some((type_version, value, shadow))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Option<Plan> {
     if typed_array::is_buffer_family(object) {
         return typed_member(rt, op, object, name);
@@ -935,7 +949,7 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
         // The slow path's Python tail: any method descriptor (a native one included) the
         // type's version pins, staged with the object as its receiver.
         if js_runtime::uses_python_methods(rt, object)
-            && let attrs::MethodPlan::Method { type_version: version, function, shadow } = attrs::probe_method(rt, object, name).ok()?
+            && let Some((version, function, shadow)) = receiver_method(attrs::probe_load(rt, object, name).ok()?)
             // The NoDict check below reads the enrolled class's actual
             // expando slot and declines metadata or a shadowing own key.
             && (!native || matches!(shadow, ShadowCheck::NoDict { .. }))

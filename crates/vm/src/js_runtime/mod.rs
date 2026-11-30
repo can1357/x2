@@ -589,6 +589,20 @@ pub fn exact_property_dict(rt: &Rt, value: Value) -> Option<Gc<Dict>> {
     exact_js_dict(rt, value).filter(|&storage| dict::metadata(storage).is_none())
 }
 
+/// The storage of `value` when it is an exact `JsProtoDict` with a `null` prototype and no
+/// descriptor metadata (`Object.create(null)` holding only plain data): its own properties are
+/// its entries and it inherits nothing. One type check, where [`exact_property_dict`] and
+/// [`properties::prototype`] would each look the type up.
+pub fn null_proto_table(rt: &Rt, value: Value) -> Option<Gc<Dict>> {
+    let ty = type_rt(rt, &JS_PROTO_DICT_TYPE)?;
+    if !value.is_obj() || rt.type_of(value).as_ptr() != ty.as_ptr() {
+        return None;
+    }
+    let storage = Gc::<Dict>::downcast(value)?;
+    let proto = instance::field(rt, value, PROTO_FIELD);
+    (dict::metadata(storage).is_none() && (proto.is_unbound() || proto.is_none())).then_some(storage)
+}
+
 /// The storage of an exact dict or exact `JsProtoDict`, descriptor metadata or not.
 pub fn exact_js_dict(rt: &Rt, value: Value) -> Option<Gc<Dict>> {
     Gc::<Dict>::exact(value).or_else(|| {

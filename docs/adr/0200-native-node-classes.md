@@ -102,6 +102,10 @@ function.
      the native body.
    - The continuation id field is widened, since all 16 ids were taken. Rust natives that
      emit read `_events` through a cached own-slot read and call the listeners directly.
+   - A JS method load site (`JS_LOAD_METHOD`) caches a native prototype method of an open
+     class as it caches a JS method. To the type's load plan that method is a plain class
+     attribute, not a method descriptor, but it takes `this` (`binds_receiver`). The guard
+     is the receiver's class version, plus a check that it has no own dict entry of that name.
 7. **JIT.** Natives that run callbacks have no `NativeSig` (ADR 0184), and each definition
    states why. Callback-free helpers (header validation, token tests) carry one.
 
@@ -124,4 +128,9 @@ function.
 - Baseline, Nov 24, arm64. `emit` with one listener, ×5M: x2 212 ms, node 50 ms, bun 8 ms.
   `new EE` + `on`/`once`/`emit`/`removeListener`, ×1M: x2 839 ms, node 108 ms, bun 52 ms.
   ES5 subclass `EventEmitter.call(this)` + `on` + `emit`, ×1M: x2 1012 ms, node 49 ms.
+- Micro row `stdlib_events` (`emit` to one listener, ×600k; instructions retired), arm64,
+  with the method load cached: x2 static 724M against `node --jitless` 1.01G (×1.39, from
+  1.39G at ×0.73), x2 turbo 6.8M against node 153M (from 8.4M). Per emit: 39 ns in
+  the interpreter (80 ns before, node `--jitless` 63 ns), 31 ns with the baseline tier on
+  (82 ns before, node Ignition and Sparkplug 38 ns).
 - PLB `http-server`, n=3000: x2 1.61 s, bun 1.01 s, node 5.20 s.

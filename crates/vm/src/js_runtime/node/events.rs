@@ -23,7 +23,7 @@ use super::{Field, Key, add_number, call_method, delete, get, is_nullish, length
 use crate::binding::{Slot, This, native};
 use crate::js_runtime::ops_helpers::{instance_of, js_truthy};
 use crate::js_runtime::properties::Property;
-use crate::js_runtime::{JS_ERROR_TYPE, call_this, exact_property_dict, is_callable, proxy, registered, state_rt, vm_of};
+use crate::js_runtime::{JS_ERROR_TYPE, call_this, is_callable, proxy, registered, state_rt, vm_of};
 use crate::registry::StateKey;
 use crate::state::VmThread;
 
@@ -356,10 +356,7 @@ fn plain_table(rt: &Rt, events: Value, key: Value) -> Option<Gc<Dict>> {
     if !key.is_str() {
         return None;
     }
-    let table = exact_property_dict(rt, events)?;
-    crate::js_runtime::properties::prototype(rt, table)
-        .is_some_and(Value::is_none)
-        .then_some(table)
+    crate::js_runtime::null_proto_table(rt, events)
 }
 
 /// Whether `value` is the `error` event name.
