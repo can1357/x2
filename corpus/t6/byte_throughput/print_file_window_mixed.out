@@ -1,0 +1,8 @@
+x2-expect 1
+source 43aab04fd4b7dbfec0cf805c99a91c2cc7bdf45b1f09762d43f6eb0c0497a232
+exit 0
+exception -
+stdout 155
+3527 3527
+3527 b'<0><50><100><150><200>line 0\nline 1\nline' b'395\nline 396\nline 397\nline 398\nline 399\n'
+601 ValueError I/O operation on closed file.

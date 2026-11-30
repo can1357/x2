@@ -678,7 +678,8 @@ fn flush_pending(rt: &mut Rt, this: Value) -> PyResult<()> {
         return Ok(());
     }
     let buffer = stream.buffer.get();
-    if let Some(writer) = native_flush(rt, stream, &buffer) {
+    let length = stream.pending.borrow().len();
+    if let Some(writer) = native_flush(rt, stream, &buffer, length) {
         return flush_native(rt, this, stream, writer);
     }
     let data = core::mem::take(&mut *stream.pending.borrow_mut());
@@ -692,25 +693,45 @@ fn flush_pending(rt: &mut Rt, this: Value) -> PyResult<()> {
     Ok(())
 }
 
+/// A flush of the pending bytes that runs no Python: into an exact `BufferedWriter` over an
+/// exact `BytesIO` (which may write through), or into the window of one over an exact
+/// `FileIO` when they fit it (no raw write).
+enum NativeFlush<'a> {
+    Bytes(super::super::buffered::PlainWrite<'a>),
+    Window(super::super::buffered::WindowWrite<'a>),
+}
+
+/// The [`NativeFlush`] of `length` pending bytes into `writer` (the stream's buffer), if any.
 fn native_flush<'a>(
     rt: &Rt,
     stream: &Text,
     writer: &'a Value,
-) -> Option<super::super::buffered::PlainWrite<'a>> {
-    if !stream.raw_is_bytes.get() {
-        return None;
+    length: usize,
+) -> Option<NativeFlush<'a>> {
+    let raw = stream.raw.get();
+    if stream.raw_is_bytes.get() {
+        super::super::buffered::plain_write(rt, writer, raw).map(NativeFlush::Bytes)
+    } else if raw.is_none() {
+        None
+    } else {
+        super::super::buffered::window_write(rt, writer, raw, length).map(NativeFlush::Window)
     }
-    super::super::buffered::plain_write(rt, writer, stream.raw.get())
 }
 
 fn flush_native(
     rt: &mut Rt,
     this: Value,
     stream: &Text,
-    writer: super::super::buffered::PlainWrite<'_>,
+    writer: NativeFlush<'_>,
 ) -> PyResult<()> {
     let data = core::mem::take(&mut *stream.pending.borrow_mut());
-    let result = writer.write(rt, &data);
+    let result = match writer {
+        NativeFlush::Bytes(writer) => writer.write(rt, &data),
+        NativeFlush::Window(writer) => {
+            writer.write(&data);
+            Ok(())
+        }
+    };
     recycle_pending(rt, this, stream, data)?;
     result
 }
@@ -1143,12 +1164,7 @@ fn pair_sink<'a>(rt: &mut Rt, this: &'a Value) -> Option<&'a Text> {
 }
 
 fn pair_closed(rt: &mut Rt, stream: &Text) -> Option<PyResult<bool>> {
-    let cached = if stream.raw_is_bytes.get() {
-        stream.raw.get()
-    } else {
-        Value::NONE
-    };
-    super::super::buffered::plain_writer_closed(rt, stream.buffer.get(), cached)
+    super::super::buffered::plain_writer_closed(rt, stream.buffer.get(), stream.raw.get())
 }
 
 /// Whether [`exact_write_pair`] would append `text` and `end` to `this` now (its tests,
@@ -1171,8 +1187,23 @@ pub fn exact_pair_fits(
     let growth = string::len(text).saturating_add(string::len(end));
     let chunk = stream.chunk_size.get();
     let len = stream.pending.borrow().len();
+    let flushed = flushed_len(len, growth, string::len(end), chunk);
     len.saturating_add(growth) < chunk
-        || (string::len(end) < chunk && native_flush(rt, stream, &stream.buffer.get()).is_some())
+        || (string::len(end) < chunk
+            && native_flush(rt, stream, &stream.buffer.get(), flushed).is_some())
+}
+
+/// How many pending bytes a pair write of `growth` bytes (the last `end_len` of them its
+/// end) onto `len` pending bytes flushes once they reach `chunk`: the first write's bytes
+/// alone when they reach it by themselves (the end then waits in the emptied text layer),
+/// otherwise both.
+fn flushed_len(len: usize, growth: usize, end_len: usize, chunk: usize) -> usize {
+    let first = len.saturating_add(growth - end_len);
+    if first >= chunk {
+        first
+    } else {
+        len.saturating_add(growth)
+    }
 }
 
 /// Writes two ASCII strings to a native buffered sink (UTF-8, Latin-1 or ASCII: the same
@@ -1455,7 +1486,8 @@ fn write_ascii_pair_flushing(
         if flush_first && end.len() >= chunk {
             return None;
         }
-        Some(native_flush(rt, stream, &buffer)?)
+        let flushed = flushed_len(len, growth, end.len(), chunk);
+        Some(native_flush(rt, stream, &buffer, flushed)?)
     } else {
         None
     };

@@ -1412,20 +1412,36 @@ fn write_to_window(rt: &mut Rt, this: Value, source: Value) -> Option<PyResult<V
     if !s.raw_file.get() || !s.live.get() || super::file::known_closed(s.raw.get()) {
         return None;
     }
-    let mut window = s.buffer.try_borrow_mut().ok()?;
     let length = data.len();
+    let pos = window_fit(s, length)?;
+    // SAFETY: `plain_source` read the span of the caller-rooted source just now; nothing has
+    // run since that could resize or release it.
+    append_in_window(this, s, pos, unsafe { &*data })?;
+    black_box(source);
+    Some(int::from_i64(rt, length as i64))
+}
+
+/// Where `length` bytes go in the window as it stands when they fit it (CPython's
+/// `_io__Buffered_write_impl` first branch: no raw write); `None` otherwise.
+#[inline]
+fn window_fit(s: &Buffered, length: usize) -> Option<usize> {
+    let capacity = s.buffer.try_borrow().ok()?.len();
     let reset = s.read_end.get().is_none() && s.write_end.get().is_none();
     let pos = if reset { 0 } else { s.pos.get() };
-    if length >= window.len() || length > window.len() - pos {
-        return None;
-    }
-    if reset {
+    (length < capacity && length <= capacity - pos).then_some(pos)
+}
+
+/// Appends `data` at `pos` ([`window_fit`]) and moves the write span and position as
+/// CPython's first write branch does.
+#[inline]
+fn append_in_window(this: Value, s: &Buffered, pos: usize, data: &[u8]) -> Option<()> {
+    let mut window = s.buffer.try_borrow_mut().ok()?;
+    if s.read_end.get().is_none() && s.write_end.get().is_none() {
         s.pos.set(0);
         s.raw_pos.set(0);
     }
-    // SAFETY: `plain_source` read the span of the caller-rooted source just now; nothing has
-    // run since that could resize or release it.
-    window[pos..pos + length].copy_from_slice(unsafe { &*data });
+    let length = data.len();
+    window[pos..pos + length].copy_from_slice(data);
     drop(window);
     let write_end = s.write_end.get();
     if write_end.is_none() || s.write_start.get() > pos {
@@ -1434,8 +1450,55 @@ fn write_to_window(rt: &mut Rt, this: Value, source: Value) -> Option<PyResult<V
     adjust_position(this, pos + length);
     s.write_end
         .set(Some(write_end.unwrap_or(0).max(pos + length)));
-    black_box(source);
-    Some(int::from_i64(rt, length as i64))
+    Some(())
+}
+
+/// `writer.write(data)` of a TextIOWrapper's pending bytes, preflighted to land in the window
+/// of an exact buffered writer over an open exact `FileIO`: no raw write, no lock wait and no
+/// Python (the bytes object the text layer would pass is never observable).
+pub(super) struct WindowWrite<'a> {
+    stream: &'a Buffered,
+    writer: Value,
+    pos: usize,
+}
+
+impl WindowWrite<'_> {
+    /// Appends `data`, of the length preflighted.
+    pub(super) fn write(self, data: &[u8]) {
+        let appended = append_in_window(self.writer, self.stream, self.pos, data);
+        debug_assert!(appended.is_some(), "a preflighted window append");
+    }
+}
+
+/// Preflights [`WindowWrite`] of `length` bytes into `writer`, an exact `BufferedWriter`
+/// (not reading ahead) whose raw stream is the exact `FileIO` `raw`. An instance dict (which
+/// could shadow `write`), a held lock, a pending poll or bytes that do not fit go through
+/// normal I/O.
+pub(super) fn window_write<'a>(
+    rt: &Rt,
+    writer: &'a Value,
+    raw: Value,
+    length: usize,
+) -> Option<WindowWrite<'a>> {
+    let s = native::get::<Buffered>(writer)?;
+    if s.raw.get() != raw
+        || !s.raw_file.get()
+        || !s.initialized.get()
+        || !s.live.get()
+        || !s.lock.is_free()
+        || s.read_end.get().is_some()
+        || super::file::known_closed(raw)
+        || rt.thread().pending_poll() != 0
+        || objects::attrs::existing_dict(rt, *writer).is_some()
+    {
+        return None;
+    }
+    let pos = window_fit(s, length)?;
+    Some(WindowWrite {
+        stream: s,
+        writer: *writer,
+        pos,
+    })
 }
 
 /// Runs a method's general path with the payload checked first and its accounting synced
@@ -2077,17 +2140,24 @@ pub(super) fn plain_write<'a>(
 pub(super) fn plain_writer_closed(
     rt: &mut Rt,
     value: Value,
-    cached_bytes: Value,
+    cached_raw: Value,
 ) -> Option<PyResult<bool>> {
     let stream = native::get::<Buffered>(&value)?;
     if !stream.initialized.get() {
         return None;
     }
     let raw = stream.raw.get();
-    // Text cached this only for an exact BufferedWriter/BytesIO pair. The raw identity
-    // must still match: the underlying writer can be reinitialized or detached.
-    if !cached_bytes.is_none() && raw == cached_bytes && stream.raw_bytes.get() {
-        return Some(Ok(super::memory::bytes_closed_direct(raw)?));
+    // Text cached this only for an exact BufferedWriter over a BytesIO, or an exact
+    // buffered stream over a FileIO (whose `closed` is its descriptor's, as CPython's
+    // `fast_closed_checks`). The raw identity must still match: the underlying writer can be
+    // reinitialized or detached.
+    if !cached_raw.is_none() && raw == cached_raw {
+        if stream.raw_bytes.get() {
+            return Some(Ok(super::memory::bytes_closed_direct(raw)?));
+        }
+        if stream.raw_file.get() {
+            return Some(Ok(super::file::known_closed(raw)));
+        }
     }
     exact_writer_closed(rt, value, raw)
 }
