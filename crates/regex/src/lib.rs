@@ -333,10 +333,17 @@ impl CompiledRegex {
     /// The first position at or after `from` where a match in the byte subject `bytes` can
     /// start, found by searching for the pattern's leading bytes ([`analysis::Analysis`]'s
     /// `start_bytes`, which a lookbehind does not affect: a match begins with a byte it
-    /// consumes). `None` when none is left; `from` when the leading bytes are unknown or
-    /// more than three.
+    /// consumes). `None` when none is left; `from` when the leading bytes are unknown, or
+    /// more than three in a rest longer than 32 bytes.
     pub fn next_start(&self, bytes: &[u8], from: usize) -> Option<usize> {
         let Some(mask) = &self.analysis.start_bytes else { return Some(from) };
+        let rest = bytes.get(from..)?;
+        // A short rest is tested byte by byte against the mask: cheaper than collecting the
+        // members and setting up a vector search, and it skips for any number of members.
+        if rest.len() <= 32 {
+            let member = |&b: &u8| mask[usize::from(b >> 6)] >> (b & 63) & 1 != 0;
+            return rest.iter().position(member).map(|at| from + at);
+        }
         let mut members = [0u8; 3];
         let mut count = 0;
         for (word, &bits) in mask.iter().enumerate() {
@@ -348,7 +355,6 @@ impl CompiledRegex {
                 bits &= bits - 1;
             }
         }
-        let rest = bytes.get(from..)?;
         let at = match members[..count] {
             [a] => memchr::memchr(a, rest),
             [a, b] => memchr::memchr2(a, b, rest),
