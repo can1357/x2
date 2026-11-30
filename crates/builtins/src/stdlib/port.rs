@@ -14,6 +14,7 @@ pub mod members;
 mod prepare;
 
 use objects::dict::{self, Dict};
+use objects::list::List;
 use objects::string::Str;
 use objects::{Exc, Gc, PyResult, Rt, intern};
 use vm::binding::{Name, Value};
@@ -111,6 +112,90 @@ pub fn take(vm: &mut VmThread, namespace: Gc<Dict>, name: &'static str) -> PyRes
 pub fn import(vm: &mut VmThread, name: &'static str) -> PyResult<Value> {
     let name = intern::intern_static(&mut vm.rt, name)?;
     vm::import::import_module(vm, name)
+}
+
+/// `from module import *` into `namespace`: the names of `module.__all__` when it has one,
+/// else every name of its namespace that does not start with `_`, in its order.
+///
+/// # Errors
+/// What reading `__all__` or one of its names raises.
+pub fn star(vm: &mut VmThread, namespace: Gc<Dict>, module: Value) -> PyResult<()> {
+    let all = intern::intern_static(&mut vm.rt, "__all__")?;
+    if let Some(names) = objects::attribute::getattr_opt(&mut vm.rt, module, all)? {
+        let names = objects::container::iter(&mut vm.rt, names)?;
+        while let Some(name) = objects::container::next(&mut vm.rt, names)? {
+            let value = objects::attribute::getattr(&mut vm.rt, module, name)?;
+            dict::setitem(&mut vm.rt, namespace, name, value)?;
+        }
+        return Ok(());
+    }
+    let module = Gc::<vm::module::Module>::downcast(module).expect("an imported module");
+    let source = vm::module::namespace(module);
+    let mut cursor = 0;
+    while let Some((key, value)) = dict::next_item(source, &mut cursor) {
+        if Gc::<Str>::downcast(key).is_some_and(public) {
+            dict::setitem(&mut vm.rt, namespace, key, value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `name` does not start with `_`: a name `import *` and `__all__` computations take.
+pub fn public(name: Gc<Str>) -> bool {
+    objects::string::len(name) == 0 || objects::string::code_point_at(name, 0) != u32::from('_')
+}
+
+/// The builtin `name`, as module code resolves a name its module does not bind.
+///
+/// # Errors
+/// `NameError` when `builtins` has no such name.
+pub fn builtin(vm: &mut VmThread, name: &'static str) -> PyResult<Value> {
+    let builtins = Gc::<Dict>::downcast(vm.builtins()).expect("the builtins namespace is a dict");
+    let key = intern::intern_static(&mut vm.rt, name)?;
+    dict::lookup(&mut vm.rt, builtins, key)?
+        .ok_or_else(|| vm.rt.raise(Exc::NameError, format!("name '{name}' is not defined")))
+}
+
+/// The global `name` of `namespace` as module code reads it: the global, else the builtin.
+///
+/// # Errors
+/// `NameError` when neither exists.
+pub fn resolve(vm: &mut VmThread, namespace: Gc<Dict>, name: &'static str) -> PyResult<Value> {
+    match lookup(vm, namespace, name)? {
+        Some(value) => Ok(value),
+        None => builtin(vm, name),
+    }
+}
+
+/// `callable(*args)`.
+///
+/// # Errors
+/// What the call raises.
+pub fn call(vm: &mut VmThread, callable: Value, args: &[Value]) -> PyResult<Value> {
+    objects::call::call(&mut vm.rt, callable, args, Value::NONE)
+}
+
+/// A new list of the strings `names`, as a list display of string literals makes.
+///
+/// # Errors
+/// Allocation failures.
+pub fn str_list(vm: &mut VmThread, names: &[&str]) -> PyResult<Gc<List>> {
+    let list = objects::list::from_slice(&mut vm.rt, &[])?;
+    let list = Gc::<List>::exact(list).expect("a new list");
+    extend_strs(vm, list, names)?;
+    Ok(list)
+}
+
+/// `list.extend(names)` for the strings `names`.
+///
+/// # Errors
+/// Allocation failures.
+pub fn extend_strs(vm: &mut VmThread, list: Gc<List>, names: &[&str]) -> PyResult<()> {
+    for name in names {
+        let text = objects::string::from_str(&mut vm.rt, name)?;
+        objects::list::append(&mut vm.rt, list, text)?;
+    }
+    Ok(())
 }
 
 /// Appends the values of the `**kwargs` dict `kwargs` (or nothing for `None`) to `args` and

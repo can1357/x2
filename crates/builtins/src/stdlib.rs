@@ -43,6 +43,7 @@ pub mod errno;
 pub mod faulthandler;
 #[cfg(not(target_os = "emscripten"))]
 pub mod fcntl;
+pub mod genericpath_;
 pub mod functools;
 pub mod gc;
 #[cfg(not(target_os = "emscripten"))]
@@ -77,12 +78,14 @@ pub mod mmap;
 pub mod multiprocessing;
 pub mod opcode;
 pub mod operator;
+pub mod os_;
 pub mod pickle;
 pub mod port;
 pub mod posix;
 #[cfg(not(target_os = "emscripten"))]
 pub mod posixshmem;
 #[cfg(not(target_os = "emscripten"))]
+pub mod posixpath_;
 pub mod posixsubprocess;
 #[cfg(not(target_os = "emscripten"))]
 pub mod pwd;
@@ -108,6 +111,7 @@ pub mod socket;
 pub mod sqlite3;
 pub mod sre;
 pub mod stat;
+pub mod stat_;
 pub mod statistics;
 pub mod string;
 pub mod r#struct;
@@ -146,6 +150,10 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     vm::import::register_port(vm, &abc_::PORT);
     vm::import::register_port(vm, &collections_abc::PORT);
     vm::import::register_port(vm, &enum_::PORT);
+    vm::import::register_port(vm, &genericpath_::PORT);
+    vm::import::register_port(vm, &os_::PORT);
+    vm::import::register_port(vm, &posixpath_::PORT);
+    vm::import::register_port(vm, &stat_::PORT);
     vm::import::register_port(vm, &types_::PORT);
     register_native(vm, "_abc", abc::init);
     register_native(vm, "_bisect", bisect::init);

@@ -63,8 +63,11 @@ purpose. Executing a Python file for them at import would cost what the port sav
 5. **Precompiled members.** A port's Python members live in
    `crates/builtins/src/stdlib/<dir>/members.py`, derived from the upstream source: a
    `# port: <module>` header line, then only `def`, `async def` and `class` statements (with
-   decorators); `# line N` lines place the following text at line `N`, forward only, so the
-   code carries the upstream file's line numbers. The build script prepares each file
+   decorators) and `if` statements whose branches hold only those (upstream's conditional
+   definitions, condition and indentation kept; the condition runs against the port's globals
+   when the members are made); `# line N` lines place the following text at line `N`,
+   forward only, so the code carries the upstream file's line numbers. The build script
+   prepares each file
    (`stdlib/port/prepare.rs`, shared with the build), compiles it at the default optimisation
    level, verifies it and embeds the image beside the compiled text as a `Members` static named
    after the directory in capitals. `port::members::instantiate(vm, module, &STATIC)` loads the

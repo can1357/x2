@@ -5,11 +5,13 @@
 //!
 //! A members file starts with the line `# port: <module>`, the dotted name of the upstream
 //! module. Its top-level statements are `def`, `async def` and `class` statements (with their
-//! decorators) and nothing else. A line `# line N` puts the line after it at line `N` of the
+//! decorators) and `if` statements whose branches hold only such statements (upstream's
+//! conditional definitions, with upstream's conditions and indentation); nothing else. The
+//! unconditional names are distinct. A line `# line N` puts the line after it at line `N` of the
 //! compiled text, so code objects carry the upstream file's line numbers and tracebacks and
 //! `inspect.getsource` show the upstream lines; the directives must go forward.
 
-use frontend::ast::{Mod, Mode, Stmt};
+use frontend::ast::{Ast, Mod, Mode, Stmt, StmtId};
 
 /// A members file ready to load.
 pub struct Prepared {
@@ -79,10 +81,12 @@ pub fn prepare(source: &str) -> Result<Prepared, String> {
             Stmt::FunctionDef { name, .. }
             | Stmt::AsyncFunctionDef { name, .. }
             | Stmt::ClassDef { name, .. } => &ast[name],
-            _ => {
-                let line = ast.line(ast.span(statement).lo);
-                return Err(format!("line {line}: a members file holds only def and class statements"));
+            Stmt::If { body, orelse, .. } => {
+                conditional(&ast, &ast[body])?;
+                conditional(&ast, &ast[orelse])?;
+                continue;
             }
+            _ => return Err(not_a_member(&ast, statement)),
         };
         if names.contains(&name) {
             return Err(format!("{module} members: {name} is defined twice"));
@@ -91,6 +95,27 @@ pub fn prepare(source: &str) -> Result<Prepared, String> {
     }
     let image = embed(&text, &placeholder(&module))?;
     Ok(Prepared { module, text, image })
+}
+
+/// Checks a branch of a members file's `if`: definitions and nested `if`s only.
+fn conditional(ast: &Ast, branch: &[StmtId]) -> Result<(), String> {
+    for &statement in branch {
+        match ast[statement] {
+            Stmt::FunctionDef { .. } | Stmt::AsyncFunctionDef { .. } | Stmt::ClassDef { .. } => {}
+            Stmt::If { body, orelse, .. } => {
+                conditional(ast, &ast[body])?;
+                conditional(ast, &ast[orelse])?;
+            }
+            _ => return Err(not_a_member(ast, statement)),
+        }
+    }
+    Ok(())
+}
+
+/// The error for `statement`, which a members file may not hold.
+fn not_a_member(ast: &Ast, statement: StmtId) -> String {
+    let line = ast.line(ast.span(statement).lo);
+    format!("line {line}: a members file holds only def, class and if statements")
 }
 
 /// Compiles module source `text` at the default optimization level, naming its code objects

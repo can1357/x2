@@ -305,7 +305,9 @@ its Rust under `crates/builtins/src/stdlib/`, entered by `stdlib::register` with
   `AttributeError`) and `__dir__` (the namespace without the two hooks, plus the unread
   imports). Names upstream re-exports from another module are real attributes, set by `exec`.
 - Precompiled members: `crates/builtins/src/stdlib/<dir>/members.py` begins with
-  `# port: <module>` and holds only `def`, `async def` and `class` statements; `# line N` places
+  `# port: <module>` and holds only `def`, `async def` and `class` statements and `if`
+  statements whose branches hold only those (upstream's conditional definitions, their
+  conditions evaluated against the port's globals); `# line N` places
   what follows at line `N` (forward only) so code carries the upstream line numbers. The build
   script prepares, compiles and verifies each file and embeds it as the `Members` static
   `port::members::<DIR>` (directory name in capitals). `port::members::instantiate(vm, module,
@@ -384,9 +386,39 @@ the three are ports.
   them.
 
 `port::Globals` is how a port's natives read the module's globals (enum's natives use it
-too). Visible differences, as the plan accepts: `ABCMeta.__new__` is a builtin.
-`tests/stdlib_abc_types_port.rs` compares one report of the three modules with and
-without the ports.
+too; `port` also has the helpers the ports share for module-level statements: `reserve`,
+`bind`, `star` for `from m import *`, `str_list`, `builtin`, `resolve`). Visible
+differences, as the plan accepts: `ABCMeta.__new__` is a builtin.
+`tests/stdlib_abc_types_port.rs` compares one report of the three modules with and without
+the ports.
+
+### `stat`, `genericpath`, `posixpath`, `os`
+
+Every start imports these four (`site` imports `os`).
+
+- `stat_.rs`: the source's definitions are all replaced by `_stat`'s (`from _stat import *`)
+  except `SF_RESTRICTED`, the `FILE_ATTRIBUTE_*` constants and `_filemode_table`; the port
+  binds those and `_stat`'s names at the source's positions. No Python runs.
+- `genericpath_.rs`: imports and `__all__` in Rust; every function and the `ALL_BUT_LAST` /
+  `ALLOW_MISSING` singletons from `genericpath_/members.py`.
+- `posixpath_.rs`: constants, imports, `from genericpath import *`, `__all__`,
+  `splitext.__doc__`, `_varpattern`/`_varsub`/`_varsubb` and `supports_unicode_filenames` in
+  Rust; `splitroot` and `normpath` are `posix._path_splitroot_ex` and `posix._path_normpath`
+  (x2's `posix` always has them; the source's fallback definitions are not ported); the
+  other functions from `posixpath_/members.py`.
+- `os_.rs`: imports, `from posix import *` and `_exit`/`_clearenv`/`_create_environ`,
+  `os.path` and `sys.modules['os.path']`, the `supports_*` sets (the source's `_add` steps in
+  order over `posix._have_functions`), `SEEK_*`, every `__all__` addition, `environ` (made by
+  the source's `_create_environ_mapping` over `posix.environ`), `environb`, `fsencode` /
+  `fsdecode` (from `_fscodec`), the `P_*` constants, the `fspath` fallback and the
+  `process_cpu_count` alias run in Rust. Every function and class is in `os_/members.py`,
+  the conditional ones under the source's own `if` statements (`fwalk`, `spawn*`, `popen`,
+  `_wrap_close`, the Windows names, `process_cpu_count`). Names are reserved in source order,
+  conditional ones only when their condition holds. Without `posix` the port raises the
+  source's `ImportError('no os specific module found')` (x2 has no `nt`).
+
+`tests/stdlib_os_port.rs` compares one report of the four modules with and without the
+ports; the port tests share `tests/support/port_report.rs`.
 
 ## `_socket` and `select` (ADR 0032)
 

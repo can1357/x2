@@ -591,8 +591,11 @@ Every start: 1.1 ms → ≤ 0.2 ms together.
   in Rust, every ABC class and mixin precompiled Python with the source's line numbers. The
   mixins stay Python, not Rust as planned above: they are protocol calls on a Python
   receiver either way, and Python keeps their tracebacks, `__code__` and subclass overrides
-  identical; per-call speed of `isinstance(x, ABC)` is the `_abc` caches' (P4). `io`,
-  `stat`, `genericpath`, `posixpath`, `os` open.
+  identical; per-call speed of `isinstance(x, ABC)` is the `_abc` caches' (P4). `stat`,
+  `genericpath`, `posixpath`, `os` ported the same way (module-level statements in Rust,
+  functions and classes precompiled Python, `os`'s conditional definitions under upstream's
+  own `if`s; `stat` runs no Python). `io` (457 µs self on main 3b50a99) and the per-call
+  targets (`os.environ.get`, `os.path.join` in Rust) open.
 - Accept: `x2 empty.py` − `x2 -S empty.py` ≤ 0.6 ms with 3.5 (2.0 ms); `os.environ.get`
   ≤ 60 ns (254 ns); `os.path.join` ≤ 60 ns before P4, ≤ 30 ns after (103 ns).
 - Effort L; risk medium (everything imports these).

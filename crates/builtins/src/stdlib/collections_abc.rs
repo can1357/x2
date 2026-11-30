@@ -11,12 +11,12 @@
 //! with them: no class creation reads a registry, and the registries and the cache token end
 //! as the source leaves them.
 
-use objects::{BuiltinType, Gc, PyResult, dict, list, number};
+use objects::{BuiltinType, PyResult, dict, list, number};
 use vm::VmThread;
 use vm::binding::Value;
 use vm::import::{LibraryPort, PortModule};
 
-use super::port::{attr, bind, import, lookup, members, reserve, take};
+use super::port::{attr, bind, import, lookup, members, reserve, resolve, str_list, take};
 
 /// The `_collections_abc` port.
 pub static PORT: LibraryPort = LibraryPort {
@@ -179,12 +179,8 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     bind(vm, namespace, "EllipsisType", ellipsis)?;
     let function = builtin(vm, BuiltinType::Function);
     bind(vm, namespace, "FunctionType", function)?;
-    let mut names = Vec::with_capacity(ALL.len());
-    for name in ALL {
-        names.push(objects::string::from_str(&mut vm.rt, name)?);
-    }
-    let all = list::from_slice(&mut vm.rt, &names)?;
-    bind(vm, namespace, "__all__", all)?;
+    let all = str_list(vm, &ALL)?;
+    bind(vm, namespace, "__all__", all.value(&vm.rt))?;
     // This module has been renamed from collections.abc to _collections_abc to
     // speed up interpreter startup.
     let renamed = objects::string::from_str(&mut vm.rt, "collections.abc")?;
@@ -284,24 +280,8 @@ fn iterator_type(vm: &mut VmThread, value: Value) -> PyResult<Value> {
     Ok(type_value(vm, iterator))
 }
 
-/// The builtin `name` of the interpreter's `builtins`.
-fn builtin_named(vm: &mut VmThread, name: &'static str) -> PyResult<Value> {
-    let builtins = Gc::<dict::Dict>::downcast(vm.builtins()).expect("the builtins namespace is a dict");
-    let key = objects::intern::intern_static(&mut vm.rt, name)?;
-    dict::lookup(&mut vm.rt, builtins, key)?
-        .ok_or_else(|| vm.rt.raise(objects::Exc::NameError, format!("name '{name}' is not defined")))
-}
-
 /// `name(*args)` for the builtin `name`.
 fn call_builtin(vm: &mut VmThread, name: &'static str, args: &[Value]) -> PyResult<Value> {
-    let callable = builtin_named(vm, name)?;
-    objects::call::call(&mut vm.rt, callable, args, Value::NONE)
-}
-
-/// `name` as the module's code resolves it: a global, else a builtin.
-fn resolve(vm: &mut VmThread, namespace: Gc<dict::Dict>, name: &'static str) -> PyResult<Value> {
-    match lookup(vm, namespace, name)? {
-        Some(value) => Ok(value),
-        None => builtin_named(vm, name),
-    }
+    let callable = super::port::builtin(vm, name)?;
+    super::port::call(vm, callable, args)
 }

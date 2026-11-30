@@ -12,7 +12,7 @@ use objects::{Gc, PyResult, list};
 use vm::VmThread;
 use vm::import::{LibraryPort, PortModule};
 
-use super::port::{bind, import, members};
+use super::port::{bind, import, members, public, star};
 
 /// The `types` port.
 pub static PORT: LibraryPort = LibraryPort {
@@ -28,22 +28,14 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     let namespace = target.namespace;
     // from _types import *
     let source = import(vm, "_types")?;
-    let source = vm::module::namespace(
-        Gc::<vm::module::Module>::downcast(source).expect("_types is a module"),
-    );
-    let mut cursor = 0;
-    while let Some((key, value)) = dict::next_item(source, &mut cursor) {
-        if Gc::<Str>::downcast(key).is_some_and(|name| !name.to_string().starts_with('_')) {
-            dict::setitem(&mut vm.rt, namespace, key, value)?;
-        }
-    }
+    star(vm, namespace, source)?;
     members::instantiate(vm, target, &members::TYPES_)?;
     // __all__ = [n for n in globals() if not n.startswith('_')]  # for pydoc
     let names = list::from_slice(&mut vm.rt, &[])?;
     let entries = Gc::<list::List>::exact(names).expect("a new list");
     let mut cursor = 0;
     while let Some((key, _)) = dict::next_item(namespace, &mut cursor) {
-        if Gc::<Str>::downcast(key).is_some_and(|name| !name.to_string().starts_with('_')) {
+        if Gc::<Str>::downcast(key).is_some_and(public) {
             list::append(&mut vm.rt, entries, key)?;
         }
     }
