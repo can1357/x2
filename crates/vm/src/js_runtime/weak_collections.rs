@@ -119,6 +119,12 @@ impl WeakTable {
         if !last.is_unbound() && last == key {
             return Some(value);
         }
+        self.probe(key)
+    }
+
+    /// [`Self::get`]'s hash probe, out of line: the inline hits then need no saved registers.
+    #[inline(never)]
+    fn probe(&self, key: Value) -> Option<Value> {
         let value = self.entries.borrow().get(&key.to_bits()).copied()?;
         self.last.set([key, value]);
         Some(value)
