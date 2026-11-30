@@ -1330,7 +1330,9 @@ validated first, then the first `-X cpu_count` overrides it),
 `-X mp_start_method`/`X2_MP_START_METHOD` (`fork`, `spawn` or `forkserver`; x2's own setting, ADR
 0169: the start method `multiprocessing` uses by default, read by x2's `multiprocessing/context.py`
 from `sys._xoptions` and the environment; `configure` raises `RuntimeError` when it is given and
-x2's own modules cannot be imported)). UTF-8 mode
+x2's own modules cannot be imported), `-X x2_leaves`/`X2_LEAVES` (`on` or `off`; x2's own
+setting, ADR 0214: `off` sets `Invocation::leaves_off`, which keeps the `_x2_*` leaf
+accelerators out of the native-module table, docs/contracts/builtins.md)). UTF-8 mode
 is on by default (PEP 686): `Flags::utf8_mode` is false only for `-X utf8=0`/`PYTHONUTF8=0`, and
 `Flags::default()` has it on. `Flags::lazy_imports` is `-X lazy_imports=all`/`PYTHON_LAZY_IMPORTS=all`
 (`sys.flags.lazy_imports` 1, else -1; the importer's initial `sys.get_lazy_imports()` mode).

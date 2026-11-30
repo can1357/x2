@@ -966,6 +966,43 @@ fn mp_start_method_values_are_checked_at_start_up() {
     invocation(&["-I", "-c", "pass"], &variable("threads"));
 }
 
+/// `-X x2_leaves` and `X2_LEAVES` take `on` or `off`; the option wins over the variable,
+/// `-E` ignores the variable, and anything else is a fatal start-up error.
+#[test]
+fn x2_leaves_turns_the_leaf_accelerators_off() {
+    let variable =
+        |value: &'static str| move |name: &str| (name == "X2_LEAVES").then(|| value.to_owned());
+    let off = |items: &[&str], env: &dyn Fn(&str) -> Option<String>| {
+        invocation(items, env).leaves_off
+    };
+    assert!(!off(&["-c", "pass"], &no_environment));
+    assert!(off(&["-X", "x2_leaves=off", "-c", "pass"], &no_environment));
+    assert!(!off(&["-X", "x2_leaves=on", "-c", "pass"], &no_environment));
+    assert!(off(&["-c", "pass"], &variable("off")));
+    assert!(!off(&["-X", "x2_leaves=on", "-c", "pass"], &variable("off")));
+    assert!(!off(&["-E", "-c", "pass"], &variable("off")));
+    assert_eq!(
+        invocation(&["-X", "x2_leaves=off", "-c", "pass"], &no_environment).xoptions,
+        [("x2_leaves".to_owned(), Some("off".to_owned()))]
+    );
+    let rejected = |items: &[&str], env: &dyn Fn(&str) -> Option<String>, origin: &str| {
+        match parse_command_line(&args(items), env) {
+            Err(CliError::Fatal(message)) => assert_eq!(
+                message,
+                format!(
+                    "Fatal Python error: config_init_x2_leaves: {origin}: invalid value; \
+                     expected 'on' or 'off'\nPython runtime state: preinitialized\n\n"
+                ),
+                "{items:?}"
+            ),
+            other => panic!("expected a fatal error for {items:?}, got {other:?}"),
+        }
+    };
+    rejected(&["-X", "x2_leaves", "-c", "pass"], &no_environment, "-X x2_leaves");
+    rejected(&["-X", "x2_leaves=0", "-c", "pass"], &no_environment, "-X x2_leaves");
+    rejected(&["-c", "pass"], &variable("no"), "X2_LEAVES");
+}
+
 /// `-X lazy_imports`/`PYTHON_LAZY_IMPORTS` take `all` or `normal`; `-X pathconfig_warnings`
 /// takes 0, 1 or an empty value.
 /// One rejected lazy-imports setting: arguments, environment lookup and the fatal error.

@@ -368,6 +368,7 @@ fn run_program(command: Result<program::Command, program::CliError>, raw: &[OsSt
         path: Some(invocation.path.clone()),
         bytes_warning: invocation.bytes_warning,
         warnoptions: invocation.warnoptions.clone(),
+        leaves_off: invocation.leaves_off,
     };
     if program::configure(vm, &invocation).is_err()
         || builtins::install_with_options(vm, &options).is_err()

@@ -30,6 +30,9 @@ pub struct InstallOptions {
     pub bytes_warning: u8,
     /// Ordered `-W` filter options, before the implicit filter selected by `bytes_warning`.
     pub warnoptions: Vec<String>,
+    /// `-X x2_leaves=off`: leave the `_x2_*` leaf accelerators out of the native-module table,
+    /// so importing one raises `ModuleNotFoundError` ([`stdlib::register`]).
+    pub leaves_off: bool,
 }
 
 /// Installs Python builtins and native modules with embedding defaults.
@@ -69,7 +72,7 @@ pub fn install_with_options(vm: &mut VmThread, options: &InstallOptions) -> PyRe
         })?;
         vm.set_common_const(id, value);
     }
-    stdlib::register(vm);
+    stdlib::register(vm, options.leaves_off);
     vm.set_warning_hook(Some(stdlib::warnings::warn));
     vm.set_sourced_warning_hook(Some(stdlib::warnings::warn_with_source));
     vm.rt.set_warning_hook(objects_warning);

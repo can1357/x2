@@ -133,8 +133,9 @@ mod bun_compression;
 /// Registers every native standard-library module for lazy import.
 ///
 /// Called once by [`crate::install_with_options`] before the builtin module names are
-/// frozen into `sys.builtin_module_names`.
-pub fn register(vm: &mut VmThread) {
+/// frozen into `sys.builtin_module_names`. With `leaves_off` (`-X x2_leaves=off`) the leaf
+/// accelerators ([`register_leaf`]) are left out.
+pub fn register(vm: &mut VmThread, leaves_off: bool) {
     register_native(vm, "_abc", abc::init);
     register_native(vm, "_bisect", bisect::init);
     register_native(vm, "_blake2", blake2::init);
@@ -219,7 +220,7 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "_x2", x2_introspect::init);
     vm::js_runtime::register_internal(vm, "internal:x2", x2_introspect::js_module);
     vm::js_runtime::register_internal(vm, "internal:bun-compression", bun_compression::module);
-    register_native(vm, "_x2_http", http::init);
+    register_leaf(vm, leaves_off, "_x2_http", http::init);
     register_native(vm, "_collections", collections::init);
     register_native(vm, "_contextvars", contextvars::init);
     register_native(vm, "_functools", functools::init);
@@ -261,4 +262,23 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "_math_integer", math_integer::init);
     register_native(vm, "posix", posix::init);
     register_native(vm, "time", time::init);
+}
+
+/// Registers a leaf accelerator: a private `_x2_<module>` native that an owned library module
+/// imports inside `try`/`except ImportError`, binding its names to `None` when it fails, and
+/// whose functions answer the common case of a public Python function or decline
+/// (`docs/contracts/builtins.md`, "Leaf accelerators"). Under `leaves_off`
+/// (`-X x2_leaves=off`) it stays out of the table: importing it raises
+/// `ModuleNotFoundError`, it is absent from `sys.builtin_module_names`, and the owned module
+/// runs its Python reference code. Natives that other code needs unconditionally, such as
+/// `_x2_sqlite3` behind `bun:sqlite`, are not leaves.
+fn register_leaf(
+    vm: &mut VmThread,
+    leaves_off: bool,
+    name: &'static str,
+    init: vm::native::NativeInit,
+) {
+    if !leaves_off {
+        register_native(vm, name, init);
+    }
 }

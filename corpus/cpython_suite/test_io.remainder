@@ -1,0 +1,38 @@
+# test_io: differences from CPython 3.15.2 x2 still has (corpus/tools/cpython_suite.py).
+<crash> test.test_io.test_signals.CSignalsTest.test_interrupted_write_unbuffered
+<crash> test.test_io.test_signals.PySignalsTest.test_interrupted_write_unbuffered
+test.test_io.test_bufferedio.CBufferedRandomTest.test_error_through_destructor
+test.test_io.test_bufferedio.CBufferedReaderTest.test_error_through_destructor
+test.test_io.test_bufferedio.CBufferedWriterTest.test_error_through_destructor
+test.test_io.test_bufferedio.PyBufferedRandomTest.test_error_through_destructor
+test.test_io.test_bufferedio.PyBufferedRandomTest.test_truncate
+test.test_io.test_bufferedio.PyBufferedReaderTest.test_error_through_destructor
+test.test_io.test_bufferedio.PyBufferedWriterTest.test_error_through_destructor
+[default] test.test_io.test_bufferedio.PyBufferedWriterTest.test_truncate
+[noleaves] test.test_io.test_bufferedio.PyBufferedWriterTest.test_truncate
+test.test_io.test_fileio.CAutoFileTests.testRecursiveRepr
+test.test_io.test_general.CMiscIOTest.test___all__
+test.test_io.test_general.CMiscIOTest.test_check_encoding_errors
+test.test_io.test_general.CMiscIOTest.test_check_encoding_warning
+test.test_io.test_textio.CTextIOWrapperTest.test_chunk_size
+test.test_io.test_textio.CTextIOWrapperTest.test_constructor
+test.test_io.test_textio.CTextIOWrapperTest.test_error_through_destructor
+test.test_io.test_textio.CTextIOWrapperTest.test_initialization
+test.test_io.test_textio.CTextIOWrapperTest.test_internal_buffer_size
+test.test_io.test_textio.CTextIOWrapperTest.test_issue119506
+test.test_io.test_textio.CTextIOWrapperTest.test_issue142594
+test.test_io.test_textio.CTextIOWrapperTest.test_issue35928
+test.test_io.test_textio.CTextIOWrapperTest.test_reconfigure_errors
+test.test_io.test_textio.CTextIOWrapperTest.test_reentrant_detach_during_flush [close]
+test.test_io.test_textio.CTextIOWrapperTest.test_reentrant_detach_during_flush [detach]
+test.test_io.test_textio.CTextIOWrapperTest.test_reentrant_detach_during_flush [read via writeflush]
+test.test_io.test_textio.CTextIOWrapperTest.test_reentrant_detach_during_flush [reconfigure]
+test.test_io.test_textio.CTextIOWrapperTest.test_reentrant_detach_during_flush [seek]
+test.test_io.test_textio.CTextIOWrapperTest.test_reentrant_detach_during_flush [tell]
+test.test_io.test_textio.CTextIOWrapperTest.test_reentrant_detach_during_flush [truncate]
+test.test_io.test_textio.CTextIOWrapperTest.test_reentrant_detach_during_read [read]
+test.test_io.test_textio.CTextIOWrapperTest.test_reentrant_detach_during_read [readline]
+test.test_io.test_textio.CTextIOWrapperTest.test_reentrant_seek_during_tell
+test.test_io.test_textio.PyTextIOWrapperTest.test_append_bom
+test.test_io.test_textio.PyTextIOWrapperTest.test_basic_io
+test.test_io.test_textio.PyTextIOWrapperTest.test_error_through_destructor

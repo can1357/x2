@@ -136,5 +136,29 @@ class ChildCpu(unittest.TestCase):
         self.assertGreater(got.eval_cost, 20_000_000)  # 3M additions: tens of milliseconds
 
 
+class ColdStart(unittest.TestCase):
+    def sample(self, worker: Worker, directory: str, name: str, source: str):
+        path = Path(directory) / f"import_{name}.py"
+        path.write_text(source)
+        program = Program(path.stem, path, cwd=path.parent, cold_start=True)
+        return worker.sample(program, path.read_bytes(), 60)
+
+    def test_imports_are_cold_and_charged_beyond_the_bare_start(self):
+        """A cold-start row pays for modules the worker itself has imported (json, multiprocessing):
+        importing them costs far more than an empty program, whose cost is little beyond the
+        bare start; a failed run is an error."""
+        metric = "cpu" if counters.unavailable() else "instructions"
+        impl = bench.Impl("oracle", [sys.executable], [])
+        with tempfile.TemporaryDirectory() as directory, \
+                Worker(impl, Program("cold", Path(directory) / "x.py"), metric, js="node") as worker:
+            empty = self.sample(worker, directory, "empty", "print('ok')\n")
+            heavy = self.sample(worker, directory, "heavy", "import json, multiprocessing.pool, asyncio\nprint('ok')\n")
+            with self.assertRaises(WorkerError):
+                self.sample(worker, directory, "failing", "raise SystemExit(3)\n")
+        self.assertEqual((empty.stdout, heavy.stdout), (b"ok\n", b"ok\n"))
+        self.assertEqual((empty.parse_cost, heavy.parse_cost), (0, 0))
+        self.assertGreater(heavy.eval_cost, 3 * empty.eval_cost)
+
+
 if __name__ == "__main__":
     unittest.main()

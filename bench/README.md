@@ -112,6 +112,32 @@ each one gets its own `frontend` and `geomean` rows, since their references diff
 OS- and memory-bound, so the default run skips them (`NOT_DEFAULT` in `corpus/tools/micro.py`);
 name them to run them.
 
+**Library rows.** `bench/micro/stdlib_<family>.py` hold the 136 library kernels of
+docs/roadmap/stdlib-in-rust.md, grouped by family (`io`, `os`, `serialize`, `re`, `binary`,
+`collections`, `functools`, `text`, `datetime`, `numbers`, `types`, `runtime`, `threading`,
+`net`): one loop per library operation, each run once at the size in the file's `KERNELS`
+(about 8 ms under CPython 3.13, at most about 20 ms under x2 when the plan measured them), and
+one printed checksum of a value each kernel returns. `stdlib_<family>.js` are the JavaScript
+table's operations (console and `fs` in `io`, `JSON` in `serialize`, `path` in `os`, `Buffer`,
+`TextEncoder` and `crypto` in `binary`, `URL` in `net`, `util` in `text`, and `events`, which
+has no Python twin), sized at about 8 ms under bun; `stdlib_io.js` prints its console lines.
+The roadmap's units quote these rows.
+
+**Cold import rows.** `bench/micro/import_<set>.py` import the roadmap's import sets
+(`http_server`, `asyncio`, `multiprocessing_pool`, `re`, `json_codecs_hashlib`, `logging`,
+`unittest`, `scripting`) and print one line. A Python file named `import_*` is a cold-start row
+(`micro_worker.Program.cold_start`): no worker, each check and sample is the program as a
+process of its own, so nothing is imported before it, and the row's cost is the process's
+beyond the implementation's bare start (`-S -c pass`): `site` and the imports, which is what
+`-X importtime` sums. Time them with `cargo x micro import_re import_asyncio --metric=cpu`
+(`--fast` for one run).
+
+```sh
+cargo x micro stdlib_io stdlib_re --metric=cpu                       # library rows against CPython
+cargo x micro stdlib_net stdlib_binary --lang=js --js=bun --metric=wall
+cargo x micro import_http_server import_asyncio --metric=cpu --runs=9
+```
+
 `cargo x micro` builds release `x2` and runs `corpus/tools/micro.py`. On a terminal it draws one table
 that fills in while it runs: a spinner on the cell being measured, a progress bar per row, and per x2
 configuration the multiplier `×` (CPython eval cost ÷ x2 eval cost, above 1 when x2 is faster)

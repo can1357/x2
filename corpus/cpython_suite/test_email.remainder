@@ -1,0 +1,2 @@
+# test_email: differences from CPython 3.15.2 x2 still has (corpus/tools/cpython_suite.py).
+test.test_email.test__encoded_words.TestDecode.test_invalid_character_in_charset

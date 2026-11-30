@@ -35,9 +35,18 @@ as the exact bytes zlib deflates to) runs only when x2 reports the same library 
 the oracle; otherwise it is a ``skip`` with both values, never a failure. Under ``--cache-stats`` the report
 x2 prints to stderr is summed over all tests and printed per site kind; it never
 takes part in the comparison.
+
+Under ``--impl x2`` a second pass reruns, with ``-X x2_leaves=off`` after the other x2 flags,
+every selected Python test that imports a module x2 owns in ``lib/`` (a package counts when
+it holds one, a submodule when it lies in one): with the ``_x2_*`` leaf accelerators refused,
+the owned modules run their Python reference code and must print the same expectations
+(docs/contracts/builtins.md, "Leaf accelerators"). Its results are reported apart, marked
+``[x2_leaves=off]``, and summed under ``leaves_off`` in the summary; an unexpected one fails
+the run like any other. ``--no-leaves-pass`` skips it.
 """
 
 import argparse
+import ast
 import difflib
 import json
 import os
@@ -64,6 +73,9 @@ MODES = {"interp": ("--jit=off", "--baseline=off"), "baseline": ("--jit=off", "-
          "jit": ("--jit=on", "--baseline=off"), "tiers": ("--jit=on", "--baseline=on"), "default": ()}
 DIFF_LINES = 12
 UNEXPECTED = ("FAIL", "XPASS", "ERROR", "TIMEOUT")
+# x2's own library modules (crates/vm/src/import/owned.rs), and the option of the second pass.
+OWNED_LIB = oracle.ROOT / "lib"
+LEAVES_OFF = ("-X", "x2_leaves=off")
 # Features whose expected output belongs to a system library rather than to the interpreter:
 # each maps to a program printing the library's identity under both interpreters.
 LIBRARY_FEATURES = {
@@ -164,6 +176,40 @@ def check(test: Path, cmd: list[str], strict: bool, timeout: float, args: argpar
     return Result(test, tier, "TIMEOUT" if outcome.timed_out else "FAIL", "\n".join(problems), stats)
 
 
+def owned_modules() -> frozenset[str]:
+    """Dotted names of the Python modules x2 owns: every ``.py`` file below ``lib/`` but the
+    JavaScript library's ``lib/ts`` and ``__main__`` scripts, a package by its ``__init__``."""
+    names = set()
+    for path in OWNED_LIB.rglob("*.py"):
+        parts = list(path.relative_to(OWNED_LIB).with_suffix("").parts)
+        if parts[0] == "ts" or parts[-1] == "__main__":
+            continue
+        if parts[-1] == "__init__":
+            parts.pop()
+        names.add(".".join(parts))
+    return frozenset(names)
+
+
+def imports_owned(test: Path, owned: frozenset[str]) -> bool:
+    """Whether the Python test ``test`` imports, by an absolute ``import`` or ``from`` statement
+    anywhere in its source, an owned module, a package holding one, or a submodule of one."""
+    if test.suffix != ".py":
+        return False
+    try:
+        tree = ast.parse(test.read_bytes(), str(test))
+    except (SyntaxError, ValueError):
+        return False
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            imported.add(node.module)
+            imported.update(f"{node.module}.{alias.name}" for alias in node.names)
+    return any(name == module or module.startswith(name + ".") or name.startswith(module + ".")
+               for name in imported for module in owned)
+
+
 def command(args: argparse.Namespace) -> tuple[list[str], list[str]]:
     """The command prefix for the chosen implementation, and the mode flags for the summary."""
     tiers = MODES[getattr(args, "mode", "interp")]
@@ -238,6 +284,9 @@ def main() -> int:
                         help="fail if a tier named in the targets has no selected test (gates use this)")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     parser.add_argument("--no-record", action="store_true", help="do not append to corpus/summaries.jsonl")
+    parser.add_argument("--no-leaves-pass", action="store_true",
+                        help="skip the second x2 pass, under -X x2_leaves=off, over tests that import "
+                             "modules x2 owns in lib/")
     parser.add_argument("--timeout", type=float, default=None,
                         help="seconds per test (default 30, or 300 with --gc-stress, --gc-verify, --deopt-stress, --jit-stress or --thread-stress)")
     args = parser.parse_args()
@@ -260,11 +309,17 @@ def main() -> int:
                 selected.append(test)
         tests = selected
     skipped = library_skips(tests, cmd) if args.impl == "x2" else {}
+    leaves_tests = []
+    if args.impl == "x2" and not args.no_leaves_pass:
+        owned = owned_modules()
+        leaves_tests = [test for test in tests if test not in skipped and imports_owned(test, owned)]
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
         results = list(pool.map(
             lambda test: Result(test, tier_of(test) or 0, "skip", skipped[test], {}) if test in skipped
             else check(test, cmd, strict, args.timeout, args), tests))
-    return report(results, args, flags)
+        leaves_off = list(pool.map(
+            lambda test: check(test, [*cmd, *LEAVES_OFF], strict, args.timeout, args), leaves_tests))
+    return report(results, args, flags, leaves_off)
 
 
 def library_skips(tests: list[Path], cmd: list[str]) -> dict[Path, str]:
@@ -289,11 +344,15 @@ def library_skips(tests: list[Path], cmd: list[str]) -> dict[Path, str]:
             for test, tags in tagged.items() if tags & reasons.keys()}
 
 
-def report(results: list[Result], args: argparse.Namespace, flags: list[str]) -> int:
-    """Print failures, per-tier counts and the summary line; return the exit status."""
+def report(results: list[Result], args: argparse.Namespace, flags: list[str],
+           leaves_off: list[Result]) -> int:
+    """Print failures, per-tier counts and the summary line; return the exit status.
+    ``leaves_off`` holds the second pass's results, reported apart."""
     unexpected = [result for result in results if result.status in UNEXPECTED]
-    for result in unexpected:
-        print(f"{result.status} {oracle.rel(result.test)}")
+    leaves_unexpected = [result for result in leaves_off if result.status in UNEXPECTED]
+    for result, mark in [*((result, "") for result in unexpected),
+                         *((result, " [x2_leaves=off]") for result in leaves_unexpected)]:
+        print(f"{result.status} {oracle.rel(result.test)}{mark}")
         if result.detail:
             print("    " + result.detail.replace("\n", "\n    "))
     for result in results:
@@ -314,6 +373,10 @@ def report(results: list[Result], args: argparse.Namespace, flags: list[str]) ->
         print(f"  {tier.upper()}: {counts['passed']}/{counts['total']} passed{extra}")
     passed = sum(counts["passed"] for counts in tiers.values())
     print(f"  total: {passed}/{len(results)} passed, {len(unexpected)} unexpected")
+    leaves_passed = sum(result.status == "pass" for result in leaves_off)
+    if leaves_off:
+        print(f"  -X x2_leaves=off: {leaves_passed}/{len(leaves_off)} passed, "
+              f"{len(leaves_unexpected)} unexpected")
     stats: cachestats.Totals = {}
     for result in results:
         cachestats.add(stats, result.stats)
@@ -339,13 +402,15 @@ def report(results: list[Result], args: argparse.Namespace, flags: list[str]) ->
         "passed": passed,
         "total": len(results),
         "unexpected": len(unexpected),
+        "leaves_off": {"passed": leaves_passed, "total": len(leaves_off),
+                       "unexpected": len(leaves_unexpected)},
     }
     if "--cache-stats" in flags:
         summary["cache_stats"] = cachestats.summary(stats)
     print("corpus-summary " + json.dumps(summary, separators=(",", ":"), sort_keys=True))
     if not args.no_record:
         record(summary, args)
-    return 1 if unexpected or problems else 0
+    return 1 if unexpected or leaves_unexpected or problems else 0
 
 
 def record(summary: dict, args: argparse.Namespace) -> None:

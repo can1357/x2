@@ -261,6 +261,10 @@ pub struct Invocation {
     pub no_addons: bool,
     /// Expose `stream/iter` and `zlib/iter` for this process and its workers.
     pub experimental_stream_iter: bool,
+    /// `-X x2_leaves=off` or `X2_LEAVES=off`: the `_x2_*` leaf accelerators of the owned
+    /// library modules refuse to import, so those modules run their Python reference code
+    /// (`docs/contracts/builtins.md`, "Leaf accelerators").
+    pub leaves_off: bool,
 }
 
 /// The outcome of [`parse_command_line`].
@@ -398,6 +402,9 @@ pub const HELP_XOPTIONS: &str = "The following implementation-specific options a
 -X utf8[=0|1]: enable (1) or disable (0) UTF-8 mode; also PYTHONUTF8
 -X warn_default_encoding: enable opt-in EncodingWarning for 'encoding=None';
          also PYTHONWARNDEFAULTENCODING
+-X x2_leaves=[on|off]: off makes the _x2_* accelerators of library modules
+         refuse to import, so the modules run their Python code (x2 only);
+         also X2_LEAVES
 ";
 
 /// `--help-env`: CPython 3.15's text for the environment variables x2 honours.
@@ -431,6 +438,8 @@ PYTHONINTMAXSTRDIGITS: limit the size of int<->str conversions;
 PYTHON_LAZY_IMPORTS: control global lazy imports (-X lazy_imports)
 X2_MP_START_METHOD: the start method multiprocessing uses by default
                   (-X mp_start_method)
+X2_LEAVES       : off makes library accelerators refuse to import
+                  (-X x2_leaves)
 PYTHONNOUSERSITE: disable user site directory (-s)
 PYTHONOPTIMIZE  : enable level 1 optimizations (-O)
 PYTHONPROFILEIMPORTTIME: show how long each import takes (-X importtime)
@@ -1017,6 +1026,13 @@ fn parse_python_command_line(
             }
         }
     }
+    let leaves_off = match xoption(&xoptions, LEAVES_OPTION) {
+        Some(value) => leaves_setting(value.text(), "-X x2_leaves")?,
+        None => match environment(LEAVES_VARIABLE) {
+            Some(value) => leaves_setting(Some(&value), LEAVES_VARIABLE)?,
+            None => false,
+        },
+    };
     match xoption(&xoptions, "pathconfig_warnings") {
         Some(value) => pathconfig_warnings(
             value.text(),
@@ -1116,6 +1132,7 @@ fn parse_python_command_line(
         profiles,
         no_addons: false,
         experimental_stream_iter: false,
+        leaves_off,
     })))
 }
 
@@ -1401,6 +1418,26 @@ fn mp_start_method(value: Option<&str>, origin: &str) -> Result<(), CliError> {
         _ => Err(fatal(
             "config_init_mp_start_method",
             &format!("{origin}: invalid value; expected 'fork', 'spawn' or 'forkserver'"),
+            "preinitialized",
+        )),
+    }
+}
+
+/// The `-X` option that turns the `_x2_*` leaf accelerators off (`x2_leaves=off`) or on.
+const LEAVES_OPTION: &str = "x2_leaves";
+
+/// The environment variable of [`LEAVES_OPTION`]; the option wins over it.
+const LEAVES_VARIABLE: &str = "X2_LEAVES";
+
+/// Whether an `x2_leaves` setting turns the leaf accelerators off: `off` does, `on` does not;
+/// any other value, a bare `-X x2_leaves` included, is refused before the program starts.
+fn leaves_setting(value: Option<&str>, origin: &str) -> Result<bool, CliError> {
+    match value {
+        Some("on") => Ok(false),
+        Some("off") => Ok(true),
+        _ => Err(fatal(
+            "config_init_x2_leaves",
+            &format!("{origin}: invalid value; expected 'on' or 'off'"),
             "preinitialized",
         )),
     }

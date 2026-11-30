@@ -61,6 +61,12 @@ worker's counter does not see, so ``--plb`` refuses to count those) and ``wall``
 keep the best of ``--runs`` (default 7; one timed run after the check with ``--fast``). No
 metric includes interpreter startup or worker IPC beyond a fixed handshake.
 
+Rows named ``import_*.py`` are cold-start rows (``micro_worker.Program.cold_start``): each
+check and sample runs ``INTERPRETER FILE`` as a process of its own, so the imports it times
+are cold in both runtimes (only the code caches are warm, from the check), and its cost is
+the process's beyond the implementation's bare start (``-S -c pass``): ``site`` and the
+program's imports, the sum ``-X importtime`` reports.
+
 Every sample must succeed and print exactly the checking oracle's stdout. Workers persist across
 programs, so imports may already be warm. PLB's HTTP server and ``--ben`` are the exceptions:
 every runtime gets a fresh process for each check and sample. Prior samples cannot warm their
@@ -98,6 +104,8 @@ NOT_DEFAULT = frozenset({
     "fork_exit",  # the cost of fork(2) itself
     "big_list_slice_store",  # page faults on fresh 40 MB buffers
 })
+# Python snippets whose rows time imports in a fresh process each run (cold-start rows).
+COLD_PREFIX = "import_"
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 FPS = 12
 TIME_WIDTH = 9
@@ -554,6 +562,13 @@ def clock(seconds: float) -> str:
     return f"{minutes}m{seconds:02d}s" if minutes else f"{seconds}s"
 
 
+def local_program(path: Path) -> Program:
+    """The row of the snippet, kernel or program at ``path``: a cold-start row for a Python file
+    named ``import_*``."""
+    cold = path.name.startswith(COLD_PREFIX) and path.suffix == ".py"
+    return Program(path.stem, path, cold_start=cold)
+
+
 def local_programs(names: list[str], langs: list[str]) -> list[Program]:
     """Programs named as snippets, kernels or paths; when none are, every snippet of ``langs`` in
     ``bench/micro/`` except ``NOT_DEFAULT``.
@@ -568,12 +583,12 @@ def local_programs(names: list[str], langs: list[str]) -> list[Program]:
             found = sorted(path for path in MICRO.glob(f"*{suffix}") if path.stem not in NOT_DEFAULT)
             if not found:
                 oracle.die(f"{oracle.rel(MICRO)} has no {suffix} snippets")
-            selected += [Program(path.stem, path) for path in found]
+            selected += [local_program(path) for path in found]
         return selected
     for name in names:
         path = next((path for path in (Path(name), oracle.ROOT / name) if path.is_file()), None)
         if path is not None:
-            selected.append(Program(path.stem, path.resolve()))
+            selected.append(local_program(path.resolve()))
             continue
         own = [lang for lang, suffixes in LANGS.items() if name.endswith(suffixes[0])]
         found = []
@@ -583,7 +598,7 @@ def local_programs(names: list[str], langs: list[str]) -> list[Program]:
             found += [path for path in candidates if path.is_file()][:1]
         if not found:
             oracle.die(f"no {' or '.join(own or langs)} snippet, kernel or file named {name}")
-        selected += [Program(path.stem, path) for path in found]
+        selected += [local_program(path) for path in found]
     return selected
 
 
@@ -619,7 +634,7 @@ def measure_row(board: Board, row: Row, workers: dict[tuple[int, str], Worker | 
                 try:
                     got = worker.sample(program, source, timeout)
                 except (WorkerError, OSError):
-                    if not program.fresh_worker:
+                    if not (program.fresh_worker or program.cold_start):
                         del workers[key]
                     raise
             except (WorkerError, OSError) as error:

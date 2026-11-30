@@ -182,6 +182,7 @@ fn start_child(child: &mut VmThread, startup: Option<&Invocation>) -> Result<(),
                     path: Some(invocation.path.clone()),
                     bytes_warning: invocation.bytes_warning,
                     warnoptions: invocation.warnoptions.clone(),
+                    leaves_off: invocation.leaves_off,
                 }
             }
             None => crate::InstallOptions::default(),

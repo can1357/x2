@@ -53,6 +53,10 @@ LANGS = {"py": (".py",), "js": (".js", ".mjs", ".cjs"), "ts": (".ts", ".mts", ".
 X2_FORK = {"X2_MP_START_METHOD": "fork"}
 FORK = ("import multiprocessing,runpy,sys;multiprocessing.set_start_method('fork');"
         "sys.argv={argv!r};runpy.run_path(sys.argv[0],run_name='__main__')")
+# A cold-start row's reference point: the interpreter starting without ``site`` and running
+# nothing, measured BARE_RUNS times (once when counting, which reproduces) per implementation.
+BARE_START = ("-S", "-c", "pass")
+BARE_RUNS = 5
 
 
 @dataclass(frozen=True)
@@ -97,6 +101,12 @@ class Program:
     worker replaces while it runs: under ``cpu`` by the worker's CPU clock, so the reported
     duration is CPU time; counting instructions by a phase boundary, so the parent counts the
     region between the program's last two clock calls (the reported duration is then ignored).
+
+    ``cold_start`` runs a Python program without any worker: each check and sample is a new
+    process, ``INTERPRETER FILE ARGS``, so nothing the worker imported is warm. Its execution
+    cost is the whole process's beyond the least cost of the implementation's bare start
+    (``BARE_START``): ``site``, the program's imports and its work, what ``-X importtime``
+    sums. It has no compilation cost.
     """
 
     name: str
@@ -107,6 +117,7 @@ class Program:
     fork_workers: bool = False
     fresh_worker: bool = False
     timing: Callable[[bytes], tuple[int, bytes]] | None = None
+    cold_start: bool = False
 
     @property
     def lang(self) -> str:
@@ -156,6 +167,7 @@ class Worker:
         self.jitless = jitless
         self.resources = ExitStack()
         self.shared: _Process | None = None
+        self.bare: int | None = None  # the least cost of BARE_START, once a cold row needed it
 
     def interpreter(self) -> tuple[list[str], dict[str, str]]:
         """The worker script under its interpreter, and the environment entries it adds: the ``js``
@@ -182,6 +194,8 @@ class Worker:
     def sample(self, program: Program, source: bytes, timeout: float) -> Sample:
         """Start a new interpreter for each isolated check or measured run, outside the measured
         phases; a self-timing program's reported duration replaces its execution time."""
+        if program.cold_start:
+            return self.cold_sample(program, timeout)
         if program.fresh_worker:
             with _Process(self.command, self.env, self.metric) as fresh:
                 got = fresh.sample(program, source, timeout)
@@ -197,6 +211,35 @@ class Worker:
         if got.region_cost is None:
             raise WorkerError("no region", "the program never called time.perf_counter_ns twice")
         return Sample(got.parse_cost, got.region_cost, stdout, got.region_cost)
+
+    def cold_sample(self, program: Program, timeout: float) -> Sample:
+        """Run a ``cold_start`` program as a process of its own and charge it what it costs
+        beyond the bare start, measured first when this worker has not yet done so."""
+        if program.lang != "py":
+            raise WorkerError("not Python", f"{program.name}: cold-start rows run Python programs only")
+        env = {**bench.bench_env(self.impl), **program.env}
+        if self.bare is None:
+            self.bare = min(self.process_cost([*self.impl.cmd, *BARE_START], env, program.cwd, timeout)[0]
+                            for _ in range(1 if self.metric == "instructions" else BARE_RUNS))
+        cost, stdout = self.process_cost([*self.impl.cmd, str(program.path), *program.args], env,
+                                         program.cwd, timeout)
+        return Sample(0, max(0, cost - self.bare), stdout)
+
+    def process_cost(self, cmd: list[str], env: dict[str, str], cwd: Path,
+                     timeout: float) -> tuple[int, bytes]:
+        """One run of ``cmd`` as its own process: its cost in this worker's metric
+        (nanoseconds or instructions) and its stdout; a failed run is a ``WorkerError``."""
+        run = bench.measure(cmd, timeout, env, cwd, count=self.metric == "instructions")
+        if run.timed_out:
+            raise WorkerError("timeout", f"{' '.join(cmd)} timed out after {timeout:g}s")
+        if run.exit != 0:
+            tail = run.stderr[-1000:].decode(errors="replace").strip()
+            raise WorkerError(f"exit {run.exit}", f"{' '.join(cmd)} exited {run.exit}" +
+                              (f": {tail}" if tail else ""))
+        if self.metric == "instructions":
+            assert run.instructions is not None
+            return run.instructions, run.stdout
+        return round((run.cpu if self.metric == "cpu" else run.seconds) * 1e9), run.stdout
 
 
 class _Process:

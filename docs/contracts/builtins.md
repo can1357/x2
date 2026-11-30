@@ -195,6 +195,25 @@ docs/design/threads.md §5.5; codec, hash and buffered/text stream objects hold 
 (§5.4): a second thread waits, the same thread re-entering a buffered stream raises
 `RuntimeError("reentrant call inside <...>")`.
 
+## Leaf accelerators and `-X x2_leaves=off` (ADR 0214)
+
+A *leaf* is a private native module `_x2_<module>` behind a library module x2 owns in `lib/`
+(docs/roadmap/stdlib-in-rust.md, "Rules"). The owned module imports it inside
+`try`/`except ImportError` and binds its names to `None` when that fails, as `lib/http/client.py`
+does with `_x2_http`; each leaf function returns the complete answer of the public Python
+function or declines having changed nothing, and the function then runs its original code.
+`crates/builtins/src/stdlib.rs` registers leaves with `register_leaf`, not `register_native`.
+
+`-X x2_leaves=off` (or `X2_LEAVES=off`; the option wins, `-E`/`-I` ignore the variable, any
+value but `on`/`off` is a fatal start-up error) leaves every leaf out of the native-module
+table of the interpreter and of its subinterpreters: importing one raises
+`ModuleNotFoundError`, it is missing from `sys.builtin_module_names`, and every owned module
+runs its Python reference code. The option appears in `sys._xoptions` like any `-X` option.
+Natives that other code needs unconditionally (`_x2` introspection, `_x2_sqlite3` behind
+`bun:sqlite`) are not leaves and stay. A program prints the same either way; the corpus
+(`cargo x corpus`, a second pass over the cases of owned modules) and
+`cargo x cpython-suite --modes=default,interp,noleaves` check both ways.
+
 ## `_socket` and `select` (ADR 0032)
 
 `crates/builtins/src/stdlib/socket.rs` (+ `socket/{address,constants,message,object,resolver}.rs`),
@@ -588,9 +607,9 @@ tool is `corpus/tools/native_diff.py` (`dump` under any interpreter, `diff`, `co
   workspace; its piece table and digit buffer are not copied back as a return value.
 - **HTTP header reads**: `http.client` and `http.server` can decode ordinary Compat32
   fields directly from an exact `BufferedReader`'s read-ahead. The private `_x2_http`
-  helper advances the stream only through the blank line and only on success. Split
-  headers, count/line limits, MIME/defect handling, overridden reads, custom raw `closed`
-  access, and active tracing keep the ordinary Python path.
+  leaf (see "Leaf accelerators") advances the stream only through the blank line and only
+  on success. Split headers, count/line limits, MIME/defect handling, overridden reads,
+  custom raw `closed` access, and active tracing keep the ordinary Python path.
   The server publishes the actual header message on the handler, not a lazy property.
   For outgoing headers, an exact ASCII name and one exact Latin-1 string or byte
   value without line breaks can be assembled in one allocation. Replaced validators,

@@ -36,6 +36,9 @@ const USAGE: &str = "usage: cargo x <command> [args]
   vectors                         regenerate corpus/vectors/out/*.jsonl with the oracle
   import-probe [flags]            import every top-level stdlib module in x2; fails on any failure
                                   not listed in corpus/import_probe.xfail
+  cpython-suite [module ...] [flags]  CPython's Lib/test at the pinned version under the oracle and
+                                  x2 (--modes=default,interp[,noleaves]), compared by test ID; fails
+                                  on a difference not listed in corpus/cpython_suite/<module>.remainder
   bun-compat [namespace ...] [flags]  per Bun namespace (docs/roadmap/bun-compat.md): surface coverage
                                   against target/bun-api/surface.json and Bun's own test files
                                   (fetched by corpus/tools/bun_suite.py) run with `x2 test`, and
@@ -65,7 +68,7 @@ const USAGE: &str = "usage: cargo x <command> [args]
                                   target/<host>/pgo/x2 (bench/README.md)
 
 `cargo x <command> --help` shows the options of the Python tool behind corpus, t0, bless, lint, status, bench, micro, plb,
-plb-place, profile, ops, fuzz, import-probe and bun-compat.";
+plb-place, profile, ops, fuzz, import-probe, cpython-suite and bun-compat.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -94,6 +97,7 @@ fn dispatch(args: &[String]) -> Result<(), Failure> {
         "profile" => interpreter_tool("profile.py", rest),
         "ops" => interpreter_tool("ops.py", rest),
         "import-probe" => interpreter_tool("import_probe.py", rest),
+        "cpython-suite" => interpreter_tool("cpython_suite.py", rest),
         "bun-compat" => interpreter_tool("bun_compat.py", rest),
         "capi-test" => capi::test_command(rest),
         "capi-sync" => capi::sync_command(rest),
