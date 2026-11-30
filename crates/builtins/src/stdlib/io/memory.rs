@@ -1384,6 +1384,85 @@ fn text_write(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     int::from_i64(rt, length as i64)
 }
 
+/// The payload of `this` when `print` may append its pieces as `text_write`'s appending path
+/// does: an exact, live `StringIO` with `newline='\n'`, positioned at its end, and no
+/// instance attribute shadowing `write` (the class is immutable).
+fn print_sink<'a>(rt: &mut Rt, this: &'a Value) -> Option<&'a StringIo> {
+    let stream = native::get::<StringIo>(this)?;
+    if rt.type_of(*this) != super::ty(rt, &STRING_IO)
+        || !stream.initialized.get()
+        || stream.closed.get()
+        || !matches!(stream.newline.get(), Newline::Lf)
+        || stream.position.get() != stream.data.borrow().len()
+    {
+        return None;
+    }
+    let field = super::layout().dict_field as u32;
+    if let Some(dict) = Gc::<dict::Dict>::downcast(objects::instance::field(rt, *this, field)) {
+        let key = objects::intern::intern_static(rt, "write")
+            .ok()
+            .and_then(Gc::<string::Str>::downcast)?;
+        if dict::get_str(dict, key).is_some() {
+            return None;
+        }
+    }
+    Some(stream)
+}
+
+/// Whether [`string_io_print`] would append `pieces` to `this` now (nothing written).
+pub(crate) fn string_io_print_fits(
+    rt: &mut Rt,
+    this: Value,
+    pieces: &crate::io::PrintPieces<'_>,
+) -> bool {
+    print_sink(rt, &this).is_some_and(|stream| {
+        stream
+            .position
+            .get()
+            .checked_add(pieces.bound())
+            .is_some_and(|end| end <= isize::MAX as usize / size_of::<u32>())
+    })
+}
+
+/// Appends the pieces of one `print` call to an exact `StringIO` ([`print_sink`]) as their
+/// separate `write` calls would; `None`, with nothing written, for any other sink or state.
+pub(crate) fn string_io_print(
+    rt: &mut Rt,
+    this: Value,
+    pieces: &crate::io::PrintPieces<'_>,
+) -> Option<PyResult<Value>> {
+    let stream = print_sink(rt, &this)?;
+    let grew = {
+        let mut data = stream.data.borrow_mut();
+        let capacity = data.capacity_bytes();
+        // The bound over-counts formatted numbers: a position the exact pieces might not
+        // reach leaves the error, if any, to the separate writes.
+        let end = data
+            .len()
+            .checked_add(pieces.bound())
+            .filter(|&end| end <= isize::MAX as usize / size_of::<u32>())?;
+        let reserved = match &mut *data {
+            Units::Narrow(data) => reserve(rt, data, end),
+            Units::Wide(data) => reserve(rt, data, end),
+        };
+        if let Err(raised) = reserved {
+            return Some(Err(raised));
+        }
+        match &mut *data {
+            Units::Narrow(data) => pieces.append_to(data),
+            Units::Wide(data) => {
+                pieces.emit(|piece| data.extend(piece.iter().map(|&unit| u32::from(unit))));
+            }
+        }
+        stream.position.set(data.len());
+        data.capacity_bytes() != capacity
+    };
+    if grew && let Err(raised) = super::sync_payload::<StringIo>(rt, this) {
+        return Some(Err(raised));
+    }
+    Some(Ok(Value::NONE))
+}
+
 /// Writes `points` at the stream position, padding a gap before it with NULs.
 fn write_text_points(rt: &mut Rt, this: Value, stream: &StringIo, points: &[u32]) -> PyResult<()> {
     if points.is_empty() {

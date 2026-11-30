@@ -1,0 +1,415 @@
+x2-expect 1
+source 6b7385be44435efbc8ca90f0157a5f87ed322bb037697429bc448cd17a390c66
+exit 0
+exception -
+stdout 4158
+0 7496
+0,row,0,0.0,True,three|0 plain|1,row,-1,0.25,False,None|1 plain|2,row,-2,0.5,Tru
+|198,row,-198,49.5,True,three|198 plain|199,row,-199,49.75,False,None|199 plain|
+1 7496
+0,row,0,0.0,True,three|0 plain|1,row,-1,0.25,False,None|1 plain|2,row,-2,0.5,Tru
+|198,row,-198,49.5,True,three|198 plain|199,row,-199,49.75,False,None|199 plain|
+2 7496
+0,row,0,0.0,True,three|0 plain|1,row,-1,0.25,False,None|1 plain|2,row,-2,0.5,Tru
+|198,row,-198,49.5,True,three|198 plain|199,row,-199,49.75,False,None|199 plain|
+0	line	0.0	False	None
+only
+00
+
+1	line	1.25	False	None
+only
+1-1
+
+2	line	2.5	False	None
+only
+2-2
+
+3	line	3.75	False	None
+only
+3-3
+
+4	line	5.0	False	None
+only
+4-4
+
+5	line	6.25	False	None
+only
+5-5
+
+6	line	7.5	False	None
+only
+6-6
+
+7	line	8.75	False	None
+only
+7-7
+
+8	line	10.0	False	None
+only
+8-8
+
+9	line	11.25	False	None
+only
+9-9
+
+10	line	12.5	False	None
+only
+10-10
+
+11	line	13.75	False	None
+only
+11-11
+
+12	line	15.0	False	None
+only
+12-12
+
+13	line	16.25	False	None
+only
+13-13
+
+14	line	17.5	False	None
+only
+14-14
+
+15	line	18.75	False	None
+only
+15-15
+
+16	line	20.0	False	None
+only
+16-16
+
+17	line	21.25	False	None
+only
+17-17
+
+18	line	22.5	False	None
+only
+18-18
+
+19	line	23.75	False	None
+only
+19-19
+
+20	line	25.0	False	None
+only
+20-20
+
+21	line	26.25	False	None
+only
+21-21
+
+22	line	27.5	False	None
+only
+22-22
+
+23	line	28.75	False	None
+only
+23-23
+
+24	line	30.0	False	None
+only
+24-24
+
+25	line	31.25	False	None
+only
+25-25
+
+26	line	32.5	False	None
+only
+26-26
+
+27	line	33.75	False	None
+only
+27-27
+
+28	line	35.0	False	None
+only
+28-28
+
+29	line	36.25	False	None
+only
+29-29
+
+30	line	37.5	False	None
+only
+30-30
+
+31	line	38.75	False	None
+only
+31-31
+
+32	line	40.0	False	None
+only
+32-32
+
+33	line	41.25	False	None
+only
+33-33
+
+34	line	42.5	False	None
+only
+34-34
+
+35	line	43.75	False	None
+only
+35-35
+
+36	line	45.0	False	None
+only
+36-36
+
+37	line	46.25	False	None
+only
+37-37
+
+38	line	47.5	False	None
+only
+38-38
+
+39	line	48.75	False	None
+only
+39-39
+
+40	line	50.0	False	None
+only
+40-40
+
+41	line	51.25	False	None
+only
+41-41
+
+42	line	52.5	False	None
+only
+42-42
+
+43	line	53.75	False	None
+only
+43-43
+
+44	line	55.0	False	None
+only
+44-44
+
+45	line	56.25	False	None
+only
+45-45
+
+46	line	57.5	False	None
+only
+46-46
+
+47	line	58.75	False	None
+only
+47-47
+
+48	line	60.0	False	None
+only
+48-48
+
+49	line	61.25	False	None
+only
+49-49
+
+50	line	62.5	False	None
+only
+50-50
+
+51	line	63.75	True	None
+only
+51-51
+
+52	line	65.0	True	None
+only
+52-52
+
+53	line	66.25	True	None
+only
+53-53
+
+54	line	67.5	True	None
+only
+54-54
+
+55	line	68.75	True	None
+only
+55-55
+
+56	line	70.0	True	None
+only
+56-56
+
+57	line	71.25	True	None
+only
+57-57
+
+58	line	72.5	True	None
+only
+58-58
+
+59	line	73.75	True	None
+only
+59-59
+
+60	line	75.0	True	None
+only
+60-60
+
+61	line	76.25	True	None
+only
+61-61
+
+62	line	77.5	True	None
+only
+62-62
+
+63	line	78.75	True	None
+only
+63-63
+
+64	line	80.0	True	None
+only
+64-64
+
+65	line	81.25	True	None
+only
+65-65
+
+66	line	82.5	True	None
+only
+66-66
+
+67	line	83.75	True	None
+only
+67-67
+
+68	line	85.0	True	None
+only
+68-68
+
+69	line	86.25	True	None
+only
+69-69
+
+70	line	87.5	True	None
+only
+70-70
+
+71	line	88.75	True	None
+only
+71-71
+
+72	line	90.0	True	None
+only
+72-72
+
+73	line	91.25	True	None
+only
+73-73
+
+74	line	92.5	True	None
+only
+74-74
+
+75	line	93.75	True	None
+only
+75-75
+
+76	line	95.0	True	None
+only
+76-76
+
+77	line	96.25	True	None
+only
+77-77
+
+78	line	97.5	True	None
+only
+78-78
+
+79	line	98.75	True	None
+only
+79-79
+
+80	line	100.0	True	None
+only
+80-80
+
+81	line	101.25	True	None
+only
+81-81
+
+82	line	102.5	True	None
+only
+82-82
+
+83	line	103.75	True	None
+only
+83-83
+
+84	line	105.0	True	None
+only
+84-84
+
+85	line	106.25	True	None
+only
+85-85
+
+86	line	107.5	True	None
+only
+86-86
+
+87	line	108.75	True	None
+only
+87-87
+
+88	line	110.0	True	None
+only
+88-88
+
+89	line	111.25	True	None
+only
+89-89
+
+90	line	112.5	True	None
+only
+90-90
+
+91	line	113.75	True	None
+only
+91-91
+
+92	line	115.0	True	None
+only
+92-92
+
+93	line	116.25	True	None
+only
+93-93
+
+94	line	117.5	True	None
+only
+94-94
+
+95	line	118.75	True	None
+only
+95-95
+
+96	line	120.0	True	None
+only
+96-96
+
+97	line	121.25	True	None
+only
+97-97
+
+98	line	122.5	True	None
+only
+98-98
+
+99	line	123.75	True	None
+only
+99-99
+
+18446744073709551616|-18446744073709551616|1e+22|0.30000000000000004

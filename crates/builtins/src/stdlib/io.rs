@@ -90,7 +90,11 @@ pub use memory::{BYTES_IO, BYTES_IO_BUFFER, STRING_IO};
 pub(crate) use memory::export_binary_buffer;
 pub use open::OPEN_FUNCTION;
 pub use text::{INCREMENTAL_NEWLINE_DECODER, TEXT_CODEC, TEXT_IO_WRAPPER};
-pub(crate) use text::{exact_pair_fits, exact_write, exact_write_pair, exact_write_plan};
+pub(crate) use memory::{string_io_print, string_io_print_fits};
+pub(crate) use text::{
+    exact_pair_fits, exact_print_fits, exact_write, exact_write_pair, exact_write_plan,
+    exact_write_print,
+};
 
 /// CPython 3.14's default binary buffer size, in bytes.
 pub const DEFAULT_BUFFER_SIZE: usize = 131_072;

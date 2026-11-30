@@ -1117,17 +1117,24 @@ fn write_shadowed(rt: &mut Rt, this: Value, stream: &Text) -> bool {
     false
 }
 
-/// Whether two ASCII writes take the native text path without translating or running a codec.
-fn pair_ready(stream: &Text) -> bool {
-    stream.lock.is_free()
-        && stream.initialized.get()
+/// Whether ASCII writes encode natively (the same bytes in every native codec), with `\n`
+/// written as is and no decoder to reset.
+fn ascii_ready(stream: &Text) -> bool {
+    stream.initialized.get()
         && !stream.detached.get()
         && stream.writable.get()
         && stream.native.get() != codec::Native::None
         && stream.write_newline.get() == b"\n"
+        && stream.decoder.get().is_none()
+}
+
+/// Whether two ASCII writes take the native text path without translating, running a codec
+/// or flushing per write.
+fn pair_ready(stream: &Text) -> bool {
+    stream.lock.is_free()
+        && ascii_ready(stream)
         && !stream.line_buffering.get()
         && !stream.write_through.get()
-        && stream.decoder.get().is_none()
 }
 
 /// The text layer of `this` when two ASCII writes may take the native path ([`pair_ready`])
@@ -1172,7 +1179,8 @@ pub fn exact_pair_fits(
 }
 
 /// Writes two ASCII strings to a native buffered sink (UTF-8, Latin-1 or ASCII: the same
-/// bytes) without a callback. Declines before appending if a required flush could run Python.
+/// bytes) without a callback: `print(text)`'s lean path, ahead of [`exact_write_print`].
+/// Declines before appending if a required flush could run Python.
 pub fn exact_write_pair(
     rt: &mut Rt,
     this: Value,
@@ -1188,6 +1196,172 @@ pub fn exact_write_pair(
         // SAFETY: write_ascii_pair provides text.len() independent writable bytes.
         unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len()) };
     })
+}
+
+/// Whether [`exact_write_print`] (without `may_flush`) would append `pieces` to `this` now:
+/// its tests, with nothing written and no lock taken; a closed buffer declines.
+pub(crate) fn exact_print_fits(
+    rt: &mut Rt,
+    this: Value,
+    pieces: &crate::io::PrintPieces<'_>,
+) -> bool {
+    let Some(stream) = pair_sink(rt, &this) else {
+        return false;
+    };
+    matches!(pair_closed(rt, stream), Some(Ok(false)))
+        && stream
+            .pending
+            .borrow()
+            .len()
+            .checked_add(pieces.bound())
+            .is_some_and(|full| full < stream.chunk_size.get())
+}
+
+/// Writes the pieces of one `print` call to an exact, unshadowed wrapper with a native
+/// ASCII encoding, as their separate `write` calls would: appended to the pending bytes when
+/// they stay below the flush threshold. With `may_flush`, a write-through or line-buffered
+/// wrapper takes them too and flushes once, so one `print` reaches the binary layer in one
+/// write. `None`, with nothing written, for every other sink and state.
+pub(crate) fn exact_write_print(
+    rt: &mut Rt,
+    this: Value,
+    pieces: &crate::io::PrintPieces<'_>,
+    may_flush: bool,
+) -> Option<PyResult<Value>> {
+    let stream = native::get::<Text>(&this)?;
+    if !stream.exact || !ascii_ready(stream) {
+        return None;
+    }
+    let flushes = stream.line_buffering.get() || stream.write_through.get();
+    if flushes {
+        if !may_flush
+            || write_shadowed(rt, this, stream)
+            || !native_binary(rt, stream.buffer.get())
+        {
+            return None;
+        }
+        cold_path();
+        return Some(write_print_flushing(rt, this, pieces));
+    }
+    if !stream.lock.is_free() || write_shadowed(rt, this, stream) {
+        return None;
+    }
+    match pair_closed(rt, stream)? {
+        Ok(false) => {}
+        Ok(true) => {
+            cold_path();
+            return Some(Err(closed_error(rt)));
+        }
+        Err(raised) => {
+            cold_path();
+            return Some(Err(raised));
+        }
+    }
+    let bound = pieces.bound();
+    let mut pending = stream.pending.borrow_mut();
+    let len = pending.len();
+    // Every write stays below the flush threshold: no write flushes, as in the loop.
+    if len
+        .checked_add(bound)
+        .is_none_or(|full| full >= stream.chunk_size.get())
+    {
+        return None;
+    }
+    let capacity = pending.capacity();
+    if bound > capacity - len && pending.try_reserve(bound).is_err() {
+        return None;
+    }
+    pieces.append_to(&mut pending);
+    let grew = pending.capacity() != capacity;
+    drop(pending);
+    if grew && let Err(raised) = super::super::sync_payload::<Text>(rt, this) {
+        return Some(Err(raised));
+    }
+    if stream.has_read.get() || stream.snapshot_valid.get() {
+        clear_read(this);
+    }
+    Some(Ok(Value::NONE))
+}
+
+/// Whether `buffer` is an exact `FileIO`, or an exact `BufferedWriter` or `BufferedRandom`
+/// over one, with no layer's instance dictionary shadowing `write` or `flush`: joining the
+/// writes of one `print` is then visible only as fewer system calls, never to Python code.
+fn native_binary(rt: &mut Rt, buffer: Value) -> bool {
+    // SAFETY: installed methods receive the runtime embedded in a live VmThread.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let raw = if vm.is_registered_exact(buffer, &super::super::FILE_IO) {
+        buffer
+    } else if vm.is_registered_exact(buffer, &super::super::BUFFERED_WRITER)
+        || vm.is_registered_exact(buffer, &super::super::BUFFERED_RANDOM)
+    {
+        match super::super::buffered::shutdown_children(buffer) {
+            Some([raw, _]) if vm.is_registered_exact(raw, &super::super::FILE_IO) => raw,
+            _ => return false,
+        }
+    } else {
+        return false;
+    };
+    let unshadowed = |rt: &mut Rt, layer: Value| {
+        let Some(attributes) = objects::attrs::existing_dict(rt, layer) else {
+            return true;
+        };
+        ["write", "flush"].into_iter().all(|name| {
+            intern::intern_static(rt, name)
+                .is_ok_and(|key| objects::dict::lookup_fast(rt, attributes, key) == Some(None))
+        })
+    };
+    unshadowed(rt, buffer) && (raw == buffer || unshadowed(rt, raw))
+}
+
+/// [`exact_write_print`] for a write-through or line-buffered wrapper, under its lock as
+/// `write` runs: the pieces are appended, then flushed to the binary layer once when any
+/// of their `write` calls would flush, and the buffer is flushed for a line break.
+#[inline(never)]
+fn write_print_flushing(
+    rt: &mut Rt,
+    this: Value,
+    pieces: &crate::io::PrintPieces<'_>,
+) -> PyResult<Value> {
+    let args = [this];
+    let mut roots = abi::RootRange::new(args.as_ptr(), args.len());
+    // SAFETY: the receiver stays rooted while a flush may run Python that replaces the
+    // stream it was loaded from, as for an ordinary method call.
+    unsafe { rt.thread_mut().link_roots(&raw mut roots) };
+    let result = guarded(rt, this, |rt| {
+        open(rt, this)?;
+        let stream = state(&this);
+        if !stream.writable.get() {
+            return Err(unsupported(rt, "not writable"));
+        }
+        let grew = {
+            let mut pending = stream.pending.borrow_mut();
+            let capacity = pending.capacity();
+            if pending.try_reserve(pieces.bound()).is_err() {
+                drop(pending);
+                return Err(rt.raise(Exc::MemoryError, objects::ErrArg::Empty));
+            }
+            pieces.append_to(&mut pending);
+            pending.capacity() != capacity
+        };
+        if grew {
+            super::super::sync_payload::<Text>(rt, this)?;
+        }
+        let line_flush = stream.line_buffering.get() && pieces.has_line_break();
+        if stream.write_through.get()
+            || line_flush
+            || stream.pending.borrow().len() >= stream.chunk_size.get()
+        {
+            flush_pending(rt, this)?;
+        }
+        if line_flush {
+            call_method(rt, stream.buffer.get(), "flush", &[])?;
+        }
+        clear_read(this);
+        Ok(Value::NONE)
+    });
+    // SAFETY: args and roots stayed at fixed addresses throughout the write.
+    unsafe { rt.thread_mut().unlink_roots(&raw mut roots) };
+    result
 }
 
 /// Writes an ASCII compact string plan and a newline, without allocating a string.

@@ -1,4 +1,5 @@
 import bisect
+import io
 import sys
 
 
@@ -143,6 +144,12 @@ def prints(n):
         print("\u00e9" if j % 300 == 0 else "u", file=sys.stdout)
     for j in range(n):
         print(j % 3, "\u00e9" if j % 400 == 0 else "e", sep="-", end=";\n")
+    for j in range(n):
+        print(j, "s", -j, j / 8, j % 2 == 0, None, sep="\t")
+    sink = io.StringIO()
+    for j in range(n):
+        print(j, j * 0.5, "x" if j % 500 else "\u00e9", file=sink, end="|")
+    print(len(sink.getvalue()), sink.getvalue()[-60:])
 
 
 prints(1500)

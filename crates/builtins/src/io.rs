@@ -144,6 +144,15 @@ fn print(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> PyResult<Valu
     {
         return result;
     }
+    if let Some(pieces) = PrintPieces::new(&args[..positional], sep, end)
+        && let Some(result) = write_pieces(rt, file, &pieces, true)
+    {
+        result?;
+        if flush {
+            call_method(rt, file, "flush", &[])?;
+        }
+        return Ok(Value::NONE);
+    }
     for (index, &arg) in args[..positional].iter().enumerate() {
         if index != 0 {
             print_write(rt, file, sep)?;
@@ -157,16 +166,163 @@ fn print(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> PyResult<Valu
     }
     Ok(Value::NONE)
 }
-/// The text and the sink of a `print` call its trace body takes: one exact str, written to
-/// `sys.stdout` or to the value of a lone `file=` keyword. Nothing is pending afterwards.
-fn traced_print(rt: &mut Rt, args: &[Value], names: Value) -> Option<(Gc<Str>, Value)> {
-    let (text, file) = match *args {
+/// The pieces of one `print` call when every positional argument is an exact `str` of ASCII
+/// text or an immediate `int`, `float`, `bool` or `None`, and `sep` and `end` are exact ASCII
+/// strings: their text is known without running Python (no `__str__` can interleave with the
+/// writes), and is the same bytes in every native codec.
+pub(crate) struct PrintPieces<'a> {
+    args: &'a [Value],
+    sep: Gc<Str>,
+    end: Gc<Str>,
+    /// The bytes of the exact strings among `args`, `sep` and `end`, plus
+    /// [`PrintPieces::FORMATTED_MAX`] for each other argument.
+    bound: usize,
+}
+
+impl<'a> PrintPieces<'a> {
+    /// The longest spelling of an immediate int (`-1152921504606846976`) or of a float
+    /// (`-2.2250738585072014e-308`).
+    const FORMATTED_MAX: usize = 24;
+
+    /// The pieces of `print(*args, sep=sep, end=end)`, or `None` when an argument needs
+    /// `str()` (or is not ASCII) or `sep`/`end` is not an exact ASCII string.
+    #[inline]
+    pub(crate) fn new(args: &'a [Value], sep: Value, end: Value) -> Option<Self> {
+        let ascii = |value: Value| {
+            Gc::<Str>::exact(value).filter(|&text| {
+                string::is_ascii(text) && string::narrow_units(&text).is_some()
+            })
+        };
+        let (sep, end) = (ascii(sep)?, ascii(end)?);
+        let mut bound = string::len(end)
+            .checked_add(string::len(sep).checked_mul(args.len().saturating_sub(1))?)?;
+        for &arg in args {
+            let len = if arg.is_int() || arg.is_float() || arg.is_bool() || arg.is_none() {
+                Self::FORMATTED_MAX
+            } else {
+                string::len(ascii(arg)?)
+            };
+            bound = bound.checked_add(len)?;
+        }
+        Some(Self {
+            args,
+            sep,
+            end,
+            bound,
+        })
+    }
+
+    /// An upper bound on the bytes [`PrintPieces::emit`] produces.
+    pub(crate) fn bound(&self) -> usize {
+        self.bound
+    }
+
+    /// Whether any piece holds `\n` or `\r` (a line-buffered sink then flushes).
+    pub(crate) fn has_line_break(&self) -> bool {
+        let breaks = |text: Gc<Str>| {
+            string::narrow_units(&text)
+                .is_some_and(|units| units.iter().any(|&unit| matches!(unit, b'\n' | b'\r')))
+        };
+        breaks(self.end)
+            || (self.args.len() > 1 && breaks(self.sep))
+            || self.args.iter().any(|&arg| Gc::<Str>::exact(arg).is_some_and(breaks))
+    }
+
+    /// Appends the bytes of [`PrintPieces::emit`] to `out`, whose spare capacity the caller
+    /// has made at least [`PrintPieces::bound`] bytes: one length update, no growth checks.
+    #[inline]
+    pub(crate) fn append_to(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        assert!(out.capacity() - start >= self.bound, "print pieces need their bound reserved");
+        let limit = start + self.bound;
+        let base = out.as_mut_ptr();
+        let mut at = start;
+        self.emit(|piece| {
+            assert!(piece.len() <= limit - at, "print piece beyond its bound");
+            // SAFETY: `at + piece.len() <= limit <= out.capacity()`, and `piece` (string or
+            // stack bytes) does not overlap the vector's spare capacity.
+            unsafe {
+                // One-byte pieces (the default `sep` and `end`) skip the copy call.
+                if let [byte] = *piece {
+                    base.add(at).write(byte);
+                } else {
+                    core::ptr::copy_nonoverlapping(piece.as_ptr(), base.add(at), piece.len());
+                }
+            }
+            at += piece.len();
+        });
+        // SAFETY: every byte in `start..at` was written above.
+        unsafe { out.set_len(at) };
+    }
+
+    /// Passes each piece's ASCII bytes to `out`, in the order of the `write` calls of
+    /// CPython's `print`: the arguments separated by `sep`, then `end`.
+    #[inline]
+    pub(crate) fn emit(&self, mut out: impl FnMut(&[u8])) {
+        let sep = string::narrow_units(&self.sep).expect("validated ASCII sep");
+        for (index, &arg) in self.args.iter().enumerate() {
+            if index != 0 {
+                out(sep);
+            }
+            if arg.is_int() {
+                let mut digits = [0u8; Self::FORMATTED_MAX];
+                let value = arg.as_int();
+                let mut magnitude = value.unsigned_abs();
+                let mut at = digits.len();
+                loop {
+                    at -= 1;
+                    digits[at] = b'0' + (magnitude % 10) as u8;
+                    magnitude /= 10;
+                    if magnitude == 0 {
+                        break;
+                    }
+                }
+                if value < 0 {
+                    at -= 1;
+                    digits[at] = b'-';
+                }
+                out(&digits[at..]);
+            } else if arg.is_float() {
+                objects::float::with_repr(arg.as_f64(), |text| out(text.as_bytes()));
+            } else if arg.is_bool() {
+                out(if arg.as_bool() { b"True" } else { b"False" });
+            } else if arg.is_none() {
+                out(b"None");
+            } else {
+                let text = Gc::<Str>::exact(arg).expect("validated exact str");
+                out(string::narrow_units(&text).expect("validated ASCII str"));
+            }
+        }
+        out(string::narrow_units(&self.end).expect("validated ASCII end"));
+    }
+}
+
+/// Writes `pieces` to an exact native text sink (a `TextIOWrapper` or a `StringIO`) as
+/// their separate `write` calls would, or `None` with nothing written when the sink needs
+/// its ordinary `write` calls. `may_flush` admits write-through and line-buffered wrappers,
+/// whose flush may run Python: one `print` then reaches the binary layer in one write.
+fn write_pieces(
+    rt: &mut Rt,
+    file: Value,
+    pieces: &PrintPieces<'_>,
+    may_flush: bool,
+) -> Option<PyResult<Value>> {
+    crate::stdlib::io::exact_write_print(rt, file, pieces, may_flush)
+        .or_else(|| crate::stdlib::io::string_io_print(rt, file, pieces))
+}
+
+/// The text and the sink of the commonest `print` call a trace body takes: one exact str,
+/// written to `sys.stdout` or to the value of a lone `file=` keyword, with the default `sep`
+/// and `end`. [`trace_print`] tries it before the general [`traced_print`].
+fn traced_pair(rt: &mut Rt, args: &[Value], names: Value) -> Option<(Gc<Str>, Value)> {
+    match *args {
         [text] if names.is_none() => {
+            let text = Gc::<Str>::exact(text)?;
             let Ok(file) = sys::get(rt, "stdout") else {
                 rt.clear_exception();
                 return None;
             };
-            (text, file?)
+            Some((text, file?))
         }
         [text, file] => {
             let keys = Gc::<tuple::Tuple>::exact(names)?;
@@ -176,28 +332,85 @@ fn traced_print(rt: &mut Rt, args: &[Value], names: Value) -> Option<(Gc<Str>, V
             if key != rt.shared().consts.print_file_keyword && !module::name_is(key, "file") {
                 return None;
             }
-            (text, file)
+            Some((Gc::<Str>::exact(text)?, file))
         }
-        _ => return None,
-    };
-    Some((Gc::<Str>::exact(text)?, file))
+        _ => None,
+    }
 }
 
-/// `print(text)` and `print(text, file=f)` for a trace: the two appends of the direct sink
-/// path ([`crate::stdlib::io::exact_write_pair`]), or nothing.
+/// The positional arguments, `sep`, `end` and sink of a `print` call its trace body takes:
+/// keywords among `sep`, `end` and `file` (a `flush` keyword declines), the sink defaulting
+/// to `sys.stdout`.
+fn traced_print<'a>(
+    rt: &mut Rt,
+    args: &'a [Value],
+    names: Value,
+) -> Option<(PrintPieces<'a>, Value)> {
+    let keys = Gc::<tuple::Tuple>::exact(names);
+    if keys.is_none() && !names.is_none() {
+        return None;
+    }
+    let count = keys.map_or(0, tuple::len);
+    let positional = args.len().checked_sub(count)?;
+    let mut sep = Value::NONE;
+    let mut end = Value::NONE;
+    let mut file = Value::NONE;
+    for (index, &value) in args[positional..].iter().enumerate() {
+        let key = tuple::item(keys.expect("keywords"), index);
+        if key == rt.shared().consts.print_file_keyword || module::name_is(key, "file") {
+            file = value;
+        } else if module::name_is(key, "sep") {
+            sep = value;
+        } else if module::name_is(key, "end") {
+            end = value;
+        } else {
+            return None;
+        }
+    }
+    if sep.is_none() {
+        sep = rt.shared().consts.latin1_chars[32];
+    }
+    if end.is_none() {
+        end = rt.shared().consts.latin1_chars[10];
+    }
+    let pieces = PrintPieces::new(&args[..positional], sep, end)?;
+    if file.is_none() {
+        let Ok(stdout) = sys::get(rt, "stdout") else {
+            rt.clear_exception();
+            return None;
+        };
+        file = stdout.filter(|stdout| !stdout.is_none())?;
+    }
+    Some((pieces, file))
+}
+
+/// `print(...)` for a trace: one exact str through the two appends of the direct sink path
+/// ([`crate::stdlib::io::exact_write_pair`]), otherwise when [`PrintPieces`] takes its
+/// arguments and the sink appends them without a flush ([`write_pieces`]), or nothing.
 fn trace_print(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
-    let (text, file) = traced_print(rt, args, names)?;
-    let end = Gc::<Str>::exact(rt.shared().consts.latin1_chars[10])?;
-    crate::stdlib::io::exact_write_pair(rt, file, text, end)
+    if let Some((text, file)) = traced_pair(rt, args, names)
+        && let Some(end) = Gc::<Str>::exact(rt.shared().consts.latin1_chars[10])
+        && let Some(result) = crate::stdlib::io::exact_write_pair(rt, file, text, end)
+    {
+        return Some(result);
+    }
+    let (pieces, file) = traced_print(rt, args, names)?;
+    write_pieces(rt, file, &pieces, false)
 }
 
-/// The probe of [`trace_print`]: the same shape, and a sink that would take the text now.
+/// The probe of [`trace_print`]: the same shape, and a sink that would take the pieces now.
 fn probe_print(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> bool {
-    let Some((text, file)) = traced_print(rt, args, names) else {
+    if let Some((text, file)) = traced_pair(rt, args, names)
+        && let Some(end) = Gc::<Str>::exact(rt.shared().consts.latin1_chars[10])
+        && crate::stdlib::io::exact_pair_fits(rt, file, text, end)
+    {
+        return true;
+    }
+    let Some((pieces, file)) = traced_print(rt, args, names) else {
         return false;
     };
-    Gc::<Str>::exact(rt.shared().consts.latin1_chars[10])
-        .is_some_and(|end| crate::stdlib::io::exact_pair_fits(rt, file, text, end))
+    crate::stdlib::io::exact_print_fits(rt, file, &pieces)
+        || crate::stdlib::io::string_io_print_fits(rt, file, &pieces)
 }
 
 fn stream_fileno(rt: &mut Rt, stream: Value) -> PyResult<Option<i64>> {

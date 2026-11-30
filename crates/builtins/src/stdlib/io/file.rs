@@ -408,7 +408,8 @@ fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
             return Err(rt.raise(Exc::ValueError, "Cannot use closefd=False with file name"));
         }
         audit_open(rt, name, mode_value, mode.flags)?;
-        let descriptor = if opener.is_missing() || opener.is_none() {
+        let default_open = opener.is_missing() || opener.is_none();
+        let descriptor = if default_open {
             fd::open(rt, pathname, mode.flags, 0o666)?
         } else {
             let flags = int::from_i64(rt, i64::from(mode.flags))?;
@@ -422,14 +423,17 @@ fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
             }
             descriptor
         };
-        InitialDescriptor {
+        let descriptor = InitialDescriptor {
             descriptor,
             owned: true,
+        };
+        // `fd::open` opens with `O_CLOEXEC`; an opener's descriptor is made non-inheritable
+        // here, as CPython's `_Py_set_inheritable` does.
+        if !default_open {
+            fd::set_cloexec(rt, descriptor.descriptor)?;
         }
+        descriptor
     };
-    if descriptor.owned {
-        fd::set_cloexec(rt, descriptor.descriptor)?;
-    }
     let metadata = fd::metadata(rt, descriptor.descriptor)?;
     #[cfg_attr(
         target_os = "linux",

@@ -2,8 +2,9 @@
 //! generator stepped through its bound `__next__`, float `bisect` over lists and tuples,
 //! `str.join` of fresh lists (bound and method forms, long and short, str subclasses, a
 //! non-str item), and `print` to `sys.stdout` (plain, a non-str argument, `file=`, non-ASCII
-//! text, `sep`/`end`, an instance `write` that shadows the method, another instance
-//! attribute). The output is CPython 3.15.2's.
+//! text, `sep`/`end`, several int, float, bool and None arguments, an instance `write` that
+//! shadows the method, another instance attribute) and to a `StringIO`. The output is
+//! CPython 3.15.2's.
 
 use std::process::Command;
 
@@ -11,7 +12,7 @@ use std::process::Command;
 const SOURCE: &str = include_str!("data/text_paths.py");
 
 /// CPython 3.15.2's standard output for [`SOURCE`]: its length and 64-bit FNV-1a hash.
-const EXPECTED: (usize, u64) = (170_803, 0xc3ae_1fdc_3cfd_deb3);
+const EXPECTED: (usize, u64) = (213_894, 0x2260_8611_ab06_b128);
 
 fn fnv1a(data: &[u8]) -> u64 {
     data.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {

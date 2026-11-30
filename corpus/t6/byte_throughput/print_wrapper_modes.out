@@ -1,0 +1,27 @@
+x2-expect 1
+source 325eef8619add96e2689bf13c794a88ea3099e8858b3934782ee84126d4abefc
+exit 0
+exception -
+stdout 801
+0 []
+1 [b'1\na\nb\n2.0!x None\n']
+0
+4170 b'tem\t148.5\n298\titem\t149.0\n299\titem\t149.5\n'
+10 [b'1', b'\n', b'a\nb', b'\n', b'2.0', b'!', b'x', b' ', b'None', b'\n']
+10 [b'1', b'\n', b'a\nb', b'\n', b'2.0', b'!', b'x', b' ', b'None', b'\n']
+1787
+4170 b'tem\t148.5\n298\titem\t149.0\n299\titem\t149.5\n'
+4 [b'1\n', b'a\nb', b'\n', b'2.0!x None\n']
+4 [b'1\n', b'a\nb', b'\n', b'2.0!x None\n']
+1984
+4170 b'tem\t148.5\n298\titem\t149.0\n299\titem\t149.5\n'
+10 [b'1', b'\n', b'a\nb', b'\n', b'2.0', b'!', b'x', b' ', b'None', b'\n']
+10 [b'1', b'\n', b'a\nb', b'\n', b'2.0', b'!', b'x', b' ', b'None', b'\n']
+1984
+4170 b'tem\t148.5\n298\titem\t149.0\n299\titem\t149.5\n'
+UnicodeEncodeError 3 4
+b'1 '
+UnicodeEncodeError 3 4
+b'1 '
+ValueError I/O operation on closed file.
+['1', ' ', 'a', ' ', 'None', '\n']
