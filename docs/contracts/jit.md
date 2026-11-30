@@ -2325,17 +2325,21 @@ A generator resumed after another one of the same recording is guarded distinct 
 one's image slots and state across the other's suspension, so in a loop the slots a body
 never writes are loaded once and the ones it writes are carried in registers.
 
-**Speculated divisors** (`record/divisor.rs`). The divisor of an int `//` or `%` that is not a
-constant of the trace is speculated on when it is an `int` the trace loaded (an `SLOAD`,
-`ALOAD`, `ILOAD`, `FLOAD` or `XLOAD` behind its type guard or a conversion: a local, an
-attribute, a slot of a generator's image; never a value the trace computed, such as an
-induction variable) and its value at recording is a power of two from 2 up: the recorder emits
-`EQ divisor, K` under its own snapshot, flagged `SNAP_SPECULATED` (0x80), and divides by the
-constant, which FOLD turns into `BAND x, K-1` (`%`; the guard bit goes) or `PSAR x, log2 K`
-(`//`), on `int` and on `i64`: both keep Python's floor semantics for either sign of the
-dividend. In a loop the guard is invariant and leaves the body. Other divisors are not
-speculated on: a 64-bit division costs 10 to 18 cycles on current x86-64 cores and under 10
-on arm64, about what a multiplication by the reciprocal and its fix-up would. When exits
+**Speculated divisors** (`record/divisor.rs`). The divisor of an int `//` or `%` (Python's, and
+JavaScript's `%` of two immediate ints) that is not a constant of the trace is speculated on
+when it is an `int` the trace loaded (an `SLOAD`, `ALOAD`, `ILOAD`, `FLOAD` or `XLOAD` behind
+its type guard or a conversion: a local, an attribute, a slot of a generator's image; never a
+value the trace computed, such as an induction variable) and its value at recording is at
+least 2 in magnitude: the recorder emits `EQ divisor, K` under its own snapshot, flagged
+`SNAP_SPECULATED` (0x80), and divides by the constant. FOLD turns a power of two into
+`BAND x, K-1` (`%`; the guard bit goes) or `PSAR x, log2 K` (`//`), and any other constant
+into a multiplication by its reciprocal (`UMULH` and a shift, with the sign fix-up and, for
+`%`, the multiply-subtract; `opt::fold::emit_divmod`), on `int` and on `i64`: all keep
+Python's floor semantics (JavaScript's truncating `%` divides magnitudes behind its sign
+guards). In a loop the guard is invariant and leaves the body. The hardware divider's latency
+(about 7 to 10 cycles on arm64, 10 to 18 on x86-64) is what a loop-carried chain pays in full:
+a linear congruential generator `seed = (seed * ia + ic) % im` whose modulus is a generator's
+local ran at 23 cycles per step against 17.5 with the reciprocal on Apple M4. When exits
 through the flagged snapshot turn hot the divisor varies: the engine remembers the
 instruction's address (`record::refuse_divisor`, a per-thread hint table of at most 4096
 sites; a stale address only costs that site the speculation), no later recording of that

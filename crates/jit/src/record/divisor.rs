@@ -1,10 +1,13 @@
 //! Speculation on the divisor of `//` and `%` (jit.md §11 "Speculated divisors").
 //!
 //! A divisor that is not a constant of the trace is usually one of the program: a modulus
-//! or a table size kept in a local, an attribute or a generator's frame. When it is a power
-//! of two at recording, the recorder guards the divisor's value and divides by the constant,
-//! which FOLD turns into a mask (`%`) or a shift (`//`) with Python's floor semantics for
-//! either sign of the dividend. In a loop the guard is invariant and leaves the body.
+//! or a table size kept in a local, an attribute or a generator's frame. When its magnitude
+//! is at least two at recording, the recorder guards the divisor's value and divides by the
+//! constant, which FOLD turns into a mask (`%`) or a shift (`//`) for a power of two and a
+//! multiplication by the reciprocal otherwise (`opt::fold`'s `emit_divmod`), with Python's
+//! floor semantics for either sign of the dividend. In a loop the guard is invariant and
+//! leaves the body; what remains is off the hardware divider, whose latency a loop-carried
+//! chain such as a linear congruential generator's `seed = (seed * a + c) % m` pays in full.
 //!
 //! The guard's snapshot carries [`SNAP_SPECULATED`]. When exits through it turn hot the
 //! divisor varies: the engine calls [`refuse`] with the instruction's address, and no later
@@ -65,8 +68,9 @@ fn loaded(rec: &Recorder, mut r: IrRef) -> bool {
 }
 
 /// The divisor `y` (an `int` ref whose value at recording is `value`) of the `//` or `%`
-/// instruction `insn`: the constant `value`, behind a guard that `y` holds it, when `value`
-/// is a power of two from 2 up and `y` is a loaded value of a site not refused; else `y`.
+/// instruction `insn` (Python's, or JavaScript's integer `%`): the constant `value`, behind a
+/// guard that `y` holds it, when `value` is at least two in magnitude and `y` is a loaded
+/// value of a site not refused; else `y`.
 pub(super) fn speculate(
     rec: &mut Recorder,
     insn: &Insn,
@@ -76,8 +80,7 @@ pub(super) fn speculate(
     if !value.is_int() || y.is_const() || rec.ty(y) != IrType::INT {
         return Ok(y);
     }
-    let divisor = value.as_int();
-    if divisor < 2 || divisor & (divisor - 1) != 0 {
+    if value.as_int().unsigned_abs() < 2 {
         return Ok(y);
     }
     guard_loaded(rec, insn, y, value)

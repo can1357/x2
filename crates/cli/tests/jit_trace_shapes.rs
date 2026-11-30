@@ -468,6 +468,64 @@ print(masks(5000, 8, 4))
     );
 }
 
+/// Divisors in locals that are not powers of two, one negative, over dividends of both
+/// signs: the loop multiplies by their reciprocals (`UMULH`) instead of dividing, with
+/// Python's floor semantics.
+#[test]
+fn other_divisors_in_locals_multiply_by_their_reciprocals() {
+    let path = std::env::temp_dir().join(format!("x2_jit_recip_{}.py", std::process::id()));
+    let source = "\
+def recips(n, m, q):
+    total = 0
+    x = -n
+    for i in range(2 * n):
+        total += (x % m) * 3 + (x // q)
+        x += 7
+    return total
+
+print(recips(5000, 7, -10))
+";
+    std::fs::write(&path, source).expect("write the program");
+    let (stdout, _) = run(
+        &["--jit=on", "--jit-dump=ir"],
+        path.to_str().expect("a UTF-8 path"),
+    );
+    let _ = std::fs::remove_file(&path);
+    assert!(stdout.ends_with("-29851000\n"), "{stdout}");
+    let has = |op: &str| stdout.lines().any(|line| line.contains(op));
+    assert!(has(" UMULH "), "no reciprocal:\n{stdout}");
+    assert!(!has(" MOD ") && !has(" FLOORDIV "), "still divides:\n{stdout}");
+}
+
+/// JavaScript's integer `%` by loaded divisors of both signs over dividends of both signs,
+/// negative zero counted: the reciprocal keeps the truncating remainder and its sign.
+#[test]
+fn javascript_remainders_by_loaded_divisors_multiply_by_their_reciprocals() {
+    let path = std::env::temp_dir().join(format!("x2_jit_recip_{}.js", std::process::id()));
+    let source = "\
+function rems(n, m, q) {
+  let t = 0;
+  let negZero = 0;
+  for (let x = -n; x < n; x += 3) {
+    const r = x % m;
+    if (Object.is(r, -0)) negZero++;
+    t += r * 3 + (x % q);
+  }
+  return [t, negZero];
+}
+console.log(JSON.stringify(rems(30000, 7, -10)));
+";
+    std::fs::write(&path, source).expect("write the program");
+    for flags in [&["--jit=on", "--baseline=on"][..], &["--jit=on", "--baseline=off", "--deopt-stress"]] {
+        let (stdout, _) = run(flags, path.to_str().expect("a UTF-8 path"));
+        assert_eq!(stdout, "[-15,1428]\n", "{flags:?}");
+    }
+    let (listing, _) = run(&["--jit=on", "--jit-dump=ir"], path.to_str().expect("a UTF-8 path"));
+    let _ = std::fs::remove_file(&path);
+    let has = |op: &str| listing.lines().any(|line| line.contains(op));
+    assert!(has(" UMULH "), "no reciprocal:\n{listing}");
+}
+
 /// `seed = (a * seed + c) % m; yield seed`: the product is a 64-bit temporary in the yield's
 /// send slot, dead while the generator is suspended. The trace stores `None` there and
 /// allocates no big int per `next()`; locals stay visible in `gi_frame.f_locals`.

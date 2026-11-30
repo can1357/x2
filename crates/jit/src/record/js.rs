@@ -524,7 +524,10 @@ fn arithmetic(rec: &mut Recorder, insn: &Insn, op: u32, x: Operand, y: Operand) 
         let (a, b) = (vx.as_int(), vy.as_int());
         match op {
             JS_OP_ADD | JS_OP_SUB | JS_OP_MUL => return int_arithmetic(rec, op, rx, ry, a, b),
-            JS_OP_MOD => return int_remainder(rec, rx, ry, a, b),
+            JS_OP_MOD => {
+                let ry = super::divisor::speculate(rec, insn, ry, vy)?;
+                return int_remainder(rec, rx, ry, a, b);
+            }
             _ => {}
         }
     }
