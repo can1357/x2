@@ -165,6 +165,7 @@ fn rsplit_narrow_ranges(
 
 /// The code-point ranges of `text.split(None, maxsplit)` or `text.rsplit(None, maxsplit)`
 /// of a wider string, in text order, using the complete Unicode whitespace set.
+#[inline(never)]
 fn split_wide_ranges(
     rt: &mut Rt,
     text: Gc<Str>,
@@ -241,7 +242,7 @@ fn split_method(
         super::methods::ssize(rt, args[1])?
     };
     let sep = separator(rt, args[0], Separator::Optional)?;
-    let mut remaining = if maximum < 0 {
+    let remaining = if maximum < 0 {
         usize::MAX
     } else {
         maximum as usize
@@ -264,6 +265,19 @@ fn split_method(
         // at the same places.
         return split_cuts(rt, text, sep, remaining);
     }
+    let ranges = rsplit_sep_ranges(rt, text, sep, remaining)?;
+    range_list(rt, text, &ranges)
+}
+
+/// The code-point ranges of `text.rsplit(sep, maxsplit)` with a split limit `remaining` or a
+/// longer separator, in text order.
+#[inline(never)]
+fn rsplit_sep_ranges(
+    rt: &mut Rt,
+    text: Gc<Str>,
+    sep: Gc<Str>,
+    mut remaining: usize,
+) -> PyResult<Vec<(usize, usize)>> {
     let mut ranges = Vec::new();
     let mut end = len(text);
     if remaining > 0 {
@@ -276,7 +290,7 @@ fn split_method(
     }
     add_range(rt, &mut ranges, 0, end)?;
     ranges.reverse();
-    range_list(rt, text, &ranges)
+    Ok(ranges)
 }
 
 /// `text.split(sep, maxsplit)` from the left, `remaining` being the split limit: one

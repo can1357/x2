@@ -413,6 +413,17 @@ fn small_number<'a>(
     }
 }
 
+/// Writes `value` with the integer spec `word` into `out` when it is ASCII and fits; its
+/// length. Out of [`AsciiPlan::layout`]'s plain-field loop.
+#[inline(never)]
+fn render_int(value: i64, word: u64, out: &mut [u8]) -> Option<usize> {
+    let spec = decode(word);
+    let mut decimal = [0; 20];
+    let mut radix = [0; 64];
+    let number = small_number(value, &spec, &mut decimal, &mut radix);
+    Layout::of(&number, group_of(&spec), &spec).render(&number, spec.fill, out)
+}
+
 /// The number of float digits `text` (from [`float_digits_into`]).
 fn float_number<'a>(text: &'a str, negative: bool, spec: &Spec) -> Number<'a> {
     let digits = text.as_bytes();
@@ -889,13 +900,7 @@ impl AsciiPlan {
                     match length_kind(word)? {
                         Kind::Str => Span::padded(Gc::<Str>::exact(value)?, word)?,
                         Kind::Int if value.is_int() && !limited => {
-                            let spec = decode(word);
-                            let mut decimal = [0; 20];
-                            let mut radix = [0; 64];
-                            let number =
-                                small_number(value.as_int(), &spec, &mut decimal, &mut radix);
-                            let len = Layout::of(&number, group_of(&spec), &spec)
-                                .render(&number, spec.fill, free)?;
+                            let len = render_int(value.as_int(), word, free)?;
                             used += len;
                             Span::arena(used - len, len)
                         }
