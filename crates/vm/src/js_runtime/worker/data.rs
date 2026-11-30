@@ -2,6 +2,7 @@
 //! heap pointer, property access, or transfer-list action survives capture. Other values
 //! go through the full serializer, which may run guest code and move resources.
 
+use core::hash::{BuildHasherDefault, Hasher};
 use core::ops::Range;
 use std::collections::HashMap;
 
@@ -23,6 +24,66 @@ enum Node {
     Ref(usize),
 }
 
+/// Hashes a container's value bits (its address): heap addresses are 16-byte aligned, so the
+/// low bits carry nothing.
+#[derive(Default)]
+struct BitsHasher(u64);
+
+impl Hasher for BitsHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn write_u64(&mut self, bits: u64) {
+        let mixed = (bits >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = mixed ^ (mixed >> 29);
+    }
+}
+
+/// Containers in a capture this size or smaller are found by a linear search.
+const FEW: usize = 16;
+
+/// Strings at least this long (in code points) are kept in [`Seen`]: a repeated one is
+/// captured once (an array filled with one large string). Shorter ones, keys mostly, are
+/// copied again: their identity is not observable, and looking them up costs more.
+const LONG_TEXT: usize = 64;
+
+/// The containers and long strings captured so far, by value bits, with their node: aliases
+/// and cycles become [`Node::Ref`]s. A short list searched in order, a table once it outgrows
+/// [`FEW`]: most messages hold a handful of objects.
+#[derive(Default)]
+struct Seen {
+    few: Vec<(u64, usize)>,
+    many: Option<HashMap<u64, usize, BuildHasherDefault<BitsHasher>>>,
+}
+
+impl Seen {
+    fn get(&self, bits: u64) -> Option<usize> {
+        match &self.many {
+            Some(many) => many.get(&bits).copied(),
+            None => self.few.iter().find(|&&(seen, _)| seen == bits).map(|&(_, node)| node),
+        }
+    }
+
+    fn insert(&mut self, bits: u64, node: usize) {
+        if let Some(many) = &mut self.many {
+            many.insert(bits, node);
+        } else if self.few.len() < FEW {
+            self.few.push((bits, node));
+        } else {
+            let mut many: HashMap<u64, usize, BuildHasherDefault<BitsHasher>> = self.few.drain(..).collect();
+            many.insert(bits, node);
+            self.many = Some(many);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Data {
     nodes: Vec<Node>,
@@ -34,20 +95,24 @@ impl Data {
     /// Neither allocate on the guest heap nor execute guest code. In particular, a
     /// failed attempt cannot invoke an accessor twice when the full serializer retries.
     pub(super) fn capture(root: Value) -> Option<Self> {
-        let mut data = Self::default();
-        let mut pending = vec![root];
-        let mut seen = HashMap::new();
+        // Room for a small message (`{name, data: {vec1, vec2}}`) without growing.
+        let mut data = Self { nodes: Vec::with_capacity(16), latin1: Vec::with_capacity(64), unicode: Vec::new() };
+        let mut pending = Vec::with_capacity(16);
+        pending.push(root);
+        let mut seen = Seen::default();
         while data.nodes.len() < pending.len() {
             let i = data.nodes.len();
             let value = pending[i];
             let node = if value.is_int_or_bool() || value.is_float() || value.is_none() || value.is_undefined() {
                 Node::Immediate(value.to_bits())
-            } else if let Some(&prior) = seen.get(&value.to_bits()) {
+            } else if let Some(prior) = seen.get(value.to_bits()) {
                 Node::Ref(prior)
             } else {
-                seen.insert(value.to_bits(), i);
                 let start = pending.len();
                 if let Some(text) = Gc::<Str>::exact(value) {
+                    if string::len(text) >= LONG_TEXT {
+                        seen.insert(value.to_bits(), i);
+                    }
                     if let Some(units) = string::narrow_units(&text) {
                         let at = data.latin1.len();
                         data.latin1.extend_from_slice(units);
@@ -59,11 +124,13 @@ impl Data {
                     }
                 } else if let Some(items) = Gc::<List>::exact(value) {
                     if list::js_properties(items).is_some() || list::has_holes(items) { return None; }
+                    seen.insert(value.to_bits(), i);
                     // SAFETY: capture runs no guest code and does not mutate the list.
                     pending.extend_from_slice(unsafe { list::items_slice(&items) });
                     Node::Array(start..pending.len())
                 } else if let Some(object) = Gc::<Dict>::exact(value) {
                     if dict::metadata(object).is_some() { return None; }
+                    seen.insert(value.to_bits(), i);
                     let mut cursor = 0;
                     while let Some((key, item)) = dict::next_item(object, &mut cursor) {
                         if !key.is_str() { return None; }
