@@ -229,25 +229,39 @@ pub(super) fn record(
     Ok(true)
 }
 
-/// Execute a freshly initialized literal using its immutable program. An
-/// escaping wrapper still materializes; otherwise object sinking removes it.
-fn fresh_regexp(rec: &mut Recorder, text_slot: usize, args: Range<usize>, delete: bool) -> RecResult<Option<IrRef>> {
+/// Execute a freshly initialized literal using its immutable program (a `match`, or with
+/// `replace` a `replace`). An escaping wrapper still materializes; otherwise object sinking
+/// removes it.
+fn fresh_regexp(rec: &mut Recorder, text_slot: usize, args: Range<usize>, replace: bool) -> RecResult<Option<IrRef>> {
+    use vm::js_runtime::RegExpFreshOp as FreshOp;
     let Some(object) = rec.peek(args.start) else { return Ok(None) };
     if object.is_const() || rec.ir().op(object) != IrOp::NEWOBJ { return Ok(None); }
-    if delete {
-        // A known empty replacement cannot invoke a replacer or substitute
-        // captures. A different dynamic string must take its normal path.
+    // A known Latin-1 replacement without `$` cannot invoke a replacer or substitute
+    // captures. A different dynamic string must take its normal path.
+    let mut literal = None;
+    let op = if replace {
         let Some(r) = rec.peek(args.start + 1).filter(|r| r.is_const()) else { return Ok(None) };
-        let Some(bits) = rec.ir().const_bits(r) else { return Ok(None) };
-        if !Gc::<Str>::exact(Value::from_bits(bits)).is_some_and(|s| string::len(s) == 0)
-            || !Gc::<Str>::exact(rec.value(text_slot)).is_some_and(|s|
-                string::narrow_units(&s).is_some_and(|b| b.len() <= 64))
-        {
+        let Some(text) = rec.ir().const_bits(r).and_then(|bits| Gc::<Str>::exact(Value::from_bits(bits)))
+        else {
+            return Ok(None);
+        };
+        if !string::narrow_units(&text).is_some_and(|bytes| !bytes.contains(&b'$')) {
             return Ok(None);
         }
-    }
+        let short = Gc::<Str>::exact(rec.value(text_slot))
+            .is_some_and(|s| string::narrow_units(&s).is_some_and(|b| b.len() <= 64));
+        literal = Some(text);
+        // Deleting class runs from a short subject needs no span list (`fresh_delete`).
+        let delete = string::len(text) == 0
+            && short
+            && vm::js_runtime::regexp_fresh_op_plan(runtime(rec), rec.value(args.start), FreshOp::Delete)
+                .is_some();
+        if delete { FreshOp::Delete } else { FreshOp::Replace }
+    } else {
+        FreshOp::Match
+    };
     let pattern = rec.value(args.start);
-    let Some((proto, fields)) = vm::js_runtime::regexp_fresh_op_plan(runtime(rec), pattern, delete)
+    let Some((proto, fields)) = vm::js_runtime::regexp_fresh_op_plan(runtime(rec), pattern, op)
         else { return Ok(None); };
     let class = runtime(rec).type_of(pattern);
     let ty = class.value(runtime(rec));
@@ -277,9 +291,16 @@ fn fresh_regexp(rec: &mut Recorder, text_slot: usize, args: Range<usize>, delete
     let [_, _, (_, payload), _] = fields; // source, flags, program, lastIndex
     let program = rec.kobj(payload)?;
     let program = rec.boxed(program)?;
-    let helper = if delete { natives::JS_LITERAL_DELETE } else { natives::JS_LITERAL_MATCH };
-    let result = helpers::call(rec, helper, &[program, text])?;
-    if delete {
+    let result = match op {
+        FreshOp::Match => helpers::call(rec, natives::JS_LITERAL_MATCH, &[program, text])?,
+        FreshOp::Delete => helpers::call(rec, natives::JS_LITERAL_DELETE, &[program, text])?,
+        FreshOp::Replace => {
+            let literal = literal.ok_or(Abort("replace without its literal"))?;
+            let literal = rec.kobj(literal.value(runtime(rec)))?;
+            helpers::call(rec, natives::JS_LITERAL_REPLACE, &[program, text, literal])?
+        }
+    };
+    if op != FreshOp::Match {
         let unbound = rec.kval(Value::UNBOUND)?;
         rec.guard(IrOp::NE, result, unbound)?;
     }

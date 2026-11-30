@@ -937,10 +937,21 @@ fn cached_protocol(rt: &Rt, re: Value) -> bool {
         && PROTOCOL_FREE.get() == (ty.as_ptr().addr(), ty.version.get(), keys)
 }
 
-/// Metadata for intrinsic matching or deletion with a fresh literal. The caller proves its
-/// initialization from its own IR. Prototype changes must still invalidate the
-/// class/version and Object.prototype key guards before matching the program.
-pub fn fresh_op_plan(rt: &Rt, re: Value, delete: bool) -> Option<(Gc<Dict>, [(u16, Value); 4])> {
+/// What a trace runs directly on a fresh literal ([`fresh_op_plan`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FreshOp {
+    /// A non-global `match` ([`fresh_match`]).
+    Match,
+    /// A global `replace` of positive class runs by `""` ([`fresh_delete`]).
+    Delete,
+    /// A global `replace` by a Latin-1 literal without `$` ([`fresh_replace`]).
+    Replace,
+}
+
+/// Metadata for intrinsic matching, deletion or replacement (`op`) with a fresh literal. The
+/// caller proves its initialization from its own IR. Prototype changes must still invalidate
+/// the class/version and Object.prototype key guards before matching the program.
+pub fn fresh_op_plan(rt: &Rt, re: Value, op: FreshOp) -> Option<(Gc<Dict>, [(u16, Value); 4])> {
     if !is_plain(rt, re) || !trace_replaceable(rt, re) {
         return None;
     }
@@ -949,9 +960,13 @@ pub fn fresh_op_plan(rt: &Rt, re: Value, delete: bool) -> Option<(Gc<Dict>, [(u1
     let payload = instance::field(rt, re, PROGRAM);
     let compiled = native::get::<Compiled>(&payload)?;
     let program = compiled.program.get()?;
-    if compiled.flags.sticky || compiled.flags.global != delete
-        || (delete && program.greedy_latin1_run_mask().is_none())
-    {
+    let global = compiled.flags.global;
+    let refused = match op {
+        FreshOp::Match => global,
+        FreshOp::Delete => !global || program.greedy_latin1_run_mask().is_none(),
+        FreshOp::Replace => !global,
+    };
+    if compiled.flags.sticky || refused {
         return None;
     }
     // Compare all four initialization stores, not just the compiled payload.
@@ -999,6 +1014,25 @@ pub unsafe fn fresh_delete(rt: &mut Rt, payload: Value, text: Gc<Str>) -> PyResu
     let compiled = unsafe { native::get_unchecked::<Compiled>(&payload) };
     let mask = compiled.program.get().and_then(|p| p.greedy_latin1_run_mask()).expect("literal class runs");
     compact_deleted_bytes(rt, text.value(rt), bytes, mask)
+}
+
+/// Replace every match of a global fresh literal in the Latin-1 `text` by the Latin-1
+/// `literal` without `$` ([`FreshOp::Replace`]): its `lastIndex` starts and ends at zero, so
+/// only the result is observable. `UNBOUND` for a subject that is not Latin-1, before any
+/// effect.
+///
+/// # Safety
+/// `payload` is the rooted, initialized `Compiled` of a replacing `fresh_op_plan`; `literal`
+/// is Latin-1 without `$`.
+pub unsafe fn fresh_replace(rt: &mut Rt, payload: Value, text: Gc<Str>, literal: Gc<Str>) -> PyResult<Value> {
+    let (Some(bytes), Some(literal)) = (string::narrow_units(&text), string::narrow_units(&literal)) else {
+        return Ok(Value::UNBOUND);
+    };
+    let Ok(len) = u32::try_from(bytes.len()) else { return Ok(Value::UNBOUND) };
+    // SAFETY: the recorder rooted the exact recipe payload.
+    let compiled = unsafe { native::get_unchecked::<Compiled>(&payload) };
+    let program = compiled.program.get().expect("warmed literal program");
+    replace_latin1_spans(rt, program, false, text, bytes, len, literal)
 }
 
 /// Inputs for recording the no-separator case of a split with its default

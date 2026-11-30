@@ -494,7 +494,11 @@ For a fresh global, non-sticky literal whose whole expression is one greedy
 positive class run, a constant empty replacement on a short Latin-1 string
 uses `js_literal_delete`. It copies surviving units in order without spans or
 lastIndex traffic (both the initial and final index are zero). A wide or long
-string exits before allocation or observable work. Both lowerings require the
+string exits before allocation or observable work. Any other constant Latin-1
+replacement without `$` of a fresh global, non-sticky literal uses
+`js_literal_replace`: the changed spans of a Latin-1 subject, written once at the
+result's exact length, again without lastIndex traffic; a wide subject exits before
+any effect. All three lowerings require the
 literal's exact four initialization stores and exclude intervening effects.
 
 For a default-limit `split` on a traced RegExp literal, a pure Latin-1 prefilter

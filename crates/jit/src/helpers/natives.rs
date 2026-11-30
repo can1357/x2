@@ -32,6 +32,10 @@ super::js_helpers!(natives;
     JS_LITERAL_MATCH => ("js_literal_match", literal_match, &[TH, VL, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
     /// Fresh global class-run regexp, empty replacement, short Latin-1 subject.
     JS_LITERAL_DELETE => ("js_literal_delete", literal_delete, &[TH, VL, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
+    /// Fresh global regexp, constant Latin-1 replacement without `$`; `UNBOUND` declines a
+    /// subject that is not Latin-1.
+    JS_LITERAL_REPLACE => ("js_literal_replace", literal_replace, &[TH, VL, ArgKind::Ptr, ArgKind::Ptr], IrType::VAL,
+        ALLOC_RAISE),
     /// Intrinsic RegExp replacement may write `lastIndex`; a declined call changes nothing.
     JS_REGEXP_REPLACE => ("js_regexp_replace", regexp_replace, &[TH, VL, VL, VL], IrType::VAL,
         ALLOC_RAISE.with(Effects::STORE)),
@@ -270,6 +274,17 @@ unsafe extern "C" fn literal_match(th: *mut Thread, program: Value, subject: Gc<
 unsafe extern "C" fn literal_delete(th: *mut Thread, program: Value, subject: Gc<objects::string::Str>) -> u64 {
     // SAFETY: the trace owns `th`, roots the private program and holds the string live.
     to_abi(unsafe { vm::js_runtime::regexp_fresh_delete(runtime(th), program, subject) })
+}
+
+unsafe extern "C" fn literal_replace(
+    th: *mut Thread,
+    program: Value,
+    subject: Gc<objects::string::Str>,
+    literal: Gc<objects::string::Str>,
+) -> u64 {
+    // SAFETY: the trace owns `th`, roots the private program and the constant literal, and
+    // holds the string live.
+    to_abi(unsafe { vm::js_runtime::regexp_fresh_replace(runtime(th), program, subject, literal) })
 }
 
 extern "C" fn regexp_range_search(text: Gc<objects::string::Str>, lo: u32, hi: u32) -> u64 {
