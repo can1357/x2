@@ -721,14 +721,7 @@ class Process extends EventEmitter {
 
 	/** The environment as an object of strings (a snapshot taken on first use). */
 	get env(): Dynamic {
-		if (envCache === undefined) {
-			const snapshot: Dynamic = {};
-			const environ = posix.environ;
-			for (const key of builtins.list(environ)) {
-				snapshot[envText(key)] = envText(operator.getitem(environ, key));
-			}
-			envCache = new Proxy(snapshot, envHandler);
-		}
+		if (envCache === undefined) envCache = new Proxy(natives.environment(posix.environ, builtins.list), envHandler);
 		return envCache;
 	}
 

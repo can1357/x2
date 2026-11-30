@@ -101,7 +101,6 @@ programs never use:
    The fixture `js_globals/late_library_intrinsics.js` records every intrinsic call library
    code makes while they load.
 8. **Smaller start-up costs of every script.**
-   - `posix.environ` is built from the process environment without an intermediate copy.
    - A build-tree binary finds its C modules in its own `vm` crate's `OUT_DIR` (one `stat`)
      before listing `<profile>/build` (`BuildTree::dynload`).
    - A JS main's real path is confirmed with one `getattrlist` on macOS when it is spelled as
@@ -109,9 +108,15 @@ programs never use:
      component.
    - The script path's importer check (`python DIR`, `python app.zip`) answers "not a zip
      file" without creating the `ImportError` the zip hook raises.
+   - `posix.environ` is filled from the process environment into a dict of its size, and
+     `process.env`'s object is built natively (`natives.environment(posix.environ,
+     builtins.list)`) with the key order, decoding and property sets of the JS loop it
+     replaces.
    - Not done: a Python main's heap teardown at exit (≈0.025 ms of releases whose native drops
-     have effects, such as SQLite closing its WAL files, and ≈0.02 ms of unmapping) and the
-     crash handler's installation (≈0.1–0.2 M instructions, within measurement noise).
+     have effects, such as SQLite closing its WAL files, and ≈0.02 ms of unmapping), the
+     crash handler's installation (≈0.1–0.2 M instructions, within measurement noise), and a
+     parsed copy of the environment for x2's own lookups (≈0.1 M at 300 variables, for a second
+     source of truth that native code could make stale).
 
 ## Consequences
 

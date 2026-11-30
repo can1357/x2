@@ -479,22 +479,22 @@ fn environ_dict(rt: &mut Rt, variables: Vec<(Vec<u8>, Vec<u8>)>) -> PyResult<Val
 
 /// `posix.environ`: this interpreter's private environment (ADR 0207), else the process's.
 fn environment(rt: &mut Rt) -> PyResult<Value> {
-    use std::os::unix::ffi::OsStrExt;
     // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
     if let Some(env) = unsafe { VmThread::from_rt(rt) }.private_env() {
         let variables = env.variables();
         return environ_dict(rt, variables);
     }
-    // The process environment goes straight into the dict, without copying each variable
-    // into an intermediate vector first: every interpreter start pays for it.
-    let value = dict::new(rt)?;
-    let mapping = Gc::<dict::Dict>::exact(value).expect("dict");
-    for (key, content) in std::env::vars_os() {
+    use std::os::unix::ffi::OsStrExt;
+    // The process environment goes straight into a dict of its size: every interpreter
+    // start pays for it.
+    let variables = std::env::vars_os();
+    let mapping = dict::with_capacity(rt, variables.size_hint().0)?;
+    for (key, content) in variables {
         let key = bytes::from_bytes(rt, key.as_bytes())?;
         let content = bytes::from_bytes(rt, content.as_bytes())?;
         dict::setitem(rt, mapping, key, content)?;
     }
-    Ok(value)
+    Ok(mapping.value(rt))
 }
 
 fn create_environ(rt: &mut Rt, _: Value) -> PyResult<Value> {

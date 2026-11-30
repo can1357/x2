@@ -75,6 +75,8 @@ static NATIVE_FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("loadData", NativeFn::Positional { min: 2, max: 2, f: loader::native_load_data }),
     // ToString may call an object's JavaScript conversion hooks.
     MethodDef::method("parseJSONC", NativeFn::JsOneArg(parse_jsonc)),
+    // No `NativeSig`: calls `list`, `__getitem__`, `decode` and property setters.
+    MethodDef::method("environment", NativeFn::Positional { min: 2, max: 2, f: environment }),
     // No `NativeSig`: builds a fresh array (called once per process).
     MethodDef::method("builtinModules", NativeFn::Positional { min: 0, max: 0, f: loader::native_builtin_modules }),
     // No `NativeSig`: takes any value and answers from static tables; kept boxed because its
@@ -287,6 +289,49 @@ fn run(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     import::exec_ts_code(vm, scope, code)?;
     Ok(Value::UNDEFINED)
+}
+
+/// `environment(environ, list)`: the object `process.env` wraps. For each item of
+/// `list(environ)` (`posix.environ` and `builtins.list` as the caller reads them), in order,
+/// sets the property `text(key)` to `text(environ[key])`, where `text` keeps a string and
+/// decodes anything else (the environment's `bytes`) with `decode("utf-8", "surrogateescape")`.
+fn environment(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let environ = arg(args, 0);
+    let keys = objects::call::call(rt, arg(args, 1), &[environ], Value::NONE)?;
+    abi::rooted(vm_of(rt), 5, |vm, roots| {
+        let rt = &mut vm.rt;
+        roots.set(0, keys);
+        let object = dict::new(rt)?;
+        roots.set(1, object);
+        let iterator = objects::container::iter(rt, keys)?;
+        roots.set(4, iterator);
+        while let Some(item) = objects::container::next(rt, iterator)? {
+            roots.set(2, item);
+            let key = environment_text(rt, item)?;
+            roots.set(3, key);
+            let value = objects::container::getitem(rt, environ, item)?;
+            let value = environment_text(rt, value)?;
+            super::ops_helpers::set_elem(rt, object, key, value)?;
+        }
+        Ok(object)
+    })
+}
+
+/// A string as is; anything else `.decode("utf-8", "surrogateescape")`.
+fn environment_text(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    if value.is_str() {
+        return Ok(value);
+    }
+    let encoding = objects::intern::intern_static(rt, "utf-8")?;
+    let errors = objects::intern::intern_static(rt, "surrogateescape")?;
+    if rt.is_exact(value, objects::BuiltinType::Bytes)
+        && let Some(data) = Gc::<objects::bytes::Bytes>::downcast(value)
+    {
+        return objects::bytes::decode_builtin(rt, objects::bytes::as_bytes(&data), encoding, errors);
+    }
+    let decode = objects::intern::intern_static(rt, "decode")?;
+    let method = objects::attribute::getattr(rt, value, decode)?;
+    objects::call::call(rt, method, &[encoding, errors], Value::NONE)
 }
 
 /// `builtin(name)`: what `require` returns for a module the resolver names rather than a file
