@@ -105,6 +105,8 @@ pub struct CompiledRegex {
     program: Program,
     utf8_prefix: Option<Box<[u8]>>,
     utf8_exact: bool,
+    /// The only byte every match starts with, when `analysis.start_bytes` holds just one.
+    start_byte: Option<u8>,
     dfa_unanchored: OnceLock<Option<LazyDfa>>,
     dfa_anchored: OnceLock<Option<LazyDfa>>,
     #[cfg(not(target_family = "wasm"))]
@@ -115,6 +117,28 @@ pub struct CompiledRegex {
     jit_4: OnceLock<Option<JitMatcher>>,
     /// Name -> list of 1-based capture indices (shared with [`Captures`] / [`BytesCaptures`]).
     name_map: Arc<HashMap<String, Vec<usize>>>,
+}
+
+/// The position of the first `byte` in `bytes`: eight bytes a step in a register (a byte of
+/// the word equal to `byte` is a zero byte of their xor) for a short subject, whose setup
+/// would dominate a vector search, and `memchr` for a long one.
+fn find_byte(byte: u8, bytes: &[u8]) -> Option<usize> {
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    const HIGH: u64 = u64::from_ne_bytes([0x80; 8]);
+    if bytes.len() >= 64 {
+        return memchr::memchr(byte, bytes);
+    }
+    let pattern = ONES * u64::from(byte);
+    let (words, tail) = bytes.as_chunks::<8>();
+    for (index, word) in words.iter().enumerate() {
+        let x = u64::from_le_bytes(*word) ^ pattern;
+        // The lowest flagged byte is a zero byte; a borrow can only flag bytes above one.
+        let zeros = x.wrapping_sub(ONES) & !x & HIGH;
+        if zeros != 0 {
+            return Some(index * 8 + zeros.trailing_zeros() as usize / 8);
+        }
+    }
+    tail.iter().position(|&b| b == byte).map(|at| words.len() * 8 + at)
 }
 
 impl CompiledRegex {
@@ -137,12 +161,18 @@ impl CompiledRegex {
         for (name, indices) in &hir.names {
             name_map.insert(name.clone(), indices.clone());
         }
+        let start_byte = analysis.start_bytes.and_then(|mask| {
+            let total: u32 = mask.iter().map(|word| word.count_ones()).sum();
+            let word = mask.iter().position(|&word| word != 0)?;
+            (total == 1).then(|| (word * 64 + mask[word].trailing_zeros() as usize) as u8)
+        });
         Self {
             hir,
             analysis,
             program,
             utf8_prefix,
             utf8_exact,
+            start_byte,
             dfa_unanchored: OnceLock::new(),
             dfa_anchored: OnceLock::new(),
             #[cfg(not(target_family = "wasm"))]
@@ -338,6 +368,9 @@ impl CompiledRegex {
     pub fn next_start(&self, bytes: &[u8], from: usize) -> Option<usize> {
         let Some(mask) = &self.analysis.start_bytes else { return Some(from) };
         let rest = bytes.get(from..)?;
+        if let Some(byte) = self.start_byte {
+            return find_byte(byte, rest).map(|at| from + at);
+        }
         // A short rest is tested byte by byte against the mask: cheaper than collecting the
         // members and setting up a vector search, and it skips for any number of members.
         if rest.len() <= 32 {
@@ -355,8 +388,8 @@ impl CompiledRegex {
                 bits &= bits - 1;
             }
         }
+        // One member is `start_byte`, searched above.
         let at = match members[..count] {
-            [a] => memchr::memchr(a, rest),
             [a, b] => memchr::memchr2(a, b, rest),
             [a, b, c] => memchr::memchr3(a, b, c, rest),
             _ => return Some(from),
