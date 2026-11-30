@@ -45,13 +45,17 @@ pub enum Profile {
     /// `--release --target x86_64-apple-darwin`: the x86-64 binary, run under Rosetta on arm64
     /// macOS.
     ReleaseX86,
+    /// `--release` without incremental compilation, the binary `cargo x dist` ships.
+    /// `.cargo/config.toml` turns incremental on for every profile, which stops rustc inlining
+    /// small functions across crates: about 2% (interpreter) to 3% (JIT tiers) more cycles.
+    Shipped,
 }
 
 impl Profile {
     /// Directory of the profile's artifacts under `target/`.
     pub const fn dir(self) -> &'static str {
         match self {
-            Self::Release => "release",
+            Self::Release | Self::Shipped => "release",
             Self::Debug => "debug",
             Self::ReleaseX86 => "x86_64-apple-darwin/release",
         }
@@ -116,11 +120,15 @@ pub fn cargo(args: &[&str], warnings: Warnings) -> Command {
 pub fn build_x2(profile: Profile, warnings: Warnings) -> Result<PathBuf, Failure> {
     let mut args = vec!["build", "-p", "cli"];
     match profile {
-        Profile::Release => args.push("--release"),
+        Profile::Release | Profile::Shipped => args.push("--release"),
         Profile::ReleaseX86 => args.extend(["--release", "--target", "x86_64-apple-darwin"]),
         Profile::Debug => {}
     }
-    run(&mut cargo(&args, warnings))?;
+    let mut cmd = cargo(&args, warnings);
+    if profile == Profile::Shipped {
+        cmd.env("CARGO_INCREMENTAL", "0");
+    }
+    run(&mut cmd)?;
     let binary = root().join("target").join(profile.dir()).join("x2");
     if binary.is_file() {
         Ok(binary)

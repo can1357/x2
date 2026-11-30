@@ -1,8 +1,8 @@
 //! `cargo x dist [--out DIR] [--wheel-index URL] [--pgo]`: a relocatable x2 installation (ADR 0176).
 //!
-//! Builds the release `x2` (with `--pgo`, the profile-guided one `cargo x pgo` builds) and
-//! assembles `<out>/x2-<version>-<os>-<arch>/` and a `.tar.gz` of it (`<out>` defaults to
-//! `target/dist`):
+//! Builds the release `x2` without incremental compilation (with `--pgo`, the profile-guided one
+//! `cargo x pgo` builds) and assembles `<out>/x2-<version>-<os>-<arch>/` and a `.tar.gz` of it
+//! (`<out>` defaults to `target/dist`):
 //!
 //! ```text
 //! bin/x2                          the binary (python, python3, python3.15 link)
@@ -70,7 +70,7 @@ pub fn run_command(args: &[String]) -> Result<(), Failure> {
     let x2 = if pgo {
         crate::pgo::build()?
     } else {
-        build_x2(Profile::Release, Warnings::Allow)?
+        build_x2(Profile::Shipped, Warnings::Allow)?
     };
     let (stdlib, dynload) = binary_directories(&x2)?;
     let name = format!(
