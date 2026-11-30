@@ -1857,8 +1857,8 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         }
     }
     // A private field, method or brand check read inline; a private getter runs as a frame.
+    // Not cold: every `#field` read and write of JS class code is such a call.
     if cache.aux == NATIVE_JS_PRIVATE {
-        cold_path();
         if callee == cache.cached && cache.version != quicken::POISON {
             // SAFETY: B..B+C is the verified argument window of this call; both answers only
             // read, and the runtime borrow ends with them.

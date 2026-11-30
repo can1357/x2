@@ -1330,10 +1330,6 @@ pub mod hot {
             } else {
                 BR_EQUAL
             }
-        } else if let Some(equal) = nullish_equality(flags, x, y) {
-            // `=== undefined`, `== null` (`??`) before the float tests: only the equality
-            // comparisons get here, whose masks read "unordered" as unequal.
-            if equal { BR_EQUAL } else { BR_UNORDERED }
         } else if let (Some(a), Some(b)) = (number(x), number(y)) {
             if a < b {
                 BR_LESS
@@ -1344,6 +1340,9 @@ pub mod hot {
             } else {
                 BR_UNORDERED
             }
+        } else if let Some(equal) = nullish_equality(flags, x, y) {
+            // Only the equality comparisons get here, whose masks read "unordered" as unequal.
+            if equal { BR_EQUAL } else { BR_UNORDERED }
         } else {
             return Ctl::Exit(crate::slow::BAIL);
         };
