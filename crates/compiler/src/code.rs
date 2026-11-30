@@ -20,16 +20,19 @@ macro_rules! index_type {
 
         impl $name {
             /// The index `index`.
+            #[inline]
             pub const fn new(index: u32) -> Self {
                 Self(index)
             }
 
             /// Position in the table this index points into.
+            #[inline]
             pub const fn index(self) -> usize {
                 self.0 as usize
             }
 
             /// The value an instruction operand carries.
+            #[inline]
             pub const fn raw(self) -> u32 {
                 self.0
             }
