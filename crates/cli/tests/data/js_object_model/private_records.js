@@ -59,11 +59,19 @@ class Order {
 // STDOUT: false,TypeError 2
 console.log(new Order().get());
 
-// A record referring back to its receiver keeps neither alive.
+// A record referring back to its receiver keeps neither alive. The conservative scan of the
+// native stack can keep a receiver whose pointer a dead slot of a live frame still holds,
+// depending on the build's frame layouts, so nearly all of many receivers must go.
 class Cyclic { #self = this; #data = [1, 2, 3]; self() { return this.#self; } }
-let ref;
-(() => { const c = new Cyclic(); ref = new WeakRef(c); if (c.self() !== c) throw Error("self"); })();
+const refs = [];
+(() => {
+  for (let i = 0; i < 200; i++) {
+    const c = new Cyclic();
+    refs.push(new WeakRef(c));
+    if (c.self() !== c) throw Error("self");
+  }
+})();
 await new Promise((resolve) => setTimeout(resolve, 0));
 gc();
 // STDOUT: collected true
-console.log("collected", ref.deref() === undefined);
+console.log("collected", refs.filter((ref) => ref.deref() === undefined).length >= 190);

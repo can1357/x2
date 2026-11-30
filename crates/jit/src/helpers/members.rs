@@ -53,6 +53,9 @@ super::js_helpers!(members;
     JS_SWITCH => ("js_switch", switch_key, &[VL, VL], IrType::VAL, Effects::PURE),
     /// Checked private field/method read or brand test; MISSING for an accessor/error.
     JS_PRIVATE_READ => ("js_private_read", private_read, &[ArgKind::I64, VL, VL], IrType::VAL, Effects::LOAD),
+    /// A receiver's record in a guarded brand's weak table, or MISSING: the reads of one
+    /// receiver's private names share it.
+    JS_PRIVATE_RECORD => ("js_private_record", private_record, &[VL, VL], IrType::VAL, Effects::LOAD),
     /// One current enumerable key on a callback-free ordinary dictionary layer.
     JS_FOR_IN_KEY => ("js_for_in_key", for_in_key, &[TH, VL], IrType::VAL, Effects::STORE.with(Effects::STORE_ITER)),
     /// Completes a final-layer exhausted for-in step, else declines without advancing.
@@ -85,6 +88,13 @@ extern "C" fn switch_key(value: Value, table: Value) -> u64 {
 
 extern "C" fn private_read(op: i64, object: Value, brand: Value) -> u64 {
     js_runtime::private_read(op, object, brand).unwrap_or(Value::MISSING).to_bits()
+}
+
+/// # Safety
+/// `table` is the weak table of the brand the trace guarded.
+unsafe extern "C" fn private_record(table: Value, object: Value) -> u64 {
+    // SAFETY: caller contract.
+    unsafe { js_runtime::private_record(table, object) }.to_bits()
 }
 
 extern "C" fn index(key: Value) -> i64 {

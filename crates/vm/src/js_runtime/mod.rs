@@ -243,7 +243,7 @@ pub use deep_equals::try_deep_equals;
 pub use iterators::{collection_next_def, collection_next_slot, has_native_iterator_prototype};
 pub use private::{
     call as private_call, is_helper as is_private_helper, quick as private_quick, quick_getter as private_getter, trace_read as private_read,
-    trace_slot as private_slot,
+    trace_record as private_record, trace_slot as private_slot, trace_table as private_table,
 };
 pub use web::{btoa_string, try_atob_string};
 pub(crate) use control::{ArrayBindingGuard, next_binding_pair, spread_into};

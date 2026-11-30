@@ -135,6 +135,26 @@ pub fn trace_slot(slot: usize, obj: Value, token: Value) -> Option<(Value, i64, 
     Some((brand.entries, offset, value))
 }
 
+/// The weak table of the brand `token` holding `obj`'s record, when `obj` has one: a trace
+/// guards the brand, then reads elements of the record [`trace_record`] finds.
+pub fn trace_table(obj: Value, token: Value) -> Option<Value> {
+    let brand = native::get::<Brand>(&token)?;
+    record(brand, obj)?;
+    Some(brand.entries)
+}
+
+/// `obj`'s record in the brand whose table is `table` ([`trace_table`]), or `MISSING`.
+/// Every record of a brand holds one element per private name, so a guarded brand bounds
+/// the slot; an absent element reads `ABSENT`.
+///
+/// # Safety
+/// `table` is a brand's live table.
+#[inline]
+pub unsafe fn trace_record(table: Value, obj: Value) -> Value {
+    // SAFETY: the caller's table came from a brand's `entries`, a `new_map` table.
+    unsafe { weak_collections::get_unchecked(table, obj) }.unwrap_or(Value::MISSING)
+}
+
 /// Checked trace leaf for a private data/method read or brand check (`selector`). An
 /// absent field, accessor or non-object receiver declines before raising or calling JS.
 #[inline]

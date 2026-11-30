@@ -683,7 +683,7 @@ fn javascript_template_parts_convert_and_pad_as_node_does() {
 fn javascript_inline_intrinsics() {
     let program = data!("jit_shape_js_inline_intrinsics.js");
     let listing = ir_listing(program);
-    for helper in ["js_original_arguments", "js_native_four", "js_private_read", "js_numeric_leaf"] {
+    for helper in ["js_original_arguments", "js_native_four", "js_private_record", "js_numeric_leaf"] {
         assert!(listing.contains(&format!("call:{helper}")), "missing {helper}\n{listing}");
     }
 }

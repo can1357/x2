@@ -234,7 +234,10 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 let object = value_ref(rec, insn.b + 1)?;
                 let brand = value_ref(rec, insn.b + 2)?;
                 if let Some((compiler::opflags::JsPrivateOp::GetData, slot)) = compiler::opflags::JsPrivateOp::decode(op)
-                    && let Some(result) = inline_private_slot(rec, slot, receiver, object, token, brand)?
+                    && let Some(result) = match inline_private_slot(rec, slot, receiver, object, token, brand)? {
+                        Some(result) => Some(result),
+                        None => private_element(rec, slot, receiver, object, token, brand)?,
+                    }
                 {
                     rec.set(insn.a, result);
                     return Ok(());
@@ -1195,6 +1198,32 @@ fn inline_private_slot(
     let items = rec.emit(IrOp::FREF, IrType::PTR, record.0, Field::TupleItem0 as u16)?;
     let raw = load(rec, items, slot * 8)?;
     rec.emit(IrOp::UNBOX, ty.guarded(), raw.0, 0).map(Some)
+}
+
+/// A private field or method (element `slot`) of a receiver with a record in the brand
+/// `token`, which is guarded: its record from the brand's weak table (one lookup, shared by
+/// the receiver's other private reads until a store or collection), then the element, which
+/// must be present.
+fn private_element(
+    rec: &mut Recorder, slot: usize, receiver: Value, object: IrRef, token: Value, brand: IrRef,
+) -> RecResult<Option<IrRef>> {
+    use crate::ir::ops::{XLOAD_VALUE, XLOAD_WIDTH};
+    let Some(table) = vm::js_runtime::private_table(receiver, token) else { return Ok(None) };
+    guard_identity(rec, brand, token)?;
+    let table = rec.kobj(table)?;
+    let object = rec.boxed(object)?;
+    let record = helpers::call(rec, helpers::members::JS_PRIVATE_RECORD, &[table, object])?;
+    let missing = rec.kval(Value::MISSING)?;
+    rec.guard(IrOp::NE, record, missing)?;
+    let record = rec.emit(IrOp::UNBOX, IrType::TUPLE.guarded(), record.0, 0)?;
+    let items = rec.emit(IrOp::FREF, IrType::PTR, record.0, Field::TupleItem0 as u16)?;
+    let byte = rec.ki64((slot * 8) as i64)?;
+    let at = rec.emit(IrOp::ADD, IrType::PTR, items.0, byte.0)?;
+    let element = rec.emit(IrOp::XLOAD, IrType::VAL, at.0, XLOAD_WIDTH | XLOAD_VALUE)?;
+    // A record's absent element (not yet initialized, or an accessor's slot) is UNBOUND.
+    let absent = rec.kval(Value::UNBOUND)?;
+    rec.guard(IrOp::NE, element, absent)?;
+    Ok(Some(element))
 }
 
 /// Pins the function and guards its current code and defaults.
