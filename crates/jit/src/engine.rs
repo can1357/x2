@@ -533,10 +533,15 @@ fn iterations_left(vm: &VmThread, code: Gc<Code>, anchor: u32, latch: u32, base:
 /// Whether at most one more iteration of the root loop of `start` runs in its frame: a
 /// counted latch one step from failing, a `for` iterator with one item left.
 fn loop_ends(vm: &VmThread, start: &TraceStart) -> bool {
-    let Some(latch) = start.code.offset_of(start.latch) else {
-        return false;
-    };
-    let left = match iterations_left(vm, start.code, start.anchor, latch, start.base) {
+    loop_left(vm, start).is_some_and(|left| left < 2)
+}
+
+/// The iterations the root loop of `start` has left in its frame, when they are known: a
+/// relational latch on two immediate integers, a `for` over a sized iterator or a dense
+/// JavaScript array.
+fn loop_left(vm: &VmThread, start: &TraceStart) -> Option<usize> {
+    let latch = start.code.offset_of(start.latch)?;
+    match iterations_left(vm, start.code, start.anchor, latch, start.base) {
         Some(Left::Counted(left) | Left::Items { left, .. }) => Some(left),
         // A JavaScript `for … of` over a plain array steps an array value iterator.
         None => loop_iterator_slot(start.code, start.anchor).and_then(|slot| {
@@ -545,8 +550,7 @@ fn loop_ends(vm: &VmThread, start: &TraceStart) -> bool {
             let iterator = unsafe { start.base.add(usize::from(slot)).read() };
             crate::record::array_items_left(&vm.rt, iterator)
         }),
-    };
-    left.is_some_and(|left| left < 2)
+    }
 }
 
 /// The header of the innermost loop of `code` that contains the words `first..=last`: the
@@ -2738,17 +2742,24 @@ impl Engine {
         true
     }
 
-    /// Whether the first trip of a JavaScript root loop waits instead of recording: its anchor
-    /// is parked for [`FIRST_TRIP_EDGES`] more back edges and records at its next trip.
+    /// Whether the first trip of a root loop waits instead of recording: its anchor is parked
+    /// for [`FIRST_TRIP_EDGES`] more back edges and records at its next trip.
     ///
     /// A recording and its machine code cost about as much as thousands of iterations of the
     /// baseline code that runs the loop meanwhile, so a loop that stops within a thousand more
     /// passes (a program's set-up, a driver loop in code compiled afresh) is never recorded,
     /// while a loop that runs long or often loses a thousand iterations. The trip has already
     /// installed the baseline floor and tried a numeric region. Only in the code's first
-    /// activation (a function called again runs its loops' traces at once), for JavaScript code
-    /// under the baseline tier at the default `--jit-hotloop` (a chosen threshold keeps its
-    /// meaning), and not for a nest, which an inner loop's own trip handed over.
+    /// activation (a function called again runs its loops' traces at once), under the
+    /// baseline tier at the default `--jit-hotloop` (a chosen threshold keeps its meaning), and
+    /// not for a nest, which an inner loop's own trip handed over. Every JavaScript loop waits;
+    /// a Python loop waits only when it is known to end within the wait and nothing encloses
+    /// it ([`Self::ends_within_wait`]): a Python helper whose loops run a hundred passes on its
+    /// first call (`textwrap.wrap` splitting and filling one paragraph) recorded and compiled
+    /// two roots, about 120 µs against 28 µs for the whole call without the tracing tier, while
+    /// holding back a long loop lost its first thousand passes in the interpreter (each of
+    /// `raise_frames`' passes raises through four frames: waiting doubled the row, and
+    /// `str_methods`' too).
     fn waits_first_trip(&self, vm: &VmThread, start: &TraceStart) -> bool {
         if !self.first_trip_due(vm, start) || !self.state.borrow_mut().first_waits.insert(start.pc.addr()) {
             return false;
@@ -2771,9 +2782,21 @@ impl Engine {
             && entries <= 1
             && self.baseline.is_some()
             && !self.options.stress
-            && start.code.has_flags(compiler::CodeFlags::JS)
             && vm.config().jit_hotloop == vm::state::DEFAULT_JIT_HOTLOOP
             && !self.state.borrow().first_waits.contains(&start.pc.addr())
+            && (start.code.has_flags(compiler::CodeFlags::JS) || self.ends_within_wait(vm, start))
+    }
+
+    /// Whether the root loop of `start` is known to end within [`FIRST_TRIP_EDGES`] passes and
+    /// runs only once in its activation: no other loop of its code encloses it (an inner loop
+    /// comes back with its outer loop's every pass, and holding it back would hand the outer
+    /// loop a worse trace tree: a typed-array kernel's 28-pass rows lost 25%).
+    fn ends_within_wait(&self, vm: &VmThread, start: &TraceStart) -> bool {
+        let Some(latch) = start.code.offset_of(start.latch) else {
+            return false;
+        };
+        enclosing_loop(start.code, start.anchor, latch + 1).is_none()
+            && loop_left(vm, start).is_some_and(|left| left < usize::from(vm::hot::scaled(vm, FIRST_TRIP_EDGES)))
     }
 
     /// The allocation window of a hot count in `code` ([`TRIP_WINDOW_BYTES`]), or `None` when

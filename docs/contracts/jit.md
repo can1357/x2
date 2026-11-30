@@ -579,10 +579,12 @@ and `-m`, `exec` of source in any namespace, `importlib.reload`, an embedder's m
 recordings and installed 36 traces, 54 M of its 624 M instructions (w43-linux), none of them
 now; a loop that runs past 4056 passes during an import is traced.
 
-**A JavaScript loop's first trip waits.** Under the baseline tier, at the default
-`--jit-hotloop` and without `--jit-stress`, the first trip of a JavaScript root loop's anchor
-in its code's first activation (one `ENTER` since the code's counters were armed) parks it
-for `FIRST_TRIP_EDGES` (1000) more back edges instead of recording
+**A loop's first trip waits.** Under the baseline tier, at the default `--jit-hotloop` and
+without `--jit-stress`, the first trip of a root loop's anchor in its code's first activation
+(one `ENTER` since the code's counters were armed) parks it for `FIRST_TRIP_EDGES` (1000) more
+back edges instead of recording: every JavaScript loop's, and a Python loop's when it is known
+to end within those passes (a relational latch on two immediate integers, a sized `for`
+iterator) and no loop of its code encloses it (`Engine::ends_within_wait`)
 (`Engine::waits_first_trip`, the event `wait at pc N: first trip`); its next trip records as
 usual. The trip itself still installs the baseline floor and enters a numeric region, unless
 the loop body calls out and the floor would not pay for itself over the wait
@@ -591,7 +593,12 @@ times `FIRST_TRIP_EDGES`, against `FLOOR_COST_BASE` plus `FLOOR_COST_PER_WORD` p
 the code); a loop that runs on trips again after the wait and compiles then. A
 recording and its machine code cost as much as thousands of baseline iterations: a driver
 loop of 192 passes in code compiled afresh for each run of a benchmark recorded two traces,
-about 4 M instructions a run, none now. Nests and side traces do not wait.
+about 4 M instructions a run, none now; `textwrap.wrap`'s first call recorded two roots for
+loops of 145 passes (about 120 µs, the call itself 28 µs). A Python loop that runs on, or
+comes back with an enclosing loop, does not wait: a thousand of its passes in the interpreter
+cost more than recording early (four frames raising an exception per pass doubled
+`raise_frames`; held-back inner rows gave a typed-array kernel a worse trace tree, +25%). Nests and
+side traces do not wait.
 
 **A loop about to end does not record.** A root loop trip whose loop has at most one more
 iteration in its frame (`Engine::ends_soon`: a relational latch on two immediate integers one

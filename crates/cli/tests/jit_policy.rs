@@ -1,8 +1,8 @@
 //! Trace-engine policy under `--jit=on` (docs/contracts/jit.md §10.5): loops that run while a
-//! module is being imported wait, a loop over a chain of generators deeper than its trace
-//! is given up instead of being unrolled through side traces, code a running trace's
-//! helper calls records, and a JavaScript loop whose hot count spreads over much allocation
-//! does not record.
+//! module is being imported wait, a loop's first trip in its code's first activation waits, a
+//! loop over a chain of generators deeper than its trace is given up instead of being unrolled
+//! through side traces, code a running trace's helper calls records, and a JavaScript loop
+//! whose hot count spreads over much allocation does not record.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -191,6 +191,57 @@ fn import_time_loops_wait_and_long_ones_record() {
         stderr.contains("Loop at main pc"),
         "the script's loop is traced: {stderr}"
     );
+}
+
+/// A loop that ends a few hundred passes after its first trip in a function called once, a
+/// long one, and a short one in a function called again and again.
+const FIRST_CALLS: &str = "\
+def once(n):
+    total = 0
+    for i in range(n):
+        total += i & 7
+    return total
+
+def long(n):
+    total = 0
+    for i in range(n):
+        total += i & 3
+    return total
+
+def again(n):
+    total = 0
+    for i in range(n):
+        total += i & 1
+    return total
+
+print(once(300), long(20000), sum(again(300) for _ in range(10)))
+";
+
+/// A Python loop's first trip in its code's first activation waits `FIRST_TRIP_EDGES` back
+/// edges, as a JavaScript loop's does, unless it is known to run past them: a loop that ends
+/// sooner is never recorded, a long one records at once, and one that keeps running over later
+/// calls records at a later call.
+#[test]
+fn a_python_loop_ending_soon_after_its_first_trip_is_not_traced() {
+    let dir = scratch("first");
+    let script = dir.join("first.py");
+    std::fs::write(&script, FIRST_CALLS).expect("write the script");
+    let (stdout, stderr) = trace_dump(&script);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(stdout, "1042 30000 1500\n");
+    let traced = |name: &str| {
+        stderr
+            .lines()
+            .any(|line| line.starts_with("[jit] summary trace") && line.contains(&format!("Loop at {name} pc")))
+    };
+    assert_eq!(
+        stderr.matches(": first trip").count(),
+        2,
+        "the short loops' first trips wait, the long loop's does not: {stderr}"
+    );
+    assert!(!traced("once"), "the loop ending soon is not traced: {stderr}");
+    assert!(traced("long"), "the long loop is traced: {stderr}");
+    assert!(traced("again"), "the loop run by later calls is traced: {stderr}");
 }
 
 #[test]
