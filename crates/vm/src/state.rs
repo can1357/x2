@@ -213,6 +213,9 @@ pub struct VmConfig {
     /// `--jit-hotloop=N`: taken back edges of one loop header before the JIT records it
     /// (with `jit`; replaces `hot_loop`).
     pub jit_hotloop: u16,
+    /// The thresholds the command line gave explicitly, which every language's warmup keeps
+    /// ([`Self::warm_up_for`]).
+    pub warmup: TraceWarmup,
     /// `--jit-maxmcode=N` (MiB on the command line): the machine-code limit in bytes.
     pub jit_maxmcode: usize,
     /// `--baseline=off|on|always`: the baseline tier ([`Baseline`]); forced off by
@@ -241,6 +244,45 @@ pub struct VmConfig {
     pub thread_stress: Option<u64>,
 }
 
+/// Thresholds given explicitly (`--jit-hotloop=N`, `--hot-func=N`): they override the
+/// target language's tiered warmup ([`VmConfig::warm_up_for`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TraceWarmup {
+    /// `--jit-hotloop=N`.
+    pub loop_edges: Option<u16>,
+    /// `--hot-func=N`.
+    pub calls: Option<u16>,
+}
+
+/// The tiered JavaScript warmup's loop threshold: back edges before tracing a loop.
+pub const JS_JIT_HOTLOOP: u16 = 1024;
+/// The tiered JavaScript warmup's entry threshold: calls before recording an entry.
+pub const JS_HOT_FUNC: u16 = 12000;
+/// The tiered JavaScript warmup's baseline threshold: calls before the baseline floor.
+pub const JS_BASELINE_HOTFUNC: u16 = 512;
+
+impl VmConfig {
+    /// Sets the thresholds for a program in JavaScript or TypeScript (`js`) or Python: with
+    /// both tiers on (`--jit=on --baseline=on`), JavaScript waits for [`JS_JIT_HOTLOOP`]
+    /// back edges, [`JS_HOT_FUNC`] calls and [`JS_BASELINE_HOTFUNC`] calls (unless
+    /// `--baseline-hotfunc` was given). The explicit thresholds ([`Self::warmup`]) apply last.
+    /// `x2 FILE` calls it for its target, and `_x2.run_js_main` before a JavaScript main,
+    /// so that a JavaScript program run inside another process warms up as it does alone.
+    pub fn warm_up_for(&mut self, js: bool) {
+        if js && self.jit && self.baseline == Baseline::On {
+            self.jit_hotloop = JS_JIT_HOTLOOP;
+            self.hot_func = JS_HOT_FUNC;
+            self.baseline_hotfunc.get_or_insert(JS_BASELINE_HOTFUNC);
+        }
+        if let Some(edges) = self.warmup.loop_edges {
+            self.jit_hotloop = edges;
+        }
+        if let Some(calls) = self.warmup.calls {
+            self.hot_func = calls;
+        }
+    }
+}
+
 /// [`VmConfig::thread_stack_bytes`]'s default: 16 MiB.
 pub const THREAD_STACK_BYTES: usize = 16 << 20;
 
@@ -266,6 +308,7 @@ impl Default for VmConfig {
             jit_dump: 0,
             jit_perf: JitPerf::Off,
             jit_hotloop: DEFAULT_JIT_HOTLOOP,
+            warmup: TraceWarmup::default(),
             jit_maxmcode: DEFAULT_JIT_MAXMCODE,
             baseline: Baseline::Off,
             baseline_hotfunc: None,
@@ -1068,6 +1111,12 @@ impl VmThread {
     /// Sets the JIT loop threshold used when a counter is next armed.
     pub fn set_jit_hotloop(&mut self, hotloop: u16) {
         self.shared.get_mut().config.jit_hotloop = hotloop;
+    }
+
+    /// Applies the tiered JavaScript warmup ([`VmConfig::warm_up_for`]) to counters armed from
+    /// now on: a JavaScript main run in this process warms up as `x2 FILE` runs it.
+    pub fn warm_up_for_js(&mut self) {
+        self.shared.get_mut().config.warm_up_for(true);
     }
 
     /// The value and native stack limits for a foreign thread preparing to take the GIL.

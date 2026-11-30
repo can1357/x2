@@ -803,7 +803,6 @@ fn parse_python_command_line(
     let mut profiles = ProfileOptions::default();
     let mut xoptions: Vec<(String, Option<String>)> = Vec::new();
     let mut first_cpu_count = None;
-    let mut warmup = TraceWarmup::default();
     let mut bytes_warning = 0_u8;
     let mut command_warnings = Vec::new();
     let mut version = 0_u8;
@@ -837,7 +836,7 @@ fn parse_python_command_line(
                 }
                 "version" => version = version.saturating_add(1),
                 _ if profiles.take(arg) => {}
-                _ => x2_option(long, arg, &mut config, &mut record_file, &mut warmup)?,
+                _ => x2_option(long, arg, &mut config, &mut record_file)?,
             }
             continue;
         }
@@ -1115,17 +1114,7 @@ fn parse_python_command_line(
     // The source language is known only after the runtime options. Keep explicit
     // thresholds (even those equal to the Python defaults) independent of it.
     let js = js_source || matches!(&target, Target::Script(file) if is_ts_or_js_file(Path::new(file)));
-    if js && config.jit && config.baseline == Baseline::On {
-        config.jit_hotloop = 1024;
-        config.hot_func = 12000;
-        config.baseline_hotfunc.get_or_insert(512);
-    }
-    if let Some(edges) = warmup.loop_edges {
-        config.jit_hotloop = edges;
-    }
-    if let Some(calls) = warmup.calls {
-        config.hot_func = calls;
-    }
+    config.warm_up_for(js);
     argv.extend(rest.iter().cloned());
     if argv.is_empty() {
         argv.push(String::new());
@@ -1255,13 +1244,6 @@ pub fn undecodable_command(raw: &[u8]) -> Option<String> {
     ))
 }
 
-/// Explicit thresholds that override the target language's tiered warmup.
-#[derive(Default)]
-struct TraceWarmup {
-    loop_edges: Option<u16>,
-    calls: Option<u16>,
-}
-
 /// Applies one of x2's own long options (`arg` is the option as typed); `--record=FILE`
 /// stores its file in `record_file`.
 fn x2_option(
@@ -1269,7 +1251,6 @@ fn x2_option(
     arg: &str,
     config: &mut VmConfig,
     record_file: &mut Option<String>,
-    warmup: &mut TraceWarmup,
 ) -> Result<(), CliError> {
     let invalid = || CliError::Usage(format!("Invalid value for option: {arg}"));
     match long {
@@ -1331,7 +1312,7 @@ fn x2_option(
             } else if let Some(threshold) = long.strip_prefix("hot-loop=") {
                 config.hot_loop = parse_threshold(threshold).ok_or_else(invalid)?;
             } else if let Some(threshold) = long.strip_prefix("hot-func=") {
-                warmup.calls = Some(parse_threshold(threshold).ok_or_else(invalid)?);
+                config.warmup.calls = Some(parse_threshold(threshold).ok_or_else(invalid)?);
             } else if let Some(threshold) = long.strip_prefix("baseline-hotfunc=") {
                 config.baseline_hotfunc = Some(parse_threshold(threshold).ok_or_else(invalid)?);
             } else if let Some(mib) = long.strip_prefix("baseline-maxmcode=") {
@@ -1341,7 +1322,7 @@ fn x2_option(
                     .filter(|mib| (1..=128).contains(mib));
                 config.baseline_maxmcode = mib.ok_or_else(invalid)? << 20;
             } else if let Some(threshold) = long.strip_prefix("jit-hotloop=") {
-                warmup.loop_edges = Some(parse_threshold(threshold).ok_or_else(invalid)?);
+                config.warmup.loop_edges = Some(parse_threshold(threshold).ok_or_else(invalid)?);
             } else if let Some(mib) = long.strip_prefix("jit-maxmcode=") {
                 let mib = mib
                     .parse::<usize>()

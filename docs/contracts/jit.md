@@ -387,8 +387,12 @@ Without an engine (`--jit=off --baseline=off`; the command line's default is bot
 and anchor bytes never exist. The threshold of loops is `--jit-hotloop` (default 56) with
 `--jit`. For a JavaScript/TypeScript CLI target running both tiers (`--jit=on --baseline=on`),
 the defaults are 1024 back edges before tracing a loop, 512 calls before installing a baseline
-floor and 12000 calls before recording an entry. A few dozen loop iterations or a few hundred
-calls during startup rarely repay optimizing a new path. Hot counters never decay, so in such a
+floor and 12000 calls before recording an entry (`VmConfig::warm_up_for`; explicit
+`--jit-hotloop`, `--hot-func` and `--baseline-hotfunc` win). `_x2.run_js_main`, which runs a
+JavaScript main inside a Python process (the micro benchmark worker), applies the same
+thresholds from then on, so a program measured there warms up as `x2 FILE` runs it. A few
+dozen loop iterations or a few hundred calls during startup rarely repay optimizing a new
+path. Hot counters never decay, so in such a
 target a trip also has to come soon enough: a JavaScript anchor (a loop, an entry past its
 baseline warm-up, a stitch, an exit's hot count) starts a recording only when the heap
 allocated at most `TRIP_WINDOW_BYTES` (16 MiB; `X2_JIT_TRIP_WINDOW=N` bytes, `0` off) since

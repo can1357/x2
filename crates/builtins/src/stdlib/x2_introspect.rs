@@ -756,7 +756,9 @@ fn keep_compiled_sources(rt: &mut Rt, _: Value) -> PyResult<Value> {
 
 /// `_x2.run_js_main(code, globals)`: runs a `JavaScript`/`TypeScript` main compiled by
 /// `TsFileLoader.get_code` in the dict `globals` as `x2 FILE` does, event loop included
-/// ([`vm::js_runtime::run_main`]); a nonzero exit code raises `SystemExit`.
+/// ([`vm::js_runtime::run_main`]), and with its hot thresholds
+/// ([`vm::VmConfig::warm_up_for`], kept for the rest of the process); a nonzero exit code
+/// raises `SystemExit`.
 fn run_js_main(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let (code, globals) = (args[0], args[1]);
     let code = Gc::<Code>::downcast(code)
@@ -777,6 +779,7 @@ fn run_js_main(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     })?;
     // SAFETY: native functions receive the runtime of the running interpreter.
     let vm = unsafe { VmThread::from_rt(rt) };
+    vm.warm_up_for_js();
     vm::js_runtime::run_main(vm, globals, code)?;
     Ok(Value::NONE)
 }
@@ -963,7 +966,7 @@ static METHODS: &[MethodDef] = &[
         },
     )
     .with_doc(
-        "run_js_main($module, code, globals, /)\n--\n\nRun a JavaScript or TypeScript main compiled by TsFileLoader.get_code in the\ndict globals as `x2 FILE` does: the body, then the event loop until idle. A\nnonzero exit code (an uncaught error, an unhandled rejection) raises SystemExit.",
+        "run_js_main($module, code, globals, /)\n--\n\nRun a JavaScript or TypeScript main compiled by TsFileLoader.get_code in the\ndict globals as `x2 FILE` does: the body, then the event loop until idle, with\nthe hot thresholds `x2 FILE` gives it (kept for the rest of the process). A\nnonzero exit code (an uncaught error, an unhandled rejection) raises SystemExit.",
     ),
     MethodDef::method("code_cache_stats", NativeFn::NoArgs(code_cache_stats)).with_doc(
         "code_cache_stats($module, /)\n--\n\nReturn {'hits', 'misses', 'writes'}: modules loaded from x2's code cache,\ncompiled because no valid entry existed, and entries written.",
