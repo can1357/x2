@@ -434,11 +434,11 @@ fn members_files_are_checked() {
     assert_eq!(error("def f(): pass\n"), "the first line must be `# port: <module>`");
     assert_eq!(
         error("# port: m\nX = 1\n"),
-        "line 2: a members file holds only def, class and if statements"
+        "line 2: a members file holds only def, class, import and if statements"
     );
     assert_eq!(
         error("# port: m\nif X:\n    def f(): pass\nelse:\n    Y = 1\n"),
-        "line 5: a members file holds only def, class and if statements"
+        "line 5: a members file holds only def, class, import and if statements"
     );
     assert_eq!(
         error("# port: m\n# line 10\ndef f(): pass\n# line 10\ndef g(): pass\n"),
@@ -454,5 +454,7 @@ fn members_files_are_checked() {
     .expect("defs, decorated defs and classes are members");
     members::compile("# port: m\nif X:\n    def f(): pass\nelif Y:\n    class f: pass\n")
         .expect("upstream's conditional definitions are members");
+    members::compile("# port: m\nimport a\nlazy from b import c as _c\n")
+        .expect("upstream's imports, lazy ones included, are members");
     assert_eq!(members.module(), "pkg.mod");
 }

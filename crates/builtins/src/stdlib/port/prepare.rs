@@ -5,9 +5,11 @@
 //!
 //! A members file starts with the line `# port: <module>`, the dotted name of the upstream
 //! module. Its top-level statements are `def`, `async def` and `class` statements (with their
-//! decorators) and `if` statements whose branches hold only such statements (upstream's
-//! conditional definitions, with upstream's conditions and indentation); nothing else. The
-//! unconditional names are distinct. A line `# line N` puts the line after it at line `N` of the
+//! decorators), `import` and `from ... import` statements (lazy ones included: a lazy
+//! import's placeholder must come from the module's own frame) and `if` statements whose
+//! branches hold only such statements (upstream's conditional definitions, with upstream's
+//! conditions and indentation); nothing else. The unconditional definitions' names are
+//! distinct. A line `# line N` puts the line after it at line `N` of the
 //! compiled text, so code objects carry the upstream file's line numbers and tracebacks and
 //! `inspect.getsource` show the upstream lines; the directives must go forward.
 
@@ -86,6 +88,7 @@ pub fn prepare(source: &str) -> Result<Prepared, String> {
                 conditional(&ast, &ast[orelse])?;
                 continue;
             }
+            Stmt::Import { .. } | Stmt::ImportFrom { .. } => continue,
             _ => return Err(not_a_member(&ast, statement)),
         };
         if names.contains(&name) {
@@ -97,11 +100,15 @@ pub fn prepare(source: &str) -> Result<Prepared, String> {
     Ok(Prepared { module, text, image })
 }
 
-/// Checks a branch of a members file's `if`: definitions and nested `if`s only.
+/// Checks a branch of a members file's `if`: definitions, imports and nested `if`s only.
 fn conditional(ast: &Ast, branch: &[StmtId]) -> Result<(), String> {
     for &statement in branch {
         match ast[statement] {
-            Stmt::FunctionDef { .. } | Stmt::AsyncFunctionDef { .. } | Stmt::ClassDef { .. } => {}
+            Stmt::FunctionDef { .. }
+            | Stmt::AsyncFunctionDef { .. }
+            | Stmt::ClassDef { .. }
+            | Stmt::Import { .. }
+            | Stmt::ImportFrom { .. } => {}
             Stmt::If { body, orelse, .. } => {
                 conditional(ast, &ast[body])?;
                 conditional(ast, &ast[orelse])?;
@@ -115,7 +122,7 @@ fn conditional(ast: &Ast, branch: &[StmtId]) -> Result<(), String> {
 /// The error for `statement`, which a members file may not hold.
 fn not_a_member(ast: &Ast, statement: StmtId) -> String {
     let line = ast.line(ast.span(statement).lo);
-    format!("line {line}: a members file holds only def, class and if statements")
+    format!("line {line}: a members file holds only def, class, import and if statements")
 }
 
 /// Compiles module source `text` at the default optimization level, naming its code objects

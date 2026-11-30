@@ -305,10 +305,10 @@ its Rust under `crates/builtins/src/stdlib/`, entered by `stdlib::register` with
   `AttributeError`) and `__dir__` (the namespace without the two hooks, plus the unread
   imports). Names upstream re-exports from another module are real attributes, set by `exec`.
 - Precompiled members: `crates/builtins/src/stdlib/<dir>/members.py` begins with
-  `# port: <module>` and holds only `def`, `async def` and `class` statements and `if`
-  statements whose branches hold only those (upstream's conditional definitions, their
-  conditions evaluated against the port's globals); `# line N` places
-  what follows at line `N` (forward only) so code carries the upstream line numbers. The build
+  `# port: <module>` and holds only `def`, `async def`, `class`, `import` (lazy included)
+  and `if` statements whose branches hold only those (upstream's conditional definitions,
+  their conditions evaluated against the port's globals); `# line N` places what follows
+  at line `N` (forward only) so code carries the upstream line numbers. The build
   script prepares, compiles and verifies each file and embeds it as the `Members` static
   `port::members::<DIR>` (directory name in capitals). `port::members::instantiate(vm, module,
   &STATIC)` runs the unit with the module's dict as globals and locals, every code object named
@@ -419,6 +419,29 @@ Every start imports these four (`site` imports `os`).
 
 `tests/stdlib_os_port.rs` compares one report of the four modules with and without the
 ports; the port tests share `tests/support/port_report.rs`.
+
+### `functools`, `collections`, `operator`, `keyword`, `reprlib`
+
+- `functools_.rs`: the source's imports and the functions and classes it keeps are
+  `functools_/members.py`; `__all__`, `WRAPPER_*`, `_initial_missing`, `_NOT_FOUND`,
+  `_convert` and `_CacheInfo` (made by `namedtuple` with `module='functools'`, the module
+  the source's call finds from its frame) are bound in Rust, and so are `_functools`'s
+  `cmp_to_key`, `partial`, `Placeholder`, `_PlaceholderType`, `_lru_cache_wrapper` and
+  `reduce`.
+- `collections_.rs`: the source's imports (the lazy `copy` and `heapq` ones stay lazy: they
+  run in the members' module frame) and the classes and `namedtuple` are
+  `collections_/members.py`; `__all__`, `sys.modules['collections.abc']`, `abc` and
+  `_collections`'s `deque` (registered as a `MutableSequence`), `_deque_iterator`,
+  `defaultdict`, `OrderedDict`, `_tuplegetter`, `_count_elements` are bound in Rust.
+- `operator_.rs`: `__all__`, `_abs`, `_operator`'s names and `__doc__`, and the dunder
+  aliases; no Python runs. `keyword_.rs`: the two lists and their `frozenset.__contains__`
+  predicates. `reprlib_.rs`: imports, `recursive_repr`, `Repr` and `_possibly_sorted` from
+  `reprlib_/members.py`; `aRepr` and `repr` bound in Rust.
+
+The sources define Python versions of what their native modules then replace (`partial`,
+`reduce`, `OrderedDict`, every `operator` function, ...); the ports do not make them, and
+the names keep the source's namespace positions. `tests/stdlib_functools_collections_port.rs`
+compares one report of the five modules with and without the ports.
 
 ## `_socket` and `select` (ADR 0032)
 

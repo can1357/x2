@@ -546,6 +546,9 @@ All depend on P1 items 1–3; further dependencies are named.
 - Precompiled Python: `Counter.elements` and the other generator-returning methods.
 - Tests: `test_collections` (1 open), `test_userdict`, `test_userlist`, `test_userstring`,
   `test_typing` (`NamedTuple`), `corpus/t6/collections`.
+- Status: import ported as members (`collections_.rs`: module-level statements in Rust, the
+  classes and `namedtuple` precompiled Python, the lazy imports kept lazy); the Rust classes
+  and the template-built `namedtuple` above are open.
 - Accept as above; `Counter.update` ≤ CPython's (1.55×); `most_common` ≤ CPython's.
 - Effort L; risk medium.
 
@@ -897,6 +900,10 @@ Owner PoolsPickleGil. After 3.14–3.16.
   `total_ordering`'s generated comparison functions, generator-returning methods.
 - Tests: `test_functools` (5 open), `test_operator`, `test_reprlib`, `test_copyreg`,
   `test_weakref`, `test_weakset`, `test_contextlib`, `test_contextlib_async`.
+- Status: `functools`, `operator`, `keyword`, `reprlib` imports ported (`functools_.rs`,
+  `operator_.rs`, `keyword_.rs`, `reprlib_.rs`: module-level statements and the native
+  modules' names in Rust, the rest precompiled Python; `operator` and `keyword` run no
+  Python); the Rust classes above and `copyreg`, `weakref`, `_weakrefset`, `contextlib` open.
 - Accept: `lru_cache` hit ≤ 20 ns (43 ns), `with suppress(...)` + `ExitStack` ≤ CPython's.
 - Effort L; risk medium.
 
