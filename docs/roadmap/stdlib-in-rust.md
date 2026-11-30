@@ -1,13 +1,14 @@
 # Python standard library in Rust: roadmap
 
 Goal: no Python program spends measurable time in standard-library plumbing, cold or warm. The
-means is the one `_x2_http` already uses behind `http.client` and `http.server`
-(`crates/builtins/src/stdlib/http.rs`): the library's Python source stays the definition of
-behavior, and Rust answers the common case. The yardstick is
+direction is to port most of the library to Rust: a ported module is built from compiled-in
+Rust when it is imported, so nothing is read, compiled or executed for it, and its functions
+run as native code from the first call. The yardstick is
 [Programming Language Benchmarks](https://programming-language-benchmarks.vercel.app) (PLB, run as
 `cargo x plb-place`) first, then how much ordinary Python code uses a module. The JavaScript
-library (`lib/ts/node`, `lib/ts/internal` over `crates/vm/src/js_runtime`) has the same layering and
-the same bottlenecks; each phase lists its JavaScript counterpart.
+library (`lib/ts/node`, `lib/ts/internal` over `crates/vm/src/js_runtime`) has the same layering,
+already took this route for `node:events`, streams, `net` and `http` (ADR 0200), and is listed
+phase by phase.
 
 Everything below was measured on `bd765cbe41` (Apple M4 Max, macOS arm64), x2 with its defaults,
 against CPython 3.13 (the version PLB runs). x2's library is CPython 3.15.2's `Lib/` plus the
@@ -33,41 +34,57 @@ fasta/1 takes 36.9 ms, not 77.5 ms; its 41,667 `print` calls cost about 3.7 ms.
 **CPython's C modules are already native.** Of the 95 C modules of CPython 3.15 on macOS, 91 are
 Rust in x2 with every public name present; `_decimal`, `_elementtree`, `_ssl` and `_zoneinfo` are
 CPython's C through `crates/capi`. `_datetime` is the exception hiding among the 91: it is
-`_pydatetime`'s source compiled as a builtin. So "the stdlib in Rust" is four different jobs:
+`_pydatetime`'s source compiled as a builtin. What is left is the Python half of the library.
 
-1. **Cold code.** Importing and first calls of Python library code.
-2. **Calls into natives from compiled code.** Most natives are invisible to the JIT.
-3. **Native bodies slower than CPython's C.**
-4. **Hot pure-Python modules** that need a native answer for their common case.
+**Imports are the largest library cost on PLB.** Import self time (`-X importtime`, best of 7):
 
-**1. Cold code is the largest PLB cost.** Import self time (`-X importtime`, best of 3); x2's
-empty start (`site`) is 2.3–2.8 ms of each figure, CPython's 5.0–5.3 ms here.
+| Program's imports | Total | Modules | Python modules | Their lines | Their time |
+|---|---|---|---|---|---|
+| http-server (153.5 ms) | 32.9 ms | 153 | 111 | 64,482 | 27.9 ms |
+| coro-prime-sieve (39.8 ms): `asyncio` | 25.8 ms | 143 | 105 | 64,908 | 24.3 ms |
+| knucleotide, spectral-norm: `multiprocessing`, then `Pool(1)` | 18.1 ms | 138 | 93 | 53,945 | 16.4 ms |
+| regex-redux: `re` | 5.2 ms | 36 | 24 | 14,413 | 4.8 ms |
+| json-serde: `codecs, json, hashlib` | 3.3 ms | 27 | 17 | 8,173 | 2.9 ms |
+| lru: `collections` | 3.3 ms | 25 | 15 | 7,811 | 2.9 ms |
+| every start: `site` | 2.2 ms | 17 | 11 | 5,374 | 2.0 ms |
 
-| Imports | x2 | modules | CPython 3.13 | Program |
-|---|---|---|---|---|
-| `random, json, concurrent.futures, urllib.request, http.server, threading, io` | 33.4 ms | 161 | 35.0 ms | http-server (153.5 ms) |
-| `asyncio` | 28.0 ms | 150 | 51.6 ms | coro-prime-sieve (39.8 ms) |
-| `multiprocessing`, then `Pool(1)` under `fork` | 19.3 ms | 146 | | knucleotide (82.2 ms), spectral-norm (234.6 ms) |
-| `re` | 5.2 ms | 36 | 7.8 ms | regex-redux (51.0 ms) |
-| `json, codecs, hashlib` | 3.5 ms | 27 | 16.4 ms | json-serde (27.0 ms) |
-| `logging` | 12.4 ms | 82 | 11.3 ms | |
-| `unittest` | 16.3 ms | 106 | 21.2 ms | |
-| `os, sys, re, json, collections, functools, itertools, typing, dataclasses, enum, pathlib, subprocess, logging, argparse, datetime` | 21.0 ms | 109 | 27.4 ms | |
+The union is 166 Python modules, 100,118 lines, 40.6 ms. By package, self time in µs (lines):
 
-Where the http-server set's time goes:
+| | | | |
+|---|---|---|---|
+| `_ssl` (C, loads OpenSSL) 3,677 | `asyncio` 3,558 (12,651) | `html` 3,539 (2,645) | `_datetime` 3,333 |
+| `email` 1,897 (5,341) | `multiprocessing` 1,610 (5,808) | `compression.zstd` 1,462 (753) | `textwrap` 1,332 (475) |
+| `urllib` 1,136 (3,742) | `http` 1,130 (3,061) | `ssl` 1,074 (1,600) | `logging` 1,033 (2,369) |
+| `re` 1,011 (2,619) | `enum` 974 (2,198) | `inspect` 815 (3,511) | `selectors` 804 (603) |
+| `socket` 706 (1,003) | `json` 684 (1,377) | `site` 579 (1,159) | `codecs` 563 (1,125) |
+| `ipaddress` 495 (2,431) | `operator` 493 (475) | `signal` 482 (94) | `tokenize` 479 (644) |
+| `_collections_abc` 442 (1,183) | `importlib` 420 (487) | `traceback` 409 (2,090) | `pathlib` 409 (1,811) |
+| `encodings` 388 (897) | `concurrent` 378 (759) | `shutil` 330 (1,663) | `collections` 322 (1,667) |
+| `functools` 322 (1,208) | `os` 309 (1,217) | `locale` 304 (2,007) | `subprocess` 296 (2,509) |
+| `threading` 278 (1,780) | `pickle` 259 (1,955) | `random` 249 (1,087) | `tempfile` 190 (1,057) |
 
-- Loading code from the cache: 4.7 ms for 110 modules (43 µs each).
-- Running module bodies: the rest. 446 class statements take 5.6 ms (32 of them enums;
-  `EnumType.__new__` alone had 3.8 ms of samples), 32 regular expressions compiled at import take
-  2.0 ms, `html.entities` 3.7 ms, `_ssl` 2.9 ms, `_datetime` 2.7 ms.
-- With CPython 3.15's own switch `-X lazy_imports=all` the http-server program loads 106 modules
-  instead of 167, coro-prime-sieve 109 instead of 144, and a `Pool` program 77 instead of 144.
-  A one-request http-server run took 56 ms instead of 75 ms on a loaded machine.
-- Modules pulled in for paths the program never takes: `logging` (8.5 ms with what it imports,
-  `traceback` 5.8 ms of that), `ssl` (4.1 ms), `html` (4.3 ms), `tempfile` (2.5 ms), `shutil`
-  (2.0 ms).
+What a module body spends its time on:
 
-First calls cost two to six times CPython's, and some far more:
+- **Class factories written in Python.** A four-member `IntEnum` takes 59 µs to create, a
+  four-member `IntFlag` 114 µs, a 60-member enum 1,034 µs (17 µs a member); `http` (`HTTPStatus`)
+  alone is 0.5–0.8 ms, and `socket`, `signal`, `ssl`, `re`, `inspect` and `compression.zstd` pay
+  the same way. `namedtuple()` takes 21 µs.
+- **Regular expressions compiled at import**: 151 µs per pattern cold (CPython 27 µs); the 32
+  of the http-server set take 2.0 ms; `textwrap`, `tokenize` and `email.header` are mostly this.
+- **First execution of big constant tables**: `html/entities.py` 3.3 ms, then 0.11 ms.
+- **Loading code from the cache**: 43 µs a module.
+- **Dependencies imported for paths the program never takes.** `-X lazy_imports=all` shows
+  the size: the http-server program then loads 106 modules instead of 167, coro-prime-sieve 109
+  instead of 144, a `Pool` program 77 instead of 144. (The switch itself is not the plan: the
+  user declined lazy imports. A ported module simply has no implementation imports.)
+
+**What a native module costs to import**, the target for every port: `_heapq` 15 µs, `_json`
+25 µs, `_struct` 30 µs, `select` 17 µs (4 types, 54 names), `_socket` 40 µs (7 types, 233
+names). Roughly 5 µs per type and 0.1 µs per name. The JavaScript side confirms it: the Rust
+`node:events`, `stream`, `net` and `http` load in 0.003–0.63 ms in x2, against 0.84–2.5 ms in
+bun and up to 2.2 ms in node.
+
+**First calls cost two to six times CPython's**, and some far more:
 
 | First call (µs) | x2 first | x2 warm | CPython first | CPython warm |
 |---|---|---|---|---|
@@ -78,13 +95,13 @@ First calls cost two to six times CPython's, and some far more:
 | `re.compile`, 23 distinct patterns, each | 151 | 26 | 27 | 22 |
 | `textwrap.wrap` | 9,799 | 12.7 | 38.6 | 18.3 |
 | `datetime.now().isoformat()` | 115 | 6.0 | 10.5 | 0.72 |
-| executing `html/entities.py`'s code object | 3,290 | 110 | 190 | 150 |
 
 `textwrap.wrap`'s first call is the first match of `wordsep_re`: 8.3 ms, then 13 µs. A simple
 pattern's second match costs 20.6 µs after a 3.9 µs first one. Both are the regex engine
-(`crates/regex`) preparing a faster tier.
+(`crates/regex`) preparing a faster tier. PLB programs live here: library code that runs 500
+times never reaches a trace (http-server has 0% of its samples in compiled code).
 
-**2. Natives from compiled code.** One loop iteration making one call; the empty loop is 0.2 ns
+**Natives from compiled code.** One loop iteration making one call; the empty loop is 0.2 ns
 in x2 and 6.7 ns in CPython:
 
 | How the trace reaches the native | Example | x2 | CPython 3.13 |
@@ -99,10 +116,11 @@ A generic step costs 13–16 ns in a trace, more than a native call in a loop th
 traced (6.5 ns for `operator.index`): the backend writes every snapshot slot back, publishes
 `th.pc`/`th.base` and reloads everything afterwards. A loop whose body is mostly such steps is
 not compiled at all. Of 136 library kernels (one loop per library operation; P0 item 2 commits
-them), 35 ended with no trace for that reason and 31 have `CALLG` in a trace.
-Across the 136, x2 is slower than CPython in 74, by more than 1.5× in 26.
+them), 35 ended with no trace for that reason and 31 have `CALLG` in a trace. Across the 136, x2
+is slower than CPython in 74, by more than 1.5× in 26. Every port adds natives, so this matters
+more as the plan proceeds (P4).
 
-**3 and 4. Slow bodies and hot Python modules.** x2 time ÷ CPython 3.13 time, warm:
+**Warm operations slower than CPython.** x2 time ÷ CPython 3.13 time:
 
 | Operation | × CPython | Kind |
 |---|---|---|
@@ -127,15 +145,17 @@ Across the 136, x2 is slower than CPython in 74, by more than 1.5× in 26.
 | `Struct.pack` and `unpack` | 1.6 | no trace |
 | `csv` write and read, `Counter.update` | 1.6 | mixed |
 | `pickle.loads` of a small dict | 1.4 | no trace |
+| `threading.Event` and `Condition` round | 1.4 | Python over `_thread.lock` |
 | `open`, `read(64)`, `close` | 1.3 | native path |
 | f-string with a float format spec | 1.3 | helper per field |
 | `TextIOWrapper.write`, line iteration, `re.split`, `re.findall`, `re.sub` | 1.2–1.3 | no trace |
 
-Already ahead of CPython warm, so no native rewrite is planned: `os.path.join` (0.51),
-`json.dumps`/`loads` (0.47–0.49), `pickle.dumps` (0.56; 0.09 for 2,000 floats), `heapq` (0.49),
-`bisect` (0.17–0.19), `threading.Lock` (0.36), `logging` below its level (0.20),
-`http.client.parse_headers` (0.19), `dataclasses`, `enum` lookups, `urlsplit`, `argparse`,
-`textwrap`, `fractions`, `random`. Their cost is the cold start above.
+Ahead of CPython warm as compiled Python (their cost is the cold start): `os.path.join` (0.51),
+`json.dumps`/`loads` (0.47–0.49), `pickle.dumps` (0.56), `heapq` (0.49), `bisect` (0.17–0.19),
+`threading.Lock` (0.36), `logging` below its level (0.20), `http.client.parse_headers` (0.19),
+`dataclasses`, `enum` lookups, `urlsplit`, `argparse`, `textwrap`, `fractions`, `random`. A port
+must not make these slower: a Rust body reached through a generic step can lose to inlined
+Python, which is why P4 item 1 precedes the warm acceptance figures of the ports.
 
 **The HTTP benchmark, per request.** Python http-server makes 500 requests from a 20-thread pool,
 each on a new connection: 153.5 ms, of which a one-request run is 64 ms. Per request (VM
@@ -153,11 +173,18 @@ So library Python is at most 45 µs of a 200 µs request, about 20 ms of the run
 another 30 ms. Name resolution and connection set-up are the same system calls CPython makes and
 are not library code; the GIL hand-off between the 21 threads belongs to HANDOFF's T6.
 
-**Pools.** `Pool()` under `fork`: the imports it triggers are 19.3 ms; each worker costs about
-1 ms (`Pool(16)` 26.9 ms against `Pool(1)` 12.1 ms); `terminate` and `join` 2.4 ms.
+**Pools** (PoolsPickleGil's measurements): `from multiprocessing import Pool` and what `Pool()`
+needs import 111 modules in about 13 ms; without `traceback`, `subprocess`, `runpy` and
+`tempfile` (which brings `shutil` and the compression modules) it is 56 modules in 6.5 ms. A
+spawned worker spends about 16 ms on imports. Under `fork`, `Pool(16)` spends about 19 ms in
+`Pool()`, mostly 16 `fork()` calls at 0.65 ms each, as CPython does. 1,000 single-task round
+trips through `Pool(1)` take 195–270 ms against CPython's 61–71 ms (GIL hand-off between the
+handler threads). Unpickling a dict with 1,000 string keys takes 216 µs against 166 µs.
 
 **JavaScript.** `console.log` and `process.stdout.write` make one `write(2)` per call into a pipe or
-file in x2, bun and node alike (0.5–0.9 µs per line). x2 against bun, per operation:
+file in x2, bun and node alike (0.5–0.9 µs per line). Module loads: `node:fs` 5.1 ms (bun 0.56),
+`path` 0.89 ms (0.07), `crypto` 0.82 ms (0.30), `util` 0.74 ms, `child_process` 0.70 ms,
+`zlib` 0.59 ms, `assert` 0.45 ms; these are the TypeScript modules. x2 against bun, per operation:
 
 | Operation | x2 ÷ bun |
 |---|---|
@@ -174,50 +201,91 @@ file in x2, bun and node alike (0.5–0.9 µs per line). x2 against bun, per ope
 | `JSON.stringify`, `JSON.parse` | 1.1–1.2 |
 | `EventEmitter.emit` | 0.4 |
 
+## What a port is
+
+A port replaces one library module's Python source with Rust that builds the same module: the
+same names, the same classes with the same attributes and methods, the same exceptions. It is
+ADR 0200 (Node's classes in Rust) applied to Python. The port kit (P1) provides the pieces:
+
+- **Native library module.** A Rust `init(vm)` under `crates/builtins/src/stdlib/`, registered
+  under the module's public name. The module object keeps the upstream file's `__file__`,
+  `__spec__` (origin, `cached`, the loader class source modules have today), `__path__` for a
+  package and `__doc__`. So `os.path.dirname(os.__file__)`, `inspect.getsource(module)`,
+  `inspect.getsource(Class)`, `pkgutil`, `python -m http.server` (which runs the source as
+  `__main__`) and submodules that stay Python keep working. It is not added to
+  `sys.builtin_module_names`.
+- **Rust classes** (`#[native(py, open)]`). A heap class built as a class statement builds
+  one, `type(name, bases, namespace)` with the upstream metaclass, so it can be subclassed,
+  mixed into multiple inheritance, and have its attributes assigned
+  (`TCPServer.allow_reuse_address = True`). Methods are natives that accept any receiver.
+  Instances are ordinary objects: state lives in instance attributes under the upstream
+  names, private ones included (`handler.rfile`, `conn._HTTPConnection__response`), so
+  `vars()`, `copy` and default pickling are unchanged.
+- **Protocol calls.** Wherever the source writes `self.method(...)` or reads `self.attr`, the
+  Rust goes through attribute lookup, with a per-interpreter cache keyed by the type's
+  version; when the lookup finds the port's own native it calls the Rust body directly. So
+  `do_GET`, `log_message`, `Handler.emit`, `Thread.run`, `Queue._put` and every other override
+  runs, and so does a method replaced on the class or the instance.
+- **Module globals stay patchable.** Wherever the source reads a global of its own or of
+  another module at call time (`socket.create_connection`, `time.time`, `_MAXLINE`,
+  `logging.raiseExceptions`), the Rust reads the module dict through a cell cached on the
+  dict's keys version. `mock.patch('socket.socket')` and `http.client._MAXLINE = 100` work.
+- **Precompiled Python members.** Generator functions, coroutine functions and functions
+  whose identity as Python functions is API (decorator results such as `singledispatch`'s
+  wrapper) stay Python: x2-owned source next to the Rust (`stdlib/<module>/members.py`,
+  derived from upstream), compiled at build time and embedded, as
+  `crates/builtins/build.rs` does for `stdlib/interp_glue`. A unit may also leave rarely used
+  members there (it lists them); they are real functions with `__code__`.
+- **Fallback.** `-X native_stdlib=off` (or a comma list of module names) loads the upstream
+  source instead. A start with `X2_STDLIB`, or with a library directory that is not the pinned
+  3.15.2 one, does the same for every module.
+
+A port removes what it replaces: the owned copy in `lib/` (`lib/http/client.py`,
+`lib/http/server.py`, `lib/email/parser.py`, `lib/urllib/request.py`, `lib/json/`,
+`lib/multiprocessing/`), its entry in `crates/vm/src/import/owned.rs`, and private accelerators
+that existed only for it (`_x2_http`).
+
 ## Rules
 
-- **The Python source is the reference.** A module that is Python in CPython stays a Python
-  module in x2, with its functions and classes defined in Python. Rust enters as a *leaf*: one
-  private native (`_x2_<module>.<name>`) called from inside the public Python function, which
-  either returns the complete answer or declines having consumed and changed nothing; the
-  function then runs the original code. `buffered_fields` in `http.rs` is the model: it finds
-  the blank line before it allocates, and a partial window replays the Python read loop.
-- **Errors come from the reference.** A leaf declines on any input for which the reference
-  would raise or warn. The exception's type, message, `__context__`, traceback frames and the
-  warning's category, text and `stacklevel` attribution are then the original's by construction.
-- **Exact types only.** A leaf takes exact `str`, `bytes`, `int`, `float`, `list`, `tuple`,
-  `dict` and the exact library class it was written for. A subclass, an instance attribute that
-  shadows a method, or a class with its own `__getattribute__`/`__setattr__` takes the reference
-  path (`lib/http/server.py` checks exactly this).
-- **Monkeypatching keeps working.** Every module global and class attribute a leaf bypasses is
-  compared by identity with the binding captured at import (`_read_headers is
-  _standard_read_headers` in `lib/http/client.py`). `mock.patch('os.stat')` must still reach
-  `os.path.exists`. In a trace the comparison is a guard under the module dict's watcher, not a
-  load.
-- **Nothing public moves.** `__module__`, `__qualname__`, `__name__`, `__doc__`,
-  `__text_signature__`, `__all__`, `dir()`, `inspect.signature`, `inspect.getsource`,
-  `help()`, `__code__`, `__defaults__` and `__wrapped__` are what CPython 3.15.2 shows. An owned
-  module adds only names that start with `_x2_` or `_standard_`. A module that x2 owns keeps the
-  upstream file's `__file__` and source lines where it can: `lib/http/server.py` executes the
-  upstream code and patches after it, and new owned modules do the same unless they must change
-  the middle of a function.
-- **Native types keep CPython's shape.** A type that is C in CPython and Rust in x2 is
-  subclassable where CPython's is, raises the same layout conflicts, pickles to the same bytes
-  (`__reduce_ex__` for every protocol, `copy`, `copyreg`), compares, hashes and prints the
-  same, and keeps its C API (`PyDateTime_CAPI`, `_socket.CAPI`, the `PyDateTime_*` type objects).
-- **Order of effects.** Audit events (`sys.audit`), `__str__`/`__repr__`/`__eq__`/`__hash__`
-  calls on user objects, descriptor calls, and writes to a user-visible sink happen in the
-  reference's order or the leaf declines. Blocking system calls release the GIL and retry on
-  `EINTR` as `docs/contracts/builtins.md` ("GIL releases in native modules") requires; long
-  native loops poll for signals.
+- **Same surface.** For every public and private name of the module and its classes:
+  `__module__`, `__qualname__`, `__name__`, `__doc__`, the signature (`__text_signature__`,
+  so `inspect.signature` and `help()` agree with upstream), default values, `__all__`, `dir()`,
+  the MRO and metaclass, class-attribute values, `__slots__`, `property`/`classmethod`/
+  `staticmethod` objects, `__init_subclass__` and `__class_getitem__` behavior. `cargo x
+  stdlib-surface` (P0) compares each port with its source loaded by x2 itself.
+- **Same behavior on every input.** Results, mutation of arguments, the order of calls into
+  user code (`__str__`, `__eq__`, `__hash__`, `__fspath__`, callbacks, overridden methods),
+  audit events and their arguments, warnings (category, text and the file and line
+  `stacklevel` selects), exception types, messages, `args`, attributes, `__cause__`,
+  `__context__` and `__notes__`. Ports follow the 3.15.2 source function by function.
+- **Same pickles.** Module-level functions and classes pickle by reference under the same
+  qualified names; instances reduce to the same tuples; exceptions round-trip.
+- **Same extension points.** Everything a subclass or a caller can replace in CPython can be
+  replaced: handler methods, `logging` factories and classes (`setLoggerClass`,
+  `setLogRecordFactory`, `Filter`, `Formatter`, `Handler` hooks), `Thread.run`, executor and
+  queue hooks, opener handlers found by method name, policy objects.
+- **Threads, signals, forks.** Blocking system calls release the GIL and retry on `EINTR`
+  (`docs/contracts/builtins.md`, "GIL releases in native modules"); long loops poll for signals;
+  `os.register_at_fork` handlers and `atexit` callbacks are registered when upstream registers
+  them, at import if upstream does; per-interpreter state lives in `StateKey` slots.
 - **Every native is JIT-visible.** A native ships with an intrinsic, a `NativeSig`, a trace
-  body or a leaf declaration (P2), or with a one-line reason it cannot have one (it runs Python,
-  inspects frames, or blocks). The same rule as `docs/roadmap/bun-compat.md`, applied to Python.
-- **The library still runs without the leaves.** `-X x2_leaves=off` (P0) makes every `_x2_*`
-  import fail, and each owned module binds its leaves to `None` then, as `lib/http/client.py`
-  does. Tests run both ways and must print the same.
-- **Generalize.** A leaf for one member of a family (one writer class, one iterator, one
-  codec) is done for the family, and the JavaScript counterpart is listed and done with it.
+  body or a leaf declaration (P4), or with a one-line reason it cannot have one (it runs
+  Python, inspects frames, or blocks).
+- **Generalize.** A port covers its whole module; a family (the `email` leaf modules, the
+  selector classes) is ported together; the JavaScript counterpart is listed with it.
+
+**What changes, by the user's direction** (identical to what CPython's own C modules show):
+
+- A ported function is a `builtin_function_or_method`: no `__code__`, `__globals__` or
+  `__defaults__`; `inspect.isfunction` is false and `inspect.getsource(function)` raises, while
+  `inspect.signature` works. Members kept as precompiled Python are unaffected.
+- Library frames no longer appear in tracebacks, `sys.settrace`, `sys.monitoring`, profilers
+  or `pdb` steps. A traceback goes from the user's call to the user's callback.
+- A ported module does not import the modules its source imported only for its
+  implementation. An attribute that was such a module (`multiprocessing.pool.traceback`,
+  `http.client.ssl`) is answered by the module's `__getattr__`, which imports it then; `dir()`
+  lists it. Until then it is absent from `sys.modules`. Names upstream re-exports from another
+  module are real attributes.
 
 ## How the JIT sees native code
 
@@ -229,18 +297,15 @@ file in x2, bun and node alike (0.5–0.9 µs per line). x2 against bun, per ope
   hoisting. A wrong effect set is a miscompile.
 - **Trace body** (`MethodDef::with_trace`, optionally `with_probe`): a non-reentrant boxed
   body called without the write-back. `None` means "declined, nothing happened" and the trace
-  leaves through its snapshot. `_x2_http.header_line`, `print`, `StringIO.write`,
-  `deque.append`, `re.Pattern.match` use it.
+  leaves through its snapshot. `print`, `StringIO.write`, `deque.append`, `re.Pattern.match`
+  and `_x2_http.header_line` use it.
 - **Generic step** (`CALLG`): everything else.
 
 What makes a call cheap in a trace: no snapshot write-back, no `pc` publication unless it
 allocates or raises, no reload of values the call cannot have changed, and effects precise
-enough that guards and loads move across it. A leaf's Python wrapper costs nothing warm: it is
-inlined as a frame, and its `is _standard_…` checks become guards on module-dict watchers.
-
-What the JIT cannot fix: PLB programs run for tens of milliseconds, and library code that runs
-500 times never reaches a trace (http-server has 0% of its samples in compiled code). There the
-interpreter runs the wrapper, so a leaf must cover the whole public call, not one step of it.
+enough that guards and loads move across it. A ported method that calls back into Python (a
+protocol call that finds an override) is a generic step; the same method on an exact library
+class, where the cache proves no override, can be a leaf.
 
 ## Testing
 
@@ -248,31 +313,35 @@ interpreter runs the wrapper, so a leaf must cover the whole public call, not on
   (defaults and `--jit=off --baseline=off`) against the oracle, compared by normalized test ID.
   `docs/cpython-tests-status.md` has the Nov 18 result for 439 invocations. Modules of this plan
   with open differences there: `test_io` 28 (and a timeout in
-  `CMiscIOTest.test_daemon_threads_shutdown_stderr_deadlock`), `test_ordered_dict` 9,
-  `test_strptime` 7, `test_functools` 5, `test_pickle` 4, `test_os` 3, `test_format` 2,
-  `test_decimal` 2, `test_collections` 1, `test_struct` 1, `test_email` 1, `test_datetime` 1;
-  timeouts in `test_httpservers`, `test_threading`, `test_logging` (defaults only) and
-  `test_multiprocessing_*`. Clean there: `test_print`, `test_posixpath`, `test_genericpath`,
-  `test_site`, `test_json`, `test_re`, `test_bisect`, `test_heapq`, `test_itertools`,
-  `test_operator`, `test_deque`, `test_defaultdict`, `test_httplib`, `test_urllib`,
-  `test_urllib2`, `test_urlparse`, `test_socket`, `test_socketserver`, `test_selectors`,
-  `test_concurrent_futures`, `test_queue`, `test_binascii`, `test_zlib`, `test_codecs`,
-  `test_base64`, `test_enum`, `test_abc`, `test_textwrap`, `test_string`, `test_time`. A unit
-  may not add a difference to its modules.
-- **Corpus.** `cargo x corpus t6`: oracle-blessed programs per module (`corpus/t6/io_open`,
-  `json_mod`, `py315_re`, `py315_datetime`, `bisect`, `heapq`, `itertools`, `functools`,
-  `collections`, `struct_mod`, `operator`, `string`, `socket_mod`, `select_mod`,
-  `threading_mod`, `multiprocessing_mod`, `binascii_mod`, `zlib_mod`, `base64_mod`, …). Each unit
-  adds cases for the inputs on which its leaf declines: subclasses, patched helpers, invalid
-  input, boundary sizes.
-- **Leaf against reference.** Every corpus case and fixture of an owned module runs with
-  `-X x2_leaves=off` too; the outputs must match byte for byte.
-- **Tiers.** `crates/cli/tests/jit_*.rs`: the new native appears in the trace as declared
-  (`jit_trace_shapes.rs`, `jit_typed_calls.rs`), and results agree under
-  `--jit=off --baseline=off`, `--baseline=always`, the defaults with `--jit-hotloop=50`,
-  `--jit-stress` and `--deopt-stress`.
-- **Rust unit tests** in the module's file for the leaf's boundaries.
-- **Speed.** A `bench/micro` row per unit (P0), with the acceptance figure in the unit.
+  `CMiscIOTest.test_daemon_threads_shutdown_stderr_deadlock`), `test_asyncio` 26,
+  `test_ordered_dict` 9, `test_strptime` 7, `test_functools` 5, `test_pickle` 4, `test_os` 3,
+  `test_format` 2, `test_decimal` 2, `test_tempfile` 2, `test_collections` 1, `test_struct` 1,
+  `test_email` 1, `test_datetime` 1; timeouts in `test_httpservers`, `test_threading`,
+  `test_logging` (defaults only) and `test_multiprocessing_*`. Clean there: `test_print`,
+  `test_posixpath`,
+  `test_genericpath`, `test_site`, `test_json`, `test_re`, `test_enum`, `test_abc`,
+  `test_bisect`, `test_heapq`, `test_itertools`, `test_operator`, `test_deque`,
+  `test_defaultdict`, `test_httplib`, `test_urllib`, `test_urllib2`, `test_urlparse`,
+  `test_socket`, `test_socketserver`, `test_selectors`, `test_concurrent_futures`, `test_queue`,
+  `test_binascii`, `test_zlib`, `test_codecs`, `test_base64`, `test_textwrap`, `test_string`,
+  `test_time`. A port may not add a difference to its gate modules. Tests that
+  inspect the Python implementation itself (`__code__`, source lines of library functions,
+  library frames in a traceback) go to the module's remainder file with the reason
+  `native-port`, each one reviewed.
+- **Surface.** `cargo x stdlib-surface <module>` (P0) must report no difference beyond
+  "function became builtin".
+- **Port against source.** Every corpus case and fixture of a ported module also runs with
+  `-X native_stdlib=off`; the outputs must match byte for byte.
+- **Corpus.** `cargo x corpus t6`: oracle-blessed programs per module (`corpus/t6/enum`,
+  `py315_enum`, `py315_re`, `collections`, `functools`, `io_open`, `socket_mod`, `select_mod`,
+  `threading_mod`, `multiprocessing_mod`, `json_mod`, `py315_datetime`, …). Each port adds
+  cases for what the rules protect: a subclass overriding each documented hook, a patched
+  module global, a patched class attribute, invalid arguments, pickling, a mixin.
+- **Tiers.** `crates/cli/tests/jit_*.rs`: results agree under `--jit=off --baseline=off`,
+  `--baseline=always`, the defaults with `--jit-hotloop=50`, `--jit-stress` and
+  `--deopt-stress`; declared natives appear in traces as declared (`jit_trace_shapes.rs`).
+- **Speed.** A `bench/micro` row per unit: `import_<module>` cold and the per-call rows named
+  in the unit.
 
 ## P0 — Gates
 
@@ -280,9 +349,9 @@ interpreter runs the wrapper, so a leaf must cover the whole public call, not on
    drops `PYTHONUNBUFFERED` and the other variables that change what is timed.
 2. **Library rows in the micro table.**
    - Files: `bench/micro/stdlib_<family>.py` (the 136 kernels grouped by family, one printed
-     checksum each), `bench/micro/import_<set>.py` (the import sets of the first table, timed
-     cold with `cargo x micro --fast --metric=cpu`), the `.js` counterparts for the JavaScript
-     table, `corpus/tools/micro.py` if a row needs a fresh process per run.
+     checksum each), `bench/micro/import_<set>.py` and `import_<module>.py` (timed cold with
+     `cargo x micro --fast --metric=cpu`), the `.js` counterparts for the JavaScript tables,
+     `corpus/tools/micro.py` if a row needs a fresh process per run.
    - Accept: the rows reproduce the tables above within 15%.
 3. **A versioned runner for CPython's suite.** The sweep's harness lived in `target/scratch/`
    and was lost with `target/`.
@@ -292,17 +361,19 @@ interpreter runs the wrapper, so a leaf must cover the whole public call, not on
      oracle and x2 in both modes; compare normalized IDs; fail on a difference that is not in
      the module's remainder file.
    - Accept: reproduces the counts listed under "Testing".
-4. **`-X x2_leaves=off`.**
-   - Files: `crates/cli/src/main.rs` (option), `crates/builtins/src/stdlib.rs` (the `_x2_*`
-     accelerator modules refuse to import), `corpus/tools/run.py` (a second pass for owned
-     modules), `docs/contracts/builtins.md`.
-   - Accept: `http.client`, `http.server`, `email.parser` and `json` pass their corpus cases
-     and CPython tests both ways.
+4. **`cargo x stdlib-surface`.**
+   - Files: `corpus/tools/stdlib_surface.py`, `xtask/src/main.rs`.
+   - Design: run x2 twice on a probe that imports the module, once with
+     `-X native_stdlib=off`, and diff: module `dir()` and `__all__`; for each class its
+     metaclass, MRO, `__dict__` keys in order, `__slots__`, `__doc__`; for each callable its
+     kind, qualified name, signature and `__doc__`; `repr` of data attributes. Depends on P1
+     item 1 for the switch.
+   - Accept: reports no difference for a module that is not ported, and the planted
+     differences of its own test module.
 
-## P1 — Cold library code
+## P1 — Port kit
 
-Serves http-server (30 ms of imports), coro-prime-sieve (25 ms), knucleotide and spectral-norm
-(17–19 ms each), and every start (`site`, 2 ms; owned by HANDOFF's T1).
+Prerequisite of every port. None of it touches `crates/jit`.
 
 1. **First execution of constant-heavy code.**
    - Today: `html/entities.py` takes 3.29 ms on its first execution and 0.11 ms on the second;
@@ -313,84 +384,532 @@ Serves http-server (30 ms of imports), coro-prime-sieve (25 ms), knucleotide and
    - Accept: first execution ≤ 0.4 ms; importing the http-server set drops by 3 ms.
    - JavaScript: the same check for a module with thousands of string literals.
    - Effort S–M; risk low.
+1. **Native library modules.**
+   - Files: new `crates/builtins/src/stdlib/port.rs` (registration and the module
+     constructor), `crates/builtins/src/stdlib.rs` (the table), `crates/vm/src/import.rs` (the
+     source loader's `exec_module` runs a registered port; `importlib.reload` runs it again
+     on the same module object), `crates/vm/src/program.rs` (`-X native_stdlib`,
+     `X2_NATIVE_STDLIB`), `docs/contracts/builtins.md`, an ADR.
+   - Design: "What a port is", first and last bullets, and module `__getattr__`/`__dir__` for
+     implementation imports. The decision "is this the pinned library" is made once per
+     process.
+   - Tests: a test port of a small module in `crates/builtins/tests/`: metadata equal to the
+     source module's, `reload`, `runpy`, the switch, `X2_STDLIB`.
+   - Accept: an empty port imports in ≤ 10 µs.
+2. **Rust classes for Python, protocol calls, module cells.**
+   - Files: `crates/pybi` (the `open` form for `py`), `crates/vm/src/binding.rs`,
+     `crates/vm/src/binding/open.rs`, `class.rs`, a Python property cache next to
+     `crates/vm/src/js_runtime/node/ic.rs` sharing its design, `crates/builtins/tests/native_class.rs`,
+     `docs/contracts/builtins.md`.
+   - Design: "What a port is", bullets two to four. Python specifics: keyword and default
+     binding through the Clinic binder (`crates/builtins/src/stdlib/clinic.rs`) with the
+     upstream signature text; real `property`, `classmethod` and `staticmethod` objects over
+     natives; `bases` may be Python classes, other ports, or native types (`dict`,
+     `io.BufferedIOBase`, `_socket.socket`, `Exception`); the metaclass is honored;
+     `__init_subclass__` and `__set_name__` run. Exceptions are built the same way. A class
+     may carry a hidden payload (ADR 0201's subclass layout) only at the root of a hierarchy
+     that upstream never mixes with another payload-carrying base; mixins never do.
+   - Tests: subclass and override, replace a method on the class and on an instance, multiple
+     inheritance with a Python class, `super()` into and out of Rust, `copy`, pickle,
+     keywords and defaults errors worded as Python's, a patched module global.
+   - Accept: a 30-method class is created in ≤ 15 µs; a protocol call that finds the native
+     costs ≤ 5 ns over a direct call.
+3. **Precompiled Python members.**
+   - Files: `crates/builtins/build.rs` (generalize `build_interp_glue` to every
+     `stdlib/<module>/members.py`), new `crates/builtins/src/stdlib/port/members.rs`.
+   - Design: the unit is compiled and verified at build; at module init each named function
+     or class body is instantiated with the port's module dict as globals. Code objects are
+     named like the upstream file, so tracebacks and `inspect.getsource` show its lines
+     where the text is unchanged.
+   - Accept: 50 functions are instantiated in ≤ 20 µs.
+4. **Class factories in Rust: `enum`.** The first port, because other ports build enums.
+   - Today: 974 µs to import; class creation 59–1,034 µs (above).
+   - Files: new `crates/builtins/src/stdlib/enum_.rs` (+ `enum_/`).
+   - Rust classes: `EnumType` (metaclass: `__prepare__`, `__new__`, `__call__`, `__getitem__`,
+     `__iter__`, `__len__`, `__contains__`, `__members__`, `__dir__`, `__setattr__`,
+     `__delattr__`, `_create_`, `_convert_`), `_EnumDict`, `Enum`, `IntEnum`, `StrEnum`,
+     `ReprEnum`, `Flag`, `IntFlag`, `auto`, `property`, `member`, `nonmember`, `FlagBoundary`,
+     `EnumCheck`; functions `unique`, `verify`, `global_enum`, `_simple_enum`,
+     `_test_simple_enum`, `pickle_by_global_name`, `pickle_by_enum_name`, `show_flag_values`.
+   - Visible: user enums with their own `__new__`, `__init__`, `_missing_`,
+     `_generate_next_value_`, `_ignore_`, `_order_`, mixin types and descriptors (each called
+     in upstream's order); `_member_map_`, `_member_names_`, `_value2member_map_`,
+     `_unhashable_values_` (libraries read them); aliases, pseudo-members of flags, boundary
+     errors, `repr`/`str`/`format`, hashing, pickling by value and by name.
+   - Tests: `test_enum` (clean), `corpus/t6/enum`, `py315_enum`, `test_signal`, `test_socket`,
+     `test_http` enum cases, `test_re` flag cases.
+   - Accept: import ≤ 60 µs; four-member `IntEnum` ≤ 10 µs, `IntFlag` ≤ 15 µs, 60 members
+     ≤ 80 µs; `E(1)`, `E['B']` and `E.A.value` no slower than today.
+   - Depends on items 1–3. Effort XL; risk high.
+
+## P2 — Engine cost of cold code
+
+Independent of the ports; serves user code and the modules that stay Python.
+
+1. **First execution of constant-heavy code.** `html/entities.py` takes 3.29 ms on its first
+   execution and 0.11 ms on the second (CPython 0.19 ms); a 2,231-entry dict display compiled
+   from a string runs in 0.09 ms, so the display is not the cost. Profile, then fix in the
+   code loader (`crates/vm/src/import.rs`, the code cache of ADR 0033/0195) or constant
+   materialization. Accept: ≤ 0.4 ms. JavaScript: the same check for a module with thousands
+   of string literals.
 2. **Regular expressions: native compiler, cheap first match.**
-   - Today: `re.compile` runs CPython's `re._parser` and `re._compiler` in Python and hands a
-     code list to `_sre`: 151 µs per pattern cold (CPython 27 µs), 26 µs warm. The first match
-     of a pattern can cost milliseconds (`textwrap`: 8.3 ms).
+   - Today: `re.compile` runs `re._parser` and `re._compiler` in Python and hands a code list
+     to `_sre`: 151 µs per pattern cold, 26 µs warm. The first match can cost milliseconds.
    - Design: `_sre.compile_source(pattern, flags)` parses Python's syntax in Rust and builds
-     the engine program and `groupindex` directly. `re._compile` in an owned `re/__init__.py`
-     calls it when `_compiler.compile` is the standard one and `re.DEBUG` is not set. It
-     declines for any pattern the Python parser would reject or warn about, so `PatternError`
-     (`msg`, `pos`, `lineno`, `colno`) and the `FutureWarning`/`DeprecationWarning` cases stay
-     the parser's. `re._parser` and `re._compiler` stay importable and unchanged for programs
-     that use them directly. In `crates/regex`: the first matches of a pattern run in the
-     portable tier without building per-pattern Unicode tables; a faster tier is prepared only
-     after the pattern has scanned enough input to pay for it.
-   - Files: `crates/builtins/src/stdlib/sre.rs`, `sre/`, `crates/regex`, new `lib/re/__init__.py`
-     with its entry in `crates/vm/src/import/owned.rs`.
-   - Visible: `Pattern.pattern`, `flags` (including the implied `re.UNICODE`), `groups`,
-     `groupindex`, pickling by `(pattern, flags)`, the cache size and eviction order of
-     `re._cache`.
-   - Tests: `test_re` (clean today), `corpus/t6/py315_re`, a differential test that compiles
-     every pattern of `Lib/` both ways and compares matches on generated inputs.
-   - Accept: 23 cold compiles ≤ 0.3 ms (3.47 ms today, CPython 0.63 ms); `textwrap.wrap` first
-     call ≤ 100 µs; second match of a simple pattern ≤ 1 µs (20.6 µs); http-server set −2 ms.
-   - JavaScript: `new RegExp` and first `exec` share `crates/regex`'s tier policy; add the row.
-   - Effort L; risk medium (syntax corner cases; the differential test is the guard).
-3. **First calls of Python functions.**
-   - Today: two to four times CPython (table above). Where the time goes is not established.
-   - Design: profile `urlsplit`, `parsestr` and `json.dumps` first calls
-     (`cargo x profile --what=steps`), then fix the largest fixed costs.
-   - Accept: each first-call row ≤ 1.2× CPython's.
-   - Effort M; risk low. Engine work, listed here because every leaf's Python wrapper pays it.
-4. **Library modules import only what they use at import.** *Needs the user's decision.*
-   - Design, one of two. x2 has PEP 810 (`crates/vm/src/import/lazy.rs`, `-X lazy_imports`,
-     `sys.set_lazy_imports_filter`), and CPython 3.15.2's own `Lib/` already writes
-     `lazy import` in 37 places (`lazy import _colorize` in `http/server.py`).
-     - *Narrow:* in owned copies, more dependencies used only on rare paths become
-       `lazy import`: `logging` in `concurrent.futures._base`; `html`, `mimetypes`, `shutil`,
-       `datetime` and `email.utils` in `http.server`; `hashlib` and `tempfile` in
-       `urllib.request`; `datetime` in `email.utils`; `traceback` in `multiprocessing.pool`;
-       `subprocess` and `traceback` in `asyncio.base_events`. `ssl` is probed inside `try` in
-       `http.client`, `urllib.request` and `asyncio.base_events`, which stays eager; deferring
-       its 4.1 ms means probing for `_ssl` without importing `ssl`, a separate change.
-     - *Broad:* by default, a module-level `import` written in a standard-library module is
-       lazy, as under `-X lazy_imports=all` with a filter that accepts only library importers.
-       PEP 810 keeps imports inside `try`, `with`, functions and classes eager, so
-       `try: import ssl` behaves as today. No library file changes; user modules are untouched.
-   - Visible: `'logging' in sys.modules` is false after `import concurrent.futures` until first
-     use; the module's own import errors and side effects move to first use; `vars(module)`
-     shows the lazy object. CPython 3.15 gives the same behavior to a whole program under
-     `-X lazy_imports=all`.
-   - Accept: the http-server program loads ≤ 110 modules (167) and its one-request run drops
-     by 15 ms; the `Pool` program loads ≤ 80 (144). The narrow list's modules cost about 20 ms
-     of the http-server set's 33.4 ms, shared dependencies included.
-   - Effort M; risk medium (programs that rely on a transitive import).
-5. **Library images.** Depends on T1's start-up snapshot (`local://startup.md`).
-   - Design: the state a library module has after its body ran (classes, functions, dicts,
-     compiled patterns) is built ahead of time and mapped at import, keyed like the code cache
-     by the source digest and the x2 build. A module qualifies when its body is a function of
-     the platform only. What a body reads from the process is replayed at load:
-     `os.environ` lookups, `register_at_fork` and `atexit` registrations, locks, the hash seed
-     (dict indexes are rebuilt for the process's seed). A module that does anything else, or a
-     start with `X2_STDLIB`, audit hooks, tracing or a patched `builtins.__build_class__`, runs
-     its body as today.
-   - Visible: nothing, if the conditions hold; `sys.modules` order and contents are the
-     reference's because the same imports are replayed.
-   - Tests: every imaged module compared attribute by attribute (type, `repr`, `__dict__`
-     keys in order, identity relations between its objects) with the same module executed from
-     source; `test_importlib`, `test_import`, `cargo x import-probe`.
-   - Accept: http-server set ≤ 5 ms, `asyncio` ≤ 4 ms, `Pool()` chain ≤ 3 ms, `logging` ≤ 2 ms.
-   - Effort XL; risk high. It replaces item 4 without its visible change and makes items 1 and
-     2 matter only for user code.
+     the engine program and `groupindex`. It declines for any pattern the Python parser would
+     reject or warn about, so `PatternError` (`msg`, `pos`, `lineno`, `colno`) and the
+     `FutureWarning`/`DeprecationWarning` cases stay the parser's until P3's `re` port takes
+     them over. In `crates/regex`: the first matches of a pattern run in the portable tier
+     without per-pattern Unicode tables; a faster tier is prepared only after the pattern has
+     scanned enough input to pay for it.
+   - Files: `crates/builtins/src/stdlib/sre.rs`, `sre/`, `crates/regex`. Until 3.3 ports `re`,
+     an owned `lib/re/__init__.py` in the `lib/http/server.py` style (execute upstream, then
+     route `_compile` through the native compiler while `_compiler.compile` is the standard
+     one and `re.DEBUG` is unset) with its entry in `crates/vm/src/import/owned.rs`; 3.3
+     removes both.
+   - Tests: `test_re` (clean), `corpus/t6/py315_re`, a differential test compiling every
+     pattern literal of `Lib/` both ways and comparing matches on generated inputs.
+   - Accept: 23 cold compiles ≤ 0.3 ms (3.47 ms; CPython 0.63 ms); `textwrap.wrap` first call
+     ≤ 100 µs (9.8 ms); second match of a simple pattern ≤ 1 µs (20.6 µs).
+   - JavaScript: `new RegExp` and first `exec` share the tier policy; add the row.
+   - Effort L; risk medium.
+3. **First calls of Python functions.** Two to four times CPython (table above); where the
+   time goes is not established. Profile `urlsplit`, `parsestr` and `json.dumps` first calls
+   (`cargo x profile --what=steps`), then fix the largest fixed costs. Accept: each first-call
+   row ≤ 1.2× CPython's.
+4. **Library images: superseded for ported modules.** A prebuilt image of a module's state
+   after its body ran (HANDOFF's T1 snapshot extended to the library) is no longer planned
+   for anything P3 ports. It remains an option only for modules that stay Python after P3
+   (the long tail: `argparse`, `dataclasses`, `typing`, `inspect`, `unittest`, `zipfile`, …)
+   and for user packages, to be decided from T1's result.
 
-**Expected on PLB** from items 1, 2 and 4: http-server −15 to −20 ms (61 of its 167 modules are
-never used), coro-prime-sieve −5 to −10 ms (35 of 144), knucleotide and spectral-norm −3 to
-−10 ms each (67 of 144). These ranges come from module counts and one loaded-machine timing;
-re-measure on a quiet machine before choosing between the narrow and the broad design. With
-item 5: −28, −24, −16 and −16 ms.
+## P3 — Ports
 
-## P2 — Natives called from compiled code
+In priority order: PLB import and per-call cost first, then breadth of use. Each unit is one
+commit. "Import" figures are the module's self time today and the target after the port. Rust
+files are under `crates/builtins/src/stdlib/`; every unit also adds its line to `stdlib.rs`
+and its `bench/micro/import_<module>.py` row, and runs `cargo x stdlib-surface` on its modules.
+All depend on P1 items 1–3; further dependencies are named.
+
+**3.1 `html`, `html.entities`.** Import 3,539 → ≤ 60 µs (http-server).
+- Files: new `html.rs`. Tables are static data; the four dicts (`html5` 2,231 entries,
+  `name2codepoint`, `codepoint2name`, `entitydefs`) are built once per interpreter.
+- Functions: `escape`, `unescape` (the charref pattern through `_sre`; `_replace_charref`).
+- Visible: the dicts are ordinary mutable dicts in upstream's insertion order.
+- Tests: `test_html`. Effort S; risk low.
+
+**3.2 `collections`.** Import 322 → ≤ 60 µs; `namedtuple()` 21 → ≤ 5 µs. Waits for T5 (the
+`stdlib/collections*` files have an owner this phase).
+- Files: `collections.rs`, new `collections/{namedtuple.rs,counter.rs,chainmap.rs,user.rs}`.
+- Rust classes: `Counter(dict)`, `ChainMap`, `UserDict`, `UserList`, `UserString`; the
+  module re-exports `deque`, `defaultdict`, `OrderedDict`; `collections.abc` aliasing.
+- `namedtuple`: the class is built in Rust. Its `__new__` stays a real function (programs
+  assign `__new__.__defaults__` and `typing.NamedTuple` sets `__annotations__` on it): its
+  code object is assembled from a per-arity template without parsing. `_make`, `_replace`,
+  `_asdict`, `__repr__`, `__getnewargs__`, `_fields`, `_field_defaults`, `__match_args__`,
+  field descriptors with their docstrings, `__module__` taken from the caller's frame.
+- Precompiled Python: `Counter.elements` and the other generator-returning methods.
+- Tests: `test_collections` (1 open), `test_userdict`, `test_userlist`, `test_userstring`,
+  `test_typing` (`NamedTuple`), `corpus/t6/collections`.
+- Accept as above; `Counter.update` ≤ CPython's (1.55×); `most_common` ≤ CPython's.
+- Effort L; risk medium.
+
+**3.3 `re`.** Import 1,011 → ≤ 50 µs (regex-redux and nearly every program). After P1 item 4
+and P2 item 2.
+- Files: new `re.rs`; `sre.rs` gains what `_compiler`/`_parser` did for valid patterns and
+  the Rust parser now also produces the parser's errors and warnings.
+- Members: `compile`, `search`, `match`, `fullmatch`, `split`, `findall`, `finditer`, `sub`,
+  `subn`, `escape`, `purge`, `template` handling of `sub`, `RegexFlag` (an `IntFlag` built by
+  the enum port) and its globals, `error`/`PatternError`, `Pattern`, `Match`, `Scanner`,
+  `_cache`, `_cache2`, `_MAXCACHE`, `_MAXCACHE2`, `copyreg` registration of `Pattern`.
+- `re._parser`, `re._compiler`, `re._constants` and `re._casefix` stay Python files, loaded
+  only when a program imports them (`sre_parse` users); `re._compiler` as an attribute of
+  `re` is an implementation import.
+- Visible: every error message and position, warnings, the cache's size and eviction order,
+  `re.DEBUG` output (produced by loading the Python compiler for that call).
+- Tests: `test_re`, `corpus/t6/py315_re`, P2's differential test extended to invalid patterns.
+- Accept as above; `re.sub`/`split`/`findall` module functions ≤ CPython's (1.2–1.3×).
+- Effort L; risk medium.
+
+**3.4 `_collections_abc`, `abc`, `types`, `io`, `stat`, `genericpath`, `posixpath`, `os`.**
+Every start: 1.1 ms → ≤ 0.2 ms together.
+- Files: new `collections_abc.rs`, `abc_py.rs`, `types_py.rs`, `io_py.rs`, `posixpath.rs`,
+  `os.rs`; `stat` and `genericpath` in `posixpath.rs`.
+- `_collections_abc`: the 26 ABCs with `ABCMeta`, their `__subclasshook__`s, `__slots__ =
+  ()`, `__class_getitem__`, registrations in upstream's order, `_CallableGenericAlias`.
+  Mixin methods (`Mapping.get`, `MutableMapping.update`, `Sequence.index`, `Set.__and__`, …)
+  are Rust over protocol calls on the receiver. Precompiled Python: the generator mixins
+  (`Sequence.__iter__`, `ItemsView.__iter__`, `Generator.close`, …), so `iter(obj)` is still
+  a generator.
+- `os`: everything `posix` exports, `_Environ` (a `MutableMapping`) with `environ` and
+  `environb`, `getenv`, `makedirs`, `removedirs`, `renames`, the `exec*` and `spawn*`
+  families, `popen` and `_wrap_close`, `fdopen`, `PathLike`, `fsencode`/`fsdecode`,
+  `get_exec_path`, the `supports_*` sets, `__all__` as upstream computes it; `os.path` and
+  `sys.modules['os.path']`. Precompiled Python: `walk`, `fwalk` (generators).
+- `posixpath`: every function on `str`, `bytes` and `os.PathLike`; `os.stat`, `os.lstat`,
+  `os.getcwd` and `os.environ` are read through module cells.
+- Tests: `test_os` (3 open), `test_posixpath`, `test_genericpath`, `test_stat`, `test_abc`,
+  `test_collections` (ABC classes), `test_types`, `test_io` (ABC registrations),
+  `corpus/t6/abc`, `os_omitted_args`.
+- Accept: `x2 empty.py` − `x2 -S empty.py` ≤ 0.6 ms with 3.5 (2.0 ms); `os.environ.get`
+  ≤ 60 ns (254 ns); `os.path.join` ≤ 60 ns before P4, ≤ 30 ns after (103 ns).
+- Effort L; risk medium (everything imports these).
+
+**3.5 `site`, `_sitebuiltins`.** Every start: 579 + 41 µs → ≤ 80 µs. After 3.4.
+- Files: new `site.rs`.
+- Design: `main()` and its steps (`abs_paths`, `removeduppaths`, `venv`, `addusersitepackages`,
+  `addsitepackages`, `.pth` processing with its `exec` of import lines, `setquit`,
+  `setcopyright`, `sethelper`, `enablerlcompleter`, `execsitecustomize`,
+  `execusercustomize`) in Rust, with the module's public functions and variables
+  (`ENABLE_USER_SITE`, `USER_SITE`, `USER_BASE`, `PREFIXES`, `getsitepackages`, `addsitedir`,
+  …). `sitecustomize` and `usercustomize` are still imported through the import system.
+  Precompiled Python: the interactive hook (`register_readline`).
+- Tests: `test_site`, `test_venv`, `test_cmd_line` (`-S`, `-s`, `-I`), `crates/cli/tests`
+  start-up cases.
+- Accept: with 3.4, an empty script starts in the time `-S` takes today plus ≤ 0.3 ms.
+- Coordinate with T1 (`local://startup.md`). Effort M; risk medium.
+
+**3.6 `email`, leaf modules.** Import 1,157 → ≤ 150 µs (http-server).
+- Modules: `email.errors`, `charset`, `base64mime`, `quoprimime`, `encoders`,
+  `_encoded_words`, `_parseaddr`, `header`, `utils`.
+- Files: new `email/{mod.rs,errors.rs,charset.rs,codecs.rs,header.rs,parseaddr.rs,utils.rs}`.
+- Visible: the defect and exception classes, `Charset` and `Header` (subclassable, their
+  private attributes), module tables (`CHARSETS`, `ALIASES`, `CODEC_MAP` are mutable and
+  consulted on every call), `utils.formatdate`/`format_datetime`/`parsedate_to_datetime`
+  results (they create `datetime` objects only when the API returns one), `make_msgid`'s
+  use of `random` and `socket.getfqdn` through module cells.
+- Tests: `test_email` (1 open), `test_email.test_utils`, `test_email.test__encoded_words`.
+- Effort L; risk medium.
+
+**3.7 `email`, messages and parsing.** Import 740 → ≤ 100 µs; `parsestr` first call 262 →
+≤ 15 µs. After 3.6.
+- Modules: `email`, `email._policybase`, `message`, `iterators`, `feedparser`, `parser`.
+- Files: `email/{policybase.rs,message.rs,feedparser.rs,parser.rs}`; removes
+  `lib/email/parser.py`.
+- Rust classes: `_PolicyBase`, `Policy` (an ABC), `Compat32` and the `compat32` instance;
+  `Message`, `MIMEPart`, `EmailMessage`; `FeedParser`, `BytesFeedParser`, `BufferedSubFile`;
+  `Parser`, `HeaderParser`, `BytesParser`, `BytesHeaderParser`.
+- Visible: policy hooks called through the protocol (`header_fetch_parse`,
+  `header_store_parse`, `header_source_parse`, `fold`, `handle_defect`, `register_defect`);
+  `Message._headers`, `_payload`, `_charset`, `_unixfrom`, `defects`, `preamble`, `epilogue`;
+  the parser as a push state machine with the generator's exact defect and boundary behavior;
+  `email.policy`, `headerregistry`, `contentmanager` and `generator` stay Python and subclass
+  or call these.
+- Precompiled Python: `Message.walk`, `iterators.*` (generators).
+- Tests: `test_email` (all of it), `test_httplib` header cases.
+- Effort L; risk medium–high (`FeedParser` is the hardest part).
+
+**3.8 `urllib.parse`.** Import 457 → ≤ 60 µs; 4 µs a request → ≤ 0.5 µs. After 3.2.
+- Files: new `urllib/{mod.rs,parse.rs}`.
+- Members: `urlsplit`, `urlparse`, `urlunsplit`, `urlunparse`, `urljoin`, `urldefrag`,
+  `quote*`, `unquote*`, `urlencode`, `parse_qs`, `parse_qsl`, `clear_cache`, the result
+  classes (namedtuple bases with the `_ResultMixin*` and `_NetlocResultMixin*` mixins, their
+  `encode`/`decode`, `geturl`, `hostname`, `port`, `username`, `password`), the deprecated
+  `split*` and `unwrap` helpers, `Quoter`, the `uses_*` lists and `scheme_chars` (mutable,
+  consulted on every call).
+- Tests: `test_urlparse`, `test_urllib`.
+- Accept: `urlsplit` first call ≤ 2 µs (31.7 µs), warm ≤ today's 0.10 µs.
+- Effort M; risk medium.
+
+**3.9 `http`, `http.client`.** Import 891 → ≤ 120 µs, and `ssl`/`_ssl` (4.7 ms) are no longer
+loaded for plain HTTP; client Python 11 µs a request → ≤ 2 µs. After P1 item 4, 3.7, 3.8.
+- Files: new `http/{mod.rs,status.rs,client.rs}`; removes `lib/http/client.py`; `http.rs`
+  (`_x2_http`) is absorbed.
+- Rust classes: `HTTPStatus`, `HTTPMethod` (enums); `HTTPMessage(email.message.Message)`;
+  `HTTPResponse(io.BufferedIOBase)`; `HTTPConnection`; `HTTPSConnection` (defined when the
+  build has `_ssl`; `ssl` is imported when one is constructed); the `HTTPException` tree.
+- Visible: `debuglevel`, `default_port`, `auto_open`, `response_class`, `_http_vsn*` as class
+  attributes; `putrequest`/`putheader`/`endheaders`/`send`/`request`/`getresponse`/`connect`/
+  `close`/`set_tunnel` each reached through the protocol; `_create_connection` (a patchable
+  instance attribute); the validators (`_is_legal_header_name`, `_is_illegal_header_value`)
+  and limits (`_MAXLINE`, `_MAXHEADERS`) as patchable module attributes; audit events
+  `http.client.connect` and `http.client.send`; `HTTPResponse` as a file object (`read`,
+  `read1`, `readinto`, `readline`, `peek`, `fileno`, `isclosed`, chunked decoding).
+- Tests: `test_httplib`, `test_http_cookiejar`, `test_urllib2_localnet`, `test_xmlrpc`.
+- Effort L; risk medium–high.
+
+**3.10 `socketserver`, `http.server`.** Import 400 → ≤ 100 µs, and `html`, `mimetypes`,
+`shutil`, `datetime` and `email.utils` are not loaded to serve; server Python 7 µs a request →
+≤ 2 µs. After 3.9.
+- Files: new `socketserver.rs`, `http/server.rs`; removes `lib/http/server.py`.
+- Rust classes: `BaseServer`, `TCPServer`, `UDPServer`, the Unix servers, `ForkingMixIn`,
+  `ThreadingMixIn`, the combined servers, `_Threads`, `_NoThreads`, `BaseRequestHandler`,
+  `StreamRequestHandler`, `DatagramRequestHandler`, `_SocketWriter`; `HTTPServer`,
+  `ThreadingHTTPServer`, `HTTPSServer`, `ThreadingHTTPSServer`, `BaseHTTPRequestHandler`,
+  `SimpleHTTPRequestHandler`.
+- Visible: `do_<METHOD>` found by `getattr` per request; `handle`, `handle_one_request`,
+  `parse_request`, `send_error`, `send_response`, `send_response_only`, `send_header`,
+  `end_headers`, `flush_headers`, `log_request`, `log_error`, `log_message`,
+  `version_string`, `date_time_string`, `address_string`, `setup`, `finish`, and the server's
+  `verify_request`, `process_request`, `handle_error`, `handle_timeout`, `service_actions`,
+  `server_bind`, `server_activate`, `get_request`, `shutdown_request`, `close_request`,
+  `finish_request`, each through the protocol; class attributes (`protocol_version`,
+  `server_version`, `sys_version`, `error_message_format`, `error_content_type`,
+  `default_request_version`, `MessageClass`, `responses`, `rbufsize`, `wbufsize`, `timeout`,
+  `disable_nagle_algorithm`, `allow_reuse_address`, `request_queue_size`, `daemon_threads`,
+  `block_on_close`); instance attributes (`rfile`, `wfile`, `headers`, `command`, `path`,
+  `request_version`, `requestline`, `raw_requestline`, `close_connection`,
+  `_headers_buffer`); the log line's text on `sys.stderr`; `python -m http.server`.
+- Tests: `test_socketserver`, `test_httpservers` (times out today in `test_http_client`),
+  `test_wsgiref`, `test_xmlrpc`, `test_logging` (socket handlers).
+- Effort L; risk medium–high.
+
+**3.11 `tempfile`.** Import 190 → ≤ 60 µs, and `shutil`, `random`, `fnmatch` and the
+compression modules (2.3 ms) are not loaded. Needed by 3.12, whose `addbase` subclasses
+`_TemporaryFileWrapper`.
+- Files: new `tempfile.rs`.
+- Rust classes: `_RandomNameSequence`, `_TemporaryFileCloser`, `_TemporaryFileWrapper`,
+  `SpooledTemporaryFile`, `TemporaryDirectory`; functions `mkstemp`, `mkdtemp`, `mktemp`,
+  `gettempdir`, `gettempprefix`, `NamedTemporaryFile`, `TemporaryFile`, and the `b` variants.
+- Visible: `tempdir` and `template` (patchable), candidate-directory order and its use of
+  `os.environ`, names drawn from the native generator with upstream's alphabet and length
+  unless a program replaced `tempfile._Random`, `ResourceWarning`s and finalizers,
+  `_TemporaryFileWrapper.__getattr__` delegation and caching.
+- Precompiled Python: the three generator helpers.
+- Tests: `test_tempfile` (2 open). Effort M; risk medium.
+
+**3.12 `urllib.request`, `urllib.error`, `urllib.response`.** Import 597 → ≤ 120 µs; 8 µs a
+request → ≤ 2 µs. After 3.8, 3.9, 3.11.
+- Files: `urllib/{request.rs,error.rs,response.rs}`; removes `lib/urllib/request.py`.
+- Rust classes: `Request`, `OpenerDirector`, `BaseHandler` and every handler class,
+  the password managers, `AbstractBasicAuthHandler`, `AbstractDigestAuthHandler`,
+  `URLError`, `HTTPError`, `ContentTooShortError`, `addbase`, `addclosehook`, `addinfo`,
+  `addinfourl`; functions `urlopen`, `install_opener`, `build_opener`, `urlretrieve`,
+  `urlcleanup`, `pathname2url`, `url2pathname`, `getproxies*`, `proxy_bypass*`.
+- Visible: handlers are found by method name (`<scheme>_open`, `<scheme>_request`,
+  `<scheme>_response`, `http_error_<code>`) by scanning `dir(handler)` as upstream does, in
+  `handler_order`; `_opener` (patchable global); `Request` attributes and header dicts;
+  audit event `urllib.Request`; environment proxies read per call.
+- Precompiled Python (rare paths, listed for later conversion): `FTPHandler`,
+  `CacheFTPHandler`, `ftpwrapper`, digest authentication, `DataHandler`, the macOS and
+  registry proxy readers.
+- Tests: `test_urllib`, `test_urllib2`, `test_urllib2_localnet`, `test_urllib_response`,
+  `test_robotparser`.
+- Effort L; risk medium.
+
+**3.13 `socket` (the Python layer), `selectors`.** Import 1,510 → ≤ 120 µs; 16 µs of wrapper
+code a connection → ≤ 4 µs. After P1 item 4. Waits for T6 (`stdlib/socket*`, `select*`).
+- Files: `socket/` (new `python_layer.rs`), new `selectors.rs`.
+- Rust classes: `socket.socket(_socket.socket)` (`accept`, `makefile`, `dup`, `detach`,
+  `sendfile`, `close` with its I/O reference count, `family` and `type` as enums,
+  `__enter__`/`__exit__`, `__repr__`, `__getstate__`), `SocketIO`, the four enums built by
+  `_convert_`, `create_connection`, `create_server`, `has_dualstack_ipv6`, `getfqdn`,
+  `getaddrinfo` (enum conversion per result), `socketpair`, `fromfd`, `send_fds`, `recv_fds`;
+  `BaseSelector`, `_BaseSelectorImpl`, `SelectSelector`, `PollSelector`, `KqueueSelector`
+  (and `EpollSelector`, `DevpollSelector` where the platform has them), `DefaultSelector`,
+  `SelectorKey`, `_SelectorMapping`.
+- Visible: `socket.socket` subclasses (asyncio's `TransportSocket`, `ssl.SSLSocket`),
+  `create_connection`'s error aggregation and `all_errors`, selector `register`/`modify`/
+  `unregister`/`select`/`get_map` through the protocol.
+- Tests: `test_socket`, `test_selectors`, `test_ssl` (socket wrapping), `corpus/t6/socket_mod`,
+  `select_mod`.
+- Effort L; risk medium.
+
+**3.14 `threading`, `queue`.** Import 387 → ≤ 80 µs; `Event`/`Condition` round 845 → ≤ 300 ns.
+Waits for T6 (`stdlib/thread.rs`); owner PoolsPickleGil.
+- Files: `thread.rs` (a native wait queue), new `threading.rs`, `queue.rs`.
+- Rust classes: `Thread`, `Timer`, `_MainThread`, `_DummyThread`, `Condition`, `Semaphore`,
+  `BoundedSemaphore`, `Event`, `Barrier`, `BrokenBarrierError`, `ExceptHookArgs`; `Queue`,
+  `LifoQueue`, `PriorityQueue` (their `_init`, `_qsize`, `_put`, `_get` through the protocol).
+- Visible: `Thread.run` and `__init__` overrides, `_target`/`_args`/`_kwargs`, `name`,
+  `daemon`, `ident`, `native_id`, `excepthook`, `settrace`/`setprofile` hooks and their
+  `_all_threads` forms, `main_thread`, `enumerate` order, `_shutdown` and
+  `_register_atexit`, fork handlers; `Condition` over a user-supplied lock.
+- Tests: `test_threading` (times out today), `test_threading_local`, `test_queue`,
+  `test_thread`, `corpus/t6/threading_mod`.
+- Effort L; risk high (shutdown and fork ordering).
+
+**3.15 `concurrent.futures`.** Import 378 → ≤ 60 µs, and `logging` (1.0 ms plus `traceback`,
+`string`, …) is not loaded; `submit` + `result` ≤ CPython's. After 3.14; owner PoolsPickleGil.
+- Files: new `concurrent/{mod.rs,base.rs,thread.rs}`.
+- Rust classes: `Future`, `Executor`, the waiters, `ThreadPoolExecutor`, `_WorkItem`,
+  `WorkerContext`, the error classes; `wait`. The package's lazy attributes
+  (`ProcessPoolExecutor`, `InterpreterPoolExecutor`) through module `__getattr__` as upstream.
+  `LOGGER` is an implementation import of `logging`, created on first use.
+- Precompiled Python: `as_completed`, `Executor.map`'s result iterator (generators).
+- `concurrent.futures.process` stays Python until 3.17.
+- Tests: `test_concurrent_futures`, `test_asyncio` (`run_in_executor`).
+- Effort M; risk medium.
+
+**3.16 `multiprocessing`: process, context, util, reduction, fork start.** Owner
+PoolsPickleGil. Import of `from multiprocessing import Pool` and what `Pool()` needs: 13 ms and
+111 modules → ≤ 1 ms with none of `traceback`, `subprocess`, `runpy`, `tempfile`, `shutil`,
+`logging`.
+- Modules: `multiprocessing`, `.process`, `.context`, `.util`, `.reduction`, `.popen_fork`,
+  `.spawn`, `.resource_tracker`.
+- Files: `multiprocessing.rs`, new `multiprocessing/{process.rs,context.rs,util.rs,reduction.rs,popen.rs,spawn.rs}`;
+  removes `lib/multiprocessing/{context,reduction}.py`. `-X mp_start_method` (ADR 0169) moves
+  into `context.rs`.
+- Visible: `Process.run` and `__init__` overrides, `_bootstrap`'s order (after-fork
+  registry, `util._finalizer_registry`, `_exit_function`), `Finalize` priorities,
+  `register_after_fork`, `ForkingPickler` and its `register`, `current_process`,
+  `parent_process`, `active_children`, the context classes and `get_context`,
+  `set_start_method` rules, the spawn command line and the child's `_main`.
+- A spawned worker's bootstrap imports no Python library module: ≤ 2 ms (16 ms).
+- Tests: `test_multiprocessing_fork`, `_forkserver`, `_spawn` (time out today in
+  `test_large_fd_transfer`), `test_multiprocessing_main_handling`,
+  `corpus/t6/multiprocessing_mod`, `crates/cli/tests/mp_start_method.rs`.
+- Effort L; risk high.
+
+**3.17 `multiprocessing`: connection, queues, synchronize, pool; `concurrent.futures.process`.**
+Owner PoolsPickleGil. After 3.14–3.16.
+- Files: `multiprocessing/{connection.rs,queues.rs,synchronize.rs,pool.rs}`,
+  `concurrent/process.rs`; removes `lib/multiprocessing/connection.py`.
+- Rust classes: `Connection`, `Listener`, `Client`, `Pipe`, `wait`; `Queue`, `JoinableQueue`,
+  `SimpleQueue`; `SemLock` and the six primitives; `Pool`, `ThreadPool`, `ApplyResult`,
+  `MapResult`, `IMapIterator`, `IMapUnorderedIterator`, `RemoteTraceback`,
+  `ExceptionWithTraceback`, `MaybeEncodingError`; `ProcessPoolExecutor`.
+- Design: the worker loop and the three handler threads run in Rust and hold the GIL only
+  around the user's function, the pickler's calls into user `__reduce__` methods and
+  callbacks; task batches are pickled natively.
+- Visible: `Pool` method results and their ordering, `maxtasksperchild`, `initializer`,
+  worker replacement, error transport (`RemoteTraceback` text), `terminate`/`close`/`join`
+  states and their messages, `Pool.Process` and `_wrap_exception`.
+- Tests: the three `test_multiprocessing_*`, `test_concurrent_futures` (process pools).
+- Accept: `pool16.py` ≤ 30 ms (62.5 ms; the forks are 10 ms); 1,000 round trips through
+  `Pool(1)` ≤ 50 ms (195–270 ms; CPython 61–71 ms); knucleotide and spectral-norm −15 ms each.
+- Effort XL (two commits: connection/queues/synchronize, then pool); risk high.
+
+**3.18 `logging`.** Import 1,033 → ≤ 100 µs; a record to a `StreamHandler` 2.8 → ≤ 0.8 µs.
+- Files: new `logging/{mod.rs,record.rs,logger.rs,handler.rs,formatter.rs}`.
+  `logging.handlers` and `logging.config` stay Python and subclass these.
+- Rust classes: `LogRecord`, `PercentStyle`, `StrFormatStyle`, `StringTemplateStyle`,
+  `Formatter`, `BufferingFormatter`, `Filter`, `Filterer`, `Handler`, `StreamHandler`,
+  `FileHandler`, `_StderrHandler`, `NullHandler`, `PlaceHolder`, `Manager`, `Logger`,
+  `RootLogger`, `LoggerAdapter`, and the module functions.
+- Visible (extension points): `setLoggerClass`, `setLogRecordFactory`, `Manager.loggerClass`
+  and `logRecordFactory`; `Logger.makeRecord`, `handle`, `callHandlers`, `findCaller`,
+  `isEnabledFor`, `_log`, `filter`; `Handler.emit`, `handle`, `format`, `flush`, `close`,
+  `handleError`, `createLock`, `acquire`, `release`, `setFormatter`; `Formatter.format`,
+  `formatTime`, `formatException`, `formatStack`, `formatMessage`, `usesTime`, `converter`,
+  `default_time_format`, `default_msec_format`; callable filters; `LoggerAdapter.process`;
+  module flags (`raiseExceptions`, `logThreads`, `logProcesses`, `logMultiprocessing`,
+  `logAsyncioTasks`, `lastResort`, `root`, `_levelToName`, `_nameToLevel`, `_lock`,
+  `_handlers`, `_handlerList`); `stacklevel` and `findCaller` name the same user line (there
+  are no library frames to skip, `_srcfile` stays for programs that read it);
+  `LogRecord.__dict__` as the formatting mapping, with every attribute; `shutdown` at exit and
+  the fork handlers; `captureWarnings`.
+- `traceback`, `string`, `weakref` and `warnings` are implementation imports
+  (`formatException` loads `traceback` when a record has `exc_info`).
+- Tests: `test_logging` (times out today in defaults at
+  `ConfigDictTest.test_config_queue_handler`), `test_concurrent_futures` log capture,
+  `test_unittest` (`assertLogs`).
+- Effort L; risk high (every attribute is public).
+
+**3.19 `asyncio`: the loop.** Import of the package 3,558 µs, 25.8 ms with what it imports →
+≤ 1.5 ms in total; `sleep(0)` and `gather` ≤ CPython's (1.17×, 1.35×). After 3.13–3.15.
+- Modules: `asyncio`, `.events`, `.base_events`, `.selector_events`, `.unix_events`,
+  `.futures`, `.tasks`, `.coroutines`, `.runners`, `.exceptions`, `.constants`,
+  `.format_helpers`, `.base_futures`, `.base_tasks`, `.transports`, `.protocols`, `.trsock`,
+  `.log`, `.mixins`, `.threads`, `.timeouts`, `.locks`, `.queues`, `.taskgroups`,
+  `.staggered`, `.graph`.
+- Files: `asyncio.rs` (`_asyncio` stays), new `asyncio/{events.rs,base_events.rs,selector_events.rs,unix_events.rs,transports.rs,sync.rs,members.py}`.
+- Rust: `Handle`, `TimerHandle`, the ready queue and timer heap (`_run_once`, `call_soon`,
+  `call_later`, `call_at`, `call_soon_threadsafe`, `run_forever`, `run_until_complete`,
+  `stop`, `close`), selector registration and the socket transports' read and write paths,
+  the abstract classes, `Runner`, the policy classes.
+- Precompiled Python: every coroutine function and async generator (`create_connection`,
+  `sock_*`, `start_server`, `sleep`, `wait`, `wait_for`, `gather`'s helpers, `Lock.acquire`,
+  `Queue.get`/`put`, `TaskGroup.__aenter__`/`__aexit__`, `timeout`), so
+  `inspect.iscoroutinefunction` and coroutine objects are unchanged.
+- `asyncio.streams`, `subprocess`, `base_subprocess`, `sslproto` and the Windows modules stay
+  Python files loaded on first use through the package's `__getattr__`; their names in
+  `asyncio.__all__` resolve the same way. `inspect`, `subprocess`, `ssl`, `logging`,
+  `traceback`, `signal`'s enums are implementation imports.
+- Visible: custom loops and policies (`AbstractEventLoop` subclasses such as uvloop's shape),
+  `loop.set_debug`, slow-callback warnings, exception handlers and their context dicts,
+  `Handle.cancel`/`cancelled`/`when`, task factories, `get_running_loop` state shared with
+  `_asyncio`.
+- Tests: `test_asyncio` (26 open), `corpus/t6/asyncio_native`.
+- Accept: coro-prime-sieve −22 ms.
+- Effort XL (commits: events and the loop core; selector and Unix loops; locks, queues,
+  task groups and timeouts); risk high.
+
+**3.20 `textwrap`.** Import 1,332 → ≤ 40 µs (its patterns become native matchers);
+`wrap` first call 9.8 ms → ≤ 20 µs.
+- Files: new `textwrap.rs`. Rust class `TextWrapper`; `wrap`, `fill`, `shorten`, `dedent`,
+  `indent`.
+- Visible: `TextWrapper`'s class attributes are patterns programs replace (`wordsep_re`,
+  `wordsep_simple_re`, `sentence_end_re`, `unicode_whitespace_trans`): they are real
+  `re.Pattern` objects, and a replaced one is used through the protocol; `_split`,
+  `_split_chunks`, `_munge_whitespace`, `_fix_sentence_endings`, `_handle_long_word`,
+  `_wrap_chunks` are overridable steps.
+- Tests: `test_textwrap`, `test_argparse` (help formatting). After 3.3. Effort S; risk low.
+
+**3.21 `functools`, `operator`, `keyword`, `reprlib`, `copyreg`, `weakref`, `_weakrefset`,
+`contextlib`.** Import 1,841 → ≤ 200 µs together (imported by nearly everything).
+- Files: `functools.rs`, `operator.rs`, new `keyword.rs`, `reprlib.rs`, `copyreg.rs`,
+  `weakref_py.rs`, `contextlib.rs`.
+- Rust: `partial`, `partialmethod`, `cached_property`, `singledispatchmethod`, `wraps`,
+  `update_wrapper`, `total_ordering`, `cmp_to_key`, `lru_cache`, `cache`, `reduce`;
+  `operator` as `_operator`'s names; `Repr`, `recursive_repr`; `copyreg`'s tables and
+  functions; `WeakValueDictionary`, `WeakKeyDictionary`, `WeakSet`, `WeakMethod`, `finalize`,
+  `KeyedRef`; `AbstractContextManager`, `ContextDecorator`, `ExitStack`, `AsyncExitStack`,
+  `closing`, `suppress`, `redirect_stdout`, `redirect_stderr`, `chdir`, `nullcontext`,
+  `_GeneratorContextManager`.
+- Precompiled Python: `singledispatch` (its wrapper is a function with attributes),
+  `contextmanager`/`asynccontextmanager` (their `helper` is a function programs introspect),
+  `total_ordering`'s generated comparison functions, generator-returning methods.
+- Tests: `test_functools` (5 open), `test_operator`, `test_reprlib`, `test_copyreg`,
+  `test_weakref`, `test_weakset`, `test_contextlib`, `test_contextlib_async`.
+- Accept: `lru_cache` hit ≤ 20 ns (43 ns), `with suppress(...)` + `ExitStack` ≤ CPython's.
+- Effort L; risk medium.
+
+**3.22 `json`.** Import 684 → ≤ 50 µs (json-serde, and `Pool`). The owned Python package
+(ADR 0165) becomes Rust: `JSONDecoder`, `JSONEncoder` (subclassable: `default`, `encode`,
+`iterencode`, `decode`, `raw_decode`, the hook attributes), `JSONDecodeError`, `dump`,
+`dumps`, `load`, `loads`, `detect_encoding`. Files: `json.rs`, `json/`; removes `lib/json/`.
+`json.tool` stays Python. Tests: `test_json`, `corpus/t6/json_mod`. Accept: `json.dumps`
+first call ≤ 2 µs (24.9 µs); warm no slower. Effort M; risk low.
+
+**3.23 `codecs`, `encodings`.** Import 951 → ≤ 80 µs (json-serde reads its input through
+`codecs.open`). `codecs.py`'s classes (`Codec`, `IncrementalEncoder`/`Decoder` and their
+buffered forms, `StreamWriter`, `StreamReader`, `StreamReaderWriter`, `StreamRecoder`,
+`CodecInfo`) and functions; `encodings.search_function`, `normalize_encoding`,
+`aliases.aliases` (a mutable dict consulted per lookup), and the codec modules for UTF-8,
+UTF-8-sig, ASCII, Latin-1, UTF-16 and UTF-32 as ports; other `encodings.*` stay Python.
+Precompiled Python: `iterencode`, `iterdecode`. Files: `codecs.rs`, new `encodings.rs`. Tests:
+`test_codecs`, `test_codeccallbacks`, `test_codecencodings_*`. Effort M; risk medium.
+
+**3.24 `datetime`.** The largest warm gap: arithmetic 23–77× CPython, `now()` 9×; import
+3,333 → ≤ 100 µs.
+- Files: `datetime.rs`, new `datetime/`, `crates/capi` (the datetime C API).
+- Native types: `date`, `time`, `datetime`, `timedelta`, `timezone`, `tzinfo` with CPython's
+  packed layouts; `tzinfo` subclasses and `strftime` hooks call Python as CPython's C does.
+  `_pydatetime` stays importable and separate.
+- Visible: subclasses (`__new__` signatures, `__reduce_ex__` bytes for protocols 0–5,
+  `fold`), `repr`/`str`/`isoformat`/`__format__`, `hash`, mixed-type comparison results,
+  overflow messages, `PyDateTime_CAPI` and `capi::datetime_fields` (pandas reads `_year`).
+- Tests: `test_datetime` (1,160 run, 1 open), `test_zoneinfo` (279), `test_strptime`,
+  `test_email`, `capi/tests/t_tzinfo.c`, `corpus/t6/py315_datetime`.
+- Accept: `dt + td` ≤ 30 ns (1,858 ns), `now()` ≤ 250 ns (3.1 µs).
+- Needs no kit (these are C types in CPython). Effort XL (commits: `timedelta`, `date`,
+  `time`, `datetime`, C API); risk high.
+
+**3.25 Second wave, by measured import cost.** One unit each, same template; to be detailed
+when the first wave has landed: `ssl` (1,074 µs; mostly enums, so P1 item 4 comes first) and
+deferring `_ssl`'s 3.7 ms of OpenSSL loading to first use; `traceback` (409) with `linecache`,
+`tokenize`, `token`, `codeop`; `inspect` (815) with `dis`, `opcode`, `ast`; `signal` (482),
+`ipaddress` (495), `pathlib` (409), `shutil` (330), `subprocess` (296), `locale` (304),
+`random` (249), `pickle` (259; owner PoolsPickleGil), `mimetypes` (205), `base64`, `fnmatch`,
+`string`, `heapq`, `bisect`, `hashlib`, `struct`, `warnings`, `importlib` (420; with T1),
+`dataclasses`, `typing`, `argparse`, `compression.zstd` (1,462; its three enums).
+
+**Expected on PLB**, from the self times above minus the native modules' own cost:
+
+| Program | After units | Saving |
+|---|---|---|
+| every program | 3.4, 3.5 | −1.5 ms |
+| http-server | P1.4, 3.1–3.3, 3.6–3.13, 3.15 | imports 32.9 → about 8 ms (−25 ms); requests −15 ms |
+| coro-prime-sieve | P1.4, 3.3, 3.13–3.15, 3.19 | −22 ms |
+| knucleotide, spectral-norm | 3.14–3.17 | −15 ms each from imports, more from the pool loop |
+| regex-redux | P1.4, 3.3 | −2 ms |
+| json-serde | 3.22, 3.23 | −1 ms |
+
+What remains in the http-server set after these is the second wave (`ipaddress`, `tokenize`,
+`mimetypes`, `random`, `importlib`, `pathlib`, …) wherever a program still imports it itself.
+
+## P4 — Natives called from compiled code
 
 The JIT files of this phase (`crates/jit/src/record/`, `crates/jit/src/helpers/`) have other
 owners while HANDOFF's T3–T5 are open; schedule it after them.
@@ -399,14 +918,14 @@ owners while HANDOFF's T3–T5 are open; schedule it after them.
    - Design: `MethodDef::as_leaf()` states that the boxed body runs no Python, inspects no
      frame and does not release the GIL. The recorder then calls the body itself through the
      `trace_native_direct` path, publishing `pc` only if the definition allocates or raises,
-     and such a call no longer counts toward `mostly fallback`. This replaces the closure
-     `http.rs` writes by hand (`.with_trace(|rt, _, args, names| …header_line(rt, …))`), which
-     moves to the declaration.
+     and such a call no longer counts toward `mostly fallback`. A ported method qualifies on
+     receivers whose type the protocol cache proves unmodified (a guard on the type version).
    - Files: `crates/objects/src/typeobj.rs`, `crates/jit/src/record/calls.rs`,
      `crates/jit/src/record/calls/emit.rs`, `crates/jit/src/helpers/natives.rs`, the baseline
      tier's call path, `docs/contracts/jit.md` (call shapes), `docs/contracts/jit-ir.md`, an ADR.
    - Tests: `jit_trace_shapes.rs` per declared native; a leaf that raises, one that allocates
-     under GC pressure, one whose argument guard fails mid-loop.
+     under GC pressure, one whose argument guard fails mid-loop, a ported method whose class
+     gains an override mid-loop.
    - Accept: loops over `zlib.crc32`, `binascii.hexlify`, `Struct.pack`, `operator.index`,
      `os.fspath`, `time.perf_counter` are compiled; call overhead ≤ 5 ns (13–16 ns for `CALLG`).
    - Effort M; risk medium (a wrong declaration is a miscompile).
@@ -420,7 +939,7 @@ owners while HANDOFF's T3–T5 are open; schedule it after them.
    | `_struct`, `binascii`, `zlib`, `_codecs`, `_hashlib` on small inputs | `stdlib/struct/`, `binascii.rs`, `zlib.rs`, `codecs.rs`, `hashlib/` | no trace |
    | `_heapq`, `_bisect` (`insort`, `key=`) | `stdlib/heapq.rs`, `bisect.rs` | `CALLG` |
    | `_collections`, `_functools`, `_queue` | `stdlib/collections/`, `functools/`, `queue.rs` | mixed |
-   | `_io` writers and readers (P3) | `stdlib/io/` | no trace except `StringIO` |
+   | `_io` writers and readers (P5) | `stdlib/io/` | no trace except `StringIO` |
    | `_sre` (`sub`, `split`, `findall`, `finditer`, `fullmatch`) | `stdlib/sre.rs` | no trace except `match` |
    | `_json`, `_pickle`, `_csv` | `stdlib/json/`, `pickle/`, `csv.rs` | no trace |
    | `_abc`, `_weakref`, `_thread`, `_random` | `stdlib/abc.rs`, `weakref/`, `thread.rs`, `random.rs` | mixed |
@@ -440,14 +959,23 @@ owners while HANDOFF's T3–T5 are open; schedule it after them.
    - Files: `crates/builtins/src/stdlib/itertools/`, `crates/jit/src/record/iter.rs` (T3's).
    - Accept: `product` and `permutations` ≤ 10 ns per item (36–53 ns; CPython 13–16 ns).
    - JavaScript: `Map`/`Set` iterators, `Array.prototype.entries`, `String` iterators.
-4. **Bodies slower than CPython's C.** One commit each, with its micro row:
+4. **IR for the smallest operations.** `bisect_left`/`bisect_right` on exact lists of floats
+   or ints as an IR loop instead of the `bisect_float` helper (6.2 → ≤ 3 ns; fasta −1.5 ms);
+   `deque.append`/`popleft` on the ring buffer (39 → ≤ 8 ns a pair); `lru_cache` hit with one
+   hashable argument as a dict probe; `isinstance(x, ABC)` as a guard on `_abc`'s invalidation
+   counter and the object's type (132 → ≤ 5 ns); `attrgetter`/`itemgetter`/`methodcaller`
+   objects lowered to what they stand for (68 → ≤ 10 ns a pair); a `Struct` with a fixed-size
+   format as stores and loads (100 → ≤ 30 ns for pack + unpack); float and int format specs
+   in f-strings without a helper per field (386 → ≤ 200 ns for `f'{i} {x:>8.3f} {s!r}'`).
+5. **Bodies slower than CPython's C** (no JIT files; one commit each, with its micro row):
    `posix._path_normpath` (197 → ≤ 50 ns), `binascii.hexlify` (98 → ≤ 20 ns), `zlib.crc32` on
    short input (68 → ≤ 20 ns), `codecs.encode`/`decode` by codec name (189 → ≤ 60 ns),
-   `deque.append`/`popleft` (39 → ≤ 8 ns a pair, as IR on the ring buffer), `SimpleQueue`
-   (59 → ≤ 20 ns), `math.comb`/`isclose`, `lru_cache` hit (43 → ≤ 15 ns), `weakref.ref()` call,
-   `_count_elements`, small `pickle.loads` (596 → ≤ 400 ns), `BytesIO.write` (22 → ≤ 12 ns).
+   `SimpleQueue` (59 → ≤ 20 ns), `math.comb`/`isclose`, `weakref.ref()` call,
+   `_count_elements`, small `pickle.loads` (596 → ≤ 400 ns) and dict-heavy unpickling
+   (216 → ≤ 166 µs for 1,000 string keys), `BytesIO.write` (22 → ≤ 12 ns), `Decimal` through
+   `crates/capi` (5.2×: cheaper C objects first, a Rust `_decimal` only if that fails).
 
-## P3 — Text and binary output and input
+## P5 — Text and binary output and input
 
 Serves fasta (3.7 ms of 37 ms) and every program that prints or reads files.
 
@@ -473,7 +1001,7 @@ Serves fasta (3.7 ms of 37 ms) and every program that prints or reads files.
      call. Each `sys.stdout.write()` call keeps its own system call.
    - Visible: the number of `write(2)` calls, and what is on the descriptor if one fails midway.
    - Accept: `print(s)` ≤ 0.6 µs, `print(i, s, sep='\t')` ≤ 0.65 µs under `-u`.
-   - Effort S; risk low. Lower priority: PLB does not run this way.
+   - Same files as item 1; after it. Effort S; risk low. PLB does not run this way.
 3. **Text and buffered files in traces.**
    - Design: trace bodies for `TextIOWrapper.write`, `readline`, `__next__` and
      `BufferedWriter.write`, `BufferedReader.readline`/`read` on the exact-`FileIO` fast paths
@@ -482,196 +1010,54 @@ Serves fasta (3.7 ms of 37 ms) and every program that prints or reads files.
      line (57.8 ns), `bw.write(60 bytes)` ≤ 15 ns (27 ns).
    - Tests: `test_io`, `corpus/t6/io_open`, `corpus/t6/byte_throughput`, the micros of
      `docs/io-perf.md`.
-   - Effort M; risk medium (the lock, `closed` and detach states must fail the guard).
+   - Same files as item 1; after it. Effort M; risk medium (the lock, `closed` and detach
+     states must fail the guard).
 4. **`open` to `close`.** 16 µs against CPython's 12 µs for `open`, `read(64)`, `close`.
-   - Files: `crates/builtins/src/stdlib/io/open.rs`, `file.rs`.
-   - Accept: ≤ 10 µs. Effort S; risk low.
+   Files: `crates/builtins/src/stdlib/io/open.rs`, `file.rs`. Accept: ≤ 10 µs. Effort S.
 5. **JavaScript.**
-   - `console.log` with a format string or several arguments formats natively into one buffer
-     (`lib/ts/node/console.ts`, `lib/ts/internal/fd-stream.ts`): ≤ bun's 0.59 µs (1.37 µs).
-   - `fs.existsSync`/`statSync`/`writeFileSync`/`readFileSync` (`lib/ts/node/fs.ts`,
-     `lib/ts/internal/fs`): ≤ bun on each row.
-   - *Needs the user's decision:* writes to a pipe or file made within one turn of the event
-     loop are joined into one system call, flushed before the loop blocks, before a child
-     starts, on `exit` and on a fatal signal. It would make `console.log` about 10× cheaper;
-     the visible change is when bytes reach the reader.
-
-## P4 — HTTP, URLs, e-mail headers, sockets
-
-Serves Python http-server: 20 ms of library Python at 500 requests, after P1's 30 ms of imports.
-
-1. **`_x2_http`, the rest of a request.**
-   - Client (`lib/http/client.py`): `status_line(reader)` for `HTTPResponse._read_status`;
-     `request_head(method, url, version, headers)` so `putrequest`, the `putheader` calls and
-     `endheaders` of `_send_request` produce one buffer; `HTTPResponse.begin`'s header
-     interpretation (`Content-Length`, `Transfer-Encoding`, `Connection`) from the parsed
-     fields.
-   - Server (`lib/http/server.py`): `response_head(version, code, message, headers)` for
-     `send_response`/`send_header`/`end_headers`; the `Date` header and `log_date_time_string`
-     formatted natively and cached per second; `log_request`'s line.
-   - Guards: the class is the exact library class or a subclass that overrides none of the
-     bypassed methods (checked once per class and cached on a type-version key); `debuglevel`
-     is 0; the audit hooks `http.client.connect` and `http.client.send` fire as before.
-   - Files: `crates/builtins/src/stdlib/http.rs`, `lib/http/client.py`, `lib/http/server.py`.
-   - Tests: `test_httplib`, `test_httpservers` (times out today in `test_http_client`),
-     `test_urllib2_localnet`, corpus cases for subclassed handlers and patched validators.
-   - Accept: `http/client.py` ≤ 4 µs of Python per request (11 µs), `http/server.py` ≤ 1.5 µs
-     (3 µs).
-   - Effort M; risk medium.
-2. **`urllib.request.urlopen` for a plain URL.**
-   - Today: `Request.__init__` and `OpenerDirector.open` walk `urllib.parse` helpers and the
-     handler lists in Python on every call: 12 µs.
-   - Design: `_x2_urllib.split(url)` returns scheme, host, port and selector for an ASCII URL
-     without credentials or fragments; the owned `urlopen` keeps the installed opener and its
-     handler order, and every handler method still runs.
-   - Files: new leaf in `crates/builtins/src/stdlib/http.rs`' neighbor `urllib.rs`,
-     `lib/urllib/request.py`.
-   - Accept: ≤ 4 µs of Python per `urlopen` before the connection.
-   - Effort S; risk medium (proxies, redirects and custom openers must take the reference path).
-3. **`socket.py`, `socketserver.py`, `selectors.py` per connection.**
-   - Design: `socket.makefile` and `SocketIO` construction, `create_connection`'s loop over
-     address results, `StreamRequestHandler.setup`/`finish` and `_ServerSelector` registration
-     get leaves for the exact classes; the system calls and their order do not change.
-   - Files: `crates/builtins/src/stdlib/socket/`, `select/`, new owned `lib/socket.py`
-     and `lib/socketserver.py` in the patch-after-upstream style.
-   - Accept: ≤ 5 µs of Python per connection, both ends together (about 16 µs).
-   - Tests: `test_socket`, `test_socketserver`, `test_selectors`, `corpus/t6/socket_mod`.
-   - Effort M; risk medium.
-4. **E-mail headers.** `email.parser` already has `_parse_simple_header_lines`; extend the
-   same leaf to `email.message.Message.get`/`get_all`/`__getitem__` on the fields list
-   (case-insensitive ASCII compare without allocating). Effort S.
-5. **JavaScript.** `node:http` is rank ~9; apply items 1–3's split to `lib/ts/node/_http_*.ts`
-   only where a profile shows TypeScript above the native parser. `new URL` (6× bun):
-   native parse behind `lib/ts/node/url.ts` with lazily materialized components.
-
-**Expected on PLB:** http-server −12 ms. Not reachable from the library: `getaddrinfo` and the
-refused `::1` connect (110–150 µs per request here, serialized less by the 20 threads), and the
-GIL hand-off (T6). A resolver cache would be visible to programs and is not proposed.
-
-## P5 — Pools, pickle, threads
-
-HANDOFF's T6 edits these files in the current phase; this section is the library-side design
-to continue from.
-
-1. **Pool bring-up.** After P1 (imports 19 → 3–8 ms): the worker loop of
-   `multiprocessing.pool.worker` and the three handler threads' loops get leaves for
-   "read one task, unpickle, …, pickle the result, write it" around the Python call, on exact
-   `Connection` objects (`lib/multiprocessing/connection.py`, `reduction.py`,
-   `crates/builtins/src/stdlib/multiprocessing.rs`). Accept: `pool16.py` ≤ 30 ms (62.5 ms).
-2. **Pickle.** Native and ahead of CPython on dumps; `loads` of small objects is 1.4× behind
-   (P2 item 4). `ForkingPickler` with an empty `dispatch_table` overlay uses the native pickler
-   directly. Tests: `test_pickle` (4 open: out-of-band buffers), `test_pickletools`.
-3. **Thread primitives.** `threading.Condition`, `Event`, `Semaphore` and `Barrier` are
-   Python over `_thread.lock`: `Event.set`/`clear` plus a `Condition.notify` cost 845 ns
-   (CPython 615 ns), and every wait allocates a lock. A native wait queue in `_thread`
-   (`crates/builtins/src/stdlib/thread.rs`) used by the exact classes; `concurrent.futures.Future`
-   and `queue.Queue` then wait without Python-level lock traffic. Accept: the micro row ≤ 300 ns;
-   `ThreadPoolExecutor.submit` + `result` ≤ CPython's. Tests: `test_threading` (times out
-   today), `test_concurrent_futures`, `test_queue`, `corpus/t6/threading_mod`.
-4. **JavaScript.** Worker start and `postMessage` (T6's `wk.js`: 34.6 ms against bun's 29.5 ms).
-
-## P6 — Module families, by use in ordinary programs
-
-1. **`datetime` as native types.** The largest gap in the library.
-   - Today: `_datetime` is `_pydatetime` compiled with renamed slots: arithmetic 23–77× CPython,
-     `now()` 9×, import 2.5–2.7 ms. Native already: `fromisoformat`, `fromtimestamp`,
-     `timetuple`, `timezone.fromutc` (`crates/builtins/src/stdlib/datetime.rs`).
-   - Design: `date`, `time`, `datetime`, `timedelta`, `timezone` and `tzinfo` as native types
-     with CPython's packed layouts; `tzinfo` subclasses and `strftime` hooks call Python as
-     CPython's C does. `_pydatetime` stays importable and separate. `NativeSig`s for
-     constructors of immediates, arithmetic and comparisons.
-   - Visible: subclasses (`__new__` signatures, `__reduce_ex__` bytes for protocols 0–5,
-     `fold`), `repr`/`str`/`isoformat`/`__format__`, `hash`, mixed-type comparison results,
-     overflow messages, the C API capsule and `capi::datetime_fields` (pandas reads `_year`).
-   - Tests: `test_datetime` (1,160 run, 1 open), `test_zoneinfo` (279), `test_strptime`,
-     `test_email`, `capi/tests/t_tzinfo.c`, `corpus/t6/py315_datetime`.
-   - Accept: `dt + td` ≤ 30 ns (1,858 ns), `now()` ≤ 250 ns (3.1 µs), `import _datetime`
-     ≤ 0.1 ms; http-server import −2.7 ms.
-   - Effort XL (several commits: `timedelta`, `date`, `time`, `datetime`, C API); risk high.
-2. **`collections`.** `deque` and `_count_elements` in P2. `namedtuple._make`/`_replace` and
-   `Counter.most_common` as leaves (1.16–1.3×). `OrderedDict` belongs to T5.
-3. **`functools`.** `lru_cache` hit with one hashable positional argument probes the cache
-   dict in IR; `partial` calls inline the target with the bound arguments;
-   `cached_property.__get__` as a leaf on the instance dict. Files:
-   `crates/builtins/src/stdlib/functools/`. Tests: `test_functools` (5 open: `partial`
-   reentrancy). Accept: each ≤ CPython's time.
-4. **`bisect`, `heapq`.** `bisect_left`/`bisect_right` on exact lists of floats or ints as an
-   IR loop instead of the `bisect_float` helper and trace body; `insort` and `key=` as leaves;
-   `heappush`/`heappop`/`heapreplace` as trace bodies. Accept: `bisect` on 15 floats ≤ 3 ns
-   (6.2 ns); fasta −1.5 ms; `heapq` pair ≤ 60 ns (140 ns).
-5. **`struct`, `binascii`, `base64`, `zlib`, `hashlib`, `codecs`.** A `Struct` with a
-   fixed-size format packs and unpacks as IR stores and loads; `base64`'s Python wrappers get
-   leaves over `binascii`; small-input `hashlib` constructors skip the name lookup. Accept:
-   pack + unpack ≤ 30 ns (100 ns), `b64encode` + `b64decode` of 1 KiB ≤ CPython's 2.3 µs
-   (3.1 µs). JavaScript: `Buffer.toString('base64'|'hex')`, `TextEncoder`/`TextDecoder`,
-   `crypto.createHash` on short input (3.7–5.5× bun).
-6. **String formatting.** Float and int format specs in f-strings and `str.format` without a
-   helper call per field; `str.format` with a constant format string compiled to the plan
-   f-strings use. Accept: `f'{i} {x:>8.3f} {s!r}'` ≤ 200 ns (386 ns, CPython 288 ns).
-   JavaScript: template literals with `toFixed`/`padStart`, `util.format`, `util.inspect`.
-7. **`os`, `posixpath`, `os.environ`.** No rewrite: warm `join`/`basename`/`splitext` are 2×
-   ahead of CPython as compiled Python. `_Environ.__getitem__`/`get` as a leaf on the
-   exact class with the standard encoders (254 → ≤ 60 ns); `normpath` in P2; cold cost in P1.
-   JavaScript: `path.join`/`basename` (1.7× bun) as natives on one-byte strings.
-8. **`abc`, `typing`, `operator`.** `isinstance(x, ABC)` in a trace: a guard on `_abc`'s
-   invalidation counter and the object's type, then the constant; `typing` subscription
-   through its `lru_cache` (item 3); `attrgetter`/`itemgetter`/`methodcaller` objects called
-   in a trace lower to the attribute load, subscript or method call they stand for. Accept:
-   `isinstance(i, numbers.Number)` ≤ 5 ns (132 ns), an `attrgetter` and a `methodcaller` call
-   together ≤ 10 ns (68 ns), `typing.List[int]` ≤ CPython's time.
-9. **`json`.** Native and 2× ahead of CPython; `dumps` with `indent`, `sort_keys` or
-   `separators` goes through several Python frames before `_json`. One leaf from `json.dumps`
-   for default `cls` and hooks. JavaScript: parity with bun; no work.
-10. **`re`, warm.** `re.sub`/`split`/`findall` module functions resolve the cached pattern in
-    one leaf (`_sre.cached`) instead of `_compile`'s Python; pattern methods in P2.
-11. **`logging`.** A record that reaches a `StreamHandler` costs 2.8 µs, CPython's 2.9 µs.
-    `LogRecord.__init__` (time, path split, thread and process names), `%`-formatting and
-    `Formatter.format` for the default style as one leaf each on exact classes. Accept:
-    ≤ 1.0 µs. Tests: `test_logging`. Effort M; risk medium (every attribute of a record is
-    public).
-12. **`asyncio`.** `_asyncio` is native; the event loop (`base_events._run_once`,
-    `selectors`, `Handle._run`) is Python: `sleep(0)` 1.17×, `gather` 1.35× CPython. A native
-    ready-queue and timer-heap step for the exact default loop. After P1, where
-    coro-prime-sieve's 25 ms are.
-13. **`decimal`.** C through `capi`, 5.2× CPython; the cost is binding C objects
-    (`docs/accelerators-status.md`). Fix in `crates/capi` first; a Rust `_decimal` only if that
-    fails.
-14. **No work planned:** `enum`, `dataclasses`, `argparse`, `textwrap`, `shlex`, `fractions`,
-    `statistics`, `copy`, `pprint`, `urllib.parse`, `ipaddress`, `random`, `pathlib`: ahead of
-    or level with CPython warm; P1 covers their cold cost.
+   - `console.log` keeps one `write(2)` per call; joining the writes of one event-loop turn
+     was considered and declined. The call itself gets cheaper: a format string or several
+     arguments are formatted natively into one buffer (`lib/ts/node/console.ts`,
+     `lib/ts/internal/fd-stream.ts`): ≤ bun's 0.59 µs (1.37 µs).
+   - `node:fs` as Rust classes and functions in the ADR 0200 style: load ≤ 0.3 ms (5.1 ms),
+     `existsSync`/`statSync`/`writeFileSync`/`readFileSync` ≤ bun on each row
+     (`lib/ts/node/fs.ts`, `lib/ts/internal/fs`). The same for `path` (0.89 ms to load, 1.7×
+     bun per call), `util` (`format`, `inspect`), `url` (`new URL` 6× bun: native parse with
+     lazily materialized components), `crypto` hashes and `Buffer`/`TextEncoder`/
+     `TextDecoder` on short inputs (3.7–5.5× bun).
 
 ## Module summary
 
-| Module | Today | Measured | Target | Phase | Effort | Risk |
+| Module | Today | Measured | Target | Unit | Effort | Risk |
 |---|---|---|---|---|---|---|
-| `print`, `io` text and buffered writers | native; one-`str` fast path | 88 ns a line (0.5× CPython); 160 ns for two arguments; `write` not in traces | every common shape direct; in traces | P3 | S–M | low–medium |
-| `site`, `os`, `_collections_abc` | Python, run at every start | 2.0–2.8 ms | start-up snapshot (T1), images | P1 | XL | high |
-| `posixpath`, `os.environ` | Python; `_path_normpath` native | `join` 0.5×, `normpath` 3.2×, `environ.get` 1.9× | fix body, one leaf | P2, P6 | S | low |
-| `http`, `urllib`, `email`, `socket`, `socketserver` | Python with `_x2_http` leaves for headers | 40 µs a request; 30 ms import | leaves for the whole request | P1, P4 | M | medium |
-| `json` | native `_json`, owned package | 0.5× CPython | one leaf for `dumps` options | P6 | S | low |
-| `pickle` | native | dumps 0.56×, loads 1.4× | body | P2 | S | low |
-| `multiprocessing`, `concurrent.futures` | Python over natives | `Pool()` 12–27 ms, 19 ms of it imports | imports, loop leaves | P1, P5 | M | medium |
-| `threading`, `queue` | Python over `_thread` | `Event`/`Condition` 1.4×, `SimpleQueue` 2.9× | native wait queue | P5 | M | medium |
-| `re` | Python compiler, native engine | cold compile 5.6×, first match up to 8 ms, warm 1.0–1.3× | native compiler, tier policy | P1, P6 | L | medium |
-| `bisect`, `heapq` | native | 0.17–0.5×; helper calls | IR and trace bodies | P6 | S | low |
-| `collections`, `functools`, `itertools` | native cores | `deque` 2.3×, `lru_cache` 1.6×, combinatorics 3× | bodies, trace steps | P2, P6 | M | medium |
-| `struct`, `binascii`, `zlib`, `codecs`, `base64`, `hashlib` | native | 1.4–4.3× | bodies, leaf declarations | P2, P6 | S each | low |
-| string formatting | native helpers | f-string 1.3× | no helper per field | P6 | M | low |
-| `logging` | Python | 1.0×; import 12 ms | leaves, imports | P1, P6 | M | medium |
-| `datetime` | Python compiled as builtin | 9–77× | native types | P6 | XL | high |
-| `asyncio` | native futures and tasks, Python loop | 1.2–1.35×; import 25 ms | imports, loop step | P1, P6 | L | medium |
-| `abc`, `typing`, `operator` | native cores, Python on top | 1.8–2.3× | trace lowerings | P6 | S each | low |
-| `decimal` | C through `capi` | 5.2× | cheaper C objects | P6 | M | medium |
+| `print`, `io` text and buffered writers | native; one-`str` fast path | 88 ns a line (0.5× CPython); 160 ns for two arguments | every common shape direct; in traces | P5 | S–M | low–medium |
+| `site`, `os`, `posixpath`, `_collections_abc`, `abc` | Python, run at every start | 2.0 ms | Rust modules | 3.4, 3.5 | L, M | medium |
+| `enum` | Python | 974 µs import; 15–17 µs a member | Rust | P1.4 | XL | high |
+| `re` | Python compiler, native engine | 1.0 ms import; cold compile 5.6×; first match up to 8 ms | native compiler, Rust module | P2.2, 3.3 | L | medium |
+| `collections`, `functools`, `contextlib`, `weakref` | native cores under Python modules | 0.3 ms each; `namedtuple()` 21 µs | Rust modules | 3.2, 3.21 | L | medium |
+| `http`, `socketserver` | Python with `_x2_http` leaves | 1.3 ms import; 18 µs a request | Rust classes | 3.9, 3.10 | L | medium–high |
+| `email` | Python, one owned module | 1.9 ms import | Rust classes | 3.6, 3.7 | L | medium–high |
+| `urllib` | Python, one owned module | 1.1 ms import; 12 µs a request | Rust classes | 3.8, 3.12 | M, L | medium |
+| `socket`, `selectors` | Python over natives | 1.5 ms import; 16 µs a connection | Rust classes | 3.13 | L | medium |
+| `threading`, `queue`, `concurrent.futures` | Python over `_thread` | 0.8 ms import; `Event`/`Condition` 1.4× | Rust classes, native wait queue | 3.14, 3.15 | L, M | high, medium |
+| `multiprocessing` | Python, three owned modules | 13 ms to a `Pool`; round trip 3–4× CPython | Rust classes, GIL-free loops | 3.16, 3.17 | L, XL | high |
+| `logging` | Python | 1.0 ms import; 2.8 µs a record | Rust classes | 3.18 | L | high |
+| `asyncio` | native futures and tasks, Python loop | 25.8 ms import with dependencies; 1.2–1.35× | Rust loop, precompiled coroutines | 3.19 | XL | high |
+| `json`, `codecs` | owned Python over `_json`; Python | 0.7 ms, 1.0 ms import | Rust modules | 3.22, 3.23 | M | low, medium |
+| `datetime` | Python compiled as builtin | 3.3 ms import; 9–77× | native types | 3.24 | XL | high |
+| `html`, `textwrap`, `tempfile` | Python | 3.5 ms, 1.3 ms, 0.2 ms (+2.2 ms of imports) | Rust modules | 3.1, 3.20, 3.11 | S, S, M | low–medium |
+| `pickle`, `struct`, `binascii`, `zlib`, `bisect`, `heapq`, `itertools` | native | 0.2–4.3× CPython | bodies, declarations, IR | P4 | S each | low |
+| `decimal` | C through `capi` | 5.2× | cheaper C objects | P4.5 | M | medium |
 
 ## Order
 
 | Milestone | Units | Done when |
 |---|---|---|
-| M1 | P0; P1 items 1–3; P3 items 1 and 3; P6 item 4 | library rows in the micro table; fasta ≤ 33 ms; http-server set imports ≤ 27 ms |
-| M2 | P1 item 4 (if approved); P4 | http-server ≤ 120 ms, coro-prime-sieve ≤ 33 ms |
-| M2b | P1 item 5 (after T1's snapshot) | http-server ≤ 110 ms, coro-prime-sieve ≤ 18 ms, knucleotide and spectral-norm −16 ms each |
-| M3 | P2; P5 | no library kernel slower than CPython; `pool16.py` ≤ 30 ms |
-| M4 | P6 | `datetime` at CPython's speed; every row of the "× CPython" table ≤ 1.0 |
+| M1 | P0; P1 items 1–3; P2 items 1–3; P5 items 1 and 4; 3.24's first commits | the kit's test port passes; fasta ≤ 34 ms; 23 cold regex compiles ≤ 0.3 ms |
+| M2 | P1 item 4; 3.1, 3.3–3.12, 3.20 | http-server set imports ≤ 12 ms; an empty script starts within 0.6 ms of `-S`; http-server ≤ 120 ms |
+| M3 | 3.2, 3.13–3.19 (after T5 and T6) | `pool16.py` ≤ 30 ms; coro-prime-sieve ≤ 20 ms; knucleotide ≤ 65 ms |
+| M4 | P4 (after T3–T5); P5 items 2, 3 and 5; 3.21–3.23 | no library kernel slower than CPython |
+| M5 | 3.25, the rest of 3.24 | the union of PLB's import closures has no Python module; `datetime` at CPython's speed |
 
-Units within a phase are independent, one commit each. P2 item 1 precedes the rest of P2 and
-the trace-body parts of P3 and P6. P1 item 5 follows T1's snapshot.
+Units of P3 are independent unless they name a dependency; each lands with its gate tests
+green under both `-X native_stdlib` settings.
