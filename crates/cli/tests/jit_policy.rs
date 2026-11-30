@@ -254,10 +254,20 @@ fn a_generator_chain_deeper_than_its_trace_is_given_up() {
     let (stdout, stderr) = trace_dump(&script);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(stdout, "863\n");
-    assert!(
-        stderr.contains("a generator chain deeper than its trace"),
-        "the loop's tree is retired: {stderr}"
-    );
+    // Each `sift` speculates on its own `prime`: the first tree retires on the varying
+    // divisor, and the one recorded again without that speculation gives up on the chain
+    // (as `a generator chain deeper than its trace`, or earlier, as runs too short to pay
+    // for entering it).
+    let loops: Vec<&str> = stderr
+        .lines()
+        .filter(|line| {
+            line.contains("summary trace") && line.contains("Loop") && line.contains(" at sift pc ")
+        })
+        .collect();
+    assert!(!loops.is_empty(), "the loop of `sift` was traced: {stderr}");
+    for line in loops {
+        assert!(line.contains("(retired)"), "the loop's tree is retired: {line}");
+    }
     let installs = stderr
         .lines()
         .filter(|line| line.contains("install side trace"))
