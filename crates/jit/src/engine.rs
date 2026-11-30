@@ -5055,7 +5055,12 @@ impl Engine {
             .is_none_or(|linked| linked.get() != 0);
         // SAFETY: the resume pc is an instruction start of the trace's code.
         let byte = unsafe { resume.read() }.op_byte();
-        let at_anchor = (!restored || resume != trace.code.at(trace.anchor))
+        // An exit inside inlined frames that resumes at a callee loop's anchor still grows
+        // a side trace: it records on in those frames (through the loop, or into its trace
+        // with a call link) where the exit would materialise them and enter that trace
+        // from the interpreter at every pass.
+        let at_anchor = snapshot.frames.is_empty()
+            && (!restored || resume != trace.code.at(trace.anchor))
             && vm::jit_api::is_anchor(byte)
             && byte != vm::jit_api::JBASE;
         if blacklisted
