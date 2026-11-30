@@ -9,6 +9,7 @@
 use core::cell::{Cell, RefCell};
 use core::cmp::Ordering;
 use core::ffi::CStr;
+use core::hint::cold_path;
 use core::ptr;
 use std::rc::Rc;
 
@@ -827,6 +828,7 @@ fn normalize(rt: &mut Rt, key: Value, array: &ArrayObject, message: &str) -> PyR
     let index = if key.is_int_or_bool() && let Ok(index) = isize::try_from(key.as_int()) {
         index
     } else {
+        cold_path();
         number::index_isize(rt, key, Some(Exc::IndexError))?
     };
     // __index__ can resize the array. Never normalize against the pre-conversion length.

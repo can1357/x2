@@ -1,5 +1,7 @@
 //! Lazy builtin iterator types; their private state uses GC-traced `Instance` fields.
 
+use core::hint::cold_path;
+
 use abi::{Value, rooted};
 use objects::tuple::{self, Tuple};
 use objects::typeops::{self, StaticTypeSpec};
@@ -209,6 +211,7 @@ fn enumerate_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyR
 
 fn enumerate_exact_args(rt: &mut Rt, args: &[Value], names: Value) -> PyResult<(Value, Value)> {
     if args.len() > 2 {
+        cold_path();
         return Err(enumerate_arity(rt, args.len()));
     }
     if args.is_empty() {
@@ -248,6 +251,7 @@ fn enumerate_exact_args(rt: &mut Rt, args: &[Value], names: Value) -> PyResult<(
 
 fn enumerate_subclass_args(rt: &mut Rt, args: &[Value], names: Value) -> PyResult<(Value, Value)> {
     if args.len() > 2 {
+        cold_path();
         return Err(enumerate_arity(rt, args.len()));
     }
     let keywords = keyword_count(names);

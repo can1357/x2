@@ -6,6 +6,7 @@
 //! `type_ignores`; source containing type comments raises the AST bridge's explicit
 //! `ValueError`. Without the flag, such comments remain ordinary ignored comments.
 
+use core::hint::cold_path;
 use std::borrow::Cow;
 
 use abi::{FUNC_SLOT, Value};
@@ -222,6 +223,7 @@ fn source_bytes(rt: &mut Rt, value: Value, function: &str) -> PyResult<Vec<u8>> 
         let mut bytes = Vec::new();
         for (index, point) in string::code_points(text).enumerate() {
             let Some(ch) = char::from_u32(point) else {
+                cold_path();
                 return Err(crate::io::encode_error(rt, value, index));
             };
             let mut buf = [0; 4];

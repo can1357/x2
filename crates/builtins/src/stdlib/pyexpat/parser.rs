@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use core::cell::{Cell, RefCell};
+use core::hint::cold_path;
 
 use abi::Value;
 use objects::buffer;
@@ -699,6 +700,7 @@ fn run(rt: &mut Rt, this: Value, parser: &Parser) -> PyResult<()> {
                     return Err(record_error(rt, this, code, at));
                 }
                 Err(error) => {
+                    cold_path();
                     parser.aborted.set(true);
                     parser.core.borrow_mut().events.clear();
                     return Err(error);

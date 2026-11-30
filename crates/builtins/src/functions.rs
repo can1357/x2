@@ -1,4 +1,5 @@
 //! Builtin functions backed by the shared Python object protocols.
+use core::hint::cold_path;
 use core::ptr::NonNull;
 
 use abi::{FUNC_SLOT, Kind, Value};
@@ -167,7 +168,10 @@ fn truth_fold(rt: &mut Rt, value: Value, mode: Fold) -> PyResult<Value> {
                         return Ok(boolean(stop));
                     }
                 }
-                Some(Err(raised)) => return Err(raised),
+                Some(Err(raised)) => {
+                    cold_path();
+                    return Err(raised);
+                }
             }
         }
     }
@@ -822,6 +826,7 @@ fn sum(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
         None
     };
     if let Some(message) = message {
+        cold_path();
         return Err(rt.raise(Exc::TypeError, message));
     }
     // SAFETY: only exact primitive numbers are converted or added while the slots are
@@ -868,7 +873,10 @@ fn sum(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
                         return Ok(result);
                     }
                 }
-                Some(Err(raised)) => return Err(raised),
+                Some(Err(raised)) => {
+                    cold_path();
+                    return Err(raised);
+                }
             }
         }
     }
@@ -1074,6 +1082,7 @@ impl SumState {
                 active: true,
             };
         } else {
+            cold_path();
             self.ints.active = false;
             self.wide = Some(i128::from(total) + i128::from(item));
         }

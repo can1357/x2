@@ -1,3 +1,5 @@
+use core::hint::cold_path;
+
 use super::*;
 use crate::stdlib::release::NativeMutex;
 
@@ -1105,6 +1107,7 @@ fn write_shadowed(rt: &mut Rt, this: Value, stream: &Text) -> bool {
         .ok()
         .and_then(Gc::<string::Str>::downcast)
     else {
+        cold_path();
         return true;
     };
     if objects::dict::get_str(dict, key).is_some() {
@@ -1219,8 +1222,14 @@ fn write_ascii_pair(
     let growth = first_len.checked_add(end.len())?;
     match pair_closed(rt, stream)? {
         Ok(false) => {}
-        Ok(true) => return Some(Err(closed_error(rt))),
-        Err(raised) => return Some(Err(raised)),
+        Ok(true) => {
+            cold_path();
+            return Some(Err(closed_error(rt)));
+        }
+        Err(raised) => {
+            cold_path();
+            return Some(Err(raised));
+        }
     }
     let mut pending = stream.pending.borrow_mut();
     let len = pending.len();

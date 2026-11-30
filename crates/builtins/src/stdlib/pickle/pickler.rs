@@ -1,6 +1,7 @@
 //! `_pickle.Pickler`, its memo proxy and the `dump`/`dumps` save machinery.
 
 use core::cell::{Cell, RefCell};
+use core::hint::cold_path;
 use std::borrow::Cow;
 
 use abi::{ObjKind, Value};
@@ -864,6 +865,7 @@ impl Save<'_> {
         for index in 0..tuple::len(items) {
             let item = tuple::item(items, index);
             if self.save(rt, item, false).is_err() {
+                cold_path();
                 return Err(add_note(rt, |rt| {
                     Ok(format!(
                         "when serializing {} item {index}",
@@ -1330,6 +1332,7 @@ impl Save<'_> {
         let iterator = container::iter(rt, object)?;
         while let Some(item) = container::next(rt, iterator)? {
             if self.save(rt, item, false).is_err() {
+                cold_path();
                 return Err(add_note(rt, |rt| {
                     Ok(format!(
                         "when serializing {} element",

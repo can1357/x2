@@ -3,6 +3,8 @@
 //! Declarations are scanned as expat's prolog tokens; each handler event carries the
 //! position of the token at which expat reports it.
 
+use core::hint::cold_path;
+
 use super::errors as code;
 use super::scan::{Fail, Scan, Src};
 use super::text::{is_char, is_name_char, is_name_start, is_pubid_char, is_space};
@@ -692,12 +694,16 @@ fn group(cursor: &mut Cursor<'_, '_>) -> Scan<(Model, usize)> {
                     let choice = matches!(next.tok, Tok::Or);
                     let frame = frames.last_mut().expect("an open group");
                     if frame.separator.is_some_and(|previous| previous != choice) {
+                        cold_path();
                         return syntax(next.start);
                     }
                     frame.separator = Some(choice);
                     break cursor.next()?;
                 }
-                _ => return syntax(next.start),
+                _ => {
+                    cold_path();
+                    return syntax(next.start);
+                }
             }
         };
     }

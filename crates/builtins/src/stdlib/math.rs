@@ -1,5 +1,7 @@
 //! CPython-compatible real mathematics, compensated sums and arbitrary-precision combinatorics.
 
+use core::hint::cold_path;
+
 use abi::Value;
 use objects::{
     BinOp, Exc, Gc, Intrinsic, MethodDef, NativeFn, PyResult, Rt, Slot, TypeFlags, call, container,
@@ -137,12 +139,14 @@ fn unary(
     if (y.is_nan() && !x.is_nan())
         || (y.is_infinite() && x.is_finite() && matches!(overflow, Overflow::Domain))
     {
+        cold_path();
         return Err(match description {
             Some(text) => input_error(rt, text, x),
             None => domain(rt),
         });
     }
     if y.is_infinite() && x.is_finite() {
+        cold_path();
         return Err(range(rt));
     }
     Ok(Value::from_f64(y))

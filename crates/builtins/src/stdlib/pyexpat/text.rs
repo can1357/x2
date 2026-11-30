@@ -1,5 +1,7 @@
 //! Character classes of XML 1.0 (fifth edition) and the input decoders of `pyexpat`.
 
+use core::hint::cold_path;
+
 /// Stands for an undecodable byte or a character outside XML's `Char` production.
 pub(super) const INVALID: char = '\u{FFFF}';
 
@@ -155,7 +157,10 @@ fn utf8(bytes: &[u8]) -> Option<(Option<char>, usize)> {
         0xC2..=0xDF => (2, 0x80),
         0xE0..=0xEF => (3, 0x800),
         0xF0..=0xF4 => (4, 0x10000),
-        _ => return Some((None, 1)),
+        _ => {
+            cold_path();
+            return Some((None, 1));
+        }
     };
     let mut value = u32::from(lead) & (0x7F >> length);
     for index in 1..length {
