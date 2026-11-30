@@ -1,5 +1,7 @@
 //! The deliberately bounded literal folding of codegen §2.2.1.
 
+use core::hint::cold_path;
+
 use abi::Op;
 use frontend::ast::{Expr, ExprId, List, UnaryOp};
 
@@ -13,6 +15,7 @@ use crate::folding;
 pub(super) fn literal(cx: &mut Compiler<'_>, id: ExprId) -> Option<ExprDesc> {
     // Too deep to fold: lowering the expression reports the overflow.
     if cx.stack_exhausted() {
+        cold_path();
         return None;
     }
     let ast = cx.ast;

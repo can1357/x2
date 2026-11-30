@@ -12,6 +12,8 @@
 //! and a future JIT size snapshots by it). Everything here reads code through [`LiveCode`],
 //! so the runtime's loaded code objects are analysed exactly like compiler output.
 
+use core::hint::cold_path;
+
 use abi::{Access, Ins, Op, Role, Span};
 
 use crate::code::{CellDesc, CodeUnit, Constant, ExceptionEntry, FunctionSpec, MAX_FRAMESIZE};
@@ -258,6 +260,7 @@ impl Graph {
         for (index, ins) in instructions.iter().enumerate() {
             let effect = effects(ins, code)?;
             if effect.end() > framesize {
+                cold_path();
                 return None;
             }
             touched.push(effect);

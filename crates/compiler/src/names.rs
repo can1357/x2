@@ -7,6 +7,7 @@
 //! `LOAD_FROM_DICT_OR_GLOBALS`). Inside a PEP 709 inlined comprehension the comprehension's
 //! own variables are fast slots of the enclosing unit.
 
+use core::hint::cold_path;
 use std::borrow::Cow;
 
 use abi::Op;
@@ -28,6 +29,7 @@ pub fn mangle<'n>(private: Option<&str>, name: &'n str) -> Cow<'n, str> {
     }
     let private = private.trim_start_matches('_');
     if private.is_empty() {
+        cold_path();
         return Cow::Borrowed(name);
     }
     Cow::Owned(format!("_{private}{name}"))

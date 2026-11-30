@@ -24,6 +24,7 @@
 //! entry) is bound. Dropped jumps add no incoming edge, dropped back edges make no loop
 //! header, and dropped instructions get no exception-table or position entries.
 
+use core::hint::cold_path;
 use std::cell::RefCell;
 use std::mem;
 use std::num::NonZeroU32;
@@ -759,6 +760,7 @@ impl Emitter {
     fn append(&mut self, op: Op, fields: [u32; 3], x: u32, jump: JumpField, resume_skip: bool) -> InsId {
         let index = u32::try_from(self.insts.len()).expect("fewer than 2**32 instructions");
         if !self.flow.is_reachable() {
+            cold_path();
             // Dead code: its operands were checked, but nothing can be emitted or
             // retargeted here.
             self.last_target = index;
@@ -827,6 +829,7 @@ impl Emitter {
             && !matches!(operand, Operand::Imm(_) | Operand::Jump(_))
             && operand != Operand::Reg(Reg::PENDING)
         {
+            cold_path();
             self.limit.get_or_insert_with(|| LimitError {
                 what: operand.noun(),
             });
@@ -902,6 +905,7 @@ impl Emitter {
     /// A dropped (dead) instruction has nothing to place.
     pub fn set_dest(&mut self, ins: InsId, dst: Reg) {
         if ins == InsId::DEAD {
+            cold_path();
             return;
         }
         let index = ins.0 as usize;
@@ -970,6 +974,7 @@ impl Emitter {
     fn note_dest(&mut self, dst: Reg) {
         assert_ne!(dst, Reg::PENDING, "a destination must be a real register");
         if dst.index() > 0xffff {
+            cold_path();
             self.limit.get_or_insert(LimitError { what: "registers" });
         }
         self.extent = self.extent.max(dst.index() + 1);

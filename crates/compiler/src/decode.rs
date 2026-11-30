@@ -3,6 +3,8 @@
 //! The verifier decodes untrusted words and reports a [`DecodeError`]; the liveness analysis
 //! decodes the emitter's own output. Both read operands through the opcode table's roles.
 
+use core::hint::cold_path;
+
 use abi::{Ins, Op, Operands, Role, Wide};
 
 /// One decoded operand: its role in the opcode table and its value (sign-extended when the
@@ -139,6 +141,7 @@ pub fn decode(code: &[Ins]) -> Result<Vec<Instruction>, DecodeError> {
             .op()
             .filter(|op| core.prefix_words() == 0 && !op.is_quickened())
             .ok_or_else(|| {
+                cold_path();
                 DecodeError::at(pc, format!("invalid core opcode 0x{:02x}", core.op_byte()))
             })?;
         offset += prefix + 1;

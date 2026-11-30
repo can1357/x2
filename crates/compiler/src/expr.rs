@@ -6,6 +6,8 @@ mod fold;
 mod strings;
 mod super_attr;
 
+use core::hint::cold_path;
+
 use abi::{BranchSense, Op};
 use frontend::ast::{BoolOp, CmpOp, Expr, ExprId, Keyword, List, Name, UnaryOp};
 
@@ -33,6 +35,7 @@ fn operand(
     membership: bool,
 ) -> ExprDesc {
     if cx.stack_exhausted() {
+        cold_path();
         cx.overflow();
         return ExprDesc::None;
     }
@@ -119,6 +122,7 @@ fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
                 cx.warn(ast.span(value), &message);
             }
             if let Some(message) = warnings::index(ast, value, slice) {
+                cold_path();
                 cx.warn(ast.span(value), &message);
             }
             let object = expr(cx, value);
@@ -223,6 +227,7 @@ fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
             keywords,
         } => {
             if let Some(message) = warnings::caller(ast, func) {
+                cold_path();
                 cx.warn(ast.span(func), &message);
             }
             calls::call(cx, func, args, keywords)
@@ -242,6 +247,7 @@ fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
         }
         Expr::YieldFrom { value } => {
             if !cx.unit().kind.is_function_like() {
+                cold_path();
                 cx.fail(ast.span(id), "'yield from' outside function");
                 return ExprDesc::None;
             }
@@ -255,6 +261,7 @@ fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
         }
         Expr::Yield { value } => {
             if !cx.unit().kind.is_function_like() {
+                cold_path();
                 cx.fail(ast.span(id), "'yield' outside function");
                 return ExprDesc::None;
             }
@@ -327,6 +334,7 @@ fn compare_warning(cx: &mut Compiler<'_>, id: ExprId) {
 /// Jumps directly when an expression's truth matches `sense`, without boxing a boolean.
 pub fn branch(cx: &mut Compiler<'_>, id: ExprId, sense: BranchSense, target: Label) {
     if cx.stack_exhausted() {
+        cold_path();
         cx.overflow();
         return;
     }

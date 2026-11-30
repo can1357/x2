@@ -30,6 +30,7 @@
 //! established otherwise ([`checksum`]); it indexes the blob without copying it, and
 //! [`decode_unverified`] turns that index into a [`CodeUnit`].
 
+use core::hint::cold_path;
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::fmt;
@@ -288,6 +289,7 @@ impl Blob {
     pub fn string_at(&self, index: u32) -> Option<CachedStr<'_>> {
         let index = index as usize;
         if index >= self.index.strings {
+            cold_path();
             return None;
         }
         let ends = self.index.ends_at;
@@ -1053,6 +1055,7 @@ impl<'a> Iterator for Constants<'a> {
         self.index = if constant.is_ok() {
             self.index + 1
         } else {
+            cold_path();
             self.len
         };
         Some(constant)
@@ -1149,7 +1152,10 @@ impl Index {
         let mut ascii_start = 0;
         for (&kind, end) in kinds.iter().zip(ends) {
             let end = u32::from_le_bytes(*end) as usize;
-            if end < start || end > text.len() { return Err(invalid("bad string table")); }
+            if end < start || end > text.len() {
+                cold_path();
+                return Err(invalid("bad string table"));
+            }
             let kind = kind & !STR_INTERNED;
             if kind != STR_ASCII {
                 let word = &text[start..end];
@@ -1692,7 +1698,10 @@ impl<'a, const INDEXED: bool> Reader<'a, INDEXED> {
         match self.u8()? {
             0 => Ok(false),
             1 => Ok(true),
-            _ => Err(invalid("bad boolean")),
+            _ => {
+                cold_path();
+                Err(invalid("bad boolean"))
+            }
         }
     }
 
@@ -1704,6 +1713,7 @@ impl<'a, const INDEXED: bool> Reader<'a, INDEXED> {
             .checked_mul(item_size)
             .is_none_or(|needed| needed > self.bytes.len() - self.at)
         {
+            cold_path();
             return Err(invalid("count exceeds the blob"));
         }
         Ok(count)
@@ -1718,6 +1728,7 @@ impl<'a, const INDEXED: bool> Reader<'a, INDEXED> {
     fn string(&mut self, strings: usize) -> Result<u32, CacheError> {
         let index = self.u32()?;
         if !INDEXED && index as usize >= strings {
+            cold_path();
             return Err(invalid("bad string index"));
         }
         Ok(index)
@@ -1858,6 +1869,7 @@ impl<'a, const INDEXED: bool> Reader<'a, INDEXED> {
                 let mut part = || {
                     let part = self.u32()?;
                     if !INDEXED && part as usize >= index {
+                        cold_path();
                         return Err(invalid("bad constant index"));
                     }
                     Ok(ConstIdx::new(part))
@@ -1871,6 +1883,7 @@ impl<'a, const INDEXED: bool> Reader<'a, INDEXED> {
             12 => {
                 let child = self.u32()?;
                 if !INDEXED && child as usize >= context.children {
+                    cold_path();
                     return Err(invalid("bad child index"));
                 }
                 ConstView::Code(child)
@@ -1878,6 +1891,7 @@ impl<'a, const INDEXED: bool> Reader<'a, INDEXED> {
             13 => {
                 let inputs = self.u32()?;
                 if !INDEXED && inputs & !FUNCTION_INPUT_BITS != 0 {
+                    cold_path();
                     return Err(invalid("bad function inputs"));
                 }
                 ConstView::Function(FunctionSpec {
