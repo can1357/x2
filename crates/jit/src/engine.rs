@@ -2764,6 +2764,23 @@ impl Engine {
         {
             return;
         }
+        // A trace that could never anchor here (a `WIDE`-prefixed header, as in a frame of
+        // more than 256 registers, a `YIELD` or a `SEND`) is not recorded: installing it
+        // would fail only after the whole recording.
+        if start.parent.is_none()
+            && !self.state.borrow().anchors.contains_key(&start.pc.addr())
+            && vm::jit_api::anchor_refused(start.code, start.anchor).is_some()
+        {
+            self.dump_trace(format_args!("blacklist at pc {}: anchor cannot be patched", start.anchor));
+            {
+                let mut state = self.state.borrow_mut();
+                if state.blacklist.insert(start.pc.addr()) {
+                    state.stats.blacklisted += 1;
+                }
+            }
+            self.park(start.code, start.kind, start.anchor, u16::MAX);
+            return;
+        }
         self.count(|stats| &mut stats.starts);
         self.dump_event(
             format_args!("start {} at pc {}", kind_name(start.kind), start.anchor),
@@ -3123,8 +3140,10 @@ impl Engine {
             // that stitches) never gets better: give it up at once.
             let previous = state.penalties.reason(start.pc.addr());
             // A function whose entry always raises out of its frame never gets an entry trace.
+            // A code too large for live sets (`compiler::MAX_SET_WORDS`) never gets them.
             let penalty = if reason.0 == "empty trace"
                 || reason.0 == crate::record::ENTERS_INNER_TRACE
+                || reason.0 == crate::record::NO_LIVE_SETS
                 || (reason.0 == "raise out of the frame" && start.kind == AnchorKind::Entry)
                 || (QUICK_GIVE_UP.contains(&reason.0) && previous == Some(reason))
             {

@@ -541,11 +541,26 @@ impl TempSets {
 /// An entry is at least `nlocals` and at least one past every register the instruction
 /// touches, and covers every temporary read later on some path (normal, exceptional or
 /// through a delegation loop) before being written. `None` when the code does not decode or
-/// an operand or edge does not fit the frame (the verifier reports those).
+/// an operand or edge does not fit the frame (the verifier reports those). Exact at any size:
+/// runtime code that only needs a table to scan by asks [`bounded_live_tops`].
 pub fn live_tops<C: LiveCode + ?Sized>(code: &C) -> Option<Vec<u16>> {
-    let (instructions, graph, live) = solve(code)?;
+    let (instructions, graph, live) = solve(code, usize::MAX)?;
     top_table(code, &instructions, &graph, &live)
 }
+
+/// [`live_tops`], or `None` also when the analysis would hold more than [`MAX_SET_WORDS`]
+/// words of sets: the caller then scans the whole frame.
+pub fn bounded_live_tops<C: LiveCode + ?Sized>(code: &C) -> Option<Vec<u16>> {
+    let (instructions, graph, live) = solve(code, MAX_SET_WORDS)?;
+    top_table(code, &instructions, &graph, &live)
+}
+
+/// The most `u64` words of per-instruction register sets (8 MiB) an analysis of runtime code
+/// builds: instructions times temporaries grows with the square of a code's size when its
+/// temporaries live across it (a module body binding thousands of classes, a display of
+/// thousands of calls), and so would the time to solve it. A larger code gets no sets: the
+/// collector scans its whole frame and the recorder gives it up.
+pub const MAX_SET_WORDS: usize = (8 * 1024 * 1024) / size_of::<u64>();
 
 fn top_table<C: LiveCode + ?Sized>(
     code: &C,
@@ -566,35 +581,78 @@ fn top_table<C: LiveCode + ?Sized>(
 }
 
 /// The backward may-liveness fixed point: per instruction, the temporaries live on entry.
-fn solve<C: LiveCode + ?Sized>(code: &C) -> Option<(Vec<Instruction>, Graph, TempSets)> {
+/// `None` also when the sets would take more than `budget` words.
+fn solve<C: LiveCode + ?Sized>(
+    code: &C,
+    budget: usize,
+) -> Option<(Vec<Instruction>, Graph, TempSets)> {
     let instructions = decode(code.words()).ok()?;
+    let temporaries = code.framesize().saturating_sub(code.nlocals());
+    if instructions.len().checked_mul(temporaries.div_ceil(64) as usize)? > budget {
+        return None;
+    }
     let graph = Graph::new(code, &instructions)?;
     let mut live = TempSets::new(code, instructions.len());
     solve_graph(&graph, &mut live);
     Some((instructions, graph, live))
 }
 
+/// The words of a set that registers in `ranges` fall in, as a half-open word range (empty
+/// for no range).
+fn span(live: &TempSets, ranges: &Ranges) -> core::ops::Range<usize> {
+    let mut low = usize::MAX;
+    let mut high = 0;
+    for (start, end) in ranges.iter() {
+        let start = start.max(live.base);
+        let end = end.min(live.base + live.words as u32 * 64);
+        if start < end {
+            low = low.min(((start - live.base) / 64) as usize);
+            high = high.max((end - live.base).div_ceil(64) as usize);
+        }
+    }
+    if low < high { low..high } else { 0..0 }
+}
+
 /// Reads, kills and successors apply independently to each word of the chosen register range.
+///
+/// A row is the union of its successors' rows less what each edge writes, plus what the
+/// instruction reads; only the few words an edge writes or the instruction reads need a
+/// mask, the others are a plain union.
 fn solve_graph(graph: &Graph, live: &mut TempSets) {
+    let words = live.words;
+    if words == 0 {
+        return;
+    }
+    let mut bits = vec![0_u64; words];
     let mut changed = true;
     while changed {
         changed = false;
         for index in (0..graph.effects.len()).rev() {
+            bits.fill(0);
+            for &edge in graph.edges(index) {
+                let written = graph.written(index, edge);
+                let killed = span(live, &written);
+                let successor = live.row(edge.to);
+                // An edge's writes kill only its own successor's bits.
+                for word in killed.clone() {
+                    bits[word] |= successor[word] & !live.mask(&written, word);
+                }
+                let (start, end) = (killed.start, killed.end);
+                for (bits, &successor) in bits[..start].iter_mut().zip(&successor[..start]) {
+                    *bits |= successor;
+                }
+                for (bits, &successor) in bits[end..].iter_mut().zip(&successor[end..]) {
+                    *bits |= successor;
+                }
+            }
             let reads = &graph.effects[index].reads;
-            let edges = graph.edges(index);
-            // Word `w` of a row depends only on word `w` of its successors' rows, so updating
-            // the row in place word by word equals updating it whole, a self-loop included.
-            for word in 0..live.words {
-                let mut bits = live.mask(reads, word);
-                for &edge in edges {
-                    let written = live.mask(&graph.written(index, edge), word);
-                    bits |= live.row(edge.to)[word] & !written;
-                }
-                let row = live.row_mut(index);
-                if row[word] != bits {
-                    row[word] = bits;
-                    changed = true;
-                }
+            for word in span(live, reads) {
+                bits[word] |= live.mask(reads, word);
+            }
+            let row = live.row_mut(index);
+            if *row != *bits {
+                row.copy_from_slice(&bits);
+                changed = true;
             }
         }
     }
@@ -726,16 +784,16 @@ impl LiveSets {
 ///
 /// Same analysis as [`live_tops`], kept per register instead of reduced to a top. `None` when
 /// the code does not decode or an operand, edge or loop header does not fit (the verifier
-/// rejects such code; emitted code always has sets).
+/// rejects such code), or when the sets would take more than [`MAX_SET_WORDS`] words.
 pub fn live_sets<C: LiveCode + ?Sized>(code: &C) -> Option<LiveSets> {
-    let (instructions, _, live) = solve(code)?;
+    let (instructions, _, live) = solve(code, MAX_SET_WORDS)?;
     finish_sets(&instructions, code.loops(), code.framesize(), live)
 }
 
-/// [`live_sets`] and [`live_tops`] from one solve: a recorder that asks for the sets reads
-/// the tops of the same code for its snapshots. The projections fail independently.
+/// [`live_sets`] and [`bounded_live_tops`] from one solve: a recorder that asks for the sets
+/// reads the tops of the same code for its snapshots. The projections fail independently.
 pub fn live_sets_and_tops<C: LiveCode + ?Sized>(code: &C) -> (Option<LiveSets>, Option<Vec<u16>>) {
-    let Some((instructions, graph, live)) = solve(code) else {
+    let Some((instructions, graph, live)) = solve(code, MAX_SET_WORDS) else {
         return (None, None);
     };
     let tops = top_table(code, &instructions, &graph, &live);
@@ -775,11 +833,12 @@ fn finish_sets(
 /// `FrameRet`); the callee `B-2` and the rest of the header stay. Fixed slots are always
 /// members. `None` exactly when [`live_sets`] is.
 pub fn collector_sets<C: LiveCode + ?Sized>(code: &C) -> Option<LiveSets> {
-    let (instructions, graph, live) = solve(code)?;
+    let (instructions, graph, live) = solve(code, MAX_SET_WORDS)?;
     collector_rows(code, &instructions, &graph, live)
 }
 
-/// Computes both maps a stack scan needs when the loaded unit has no live-top table.
+/// Computes both maps a stack scan needs when the loaded unit has no live-top table: the
+/// sets and [`bounded_live_tops`].
 ///
 /// They share the graph and its solved rows; compute the tops before modifying the rows
 /// for collection. The projections can fail independently (e.g. an invalid loop header
@@ -787,7 +846,7 @@ pub fn collector_sets<C: LiveCode + ?Sized>(code: &C) -> Option<LiveSets> {
 pub fn collector_sets_and_tops<C: LiveCode + ?Sized>(
     code: &C,
 ) -> (Option<LiveSets>, Option<Vec<u16>>) {
-    let Some((instructions, graph, live)) = solve(code) else {
+    let Some((instructions, graph, live)) = solve(code, MAX_SET_WORDS) else {
         return (None, None);
     };
     let tops = top_table(code, &instructions, &graph, &live);
@@ -853,7 +912,6 @@ fn collector_writes(ins: &Instruction, effects: &Effects, base: u32, row: &mut [
 /// in proportion to an unchecked product of bytecode size and local count.
 pub fn js_local_sets<C: LiveCode + ?Sized>(code: &C, cells: &[CellDesc]) -> Option<LiveSets> {
     const MAX_CODE_WORDS: usize = 64 * 1024;
-    const MAX_MASK_WORDS: usize = (8 * 1024 * 1024) / size_of::<u64>();
     let limit = code.nlocals();
     if limit == 0
         || limit > code.framesize()
@@ -865,10 +923,10 @@ pub fn js_local_sets<C: LiveCode + ?Sized>(code: &C, cells: &[CellDesc]) -> Opti
     let instructions = decode(code.words()).ok()?;
     let words = limit.div_ceil(64) as usize;
     let mask_words = instructions.len().checked_mul(words)?;
-    if mask_words > MAX_MASK_WORDS || code.loops().len() > instructions.len() {
+    if mask_words > MAX_SET_WORDS || code.loops().len() > instructions.len() {
         return None;
     }
-    let max_extras = (MAX_MASK_WORDS - mask_words) * size_of::<u64>() / size_of::<(usize, u64)>();
+    let max_extras = (MAX_SET_WORDS - mask_words) * size_of::<u64>() / size_of::<(usize, u64)>();
     for ins in &instructions {
         // These operations depend on a namespace or resumable frame, outside this analysis.
         // A method-lookup window reserves its middle word but doesn't actually write it;
@@ -1043,8 +1101,8 @@ mod tests {
     use abi::{Ins, Op};
 
     use super::{
-        Origin, collector_sets, collector_sets_and_tops, js_local_sets, live_sets, live_sets_and_tops,
-        live_tops, origins,
+        Origin, bounded_live_tops, collector_sets, collector_sets_and_tops, js_local_sets,
+        live_sets, live_sets_and_tops, live_tops, origins,
     };
     use crate::code::{
         CellDesc, CellSource, CodeFlags, CodeUnit, ExceptionEntry, Location, NameIdx, PositionEntry,
@@ -1097,6 +1155,22 @@ mod tests {
         );
         // r3 lives from pc 1 to pc 4; r2 from pc 2 to pc 3.
         assert_eq!(live_tops(&code), Some(vec![1, 4, 4, 4, 4, 1]));
+    }
+
+    #[test]
+    fn sets_past_the_budget_are_refused_and_tops_stay_exact() {
+        // 1103 rows of 1016 words (65_000 frame registers): more than `MAX_SET_WORDS`.
+        let mut words = vec![Ins::ad(Op::ENTER, 0, 0), Ins::ad(Op::LOAD_NONE, 2, 0)];
+        words.extend((0..1099).map(|_| Ins::ad(Op::LOAD_NONE, 3, 0)));
+        words.push(Ins::ad(Op::MOVE, 0, 2));
+        words.push(Ins::ad(Op::RETURN_NONE, 0, 0));
+        let code = unit(1, 65_000, words);
+        assert_eq!(live_sets(&code), None);
+        assert_eq!(collector_sets(&code), None);
+        assert_eq!(bounded_live_tops(&code), None);
+        let tops = live_tops(&code).expect("exact tops at any size");
+        // r2 lives from its write to the MOVE; each LOAD_NONE touches r3.
+        assert_eq!((tops[0], tops[1], tops[2], tops[1101], tops[1102]), (1, 3, 4, 3, 1));
     }
 
     #[test]

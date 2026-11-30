@@ -23,8 +23,9 @@
 //!   `MAKE_FUNCTION` and closures.
 //! - `decode`: encoded words back to instructions with typed fields (verifier, liveness).
 //! - `live`: register liveness and the live-top table the collector scans by
-//!   ([`live_tops`]; runtime code computes the table on demand),
-//!   and the per-instruction live-register sets ([`live_sets`]) over any [`LiveCode`].
+//!   ([`live_tops`]; runtime code computes the table on demand, [`bounded_live_tops`]),
+//!   and the per-instruction live-register sets ([`live_sets`]) over any [`LiveCode`], none
+//!   past [`MAX_SET_WORDS`].
 //! - `driver`: the `Compiler`, units and frame layout, scope entry, blocks (`BlockKind::With`
 //!   carries the context expression's location for exits on `return`/`break`/`continue`),
 //!   [`compile`].
@@ -97,8 +98,8 @@ pub use disasm::{
 };
 pub use driver::{Options, compile, compile_source, compile_with_options, compile_with_warnings};
 pub use live::{
-    LiveCode, LiveSets, Origin, Origins, collector_sets, collector_sets_and_tops, js_local_sets,
-    live_sets, live_sets_and_tops, live_tops, origins,
+    LiveCode, LiveSets, MAX_SET_WORDS, Origin, Origins, bounded_live_tops, collector_sets,
+    collector_sets_and_tops, js_local_sets, live_sets, live_sets_and_tops, live_tops, origins,
 };
 pub use verify::{VerifyError, verify};
 pub use warnings::preprocess_warnings;

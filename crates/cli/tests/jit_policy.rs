@@ -2,8 +2,9 @@
 //! module is being imported wait, a loop's first trip in its code's first activation waits, a
 //! loop over a chain of generators deeper than its trace is given up instead of being unrolled
 //! through side traces, code a running trace's helper calls records, a fresh code object at
-//! a dead one's address starts with none of its loop state, and a JavaScript loop whose hot
-//! count spreads over much allocation does not record.
+//! a dead one's address starts with none of its loop state, a JavaScript loop whose hot
+//! count spreads over much allocation does not record, and a loop in a module body too large
+//! for an anchor or for live sets is given up without recording.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -440,6 +441,70 @@ fn a_fresh_code_object_does_not_inherit_a_dead_ones_loop_state() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "47400\n");
     assert_eq!(stderr.matches(": loop ends").count(), 300, "every copy's loop ends alike: {stderr}");
     assert!(!stderr.contains("(blacklisted)"), "no copy inherits a blacklisting penalty: {stderr}");
+}
+
+/// A JavaScript module body declaring `classes` classes (two frame registers each, so its
+/// instructions are `WIDE` and its temporaries span the body) with a loop over their
+/// instances, then a hot loop in a function. Prints the sum, the hot loop's result and the
+/// instructions the module loop took (`null` without a counter).
+fn large_module(classes: usize) -> String {
+    let mut src = String::new();
+    for i in 0..classes {
+        src.push_str(&format!("class C{i} {{ get(k) {{ return k + {i}; }} }}\n"));
+    }
+    src.push_str("const cs = [");
+    for i in 0..classes {
+        src.push_str(&format!("C{i}, "));
+    }
+    src.push_str(
+        "];
+const code = require('x2:code');
+const before = code.instructions();
+let total = 0;
+for (let i = 0; i < cs.length; i++) total += new cs[i]().get(2);
+const spent = before == null ? null : code.instructions() - before;
+function hot(n) { let s = 0; for (let i = 0; i < n; i++) s += i & 3; return s; }
+console.log(total, hot(20000), spent);
+",
+    );
+    src
+}
+
+/// A loop in a module body of thousands of bindings costs what its iterations do: it is
+/// given up before any recording (its header cannot carry an anchor), and no analysis of the
+/// body grows with the square of its size. A hot loop in a function of the same module is
+/// still traced.
+#[test]
+fn a_loop_in_a_large_module_body_costs_its_iterations() {
+    let dir = scratch("large");
+    let mut spent = Vec::new();
+    // More classes than a script's loop threshold (1024 trips), so the module loop trips.
+    for classes in [2000_usize, 8000] {
+        let script = dir.join(format!("large{classes}.js"));
+        std::fs::write(&script, large_module(classes)).expect("write the script");
+        let (stdout, stderr) = trace_dump(&script);
+        let mut fields = stdout.split_whitespace();
+        let sum = 2 * classes + classes * (classes - 1) / 2;
+        assert_eq!(fields.next(), Some(sum.to_string().as_str()), "{stdout}");
+        assert_eq!(fields.next(), Some("30000"), "{stdout}");
+        spent.push(fields.next().and_then(|field| field.parse::<u64>().ok()));
+        assert!(
+            stderr.contains("anchor cannot be patched"),
+            "the module loop is given up at its first trip: {stderr}"
+        );
+        assert!(!stderr.contains("abort at pc"), "nothing is recorded to be aborted: {stderr}");
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.starts_with("[jit] summary trace") && line.contains("Loop at hot pc")),
+            "the function's loop is traced: {stderr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    // Four times the bindings and iterations: about four times the instructions, not sixteen.
+    if let [Some(small), Some(large)] = spent[..] {
+        assert!(large < 8 * small, "the loop's cost grows with the body's square: {small} then {large}");
+    }
 }
 
 #[test]

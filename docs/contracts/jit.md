@@ -304,7 +304,9 @@ code never see anchors. A loop whose header is an `UNPACK` of the iteration item
 word later (`ITER_NEXT` fuses the `UNPACK` and jumps past it), so that word is the loop's anchor.
 `patch_anchor` refuses code that has not run yet (its word 0 is still
 the lazy byte), `WIDE`-prefixed instructions and `YIELD`/`SEND` (their bodies read their own
-word).
+word). Those three never become anchors (`jit_api::anchor_refused`), so a root start there is
+blacklisted at its trip without recording, which could only fail at install (a module body
+or function of more than 256 registers has `WIDE` loop headers).
 
 ## 8. Slow paths, addresses, platform
 
@@ -758,7 +760,8 @@ module.
   render-loop trace stayed on the stack under all UI code, which then never compiled.
 - **Recording churn.** `mostly fallback` and `exception` (an entry of a function that raises
   with no handler in its frame) give an anchor up at their second occurrence in a row
-  (`QUICK_GIVE_UP`), and `empty trace` (and, for an entry, `raise out of the frame`) at once.
+  (`QUICK_GIVE_UP`), and `empty trace`, `no live sets` (a code too large for its live sets,
+  codegen.md §1.3.2) and, for an entry, `raise out of the frame` at once.
   Every code object has a failure budget: after
   `CODE_FAILURE_BUDGET` (12) given-up recordings (`PRODUCTIVE_FAILURE_BUDGET`, 48, once it has
   an installed trace) it starts no more recordings (root or side) until the next flush.

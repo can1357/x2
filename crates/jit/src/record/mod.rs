@@ -397,6 +397,10 @@ pub const FUSED_HEADER: &str = "loop header fused into its ITER_NEXT";
 /// transition per outer iteration).
 pub const ENTERS_INNER_TRACE: &str = "outer loop runs into its inner loop's trace";
 
+/// Why a recording entering a code without live sets ends: the analysis refuses it, or it is
+/// too large for one (`compiler::MAX_SET_WORDS`). The engine gives such a start up at once.
+pub const NO_LIVE_SETS: &str = "no live sets";
+
 /// `FrameData` flag bit 15 (jit-ir.md §5.2) marking an inlined `CONT` frame.
 ///
 /// Its return word has `FrameKind::Cont` and the other flag bits are its `FrameInfo` flags.
@@ -597,7 +601,7 @@ struct InlineFrame {
     /// The caller's code.
     caller_code: Gc<Code>,
     /// Live sets of the caller's code.
-    caller_live: LiveSets,
+    caller_live: std::sync::Arc<LiveSets>,
     /// The caller's base in the slot map.
     caller_baseslot: usize,
     /// The caller's BASE.
@@ -721,7 +725,7 @@ pub struct Recorder {
     /// The loop frame's code.
     code: Gc<Code>,
     /// Live sets of `code`.
-    live: LiveSets,
+    live: std::sync::Arc<LiveSets>,
     /// Whether a collection can clear eligible JS fixed slots in this VM.
     prune_js_locals: bool,
     /// Eligible fixed slots of the physical root, zero when that code has no mask.
@@ -6946,12 +6950,12 @@ fn js_local_row(prune: bool, code: &Code, pc: u32) -> Option<(&LiveSets, usize)>
     Some((sets, sets.row_containing(pc)?))
 }
 
-/// The live sets of `code` (a code the recording enters), from the code's own cache.
+/// The live sets of `code` (a code the recording enters), shared with the code's own cache.
 ///
 /// # Errors
-/// `no live sets` when the analysis refuses the code.
-fn live_of(code: Gc<Code>) -> RecResult<LiveSets> {
-    code.live_sets().cloned().ok_or(Abort("no live sets"))
+/// [`NO_LIVE_SETS`] when the analysis refuses the code.
+fn live_of(code: Gc<Code>) -> RecResult<std::sync::Arc<LiveSets>> {
+    code.shared_live_sets().ok_or(Abort(NO_LIVE_SETS))
 }
 
 /// Distance to the bound of a taken relational latch on two immediate integers. This is a shaping hint,

@@ -268,8 +268,13 @@ live tops per instruction instead of reduced to a top. `LiveCode` is the read-on
 analysis needs (canonical words, `nlocals`, `framesize`, exception table, loop headers, and
 `function_spec(k)` for `MAKE_FUNCTION`'s spec constant); `CodeUnit` implements it, and the
 runtime wraps a loaded `Code` (`canon()`, `exceptions()`, `loops()`, `function_spec` over
-`consts()`) to implement it for the recorder and `_x2.live_sets`. `None` only for code the
-verifier rejects.
+`consts()`) to implement it for the recorder and `_x2.live_sets`. `None` for code the
+verifier rejects, and for code whose sets would exceed `MAX_SET_WORDS` words (8 MiB):
+instructions times temporaries grows with the square of a body whose temporaries live across
+it (a module binding thousands of classes, a display of thousands of calls). Such a code's
+collector sets and computed live tops (`bounded_live_tops`) are absent as well: the collector
+scans its whole frame, and the recorder gives its loops up (`no live sets`). The runtime keeps
+the sets shared (`Code::shared_live_sets`): a recording holds them without copying them.
 
 - Row `i` (`LiveSets::pc(i)` is the instruction's first word, the `WIDE` prefix for a wide
   instruction; `index_of(pc)` maps back) is the set **live on entry**: every fixed slot

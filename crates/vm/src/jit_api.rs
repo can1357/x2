@@ -642,14 +642,23 @@ pub fn patch_baseline_anchor(code: Gc<Code>, offset: u32) -> Result<u8, PatchErr
     patch_byte(code, offset, JBASE)
 }
 
+/// Why the instruction at word `offset` of `code` can never carry an anchor, whatever runs
+/// before: a `WIDE`-prefixed one, or a `YIELD` or `SEND`. `None` when it may. An engine asks
+/// before it records a trace that would anchor there.
+pub fn anchor_refused(code: Gc<Code>, offset: u32) -> Option<PatchError> {
+    match code.canon().get(offset as usize)?.op() {
+        Some(Op::WIDE | Op::WIDE32) => Some(PatchError::Wide),
+        Some(Op::YIELD | Op::SEND) => Some(PatchError::Unsupported),
+        _ => None,
+    }
+}
+
 fn patch_byte(code: Gc<Code>, offset: u32, byte: u8) -> Result<u8, PatchError> {
-    let Some(&canonical) = code.canon().get(offset as usize) else {
+    if offset as usize >= code.canon().len() {
         return Err(PatchError::NotAnAnchor);
-    };
-    match canonical.op() {
-        Some(Op::WIDE | Op::WIDE32) => return Err(PatchError::Wide),
-        Some(Op::YIELD | Op::SEND) => return Err(PatchError::Unsupported),
-        _ => {}
+    }
+    if let Some(refused) = anchor_refused(code, offset) {
+        return Err(refused);
     }
     let word = code.at(offset).cast_mut();
     // SAFETY: `offset` is an instruction start inside the execution copy (a loop header or

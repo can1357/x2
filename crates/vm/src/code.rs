@@ -766,8 +766,9 @@ struct Analyses {
     /// Fixed-slot collector/snapshot mask for eligible JS functions. Don't reserve a full
     /// LiveSets in the analysis block of every Python code object.
     js_locals: OnceCell<Option<Box<LiveSets>>>,
-    /// The live-register sets ([`Code::live_sets`]), for the JIT's recorder.
-    live: OnceCell<Option<LiveSets>>,
+    /// The live-register sets ([`Code::live_sets`]), for the JIT's recorder, which keeps
+    /// them while it records the code ([`Code::shared_live_sets`]).
+    live: OnceCell<Option<std::sync::Arc<LiveSets>>>,
     /// The twin [`new_twin`] made of this code (ADR 0181), or `None`; traced with the code.
     twin: ValueCell,
     /// The compiled source of a copy with only `co_names` changed (ADR 0181).
@@ -1784,7 +1785,7 @@ impl Code {
         if self.live_tops_narrow.len.get() == 0 && (pc as usize) < self.canon_len() {
             self.analyses()
                 .tops
-                .get_or_init(|| compiler::live_tops(&CodeLive(self)));
+                .get_or_init(|| compiler::bounded_live_tops(&CodeLive(self)));
         }
         // The table exists now, so the lookup answers.
         self.known_live_top(pc).unwrap_or_else(|| self.framesize())
@@ -1973,21 +1974,28 @@ impl Code {
     }
 
     /// The per-instruction live-register sets (`compiler::live_sets`), computed on first use
-    /// and kept with the code; `None` when the analysis refuses the code.
+    /// and kept with the code; `None` when the analysis refuses the code (or it is too large
+    /// for one, `compiler::MAX_SET_WORDS`).
     pub fn live_sets(&self) -> Option<&LiveSets> {
+        self.live_sets_cell().as_deref()
+    }
+
+    /// [`Self::live_sets`], shared: a recording keeps them without copying them.
+    pub fn shared_live_sets(&self) -> Option<std::sync::Arc<LiveSets>> {
+        self.live_sets_cell().clone()
+    }
+
+    fn live_sets_cell(&self) -> &Option<std::sync::Arc<LiveSets>> {
         let analyses = self.analyses();
-        analyses
-            .live
-            .get_or_init(|| {
-                // The recorder's snapshots read the tops too: project both from one solve.
-                if self.live_tops_narrow.len.get() == 0 && analyses.tops.get().is_none() {
-                    let (sets, tops) = compiler::live_sets_and_tops(&CodeLive(self));
-                    let _ = analyses.tops.set(tops);
-                    return sets;
-                }
-                compiler::live_sets(&CodeLive(self))
-            })
-            .as_ref()
+        analyses.live.get_or_init(|| {
+            // The recorder's snapshots read the tops too: project both from one solve.
+            if self.live_tops_narrow.len.get() == 0 && analyses.tops.get().is_none() {
+                let (sets, tops) = compiler::live_sets_and_tops(&CodeLive(self));
+                let _ = analyses.tops.set(tops);
+                return sets.map(std::sync::Arc::new);
+            }
+            compiler::live_sets(&CodeLive(self)).map(std::sync::Arc::new)
+        })
     }
 
     /// What wrote each temporary on every path to each instruction (`compiler::origins`),

@@ -12,7 +12,7 @@ use abi::{CmpFlags, CommonConst, Ins, Op, Operands, Role, SiteKind, Wide};
 use fast_hash::FastSet;
 
 use crate::code::{CellSource, CodeFlags, CodeUnit, Constant, IterSite, NameIdx, PositionEntry};
-use crate::live::live_sets;
+use crate::live::{LiveSets, live_sets};
 use crate::opflags::{
     FORMAT_HAS_SPEC, IMPORT_EAGER, IMPORT_LAZY, IMPORT_LEVEL_SHIFT, IMPORT_MODE_MASK,
     JS_BINOP_K_LEFT, JS_BR_CMP_CONST, JS_BR_CMP_CONST_LEFT, JS_BR_CMP_MAX, JS_BR_CMP_SENSE_BIT,
@@ -371,13 +371,26 @@ fn write_live_unit(out: &mut String, code: &CodeUnit) -> fmt::Result {
         "  nlocals={} framesize={}",
         code.nlocals, code.framesize
     )?;
-    let sets = live_sets(code).expect("emitted code has live sets");
+    match live_sets(code) {
+        Some(sets) => write_live_rows(out, code, &sets)?,
+        // Past the analysis budget (`MAX_SET_WORDS`).
+        None => out.push_str("  (no live sets)\n"),
+    }
+    for child in &code.children {
+        out.push('\n');
+        write_live_unit(out, child)?;
+    }
+    Ok(())
+}
+
+/// The rows and loop headers of `sets`, the live sets of `code`.
+fn write_live_rows(out: &mut String, code: &CodeUnit, sets: &LiveSets) -> fmt::Result {
     for index in 0..sets.len() {
         let pc = sets.pc(index) as usize;
         let word = code.code[pc + code.code[pc].prefix_words()];
         let op = word.op().expect("live sets require valid bytecode");
         write!(out, "  {pc:5}  {:<24} ", op.name())?;
-        write_temporaries(out, &sets, index)?;
+        write_temporaries(out, sets, index)?;
         out.push('\n');
     }
     if !sets.loop_headers().is_empty() {
@@ -385,13 +398,9 @@ fn write_live_unit(out: &mut String, code: &CodeUnit) -> fmt::Result {
         for (i, &(pc, index)) in sets.loop_headers().iter().enumerate() {
             separator(out, i);
             write!(out, "{pc} ")?;
-            write_temporaries(out, &sets, index)?;
+            write_temporaries(out, sets, index)?;
         }
         out.push('\n');
-    }
-    for child in &code.children {
-        out.push('\n');
-        write_live_unit(out, child)?;
     }
     Ok(())
 }
