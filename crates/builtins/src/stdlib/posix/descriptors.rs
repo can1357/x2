@@ -545,20 +545,34 @@ fn waitstatus_to_exitcode(rt: &mut Rt, _: Value, args: &[Value], names: Value) -
 fn waitpid(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let pid = fd(rt, args[0])? as libc::pid_t;
     let options = fd(rt, args[1])?;
+    let reap = || {
+        let mut child_status = 0;
+        // SAFETY: child_status is valid writable storage; pid/options are scalar.
+        let result = unsafe { libc::waitpid(pid, &raw mut child_status, options) };
+        if result < 0 {
+            Err(release::errno())
+        } else {
+            Ok((result, child_status))
+        }
+    };
     // PEP 475: an interrupted wait runs signal handlers (which may raise) and retries.
-    let waited = if let Some(signal) = release::interrupt_signal(rt) {
+    let waited = if options & libc::WNOHANG != 0 {
+        // A probe returns at once: releasing the GIL around it would only let another thread
+        // take it (ADR 0211). `multiprocessing` probes every child at each process start and
+        // in its worker handler's loop.
+        loop {
+            match reap() {
+                Err(libc::EINTR) => {
+                    // SAFETY: native calls run on their VmThread's runtime.
+                    unsafe { VmThread::from_rt(rt) }.service_poll()?;
+                }
+                done => break done,
+            }
+        }
+    } else if let Some(signal) = release::interrupt_signal(rt) {
         release::wait_pid_interruptible(rt, pid, options, &signal)?
     } else {
-        release::syscall(rt, || {
-            let mut child_status = 0;
-            // SAFETY: child_status is valid writable storage; pid/options are scalar.
-            let result = unsafe { libc::waitpid(pid, &raw mut child_status, options) };
-            if result < 0 {
-                Err(release::errno())
-            } else {
-                Ok((result, child_status))
-            }
-        })?
+        release::syscall(rt, reap)?
     };
     let (child, child_status) =
         waited.map_err(|errno| os_error(rt, errno, Value::NONE, Value::NONE))?;

@@ -255,6 +255,45 @@ pub(super) fn sock_call<T: Send>(
     }
 }
 
+/// Caller flags under which a `MSG_DONTWAIT` attempt is not the call itself made early:
+/// `MSG_WAITALL` would return short, and a `MSG_PEEK` loop consumes nothing, so holding the
+/// GIL across it could keep a producer thread of this process waiting.
+const NOT_QUICK: c_int = libc::MSG_PEEK | libc::MSG_WAITALL;
+
+/// Whether `send` honours `MSG_DONTWAIT` on a blocking socket. Darwin's does not when the
+/// send buffer has no room at all (it waits, for stream and datagram sockets alike), so a
+/// quick attempt there could block with the GIL held while the draining thread waits for it:
+/// `sendall` chunks then take the released path only.
+const SEND_DONTWAIT: bool = !cfg!(target_vendor = "apple");
+
+/// [`call_ex`] for a receive or a send that `MSG_DONTWAIT` makes non-blocking (ADR 0211).
+/// When the socket would wait (blocking, or with a timeout) and `flags` allow it, the call is
+/// first made with `MSG_DONTWAIT` and the GIL held: data already there is received, and room
+/// already there filled, without letting another thread take the GIL for a call that cannot
+/// block. Its error is the call's (a pending error such as `ECONNRESET` is reported once, so
+/// it is never retried); only when it would block (or was interrupted) does the call go
+/// through [`call_ex`] as before, with the GIL released for the readiness wait and the call.
+/// `attempt` receives the descriptor and the flags to add to its own.
+fn call_quick<T: Send>(
+    rt: &mut Rt,
+    sock: &Socket,
+    writing: bool,
+    timeout: i64,
+    flags: c_int,
+    mut attempt: impl FnMut(c_int, c_int) -> Result<T, c_int> + Send,
+) -> PyResult<Result<T, Failure>> {
+    let descriptor = sock.fd.get();
+    if timeout != 0 && flags & NOT_QUICK == 0 && descriptor >= 0 {
+        match attempt(descriptor, libc::MSG_DONTWAIT) {
+            Ok(value) => return Ok(Ok(value)),
+            Err(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {}
+            Err(libc::EINTR) => check_signals(rt)?,
+            Err(code) => return Ok(Err(Failure::Errno(code))),
+        }
+    }
+    call_ex(rt, sock, writing, false, timeout, |fd| attempt(fd, 0))
+}
+
 /// Pins a `w*` argument before converting flags/count. Only acquisition errors
 /// are translated to the socket method's `TypeError`; conversion and syscall
 /// errors inside the pin propagate unchanged.
@@ -838,11 +877,15 @@ fn recv(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let size = buffer_size(rt, args[0], "recv")?;
     let flags = flags_argument(rt, args, 1)?;
     let mut data = receive_buffer(rt, size)?;
-    let count = sock_call(rt, sock, false, |fd| {
+    let timeout = sock.timeout.get();
+    let count = call_quick(rt, sock, false, timeout, flags, |fd, quick| {
         let spare = data.spare_capacity_mut();
         // SAFETY: spare is writable for size bytes; recv initializes the bytes it reports.
-        release::check_size(unsafe { libc::recv(fd, spare.as_mut_ptr().cast(), size, flags) })
-    })?;
+        release::check_size(unsafe {
+            libc::recv(fd, spare.as_mut_ptr().cast(), size, flags | quick)
+        })
+    })?
+    .map_err(|failure| failure.raise(rt))?;
     // SAFETY: recv initialized count <= size bytes of the reserved storage.
     unsafe { data.set_len(count) };
     bytes::from_bytes(rt, &data)
@@ -853,7 +896,8 @@ fn recvfrom(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let size = buffer_size(rt, args[0], "recvfrom")?;
     let flags = flags_argument(rt, args, 1)?;
     let mut data = receive_buffer(rt, size)?;
-    let (count, address) = sock_call(rt, sock, false, |fd| {
+    let timeout = sock.timeout.get();
+    let (count, address) = call_quick(rt, sock, false, timeout, flags, |fd, quick| {
         let mut address = SockAddr::empty();
         let spare = data.spare_capacity_mut();
         // SAFETY: spare is writable for size bytes and address is writable sockaddr storage.
@@ -862,13 +906,14 @@ fn recvfrom(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
                 fd,
                 spare.as_mut_ptr().cast(),
                 size,
-                flags,
+                flags | quick,
                 address.as_mut_ptr(),
                 &raw mut address.len,
             )
         };
         release::check_size(result).map(|count| (count, address))
-    })?;
+    })?
+    .map_err(|failure| failure.raise(rt))?;
     // SAFETY: recvfrom initialized count <= size bytes of the reserved storage.
     unsafe { data.set_len(count) };
     let data = bytes::from_bytes(rt, &data)?;
@@ -907,10 +952,10 @@ fn recv_into(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult
             requested as usize
         };
         let timeout = sock.timeout.get();
-        call_ex(rt, sock, false, false, timeout, |fd| {
+        call_quick(rt, sock, false, timeout, flags, |fd, quick| {
             // SAFETY: output is writable for its length, which bounds `length`.
             release::check_size(unsafe {
-                libc::recv(fd, output.as_mut_ptr().cast(), length, flags)
+                libc::recv(fd, output.as_mut_ptr().cast(), length, flags | quick)
             })
         })
     })?;
@@ -950,7 +995,7 @@ fn recvfrom_into(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyRe
             requested as usize
         };
         let timeout = sock.timeout.get();
-        call_ex(rt, sock, false, false, timeout, |fd| {
+        call_quick(rt, sock, false, timeout, flags, |fd, quick| {
             let mut address = SockAddr::empty();
             // SAFETY: output is writable for its length, which bounds `length`, and address
             // is writable sockaddr storage.
@@ -959,7 +1004,7 @@ fn recvfrom_into(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyRe
                     fd,
                     output.as_mut_ptr().cast(),
                     length,
-                    flags,
+                    flags | quick,
                     address.as_mut_ptr(),
                     &raw mut address.len,
                 )
@@ -1010,7 +1055,11 @@ fn sendall(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 /// The loop of CPython's `sock_sendall`: one deadline for the whole send, and signal handlers
-/// run between chunks (a send interrupted by a signal may succeed partially).
+/// run between chunks (a send interrupted by a signal may succeed partially). Each chunk is
+/// first offered with the GIL held ([`call_quick`]) where `send` honours `MSG_DONTWAIT`
+/// ([`SEND_DONTWAIT`]): a partial quick send only shortens what the loop sends next. A single
+/// `send` stays a single blocking call, since a quick attempt could return short where the
+/// blocking call sends everything.
 fn send_all(rt: &mut Rt, sock: &Socket, data: RawSlice, flags: c_int) -> PyResult<()> {
     let timeout = sock.timeout.get();
     let deadline = (timeout > 0)
@@ -1026,7 +1075,18 @@ fn send_all(rt: &mut Rt, sock: &Socket, data: RawSlice, flags: c_int) -> PyResul
             None => timeout,
         };
         let rest = data.suffix(offset);
-        match send_once(rt, sock, rest, flags, interval)? {
+        let send = move |fd, quick| {
+            // SAFETY: the caller holds the contiguous export pinned until the call returns.
+            release::check_size(unsafe {
+                libc::send(fd, rest.as_ptr().cast(), rest.nbytes(), flags | quick)
+            })
+        };
+        let sent = if SEND_DONTWAIT {
+            call_quick(rt, sock, true, interval, flags, send)?
+        } else {
+            call_ex(rt, sock, true, false, interval, move |fd| send(fd, 0))?
+        };
+        match sent {
             Ok(count) => offset += count,
             Err(failure) => return Err(failure.raise(rt)),
         }

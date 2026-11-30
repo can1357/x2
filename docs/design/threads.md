@@ -189,10 +189,11 @@ code or a C scope still addresses the same block after any number of hand-offs.
 created, so a daemon thread that hangs in it after teardown never touches freed memory.
 
 ```text
-Gil { state: Mutex<GilState>, cond: Condvar, switched: Condvar,
+Gil { state: Mutex<GilState>, cond: Condvar, switched: Condvar, handed: Condvar,
       interval_us: AtomicU64, eval_breaker: *const AtomicU32, code_epoch: AtomicU64 }
 GilState { locked: bool, holder: *const ThreadState, switches: u64, waiting: u32,
-           finalizing: bool, main: *const ThreadState }
+           finalizing: bool, main: *const ThreadState, releases: u64,
+           starving: *const ThreadState }
 ```
 
 The algorithm is CPython's (`Python/ceval_gil.c` `take_gil`/`drop_gil`, `FORCE_SWITCHING` on):
@@ -229,6 +230,22 @@ paths are unchanged until a second thread exists.
   next safepoint; forced switching hands it to a waiter. That gives CPython's ~5 ms latency and its
   convoy behaviour (CPU-bound threads alternate per interval; an I/O-bound thread waits at most one
   interval plus one poll).
+- **Hand-over after a lost race (ADR 0211):** a thread that releases around a system call that
+  returns at once takes the GIL back before a woken waiter runs, and can win every race until the
+  interval ends. A waiter that has been away from the GIL (its last release was not forced and
+  lay at least `SLEEPER`, 30 µs, before the race it lost: it waited in a call, for I/O or
+  another thread, or for the GIL since), was woken for a release (`GilState::releases` moved
+  while it waited) and finds the GIL taken again becomes
+  `starving` (one at a time, plain takes only); the
+  next release (`unlock`) does not free the GIL but makes the starving thread its holder, counts
+  the switch and signals it on the `handed` condition variable it waits on. The releaser's own
+  re-take then waits like any other. A thread that takes the GIL another way clears its own
+  `starving`; finalization never hands the GIL to a thread other than the main one. So a waiter
+  that has been away for `SLEEPER` waits at most for the holder's next release after that, not
+  for the switch interval. A thread that only released around a call that returned at once (a
+  readiness poll that found data) is not handed the GIL until it has waited `SLEEPER` more, and a
+  preempted one never: otherwise two such threads take turns at every system call, each switch
+  costing a wake-up with no Python running.
 - **Deferred drop:** the holder does not drop for `POLL_GIL` while it records a JIT or `--record`
   trace (bounded by the recorder's length limits); it drops at the first poll after the recording
   ends.
@@ -400,11 +417,11 @@ Mandatory (another thread may be what the call waits for; without a release the 
 | `_thread` | lock/RLock acquire, `_acquire_restore`, handle join, `_shutdown` (`thread.rs`) | no (wait word) | done (batch B) |
 | `_queue` | `SimpleQueue.get` (`queue.rs`) | no | done (batch B) |
 | `time` | `sleep` (`time.rs`) | no | done (batch B) |
-| `_socket` | readiness `poll` and every attempt of `call_ex` (`socket/object.rs`: `accept4`/`accept`, `connect`, `recv`, `recvfrom`, `recv_into`/`recvfrom_into`, `send`/`sendall`/`sendto`), `sendmsg`/`recvmsg(_into)` (`socket/message.rs`), `getaddrinfo` (`socket/address.rs`), `getnameinfo`, `gethostbyname(_ex)`/`gethostbyaddr` (`socket/resolver.rs`, serialized by a process-wide netdb lock inside the release, CPython's `USE_GETHOSTBYNAME_LOCK`), `close`, `shutdown`, `_socket.close` | `*_into`: pinned writable view; sends: pinned view | done |
+| `_socket` | readiness `poll` and every attempt of `call_ex` (`socket/object.rs`: `accept4`/`accept`, `connect`, `recv`, `recvfrom`, `recv_into`/`recvfrom_into`, `send`/`sendall`/`sendto`); a receive, or a `sendall` chunk, on a socket that would wait is first tried with `MSG_DONTWAIT` holding the GIL (`call_quick`, ADR 0211; not with `MSG_PEEK`/`MSG_WAITALL`), `sendmsg`/`recvmsg(_into)` (`socket/message.rs`), `getaddrinfo` (`socket/address.rs`), `getnameinfo`, `gethostbyname(_ex)`/`gethostbyaddr` (`socket/resolver.rs`, serialized by a process-wide netdb lock inside the release, CPython's `USE_GETHOSTBYNAME_LOCK`), `close`, `shutdown`, `_socket.close` | `*_into`: pinned writable view; sends: pinned view | done |
 | `select` | `select` (`select.rs`), `poll` (`select/poll.rs`; `running` flag kept), `kqueue.control` (`select/kqueue.rs`), `epoll.poll` (`select/epoll.rs`) | no (Rust-owned arrays) | done |
 | `posix`/`_io` | `open`, `read`, `write`, `close`, `fstat`, `fsync`, `ftruncate` (`posix/fd.rs`), `FileIO.read`/`readall`/`readinto`/`write`/`truncate` (`io/file.rs`), `pread`/`pwrite`/`readv`/`writev`/`preadv(2)`/`pwritev(2)`/`readinto`/`sendfile`/`lockf`/`closerange` (`posix/vectored.rs`), `dup2`, `truncate`, `stat`/`lstat`, `statvfs`, `mkfifo`/`mknod`, `listdir`/`opendir`, `mkdir`/`unlink`/`rmdir`/`rename`/`replace`/`link`/`symlink`, `sync`, Linux `splice`/`copy_file_range`/`fdatasync`/`posix_fallocate`/`posix_fadvise`/`eventfd_*` | reads into Rust buffers or pinned views; writes: pinned views | done; `scandir` iteration stays under the GIL (its directory handle has no lock) |
 | buffered/text I/O | lock waits (§5.4) | no | done |
-| processes | `waitpid`, `wait`/`wait3`/`wait4`/`waitid` (`posix/process.rs`), `system`, `posix_spawn(p)` (`posix/spawn.rs`; `environ` copied under the GIL first; CPython keeps the GIL here, releasing is harmless) | no | done; `_posixsubprocess.fork_exec` keeps the GIL around `fork`, as CPython |
+| processes | `waitpid` (not with `WNOHANG`, which cannot block: ADR 0211), `wait`/`wait3`/`wait4`/`waitid` (`posix/process.rs`), `system`, `posix_spawn(p)` (`posix/spawn.rs`; `environ` copied under the GIL first; CPython keeps the GIL here, releasing is harmless) | no | done; `_posixsubprocess.fork_exec` keeps the GIL around `fork`, as CPython |
 | `signal` | `pause`, `sigwait` (`signal.rs`), `sigwaitinfo`/`sigtimedwait` (`signal/linux.rs`) | no | done |
 | `_multiprocessing` | `SemLock.acquire` (`multiprocessing.rs`; macOS polls `sem_trywait` in released steps, re-taking the GIL for signal checks) | no | done |
 | `fcntl` | `fcntl` (incl. `F_SETLKW`), `ioctl`, `flock`, `lockf` (`fcntl.rs`) | mutable `ioctl` buffer: pinned | done |

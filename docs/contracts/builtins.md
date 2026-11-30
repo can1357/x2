@@ -333,6 +333,12 @@ registered as `select`. They serve CPython's unchanged `socket.py`, `selectors.p
   each attempt). New descriptors are close-on-exec. `__del__` emits
   `ResourceWarning: unclosed <repr>` with the socket as source, then closes; payload `Drop`
   closes a descriptor no finalizer closed.
+- A receive (`recv`, `recvfrom`, `recv_into`, `recvfrom_into`) or a `sendall` chunk on a socket
+  that would wait (blocking or timeout mode) and without `MSG_PEEK`/`MSG_WAITALL` is first tried
+  once with `MSG_DONTWAIT` while the GIL is held (`call_quick`, ADR 0211): its result or error
+  is the call's; only "would block" goes on to the released path below. A single `send`,
+  `sendto`, `sendmsg`, `accept` and `connect` always take the released path, and so do
+  `sendall` chunks on macOS, whose `send` can wait despite `MSG_DONTWAIT`.
 - Every blocking call (the readiness `poll` and each attempt) runs with the GIL released
   (`stdlib/release.rs`, docs/design/threads.md §5) and retries `EINTR` after
   `VmThread::service_poll` (signal handlers may raise), recomputing the remaining timeout and

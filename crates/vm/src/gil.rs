@@ -53,7 +53,24 @@ thread_local! {
     /// The code epoch this OS thread last synchronised its instruction stream to.
     #[cfg(target_arch = "x86_64")]
     static SEEN_EPOCH: Cell<u64> = const { Cell::new(0) };
+    /// When this OS thread last released a GIL ([`Gil::release`]); `None` before its first
+    /// release.
+    #[cfg(not(target_os = "emscripten"))]
+    static RELEASED_AT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
+
+/// How long a thread must have been away from the GIL since its last voluntary release (in the
+/// system call it released around, then waiting to take the GIL back) before losing a race for
+/// it makes the next release hand the GIL to it (ADR 0211): longer than a system call that
+/// does not block takes, and shorter than a wait for another thread or process to answer.
+/// Measured when the race is lost, not when the take starts: a thread whose call returned at
+/// once (a read that found data) and that then waits while another thread keeps winning the
+/// races (one looping on readiness polls that find the same unread data) gets the GIL after
+/// this long, instead of after a switch interval; and a thread just handed the GIL that loops
+/// on such calls cannot keep it from the thread doing the work. A thread preempted by a forced
+/// release is never handed the GIL.
+#[cfg(not(target_os = "emscripten"))]
+const SLEEPER: Duration = Duration::from_micros(30);
 
 /// The thread state the calling OS thread runs, or null.
 #[inline]
@@ -383,6 +400,12 @@ struct GilState {
     /// A waiter from another binding waited past a switch interval and requested a handover
     /// (ADR 0205); cleared when another binding acquires or no waiters remain.
     handover_requested: bool,
+    /// Releases so far, hand-overs included: a waiter that saw one happen and still finds the
+    /// GIL taken lost the race for it to a thread that took it straight back.
+    releases: u64,
+    /// The waiter that lost such a race (its thread state's address), 0 when none did: the next
+    /// release hands the GIL to it directly instead of freeing it (ADR 0211).
+    starving: usize,
 }
 
 /// The lock an interpreter's GIL is joined to ([`Gil::join`]): the C API lock of ADR 0113.
@@ -405,6 +428,8 @@ pub struct Gil {
     released: Condvar,
     /// Signalled when a thread took the GIL: forced switching waits for it.
     switched: Condvar,
+    /// Where [`GilState::starving`] waits: signalled when a release hands it the GIL.
+    handed: Condvar,
     /// `sys.getswitchinterval()` in microseconds.
     interval_us: AtomicU64,
     /// The interpreter's poll word, where a waiting thread asks the holder to drop the GIL.
@@ -433,9 +458,12 @@ impl Gil {
                 pinned_token: 0,
                 pin_count: 0,
                 handover_requested: false,
+                releases: 0,
+                starving: 0,
             }),
             released: Condvar::new(),
             switched: Condvar::new(),
+            handed: Condvar::new(),
             interval_us: AtomicU64::new(DEFAULT_INTERVAL_US),
             eval_breaker: AtomicPtr::new(null_mut()),
             joined: AtomicPtr::new(null_mut()),
@@ -459,9 +487,12 @@ impl Gil {
                 pinned_token: 0,
                 pin_count: 0,
                 handover_requested: false,
+                releases: 0,
+                starving: 0,
             }),
             released: Condvar::new(),
             switched: Condvar::new(),
+            handed: Condvar::new(),
             interval_us: AtomicU64::new(DEFAULT_INTERVAL_US),
             eval_breaker: AtomicPtr::new(null_mut()),
             joined: AtomicPtr::new(null_mut()),
@@ -712,10 +743,7 @@ impl Gil {
         drop(guard);
         let result = inspect(holder);
         let mut guard = self.lock();
-        guard.locked = false;
-        if guard.waiting > 0 {
-            self.released.notify_one();
-        }
+        self.unlock(&mut guard);
         drop(guard);
         Some(result)
     }
@@ -779,13 +807,27 @@ impl Gil {
                 let remaining = interval
                     .saturating_sub(wait_start.elapsed())
                     .max(Duration::from_micros(1));
-                let (next, _timeout) = self
-                    .released
+                let seen = guard.releases;
+                let starving = guard.starving == me;
+                let signal = if starving {
+                    &self.handed
+                } else {
+                    &self.released
+                };
+                let (next, _timeout) = signal
                     .wait_timeout(guard, remaining)
                     .unwrap_or_else(PoisonError::into_inner);
                 guard = next;
+                if starving && guard.locked && guard.holder == me {
+                    // A release handed the GIL to this thread (`unlock`), which counted the
+                    // switch: it is taken, by this thread, already.
+                    break;
+                }
                 if guard.finalizing && me != guard.main {
                     guard.waiting -= 1;
+                    if guard.starving == me {
+                        guard.starving = 0;
+                    }
                     if guard.waiting == 0 && guard.handover_requested {
                         guard.handover_requested = false;
                         self.handover_pending.store(false, Ordering::Release);
@@ -796,8 +838,27 @@ impl Gil {
                 if !blocked(&guard) {
                     break;
                 }
+                // Woken for a release, this thread found the GIL taken again, typically by
+                // the thread that released it around a short system call. Such a thread can
+                // win every race until the switch interval forces a switch; instead, once this
+                // one has been away from the GIL for `SLEEPER` since its last voluntary
+                // release (blocked in a call, or waiting here), the next release hands the GIL
+                // to it (ADR 0211).
+                if token == 0
+                    && !starving
+                    && guard.starving == 0
+                    && guard.releases != seen
+                    && RELEASED_AT
+                        .with(Cell::get)
+                        .is_some_and(|at| at.elapsed() >= SLEEPER)
+                {
+                    guard.starving = me;
+                }
             }
             guard.waiting -= 1;
+            if guard.starving == me {
+                guard.starving = 0;
+            }
         }
         let binding_changed = token != 0 && guard.holder_token != token;
         guard.locked = true;
@@ -837,20 +898,15 @@ impl Gil {
             unsafe { (*joined).lock.release(state, forced) };
         }
         HOLDS.with(|holds| holds.set(false));
+        // A forced release is a preemption, not a wait: the thread wants the GIL back at once,
+        // and handing it over would bring CPython's convoy back (a CPU-bound thread taking the
+        // GIL from an I/O-bound one at each of its system calls).
+        #[cfg(not(target_os = "emscripten"))]
+        RELEASED_AT.with(|at| at.set((!forced).then(Instant::now)));
         let me = state.addr();
         let mut guard = self.lock();
         self.eval_breaker.store(null_mut(), Ordering::Release);
-        guard.locked = false;
-        // Every thread that waits on `released` counted itself in `waiting` in the same
-        // critical section where it saw `locked`, before waiting, and uncounts itself only
-        // under this mutex after its wait: with `waiting == 0` here, no thread waits or is
-        // about to, so no wakeup is lost by skipping the notify (a futex wake syscall).
-        // While pinned (`pin_count > 0`), any waiter on this lock belongs to another binding
-        // that cannot acquire until `pin_count` returns to 0 (same-binding threads serialize on
-        // their own GIL before taking this lock). Skip waking them so they do not spin.
-        if guard.waiting > 0 && guard.pin_count == 0 {
-            self.released.notify_one();
-        }
+        self.unlock(&mut guard);
         // Never block in forced handover while pinned: the only waiters may belong to other
         // bindings that cannot acquire until the pinning thread restores and unpins.
         if forced && guard.pin_count == 0 && guard.waiting > 0 && guard.holder == me {
@@ -862,6 +918,34 @@ impl Gil {
                     .unwrap_or_else(PoisonError::into_inner);
             }
             guard.switching -= 1;
+        }
+    }
+
+    /// Ends the current hold. When a waiter lost the race for an earlier release
+    /// ([`GilState::starving`]), the GIL goes straight to it: it stays taken, by that thread,
+    /// so the releasing thread cannot take it back first. Otherwise it is freed and one waiter
+    /// woken. The caller holds the mutex.
+    fn unlock(&self, guard: &mut GilState) {
+        guard.releases = guard.releases.wrapping_add(1);
+        let target = guard.starving;
+        if target != 0 && guard.pin_count == 0 && (!guard.finalizing || target == guard.main) {
+            guard.starving = 0;
+            guard.holder = target;
+            guard.switches += 1;
+            self.notify_switched(guard);
+            self.handed.notify_one();
+            return;
+        }
+        guard.locked = false;
+        // Every thread that waits on `released` counted itself in `waiting` in the same
+        // critical section where it saw `locked`, before waiting, and uncounts itself only
+        // under this mutex after its wait: with `waiting == 0` here, no thread waits or is
+        // about to, so no wakeup is lost by skipping the notify (a futex wake syscall).
+        // While pinned (`pin_count > 0`), any waiter on this lock belongs to another binding
+        // that cannot acquire until `pin_count` returns to 0 (same-binding threads serialize on
+        // their own GIL before taking this lock). Skip waking them so they do not spin.
+        if guard.waiting > 0 && guard.pin_count == 0 {
+            self.released.notify_one();
         }
     }
 
@@ -889,6 +973,7 @@ impl Gil {
         let mut guard = self.lock();
         guard.finalizing = true;
         self.released.notify_all();
+        self.handed.notify_all();
     }
 
     /// Whether the interpreter finalizes ([`Self::set_finalizing`]).
@@ -903,6 +988,7 @@ impl Gil {
         guard.finalizing = true;
         self.eval_breaker.store(null_mut(), Ordering::Release);
         self.released.notify_all();
+        self.handed.notify_all();
     }
 }
 
@@ -1131,5 +1217,171 @@ mod join_tests {
 
         let _ = gil_a.leave();
         let _ = gil_b.leave();
+    }
+}
+
+#[cfg(all(test, not(target_os = "emscripten")))]
+mod handoff_tests {
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::{Gil, RELEASED_AT, SLEEPER, ThreadState};
+
+    /// A thread-state identity (the GIL only compares addresses).
+    fn state(addr: usize) -> *const ThreadState {
+        core::ptr::without_provenance(addr)
+    }
+
+    /// The holder's identity in these tests, also the GIL's main thread.
+    const HOLDER: usize = 0x10;
+    /// The waiting thread's identity.
+    const WAITER: usize = 0x20;
+    /// A switch interval no test waits out: only hand-overs can let a waiter in.
+    const NEVER_US: u64 = 60_000_000;
+
+    /// A GIL `HOLDER` holds, with drop requests out of the picture.
+    fn held() -> Arc<Gil> {
+        let gil = Arc::new(Gil::new(state(HOLDER)));
+        gil.set_interval_us(NEVER_US);
+        gil
+    }
+
+    /// Waits until a thread waits for `gil`.
+    fn until_waited(gil: &Gil) {
+        while !gil.has_waiters() {
+            thread::yield_now();
+        }
+    }
+
+    /// Makes the calling thread one that released a GIL voluntarily, and then slept past
+    /// [`SLEEPER`] when `slept` (a thread returning from a blocking read) or not (a read that
+    /// found data).
+    fn as_if_released(slept: bool) {
+        RELEASED_AT.with(|at| at.set(Some(Instant::now())));
+        if slept {
+            thread::sleep(SLEEPER * 2);
+        }
+    }
+
+    #[test]
+    fn a_waiter_that_slept_and_lost_a_race_gets_the_next_release() {
+        waiter_gets_the_gil_from_a_looping_holder(true);
+    }
+
+    #[test]
+    fn a_waiter_that_waited_past_sleeper_for_the_gil_gets_the_next_release() {
+        waiter_gets_the_gil_from_a_looping_holder(false);
+    }
+
+    /// A waiter that released voluntarily (and slept past [`SLEEPER`] when `slept`) takes the
+    /// GIL from a holder that releases and re-takes it in a loop, long before the loop ends.
+    fn waiter_gets_the_gil_from_a_looping_holder(slept: bool) {
+        let gil = held();
+        let rounds = Arc::new(AtomicUsize::new(0));
+        let waiter = {
+            let (gil, rounds) = (Arc::clone(&gil), Arc::clone(&rounds));
+            thread::spawn(move || {
+                as_if_released(slept);
+                gil.take(state(WAITER));
+                let seen = rounds.load(Ordering::SeqCst);
+                gil.release(state(WAITER), false);
+                seen
+            })
+        };
+        until_waited(&gil);
+        // The holder releases around "system calls" that return at once and takes the GIL
+        // straight back, faster than a woken waiter can run: without a hand-over the waiter
+        // would only get in once the loop ends.
+        const LIMIT: usize = 200_000;
+        let mut done = 0;
+        while !waiter.is_finished() && done < LIMIT {
+            gil.release(state(HOLDER), false);
+            gil.take(state(HOLDER));
+            done += 1;
+            rounds.store(done, Ordering::SeqCst);
+        }
+        gil.release(state(HOLDER), false);
+        let seen = waiter.join().expect("no panic");
+        assert!(seen < LIMIT / 2, "the waiter got the GIL after {seen} re-takes");
+        let guard = gil.lock();
+        assert_eq!(guard.starving, 0);
+        assert!(!guard.locked);
+    }
+
+    #[test]
+    fn a_preempted_waiter_is_never_handed_the_gil() {
+        let gil = held();
+        let stop = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let (gil, stop) = (Arc::clone(&gil), Arc::clone(&stop));
+            thread::spawn(move || {
+                // Only ever released by force, as a CPU-bound thread at the switch interval
+                // is: however long it waits, it is not handed the GIL (no convoy).
+                while !stop.load(Ordering::SeqCst) {
+                    gil.take(state(WAITER));
+                    gil.release(state(WAITER), true);
+                }
+            })
+        };
+        until_waited(&gil);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < deadline {
+            gil.release(state(HOLDER), false);
+            gil.take(state(HOLDER));
+            assert_ne!(gil.lock().starving, WAITER);
+        }
+        stop.store(true, Ordering::SeqCst);
+        gil.release(state(HOLDER), false);
+        waiter.join().expect("no panic");
+        assert_eq!(gil.lock().starving, 0);
+    }
+
+    #[test]
+    fn a_hand_over_is_the_switch_a_forced_release_waits_for() {
+        let gil = held();
+        // The waiter lost a race already: the next release is its.
+        gil.lock().starving = WAITER;
+        let waiter = {
+            let gil = Arc::clone(&gil);
+            thread::spawn(move || {
+                gil.take(state(WAITER));
+                gil.release(state(WAITER), false);
+            })
+        };
+        until_waited(&gil);
+        let switches = gil.lock().switches;
+        gil.release(state(HOLDER), true);
+        {
+            // Handed over before the release returned: the waiter holds it, or held it last.
+            let guard = gil.lock();
+            assert!(guard.switches > switches);
+            assert_eq!(guard.starving, 0);
+            assert_eq!(guard.holder, WAITER);
+        }
+        gil.take(state(HOLDER));
+        waiter.join().expect("no panic");
+        assert_eq!(gil.lock().holder, HOLDER);
+        gil.release(state(HOLDER), false);
+    }
+
+    #[test]
+    fn finalization_never_hands_the_gil_to_a_waiting_thread() {
+        let gil = held();
+        gil.lock().starving = WAITER;
+        let waiter = {
+            let gil = Arc::clone(&gil);
+            thread::spawn(move || gil.acquire(state(WAITER)))
+        };
+        until_waited(&gil);
+        gil.set_finalizing();
+        // The main thread (`HOLDER`) may release; the other thread gives up instead of being
+        // handed the GIL.
+        gil.release(state(HOLDER), false);
+        assert!(!waiter.join().expect("no panic"));
+        let guard = gil.lock();
+        assert_eq!(guard.starving, 0);
+        assert_ne!(guard.holder, WAITER);
     }
 }
