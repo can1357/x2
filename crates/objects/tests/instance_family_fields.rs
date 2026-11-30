@@ -116,7 +116,10 @@ fn builtin_subclass_fields_lie_where_the_formulas_say() {
         (BuiltinType::Str, vec![texts[4]], "four-byte str", true),
     ];
     for (base, args, what, known) in cases {
-        for slots in [false, true] {
+        // `int` and `bytes` subclasses take no nonempty `__slots__` (CPython's `TypeError:
+        // arbitrary __slots__ not supported`): only their `__dict__` field.
+        let slotted = !matches!(base, BuiltinType::Int | BuiltinType::Bytes);
+        for slots in [false, true].into_iter().filter(|&slots| slotted || !slots) {
             let class = subclass(rt, base, slots).expect("subclass");
             let obj = typeops::call_type(rt, class, &args, Value::NONE).expect("instance");
             check(rt, obj, &format!("{what} (slots: {slots})"), known);
