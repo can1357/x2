@@ -21,7 +21,7 @@ use crate::ir::{IrBuf, IrOp, IrType, SnapEntry};
 use crate::listing::{Listing, TraceLayout};
 use crate::mcode::{McodeArea, Reservation};
 use crate::record::{self, Finished, Link};
-use crate::trace::{Abort, BoxType, CodeLayout, ExitKind, Loc, Placed, TraceSpec};
+use crate::trace::{Abort, BoxType, CodeLayout, ExitKind, ExitSet, Loc, Placed, TraceSpec};
 
 #[cfg(target_arch = "aarch64")]
 use crate::asm::arm64::{assemble_into, fast_exit, patch_fast_tail};
@@ -640,10 +640,6 @@ fn carried_slots(ir: &IrBuf, framesize: usize) -> Box<[crate::trace::CarriedSlot
     slots.into_boxed_slice()
 }
 
-/// The most exits a trace may have to get fast exit blocks.
-pub const FAST_EXITS_MAX: usize = 64;
-const _: () = assert!(FAST_EXITS_MAX <= u64::BITS as usize);
-
 /// The weight of a helper call in [`recorded_work`], in IR instructions beyond its own: the
 /// helper's typical cost, which the interpreter pays as much as the trace.
 pub const CALL_WORK: u32 = 40;
@@ -790,13 +786,12 @@ fn assemble(
     let tail_addr = tail_code
         .filter(|&tail| tail != code)
         .map(|tail| tail.at(0).addr() as u64);
-    // A trace with many exits gets no fast blocks: most of its exits stay cold or get side
-    // traces, and the blocks only grow the code (nbody's 483-exit outer loop: 7% slower).
+    // Blocks are made only for exits that turn warm (`Engine::promote_exit`), so a trace
+    // with many exits pays only for those.
     let fast_exits = if knobs.nofast
-        || assembled.snapshots.len() > FAST_EXITS_MAX
         || knobs.fastmax.is_some_and(|max| u64::from(trace_id) > max)
     {
-        0
+        ExitSet::default()
     } else {
         assembled
             .snapshots
@@ -805,7 +800,8 @@ fn assemble(
             .filter(|&(exitno, snapshot)| {
                 // A removed or fused guard can leave a snapshot with no incoming branch.
                 // Keep its numbered stub, not an entire unreachable restore block.
-                assembled.referenced_exits & (1_u64 << exitno) != 0 && snapshot.kind == ExitKind::Guard
+                assembled.referenced_exits.as_ref().is_none_or(|exits| exits.contains(exitno as u32))
+                    && snapshot.kind == ExitKind::Guard
                     // Sunk objects are materialised by the block's unsink call (as a side
                     // trace's head does), but not inside inlined frames, and not as a
                     // generator marker's object or image slot.
@@ -854,7 +850,8 @@ fn assemble(
                             || kind == AnchorKind::Entry && exitno == 0)
                     })
             })
-            .fold(0, |mask, (exitno, _)| mask | (1_u64 << exitno))
+            .map(|(exitno, _)| exitno as u32)
+            .collect()
     };
     let stubs = assembled.code_start + exit_stubs;
     let start = assembled.code_start;

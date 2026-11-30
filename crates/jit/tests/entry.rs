@@ -232,7 +232,7 @@ impl Fixture {
                 let start = buffer.len() - bytes.len();
                 buffer[start..].copy_from_slice(&bytes);
                 Ok(Placed {
-                    fast_exits: 0,
+                    fast_exits: Default::default(),
                     start,
                     entry: start,
                     exit_stubs: EXIT_STUBS,
@@ -290,7 +290,7 @@ impl Fixture {
                 let start = buffer.len() - bytes.len();
                 buffer[start..].copy_from_slice(&bytes);
                 Ok(Placed {
-                    fast_exits: 0,
+                    fast_exits: Default::default(),
                     start,
                     entry: start + entry,
                     exit_stubs: entry,

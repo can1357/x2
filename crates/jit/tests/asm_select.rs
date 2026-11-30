@@ -162,7 +162,7 @@ impl Machine {
             words = code.as_chunks::<4>().0.iter().map(|&word| u32::from_le_bytes(word)).collect();
             assembled_ir = Some(ir);
             Ok(Placed {
-                fast_exits: 0,
+                fast_exits: Default::default(),
                 start: assembled.code_start,
                 entry: assembled.start,
                 exit_stubs,

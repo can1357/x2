@@ -628,9 +628,9 @@ module.
 - **Side traces** (LuaJIT `trace_hotside`): when an exit of a guard snapshot (at any frame
   depth; no generator record) has fired `hotexit` times and resumes the interpreter at an instruction that is no anchor, the
   engine starts a side recording there (`TraceStart::parent = ParentExit { trace, exit }`,
-  slots handed over in memory). A hot guard exit without a fast exit block that resumes in
-  the loop frame at the anchor of another tree's loop trace (an outer loop leaving into its
-  inner loop's trace) starts none: outside JIT stress it counts, restores, claims that
+  slots handed over in memory). A hot guard exit (not one a fast exit block ran down to
+  zero) that resumes in the loop frame at the anchor of another tree's loop trace (an outer
+  loop leaving into its inner loop's trace) starts none: outside JIT stress it counts, restores, claims that
   anchor's fast-entry slot with the slot's own checks (§10.7) and enters the trace from the
   exit handler, skipping the exit policy and the interpreter; a failed claim resumes the
   interpreter at the anchor. With a baseline floor and outside JIT stress, JavaScript
@@ -815,8 +815,7 @@ module.
   traces / side traces (bisection); `X2_JIT_SKIPTRACE=N` refuses only the `N`th install (counted the same way);
   `X2_JIT_FASTMAX=N` gives no fast exit blocks to traces whose
   id is above `N`. A snapshot with no referenced exit stub (e.g. its guard was folded away)
-  needs no fast block. A trace with more than `FAST_EXITS_MAX` (64) exits never gets them: most of
-  its exits stay cold or grow side traces, and the blocks only grow the code. `X2_JIT_CALLGMAX=P` sets the recorder's quality gate (a trace with more than
+  needs no fast block. `X2_JIT_CALLGMAX=P` sets the recorder's quality gate (a trace with more than
   `P` percent (default 50) of its recorded instructions run as `CALLG` steps, each step weighted
   as 4 instructions, is not installed: `mostly fallback`; a side or stitch trace only when it
   is nothing but `CALLG` steps).
@@ -972,7 +971,8 @@ module.
   machine-code area. The block and stub patch are published together under one write guard.
   Cold hits count toward `hotexit` but do not arm caller stitches early. An
   unrepresentable block or full area leaves the slow handler in place without a flush.
-  An entry guard and an exit that must run the root's anchor first cannot be promoted. The
+  An entry guard and an exit that must run the root's anchor first cannot be promoted, nor
+  an exit whose wide ints are big ints at that hit (its block would leave each time). The
   new block decrements its own counter, armed with the remaining hits to `hotexit` (RW
   memory owned by the trace, also while its generation is retired). It takes the slow path
   (the original stub's continuation, through

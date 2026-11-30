@@ -1799,14 +1799,33 @@ impl Engine {
     }
 
     /// Try each eligible stub once, only after repeat use. Counters live with their trace
-    /// so native entries in a retired generation never outlive their storage.
-    fn promote_exit(&self, trace: &Trace, exitno: u32, count: u32, hotexit: u32) -> bool {
-        let Some(bit) = 1_u64.checked_shl(exitno) else { return false };
-        let pending = trace.pending_fast.get();
-        if pending & bit == 0 || trace.linked[exitno as usize].get() != 0 || self.flush_pending.get() {
+    /// so native entries in a retired generation never outlive their storage. An exit whose
+    /// wide ints in `state` are big ints gets no block: the block would leave each time.
+    fn promote_exit(
+        &self,
+        trace: &Trace,
+        exitno: u32,
+        state: &ExitState,
+        (count, hotexit): (u32, u32),
+    ) -> bool {
+        if !trace.pending_fast.borrow().contains(exitno)
+            || trace.linked[exitno as usize].get() != 0
+            || self.flush_pending.get()
+        {
             return false;
         }
-        trace.pending_fast.set(pending & !bit);
+        trace.pending_fast.borrow_mut().remove(exitno);
+        let snapshot = &trace.snapshots[exitno as usize];
+        let big = |entry: &crate::trace::RestoreEntry| {
+            entry.ty == crate::trace::BoxType::Wide
+                // SAFETY: `state` is the exit handler's, with the trace's spill area live.
+                && Value::int(unsafe { state.raw(entry.loc) }.cast_signed()).is_none()
+        };
+        if snapshot.entries.iter().any(big)
+            || snapshot.generators.iter().any(|generator| generator.slots.iter().any(big))
+        {
+            return false;
+        }
         let slots = trace.fast_slots.get_or_init(|| {
             (0..trace.snapshots.len()).map(|_| crate::trace::FastSlot::default()).collect()
         });
@@ -3849,11 +3868,11 @@ impl Engine {
             }
             return EXIT_CONTINUE;
         }
-        // A hot exit without a fast block that resumes at another tree's loop anchor (an
-        // outer loop leaving into its inner loop's trace, where no side trace may start):
-        // that anchor would enter its trace at once, so the exit enters it itself.
+        // A hot exit that resumes at another tree's loop anchor (an outer loop leaving into
+        // its inner loop's trace, where no side trace may start), not run down by a fast
+        // block: that anchor would enter its trace at once, so the exit enters it itself.
         if !polled
-            && fast_count.is_none()
+            && fast_count != Some(0)
             && snapshot.frames.is_empty()
             // SAFETY: a snapshot without frames resumes at an instruction of the trace's code.
             && vm::jit_api::is_anchor(unsafe { trace.code.at(snapshot.pc).read() }.op_byte())
@@ -3871,10 +3890,10 @@ impl Engine {
         let root = trace.root();
         // A cold restore that used to be handled entirely in machine code is not a
         // hot return notification. In particular it must not arm a caller's stitch.
-        let warming = trace.pending_fast.get() & 1_u64.checked_shl(exitno).unwrap_or(0) != 0;
+        let warming = trace.pending_fast.borrow().contains(exitno);
         let hotexit = self.exit_threshold(&trace, exitno);
         let promoted = counter.get() == self.options.hotexit().clamp(1, 3)
-            && self.promote_exit(&trace, exitno, counter.get(), hotexit);
+            && self.promote_exit(&trace, exitno, state, (counter.get(), hotexit));
         let mut tail_side = false;
         if tail {
             // The interpreter makes the call the trace stopped at: the word after it is a

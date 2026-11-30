@@ -64,6 +64,7 @@ use crate::ir::ops::{
 use crate::ir::types::box_bits;
 use crate::ir::{Field, FieldKind, IrBuf, IrIns, IrOp, IrRef, IrType, RID_SINK, RID_SUNK, RetAbi};
 use crate::record::FRAME_CONT;
+use crate::trace::ExitSet;
 use crate::target::x64 as target;
 use isa::x64::{Avx, Bmi1, Bmi2, CpuFeatures, Fma, Lzcnt, Popcnt, RegMem, Sse41, forms};
 
@@ -137,7 +138,7 @@ pub struct X64<'a> {
     handler: u64,
     /// Buffer offset of exit stub 0.
     stubs: usize,
-    referenced_exits: u64,
+    referenced_exits: ExitSet,
     /// The step exit's number (the number of snapshots).
     step_exit: u32,
     /// The reserved back branch of a loop (`jmp rel32`) and its buffer offset.
@@ -225,7 +226,7 @@ impl<'a> X64<'a> {
             trace_id,
             handler,
             stubs: 0,
-            referenced_exits: 0,
+            referenced_exits: ExitSet::new(),
             step_exit: 0,
             loop_slot: None,
             inverted: None,
@@ -255,7 +256,7 @@ impl<'a> X64<'a> {
 
     /// The address of exit stub `exitno`.
     fn stub_addr(&mut self, exitno: u32) -> u64 {
-        self.referenced_exits |= 1_u64.checked_shl(exitno).unwrap_or(0);
+        self.referenced_exits.insert(exitno);
         self.e
             .addr_of(self.stubs)
             .wrapping_add(target::EXIT_STUB_BYTES as u64 * exitno as u64)
@@ -356,7 +357,7 @@ fn konst(ir: &IrBuf, r: IrRef) -> Option<u64> {
 }
 
 impl Backend for X64<'_> {
-    fn referenced_exits(&self) -> u64 { self.referenced_exits }
+    fn referenced_exits(&self) -> Option<ExitSet> { Some(self.referenced_exits.clone()) }
 
     const GPR: RegSet = RegSet(target::ALLOCATABLE_GPRS.0);
     const FPR: RegSet = RegSet(target::ALLOCATABLE_FPRS.0);

@@ -29,6 +29,48 @@ use vm::code::Code;
 use vm::function::Function;
 use vm::jit_api::{AnchorKind, EntrySlot};
 
+/// A set of exit numbers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExitSet(Vec<u64>);
+
+impl ExitSet {
+    /// The empty set.
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Adds exit `exitno`.
+    pub fn insert(&mut self, exitno: u32) {
+        let word = exitno as usize / 64;
+        if self.0.len() <= word {
+            self.0.resize(word + 1, 0);
+        }
+        self.0[word] |= 1 << (exitno % 64);
+    }
+
+    /// Removes exit `exitno`.
+    pub fn remove(&mut self, exitno: u32) {
+        if let Some(word) = self.0.get_mut(exitno as usize / 64) {
+            *word &= !(1 << (exitno % 64));
+        }
+    }
+
+    /// Whether the set holds exit `exitno`.
+    pub fn contains(&self, exitno: u32) -> bool {
+        self.0
+            .get(exitno as usize / 64)
+            .is_some_and(|word| word & (1 << (exitno % 64)) != 0)
+    }
+}
+
+impl FromIterator<u32> for ExitSet {
+    fn from_iter<I: IntoIterator<Item = u32>>(exits: I) -> Self {
+        let mut set = Self::default();
+        exits.into_iter().for_each(|exitno| set.insert(exitno));
+        set
+    }
+}
+
 /// How an exit resumes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExitKind {
@@ -487,8 +529,8 @@ pub struct Placed {
     pub entry: usize,
     /// Offset of exit stub 0 from the trace's first byte (for side-trace exit patching).
     pub exit_stubs: usize,
-    /// Referenced, eligible exits (at most 64) which may acquire a native restore block.
-    pub fast_exits: u64,
+    /// Referenced, eligible exits which may acquire a native restore block.
+    pub fast_exits: ExitSet,
     /// The snapshot of each exit, by exit number.
     pub snapshots: Vec<ExitSnapshot>,
     /// Every heap value the machine code embeds; rooted for the trace's life.
@@ -541,7 +583,7 @@ pub struct Trace {
     /// The snapshot of each exit.
     pub snapshots: Vec<ExitSnapshot>,
     /// Eligible exits not yet tried for promotion.
-    pub(crate) pending_fast: Cell<u64>,
+    pub(crate) pending_fast: RefCell<ExitSet>,
     /// Allocated on first promotion; a zero tail means the exit has no block.
     pub(crate) fast_slots: core::cell::OnceCell<Box<[FastSlot]>>,
     /// Exits taken, by exit number.
@@ -775,7 +817,7 @@ impl Trace {
             start,
             len,
             exit_stubs: placed.exit_stubs,
-            pending_fast: Cell::new(placed.fast_exits),
+            pending_fast: RefCell::new(placed.fast_exits),
             fast_slots: core::cell::OnceCell::new(),
             exit_counts: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),
             linked: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),

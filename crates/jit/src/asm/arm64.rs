@@ -44,6 +44,7 @@ use crate::ir::ops::{
 use crate::ir::types::box_bits;
 use crate::ir::{Field, FieldKind, IrBuf, IrIns, IrOp, IrRef, IrType, RetAbi};
 use crate::record::FRAME_CONT;
+use crate::trace::ExitSet;
 use crate::target::arm64 as target;
 
 /// The first scratch register.
@@ -87,7 +88,7 @@ pub struct Arm64<'a> {
     cssc: Option<enc::Cssc>,
     /// Buffer offset of exit stub 0.
     stubs: usize,
-    referenced_exits: u64,
+    referenced_exits: ExitSet,
     /// The step exit's number (the number of snapshots).
     step_exit: u32,
     /// Buffer offset of the reserved back branch of a loop.
@@ -180,7 +181,7 @@ impl<'a> Arm64<'a> {
             handler,
             cssc: features.cssc(),
             stubs: 0,
-            referenced_exits: 0,
+            referenced_exits: ExitSet::new(),
             step_exit: 0,
             loop_slot: None,
             inverted: None,
@@ -266,7 +267,7 @@ impl<'a> Arm64<'a> {
 
     /// The address of exit stub `exitno`.
     fn stub_addr(&mut self, exitno: u32) -> u64 {
-        self.referenced_exits |= 1_u64.checked_shl(exitno).unwrap_or(0);
+        self.referenced_exits.insert(exitno);
         self.e.addr_of(self.stubs).wrapping_add(4 * exitno as u64)
     }
 
@@ -396,7 +397,7 @@ fn konst(ir: &IrBuf, r: IrRef) -> Option<u64> {
 }
 
 impl Backend for Arm64<'_> {
-    fn referenced_exits(&self) -> u64 { self.referenced_exits }
+    fn referenced_exits(&self) -> Option<ExitSet> { Some(self.referenced_exits.clone()) }
 
     const GPR: RegSet = GPRS;
     const FPR: RegSet = FPRS;

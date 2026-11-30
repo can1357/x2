@@ -315,7 +315,7 @@ impl Fixture {
                         start: assembled.code_start,
                         entry: assembled.start,
                         exit_stubs: stubs,
-                        fast_exits: fast.iter().fold(0, |bits, &exit| bits | (1_u64 << exit)),
+                        fast_exits: fast.iter().copied().collect(),
                         snapshots: assembled.snapshots,
                         roots: assembled.roots,
                         samples: Box::default(),
