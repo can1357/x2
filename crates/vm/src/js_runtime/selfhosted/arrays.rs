@@ -150,6 +150,12 @@ pub fn is_flat_map_writer(def: &MethodDef) -> bool {
     core::ptr::eq(def, &FLATTEN_DEF)
 }
 
+/// Whether this definition is a window body's `newResult` ([`new_result`]), which a trace
+/// replaces with an inline allocation.
+pub fn is_new_result(def: &MethodDef) -> bool {
+    core::ptr::eq(def, &NEW_RESULT_DEF)
+}
+
 /// A window body's fresh, empty result with room for `length` elements (at most
 /// `WINDOW_MAX`): a `map` or `filter` result then grows no storage.
 fn new_result(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

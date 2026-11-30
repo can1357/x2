@@ -457,10 +457,17 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             rec.guard(IrOp::EQ, code, expected)?;
         }
         let array = value_ref(rec, insn.b)?;
-        let species = rec.ki64(i64::from(species))?;
-        let ok = helpers::call(rec, helpers::natives::JS_CAN_WINDOW, &[array, species])?;
-        let one = rec.ki64(1)?;
-        rec.guard(IrOp::EQ, ok, one)?;
+        // `can_trace_window` as guards: the default species through the prototype's
+        // entries, then what may change while the trace runs. A species the recording
+        // cannot prove keeps the helper.
+        if species && guard_array_species(rec, array)? {
+            let species = rec.ki64(1)?;
+            let ok = helpers::call(rec, helpers::natives::JS_CAN_WINDOW, &[array, species])?;
+            let one = rec.ki64(1)?;
+            rec.guard(IrOp::EQ, ok, one)?;
+        } else {
+            guard_window(rec, array)?;
+        }
         let start = rec.code().at(insn.pc);
         rec.push_frame(body, insn.b, 2)?;
         // The recording driver will now execute precisely the implementation
@@ -1198,6 +1205,82 @@ fn inline_private_slot(
     let items = rec.emit(IrOp::FREF, IrType::PTR, record.0, Field::TupleItem0 as u16)?;
     let raw = load(rec, items, slot * 8)?;
     rec.emit(IrOp::UNBOX, ty.guarded(), raw.0, 0).map(Some)
+}
+
+/// Guards the run-time conditions of `vm::js_runtime::can_trace_window` for the exact list
+/// `array` (its configuration ones held at recording): at most `WINDOW_MAX` items, no
+/// allocation observer, tracing function, CPU profiler or stack sampler, no pending trace
+/// poll, and room for the window's two frames below the recursion limit.
+fn guard_window(rec: &mut Recorder, array: IrRef) -> RecResult<()> {
+    use crate::ir::ops::XLOAD_VOLATILE;
+    let list = list_ref(rec, array)?;
+    let len = rec.emit(IrOp::FLOAD, IrType::I64, list.0, Field::ListLen as u16)?;
+    let most = rec.ki64(vm::js_runtime::WINDOW_MAX as i64)?;
+    rec.guard(IrOp::LE, len, most)?;
+    helpers::guard_unobserved_allocs(rec)?;
+    let observers = vm::js_runtime::window_observers(runtime(rec));
+    let unset = ir_ok(rec.ir().k32(IrType::U8, 0))?;
+    for flag in [observers.tracing, observers.profiling] {
+        let at = access::kptr(rec, flag)?;
+        let set = rec.emit(IrOp::XLOAD, IrType::U8, at.0, XLOAD_VOLATILE)?;
+        rec.guard(IrOp::EQ, set, unset)?;
+    }
+    let zero = access::k32(rec, 0)?;
+    if let Some(sampler) = observers.sampler {
+        let at = access::kptr(rec, sampler)?;
+        let set = rec.emit(IrOp::XLOAD, IrType::I64, at.0, 3 | XLOAD_VOLATILE)?;
+        let null = rec.ki64(0)?;
+        rec.guard(IrOp::EQ, set, null)?;
+    }
+    let poll = rec.emit(IrOp::FLOAD, IrType::U32, IrRef::TH.0, Field::ThPoll as u16)?;
+    let bits = access::k32(rec, abi::Thread::TRACE_POLL_BITS)?;
+    let pending = rec.emit(IrOp::BAND, IrType::U32, poll.0, bits.0)?;
+    rec.guard(IrOp::EQ, pending, zero)?;
+    let wide = |rec: &mut Recorder, field: Field| -> RecResult<IrRef> {
+        let word = rec.emit(IrOp::FLOAD, IrType::U32, IrRef::TH.0, field as u16)?;
+        rec.emit(IrOp::CONV, IrType::I64, word.0, conv_mode(IrType::U32, IrType::I64))
+    };
+    let depth = wide(rec, Field::ThDepth)?;
+    let limit = wide(rec, Field::ThRecursionLimit)?;
+    let two = rec.ki64(2)?;
+    let after = rec.emit(IrOp::ADD, IrType::I64, depth.0, two.0)?;
+    rec.guard(IrOp::LT, after, limit)
+}
+
+/// `array` typed as the exact list it was recorded as.
+fn list_ref(rec: &mut Recorder, array: IrRef) -> RecResult<IrRef> {
+    if rec.ty(array).base() == IrType::LIST {
+        return Ok(array);
+    }
+    rec.emit(IrOp::UNBOX, IrType::LIST.guarded(), array.0, 0)
+}
+
+/// Guards `vm::js_runtime::array_species_proof` for the exact list `array`: it has no own
+/// properties (`hdr.aux`), `Array.prototype`'s keys and its `constructor` entry are as
+/// recorded and that constructor is `Array` at its recorded version. Whether the helper
+/// must still check the species: only when the proof does not hold at recording.
+fn guard_array_species(rec: &mut Recorder, array: IrRef) -> RecResult<bool> {
+    let Some((proto, keys, slot, ctor, version)) = vm::js_runtime::array_species_proof(runtime(rec)) else {
+        return Ok(true);
+    };
+    let list = list_ref(rec, array)?;
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, list.0, Field::HdrAux as u16)?;
+    let own = access::k32(rec, objects::list::JS_PROPERTIES)?;
+    let flag = rec.emit(IrOp::BAND, IrType::U32, aux.0, own.0)?;
+    let zero = access::k32(rec, 0)?;
+    rec.guard(IrOp::EQ, flag, zero)?;
+    let proto_ref = rec.kobj(proto.value(runtime(rec)))?;
+    access::guard_keys_version(rec, proto_ref, Some(proto), keys)?;
+    // SAFETY: the keys version just read pins the entry.
+    let at = unsafe { objects::dict::value_slot(proto, slot) };
+    let constructor = access::slot_value(rec, proto, at)?;
+    let expected = rec.kval(ctor.value(runtime(rec)))?;
+    rec.guard(IrOp::EQ, constructor, expected)?;
+    let class = rec.kobj(ctor.value(runtime(rec)))?;
+    let loaded = rec.emit(IrOp::FLOAD, IrType::U32, class.0, Field::TypeVersion as u16)?;
+    let expected = access::k32(rec, version)?;
+    rec.guard(IrOp::EQ, loaded, expected)?;
+    Ok(false)
 }
 
 /// A private field or method (element `slot`) of a receiver with a record in the brand
@@ -3266,6 +3349,12 @@ fn native_call(
     };
     if vm::js_runtime::is_flat_map_writer(def)
         && let Some(result) = intrinsic::flatten_result(rec, callee_slot, callee, def, args.clone())?
+    {
+        rec.set(insn.a, result);
+        return Ok(true);
+    }
+    if vm::js_runtime::is_new_result(def)
+        && let Some(result) = intrinsic::new_result(rec, callee_slot, callee, def, args.clone())?
     {
         rec.set(insn.a, result);
         return Ok(true);

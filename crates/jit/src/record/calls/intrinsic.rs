@@ -231,6 +231,29 @@ fn append_result(rec: &mut Recorder, _: Intrinsic, first: Input, args: Range<usi
     rec.kval(Value::UNDEFINED).map(Some)
 }
 
+/// A window body's fresh result with room for its source's length (`newResult(n)`): `NEWLIST
+/// n` emptied, the empty list with `n` inline slots that `list::with_capacity` makes, which
+/// the sink pass may remove. The count is guarded: an allocation's item count is a constant,
+/// and the unrolled window runs this length anyway.
+pub(super) fn new_result(
+    rec: &mut Recorder, callee_slot: usize, callee: Value, def: &objects::MethodDef, args: Range<usize>,
+) -> RecResult<Option<IrRef>> {
+    if args.len() != 1 { return Ok(None); }
+    let count = rec.value(args.start);
+    if !count.is_int() || !(0..=vm::js_runtime::WINDOW_MAX as i64).contains(&count.as_int()) {
+        return Ok(None);
+    }
+    let length = rec.get(args.start)?;
+    if rec.ty(length) != IrType::INT { return Ok(None); }
+    guard_target(rec, callee_slot, callee, def)?;
+    let expected = rec.constant(count)?;
+    rec.guard(IrOp::EQ, length, expected)?;
+    let list = rec.emit(IrOp::NEWLIST, IrType::LIST.guarded(), count.as_int() as u16, 0)?;
+    let empty = rec.ki64(0)?;
+    access::set_list_len(rec, list, empty)?;
+    Ok(Some(list))
+}
+
 /// Copy a small packed mapper result without allocating a temporary Array when
 /// its producer is inlined. Guard the live shape and finish the full append or
 /// exit at the writer call; fallback must not replay the mapper or a prefix.

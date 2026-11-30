@@ -255,7 +255,7 @@ pub(super) fn load_global(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 /// The value at `slot`, an entry value of `dict`'s current storage, loaded through the dict
 /// (`FREF dict.inline_values` or the live buffer pointer, followed by `AREF` and `ALOAD`).
 /// The caller guarded the dict's keys version, which pins the storage.
-fn slot_value(rec: &mut Recorder, dict: Gc<Dict>, slot: *const Value) -> RecResult<IrRef> {
+pub(super) fn slot_value(rec: &mut Recorder, dict: Gc<Dict>, slot: *const Value) -> RecResult<IrRef> {
     // SAFETY: the version-guarded receiver is live and unchanged during inspection.
     let (base, field, entries) = if let Some(values) = unsafe { dict::inline_values(dict) } {
         let ptr = values.as_ptr();
@@ -4785,7 +4785,7 @@ pub(super) fn pop_last(rec: &mut Recorder, items: IrRef) -> RecResult<IrRef> {
     Ok(value)
 }
 
-fn set_list_len(rec: &mut Recorder, items: IrRef, length: IrRef) -> RecResult<()> {
+pub(super) fn set_list_len(rec: &mut Recorder, items: IrRef, length: IrRef) -> RecResult<()> {
     let field = rec.emit(IrOp::FREF, IrType::PTR, items.0, Field::ListLen as u16)?;
     rec.emit(IrOp::FSTORE, IrType::NIL, field.0, length.0)?;
     Ok(())
@@ -5501,8 +5501,93 @@ pub(super) fn str_equal(
         let zero = ki64(rec, 0)?;
         return Ok([key, zero]);
     }
+    if let Some(key) = latin1_pair_equal(rec, (a, va), (b, vb))? {
+        let zero = ki64(rec, 0)?;
+        return Ok([key, zero]);
+    }
     let outcome = helpers::call(rec, helpers::STR_EQ, &[a, b])?;
     Ok([outcome, rec.kval(Value::TRUE)?])
+}
+
+/// [`str_equal`] of two typed `str`s that were inline Latin-1 strs at recording, the first of
+/// at most 16 units: an `i64` that is zero exactly when they are equal, or `None` for other
+/// operands. Both are guarded inline and narrow (`state & (PREFIX_FLAG | 6) == 0`), the
+/// first at most 16 units long; then `(len_a ^ len_b) | ((w0_a ^ w0_b) & m0) | ((w1_a ^ w1_b) &
+/// m1)`, where `w0` and `w1` are a str's first two data words and the masks keep the first's
+/// units. A str of at most 8 units reads its first word again as its second: only from 9
+/// units on (a 64-byte allocation, [`latin1_word_equal`]) does the second word lie inside it.
+fn latin1_pair_equal(
+    rec: &mut Recorder,
+    (a, va): (IrRef, Value),
+    (b, vb): (IrRef, Value),
+) -> RecResult<Option<IrRef>> {
+    let fits = |rec: &mut Recorder, r: IrRef, value: Value, most: usize| {
+        !r.is_const()
+            && rec.ir().ty(r).base() == IrType::STR
+            && Gc::<Str>::exact(value).is_some_and(|text| {
+                text.has_inline_units()
+                    && objects::string::narrow_units(&text).is_some_and(|units| units.len() <= most)
+            })
+    };
+    if !fits(rec, a, va, 16) || !fits(rec, b, vb, usize::MAX) {
+        return Ok(None);
+    }
+    let eight = ki64(rec, 8)?;
+    let operand = |rec: &mut Recorder, text: IrRef| -> RecResult<[IrRef; 3]> {
+        let state = rec.emit(IrOp::FLOAD, IrType::U32, text.0, Field::StrState as u16)?;
+        let state = rec.emit(IrOp::CONV, IrType::I64, state.0, conv_mode(IrType::U32, IrType::I64))?;
+        let unusual = ki64(rec, i64::from(Str::PREFIX_FLAG) | 6)?;
+        let unusual = rec.emit(IrOp::BAND, IrType::I64, state.0, unusual.0)?;
+        let zero = ki64(rec, 0)?;
+        rec.guard(IrOp::EQ, unusual, zero)?;
+        let len = rec.emit(IrOp::FLOAD, IrType::I64, text.0, Field::StrLength as u16)?;
+        let data = rec.emit(IrOp::FREF, IrType::PTR, text.0, Field::StrData as u16)?;
+        let first = rec.emit(IrOp::XLOAD, IrType::I64, data.0, XLOAD_WORD | XLOAD_READONLY)?;
+        let next = rec.emit(IrOp::ADD, IrType::PTR, data.0, eight.0)?;
+        let long = rec.emit(IrOp::CMPLT, IrType::BOOL, eight.0, len.0)?;
+        let pair = rec.emit(IrOp::CARG, IrType::NIL, next.0, data.0)?;
+        let at = rec.emit(IrOp::SELECT, IrType::PTR, long.0, pair.0)?;
+        let second = rec.emit(IrOp::XLOAD, IrType::I64, at.0, XLOAD_WORD | XLOAD_READONLY)?;
+        Ok([len, first, second])
+    };
+    let [len, a0, a1] = operand(rec, a)?;
+    let [other, b0, b1] = operand(rec, b)?;
+    let sixteen = ki64(rec, 16)?;
+    rec.guard(IrOp::LE, len, sixteen)?;
+    // The masks of the first str's units in each word: shift counts kept below 64, the
+    // full and empty words chosen.
+    let one = ki64(rec, 1)?;
+    let ones = ki64(rec, -1)?;
+    let none = ki64(rec, 0)?;
+    let three = ki64(rec, 3)?;
+    let low = ki64(rec, 63)?;
+    let bits = rec.emit(IrOp::BSHL, IrType::I64, len.0, three.0)?;
+    let units = |rec: &mut Recorder, count: IrRef| -> RecResult<IrRef> {
+        let count = rec.emit(IrOp::BAND, IrType::I64, count.0, low.0)?;
+        let top = rec.emit(IrOp::BSHL, IrType::I64, one.0, count.0)?;
+        rec.emit(IrOp::SUB, IrType::I64, top.0, one.0)
+    };
+    let select = |rec: &mut Recorder, cond: IrRef, yes: IrRef, no: IrRef| -> RecResult<IrRef> {
+        let pair = rec.emit(IrOp::CARG, IrType::NIL, yes.0, no.0)?;
+        rec.emit(IrOp::SELECT, IrType::I64, cond.0, pair.0)
+    };
+    let short = rec.emit(IrOp::CMPLT, IrType::BOOL, len.0, eight.0)?;
+    let part = units(rec, bits)?;
+    let m0 = select(rec, short, part, ones)?;
+    let sixty_four = ki64(rec, 64)?;
+    let rest = rec.emit(IrOp::SUB, IrType::I64, bits.0, sixty_four.0)?;
+    let part = units(rec, rest)?;
+    let partial = rec.emit(IrOp::CMPLT, IrType::BOOL, len.0, sixteen.0)?;
+    let m1 = select(rec, partial, part, ones)?;
+    let long = rec.emit(IrOp::CMPLT, IrType::BOOL, eight.0, len.0)?;
+    let m1 = select(rec, long, m1, none)?;
+    let x0 = rec.emit(IrOp::BXOR, IrType::I64, a0.0, b0.0)?;
+    let x0 = rec.emit(IrOp::BAND, IrType::I64, x0.0, m0.0)?;
+    let x1 = rec.emit(IrOp::BXOR, IrType::I64, a1.0, b1.0)?;
+    let x1 = rec.emit(IrOp::BAND, IrType::I64, x1.0, m1.0)?;
+    let lengths = rec.emit(IrOp::BXOR, IrType::I64, len.0, other.0)?;
+    let words = rec.emit(IrOp::BOR, IrType::I64, x0.0, x1.0)?;
+    rec.emit(IrOp::BOR, IrType::I64, words.0, lengths.0).map(Some)
 }
 
 /// [`str_equal`] of a typed `str` against a constant Latin-1 str of 2 to 8 units: an `i64`

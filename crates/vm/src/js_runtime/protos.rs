@@ -163,6 +163,23 @@ fn cached_array_species(rt: &Rt, items: Gc<List>) -> bool {
     Gc::<Type>::downcast(ctor).is_some_and(|ty| ty.version.get() == guard.class_version)
 }
 
+/// The facts [`cached_array_species`] proves for every exact array without own properties,
+/// when they hold now: the `Array.prototype` dict, its keys version, the entry index of its
+/// `constructor` and that constructor, the `Array` class, with its version. A trace guards
+/// them (and the array's lack of own properties) instead of passing `species` to
+/// [`can_trace_window`] at every call.
+pub fn array_species_proof(rt: &Rt) -> Option<(Gc<Dict>, u32, u32, Gc<Type>, u32)> {
+    // SAFETY: JS builtins run on this VM thread; this read cannot re-enter it.
+    let vm = unsafe { VmThread::from_rt_ref(rt) };
+    let guard = vm.interpreter().js_array_species.get();
+    if guard.keys == 0 { return None; }
+    let proto = Gc::<Dict>::exact(vm.state(&JS_ARRAY_PROTO_KEY))?;
+    if proto.keys_version.get() != guard.keys { return None; }
+    // SAFETY: the live unique keys version identifies the exact prototype and slot.
+    let ctor = Gc::<Type>::downcast(unsafe { dict::value_at(proto, guard.slot) })?;
+    (ctor.version.get() == guard.class_version).then_some((proto, guard.keys, guard.slot, ctor, guard.class_version))
+}
+
 /// The longest array a trace runs a window body over: the recorder unrolls its loop (within
 /// its unroll limit), and a longer traversal takes the native method's own loop kernel.
 pub const WINDOW_MAX: usize = 12;
@@ -183,6 +200,32 @@ pub fn can_trace_window(rt: &Rt, array: Value, species: bool) -> bool {
         && !unsafe { vm.thread_state().as_ref() }.is_some_and(|s| s.stack_sampler.is_some())
         && rt.th.pending_poll() & abi::Thread::TRACE_POLL_BITS == 0
         && rt.th.depth.saturating_add(2) < rt.th.recursion_limit()
+}
+
+/// Where a trace reads the observers [`can_trace_window`] rules out that may appear while it
+/// runs (its other conditions are the VM's configuration, fixed when the trace is recorded,
+/// and the stack and poll words of the thread): bytes that are nonzero while a tracing
+/// function is set and while the CPU profiler runs, and the thread's stack sampler slot (null
+/// when none; `None` without a registered thread, which has none).
+pub struct WindowObservers {
+    /// `TraceState::active` of this thread.
+    pub tracing: usize,
+    /// The CPU profiler's flag.
+    pub profiling: usize,
+    /// `ThreadState::stack_sampler`, a pointer word.
+    pub sampler: Option<usize>,
+}
+
+/// [`WindowObservers`] of the running thread.
+pub fn window_observers(rt: &Rt) -> WindowObservers {
+    // SAFETY: this is a JS builtin on the active interpreter thread.
+    let vm = unsafe { VmThread::from_rt_ref(rt) };
+    WindowObservers {
+        tracing: vm.local.trace.active_flag().addr(),
+        profiling: crate::cpu_profile::active_flag().addr(),
+        // SAFETY: the registered thread state is live and pinned under the GIL.
+        sampler: unsafe { vm.thread_state().as_ref() }.map(|state| (&raw const state.stack_sampler).addr()),
+    }
 }
 
 /// The window body a trace may run in place of the intrinsic `Array.prototype` method `def`

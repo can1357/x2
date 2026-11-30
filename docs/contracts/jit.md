@@ -2141,11 +2141,18 @@ inside another recording, so the trace unrolls its loop and inlines the callback
 The bodies' code has `JitPolicy::BOUNDED_LOOPS`: side, entry and stitch recordings
 unroll its counted loop too, so a call over an array of another length continues in
 a side trace instead of stopping at the loop header. A `map` or `filter` result
-starts with room for the whole traversal (`newResult`). A callback the trace made
-(`NEWFUNC`) and passed in needs no code guard while no Python ran since: it stays sunk.
-The call still guards the resolved native, the actual receiver and the callback's
-code, and calls `js_can_window` at every execution: the length bound, for `map` and
-`filter` the default species, and no observer that would see the body's frames.
+starts with room for the whole traversal (`newResult`): in a trace an emptied
+`NEWLIST` of the guarded length, which sinks when only its length is read. A callback
+the trace made (`NEWFUNC`) and passed in needs no code guard while no Python ran
+since: it stays sunk. The call still guards the resolved native, the actual receiver
+and the callback's code, and at every execution `js_runtime::can_trace_window`'s
+conditions: the length bound; for `map` and `filter` the default species (the array
+has no own properties, `Array.prototype`'s keys and its `constructor` entry are as
+recorded and that is `Array` at its recorded version); no allocation observer, tracing
+function, CPU profiler or stack sampler (`js_runtime::window_observers`: bytes and a
+pointer word the trace reads), no pending trace poll and room for the body's frames
+below the recursion limit. A species the recording cannot prove keeps the
+`js_can_window` call.
 Only the recording driver substitutes the prepared guest function in the original
 method window; other calls continue through the public native. The callback runs
 normally, including its reads, writes and abrupt completion. On an interior exit the

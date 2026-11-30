@@ -39,6 +39,11 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
+/// Where [`active`]'s flag lives, a byte compiled code reads (`js_runtime::window_observers`).
+pub fn active_flag() -> *const bool {
+    ACTIVE.as_ptr()
+}
+
 /// The frame a sample charges with the time since the previous safepoint, which ran in it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Charge {

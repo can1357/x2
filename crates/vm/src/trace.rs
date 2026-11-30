@@ -240,6 +240,12 @@ impl TraceState {
     pub const fn active(&self) -> bool {
         self.active
     }
+
+    /// Where [`Self::active`] lives, for compiled code that must notice a tool switched on
+    /// while it runs (a trace's array window, `js_runtime::window_observers`).
+    pub const fn active_flag(&self) -> *const bool {
+        &raw const self.active
+    }
 }
 
 impl Default for TraceState {
