@@ -509,8 +509,9 @@ impl Compiler {
             let _ = trace.work.set(recorded_work(ir));
             if start.parent.is_none() && start.kind == AnchorKind::Loop {
                 let _ = trace.int_slots.set(int_slots(ir, start.code.framesize()));
-                let _ = trace.carried_slots.set(carried_slots(ir, start.code.framesize()));
-                let _ = trace.item_slots.set(item_slots(ir, start.code.framesize()));
+                let carried = carried_slots(ir, start.code.framesize());
+                let _ = trace.item_slots.set(item_slots(ir, start.code.framesize(), &carried));
+                let _ = trace.carried_slots.set(carried);
             }
             // A return link's tail snapshot lies in the caller's code.
             trace.tail_code.set(tail_code);
@@ -645,9 +646,14 @@ fn carried_slots(ir: &IrBuf, framesize: usize) -> Box<[crate::trace::CarriedSlot
 /// value) whose checked value a frame slot below `framesize` holds when the check fails, each
 /// as that slot, the checked type and the check's exit in the loop frame: a loop's item (an
 /// array item, an untyped slot) or invariant whose type is the same at every pass of one run
-/// of the loop but may differ from the run the trace recorded. Recurrences are included
-/// too. Empty without `LOOP`.
-fn item_slots(ir: &IrBuf, framesize: usize) -> Box<[crate::trace::CarriedSlot]> {
+/// of the loop but may differ from the run the trace recorded. Not the slots of `carried`
+/// (recurrences, which retrain on their own: an int sum that is a float from each run's
+/// second pass must not use up the items' retraining). Empty without `LOOP`.
+fn item_slots(
+    ir: &IrBuf,
+    framesize: usize,
+    carried: &[crate::trace::CarriedSlot],
+) -> Box<[crate::trace::CarriedSlot]> {
     use crate::ir::ops::{SLOAD_INTS, SLOAD_TYPECHECK, UNBOX_INTS};
     use crate::ir::IrRef;
     let refs: Vec<IrRef> = ir.inst_refs().collect();
@@ -697,6 +703,7 @@ fn item_slots(ir: &IrBuf, framesize: usize) -> Box<[crate::trace::CarriedSlot]> 
             continue;
         };
         if usize::from(slot) < framesize
+            && !carried.iter().any(|recurrence| recurrence.slot == slot)
             && !slots.iter().any(|known| known.exit == exit as u32 && known.slot == slot)
         {
             slots.push(crate::trace::CarriedSlot {

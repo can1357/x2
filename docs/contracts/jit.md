@@ -872,7 +872,7 @@ module.
   accumulator crossed 2**46), the root is retired at once: its
   re-recording reads the slot as a wide int (`Trace::int_slots`). A hot exit of a root loop
   through a snapshot flagged `SNAP_DICT_GET_MISS` or `SNAP_SPECULATED` (a `dict.get` recorded
-  missing now hits; a speculated divisor or absent-key filter bit varies, below) retires the root once per anchor for
+  missing now hits; a speculated divisor or absent-key filter bit varies, below) retires the root once per anchor and kind for
   *retraining* (`Engine::retrain`): the give-up is counted like any other, but the anchor's
   counter is parked at 1, so its next arrival records again. A wait of the penalty would let
   the interpreter run the loop, calls included, until the entry anchors of the functions the
@@ -895,7 +895,8 @@ module.
   wide-int rule above. A loop's item or invariant retrains the same way (`retire trace N:
   a loop's item changed type`) when the hot exit is a type check of the pre-roll
   (`Trace::item_slots`: a type-checked `SLOAD`, or a guarded `UNBOX` of any value, whose
-  checked value a frame slot holds at the exit, the snapshot's or the load's own) and that
+  checked value a frame slot holds at the exit, the snapshot's or the load's own, other than
+  a carried slot's) and that
   slot now holds another type: one run of the loop over ints, the next runs over floats
   (spectral-norm's `sum(u_j / f(i, j) for j, u_j in enumerate(u))`: 4.4 ns per item
   through the side trace, 1.45 ns retrained; `for x in a: s += x / 3` 5.8 ns against
@@ -904,9 +905,14 @@ module.
   traces after at most this one retraining. Without the rule the exit grew a side trace that
   ran each iteration from its own slot loads and guards back to the root's failing check
   (generator.js: 13.5 ms, 4.2 ms retrained; `s += i * 1048576` over 2e7 items: 87 ms, 14 ms
-  retrained). Once per anchor like the other retrainings (`State::retires` has no entry
-  yet): a type that changes again, or alternates, gets the side trace, so no loop is
-  recorded more than once for it and none is blacklisted by it. When such an exit of a loop trace is hot and
+  retrained). Each kind of retraining (a table or speculation, a carried slot, an item)
+  happens once per anchor (`Engine::take_retrain`), and only while the anchor has retired
+  fewer than `MAX_RETIRES - 1` traces: a type that changes again, or alternates, gets the
+  side trace, so no loop is recorded more than once for each kind and none is blacklisted
+  by a retraining. One kind does not use up another's: `s = 0` before `for x in a: s += x / 3`
+  retrains the loop on the carried `s` (an int at each call's first pass) during warm-up
+  over ints, and items that are floats later still retrain it (4.6 ns per item through the
+  side traces, 0.8 ns retrained). When such an exit of a loop trace is hot and
   recordable, it first grows a side trace that starts at the anchor itself (the recorder runs
   the anchor's saved instruction and links back to the root at the header). Otherwise, once
   it has fired `hotexit` times and accounts for at least 3/4 of the trace's entries, the

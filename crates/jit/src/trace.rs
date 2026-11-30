@@ -663,8 +663,8 @@ pub struct Trace {
     /// for retraining.
     pub carried_slots: core::cell::OnceCell<Box<[CarriedSlot]>>,
     /// The frame slots whose type a root loop trace checks before its loop and before writing
-    /// them (a loop's item: a typed `SLOAD`, or an `UNBOX` of an untyped one; recurrences
-    /// too), set by `jit::compile`: when
+    /// them (a loop's item: a typed `SLOAD`, or an `UNBOX` of an untyped one; not a slot of
+    /// [`Self::carried_slots`]), set by `jit::compile`: when
     /// such a check's exit turns hot on a value of another type (the items of this run of the
     /// loop are floats, the recording's were ints), the root is retired once per anchor for
     /// retraining, as for [`Self::carried_slots`].

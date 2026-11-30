@@ -206,10 +206,13 @@ fn retrained_root(log: &str, name: &str) -> bool {
 fn a_loop_whose_items_changed_type_is_retrained_once() {
     let program = data!("jit_shape_item_retyped.py");
     let (out, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
-    assert_eq!(out, "666666.6666666666 666666.6666666666 2000000.0 1333000.0\n");
+    assert_eq!(out, "666666.6666666666 666666.6666666666 2000000.0 666666.6666666666 1333000.0\n");
     let retrained = item_retyped(&log).len();
-    assert!((3..=4).contains(&retrained), "`fed`, `plain`, `weighted` once, `flipping` at most once:\n{log}");
-    for name in ["fed.<locals>.<genexpr>", "plain", "weighted.<locals>.<genexpr>"] {
+    assert!(
+        (4..=5).contains(&retrained),
+        "`fed`, `plain`, `weighted`, `counted` once, `flipping` at most once:\n{log}"
+    );
+    for name in ["fed.<locals>.<genexpr>", "plain", "weighted.<locals>.<genexpr>", "counted"] {
         assert!(retrained_root(&log, name), "`{name}` was not retrained:\n{log}");
     }
     assert!(!log.contains("blacklist"), "an anchor was given up:\n{log}");

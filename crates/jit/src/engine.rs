@@ -677,6 +677,19 @@ const MAX_SIDE_BYTES: usize = 128 * 1024;
 /// Retirements of one anchor's traces before the anchor is blacklisted for the run.
 pub const MAX_RETIRES: u8 = 3;
 
+/// A kind of retraining of a root loop ([`Engine::take_retrain`]), as a bit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Retrain(u8);
+
+impl Retrain {
+    /// A `dict.get` recorded missing now hits, or a speculated divisor varies.
+    const TABLE: Self = Self(1);
+    /// A slot the loop carries changed type.
+    const CARRIED: Self = Self(2);
+    /// The loop's items changed type.
+    const ITEM: Self = Self(4);
+}
+
 /// Back edges (or entries) an anchor that tripped while a module was being imported waits
 /// before its next trip ([`Engine::waits_for_import`]).
 pub const IMPORT_TRIP_EDGES: u16 = 1000;
@@ -930,6 +943,8 @@ pub(crate) struct State {
     pub(crate) blacklist: HashSet<usize, BuildHasherDefault<WordHasher>>,
     /// Retirements so far, by anchor address.
     pub(crate) retires: WordMap<usize, u8>,
+    /// The kinds of retraining each anchor had ([`Engine::take_retrain`]), by anchor address.
+    retrains: WordMap<usize, Retrain>,
     /// Loop anchors retired because their runs were short (few iterations per entry).
     pub(crate) short_loops: HashSet<usize, BuildHasherDefault<WordHasher>>,
     /// Loop headers whose first hot trip was handed to the enclosing loop
@@ -1193,6 +1208,7 @@ impl Engine {
                 penalties: Penalties::new(),
                 blacklist: HashSet::default(),
                 retires: WordMap::default(),
+                retrains: WordMap::default(),
                 short_loops: HashSet::default(),
                 deferred: HashSet::default(),
                 nests: HashSet::default(),
@@ -3616,6 +3632,22 @@ impl Engine {
         self.abort(&start, reason);
     }
 
+    /// Whether the root loop anchored at address `pc` may be retrained for `kind` (and notes
+    /// that it is): once per kind, so one kind of change (an accumulator that became a float
+    /// in each call's first pass) does not use up another's (the items that became floats
+    /// later), and only while the anchor has retired fewer than `MAX_RETIRES - 1` traces, so
+    /// a retraining never brings it to the blacklist.
+    fn take_retrain(&self, pc: usize, kind: Retrain) -> bool {
+        let mut state = self.state.borrow_mut();
+        let retires = state.retires.get(&pc).copied().unwrap_or(0);
+        let done = state.retrains.entry(pc).or_insert(Retrain(0));
+        if done.0 & kind.0 != 0 || retires.saturating_add(1) >= MAX_RETIRES {
+            return false;
+        }
+        done.0 |= kind.0;
+        true
+    }
+
     /// [`Self::retire`] for a root trace whose guard showed that the program changed its ways
     /// (a table that was filled is now updated, a speculated divisor varies): the anchor's
     /// next arrival records again, without the wait of its penalty. Meanwhile the interpreter
@@ -4165,7 +4197,7 @@ impl Engine {
             && trace.kind == AnchorKind::Loop
             && trace.parent.is_none()
             && trace.tail.get().is_none()
-            && !self.state.borrow().retires.contains_key(&anchor.addr())
+            && self.take_retrain(anchor.addr(), Retrain::TABLE)
         {
             // Filling a table often precedes updating it. A side trace would run the
             // miss-root lookup on every later hit before doing the lookup again. Allow a
@@ -4181,9 +4213,9 @@ impl Engine {
         } else if hot
             && trace.kind == AnchorKind::Loop
             && trace.parent.is_none()
-            && !self.state.borrow().retires.contains_key(&anchor.addr())
             // SAFETY: restore published the loop frame at the trace's BASE.
             && unsafe { carried_retyped(&trace, exitno, state.base()) }
+            && self.take_retrain(anchor.addr(), Retrain::CARRIED)
         {
             // The same failure at every pass from now on (a JS sum that left the int range
             // is a float for good), and a side trace there would run the rest of each
@@ -4195,9 +4227,9 @@ impl Engine {
         } else if hot
             && trace.kind == AnchorKind::Loop
             && trace.parent.is_none()
-            && !self.state.borrow().retires.contains_key(&anchor.addr())
             // SAFETY: restore published the loop frame at the trace's BASE.
             && unsafe { item_retyped(&trace, exitno, state.base()) }
+            && self.take_retrain(anchor.addr(), Retrain::ITEM)
         {
             // The loop runs over items of another type than its recording saw (ints in the
             // first run, floats from then on): the pre-roll's check fails at every pass,
