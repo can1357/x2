@@ -278,7 +278,7 @@ pub fn call_effects(declared: SigEffects) -> Effects {
     if has(SigEffects::THROWS) {
         effects = effects.with(Effects::RAISE);
     }
-    if has(SigEffects::CALLBACKS) {
+    if has(SigEffects::CALLBACKS) || has(SigEffects::YIELDS) {
         effects = effects
             .with(Effects::ALLOC)
             .with(Effects::PYTHON)

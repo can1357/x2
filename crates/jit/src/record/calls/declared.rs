@@ -37,10 +37,14 @@ pub(super) fn callable(def: &MethodDef, count: usize) -> bool {
 
 /// Whether `def` is a leaf a slot path ([`slot`]) can call with `count` arguments after the
 /// receiver: one taking any value at those positions, as the slot paths pass refs of
-/// operands they guarded themselves.
+/// operands they guarded themselves, and keeping the GIL (a slot is reached from inlined
+/// frames and frames with unpublished cells alike).
 pub(super) fn slot_callable(def: &MethodDef, count: usize) -> bool {
     callable(def, count)
-        && def.leaf.is_some_and(|leaf| leaf.args.iter().take(count).all(|&kind| kind == LeafArg::Any))
+        && def.leaf.is_some_and(|leaf| {
+            !leaf.effects.contains(objects::SigEffects::YIELDS)
+                && leaf.args.iter().take(count).all(|&kind| kind == LeafArg::Any)
+        })
 }
 
 /// The declared kind of `def`'s argument `index`.
@@ -116,6 +120,15 @@ fn argument(rec: &mut Recorder, slot: usize, kind: LeafArg) -> RecResult<IrRef> 
     value_ref(rec, slot)
 }
 
+/// Whether `def`'s leaf may be called at the recording's depth: one that may release the GIL
+/// (`SigEffects::YIELDS`) lets other threads look at this one's frames, which inlined frames
+/// are not, so only at inline depth 0 (as typed calls with callbacks).
+fn here(rec: &Recorder, def: &MethodDef) -> bool {
+    let yields = def.leaf.is_some_and(|leaf| leaf.effects.contains(objects::SigEffects::YIELDS));
+    // Such a call publishes the frame as a Python-running helper does (`helpers::call`).
+    !yields || (rec.depth() == 0 && !rec.has_recorded_cell() && !rec.has_virtual_js_locals())
+}
+
 /// The object in `slot`, its type guarded to be exactly `bytes`.
 fn exact_bytes(rec: &mut Recorder, slot: usize) -> RecResult<IrRef> {
     let object = heap_ref(rec, slot)?.ok_or(Abort("leaf bytes argument is an immediate"))?;
@@ -149,7 +162,7 @@ pub(super) fn record(
             (def, Some(receiver), receiver + 1..args.end)
         }
     };
-    if !callable(def, rest.len()) {
+    if !callable(def, rest.len()) || !here(rec, def) {
         return Ok(false);
     }
     let rt = runtime(rec);

@@ -1049,8 +1049,10 @@ owners while HANDOFF's T3–T5 are open; schedule it after them.
      (`MethodDef::as_leaf_when`, `objects::LeafArg`). Declared: `zlib.crc32`/`adler32`
      (exact `bytes` up to the 5 KiB GIL-release size, a start value in `u32_mask`'s quiet
      range), `binascii.hexlify`/`b2a_hex`/`b2a_base64` (exact `bytes`),
-     `unhexlify`/`a2b_hex`/`a2b_base64` (exact `str` or `bytes`), `crc32`/`crc_hqx`; tested by
-     `crates/cli/tests/jit_leaf_families.rs`.
+     `unhexlify`/`a2b_hex`/`a2b_base64` (exact `str` or `bytes`), `crc32`/`crc_hqx`;
+     `_hashlib.openssl_*` constructors (`bytes` up to `_GIL_MINSIZE`), `HASH.update`,
+     `digest`, `hexdigest`, `copy` (their lock may wait with the GIL released:
+     `SigEffects::YIELDS`); tested by `crates/cli/tests/jit_leaf_families.rs`.
 3. **Native iterators in traces.**
    - Design: the `__next__` of `itertools` iterators (`chain`, `islice`, `repeat`, `starmap`,
      `accumulate`, `zip_longest`, `product`, `permutations`, `combinations`, `groupby`,

@@ -132,6 +132,11 @@ impl SigEffects {
     /// May run JavaScript (a `bun:ffi` `JSCallback` called during the call): every other
     /// effect too, and the caller's published `pc` must be current.
     pub const CALLBACKS: Self = Self(1 << 4);
+    /// May release the GIL (waiting for a native lock another thread holds, hashing a long
+    /// buffer): other threads run Python meanwhile, so it counts as every effect but
+    /// raising, and the caller's published `pc` must be current. The call itself runs no
+    /// Python and raises no exception another thread left.
+    pub const YIELDS: Self = Self(1 << 5);
 
     /// Both sets of effects.
     #[must_use]

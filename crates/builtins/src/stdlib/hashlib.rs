@@ -5,8 +5,8 @@ use core::cell::RefCell;
 
 use abi::Value;
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Type, TypeFlags, bytes, call,
-    dict, int, intern, native, number, string, tuple, typeops,
+    BuiltinType, Exc, Gc, LeafArg, MethodDef, NativeFn, PyResult, Raised, Rt, SigEffects, Type,
+    TypeFlags, bytes, call, dict, int, intern, native, number, string, tuple, typeops,
 };
 use vm::{TypeKey, VmThread};
 
@@ -512,14 +512,16 @@ static HASH_METHODS: &[MethodDef] = &[
     MethodDef::method("__repr__", NativeFn::NoArgs(hash_repr)),
     MethodDef::method("update", NativeFn::OneArg(hash_update)).with_doc(
         "update($self, obj, /)\n--\n\nUpdate this hash object's state with the provided string.",
-    ),
+    ).as_leaf_when(LOCKED, SHORT_DATA),
     MethodDef::method("digest", NativeFn::NoArgs(hash_digest))
-        .with_doc("digest($self, /)\n--\n\nReturn the digest value as a bytes object."),
+        .with_doc("digest($self, /)\n--\n\nReturn the digest value as a bytes object.")
+        .as_leaf(LOCKED),
     MethodDef::method("hexdigest", NativeFn::NoArgs(hash_hexdigest)).with_doc(
         "hexdigest($self, /)\n--\n\nReturn the digest value as a string of hexadecimal digits.",
-    ),
+    ).as_leaf(LOCKED),
     MethodDef::method("copy", NativeFn::NoArgs(hash_copy))
-        .with_doc("copy($self, /)\n--\n\nReturn a copy of the hash object."),
+        .with_doc("copy($self, /)\n--\n\nReturn a copy of the hash object.")
+        .as_leaf(LOCKED),
     MethodDef::getter("name", hash_name),
     MethodDef::getter("digest_size", hash_digest_size),
     MethodDef::getter("block_size", hash_block_size),
@@ -1060,18 +1062,30 @@ const fn get_fips_mode(_: &mut Rt, _: Value) -> PyResult<Value> {
     Ok(Value::int(0).expect("zero"))
 }
 
+// Leaf declarations (`MethodDef::as_leaf_when`, ADR 0223). Input of at most `_GIL_MINSIZE`
+// (2048 bytes) is hashed with the GIL held (`hash_input`); an exact `bytes` exports without
+// Python. A new object's lock is free; an existing object's lock may be held by a thread
+// hashing a long buffer, and waiting for it releases the GIL (`SigEffects::YIELDS`).
+
+/// A constructor's or `update`'s data for which nothing releases the GIL.
+const SHORT_DATA: &[LeafArg] = &[LeafArg::Bytes { max_len: super::hash::GIL_MINSIZE as u32 }];
+/// A constructor allocates its object and raises (`MemoryError`).
+const CONSTRUCTOR: SigEffects = SigEffects::ALLOCATES.union(SigEffects::THROWS);
+/// A method takes the object's lock, which may wait with the GIL released.
+const LOCKED: SigEffects = CONSTRUCTOR.union(SigEffects::YIELDS);
+
 static FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("new", NativeFn::Keywords(hash_new)),
-    MethodDef::method("openssl_md5", NativeFn::Keywords(openssl_md5)),
-    MethodDef::method("openssl_sha1", NativeFn::Keywords(openssl_sha1)),
-    MethodDef::method("openssl_sha224", NativeFn::Keywords(openssl_sha224)),
-    MethodDef::method("openssl_sha256", NativeFn::Keywords(openssl_sha256)),
-    MethodDef::method("openssl_sha384", NativeFn::Keywords(openssl_sha384)),
-    MethodDef::method("openssl_sha512", NativeFn::Keywords(openssl_sha512)),
-    MethodDef::method("openssl_sha3_224", NativeFn::Keywords(openssl_sha3_224)),
-    MethodDef::method("openssl_sha3_256", NativeFn::Keywords(openssl_sha3_256)),
-    MethodDef::method("openssl_sha3_384", NativeFn::Keywords(openssl_sha3_384)),
-    MethodDef::method("openssl_sha3_512", NativeFn::Keywords(openssl_sha3_512)),
+    MethodDef::method("openssl_md5", NativeFn::Keywords(openssl_md5)).as_leaf_when(CONSTRUCTOR, SHORT_DATA),
+    MethodDef::method("openssl_sha1", NativeFn::Keywords(openssl_sha1)).as_leaf_when(CONSTRUCTOR, SHORT_DATA),
+    MethodDef::method("openssl_sha224", NativeFn::Keywords(openssl_sha224)).as_leaf_when(CONSTRUCTOR, SHORT_DATA),
+    MethodDef::method("openssl_sha256", NativeFn::Keywords(openssl_sha256)).as_leaf_when(CONSTRUCTOR, SHORT_DATA),
+    MethodDef::method("openssl_sha384", NativeFn::Keywords(openssl_sha384)).as_leaf_when(CONSTRUCTOR, SHORT_DATA),
+    MethodDef::method("openssl_sha512", NativeFn::Keywords(openssl_sha512)).as_leaf_when(CONSTRUCTOR, SHORT_DATA),
+    MethodDef::method("openssl_sha3_224", NativeFn::Keywords(openssl_sha3_224)).as_leaf_when(CONSTRUCTOR, SHORT_DATA),
+    MethodDef::method("openssl_sha3_256", NativeFn::Keywords(openssl_sha3_256)).as_leaf_when(CONSTRUCTOR, SHORT_DATA),
+    MethodDef::method("openssl_sha3_384", NativeFn::Keywords(openssl_sha3_384)).as_leaf_when(CONSTRUCTOR, SHORT_DATA),
+    MethodDef::method("openssl_sha3_512", NativeFn::Keywords(openssl_sha3_512)).as_leaf_when(CONSTRUCTOR, SHORT_DATA),
     MethodDef::method("openssl_shake_128", NativeFn::Keywords(openssl_shake_128)),
     MethodDef::method("openssl_shake_256", NativeFn::Keywords(openssl_shake_256)),
     MethodDef::method("hmac_new", NativeFn::Keywords(hmac_new)),

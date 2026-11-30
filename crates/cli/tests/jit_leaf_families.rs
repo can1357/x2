@@ -72,6 +72,15 @@ fn family(program: &str, expected: &str, natives: &[&str]) {
 }
 
 #[test]
+fn hashlib() {
+    family(
+        data!("jit_leaves_hashlib.py"),
+        include_str!("data/jit_leaves_hashlib.out"),
+        &["openssl_md5", "openssl_sha256", "hexdigest", "digest", "update"],
+    );
+}
+
+#[test]
 fn zlib_and_binascii() {
     family(
         data!("jit_leaves_zlib_binascii.py"),

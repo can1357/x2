@@ -54,8 +54,9 @@ pub(super) fn record(
     if args.len() != sig.args.len() || (receiver_owner.is_some() && args.is_empty()) {
         return Ok(false);
     }
-    // A callback may inspect the stack: inlined frames exist only in the snapshot.
-    if sig.effects.contains(SigEffects::CALLBACKS) && rec.depth() != 0 {
+    // A callback, or another thread while the GIL is released, may inspect the stack:
+    // inlined frames exist only in the snapshot.
+    if exposes_frames(sig) && rec.depth() != 0 {
         return Ok(false);
     }
     let rt = runtime(rec);
@@ -127,6 +128,12 @@ pub(super) fn record(
     Ok(true)
 }
 
+/// Whether a call by `sig` lets other code look at the running thread's frames (a callback,
+/// another thread while it releases the GIL), so it is recorded only at inline depth 0.
+pub(super) fn exposes_frames(sig: &objects::NativeSig) -> bool {
+    sig.effects.contains(SigEffects::CALLBACKS) || sig.effects.contains(SigEffects::YIELDS)
+}
+
 /// The typed entry of `def` when it takes exactly `count` boxed values (`SigArg::Value`) and
 /// typed calls are on: the shape of a special method's typed entry, whose receiver and
 /// operands are objects.
@@ -153,7 +160,7 @@ pub(super) fn slot(
     };
     let Some(sig) = takes_values(def, args.len() + 1) else { return Ok(None) };
     // A callback may inspect the stack: inlined frames exist only in the snapshot.
-    if sig.effects.contains(SigEffects::CALLBACKS) && rec.depth() != 0 {
+    if exposes_frames(sig) && rec.depth() != 0 {
         return Ok(None);
     }
     let Some(id) = typed::native(def) else { return Ok(None) };

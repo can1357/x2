@@ -4368,7 +4368,7 @@ fn native_operator(
 
 /// The result of `a <operator> b` called as [`native_operator`] describes, without writing
 /// it; `None` (nothing emitted) when the step does not qualify. With `rerun`, only a step
-/// whose body neither writes nor calls back qualifies: a branch on the
+/// whose body neither writes, calls back nor releases the GIL qualifies: a branch on the
 /// result exits before the instruction when the result is no `bool`, and the interpreter
 /// then calls the body again.
 pub(super) fn native_operator_call(
@@ -4384,14 +4384,16 @@ pub(super) fn native_operator_call(
         return Ok(None);
     };
     let typed = typed::takes_values(step.def, 2).filter(|sig| {
-        rec.depth() == 0 || !sig.effects.contains(objects::SigEffects::CALLBACKS)
+        rec.depth() == 0 || !typed::exposes_frames(sig)
     });
     if typed.is_none() && !declared::slot_callable(step.def, 1) {
         return Ok(None);
     }
     let effects = typed.map(|sig| sig.effects).or(step.def.leaf.map(|leaf| leaf.effects));
     let repeatable = effects.is_some_and(|effects| {
-        !effects.contains(SigEffects::WRITES) && !effects.contains(SigEffects::CALLBACKS)
+        !effects.contains(SigEffects::WRITES)
+            && !effects.contains(SigEffects::CALLBACKS)
+            && !effects.contains(SigEffects::YIELDS)
     });
     if rerun && !repeatable {
         return Ok(None);

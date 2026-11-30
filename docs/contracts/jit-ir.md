@@ -2274,7 +2274,9 @@ register, with only call-clobbered scratch registers):
 **Effects.** `PURE` → none (`CALLN`); `READS` → `LOAD` (`CALLL`); `WRITES` → `STORE LOAD`
 (`CALLS`); `ALLOCATES` → `ALLOC` (`CALLA`, or `CALLS` with a store); `THROWS` → `RAISE`
 (the result is `val`, `ERRCHK` follows); `CALLBACKS` → `ALLOC PYTHON STORE LOAD` (`CALLS`),
-and the recorder follows the call with `exc_pending` + `ERRCHK`. The obligations each class
+and the recorder follows the call with `exc_pending` + `ERRCHK`; `YIELDS` (the call may
+release the GIL: a native lock's wait, a long buffer) → the same effects without the
+`exc_pending` check, a leaf declaring it only at inline depth 0 with no unpublished cell. The obligations each class
 puts on the sig's owner and what the optimiser does with it:
 
 - **Pure** (`CALLN`): the result depends only on the arguments, and the entry reads no
