@@ -83,6 +83,7 @@
 //! no group tree.
 
 use core::fmt::Write;
+use core::hint::cold_path;
 use core::ops::Range;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -635,6 +636,7 @@ pub unsafe fn release_frame_object(vm: &mut VmThread, base: *mut Value, pc: Opti
         Ok(())
     })();
     if released.is_err() {
+        cold_path();
         vm.rt.clear_exception();
     }
     if let Some(exception) = pending {
@@ -648,6 +650,7 @@ fn js_exit_mask<'a>(
     vm: &VmThread, code: &'a Code, pc: *const Ins,
 ) -> Option<(&'a compiler::LiveSets, usize)> {
     if vm.config().js_keep_dead_locals {
+        cold_path();
         return None;
     }
     let sets = code.js_local_sets()?;
@@ -1188,6 +1191,7 @@ pub unsafe fn keep_entry_locals(
     // `ENTER` can reject a frame before all its fixed slots have been reserved.
     let room = vm.rt.th.stack_end.addr().saturating_sub(base.addr()) / core::mem::size_of::<Value>();
     if count > room {
+        cold_path();
         fields.set(&vm.rt, TB_LOCALS, Value::NONE);
     } else if let Some(slot) = code.locals_slot() {
         // SAFETY: caller contract: a fixed slot of the frame, its locals mapping.
@@ -1199,6 +1203,7 @@ pub unsafe fn keep_entry_locals(
         let list = match copies.list {
             Some(list) if copies.used + count <= list::len(list) => list,
             _ => {
+                cold_path();
                 let empty = [Value::NONE; SLOT_COPIES];
                 let exception = vm.rt.exception_value();
                 let created = if count <= SLOT_COPIES {

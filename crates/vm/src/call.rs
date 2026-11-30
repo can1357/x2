@@ -53,6 +53,7 @@
 //! [`run_with_locals`] instead.
 
 use core::fmt::Write;
+use core::hint::cold_path;
 use core::{ptr, slice};
 
 use abi::{Ctl, FRAME_HEADER_SLOTS, FUNC_SLOT, Kind, RootRange, St, Thread, Value};
@@ -140,6 +141,7 @@ pub fn call_python(
             )
         };
         if let Err(raised) = bound {
+            cold_path();
             // SAFETY: `base` is still the innermost frame.
             unsafe { frame::pop_entry(vm, base) };
             return Err(raised);
@@ -358,6 +360,7 @@ pub fn run_with_locals(
             )
         };
         if let Err(raised) = bound {
+            cold_path();
             // SAFETY: `base` is still the innermost frame.
             unsafe { frame::pop_entry(vm, base) };
             return Err(raised);
@@ -1146,6 +1149,7 @@ pub unsafe extern "C" fn call_slow(
     let callee = unsafe { window.offset(FUNC_SLOT).read() };
     let Some((function, receiver)) = python_callee(&vm.rt, callee) else {
         if crate::js_runtime::call_errors::js_call_of_non_callable(vm, callee) {
+            cold_path();
             return to_abi(Err(crate::js_runtime::call_errors::not_a_function(vm, callee)));
         }
         // SAFETY: the published frame roots the call window; the names are a code constant.
@@ -1291,6 +1295,7 @@ unsafe fn call_ex(
                 )
             },
             None if crate::js_runtime::call_errors::js_call_of_non_callable(vm, callee) => {
+                cold_path();
                 Err(crate::js_runtime::call_errors::not_a_function(vm, callee))
             }
             // SAFETY: the bytecode call site is published; with_expanded_inputs registered
@@ -1726,6 +1731,7 @@ fn bind_params(
     }
 
     if npos > argcount && !varargs {
+        cold_path();
         return Err(too_many_positional(
             rt,
             code,
@@ -1744,6 +1750,7 @@ fn bind_params(
             .filter(|&slot| params[slot as usize].is_unbound())
             .count();
         if missing > 0 {
+            cold_path();
             let names = missing_names(code, params, 0, first_default.max(0) as usize);
             return Err(missing_arguments(rt, &qualname(), "positional", &names));
         }
@@ -1778,6 +1785,7 @@ fn bind_params(
             missing = true;
         }
         if missing {
+            cold_path();
             let names = missing_names(code, params, argcount, total);
             return Err(missing_arguments(rt, &qualname(), "keyword-only", &names));
         }

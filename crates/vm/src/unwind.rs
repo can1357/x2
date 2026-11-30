@@ -50,6 +50,8 @@
 //! The unwinder returns `Ctl::Raise` only when materialising the exception raised a new one
 //! that replaced it; the drivers then run it again.
 
+use core::hint::{cold_path, unlikely};
+
 use abi::{
     CALLER_BASE_SLOT, CallerBase, Ctl, FRAME_HEADER_SLOTS, FUNC_SLOT, FrameInfo, FrameKind,
     FrameRet, INFO_SLOT, RET_SLOT, St, Value,
@@ -282,6 +284,7 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
             None
         };
         if vm.local.trace.active() {
+            cold_path();
             crate::trace::on_raise(vm, st.base, pc, record == Record::Skip);
         }
         // SAFETY: as above; the trace hook may have run Python, which leaves the state alone.
@@ -291,7 +294,7 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
                 // SAFETY: `st.base` is the live frame running `code`.
                 unsafe { traceback::note_reraise(vm, st.base, &code, pc) };
             }
-            if vm.local.trace.active() && !crate::trace::on_handled(vm, st.base, pc) {
+            if unlikely(vm.local.trace.active()) && !crate::trace::on_handled(vm, st.base, pc) {
                 // The callback raised: unwind its exception from the same PC.
                 record = Record::Here;
                 continue;
@@ -306,6 +309,7 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
         }
         record = Record::Here;
         if vm.local.trace.active() {
+            cold_path();
             crate::trace::on_unwind(vm, st.base, pc);
         }
         // SAFETY: as above.

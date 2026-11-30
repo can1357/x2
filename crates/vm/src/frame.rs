@@ -69,6 +69,7 @@
 //! raising it, and every collection clears that many slots above the mark it finds. A collection
 //! lowers it only to the highest top of any frame on the stack, as a return never raises it.
 
+use core::hint::cold_path;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::{hint, ptr, slice};
 
@@ -131,6 +132,7 @@ pub unsafe fn frame_top(base: *mut Value) -> *mut Value {
 #[inline(always)]
 pub fn note_top(th: &mut Thread, top: *mut Value) {
     if top > th.high_water {
+        cold_path();
         th.high_water = top;
     }
 }
@@ -983,6 +985,7 @@ pub const INFO_FRAME_OBJECT: u16 = 1 << 15;
 #[inline(always)]
 pub const fn push_depth(th: &mut Thread) -> bool {
     if th.depth >= th.recursion_limit() {
+        cold_path();
         return false;
     }
     th.depth += 1;
@@ -1127,6 +1130,7 @@ unsafe fn leave(st: &mut St, ret: FrameRet, value: Value) -> Ctl {
             Ctl::Exit(value.to_bits())
         }
         FrameKind::Py => {
+            cold_path();
             // SAFETY: caller contract.
             unsafe { return_py(st, ret, value) };
             Ctl::Next

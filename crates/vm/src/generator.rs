@@ -135,6 +135,7 @@
 //! | `__repr__` | `<generator object QUALNAME at 0x…>` (`coroutine`, `async_generator`) |
 
 use core::cell::Cell;
+use core::hint::{cold_path, unlikely};
 use core::ops::Deref;
 use core::ptr::{self, NonNull};
 use core::slice;
@@ -1072,6 +1073,7 @@ pub fn resume_native(vm: &mut VmThread, object: AnyGen, resume: Resume) -> u64 {
 fn resume_native_as(vm: &mut VmThread, object: AnyGen, resume: Resume, flags: u16) -> u64 {
     let function = object.func();
     if vm.check_native_nesting(function).is_err() {
+        cold_path();
         return Value::ERR.to_bits();
     }
     let th = vm.thread_ptr();
@@ -1184,7 +1186,7 @@ pub fn consume(
     object: AnyGen,
     sink: &mut dyn GeneratorSink,
 ) -> Option<PyResult<Consumed>> {
-    if object.kind() != GenKind::Generator || vm.tracing_active() {
+    if object.kind() != GenKind::Generator || unlikely(vm.tracing_active()) {
         return None;
     }
     match object.state() {
@@ -1287,6 +1289,7 @@ pub fn feed_traced(vm: &mut VmThread, object: AnyGen, item: Value) -> bool {
     if let Ok(taken) = feed_item(vm, object, item) {
         return taken;
     }
+    cold_path();
     let exception = vm.rt.take_exception();
     // SAFETY: as in `feed_item`.
     unsafe { (*object.feed.get().cast::<Feed<'_>>()).parked = exception };
@@ -1908,7 +1911,10 @@ pub unsafe fn suspend<O: Operands>(st: &mut St, o: O, value: Value, send_slot: u
             // Stopped or declined: suspend here normally, handing the item back.
             Ok(false) => {}
             // Suspend here normally and hand the resumer the pending error.
-            Err(_) => value = Value::ERR,
+            Err(_) => {
+                cold_path();
+                value = Value::ERR;
+            }
         }
     }
     // Only the YIELD's live slots are kept and traced (the initialised top drops to them).
@@ -1970,6 +1976,7 @@ pub unsafe fn suspend<O: Operands>(st: &mut St, o: O, value: Value, send_slot: u
     object.pc.set(resume_pc);
     object.yield_pc.set(yield_pc);
     if register {
+        cold_path();
         register_finalizer(&mut vm.rt, object);
     }
     object.send_slot.set(send_slot as u32);

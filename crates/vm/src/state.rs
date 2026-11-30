@@ -19,7 +19,7 @@
 
 use core::cell::{Cell, UnsafeCell};
 use core::fmt;
-use core::hint::black_box;
+use core::hint::{black_box, cold_path, likely, unlikely};
 use core::mem::{offset_of, replace};
 use core::num::NonZeroU64;
 use core::ptr::{self, NonNull, null, null_mut};
@@ -1629,7 +1629,7 @@ impl VmThread {
     /// entry calls it, so the no-recording case is one inlined test.
     #[inline(always)]
     pub(crate) fn suspend_jit_recording(&mut self) -> bool {
-        self.recording() && self.suspend_active_recording()
+        unlikely(self.recording()) && self.suspend_active_recording()
     }
 
     /// [`Self::suspend_jit_recording`] while this thread records.
@@ -2118,8 +2118,9 @@ impl VmThread {
     pub const fn new_function_version(&mut self) -> u32 {
         // Never `u32::MAX` (`quicken::POISON`): after `u32::MAX - 1` every version is 0.
         let version = self.shared.get_mut().next_function_version;
-        if version != 0 {
+        if likely(version != 0) {
             self.shared.get_mut().next_function_version = if version >= u32::MAX - 1 {
+                cold_path();
                 0
             } else {
                 version + 1

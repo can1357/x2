@@ -30,6 +30,7 @@
 
 use core::any::Any;
 use core::cell::{Cell, RefCell};
+use core::hint::{cold_path, unlikely};
 
 #[cfg(not(target_family = "wasm"))]
 use abi::Handler;
@@ -530,6 +531,7 @@ impl EntrySlot {
             if base.wrapping_add(self.extent.get() as usize) > thread.stack_end
                 || thread.depth.saturating_add(self.frames.get()) > thread.recursion_limit()
             {
+                cold_path();
                 return false;
             }
             self.untimed.set(left - 1);
@@ -564,7 +566,7 @@ pub unsafe fn run_claimed(
         let word = (slot.enter)(th, base, slot.mcode, kbase);
         running.set(running.get() - 1);
         if running.get() == 0
-            && flush_pending.get()
+            && unlikely(flush_pending.get())
             && let Some(engine) = engine(th)
         {
             engine.release_pending();

@@ -16,6 +16,8 @@
     reason = "handler bodies are named after their opcodes"
 )]
 
+use core::hint::{cold_path, likely};
+
 use abi::{Ctl, Ins, Kind, Op, St, Thread, Value};
 use objects::attrs::{LoadPlan, MethodPlan, ShadowCheck, StorePlan};
 use objects::dict;
@@ -107,7 +109,7 @@ fn method_shadow_leaf<'a>(
         return Some(true);
     };
     if let Some(instance) = Gc::<Instance>::downcast(object)
-        && field < u32::from(instance.ty().layout().fields)
+        && likely(field < u32::from(instance.ty().layout().fields))
     {
         // SAFETY: an `Instance` whose type's layout has the field.
         return Some(unsafe { instance::field_unchecked(object, field) }.is_unbound());
@@ -277,10 +279,12 @@ unsafe fn module_value(
     let (version, keys, index) =
         unsafe { ((*site).type_version, (*site).aux_version, (*site).index) };
     if rt.type_of(object).version.get() != version {
+        cold_path();
         return None;
     }
     let namespace = module::namespace(Gc::<Module>::downcast(object)?);
     if namespace.keys_version.get() != keys {
+        cold_path();
         return None;
     }
     // SAFETY: globally unique matching keys version proves the same live entry index.

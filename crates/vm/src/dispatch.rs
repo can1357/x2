@@ -70,6 +70,8 @@
     reason = "handler bodies share one signature whether or not they move control"
 )]
 
+use core::hint::{cold_path, likely};
+
 #[cfg(not(target_family = "wasm"))]
 use abi::Entry;
 use abi::{Ctl, Ins, Op, St, Thread, Value, Wide, for_each_op};
@@ -280,6 +282,7 @@ unsafe extern "rust-preserve-none" fn profiled<const ENTERED: bool>(
     // callers are complete.
     unsafe {
         if (*th).pending_poll() & Thread::POLL_CPU_PROFILE != 0 {
+            cold_path();
             let charge = if ENTERED { Charge::Caller } else { Charge::Running };
             cpu_profile::sample_requested(th, base, pc.sub(1), charge);
         }
@@ -1839,7 +1842,7 @@ pub unsafe fn execute(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 
         if (byte == JENTER || compiled_js)
             && (*vm).match_key() == KEY_PLAIN
             && (*vm).config().driver == Driver::Threaded
-            && (*th).pending_poll() & Thread::POLL_CPU_PROFILE == 0
+            && likely((*th).pending_poll() & Thread::POLL_CPU_PROFILE == 0)
             && core::ptr::fn_addr_eq(
                 (*(*vm).dispatch_table().add(usize::from(byte))).0,
                 THREADED[usize::from(byte)].0,
@@ -1856,7 +1859,10 @@ pub unsafe fn execute(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 
                 return match word {
                     // The baseline body left for the interpreter at the published
                     // instruction: run it there instead of offering it straight back.
-                    EXIT_CONTINUE | RESTART if compiled_js => run_activation(th, vm, (*th).pc, (*th).base),
+                    EXIT_CONTINUE | RESTART if compiled_js => {
+                        cold_path();
+                        run_activation(th, vm, (*th).pc, (*th).base)
+                    }
                     EXIT_CONTINUE | RESTART => resume_activation(th, vm),
                     EXIT_RAISE => resume_raised(th, vm),
                     _ => word,
@@ -1936,6 +1942,7 @@ unsafe fn execute_normal(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u
     // SAFETY: this is the complete frame at the instruction boundary in the caller contract.
     unsafe {
         if (*th).pending_poll() & Thread::POLL_CPU_PROFILE != 0 {
+            cold_path();
             cpu_profile::sample_requested(th, base, pc, Charge::Caller);
         }
     }
@@ -1970,6 +1977,7 @@ unsafe fn run_activation(
         // instructions, when nothing else uses the state.
         let word = unsafe {
             if (*vm).local.trace.active() {
+                cold_path();
                 trace_step(th, pc, base)
             } else {
                 run_from(th, pc, base)

@@ -1,5 +1,7 @@
 //! Allocation-free row steps for `ITER_NEXT_NATIVE`.
 
+use core::hint::cold_path;
+
 use abi::{Value, rooted};
 use objects::dict::{self, DictIter};
 use objects::range::{self, RangeIter};
@@ -88,7 +90,10 @@ impl LeafRow {
             (Self::Pair(values), 2) => unsafe { targets.cast::<[Value; 2]>().write(values) },
             // SAFETY: as above, for three slots.
             (Self::Triple(values), 3) => unsafe { targets.cast::<[Value; 3]>().write(values) },
-            _ => return false,
+            _ => {
+                cold_path();
+                return false;
+            }
         }
         true
     }

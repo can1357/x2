@@ -4,6 +4,7 @@
     reason = "handler bodies are named after their opcodes"
 )]
 
+use core::hint::{cold_path, likely};
 use core::slice;
 
 use abi::{
@@ -1528,7 +1529,10 @@ pub unsafe fn CALL_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
     let nargs = o.c();
     if let Some(function) = Gc::<Function>::exact(callee) {
         let arity = function.fast_arity();
-        if arity != NO_FAST_ARITY && usize::from(arity) == nargs && version != quicken::POISON {
+        if arity != NO_FAST_ARITY
+            && usize::from(arity) == nargs
+            && likely(version != quicken::POISON)
+        {
             quicken::plans::taken(Op::CALL_PY_EXACT, "exact");
             // SAFETY: an exact function taking exactly these positional arguments (F7).
             return unsafe { enter_exact(st, o, o.b(), nargs, callee, Receiver::Absent, 0) };
@@ -1576,7 +1580,7 @@ pub unsafe fn CALL_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
         if let Some(receiver) = receiver
             // SAFETY: the shape guard proved `cached` live (the bound method's function, or
             // the live type's `__call__` while its version holds): the record holds it weakly.
-            && unsafe { frame_function(cached) }.version() == version
+            && likely(unsafe { frame_function(cached) }.version() == version)
         {
             quicken::plans::taken(Op::CALL_PY_EXACT, receiver_variant(aux));
             let fill = (aux >> DEFAULTS_SHIFT) as usize;
@@ -1623,7 +1627,10 @@ pub unsafe fn CALL_METHOD_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
         if let Some(function) = Gc::<Function>::exact(callee) {
             // A receiver in the window is the first parameter (`this` of `JS_THIS` code).
             let arity = if no_self { function.fast_arity() } else { function.receiver_arity() };
-            if arity != NO_FAST_ARITY && usize::from(arity) == nargs && version != quicken::POISON {
+            if arity != NO_FAST_ARITY
+                && usize::from(arity) == nargs
+                && likely(version != quicken::POISON)
+            {
                 quicken::plans::taken(Op::CALL_METHOD_PY_EXACT, "exact");
                 // SAFETY: an exact function taking exactly the window's values (F6, F7).
                 return unsafe { enter_exact(st, o, window, nargs, callee, Receiver::Absent, 0) };
@@ -1632,7 +1639,7 @@ pub unsafe fn CALL_METHOD_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
             if fill != 0
                 && aux & (PY_BOUND | PY_CALLABLE) == 0
                 && callee == cached
-                && function.version() == version
+                && likely(function.version() == version)
             {
                 quicken::plans::taken(Op::CALL_METHOD_PY_EXACT, "defaults");
                 // SAFETY: identity and version prove the planned arity and defaults.
@@ -1646,7 +1653,7 @@ pub unsafe fn CALL_METHOD_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
                 unsafe { receiver_target(st.th, callee, aux, cached, (*site).class_version) };
             if let Some(receiver) = receiver
                 // SAFETY: the shape guard proved `cached` live (see `CALL_PY_EXACT`).
-                && unsafe { frame_function(cached) }.version() == version
+                && likely(unsafe { frame_function(cached) }.version() == version)
             {
                 quicken::plans::taken(Op::CALL_METHOD_PY_EXACT, receiver_variant(aux));
                 let fill = (aux >> DEFAULTS_SHIFT) as usize;
@@ -1898,7 +1905,7 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     // Each test sits in its own `aux` branch, laid out away from the bail every other plan
     // takes (without the hint the guards were evaluated branch-free on every native call).
     if cache.aux == NATIVE_NEXT {
-        core::hint::cold_path();
+        cold_path();
         if callee == cache.cached
             && cache.version != quicken::POISON
             // SAFETY: `st.th` is the running thread; only a plain field is read.
@@ -1916,7 +1923,7 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     // `step()` with `step = g.__next__`: the same resume, the generator read from the
     // bound method (immutable, so the cached slot wrapper proves what the call runs).
     let stepped = if cache.aux == NATIVE_GENERATOR_NEXT {
-        core::hint::cold_path();
+        cold_path();
         let fits = cache.version != quicken::POISON
             && Gc::<BoundMethod>::downcast(callee)
                 .is_some_and(|bound| bound.function() == cache.cached);
@@ -1945,6 +1952,7 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     }
     generic!(st, o);
     if stepped {
+        cold_path();
         // A running or finished generator, another receiver, or tracing: the generic call
         // raises and reports as the native body does. The plan still fits the callee.
         // SAFETY: as `call_miss!`: the X word is rewound for the canonical body, which
@@ -1959,7 +1967,7 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         && callee == cache.cached
         && cache.version != quicken::POISON
         // SAFETY: `st.th` is the running thread; only a plain field is read.
-        && !unsafe { VmThread::from_thread(st.th) }.tracing_active()
+        && likely(!unsafe { VmThread::from_thread(st.th) }.tracing_active())
     {
         // SAFETY: B and B+1 are the verified arguments of the two-argument window; the
         // check reads types only and the runtime borrow ends with it.
@@ -1995,7 +2003,7 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             });
             (valid, class)
         };
-        if valid {
+        if likely(valid) {
             if let Some(class) = class
                 && (cache.aux == CLASS_PY_INIT || cache.aux == CLASS_ALLOCATE_ONLY)
             {
@@ -2250,7 +2258,7 @@ pub unsafe fn CALL_BUILTIN_TYPE(st: &mut St, o: impl Operands) -> Ctl {
             (*site).construct,
         )
     };
-    if callee == cached
+    if likely(callee == cached)
         && let Some(class) = Gc::<Type>::downcast(callee)
         && class.version.get() == class_version
         && class.ty().version.get() == version
@@ -2525,7 +2533,7 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     if let Some(ctl) = unsafe { enter_function_call(st, o, callee, receiver) } {
         return ctl;
     }
-    if callee == cache.cached {
+    if likely(callee == cache.cached) {
         let no_self = receiver.is_no_self();
         let fits = if aux == AUX_NO_SELF {
             let fits = no_self && cache.version != quicken::POISON;
@@ -2541,7 +2549,7 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             let rt = unsafe { Rt::from_thread_ref(st.th) };
             rt.type_of(receiver).version.get() == cache.version
         };
-        if fits {
+        if likely(fits) {
             if aux & AUX_EMIT != 0 {
                 generic!(st, o);
                 // SAFETY: the X word is fetched; the receiver passed the site's type-version

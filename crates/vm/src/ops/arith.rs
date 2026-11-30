@@ -22,6 +22,8 @@
     reason = "handler bodies are named after their opcodes"
 )]
 
+use core::hint::{cold_path, likely};
+
 use abi::{Ctl, St, Thread, Value};
 use objects::number::{self, OperatorForm};
 use objects::string::Str;
@@ -143,8 +145,8 @@ fn fast(op: BinOp, x: Value, y: Value) -> Option<Value> {
             BinOp::Add => x.int_add(y),
             BinOp::Sub => x.int_sub(y),
             BinOp::Mul => x.int_mul(y),
-            BinOp::TrueDiv if b != 0 => Some(Value::from_f64(a as f64 / b as f64)),
-            BinOp::FloorDiv | BinOp::Mod if b != 0 => {
+            BinOp::TrueDiv if likely(b != 0) => Some(Value::from_f64(a as f64 / b as f64)),
+            BinOp::FloorDiv | BinOp::Mod if likely(b != 0) => {
                 let mut quotient = a / b;
                 let mut remainder = a % b;
                 if remainder != 0 && (remainder < 0) != (b < 0) {
@@ -175,7 +177,7 @@ fn fast(op: BinOp, x: Value, y: Value) -> Option<Value> {
                     None
                 }
             }
-            BinOp::RShift if b >= 0 => Value::int(a >> b.min(63) as u32),
+            BinOp::RShift if likely(b >= 0) => Value::int(a >> b.min(63) as u32),
             BinOp::Pow if (0..64).contains(&b) => int_power(a, b as u32).and_then(Value::int),
             BinOp::And => Value::int(a & b),
             BinOp::Xor => Value::int(a ^ b),
@@ -199,7 +201,7 @@ fn fast(op: BinOp, x: Value, y: Value) -> Option<Value> {
             BinOp::Add => Some(Value::from_f64(a + b)),
             BinOp::Sub => Some(Value::from_f64(a - b)),
             BinOp::Mul => Some(Value::from_f64(a * b)),
-            BinOp::TrueDiv if b != 0.0 => Some(Value::from_f64(a / b)),
+            BinOp::TrueDiv if likely(b != 0.0) => Some(Value::from_f64(a / b)),
             BinOp::Pow => float_power(a, b),
             _ => None,
         };
@@ -230,6 +232,7 @@ fn float_floor_or_mod(op: BinOp, x: Value, y: Value) -> Option<Value> {
         y.as_int() as f64
     };
     if b == 0.0 {
+        cold_path();
         return None;
     }
     Some(Value::from_f64(if op == BinOp::Mod {

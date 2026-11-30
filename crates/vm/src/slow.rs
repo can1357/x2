@@ -53,6 +53,7 @@
 //! by the frame's function.
 
 use core::fmt;
+use core::hint::cold_path;
 
 use abi::{St, Thread, Value};
 use compiler::CodeFlags;
@@ -112,6 +113,7 @@ macro_rules! poll {
     ($st:ident, $o:ident) => {
         // SAFETY: handler bodies receive the running thread in `st.th`.
         if unsafe { (*$st.th).pending_poll() } != 0 {
+            ::core::hint::cold_path();
             let _ = $crate::slow::slow!($st, $o, $crate::slow::service_poll($st.th));
         }
     };
@@ -130,6 +132,7 @@ macro_rules! poll_after {
         let hot = unsafe { $crate::hot::tick_loop($st.kbase, $st.pc) };
         // SAFETY: handler bodies receive the running thread in `st.th`.
         if (unsafe { (*$st.th).pending_poll() } != 0) | hot {
+            ::core::hint::cold_path();
             if $o.fast() {
                 // SAFETY: as above.
                 unsafe { $crate::slow::publish(&*$st, $o) };
@@ -177,7 +180,10 @@ pub(crate) use {branch, generic, poll, poll_after, slow, slow_opt};
 pub const fn truth_to_abi(result: PyResult<bool>) -> u64 {
     match result {
         Ok(truth) => Value::from_bool(truth).to_bits(),
-        Err(_) => Value::ERR.to_bits(),
+        Err(_) => {
+            cold_path();
+            Value::ERR.to_bits()
+        }
     }
 }
 

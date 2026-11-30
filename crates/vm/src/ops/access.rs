@@ -3,6 +3,8 @@
     non_snake_case,
     reason = "handler bodies are named after their opcodes"
 )]
+use core::hint::cold_path;
+
 use super::attrs_cached;
 use super::globals_cached::specialise_global;
 use super::items_cached::{
@@ -243,10 +245,12 @@ pub unsafe fn STORE_NAME(st: &mut St, o: impl Operands) -> Ctl {
 #[inline(always)]
 fn store_name_fast(vm: &VmThread, locals: Gc<Dict>, name: Value, value: Value) -> bool {
     if watched_store(locals.header_ptr(), value) || import::is_lazy(value) {
+        cold_path();
         return false;
     }
     if let Some(index) = cached_name(vm, locals, name) {
         if index == ABSENT || dict::watchers(locals) != 0 {
+            cold_path();
             return false;
         }
         // SAFETY: the cache entry's keys version is the dict's current one, so `index` is

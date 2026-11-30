@@ -8,6 +8,8 @@
 //! `FileFinder` keeps CPython's listing of its directory (`_path_cache`, refreshed when the
 //! directory's mtime changes or after `invalidate_caches()`) and stats only listed names;
 //! `PathFinder` invalidation visits custom entry finders and refreshes namespace paths.
+use core::hint::cold_path;
+
 use crate::gil::Wait;
 use crate::modules::text;
 use crate::native::{NativeInit, NativeModule, NativePhase};
@@ -3532,7 +3534,10 @@ pub(crate) fn import_star(vm: &mut VmThread, module: Value, locals: Value) -> Py
         let name = match container::getitem(&mut vm.rt, names, key) {
             Ok(value) => value,
             Err(_) if vm.rt.catch(Exc::IndexError) => return Ok(()),
-            Err(raised) => return Err(raised),
+            Err(raised) => {
+                cold_path();
+                return Err(raised);
+            }
         };
         let Some(name_text) = text(name) else {
             let module_name = module_name(vm, module)?;

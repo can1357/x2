@@ -4,6 +4,7 @@
     reason = "handler bodies are named after their opcodes"
 )]
 
+use core::hint::cold_path;
 use core::slice as raw_slice;
 
 use abi::{Access, Ctl, FUNC_SLOT, Ins, Op, Operands as Layout, Role, St, Thread, Value};
@@ -484,6 +485,7 @@ unsafe extern "C" fn list_set_slice(
 pub unsafe fn BUILD_STR(st: &mut St, o: impl Operands) -> Ctl {
     let count = o.c();
     let result = if count == 0 {
+        cold_path();
         // SAFETY: th is the running runtime; reading a singleton cannot collect.
         unsafe { Rt::from_thread_ref(st.th) }
             .shared()

@@ -13,6 +13,8 @@
     reason = "handler bodies are named after their opcodes"
 )]
 
+use core::hint::cold_path;
+
 use abi::{Ctl, St, Value};
 use objects::{Gc, Rt};
 
@@ -39,6 +41,7 @@ unsafe fn accessor(
     // SAFETY: caller contract; the fields are plain words read by value.
     let (version, cached) = unsafe { ((*site).type_version, (*site).cached) };
     if rt.type_of(object).version.get() != version {
+        cold_path();
         return None;
     }
     let function = Gc::<Function>::exact(cached)?;

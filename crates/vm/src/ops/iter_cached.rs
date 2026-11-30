@@ -5,6 +5,7 @@
     reason = "handler bodies are named after their opcodes"
 )]
 
+use core::hint::cold_path;
 use core::ptr::addr_of_mut;
 
 use abi::{Ctl, ObjKind, Op, St, Thread, Value, rooted};
@@ -466,6 +467,7 @@ unsafe fn unpack_target(st: &St, item: usize, jump: isize, site: usize) -> Optio
     // SAFETY: `st.th` is the running thread. Monitoring must see the unpack boundary and
     // its original register state, regardless of the cached liveness verdict.
     if unsafe { VmThread::from_thread_ref(st.th) }.tracing_active() {
+        cold_path();
         return None;
     }
     let (first, count) = (unpack.a(), unpack.c());

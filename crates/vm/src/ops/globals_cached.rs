@@ -18,6 +18,8 @@
     reason = "handler bodies are named after their opcodes"
 )]
 
+use core::hint::cold_path;
+
 use abi::{Ctl, FUNC_SLOT, Ins, Op, St, Thread, Value};
 use objects::dict::{self, Dict};
 use objects::string::Str;
@@ -81,6 +83,7 @@ unsafe fn cached_value(site: *const GlobalCache, globals: Value, builtins: Value
     if builtins_version != 0 {
         let builtins = Gc::<Dict>::exact(builtins)?;
         if builtins.keys_version.get() != builtins_version {
+            cold_path();
             return None;
         }
     }

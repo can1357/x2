@@ -32,6 +32,8 @@
 //! [`VmConfig::jit_hotloop`]. `--no-hot` keeps the counters running but makes trips do
 //! nothing (the counters re-arm at `u16::MAX`).
 
+use core::hint::cold_path;
+
 use abi::{Ins, Thread, Value};
 use objects::{Gc, unit_to_abi};
 
@@ -82,6 +84,7 @@ pub const fn rearm(config: &VmConfig, loop_counter: bool) -> u16 {
     if !config.hot {
         u16::MAX
     } else if config.jit_stress {
+        cold_path();
         JIT_STRESS_THRESHOLD
     } else if loop_counter {
         if config.jit {

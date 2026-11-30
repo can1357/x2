@@ -32,6 +32,7 @@
 //! | `__repr__` | | `<function QUALNAME at 0x…>` |
 
 use core::cell::Cell;
+use core::hint::cold_path;
 
 use abi::{GcHeader, Ins, ObjKind, Value};
 use compiler::CodeFlags;
@@ -107,6 +108,7 @@ pub type FunctionWatchHook = fn(&mut VmThread, FunctionEvent, Gc<Function>, Valu
 #[inline(always)]
 pub fn notify(vm: &mut VmThread, event: FunctionEvent, function: Gc<Function>, new_value: Value) {
     if let Some(hook) = vm.function_watch_hook() {
+        cold_path();
         hook(vm, event, function, new_value);
     }
 }

@@ -1,5 +1,7 @@
 //! Exception normalization, matching, exception-group recombination and context protocols.
 
+use core::hint::cold_path;
+
 use abi::{FUNC_SLOT, Value};
 use objects::list::{self, List};
 use objects::string::Str;
@@ -121,6 +123,7 @@ enum RaisePart {
 fn normalize(rt: &mut Rt, value: Value, part: RaisePart) -> PyResult<Value> {
     if let Some(class) = Gc::<Type>::downcast(value) {
         if !class.has_flags(TypeFlags::BASE_EXC_SUBCLASS) {
+            cold_path();
             return Err(invalid_raise(rt, part));
         }
         // A class whose call is exactly its native constructor (every builtin exception and
@@ -136,6 +139,7 @@ fn normalize(rt: &mut Rt, value: Value, part: RaisePart) -> PyResult<Value> {
     if rt.has_type_flags(value, TypeFlags::BASE_EXC_SUBCLASS) {
         Ok(value)
     } else {
+        cold_path();
         Err(invalid_raise(rt, part))
     }
 }
