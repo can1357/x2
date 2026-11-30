@@ -1108,7 +1108,8 @@ fn method_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<(Valu
                     }
                 }
                 ProtoStart::Builtin(kind) if !kind.matches(object)
-                    || (kind == BuiltinReceiver::Generator && js_runtime::native_expando_storage(rt, object).is_some()) => return None,
+                    || (kind == BuiltinReceiver::Generator
+                        && crate::generator::AnyGen::downcast(object).is_some_and(|g| g.has_js_expando())) => return None,
                 _ => {}
             }
             if let Some(prior) = prior
@@ -1192,6 +1193,18 @@ pub(super) fn mirror_first_way(site: &mut AttrCache, form: Op, object: Value) {
             holder = Gc::<Dict>::exact(owner)
                 .filter(|map| map.keys_version.get() == keys)
                 .map(|map| (kind, map, owner, keys, index));
+        }
+        (
+            Op::JS_LOAD_METHOD_CACHED,
+            Some(Plan::Prototype {
+                start: ProtoStart::Builtin(BuiltinReceiver::Generator),
+                prior: None,
+                owner: Prototype { owner, guard: DictGuard::Keys(keys), index },
+            }),
+        ) => {
+            holder = Gc::<Dict>::exact(owner)
+                .filter(|map| map.keys_version.get() == keys)
+                .map(|map| (Holder::Generator, map, owner, keys, index));
         }
         (Op::JS_GET_PROP_CACHED | Op::JS_LOAD_METHOD_CACHED, Some(Plan::PlainEntry { index, .. })) => {
             (guard, slot) = (u32::from(dict::DictShape::PLAIN_TABLE), index);
@@ -1291,6 +1304,8 @@ enum Holder {
     Array = 1,
     /// `String.prototype`, for a string.
     String = 2,
+    /// `Generator.prototype`, for a generator-family object without JS own properties.
+    Generator = 3,
 }
 
 /// The method of a mirrored holder way ([`mirror_first_way`]) on `object`: the dict the
@@ -1299,8 +1314,15 @@ enum Holder {
 fn holder_method(site: &AttrCache, object: Value, keys: u32) -> Option<Value> {
     const OWN: u32 = Holder::Own as u32;
     const ARRAY: u32 = Holder::Array as u32;
+    const GENERATOR: u32 = Holder::Generator as u32;
     let map = match site.index {
         OWN => Gc::<Dict>::exact(object)?,
+        GENERATOR => {
+            if AnyGen::downcast(object)?.has_js_expando() {
+                return None;
+            }
+            Gc::<Dict>::exact(site.cached)?
+        }
         ARRAY => {
             // An array's own properties or `[[Prototype]]` override precede the prototype.
             if Gc::<List>::exact(object)?.header().aux() & list::JS_PROPERTIES != 0 {

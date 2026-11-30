@@ -612,6 +612,13 @@ impl AnyGen {
         self.kind != GenKind::Coroutine && self.func().code().has_flags(CodeFlags::JS)
     }
 
+    /// Whether a JS own-property dict was published on this generator: without one its
+    /// methods come from its prototype. A coroutine's `cr_origin` there is never a dict.
+    #[inline(always)]
+    pub(crate) fn has_js_expando(self) -> bool {
+        self.origin_or_js_dict.get().is_dict()
+    }
+
     /// Reads the generator's JS slot after [`Self::has_js_expando_slot`] was checked.
     pub(crate) fn js_expando(self) -> Value {
         debug_assert!(self.has_js_expando_slot());

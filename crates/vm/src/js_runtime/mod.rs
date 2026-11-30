@@ -274,6 +274,13 @@ pub static JS_BUILTINS_KEY: StateKey = StateKey::new("js.builtins");
 static ITERATOR_RESULT_TEMPLATE: StateKey = StateKey::new("js.IteratorResult.template");
 
 pub(super) fn iterator_result(rt: &mut Rt, value: Value, done: bool) -> PyResult<Value> {
+    // The common result: the template exists and the heap grants the object without
+    // collecting, so nothing needs rooting.
+    if let Some(template) = Gc::<dict::FrozenDict>::downcast(state_rt(rt, &ITERATOR_RESULT_TEMPLATE))
+        && let Some(result) = dict::try_literal_pair(rt, template, [value, Value::from_bool(done)])
+    {
+        return Ok(result);
+    }
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, value);
         let mut template = state_rt(rt, &ITERATOR_RESULT_TEMPLATE);

@@ -489,6 +489,25 @@ pub fn try_from_literal_template(
     Some(dict.value(rt))
 }
 
+/// [`try_from_literal_template`] of a two-entry template without spare capacity (a
+/// `{ value, done }` iterator result): the size is a constant, so its size class and the
+/// clearing fold at compile time.
+#[inline(always)]
+pub fn try_literal_pair(rt: &mut Rt, template: Gc<FrozenDict>, values: [Value; 2]) -> Option<Value> {
+    const BYTES: usize = Dict::INLINE_VALUES_OFFSET + 2 * size_of::<Value>();
+    let plan = prepared_literal_plan(template)?;
+    if plan.count != 2 || plan.bytes != BYTES {
+        return None;
+    }
+    let ty = rt.ty(BuiltinType::Dict);
+    let header = rt.heap_mut().try_alloc_granted(abi::ObjKind::Dict, ty.as_ptr().cast(), BYTES)?;
+    // SAFETY: a successful grant is a fresh zeroed exact Dict of the planned size.
+    let dict = unsafe { Gc::<Dict>::from_header(header) };
+    // SAFETY: two readable values; no safepoint or GC.
+    unsafe { init_inline(rt, dict, plan, values.as_ptr()) };
+    Some(dict.value(rt))
+}
+
 /// Allocates a JS constructor receiver with spare inline slots preceding its normal
 /// subtype fields. Python dict allocation never takes this path.
 pub fn new_dynamic_with_type(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Gc<Dict>> {

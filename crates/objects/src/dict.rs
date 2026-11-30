@@ -39,7 +39,7 @@ pub use literal::{
     from_literal_descriptor_window, from_literal_window, literal_descriptor, literal_indices,
     literal_template, try_literal_template, lookup_js_transition, lookup_transition, new_dynamic_with_type,
     ordered_literal_keys, prepared_literal_plan, register_js_symbol_type, seed_literal_spread, seed_spread_entries,
-    set_js_property, shape_excludes, shared_js_template, try_from_literal_template,
+    set_js_property, shape_excludes, shared_js_template, try_from_literal_template, try_literal_pair,
 };
 pub use views::new_view;
 
