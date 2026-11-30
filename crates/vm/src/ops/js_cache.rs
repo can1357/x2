@@ -176,9 +176,24 @@ pub(super) enum Plan {
     // Both class and prototype are realm roots. The version pins only the
     // prototype slot; its current value is read at every hit.
     IteratorNext { class: usize, proto: Value, keys: u32, index: u32 },
-    // The class version pins the shared getter; the kind prototype must still have
-    // the same keys and parent. Never retain a view, backing pointer, or extent.
-    TypedMetadata { version: u32, prototype: Value, keys: u32, parent: Value, field: MetadataField },
+    // A typed array's named read or method load past its own properties, on an exact
+    // instance or a subclass instance (`typed_array::member_plan` states the guards): the
+    // class version pins its MRO, namespaces and prototype views; the receiver must lack
+    // own storage holding `name` and keep its prototype; a set `prototype` (the kind's)
+    // must keep its keys and parent. `function` is a load's method; a read's `field` is
+    // the live metadata (the shared getter). `dict_field` is the class's `__dict__` field
+    // (`NO_DICT_FIELD`: own properties are payload expandos), for compilers' hints.
+    // Never retain a view, backing pointer, or extent.
+    TypedMember {
+        version: u32,
+        keys: u32,
+        prototype: Value,
+        parent: Value,
+        name: Value,
+        function: Value,
+        field: Option<MetadataField>,
+        dict_field: u16,
+    },
     ArrayLength,
     StringLength,
     ArrayIndex,
@@ -193,8 +208,16 @@ pub(super) enum Plan {
     Symbol { version: u32, index: u32 },
 }
 
+/// The live typed-array metadata a [`Plan::TypedMember`] read returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MetadataField { Length, ByteLength, ByteOffset }
+pub enum MetadataField {
+    /// `length`: the element count.
+    Length,
+    /// `byteLength`: the element count shifted by the kind's width.
+    ByteLength,
+    /// `byteOffset`.
+    ByteOffset,
+}
 
 impl MetadataField {
     fn of(name: Value) -> Option<Self> {
@@ -304,7 +327,8 @@ impl JsCache {
                     tracer.value(prior.owner);
                 }
             }
-            if let Plan::TypedMetadata { prototype, parent, .. } = *plan {
+            // The method is weak: the matching live class version pins it.
+            if let Plan::TypedMember { prototype, parent, .. } = *plan {
                 tracer.value(prototype);
                 tracer.value(parent);
             }
@@ -377,7 +401,7 @@ pub(super) unsafe fn install(
                 plan,
                 Plan::Prototype { .. } | Plan::AddDict { .. } | Plan::NativeSymbolMiss { .. }
                     | Plan::DictSymbol { .. } | Plan::AddSymbol { .. } | Plan::IteratorNext { .. }
-                    | Plan::TypedMetadata { .. }
+                    | Plan::TypedMember { .. }
             ) {
                 rt.barrier(owner);
             }
@@ -786,13 +810,7 @@ fn method_proto_start(rt: &mut Rt, object: Value, key: Value) -> Option<ProtoSta
 
 pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Option<Plan> {
     if typed_array::is_buffer_family(object) {
-        if op != Op::JS_GET_PROP { return None; }
-        let field = MetadataField::of(name)?;
-        let (version, proto, parent) = typed_array::metadata_plan(rt, object, name)?;
-        let keys = dict::keys_version(rt, proto);
-        return (keys != 0).then(|| Plan::TypedMetadata {
-            version, prototype: proto.value(rt), keys, parent, field,
-        });
+        return typed_member(rt, op, object, name);
     }
     let native = js_runtime::native_expando_receiver(rt, object);
     if native && op == Op::JS_GET_PROP && let Some(plan) = native_data(rt, object, name) {
@@ -957,6 +975,58 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
     }
 }
 
+
+/// The plan of a named read or method load on a typed array ([`Plan::TypedMember`]). A
+/// subclass's own JS method whose instances keep their own properties in a `__dict__` is an
+/// ordinary [`Plan::Method`], which the site's fast variant mirrors.
+fn typed_member(rt: &mut Rt, op: Op, object: Value, name: Value) -> Option<Plan> {
+    let method = match op {
+        Op::JS_GET_PROP => false,
+        Op::JS_LOAD_METHOD => true,
+        _ => return None,
+    };
+    let plan = typed_array::member_plan(rt, object, name, method)?;
+    let (prototype, keys, parent) = match plan.kind_prototype {
+        Some((proto, parent)) => {
+            let keys = dict::keys_version(rt, proto);
+            if keys == 0 { return None; }
+            (proto.value(rt), keys, parent)
+        }
+        None => (Value::NONE, 0, Value::NONE),
+    };
+    let version = plan.version;
+    let receiver_class = rt.type_of(object);
+    let layout = receiver_class.layout();
+    let dict_field = if layout.has_dict() { layout.dict_field } else { NO_DICT_FIELD };
+    let (function, field) = match plan.member {
+        typed_array::Member::Metadata => (Value::NONE, Some(MetadataField::of(name)?)),
+        typed_array::Member::Method(function) => {
+            let class = rt.type_of(object);
+            if prototype.is_none()
+                && let Some(shadow @ ShadowCheck::NoDict { .. }) = attrs::shadow_check(class, Gc::<Str>::exact(name)?)
+            {
+                return Some(Plan::Method { address: class.as_ptr().addr(), version, function, shadow, name });
+            }
+            (function, None)
+        }
+    };
+    Some(Plan::TypedMember { version, keys, prototype, parent, name, function, field, dict_field })
+}
+
+/// [`Plan::TypedMember`]'s `dict_field` of a class without a `__dict__`.
+const NO_DICT_FIELD: u16 = u16::MAX;
+
+/// The guards of a [`Plan::TypedMember`] way on `object`.
+#[inline(always)]
+fn typed_member_hit(rt: &Rt, object: Value, version: u32, keys: u32, prototype: Value, parent: Value, name: Value) -> bool {
+    rt.type_of(object).version.get() == version
+        && js_runtime::buffers::typed_array(&object)
+            .is_some_and(|array| array.flags() & js_runtime::buffers::VIEW_PROTOTYPE == 0)
+        && typed_array::lacks_own(rt, object, name)
+        && (prototype.is_none()
+            || (Gc::<Dict>::downcast(prototype).is_some_and(|map| map.keys_version.get() == keys)
+                && js_runtime::proto_dict_proto(rt, prototype) == parent))
+}
 
 pub(super) fn probe_elem(rt: &mut Rt, object: Value, key: Value, read: bool) -> Option<Plan> {
     if let Some(list) = Gc::<List>::exact(object)
@@ -1127,15 +1197,9 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<Value> 
             // SAFETY: the entry was just located or pinned by the same dict's keys version.
             Some(unsafe { dict::value_at(map, index) })
         }
-        Plan::TypedMetadata { version, prototype, keys, parent, field } => {
-            if rt.type_of(object).version.get() != version { return None; }
+        Plan::TypedMember { version, keys, prototype, parent, name, field: Some(field), .. } => {
+            if !typed_member_hit(rt, object, version, keys, prototype, parent, name) { return None; }
             let array = js_runtime::buffers::typed_array(&object)?;
-            if array.flags() & js_runtime::buffers::VIEW_PROTOTYPE != 0 || array.expandos().is_some()
-                || Gc::<Dict>::downcast(prototype)?.keys_version.get() != keys
-                || js_runtime::proto_dict_proto(rt, prototype) != parent
-            {
-                return None;
-            }
             // A resize or detach changes the result without invalidating the lookup.
             let result = match field {
                 MetadataField::Length => array.length(),
@@ -1167,6 +1231,9 @@ fn method_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<(Valu
                 }
             }
             return Some((function, object));
+        }
+        Plan::TypedMember { version, keys, prototype, parent, name, function, field: None, .. } => {
+            return typed_member_hit(rt, object, version, keys, prototype, parent, name).then_some((function, object));
         }
         Plan::Prototype { start, prior, owner } => {
             match start {
@@ -2506,6 +2573,38 @@ pub fn instance_hint(site: &AttrCache) -> Option<LoadPlan> {
         // included: a hit stages it with the receiver, as `method_value` does.
         [Plan::Method { version, function, shadow, .. }] =>
             Some(LoadPlan::Method { type_version: version, function, shadow }),
+        _ => None,
+    }
+}
+
+/// The guards and result of a monomorphic typed-array named site ([`Plan::TypedMember`],
+/// `typed_array::member_plan`), for compilers, which check every fact it states.
+#[derive(Clone, Copy, Debug)]
+pub struct TypedMemberHint {
+    /// The receiver class's version.
+    pub version: u32,
+    /// The kind prototype's keys version (meaningless when `prototype` is `NONE`).
+    pub keys: u32,
+    /// The kind prototype dict, `NONE` when the member precedes it.
+    pub prototype: Value,
+    /// The kind prototype's `[[Prototype]]` (`%TypedArray%.prototype`).
+    pub parent: Value,
+    /// The method of a load, `NONE` for a metadata read.
+    pub function: Value,
+    /// The metadata a read returns, `None` for a method load.
+    pub field: Option<MetadataField>,
+    /// The receiver class's `__dict__` field, where its own properties live; `None` when
+    /// they are the payload's expandos (`typed_array::lacks_own`).
+    pub dict_field: Option<u32>,
+}
+
+/// The site's single active [`Plan::TypedMember`] way, if that is all it holds.
+pub fn typed_member_hint(site: &AttrCache) -> Option<TypedMemberHint> {
+    match *active_attr_cache(site)?.plans() {
+        [Plan::TypedMember { version, keys, prototype, parent, function, field, dict_field, .. }] => {
+            let dict_field = (dict_field != NO_DICT_FIELD).then_some(u32::from(dict_field));
+            Some(TypedMemberHint { version, keys, prototype, parent, function, field, dict_field })
+        }
         _ => None,
     }
 }

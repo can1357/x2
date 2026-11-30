@@ -322,7 +322,7 @@ pub(super) fn expando_storage(rt: &mut Rt, receiver: Value, create: bool) -> PyR
 }
 
 /// [`expando_storage`] without creating it, for listings that cannot allocate.
-pub(super) fn existing_expandos(rt: &Rt, receiver: Value) -> Option<Gc<Dict>> {
+pub fn existing_expandos(rt: &Rt, receiver: Value) -> Option<Gc<Dict>> {
     let storage = payload_expandos(receiver)?;
     if rt.type_of(receiver).layout().has_dict() {
         objects::attrs::existing_dict(rt, receiver)
@@ -479,6 +479,112 @@ pub fn method_plan(rt: &mut Rt, receiver: Value, array: &JsTypedArray, key: Valu
     }
     let (prototype, parent) = unshadowed_kind_prototype(rt, class, key)?;
     Some(MethodPlan { version: type_version, descriptor: function, has_expandos: expandos.is_some(), prototype, parent })
+}
+
+/// Whether the own property storage of the buffer, view or typed array `receiver` (its
+/// payload expandos, or a subclass instance's `__dict__`) is absent, or is a plain table
+/// without descriptor metadata (which also holds a replaced `[[Prototype]]`) that lacks
+/// `key`. Calls nothing and allocates nothing: a cache hit's check.
+#[inline]
+pub fn lacks_own(rt: &Rt, receiver: Value, key: Value) -> bool {
+    let Some(storage) = existing_expandos(rt, receiver) else { return true };
+    Gc::<Dict>::exact(storage.value(rt)).is_some()
+        && dict::metadata(storage).is_none()
+        && matches!(dict::find_fast(rt, storage, key), Some(None))
+}
+
+/// What a named read or method load of a typed array finds past its own properties
+/// ([`member_plan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Member {
+    /// A method to call with the receiver as `this`: a JS method of a subclass prototype,
+    /// or a native method of the kind or of `%TypedArray%.prototype`.
+    Method(Value),
+    /// The shared native getter of `length`, `byteLength` or `byteOffset`, which reads the
+    /// view's live metadata.
+    Metadata,
+}
+
+/// A named read or method load of a typed array (an exact builtin instance or a subclass
+/// instance, `Buffer` among them) that an inline cache can pin. A hit needs:
+/// - the receiver class at `version`, which pins its MRO, every namespace and prototype
+///   view on it, and that no prototype on the way was reparented;
+/// - no own property `key` and no replaced `[[Prototype]]` ([`lacks_own`]), and the view's
+///   [`super::buffers::VIEW_PROTOTYPE`] flag clear;
+/// - when `kind_prototype` is set (the member lies past a subclass's own prototypes), the
+///   kind's prototype dict at the keys version it has now (it lacks `key`) and still
+///   inheriting from the given `%TypedArray%.prototype`.
+#[derive(Clone, Copy, Debug)]
+pub struct MemberPlan {
+    /// The receiver class's version.
+    pub version: u32,
+    /// The kind prototype and its parent, when the lookup passes it.
+    pub kind_prototype: Option<(Gc<Dict>, Value)>,
+    /// The member found.
+    pub member: Member,
+}
+
+/// Probes `receiver.key` (`method`: a method load) on a typed array without running a
+/// getter, coercing or allocating. A JS method found on a subclass prototype precedes the
+/// kind prototype; past it only a native method of the kind or `%TypedArray%.prototype`
+/// (as [`method_plan`] admits for exact instances) or the live metadata getters qualify.
+pub fn member_plan(rt: &mut Rt, receiver: Value, key: Value, method: bool) -> Option<MemberPlan> {
+    use objects::descr::{NativeEntry, native_entry, receiver_fits};
+
+    let array = payload(&receiver)?;
+    let text = Gc::<Str>::exact(key)?;
+    if array.flags() & super::buffers::VIEW_PROTOTYPE != 0
+        || string_index(key).is_some()
+        || str_is(text, "prototype")
+        || str_is(text, "constructor")
+        || string::narrow_units(&text).is_some_and(|units| units.starts_with(b"__"))
+        || !lacks_own(rt, receiver, key)
+    {
+        return None;
+    }
+    let class = rt.type_of(receiver);
+    let version = class.version.get();
+    if version == 0 || super::class_prototype::reparented(rt, class) {
+        return None;
+    }
+    string::hash(rt, text);
+    let kind_class = super::type_rt(rt, &super::buffers::JS_TYPED_ARRAY_KINDS[array.kind() as usize])?;
+    let found = objects::mro::lookup_cached(rt, class, text);
+    let mut owner = None;
+    for base in objects::mro::mro_types(class) {
+        if base == kind_class {
+            break;
+        }
+        if dict::find_fast(rt, super::type_namespace(base), key)?.is_some() {
+            owner = Some(base);
+            break;
+        }
+    }
+    if let Some(owner) = owner {
+        // A subclass prototype member: JS finds it before the kind prototype.
+        let function = found?;
+        return (method && super::class_prototype::is_js_class(owner) && Gc::<crate::function::Function>::exact(function).is_some())
+            .then_some(MemberPlan { version, kind_prototype: None, member: Member::Method(function) });
+    }
+    let found = found?;
+    let kind_prototype = unshadowed_kind_prototype(rt, kind_class, key)?;
+    let member = if method {
+        let NativeEntry::Unbound { def, owner } = native_entry(found)? else { return None };
+        if def.js_receiver || is_fixed_name(text) || !receiver_fits(class, owner) {
+            return None;
+        }
+        Member::Method(found)
+    } else {
+        let def = objects::descr::native_def(found)?;
+        if objects::descr::getset_owner(found) != kind_class.base.get()
+            || !matches!(def.name, "length" | "byteLength" | "byteOffset")
+            || !str_is(text, def.name)
+        {
+            return None;
+        }
+        Member::Metadata
+    };
+    Some(MemberPlan { version, kind_prototype: Some(kind_prototype), member })
 }
 
 /// `receiver[key]` for a buffer or view. Typed arrays decide every canonical numeric key
