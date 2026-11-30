@@ -118,7 +118,23 @@ fn store(rt: &Rt, data: Value, index: usize, value: Value) {
         .set(rt, index, value);
 }
 
+/// Exact instances of these builtin types carry no attributes of their own and their types
+/// define no `__isabstractmethod__`, so they are never abstract (the strings, numbers and
+/// tuples a class namespace always holds: `__module__`, `__qualname__`, `__doc__`,
+/// `__firstlineno__`, `__static_attributes__`, `__slots__`).
+const NEVER_ABSTRACT: [BuiltinType; 6] = [
+    BuiltinType::Str,
+    BuiltinType::Int,
+    BuiltinType::Bool,
+    BuiltinType::Float,
+    BuiltinType::Tuple,
+    BuiltinType::Bytes,
+];
+
 fn is_abstract(rt: &mut Rt, value: Value) -> PyResult<bool> {
+    if value == Value::NONE || NEVER_ABSTRACT.iter().any(|&builtin| rt.is_exact(value, builtin)) {
+        return Ok(false);
+    }
     match get_opt(rt, value, "__isabstractmethod__")? {
         Some(value) => number::truthy(rt, value),
         None => Ok(false),
@@ -159,20 +175,65 @@ fn item_pair(rt: &mut Rt, value: Value) -> PyResult<(Value, Value)> {
     ))
 }
 
-fn compute_abstract_methods(rt: &mut Rt, cls: Value) -> PyResult<()> {
-    let abstracts = set::new(rt)?;
-    let target = Gc::<set::Set>::downcast(abstracts).expect("set");
+/// Whether `getattr(cls, '__dict__')` is the mapping proxy `type` gives over `cls`'s own
+/// namespace: the metaclass resolves `__dict__` and `__getattribute__` to `type`'s.
+fn standard_namespace(rt: &mut Rt, cls: Gc<Type>) -> PyResult<bool> {
+    let meta = rt.type_of(cls.value(rt));
+    let base = rt.ty(BuiltinType::Type);
+    if meta == base {
+        return Ok(true);
+    }
+    for name in ["__dict__", "__getattribute__"] {
+        let name = intern::intern_static(rt, name)?;
+        let name = Gc::<string::Str>::downcast(name).expect("interned names are strings");
+        if mro::lookup(meta, name) != mro::lookup(base, name) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// `cls.__dict__.items()` as a snapshot `[key0, value0, key1, value1, ...]`, taken before
+/// `__isabstractmethod__` descriptors may change the namespace. A class whose `__dict__` is
+/// `type`'s proxy is read straight from its namespace; any other goes through `items()`, as
+/// CPython's `PyMapping_Items` does.
+fn namespace_items(rt: &mut Rt, cls: Value) -> PyResult<Gc<list::List>> {
+    let snapshot = list::from_slice(rt, &[])?;
+    let snapshot = Gc::<list::List>::downcast(snapshot).expect("list");
+    if let Some(ty) = Gc::<Type>::downcast(cls)
+        && standard_namespace(rt, ty)?
+    {
+        let namespace = Gc::<Dict>::downcast(ty.dict.get()).expect("type namespace");
+        let mut cursor = 0;
+        while let Some((key, value)) = dict::next_item(namespace, &mut cursor) {
+            list::append(rt, snapshot, key)?;
+            list::append(rt, snapshot, value)?;
+        }
+        return Ok(snapshot);
+    }
     let namespace = get(rt, cls, "__dict__")?;
     let items = method(rt, namespace, "items", &[])?;
-    // Snapshot before __isabstractmethod__ descriptors may mutate the namespace.
     let items = as_list(rt, items)?;
     let mut index = 0;
     while let Some(pair) = list::item_at(items, index) {
         let (key, value) = item_pair(rt, pair)?;
+        list::append(rt, snapshot, key)?;
+        list::append(rt, snapshot, value)?;
+        index += 1;
+    }
+    Ok(snapshot)
+}
+
+fn compute_abstract_methods(rt: &mut Rt, cls: Value) -> PyResult<()> {
+    let abstracts = set::new(rt)?;
+    let target = Gc::<set::Set>::downcast(abstracts).expect("set");
+    let items = namespace_items(rt, cls)?;
+    let mut index = 0;
+    while let (Some(key), Some(value)) = (list::item_at(items, index), list::item_at(items, index + 1)) {
         if is_abstract(rt, value)? {
             set::add(rt, target, key)?;
         }
-        index += 1;
+        index += 2;
     }
     let bases = get(rt, cls, "__bases__")?;
     let bases = Gc::<tuple::Tuple>::downcast(bases)
@@ -196,11 +257,13 @@ fn compute_abstract_methods(rt: &mut Rt, cls: Value) -> PyResult<()> {
     put(rt, cls, "__abstractmethods__", abstracts)
 }
 
+/// A new ABC state. Its registry and caches start as `None` and become sets on their first
+/// addition, as CPython's `_abc_data` creates them lazily; `_get_dump` returns copies, so the
+/// difference is invisible.
 fn new_data(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
     let state = instance::new(rt, ty)?;
     for index in [REGISTRY, POSITIVE, NEGATIVE] {
-        let set = set::new(rt)?;
-        store(rt, state, index, set);
+        store(rt, state, index, Value::NONE);
     }
     let version = token(rt)?;
     store(rt, state, VERSION, version);
@@ -268,7 +331,11 @@ fn is_remove_dead(callback: Value) -> bool {
 }
 
 fn weak_add(rt: &mut Rt, state: Value, index: usize, class: Value) -> PyResult<()> {
-    let values = field(rt, state, index);
+    let mut values = field(rt, state, index);
+    if values == Value::NONE {
+        values = set::new(rt)?;
+        store(rt, state, index, values);
+    }
     let owner = super::weakref::new_ref(rt, values, Value::NONE)?;
     let callback = descr::new_native_function(rt, &REMOVE_DEAD, owner)?;
     let reference = super::weakref::new_ref(rt, class, callback)?;
@@ -281,7 +348,7 @@ fn weak_add(rt: &mut Rt, state: Value, index: usize, class: Value) -> PyResult<(
 
 fn weak_contains(rt: &mut Rt, state: Value, index: usize, class: Value) -> PyResult<bool> {
     let values = field(rt, state, index);
-    if container::len(rt, values)? == 0 {
+    if values == Value::NONE || container::len(rt, values)? == 0 {
         return Ok(false);
     }
     let reference = super::weakref::new_ref(rt, class, Value::NONE)?;
@@ -290,6 +357,9 @@ fn weak_contains(rt: &mut Rt, state: Value, index: usize, class: Value) -> PyRes
 
 fn clear(rt: &mut Rt, state: Value, index: usize) -> PyResult<()> {
     let values = field(rt, state, index);
+    if values == Value::NONE {
+        return Ok(());
+    }
     method(rt, values, "clear", &[])?;
     Ok(())
 }
@@ -366,7 +436,12 @@ fn abc_subclasscheck(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if weak_contains(rt, state, REGISTRY, subclass)? {
         return Ok(Value::TRUE);
     }
-    let registry = as_list(rt, field(rt, state, REGISTRY))?;
+    let registered = field(rt, state, REGISTRY);
+    let registry = if registered == Value::NONE {
+        list::from_slice(rt, &[]).map(|list| Gc::<list::List>::downcast(list).expect("list"))?
+    } else {
+        as_list(rt, registered)?
+    };
     let mut index = 0;
     while let Some(reference) = list::item_at(registry, index) {
         if let Some(base) = super::weakref::deref(rt, reference)
@@ -424,7 +499,10 @@ fn get_dump(rt: &mut Rt, _: Value, cls: Value) -> PyResult<Value> {
     let copy = |rt: &mut Rt, index| -> PyResult<Value> {
         let result = set::new(rt)?;
         let set = Gc::<set::Set>::downcast(result).expect("set");
-        set::update(rt, set, field(rt, state, index))?;
+        let values = field(rt, state, index);
+        if values != Value::NONE {
+            set::update(rt, set, values)?;
+        }
         Ok(result)
     };
     let registry = copy(rt, REGISTRY)?;

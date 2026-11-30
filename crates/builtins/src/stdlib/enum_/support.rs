@@ -14,9 +14,8 @@ use objects::{
 use vm::binding::{Gc, Name, PyResult, Rt, Value, protocol};
 use vm::{StateKey, VmThread};
 
-/// The namespace of the `enum` module the port last executed in this interpreter: where the
-/// natives read the globals the source reads at call time (`Flag`, `EJECT`, `auto`, ...).
-pub(super) static NAMESPACE: StateKey = StateKey::new("enum.namespace");
+/// The globals of `enum` the natives read at call time (`Flag`, `EJECT`, `auto`, ...).
+pub(super) static GLOBALS: crate::stdlib::port::Globals = crate::stdlib::port::Globals::new("enum");
 
 /// The `_auto_null` sentinel, `auto.__init__`'s default (bound when the class is made, as the
 /// source's default is).
@@ -166,19 +165,13 @@ pub(super) fn state(rt: &mut Rt, key: &'static StateKey) -> Value {
 
 /// The module namespace the natives read globals from.
 pub(super) fn namespace(rt: &mut Rt) -> PyResult<Gc<Dict>> {
-    let held = state(rt, &NAMESPACE);
-    Gc::<Dict>::downcast(held).ok_or_else(|| rt.raise(Exc::SystemError, "enum is not initialized"))
+    GLOBALS.namespace(rt)
 }
 
 /// The module global `name`, read at call time as the source reads it; `NameError` when the
 /// module has no such name.
 pub(super) fn global(rt: &mut Rt, name: &'static Name) -> PyResult<Value> {
-    let namespace = namespace(rt)?;
-    let key = name.get(rt)?;
-    let key = Gc::<Str>::exact(key).expect("names are exact strings");
-    dict::get_str(namespace, key).ok_or_else(|| {
-        rt.raise(Exc::NameError, format!("name '{}' is not defined", name.text()))
-    })
+    GLOBALS.get(rt, name)
 }
 
 /// The holder class `name` of the members file.

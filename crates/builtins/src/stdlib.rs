@@ -17,12 +17,14 @@ pub mod ast;
 pub mod asyncio;
 pub mod atexit;
 pub mod binascii;
+pub mod abc_;
 pub mod bisect;
 pub mod blake2;
 #[cfg(not(target_os = "emscripten"))]
 pub mod bz2;
 pub mod cjk;
 pub mod clinic;
+pub mod collections_abc;
 pub mod cmath;
 pub mod codecs;
 pub mod collections;
@@ -121,6 +123,7 @@ pub mod thread;
 pub mod time;
 pub mod tokenize;
 pub mod tracemalloc;
+pub mod types_;
 pub mod unicodedata;
 #[cfg(any(target_os = "macos", x2_uuid))]
 pub mod uuid;
@@ -140,7 +143,10 @@ mod bun_compression;
 /// frozen into `sys.builtin_module_names`. With `leaves_off` (`-X x2_leaves=off`) the leaf
 /// accelerators ([`register_leaf`]) are left out.
 pub fn register(vm: &mut VmThread, leaves_off: bool) {
+    vm::import::register_port(vm, &abc_::PORT);
+    vm::import::register_port(vm, &collections_abc::PORT);
     vm::import::register_port(vm, &enum_::PORT);
+    vm::import::register_port(vm, &types_::PORT);
     register_native(vm, "_abc", abc::init);
     register_native(vm, "_bisect", bisect::init);
     register_native(vm, "_blake2", blake2::init);

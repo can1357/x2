@@ -587,15 +587,7 @@ fn plain_dict(rt: &mut Rt, classdict: Value) -> PyResult<Value> {
 fn type_new(rt: &mut Rt, metacls: Value, cls: Value, bases: Value, classdict: Value, kwds: Value) -> PyResult<Value> {
     let found = protocol::super_method(rt, EnumType::PY, EnumType::PY___NEW__, metacls, &NEW)?;
     let mut args = vec![metacls, cls, bases, classdict];
-    let mut names = Vec::new();
-    if let Some(extra) = Gc::<Dict>::downcast(kwds) {
-        let mut cursor = 0;
-        while let Some((key, value)) = dict::next_item(extra, &mut cursor) {
-            args.push(value);
-            names.push(key);
-        }
-    }
-    let kwnames = if names.is_empty() { Value::NONE } else { tuple(rt, &names)? };
+    let kwnames = crate::stdlib::port::spread_keywords(rt, &mut args, kwds)?;
     found.call(rt, &args, kwnames)
 }
 

@@ -586,6 +586,13 @@ Every start: 1.1 ms → ≤ 0.2 ms together.
 - Tests: `test_os` (3 open), `test_posixpath`, `test_genericpath`, `test_stat`, `test_abc`,
   `test_collections` (ABC classes), `test_types`, `test_io` (ABC registrations),
   `corpus/t6/abc`, `os_omitted_args`.
+- Status: `types`, `abc`, `_collections_abc` ported (docs/contracts/builtins.md, "`types`,
+  `abc`, `_collections_abc`"): `ABCMeta`/`ABC` native over `_abc`, module-level statements
+  in Rust, every ABC class and mixin precompiled Python with the source's line numbers. The
+  mixins stay Python, not Rust as planned above: they are protocol calls on a Python
+  receiver either way, and Python keeps their tracebacks, `__code__` and subclass overrides
+  identical; per-call speed of `isinstance(x, ABC)` is the `_abc` caches' (P4). `io`,
+  `stat`, `genericpath`, `posixpath`, `os` open.
 - Accept: `x2 empty.py` − `x2 -S empty.py` ≤ 0.6 ms with 3.5 (2.0 ms); `os.environ.get`
   ≤ 60 ns (254 ns); `os.path.join` ≤ 60 ns before P4, ≤ 30 ns after (103 ns).
 - Effort L; risk medium (everything imports these).

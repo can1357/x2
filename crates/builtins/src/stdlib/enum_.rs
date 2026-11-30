@@ -33,7 +33,7 @@ use vm::VmThread;
 use vm::binding::Value;
 use vm::import::{LibraryPort, PortModule};
 
-use super::port::members;
+use super::port::{self, bind, import, members};
 
 /// The `enum` port.
 pub static PORT: LibraryPort = LibraryPort {
@@ -143,13 +143,8 @@ const ORDER: [&str; 55] = [
 /// Builds `enum` in `target`.
 fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     let namespace = target.namespace;
-    vm.set_state(&support::NAMESPACE, namespace.value(&vm.rt));
-    for name in ORDER {
-        let key = intern::intern_static(&mut vm.rt, name)?;
-        if objects::dict::lookup(&mut vm.rt, namespace, key)?.is_none() {
-            objects::dict::setitem(&mut vm.rt, namespace, key, Value::NONE)?;
-        }
-    }
+    support::GLOBALS.bind(vm, namespace);
+    port::reserve(vm, namespace, &ORDER)?;
     // import sys
     // import builtins as bltns
     // from types import MappingProxyType, DynamicClassAttribute
@@ -240,18 +235,6 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
 }
 
 static ENUM_CHECK: vm::binding::Name = vm::binding::Name::new("EnumCheck");
-
-/// `import name`, the module.
-fn import(vm: &mut VmThread, name: &'static str) -> PyResult<Value> {
-    let name = intern::intern_static(&mut vm.rt, name)?;
-    vm::import::import_module(vm, name)
-}
-
-/// Binds the global `name`.
-fn bind(vm: &mut VmThread, namespace: Gc<Dict>, name: &'static str, value: Value) -> PyResult<()> {
-    let key = intern::intern_static(&mut vm.rt, name)?;
-    objects::dict::setitem(&mut vm.rt, namespace, key, value)
-}
 
 /// Makes `class` and binds it as `name`.
 fn create(

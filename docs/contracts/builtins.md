@@ -287,7 +287,10 @@ its Rust under `crates/builtins/src/stdlib/`, entered by `stdlib::register` with
 
 - `name`: the dotted module name; `doc`: the upstream docstring (`__doc__`, left `None` under
   `-OO`); `imports`: `(attribute, module)` for each module the upstream source binds only for
-  its implementation; `exec(vm, &PortModule)`: fills the module in upstream order.
+  its implementation; `natives`: the native modules the source imports with a pure-Python
+  fallback (`try: from _stat import * except ImportError: ...`): while `sys.modules` maps one
+  to `None` (`import_fresh_module(..., blocked=[...])`) the source runs instead of the port;
+  `exec(vm, &PortModule)`: fills the module in upstream order.
 - The import system finds and creates the module exactly as for the source file (spec with
   `origin`, `cached` and the source loader, `__file__`, `__path__` of a package, the module in
   `sys.modules` while `exec` runs). The source loader's `exec_module` runs the port when the
@@ -351,6 +354,39 @@ function and a port holds as a `staticmethod` around a builtin (`__new__`,
 `_generate_next_value_`, the saved `__new_member__`) reads the same through the class.
 `tests/stdlib_enum_port.rs` compares one report of surface and behavior with and without
 the port.
+
+### `types`, `abc`, `_collections_abc`
+
+Every start imports `abc` and `_collections_abc` (through `os`), and `enum` imports `types`;
+the three are ports.
+
+- `crates/builtins/src/stdlib/types_.rs` binds what `_types` exports (`from _types import
+  *`), then the members file `types_/members.py` (`new_class`, `resolve_bases`,
+  `prepare_class`, `_calculate_meta`, `get_original_bases`, `DynamicClassAttribute`,
+  `_GeneratorWrapper`, `coroutine`, all Python), then `__all__` as the source computes it.
+- `crates/builtins/src/stdlib/abc_.rs`: `ABCMeta` (bases `type`) and `ABC` (`__slots__ =
+  ()`) are `#[native(py, open)]` classes; `ABCMeta.__new__` is a native calling the
+  module's `_abc_init` global at call time, as the source does. Python in
+  `abc_/members.py`: `abstractmethod`, `abstractclassmethod`, `abstractstaticmethod`,
+  `abstractproperty`, `update_abstractmethods` and `ABCMeta`'s other methods (from a holder
+  class): `register`, `__instancecheck__` and `__subclasscheck__` stay frames of `abc`,
+  because code that inspects its caller's module depends on them (`typing` allows protocol
+  subclass checks only from `abc` and `functools`), and `_dump_registry`,
+  `_abc_registry_clear`, `_abc_caches_clear`.
+- `crates/builtins/src/stdlib/collections_abc.rs` runs the module-level statements in Rust:
+  the imports, `GenericAlias`/`EllipsisType`/`FunctionType`, `__all__`, `__name__ =
+  "collections.abc"` before any class is made, the private iterator and view type names
+  (found as the source finds them, by calling `iter()`/`type()` on empty objects),
+  `framelocalsproxy`, the registrations of the builtin types and the move of `ByteString`
+  behind `__getattr__`. Every ABC and its mixins stay Python in
+  `collections_abc/members.py` (made by the Rust `ABCMeta`). The registrations run after the
+  classes, in the source's order; registries and the cache token end as the source leaves
+  them.
+
+`port::Globals` is how a port's natives read the module's globals (enum's natives use it
+too). Visible differences, as the plan accepts: `ABCMeta.__new__` is a builtin.
+`tests/stdlib_abc_types_port.rs` compares one report of the three modules with and
+without the ports.
 
 ## `_socket` and `select` (ADR 0032)
 
