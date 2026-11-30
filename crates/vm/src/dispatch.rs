@@ -11,7 +11,8 @@
 //!   slow paths called inline, the unwinder run in place), which re-runs the instruction from
 //!   its first word; a raise to `raised`; a completed instruction with a poll pending
 //!   (`slow::POLL_AFTER`) to `poll_then_next`. The fast handler therefore has no call and no
-//!   stack frame on its paths, so it saves none of the pinned state registers.
+//!   stack frame on its paths, so it saves none of the pinned state registers. An opcode
+//!   whose fast variant cannot complete has its generic variant in the table instead.
 //! - `STEPPING`: the same bodies, but after every instruction the handler publishes
 //!   `th.pc`/`th.base` and leaves the driver with [`STEP_EXIT`]; [`execute`] rebuilds `KBASE`
 //!   from the frame's function and re-enters. Used by `--step-reenter` (§2.10 item 2).
@@ -137,7 +138,9 @@ const KEY_STEP_RECORD: u8 = match_key(true, RECORD);
 /// an allocation, a `generic!` before anything else). The `match` driver runs their generic
 /// variant directly on a spill copy, without the fast attempt, the bail's rebuild of the
 /// start state (`KBASE` from the frame) and [`run_generic`]'s second dispatch. The threaded
-/// driver keeps its fast handlers: there a bail is a single tail call with the entry state.
+/// driver keeps their fast handlers, where a bail is a single tail call with the entry state;
+/// only the opcodes whose fast variant has no path that completes enter their generic handler
+/// directly ([`THREADED`]).
 const GENERIC_FIRST: [bool; 256] = {
     let ops = [
         // Native calls and calls that always go through the binder or a slow path.
@@ -1565,11 +1568,23 @@ macro_rules! drivers {
         pub static TRACING: [Entry; 256] = [Entry(traced); 256];
 
         /// The threaded dispatch table: one handler per opcode byte, JIT anchors enter their
-        /// trace, other reserved bytes raise.
+        /// trace, other reserved bytes raise. An opcode whose fast variant has no path that
+        /// completes enters its generic handler directly, without the bail's hop: a call with
+        /// keywords (`CALL_KW`: the binder, an allocation or a native call), a concatenation
+        /// (`BUILD_STR` of two or more pieces, all Python emits), a native `__next__`, a raise,
+        /// and the canonical attribute forms (`generic!` first).
         #[cfg(not(target_family = "wasm"))]
         pub static THREADED: [Entry; 256] = {
             let mut table = [Entry(threaded::RESERVED); 256];
             $( table[$num] = Entry(threaded::$name); )*
+            table[Op::CALL_KW as usize] = Entry(generic::CALL_KW);
+            table[Op::BUILD_STR as usize] = Entry(generic::BUILD_STR);
+            table[Op::ITER_NEXT_NATIVE as usize] = Entry(generic::ITER_NEXT_NATIVE);
+            table[Op::RAISE as usize] = Entry(generic::RAISE);
+            table[Op::RERAISE as usize] = Entry(generic::RERAISE);
+            table[Op::LOAD_ATTR as usize] = Entry(generic::LOAD_ATTR);
+            table[Op::STORE_ATTR as usize] = Entry(generic::STORE_ATTR);
+            table[Op::LOAD_METHOD as usize] = Entry(generic::LOAD_METHOD);
             table[JLOOP as usize] = Entry(anchor::<ANCHOR_ENTER>);
             table[JENTER as usize] = Entry(anchor::<ANCHOR_ENTER>);
             table[JSTITCH as usize] = Entry(anchor::<ANCHOR_ENTER>);

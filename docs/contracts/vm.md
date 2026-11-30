@@ -675,11 +675,14 @@ with `mod <file>;` and its `pub use` line. Unassigned bytes raise
 **Fast/generic split (D8).** The threaded handler of an opcode is its fast variant; a bail
 tail-calls `generic::NAME` (same signature: today's body with slow paths inline and the
 unwinder in place), a raise tail-calls `dispatch::raised`, a completed instruction with a poll
-pending tail-calls `dispatch::poll_then_next`. The `match` loop keeps its `St` in a local that
-never has its address taken: it runs the fast variants (`fast_body::NAME`, inlined in optimised
-builds, separate functions in debug builds so the loop's frame does not hold every body's
-slots), and on a bail, raise or pending poll passes a *spill copy* of the state to the
-out-of-line `run_generic`/`settle_spilled`/`poll_spilled`, then reloads from it. A bail rebuilds
+pending tail-calls `dispatch::poll_then_next`. An opcode whose fast variant has no path that
+completes (`CALL_KW`, `BUILD_STR`, `ITER_NEXT_NATIVE`, `RAISE`, `RERAISE`, `LOAD_ATTR`,
+`STORE_ATTR`, `LOAD_METHOD`) has `generic::NAME` itself in the threaded table. The `match`
+loop keeps its `St` in a local that never has its address taken: it runs the fast variants
+(`fast_body::NAME`, inlined in optimised builds, separate functions in debug builds so the
+loop's frame does not hold every body's slots), and on a bail, raise or pending poll passes a
+*spill copy* of the state to the out-of-line `run_generic`/`settle_spilled`/`poll_spilled`,
+then reloads from it. A bail rebuilds
 the instruction's start state from two words kept across the fast body (its start PC and frame
 base; `KBASE` from the frame). `run_generic` and `run_wide` call one `#[inline(never)]` function
 per opcode (`generic_body::NAME`, `wide_body::NAME`), so a bail, and any nested interpreter
