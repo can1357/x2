@@ -1,18 +1,20 @@
 # Derived from CPython 3.15.2's re (PSF-2.0); docs/adr/0216.
-from _frozen_importlib_external import spec_from_file_location as _source_spec
 from os import __file__ as _os_file
 from os.path import dirname as _dirname, join as _join
 
 # Keep the importer's own spec (and its initialization flag), but use the pinned package's
-# loader, source metadata and directory: its submodules (_parser, _compiler, _constants,
-# _casefix) are CPython's own.
-_source = _source_spec(__spec__.name, _join(_dirname(_os_file), 're', '__init__.py'),
-                       submodule_search_locations=[])
+# source, cached file and directory: its submodules (_parser, _compiler, _constants,
+# _casefix) are CPython's own. The importer's loader and spec classes make the pinned
+# package's (spec_from_file_location would import _frozen_importlib_external).
+_origin = _join(_dirname(_os_file), 're', '__init__.py')
+_source = type(__spec__)(__spec__.name, type(__loader__)(__spec__.name, _origin),
+                         origin=_origin, is_package=True)
+_source.has_location = True
 __spec__.loader = __loader__ = _source.loader
-__spec__.origin = __file__ = _source.origin
-__spec__.cached = __cached__ = _source.cached
-__spec__.submodule_search_locations = __path__ = _source.submodule_search_locations
-del _source, _source_spec, _os_file, _dirname, _join
+__spec__.origin = __file__ = _origin
+__spec__.cached = _source.cached
+__spec__.submodule_search_locations = __path__ = [_dirname(_origin)]
+del _source, _origin, _os_file, _dirname, _join
 exec(__loader__.get_code(__spec__.name), globals())
 
 # The leaf compiles a pattern in Rust where re._parser and re._compiler would compile it

@@ -548,6 +548,35 @@ fn case_changes(fold: CaseFold) -> &'static [(u32, u32)] {
     }
 }
 
+/// [`fold_char`] of every code point below 256 under `fold`, built once per fold: byte-level
+/// analysis ([`crate::hir::Atom::byte_mask`]) asks for all of them, for every folded atom.
+pub fn latin1_folds(fold: CaseFold) -> &'static [u32; 256] {
+    type Folds = [u32; 256];
+    fn build(fold: CaseFold) -> Folds {
+        core::array::from_fn(|cp| fold_char(cp as u32, fold))
+    }
+    static NONE: Folds = {
+        let mut folds = [0; 256];
+        let mut cp = 0;
+        while cp < 256 {
+            folds[cp] = cp as u32;
+            cp += 1;
+        }
+        folds
+    };
+    static ASCII: LazyLock<Folds> = LazyLock::new(|| build(CaseFold::Ascii));
+    static PYTHON: LazyLock<Folds> = LazyLock::new(|| build(CaseFold::PythonUnicode));
+    static LEGACY: LazyLock<Folds> = LazyLock::new(|| build(CaseFold::JsLegacy));
+    static UNICODE: LazyLock<Folds> = LazyLock::new(|| build(CaseFold::JsUnicode));
+    match fold {
+        CaseFold::None => &NONE,
+        CaseFold::Ascii => &ASCII,
+        CaseFold::PythonUnicode => &PYTHON,
+        CaseFold::JsLegacy => &LEGACY,
+        CaseFold::JsUnicode => &UNICODE,
+    }
+}
+
 #[cfg(test)]
 mod class_tables {
     use super::{CharSet, is_unicode_word, record_property_sets};

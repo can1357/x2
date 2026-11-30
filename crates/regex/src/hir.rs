@@ -139,9 +139,20 @@ impl Atom {
 
     /// Returns a 256-bit mask for code units `0..=255`.
     pub fn byte_mask(&self) -> [u64; 4] {
+        let folds = match self {
+            Self::CharFold { fold, .. } | Self::Class { fold, .. } => {
+                crate::charset::latin1_folds(*fold)
+            }
+            _ => crate::charset::latin1_folds(CaseFold::None),
+        };
         let mut mask = [0u64; 4];
-        for b in 0u32..=255 {
-            if self.matches(b) {
+        for (b, &folded) in (0u32..).zip(folds) {
+            let hit = match self {
+                Self::CharFold { target, .. } => folded == *target,
+                Self::Class { set, negated, .. } => set.contains(folded) != *negated,
+                _ => self.matches(b),
+            };
+            if hit {
                 mask[(b >> 6) as usize] |= 1u64 << (b & 63);
             }
         }
@@ -418,5 +429,59 @@ fn optimize_expr(expr: Expr) -> Expr {
             yes: Box::new(optimize_expr(*yes)),
             no: Box::new(optimize_expr(*no)),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Atom;
+    use crate::charset::{CaseFold, CharSet};
+
+    /// The byte mask of a folded atom, read from the per-fold Latin-1 table, is the atom's
+    /// own per-character test.
+    #[test]
+    fn folded_byte_masks_match_the_atoms() {
+        let folds = [
+            CaseFold::None,
+            CaseFold::Ascii,
+            CaseFold::PythonUnicode,
+            CaseFold::JsLegacy,
+            CaseFold::JsUnicode,
+        ];
+        for fold in folds {
+            // 'k' (with KELVIN SIGN), 'µ' (with GREEK MU), 'ÿ' (upper-cases outside Latin-1).
+            let mut atoms: Vec<Atom> = [
+                u32::from(b'k'),
+                u32::from(b'K'),
+                0xB5,
+                0x39C,
+                0x3BC,
+                0xFF,
+                0x178,
+            ]
+            .into_iter()
+            .map(|cp| Atom::CharFold {
+                target: crate::charset::fold_char(cp, fold),
+                fold,
+            })
+            .collect();
+            for negated in [false, true] {
+                atoms.push(Atom::Class {
+                    set: CharSet::from_ranges(vec![
+                        (u32::from(b'a'), u32::from(b'f')),
+                        (0xE0, 0xFE),
+                    ]),
+                    negated,
+                    fold,
+                });
+            }
+            for atom in &atoms {
+                let mask = atom.byte_mask();
+                for b in 0u32..=255 {
+                    let bit = mask[(b >> 6) as usize] >> (b & 63) & 1 == 1;
+                    assert_eq!(bit, atom.matches(b), "{atom:?} at {b:#x}");
+                }
+            }
+        }
     }
 }
