@@ -21,6 +21,7 @@
 //! bits are serviced before resuming (`EXIT_RAISE` if the poll raised). A loop or link poll
 //! does not count and can resume at a guarded entry without leaving the native frame.
 
+use core::mem::MaybeUninit;
 use core::ptr::{NonNull, with_exposed_provenance_mut};
 
 use abi::{
@@ -128,6 +129,110 @@ pub fn box_value(raw: u64, ty: BoxType) -> Value {
     }
 }
 
+/// `len` copies of `fill` in `inline` when they fit, else in a vector made in `heap`: an exit's
+/// rooted objects and big-int words, which are rarely more than a few.
+fn few<'a, T: Copy>(
+    inline: &'a mut [MaybeUninit<T>],
+    heap: &'a mut Option<Vec<T>>,
+    fill: T,
+    len: usize,
+) -> &'a mut [T] {
+    match inline.get_mut(..len) {
+        Some(slots) => {
+            slots.fill(MaybeUninit::new(fill));
+            // SAFETY: every element of `slots` was just initialised.
+            unsafe { &mut *(&raw mut *slots as *mut [T]) }
+        }
+        None => heap.insert(vec![fill; len]),
+    }
+}
+
+/// Sorts `values` and returns its distinct ones, moved to its front.
+fn dedup_sorted(values: &mut [i64]) -> &[i64] {
+    values.sort_unstable();
+    let mut kept = 0;
+    for index in 0..values.len() {
+        if kept == 0 || values[kept - 1] != values[index] {
+            values[kept] = values[index];
+            kept += 1;
+        }
+    }
+    &values[..kept]
+}
+
+/// The most distinct big ints [`restore_values`] makes.
+const FEW_BIG: usize = 4;
+
+/// [`restore`] of the common exit, into the loop frame alone (no inlined frames, generators,
+/// sunk objects or delayed stores), with at most [`FEW_BIG`] distinct big ints: those are made
+/// first, then each slot is written straight from its location. `None`, having done nothing,
+/// for any other exit.
+///
+/// # Safety
+/// As [`restore`], for a snapshot without frames, generators, sunk objects or stores.
+unsafe fn restore_values(
+    th: *mut Thread,
+    code: Gc<Code>,
+    base: *mut Value,
+    state: &ExitState,
+    snapshot: &ExitSnapshot,
+) -> Option<bool> {
+    let mut big = [0_i64; FEW_BIG];
+    let mut count = 0;
+    for entry in &snapshot.entries {
+        let raw = match entry.loc {
+            Loc::Sunk(_) => return None,
+            // SAFETY: caller contract: the exit's spill area is live.
+            loc if entry.ty == BoxType::Wide => (unsafe { state.raw(loc) }) as i64,
+            _ => continue,
+        };
+        if Value::int(raw).is_none() && !big[..count].contains(&raw) {
+            *big.get_mut(count)? = raw;
+            count += 1;
+        }
+    }
+    let mut objects = [Value::NONE; FEW_BIG];
+    let objects_at = objects.as_mut_ptr();
+    let mut made = true;
+    // SAFETY: caller contract: every slot written lies below `base + top`, inside the value
+    // stack; `roots` covers `objects`, unlinked before anything else allocates.
+    unsafe {
+        if count != 0 {
+            publish_loop_frame(th, code, base, snapshot);
+            let mut roots = RootRange::new(objects_at.cast_const(), count);
+            (*th).link_roots(&raw mut roots);
+            let vm = VmThread::from_thread(th);
+            for (index, &raw) in big[..count].iter().enumerate() {
+                let Ok(value) = objects::int::from_i64(&mut vm.rt, raw) else {
+                    made = false;
+                    break;
+                };
+                objects_at.add(index).write(value);
+            }
+            (*th).unlink_roots(&raw mut roots);
+        }
+        for entry in &snapshot.entries {
+            let raw = state.raw(entry.loc);
+            let value = if entry.ty == BoxType::Wide {
+                Value::int(raw as i64).unwrap_or_else(|| {
+                    big[..count]
+                        .iter()
+                        .position(|&big| big == raw as i64)
+                        .map_or(Value::NONE, |index| objects_at.add(index).read())
+                })
+            } else {
+                box_value(raw, entry.ty)
+            };
+            base.add(entry.slot as usize).write(value);
+        }
+        let thread = &mut *th;
+        note_top(thread, base.add(snapshot.top as usize));
+        thread.pc = code.at(snapshot.pc);
+        thread.base = base;
+    }
+    Some(made)
+}
+
 /// Restores `snapshot` of a trace starting in `code` from `state` and publishes the resume
 /// point; see the module docs.
 ///
@@ -148,40 +253,60 @@ pub unsafe fn restore(
     state: &ExitState,
     snapshot: &ExitSnapshot,
 ) -> bool {
+    if snapshot.frames.is_empty()
+        && snapshot.generators.is_empty()
+        && snapshot.sunk.is_empty()
+        && snapshot.stores.is_empty()
+        // SAFETY: caller contract.
+        && let Some(made) = unsafe { restore_values(th, code, base, state, snapshot) }
+    {
+        return made;
+    }
     // Wide ints beyond the immediate range (jit-ir.md §2.1) become big ints, made after the
-    // sunk objects into the same rooted vector, one per distinct value.
-    let wide_raw = |entry: &RestoreEntry| {
+    // sunk objects into the same rooted array, one per distinct value.
+    let big_raw = |entry: &RestoreEntry| {
         // SAFETY: caller contract: the exit's spill area is live.
-        (entry.ty == BoxType::Wide).then(|| unsafe { state.raw(entry.loc) } as i64)
+        let raw = (entry.ty == BoxType::Wide).then(|| unsafe { state.raw(entry.loc) } as i64);
+        raw.filter(|&raw| Value::int(raw).is_none())
     };
-    let mut wides: Vec<i64> = snapshot
-        .entries
-        .iter()
-        .chain(
-            snapshot
-                .generators
-                .iter()
-                .flat_map(|generator| generator.slots.iter()),
-        )
-        .filter_map(wide_raw)
-        .filter(|&raw| Value::int(raw).is_none())
-        .collect();
-    wides.sort_unstable();
-    wides.dedup();
+    let generator_slots = || {
+        snapshot
+            .generators
+            .iter()
+            .flat_map(|generator| generator.slots.iter())
+    };
+    let big_count = snapshot.entries.iter().filter_map(big_raw).count()
+        + generator_slots().filter_map(big_raw).count();
+    let mut big_inline = [const { MaybeUninit::uninit() }; 8];
+    let mut big_heap = None;
+    let big = few(&mut big_inline, &mut big_heap, 0, big_count);
+    if big_count != 0 {
+        let raws = snapshot
+            .entries
+            .iter()
+            .chain(generator_slots())
+            .filter_map(big_raw);
+        for (word, raw) in big.iter_mut().zip(raws) {
+            *word = raw;
+        }
+    }
+    let wides = dedup_sorted(big);
     let sunk = snapshot.sunk.len();
-    let mut objects = vec![Value::NONE; sunk + wides.len()];
-    let objects_at = objects.as_mut_ptr();
-    let mut roots = RootRange::new(objects_at.cast_const(), objects.len());
-    let mut made = if objects.is_empty() {
+    let count = sunk + wides.len();
+    let mut objects_inline = [const { MaybeUninit::uninit() }; 8];
+    let mut objects_heap = None;
+    let objects_at = few(&mut objects_inline, &mut objects_heap, Value::NONE, count).as_mut_ptr();
+    let mut roots = RootRange::new(objects_at.cast_const(), count);
+    let mut made = if count == 0 {
         true
     } else {
         // SAFETY: caller contract.
         unsafe { publish_loop_frame(th, code, base, snapshot) };
-        // SAFETY: `roots` covers `objects`, which is never resized and outlives the link; it
-        // is unlinked below before either goes away.
+        // SAFETY: `roots` covers the objects' array, which is neither moved nor resized while
+        // linked; it is unlinked below before the array goes away.
         unsafe { (*th).link_roots(&raw mut roots) };
         // SAFETY: caller contract; `objects_at` has one slot per sunk record first.
-        let mut made = unsafe { materialise(th, state, &snapshot.sunk, objects_at) };
+        let mut made = sunk == 0 || unsafe { materialise(th, state, &snapshot.sunk, objects_at) };
         if made {
             // SAFETY: caller contract; nothing else borrows the interpreter state here.
             let vm = unsafe { VmThread::from_thread(th) };
@@ -326,7 +451,7 @@ pub unsafe fn restore(
             thread.pc = code.at(generator.resume);
             thread.base = base;
         }
-        if !objects.is_empty() {
+        if count != 0 {
             thread.unlink_roots(&raw mut roots);
         }
     }
@@ -1083,6 +1208,134 @@ pub unsafe extern "C" fn x2_jit_unsink(
     // SAFETY: caller contract.
     let saved = unsafe { &*state };
     let snapshot = &parent.snapshots[exitno as usize];
+    let made = match unsafe { unsink_values(th, &parent, exitno, saved, snapshot) } {
+        Some(made) => made,
+        // SAFETY: caller contract.
+        None => unsafe { unsink_slots(th, &parent, exitno, saved, snapshot) },
+    };
+    if made {
+        if let Some(engine) = engine {
+            // SAFETY: caller contract; the running attachment's counters are read locally.
+            let vm = unsafe { VmThread::from_thread_ref(th) };
+            engine.note_unsink(vm, &parent, exitno);
+        }
+        return 0;
+    }
+    drop(parent);
+    // SAFETY: caller contract; nothing else borrows the interpreter state here.
+    unsafe { VmThread::from_thread(th) }.rt.clear_exception();
+    // SAFETY: caller contract.
+    unsafe { x2_jit_exit(th, state, trace, exitno) }.word
+}
+
+/// The most sunk objects [`unsink_values`] makes.
+const FEW_SUNK: usize = 4;
+
+/// [`x2_jit_unsink`] of the common head, whose parent exit `exitno` of `parent` (its
+/// `snapshot`) has no generators or delayed stores, at most [`FEW_SUNK`] sunk objects and at
+/// most [`FEW_BIG`] big ints, in one pass over its entries after making them. `None`, having
+/// done nothing, for any other exit. (Its barriers are the materialised objects' own.)
+///
+/// # Safety
+/// As [`x2_jit_unsink`]; `saved` is its state.
+unsafe fn unsink_values(
+    th: *mut Thread,
+    parent: &crate::trace::Trace,
+    exitno: u32,
+    saved: &ExitState,
+    snapshot: &ExitSnapshot,
+) -> Option<bool> {
+    let sunk = snapshot.sunk.len();
+    if !snapshot.generators.is_empty() || !snapshot.stores.is_empty() || sunk > FEW_SUNK {
+        return None;
+    }
+    // SAFETY: caller contract: the parent's spill area is live.
+    let wide = |entry: &RestoreEntry| unsafe { saved.raw(entry.loc) } as i64;
+    let mut big = [0_i64; FEW_BIG];
+    let mut count = 0;
+    for entry in &snapshot.entries {
+        if entry.ty == BoxType::Wide && Value::int(wide(entry)).is_none() {
+            *big.get_mut(count)? = wide(entry);
+            count += 1;
+        }
+    }
+    let base = saved.base();
+    let mut made = true;
+    if sunk + count != 0 {
+        let mut objects = [Value::NONE; FEW_SUNK + FEW_BIG];
+        let objects_at = objects.as_mut_ptr();
+        let mut roots = RootRange::new(objects_at.cast_const(), sunk + count);
+        // A return link's tail snapshot lies in the caller's code (§14.1).
+        let code = if parent.tail.get() == Some(exitno) {
+            parent.tail_code.get().unwrap_or(parent.code)
+        } else {
+            parent.code
+        };
+        // SAFETY: `roots` covers `objects`, unlinked below before it goes away; the head runs
+        // in the parent's loop frame at `base` (caller contract), and the engine checked the
+        // stack room for the parent's snapshots at entry, so the slots lie inside the value
+        // stack.
+        unsafe {
+            (*th).link_roots(&raw mut roots);
+            publish_loop_frame(th, code, base, snapshot);
+            made = sunk == 0 || materialise(th, saved, &snapshot.sunk, objects_at);
+            if made {
+                let vm = VmThread::from_thread(th);
+                for (index, &raw) in big[..count].iter().enumerate() {
+                    let Ok(value) = objects::int::from_i64(&mut vm.rt, raw) else {
+                        made = false;
+                        break;
+                    };
+                    objects_at.add(sunk + index).write(value);
+                }
+            }
+            if made {
+                // The big ints are in entry order, after the sunk objects.
+                let mut next = sunk;
+                for entry in &snapshot.entries {
+                    let value = match entry.loc {
+                        Loc::Sunk(index) if usize::from(index) < sunk => {
+                            objects_at.add(usize::from(index)).read()
+                        }
+                        _ if entry.ty == BoxType::Wide && Value::int(wide(entry)).is_none() => {
+                            next += 1;
+                            objects_at.add(next - 1).read()
+                        }
+                        _ => continue,
+                    };
+                    base.add(entry.slot as usize).write(value);
+                }
+            }
+            (*th).unlink_roots(&raw mut roots);
+        }
+    }
+    if made {
+        // The wide ints in the immediate range (the head stores no wide entry).
+        for entry in &snapshot.entries {
+            if entry.ty == BoxType::Wide
+                && let Some(value) = Value::int(wide(entry))
+            {
+                // SAFETY: as above.
+                unsafe { base.add(entry.slot as usize).write(value) };
+            }
+        }
+    }
+    Some(made)
+}
+
+/// The general [`x2_jit_unsink`] of exit `exitno` of `parent` (its `snapshot`): materialises
+/// the sunk objects, boxes the wide ints and makes the delayed stores that name a sunk object,
+/// with their barriers. False when an allocation raised.
+///
+/// # Safety
+/// As [`x2_jit_unsink`]; `saved` is its state.
+unsafe fn unsink_slots(
+    th: *mut Thread,
+    parent: &crate::trace::Trace,
+    exitno: u32,
+    saved: &ExitState,
+    snapshot: &ExitSnapshot,
+) -> bool {
     let sunk = snapshot.sunk.len();
     // SAFETY: caller contract: the parent's spill area is live.
     let raw_of = |entry: &RestoreEntry| unsafe { saved.raw(entry.loc) } as i64;
@@ -1224,22 +1477,12 @@ pub unsafe extern "C" fn x2_jit_unsink(
             // SAFETY: a slot of the frame or of the generator's image.
             unsafe { at.write(value) };
         }
-        if made {
-            // SAFETY: caller contract.
-            unsafe { barrier_written(th, saved, snapshot) };
-            if let Some(engine) = engine {
-                // SAFETY: caller contract; the running attachment's counters are read locally.
-                let vm = unsafe { VmThread::from_thread_ref(th) };
-                engine.note_unsink(vm, &parent, exitno);
-            }
-            return 0;
-        }
     }
-    drop(parent);
-    // SAFETY: caller contract; nothing else borrows the interpreter state here.
-    unsafe { VmThread::from_thread(th) }.rt.clear_exception();
-    // SAFETY: caller contract.
-    unsafe { x2_jit_exit(th, state, trace, exitno) }.word
+    if made {
+        // SAFETY: caller contract.
+        unsafe { barrier_written(th, saved, snapshot) };
+    }
+    made
 }
 
 #[cfg(test)]

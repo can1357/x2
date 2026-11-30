@@ -584,6 +584,9 @@ pub struct Trace {
     pub(crate) entry_cut: Cell<bool>,
     /// Header words already checked by this trace on direct inlined guard edges.
     pub(crate) headers: core::cell::OnceCell<Box<[crate::record::header::Fact]>>,
+    /// By exit number, whether the exit resumes at a `RETURN` or `RETURN_NONE` of the trace's
+    /// code in the loop frame (filled at the first slow exit that asks).
+    returns_at: core::cell::OnceCell<Box<[bool]>>,
     /// The side trace each exit links to (0: none), by exit number.
     pub linked: Vec<Cell<u32>>,
     /// Side-trace starts given up, by exit number.
@@ -701,6 +704,24 @@ impl Trace {
         self.fast_slots.get()?.get(exitno as usize).filter(|slot| slot.tail.get() != 0)
     }
 
+    /// Whether exit `exitno` resumes at a `RETURN` or `RETURN_NONE` of the trace's code, with
+    /// no inlined frames.
+    pub(crate) fn resumes_at_return(&self, exitno: u32) -> bool {
+        let returns = self.returns_at.get_or_init(|| {
+            let canon = self.code.canon();
+            self.snapshots
+                .iter()
+                .map(|snapshot| {
+                    snapshot.frames.is_empty()
+                        && canon.get(snapshot.pc as usize).is_some_and(|ins| {
+                            matches!(ins.op(), Some(abi::Op::RETURN | abi::Op::RETURN_NONE))
+                        })
+                })
+                .collect()
+        });
+        returns.get(exitno as usize).copied().unwrap_or(false)
+    }
+
     pub(crate) fn rearm_exit(&self, exitno: u32, count: u32) {
         if let Some(slot) = self.fast_slot(exitno) {
             slot.counter.set(count);
@@ -775,6 +796,7 @@ impl Trace {
             tree_root: None,
             entry_cut: Cell::new(false),
             headers: core::cell::OnceCell::new(),
+            returns_at: core::cell::OnceCell::new(),
             runs: Cell::new(0),
             window: Cell::new((0, 0)),
             timed: Cell::new((0, 0)),

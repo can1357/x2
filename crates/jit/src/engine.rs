@@ -4223,13 +4223,8 @@ impl Engine {
             // code: the code after that call becomes a continuation, the target of a return
             // link from here (fib). Other callers are armed by `Return` tails only: arming
             // every caller of a hot return exit made raytrace slower.
-            let returns = snapshot.frames.is_empty()
-                && !self.options.knobs().noreclink
-                && trace
-                    .code
-                    .canon()
-                    .get(snapshot.pc as usize)
-                    .is_some_and(|ins| matches!(ins.op(), Some(Op::RETURN | Op::RETURN_NONE)))
+            let returns = !self.options.knobs().noreclink
+                && trace.resumes_at_return(exitno)
                 // SAFETY: the exit restored and published the returning frame at its BASE.
                 && !unsafe { Self::site_full(root, trace.code, (resume, 0), state.base()) };
             // A trace that is a bare return link (it starts at the `RETURN`: a side trace, or a
