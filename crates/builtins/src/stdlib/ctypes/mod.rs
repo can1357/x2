@@ -553,6 +553,9 @@ fn dlopen(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         Some(super::posix::fd::fs_path(rt, name)?)
     };
     audit(rt, "ctypes.dlopen", &[name])?;
+    // Native code reads the C locale CPython sets at start-up.
+    // SAFETY: native functions run on the runtime embedded in a `VmThread`.
+    vm::program::ensure_ctype_locale(unsafe { vm::VmThread::from_rt(rt) });
     let pointer = path.as_ref().map_or(ptr::null(), |path| path.as_ptr());
     // SAFETY: `pointer` is null or a NUL-terminated path.
     let handle = unsafe { libc::dlopen(pointer, mode) };

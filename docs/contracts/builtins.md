@@ -579,8 +579,10 @@ Files: `crates/builtins/src/stdlib/{unicodedata,json,csv,cmath,statistics,queue}
   the C types' `persistent_id`/`persistent_load` slots with getsets over instance fields.
 - **`_locale`** (`stdlib/locale.rs`): `setlocale`, `localeconv`, `nl_langinfo`, `strcoll`,
   `strxfrm` and `getencoding` over the C library (`libc` plus `wcscoll`/`wcsxfrm`/`mbrtowc`
-  declarations). `init` performs CPython's startup `setlocale(LC_CTYPE, "")`, so
-  `locale.getlocale()` reports the environment's locale. C strings decode like
+  declarations). CPython's startup `setlocale(LC_CTYPE, "")` runs once per interpreter on
+  first need (`vm::program::ensure_ctype_locale`, ADR 0215): `init`, the locale encoding,
+  `time.strftime`, and before native code (`capi::init`, `ctypes.dlopen`, Node-API addons,
+  `bun:ffi`), so `locale.getlocale()` reports the environment's locale. C strings decode like
   `PyUnicode_DecodeLocale` (strict `mbrtowc` under the current `LC_CTYPE`, switched to the
   queried category exactly where `_localemodule.c` switches it). `strcoll` returns `wcscoll`'s
   value unchanged, as CPython does: only its sign is defined (glibc's vectorised `wcscmp`, the

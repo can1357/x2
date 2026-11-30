@@ -1388,7 +1388,12 @@ stays the standard library's installation (two levels above `Lib`).
 A configured `run` (after `configure`) performs, before the target: `faulthandler.enable()`
 when asked; the `locate` results on `sys`; `import site` unless `-S` (failure: `Fatal Python
 error: init_import_site: Failed to import the site module`, status 1); `sys.path.insert(0,
-path0)`. The banner (`Python <sys.version> on <platform>` and, with `site`, the `Type
+path0)`. For a JS/TS main (`Target::JsSource`, or a script with a JS extension) the last two
+wait for the program's first Python import (`program::ensure_site`, ADR 0215): an import of a
+module neither built in nor one `site` imports itself before reading `sys.path` (`os` and its
+dependencies), a `py:` import by JS outside the library or any `require("py:…")`, a `.pyc` or
+directory main, interactive mode; a failure there is reported the same way and ends the
+process. The banner (`Python <sys.version> on <platform>` and, with `site`, the `Type
 "help", ...` line, on stderr) appears unless `-q` when no code is given and stdin is
 interactive (a terminal, or `-i`). Interactive mode runs instead of a stdin program on an
 interactive stdin, and after the target under `-i`/`PYTHONINSPECT`: `PYTHONSTARTUP` (unless
@@ -1515,7 +1520,10 @@ callbacks keep the source/cache path. Both run `_setup(sys, _imp)` and
 adding Python finders; their spec origin is `frozen`. `importlib` therefore takes its
 frozen-module branch, as on CPython. The other modules CPython freezes (`os`, `posixpath`,
 `runpy`, `codecs`, `io`, `abc`, `stat`, `site`, `zipimport`, `importlib.util`, …) use
-the standard library's source and the code filename `<frozen NAME>`. For `site` and its
+the standard library's source and the code filename `<frozen NAME>`; their spec is x2's own
+module's (ADR 0165), else `<stdlib>/<name>.py` confirmed by one `stat` with the source loader a
+`FileFinder` would give, and the directory's private finder (which lists it) only without that
+file. For `site` and its
 startup dependencies, an exact byte match with the pinned source can satisfy a default-option
 code-cache lookup from a verified image in the executable. A source edit, nondefault
 compilation options, audit hooks, verbose imports, a custom pycache prefix or a disabled

@@ -7,8 +7,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[cfg(target_os = "linux")]
+mod elf;
 #[cfg(target_os = "macos")]
 mod macho;
 
@@ -25,9 +27,20 @@ struct Image {
     temporary: bool,
 }
 static IMAGE: OnceLock<Image> = OnceLock::new();
-// Only the command-line host installs the startup dispatcher. Embedders and Rust
-// test binaries using the VM must never be copied as an executable template.
-static TEMPLATE: OnceLock<PathBuf> = OnceLock::new();
+// Only the command-line host installs the startup dispatcher ([`load`]). Embedders and
+// Rust test binaries using the VM must never be copied as an executable template.
+static HOST: AtomicBool = AtomicBool::new(false);
+
+/// The running executable to copy into a standalone image: only in the command-line host.
+fn template() -> io::Result<PathBuf> {
+    if !HOST.load(Ordering::Acquire) {
+        return Err(invalid("standalone compilation requires the x2 command-line runtime"));
+    }
+    #[cfg(target_os = "linux")]
+    return Ok(PathBuf::from("/proc/self/exe"));
+    #[cfg(target_os = "macos")]
+    return std::env::current_exe();
+}
 
 fn invalid(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
 fn read_u64(file: &mut impl Read) -> io::Result<u64> {
@@ -62,12 +75,18 @@ fn trailer(file: &mut File, end: u64) -> io::Result<Option<u64>> {
 /// # Errors
 /// An identified image was malformed or its library could not be initialized.
 pub fn load() -> io::Result<Option<(String, String)>> {
-    #[cfg(target_os = "linux")]
-    let exe = PathBuf::from("/proc/self/exe");
+    HOST.store(true, Ordering::Release);
+    // A plain runtime is told apart from its mapped image, without opening its file.
     #[cfg(target_os = "macos")]
-    let exe = std::env::current_exe()?;
+    if macho::mapped_payload() == Some(false) {
+        return Ok(None);
+    }
+    #[cfg(target_os = "linux")]
+    if !elf::marked() {
+        return Ok(None);
+    }
+    let exe = template()?;
     let mut file = File::open(&exe)?;
-    let _ = TEMPLATE.set(exe);
     #[cfg(target_os = "macos")]
     let end = match macho::layout(&mut file)? { Some(image) => image.str_end(), None => return Ok(None) };
     #[cfg(not(target_os = "macos"))]
@@ -176,7 +195,7 @@ fn unpack_library(root: &Path) -> io::Result<()> {
 /// intermediate file replaces an existing output if writing or signing fails.
 pub(crate) fn write(path: &Path, emit: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let exe = TEMPLATE.get().ok_or_else(|| invalid("standalone compilation requires the x2 command-line runtime"))?;
+    let exe = &template()?;
     let template = fs::metadata(exe)?;
     if let Ok(old) = fs::metadata(path) && old.dev() == template.dev() && old.ino() == template.ino() {
         return Err(invalid("cannot overwrite running executable"));
@@ -206,6 +225,12 @@ pub(crate) fn write(path: &Path, emit: impl FnOnce(&mut File) -> io::Result<()>)
         let end = layout.str_end();
         #[cfg(target_os = "linux")]
         let end = file.metadata()?.len();
+        #[cfg(target_os = "linux")]
+        {
+            // The image tells itself apart from the plain runtime by this byte (`elf::marked`).
+            file.seek(SeekFrom::Start(elf::mark_offset()?))?;
+            file.write_all(&[elf::IMAGE])?;
+        }
         let start = trailer(&mut file, end)?.unwrap_or(end);
         file.seek(SeekFrom::Start(start))?;
         emit(&mut file)?;

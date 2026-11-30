@@ -320,7 +320,8 @@ Creating an interpreter runs `VmThread::new` with the creating interpreter's `Vm
 start-up record (`program::STARTUP`, flags, `-X` options, the install options: argv, initial path,
 warnoptions, bytes-warning level) value by value into the new heap, installs builtins, runs the
 `new interpreter` hook the embedder registered (the CLI installs the JIT), runs CPython's sub start-
-up (bytecode policy, `sys.executable`, `site`, `sys.path[0]`) and creates `__main__`; then it
+up (bytecode policy, `sys.executable`, `site`, `sys.path[0]`; a `node:worker_threads` worker's
+interpreter leaves the last two to its first Python import, ADR 0215) and creates `__main__`; then it
 releases the new GIL and restores the caller's TLS. Destroying attaches, runs
 `threading._shutdown`, the exit hooks (`atexit`), the exit-time finalizers, drops the `VmThread`
 (teardown hooks, JIT engine, heap) and detaches. The legacy config's `gil='shared'`,

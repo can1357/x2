@@ -13,7 +13,8 @@
 //!   standard streams and the compiler read them) and locates the installation ([`locate`]:
 //!   `sys.executable`, virtual environments).
 //! - A configured [`run`] first does CPython's start-up: `faulthandler`, the installation's
-//!   `sys` paths, `import site` (unless `-S`), then `sys.path[0]`; then the banner, the target,
+//!   `sys` paths, `import site` (unless `-S`), then `sys.path[0]` (a JS main's last two wait for
+//!   its first Python import: [`ensure_site`]); then the banner, the target,
 //!   and interactive mode (`-i`, or stdin on a terminal without a target): `PYTHONSTARTUP`,
 //!   `sys.__interactivehook__`, the stdlib's `_pyrepl` on a terminal, else [`base_repl`].
 //! - [`crate::source::compile_file`] decodes through the runtime codec registry, parses,
@@ -268,6 +269,9 @@ pub struct Invocation {
     /// `-X native_stdlib` or `X2_NATIVE_STDLIB`: which native library modules run in place of
     /// their upstream source (ADR 0217, [`import::set_native_stdlib`]).
     pub native_stdlib: import::NativeStdlib,
+    /// The current directory when the command line was read (`None` when it cannot be
+    /// read): [`configure`] locates the installation against it rather than asking again.
+    pub cwd: Option<PathBuf>,
 }
 
 /// The outcome of [`parse_command_line`].
@@ -1149,6 +1153,7 @@ fn parse_python_command_line(
         experimental_stream_iter: false,
         leaves_off,
         native_stdlib,
+        cwd,
     })))
 }
 
@@ -1665,7 +1670,7 @@ fn search_path(
         entries.push(stdlib.join("lib-dynload").to_string_lossy().into_owned());
     }
     let first = (!flags.safe_path).then(|| match target {
-        Target::Script(script) => script_directory(script),
+        Target::Script(script) => script_directory(script, cwd),
         Target::Module(_) => cwd.map_or_else(String::new, |cwd| cwd.display().to_string()),
         Target::Command(_) | Target::Stdin | Target::JsSource { .. } => String::new(),
     });
@@ -1697,9 +1702,10 @@ fn absolute_path(path: &str, cwd: &Path) -> String {
     absolute
 }
 
-/// The `realpath` of the directory of the script `script` names (CPython's `sys.path[0]`).
-fn script_directory(script: &str) -> String {
-    let absolute = PathBuf::from(main_path(script));
+/// The `realpath` of the directory of the script `script` names (CPython's `sys.path[0]`),
+/// relative to the current directory `cwd`.
+fn script_directory(script: &str, cwd: Option<&Path>) -> String {
+    let absolute = PathBuf::from(main_path_in(script, cwd));
     if let Ok(resolved) = absolute.canonicalize() {
         return resolved.parent().map_or_else(String::new, |dir| dir.to_string_lossy().into_owned());
     }
@@ -1856,10 +1862,9 @@ pub fn configure(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
     let program = env::args_os()
         .next()
         .map_or_default(|program| program.to_string_lossy().into_owned());
-    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let cwd = invocation.cwd.as_deref().unwrap_or_else(|| Path::new("/"));
     let path_variable = env::var("PATH").ok();
-    let current = env::current_exe().ok();
-    let installation = locate(&program, &cwd, path_variable.as_deref(), current.as_deref());
+    let installation = locate(&program, cwd, path_variable.as_deref(), running_executable());
     let executable = string::from_str(&mut vm.rt, &installation.executable)?;
     let base_executable = string::from_str(&mut vm.rt, &installation.base_executable)?;
     let venv_prefix = match &installation.venv_prefix {
@@ -1914,6 +1919,9 @@ pub fn configure(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
 /// unless `-S`, `sys.path[0]`, then an empty `__main__` (loader `BuiltinImporter`). Unlike the
 /// main interpreter's [`startup`], `faulthandler` and `tracemalloc` are not started.
 ///
+/// A JS worker's interpreter ([`create_deferring_site`]) leaves `site` and `sys.path[0]` to its
+/// first Python import, as a JS main does ([`SITE_PENDING`]).
+///
 /// # Errors
 /// The exception of a failed step.
 pub fn start_subinterpreter(vm: &mut VmThread) -> PyResult<()> {
@@ -1939,12 +1947,25 @@ pub fn start_subinterpreter(vm: &mut VmThread) -> PyResult<()> {
             set_sys_attribute(vm, sys, name, value);
         }
     }
+    if WORKER_SITE_DEFERRED.get() && !flags.no_site && !sys.is_none() {
+        vm.set_state(&SITE_PENDING, Value::TRUE);
+    } else {
+        subinterpreter_site_and_path0(vm)?;
+    }
+    new_main(vm, MainSource::Interactive).map(drop)
+}
+
+/// The end of [`start_subinterpreter`]: `import site` unless `-S`, then the plan's
+/// `sys.path[0]` entry.
+fn subinterpreter_site_and_path0(vm: &mut VmThread) -> PyResult<()> {
+    let flags = flags(vm);
+    let sys = vm.sys_module();
     if !flags.no_site {
         let name = intern::intern_static(&mut vm.rt, "site")?;
         let level = Value::int(0).expect("zero");
         import::import_name(vm, name, Value::NONE, Value::NONE, Value::NONE, level)?;
     }
-    if let Some(plan) = plan {
+    if let Some(plan) = Gc::<objects::tuple::Tuple>::downcast(vm.state(&STARTUP)) {
         let path0 = objects::tuple::item(plan, 3);
         if !path0.is_none() && !sys.is_none() {
             let key = intern::intern_static(&mut vm.rt, "path")?;
@@ -1955,7 +1976,27 @@ pub fn start_subinterpreter(vm: &mut VmThread) -> PyResult<()> {
             call::call_value(vm, insert, &[index, path0], Value::NONE)?;
         }
     }
-    new_main(vm, MainSource::Interactive).map(drop)
+    Ok(())
+}
+
+thread_local! {
+    /// True while this thread creates a JS worker's interpreter ([`create_deferring_site`]).
+    static WORKER_SITE_DEFERRED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Runs `create`, which creates a subinterpreter on this thread (`_interpreters.create`), so
+/// that the new interpreter's `site` and `sys.path[0]` wait for its first Python import
+/// ([`SITE_PENDING`]): for a `node:worker_threads` worker, which runs a JS main.
+pub fn create_deferring_site<R>(create: impl FnOnce() -> R) -> R {
+    /// Restores the flag, also when `create` unwinds.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_SITE_DEFERRED.set(self.0);
+        }
+    }
+    let _restore = Restore(WORKER_SITE_DEFERRED.replace(true));
+    create()
 }
 
 /// The end of a subinterpreter before it is freed (CPython's `Py_EndInterpreter`):
@@ -2123,7 +2164,7 @@ fn run_target(vm: &mut VmThread, target: &Target, inspect: bool) -> u8 {
 fn run_configured(vm: &mut VmThread, target: &Target) -> u8 {
     // Start-up code (`site`, `os`, the encodings) runs once: no traces for it.
     crate::jit_api::set_recording_allowed(vm, false);
-    let started = startup(vm);
+    let started = startup(vm, is_js_main(target));
     crate::jit_api::set_recording_allowed(vm, true);
     if let Err(status) = started {
         return status;
@@ -2144,9 +2185,74 @@ fn run_configured(vm: &mut VmThread, target: &Target) -> u8 {
     let status = run_target(vm, target, flags.inspect);
     let inspect = flags.inspect || environment_flag(&flags, "PYTHONINSPECT");
     if inspect && stdin_interactive {
+        if let Err(status) = finish_deferred_site(vm) {
+            return status;
+        }
         return interactive(vm, stdin_terminal, &flags);
     }
     status
+}
+
+/// Whether `target` is a `TypeScript`/`JavaScript` main ([`Target::JsSource`], or a script
+/// whose name has a JS extension), whose `site` waits for its first Python import
+/// ([`SITE_PENDING`]).
+fn is_js_main(target: &Target) -> bool {
+    match target {
+        Target::JsSource { .. } => true,
+        Target::Script(path) => is_ts_or_js_file(Path::new(path)),
+        Target::Command(_) | Target::Stdin | Target::Module(_) => false,
+    }
+}
+
+/// True while a JS main's `site` import and `sys.path[0]` entry are deferred ([`startup`]):
+/// Bun has no `site`, so a JS program that never reaches Python does not pay for it. The
+/// first import of a module that is neither built in nor one `site` imports before looking at
+/// `sys.path` ([`crate::import`]), the first `py:` import of JS code outside the library
+/// ([`crate::js_runtime`]), and the steps that run Python code (a `.pyc` or directory main,
+/// interactive mode) run them first ([`ensure_site`]), in the order [`startup`] would have.
+static SITE_PENDING: StateKey = StateKey::new("program.site_pending");
+
+/// Whether a JS main's start-up still owes the `site` import ([`SITE_PENDING`]).
+pub(crate) fn site_pending(vm: &VmThread) -> bool {
+    vm.state(&SITE_PENDING) == Value::TRUE
+}
+
+/// Runs the deferred `site` import and `sys.path[0]` entry of a JS main ([`SITE_PENDING`]),
+/// once, before something that can observe them. In the main interpreter a failure is fatal
+/// as at start-up: it is reported and the process ends ([`exit_process`]); in a worker's
+/// interpreter it is the exception, as `_interpreters.create` would have raised.
+///
+/// # Errors
+/// A worker interpreter's failed `site` import or `sys.path` insertion.
+pub(crate) fn ensure_site(vm: &mut VmThread) -> PyResult<()> {
+    if !site_pending(vm) {
+        return Ok(());
+    }
+    if !crate::interpreters::is_main(vm) {
+        vm.set_state(&SITE_PENDING, Value::FALSE);
+        crate::jit_api::set_recording_allowed(vm, false);
+        let finished = subinterpreter_site_and_path0(vm);
+        crate::jit_api::set_recording_allowed(vm, true);
+        return finished;
+    }
+    if let Err(status) = finish_deferred_site(vm) {
+        exit_process(vm, i32::from(status));
+    }
+    Ok(())
+}
+
+/// [`ensure_site`]'s steps: the status of a failure instead of exiting.
+fn finish_deferred_site(vm: &mut VmThread) -> Result<(), u8> {
+    if !site_pending(vm) {
+        return Ok(());
+    }
+    vm.set_state(&SITE_PENDING, Value::FALSE);
+    let plan = vm.state(&STARTUP);
+    let plan = Gc::<objects::tuple::Tuple>::downcast(plan).expect("configure stored the plan");
+    crate::jit_api::set_recording_allowed(vm, false);
+    let finished = import_site_and_path0(vm, plan);
+    crate::jit_api::set_recording_allowed(vm, true);
+    finished
 }
 
 /// A `PYTHON*` or `X2_*` variable set to a non-empty value, unless `-E`/`-I`.
@@ -2158,11 +2264,13 @@ fn environment_flag(flags: &Flags, name: &str) -> bool {
 /// [`Flags::fault_handler`]; the installation's `sys.executable`, `sys._base_executable` and,
 /// in a virtual environment, `sys.prefix`/`sys.exec_prefix` ([`locate`]); `import site`
 /// unless `-S` (the standard library's `site.py`: CPython's is frozen); then `sys.path[0]`.
+/// For a JS main (`defer_site`) the last two wait for its first Python import
+/// ([`SITE_PENDING`]).
 ///
 /// # Errors
 /// The exit status when faulthandler or `site` fails (the error is printed; CPython stops
 /// with a fatal error).
-fn startup(vm: &mut VmThread) -> Result<(), u8> {
+fn startup(vm: &mut VmThread, defer_site: bool) -> Result<(), u8> {
     let flags = flags(vm);
     set_bytecode_policy(vm, &flags);
     if flags.fault_handler {
@@ -2216,6 +2324,20 @@ fn startup(vm: &mut VmThread) -> Result<(), u8> {
             set_sys_attribute(vm, sys, name, value);
         }
     }
+    if defer_site && !flags.no_site && !sys.is_none() {
+        vm.set_state(&SITE_PENDING, Value::TRUE);
+        return Ok(());
+    }
+    import_site_and_path0(vm, plan)
+}
+
+/// The end of [`startup`]: `import site` unless `-S`, then the `plan`'s `sys.path[0]` entry.
+///
+/// # Errors
+/// The exit status when either fails (the error is printed).
+fn import_site_and_path0(vm: &mut VmThread, plan: Gc<objects::tuple::Tuple>) -> Result<(), u8> {
+    let flags = flags(vm);
+    let sys = vm.sys_module();
     if !flags.no_site {
         let imported = (|| {
             let name = intern::intern_static(&mut vm.rt, "site")?;
@@ -2398,14 +2520,18 @@ fn underpth_file(cwd: Option<&Path>) -> Option<(PathBuf, String)> {
         .next()
         .map_or_default(|program| program.to_string_lossy().into_owned());
     let path_variable = env::var("PATH").ok();
-    let current = env::current_exe().ok();
     let executable = executable_path(
         &program,
         cwd.unwrap_or_else(|| Path::new("/")),
         path_variable.as_deref(),
-        current.as_deref(),
+        running_executable(),
     );
-    let real = fs::canonicalize(&executable).ok();
+    let real = if running_executable() == Some(Path::new(&executable)) {
+        real_executable().map(Path::to_path_buf)
+    } else {
+        fs::canonicalize(&executable).ok()
+    }
+    .filter(|real| real.as_os_str() != executable.as_str());
     [Some(PathBuf::from(&executable)), real]
         .into_iter()
         .flatten()
@@ -2559,10 +2685,9 @@ pub fn dynload_directory() -> Option<PathBuf> {
 /// `pyvenv.cfg` (a virtual environment made with `--copies`), its `home`.
 fn executable_bases() -> &'static [PathBuf] {
     static BASES: LazyLock<Vec<PathBuf>> = LazyLock::new(|| {
-        let Ok(executable) = env::current_exe() else {
+        let Some(real) = real_executable().or_else(running_executable) else {
             return Vec::new();
         };
-        let real = fs::canonicalize(&executable).unwrap_or(executable);
         let Some(directory) = real.parent() else {
             return Vec::new();
         };
@@ -2576,6 +2701,21 @@ fn executable_bases() -> &'static [PathBuf] {
         bases
     });
     &BASES
+}
+
+/// The running binary (`env::current_exe`), read once per process: start-up asks for it in
+/// several places, and it cannot change while the process runs.
+fn running_executable() -> Option<&'static Path> {
+    static EXECUTABLE: LazyLock<Option<PathBuf>> = LazyLock::new(|| env::current_exe().ok());
+    EXECUTABLE.as_deref()
+}
+
+/// The `realpath` of the running binary ([`running_executable`] with symlinks resolved),
+/// computed once per process.
+pub fn real_executable() -> Option<&'static Path> {
+    static REAL: LazyLock<Option<PathBuf>> =
+        LazyLock::new(|| running_executable().and_then(|path| fs::canonicalize(path).ok()));
+    REAL.as_deref()
 }
 
 /// A relocatable installation `cargo x dist` assembled (ADR 0176):
@@ -3002,6 +3142,21 @@ pub type LineEditor = fn(&mut VmThread, &str) -> Option<PyResult<Vec<u8>>>;
 /// The [`LineEditor`] the builtins crate installs at start-up (the `readline` module's).
 pub static LINE_EDITOR: std::sync::OnceLock<LineEditor> = std::sync::OnceLock::new();
 
+/// CPython's start-up `setlocale(LC_CTYPE, "")` for one interpreter, done once there: the
+/// builtins crate, which owns `setlocale`, installs it. Start-up leaves `LC_CTYPE` alone;
+/// [`ensure_ctype_locale`] runs this before the first thing that depends on the C locale
+/// (`_locale`, the locale encoding, `time.strftime`, loading native code: C extensions,
+/// `ctypes`, Node-API addons, `bun:ffi`).
+pub static CTYPE_LOCALE: std::sync::OnceLock<fn(&mut VmThread)> = std::sync::OnceLock::new();
+
+/// Sets `LC_CTYPE` from the environment for `vm`'s interpreter unless that was done
+/// ([`CTYPE_LOCALE`]).
+pub fn ensure_ctype_locale(vm: &mut VmThread) {
+    if let Some(set) = CTYPE_LOCALE.get() {
+        set(vm);
+    }
+}
+
 /// Reads one line through [`LINE_EDITOR`] when it applies (the editor shows `prompt`);
 /// otherwise prints `prompt` to stderr (after flushing the Python streams) and reads one line
 /// from `sys.stdin.readline()`.
@@ -3089,7 +3244,12 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
     // `python DIR` and `python app.zip` (CPython's `pymain_get_importer`): a path a path
     // importer accepts goes first on `sys.path` and its `__main__` module runs as `-m` would.
     match import::has_path_importer(vm, path) {
-        Ok(true) => return run_importer_main(vm, path, inspect),
+        Ok(true) => {
+            if let Err(status) = finish_deferred_site(vm) {
+                return status;
+            }
+            return run_importer_main(vm, path, inspect);
+        }
         Ok(false) => {}
         Err(_) => return fail(vm, inspect),
     }
@@ -3112,6 +3272,9 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
         }
     };
     if is_pyc_file(path, &input.bytes) {
+        if let Err(status) = finish_deferred_site(vm) {
+            return status;
+        }
         return finish(vm, inspect, |vm| run_compiled_main(vm, path, input.bytes));
     }
     if ts {
@@ -3269,7 +3432,7 @@ fn run_importer_main(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
         let key = intern::intern_static(&mut vm.rt, "path")?;
         let search = attribute::getattr(&mut vm.rt, sys, key)?;
         let first = Value::int(0).expect("zero");
-        let directory = script_directory(path);
+        let directory = script_directory(path, env::current_dir().ok().as_deref());
         let current = objects::container::getitem(&mut vm.rt, search, first);
         let replace = if let Ok(current) = current {
             !flags(vm).safe_path
@@ -3609,10 +3772,15 @@ pub fn main_path(path: &str) -> String {
     if path.starts_with('/') {
         return path.to_owned();
     }
-    env::current_dir().map_or_else(
-        |_| path.to_owned(),
-        |cwd| format!("{}/{path}", cwd.display()),
-    )
+    main_path_in(path, env::current_dir().ok().as_deref())
+}
+
+/// [`main_path`] against the current directory `cwd` (`None` when it cannot be read).
+fn main_path_in(path: &str, cwd: Option<&Path>) -> String {
+    match cwd {
+        Some(cwd) if !path.starts_with('/') => format!("{}/{path}", cwd.display()),
+        _ => path.to_owned(),
+    }
 }
 
 /// Creates `__main__` (see the module docs), enters it in `sys.modules` and returns its

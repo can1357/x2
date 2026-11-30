@@ -2006,6 +2006,29 @@ mod tests {
         assert_eq!(fixture.heap.stats().objects_allocated, 100);
     }
 
+    /// The start-up nursery spares the first nursery's allocation a collection; from the
+    /// first collection on, the ordinary budget paces collections again.
+    #[test]
+    fn startup_nursery_holds_until_the_first_collection() {
+        let mut fixture = Fixture::new(HeapConfig {
+            reserve_bytes: 16 * ARENA_SIZE,
+            budget_bytes: 1024,
+            max_budget_bytes: 4096,
+            ..HeapConfig::default()
+        });
+        fixture.heap.set_startup_nursery(64 << 10);
+        while fixture.heap.stats().bytes_allocated < 32 << 10 {
+            fixture.pair(int(0), Value::NONE);
+        }
+        assert_eq!(fixture.heap.stats().collections, 0);
+        fixture.heap.collect();
+        let start = fixture.heap.stats().bytes_allocated;
+        while fixture.heap.stats().bytes_allocated - start < 32 << 10 {
+            fixture.pair(int(0), Value::NONE);
+        }
+        assert!(fixture.heap.stats().minor_collections >= 2);
+    }
+
     #[test]
     fn gc_at_collects_once_at_the_absolute_allocation() {
         let ordinal = NonZeroU64::new(5).expect("positive ordinal");

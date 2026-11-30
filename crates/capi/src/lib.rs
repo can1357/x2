@@ -323,6 +323,8 @@ impl CapiState {
 /// C API lock and publishes the binding), installs the collector hooks and initialises every
 /// area (`docs/contracts/capi.md` §3.2).
 pub fn init(vm: &mut VmThread) -> PyResult<()> {
+    // C code reads the locale CPython sets at start-up (`setlocale(LC_CTYPE, "")`).
+    vm::program::ensure_ctype_locale(vm);
     if BOUND.load(Ordering::Acquire) == vm.interpreter_ptr() {
         return Ok(());
     }

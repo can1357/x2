@@ -415,6 +415,10 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
     if !vm.state(&JS_BUILTINS_KEY).is_unbound() {
         return Ok(());
     }
+    // The language and Node's globals are about 3 MiB of objects that all stay alive, and a
+    // small program's own start adds a few more: a first nursery of 8 MiB spares it the
+    // collection the 2 MiB budget would run on them.
+    vm.rt.heap_mut().set_startup_nursery(8 << 20);
     install_language(vm)?;
     // Node's globals (`process`, `Buffer`, `global`) are self-hosted; their modules run with
     // the globals above.

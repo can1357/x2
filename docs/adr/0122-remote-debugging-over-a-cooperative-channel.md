@@ -187,3 +187,13 @@ prototype did not cover all slots, recording or machine-code calls. It was not a
 - The interpreter's hot paths are unchanged: the eval-breaker slow paths call
   `service_eval_breaker` (`service_poll` plus one bit test), and a main-thread switch-in tests
   one flag.
+
+## Update (ADR 0215): binding on the listener thread
+
+The main thread now only creates the socket's descriptor (close-on-exec, non-blocking; so it
+still never races the program for descriptors, and a forked child closes it as before) and
+starts the listener thread, which creates the macOS directory, binds and listens. Interpreter
+exit waits for a bind in progress and removes the bound socket file as before. Since a target
+binds after it starts, an inspector that finds no socket for a process younger than one second
+retries until the process is that old, and the inspector, not the target, removes the stale
+socket files of processes that no longer exist (targets open no directory at start-up).

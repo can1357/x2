@@ -3,7 +3,8 @@ import { invalidArgType, invalidArgValue } from "internal:errors";
 import { file as bunFile } from "internal:bun/files";
 import { parseOptions } from "internal:bun/sql-options";
 import type { Options, ParsedOptions } from "internal:bun/sql-options";
-import { openSQLite, sqliteError } from "internal:bun/sql-sqlite";
+import type * as SQLite from "internal:bun/sql-sqlite";
+import * as natives from "internal:modules";
 import { openPostgres, postgresArray, postgresCopy, PostgresJSON, PostgresListener } from "internal:bun/sql-postgres";
 import type { ListenSubscription } from "internal:bun/sql-postgres";
 import { openMySQL } from "internal:bun/sql-mysql";
@@ -78,6 +79,9 @@ class Pool {
 	#listener?: PostgresListener;
 	constructor(readonly options: ParsedOptions) {
 		if (options.adapter !== "sqlite") return;
+		// Loaded on first use: `_sqlite3` imports `functools`, which `Bun.sql`'s other adapters
+		// (and a program that only reads `Bun`) do not need.
+		const { openSQLite, sqliteError }: typeof SQLite = natives.builtin("internal:bun/sql-sqlite");
 		try {
 			this.#sqlite = { connection: openSQLite(options), busy: false, expires: Infinity };
 			this.#entries.add(this.#sqlite);

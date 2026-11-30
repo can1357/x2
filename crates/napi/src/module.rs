@@ -101,6 +101,8 @@ pub(crate) fn load_addon(vm: &mut VmThread, module: Value, filename: &str, flags
     let Ok(path) = CString::new(filename) else {
         return Err(dlopen_failed(vm, &format!("Cannot load native addon {filename}: the path contains a NUL byte")));
     };
+    // Native code reads the C locale the interpreter's start-up sets.
+    vm::program::ensure_ctype_locale(vm);
     let outer = PENDING.with(|pending| core::mem::take(&mut *pending.borrow_mut()));
     // SAFETY: a NUL-terminated path; the library stays loaded for the process.
     let handle = unsafe { libc::dlopen(path.as_ptr(), if flags == 0 { RTLD_LAZY } else { flags }) };

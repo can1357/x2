@@ -272,7 +272,8 @@ function runWorker(id: number, out: number, err: number): void {
 	let failure: string | null = null;
 	try {
 		const interpreters: Dynamic = builtins.__import__("_interpreters");
-		const interpreter = interpreters.create();
+		// `_interpreters.create()` whose `site` waits for the worker's first Python import.
+		const interpreter = natives.createInterpreter();
 		try {
 			const info = interpreters.exec(interpreter, script);
 			if (info !== null && info !== undefined) failure = String(info.formatted ?? info);

@@ -323,6 +323,9 @@ pub struct Heap {
     size_after_major: usize,
     /// Startup allowance, withdrawn once a major finds appreciable old garbage.
     major_floor: usize,
+    /// The first nursery's size when larger than the budget ([`Heap::set_startup_nursery`]);
+    /// it lapses with the first collection.
+    startup_nursery: usize,
     /// Objects and bytes in `stats.live_*` last counted as young finalizer survivors.
     rescued: (usize, usize),
     /// Bytes of large objects without references and of external memory the last major
@@ -402,6 +405,7 @@ impl Heap {
             external_at_slice: 0,
             size_after_major: 0,
             major_floor: MAJOR_FLOOR,
+            startup_nursery: 0,
             rescued: (0, 0),
             large_after_major: 0,
             stress_minors: 0,
@@ -553,6 +557,17 @@ impl Heap {
         self.major_floor = bytes.max(MAJOR_FLOOR);
     }
 
+    /// Lets the first nursery hold `bytes` (when more than the budget), so that a start-up
+    /// which allocates a few MiB of mostly permanent objects (types, prototypes, library
+    /// modules) runs before any collection; the budget applies again from the first
+    /// collection on. A fixed nursery (`X2_NURSERY_KB`) keeps its size.
+    pub const fn set_startup_nursery(&mut self, bytes: usize) {
+        if self.config.budget_bytes < self.config.max_budget_bytes {
+            self.startup_nursery = bytes;
+            self.refresh_limits();
+        }
+    }
+
     /// Old bytes (heap plus external) past which a minor starts a major: the size after
     /// the last major grown by `major_growth_percent`, with a floor of `major_floor`
     /// or the starting nursery if larger. Nursery adaptation does not move this floor.
@@ -614,7 +629,11 @@ impl Heap {
     /// Recomputes the two collection limits from the trigger settings and the counters at
     /// the last collection or marking slice.
     const fn refresh_limits(&mut self) {
-        let budget = self.nursery.bytes as u64;
+        let budget = if self.stats.collections == 0 && self.startup_nursery > self.nursery.bytes {
+            self.startup_nursery
+        } else {
+            self.nursery.bytes
+        } as u64;
         if let Some(at) = self.config.collect_at {
             cold_path();
             self.bytes_limit = u64::MAX;

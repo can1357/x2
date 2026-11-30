@@ -72,3 +72,11 @@ the system libraries: `/usr/lib/libedit.3.dylib` (`readline.backend == 'editline
   `test_gh123321_threadsafe` needs.
 - Interpreter start-up calls `setlocale(LC_CTYPE, "")` once (microseconds), also for embedded
   interpreters.
+
+## Update (ADR 0215): `LC_CTYPE` on first need
+
+Start-up no longer calls `setlocale(LC_CTYPE, "")`: each interpreter does it once before the
+first thing that depends on the C locale (`vm::program::ensure_ctype_locale`): `_locale`, the
+locale encoding, `time.strftime`, and before native code runs (`capi::init`, which every C
+extension, `readline` and `curses` included, passes; `ctypes.dlopen`; Node-API addons;
+`bun:ffi`). C extensions still observe the environment's locale.

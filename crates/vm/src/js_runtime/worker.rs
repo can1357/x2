@@ -647,6 +647,18 @@ fn finish(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 
+/// `createInterpreter()`: `_interpreters.create()` for a worker, run by the worker's thread.
+/// The worker runs a JS main, so its interpreter's `site` waits for its first Python import as
+/// the process's JS main's does (`program::create_deferring_site`, ADR 0215).
+fn create_interpreter(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let name = intern::intern_static(&mut vm.rt, "_interpreters")?;
+    let module = crate::import::import_module(vm, name)?;
+    let key = intern::intern_static(&mut vm.rt, "create")?;
+    let create = attribute::getattr(&mut vm.rt, module, key)?;
+    crate::program::create_deferring_site(|| objects::call::call(&mut vm.rt, create, &[], Value::NONE))
+}
+
 const fn function(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
     MethodDef::method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
 }
@@ -666,6 +678,7 @@ static FUNCTIONS: &[MethodDef] = &[
     function("receive", receive),
     function("terminate", terminate),
     function("finish", finish),
+    function("createInterpreter", create_interpreter),
 ];
 
 /// The `internal:worker` module object, built once per interpreter.

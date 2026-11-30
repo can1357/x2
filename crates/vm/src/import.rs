@@ -576,6 +576,14 @@ fn load_module_named(
     {
         return wait_initialized(vm, name, name_value, value, lazy_submodule);
     }
+    if crate::program::site_pending(vm)
+        && !SITE_INDEPENDENT.contains(&name)
+        && !known_native(vm, name)?
+    {
+        // A JS main's deferred `site` runs before the first import it could affect.
+        crate::program::ensure_site(vm)?;
+        return load_module_named(vm, name, name_value, lazy_submodule);
+    }
     vm.rt.check_native_stack(" while importing a module")?;
     // CPython audits a missing/None entry in its interpreter cache before consulting the
     // Python-visible sys.modules mapping, including when that mapping was rebound.
@@ -1483,6 +1491,10 @@ fn find_spec(vm: &mut VmThread, name: Value, path: Value, target: Value) -> PyRe
 /// CPython's `FrozenImporter` precedes the path finder, so `site.py`, `os.py`, … on
 /// `sys.path` never shadow those modules. `None` for other names or when the standard library
 /// lacks the file.
+///
+/// The module is the file CPython froze, `<stdlib>/<name>.py` (names spelled exactly, known in
+/// advance), confirmed with one `stat`: x2's own module for it first (ADR 0165), and the
+/// directory's finder, which lists the directory, only when the file is missing.
 fn frozen_stdlib_spec(vm: &mut VmThread, name: Value) -> PyResult<Option<Value>> {
     let Some(name_text) = text(name) else {
         return Ok(None);
@@ -1494,8 +1506,23 @@ fn frozen_stdlib_spec(vm: &mut VmThread, name: Value) -> PyResult<Option<Value>>
     if let Some((parent, _)) = name_text.rsplit_once('.') {
         directory.extend(parent.split('.'));
     }
-    let directory = string::from_str(&mut vm.rt, &directory.to_string_lossy())?;
+    let mut candidate = directory.to_string_lossy().into_owned();
+    let directory = string::from_str(&mut vm.rt, &candidate)?;
     let finder = frozen_finder(vm, directory)?;
+    if let Some(spec) = owned_spec(vm, finder, name, &candidate)? {
+        return Ok(Some(spec));
+    }
+    directory_prefix(&mut candidate);
+    let leaf = name_text.rsplit('.').next().unwrap_or(&name_text);
+    let _ = write!(candidate, "{leaf}.py");
+    if Path::new(&candidate).is_file() {
+        let mut loaders = Loaders::of(&mut vm.rt, finder)?;
+        while let Some((suffix, class)) = loaders.next(&mut vm.rt)? {
+            if crate::js_runtime::str_is(suffix, ".py") {
+                return file_spec(vm, name, class, &candidate, Value::NONE).map(Some);
+            }
+        }
+    }
     let spec = file_find_spec(vm, finder, name, Value::NONE)?;
     Ok((!spec.is_none()).then_some(spec))
 }
@@ -2867,6 +2894,22 @@ fn pop_pending_child(rt: &mut Rt, children: Value) -> PyResult<()> {
     let pop = get_attr(rt, children, "pop")?;
     object_call::call(rt, pop, &[], Value::NONE).map(drop)
 }
+
+/// [`FROZEN_STDLIB`] members (so `sys.path` never supplies them) whose module bodies import
+/// only each other and built-in modules: those `site` imports (through `os`) before it reads
+/// `sys.path`, `.pth` files or `sitecustomize`, and `linecache`, which `node:assert` reads
+/// source lines with. A JS main whose `site` is deferred (`program::ensure_site`) imports these,
+/// like built-in modules, without running it first: `site` would find the same modules.
+const SITE_INDEPENDENT: [&str; 8] = [
+    "_collections_abc",
+    "abc",
+    "genericpath",
+    "linecache",
+    "ntpath",
+    "os",
+    "posixpath",
+    "stat",
+];
 
 /// CPython 3.15.2's frozen standard-library modules besides the bootstrap pair
 /// (`_imp._frozen_module_names()`): their code is named `<frozen NAME>`.

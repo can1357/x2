@@ -4,6 +4,10 @@
 //! On Linux the socket is the abstract Unix socket `@x2-debug-<pid>`: nothing in the file
 //! system, gone with the process. On macOS it is the file `/tmp/x2-<uid>/<pid>` in a
 //! directory only its user may enter, unlinked at exit.
+//!
+//! The target creates its socket's descriptor at start-up ([`socket`]) and binds it on the
+//! listener thread ([`listen`]); an inspector that finds no socket yet for a process that
+//! started moments ago tries again ([`connect`]).
 
 #[cfg(target_os = "macos")]
 use std::fs;
@@ -12,12 +16,13 @@ use std::io::{self, Read, Write};
 use std::os::linux::net::SocketAddrExt;
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::net::SocketAddr;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// The first bytes of the hello every target sends on a new connection.
 pub(super) const MAGIC: [u8; 4] = *b"X2DB";
@@ -54,10 +59,15 @@ pub(super) fn own_uid() -> u32 {
 }
 
 /// The abstract socket name of process `pid`, `x2-debug-<pid>`.
-///
-/// Built without allocating on the command-line startup path.
 #[cfg(target_os = "linux")]
 fn abstract_name(pid: u32) -> io::Result<SocketAddr> {
+    let (name, length) = abstract_bytes(pid);
+    SocketAddr::from_abstract_name(&name[..length])
+}
+
+/// The bytes of [`abstract_name`] and their count, without allocating.
+#[cfg(target_os = "linux")]
+fn abstract_bytes(pid: u32) -> ([u8; 19], usize) {
     const PREFIX: &[u8] = b"x2-debug-";
     let mut name = [0_u8; PREFIX.len() + 10];
     name[..PREFIX.len()].copy_from_slice(PREFIX);
@@ -78,18 +88,86 @@ fn abstract_name(pid: u32) -> io::Result<SocketAddr> {
     {
         *slot = digit;
     }
-    SocketAddr::from_abstract_name(&name[..PREFIX.len() + count])
+    (name, PREFIX.len() + count)
 }
 
-/// Binds the socket of this process, `pid`.
-#[cfg(target_os = "linux")]
-pub(super) fn listen(pid: u32) -> io::Result<UnixListener> {
-    UnixListener::bind_addr(&abstract_name(pid)?)
+/// A new unbound stream socket for this process's channel, close-on-exec and non-blocking:
+/// created at start-up, so its descriptor is taken before Python runs, and bound later by
+/// [`listen`].
+pub(super) fn socket() -> io::Result<OwnedFd> {
+    #[cfg(target_os = "linux")]
+    let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    #[cfg(target_os = "macos")]
+    let kind = libc::SOCK_STREAM;
+    // SAFETY: `socket` takes scalar arguments.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, kind, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the descriptor is new and owned by nothing else.
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    #[cfg(target_os = "macos")]
+    {
+        let on: libc::c_int = 1;
+        // SAFETY: `fcntl` and `setsockopt` act on the owned descriptor; `on` outlives the call.
+        // `SO_NOSIGPIPE`, which accepted connections inherit, as Rust's sockets set it.
+        let set = unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0
+                && libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) == 0
+                && libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_NOSIGPIPE,
+                    (&raw const on).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                ) == 0
+        };
+        if !set {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(socket)
 }
 
-/// Connects to the socket of process `pid`; `NotFound` when it has none.
+/// Binds `fd` ([`socket`]) to `name` (a file path, or on Linux an abstract name after a NUL)
+/// and listens on it.
+fn bind_and_listen(fd: RawFd, name: &[u8]) -> io::Result<()> {
+    // SAFETY: an all-zero `sockaddr_un` is valid.
+    let mut address: libc::sockaddr_un = unsafe { core::mem::zeroed() };
+    if name.len() >= address.sun_path.len() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, &byte) in address.sun_path.iter_mut().zip(name) {
+        *slot = byte as libc::c_char;
+    }
+    // A path is NUL-terminated (the zeroed byte after it); an abstract name is not.
+    let terminator = usize::from(name.first() != Some(&0));
+    let length = core::mem::offset_of!(libc::sockaddr_un, sun_path) + name.len() + terminator;
+    #[cfg(target_os = "macos")]
+    {
+        address.sun_len = length as u8;
+    }
+    // SAFETY: `address` is initialised for `length` bytes; `bind` and `listen` act on `fd`.
+    let bound = unsafe {
+        libc::bind(fd, (&raw const address).cast(), length as libc::socklen_t) == 0
+            && libc::listen(fd, 128) == 0
+    };
+    if bound { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Binds this process's socket `fd` ([`socket`]) as process `pid`'s and listens on it.
 #[cfg(target_os = "linux")]
-pub(super) fn connect(pid: u32) -> io::Result<UnixStream> {
+pub(super) fn listen(fd: RawFd, pid: u32) -> io::Result<()> {
+    let (name, length) = abstract_bytes(pid);
+    let mut address = [0_u8; 20];
+    address[1..=length].copy_from_slice(&name[..length]);
+    bind_and_listen(fd, &address[..=length])
+}
+
+/// Connects to the socket of process `pid` once; `NotFound` when it has none.
+#[cfg(target_os = "linux")]
+fn connect_once(pid: u32) -> io::Result<UnixStream> {
     UnixStream::connect_addr(&abstract_name(pid)?).map_err(|error| {
         if error.kind() == io::ErrorKind::ConnectionRefused {
             io::Error::from(io::ErrorKind::NotFound)
@@ -162,22 +240,21 @@ fn locate(pid: u32) -> Option<PathBuf> {
         .find(|path| fs::symlink_metadata(path).is_ok())
 }
 
-/// Binds the socket of this process, `pid`, replacing a file a dead process with this pid
-/// left.
+/// Binds this process's socket `fd` ([`socket`]) as process `pid`'s, replacing a file a dead
+/// process with this pid left, and listens on it.
 #[cfg(target_os = "macos")]
-pub(super) fn listen(pid: u32) -> io::Result<UnixListener> {
+pub(super) fn listen(fd: RawFd, pid: u32) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
     let uid = own_uid();
     prepare_directory(uid)?;
     let path = socket_path(uid, pid);
     let _removed = fs::remove_file(&path);
-    let listener = UnixListener::bind(path)?;
-    // Finish with read_dir's descriptor before Python can open files or fork.
-    prune(uid);
-    Ok(listener)
+    bind_and_listen(fd, path.as_os_str().as_bytes())
 }
 
 /// Removes the socket files that processes killed by a signal left in user `uid`'s directory
-/// (their pids no longer exist).
+/// (their pids no longer exist). An inspector does this when it connects: the targets
+/// themselves open no directory, which would race the program for descriptors.
 #[cfg(target_os = "macos")]
 fn prune(uid: u32) {
     let Ok(entries) = fs::read_dir(directory(uid)) else {
@@ -195,9 +272,9 @@ fn prune(uid: u32) {
     }
 }
 
-/// Connects to the socket of process `pid`; `NotFound` when it has none.
+/// Connects to the socket of process `pid` once; `NotFound` when it has none.
 #[cfg(target_os = "macos")]
-pub(super) fn connect(pid: u32) -> io::Result<UnixStream> {
+fn connect_once(pid: u32) -> io::Result<UnixStream> {
     let path = locate(pid).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
     UnixStream::connect(path).map_err(|error| {
         if error.kind() == io::ErrorKind::ConnectionRefused {
@@ -218,6 +295,77 @@ pub(super) fn gone(pid: u32) -> bool {
 #[cfg(target_os = "macos")]
 pub(super) fn remove(pid: u32) {
     let _removed = fs::remove_file(socket_path(own_uid(), pid));
+}
+
+/// How long after its start a process may still be binding its socket: an inspector that
+/// finds none for a younger process keeps trying until then.
+const BIND_GRACE: Duration = Duration::from_secs(1);
+
+/// Connects to the socket of process `pid`; `NotFound` when it has none. A target binds its
+/// socket on its listener thread just after it starts, so a process younger than
+/// [`BIND_GRACE`] is retried until it is that old (or gone).
+pub(super) fn connect(pid: u32) -> io::Result<UnixStream> {
+    #[cfg(target_os = "macos")]
+    prune(own_uid());
+    let mut delay = Duration::from_millis(1);
+    loop {
+        match connect_once(pid) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(age) = age(pid).filter(|age| *age < BIND_GRACE) else {
+                    return Err(error);
+                };
+                std::thread::sleep(delay.min(BIND_GRACE - age));
+                delay = (delay * 2).min(Duration::from_millis(16));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// How long ago process `pid` started; `None` when that cannot be read (it does not exist).
+#[cfg(target_os = "linux")]
+fn age(pid: u32) -> Option<Duration> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    // `pid (comm) state ...`: the name may hold parentheses; `starttime` is the 20th field
+    // after the name, in clock ticks since boot.
+    let close = stat.iter().rposition(|&byte| byte == b')')?;
+    let fields = std::str::from_utf8(stat.get(close + 2..)?).ok()?;
+    let ticks: u64 = fields.split_ascii_whitespace().nth(19)?.parse().ok()?;
+    // SAFETY: `sysconf` takes a scalar argument.
+    let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?.max(1);
+    let started = Duration::from_millis(ticks.saturating_mul(1000) / per_second);
+    // SAFETY: an all-zero timespec is valid; `clock_gettime` fills it.
+    let mut now: libc::timespec = unsafe { core::mem::zeroed() };
+    // SAFETY: `now` is writable.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut now) } != 0 {
+        return None;
+    }
+    let now = Duration::new(u64::try_from(now.tv_sec).ok()?, u32::try_from(now.tv_nsec).ok()?);
+    Some(now.saturating_sub(started))
+}
+
+/// How long ago process `pid` started; `None` when that cannot be read (it does not exist).
+#[cfg(target_os = "macos")]
+fn age(pid: u32) -> Option<Duration> {
+    // SAFETY: an all-zero `proc_bsdinfo` is valid.
+    let mut info: libc::proc_bsdinfo = unsafe { core::mem::zeroed() };
+    let size = libc::c_int::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: `info` is writable for `size` bytes.
+    let filled = unsafe {
+        libc::proc_pidinfo(
+            libc::c_int::try_from(pid).ok()?,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if filled != size {
+        return None;
+    }
+    let started = std::time::SystemTime::UNIX_EPOCH
+        + Duration::new(info.pbi_start_tvsec, u32::try_from(info.pbi_start_tvusec).ok()? * 1000);
+    Some(std::time::SystemTime::now().duration_since(started).unwrap_or_default())
 }
 
 /// Sends one message: its length, then `payload`.

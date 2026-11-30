@@ -1,4 +1,5 @@
-//! The listener reserves its socket before Python runs and claims no extra fd while idle.
+//! The listener reserves its socket before Python runs and claims no extra fd while idle; the
+//! listener thread binds it (ADR 0215), so its name may appear a moment later.
 
 mod support;
 
@@ -34,10 +35,14 @@ def socket_address(fd):
 
 def listener_before(first_fd):
     expected = address(posix.getpid())
-    for fd in range(first_fd):
-        if socket_address(fd) == expected:
-            return fd
-    raise AssertionError(f'no listener at {expected!r} before first open returned {first_fd}')
+    deadline = time.monotonic() + 5
+    while True:
+        for fd in range(first_fd):
+            if socket_address(fd) == expected:
+                return fd
+        if time.monotonic() > deadline:
+            raise AssertionError(f'no listener at {expected!r} before first open returned {first_fd}')
+        time.sleep(0.001)
 
 
 def check_idle_listener(source):
@@ -92,6 +97,42 @@ posix.close(write_fd)
 if sys.platform == 'darwin':
     posix.stat(address(posix.getpid()))  # child teardown must not unlink the parent's socket
 ";
+
+/// Attaches to a child the moment it starts (its listener may still be binding), then checks
+/// that a child which exits normally leaves no socket file behind.
+const ATTACH_AT_START: &str = r"
+import os, subprocess, sys
+import _remote_debugging
+
+x2 = sys.argv[1]
+child = subprocess.Popen([x2, '-S', '-c', 'import time; time.sleep(30)'])
+try:
+    frames = _remote_debugging.RemoteUnwinder(child.pid).get_stack_trace()
+    assert frames is not None
+finally:
+    child.kill()
+    child.wait()
+
+child = subprocess.run([x2, '-S', '-c', 'import os; print(os.getpid())'], capture_output=True, text=True, check=True)
+if sys.platform == 'darwin':
+    assert not os.path.exists(f'/tmp/x2-{os.getuid()}/{child.stdout.strip()}')
+";
+
+#[test]
+fn a_just_started_process_is_attachable_and_cleans_up() {
+    let x2 = support::x2();
+    let output = Command::new(&x2)
+        .args(["-E", "-c", ATTACH_AT_START])
+        .arg(&x2)
+        .output()
+        .expect("run x2");
+    assert!(
+        output.status.success(),
+        "x2 failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
 
 #[test]
 fn listener_fds_are_reserved_before_running_python() {

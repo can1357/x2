@@ -719,6 +719,8 @@ fn strftime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         (time_tuple(rt, args[1], "strftime")?, None)
     };
     validate_tm(rt, &mut tm)?;
+    // SAFETY: the runtime belongs to a VmThread.
+    vm::program::ensure_ctype_locale(unsafe { VmThread::from_rt(rt) });
     if args.len() == 2 {
         // SAFETY: the runtime belongs to a VmThread.
         if unsafe { VmThread::from_rt(rt) }.is_registered_exact(args[1], &STRUCT_TIME) {

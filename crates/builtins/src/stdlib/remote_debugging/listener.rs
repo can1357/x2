@@ -3,7 +3,7 @@
 //! the interpreter only while it holds the GIL as an inspector.
 
 use core::mem::ManuallyDrop;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 use std::env;
 use std::io;
 use std::os::unix::io::{FromRawFd, IntoRawFd, RawFd};
@@ -31,8 +31,29 @@ static GIL: AtomicPtr<Gil> = AtomicPtr::new(core::ptr::null_mut());
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// The process-owned listening socket, -1 when none. The listener thread does not close it.
 static LISTENER: AtomicI32 = AtomicI32::new(-1);
-/// The pid that bound [`LISTENER`]'s socket (0 when none): only it removes the socket.
-static BOUND_PID: AtomicU32 = AtomicU32::new(0);
+/// Where [`LISTENER`]'s binding stands, for the pid in the bits above the low eight ([`phase`];
+/// 0 when none): only that pid's [`stop`] removes the socket, after a bind in progress ends.
+static PHASE: AtomicU64 = AtomicU64::new(0);
+
+/// [`PHASE`]: the listener thread is started, nothing is bound yet.
+const SPAWNED: u64 = 1;
+/// [`PHASE`]: the listener thread is binding the socket.
+const BINDING: u64 = 2;
+/// [`PHASE`]: the socket is bound and listening.
+const BOUND: u64 = 3;
+/// [`PHASE`]: nothing is or will be bound (the process exits, or binding failed).
+const STOPPED: u64 = 4;
+
+/// The [`PHASE`] word of `step` for process `pid`.
+fn phase(pid: u32, step: u64) -> u64 {
+    (u64::from(pid) << 8) | step
+}
+
+/// This process's pid.
+fn own_pid() -> u32 {
+    // SAFETY: `getpid` has no preconditions.
+    unsafe { libc::getpid() }.unsigned_abs()
+}
 
 /// The native stack of the connection threads: they walk iteratively and keep their buffers
 /// on the Rust heap.
@@ -65,7 +86,10 @@ fn configured(vm: &VmThread) -> bool {
     !by_option && !by_environment
 }
 
-/// Binds the socket before returning and starts a listener for a command-line main interpreter.
+/// Starts a listener for a command-line main interpreter: creates its socket's descriptor
+/// before returning, so the program never races it for descriptors, and leaves binding it,
+/// file-system work included, to the listener thread (inspectors retry while a young process
+/// binds, `channel::connect`).
 pub fn start(vm: &mut VmThread) {
     if interpreters::startup_of(vm).is_none() || !interpreters::is_main(vm) {
         return;
@@ -73,20 +97,13 @@ pub fn start(vm: &mut VmThread) {
     ENABLED.store(configured(vm), Ordering::Release);
     INTERPRETER.store(vm.interpreter_ptr(), Ordering::Release);
 
-    // Bind before returning so the socket is ready for inspectors before Python runs.
-    // SAFETY: `getpid` has no preconditions.
-    let pid = unsafe { libc::getpid() }.unsigned_abs();
-    let Ok(listener) = channel::listen(pid) else {
+    let Ok(socket) = channel::socket() else {
         return;
     };
-    if listener.set_nonblocking(true).is_err() {
-        channel::remove(pid);
-        return;
-    }
     let gil = Arc::clone(vm.gil());
     GIL.store(Arc::as_ptr(&gil).cast_mut(), Ordering::Release);
-    BOUND_PID.store(pid, Ordering::Release);
-    LISTENER.store(listener.into_raw_fd(), Ordering::Release);
+    PHASE.store(phase(own_pid(), SPAWNED), Ordering::Release);
+    LISTENER.store(socket.into_raw_fd(), Ordering::Release);
     if spawn_listener() {
         // Keep the GIL alive for connection threads, even at exit. An earlier start's
         // reference (the parent's GIL in a forked child) stays leaked.
@@ -94,7 +111,6 @@ pub fn start(vm: &mut VmThread) {
     } else {
         close_listener();
         GIL.store(core::ptr::null_mut(), Ordering::Release);
-        channel::remove(pid);
     }
 }
 
@@ -154,7 +170,7 @@ fn spawn_listener() -> bool {
 
 /// Closes the socket when no listener thread can be using it here (failed spawn or after fork).
 fn close_listener() {
-    BOUND_PID.store(0, Ordering::Release);
+    PHASE.store(0, Ordering::Release);
     let fd = LISTENER.swap(-1, Ordering::AcqRel);
     if fd >= 0 {
         // SAFETY: only the calling thread owns the descriptor in this process.
@@ -177,10 +193,32 @@ pub fn after_fork_child(vm: &mut VmThread) {
 pub fn stop() {
     INTERPRETER.store(core::ptr::null_mut(), Ordering::Release);
     GIL.store(core::ptr::null_mut(), Ordering::Release);
-    // SAFETY: `getpid` has no preconditions.
-    let pid = unsafe { libc::getpid() }.unsigned_abs();
-    if BOUND_PID.load(Ordering::Acquire) == pid {
-        channel::remove(pid);
+    let pid = own_pid();
+    // A bind in progress finishes first, so no socket file outlives the process; one not
+    // started yet never starts.
+    loop {
+        let current = PHASE.load(Ordering::Acquire);
+        if current >> 8 != u64::from(pid) {
+            return;
+        }
+        let step = current & 0xff;
+        if step == BINDING {
+            thread::yield_now();
+            continue;
+        }
+        if step != SPAWNED && step != BOUND {
+            return;
+        }
+        let stopped = phase(pid, STOPPED);
+        if PHASE
+            .compare_exchange(current, stopped, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            if step == BOUND {
+                channel::remove(pid);
+            }
+            return;
+        }
     }
 }
 
@@ -204,15 +242,30 @@ fn wait_for_client(fd: RawFd) -> bool {
     }
 }
 
-/// The listener thread: accepts on the bound socket and serves each connection separately.
+/// The listener thread: binds the socket `start` created, then accepts on it and serves each
+/// connection separately.
 fn listen() {
     let fd = LISTENER.load(Ordering::Acquire);
+    let pid = own_pid();
+    let spawned = phase(pid, SPAWNED);
+    if PHASE
+        .compare_exchange(spawned, phase(pid, BINDING), Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        // The interpreter exits already.
+        return;
+    }
+    // The descriptor must stay open even if binding fails or the loop ends: a concurrent fork
+    // must not inherit an untracked socket or close a different file that took its number.
+    if channel::listen(fd, pid).is_err() {
+        channel::remove(pid);
+        PHASE.store(phase(pid, STOPPED), Ordering::Release);
+        return;
+    }
+    PHASE.store(phase(pid, BOUND), Ordering::Release);
     // SAFETY: `start` publishes the owned socket before spawning this sole listener thread.
-    // The descriptor must stay open even if this loop ends: a concurrent fork must not
-    // inherit an untracked socket or close a different file that took its descriptor number.
     let listener = ManuallyDrop::new(unsafe { UnixListener::from_raw_fd(fd) });
     let uid = channel::own_uid();
-    let pid = BOUND_PID.load(Ordering::Acquire);
     while wait_for_client(fd) {
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,

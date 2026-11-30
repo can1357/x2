@@ -24,10 +24,8 @@ import * as builtins from "py:builtins";
 import * as operator from "py:_operator";
 import * as posix from "py:posix";
 import * as sys from "py:sys";
-import * as time from "py:time";
 import * as icu from "internal:icu";
 import * as loop from "internal:loop";
-import { mockClock, mockedHrtime, mockedHrtimeBigint, mockedPerformanceNow } from "internal:mock-clock";
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
 import { codedError, invalidArgType, invalidArgValue, uvException } from "internal:errors";
@@ -43,13 +41,22 @@ import {
 	validateString,
 	validateUint32,
 } from "internal:validators";
-import { dlopen } from "internal:napi";
 import type { stdin } from "internal:stdin";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
 type Dynamic = any;
 type Listener = (...args: Dynamic[]) => unknown;
+
+/** Python's `time`, imported on first use: importing it reads the time zone (`tzset`), which a
+ * program that never asks `process` for a clock does not pay for. */
+let timeModule: Dynamic;
+let clockModule: Dynamic;
+
+/** `internal:mock-clock` (`bun:test`'s fake timers), loaded on first use. */
+function clock(): Dynamic {
+	return clockModule ??= natives.builtin("internal:mock-clock");
+}
 
 /** `path` made absolute against the working directory and normalized, like `path.resolve`. */
 function resolvePath(path: string): string {
@@ -210,7 +217,8 @@ class WriteStream extends EventEmitter {
 /** `process.hrtime([previous])`: `[seconds, nanoseconds]` of a monotonic clock (the fake
  * timers' clock while `bun:test` fakes it). */
 function hrtime(previous?: [number, number]): [number, number] {
-	const [seconds, nanos] = mockClock.active ? mockedHrtime() : builtins.divmod(time.monotonic_ns(), 1000000000);
+	const mock = clock();
+	const [seconds, nanos] = mock.mockClock.active ? mock.mockedHrtime() : builtins.divmod((timeModule ??= builtins.__import__("time")).monotonic_ns(), 1000000000);
 	if (previous === undefined) return [seconds, nanos];
 	if (!Array.isArray(previous)) throw invalidArgType("time", "Array", previous);
 	let s = seconds - previous[0];
@@ -224,7 +232,8 @@ function hrtime(previous?: [number, number]): [number, number] {
 
 /** `process.hrtime.bigint()`: the monotonic clock in nanoseconds. */
 hrtime.bigint = function bigint(): bigint {
-	return mockClock.active ? mockedHrtimeBigint() : BigInt(time.monotonic_ns());
+	const mock = clock();
+	return mock.mockClock.active ? mock.mockedHrtimeBigint() : BigInt((timeModule ??= builtins.__import__("time")).monotonic_ns());
 };
 
 let resourceModule: Dynamic;
@@ -923,7 +932,7 @@ class Process extends EventEmitter {
 
 	/** Loads the Node-API addon at `filename` into `module.exports` (`internal:napi`). */
 	dlopen(...args: Dynamic[]): void {
-		dlopen(...args);
+		natives.builtin("internal:napi").dlopen(...args);
 	}
 
 	umask(mask?: number): number {
@@ -937,7 +946,8 @@ class Process extends EventEmitter {
 
 	/** Seconds since the runtime started (of the fake timers' clock while `bun:test` fakes it). */
 	uptime(): number {
-		return (mockClock.active ? mockedPerformanceNow() : loop.now()) / 1000;
+		const mock = clock();
+		return (mock.mockClock.active ? mock.mockedPerformanceNow() : loop.now()) / 1000;
 	}
 
 	/** User and system CPU time in microseconds, since `previous` when given. */

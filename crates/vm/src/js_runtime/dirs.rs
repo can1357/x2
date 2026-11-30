@@ -166,6 +166,31 @@ impl Probes {
         self.kind(path) == Kind::File
     }
 
+    /// [`Self::is_file`] for a name few directories hold (each ancestor's `tsconfig.json`):
+    /// a directory not listed yet is asked with one `stat`, and listed only when that finds
+    /// a file whose spelling the kernel does not confirm, so a miss costs no listing of a
+    /// large directory (`/private/tmp`).
+    pub(super) fn is_file_sparse(&mut self, path: &str) -> bool {
+        let Some((dir, name)) = split(path) else { return self.is_file(path) };
+        let directory = self.directory(dir);
+        if directory.entries.get().is_none() {
+            #[cfg(target_os = "macos")]
+            match type_and_spelling(path.as_bytes()) {
+                Some((Kind::File, true)) => return true,
+                Some((Kind::File, false)) | None => {}
+                Some(_) => return false,
+            }
+            #[cfg(not(target_os = "macos"))]
+            if !fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+                return false;
+            }
+        }
+        match directory.entry(dir, name) {
+            Kind::Probe => fs::metadata(path).is_ok_and(|meta| meta.is_file()),
+            kind => kind == Kind::File,
+        }
+    }
+
     fn kind(&mut self, path: &str) -> Kind {
         if let Some((dir, name)) = split(path) {
             let kind = self.directory(dir).entry(dir, name);
@@ -298,6 +323,26 @@ mod tests {
         for name in ["Entry.TS", "entry.ts", "eNtRy.ts", "pick.tsx", "cafe\u{301}.ts"] {
             let path = dir.join(name);
             assert_eq!(probes.file(path.to_str().unwrap()), fs::canonicalize(path).ok().map(|p| p.to_string_lossy().into_owned()));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Without a listing, a sparse probe answers as the listing would: a regular file through
+    /// symlinks, and a differently cased name only where the file system finds it.
+    #[test]
+    fn sparse_file_probes_answer_like_listings() {
+        let dir = std::env::temp_dir().join(format!("x2-probe-sparse-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dir = fs::canonicalize(&dir).unwrap();
+        fs::write(dir.join("tsconfig.json"), []).unwrap();
+        fs::write(dir.join("JSConfig.json"), []).unwrap();
+        fs::create_dir(dir.join("dir.json")).unwrap();
+        std::os::unix::fs::symlink("tsconfig.json", dir.join("link.json")).unwrap();
+        std::os::unix::fs::symlink("not-created", dir.join("gone.json")).unwrap();
+        for name in ["tsconfig.json", "jsconfig.json", "JSConfig.json", "dir.json", "link.json", "gone.json", "missing.json"] {
+            let path = dir.join(name);
+            let expected = fs::metadata(&path).is_ok_and(|meta| meta.is_file());
+            assert_eq!(Probes::default().is_file_sparse(path.to_str().unwrap()), expected, "{name}");
         }
         fs::remove_dir_all(dir).unwrap();
     }

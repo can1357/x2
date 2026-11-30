@@ -3,7 +3,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Command;
 
-use super::invalid;
+use super::{MAGIC, invalid};
 
 pub(super) struct Layout {
     segment: u64,
@@ -54,6 +54,52 @@ pub(super) fn layout(file: &mut File) -> io::Result<Option<Layout>> {
     }
     let Some(((segment, fileoff, filesize), (symtab, stroff, strsize))) = segment.zip(symtab) else { return Ok(None); };
     Ok(Some(Layout { segment, fileoff, filesize, symtab, stroff, strsize, portable, signed }))
+}
+
+/// Whether the running executable carries a standalone payload, read from memory: dyld maps
+/// all of `__LINKEDIT`, whose string table the payload and its trailer extend. `None` when
+/// the mapped image does not show a string table ending inside `__LINKEDIT`; its file then
+/// decides.
+pub(super) fn mapped_payload() -> Option<bool> {
+    unsafe extern "C" {
+        fn _dyld_get_image_header(image_index: u32) -> *const u8;
+        fn _dyld_get_image_vmaddr_slide(image_index: u32) -> libc::intptr_t;
+    }
+    // SAFETY: image 0 is the main executable, whose header and load commands dyld keeps mapped
+    // for the life of the process.
+    let (header, slide) = unsafe { (_dyld_get_image_header(0), _dyld_get_image_vmaddr_slide(0)) };
+    if header.is_null() { return None; }
+    // SAFETY: a mapped image starts with its 32-byte `mach_header_64` when the magic says so;
+    // the magic and file type words are read first.
+    let head = unsafe { std::slice::from_raw_parts(header, 32) };
+    // MH_MAGIC_64 and MH_EXECUTE.
+    if word(head, 0) != 0xfeed_facf || word(head, 12) != 2 { return None; }
+    // SAFETY: `sizeofcmds` bytes of load commands follow the header in the mapping.
+    let commands = unsafe { std::slice::from_raw_parts(header.add(32), word(head, 20) as usize) };
+    let mut linkedit = None;
+    let mut strings = None;
+    let mut at = 0;
+    for _ in 0..word(head, 16) {
+        let tail = commands.get(at..).filter(|tail| tail.len() >= 8)?;
+        let size = word(tail, 4) as usize;
+        let cmd = tail.get(..size).filter(|_| size >= 8)?;
+        match word(cmd, 0) & 0x7fff_ffff {
+            0x19 if size >= 72 && cmd[8..24] == *b"__LINKEDIT\0\0\0\0\0\0" => {
+                linkedit = Some((wide(cmd, 24), wide(cmd, 40), wide(cmd, 48)));
+            }
+            2 if size == 24 => strings = Some(u64::from(word(cmd, 16)) + u64::from(word(cmd, 20))),
+            _ => (),
+        }
+        at += size;
+    }
+    let ((vmaddr, fileoff, filesize), end) = linkedit.zip(strings)?;
+    let magic_at = end.checked_sub(MAGIC.len() as u64).filter(|&at| at >= fileoff && end <= fileoff + filesize)?;
+    let address = vmaddr.wrapping_add_signed(i64::try_from(slide).ok()?).wrapping_add(magic_at - fileoff);
+    let address = std::ptr::with_exposed_provenance::<u8>(usize::try_from(address).ok()?);
+    // SAFETY: the bytes lie inside `__LINKEDIT`'s file range, which dyld maps whole and
+    // read-only at its slid address.
+    let magic = unsafe { std::slice::from_raw_parts(address, MAGIC.len()) };
+    Some(magic == MAGIC)
 }
 
 impl Layout {

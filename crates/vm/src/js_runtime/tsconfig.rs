@@ -142,7 +142,7 @@ fn module_jsx() -> &'static ModuleJsx {
             ["tsconfig.json", "jsconfig.json"]
                 .iter()
                 .map(|name| join(&cwd, name))
-                .find(|path| Probes::default().is_file(path))
+                .find(|path| Probes::default().is_file_sparse(path))
                 .and_then(|file| cache.load(&file))
         };
         let mut options = ts::JsxOptions::default();
@@ -322,7 +322,7 @@ impl Cache {
             }
         }
         for dir in pending.into_iter().rev() {
-            let own = ["tsconfig.json", "jsconfig.json"].iter().map(|name| join(&dir, name)).find(|path| fs.is_file(path));
+            let own = ["tsconfig.json", "jsconfig.json"].iter().map(|name| join(&dir, name)).find(|path| fs.is_file_sparse(path));
             if let Some(file) = own {
                 inherited = self.load(&file).map(Arc::new);
             }

@@ -1,6 +1,6 @@
 // node:os — operating-system information, backed by Python's `posix`, `pwd`, `time`
-// and (for the libuv queries Python lacks) `ctypes` calls to the same system APIs
-// libuv uses.
+// and (for the libuv queries Python lacks) natives over the same system APIs libuv
+// uses (`internal:node/os`).
 //
 // API shapes, constants and error conventions follow Node.js lib/os.js and
 // src/node_os.cc / src/node_constants.cc; the system queries mirror libuv
@@ -27,14 +27,14 @@
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 //
-// Hosts: x2 runs on macOS and Linux (POSIX). `ctypes` is imported on first use by
-// `uptime` (macOS), `freemem` (macOS), `cpus` (macOS) and `networkInterfaces`.
+// Hosts: x2 runs on macOS and Linux (POSIX). The natives serve `uptime` (macOS),
+// `freemem` (macOS), `cpus` (macOS) and `networkInterfaces`; no Python package is imported,
+// so a JS program using `node:os` does not run Python's deferred `site`.
 // `availableParallelism` on Linux is the scheduler affinity count; libuv also
 // lowers it for a cgroup CPU quota, which is not read here.
 
 import * as builtins from "py:builtins";
 import * as errno from "py:errno";
-import * as operator from "py:_operator";
 import * as posix from "py:posix";
 import * as pyos from "py:os";
 import * as pwd from "py:pwd";
@@ -44,6 +44,7 @@ import * as time from "py:time";
 import { Buffer } from "node:buffer";
 import { SystemError, systemErrorFrom, uvErrmapGet } from "internal:errors";
 import { validateInt32 } from "internal:validators";
+import * as natives from "internal:node/os";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -51,47 +52,6 @@ type Dynamic = any;
 
 const isMacOS = sys.platform === "darwin";
 const isLinux = sys.platform.startsWith("linux");
-
-let ctypesModule: Dynamic;
-let libcHandle: Dynamic;
-
-function ctypes(): Dynamic {
-	if (ctypesModule === undefined) ctypesModule = builtins.__import__("ctypes");
-	return ctypesModule;
-}
-
-function libc(): Dynamic {
-	if (libcHandle === undefined) libcHandle = ctypes().CDLL(null, ctypes().DEFAULT_MODE, null, true);
-	return libcHandle;
-}
-
-/** `ctypes.<type> * n` (an array type). */
-function arrayType(type: Dynamic, n: number): Dynamic {
-	return operator.mul(type, n);
-}
-
-function cString(text: string): Dynamic {
-	return builtins.str.encode(text, "utf-8");
-}
-
-/** macOS `sysctlbyname` for a fixed-size scalar `type`; `undefined` when the name is unknown. */
-function sysctlScalar(name: string, type: Dynamic): number | undefined {
-	const c = ctypes();
-	const value = type();
-	const size = c.c_size_t(c.sizeof(value));
-	if (libc().sysctlbyname(cString(name), c.byref(value), c.byref(size), null, 0) !== 0) return undefined;
-	return value.value;
-}
-
-/** macOS `sysctlbyname` for a string value. */
-function sysctlString(name: string): string | undefined {
-	const c = ctypes();
-	const size = c.c_size_t(0);
-	if (libc().sysctlbyname(cString(name), null, c.byref(size), null, 0) !== 0) return undefined;
-	const buffer = c.create_string_buffer(size.value);
-	if (libc().sysctlbyname(cString(name), buffer, c.byref(size), null, 0) !== 0) return undefined;
-	return buffer.value.decode("utf-8", "replace");
-}
 
 /** Reads a whole text file through Python's `open`; `undefined` when it cannot be read. */
 function readTextFile(path: string): string | undefined {
@@ -225,13 +185,9 @@ export function tmpdir(): string {
 /** Seconds since boot: `now - kern.boottime` on macOS; `/proc/uptime` (or CLOCK_BOOTTIME) on Linux. */
 export function uptime(): number {
 	if (isMacOS) {
-		const c = ctypes();
-		const timeval = arrayType(c.c_long, 2)();
-		const size = c.c_size_t(c.sizeof(timeval));
-		if (libc().sysctlbyname(cString("kern.boottime"), timeval, c.byref(size), null, 0) !== 0) {
-			throwSystemError(errno.errorcode[c.get_errno()] ?? "EINVAL", "uv_uptime");
-		}
-		return Math.floor(time.time()) - timeval[0];
+		const boot: number = natives.bootTime();
+		if (boot < 0) throwSystemError(errno.errorcode[-boot] ?? "EINVAL", "uv_uptime");
+		return Math.floor(time.time()) - boot;
 	}
 	const text = readTextFile("/proc/uptime");
 	if (text !== undefined) {
@@ -259,16 +215,9 @@ export function totalmem(): number {
 /** Free memory in bytes: `host_statistics` free pages on macOS, `MemAvailable` on Linux. */
 export function freemem(): number {
 	if (isMacOS) {
-		const c = ctypes();
-		const lib = libc();
-		lib.mach_host_self.restype = c.c_uint;
-		lib.host_statistics.argtypes = builtins.tuple([c.c_uint, c.c_int, c.c_void_p, c.c_void_p]);
-		const HOST_VM_INFO = 2;
-		const HOST_VM_INFO_COUNT = 15;
-		const info = arrayType(c.c_int, HOST_VM_INFO_COUNT)();
-		const count = c.c_uint(HOST_VM_INFO_COUNT);
-		if (lib.host_statistics(lib.mach_host_self(), HOST_VM_INFO, info, c.byref(count)) !== 0) return 0;
-		return (info[0] >>> 0) * posix.sysconf("SC_PAGESIZE");
+		const pages: number = natives.freePages();
+		if (pages < 0) return 0;
+		return pages * posix.sysconf("SC_PAGESIZE");
 	}
 	const available = procMeminfo("MemAvailable");
 	if (available !== undefined) return available;
@@ -291,38 +240,16 @@ interface CpuInfo {
 	times: { user: number; nice: number; sys: number; idle: number; irq: number };
 }
 
-/** CPU speed on Apple silicon, where `hw.cpufrequency` is absent: `hw.tbfrequency * kern.clockrate.hz` (as libuv). */
-function timebaseCpuSpeed(): number {
-	const c = ctypes();
-	const tbfrequency = sysctlScalar("hw.tbfrequency", c.c_uint64) ?? 0;
-	const clockinfo = arrayType(c.c_int, 5)();
-	const size = c.c_size_t(c.sizeof(clockinfo));
-	if (libc().sysctlbyname(cString("kern.clockrate"), clockinfo, c.byref(size), null, 0) !== 0) return 0;
-	return tbfrequency * clockinfo[0];
-}
-
 function darwinCpus(): CpuInfo[] {
-	const c = ctypes();
-	const lib = libc();
 	const multiplier = Math.floor(1000 / posix.sysconf("SC_CLK_TCK"));
-	const model = sysctlString("machdep.cpu.brand_string") ?? "";
-	let cpuspeed = sysctlScalar("hw.cpufrequency", c.c_uint64);
-	if (cpuspeed === undefined) cpuspeed = timebaseCpuSpeed();
-	lib.mach_host_self.restype = c.c_uint;
-	lib.host_processor_info.argtypes = builtins.tuple([c.c_uint, c.c_int, c.c_void_p, c.c_void_p, c.c_void_p]);
-	lib.vm_deallocate.argtypes = builtins.tuple([c.c_uint, c.c_void_p, c.c_size_t]);
-	const PROCESSOR_CPU_LOAD_INFO = 2;
+	// `[model, speed (Hz: hw.cpufrequency, else hw.tbfrequency * kern.clockrate.hz as libuv
+	// computes it on Apple silicon), user/system/idle/nice ticks per CPU]`.
+	const info: [string, number, number[]] | null = natives.cpuInfo();
+	if (info === null) throwSystemError("EINVAL", "uv_cpu_info");
+	const [model, cpuspeed, ticks] = info;
 	const CPU_STATE_MAX = 4;
-	const numcpus = c.c_uint(0);
-	const info = c.c_void_p(0);
-	const msgType = c.c_uint(0);
-	if (lib.host_processor_info(lib.mach_host_self(), PROCESSOR_CPU_LOAD_INFO, c.byref(numcpus), c.byref(info), c.byref(msgType)) !== 0) {
-		throwSystemError("EINVAL", "uv_cpu_info");
-	}
-	const ticks = c.cast(info, c.POINTER(c.c_uint));
 	const result: CpuInfo[] = [];
-	for (let i = 0; i < numcpus.value; i++) {
-		const base = i * CPU_STATE_MAX;
+	for (let base = 0; base + CPU_STATE_MAX <= ticks.length; base += CPU_STATE_MAX) {
 		result.push({
 			model,
 			speed: Math.floor(cpuspeed / 1000000),
@@ -335,8 +262,6 @@ function darwinCpus(): CpuInfo[] {
 			},
 		});
 	}
-	const taskSelf = c.c_uint.in_dll(lib, "mach_task_self_").value;
-	lib.vm_deallocate(taskSelf, info, msgType.value * c.sizeof(c.c_int));
 	return result;
 }
 
@@ -427,84 +352,39 @@ function getCIDR(address: string, netmask: string, family: string): string | nul
 
 /** Network interfaces with assigned addresses (libuv `uv_interface_addresses` over `getifaddrs`). */
 export function networkInterfaces(): { [name: string]: NetworkInterfaceInfo[] } {
-	const c = ctypes();
-	const lib = libc();
-	const socketModule = builtins.__import__("_socket");
-	const AF_INET = socketModule.AF_INET;
-	const AF_INET6 = socketModule.AF_INET6;
-	const AF_LINK = isMacOS ? 18 : 17;
 	const IFF_UP = 0x1;
 	const IFF_LOOPBACK = 0x8;
 	const IFF_RUNNING = 0x40;
-	const P = c.sizeof(c.c_void_p);
-	lib.getifaddrs.argtypes = builtins.tuple([c.c_void_p]);
-	lib.freeifaddrs.argtypes = builtins.tuple([c.c_void_p]);
-	const head = c.c_void_p(0);
-	if (lib.getifaddrs(c.byref(head)) !== 0) {
-		const code = errno.errorcode[c.get_errno()] ?? "EINVAL";
-		throwSystemError(code, "uv_interface_addresses");
+	// `[links, addresses]` in `getifaddrs` order: `[name, mac]` per link-layer entry and
+	// `[name, flags, isIPv6, address, netmask | null, scopeid]` per IPv4/IPv6 address, or
+	// `-errno`.
+	const raw: [[string, string][], [string, number, boolean, string, string | null, number][]] | number =
+		natives.interfaces();
+	if (typeof raw === "number") throwSystemError(errno.errorcode[-raw] ?? "EINVAL", "uv_interface_addresses");
+	const [links, addresses] = raw;
+	const macs: { [name: string]: string } = Object.create(null);
+	for (const [name, mac] of links) {
+		if (!(name in macs)) macs[name] = mac;
 	}
-	const pointerAt = (addr: number): number => c.c_void_p.from_address(addr).value ?? 0;
-	const familyOf = (sa: number): number => (isMacOS ? c.c_uint8.from_address(sa + 1).value : c.c_uint16.from_address(sa).value);
-	interface Raw {
-		name: string;
-		flags: number;
-		addr: number;
-		netmask: number;
+	const result: { [name: string]: NetworkInterfaceInfo[] } = {};
+	for (const [name, flags, v6, address, mask, scopeid] of addresses) {
+		if ((flags & IFF_UP) === 0 || (flags & IFF_RUNNING) === 0) continue;
+		const netmask = mask ?? (v6 ? "::" : "0.0.0.0");
+		const familyName = v6 ? "IPv6" : "IPv4";
+		const entry: NetworkInterfaceInfo = {
+			address,
+			netmask,
+			family: familyName,
+			mac: macs[name] ?? "00:00:00:00:00:00",
+			internal: (flags & IFF_LOOPBACK) !== 0,
+			cidr: getCIDR(address, netmask, familyName),
+		};
+		if (v6) entry.scopeid = scopeid;
+		const existing = result[name];
+		if (existing !== undefined) existing.push(entry);
+		else result[name] = [entry];
 	}
-	const raws: Raw[] = [];
-	try {
-		for (let ent = head.value ?? 0; ent !== 0; ent = pointerAt(ent)) {
-			raws.push({
-				name: String(c.string_at(pointerAt(ent + P)).decode("utf-8", "replace")),
-				flags: c.c_uint.from_address(ent + 2 * P).value,
-				addr: pointerAt(ent + 3 * P),
-				netmask: pointerAt(ent + 4 * P),
-			});
-		}
-		const macs: { [name: string]: string } = Object.create(null);
-		for (const r of raws) {
-			if (r.addr === 0 || familyOf(r.addr) !== AF_LINK) continue;
-			let bytes: Dynamic;
-			if (isMacOS) {
-				const nlen = c.c_uint8.from_address(r.addr + 5).value;
-				const alen = c.c_uint8.from_address(r.addr + 6).value;
-				bytes = alen >= 6 ? c.string_at(r.addr + 8 + nlen, 6) : builtins.bytes(6);
-			} else {
-				bytes = c.string_at(r.addr + 12, 6);
-			}
-			const parts: string[] = [];
-			for (let i = 0; i < 6; i++) parts.push(bytes[i].toString(16).padStart(2, "0"));
-			if (!(r.name in macs)) macs[r.name] = parts.join(":");
-		}
-		const result: { [name: string]: NetworkInterfaceInfo[] } = {};
-		for (const r of raws) {
-			if ((r.flags & IFF_UP) === 0 || (r.flags & IFF_RUNNING) === 0 || r.addr === 0) continue;
-			const family = familyOf(r.addr);
-			if (family !== AF_INET && family !== AF_INET6) continue;
-			const v6 = family === AF_INET6;
-			const address = String(socketModule.inet_ntop(family, c.string_at(r.addr + (v6 ? 8 : 4), v6 ? 16 : 4)));
-			const netmask = r.netmask === 0
-				? (v6 ? "::" : "0.0.0.0")
-				: String(socketModule.inet_ntop(family, c.string_at(r.netmask + (v6 ? 8 : 4), v6 ? 16 : 4)));
-			const familyName = v6 ? "IPv6" : "IPv4";
-			const entry: NetworkInterfaceInfo = {
-				address,
-				netmask,
-				family: familyName,
-				mac: macs[r.name] ?? "00:00:00:00:00:00",
-				internal: (r.flags & IFF_LOOPBACK) !== 0,
-				cidr: getCIDR(address, netmask, familyName),
-			};
-			if (v6) entry.scopeid = c.c_uint32.from_address(r.addr + 24).value;
-			const existing = result[r.name];
-			if (existing !== undefined) existing.push(entry);
-			else result[r.name] = [entry];
-		}
-		return result;
-	} finally {
-		lib.freeifaddrs(head);
-	}
+	return result;
 }
 
 /** Scheduling priority of `pid` (default: this process). */

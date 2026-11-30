@@ -23,10 +23,11 @@ pub fn register_stdio_flush(vm: &mut VmThread) {
     crate::stdlib::io::register_stdio_flush(vm);
 }
 
-/// Sets `LC_CTYPE` from the environment, installs the interactive loop's line editor hook,
-/// the real `_io` process streams and the print/input/open builtins.
+/// Installs the hook that sets `LC_CTYPE` from the environment on first need
+/// (`vm::program::CTYPE_LOCALE`), the interactive loop's line editor hook, the real `_io`
+/// process streams and the print/input/open builtins.
 pub fn install(vm: &mut VmThread, builtins: Value) -> PyResult<()> {
-    crate::stdlib::locale::startup_locale(vm);
+    let _ = vm::program::CTYPE_LOCALE.set(crate::stdlib::locale::startup_locale);
     #[cfg(not(target_os = "emscripten"))]
     let _ = vm::program::LINE_EDITOR.set(interactive_line);
     let file_keyword = intern::intern_static(&mut vm.rt, "file")?;

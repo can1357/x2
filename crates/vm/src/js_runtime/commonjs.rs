@@ -299,6 +299,8 @@ fn builtin(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     };
     let vm = vm_of(rt);
     if let Some(dotted) = specifier.strip_prefix("py:") {
+        // `require` serves user code and the library alike: Python is about to be observed.
+        crate::program::ensure_site(vm)?;
         let dotted = super::new_str(&mut vm.rt, dotted)?;
         return import::import_module(vm, dotted);
     }

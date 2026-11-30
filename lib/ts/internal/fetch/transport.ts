@@ -7,9 +7,14 @@ import { type Format, decompressBytes } from "internal:webstreams/compression";
 import { ReadableStream, type ReadableByteStreamController, readableInternal } from "internal:webstreams/readable";
 import { type Dynamic, concatBytes } from "internal:webstreams/util";
 import { request as httpRequest, type IncomingMessage } from "node:http";
-import { request as httpsRequest } from "node:https";
+import type * as HTTPS from "node:https";
+import * as natives from "internal:modules";
 import { isIP } from "node:net";
 import { URL } from "node:url";
+
+// Loading node:https (node:tls) opens the system CA store and Python's `ssl`; plain HTTP
+// needs neither.
+let httpsModule: typeof HTTPS | undefined;
 
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
 const bodyHeaders = ["content-encoding", "content-language", "content-location", "content-type", "content-length", "transfer-encoding"];
@@ -58,7 +63,8 @@ function decodeFormats(encoding: string | null): Format[] | null {
 /** One HTTP exchange. Keep the signal connected after headers: abort must error pending body reads as well. */
 function exchange(url: URL, options: Dynamic, body: Dynamic, signal: Dynamic, redirected: boolean, decompress: boolean): Promise<Response> {
 	const { promise, resolve, reject } = Promise.withResolvers<Response>();
-	const out = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, options);
+	const request = url.protocol === "https:" ? (httpsModule ??= natives.builtin("node:https")).request : httpRequest;
+	const out = request(url, options);
 	let reader: Dynamic;
 	let wakeDrain: (() => void) | undefined;
 	type Sink = { close(): void; error(reason: unknown): void };

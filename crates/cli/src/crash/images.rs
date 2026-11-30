@@ -115,7 +115,8 @@ static EXECUTABLE: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock:
 /// Resolves what naming images needs before a crash (the crash handler's install calls it).
 #[cfg(target_os = "macos")]
 pub fn prepare() {
-    if let Ok(path) = std::env::current_exe().and_then(std::fs::canonicalize)
+    // The start-up's own lookups reuse this `realpath` (`vm::program::real_executable`).
+    if let Some(path) = vm::program::real_executable()
         && let Ok(path) =
             std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))
     {

@@ -73,11 +73,24 @@ pub(crate) fn import(vm: &mut VmThread, specifier: &str, from: &str, with_type: 
             modules::exported(&mut vm.rt, module)
         }
         Resolved::Python(dotted) => {
+            ensure_site_for(vm, from)?;
             let module_name = new_str(&mut vm.rt, &dotted)?;
             crate::import::import_module(vm, module_name)
         }
         Resolved::File(path) => load_file(vm, &path, with_type),
     }
+}
+
+/// Runs a JS main's deferred `site` ([`crate::program::ensure_site`]) before a Python import
+/// from `from`, unless `from` is a library module: the program then sees `sys.path`,
+/// `site-packages` and the effects of `.pth` files and `sitecustomize` as Python would. The
+/// library imports only built-in modules (`py:sys`, `py:time`) before user code asks for
+/// Python, and any other module runs `site` through the importer.
+fn ensure_site_for(vm: &mut VmThread, from: &str) -> PyResult<()> {
+    if crate::program::site_pending(vm) && !library::contains(from) {
+        crate::program::ensure_site(vm)?;
+    }
+    Ok(())
 }
 
 /// The three consumers of the runtime module resolver. A resolution-only call must not
@@ -159,6 +172,7 @@ fn is_python_name(specifier: &str) -> bool {
 /// (as `py:<name>`), so `import asyncio from "asyncio"` keeps working; when Python has no
 /// such module either, the import fails with Bun's `ResolveMessage`.
 fn import_python_fallback(vm: &mut VmThread, specifier: &str, from: &str, failure: &Failure) -> PyResult<Value> {
+    ensure_site_for(vm, from)?;
     let module_name = new_str(&mut vm.rt, specifier)?;
     match crate::import::import_module(vm, module_name) {
         Ok(module) => modules::exported(&mut vm.rt, module),

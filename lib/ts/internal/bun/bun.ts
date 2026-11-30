@@ -9,7 +9,7 @@ import * as workers from "internal:worker";
 import { parseJSONC, resolveSync } from "internal:modules";
 import * as pyos from "py:os";
 import * as sys from "py:sys";
-import * as threading from "py:threading";
+import * as thread from "py:_thread";
 import { Buffer } from "node:buffer";
 import { randomUUIDv5, randomUUIDv7 } from "internal:crypto/random";
 import { codedError } from "internal:errors";
@@ -63,7 +63,9 @@ export const env = process.env;
 export const isStandaloneExecutable = standalone !== undefined;
 /** The working directory when `Bun` was first read (Bun's lazily cached `top_level_dir`, which `process.chdir` moves). */
 export const cwd: string = process.cwd();
-export const isMainThread: boolean = workers.context() === null && threading.get_ident() === threading.main_thread().ident;
+// `threading.main_thread().ident` is `_thread`'s main-thread ident; the built-in module spares
+// loading `threading` (and with it Python's deferred `site`).
+export const isMainThread: boolean = workers.context() === null && thread.get_ident() === thread._get_main_thread_ident();
 
 /** `Bun.which(command, { PATH, cwd })`: the executable's path, or null. */
 export function which(command?: unknown, options: unknown = undefined): string | null {

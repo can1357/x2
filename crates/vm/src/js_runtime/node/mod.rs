@@ -17,6 +17,8 @@ pub(crate) mod events;
 pub(crate) mod http;
 mod ic;
 pub(crate) mod net;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod os;
 pub(crate) mod stream;
 
 use abi::Value;
@@ -40,11 +42,15 @@ pub(super) fn module(vm: &mut VmThread, name: &str) -> Option<PyResult<Value>> {
     static STREAM: StateKey = StateKey::new("js.node.stream.module");
     static NET: StateKey = StateKey::new("js.node.net.module");
     static HTTP: StateKey = StateKey::new("js.node.http.module");
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    static OS: StateKey = StateKey::new("js.node.os.module");
     let (key, export): (&'static StateKey, fn(&mut VmThread, Value) -> PyResult<()>) = match name {
         "events" => (&EVENTS, events::export),
         "stream" => (&STREAM, stream::export),
         "net" => (&NET, net::export),
         "http" => (&HTTP, http::export),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        "os" => (&OS, os::export),
         _ => return None,
     };
     let cached = vm.state(key);

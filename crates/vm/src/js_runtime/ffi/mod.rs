@@ -59,6 +59,8 @@ pub(super) fn module(vm: &mut VmThread) -> PyResult<Value> {
     if !cached.is_unbound() {
         return Ok(cached);
     }
+    // The native code `bun:ffi` reaches reads the C locale start-up sets.
+    crate::program::ensure_ctype_locale(vm);
     abi::rooted(vm, 2, |vm, roots| {
         let value = dict::new(&mut vm.rt)?;
         roots.set(0, value);
