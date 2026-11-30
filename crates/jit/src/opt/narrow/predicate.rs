@@ -162,6 +162,7 @@ fn predicate(
     for raw in lp.0 + 1..buf.nins().0 {
         let r = IrRef(raw);
         let ins = buf.ins(r);
+        let int = ins.t.base() == IrType::INT;
         if let Some(bounds) = bounds_of(buf, r)
             && let Some(b) = bounds.iter().find(|b| b.upper && b.strict && b.n == n && steps.contains(&b.x))
         {
@@ -179,50 +180,98 @@ fn predicate(
             }
         } else if from_uint32(buf, r) {
             ranges[usize::from(r.ins_number())] = Some([zero, buf.kint(i64::from(u32::MAX)).ok()?]);
-        } else if ins.t.base() == IrType::INT && ins.t.is_guard()
-            && matches!(ins.op(), IrOp::ADDOV | IrOp::SUBOV | IrOp::MULOV)
+        } else if int
+            && matches!(ins.op(), IrOp::ADDOV | IrOp::SUBOV | IrOp::MULOV | IrOp::ADD | IrOp::SUB | IrOp::MUL)
             && !steps.contains(&r)
         {
             let Some([al, ah]) = operand(buf, lp, &ranges, ins.ref1()) else { continue };
             let Some([bl, bh]) = operand(buf, lp, &ranges, ins.ref2()) else { continue };
             if al == ah && bl == bh { continue; }
-            let mut check = |a, b: IrRef| header.emit(ins.op(), IrType::INT.guarded(), a, b.0);
-            let op = match ins.op() {
-                IrOp::MULOV => {
-                    // A bilinear function achieves both extrema at corners, for either sign.
-                    // Don't propagate one corner as the product bound or assume nonzero.
-                    for a in [al, ah] {
-                        for b in [bl, bh] {
-                            check(a, b)?;
-                        }
+            let checked = ins.t.is_guard();
+            // The endpoints are computed checked even for an operation already proved exact:
+            // they need not be values an iteration takes.
+            let mut check = |op, a, b: IrRef| header.emit(op, IrType::INT.guarded(), a, b.0);
+            let (range, plain) = match ins.op() {
+                IrOp::MULOV | IrOp::MUL => {
+                    // A bilinear function achieves both extrema at corners, for either sign:
+                    // every corner is checked, and the product lies between the least and the
+                    // greatest of them (never one corner alone, never assumed nonzero).
+                    let mut corners = [zero; 4];
+                    for (i, (a, b)) in [(al, bl), (al, bh), (ah, bl), (ah, bh)].into_iter().enumerate() {
+                        corners[i] = check(IrOp::MULOV, a, b)?;
                     }
-                    product = true;
-                    IrOp::MUL
-                }
-                op => {
-                    let (lo, hi, plain) = if op == IrOp::ADDOV {
-                        (check(al, bl)?, check(ah, bh)?, IrOp::ADD)
-                    } else {
-                        (check(al, bh)?, check(ah, bl)?, IrOp::SUB)
+                    product |= checked;
+                    // The range is only an aid to later operations: a full header keeps the
+                    // product's checks and leaves it unbounded.
+                    let fold = |header: &mut Header, op| {
+                        let x = header.emit(op, IrType::INT, corners[0], corners[1].0)?;
+                        let y = header.emit(op, IrType::INT, corners[2], corners[3].0)?;
+                        header.emit(op, IrType::INT, x, y.0)
                     };
-                    ranges[usize::from(r.ins_number())] = Some([lo, hi]);
-                    plain
+                    let range = fold(&mut header, IrOp::MIN).zip(fold(&mut header, IrOp::MAX)).map(|(lo, hi)| [lo, hi]);
+                    (range, IrOp::MUL)
                 }
+                IrOp::ADDOV | IrOp::ADD => (Some([check(IrOp::ADDOV, al, bl)?, check(IrOp::ADDOV, ah, bh)?]), IrOp::ADD),
+                _ => (Some([check(IrOp::SUBOV, al, bh)?, check(IrOp::SUBOV, ah, bl)?]), IrOp::SUB),
             };
-            replacements.push((r, op));
+            ranges[usize::from(r.ins_number())] = range;
+            if checked {
+                replacements.push((r, plain));
+            }
+        } else if int && ins.op() == IrOp::NEG {
+            // `-x` for `x` in `[lo, hi]` is in `[-hi, -lo]`; checking `-lo` excludes `INT_MIN`.
+            let Some([lo, hi]) = operand(buf, lp, &ranges, ins.ref1()) else { continue };
+            if lo == hi { continue; }
+            let low = header.emit(IrOp::NEG, IrType::INT.guarded(), hi, 0)?;
+            let high = header.emit(IrOp::NEG, IrType::INT.guarded(), lo, 0)?;
+            ranges[usize::from(r.ins_number())] = Some([low, high]);
+            if ins.t.is_guard() {
+                replacements.push((r, IrOp::NEG));
+            }
+        } else if int && ins.op() == IrOp::PSAR && super::integer_constant(buf, ins.ref2()).is_some_and(|k| k >= 0) {
+            // A right shift by a constant is monotone; its count check cannot fail.
+            let Some([lo, hi]) = operand(buf, lp, &ranges, ins.ref1()) else { continue };
+            if lo == hi { continue; }
+            let low = header.emit(IrOp::PSAR, ins.t, lo, ins.op2);
+            let high = header.emit(IrOp::PSAR, ins.t, hi, ins.op2);
+            ranges[usize::from(r.ins_number())] = low.zip(high).map(|(lo, hi)| [lo, hi]);
+        } else if let Some([a, b]) = sign_guard(buf, r, zero) {
+            // `a | b >= 0` holds exactly when both are non-negative: when both lower ends are.
+            let Some([al, ah]) = operand(buf, lp, &ranges, a) else { continue };
+            let Some([bl, bh]) = operand(buf, lp, &ranges, b) else { continue };
+            if al == ah && bl == bh { continue; }
+            header.emit(IrOp::GE, IrType::NIL.guarded(), al, zero.0)?;
+            header.emit(IrOp::GE, IrType::NIL.guarded(), bl, zero.0)?;
+            replacements.push((r, IrOp::NOP));
         }
     }
-    if !product {
+    // A product's four corner checks repay the versioning on their own; otherwise it takes at
+    // least two checks off every iteration.
+    if !product && replacements.len() < 2 {
         return None;
     }
     apply(buf, header, &replacements)
 }
 
-/// Gate versioning on eliminating a checked product, not merely cheap compare/branches.
+/// The operands `[a, b]` of a guard `GE (BOR a b) 0` on ints: the sign guard of a JavaScript
+/// product (`a * b` is `-0` only for a negative factor), or any other test that both are
+/// non-negative.
+fn sign_guard(buf: &IrBuf, r: IrRef, zero: IrRef) -> Option<[IrRef; 2]> {
+    let ins = buf.ins(r);
+    if ins.op() != IrOp::GE || !ins.t.is_guard() || ins.ref2() != zero || ins.ref1().is_const() {
+        return None;
+    }
+    let either = buf.ins(ins.ref1());
+    (either.op() == IrOp::BOR && either.t.base() == IrType::INT).then(|| [either.ref1(), either.ref2()])
+}
+
+/// Versions a counted loop whose checked arithmetic (`MULOV`, `ADDOV`, `SUBOV`, `NEG`) and
+/// product sign guards hold at the endpoints of its induction variable (jit-ir.md §11.6).
 /// A pre-header predicate may exit early, but cannot expose an unchecked Number or change
-/// the sign of a zero (the original zero/sign guards remain).
+/// the sign of a zero: a sign guard goes only where both factors are proved non-negative.
 pub(super) fn run(buf: &mut IrBuf, lp: IrRef, bounds: &[Bound], phis: &[(IrRef, IrRef)]) -> usize {
-    if buf.chain(IrOp::MULOV) <= lp
+    let checked = [IrOp::MULOV, IrOp::ADDOV, IrOp::SUBOV, IrOp::NEG, IrOp::GE];
+    if checked.iter().all(|&op| buf.chain(op) <= lp)
         || phis.iter().any(|&(left, _)| !buf.ty(left).is_phi())
         || !buf.snapshot_at(lp).is_some_and(|s| {
             let snap = buf.snaps()[s as usize];

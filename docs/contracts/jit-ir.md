@@ -1475,7 +1475,8 @@ before the previous division pair. This lets completed roots and their inputs di
 the next independent roots; unrelated loads, guards and calls do not move. Gathering keeps
 independent divider work early, before consumers of its results fill the processor's scheduler.
 
-**What stays.** Only the chains and the two operations move, and only upwards; every other
+**What stays.** Only the chains and the two operations move, and only upwards (but across
+guards, below); every other
 instruction keeps its order. `IrBuf::reorder` renumbers: the operands, the snapshot entries
 and range bounds follow the map, and each snapshot starts right behind the instructions that
 came before it, so every guard keeps its place among the guards, its snapshot, and what that
@@ -1485,6 +1486,25 @@ come first (`GE x 0.0` before `sqrt(x)`, `NE y 0.0` before `x / y`): it cannot t
 (floating-point exceptions are masked), its only effect is its value, and nothing reads that
 value before the guard has passed; a failing guard exits as before and the interpreter raises
 `ValueError` or `ZeroDivisionError`.
+
+**Across guards** (`opt::pair::across`). When no later operation's chain can move up (its
+dividend is loaded or its divisor computed behind a guard, as in the next copy of a
+strip-unrolled loop body), `A` moves down to the nearest later operation `B` of its kind that
+does not read it, together with every instruction between them that reads `A` (each a float
+operation without a guard, such as the copy's reduction `t + q`, at most `MAX_CHAIN`), placed
+right behind the pair's `FHI` in their order. The guards between them can then no longer exit
+with a state that holds those values: every snapshot from the one `A` ran under (`S`) to the
+last one, up to `B`'s, that names a moved value is redirected to `S`
+(`IrBuf::replay_snapshot_ranges`, keeping numbers and boundaries); each snapshot then starts
+at the first instruction at or after its old start that did not move. Such an exit resumes
+before `A` with nothing done since, and the interpreter runs those instructions again. This
+requires that nothing from `S`'s start to the end of the last redirected snapshot has an
+effect (only guard, pure, address, load and constant instructions, `NOP`, and `LOOP` where
+`S` is the loop snapshot) and that no redirected snapshot carries a flag but `SNAP_BRANCH`. A
+second-lane guard failing (the loop's bound in the second copy) thus leaves the first lane
+undone; the interpreter redoes it. Sums keep their order: `(t + q0) + q1` from the pair's
+first lane, then its second. `opt::pair::ACROSS_GUARDS` turns this off on Apple's AArch64
+cores, which divide a scalar `f64` per cycle: there the lane moves cost more than they save.
 
 On AArch64, identical operands of a packed division can be broadcast to both lanes with
 `dup`. Expensive scalar FP constants (at least two integer immediate instructions plus an
@@ -2605,8 +2625,8 @@ Stores, allocations, `CALLA`/`CALLS`/`CALLG` and structural instructions are alw
 | memory (`opt::mem`, LuaJIT `lj_opt_mem.c`) | `Mem::new(calls)` installed with `Opt::set_mem`; `forward_load`, `eliminate_store`, `alias`, `obj_alias`, `barrier_needed` | store-to-load forwarding and redundant-load elimination (a stored `BOX x` read through the typed view is `x`, a stored `UNBOX y` read boxed is `y`, unless the stored value carries the `PHI` flag; otherwise it appends a `BOX`/`UNBOX` between the views; in loop optimisation the pre-roll `x` then becomes a typed loop-carried `PHI`), dead-store elimination; stateless (each call scans the IR backwards), never rewrites a store below `LOOP`; off in register mode. A store that only may write the loaded location does not end the search when the store found before it does write the location and both wrote the same value (two generators of one function suspended at the same `YIELD`). A store of the value an earlier store wrote is dropped across a `CALLS` of a `STORE_DICT` helper when its memory is no dict memory (a generator's resume state across `dict_set`). Kill rules: aliasing stores (two objects a guard `NE a b` before the access proved different never alias, `alias_at`, §11.1; raw memory of a known region, a frame slot at `BASE` plus a constant or a summing sink's native state, never aliases a field, an inline value, an item of a known heap array or the other region, §11.1; a dict's storage buffer, a raw address derived from `FLOAD d dict.entries` or `dict.indices` by `AREF` or `ADD` at any offset as the inline `del d[k]` writes its tombstone and hash word, is such a region too, except that the items of dict entries live in it, and it counts as dict memory for `STORE_DICT`); `CALLS`/`CALLG` kill mutable memory and version fields; `CALLN`/`CALLL`/`CALLA`/allocations kill only the thread's fields; immutable tuple fields and items, `rangeit.step`, `method.func`/`method.self` and `gen.func` live forever; tuple items, list items, generator image slots and dict entries never alias each other; `th.poll`, `hdr.gc`, volatile `XLOAD`s are never forwarded. Barrier elimination: FOLD drops an `OBAR obj` when `barrier_needed` is false, i.e. no store since the last collection point (allocation, `CALLA`/`CALLS`/`CALLG`, `LOOP`) or the last `OBAR obj` may write a heap reference into `obj` (stored values of type `none`/bool/`int`/`flt`/raw scalar, or an immediate `KVAL`, never need one); barriers follow their stores. Indexed `ABAR` writes cover only their physical entries; they do not subsume whole-owner barriers. Neither the generational nor the incremental collector needs the overwritten value: logging the destination of a new heap edge suffices (gc.md §(b)–(c)) |
 | DCE (`opt::dce`, LuaJIT `lj_opt_dce.c`) | `dce(&mut buf) -> usize` | first points plain snapshot entries holding `BOX x` of an `int`/`flt`/`bool` `x` (no `PHI` flag on either) at `x` (exits box typed entries; a box kept only for snapshots dies); marks snapshot values and operands of kept instructions; keeps guards, stores, calls with effects, `LOOP`/`PHI`; unused instructions become `NOP`, chains are rebuilt; run when the recorder closes a loop, before loop optimisation |
 | loop optimisation (VmDunder) | `opt::loop_` | after DCE; preheader guards after the pre-roll prove counted index checks and counter arithmetic (§11.5) and typed-array views apart (§11.1) |
-| narrowing (`opt::narrow`, after LuaJIT's induction-variable narrowing) | `narrow(&mut buf) -> usize` | after loop optimisation: `ADDOV`/`SUBOV`/`MULOV` on shifted `int` lose their overflow guard when result endpoints fit the payload range. A literal has an exact bound, and `BAND x, k` with a nonnegative literal has bounds `[0, k]`; a loop-carried ref does not inherit the bounds of its pre-roll definition. Constant-delta `ADDOV`/`SUBOV` also use earlier compare guards and induction bounds (§11.5). The loop body's affine arithmetic of a counter is already plain when `opt::loop_` copied it under a limit guard (`bound_affine`, §11.5). Off in register mode |
-| pairing (`opt::pair`) | `pair(&mut buf) -> usize` | after narrowing, before sinking (chain mode): two `FPMATH sqrt` or two `flt` `DIV` become one packed operation; rebuilds the buffer through `IrBuf::reorder` (§5.11) |
+| narrowing (`opt::narrow`, after LuaJIT's induction-variable narrowing) | `narrow(&mut buf) -> usize` | after loop optimisation: `ADDOV`/`SUBOV`/`MULOV` on shifted `int` lose their overflow guard when result endpoints fit the payload range. A literal has an exact bound, and `BAND x, k` with a nonnegative literal has bounds `[0, k]`; a loop-carried ref does not inherit the bounds of its pre-roll definition. Constant-delta `ADDOV`/`SUBOV` also use earlier compare guards and induction bounds (§11.5). The loop body's affine arithmetic of a counter is already plain when `opt::loop_` copied it under a limit guard (`bound_affine`, §11.5). A counted loop's remaining checked arithmetic, `NEG` and product sign guards are versioned on pre-header endpoint checks (§11.6). Off in register mode |
+| pairing (`opt::pair`) | `pair(&mut buf) -> usize` | after narrowing, before sinking (chain mode): two `FPMATH sqrt` or two `flt` `DIV` become one packed operation, across guards by replaying their snapshots where `ACROSS_GUARDS` (§5.12); rebuilds the buffer through `IrBuf::reorder` |
 | sinking (`opt::sink`, LuaJIT `lj_opt_sink.c`) | `sink(&mut buf) -> usize` | after pairing, before assembly, when `opt::sink::ENABLED` (§5.6) |
 | store deferral (`opt::defer`) | `defer_stores(&mut buf) -> usize` | after sinking, before assembly (§5.10) |
 
@@ -2999,11 +3019,23 @@ when each increment's input has already passed the bound. For checked sums and d
 `narrow` can check the two extreme results in the pre-header; for a product it must check
 **all four** endpoint combinations unless they coincide. Only when these checks pass can the
 loop use plain shifted-immediate arithmetic. An unsigned 32-bit result supplies a static
-range, not permission to perform the preceding Number arithmetic modulo 2³². The zero/sign
-guard of a JS product is independent and remains in place. If the same index addresses an
-invariant array length, `first >= 0 && uint64(n) <= length` also covers its body `ABC`s.
+range, not permission to perform the preceding Number arithmetic modulo 2³². If the same index
+addresses an invariant array length, `first >= 0 && uint64(n) <= length` also covers its body
+`ABC`s.
 
-This versioning requires a checked product to eliminate and caps pre-header instructions.
+Ranges flow through every `int` sum, difference and product of ranged operands, checked or
+already plain (a plain one's endpoints are still computed with checked pre-header operations:
+they need not be values an iteration takes), so `(i + j) * (i + j + 1)` over an affine,
+unchecked `i + j` is covered. A product's range is the `MIN` and `MAX` of its four checked
+corners; `NEG` maps `[lo, hi]` to `[-hi, -lo]` after checking `-lo` (which excludes `INT_MIN`);
+`PSAR` by a non-negative constant maps both ends. The sign guard of a JS product,
+`GE (BOR a b) 0` (`a * b` is `-0` only for a negative factor), goes when pre-header guards
+show both lower ends non-negative: then no factor is negative in any iteration. Guards that
+are control flow (`if (j > k) break`) stay: a predicate failing at every entry would leave the
+loop to the interpreter.
+
+This versioning requires a checked product or at least two checks to eliminate and caps
+pre-header instructions.
 New guards restore the completed pre-roll's loop-header state on failure; they neither
 replay its effects nor materialize values from iterations that did not execute. The predicates
 and `LOOP` have separate snapshots of this state because the PHI shuffle can change the

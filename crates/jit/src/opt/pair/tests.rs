@@ -453,3 +453,143 @@ snap 1 ins 0007 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0004 3:0005 ]
             .contains("FDIV2")
     );
 }
+
+/// `while j < n: t = t + u[j] / (j + 1.0); j += 1` recorded as a strip of two iterations
+/// (slots `n`, `j`, `t`; `u` at `0x8000`), so the second dividend is loaded behind the first
+/// iteration's loop guard. `store` adds a store of the first dividend between the copies;
+/// `chained` makes the second divisor read the first sum; `flags` marks the first loop guard's
+/// snapshot.
+fn strip(store: bool, chained: bool, flags: u8) -> String {
+    let store = if store { "0013 nil XSTORE K012 0007\n" } else { "0013 nil NOP\n" };
+    let divisor = if chained { "0020 flt ADD 0019 0012" } else { "0020 flt ADD 0019 K006" };
+    format!(
+        "trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 flt KFLT 0x0000000000000000
+k K006 flt KFLT 0x3ff0000000000000
+k K008 int KINT 1
+k K010 ptr KPTR 0x8000
+k K012 ptr KPTR 0x9000
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 > flt SLOAD #2 #0x1
+0005 i64 CONV 0003 int.i64
+0006 ptr AREF K010 0005
+0007 flt XLOAD 0006 #0x3
+0008 flt CONV 0003 int.flt
+0009 flt ADD 0008 K006
+0010 flt DIV 0007 0009
+0011 nil NOP
+0012 flt ADD 0004 0010
+{store}0014 > int ADDOV 0003 K008
+snap 1 ins 0015 pc 8 top 3 depth 0 flags {flags} count 0 mcofs 0 [ 1:0014 2:0012 ]
+0015 > nil LT 0014 0002
+snap 2 ins 0016 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0014 2:0012 ]
+0016 i64 CONV 0014 int.i64
+0017 ptr AREF K010 0016
+0018 flt XLOAD 0017 #0x3
+0019 flt CONV 0014 int.flt
+{divisor}
+0021 flt DIV 0018 0020
+0022 flt ADD 0012 0021
+0023 > int ADDOV 0014 K008
+snap 3 ins 0024 pc 8 top 3 depth 0 flags 16 count 0 mcofs 0 [ 1:0023 2:0022 ]
+0024 > nil LT 0023 0002
+snap 4 ins 0025 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0023 2:0022 ]
+"
+    )
+}
+
+/// `strip(..)` after loop optimisation, verified.
+fn looped(text: &str) -> IrBuf {
+    let mut buf = load(text);
+    crate::opt::loop_::optimize(&mut buf, &mut crate::opt::Opt::new()).expect("loops");
+    verify(&buf, None).unwrap_or_else(|error| panic!("{error:?}\n{}", dump(&buf)));
+    buf
+}
+
+/// `buf` after the pass with pairing across guards on or off, verified; and the pairs made.
+fn paired_across(buf: &IrBuf, across: bool) -> (IrBuf, usize) {
+    let mut out = buf.clone();
+    let pairs = pair_with(&mut out, across);
+    verify(&out, None).unwrap_or_else(|error| panic!("{error:?}\n{}", dump(&out)));
+    (out, pairs)
+}
+
+/// Runs the strip loop `buf` from `n`, `j`, `t` over `u` and lets the interpreter finish from
+/// its exit (the guest loop, in the same operation order): the final `j` and the bits of `t`.
+fn settled(buf: &IrBuf, n: i64, j: i64, t: f64, u: &[f64]) -> (i64, u64) {
+    use abi::Value;
+    let mut memory = Memory::default();
+    let int = |x: i64| Value::int(x).expect("immediate").to_bits();
+    for (slot, bits) in [int(n), int(j), canonical_f64(t.to_bits())].into_iter().enumerate() {
+        memory.store(CONFIG.base + 8 * slot as u64, Width::W64, bits);
+    }
+    for (k, x) in u.iter().enumerate() {
+        memory.store(0x8000 + 8 * k as u64, Width::W64, x.to_bits());
+    }
+    let Outcome::Exit(exit) = interp::run(buf, &mut memory, &CONFIG).expect("runs") else {
+        panic!("no exit\n{}", dump(buf));
+    };
+    assert!(exit.pc == 4 || exit.pc == 8, "{exit:?}");
+    let slot = |s: u32, bits: u64| exit.slots.iter().find(|v| v.slot == s).map_or(bits, |v| v.bits);
+    let mut j = Value::from_bits(slot(1, int(j))).as_int();
+    let mut t = f64::from_bits(slot(2, canonical_f64(t.to_bits())));
+    while j < n {
+        t = t + u[j as usize] / (j as f64 + 1.0);
+        j += 1;
+    }
+    (j, canonical_f64(t.to_bits()))
+}
+
+#[test]
+fn strip_copies_pair_across_the_loop_guard_and_keep_the_sum_in_order() {
+    let plain = looped(&strip(false, false, 16));
+    assert_eq!(paired_across(&plain, false).1, 0, "{}", dump(&plain));
+    let (out, pairs) = paired_across(&plain, true);
+    // One pair in the pre-roll, one in the body.
+    assert_eq!((pairs, count(&out, IrOp::FDIV2), count(&out, IrOp::DIV)), (2, 2, 0), "{}", dump(&out));
+    // Lane 0 is added to the running sum first, then lane 1 to that: `(t + q0) + q1`.
+    for r in out.inst_refs().filter(|&r| out.op(r) == IrOp::FDIV2) {
+        let high = IrRef(r.0 + 1);
+        assert_eq!((out.op(high), out.ins(high).op1), (IrOp::FHI, r.0));
+        let sum_of = |lane: IrRef| {
+            out.inst_refs()
+                .find(|&s| out.op(s) == IrOp::ADD && [out.ins(s).op1, out.ins(s).op2].contains(&lane.0))
+                .unwrap_or_else(|| panic!("no sum of {lane:?}\n{}", dump(&out)))
+        };
+        let (first, second) = (sum_of(r), sum_of(high));
+        assert!(first < second, "{}", dump(&out));
+        assert!([out.ins(second).op1, out.ins(second).op2].contains(&first.0), "{}", dump(&out));
+    }
+    // Every run, also one leaving through the second copy's loop guard (which now resumes
+    // before the first copy), ends in the same state bit for bit, NaN, -0 and infinities
+    // included.
+    let u: Vec<f64> = SPECIAL.iter().chain(SPECIAL.iter()).copied().collect();
+    for t in SPECIAL {
+        for j in 0..3 {
+            for n in j + 1..j + 10 {
+                let expected = settled(&plain, n, j, t, &u);
+                assert_eq!(settled(&out, n, j, t, &u), expected, "{n} {j} {t}\n{}", dump(&out));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_store_a_dependence_or_a_flagged_exit_keeps_the_copies_apart() {
+    for (text, why) in [
+        (strip(true, false, 16), "a store between the copies cannot replay"),
+        (strip(false, true, 16), "the second divisor reads the first sum"),
+        (strip(false, false, 16 | 8), "a declined exit keeps its own snapshot"),
+    ] {
+        let plain = looped(&text);
+        let (out, pairs) = paired_across(&plain, true);
+        assert_eq!((pairs, count(&out, IrOp::FDIV2)), (0, 0), "{why}\n{}", dump(&out));
+    }
+}

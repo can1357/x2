@@ -1523,7 +1523,7 @@ mod tests {
     use crate::ir::interp::{self, Config, Env, Outcome, Width};
     use crate::ir::parse::parse;
     use crate::ir::verify::verify;
-    use crate::ir::{CallId, REF_BIAS};
+    use crate::ir::{CallId, IrIns, REF_BIAS};
 
     /// `while i < n: s += 1; i += 1` after loop optimisation (r0 = n, r1 = s, r2 = i).
     fn count_loop(step: &str, guard: &str) -> String {
@@ -2063,6 +2063,118 @@ snap 2 ins 0009 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0008 2:0007 ]
         let (pc, slots, iterations) = run(&predicated, 1 << 25, 1);
         assert_eq!((pc, iterations), (4, 0));
         assert_eq!(slots.iter().find(|s| s.slot == 1).unwrap().bits, Value::int(1).unwrap().to_bits());
+    }
+
+    /// Runs `buf` with int slots `values` (r0, r1, ...) until it exits.
+    fn exit_of(buf: &IrBuf, values: &[i64]) -> (u32, Vec<interp::SlotValue>, u64) {
+        let config = Config { base: 0x1000, th: 0x2000, max_iterations: 100 };
+        let mut frame = Frame::default();
+        for (slot, x) in values.iter().enumerate() {
+            frame.store(config.base + 8 * slot as u64, Width::W64, Value::int(*x).unwrap().to_bits());
+        }
+        match interp::run(buf, &mut frame, &config).expect("executes") {
+            Outcome::Exit(exit) => (exit.pc, exit.slots, exit.iterations),
+            Outcome::Limit { .. } => panic!("did not exit"),
+        }
+    }
+
+    #[test]
+    fn ranges_flow_through_plain_sums_into_products_and_sign_guards() {
+        // `d = (i + j) * (i + j + 1) + i` for j in [j0, n): `i + j` is already plain (an affine
+        // counter sum), the product is checked and has a JavaScript sign guard.
+        let plain = parsed("trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 int KINT 1
+k K006 int KINT 0
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > + int SLOAD #1 #0x1
+0004 > int SLOAD #2 #0x1
+0005 > nil LT 0003 0002
+snap 1 ins 0006 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 ]
+0006 > nil LOOP
+0007 int ADD 0003 0004
+0008 int ADD 0007 K004
+snap 2 ins 0009 pc 6 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 ]
+0009 > int MULOV 0008 0007
+0010 int BOR 0008 0007
+0011 > nil GE 0010 K006
+snap 3 ins 0012 pc 7 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 ]
+0012 > int ADDOV 0009 0004
+0013 > + int ADDOV 0003 K004
+snap 4 ins 0014 pc 8 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0013 3:0012 ]
+0014 > nil LT 0013 0002
+0015 int PHI 0003 0013
+");
+        let mut predicated = plain.clone();
+        narrow(&mut predicated);
+        verify(&predicated, None).expect("predicated trace verifies");
+        let lp = predicated.chain(IrOp::LOOP);
+        let body: Vec<IrIns> = predicated.inst_refs().filter(|&r| r > lp).map(|r| predicated.ins(r)).collect();
+        assert!(!body.iter().any(|ins| matches!(ins.op(), IrOp::MULOV | IrOp::GE)), "{body:?}");
+        assert!(!body.iter().any(|ins| ins.op() == IrOp::ADDOV && !ins.ref2().is_const()), "{body:?}");
+        // In range both run the same iterations; the largest result here is
+        // (2^23 - 2) * (2^23 - 1) + (2^23 - 8) = 2^46 - 2^24 - 6, just below the int limit.
+        for values in [[12, 0, 3], [100, 5, 1000], [7, 0, 8_388_600]] {
+            assert_eq!(exit_of(&predicated, &values), exit_of(&plain, &values), "{values:?}");
+        }
+        // A corner product beyond the int range, or a negative factor at the first iteration:
+        // the predicated loop leaves at its header before any body iteration, with j as the
+        // pre-roll left it.
+        for values in [[7, 0, 8_388_602], [5, 0, -3]] {
+            let (pc, slots, iterations) = exit_of(&predicated, &values);
+            assert_eq!((pc, iterations), (4, 0), "{values:?}");
+            assert_eq!(slots.iter().find(|s| s.slot == 1).unwrap().bits, Value::int(0).unwrap().to_bits());
+        }
+    }
+
+    #[test]
+    fn negations_and_shifts_of_ranged_differences_are_predicated() {
+        // `d = (-(i - j)) * (-(i - j)) >> 1 + 1` for j in [j0, n): checked SUBOV, NEG, MULOV and
+        // ADDOV in the body; the shift keeps the range.
+        let plain = parsed("trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 int KINT 1
+k K006 i64 KI64 1
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > + int SLOAD #1 #0x1
+0004 > int SLOAD #2 #0x1
+0005 > nil LT 0003 0002
+snap 1 ins 0006 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 ]
+0006 > nil LOOP
+0007 > int SUBOV 0004 0003
+0008 > int NEG 0007
+0009 > int MULOV 0008 0007
+0010 > int PSAR 0009 K006
+0011 > int ADDOV 0010 K004
+0012 > + int ADDOV 0003 K004
+snap 2 ins 0013 pc 8 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0012 3:0011 ]
+0013 > nil LT 0012 0002
+0014 int PHI 0003 0012
+");
+        let mut predicated = plain.clone();
+        narrow(&mut predicated);
+        verify(&predicated, None).expect("predicated trace verifies");
+        let lp = predicated.chain(IrOp::LOOP);
+        let body: Vec<IrIns> = predicated.inst_refs().filter(|&r| r > lp).map(|r| predicated.ins(r)).collect();
+        assert!(!body.iter().any(|ins| matches!(ins.op(), IrOp::MULOV | IrOp::SUBOV)), "{body:?}");
+        assert!(body.iter().any(|ins| ins.op() == IrOp::NEG && !ins.t.is_guard()), "{body:?}");
+        for values in [[12, 0, 3], [9, 2, -40], [30, 0, 1_000_000]] {
+            assert_eq!(exit_of(&predicated, &values), exit_of(&plain, &values), "{values:?}");
+        }
+        // i - j reaches INT_MIN at j = 2, whose negation overflows: the header refuses before
+        // any iteration.
+        let (pc, _, iterations) = exit_of(&predicated, &[3, 0, Value::INT_MIN + 2]);
+        assert_eq!((pc, iterations), (4, 0));
     }
 
     #[test]

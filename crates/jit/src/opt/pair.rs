@@ -16,15 +16,30 @@
 //! and the two are at most [`MAX_SPAN`] instructions apart (the chain's values and `B`'s
 //! result stay in registers that much longer).
 //!
-//! Nothing else moves, so every guard keeps its place, its snapshot and what that snapshot
+//! When `B`'s operands cannot move up (they are loaded or computed behind a guard, as in the
+//! next copy of a strip-unrolled loop body), `A` moves down to `B` instead, with the float
+//! operations between them that read it ([`across`]): the guards between them then exit
+//! through `A`'s snapshot, replaying from before `A` with nothing committed.
+//!
+//! Otherwise nothing else moves, so every guard keeps its place, its snapshot and what that snapshot
 //! restores. The values are the same bits: IEEE square root and division are correctly
 //! rounded in every lane. The moved instructions and `B` now run before guards that used to
 //! come first (a guard `x >= 0.0` before `sqrt(x)`, `y != 0.0` before `x / y`): they cannot
 //! trap (floating-point exceptions are masked) and have no effect but their value, which
 //! nothing reads before the guard has passed.
 
+mod across;
+
 use crate::ir::ops::FPM_SQRT;
 use crate::ir::{IrBuf, IrIns, IrOp, IrRef, IrType, Operand, REF_BIAS};
+
+/// Whether pairs may also form across guards ([`across`]). Apple's cores divide a scalar
+/// `f64` per cycle, so there packing two quotients only adds lane moves to a loop that the
+/// sequential sum or the issue width bounds (measured on an M4: 0.51–0.55 ns per iteration of
+/// a reduction `t += u[j] / d(j)` scalar, 0.59–0.62 ns paired). Other processors run a
+/// scalar `divsd`/`fdiv` every 4–7 cycles and both lanes of `divpd`/`fdiv .2d` in the same
+/// time.
+pub const ACROSS_GUARDS: bool = !cfg!(all(target_arch = "aarch64", target_vendor = "apple"));
 
 /// Most instructions a pairing moves in front of its first operation.
 pub const MAX_CHAIN: usize = 24;
@@ -150,14 +165,16 @@ fn chain(
 }
 
 /// Replaces `a` and `b` (of kind `kind`, `a` first) by one paired operation in front of the
-/// instruction `at` (at or before `a`), with the instructions `chain` in front of it; returns
-/// the ref after the pair's last instruction.
+/// instruction `at`, with the instructions `chain` in front of it and `trailing` behind it;
+/// returns the ref after the last instruction placed there. `at` is at or before `a`, or it
+/// is `b` when `a` and `trailing` move down ([`across`]).
 fn apply(
     buf: &mut IrBuf,
     kind: Kind,
     at: IrRef,
     (a, b): (IrRef, IrRef),
     chain: &[IrRef],
+    trailing: &[IrRef],
 ) -> Option<IrRef> {
     /// What stands at a position of the new order.
     #[derive(Clone, Copy)]
@@ -191,11 +208,33 @@ fn apply(
             }
             map[index(a)] = place(&mut order, Slot::Pair);
             map[index(b)] = place(&mut order, Slot::High);
+            for &moved in trailing {
+                map[index(moved)] = place(&mut order, Slot::Old(index(moved)));
+            }
         }
-        if r != a && r != b && !chain.contains(&r) {
+        if r != a && r != b && !chain.contains(&r) && !trailing.contains(&r) {
             map[old] = place(&mut order, Slot::Old(old));
         }
     }
+    // `IrBuf::reorder` starts each snapshot behind everything that came before it, which an
+    // instruction moved down would drag along. When `a` moves down, a snapshot starts at the
+    // first instruction at or after its old start that stayed (the group for `b`).
+    let starts: Vec<IrRef> = if at > a {
+        // The `CARG`s of a division pair stand in front of it.
+        let group = IrRef(map[index(a)].0 - if kind == Kind::Div { 2 } else { 0 });
+        let stayed = |r: IrRef| r != a && r != b && !trailing.contains(&r);
+        buf.snaps()
+            .iter()
+            .map(|snap| {
+                (snap.ins.0..buf.nins().0)
+                    .map(IrRef)
+                    .find(|&r| r == b || stayed(r))
+                    .map_or(IrRef(REF_BIAS + order.len() as u16), |r| if r == b { group } else { map[index(r)] })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let remap = |r: u16| {
         if r >= REF_BIAS {
             map[usize::from(r - REF_BIAS)].0
@@ -238,7 +277,12 @@ fn apply(
         })
         .collect();
     buf.reorder(insts, &map).ok()?;
-    Some(IrRef(pair.0 + 2))
+    for (n, start) in starts.into_iter().enumerate() {
+        if let Some(snap) = buf.snap_mut(n as u32) {
+            snap.ins = start;
+        }
+    }
+    Some(IrRef(pair.0 + 2 + trailing.len() as u16))
 }
 
 /// Pairs the operations of `kind` among the instructions `from..until` (one part of the
@@ -247,7 +291,7 @@ fn apply(
 /// The pairs gather behind the first one where they can (each with its chain in front of
 /// it): the operations a divider must run one after the other then reach it together,
 /// before the code that waits for their results fills the processor's scheduler.
-fn pair_part(buf: &mut IrBuf, kind: Kind, from: IrRef, mut until: IrRef) -> (usize, IrRef) {
+fn pair_part(buf: &mut IrBuf, kind: Kind, from: IrRef, mut until: IrRef, across_guards: bool) -> (usize, IrRef) {
     let mut pairs = 0;
     // Where the next pair goes when it can move that far: behind the last one made.
     let mut gather: Option<IrRef> = None;
@@ -279,7 +323,13 @@ fn pair_part(buf: &mut IrBuf, kind: Kind, from: IrRef, mut until: IrRef) -> (usi
             chain(buf, a, &[a, b], false, &mut moved).map(|at| (at, b))
         });
         let before = buf.nins();
-        match plan.and_then(|(at, b)| apply(buf, kind, at, (a, b), &moved)) {
+        let made = match plan {
+            Some((at, b)) => apply(buf, kind, at, (a, b), &moved, &[]),
+            None if across_guards => across::plan(buf, kind, a, until)
+                .and_then(|plan| across::apply(buf, kind, a, plan)),
+            None => None,
+        };
+        match made {
             Some(next) => {
                 pairs += 1;
                 until = IrRef(until.0 + (buf.nins().0 - before.0));
@@ -296,6 +346,11 @@ fn pair_part(buf: &mut IrBuf, kind: Kind, from: IrRef, mut until: IrRef) -> (usi
 /// Pairs the square roots and the divisions of the trace (module docs); returns the number
 /// of pairs made. Does nothing once the buffer is in register mode (after sinking).
 pub fn pair(buf: &mut IrBuf) -> usize {
+    pair_with(buf, ACROSS_GUARDS)
+}
+
+/// [`pair`], pairing across guards when `across_guards`.
+fn pair_with(buf: &mut IrBuf, across_guards: bool) -> usize {
     if buf.regsp_mode() {
         return 0;
     }
@@ -310,7 +365,7 @@ pub fn pair(buf: &mut IrBuf) -> usize {
             .find(stop)
             .unwrap_or_else(|| buf.nins());
         for kind in [Kind::Sqrt, Kind::Div] {
-            let (made, end) = pair_part(buf, kind, from, until);
+            let (made, end) = pair_part(buf, kind, from, until, across_guards);
             pairs += made;
             until = end;
         }
