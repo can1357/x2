@@ -2159,6 +2159,15 @@ pub fn str_entry_index(dict: Gc<Dict>, key: Gc<Str>) -> Option<u32> {
     str_entry(dict, key).and_then(|index| u32::try_from(index).ok())
 }
 
+/// The address of entry `index`'s value in the entries buffer of `dict`'s embedded table,
+/// which no change but a key or storage change (both reset [`Dict::keys_version`]) moves:
+/// for machine code reading a value [`str_entry_index`] found under that version. `None`
+/// for other storage.
+pub fn embedded_value_slot(dict: Gc<Dict>, index: u32) -> Option<*const Value> {
+    (dict.has_embedded_table() && !dict.shape.projected() && (index as usize) < dict.entries_len())
+        .then(|| dict.value_ptr(index as usize).cast_const())
+}
+
 /// The live entry index, word offset of its value in `entries`, and current value.
 pub fn str_entry_slot(rt: &Rt, dict: Gc<Dict>, key: Gc<Str>) -> Option<(u32, usize, Value)> {
     // A general table can contain a Python object with the same hash before the string.

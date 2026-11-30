@@ -673,7 +673,7 @@ slot to `None`, and stores the decremented length. Removing the reference does n
 barrier. The empty-list guard exits before the call so the interpreter raises `IndexError`;
 indexed pop and subclass methods do not use this path.
 
-**Allocation fast path:** not an IR form. `NEWTUPLE`/`NEWLIST`/`NEWOBJ`/`NEWCOMPACTDICT` stay single guarded
+**Allocation fast path:** not an IR form. `NEWTUPLE`/`NEWLIST`/`NEWOBJ`/`NEWCOMPACTDICT`/`NEWFUNC` stay single guarded
 instructions (§6.2), and the backend may inline the GC's size-class cursor bump in their
 lowering. The recipe is documented on `gc::Heap::cursor_addr`, with all offsets exported by
 `gc`:
@@ -702,6 +702,16 @@ lowering. The recipe is documented on `gc::Heap::cursor_addr`, with all offsets 
   the sequence. The bump and sparse paths write the complete header; the successful refill
   writes only payload and `aux`, preserving the allocator's GC flags. Every execution still
   allocates its own object, and the original IR constants remain trace roots.
+- **Closures (`NEWFUNC`, AArch64):** a closure of at most two captures without optional
+  inputs or a docstring, made by a constant parent whose globals are an exact dict with a
+  cacheable keys version (`asm::inline_func_plan`), is built in place: the function from a
+  literal image of what `vm::function::try_new` writes (`vm::function::image`), its closure
+  tuple from the tuple cursor, then the next function version, the boxed tuple and
+  `globals['__name__']` stored over the image. Checks precede every store: no function
+  watcher, the counter neither exhausted nor at its last version, and the globals' keys
+  version the `__name__` entry was found under. The tuple is complete before the function's
+  grant, so any failure (a check, or a size class without a contiguous or sparse slot)
+  calls `new_function` with at most an unreferenced tuple made.
 - **Always the helper** for large sizes, for empty tuples, for lists with a heap buffer, and
   for types with a finalizer (`HAS_FINALIZER`, registered by `finish_object`; the flag only
   appears with a namespace change, which fails the `type.version` guard the recorder emits

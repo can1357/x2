@@ -1147,11 +1147,17 @@ fn install_with(vm: &mut VmThread, backend: Option<Box<dyn crate::record::Backen
     if engine.options.stress {
         engine.dump_trace(format_args!("stress seed {}", engine.options.seed));
     }
+    let (function_version, function_watch) = vm.function_creation_words();
     engine.alloc_fast.set(Some(crate::asm::AllocFast {
         heap: core::ptr::from_ref(vm.rt.heap()),
         tuple_type: vm.rt.ty(objects::BuiltinType::Tuple).as_ptr().addr() as u64,
         list_type: vm.rt.ty(objects::BuiltinType::List).as_ptr().addr() as u64,
         dict_type: vm.rt.ty(objects::BuiltinType::Dict).as_ptr().addr() as u64,
+        function_type: vm.rt.ty(objects::BuiltinType::Function).as_ptr().addr() as u64,
+        empty_tuple: vm.rt.shared().consts.empty_tuple.to_bits(),
+        dunder_name: vm.rt.name(objects::Name::DunderName).to_bits(),
+        function_version: function_version.addr() as u64,
+        function_watch: function_watch.addr() as u64,
     }));
     // Without `--jit` the engine serves only the baseline tier: no recorder, so no trip
     // starts a recording.

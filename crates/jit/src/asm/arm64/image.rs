@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use super::{Addr, Arm64, AsmError, Cx, Field, Gpr, IntMem, IrBuf, IrOp, IrRef, PairAddr,
-    PairOp, STP_SLOTS, TMP, TMP2, asm_error, enc, inline_alloc_plan};
+    PairOp, STP_SLOTS, TMP, TMP2, asm_error, enc, inline_alloc_plan, inline_func_plan};
 use crate::asm::InlineAlloc;
 use crate::ir::{RID_SINK, RID_SUNK};
 
@@ -54,11 +54,19 @@ pub(super) fn prepare(cx: &mut Cx<'_, '_>) -> Result<(), AsmError> {
     }
     let mut literals = HashMap::new();
     for r in cx.ir.inst_refs() {
-        if cx.ir.op(r) != IrOp::NEWOBJ || crate::ir::sunk::is_sunk(cx.ir, r) {
+        let op = cx.ir.op(r);
+        if !matches!(op, IrOp::NEWOBJ | IrOp::NEWFUNC) || crate::ir::sunk::is_sunk(cx.ir, r) {
             continue;
         }
-        let Some(plan) = inline_alloc_plan(cx.input.alloc, cx.ir, r) else { continue };
-        let Some((words, last)) = initializer(cx.ir, r, &plan) else { continue };
+        let (words, last) = if op == IrOp::NEWFUNC {
+            // The whole function as `vm::function::try_new` writes it, header included.
+            let Some(plan) = inline_func_plan(cx.input.alloc, cx.ir, r) else { continue };
+            (plan.function.header.into_iter().chain(plan.image).collect(), r)
+        } else {
+            let Some(plan) = inline_alloc_plan(cx.input.alloc, cx.ir, r) else { continue };
+            let Some(init) = initializer(cx.ir, r, &plan) else { continue };
+            init
+        };
         let count = words.len() as u16;
         let address = *literals.entry(words).or_insert_with_key(|words| {
             cx.be.e.align(8);

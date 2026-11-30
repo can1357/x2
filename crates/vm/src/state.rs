@@ -2114,6 +2114,15 @@ impl VmThread {
         })
     }
 
+    /// The addresses machine code making functions reads: the next function version
+    /// ([`Self::new_function_version`]'s counter, a `u32`) and the function-watcher hook
+    /// (a nullable function pointer: no watcher while it is null). Both live as long as the
+    /// interpreter.
+    pub fn function_creation_words(&mut self) -> (*mut u32, *const Option<function::FunctionWatchHook>) {
+        let shared = self.shared.get_mut();
+        (&raw mut shared.next_function_version, &raw const shared.function_watch_hook)
+    }
+
     /// A fresh `Function.version` tag; 0 once the counter is exhausted ("never cache").
     pub const fn new_function_version(&mut self) -> u32 {
         // Never `u32::MAX` (`quicken::POISON`): after `u32::MAX - 1` every version is 0.

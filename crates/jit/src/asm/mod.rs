@@ -333,8 +333,8 @@ pub struct Input<'a> {
     pub samples: usize,
 }
 
-/// What the inline allocation fast path of `NEWTUPLE`, `NEWLIST` and `NEWOBJ` needs from the
-/// runtime (jit-ir.md §3.6): constants for the runtime's lifetime.
+/// What the inline allocation fast path of `NEWTUPLE`, `NEWLIST`, `NEWOBJ` and `NEWFUNC` needs
+/// from the runtime (jit-ir.md §3.6): constants for the runtime's lifetime.
 #[derive(Clone, Copy, Debug)]
 pub struct AllocFast {
     /// The runtime's heap (its size-class cursors and statistics; it never moves).
@@ -345,6 +345,16 @@ pub struct AllocFast {
     pub list_type: u64,
     /// The exact `dict` type's raw address.
     pub dict_type: u64,
+    /// The `function` type's raw address.
+    pub function_type: u64,
+    /// The runtime's empty tuple (`Value` bits).
+    pub empty_tuple: u64,
+    /// The interned `'__name__'` (`Value` bits) a new function's `__module__` is read under.
+    pub dunder_name: u64,
+    /// The next function version's address (a `u32`, `VmThread::function_creation_words`).
+    pub function_version: u64,
+    /// The function-watcher hook's address (a nullable pointer).
+    pub function_watch: u64,
 }
 
 /// The extents an up-recursion link guards before it enters the trace again from the new
@@ -1016,6 +1026,133 @@ pub(crate) fn inline_alloc_plan(
     })
 }
 
+/// One object of an inline `NEWFUNC` taken from its size class's contiguous grant.
+#[derive(Clone, Copy)]
+pub(crate) struct Bump {
+    /// The size class's cursor.
+    pub(crate) cursor: u64,
+    /// The slot size.
+    pub(crate) bytes: u64,
+    /// The two header words.
+    pub(crate) header: [u64; 2],
+    /// Whether a sparse slot also sets the release bit.
+    pub(crate) release: bool,
+}
+
+impl Bump {
+    /// The grant for objects of `kind` and type `ty` of `size` bytes.
+    fn new(heap: &gc::Heap, ty: u64, kind: abi::ObjKind, size: usize) -> Option<Self> {
+        let class = gc::SizeClass::for_size(size)?;
+        let ty = core::ptr::with_exposed_provenance_mut::<abi::OpaqueType>(ty as usize);
+        Some(Self {
+            cursor: heap.cursor_addr(class, kind).addr() as u64,
+            bytes: class.bytes() as u64,
+            header: gc::Heap::header_words(ty, kind, class.layout()),
+            release: heap.needs_release(kind),
+        })
+    }
+}
+
+/// The `__module__` of a function made inline: `globals['__name__']` read as
+/// `vm::function::try_new` reads it, at an entry found while the globals had keys version
+/// `version` (a different version takes the helper).
+#[derive(Clone, Copy)]
+pub(crate) struct ModuleRead {
+    /// The globals dict's address.
+    pub(crate) dict: u64,
+    /// Its keys version.
+    pub(crate) version: u32,
+    /// The entry value's address; `None` without `__name__`, which leaves `None`.
+    pub(crate) slot: Option<u64>,
+}
+
+/// A `NEWFUNC` built inline on arm64 (jit-ir.md §3.6): the function from a literal image of
+/// what `vm::function::try_new` writes and its closure tuple from the contiguous grants of
+/// their size classes, then the version, closure and module stored over the image. Anything
+/// `try_new` declines or this plan does not cover at run time (a function watcher, an
+/// exhausted version counter, changed globals keys, a sparse or exhausted grant) calls the
+/// `new_function` helper with the same arguments instead.
+pub(crate) struct InlineFunc {
+    /// The function's allocation.
+    pub(crate) function: Bump,
+    /// The function's words after its header (`vm::function::image`).
+    pub(crate) image: Vec<u64>,
+    /// The closure tuple's allocation; `None` without captures.
+    pub(crate) tuple: Option<Bump>,
+    /// The captures: the window's first `cells` values.
+    pub(crate) cells: usize,
+    /// Where the module comes from.
+    pub(crate) module: ModuleRead,
+    /// The next function version's address.
+    pub(crate) version: u64,
+    /// The function-watcher hook's address.
+    pub(crate) watch: u64,
+    /// `new_function`'s arguments after the thread: code, spec and parent constants, then
+    /// the window.
+    pub(crate) args: [IrRef; 5],
+}
+
+/// The inline plan of the `NEWFUNC` at `r` when the runtime's allocation data `alloc` is
+/// known and the function is a closure of at most two captures without optional inputs
+/// (defaults, annotations) or a docstring, made by a constant parent whose globals are an
+/// exact dict with a cacheable keys version and `__name__`, if any, in an embedded table.
+/// `None`: the helper only.
+pub(crate) fn inline_func_plan(alloc: Option<AllocFast>, ir: &IrBuf, r: IrRef) -> Option<InlineFunc> {
+    use objects::dict::{self, Dict};
+    use objects::{Gc, string::Str, tuple::Tuple};
+    use vm::function::Function;
+
+    let alloc = alloc?;
+    let ins = ir.ins(r);
+    if alloc.heap.is_null() || alloc.function_type == 0 || ins.op() != IrOp::NEWFUNC {
+        return None;
+    }
+    let args = crate::ir::sunk::format_args(ir, ins.ref1())?;
+    let [code, spec, parent, ..] = args;
+    if ir.op(parent) != IrOp::KOBJ {
+        return None;
+    }
+    let code = Gc::<vm::code::Code>::downcast(Value::from_bits(ir.const_bits(code)?))?;
+    let spec = vm::code::function_spec(Value::int(ir.const_raw(spec)?.cast_signed())?);
+    let cells = spec.cells as usize;
+    if !spec.inputs.is_empty() || cells > 2 {
+        return None;
+    }
+    let parent = Gc::<Function>::exact(Value::from_bits(ir.const_bits(parent)?))?;
+    let (globals, builtins) = (parent.globals(), parent.builtins());
+    let image = vm::function::image(code, globals, builtins, Value::from_bits(alloc.empty_tuple))?;
+    let names = Gc::<Dict>::exact(globals)?;
+    let version = names.keys_version.get();
+    if version == 0 || version == u32::MAX {
+        return None;
+    }
+    let key = Gc::<Str>::exact(Value::from_bits(alloc.dunder_name))?;
+    let slot = match dict::str_entry_index(names, key) {
+        Some(index) => Some(dict::embedded_value_slot(names, index)?.addr() as u64),
+        None => None,
+    };
+    // SAFETY: the runtime's heap, which lives as long as the runtime and never moves
+    // (`AllocFast`); only its cursor addresses are read.
+    let heap = unsafe { &*alloc.heap };
+    let function = Bump::new(heap, alloc.function_type, abi::ObjKind::Function, 8 * (2 + image.len()))?;
+    let tuple = if cells == 0 {
+        None
+    } else {
+        let size = size_of::<Tuple>() + 8 * cells;
+        Some(Bump::new(heap, alloc.tuple_type, abi::ObjKind::Tuple, size)?)
+    };
+    Some(InlineFunc {
+        function,
+        image,
+        tuple,
+        cells,
+        module: ModuleRead { dict: names.as_ptr().addr() as u64, version, slot },
+        version: alloc.function_version,
+        watch: alloc.function_watch,
+        args,
+    })
+}
+
 /// Sorted fast-path operands. `KI64` is the exact machine word; any object it
 /// contains is rooted independently by an original IR constant or the runtime.
 #[derive(Default)]
@@ -1052,6 +1189,18 @@ impl Hoisted {
             if ins.op().is_memory_store() {
                 if !image && let Some(bits) = boxed_store(ir, ins) {
                     note(&mut words, bits, in_loop);
+                }
+            } else if ins.op() == IrOp::NEWFUNC && let Some(plan) = inline_func_plan(alloc, ir, r) {
+                let bumps = [Some(plan.function), plan.tuple];
+                for bump in bumps.iter().flatten() {
+                    note(&mut cursors, bump.cursor, in_loop && costly(bump.cursor));
+                }
+                let module = [plan.module.dict, plan.module.slot.unwrap_or(0)];
+                let headers = plan.tuple.map_or([0; 2], |tuple| tuple.header);
+                for word in [plan.watch, plan.version].into_iter().chain(module).chain(headers) {
+                    if word != 0 && costly(word) {
+                        note(&mut words, word, in_loop);
+                    }
                 }
             } else if ins.op().is_sinkable() && let Some(plan) = inline_alloc_plan(alloc, ir, r) {
                 note(&mut cursors, plan.cursor, in_loop && costly(plan.cursor));
@@ -1431,7 +1580,11 @@ impl<B: Backend> Asm<'_, B> {
             let preserving = B::cold_preserves_scratch(op)
                 && (!op.may_collect()
                     || (op.is_sinkable() && self.use_info(r).weight != 0
-                        && inline_alloc_plan(self.input.alloc, self.ir, r).is_some()));
+                        && if op == IrOp::NEWFUNC {
+                            inline_func_plan(self.input.alloc, self.ir, r).is_some()
+                        } else {
+                            inline_alloc_plan(self.input.alloc, self.ir, r).is_some()
+                        }));
             let abi_call = op.is_call() && !B::inline_call(ins, self.input.calls);
             let clobbers = abi_call || (op.may_collect() && !preserving);
             if clobbers {

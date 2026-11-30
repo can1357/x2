@@ -181,6 +181,8 @@ impl Function {
     pub const KWDEFAULTS_OFFSET: usize = core::mem::offset_of!(Self, kwdefaults);
     /// Byte offset of the closure value, for the JIT's field table.
     pub const CLOSURE_OFFSET: usize = core::mem::offset_of!(Self, closure);
+    /// Byte offset of the `__module__` value, for machine code that makes functions ([`image`]).
+    pub const MODULE_OFFSET: usize = core::mem::offset_of!(Self, module);
 
     /// `KBASE` of frames running this function.
     #[inline(always)]
@@ -467,6 +469,50 @@ pub fn try_new(vm: &mut VmThread, code: Gc<Code>, globals: Value, builtins: Valu
     let version = vm.new_function_version();
     fill(vm, function, (code, globals, builtins), Value::NONE, version);
     Some(function)
+}
+
+/// The words of a function [`try_new`] makes for `code` with `globals` and `builtins`, from
+/// the end of its GC header through its `__dict__` field, for machine code that builds one
+/// in place (the JIT's inline `NEWFUNC`). Its version (at [`Function::VERSION_OFFSET`]) is
+/// 0 and its `__module__` and `__closure__` are `None`: the caller stores the counter's next
+/// version, `globals['__name__']` as [`try_new`] reads it and the closure. `None` where
+/// [`try_new`] always declines (`code` has a docstring). `empty_tuple` is the runtime's.
+pub fn image(code: Gc<Code>, globals: Value, builtins: Value, empty_tuple: Value) -> Option<Vec<u64>> {
+    const HEADER: usize = size_of::<GcHeader>();
+    const { assert!(size_of::<Function>().is_multiple_of(8) && HEADER.is_multiple_of(8)) };
+    if code.docstring_index() != code::NO_DOCSTRING {
+        return None;
+    }
+    let mut slot = core::mem::MaybeUninit::<Function>::zeroed();
+    let function = slot.as_mut_ptr();
+    // SAFETY: all-zero is a valid `Function` (its `HeapObject` contract), written member by
+    // member without dropping anything; the padding stays zero.
+    let words = unsafe {
+        (*function).link_code(code);
+        for (field, value) in [
+            (&raw mut (*function).globals, globals),
+            (&raw mut (*function).builtins, builtins),
+            (&raw mut (*function).defaults, Value::NONE),
+            (&raw mut (*function).kwdefaults, Value::NONE),
+            (&raw mut (*function).closure, Value::NONE),
+            (&raw mut (*function).name, code.name()),
+            (&raw mut (*function).qualname, code.qualname()),
+            (&raw mut (*function).doc, Value::NONE),
+            (&raw mut (*function).module, Value::NONE),
+            (&raw mut (*function).annotate, Value::NONE),
+            (&raw mut (*function).annotations, Value::UNBOUND),
+            (&raw mut (*function).type_params, empty_tuple),
+        ] {
+            field.write(ValueCell::new(value));
+        }
+        core::mem::transmute::<_, [u64; size_of::<Function>() / 8]>(slot)
+    };
+    // The members, then the `__dict__` field (`init`) after any padding.
+    let fields = objects::layout::fields_offset(size_of::<Function>());
+    let mut image = words[HEADER / 8..].to_vec();
+    image.resize((fields - HEADER) / 8, 0);
+    image.push(Value::UNBOUND.to_bits());
+    Some(image)
 }
 
 /// Writes every member of the fresh `function` [`new`] or [`try_new`] allocated. Allocates

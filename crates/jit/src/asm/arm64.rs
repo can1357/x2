@@ -30,7 +30,7 @@ use vm::code::Code;
 
 use crate::asm::{
     Asm, AsmError, Assembled, Backend, BarrierCall, DownRecLink, InlineAlloc, Input, Reg, RegSet,
-    UpRecLink, assemble, has_reg, inline_alloc_plan,
+    UpRecLink, assemble, has_reg, inline_alloc_plan, inline_func_plan,
 };
 use isa::arm64::{
     self as enc, AddSub, Addr, BranchReg, CcmpOperand, Cond, CondSel, DataReg, EmitError, Emitter,
@@ -104,6 +104,8 @@ pub struct Arm64<'a> {
     self_links: Vec<usize>,
     /// Slow and sparse allocation paths emitted below the hot entry.
     cold_allocs: Vec<ColdAlloc>,
+    /// `new_function` calls of inline `NEWFUNC`s emitted below the hot entry.
+    cold_funcs: Vec<ColdFunc>,
     /// Conditional barrier and profile calls emitted below the hot entry.
     cold_calls: Vec<ColdCall>,
     /// Scratch registers carrying unchanged values around the loop back edge.
@@ -189,6 +191,7 @@ impl<'a> Arm64<'a> {
             island_end: 0,
             self_links: Vec::new(),
             cold_allocs: Vec::new(),
+            cold_funcs: Vec::new(),
             cold_calls: Vec::new(),
             loop_live_scratch: RegSet::EMPTY,
             images: Vec::new(),
@@ -445,12 +448,15 @@ impl Backend for Arm64<'_> {
         matches!(
             op,
             IrOp::OBAR | IrOp::ABAR | IrOp::PROF | IrOp::NEWTUPLE | IrOp::NEWLIST
-                | IrOp::NEWCOMPACTDICT | IrOp::NEWCELL | IrOp::NEWBIGINT | IrOp::NEWOBJ
+                | IrOp::NEWCOMPACTDICT | IrOp::NEWCELL | IrOp::NEWBIGINT | IrOp::NEWOBJ | IrOp::NEWFUNC
         )
     }
 
     fn finish(&mut self, assembled: &mut Assembled) -> Result<(), AsmError> {
         for cold in core::mem::take(&mut self.cold_allocs) {
+            cold.emit(self)?;
+        }
+        for cold in core::mem::take(&mut self.cold_funcs) {
             cold.emit(self)?;
         }
         for cold in core::mem::take(&mut self.cold_calls) {
@@ -3978,6 +3984,9 @@ fn allocation_info(cx: &Cx<'_, '_>, ins: IrIns) -> Result<(crate::ir::CallInfo, 
 fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let (info, count) = allocation_info(cx, ins)?;
     let image = cx.be.images.pop_if(|init| init.object == r).map(|init| init.image);
+    if ins.op() == IrOp::NEWFUNC && let Some(image) = image {
+        return newfunc(cx, r, ins, info.addr, image);
+    }
     let dst = if image.is_some() { Some(cx.dest(r, GPRS)?) } else { dest_if_used(cx, r)? };
     // The inline fast path of a small tuple or instance (jit-ir.md §3.6), joining after the
     // helper call; it needs the result's register (an unused allocation keeps the helper).
@@ -4057,6 +4066,292 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         cx.be.imm(TMP, VALUE_MISSING)?;
     }
     alloc_slow_call(cx, r, ins, &info, count)
+}
+
+/// An inline `NEWFUNC` ([`crate::asm::InlineFunc`]) whose image [`image::prepare`] placed.
+/// The checks come first and the tuple, fully written, before the function, so every failure
+/// takes the `new_function` call with at most a dead tuple made ([`ColdFunc`]). Each object
+/// comes from its size class's contiguous grant here or a sparse one below the hot entry.
+/// Program order in the comments; emitted backwards.
+fn newfunc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, helper: usize, image: image::Image) -> Result<(), AsmError> {
+    use crate::ir::Field;
+    use vm::function::Function;
+
+    let plan = crate::asm::inline_func_plan(cx.input.alloc, cx.ir, r)
+        .ok_or(AsmError::BadIr("NEWFUNC image without an inline plan"))?;
+    let object_reg = cx.dest(r, GPRS)?;
+    let object = gpr(object_reg);
+    // Hoisted constants and the window take registers first (no eviction just to replace an
+    // immediate); the window avoids the argument registers the cold call fills.
+    let mut allow = GPRS.without(object_reg);
+    let mut take = |bits: u64, cursor: bool, cx: &mut Cx<'_, '_>| -> Result<Option<Gpr>, AsmError> {
+        let k = if cursor { cx.alloc_cursor_ref(bits) } else { cx.alloc_word_ref(bits) };
+        let Some(k) = k else { return Ok(None) };
+        if !has_reg(cx.reg(k)) && cx.free_set().intersect(allow).is_empty() {
+            return Ok(None);
+        }
+        let reg = cx.alloc1(k, allow)?;
+        allow = allow.without(reg);
+        Ok(Some(gpr(reg)))
+    };
+    let watch = take(plan.watch, false, cx)?;
+    let names = take(plan.module.dict, false, cx)?;
+    let version = take(plan.version, false, cx)?;
+    let fcur = take(plan.function.cursor, true, cx)?;
+    let (tcur, header) = match plan.tuple {
+        Some(tuple) => (
+            take(tuple.cursor, true, cx)?,
+            [take(tuple.header[0], false, cx)?, take(tuple.header[1], false, cx)?],
+        ),
+        None => (None, [None; 2]),
+    };
+    let slot = match plan.module.slot {
+        Some(slot) => take(slot, false, cx)?,
+        None => None,
+    };
+    let window = &plan.args[3..3 + plan.cells];
+    for &value in window {
+        if !value.is_const() {
+            let reg = cx.alloc1(value, allow)?;
+            allow = allow.without(reg);
+        }
+    }
+    let mut no_args = allow;
+    for &reg in &target::ARG_GPRS {
+        no_args = no_args.without(reg);
+    }
+    let mut boxed = [Gpr::ZR; 2];
+    let mut boxed_regs = RegSet::EMPTY;
+    for slot in &mut boxed[..plan.cells] {
+        let reg = cx.scratch(no_args)?;
+        no_args = no_args.without(reg);
+        allow = allow.without(reg);
+        boxed_regs = boxed_regs.with(reg);
+        *slot = gpr(reg);
+    }
+    let tuple_reg = if plan.cells == 0 { None } else { Some(cx.scratch(allow)?) };
+    if let Some(reg) = tuple_reg {
+        allow = allow.without(reg);
+    }
+    let fresh = gpr(cx.scratch(allow)?);
+    let live_at_site = SCRATCH.minus(cx.free_set());
+    let (mut clear_regs, clear_slots) = cx.dead_roots();
+    // The call passes the boxed window: free here for the allocator, but not dead. A failed
+    // grant leaves an exclusive top, and a dead tuple may precede the call: no false
+    // conservative roots in callee-saved registers.
+    clear_regs = clear_regs.minus(boxed_regs);
+    for reg in [Some(object_reg), tuple_reg].into_iter().flatten() {
+        if !SCRATCH.contains(reg) && !super::no_clear() {
+            clear_regs = clear_regs.with(reg);
+        }
+    }
+    let join = cx.be.e.addr();
+    let exit = ins.t.is_guard().then(|| cx.be.stub_addr(cx.snapno));
+    let pc = cx.input.code_addr.wrapping_add(4 * u64::from(cx.publish_pc(r)));
+    let at = |base: Gpr, offset: usize| Addr::Scaled(base, offset as i64);
+    let top = gc::Cursor::TOP_OFFSET;
+    // The module: `globals['__name__']` at the entry the keys check below proved.
+    if let Some(entry) = plan.module.slot {
+        cx.be.emit(enc::ldst(IntMem::StrX, TMP, at(object, Function::MODULE_OFFSET)))?;
+        cx.be.emit(enc::ldst(IntMem::LdrX, TMP, at(slot.unwrap_or(TMP), 0)))?;
+        if slot.is_none() {
+            cx.be.imm(TMP, entry)?;
+        }
+    }
+    if let Some(reg) = tuple_reg {
+        cx.be.emit(enc::ldst(IntMem::StrX, TMP, at(object, Function::CLOSURE_OFFSET)))?;
+        box_tag(&mut cx.be.e, TMP, gpr(reg), tag_of(IrType::TUPLE).unwrap_or(0))?;
+    }
+    cx.be.emit(enc::ldst(IntMem::StrW, fresh, at(object, Function::VERSION_OFFSET)))?;
+    image.copy(&mut cx.be, object, true)?;
+    // The function exists: take its version.
+    let version_at = version.unwrap_or(Gpr::LR);
+    cx.be.emit(enc::ldst(IntMem::StrW, TMP, at(version_at, 0)))?;
+    if version.is_none() {
+        cx.be.imm(Gpr::LR, plan.version)?;
+    }
+    cx.be.emit(enc::add_imm(AddSub::Add, Width::W, TMP, fresh, 1, false))?;
+    let mut sparse = Vec::with_capacity(2);
+    let mut grant = |cx: &mut Cx<'_, '_>, bump: crate::asm::Bump, object: Gpr, cursor: Option<Gpr>| {
+        // `Cursor::take`'s contiguous case; its sparse case below the hot entry.
+        let init = cx.be.e.addr();
+        let cursor_at = cursor.unwrap_or(Gpr::LR);
+        cx.be.emit(enc::ldst(IntMem::StrX, TMP2, at(cursor_at, top)))?;
+        add_const(cx, TMP2, object, bump.bytes)?;
+        cx.be.emit(enc::b_cond(Cond::Hs, 0))?;
+        let branch = cx.be.e.pos();
+        cx.be.emit(enc::cmp(Width::X, object, TMP2, Shift::Lsl, 0))?;
+        cx.be.emit(enc::ldst_pair(PairOp::LdpX, object, TMP2, PairAddr::Offset(cursor_at, top as i64)))?;
+        if cursor.is_none() {
+            cx.be.imm(Gpr::LR, bump.cursor)?;
+        }
+        sparse.push(SparseGrant { bump, object, cursor: cursor_at, branch, init });
+        Ok::<(), AsmError>(())
+    };
+    grant(cx, plan.function, object, fcur)?;
+    // The closure tuple, complete before the function's grant: header, length, captures.
+    if let (Some(tuple), Some(reg)) = (plan.tuple, tuple_reg) {
+        let t = gpr(reg);
+        const { assert!(size_of::<objects::tuple::Tuple>() == abi::GcHeader::SIZE + 8) };
+        if plan.cells == 2 {
+            cx.be.emit(enc::ldst(IntMem::StrX, boxed[1], at(t, abi::GcHeader::SIZE + 16)))?;
+        }
+        let pair = PairAddr::Offset(t, abi::GcHeader::SIZE as i64);
+        cx.be.emit(enc::ldst_pair(PairOp::StpX, TMP, boxed[0], pair))?;
+        cx.be.imm(TMP, plan.cells as u64)?;
+        let [h0, h1] = header;
+        cx.be.emit(enc::ldst_pair(PairOp::StpX, h0.unwrap_or(TMP), h1.unwrap_or(TMP2), PairAddr::Offset(t, 0)))?;
+        if h1.is_none() {
+            cx.be.imm(TMP2, tuple.header[1])?;
+        }
+        if h0.is_none() {
+            cx.be.imm(TMP, tuple.header[0])?;
+        }
+        grant(cx, tuple, t, tcur)?;
+    }
+    let mut checks = Vec::with_capacity(5);
+    let mut check = |cx: &mut Cx<'_, '_>, word: Result<u32, EmitError>| -> Result<(), AsmError> {
+        cx.be.emit(word)?;
+        checks.push(cx.be.e.pos());
+        Ok(())
+    };
+    // `VmThread::new_function_version` without its exhausted cases: 0 and `u32::MAX - 1`.
+    check(cx, enc::b_cond(Cond::Eq, 0))?;
+    cx.be.emit(enc::cmn_imm(Width::W, fresh, 2, false))?;
+    check(cx, enc::cbz(false, Width::W, fresh, 0))?;
+    cx.be.emit(enc::ldst(IntMem::LdrW, fresh, at(version_at, 0)))?;
+    if version.is_none() {
+        cx.be.imm(Gpr::LR, plan.version)?;
+    }
+    // The globals' keys version the module entry was found under.
+    check(cx, enc::b_cond(Cond::Ne, 0))?;
+    let keys = u64::from(plan.module.version);
+    if keys < 4096 {
+        cx.be.emit(enc::cmp_imm(Width::W, TMP, keys as u32, false))?;
+    } else {
+        cx.be.emit(enc::cmp(Width::W, TMP, TMP2, Shift::Lsl, 0))?;
+        cx.be.imm(TMP2, keys)?;
+    }
+    cx.be.emit(enc::ldst(IntMem::LdrW, TMP, at(names.unwrap_or(TMP2), Field::DictKeysVersion.offset() as usize)))?;
+    if names.is_none() {
+        cx.be.imm(TMP2, plan.module.dict)?;
+    }
+    // No function watcher (`try_new` declines while one is registered).
+    check(cx, enc::cbz(true, Width::X, TMP, 0))?;
+    cx.be.emit(enc::ldst(IntMem::LdrX, TMP, at(watch.unwrap_or(TMP2), 0)))?;
+    if watch.is_none() {
+        cx.be.imm(TMP2, plan.watch)?;
+    }
+    for (&value, &reg) in window.iter().zip(&boxed).rev() {
+        box_into(cx, reg, value)?;
+    }
+    // `(VL, I64, VL)`: the code and parent boxed, the spec raw.
+    let [code, spec, parent, ..] = plan.args;
+    let missing = AsmError::BadIr("NEWFUNC constant");
+    let constants = [
+        cx.ir.const_bits(code).ok_or(missing)?,
+        cx.ir.const_raw(spec).ok_or(missing)?,
+        cx.ir.const_bits(parent).ok_or(missing)?,
+    ];
+    cx.be.cold_funcs.push(ColdFunc {
+        object,
+        boxed: [boxed[0], boxed[1]],
+        cells: plan.cells,
+        constants,
+        live_at_site,
+        in_loop: cx.loopref.0 != 0 && r > cx.loopref,
+        clear_regs,
+        clear_slots,
+        pc,
+        helper,
+        checks,
+        sparse,
+        join,
+        exit,
+    });
+    Ok(())
+}
+
+/// One object of an inline `NEWFUNC` whose contiguous grant was empty: a sparse slot, back
+/// to `init`, or the `new_function` call.
+struct SparseGrant {
+    bump: crate::asm::Bump,
+    object: Gpr,
+    cursor: Gpr,
+    /// The fast path's branch here.
+    branch: usize,
+    init: u64,
+}
+
+/// The cold paths of an inline `NEWFUNC` below the hot entry: its sparse grants and the
+/// `new_function` call the helper-only lowering makes, then the join.
+struct ColdFunc {
+    object: Gpr,
+    /// The boxed window values (the first `cells`), outside the argument registers.
+    boxed: [Gpr; 2],
+    cells: usize,
+    /// The code, spec and parent arguments.
+    constants: [u64; 3],
+    live_at_site: RegSet,
+    in_loop: bool,
+    clear_regs: RegSet,
+    clear_slots: Vec<u8>,
+    pc: u64,
+    helper: usize,
+    /// The fast path's branches straight to the call.
+    checks: Vec<usize>,
+    sparse: Vec<SparseGrant>,
+    join: u64,
+    exit: Option<u64>,
+}
+
+impl ColdFunc {
+    /// Emits the call and the sparse grants, and patches the fast path's branches to them
+    /// (backwards, as [`ColdAlloc`]).
+    fn emit(self, be: &mut Arm64<'_>) -> Result<(), AsmError> {
+        let ret = gpr(target::RET_GPR);
+        let live = be.cold_live(self.live_at_site, self.in_loop);
+        let result = if live.is_empty() { ret } else { TMP2 };
+        be.e.b(self.join).map_err(asm_error)?;
+        be.emit(enc::logical_imm(Logic::And, Width::X, self.object, result, PAYLOAD_MASK))?;
+        if let Some(exit) = self.exit {
+            be.e.b_cond(Cond::Eq, exit).map_err(asm_error)?;
+            be.emit(enc::cmp(Width::X, result, TMP, Shift::Lsl, 0))?;
+            be.imm(TMP, VALUE_MISSING)?;
+        }
+        let save_bytes = (8 * live.len()).next_multiple_of(16);
+        cold_frame(be, live, save_bytes, false)?;
+        if !live.is_empty() {
+            be.emit(enc::mov(Width::X, TMP2, ret))?;
+        }
+        be.call_addr(self.helper)?;
+        // `new_function(th, code, spec, parent, w0, w1)`; an absent window value is any value.
+        let args = target::ARG_GPRS;
+        for (index, &value) in self.boxed[..self.cells].iter().enumerate() {
+            be.emit(enc::mov(Width::X, gpr(args[4 + index]), value))?;
+        }
+        for (index, &constant) in self.constants.iter().enumerate() {
+            be.imm(gpr(args[1 + index]), constant)?;
+        }
+        be.emit(enc::mov(Width::X, gpr(args[0]), TH))?;
+        if live.len() % 2 != 0 {
+            be.emit(enc::ldst(IntMem::StrX, Gpr::ZR, Addr::Scaled(Gpr::SP, i64::from(save_bytes - 8))))?;
+        }
+        cold_frame(be, live, save_bytes, true)?;
+        clear_roots(be, self.clear_regs, &self.clear_slots);
+        be.emit(store_pc_base(TMP, BASE))?;
+        be.imm(TMP, self.pc)?;
+        for branch in self.checks {
+            be.patch_cold(branch)?;
+        }
+        let slow = be.e.addr();
+        for grant in self.sparse {
+            let bump = grant.bump;
+            inline_alloc_sparse(be, bump.bytes, bump.release, grant.object, grant.cursor, grant.init, slow)?;
+            be.patch_cold(grant.branch)?;
+        }
+        Ok(())
+    }
 }
 
 /// The helper-only allocation (backwards: call, arguments, then the state publication).
@@ -4292,7 +4587,7 @@ impl ColdAlloc {
         be.imm(TMP, self.pc)?;
 
         let slow = be.e.addr();
-        inline_alloc_sparse(be, &self.plan, self.object, self.cursor, self.init, slow)?;
+        inline_alloc_sparse(be, self.plan.bytes, self.plan.release, self.object, self.cursor, self.init, slow)?;
         be.patch_cold(self.branch)
     }
 }
@@ -4300,7 +4595,8 @@ impl ColdAlloc {
 /// Pops a sparse slot or takes the refill call when no free bit remains.
 fn inline_alloc_sparse(
     be: &mut Arm64<'_>,
-    plan: &InlineAlloc,
+    bytes: u64,
+    release: bool,
     object: Gpr,
     cursor_reg: Gpr,
     init: u64,
@@ -4310,19 +4606,19 @@ fn inline_alloc_sparse(
     // Keep the one-hot bit in TMP and the cursor (even LR) intact throughout.
     // Once both maps are updated, ctz(bit) is the slot index in the sparse word.
     be.e.b(init).map_err(asm_error)?;
-    if plan.bytes.is_power_of_two() {
+    if bytes.is_power_of_two() {
         be.emit(enc::add_shifted(
-            AddSub::Add, Width::X, object, TMP2, object, Shift::Lsl, plan.bytes.trailing_zeros(),
+            AddSub::Add, Width::X, object, TMP2, object, Shift::Lsl, bytes.trailing_zeros(),
         ))?;
     } else {
         be.emit(enc::mul3(enc::MulOp::Madd, Width::X, object, object, TMP, TMP2))?;
-        be.imm(TMP, plan.bytes)?;
+        be.imm(TMP, bytes)?;
     }
     be.emit(enc::data_reg1(enc::DataReg1::Clz, Width::X, object, object))?;
     be.emit(enc::data_reg1(enc::DataReg1::Rbit, Width::X, object, TMP))?;
     be.emit(enc::ldst(IntMem::LdrX, TMP2, at(cursor_reg, gc::Cursor::WORD_BASE_OFFSET)))?;
     for offset in [gc::Cursor::RELEASE_WORD_OFFSET, gc::Cursor::ALLOC_WORD_OFFSET] {
-        if offset == gc::Cursor::ALLOC_WORD_OFFSET || plan.release {
+        if offset == gc::Cursor::ALLOC_WORD_OFFSET || release {
             be.emit(enc::ldst(IntMem::StrX, object, at(TMP2, 0)))?;
             be.emit(enc::logical_reg(Logic::Orr, Width::X, object, object, TMP, Shift::Lsl, 0))?;
             be.emit(enc::ldst(IntMem::LdrX, object, at(TMP2, 0)))?;
