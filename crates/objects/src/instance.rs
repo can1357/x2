@@ -790,6 +790,34 @@ pub fn new(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
     Ok(instance.value(rt))
 }
 
+/// [`new`] with its first trailing fields set to `fields` (a native type's own state, such as
+/// a `datetime`'s), the others `UNBOUND`. For a type with exactly `N` trailing fields and no
+/// `__del__` (the native type itself) the allocation's size class and the field stores are
+/// constants; any other type (a subclass with more fields) goes through [`new`]. Runs no
+/// Python code.
+///
+/// # Panics
+/// When `ty` has fewer than `N` trailing fields.
+#[inline]
+pub fn new_with_fields<const N: usize>(rt: &mut Rt, ty: Gc<Type>, fields: [Value; N]) -> PyResult<Value> {
+    let instance = if trailing_fields(ty.layout()) == N && !ty.has_flags(TypeFlags::HAS_FINALIZER) {
+        let capacity = usize::from(capacity(rt, ty));
+        let size = size_of::<Instance>() + capacity * size_of::<Value>();
+        // SAFETY: as in `new`; `ty` has `N` trailing fields and no finalizer, as
+        // `alloc_uninit_fields` requires.
+        let instance = unsafe { rt.alloc_uninit_fields::<Instance, N>(ty, size)? };
+        instance.init_counts(capacity as u32, N as u16);
+        instance
+    } else {
+        Gc::<Instance>::downcast(new(rt, ty)?).expect("`new` makes an instance")
+    };
+    let slots = instance.fields();
+    for (index, value) in fields.into_iter().enumerate() {
+        slots.set(rt, index, value);
+    }
+    Ok(instance.value(rt))
+}
+
 /// [`new`] without registering the instance for finalization when `ty` has `__del__`: for a
 /// native type whose own `__del__` the caller knows has nothing to do for this instance
 /// ([`Rt::alloc_uninit_unfinalized`]).

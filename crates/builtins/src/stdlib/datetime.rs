@@ -17,7 +17,7 @@ use abi::{ObjKind, Value};
 use capi::datetime_fields as layout;
 use objects::number::BinOp;
 use objects::{
-    BuiltinType, Exc, Gc, InstanceLayout, MethodDef, PyResult, RichOp, Rt, Type, TypeFlags, call,
+    BuiltinType, Exc, Fields, Gc, InstanceLayout, MethodDef, PyResult, RichOp, Rt, Type, TypeFlags, call,
     compare, dict, instance, int, intern, mro, number, string, tuple, typeops,
 };
 use vm::{StateKey, TypeKey, VmThread};
@@ -279,11 +279,15 @@ fn utc(rt: &Rt) -> Value {
     singleton(rt, &UTC)
 }
 
+/// The trailing fields of a datetime object (`capi::datetime_fields`): looked up once by a
+/// caller that reads or writes several.
+fn object_fields(rt: &Rt, object: Value) -> Fields {
+    rt.fields(object).expect("datetime objects have fields")
+}
+
 /// Field `index` of a datetime object (`capi::datetime_fields`).
 fn field(rt: &Rt, object: Value, index: usize) -> Value {
-    rt.fields(object)
-        .expect("datetime objects have fields")
-        .get(index)
+    object_fields(rt, object).get(index)
 }
 
 /// Stores field `index` of a datetime object.
@@ -330,10 +334,11 @@ fn time_tzinfo(rt: &Rt, object: Value) -> Value {
 
 /// The fields of a `timedelta`.
 fn read_delta(rt: &Rt, object: Value) -> Delta {
+    let fields = object_fields(rt, object);
     Delta {
-        days: int_field(rt, object, layout::DELTA_DAYS) as i32,
-        seconds: int_field(rt, object, layout::DELTA_SECONDS) as i32,
-        us: int_field(rt, object, layout::DELTA_MICROSECONDS) as i32,
+        days: fields.get(layout::DELTA_DAYS).as_int() as i32,
+        seconds: fields.get(layout::DELTA_SECONDS).as_int() as i32,
+        us: fields.get(layout::DELTA_MICROSECONDS).as_int() as i32,
     }
 }
 
@@ -406,9 +411,9 @@ fn allocate(rt: &mut Rt, class: Gc<Type>) -> PyResult<Value> {
 /// A `date` instance of `class` with unchecked fields (`date_from_pickle`, normalized
 /// results).
 fn alloc_date(rt: &mut Rt, class: Gc<Type>, year: i32, month: i32, day: i32) -> PyResult<Value> {
-    let object = allocate(rt, class)?;
-    set_field(rt, object, layout::DATE, small(layout::pack_date(year, month, day)));
-    Ok(object)
+    const { assert!(layout::DATE == 0 && layout::DATE_HASH == 1 && layout::DATE_FIELDS == 2) };
+    let date = small(layout::pack_date(year, month, day));
+    instance::new_with_fields(rt, class, [date, Value::UNBOUND])
 }
 
 /// `new_date_ex`: checked fields.
@@ -425,11 +430,18 @@ fn alloc_datetime(
     clock: Clock,
     tzinfo: Value,
 ) -> PyResult<Value> {
-    let object = allocate(rt, class)?;
-    set_field(rt, object, layout::DATE, small(layout::pack_date(year, month, day)));
-    set_field(rt, object, layout::DATETIME_TIME, small(clock.pack()));
-    set_field(rt, object, layout::DATETIME_TZINFO, tzinfo);
-    Ok(object)
+    // (`DATE_HASH` lies between the date and the time.)
+    const {
+        assert!(
+            layout::DATE == 0
+                && layout::DATE_HASH == 1
+                && layout::DATETIME_TIME == 2
+                && layout::DATETIME_TZINFO == 3
+                && layout::DATETIME_FIELDS == 4
+        );
+    };
+    let date = small(layout::pack_date(year, month, day));
+    instance::new_with_fields(rt, class, [date, Value::UNBOUND, small(clock.pack()), tzinfo])
 }
 
 /// `new_datetime_ex2`: checked fields and tzinfo.
@@ -448,10 +460,10 @@ fn new_datetime(
 
 /// A `time` instance of `class` with unchecked fields.
 fn alloc_time(rt: &mut Rt, class: Gc<Type>, clock: Clock, tzinfo: Value) -> PyResult<Value> {
-    let object = allocate(rt, class)?;
-    set_field(rt, object, layout::TIME, small(clock.pack()));
-    set_field(rt, object, layout::TIME_TZINFO, tzinfo);
-    Ok(object)
+    const {
+        assert!(layout::TIME == 0 && layout::TIME_TZINFO == 1 && layout::TIME_HASH == 2 && layout::TIME_FIELDS == 3);
+    };
+    instance::new_with_fields(rt, class, [small(clock.pack()), tzinfo, Value::UNBOUND])
 }
 
 /// `new_time_ex2`: checked fields and tzinfo.
@@ -558,11 +570,16 @@ fn new_delta_in(
             return Ok(zero);
         }
     }
-    let object = allocate(rt, class)?;
-    set_field(rt, object, layout::DELTA_DAYS, small(days));
-    set_field(rt, object, layout::DELTA_SECONDS, small(seconds));
-    set_field(rt, object, layout::DELTA_MICROSECONDS, small(us));
-    Ok(object)
+    const {
+        assert!(
+            layout::DELTA_DAYS == 0
+                && layout::DELTA_SECONDS == 1
+                && layout::DELTA_MICROSECONDS == 2
+                && layout::DELTA_HASH == 3
+                && layout::DELTA_FIELDS == 4
+        );
+    };
+    instance::new_with_fields(rt, class, [small(days), small(seconds), small(us), Value::UNBOUND])
 }
 
 /// `new_delta(d, s, us, 1)`: an exact `timedelta`.

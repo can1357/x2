@@ -852,6 +852,7 @@ impl Interpreter {
     }
 
     /// The type registered under a shared key.
+    #[inline]
     pub fn registered_type(&self, key: &'static TypeKey) -> Option<Gc<Type>> {
         let value = *self.types.get(key.slot()?)?;
         if value.is_none() {

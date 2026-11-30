@@ -301,8 +301,10 @@ fn datetime_tzname(rt: &mut Rt, this: Value) -> PyResult<Value> {
 /// `add_datetime_timedelta`: `dt + factor * delta` as an instance of `type(dt)` with `dt`'s
 /// tzinfo and fold 0.
 pub(super) fn add_delta(rt: &mut Rt, dt: Value, delta: Delta, factor: i64) -> PyResult<Value> {
-    let date = read_date(rt, dt);
-    let clock = read_datetime_clock(rt, dt);
+    let fields = object_fields(rt, dt);
+    let date = layout::unpack_date(fields.get(layout::DATE).as_int());
+    let clock = Clock::unpack(fields.get(layout::DATETIME_TIME).as_int());
+    let tzinfo = fields.get(layout::DATETIME_TZINFO);
     let Some((date, clock)) = shift(
         date,
         clock,
@@ -312,7 +314,6 @@ pub(super) fn add_delta(rt: &mut Rt, dt: Value, delta: Delta, factor: i64) -> Py
     ) else {
         return Err(rt.raise(Exc::OverflowError, RANGE_ERROR));
     };
-    let tzinfo = datetime_tzinfo(rt, dt);
     let class = rt.type_of(dt);
     let datetime = registered(rt, &DATETIME_TYPE);
     if class == datetime {
