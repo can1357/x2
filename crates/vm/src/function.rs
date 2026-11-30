@@ -380,12 +380,13 @@ fn prepare_cold(vm: &mut VmThread, function: Gc<Function>) -> PyResult<()> {
 /// class member (`METHOD` too) keeps the positional arity: Python code passes its receiver
 /// first.
 fn receiver_arity(code: &Code) -> u16 {
-    let simple = !code.is_resumable()
-        && !code.has_flags(CodeFlags::JS_ARGUMENTS)
-        && code.kwonly() == 0
-        && code.param_base() == 0
-        && !code.has_flags(CodeFlags::VARARGS)
-        && !code.has_flags(CodeFlags::VARKEYWORDS);
+    const BLOCKING: u32 = CodeFlags::GENERATOR.bits()
+        | CodeFlags::COROUTINE.bits()
+        | CodeFlags::ASYNC_GENERATOR.bits()
+        | CodeFlags::JS_ARGUMENTS.bits()
+        | CodeFlags::VARARGS.bits()
+        | CodeFlags::VARKEYWORDS.bits();
+    let simple = code.flags() & BLOCKING == 0 && code.kwonly() == 0 && code.param_base() == 0;
     match u16::try_from(code.argcount()) {
         Ok(arity) if simple && arity != NO_FAST_ARITY => arity,
         _ => NO_FAST_ARITY,
@@ -419,17 +420,63 @@ pub fn new(
     globals: Value,
     builtins: Value,
 ) -> PyResult<Gc<Function>> {
-    let doc = code::function_doc(vm, code)?;
+    // Most code has no docstring: `None` without the call.
+    let doc = if code.docstring_index() == code::NO_DOCSTRING {
+        Value::NONE
+    } else {
+        code::function_doc(vm, code)?
+    };
     let version = vm.new_function_version();
     let function = rooted(vm, 2, |vm, roots| {
         let rt = &mut vm.rt;
         roots.set(0, code.value(rt));
         roots.set(1, doc);
         let ty = rt.ty(BuiltinType::Function);
-        // SAFETY: every member is written below, before anything allocates or traces it.
-        unsafe { rt.alloc_uninit::<Function>(ty, size_of::<Function>()) }
+        // SAFETY: every member is written below, before anything allocates or traces it;
+        // `function` has its `__dict__` field alone and no finalizer (`init`).
+        unsafe { rt.alloc_uninit_fields::<Function, 1>(ty, size_of::<Function>()) }
     })?;
     // Nothing below allocates, so the half-built function is never traced in between.
+    fill(vm, function, (code, globals, builtins), doc, version);
+    notify(vm, FunctionEvent::Create, function, Value::UNBOUND);
+    Ok(function)
+}
+
+/// [`new`] for callers that must not collect (the interpreter's fast handler variants, trace
+/// helpers): `None`, having made nothing visible, unless the heap grants the object without
+/// collecting, `code` has no docstring and no function watcher would run.
+#[inline]
+pub fn try_new(vm: &mut VmThread, code: Gc<Code>, globals: Value, builtins: Value) -> Option<Gc<Function>> {
+    if code.docstring_index() != code::NO_DOCSTRING || vm.function_watch_hook().is_some() {
+        return None;
+    }
+    let rt = &mut vm.rt;
+    let ty = rt.ty(BuiltinType::Function);
+    debug_assert!(objects::instance::trailing_fields(ty.layout()) == 1);
+    // The content, then the `__dict__` field (`init`).
+    let fields = objects::layout::fields_offset(size_of::<Function>());
+    let header = rt
+        .heap_mut()
+        .try_alloc_granted(ObjKind::Function, ty.as_ptr().cast(), fields + size_of::<Value>())?;
+    // SAFETY: a fresh, zeroed object with room for the field.
+    unsafe { header.byte_add(fields).cast::<Value>().write(Value::UNBOUND) };
+    // SAFETY: freshly allocated with family `Function`.
+    let function = unsafe { Gc::<Function>::from_header(header) };
+    let version = vm.new_function_version();
+    fill(vm, function, (code, globals, builtins), Value::NONE, version);
+    Some(function)
+}
+
+/// Writes every member of the fresh `function` [`new`] or [`try_new`] allocated. Allocates
+/// nothing, so the half-built function is never traced in between.
+#[inline(always)]
+fn fill(
+    vm: &mut VmThread,
+    function: Gc<Function>,
+    (code, globals, builtins): (Gc<Code>, Value, Value),
+    doc: Value,
+    version: u32,
+) {
     function.link_code(code);
     function.version.set(version);
     function.shown_code.set(None);
@@ -458,8 +505,6 @@ pub fn new(
     function
         .type_params
         .set(rt, function, rt.shared().consts.empty_tuple);
-    notify(vm, FunctionEvent::Create, function, Value::UNBOUND);
-    Ok(function)
 }
 
 /// `globals['__name__']`, the module of a function [`new`] makes. The entry index is cached

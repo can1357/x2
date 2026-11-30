@@ -71,6 +71,20 @@ pub fn init(rt: &mut Rt) {
     );
 }
 
+/// [`new`] for callers that must not collect (the interpreter's fast handler variants):
+/// `None`, having made nothing visible, unless the heap grants the cell without collecting.
+#[inline(always)]
+pub fn try_new(rt: &mut Rt, contents: Value) -> Option<Gc<ClosureCell>> {
+    let ty = rt.ty(BuiltinType::Cell);
+    let header = rt
+        .heap_mut()
+        .try_alloc_granted(ObjKind::Cell, ty.as_ptr().cast(), size_of::<ClosureCell>())?;
+    // SAFETY: a fresh, zeroed cell.
+    let cell = unsafe { Gc::<ClosureCell>::from_header(header) };
+    set(rt, cell, contents);
+    Some(cell)
+}
+
 /// A new cell holding `contents` (`UNBOUND` for an empty cell).
 pub fn new(rt: &mut Rt, contents: Value) -> PyResult<Gc<ClosureCell>> {
     let ty = rt.ty(BuiltinType::Cell);

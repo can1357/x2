@@ -98,8 +98,14 @@ fn store(rt: &Rt, tuple: Gc<Tuple>, index: usize, value: Value) {
 
 /// Copies already rooted values into a new exact tuple, canonicalising the empty case.
 pub fn from_slice(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
-    if values.is_empty() {
-        return Ok(rt.shared.get_mut().consts.empty_tuple);
+    // Closures and pairs: a constant size, whose size class and copy fold.
+    match *values {
+        [] => return Ok(rt.shared.get_mut().consts.empty_tuple),
+        [a] => return from_array(rt, [a]),
+        [a, b] => return from_array(rt, [a, b]),
+        [a, b, c] => return from_array(rt, [a, b, c]),
+        [a, b, c, d] => return from_array(rt, [a, b, c, d]),
+        _ => {}
     }
     let count = values.len();
     let size = content_size(rt, count)?;
@@ -113,6 +119,55 @@ pub fn from_slice(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
     unsafe {
         (&raw mut (*result.as_ptr()).len).write(Cell::new(count));
         copy_values(values.as_ptr(), items, count);
+    }
+    rt.barrier(result);
+    Ok(result.value(rt))
+}
+
+/// [`from_slice`] of one to four values for callers that must not collect: `None`, having
+/// made nothing visible, unless the heap grants the tuple without collecting.
+#[inline(always)]
+pub fn try_from_slice(rt: &mut Rt, values: &[Value]) -> Option<Value> {
+    match *values {
+        [a] => try_from_array(rt, [a]),
+        [a, b] => try_from_array(rt, [a, b]),
+        [a, b, c] => try_from_array(rt, [a, b, c]),
+        [a, b, c, d] => try_from_array(rt, [a, b, c, d]),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn try_from_array<const N: usize>(rt: &mut Rt, values: [Value; N]) -> Option<Value> {
+    let ty = rt.ty(BuiltinType::Tuple);
+    let size = size_of::<Tuple>() + N * size_of::<Value>();
+    let header = rt.heap_mut().try_alloc_granted(abi::ObjKind::Tuple, ty.as_ptr().cast(), size)?;
+    // SAFETY: a fresh zeroed exact tuple with room for `N` items after the length.
+    let result = unsafe { Gc::<Tuple>::from_header(header) };
+    let items = result.as_ptr().wrapping_add(1).cast::<Value>();
+    // SAFETY: as above.
+    unsafe {
+        (&raw mut (*result.as_ptr()).len).write(Cell::new(N));
+        items.cast::<[Value; N]>().write(values);
+    }
+    rt.barrier(result);
+    Some(result.value(rt))
+}
+
+/// [`from_slice`] of `N` values, out of line per length.
+#[inline(never)]
+fn from_array<const N: usize>(rt: &mut Rt, values: [Value; N]) -> PyResult<Value> {
+    let size = size_of::<Tuple>() + N * size_of::<Value>();
+    let ty = rt.ty(BuiltinType::Tuple);
+    // The caller roots the values (`from_slice`); the collector does not move them.
+    // SAFETY: the length and every item, all the content the trace and size functions read,
+    // are written below before anything can allocate.
+    let result: Gc<Tuple> = unsafe { rt.alloc_uninit(ty, size)? };
+    let items = result.as_ptr().wrapping_add(1).cast::<Value>();
+    // SAFETY: fresh object with room for `N` items after the length.
+    unsafe {
+        (&raw mut (*result.as_ptr()).len).write(Cell::new(N));
+        items.cast::<[Value; N]>().write(values);
     }
     rt.barrier(result);
     Ok(result.value(rt))

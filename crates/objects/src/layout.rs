@@ -497,6 +497,7 @@ pub const fn fields_offset(content_size: usize) -> usize {
 }
 
 /// Total allocation size for `content_size` bytes of content plus `fields` fields.
+#[inline]
 fn object_size(content_size: usize, fields: usize) -> Option<usize> {
     content_size
         .checked_next_multiple_of(size_of::<Value>())?
@@ -641,6 +642,47 @@ impl Rt {
         }
         // SAFETY: forwarded caller contract.
         unsafe { self.alloc_uninit_with_fields(ty, size) }
+    }
+
+    /// [`Rt::alloc_uninit`] of a type the caller knows to have `FIELDS` trailing fields and no
+    /// `__del__` (an exact builtin with a `__dict__` field, such as `function`): with a
+    /// constant `size` the total, its size class and the field stores fold at compile time.
+    ///
+    /// # Safety
+    /// As [`Rt::alloc_uninit`].
+    #[inline(always)]
+    pub unsafe fn alloc_uninit_fields<T: HeapObject, const FIELDS: usize>(
+        &mut self,
+        ty: Gc<Type>,
+        size: usize,
+    ) -> PyResult<Gc<T>> {
+        debug_assert!(
+            crate::instance::trailing_fields(ty.layout()) == FIELDS
+                && !ty.has_flags(TypeFlags::HAS_FINALIZER)
+                && ty.layout().kind == Some(T::KIND),
+            "not a {FIELDS}-field type without a finalizer"
+        );
+        let Some(total) = object_size(size, FIELDS) else {
+            return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
+        };
+        // SAFETY: forwarded caller contract; the fields are initialised below.
+        let object = unsafe {
+            self.shared
+                .get_mut()
+                .heap
+                .alloc_uninit(T::KIND, ty.as_ptr().cast(), total)
+        };
+        let Ok(object) = object else {
+            return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
+        };
+        // SAFETY: the object was just allocated with room for `FIELDS` values there.
+        let start = unsafe { object.byte_add(fields_offset(size)) }.cast::<Value>();
+        for index in 0..FIELDS {
+            // SAFETY: as above.
+            unsafe { start.add(index).write(Value::UNBOUND) };
+        }
+        // SAFETY: freshly allocated with family `T::KIND`.
+        Ok(unsafe { Gc::from_header(object) })
     }
 
     /// [`Rt::alloc_uninit`] of a type with trailing fields or a finalizer, out of line.

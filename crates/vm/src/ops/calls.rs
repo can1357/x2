@@ -2957,10 +2957,41 @@ pub unsafe fn CALL_EX(st: &mut St, o: impl Operands) -> Ctl {
 pub unsafe fn MAKE_FUNCTION(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: B and C index verified code/spec constants.
     let (code, spec) = unsafe { (st.k(o.b()), st.k(o.c())) };
-    let value = slow!(st, o, make_function(st.th, code, spec));
+    // SAFETY: the running thread and frame; the spec's window is verified.
+    let value = match unsafe { try_make_function(st.th, st.base, code, spec) } {
+        Some(value) => value,
+        None => slow!(st, o, make_function(st.th, code, spec)),
+    };
     // SAFETY: A is a register and no input is overwritten before success.
     unsafe { st.w(o.a(), value) };
     Ctl::Next
+}
+
+/// [`make_function`] of a closure without optional inputs and with at most four cells when
+/// the heap grants both objects without collecting (any handler variant may run it); `None`,
+/// having made nothing reachable, otherwise.
+///
+/// # Safety
+/// `th` is the running thread and `base` its frame, which holds the verified spec window.
+#[inline(always)]
+unsafe fn try_make_function(th: *mut Thread, base: *mut Value, code: Value, spec: Value) -> Option<Value> {
+    // SAFETY: caller contract; nothing below collects or raises.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let spec = code::function_spec(spec);
+    if !spec.inputs.is_empty() || spec.cells > 4 {
+        return None;
+    }
+    let code = Gc::<Code>::downcast(code)?;
+    // SAFETY: the running frame has a function.
+    let parent = unsafe { frame_function(frame::header(base, FUNC_SLOT)) };
+    let function = function::try_new(vm, code, parent.globals(), parent.builtins())?;
+    if spec.cells != 0 {
+        // SAFETY: the verified window holds exactly the child's closure cells.
+        let cells = unsafe { slice::from_raw_parts(base.add(spec.base as usize), spec.cells as usize) };
+        let closure = tuple::try_from_slice(&mut vm.rt, cells)?;
+        function::init_field(&vm.rt, function, FunctionField::Closure, closure);
+    }
+    Some(function.value(&vm.rt))
 }
 
 /// `MAKE_CELL`: replaces the slot with a new empty or KEEP-initialized cell.
@@ -2993,7 +3024,12 @@ pub unsafe fn MAKE_CELL(st: &mut St, o: impl Operands) -> Ctl {
         // SAFETY: KEEP uses the verified contents of A as they are, including UNBOUND.
         _ => unsafe { st.r(o.a()) },
     };
-    let value = slow!(st, o, make_cell(st.th, contents));
+    // SAFETY: handler bodies receive the running thread.
+    let value = match cell::try_new(unsafe { Rt::from_thread(st.th) }, contents) {
+        // SAFETY: as above.
+        Some(cell) => cell.value(unsafe { Rt::from_thread_ref(st.th) }),
+        None => slow!(st, o, make_cell(st.th, contents)),
+    };
     // SAFETY: A is a register; the old value remains intact on failure.
     unsafe { st.w(o.a(), value) };
     Ctl::Next
@@ -3097,12 +3133,16 @@ pub unsafe extern "C" fn make_function(th: *mut Thread, code: Value, spec: Value
         return Value::ERR.to_bits();
     };
     let mut offset = spec.base as usize;
-    for (flag, field) in [
-        (FunctionInputs::DEFAULTS, FunctionField::Defaults),
-        (FunctionInputs::KWDEFAULTS, FunctionField::KwDefaults),
-        (FunctionInputs::ANNOTATE, FunctionField::Annotate),
-        (FunctionInputs::TYPE_PARAMS, FunctionField::TypeParams),
-    ] {
+    // Most closures take no optional inputs.
+    let inputs = if spec.inputs.is_empty() { [].as_slice() } else {
+        [
+            (FunctionInputs::DEFAULTS, FunctionField::Defaults),
+            (FunctionInputs::KWDEFAULTS, FunctionField::KwDefaults),
+            (FunctionInputs::ANNOTATE, FunctionField::Annotate),
+            (FunctionInputs::TYPE_PARAMS, FunctionField::TypeParams),
+        ].as_slice()
+    };
+    for &(flag, field) in inputs {
         if spec.inputs.contains(flag) {
             // SAFETY: each present flag consumes one verified input slot.
             let value = unsafe { vm.rt.th.base.add(offset).read() };

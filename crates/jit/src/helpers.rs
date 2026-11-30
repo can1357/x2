@@ -3702,6 +3702,19 @@ unsafe extern "C" fn make_function(
     let spec = vm::code::function_spec(Value::int(spec).expect("MAKE_FUNCTION spec constant"));
     // A native-stack array: the conservative scan keeps the window alive.
     let window = [w0, w1];
+    // A closure without optional inputs, when the heap grants both objects at once.
+    if spec.inputs.is_empty()
+        && let Some(function) = vm::function::try_new(vm, code, parent.globals(), parent.builtins())
+    {
+        let cells = spec.cells as usize;
+        if cells == 0 {
+            return function.value(&vm.rt).to_bits();
+        }
+        if let Some(closure) = tuple::try_from_slice(&mut vm.rt, &window[..cells]) {
+            vm::function::init_field(&vm.rt, function, vm::function::FunctionField::Closure, closure);
+            return function.value(&vm.rt).to_bits();
+        }
+    }
     let Ok(function) = vm::function::new(vm, code, parent.globals(), parent.builtins()) else {
         return Value::ERR.to_bits();
     };
