@@ -510,6 +510,7 @@ impl Compiler {
             if start.parent.is_none() && start.kind == AnchorKind::Loop {
                 let _ = trace.int_slots.set(int_slots(ir, start.code.framesize()));
                 let _ = trace.carried_slots.set(carried_slots(ir, start.code.framesize()));
+                let _ = trace.item_slots.set(item_slots(ir, start.code.framesize()));
             }
             // A return link's tail snapshot lies in the caller's code.
             trace.tail_code.set(tail_code);
@@ -633,6 +634,74 @@ fn carried_slots(ir: &IrBuf, framesize: usize) -> Box<[crate::trace::CarriedSlot
             slots.push(crate::trace::CarriedSlot {
                 slot: ins.op1,
                 loaded: ins.t.base(),
+                exit: exit as u32,
+            });
+        }
+    }
+    slots.into_boxed_slice()
+}
+
+/// The type checks of the pre-roll of `ir` (a type-checked `SLOAD`, a guarded `UNBOX` of any
+/// value) whose checked value a frame slot below `framesize` holds when the check fails, each
+/// as that slot, the checked type and the check's exit in the loop frame: a loop's item (an
+/// array item, an untyped slot) or invariant whose type is the same at every pass of one run
+/// of the loop but may differ from the run the trace recorded. Recurrences are included
+/// too. Empty without `LOOP`.
+fn item_slots(ir: &IrBuf, framesize: usize) -> Box<[crate::trace::CarriedSlot]> {
+    use crate::ir::ops::{SLOAD_INTS, SLOAD_TYPECHECK, UNBOX_INTS};
+    use crate::ir::IrRef;
+    let refs: Vec<IrRef> = ir.inst_refs().collect();
+    let Some(loop_ref) = refs.iter().copied().find(|&r| ir.op(r) == IrOp::LOOP) else {
+        return Box::default();
+    };
+    let mut slots: Vec<crate::trace::CarriedSlot> = Vec::new();
+    for &guard in refs.iter().take_while(|&&r| r < loop_ref) {
+        let ins = ir.ins(guard);
+        // The checked value and its type: a type-checked load of a slot, or a guarded unbox
+        // of any value (an untyped slot load, an array item).
+        // (An `int` check that takes a bool too has no single type to compare with.)
+        let (value, checked) = match ins.op() {
+            IrOp::SLOAD if ins.op2 & (SLOAD_TYPECHECK | SLOAD_INTS) == SLOAD_TYPECHECK => {
+                (guard, ins.t.base())
+            }
+            IrOp::UNBOX if ins.t.is_guard() && ins.op2 & UNBOX_INTS == 0 => {
+                (ins.ref1(), ins.t.base())
+            }
+            _ => continue,
+        };
+        // The guard's snapshot: the last one that starts at or before it.
+        let Some(exit) = ir.snaps().iter().rposition(|snap| snap.ins <= guard) else {
+            continue;
+        };
+        if ir.snaps()[exit].depth != 0 {
+            continue;
+        }
+        let entries = ir.snap_entries(exit as u32);
+        // (A generator marker's value is a generator, never a checked value; a marker that
+        // shares the slot only makes the load's slot look written.)
+        let data = || {
+            entries
+                .iter()
+                .filter(|entry| !entry.is_store() && !entry.is_frame() && !entry.is_norestore())
+        };
+        // A frame slot that holds the value when the guard fails: one the snapshot writes it
+        // to, else the slot it was loaded from while the snapshot leaves that slot alone.
+        let slot = data().find(|entry| entry.value() == value).map(|entry| entry.slot()).or_else(|| {
+            let load = ir.ins(value);
+            (!value.is_const()
+                && load.op() == IrOp::SLOAD
+                && data().all(|entry| entry.slot() != u32::from(load.op1)))
+            .then_some(u32::from(load.op1))
+        });
+        let Some(slot) = slot.and_then(|slot| u16::try_from(slot).ok()) else {
+            continue;
+        };
+        if usize::from(slot) < framesize
+            && !slots.iter().any(|known| known.exit == exit as u32 && known.slot == slot)
+        {
+            slots.push(crate::trace::CarriedSlot {
+                slot,
+                loaded: checked,
                 exit: exit as u32,
             });
         }

@@ -175,6 +175,56 @@ fn alternating_accumulator_types_retrain_a_loop_once() {
     assert!(!log.contains("blacklist"), "an anchor was given up:\n{log}");
 }
 
+/// The lines retiring a trace because a loop's item changed type.
+fn item_retyped(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|line| line.contains("retire trace") && line.contains("a loop's item changed type"))
+        .collect()
+}
+
+/// Whether `log` ends with a live root loop trace at `name`, and the loop's root was retired
+/// before it (the retraining).
+fn retrained_root(log: &str, name: &str) -> bool {
+    let marker = format!(" Loop at {name} pc ");
+    let roots: Vec<&str> = log
+        .lines()
+        .filter(|line| line.starts_with("[jit] summary trace ") && line.contains(&marker))
+        .collect();
+    roots.iter().any(|root| !root.contains("(retired)"))
+        && log.lines().any(|line| {
+            line.starts_with("[jit] summary trace ")
+                && line.contains(&format!(" Loop (retired) at {name} pc "))
+        })
+}
+
+/// Loops whose items (an array's or list's, unpacked from `enumerate`, fed to `sum` by a
+/// generator) or invariant factor are ints in their first runs and floats from then on are
+/// retrained once each and end on a live root recorded on floats, instead of running every
+/// pass through the old root's failing check and a side trace. A loop given int and float
+/// lists in turn is retrained at most once. No anchor is given up.
+#[test]
+fn a_loop_whose_items_changed_type_is_retrained_once() {
+    let program = data!("jit_shape_item_retyped.py");
+    let (out, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
+    assert_eq!(out, "666666.6666666666 666666.6666666666 2000000.0 1333000.0\n");
+    let retrained = item_retyped(&log).len();
+    assert!((3..=4).contains(&retrained), "`fed`, `plain`, `weighted` once, `flipping` at most once:\n{log}");
+    for name in ["fed.<locals>.<genexpr>", "plain", "weighted.<locals>.<genexpr>"] {
+        assert!(retrained_root(&log, name), "`{name}` was not retrained:\n{log}");
+    }
+    assert!(!log.contains("blacklist"), "an anchor was given up:\n{log}");
+
+    let program = data!("jit_shape_item_retyped.js");
+    let (out, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
+    assert_eq!(out, "666666.6666666666 999500 1333000\n");
+    let retrained = item_retyped(&log).len();
+    assert!((2..=3).contains(&retrained), "`total`, `scaled` once, `flipping` at most once:\n{log}");
+    for name in ["total", "scaled"] {
+        assert!(retrained_root(&log, name), "`{name}` was not retrained:\n{log}");
+    }
+    assert!(!log.contains("blacklist"), "an anchor was given up:\n{log}");
+}
+
 /// Predicating immediate products must not turn JS multiplication into integer multiplication
 /// modulo 2^32, erase negative zero, or skip effects on an early bounds/overflow exit.
 #[test]

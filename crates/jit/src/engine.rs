@@ -4192,6 +4192,20 @@ impl Engine {
             // the start). Retrained instead, once per anchor: a type that changes again
             // gets the side trace, so alternating types cannot keep recording.
             self.retrain(&trace, Abort("a loop-carried slot changed type"));
+        } else if hot
+            && trace.kind == AnchorKind::Loop
+            && trace.parent.is_none()
+            && !self.state.borrow().retires.contains_key(&anchor.addr())
+            // SAFETY: restore published the loop frame at the trace's BASE.
+            && unsafe { item_retyped(&trace, exitno, state.base()) }
+        {
+            // The loop runs over items of another type than its recording saw (ints in the
+            // first run, floats from then on): the pre-roll's check fails at every pass,
+            // and a side trace there would run each iteration and link back to the failing
+            // root (spectral-norm's `sum(u_j / f(i, j) for j, u_j in enumerate(u))`: 4.4 ns
+            // per item against 1.45 ns recorded on floats). Retrained once per anchor, as a
+            // carried slot is: items whose type varies again get side traces.
+            self.retrain(&trace, Abort("a loop's item changed type"));
         } else if no_progress {
             if start_chain && counter.get() >= hotexit {
                 self.start_side(vm, &trace, exitno, snapshot, resume, (true, event));
@@ -5346,12 +5360,39 @@ pub(crate) fn anchorless(code: Gc<Code>, offset: u32) -> bool {
 /// # Safety
 /// `base` is the loop frame's BASE, restored by this exit.
 unsafe fn carried_retyped(trace: &Trace, exitno: u32, base: *mut Value) -> bool {
-    trace.carried_slots.get().is_some_and(|slots| {
-        slots.iter().filter(|carried| carried.exit == exitno).any(|carried| {
+    // SAFETY: forwarded caller contract.
+    unsafe { retyped(trace.carried_slots.get().map(|slots| &**slots), exitno, base) }
+}
+
+/// Whether exit `exitno` of the root loop `trace` is the type check, before the loop, of a
+/// slot it had not written yet ([`Trace::item_slots`]: a loop's item read at the header)
+/// which now holds a value of another type: this run of the loop has items of another type
+/// than the recorded run (ints, then floats), and the check fails at every pass of it. As
+/// for [`carried_retyped`], not an `int` slot holding a big int.
+///
+/// # Safety
+/// `base` is the loop frame's BASE, restored by this exit.
+unsafe fn item_retyped(trace: &Trace, exitno: u32, base: *mut Value) -> bool {
+    // SAFETY: forwarded caller contract.
+    unsafe { retyped(trace.item_slots.get().map(|slots| &**slots), exitno, base) }
+}
+
+/// Whether one of `slots` checked at exit `exitno` holds a value of another type than it
+/// checks.
+///
+/// # Safety
+/// `base` is the loop frame's BASE, restored by this exit.
+unsafe fn retyped(
+    slots: Option<&[crate::trace::CarriedSlot]>,
+    exitno: u32,
+    base: *mut Value,
+) -> bool {
+    slots.is_some_and(|slots| {
+        slots.iter().filter(|checked| checked.exit == exitno).any(|checked| {
             // SAFETY: caller contract; the slot is below the loop frame's size.
-            let value = unsafe { base.add(usize::from(carried.slot)).read() };
-            crate::record::value_type(value) != carried.loaded
-                && !(carried.loaded == crate::ir::IrType::INT && value.is_bigint())
+            let value = unsafe { base.add(usize::from(checked.slot)).read() };
+            crate::record::value_type(value) != checked.loaded
+                && !(checked.loaded == crate::ir::IrType::INT && value.is_bigint())
         })
     })
 }

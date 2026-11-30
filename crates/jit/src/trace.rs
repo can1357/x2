@@ -662,6 +662,13 @@ pub struct Trace {
     /// type than the trace loads when its type check's exit turns hot retires the root once
     /// for retraining.
     pub carried_slots: core::cell::OnceCell<Box<[CarriedSlot]>>,
+    /// The frame slots whose type a root loop trace checks before its loop and before writing
+    /// them (a loop's item: a typed `SLOAD`, or an `UNBOX` of an untyped one; recurrences
+    /// too), set by `jit::compile`: when
+    /// such a check's exit turns hot on a value of another type (the items of this run of the
+    /// loop are floats, the recording's were ints), the root is retired once per anchor for
+    /// retraining, as for [`Self::carried_slots`].
+    pub item_slots: core::cell::OnceCell<Box<[CarriedSlot]>>,
     /// The fast-entry slot of a root trace (`None` for side traces): its `untimed` count is
     /// the entries still to run without timing (the trace proved itself), made by the
     /// anchor without calling the engine (docs/contracts/jit.md §10.7).
@@ -715,8 +722,9 @@ pub struct Trace {
     pub(crate) recorded_extent: Cell<(u32, u32)>,
 }
 
-/// A frame slot a root loop trace carries around its loop as a recurrence on itself
-/// ([`Trace::carried_slots`]).
+/// A frame slot whose type a root loop trace checks before its loop: one it carries around
+/// its loop as a recurrence on itself ([`Trace::carried_slots`]) or another one it loads
+/// there ([`Trace::item_slots`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CarriedSlot {
     /// The slot, relative to the loop frame's BASE.
@@ -845,6 +853,7 @@ impl Trace {
             iter_slot: core::cell::OnceCell::new(),
             int_slots: core::cell::OnceCell::new(),
             carried_slots: core::cell::OnceCell::new(),
+            item_slots: core::cell::OnceCell::new(),
             slot: None,
             tail: Cell::new(None),
             link_poll_target: Cell::new(None),

@@ -891,8 +891,17 @@ module.
   `SLOAD` in the trace checks; the check's exit is the snapshot of that `SLOAD` (up to
   it the trace has not written the slot, so the frame holds the header's value). A slot
   the body fills from elsewhere at every pass (a loop's item, whose type may differ from
-  one pass to the next) is no carried slot and never retrains; an `int` slot holding a big
-  int stays with the wide-int rule above. Without the rule the exit grew a side trace that
+  one pass to the next) is no carried slot; an `int` slot holding a big int stays with the
+  wide-int rule above. A loop's item or invariant retrains the same way (`retire trace N:
+  a loop's item changed type`) when the hot exit is a type check of the pre-roll
+  (`Trace::item_slots`: a type-checked `SLOAD`, or a guarded `UNBOX` of any value, whose
+  checked value a frame slot holds at the exit, the snapshot's or the load's own) and that
+  slot now holds another type: one run of the loop over ints, the next runs over floats
+  (spectral-norm's `sum(u_j / f(i, j) for j, u_j in enumerate(u))`: 4.4 ns per item
+  through the side trace, 1.45 ns retrained; `for x in a: s += x / 3` 5.8 ns against
+  0.84 ns; a JS `s += a[i] / 3` 6.8 ns against 1.25 ns). Items whose type varies from pass
+  to pass fail their check inside the loop body, rarely the pre-roll's, and keep side
+  traces after at most this one retraining. Without the rule the exit grew a side trace that
   ran each iteration from its own slot loads and guards back to the root's failing check
   (generator.js: 13.5 ms, 4.2 ms retrained; `s += i * 1048576` over 2e7 items: 87 ms, 14 ms
   retrained). Once per anchor like the other retrainings (`State::retires` has no entry
