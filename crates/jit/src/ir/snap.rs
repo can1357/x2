@@ -284,9 +284,10 @@ impl FrameData {
 /// generator body the consumer's `ITER_NEXT` (the marker's `resume`); the trace's start pc
 /// before the first snapshot.
 pub fn published_pc(buf: &IrBuf, r: IrRef) -> u32 {
-    let Some(n) = buf.snapshot_at(r) else {
+    let n = buf.snapshot_at(r).unwrap_or(0);
+    if buf.snaps().is_empty() {
         return buf.start_pc;
-    };
+    }
     root_pc(buf.snaps()[n as usize].pc, buf.snap_entries(n))
 }
 
