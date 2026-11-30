@@ -1991,6 +1991,11 @@ pub(super) fn get_elem(rt: &Rt, site: &ItemCache, object: Value, key: Value, lea
         return array_load(Gc::<List>::exact(object)?, array_index(key)?);
     }
     if site.aux == ELEM_TYPED && site.state.counter == SPECIALISED {
+        if let Some(&Plan::TypedIndex(hint)) = first_item_plan(site)
+            && let Some(value) = typed_array::hinted_get(object, key, hint.operations, hint.kind)
+        {
+            return Some(value);
+        }
         return typed_array::indexed_get(&object, key);
     }
     if site.aux == ELEM_STRING && site.state.counter == SPECIALISED {
@@ -2126,6 +2131,11 @@ pub(crate) fn set_elem(rt: &Rt, site: &ItemCache, object: Value, key: Value, val
             return list_store(rt, object, key, value, leaf);
         }
         if site.aux == ELEM_TYPED {
+            if let Some(&Plan::TypedIndex(hint)) = first_item_plan(site)
+                && typed_array::hinted_set(object, key, value, hint.operations, hint.kind)
+            {
+                return true;
+            }
             return typed_array::indexed_set(&object, key, value);
         }
         if site.aux == ELEM_DICT

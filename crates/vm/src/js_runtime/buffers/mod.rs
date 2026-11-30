@@ -975,6 +975,48 @@ impl JsTypedArray {
         }
     }
 
+    /// [`Self::number_at`] when this is a view of `kind` (a Number kind), else `None`: a site
+    /// that trained on `kind` decodes without dispatching on the view's own kind.
+    #[inline(always)]
+    pub(crate) fn number_of_kind(&self, kind: ElemKind, index: usize) -> Option<Value> {
+        if self.core.kind != kind as u8 {
+            return None;
+        }
+        let shift = kind.shift();
+        Some(match self.core.bounds(shift) {
+            Some((data, count)) if index < count => {
+                // SAFETY: `index < count` keeps the element inside the live span.
+                let bits = unsafe { element::load(data.add(index << shift), 1 << shift) };
+                element::decode_number(kind, bits)
+            }
+            _ => Value::UNDEFINED,
+        })
+    }
+
+    /// [`Self::store_primitive`] at a valid index when this is a writable view of `kind` (a
+    /// Number kind) and `value` an int or a float; `false`, with nothing stored, otherwise.
+    #[inline(always)]
+    pub(crate) fn store_of_kind(&self, kind: ElemKind, index: usize, value: Value) -> bool {
+        if self.core.kind != kind as u8 || self.core.is_readonly() {
+            return false;
+        }
+        let bits = if value.is_int() {
+            element::from_int(kind, value.as_int())
+        } else if value.is_float() {
+            element::from_number(kind, value.as_f64())
+        } else {
+            return false;
+        };
+        let shift = kind.shift();
+        if let Some((data, count)) = self.core.bounds(shift)
+            && index < count
+        {
+            // SAFETY: the view is writable and `index < count` keeps the element in its span.
+            unsafe { element::store(data.add(index << shift), 1 << shift, bits) };
+        }
+        true
+    }
+
     /// Callback-free store into a Number view. A refused value, even at an invalid index,
     /// must take the original coercing path. Readonly views decline before any conversion.
     #[inline]

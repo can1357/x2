@@ -20,6 +20,7 @@ use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::typeobj::Type;
+use objects::native::Native;
 use objects::{Gc, PyResult, Rt};
 
 use super::buffers::{
@@ -85,6 +86,33 @@ pub fn indexed_get(object: &Value, key: Value) -> Option<Value> {
     let index = numeric_index(key)?;
     let view = storage_view(object)?;
     Some(index.map_or(Value::UNDEFINED, |index| view.load(index)))
+}
+
+/// [`indexed_get`] on a receiver whose native operations table is `operations` and whose
+/// element kind is `kind`, as a site trained them, with an int key: one pointer and one byte
+/// compared, no type or kind dispatch. `None` for any other receiver or key.
+#[inline(always)]
+pub fn hinted_get(object: Value, key: Value, operations: usize, kind: ElemKind) -> Option<Value> {
+    let native = Gc::<Native>::downcast(object)?;
+    if native.operations_address() != operations || !key.is_int() {
+        return None;
+    }
+    let index = usize::try_from(key.as_int()).ok()?;
+    // SAFETY: the trained operations table belongs to the typed array payload type.
+    unsafe { objects::native::get_unchecked::<JsTypedArray>(&object) }.number_of_kind(kind, index)
+}
+
+/// [`indexed_set`] as [`hinted_get`] reads: `false`, with nothing stored, for any other
+/// receiver, key or value.
+#[inline(always)]
+pub fn hinted_set(object: Value, key: Value, value: Value, operations: usize, kind: ElemKind) -> bool {
+    let Some(native) = Gc::<Native>::downcast(object) else { return false };
+    if native.operations_address() != operations || !key.is_int() {
+        return false;
+    }
+    let Ok(index) = usize::try_from(key.as_int()) else { return false };
+    // SAFETY: the trained operations table belongs to the typed array payload type.
+    unsafe { objects::native::get_unchecked::<JsTypedArray>(&object) }.store_of_kind(kind, index, value)
 }
 
 /// Callback-free computed-key store. A miss leaves coercion and any write to the original

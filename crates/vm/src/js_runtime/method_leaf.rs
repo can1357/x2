@@ -22,7 +22,7 @@ use objects::typeobj::Type;
 use objects::{BuiltinType, Gc, MethodDef, Rt};
 
 use super::globals::{self, extreme_step};
-use super::ops_helpers::{MAX_ARRAY_LENGTH, js_strict_eq, same_value_zero};
+use super::ops_helpers::{MAX_ARRAY_LENGTH, js_strict_eq, js_to_int32_f64, same_value_zero};
 use super::{int_value, protos};
 
 /// A builtin method with an allocation-free interpreter path. The discriminant is the leaf
@@ -230,6 +230,8 @@ pub(crate) enum MathLeaf {
     Min,
     /// `Math.max(x, y)`.
     Max,
+    /// `Math.imul(x, y)`.
+    Imul,
 }
 
 impl MathLeaf {
@@ -247,6 +249,7 @@ impl MathLeaf {
             ("sqrt", 1) => Self::Sqrt,
             ("min", 2) => Self::Min,
             ("max", 2) => Self::Max,
+            ("imul", 2) => Self::Imul,
             _ => return None,
         })
     }
@@ -262,6 +265,7 @@ impl MathLeaf {
             6 => Self::Sqrt,
             7 => Self::Min,
             8 => Self::Max,
+            9 => Self::Imul,
             _ => return None,
         })
     }
@@ -304,6 +308,19 @@ impl MathLeaf {
                 }
                 let first = extreme_step(if max { f64::NEG_INFINITY } else { f64::INFINITY }, number(x)?, max);
                 Some(Value::from_f64(extreme_step(first, number(y)?, max)))
+            }
+            Self::Imul => {
+                // `ToInt32` of each number: an immediate int wraps modulo 2^32.
+                let int32 = |value: Value| {
+                    if value.is_int() {
+                        Some(value.as_int() as i32)
+                    } else if value.is_float() {
+                        Some(js_to_int32_f64(value.as_f64()))
+                    } else {
+                        None
+                    }
+                };
+                Some(int_value(i64::from(int32(x)?.wrapping_mul(int32(y)?))))
             }
         }
     }
@@ -353,8 +370,8 @@ impl CompiledLeaf {
     }
 
     /// The compiled form of the `Math` leaf `leaf`.
-    pub(crate) const fn of_math(leaf: MathLeaf) -> Self {
-        match leaf {
+    pub(crate) const fn of_math(leaf: MathLeaf) -> Option<Self> {
+        Some(match leaf {
             MathLeaf::Floor => Self::Floor,
             MathLeaf::Ceil => Self::Ceil,
             MathLeaf::Round => Self::Round,
@@ -363,7 +380,8 @@ impl CompiledLeaf {
             MathLeaf::Sqrt => Self::Sqrt,
             MathLeaf::Min => Self::Min,
             MathLeaf::Max => Self::Max,
-        }
+            MathLeaf::Imul => return None,
+        })
     }
 
     /// The `Math` leaf id a `NO_SELF` site keeps in its spare `perm` byte

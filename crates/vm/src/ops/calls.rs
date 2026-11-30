@@ -1021,16 +1021,18 @@ fn plan_call(
             // A builtin function reached through a module or class attribute (`math.sin(x)`):
             // a typed window reads the live definition; it must not cache a boxed body.
             Some(NativeEntry::Bound { def, bound }) if long_lived_receiver(bound) => {
+                // `Math.floor(x)`: the leaf answers number arguments in place of the call, even
+                // for a typed function (`Math.imul`), whose window would convert each call.
+                if let Some(leaf) = MathLeaf::plan(def, nargs) {
+                    let mut plan = native_method_plan(1, AUX_NO_SELF, callee, def, bound, nargs);
+                    plan.perm[MATH_LEAF_PERM] = leaf as u8;
+                    plan.form = Op::CALL_METHOD_LEAF;
+                    return Some(plan);
+                }
                 if let Some(plan) = typed_window_plan(Op::CALL_METHOD_NATIVE, AUX_NO_SELF, callee, def, bound) {
                     return Some(plan);
                 }
-                let mut plan = native_method_plan(1, AUX_NO_SELF, callee, def, bound, nargs);
-                // `Math.floor(x)`: the leaf answers number arguments in place of the call.
-                if let Some(leaf) = MathLeaf::plan(def, nargs) {
-                    plan.perm[MATH_LEAF_PERM] = leaf as u8;
-                    plan.form = Op::CALL_METHOD_LEAF;
-                }
-                Some(plan)
+                Some(native_method_plan(1, AUX_NO_SELF, callee, def, bound, nargs))
             }
             _ => None,
         },
@@ -2478,7 +2480,7 @@ pub const MATH_LEAF_OFFSET: usize = core::mem::offset_of!(CallCache, perm) + MAT
 /// its id byte at [`MATH_LEAF_OFFSET`]. Called at compile time; pure.
 pub fn compiled_method_leaf(site: &CallCache) -> Option<js_runtime::CompiledLeaf> {
     if site.aux == AUX_NO_SELF {
-        return MathLeaf::from_id(site.perm[MATH_LEAF_PERM]).map(js_runtime::CompiledLeaf::of_math);
+        return MathLeaf::from_id(site.perm[MATH_LEAF_PERM]).and_then(js_runtime::CompiledLeaf::of_math);
     }
     let leaf = (site.aux & LEAF_MASK) >> LEAF_SHIFT;
     if leaf >= LEAF_COLLECTION || site.aux & (AUX_LIST_APPEND | AUX_EMIT) != 0 {
