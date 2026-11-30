@@ -140,7 +140,8 @@ fn link_brotli() {
 
 /// Links libcrypto when a usable OpenSSL exists, setting `cfg(x2_openssl)` for
 /// `internal:openssl` (Web Crypto's AES and RSA). The probe is [`build_cext::find_openssl`]'s;
-/// only `libcrypto` is linked into the binary, while the C `_ssl` module links both libraries.
+/// only `libcrypto` is linked into the binary, while the C `_ssl` module links both libraries
+/// (statically on macOS too, `build_cext::static_openssl`).
 fn link_openssl() {
     println!("cargo:rustc-check-cfg=cfg(x2_openssl)");
     println!("cargo:rerun-if-env-changed=X2_OPENSSL_DIR");

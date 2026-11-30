@@ -80,6 +80,11 @@ accelerators and others (`TODO.md` §5). PLAN-2 Phase 15 names the route: CPytho
   certificate store of `create_default_context()`.
 - A module dynamically linked against OpenSSL does not stop x2 from starting where the library
   is missing at run time: only `import _ssl` fails, with the loader's `ImportError`.
+- On macOS the modules export only their `PyInit_*` functions, are dead-stripped and use
+  chained fixups; where OpenSSL's static archives exist beside its libraries for the target
+  architecture (Homebrew's), `_ssl` links them statically (`build_cext::static_openssl`) and
+  loads as one image instead of three: `import _ssl` (with the C API's first initialisation)
+  went from 53 M to 30 M instructions. Elsewhere `_ssl` links the libraries.
 - The extension directory is inside Cargo's `target/` tree. A copied `x2` binary keeps using
   the directory of the build that produced it; its files are rebuilt by later builds of the same
   profile and target, which add C API symbols but do not remove them.

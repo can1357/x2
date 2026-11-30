@@ -168,7 +168,8 @@ pub fn build(root: &Path) {
             let resolved = match dep {
                 Dep::OpenSsl => openssl
                     .get_or_insert_with(|| find_openssl(&toolchain, &work))
-                    .clone(),
+                    .clone()
+                    .map(static_openssl),
                 Dep::Readline => readline
                     .get_or_insert_with(|| find_readline(&toolchain, &work))
                     .clone(),
@@ -293,9 +294,21 @@ fn toolchain() -> Option<Toolchain> {
                 }
                 .to_owned(),
             ],
-            link: ["-bundle", "-undefined", "dynamic_lookup"]
-                .map(str::to_owned)
-                .to_vec(),
+            // Only the `PyInit_*` entry points (and `PyInitU_*`, PEP 489's punycoded names of
+            // non-ASCII modules) are exported, so a statically linked library
+            // neither stays whole nor fills the export trie dyld validates at load, and chained
+            // fixups replace the rebase opcodes dyld would interpret one by one.
+            link: [
+                "-bundle",
+                "-undefined",
+                "dynamic_lookup",
+                "-Wl,-fixup_chains",
+                "-Wl,-dead_strip",
+                "-Wl,-exported_symbol,_PyInit_*",
+                "-Wl,-exported_symbol,_PyInitU_*",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
             suffix: ".x2-315-darwin.so",
         }),
         ("linux", arch) if env::var("HOST") == env::var("TARGET") => Some(Toolchain {
@@ -376,6 +389,28 @@ fn find_openssl(toolchain: &Toolchain, work: &Path) -> Option<Flags> {
         .ok()
         .map(|()| flags)
     })
+}
+
+/// On macOS, OpenSSL's static archives in place of `-lssl -lcrypto` for the `_ssl` module, when
+/// both exist beside the libraries and hold the target architecture: the module then loads as
+/// one image instead of three (Homebrew's dylibs are two more images to find, map, validate and
+/// fix up; `import _ssl` took 53 M instructions with them and 30 M with the archives).
+/// Elsewhere, or without the archives, `flags` as found.
+fn static_openssl(mut flags: Flags) -> Flags {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return flags;
+    }
+    let Some(directory) = flags.ldflags.iter().find_map(|flag| flag.strip_prefix("-L")).map(PathBuf::from)
+    else {
+        return flags;
+    };
+    let archives = ["libssl.a", "libcrypto.a"].map(|name| directory.join(name));
+    if !archives.iter().all(|path| path.is_file() && super::has_target_architecture(path)) {
+        return flags;
+    }
+    flags.ldflags.retain(|flag| flag != "-lssl" && flag != "-lcrypto");
+    flags.ldflags.extend(archives.iter().map(|path| path.display().to_string()));
+    flags
 }
 
 /// Resolves OpenSSL for linking libcrypto into the vm crate (`internal:openssl`), reusing
