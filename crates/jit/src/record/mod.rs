@@ -451,10 +451,12 @@ pub const MAX_INLINE_DEPTH: usize = 8;
 /// Most frames of one function active at once on the inline stack, the loop frame included
 /// (LuaJIT's `recunroll`, which is 2): deeper recursion ends the recording.
 ///
-/// With 3, a trace covers the two bottom levels of a tree recursion without a frame (ADR
-/// 0162): on x86-64, `fib` 3108 M to 1964 M instructions and `binary_trees` 2003 M to 1569 M
-/// against 2; 4 gains less than it costs in code (the paths double with each level).
-pub const MAX_RECURSION: usize = 3;
+/// With 5, a trace covers the four bottom levels of a tree recursion without a frame (ADR
+/// 0162): on x86-64, 3 against 2 took `fib` from 3108 M to 1964 M instructions and
+/// `binary_trees` from 2003 M to 1569 M; on arm64, 5 against 3 takes binarytrees 15 13 %
+/// (Python) and 7 % (JavaScript) fewer cycles. 6 and more cost more in compilation and code
+/// than they save (the paths double with each level).
+pub const MAX_RECURSION: usize = 5;
 
 /// Most bytecode instructions the interpreter may run nested inside one recorded instruction.
 ///
@@ -465,11 +467,11 @@ pub const NESTED_MAX: u32 = 50_000;
 
 /// The inline-stack depth of an entry trace's own function at which a self call closes the trace.
 ///
-/// The root frame counts, so 3 means the third self call: a pass inlines two levels below the
+/// The root frame counts, so 5 means the fifth self call: a pass inlines four levels below the
 /// root and closes with an up-recursion link. With 1, the root's base-case exit is taken before
 /// the return continuations have traces, which leaves every call to the interpreter. A self
 /// call below this depth is inlined in every kind of trace ([`MAX_RECURSION`]).
-pub const UPREC_DEPTH: usize = 3;
+pub const UPREC_DEPTH: usize = 5;
 
 /// Where the result of a frame pushed above the current frame's top goes
 /// ([`Recorder::push_above_frame`], the interpreter's `frame::AfterCall`).

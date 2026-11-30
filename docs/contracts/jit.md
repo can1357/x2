@@ -2610,7 +2610,7 @@ exit grows a side trace for the other shape, as loop exits do.
 |---|---|---|
 | `Return` (LuaJIT `LJ_TRLINK_RETURN`) | `RETURN` of the root frame | final snapshot at the `RETURN`; tail exit: the interpreter returns (a fast exit block) |
 | `Trace(id)` (`LJ_TRLINK_ROOT`) | the recording reaches a loop header (depth 0) | the loop's trace exists: write back, jump to its entry (`Input::link`); else tail exit at the header (the loop gets its own root trace later) |
-| `UpRec` (`LJ_TRLINK_UPREC`) | a self-recursive call reaches the recorded function's entry at depth `UPREC_DEPTH` (3; LuaJIT's `recunroll` is 2) | write back the final snapshot *with its frames* (headers as `exit::restore` writes them), `th.depth += frames`, high-water, then `BASE := innermost frame's BASE`, `ENTER`'s work for that frame (stack check and recursion limit as guards on the final snapshot), jump to the trace's own entry |
+| `UpRec` (`LJ_TRLINK_UPREC`) | a self-recursive call reaches the recorded function's entry at depth `UPREC_DEPTH` (5; LuaJIT's `recunroll` is 2) | write back the final snapshot *with its frames* (headers as `exit::restore` writes them), `th.depth += frames`, high-water, then `BASE := innermost frame's BASE`, `ENTER`'s work for that frame (stack check and recursion limit as guards on the final snapshot), jump to the trace's own entry |
 | `TailRec` (`LJ_TRLINK_TAILREC`) | a self tail call (frame replaced) | as `UpRec` without a new frame |
 | `DownRec` (`LJ_TRLINK_DOWNREC`) | a root-frame `RETURN` into a traced continuation | pop the frame, write the caller's snapshot and jump to its trace (§14.1) |
 | `DownExit` | a root-frame `RETURN` into `YIELD`, `SEND` or `WIDE` | pop the frame and exit at the caller's instruction (§14.1) |
@@ -2630,10 +2630,10 @@ link restore relative to the current BASE: the outer recursion levels are alread
 
 An entry recording skips word 0, both the root frame's and every inlined callee's `ENTER` or
 `JENTER` (the latter's locals become `UNBOUND` in the slot map). Its snapshot 0 is at word 1.
-A self call that would make a fourth active frame of the function closes it with `UpRec`
-(`MAX_RECURSION` = `UPREC_DEPTH` = 3; LuaJIT's `recunroll` is 2; ADR 0162). Below that depth a
+A self call that would make a sixth active frame of the function closes it with `UpRec`
+(`MAX_RECURSION` = `UPREC_DEPTH` = 5; LuaJIT's `recunroll` is 2; ADR 0162). Below that depth a
 self call is inlined in every kind of trace, so a side or continuation trace of a tree
-recursion covers its two bottom levels without frames; at that depth it links into the
+recursion covers its four bottom levels without frames; at that depth it links into the
 function's entry trace (`Link::Call`, §14.1). Deeper recursion of other functions falls back to an
 opaque call.
 

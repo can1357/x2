@@ -1,4 +1,4 @@
-# 0162 — Recursion unrolled three deep, in every trace, and through continuation anchors
+# 0162 — Recursion unrolled in every trace (three deep, five since the amendment), and through continuation anchors
 
 ## Context
 
@@ -66,3 +66,24 @@ doubles again for a gain that the best-of-seven cycle counts on the (loaded) box
 - What remains per linked call (a frame written by the tail, the callee's entry guards) is
   unchanged; passing proven types across a link needs a link ABI between traces and is not
   part of this decision.
+
+## Amendment (2026-11-30): the unroll depth is 5
+
+`MAX_RECURSION` = `UPREC_DEPTH` = 5. Measured on Apple M4 (arm64), release build, best of
+seven cycle counts (`time -l`) in two rounds, depth 3 against 5 (an environment-tunable build
+used only for the measurement):
+
+| program | depth 3 cycles | depth 5 cycles | instructions 3 → 5 |
+|---|---|---|---|
+| PLB binarytrees 15, Python | 116–118 M | 100–103 M (−13 %) | 634 → 400 M |
+| PLB binarytrees 15, JavaScript | 174–175 M | 161–163 M (−7 %) | 840 → 565 M |
+| PLB merkletrees 15, Python | 215–217 M | 212–215 M (≤ 2 %) | 1083 → 860 M |
+| PLB merkletrees 15, JavaScript | 203–205 M | 202–203 M (≤ 2 %) | 1030 → 759 M |
+| `fib(30)`, Python / JavaScript | 41–42 / 60–66 M | 39–41 / 59–60 M | 166 → 141 / 236 → 205 M |
+
+Depth 4 lies between; depths 6 and 7 are worse than 3 on merkletrees (230 and 260 M cycles:
+compilation and code size). Machine code at depth 5: merkletrees 95 KB in 64 traces (26 KB in
+49 at depth 3), binarytrees 33 KB in 49 (14 KB in 32). x86-64 was not re-measured for this
+amendment; the table above is arm64 only. The per-node cost that remains in merkletrees is the
+linked calls and return-link stitches themselves, which ADR 0226 addresses.
+
