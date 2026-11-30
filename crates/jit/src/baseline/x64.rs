@@ -17,6 +17,8 @@
 //! then their slow paths. Branches to labels take `rel8` where a first assembly of the same
 //! layout found them in range, else `rel32`; runtime-stub branches are `rel32`.
 
+use core::hint::{cold_path, likely, unlikely};
+
 use compiler::CellSource;
 
 use abi::{
@@ -581,9 +583,11 @@ impl Asm {
         let mut buf = [0_u8; 64];
         let mut emitter = Emitter::new(&mut buf, 0);
         emit(&mut emitter);
-        match emitter.finish() {
-            Ok(pos) => self.bytes().extend_from_slice(&buf[pos..]),
-            Err(_) => self.ok = false,
+        if let Ok(pos) = emitter.finish() {
+            self.bytes().extend_from_slice(&buf[pos..]);
+        } else {
+            cold_path();
+            self.ok = false;
         }
     }
 
@@ -592,6 +596,7 @@ impl Asm {
         if let Ok(disp) = i32::try_from(offset) {
             Mem::base(base, disp)
         } else {
+            cold_path();
             self.ok = false;
             Mem::base(base, 0)
         }
@@ -605,6 +610,7 @@ impl Asm {
         {
             mem
         } else {
+            cold_path();
             self.ok = false;
             Mem::base(base, 0)
         }
@@ -1568,6 +1574,7 @@ fn compile(input: &Input<'_>, runs: Runs, short: Vec<bool>) -> Option<(Assembled
     while pc < words {
         let len = instruction_len(input.canon, pc)?;
         if pc + len > words {
+            cold_path();
             return None;
         }
         starts.push(pc);
@@ -1640,7 +1647,7 @@ impl Compiler<'_, '_> {
             .exec_op(pc)
             .filter(|quick| quick.canonical() == canonical)
             .unwrap_or(canonical);
-        if self.input.profiled
+        if unlikely(self.input.profiled)
             && let Some(charge) = vm::cpu_profile::frame_change(op)
         {
             self.sample_point(pc, charge);
@@ -1707,12 +1714,14 @@ impl Compiler<'_, '_> {
             Op::BUILD_TUPLE => self.build(pc, len, ins, true),
             Op::MAKE_FUNCTION => self.make_function(pc, len, ins),
             Op::LOAD_GLOBAL_CACHED => self.load_global(pc, len, ins),
-            Op::CALL | Op::CALL_PY_EXACT if !self.input.deopt => self.call(pc, len, ins, false),
-            Op::CALL_METHOD_NATIVE | Op::CALL_METHOD_LEAF if !self.input.deopt => {
+            Op::CALL | Op::CALL_PY_EXACT if likely(!self.input.deopt) => {
+                self.call(pc, len, ins, false)
+            }
+            Op::CALL_METHOD_NATIVE | Op::CALL_METHOD_LEAF if likely(!self.input.deopt) => {
                 self.call_native_method(pc, len, ins)
             }
-            Op::CALL_NATIVE if !self.input.deopt => self.call_native(pc, len, ins),
-            Op::CALL_METHOD | Op::CALL_METHOD_PY_EXACT if !self.input.deopt => {
+            Op::CALL_NATIVE if likely(!self.input.deopt) => self.call_native(pc, len, ins),
+            Op::CALL_METHOD | Op::CALL_METHOD_PY_EXACT if likely(!self.input.deopt) => {
                 self.call(pc, len, ins, true)
             }
             Op::RETURN => self.ret(pc, len, Some(ins.a())),

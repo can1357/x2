@@ -11,6 +11,8 @@
 //! starts at offset 0 (a zero map entry means "no instruction"). Then come the instructions in
 //! bytecode order, then their slow paths.
 
+use core::hint::{cold_path, likely, unlikely};
+
 use compiler::CellSource;
 
 use abi::{
@@ -761,6 +763,7 @@ impl Asm {
         if let Ok(word) = word {
             self.words().push(word);
         } else {
+            cold_path();
             self.ok = false;
             self.words().push(a::brk(0));
         }
@@ -1957,6 +1960,7 @@ pub fn assemble(input: &Input<'_>) -> Option<Assembled> {
     while pc < words {
         let len = instruction_len(input.canon, pc)?;
         if pc + len > words {
+            cold_path();
             return None;
         }
         starts.push(pc);
@@ -2040,7 +2044,7 @@ impl Compiler<'_, '_> {
             .exec_op(pc)
             .filter(|quick| quick.canonical() == canonical)
             .unwrap_or(canonical);
-        if self.input.profiled
+        if unlikely(self.input.profiled)
             && let Some(charge) = vm::cpu_profile::frame_change(op)
         {
             self.sample_point(pc, charge);
@@ -2107,12 +2111,14 @@ impl Compiler<'_, '_> {
             Op::BUILD_TUPLE => self.build(pc, len, ins, true),
             Op::MAKE_FUNCTION => self.make_function(pc, len, ins),
             Op::LOAD_GLOBAL_CACHED => self.load_global(pc, len, ins),
-            Op::CALL | Op::CALL_PY_EXACT if !self.input.deopt => self.call(pc, len, ins, false),
-            Op::CALL_METHOD_NATIVE | Op::CALL_METHOD_LEAF if !self.input.deopt => {
+            Op::CALL | Op::CALL_PY_EXACT if likely(!self.input.deopt) => {
+                self.call(pc, len, ins, false)
+            }
+            Op::CALL_METHOD_NATIVE | Op::CALL_METHOD_LEAF if likely(!self.input.deopt) => {
                 self.call_native_method(pc, len, ins)
             }
-            Op::CALL_NATIVE if !self.input.deopt => self.call_native(pc, len, ins),
-            Op::CALL_METHOD | Op::CALL_METHOD_PY_EXACT if !self.input.deopt => {
+            Op::CALL_NATIVE if likely(!self.input.deopt) => self.call_native(pc, len, ins),
+            Op::CALL_METHOD | Op::CALL_METHOD_PY_EXACT if likely(!self.input.deopt) => {
                 self.call(pc, len, ins, true)
             }
             Op::RETURN => self.ret(pc, len, Some(ins.a())),

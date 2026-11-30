@@ -57,6 +57,7 @@
 use core::any::Any;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::hash::{BuildHasherDefault, Hasher};
+use core::hint::cold_path;
 use core::ptr::NonNull;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1857,6 +1858,7 @@ impl Engine {
         if let Some(hit) = slot && hit.pc == pc {
             return Some(read(hit));
         }
+        cold_path();
         let state = self.state.borrow();
         let entry = state.anchors.get(&pc)?;
         let target = match entry.trace {
@@ -5727,7 +5729,10 @@ impl JitEngine for Engine {
     }
 
     unsafe fn resume_baseline(&self, th: *mut Thread, from: BaselineEntry) -> Option<u64> {
-        if self.options.stress { return None; }
+        if self.options.stress {
+            cold_path();
+            return None;
+        }
         unsafe { self.baseline.as_ref()?.resume(th, from) }
     }
 

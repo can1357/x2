@@ -2,6 +2,7 @@
 //! snapshots, well-formed constants and snapshots (jit-ir.md §1–§6).
 
 use core::fmt;
+use core::hint::cold_path;
 
 use crate::ir::field::FieldKind;
 use crate::ir::ops::{
@@ -51,7 +52,12 @@ type Res = Result<(), String>;
 
 /// Fails with `message` unless `ok`.
 fn ensure(ok: bool, message: impl FnOnce() -> String) -> Res {
-    if ok { Ok(()) } else { Err(message()) }
+    if ok {
+        Ok(())
+    } else {
+        cold_path();
+        Err(message())
+    }
 }
 
 /// Checks `buf`; with `calls`, call ids, argument counts, effects and result types are checked

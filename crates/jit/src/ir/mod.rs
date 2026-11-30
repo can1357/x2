@@ -15,6 +15,8 @@ pub mod sunk;
 pub mod types;
 pub mod verify;
 
+use core::hint::cold_path;
+
 pub use buf::{CounterBound, IrBuf, IrError, RangeBound};
 pub use call::{ArgKind, CallId, CallInfo, Effects, RetAbi};
 pub use field::{Field, FieldKind};
@@ -104,9 +106,11 @@ impl IrIns {
 
     /// The opcode; `NOP` for a byte that is not an opcode (payload slots, corrupt IR).
     pub const fn op(self) -> IrOp {
-        match IrOp::from_u8(self.o) {
-            Some(op) => op,
-            None => IrOp::NOP,
+        if let Some(op) = IrOp::from_u8(self.o) {
+            op
+        } else {
+            cold_path();
+            IrOp::NOP
         }
     }
 

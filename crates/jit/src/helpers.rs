@@ -8,6 +8,7 @@
 //! `Value::ERR` with the exception pending and the recorder follows it with `ERRCHK`. Helpers
 //! with a documented precondition rely on guards the recorder emits before the call.
 
+use core::hint::cold_path;
 use core::ptr::NonNull;
 use core::slice;
 use std::sync::LazyLock;
@@ -2144,6 +2145,7 @@ unsafe extern "C" fn dict_lookup(th: *mut Thread, dict: Value, key: Value) -> u6
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
     let Some(dict) = Gc::<Dict>::downcast(dict) else {
+        cold_path();
         return Value::UNBOUND.to_bits();
     };
     match dict::lookup_fast(rt, dict, key) {
@@ -2272,6 +2274,7 @@ extern "C" fn seq_fold(seq: Value, op: i64) -> u64 {
                 return missing;
             }
             let Some(next) = sum.checked_add(item.as_int()) else {
+                cold_path();
                 return missing;
             };
             sum = next;
@@ -2297,6 +2300,7 @@ extern "C" fn seq_fold(seq: Value, op: i64) -> u64 {
                 return missing;
             }
             let Some(next) = sum.checked_add(item.as_int()) else {
+                cold_path();
                 return missing;
             };
             sum = next;
@@ -2924,6 +2928,7 @@ unsafe extern "C" fn trace_native_direct(
     // SAFETY: the running thread and the static definition are guaranteed by the call site.
     let (rt, body) = unsafe { (runtime(th), *body) };
     if tool_active(rt) {
+        cold_path();
         return Value::MISSING.to_bits();
     }
     let args = [a0, a1];
@@ -3144,10 +3149,12 @@ unsafe extern "C" fn str_plan(
     let rt = unsafe { runtime(th) };
     let unbound = Value::UNBOUND.to_bits();
     let Some(plan) = Gc::<Tuple>::exact(plan) else {
+        cold_path();
         return unbound;
     };
     let items = tuple::as_slice(&plan);
     if items.len() > STR_PLAN_ITEMS || vm::tracemalloc::is_tracing() {
+        cold_path();
         return unbound;
     }
     // A native-stack array: the conservative scan keeps the values alive.
@@ -3409,6 +3416,7 @@ unsafe extern "C" fn str_join_items(
     let count = usize::try_from(n).map_or(0, |n| n.min(items.len()));
     let exact = |value: &Value| Gc::<Str>::exact(*value).is_some();
     if count == 0 || !exact(&separator) || !items[..count].iter().all(exact) {
+        cold_path();
         return Value::UNBOUND.to_bits();
     }
     // A native-stack array: the conservative scan keeps the parts alive.
@@ -3603,11 +3611,15 @@ unsafe extern "C" fn set_remove(
 /// [`DICT_ITER_NEXT`].
 extern "C" fn dict_iter_next(iterator: Value, mode: i64) -> usize {
     let Some(it) = Gc::<dict::DictIter>::downcast(iterator) else {
+        cold_path();
         return DICT_ITER_RAISES;
     };
     match mode {
         DICT_ITER_END_ONLY if dict::entry_ahead(it) != Some(true) => return DICT_ITER_RAISES,
-        DICT_ITER_EXACT_SOURCE if !it.has_exact_source() => return DICT_ITER_RAISES,
+        DICT_ITER_EXACT_SOURCE if !it.has_exact_source() => {
+            cold_path();
+            return DICT_ITER_RAISES;
+        }
         _ => {}
     }
     dict::next_entry_slot(it).map_or(DICT_ITER_RAISES, <*const Value>::addr)
@@ -3926,6 +3938,7 @@ unsafe extern "C" fn new_builtin(
         .ok()
         .and_then(|count| args.get(..count))
     else {
+        cold_path();
         return Value::MISSING.to_bits();
     };
     // The interpreter's `CALL_BUILTIN_TYPE` step: the class's direct constructor (`str(x)` is
@@ -3946,11 +3959,15 @@ unsafe extern "C" fn dict_set<const JS: bool>(th: *mut Thread, dict: Value, key:
     // SAFETY: caller contract. The recorder guards the dict implementation of __setitem__.
     let rt = unsafe { runtime(th) };
     let Some(dict) = Gc::<Dict>::downcast(dict).filter(|&dict| dict::watchers(dict) == 0) else {
+        cold_path();
         return Value::MISSING.to_bits();
     };
     let store = if JS { dict::set_js_fast } else { dict::set_fast };
     match store(rt, dict, key, value) {
-        None => Value::MISSING.to_bits(),
+        None => {
+            cold_path();
+            Value::MISSING.to_bits()
+        }
         Some(result) => unit_to_abi(result),
     }
 }
@@ -4075,6 +4092,7 @@ fn allocated(rt: &mut Rt, result: PyResult<Value>) -> u64 {
     if let Ok(object) = result {
         return object.to_bits();
     }
+    cold_path();
     // Any other failure is a helper bug: the trace would leave through this exit on every pass
     // while the interpreter succeeds (a decline checks its inputs and returns `MISSING`
     // before it can raise).
@@ -4220,6 +4238,7 @@ unsafe extern "C" fn list_append(th: *mut Thread, items: Value, item: Value) -> 
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
     let Some(items) = Gc::<List>::exact(items) else {
+        cold_path();
         return Value::MISSING.to_bits();
     };
     unit_to_abi(list::append(rt, items, item))
@@ -4579,6 +4598,7 @@ unsafe extern "C" fn call_python(
         .ok()
         .and_then(|count| args.get(..count))
     else {
+        cold_path();
         return Value::MISSING.to_bits();
     };
     // An exact Python function's frame is pushed straight onto the value stack and run
@@ -4786,12 +4806,14 @@ unsafe extern "C" fn str_join(th: *mut Thread, separator: Value, items: Value) -
     let rt = unsafe { runtime(th) };
     let missing = Value::MISSING.to_bits();
     if Gc::<Str>::exact(separator).is_none() {
+        cold_path();
         return missing;
     }
     let mut parts = [Value::NONE; 2 * JOIN_MAX];
     let mut count = 0;
     let mut push = |item: Value| {
         if Gc::<Str>::exact(item).is_none() || count + 2 > parts.len() {
+            cold_path();
             return false;
         }
         if count != 0 {
@@ -4807,9 +4829,11 @@ unsafe extern "C" fn str_join(th: *mut Thread, separator: Value, items: Value) -
     } else if let Some(list) = Gc::<List>::exact(items) {
         (0..list::len(list)).all(|index| list::item_at(list, index).is_some_and(&mut push))
     } else {
+        cold_path();
         false
     };
     if !all {
+        cold_path();
         return missing;
     }
     if count == 0 {

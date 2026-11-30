@@ -6,6 +6,9 @@
 //! The trace recorder ([`record`]) turns interpreted instructions into IR; the assembler
 //! ([`asm`]) allocates registers and drives the instruction-set backends.
 
+// `likely`/`unlikely` mark rare conditions that have no block of their own for `cold_path`.
+#![feature(likely_unlikely)]
+
 pub mod asm;
 pub mod baseline;
 pub mod compile;

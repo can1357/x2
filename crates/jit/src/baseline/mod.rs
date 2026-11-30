@@ -30,6 +30,7 @@
 
 use core::cell::{BorrowError, Cell, RefCell};
 use fast_hash::{FastMap, FastSet};
+use core::hint::cold_path;
 use core::ops::Range;
 
 use abi::{Ins, JIT_OPCODES, Op, Thread, Value};
@@ -704,6 +705,7 @@ pub fn instruction_len(canon: &[Ins], pc: usize) -> Option<usize> {
     let prefix = canon.get(pc)?.prefix_words();
     let core = canon.get(pc + prefix)?;
     if core.prefix_words() != 0 {
+        cold_path();
         return None;
     }
     Some(prefix + core.op()?.words())
@@ -1475,6 +1477,7 @@ impl Tier {
     pub(super) unsafe fn resume(&self, th: *mut Thread, from: BaselineEntry) -> Option<u64> {
         let vm = unsafe { VmThread::from_thread_ref(th) };
         if !vm.baseline_allowed || self.shared.flush_pending.get() || self.shared.stress {
+            cold_path();
             return None;
         }
         let (pc, base) = unsafe { ((*th).pc, (*th).base) };
@@ -1501,8 +1504,14 @@ impl Tier {
             BaselineEntry::TraceExit => {
                 let offset = code.offset_of(pc)? as usize;
                 let at = *record.map_storage.get(offset)?;
-                if at == 0 { return None; }
-                if self.dump { self.resumes.set(self.resumes.get() + 1); }
+                if at == 0 {
+                    cold_path();
+                    return None;
+                }
+                if self.dump {
+                    cold_path();
+                    self.resumes.set(self.resumes.get() + 1);
+                }
                 record.start.wrapping_add(at as usize)
             }
         };
@@ -2315,6 +2324,7 @@ pub unsafe extern "C" fn enter_trace(
         {
             vm::jit_api::run_claimed(th, slot, base, kbase)
         } else {
+            cold_path();
             // A successful claim publishes the boundary itself.
             (*th).pc = header;
             (*th).base = base;
@@ -2324,6 +2334,7 @@ pub unsafe extern "C" fn enter_trace(
             }
         };
         if word != NOT_ENTERED && (*shared).count_transitions {
+            cold_path();
             (*shared).trace_entries.set((*shared).trace_entries.get() + 1);
         }
         match word {
@@ -2533,6 +2544,7 @@ pub unsafe extern "C" fn dict_store(
     let Some(map) = Gc::<objects::dict::Dict>::exact(container)
         .or_else(|| objects::dict::base_slot(rt, container, objects::Slot::SetItem))
     else {
+        cold_path();
         return Value::MISSING.to_bits();
     };
     objects::dict::set_fast(rt, map, key, value)
@@ -2776,9 +2788,11 @@ pub unsafe extern "C" fn make_function(th: *mut Thread, code: Value, spec: Value
 pub unsafe extern "C" fn exc_match(th: *mut Thread, exception: Value, target: Value) -> u64 {
     // SAFETY: caller contract.
     let vm = unsafe { VmThread::from_thread(th) };
-    match vm::exc::exception_matches(vm, exception, target) {
-        Ok(found) => Value::from_bool(found).to_bits(),
-        Err(_) => Value::ERR.to_bits(),
+    if let Ok(found) = vm::exc::exception_matches(vm, exception, target) {
+        Value::from_bool(found).to_bits()
+    } else {
+        cold_path();
+        Value::ERR.to_bits()
     }
 }
 
@@ -2814,6 +2828,7 @@ pub unsafe extern "C" fn dict_leaf(
     row: *mut Value,
 ) -> u64 {
     let Some(it) = Gc::<objects::dict::DictIter>::downcast(iterator) else {
+        cold_path();
         return ITER_MISS;
     };
     if let Some(step) = objects::dict::next_leaf(it) {
@@ -2831,7 +2846,10 @@ pub unsafe extern "C" fn dict_leaf(
     match unsafe { iter_rows::next_dict_items_into(it, row) } {
         Some(true) => ITER_ROW,
         Some(false) => ITER_EXHAUSTED,
-        None => ITER_MISS,
+        None => {
+            cold_path();
+            ITER_MISS
+        }
     }
 }
 
@@ -2877,6 +2895,7 @@ pub unsafe extern "C" fn iter_native(
         Some(_) => {
             let ty = rt.type_of(iterator);
             if ty.iternext.get().is_none() && ty.iternext_fast.get().is_none() {
+                cold_path();
                 return ITER_MISS;
             }
             ty.iternext_into.get()
@@ -2893,13 +2912,13 @@ pub unsafe extern "C" fn iter_native(
         if !row.is_null() && unsafe { values.write_to(row, count) } {
             return ITER_ROW;
         }
-        return match values.into_tuple(&mut vm.rt) {
-            Ok(value) => {
-                // SAFETY: caller contract; stack slots need no barrier.
-                unsafe { item.write(value) };
-                ITER_ITEM
-            }
-            Err(_) => Value::ERR.to_bits(),
+        return if let Ok(value) = values.into_tuple(&mut vm.rt) {
+            // SAFETY: caller contract; stack slots need no barrier.
+            unsafe { item.write(value) };
+            ITER_ITEM
+        } else {
+            cold_path();
+            Value::ERR.to_bits()
         };
     }
     let rt = &mut vm.rt;
@@ -2927,7 +2946,10 @@ pub unsafe extern "C" fn iter_native(
             ITER_ITEM
         }
         Ok(None) => ITER_EXHAUSTED,
-        Err(_) => Value::ERR.to_bits(),
+        Err(_) => {
+            cold_path();
+            Value::ERR.to_bits()
+        }
     }
 }
 
@@ -2990,6 +3012,7 @@ pub unsafe extern "C" fn allocate_instance_planned(
     // SAFETY: caller contract.
     let result = unsafe { allocate_instance(th, class, args, nargs) };
     if result == Value::ERR.to_bits() {
+        cold_path();
         return result;
     }
     // SAFETY: caller contract.
