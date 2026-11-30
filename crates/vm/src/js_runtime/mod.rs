@@ -28,7 +28,7 @@ pub mod buffers;
 mod callback;
 mod collections;
 pub use collections::{empty_collection_plan, trace_empty_collection, trace_table_append, trace_table_delete};
-pub use collections::{Cursor as CollectionCursor, is_map, next_entry as next_collection_entry};
+pub use collections::{Cursor as CollectionCursor, is_map, next_entry as next_collection_entry, quick_size as collection_size};
 pub(crate) mod commonjs;
 mod control;
 mod date;

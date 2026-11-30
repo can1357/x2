@@ -1555,6 +1555,15 @@ pub(super) fn get_prop_leaf(rt: &Rt, site: &AttrCache, object: Value) -> Option<
             (Gc::<Type>::downcast(object)?.version.get() == version).then_some(prototype)
         }
         Plan::DictData { index, name, proof } => dict_data_value(rt, object, index, name, proof),
+        // The only native getter a site caches: an exact `Map` or `Set`'s `size`, a count.
+        Plan::NativeGetter { version, .. } => {
+            if rt.type_of(object).version.get() != version
+                || js_runtime::native_expando_storage(rt, object).is_some()
+            {
+                return None;
+            }
+            js_runtime::collection_size(rt, object)
+        }
         Plan::Dict { guard, index, proto_type } => {
             let map = dict_plan(object, guard, proto_type)?;
             // SAFETY: this guard pins the live entry for the site's immutable name: a

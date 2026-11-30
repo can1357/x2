@@ -9,6 +9,7 @@ use core::ptr::{self, NonNull};
 use abi::{GcHeader, ObjKind, RootRange, Value};
 use gc::{EphemeronOps, Liveness, Tracer};
 
+use crate::layout::Fields;
 use crate::{Gc, HeapObject, InstanceLayout, PyResult, Rt, Type};
 
 /// A native payload whose Python references and resource destruction obey the collector.
@@ -163,6 +164,7 @@ unsafe impl HeapObject for Native {
         }
     }
 
+    #[inline]
     fn size(&self) -> usize {
         // SAFETY: a non-null operations pointer is the initialized payload's static table.
         unsafe { self.operations.get().as_ref() }.map_or(size_of::<Self>(), |ops| ops.content_size)
@@ -301,6 +303,16 @@ pub fn get<T: NativeObject>(value: &Value) -> Option<&T> {
     typed::<T>(*value)?;
     // SAFETY: the storage family and payload type matched above.
     Some(unsafe { get_unchecked::<T>(value) })
+}
+
+/// Trailing field `index` of the native object `object` (§4.4), found from its payload's
+/// static content size without the family dispatch of [`crate::Rt::fields`]; `UNBOUND` past
+/// its type's fields. The JS own-property lookups of native receivers read their dict here.
+#[inline]
+pub fn field(object: Gc<Native>, index: usize) -> Value {
+    // SAFETY: the content size is `size`'s, the live object's; its fields follow it.
+    let fields = unsafe { Fields::at(object.header_ptr(), object.size()) };
+    if index < fields.len() { fields.get(index) } else { Value::UNBOUND }
 }
 
 /// The object of `owner` when its initialized payload holds the `len` bytes at `field`, for a

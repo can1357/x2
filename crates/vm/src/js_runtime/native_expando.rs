@@ -5,6 +5,7 @@
 use abi::{ObjKind, Value};
 use objects::dict::{self, Dict};
 use objects::typeobj::Type;
+use objects::native::{self, Native};
 use objects::{Gc, PyResult, Rt, attrs, typeops};
 
 use crate::generator::AnyGen;
@@ -53,7 +54,11 @@ pub(super) fn storage(rt: &Rt, obj: Value) -> Option<Gc<Dict>> {
     if !obj.is_obj() {
         return None;
     }
-    if rt.type_of(obj).js_native_expando.get() {
+    let ty = rt.type_of(obj);
+    if ty.js_native_expando.get() {
+        if let Some(native) = Gc::<Native>::downcast(obj) {
+            return Gc::<Dict>::downcast(native::field(native, usize::from(ty.layout().dict_field)));
+        }
         return attrs::existing_dict(rt, obj);
     }
     Gc::<Dict>::downcast(generator(obj)?.js_expando())

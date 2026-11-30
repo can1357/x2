@@ -786,6 +786,14 @@ pub fn len(rt: &mut Rt, collection: Value) -> PyResult<usize> {
     Ok(table::of(&target).len())
 }
 
+/// The `size` of an exact `Map` or `Set` read without the getter call, for the interpreter's
+/// cached `size` reads (`js_cache`'s `Plan::NativeGetter`); `None` for any other receiver.
+#[inline]
+pub fn quick_size(rt: &Rt, this: Value) -> Option<Value> {
+    let storage = trace_storage(rt, this, true).or_else(|| trace_storage(rt, this, false))?;
+    int_value(i64::try_from(table::of(&storage).len()).ok()?).into()
+}
+
 // The trace operations share the interpreter's tables and key normalization; they decline
 // only a key whose normalization would need a fallible bigint conversion.
 pub(super) fn trace_storage(rt: &Rt, this: Value, map: bool) -> Option<Value> {
