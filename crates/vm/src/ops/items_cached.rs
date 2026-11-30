@@ -615,21 +615,21 @@ pub unsafe extern "C" fn set_item(
     // SAFETY: slow! published the running thread; no other mutable Rt borrow exists.
     let rt = unsafe { Rt::from_thread(th) };
     let result = container::setitem(rt, object, key, value);
-    if result.is_ok() {
-        // SAFETY: the fixed site array is rooted by the active frame's function.
+    // The countdown runs here, so a site that is not due makes no call.
+    // SAFETY: the fixed site array is rooted by the active frame's function.
+    if result.is_ok() && unsafe { quicken::due(addr_of_mut!((*site).state)) } {
+        // SAFETY: as above.
         unsafe { specialize_store(th, object, key, site) };
     }
     unit_to_abi(result)
 }
 
+/// Specialises the store site `site` that [`quicken::due`] just found due.
 #[cold]
 unsafe fn specialize_store(th: *mut Thread, object: Value, key: Value, site: *mut ItemCache) {
     // SAFETY: the caller holds the running thread and this site's owning Code.
     unsafe {
         let state = addr_of_mut!((*site).state);
-        if !quicken::due(state) {
-            return;
-        }
         let rt = Rt::from_thread_ref(th);
         let candidate = if object.is_list() && key.is_int() {
             Some((Op::SET_ITEM_LIST_INT, Op::SET_ITEM_DICT))
@@ -669,21 +669,21 @@ pub unsafe extern "C" fn get_item(
     // SAFETY: slow! published the running thread; no other mutable Rt borrow exists.
     let rt = unsafe { Rt::from_thread(th) };
     let result = container::getitem(rt, object, key);
-    if result.is_ok() {
-        // SAFETY: the fixed site array is rooted by the active frame's function.
+    // The countdown runs here, so a site that is not due makes no call.
+    // SAFETY: the fixed site array is rooted by the active frame's function.
+    if result.is_ok() && unsafe { quicken::due(addr_of_mut!((*site).state)) } {
+        // SAFETY: as above.
         unsafe { specialize(th, object, key, site) };
     }
     to_abi(result)
 }
 
+/// Specialises the load site `site` that [`quicken::due`] just found due.
 #[cold]
 unsafe fn specialize(th: *mut Thread, object: Value, key: Value, site: *mut ItemCache) {
     // SAFETY: the caller holds the running thread and this site's owning Code.
     unsafe {
         let state = addr_of_mut!((*site).state);
-        if !quicken::due(state) {
-            return;
-        }
         let rt = Rt::from_thread_ref(th);
         let candidate = if object.is_list() && key.is_int() {
             Some((Op::GET_ITEM_LIST_INT, Op::GET_ITEM_TUPLE_INT))
