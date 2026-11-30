@@ -562,19 +562,10 @@ fn pad(rt: &mut Rt, this: Value, args: &[Value], alignment: Alignment) -> PyResu
     if width == 1 && len(text) == 0 {
         return super::from_known(rt, &[fill], fill);
     }
-    let result = allocation(
-        rt,
-        rt.ty(BuiltinType::Str),
-        width as usize,
-        maximum_for(text).max(fill),
-    )?;
-    for index in 0..left {
-        super::write_point(result, index, fill);
-    }
+    let result = super::unfilled_allocation(rt, width as usize, maximum_for(text).max(fill))?;
+    super::fill_point(result, 0, fill, left);
     super::copy_into(result, left, text);
-    for index in left + len(text)..width as usize {
-        super::write_point(result, index, fill);
-    }
+    super::fill_point(result, left + len(text), fill, padding - left);
     Ok(result.value(rt))
 }
 fn center(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
@@ -596,15 +587,8 @@ fn zfill(rt: &mut Rt, this: Value, width: Value) -> PyResult<Value> {
     if width == 1 && len(text) == 0 {
         return Ok(rt.shared.get_mut().consts.latin1_chars[48]);
     }
-    let result = allocation(
-        rt,
-        rt.ty(BuiltinType::Str),
-        width as usize,
-        maximum_for(text),
-    )?;
-    for index in 0..padding {
-        super::write_point(result, index, 48);
-    }
+    let result = super::unfilled_allocation(rt, width as usize, maximum_for(text))?;
+    super::fill_point(result, 0, 48, padding);
     super::copy_into(result, padding, text);
     if len(text) > 0 && matches!(text.point(0), 43 | 45) {
         super::write_point(result, 0, text.point(0));

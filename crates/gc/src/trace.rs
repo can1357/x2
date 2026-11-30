@@ -63,6 +63,9 @@ pub struct Tracer {
     /// Last immutable shared owner reported during one uninterrupted mark walk.
     shared_owner: Option<NonNull<GcHeader>>,
     dedup_shared_owners: bool,
+    /// Young large objects a minor's root source reported other than as stable roots
+    /// (`Roots::stable_values`): they promote even if the minor keeps fresh leaves young.
+    pins: Vec<NonNull<GcHeader>>,
 }
 
 impl Default for Tracer {
@@ -99,6 +102,7 @@ impl Tracer {
             ephemerons: Vec::new(),
             shared_owner: None,
             dedup_shared_owners: false,
+            pins: Vec::new(),
         }
     }
 
@@ -257,6 +261,22 @@ impl Tracer {
     /// The reported references not taken yet.
     pub(crate) fn pending(&self) -> &[NonNull<GcHeader>] {
         &self.pending
+    }
+
+    /// Notes a young large object a root source reported as an ordinary root.
+    pub(crate) fn pin(&mut self, object: NonNull<GcHeader>) {
+        self.pins.push(object);
+    }
+
+    /// Takes the objects [`Self::pin`] noted, leaving the storage for the next minor.
+    pub(crate) fn take_pins(&mut self) -> Vec<NonNull<GcHeader>> {
+        core::mem::take(&mut self.pins)
+    }
+
+    /// Gives back the storage [`Self::take_pins`] took, emptied.
+    pub(crate) fn return_pins(&mut self, mut pins: Vec<NonNull<GcHeader>>) {
+        pins.clear();
+        self.pins = pins;
     }
 
     /// Takes every reported reference not taken yet, in the order they were reported.

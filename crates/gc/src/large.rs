@@ -49,6 +49,10 @@ struct LargeObject {
     /// Of a kind whose content holds no references (a byte string, a str, a big int):
     /// marking it costs nothing.
     leaf: bool,
+    /// A young leaf object that a minor collection already reached and kept young, or that
+    /// must not be kept young ([`LargeObjects::pin`]): the next minor that reaches it
+    /// promotes it.
+    aged: bool,
 }
 
 impl LargeObject {
@@ -72,27 +76,33 @@ pub struct LargeObjects {
     pool: Pool,
     /// Own mappings of freed objects kept for reuse (most recently freed last), so a program
     /// that keeps replacing big objects (a growing list's storage, a file read in megabyte
-    /// chunks, a byte string rebuilt by concatenation) reuses resident pages instead of
-    /// mapping, faulting in and unmapping fresh ones for each: mappings of at most
-    /// [`BIG_ENTRY`] touched bytes holding [`CACHE_SMALL`] in all, and at most one bigger
-    /// (the biggest freed). Each comes with the bytes its object
-    /// used (touched pages; the rest of its reservation was never touched and costs no
-    /// memory). Each sweep, each fresh mapping and substantial external allocations unmap the
-    /// oldest until [`CACHE_KEPT`] remain: above that, the cache holds only what the latest
-    /// sweep freed, pages that were resident just before it.
+    /// chunks, a byte string rebuilt by concatenation, `b * n` or `s * n` in a loop) reuses
+    /// resident pages instead of mapping, faulting in and unmapping fresh ones for each: up
+    /// to [`CACHE_LIMIT`] touched bytes in mappings within it, and at most one bigger (the
+    /// biggest freed). Each comes with the bytes its object used (touched pages; the rest of
+    /// its reservation was never touched and costs no memory). Each sweep, each fresh mapping or
+    /// arena and substantial external allocations unmap the oldest until [`CACHE_KEPT`]
+    /// remain: above that, the cache holds only what the latest sweep freed, pages that were
+    /// resident just before it, so it never raises the peak.
     cache: Vec<(Mapping, usize)>,
     /// Touched bytes of the cached mappings.
     cached: usize,
     /// Bytes mapped for the old objects of kinds without references.
     old_leaf: usize,
+    /// Leaf objects allocated since the last sweep: while there are none, no minor keeps an
+    /// object young ([`LargeObjects::start_aging`]).
+    fresh_leaves: usize,
+    /// The minor collection in progress keeps fresh leaf objects young once
+    /// ([`LargeObjects::mark`]).
+    aging: bool,
 }
 
-/// The most touched bytes of the freed mappings of at most [`BIG_ENTRY`] bytes
-/// [`LargeObjects`] keeps for reuse: about what one nursery of allocation replaces.
-const CACHE_SMALL: usize = 4 << 20;
-/// Touched bytes above which a freed mapping is big: [`LargeObjects`] keeps one, the biggest,
-/// for the multi-megabyte byte strings of streaming I/O.
-const BIG_ENTRY: usize = 1 << 20;
+/// The most touched bytes of freed mappings [`LargeObjects`] keeps for reuse: every object
+/// a sweep frees in a loop replacing objects of up to several megabytes (one nursery of
+/// allocation, up to its 64 MiB maximum, holds several of them), so the next ones fault in
+/// no fresh pages. One bigger mapping is kept besides them, the biggest, for the huge byte
+/// strings of streaming I/O.
+const CACHE_LIMIT: usize = 64 << 20;
 /// The touched bytes of freed mappings [`LargeObjects`] keeps across a sweep.
 const CACHE_KEPT: usize = 1 << 20;
 
@@ -189,7 +199,9 @@ impl LargeObjects {
             frozen: false,
             registered: false,
             leaf,
+            aged: false,
         };
+        self.fresh_leaves += usize::from(leaf);
         self.objects.insert(start, object);
         Ok((base, dirty))
     }
@@ -268,11 +280,12 @@ impl LargeObjects {
     }
 
     /// Keeps the mapping of a freed object for reuse, unmapping the oldest cached ones to make
-    /// room (the newest frees are the likeliest to be asked for again: a growing object
-    /// leaves its smaller predecessors behind); a big one replaces only a smaller big one.
+    /// room within [`CACHE_LIMIT`] (the newest frees are the likeliest to be asked for again:
+    /// a growing object leaves its smaller predecessors behind); one past the limit is kept
+    /// besides them, replacing only a smaller one past it.
     fn retire(&mut self, mapping: Mapping, touched: usize) {
-        if touched > BIG_ENTRY {
-            if let Some(index) = self.cache.iter().position(|&(_, used)| used > BIG_ENTRY) {
+        if touched > CACHE_LIMIT {
+            if let Some(index) = self.cache.iter().position(|&(_, used)| used > CACHE_LIMIT) {
                 if self.cache[index].1 >= touched {
                     return;
                 }
@@ -280,19 +293,21 @@ impl LargeObjects {
                 self.cached -= used;
             }
         } else {
-            let mut small: usize = self
+            let mut kept: usize = self
                 .cache
                 .iter()
                 .map(|&(_, used)| used)
-                .filter(|&used| used <= BIG_ENTRY)
+                .filter(|&used| used <= CACHE_LIMIT)
                 .sum();
-            while small + touched > CACHE_SMALL {
-                let Some(index) = self.cache.iter().position(|&(_, used)| used <= BIG_ENTRY) else {
-                    break;
-                };
+            while kept + touched > CACHE_LIMIT {
+                let index = self
+                    .cache
+                    .iter()
+                    .position(|&(_, used)| used <= CACHE_LIMIT)
+                    .expect("the kept bytes are in cached mappings within the limit");
                 let (_, used) = self.cache.remove(index);
                 self.cached -= used;
-                small -= used;
+                kept -= used;
             }
         }
         self.cached += touched;
@@ -303,11 +318,17 @@ impl LargeObjects {
     /// until at most [`CACHE_KEPT`] bytes of both remain: at each sweep, before the heap maps
     /// new pages and when a live object makes a substantial external allocation.
     pub fn trim_cache(&mut self) {
+        self.trim_mappings();
+        self.pool.shed_to(CACHE_KEPT - self.cached);
+    }
+
+    /// Unmaps the oldest cached mappings until at most [`CACHE_KEPT`] touched bytes remain,
+    /// leaving the pool's idle pages: when the heap commits new arena pages.
+    pub fn trim_mappings(&mut self) {
         while self.cached > CACHE_KEPT {
             let (_, touched) = self.cache.remove(0);
             self.cached -= touched;
         }
-        self.pool.shed_to(CACHE_KEPT - self.cached);
     }
 
     /// Unmaps every cached mapping and gives back the pool's idle pages (an explicit
@@ -372,8 +393,12 @@ impl LargeObjects {
     }
 
     /// Marks the large object starting at `addr` for `walk`, with one lookup:
-    /// `Some((previously old, newly marked))`, or `None`
-    /// when no large object starts there. Addresses outside every mapping ever made are
+    /// `Some((needs no promotion, newly marked))`, or `None` when no large object starts
+    /// there. The first is whether it was old, or, in a minor that keeps objects young
+    /// ([`Self::start_aging`]), whether this is a fresh leaf that it keeps young once:
+    /// a leaf's content costs no marking when it is reached again, while promoting it
+    /// costs a major collection to free it (a byte string or str rebuilt in a loop dies
+    /// young at the next minor instead). Addresses outside every mapping ever made are
     /// rejected without a lookup.
     // Out of line: the marking loop, its only caller, mostly reaches arena objects.
     #[cold]
@@ -382,15 +407,75 @@ impl LargeObjects {
         if addr < self.low || addr >= self.high {
             return None;
         }
+        let aging = self.aging;
         let object = self.objects.get_mut(&addr)?;
         let old = object.old;
         if old && walk != Mark::Major {
             return Some((true, false));
         }
+        if mem::replace(&mut object.marked, true) {
+            return Some((old, false));
+        }
         if walk == Mark::Minor {
+            // A registered object promotes: young registrations move to the old list.
+            if aging && object.leaf && !object.aged && !object.registered {
+                object.aged = true;
+                return Some((true, true));
+            }
             object.old = true;
         }
-        Some((old, !mem::replace(&mut object.marked, true)))
+        Some((old, true))
+    }
+
+    /// Whether the minor collection in progress keeps fresh leaf objects young once.
+    pub(crate) const fn is_aging(&self) -> bool {
+        self.aging
+    }
+
+    /// Starts a minor collection: it keeps fresh leaf objects young once when leaf objects
+    /// were allocated since the last sweep; true then. The sweep ends it.
+    pub(crate) fn start_aging(&mut self) -> bool {
+        self.aging = self.fresh_leaves != 0;
+        self.aging
+    }
+
+    /// Whether the minor in progress leaves the large object starting at `addr` young: a
+    /// leaf it kept young, or a fresh one it has not reached yet (which it will keep young
+    /// when it does): a dirty card that refers to it stays dirty for the next minor. Only
+    /// meaningful while [`Self::start_aging`]'s minor marks.
+    pub(crate) fn stays_young(&self, addr: usize) -> bool {
+        if !self.aging || addr < self.low || addr >= self.high {
+            return false;
+        }
+        self.objects
+            .get(&addr)
+            .is_some_and(|object| {
+                object.leaf
+                    && !object.old
+                    && !object.registered
+                    && (object.marked || !object.aged)
+            })
+    }
+
+    /// Promotes the leaf starting at `addr` that the minor in progress marked and would have
+    /// kept young: its sweep counts it promoted.
+    pub(crate) fn promote_kept(&mut self, addr: usize) {
+        let object = self.objects.get_mut(&addr).expect("a kept large object");
+        debug_assert!(object.marked && !object.old);
+        object.old = true;
+    }
+
+    /// Makes the large object starting at `addr` promote like any other object when the
+    /// minor in progress, which has marked nothing yet, marks it: for an ordinary root, which
+    /// its source may stop reporting once it is old (`Roots::stable_values`).
+    pub(crate) fn pin(&mut self, addr: usize) {
+        if addr < self.low || addr >= self.high {
+            return;
+        }
+        if let Some(object) = self.objects.get_mut(&addr) {
+            debug_assert!(!object.marked, "pinned before marking");
+            object.aged = true;
+        }
     }
 
     /// Makes the old large object starting at `addr` young again, unless it is frozen,
@@ -455,7 +540,8 @@ impl LargeObjects {
     /// Trims the cache and the pool's idle pages to [`CACHE_KEPT`], then returns to the pool,
     /// caches or unmaps every object `scope` frees,
     /// handing it to `release` first (and with `poison` filling its bytes with [`POISON`]
-    /// after) and clears all marks. Minor rescue marks keep their objects young.
+    /// after) and clears all marks. Minor rescue marks keep their objects young, and so do
+    /// the marks of the leaf objects a minor keeps young once ([`Self::mark`]).
     pub fn sweep(
         &mut self,
         scope: Scope,
@@ -465,6 +551,8 @@ impl LargeObjects {
         // Beyond a small reserve, what the previous sweep freed and nothing reused since
         // goes back to the system.
         self.trim_cache();
+        self.aging = false;
+        self.fresh_leaves = 0;
         let mut census = Census::default();
         let mut dead = Vec::new();
         for (&start, object) in &mut self.objects {
@@ -612,7 +700,7 @@ impl LargeObjects {
 #[cfg(test)]
 mod tests {
     use super::pool::CHUNK;
-    use super::{BIG_ENTRY, CACHE_KEPT, CACHE_SMALL, LargeObjects, POOL_LIMIT, mapped_size};
+    use super::{CACHE_KEPT, CACHE_LIMIT, LargeObjects, POOL_LIMIT, mapped_size};
     use crate::arena::{Mark, Scope};
     use crate::mapping::page_size;
 
@@ -718,7 +806,7 @@ mod tests {
         }
         free_all(&mut objects);
         let size = POOL_LIMIT + 64 * 1024 - 100;
-        let count = CACHE_SMALL / mapped_size(size).expect("a mappable size");
+        let count = CACHE_LIMIT / mapped_size(size).expect("a mappable size");
         let freed: Vec<usize> = (0..count).map(|_| alloc(&mut objects, size).0).collect();
         free_all(&mut objects);
         let reused = (0..count)
@@ -728,17 +816,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_biggest_big_mapping_is_kept_and_trimming_drops_it() {
+    fn only_the_biggest_mapping_past_the_limit_is_kept_and_trimming_drops_it() {
         let mut objects = LargeObjects::default();
-        let big = 4 * BIG_ENTRY;
-        let bigger = 6 * BIG_ENTRY;
+        let big = CACHE_LIMIT + 4 * page_size();
+        let bigger = CACHE_LIMIT + 6 * page_size();
         alloc(&mut objects, big);
         let (kept, _) = alloc(&mut objects, bigger);
         free_all(&mut objects);
         assert_eq!(
             objects.cached_bytes(),
             bigger,
-            "one big mapping, the biggest"
+            "one mapping past the limit, the biggest"
         );
         let (reused, dirty) = alloc(&mut objects, big);
         assert_eq!(reused, kept, "a smaller request takes it, cut to its size");
@@ -747,5 +835,36 @@ mod tests {
         assert_eq!(objects.cached_bytes(), big);
         objects.trim_cache();
         assert!(objects.cached_bytes() <= CACHE_KEPT);
+    }
+
+    /// A loop replacing multi-megabyte objects (`b'x' * 10_000_000`) frees several of them in
+    /// each sweep: all of them come back for the next ones, with no fresh pages to fault in,
+    /// and the next sweep gives back what nothing reused.
+    #[test]
+    fn every_mapping_a_sweep_frees_is_reused_within_the_limit() {
+        let mut objects = LargeObjects::default();
+        let size = 10 << 20;
+        let freed: Vec<usize> = (0..4).map(|_| alloc(&mut objects, size).0).collect();
+        free_all(&mut objects);
+        assert_eq!(objects.cached_bytes(), 4 * size);
+        for _ in 0..3 {
+            let (again, dirty) = alloc(&mut objects, size - 16);
+            assert!(freed.contains(&again), "a freed mapping comes back");
+            assert_eq!(dirty, size);
+        }
+        assert_eq!(objects.cached_bytes(), size);
+        // Past the limit, the oldest frees make room for the newest.
+        let count = CACHE_LIMIT / size + 2;
+        for _ in 0..count {
+            alloc(&mut objects, size);
+        }
+        free_all(&mut objects);
+        assert_eq!(objects.cached_bytes(), CACHE_LIMIT / size * size);
+        objects.sweep(Scope::Young, false, &mut |_| {});
+        assert!(
+            objects.cached_bytes() <= CACHE_KEPT,
+            "a sweep trims what nothing reused"
+        );
+        objects.release_cache();
     }
 }

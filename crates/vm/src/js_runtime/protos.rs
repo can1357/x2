@@ -701,6 +701,18 @@ pub(super) fn array_join(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
             return joined;
         }
     }
+    // Holes, `undefined` and `null` all join as "" (a hole reads `undefined` when no
+    // prototype has an indexed property), so an array of only those (`Array(n).join(s)`)
+    // is the separator repeated, without a getter or an empty part per element.
+    if len > 1
+        && list::len(items) == len
+        && list::js_properties(items).is_none()
+        && !list::is_js_locked(items)
+        && (!list::has_holes(items) || super::array_intrinsics::clean_front_chain(rt))
+        && (0..len).all(|index| list::item_at(items, index).is_some_and(|value| value.is_none() || value.is_undefined()))
+    {
+        return string::repeat_utf16(rt, separator, len - 1);
+    }
     // Keep coerced strings alive across later indexed getters and ToString hooks.
     abi::rooted(rt, len + 1, |rt, roots| {
         roots.set(len, separator.value(rt));
@@ -2217,9 +2229,10 @@ fn pad(rt: &mut Rt, args: &[Value], at_start: bool) -> PyResult<Value> {
     if target <= current { return Ok(text.value(rt)); }
     let filler = arg(args, 2);
     if filler.is_undefined() {
-        // The default filler is one space: no string to make or look up for Latin-1 text.
+        // The default filler is one space: the shared one-character string.
         if target > PAD_LIMIT { return Err(range_error(rt, "Invalid string length")); }
-        if let Some(padded) = string::padded_latin1(rt, text, b" ", target - current, at_start) {
+        let space = Gc::<Str>::exact(rt.shared().consts.latin1_chars[usize::from(b' ')]).expect("the shared space");
+        if let Some(padded) = string::padded(rt, text, space, target - current, at_start) {
             return padded;
         }
     }
@@ -2228,9 +2241,7 @@ fn pad(rt: &mut Rt, args: &[Value], at_start: bool) -> PyResult<Value> {
     if string::len(fill) == 0 { return Ok(text.value(rt)); }
     if target > PAD_LIMIT { return Err(range_error(rt, "Invalid string length")); }
     let missing = target - current;
-    if let Some(pattern) = string::narrow_units(&fill)
-        && let Some(padded) = string::padded_latin1(rt, text, pattern, missing, at_start)
-    {
+    if let Some(padded) = string::padded(rt, text, fill, missing, at_start) {
         return padded;
     }
     let units = utf16_units(text);

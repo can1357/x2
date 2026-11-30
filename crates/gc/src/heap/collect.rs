@@ -107,6 +107,11 @@ pub struct Roots<'a> {
     /// Set for the verifier's second report, which looks for where a root that is no live
     /// object came from ([`Heap::bad_root_source`]).
     search: Option<&'a mut RootSearch>,
+    /// A minor that keeps fresh large leaf objects young: an ordinary root pins the one it
+    /// reaches directly ([`Tracer::pin`]).
+    aging: bool,
+    /// Inside [`Self::stable_values`].
+    stable: bool,
 }
 
 /// What the verifier's second report looks for: a root that is no live object
@@ -164,6 +169,8 @@ impl<'a> Roots<'a> {
             kind,
             verify: false,
             search: None,
+            aging: matches!(kind, CollectionKind::Minor) && heap.large.is_aging(),
+            stable: false,
         }
     }
 
@@ -175,6 +182,8 @@ impl<'a> Roots<'a> {
             kind: CollectionKind::Major,
             verify: true,
             search: None,
+            aging: false,
+            stable: false,
         }
     }
 
@@ -191,6 +200,8 @@ impl<'a> Roots<'a> {
             kind: CollectionKind::Major,
             verify: true,
             search: Some(search),
+            aging: false,
+            stable: false,
         }
     }
 
@@ -279,8 +290,20 @@ impl<'a> Roots<'a> {
                 slice::from_raw_parts_mut(stack.top, dead_len),
             )
         };
-        self.values(live);
+        self.stable_values(live);
         dead.fill(Value::NONE);
+    }
+
+    /// Reports root values that the source reports again at every collection for as long as
+    /// it holds them, such as an interpreter's value stack. A large byte string or str that
+    /// only such roots (and old objects that stay remembered) reach may stay young past one
+    /// minor collection, and then dies young when they drop it. Every other root promotes
+    /// what it reaches directly, so a source may stop reporting what it reported once in a
+    /// minor (constants compiled into code, cached names): it is old afterwards.
+    pub fn stable_values(&mut self, values: &[Value]) {
+        let stable = mem::replace(&mut self.stable, true);
+        self.values(values);
+        self.stable = stable;
     }
 
     /// Reports one root value.
@@ -338,6 +361,12 @@ impl<'a> Roots<'a> {
         {
             return;
         }
+        if self.aging && !self.stable {
+            let addr = header.addr().get();
+            if self.heap.large.span().contains(&addr) && !self.heap.arenas.span().contains(&addr) {
+                self.tracer.pin(header);
+            }
+        }
         self.tracer.object(header.as_ptr());
     }
 }
@@ -384,6 +413,15 @@ impl Liveness<'_> {
     #[inline]
     pub fn is_object_live(&self, object: NonNull<GcHeader>) -> bool {
         self.heap.survives(object.addr().get(), self.scope)
+    }
+
+    /// [`Self::is_young`] for the object starting at `object`. A survivor of a minor stays
+    /// young when only a finalizer rescue reached it or when the minor keeps it, a large byte
+    /// string or str, young once: a weak table that visits only its young referents in a
+    /// minor must visit it again in the next one.
+    #[inline]
+    pub fn is_object_young(&self, object: NonNull<GcHeader>) -> bool {
+        self.heap.is_young(object.addr().get())
     }
 }
 
@@ -917,8 +955,17 @@ impl Heap {
         let heap_size = self.live_object_count();
         self.verify_point("before a minor collection");
         self.reset_cursors();
+        let aging = self.large.start_aging();
         let mut tracer = mem::take(&mut self.tracer);
         self.report_roots(&mut tracer, CollectionKind::Minor);
+        if aging {
+            let pins = tracer.take_pins();
+            for &pin in &pins {
+                // Nothing is marked yet: an ordinary root promotes what it reaches directly.
+                self.large.pin(pin.addr().get());
+            }
+            tracer.return_pins(pins);
+        }
         self.scan_native_stack(&mut tracer);
         // A safe point need not have drained the previous minor's queue yet.
         for object in self.finalizers.queued() {
@@ -929,6 +976,11 @@ impl Heap {
         }
         let mut remembered = mem::take(self.remembered.get_mut());
         for &owner in &remembered {
+            self.trace_children(owner, &mut tracer);
+        }
+        // The objects the previous minor held for this one (it kept a large leaf young).
+        let mut held = mem::take(&mut self.held);
+        for &owner in &held {
             self.trace_children(owner, &mut tracer);
         }
         self.trace_dirty_cards(Scope::Young, &mut tracer);
@@ -950,6 +1002,39 @@ impl Heap {
                 update_flags(owner, rewatch);
             }
         }
+        held.clear();
+        mem::swap(&mut held, &mut self.carried);
+        let mut kept = mem::take(&mut self.kept);
+        if !kept.is_empty() && held.len() + remembered.len() + tables.len() > HELD_LIMIT {
+            // Rescanning that many objects at the next minor would cost more than a major's
+            // share for the leaves: promote them now, as any other object.
+            for &object in &kept {
+                self.large.promote_kept(object.addr().get());
+                // SAFETY: a kept object is marked and allocated; the collector owns its flags.
+                unsafe { update_flags(object, promoted) };
+            }
+            kept.clear();
+        }
+        if !kept.is_empty() {
+            // This minor kept a large leaf young, so "a minor promotes what it reaches" does
+            // not hold for it: the next minor rescans every object this one promoted or
+            // rescanned, so it sees every reference to that leaf, those a store with an
+            // elided barrier makes before the next allocation included (`gc.md`, "Ordinary
+            // minor roots always promote"). They are watched again, so later stores into them
+            // take the barrier and each is held for one minor only. A weak-key table does not
+            // report a value it settled twice, so the old tables it settled are held too.
+            held.extend(remembered.iter().copied());
+            held.extend(tables.iter().map(|&(owner, _)| owner).filter(|owner| {
+                // SAFETY: a settled table is a live object.
+                unsafe { owner.as_ref() }.flags().contains(GcFlags::OLD)
+            }));
+        } else {
+            held.clear();
+        }
+        self.held = held;
+        self.carried.shrink_to(CARRIED_KEPT);
+        kept.clear();
+        self.kept = kept;
         remembered.clear();
         *self.remembered.get_mut() = remembered;
         if rescued {
@@ -1399,6 +1484,7 @@ impl Heap {
     fn mark(&mut self, tracer: &mut Tracer, walk: Mark, budget: usize) -> bool {
         let mut marked = 0;
         let mut last_types = [ptr::null_mut(); 32];
+        let aging = walk == Mark::Minor && self.large.is_aging();
         tracer.begin_shared_owner_dedup();
         while marked < budget {
             let Some(object) = tracer.pop() else {
@@ -1429,10 +1515,26 @@ impl Heap {
                 tracer.object(ty);
                 *last = ty;
             }
+            if aging {
+                // A fresh object reported old in a minor is a leaf it keeps young; the
+                // others it promotes, and the next minor rescans them if a leaf stays young.
+                if old {
+                    self.kept.push(object);
+                } else {
+                    self.carried.push(object);
+                }
+            }
             self.trace_fields(object, tracer);
         }
         tracer.end_shared_owner_dedup();
         tracer.is_empty()
+    }
+
+    /// Whether `object` is a large leaf the minor in progress leaves young; arena objects are
+    /// rejected without a lookup.
+    pub(super) fn stays_young(&self, object: NonNull<GcHeader>) -> bool {
+        let addr = object.addr().get();
+        !self.arenas.span().contains(&addr) && self.large.stays_young(addr)
     }
 
     /// Settles the weak-key tables marking reported ([`EphemeronOps`]) once `tracer` has
@@ -1510,6 +1612,10 @@ impl Heap {
         };
         let small = self.arenas.sweep(scope, poison, cache_chunks, &mut release);
         let large = self.large.sweep(scope, poison, &mut release);
+        if scope == Scope::Full {
+            // Every survivor is old now, and objects the list held may have died.
+            self.held.clear();
+        }
         self.stats.external_bytes = self.stats.external_bytes.saturating_sub(released);
         small.plus(large)
     }
@@ -1524,6 +1630,14 @@ const fn promoted(flags: GcFlags) -> GcFlags {
 const fn rewatch(flags: GcFlags) -> GcFlags {
     flags.without(GcFlags::REMEMBERED).with(GcFlags::WATCH)
 }
+
+/// Capacity of the list of objects a minor that keeps fresh leaves young promotes, kept
+/// between minors (16 KiB).
+const CARRIED_KEPT: usize = 2048;
+
+/// The most objects a minor holds for the next one to rescan (`Heap::held`); past it, it
+/// promotes the large leaf objects it would keep young instead.
+const HELD_LIMIT: usize = 4096;
 
 /// The [`HeapStats::pause_histogram`](super::HeapStats::pause_histogram) bucket of `pause`:
 /// `floor(log2(microseconds))`, clamped to the bucket range.
@@ -3748,6 +3862,10 @@ mod tests {
         assert!(!fixture.heap.major_due());
         let leaf = store_large_str(&mut fixture, owner);
         collect_young(&mut fixture);
+        assert!(!is_old(&fixture, leaf), "the first minor keeps a fresh leaf young");
+        assert_eq!(fixture.heap.large.old_leaf_bytes(), 0);
+        assert!(!fixture.heap.major_due());
+        collect_young(&mut fixture);
         assert!(is_old(&fixture, leaf));
         assert_eq!(fixture.heap.large.old_leaf_bytes(), LEAF);
         assert!(
@@ -3775,6 +3893,179 @@ mod tests {
         assert_eq!(fixture.heap.large.old_leaf_bytes(), 0);
     }
 
+    /// A large leaf object a minor reaches for the first time through a barriered store into
+    /// an old object stays young once, and the next minor rescans that object, so it still
+    /// sees the reference: it promotes the leaf then.
+    #[test]
+    fn a_fresh_leaf_in_an_old_object_stays_young_once_and_its_owner_is_rescanned() {
+        let mut fixture = Fixture::small();
+        register_str(&mut fixture);
+        let owner = root_pair(&mut fixture, int(1));
+        collect(&mut fixture);
+        let leaf = store_large_str(&mut fixture, owner);
+        collect_young(&mut fixture);
+        assert!(!is_old(&fixture, leaf), "kept young once");
+        assert_eq!(flags_of(&fixture, owner), PROMOTED, "watched again");
+        assert!(is_held(&fixture, owner), "the next minor rescans the old referrer");
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        collect_young(&mut fixture);
+        assert!(is_old(&fixture, leaf), "reached again through the held owner");
+        assert_eq!(flags_of(&fixture, leaf), PROMOTED);
+        assert!(fixture.heap.held.is_empty(), "nothing stayed young");
+        assert_eq!(fixture.heap.large.old_leaf_bytes(), LEAF);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
+    /// Stores a fresh [`LEAF`]-byte str into slot `at` of the holder `owner` with the range
+    /// barrier, which dirties a card of a big holder; returns the str hidden.
+    #[inline(never)]
+    fn store_large_str_at(fixture: &mut Fixture, owner: NonNull<Holder>, at: usize) -> usize {
+        let leaf = fixture
+            .heap
+            .alloc(ObjKind::Str, ptr::null_mut(), LEAF)
+            .expect("large str");
+        // SAFETY: the holder is rooted and slot `at` is initialised and in bounds.
+        unsafe {
+            let holder = owner.as_ref();
+            holder.items.add(at).write(value(leaf));
+            fixture.heap.barrier_range(owner.cast(), holder.len, at..at + 1);
+        }
+        hide(leaf.addr().get())
+    }
+
+    /// A store of a fresh large leaf into an old object big enough for cards dirties one: a
+    /// minor that keeps the leaf young keeps that card dirty, and the next one promotes it.
+    #[test]
+    fn a_card_referring_to_a_leaf_kept_young_stays_dirty_for_the_next_minor() {
+        let mut fixture = Fixture::small();
+        register_str(&mut fixture);
+        let owner = fixture.holder(&vec![Value::NONE; 4096]);
+        fixture.roots().extra.push(value(owner));
+        collect(&mut fixture);
+        let leaf = store_large_str_at(&mut fixture, owner, 3000);
+        assert!(fixture.heap.remembered.borrow().is_empty(), "a card, not the whole owner");
+        collect_young(&mut fixture);
+        assert!(!is_old(&fixture, leaf), "kept young once");
+        assert_eq!(fixture.heap.verify(), Ok(()), "the card still records the edge");
+        collect_young(&mut fixture);
+        assert!(is_old(&fixture, leaf));
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
+    /// Allocates a fresh [`LEAF`]-byte str and roots it in stack slot `slot`, a stable root;
+    /// returns it hidden.
+    #[inline(never)]
+    fn root_large_str(fixture: &mut Fixture, slot: usize) -> usize {
+        let leaf = fixture
+            .heap
+            .alloc(ObjKind::Str, ptr::null_mut(), LEAF)
+            .expect("large str");
+        let roots = fixture.roots();
+        roots.stack[slot] = value(leaf);
+        roots.top = roots.top.max(slot + 1);
+        roots.high_water = roots.top;
+        hide(leaf.addr().get())
+    }
+
+    /// The store barrier elision makes across a minor that kept a large leaf young: an owner
+    /// young before the minor and a leaf only a stable root held across it, stored without
+    /// a barrier after it (as a list's growth does after allocating), keep the leaf alive,
+    /// because the next minor rescans everything that minor promoted.
+    #[test]
+    fn a_store_elided_across_a_minor_that_kept_a_leaf_young_keeps_it_alive() {
+        let mut fixture = Fixture::small();
+        register_str(&mut fixture);
+        let leaf = root_large_str(&mut fixture, 1);
+        let pair = fixture.pair(int(1), Value::NONE);
+        fixture.roots().stack[0] = value(pair);
+        let owner = hide(pair.addr().get());
+        collect_young(&mut fixture);
+        assert!(!is_old(&fixture, leaf), "only a stable root held it: kept young once");
+        assert_eq!(flags_of(&fixture, owner), PROMOTED);
+        assert!(is_held(&fixture, owner), "promoted by a minor that kept a leaf young");
+        let stored = fixture.roots().stack[1];
+        let pair = fixture
+            .heap
+            .object_containing(unhide(owner))
+            .expect("allocated")
+            .cast::<Pair>();
+        // SAFETY: the pair is allocated; this is the store an elided barrier skips.
+        unsafe { (*pair.as_ptr()).second = stored };
+        fixture.roots().stack[1] = Value::NONE;
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        collect_young(&mut fixture);
+        assert!(is_old(&fixture, leaf), "reached through the held owner");
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
+    /// Whether the next minor rescans the object hidden as `hidden` (`Heap::held`).
+    #[inline(never)]
+    fn is_held(fixture: &Fixture, hidden: usize) -> bool {
+        let object = fixture
+            .heap
+            .object_containing(unhide(hidden))
+            .expect("allocated");
+        fixture.heap.held.contains(&object)
+    }
+
+    /// A loop replacing a large str held by an old object (`s = b * n` in a module): each
+    /// allocation runs a minor, which keeps the newest str young and frees the one before
+    /// it young, so nothing is promoted, no major runs and memory stays at a few strs.
+    #[test]
+    fn replacing_a_large_leaf_in_a_loop_runs_no_major_and_bounds_memory() {
+        let mut fixture = Fixture::small();
+        register_str(&mut fixture);
+        let owner = root_pair(&mut fixture, int(1));
+        collect(&mut fixture);
+        let majors = fixture.heap.stats().major_collections;
+        let minors = fixture.heap.stats().minor_collections;
+        for _ in 0..16 {
+            scrub_stack();
+            store_large_str(&mut fixture, owner);
+            assert_eq!(fixture.heap.verify(), Ok(()));
+        }
+        let stats = fixture.heap.stats();
+        assert!(stats.minor_collections >= minors + 15, "every allocation ran a minor");
+        assert_eq!(stats.major_collections, majors, "no leaf was promoted");
+        assert_eq!(fixture.heap.large.old_leaf_bytes(), 0);
+        assert!(
+            stats.peak_committed_bytes < 4 * LEAF + (8 << 20),
+            "a few strs, not one per iteration: {}",
+            stats.peak_committed_bytes
+        );
+    }
+
+    /// The mapping of a large object a sweep freed stays cached for the next large object,
+    /// but committing new arena pages gives it back first, so the cache never adds to the
+    /// peak.
+    #[test]
+    fn new_arena_pages_give_back_cached_large_mappings() {
+        // A nursery big enough that filling the committed arenas runs no collection.
+        let mut fixture = Fixture::new(HeapConfig {
+            reserve_bytes: 256 * ARENA_SIZE,
+            budget_bytes: 64 << 20,
+            max_budget_bytes: 64 << 20,
+            ..HeapConfig::default()
+        });
+        register_str(&mut fixture);
+        let owner = root_pair(&mut fixture, int(1));
+        store_large_str(&mut fixture, owner);
+        store_large_buffer(&mut fixture, owner, false);
+        collect_young(&mut fixture);
+        assert_eq!(fixture.heap.large.cached_bytes(), LEAF, "the dead str's mapping");
+        let minors = fixture.heap.stats().minor_collections;
+        let committed = fixture.heap.arenas.committed_bytes();
+        while fixture.heap.arenas.committed_bytes() == committed {
+            fixture.pair(int(2), Value::NONE);
+        }
+        assert_eq!(
+            fixture.heap.stats().minor_collections,
+            minors,
+            "no sweep trimmed it"
+        );
+        assert!(fixture.heap.large.cached_bytes() <= 1 << 20);
+    }
+
     /// A minor that starts a major cycle before an allocation of a nursery or more finishes
     /// the cycle at once, so the garbage it finds is freed before that allocation.
     #[test]
@@ -3784,6 +4075,7 @@ mod tests {
         let owner = root_pair(&mut fixture, int(1));
         collect(&mut fixture);
         let leaf = store_large_str(&mut fixture, owner);
+        collect_young(&mut fixture);
         collect_young(&mut fixture);
         assert!(is_old(&fixture, leaf));
         store_large_buffer(&mut fixture, owner, false);

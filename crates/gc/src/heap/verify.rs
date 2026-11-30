@@ -23,8 +23,9 @@ impl Heap {
     ///
     /// Generational and incremental invariants too: `OLD` agrees with the object's age,
     /// `WATCH` is set exactly on old objects that are not `REMEMBERED`, `REMEMBERED` exactly
-    /// on the objects in the remembered set; outside a major cycle no old, unremembered
-    /// object refers to a young one outside its recorded cards ([`VerifyError::UnrecordedEdge`]);
+    /// on the objects in the remembered set; outside a major cycle no old, unremembered object
+    /// that the last minor did not hold for the next one refers to a young one outside its
+    /// recorded cards ([`VerifyError::UnrecordedEdge`]);
     /// during a major cycle no marked, unremembered object refers from a clean slot to an
     /// object that is neither marked nor on the mark stack ([`VerifyError::LostEdge`]).
     /// While every sweep has poisoned what it freed (debug builds, verify mode from the
@@ -69,6 +70,7 @@ impl Heap {
             remembered,
             gray,
             cards,
+            held: self.held.iter().copied().collect(),
         };
         for object in self
             .arenas
@@ -192,7 +194,12 @@ impl Heap {
         }
         for &target in targets {
             let target_addr = target.addr().get();
-            if !self.marking && old && !self.is_old(target_addr) && !covered.contains(&target) {
+            if !self.marking
+                && old
+                && !self.is_old(target_addr)
+                && !covered.contains(&target)
+                && !sets.held.contains(&object)
+            {
                 return Err(VerifyError::UnrecordedEdge {
                     object: addr,
                     target: target_addr,
@@ -215,6 +222,8 @@ struct Sets {
     remembered: HashSet<NonNull<GcHeader>>,
     gray: HashSet<NonNull<GcHeader>>,
     cards: HashMap<NonNull<GcHeader>, Vec<Range<usize>>>,
+    /// Old objects the next minor rescans (`Heap::held`): their edges are recorded.
+    held: HashSet<NonNull<GcHeader>>,
 }
 
 #[cfg(test)]

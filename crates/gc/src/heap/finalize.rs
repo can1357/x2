@@ -370,7 +370,21 @@ impl Heap {
     ) -> Vec<NonNull<GcHeader>> {
         let mut tracer = Tracer::new();
         referrers_first(dead, |object, out| {
-            self.dead_children(object, scope, &mut tracer, out);
+            // A dead child that refers to nothing (no trace function: strings, bytes, a
+            // stream's read chunk) and is not registered leads to no registered object: as a
+            // node it would only be a component without members or edges, which changes no
+            // order. Leaving it out spares it an index, a hash entry and a trace.
+            self.trace_children(object, &mut tracer);
+            out.extend(tracer.drain().filter(|&child| {
+                let addr = child.addr().get();
+                if !self.is_object_start(child) || self.survives(addr, scope) {
+                    return false;
+                }
+                // SAFETY: allocated objects start with a header written at allocation.
+                let kind = unsafe { child.as_ref() }.kind();
+                self.kinds.get(kind).is_some_and(|ops| ops.trace.is_some())
+                    || self.is_registered(addr)
+            }));
         })
     }
 

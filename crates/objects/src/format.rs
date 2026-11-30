@@ -749,17 +749,37 @@ pub fn format_str(rt: &mut Rt, value: Gc<Str>, spec: Gc<Str>) -> PyResult<Value>
             "'=' alignment not allowed in string format specifier",
         ));
     }
-    if parsed.width <= string::len(value)
-        && parsed.precision.is_none_or(|p| p >= string::len(value))
-    {
+    let length = string::len(value);
+    if parsed.width <= length && parsed.precision.is_none_or(|p| p >= length) {
         return Ok(if string::len(value) == 0 {
             rt.shared.get_mut().consts.empty_str
         } else {
             value.value(rt)
         });
     }
-    let count = parsed.precision.unwrap_or(usize::MAX);
-    let text: Vec<u32> = string::code_points(value).take(count).collect();
-    let text = pad(rt, text, &parsed, 60, 0)?;
-    string::from_code_points(rt, &text)
+    let count = parsed.precision.map_or(length, |precision| precision.min(length));
+    let padding = parsed.width.saturating_sub(count);
+    if count + padding <= 1 {
+        // The empty and one-character results are the shared strings.
+        let text: Vec<u32> = string::code_points(value).take(count).collect();
+        let text = pad(rt, text, &parsed, 60, 0)?;
+        return string::from_code_points(rt, &text);
+    }
+    let left = match parsed.align {
+        Some(62) => padding,
+        Some(94) => padding / 2,
+        _ => 0,
+    };
+    // The narrowest width and the ASCII flag for the kept points, as building from code
+    // points would choose them.
+    let maximum = if count == length && string::unit_width(value) == 1 {
+        string::maximum_for(value)
+    } else {
+        string::code_points(value).take(count).max().unwrap_or(0)
+    };
+    let result = string::unfilled_allocation(rt, count + padding, maximum.max(parsed.fill))?;
+    string::fill_point(result, 0, parsed.fill, left);
+    string::copy_prefix_into(result, left, value, count);
+    string::fill_point(result, left + count, parsed.fill, padding - left);
+    Ok(result.value(rt))
 }

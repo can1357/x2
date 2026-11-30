@@ -123,15 +123,31 @@ impl Heap {
 
     /// Full barriers supersede cards. At major remark, an unmarked owner is either dead or
     /// still to be marked in full; its dirty edges must not keep otherwise dead objects alive.
+    /// In a minor that keeps fresh large leaf objects young, a card that refers to one of
+    /// them stays dirty for the next minor, which must see that reference again.
     pub(super) fn trace_dirty_cards(&mut self, scope: Scope, tracer: &mut Tracer) {
+        let aging = scope == Scope::Young && self.large.is_aging();
+        let mut held = Vec::new();
         self.cards.borrow().ranges(|owner, slots| {
             // SAFETY: cards belong to allocated owners and are cleared before every sweep.
             if unsafe { Self::needs_barrier(owner) }
                 && (scope == Scope::Young || self.is_marked(owner.addr().get()))
             {
-                self.trace_card(owner, slots, tracer);
+                let before = tracer.pending().len();
+                self.trace_card(owner, slots.clone(), tracer);
+                if aging
+                    && tracer.pending()[before..]
+                        .iter()
+                        .any(|&child| self.stays_young(child))
+                {
+                    held.push((owner, slots));
+                }
             }
         });
-        self.cards.get_mut().clear();
+        let cards = self.cards.get_mut();
+        cards.clear();
+        for (owner, slots) in held {
+            cards.record(owner, slots);
+        }
     }
 }

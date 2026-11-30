@@ -326,8 +326,18 @@ pub struct Heap {
     /// The first nursery's size when larger than the budget ([`Heap::set_startup_nursery`]);
     /// it lapses with the first collection.
     startup_nursery: usize,
-    /// Objects and bytes in `stats.live_*` last counted as young finalizer survivors.
+    /// Objects and bytes in `stats.live_*` last counted as young survivors: those only a
+    /// finalizer rescue reached, and the large leaf objects a minor keeps young once.
     rescued: (usize, usize),
+    /// The large leaf objects the minor in progress keeps young once (`LargeObjects::mark`).
+    kept: Vec<NonNull<GcHeader>>,
+    /// The objects the minor in progress promotes while it may keep large leaf objects
+    /// young: the next minor rescans them if it does (`Heap::minor`).
+    carried: Vec<NonNull<GcHeader>>,
+    /// Old objects the next minor rescans, as it does remembered ones, because the last
+    /// minor kept a large leaf young: what it promoted or rescanned. They keep `WATCH`.
+    /// Only old objects, which only a major frees; its sweep empties the list.
+    held: Vec<NonNull<GcHeader>>,
     /// Bytes of large objects without references and of external memory the last major
     /// collection left alive ([`Heap::large_limit`]).
     large_after_major: usize,
@@ -407,6 +417,9 @@ impl Heap {
             major_floor: MAJOR_FLOOR,
             startup_nursery: 0,
             rescued: (0, 0),
+            kept: Vec::new(),
+            carried: Vec::new(),
+            held: Vec::new(),
             large_after_major: 0,
             stress_minors: 0,
             verifications: Cell::new(0),
@@ -1225,8 +1238,14 @@ impl Heap {
     fn take_slot(&mut self, class: SizeClass, release: Release) -> Result<NonNull<u8>, HeapError> {
         let bytes = class.bytes();
         let allowed = self.slots_allowed(bytes);
+        let committed = self.arenas.committed_bytes();
         let cursor = &mut self.cursors[release.index()][class.index()];
         self.arenas.refill(cursor, class, allowed, release)?;
+        if self.arenas.committed_bytes() > committed {
+            // New arena pages: give back cached large mappings first, so that cache never
+            // adds to the peak.
+            self.large.trim_mappings();
+        }
         self.grants[release.index()] |= 1 << class.index();
         let granted = cursor.held();
         self.stats.bytes_allocated += (granted * bytes) as u64;
@@ -1359,6 +1378,8 @@ impl Heap {
         if let Some(observer) = self.observer {
             (observer.freed)(object);
         }
+        // A minor that kept a leaf young may have promoted it and held it for the next one.
+        self.held.retain(|&held| held != object);
         let addr = object.addr().get();
         let (bytes, old, frozen, reissued) = if layout == LARGE_LAYOUT {
             let poison = self.poisons();

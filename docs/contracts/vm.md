@@ -823,8 +823,14 @@ description included, under the site's callee and version guards; `new String(x)
 does not exceed its UTF-16 length or the filler is empty, in that order, and otherwise raise
 `RangeError: Invalid string length` above V8's `String::kMaxLength` (2^29 − 24 units)
 before anything is built; a `null` or `undefined` receiver raises `TypeError` naming the
-method. A Latin-1 receiver and filler are padded by `string::padded_latin1`, which reads the
-receiver's ASCII flag instead of scanning its text. The length of a trace's JS template plan
+method. Unless the filler's used units hold a surrogate or the receiver stores a joinable
+surrogate pair as two points, `string::padded` builds the result directly: the receiver's
+units, one period of the filler and doubling copies of it (a fill of one unit is one `memset`
+or vector fill), reading the receiver's ASCII flag instead of scanning its text; otherwise the
+UTF-16 path joins the units. `Array.prototype.join` on an array of only holes, `undefined`
+and `null`, with no own properties, no locked elements and (when it has holes) no indexed
+property on `Array.prototype` or `Object.prototype`, repeats the separator `length − 1`
+times. The length of a trace's JS template plan
 (`format::plan_length`, jit-ir.md `STR_PLAN`) is the UTF-16 length of the string
 `format::build_plan` makes from the same plan and operands, measured without laying the
 pieces out.

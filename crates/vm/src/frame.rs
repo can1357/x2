@@ -137,7 +137,9 @@ pub fn note_top(th: &mut Thread, top: *mut Value) {
     }
 }
 
-/// Reports the value stack's live slots to the collector and clears its dead ones.
+/// Reports the value stack's live slots to the collector and clears its dead ones. Every
+/// collection reports them again, so they are stable roots (`Roots::stable_values`): a large
+/// byte string or str only a frame slot holds may stay young past one minor collection.
 ///
 /// See the module docs ("The collector"). Afterwards the high-water mark is the highest top
 /// of any frame on the stack (the innermost frame's, or a caller's above it: the most code
@@ -186,7 +188,7 @@ pub unsafe fn report_stack(
         // SAFETY: the header words exist; any saved words lie just below.
         let saved = unsafe { saved_slots(base) };
         // SAFETY: as above.
-        roots.values(unsafe {
+        roots.stable_values(unsafe {
             slice::from_raw_parts(
                 base.sub(FRAME_HEADER_SLOTS + saved),
                 FRAME_HEADER_SLOTS + saved,
@@ -409,7 +411,7 @@ unsafe fn report_js_locals(roots: &mut Roots<'_>, base: *mut Value, end: *mut Va
             let n = (mask.trailing_ones() as usize).min(rest.len());
             if n != 0 {
                 let (live, tail) = rest.split_at_mut(n);
-                roots.values(live);
+                roots.stable_values(live);
                 rest = tail;
             }
             if rest.is_empty() {
@@ -451,7 +453,7 @@ unsafe fn report_slots(
     }
     let Some(bits) = temporaries else {
         // SAFETY: caller contract.
-        roots.values(unsafe { slice::from_raw_parts(from, to.offset_from_unsigned(from)) });
+        roots.stable_values(unsafe { slice::from_raw_parts(from, to.offset_from_unsigned(from)) });
         return;
     };
     let mut slot = from;
@@ -463,7 +465,7 @@ unsafe fn report_slots(
         };
         if live {
             // SAFETY: caller contract.
-            roots.values(unsafe { slice::from_raw_parts(slot, 1) });
+            roots.stable_values(unsafe { slice::from_raw_parts(slot, 1) });
         } else {
             // SAFETY: caller contract: a dead temporary.
             unsafe { slot.write(dead_temporary()) };

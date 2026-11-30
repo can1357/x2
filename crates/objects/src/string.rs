@@ -1224,34 +1224,41 @@ pub fn from_i64(rt: &mut Rt, value: i64) -> PyResult<Value> {
     Ok(result)
 }
 
-/// Pad Latin-1 `text` with a possibly truncated repetition of a nonempty Latin-1 pattern;
-/// `None` when `text` is wider. The caller keeps `text` rooted.
-pub fn padded_latin1(
+/// JavaScript `padStart`/`padEnd`: `text` with `missing` UTF-16 units of the cyclic
+/// repetition of the nonempty `fill` before it (`at_start`) or after it. `None` when that
+/// could form a surrogate pair the stored code points do not hold already (the used part of
+/// `fill` has astral or surrogate units, or `text` stores a joinable pair as two points), for
+/// the caller's UTF-16 path. The caller keeps both strings rooted.
+pub fn padded(
     rt: &mut Rt,
     text: Gc<Str>,
-    pattern: &[u8],
+    fill: Gc<Str>,
     missing: usize,
     at_start: bool,
 ) -> Option<PyResult<Value>> {
-    assert!(!pattern.is_empty());
-    let bytes = text.narrow()?;
-    let Some(length) = bytes.len().checked_add(missing) else {
+    assert!(len(fill) != 0);
+    let used = len(fill).min(missing);
+    let mut fill_maximum = 0;
+    for index in 0..used {
+        let cp = fill.point(index);
+        if cp > 0xFFFF || (0xD800..0xE000).contains(&cp) {
+            return None;
+        }
+        fill_maximum = fill_maximum.max(cp);
+    }
+    if text.width() != 1 && decoded_points(text).count() != len(text) {
+        return None;
+    }
+    let Some(length) = len(text).checked_add(missing) else {
         return Some(Err(rt.raise(Exc::MemoryError, "string too long")));
     };
-    let maximum = if is_ascii(text) && pattern[..pattern.len().min(missing)].is_ascii() { 127 } else { 255 };
-    let result = match unfilled_allocation(rt, length, maximum) {
+    let result = match unfilled_allocation(rt, length, maximum_for(text).max(fill_maximum)) {
         Ok(result) => result,
         Err(raised) => return Some(Err(raised)),
     };
-    write_latin1(result, if at_start { missing } else { 0 }, bytes);
-    let start = if at_start { 0 } else { bytes.len() };
-    if pattern.len() == 1 {
-        fill_latin1(result, start, pattern[0], missing);
-    } else {
-        for offset in (0..missing).step_by(pattern.len()) {
-            write_latin1(result, start + offset, &pattern[..pattern.len().min(missing - offset)]);
-        }
-    }
+    let (fill_at, text_at) = if at_start { (0, missing) } else { (len(text), 0) };
+    copy_into(result, text_at, text);
+    fill_pattern(result, fill_at, fill, missing);
     Some(Ok(result.value(rt)))
 }
 
@@ -1734,17 +1741,46 @@ pub(crate) fn write_ascii(target: Gc<Str>, start: usize, units: &[u8]) {
 /// enough for `cp`.
 #[inline]
 pub(crate) fn fill_point(target: Gc<Str>, start: usize, cp: u32, count: usize) {
-    if target.width() == 1 {
-        // Short runs (the usual padding) as fixed-size moves rather than a `memset` call.
-        let pattern = [cp as u8; 16];
-        match pattern.get(..count) {
-            Some(run) => write_latin1(target, start, run),
-            None => fill_latin1(target, start, cp as u8, count),
+    debug_assert!(start + count <= len(target));
+    // SAFETY: the run lies inside the unpublished payload, aligned for its width (the
+    // payload is 8-aligned), which nothing else views.
+    unsafe {
+        let data = target.payload().cast_mut();
+        match target.width() {
+            1 => {
+                // Short runs (the usual padding) as fixed-size moves rather than a `memset`.
+                let pattern = [cp as u8; 16];
+                match pattern.get(..count) {
+                    Some(run) => copy_bytes(run.as_ptr(), data.add(start), count),
+                    None => data.add(start).write_bytes(cp as u8, count),
+                }
+            }
+            2 => slice::from_raw_parts_mut(data.cast::<u16>().add(start), count).fill(cp as u16),
+            _ => slice::from_raw_parts_mut(data.cast::<u32>().add(start), count).fill(cp),
         }
-    } else {
-        for offset in 0..count {
-            write_point(target, start + offset, cp);
+    }
+}
+
+/// Writes `count` code points cycling through the nonempty `pattern` from its first, at
+/// offset `start` of a fresh, unpublished string wide enough for them: one period, then
+/// doubling copies of the written prefix.
+pub(crate) fn fill_pattern(target: Gc<Str>, start: usize, pattern: Gc<Str>, count: usize) {
+    let period = len(pattern).min(count);
+    if period <= 1 {
+        if period == 1 {
+            fill_point(target, start, pattern.point(0), count);
         }
+        return;
+    }
+    copy_range(target, start, pattern, 0, period);
+    let width = target.width();
+    // SAFETY: the run lies inside the unpublished payload and its first period is written.
+    unsafe {
+        repeat_prefix(
+            target.payload().cast_mut().add(start * width),
+            period * width,
+            count * width,
+        );
     }
 }
 
@@ -1921,6 +1957,10 @@ fn repeat(rt: &mut Rt, text: Gc<Str>, count: usize) -> PyResult<Value> {
     let length = repeated_length(rt, points, count, 0)?;
     let width = text.width();
     let result = unfilled_with_width(rt, length, width, is_ascii(text))?;
+    if points == 1 {
+        fill_point(result, 0, text.point(0), length);
+        return Ok(result.value(rt));
+    }
     let period = points * width;
     let total = length * width;
     // SAFETY: the fresh inline result has exactly the source width and `total` writable
@@ -1928,12 +1968,8 @@ fn repeat(rt: &mut Rt, text: Gc<Str>, count: usize) -> PyResult<Value> {
     unsafe {
         let source = text.payload();
         let output = result.tail().cast_mut();
-        if period == 1 {
-            ptr::write_bytes(output, source.read(), total);
-        } else {
-            copy_bytes(source, output, period);
-            repeat_prefix(output, period, total);
-        }
+        copy_bytes(source, output, period);
+        repeat_prefix(output, period, total);
     }
     Ok(result.value(rt))
 }

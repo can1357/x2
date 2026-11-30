@@ -31,7 +31,8 @@
 //! collection finished counts as live, so only entries that gained a reference since then
 //! can change: the table keeps those referents on a young list, and a minor visits only them
 //! (cost O(references registered since the last collection)). A major visits every entry.
-//! Every survivor of either kind is old, so each sweep empties the young list.
+//! Every survivor of either kind is old, except a large byte string or str a minor keeps
+//! young once (`gc.md`), which stays on the young list for the next minor.
 //!
 //! Referents with a finalizer (`__del__`) are judged with the liveness before resurrection,
 //! as CPython's `handle_weakrefs` does: their weak references are cleared and their callbacks
@@ -497,16 +498,21 @@ impl WeakTable {
             visited: 0,
         };
         if liveness.kind() == CollectionKind::Minor {
-            for referent in &young {
+            young.retain(|referent| {
                 let Some(entry) = self.referents.get_mut(referent) else {
-                    continue;
+                    return false;
                 };
                 entry.young = false;
                 if !sweep.settle(*referent, entry) {
                     self.referents.remove(referent);
+                    return false;
                 }
-            }
+                // A large byte string or str a minor keeps young once is visited again.
+                entry.young = liveness.is_object_young(*referent);
+                entry.young
+            });
         } else {
+            young.clear();
             let referents = &mut self.referents;
             self.order.retain(|&(referent, seq)| {
                 let Some(entry) = referents.get_mut(&referent) else {
@@ -534,9 +540,8 @@ impl WeakTable {
                     .is_some_and(|entry| entry.seq == *seq)
             });
         }
-        // Every survivor of a collection is old, so no entry is young any more; the list
-        // keeps its allocation.
-        young.clear();
+        // Every other survivor of a collection is old, so only those entries stay young; the
+        // list keeps its allocation.
         self.young = young;
         if self.queue.len() > queued_before {
             th.request_poll(Thread::POLL_WEAKREF);

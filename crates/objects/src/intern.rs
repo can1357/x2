@@ -25,8 +25,9 @@ const YOUNG_RETAINED: usize = 256;
 pub struct Interned {
     buckets: HashMap<i64, Value, BuildHasherDefault<ContentHasher>>,
     collisions: HashMap<i64, Vec<Value>, BuildHasherDefault<ContentHasher>>,
-    /// Entries added since the last collection, with their hashes. Every older entry
-    /// survived a collection, so it is old and a minor collection cannot free it.
+    /// Entries added since the last collection, with their hashes, and the large strs a
+    /// minor kept young once (`gc.md`). Every other entry survived a collection, so it is old
+    /// and a minor collection cannot free it.
     young: Vec<(i64, Value)>,
     /// [`intern_static`]'s results by spelling address, with the spelling's length: CPython's
     /// statically allocated identifiers. Strong roots, so the canonical string stays in the
@@ -148,15 +149,18 @@ impl Interned {
     /// collection visits only the entries added since the last collection; a major visits all.
     pub fn sweep(&mut self, liveness: &Liveness<'_>) {
         if liveness.kind() == CollectionKind::Minor {
-            let young = core::mem::take(&mut self.young);
-            for &(hash, value) in &young {
+            let mut young = core::mem::take(&mut self.young);
+            young.retain(|&(hash, value)| {
                 if !liveness.is_live(value) {
                     self.remove(hash, value);
+                    return false;
                 }
-            }
-            // Keep the allocation; `clear` below empties it.
+                // A large str a minor keeps young once is visited again by the next.
+                liveness.is_young(value)
+            });
             self.young = young;
         } else {
+            self.young.clear();
             self.collisions.retain(|_, values| {
                 values.retain(|&value| liveness.is_live(value));
                 !values.is_empty()
@@ -176,9 +180,8 @@ impl Interned {
                 true
             });
         }
-        // Every survivor of a collection is old. Start-up interns thousands of names at once;
-        // keep only a small young list afterwards instead of that peak's capacity.
-        self.young.clear();
+        // Every other survivor of a collection is old. Start-up interns thousands of names at
+        // once; keep only a small young list afterwards instead of that peak's capacity.
         self.young.shrink_to(YOUNG_RETAINED);
         // The collection reported every young static as a root, so all of them are old now.
         self.young_statics.clear();
