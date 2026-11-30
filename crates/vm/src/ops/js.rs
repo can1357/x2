@@ -197,11 +197,7 @@ fn leaf_strict_eq(x: Value, y: Value) -> Option<bool> {
     if x == y {
         Some(true)
     } else if let (Some(a), Some(b)) = (Gc::<Str>::exact(x), Gc::<Str>::exact(y)) {
-        // Two distinct interned strings differ.
-        if string::is_interned(a) && string::is_interned(b) {
-            return Some(false);
-        }
-        string::eq_short(a, b)
+        leaf_str_eq(a, b)
     } else if (x.is_bigint() && y.is_bigint())
         || (int::js_object(x).is_some() && int::js_object(y).is_some())
     {
@@ -209,6 +205,17 @@ fn leaf_strict_eq(x: Value, y: Value) -> Option<bool> {
     } else {
         Some(false)
     }
+}
+
+/// Whether two distinct strs are equal, decided without a call: two interned strs differ, so
+/// do strs of different lengths; others of at most 16 bytes compare their units
+/// ([`string::eq_short`]). `None` for longer strs of one length.
+#[inline(always)]
+fn leaf_str_eq(a: Gc<Str>, b: Gc<Str>) -> Option<bool> {
+    if (string::is_interned(a) && string::is_interned(b)) || string::len(a) != string::len(b) {
+        return Some(false);
+    }
+    string::eq_short(a, b)
 }
 
 /// `op` decided without running anything or allocating: numbers, and strict
@@ -1143,7 +1150,8 @@ pub mod hot {
     /// See [`BR_LESS`].
     const BR_UNORDERED: u64 = relation_mask(3);
 
-    /// `JS_UNARY`'s hot body: `++`/`--` on an immediate int that stays in range, or on a float.
+    /// `JS_UNARY`'s hot body: `++`/`--` on an immediate int that stays in range, or on a float;
+    /// `ToString` of a string (a template's string part), which is the string.
     ///
     /// # Safety
     /// Handler-body contract, fast variant only.
@@ -1157,6 +1165,8 @@ pub mod hot {
             step(value, Value::int(1).unwrap(), 1.0)
         } else if op == JS_UNARY_DEC {
             step(value, Value::int(-1).unwrap(), -1.0)
+        } else if op == JS_UNARY_TOSTRING && value.is_str() {
+            Some(value)
         } else {
             None
         };
@@ -1222,10 +1232,8 @@ pub mod hot {
             true
         } else if nullish(x) || nullish(y) {
             false
-        } else if let (Some(a), Some(b)) = (Gc::<Str>::exact(x), Gc::<Str>::exact(y))
-            && string::is_interned(a) && string::is_interned(b)
-        {
-            false
+        } else if let (Some(a), Some(b)) = (Gc::<Str>::exact(x), Gc::<Str>::exact(y)) {
+            leaf_str_eq(a, b)?
         } else {
             return None;
         };

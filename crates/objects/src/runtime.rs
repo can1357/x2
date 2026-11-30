@@ -17,7 +17,7 @@
 //! embedder's [`gc::RootSource`] calls both, and reports the value stack itself (only `vm`
 //! knows the running frame's size, PLAN.md §2.5 F1).
 
-use core::hint::{black_box, cold_path};
+use core::hint::cold_path;
 use core::mem::offset_of;
 use core::ptr::NonNull;
 use core::slice;
@@ -908,11 +908,32 @@ impl Rt {
 }
 
 /// An address on the current native stack, for the recursion guard. The stack grows down on
-/// every supported target.
-#[inline(never)]
+/// every supported target. The stack pointer itself where it can be read, which every native
+/// entry into the interpreter checks; a local's address elsewhere.
+#[inline(always)]
 fn native_stack_position() -> usize {
-    let marker = 0_u8;
-    black_box(&raw const marker).addr()
+    cfg_select! {
+        target_arch = "aarch64" => {
+            let sp: usize;
+            // SAFETY: reads the stack pointer into a register; touches no memory or flags.
+            unsafe { core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+            sp
+        }
+        target_arch = "x86_64" => {
+            let sp: usize;
+            // SAFETY: as above.
+            unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+            sp
+        }
+        _ => {
+            #[inline(never)]
+            fn marker() -> usize {
+                let marker = 0_u8;
+                core::hint::black_box(&raw const marker).addr()
+            }
+            marker()
+        }
+    }
 }
 
 /// The 24 bytes of CPython's `_Py_HashSecret`, as `_Py_HashRandomization_Init` derives them.

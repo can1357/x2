@@ -1933,7 +1933,7 @@ unsafe fn resume_raised(th: *mut Thread, vm: *mut VmThread) -> u64 {
 ///
 /// # Safety
 /// As [`execute`].
-#[inline(never)]
+#[inline(always)]
 unsafe fn execute_normal(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
     // SAFETY: the handler receives a linked thread from its VM driver.
     let vm = unsafe { VmThread::from_thread_ptr(th) };
