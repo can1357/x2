@@ -1731,6 +1731,9 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
                 // when the count crosses `RECOMPILE_MISSES`, else the stub returns.
                 let add = asm.label();
                 asm.put(a::move_wide(MoveWide::Movz, W, X11, 1, 0));
+                // `Misses` is a stub of its own, so a region of its own to the crash unwinder,
+                // which decodes forward within one region: branch there, don't fall through.
+                asm.b(Target::Label(add));
                 asm.bind(add);
                 asm.mem(IntMem::LdrW, X10, X9, 0);
                 asm.put(a::add_shifted(AddSub::Add, W, X10, X10, X11, Shift::Lsl, 0));

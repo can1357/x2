@@ -1392,6 +1392,9 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
                 // returns.
                 let (add, recompile) = (asm.label(), asm.label());
                 asm.e(|e| e.load_imm(RCX, 1, false));
+                // `Misses` is a stub of its own, so a region of its own to the crash unwinder,
+                // which decodes forward within one region: jump there, don't fall through.
+                asm.jmp(add);
                 asm.bind(add);
                 asm.ld32(RAX, R11, 0);
                 asm.e(|e| e.alu_rr(Alu::Add, W, RAX, RCX));

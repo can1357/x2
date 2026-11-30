@@ -867,7 +867,7 @@ fn direct_resume() -> Option<u64> {
 
 /// The baseline runtime stubs compiled code enters by `call` (rsp 8 below the activation).
 #[cfg(target_arch = "x86_64")]
-const CALLED_STUBS: [&str; 15] = [
+const CALLED_STUBS: [&str; 19] = [
     "runtime run",
     "runtime run_header",
     "runtime run_canonical",
@@ -883,10 +883,15 @@ const CALLED_STUBS: [&str; 15] = [
     "runtime js_load_method",
     "runtime js_call",
     "runtime js_call_method",
+    "runtime bigint",
+    "runtime concat",
+    "runtime ic_miss",
+    "runtime misses",
 ];
 
 /// The `call`ed stubs whose indirect jumps tail-call Rust with the return address in place
-/// (the first 13 of [`CALLED_STUBS`]; the JS call stubs drop it before entering the callee).
+/// (the first 13 of [`CALLED_STUBS`]; the JS call stubs drop it before entering the callee,
+/// and the shared slow paths make no indirect jump).
 #[cfg(target_arch = "x86_64")]
 const TAIL_STUBS: &[&str] = CALLED_STUBS.split_at(13).0;
 
