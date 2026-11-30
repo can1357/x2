@@ -10,9 +10,11 @@ x = "run --quiet --package xtask --"
 # `incremental` when `CI` is set, as agent shells do). A vm edit under
 # `--release` rebuilt in ~5 s instead of ~46 s. The price: an incremental build
 # does not inline small functions across crates unless they are `#[inline]`,
-# about 2% (interpreter) to 3% (JIT tiers) more cycles. `cargo x dist` and
-# `cargo x pgo` build with `CARGO_INCREMENTAL=0`; so should any build whose
-# timings are published.
+# about 2% (interpreter) to 3% (JIT tiers) more cycles. kache, the rustc
+# wrapper on the dev machines, compiles without incremental state anyway (no
+# `target/*/incremental` is written), so this applies to builds without it.
+# `cargo x dist` and `cargo x pgo` build with `CARGO_INCREMENTAL=0`; so should
+# any build whose timings are published.
 incremental = true
 # Freshness by content checksum instead of mtime: git checkouts, formatter
 # rewrites and remote.py's re-materialized files stop invalidating artifacts
