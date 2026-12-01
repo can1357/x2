@@ -4257,8 +4257,9 @@ fn emit_leaf(
         Leaf::Sqrt => {
             let x = rec.get(first)?;
             let x = as_float(rec, x)?;
+            // `math.sqrt` raises only below zero: NaN passes (`sqrt(nan)` is NaN).
             let zero = kflt(rec, 0.0)?;
-            rec.guard(IrOp::GE, x, zero)?;
+            rec.guard(IrOp::UGE, x, zero)?;
             rec.emit(IrOp::FPMATH, IrType::FLT, x.0, FPM_SQRT)
         }
         Leaf::Sin | Leaf::Cos => {

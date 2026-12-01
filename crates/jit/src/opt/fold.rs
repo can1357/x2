@@ -258,6 +258,7 @@ fold_rules! {
     (ABC, any, any) => abc_invar;
     (UGE, any, K32) => uge_k;
     (UGE, any, KI64) => uge_k;
+    (UGE, any, KFLT) => uge_nonnegative;
 
     // ── shortcuts through an operand ────────────────────────────────────────────────
     (NEG, NEG, any) => shortcut_left;
@@ -2434,6 +2435,40 @@ fn barrier_new(cx: &mut Fold<'_>) -> Fx {
         Fx::Drop
     } else {
         Fx::Next
+    }
+}
+
+/// `UGE x, k` (float: unordered or `x >= k`) with `k <= 0` holds when `x` is never below
+/// zero (NaN included): a square, a sum of such, a square root or absolute value, as a
+/// `math.sqrt` domain check of `dx*dx + dy*dy` finds it.
+fn uge_nonnegative(cx: &mut Fold<'_>) -> Fx {
+    let Some(k) = cx.raw(cx.b()) else { return Fx::Next };
+    if cx.ty_of(cx.a()) != IrType::FLT || !(f(k) <= 0.0) || !nonnegative_or_nan(cx, cx.a(), 8) {
+        return Fx::Next;
+    }
+    Fx::Drop
+}
+
+/// Whether the float `r` is `>= 0` or NaN, by its definition to `depth` levels.
+fn nonnegative_or_nan(cx: &Fold<'_>, r: IrRef, depth: u8) -> bool {
+    if let Some(bits) = cx.raw(r) {
+        let x = f(bits);
+        return x.is_nan() || x >= 0.0;
+    }
+    if depth == 0 || cx.is_phi(r) || cx.ty_of(r) != IrType::FLT {
+        return false;
+    }
+    let ins = cx.buf.ins(r);
+    match ins.op() {
+        IrOp::MUL => ins.op1 == ins.op2
+            || (nonnegative_or_nan(cx, ins.ref1(), depth - 1) && nonnegative_or_nan(cx, ins.ref2(), depth - 1)),
+        // Not `DIV`: `x / -0.0` is `-inf`.
+        IrOp::ADD | IrOp::MAX => {
+            nonnegative_or_nan(cx, ins.ref1(), depth - 1) && nonnegative_or_nan(cx, ins.ref2(), depth - 1)
+        }
+        IrOp::ABS => true,
+        IrOp::FPMATH => ins.op2 == FPM_SQRT,
+        _ => false,
     }
 }
 

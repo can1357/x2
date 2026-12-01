@@ -47,6 +47,20 @@ fn reductions_print_the_interpreters_bits_in_every_tier() {
     }
 }
 
+/// `math.sqrt`'s domain guard lets NaN and -0.0 through and raises below zero in every tier,
+/// also where folding drops it on a sum of squares (jit-ir.md §5.2).
+#[test]
+fn sqrt_domain_guard_matches_the_interpreter_in_every_tier() {
+    let program = data!("jit_sqrt_domain.py");
+    let expected = run(TIERS[0], program);
+    assert!(expected.ends_with("sqrt ok\n"), "{expected}");
+    assert!(expected.contains("nan"), "NaN passes the guard: {expected}");
+    assert!(expected.contains("late:"), "a negative operand raises: {expected}");
+    for flags in &TIERS[1..] {
+        assert_eq!(run(flags, program), expected, "under {flags:?}");
+    }
+}
+
 /// Whether a listing line is a register-to-register float move (`fmov d1, d2`,
 /// `movaps xmm1, xmm2`, `movsd xmm1, xmm2`, ...).
 fn float_move(line: &str) -> bool {

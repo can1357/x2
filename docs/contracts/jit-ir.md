@@ -1497,7 +1497,7 @@ and range bounds follow the map, and each snapshot starts right behind the instr
 came before it, so every guard keeps its place among the guards, its snapshot, and what that
 snapshot restores. The values are the same bits (IEEE square root and division are correctly
 rounded in each lane). A moved instruction or `B` may now run before a guard that used to
-come first (`GE x 0.0` before `sqrt(x)`, `NE y 0.0` before `x / y`): it cannot trap
+come first (`UGE x 0.0` before `sqrt(x)`, `NE y 0.0` before `x / y`): it cannot trap
 (floating-point exceptions are masked), its only effect is its value, and nothing reads that
 value before the guard has passed; a failing guard exits as before and the interpreter raises
 `ValueError` or `ZeroDivisionError`.
@@ -2731,6 +2731,7 @@ rows, tried from `(op, l, r)` to `(op, any, any)`. It does the following:
 - Reassociation of wrapping raw `ADD` and of the bit operations and raw shifts with constants (never across an overflow check).
 - `CONV` chains.
 - Compare canonicalisation: lower ref on the right, `op ^ 3` swap; `x op x` folded for non-floats and non-NaN floats; float compares of two `CONV int→flt` become int compares.
+- A float `UGE x k` with a constant `k <= 0` (the `math.sqrt` domain guard, which lets NaN through) is dropped when `x` is `>= 0` or NaN by its definition: a constant, `MUL y y`, `ABS`, `FPMATH sqrt`, or a `MUL`/`ADD`/`MAX` of two such values (not `DIV`: `y / -0.0` is `-inf`).
 - `BOX`/`UNBOX` pairs, identity compares of boxed values, and `UNBOX` against an earlier `UNBOX` of the same value (reuse, or `Fail` when the types are disjoint).
 - A signed constant bound on an SSA value is dropped when an earlier guard in the same trace
   section establishes an equal or tighter bound. The earlier guard and its exit stay in place.

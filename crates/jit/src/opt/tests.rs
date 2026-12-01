@@ -713,6 +713,50 @@ k K010 flt KFLT 0x0
 }
 
 #[test]
+fn float_domain_guards_drop_only_on_nonnegative_values() {
+    // `UGE v 0.0` (a `math.sqrt` domain check) goes for squares, their sums and square
+    // roots, and stays for a difference, a product of two values and a quotient (`x / -0.0`
+    // is `-inf`).
+    let consts = "k K004 flt KFLT 0x0
+";
+    let input = trace(
+        consts,
+        "0002 > flt SLOAD #0 #0x1
+0003 > flt SLOAD #1 #0x1
+0004 flt MUL 0002 0002
+0005 flt MUL 0003 0003
+0006 flt ADD 0004 0005
+0007 > nil UGE 0006 K004
+0008 flt SUB 0002 0003
+0009 > nil UGE 0008 K004
+0010 flt MUL 0002 0003
+0011 > nil UGE 0010 K004
+0012 flt FPMATH 0006 sqrt
+0013 > nil UGE 0012 K004
+0014 flt DIV 0004 0005
+0015 > nil UGE 0014 K004
+",
+    );
+    let expected = trace(
+        consts,
+        "0002 > flt SLOAD #0 #0x1
+0003 > flt SLOAD #1 #0x1
+0004 flt MUL 0002 0002
+0005 flt MUL 0003 0003
+0006 flt ADD 0005 0004
+0007 flt SUB 0002 0003
+0008 > nil UGE 0007 K004
+0009 flt MUL 0003 0002
+0010 > nil UGE 0009 K004
+0011 flt FPMATH 0006 sqrt
+0012 flt DIV 0004 0005
+0013 > nil UGE 0012 K004
+",
+    );
+    check(&input, &expected);
+}
+
+#[test]
 fn binary32_round_trips_and_known_selects_fold() {
     let consts = "k K004 int KINT 1
 k K006 int KINT 2
