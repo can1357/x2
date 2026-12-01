@@ -157,13 +157,13 @@ pub(super) fn state(rt: &mut Rt, key: &'static StateKey) -> Value {
 /// The namespace of the `enum` module `owner` belongs to: a native passes its receiver (a
 /// member, an enumeration, `EnumType` or another class of the port, or the module).
 pub(super) fn namespace(rt: &mut Rt, owner: Value) -> PyResult<Gc<Dict>> {
-    crate::stdlib::port::namespace(rt, owner)
+    crate::stdlib::port::namespace(rt, owner, "enum")
 }
 
 /// The global `name` of the `enum` module `owner` belongs to, read at call time as the source
 /// reads it; `NameError` when the module has no such name.
 pub(super) fn global(rt: &mut Rt, owner: Value, name: &'static Name) -> PyResult<Value> {
-    crate::stdlib::port::global(rt, owner, name)
+    crate::stdlib::port::global(rt, owner, "enum", name)
 }
 
 /// The global `name` of the `enum` module being built: for data attributes, whose value is

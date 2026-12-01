@@ -222,7 +222,7 @@ fn text_encoding(rt: &mut Rt, module: Value) -> PyResult<Value> {
 /// `EncodingWarning` as the source's code finds it: a global of `module`, else the builtin.
 fn encoding_warning(rt: &mut Rt, module: Value) -> PyResult<Value> {
     let key = ENCODING_WARNING.get(rt)?;
-    let namespace = super::port::namespace(rt, module)?;
+    let namespace = super::port::namespace(rt, module, "subprocess")?;
     if let Some(value) = dict::lookup(rt, namespace, key)? {
         return Ok(value);
     }

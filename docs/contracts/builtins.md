@@ -161,10 +161,12 @@ impl EventEmitter {
   A port reads its own module's globals with `get_for(rt, owner)`, passing the native's
   `self`, `cls` or (a module-level native, made with the module as its `self`) its module:
   `OpenClass::create(vm, &PortModule)` records the port module on each class it builds
-  (`Type::native_data`), and `protocol::defining_module` finds it on the first recorded class
-  of the owner's MRO (or its type's), so two module objects of one name
-  (`import_fresh_module` next to the cached module) each see their own globals, as a Python
-  function sees its `__globals__`. `install` builds a class of no port module.
+  (`Type::native_data`), and `protocol::defining_module_named` finds the module of the
+  global's name on the nearest recorded class of the owner's MRO (or its type's), so two
+  module objects of one name (`import_fresh_module` next to the cached module) each see their
+  own globals, as a Python function sees its `__globals__`, and a native of a port class
+  that another port module's class derives from reads its own module's globals. `install`
+  builds a class of no port module.
 
 ## `_x2`: x2-native introspection (ADRs 0031, 0204, 0206, 0207 and 0208)
 
@@ -406,9 +408,10 @@ the three are ports.
   classes, in the source's order; registries and the cache token end as the source leaves
   them.
 
-`port::global(rt, owner, &NAME)` is how a port's natives read their module's globals: the
-module `owner` (the native's `self`, `cls`, or the module for a module-level native) belongs
-to, through `protocol::defining_module` (the "Module globals" item above). `port::building`
+`port::global(rt, owner, "enum", &NAME)` is how a port's natives read their module's
+globals: the module of that name `owner` (the native's `self`, `cls`, or the module for a
+module-level native) belongs to, through `protocol::defining_module_named` (the "Module
+globals" item above). `port::building`
 wraps a port's `exec` so that code run while its classes are made (data attributes) reads
 the module being built (`building_global`). `port` also has the helpers the ports share
 for module-level statements: `reserve`, `bind`, `star` for `from m import *`, `str_list`,

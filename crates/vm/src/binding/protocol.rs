@@ -41,11 +41,13 @@
 //!
 //! A port's own globals are read through the module the reading code belongs to, as a Python
 //! function reads its `__globals__`: [`Global::get_for`] takes the owner (the method's `self`
-//! or `cls`, or the module a module-level native receives) and finds its defining module
-//! ([`defining_module`]): the module itself, or the module recorded on the first class of
-//! the owner's MRO that `OpenClass::create` built for a port's module. Two module objects of
-//! one name (`importlib.reload` excepted, `test.support.import_helper.import_fresh_module`
-//! next to the cached module) thus each see their own globals.
+//! or `cls`, or the module a module-level native receives) and finds the module of the
+//! global's name it belongs to ([`defining_module_named`]): the module itself, or the module
+//! of that name recorded on the nearest class of the owner's MRO that `OpenClass::create`
+//! built for a port's module. Two module objects of one name (`importlib.reload` excepted,
+//! `test.support.import_helper.import_fresh_module` next to the cached module) thus each see
+//! their own globals, and a port class deriving from another port module's class reads, in
+//! the base's natives, the base module's globals.
 
 use core::cell::Cell;
 
@@ -556,26 +558,30 @@ impl Global {
         Self { state: StateKey::new(name), module, name }
     }
 
-    /// The current value of `name` in the module `owner` belongs to ([`defining_module`]): a
-    /// port's native reads its own module's global, passing its `self`, its `cls` or (a
-    /// module-level native) its module. An owner no port module claims reads the module named
-    /// at [`Self::new`], as [`Self::get`] does.
+    /// The current value of `name` in the module of [`Self::new`]'s name that `owner` belongs
+    /// to ([`defining_module_named`], the cell's module first): a port's native reads its own
+    /// module's global, passing its `self`, its `cls` or (a module-level native) its module. An
+    /// owner no such port module claims reads the module named at [`Self::new`], as
+    /// [`Self::get`] does.
     ///
     /// # Errors
     /// As [`Self::get`]: `AttributeError` (or what the module's `__getattr__` raises, an
     /// implementation import's import error) when the module has no such name.
     #[inline]
     pub fn get_for(&'static self, rt: &mut Rt, owner: Value) -> PyResult<Value> {
-        let Some((module, namespace)) = defining_module(rt, owner) else {
-            return self.get(rt);
-        };
         let held = vm_ref(rt).state(&self.state);
         if held.is_unbound() {
+            let Some((module, _)) = self.owning_module(rt, owner, Value::NONE) else {
+                return self.get(rt);
+            };
             let held = self.cell(rt, module)?;
             return Self::refresh(rt, held);
         }
         // SAFETY: only `cell` stores under this key, and it stores a `GlobalCell`.
         let cell = unsafe { native::get_unchecked::<GlobalCell>(&held) };
+        let Some((module, namespace)) = self.owning_module(rt, owner, cell.dict) else {
+            return self.get(rt);
+        };
         if cell.dict == namespace.value(rt) {
             let cached = cell.keys_version.get();
             if cached != 0 && dict::keys_version(rt, namespace) == cached {
@@ -587,6 +593,24 @@ impl Global {
         // Another module object of this name (a fresh import next to the cached one): its
         // namespace, read now.
         Self::read(rt, module, namespace, cell.key)
+    }
+
+    /// The module of this global's name that `owner` belongs to: `owner` itself when it is a
+    /// module, else the defining module recorded on a class of `owner`'s MRO (or of its type's)
+    /// whose namespace is `cached` (the cell's dict) or, failing that, whose module is named
+    /// [`Self::new`]'s `module`. A port class deriving from another port's class (a loop of
+    /// `asyncio.unix_events` over `asyncio.base_events`) so reads the globals of the module that
+    /// defines the native, not the subclass's.
+    fn owning_module(&'static self, rt: &Rt, owner: Value, cached: Value) -> Option<(Value, Gc<Dict>)> {
+        if Gc::<Module>::downcast(owner).is_none() && cached != Value::NONE {
+            let class = Gc::<Type>::downcast(owner).unwrap_or_else(|| rt.type_of(owner));
+            let in_class = records_in_mro(class);
+            let in_type = Gc::<Type>::downcast(owner).map(|_| records_in_mro(rt.type_of(owner)));
+            if let Some(found) = in_class.chain(in_type.into_iter().flatten()).find(|(_, namespace)| namespace.value(rt) == cached) {
+                return Some(found);
+            }
+        }
+        defining_module_named(rt, owner, self.module)
     }
 
     /// `name` in `namespace`, else through `module`'s attribute protocol.
@@ -730,35 +754,51 @@ pub fn record_defining_module(rt: &mut Rt, class: Gc<Type>, module: Value, names
     })
 }
 
-/// The module `owner` belongs to, with its namespace: `owner` itself when it is a module (the
-/// receiver of a port's module-level native), else the defining module recorded on the first
-/// class of `owner`'s MRO (`owner` a class: a `cls`, or the class a metaclass method gets) or
-/// of its type's MRO (an instance) that a port built for its module; `None` when no such
-/// class is found.
-pub fn defining_module(rt: &Rt, owner: Value) -> Option<(Value, Gc<Dict>)> {
+/// The module named `name` that `owner` belongs to, with its namespace: `owner` itself when
+/// it is a module, else the defining module named `name` recorded on the nearest class of
+/// `owner`'s MRO (`owner` a class) or of its type's MRO (an instance, or after the class's
+/// own). A port native reads its own module's globals through it, passing its module's name:
+/// a port class deriving from another port's class (an `asyncio.unix_events` loop over
+/// `asyncio.base_events`) so finds the module that defines the native, not the subclass's;
+/// `None` when no such class is found.
+pub fn defining_module_named(rt: &Rt, owner: Value, name: &str) -> Option<(Value, Gc<Dict>)> {
     if let Some(found) = Gc::<Module>::downcast(owner) {
         return Some((owner, module::namespace(found)));
     }
-    if let Some(class) = Gc::<Type>::downcast(owner)
-        && let Some(found) = recorded_in_mro(class)
-    {
+    let key = rt.name(objects::Name::DunderName);
+    let named = |(module, namespace): &(Value, Gc<Dict>)| {
+        let _ = module;
+        module_named(namespace, key, name)
+    };
+    let class = Gc::<Type>::downcast(owner).unwrap_or_else(|| rt.type_of(owner));
+    if let Some(found) = records_in_mro(class).find(named) {
         return Some(found);
     }
-    recorded_in_mro(rt.type_of(owner))
+    Gc::<Type>::downcast(owner)?;
+    records_in_mro(rt.type_of(owner)).find(named)
 }
 
-/// The defining module recorded on the first class of `class`'s MRO that has one.
-fn recorded_in_mro(class: Gc<Type>) -> Option<(Value, Gc<Dict>)> {
-    let recorded = |ty: Gc<Type>| {
+/// Every defining module recorded on the classes of `class`'s MRO, in MRO order.
+fn records_in_mro(class: Gc<Type>) -> impl Iterator<Item = (Value, Gc<Dict>)> {
+    let mro = Gc::<objects::tuple::Tuple>::exact(class.mro.get());
+    let count = mro.map_or(0, objects::tuple::len);
+    (0..count.max(1)).filter_map(move |index| {
+        let ty = match mro {
+            Some(mro) => Gc::<Type>::downcast(objects::tuple::item(mro, index))?,
+            None => class,
+        };
         let data = ty.native_data.get();
         let record = native::get::<DefiningModule>(&data)?;
         Some((record.module, Gc::<Dict>::exact(record.namespace)?))
-    };
-    if let Some(found) = recorded(class) {
-        return Some(found);
-    }
-    let mro = Gc::<objects::tuple::Tuple>::exact(class.mro.get())?;
-    (1..objects::tuple::len(mro))
-        .filter_map(|index| Gc::<Type>::downcast(objects::tuple::item(mro, index)))
-        .find_map(recorded)
+    })
 }
+
+/// Whether the module namespace `namespace` is named `name` (its `__name__`, read through
+/// the interned key `key`).
+fn module_named(namespace: &Gc<Dict>, key: Value, name: &str) -> bool {
+    Gc::<Str>::exact(key)
+        .and_then(|key| dict::get_str(*namespace, key))
+        .and_then(Gc::<Str>::exact)
+        .is_some_and(|value| string::narrow_units(&value) == Some(name.as_bytes()))
+}
+

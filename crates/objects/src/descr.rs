@@ -1239,6 +1239,11 @@ fn foreign_doc(rt: &Rt, def: &'static MethodDef) -> Option<String> {
 
 /// `__text_signature__` of a definition (`owner` and `bound` as for [`def_doc`]): the
 /// signature in its raw docstring's header, or `None`.
+///
+/// The unbound method of an open class ([`MethodDef::any_receiver`]) stands for a Python
+/// function, whose receiver is an ordinary parameter: its signature drops the `$` that marks
+/// the receiver, which `inspect` would show positional-only (`(self, /, delay)`); bound, the
+/// marked receiver is the one `inspect` leaves out.
 fn def_signature(
     rt: &mut Rt,
     def: &'static MethodDef,
@@ -1251,6 +1256,9 @@ fn def_signature(
         None => core_doc(rt, def, owner, bound)?.or(def.doc),
     };
     match raw.and_then(|doc| typeops::text_signature(def.name, doc)) {
+        Some(signature) if def.any_receiver && bound.is_unbound() && signature.starts_with("($") => {
+            string::from_str(rt, &format!("({}", &signature[2..]))
+        }
         Some(signature) => string::from_str(rt, signature),
         None => Ok(Value::NONE),
     }

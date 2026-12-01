@@ -203,6 +203,8 @@ pub fn to_str(rt: &mut Rt, value: Value) -> PyResult<Value> {
 #[derive(Debug)]
 pub struct ModuleGlobal {
     cell: Global,
+    /// The port module's name, which finds the module a native's owner was defined in.
+    module: &'static str,
     name: Name,
 }
 
@@ -211,6 +213,7 @@ impl ModuleGlobal {
     pub const fn new(module: &'static str, name: &'static str) -> Self {
         Self {
             cell: Global::new(module, name),
+            module,
             name: Name::new(name),
         }
     }
@@ -237,7 +240,7 @@ pub fn global(rt: &mut Rt, owner: Value, global: &'static ModuleGlobal) -> PyRes
     if !vm::import::is_lazy(value) {
         return Ok(value);
     }
-    let module = match protocol::defining_module(rt, owner) {
+    let module = match protocol::defining_module_named(rt, owner, global.module) {
         Some((module, _)) => module,
         None => global.cell.module(rt)?,
     };

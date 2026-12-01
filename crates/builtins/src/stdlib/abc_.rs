@@ -103,7 +103,7 @@ fn held(rt: &mut Rt, name: &'static Name) -> PyResult<Value> {
 
 /// `_abc.<name>(args...)` through the global of the `abc` module `owner` belongs to.
 fn call_global(rt: &mut Rt, owner: Value, name: &'static Name, args: &[Value]) -> PyResult<Value> {
-    let function = global(rt, owner, name)?;
+    let function = global(rt, owner, "abc", name)?;
     objects::call::call(rt, function, args, Value::NONE)
 }
 

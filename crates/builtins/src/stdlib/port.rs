@@ -46,25 +46,26 @@ pub fn building<R>(
     result
 }
 
-/// The namespace of the module `owner` belongs to ([`vm::binding::protocol::defining_module`]):
-/// a port's native passes its receiver (an instance or class of the port's classes, or the
-/// module itself for a module-level native).
+/// The namespace of the port module named `module` that `owner` belongs to
+/// ([`vm::binding::protocol::defining_module_named`]): a port's native passes its receiver
+/// (an instance or class of the port's classes, or the module itself for a module-level
+/// native) and its module's name.
 ///
 /// # Errors
-/// `SystemError` when no port module claims `owner`.
-pub fn namespace(rt: &mut Rt, owner: Value) -> PyResult<Gc<Dict>> {
-    protocol::defining_module(rt, owner)
+/// `SystemError` when no port module of that name claims `owner`.
+pub fn namespace(rt: &mut Rt, owner: Value, module: &str) -> PyResult<Gc<Dict>> {
+    protocol::defining_module_named(rt, owner, module)
         .map(|(_, namespace)| namespace)
-        .ok_or_else(|| rt.raise(Exc::SystemError, "the object belongs to no port module"))
+        .ok_or_else(|| rt.raise(Exc::SystemError, format!("the object belongs to no {module} module")))
 }
 
-/// The global `name` of the module `owner` belongs to, read now, as the source's code reads a
-/// global of its own module (see [`namespace`]).
+/// The global `name` of the port module named `module` that `owner` belongs to, read now, as
+/// the source's code reads a global of its own module (see [`namespace`]).
 ///
 /// # Errors
 /// `NameError` when the module has no such global; `SystemError` as [`namespace`].
-pub fn global(rt: &mut Rt, owner: Value, name: &'static Name) -> PyResult<Value> {
-    let namespace = namespace(rt, owner)?;
+pub fn global(rt: &mut Rt, owner: Value, module: &str, name: &'static Name) -> PyResult<Value> {
+    let namespace = namespace(rt, owner, module)?;
     let key = name.get(rt)?;
     let key = Gc::<Str>::exact(key).expect("names are exact strings");
     dict::get_str(namespace, key)
@@ -90,7 +91,8 @@ fn building_module(rt: &mut Rt) -> PyResult<Value> {
 /// `SystemError` outside a port's `exec`.
 pub fn building_namespace(rt: &mut Rt) -> PyResult<Gc<Dict>> {
     let module = building_module(rt)?;
-    namespace(rt, module)
+    let module = Gc::<vm::module::Module>::downcast(module).expect("a port's module");
+    Ok(vm::module::namespace(module))
 }
 
 /// The global `name` of the module being built ([`building`]): for code that runs while a
@@ -99,8 +101,11 @@ pub fn building_namespace(rt: &mut Rt) -> PyResult<Gc<Dict>> {
 /// # Errors
 /// As [`global`]; `SystemError` outside a port's `exec`.
 pub fn building_global(rt: &mut Rt, name: &'static Name) -> PyResult<Value> {
-    let module = building_module(rt)?;
-    global(rt, module, name)
+    let namespace = building_namespace(rt)?;
+    let key = name.get(rt)?;
+    let key = Gc::<Str>::exact(key).expect("names are exact strings");
+    dict::get_str(namespace, key)
+        .ok_or_else(|| rt.raise(Exc::NameError, format!("name '{}' is not defined", name.text())))
 }
 
 /// Binds the names of `order` that `namespace` lacks to `None`, so a module the port builds

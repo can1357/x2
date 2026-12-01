@@ -856,6 +856,9 @@ assert Server.size.attrname == "size"
 assert Server.serve.__qualname__ == "Server.serve" and Server.serve.__doc__ == "Hands `request` to `self.handle`."
 assert Server.__dict__["twice"].__qualname__ == "Server.twice"
 assert str(inspect.signature(Server(1).__init__)) == "(value, scale=2, *, label='s')"
+# Unbound, the receiver is an ordinary parameter, as in the Python function.
+assert str(inspect.signature(Server.__init__)) == "(self, value, scale=2, *, label='s')"
+assert Server.__init__.__text_signature__ == "(self, value, scale=2, *, label='s')"
 assert "registered" not in Server.__dict__ and UDPServer.registered is True
 assert UDPServer.__mro__ == (UDPServer, Server, object) and UDPServer.__name__ == "UDPServer"
 
