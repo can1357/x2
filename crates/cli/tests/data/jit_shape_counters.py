@@ -6,9 +6,9 @@
 
 # Counter loops whose keys miss, then hit, then miss again: `defaultdict(int)` and `Counter`
 # subscription and `d.get(k, 0) + 1`, int and str keys, one loop counting through a short
-# inner loop over (dict, mask) pairs. Compiled code counts every key with one step for hit
-# and miss alike, so none of these loops leaves its trace at a counter. Values that are not
-# small ints, a changed default factory and a patched `__missing__` still count as Python
+# inner loop over (dict, mask) pairs. Compiled code counts misses with one step and inlines
+# hits once a loop's keys start hitting, so these loops stay in their traces. Values that are
+# not small ints, a changed default factory and a patched `__missing__` still count as Python
 # does.
 from collections import Counter, defaultdict
 

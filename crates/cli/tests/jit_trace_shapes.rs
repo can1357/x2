@@ -379,9 +379,9 @@ fn summary_count(line: &str, what: &str) -> u64 {
 
 /// Counter loops (`defaultdict(int)` and `Counter` subscription, `d.get(k, 0) + 1`, and a
 /// short inner loop over `(dict, mask)` pairs) whose keys miss, then hit, then miss again
-/// count each key with one step for hit and miss alike: no trace of theirs is retired, and
-/// they are entered from the interpreter or baseline code only a few times, not at every
-/// pass that changes between a hit and a miss.
+/// stay in compiled code: a loop recorded on misses is recorded again at most once, when its
+/// keys start hitting (its counters' miss guards), and they are entered from the interpreter
+/// or baseline code only a few times, not at every pass that changes between a hit and a miss.
 #[test]
 fn mixed_hit_and_miss_counters_stay_in_their_traces() {
     let program = data!("jit_shape_counters.py");
@@ -396,10 +396,8 @@ fn mixed_hit_and_miss_counters_stay_in_their_traces() {
             .filter(|line| line.starts_with("[jit] summary trace ") && line.contains(&at))
             .collect();
         assert!(!traces.is_empty(), "no trace of {function}:\n{log}");
-        assert!(
-            traces.iter().all(|line| !line.contains("(retired)")),
-            "a trace of {function} was retired:\n{log}"
-        );
+        let retired = traces.iter().filter(|line| line.contains("(retired)")).count();
+        assert!(retired <= 1, "{function} was recorded again {retired} times:\n{log}");
         let reentries: u64 = traces.iter().map(|line| summary_count(line, " fast entries")).sum();
         assert!(reentries <= 64, "{function} left its traces {reentries} times:\n{log}");
     }
@@ -604,6 +602,19 @@ fn a_loop_carrying_more_values_than_registers_keeps_a_trace() {
 fn ir_listing(program: &str) -> String {
     let (listing, _) = run(&["--jit=on", "--baseline=off", "--jit-dump=ir"], program);
     listing
+}
+
+/// A counter over `str` keys the dict already holds (equal, not identical, strings) counts
+/// each item inline in its trace: a `DPROBE` on the string's cached hash, no counter call.
+#[test]
+fn str_counter_hits_probe_inline() {
+    let program = data!("jit_shape_str_counter_hits.py");
+    for tier in TIERS {
+        assert_eq!(run(tier, program).0, "200 100 100 20000\n", "under {tier:?}");
+    }
+    let listing = ir_listing(program);
+    assert!(listing.contains("DPROBE"), "no inline probe:\n{listing}");
+    assert!(!listing.contains("call:trace_native_direct"), "a counter call:\n{listing}");
 }
 
 #[test]

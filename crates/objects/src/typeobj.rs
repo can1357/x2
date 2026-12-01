@@ -636,6 +636,9 @@ pub struct DictIncrement {
     /// int plus one or, for a missing key, one, stored, and the new count returned; `None`
     /// without effects for an unsupported receiver, key or value. Must not run Python.
     pub run: TraceFn,
+    /// The miss arm (`dict::insert_counter_one`): one stored for a missing key and returned,
+    /// `Value::UNBOUND` with nothing changed for a present one; `None` as for [`Self::run`].
+    pub miss: TraceFn,
 }
 
 /// The body of a [`TracePlan`]: `(rt, keyword value, plan items, field values)`. Like a

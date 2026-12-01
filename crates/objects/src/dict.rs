@@ -2925,6 +2925,32 @@ pub fn increment_counter(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> Option<PyRe
     })
 }
 
+/// The miss arm of a counter step ([`increment_counter`]): one stored for an absent key and
+/// returned; [`Value::UNBOUND`] with nothing changed for a present key, so compiled code that
+/// recorded a miss leaves before the subscription on a hit and can be recorded again with
+/// the hit inlined. `None` with nothing changed where [`increment_counter`] declines.
+pub fn insert_counter_one(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> Option<PyResult<Value>> {
+    let one = Value::int(1).expect("one fits");
+    if key.is_int_or_bool()
+        && let Some(plain) = PlainTable::of(&dict)
+    {
+        let hash = hashing::reserve(key.as_int());
+        return Some(match plain.find(key, hash)? {
+            Ok(_) => Ok(Value::UNBOUND),
+            Err(slot) if plain.append(rt, dict, slot, Entry { hash, key, value: one }) => Ok(one),
+            Err(slot) => insert_absent(rt, dict, key, one, hash, Location::Vacant(slot)).map(|()| one),
+        });
+    }
+    if dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 || dict.shape.get() != 0 {
+        return None;
+    }
+    let hash = fast_key_hash(rt, key)?;
+    Some(match locate_fast(rt, dict, key, hash)? {
+        Location::Found { .. } => Ok(Value::UNBOUND),
+        vacant => insert_absent(rt, dict, key, one, hash, vacant).map(|()| one),
+    })
+}
+
 /// Replaces a known-safe existing key without running a comparison or watcher in Python.
 pub fn replace_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> bool {
     if dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 {

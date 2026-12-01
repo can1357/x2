@@ -2978,7 +2978,7 @@ enum Zero {
     Native {
         hook: Value,
         def: &'static objects::MethodDef,
-        run: &'static objects::typeobj::TraceFn,
+        increment: &'static objects::typeobj::DictIncrement,
     },
     /// A Python `__missing__` whose whole body returns the int zero (`Counter`'s).
     Python(Gc<vm::function::Function>),
@@ -2993,6 +2993,14 @@ fn counter_body(rt: &mut Rt, receiver: Value, args: &[Value], _names: Value) -> 
     dict::increment_counter(rt, Gc::<Dict>::downcast(receiver)?, key)
 }
 
+/// The miss arm of [`COUNTER`] ([`dict::insert_counter_one`]).
+static COUNTER_MISS: objects::typeobj::TraceFn = counter_miss_body;
+
+fn counter_miss_body(rt: &mut Rt, receiver: Value, args: &[Value], _names: Value) -> Option<objects::PyResult<Value>> {
+    let &[key] = args else { return None };
+    dict::insert_counter_one(rt, Gc::<Dict>::downcast(receiver)?, key)
+}
+
 /// How `dict` (the storage of `object`) counts a missing key as zero, for subscription: by
 /// its type's native `__missing__` with a counter body, or a Python one that returns `0`.
 fn zero_missing(rec: &Recorder, dict: Gc<Dict>, object: Value) -> Option<Zero> {
@@ -3001,7 +3009,7 @@ fn zero_missing(rec: &Recorder, dict: Gc<Dict>, object: Value) -> Option<Zero> {
     if let Some(objects::descr::NativeEntry::Unbound { def, owner }) = objects::descr::native_entry(hook) {
         let increment = def.dict_increment.as_ref()?;
         return (dict.ty() == owner && (increment.accepts)(rt, object) && calls::may_trace_native(rec, hook))
-            .then_some(Zero::Native { hook, def, run: &increment.run });
+            .then_some(Zero::Native { hook, def, increment });
     }
     let function = Gc::<vm::function::Function>::exact(python_dunder(rt, object, Slot::Missing, 2)?)?;
     returns_zero(function).then_some(Zero::Python(function))
@@ -3087,13 +3095,16 @@ fn speculate_hit(rec: &mut Recorder, zero: Option<Zero>) -> RecResult<bool> {
 
 /// One counter step on the guarded `receiver` at `key`, hit or miss: the new count, or an
 /// exit before the subscription (nothing changed) when [`dict::increment_counter`] declines.
-fn counter_step(rec: &mut Recorder, receiver: IrRef, key: IrRef, zero: Zero) -> RecResult<IrRef> {
+/// With `miss`, its miss arm ([`dict::insert_counter_one`]) instead: `UNBOUND` on a hit.
+fn counter_step(rec: &mut Recorder, receiver: IrRef, key: IrRef, zero: Zero, miss: bool) -> RecResult<IrRef> {
     let run = match zero {
-        Zero::Default => &COUNTER,
-        Zero::Native { hook, def, run } => {
+        Zero::Default => {
+            if miss { &COUNTER_MISS } else { &COUNTER }
+        }
+        Zero::Native { hook, def, increment } => {
             let hook = rec.kobj(hook)?;
             calls::guard_definition(rec, hook, def)?;
-            run
+            if miss { &increment.miss } else { &increment.run }
         }
         Zero::Python(function) => {
             // The type version fixes which function `__missing__` is; its version fixes its code.
@@ -3101,17 +3112,44 @@ fn counter_step(rec: &mut Recorder, receiver: IrRef, key: IrRef, zero: Zero) -> 
             let constant = rec.kobj(value)?;
             let version = function.version();
             crate::deps::guard_version(rec, value, constant, Field::FuncVersion, version, version)?;
-            &COUNTER
+            if miss { &COUNTER_MISS } else { &COUNTER }
         }
     };
     calls::direct_native(rec, run, receiver, &[key])
 }
 
-/// The inline counter hit on the dict in slot `object` (storage `dict`) at an int key (a
-/// slot, or `None` for a constant) whose entry held `previous`: the entry loaded, plus one
-/// (guarded against overflow), stored; the new count. `None` with at most guards emitted
-/// when the hit cannot be inlined, or when misses at this instruction are legitimate
-/// (`zero`) and have refused it ([`speculate_hit`]).
+/// The count of a counter step on a key the recording found missing: the miss arm and a
+/// guard that it missed (one, flagged as a `dict.get` miss guard), so a table that is
+/// filled first and counted into later leaves before the subscription on its hits and,
+/// when that turns hot, is recorded again with the hit inlined ([`inline_hit`]). Inside an
+/// inner loop of the recording (exits there split a flattened nest), or where the
+/// instruction refused the inline hit, one step for hit and miss alike instead.
+fn counter_miss(
+    rec: &mut Recorder,
+    (receiver, key): (IrRef, IrRef),
+    zero: Zero,
+    (dict, key_value): (Gc<Dict>, Value),
+) -> RecResult<IrRef> {
+    let inlinable = (key_value.is_int() || Gc::<Str>::exact(key_value).is_some())
+        && dict.has_embedded_table()
+        && dict.shape.get() == 0;
+    // A loop header past the recording's own, at or before this instruction: an inner loop.
+    let inner_loop = !rec.frames.is_empty() || rec.code().loops().iter().any(|&at| at > rec.header && at <= rec.pc);
+    if !inlinable || inner_loop || !super::divisor::allowed(rec.code().at(rec.pc).addr()) {
+        return counter_step(rec, receiver, key, zero, false);
+    }
+    let result = counter_step(rec, receiver, key, zero, true)?;
+    let one = rec.kint(1)?;
+    let boxed = rec.boxed(one)?;
+    guard_get_miss(rec, IrOp::EQ, result, boxed)?;
+    Ok(one)
+}
+
+/// The inline counter hit on the dict in slot `object` (storage `dict`) at an int or exact
+/// `str` key (a slot, or `None` for a constant) whose entry held `previous`: the entry
+/// loaded, plus one (guarded against overflow), stored; the new count. `None` with at most
+/// guards emitted when the hit cannot be inlined, or when misses at this instruction are
+/// legitimate (`zero`) and have refused it ([`speculate_hit`]).
 fn inline_hit(
     rec: &mut Recorder,
     (object, dict): (usize, Gc<Dict>),
@@ -3119,7 +3157,8 @@ fn inline_hit(
     previous: Value,
     zero: Option<Zero>,
 ) -> RecResult<Option<IrRef>> {
-    if !key.is_int() || !dict.has_embedded_table() || dict.shape.get() != 0 || !speculate_hit(rec, zero)? {
+    let probed_key = key.is_int() || Gc::<Str>::exact(key).is_some();
+    if !probed_key || !dict.has_embedded_table() || dict.shape.get() != 0 || !speculate_hit(rec, zero)? {
         return Ok(None);
     }
     // An existing key never invokes __missing__ or consults the factory.
@@ -3185,8 +3224,12 @@ fn increment_item(
         return Ok(false);
     };
     let receiver = guard_dict(rec, get.b, dict)?;
-    let key = key_operand(rec, get, key, constant)?;
-    let count = counter_step(rec, receiver, key, zero)?;
+    let key_ref = key_operand(rec, get, key, constant)?;
+    let count = if found.is_none() {
+        counter_miss(rec, (receiver, key_ref), zero, (dict, key))?
+    } else {
+        counter_step(rec, receiver, key_ref, zero, false)?
+    };
     rec.set(add.a, count);
     rec.dict_increment = Some((add.pc, store.pc, store.next));
     Ok(true)
@@ -3235,7 +3278,7 @@ pub(super) fn get_increment(rec: &mut Recorder, insn: &Insn, mapping: Gc<Dict>, 
         None => {
             let receiver = guard_dict(rec, insn.b, mapping)?;
             let key = value_ref(rec, insn.b + 1)?;
-            counter_step(rec, receiver, key, Zero::Default)?
+            counter_step(rec, receiver, key, Zero::Default, false)?
         }
     };
     rec.set(add.a, count);

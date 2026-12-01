@@ -1499,19 +1499,27 @@ driver) are not recorded.
 **Counters.** `d[k] += 1` (`GET_ITEM`, `IADDVK 1`, `SET_ITEM` of one dict and key) and
 `d[k] = d.get(k, 0) + 1` (`CALL_METHOD dict.get` with a literal `0`, `ADDVK 1`, `SET_ITEM`)
 record as one step, of an int or exact str key, when the receiver stores with the base dict
-slot. A receiver whose missing key counts as zero without Python (`defaultdict(int)`'s native
-`__missing__` with a counter body, a Python `__missing__` that only returns `0` such as
-`Counter`'s, or the `get` default) calls one counter body through `trace_native_direct`
-(`dict::increment_counter`: the existing immediate int plus one, or one inserted, stored;
-the new count): hit and miss alike, so a site whose keys change between hits and misses has
-no guard on it. It guards the receiver's type version and the hook (the native definition,
-or the Python function's version); a body that declines (a value that is not an immediate
-int or whose successor is not, a key needing Python, a watched or template table, a changed
-default factory) exits before the subscription with nothing changed. An existing immediate
-count of an int key in an ordinary unwatched table records as one guarded `DPROBE`/load,
-`ADDOV` and store instead, the cheaper hit; for a receiver that counts missing keys as zero
-its guards share one snapshot flagged `SNAP_SPECULATED`, so when misses make them hot the
-instruction is refused like a speculated divisor and records the counter body from then on.
+slot. An existing immediate count in an ordinary unwatched table records as one guarded
+`DPROBE`/load, `ADDOV` and store (the inline hit). A receiver whose missing key counts as
+zero without Python (`defaultdict(int)`'s native `__missing__` with a counter body, a Python
+`__missing__` that only returns `0` such as `Counter`'s, or the `get` default) guards its type
+version and the hook (the native definition, or the Python function's version) and has two
+more forms, each one call through `trace_native_direct`:
+- a subscription (`d[k] += 1`) whose key the recording found missing records the miss
+  arm (`dict::insert_counter_one`: one inserted and returned, `UNBOUND` with nothing
+  changed for a present key) and a guard that it missed, flagged as a `dict.get` miss
+  guard: a table the loop filled when it was recorded and counts into later exits before
+  the subscription on its hits, and when that turns hot the loop is recorded again with the
+  hit inlined. Inside an inner loop of the recording (an exit there splits a flattened
+  nest), where the instruction refused the inline hit, and for `d.get(k, 0) + 1`, the
+  counter body instead;
+- the counter body (`dict::increment_counter`: the existing immediate int plus one, or one
+  inserted, stored; the new count), hit and miss alike, with no guard on which.
+The inline hit's guards for such a receiver share one snapshot flagged `SNAP_SPECULATED`, so
+when misses make them hot the instruction is refused like a speculated divisor and records
+the counter body from then on. A body that declines (a value that is not an immediate int or
+whose successor is not, a key needing Python, a watched or template table, a changed default
+factory) exits before the subscription with nothing changed.
 An exact dict's `d[k] += 1` has only the inline hit: its miss raises.
 
 `next(it)` of an exact `zip` or `enumerate` over leaf iterators can materialize the

@@ -115,6 +115,13 @@ fn trace_increment(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Op
     }
     dict::increment_counter(rt, Gc::<dict::Dict>::downcast(this)?, key)
 }
+fn trace_insert_one(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let &[key] = args else { return None };
+    if !names.is_none() || !accepts_increment(rt, this) {
+        return None;
+    }
+    dict::insert_counter_one(rt, Gc::<dict::Dict>::downcast(this)?, key)
+}
 /// The factory's direct constructor when it is a class the interpreter's `CALL_BUILTIN_TYPE`
 /// step constructs without the generic call protocol (`typeops::direct_construct`).
 fn direct_factory(rt: &Rt, factory: Value) -> Option<(Gc<Type>, typeops::DirectConstruct)> {
@@ -202,6 +209,7 @@ static METHODS: &[MethodDef] = &[
         .with_dict_increment(objects::typeobj::DictIncrement {
             accepts: accepts_increment,
             run: trace_increment,
+            miss: trace_insert_one,
         }),
     MethodDef::method("__repr__", NativeFn::NoArgs(represent)),
     MethodDef::method("copy", NativeFn::NoArgs(copy)),
