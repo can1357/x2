@@ -41,10 +41,33 @@ impl Table {
 
     fn trace(&self, tracer: &mut Tracer) {
         tracer.buffer(self.entries.get());
-        for index in tracer.item_range(self.cap.get()) {
-            let key = self.entry(index).key;
-            if !key.is_unbound() && !key.is_missing() {
-                tracer.value(key);
+        let range = tracer.item_range(self.cap.get());
+        if range.len() < 2 * gc::SKIP_BLOCK {
+            for index in range {
+                let key = self.entry(index).key;
+                if !key.is_unbound() && !key.is_missing() {
+                    tracer.value(key);
+                }
+            }
+            return;
+        }
+        // SAFETY: every bucket below `cap` is an initialized two-word entry (hash, key).
+        let entries = unsafe {
+            core::slice::from_raw_parts(
+                self.entries.get().cast::<[Value; 2]>().add(range.start),
+                range.len(),
+            )
+        };
+        // A block of buckets holding only immediate keys (ints, floats, empty and deleted
+        // buckets) reports nothing: tested whole first.
+        for block in entries.chunks(gc::SKIP_BLOCK) {
+            // A block starting with a heap key is reported without the test.
+            if block[0][1].is_heap() || gc::any_heap_in::<2, 1>(block) {
+                for &[_, key] in block {
+                    if !key.is_unbound() && !key.is_missing() {
+                        tracer.value(key);
+                    }
+                }
             }
         }
     }

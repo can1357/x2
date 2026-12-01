@@ -225,12 +225,43 @@ unsafe impl HeapObject for Dict {
             }
             return;
         }
-        for index in tracer.item_range(table.entries_len.get()) {
-            let entry = self.entry_unhashed(index);
-            if !entry.key.is_missing() {
-                tracer.value(entry.key);
-                tracer.value(entry.value);
+        let range = tracer.item_range(table.entries_len.get());
+        if range.len() < 2 * gc::SKIP_BLOCK {
+            // A small table (an instance's attributes) takes the plain loop.
+            for index in range {
+                let entry = self.entry_unhashed(index);
+                if !entry.key.is_missing() {
+                    tracer.value(entry.key);
+                    tracer.value(entry.value);
+                }
             }
+            return;
+        }
+        // SAFETY: general entries are three initialized words each (hash, key, value), and
+        // the visited range lies within the table's initialized entries.
+        let entries = unsafe {
+            core::slice::from_raw_parts(
+                table.entries.get().cast::<[Value; 3]>().add(range.start),
+                range.len(),
+            )
+        };
+        let mut index = range.start;
+        // A block whose keys and values are all immediates (an int-keyed table of numbers,
+        // deleted entries) reports nothing: tested whole first. A projected entry's key is a
+        // str, so its block takes the exact path, which reads the projected value.
+        for block in entries.chunks(gc::SKIP_BLOCK) {
+            // A block starting with a heap key or value is reported without the test, so
+            // tables of objects pay one comparison per block for the skip.
+            if block[0][1].is_heap() || block[0][2].is_heap() || gc::any_heap_in::<3, 1>(block) {
+                for index in index..index + block.len() {
+                    let entry = self.entry_unhashed(index);
+                    if !entry.key.is_missing() {
+                        tracer.value(entry.key);
+                        tracer.value(entry.value);
+                    }
+                }
+            }
+            index += block.len();
         }
     }
 

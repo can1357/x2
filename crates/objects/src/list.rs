@@ -82,7 +82,7 @@ unsafe impl HeapObject for List {
         let slots = tracer.item_range(self.len.get());
         if !slots.is_empty() {
             // SAFETY: the requested range lies within the initialised, non-null storage.
-            tracer.values(unsafe {
+            tracer.items(unsafe {
                 core::slice::from_raw_parts(self.items.get().add(slots.start), slots.len())
             });
         }

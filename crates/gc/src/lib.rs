@@ -59,7 +59,7 @@ pub use native_stack::{NativeFloor, current_stack_base, current_stack_limit};
 #[cfg(not(target_os = "emscripten"))]
 pub use scratch::{ScratchAlloc, scratch};
 pub use size_class::SizeClass;
-pub use trace::{EphemeronOps, TraceMode, Tracer};
+pub use trace::{EphemeronOps, SKIP_BLOCK, TraceMode, Tracer, any_heap, any_heap_in};
 
 /// The process's global allocator: the system allocator, with [`scratch`] scopes.
 #[cfg(not(target_os = "emscripten"))]

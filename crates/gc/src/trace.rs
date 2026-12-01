@@ -47,6 +47,43 @@ pub struct EphemeronOps {
     pub sweep: unsafe fn(NonNull<GcHeader>, &Liveness<'_>),
 }
 
+/// Values (or table entries) a trace function tests together before reporting any: see
+/// [`Tracer::items`] and [`any_heap_in`].
+pub const SKIP_BLOCK: usize = 16;
+
+/// Whether any of `values` is a heap value: one unsigned comparison each, combined without
+/// branches, so the compiler vectorizes the test.
+#[inline]
+#[must_use]
+pub fn any_heap(values: &[Value]) -> bool {
+    values.iter().fold(false, |any, value| any | value.is_heap())
+}
+
+/// Whether any word from `FROM` on of the table entries `entries` (each `WORDS` words, for
+/// example a hash word followed by a key and a value: `FROM` 1) is a heap value, tested as
+/// [`any_heap`] does: a trace function skips a block of entries holding only immediates.
+#[inline]
+#[must_use]
+pub fn any_heap_in<const WORDS: usize, const FROM: usize>(entries: &[[Value; WORDS]]) -> bool {
+    entries.iter().fold(false, |any, entry| {
+        entry[FROM..]
+            .iter()
+            .fold(any, |any, value| any | value.is_heap())
+    })
+}
+
+/// How many values at the start of `values` are immediates, counted in whole blocks of
+/// [`SKIP_BLOCK`]: [`Tracer::items`] skips them. Out of line, so containers of objects
+/// carry no block test in their trace functions.
+#[inline(never)]
+fn immediate_blocks(values: &[Value]) -> usize {
+    values
+        .chunks_exact(SKIP_BLOCK)
+        .take_while(|block| !any_heap(block))
+        .count()
+        * SKIP_BLOCK
+}
+
 /// Collects the outgoing references a [`TraceFn`](crate::TraceFn) reports.
 ///
 /// The collector drains it as its gray stack. Tests of trace functions can drain it with
@@ -197,6 +234,42 @@ impl Tracer {
         }
     }
 
+    /// [`Self::values`] for a container's items (a list's): a long run of them that starts
+    /// with an immediate may be all numbers, so it is scanned by [`Self::items_skipping`];
+    /// anything else takes the plain loop, which costs one length test per call more.
+    #[inline]
+    pub fn items(&mut self, values: &[Value]) {
+        match values {
+            [first, ..] if values.len() >= 2 * SKIP_BLOCK && !first.is_heap() => {
+                self.items_skipping(values);
+            }
+            _ => self.values(values),
+        }
+    }
+
+    /// Reports every heap value in `values`. At an immediate followed by at least a block,
+    /// [`immediate_blocks`] counts the whole blocks of [`SKIP_BLOCK`] values after it that
+    /// hold no heap value (one branch-free test per block, [`any_heap`]), and they are
+    /// skipped; when the next block mixes both kinds, its values take the plain loop before
+    /// another test, so a mix pays at most one test per block.
+    #[inline(never)]
+    fn items_skipping(&mut self, values: &[Value]) {
+        let mut index = 0;
+        let mut test_from = 0;
+        while let Some(&value) = values.get(index) {
+            index += 1;
+            if value.is_heap() {
+                self.object(value.as_ptr::<GcHeader>());
+            } else if index >= test_from && values.len() - index >= SKIP_BLOCK {
+                let skipped = immediate_blocks(&values[index..]);
+                index += skipped;
+                if skipped == 0 {
+                    test_from = index + SKIP_BLOCK;
+                }
+            }
+        }
+    }
+
     /// Reports a raw pointer to the start of a heap object; null is ignored.
     #[inline]
     pub fn object<T>(&mut self, object: *mut T) {
@@ -315,6 +388,33 @@ mod tests {
         }
         assert_eq!(reported, [0x3000, 0x2000, 0x1000]);
         assert!(tracer.pop().is_none());
+    }
+
+    /// A heap value anywhere in a long run of immediates (inside a tested block, at a block's
+    /// last slot, in the tail shorter than a block) and in table entries past their first
+    /// word is still reported, in order; hash words are never read as references.
+    #[test]
+    fn heap_values_among_immediates_are_reported_in_every_position() {
+        let len = 3 * super::SKIP_BLOCK + 5;
+        for at in [0, 7, super::SKIP_BLOCK - 1, super::SKIP_BLOCK, 2 * super::SKIP_BLOCK + 9, len - 1] {
+            let object = ptr::without_provenance_mut::<GcHeader>(0x1000 + 16 * at);
+            let mut values: Vec<Value> = (0..len)
+                .map(|n| Value::int(n as i64).expect("small int"))
+                .collect();
+            values[at] = Value::heap(Kind::Str, object);
+            let mut tracer = Tracer::new();
+            tracer.items(&values);
+            let reported: Vec<usize> = tracer.drain().map(|o| o.as_ptr().addr()).collect();
+            assert_eq!(reported, [object.addr()], "heap value at {at}");
+        }
+        let heap = Value::heap(Kind::Str, ptr::without_provenance_mut::<GcHeader>(0x1000));
+        let entry = |key: Value| [Value::from_bits(u64::MAX), key, Value::NONE];
+        let mut entries = vec![entry(Value::NONE); 2 * super::SKIP_BLOCK];
+        assert!(!super::any_heap_in::<3, 1>(&entries), "hash words are not references");
+        entries[super::SKIP_BLOCK + 3][2] = heap;
+        assert!(!super::any_heap_in::<3, 1>(&entries[..super::SKIP_BLOCK]));
+        assert!(super::any_heap_in::<3, 1>(&entries[super::SKIP_BLOCK..]));
+        assert!(!super::any_heap(&[Value::NONE; 4]) && super::any_heap(&[Value::NONE, heap]));
     }
 
     #[test]
