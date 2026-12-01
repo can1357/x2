@@ -1709,6 +1709,10 @@ static XOPTIONS: StateKey = StateKey::new("program.xoptions");
 /// interpreter is embedded (no `site`, no start-up steps).
 static STARTUP: StateKey = StateKey::new("program.startup");
 
+/// A script target's [`main_path`], made by [`configure`] against the current directory the
+/// command line was read in (`Invocation::cwd`), so running the script asks for it no again.
+static MAIN_PATH: StateKey = StateKey::new("program.main_path");
+
 /// Set once an uncaught `KeyboardInterrupt` was reported (CPython's
 /// `_PyRuntime.signals.unhandled_keyboard_interrupt`): the process then ends through
 /// `SIGINT` ([`exit_via_sigint`]).
@@ -1862,6 +1866,11 @@ pub fn configure(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
         &[executable, base_executable, venv_prefix, path0, tracemalloc],
     )?;
     vm.set_state(&STARTUP, plan);
+    if let Target::Script(script) = &invocation.target {
+        let path = main_path_in(script, invocation.cwd.as_deref());
+        let path = string::from_str(&mut vm.rt, &path)?;
+        vm.set_state(&MAIN_PATH, path);
+    }
     vm.set_state(
         &FLAGS,
         Value::int(encode_flags(invocation.flags)).expect("flags fit an immediate int"),
@@ -3228,7 +3237,8 @@ enum MainSource<'a> {
 
 /// [`run`] for a script, up to the exit hooks.
 fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
-    let path = &main_path(path);
+    let configured = vm.state(&MAIN_PATH);
+    let path = &Gc::<Str>::exact(configured).map_or_else(|| main_path(path), |text| text.to_string());
     // `python DIR` and `python app.zip` (CPython's `pymain_get_importer`): a path a path
     // importer accepts goes first on `sys.path` and its `__main__` module runs as `-m` would.
     match import::has_path_importer(vm, path) {
