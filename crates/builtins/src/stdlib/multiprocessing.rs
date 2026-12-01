@@ -27,6 +27,8 @@ use super::clinic::{self, Signature};
 use super::release::{self, Detached};
 
 pub mod pool;
+pub mod popen_fork;
+pub mod util;
 
 /// Registry identity of `_multiprocessing.SemLock`.
 pub static SEM_LOCK: TypeKey = TypeKey::new("_multiprocessing.SemLock");

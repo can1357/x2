@@ -489,6 +489,19 @@ Ports (roadmap "Phase 3"):
   read (a task that raised); every other member is upstream, precompiled, and the module-level
   imports and constants are set by `exec`. Importing the pool (as `Pool()` does) loads no
   `traceback`.
+- `multiprocessing.util` (`stdlib/multiprocessing/util.rs`, members
+  `stdlib/multiprocessing/util/members.py`): every function and class is upstream,
+  precompiled; `exec` binds the module body's values (constants, the after-fork and finalizer
+  registries, `MAXFD`) before them, since definitions read some as defaults, and registers
+  `_exit_function` with `atexit`. `_args_from_interpreter_flags` is an implementation import of
+  `subprocess._args_from_interpreter_flags` (read through the module by `spawn` and
+  `resource_tracker`), so importing the pool loads no `subprocess`.
+- `multiprocessing.popen_fork` (`stdlib/multiprocessing/popen_fork.rs`): `Popen` is a Rust open
+  class following upstream over `returncode`, `finalizer`, `pid` and `sentinel`, reading `os`,
+  `signal`, `atexit` and `util` as module globals at call time. `_launch` sets
+  `resource_tracker._fork_intent.preserve_fd` around the fork only when that module is in
+  `sys.modules` (its at-fork handler, the flag's one reader, exists only then), so a forked
+  process imports no resource tracker, `spawn`, `runpy`, `json` or `base64`.
 - `_weakrefset` (`stdlib/weakrefset.rs`, members `stdlib/weakrefset/members.py`): `WeakSet`
   is the upstream class, precompiled; `ref` is `_weakref.ref` and `GenericAlias` the native
   type `types` re-exports, so neither it nor `threading` (`_dangling = WeakSet()`) imports

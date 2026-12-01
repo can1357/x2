@@ -88,3 +88,82 @@ if __name__ == '__main__':
     assert_eq!(run(probe, &[]), "method_descriptor False\n");
     assert_eq!(run(probe, &["-X", "native_stdlib=off"]), "function True\n");
 }
+
+/// `multiprocessing.util`: the namespace in source order, its constants and helpers,
+/// `Finalize` and the after-fork registry, `ForkAwareLocal` pickling, and
+/// `_args_from_interpreter_flags` read on demand as `subprocess`'s; importing it loads
+/// `subprocess` only with the source.
+#[test]
+fn util_behaves_as_the_source_without_importing_subprocess() {
+    let script = r#"
+import pickle
+from multiprocessing import util
+print([k for k in vars(util) if not k.startswith('__') and k != '_args_from_interpreter_flags'])
+print(util.__all__, util.SUBDEBUG, util.SUBWARNING, util.LOGGER_NAME, util.DEFAULT_LOGGING_FORMAT)
+print(util.abstract_sockets_supported, util._SUN_PATH_MAX, util._SUN_PATH_LEN_RESERVED, util._TMPPYMP_PREFIX, util.MAXFD > 0, util._exiting, util.is_exiting())
+print(util.is_abstract_socket_namespace(b'\0x'), util.is_abstract_socket_namespace('x'), util.is_abstract_socket_namespace(''))
+print('_args_from_interpreter_flags' in dir(util))
+import subprocess
+print(util._args_from_interpreter_flags is subprocess._args_from_interpreter_flags)
+class Box: pass
+box = Box()
+seen = []
+util.register_after_fork(box, lambda obj: seen.append(obj is box))
+util._run_after_forkers()
+f = util.Finalize(box, seen.append, args=('final',), exitpriority=3)
+print(seen, f.still_active(), repr(f).split(' ')[0])
+f()
+print(seen, f.still_active())
+local = util.ForkAwareLocal()
+print(type(pickle.loads(pickle.dumps(local))).__name__, util.ForkAwareThreadLock().__enter__())
+"#;
+    assert_eq!(run(script, &[]), run(script, &["-X", "native_stdlib=off"]));
+    let probe = "import sys, multiprocessing.util\nprint('subprocess' in sys.modules)\n";
+    assert_eq!(run(probe, &[]), "False\n");
+    assert_eq!(run(probe, &["-X", "native_stdlib=off"]), "True\n");
+}
+
+/// `multiprocessing.popen_fork`: the namespace and `Popen`'s surface, children that exit, fail,
+/// are polled and waited on with timeouts, terminated, killed and interrupted, and the resource
+/// tracker's inherited fd kept for a child it ran in; a forked process imports the resource
+/// tracker only with the source.
+#[test]
+fn popen_fork_behaves_as_the_source_without_importing_the_tracker() {
+    let script = r#"
+import inspect, os, signal, sys, time
+import multiprocessing as mp
+from multiprocessing import popen_fork
+print(list(vars(popen_fork))[-6:], popen_fork.__all__)
+P = popen_fork.Popen
+print(P.method, P.__static_attributes__, P.__qualname__, P.__module__, P.__firstlineno__)
+print([str(inspect.signature(getattr(P, n))) for n in ['__init__', 'poll', 'wait', '_send_signal', '_launch', 'duplicate_for_child']])
+def ok(): pass
+def bad(): sys.exit(7)
+def sleepy(): time.sleep(30)
+if __name__ == '__main__':
+    ctx = mp.get_context('fork')
+    for target in (ok, bad):
+        p = ctx.Process(target=target); p.start(); p.join(); print(target.__name__, p.exitcode, type(p._popen).__name__)
+    p = ctx.Process(target=sleepy); p.start(); print(p._popen.wait(0.05), p._popen.poll()); p.terminate(); p.join(); print('terminate', p.exitcode)
+    p = ctx.Process(target=sleepy); p.start(); p.kill(); p.join(); print('kill', p.exitcode)
+    p = ctx.Process(target=ok); p.start(); p.join()
+    print(p._popen.wait(1), p._popen.poll(), p._popen.duplicate_for_child(5))
+    p._popen._send_signal(signal.SIGTERM); p._popen.close(); print('closed')
+    q = ctx.SimpleQueue()
+    def child_tracker(q):
+        from multiprocessing import resource_tracker
+        q.put(resource_tracker._resource_tracker._fd is not None)
+    from multiprocessing import resource_tracker
+    resource_tracker.ensure_running()
+    p = ctx.Process(target=child_tracker, args=(q,)); p.start(); print('tracker fd kept:', q.get()); p.join()
+    print(resource_tracker._fork_intent.__dict__)
+"#;
+    assert_eq!(run(script, &[]), run(script, &["-X", "native_stdlib=off"]));
+    let probe = "import multiprocessing as mp, sys\n\
+                 def f(): pass\n\
+                 if __name__ == '__main__':\n\
+                 \x20   p = mp.get_context('fork').Process(target=f); p.start(); p.join()\n\
+                 \x20   print('multiprocessing.resource_tracker' in sys.modules, p.exitcode)\n";
+    assert_eq!(run(probe, &[]), "False 0\n");
+    assert_eq!(run(probe, &["-X", "native_stdlib=off"]), "True 0\n");
+}
