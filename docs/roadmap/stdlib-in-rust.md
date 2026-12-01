@@ -1088,7 +1088,9 @@ owners while HANDOFF's T3–T5 are open; schedule it after them.
      two numbers and `math.integer`'s of one or two ints (immediate `int`s and `float`s);
      `operator`'s arithmetic, bitwise, comparison and truth functions on numbers, its
      identity tests, `_compare_digest` on exact `str`/`bytes`; `posix._path_normpath`,
-     `_path_splitroot_ex` and `fspath` on exact `str`/`bytes`; tested by
+     `_path_splitroot_ex` and `fspath` on exact `str`/`bytes`; `str`'s and the shared
+     `bytes`/`bytearray` methods (case conversions, predicates, searches, splits, strips,
+     padding, `hex`) on exact `str`/`bytes` operands and immediate `int`s; tested by
      `crates/cli/tests/jit_leaf_families.rs`.
 3. **Native iterators in traces.**
    - Design: the `__next__` of `itertools` iterators (`chain`, `islice`, `repeat`, `starmap`,

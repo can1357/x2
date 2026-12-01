@@ -113,6 +113,31 @@ fn os_path() {
     );
 }
 
+/// A profile function set after the leaf call sites compiled still sees every native call,
+/// in every tier.
+#[test]
+fn profiled_leaves() {
+    family(
+        data!("jit_leaves_profiled.py"),
+        include_str!("data/jit_leaves_profiled.out"),
+        &["crc32", "upper", "log"],
+    );
+}
+
+#[test]
+fn str_and_bytes_methods() {
+    family(
+        data!("jit_leaves_str_bytes.py"),
+        include_str!("data/jit_leaves_str_bytes.out"),
+        // The `str` methods with an inline rule (`NATIVE_METHODS`: `lower`, `isdigit`,
+        // `rjust`, `zfill`, ...) keep it and its fusions; their `bytes` twins are leaves.
+        &[
+            "upper", "isalpha", "rfind", "count", "strip", "split", "replace", "partition", "removeprefix",
+            "ljust", "hex",
+        ],
+    );
+}
+
 #[test]
 fn struct_() {
     family(

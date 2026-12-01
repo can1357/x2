@@ -2,7 +2,9 @@ use core::ptr;
 
 use abi::{ObjKind, Value};
 
-use crate::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags};
+use crate::{
+    BuiltinType, Exc, Gc, LeafArg, MethodDef, NativeFn, PyResult, Rt, SigEffects, Type, TypeFlags,
+};
 use crate::{
     buffer, bytes, container, dict, format as formatting, int, intern, mro, number, repr, tuple,
     typeops,
@@ -12,6 +14,21 @@ use super::{
     Builder, Str, allocation, case, code_points, codecs, exact, len, maximum_for, receiver, search,
     split,
 };
+
+// Leaf declarations (`MethodDef::as_leaf_when`, ADR 0223). On an exact `str` receiver (the
+// method descriptor's guard), exact `str` operands and immediate `int` positions, widths and
+// counts, the methods run no Python (no `__index__`, no `__bool__` of another type, no
+// subclass hooks) and raise lazily; the predicates neither allocate nor raise. `None`
+// bounds, tuples of prefixes, third arguments and every other operand keep the generic call.
+
+/// What the leaves may do: allocate a result, raise.
+const LEAF_EFFECTS: SigEffects = SigEffects::ALLOCATES.union(SigEffects::THROWS);
+/// A substring or separator, then a position or count.
+const SEARCH: &[LeafArg] = &[LeafArg::Str, LeafArg::INT];
+/// One `str` operand.
+const TEXT: &[LeafArg] = &[LeafArg::Str];
+/// A width and a fill character.
+const PAD: &[LeafArg] = &[LeafArg::INT, LeafArg::Str];
 
 /// The complete non-deferred native `str` namespace.
 pub(super) static METHODS: &[MethodDef] = &[
@@ -39,24 +56,24 @@ pub(super) static METHODS: &[MethodDef] = &[
     MethodDef::method("__format__", NativeFn::OneArg(format_method)),
     MethodDef::method("format", NativeFn::Keywords(format)),
     MethodDef::method("format_map", NativeFn::OneArg(format_map)),
-    MethodDef::method("lower", NativeFn::NoArgs(case::lower)),
-    MethodDef::method("upper", NativeFn::NoArgs(case::upper)),
-    MethodDef::method("title", NativeFn::NoArgs(case::title)),
-    MethodDef::method("capitalize", NativeFn::NoArgs(case::capitalize)),
-    MethodDef::method("swapcase", NativeFn::NoArgs(case::swapcase)),
-    MethodDef::method("casefold", NativeFn::NoArgs(case::casefold)),
-    MethodDef::method("isalpha", NativeFn::NoArgs(case::isalpha)),
-    MethodDef::method("isalnum", NativeFn::NoArgs(case::isalnum)),
-    MethodDef::method("isdecimal", NativeFn::NoArgs(case::isdecimal)),
-    MethodDef::method("isdigit", NativeFn::NoArgs(case::isdigit)),
-    MethodDef::method("isnumeric", NativeFn::NoArgs(case::isnumeric)),
-    MethodDef::method("isspace", NativeFn::NoArgs(case::isspace)),
-    MethodDef::method("islower", NativeFn::NoArgs(case::islower)),
-    MethodDef::method("isupper", NativeFn::NoArgs(case::isupper)),
-    MethodDef::method("istitle", NativeFn::NoArgs(case::istitle)),
-    MethodDef::method("isascii", NativeFn::NoArgs(case::isascii)),
-    MethodDef::method("isprintable", NativeFn::NoArgs(case::isprintable)),
-    MethodDef::method("isidentifier", NativeFn::NoArgs(case::isidentifier)),
+    MethodDef::method("lower", NativeFn::NoArgs(case::lower)).as_leaf(LEAF_EFFECTS),
+    MethodDef::method("upper", NativeFn::NoArgs(case::upper)).as_leaf(LEAF_EFFECTS),
+    MethodDef::method("title", NativeFn::NoArgs(case::title)).as_leaf(LEAF_EFFECTS),
+    MethodDef::method("capitalize", NativeFn::NoArgs(case::capitalize)).as_leaf(LEAF_EFFECTS),
+    MethodDef::method("swapcase", NativeFn::NoArgs(case::swapcase)).as_leaf(LEAF_EFFECTS),
+    MethodDef::method("casefold", NativeFn::NoArgs(case::casefold)).as_leaf(LEAF_EFFECTS),
+    MethodDef::method("isalpha", NativeFn::NoArgs(case::isalpha)).as_leaf(SigEffects::PURE),
+    MethodDef::method("isalnum", NativeFn::NoArgs(case::isalnum)).as_leaf(SigEffects::PURE),
+    MethodDef::method("isdecimal", NativeFn::NoArgs(case::isdecimal)).as_leaf(SigEffects::PURE),
+    MethodDef::method("isdigit", NativeFn::NoArgs(case::isdigit)).as_leaf(SigEffects::PURE),
+    MethodDef::method("isnumeric", NativeFn::NoArgs(case::isnumeric)).as_leaf(SigEffects::PURE),
+    MethodDef::method("isspace", NativeFn::NoArgs(case::isspace)).as_leaf(SigEffects::PURE),
+    MethodDef::method("islower", NativeFn::NoArgs(case::islower)).as_leaf(SigEffects::PURE),
+    MethodDef::method("isupper", NativeFn::NoArgs(case::isupper)).as_leaf(SigEffects::PURE),
+    MethodDef::method("istitle", NativeFn::NoArgs(case::istitle)).as_leaf(SigEffects::PURE),
+    MethodDef::method("isascii", NativeFn::NoArgs(case::isascii)).as_leaf(SigEffects::PURE),
+    MethodDef::method("isprintable", NativeFn::NoArgs(case::isprintable)).as_leaf(SigEffects::PURE),
+    MethodDef::method("isidentifier", NativeFn::NoArgs(case::isidentifier)).as_leaf(SigEffects::PURE),
     MethodDef::method(
         "find",
         NativeFn::Positional {
@@ -65,7 +82,8 @@ pub(super) static METHODS: &[MethodDef] = &[
             f: search::find,
         },
     )
-    .as_intrinsic(crate::Intrinsic::PyFind),
+    .as_intrinsic(crate::Intrinsic::PyFind)
+    .as_leaf_when(LEAF_EFFECTS, SEARCH),
     MethodDef::method(
         "rfind",
         NativeFn::Positional {
@@ -73,7 +91,8 @@ pub(super) static METHODS: &[MethodDef] = &[
             max: 3,
             f: search::rfind,
         },
-    ),
+    )
+    .as_leaf_when(LEAF_EFFECTS, SEARCH),
     MethodDef::method(
         "index",
         NativeFn::Positional {
@@ -81,7 +100,8 @@ pub(super) static METHODS: &[MethodDef] = &[
             max: 3,
             f: search::index,
         },
-    ),
+    )
+    .as_leaf_when(LEAF_EFFECTS, SEARCH),
     MethodDef::method(
         "rindex",
         NativeFn::Positional {
@@ -89,7 +109,8 @@ pub(super) static METHODS: &[MethodDef] = &[
             max: 3,
             f: search::rindex,
         },
-    ),
+    )
+    .as_leaf_when(LEAF_EFFECTS, SEARCH),
     MethodDef::method(
         "count",
         NativeFn::Positional {
@@ -97,7 +118,8 @@ pub(super) static METHODS: &[MethodDef] = &[
             max: 3,
             f: search::count,
         },
-    ),
+    )
+    .as_leaf_when(LEAF_EFFECTS, SEARCH),
     MethodDef::method(
         "startswith",
         NativeFn::Positional {
@@ -106,7 +128,8 @@ pub(super) static METHODS: &[MethodDef] = &[
             f: search::startswith,
         },
     )
-    .as_intrinsic(crate::Intrinsic::PyStartsWith),
+    .as_intrinsic(crate::Intrinsic::PyStartsWith)
+    .as_leaf_when(LEAF_EFFECTS, SEARCH),
     MethodDef::method(
         "endswith",
         NativeFn::Positional {
@@ -115,13 +138,16 @@ pub(super) static METHODS: &[MethodDef] = &[
             f: search::endswith,
         },
     )
-    .as_intrinsic(crate::Intrinsic::PyEndsWith),
-    MethodDef::method("removeprefix", NativeFn::OneArg(search::removeprefix)),
-    MethodDef::method("removesuffix", NativeFn::OneArg(search::removesuffix)),
-    MethodDef::method("replace", NativeFn::Keywords(search::replace)),
-    MethodDef::method("split", NativeFn::Keywords(split::split)),
-    MethodDef::method("rsplit", NativeFn::Keywords(split::rsplit)),
-    MethodDef::method("splitlines", NativeFn::Keywords(split::splitlines)),
+    .as_intrinsic(crate::Intrinsic::PyEndsWith)
+    .as_leaf_when(LEAF_EFFECTS, SEARCH),
+    MethodDef::method("removeprefix", NativeFn::OneArg(search::removeprefix)).as_leaf_when(LEAF_EFFECTS, TEXT),
+    MethodDef::method("removesuffix", NativeFn::OneArg(search::removesuffix)).as_leaf_when(LEAF_EFFECTS, TEXT),
+    MethodDef::method("replace", NativeFn::Keywords(search::replace))
+        .as_leaf_when(LEAF_EFFECTS, &[LeafArg::Str, LeafArg::Str]),
+    MethodDef::method("split", NativeFn::Keywords(split::split)).as_leaf_when(LEAF_EFFECTS, SEARCH),
+    MethodDef::method("rsplit", NativeFn::Keywords(split::rsplit)).as_leaf_when(LEAF_EFFECTS, SEARCH),
+    MethodDef::method("splitlines", NativeFn::Keywords(split::splitlines))
+        .as_leaf_when(LEAF_EFFECTS, &[LeafArg::Number]),
     MethodDef::method(
         "strip",
         NativeFn::Positional {
@@ -129,7 +155,8 @@ pub(super) static METHODS: &[MethodDef] = &[
             max: 1,
             f: split::strip,
         },
-    ),
+    )
+    .as_leaf_when(LEAF_EFFECTS, TEXT),
     MethodDef::method(
         "lstrip",
         NativeFn::Positional {
@@ -137,7 +164,8 @@ pub(super) static METHODS: &[MethodDef] = &[
             max: 1,
             f: split::lstrip,
         },
-    ),
+    )
+    .as_leaf_when(LEAF_EFFECTS, TEXT),
     MethodDef::method(
         "rstrip",
         NativeFn::Positional {
@@ -145,9 +173,10 @@ pub(super) static METHODS: &[MethodDef] = &[
             max: 1,
             f: split::rstrip,
         },
-    ),
-    MethodDef::method("partition", NativeFn::OneArg(split::partition)),
-    MethodDef::method("rpartition", NativeFn::OneArg(split::rpartition)),
+    )
+    .as_leaf_when(LEAF_EFFECTS, TEXT),
+    MethodDef::method("partition", NativeFn::OneArg(split::partition)).as_leaf_when(LEAF_EFFECTS, TEXT),
+    MethodDef::method("rpartition", NativeFn::OneArg(split::rpartition)).as_leaf_when(LEAF_EFFECTS, TEXT),
     MethodDef::method("join", NativeFn::OneArg(split::join))
         .with_trace(split::trace_join)
         .with_probe(split::probe_join),
@@ -158,7 +187,8 @@ pub(super) static METHODS: &[MethodDef] = &[
             max: 2,
             f: center,
         },
-    ),
+    )
+    .as_leaf_when(LEAF_EFFECTS, PAD),
     MethodDef::method(
         "ljust",
         NativeFn::Positional {
@@ -166,7 +196,8 @@ pub(super) static METHODS: &[MethodDef] = &[
             max: 2,
             f: ljust,
         },
-    ),
+    )
+    .as_leaf_when(LEAF_EFFECTS, PAD),
     MethodDef::method(
         "rjust",
         NativeFn::Positional {
@@ -174,9 +205,10 @@ pub(super) static METHODS: &[MethodDef] = &[
             max: 2,
             f: rjust,
         },
-    ),
-    MethodDef::method("zfill", NativeFn::OneArg(zfill)),
-    MethodDef::method("expandtabs", NativeFn::Keywords(expandtabs)),
+    )
+    .as_leaf_when(LEAF_EFFECTS, PAD),
+    MethodDef::method("zfill", NativeFn::OneArg(zfill)).as_leaf_when(LEAF_EFFECTS, &[LeafArg::INT]),
+    MethodDef::method("expandtabs", NativeFn::Keywords(expandtabs)).as_leaf_when(LEAF_EFFECTS, &[LeafArg::INT]),
     MethodDef::method("encode", NativeFn::Keywords(codecs::encode_method))
         .with_trace(codecs::trace_encode),
     MethodDef::method("translate", NativeFn::OneArg(translate)),
