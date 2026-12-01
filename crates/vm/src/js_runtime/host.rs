@@ -1955,9 +1955,10 @@ fn fire_idle(vm: &mut VmThread, hv: Value) -> PyResult<bool> {
 /// `KeyboardInterrupt` propagates). Returns at once when work is due. Without libuv (other
 /// platforms) the thread parks on its wait word instead.
 fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
-    vm.service_poll()?;
-    // Made first, so the deadline below covers a loop whose registrations are still unflushed.
+    // Made first, so the deadline below covers a loop whose registrations are still unflushed,
+    // and before the signal check: once the default loop exists a signal wakes it.
     let event_loop = io_loop(vm)?;
+    vm.service_poll()?;
     let h = host_ref(&hv);
     if h.jobs_pending() {
         return Ok(());

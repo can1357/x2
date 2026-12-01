@@ -23,9 +23,13 @@ CPU in 1000 ms of wall time, and never delivered the callback.
 ## Decision
 
 1. Each JS thread's host does its I/O on **one libuv loop** (`js_runtime/event_loop.rs`). The
-   thread that runs the program takes libuv's default loop (`event_loop::init_main`, called by
-   the entry point), so an addon's `uv_default_loop()` is that loop, as in Node; any other
-   thread's host makes a loop of its own and closes it when the host drops.
+   thread that runs the program (`event_loop::set_program_thread`, called by the entry point)
+   takes libuv's default loop when its host first needs a loop, so an addon's
+   `uv_default_loop()` is that loop, as in Node; any other thread's host makes a loop of its own
+   and closes it when the host drops. A program that never needs one (every Python program, a
+   JS program without I/O, timers or addons) never makes a loop; loading an addon initializes
+   the default loop first (`event_loop::init_default`), since an addon may call
+   `uv_default_loop()` from any thread.
 2. **The host keeps its phases; libuv owns readiness.** A host turn runs the loop once without
    blocking (`Loop::run`) — pending callbacks, ready descriptors, finished work, async sends,
    due libuv timers, closing handles — so callbacks that run JS (Node-API's) run with the GIL

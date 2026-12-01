@@ -350,11 +350,9 @@ fn run_program(command: Result<program::Command, program::CliError>, raw: &[OsSt
         }
     }
     // The thread that runs the program owns libuv's default loop (ADR 0202): its JS host does
-    // all I/O there, and an addon's `uv_default_loop()` is that loop, as in Node.
-    if let Err(error) = vm::js_runtime::event_loop::init_main() {
-        eprintln!("x2: cannot initialize the event loop: {error}");
-        return ExitCode::FAILURE;
-    }
+    // all I/O there, and an addon's `uv_default_loop()` is that loop, as in Node. The loop is
+    // made when the host first needs one.
+    vm::js_runtime::event_loop::set_program_thread();
     let mut interp = match Interpreter::new(invocation.config) {
         Ok(interp) => interp,
         Err(error) => {

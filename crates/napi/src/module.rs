@@ -103,6 +103,8 @@ pub(crate) fn load_addon(vm: &mut VmThread, module: Value, filename: &str, flags
     };
     // Native code reads the C locale the interpreter's start-up sets.
     vm::program::ensure_ctype_locale(vm);
+    // An addon on any thread may call `uv_default_loop()`; the loop is initialized first.
+    vm::js_runtime::event_loop::init_default();
     let outer = PENDING.with(|pending| core::mem::take(&mut *pending.borrow_mut()));
     // SAFETY: a NUL-terminated path; the library stays loaded for the process.
     let handle = unsafe { libc::dlopen(path.as_ptr(), if flags == 0 { RTLD_LAZY } else { flags }) };

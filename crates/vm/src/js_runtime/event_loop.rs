@@ -3,9 +3,10 @@
 //! Every host does its I/O on one libuv loop: descriptor watches (`reactor`, one `uv_poll_t`
 //! each), filesystem requests (`fs_native`, `uv_queue_work`), Node-API's handles and work, and
 //! every wake-up from another thread (one `uv_async_t`, the [`Waker`]). The thread that starts
-//! x2 takes libuv's default loop ([`init_main`], called by the entry point), so an addon's
-//! `uv_default_loop()` is the main host's loop, as in Node; any other thread's host makes a loop
-//! of its own and closes it when it drops.
+//! x2 takes libuv's default loop when its host first needs a loop ([`EventLoop::for_thread`]),
+//! so an addon's `uv_default_loop()` is the main host's loop, as in Node; any other thread's host
+//! makes a loop of its own and closes it when it drops. A program that never needs a loop (every
+//! Python program, a JS program without I/O, timers or addons) never makes one.
 //!
 //! The host keeps its phases (timers, I/O, immediates) and decides whether the program keeps
 //! running; libuv owns readiness. Each host turn runs the loop once without blocking
@@ -25,7 +26,7 @@ use core::ptr::{NonNull, null_mut};
 use std::io;
 #[cfg(unix)]
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
@@ -271,13 +272,29 @@ static SIGNAL_WAKE: AtomicPtr<uv::uv_async_t> = AtomicPtr::new(null_mut());
 /// send, or libuv aborts.
 static SIGNAL_WAKE_PID: AtomicI32 = AtomicI32::new(0);
 
-/// Initializes libuv's default loop as the calling thread's, the thread that runs x2's program
-/// (the entry point calls it before the interpreter starts). Later calls do nothing.
-///
-/// # Errors
-/// libuv's, when the loop or its wake handle cannot be made (no descriptors left).
-pub fn init_main() -> io::Result<()> {
-    claim(&mut MAIN.lock().unwrap_or_else(PoisonError::into_inner))
+/// Whether libuv's default loop was initialized ([`claim`] or [`init_default`]): a forked child
+/// remakes its kernel state only then.
+static DEFAULT_LOOP: AtomicBool = AtomicBool::new(false);
+
+/// The thread that runs x2's program, which alone claims libuv's default loop; unset in an
+/// embedding that does not say, where an interpreter's main thread claims it.
+static PROGRAM_THREAD: std::sync::OnceLock<ThreadId> = std::sync::OnceLock::new();
+
+/// Makes the calling thread the one that takes libuv's default loop when its host first needs
+/// a loop (the entry point calls it before the interpreter starts; no loop is made here).
+pub fn set_program_thread() {
+    let _ = PROGRAM_THREAD.set(thread::current().id());
+}
+
+/// Initializes libuv's default loop without claiming it, before an addon loads: an addon on
+/// any thread may call `uv_default_loop()`, which initializes the loop on first use without a
+/// lock, so the first initialization happens here, serialized with [`claim`]'s.
+pub fn init_default() {
+    let _main = MAIN.lock().unwrap_or_else(PoisonError::into_inner);
+    // SAFETY: plain call under the lock that serializes the default loop's initialization; the
+    // loop lives for the process.
+    unsafe { uv::uv_default_loop() };
+    DEFAULT_LOOP.store(true, Ordering::Release);
 }
 
 /// Gives the default loop to the calling thread unless a thread has it.
@@ -287,6 +304,7 @@ fn claim(main: &mut Option<Main>) -> io::Result<()> {
     }
     // SAFETY: plain call; the default loop lives for the process.
     let raw = NonNull::new(unsafe { uv::uv_default_loop() }).ok_or_else(io::Error::last_os_error)?;
+    DEFAULT_LOOP.store(true, Ordering::Release);
     let wake = new_wake(raw)?;
     // SAFETY: plain call.
     SIGNAL_WAKE_PID.store(unsafe { libc::getpid() }, Ordering::Release);
@@ -308,14 +326,15 @@ pub(crate) fn wake_for_signal() {
 }
 
 /// In the child of `fork`: remakes the default loop's kernel state (`uv_loop_fork`: its kqueue
-/// or epoll instance and their registrations), after which signals wake it again. Takes no
-/// lock: a thread that no longer exists may have held one.
+/// or epoll instance and their registrations), after which signals wake it again. A default
+/// loop the parent never initialized (it is made on first use) needs nothing. Takes no lock:
+/// a thread that no longer exists may have held one.
 pub(crate) fn after_fork_child() {
-    if SIGNAL_WAKE.load(Ordering::Acquire).is_null() {
+    if !DEFAULT_LOOP.load(Ordering::Acquire) {
         return;
     }
-    // SAFETY: the default loop was initialized (its wake handle is published) and the
-    // calling thread is the child's only thread.
+    // SAFETY: the default loop was initialized and the calling thread is the child's only
+    // thread.
     if unsafe { uv::uv_loop_fork(uv::uv_default_loop()) } == 0 {
         // SAFETY: plain call.
         SIGNAL_WAKE_PID.store(unsafe { libc::getpid() }, Ordering::Release);
@@ -359,15 +378,16 @@ pub(in crate::js_runtime) struct EventLoop {
 }
 
 impl EventLoop {
-    /// The loop of the calling thread: the default loop when it called [`init_main`] (or, in an
-    /// embedding that did not, when it is an interpreter's main thread and no thread claimed
-    /// the default loop yet), a new loop otherwise.
+    /// The loop of the calling thread: the default loop on the program's thread
+    /// ([`set_program_thread`]; in an embedding that did not set one, an interpreter's main
+    /// thread), which claims it here the first time, a new loop otherwise.
     ///
     /// # Errors
     /// libuv's, when a loop or its wake handle cannot be made.
     pub(in crate::js_runtime) fn for_thread(vm: &VmThread) -> io::Result<Self> {
         let mut main = MAIN.lock().unwrap_or_else(PoisonError::into_inner);
-        if main.is_none() && vm.is_main_thread() {
+        let program_thread = PROGRAM_THREAD.get().map_or_else(|| vm.is_main_thread(), |id| *id == thread::current().id());
+        if main.is_none() && program_thread {
             claim(&mut main)?;
         }
         let current = thread::current().id();
