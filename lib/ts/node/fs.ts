@@ -25,7 +25,7 @@ import { dirname, resolve as resolvePath } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { AbortError, codedError, invalidArgType, invalidArgValue, methodNotImplemented, uvException } from "internal:errors";
-import { fileFd, readdirSync as readTypedDirectory, realpathSync as canonicalPath, submit } from "internal:fs";
+import { fileFd, readdirSync as readTypedDirectory, realpathSync as canonicalPath, statSync as nativeStat, submit } from "internal:fs";
 import { lengthOf, modeOf, ownerId, timestampOf } from "internal:fs/metadata";
 import { createTraversal, Dir } from "internal:fs/traversal";
 import { openWatch, type PathWatch, watchPath } from "internal:fs/watch";
@@ -596,7 +596,7 @@ function statWith(syscall: "stat" | "lstat", path: PathLike, options?: Dynamic):
 	const asset = embedded?.get(file);
 	if (asset || directoryEntries(file)) return new Stats(embeddedStat(asset));
 	try {
-		return new Stats(syscall === "stat" ? posix.stat(file) : posix.lstat(file));
+		return new Stats(nativeStat(file, syscall === "stat"));
 	} catch (e) {
 		if (options?.throwIfNoEntry === false && e instanceof builtins.FileNotFoundError) return undefined;
 		return uvException(e, syscall, file);
@@ -614,7 +614,7 @@ export function lstatSync(path: PathLike, options?: Dynamic): Stats | undefined 
 export function fstatSync(fd: number): Stats {
 	validateFd(fd);
 	try {
-		return new Stats(posix.fstat(fd));
+		return new Stats(nativeStat(fd, false));
 	} catch (e) {
 		return uvException(e, "fstat");
 	}

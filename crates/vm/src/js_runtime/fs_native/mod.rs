@@ -33,6 +33,7 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("submit", NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: submit }),
     MethodDef::method("readdirSync", NativeFn::Positional { min: 1, max: 1, f: readdir_sync }),
     MethodDef::method("realpathSync", NativeFn::Positional { min: 1, max: 1, f: realpath_sync }),
+    MethodDef::method("statSync", NativeFn::Positional { min: 2, max: 2, f: stat_sync }),
     MethodDef::method("fileFd", NativeFn::Positional { min: 1, max: 1, f: handle::fd }),
     MethodDef::method("closeFileSync", NativeFn::Positional { min: 1, max: 1, f: handle::close_sync }),
     MethodDef::method("startWatch", NativeFn::Positional { min: 4, max: 4, f: watch::start }),
@@ -68,6 +69,15 @@ fn readdir_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn realpath_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let path = ops::path_arg(rt, args[0])?;
     let out = ops::Request::Realpath(path).execute().map_err(|e| ops::failure(rt, e))?;
+    ops::materialize(rt, out)
+}
+
+/// Synchronous `stat`/`lstat`/`fstat`; the target is a path, or a descriptor when an integer.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn stat_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let target = ops::stat_target(rt, args[0])?;
+    let follow = ops::bool_arg(rt, args[1], "follow")?;
+    let out = ops::Request::Stat { target, follow }.execute().map_err(|e| ops::failure(rt, e))?;
     ops::materialize(rt, out)
 }
 

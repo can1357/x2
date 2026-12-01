@@ -208,15 +208,10 @@ pub(super) fn parse(rt: &mut Rt, args: &[Value]) -> PyResult<(Request, Option<Ar
             fd: int32_arg(rt, at(1), "fd")?,
             data: bytes_arg(rt, at(2))?,
         },
-        "stat" => {
-            let target = at(1);
-            let target = if integer(target).is_some() {
-                StatTarget::Fd(int32_arg(rt, target, "fd")?)
-            } else {
-                StatTarget::Path(path_arg(rt, target)?)
-            };
-            Request::Stat { target, follow: bool_arg(rt, at(2), "follow")? }
-        }
+        "stat" => Request::Stat {
+            target: stat_target(rt, at(1))?,
+            follow: bool_arg(rt, at(2), "follow")?,
+        },
         "copyFile" | "chmod" | "lchmod" | "chown" | "lchown" | "link" | "symlink" | "readlink" | "truncate" | "utimes"
         | "lutimes" | "statfs" => Request::PathOp(paths::parse(rt, &op, args)?),
         "readdir" => Request::Readdir(path_arg(rt, at(1))?),
@@ -342,7 +337,7 @@ fn int32_arg(rt: &mut Rt, value: Value, what: &str) -> PyResult<c_int> {
     }
 }
 
-fn bool_arg(rt: &mut Rt, value: Value, what: &str) -> PyResult<bool> {
+pub(super) fn bool_arg(rt: &mut Rt, value: Value, what: &str) -> PyResult<bool> {
     if value.is_bool() {
         Ok(value.as_bool())
     } else {
@@ -352,6 +347,15 @@ fn bool_arg(rt: &mut Rt, value: Value, what: &str) -> PyResult<bool> {
 
 /// Python's file system encoding error handler (`sys.getfilesystemencodeerrors()`).
 const FS_ERRORS: &str = if cfg!(windows) { "surrogatepass" } else { "surrogateescape" };
+
+/// A `stat` target: an integer is a borrowed descriptor (`fstat`), anything else a path.
+pub(super) fn stat_target(rt: &mut Rt, value: Value) -> PyResult<StatTarget> {
+    if integer(value).is_some() {
+        Ok(StatTarget::Fd(int32_arg(rt, value, "fd")?))
+    } else {
+        Ok(StatTarget::Path(path_arg(rt, value)?))
+    }
+}
 
 /// A path argument (a string, encoded with [`FS_ERRORS`], or Python bytes) as a C string.
 pub(super) fn path_arg(rt: &mut Rt, value: Value) -> PyResult<CString> {
