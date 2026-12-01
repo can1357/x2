@@ -5,10 +5,10 @@
 
 use abi::Value;
 use num_bigint::{BigInt, Sign};
-use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt, int, number, string, tuple};
+use objects::{Exc, Gc, LeafArg, MethodDef, NativeFn, PyResult, Rt, int, number, string, tuple};
 use vm::VmThread;
 
-use super::math::{one_arg, positional};
+use super::math::{LEAF_EFFECTS, one_arg, positional};
 
 /// The functions `math` copies from this module, in CPython's namespace order.
 pub(crate) const NAMES: [&str; 6] = ["comb", "factorial", "gcd", "isqrt", "lcm", "perm"];
@@ -296,13 +296,17 @@ fn perm_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     int::from_big(rt, result)
 }
 
+/// Immediate `int`s, whose `__index__` is themselves: the functions run no Python on them
+/// (leaf declarations, ADR 0223); a result may be a new big `int`.
+const INTS: &[LeafArg] = &[LeafArg::INT, LeafArg::INT];
+
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("comb", NativeFn::Keywords(comb)),
-    one_arg!("math.integer", "factorial", factorial),
-    MethodDef::method("gcd", NativeFn::Keywords(gcd)),
-    one_arg!("math.integer", "isqrt", isqrt),
-    MethodDef::method("lcm", NativeFn::Keywords(lcm)),
-    MethodDef::method("perm", NativeFn::Keywords(perm)),
+    MethodDef::method("comb", NativeFn::Keywords(comb)).as_leaf_when(LEAF_EFFECTS, INTS),
+    one_arg!("math.integer", "factorial", factorial).as_leaf_when(LEAF_EFFECTS, INTS),
+    MethodDef::method("gcd", NativeFn::Keywords(gcd)).as_leaf_when(LEAF_EFFECTS, INTS),
+    one_arg!("math.integer", "isqrt", isqrt).as_leaf_when(LEAF_EFFECTS, INTS),
+    MethodDef::method("lcm", NativeFn::Keywords(lcm)).as_leaf_when(LEAF_EFFECTS, INTS),
+    MethodDef::method("perm", NativeFn::Keywords(perm)).as_leaf_when(LEAF_EFFECTS, INTS),
 ];
 
 /// Builds `_math_integer`: its spec is named `_math_integer` while `__name__` is

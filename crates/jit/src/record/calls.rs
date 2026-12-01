@@ -508,7 +508,7 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return dict_get(rec, insn, callee_slot);
     }
     let window = insn.b + usize::from(receiver.is_no_self())..insn.b + 1 + insn.c;
-    if native_call(rec, insn, callee_slot, callee, window)? {
+    if native_call(rec, insn, callee_slot, callee, window.clone())? {
         return Ok(());
     }
     if receiver_native(rec, insn, callee_slot, callee, receiver)? {
@@ -576,6 +576,9 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
         if native_method_leaf(runtime(rec), callee, receiver, rec, insn) {
             return native_method(rec, insn, callee_slot, callee);
+        }
+        if leaf_call(rec, insn, callee_slot, callee, window)? {
+            return Ok(());
         }
         if trace_call(
             rec,
@@ -3467,6 +3470,9 @@ fn call_leaf(
         });
     let Some(leaf) = leaf else {
         let callee = rec.value(callee_slot);
+        if leaf_call(rec, insn, callee_slot, callee, args.clone())? {
+            return Ok(());
+        }
         if let Some(function) = python_call_method(rt, callee) {
             return callable_instance(rec, insn, callee_slot, function, args);
         }
@@ -3575,9 +3581,14 @@ fn native_call(
     if callee_slot == original_slot && js_leaf::record(rec, insn, callee_slot, callee, args.clone())? {
         return Ok(true);
     }
-    if typed::record(rec, insn, callee_slot, callee, def, owner, args.clone())? {
-        return Ok(true);
-    }
+    typed::record(rec, insn, callee_slot, callee, def, owner, args)
+}
+
+/// The call of the native `callee` (in `callee_slot`) with the values in `args` as a call of
+/// its declared leaf body ([`declared::record`]): the last step before a generic call, after
+/// every inline body, intrinsic and fusion producer declined.
+fn leaf_call(rec: &mut Recorder, insn: &Insn, callee_slot: usize, callee: Value, args: Range<usize>) -> RecResult<bool> {
+    let Some(entry) = descr::native_entry(callee) else { return Ok(false) };
     declared::record(rec, insn, callee_slot, callee, entry, args)
 }
 

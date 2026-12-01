@@ -2354,8 +2354,10 @@ callback), inspects no frame and keeps the GIL, with at most the `SigEffects` gi
 (`CALLBACKS` is refused at compile time). It gets one call-table row on first use
 (`helpers::typed::leaf`, keyed apart from its sig row): `trace_leaf(th, def, receiver, count,
 a0, a1)`, which runs `descr::call_def` on the boxed body, its effects mapped as a sig's
-(§6.3), its result `val` (`ERR` with the exception pending). At `CALL`/`CALL_METHOD` after the
-typed path declined, a native function or method descriptor whose definition is a leaf and
+(§6.3), its result `val` (`ERR` with the exception pending). At `CALL`/`CALL_METHOD` after
+every other recorded shape declined (typed path, intrinsics, inline bodies, fusion
+producers), right before the generic call, a native function or method descriptor whose
+definition is a leaf and
 takes the call's arity (`descr::def_takes`; at most 2 values after the receiver) is recorded
 as: the callee's identity and definition-word guards; a method descriptor's receiver type
 (`hdr.type` of an `obj`) unless the definition accepts any receiver; the receiver (a

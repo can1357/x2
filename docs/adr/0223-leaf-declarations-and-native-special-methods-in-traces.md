@@ -23,7 +23,9 @@ Python `_pydatetime`, and would still be a generic step once native.
    trampoline `trace_leaf(th, def, receiver, count, a0, a1)` over `descr::call_def`, with the
    call effects the declared effects map to (pure `CALLN`, read-only `CALLL`, allocating
    `CALLA`, writing `CALLS`, `RAISE` with `ERRCHK`). The recorder calls it at `CALL` and
-   `CALL_METHOD` of a native function or method descriptor after the typed path declined
+   `CALL_METHOD` of a native function or method descriptor after every other recorded shape
+   declined (typed calls, intrinsics, inline bodies such as `math.sqrt`, fusion producers
+   such as `str.split` feeding `join`), right before the generic call
    (`record/calls/declared.rs`): callee identity and definition-word guards, a descriptor's
    receiver type (none when the definition accepts any receiver), at most two values after
    the receiver, of an arity the body takes, fixed at recording (`descr::def_takes`). Nothing

@@ -1082,7 +1082,14 @@ owners while HANDOFF's T3–T5 are open; schedule it after them.
      `unhexlify`/`a2b_hex`/`a2b_base64` (exact `str` or `bytes`), `crc32`/`crc_hqx`;
      `_hashlib.openssl_*` constructors (`bytes` up to `_GIL_MINSIZE`), `HASH.update`,
      `digest`, `hexdigest`, `copy` (their lock may wait with the GIL released:
-     `SigEffects::YIELDS`); tested by `crates/cli/tests/jit_leaf_families.rs`.
+     `SigEffects::YIELDS`); `struct.pack`/`unpack`/`unpack_from`/`calcsize` and
+     `Struct.pack`/`unpack`/`unpack_from` (an exact `str` or `bytes` format, `int`/`float`
+     values, an exact `bytes` buffer, at most two arguments); `math`'s functions of one or
+     two numbers and `math.integer`'s of one or two ints (immediate `int`s and `float`s);
+     `operator`'s arithmetic, bitwise, comparison and truth functions on numbers, its
+     identity tests, `_compare_digest` on exact `str`/`bytes`; `posix._path_normpath`,
+     `_path_splitroot_ex` and `fspath` on exact `str`/`bytes`; tested by
+     `crates/cli/tests/jit_leaf_families.rs`.
 3. **Native iterators in traces.**
    - Design: the `__next__` of `itertools` iterators (`chain`, `islice`, `repeat`, `starmap`,
      `accumulate`, `zip_longest`, `product`, `permutations`, `combinations`, `groupby`,

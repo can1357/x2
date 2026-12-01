@@ -682,7 +682,10 @@ pub(crate) fn set_private_os_state(
 }
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("fspath", NativeFn::Keywords(fspath)),
+    // An exact `str` or `bytes` is returned as is, without `__fspath__` (leaf declaration,
+    // ADR 0223); a missing argument raises.
+    MethodDef::method("fspath", NativeFn::Keywords(fspath))
+        .as_leaf_when(objects::SigEffects::THROWS, &[objects::LeafArg::StrOrBytes]),
     MethodDef::method("_create_environ", NativeFn::NoArgs(create_environ)),
     MethodDef::method(
         "putenv",

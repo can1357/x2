@@ -6,8 +6,8 @@
 
 use abi::Value;
 use objects::{
-    BinOp, Exc, Gc, MethodDef, NativeFn, PyResult, RichOp, Rt, UnaryOp, buffer, compare, container,
-    int, number, string, tuple,
+    BinOp, Exc, Gc, LeafArg, MethodDef, NativeFn, PyResult, RichOp, Rt, SigEffects, UnaryOp,
+    buffer, compare, container, int, number, string, tuple,
 };
 use vm::VmThread;
 
@@ -389,60 +389,76 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     Ok(module)
 }
 
+// Leaf declarations (`MethodDef::as_leaf_when`, ADR 0223). On immediate `int`s and `float`s
+// the arithmetic, bitwise, comparison and truth functions take the numeric types' native
+// paths (no dunder of another type, no `__bool__`) and raise lazily; a result may be a new
+// `int` or `complex`. Identity tests never run Python; `_compare_digest` reads an exact
+// `str`'s or `bytes`' data. Containers and other operands keep the generic call.
+
+/// What the leaves may do: allocate a result, raise.
+const LEAF_EFFECTS: SigEffects = SigEffects::ALLOCATES.union(SigEffects::THROWS);
+/// One number.
+const NUMBER: &[LeafArg] = &[LeafArg::Number];
+/// Two numbers.
+const NUMBERS: &[LeafArg] = &[LeafArg::Number, LeafArg::Number];
+/// Anything: identity tests.
+const ANY: &[LeafArg] = &[LeafArg::Any, LeafArg::Any];
+
 static FUNCTIONS: &[MethodDef] = &[
-    MethodDef::method("_compare_digest", NativeFn::Keywords(compare_digest)),
-    MethodDef::method("abs", NativeFn::Keywords(abs)),
-    MethodDef::method("add", NativeFn::Keywords(add)),
-    MethodDef::method("and_", NativeFn::Keywords(and_)),
+    MethodDef::method("_compare_digest", NativeFn::Keywords(compare_digest))
+        .as_leaf_when(LEAF_EFFECTS, &[LeafArg::StrOrBytes, LeafArg::StrOrBytes]),
+    MethodDef::method("abs", NativeFn::Keywords(abs)).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    MethodDef::method("add", NativeFn::Keywords(add)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("and_", NativeFn::Keywords(and_)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
     MethodDef::method("call", NativeFn::Keywords(call_fn)),
     MethodDef::method("concat", NativeFn::Keywords(concat)),
     MethodDef::method("contains", NativeFn::Keywords(contains)),
     MethodDef::method("countOf", NativeFn::Keywords(count_of)),
     MethodDef::method("delitem", NativeFn::Keywords(delitem)),
-    MethodDef::method("eq", NativeFn::Keywords(eq)),
-    MethodDef::method("floordiv", NativeFn::Keywords(floordiv)),
-    MethodDef::method("ge", NativeFn::Keywords(ge)),
+    MethodDef::method("eq", NativeFn::Keywords(eq)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("floordiv", NativeFn::Keywords(floordiv)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("ge", NativeFn::Keywords(ge)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
     MethodDef::method("getitem", NativeFn::Keywords(getitem)),
-    MethodDef::method("gt", NativeFn::Keywords(gt)),
-    MethodDef::method("iadd", NativeFn::Keywords(iadd)),
-    MethodDef::method("iand", NativeFn::Keywords(iand)),
+    MethodDef::method("gt", NativeFn::Keywords(gt)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("iadd", NativeFn::Keywords(iadd)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("iand", NativeFn::Keywords(iand)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
     MethodDef::method("iconcat", NativeFn::Keywords(iconcat)),
-    MethodDef::method("ifloordiv", NativeFn::Keywords(ifloordiv)),
-    MethodDef::method("ilshift", NativeFn::Keywords(ilshift)),
+    MethodDef::method("ifloordiv", NativeFn::Keywords(ifloordiv)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("ilshift", NativeFn::Keywords(ilshift)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
     MethodDef::method("imatmul", NativeFn::Keywords(imatmul)),
-    MethodDef::method("imod", NativeFn::Keywords(imod)),
-    MethodDef::method("imul", NativeFn::Keywords(imul)),
-    MethodDef::method("index", NativeFn::Keywords(index)),
+    MethodDef::method("imod", NativeFn::Keywords(imod)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("imul", NativeFn::Keywords(imul)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("index", NativeFn::Keywords(index)).as_leaf_when(LEAF_EFFECTS, NUMBER),
     MethodDef::method("indexOf", NativeFn::Keywords(index_of)),
-    MethodDef::method("inv", NativeFn::Keywords(inv)),
-    MethodDef::method("invert", NativeFn::Keywords(invert)),
-    MethodDef::method("ior", NativeFn::Keywords(ior)),
-    MethodDef::method("ipow", NativeFn::Keywords(ipow)),
-    MethodDef::method("irshift", NativeFn::Keywords(irshift)),
-    MethodDef::method("is_", NativeFn::Keywords(is_)),
-    MethodDef::method("is_none", NativeFn::Keywords(is_none)),
-    MethodDef::method("is_not", NativeFn::Keywords(is_not)),
-    MethodDef::method("is_not_none", NativeFn::Keywords(is_not_none)),
-    MethodDef::method("isub", NativeFn::Keywords(isub)),
-    MethodDef::method("itruediv", NativeFn::Keywords(itruediv)),
-    MethodDef::method("ixor", NativeFn::Keywords(ixor)),
-    MethodDef::method("le", NativeFn::Keywords(le)),
+    MethodDef::method("inv", NativeFn::Keywords(inv)).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    MethodDef::method("invert", NativeFn::Keywords(invert)).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    MethodDef::method("ior", NativeFn::Keywords(ior)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("ipow", NativeFn::Keywords(ipow)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("irshift", NativeFn::Keywords(irshift)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("is_", NativeFn::Keywords(is_)).as_leaf_when(LEAF_EFFECTS, ANY),
+    MethodDef::method("is_none", NativeFn::Keywords(is_none)).as_leaf_when(LEAF_EFFECTS, &[LeafArg::Any]),
+    MethodDef::method("is_not", NativeFn::Keywords(is_not)).as_leaf_when(LEAF_EFFECTS, ANY),
+    MethodDef::method("is_not_none", NativeFn::Keywords(is_not_none)).as_leaf_when(LEAF_EFFECTS, &[LeafArg::Any]),
+    MethodDef::method("isub", NativeFn::Keywords(isub)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("itruediv", NativeFn::Keywords(itruediv)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("ixor", NativeFn::Keywords(ixor)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("le", NativeFn::Keywords(le)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
     MethodDef::method("length_hint", NativeFn::Keywords(length_hint)),
-    MethodDef::method("lshift", NativeFn::Keywords(lshift)),
-    MethodDef::method("lt", NativeFn::Keywords(lt)),
+    MethodDef::method("lshift", NativeFn::Keywords(lshift)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("lt", NativeFn::Keywords(lt)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
     MethodDef::method("matmul", NativeFn::Keywords(matmul)),
-    MethodDef::method("mod", NativeFn::Keywords(mod_)),
-    MethodDef::method("mul", NativeFn::Keywords(mul)),
-    MethodDef::method("ne", NativeFn::Keywords(ne)),
-    MethodDef::method("neg", NativeFn::Keywords(neg)),
-    MethodDef::method("not_", NativeFn::Keywords(not_)),
-    MethodDef::method("or_", NativeFn::Keywords(or_)),
-    MethodDef::method("pos", NativeFn::Keywords(pos)),
-    MethodDef::method("pow", NativeFn::Keywords(pow)),
-    MethodDef::method("rshift", NativeFn::Keywords(rshift)),
+    MethodDef::method("mod", NativeFn::Keywords(mod_)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("mul", NativeFn::Keywords(mul)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("ne", NativeFn::Keywords(ne)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("neg", NativeFn::Keywords(neg)).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    MethodDef::method("not_", NativeFn::Keywords(not_)).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    MethodDef::method("or_", NativeFn::Keywords(or_)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("pos", NativeFn::Keywords(pos)).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    MethodDef::method("pow", NativeFn::Keywords(pow)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("rshift", NativeFn::Keywords(rshift)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
     MethodDef::method("setitem", NativeFn::Keywords(setitem)),
-    MethodDef::method("sub", NativeFn::Keywords(sub)),
-    MethodDef::method("truediv", NativeFn::Keywords(truediv)),
-    MethodDef::method("truth", NativeFn::Keywords(truth)),
-    MethodDef::method("xor", NativeFn::Keywords(xor)),
+    MethodDef::method("sub", NativeFn::Keywords(sub)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("truediv", NativeFn::Keywords(truediv)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("truth", NativeFn::Keywords(truth)).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    MethodDef::method("xor", NativeFn::Keywords(xor)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
 ];

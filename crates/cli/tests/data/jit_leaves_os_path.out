@@ -1,0 +1,2 @@
+53700
+['/p/q', ('', '/', 'p/./q'), '/p/./q', 'expected str, bytes or os.PathLike object, not int']

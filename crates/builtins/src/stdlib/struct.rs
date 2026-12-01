@@ -7,8 +7,9 @@ use abi::Value;
 use objects::dict::{self, Dict};
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
-    BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Type, TypeFlags,
-    attribute, buffer, bytes, call, instance, int, intern, native, number, repr, string, tuple,
+    BuiltinType, ErrArg, Exc, Gc, LeafArg, MethodDef, NativeFn, PyResult, Raised, Rt, SigEffects,
+    Type, TypeFlags, attribute, buffer, bytes, call, instance, int, intern, native, number, repr,
+    string, tuple,
 };
 use vm::{StateKey, TypeKey, VmThread};
 
@@ -878,7 +879,8 @@ static STRUCT_METHODS: &[MethodDef] = &[
             },
         ),
         "S.pack(v1, v2, ...) -> bytes\n\nReturn a bytes object containing values packed according to S.format.",
-    ),
+    )
+    .as_leaf_when(LEAF_EFFECTS, &[LeafArg::Number, LeafArg::Number]),
     documented(
         MethodDef::method(
             "pack_into",
@@ -893,11 +895,13 @@ static STRUCT_METHODS: &[MethodDef] = &[
     documented(
         MethodDef::method("unpack", NativeFn::OneArg(struct_unpack)),
         "Return a tuple containing values unpacked according to Struct.format. The buffer's size must be Struct.size.",
-    ),
+    )
+    .as_leaf_when(LEAF_EFFECTS, &[BUFFER]),
     documented(
         MethodDef::method("unpack_from", NativeFn::Keywords(struct_unpack_from)),
         "Return a tuple unpacked from buffer starting at offset, which defaults to zero.",
-    ),
+    )
+    .as_leaf_when(LEAF_EFFECTS, &[BUFFER, LeafArg::INT]),
     documented(
         MethodDef::method("iter_unpack", NativeFn::OneArg(struct_iter_unpack)),
         "Return an iterator yielding tuples from a buffer whose length is a multiple of Struct.size.",
@@ -909,6 +913,23 @@ static ITERATOR_METHODS: &[MethodDef] = &[
     MethodDef::method("__next__", NativeFn::NoArgs(iterator_next)),
     MethodDef::method("__length_hint__", NativeFn::NoArgs(iterator_hint)),
 ];
+
+// Leaf declarations (`MethodDef::as_leaf_when`, ADR 0223). With an exact `str` or `bytes`
+// format (the cache probes a `str`-keyed dict natively), `int`/`float` values (converted
+// without `__index__`, `__float__`, `__bool__` or `__complex__`: neither type defines a
+// `__complex__`) and an exact `bytes` buffer (read without a memoryview), packing and
+// unpacking run no Python; `struct.error` is raised lazily. The format cache and the
+// last-format memo are interpreter state no trace reads. More than two arguments, which
+// leaves do not take, keep the generic call.
+
+/// What the leaves may do: allocate the result, the compiled format and the cache's
+/// entry; raise.
+const LEAF_EFFECTS: SigEffects = SigEffects::ALLOCATES.union(SigEffects::THROWS);
+/// A format.
+const FORMAT: LeafArg = LeafArg::StrOrBytes;
+/// A buffer to unpack.
+const BUFFER: LeafArg = LeafArg::Bytes { max_len: u32::MAX };
+
 static FUNCTIONS: &[MethodDef] = &[
     MethodDef::method(
         "pack",
@@ -917,7 +938,8 @@ static FUNCTIONS: &[MethodDef] = &[
             max: NativeFn::VARARGS,
             f: module_pack,
         },
-    ),
+    )
+    .as_leaf_when(LEAF_EFFECTS, &[FORMAT, LeafArg::Number]),
     MethodDef::method(
         "pack_into",
         NativeFn::Positional {
@@ -933,8 +955,10 @@ static FUNCTIONS: &[MethodDef] = &[
             max: 2,
             f: module_unpack,
         },
-    ),
-    MethodDef::method("unpack_from", NativeFn::Keywords(module_unpack_from)),
+    )
+    .as_leaf_when(LEAF_EFFECTS, &[FORMAT, BUFFER]),
+    MethodDef::method("unpack_from", NativeFn::Keywords(module_unpack_from))
+        .as_leaf_when(LEAF_EFFECTS, &[FORMAT, BUFFER]),
     MethodDef::method(
         "iter_unpack",
         NativeFn::Positional {
@@ -943,7 +967,7 @@ static FUNCTIONS: &[MethodDef] = &[
             f: module_iter_unpack,
         },
     ),
-    MethodDef::method("calcsize", NativeFn::OneArg(calcsize)),
+    MethodDef::method("calcsize", NativeFn::OneArg(calcsize)).as_leaf_when(LEAF_EFFECTS, &[FORMAT]),
     MethodDef::method("_clearcache", NativeFn::NoArgs(clearcache)),
 ];
 

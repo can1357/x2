@@ -138,7 +138,14 @@ fn path_splitroot_ex(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     tuple::from_slice(rt, &parts)
 }
 
+/// An exact `str` or `bytes` path needs no `__fspath__`: the helpers run no Python on it and
+/// allocate their results (leaf declarations, ADR 0223).
+const PATH: &[objects::LeafArg] = &[objects::LeafArg::StrOrBytes];
+/// What the helpers may do: allocate, raise (an argument count error).
+const PATH_EFFECTS: objects::SigEffects = objects::SigEffects::ALLOCATES.union(objects::SigEffects::THROWS);
+
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("_path_normpath", NativeFn::Keywords(path_normpath)),
-    MethodDef::method("_path_splitroot_ex", NativeFn::OneArg(path_splitroot_ex)),
+    MethodDef::method("_path_normpath", NativeFn::Keywords(path_normpath)).as_leaf_when(PATH_EFFECTS, PATH),
+    MethodDef::method("_path_splitroot_ex", NativeFn::OneArg(path_splitroot_ex))
+        .as_leaf_when(PATH_EFFECTS, PATH),
 ];

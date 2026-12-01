@@ -81,6 +81,48 @@ fn hashlib() {
 }
 
 #[test]
+fn math() {
+    family(
+        data!("jit_leaves_math.py"),
+        include_str!("data/jit_leaves_math.out"),
+        &[
+            "exp", "log", "atan2", "hypot", "log10", "pow", "copysign", "fmod", "frexp", "ldexp", "erf",
+            "radians", "isclose", "gcd", "lcm", "isqrt", "comb", "perm", "factorial",
+        ],
+    );
+}
+
+#[test]
+fn operator() {
+    family(
+        data!("jit_leaves_operator.py"),
+        include_str!("data/jit_leaves_operator.out"),
+        &[
+            "add", "mul", "sub", "floordiv", "mod", "and_", "lshift", "truediv", "lt", "eq", "truth", "is_not",
+            "iadd", "_compare_digest",
+        ],
+    );
+}
+
+#[test]
+fn os_path() {
+    family(
+        data!("jit_leaves_os_path.py"),
+        include_str!("data/jit_leaves_os_path.out"),
+        &["_path_normpath", "_path_splitroot_ex", "fspath"],
+    );
+}
+
+#[test]
+fn struct_() {
+    family(
+        data!("jit_leaves_struct.py"),
+        include_str!("data/jit_leaves_struct.out"),
+        &["pack", "unpack", "unpack_from", "calcsize"],
+    );
+}
+
+#[test]
 fn zlib_and_binascii() {
     family(
         data!("jit_leaves_zlib_binascii.py"),

@@ -4,8 +4,8 @@ use core::hint::cold_path;
 
 use abi::Value;
 use objects::{
-    BinOp, Exc, Gc, Intrinsic, MethodDef, NativeFn, PyResult, Rt, Slot, TypeFlags, call, container,
-    float, int, number, string, tuple,
+    BinOp, Exc, Gc, Intrinsic, LeafArg, MethodDef, NativeFn, PyResult, Rt, SigEffects, Slot,
+    TypeFlags, call, container, float, int, number, string, tuple,
 };
 use vm::VmThread;
 use vm::native::predicates;
@@ -1417,63 +1417,77 @@ macro_rules! one_arg {
 }
 pub(super) use one_arg;
 
+// Leaf declarations (`MethodDef::as_leaf_when`, ADR 0223). On immediate `int`s and `float`s
+// the functions convert without `__float__`, `__index__` or the rounding dunders and raise
+// lazily (`ValueError`, `OverflowError`); a result may be a new `int` or tuple. Functions of
+// iterables (`dist`, `fsum`, `prod`, `sumprod`) and of three arguments (`fma`) stay generic;
+// the intrinsics answer inline first.
+
+/// What the leaves may do: allocate a result, raise.
+pub(super) const LEAF_EFFECTS: SigEffects = SigEffects::ALLOCATES.union(SigEffects::THROWS);
+/// One number.
+const NUMBER: &[LeafArg] = &[LeafArg::Number];
+/// Two numbers.
+const NUMBERS: &[LeafArg] = &[LeafArg::Number, LeafArg::Number];
+
 static METHODS: &[MethodDef] = &[
-    one_arg!("acos", acos),
-    one_arg!("acosh", acosh),
-    one_arg!("asin", asin),
-    one_arg!("asinh", asinh),
-    one_arg!("atan", atan),
-    MethodDef::method("atan2", NativeFn::Keywords(atan2)),
-    one_arg!("atanh", atanh),
-    one_arg!("cbrt", cbrt),
-    one_arg!("ceil", ceil).as_intrinsic(Intrinsic::Math),
-    MethodDef::method("copysign", NativeFn::Keywords(copysign)),
-    one_arg!("cos", cos).as_intrinsic(Intrinsic::Math),
-    one_arg!("cosh", cosh),
-    one_arg!("degrees", degrees),
+    one_arg!("acos", acos).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("acosh", acosh).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("asin", asin).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("asinh", asinh).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("atan", atan).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    MethodDef::method("atan2", NativeFn::Keywords(atan2)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    one_arg!("atanh", atanh).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("cbrt", cbrt).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("ceil", ceil).as_intrinsic(Intrinsic::Math).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    MethodDef::method("copysign", NativeFn::Keywords(copysign)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    one_arg!("cos", cos).as_intrinsic(Intrinsic::Math).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("cosh", cosh).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("degrees", degrees).as_leaf_when(LEAF_EFFECTS, NUMBER),
     MethodDef::method("dist", NativeFn::Keywords(dist)),
-    one_arg!("erf", erf),
-    one_arg!("erfc", erfc),
-    one_arg!("exp", exp),
-    one_arg!("exp2", exp2),
-    one_arg!("expm1", expm1),
-    one_arg!("fabs", fabs).as_intrinsic(Intrinsic::Math),
-    one_arg!("floor", floor).as_intrinsic(Intrinsic::Math),
+    one_arg!("erf", erf).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("erfc", erfc).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("exp", exp).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("exp2", exp2).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("expm1", expm1).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("fabs", fabs).as_intrinsic(Intrinsic::Math).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("floor", floor).as_intrinsic(Intrinsic::Math).as_leaf_when(LEAF_EFFECTS, NUMBER),
     MethodDef::method("fma", NativeFn::Keywords(fma)).as_intrinsic(Intrinsic::Math),
-    MethodDef::method("fmax", NativeFn::Keywords(fmax)),
-    MethodDef::method("fmod", NativeFn::Keywords(fmod)),
-    MethodDef::method("fmin", NativeFn::Keywords(fmin)),
-    one_arg!("frexp", frexp),
+    MethodDef::method("fmax", NativeFn::Keywords(fmax)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("fmod", NativeFn::Keywords(fmod)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("fmin", NativeFn::Keywords(fmin)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    one_arg!("frexp", frexp).as_leaf_when(LEAF_EFFECTS, NUMBER),
     one_arg!("fsum", fsum),
-    one_arg!("gamma", gamma),
-    MethodDef::method("hypot", NativeFn::Keywords(hypot)),
-    MethodDef::method("isclose", NativeFn::Keywords(isclose)),
+    one_arg!("gamma", gamma).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    MethodDef::method("hypot", NativeFn::Keywords(hypot)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("isclose", NativeFn::Keywords(isclose)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
     predicates::is_finite::PY.as_intrinsic(Intrinsic::IsFinite),
-    one_arg!("isnormal", isnormal),
-    one_arg!("issubnormal", issubnormal),
-    one_arg!("isinf", isinf),
+    one_arg!("isnormal", isnormal).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("issubnormal", issubnormal).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("isinf", isinf).as_leaf_when(LEAF_EFFECTS, NUMBER),
     predicates::is_nan::PY.as_intrinsic(Intrinsic::IsNan),
-    MethodDef::method("ldexp", NativeFn::Keywords(ldexp)),
-    one_arg!("lgamma", lgamma),
-    MethodDef::method("log", NativeFn::Keywords(log)),
-    one_arg!("log10", log10),
-    one_arg!("log1p", log1p),
-    one_arg!("log2", log2),
-    one_arg!("modf", modf),
-    MethodDef::method("nextafter", NativeFn::Keywords(nextafter)),
-    MethodDef::method("pow", NativeFn::Keywords(pow)),
+    MethodDef::method("ldexp", NativeFn::Keywords(ldexp))
+        .as_leaf_when(LEAF_EFFECTS, &[LeafArg::Number, LeafArg::INT]),
+    one_arg!("lgamma", lgamma).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    MethodDef::method("log", NativeFn::Keywords(log)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    one_arg!("log10", log10).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("log1p", log1p).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("log2", log2).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("modf", modf).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    MethodDef::method("nextafter", NativeFn::Keywords(nextafter)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    MethodDef::method("pow", NativeFn::Keywords(pow)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
     MethodDef::method("prod", NativeFn::Keywords(prod)),
-    one_arg!("radians", radians),
-    MethodDef::method("remainder", NativeFn::Keywords(remainder)),
-    one_arg!("signbit", signbit),
-    one_arg!("sin", sin).as_intrinsic(Intrinsic::Math),
-    one_arg!("sinh", sinh),
-    one_arg!("sqrt", sqrt).as_intrinsic(Intrinsic::Math),
+    one_arg!("radians", radians).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    MethodDef::method("remainder", NativeFn::Keywords(remainder)).as_leaf_when(LEAF_EFFECTS, NUMBERS),
+    one_arg!("signbit", signbit).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("sin", sin).as_intrinsic(Intrinsic::Math).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("sinh", sinh).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("sqrt", sqrt).as_intrinsic(Intrinsic::Math).as_leaf_when(LEAF_EFFECTS, NUMBER),
     MethodDef::method("sumprod", NativeFn::Keywords(sumprod)),
-    one_arg!("tan", tan),
-    one_arg!("tanh", tanh),
-    one_arg!("trunc", trunc).as_intrinsic(Intrinsic::Math),
-    one_arg!("ulp", ulp),
+    one_arg!("tan", tan).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("tanh", tanh).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("trunc", trunc).as_intrinsic(Intrinsic::Math).as_leaf_when(LEAF_EFFECTS, NUMBER),
+    one_arg!("ulp", ulp).as_leaf_when(LEAF_EFFECTS, NUMBER),
 ];
 
 /// Builds the complete native `math` module. No private types or global state are needed.
