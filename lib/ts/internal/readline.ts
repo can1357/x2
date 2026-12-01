@@ -143,6 +143,42 @@ export class LineReader extends EventEmitter {
 		if (this.cursor < this.line.length) this.output?.write(`\x1b[${this.line.length - this.cursor}D`);
 	}
 	#consume(text: string): void {
+		if (this.terminal) this.#edit(text);
+		else this.#frame(text);
+	}
+	/**
+	 * Piped input: whole runs between line breaks at once. Growing `line` a code point at a
+	 * time costs a fresh string, and a fresh UTF-16 length count, per character: quadratic
+	 * in a long line with astral text, such as a JSONL record.
+	 */
+	#frame(text: string): void {
+		const size = text.length;
+		const next = (char: string, from: number) => {
+			const at = text.indexOf(char, from);
+			return at < 0 ? size : at;
+		};
+		let at = 0;
+		let lf = -1;
+		let cr = -1;
+		while (at < size && !this.closed) {
+			if (this.#cr !== -Infinity) {
+				// The `\n` of a `\r\n` pair, possibly split across chunks.
+				const paired = text.charCodeAt(at) === 10 && Date.now() - this.#cr <= this.#delay;
+				this.#cr = -Infinity;
+				if (paired) { at++; continue; }
+			}
+			// Each search runs once per break it finds, not once per line.
+			if (lf < at) lf = next("\n", at);
+			if (cr < at) cr = next("\r", at);
+			const end = Math.min(lf, cr);
+			this.line += text.slice(at, end);
+			if (end === size) return;
+			if (end === cr) this.#cr = Date.now();
+			this.#submit();
+			at = end + 1;
+		}
+	}
+	#edit(text: string): void {
 		for (const c of text) {
 			if (this.closed) break;
 			if (c === "\n" && this.#cr !== -Infinity && Date.now() - this.#cr <= this.#delay) { this.#cr = -Infinity; continue; }
