@@ -2409,6 +2409,105 @@ pub fn find_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
     }
 }
 
+/// An ordinary private table of hashed entries, for the int-key stores of [`set_fast`] and
+/// [`increment_counter`]: only `MODE_GENERAL` (and `MODE_COLLISIONS`) set, so no watcher,
+/// JIT mark, sealed template, JS metadata, inline or detached storage, and no literal shape.
+/// For such a table a new key is a bucket store and an append, and [`Dict::changed`] is the
+/// mutation count plus the unversioned keys. Its layout is read once.
+#[derive(Clone, Copy)]
+struct PlainTable<'a> {
+    table: &'a Table,
+    indices: *mut u8,
+    width: usize,
+    entries: *mut Value,
+}
+
+impl<'a> PlainTable<'a> {
+    /// `dict`'s table, when it is plain and allocated.
+    #[inline(always)]
+    fn of(dict: &'a Dict) -> Option<Self> {
+        if dict.mode.get() & !MODE_COLLISIONS != MODE_GENERAL || dict.shape.get() != 0 {
+            return None;
+        }
+        let table = dict.embedded();
+        let slots = table.slots.get();
+        (slots != 0).then(|| Self {
+            table,
+            indices: table.indices.get(),
+            width: index_width(slots),
+            entries: table.entries.get(),
+        })
+    }
+
+    /// The live entry of `key` (`Ok`), or the bucket an insertion takes (`Err`), as
+    /// [`locate_fast`] finds them; `None` when a probed key needs the general equality.
+    #[inline(always)]
+    fn find(self, key: Value, hash: i64) -> Option<Result<usize, usize>> {
+        let mut probe = Probe::new(hash, self.table.slots.get());
+        let mut vacancy = None;
+        loop {
+            // SAFETY: probes supply slots within this table's index allocation.
+            match unsafe { index::load(self.indices, probe.slot, self.width) } {
+                EMPTY => return Some(Err(vacancy.unwrap_or(probe.slot))),
+                DUMMY => {
+                    vacancy.get_or_insert(probe.slot);
+                }
+                index => {
+                    // SAFETY: a live general entry is its hash, key and value words.
+                    let (stored_hash, stored) = unsafe {
+                        let entry = self.entries.add(index * 3);
+                        (entry.cast::<i64>().read(), entry.add(1).read())
+                    };
+                    if stored == key || (stored_hash == hash && probe_key_eq(stored, key)?) {
+                        return Some(Ok(index));
+                    }
+                }
+            }
+            probe.advance();
+        }
+    }
+
+    /// The value word of live entry `index`.
+    #[inline(always)]
+    const fn value(self, index: usize) -> *mut Value {
+        self.entries.wrapping_add(index * 3 + 2)
+    }
+
+    /// Appends `key: value` at the vacant bucket `slot`, as [`insert_absent`] does; `false`,
+    /// with nothing changed, when the table has no room left (the caller grows it).
+    #[inline(always)]
+    fn append(self, rt: &Rt, dict: Gc<Dict>, slot: usize, entry: Entry) -> bool {
+        let table = self.table;
+        let usable = table.usable.get();
+        if usable == 0 {
+            return false;
+        }
+        let probe = Probe::new(entry.hash, table.slots.get());
+        if probe.slot != slot {
+            dict.mark_insert_path(probe, slot);
+        }
+        let index = table.entries_len.get();
+        // SAFETY: an appended entry and `slot` lie within this exclusively owned table.
+        unsafe {
+            let words = self.entries.add(index * 3);
+            words.cast::<i64>().write(entry.hash);
+            words.add(1).write(entry.key);
+            words.add(2).write(entry.value);
+            index::store(self.indices, slot, self.width, index);
+        }
+        table.entries_len.set(index + 1);
+        table.used.set(table.used.get() + 1);
+        table.usable.set(usable - 1);
+        if entry.key.is_heap() || entry.value.is_heap() {
+            rt.barrier_range(dict, index + 1, index..index + 1);
+        }
+        // `Dict::changed` of a plain table: no watcher, metadata or JIT mark to report to.
+        table.mutations.set(table.mutations.get().wrapping_add(1));
+        dict.keys_version.set(KEYS_UNVERSIONED);
+        true
+    }
+}
+
 /// The table fields a native probe loop reads, hoisted out of the loop: nothing changes
 /// the table while a probe that runs no Python is in progress.
 #[derive(Clone, Copy)]
@@ -2701,7 +2800,11 @@ pub fn set_js_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Opt
 fn set_fast_mode<const JS: bool>(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Option<PyResult<()>> {
     // An immediate int skips the string store's frame and the general key hash.
     let hash = if key.is_int_or_bool() {
-        hashing::reserve(key.as_int())
+        let hash = hashing::reserve(key.as_int());
+        if let Some(stored) = store_plain(rt, dict, Entry { hash, key, value }) {
+            return stored;
+        }
+        hash
     } else {
         if let Some(result) = store_string::<JS>(rt, dict, key, value) {
             return Some(result);
@@ -2782,6 +2885,28 @@ fn setdefault_at(
 /// is not an immediate int or whose successor is not, or a dict whose changes report to a
 /// watcher, a sealed literal template, or a literal shape.
 pub fn increment_counter(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> Option<PyResult<Value>> {
+    let one = Value::int(1).expect("one fits");
+    if key.is_int_or_bool()
+        && let Some(plain) = PlainTable::of(&dict)
+    {
+        let hash = hashing::reserve(key.as_int());
+        return Some(match plain.find(key, hash)? {
+            Ok(index) => {
+                let at = plain.value(index);
+                // SAFETY: the value word of a live entry of this private table.
+                let count = unsafe { at.read() };
+                if !count.is_int() {
+                    return None;
+                }
+                let next = Value::int(count.as_int() + 1)?;
+                // SAFETY: as above; an immediate needs no barrier.
+                unsafe { at.write(next) };
+                Ok(next)
+            }
+            Err(slot) if plain.append(rt, dict, slot, Entry { hash, key, value: one }) => Ok(one),
+            Err(slot) => insert_absent(rt, dict, key, one, hash, Location::Vacant(slot)).map(|()| one),
+        });
+    }
     if dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 || dict.shape.get() != 0 {
         return None;
     }
@@ -2796,10 +2921,7 @@ pub fn increment_counter(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> Option<PyRe
             set_entry_value(rt, dict, entry, next);
             Ok(next)
         }
-        vacant => {
-            let one = Value::int(1).expect("one fits");
-            insert_absent(rt, dict, key, one, hash, vacant).map(|()| one)
-        }
+        vacant => insert_absent(rt, dict, key, one, hash, vacant).map(|()| one),
     })
 }
 
@@ -2890,6 +3012,26 @@ fn setitem_mode<const JS: bool>(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: 
     setitem_known_hash(rt, dict, key, value, hash)
 }
 
+/// `dict[key] = value` of an immediate int (or bool) `key` whose hash is `entry.hash`, in a
+/// [`PlainTable`]: the value replaced, or the entry appended (the table grown first when
+/// full). `None` with nothing changed for another table; `Some(None)` when a probed key
+/// needs the general equality.
+#[inline(always)]
+fn store_plain(rt: &mut Rt, dict: Gc<Dict>, entry: Entry) -> Option<Option<PyResult<()>>> {
+    let plain = PlainTable::of(&dict)?;
+    let Some(found) = plain.find(entry.key, entry.hash) else {
+        return Some(None);
+    };
+    Some(Some(match found {
+        Ok(index) => {
+            set_entry_value(rt, dict, index, entry.value);
+            Ok(())
+        }
+        Err(slot) if plain.append(rt, dict, slot, entry) => Ok(()),
+        Err(slot) => insert_absent(rt, dict, entry.key, entry.value, entry.hash, Location::Vacant(slot)),
+    }))
+}
+
 /// Inserts using a precomputed Python hash.
 pub fn setitem_known_hash(
     rt: &mut Rt,
@@ -2898,6 +3040,11 @@ pub fn setitem_known_hash(
     value: Value,
     hash: i64,
 ) -> PyResult<()> {
+    if key.is_int_or_bool()
+        && let Some(Some(stored)) = store_plain(rt, dict, Entry { hash, key, value })
+    {
+        return stored;
+    }
     let location = locate_hashed(rt, dict, key, hash)?;
     store_at(rt, dict, key, value, hash, location)
 }

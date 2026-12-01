@@ -917,3 +917,62 @@ fn removals_empty_a_shared_descriptor_literal_in_place() {
         rt.heap().verify().expect("heap");
     });
 }
+
+/// Int keys stored and counted through the plain-table path (`set_fast`, `increment_counter`,
+/// `setitem`) keep the general path's results: colliding buckets, reused deleted buckets,
+/// growth, the first equal key (a bool or float equal to an int), insertion order, a fresh
+/// keys version after a key change, and the counters' refusals.
+#[test]
+fn plain_int_stores_and_counters_match_the_general_table() {
+    use super::{increment_counter, len, pop_ordered_end, set_fast};
+    let mut runtime = TestRuntime::new();
+    abi::rooted(&mut *runtime.rt, 2, |rt, roots| {
+        roots.set(0, new(rt).unwrap());
+        let dict = Gc::<Dict>::exact(roots[0]).unwrap();
+        // Keys 0, 64, 128, ... share their low bits: every table size probes past them.
+        for n in 0..300 {
+            set_fast(rt, dict, i(n * 64), i(n)).unwrap().unwrap();
+        }
+        for n in (0..300).step_by(3) {
+            delitem(rt, dict, i(n * 64)).unwrap();
+        }
+        for n in 0..300 {
+            let count = increment_counter(rt, dict, i(n * 64)).unwrap().unwrap();
+            assert_eq!(count, if n % 3 == 0 { i(1) } else { i(n + 1) });
+        }
+        assert_eq!(len(dict), 300);
+        for n in 0..300 {
+            assert_eq!(lookup(rt, dict, i(n * 64)).unwrap(), Some(if n % 3 == 0 { i(1) } else { i(n + 1) }));
+        }
+        // The deleted keys came back last, in the order they were counted.
+        assert_eq!(pop_ordered_end(rt, dict, true).unwrap(), Some((i(297 * 64), i(1))));
+
+        // An equal key of another type finds the first key, which stays.
+        set_fast(rt, dict, Value::TRUE, i(7)).unwrap().unwrap();
+        set_fast(rt, dict, i(1), i(8)).unwrap().unwrap();
+        assert_eq!(increment_counter(rt, dict, Value::from_f64(1.0)).unwrap().unwrap(), i(9));
+        assert_eq!(increment_counter(rt, dict, i(1)).unwrap().unwrap(), i(10));
+        assert_eq!(pop_ordered_end(rt, dict, true).unwrap(), Some((Value::TRUE, i(10))));
+
+        // A key change after a cache asked drops the version.
+        let version = keys_version(rt, dict);
+        set_fast(rt, dict, i(-5), i(0)).unwrap().unwrap();
+        assert_eq!(dict.keys_version.get(), 0);
+        assert_ne!(keys_version(rt, dict), version);
+
+        // A counter declines, changing nothing, at a value that is not a small int or would
+        // leave the immediate range.
+        roots.set(1, crate::int::from_i128(rt, 1_i128 << 70).unwrap());
+        set_fast(rt, dict, i(-6), roots[1]).unwrap().unwrap();
+        assert!(increment_counter(rt, dict, i(-6)).is_none());
+        let top = (1..63)
+            .rev()
+            .find_map(|bits| Value::int((1_i64 << bits) - 1))
+            .expect("an immediate range");
+        assert!(Value::int(top.as_int() + 1).is_none());
+        setitem(rt, dict, i(-7), top).unwrap();
+        assert!(increment_counter(rt, dict, i(-7)).is_none());
+        assert_eq!(lookup(rt, dict, i(-7)).unwrap(), Some(top));
+        assert_eq!(lookup(rt, dict, i(-6)).unwrap(), Some(roots[1]));
+    });
+}
