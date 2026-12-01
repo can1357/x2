@@ -1,7 +1,8 @@
 //! Start-up code first and contiguous in `x2`'s text (ADR 0212).
 //!
-//! `startup-order/<target>.txt` lists the functions a start-up run executes, in first-entry
-//! order (`tools/startup_order/generate.py`). Given to the linker (`-order_file` for ld64 and
+//! `startup-order/<target>.txt` lists the functions a start-up run executes, then those a
+//! process's first trace compiles add, in first-entry order (`tools/startup_order/generate.py`).
+//! Given to the linker (`-order_file` for ld64 and
 //! mold's Mach-O linker, `--symbol-ordering-file` for LLD), it packs them into ≈140 16 KiB pages
 //! instead of the ≈430 (Python) and ≈520 (JavaScript) pages they are spread over otherwise; every
 //! first touch of a code page is a page fault (≈0.8 µs on macOS).

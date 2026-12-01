@@ -60,12 +60,29 @@ are part of each time (start-up analysis of the HEAD binary, Apple M4 Max, macOS
    - **Generator.** `python3 tools/startup_order/generate.py [--x2 BIN] [--target TRIPLE]` builds
      `tools/startup_order/trace.c` (an injected library that makes `x2`'s code pages
      inaccessible and records each address where execution enters a page, keeping only the last
-     page open), runs `--version`, `-S empty.py`, `empty.py`, `hello.py`, `empty.js`, `hello.js`
-     and `hello.ts`, maps the addresses to functions with `nm` and writes the list. A callee that
-     sits on its caller's page is not seen, so entries of the existing list whose page the run
-     touched are kept: regenerate with a binary linked with the current list (twice after large
-     changes). Only `aarch64-apple-darwin.txt` is checked in; the Linux list is generated the same
-     way on Linux (`LD_PRELOAD`).
+     page open per thread), runs `--version`, `-S empty.py`, `empty.py`, `hello.py`, `empty.js`,
+     `hello.js` and `hello.ts`, then the JIT workloads `tools/startup_order/workloads/jit.py` and
+     `jit.js` (a process's first root and side traces), maps the addresses to functions with
+     `nm` and writes the list: the start-up block, then what a first trace compile adds (the
+     recorder, optimizer, assembler and installer). A callee that sits on its caller's page is
+     not seen, so entries of the existing list whose page the run touched are kept, each after
+     the first traced function on its page: regenerate with a binary linked with the current
+     list (twice after large changes).
+   - **The first trace compile.** On the HEAD binary it costs ≈530 µs and ≈137 code-page faults
+     (later compiles 80–140 µs). The functions only the JIT runs span 192 pages in a
+     `traces3`-style run and 177 in `textwrap.wrap`'s; laid out by the list they span 87 and 103
+     (≈50% fewer, by simulation over the HEAD symbol sizes). Faults are not most of the cost: with
+     the whole text section mapped in advance (`madvise(MADV_WILLNEED)` before `main`) the first
+     compile still takes ≈410 µs with 9–18 faults.
+   - **No pre-fault of the JIT's code.** A background thread that maps the JIT range when a
+     loop reaches half its hot threshold was measured on a C model (60 text pages): starting the
+     thread costs the caller ≈10 µs, and with less than ≈100 µs between the start and the main
+     thread's own touches it is slower than plain faults (52–113 µs against 36–50 µs, the two
+     threads contending for the same pages). Half of Python's 56-edge threshold is a few
+     microseconds of interpretation, so it would be a loss; a synchronous `madvise` costs as much
+     as the faults it saves (47–92 µs for 70 pages).
+   - Only `aarch64-apple-darwin.txt` is checked in; the Linux list is generated the same way on
+     Linux (`LD_PRELOAD`).
    - **Staleness.** Linkers ignore names the binary does not define, so a stale list places fewer
      functions and never fails a link. Symbol names carry the crate's Cargo metadata hash, which
      depends on the profile: the list matches the profile it was generated from (`release`, which

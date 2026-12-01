@@ -3,8 +3,9 @@
  *
  * Injected into an `x2` run (DYLD_INSERT_LIBRARIES on macOS, LD_PRELOAD on Linux), it makes the
  * executable's code pages inaccessible before `main`. The first instruction run on a page then
- * faults; the handler records the address, makes that page executable again and the previously
- * opened one inaccessible, so the next jump to another page faults too. The output is the
+ * faults; the handler records the address, makes that page executable again and the page the
+ * same thread opened before inaccessible, so its next jump to another page faults too (one open
+ * page per thread, so threads do not keep closing each other's page). The output is the
  * sequence of distinct addresses at which execution entered a page, as unslid link-time
  * addresses (what `nm` prints), one hexadecimal number per line, written as they happen so a
  * process ending in `_exit` loses nothing.
@@ -34,21 +35,24 @@
 #error "macOS and Linux only"
 #endif
 
-static uintptr_t text_lo, text_hi, slide, page_size, open_page;
+static uintptr_t text_lo, text_hi, slide, page_size;
+static __thread uintptr_t open_page;
 static int out_fd = -1;
 
-/* Open-addressed set of recorded addresses, so each is written once. */
+/* Open-addressed set of recorded addresses, so each is written once; threads claim slots with a
+ * compare-and-swap. */
 #define SEEN_BITS 21
 static uintptr_t seen[1u << SEEN_BITS];
 
 static int record(uintptr_t address) {
     uintptr_t slot = (address * 0x9E3779B97F4A7C15ull) >> (64 - SEEN_BITS);
     for (;;) {
-        if (seen[slot] == address) return 0;
-        if (seen[slot] == 0) {
-            seen[slot] = address;
+        uintptr_t current = __atomic_load_n(&seen[slot], __ATOMIC_RELAXED);
+        if (current == 0 &&
+            __atomic_compare_exchange_n(&seen[slot], &current, address, 0, __ATOMIC_RELAXED,
+                                        __ATOMIC_RELAXED))
             return 1;
-        }
+        if (current == address) return 0;
         slot = (slot + 1) & ((1u << SEEN_BITS) - 1);
     }
 }
