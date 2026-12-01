@@ -26,7 +26,10 @@ are part of each time (start-up analysis of the HEAD binary, Apple M4 Max, macOS
   ≈0.1–0.2 µs, ≈0.1 ms for x2's several hundred imports. ELF has no umbrella libraries, so
   nothing like the macOS cost exists. The kernel maps up to 16 neighbouring 4 KiB page-cache
   pages per file fault (`fault_around_bytes`, 64 KiB), so scattered code costs about one fault
-  per 64 KiB window touched.
+  per 64 KiB window touched: ≈1.8 µs each on the build box (Xeon, Linux 7.3; a C binary touching
+  193 windows of a large text section: 350–380 µs, 22 windows: 42–44 µs). On the build box's
+  binary (mold-linked) start-up enters functions in 31 windows for `--version` and 193 for
+  `empty.py`; the JIT workloads below 244 (`jit.py`) and 291 (`jit.js`).
 
 ## Decision
 
@@ -53,14 +56,24 @@ are part of each time (start-up analysis of the HEAD binary, Apple M4 Max, macOS
      `X2_LIBSYSTEM_BINDING=direct cargo x dist`. tools/wheels builds packages, not `x2`.
 2. **Start-up order** (`crates/cli/build/startup_order.rs`). `crates/cli/startup-order/<target>.txt`
    lists the functions start-up enters, in first-entry order; the build script passes it as
-   `-Wl,-order_file` (ld64 and mold's Mach-O linker) or, on Linux, as
-   `-Wl,--symbol-ordering-file` with `--no-warn-symbol-ordering` when the linker driver
-   (`RUSTC_LINKER`/`-Clinker`, `-fuse-ld`/`--ld-path`/`-B` from the rustflags) reports LLD on
-   `-Wl,--version`; GNU ld and mold for ELF have no symbol ordering, so nothing is passed there.
+   `-Wl,-order_file` (ld64 and mold's Mach-O linker). On Linux the form depends on the linker,
+   which the build script finds the way rustc does: it asks rustc for the link command of an
+   empty program with this build's flags and linker (`--print link-args`, which shows rustc's
+   default `-B…/gcc-ld -fuse-ld=lld` on x86-64 as well as `-Clinker`, `-fuse-ld=` and `-B`
+   choices) and runs that driver with those arguments and `-Wl,--version`:
+   - LLD (rustc's default on x86-64 Linux): `--symbol-ordering-file` with
+     `--no-warn-symbol-ordering`.
+   - GNU ld with `--section-ordering-file` (binutils 2.43+): a script fragment
+     `.text : { *(.text.<symbol>) … }`, which places those function sections (rustc and the `cc`
+     crate compile with function sections) first in `.text`.
+   - mold (the build box's own configuration) and others take no order: the build prints a
+     Cargo warning and links unordered. Cross builds (`TARGET` ≠ `HOST`) are not probed.
    - **Generator.** `python3 tools/startup_order/generate.py [--x2 BIN] [--target TRIPLE]` builds
      `tools/startup_order/trace.c` (an injected library that makes `x2`'s code pages
      inaccessible and records each address where execution enters a page, keeping only the last
-     page open per thread), runs `--version`, `-S empty.py`, `empty.py`, `hello.py`, `empty.js`,
+     page open per thread, two on x86-64, where an instruction can straddle a page boundary;
+     it keeps the program from installing SIGSEGV/SIGBUS handlers or blocking those signals),
+     runs `--version`, `-S empty.py`, `empty.py`, `hello.py`, `empty.js`,
      `hello.js` and `hello.ts`, then the JIT workloads `tools/startup_order/workloads/jit.py` and
      `jit.js` (a process's first root and side traces), maps the addresses to functions with
      `nm` and writes the list: the start-up block, then what a first trace compile adds (the
@@ -81,8 +94,10 @@ are part of each time (start-up analysis of the HEAD binary, Apple M4 Max, macOS
      threads contending for the same pages). Half of Python's 56-edge threshold is a few
      microseconds of interpretation, so it would be a loss; a synchronous `madvise` costs as much
      as the faults it saves (47–92 µs for 70 pages).
-   - Only `aarch64-apple-darwin.txt` is checked in; the Linux list is generated the same way on
-     Linux (`LD_PRELOAD`).
+   - Lists for `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu` are checked in. The Linux
+     one comes from the build box (the tracer injected with `LD_PRELOAD`), from a Mac:
+     `tools/remote.py cargo build --release -p cli`, then
+     `tools/remote.py --pull crates/cli/startup-order/x86_64-unknown-linux-gnu.txt python3 tools/startup_order/generate.py --x2 target/release/x2`.
    - **Staleness.** Linkers ignore names the binary does not define, so a stale list places fewer
      functions and never fails a link. Symbol names carry the crate's Cargo metadata hash, which
      depends on the profile: the list matches the profile it was generated from (`release`, which
@@ -107,6 +122,10 @@ are part of each time (start-up analysis of the HEAD binary, Apple M4 Max, macOS
   umbrella.
 - Start-up order: expected ≈300 fewer page faults for `empty.py` and `empty.js` (≈0.25 ms each),
   ≈45 for `--version` (≈0.04 ms) [INFERENCE from the fault cost and the traced function sizes].
-  On Linux with LLD the saving is smaller (fault-around already maps 64 KiB per fault).
+  On Linux with LLD or GNU ld, simulated over the build box binary's symbol sizes with the
+  checked-in list: `--version` 31 → 1 fault-around windows (≈0.05 ms), `empty.py` 193 → 22
+  (≈0.3 ms), `jit.py` 244 → 56 and `jit.js` 291 → 83 (≈0.35 ms each) [INFERENCE: window counts
+  simulated, fault cost measured; the workloads are the list's own, so other programs gain
+  less]. A mold-linked build gains nothing.
 - Linux: no change; the dynamic-linking cost there is ≈0.1 ms and no link flag removes it.
 - Symbol renames erode the order list until it is regenerated; layout never changes behavior.

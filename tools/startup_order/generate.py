@@ -19,6 +19,18 @@ whose page the run touched are kept, each placed after the first traced function
 those callees: run it twice after large changes. Symbols the
 binary no longer defines are dropped; the linker ignores names it does not find, so a stale list
 only places fewer functions.
+
+Linux (x86-64 or aarch64, glibc; `cc` and `nm` on PATH): the same command, with the tracer
+injected by LD_PRELOAD. From a Mac, through the build box (tools/remote.py):
+
+    tools/remote.py cargo build --release -p cli
+    tools/remote.py --pull crates/cli/startup-order/x86_64-unknown-linux-gnu.txt \\
+        python3 tools/startup_order/generate.py --x2 target/release/x2
+
+The build box's own Cargo configuration links with mold, which cannot order functions (the build
+prints a warning). For a binary linked with the list, as the second, callee-catching run wants,
+build with `RUSTFLAGS=-Zthreads=32`: it replaces that configuration's rustflags, `-fuse-ld=mold`
+included, so its `clang` links with GNU ld.
 """
 
 import argparse

@@ -3,19 +3,28 @@
  *
  * Injected into an `x2` run (DYLD_INSERT_LIBRARIES on macOS, LD_PRELOAD on Linux), it makes the
  * executable's code pages inaccessible before `main`. The first instruction run on a page then
- * faults; the handler records the address, makes that page executable again and the page the
- * same thread opened before inaccessible, so its next jump to another page faults too (one open
- * page per thread, so threads do not keep closing each other's page). The output is the
+ * faults; the handler records the address, makes that page executable again and the oldest page
+ * the same thread opened before inaccessible, so its next jump to another page faults too. Each
+ * thread keeps OPEN_PAGES pages open, so threads do not keep closing each other's pages: one on
+ * arm64, two on x86-64, where an instruction can straddle two pages (with one, its retry would
+ * fault on each half in turn forever). The output is the
  * sequence of distinct addresses at which execution entered a page, as unslid link-time
  * addresses (what `nm` prints), one hexadecimal number per line, written as they happen so a
  * process ending in `_exit` loses nothing.
  *
  * Environment: X2_TRACE_OUT (output file, required). The program's own SIGSEGV/SIGBUS handlers
- * are not installed (sigaction is interposed), so a real crash under the tracer is fatal.
+ * are not installed (sigaction is interposed), so a real crash under the tracer is fatal, and the
+ * program cannot block them (pthread_sigmask and sigprocmask are interposed): a thread that
+ * started with every signal blocked, such as the remote-debugging listener, would otherwise be
+ * killed by its first fault.
+ *
+ * Under LD_PRELOAD every process the command starts is injected; the first one that reads
+ * X2_TRACE_OUT removes it, so run x2 itself, not a wrapper such as timeout(1).
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -36,7 +45,13 @@
 #endif
 
 static uintptr_t text_lo, text_hi, slide, page_size;
-static __thread uintptr_t open_page;
+#if defined(__x86_64__)
+#define OPEN_PAGES 2
+#else
+#define OPEN_PAGES 1
+#endif
+/* The pages this thread opened, oldest first. */
+static __thread uintptr_t open_pages[OPEN_PAGES];
 static int out_fd = -1;
 
 /* Open-addressed set of recorded addresses, so each is written once; threads claim slots with a
@@ -67,8 +82,13 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     }
     uintptr_t page = address & ~(page_size - 1);
     mprotect((void *)page, page_size, PROT_READ | PROT_EXEC);
-    if (open_page != 0 && open_page != page) mprotect((void *)open_page, page_size, PROT_NONE);
-    open_page = page;
+    int already = 0;
+    for (int i = 0; i < OPEN_PAGES; i++) already |= open_pages[i] == page;
+    if (!already) {
+        if (open_pages[0] != 0) mprotect((void *)open_pages[0], page_size, PROT_NONE);
+        for (int i = 0; i + 1 < OPEN_PAGES; i++) open_pages[i] = open_pages[i + 1];
+        open_pages[OPEN_PAGES - 1] = page;
+    }
     if (record(address)) {
         char line[24];
         int n = snprintf(line, sizeof line, "%lx\n", (unsigned long)(address - slide));
@@ -76,7 +96,26 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     }
 }
 
+/* `set` without SIGSEGV and SIGBUS, in `copy`; NULL stays NULL. */
+static const sigset_t *fault_signals_open(const sigset_t *set, sigset_t *copy) {
+    if (!set) return NULL;
+    *copy = *set;
+    sigdelset(copy, SIGSEGV);
+    sigdelset(copy, SIGBUS);
+    return copy;
+}
+
 #if defined(__APPLE__)
+static int traced_pthread_sigmask(int how, const sigset_t *set, sigset_t *old) {
+    sigset_t copy;
+    return pthread_sigmask(how, fault_signals_open(set, &copy), old);
+}
+
+static int traced_sigprocmask(int how, const sigset_t *set, sigset_t *old) {
+    sigset_t copy;
+    return sigprocmask(how, fault_signals_open(set, &copy), old);
+}
+
 static int traced_sigaction(int sig, const struct sigaction *action, struct sigaction *old) {
     if (sig == SIGSEGV || sig == SIGBUS) {
         if (old) memset(old, 0, sizeof *old);
@@ -87,7 +126,11 @@ static int traced_sigaction(int sig, const struct sigaction *action, struct siga
 
 __attribute__((used, section("__DATA,__interpose"))) static struct {
     const void *replacement, *original;
-} interpose[] = {{(const void *)traced_sigaction, (const void *)sigaction}};
+} interpose[] = {
+    {(const void *)traced_sigaction, (const void *)sigaction},
+    {(const void *)traced_pthread_sigmask, (const void *)pthread_sigmask},
+    {(const void *)traced_sigprocmask, (const void *)sigprocmask},
+};
 
 static void text_range(void) {
     const struct mach_header_64 *header = (const void *)_NSGetMachExecuteHeader();
@@ -114,6 +157,20 @@ int sigaction(int sig, const struct sigaction *action, struct sigaction *old) {
         return 0;
     }
     return real(sig, action, old);
+}
+
+int pthread_sigmask(int how, const sigset_t *set, sigset_t *old) {
+    static int (*real)(int, const sigset_t *, sigset_t *);
+    if (!real) real = (int (*)(int, const sigset_t *, sigset_t *))dlsym(RTLD_NEXT, "pthread_sigmask");
+    sigset_t copy;
+    return real(how, fault_signals_open(set, &copy), old);
+}
+
+int sigprocmask(int how, const sigset_t *set, sigset_t *old) {
+    static int (*real)(int, const sigset_t *, sigset_t *);
+    if (!real) real = (int (*)(int, const sigset_t *, sigset_t *))dlsym(RTLD_NEXT, "sigprocmask");
+    sigset_t copy;
+    return real(how, fault_signals_open(set, &copy), old);
 }
 
 static int first_object(struct dl_phdr_info *info, size_t size, void *data) {
