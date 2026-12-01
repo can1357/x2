@@ -19,7 +19,7 @@
 //! first live entry, and compaction keeps the entry and index allocations of a table that
 //! deletes as fast as it appends. A deletion shifts the rest of its key's probe run back
 //! (backward-shift deletion), so no bucket names a deleted entry, the index stays at most
-//! half full, and deleting a key and adding it again (an LRU's move to the back) needs
+//! a quarter full ([`INDEX_SPREAD`]), and deleting a key and adding it again (an LRU's move to the back) needs
 //! neither a rebuilt index nor a longer probe.
 
 use std::cell::{Cell, RefCell};
@@ -44,6 +44,10 @@ pub(super) const HASH_SHIFT: i64 = 29;
 pub(super) const BIGINT_HASH_DOMAIN: u64 = Value::TAGGED_MIN;
 /// Holes tolerated before a removal compacts the entries.
 const MIN_COMPACT_HOLES: usize = 16;
+/// Index buckets per live entry, at least: an index at most a quarter full ends most misses
+/// (a `has` before an insertion, every eviction's `unindex`) at the first or second bucket,
+/// where denser runs make the probe loop's exit unpredictable.
+const INDEX_SPREAD: usize = 4;
 
 /// A key in the table's normalized form with its hash.
 #[derive(Clone, Copy)]
@@ -381,8 +385,8 @@ impl Default for Hint {
 pub(super) struct Table {
     /// Entries in insertion order, deleted ones as holes.
     entries: RefCell<Vec<Entry>>,
-    /// Linear-probing index of the live entries' positions. A power of two, with at most half
-    /// its slots occupied; deletion shifts the probe run back, so a slot naming no live entry
+    /// Linear-probing index of the live entries' positions. A power of two, with at most a
+    /// quarter of its slots occupied ([`INDEX_SPREAD`]); deletion shifts the probe run back, so a slot naming no live entry
     /// is `EMPTY`.
     slots: RefCell<Vec<u32>>,
     /// Built when a cursor first encounters a hole, then discarded by compaction.
@@ -671,8 +675,8 @@ impl Table {
             unsafe { (&mut *self.slots.as_ptr(), &mut *self.entries.as_ptr(), &*self.live_index.as_ptr()) };
         let live = self.live.get() + 1;
         let pos = entries.len();
-        // The index stays at most half occupied, as `append` keeps it.
-        if live * 2 > slots.len()
+        // The index stays at most a quarter occupied, as `append` keeps it.
+        if live * INDEX_SPREAD > slots.len()
             || pos >= EMPTY as usize
             || cursor_index.is_some()
         {
@@ -687,7 +691,7 @@ impl Table {
         unsafe { entries.set_len(pos + 1) };
         self.count.set(pos + 1);
         self.next_seq.set(seq + 1);
-        // SAFETY: `peek` gave an empty slot of this index, which is not empty (`live * 2`
+        // SAFETY: `peek` gave an empty slot of this index, which is not empty (`live * INDEX_SPREAD`
         // exceeds a length of zero).
         unsafe { *slots.get_unchecked_mut(slot) = pos as u32 };
         self.remember(rt, key.value, slot, pos as u32);
@@ -824,7 +828,7 @@ impl Table {
         let Some(index) = u32::try_from(pos).ok().filter(|&index| index != EMPTY) else {
             return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
         };
-        let reindex = live * 2 > slots.len();
+        let reindex = live * INDEX_SPREAD > slots.len();
         if reindex {
             Self::reindex(slots, entries, live);
             let mask = slots.len() - 1;
@@ -1111,9 +1115,9 @@ impl Table {
         native::sync_external::<Self>(rt, &owner);
     }
 
-    /// Rebuilds the index with room for `count` live entries at most half full.
+    /// Rebuilds the index with room for `count` live entries at most a quarter full.
     fn reindex(slots: &mut Vec<u32>, entries: &[Entry], count: usize) {
-        let size = (count * 2).max(8).next_power_of_two();
+        let size = (count * INDEX_SPREAD).max(8).next_power_of_two();
         let mask = size - 1;
         // A compaction keeps the size: reuse the allocation.
         if slots.len() == size {
