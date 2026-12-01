@@ -1070,10 +1070,32 @@ fn object_new(rt: &mut Rt, cls: Value, args: &[Value]) -> PyResult<Value> {
         return objects::instance::new(rt, class);
     }
     let value = arg(args, 0);
-    if value.is_none() || value.is_undefined() || is_primitive(value) {
+    if value.is_none() || value.is_undefined() {
+        return dict::new(rt);
+    }
+    if let Some(object) = wrap_primitive(rt, value)? {
+        return Ok(object);
+    }
+    if is_primitive(value) {
         return dict::new(rt);
     }
     Ok(value)
+}
+
+/// `ToObject` of a string, number or boolean: a new wrapper object, as `new String(v)`,
+/// `new Number(v)` or `new Boolean(v)` make. `None` for every other value.
+fn wrap_primitive(rt: &mut Rt, value: Value) -> PyResult<Option<Value>> {
+    let key = if Gc::<Str>::exact(value).is_some() {
+        &JS_STRING_CTOR
+    } else if value.is_bool() {
+        &JS_BOOLEAN_CTOR
+    } else if value.is_int() || value.is_float() {
+        &JS_NUMBER_CTOR
+    } else {
+        return Ok(None);
+    };
+    let Some(class) = type_rt(rt, key) else { return Ok(None) };
+    wrapper(rt, class, value).map(Some)
 }
 
 /// `ToObject` check for the `Object.*` functions.

@@ -1,0 +1,16 @@
+object [object Number] 12 12 true true true false false true
+object [object Number] 12 12 true true true false false true
+object [object Number] -0.5 -0.5 true true true false false true
+object [object Number] -0.5 -0.5 true true true false false true
+object [object Number] NaN NaN true true true false false true
+object [object Number] NaN NaN true true true false false true
+object [object String] s s true true false true false true
+object [object String] s s true true false true false true
+object [object String]   true true false true false true
+object [object String]   true true false true false true
+object [object Boolean] true true true true false false true true
+object [object Boolean] true true true true false false true true
+object [object Boolean] false false true true false false true true
+object [object Boolean] false false true true false false true true
+["12"] ["1"]
+true object object object
