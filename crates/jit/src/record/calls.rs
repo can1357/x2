@@ -19,8 +19,8 @@
 //! - `ord(c)` of a one-character str of width 1: its unit (`str.data`) behind the length and
 //!   width guards; of a wider character, the `ord` helper;
 //! - `range(...)` of one to three ints: the `range_new` helper;
-//! - `bisect.bisect_left(a, x)` / `bisect_right(a, x)` of an exact list or tuple of floats and
-//!   a float: the `bisect_float` helper (a load-only call; another item kind exits to the call);
+//! - `bisect.bisect_left(a, x)` / `bisect_right(a, x)` of a float or int in an exact list or
+//!   tuple: the `bisect_scalar` helper (a load-only call); another item kind exits to the call;
 //! - `list.append(x)` on an exact list: the `list_append` helper;
 //! - `set.add(x)` on an exact set, `x` hashed without Python: the `set_add` helper.
 
@@ -92,9 +92,9 @@ enum Leaf {
     Ord,
     /// `builtins.iter` of one builtin container.
     Iter,
-    /// `_bisect.bisect_left` of a float in a list or tuple of floats.
+    /// `_bisect.bisect_left` of a float or int in an exact list or tuple ([`bisect_plan`]).
     BisectLeft,
-    /// `_bisect.bisect_right` (`bisect.bisect`) of a float in a list or tuple of floats.
+    /// `_bisect.bisect_right` (`bisect.bisect`), as `BisectLeft`.
     BisectRight,
     /// `builtins.next` of one exact forward dict key or value iterator with an entry ahead
     /// (`next(iter(d))`, the oldest key).
@@ -3758,13 +3758,9 @@ fn accepts(rec: &Recorder, leaf: Leaf, args: &[Value], slots: Range<usize>) -> b
         (Leaf::Range, _) => {
             (1..=3).contains(&count) && args.iter().all(|arg| arg.is_kind(Kind::Int))
         }
-        // The search the helper runs finds only floats now (another item kind would exit
-        // the trace at every call).
+        // Only a search the trace runs now (another item kind would exit at every call).
         (Leaf::BisectLeft | Leaf::BisectRight, [sequence, item]) if count == 2 => {
-            item.is_kind(Kind::Float)
-                && float_items(*sequence).is_some_and(|items| {
-                    float::bisect(&items, item.as_f64(), leaf == Leaf::BisectRight).is_some()
-                })
+            bisect_plan(*sequence, *item, leaf == Leaf::BisectRight)
         }
         // A step that finds the end or raises is the interpreter's (`StopIteration`, a size
         // change): the trace's guard sends it there.
@@ -3787,9 +3783,24 @@ fn dict_key_or_value_iterator(rt: &Rt, it: Value) -> Option<i64> {
     }
 }
 
-/// The items of the exact list or tuple `sequence` a float search probes, copied (recording
-/// only).
-fn float_items(sequence: Value) -> Option<Vec<Value>> {
+/// Whether a trace can run `bisect_left`/`bisect_right` (`right`) of `item` in `sequence`
+/// through the `bisect_scalar` helper now (recording only): a float or immediate int item,
+/// which converts to a float exactly (immediate ints have at most 47 bits), and an exact list
+/// or tuple whose probed items are floats or immediate ints.
+fn bisect_plan(sequence: Value, item: Value, right: bool) -> bool {
+    if !is_number(item) {
+        return false;
+    }
+    let key = if item.is_float() {
+        item.as_f64()
+    } else {
+        item.as_int() as f64
+    };
+    sequence_items(sequence).is_some_and(|items| float::bisect(&items, key, right).is_some())
+}
+
+/// The items of the exact list or tuple `sequence`, copied (recording only).
+fn sequence_items(sequence: Value) -> Option<Vec<Value>> {
     if let Some(items) = Gc::<list::List>::exact(sequence) {
         // SAFETY: recording is synchronous with the interpreter stopped: nothing changes
         // the list before the copy is made.
@@ -4204,15 +4215,21 @@ fn emit_leaf(
             Ok(if holds { IrRef::TRUE } else { IrRef::FALSE })
         }
         Leaf::BisectLeft | Leaf::BisectRight => {
-            // The typed reads guard the sequence's kind and the float.
-            let sequence = rec.get(first)?;
-            let item = rec.get(first + 1)?;
-            let exact = matches!(rec.ir().ty(sequence).base(), IrType::LIST | IrType::TUPLE);
-            if !exact || rec.ir().ty(item).base() != IrType::FLT {
+            // The typed reads guard the sequence's kind and the item's.
+            let right = leaf == Leaf::BisectRight;
+            if !bisect_plan(values[0], values[1], right) {
                 return Err(Abort("bisect operands of another kind"));
             }
-            let right = ki64(rec, i64::from(leaf == Leaf::BisectRight))?;
-            let index = helpers::call(rec, helpers::BISECT_FLOAT, &[sequence, item, right])?;
+            let sequence = rec.get(first)?;
+            let item = rec.get(first + 1)?;
+            if !matches!(rec.ir().ty(sequence).base(), IrType::LIST | IrType::TUPLE)
+                || !matches!(rec.ir().ty(item).base(), IrType::FLT | IrType::INT)
+            {
+                return Err(Abort("bisect operands of another kind"));
+            }
+            let key = as_float(rec, item)?;
+            let right = ki64(rec, i64::from(right))?;
+            let index = helpers::call(rec, helpers::BISECT_SCALAR, &[sequence, key, right])?;
             let zero = ki64(rec, 0)?;
             rec.guard(IrOp::GE, index, zero)?;
             rec.emit(

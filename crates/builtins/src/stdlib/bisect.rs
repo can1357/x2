@@ -438,6 +438,17 @@ fn bisect(rt: &mut Rt, name: &str, args: &[Value], names: Value, side: Side) -> 
 /// `None` (before any effect) for whatever else `bind` and `search` must decide.
 #[inline(always)]
 fn scalar_bisect(rt: &mut Rt, args: &[Value], names: Value, side: Side) -> Option<PyResult<Value>> {
+    let (sequence, item, lo, hi) = scalar_arguments(args, names)?;
+    let index = scalar_search(rt, sequence, item, lo, hi, side)?;
+    Some(rt.check_native_stack(side.context()).and_then(|()| {
+        int::from_i64(rt, index as i64)
+    }))
+}
+
+/// `(a, x, lo, hi)` of a call with no keywords whose bounds are plain ints (`hi` -1 when
+/// absent or `None`); `None` for whatever `bind` must decide.
+#[inline(always)]
+fn scalar_arguments(args: &[Value], names: Value) -> Option<(Value, Value, isize, isize)> {
     if !names.is_none() {
         return None;
     }
@@ -453,10 +464,29 @@ fn scalar_bisect(rt: &mut Rt, args: &[Value], names: Value, side: Side) -> Optio
         &[lo, hi] => (bound(lo)?, if hi.is_none() { -1 } else { bound(hi)? }),
         _ => return None,
     };
+    Some((sequence, item, lo, hi))
+}
+
+/// `insort_left`/`insort_right` into an exact list by [`scalar_search`] (no keywords, no
+/// `key`, plain int bounds); `None` before any effect otherwise.
+#[inline(always)]
+fn scalar_insort(rt: &mut Rt, args: &[Value], names: Value, side: Side) -> Option<PyResult<Value>> {
+    let (sequence, item, lo, hi) = scalar_arguments(args, names)?;
+    let list = Gc::<list::List>::exact(sequence)?;
     let index = scalar_search(rt, sequence, item, lo, hi, side)?;
-    Some(rt.check_native_stack(side.context()).and_then(|()| {
-        int::from_i64(rt, index as i64)
-    }))
+    Some(
+        rt.check_native_stack(side.context())
+            .and_then(|()| list::insert(rt, list, index, item))
+            .map(|()| Value::NONE),
+    )
+}
+
+fn trace_insort_left(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    scalar_insort(rt, args, names, Side::Left)
+}
+
+fn trace_insort_right(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    scalar_insort(rt, args, names, Side::Right)
 }
 
 fn trace_left(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
@@ -503,8 +533,10 @@ fn insort_right(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult
 static METHODS: &[MethodDef] = &[
     MethodDef::method("bisect_left", NativeFn::Keywords(bisect_left)).with_trace(trace_left),
     MethodDef::method("bisect_right", NativeFn::Keywords(bisect_right)).with_trace(trace_right),
-    MethodDef::method("insort_left", NativeFn::Keywords(insort_left)),
-    MethodDef::method("insort_right", NativeFn::Keywords(insort_right)),
+    MethodDef::method("insort_left", NativeFn::Keywords(insort_left))
+        .with_trace(trace_insort_left),
+    MethodDef::method("insort_right", NativeFn::Keywords(insort_right))
+        .with_trace(trace_insort_right),
 ];
 
 /// Creates `_bisect`, the native accelerator re-exported by `bisect`.

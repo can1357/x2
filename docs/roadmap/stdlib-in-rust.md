@@ -1056,7 +1056,7 @@ owners while HANDOFF's T3–T5 are open; schedule it after them.
    | `time`, `posix` without blocking calls (`fspath`, `getpid`, `_path_*`) | `stdlib/time.rs`, `stdlib/posix/` | no trace |
    | `math` beyond the IR set (`gcd`, `comb`, `isclose`, `fsum`, …), `_operator` | `stdlib/math.rs`, `math_integer.rs`, `operator/` | `CALLG` |
    | `_struct`, `binascii`, `zlib`, `_codecs`, `_hashlib` on small inputs | `stdlib/struct/`, `binascii.rs`, `zlib.rs`, `codecs.rs`, `hashlib/` | no trace |
-   | `_heapq`, `_bisect` (`insort`, `key=`) | `stdlib/heapq.rs`, `bisect.rs` | `CALLG` |
+   | `_heapq`, `_bisect` (`key=`) | `stdlib/heapq.rs`, `bisect.rs` | `CALLG` |
    | `_collections`, `_functools`, `_queue` | `stdlib/collections/`, `functools/`, `queue.rs` | mixed |
    | `_io` writers and readers (P5) | `stdlib/io/` | no trace except `StringIO` |
    | `_sre` (`sub`, `split`, `findall`, `finditer`, `fullmatch`) | `stdlib/sre.rs` | no trace except `match` |
@@ -1087,7 +1087,9 @@ owners while HANDOFF's T3–T5 are open; schedule it after them.
    - Accept: `product` and `permutations` ≤ 10 ns per item (36–53 ns; CPython 13–16 ns).
    - JavaScript: `Map`/`Set` iterators, `Array.prototype.entries`, `String` iterators.
 4. **IR for the smallest operations.** `bisect_left`/`bisect_right` on exact lists of floats
-   or ints as an IR loop instead of the `bisect_float` helper (6.2 → ≤ 3 ns; fasta −1.5 ms);
+   or ints as IR instead of the `bisect_scalar` helper (6.2 → ≤ 3 ns; fasta −1.5 ms; unrolled
+   branch-free probes measured slower than the helper in fasta's loop, 35 against 27 cycles
+   an item, and a length-specialized version deoptimizes when the table's size changes);
    `deque.append`/`popleft` on the ring buffer (39 → ≤ 8 ns a pair); `lru_cache` hit with one
    hashable argument as a dict probe; `isinstance(x, ABC)` as a guard on `_abc`'s invalidation
    counter and the object's type (132 → ≤ 5 ns); `attrgetter`/`itemgetter`/`methodcaller`

@@ -1016,9 +1016,12 @@ tool is `corpus/tools/native_diff.py` (`dump` under any interpreter, `diff`, `co
   run `objects::float::bisect`: the textbook probes with CPython's comparisons (`a[mid] < x`
   on the left, `not x < a[mid]` on the right, so NaN keys and items land where CPython puts
   them), executed a fixed number of times (the length's bit count; an iteration after the
-  bounds meet selects nothing). A probed item that is not an exact float hands the whole
-  search to the generic one. Traces call the same search as the `bisect_float` leaf
-  (jit.md §11). Exact int, str and bytes keys (and an exact bytes sequence) run the same
+  bounds meet selects nothing). A probed item that is neither an exact float nor an immediate
+  int (which compares exactly as the float it converts to) hands the whole search to the
+  generic one. Traces call the same search as the `bisect_scalar` leaf
+  (jit.md §11); `insort_left`/`insort_right`
+  into an exact list run the same search and `list.insert` as their trace body. Exact int,
+  str and bytes keys (and an exact bytes sequence) run the same
   probes (`objects::float::bisect_by`); ints that fit a machine word compare directly, and
   a wider key or probed item restarts the probes with the general int order.
 - **`_abc`**: an instance without `__class__` checks its type. **`_csv`**: dialect

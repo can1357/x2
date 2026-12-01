@@ -533,12 +533,13 @@ pub const TASK_STEP_ENTER: CallId = CallId(110);
 /// An asyncio task step's end (`TaskStepHooks::finish`) when its coroutine yielded (`kind`
 /// 0) or returned (1) `value`, with the context current before it: `None`, or an error.
 pub const TASK_STEP_FINISH: CallId = CallId(111);
-/// The float search of `bisect_left` and `bisect_right` ([`float::bisect`]).
+/// The search of `bisect_left` and `bisect_right` for a number ([`float::bisect`]).
 ///
-/// `(sequence, item, right)`: an exact list or tuple whose probed items are exact floats, the
-/// float, and an `I64` flag (nonzero: `bisect_right`). The index, or `-1` (another sequence
-/// or item kind: the interpreter decides). Reads only.
-pub const BISECT_FLOAT: CallId = CallId(112);
+/// `(sequence, item, right)`: an exact list or tuple whose probed items are exact floats or
+/// immediate ints, the item as a float (an immediate int converts exactly), and an `I64` flag
+/// (nonzero: `bisect_right`). The index, or `-1` (another sequence or item kind: the
+/// interpreter decides). Reads only.
+pub const BISECT_SCALAR: CallId = CallId(112);
 /// `float::positive_power` for a half-integer exponent with the base in its range: the
 /// correctly rounded power (ADR 0160).
 pub const HALF_POW: CallId = CallId(113);
@@ -1739,8 +1740,8 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             ANYTHING,
         ),
         entry(
-            "bisect_float",
-            bisect_float as *const () as usize,
+            "bisect_scalar",
+            bisect_scalar as *const () as usize,
             &[VL, FP, ArgKind::I64],
             IrType::I64,
             Effects::LOAD,
@@ -4774,8 +4775,29 @@ extern "C" fn list_items_match(items: Value, expected: Value) -> i64 {
     i64::from(unsafe { list::items_slice(&items) } == tuple::as_slice(&expected))
 }
 
-/// [`BISECT_FLOAT`].
-extern "C" fn bisect_float(sequence: Value, item: f64, right: i64) -> i64 {
+/// [`BISECT_SCALAR`]: the float-only probes, and when a probe meets an int, a tail call to
+/// [`bisect_numbers`], so a float table's search keeps a leaf function without a frame.
+extern "C" fn bisect_scalar(sequence: Value, item: f64, right: i64) -> i64 {
+    with_sequence_items(sequence, |items| match float::bisect_floats(items, item, right != 0) {
+        Some(index) => i64::try_from(index).unwrap_or(-1),
+        None => bisect_numbers(sequence, item, right),
+    })
+}
+
+/// [`bisect_scalar`] of a table holding ints ([`float::bisect_numbers`]).
+#[cold]
+#[inline(never)]
+extern "C" fn bisect_numbers(sequence: Value, item: f64, right: i64) -> i64 {
+    with_sequence_items(sequence, |items| {
+        float::bisect_numbers(items, item, right != 0)
+            .and_then(|index| i64::try_from(index).ok())
+            .unwrap_or(-1)
+    })
+}
+
+/// `search` of the items of the exact list or tuple `sequence`; -1 for any other sequence.
+#[inline(always)]
+fn with_sequence_items(sequence: Value, search: impl FnOnce(&[Value]) -> i64) -> i64 {
     // One search over either sequence's items, so its code is inlined once.
     let (held_list, held_tuple);
     let items = if let Some(items) = Gc::<List>::exact(sequence) {
@@ -4788,9 +4810,7 @@ extern "C" fn bisect_float(sequence: Value, item: f64, right: i64) -> i64 {
     } else {
         return -1;
     };
-    float::bisect(items, item, right != 0)
-        .and_then(|index| i64::try_from(index).ok())
-        .unwrap_or(-1)
+    search(items)
 }
 
 /// [`STR_COPY`].
@@ -5035,7 +5055,7 @@ mod tests {
             (TASK_STEP_PROBE, "task_step_probe"),
             (TASK_STEP_ENTER, "task_step_enter"),
             (TASK_STEP_FINISH, "task_step_finish"),
-            (BISECT_FLOAT, "bisect_float"),
+            (BISECT_SCALAR, "bisect_scalar"),
             (HALF_POW, "half_pow"),
             (TRACE_FOREIGN, "trace_foreign"),
             (TRACING_OFF, "tracing_off"),

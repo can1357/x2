@@ -425,6 +425,76 @@ def joined(n):
         parts[j % 12] = \"bc\"[j & 1]
         t += len(jn(parts))
     return t
+
+def bisect_table(kind):
+    if kind == 0:
+        return [0.25, 0.5, 0.5, 1.0]
+    if kind == 1:
+        return tuple([i / 15 for i in range(1, 16)])
+    if kind == 2:
+        return [i / 4 for i in range(40)]
+    if kind == 3:
+        return [1, 1, 1, 2, 2, 5, 9]
+    if kind == 4:
+        return list(range(0, 100, 2))
+    if kind == 5:
+        return [-0.0, 0.0, -0.0, 1.0]
+    if kind == 6:
+        return [0.25, 0.5, 1, 1.5]
+    return [float('nan'), 0.5, 1.0]
+
+def bisect_keys():
+    return [0.3, 1, 0, -0.0, 0.0, 0.5, 2, float('nan'), 1.0, -5, 0.25, 99, 1.5, 9]
+
+def searched_all(n, table):
+    keys = bisect_keys()
+    find = bisect.bisect
+    left = bisect.bisect_left
+    t = 0
+    for i in range(n):
+        x = keys[i % 14]
+        t = (t * 31 + find(table, x) * 7 + left(table, x)) % 1000003
+    return t
+
+def searched_one(n, table, k):
+    x = bisect_keys()[k]
+    find = bisect.bisect
+    left = bisect.bisect_left
+    t = 0
+    for i in range(n):
+        t += find(table, x) * 64 + left(table, x)
+    return t
+
+def searched_growing(n):
+    table = [0.5]
+    t = 0
+    for i in range(n):
+        if len(table) < 40:
+            table.append(table[-1] + 0.5)
+        x = (i * 7 % 50) * 0.5
+        t = (t * 31 + bisect.bisect(table, x) * 64 + bisect.bisect_left(table, x)) % 1000003
+    return t
+
+def searched_mixed(n):
+    tables = [[0.5], [0.25, 0.5, 0.5, 1.0], [i / 15 for i in range(1, 16)], [i / 31 for i in range(31)],
+              [0.1, 0.2], [i / 7 for i in range(1, 8)]]
+    t = 0
+    for i in range(n):
+        table = tables[i % 6]
+        x = (i * 7919 % 1000) / 1000
+        t = (t * 31 + bisect.bisect(table, x) * 64 + bisect.bisect_left(table, x)) % 1000003
+    return t
+
+def insorted(n):
+    a = []
+    b = []
+    for i in range(n):
+        bisect.insort(a, i * 37 % 101)
+        bisect.insort_left(b, i * 37 % 101 * 0.5)
+    t = 0
+    for i, x in enumerate(a):
+        t = (t * 31 + x * i + int(b[i] * 2)) % 1000003
+    return t
 ", include_str!("data/fresh_lambda_frames.py"));
 
 /// The plain dump of `count`'s trace (before the loop optimisation): header at word 4
@@ -1534,23 +1604,18 @@ fn compiled_bound_generator_next_calls_match_the_interpreter() {
 }
 
 /// `bisect.bisect` / `bisect_left` of a float in a list of floats is the load-only
-/// `bisect_float` helper behind its index guard (no generic native call); a tuple takes the
-/// same helper, and a table holding an int leaves the traces for the generic search. Results
-/// are CPython's (3.15).
+/// `bisect_scalar` helper behind its index guard (no generic native call); a tuple takes the
+/// same helper, and so does a table holding an int, which compares exactly. Results are
+/// CPython's (3.15).
 #[test]
 fn float_bisect_is_a_typed_leaf_call() {
     let mut fixture = Fixture::new(Driver::Threaded);
     let table = fixture.call("searched_table", &[int(0)]);
     assert_eq!(fixture.call("searched", &[int(100), table]), int(1188));
     let traces = fixture.recorder().take_finished();
-    let calls = |ir: &jit::ir::IrBuf, id: CallId| {
-        ir.inst_refs()
-            .filter(|&r| ir.op(r).is_call() && ir.ins(r).op2 == id.0)
-            .count()
-    };
     let leaf = traces
         .iter()
-        .find(|trace| calls(&trace.ir, jit::helpers::BISECT_FLOAT) != 0)
+        .find(|trace| calls(&trace.ir, jit::helpers::BISECT_SCALAR) != 0)
         .unwrap_or_else(|| panic!("a bisect leaf: {:?}", fixture.recorder().aborts()));
     check_ir(&leaf.ir);
     assert_eq!(calls(&leaf.ir, jit::helpers::TRACE_NATIVE), 0);
@@ -1568,6 +1633,104 @@ fn float_bisect_is_a_typed_leaf_call() {
             }
         }
     }
+}
+
+/// The calls of the helper `id` in `ir`.
+fn calls(ir: &jit::ir::IrBuf, id: CallId) -> usize {
+    ir.inst_refs()
+        .filter(|&r| ir.op(r).is_call() && ir.ins(r).op2 == id.0)
+        .count()
+}
+
+/// The traces recorded for `searched_one(50, bisect_table(kind), keys[key])`, after checking
+/// its result.
+fn searched_one_traces(kind: i64, key: i64, expected: i64) -> Vec<Finished> {
+    let mut fixture = Fixture::new(Driver::Threaded);
+    let table = fixture.call("bisect_table", &[int(kind)]);
+    assert_eq!(
+        fixture.call("searched_one", &[int(50), table, int(key)]),
+        int(expected),
+        "searched_one(kind {kind}, key {key})"
+    );
+    fixture.recorder().take_finished()
+}
+
+/// A bisection of a float or int in an exact list or tuple of floats and ints is the
+/// `bisect_scalar` helper, for float, int and mixed tables and keys. Results are CPython's
+/// (3.15), with signed zeros, NaN keys and items, equal runs (left against right), int keys
+/// among floats and float keys among ints, a mixed table, a growing table, tables of six
+/// sizes searched by one loop and `insort` (its trace body), compiled on both drivers.
+#[test]
+fn bisect_leaves_match_cpython() {
+    // (kind, key, searched_one(50, ...)): 4 floats, 15 floats in a tuple, 7 ints with a
+    // float key, 40 floats and 50 ints with an int key.
+    for (kind, key, expected) in [(0, 0, 3250), (1, 1, 48700), (3, 7, 22400), (2, 0, 6500), (4, 1, 3250)] {
+        let traces = searched_one_traces(kind, key, expected);
+        let trace = traces
+            .iter()
+            .find(|trace| calls(&trace.ir, jit::helpers::BISECT_SCALAR) != 0)
+            .unwrap_or_else(|| panic!("a bisect leaf for kind {kind}"));
+        check_ir(&trace.ir);
+        assert_eq!(calls(&trace.ir, jit::helpers::TRACE_NATIVE), 0, "kind {kind}");
+        assert!(!trace.ir.inst_refs().any(|r| trace.ir.op(r) == IrOp::CALLG));
+    }
+    let all = [
+        554_276, 302_686, 129_753, 739_372, 92714, 788_427, 882_383, 890_822,
+    ];
+    // searched_one(50, bisect_table(kind), keys[k]) for keys 0.3, 1, nan and -0.0.
+    let one: [[i64; 4]; 8] = [
+        [3250, 12950, 12800, 0],
+        [13000, 48700, 48000, 0],
+        [6500, 16200, 128_000, 3200],
+        [0, 9600, 22400, 0],
+        [3250, 3250, 160_000, 3200],
+        [9750, 12950, 12800, 9600],
+        [3250, 9700, 12800, 0],
+        [3200, 9700, 9600, 3200],
+    ];
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut compiled = Fixture::compiled(driver);
+        for _ in 0..3 {
+            for (kind, (&expected, row)) in all.iter().zip(&one).enumerate() {
+                let kind = kind as i64;
+                let table = compiled.call("bisect_table", &[int(kind)]);
+                assert_eq!(
+                    compiled.call("searched_all", &[int(300), table]),
+                    int(expected),
+                    "searched_all(kind {kind}) {driver:?}"
+                );
+                for (&key, &expected) in [0, 1, 7, 3].iter().zip(row) {
+                    assert_eq!(
+                        compiled.call("searched_one", &[int(50), table, int(key)]),
+                        int(expected),
+                        "searched_one(kind {kind}, key {key}) {driver:?}"
+                    );
+                }
+            }
+            assert_eq!(compiled.call("searched_growing", &[int(300)]), int(739_416));
+            assert_eq!(compiled.call("searched_mixed", &[int(600)]), int(902_380));
+            assert_eq!(compiled.call("insorted", &[int(300)]), int(748_977));
+        }
+    }
+}
+
+/// `bisect.insort` and `insort_left` into an exact list run their trace body, not a `CALLG`
+/// step.
+#[test]
+fn insort_stays_in_the_trace() {
+    let mut fixture = Fixture::new(Driver::Threaded);
+    assert_eq!(fixture.call("insorted", &[int(300)]), int(748_977));
+    let traces = fixture.recorder().take_finished();
+    let trace = traces
+        .iter()
+        .find(|trace| {
+            calls(&trace.ir, jit::helpers::TRACE_NATIVE)
+                + calls(&trace.ir, jit::helpers::TRACE_NATIVE_DIRECT)
+                >= 2
+        })
+        .unwrap_or_else(|| panic!("an insort loop: {:?}", fixture.recorder().aborts()));
+    check_ir(&trace.ir);
+    assert!(!trace.ir.inst_refs().any(|r| trace.ir.op(r) == IrOp::CALLG));
 }
 
 /// `jn(parts)` with `jn = sep.join` and a list longer than the inline join takes runs the

@@ -49,31 +49,57 @@ pub fn value(rt: &Rt, number: Value) -> Option<f64> {
 }
 
 /// Where `bisect_left` (or, with `right`, `bisect_right`) inserts the float `item` into the
-/// sorted `items`, when every item the search probes is an exact float.
+/// sorted `items`, when every item the search probes is an exact float or an immediate int.
 ///
 /// `None` when a probe meets anything else: the caller's generic search decides (and runs
 /// whatever comparison Python defines). The probes are the textbook ones (`(lo + hi) // 2`),
 /// so unsorted input lands where CPython's search puts it.
 #[inline]
 pub fn bisect(items: &[Value], item: f64, right: bool) -> Option<usize> {
+    bisect_floats(items, item, right).or_else(|| bisect_numbers(items, item, right))
+}
+
+/// [`bisect`] when every item the search probes is an exact float; `None` otherwise.
+#[inline]
+pub fn bisect_floats(items: &[Value], item: f64, right: bool) -> Option<usize> {
     if right {
-        bisect_side::<true>(items, item)
+        bisect_side::<true, false>(items, item)
     } else {
-        bisect_side::<false>(items, item)
+        bisect_side::<false, false>(items, item)
     }
 }
 
-/// [`bisect`] for one side.
+/// [`bisect`] of a table whose probes met an int: the same probes again, ints included.
+#[cold]
+#[inline(never)]
+pub fn bisect_numbers(items: &[Value], item: f64, right: bool) -> Option<usize> {
+    if right {
+        bisect_side::<true, true>(items, item)
+    } else {
+        bisect_side::<false, true>(items, item)
+    }
+}
+
+/// [`bisect`] for one side, probing floats and (with `INTS`) immediate ints. The probes of a
+/// float table stay without the int test.
 #[inline(always)]
-fn bisect_side<const RIGHT: bool>(items: &[Value], item: f64) -> Option<usize> {
+fn bisect_side<const RIGHT: bool, const INTS: bool>(items: &[Value], item: f64) -> Option<usize> {
     // Equal and unordered items keep CPython's tests: the strict `<` of `bisect_left`, and
     // the negated `<` (not `>=`) of `bisect_right`, which is true for a NaN.
     #[expect(
         clippy::neg_cmp_op_on_partial_ord,
         reason = "`bisect_right` tests `not item < element`, which is true for a NaN"
     )]
+    // An immediate int (at most 47 bits) converts to the float that equals it, so the float
+    // comparison is Python's exact one between an int and a float.
     let advances = |element: Value| {
-        let element = element.is_float().then(|| element.as_f64())?;
+        let element = if element.is_float() {
+            element.as_f64()
+        } else if INTS && element.is_int() {
+            element.as_int() as f64
+        } else {
+            return None;
+        };
         Some(if RIGHT {
             !(item < element)
         } else {
