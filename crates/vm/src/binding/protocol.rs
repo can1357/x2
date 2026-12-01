@@ -539,6 +539,11 @@ struct GlobalCell {
     /// The dict's keys version when `index` was found; 0 when nothing is cached.
     keys_version: Cell<u32>,
     index: Cell<u32>,
+    /// The type (its bits; not traced) whose instances [`Global::get_for`] last resolved to
+    /// this cell's module, at the type version `owner_version` (0: none). Type versions are
+    /// never reused, so a freed type's bits cannot match again with its version.
+    owner_type: Cell<u64>,
+    owner_version: Cell<u32>,
 }
 
 // SAFETY: the three values are fixed at construction and reported.
@@ -579,10 +584,32 @@ impl Global {
         }
         // SAFETY: only `cell` stores under this key, and it stores a `GlobalCell`.
         let cell = unsafe { native::get_unchecked::<GlobalCell>(&held) };
+        // An instance of the type last resolved to the cell's module, at the same version:
+        // its MRO, hence its records, are the same.
+        let ty = rt.type_of(owner);
+        let version = ty.version.get();
+        let instance = Gc::<Type>::downcast(owner).is_none() && Gc::<Module>::downcast(owner).is_none();
+        if instance
+            && version != 0
+            && cell.owner_version.get() == version
+            && cell.owner_type.get() == ty.value(rt).to_bits()
+            && let Some(namespace) = Gc::<Dict>::exact(cell.dict)
+        {
+            let cached = cell.keys_version.get();
+            if cached != 0 && dict::keys_version(rt, namespace) == cached {
+                // SAFETY: as in `get`.
+                return Ok(unsafe { dict::value_at(namespace, cell.index.get()) });
+            }
+            return Self::refresh(rt, held);
+        }
         let Some((module, namespace)) = self.owning_module(rt, owner, cell.dict) else {
             return self.get(rt);
         };
         if cell.dict == namespace.value(rt) {
+            if instance && version != 0 {
+                cell.owner_type.set(ty.value(rt).to_bits());
+                cell.owner_version.set(version);
+            }
             let cached = cell.keys_version.get();
             if cached != 0 && dict::keys_version(rt, namespace) == cached {
                 // SAFETY: as in `get`.
@@ -685,7 +712,7 @@ impl Global {
                 None => Value::NONE,
             };
             let ty = record_type(rt, &GLOBAL_TYPE, "GlobalCell")?;
-            let cell = GlobalCell { module: held[0], dict, key, keys_version: Cell::new(0), index: Cell::new(0) };
+            let cell = GlobalCell { module: held[0], dict, key, keys_version: Cell::new(0), index: Cell::new(0), owner_type: Cell::new(0), owner_version: Cell::new(0) };
             let cell = native::alloc(rt, ty, cell)?;
             vm_mut(rt).set_state(&self.state, cell);
             Ok(cell)

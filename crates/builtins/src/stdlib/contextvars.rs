@@ -781,6 +781,17 @@ pub fn run_target(rt: &Rt, callee: Value) -> Option<Value> {
         .then_some(bound)
 }
 
+/// Whether `value` is `_contextvars.copy_context` itself (a caller may then copy the
+/// current context with [`copy_current`] instead of calling it).
+pub fn is_copy_context(value: Value) -> bool {
+    descr::native_def(value).is_some_and(|def| core::ptr::eq(def, &COPY_CONTEXT))
+}
+
+/// Whether the `contextvars.Context` `context` is entered (`Context.run` raises then).
+pub fn is_entered(rt: &Rt, context: Value) -> bool {
+    field(rt, context, ENTERED) == Value::TRUE
+}
+
 /// `Context.run`'s entry into `context` (not entered, [`run_target`]): returns the context
 /// current before, which [`run_exit`] restores.
 pub fn run_enter(vm: &mut VmThread, context: Value) -> Value {

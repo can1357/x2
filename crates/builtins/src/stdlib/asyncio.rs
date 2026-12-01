@@ -1034,6 +1034,9 @@ fn call_soon_stock(
     Ok(true)
 }
 
+/// `call_soon`, for the protocol lookup of a loop's method.
+static CALL_SOON_NAME: vm::binding::Name = vm::binding::Name::new("call_soon");
+
 /// `loop.call_soon(func[, arg][, context=ctx])`.
 fn call_soon(
     rt: &mut Rt,
@@ -1044,6 +1047,17 @@ fn call_soon(
 ) -> PyResult<()> {
     if call_soon_stock(rt, event_loop, func, arg, ctx)? {
         return Ok(());
+    }
+    // One lookup, as `loop.call_soon(...)` does it.
+    let found = vm::binding::protocol::method(rt, event_loop, &CALL_SOON_NAME)?;
+    if found.is(super::asyncio_::base_events::BaseEventLoop::PY_CALL_SOON) {
+        // The port's `BaseEventLoop.call_soon`, without binding a call.
+        let args = match arg {
+            Some(value) => tuple::from_slice(rt, &[value])?,
+            None => tuple::from_slice(rt, &[])?,
+        };
+        let context = ctx.unwrap_or(Value::NONE);
+        return super::asyncio_::base_events::BaseEventLoop::soon(rt, event_loop, func, args, context).map(drop);
     }
     let kwnames = if ctx.is_some() {
         helper(rt, H_CONTEXT_KWNAMES)
@@ -1056,7 +1070,7 @@ fn call_soon(
         args[count] = value;
         count += 1;
     }
-    call_attr(rt, event_loop, N_CALL_SOON, &args[..count], kwnames).map(drop)
+    found.call(rt, &args[..count], kwnames).map(drop)
 }
 
 /// `futures._get_loop`.

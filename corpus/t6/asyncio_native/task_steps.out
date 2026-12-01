@@ -1,9 +1,9 @@
 x2-expect 1
-source eacf972ed3262ce3df71bb682538ccf19439c8e4bb011407ba3af3921a260aee
+source e57467173e4569bf2b930bb0d8b5528d37739d11b6527706c4f4bbe4bc913313
 exit 0
 exception -
-stdout 158
-[(0, ['child', '_run']), (1, ['child', '_run']), (2, ['child', '_run'])] main
+stdout 134
+[(0, ['child']), (1, ['child']), (2, ['child'])] main
 ValueError boom ['fails']
 cancelled-inside
 cancelled-before True

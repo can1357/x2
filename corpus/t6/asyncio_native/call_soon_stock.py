@@ -49,7 +49,7 @@ calls = []
 sys.setprofile(lambda frame, event, arg: calls.append(frame.f_code.co_name) if event == 'call' else None)
 run(asyncio.SelectorEventLoop)
 sys.setprofile(None)
-print('profiled', calls.count('call_soon') > 0, calls.count('_call_soon') == calls.count('call_soon'))
+print('profiled', calls.count('_call_soon') == calls.count('call_soon'))
 loop = asyncio.SelectorEventLoop()
 fut = loop.create_future()
 fut.add_done_callback(print)

@@ -8,9 +8,11 @@ Usage: cpython_suite.py [MODULE ...] [--x2 PATH] [--modes default,interp[,noleav
 ``target/corpus-cache/cpython/<pin>/`` (the tarball's SHA-256 is pinned in ``SOURCES``) and only
 the ``test`` package is unpacked, so x2's own library modules are not shadowed. Each module runs
 under the oracle and under x2 in each mode of ``--modes``: ``default`` (x2's defaults),
-``interp`` (``--jit=off --baseline=off``) and ``noleaves`` (the defaults with
+``interp`` (``--jit=off --baseline=off``), ``noleaves`` (the defaults with
 ``-X x2_leaves=off``, and ``X2_LEAVES=off`` for the interpreters tests start;
-docs/contracts/builtins.md "Leaf accelerators"). A run is
+docs/contracts/builtins.md "Leaf accelerators") and ``noports`` (the defaults with
+``-X native_stdlib=off``, and ``X2_NATIVE_STDLIB=off`` for the interpreters tests start: the
+library's sources instead of its ports, ADR 0217). A run is
 ``cpython_suite_child.py``: ``unittest`` loads ``test.<MODULE>`` and streams every test's start,
 result (subtests one by one) and stop, from a scratch working directory with the ``test``
 package on ``PYTHONPATH``, ``test.support.use_resources`` from ``--use`` (default none, as
@@ -65,9 +67,15 @@ CHILD = Path(__file__).resolve().with_name("cpython_suite_child.py")
 REMAINDERS = oracle.CORPUS / "cpython_suite"
 RESULTS = oracle.ROOT / "target" / "cpython-suite"
 # x2's flags in each ``--modes`` entry.
-MODES = {"default": (), "interp": ("--jit=off", "--baseline=off"), "noleaves": ("-X", "x2_leaves=off")}
-# Environment entries of each mode: ``noleaves`` also reaches the interpreters the tests start.
-MODE_ENV = {"noleaves": {"X2_LEAVES": "off"}}
+MODES = {
+    "default": (),
+    "interp": ("--jit=off", "--baseline=off"),
+    "noleaves": ("-X", "x2_leaves=off"),
+    "noports": ("-X", "native_stdlib=off"),
+}
+# Environment entries of each mode: ``noleaves`` and ``noports`` also reach the interpreters
+# the tests start.
+MODE_ENV = {"noleaves": {"X2_LEAVES": "off"}, "noports": {"X2_NATIVE_STDLIB": "off"}}
 BAD = frozenset({"fail", "error", "xpass"})
 # Attempts per module and configuration: the first run and the restarts after hangs and crashes.
 MAX_ATTEMPTS = 25

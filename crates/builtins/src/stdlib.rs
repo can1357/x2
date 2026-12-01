@@ -15,6 +15,7 @@ pub mod abc;
 pub mod array;
 pub mod ast;
 pub mod asyncio;
+pub mod asyncio_;
 pub mod atexit;
 pub mod binascii;
 pub mod abc_;
@@ -223,6 +224,9 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     vm::import::register_port(vm, &threading::PORT);
     vm::import::register_port(vm, &queue::port::PORT);
     vm::import::register_port(vm, &weakrefset::PORT);
+    vm::import::register_port(vm, &asyncio_::events::PORT);
+    vm::import::register_port(vm, &asyncio_::base_events::PORT);
+    vm::import::register_port(vm, &asyncio_::runners::PORT);
     vm::import::register_port(vm, &multiprocessing::pool::PORT);
     vm::import::register_port(vm, &multiprocessing::popen_fork::PORT);
     vm::import::register_port(vm, &multiprocessing::util::PORT);

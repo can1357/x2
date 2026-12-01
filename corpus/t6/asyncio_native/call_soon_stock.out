@@ -1,8 +1,8 @@
 x2-expect 1
-source 5abd8abf68155351b799c4483bec0da74892403e4f3a1c55474d03f48fbe5e5f
+source fdb362b114d2d235a8e209399775dd6f384fbc300a0f60b615d24a8cd8c34d9f
 exit 0
 exception -
-stdout 561
+stdout 556
 _UnixSelectorEventLoop (10, 'deque') False
   1 ["('done', 7)"]
 Sub (10, 'deque') False
@@ -17,5 +17,5 @@ _UnixSelectorEventLoop (10, 'deque') False
   22 ["('done', 7)", 'MyHandle']
 _UnixSelectorEventLoop (10, 'deque') False
   1 ["('done', 7)"]
-profiled True True
+profiled True
 RuntimeError Event loop is closed

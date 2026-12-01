@@ -72,7 +72,7 @@ fn unsigned(rt: &Rt, this: Value, index: usize) -> usize {
     int::to_i64(field(rt, this, index)).expect("ring index") as usize
 }
 
-fn length(rt: &Rt, this: Value) -> usize {
+pub(super) fn length(rt: &Rt, this: Value) -> usize {
     unsigned(rt, this, LENGTH)
 }
 
@@ -294,7 +294,7 @@ fn appendleft(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
 fn pop(rt: &mut Rt, this: Value) -> PyResult<Value> {
     take(rt, this, End::Right)
 }
-fn popleft(rt: &mut Rt, this: Value) -> PyResult<Value> {
+pub(super) fn popleft(rt: &mut Rt, this: Value) -> PyResult<Value> {
     take(rt, this, End::Left)
 }
 
@@ -333,7 +333,7 @@ fn trace_len(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<P
     (args.is_empty() && names.is_none()).then(|| len(rt, this))
 }
 
-fn clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
+pub(super) fn clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
     if length(rt, this) != 0 {
         let values = list::from_slice(rt, &[])?;
         set(rt, this, STORAGE, values);

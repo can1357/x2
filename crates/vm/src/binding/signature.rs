@@ -129,6 +129,23 @@ pub fn bind<'a, const N: usize>(
         values[shift..].copy_from_slice(&args[..given]);
         return Ok(Bound { params: values, rest: &[], keywords: Value::NONE });
     }
+    // No keywords, every positional parameter passed, the rest collected by `*args` or
+    // absent, and the keyword-only parameters all defaulted (`call_soon(callback, *args,
+    // context=None)` called as `call_soon(cb, x)`).
+    if keywords == 0
+        && positional >= argcount
+        && (positional == argcount || signature.var_positional)
+        && !signature.var_keyword
+        && (argcount..N).all(|index| signature.has_default(index))
+    {
+        let mut values = [Value::MISSING; N];
+        if shift == 1 {
+            values[0] = receiver;
+        }
+        values[shift..argcount].copy_from_slice(&args[..argcount - shift]);
+        let rest = &args[argcount - shift..given];
+        return Ok(Bound { params: values, rest, keywords: Value::NONE });
+    }
     let mut values = [Value::UNBOUND; N];
     if shift == 1 {
         values[0] = receiver;

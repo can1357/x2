@@ -506,6 +506,28 @@ Ports (roadmap "Phase 3"):
   is the upstream class, precompiled; `ref` is `_weakref.ref` and `GenericAlias` the native
   type `types` re-exports, so neither it nor `threading` (`_dangling = WeakSet()`) imports
   `types` (`queue` does: `_PySimpleQueue`'s class body reads `types.GenericAlias`).
+- `asyncio` (`stdlib/asyncio_.rs` and `stdlib/asyncio_/`, one port per submodule, members in
+  `stdlib/asyncio_/<module>/members.py`), roadmap 3.19. `asyncio.events`: `Handle`,
+  `_ThreadSafeHandle` and `TimerHandle` (upstream `__slots__`), `AbstractServer`,
+  `AbstractEventLoop`, the policies, `_RunningLoop` and the module functions are Rust;
+  `get_event_loop_policy`/`set_event_loop_policy` (their `warnings._deprecated` counts the
+  Python frame) and every coroutine method are precompiled, the classes take the latter from
+  the members' holder classes. `asyncio.base_events`: `BaseEventLoop`'s loop core
+  (`call_soon`, `call_later`, `call_at`, `call_soon_threadsafe`, `_run_once`, `run_forever`,
+  `run_until_complete`, `stop`, `close`, the task factory, the async-generator hooks, the
+  handler and debug accessors), `_format_handle`, `_format_pipe` and
+  `_run_until_complete_cb` are Rust over upstream's attributes (`_ready` a `deque`,
+  `_scheduled` a `heapq` list); the coroutine methods, `__del__`, `_do_shutdown`,
+  `default_exception_handler`, `call_exception_handler`, `Server`,
+  `_SendfileFallbackProtocol` and the address helpers are precompiled. `asyncio.runners`:
+  `Runner` (but `Runner.run`, which defines a coroutine function), `run` and
+  `_cancel_all_tasks` are Rust, `_State` precompiled. Every `self.method()` and module global
+  of the source goes through the protocol, so subclasses, patched globals and a fresh
+  `asyncio` next to the cached one behave as the source; a handle's debug
+  `_source_traceback` starts at the innermost Python frame (the natives have none to drop).
+  `_asyncio` schedules callbacks through the port's `call_soon` without a call when the loop's
+  `call_soon` is it. `tests/stdlib_asyncio_port.rs` compares a report with and without the
+  ports; `corpus/tools/cpython_suite.py --modes noports` runs `test_asyncio` from source.
 
 ### `shutil`
 

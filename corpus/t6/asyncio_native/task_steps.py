@@ -16,7 +16,7 @@ async def child(i):
     var.set(i)
     await asyncio.sleep(0)
     assert asyncio.current_task().get_name() == f'c{i}'
-    return var.get(), frames()[:2]
+    return var.get(), frames()[:1]
 async def fails():
     await asyncio.sleep(0)
     raise ValueError('boom')

@@ -40,6 +40,21 @@ pub fn deque_append(rt: &mut Rt, this: Value, value: Value) -> PyResult<()> {
     deque::append_value(rt, this, value)
 }
 
+/// `len(deque)` of an exact `collections.deque`.
+pub fn deque_len(rt: &Rt, this: Value) -> usize {
+    deque::length(rt, this)
+}
+
+/// `deque.popleft()` on an exact `collections.deque`, without a method call.
+pub fn deque_popleft(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    deque::popleft(rt, this)
+}
+
+/// `deque.clear()` on an exact `collections.deque`, without a method call.
+pub fn deque_clear(rt: &mut Rt, this: Value) -> PyResult<()> {
+    deque::clear(rt, this).map(drop)
+}
+
 /// Creates `_collections`; the importer invokes this lazily.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     let module = crate::module::new(vm, "_collections")?;
