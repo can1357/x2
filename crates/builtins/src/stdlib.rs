@@ -227,6 +227,8 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     vm::import::register_port(vm, &asyncio_::events::PORT);
     vm::import::register_port(vm, &asyncio_::base_events::PORT);
     vm::import::register_port(vm, &asyncio_::runners::PORT);
+    vm::import::register_port(vm, &asyncio_::selector_events::PORT);
+    vm::import::register_port(vm, &asyncio_::unix_events::PORT);
     vm::import::register_port(vm, &multiprocessing::pool::PORT);
     vm::import::register_port(vm, &multiprocessing::popen_fork::PORT);
     vm::import::register_port(vm, &multiprocessing::util::PORT);

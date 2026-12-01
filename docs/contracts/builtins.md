@@ -521,9 +521,20 @@ Ports (roadmap "Phase 3"):
   `default_exception_handler`, `call_exception_handler`, `Server`,
   `_SendfileFallbackProtocol` and the address helpers are precompiled. `asyncio.runners`:
   `Runner` (but `Runner.run`, which defines a coroutine function), `run` and
-  `_cancel_all_tasks` are Rust, `_State` precompiled. Every `self.method()` and module global
-  of the source goes through the protocol, so subclasses, patched globals and a fresh
-  `asyncio` next to the cached one behave as the source; a handle's debug
+  `_cancel_all_tasks` are Rust, `_State` precompiled. `asyncio.selector_events`:
+  `BaseSelectorEventLoop`'s constructor, self-pipe, selector registration (`_add_reader`,
+  `_remove_reader`, `_add_writer`, `_remove_writer`, `add_*`, `remove_*`), `_process_events`,
+  `_ensure_fd_no_transport`, `close` and transport factories are Rust; the `sock_*`
+  coroutines with their callbacks, the server side, `_make_ssl_transport`,
+  `_test_selector_event` and the transport classes are precompiled. `asyncio.unix_events`:
+  `_UnixSelectorEventLoop`'s constructor, `close`, signal dispatch (`_process_self_data`,
+  `_handle_signal`, `_check_signal`), pipe transport factories and
+  `_child_watcher_callback`, and `_UnixDefaultEventLoopPolicy` are Rust;
+  `add_signal_handler`, `remove_signal_handler`, the coroutines, `_stop_serving`, the module
+  functions and the transport and child-watcher classes are precompiled. Every
+  `self.method()` and module global of the source goes through the protocol, so subclasses,
+  patched globals and a fresh `asyncio` next to the cached one behave as the source; a
+  handle's debug
   `_source_traceback` starts at the innermost Python frame (the natives have none to drop).
   `_asyncio` schedules callbacks through the port's `call_soon` without a call when the loop's
   `call_soon` is it. `tests/stdlib_asyncio_port.rs` compares a report with and without the

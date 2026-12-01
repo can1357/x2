@@ -1,7 +1,7 @@
-//! The `asyncio.events`, `asyncio.base_events` and `asyncio.runners` ports against their
-//! sources.
+//! The `asyncio.events`, `asyncio.base_events`, `asyncio.runners`, `asyncio.selector_events`
+//! and `asyncio.unix_events` ports against their sources.
 //!
-//! One program records the three modules' surfaces (every name in namespace order with its
+//! One program records the five modules' surfaces (every name in namespace order with its
 //! kind, the classes with their bases, namespaces, docstrings and coroutine methods,
 //! `__all__`), handles (`repr`, ordering, hashing, cancelling, `_ThreadSafeHandle`), a loop's
 //! scheduling (`call_soon` order, `call_later`/`call_at` timers, cancelled timers and the
@@ -9,7 +9,9 @@
 //! and a stopped loop), exception handlers and their contexts, debug mode (source tracebacks
 //! and the slow-callback warning), task factories, a subclass overriding `call_soon` and
 //! `_run_once`, `AbstractEventLoop`'s abstract methods, the policies, `asyncio.run`,
-//! `Runner`, the async-generator hooks with `shutdown_asyncgens`, and a fresh `asyncio`
+//! `Runner`, selector registration and the self-pipe (readers, writers, socket coroutines,
+//! signal handlers, read pipes, a loopback stream echo), loop subclasses, the
+//! async-generator hooks with `shutdown_asyncgens`, and a fresh `asyncio`
 //! imported next to the cached one. It runs once with the ports and once with
 //! `-X native_stdlib=off`; the records must be equal.
 //!
@@ -23,6 +25,8 @@ const REPORT: &str = r#"
 import builtins, sys, inspect, logging, warnings
 import asyncio
 import asyncio.events as events, asyncio.base_events as base_events, asyncio.runners as runners
+import asyncio.selector_events as selector_events, asyncio.unix_events as unix_events
+import os, signal, socket
 
 out = []
 def note(*parts):
@@ -63,7 +67,7 @@ def surface(module):
                  getattr(value, '__firstlineno__', None), getattr(value, '__static_attributes__', None),
                  getattr(value, '__slots__', None))
 
-for module in (events, base_events, runners):
+for module in (events, base_events, runners, selector_events, unix_events):
     surface(module)
 note('package', asyncio.BaseEventLoop is base_events.BaseEventLoop, asyncio.Handle is events.Handle,
      asyncio.run is runners.run, asyncio.get_event_loop is events.get_event_loop,
@@ -198,6 +202,82 @@ abstract = Abstract()
 attempt('abstract run', lambda: abstract.run_forever())
 attempt('abstract call_soon', lambda: abstract.call_soon(callback))
 note('abstract coroutine', inspect.iscoroutinefunction(abstract.getaddrinfo), inspect.iscoroutine(abstract.shutdown_asyncgens().close()))
+
+# Selector registration, the self-pipe, sockets, signals and pipes.
+sel = asyncio.new_event_loop()
+note('selector loop', type(sel).__name__, type(sel).__mro__[1].__name__, sel._internal_fds, type(sel._selector).__name__,
+     len(sel._selector.get_map()), type(sel._transports).__name__)
+left, right = socket.socketpair()
+left.setblocking(False)
+right.setblocking(False)
+got = []
+def on_read():
+    got.append(left.recv(100))
+    sel.remove_reader(left)
+    sel.stop()
+sel.add_reader(left, on_read)
+right.send(b'ping')
+sel.run_forever()
+writes = []
+sel.add_writer(right.fileno(), lambda: (writes.append('w'), sel.remove_writer(right.fileno()), sel.stop()))
+sel.run_forever()
+note('io', got, writes, sel.remove_reader(left), sel.remove_writer(right), len(sel._selector.get_map()))
+class NoFd:
+    def __repr__(self):
+        return '<no fd>'
+attempt('bad fd', lambda: sel.add_reader(NoFd(), callback))
+async def socks():
+    await sel.sock_sendall(right, b'data')
+    return await sel.sock_recv(left, 10)
+note('sock', sel.run_until_complete(socks()))
+fired = []
+sel.add_signal_handler(signal.SIGUSR1, lambda: (fired.append('usr1'), sel.stop()))
+attempt('bad signal', lambda: sel.add_signal_handler(1000, callback))
+attempt('signal type', lambda: sel.add_signal_handler('x', callback))
+os.kill(os.getpid(), signal.SIGUSR1)
+sel.run_forever()
+note('signal', fired, sel.remove_signal_handler(signal.SIGUSR1), sel.remove_signal_handler(signal.SIGUSR1), list(sel._signal_handlers))
+rfd, wfd = os.pipe()
+class Reader(asyncio.Protocol):
+    def data_received(self, data):
+        got.append(data)
+        sel.stop()
+transport, protocol = sel.run_until_complete(sel.connect_read_pipe(Reader, os.fdopen(rfd, 'rb', 0)))
+os.write(wfd, b'piped')
+sel.run_forever()
+note('pipe', got[-1], type(transport).__name__, transport.is_reading())
+transport.close()
+os.close(wfd)
+async def echo_round():
+    async def handle(reader, writer):
+        writer.write(await reader.read(100))
+        await writer.drain()
+        writer.close()
+    server = await asyncio.start_server(handle, '127.0.0.1', 0)
+    port = server.sockets[0].getsockname()[1]
+    reader, writer = await asyncio.open_connection('127.0.0.1', port)
+    writer.write(b'echo')
+    await writer.drain()
+    data = await reader.read(100)
+    writer.close()
+    await writer.wait_closed()
+    server.close()
+    await server.wait_closed()
+    return data, type(writer.transport).__name__
+note('streams', sel.run_until_complete(echo_round()))
+left.close()
+right.close()
+sel.close()
+note('closed selector', sel._selector, sel._ssock, sel._csock, sel._internal_fds, sel.is_closed())
+class Sub(asyncio.SelectorEventLoop):
+    def _process_events(self, event_list):
+        Sub.seen = getattr(Sub, 'seen', 0) + 1
+        super()._process_events(event_list)
+sub = Sub()
+note('sub', sub.run_until_complete(double(2)), Sub.seen > 0, isinstance(sub, unix_events._UnixSelectorEventLoop))
+sub.close()
+note('aliases', asyncio.SelectorEventLoop is unix_events._UnixSelectorEventLoop, asyncio.EventLoop is asyncio.SelectorEventLoop,
+     unix_events._DefaultEventLoopPolicy._loop_factory is unix_events._UnixSelectorEventLoop)
 
 # Policies.
 policy = events._get_event_loop_policy()

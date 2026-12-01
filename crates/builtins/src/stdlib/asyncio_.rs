@@ -6,4 +6,6 @@
 pub(crate) mod base_events;
 pub(crate) mod events;
 pub(crate) mod runners;
+pub(crate) mod selector_events;
+pub(crate) mod unix_events;
 mod support;
