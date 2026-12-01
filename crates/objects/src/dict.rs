@@ -989,6 +989,43 @@ fn allocate_table(
     }
 }
 
+/// Resizes the private table buffer of `owner` (dense, not inline) for `slots` buckets of
+/// `width` bytes and entries of `words` words, keeping its metadata and live entries in
+/// front: returns the entries and buckets, as [`allocate_table`] does. The flags and
+/// buckets are uninitialized; the old table stays readable until it is replaced.
+fn grow_table(
+    rt: &mut Rt,
+    owner: Gc<Dict>,
+    slots: usize,
+    words: usize,
+    width: usize,
+) -> PyResult<(NonNull<Value>, NonNull<u8>)> {
+    // Bounds the arithmetic as in `allocate_table`.
+    if slots > isize::MAX as usize / (3 * size_of::<Value>() + 9) {
+        return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
+    }
+    let entry_bytes = entry_capacity(slots) * words * size_of::<Value>();
+    let metadata = if owner.has_embedded_table() { 0 } else { size_of::<Table>() };
+    // The buffer starts with the detached metadata, if any, then the entries (the layout
+    // `allocate_table` chose from the same physical class).
+    let start = owner.entries().cast::<u8>().wrapping_sub(metadata);
+    let keep = metadata + owner.used() * words * size_of::<Value>();
+    // SAFETY: `start` is the heap buffer the dict reports from its trace, holding the
+    // metadata and `used` initialized entries; the dict keeps it alive across the resize.
+    let storage = unsafe {
+        rt.resize_heap_buffer::<u8>(
+            NonNull::new_unchecked(start),
+            keep,
+            metadata + entry_bytes + index::storage_bytes(slots, width),
+        )?
+    };
+    // SAFETY: optional aligned metadata, entries, flags and buckets fit this buffer.
+    unsafe {
+        let entries = storage.add(metadata);
+        Ok((entries.cast(), entries.add(entry_bytes + slots)))
+    }
+}
+
 /// Clones the index, flags and ordered entries into one ordinary private buffer. The
 /// target is either empty (copy/update) or the inline source itself (materialization).
 /// Preserve all bucket and entry positions so a previously resolved deletion remains valid.
@@ -1085,7 +1122,23 @@ fn rebuild_ordered(
         && slots == dict.slots()
         && general == dict.general()
         && !dict.entries().is_null();
-    let (entries, indices) = if in_place {
+    // Dense growth (every entry live, none skipped: a dict filled without deletions)
+    // resizes the buffer instead, keeping the entries where they are. A large buffer grows
+    // in place within the address space it reserved: no entry is copied and no old buffer
+    // is left for a major collection to find. Otherwise the live prefix moves to a buffer
+    // that reserves room for the next growths, and the old one goes with the next minor.
+    let grown = !in_place
+        && !dict.inline()
+        && moved.is_none()
+        && general == dict.general()
+        && slots > dict.slots()
+        && dict.slots() >= GROW_IN_PLACE_SLOTS
+        && !dict.entries().is_null()
+        && dict.first() == 0
+        && dict.entries_len() == dict.used();
+    let (entries, indices) = if grown {
+        grow_table(rt, dict, slots, words, width)?
+    } else if in_place {
         // SAFETY: the published buffer is non-null and has room for `cap` entries of
         // `words` words followed by the dependency flags and the index.
         unsafe {
@@ -1100,7 +1153,9 @@ fn rebuild_ordered(
     let old_len = dict.entries_len();
     let head = dict.first();
     let used = dict.used();
-    let live = if !dict.inline()
+    let live = if grown {
+        used
+    } else if !dict.inline()
         && moved.is_none()
         && general == dict.general()
         && old_len.checked_sub(head) == Some(used)
@@ -3202,6 +3257,14 @@ fn insert_absent_slow(
     }
     Ok(())
 }
+
+/// Buckets from which a dense table grows by resizing its buffer ([`grow_table`]): from
+/// 2**19 a growth copies over 8 MiB of entries, which dominates its cost, so growing in
+/// place pays. A smaller table keeps the allocate-and-copy path: its copy is cheap, and a
+/// buffer allocated afresh reuses the resident pages of freed ones (the large-object cache)
+/// where growing in place would touch fresh pages and move collections; in a loop that
+/// builds a 120,000-entry dict (2**18 buckets) that cost more than the copy saved.
+const GROW_IN_PLACE_SLOTS: usize = 1 << 19;
 
 /// Size a compacted table for the live entries plus amortized growth room.
 fn growth_slots(rt: &mut Rt, live: usize) -> PyResult<usize> {

@@ -71,7 +71,12 @@ are independent of the flags.
 Materializing compact values or widening string entries for the first general key
 does not by itself double the bucket count: an existing bucket count that can
 hold the live entries plus the insertion is sufficient. Full tables retain the
-ordinary amortized growth policy.
+ordinary amortized growth policy. A full private table of at least 2**19 buckets (over 8 MiB of entries) whose
+entries are all live and none skipped (filled without deletions) grows by resizing its one buffer
+(`Rt::resize_heap_buffer`): entries keep their offsets, so a large buffer that grows within
+its reserved address space copies nothing and leaves no old buffer behind; otherwise the live
+entries move once to a buffer reserving room for later growth, and the old one dies at the
+next minor collection. Only the flags and buckets are rebuilt.
 
 A compact literal's first JS symbol property detaches its ordered key/probe table, not
 its string values. The table holds **all** keys in Python insertion order and the
