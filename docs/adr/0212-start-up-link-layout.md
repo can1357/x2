@@ -74,10 +74,15 @@ are part of each time (start-up analysis of the HEAD binary, Apple M4 Max, macOS
      page open per thread, two on x86-64, where an instruction can straddle a page boundary;
      it keeps the program from installing SIGSEGV/SIGBUS handlers or blocking those signals),
      runs `--version`, `-S empty.py`, `empty.py`, `hello.py`, `empty.js`,
-     `hello.js` and `hello.ts`, then the JIT workloads `tools/startup_order/workloads/jit.py` and
-     `jit.js` (a process's first root and side traces), maps the addresses to functions with
-     `nm` and writes the list: the start-up block, then what a first trace compile adds (the
-     recorder, optimizer, assembler and installer). A callee that sits on its caller's page is
+     `hello.js` and `hello.ts`, then the JIT workloads in `tools/startup_order/workloads/`:
+     `compile.py` (one small integer loop, a typical first compile), `jit.py` (root and side
+     traces, baseline-compiled functions) and their JavaScript twins, each also with
+     `--jit=off --baseline=off`. It maps the addresses to functions with `nm`; a workload's
+     compilation set is what it enters that its JIT-off run does not (recorder, optimizer,
+     assembler, baseline compiler, installers, what compiled code calls). The list is a sequence
+     of blocks arranged so that Python start-up, JavaScript start-up, each language's first
+     compile (`compile.py`, `compile.js`) and JavaScript's compilations each occupy one
+     contiguous range (the block order is in `generate.py`'s docstring). A callee that sits on its caller's page is
      not seen, so entries of the existing list whose page the run touched are kept, each after
      the first traced function on its page: regenerate with a binary linked with the current
      list (twice after large changes).
@@ -87,6 +92,20 @@ are part of each time (start-up analysis of the HEAD binary, Apple M4 Max, macOS
      (≈50% fewer, by simulation over the HEAD symbol sizes). Faults are not most of the cost: with
      the whole text section mapped in advance (`madvise(MADV_WILLNEED)` before `main`) the first
      compile still takes ≈410 µs with 9–18 faults.
+   - **First compile, by block.** A process's first trace compile (a small integer loop, measured in-process with `_x2.instructions()` and `getrusage`) on a later HEAD:
+     2.2 M instructions, 125 faults; with the whole text mapped in advance, 1.6 M and 20. The
+     text pages it touches beyond a JIT-on run that compiles nothing: 97 on HEAD, 71 with the
+     first-entry list, 57 with the blocks (by simulation over the HEAD binary's symbol sizes and
+     the tracer's page entries); its functions total 622 KiB, 39 pages, the floor. An explicit
+     baseline compile (`_jit.compile_baseline`): 30 → 25 pages, 7 of them its introspection entry,
+     which no workload runs. Expected: the first compile's ≈125 faults → ≈85, ≈0.3 M fewer
+     instructions [INFERENCE].
+   - **Fresh code pages are not worth more.** Across the first compile, `mincore` of `x2`'s
+     anonymous mappings shows one new resident page in each JIT reservation (the 16 MiB baseline
+     and 32 MiB trace regions): two faults. A larger first mapping, a pre-touched `MAP_JIT`
+     range or one region for both tiers would save at most those two (≈2 µs). The other
+     ≈18 non-text faults of the first compile are in memory the JIT allocates through `malloc`
+     and the GC heap, outside the link layout.
    - **No pre-fault of the JIT's code.** A background thread that maps the JIT range when a
      loop reaches half its hot threshold was measured on a C model (60 text pages): starting the
      thread costs the caller ≈10 µs, and with less than ≈100 µs between the start and the main
