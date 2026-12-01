@@ -777,6 +777,9 @@ code a connection → ≤ 4 µs. After P1 item 4. Waits for T6 (`stdlib/socket*`
   time is `enum`'s `_convert_` and `_ssl`, which a port of the module body does not reduce
   (measured: no gain without the JIT, and the port's native `_convert_` filters let the JIT
   trace the conversion loops at import).
+- Status (awaiting build): `encodings.aliases` ported as data (docs/contracts/builtins.md,
+  "`encodings.aliases`"): its dict is built from a static table, for every first
+  `codecs.lookup` of a codec not yet loaded.
 
 **3.14 `threading`, `queue`.** Import 387 → ≤ 80 µs; `Event`/`Condition` round 845 → ≤ 300 ns.
 Waits for T6 (`stdlib/thread.rs`); owner PoolsPickleGil.

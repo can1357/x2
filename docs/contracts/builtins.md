@@ -608,6 +608,14 @@ without the port.
 `tests/stdlib_http_port.rs` compares one report of the four modules with and without the
 ports.
 
+### `encodings.aliases`
+
+`crates/builtins/src/stdlib/encodings_aliases.rs` builds the module's one global, `aliases`,
+from a static table of the source's 396 entries in the source's order (the 101 codec names
+are one string each, as the source's constants are). `codecs.lookup` of a codec not yet loaded
+imports the module; the port skips loading the compiled dict literal and running it.
+`tests/stdlib_encodings_aliases_port.rs` compares the module with and without the port.
+
 ## `_socket` and `select` (ADR 0032)
 
 `crates/builtins/src/stdlib/socket.rs` (+ `socket/{address,constants,message,object,resolver}.rs`),

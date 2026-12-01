@@ -32,6 +32,7 @@ pub mod collections_abc;
 mod compression;
 pub mod contextvars;
 pub mod csv;
+pub mod encodings_aliases;
 pub mod enum_;
 #[cfg(not(target_os = "emscripten"))]
 pub mod ctypes;
@@ -165,6 +166,7 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     vm::import::register_port(vm, &abc_::PORT);
     vm::import::register_port(vm, &collections_::PORT);
     vm::import::register_port(vm, &collections_abc::PORT);
+    vm::import::register_port(vm, &encodings_aliases::PORT);
     vm::import::register_port(vm, &enum_::PORT);
     vm::import::register_port(vm, &functools_::PORT);
     vm::import::register_port(vm, &genericpath_::PORT);

@@ -103,9 +103,71 @@ impl Listing {
         Ok(Self { bytes: bytes.into_boxed_slice(), ends: ends.into_boxed_slice() })
     }
 
-    /// Reads `directory` (`opendir`/`readdir`).
+    /// Reads `directory` with `__getdirentries64` into one buffer, the records `readdir` reads:
+    /// the same names in the same order (it skips the entries without an inode and whiteouts,
+    /// as `opendir(…, DTF_HIDEW)` does), without `opendir`'s own reading of the directory. A
+    /// union mount goes through `readdir` ([`Self::read_stream`]), which also drops repeated
+    /// names there.
     #[cfg(target_os = "macos")]
     fn read(directory: &Path) -> io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        /// `DT_WHT` (`<sys/dirent.h>`): a union mount's whiteout, which `readdir` hides.
+        const DT_WHT: u8 = 14;
+        unsafe extern "C" {
+            /// libSystem's `getdirentries64` entry, which `readdir` calls.
+            fn __getdirentries64(fd: libc::c_int, buf: *mut libc::c_char, bufsize: libc::size_t, basep: *mut libc::off_t) -> libc::ssize_t;
+        }
+        let path = CString::new(directory.as_os_str().as_encoded_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: `path` is NUL-terminated.
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just opened and is owned here.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: a zeroed `statfs` is a valid output buffer.
+        let mut fs: libc::statfs = unsafe { core::mem::zeroed() };
+        // SAFETY: `fd` is open; `fs` is writable.
+        if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut fs) } == 0 && fs.f_flags & libc::MNT_UNION as u32 != 0 {
+            return Self::read_stream(directory);
+        }
+        let mut buffer = vec![0_u8; 64 * 1024];
+        let mut listing = Builder::default();
+        let mut base: libc::off_t = 0;
+        loop {
+            // SAFETY: `buffer` is writable for its length; the kernel fills whole records.
+            let filled = unsafe { __getdirentries64(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), &mut base) };
+            if filled < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if filled == 0 {
+                break;
+            }
+            let filled = usize::try_from(filled).expect("positive");
+            let mut at = 0;
+            // `struct dirent` (64-bit inodes): d_ino (8), d_seekoff (8), d_reclen (2), d_namlen (2),
+            // d_type (1), d_name.
+            while at + 21 <= filled {
+                let length = usize::from(u16::from_ne_bytes([buffer[at + 16], buffer[at + 17]]));
+                let name_length = usize::from(u16::from_ne_bytes([buffer[at + 18], buffer[at + 19]]));
+                if length < 21 || at + length > filled || 21 + name_length > length {
+                    return Err(io::Error::from(io::ErrorKind::InvalidData));
+                }
+                let inode = u64::from_ne_bytes(buffer[at..at + 8].try_into().expect("eight bytes"));
+                if inode != 0 && buffer[at + 20] != DT_WHT {
+                    listing.push(&buffer[at + 21..at + 21 + name_length])?;
+                }
+                at += length;
+            }
+        }
+        Ok(listing.finish())
+    }
+
+    /// Reads `directory` with `opendir`/`readdir`: for a union mount, where `readdir` drops the
+    /// names a lower layer repeats.
+    #[cfg(target_os = "macos")]
+    fn read_stream(directory: &Path) -> io::Result<Self> {
         let path = CString::new(directory.as_os_str().as_encoded_bytes())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         // SAFETY: `path` is NUL-terminated.
@@ -299,6 +361,34 @@ mod tests {
         let now = Stamp::of(&fs::metadata(&directory).unwrap());
         let fresh = list(&directory, Some(now)).unwrap();
         assert!(!std::sync::Arc::ptr_eq(&fresh, &list(&directory, Some(now)).unwrap()));
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The listing has the names `readdir` gives (`std::fs::read_dir`), in its order, byte for
+    /// byte: many entries (several reads), long and non-ASCII names, subdirectories.
+    #[test]
+    fn listings_match_readdir() {
+        let directory = std::env::temp_dir().join(format!("x2-listing-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir(&directory).unwrap();
+        for index in 0..700 {
+            let name = match index % 4 {
+                0 => format!("module_{index}.py"),
+                1 => format!("{}_{index}", "x".repeat(200)),
+                2 => format!("caf\u{e9}_{index}.py"),
+                _ => format!("package_{index}"),
+            };
+            if index % 4 == 3 {
+                fs::create_dir(directory.join(name)).unwrap();
+            } else {
+                fs::write(directory.join(name), "").unwrap();
+            }
+        }
+        let expected: Vec<Vec<u8>> =
+            fs::read_dir(&directory).unwrap().map(|entry| entry.unwrap().file_name().as_encoded_bytes().to_vec()).collect();
+        let listing = super::Listing::read(&directory).unwrap();
+        let names: Vec<Vec<u8>> = listing.names().map(<[u8]>::to_vec).collect();
+        assert_eq!(names, expected);
         fs::remove_dir_all(&directory).unwrap();
     }
 
