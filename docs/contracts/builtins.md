@@ -710,7 +710,9 @@ Files: `crates/builtins/src/stdlib/{unicodedata,json,csv,cmath,statistics,queue}
   is one of this module's two escapers (CPython's `fast_encode`), otherwise calls it.
   Errors carry CPython's `when serializing …` notes; recursion is bounded by
   `Rt::check_native_stack`. `JSONDecodeError` is built by importing `json.decoder`.
-  `_json.decode` has a trace body for a scanner without hooks or
+  A list or tuple's runs of immediates (finite floats, ints, `None`, bools), and nested
+  lists and tuples of only those while the markers are still private, are written without
+  the per-item dispatch. `_json.decode` has a trace body for a scanner without hooks or
   custom number parsers; an error or a `parse_constant` name declines it (before anything
   observable) and the interpreter's call raises CPython's error. A whole-document decode of
   an indented one-byte document first maps its whitespace (`objects::json::Blanks`, one bit

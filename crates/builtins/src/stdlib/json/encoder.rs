@@ -193,6 +193,7 @@ impl Encode {
     }
 
     /// Writes the separator between items at `level` (with its newline indent when indented).
+    #[inline(always)]
     fn write_item_separator(&mut self, level: usize) {
         self.item_separator.write(&mut self.out);
         if self.indented() {
@@ -414,6 +415,17 @@ impl Encode {
         }
         let mut index = 0;
         while index < length() {
+            // A run of immediates runs no Python code, so their storage is read in place.
+            let run = match items {
+                // SAFETY: nothing below runs Python code or allocates on the heap, so the
+                // list's storage stays as it is while the slice is read.
+                Some(items) => self.immediates(unsafe { list::items_slice(&items) }, index, level),
+                None => self.immediates(tuple::as_slice(&fixed.expect("tuple")), index, level),
+            };
+            if run != index {
+                index = run;
+                continue;
+            }
             // A list may shrink while its items run Python code; the loop re-reads its size.
             let item = match items {
                 Some(items) => match list::item_at(items, index) {
@@ -442,6 +454,53 @@ impl Encode {
         }
         self.out.byte(b']');
         Ok(())
+    }
+
+    /// Writes the items of `items` from `index` on, each after its separator, while they are
+    /// immediates whose encoding runs no Python code: finite floats, ints, `None` and the
+    /// bools. Returns the index of the first other item, or the length.
+    #[inline]
+    fn immediates(&mut self, items: &[Value], mut index: usize, level: usize) -> usize {
+        if !self.indented()
+            && let Some(separator) = self.item_separator.short
+            && let Output::Utf8(out) = &mut self.out
+        {
+            let (pair, len) = match separator {
+                (first, Some(second)) => ([first, second], 2),
+                (first, None) => ([first, 0], 1),
+            };
+            let nested = self.markers.is_none() || self.lazy.is_some();
+            return immediates_into(out, &mut self.numbers, &pair[..len], items, index, nested, 0);
+        }
+        while let Some(&item) = items.get(index) {
+            let literal: &[u8] = if item.is_none() {
+                b"null"
+            } else if item == Value::TRUE {
+                b"true"
+            } else if item == Value::FALSE {
+                b"false"
+            } else {
+                b""
+            };
+            let finite_float = item.is_float() && item.as_f64().is_finite();
+            if literal.is_empty() && !finite_float && !item.is_int() {
+                break;
+            }
+            if index != 0 {
+                self.write_item_separator(level);
+            }
+            if finite_float {
+                self.write_float(item.as_f64());
+            } else if item.is_int() {
+                let mut buffer = [0_u8; 20];
+                self.out
+                    .ascii(objects::json::format_i64(item.as_int(), &mut buffer));
+            } else {
+                self.out.ascii(literal);
+            }
+            index += 1;
+        }
+        index
     }
 
     /// `encoder_listencode_dict`.
@@ -559,6 +618,92 @@ impl Encode {
         }
         Ok(())
     }
+}
+
+/// How deep [`immediates_into`] encodes lists and tuples of immediates in line.
+const NESTED_IMMEDIATES: usize = 4;
+
+/// [`Encode::immediates`] into UTF-8 output without indentation, with a one- or
+/// two-byte item `separator`: one capacity check per item. With `nested`, an exact list or
+/// tuple (up to [`NESTED_IMMEDIATES`] deep) whose items are all such immediates is written in
+/// line too: it cannot hold a container already being encoded, and while no Python code has
+/// run (the markers are lazy or absent) its marker would be gone before anything could see
+/// it.
+fn immediates_into(
+    out: &mut objects::json::Text,
+    numbers: &mut objects::json::NumberSpellings,
+    separator: &[u8],
+    items: &[Value],
+    mut index: usize,
+    nested: bool,
+    depth: usize,
+) -> usize {
+    while let Some(&item) = items.get(index) {
+        let mut buffer = [0_u8; 20];
+        let spelling: &[u8] = if item.is_float() {
+            let number = item.as_f64();
+            if !number.is_finite() {
+                break;
+            }
+            if numbers.enabled() {
+                numbers.get(number, |n, dst| {
+                    float::with_repr(n, |text| {
+                        dst[..text.len()].copy_from_slice(text.as_bytes());
+                        text.len()
+                    })
+                })
+            } else {
+                // A document of distinct floats: formatted where it is written.
+                if index != 0 {
+                    out.ascii(separator);
+                }
+                float::with_repr(number, |text| out.ascii(text.as_bytes()));
+                index += 1;
+                continue;
+            }
+        } else if item.is_int() {
+            objects::json::format_i64(item.as_int(), &mut buffer)
+        } else if item.is_none() {
+            b"null"
+        } else if item == Value::TRUE {
+            b"true"
+        } else if item == Value::FALSE {
+            b"false"
+        } else if nested && depth < NESTED_IMMEDIATES {
+            let (list_items, tuple_items) = (Gc::<list::List>::exact(item), Gc::<tuple::Tuple>::exact(item));
+            let inner = match (&list_items, &tuple_items) {
+                // SAFETY: nothing below runs Python code or allocates on the heap.
+                (Some(inner), _) => unsafe { list::items_slice(inner) },
+                (None, Some(inner)) => tuple::as_slice(inner),
+                (None, None) => break,
+            };
+            let mark = out.len();
+            if index != 0 {
+                out.ascii(separator);
+            }
+            out.byte(b'[');
+            if immediates_into(out, numbers, separator, inner, 0, true, depth + 1) != inner.len() {
+                // An item that needs the general path: the whole container takes it.
+                out.truncate(mark);
+                break;
+            }
+            out.byte(b']');
+            index += 1;
+            continue;
+        } else {
+            break;
+        };
+        out.reserve(2 + spelling.len());
+        // SAFETY: room for the separator and the spelling was reserved just above.
+        unsafe {
+            if index != 0 {
+                out.ascii_reserved(separator);
+            }
+            out.ascii_reserved(spelling);
+        }
+        index += 1;
+    }
+    index
 }
 
 fn is_int(rt: &Rt, value: Value) -> bool {

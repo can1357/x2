@@ -133,16 +133,19 @@ const DIGIT_PAIRS: &[u8; 200] = b"0001020304050607080910111213141516171819\
 pub fn format_i64(n: i64, buffer: &mut [u8; 20]) -> &[u8] {
     let mut at = buffer.len();
     let mut magnitude = n.unsigned_abs();
+    // Two byte stores per pair: a two-byte `copy_from_slice` is a `memcpy` call.
+    let mut pair = |at: usize, pair: usize| {
+        buffer[at] = DIGIT_PAIRS[2 * pair];
+        buffer[at + 1] = DIGIT_PAIRS[2 * pair + 1];
+    };
     while magnitude >= 100 {
-        let pair = (magnitude % 100) as usize * 2;
-        magnitude /= 100;
         at -= 2;
-        buffer[at..at + 2].copy_from_slice(&DIGIT_PAIRS[pair..pair + 2]);
+        pair(at, (magnitude % 100) as usize);
+        magnitude /= 100;
     }
     if magnitude >= 10 {
-        let pair = magnitude as usize * 2;
         at -= 2;
-        buffer[at..at + 2].copy_from_slice(&DIGIT_PAIRS[pair..pair + 2]);
+        pair(at, magnitude as usize);
     } else {
         at -= 1;
         buffer[at] = b'0' + magnitude as u8;
@@ -468,6 +471,21 @@ impl Text {
     pub fn ascii(&mut self, bytes: &[u8]) {
         debug_assert!(bytes.is_ascii());
         self.raw(bytes);
+    }
+
+    /// Appends ASCII bytes into room an earlier [`Self::reserve`] made.
+    ///
+    /// # Safety
+    /// The spare capacity holds at least `bytes.len()` bytes.
+    #[inline(always)]
+    pub unsafe fn ascii_reserved(&mut self, bytes: &[u8]) {
+        debug_assert!(bytes.is_ascii() && self.bytes.capacity() - self.bytes.len() >= bytes.len());
+        let len = self.bytes.len();
+        // SAFETY: the caller made room; the spare capacity cannot overlap `bytes`.
+        unsafe {
+            copy_bytes(bytes, self.bytes.as_mut_ptr().add(len));
+            self.bytes.set_len(len + bytes.len());
+        }
     }
 
     #[inline(always)]
