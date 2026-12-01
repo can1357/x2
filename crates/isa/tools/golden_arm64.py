@@ -369,6 +369,8 @@ def fp():
             out.append("%s d%d, d%d, d%d" % (op, d, n, m))
     for (d, n, m, a) in [(0, 1, 2, 3), (31, 30, 29, 28), (7, 7, 7, 7), (4, 9, 9, 4), (15, 0, 31, 16)]:
         out.append("fnmsub d%d, d%d, d%d, d%d" % (d, n, m, a))
+    # The JIT splats a repeated packed-division operand once.
+    out.append("dup v0.2d, v1.d[0]")
     for (d, n, m) in regs3 + [(16, 0, 31), (9, 21, 4)]:
         out.append("fsqrt v%d.2d, v%d.2d" % (d, n))
         out.append("fdiv v%d.2d, v%d.2d, v%d.2d" % (d, n, m))
