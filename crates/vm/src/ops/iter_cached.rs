@@ -518,12 +518,14 @@ fn unpack_item_dead(
     let Ok(register) = u32::try_from(item) else {
         return false;
     };
-    let dead_at = |pc| {
-        item >= code.live_top(pc)
-            || code.live_sets().is_some_and(|sets| {
-                sets.index_of(pc)
-                    .is_some_and(|row| !sets.contains(row, register))
-            })
+    // The sets are exact; the live top only bounds them for code the analysis refuses.
+    // Asking for the sets first solves once: `live_sets` projects the live tops as well.
+    let sets = code.live_sets();
+    let dead_at = |pc| match sets {
+        Some(sets) => sets
+            .index_of(pc)
+            .is_some_and(|row| !sets.contains(row, register)),
+        None => item >= code.live_top(pc),
     };
     // The UNPACK itself may throw before it overwrites any target. For subsequent
     // instructions the dataflow includes normal, exception and generator resume edges.

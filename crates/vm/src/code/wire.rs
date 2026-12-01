@@ -988,6 +988,7 @@ fn load(vm: &mut VmThread, body: Body, fields: &[Value; 18]) -> PyResult<Value> 
             global_names: Part::Slice(&unit.sites.global),
             call_kwnames: super::CallNames::Indices(Part::Slice(&call)),
             item_count: unit.sites.item,
+            steps: compiler::step_sites(&unit.code),
             iter_kinds: Part::Slice(&unit.sites.iter),
             tops: if u8::try_from(unit.framesize).is_ok() {
                 Tops::Narrowing(tops)

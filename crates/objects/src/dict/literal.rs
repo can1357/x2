@@ -87,6 +87,10 @@ pub struct ShapeIds {
     transitions: FastMap<(u16, usize), Gc<FrozenDict>>,
     deletions: FastMap<(u16, u8), Gc<FrozenDict>>,
     js_templates: FastMap<u64, Gc<FrozenDict>>,
+    /// One interned template per layout, by [`layout_fingerprint`]: a layout seen before
+    /// is recognised by one lookup and a key comparison, without spelling it out or
+    /// allocating. Bounded by the shape IDs; a colliding layout takes the full path.
+    exemplars: FastMap<u64, Gc<FrozenDict>>,
     spreads: FastMap<SpreadKey, SpreadPlan>,
     // Per-store-site shortcut for a repeated literal suffix. Both the added name
     // and the template are permanently rooted by `transitions`; PC aliasing is
@@ -108,8 +112,35 @@ impl ShapeIds {
         if let Some(template) = self.empty {
             roots.object(template.as_ptr());
         }
-        for template in self.transitions.values().chain(self.deletions.values()).chain(self.js_templates.values()) {
+        for template in self.transitions.values().chain(self.deletions.values()).chain(self.js_templates.values())
+            .chain(self.exemplars.values())
+        {
             roots.object(template.as_ptr());
+        }
+    }
+
+    /// The shape ID of `table`'s layout when an exemplar with the same keys exists
+    /// ([`Self::exemplars`]); `fingerprint` is the layout's [`layout_fingerprint`].
+    fn known(&self, fingerprint: u64, table: Gc<Dict>) -> Option<u16> {
+        let exemplar = *self.exemplars.get(&fingerprint)?;
+        let known = FrozenDict::table(exemplar);
+        let count = table.used();
+        let same = known.used() == count
+            && (0..count).all(|i| {
+                let (key, other) = (table.entry_unhashed(i).key, known.entry_unhashed(i).key);
+                key == other
+                    || string::eq(
+                        Gc::<Str>::exact(key).expect("dense string literal template"),
+                        Gc::<Str>::exact(other).expect("dense string literal template"),
+                    )
+            });
+        same.then(|| exemplar.literal_shape.get())
+    }
+
+    /// Makes `template` the exemplar of its layout unless one exists.
+    fn remember(&mut self, fingerprint: u64, template: Gc<FrozenDict>) {
+        if self.exemplars.try_reserve(1).is_ok() {
+            self.exemplars.entry(fingerprint).or_insert(template);
         }
     }
 
@@ -277,6 +308,15 @@ pub fn shared_js_template(
     Ok(Some(owner))
 }
 
+/// Folds a template's key count (`hash` `None`, first) and then each key's string hash, in
+/// order, into the key of [`ShapeIds::exemplars`].
+const fn layout_fingerprint(state: u64, hash: Option<i64>) -> u64 {
+    match hash {
+        None => state,
+        Some(hash) => (state.rotate_left(7) ^ hash as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+    }
+}
+
 /// `metadata` is never copied to an instance. Compiled displays keep the original K
 /// indices there so `code.replace` and marshal can recover them without identity searches.
 fn make_template(
@@ -289,16 +329,29 @@ fn make_template(
     reserve_strings(rt, table, fields.len())?;
     let mut filter = 0;
     let mut interned = true;
+    let mut fingerprint = layout_fingerprint(fields.len() as u64, None);
     for (i, (key, metadata)) in fields.enumerate() {
         let Some(text) = Gc::<Str>::exact(key) else { return Ok(None) };
         setitem(rt, table, key, metadata)?;
-        filter |= key_bit(string::hash(rt, text));
+        let hash = string::hash(rt, text);
+        filter |= key_bit(hash);
+        fingerprint = layout_fingerprint(fingerprint, Some(hash));
         interned &= string::is_interned(text);
         if table.used() == i {
             return Ok(None);
         }
     }
-    let shape = rt.shared.get_mut().literal_shapes.intern(table);
+    let shapes = &mut rt.shared.get_mut().literal_shapes;
+    let shape = match shapes.known(fingerprint, table) {
+        Some(shape) => shape,
+        None => {
+            let shape = shapes.intern(table);
+            if shape != 0 {
+                shapes.remember(fingerprint, template);
+            }
+            shape
+        }
+    };
     if shape != 0 {
         template.literal_shape.set(shape);
         template.key_filter.set(filter);

@@ -152,7 +152,7 @@ impl Code {
                     (Some(kind), self.site_state(kind, index))
                 } else if op == Op::JS_BINOP
                     && words.get(core_pc + 1).is_some_and(|word| {
-                        crate::ops::js_cache::numeric_operator(word.bits())
+                        compiler::opflags::js_numeric_operator(word.bits())
                     })
                 {
                     // SAFETY: verified instructions and the load block use the same

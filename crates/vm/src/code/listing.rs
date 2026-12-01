@@ -149,7 +149,7 @@ impl Listing for CodeListing {
         let core = pc + canon[pc].prefix_words();
         let op = canon[core].op();
         let binary = if op == Some(Op::JS_BINOP)
-            && crate::ops::js_cache::numeric_operator(canon[core + 1].bits())
+            && compiler::opflags::js_numeric_operator(canon[core + 1].bits())
         {
             // SAFETY: `pc` is a verified binary instruction and `self.code` roots its
             // side table. The collector never moves its load block.

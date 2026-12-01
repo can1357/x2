@@ -289,6 +289,13 @@ pub const JS_OP_IN: u32 = 20;
 pub const JS_OP_INSTANCEOF: u32 = 21;
 /// Largest valid `JS_BINOP`/`JS_BINOP_K` operator id.
 pub const JS_OP_MAX: u32 = 21;
+
+/// Whether `JS_BINOP` operator `op` has a non-coercing number leaf, and so a binary site
+/// ([`crate::StepSites`]).
+pub const fn js_numeric_operator(op: u32) -> bool {
+    matches!(op, JS_OP_ADD..=JS_OP_MOD | JS_OP_BITAND..=JS_OP_GE)
+}
+
 /// `JS_BINOP_K` X bit 5: `K[C]` is the left operand, rather than the right.
 pub const JS_BINOP_K_LEFT: u32 = 1 << 5;
 /// Register-only `JS_BINOP` X: prepare a computed literal property key `R[C]` before its value.

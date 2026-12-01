@@ -763,7 +763,7 @@ pub unsafe fn JS_BINOP(st: &mut St, o: impl Operands) -> Ctl {
         unsafe { st.w(o.a(), Value::from_bool(found)) };
         return Ctl::Next;
     }
-    if js_cache::numeric_operator(op) {
+    if compiler::opflags::js_numeric_operator(op) {
         // SAFETY: verified numeric selector with a binary site from the loader.
         let site = unsafe { js_bin_site(st.kbase, o.start()) };
         // SAFETY: the binary site is live. Stress can force this canonical form while

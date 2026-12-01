@@ -27,6 +27,16 @@ fn assert_round_trip(path: &Path) {
     let decoded = decode(&blob).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     assert_eq!(decoded, unit, "{}", path.display());
     assert_eq!(encode(&decoded), blob, "{}", path.display());
+    // The loader takes each unit's step sites from the blob instead of decoding its code.
+    fn same_steps(view: compiler::cache::UnitView<'_>, unit: &CodeUnit) {
+        assert_eq!(view.step_sites(), compiler::step_sites(&unit.code), "{}", unit.qualname);
+        for (index, child) in unit.children.iter().enumerate() {
+            same_steps(view.child(index).expect("indexed child"), child);
+        }
+    }
+    let blob = compiler::cache::Blob::new(blob).expect("an indexed blob");
+    same_steps(blob.root(), &unit);
+    blob.verify().unwrap_or_else(|error| panic!("{}: {error}", path.display()));
 }
 
 #[test]

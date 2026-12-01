@@ -561,6 +561,20 @@ impl<T: Copy> Table<T> {
         self.len.set(len as u32);
     }
 
+    /// [`Self::place`] from `bytes`, the encoding of `len` elements that is also their
+    /// in-memory representation: one block move.
+    ///
+    /// # Safety
+    /// As [`Self::place`]; `bytes` holds `len * size_of::<T>()` bytes forming `len` valid
+    /// `T`s.
+    unsafe fn place_bytes(&self, block: *mut u8, offset: usize, len: usize, bytes: &[u8]) {
+        debug_assert_eq!(bytes.len(), len * size_of::<T>());
+        // SAFETY: caller contract; a byte copy needs no alignment of the source.
+        unsafe { block.add(offset).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+        self.offset.set(offset as u32);
+        self.len.set(len as u32);
+    }
+
     /// The elements, in the block starting at `base`.
     ///
     /// # Safety
@@ -1455,15 +1469,18 @@ impl Code {
     /// has not run yet.
     unsafe fn copy_canon(&self, block: *mut u8, offset: usize) {
         let words = self.words.get();
-        for pc in 0..self.canon_len() {
-            // SAFETY: the execution copy holds `canon.len()` words.
-            let mut word = unsafe { words.add(pc).read() };
-            if pc == 0 && word.op_byte() == LAZY_ENTRY {
+        let len = self.canon_len();
+        if len == 0 {
+            return;
+        }
+        // SAFETY: caller contract; the execution copy holds `len` words, outside the block.
+        unsafe {
+            let canon = block.add(offset).cast::<Ins>();
+            canon.copy_from_nonoverlapping(words, len);
+            if canon.read().op_byte() == LAZY_ENTRY {
                 // The verifier requires both unused ENTER operands to be zero.
-                word = Ins::ad(Op::ENTER, 0, 0);
+                canon.write(Ins::ad(Op::ENTER, 0, 0));
             }
-            // SAFETY: caller contract.
-            unsafe { block.add(offset).cast::<Ins>().add(pc).write(word) };
         }
     }
 
@@ -2782,6 +2799,7 @@ fn prepare_unit(
             call_kwnames: CallNames::Sites(&unit.sites.call),
             iter_kinds: Part::Slice(&unit.sites.iter),
             item_count: unit.sites.item,
+            steps: compiler::step_sites(&unit.code),
         };
         build_block(&mut vm.rt, code, &parts, counters)?;
         code.names.set(&vm.rt, code, roots[1]);
@@ -3231,6 +3249,7 @@ fn prepare_block(
         call_kwnames: CallNames::Indices(Part::Blob(unit.call_kwnames())),
         iter_kinds: Part::Blob(unit.iter_sites()),
         item_count: unit.item_count(),
+        steps: unit.step_sites(),
     };
     build_block(&mut vm.rt, code, &parts, counters)
 }
@@ -3394,6 +3413,32 @@ impl<'a, T: Record<N>, const N: usize> Part<'a, T, N> {
     }
 }
 
+impl Part<'_, Ins, 4> {
+    /// Writes the words to `dst`: one block move from a slice, and from a blob whose
+    /// little-endian words are the machine's representation of [`Ins`].
+    ///
+    /// # Safety
+    /// `dst` is valid for `self.len()` writes and does not overlap the source.
+    unsafe fn copy_to(&self, dst: *mut Ins) {
+        match self {
+            // SAFETY: caller contract.
+            Self::Slice(words) => unsafe { dst.copy_from_nonoverlapping(words.as_ptr(), words.len()) },
+            Self::Blob(records) if cfg!(target_endian = "little") => {
+                let bytes = records.bytes();
+                // SAFETY: caller contract; `Ins` is a transparent `u32`, whose little-endian
+                // bytes these are, and a byte copy needs no alignment of the source.
+                unsafe { dst.cast::<u8>().copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+            }
+            Self::Blob(records) => {
+                for (pc, word) in records.clone().enumerate() {
+                    // SAFETY: caller contract: `pc < self.len()`.
+                    unsafe { dst.add(pc).write(word) };
+                }
+            }
+        }
+    }
+}
+
 /// The live tops a block receives.
 enum Tops<'a> {
     /// One byte per word.
@@ -3406,7 +3451,7 @@ enum Tops<'a> {
 
 /// Position records already narrowed by the blob writer, or full-width input.
 enum BlockPositions<'a> {
-    Narrow(Records<'a, NarrowPosition, 7>),
+    Narrow(Records<'a, NarrowPosition, 8>),
     Wide(Part<'a, PositionEntry, 20>),
 }
 
@@ -3471,6 +3516,8 @@ struct BlockParts<'a> {
     iter_kinds: Part<'a, IterSite, 1>,
     /// Number of subscript sites.
     item_count: u32,
+    /// [`compiler::step_sites`] of `canon`: from the blob, which stores it, or computed.
+    steps: compiler::StepSites,
 }
 
 /// The values hot counters start at.
@@ -3533,31 +3580,9 @@ fn build_block(
     );
     // A PC-indexed side table avoids changing the verified bytes or looking up a
     // hash on every numeric hit. Reserve only the span of specialisable instructions.
-    let mut words_iter = parts.canon.iter();
-    let mut pc = 0;
-    let mut has_unit_steps = false;
-    let mut binary_first = None;
-    let mut binary_end = 0;
-    while let Some(first) = words_iter.next() {
-        let prefix = first.prefix_words();
-        let core = if prefix != 0 {
-            words_iter.nth(prefix - 1).expect("verified prefixed core")
-        } else {
-            first
-        };
-        let op = core.op().expect("verified opcode");
-        has_unit_steps |= matches!(op, Op::IADDVK | Op::ISUBVK);
-        let x = op.info().x.and_then(|_| words_iter.next());
-        if op == Op::JS_BINOP
-            && x.is_some_and(|word| crate::ops::js_cache::numeric_operator(word.bits()))
-        {
-            binary_first.get_or_insert(pc);
-            binary_end = pc + 1;
-        }
-        pc += op.words() + prefix;
-    }
-    let binary_first = binary_first.unwrap_or(0);
-    let binary_len = binary_end - binary_first;
+    let has_unit_steps = parts.steps.unit_steps;
+    let binary_first = parts.steps.binary_first as usize;
+    let binary_len = parts.steps.binary_end as usize - binary_first;
     let mut plan = Planner::new();
     let kblock = plan.reserve::<Value>(KBLOCK_HEADER_WORDS + parts.consts.len());
     let binary = plan.reserve::<JsBinSite>(binary_len);
@@ -3618,7 +3643,13 @@ fn build_block(
             baseline: core::ptr::null(),
             hot_mask: slots as u32 - 1,
             hot_entry: counters.entry,
-            hot_armed_mib: (rt.heap().stats().bytes_allocated >> 20) as u16,
+            // Only JavaScript trips are paced by it (`jit::engine`'s trip window), and
+            // the exact clock walks every allocation cursor.
+            hot_armed_mib: if code.has_flags(CodeFlags::JS) {
+                (rt.heap().stats().bytes_allocated >> 20) as u16
+            } else {
+                0
+            },
             hot: base.add(hot).cast::<u16>(),
             code: code.value(rt),
             attr: null_mut(),
@@ -3636,9 +3667,7 @@ fn build_block(
         // block, so the code of the many functions that never run holds one copy.
         let len = parts.canon.len();
         code.canon_words.set(len as u32);
-        for (pc, word) in parts.canon.iter().enumerate() {
-            execution.add(pc).write(word);
-        }
+        parts.canon.copy_to(execution);
         for slot in 0..binary_len {
             bin_sites.add(slot).write(JsBinSite {
                 state: SiteState {
@@ -3658,6 +3687,11 @@ fn build_block(
         let positions_len = parts.positions.len();
         code.narrow_positions.set(narrow_positions);
         match &parts.positions {
+            // A blob row is the record's little-endian bytes (`compiler::cache`).
+            BlockPositions::Narrow(rows) if cfg!(target_endian = "little") => {
+                code.narrow_position_table()
+                    .place_bytes(base, positions, positions_len, rows.bytes());
+            }
             BlockPositions::Narrow(rows) => {
                 code.narrow_position_table()
                     .place(base, positions, positions_len, rows.clone());
@@ -4217,6 +4251,7 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
         call_kwnames: CallNames::Indices(Part::Slice(code.block_table(&code.call_kwnames))),
         iter_kinds: Part::Slice(code.block_table(&code.iter_kinds)),
         item_count: code.item_count.get(),
+        steps: compiler::step_sites(code.canon()),
     };
     let rt = &mut vm.rt;
     build_block(rt, copy, &parts, counters)?;

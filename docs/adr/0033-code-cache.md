@@ -29,6 +29,11 @@ the verifier is mandatory for anything loaded from disk.
   Format 4 stores source positions as seven-byte relative runs when every row fits, else
   keeps the twenty-byte records. Retained blobs index each unit by only its byte offset
   and first child's index; the table spans are reconstructed when a unit is used.
+  Format 13 stores what preparing a unit used to compute from its instructions
+  (`compiler::StepSites`: whether it has `IADDVK`/`ISUBVK`, the span of its numeric
+  `JS_BINOP` sites) and pads the narrow position runs to eight bytes, the in-memory
+  record: a first call copies the instruction words and positions in one move each and
+  decodes nothing.
 - **Store** (`vm::source::compile_module`, used for every module the native importer loads
   from a source file, the frozen bootstrap included): an entry is a standard `.pyc` file named
   as `importlib.util.cache_from_source` names it (as PyPy does: `pip uninstall`, `compileall`,

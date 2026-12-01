@@ -92,7 +92,7 @@ pub use code::{
     ExceptionEntry, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, LimitError, Location,
     MAX_FRAMESIZE, NameIdx, PositionEntry, Sites,
 };
-pub use decode::{DecodeError, Instruction, decode};
+pub use decode::{DecodeError, Instruction, StepSites, decode, step_sites};
 pub use disasm::{
     Listing, Text, disassemble, dump_live, write_instruction, write_listing, write_temporaries,
 };

@@ -205,3 +205,69 @@ pub fn decode(code: &[Ins]) -> Result<Vec<Instruction>, DecodeError> {
     }
     Ok(instructions)
 }
+
+/// What a loader lays out from a unit's instructions before it builds the unit's block:
+/// [`step_sites`] of its verified words. The code cache stores it with each unit, so loading
+/// a unit from a blob decodes nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepSites {
+    /// Whether the code has `IADDVK` or `ISUBVK`, which the runtime may rewrite to their
+    /// constant-one forms at the first run.
+    pub unit_steps: bool,
+    /// The first word of the first `JS_BINOP` with a numeric operator
+    /// ([`crate::opflags::js_numeric_operator`]); 0 without one.
+    pub binary_first: u32,
+    /// One past the first word of the last such `JS_BINOP`; 0 without one. The runtime
+    /// keeps one binary site per word of `binary_first .. binary_end`.
+    pub binary_end: u32,
+}
+
+/// [`StepSites`] of the verified words `code` (of malformed words, of their decodable
+/// prefix: the verifier rejects them anyway).
+pub fn step_sites(code: &[Ins]) -> StepSites {
+    let mut sites = StepSites::default();
+    let mut first = None;
+    let mut pc = 0;
+    while pc < code.len() {
+        let Some((core, _, prefix)) = Wide::split(&code[pc..]) else { break };
+        let Some(op) = core.op() else { break };
+        sites.unit_steps |= matches!(op, Op::IADDVK | Op::ISUBVK);
+        if op == Op::JS_BINOP
+            && code
+                .get(pc + prefix + 1)
+                .is_some_and(|x| crate::opflags::js_numeric_operator(x.bits()))
+        {
+            first.get_or_insert(pc as u32);
+            sites.binary_end = pc as u32 + 1;
+        }
+        pc += prefix + op.words();
+    }
+    sites.binary_first = first.unwrap_or(0);
+    sites
+}
+
+#[cfg(test)]
+mod tests {
+    use abi::{Ins, Op};
+
+    use super::{StepSites, step_sites};
+    use crate::opflags::{JS_OP_ADD, JS_OP_IN};
+
+    #[test]
+    fn step_sites_find_unit_steps_and_the_numeric_binary_span() {
+        let mut code = vec![Ins::ad(Op::ENTER, 0, 0)];
+        // A `JS_BINOP` without a number leaf (`in`) has no site, even before the first one.
+        code.extend([Ins::abc(Op::JS_BINOP, 0, 0, 0), Ins::x(JS_OP_IN)]);
+        code.extend([Ins::abc(Op::JS_BINOP, 0, 0, 0), Ins::x(JS_OP_ADD)]);
+        code.extend(Ins::wide_abc(Op::IADDVK, 0, 0, 256));
+        code.extend([Ins::abc(Op::JS_BINOP, 0, 0, 0), Ins::x(JS_OP_ADD)]);
+        code.push(Ins::ad(Op::RETURN, 0, 0));
+        // The prefixed `IADDVK` takes two words: the last binary site starts at word 7.
+        assert_eq!(
+            step_sites(&code),
+            StepSites { unit_steps: true, binary_first: 3, binary_end: 8 }
+        );
+        let plain = [Ins::ad(Op::ENTER, 0, 0), Ins::ad(Op::RETURN_NONE, 0, 0)];
+        assert_eq!(step_sites(&plain), StepSites::default());
+    }
+}

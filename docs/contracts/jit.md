@@ -400,7 +400,8 @@ the count started; otherwise it is armed again with its threshold (`--jit-dump=t
 trip at pc P`, `slow hot exit E of trace T`). A count starts at the anchor's last trip, a
 stitch's arming, a side exit's trace install, or, for a loop's or entry's first count, where
 the code's counters were armed (`KBlockHeader::hot_armed_mib`, §2: the MiB allocated, modulo
-2^16, when its block was built). Code that runs a few dozen times per
+2^16, when its block was built; 0 for Python code, which is never paced, so preparing it
+skips the heap's exact allocation count). Code that runs a few dozen times per
 user action of a long-running application thus never records (an interactive agent installed
 90 traces per turn at its eighth turn without it). Not under `--jit-stress`, not without the
 baseline tier, not for Python code. Explicit `--jit-hotloop`,

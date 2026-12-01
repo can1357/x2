@@ -58,6 +58,21 @@ pub fn loop_slots(loops: impl Iterator<Item = u32> + Clone, len: usize) -> usize
         return 1;
     }
     let mut slots = len.next_power_of_two();
+    // A mask covers up to 64 slots: the usual handful of loops allocates nothing (every
+    // prepared code object with two loops or more asks).
+    while slots <= 64 {
+        let mut taken = 0_u64;
+        let distinct = loops.clone().all(|header| {
+            let bit = 1_u64 << (header as usize & (slots - 1));
+            let fresh = taken & bit == 0;
+            taken |= bit;
+            fresh
+        });
+        if distinct {
+            return slots;
+        }
+        slots *= 2;
+    }
     let mut taken = Vec::new();
     loop {
         taken.clear();
@@ -340,5 +355,21 @@ impl HotState {
         self.recorder
             .as_ref()
             .is_some_and(|recorder| recorder.active())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::loop_slots;
+
+    #[test]
+    fn loop_slots_are_the_smallest_collision_free_power_of_two() {
+        assert_eq!(loop_slots([7].into_iter(), 1), 1);
+        assert_eq!(loop_slots([1, 2].into_iter(), 2), 2);
+        // 0 and 4 share a slot modulo 2 and 4.
+        assert_eq!(loop_slots([0, 4].into_iter(), 2), 8);
+        // Past the 64 slots a mask covers: 0 and 64 share every smaller modulus.
+        assert_eq!(loop_slots([0, 64].into_iter(), 2), 128);
+        assert_eq!(loop_slots([0, 64, 256].into_iter(), 3), 512);
     }
 }

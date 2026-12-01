@@ -45,6 +45,7 @@ use crate::code::{
     ExceptionEntry, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, Location, NameIdx,
     PositionEntry, Sites,
 };
+use crate::decode::StepSites;
 
 /// Version of this serialised form, part of [`magic`].
 ///
@@ -52,7 +53,7 @@ use crate::code::{
 /// without verifying again (ADR 0033). Edits to the compiler's, front end's, `abi`'s and
 /// `unicode`'s sources change [`magic`] by themselves (the build script hashes them); bump this
 /// for a deliberate format change.
-pub const FORMAT_VERSION: u32 = 12;
+pub const FORMAT_VERSION: u32 = 13;
 
 /// The first bytes of every blob.
 const TAG: [u8; 4] = *b"X2CO";
@@ -62,7 +63,7 @@ const MAX_DEPTH: usize = 256;
 
 /// The smallest unit: three string indices, seven scalars, twelve table counts, the item
 /// count, the docstring index, the child and constant counts, and the position-width byte.
-const MIN_UNIT_BYTES: usize = 4 * (3 + 7 + 12 + 2 + 2) + 1;
+const MIN_UNIT_BYTES: usize = 4 * (3 + 7 + 12 + 2 + 2 + 3) + 1;
 
 /// The index a blob stores for "none": a call site without keyword names, a unit without a
 /// docstring (the runtime's `NO_KWNAMES` has the same value).
@@ -171,11 +172,28 @@ fn encode_with_filenames(unit: &CodeUnit, keep_filenames: bool) -> Vec<u8> {
 ///
 /// # Errors
 /// A [`CacheError`] for a wrong tag or magic, truncated or trailing bytes, any malformed
-/// field, or a unit the verifier rejects.
+/// field, a unit the verifier rejects, or stored step sites ([`UnitView::step_sites`]) that
+/// are not its code's.
 pub fn decode(bytes: &[u8]) -> Result<CodeUnit, CacheError> {
-    let unit = decode_unverified(bytes)?;
-    crate::verify(&unit).map_err(|error| invalid(error.to_string()))?;
+    let index = Index::new(bytes)?;
+    let strings: Vec<CachedStr<'_>> = index.strings(bytes).collect();
+    let root = index.view(bytes, 0).expect("indexed root");
+    let unit = root.to_unit(&strings)?;
+    verify_unit(root, &unit)?;
     Ok(unit)
+}
+
+/// Runs the verifier on `unit`, which `view` decoded, and checks the step sites the blob
+/// stores against its code: a loader sizes and indexes binary sites by them.
+fn verify_unit(view: UnitView<'_>, unit: &CodeUnit) -> Result<(), CacheError> {
+    crate::verify(unit).map_err(|error| invalid(error.to_string()))?;
+    fn same_steps(view: UnitView<'_>, unit: &CodeUnit) -> bool {
+        view.step_sites() == crate::decode::step_sites(&unit.code)
+            && unit.children.iter().enumerate().all(|(index, child)| {
+                view.child(index).is_some_and(|view| same_steps(view, child))
+            })
+    }
+    if same_steps(view, unit) { Ok(()) } else { Err(invalid("bad step sites")) }
 }
 
 /// [`decode`] without the verifier, for a blob known to hold a unit that already passed it.
@@ -261,8 +279,9 @@ impl Blob {
     /// A [`CacheError`] if conversion to a unit or bytecode verification fails.
     pub fn verify(&self) -> Result<(), CacheError> {
         let strings: Vec<_> = self.strings().collect();
-        let unit = self.root().to_unit(&strings)?;
-        crate::verify(&unit).map_err(|error| invalid(error.to_string()))
+        let root = self.root();
+        let unit = root.to_unit(&strings)?;
+        verify_unit(root, &unit)
     }
 
     fn index(bytes: Cow<'static, [u8]>) -> Result<Self, CacheError> {
@@ -396,30 +415,35 @@ pub trait Record<const N: usize>: Copy {
 }
 
 impl Record<4> for u32 {
+    #[inline]
     fn read(bytes: &[u8; 4]) -> Self {
         Self::from_le_bytes(*bytes)
     }
 }
 
 impl Record<2> for u16 {
+    #[inline]
     fn read(bytes: &[u8; 2]) -> Self {
         Self::from_le_bytes(*bytes)
     }
 }
 
 impl Record<4> for Ins {
+    #[inline]
     fn read(bytes: &[u8; 4]) -> Self {
         Self::from_bits(u32::from_le_bytes(*bytes))
     }
 }
 
 impl Record<4> for NameIdx {
+    #[inline]
     fn read(bytes: &[u8; 4]) -> Self {
         Self::new(u32::from_le_bytes(*bytes))
     }
 }
 
 impl Record<4> for ConstIdx {
+    #[inline]
     fn read(bytes: &[u8; 4]) -> Self {
         Self::new(u32::from_le_bytes(*bytes))
     }
@@ -429,6 +453,7 @@ impl Record<4> for ConstIdx {
 const CELL_CONST: u8 = 0x80;
 
 impl Record<9> for CellDesc {
+    #[inline]
     fn read(bytes: &[u8; 9]) -> Self {
         let [n0, n1, n2, n3, tag, v0, v1, v2, v3] = *bytes;
         let value = u32::from_le_bytes([v0, v1, v2, v3]);
@@ -447,6 +472,7 @@ impl Record<9> for CellDesc {
 }
 
 impl Record<1> for IterSite {
+    #[inline]
     fn read(&[tag]: &[u8; 1]) -> Self {
         // The parse accepted only tags 0 to 2.
         match tag {
@@ -458,6 +484,7 @@ impl Record<1> for IterSite {
 }
 
 impl Record<16> for ExceptionEntry {
+    #[inline]
     fn read(bytes: &[u8; 16]) -> Self {
         let [start, end, target, exc_dst] = words(bytes);
         Self {
@@ -470,6 +497,7 @@ impl Record<16> for ExceptionEntry {
 }
 
 impl Record<20> for PositionEntry {
+    #[inline]
     fn read(bytes: &[u8; 20]) -> Self {
         let [pc, line, end_line, col, end_col] = words(bytes);
         Self {
@@ -501,6 +529,16 @@ pub struct NarrowPosition {
     /// End column.
     end_col: u8,
 }
+
+// A blob's narrow rows are this record's bytes on a little-endian machine (the eighth is
+// the padding), so a loader copies a table in one move.
+const _: () = assert!(
+    size_of::<NarrowPosition>() == 8
+        && core::mem::offset_of!(NarrowPosition, line) == 2
+        && core::mem::offset_of!(NarrowPosition, end_lines) == 4
+        && core::mem::offset_of!(NarrowPosition, col) == 5
+        && core::mem::offset_of!(NarrowPosition, end_col) == 6
+);
 
 impl NarrowPosition {
     /// `entry` of code whose first line is `first_line` in eight bytes, if it fits.
@@ -559,8 +597,9 @@ impl NarrowPosition {
     }
 }
 
-impl Record<7> for NarrowPosition {
-    fn read(&[pc0, pc1, line0, line1, end_lines, col, end_col]: &[u8; 7]) -> Self {
+impl Record<8> for NarrowPosition {
+    #[inline]
+    fn read(&[pc0, pc1, line0, line1, end_lines, col, end_col, _]: &[u8; 8]) -> Self {
         Self {
             pc: u16::from_le_bytes([pc0, pc1]),
             line: u16::from_le_bytes([line0, line1]),
@@ -606,23 +645,34 @@ impl<'a, T, const N: usize> Records<'a, T, N> {
             item: PhantomData,
         }
     }
+
+    /// The encoded records, back to back (each little-endian): a reader whose in-memory
+    /// layout is that encoding copies them in one move.
+    #[inline]
+    pub fn bytes(&self) -> &'a [u8] {
+        self.chunks.as_flattened()
+    }
 }
 
 impl<T: Record<N>, const N: usize> Iterator for Records<'_, T, N> {
     type Item = T;
 
+    // Inline: loaders iterate tables of thousands of records once per prepared code object.
+    #[inline]
     fn next(&mut self) -> Option<T> {
         let (first, rest) = self.chunks.split_first()?;
         self.chunks = rest;
         Some(T::read(first))
     }
 
+    #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.chunks.len(), Some(self.chunks.len()))
     }
 }
 
 impl<T: Record<N>, const N: usize> DoubleEndedIterator for Records<'_, T, N> {
+    #[inline]
     fn next_back(&mut self) -> Option<T> {
         let (last, rest) = self.chunks.split_last()?;
         self.chunks = rest;
@@ -854,7 +904,7 @@ impl<'a> UnitView<'a> {
     }
 
     /// The positions, when every run fits the narrow format.
-    pub fn narrow_positions(&self) -> Option<Records<'a, NarrowPosition, 7>> {
+    pub fn narrow_positions(&self) -> Option<Records<'a, NarrowPosition, 8>> {
         self.header
             .narrow_positions
             .then(|| self.records(self.header.positions))
@@ -886,6 +936,16 @@ impl<'a> UnitView<'a> {
     /// [`CodeUnit::live_tops`].
     pub fn live_tops(&self) -> Records<'a, u16, 2> {
         self.records(self.header.live_tops)
+    }
+
+    /// [`crate::step_sites`] of the code words, computed when the unit was written.
+    pub const fn step_sites(&self) -> StepSites {
+        let [unit_steps, binary_first, binary_end] = self.header.steps;
+        StepSites {
+            unit_steps: unit_steps != 0,
+            binary_first,
+            binary_end,
+        }
     }
 
     /// Number of constants.
@@ -1106,6 +1166,8 @@ struct Header {
     loops: Span,
     docstring: u32,
     live_tops: Span,
+    /// [`StepSites`]: the unit-step flag (0 or 1), then the binary span.
+    steps: [u32; 3],
     consts: Span,
     children: Span,
 }
@@ -1238,8 +1300,8 @@ impl Index {
         if header.narrow_positions
             && header.first_line > u32::MAX - u32::from(u16::MAX) - u32::from(u8::MAX)
         {
-            let rows: Records<'_, NarrowPosition, 7> =
-                Records::of(input.spanned(header.positions, 7));
+            let rows: Records<'_, NarrowPosition, 8> =
+                Records::of(input.spanned(header.positions, 8));
             for row in rows {
                 if row.line != 0
                     && header
@@ -1263,6 +1325,10 @@ impl Index {
         let mut calls: Records<'_, u32, 4> = Records::of(input.spanned(header.call, 4));
         if !in_consts(header.docstring) || !calls.all(in_consts) {
             return Err(invalid("bad constant index"));
+        }
+        let [unit_steps, binary_first, binary_end] = header.steps;
+        if unit_steps > 1 || binary_first > binary_end || binary_end as usize > header.code.len {
+            return Err(invalid("bad step sites"));
         }
         units[slot][..4].copy_from_slice(&start.to_le_bytes());
         units[slot][4..].copy_from_slice(&children.to_le_bytes());
@@ -1486,8 +1552,9 @@ impl Writer {
                 let row = NarrowPosition::of(row, unit.first_line).expect("position fits");
                 self.u16(row.pc);
                 self.u16(row.line);
+                // The eighth byte is the in-memory record's padding: loaders copy the rows.
                 self.0
-                    .extend_from_slice(&[row.end_lines, row.col, row.end_col]);
+                    .extend_from_slice(&[row.end_lines, row.col, row.end_col, 0]);
             }
         } else {
             for entry in &unit.positions {
@@ -1509,6 +1576,10 @@ impl Writer {
         for &top in &unit.live_tops {
             self.u16(top);
         }
+        let steps = crate::decode::step_sites(&unit.code);
+        self.u32(u32::from(steps.unit_steps));
+        self.u32(steps.binary_first);
+        self.u32(steps.binary_end);
         self.count(unit.children.len());
         self.count(unit.consts.len());
         for constant in &unit.consts {
@@ -1764,10 +1835,11 @@ impl<'a, const INDEXED: bool> Reader<'a, INDEXED> {
         let iter = self.span(1)?;
         let exceptions = self.span(16)?;
         let narrow_positions = self.flag()?;
-        let positions = self.span(if narrow_positions { 7 } else { 20 })?;
+        let positions = self.span(if narrow_positions { 8 } else { 20 })?;
         let loops = self.span(4)?;
         let docstring = self.u32()?;
         let live_tops = self.span(2)?;
+        let [unit_steps, binary_first, binary_end] = words(&self.array::<12>()?);
         let children = self.count(MIN_UNIT_BYTES)?;
         let nconsts = self.count(1)?;
         Ok(Header {
@@ -1796,6 +1868,7 @@ impl<'a, const INDEXED: bool> Reader<'a, INDEXED> {
             loops,
             docstring,
             live_tops,
+            steps: [unit_steps, binary_first, binary_end],
             consts: Span {
                 at: self.at,
                 len: nconsts,

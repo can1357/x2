@@ -1521,4 +1521,59 @@ mod tests {
         assert_eq!(sets.registers(2).collect::<Vec<_>>(), vec![0, 2]);
         assert_eq!(sets.registers(1).collect::<Vec<_>>(), vec![0]);
     }
+
+    /// Whether some path from instruction `start` reads `reg` before an edge writes it: the
+    /// definition of membership in the solved row, searched register by register.
+    fn read_ahead(graph: &super::Graph, start: usize, reg: u32) -> bool {
+        let covers = |ranges: super::Ranges| ranges.iter().any(|(lo, hi)| (lo..hi).contains(&reg));
+        let mut seen = vec![false; graph.effects.len()];
+        seen[start] = true;
+        let mut pending = vec![start];
+        while let Some(index) = pending.pop() {
+            if covers(graph.effects[index].reads) {
+                return true;
+            }
+            for &edge in graph.edges(index) {
+                if !covers(graph.written(index, edge)) && !core::mem::replace(&mut seen[edge.to], true) {
+                    pending.push(edge.to);
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn solved_rows_match_a_path_search_through_loops_handlers_and_delegation() {
+        let wide = vec!["x, y"; 40].join(", ");
+        let source = format!(
+            "def loops(d, n):\n    t = 0\n    for k, v in d.items():\n        while n:\n            n -= 1\n            if v: continue\n            if k: break\n        else:\n            t += 1\n        t += len([{wide}, k, v])\n    return t\n\
+             def handlers(a):\n    for x in a:\n        try:\n            with x as y:\n                g(y, [x, y])\n        except E as e:\n            h(e)\n            continue\n        finally:\n            z(x)\n    return {{k: [v for v in a if v] for k in a}}\n\
+             def delegate(a):\n    r = yield from a\n    for y in a:\n        yield y, r\n\
+             async def waits(a):\n    async for y in a:\n        await y\n    async with a as b:\n        return b\n"
+        );
+        let mut ast = frontend::parse::parse(&source, frontend::ast::Mode::Module).expect("source parses");
+        let symbols = frontend::symtable::build(&mut ast).expect("symbol table builds");
+        let module = crate::compile(&ast, &symbols, "live.py").expect("source compiles");
+        let mut units = vec![&module];
+        let mut wide_rows = false;
+        while let Some(code) = units.pop() {
+            units.extend(&code.children);
+            let instructions = crate::decode::decode(&code.code).expect("decodes");
+            let graph = super::Graph::new(code, &instructions).expect("a graph");
+            let sets = live_sets(code).expect("valid code");
+            wide_rows |= code.framesize - code.nlocals > 64;
+            for (index, ins) in instructions.iter().enumerate() {
+                for reg in code.nlocals..code.framesize {
+                    assert_eq!(
+                        sets.contains(index, reg),
+                        read_ahead(&graph, index, reg),
+                        "{}: r{reg} at pc {}",
+                        code.name,
+                        ins.pc
+                    );
+                }
+            }
+        }
+        assert!(wide_rows, "some unit has rows of more than one word");
+    }
 }

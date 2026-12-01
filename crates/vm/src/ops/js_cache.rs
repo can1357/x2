@@ -2,7 +2,6 @@
 //! a guarded hit touches live storage directly and never repeats coercion or descriptor lookup.
 
 use abi::{Op, Value};
-use compiler::opflags::{JS_OP_ADD, JS_OP_BITAND, JS_OP_GE, JS_OP_MOD};
 use gc::Tracer;
 use objects::attrs::{LoadPlan, ShadowCheck, StorePlan};
 use objects::dict::{self, Dict};
@@ -47,11 +46,6 @@ impl BinaryAction {
             Self::Number => "number",
         }
     }
-}
-
-/// Only operators with a non-coercing number leaf get a BINOP site.
-pub(crate) const fn numeric_operator(op: u32) -> bool {
-    matches!(op, JS_OP_ADD..=JS_OP_MOD | JS_OP_BITAND..=JS_OP_GE)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
