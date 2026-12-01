@@ -21,10 +21,17 @@ are part of each time (start-up analysis of the HEAD binary, Apple M4 Max, macOS
 - **Linux** (x86-64 and aarch64, glibc). `x2` is linked `-no-pie` (build.rs), so it has no relative
   relocations to apply or pack. rustc links with `-z relro -z now` and calls imports through the
   GOT (`R_X86_64_GLOB_DAT`, not PLT slots; a test binary has 61 `GLOB_DAT` against 4
-  `JUMP_SLOT`), so lazy binding would defer almost nothing. Each import is a GNU-hash lookup in
-  the global scope (`x2`'s own table, rejected by its Bloom filter, then each needed library),
-  ≈0.1–0.2 µs, ≈0.1 ms for x2's several hundred imports. ELF has no umbrella libraries, so
-  nothing like the macOS cost exists. The kernel maps up to 16 neighbouring 4 KiB page-cache
+  `JUMP_SLOT`), so lazy binding would defer almost nothing. ELF has no umbrella libraries, but
+  the dynamic loader is most of `x2 --version` on the build box (Xeon, Fedora 44, glibc 2.43):
+  4.92 M instructions, of which ≈3 M are `ld.so` relocation and symbol lookup. Almost all of
+  that is `libstdc++.so.6`, which only ICU's C++ needs: its 2,954 symbol relocations (2,793
+  `R_X86_64_64` for vtables and typeinfo, 1,103 `JUMP_SLOT`, 509 `GLOB_DAT`; it is not linked
+  `-Bsymbolic`) are each looked up through the global scope, `x2` first. A C program that only
+  links `libstdc++.so` takes 2.58 M instructions against 0.11 M without it, and a C++ program
+  using what ICU uses (vtables, `dynamic_cast`, `std::mutex`, `std::condition_variable`,
+  `std::call_once`) 2.61 M with the shared library and 0.21 M with `-static-libstdc++`.
+  `x2`'s own ≈1,400 symbol relocations (`R_X86_64_64` and `GLOB_DAT` to libc and friends) cost
+  ≈0.5 M; libcrypto (ADR 0225) ≈0.5 M. The kernel maps up to 16 neighbouring 4 KiB page-cache
   pages per file fault (`fault_around_bytes`, 64 KiB), so scattered code costs about one fault
   per 64 KiB window touched: ≈1.8 µs each on the build box (Xeon, Linux 7.3; a C binary touching
   193 windows of a large text section: 350–380 µs, 22 windows: 42–44 µs). On the build box's
@@ -121,9 +128,26 @@ are part of each time (start-up analysis of the HEAD binary, Apple M4 Max, macOS
      functions and never fails a link. Symbol names carry the crate's Cargo metadata hash, which
      depends on the profile: the list matches the profile it was generated from (`release`, which
      `cargo x dist` also builds) and only partly matches others (`pgo`).
-3. **No Linux flag changes.** `-z pack-relative-relocs` has nothing to pack in a position-dependent
-   executable, `-z lazy` defers only the few PLT calls (and gives up full RELRO), and the
-   dynamic symbol table is already the C API and Node-API lists (`--dynamic-list`).
+3. **Static libstdc++ on GNU/Linux** (`crates/icu/build.rs`). ICU's C++ runtime comes from
+   `libstdc++.a` linked into `x2` (`-l:libstdc++.a`, after ICU's archives): the archive named by
+   `X2_LIBSTDCXX`, else the one the C++ compiler reports (`-print-file-name=libstdc++.a`).
+   Without one, or with `X2_LIBSTDCXX=shared`, `libstdc++.so` is linked as before. The build log
+   names the mode either way (a Cargo warning from `icu`). Where the archive is:
+   Debian and Ubuntu ship it in `libstdc++-<N>-dev`, which the C++ compiler pulls in; Fedora
+   and RHEL in `libstdc++-static`, which is not installed by default (the build box falls back
+   without `X2_LIBSTDCXX`). The runtime's symbols stay out of `x2`'s dynamic symbol table (it is
+   the `--dynamic-list` of the C API and Node-API), so a C++ extension or Node addon that loads
+   `libstdc++.so.6` binds to that library, not to `x2`'s copy; the two runtimes share no objects,
+   since ICU's C++ types never cross its C API. Licence: libstdc++ is GPLv3 with the GCC Runtime
+   Library Exception, which permits linking it into a binary under any licence when it is
+   compiled by GCC or a compatible compiler without a non-GPL plugin, as here.
+4. **No other Linux flag changes.** `-z pack-relative-relocs` has nothing to pack in a
+   position-dependent executable; `-Bsymbolic` and protected visibility do nothing for an
+   executable, whose references to its own symbols the static linker already resolves; `-z
+   lazy` defers only `x2`'s 105 PLT slots (and gives up full RELRO), while the libraries it
+   loads choose their own binding (Fedora's are `BIND_NOW`: relinking a test with `-z lazy`
+   changed nothing); the dynamic symbol table is already the C API and Node-API lists; the hash
+   table is GNU hash only.
 
 ## Consequences
 
@@ -146,5 +170,12 @@ are part of each time (start-up analysis of the HEAD binary, Apple M4 Max, macOS
   (≈0.3 ms), `jit.py` 244 → 56 and `jit.js` 291 → 83 (≈0.35 ms each) [INFERENCE: window counts
   simulated, fault cost measured; the workloads are the list's own, so other programs gain
   less]. A mold-linked build gains nothing.
-- Linux: no change; the dynamic-linking cost there is ≈0.1 ms and no link flag removes it.
+- Linux: static libstdc++, measured on the build box (`perf stat -r 30`, `instructions:u`; the
+  same tree built both ways): `x2 --version` 4.92 M → 1.75 M instructions, empty `.py`
+  21.80 M → 18.62 M (wall 9.64 → 8.60 ms), empty `.js` 38.68 M → 35.50 M (14.84 → 13.06 ms);
+  `ld.so`'s symbol relocations 3,967 → 1,178. The dynamic symbol table is unchanged apart from
+  libstdc++'s own imports. A C extension, a C++ extension (exceptions, RTTI, `iostream`, bound to
+  `libstdc++.so.6`), x2's own C modules (`sqlite3`, `ssl`, `_ctypes`, `decimal`), a C++
+  Node-API addon and ICU through `Intl` behave the same with both binaries. A machine without
+  `libstdc++.a` builds the old way and says so in the build log.
 - Symbol renames erode the order list until it is regenerated; layout never changes behavior.

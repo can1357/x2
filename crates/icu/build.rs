@@ -13,6 +13,14 @@
 //! The source release is `X2_ICU_SOURCE` (the `.tgz`, or a directory it was extracted to),
 //! else a cached download (`X2_ICU_CACHE`, default `$XDG_CACHE_HOME/x2` or
 //! `~/.cache/x2`), fetched with `curl` once and checked against its SHA-256 either way.
+//!
+//! On GNU/Linux the C++ runtime ICU needs is linked statically from `libstdc++.a` (ADR 0212):
+//! `libstdc++.so` would cost every process ≈2.4 M instructions in the dynamic loader, which
+//! looks up its ≈3,000 symbol relocations through the whole global scope. The archive is
+//! `X2_LIBSTDCXX` when that names a file, else the one the C++ compiler finds
+//! (`-print-file-name=libstdc++.a`); `X2_LIBSTDCXX=shared`, or no archive, links `libstdc++.so`
+//! as before. The build log says which (a Cargo warning). libstdc++'s symbols stay out of `x2`'s
+//! dynamic symbol table (`crates/cli/build.rs`), so C++ extensions keep their own runtime.
 
 use std::env;
 use std::fmt::Write as _;
@@ -55,8 +63,61 @@ fn main() {
 
     let i18n = sources(&source.join("i18n"));
     let common = sources(&source.join("common"));
-    compile(&source, &i18n, "U_I18N_IMPLEMENTATION", "icui18n", &os);
-    compile(&source, &common, "U_COMMON_IMPLEMENTATION", "icuuc", &os);
+    let gnu_linux = os == "linux" && env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|abi| abi == "gnu");
+    let i18n_build = compile(&source, &i18n, "U_I18N_IMPLEMENTATION", "icui18n", &os, gnu_linux);
+    compile(&source, &common, "U_COMMON_IMPLEMENTATION", "icuuc", &os, gnu_linux);
+    if gnu_linux {
+        link_libstdcxx(&i18n_build);
+    }
+}
+
+/// Links the C++ runtime for GNU/Linux: `libstdc++.a` when there is one, else `libstdc++.so`.
+fn link_libstdcxx(build: &cc::Build) {
+    println!("cargo:rerun-if-env-changed=X2_LIBSTDCXX");
+    let choice = env::var("X2_LIBSTDCXX").unwrap_or_default();
+    let archive = match choice.as_str() {
+        "shared" => None,
+        "" => {
+            let mut command = build.get_compiler().to_command();
+            command.arg("-print-file-name=libstdc++.a");
+            command
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| String::from_utf8(output.stdout).ok())
+                .map(|path| PathBuf::from(path.trim()))
+                // The driver prints the bare name when it finds no such file.
+                .filter(|path| path.is_absolute() && path.is_file())
+        }
+        path => {
+            let path = PathBuf::from(path);
+            assert!(path.is_file(), "X2_LIBSTDCXX={} is not `shared` or an archive", path.display());
+            println!("cargo:rerun-if-changed={}", path.display());
+            Some(path)
+        }
+    };
+    match archive {
+        Some(archive) => {
+            let directory = archive.parent().expect("an archive path has a directory");
+            let file = archive.file_name().expect("an archive path names a file").to_string_lossy();
+            println!("cargo:rustc-link-search=native={}", directory.display());
+            // The archive itself (`-l:libstdc++.a`), not whichever of the `.so` and the `.a` the
+            // linker would pick for `-lstdc++`.
+            println!("cargo:rustc-link-lib=static:-bundle,+verbatim={file}");
+            println!("cargo:warning=C++ runtime: libstdc++ linked statically from {} (ADR 0212)", archive.display());
+        }
+        None => {
+            println!("cargo:rustc-link-lib=stdc++");
+            let reason = if choice == "shared" {
+                "X2_LIBSTDCXX=shared".to_owned()
+            } else {
+                "the C++ compiler finds no libstdc++.a (Fedora: libstdc++-static; or set X2_LIBSTDCXX to one)".to_owned()
+            };
+            println!(
+                "cargo:warning=C++ runtime: libstdc++.so linked dynamically, ≈2.4 M more instructions at every start, because {reason} (ADR 0212)"
+            );
+        }
+    }
 }
 
 /// The `.cpp` files of one ICU library directory, sorted.
@@ -71,8 +132,16 @@ fn sources(directory: &Path) -> Vec<PathBuf> {
 }
 
 /// Compiles one ICU library as a static archive, as ICU's `configure` would for a static
-/// build without renaming.
-fn compile(source: &Path, files: &[PathBuf], implementation: &str, name: &str, os: &str) {
+/// build without renaming, and returns its build. With `own_cxx_runtime`, the C++ runtime is
+/// left to [`link_libstdcxx`].
+fn compile(
+    source: &Path,
+    files: &[PathBuf],
+    implementation: &str,
+    name: &str,
+    os: &str,
+    own_cxx_runtime: bool,
+) -> cc::Build {
     let mut build = cc::Build::new();
     build
         .cpp(true)
@@ -93,7 +162,11 @@ fn compile(source: &Path, files: &[PathBuf], implementation: &str, name: &str, o
     if os == "windows" {
         build.flag_if_supported("/utf-8").flag_if_supported("/Zc:__cplusplus");
     }
+    if own_cxx_runtime {
+        build.cpp_link_stdlib(None);
+    }
     build.compile(name);
+    build
 }
 
 /// The extracted release (the directory holding `source/`).
