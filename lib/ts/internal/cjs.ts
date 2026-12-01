@@ -21,11 +21,11 @@
 //
 // Not supported: `NODE_PATH` and the global folders.
 
-import * as os from "py:os";
+import * as builtins from "py:builtins";
+import * as sys from "py:sys";
 import * as natives from "internal:modules";
 import process from "node:process";
 import { codedError } from "internal:errors";
-import { dlopen } from "internal:napi";
 import { validateString } from "internal:validators";
 import { ObjectCreate } from "internal:primordials";
 
@@ -44,11 +44,22 @@ export function isBuiltin(id: string): boolean {
 
 /** The module whose file `Module#load` is running, until the file's prologue claims it. */
 let pending: Module | undefined;
-const posix = os.name === "posix";
+const posix = sys.platform !== "win32";
+
+/** Python's `os`, imported on first use: the paths most programs load take none of its
+ * fallbacks, and importing it costs a process or worker about a millisecond. */
+function pyOs(): Dynamic {
+	return builtins.__import__("os");
+}
+
+/** `os.path.realpath(os.path.abspath(filename))`, natively when the file exists. */
+function canonicalFile(filename: string): string {
+	return natives.canonicalPath?.(filename) ?? pyOs().path.realpath(pyOs().path.abspath(filename));
+}
 
 /** `os.path.dirname` on POSIX, including its handling of runs of separators. */
 function dirname(path: string): string {
-	if (!posix) return os.path.dirname(path);
+	if (!posix) return pyOs().path.dirname(path);
 	const end = path.lastIndexOf("/");
 	if (end < 0) return "";
 	let dirEnd = end;
@@ -60,7 +71,7 @@ function absoluteDirectory(dir: string): string {
 	if (posix && dir.startsWith("/") && !dir.includes("/.") && !dir.includes("//") && (dir.length === 1 || !dir.endsWith("/"))) {
 		return dir;
 	}
-	return os.path.abspath(dir);
+	return pyOs().path.abspath(dir);
 }
 
 /** The module mocks of `bun:test` (`mock.module`): what `require(request)` from the file `from`
@@ -228,7 +239,9 @@ export class Module {
 		state.paths = undefined;
 		const loader: string = natives.loader(filename);
 		if (loader === "napi") {
-			dlopen(this, filename);
+			// (Loaded here: `internal:napi` brings `node:buffer` and the web streams, a
+			// millisecond every program and worker would pay.)
+			natives.builtin("internal:napi").dlopen(this, filename);
 		} else if (loader !== "js" && loader !== "python") {
 			this.exports = natives.loadData(filename, loader);
 		} else {
@@ -267,7 +280,7 @@ export class Module {
 	}
 
 	static _nodeModulePaths(from: string): string[] {
-		return nodeModulePaths(os.path.abspath(from));
+		return nodeModulePaths(pyOs().path.abspath(from));
 	}
 
 	/** A `require` resolving relative to the file `filename` (a path or `file:` URL). */
@@ -315,7 +328,7 @@ export function runPluginCommonJS(id: string, run: (module: Module) => void): vo
 }
 
 function wrappedModule(filename: string, isMain: boolean): Module {
-	const resolved: string = natives.canonicalPath?.(filename) ?? os.path.realpath(os.path.abspath(filename));
+	const resolved = canonicalFile(filename);
 	const module = new Module(isMain ? "." : resolved, null);
 	module.filename = resolved;
 	if (isMain) module.path = dirname(resolved);
@@ -345,7 +358,7 @@ export function wrapperArgs(filename: string, isMain: boolean): Dynamic[] {
 
 /** `module.exports` of the CommonJS file `filename`, for an `import` of it. */
 export function importCommonJS(filename: string): Dynamic {
-	return loadFile(os.path.realpath(os.path.abspath(filename)), null);
+	return loadFile(canonicalFile(filename), null);
 }
 
 export default { Module, builtinModules, isBuiltin, createRequire, ensureMainModule, wrapperArgs, importCommonJS };

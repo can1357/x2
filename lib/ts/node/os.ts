@@ -36,13 +36,12 @@
 import * as builtins from "py:builtins";
 import * as errno from "py:errno";
 import * as posix from "py:posix";
-import * as pyos from "py:os";
 import * as pwd from "py:pwd";
 import * as signal from "py:_signal";
 import * as sys from "py:sys";
 import * as time from "py:time";
-import { Buffer } from "node:buffer";
 import { SystemError, systemErrorFrom, uvErrmapGet } from "internal:errors";
+import * as modules from "internal:modules";
 import { validateInt32 } from "internal:validators";
 import * as natives from "internal:node/os";
 import { ObjectCreate, ObjectFreeze, StringPrototypeStartsWith } from "internal:primordials";
@@ -159,7 +158,9 @@ export function endianness(): string {
 
 /** `$HOME` when set and non-empty, else the passwd entry of the effective user (libuv `uv_os_homedir`). */
 export function homedir(): string {
-	const home = pyos.environ.get("HOME");
+	// (Python's `os` is imported here, not with the module: it costs a process or worker about
+	// a millisecond, and most programs never call `homedir` or `tmpdir`.)
+	const home = builtins.__import__("os").environ.get("HOME");
 	if (typeof home === "string" && home.length > 0) return home;
 	try {
 		return String(pwd.getpwuid(posix.geteuid()).pw_dir);
@@ -173,7 +174,7 @@ export function homedir(): string {
 export function tmpdir(): string {
 	let path = "/tmp";
 	for (const name of ["TMPDIR", "TMP", "TEMP", "TEMPDIR"]) {
-		const value = pyos.environ.get(name);
+		const value = builtins.__import__("os").environ.get(name);
 		if (typeof value === "string" && value.length > 0) {
 			path = value;
 			break;
@@ -424,8 +425,10 @@ export function userInfo(options?: { encoding?: string }): Dynamic {
 		if (builtins.isinstance(e, builtins.KeyError)) throwSystemError("ENOENT", "uv_os_get_passwd");
 		throw systemErrorFrom(e, "uv_os_get_passwd");
 	}
-	const asBuffer = options?.encoding === "buffer";
-	const text = (s: string): Dynamic => (asBuffer ? Buffer.from(s) : s);
+	// (`node:buffer` loads here only: with the web streams it brings, it costs every program and
+	// worker that requires `node:os` a millisecond.)
+	const Buffer = options?.encoding === "buffer" ? modules.builtin("node:buffer").Buffer : undefined;
+	const text = (s: string): Dynamic => (Buffer ? Buffer.from(s) : s);
 	return {
 		uid: entry.pw_uid,
 		gid: entry.pw_gid,

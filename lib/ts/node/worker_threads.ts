@@ -49,12 +49,12 @@ import * as posix from "py:posix";
 import * as loop from "internal:loop";
 import * as io from "internal:spawn";
 import * as natives from "internal:worker";
+import * as modules from "internal:modules";
 import { codedError, invalidArgType } from "internal:errors";
 import { isFileHandle, registerMessagePortTransfer } from "internal:clone";
 import { deserialize, serialize } from "internal:serialize";
 import { EventTarget, MessageEvent, defineEventHandlers, eventTargetListeners, uncaughtErrorEvent } from "internal:event-target";
 import { EventEmitter } from "node:events";
-import { fileURLToPath } from "node:url";
 import { SymbolFor } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -232,11 +232,15 @@ class Relay {
 	}
 }
 
-/** The absolute path of a worker's file (a path or a `file:` URL). */
+/** The absolute path of a worker's file (a path or a `file:` URL). `node:url` loads only for
+ * a URL: every worker loads this module, and `node:url` with what it imports costs a few
+ * milliseconds. */
 function workerPath(filename: unknown): string {
-	if (filename instanceof URL) return fileURLToPath(filename);
+	if (typeof filename === "object" && filename !== null && filename instanceof URL) {
+		return modules.builtin("node:url").fileURLToPath(filename);
+	}
 	if (typeof filename !== "string") throw invalidArgType("filename", ["string", "URL"], filename);
-	if (filename.startsWith("file:")) return fileURLToPath(filename);
+	if (filename.startsWith("file:")) return modules.builtin("node:url").fileURLToPath(filename);
 	if (filename.startsWith("/")) return filename;
 	if (filename.startsWith("./") || filename.startsWith("../")) {
 		const parts: string[] = [];

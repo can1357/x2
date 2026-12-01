@@ -1,6 +1,6 @@
 // node:path — Node's POSIX and win32 path algorithms.
 //
-// Ported from Node.js lib/path.js; `process.cwd()` is Python's `os.getcwd()`,
+// Ported from Node.js lib/path.js; `process.cwd()` is Python's `posix.getcwd()`,
 // `matchesGlob` is internal:fs/glob.
 //
 // Copyright Joyent, Inc. and other Node contributors.
@@ -24,7 +24,8 @@
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-import * as os from "py:os";
+import * as builtins from "py:builtins";
+import { getcwd } from "py:posix";
 import * as sys from "py:sys";
 import { validateObject, validateString } from "internal:validators";
 import { matchGlobPattern } from "internal:fs/glob";
@@ -44,7 +45,7 @@ const CHAR_COLON = 58;
 const CHAR_QUESTION_MARK = 63;
 
 function cwd() {
-  return os.getcwd();
+  return getcwd();
 }
 
 function isPathSeparator(code) {
@@ -138,7 +139,9 @@ const win32 = {
         // absolute path, get cwd for that drive, or the process cwd if
         // the drive cwd is not available. We're sure the device is not
         // a UNC path at this points, because UNC paths are always absolute.
-        path = os.environ.get(`=${resolvedDevice}`) || cwd();
+        // (Python's `os` is imported here only: it costs a process or worker about a
+        // millisecond.)
+        path = builtins.__import__("os").environ.get(`=${resolvedDevice}`) || cwd();
 
         // Verify that a cwd was found and that it actually points
         // to our drive. If not, default to the drive's root.
