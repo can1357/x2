@@ -1146,6 +1146,9 @@ impl VmThread {
         let current = self.state;
         assert!(!current.is_null(), "fork() from a thread running Python");
         ThreadReaders::after_fork_child();
+        // The default libuv loop's kernel state is the parent's until remade.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        crate::js_runtime::event_loop::after_fork_child();
         // The sampler's helper thread exists only in the parent; never join it in the child.
         crate::cpu_profile::discard_after_fork(self);
         crate::stack_sampler::discard_after_fork(self);

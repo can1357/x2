@@ -25,7 +25,7 @@ use core::ptr::{NonNull, null_mut};
 use std::io;
 #[cfg(unix)]
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
@@ -265,6 +265,12 @@ static MAIN: Mutex<Option<Main>> = Mutex::new(None);
 /// The default loop's wake handle, for signal handlers (it is never closed).
 static SIGNAL_WAKE: AtomicPtr<uv::uv_async_t> = AtomicPtr::new(null_mut());
 
+/// The process whose default loop [`SIGNAL_WAKE`] belongs to. A forked child shares the
+/// handle but not the loop's kqueue (macOS libuv sends through `EVFILT_USER` on it, and kqueues
+/// are not inherited) until [`after_fork_child`] remakes it: a signal in between must not
+/// send, or libuv aborts.
+static SIGNAL_WAKE_PID: AtomicI32 = AtomicI32::new(0);
+
 /// Initializes libuv's default loop as the calling thread's, the thread that runs x2's program
 /// (the entry point calls it before the interpreter starts). Later calls do nothing.
 ///
@@ -282,6 +288,8 @@ fn claim(main: &mut Option<Main>) -> io::Result<()> {
     // SAFETY: plain call; the default loop lives for the process.
     let raw = NonNull::new(unsafe { uv::uv_default_loop() }).ok_or_else(io::Error::last_os_error)?;
     let wake = new_wake(raw)?;
+    // SAFETY: plain call.
+    SIGNAL_WAKE_PID.store(unsafe { libc::getpid() }, Ordering::Release);
     SIGNAL_WAKE.store(wake.as_ptr(), Ordering::Release);
     *main = Some(Main { thread: thread::current().id(), handle: Loop { raw, wake }, waker: Arc::new(Waker::new(wake)) });
     Ok(())
@@ -291,9 +299,26 @@ fn claim(main: &mut Option<Main>) -> io::Result<()> {
 /// the main thread runs the Python signal handlers.
 pub(crate) fn wake_for_signal() {
     let wake = SIGNAL_WAKE.load(Ordering::Acquire);
-    if !wake.is_null() {
-        // SAFETY: the default loop's wake handle is never closed.
+    // SAFETY: `getpid` is async-signal-safe.
+    if !wake.is_null() && SIGNAL_WAKE_PID.load(Ordering::Acquire) == unsafe { libc::getpid() } {
+        // SAFETY: the default loop's wake handle is never closed, and its loop is this
+        // process's.
         unsafe { uv::uv_async_send(wake) };
+    }
+}
+
+/// In the child of `fork`: remakes the default loop's kernel state (`uv_loop_fork`: its kqueue
+/// or epoll instance and their registrations), after which signals wake it again. Takes no
+/// lock: a thread that no longer exists may have held one.
+pub(crate) fn after_fork_child() {
+    if SIGNAL_WAKE.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    // SAFETY: the default loop was initialized (its wake handle is published) and the
+    // calling thread is the child's only thread.
+    if unsafe { uv::uv_loop_fork(uv::uv_default_loop()) } == 0 {
+        // SAFETY: plain call.
+        SIGNAL_WAKE_PID.store(unsafe { libc::getpid() }, Ordering::Release);
     }
 }
 
