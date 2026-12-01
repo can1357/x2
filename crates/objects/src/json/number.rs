@@ -32,7 +32,7 @@ pub struct Token {
 /// The number token of `bytes` at `start`, or `None` when none starts there:
 /// `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][-+]?[0-9]+)?`, where a `.` or an exponent mark without a
 /// digit after it ends the token before it.
-#[inline]
+#[inline(always)]
 pub fn scan(bytes: &[u8], start: usize) -> Option<Token> {
     let digit = |index: usize| match bytes.get(index) {
         Some(&byte) if byte.is_ascii_digit() => Some(u64::from(byte - b'0')),
@@ -159,19 +159,22 @@ impl Token {
         }
     }
 
+    /// The `f64` nearest to the token when its digits fit a `u64` and the fast algorithms
+    /// decide it; `None` otherwise, when [`Self::float`] reads the text.
+    #[inline(always)]
+    pub fn short_float(self) -> Option<f64> {
+        if self.truncated {
+            return None;
+        }
+        let magnitude = decimal(self.mantissa, self.exponent)?;
+        Some(if self.negative { -magnitude } else { magnitude })
+    }
+
     /// The `f64` nearest to the token, whose text is `text`.
     #[inline]
     pub fn float(self, text: &str) -> f64 {
-        let magnitude = if self.truncated {
-            None
-        } else {
-            decimal(self.mantissa, self.exponent)
-        };
-        match magnitude {
-            Some(value) if self.negative => -value,
-            Some(value) => value,
-            None => text.parse().expect("the JSON number grammar"),
-        }
+        self.short_float()
+            .unwrap_or_else(|| text.parse().expect("the JSON number grammar"))
     }
 }
 

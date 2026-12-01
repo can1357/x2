@@ -114,6 +114,165 @@ pub fn skip_whitespace_run(bytes: &[u8], mut index: usize) -> usize {
     index
 }
 
+/// Documents shorter than this are scanned without [`Blanks`].
+pub const BLANKS_MIN: usize = 128;
+
+/// The JSON whitespace of a one-byte document, one bit per byte, so a gap between tokens is
+/// skipped by one lookup ([`Blanks::skip`]) instead of a loop whose exit depends on the gap's
+/// length. Empty (every lookup declines) for a short or wide document.
+#[derive(Clone, Copy, Default)]
+pub struct Blanks<'a> {
+    /// Bit `i % 64` of word `i / 64` is set when byte `i` is whitespace; the words end with
+    /// at least one past the document, all clear.
+    words: &'a [u64],
+}
+
+/// The words of storage [`Blanks::build`] needs for a document of `len` bytes.
+#[inline]
+pub const fn blank_words(len: usize) -> usize {
+    len / 64 + 2
+}
+
+/// Bit `i` is set when byte `i` of `block` is JSON whitespace.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn blank_mask(block: &[u8; 64]) -> u64 {
+    use core::arch::aarch64::{
+        vandq_u8, vceqq_u8, vdupq_n_u8, vgetq_lane_u64, vld1q_u8, vpaddq_u8, vqtbl1q_u8,
+        vreinterpretq_u64_u8,
+    };
+    // As `non_whitespace`: the four whitespace bytes have distinct low nibbles.
+    const BY_NIBBLE: [u8; 16] = [32, 0, 0, 0, 0, 0, 0, 0, 0, 9, 10, 0, 0, 13, 0, 0];
+    const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // SAFETY: NEON is part of every AArch64 target; `block` holds 64 readable bytes.
+    unsafe {
+        let table = vld1q_u8(BY_NIBBLE.as_ptr());
+        let bits = vld1q_u8(BITS.as_ptr());
+        let low = vdupq_n_u8(15);
+        let lane = |at: usize| {
+            let bytes = vld1q_u8(block.as_ptr().add(at));
+            let expected = vqtbl1q_u8(table, vandq_u8(bytes, low));
+            vandq_u8(vceqq_u8(bytes, expected), bits)
+        };
+        // Three rounds of pairwise sums gather each eight lanes' bits into one byte, in
+        // order: bytes 0-1 from the first sixteen bytes, 2-3 from the next, and so on.
+        let halves = vpaddq_u8(vpaddq_u8(lane(0), lane(16)), vpaddq_u8(lane(32), lane(48)));
+        vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(halves, halves)))
+    }
+}
+
+/// Bit `i` is set when byte `i` of `block` is JSON whitespace.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn blank_mask(block: &[u8; 64]) -> u64 {
+    use core::arch::x86_64::{
+        _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+    };
+    let lane = |at: usize| {
+        // SAFETY: SSE2 is part of every x86-64 target; `block` holds 64 readable bytes.
+        let mask = unsafe {
+            let bytes = _mm_loadu_si128(block.as_ptr().add(at).cast());
+            let equals = |byte: u8| _mm_cmpeq_epi8(bytes, _mm_set1_epi8(byte.cast_signed()));
+            _mm_movemask_epi8(_mm_or_si128(
+                _mm_or_si128(equals(b' '), equals(b'\n')),
+                _mm_or_si128(equals(b'\r'), equals(b'\t')),
+            ))
+        };
+        u64::from(mask.cast_unsigned() & 0xffff)
+    };
+    lane(0) | lane(16) << 16 | lane(32) << 32 | lane(48) << 48
+}
+
+/// Bit `i` is set when byte `i` of `block` is JSON whitespace.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline(always)]
+fn blank_mask(block: &[u8; 64]) -> u64 {
+    block
+        .iter()
+        .enumerate()
+        .fold(0, |mask, (i, &byte)| mask | u64::from(is_whitespace(u32::from(byte))) << i)
+}
+
+impl<'a> Blanks<'a> {
+    /// The whitespace of `bytes`, written to `words` (at least [`blank_words`] long).
+    pub fn build(bytes: &[u8], words: &'a mut [u64]) -> Self {
+        let words = &mut words[..blank_words(bytes.len())];
+        let (blocks, tail) = bytes.as_chunks::<64>();
+        for (word, block) in words.iter_mut().zip(blocks) {
+            *word = blank_mask(block);
+        }
+        words[blocks.len()] = tail.iter().enumerate().fold(0, |mask, (i, &byte)| {
+            mask | u64::from(is_whitespace(u32::from(byte))) << i
+        });
+        words[blocks.len() + 1] = 0;
+        Self { words }
+    }
+
+    /// Whether lookups decline (no map was built).
+    #[inline(always)]
+    pub fn is_empty(self) -> bool {
+        self.words.is_empty()
+    }
+
+    /// The index of the first byte at or after `index` that is not whitespace (the
+    /// document's length past its end), for `index` at most the length.
+    #[inline(always)]
+    pub fn skip(self, index: usize) -> usize {
+        let word = index / 64;
+        let (Some(&low), Some(&high)) = (self.words.get(word), self.words.get(word + 1)) else {
+            return index;
+        };
+        // The bits from `index` on, two words wide: a gap shorter than 65 bytes ends inside.
+        let window = (u128::from(high) << 64 | u128::from(low)) >> (index % 64);
+        let run = window.trailing_ones() as usize;
+        if run < 128 - index % 64 {
+            index + run
+        } else {
+            self.skip_long(index + run)
+        }
+    }
+
+    /// [`Self::skip`] past a gap longer than its window, a word at a time.
+    #[cold]
+    #[inline(never)]
+    fn skip_long(self, mut index: usize) -> usize {
+        // The clear word after the document ends every run.
+        while let Some(&word) = self.words.get(index / 64) {
+            let shift = index % 64;
+            let run = (word >> shift).trailing_ones() as usize;
+            if run < 64 - shift {
+                return index + run;
+            }
+            index += 64 - shift;
+        }
+        index
+    }
+}
+
+/// Runs `body` with the [`Blanks`] of the one-byte document `bytes`: empty for one shorter
+/// than [`BLANKS_MIN`] or one whose first [`BLANKS_MIN`] bytes hold less than an eighth of
+/// whitespace (compact JSON, where tokens rarely have gaps to skip), else built in stack
+/// storage up to 4 KiB and on the heap beyond.
+#[inline]
+pub fn with_blanks<R>(bytes: &[u8], body: impl FnOnce(Blanks<'_>) -> R) -> R {
+    const STACK_WORDS: usize = 66;
+    let words = blank_words(bytes.len());
+    let sparse = || {
+        let (blocks, _) = bytes[..BLANKS_MIN].as_chunks::<64>();
+        let blanks: u32 = blocks.iter().map(|block| blank_mask(block).count_ones()).sum();
+        (blanks as usize) < BLANKS_MIN / 8
+    };
+    if bytes.len() < BLANKS_MIN || sparse() {
+        body(Blanks::default())
+    } else if words <= STACK_WORDS {
+        let mut storage = [0_u64; STACK_WORDS];
+        body(Blanks::build(bytes, &mut storage))
+    } else {
+        let mut storage = vec![0_u64; words];
+        body(Blanks::build(bytes, &mut storage))
+    }
+}
+
 /// The first slot of the key cache for the key whose bytes are `body`; the other one is
 /// `slot ^ 1`.
 #[inline]
@@ -176,6 +335,7 @@ pub fn same_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Unescaped body of a narrow JSON string, excluding its closing quote.
+#[inline]
 pub fn plain_body(bytes: &[u8], start: usize, strict: bool) -> Option<&[u8]> {
     let rest = bytes.get(start..)?;
     let end = string_stop(rest, strict);
@@ -344,7 +504,41 @@ pub fn js_decimal(f: f64, out: &mut [u8; 64]) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{NumberSpellings, js_decimal, key_slot, same_bytes, short_word};
+    use super::{Blanks, NumberSpellings, blank_words, js_decimal, key_slot, same_bytes, short_word};
+
+    /// Every gap of every length at every offset, and the document's end, skip where a byte
+    /// scan stops.
+    #[test]
+    fn blank_maps_skip_where_a_byte_scan_stops() {
+        let scan = |text: &[u8], mut index: usize| {
+            while index < text.len() && matches!(text[index], b' ' | b'\t' | b'\r' | b'\n') {
+                index += 1;
+            }
+            index
+        };
+        for len in [1, 63, 64, 65, 127, 128, 129, 200, 300] {
+            for gap in [0, 1, 2, 31, 63, 64, 65, 127, 128, 129, 200] {
+                for start in (0..len).step_by(7) {
+                    let mut text = vec![b'x'; len];
+                    for (i, byte) in text.iter_mut().enumerate().skip(start).take(gap) {
+                        *byte = b" \t\r\n"[i % 4];
+                    }
+                    let mut words = vec![u64::MAX; blank_words(len)];
+                    let blanks = Blanks::build(&text, &mut words);
+                    for index in 0..=len {
+                        assert_eq!(blanks.skip(index), scan(&text, index), "{len} {gap} {start} {index}");
+                    }
+                }
+            }
+        }
+        for byte in 0..=255_u8 {
+            let text = [byte; 70];
+            let mut words = [0; 3];
+            let blanks = Blanks::build(&text, &mut words);
+            let expected = if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') { 70 } else { 0 };
+            assert_eq!(blanks.skip(0), expected, "{byte:#x}");
+        }
+    }
 
     #[test]
     #[expect(clippy::unnecessary_to_owned, reason = "the copies put equal bytes at another address")]

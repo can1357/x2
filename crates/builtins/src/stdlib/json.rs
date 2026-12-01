@@ -191,8 +191,32 @@ fn encode_basestring(rt: &mut Rt, _: Value, text: Value) -> PyResult<Value> {
     out.finish(rt)
 }
 
+thread_local! {
+    /// Set while a compiled trace decodes through `_json.decode`'s trace body, which must not
+    /// run Python code: an error then only unwinds to the body, which declines, and the
+    /// interpreter's call raises it.
+    static TRACED_DECODE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Whether a trace body is decoding ([`TRACED_DECODE`]).
+pub(crate) fn traced_decode() -> bool {
+    TRACED_DECODE.get()
+}
+
+/// Runs `body` as a trace body's decode ([`TRACED_DECODE`]).
+pub(crate) fn tracing_decode<R>(body: impl FnOnce() -> R) -> R {
+    TRACED_DECODE.set(true);
+    let result = body();
+    TRACED_DECODE.set(false);
+    result
+}
+
 /// `raise_errmsg`: raises `json.decoder.JSONDecodeError(message, text, position)`.
 pub(crate) fn decode_error(rt: &mut Rt, message: &str, text: Value, position: isize) -> Raised {
+    if traced_decode() {
+        // The trace body declines: the interpreter's call raises the real error.
+        return rt.raise(Exc::ValueError, objects::ErrArg::Empty);
+    }
     let instance = int::from_i64(rt, position as i64)
         .and_then(|position| decode_error_instance(rt, message, text, position));
     match instance {
@@ -382,7 +406,8 @@ static DECODE: objects::MethodDef = objects::MethodDef::method(
         max: 3,
         f: scanner::decode,
     },
-);
+)
+.with_trace(scanner::trace_decode);
 
 /// Which native escaper a callable is, if it is one of this module's two functions.
 #[derive(Clone, Copy)]
