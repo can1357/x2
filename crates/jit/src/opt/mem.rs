@@ -313,9 +313,47 @@ pub fn obj_alias(buf: &IrBuf, a: IrRef, b: IrRef) -> Alias {
     obj_alias_at(buf, a, b, None)
 }
 
+/// What the alias queries of one search learned about the guards before one instruction: the
+/// class facts of each object asked about ([`class_facts`]) and, for each pair of objects,
+/// whether a guard told them apart ([`guarded_distinct`], [`class_distinct`]). A search for
+/// an earlier access to a location compares its object with the object of every store it
+/// meets, so it walks the `FLOAD` and `NE` chains once per object and pair instead of once
+/// per store ([`alias_in`]). Valid while the instructions before `at` stay as they are.
+#[derive(Default)]
+pub struct AliasMemo {
+    at: Option<IrRef>,
+    facts: Vec<(IrRef, Vec<(ClassFact, IrRef, IrRef)>)>,
+    apart: Vec<((IrRef, IrRef), bool)>,
+}
+
+impl AliasMemo {
+    /// Forgets everything unless it was learned at `at`.
+    fn at(&mut self, at: IrRef) {
+        if self.at != Some(at) {
+            self.at = Some(at);
+            self.facts.clear();
+            self.apart.clear();
+        }
+    }
+
+    /// The index of `obj`'s class facts at `at` (the memo's instruction).
+    fn facts_of(&mut self, buf: &IrBuf, obj: IrRef, at: IrRef) -> usize {
+        if let Some(index) = self.facts.iter().position(|(known, _)| *known == obj) {
+            return index;
+        }
+        self.facts.push((obj, class_facts(buf, obj, at)));
+        self.facts.len() - 1
+    }
+}
+
 /// [`obj_alias`] at instruction `at` (when given): a guard `NE a b` before `at` (the recorder
 /// guards inlined generators distinct) proves the references different there.
 fn obj_alias_at(buf: &IrBuf, a: IrRef, b: IrRef, at: Option<IrRef>) -> Alias {
+    obj_alias_in(buf, a, b, at, None)
+}
+
+/// [`obj_alias_at`] with what `memo` (when given) learned before.
+fn obj_alias_in(buf: &IrBuf, a: IrRef, b: IrRef, at: Option<IrRef>, memo: Option<&mut AliasMemo>) -> Alias {
     if a == b {
         return Alias::Must;
     }
@@ -336,12 +374,36 @@ fn obj_alias_at(buf: &IrBuf, a: IrRef, b: IrRef, at: Option<IrRef>) -> Alias {
         (true, false) => fresh_alias(buf, a, b),
         (false, true) => fresh_alias(buf, b, a),
         (false, false) => {
-            if at.is_some_and(|at| guarded_distinct(buf, a, b, at) || class_distinct(buf, a, b, at))
-            {
-                Alias::No
-            } else {
-                Alias::May
-            }
+            let Some(at) = at else {
+                return Alias::May;
+            };
+            let apart = match memo {
+                None => {
+                    guarded_distinct(buf, a, b, at) || {
+                        let facts_a = class_facts(buf, a, at);
+                        !facts_a.is_empty() && class_distinct(buf, &facts_a, &class_facts(buf, b, at))
+                    }
+                }
+                Some(memo) => {
+                    memo.at(at);
+                    let key = (a.min(b), a.max(b));
+                    match memo.apart.iter().find(|(pair, _)| *pair == key) {
+                        Some(&(_, apart)) => apart,
+                        None => {
+                            let apart = guarded_distinct(buf, a, b, at) || {
+                                let index_a = memo.facts_of(buf, a, at);
+                                !memo.facts[index_a].1.is_empty() && {
+                                    let index_b = memo.facts_of(buf, b, at);
+                                    class_distinct(buf, &memo.facts[index_a].1, &memo.facts[index_b].1)
+                                }
+                            };
+                            memo.apart.push((key, apart));
+                            apart
+                        }
+                    }
+                }
+            };
+            if apart { Alias::No } else { Alias::May }
         }
     }
 }
@@ -407,17 +469,17 @@ fn guarded_constant(buf: &IrBuf, x: IrRef, at: IrRef) -> Option<u64> {
     None
 }
 
-/// Whether guards before `at` proved `a` and `b` of different classes (jit-ir.md §11.1): their
+/// Whether the class facts of two objects ([`class_facts`] before one instruction) prove them
+/// of different classes (jit-ir.md §11.1): their
 /// classes, or the versions of their classes, were guarded equal to different constants, and
 /// nothing between the earliest and the latest of the loads involved can change an object's
 /// class or a class's version (a `CALLS`, a `CALLG`, a store to `hdr.type` or `type.version`,
 /// a raw store of unknown region).
-fn class_distinct(buf: &IrBuf, a: IrRef, b: IrRef, at: IrRef) -> bool {
-    let facts_a = class_facts(buf, a, at);
-    if facts_a.is_empty() {
-        return false;
-    }
-    let facts_b = class_facts(buf, b, at);
+fn class_distinct(
+    buf: &IrBuf,
+    facts_a: &[(ClassFact, IrRef, IrRef)],
+    facts_b: &[(ClassFact, IrRef, IrRef)],
+) -> bool {
     facts_a.iter().any(|&(fa, type_a, load_a)| {
         facts_b.iter().any(|&(fb, type_b, load_b)| {
             let differ = match (fa, fb) {
@@ -639,13 +701,13 @@ fn escaped(buf: &IrBuf, alloc: IrRef, until: IrRef) -> bool {
 }
 
 /// Whether two item array bases address the same array.
-fn base_alias(buf: &IrBuf, a: IrRef, b: IrRef, at: Option<IrRef>) -> Alias {
+fn base_alias(buf: &IrBuf, a: IrRef, b: IrRef, at: Option<IrRef>, memo: Option<&mut AliasMemo>) -> Alias {
     if a == b {
         return Alias::Must;
     }
     match (items_owner(buf, a), items_owner(buf, b)) {
         (Some((ta, oa)), Some((tb, ob))) => {
-            if ta != tb || obj_alias_at(buf, oa, ob, at) == Alias::No {
+            if ta != tb || obj_alias_in(buf, oa, ob, at, memo) == Alias::No {
                 Alias::No
             } else {
                 Alias::May
@@ -734,10 +796,16 @@ pub fn alias(buf: &IrBuf, a: Loc, b: Loc) -> Alias {
 /// [`alias`] at instruction `at` (when given), using the identity guards before it
 /// ([`obj_alias_at`]).
 pub fn alias_at(buf: &IrBuf, a: Loc, b: Loc, at: Option<IrRef>) -> Alias {
+    alias_in(buf, a, b, at, None)
+}
+
+/// [`alias_at`] with what `memo` (when given) learned from earlier queries at the same
+/// instruction, for a search that asks many ([`AliasMemo`]).
+pub fn alias_in(buf: &IrBuf, a: Loc, b: Loc, at: Option<IrRef>, memo: Option<&mut AliasMemo>) -> Alias {
     match (a, b) {
         (Loc::Field { obj: oa, field: fa }, Loc::Field { obj: ob, field: fb }) => {
             if fa == fb {
-                obj_alias_at(buf, oa, ob, at)
+                obj_alias_in(buf, oa, ob, at, memo)
             } else {
                 Alias::No
             }
@@ -757,7 +825,7 @@ pub fn alias_at(buf: &IrBuf, a: Loc, b: Loc, at: Option<IrRef>) -> Alias {
             if ra == rb {
                 return Alias::Must;
             }
-            match (base_alias(buf, ba, bb, at), index_alias(buf, ia, ib)) {
+            match (base_alias(buf, ba, bb, at, memo), index_alias(buf, ia, ib)) {
                 (Alias::No, _) | (_, Alias::No) => Alias::No,
                 (Alias::Must, Alias::Must) => Alias::Must,
                 _ => Alias::May,
@@ -772,7 +840,7 @@ pub fn alias_at(buf: &IrBuf, a: Loc, b: Loc, at: Option<IrRef>) -> Alias {
             },
         ) => {
             if ia == ib {
-                obj_alias_at(buf, oa, ob, at)
+                obj_alias_in(buf, oa, ob, at, memo)
             } else {
                 Alias::No
             }
@@ -1245,6 +1313,7 @@ pub fn alias_blockers(buf: &IrBuf, calls: &[CallInfo], ins: IrIns) -> Vec<(IrRef
     let floor = loc.anchor().max(IrRef::TH);
     let now = buf.nins();
     let mut events = Events::new(buf, loc, life, ins.op(), now, floor);
+    let mut memo = AliasMemo::default();
     while let Some(r) = events.next(buf) {
         let other = buf.ins(r);
         let op = other.op();
@@ -1255,7 +1324,7 @@ pub fn alias_blockers(buf: &IrBuf, calls: &[CallInfo], ins: IrIns) -> Vec<(IrRef
             let Some(stored) = store_loc(buf, other) else {
                 return Vec::new();
             };
-            match alias_at(buf, loc, stored, Some(now)) {
+            match alias_in(buf, loc, stored, Some(now), Some(&mut memo)) {
                 Alias::No => {}
                 Alias::Must => return pairs,
                 Alias::May => {
@@ -1410,6 +1479,7 @@ pub fn forward_load(
     // was the last, the memory holds it).
     let mut maybe: Option<IrRef> = None;
     let mut events = Events::new(buf, loc, life, ins.op(), now, floor);
+    let mut memo = AliasMemo::default();
     while let Some(r) = events.next(buf) {
         let other = buf.ins(r);
         let op = other.op();
@@ -1418,7 +1488,7 @@ pub fn forward_load(
         }
         if op.is_memory_store() {
             let stored = store_loc(buf, other);
-            match stored.map(|stored| alias_at(buf, loc, stored, Some(now))) {
+            match stored.map(|stored| alias_in(buf, loc, stored, Some(now), Some(&mut memo))) {
                 Some(Alias::No) => {}
                 Some(Alias::Must) => {
                     if loc_same_width(buf, ins, other)
@@ -1767,6 +1837,37 @@ pub fn eliminate_store(
     let floor = loc.anchor().max(IrRef::TH);
     let now = buf.nins();
     let mut write_back = write_back_life(buf, ins, loc, now);
+    let mut memo = AliasMemo::default();
+    // (A read-only field's own stores, an allocation's initialisation, are no events.)
+    if write_back.is_none() && !matches!(loc, Loc::Field { field, .. } if field.readonly()) {
+        // Only stores that may write the location, `LREV` for list items and the calls that
+        // may write it matter: visit just those ([`Events`]).
+        let mut events = Events::new(buf, loc, Life::Mutable, ins.op(), now, floor);
+        while let Some(r) = events.next(buf) {
+            let other = buf.ins(r);
+            let op = other.op();
+            if op == IrOp::LREV {
+                return Ok(StoreAction::Emit);
+            }
+            if op.is_memory_store() {
+                let Some(stored) = store_loc(buf, other) else {
+                    return Ok(StoreAction::Emit);
+                };
+                match alias_in(buf, loc, stored, Some(now), Some(&mut memo)) {
+                    Alias::No => {}
+                    Alias::May => {
+                        if other.op2 != value {
+                            return Ok(StoreAction::Emit);
+                        }
+                    }
+                    Alias::Must => return Ok(earlier_store(buf, ins, loc, r, other, value)),
+                }
+            } else if kills(calls, Life::Mutable, other, spared) {
+                return Ok(StoreAction::Emit);
+            }
+        }
+        return Ok(StoreAction::Emit);
+    }
     let mut r = now;
     while r.0 > floor.0 + 1 {
         r = IrRef(r.0 - 1);
@@ -1787,7 +1888,7 @@ pub fn eliminate_store(
             let Some(stored) = store_loc(buf, other) else {
                 return Ok(StoreAction::Emit);
             };
-            match alias_at(buf, loc, stored, Some(now)) {
+            match alias_in(buf, loc, stored, Some(now), Some(&mut memo)) {
                 Alias::No => {}
                 Alias::May => {
                     write_back = None;
@@ -1795,15 +1896,7 @@ pub fn eliminate_store(
                         return Ok(StoreAction::Emit);
                     }
                 }
-                Alias::Must => {
-                    if other.op2 == value && op == ins.op() {
-                        return Ok(StoreAction::Drop);
-                    }
-                    if op == ins.op() && unobserved(buf, loc, r) {
-                        buf.nop(r);
-                    }
-                    return Ok(StoreAction::Emit);
-                }
+                Alias::Must => return Ok(earlier_store(buf, ins, loc, r, other, value)),
             }
         } else if matches!(op, IrOp::CALLS | IrOp::CALLG)
             && kills(calls, Life::Mutable, other, spared)
@@ -1812,6 +1905,19 @@ pub fn eliminate_store(
         }
     }
     Ok(StoreAction::Emit)
+}
+
+/// The store `ins` (of `value` to `loc`) after `other`, an earlier store at `r` to the same
+/// location with no observer in between: dropped when `other` wrote the same value, and
+/// `other` becomes a `NOP` when nothing after it could observe what it wrote.
+fn earlier_store(buf: &mut IrBuf, ins: IrIns, loc: Loc, r: IrRef, other: IrIns, value: u16) -> StoreAction {
+    if other.op2 == value && other.op() == ins.op() {
+        return StoreAction::Drop;
+    }
+    if other.op() == ins.op() && unobserved(buf, loc, r) {
+        buf.nop(r);
+    }
+    StoreAction::Emit
 }
 
 /// Folds a straight-line `FSTORE (FREF newobj, Field::HdrAux), K32(aux(new_used))` into

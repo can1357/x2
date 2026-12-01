@@ -201,6 +201,26 @@ fn observes(
     }
 }
 
+/// Whether an instruction of opcode `op` may observe memory for [`observes`]: every other
+/// instruction observes no location.
+fn may_observe(op: IrOp) -> bool {
+    matches!(
+        op,
+        IrOp::CALLL
+            | IrOp::CALLA
+            | IrOp::CALLS
+            | IrOp::CALLG
+            | IrOp::LREV
+            | IrOp::DPROBE
+            | IrOp::TPROBE
+            | IrOp::FLOAD
+            | IrOp::ALOAD
+            | IrOp::ILOAD
+            | IrOp::XLOAD
+    ) || op.is_sinkable()
+        || op.is_memory_store()
+}
+
 /// A snapshot describes memory at the *start* of its instruction range. A guard after a
 /// store but still in that range would replay the previous value (or no value at all).
 fn guard_before_next_snapshot(buf: &IrBuf, store: IrRef) -> bool {
@@ -243,6 +263,21 @@ pub fn defer_stores(buf: &mut IrBuf) -> usize {
         }
     }
     let guards = identity_guards(buf, &refs);
+    // What every location's check below asks of the whole trace, once: the start of the
+    // last snapshot whose exit allocates, and the instructions that may observe some memory
+    // (the only ones `observes` can answer yes for), in trace order.
+    let last_allocating_exit = buf
+        .snaps()
+        .iter()
+        .enumerate()
+        .filter(|&(n, _)| exit_allocates(buf, buf.snap_entries(n as u32)))
+        .map(|(_, snap)| snap.ins)
+        .max();
+    let observers: Vec<IrRef> = refs
+        .iter()
+        .copied()
+        .filter(|&r| may_observe(buf.op(r)))
+        .collect();
     let mut deferred = Vec::new();
     for (object, target, loc, stores) in groups {
         if deferred.len() == MAX_DEFERRED {
@@ -274,15 +309,11 @@ pub fn defer_stores(buf: &mut IrBuf) -> usize {
         // deferred stores (a sunk object, a wide int's box: it would collect over the same
         // stale memory).
         let pending = |own: &[IrRef], from: IrRef| {
-            let allocating_exit = !tolerant
-                && buf.snaps().iter().enumerate().any(|(n, snap)| {
-                    snap.ins > from && exit_allocates(buf, buf.snap_entries(n as u32))
-                });
+            let allocating_exit = !tolerant && last_allocating_exit.is_some_and(|ins| ins > from);
             !allocating_exit
                 && !own.iter().any(|&store| guard_before_next_snapshot(buf, store))
-                && !refs
+                && !observers[observers.partition_point(|&r| r <= from)..]
                     .iter()
-                    .filter(|r| **r > from)
                     .any(|&r| observes(buf, &guards, r, loc, own, tolerant))
         };
         let valued = |own: &[IrRef]| -> Vec<(IrRef, IrRef)> {
