@@ -409,26 +409,33 @@ fn writelines(rt: &mut Rt, this: Value, lines: Value) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
-fn raw_read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+/// `RawIOBase.read(size=-1)`; `from_frame` certifies a direct call from a bytecode call
+/// window, so the final resize collects the views `readinto` dropped from the driver floor
+/// up (`memoryview(b).cast('B')` in its returned frame, ADR 0120).
+fn raw_read(rt: &mut Rt, this: Value, args: &[Value], from_frame: bool) -> PyResult<Value> {
     let count = size(rt, args.first().copied().unwrap_or(Value::MISSING))?;
     if count < 0 {
         return call_method(rt, this, "readall", &[]);
     }
-    let buffer = bytes::read_buffer(rt, count.unsigned_abs())?;
-    let read = call_method(rt, this, "readinto", &[buffer])?;
-    if read.is_none() {
-        return Ok(Value::NONE);
-    }
-    let read = integer(rt, read)?;
-    if read < 0 || read > count as i64 {
-        return Err(rt.raise(
-            Exc::ValueError,
-            format!("readinto returned {read} outside buffer size {count}"),
-        ));
-    }
-    // CPython resizes the buffer to what was read (a `BufferError` while `readinto` kept an
-    // export of it, gh-60107), then takes its bytes.
-    bytes::take_read(rt, buffer, read as usize)
+    abi::rooted(rt, 1, |rt, slots| {
+        slots.set(0, bytes::read_buffer(rt, count.unsigned_abs())?);
+        let read = call_method(rt, this, "readinto", &[slots[0]])?;
+        if read.is_none() {
+            return Ok(Value::NONE);
+        }
+        let read = integer(rt, read)?;
+        if read < 0 || read > count as i64 {
+            return Err(rt.raise(
+                Exc::ValueError,
+                format!("readinto returned {read} outside buffer size {count}"),
+            ));
+        }
+        // CPython resizes the buffer to what was read (a `BufferError` while `readinto` kept
+        // an export of it, gh-60107), then takes its bytes.
+        // SAFETY: the buffer is a registered root; past the conversion of the count this body
+        // holds only its receiver and arguments. The certificate is the dispatch's.
+        unsafe { bytes::take_read(rt, slots[0], read as usize, from_frame) }
+    })
 }
 
 fn raw_readall(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -632,7 +639,7 @@ static BASE_METHODS: &[MethodDef] = &[
 static RAW_METHODS: &[MethodDef] = &[
     MethodDef::method(
         "read",
-        NativeFn::Positional {
+        NativeFn::PositionalWithFrameOrigin {
             min: 0,
             max: 1,
             f: raw_read,

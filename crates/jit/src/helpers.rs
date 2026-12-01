@@ -2487,7 +2487,10 @@ unsafe extern "C" fn bytes_add(th: *mut Thread, a: Value, b: Value, inplace: i64
     let result = if inplace == 0 {
         objects::bytes::concat_exact(rt, a, b)
     } else {
-        objects::bytes::inplace_concat_exact(rt, a, b)
+        // SAFETY: no certificate is claimed: an exported bytearray is declined, so the trace
+        // leaves to the interpreter's slow path, which collects obsolete views first
+        // (ADR 0120).
+        unsafe { objects::bytes::inplace_concat_exact(rt, a, b, false) }
     };
     result.map_or(Value::MISSING.to_bits(), to_abi)
 }

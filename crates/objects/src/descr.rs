@@ -752,6 +752,30 @@ fn not_callable(rt: &mut Rt, function: Gc<NativeFunction>) -> Raised {
     )
 }
 
+/// Calls the type slot `method` (`__delitem__`, `__iadd__`, …) on `receiver` from a bytecode
+/// slow path: a native method descriptor `receiver` fits gets the call-window certificate
+/// ([`call_def_from_frame`]); anything else, and an arity mismatch, goes through
+/// [`crate::call::call_method_value`].
+///
+/// # Safety
+/// The caller is a published bytecode slow path whose frame precisely roots `receiver` and
+/// every value of `args` (the instruction's operands), and holds nothing else.
+pub unsafe fn call_slot_from_frame(
+    rt: &mut Rt,
+    method: Value,
+    receiver: Value,
+    args: &[Value],
+) -> PyResult<Value> {
+    if let Some(NativeEntry::Unbound { def, owner }) = native_entry(method)
+        && receiver_fits(rt.type_of(receiver), owner)
+        // SAFETY: caller contract; the receiver passed the descriptor's check above.
+        && let Some(result) = unsafe { call_def_from_frame(rt, def, receiver, args) }
+    {
+        return result;
+    }
+    crate::call::call_method_value(rt, method, receiver, args, Value::NONE)
+}
+
 /// Calls a native function or descriptor: the receiver check of an unbound descriptor, the
 /// `__new__` checks, the arity check, then the body.
 pub fn call_native(

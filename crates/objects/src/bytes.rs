@@ -302,6 +302,18 @@ pub unsafe fn buffer_export(
     }
 }
 
+/// Whether `value` is a `bytearray` (or subclass) some buffer export holds now: what JIT
+/// trace leaves check to decline a resize, so the interpreter's certified path runs it
+/// ([`ExportCounter::held_from_frame`]). Never allocates or collects.
+#[inline]
+pub fn has_exports(value: Value) -> bool {
+    Gc::<ByteArray>::downcast(value).is_some_and(|array| {
+        let counter = array.exports.get();
+        // SAFETY: a nonnull counter is owned by the live array.
+        !counter.is_null() && unsafe { &*counter }.active() != 0
+    })
+}
+
 /// The export counter of `array`, made on its first use: what every resize of the array
 /// checks. The array owns it; it is valid while the array lives.
 pub fn bytearray_exports(array: Gc<ByteArray>) -> *const ExportCounter {
@@ -639,15 +651,29 @@ pub fn read_buffer(rt: &mut Rt, len: usize) -> PyResult<Value> {
 /// of being freed. A reader that writes past what it reports leaves those bytes in a later
 /// request's buffer, as CPython's uninitialised `readinto` buffers show whatever their memory
 /// held.
-pub fn take_read(rt: &mut Rt, buffer: Value, read: usize) -> PyResult<Value> {
+///
+/// `from_frame` certifies a native `read` called directly from a bytecode call window
+/// ([`crate::typeobj::NativeFn::PositionalWithFrameOrigin`]): the export check then collects
+/// obsolete views from the driver floor up ([`ExportCounter::held_from_frame`]).
+///
+/// # Safety
+/// When `from_frame` is true, `buffer` is a registered root and the caller holds no other
+/// heap value but its rooted receiver and arguments.
+pub unsafe fn take_read(
+    rt: &mut Rt,
+    buffer: Value,
+    read: usize,
+    from_frame: bool,
+) -> PyResult<Value> {
     let array = Gc::<ByteArray>::downcast(buffer).expect("a read buffer is a bytearray");
     let (base, len, cap) = (array.base.get(), array.len.get(), array.cap.get());
     if base.is_null() || array.data.get() != base || cap != len + 1 || read > len {
         let filled = Value::int(read as i64).expect("read size within the buffer size");
-        mutate::resize(rt, buffer, filled, false)?;
+        mutate::resize(rt, buffer, filled, from_frame)?;
         return mutate::take_bytes(rt, buffer, &[]);
     }
-    check_exports(rt, array)?;
+    // SAFETY: caller contract.
+    unsafe { check_exports_from_frame(rt, array, from_frame) }?;
     // SAFETY: the window holds `len >= read` initialised bytes; `from_bytes` copies them
     // before anything can change the rooted buffer.
     let result = from_bytes(rt, unsafe { slice::from_raw_parts(base, read) })?;
@@ -1142,12 +1168,40 @@ pub fn concat_exact(rt: &mut Rt, a: Value, b: Value) -> Option<PyResult<Value>> 
 }
 
 /// Handles `+=` of exact byte sequences that do not alias a mutable destination.
-pub fn inplace_concat_exact(rt: &mut Rt, a: Value, b: Value) -> Option<PyResult<Value>> {
+///
+/// `from_frame` certifies a bytecode slow path whose frame roots both operands
+/// ([`crate::number::inplace_op_from_frame`]): a growing `bytearray` with exports then
+/// collects obsolete views from the driver floor up ([`ExportCounter::held_from_frame`]).
+/// Without the certificate an exported `bytearray` is declined (`None`): the caller's generic
+/// path checks its exports, and a JIT trace leaves to the interpreter's certified one.
+///
+/// # Safety
+/// When `from_frame` is true, the published frame roots `a` and `b`, and the caller holds
+/// nothing else.
+pub unsafe fn inplace_concat_exact(
+    rt: &mut Rt,
+    a: Value,
+    b: Value,
+    from_frame: bool,
+) -> Option<PyResult<Value>> {
     let lhs = View::exact(rt, a)?;
     let rhs = View::exact(rt, b)?;
     let result = match lhs {
         View::Bytes(_) => concat_data(rt, a, lhs, b, rhs.data()),
-        View::Array(array) if a != b => mutate::append_data(rt, array, rhs.data()).map(|()| a),
+        View::Array(array) if a != b => {
+            if has_exports(a) {
+                if !from_frame {
+                    return None;
+                }
+                if !rhs.data().is_empty() {
+                    // SAFETY: caller contract; the appended bytes live in the rooted `b`.
+                    if let Err(error) = unsafe { check_exports_from_frame(rt, array, true) } {
+                        return Some(Err(error));
+                    }
+                }
+            }
+            mutate::append_data(rt, array, rhs.data()).map(|()| a)
+        }
         View::Array(_) => return None,
     };
     black_box(b);
@@ -1694,15 +1748,17 @@ static ARRAY_METHODS: &[MethodDef] = common_methods![
     ),
     MethodDef::method(
         "__setitem__",
-        NativeFn::Positional {
+        NativeFn::PositionalWithFrameOrigin {
             min: 2,
             max: 2,
             f: mutate::setitem
         }
     ),
-    MethodDef::method("__delitem__", NativeFn::OneArg(mutate::delitem)),
-    MethodDef::method("__iadd__", NativeFn::OneArg(mutate::iadd)).as_sequence_slot(),
-    MethodDef::method("__imul__", NativeFn::OneArg(mutate::imul)).as_sequence_slot(),
+    MethodDef::method("__delitem__", NativeFn::OneArgWithFrameOrigin(mutate::delitem)),
+    MethodDef::method("__iadd__", NativeFn::OneArgWithFrameOrigin(mutate::iadd))
+        .as_sequence_slot(),
+    MethodDef::method("__imul__", NativeFn::OneArgWithFrameOrigin(mutate::imul))
+        .as_sequence_slot(),
     MethodDef::method("__alloc__", NativeFn::NoArgs(mutate::alloc)),
     MethodDef::method("append", NativeFn::OneArgWithFrameOrigin(mutate::append))
         .with_trace(mutate::trace_append),

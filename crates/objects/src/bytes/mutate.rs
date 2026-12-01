@@ -84,15 +84,34 @@ pub(super) fn getitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     };
     Ok(Value::int(i64::from(view.data()[index])).expect("byte fits"))
 }
-pub(super) fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+/// `b[key] = value`; `from_frame` as for [`delitem`].
+pub(super) fn setitem(rt: &mut Rt, this: Value, args: &[Value], from_frame: bool) -> PyResult<Value> {
     let obj = array(this);
     let key = args[0];
     let value = args[1];
+    // The slice assignments that change the size, which check exports: certified ones
+    // collect obsolete views first. The replacement is a rooted argument's content or a Rust
+    // buffer; past the conversions the body holds nothing else.
+    let certify = |rt: &mut Rt, bounds: (isize, isize, isize, usize), replacement: usize| {
+        let (start, stop, step, _) = bounds;
+        let resizes = if step == 1 {
+            (stop.max(start) - start) as usize != replacement
+        } else {
+            replacement == 0
+        };
+        if resizes {
+            // SAFETY: as above; the certificate is the dispatch's.
+            unsafe { super::check_exports_from_frame(rt, obj, from_frame) }
+        } else {
+            Ok(())
+        }
+    };
     if let Some(slice) = Gc::<Slice>::downcast(key) {
         let (start, stop, step) = slice::unpack(rt, slice)?;
         if let Some(other) = Gc::<ByteArray>::downcast(value).filter(|v| *v != obj) {
             // CPython takes a distinct bytearray's native contents, even for a subclass.
             let bounds = slice::normalize(start, stop, step, obj.len.get());
+            certify(rt, bounds, View::Array(other).data().len())?;
             let result = assign_slice(rt, obj, bounds, View::Array(other).data());
             black_box(other);
             result?;
@@ -114,12 +133,14 @@ pub(super) fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Valu
         if rt.is_exact(value, BuiltinType::Bytes) {
             let (start, stop, step) = slice::unpack(rt, slice)?;
             let bounds = slice::normalize(start, stop, step, obj.len.get());
+            certify(rt, bounds, receiver(value).data().len())?;
             assign_slice(rt, obj, bounds, receiver(value).data())?;
         } else {
             // Self-assignment needs a snapshot before the second index conversion.
             let replacement = iterable_bytes(rt, value, Collect::Array)?;
             let (start, stop, step) = slice::unpack(rt, slice)?;
             let bounds = slice::normalize(start, stop, step, obj.len.get());
+            certify(rt, bounds, replacement.len())?;
             assign_slice(rt, obj, bounds, &replacement)?;
         }
         return Ok(Value::NONE);
@@ -353,8 +374,12 @@ fn delete_selected(
     }
 }
 
-pub(super) fn delitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
+/// `del b[key]`; `from_frame` certifies a direct call from a bytecode call window or slow
+/// path ([`crate::descr::call_slot_from_frame`]), as for [`resize`].
+pub(super) fn delitem(rt: &mut Rt, this: Value, key: Value, from_frame: bool) -> PyResult<Value> {
     let obj = array(this);
+    // SAFETY (each check below): past the key's conversion this body holds only its
+    // receiver and Rust integers; the certificate is the dispatch's.
     if let Some(slice) = Gc::<Slice>::downcast(key) {
         let (start, stop, step) = slice::unpack(rt, slice)?;
         let (start, stop, step, count) = slice::normalize(start, stop, step, obj.len.get());
@@ -362,9 +387,13 @@ pub(super) fn delitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
             let start = (start.max(0) as usize).min(obj.len.get());
             let stop = (stop.max(start as isize) as usize).min(obj.len.get());
             if start != stop {
+                // SAFETY: as above.
+                unsafe { super::check_exports_from_frame(rt, obj, from_frame) }?;
                 splice(rt, obj, start, stop, &[])?;
             }
         } else {
+            // SAFETY: as above.
+            unsafe { super::check_exports_from_frame(rt, obj, from_frame) }?;
             delete_selected(rt, obj, start, step, count)?;
         }
     } else {
@@ -372,6 +401,8 @@ pub(super) fn delitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
         let Some(index) = normalized(index, obj.len.get()) else {
             return Err(rt.raise(Exc::IndexError, "bytearray index out of range"));
         };
+        // SAFETY: as above.
+        unsafe { super::check_exports_from_frame(rt, obj, from_frame) }?;
         splice(rt, obj, index, index + 1, &[])?;
     }
     Ok(Value::NONE)
@@ -402,7 +433,10 @@ pub(super) fn trace_append(
     let &[item] = args else {
         return None;
     };
-    (names.is_none() && item.is_int_or_bool()).then(|| append(rt, this, item, false))
+    // With exports the resize may be refused: the trace declines, so the interpreter's
+    // certified call collects obsolete views first (ADR 0120).
+    (names.is_none() && item.is_int_or_bool() && !super::has_exports(this))
+        .then(|| append(rt, this, item, false))
 }
 
 /// `bytearray.extend(items)`; `from_frame` as for [`resize`].
@@ -458,8 +492,18 @@ pub(super) fn extend(rt: &mut Rt, this: Value, items: Value, from_frame: bool) -
     splice(rt, obj, n, n, &data)?;
     Ok(Value::NONE)
 }
-pub(super) fn iadd(rt: &mut Rt, this: Value, items: Value) -> PyResult<Value> {
-    extend_buffer(rt, array(this), items, None)?;
+/// `b += items` (`sq_inplace_concat`); `from_frame` as for [`delitem`].
+pub(super) fn iadd(rt: &mut Rt, this: Value, items: Value, from_frame: bool) -> PyResult<Value> {
+    let obj = array(this);
+    if (rt.is_exact(items, BuiltinType::Bytes)
+        || (rt.is_exact(items, BuiltinType::ByteArray) && items != this))
+        && super::len(items).is_some_and(|len| len != 0)
+    {
+        // SAFETY: the bytes to append live in the rooted argument; nothing else is held.
+        // The certificate is the dispatch's.
+        unsafe { super::check_exports_from_frame(rt, obj, from_frame) }?;
+    }
+    extend_buffer(rt, obj, items, None)?;
     Ok(this)
 }
 
@@ -520,9 +564,22 @@ fn extend_buffer(
     pin.release(rt);
     result
 }
-pub(super) fn imul(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
+/// `b *= count` (`sq_inplace_repeat`); `from_frame` as for [`delitem`].
+pub(super) fn imul(rt: &mut Rt, this: Value, count: Value, from_frame: bool) -> PyResult<Value> {
     let count = number::index_isize(rt, count, Some(Exc::OverflowError))?.max(0) as usize;
-    repeat_array(rt, array(this), count)?;
+    let obj = array(this);
+    // Only a representable size change checks exports (an overflow is a `MemoryError`).
+    if obj
+        .len
+        .get()
+        .checked_mul(count)
+        .is_some_and(|len| isize::try_from(len).is_ok() && len != obj.len.get())
+    {
+        // SAFETY: past the conversion this body holds only its receiver and Rust integers;
+        // the certificate is the dispatch's.
+        unsafe { super::check_exports_from_frame(rt, obj, from_frame) }?;
+    }
+    repeat_array(rt, obj, count)?;
     Ok(this)
 }
 fn repeat_array(rt: &mut Rt, obj: Gc<ByteArray>, count: usize) -> PyResult<()> {

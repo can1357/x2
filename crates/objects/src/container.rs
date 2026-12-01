@@ -458,6 +458,30 @@ pub fn getitem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
 
 /// `obj[key] = value`.
 pub fn setitem(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult<()> {
+    // SAFETY: no certificate is claimed.
+    unsafe { setitem_impl::<false>(rt, obj, key, value) }
+}
+
+/// [`setitem`] from a bytecode slow path (`SET_ITEM`): a native `__setitem__` gets the
+/// call-window certificate ([`crate::descr::call_slot_from_frame`]), so a resizing slice
+/// assignment collects obsolete views from the driver floor up.
+///
+/// # Safety
+/// As for [`crate::descr::call_slot_from_frame`]: the published frame roots `obj`, `key` and
+/// `value`, and the caller holds nothing else.
+pub unsafe fn setitem_from_frame(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult<()> {
+    // SAFETY: caller contract.
+    unsafe { setitem_impl::<true>(rt, obj, key, value) }
+}
+
+/// # Safety
+/// When `FROM_FRAME`, as for [`setitem_from_frame`].
+unsafe fn setitem_impl<const FROM_FRAME: bool>(
+    rt: &mut Rt,
+    obj: Value,
+    key: Value,
+    value: Value,
+) -> PyResult<()> {
     if let Some(items) = Gc::<List>::exact(obj) {
         return list::setitem(rt, items, key, value);
     }
@@ -469,6 +493,11 @@ pub fn setitem(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult<()
     }
     let ty = rt.type_of(obj);
     if let Some(method) = ty.slot(Slot::SetItem) {
+        if FROM_FRAME {
+            // SAFETY: caller contract.
+            return unsafe { crate::descr::call_slot_from_frame(rt, method, obj, &[key, value]) }
+                .map(drop);
+        }
         return call_method_value(rt, method, obj, &[key, value], Value::NONE).map(drop);
     }
     if ty.has_flags(TypeFlags::HEAP_TYPE) && ty.slot(Slot::DelItem).is_some() {
@@ -488,6 +517,22 @@ pub fn setitem(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult<()
 
 /// `del obj[key]`.
 pub fn delitem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<()> {
+    // SAFETY: no certificate is claimed.
+    unsafe { delitem_impl::<false>(rt, obj, key) }
+}
+
+/// [`delitem`] from a bytecode slow path (`DEL_ITEM`), as [`setitem_from_frame`].
+///
+/// # Safety
+/// The published frame roots `obj` and `key`, and the caller holds nothing else.
+pub unsafe fn delitem_from_frame(rt: &mut Rt, obj: Value, key: Value) -> PyResult<()> {
+    // SAFETY: caller contract.
+    unsafe { delitem_impl::<true>(rt, obj, key) }
+}
+
+/// # Safety
+/// When `FROM_FRAME`, as for [`delitem_from_frame`].
+unsafe fn delitem_impl<const FROM_FRAME: bool>(rt: &mut Rt, obj: Value, key: Value) -> PyResult<()> {
     if let Some(items) = Gc::<List>::exact(obj) {
         return list::delitem(rt, items, key);
     }
@@ -496,6 +541,11 @@ pub fn delitem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<()> {
     }
     let ty = rt.type_of(obj);
     if let Some(method) = ty.slot(Slot::DelItem) {
+        if FROM_FRAME {
+            // SAFETY: caller contract.
+            return unsafe { crate::descr::call_slot_from_frame(rt, method, obj, &[key]) }
+                .map(drop);
+        }
         return call_method_value(rt, method, obj, &[key], Value::NONE).map(drop);
     }
     if ty.has_flags(TypeFlags::HEAP_TYPE) && ty.slot(Slot::SetItem).is_some() {

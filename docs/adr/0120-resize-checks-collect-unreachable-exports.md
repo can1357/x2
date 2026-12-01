@@ -51,8 +51,17 @@ per-instruction liveness tables (dead temporaries and returned frames' slots are
   (after its argument conversions, before it acquires any other buffer). The certified
   methods: `bytearray.resize/append/extend/insert/pop/remove/clear`,
   `array.array.append/extend/frombytes/fromlist/fromunicode/insert/pop/remove/clear`,
-  `BytesIO.write/truncate/close`, `mmap.close/resize/__exit__` and `ctypes.resize`. The
-  collection otherwise behaves like `Rt::collect`, not Python's explicit `gc.collect()`.
+  `BytesIO.write/truncate/close`, `mmap.close/resize/__exit__`, `ctypes.resize` and
+  `RawIOBase.read` (its buffer a registered root around `readinto`). The operator forms get
+  the same certificate from their bytecode slow paths, which root their operands:
+  `SET_ITEM`/`DEL_ITEM` through `container::{setitem,delitem}_from_frame` and the in-place
+  operators through `number::inplace_op_from_frame` call a native slot with
+  `descr::call_slot_from_frame`, so `del b[i:j]`, slice assignment, `+=` and `*=` of
+  `bytearray` and `array.array` are certified too. A JIT trace cannot give the certificate
+  (its spills lie below the driver floor): its leaves for a resize (`bytearray.append`'s
+  trace body, the `+=` helper) decline when the exporter has exports, so the trace leaves
+  and the interpreter's certified path runs the operation. The collection otherwise behaves
+  like `Rt::collect`, not Python's explicit `gc.collect()`.
 - Safety at the call sites. A collection frees only unreachable objects and moves nothing.
   What the frames above the check hold when it runs: the exporter and the arguments (rooted
   by the caller's frame or conservatively), Rust-owned byte vectors, and slices into the
@@ -71,11 +80,12 @@ per-instruction liveness tables (dead temporaries and returned frames' slots are
 - Deviation: a view kept only by cyclic garbage no longer blocks the resize (CPython raises
   until its cycle collector runs).
 - Residual difference: a stale conservative root can still block a resize that CPython
-  allows where no certificate applies: a resize run from a live JIT trace or called by
-  another native function (which may use or publish a view held only in its locals), and
-  the slot paths (`del b[i:j]`, slice assignment, `+=`, `*=`, including `bytearray`'s
-  `inplace_concat_exact`), which handlers call without a certificate. Callee-saved registers
+  allows where no certificate applies: a resize called by another native function (which
+  may use or publish a view held only in its locals; `operator.iadd`, a C extension's
+  `PyByteArray_Resize`), and a `+=` whose right operand is a buffer other than an exact
+  `bytes`/`bytearray` (its export is pinned while the resize runs). Callee-saved registers
   are still scanned. `temporary_view_resizes.py` covers the certified methods,
+  `temporary_view_slot_resizes.py` the operator forms and `RawIOBase.read`,
   `bytesio_views_closed.py` the direct discarded view, and `bytesio_native_owners.py` the
   suspended dictionary update and the slice's independent native lease.
 - Cost: nothing while no export is active (one load and compare, inlined). An operation

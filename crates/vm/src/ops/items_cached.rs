@@ -614,7 +614,8 @@ pub unsafe extern "C" fn set_item(
 ) -> u64 {
     // SAFETY: slow! published the running thread; no other mutable Rt borrow exists.
     let rt = unsafe { Rt::from_thread(th) };
-    let result = container::setitem(rt, object, key, value);
+    // SAFETY: the published frame roots the operands; nothing else is held here.
+    let result = unsafe { container::setitem_from_frame(rt, object, key, value) };
     // The countdown runs here, so a site that is not due makes no call.
     // SAFETY: the fixed site array is rooted by the active frame's function.
     if result.is_ok() && unsafe { quicken::due(addr_of_mut!((*site).state)) } {

@@ -1,0 +1,27 @@
+x2-expect 1
+source a22d610763376cdf8f19b2d98fba83dea1e8105991f13327df6b218f75ad3188
+exit 0
+exception -
+stdout 644
+bytearray delete 3 BufferError
+bytearray delete [1, 2, 3]
+bytearray delete_step 2 BufferError
+bytearray delete_step [1, 3]
+bytearray assign 6 BufferError
+bytearray assign [0, 1, 2, 1, 2, 3]
+bytearray iadd 6 BufferError
+bytearray iadd [0, 1, 2, 3, 0, 1]
+bytearray imul 8 BufferError
+bytearray imul [0, 1, 2, 3, 0, 1, 2, 3]
+array delete 3 BufferError
+array delete [1, 2, 3]
+array delete_step 2 BufferError
+array delete_step [1, 3]
+array assign 6 BufferError
+array assign [0, 1, 2, 1, 2, 3]
+array iadd 6 BufferError
+array iadd [0, 1, 2, 3, 0, 1]
+array imul 8 BufferError
+array imul [0, 1, 2, 3, 0, 1, 2, 3]
+bytearray(b'bxyzdef++bxyzdef++')
+b'raw'

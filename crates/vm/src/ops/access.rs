@@ -922,8 +922,9 @@ rt_path!(load_attr(object: Value, name: Value) rt => to_abi(attribute::getattr(r
 rt_path!(store_attr(object: Value, name: Value, value: Value) rt => unit_to_abi(attribute::setattr(rt, object, name, value)));
 rt_path!(delete_attr(object: Value, name: Value) rt => unit_to_abi(attribute::delattr(rt, object, name)));
 rt_path!(get_item(object: Value, key: Value) rt => to_abi(container::getitem(rt, object, key)));
-rt_path!(set_item(object: Value, key: Value, value: Value) rt => unit_to_abi(container::setitem(rt, object, key, value)));
-rt_path!(del_item(object: Value, key: Value) rt => unit_to_abi(container::delitem(rt, object, key)));
+// SAFETY (both): the published frame roots the operands; the slow path holds nothing else.
+rt_path!(set_item(object: Value, key: Value, value: Value) rt => unit_to_abi(unsafe { container::setitem_from_frame(rt, object, key, value) }));
+rt_path!(del_item(object: Value, key: Value) rt => unit_to_abi(unsafe { container::delitem_from_frame(rt, object, key) }));
 rt_path!(list_get_item(list: Gc<List>, key: Value) rt => to_abi(list::getitem(rt, list, key)));
 rt_path!(list_set_item(list: Gc<List>, key: Value, value: Value) rt => unit_to_abi(list::setitem(rt, list, key, value)));
 rt_path!(no_locals() rt => to_abi(Err(rt.raise(Exc::SystemError, "no locals found"))));

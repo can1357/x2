@@ -291,12 +291,38 @@ pub fn binary_op(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> 
     if !result.is_not_implemented() {
         return Ok(result);
     }
-    operator_fallback(rt, op, OperatorForm::Binary, a, b)
+    // SAFETY: no certificate is claimed.
+    unsafe { operator_fallback::<false>(rt, op, OperatorForm::Binary, a, b) }
 }
 
 /// `a op= b`: `__iop__`, then the binary protocol, then the sequence in-place methods.
 /// Returns the value to store back into the target.
 pub fn inplace_op(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
+    // SAFETY: no certificate is claimed.
+    unsafe { inplace_op_impl::<false>(rt, op, a, b) }
+}
+
+/// [`inplace_op`] from the bytecode slow path of the in-place operators: the byte sequences'
+/// `+=` and the native sequence in-place methods (`bytearray.__iadd__`, `__imul__`) get the
+/// call-window certificate, so a resize collects obsolete views from the driver floor up
+/// ([`crate::buffer::ExportCounter::held_from_frame`]).
+///
+/// # Safety
+/// The published frame roots `a` and `b`, and the caller holds nothing else.
+pub unsafe fn inplace_op_from_frame(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
+    // SAFETY: caller contract.
+    unsafe { inplace_op_impl::<true>(rt, op, a, b) }
+}
+
+/// # Safety
+/// When `FROM_FRAME`, as for [`inplace_op_from_frame`].
+#[inline(always)]
+unsafe fn inplace_op_impl<const FROM_FRAME: bool>(
+    rt: &mut Rt,
+    op: BinOp,
+    a: Value,
+    b: Value,
+) -> PyResult<Value> {
     if is_exact_number(a) && is_exact_number(b) {
         if !numeric::supports(op, a, b) {
             // The in-place form names its own operator (`<<=`, `@=`).
@@ -320,7 +346,8 @@ pub fn inplace_op(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value>
         return Ok(a);
     }
     if op == BinOp::Add
-        && let Some(result) = bytes::inplace_concat_exact(rt, a, b)
+        // SAFETY: caller contract when `FROM_FRAME`.
+        && let Some(result) = unsafe { bytes::inplace_concat_exact(rt, a, b, FROM_FRAME) }
     {
         return result;
     }
@@ -328,19 +355,24 @@ pub fn inplace_op(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value>
     if !result.is_not_implemented() {
         return Ok(result);
     }
-    operator_fallback(rt, op, OperatorForm::InPlace, a, b)
+    // SAFETY: caller contract when `FROM_FRAME`.
+    unsafe { operator_fallback::<FROM_FRAME>(rt, op, OperatorForm::InPlace, a, b) }
 }
 
 /// What follows a declined number protocol: the sequence methods, then the
-/// "unsupported operand type(s)" `TypeError`.
-fn operator_fallback(
+/// "unsupported operand type(s)" `TypeError`. `FROM_FRAME` as for [`inplace_op_from_frame`].
+///
+/// # Safety
+/// When `FROM_FRAME`, as for [`inplace_op_from_frame`].
+unsafe fn operator_fallback<const FROM_FRAME: bool>(
     rt: &mut Rt,
     op: BinOp,
     form: OperatorForm,
     a: Value,
     b: Value,
 ) -> PyResult<Value> {
-    if let Some(result) = sequence_fallback(rt, op, a, b, form) {
+    // SAFETY: caller contract when `FROM_FRAME`.
+    if let Some(result) = unsafe { sequence_fallback::<FROM_FRAME>(rt, op, a, b, form) } {
         return result;
     }
     let symbol = match form {
@@ -497,7 +529,8 @@ pub fn operand_resume(
     if !result.is_not_implemented() {
         return Ok(result);
     }
-    operator_fallback(rt, op, form, a, b)
+    // SAFETY: no certificate is claimed.
+    unsafe { operator_fallback::<false>(rt, op, form, a, b) }
 }
 
 /// Runs the number protocol natively after the step `after`: the first result that is not
@@ -857,7 +890,10 @@ fn call_operand(
 
 /// CPython's fallback to the sequence slots after the number stage declined: `None` when the
 /// operands are not builtin sequences (or the operator has no sequence form).
-fn sequence_fallback(
+///
+/// # Safety
+/// When `FROM_FRAME`, as for [`inplace_op_from_frame`].
+unsafe fn sequence_fallback<const FROM_FRAME: bool>(
     rt: &mut Rt,
     op: BinOp,
     a: Value,
@@ -877,7 +913,11 @@ fn sequence_fallback(
     .or_else(|| sequence_method(ta, binary));
     if let Some(method) = left {
         return Some(if op == BinOp::Mul {
-            repeat_slot(rt, method, a, b)
+            // SAFETY: caller contract when `FROM_FRAME`.
+            unsafe { repeat_slot::<FROM_FRAME>(rt, method, a, b) }
+        } else if FROM_FRAME {
+            // SAFETY: caller contract: the frame roots both operands.
+            unsafe { crate::descr::call_slot_from_frame(rt, method, a, &[b]) }
         } else {
             call_method_value(rt, method, a, &[b], Value::NONE)
         });
@@ -885,7 +925,8 @@ fn sequence_fallback(
     if op == BinOp::Mul {
         let tb = rt.type_of(b);
         if let Some(method) = sequence_method(tb, Slot::Mul) {
-            return Some(repeat_slot(rt, method, b, a));
+            // SAFETY: caller contract when `FROM_FRAME`.
+            return Some(unsafe { repeat_slot::<FROM_FRAME>(rt, method, b, a) });
         }
     }
     None
@@ -895,7 +936,15 @@ fn sequence_fallback(
 /// `__index__` (else `can't multiply sequence by non-int of type 'X'`), is converted once
 /// with `OverflowError` on overflow, and the sequence's repeat method receives the exact int.
 /// Calling the method directly (`[].__mul__('x')`) reports the method's own error instead.
-fn repeat_slot(rt: &mut Rt, method: Value, sequence: Value, count: Value) -> PyResult<Value> {
+///
+/// # Safety
+/// When `FROM_FRAME`, as for [`inplace_op_from_frame`].
+unsafe fn repeat_slot<const FROM_FRAME: bool>(
+    rt: &mut Rt,
+    method: Value,
+    sequence: Value,
+    count: Value,
+) -> PyResult<Value> {
     let indexable = count.is_int_or_bool()
         || count.is_bigint()
         || rt.type_of(count).slot(Slot::Index).is_some();
@@ -910,6 +959,10 @@ fn repeat_slot(rt: &mut Rt, method: Value, sequence: Value, count: Value) -> PyR
     }
     let times = index_isize(rt, count, Some(Exc::OverflowError))?;
     let times = int::from_i64(rt, times as i64)?;
+    if FROM_FRAME && !times.is_heap() {
+        // SAFETY: caller contract: the frame roots the sequence; the count is immediate.
+        return unsafe { crate::descr::call_slot_from_frame(rt, method, sequence, &[times]) };
+    }
     call_method_value(rt, method, sequence, &[times], Value::NONE)
 }
 

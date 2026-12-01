@@ -611,14 +611,9 @@ fn exact_array(rt: &mut Rt, code: Code, data: Vec<u8>) -> PyResult<Value> {
 }
 
 /// Refuses a size change while a reachable consumer holds an export (ADR 0120: unreachable
-/// views are collected first). `array` belongs to a rooted object (the receiver).
-fn resize_check(rt: &mut Rt, array: &ArrayObject) -> PyResult<()> {
-    // SAFETY: no certificate is claimed.
-    unsafe { resize_check_from_frame(rt, array, false) }
-}
-
-/// [`resize_check`] in a method its dispatch certified as called directly from a bytecode
-/// call window (`from_frame`): obsolete native stack words do not keep views alive
+/// views are collected first). `array` belongs to a rooted object (the receiver). When the
+/// dispatch certified a direct call from a bytecode call window (`from_frame`), obsolete
+/// native stack words do not keep views alive
 /// ([`objects::buffer::ExportCounter::held_from_frame`]).
 ///
 /// # Safety
@@ -939,7 +934,9 @@ fn getitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     elem_value(rt, elem)
 }
 
-fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+/// `a[key] = value`; `from_frame` certifies a direct call from a bytecode call window or
+/// slow path, as for [`insert_value`].
+fn setitem(rt: &mut Rt, this: Value, args: &[Value], from_frame: bool) -> PyResult<Value> {
     let [key, value] = [args[0], args[1]];
     let array = this_array(&this);
     let code = array.code;
@@ -968,7 +965,7 @@ fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             return Err(rt.raise(Exc::TypeError, "bad argument type for built-in operation"));
         }
         let replacement = source.storage.data.borrow().clone();
-        assign_slice(rt, this, key, &replacement)?;
+        assign_slice(rt, this, key, &replacement, from_frame)?;
         return Ok(Value::NONE);
     }
     if !has_index(rt, key) {
@@ -1013,10 +1010,18 @@ fn trace_setitem(
 ) -> Option<PyResult<Value>> {
     let &[key, value] = args else { return None };
     (names.is_none() && key.is_int() && (value.is_int_or_bool() || value.is_bigint() || value.is_float()))
-        .then(|| setitem(rt, this, args))
+        .then(|| setitem(rt, this, args, false))
 }
 
-fn assign_slice(rt: &mut Rt, this: Value, key: Gc<Slice>, replacement: &[u8]) -> PyResult<()> {
+/// Assigns the machine values `replacement` (a Rust buffer) to the slice `key`; `from_frame`
+/// as for [`insert_value`].
+fn assign_slice(
+    rt: &mut Rt,
+    this: Value,
+    key: Gc<Slice>,
+    replacement: &[u8],
+    from_frame: bool,
+) -> PyResult<()> {
     let array = this_array(&this);
     let size = array.code.size;
     let length = len_of(array);
@@ -1024,7 +1029,9 @@ fn assign_slice(rt: &mut Rt, this: Value, key: Gc<Slice>, replacement: &[u8]) ->
     let needed = replacement.len() / size;
     if step == 1 {
         if needed != count {
-            resize_check(rt, array)?;
+            // SAFETY: past the slice's conversion this body holds Rust data only; the
+            // certificate is the caller's.
+            unsafe { resize_check_from_frame(rt, array, from_frame) }?;
         }
         let start = start as usize * size;
         array
@@ -1036,7 +1043,7 @@ fn assign_slice(rt: &mut Rt, this: Value, key: Gc<Slice>, replacement: &[u8]) ->
         return Ok(());
     }
     if needed == 0 && count > 0 {
-        return delete_positions(rt, this, start, step, count);
+        return delete_positions(rt, this, start, step, count, from_frame);
     }
     if needed != count {
         return Err(rt.raise(
@@ -1052,47 +1059,73 @@ fn assign_slice(rt: &mut Rt, this: Value, key: Gc<Slice>, replacement: &[u8]) ->
     Ok(())
 }
 
+/// Deletes `count` items from `start` by `step`; `from_frame` as for [`insert_value`].
 fn delete_positions(
     rt: &mut Rt,
     this: Value,
     start: isize,
     step: isize,
     count: usize,
+    from_frame: bool,
 ) -> PyResult<()> {
     let array = this_array(&this);
     if count == 0 {
         return Ok(());
     }
-    resize_check(rt, array)?;
+    // SAFETY: the caller holds Rust data only besides its receiver and arguments; the
+    // certificate is the caller's.
+    unsafe { resize_check_from_frame(rt, array, from_frame) }?;
     let size = array.code.size;
-    let mut doomed = vec![false; len_of(array)];
-    for position in 0..count {
-        doomed[(start + position as isize * step) as usize] = true;
-    }
-    let old = array.storage.data.borrow().clone();
-    let mut kept = Vec::with_capacity(old.len() - count * size);
-    for (index, chunk) in old.chunks(size).enumerate() {
-        if !doomed[index] {
-            kept.extend_from_slice(chunk);
+    // The positions in ascending order: `first`, `first + stride`, … (`count` of them).
+    let (first, stride) = if step < 0 {
+        ((start + step * (count as isize - 1)) as usize, step.unsigned_abs())
+    } else {
+        (start as usize, step as usize)
+    };
+    {
+        let mut data = array.storage.data.borrow_mut();
+        let old = data.len() / size;
+        if stride == 1 {
+            data.drain(first * size..(first + count) * size);
+        } else {
+            // Compacts in place: every kept item moves down over the deleted ones before it.
+            let length = data.len() / size;
+            let mut write = first;
+            let mut deleted = 0;
+            for read in first..length {
+                if deleted < count && read == first + deleted * stride {
+                    deleted += 1;
+                } else {
+                    data.copy_within(read * size..(read + 1) * size, write * size);
+                    write += 1;
+                }
+            }
+            data.truncate(write * size);
+        }
+        // CPython's `array_resize`: a shrink by fewer than 16 items keeps the allocation,
+        // a larger one reallocates with its growth headroom.
+        let new = data.len() / size;
+        if old >= new + 16 {
+            data.shrink_to((new + (new >> 4) + if new < 8 { 3 } else { 7 }) * size);
         }
     }
-    *array.storage.data.borrow_mut() = kept;
     sync(rt, this);
     Ok(())
 }
 
-fn delitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
+/// `del a[key]`; `from_frame` as for [`setitem`].
+fn delitem(rt: &mut Rt, this: Value, key: Value, from_frame: bool) -> PyResult<Value> {
     let array = this_array(&this);
     if let Some(key) = Gc::<Slice>::downcast(key) {
         let (start, step, count) = slice_span(rt, key, len_of(array))?;
-        delete_positions(rt, this, start, step, count)?;
+        delete_positions(rt, this, start, step, count, from_frame)?;
         return Ok(Value::NONE);
     }
     if !has_index(rt, key) {
         return Err(rt.raise(Exc::TypeError, "array indices must be integers"));
     }
     let index = normalize(rt, key, array, "array assignment index out of range")?;
-    delete_positions(rt, this, index as isize, 1, 1)?;
+    delete_positions(rt, this, index as isize, 1, 1, from_frame)?;
     Ok(Value::NONE)
 }
 
@@ -1179,10 +1212,8 @@ fn index(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 fn remove(rt: &mut Rt, this: Value, value: Value, from_frame: bool) -> PyResult<Value> {
     match find(rt, this, value, 0, usize::MAX)? {
         Some(found) => {
-            // SAFETY: past the search this body holds only its receiver and argument; the
-            // certificate is the dispatch's.
-            unsafe { resize_check_from_frame(rt, this_array(&this), from_frame) }?;
-            delete_positions(rt, this, found as isize, 1, 1)?;
+            // Past the search this body holds only its receiver and argument.
+            delete_positions(rt, this, found as isize, 1, 1, from_frame)?;
             Ok(Value::NONE)
         }
         None => Err(rt.raise(Exc::ValueError, "array.remove(x): x not in array")),
@@ -1225,7 +1256,7 @@ fn pop(rt: &mut Rt, this: Value, args: &[Value], from_frame: bool) -> PyResult<V
     let value = elem_value(rt, elem)?;
     rooted(rt, 1, |rt, slots| {
         slots.set(0, value);
-        delete_positions(rt, this, position, 1, 1)?;
+        delete_positions(rt, this, position, 1, 1, false)?;
         Ok(slots[0])
     })
 }
@@ -1261,7 +1292,8 @@ fn concat(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
     exact_array(rt, code, data)
 }
 
-fn inplace_concat(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+/// `a += other`; `from_frame` as for [`setitem`].
+fn inplace_concat(rt: &mut Rt, this: Value, other: Value, from_frame: bool) -> PyResult<Value> {
     let Some(source) = payload(&other) else {
         let name = rt.type_name(other);
         return Err(rt.raise(
@@ -1273,7 +1305,7 @@ fn inplace_concat(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
         return Err(rt.raise(Exc::TypeError, "can only extend with array of same kind"));
     }
     let data = source.storage.data.borrow().clone();
-    frombytes_data(rt, this, &data, false)?;
+    frombytes_data(rt, this, &data, from_frame)?;
     Ok(this)
 }
 
@@ -1331,13 +1363,16 @@ fn repeat(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
     exact_array(rt, array.code, out)
 }
 
-fn inplace_repeat(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
+/// `a *= count`; `from_frame` as for [`setitem`].
+fn inplace_repeat(rt: &mut Rt, this: Value, count: Value, from_frame: bool) -> PyResult<Value> {
     let times = repeat_count(rt, count)?;
     let array = this_array(&this);
     if times == 1 || array.storage.data.borrow().is_empty() {
         return Ok(this);
     }
-    resize_check(rt, array)?;
+    // SAFETY: past the conversion this body holds only its receiver; the certificate is the
+    // dispatch's.
+    unsafe { resize_check_from_frame(rt, array, from_frame) }?;
     let mut data = array.storage.data.borrow_mut();
     if times == 0 {
         *data = Vec::new();
@@ -2107,7 +2142,7 @@ static ARRAY_METHODS: &[MethodDef] = &[
         .with_trace(trace_getitem),
     MethodDef::method(
         "__setitem__",
-        NativeFn::Positional {
+        NativeFn::PositionalWithFrameOrigin {
             min: 2,
             max: 2,
             f: setitem,
@@ -2115,14 +2150,16 @@ static ARRAY_METHODS: &[MethodDef] = &[
     )
     .as_intrinsic(objects::Intrinsic::BufferItem)
     .with_trace(trace_setitem),
-    MethodDef::method("__delitem__", NativeFn::OneArg(delitem)),
+    MethodDef::method("__delitem__", NativeFn::OneArgWithFrameOrigin(delitem)),
     MethodDef::method("__contains__", NativeFn::OneArg(contains)),
     MethodDef::method("__iter__", NativeFn::NoArgs(iter)),
     MethodDef::method("__add__", NativeFn::OneArg(concat)).as_sequence_slot(),
-    MethodDef::method("__iadd__", NativeFn::OneArg(inplace_concat)).as_sequence_slot(),
+    MethodDef::method("__iadd__", NativeFn::OneArgWithFrameOrigin(inplace_concat))
+        .as_sequence_slot(),
     MethodDef::method("__mul__", NativeFn::OneArg(repeat)).as_sequence_slot(),
     MethodDef::method("__rmul__", NativeFn::OneArg(repeat)).as_sequence_slot(),
-    MethodDef::method("__imul__", NativeFn::OneArg(inplace_repeat)).as_sequence_slot(),
+    MethodDef::method("__imul__", NativeFn::OneArgWithFrameOrigin(inplace_repeat))
+        .as_sequence_slot(),
     MethodDef::method("__eq__", NativeFn::OneArg(eq)),
     MethodDef::method("__ne__", NativeFn::OneArg(ne)),
     MethodDef::method("__lt__", NativeFn::OneArg(lt)),

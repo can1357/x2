@@ -506,5 +506,6 @@ pub unsafe extern "C" fn binary(th: *mut Thread, x: Value, y: Value, op: u32) ->
 pub unsafe extern "C" fn inplace(th: *mut Thread, x: Value, y: Value, op: u32) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { Rt::from_thread(th) };
-    to_abi(number::inplace_op(rt, bin_op(op), x, y))
+    // SAFETY: the published frame roots both operands; this slow path holds nothing else.
+    to_abi(unsafe { number::inplace_op_from_frame(rt, bin_op(op), x, y) })
 }
