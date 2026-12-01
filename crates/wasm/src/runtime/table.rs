@@ -6,8 +6,10 @@
 //! untouched capacity is plain virtual memory until a growth writes it.
 
 use core::cell::RefCell;
-use core::ptr;
+use core::{fmt, ptr};
+use std::rc::Rc;
 
+use super::InstanceInner;
 use crate::runtime::vmctx::{TableDesc, TableEntry};
 use crate::types::{Limits, LinkError, TableType, Trap, TrapCode, ValType, WasmError};
 
@@ -16,12 +18,26 @@ use crate::types::{Limits, LinkError, TableType, Trap, TrapCode, ValType, WasmEr
 pub const MAX_TABLE_ELEMS: u32 = 1 << 20;
 
 /// A table: its element type, slots, and declared maximum.
-#[derive(Debug)]
 pub struct Table {
     elem_type: ValType,
     /// Slots; the capacity is fixed at creation and never exceeded, so the buffer never moves.
     entries: Vec<TableEntry>,
     max: Option<u32>,
+    /// Instances that stored references here into a table they import: a slot may name
+    /// one of their functions, whose code and context must stay as long as the table does,
+    /// even after the instance itself is dropped or fails to instantiate.
+    retained: Vec<Rc<InstanceInner>>,
+}
+
+impl fmt::Debug for Table {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Table")
+            .field("elem_type", &self.elem_type)
+            .field("len", &self.entries.len())
+            .field("max", &self.max)
+            .field("retained", &self.retained.len())
+            .finish()
+    }
 }
 
 fn oob() -> Trap {
@@ -58,7 +74,15 @@ impl Table {
             elem_type: ty.elem,
             entries,
             max,
+            retained: Vec::new(),
         })
+    }
+
+    /// Keeps `instance` alive with this table: it wrote references into it.
+    pub(super) fn retain(&mut self, instance: &Rc<InstanceInner>) {
+        if !self.retained.iter().any(|kept| Rc::ptr_eq(kept, instance)) {
+            self.retained.push(Rc::clone(instance));
+        }
     }
 
     /// Element type (`funcref` or `externref`).

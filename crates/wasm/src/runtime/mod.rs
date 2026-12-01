@@ -829,6 +829,8 @@ impl Instance {
             }
         }
 
+        rt.imported_tables = u32::try_from(rt.tables.len()).expect("validated table count");
+
         // Defined functions.
         let defined_funcs: Box<[*const u8]> = (0..m.funcs.len()).map(|i| module.func_ptr(i)).collect();
         for (&code_ptr, &type_idx) in defined_funcs.iter().zip(&m.funcs) {
@@ -875,14 +877,19 @@ impl Instance {
 
         rt.sync_vmctx();
         let instance = Self {
-            inner: Rc::new(InstanceInner {
-                module: module.clone(),
-                // SAFETY: `Box::into_raw` never returns null; `InstanceInner::drop` frees it.
-                runtime: unsafe { NonNull::new_unchecked(Box::into_raw(rt)) },
-                vmctx,
-                imported_funcs: imported_funcs.into_boxed_slice(),
+            inner: Rc::new_cyclic(|owner| {
+                rt.owner = owner.clone();
+                InstanceInner {
+                    module: module.clone(),
+                    // Freed by `InstanceInner::drop`.
+                    runtime: Box::into_non_null(rt),
+                    vmctx,
+                    imported_funcs: imported_funcs.into_boxed_slice(),
+                }
             }),
         };
+        // A failure from here on drops `instance`, but an imported table may keep it: element
+        // segments and the start function store before the failure persist.
         instance.apply_active_segments()?;
         if let Some(start) = m.start {
             instance.call_func_idx(start, &[], ptr::null_mut())?;
@@ -912,10 +919,9 @@ impl Instance {
                     .tables
                     .get(table_idx as usize)
                     .ok_or_else(|| Trap::new(TrapCode::TableOutOfBounds))?;
-                table
-                    .try_borrow_mut()
-                    .map_err(|_| borrowed("table"))?
-                    .init(dst, 0, entries.len() as u32, &entries)?;
+                let mut table = table.try_borrow_mut().map_err(|_| borrowed("table"))?;
+                table.init(dst, 0, entries.len() as u32, &entries)?;
+                rt.retain_in(table_idx, &mut table);
             }
         }
         for segment in &m.data {

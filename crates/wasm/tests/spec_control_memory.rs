@@ -1041,6 +1041,58 @@ fn cross_instance_tables_and_function_imports() {
     assert_eq!(call_i32(&inst_b, "ind", &[v32(1), v32(1), v32(1)]), 102);
 }
 
+/// Element segments and start functions that store into an imported table before
+/// instantiation fails stay stored (the v2 spec), and so do the functions of an instance
+/// dropped afterwards: each slot runs its function with that function's own context.
+#[test]
+fn functions_stored_into_an_imported_table_outlive_their_instance() {
+    let mut owner = ModuleBuilder::new();
+    let t_get = owner.type_index(&[], &[I32]);
+    let tab = owner.table(FuncRef, 10, None);
+    let call_slot = owner.func(&[I32], &[I32], |f| {
+        f.local_get(0).op(Op::CallIndirect { type_idx: t_get, table_idx: 0 });
+    });
+    owner.export_table("tab", tab).export_func("call_slot", call_slot);
+    let owner = instantiate(&owner);
+    let mut imports = Imports::new();
+    imports.define("m", "tab", owner.export("tab").expect("tab export"));
+
+    // Each writer returns one of its own globals, so a freed context would show.
+    let writer = |value: i32, build: &dyn Fn(&mut ModuleBuilder, u32)| {
+        let mut m = ModuleBuilder::new();
+        m.import_table("m", "tab", FuncRef, 10, None);
+        let global = m.global(I32, false, InitExpr::I32Const(value));
+        let get = m.func(&[], &[I32], |f| {
+            f.global_get(global);
+        });
+        build(&mut m, get);
+        m
+    };
+    // An element segment, then an out-of-bounds data segment.
+    let data_fails = writer(7, &|m, get| {
+        m.active_elem(0, 7, &[get]);
+        let memory = m.memory(1, None);
+        m.active_data(memory, 0x10000, b"d");
+    });
+    assert_eq!(instantiate_trap(&data_fails, &imports), TrapCode::MemoryOutOfBounds);
+    // `table.set` in a start function that then traps.
+    let start_fails = writer(8, &|m, get| {
+        m.declare_funcs(&[get]);
+        let start = m.func(&[], &[], |f| {
+            f.i32_const(8).op(Op::RefFunc(get)).op(Op::TableSet(0)).op(Op::Unreachable);
+        });
+        m.start(start);
+    });
+    assert_eq!(instantiate_trap(&start_fails, &imports), TrapCode::Unreachable);
+    // A successful instance, dropped right away.
+    drop(instantiate_with(&writer(9, &|m, get| { m.active_elem(0, 9, &[get]); }), &imports));
+
+    for slot in [7, 8, 9] {
+        assert_eq!(call_i32(&owner, "call_slot", &[v32(slot)]), slot);
+    }
+    assert_eq!(trap(&owner, "call_slot", &[v32(6)]), TrapCode::IndirectCallNull);
+}
+
 #[test]
 fn select_and_typed_select() {
     let mut m = ModuleBuilder::new();

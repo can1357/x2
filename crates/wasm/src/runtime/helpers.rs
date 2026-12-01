@@ -9,7 +9,7 @@
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::{ptr, slice};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::runtime::memory::LinearMemory;
 use crate::runtime::table::Table;
@@ -17,7 +17,7 @@ use crate::runtime::vmctx::{
     HostCaller, HostFuncEntry, ImportFunc, RuntimeHelpers, TableDesc, TableEntry, VmCtx, WasmVal,
 };
 use crate::trap::wasm_raise_trap;
-use crate::types::{TrapCode, raw_words};
+use crate::types::{TrapCode, ValType, raw_words};
 
 /// Everything an instance's compiled code reaches at run time, owned in one place.
 ///
@@ -55,9 +55,25 @@ pub struct InstanceRuntime {
     pub type_ids: Box<[u32]>,
     /// The instance's context, pinned by its compiled code.
     pub vmctx: Box<VmCtx>,
+    /// The instance this runtime belongs to, for the imported tables it writes into.
+    pub(super) owner: Weak<super::InstanceInner>,
+    /// How many of [`Self::tables`] are imports.
+    pub(super) imported_tables: u32,
 }
 
 impl InstanceRuntime {
+    /// Keeps this instance alive as long as funcref table `table_idx`, which it just wrote,
+    /// when it imports that table: a slot may now name one of its functions. Its own tables
+    /// go with it and need no such reference.
+    pub(super) fn retain_in(&self, table_idx: u32, table: &mut Table) {
+        if table_idx < self.imported_tables
+            && table.elem_type() == ValType::FuncRef
+            && let Some(owner) = self.owner.upgrade()
+        {
+            table.retain(&owner);
+        }
+    }
+
     /// Points the `VmCtx` at this runtime's arrays, helpers and memory 0, and gives every
     /// canonical funcref record its handle. Call once the runtime is boxed and complete.
     pub fn sync_vmctx(&mut self) {
@@ -359,6 +375,9 @@ unsafe extern "C" fn table_grow(vmctx: *mut VmCtx, table_idx: u32, init_val: u64
     // SAFETY: forwarded to the caller.
     let init = unsafe { entry_for(&table, init_val) };
     let prev = table.grow(delta, init);
+    if prev >= 0 {
+        rt.retain_in(table_idx, &mut table);
+    }
     drop(table);
     if prev >= 0 {
         rt.refresh_tables();
@@ -372,7 +391,9 @@ unsafe fn table_fill_impl(rt: &InstanceRuntime, table_idx: u32, dst: u32, val: u
     let mut table = table_of(rt, table_idx)?.try_borrow_mut().map_err(|_| BORROWED)?;
     // SAFETY: forwarded to the caller.
     let val = unsafe { entry_for(&table, val) };
-    table.fill(dst, val, len).map_err(|_| TABLE_OOB)
+    table.fill(dst, val, len).map_err(|_| TABLE_OOB)?;
+    rt.retain_in(table_idx, &mut table);
+    Ok(())
 }
 
 /// `table.fill`.
@@ -404,7 +425,9 @@ fn table_copy_impl(
     if dst_cell.try_borrow_mut().is_err() || (!ptr::eq(dst_cell, src_cell) && src_cell.try_borrow().is_err()) {
         return Err(BORROWED);
     }
-    Table::copy(dst_cell, dst, src_cell, src, len).map_err(|_| TABLE_OOB)
+    Table::copy(dst_cell, dst, src_cell, src, len).map_err(|_| TABLE_OOB)?;
+    rt.retain_in(dst_table, &mut dst_cell.borrow_mut());
+    Ok(())
 }
 
 /// `table.copy`.
@@ -440,11 +463,10 @@ fn table_init_impl(
         .get(elem_idx as usize)
         .and_then(Option::as_deref)
         .unwrap_or_default();
-    table_of(rt, table_idx)?
-        .try_borrow_mut()
-        .map_err(|_| BORROWED)?
-        .init(dst, src, len, segment)
-        .map_err(|_| TABLE_OOB)
+    let mut table = table_of(rt, table_idx)?.try_borrow_mut().map_err(|_| BORROWED)?;
+    table.init(dst, src, len, segment).map_err(|_| TABLE_OOB)?;
+    rt.retain_in(table_idx, &mut table);
+    Ok(())
 }
 
 /// `table.init`; a dropped segment is empty.
@@ -504,7 +526,9 @@ unsafe fn table_set_impl(rt: &InstanceRuntime, table_idx: u32, idx: u32, val: u6
     let mut table = table_of(rt, table_idx)?.try_borrow_mut().map_err(|_| BORROWED)?;
     // SAFETY: forwarded to the caller.
     let val = unsafe { entry_for(&table, val) };
-    table.set(idx, val).map_err(|_| TABLE_OOB)
+    table.set(idx, val).map_err(|_| TABLE_OOB)?;
+    rt.retain_in(table_idx, &mut table);
+    Ok(())
 }
 
 /// `table.set`.
