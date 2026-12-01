@@ -185,3 +185,9 @@ console.log("hot", acc);
     check(empty.next().done, "empty match at end");
   }
 }
+
+// In `u` mode the subject is code points: a backreference to a lone high surrogate cannot
+// match the first half of a surrogate pair, forwards or inside a lookbehind.
+for (const re of [/(\uD83D)\1/u, /(\uD83D)\1/, /(?<=(\uDE00)\1)x/u, /(?<=(\uDE00)\1)x/]) {
+  t("pair backref " + re, () => [re.exec("\uD83D\uD83D\uDE00 \uD83D\uD83D")?.index, re.exec("\uDE00\uD83D\uDE00x")?.index]);
+}

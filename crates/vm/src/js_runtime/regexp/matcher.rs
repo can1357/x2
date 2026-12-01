@@ -498,7 +498,18 @@ impl Matcher<'_> {
             let units = self.input.as_u16().expect("a JS UTF-16 subject");
             units[start..end] == units[range.clone()]
         };
-        same.then_some(if back { range.start } else { range.end })
+        let to = if back { range.start } else { range.end };
+        (same && !self.splits_pair(to)).then_some(to)
+    }
+
+    /// Whether `pos` falls between the two units of a surrogate pair in a `u`/`v`-mode
+    /// subject, which reads the pair as one code point: no match can end there.
+    fn splits_pair(&self, pos: usize) -> bool {
+        let Input::Utf16(units) = self.input else { return false };
+        pos > 0
+            && pos < units.len()
+            && (0xD800..0xDC00).contains(&units[pos - 1])
+            && (0xDC00..0xE000).contains(&units[pos])
     }
 
     /// Runs from `pc` at `pos` until a `Match` (returning the position, with the

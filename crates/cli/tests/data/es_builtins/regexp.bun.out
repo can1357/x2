@@ -24,3 +24,7 @@ restored ["-","a+b",1,["a","b"]]
 again "again"
 split edges [[""],[],["a","b","c"],["a","b",""],["a","1","b","2","c"],["a","b","c"],["ab"],["a","bc"],2,["a","b"]]
 hot 9375
+pair backref /(\uD83D)\1/u [4,null]
+pair backref /(\uD83D)\1/ [0,null]
+pair backref /(?<=(\uDE00)\1)x/u [null,null]
+pair backref /(?<=(\uDE00)\1)x/ [null,3]
