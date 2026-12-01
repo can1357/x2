@@ -1238,6 +1238,11 @@ pub fn padded(
 ) -> Option<PyResult<Value>> {
     assert!(len(fill) != 0);
     let used = len(fill).min(missing);
+    if let Some(pattern) = fill.narrow()
+        && let Some(padded) = padded_latin1(rt, text, pattern, missing, at_start)
+    {
+        return Some(padded);
+    }
     let mut fill_maximum = 0;
     for index in 0..used {
         let cp = fill.point(index);
@@ -1259,6 +1264,40 @@ pub fn padded(
     let (fill_at, text_at) = if at_start { (0, missing) } else { (len(text), 0) };
     copy_into(result, text_at, text);
     fill_pattern(result, fill_at, fill, missing);
+    Some(Ok(result.value(rt)))
+}
+
+/// [`padded`] for Latin-1 `text` and a nonempty Latin-1 `pattern` (numbers padded with
+/// spaces or zeros); `None` when `text` is wider. Every unit is a code point below the
+/// surrogates, so no pair can form, and the result is Latin-1, ASCII when `text` and the
+/// used part of `pattern` are. The caller keeps `text` rooted.
+#[inline]
+pub fn padded_latin1(
+    rt: &mut Rt,
+    text: Gc<Str>,
+    pattern: &[u8],
+    missing: usize,
+    at_start: bool,
+) -> Option<PyResult<Value>> {
+    assert!(!pattern.is_empty());
+    let bytes = text.narrow()?;
+    let Some(length) = bytes.len().checked_add(missing) else {
+        return Some(Err(rt.raise(Exc::MemoryError, "string too long")));
+    };
+    let ascii = is_ascii(text) && pattern[..pattern.len().min(missing)].is_ascii();
+    let result = match unfilled_with_width(rt, length, 1, ascii) {
+        Ok(result) => result,
+        Err(raised) => return Some(Err(raised)),
+    };
+    let (fill_at, text_at) = if at_start { (0, missing) } else { (bytes.len(), 0) };
+    write_latin1(result, text_at, bytes);
+    if let [unit] = pattern {
+        fill_point(result, fill_at, u32::from(*unit), missing);
+    } else {
+        for offset in (0..missing).step_by(pattern.len()) {
+            write_latin1(result, fill_at + offset, &pattern[..pattern.len().min(missing - offset)]);
+        }
+    }
     Some(Ok(result.value(rt)))
 }
 

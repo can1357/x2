@@ -2229,10 +2229,9 @@ fn pad(rt: &mut Rt, args: &[Value], at_start: bool) -> PyResult<Value> {
     if target <= current { return Ok(text.value(rt)); }
     let filler = arg(args, 2);
     if filler.is_undefined() {
-        // The default filler is one space: the shared one-character string.
+        // The default filler is one space: no string to make or look up for Latin-1 text.
         if target > PAD_LIMIT { return Err(range_error(rt, "Invalid string length")); }
-        let space = Gc::<Str>::exact(rt.shared().consts.latin1_chars[usize::from(b' ')]).expect("the shared space");
-        if let Some(padded) = string::padded(rt, text, space, target - current, at_start) {
+        if let Some(padded) = string::padded_latin1(rt, text, b" ", target - current, at_start) {
             return padded;
         }
     }
