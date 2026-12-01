@@ -600,8 +600,8 @@ Every start: 1.1 ms → ≤ 0.2 ms together.
   identical; per-call speed of `isinstance(x, ABC)` is the `_abc` caches' (P4). `stat`,
   `genericpath`, `posixpath`, `os` ported the same way (module-level statements in Rust,
   functions and classes precompiled Python, `os`'s conditional definitions under upstream's
-  own `if`s; `stat` runs no Python). `io` (457 µs self on main 3b50a99) and the per-call
-  targets (`os.environ.get`, `os.path.join` in Rust) open.
+  own `if`s; `stat` runs no Python); `io` likewise (its ABCs precompiled over `_io`). The
+  per-call targets (`os.environ.get`, `os.path.join` in Rust) are open.
 - Accept: `x2 empty.py` − `x2 -S empty.py` ≤ 0.6 ms with 3.5 (2.0 ms); `os.environ.get`
   ≤ 60 ns (254 ns); `os.path.join` ≤ 60 ns before P4, ≤ 30 ns after (103 ns).
 - Effort L; risk medium (everything imports these).
@@ -617,6 +617,9 @@ Every start: 1.1 ms → ≤ 0.2 ms together.
   Precompiled Python: the interactive hook (`register_readline`).
 - Tests: `test_site`, `test_venv`, `test_cmd_line` (`-S`, `-s`, `-I`), `crates/cli/tests`
   start-up cases.
+- Status: the module is ported as members (`site_.rs`: the module body in Rust, functions
+  and `StartupState` precompiled, `main()` still the source's Python and called by the
+  port); `main()`'s steps in Rust are open.
 - Accept: with 3.4, an empty script starts in the time `-S` takes today plus ≤ 0.3 ms.
 - Coordinate with T1 (`local://startup.md`). Effort M; risk medium.
 
@@ -955,7 +958,8 @@ Owner PoolsPickleGil. After 3.14–3.16.
 - Status: `functools`, `operator`, `keyword`, `reprlib` imports ported (`functools_.rs`,
   `operator_.rs`, `keyword_.rs`, `reprlib_.rs`: module-level statements and the native
   modules' names in Rust, the rest precompiled Python; `operator` and `keyword` run no
-  Python); the Rust classes above and `copyreg`, `weakref`, `_weakrefset`, `contextlib` open.
+  Python); `copyreg`, `weakref`, `contextlib` the same way (`_weakrefset` by
+  PoolsPickleGil); the Rust classes above are open.
 - Accept: `lru_cache` hit ≤ 20 ns (43 ns), `with suppress(...)` + `ExitStack` ≤ CPython's.
 - Effort L; risk medium.
 

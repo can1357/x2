@@ -649,6 +649,28 @@ are one string each, as the source's constants are). `codecs.lookup` of a codec 
 imports the module; the port skips loading the compiled dict literal and running it.
 `tests/stdlib_encodings_aliases_port.rs` compares the module with and without the port.
 
+### `io`, `site`, `copyreg`, `weakref`, `contextlib`
+
+- `io_.rs`: the streams stay `_io`'s; the source's imports, `IOBase`, `RawIOBase`,
+  `BufferedIOBase`, `TextIOBase` and the `Reader`/`Writer` protocols are `io_/members.py`;
+  `__author__`, `__all__`, `SEEK_*`, `GenericAlias` and the registrations of `_io`'s classes
+  (and `_WindowsConsoleIO`'s, when `_io` has it) run in Rust.
+- `site_.rs`: the imports (lazy ones stay lazy), every function and `StartupState` are
+  `site_/members.py`; `PREFIXES`, `ENABLE_USER_SITE`, `USER_SITE`, `USER_BASE` and the
+  module-level `main()` (unless `-S`) and `_script()` (as `__main__`) calls run in Rust.
+  `main()` and its steps are the source's Python, so `sys.path`, `.pth`/`.start` handling,
+  venv detection and the `sitecustomize`/`usercustomize` imports are unchanged; the start-up
+  heap image reads `getsitepackages()` and `USER_SITE` from the module after it runs.
+- `copyreg_.rs`: functions from `copyreg_/members.py`; the tables, `_HEAPTYPE`, `_new_type`
+  and the three `pickle(...)` registrations (through the module's `pickle`) in Rust.
+- `weakref_.rs`: imports and classes from `weakref_/members.py`; `ProxyTypes`, `__all__` and
+  `MutableSet.register(WeakSet)` in Rust.
+- `contextlib_.rs`: imports (the lazy `inspect` one stays lazy), classes and functions from
+  `contextlib_/members.py`; `__all__` and `_sentinel` in Rust.
+
+`tests/stdlib_io_site_port.rs` compares one report of the five modules with and without the
+ports.
+
 ## `_socket` and `select` (ADR 0032)
 
 `crates/builtins/src/stdlib/socket.rs` (+ `socket/{address,constants,message,object,resolver}.rs`),

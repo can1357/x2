@@ -31,7 +31,9 @@ pub mod collections;
 pub mod collections_;
 pub mod collections_abc;
 mod compression;
+pub mod contextlib_;
 pub mod contextvars;
+pub mod copyreg_;
 pub mod csv;
 pub mod encodings_aliases;
 pub mod enum_;
@@ -67,6 +69,7 @@ pub mod interpqueues;
 #[cfg(not(target_os = "emscripten"))]
 pub mod interpreters;
 pub mod io;
+pub mod io_;
 pub mod itertools;
 pub mod json;
 pub mod keyword_;
@@ -116,6 +119,7 @@ pub mod sha2;
 pub mod sha3;
 pub mod shutil_;
 pub mod signal;
+pub mod site_;
 #[cfg(not(target_os = "emscripten"))]
 pub mod socket;
 pub mod socketserver_;
@@ -152,6 +156,7 @@ pub mod weakrefset;
 #[cfg(not(target_os = "emscripten"))]
 pub mod wasm;
 pub mod weakref;
+pub mod weakref_;
 pub mod zlib;
 #[cfg(x2_zstd)]
 pub mod zstd;
@@ -168,12 +173,15 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     vm::import::register_port(vm, &collections_::PORT);
     vm::import::register_port(vm, &collections_abc::PORT);
     vm::import::register_port(vm, &encodings_aliases::PORT);
+    vm::import::register_port(vm, &contextlib_::PORT);
+    vm::import::register_port(vm, &copyreg_::PORT);
     vm::import::register_port(vm, &enum_::PORT);
     vm::import::register_port(vm, &functools_::PORT);
     vm::import::register_port(vm, &genericpath_::PORT);
     vm::import::register_port(vm, &html_entities::PORT);
     vm::import::register_port(vm, &http_client::PORT);
     vm::import::register_port(vm, &http_server::PORT);
+    vm::import::register_port(vm, &io_::PORT);
     vm::import::register_port(vm, &keyword_::PORT);
     vm::import::register_port(vm, &operator_::PORT);
     vm::import::register_port(vm, &os_::PORT);
@@ -182,11 +190,13 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     vm::import::register_port(vm, &selectors_::PORT);
     vm::import::register_port(vm, &shutil_::PORT);
     vm::import::register_port(vm, &socketserver_::PORT);
+    vm::import::register_port(vm, &site_::PORT);
     vm::import::register_port(vm, &stat_::PORT);
     vm::import::register_port(vm, &subprocess_::PORT);
     vm::import::register_port(vm, &tempfile_::PORT);
     vm::import::register_port(vm, &types_::PORT);
     vm::import::register_port(vm, &urllib_request::PORT);
+    vm::import::register_port(vm, &weakref_::PORT);
     register_native(vm, "_abc", abc::init);
     register_native(vm, "_bisect", bisect::init);
     register_native(vm, "_blake2", blake2::init);
