@@ -6,8 +6,8 @@
 use crate::types::{
     BlockType, DataMode, DataSegment, DecodeError, ElemItem, ElemMode, ElemSegment, Export,
     ExportKind, FuncType, FunctionBody, GlobalDef, GlobalType, Import, ImportKind, InitExpr,
-    Limits, LocalGroup, MAGIC, MemArg, MemType, Module, NameSection, Op, PREFIX_FC, SectionId,
-    TableType, VERSION, ValType,
+    Limits, LocalGroup, MAGIC, MemArg, MemType, Module, NameSection, Op, PREFIX_FC, PREFIX_FD,
+    SectionId, SimdImm, SimdOp, TableType, VERSION, ValType,
 };
 
 /// Maximum number of function types.
@@ -251,6 +251,7 @@ impl<'a> Reader<'a> {
             0xD0 => InitExpr::RefNull(self.read_ref_type()?),
             0xD2 => InitExpr::RefFunc(self.read_u32()?),
             0x23 => InitExpr::GlobalGet(self.read_u32()?),
+            PREFIX_FD if self.read_u32()? == 12 => InitExpr::V128Const(self.read_v128()?),
             _ => return Err(DecodeError::new(start, "constant expression required")),
         };
         if self.read_u8()? != 0x0B {
@@ -262,6 +263,31 @@ impl<'a> Reader<'a> {
     fn read_f32_bits(&mut self) -> Result<u32> {
         let b = self.read_bytes(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_v128(&mut self) -> Result<[u8; 16]> {
+        let bytes = self.read_bytes(16)?;
+        Ok(*bytes.as_array().expect("read_bytes returns exactly 16 bytes"))
+    }
+
+    /// Decodes the instruction after the `0xFD` prefix at `start`.
+    fn read_simd(&mut self, start: usize) -> Result<SimdOp> {
+        let sub = self.read_u32()?;
+        let illegal = || DecodeError::new(start, format!("illegal opcode 0xFD {sub}"));
+        let op = match SimdOp::immediates(sub).ok_or_else(illegal)? {
+            SimdImm::None => SimdOp::from_plain_opcode(sub),
+            SimdImm::MemArg => SimdOp::from_mem_opcode(sub, self.read_memarg()?),
+            SimdImm::Lane => SimdOp::from_lane_opcode(sub, self.read_u8()?),
+            SimdImm::MemArgLane => {
+                let memarg = self.read_memarg()?;
+                SimdOp::from_mem_lane_opcode(sub, memarg, self.read_u8()?)
+            }
+            SimdImm::Bytes16 => {
+                let bytes = self.read_v128()?;
+                Some(if sub == 12 { SimdOp::V128Const(bytes) } else { SimdOp::I8x16Shuffle(bytes) })
+            }
+        };
+        op.ok_or_else(illegal)
     }
 
     fn read_f64_bits(&mut self) -> Result<u64> {
@@ -386,6 +412,7 @@ impl<'a> Reader<'a> {
                     })?,
                 }
             }
+            PREFIX_FD => Op::Simd(self.read_simd(start)?),
             _ => Op::from_plain_opcode(byte)
                 .ok_or_else(|| DecodeError::new(start, format!("illegal opcode 0x{byte:02X}")))?,
         };

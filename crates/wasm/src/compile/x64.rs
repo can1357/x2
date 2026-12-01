@@ -35,8 +35,8 @@ use isa::x64::CpuFeatures;
 
 use super::asm_x64::{FP_SCRATCH, SCRATCH, X64Buf, patch_module_calls};
 use super::vstack::{
-    ControlFrame, CtrlKind, FrameLayout, Label, LocalHome, LocalPlan, Move, RegPool, StackSlot,
-    VStack, ValLoc, X64_ALLOCATABLE_FPRS, X64_ALLOCATABLE_GPRS,
+    ControlFrame, CtrlKind, FrameLayout, FrameShape, Label, LocalHome, LocalPlan, Move, RegPool,
+    StackSlot, VStack, ValLoc, X64_ALLOCATABLE_FPRS, X64_ALLOCATABLE_GPRS,
 };
 use crate::runtime::vmctx::{
     IMPORT_FUNC_SIZE, OFF_GLOBALS, OFF_HELPER_CALL_HOST, OFF_HELPER_DATA_DROP,
@@ -317,7 +317,7 @@ pub fn compile_module(
     let mut fixups = Vec::new();
     let num_imported = module.num_imported_funcs();
     let direct_reload = DirectMemoryReload::for_module(module, num_imported);
-    let mut vs = VStack::new(TargetArch::X64, FrameLayout::new(0, 0, false, 0, 0)?);
+    let mut vs = VStack::new(TargetArch::X64, FrameLayout::new(FrameShape::default())?);
 
     for (i, &type_idx) in module.funcs.iter().enumerate() {
         let func_idx =
@@ -839,14 +839,15 @@ impl<'a> FuncCompiler<'a> {
             .max_stack_depth
             .max(u32::try_from(ty.results.len()).map_err(|_| internal("too many results"))?);
         let locals = LocalPlan::build_x64(&vf.local_types, ops, !needs.has_calls);
-        let layout = FrameLayout::with_saved_area(
-            vf.total_locals,
-            max_depth,
+        let layout = FrameLayout::new(FrameShape {
+            num_locals: vf.total_locals,
+            max_stack_depth: max_depth,
             has_ret_buf,
-            needs.stack_args,
-            needs.buf_words + u32::from(needs.save_vmctx),
-            locals.saved_area_bytes(),
-        )?;
+            max_out_stack_args: needs.stack_args,
+            max_out_ret_buf: needs.buf_words + u32::from(needs.save_vmctx),
+            saved_area_bytes: locals.saved_area_bytes(),
+            wide: vf.uses_v128,
+        })?;
         vs.reset(layout);
         let out_buf = layout.out_ret_buf_offset();
         let vmctx_save = out_buf + 8 * needs.buf_words as i32;
@@ -3789,6 +3790,7 @@ impl FuncCompiler<'_> {
             | Op::I64Extend8S
             | Op::I64Extend16S
             | Op::I64Extend32S => self.int_convert(op)?,
+            Op::Simd(_) => return Err(internal("SIMD-PLACEHOLDER")),
             Op::I32TruncF32S => self.trunc(Trunc::new(F32, I32, true, false))?,
             Op::I32TruncF32U => self.trunc(Trunc::new(F32, I32, false, false))?,
             Op::I32TruncF64S => self.trunc(Trunc::new(F64, I32, true, false))?,

@@ -12,10 +12,10 @@
 
 use core::fmt;
 
-use crate::types::ValType::{F32, F64, FuncRef, I32, I64};
+use crate::types::ValType::{F32, F64, FuncRef, I32, I64, V128};
 use crate::types::{
     BlockType, DataMode, ElemItem, ElemMode, ExportKind, FuncType, FunctionBody, GlobalType,
-    ImportKind, InitExpr, Limits, MemArg, MemType, Module, Op, TableType, ValType,
+    ImportKind, InitExpr, Limits, MemArg, MemType, Module, Op, SimdOp, TableType, ValType,
     ValidateError, ValidatedFunc, ValidatedModule,
 };
 
@@ -155,6 +155,7 @@ impl<'m> ModuleCtx<'m> {
             InitExpr::I64Const(_) => I64,
             InitExpr::F32Const(_) => F32,
             InitExpr::F64Const(_) => F64,
+            InitExpr::V128Const(_) => V128,
             InitExpr::RefNull(ty) => {
                 if !ty.is_ref() {
                     return Err(ValidateError::new(format!("malformed reference type {ty}")));
@@ -459,6 +460,8 @@ struct FuncValidator<'c, 'm> {
     max_depth: usize,
     /// Whether the body must be assumed to make a call for frame-elision purposes.
     has_calls: bool,
+    /// Whether a `v128` operand was pushed.
+    uses_v128: bool,
 }
 
 /// `type mismatch: expected <expected>, found <actual>`.
@@ -501,6 +504,7 @@ impl<'c, 'm> FuncValidator<'c, 'm> {
             scratch: Vec::new(),
             max_depth: 0,
             has_calls: false,
+            uses_v128: false,
         }
     }
 
@@ -522,6 +526,7 @@ impl<'c, 'm> FuncValidator<'c, 'm> {
         self.ctrls.clear();
         self.max_depth = 0;
         self.has_calls = false;
+        self.uses_v128 = false;
         self.ctrls.push(CtrlFrame {
             kind: FrameKind::Func,
             start_types: &[],
@@ -551,6 +556,7 @@ impl<'c, 'm> FuncValidator<'c, 'm> {
         Ok(ValidatedFunc {
             max_stack_depth: self.max_depth as u32,
             total_locals: local_types.len() as u32,
+            uses_v128: self.uses_v128 || local_types.contains(&V128),
             local_types,
             has_calls: self.has_calls,
         })
@@ -565,8 +571,9 @@ impl<'c, 'm> FuncValidator<'c, 'm> {
             .ok_or_else(|| "control stack is empty".into())
     }
 
-    /// Pushes an operand, tracking the maximum stack height.
+    /// Pushes an operand, tracking the maximum stack height and `v128` use.
     fn push(&mut self, val: Operand) {
+        self.uses_v128 |= val == Operand::Known(V128);
         self.vals.push(val);
         self.max_depth = self.max_depth.max(self.vals.len());
     }
@@ -706,10 +713,15 @@ impl<'c, 'm> FuncValidator<'c, 'm> {
 
     /// Checks memory 0 exists and the alignment does not exceed the access width.
     fn check_memarg(&self, op: &Op, memarg: MemArg) -> Check {
-        self.require_memory(0)?;
         let Some(width) = op.access_width() else {
             return Err(format!("{} is not a load or store", op.name()).into());
         };
+        self.check_access(width, memarg)
+    }
+
+    /// Checks memory 0 exists and the alignment does not exceed `width` bytes.
+    fn check_access(&self, width: u32, memarg: MemArg) -> Check {
+        self.require_memory(0)?;
         if memarg.align >= 32 || (1u64 << memarg.align) > u64::from(width) {
             return Err(format!(
                 "alignment must not be larger than natural: 2^{} > {width} bytes",
@@ -810,6 +822,24 @@ impl<'c, 'm> FuncValidator<'c, 'm> {
         self.scratch = scratch;
         self.pop_vals(default_types)?;
         self.set_unreachable();
+        Ok(())
+    }
+
+    /// A SIMD instruction: its memory and lane immediates, then its signature.
+    fn simd(&mut self, op: &SimdOp) -> Check {
+        if let (Some(memarg), Some(width)) = (op.memarg(), op.access_width()) {
+            self.check_access(width, memarg)?;
+        }
+        let lane_ok = match op {
+            SimdOp::I8x16Shuffle(lanes) => lanes.iter().all(|&lane| lane < 32),
+            _ => op.lane().zip(op.lane_count()).is_none_or(|(lane, count)| lane < count),
+        };
+        if !lane_ok {
+            return Err(format!("invalid lane index in {}", op.name()).into());
+        }
+        let (params, results) = op.signature();
+        self.pop_vals(params)?;
+        self.push_vals(results);
         Ok(())
     }
 
@@ -1222,6 +1252,9 @@ impl<'c, 'm> FuncValidator<'c, 'm> {
             // ── Sign extension ───────────────────────────────────────────────
             Op::I32Extend8S | Op::I32Extend16S => self.unop(I32, I32)?,
             Op::I64Extend8S | Op::I64Extend16S | Op::I64Extend32S => self.unop(I64, I64)?,
+
+            // ── Fixed-width SIMD ─────────────────────────────────────────────
+            Op::Simd(simd) => self.simd(simd)?,
         }
         Ok(())
     }

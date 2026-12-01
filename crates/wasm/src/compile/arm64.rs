@@ -28,8 +28,8 @@ use isa::arm64::{
 
 use super::asm_arm64::{Arm64Buf, FP_SCRATCH0, FP_SCRATCH1, SCRATCH0, SCRATCH1, patch_module_calls};
 use super::vstack::{
-    ControlFrame, CtrlKind, FrameLayout, Label, LocalHome, LocalPlan, Move, StackSlot, VStack,
-    ValLoc,
+    ControlFrame, CtrlKind, FrameLayout, FrameShape, Label, LocalHome, LocalPlan, Move, StackSlot,
+    VStack, ValLoc,
 };
 use crate::runtime::vmctx::{
     IMPORT_FUNC_SIZE, OFF_GLOBALS, OFF_HELPER_CALL_HOST, OFF_HELPER_DATA_DROP,
@@ -244,7 +244,7 @@ pub fn compile_module(
         && (num_imported != 0 || module.bodies.iter().any(|body| {
             body.ops.iter().any(|op| matches!(op, Op::MemoryGrow(_) | Op::CallIndirect { .. }))
         }));
-    let mut vs = VStack::new(TargetArch::Arm64, FrameLayout::new(0, 0, false, 0, 0)?);
+    let mut vs = VStack::new(TargetArch::Arm64, FrameLayout::new(FrameShape::default())?);
 
     for (i, &type_idx) in module.funcs.iter().enumerate() {
         let func_idx = u32::try_from(num_imported + i).map_err(|_| CompileError::CodeTooLarge { func: None })?;
@@ -524,14 +524,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         } else {
             LocalPlan::build(TargetArch::Arm64, &vf.local_types, ops)
         };
-        let layout = FrameLayout::with_saved_area(
-            vf.total_locals,
-            vf.max_stack_depth,
+        let layout = FrameLayout::new(FrameShape {
+            num_locals: vf.total_locals,
+            max_stack_depth: vf.max_stack_depth,
             has_ret_buf,
-            needs.stack_args,
-            buf_words,
-            locals.saved_area_bytes(),
-        )?;
+            max_out_stack_args: needs.stack_args,
+            max_out_ret_buf: buf_words,
+            saved_area_bytes: locals.saved_area_bytes(),
+            wide: vf.uses_v128,
+        })?;
         vs.reset(layout);
         let save_slot = layout.out_ret_buf_offset() + 8 * needs.buf_words as i32;
         let mut fc = FuncCompiler {
@@ -2863,7 +2864,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         InitExpr::F32Const(bits) => Some(ValLoc::ConstF32(bits)),
                         InitExpr::F64Const(bits) => Some(ValLoc::ConstF64(bits)),
                         InitExpr::RefNull(_) => Some(ValLoc::ConstI64(0)),
-                        InitExpr::RefFunc(_) | InitExpr::GlobalGet(_) => None,
+                        InitExpr::RefFunc(_) | InitExpr::GlobalGet(_) | InitExpr::V128Const(_) => None,
                     };
                     if let Some(loc) = loc {
                         self.vs.push(global.ty.val_type, loc);
@@ -3173,6 +3174,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Op::I64Extend8S => self.int_unary(I64, |fc, r, n| fc.e(enc::extend(ExtendOp::Sxtb, X, r, n)))?,
             Op::I64Extend16S => self.int_unary(I64, |fc, r, n| fc.e(enc::extend(ExtendOp::Sxth, X, r, n)))?,
             Op::I64Extend32S => self.int_unary(I64, |fc, r, n| fc.e(enc::extend(ExtendOp::Sxtw, X, r, n)))?,
+            Op::Simd(_) => return Err(self.internal("SIMD-PLACEHOLDER")),
 
             // ── Saturating float-to-int: `fcvtz*` saturates and maps NaN to 0 ──
             Op::I32TruncSatF32S => self.f_to_int(true, W, true, None)?,

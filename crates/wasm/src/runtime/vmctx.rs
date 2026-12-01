@@ -459,6 +459,8 @@ pub enum WasmVal {
     FuncRef(Option<u64>),
     /// An `externref` handle (`None` is null).
     ExternRef(Option<u64>),
+    /// A `v128`: its 16 bytes in memory order, read as a little-endian integer.
+    V128(u128),
 }
 
 impl WasmVal {
@@ -472,6 +474,7 @@ impl WasmVal {
             ValType::F64 => Self::F64(f64::from_bits(raw)),
             ValType::FuncRef => Self::FuncRef(if raw == 0 { None } else { Some(raw) }),
             ValType::ExternRef => Self::ExternRef(if raw == 0 { None } else { Some(raw) }),
+            ValType::V128 => Self::V128(raw as u128), // SIMD-PLACEHOLDER
         }
     }
 
@@ -487,6 +490,7 @@ impl WasmVal {
                 Some(handle) => handle,
                 None => 0,
             },
+            Self::V128(v) => v as u64, // SIMD-PLACEHOLDER
         }
     }
 
@@ -499,6 +503,7 @@ impl WasmVal {
             Self::F64(_) => ValType::F64,
             Self::FuncRef(_) => ValType::FuncRef,
             Self::ExternRef(_) => ValType::ExternRef,
+            Self::V128(_) => ValType::V128,
         }
     }
 

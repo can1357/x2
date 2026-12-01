@@ -230,6 +230,8 @@ pub struct LocalPlan {
 impl LocalPlan {
     /// Assigns the hottest locals (weighted by loop nesting depth) to the callee-saved
     /// registers of their class for `arch`; all remaining locals live in their frame slots.
+    /// `v128` locals only take the volatile registers of a call-free x64 function: callee-saved
+    /// FPRs preserve 64 bits.
     pub fn build(arch: TargetArch, local_types: &[ValType], ops: &[Op]) -> Self {
         Self::assign(arch, local_types, ops, false)
     }
@@ -290,7 +292,8 @@ impl LocalPlan {
             .enumerate()
             .filter_map(|(i, ty)| {
                 let score = scores[i];
-                if score >= min_score && (!ty.is_float() || !fpr_pool.is_empty() || !fast_fprs.is_empty()) {
+                let fprs_left = !fast_fprs.is_empty() || (*ty != ValType::V128 && !fpr_pool.is_empty());
+                if score >= min_score && (!ty.in_fpr() || fprs_left) {
                     Some((i as u32, score))
                 } else {
                     None
@@ -306,9 +309,10 @@ impl LocalPlan {
         };
         for (idx, score) in candidates {
             let idx = idx as usize;
-            let fp = local_types[idx].is_float();
+            let fp = local_types[idx].in_fpr();
             let (fast, saved, pool) = if fp {
-                (&mut fast_fprs, &mut plan.saved_fprs, fpr_pool)
+                let pool = if local_types[idx] == ValType::V128 { &[][..] } else { fpr_pool };
+                (&mut fast_fprs, &mut plan.saved_fprs, pool)
             } else {
                 (&mut fast_gprs, &mut plan.saved_gprs, gpr_pool)
             };
@@ -608,58 +612,71 @@ impl RegPool {
     }
 }
 
+/// What the frame of one function must hold; [`FrameLayout::new`] arranges it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct FrameShape {
+    /// Locals, parameters included.
+    pub num_locals: u32,
+    /// Operand-stack positions that may need a spill slot.
+    pub max_stack_depth: u32,
+    /// Whether the incoming return-buffer pointer is saved in the frame.
+    pub has_ret_buf: bool,
+    /// Words reserved at `sp` for outgoing stack arguments.
+    pub max_out_stack_args: u32,
+    /// Words reserved for the return buffer (and spare words) passed to callees.
+    pub max_out_ret_buf: u32,
+    /// Bytes directly below `[fp]` for saved callee-saved registers (a multiple of 16).
+    pub saved_area_bytes: u32,
+    /// Whether locals and operand slots are 16 bytes, so they can hold `v128` values
+    /// ([`ValidatedFunc::uses_v128`](crate::types::ValidatedFunc::uses_v128)).
+    pub wide: bool,
+}
+
 /// The fixed frame of one compiled function.
 ///
-/// Every slot is 8 bytes. Offsets are signed displacements from the frame pointer (`x29` /
-/// `rbp`), so a slot lives at `[fp + offset]` with `offset < 0`, i.e. `[fp - |offset|]`:
+/// Locals and operand spill slots are [`FrameLayout::slot_size`] bytes: 8, or 16 (and 16-byte
+/// aligned) in a [`FrameShape::wide`] frame. Every other slot is an 8-byte word. Offsets are
+/// signed displacements from the frame pointer (`x29` / `rbp`), so a slot lives at
+/// `[fp + offset]` with `offset < 0`, i.e. `[fp - |offset|]`. With `S` saved-area bytes, slot
+/// size `z` and `h = S + z` when the return-buffer pointer is saved (else `h = S`):
 ///
 /// ```text
-/// [fp + 16 + 8k]     incoming stack argument k          (in_stack_arg_offset)
+/// [fp + 16 + 8k]     incoming stack argument word k     (in_stack_arg_offset)
 /// [fp + 8]           saved lr / return address
 /// [fp + 0]           saved fp
-/// [fp - 8]           saved return-buffer pointer        (ret_buf_slot_offset, if any)
-/// [fp - 8(r+1+i)]    local i                            (local_offset, r = has_ret_buf)
-/// [fp - 8(r+L+1+d)]  spill slot of stack position d     (stack_slot_offset)
+/// [fp - 8(k+1)]      saved callee-saved register k      (saved_reg_offset)
+/// [fp - S - 8]       saved return-buffer pointer        (ret_buf_slot_offset, if any)
+/// [fp - h - z(1+i)]  local i                            (local_offset)
+/// [fp - h - z(L+1+d)] spill slot of stack position d    (stack_slot_offset)
 ///                    padding to 16 bytes
 /// [sp + 8A + 8j]     outgoing return buffer word j      (out_ret_buf_offset + 8j)
-/// [sp + 8k]          outgoing stack argument k          (out_stack_arg_sp_offset)
+/// [sp + 8k]          outgoing stack argument word k     (out_stack_arg_sp_offset)
 /// ```
 ///
 /// `sp = fp - total_frame_size()`, which is a multiple of 16, so `sp` stays 16-byte aligned.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct FrameLayout {
-    num_locals: u32,
-    max_stack_depth: u32,
-    has_ret_buf: bool,
-    max_out_stack_args: u32,
-    max_out_ret_buf: u32,
-    saved_slots: u32,
+    shape: FrameShape,
+    /// Bytes from `fp` down to the start of the locals (`h` above).
+    head: u32,
     total: u32,
 }
 
 impl FrameLayout {
-    /// Bytes per frame slot.
-    pub const SLOT_SIZE: i32 = 8;
+    /// Bytes per word of the outgoing areas, the incoming stack arguments and the saved area.
+    const WORD: i32 = 8;
 
-    /// The layout for a function with `num_locals` locals (parameters included), an operand
-    /// stack of at most `max_stack_depth` values, an optional saved return-buffer pointer, and
-    /// calls needing at most `max_out_stack_args` stack argument words and
-    /// `max_out_ret_buf` return-buffer words.
+    /// The layout of `shape`.
     ///
     /// Fails with [`CompileError::Unsupported`] when the frame would exceed `i32` offsets.
-    pub fn new(
-        num_locals: u32,
-        max_stack_depth: u32,
-        has_ret_buf: bool,
-        max_out_stack_args: u32,
-        max_out_ret_buf: u32,
-    ) -> Result<Self, CompileError> {
-        let slots = u64::from(has_ret_buf)
-            + u64::from(num_locals)
-            + u64::from(max_stack_depth)
-            + u64::from(max_out_stack_args)
-            + u64::from(max_out_ret_buf);
-        let bytes = (slots * 8).next_multiple_of(16);
+    pub fn new(shape: FrameShape) -> Result<Self, CompileError> {
+        debug_assert!(shape.saved_area_bytes.is_multiple_of(16));
+        let slot = if shape.wide { 16 } else { 8 };
+        let head = u64::from(shape.saved_area_bytes) + if shape.has_ret_buf { slot } else { 0 };
+        let bytes = head
+            + slot * (u64::from(shape.num_locals) + u64::from(shape.max_stack_depth))
+            + 8 * (u64::from(shape.max_out_stack_args) + u64::from(shape.max_out_ret_buf));
+        let bytes = bytes.next_multiple_of(16);
         // Keep every offset (and `16 + 8k` above fp) comfortably inside `i32`.
         let total = u32::try_from(bytes)
             .ok()
@@ -669,77 +686,70 @@ impl FrameLayout {
                 message: format!("stack frame of {bytes} bytes is too large").into(),
             })?;
         Ok(Self {
-            num_locals,
-            max_stack_depth,
-            has_ret_buf,
-            max_out_stack_args,
-            max_out_ret_buf,
-            saved_slots: 0,
+            shape,
+            head: head as u32,
             total,
         })
     }
 
+    /// The shape this layout arranges.
+    pub const fn shape(&self) -> &FrameShape {
+        &self.shape
+    }
+
     /// Number of local slots (parameters included).
     pub const fn num_locals(&self) -> u32 {
-        self.num_locals
+        self.shape.num_locals
     }
 
     /// Number of operand-stack spill slots.
     pub const fn max_stack_depth(&self) -> u32 {
-        self.max_stack_depth
+        self.shape.max_stack_depth
     }
 
     /// Whether the frame has a saved return-buffer pointer slot.
     pub const fn has_ret_buf(&self) -> bool {
-        self.has_ret_buf
+        self.shape.has_ret_buf
     }
 
-    /// Words reserved at `sp` for outgoing stack arguments.
-    pub const fn max_out_stack_args(&self) -> u32 {
-        self.max_out_stack_args
-    }
-
-    /// Words reserved for the return buffer passed to callees.
-    pub const fn max_out_ret_buf(&self) -> u32 {
-        self.max_out_ret_buf
-    }
-
-    const fn slot(index: u32) -> i32 {
-        -(Self::SLOT_SIZE * (index as i32 + 1))
+    /// Bytes per local and operand spill slot: 16 in a wide frame, else 8.
+    pub const fn slot_size(&self) -> i32 {
+        if self.shape.wide { 16 } else { 8 }
     }
 
     /// `fp`-relative offset of the saved return-buffer pointer.
     pub const fn ret_buf_slot_offset(&self) -> i32 {
-        debug_assert!(self.has_ret_buf);
-        Self::slot(self.saved_slots)
+        debug_assert!(self.shape.has_ret_buf);
+        -(self.shape.saved_area_bytes as i32) - Self::WORD
     }
 
     /// `fp`-relative offset of local `idx`.
     pub const fn local_offset(&self, idx: u32) -> i32 {
-        debug_assert!(idx < self.num_locals);
-        Self::slot(self.saved_slots + self.has_ret_buf as u32 + idx)
+        debug_assert!(idx < self.shape.num_locals);
+        -(self.head as i32) - self.slot_size() * (idx as i32 + 1)
     }
 
     /// `fp`-relative offset of the spill slot of operand-stack position `depth` (0 = bottom).
     pub const fn stack_slot_offset(&self, depth: usize) -> i32 {
-        debug_assert!(depth < self.max_stack_depth as usize);
-        Self::slot(self.saved_slots + self.has_ret_buf as u32 + self.num_locals + depth as u32)
+        debug_assert!(depth < self.shape.max_stack_depth as usize);
+        -(self.head as i32) - self.slot_size() * (self.shape.num_locals as i32 + depth as i32 + 1)
     }
 
     /// `fp`-relative offset of the outgoing return buffer (word `j` at `+ 8j`), directly above
     /// the outgoing stack arguments.
     pub const fn out_ret_buf_offset(&self) -> i32 {
-        -(self.total as i32) + Self::SLOT_SIZE * self.max_out_stack_args as i32
+        -(self.total as i32) + Self::WORD * self.shape.max_out_stack_args as i32
     }
 
-    /// `sp`-relative offset of outgoing stack argument `k`.
+    /// `sp`-relative offset of outgoing stack argument word `k`.
     pub const fn out_stack_arg_sp_offset(k: u32) -> i32 {
-        Self::SLOT_SIZE * k as i32
+        Self::WORD * k as i32
     }
 
-    /// `fp`-relative offset of incoming stack argument `k` (above the saved `fp`/`lr` pair).
+    /// `fp`-relative offset of incoming stack argument word `k` (above the saved `fp`/`lr`
+    /// pair).
     pub const fn in_stack_arg_offset(k: u32) -> i32 {
-        16 + Self::SLOT_SIZE * k as i32
+        16 + Self::WORD * k as i32
     }
 
     /// Bytes reserved below the saved `fp`/`lr` pair (a multiple of 16).
@@ -747,44 +757,9 @@ impl FrameLayout {
         self.total
     }
 
-    /// Creates an equivalent layout with `extra_top_bytes` (a multiple of 16) reserved
-    /// directly below `[fp]` for saved callee-saved registers; every local, stack-spill,
-    /// return-buffer-slot and outgoing-return-buffer offset shifts downward by
-    /// `extra_top_bytes`.
-    pub fn with_saved_area(
-        num_locals: u32,
-        max_stack_depth: u32,
-        has_ret_buf: bool,
-        max_out_stack_args: u32,
-        max_out_ret_buf: u32,
-        saved_area_bytes: u32,
-    ) -> Result<Self, CompileError> {
-        debug_assert!(saved_area_bytes.is_multiple_of(16));
-        let saved_slots = saved_area_bytes / 8;
-        let mut layout = Self::new(
-            num_locals.checked_add(saved_slots).ok_or_else(|| CompileError::Unsupported {
-                func: None,
-                message: "stack frame is too large".into(),
-            })?,
-            max_stack_depth,
-            has_ret_buf,
-            max_out_stack_args,
-            max_out_ret_buf,
-        )?;
-        layout.num_locals = num_locals;
-        layout.saved_slots = saved_slots;
-        Ok(layout)
-    }
-
-    /// Number of 8-byte slots reserved at the top of the frame (below `[fp]`) for saved
-    /// callee-saved registers.
-    pub const fn saved_slots(&self) -> u32 {
-        self.saved_slots
-    }
-
     /// `fp`-relative offset of saved callee-saved slot `k` (`-8 * (k + 1)`).
     pub const fn saved_reg_offset(k: u32) -> i32 {
-        Self::slot(k)
+        -Self::WORD * (k as i32 + 1)
     }
 }
 
@@ -982,7 +957,7 @@ impl VStack {
             if slot.loc != from {
                 continue;
             }
-            let free = if slot.ty.is_float() {
+            let free = if slot.ty.in_fpr() {
                 self.regs.take_fpr(None).map(ValLoc::Fpr)
             } else {
                 self.regs.take_gpr(None).map(ValLoc::Gpr)
@@ -1049,9 +1024,10 @@ impl VStack {
         (reg, spill)
     }
 
-    /// Takes a register of the class of `ty` (FPR for floats, GPR otherwise) for `owner`.
+    /// Takes a register of the class of `ty` (FPR for floats and vectors, GPR otherwise) for
+    /// `owner`.
     pub fn alloc_reg(&mut self, ty: ValType, owner: Option<usize>) -> (ValLoc, Option<Move>) {
-        if ty.is_float() {
+        if ty.in_fpr() {
             let (reg, spill) = self.alloc_fpr(owner);
             (ValLoc::Fpr(reg), spill)
         } else {
@@ -1204,7 +1180,7 @@ impl VStack {
     ) -> ValLoc {
         debug_assert!(i < arity);
         if arity == 1 {
-            if ty.is_float() {
+            if ty.in_fpr() {
                 ValLoc::Fpr(RET_FPR0)
             } else {
                 ValLoc::Gpr(RET_GPR0)
@@ -1242,7 +1218,15 @@ mod tests {
     use super::*;
 
     fn layout(locals: u32, depth: u32, ret_buf: bool) -> FrameLayout {
-        FrameLayout::new(locals, depth, ret_buf, 2, 3).unwrap()
+        FrameLayout::new(FrameShape {
+            num_locals: locals,
+            max_stack_depth: depth,
+            has_ret_buf: ret_buf,
+            max_out_stack_args: 2,
+            max_out_ret_buf: 3,
+            ..FrameShape::default()
+        })
+        .unwrap()
     }
 
     fn frame(kind: CtrlKind, height: usize, label: u32) -> ControlFrame {
@@ -1328,9 +1312,35 @@ mod tests {
         assert_eq!(without.stack_slot_offset(0), -16);
         assert_eq!(without.total_frame_size(), 64);
 
-        let empty = FrameLayout::new(0, 0, false, 0, 0).unwrap();
+        let empty = FrameLayout::new(FrameShape::default()).unwrap();
         assert_eq!(empty.total_frame_size(), 0);
-        assert!(FrameLayout::new(u32::MAX, u32::MAX, true, 0, 0).is_err());
+        let huge = FrameShape {
+            num_locals: u32::MAX,
+            max_stack_depth: u32::MAX,
+            has_ret_buf: true,
+            ..FrameShape::default()
+        };
+        assert!(FrameLayout::new(huge).is_err());
+
+        // Wide slots stay 16-byte aligned below the saved area and the padded ret-buf pointer.
+        let wide = FrameLayout::new(FrameShape {
+            num_locals: 2,
+            max_stack_depth: 3,
+            has_ret_buf: true,
+            max_out_stack_args: 1,
+            max_out_ret_buf: 2,
+            saved_area_bytes: 16,
+            wide: true,
+        })
+        .unwrap();
+        assert_eq!(wide.ret_buf_slot_offset(), -24);
+        assert_eq!(wide.local_offset(0), -48);
+        assert_eq!(wide.local_offset(1), -64);
+        assert_eq!(wide.stack_slot_offset(0), -80);
+        assert_eq!(wide.stack_slot_offset(2), -112);
+        // 16 + 16 + 16 * 5 + 8 * 3 = 136 bytes, aligned to 144.
+        assert_eq!(wide.total_frame_size(), 144);
+        assert_eq!(wide.out_ret_buf_offset(), -144 + 8);
     }
 
     #[test]

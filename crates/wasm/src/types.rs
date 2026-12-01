@@ -14,6 +14,10 @@ use core::fmt;
 use jit::mcode::McodeError;
 use isa::x64::CpuFeatures;
 
+mod simd;
+
+pub use simd::{PREFIX_FD, SimdImm, SimdOp};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Binary format framing
 // ─────────────────────────────────────────────────────────────────────────────
@@ -114,6 +118,8 @@ pub enum ValType {
     F32 = 0x7D,
     /// 64-bit IEEE 754 float (`0x7C`).
     F64 = 0x7C,
+    /// 128-bit vector (`0x7B`), the operand of the `0xFD`-prefixed [`SimdOp`]s.
+    V128 = 0x7B,
     /// Nullable function reference (`0x70`); a raw 64-bit handle at run time, `0` is null.
     FuncRef = 0x70,
     /// Nullable opaque host reference (`0x6F`); a raw 64-bit handle at run time, `0` is null.
@@ -126,23 +132,41 @@ impl ValType {
         matches!(self, Self::F32 | Self::F64)
     }
 
+    /// Whether the backends keep values of this type in FP/SIMD registers (`f32`, `f64`,
+    /// `v128`) rather than general-purpose ones.
+    pub const fn in_fpr(self) -> bool {
+        matches!(self, Self::F32 | Self::F64 | Self::V128)
+    }
+
     /// Whether this is `funcref` or `externref`.
     pub const fn is_ref(self) -> bool {
         matches!(self, Self::FuncRef | Self::ExternRef)
     }
 
-    /// Whether this is a number type (`i32`, `i64`, `f32`, `f64`), the operands untyped
-    /// `select` accepts.
+    /// Whether this is a number or vector type (`i32`, `i64`, `f32`, `f64`, `v128`), the
+    /// operands untyped `select` accepts.
     pub const fn is_num(self) -> bool {
         !self.is_ref()
     }
 
-    /// Size in bytes of the value's natural representation: 4 for `i32`/`f32`, 8 otherwise
-    /// (references are 64-bit handles).
+    /// Size in bytes of the value's natural representation: 4 for `i32`/`f32`, 16 for `v128`,
+    /// 8 otherwise (references are 64-bit handles).
     pub const fn byte_size(self) -> u32 {
         match self {
             Self::I32 | Self::F32 => 4,
+            Self::V128 => 16,
             _ => 8,
+        }
+    }
+
+    /// Number of 64-bit words a value takes in a raw value array: 2 for `v128` (low word
+    /// first), 1 otherwise. Raw arrays (trampoline `args_and_results`, return buffers, host
+    /// call buffers, stack arguments) place each value at the sum of the words before it; see
+    /// [`raw_words`].
+    pub const fn words(self) -> usize {
+        match self {
+            Self::V128 => 2,
+            _ => 1,
         }
     }
 
@@ -153,6 +177,7 @@ impl ValType {
             0x7E => Self::I64,
             0x7D => Self::F32,
             0x7C => Self::F64,
+            0x7B => Self::V128,
             0x70 => Self::FuncRef,
             0x6F => Self::ExternRef,
             _ => return None,
@@ -171,6 +196,7 @@ impl ValType {
             Self::I64 => "i64",
             Self::F32 => "f32",
             Self::F64 => "f64",
+            Self::V128 => "v128",
             Self::FuncRef => "funcref",
             Self::ExternRef => "externref",
         }
@@ -183,6 +209,7 @@ impl ValType {
             Self::I64 => &[Self::I64],
             Self::F32 => &[Self::F32],
             Self::F64 => &[Self::F64],
+            Self::V128 => &[Self::V128],
             Self::FuncRef => &[Self::FuncRef],
             Self::ExternRef => &[Self::ExternRef],
         }
@@ -193,6 +220,11 @@ impl fmt::Display for ValType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
     }
+}
+
+/// Number of 64-bit words `types` take in a raw value array (see [`ValType::words`]).
+pub fn raw_words(types: &[ValType]) -> usize {
+    types.iter().map(|ty| ty.words()).sum()
 }
 
 /// A function signature `(params) -> (results)`; multi-value allows any number of results.
@@ -365,6 +397,8 @@ pub enum InitExpr {
     F32Const(u32),
     /// `f64.const`, as raw IEEE 754 bits.
     F64Const(u64),
+    /// `v128.const`, its 16 bytes in memory order.
+    V128Const([u8; 16]),
     /// `ref.null t`.
     RefNull(ValType),
     /// `ref.func x` (declares `x` for `ref.func` in function bodies).
@@ -381,6 +415,7 @@ impl InitExpr {
             Self::I64Const(v) => Op::I64Const(v),
             Self::F32Const(v) => Op::F32Const(v),
             Self::F64Const(v) => Op::F64Const(v),
+            Self::V128Const(bytes) => Op::Simd(SimdOp::V128Const(bytes)),
             Self::RefNull(t) => Op::RefNull(t),
             Self::RefFunc(x) => Op::RefFunc(x),
             Self::GlobalGet(x) => Op::GlobalGet(x),
@@ -394,6 +429,7 @@ impl InitExpr {
             Op::I64Const(v) => Self::I64Const(v),
             Op::F32Const(v) => Self::F32Const(v),
             Op::F64Const(v) => Self::F64Const(v),
+            Op::Simd(SimdOp::V128Const(bytes)) => Self::V128Const(bytes),
             Op::RefNull(t) => Self::RefNull(t),
             Op::RefFunc(x) => Self::RefFunc(x),
             Op::GlobalGet(x) => Self::GlobalGet(x),
@@ -705,7 +741,8 @@ impl Module {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// One decoded instruction with its immediates. Covers the 1.0 MVP plus sign extension,
-/// non-trapping float-to-int, multi-value, bulk memory and basic reference types.
+/// non-trapping float-to-int, multi-value, bulk memory, basic reference types and fixed-width
+/// SIMD ([`Op::Simd`]).
 ///
 /// Float constants keep their raw IEEE 754 bits so NaN payloads survive and `Eq`/`Hash` hold.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -1177,6 +1214,10 @@ pub enum Op {
     I64TruncSatF64S,
     /// `i64.trunc_sat_f64_u` (`0xFC 7`).
     I64TruncSatF64U,
+
+    // ── Fixed-width SIMD (0xFD prefix) ───────────────────────────────────────
+    /// A `0xFD`-prefixed `v128` instruction.
+    Simd(SimdOp),
 }
 
 /// The prefix byte of the bulk-memory, table and saturating-truncation instructions, whose
@@ -1292,6 +1333,7 @@ macro_rules! op_tables {
                     Self::I64Const(_) => "i64.const",
                     Self::F32Const(_) => "f32.const",
                     Self::F64Const(_) => "f64.const",
+                    Self::Simd(op) => op.name(),
                 }
             }
         }
@@ -1545,17 +1587,22 @@ impl fmt::Display for Op {
             Self::I64Const(v) => write!(f, " {v}"),
             Self::F32Const(bits) => write!(f, " {}", f32::from_bits(*bits)),
             Self::F64Const(bits) => write!(f, " {}", f64::from_bits(*bits)),
+            Self::Simd(op) => op.fmt_immediates(f),
             _ => match self.memarg() {
-                Some(MemArg { align, offset }) => {
-                    if offset != 0 {
-                        write!(f, " offset={offset}")?;
-                    }
-                    write!(f, " align={}", 1u64 << align.min(63))
-                }
+                Some(memarg) => fmt_memarg(f, memarg),
                 None => Ok(()),
             },
         }
     }
+}
+
+/// Writes ` offset=N align=N` (the offset only when non-zero), as the text format prints a
+/// load or store's immediate.
+fn fmt_memarg(f: &mut fmt::Formatter<'_>, MemArg { align, offset }: MemArg) -> fmt::Result {
+    if offset != 0 {
+        write!(f, " offset={offset}")?;
+    }
+    write!(f, " align={}", 1u64 << align.min(63))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1575,6 +1622,9 @@ pub struct ValidatedFunc {
     /// True when the body must be assumed to make a call for frame-elision purposes.
     /// Includes optional runtime helper fallbacks, but not out-of-line trap stubs.
     pub has_calls: bool,
+    /// True when a parameter, local or operand of the body is `v128`: the backends then give
+    /// every local and operand a 16-byte frame slot.
+    pub uses_v128: bool,
 }
 
 /// The validator's summary of a whole module.

@@ -501,6 +501,7 @@ fn to_wasm(rt: &mut Rt, value: Value, ty: ValType) -> PyResult<WasmVal> {
         ValType::F64 => WasmVal::F64(number::as_f64(rt, value)?),
         ValType::ExternRef => WasmVal::ExternRef(extern_handle(rt, value)?),
         ValType::FuncRef => WasmVal::FuncRef(funcref_handle(rt, value)?),
+        ValType::V128 => return Err(rt.raise(Exc::TypeError, "SIMD-PLACEHOLDER")),
     })
 }
 
@@ -519,6 +520,7 @@ fn to_python(rt: &mut Rt, value: WasmVal, owner: Value) -> PyResult<Value> {
             let class = registered(rt, &FUNCREF_TYPE);
             return native::alloc(rt, class, PyWasmFuncRef { handle, owner });
         }
+        WasmVal::V128(_) => return Err(rt.raise(Exc::TypeError, "SIMD-PLACEHOLDER")),
     })
 }
 

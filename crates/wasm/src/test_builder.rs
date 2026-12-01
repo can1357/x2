@@ -250,7 +250,24 @@ pub fn encode_op(out: &mut Vec<u8>, op: &Op) {
         Op::TableGrow(t) => prefixed(out, 15, &[*t]),
         Op::TableSize(t) => prefixed(out, 16, &[*t]),
         Op::TableFill(t) => prefixed(out, 17, &[*t]),
+        Op::Simd(simd) => encode_simd(out, simd),
         _ => unreachable!("{op:?} is covered by the opcode tables"),
+    }
+}
+
+/// Appends a SIMD instruction: the `0xFD` prefix, its sub-opcode, then its immediates.
+pub fn encode_simd(out: &mut Vec<u8>, op: &SimdOp) {
+    out.push(PREFIX_FD);
+    write_u32(out, op.opcode());
+    match op {
+        SimdOp::V128Const(bytes) | SimdOp::I8x16Shuffle(bytes) => out.extend_from_slice(bytes),
+        _ => {
+            if let Some(memarg) = op.memarg() {
+                write_u32(out, memarg.align);
+                write_u32(out, memarg.offset);
+            }
+            out.extend(op.lane());
+        }
     }
 }
 

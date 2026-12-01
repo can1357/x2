@@ -621,6 +621,7 @@ fn eval_const(expr: InitExpr, rt: &InstanceRuntime) -> u64 {
         InitExpr::I64Const(v) => v as u64,
         InitExpr::F32Const(bits) => u64::from(bits),
         InitExpr::F64Const(bits) => bits,
+        InitExpr::V128Const(bytes) => u128::from_le_bytes(bytes) as u64, // SIMD-PLACEHOLDER
         InitExpr::RefNull(_) => 0,
         InitExpr::RefFunc(func_idx) => func_handle(rt, func_idx),
         InitExpr::GlobalGet(global_idx) => rt
