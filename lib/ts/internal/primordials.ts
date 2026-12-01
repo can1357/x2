@@ -8,10 +8,11 @@
 // consults the array iterator and the prototype's `set`/`add`).
 
 const { apply } = Reflect;
-const call = Function.prototype.call;
-/** `fn` as a function of its receiver and arguments, through the captured `call`. */
-const uncurryThis = <T extends (...args: never[]) => unknown>(fn: T) =>
-	call.bind(fn) as unknown as (self: unknown, ...args: Parameters<T>) => ReturnType<T>;
+/** `fn` as a function of its receiver and arguments. An arrow over the captured `apply` costs
+ * ~15 ns to make, where `Function.prototype.call.bind(fn)` costs ~0.4 µs, and every library
+ * module's start-up makes these. */
+const uncurryThis = <A extends unknown[], R>(fn: (...args: A) => R) =>
+	(self: unknown, ...args: A): R => apply(fn, self, args) as R;
 
 export const ObjectAssign = Object.assign;
 export const ObjectCreate = Object.create;
