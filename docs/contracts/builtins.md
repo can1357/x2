@@ -469,26 +469,17 @@ the names keep the source's namespace positions. `tests/stdlib_functools_collect
 compares one report of the five modules with and without the ports.
 Ports (roadmap "Phase 3"):
 
-- `threading` (`stdlib/threading.rs`, members `stdlib/threading/members.py`): `Condition`,
-  `Semaphore`, `BoundedSemaphore` and `Event` are Rust open classes following upstream line by
-  line over the same instance attributes (`_lock`, `_waiters`, `_cond`, `_flag`, `_value`,
-  `_initial_value`); a `_thread.lock` or exact `_thread.RLock` under them is driven directly
-  (`thread::acquire_lock`, `release_lock`), any other lock and every overridable method
-  (`wait`, `notify`, `notify_all`, `_is_owned`, `_release_save`, `_acquire_restore`) through
-  the protocol. `Condition.wait` keeps upstream's waiter: a fresh `_thread.lock` in
-  `_waiters`, whose blocking acquire parks the thread on the lock's address
-  (`VmThread::park`) and whose release by `notify` unparks it, so `_waiters` holds what
-  subclasses, `__repr__` and gh-92530's recovery expect. `Thread`, `Timer`, `_MainThread`,
-  `_DummyThread`, `Barrier`, the `RLock`
-  factory, `_RLock`, the hooks and module functions, `_shutdown` and `_after_fork` are the
-  upstream source, precompiled. The module body's statements (the `_thread` aliases,
-  `_active`, `_limbo`, `_dangling`, `_main_thread`, the `os.register_at_fork` handler) run in
-  `exec` in upstream order, and the namespace keeps the source's order.
-- `queue` (`stdlib/queue/port.rs`, members `stdlib/queue/members.py`): `Queue`,
-  `PriorityQueue` and `LifoQueue` in Rust over upstream's attributes, `_init`, `_qsize`,
-  `_put` and `_get` through the protocol, `threading`, `time`, `Empty`, `Full` and `ShutDown`
-  read as module globals at call time; `Full`, `ShutDown` and `_PySimpleQueue` precompiled.
-  `deque`, `heappush` and `heappop` are the objects of `_collections` and `_heapq`.
+- `threading` (`stdlib/threading.rs`, members `stdlib/threading/members.py`): every function
+  and class is the upstream source, precompiled. `Condition`, `Semaphore`, `BoundedSemaphore`
+  and `Event` were Rust classes; traced as Python (`with` blocks, the lock family's trace
+  bodies and bound lock methods inlined) they run faster, so they stay Python. The module
+  body's statements (the `_thread` aliases, `_active`, `_limbo`, `_dangling`, `_main_thread`,
+  the `os.register_at_fork` handler) run in `exec` in upstream order, and the namespace keeps
+  the source's order.
+- `queue` (`stdlib/queue/port.rs`, members `stdlib/queue/members.py`): `Empty` (fallback),
+  `Full`, `ShutDown`, `Queue`, `PriorityQueue`, `LifoQueue` and `_PySimpleQueue` precompiled
+  (the queues for the same reason as `threading`'s classes). `deque`, `heappush` and
+  `heappop` are the objects of `_collections` and `_heapq`.
 - `multiprocessing.pool` (`stdlib/multiprocessing/pool.rs`, members
   `stdlib/multiprocessing/pool/members.py`): `ExceptionWithTraceback` is a Rust open class
   reading `traceback` through the module, which binds it as an implementation import on first

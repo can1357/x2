@@ -41,10 +41,10 @@ fn same_as_source(script: &str) {
     let ported = run(script, &[]);
     let source = run(script, &["-X", "native_stdlib=off"]);
     assert_eq!(ported, source);
-    let probe = "import threading, queue\n\
-                 print(type(threading.Event.set).__name__, type(queue.Queue.put).__name__)\n";
-    assert_eq!(run(probe, &[]), "method_descriptor method_descriptor\n");
-    assert_eq!(run(probe, &["-X", "native_stdlib=off"]), "function function\n");
+    // The source imports `types` (through `_weakrefset`); the ports do not.
+    let probe = "import sys, threading\nprint('types' in sys.modules)\n";
+    assert_eq!(run(probe, &[]), "False\n");
+    assert_eq!(run(probe, &["-X", "native_stdlib=off"]), "True\n");
 }
 
 /// Replaces `0x...` addresses, which differ between runs.

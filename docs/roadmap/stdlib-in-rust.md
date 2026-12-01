@@ -802,6 +802,16 @@ Waits for T6 (`stdlib/thread.rs`); owner PoolsPickleGil.
   `tzset` (≈ 200 µs of it `notify_register_check`), which CPython pays at every start-up.
   `Condition.wait` keeps upstream's per-waiter `_thread.lock`, which already parks natively
   on its address, so `_waiters` stays what subclasses and gh-92530's recovery see.
+  Then the four synchronisation classes and the three queues went back to the precompiled
+  upstream source: once traces inline `with` through Python managers, the `_thread` lock
+  family's trace bodies and bound builtin methods, the traced upstream `Event`+`Condition`
+  round costs 200 ns against 409–429 ns for the Rust classes (CPython 591), and the queues'
+  `put`/`get` 260–310 ns against 335–365 ns. Not done: running a ported method's upstream
+  body in traces behind the native ("twins": precompiled per class, its frames hidden from
+  tracebacks, `f_back`, `sys._getframe`, tracing and monitoring, warnings, logging,
+  faulthandler and signal handlers). A PLB pool run makes about 43 `Event`/`Condition`
+  rounds (`snp_pool`: 43 `Event.set`, 43 `Condition.wait`, 86 `Condition.__enter__`), so even
+  200 ns a round saves 9 µs, against that cost and the frame-visibility risk.
 
 **3.15 `concurrent.futures`.** Import 378 → ≤ 60 µs, and `logging` (1.0 ms plus `traceback`,
 `string`, …) is not loaded; `submit` + `result` ≤ CPython's. After 3.14; owner PoolsPickleGil.
