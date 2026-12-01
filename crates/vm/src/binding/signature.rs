@@ -63,6 +63,7 @@ pub struct Bound<'a, const N: usize> {
 }
 
 impl Signature {
+    #[inline(always)]
     const fn has_default(&self, index: usize) -> bool {
         index < 64 && self.defaults & (1 << index) != 0
     }
@@ -99,6 +100,7 @@ fn missing(signature: &Signature, values: &[Value], range: core::ops::Range<usiz
 /// # Errors
 /// `TypeError` worded as CPython words it for a Python function of this signature;
 /// allocation failures of the `**kwargs` dict.
+#[inline(always)]
 pub fn bind<'a, const N: usize>(
     rt: &mut Rt,
     signature: &Signature,
@@ -107,6 +109,31 @@ pub fn bind<'a, const N: usize>(
     kwnames: Value,
 ) -> PyResult<Bound<'a, N>> {
     debug_assert_eq!(signature.params.len(), N, "signature arity");
+    // The common call, inline in each native's entry: every parameter passed by position,
+    // nothing to collect or check.
+    let shift = usize::from(signature.receiver && !receiver.is_unbound());
+    if kwnames.is_none()
+        && shift + args.len() == N
+        && usize::from(signature.positional) == N
+        && !signature.var_positional
+        && !signature.var_keyword
+    {
+        let mut values = [receiver; N];
+        values[shift..].copy_from_slice(args);
+        return Ok(Bound { params: values, rest: &[], keywords: Value::NONE });
+    }
+    bind_general(rt, signature, receiver, args, kwnames)
+}
+
+/// [`bind`] of any other call: keywords, defaults, `*args`, `**kwargs` and the errors.
+#[inline(never)]
+fn bind_general<'a, const N: usize>(
+    rt: &mut Rt,
+    signature: &Signature,
+    receiver: Value,
+    args: &'a [Value],
+    kwnames: Value,
+) -> PyResult<Bound<'a, N>> {
     let names = Gc::<Tuple>::exact(kwnames);
     let keywords = names.map_or(0, tuple::len);
     let given = args.len() - keywords;
@@ -115,20 +142,6 @@ pub fn bind<'a, const N: usize>(
     let positional = shift + given;
     let argcount = usize::from(signature.positional);
     let posonly = usize::from(signature.positional_only);
-    // The common call: every parameter passed by position, nothing to collect or check.
-    if keywords == 0
-        && positional == N
-        && argcount == N
-        && !signature.var_positional
-        && !signature.var_keyword
-    {
-        let mut values = [Value::UNBOUND; N];
-        if shift == 1 {
-            values[0] = receiver;
-        }
-        values[shift..].copy_from_slice(&args[..given]);
-        return Ok(Bound { params: values, rest: &[], keywords: Value::NONE });
-    }
     // No keywords, every positional parameter passed, the rest collected by `*args` or
     // absent, and the keyword-only parameters all defaulted (`call_soon(callback, *args,
     // context=None)` called as `call_soon(cb, x)`).
@@ -197,17 +210,9 @@ pub fn bind<'a, const N: usize>(
             kwonly_given,
         ));
     }
-    let first_default = (0..argcount).find(|&index| signature.has_default(index)).unwrap_or(argcount);
-    let absent = missing(signature, &values, 0..first_default);
-    if !absent.is_empty() {
-        return Err(missing_arguments(rt, signature.qualname, "positional", &absent));
-    }
-    let absent: Vec<String> = (argcount..N)
-        .filter(|&index| values[index].is_unbound() && !signature.has_default(index))
-        .map(|index| format!("'{}'", signature.params[index]))
-        .collect();
-    if !absent.is_empty() {
-        return Err(missing_arguments(rt, signature.qualname, "keyword-only", &absent));
+    // An unbound parameter without a default is missing; the names are listed only then.
+    if values.iter().enumerate().any(|(index, value)| value.is_unbound() && !signature.has_default(index)) {
+        return Err(missing_error(rt, signature, &values));
     }
     for value in &mut values {
         if value.is_unbound() {
@@ -215,6 +220,23 @@ pub fn bind<'a, const N: usize>(
         }
     }
     Ok(Bound { params: values, rest, keywords: kwdict.unwrap_or(Value::NONE) })
+}
+
+/// CPython's error for the parameters of `values` still unbound without a default: the
+/// positional ones before the first default, else the keyword-only ones.
+#[cold]
+fn missing_error(rt: &mut Rt, signature: &Signature, values: &[Value]) -> objects::Raised {
+    let argcount = usize::from(signature.positional);
+    let first_default = (0..argcount).find(|&index| signature.has_default(index)).unwrap_or(argcount);
+    let absent = missing(signature, values, 0..first_default);
+    if !absent.is_empty() {
+        return missing_arguments(rt, signature.qualname, "positional", &absent);
+    }
+    let absent: Vec<String> = (argcount..values.len())
+        .filter(|&index| values[index].is_unbound() && !signature.has_default(index))
+        .map(|index| format!("'{}'", signature.params[index]))
+        .collect();
+    missing_arguments(rt, signature.qualname, "keyword-only", &absent)
 }
 
 /// The error for `key`, which no parameter takes: CPython's positional-only conflict or

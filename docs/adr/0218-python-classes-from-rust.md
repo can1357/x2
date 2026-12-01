@@ -45,10 +45,13 @@ property cache, and own properties under Node's names.
    (`objects::attrs::LoadPlan`, `StorePlan`) and running their per-hit checks (instance-dict
    shadowing, keys versions). `Found::is(Type::PY_X)` tells a port that the lookup found its
    own definition unshadowed, and the port calls the Rust body directly; anything else runs
-   through `Found::call`. `super_method` is `super().name` from a Rust method.
+   through `Found::call`. `super_method` is `super().name` from a Rust method. Each `Name`
+   static keeps its last load and store plan in front of the table, and a dict-entry plan
+   also answers for another instance whose `__dict__` holds the name at the same entry.
 5. **Module cells** (`binding::Global`): a global read at call time goes through a cell on the
-   module dict holding the entry's index under the dict's keys version; assignment and
-   `mock.patch` replace the value in place and are seen at the next read.
+   module dict holding the entry's index, valid while that entry's key is the name itself
+   (keys versions are not used: a module dict holding a lazy import's placeholder has none);
+   assignment and `mock.patch` replace the value in place and are seen at the next read.
 6. **Payloads only at the root.** An open class has no payload. A payload class
    (`subclass` on its struct) may be the base of open classes when upstream never mixes that
    hierarchy with another payload-carrying base.

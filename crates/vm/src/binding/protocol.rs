@@ -15,7 +15,12 @@
 //! value, a method with its instance-dict check, a property, a native getter, a data
 //! descriptor), and each hit runs that plan's checks. Versions are never reused and every
 //! change that would alter a plan assigns a new one, so the class-level values an entry
-//! holds are pinned by its version and need no tracing; names are traced.
+//! holds are pinned by its version and need no tracing; names are traced. In front of the
+//! table, each [`Name`] keeps the last load and store plan it ran (a one-entry cache per
+//! name and interpreter: a native's site reading one class's attribute hits it without
+//! hashing). A dict-entry plan also answers for another instance of the class whose
+//! `__dict__` holds the name at the same entry (instances filled in the same order), so
+//! fresh objects need no new probe.
 //!
 //! [`method`] answers with a [`Found`]: when the lookup finds a method descriptor on the
 //! receiver's class that no instance attribute shadows, [`Found::is`] tells whether it is
@@ -33,11 +38,14 @@
 //!
 //! A [`Global`] is `module.name` read at call time, as the source reads a global of its own
 //! or an attribute of an imported module. The module is imported on first use; the value is
-//! read through a cell on the module dict: the entry's index under the dict's keys version.
-//! Assigning the attribute (`mock.patch`, `http.client._MAXLINE = 100`) replaces the entry's
-//! value in place and the next read sees it; adding or deleting keys changes the version
-//! and the cell looks the name up again. A name the dict lacks goes to the module's
-//! attribute protocol (its `__getattr__`, else `AttributeError`).
+//! read through a cell on the module dict: the index of the name's entry, valid while that
+//! entry's key is still the name itself (`dict::identical_entry`, which any dict layout
+//! answers, a module dict holding a lazy import included). Assigning the attribute
+//! (`mock.patch`, `http.client._MAXLINE = 100`) replaces the entry's value in place and the
+//! next read sees it; deleting the key or rebuilding the dict moves the name, and the cell
+//! looks it up again. A lazy import's placeholder and a name the dict lacks go to the
+//! module's attribute protocol (which reifies the import; its `__getattr__`, else
+//! `AttributeError`).
 //!
 //! A port's own globals are read through the module the reading code belongs to, as a Python
 //! function reads its `__globals__`: [`Global::get_for`] takes the owner (the method's `self`
@@ -77,6 +85,11 @@ const fn vm_mut(rt: &mut Rt) -> &mut VmThread {
 
 /// An attribute name a native reads on many receivers, interned once per interpreter.
 ///
+/// Each `Name` static is also its sites' first-level cache: per interpreter, the plan of the
+/// last receiver type it was loaded from and of the last one it was stored to ([`NameCell`]),
+/// in front of the shared table. A site reading one attribute of one class's instances hits
+/// it without hashing.
+///
 /// ```ignore
 /// static RFILE: Name = Name::new("rfile");
 /// let rfile = protocol::getattr(rt, this, &RFILE)?;
@@ -85,6 +98,31 @@ const fn vm_mut(rt: &mut Rt) -> &mut VmThread {
 pub struct Name {
     state: StateKey,
     text: &'static str,
+}
+
+/// A [`Name`]'s per-interpreter record: the interned string and the last load and store
+/// plans ([`Entry`], whose key is this name; an empty one has version 0).
+struct NameCell {
+    key: Value,
+    load: Cell<Entry>,
+    store: Cell<Entry>,
+}
+
+// SAFETY: the name is the only strong edge; the values plans hold are pinned by their type's
+// version, as in the shared table.
+unsafe impl NativeObject for NameCell {
+    fn trace(&self, tracer: &mut gc::Tracer) {
+        tracer.value(self.key);
+    }
+}
+
+static NAME_TYPE: TypeKey = TypeKey::new("binding.NameCell");
+
+/// The [`NameCell`] in `held`.
+#[inline(always)]
+fn name_cell(held: &Value) -> &NameCell {
+    // SAFETY: only `Name::make` stores under a name's key, and it stores a `NameCell`.
+    unsafe { native::get_unchecked::<NameCell>(held) }
 }
 
 impl Name {
@@ -104,8 +142,15 @@ impl Name {
     /// Allocation failures the first time.
     #[inline]
     pub fn get(&'static self, rt: &mut Rt) -> PyResult<Value> {
-        let key = vm_ref(rt).state(&self.state);
-        if key.is_unbound() { self.make(rt) } else { Ok(key) }
+        let held = self.held(rt)?;
+        Ok(name_cell(&held).key)
+    }
+
+    /// This interpreter's [`NameCell`] object.
+    #[inline(always)]
+    fn held(&'static self, rt: &mut Rt) -> PyResult<Value> {
+        let held = vm_ref(rt).state(&self.state);
+        if held.is_unbound() { self.make(rt) } else { Ok(held) }
     }
 
     #[cold]
@@ -114,8 +159,15 @@ impl Name {
         if let Some(text) = Gc::<Str>::exact(key) {
             string::hash(rt, text);
         }
-        vm_mut(rt).set_state(&self.state, key);
-        Ok(key)
+        abi::rooted(rt, 1, |rt, held| {
+            held.set(0, key);
+            let ty = record_type(rt, &NAME_TYPE, "NameCell")?;
+            let empty = Entry { key: held[0], ..Entry::EMPTY };
+            let record = NameCell { key: held[0], load: Cell::new(empty), store: Cell::new(empty) };
+            let record = native::alloc(rt, ty, record)?;
+            vm_mut(rt).set_state(&self.state, record);
+            Ok(record)
+        })
     }
 }
 
@@ -266,10 +318,25 @@ enum Hit {
     Generic,
 }
 
+/// The live entry `index` of `obj`'s `__dict__` when its key is `key` itself, under the type
+/// version a [`LoadPlan::DictValue`] or [`StorePlan::DictValue`] recorded: the same entry on
+/// another instance whose dict was filled in the same order (fresh objects of one class),
+/// whose dict has another keys version. The type version proves that no class attribute
+/// (a data descriptor) takes precedence, as the plan's probe found.
+#[inline(always)]
+fn same_entry(rt: &Rt, obj: Value, type_version: u32, index: u32, key: Value) -> Option<(Gc<Dict>, Value)> {
+    if type_version == 0 || rt.type_of(obj).version.get() != type_version {
+        return None;
+    }
+    let namespace = attrs::existing_dict(rt, obj)?;
+    let value = dict::identical_entry(namespace, index, key)?;
+    (!objects::runtime::is_lazy_import(value)).then_some((namespace, value))
+}
+
 /// Runs `plan`'s checks and its read for `obj`; Python runs only for a property getter or
 /// descriptor the plan names.
 #[inline(always)]
-fn load(rt: &mut Rt, obj: Value, plan: LoadPlan) -> PyResult<Hit> {
+fn load(rt: &mut Rt, obj: Value, key: Value, plan: LoadPlan) -> PyResult<Hit> {
     let version = rt.type_of(obj).version.get();
     let matches = |expected: u32| expected != 0 && expected == version;
     Ok(match plan {
@@ -281,7 +348,10 @@ fn load(rt: &mut Rt, obj: Value, plan: LoadPlan) -> PyResult<Hit> {
             if value.is_unbound() { Hit::Generic } else { Hit::Value(value) }
         }
         LoadPlan::DictValue { type_version, keys_version, index } => {
-            attrs::dict_value(rt, obj, type_version, keys_version, index).map_or(Hit::Miss, Hit::Value)
+            match attrs::dict_value(rt, obj, type_version, keys_version, index) {
+                Some(value) => Hit::Value(value),
+                None => same_entry(rt, obj, type_version, index, key).map_or(Hit::Miss, |(_, value)| Hit::Value(value)),
+            }
         }
         LoadPlan::ClassValue { type_version, value, shadow } => {
             if attrs::method_hit(rt, obj, type_version, shadow) { Hit::Value(value) } else { Hit::Miss }
@@ -312,19 +382,56 @@ fn load(rt: &mut Rt, obj: Value, plan: LoadPlan) -> PyResult<Hit> {
     })
 }
 
-/// The hit for `obj.key`, probing again once when the cached plan does not apply.
+/// The hit for `obj.name` (`held`: the name's [`NameCell`]): the name's own last plan when it
+/// was made for `obj`'s type version, else the shared table's, probing again once when the
+/// cached plan does not apply; the plan that answered becomes the name's.
 #[inline(always)]
-fn find(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Hit> {
+fn find(rt: &mut Rt, obj: Value, held: Value) -> PyResult<Hit> {
+    let cell = name_cell(&held);
+    let key = cell.key;
+    let version = rt.type_of(obj).version.get();
+    let first = cell.load.get();
+    if version != 0
+        && first.version == version
+        && let Plan::Load(plan) = first.plan
+    {
+        match load(rt, obj, key, plan)? {
+            Hit::Miss => {}
+            hit => return Ok(hit),
+        }
+    }
+    find_shared(rt, obj, held)
+}
+
+/// [`find`] through the shared table.
+#[inline(never)]
+fn find_shared(rt: &mut Rt, obj: Value, held: Value) -> PyResult<Hit> {
+    let key = name_cell(&held).key;
+    // A plan is the name's for the version it was planned under, read before it runs (a
+    // getter may change the class).
+    let remember = |version: u32, plan: LoadPlan| {
+        name_cell(&held).load.set(Entry { key, version, plan: Plan::Load(plan) });
+    };
     let Some(plan) = load_plan(rt, obj, key, false)? else { return Ok(Hit::Generic) };
-    match load(rt, obj, plan)? {
+    let version = rt.type_of(obj).version.get();
+    match load(rt, obj, key, plan)? {
         Hit::Miss => match load_plan(rt, obj, key, true)? {
-            Some(plan) => match load(rt, obj, plan)? {
-                Hit::Miss => Ok(Hit::Generic),
-                hit => Ok(hit),
-            },
+            Some(plan) => {
+                let version = rt.type_of(obj).version.get();
+                match load(rt, obj, key, plan)? {
+                    Hit::Miss => Ok(Hit::Generic),
+                    hit => {
+                        remember(version, plan);
+                        Ok(hit)
+                    }
+                }
+            }
             None => Ok(Hit::Generic),
         },
-        hit => Ok(hit),
+        hit => {
+            remember(version, plan);
+            Ok(hit)
+        }
     }
 }
 
@@ -334,14 +441,14 @@ fn find(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Hit> {
 /// What the attribute protocol raises (`AttributeError`, a getter's exception).
 #[inline]
 pub fn getattr(rt: &mut Rt, obj: Value, name: &'static Name) -> PyResult<Value> {
-    let key = name.get(rt)?;
-    match find(rt, obj, key)? {
+    let held = name.held(rt)?;
+    match find(rt, obj, held)? {
         Hit::Value(value) => Ok(value),
         Hit::Method(function) => {
             let owner = rt.type_of(obj).value(rt);
             slots::descr_get(rt, function, Some(obj), owner)
         }
-        Hit::Miss | Hit::Generic => attribute::getattr(rt, obj, key),
+        Hit::Miss | Hit::Generic => attribute::getattr(rt, obj, name_cell(&held).key),
     }
 }
 
@@ -350,9 +457,26 @@ pub fn getattr(rt: &mut Rt, obj: Value, name: &'static Name) -> PyResult<Value> 
 /// # Errors
 /// What the attribute protocol raises (a read-only attribute, a setter's exception).
 pub fn setattr(rt: &mut Rt, obj: Value, name: &'static Name, value: Value) -> PyResult<()> {
-    let key = name.get(rt)?;
-    let ty = rt.type_of(obj);
-    let version = ty.version.get();
+    let held_name = name.held(rt)?;
+    let cell = name_cell(&held_name);
+    let key = cell.key;
+    let version = rt.type_of(obj).version.get();
+    let first = cell.store.get();
+    if version != 0
+        && first.version == version
+        && let Plan::Store(plan) = first.plan
+        && store(rt, obj, key, plan, value)?
+    {
+        return Ok(());
+    }
+    setattr_shared(rt, obj, held_name, value)
+}
+
+/// [`setattr`] through the shared table; the plan that stored becomes the name's.
+#[inline(never)]
+fn setattr_shared(rt: &mut Rt, obj: Value, held_name: Value, value: Value) -> PyResult<()> {
+    let key = name_cell(&held_name).key;
+    let version = rt.type_of(obj).version.get();
     if version != 0 {
         let held = table(rt, [obj, key, value])?;
         let ways = ways(payload(&held), key, version, true);
@@ -368,7 +492,11 @@ pub fn setattr(rt: &mut Rt, obj: Value, name: &'static Name, value: Value) -> Py
             }
             plan
         };
-        if store(rt, obj, plan, value)? {
+        // The plan is the name's for the version it was planned under (a setter may change
+        // the class).
+        let planned = rt.type_of(obj).version.get();
+        if store(rt, obj, key, plan, value)? {
+            name_cell(&held_name).store.set(Entry { key, version: planned, plan: Plan::Store(plan) });
             return Ok(());
         }
     }
@@ -377,7 +505,7 @@ pub fn setattr(rt: &mut Rt, obj: Value, name: &'static Name, value: Value) -> Py
 
 /// Stores through `plan`; `false` (nothing stored) leaves it to the protocol.
 #[inline(always)]
-fn store(rt: &mut Rt, obj: Value, plan: StorePlan, value: Value) -> PyResult<bool> {
+fn store(rt: &mut Rt, obj: Value, key: Value, plan: StorePlan, value: Value) -> PyResult<bool> {
     let version = rt.type_of(obj).version.get();
     let matches = |expected: u32| expected != 0 && expected == version;
     Ok(match plan {
@@ -394,6 +522,16 @@ fn store(rt: &mut Rt, obj: Value, plan: StorePlan, value: Value) -> PyResult<boo
         }
         StorePlan::DictValue { type_version, keys_version, index } => {
             attrs::set_dict_value(rt, obj, (type_version, keys_version), index, value)
+                || match same_entry(rt, obj, type_version, index, key) {
+                    // A watched dict reports its stores: the protocol makes them.
+                    Some((namespace, _)) if dict::watchers(namespace) == 0 => {
+                        // SAFETY: `index` is a live entry of this mutable instance dict (its
+                        // key was just read there); overwriting a value keeps its keys.
+                        unsafe { dict::set_value_at(rt, namespace, index, value) };
+                        true
+                    }
+                    _ => false,
+                }
         }
         _ => false,
     })
@@ -447,12 +585,12 @@ impl Found {
 /// What the attribute protocol raises when the cache cannot answer.
 #[inline]
 pub fn method(rt: &mut Rt, obj: Value, name: &'static Name) -> PyResult<Found> {
-    let key = name.get(rt)?;
-    match find(rt, obj, key)? {
+    let held = name.held(rt)?;
+    match find(rt, obj, held)? {
         Hit::Method(function) => Ok(Found { callable: function, receiver: obj }),
         Hit::Value(value) => Ok(Found { callable: value, receiver: Value::NO_SELF }),
         Hit::Miss | Hit::Generic => {
-            let (callable, receiver) = attrs::method_lookup(rt, obj, key)?;
+            let (callable, receiver) = attrs::method_lookup(rt, obj, name_cell(&held).key)?;
             Ok(Found { callable, receiver })
         }
     }
@@ -530,20 +668,32 @@ pub struct Global {
 }
 
 /// A [`Global`]'s per-interpreter cell: the module, its dict, the name, and where the name's
-/// entry was under which keys version.
+/// entry was last found.
 struct GlobalCell {
     module: Value,
     /// The module's namespace, or `None` for a `sys.modules` entry that is no module.
     dict: Value,
     key: Value,
-    /// The dict's keys version when `index` was found; 0 when nothing is cached.
-    keys_version: Cell<u32>,
+    /// The index of the entry whose key was `key`; [`GlobalCell::NOWHERE`] before it is found.
     index: Cell<u32>,
     /// The type (its bits; not traced) whose instances [`Global::get_for`] last resolved to
     /// this cell's module, at the type version `owner_version` (0: none). Type versions are
     /// never reused, so a freed type's bits cannot match again with its version.
     owner_type: Cell<u64>,
     owner_version: Cell<u32>,
+}
+
+impl GlobalCell {
+    /// No index: never an entry.
+    const NOWHERE: u32 = u32::MAX;
+
+    /// The value of `key` in `namespace` when the cached entry still holds it and is no lazy
+    /// import's placeholder.
+    #[inline(always)]
+    fn read(&self, namespace: Gc<Dict>) -> Option<Value> {
+        let value = dict::identical_entry(namespace, self.index.get(), self.key)?;
+        (!objects::runtime::is_lazy_import(value)).then_some(value)
+    }
 }
 
 // SAFETY: the three values are fixed at construction and reported.
@@ -595,10 +745,8 @@ impl Global {
             && cell.owner_type.get() == ty.value(rt).to_bits()
             && let Some(namespace) = Gc::<Dict>::exact(cell.dict)
         {
-            let cached = cell.keys_version.get();
-            if cached != 0 && dict::keys_version(rt, namespace) == cached {
-                // SAFETY: as in `get`.
-                return Ok(unsafe { dict::value_at(namespace, cell.index.get()) });
+            if let Some(value) = cell.read(namespace) {
+                return Ok(value);
             }
             return Self::refresh(rt, held);
         }
@@ -610,10 +758,8 @@ impl Global {
                 cell.owner_type.set(ty.value(rt).to_bits());
                 cell.owner_version.set(version);
             }
-            let cached = cell.keys_version.get();
-            if cached != 0 && dict::keys_version(rt, namespace) == cached {
-                // SAFETY: as in `get`.
-                return Ok(unsafe { dict::value_at(namespace, cell.index.get()) });
+            if let Some(value) = cell.read(namespace) {
+                return Ok(value);
             }
             return Self::refresh(rt, held);
         }
@@ -664,13 +810,10 @@ impl Global {
         }
         // SAFETY: only `first` stores under this key, and it stores a `GlobalCell`.
         let cell = unsafe { native::get_unchecked::<GlobalCell>(&held) };
-        if let Some(namespace) = Gc::<Dict>::exact(cell.dict) {
-            let cached = cell.keys_version.get();
-            if cached != 0 && dict::keys_version(rt, namespace) == cached {
-                // SAFETY: `index` was found under this nonzero keys version, which every key
-                // or layout change replaces.
-                return Ok(unsafe { dict::value_at(namespace, cell.index.get()) });
-            }
+        if let Some(namespace) = Gc::<Dict>::exact(cell.dict)
+            && let Some(value) = cell.read(namespace)
+        {
+            return Ok(value);
         }
         Self::refresh(rt, held)
     }
@@ -712,15 +855,22 @@ impl Global {
                 None => Value::NONE,
             };
             let ty = record_type(rt, &GLOBAL_TYPE, "GlobalCell")?;
-            let cell = GlobalCell { module: held[0], dict, key, keys_version: Cell::new(0), index: Cell::new(0), owner_type: Cell::new(0), owner_version: Cell::new(0) };
+            let cell = GlobalCell {
+                module: held[0],
+                dict,
+                key,
+                index: Cell::new(GlobalCell::NOWHERE),
+                owner_type: Cell::new(0),
+                owner_version: Cell::new(0),
+            };
             let cell = native::alloc(rt, ty, cell)?;
             vm_mut(rt).set_state(&self.state, cell);
             Ok(cell)
         })
     }
 
-    /// Finds the entry again and caches it when the dict allows; reads through the module's
-    /// attribute protocol otherwise.
+    /// Finds the entry again and remembers where; reads through the module's attribute
+    /// protocol when the dict lacks the name or holds a lazy import's placeholder for it.
     #[cold]
     fn refresh(rt: &mut Rt, held: Value) -> PyResult<Value> {
         // SAFETY: as in `get`.
@@ -729,16 +879,11 @@ impl Global {
         if let (Some(namespace), Some(name)) = (Gc::<Dict>::exact(cell.dict), Gc::<Str>::exact(key))
             && let Some(index) = dict::str_entry_index(namespace, name)
         {
-            // 0: the dict cannot be cached (a lazy import stored in it, say).
-            let version = dict::keys_version(rt, namespace);
-            if version != 0 {
-                cell.keys_version.set(version);
-                cell.index.set(index);
-                // SAFETY: just found under this version.
-                return Ok(unsafe { dict::value_at(namespace, index) });
+            cell.index.set(index);
+            if let Some(value) = cell.read(namespace) {
+                return Ok(value);
             }
         }
-        cell.keys_version.set(0);
         attribute::getattr(rt, module, key)
     }
 }

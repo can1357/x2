@@ -152,12 +152,17 @@ impl EventEmitter {
   interned once per interpreter. The lookups go through a per-interpreter table of two-way
   sets keyed by the name and the receiver type's version, holding the interpreter's own
   attribute plans (`objects::attrs::LoadPlan`/`StorePlan`) with their per-hit checks, as
-  `js_runtime::node::ic` does for Node's classes.
+  `js_runtime::node::ic` does for Node's classes. Each `Name` keeps the last load and store
+  plan it ran in front of the table (one entry per name and interpreter, no hashing), and a
+  dict-entry plan also hits another instance of the class whose `__dict__` holds the name
+  itself at the same entry, so fresh objects filled in one order need no new probe.
 - **Module globals** (`binding::Global::new("http.client", "_MAXLINE")`): a global the source
   reads at call time, of its own module or another. `get` imports the module on first use and
-  reads its dict through a cell holding the entry's index under the dict's keys version, so
-  module-attribute assignment and `mock.patch` take effect at the next read; a dict whose keys
-  changed is looked up again, a name it lacks goes to the module's attribute protocol.
+  reads its dict through a cell holding the entry's index, valid while that entry's key is
+  the name itself (any dict, one holding a lazy import's placeholder included), so
+  module-attribute assignment and `mock.patch` take effect at the next read; a name that
+  moved is looked up again, a placeholder or a name the dict lacks goes to the module's
+  attribute protocol.
   A port reads its own module's globals with `get_for(rt, owner)`, passing the native's
   `self`, `cls` or (a module-level native, made with the module as its `self`) its module:
   `OpenClass::create(vm, &PortModule)` records the port module on each class it builds

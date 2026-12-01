@@ -898,6 +898,36 @@ assert s.serve(4) == ("instance", 4)
 del s.handle
 assert s.serve(4) == ("rust", 10, 4, 5)
 
+# A module dict holding a lazy import's placeholder keeps no keys version: the global is
+# still read at call time, and found again after its entry moves.
+exec("lazy import json", porttest.__dict__)
+for request in range(50):
+    assert s.serve(request) == ("rust", 10, request, 5)
+porttest.LIMIT = 6
+assert s.serve(1) == ("rust", 10, 1, 6)
+del porttest.LIMIT
+porttest.LIMIT = 8
+assert s.serve(1) == ("rust", 10, 1, 8)
+porttest.LIMIT = 5
+
+# Fresh instances, each with its own dict, filled in the same or another order; a store
+# through a property setter keeps the entry order.
+for k in range(50):
+    assert Server(k).serve(0) == ("rust", 2 * k, 0, 5)
+odd = Server(1)
+odd.__dict__ = {"label": "o", "value": 33}
+assert odd.serve(0) == ("rust", 33, 0, 5)
+odd.current = 40
+assert list(vars(odd).items()) == [("label", "o"), ("value", 40)]
+assert Server(2).serve(0) == ("rust", 4, 0, 5)
+odd.__dict__ = {"label": "p"}
+try:
+    odd.serve(0)
+except AttributeError:
+    pass
+else:
+    raise AssertionError("no AttributeError")
+
 # Methods take any receiver.
 class Plain:
     value = 1
