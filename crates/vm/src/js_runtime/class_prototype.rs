@@ -76,6 +76,17 @@ const CTOR_SEALED: i64 = 2;
 const PROTO_REPARENTED: i64 = 4;
 /// Some ordinary instance of this exact class has used JS descriptor attributes.
 const INSTANCE_DESCRIPTORS: i64 = 8;
+/// [`STATE`] bit: the class stands for instances of its base whose `[[Prototype]]`
+/// `Object.setPrototypeOf` set to [`PARENT`] ([`set_instance_prototype`]). It declares no
+/// member, its prototype view has no own property (not even `constructor`) and is never
+/// exposed: `[[GetPrototypeOf]]` of its instances answers [`PARENT`].
+const INSTANCE_PROTO: i64 = 16;
+
+/// The classes [`set_instance_prototype`] made, as `(base, prototype, class)` triples in a
+/// flat list, most recent last, so that instances given the same prototype share one.
+static INSTANCE_PROTO_CLASSES: super::StateKey = super::StateKey::new("js.instance_proto_classes");
+/// Most triples [`INSTANCE_PROTO_CLASSES`] keeps.
+const INSTANCE_PROTO_CACHE: usize = 64;
 
 /// An ordinary JS class instance using the instance field/dict layout.
 pub fn ordinary_instance(rt: &Rt, obj: Value) -> bool {
@@ -1274,11 +1285,19 @@ fn parent_override(rt: &Rt, class: Gc<Type>) -> Option<Value> {
 /// prototype of `class` or of a base was given another `[[Prototype]]`. Python's attribute
 /// protocol and subtype checks then no longer describe it; every such change bumps the
 /// versions of the class and its subclasses.
+#[inline]
 pub(crate) fn reparented(rt: &Rt, class: Gc<Type>) -> bool {
     let version = class.version.get();
     if version != 0 && class.js_ordinary_mro_version.get() == version {
         return false;
     }
+    reparented_walk(rt, class, version)
+}
+
+/// [`reparented`] when the class's version has not recorded the answer: its bases' views.
+#[cold]
+#[inline(never)]
+fn reparented_walk(rt: &Rt, class: Gc<Type>, version: u32) -> bool {
     if mro::mro_types(class).any(|base| has_view(base) && state_bits(rt, base) & PROTO_REPARENTED != 0) {
         return true;
     }
@@ -1853,12 +1872,100 @@ fn assign(rt: &mut Rt, side: Side, class: Gc<Type>, receiver: Value, key: Value,
     })
 }
 
+/// `[[Set]]` of an ordinary JS class instance where Python's attribute protocol would not
+/// see the JS prototype chain: for an instance of a [`reparented`] class, everything on the
+/// chain (a setter or read-only property it inherits, else an own data property, which
+/// bypasses the hidden bases' members), and for any instance the `__proto__` setter of
+/// `Object.prototype`. `false` when the ordinary store applies.
+///
+/// Stores reach it from `set_property`'s branch for instances, for a reparented class, and
+/// from the store of the `__proto__` key: an ordinary class's chain is its Python bases,
+/// whose accessors Python's protocol runs.
+///
+/// # Errors
+/// The setter's; `TypeError` for a refused store.
+#[cold]
+#[inline(never)]
+pub(super) fn set_instance_property(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult<bool> {
+    let class = rt.type_of(obj);
+    let hidden = reparented(rt, class);
+    if !ordinary_instance(rt, obj) || !has_view(class) || !is_key(rt, key) || is_python_name(key) {
+        return Ok(false);
+    }
+    if !hidden {
+        if Gc::<Str>::exact(key).is_some_and(|text| mro::lookup_cached(rt, class, text).is_some()) {
+            return Ok(false);
+        }
+        // The common chain: the class's views, then `Object.prototype`, which decides alone.
+        if instance_lookup_misses(rt, class, key)
+            && let Some(object) = Gc::<Dict>::exact(state_rt(rt, &JS_OBJECT_PROTO_KEY))
+            && properties::own(rt, object, key)?.is_none_or(|found| !found.accessor() && found.writable())
+        {
+            return Ok(false);
+        }
+    }
+    rooted(rt, 4, |rt, roots| {
+        roots.set(0, obj);
+        roots.set(1, key);
+        roots.set(2, value);
+        if properties::reflect_own(rt, obj, key)?.is_some() {
+            return Ok(false);
+        }
+        let mut next = instance_prototype(rt, class)?;
+        for _ in 0..ops_helpers::MAX_CHAIN {
+            if next.is_none() || !is_js_object(next) || super::proxy::is_proxy(rt, next) {
+                break;
+            }
+            roots.set(3, next);
+            let found = match owner(next) {
+                // Python's protocol answers for the class's own views.
+                Some(_) if !hidden => None,
+                Some(view_class) => proto_own(rt, view_class, key)?,
+                None => properties::reflect_own(rt, next, key)?,
+            };
+            if let Some(property) = found {
+                if property.accessor() {
+                    let setter = property.setter();
+                    if setter.is_undefined() || setter.is_none() {
+                        return Err(type_error(rt, "Cannot set a property which has only a getter"));
+                    }
+                    call_this(rt, setter, roots[0], &[roots[2]])?;
+                    return Ok(true);
+                }
+                if !property.writable() {
+                    return Err(type_error(rt, "Cannot assign to read-only property"));
+                }
+                break;
+            }
+            next = match owner(next) {
+                Some(view_class) => chain_parent(rt, Side::Proto, view_class)?,
+                None => properties::object_prototype(rt, next)?,
+            };
+        }
+        if !hidden {
+            return Ok(false);
+        }
+        let descriptor = Descriptor::full_data(roots[2], true, true, true);
+        match define_own(rt, roots[0], roots[1], &descriptor)? {
+            Some(outcome) => properties::strict(rt, outcome)?,
+            None => return Ok(false),
+        }
+        Ok(true)
+    })
+}
+
 /// A JS assignment to a prototype view or a class; `false` leaves it to Python.
 pub(super) fn set_property(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult<bool> {
     if !is_key(rt, key) {
         return Ok(false);
     }
-    let Some((side, class)) = resolve(rt, obj) else { return Ok(false) };
+    let Some((side, class)) = resolve(rt, obj) else {
+        // An instance of a reparented class stores through its JS chain.
+        if !reparented(rt, rt.type_of(obj)) {
+            return Ok(false);
+        }
+        return set_instance_property(rt, obj, key, value);
+    };
     if let Some(text) = Gc::<Str>::exact(key) {
         string::hash(rt, text);
     }
@@ -2033,9 +2140,132 @@ pub(super) fn get_prototype_of(rt: &mut Rt, obj: Value) -> PyResult<Option<Value
     }
     let class = rt.type_of(obj);
     if has_view(class) && ordinary_metatype_get(rt, class) {
-        return prototype_object(rt, class).map(Some);
+        return instance_prototype(rt, class).map(Some);
     }
     Ok(None)
+}
+
+/// `[[GetPrototypeOf]]` of an instance of `class`: the class's prototype, or the one
+/// `Object.setPrototypeOf` gave the instance.
+fn instance_prototype(rt: &mut Rt, class: Gc<Type>) -> PyResult<Value> {
+    if state_bits(rt, class) & INSTANCE_PROTO != 0 {
+        return chain_parent(rt, Side::Proto, class);
+    }
+    prototype_object(rt, class)
+}
+
+/// `[[SetPrototypeOf]]` of an ordinary instance of a JS class (an open class's included);
+/// `None` for other values.
+///
+/// The instance keeps its storage, its native state included, and only its class changes:
+/// to the class whose prototype `proto` is, when the instance's layout fits it, and else to
+/// a member-less subclass of its own class whose prototype chain continues at `proto`
+/// ([`INSTANCE_PROTO`]). Every cache keyed by the old class misses, and the new class is
+/// reparented, which the attribute caches, the method caches, `instanceof` and traces
+/// decline.
+///
+/// # Errors
+/// Allocation and class-creation failures.
+pub(super) fn set_instance_prototype(rt: &mut Rt, obj: Value, proto: Value) -> PyResult<Option<Outcome>> {
+    let class = rt.type_of(obj);
+    if !ordinary_instance(rt, obj) || !has_view(class) || !ordinary_metatype_get(rt, class) {
+        return Ok(None);
+    }
+    if instance_prototype(rt, class)? == proto {
+        return Ok(Some(Ok(())));
+    }
+    if !properties::object_extensible(rt, obj) {
+        return Ok(Some(Err(properties::REFUSED_NOT_EXTENSIBLE)));
+    }
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, obj);
+        roots.set(1, proto);
+        let mut next = proto;
+        for _ in 0..ops_helpers::MAX_CHAIN {
+            if next == obj {
+                return Ok(Some(Err("Cyclic __proto__ value")));
+            }
+            if next.is_none() || !is_js_object(next) {
+                break;
+            }
+            next = properties::object_prototype(rt, next)?;
+        }
+        let key = super::name(rt, "__class__")?;
+        if let Some(target) = class_of_prototype(rt, proto)? {
+            let target = target.value(rt);
+            match attribute::setattr(rt, obj, key, target) {
+                Ok(()) => return Ok(Some(Ok(()))),
+                Err(_) if rt.catch(objects::Exc::TypeError) => {}
+                Err(raised) => return Err(raised),
+            }
+        }
+        let base = if state_bits(rt, class) & INSTANCE_PROTO != 0 {
+            first_base(class).expect("an instance-prototype class has its base")
+        } else {
+            class
+        };
+        let target = instance_proto_class(rt, base, proto)?.value(rt);
+        attribute::setattr(rt, obj, key, target)?;
+        Ok(Some(Ok(())))
+    })
+}
+
+/// The [`INSTANCE_PROTO`] subclass of `base` whose instances have the prototype `proto`.
+fn instance_proto_class(rt: &mut Rt, base: Gc<Type>, proto: Value) -> PyResult<Gc<Type>> {
+    let cache = match Gc::<List>::exact(state_rt(rt, &INSTANCE_PROTO_CLASSES)) {
+        Some(cache) => cache,
+        None => {
+            let made = list::from_slice(rt, &[])?;
+            super::vm_of(rt).set_state(&INSTANCE_PROTO_CLASSES, made);
+            Gc::<List>::exact(made).expect("fresh list")
+        }
+    };
+    let base_value = base.value(rt);
+    let mut index = 0;
+    while let (Some(entry_base), Some(entry_proto), Some(entry)) =
+        (list::item_at(cache, index), list::item_at(cache, index + 1), list::item_at(cache, index + 2))
+    {
+        if entry_base == base_value && entry_proto == proto {
+            return Ok(Gc::<Type>::downcast(entry).expect("a cached class"));
+        }
+        index += 3;
+    }
+    rooted(rt, 4, |rt, roots| {
+        roots.set(0, proto);
+        roots.set(1, base_value);
+        let namespace = dict::new(rt)?;
+        roots.set(2, namespace);
+        let namespace = Gc::<Dict>::exact(namespace).expect("fresh dict");
+        for name in [Name::Module, Name::QualName] {
+            let key = rt.name(name);
+            if let Some(value) = dict::lookup(rt, type_namespace(base), key)? {
+                dict::setitem(rt, namespace, key, value)?;
+            }
+        }
+        let class_name = super::new_str(rt, &base.display_name().to_string())?;
+        roots.set(3, class_name);
+        let bases = tuple::from_slice(rt, &[roots[1]])?;
+        let metatype = base.ty().value(rt);
+        let made = call::call(rt, metatype, &[roots[3], bases, roots[2]], Value::NONE)?;
+        roots.set(2, made);
+        let ty = Gc::<Type>::downcast(made).expect("type() makes a class");
+        let computed = int_value(i64::from(base.js_computed_fields.get()));
+        mark_class(rt, ty, computed)?;
+        // An empty key table: the view has no own property, not even `constructor`.
+        field_dict_or_new(rt, ty, PROTO_KEYS)?;
+        let view = view_object(rt, ty)?;
+        instance::set_field(rt, view, PARENT, roots[0]);
+        set_state_bit(rt, ty, PROTO_REPARENTED | INSTANCE_PROTO)?;
+        if list::len(cache) >= INSTANCE_PROTO_CACHE * 3 {
+            for _ in 0..3 {
+                list::pop_front(rt, cache);
+            }
+        }
+        for value in [roots[1], roots[0], roots[2]] {
+            list::append(rt, cache, value)?;
+        }
+        Ok(ty)
+    })
 }
 
 /// Appends the prototype chain's inherited enumerable string keys of the class instance
@@ -2046,7 +2276,7 @@ pub(super) fn append_inherited_keys(rt: &mut Rt, obj: Value, seen: Gc<Dict>, out
         return Ok(());
     }
     let object = state_rt(rt, &JS_OBJECT_PROTO_KEY);
-    let mut proto = prototype_object(rt, class)?;
+    let mut proto = instance_prototype(rt, class)?;
     rooted(rt, 2, |rt, roots: &mut RootSlots<'_>| {
         for _ in 0..ops_helpers::MAX_CHAIN {
             if !is_js_object(proto) || proto == object {

@@ -1932,9 +1932,13 @@ pub(super) fn set_ordinary_prop(rt: &mut Rt, obj: Value, key: Value, val: Value)
         let what = if obj.is_none() { "null" } else { "undefined" };
         return Err(type_error(rt, format_args!("Cannot set properties of {what} (setting '{shown}')")));
     }
-    if globals::is_stack_key(key) {
+    match globals::store_key(key) {
         // An error's stack properties become ordinary own properties before a store.
-        globals::materialize_stack(rt, obj)?;
+        Some(globals::StoreKey::Stack) => globals::materialize_stack(rt, obj)?,
+        Some(globals::StoreKey::Proto) if super::class_prototype::set_instance_property(rt, obj, key, val)? => {
+            return Ok(());
+        }
+        _ => {}
     }
     if let Some(function) = super::function_props::js_function(obj)
         && super::function_props::set(rt, function, key, val)?

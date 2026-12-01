@@ -1392,8 +1392,9 @@ fn object_set_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
         }
         return Ok(obj);
     }
-    let outcome = properties::object_set_prototype(rt, obj, proto)?;
-    properties::strict(rt, outcome)?;
+    if let Err(message) = properties::object_set_prototype(rt, obj, proto)? {
+        return Err(properties::set_prototype_error(rt, obj, message));
+    }
     Ok(obj)
 }
 
@@ -2155,6 +2156,25 @@ pub(super) fn is_stack_slot_primary(rt: &Rt, key: Value) -> bool {
 }
 
 /// Whether `key` names one of the own properties a captured stack shows.
+/// A string key a JS store treats specially, told with one look at the key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StoreKey {
+    /// One of an error's [`STACK_KEYS`].
+    Stack,
+    /// `__proto__`, whose `Object.prototype` setter a class instance's store must run.
+    Proto,
+}
+
+/// What [`StoreKey`] `key` is, if any.
+pub(super) fn store_key(key: Value) -> Option<StoreKey> {
+    let text = Gc::<Str>::exact(key)?;
+    let units = string::narrow_units(&text)?;
+    if units == b"__proto__" {
+        return Some(StoreKey::Proto);
+    }
+    STACK_KEYS.iter().any(|name| units == name.as_bytes()).then_some(StoreKey::Stack)
+}
+
 pub(super) fn is_stack_key(key: Value) -> bool {
     Gc::<Str>::exact(key).is_some_and(|text| {
         string::narrow_units(&text).is_some_and(|units| STACK_KEYS.iter().any(|name| units == name.as_bytes()))

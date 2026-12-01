@@ -1,0 +1,22 @@
+plain literal false 1 field
+plain back A true true
+emitter cached 100 4950
+emitter to literal 0 4950 false undefined _events,_eventsCount,_maxListeners
+emitter fields 1 function
+emitter native on its fields 5950
+mixin 1 listener(s) true true 1 true
+mixin setter set:7 _events,_eventsCount,_maxListeners,_flag
+mixin for-in describe
+mixin shared 0 listener(s) true
+to subclass prototype loud true true
+to unrelated class hello true false _events,_eventsCount,_maxListeners
+null  undefined _events,_eventsCount,_maxListeners
+__proto__ setter proto proto _events,_eventsCount,_maxListeners
+__proto__ on plain instance plain 
+Reflect true
+Reflect refused false
+not extensible throws TypeError #<EventEmitter> is not extensible
+not extensible, same prototype true
+cycle throws TypeError Cyclic __proto__ value
+cycle direct throws TypeError Cyclic __proto__ value
+stream ab true

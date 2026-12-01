@@ -2635,8 +2635,14 @@ fn object_proto_set(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if !super::is_js_object(this) || (!proto.is_none() && !super::is_js_object(proto)) {
         return Ok(Value::UNDEFINED);
     }
-    if !super::proxy::set_prototype_of(rt, this, proto)? {
-        return Err(type_error(rt, "Object.prototype.__proto__ setter failed"));
+    if super::proxy::is_proxy(rt, this) {
+        if !super::proxy::set_prototype_of(rt, this, proto)? {
+            return Err(type_error(rt, "Object.prototype.__proto__ setter failed"));
+        }
+        return Ok(Value::UNDEFINED);
+    }
+    if let Err(message) = super::properties::object_set_prototype(rt, this, proto)? {
+        return Err(super::properties::set_prototype_error(rt, this, message));
     }
     Ok(Value::UNDEFINED)
 }

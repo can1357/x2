@@ -47,6 +47,28 @@ const HIDDEN_FLAGS: u32 = WRITABLE | CONFIGURABLE;
 /// answers `false`.
 pub(super) type Outcome = Result<(), &'static str>;
 
+/// The refusal of `[[SetPrototypeOf]]` on an object that is not extensible; the callers that
+/// throw word it as node does ([`set_prototype_error`]).
+pub(super) const REFUSED_NOT_EXTENSIBLE: &str = "Object is not extensible";
+
+/// The `TypeError` a refused `[[SetPrototypeOf]]` of `object` throws: `#<Name> is not
+/// extensible` for a class instance or a plain object that is not extensible, as node words
+/// it, else the refusal's own message.
+pub(super) fn set_prototype_error(rt: &mut Rt, object: Value, message: &'static str) -> objects::Raised {
+    if message == REFUSED_NOT_EXTENSIBLE {
+        if super::class_prototype::ordinary_instance(rt, object) {
+            let name = rt.type_of(object).display_name().to_string();
+            return type_error(rt, format_args!("#<{name}> is not extensible"));
+        }
+        if let Some(storage) = Gc::<Dict>::downcast(object)
+            && prototype_or_default(rt, storage) == state_rt(rt, &JS_OBJECT_PROTO_KEY)
+        {
+            return type_error(rt, "#<Object> is not extensible");
+        }
+    }
+    type_error(rt, message)
+}
+
 /// Throws an [`Outcome`]'s refusal as a `TypeError`.
 pub(super) fn strict(rt: &mut Rt, outcome: Outcome) -> PyResult<()> {
     outcome.map_err(|message| type_error(rt, message))
@@ -332,18 +354,21 @@ pub(super) fn create(rt: &mut Rt, proto: Value) -> PyResult<Value> {
 
 // Ordinary prototype links do not invoke guest traps. A proxy/exotic prototype
 // ends this cycle check; its internal [[GetPrototypeOf]] is not queried.
-fn ordinary_chain_accepts(rt: &Rt, object: Value, mut next: Value) -> bool {
+fn ordinary_chain_accepts(rt: &mut Rt, object: Value, mut next: Value) -> PyResult<bool> {
     for _ in 0..MAX_CHAIN {
-        if next == object { return false; }
+        if next == object { return Ok(false); }
         if let Some(map) = Gc::<Dict>::downcast(next) {
             next = prototype_or_default(rt, map);
         } else if super::iterators::native_kind(rt, next).is_some() {
             next = super::iterators::instance_proto(rt, next).expect("native iterator prototype");
+        } else if next.is_none() || !is_js_object(next) || super::proxy::is_proxy(rt, next) {
+            // The chain ends, or continues behind a proxy's trap, which the check stops at.
+            return Ok(true);
         } else {
-            return true;
+            next = object_prototype(rt, next)?;
         }
     }
-    false
+    Ok(false)
 }
 
 /// `[[SetPrototypeOf]]`. A `JsProtoDict` keeps its representation: its field is what the
@@ -368,10 +393,15 @@ pub(super) fn try_set_prototype(rt: &mut Rt, target: Gc<Dict>, value: Value) -> 
         return Ok(Ok(()));
     }
     if target.value(rt) == default || !extensible(rt, target) {
-        return Ok(Err("Object is not extensible"));
+        return Ok(Err(REFUSED_NOT_EXTENSIBLE));
     }
     let target_value = target.value(rt);
-    if !ordinary_chain_accepts(rt, target_value, value) { return Ok(Err("Cyclic __proto__ value")); }
+    let accepts = rooted(rt, 2, |rt, roots| {
+        roots.set(0, target_value);
+        roots.set(1, value);
+        ordinary_chain_accepts(rt, target_value, value)
+    })?;
+    if !accepts { return Ok(Err("Cyclic __proto__ value")); }
     if is_proto_dict(rt, target_value) {
         instance::set_field(rt, target_value, PROTO_FIELD, value);
         return Ok(Ok(()));
@@ -508,8 +538,8 @@ pub(super) fn object_set_prototype(rt: &mut Rt, object: Value, proto: Value) -> 
     if super::iterators::native_kind(rt, object).is_some() {
         if object_prototype(rt, object)? == proto { return Ok(Ok(())); }
         let storage = super::native_expando::materialize(rt, object)?.expect("enrolled native iterator");
-        if !extensible(rt, storage) { return Ok(Err("Object is not extensible")); }
-        if !ordinary_chain_accepts(rt, object, proto) { return Ok(Err("Cyclic __proto__ value")); }
+        if !extensible(rt, storage) { return Ok(Err(REFUSED_NOT_EXTENSIBLE)); }
+        if !ordinary_chain_accepts(rt, object, proto)? { return Ok(Err("Cyclic __proto__ value")); }
         override_prototype(rt, storage, proto)?;
         return Ok(Ok(()));
     }
@@ -526,6 +556,9 @@ pub(super) fn object_set_prototype(rt: &mut Rt, object: Value, proto: Value) -> 
         return Ok(outcome);
     }
     if let Some(outcome) = super::class_prototype::set_prototype(rt, object, proto)? {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = super::class_prototype::set_instance_prototype(rt, object, proto)? {
         return Ok(outcome);
     }
     if object_prototype(rt, object)? == proto {
