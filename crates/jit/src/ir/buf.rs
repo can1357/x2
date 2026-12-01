@@ -469,6 +469,21 @@ impl IrBuf {
         }
     }
 
+    /// Removes every constant interned below `mark` (an earlier [`Self::nk`]), restoring the
+    /// chains: for a pass that interned constants and then gave up before any instruction or
+    /// snapshot used them.
+    pub fn rollback_consts(&mut self, mark: IrRef) {
+        let dropped: Vec<IrRef> = self.iter_consts().filter(|&r| r < mark).collect();
+        // `iter_consts` runs from the oldest down: the newest link of each chain goes first.
+        for &r in dropped.iter().rev() {
+            if !self.regsp_mode() {
+                let ins = self.ins(r);
+                self.chain[ins.o as usize % IrOp::COUNT] = ins.prev;
+            }
+        }
+        self.consts.truncate(usize::from(REF_BIAS - mark.0.min(REF_BIAS)));
+    }
+
     /// The range bounds proved so far (jit-ir.md §11.2).
     pub fn range_bounds(&self) -> &[RangeBound] {
         &self.range_bounds
@@ -1007,6 +1022,27 @@ mod tests {
             drop(copy);
         }
         assert_eq!(IrBuf::new(2, 9, 1, 3), fresh);
+    }
+
+    /// Constants interned past a mark go away with their chain links: the older constants
+    /// of the same opcodes are found again, and a new one takes the freed slots.
+    #[test]
+    fn rolled_back_constants_leave_the_older_ones_interned() {
+        let mut buf = IrBuf::new(1, 0, 0, 0);
+        let one = buf.kint(1).expect("room");
+        let wide = buf.k32(IrType::U32, 9).expect("room");
+        let mark = buf.nk();
+        buf.kint(0).expect("room");
+        buf.k32(IrType::U32, 10).expect("room");
+        buf.kflt(2.5).expect("room");
+        buf.rollback_consts(mark);
+        assert_eq!(buf.nk(), mark);
+        assert_eq!(buf.const_refs(), vec![IrRef::NONE, IrRef::FALSE, IrRef::TRUE, one, wide]);
+        assert_eq!(buf.kint(1), Ok(one));
+        assert_eq!(buf.k32(IrType::U32, 9), Ok(wide));
+        let zero = buf.kint(0).expect("room");
+        assert_eq!(zero, IrRef(mark.0 - 1));
+        assert_eq!(buf.payload(zero), 0);
     }
 
     #[test]

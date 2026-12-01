@@ -150,6 +150,24 @@ fn predicate(
     n: IrRef,
     steps: &[IrRef],
 ) -> Option<usize> {
+    // The plan interns constants as it goes; a loop not worth versioning keeps none of them.
+    let mark = buf.nk();
+    let Some((header, replacements)) = plan(buf, lp, start, n, steps) else {
+        buf.rollback_consts(mark);
+        return None;
+    };
+    apply(buf, header, &replacements)
+}
+
+/// The pre-header checks and the replaced instructions that version the counted loop of
+/// [`predicate`], or `None` when it is not worth versioning (nothing applied yet).
+fn plan(
+    buf: &mut IrBuf,
+    lp: IrRef,
+    start: IrRef,
+    n: IrRef,
+    steps: &[IrRef],
+) -> Option<(Header, Vec<(IrRef, IrOp)>)> {
     let zero = buf.kint(0).ok()?;
     let one = buf.kint(1).ok()?;
     let mut header = Header { at: lp, code: Vec::new() };
@@ -250,7 +268,7 @@ fn predicate(
     if !product && replacements.len() < 2 {
         return None;
     }
-    apply(buf, header, &replacements)
+    Some((header, replacements))
 }
 
 /// The operands `[a, b]` of a guard `GE (BOR a b) 0` on ints: the sign guard of a JavaScript
