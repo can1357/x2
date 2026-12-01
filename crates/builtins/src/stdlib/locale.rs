@@ -577,9 +577,25 @@ pub(crate) fn locale_encoding(rt: &mut Rt) -> PyResult<Value> {
 /// (`vm::program::CTYPE_LOCALE`).
 pub(crate) fn startup_locale(vm: &mut VmThread) {
     if vm.state(&STARTUP_LOCALE).is_unbound() {
-        set(libc::LC_CTYPE, c"");
+        if !environment_selects_c() || query(libc::LC_CTYPE).as_deref() != Some(b"C") {
+            set(libc::LC_CTYPE, c"");
+        }
         vm.set_state(&STARTUP_LOCALE, Value::TRUE);
     }
+}
+
+/// Whether `setlocale(LC_CTYPE, "")` would select the "C" locale: `LC_ALL`, `LC_CTYPE` and
+/// `LANG`, the variables the C library reads for it, are all unset or empty in the process
+/// environment. `LC_CTYPE` is then already "C" unless something set it, so the call (which
+/// costs a locale lookup, ~0.1 ms on macOS) changes nothing and is skipped.
+fn environment_selects_c() -> bool {
+    [c"LC_ALL", c"LC_CTYPE", c"LANG"].iter().all(|name| {
+        // SAFETY: `name` is NUL-terminated; the result is only tested for NULL and an empty
+        // first byte, read as `setlocale` itself reads these variables.
+        let value = unsafe { libc::getenv(name.as_ptr()) };
+        // SAFETY: a non-NULL `getenv` result points at a NUL-terminated string.
+        value.is_null() || unsafe { *value } == 0
+    })
 }
 
 /// `_Py_GetLocaleEncoding`: `nl_langinfo(CODESET)` whatever the UTF-8 mode, `utf-8` when it
