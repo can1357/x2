@@ -2968,8 +2968,184 @@ fn buffer_word_item(rec: &mut Recorder, insn: &Insn, key: Value, constant: bool,
     Ok(true)
 }
 
-/// Fuse `GET_ITEM; IADDVK 1; SET_ITEM` on a guarded counter hit or native
-/// zero-default miss. Guard failures resume before the subscription, unchanged.
+/// How a missing key of a dict counts as zero without Python, for the counter step
+/// ([`dict::increment_counter`]): what `d[k] += 1` or `d[k] = d.get(k, 0) + 1` reads for it.
+#[derive(Clone, Copy)]
+enum Zero {
+    /// `dict.get(key, 0)`: the default, for any dict.
+    Default,
+    /// A native `__missing__` with a counter body (`defaultdict(int)`'s).
+    Native {
+        hook: Value,
+        def: &'static objects::MethodDef,
+        run: &'static objects::typeobj::TraceFn,
+    },
+    /// A Python `__missing__` whose whole body returns the int zero (`Counter`'s).
+    Python(Gc<vm::function::Function>),
+}
+
+/// The counter step of [`Zero::Default`] and [`Zero::Python`] receivers: the receiver's
+/// own table, with nothing else consulted (the trace guards the receiver's type).
+static COUNTER: objects::typeobj::TraceFn = counter_body;
+
+fn counter_body(rt: &mut Rt, receiver: Value, args: &[Value], _names: Value) -> Option<objects::PyResult<Value>> {
+    let &[key] = args else { return None };
+    dict::increment_counter(rt, Gc::<Dict>::downcast(receiver)?, key)
+}
+
+/// How `dict` (the storage of `object`) counts a missing key as zero, for subscription: by
+/// its type's native `__missing__` with a counter body, or a Python one that returns `0`.
+fn zero_missing(rec: &Recorder, dict: Gc<Dict>, object: Value) -> Option<Zero> {
+    let rt = runtime(rec);
+    let hook = dict.ty().slot(Slot::Missing)?;
+    if let Some(objects::descr::NativeEntry::Unbound { def, owner }) = objects::descr::native_entry(hook) {
+        let increment = def.dict_increment.as_ref()?;
+        return (dict.ty() == owner && (increment.accepts)(rt, object) && calls::may_trace_native(rec, hook))
+            .then_some(Zero::Native { hook, def, run: &increment.run });
+    }
+    let function = Gc::<vm::function::Function>::exact(python_dunder(rt, object, Slot::Missing, 2)?)?;
+    returns_zero(function).then_some(Zero::Python(function))
+}
+
+/// Whether the whole body of `function` returns the int zero: `ENTER`, then `LOAD_SMALLINT`
+/// or `LOAD_CONST` of `0` and its `RETURN`. Nothing else runs, so a call can be skipped.
+fn returns_zero(function: Gc<vm::function::Function>) -> bool {
+    let code = function.code();
+    if function.version() == 0 || code.is_resumable() || code.has_flags(CodeFlags::JS) {
+        return false;
+    }
+    let Some(enter) = super::decode(code, 0).filter(|enter| enter.op == Op::ENTER) else {
+        return false;
+    };
+    let Some(load) = super::decode(code, enter.next) else {
+        return false;
+    };
+    let zero = match load.op {
+        Op::LOAD_SMALLINT => load.sd == 0,
+        Op::LOAD_CONST => code.consts().get(load.d as usize).copied() == Value::int(0),
+        _ => false,
+    };
+    zero && super::decode(code, load.next).is_some_and(|ret| ret.op == Op::RETURN && ret.a == load.a)
+}
+
+/// The fused `IADDVK 1` (or `ADDVK 1`) at `after` and the `SET_ITEM`/`SET_ITEM_K` after it
+/// storing the sum into slot `object` at the key of `key` (a slot, or `None` for the
+/// constant `constant`), when the read's result in slot `result` is used by nothing else.
+fn counter_tail(
+    rec: &mut Recorder,
+    (result, after): (usize, u32),
+    object: usize,
+    key: (Option<usize>, Value),
+    add_ops: &[Op],
+) -> RecResult<Option<(Insn, Insn)>> {
+    let Some(add) = super::decode(rec.code, after) else {
+        return Ok(None);
+    };
+    if !add_ops.contains(&add.op) || add.b != result || rec.code.consts().get(add.c).copied() != Value::int(1) {
+        return Ok(None);
+    }
+    let Some(store) = super::decode(rec.code, add.next) else {
+        return Ok(None);
+    };
+    let same_key = match key {
+        (Some(slot), _) => {
+            // Boxed refs: comparing typed ones would guard an int key's type in the trace.
+            store.op == Op::SET_ITEM && (store.c == slot || rec.get_val(store.c)? == rec.get_val(slot)?)
+        }
+        (None, constant) => {
+            store.op == Op::SET_ITEM_K && rec.code.consts().get(store.c).copied() == Some(constant)
+        }
+    };
+    if !same_key || store.a != add.a || (store.b != object && rec.get(store.b)? != rec.get(object)?) {
+        return Ok(None);
+    }
+    let aliases_operand = |slot| slot == object || slot == store.b || key.0.is_some_and(|key| slot == key || slot == store.c);
+    if aliases_operand(result)
+        || aliases_operand(add.a)
+        || (add.a != result
+            && rec.live.index_of(store.next).is_none_or(|row| rec.live.contains(row, result as u32)))
+    {
+        return Ok(None);
+    }
+    Ok(Some((add, store)))
+}
+
+/// The guards of a recorded counter hit where a miss is legitimate (`zero` is set): they share
+/// one snapshot flagged speculated, so when misses make them hot the engine stops inlining
+/// hits at this instruction and records [`counter_step`] instead.
+fn speculate_hit(rec: &mut Recorder, zero: Option<Zero>) -> RecResult<bool> {
+    if zero.is_none() {
+        return Ok(true);
+    }
+    if !super::divisor::allowed(rec.code().at(rec.pc).addr()) {
+        return Ok(false);
+    }
+    rec.take_snapshot(rec.pc, crate::ir::snap::SNAP_SPECULATED)?;
+    rec.needsnap = false;
+    Ok(true)
+}
+
+/// One counter step on the guarded `receiver` at `key`, hit or miss: the new count, or an
+/// exit before the subscription (nothing changed) when [`dict::increment_counter`] declines.
+fn counter_step(rec: &mut Recorder, receiver: IrRef, key: IrRef, zero: Zero) -> RecResult<IrRef> {
+    let run = match zero {
+        Zero::Default => &COUNTER,
+        Zero::Native { hook, def, run } => {
+            let hook = rec.kobj(hook)?;
+            calls::guard_definition(rec, hook, def)?;
+            run
+        }
+        Zero::Python(function) => {
+            // The type version fixes which function `__missing__` is; its version fixes its code.
+            let value = function.value(runtime(rec));
+            let constant = rec.kobj(value)?;
+            let version = function.version();
+            crate::deps::guard_version(rec, value, constant, Field::FuncVersion, version, version)?;
+            &COUNTER
+        }
+    };
+    calls::direct_native(rec, run, receiver, &[key])
+}
+
+/// The inline counter hit on the dict in slot `object` (storage `dict`) at an int key (a
+/// slot, or `None` for a constant) whose entry held `previous`: the entry loaded, plus one
+/// (guarded against overflow), stored; the new count. `None` with at most guards emitted
+/// when the hit cannot be inlined, or when misses at this instruction are legitimate
+/// (`zero`) and have refused it ([`speculate_hit`]).
+fn inline_hit(
+    rec: &mut Recorder,
+    (object, dict): (usize, Gc<Dict>),
+    (key, key_slot): (Value, Option<usize>),
+    previous: Value,
+    zero: Option<Zero>,
+) -> RecResult<Option<IrRef>> {
+    if !key.is_int() || !dict.has_embedded_table() || dict.shape.get() != 0 || !speculate_hit(rec, zero)? {
+        return Ok(None);
+    }
+    // An existing key never invokes __missing__ or consults the factory.
+    // DPROBE guards the live table, equality and watchers; overflow and a
+    // changed value type exit before the one store.
+    let probed = guard_dict(rec, object, dict).and_then(|receiver| {
+        let hit = first_probe(rec, dict, receiver, key, key_slot, true)?;
+        let Some(hit) = hit else { return Ok(None) };
+        let old = dict_entry_load(rec, hit.0, previous)?;
+        let one = rec.kint(1)?;
+        let value = rec.emit(IrOp::ADDOV, IrType::INT.guarded(), old.0, one.0)?;
+        Ok(Some((receiver, hit, value)))
+    });
+    rec.needsnap = true;
+    let Some((receiver, hit, value)) = probed? else {
+        return Ok(None);
+    };
+    store_entry(rec, receiver, hit, value)?;
+    Ok(Some(value))
+}
+
+/// Fuse `GET_ITEM; IADDVK 1; SET_ITEM` of one dict and key: an inline hit (the entry loaded,
+/// plus one, stored), or, for a receiver whose missing keys count as zero without Python
+/// ([`zero_missing`]), one native step for hit and miss alike ([`counter_step`]). Such a
+/// receiver gets the inline hit only while hits at the instruction stay hits ([`speculate_hit`]).
+/// Guard failures resume before the subscription, unchanged.
 fn increment_item(
     rec: &mut Recorder,
     get: &Insn,
@@ -2978,7 +3154,7 @@ fn increment_item(
     constant: bool,
     found: Option<Value>,
 ) -> RecResult<bool> {
-    if !key.is_int()
+    if !(key.is_int() || Gc::<Str>::exact(key).is_some())
         || !rec.frames.is_empty()
         || rec.elided.is_some()
         || rec.snap_override.is_some()
@@ -2988,80 +3164,81 @@ fn increment_item(
     {
         return Ok(false);
     }
-    let Some(add) = super::decode(rec.code, get.next) else {
+    let key_slot = (!constant).then_some(get.c);
+    let Some((add, store)) = counter_tail(rec, (get.a, get.next), get.b, (key_slot, key), &[Op::IADDVK])? else {
         return Ok(false);
     };
-    if add.op != Op::IADDVK
-        || add.b != get.a
-        || rec.code.consts().get(add.c).copied() != Value::int(1)
-    {
-        return Ok(false);
-    }
-    let Some(store) = super::decode(rec.code, add.next) else {
-        return Ok(false);
-    };
-    let store_op = if constant { Op::SET_ITEM_K } else { Op::SET_ITEM };
-    if store.op != store_op || store.a != add.a || store.b != get.b || store.c != get.c {
-        return Ok(false);
-    }
-    let aliases_operand = |slot| slot == get.b || (!constant && slot == get.c);
-    if aliases_operand(get.a)
-        || aliases_operand(add.a)
-        || (add.a != get.a
-            && rec.live.index_of(store.next).is_none_or(|row| {
-                rec.live.contains(row, get.a as u32)
-            }))
-    {
-        return Ok(false);
-    }
     let rt = runtime(rec);
     let object = rec.value(get.b);
     if dict_slot(rt, object, Slot::SetItem) != Some(dict) {
         return Ok(false);
     }
-    if let Some(previous) = found {
-        if !dict.has_embedded_table() || dict.shape.get() != 0 {
-            return Ok(false);
-        }
-        // An existing key never invokes __missing__ or consults the factory.
-        // DPROBE guards the live table, equality and watchers; overflow and a
-        // changed value type exit before the one store.
-        let receiver = guard_dict(rec, get.b, dict)?;
-        let Some(hit) = first_probe(rec, dict, receiver, key, (!constant).then_some(get.c), true)? else {
-            return Ok(false);
-        };
-        let old = dict_entry_load(rec, hit.0, previous)?;
-        let one = rec.kint(1)?;
-        let value = rec.emit(IrOp::ADDOV, IrType::INT.guarded(), old.0, one.0)?;
-        store_entry(rec, receiver, hit, value)?;
-        rec.set(add.a, value);
+    let zero = zero_missing(rec, dict, object);
+    if let Some(previous) = found
+        && let Some(count) = inline_hit(rec, (get.b, dict), (key, key_slot), previous, zero)?
+    {
+        rec.set(add.a, count);
         rec.dict_increment = Some((add.pc, store.pc, store.next));
         return Ok(true);
     }
-    let Some(hook) = dict.ty().slot(Slot::Missing) else {
+    let Some(zero) = zero else {
         return Ok(false);
     };
-    let Some(objects::descr::NativeEntry::Unbound { def, owner }) =
-        objects::descr::native_entry(hook)
-    else {
-        return Ok(false);
-    };
-    let Some(increment) = def.dict_increment.as_ref() else { return Ok(false) };
-    if dict.ty() != owner
-        || !(increment.accepts)(rt, object)
-        || !calls::may_trace_native(rec, hook)
+    let receiver = guard_dict(rec, get.b, dict)?;
+    let key = key_operand(rec, get, key, constant)?;
+    let count = counter_step(rec, receiver, key, zero)?;
+    rec.set(add.a, count);
+    rec.dict_increment = Some((add.pc, store.pc, store.next));
+    Ok(true)
+}
+
+/// Fuse `CALL_METHOD dict.get(key, 0); ADDVK 1; SET_ITEM dict[key]` of an int or str key
+/// (the receiver in slot `B`, the key in `B + 1`, the literal default in `B + 2`; the caller
+/// guarded the callee as `dict.get`) when the receiver stores without Python: the inline hit
+/// while hits at the instruction stay hits ([`inline_hit`]), else one counter step for hit
+/// and miss alike ([`counter_step`]). `false` with at most guards emitted otherwise.
+pub(super) fn get_increment(rec: &mut Recorder, insn: &Insn, mapping: Gc<Dict>, found: Option<Value>) -> RecResult<bool> {
+    if insn.c != 2
+        || !rec.frames.is_empty()
+        || rec.elided.is_some()
+        || rec.snap_override.is_some()
+        || rec.uprec
+        || dict::watchers(mapping) != 0
+        || Value::int(0) != Some(rec.value(insn.b + 2))
+        || found.is_some_and(|v| !v.is_int() || Value::int(v.as_int() + 1).is_none())
     {
         return Ok(false);
     }
-    let receiver = guard_dict(rec, get.b, dict)?;
-    let key = key_operand(rec, get, key, constant)?;
-    let hook = rec.kobj(hook)?;
-    calls::guard_definition(rec, hook, def)?;
-    let result = calls::direct_native(rec, &increment.run, receiver, &[key])?;
-    let one = rec.kint(1)?;
-    let boxed = rec.boxed(one)?;
-    guard_get_miss(rec, IrOp::EQ, result, boxed)?;
-    rec.set(add.a, one);
+    let key = rec.value(insn.b + 1);
+    if !(key.is_int() || Gc::<Str>::exact(key).is_some()) {
+        return Ok(false);
+    }
+    let zero = rec.kint(0)?;
+    if rec.get(insn.b + 2)? != zero {
+        return Ok(false);
+    }
+    let Some((add, store)) =
+        counter_tail(rec, (insn.a, insn.next), insn.b, (Some(insn.b + 1), key), &[Op::ADDVK, Op::IADDVK])?
+    else {
+        return Ok(false);
+    };
+    let object = rec.value(insn.b);
+    if dict_slot(runtime(rec), object, Slot::SetItem) != Some(mapping) {
+        return Ok(false);
+    }
+    let hit = match found {
+        Some(previous) => inline_hit(rec, (insn.b, mapping), (key, Some(insn.b + 1)), previous, Some(Zero::Default))?,
+        None => None,
+    };
+    let count = match hit {
+        Some(count) => count,
+        None => {
+            let receiver = guard_dict(rec, insn.b, mapping)?;
+            let key = value_ref(rec, insn.b + 1)?;
+            counter_step(rec, receiver, key, Zero::Default)?
+        }
+    };
+    rec.set(add.a, count);
     rec.dict_increment = Some((add.pc, store.pc, store.next));
     Ok(true)
 }

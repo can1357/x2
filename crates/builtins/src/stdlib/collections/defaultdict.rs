@@ -113,7 +113,7 @@ fn trace_increment(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Op
     if !names.is_none() || !accepts_increment(rt, this) {
         return None;
     }
-    dict::insert_counter_one(rt, Gc::<dict::Dict>::downcast(this)?, key)
+    dict::increment_counter(rt, Gc::<dict::Dict>::downcast(this)?, key)
 }
 /// The factory's direct constructor when it is a class the interpreter's `CALL_BUILTIN_TYPE`
 /// step constructs without the generic call protocol (`typeops::direct_construct`).

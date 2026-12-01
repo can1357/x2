@@ -632,8 +632,9 @@ pub struct TypedWindow {
 pub struct DictIncrement {
     /// Whether this receiver has the builtin zero default and inherited dict slots.
     pub accepts: fn(&Rt, Value) -> bool,
-    /// Insert and return one on a miss; return `UNBOUND` on a hit or decline for
-    /// an unsupported receiver/key, both without effects. Must not run Python.
+    /// The counter step of `receiver[key] += 1` (`dict::increment_counter`): the existing
+    /// int plus one or, for a missing key, one, stored, and the new count returned; `None`
+    /// without effects for an unsupported receiver, key or value. Must not run Python.
     pub run: TraceFn,
 }
 

@@ -43,7 +43,7 @@ pub fn refuse(site: usize) {
 }
 
 /// Whether the instruction at address `site` may speculate (also the key filter of
-/// `record::js`'s absent-key proof).
+/// `record::js`'s absent-key proof, and the inline hit of `record::access`'s counters).
 pub(super) fn allowed(site: usize) -> bool {
     REFUSED.with(|refused| {
         let refused = refused.borrow();

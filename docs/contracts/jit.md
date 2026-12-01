@@ -1496,12 +1496,23 @@ Every instruction of the loop frame is then recorded in two halves:
 Instructions that run while the recorded one executes (Python under a native call's nested
 driver) are not recorded.
 
-A fused `defaultdict(int)` increment on a missing key guards the receiver type and
-native `__missing__` definition, then calls its insertion body through `trace_native_direct`.
-If the key now exists, the body leaves it unchanged; a hot hit uses the dict-miss
-retraining policy. An existing immediate count in an ordinary unwatched table with
-the base dict slots needs no factory or helper: one guarded `DPROBE`/load, `ADDOV`
-and store. A comparison requiring Python or an overflow exits before the write.
+**Counters.** `d[k] += 1` (`GET_ITEM`, `IADDVK 1`, `SET_ITEM` of one dict and key) and
+`d[k] = d.get(k, 0) + 1` (`CALL_METHOD dict.get` with a literal `0`, `ADDVK 1`, `SET_ITEM`)
+record as one step, of an int or exact str key, when the receiver stores with the base dict
+slot. A receiver whose missing key counts as zero without Python (`defaultdict(int)`'s native
+`__missing__` with a counter body, a Python `__missing__` that only returns `0` such as
+`Counter`'s, or the `get` default) calls one counter body through `trace_native_direct`
+(`dict::increment_counter`: the existing immediate int plus one, or one inserted, stored;
+the new count): hit and miss alike, so a site whose keys change between hits and misses has
+no guard on it. It guards the receiver's type version and the hook (the native definition,
+or the Python function's version); a body that declines (a value that is not an immediate
+int or whose successor is not, a key needing Python, a watched or template table, a changed
+default factory) exits before the subscription with nothing changed. An existing immediate
+count of an int key in an ordinary unwatched table records as one guarded `DPROBE`/load,
+`ADDOV` and store instead, the cheaper hit; for a receiver that counts missing keys as zero
+its guards share one snapshot flagged `SNAP_SPECULATED`, so when misses make them hot the
+instruction is refused like a speculated divisor and records the counter body from then on.
+An exact dict's `d[k] += 1` has only the inline hit: its miss raises.
 
 `next(it)` of an exact `zip` or `enumerate` over leaf iterators can materialize the
 row directly. Sources (including finite or infinite exact `itertools.repeat`) are
@@ -2352,7 +2363,8 @@ hash bit is clear in the template's 16-bit `frozen.key_filter`) guards that bit 
 flagged snapshot and the same per-instruction refusal: keys that vary at the site collide with
 the template's keys for some hash seeds (string hashes are randomized per process), and a hot
 collision exit refuses the site and retrains the root, which then proves absence with the
-dict probe (`DPROBE`) for every key instead of a side trace per colliding pass.
+dict probe (`DPROBE`) for every key instead of a side trace per colliding pass. A counter's
+inline hit (§ "Counters" above) is refused the same way when its misses turn hot.
 
 Floating JS Number `%` also uses this guard for a loaded immediate power-of-two divisor.
 Its reduction scales the dividend's magnitude by the exact reciprocal, truncates, and

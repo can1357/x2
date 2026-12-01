@@ -368,6 +368,43 @@ fn python_dict_lru_probes_inline() {
         "OrderedDict membership or get still calls the helpers:\n{listing}");
 }
 
+/// The number before `what` in a `[jit] summary trace` line (`4649 fast entries`).
+fn summary_count(line: &str, what: &str) -> u64 {
+    line.split(what)
+        .next()
+        .and_then(|head| head.rsplit(' ').next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("no {what:?} count in {line}"))
+}
+
+/// Counter loops (`defaultdict(int)` and `Counter` subscription, `d.get(k, 0) + 1`, and a
+/// short inner loop over `(dict, mask)` pairs) whose keys miss, then hit, then miss again
+/// count each key with one step for hit and miss alike: no trace of theirs is retired, and
+/// they are entered from the interpreter or baseline code only a few times, not at every
+/// pass that changes between a hit and a miss.
+#[test]
+fn mixed_hit_and_miss_counters_stay_in_their_traces() {
+    let program = data!("jit_shape_counters.py");
+    for tier in TIERS {
+        assert_eq!(run(tier, program).0, "counters ok\n", "under {tier:?}");
+    }
+    let (_, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
+    for function in ["by_default", "by_counter", "by_get", "nested"] {
+        let at = format!(" at {function} pc ");
+        let traces: Vec<&str> = log
+            .lines()
+            .filter(|line| line.starts_with("[jit] summary trace ") && line.contains(&at))
+            .collect();
+        assert!(!traces.is_empty(), "no trace of {function}:\n{log}");
+        assert!(
+            traces.iter().all(|line| !line.contains("(retired)")),
+            "a trace of {function} was retired:\n{log}"
+        );
+        let reentries: u64 = traces.iter().map(|line| summary_count(line, " fast entries")).sum();
+        assert!(reentries <= 64, "{function} left its traces {reentries} times:\n{log}");
+    }
+}
+
 /// Members of `Buffer` and user typed-array subclass instances (metadata, elements, a subclass
 /// method, `%TypedArray%.prototype.at`) compile without generic calls; the fixture checks
 /// methods patched on the subclass, kind and `Buffer` prototypes, own properties shadowing

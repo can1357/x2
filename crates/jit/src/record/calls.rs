@@ -2969,6 +2969,9 @@ fn dict_get(rec: &mut Recorder, insn: &Insn, callee_slot: usize) -> RecResult<()
     let callee = rec.value(callee_slot);
     let callee_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, callee_ref, callee)?;
+    if access::get_increment(rec, insn, mapping, found)? {
+        return Ok(());
+    }
     let receiver = access::guard_dict(rec, insn.b, mapping)?;
     if found.is_some()
         && let Some((at, _, _)) =

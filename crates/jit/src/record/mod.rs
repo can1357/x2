@@ -916,6 +916,10 @@ pub struct Recorder {
     slice_next: u32,
     /// The add, store and successor PCs of a dict increment emitted at its GET_ITEM.
     dict_increment: Option<(u32, u32, u32)>,
+    /// A counter miss's GET_ITEM pushed the frame of its `__missing__` (whose whole body
+    /// returns zero, which the emitted counter step already counts): its instructions run
+    /// unrecorded until the loop frame resumes at the add.
+    increment_missing: bool,
     /// The instructions recorded as `CALLG` steps (opcode, and the callee for calls), kept
     /// for `--jit-dump=trace` only.
     callg_ops: Option<Vec<String>>,
@@ -1176,6 +1180,7 @@ impl Recorder {
             nested: 0,
             slice_next: 0,
             dict_increment: None,
+            increment_missing: false,
             callg_ops: describe.then(Vec::new),
             callee: None,
             last: None,
@@ -3727,10 +3732,17 @@ impl Recorder {
             }
         }
         if let Some((add, store, _)) = self.dict_increment {
-            // Do not close or link a trace between the bytecodes of the fused operation.
+            if self.increment_missing {
+                if st.base != self.cur_base {
+                    return Step::Skip;
+                }
+                self.increment_missing = false;
+            }
+            // Do not close or link a trace between the bytecodes of the fused operation: they
+            // are recorded through, an anchor at the add (the continuation of a `dict.get`
+            // call) included.
             let pc = st.pc.wrapping_sub(1);
             if st.base == self.cur_base
-                && !is_anchor(st.ins.op_byte())
                 && let Some(offset) = self.code.offset_of(pc)
                 && (offset == add || offset == store)
                 && let Some(insn) = decode(self.code, offset)
@@ -5154,6 +5166,11 @@ impl Recorder {
                 pc if pc == add => store,
                 _ => add,
             };
+            if next == add && st.base != self.cur_base && ctl == Ctl::Next {
+                // A counter miss entered `__missing__`: it returns zero to the add.
+                self.increment_missing = true;
+                return Step::Record;
+            }
             if ctl != Ctl::Next || st.base != self.cur_base || st.pc != self.code.at(next) {
                 return Step::Stop(End::Abort(Abort("dict increment path changed")));
             }

@@ -2773,21 +2773,33 @@ fn setdefault_at(
     Ok(default)
 }
 
-/// Miss arm of a zero-default increment. Insert one on absence; return `UNBOUND`
-/// without a store on a hit so compiled code can retrain for an existing entry.
-pub fn insert_counter_one(
-    rt: &mut Rt,
-    dict: Gc<Dict>,
-    key: Value,
-) -> Option<PyResult<Value>> {
-    if !key.is_int() || dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 {
+/// One step of a counter, `dict[key] += 1` where a missing key counts as zero, without
+/// Python: an existing immediate-int value plus one, or one for an absent key, stored; the
+/// new count. Compiled code runs it for `defaultdict(int)` and `Counter` subscription and for
+/// `dict[key] = dict.get(key, 0) + 1`, hit or miss alike.
+///
+/// `None` with nothing changed for a key that needs Python to hash or compare, a value that
+/// is not an immediate int or whose successor is not, or a dict whose changes report to a
+/// watcher, a sealed literal template, or a literal shape.
+pub fn increment_counter(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> Option<PyResult<Value>> {
+    if dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 || dict.shape.get() != 0 {
         return None;
     }
-    let hash = hashing::reserve(key.as_int());
-    let one = Value::int(1).expect("one fits");
+    let hash = fast_key_hash(rt, key)?;
     Some(match locate_fast(rt, dict, key, hash)? {
-        Location::Found { .. } => Ok(Value::UNBOUND),
-        vacant => insert_absent(rt, dict, key, one, hash, vacant).map(|()| one),
+        Location::Found { entry, .. } => {
+            let count = entry_value(dict, entry);
+            if !count.is_int() {
+                return None;
+            }
+            let next = Value::int(count.as_int() + 1)?;
+            set_entry_value(rt, dict, entry, next);
+            Ok(next)
+        }
+        vacant => {
+            let one = Value::int(1).expect("one fits");
+            insert_absent(rt, dict, key, one, hash, vacant).map(|()| one)
+        }
     })
 }
 
