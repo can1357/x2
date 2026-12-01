@@ -470,6 +470,10 @@ pub struct Asm<'a, B: Backend> {
     pub(crate) occupants: [u16; 64],
     /// Use weights and allocation flags indexed by ref minus `first_ref`.
     uses: Vec<UseInfo>,
+    /// The instructions using each ref, ascending, at `use_at[use_start[i]..use_start[i + 1]]`
+    /// for the ref at index `i` (as `uses`): where the backward pass next needs it.
+    use_at: Vec<u16>,
+    use_start: Vec<u32>,
     /// The lowest ref of the trace (its last constant) once constants are prepared: the
     /// origin of the per-ref tables `uses`, `hints` and `last_use`, which cover the refs up
     /// to `orignins` (each assembly sizes them to its trace, not to the whole ref space).
@@ -691,6 +695,30 @@ pub(crate) struct InlineAlloc {
     /// The payload words after the header, every word the constructor writes (runs with
     /// `count` 0 are unused).
     pub(crate) payload: [PayloadRun; PAYLOAD_RUNS],
+}
+
+/// Calls `f` with each operand instruction `r` needs in a register: its ref operands, and
+/// through an address it folds into its access (`AREF`, `FREF`, `IREF`, which the backends
+/// fuse rather than compute) that address's operands, which the access reads where it is.
+/// Nothing for an instruction sinking removed.
+fn each_use(ir: &IrBuf, r: IrRef, sink: bool, f: &mut impl FnMut(IrRef)) {
+    fn operands(ir: &IrBuf, r: IrRef, depth: u8, f: &mut impl FnMut(IrRef)) {
+        let ins = ir.ins(r);
+        let info = ins.op().info();
+        for (mode, arg) in [(info.op1, ins.ref1()), (info.op2, ins.ref2())] {
+            if mode != crate::ir::Operand::Ref {
+                continue;
+            }
+            f(arg);
+            if depth > 0 && !arg.is_const() && matches!(ir.op(arg), IrOp::AREF | IrOp::FREF | IrOp::IREF) {
+                operands(ir, arg, depth - 1, f);
+            }
+        }
+    }
+    let ins = ir.ins(r);
+    if !(sink && matches!(ins.r(), RID_SINK | RID_SUNK)) {
+        operands(ir, r, 2, f);
+    }
 }
 
 /// Count the initial slots guaranteed to be stored before the allocation could be
@@ -1268,6 +1296,8 @@ impl Hoisted {
 #[derive(Default)]
 struct Tables {
     uses: Vec<UseInfo>,
+    use_at: Vec<u16>,
+    use_start: Vec<u32>,
     hints: Vec<Reg>,
     last_use: Vec<u16>,
     snappos: Vec<usize>,
@@ -1304,6 +1334,8 @@ impl Tables {
         }
         let mut tables = Self {
             uses: core::mem::take(&mut cx.uses),
+            use_at: core::mem::take(&mut cx.use_at),
+            use_start: core::mem::take(&mut cx.use_start),
             hints: core::mem::take(&mut cx.hints),
             last_use: core::mem::take(&mut cx.last_use),
             snappos: core::mem::take(&mut cx.snappos),
@@ -1315,6 +1347,8 @@ impl Tables {
             nan_boxed: core::mem::take(&mut cx.nan_boxed),
         };
         tables.uses.clear();
+        tables.use_at.clear();
+        tables.use_start.clear();
         tables.hints.clear();
         tables.last_use.clear();
         tables.snappos.clear();
@@ -1376,6 +1410,8 @@ pub fn assemble<B: Backend>(
         phiset: RegSet::EMPTY,
         occupants: [0; 64],
         uses: tables.uses,
+        use_at: tables.use_at,
+        use_start: tables.use_start,
         first_ref,
         clobbers: tables.clobbers,
         runtime_calls: tables.runtime_calls,
@@ -1586,6 +1622,57 @@ impl<B: Backend> Asm<'_, B> {
         &mut self.uses[usize::from(r.0 - self.first_ref)]
     }
 
+    /// The last instruction before `before` that uses `r` as an operand, directly or through
+    /// an address folded into it ([`each_use`]), 0 when none: the next point at which the
+    /// backward pass needs `r` in a register.
+    pub(crate) fn previous_use(&self, r: IrRef, before: IrRef) -> u16 {
+        let index = usize::from(r.0 - self.first_ref);
+        let (Some(&start), Some(&end)) = (self.use_start.get(index), self.use_start.get(index + 1)) else {
+            return 0;
+        };
+        let at = &self.use_at[start as usize..end as usize];
+        let below = at.partition_point(|&pos| pos < before.0);
+        if below == 0 { 0 } else { at[below - 1] }
+    }
+
+    /// Fills `use_at`/`use_start`: each ref's using instructions in ascending order.
+    fn index_uses(&mut self, sink: bool) {
+        let refs = self.uses.len();
+        let (first_ref, orignins) = (self.first_ref, self.orignins);
+        // Counts per ref, shifted one up, then their prefix sums: each ref's first position.
+        let mut start = core::mem::take(&mut self.use_start);
+        start.clear();
+        start.resize(refs + 1, 0);
+        for r in IrRef::FIRST.0..orignins.0 {
+            each_use(self.ir, IrRef(r), sink, &mut |arg| {
+                if arg.0 >= first_ref && arg < orignins {
+                    start[usize::from(arg.0 - first_ref) + 1] += 1;
+                }
+            });
+        }
+        for i in 0..refs {
+            start[i + 1] += start[i];
+        }
+        let mut at = core::mem::take(&mut self.use_at);
+        at.clear();
+        at.resize(start[refs] as usize, 0);
+        // Fill from each ref's end down, walking the instructions backwards: ascending order.
+        for r in (IrRef::FIRST.0..orignins.0).rev() {
+            each_use(self.ir, IrRef(r), sink, &mut |arg| {
+                if arg.0 >= first_ref && arg < orignins {
+                    let index = usize::from(arg.0 - first_ref) + 1;
+                    start[index] -= 1;
+                    at[start[index] as usize] = r;
+                }
+            });
+        }
+        // `start[i + 1]` now holds ref `i`'s first position; shift back down.
+        start.remove(0);
+        start.push(at.len() as u32);
+        self.use_at = at;
+        self.use_start = start;
+    }
+
     /// Clears registers and spill slots, and computes hints and weighted use counts
     /// (LuaJIT `asm_setup_regsp`).
     fn setup_regsp(&mut self) {
@@ -1632,6 +1719,7 @@ impl<B: Backend> Asm<'_, B> {
                 }
             }
         }
+        self.index_uses(sink);
         let mut inloop = false;
         let mut last_clobber = IrRef(0);
         let mut r = IrRef::FIRST;

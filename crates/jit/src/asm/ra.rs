@@ -358,16 +358,18 @@ impl<B: Backend> Asm<'_, B> {
     }
 
     /// Evicts from `allow` when a register is required and none is free. Prefer any
-    /// non-PHI over a PHI, then the cheapest restore, then the lowest ref (LuaJIT `ra_evict`).
-    /// In a saturated loop even a multi-register request may have only PHIs to choose from.
-    /// `restore` preserves their values in spill slots without changing the back-edge
-    /// register assignment.
+    /// non-PHI over a PHI, then the value needed again furthest back (Belady: its previous
+    /// use in program order is the earliest, [`Asm::previous_use`]), then the cheapest
+    /// restore, then the lowest ref (LuaJIT `ra_evict`). In a saturated loop even a
+    /// multi-register request may have only PHIs to choose from. `restore` preserves their
+    /// values in spill slots without changing the back-edge register assignment.
     ///
     /// One eviction costs one restore however often the value is used: a constant's
     /// rematerialisation, or a reload (none for a weak ref) plus, for a value defined in the
     /// loop and not spilled yet, the store at its definition. A store before the loop runs
     /// once. Scaling by use counts instead spilled PLB nbody's loop temporaries to keep its
-    /// invariants (45 more spill stores per iteration; 17.3 ms against 16.1).
+    /// invariants (45 more spill stores per iteration; 17.3 ms against 16.1); keeping the
+    /// values used soonest instead reloads each spilled value once per stretch without use.
     pub fn evict(&mut self, allow: RegSet) -> Result<Reg, AsmError> {
         let taken = allow.minus(self.free);
         let reg = taken.iter().min_by_key(|&reg| {
@@ -377,7 +379,11 @@ impl<B: Backend> Asm<'_, B> {
             } else {
                 u8::from(!self.weak.contains(reg)) + u8::from(self.spill(r) == 0 && r > self.loopref)
             };
-            (self.protected(reg), units, r.0)
+            // Belady among float values only: a general register's lowest ref (mostly an
+            // object a whole loop reads, through addresses and snapshots too) is the better
+            // guess (PLB nbody 1.py: 50 more general spill loads per iteration with it).
+            let next = if B::FPR.contains(reg) { self.previous_use(r, self.curins) } else { 0 };
+            (self.protected(reg), units, next, r.0)
         }).ok_or(AsmError::BadAllocation)?;
         self.restore(self.occupant(reg))
     }
