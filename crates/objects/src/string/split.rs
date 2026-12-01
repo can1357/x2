@@ -782,25 +782,31 @@ fn narrow_unit(value: Value) -> Option<u8> {
     (text.length.get() == 1 && text.width() == 1).then(|| unsafe { text.payload().read() })
 }
 
-/// `"".join(parts)` of exact one-character strs below U+0100 (a join of characters): one
-/// pass finds the widest unit, one stores the units. `None`, with nothing done, when any
-/// part is something else.
+/// `"".join(parts)` of exact one-character strs below U+0100 (a join of characters), in one
+/// pass over the parts. `None`, with nothing observable done, when any part is something
+/// else.
 fn join_units(rt: &mut Rt, parts: &[Value]) -> Option<PyResult<Value>> {
-    let mut maximum = 0;
-    for &value in parts {
-        maximum = maximum.max(narrow_unit(value)?);
+    // The first part decides before anything is allocated: a join of words declines here.
+    narrow_unit(*parts.first()?)?;
+    // One pass stores each unit as it checks its part, into a fresh Latin-1 string
+    // published only once every part was one; the ASCII flag follows from the units seen.
+    let output = match super::unfilled_allocation(rt, parts.len(), 255) {
+        Ok(output) => output,
+        Err(error) => return Some(Err(error)),
+    };
+    let data = output.payload().cast_mut();
+    let mut seen = 0;
+    for (position, &value) in parts.iter().enumerate() {
+        // A later part of another kind abandons the unpublished string to the collector.
+        let unit = narrow_unit(value)?;
+        seen |= unit;
+        // SAFETY: the fresh output holds `parts.len()` units of width 1.
+        unsafe { data.add(position).write(unit) };
     }
-    Some(
-        super::unfilled_allocation(rt, parts.len(), u32::from(maximum)).map(|output| {
-            let data = output.payload().cast_mut();
-            for (position, &value) in parts.iter().enumerate() {
-                // SAFETY: the fresh output holds `parts.len()` units of width 1 (`maximum`
-                // is below U+0100); every part passed the first pass and nothing ran since.
-                unsafe { data.add(position).write(narrow_unit(value).unwrap_or(0)) };
-            }
-            output.value(rt)
-        }),
-    )
+    if seen < 0x80 {
+        output.state.set(output.state.get() | super::ASCII);
+    }
+    Some(Ok(output.value(rt)))
 }
 
 /// `TypeError: sequence item N: expected str instance, X found`.

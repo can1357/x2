@@ -170,6 +170,47 @@ fn empty_needles_outside_bounds_and_lazy_affix_tuple_validation() {
     rt.clear_exception();
 }
 
+/// `"".join` of one-character strs (the one-pass join of characters) gives CPython's string:
+/// its text, `isascii()`, equality and hash match a string built directly, and a later part
+/// that is no Latin-1 character (a word, an astral character, an int) joins or raises as
+/// CPython does.
+#[test]
+fn joins_of_characters_match_strings_built_directly() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let empty = text(rt, "");
+    for (parts, joined, ascii) in [
+        (&["a", "c", "g", "t", "a"][..], "acgta", true),
+        (&["a", "é", "b"][..], "aéb", false),
+        (&["\u{7f}", "\u{80}"][..], "\u{7f}\u{80}", false),
+        (&["a", "b", "cd"][..], "abcd", true),
+        (&["a", "😀"][..], "a😀", false),
+        (&["é", "Ω"][..], "éΩ", false),
+    ] {
+        let items: Vec<Value> = parts.iter().map(|part| text(rt, part)).collect();
+        let items = list::from_slice(rt, &items).expect("list");
+        let value = method(rt, empty, "join", &[items]).expect("join");
+        assert_eq!(support::text(value), joined);
+        let expected = text(rt, joined);
+        let is_ascii = method(rt, value, "isascii", &[]).expect("isascii");
+        assert_eq!(is_ascii, Value::from_bool(ascii), "{joined:?}");
+        let equal = method(rt, value, "__eq__", &[expected]).expect("eq");
+        assert_eq!(equal, Value::TRUE, "{joined:?}");
+        let hash = method(rt, value, "__hash__", &[]).expect("hash");
+        let expected_hash = method(rt, expected, "__hash__", &[]).expect("hash");
+        assert_eq!(int::to_i64(hash), int::to_i64(expected_hash), "{joined:?}");
+    }
+    let a = text(rt, "a");
+    let b = text(rt, "b");
+    let items = list::from_slice(rt, &[a, b, small(1)]).expect("list");
+    assert!(method(rt, empty, "join", &[items]).is_err());
+    assert_eq!(
+        support::describe_pending(rt),
+        "TypeError: sequence item 2: expected str instance, int found"
+    );
+    rt.clear_exception();
+}
+
 #[test]
 fn replacement_padding_tabs_and_join_preserve_code_points() {
     let mut runtime = support::Runtime::new();
