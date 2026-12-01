@@ -765,7 +765,7 @@ fn raw_json(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         roots.set(0, source);
         let cache = scanner_cache(rt)?;
         let bytes = syntax_bytes(&text, 0, len);
-        let mut parser = Parser::new(text, &bytes, json::Blanks::default(), 0, cache, &[]);
+        let mut parser = Parser::new(text, &bytes, 0, cache, &[]);
         parser.value(rt, 0)?;
         if parser.at != len {
             return Err(parser.error(rt));
@@ -942,8 +942,6 @@ fn syntax_bytes(text: &Gc<Str>, start: usize, end: usize) -> Cow<'_, [u8]> {
 struct Parser<'a> {
     text: Gc<Str>,
     bytes: &'a [u8],
-    /// The whitespace map of `bytes` (empty: gaps are scanned).
-    blanks: json::Blanks<'a>,
     projected: bool,
     start: usize,
     at: usize,
@@ -952,11 +950,8 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(
-        text: Gc<Str>, bytes: &'a Cow<'_, [u8]>, blanks: json::Blanks<'a>, start: usize,
-        cache: Gc<List>, values: &'a [Cell<Value>],
-    ) -> Self {
-        Self { text, bytes, blanks, projected: matches!(bytes, Cow::Owned(_)), start, at: 0, cache, values }
+    fn new(text: Gc<Str>, bytes: &'a Cow<'_, [u8]>, start: usize, cache: Gc<List>, values: &'a [Cell<Value>]) -> Self {
+        Self { text, bytes, projected: matches!(bytes, Cow::Owned(_)), start, at: 0, cache, values }
     }
     fn cached(&self, i: usize) -> Value { list::item_at(self.cache, i).unwrap() }
 
@@ -976,11 +971,7 @@ impl<'a> Parser<'a> {
     fn token(&mut self) -> Option<u8> {
         let c = self.byte(self.at)?;
         if !json::is_whitespace(u32::from(c)) { return Some(c); }
-        self.at = if self.blanks.is_empty() {
-            json::skip_whitespace_run(self.bytes, self.at + 1)
-        } else {
-            self.blanks.skip(self.at + 1)
-        };
+        self.at = json::skip_whitespace_run(self.bytes, self.at + 1);
         self.byte(self.at)
     }
 
@@ -1434,12 +1425,10 @@ fn parse(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         root.set(0, source);
         let cache = scanner_cache(rt)?;
         let bytes = syntax_bytes(&text, 0, end);
-        json::with_blanks(&bytes, |blanks| {
-            let mut parser = Parser::new(text, &bytes, blanks, 0, cache, &root.cells()[1..]);
-            let value = parser.value(rt, 0)?;
-            if parser.token().is_some() { return Err(parser.error(rt)); }
-            Ok(value)
-        })
+        let mut parser = Parser::new(text, &bytes, 0, cache, &root.cells()[1..]);
+        let value = parser.value(rt, 0)?;
+        if parser.token().is_some() { return Err(parser.error(rt)); }
+        Ok(value)
     })?;
     let reviver = arg(args, 1);
     if !is_callable(rt, reviver) {
@@ -1521,37 +1510,34 @@ fn parse_chunk(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         root.set(0, values.value(rt));
         let cache = scanner_cache(rt)?;
         let bytes = syntax_bytes(&text, start, end);
-        let (read, state) = json::with_blanks(&bytes, |blanks| -> PyResult<_> {
-            let mut parser = Parser::new(text, &bytes, blanks, start, cache, &root.cells()[1..]);
-            let mut read = start;
-            let state = loop {
-                // The next value must begin a line of its own, except the first.
-                let mut fresh = parser.at == 0;
-                while let Some(c) = parser.byte(parser.at).filter(|&c| json::is_whitespace(u32::from(c))) {
-                    fresh |= c == b'\n';
-                    parser.at += 1;
+        let mut parser = Parser::new(text, &bytes, start, cache, &root.cells()[1..]);
+        let mut read = start;
+        let state = loop {
+            // The next value must begin a line of its own, except the first.
+            let mut fresh = parser.at == 0;
+            while let Some(c) = parser.byte(parser.at).filter(|&c| json::is_whitespace(u32::from(c))) {
+                fresh |= c == b'\n';
+                parser.at += 1;
+            }
+            if parser.byte(parser.at).is_none() {
+                break WHOLE;
+            }
+            if !fresh {
+                break MALFORMED;
+            }
+            match parser.value(rt, 0) {
+                Ok(value) => {
+                    list::append(rt, values, value)?;
+                    read = start + parser.at;
                 }
-                if parser.byte(parser.at).is_none() {
-                    break WHOLE;
-                }
-                if !fresh {
-                    break MALFORMED;
-                }
-                match parser.value(rt, 0) {
-                    Ok(value) => {
-                        list::append(rt, values, value)?;
-                        read = start + parser.at;
+                Err(raised) => {
+                    if !catch_syntax_error(rt) {
+                        return Err(raised);
                     }
-                    Err(raised) => {
-                        if !catch_syntax_error(rt) {
-                            return Err(raised);
-                        }
-                        break if parser.at >= length { PARTIAL } else { MALFORMED };
-                    }
+                    break if parser.at >= length { PARTIAL } else { MALFORMED };
                 }
-            };
-            Ok((read, state))
-        })?;
+            }
+        };
         let read = wide.map_or(read, |points| transcoded_len::<Utf32, Utf16>(&points[..read]));
         list::from_slice(rt, &[values.value(rt), int_value(read as i64), int_value(state)])
     })

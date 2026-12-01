@@ -1,7 +1,0 @@
-16800 [1.5,0,true,false,null,"s",[],{"k":[1,2]}] [1.5,0,true,false,null,"s",[],{"k":[1,2]}]
-"            " 1 SyntaxError: Unexpected end of JSON input
-"" 1 SyntaxError: Unexpected end of JSON input
-"  " 1 SyntaxError: Unexpected end of JSON input
-"            " 1 SyntaxError: Unexpected end of JSON input
-"\n\n\n\n\n\n\n\n\n\n\n\n" 1 SyntaxError: Unexpected end of JSON input
-1.25,1.25,1.25 400
