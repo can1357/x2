@@ -5,6 +5,7 @@
 //! offsets; the `OFF_*` constants name those offsets and `const` assertions pin them, so a
 //! layout change fails to compile instead of miscompiling `WebAssembly` code.
 
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::mem::offset_of;
 use core::ptr;
@@ -35,8 +36,10 @@ pub struct VmCtx {
     pub defined_funcs: *const *const u8,
     /// Offset 32: one [`ImportFunc`] per imported function.
     pub imported_funcs: *const ImportFunc,
-    /// Offset 40: one pointer per global (imports first) to its 64-bit raw value cell.
-    pub globals: *const *mut u64,
+    /// Offset 40: one pointer per global (imports first) to its 16-byte, 16-byte-aligned
+    /// value cell: a `v128` fills it, every other type sits in its low bytes (see
+    /// [`WasmVal::to_bits`]).
+    pub globals: *const *mut u128,
     /// Offset 48: one [`TableDesc`] per table (imports first).
     pub tables: *const TableDesc,
     /// Offset 56: canonical signature id of each type-section entry, compared by
@@ -90,6 +93,8 @@ pub const OFF_IMPORTED_FUNCS: i32 = 32;
 pub const OFF_GLOBALS: i32 = 40;
 /// Byte offset of [`VmCtx::tables`].
 pub const OFF_TABLES: i32 = 48;
+/// Size and alignment of the value cell each [`VmCtx::globals`] pointer addresses.
+pub const GLOBAL_CELL_SIZE: usize = 16;
 /// Byte offset of [`VmCtx::type_ids`].
 pub const OFF_TYPE_IDS: i32 = 56;
 /// Byte offset of [`VmCtx::instance`].
@@ -105,6 +110,8 @@ const _: () = assert!(offset_of!(VmCtx, stack_limit) == OFF_STACK_LIMIT as usize
 const _: () = assert!(offset_of!(VmCtx, defined_funcs) == OFF_DEFINED_FUNCS as usize);
 const _: () = assert!(offset_of!(VmCtx, imported_funcs) == OFF_IMPORTED_FUNCS as usize);
 const _: () = assert!(offset_of!(VmCtx, globals) == OFF_GLOBALS as usize);
+const _: () = assert!(align_of::<Cell<u128>>() == GLOBAL_CELL_SIZE);
+const _: () = assert!(size_of::<Cell<u128>>() == GLOBAL_CELL_SIZE);
 const _: () = assert!(offset_of!(VmCtx, tables) == OFF_TABLES as usize);
 const _: () = assert!(offset_of!(VmCtx, type_ids) == OFF_TYPE_IDS as usize);
 const _: () = assert!(offset_of!(VmCtx, instance) == OFF_INSTANCE as usize);
@@ -333,9 +340,10 @@ pub struct RuntimeHelpers {
     pub table_get: unsafe extern "C" fn(*mut VmCtx, u32, u32) -> u64,
     /// `table_set(vmctx, table, idx, raw reference)`.
     pub table_set: unsafe extern "C" fn(*mut VmCtx, u32, u32, u64),
-    /// `call_host(vmctx, host_func, args_and_results)`: calls a host function with raw
-    /// arguments in `args_and_results[..params]`, leaving raw results in
-    /// `args_and_results[..results]`.
+    /// `call_host(vmctx, host_func, args_and_results)`: calls a host function with its
+    /// arguments in the raw value array `args_and_results` (see [`WasmVal::read_words`]),
+    /// leaving its results there in the same layout; the buffer holds
+    /// `max(raw_words(params), raw_words(results))` words.
     pub call_host: unsafe extern "C" fn(*mut VmCtx, u32, *mut u64),
     /// `ceil` for `f32` (x86-64 without SSE4.1).
     pub f32_ceil: extern "C" fn(f32) -> f32,
@@ -464,33 +472,75 @@ pub enum WasmVal {
 }
 
 impl WasmVal {
-    /// Decodes a raw 64-bit slot of type `ty`: `i32`/`f32` from the low 32 bits, references
-    /// with `0` as null.
-    pub const fn from_raw(ty: ValType, raw: u64) -> Self {
+    /// Decodes the bit pattern of a value of type `ty` (a global cell's contents): `i32`/`f32`
+    /// from the low 32 bits, `i64`/`f64` and references from the low 64 (`0` is null), a
+    /// `v128` from all 128. Higher bits than the type uses are ignored.
+    pub const fn from_bits(ty: ValType, bits: u128) -> Self {
+        let low = low_word(bits);
         match ty {
-            ValType::I32 => Self::I32(raw as u32 as i32),
-            ValType::I64 => Self::I64(raw as i64),
-            ValType::F32 => Self::F32(f32::from_bits(raw as u32)),
-            ValType::F64 => Self::F64(f64::from_bits(raw)),
-            ValType::FuncRef => Self::FuncRef(if raw == 0 { None } else { Some(raw) }),
-            ValType::ExternRef => Self::ExternRef(if raw == 0 { None } else { Some(raw) }),
-            ValType::V128 => Self::V128(raw as u128), // SIMD-PLACEHOLDER
+            ValType::I32 => Self::I32(low as u32 as i32),
+            ValType::I64 => Self::I64(low as i64),
+            ValType::F32 => Self::F32(f32::from_bits(low as u32)),
+            ValType::F64 => Self::F64(f64::from_bits(low)),
+            ValType::FuncRef => Self::FuncRef(if low == 0 { None } else { Some(low) }),
+            ValType::ExternRef => Self::ExternRef(if low == 0 { None } else { Some(low) }),
+            ValType::V128 => Self::V128(bits),
         }
     }
 
-    /// Encodes this value as a raw 64-bit slot: `i32`/`f32` zero-extended, null references
-    /// as `0`.
-    pub const fn to_raw(self) -> u64 {
+    /// Encodes this value as the bit pattern [`Self::from_bits`] decodes: numbers
+    /// zero-extended, null references as `0`. Its little-endian bytes are the global cell
+    /// layout compiled code reads and writes at the cell address.
+    pub const fn to_bits(self) -> u128 {
         match self {
-            Self::I32(v) => v as u32 as u64,
-            Self::I64(v) => v as u64,
-            Self::F32(v) => v.to_bits() as u64,
-            Self::F64(v) => v.to_bits(),
+            Self::I32(v) => v as u32 as u128,
+            Self::I64(v) => v as u64 as u128,
+            Self::F32(v) => v.to_bits() as u128,
+            Self::F64(v) => v.to_bits() as u128,
             Self::FuncRef(r) | Self::ExternRef(r) => match r {
-                Some(handle) => handle,
+                Some(handle) => handle as u128,
                 None => 0,
             },
-            Self::V128(v) => v as u64, // SIMD-PLACEHOLDER
+            Self::V128(v) => v,
+        }
+    }
+
+    /// Reads values of `types` from the raw value array `words`, the layout trampolines,
+    /// `call_host` and stack arguments share: value `i` starts at word
+    /// `raw_words(&types[..i])`; a `v128` takes two words, low word (bytes 0..8) first, every
+    /// other value one word as [`Self::to_bits`] encodes it.
+    ///
+    /// # Panics
+    /// When `words` is shorter than `raw_words(types)`.
+    pub fn read_words(types: &[ValType], words: &[u64]) -> Vec<Self> {
+        let mut at = 0;
+        types
+            .iter()
+            .map(|&ty| {
+                let bits = match ty {
+                    ValType::V128 => u128::from(words[at]) | (u128::from(words[at + 1]) << 64),
+                    _ => u128::from(words[at]),
+                };
+                at += ty.words();
+                Self::from_bits(ty, bits)
+            })
+            .collect()
+    }
+
+    /// Writes `values` into the raw value array `words` in the layout
+    /// [`Self::read_words`] reads.
+    ///
+    /// # Panics
+    /// When `words` is shorter than the values' total [`ValType::words`].
+    pub fn write_words(values: &[Self], words: &mut [u64]) {
+        let mut at = 0;
+        for value in values {
+            let bits = value.to_bits();
+            words[at] = low_word(bits);
+            if let Self::V128(_) = value {
+                words[at + 1] = low_word(bits >> 64);
+            }
+            at += value.val_type().words();
         }
     }
 
@@ -509,8 +559,14 @@ impl WasmVal {
 
     /// The default (zero or null) value of `ty`.
     pub const fn default_for(ty: ValType) -> Self {
-        Self::from_raw(ty, 0)
+        Self::from_bits(ty, 0)
     }
+}
+
+/// The low 64 bits of a value's bit pattern: the whole of any non-`v128` value, and the word
+/// a reference handle is stored as.
+pub(crate) const fn low_word(bits: u128) -> u64 {
+    bits as u64
 }
 
 /// Why a host function failed.
@@ -607,25 +663,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wasm_val_raw_round_trip() {
+    fn wasm_val_bits_round_trip() {
+        let v128 = 0x0F0E_0D0C_0B0A_0908_0706_0504_0302_0100;
         let cases = [
             (ValType::I32, WasmVal::I32(-1), 0xFFFF_FFFF),
-            (ValType::I64, WasmVal::I64(-2), u64::MAX - 1),
-            (ValType::F32, WasmVal::F32(1.5), u64::from(1.5f32.to_bits())),
-            (ValType::F64, WasmVal::F64(-0.25), (-0.25f64).to_bits()),
+            (ValType::I64, WasmVal::I64(-2), u128::from(u64::MAX - 1)),
+            (ValType::F32, WasmVal::F32(1.5), u128::from(1.5f32.to_bits())),
+            (ValType::F64, WasmVal::F64(-0.25), u128::from((-0.25f64).to_bits())),
             (ValType::FuncRef, WasmVal::FuncRef(None), 0),
             (ValType::FuncRef, WasmVal::FuncRef(Some(0x1000)), 0x1000),
             (ValType::ExternRef, WasmVal::ExternRef(Some(7)), 7),
+            (ValType::V128, WasmVal::V128(v128), v128),
         ];
-        for (ty, val, raw) in cases {
-            assert_eq!(val.to_raw(), raw);
-            assert_eq!(WasmVal::from_raw(ty, raw), val);
+        for (ty, val, bits) in cases {
+            assert_eq!(val.to_bits(), bits);
+            assert_eq!(WasmVal::from_bits(ty, bits), val);
             assert_eq!(val.val_type(), ty);
         }
-        // Upper bits of an `i32` slot are ignored.
-        assert_eq!(WasmVal::from_raw(ValType::I32, 0xDEAD_0000_0005), WasmVal::I32(5));
+        // Bits above the type's width are ignored.
+        assert_eq!(WasmVal::from_bits(ValType::I32, 0xDEAD_0000_0005), WasmVal::I32(5));
+        assert_eq!(WasmVal::from_bits(ValType::I64, u128::MAX), WasmVal::I64(-1));
         assert_eq!(WasmVal::default_for(ValType::F64), WasmVal::F64(0.0));
         assert_eq!(WasmVal::default_for(ValType::ExternRef), WasmVal::ExternRef(None));
+        assert_eq!(WasmVal::default_for(ValType::V128), WasmVal::V128(0));
+    }
+
+    #[test]
+    fn raw_words_put_v128_low_word_first() {
+        let types = [ValType::I32, ValType::V128, ValType::F64, ValType::V128, ValType::ExternRef];
+        let values = [
+            WasmVal::I32(-3),
+            WasmVal::V128(0x1111_2222_3333_4444_5555_6666_7777_8888),
+            WasmVal::F64(2.5),
+            WasmVal::V128(u128::MAX - 1),
+            WasmVal::ExternRef(Some(9)),
+        ];
+        let mut words = [0u64; 7];
+        WasmVal::write_words(&values, &mut words);
+        assert_eq!(
+            words,
+            [
+                0xFFFF_FFFD,
+                0x5555_6666_7777_8888,
+                0x1111_2222_3333_4444,
+                2.5f64.to_bits(),
+                u64::MAX - 1,
+                u64::MAX,
+                9,
+            ]
+        );
+        assert_eq!(WasmVal::read_words(&types, &words), values);
+        assert_eq!(crate::types::raw_words(&types), words.len());
     }
 
     #[test]

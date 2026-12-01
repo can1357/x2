@@ -32,7 +32,9 @@ fn mov_constant(text: &str) -> Option<(&str, i128)> {
     let (head, literal) = text.split_once(", #")?;
     let width = if head.starts_with("mov w") {
         32
-    } else if head.starts_with("mov x") || head == "mov sp" || head.starts_with("movi d") {
+    } else if head.starts_with("mov x") || head == "mov sp" || head.starts_with("movi d")
+        || (head.starts_with("movi v") && head.ends_with("2d"))
+    {
         64
     } else {
         return None;
@@ -152,7 +154,7 @@ fn cssc_and_advanced_simd_and_system_decode() {
         (0x6e30_a800, "umaxv b0, v0.16b"),
         (0x6e31_a800, "uminv b0, v0.16b"),
         (0x4fa2_1820, "fmla v0.4s, v1.4s, v2.s[3]"),
-        (0x4e06_2083, "tbl v3.16b, { v4.16b, v5.16b }, v6.16b"),
+        (0x4e06_2083, "tbl v3.16b, {v4.16b, v5.16b}, v6.16b"),
         (0x4e69_0d07, "sqadd v7.8h, v8.8h, v9.8h"),
         (0x4cdf_4a0d, "ld3 { v13.4s, v14.4s, v15.4s }, [x16], #48"),
         (0xd503_3fdf, "isb"),
@@ -229,3 +231,4 @@ fn single_precision_and_neon_helpers_decode() {
         assert_eq!(decode(word, 0).text, format!(".word 0x{word:08x}"));
     }
 }
+

@@ -205,7 +205,8 @@ impl Gpr {
     }
 }
 
-/// A floating-point register `d0`-`d31` (only the low 64 bits are used).
+/// A floating-point/SIMD register `v0`-`v31`: scalar forms use its low bits (`d`/`s`), the
+/// 128-bit forms the whole `q` register.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Fpr(u8);
 
@@ -1623,6 +1624,7 @@ enum Mem {
     Int(IntMem),
     S(FpMem),
     D(FpMem),
+    Q(FpMem),
 }
 
 // Most callers know both the operation and address mode. Keep the match visible even
@@ -1636,6 +1638,7 @@ const fn mem_word(op: Mem, rt: u32, addr: Addr) -> Result<u32, EmitError> {
                 Mem::Int(op) => op.scale(),
                 Mem::S(_) => 2,
                 Mem::D(_) => 3,
+                Mem::Q(_) => 4,
             };
             if offset & ((1 << scale) - 1) != 0 {
                 return Err(EmitError::Misaligned);
@@ -1663,6 +1666,8 @@ const fn mem_word(op: Mem, rt: u32, addr: Addr) -> Result<u32, EmitError> {
                 Mem::S(FpMem::Ldr) => LDR_S_ldst_pos,
                 Mem::D(FpMem::Str) => STR_D_ldst_pos,
                 Mem::D(FpMem::Ldr) => LDR_D_ldst_pos,
+                Mem::Q(FpMem::Str) => STR_Q_ldst_pos,
+                Mem::Q(FpMem::Ldr) => LDR_Q_ldst_pos,
             })
         }
         Addr::Unscaled(rn, offset) | Addr::Pre(rn, offset) | Addr::Post(rn, offset) => {
@@ -1690,6 +1695,8 @@ const fn mem_word(op: Mem, rt: u32, addr: Addr) -> Result<u32, EmitError> {
                     Mem::S(FpMem::Ldr) => LDR_S_ldst_immpre,
                     Mem::D(FpMem::Str) => STR_D_ldst_immpre,
                     Mem::D(FpMem::Ldr) => LDR_D_ldst_immpre,
+                    Mem::Q(FpMem::Str) => STR_Q_ldst_immpre,
+                    Mem::Q(FpMem::Ldr) => LDR_Q_ldst_immpre,
                 }),
                 Addr::Post(..) => form!(ldst::ldst_immpost, (imm, rn, rt), op => {
                     Mem::Int(IntMem::Strb) => STRB_32_ldst_immpost,
@@ -1709,6 +1716,8 @@ const fn mem_word(op: Mem, rt: u32, addr: Addr) -> Result<u32, EmitError> {
                     Mem::S(FpMem::Ldr) => LDR_S_ldst_immpost,
                     Mem::D(FpMem::Str) => STR_D_ldst_immpost,
                     Mem::D(FpMem::Ldr) => LDR_D_ldst_immpost,
+                    Mem::Q(FpMem::Str) => STR_Q_ldst_immpost,
+                    Mem::Q(FpMem::Ldr) => LDR_Q_ldst_immpost,
                 }),
                 _ => form!(ldst::ldst_unscaled, (imm, rn, rt), op => {
                     Mem::Int(IntMem::Strb) => STURB_32_ldst_unscaled,
@@ -1728,6 +1737,8 @@ const fn mem_word(op: Mem, rt: u32, addr: Addr) -> Result<u32, EmitError> {
                     Mem::S(FpMem::Ldr) => LDUR_S_ldst_unscaled,
                     Mem::D(FpMem::Str) => STUR_D_ldst_unscaled,
                     Mem::D(FpMem::Ldr) => LDUR_D_ldst_unscaled,
+                    Mem::Q(FpMem::Str) => STUR_Q_ldst_unscaled,
+                    Mem::Q(FpMem::Ldr) => LDUR_Q_ldst_unscaled,
                 }),
             }
         }
@@ -1752,6 +1763,8 @@ const fn mem_word(op: Mem, rt: u32, addr: Addr) -> Result<u32, EmitError> {
                 Mem::S(FpMem::Ldr) => LDR_S_ldst_regoff,
                 Mem::D(FpMem::Str) => STR_D_ldst_regoff,
                 Mem::D(FpMem::Ldr) => LDR_D_ldst_regoff,
+                Mem::Q(FpMem::Str) => STR_Q_ldst_regoff,
+                Mem::Q(FpMem::Ldr) => LDR_Q_ldst_regoff,
             })
         }
     })
@@ -2234,17 +2247,7 @@ pub const fn fmov_imm(rd: Fpr, bits: u64) -> Result<u32, EmitError> {
 
 /// `movi dd, #imm` where every byte of `imm` is 0x00 or 0xff (zeroes the register for 0).
 pub const fn movi(rd: Fpr, imm: u64) -> Result<u32, EmitError> {
-    let mut abc = 0u32;
-    let mut index = 0;
-    while index < 8 {
-        let byte = (imm >> (8 * index)) & 0xff;
-        if byte == 0xff {
-            abc |= 1 << index;
-        } else if byte != 0 {
-            return Err(EmitError::Immediate);
-        }
-        index += 1;
-    }
+    let abc = tri!(byte_mask_bits(imm));
     Ok(form!(
         simd_dp::asimdimm,
         MOVI_asimdimm_D_ds(
@@ -2501,6 +2504,611 @@ pub const fn bsl_8b(rd: Fpr, rn: Fpr, rm: Fpr) -> u32 {
         simd_dp::asimdsame,
         BSL_asimdsame_only(0, rm.code(), rn.code(), rd.code())
     )
+}
+
+// -------------------------------------------------------------------------------------------
+// 128-bit Advanced SIMD (`q` registers).
+
+/// The element size of an Advanced SIMD lane operand.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum VecElem {
+    /// 8-bit lanes (`.b`, `.16b`).
+    B,
+    /// 16-bit lanes (`.h`, `.8h`).
+    H,
+    /// 32-bit lanes (`.s`, `.4s`).
+    S,
+    /// 64-bit lanes (`.d`, `.2d`).
+    D,
+}
+
+impl VecElem {
+    /// `log2` of the lane size in bytes (the A64 `size` field).
+    #[inline]
+    pub const fn log2(self) -> u32 {
+        match self {
+            Self::B => 0,
+            Self::H => 1,
+            Self::S => 2,
+            Self::D => 3,
+        }
+    }
+
+    /// The number of lanes of this size in a 128-bit register.
+    #[inline]
+    pub const fn lanes(self) -> u32 {
+        16 >> self.log2()
+    }
+}
+
+/// The `imm5` field naming lane `index` of `elem`: the lowest set bit selects the size and the
+/// higher bits hold the index.
+const fn lane_imm5(elem: VecElem, index: u32) -> Result<u32, EmitError> {
+    if index >= elem.lanes() {
+        return Err(EmitError::Immediate);
+    }
+    Ok(((index << 1) | 1) << elem.log2())
+}
+
+/// A 128-bit `ldr qt` / `str qt` (unscaled, scaled, writeback and register-offset forms).
+#[inline(always)]
+pub const fn ldst_q(op: FpMem, rt: Fpr, addr: Addr) -> Result<u32, EmitError> {
+    mem_word(Mem::Q(op), rt.code(), addr)
+}
+
+/// `ldr qt, label` with a byte displacement from the instruction (±1 MiB, multiple of 4).
+pub const fn ldr_literal_q(rt: Fpr, offset: i64) -> Result<u32, EmitError> {
+    let imm = tri!(imm19(offset));
+    Ok(form!(ldst::loadlit, LDR_Q_loadlit(imm, rt.code())))
+}
+
+/// `mov vd.16b, vn.16b` (`orr vd.16b, vn.16b, vn.16b`): a full 128-bit register copy.
+pub const fn mov_16b(rd: Fpr, rn: Fpr) -> u32 {
+    form!(
+        simd_dp::asimdsame,
+        ORR_asimdsame_only(1, rn.code(), rn.code(), rd.code())
+    )
+}
+
+/// The `abcdefgh` bits of a `movi` byte mask: bit `i` set when byte `i` of `imm` is 0xff (the
+/// byte-mask immediates mask each byte, so only all-zero and all-ones bytes are encodable).
+const fn byte_mask_bits(imm: u64) -> Result<u32, EmitError> {
+    let mut abc = 0u32;
+    let mut index = 0;
+    while index < 8 {
+        let byte = (imm >> (8 * index)) & 0xff;
+        if byte == 0xff {
+            abc |= 1 << index;
+        } else if byte != 0 {
+            return Err(EmitError::Immediate);
+        }
+        index += 1;
+    }
+    Ok(abc)
+}
+
+/// `movi vd.2d, #imm`: both 64-bit lanes set to `imm`, whose bytes are each 0x00 or 0xff.
+pub const fn movi_2d(rd: Fpr, imm: u64) -> Result<u32, EmitError> {
+    let abc = tri!(byte_mask_bits(imm));
+    Ok(form!(
+        simd_dp::asimdimm,
+        MOVI_asimdimm_D2_d(
+            abc >> 7,
+            (abc >> 6) & 1,
+            (abc >> 5) & 1,
+            (abc >> 4) & 1,
+            (abc >> 3) & 1,
+            (abc >> 2) & 1,
+            (abc >> 1) & 1,
+            abc & 1,
+            rd.code(),
+        )
+    ))
+}
+
+/// `movi vd.16b, #imm8`: every byte set to `imm8`.
+pub const fn movi_16b(rd: Fpr, imm8: u8) -> u32 {
+    let v = imm8 as u32;
+    form!(
+        simd_dp::asimdimm,
+        MOVI_asimdimm_N_b(
+            1,
+            v >> 7,
+            (v >> 6) & 1,
+            (v >> 5) & 1,
+            (v >> 4) & 1,
+            (v >> 3) & 1,
+            (v >> 2) & 1,
+            (v >> 1) & 1,
+            v & 1,
+            rd.code(),
+        )
+    )
+}
+
+/// `dup vd.<T>, rn`: every lane of `elem` set to the low bits of `wn` (`xn` for `D`).
+pub const fn dup_gpr(elem: VecElem, rd: Fpr, rn: Gpr) -> Result<u32, EmitError> {
+    let rn = tri!(rn.code_zr());
+    let imm5 = tri!(lane_imm5(elem, 0));
+    Ok(form!(simd_dp::asimdins, DUP_asimdins_DR_r(1, imm5, rn, rd.code())))
+}
+
+/// `dup vd.<T>, vn.<T>[index]`: every lane set to lane `index` of `vn`.
+pub const fn dup_lane(elem: VecElem, rd: Fpr, rn: Fpr, index: u32) -> Result<u32, EmitError> {
+    let imm5 = tri!(lane_imm5(elem, index));
+    Ok(form!(simd_dp::asimdins, DUP_asimdins_DV_v(1, imm5, rn.code(), rd.code())))
+}
+
+/// `mov <V>d, vn.<T>[index]`: lane `index` to the scalar register (the rest of `vd` becomes
+/// zero).
+pub const fn mov_lane_scalar(elem: VecElem, rd: Fpr, rn: Fpr, index: u32) -> Result<u32, EmitError> {
+    let imm5 = tri!(lane_imm5(elem, index));
+    Ok(form!(simd_dp::asisdone, DUP_asisdone_only(imm5, rn.code(), rd.code())))
+}
+
+/// `umov wd, vn.<T>[index]` (`xd` for `D`): lane `index`, zero-extended.
+pub const fn umov(elem: VecElem, rd: Gpr, rn: Fpr, index: u32) -> Result<u32, EmitError> {
+    let rd = tri!(rd.code_zr());
+    let imm5 = tri!(lane_imm5(elem, index));
+    Ok(match elem {
+        VecElem::D => form!(simd_dp::asimdins, UMOV_asimdins_X_x(index, rn.code(), rd)),
+        _ => form!(simd_dp::asimdins, UMOV_asimdins_W_w(imm5, rn.code(), rd)),
+    })
+}
+
+/// `smov rd, vn.<T>[index]`: lane `index`, sign-extended to `w` (`B`/`H` lanes, or `S` lanes
+/// to `x`).
+pub const fn smov(elem: VecElem, w: Width, rd: Gpr, rn: Fpr, index: u32) -> Result<u32, EmitError> {
+    let rd = tri!(rd.code_zr());
+    let imm5 = tri!(lane_imm5(elem, index));
+    Ok(match (elem, w) {
+        (VecElem::B | VecElem::H, Width::W) => form!(simd_dp::asimdins, SMOV_asimdins_W_w(imm5, rn.code(), rd)),
+        (VecElem::B | VecElem::H | VecElem::S, Width::X) => {
+            form!(simd_dp::asimdins, SMOV_asimdins_X_x(imm5, rn.code(), rd))
+        }
+        _ => return Err(EmitError::Register),
+    })
+}
+
+/// `mov vd.<T>[index], rn` (`ins`): lane `index` set to the low bits of `wn` (`xn` for `D`).
+pub const fn ins_gpr(elem: VecElem, rd: Fpr, index: u32, rn: Gpr) -> Result<u32, EmitError> {
+    let rn = tri!(rn.code_zr());
+    let imm5 = tri!(lane_imm5(elem, index));
+    Ok(form!(simd_dp::asimdins, INS_asimdins_IR_r(imm5, rn, rd.code())))
+}
+
+/// `mov vd.<T>[dst], vn.<T>[src]` (`ins`): one lane copied, the others kept.
+pub const fn ins_lane(elem: VecElem, rd: Fpr, dst: u32, rn: Fpr, src: u32) -> Result<u32, EmitError> {
+    let imm5 = tri!(lane_imm5(elem, dst));
+    if src >= elem.lanes() {
+        return Err(EmitError::Immediate);
+    }
+    let imm4 = src << elem.log2();
+    Ok(form!(simd_dp::asimdins, INS_asimdins_IV_v(imm5, imm4, rn.code(), rd.code())))
+}
+
+/// `ld1r {vt.<T>}, [xn]`: one element loaded and replicated to every lane.
+pub const fn ld1r(elem: VecElem, rt: Fpr, rn: Gpr) -> Result<u32, EmitError> {
+    let rn = tri!(rn.code_sp());
+    Ok(form!(ldst::asisdlso, LD1R_asisdlso_R1(1, elem.log2(), rn, rt.code())))
+}
+
+/// `ld1 {vt.<T>}[index], [xn]` (`store == false`) or `st1` (`store == true`): one lane
+/// to or from memory, the other lanes kept.
+pub const fn ldst1_lane(store: bool, elem: VecElem, rt: Fpr, index: u32, rn: Gpr) -> Result<u32, EmitError> {
+    let rn = tri!(rn.code_sp());
+    if index >= elem.lanes() {
+        return Err(EmitError::Immediate);
+    }
+    let (i, rt) = (index, rt.code());
+    Ok(match (elem, store) {
+        (VecElem::B, false) => form!(ldst::asisdlso, LD1_asisdlso_B1_1b(i >> 3, (i >> 2) & 1, i & 3, rn, rt)),
+        (VecElem::B, true) => form!(ldst::asisdlso, ST1_asisdlso_B1_1b(i >> 3, (i >> 2) & 1, i & 3, rn, rt)),
+        (VecElem::H, false) => form!(ldst::asisdlso, LD1_asisdlso_H1_1h(i >> 2, (i >> 1) & 1, i & 1, rn, rt)),
+        (VecElem::H, true) => form!(ldst::asisdlso, ST1_asisdlso_H1_1h(i >> 2, (i >> 1) & 1, i & 1, rn, rt)),
+        (VecElem::S, false) => form!(ldst::asisdlso, LD1_asisdlso_S1_1s(i >> 1, i & 1, rn, rt)),
+        (VecElem::S, true) => form!(ldst::asisdlso, ST1_asisdlso_S1_1s(i >> 1, i & 1, rn, rt)),
+        (VecElem::D, false) => form!(ldst::asisdlso, LD1_asisdlso_D1_1d(i, rn, rt)),
+        (VecElem::D, true) => form!(ldst::asisdlso, ST1_asisdlso_D1_1d(i, rn, rt)),
+    })
+}
+
+/// `sxtl`/`uxtl` (`sshll`/`ushll #0`) of the low (`high == false`) or high (`…2`) half: `vn`'s
+/// lanes widened lane by lane from `from` (`B`, `H` or `S`) to twice their size.
+pub const fn xtl(signed: bool, high: bool, from: VecElem, rd: Fpr, rn: Fpr) -> Result<u32, EmitError> {
+    if matches!(from, VecElem::D) {
+        return Err(EmitError::Immediate);
+    }
+    let (q, immh) = (high as u32, 1 << from.log2());
+    Ok(if signed {
+        form!(simd_dp::asimdshf, SSHLL_asimdshf_L(q, immh, 0, rn.code(), rd.code()))
+    } else {
+        form!(simd_dp::asimdshf, USHLL_asimdshf_L(q, immh, 0, rn.code(), rd.code()))
+    })
+}
+
+// -------------------------------------------------------------------------------------------
+// Advanced SIMD vector operations shared by the whole `0xFD` instruction set.
+
+/// A three-register Advanced SIMD operation, `vd.<T> = vn.<T> op vm.<T>`, whose encoding is
+/// `(Q, size, Rm, Rn, Rd)`. Bitwise operations use `16b` (`VecElem::B`); the float operations
+/// use `4s`/`2d`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum VecBin {
+    /// `add`.
+    Add,
+    /// `sub`.
+    Sub,
+    /// `mul`.
+    Mul,
+    /// `mla` (`vd += vn * vm`).
+    Mla,
+    /// `and`.
+    And,
+    /// `bic` (`vn & !vm`).
+    Bic,
+    /// `orr`.
+    Orr,
+    /// `eor`.
+    Eor,
+    /// `bsl` (`(vd & vn) | (!vd & vm)`).
+    Bsl,
+    /// `cmgt` (signed `vn > vm`).
+    Cmgt,
+    /// `cmge` (signed `vn >= vm`).
+    Cmge,
+    /// `cmeq`.
+    Cmeq,
+    /// `cmhi` (unsigned `vn > vm`).
+    Cmhi,
+    /// `cmhs` (unsigned `vn >= vm`).
+    Cmhs,
+    /// `sqadd` (saturating signed add).
+    Sqadd,
+    /// `uqadd`.
+    Uqadd,
+    /// `sqsub` (saturating signed subtract).
+    Sqsub,
+    /// `uqsub`.
+    Uqsub,
+    /// `smax`.
+    Smax,
+    /// `smin`.
+    Smin,
+    /// `umax`.
+    Umax,
+    /// `umin`.
+    Umin,
+    /// `urhadd` (unsigned rounded halving add).
+    Urhadd,
+    /// `sqrdmulh` (saturating rounding doubling multiply high).
+    Sqrdmulh,
+    /// `sshl` (shift left by a signed per-lane count).
+    Sshl,
+    /// `ushl`.
+    Ushl,
+    /// `addp` (pairwise add).
+    Addp,
+    /// `uzp1`.
+    Uzp1,
+    /// `uzp2`.
+    Uzp2,
+    /// `fadd`.
+    Fadd,
+    /// `fsub`.
+    Fsub,
+    /// `fmul`.
+    Fmul,
+    /// `fdiv`.
+    Fdiv,
+    /// `fmax` (maximum, `NaN` if either is `NaN`, `-0 < +0`).
+    Fmax,
+    /// `fmin`.
+    Fmin,
+    /// `fcmgt`.
+    Fcmgt,
+    /// `fcmge`.
+    Fcmge,
+    /// `fcmeq`.
+    Fcmeq,
+}
+
+/// `op vd.<T>, vn.<T>, vm.<T>` for a three-register Advanced SIMD operation.
+pub const fn vec_bin(op: VecBin, elem: VecElem, q: bool, rd: Fpr, rn: Fpr, rm: Fpr) -> u32 {
+    let (q, size, rm, rn, rd) = (q as u32, elem.log2(), rm.code(), rn.code(), rd.code());
+    let sz = matches!(elem, VecElem::D) as u32;
+    match op {
+        VecBin::Add => form!(simd_dp::asimdsame, ADD_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Sub => form!(simd_dp::asimdsame, SUB_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Mul => form!(simd_dp::asimdsame, MUL_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Mla => form!(simd_dp::asimdsame, MLA_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::And => form!(simd_dp::asimdsame, AND_asimdsame_only(q, rm, rn, rd)),
+        VecBin::Bic => form!(simd_dp::asimdsame, BIC_asimdsame_only(q, rm, rn, rd)),
+        VecBin::Orr => form!(simd_dp::asimdsame, ORR_asimdsame_only(q, rm, rn, rd)),
+        VecBin::Eor => form!(simd_dp::asimdsame, EOR_asimdsame_only(q, rm, rn, rd)),
+        VecBin::Bsl => form!(simd_dp::asimdsame, BSL_asimdsame_only(q, rm, rn, rd)),
+        VecBin::Cmgt => form!(simd_dp::asimdsame, CMGT_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Cmge => form!(simd_dp::asimdsame, CMGE_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Cmeq => form!(simd_dp::asimdsame, CMEQ_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Cmhi => form!(simd_dp::asimdsame, CMHI_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Cmhs => form!(simd_dp::asimdsame, CMHS_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Sqadd => form!(simd_dp::asimdsame, SQADD_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Uqadd => form!(simd_dp::asimdsame, UQADD_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Sqsub => form!(simd_dp::asimdsame, SQSUB_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Uqsub => form!(simd_dp::asimdsame, UQSUB_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Smax => form!(simd_dp::asimdsame, SMAX_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Smin => form!(simd_dp::asimdsame, SMIN_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Umax => form!(simd_dp::asimdsame, UMAX_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Umin => form!(simd_dp::asimdsame, UMIN_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Urhadd => form!(simd_dp::asimdsame, URHADD_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Sqrdmulh => form!(simd_dp::asimdsame, SQRDMULH_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Sshl => form!(simd_dp::asimdsame, SSHL_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Ushl => form!(simd_dp::asimdsame, USHL_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Addp => form!(simd_dp::asimdsame, ADDP_asimdsame_only(q, size, rm, rn, rd)),
+        VecBin::Uzp1 => form!(simd_dp::asimdperm, UZP1_asimdperm_only(q, size, rm, rn, rd)),
+        VecBin::Uzp2 => form!(simd_dp::asimdperm, UZP2_asimdperm_only(q, size, rm, rn, rd)),
+        VecBin::Fadd => form!(simd_dp::asimdsame, FADD_asimdsame_only(q, sz, rm, rn, rd)),
+        VecBin::Fsub => form!(simd_dp::asimdsame, FSUB_asimdsame_only(q, sz, rm, rn, rd)),
+        VecBin::Fmul => form!(simd_dp::asimdsame, FMUL_asimdsame_only(q, sz, rm, rn, rd)),
+        VecBin::Fdiv => form!(simd_dp::asimdsame, FDIV_asimdsame_only(q, sz, rm, rn, rd)),
+        VecBin::Fmax => form!(simd_dp::asimdsame, FMAX_asimdsame_only(q, sz, rm, rn, rd)),
+        VecBin::Fmin => form!(simd_dp::asimdsame, FMIN_asimdsame_only(q, sz, rm, rn, rd)),
+        VecBin::Fcmgt => form!(simd_dp::asimdsame, FCMGT_asimdsame_only(q, sz, rm, rn, rd)),
+        VecBin::Fcmge => form!(simd_dp::asimdsame, FCMGE_asimdsame_only(q, sz, rm, rn, rd)),
+        VecBin::Fcmeq => form!(simd_dp::asimdsame, FCMEQ_asimdsame_only(q, sz, rm, rn, rd)),
+    }
+}
+
+impl VecBin {
+    /// Every variant, in the order the decoder probes them.
+    pub const ALL: [Self; 38] = [
+        Self::Add, Self::Sub, Self::Mul, Self::Mla, Self::And, Self::Bic, Self::Orr, Self::Eor,
+        Self::Bsl, Self::Cmgt, Self::Cmge, Self::Cmeq, Self::Cmhi, Self::Cmhs, Self::Sqadd,
+        Self::Uqadd, Self::Sqsub, Self::Uqsub, Self::Smax, Self::Smin, Self::Umax, Self::Umin,
+        Self::Urhadd, Self::Sqrdmulh, Self::Sshl, Self::Ushl, Self::Addp, Self::Uzp1, Self::Uzp2,
+        Self::Fadd, Self::Fsub, Self::Fmul, Self::Fdiv, Self::Fmax, Self::Fmin, Self::Fcmgt,
+        Self::Fcmge, Self::Fcmeq,
+    ];
+
+    /// The A64 mnemonic.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Add => "add", Self::Sub => "sub", Self::Mul => "mul", Self::Mla => "mla",
+            Self::And => "and", Self::Bic => "bic", Self::Orr => "orr", Self::Eor => "eor",
+            Self::Bsl => "bsl", Self::Cmgt => "cmgt", Self::Cmge => "cmge", Self::Cmeq => "cmeq",
+            Self::Cmhi => "cmhi", Self::Cmhs => "cmhs", Self::Sqadd => "sqadd",
+            Self::Uqadd => "uqadd", Self::Sqsub => "sqsub", Self::Uqsub => "uqsub",
+            Self::Smax => "smax", Self::Smin => "smin", Self::Umax => "umax", Self::Umin => "umin",
+            Self::Urhadd => "urhadd", Self::Sqrdmulh => "sqrdmulh", Self::Sshl => "sshl",
+            Self::Ushl => "ushl", Self::Addp => "addp", Self::Uzp1 => "uzp1", Self::Uzp2 => "uzp2",
+            Self::Fadd => "fadd", Self::Fsub => "fsub", Self::Fmul => "fmul", Self::Fdiv => "fdiv",
+            Self::Fmax => "fmax", Self::Fmin => "fmin", Self::Fcmgt => "fcmgt",
+            Self::Fcmge => "fcmge", Self::Fcmeq => "fcmeq",
+        }
+    }
+
+    /// Whether bits 23-22 hold the lane size. The bitwise operations pack their opcode there
+    /// instead, and always operate on `16b`/`8b`.
+    pub const fn has_size(self) -> bool {
+        !matches!(self, Self::And | Self::Bic | Self::Orr | Self::Eor | Self::Bsl)
+    }
+
+    /// Whether the float `sz` field (one bit) selects the lane size, rather than the integer
+    /// `size` field (two bits).
+    pub const fn float_sz(self) -> bool {
+        matches!(self, Self::Fadd | Self::Fsub | Self::Fmul | Self::Fdiv | Self::Fmax | Self::Fmin
+            | Self::Fcmgt | Self::Fcmge | Self::Fcmeq)
+    }
+}
+
+/// A two-register Advanced SIMD operation, `vd.<T> = op vn.<T>` (`(Q, size, Rn, Rd)`, or
+/// `(Q, Rn, Rd)` for a bitwise `not`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum VecUn {
+    /// `abs`.
+    Abs,
+    /// `neg`.
+    Neg,
+    /// `not` (`mvn`).
+    Not,
+    /// `cnt` (per-byte population count).
+    Cnt,
+    /// `saddlp` (signed pairwise add long).
+    Saddlp,
+    /// `uaddlp`.
+    Uaddlp,
+    /// `cmeq vd.<T>, vn.<T>, #0`.
+    CmeqZero,
+    /// `fabs`.
+    Fabs,
+    /// `fneg`.
+    Fneg,
+    /// `fsqrt`.
+    Fsqrt,
+    /// `frintn` (ties to even).
+    Frintn,
+    /// `frintp`.
+    Frintp,
+    /// `frintm`.
+    Frintm,
+    /// `frintz`.
+    Frintz,
+    /// `fcvtzs` (saturating toward zero).
+    Fcvtzs,
+    /// `fcvtzu`.
+    Fcvtzu,
+    /// `scvtf`.
+    Scvtf,
+    /// `ucvtf`.
+    Ucvtf,
+    /// `addv` (sum of the lanes).
+    Addv,
+    /// `umaxv` (maximum lane).
+    Umaxv,
+    /// `uminv` (minimum lane).
+    Uminv,
+}
+
+impl VecUn {
+    /// Every variant, in the order the decoder probes them.
+    pub const ALL: [Self; 21] = [
+        Self::Abs, Self::Neg, Self::Not, Self::Cnt, Self::Saddlp, Self::Uaddlp, Self::CmeqZero,
+        Self::Fabs, Self::Fneg, Self::Fsqrt, Self::Frintn, Self::Frintp, Self::Frintm,
+        Self::Frintz, Self::Fcvtzs, Self::Fcvtzu, Self::Scvtf, Self::Ucvtf, Self::Addv, Self::Umaxv,
+        Self::Uminv,
+    ];
+
+    /// The A64 mnemonic (`CmeqZero` is the `cmeq … #0` form).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Abs => "abs", Self::Neg => "neg", Self::Not => "not", Self::Cnt => "cnt",
+            Self::Saddlp => "saddlp", Self::Uaddlp => "uaddlp", Self::CmeqZero => "cmeq",
+            Self::Fabs => "fabs", Self::Fneg => "fneg", Self::Fsqrt => "fsqrt",
+            Self::Frintn => "frintn", Self::Frintp => "frintp", Self::Frintm => "frintm",
+            Self::Frintz => "frintz", Self::Fcvtzs => "fcvtzs", Self::Fcvtzu => "fcvtzu",
+            Self::Scvtf => "scvtf", Self::Ucvtf => "ucvtf", Self::Addv => "addv",
+            Self::Umaxv => "umaxv", Self::Uminv => "uminv",
+        }
+    }
+
+    /// Whether bits 23-22 hold the lane size (`not` packs fixed opcode bits there).
+    pub const fn has_size(self) -> bool {
+        !matches!(self, Self::Not)
+    }
+
+    /// Whether the float `sz` field (one bit) selects the lane size.
+    pub const fn float_sz(self) -> bool {
+        matches!(self, Self::Fabs | Self::Fneg | Self::Fsqrt | Self::Frintn | Self::Frintp
+            | Self::Frintm | Self::Frintz | Self::Fcvtzs | Self::Fcvtzu | Self::Scvtf | Self::Ucvtf)
+    }
+}
+
+/// `op vd.<T>, vn.<T>` for a two-register Advanced SIMD operation. `elem` selects the lane
+/// size (`CmeqZero`, `Saddlp`/`Uaddlp`, `Sqxtn`/`Uqxtn` use the source lanes); `q` selects the
+/// 128-bit register.
+pub const fn vec_un(op: VecUn, elem: VecElem, q: bool, rd: Fpr, rn: Fpr) -> u32 {
+    let (q, size, rn, rd) = (q as u32, elem.log2(), rn.code(), rd.code());
+    let sz = matches!(elem, VecElem::D) as u32;
+    match op {
+        VecUn::Abs => form!(simd_dp::asimdmisc, ABS_asimdmisc_R(q, size, rn, rd)),
+        VecUn::Neg => form!(simd_dp::asimdmisc, NEG_asimdmisc_R(q, size, rn, rd)),
+        VecUn::Not => form!(simd_dp::asimdmisc, NOT_asimdmisc_R(q, rn, rd)),
+        VecUn::Cnt => form!(simd_dp::asimdmisc, CNT_asimdmisc_R(q, size, rn, rd)),
+        VecUn::Saddlp => form!(simd_dp::asimdmisc, SADDLP_asimdmisc_P(q, size, rn, rd)),
+        VecUn::Uaddlp => form!(simd_dp::asimdmisc, UADDLP_asimdmisc_P(q, size, rn, rd)),
+        VecUn::CmeqZero => form!(simd_dp::asimdmisc, CMEQ_asimdmisc_Z(q, size, rn, rd)),
+        VecUn::Fabs => form!(simd_dp::asimdmisc, FABS_asimdmisc_R(q, sz, rn, rd)),
+        VecUn::Fneg => form!(simd_dp::asimdmisc, FNEG_asimdmisc_R(q, sz, rn, rd)),
+        VecUn::Fsqrt => form!(simd_dp::asimdmisc, FSQRT_asimdmisc_R(q, sz, rn, rd)),
+        VecUn::Frintn => form!(simd_dp::asimdmisc, FRINTN_asimdmisc_R(q, sz, rn, rd)),
+        VecUn::Frintp => form!(simd_dp::asimdmisc, FRINTP_asimdmisc_R(q, sz, rn, rd)),
+        VecUn::Frintm => form!(simd_dp::asimdmisc, FRINTM_asimdmisc_R(q, sz, rn, rd)),
+        VecUn::Frintz => form!(simd_dp::asimdmisc, FRINTZ_asimdmisc_R(q, sz, rn, rd)),
+        VecUn::Fcvtzs => form!(simd_dp::asimdmisc, FCVTZS_asimdmisc_R(q, sz, rn, rd)),
+        VecUn::Fcvtzu => form!(simd_dp::asimdmisc, FCVTZU_asimdmisc_R(q, sz, rn, rd)),
+        VecUn::Scvtf => form!(simd_dp::asimdmisc, SCVTF_asimdmisc_R(q, sz, rn, rd)),
+        VecUn::Ucvtf => form!(simd_dp::asimdmisc, UCVTF_asimdmisc_R(q, sz, rn, rd)),
+        VecUn::Addv => form!(simd_dp::asimdall, ADDV_asimdall_only(q, size, rn, rd)),
+        VecUn::Umaxv => form!(simd_dp::asimdall, UMAXV_asimdall_only(q, size, rn, rd)),
+        VecUn::Uminv => form!(simd_dp::asimdall, UMINV_asimdall_only(q, size, rn, rd)),
+    }
+}
+
+/// How a saturating narrow treats its source and destination sign.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum VecNarrow {
+    /// `sqxtn`: signed lanes saturated into a narrower signed type.
+    Signed,
+    /// `sqxtun`: signed lanes saturated into a narrower unsigned type.
+    SignedToUnsigned,
+    /// `uqxtn`: unsigned lanes saturated into a narrower unsigned type.
+    Unsigned,
+}
+
+/// `sqxtn`/`sqxtun`/`uqxtn` (low, `high == false`) or the `…2` high-half forms: a saturating
+/// narrow from `from`'s lanes (`H`, `S` or `D`) into half their size. The `size` field counts
+/// the source width above 16 bits.
+pub const fn vec_narrow(kind: VecNarrow, high: bool, from: VecElem, rd: Fpr, rn: Fpr) -> Result<u32, EmitError> {
+    let size = match from {
+        VecElem::H => 0,
+        VecElem::S => 1,
+        VecElem::D => 2,
+        VecElem::B => return Err(EmitError::Immediate),
+    };
+    let (q, rn, rd) = (high as u32, rn.code(), rd.code());
+    Ok(match kind {
+        VecNarrow::Signed => form!(simd_dp::asimdmisc, SQXTN_asimdmisc_N(q, size, rn, rd)),
+        VecNarrow::SignedToUnsigned => form!(simd_dp::asimdmisc, SQXTUN_asimdmisc_N(q, size, rn, rd)),
+        VecNarrow::Unsigned => form!(simd_dp::asimdmisc, UQXTN_asimdmisc_N(q, size, rn, rd)),
+    })
+}
+
+/// `smull`/`umull` (low, `high == false`) or `smull2`/`umull2`: widening multiply of `from`'s
+/// lanes (`B`, `H` or `S`) into twice their size.
+pub const fn vec_wide(signed: bool, high: bool, from: VecElem, rd: Fpr, rn: Fpr, rm: Fpr) -> Result<u32, EmitError> {
+    if matches!(from, VecElem::D) {
+        return Err(EmitError::Immediate);
+    }
+    let (q, size) = (high as u32, from.log2());
+    Ok(if signed {
+        form!(simd_dp::asimddiff, SMULL_asimddiff_L(q, size, rm.code(), rn.code(), rd.code()))
+    } else {
+        form!(simd_dp::asimddiff, UMULL_asimddiff_L(q, size, rm.code(), rn.code(), rd.code()))
+    })
+}
+
+/// `f32x4.demote_f64x2_zero` (`fcvtn`) or `f64x2.promote_low_f32x4` (`fcvtl`), each moving the
+/// low half and zeroing the rest.
+pub const fn fcvt_half(narrow: bool, rd: Fpr, rn: Fpr) -> u32 {
+    if narrow {
+        form!(simd_dp::asimdmisc, FCVTN_asimdmisc_N(0, 1, rn.code(), rd.code()))
+    } else {
+        form!(simd_dp::asimdmisc, FCVTL_asimdmisc_L(0, 1, rn.code(), rd.code()))
+    }
+}
+
+/// An immediate shift-by-vector operation: `vd.<T> = vn.<T> op #amount`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum VecShiftImm {
+    /// `shl` (left).
+    Shl,
+    /// `sshr` (arithmetic right).
+    Sshr,
+    /// `ushr` (logical right).
+    Ushr,
+}
+
+/// `op vd.<T>, vn.<T>, #amount`. A left shift takes `0..<lane bits>`; the right shifts take
+/// `1..=<lane bits>` (their `immh:immb` field counts down from twice the lane width).
+pub const fn vec_shift_imm(op: VecShiftImm, elem: VecElem, q: bool, rd: Fpr, rn: Fpr, amount: u32) -> Result<u32, EmitError> {
+    let bits = 8 << elem.log2();
+    let value = match op {
+        VecShiftImm::Shl => bits + amount,
+        VecShiftImm::Sshr | VecShiftImm::Ushr => 2 * bits - amount,
+    };
+    // A left shift takes `0..bits`; the right shifts also accept a full-width shift.
+    let limit = if matches!(op, VecShiftImm::Shl) { bits - 1 } else { bits };
+    if amount > limit {
+        return Err(EmitError::Immediate);
+    }
+    let (q, immh, immb) = (q as u32, value >> 3, value & 7);
+    let (rn, rd) = (rn.code(), rd.code());
+    Ok(match op {
+        VecShiftImm::Shl => form!(simd_dp::asimdshf, SHL_asimdshf_R(q, immh, immb, rn, rd)),
+        VecShiftImm::Sshr => form!(simd_dp::asimdshf, SSHR_asimdshf_R(q, immh, immb, rn, rd)),
+        VecShiftImm::Ushr => form!(simd_dp::asimdshf, USHR_asimdshf_R(q, immh, immb, rn, rd)),
+    })
+}
+
+/// `tbl vd.16b, {vn.16b, …}, vm.16b` with a table of `count` (1 or 2) consecutive registers
+/// starting at `rn`. Bytes whose index is outside the table become zero.
+pub const fn tbl(count: u32, rd: Fpr, rn: Fpr, rm: Fpr) -> Result<u32, EmitError> {
+    let (rn, rd, rm) = (rn.code(), rd.code(), rm.code());
+    match count {
+        1 => Ok(form!(simd_dp::asimdtbl, TBL_asimdtbl_L1_1(1, rm, rn, rd))),
+        2 => Ok(form!(simd_dp::asimdtbl, TBL_asimdtbl_L2_2(1, rm, rn, rd))),
+        _ => Err(EmitError::Immediate),
+    }
 }
 
 // -------------------------------------------------------------------------------------------

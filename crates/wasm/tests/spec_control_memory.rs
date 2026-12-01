@@ -598,8 +598,8 @@ fn every_load_width_and_sign_aligned_and_unaligned() {
                 let want = expected_load(name, &mem_bytes(&inst, addr + offset, width));
                 let got = call(&inst, &export, &[v32(addr as i32)]);
                 assert_eq!(
-                    got.map(|r| r[0].to_raw()),
-                    Ok(want.to_raw()),
+                    got.map(|r| r[0].to_bits()),
+                    Ok(want.to_bits()),
                     "{export} at {addr}"
                 );
             }
@@ -639,7 +639,7 @@ fn every_store_width_with_exact_footprint() {
                 let at = addr + offset;
                 let bytes = mem_bytes(&inst, 90, 32);
                 let written = &bytes[at - 90..at - 90 + width];
-                assert_eq!(written, &val.to_raw().to_le_bytes()[..width], "{export} at {addr}");
+                assert_eq!(written, &val.to_bits().to_le_bytes()[..width], "{export} at {addr}");
                 assert!(bytes[..at - 90].iter().all(|&b| b == 0xEE), "{export} wrote below {at}");
                 assert!(bytes[at - 90 + width..].iter().all(|&b| b == 0xEE), "{export} wrote past its width");
             }

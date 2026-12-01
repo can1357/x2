@@ -36,14 +36,14 @@ pub use self::table::Table;
 pub use self::vmctx::{HostCallback, HostCaller, HostFuncEntry, HostTrap, TableEntry, VmCtx, WasmVal};
 
 use self::helpers::InstanceRuntime;
-use self::vmctx::ImportFunc;
+use self::vmctx::{ImportFunc, low_word};
 use crate::compile;
 use crate::decode::decode_module;
 use crate::trap::{self, WasmTrampolineFn};
 use crate::types::{
     ArchFeatures, CompileError, CompiledArtifact, DataMode, ElemItem, ElemMode, ElemSegment, Export,
     ExportKind, FuncType, GlobalType, Import, ImportKind, InitExpr, Limits, LinkError, Module,
-    TargetArch, Trap, TrapCode, ValidatedModule, WasmError,
+    TargetArch, Trap, TrapCode, ValidatedModule, WasmError, raw_words,
 };
 use crate::validate::validate_module;
 use crate::wasi::{self, WasiCtx};
@@ -372,7 +372,7 @@ impl CompiledModule {
 #[derive(Clone, Debug)]
 pub struct Global {
     ty: GlobalType,
-    cell: Rc<Cell<u64>>,
+    cell: Rc<Cell<u128>>,
 }
 
 impl Global {
@@ -390,7 +390,7 @@ impl Global {
         }
         Ok(Self {
             ty,
-            cell: Rc::new(Cell::new(val.to_raw())),
+            cell: Rc::new(Cell::new(val.to_bits())),
         })
     }
 
@@ -401,7 +401,7 @@ impl Global {
 
     /// The current value.
     pub fn get(&self) -> WasmVal {
-        WasmVal::from_raw(self.ty.val_type, self.cell.get())
+        WasmVal::from_bits(self.ty.val_type, self.cell.get())
     }
 
     /// Stores `val`.
@@ -419,12 +419,12 @@ impl Global {
                 val.val_type()
             )));
         }
-        self.cell.set(val.to_raw());
+        self.cell.set(val.to_bits());
         Ok(())
     }
 
-    /// The raw 64-bit value cell compiled code reads and writes.
-    pub fn as_ptr(&self) -> *mut u64 {
+    /// The 16-byte value cell compiled code reads and writes (layout: [`VmCtx::globals`]).
+    pub fn as_ptr(&self) -> *mut u128 {
         self.cell.as_ptr()
     }
 }
@@ -614,16 +614,17 @@ pub struct Instance {
 }
 
 /// Evaluates a constant expression against a runtime whose function records and globals
-/// (at least those the expression may reference) are in place.
-fn eval_const(expr: InitExpr, rt: &InstanceRuntime) -> u64 {
+/// (at least those the expression may reference) are in place, to the bit pattern of its
+/// value ([`WasmVal::to_bits`]).
+fn eval_const(expr: InitExpr, rt: &InstanceRuntime) -> u128 {
     match expr {
-        InitExpr::I32Const(v) => u64::from(v as u32),
-        InitExpr::I64Const(v) => v as u64,
-        InitExpr::F32Const(bits) => u64::from(bits),
-        InitExpr::F64Const(bits) => bits,
-        InitExpr::V128Const(bytes) => u128::from_le_bytes(bytes) as u64, // SIMD-PLACEHOLDER
+        InitExpr::I32Const(v) => WasmVal::I32(v).to_bits(),
+        InitExpr::I64Const(v) => WasmVal::I64(v).to_bits(),
+        InitExpr::F32Const(bits) => u128::from(bits),
+        InitExpr::F64Const(bits) => u128::from(bits),
+        InitExpr::V128Const(bytes) => u128::from_le_bytes(bytes),
         InitExpr::RefNull(_) => 0,
-        InitExpr::RefFunc(func_idx) => func_handle(rt, func_idx),
+        InitExpr::RefFunc(func_idx) => u128::from(func_handle(rt, func_idx)),
         InitExpr::GlobalGet(global_idx) => rt
             .owned_globals
             .get(global_idx as usize)
@@ -647,7 +648,7 @@ fn elem_entries(segment: &ElemSegment, rt: &InstanceRuntime) -> Box<[TableEntry]
         .map(|item| {
             let raw = match *item {
                 ElemItem::FuncIdx(func_idx) => func_handle(rt, func_idx),
-                ElemItem::Expr(expr) => eval_const(expr, rt),
+                ElemItem::Expr(expr) => low_word(eval_const(expr, rt)),
             };
             // SAFETY: a non-zero funcref is the handle of one of `rt`'s records (or one held by
             // an imported global, alive while its instance is), so it addresses a live record.
@@ -1194,20 +1195,18 @@ fn invoke_wasm(
     host_state: *mut c_void,
 ) -> Result<Vec<WasmVal>, WasmError> {
     check_args(ty, args)?;
-    let slot_count = ty.params.len().max(ty.results.len());
-    let mut buf = vec![0u64; slot_count + 1];
-    for (slot, arg) in buf.iter_mut().zip(args) {
-        *slot = arg.to_raw();
-    }
-    // Export trampoline contract: the callee's entry follows the argument/result slots.
-    buf[slot_count] = code_ptr.addr() as u64;
+    let word_count = raw_words(&ty.params).max(raw_words(&ty.results));
+    let mut buf = vec![0u64; word_count + 1];
+    WasmVal::write_words(args, &mut buf);
+    // Export trampoline contract: the callee's entry follows the argument/result words.
+    buf[word_count] = code_ptr.addr() as u64;
     let mut saved = Vec::new();
     enter_host_state(owner, host_state, &mut saved);
     // SAFETY: `owner.vmctx` is the synced context of a live instance (the caller keeps it
     // alive) and no reference to its runtime is held here. `trampoline` is that instance's
     // module's trampoline for `ty`, `code_ptr` one of its functions of type `ty` (or an
-    // import's of the same type), and `buf` holds `max(params, results) + 1` slots as the
-    // trampoline contract requires.
+    // import's of the same type), and `buf` holds `max(raw_words(params),
+    // raw_words(results)) + 1` words as the trampoline contract requires.
     let outcome = unsafe { trap::enter_wasm(owner.vmctx, trampoline, buf.as_mut_ptr()) };
     for (vmctx, prev_state) in saved.into_iter().rev() {
         // SAFETY: every saved context belongs to an instance kept alive by `owner`.
@@ -1216,12 +1215,7 @@ fn invoke_wasm(
         }
     }
     outcome?;
-    Ok(ty
-        .results
-        .iter()
-        .zip(&buf)
-        .map(|(&ty, &raw)| WasmVal::from_raw(ty, raw))
-        .collect())
+    Ok(WasmVal::read_words(&ty.results, &buf))
 }
 
 /// Prepares `inner` and every instance it imports `WebAssembly` functions from (transitively)
@@ -1245,5 +1239,80 @@ fn enter_host_state(inner: &InstanceInner, host_state: *mut c_void, saved: &mut 
         if let ExportedFunc::Wasm(func) = func {
             enter_host_state(&func.owner, host_state, saved);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_builder::ModuleBuilder;
+    use crate::types::ValType;
+
+    const V128_TYPE: GlobalType = GlobalType {
+        val_type: ValType::V128,
+        mutable: false,
+    };
+
+    fn instantiate(builder: &ModuleBuilder, imports: &Imports) -> Instance {
+        let module = Engine::new().compile(&builder.build()).expect("compile");
+        Instance::new(&module, imports).expect("instantiate")
+    }
+
+    /// The bytes of a global's cell, as compiled code sees them.
+    fn cell_bytes(global: &Global) -> [u8; 16] {
+        // SAFETY: the cell is alive (held by `global`) and nothing writes it meanwhile.
+        unsafe { *global.as_ptr() }.to_le_bytes()
+    }
+
+    #[test]
+    fn global_cells_hold_v128_and_keep_scalars_in_their_low_bytes() {
+        let bytes: [u8; 16] = core::array::from_fn(|i| u8::try_from(i * 17).expect("byte"));
+        let mut b = ModuleBuilder::new();
+        let constant = b.global(ValType::V128, false, InitExpr::V128Const(bytes));
+        let mutable = b.global(ValType::V128, true, InitExpr::V128Const([0; 16]));
+        let int = b.global(ValType::I32, true, InitExpr::I32Const(-2));
+        let float = b.global(ValType::F64, false, InitExpr::F64Const(1.5f64.to_bits()));
+        b.export_global("constant", constant)
+            .export_global("mutable", mutable)
+            .export_global("int", int)
+            .export_global("float", float);
+        let inst = instantiate(&b, &Imports::new());
+
+        let constant = inst.global("constant").expect("constant");
+        assert_eq!(constant.get(), WasmVal::V128(u128::from_le_bytes(bytes)));
+        assert_eq!(cell_bytes(&constant), bytes);
+
+        let mutable = inst.global("mutable").expect("mutable");
+        assert_eq!(mutable.get(), WasmVal::V128(0));
+        mutable.set(WasmVal::V128(u128::MAX - 7)).expect("set v128");
+        assert_eq!(inst.global_get("mutable").expect("mutable"), WasmVal::V128(u128::MAX - 7));
+        assert!(mutable.set(WasmVal::I64(1)).is_err(), "wrong type");
+
+        let int = inst.global("int").expect("int");
+        assert_eq!(int.get(), WasmVal::I32(-2));
+        assert_eq!(cell_bytes(&int)[..4], (-2i32).to_le_bytes());
+        assert_eq!(cell_bytes(&int)[4..], [0; 12]);
+        let float = inst.global("float").expect("float");
+        assert_eq!(float.get(), WasmVal::F64(1.5));
+        assert_eq!(cell_bytes(&float)[..8], 1.5f64.to_le_bytes());
+        assert_eq!(int.as_ptr().addr() % 16, 0, "cells are 16-byte aligned");
+    }
+
+    #[test]
+    fn imported_v128_global_initialises_a_defined_one() {
+        let value = 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210;
+        let mut b = ModuleBuilder::new();
+        let imported = b.import_global("env", "v", ValType::V128, false);
+        let copy = b.global(ValType::V128, false, InitExpr::GlobalGet(imported));
+        b.export_global("copy", copy).export_global("imported", imported);
+        let host = Global::new(V128_TYPE, WasmVal::V128(value)).expect("v128 global");
+        let mut imports = Imports::new();
+        imports.define("env", "v", ExternVal::Global(host.clone()));
+        let inst = instantiate(&b, &imports);
+
+        assert_eq!(inst.global_get("copy").expect("copy"), WasmVal::V128(value));
+        let reexported = inst.global("imported").expect("imported");
+        assert_eq!(reexported.as_ptr(), host.as_ptr(), "imports share the host's cell");
+        assert!(Global::new(V128_TYPE, WasmVal::F64(0.0)).is_err(), "wrong type");
     }
 }

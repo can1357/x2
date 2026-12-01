@@ -408,6 +408,172 @@ def fp():
     return out
 
 
+ELEMS = ["b", "h", "s", "d"]
+ARRANGEMENTS = {"b": "16b", "h": "8h", "s": "4s", "d": "2d"}
+
+
+def simd():
+    out = []
+    for (t, n) in [(0, 1), (31, 30), (7, "sp")]:
+        base = x(n) if n != "sp" else "sp"
+        for op in ["ldr", "str"]:
+            for off in ["", ", #16", ", #65520"]:
+                out.append("%s q%d, [%s%s]" % (op, t, base, off))
+            for off in ["#-256", "#255", "#-16"]:
+                out.append("%s q%d, [%s, %s]" % ("ldur" if op == "ldr" else "stur", t, base, off))
+            out.append("%s q%d, [%s, #-32]!" % (op, t, base))
+            out.append("%s q%d, [%s], #48" % (op, t, base))
+            out.append("%s q%d, [%s, x2]" % (op, t, base))
+            out.append("%s q%d, [%s, w3, uxtw]" % (op, t, base))
+            out.append("%s q%d, [%s, x4, lsl #4]" % (op, t, base))
+    for off in ["#0", "#16", "#-1048576", "#1048572"]:
+        out.append("ldr q9, %s" % off)
+    for (d, n) in [(0, 1), (31, 30), (16, 16)]:
+        out.append("mov v%d.16b, v%d.16b" % (d, n))
+    for imm in ["0", "0xff", "0xff00ff00ff00ff00", "0xffffffffffffffff"]:
+        for d in [0, 31]:
+            out.append("movi v%d.2d, #%s" % (d, imm))
+    for imm in ["0x0", "0x1", "0x80", "0xff", "0x5a"]:
+        out.append("movi v12.16b, #%s" % imm)
+    for e in ELEMS:
+        arr = ARRANGEMENTS[e]
+        lanes = 16 // (1 << ELEMS.index(e))
+        gp = "x" if e == "d" else "w"
+        for (d, n) in [(0, 1), (31, 30)]:
+            out.append("dup v%d.%s, %s%d" % (d, arr, gp, n))
+            out.append("dup v%d.%s, %szr" % (d, arr, gp))
+            for i in [0, lanes - 1]:
+                out.append("dup v%d.%s, v%d.%s[%d]" % (d, arr, n, e, i))
+                out.append("mov %s%d, v%d.%s[%d]" % (e, d, n, e, i))
+                out.append("mov v%d.%s[%d], %s%d" % (d, e, i, gp, n))
+                out.append("mov v%d.%s[%d], v%d.%s[%d]" % (d, e, i, n, e, lanes - 1 - i))
+                umov = "mov" if e in "sd" else "umov"
+                out.append("%s %s%d, v%d.%s[%d]" % (umov, gp, d % 31, n, e, i))
+                if e != "d":
+                    out.append("smov x%d, v%d.%s[%d]" % (d % 31, n, e, i))
+                if e in "bh":
+                    out.append("smov w%d, v%d.%s[%d]" % (d % 31, n, e, i))
+        for (t, n) in [(0, "x1"), (31, "sp"), (5, "x30")]:
+            out.append("ld1r { v%d.%s }, [%s]" % (t, arr, n))
+            for i in [0, 1, lanes - 1]:
+                out.append("ld1 { v%d.%s }[%d], [%s]" % (t, e, i, n))
+                out.append("st1 { v%d.%s }[%d], [%s]" % (t, e, i, n))
+    for (src, dst) in [("8b", "8h"), ("4h", "4s"), ("2s", "2d")]:
+        for (d, n) in [(0, 1), (31, 30)]:
+            out.append("sxtl v%d.%s, v%d.%s" % (d, dst, n, src))
+            out.append("uxtl v%d.%s, v%d.%s" % (d, dst, n, src))
+    return out
+
+
+def simd_ops():
+    """The three- and two-register forms, immediate shifts and `tbl` of the vector backend."""
+    return [
+        "add v0.16b, v1.16b, v2.16b",
+        "add v3.8h, v4.8h, v5.8h",
+        "sub v6.4s, v7.4s, v16.4s",
+        "sub v17.2d, v18.2d, v19.2d",
+        "mul v0.8h, v1.8h, v2.8h",
+        "mul v0.4s, v1.4s, v2.4s",
+        "mla v0.4s, v1.4s, v2.4s",
+        "and v0.16b, v1.16b, v2.16b",
+        "bic v0.16b, v1.16b, v2.16b",
+        "orr v0.16b, v1.16b, v2.16b",
+        "eor v0.16b, v1.16b, v2.16b",
+        "bsl v0.16b, v1.16b, v2.16b",
+        "cmgt v0.16b, v1.16b, v2.16b",
+        "cmgt v0.4s, v1.4s, v2.4s",
+        "cmge v0.2d, v1.2d, v2.2d",
+        "cmeq v0.8h, v1.8h, v2.8h",
+        "cmhi v0.4s, v1.4s, v2.4s",
+        "cmhs v0.16b, v1.16b, v2.16b",
+        "sqadd v0.8h, v1.8h, v2.8h",
+        "uqadd v0.16b, v1.16b, v2.16b",
+        "sqsub v0.4s, v1.4s, v2.4s",
+        "uqsub v0.8h, v1.8h, v2.8h",
+        "smax v0.4s, v1.4s, v2.4s",
+        "smin v0.16b, v1.16b, v2.16b",
+        "umax v0.8h, v1.8h, v2.8h",
+        "umin v0.4s, v1.4s, v2.4s",
+        "urhadd v0.16b, v1.16b, v2.16b",
+        "sqrdmulh v0.8h, v1.8h, v2.8h",
+        "sshl v0.8h, v1.8h, v2.8h",
+        "ushl v0.4s, v1.4s, v2.4s",
+        "addp v0.4s, v1.4s, v2.4s",
+        "addp v0.16b, v1.16b, v2.16b",
+        "uzp1 v0.4s, v1.4s, v2.4s",
+        "uzp2 v0.2d, v1.2d, v2.2d",
+        "fadd v0.4s, v1.4s, v2.4s",
+        "fadd v0.2d, v1.2d, v2.2d",
+        "fsub v0.4s, v1.4s, v2.4s",
+        "fmul v0.2d, v1.2d, v2.2d",
+        "fdiv v0.4s, v1.4s, v2.4s",
+        "fmax v0.2d, v1.2d, v2.2d",
+        "fmin v0.4s, v1.4s, v2.4s",
+        "fcmgt v0.4s, v1.4s, v2.4s",
+        "fcmge v0.2d, v1.2d, v2.2d",
+        "fcmeq v0.4s, v1.4s, v2.4s",
+        "smull v0.8h, v1.8b, v2.8b",
+        "smull2 v0.8h, v1.16b, v2.16b",
+        "smull v0.4s, v1.4h, v2.4h",
+        "umull v0.2d, v1.2s, v2.2s",
+        "umull2 v0.4s, v1.8h, v2.8h",
+        "abs v0.16b, v1.16b",
+        "abs v0.2d, v1.2d",
+        "abs v0.8h, v1.8h",
+        "neg v0.4s, v1.4s",
+        "not v0.16b, v1.16b",
+        "cnt v0.16b, v1.16b",
+        "saddlp v0.8h, v1.16b",
+        "saddlp v0.4s, v1.8h",
+        "uaddlp v0.4s, v1.8h",
+        "sqxtn v0.8b, v1.8h",
+        "sqxtn2 v0.16b, v1.8h",
+        "sqxtn v0.4h, v1.4s",
+        "uqxtn v0.4h, v1.4s",
+        "sqxtun v0.8b, v1.8h",
+        "sqxtun2 v0.8h, v1.4s",
+        "uqxtn2 v0.8h, v1.4s",
+        "cmeq v0.16b, v1.16b, #0",
+        "cmeq v0.2d, v1.2d, #0",
+        "cmeq v0.4s, v1.4s, #0",
+        "fabs v0.4s, v1.4s",
+        "fabs v0.2d, v1.2d",
+        "fneg v0.4s, v1.4s",
+        "fsqrt v0.2d, v1.2d",
+        "frintn v0.4s, v1.4s",
+        "frintp v0.2d, v1.2d",
+        "frintm v0.4s, v1.4s",
+        "frintz v0.2d, v1.2d",
+        "fcvtzs v0.4s, v1.4s",
+        "fcvtzs v0.2d, v1.2d",
+        "fcvtzu v0.4s, v1.4s",
+        "scvtf v0.2d, v1.2d",
+        "scvtf v0.4s, v1.4s",
+        "ucvtf v0.2d, v1.2d",
+        "fcvtn v0.2s, v1.2d",
+        "fcvtl v0.2d, v1.2s",
+        "addv h0, v1.8h",
+        "addv s0, v1.4s",
+        "umaxv b0, v1.16b",
+        "uminv h0, v1.8h",
+        "uminv s0, v1.4s",
+        "ushr v0.16b, v1.16b, #7",
+        "ushr v0.8h, v1.8h, #15",
+        "ushr v0.4s, v1.4s, #31",
+        "ushr v0.2d, v1.2d, #63",
+        "sshr v0.4s, v1.4s, #3",
+        "shl v0.2d, v1.2d, #32",
+        "tbl v0.16b, {v1.16b}, v2.16b",
+        "tbl v0.16b, {v1.16b, v2.16b}, v3.16b",
+        "sxtl2 v0.8h, v1.16b",
+        "sxtl2 v0.4s, v1.8h",
+        "sxtl2 v0.2d, v1.4s",
+        "uxtl2 v0.8h, v1.16b",
+        "uxtl2 v0.4s, v1.8h",
+        "uxtl2 v0.2d, v1.4s",
+    ]
+
+
 GROUPS = [
     ("addsub_imm", addsub_imm),
     ("addsub_shifted", addsub_shifted),
@@ -423,6 +589,8 @@ GROUPS = [
     ("pairs", pairs),
     ("branches", branches),
     ("fp", fp),
+    ("simd", simd),
+    ("simd_ops", simd_ops),
 ]
 
 WORD = re.compile(r"^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s")

@@ -31,8 +31,8 @@ pub const FP_SCRATCH: Xmm = Xmm::XMM15;
 /// 15 bytes).
 const SCRATCH_BYTES: usize = 32;
 
-/// Bytes of one constant-pool entry: the 64-bit value twice, so 128-bit `andpd`/`xorpd`
-/// operands read a valid, 16-byte aligned `xmmword`.
+/// Bytes of one constant-pool entry: a 16-byte aligned `xmmword`, so 128-bit operands
+/// (`v128` constants, `andpd`/`xorpd` masks) can read it directly.
 const POOL_ENTRY_BYTES: usize = 16;
 
 /// A `rel32` displacement to resolve: the field's offset, the end of its instruction (what the
@@ -84,9 +84,14 @@ fn encode<R>(
     (value, start)
 }
 
-/// The 64-bit pattern holding `bits` in both 32-bit halves.
-const fn splat32(bits: u32) -> u64 {
-    ((bits as u64) << 32) | bits as u64
+/// The 128-bit pattern holding `bits` in all four 32-bit lanes.
+const fn splat32(bits: u32) -> u128 {
+    splat64(((bits as u64) << 32) | bits as u64)
+}
+
+/// The 128-bit pattern holding `bits` in both 64-bit lanes.
+pub const fn splat64(bits: u64) -> u128 {
+    ((bits as u128) << 64) | bits as u128
 }
 
 /// A forward x86-64 code buffer for one function at a time.
@@ -104,8 +109,8 @@ pub struct X64Buf {
     loop_back_edge: Option<LoopBackEdge>,
     /// Labels bound consecutively at the same tail position.
     tail_labels: Vec<Label>,
-    pool: Vec<(Label, u64)>,
-    pool_index: HashMap<u64, Label>,
+    pool: Vec<(Label, u128)>,
+    pool_index: HashMap<u128, Label>,
     jump_tables: Vec<X64JumpTable>,
     /// `(byte offset of the call instruction, defined function index)`.
     call_fixups: Vec<(usize, u32)>,
@@ -373,8 +378,8 @@ impl X64Buf {
         self.emit_rip(label, |e, mem| e.lea(Width::W64, dst, mem));
     }
 
-    /// The label of the 16-byte pool entry holding `bits` twice (deduplicated).
-    pub fn pool_label(&mut self, bits: u64) -> Label {
+    /// The label of the 16-byte pool entry holding `bits` (little-endian, deduplicated).
+    pub fn pool_label(&mut self, bits: u128) -> Label {
         if let Some(&label) = self.pool_index.get(&bits) {
             return label;
         }
@@ -386,7 +391,7 @@ impl X64Buf {
 
     /// `movsd dst, qword [rip + pool(bits)]`.
     pub fn movsd_rip_pool(&mut self, dst: Xmm, bits: u64) {
-        let label = self.pool_label(bits);
+        let label = self.pool_label(splat64(bits));
         self.emit_rip(label, |e, mem| e.movsd_rm(dst, mem));
     }
 
@@ -398,7 +403,7 @@ impl X64Buf {
 
     /// `op dst, xmmword [rip + pool]` with `bits` in both 64-bit lanes (`andpd`/`xorpd` masks).
     pub fn pd_rip_pool(&mut self, op: PdOp, dst: Xmm, bits: u64) {
-        let label = self.pool_label(bits);
+        let label = self.pool_label(splat64(bits));
         self.emit_rip(label, |e, mem| e.pd_rm(op, dst, mem));
     }
 
@@ -474,7 +479,6 @@ impl X64Buf {
             self.pad_to(POOL_ENTRY_BYTES);
             for (label, bits) in core::mem::take(&mut self.pool) {
                 self.bind_label(label);
-                self.bytes.extend_from_slice(&bits.to_le_bytes());
                 self.bytes.extend_from_slice(&bits.to_le_bytes());
             }
         }
@@ -637,17 +641,16 @@ mod tests {
         assert!(texts[3].starts_with("xorps xmm4"), "{}", texts[3]);
         let target = |i: usize| insns[i].1.target.unwrap() as usize;
         assert_eq!(target(0), target(4));
-        let read = |at: usize| u64::from_le_bytes(code[at..at + 8].try_into().unwrap());
+        let read = |at: usize| u128::from_le_bytes(code[at..at + 16].try_into().unwrap());
         for (i, expected) in [
-            (0, 1.5f64.to_bits()),
+            (0, splat64(1.5f64.to_bits())),
             (1, splat32(2.5f32.to_bits())),
-            (2, 0x7fff_ffff_ffff_ffff),
+            (2, splat64(0x7fff_ffff_ffff_ffff)),
             (3, splat32(0x8000_0000)),
         ] {
             let at = target(i);
             assert_eq!(at % 16, 0, "entry {i} misaligned");
             assert_eq!(read(at), expected);
-            assert_eq!(read(at + 8), expected);
         }
         assert_eq!(code.len() % 16, 0);
     }

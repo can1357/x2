@@ -4,7 +4,10 @@
 //
 // - Values convert as the JS API specifies: `i32` by `ToInt32`, `i64` to and from BigInt,
 //   `f32`/`f64` by `ToNumber`; `externref` passes any value; `funcref` is `null` or an opaque
-//   `wasm.FuncRef` read from a table or global.
+//   `wasm.FuncRef` read from a table or global. `v128` has no JS value: calling an exported
+//   function or a JS import whose signature has a `v128`, creating a `v128` `Global` from JS
+//   and reading or writing an exported `v128` global's `value` throw `TypeError`; a Number or
+//   BigInt given for a `v128` global import is a `LinkError`.
 // - `Memory.prototype.buffer` is the native zero-copy `ArrayBuffer` over the linear memory;
 //   growth (from JS, Python or the module itself) detaches it.
 // - `compile`/`instantiate` compile synchronously and settle their promises with the
@@ -22,7 +25,7 @@ import * as wasm from "py:wasm";
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
 type Dynamic = any;
 
-type ValueType = "i32" | "i64" | "f32" | "f64" | "externref" | "funcref";
+type ValueType = "i32" | "i64" | "f32" | "f64" | "v128" | "externref" | "funcref";
 type ExternKind = "function" | "table" | "memory" | "global";
 
 export class CompileError extends Error {
@@ -65,6 +68,7 @@ function valueType(name: unknown): ValueType {
 		case "i64":
 		case "f32":
 		case "f64":
+		case "v128":
 		case "externref":
 		case "funcref":
 			return name;
@@ -75,9 +79,16 @@ function valueType(name: unknown): ValueType {
 	}
 }
 
+/** The `TypeError` for a `v128` crossing the JS boundary, which the JS API forbids. */
+function v128Error(where: string): TypeError {
+	return new TypeError(`${where}: a v128 value cannot be passed to or from JavaScript`);
+}
+
 /** `ToWebAssemblyValue`. */
 function toWasm(type: ValueType, value: unknown): Dynamic {
 	switch (type) {
+		case "v128":
+			throw v128Error("WebAssembly");
 		case "i32":
 			return Number(value) | 0;
 		case "i64":
@@ -96,6 +107,7 @@ function toWasm(type: ValueType, value: unknown): Dynamic {
 
 /** `ToJSValue`. */
 function fromWasm(type: ValueType, value: Dynamic): unknown {
+	if (type === "v128") throw v128Error("WebAssembly");
 	return type === "i64" ? BigInt(value) : value;
 }
 
@@ -205,7 +217,9 @@ function moduleNative(module: unknown): Dynamic {
 function exportedFunction(func: Dynamic): Function {
 	const params: ValueType[] = [...func.params];
 	const results: ValueType[] = [...func.results];
+	const v128 = params.includes("v128") || results.includes("v128");
 	const call = (...args: unknown[]): unknown => {
+		if (v128) throw v128Error("WebAssembly exported function");
 		const converted = params.map((type, i) => toWasm(type, args[i]));
 		let result: Dynamic;
 		try {
@@ -223,6 +237,11 @@ function exportedFunction(func: Dynamic): Function {
 
 /** The native import for a JS function: converts arguments and results by the import type. */
 function hostFunction(fn: Function, params: ValueType[], results: ValueType[]): Function {
+	if (params.includes("v128") || results.includes("v128")) {
+		return (): never => {
+			throw v128Error("WebAssembly imported function");
+		};
+	}
 	return (...args: Dynamic[]): unknown => {
 		const result: Dynamic = fn(...args.map((value, i) => fromWasm(params[i], value)));
 		if (results.length === 0) return undefined;
@@ -258,6 +277,7 @@ function nativeImports(module: Module, importObject: unknown): Dynamic {
 			provided = typeof value === "object" && value !== null ? value[kNative] : undefined;
 			if (provided === undefined && kind === "global" && (typeof value === "number" || typeof value === "bigint")) {
 				const type = valueType(types[i]);
+				if (type === "v128") throw new LinkError(`import ${from}.${name}: a v128 global cannot be given a ${typeof value}`);
 				provided = new wasm.Global(type, toWasm(type, value), false);
 			}
 			if (provided === undefined) {
@@ -431,6 +451,7 @@ export class Global {
 				throw new TypeError("WebAssembly.Global: the descriptor must be an object");
 			}
 			const type = valueType(descriptor.value);
+			if (type === "v128") throw v128Error("WebAssembly.Global");
 			this.#type = type;
 			const initial =
 				value === undefined ? (type === "i64" ? 0n : type === "funcref" ? null : type === "externref" ? undefined : 0) : value;
@@ -439,10 +460,12 @@ export class Global {
 	}
 
 	get value(): unknown {
+		if (this.#type === "v128") throw v128Error("WebAssembly.Global");
 		return fromWasm(this.#type, this[kNative].value);
 	}
 
 	set value(value: unknown) {
+		if (this.#type === "v128") throw v128Error("WebAssembly.Global");
 		if (!this[kNative].mutable) throw new TypeError("WebAssembly.Global: cannot set the value of an immutable global");
 		this[kNative].value = toWasm(this.#type, value);
 	}

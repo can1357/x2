@@ -3,8 +3,8 @@
 //! The `jit` encoders are pure functions returning one instruction word, so [`Arm64Buf`]
 //! only appends words and keeps the bookkeeping a forward single-pass compiler needs:
 //! labels bound at word positions, fixups for every PC-relative instruction that names a label
-//! (`b`, `bl`, `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`, `adr`, literal loads), a deduplicated
-//! 64-bit literal pool and `br_table` jump tables. [`Arm64Buf::finish_function`] appends the
+//! (`b`, `bl`, `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`, `adr`, literal loads), deduplicated
+//! 128-bit and 64-bit literal pools and `br_table` jump tables. [`Arm64Buf::finish_function`] appends the
 //! jump tables and the pool after the code, resolves every fixup and returns the function's
 //! bytes plus its calls to other defined functions, which [`patch_module_calls`] resolves once
 //! every function has been placed in the module's code.
@@ -56,6 +56,8 @@ enum FixupKind {
     LiteralFp(Fpr),
     /// `ldr st, label`.
     LiteralFpS(Fpr),
+    /// `ldr qt, label`.
+    LiteralQ(Fpr),
 }
 
 /// A word that refers to a label.
@@ -90,6 +92,9 @@ pub struct Arm64Buf {
     fixups: Vec<Arm64Fixup>,
     pool: Vec<PoolEntry>,
     pool_index: HashMap<u64, Label>,
+    /// 16-byte literals (`v128` constants), placed 16-byte aligned before `pool`.
+    pool128: Vec<(Label, u128)>,
+    pool128_index: HashMap<u128, Label>,
     jump_tables: Vec<JumpTable>,
     /// `(word index, defined function index)` of each `bl` to another function.
     call_fixups: Vec<(usize, u32)>,
@@ -276,6 +281,11 @@ impl Arm64Buf {
         self.emit_fixup(enc::ldr_literal_fp_s(rt, 0), label, FixupKind::LiteralFpS(rt))
     }
 
+    /// `ldr qt` from the 16-byte literal at `label`.
+    pub fn ldr_literal_q(&mut self, rt: Fpr, label: Label) -> Result<(), CompileError> {
+        self.emit_fixup(enc::ldr_literal_q(rt, 0), label, FixupKind::LiteralQ(rt))
+    }
+
     // ---------------------------------------------------------------------------------------
     // Constants.
 
@@ -336,6 +346,35 @@ impl Arm64Buf {
         self.emit_res(enc::fmov_s_from_gpr(rd, SCRATCH0))
     }
 
+    /// Sets the 128-bit register `rd` to `bits` (lane 0 in the low bytes): `movi` for byte
+    /// masks repeated in both halves and for one repeated byte, the 64-bit loader when the
+    /// high half is zero (scalar writes clear it), else a 16-byte literal-pool load. May
+    /// clobber `x16`.
+    pub fn load_v128_const(&mut self, rd: Fpr, bits: u128) -> Result<(), CompileError> {
+        let (lo, hi) = (bits as u64, (bits >> 64) as u64);
+        if lo == hi && let Ok(word) = enc::movi_2d(rd, lo) {
+            self.words.push(word);
+            return Ok(());
+        }
+        let bytes = bits.to_le_bytes();
+        if bytes.iter().all(|&b| b == bytes[0]) {
+            self.words.push(enc::movi_16b(rd, bytes[0]));
+            return Ok(());
+        }
+        if hi == 0 {
+            return self.load_f64_const(rd, lo);
+        }
+        let label = if let Some(&label) = self.pool128_index.get(&bits) {
+            label
+        } else {
+            let label = self.new_label();
+            self.pool128.push((label, bits));
+            self.pool128_index.insert(bits, label);
+            label
+        };
+        self.ldr_literal_q(rd, label)
+    }
+
     /// Indirect jump through a table of `targets` indexed by the 32-bit value in `idx_reg`
     /// (already clamped to `targets.len() - 1` by the caller):
     ///
@@ -392,6 +431,7 @@ impl Arm64Buf {
             FixupKind::Literal(kind, rt) => enc::ldr_literal(kind, rt, offset),
             FixupKind::LiteralFp(rt) => enc::ldr_literal_fp(rt, offset),
             FixupKind::LiteralFpS(rt) => enc::ldr_literal_fp_s(rt, offset),
+            FixupKind::LiteralQ(rt) => enc::ldr_literal_q(rt, offset),
         };
         res.map_err(|error| self.emit_error(error))
     }
@@ -446,7 +486,7 @@ impl Arm64Buf {
         let new_end = self.words.len() + rotations.len();
         // Unbound references here are jump tables or literals. Include the pool's alignment
         // word in the upper bound, and skip the optimization if insertion might overflow.
-        let upper = new_end + self.pool.len() * 2 + 1
+        let upper = new_end + self.pool128.len() * 4 + 3 + self.pool.len() * 2 + 1
             + self.jump_tables.iter().map(|t| t.targets.len()).sum::<usize>();
         for fixup in &self.fixups {
             let at = shift_word(fixup.at);
@@ -525,7 +565,7 @@ impl Arm64Buf {
         Ok(())
     }
 
-    /// Completes the function: appends the jump tables and the 8-byte aligned literal pool,
+    /// Completes the function: appends the jump tables and the aligned literal pools,
     /// resolves every label reference, pads with `nop` to a multiple of 16 bytes, and returns
     /// the bytes plus the calls to other defined functions (byte offsets relative to the
     /// function start). The buffer is then empty and ready for the next function.
@@ -539,7 +579,18 @@ impl Arm64Buf {
                 self.words.push(0);
             }
         }
-        // Literal pool, 8-byte aligned (functions start 16-byte aligned).
+        // 16-byte literals first, 16-byte aligned (functions start 16-byte aligned), which
+        // keeps the 8-byte pool after them aligned too.
+        if !self.pool128.is_empty() {
+            while self.words.len() % 4 != 0 {
+                self.words.push(enc::NOP);
+            }
+            for (label, bits) in core::mem::take(&mut self.pool128) {
+                self.bind_label(label);
+                self.words.extend((0..4).map(|i| (bits >> (32 * i)) as u32));
+            }
+        }
+        // Literal pool, 8-byte aligned.
         if !self.pool.is_empty() {
             if self.words.len() % 2 != 0 {
                 self.words.push(enc::NOP);
@@ -577,6 +628,7 @@ impl Arm64Buf {
         self.words.clear();
         self.labels.clear();
         self.pool_index.clear();
+        self.pool128_index.clear();
         Ok((bytes, calls))
     }
 }

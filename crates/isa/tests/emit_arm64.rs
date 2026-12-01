@@ -184,8 +184,8 @@ fn operands(text: &str) -> Vec<&str> {
     let mut start = 0;
     for (index, ch) in text.char_indices() {
         match ch {
-            '[' => depth += 1,
-            ']' => depth -= 1,
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth -= 1,
             ',' if depth == 0 => {
                 out.push(text[start..index].trim());
                 start = index + 1;
@@ -369,6 +369,204 @@ const FP_INT: [(&str, FpInt); 10] = [
     ("fcvtau", FpInt::Fcvtau),
 ];
 
+/// The element size named by a lane (`v3.s[1]`), scalar (`s3`) or arrangement (`v3.4s`) suffix.
+fn elem(text: &str) -> R<VecElem> {
+    let suffix = text.rsplit('.').next().unwrap_or(text);
+    let name = suffix.trim_start_matches(|c: char| c.is_ascii_digit());
+    match name.chars().next() {
+        Some('b') => Ok(VecElem::B),
+        Some('h') => Ok(VecElem::H),
+        Some('s') => Ok(VecElem::S),
+        Some('d') => Ok(VecElem::D),
+        _ => Err(format!("no element size in {text}")),
+    }
+}
+
+/// The lane index of `v3.s[1]` or `{ v3.s }[1]`.
+fn lane_index(text: &str) -> R<u32> {
+    text.rsplit_once('[')
+        .and_then(|(_, rest)| rest.strip_suffix(']'))
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| format!("no lane index in {text}"))
+}
+
+/// A scalar SIMD register `b3`/`h3`/`s3`/`d3`/`q3`.
+fn sreg(text: &str) -> R<Fpr> {
+    text.get(1..)
+        .and_then(|n| n.parse().ok())
+        .and_then(Fpr::d)
+        .ok_or_else(|| format!("not a scalar SIMD register: {text}"))
+}
+
+/// The register of a single-register list `{ v3.4s }`.
+fn list_reg(text: &str) -> R<Fpr> {
+    let inner = text.trim_start_matches("{ ");
+    vreg(inner.split_whitespace().next().unwrap_or(inner))
+}
+
+/// The 128-bit forms (`q` registers, vector lanes); `None` for every other line.
+fn encode_simd(mnemonic: &str, ops: &[&str]) -> Option<R<u32>> {
+    let first = *ops.first()?;
+    let vector = first.starts_with('v') || first.starts_with('{');
+    // The arrangement after the register name (`v3.4s`); only the 128-bit forms name one.
+    let arr = first.rsplit('.').next().unwrap_or_default();
+    let word = match mnemonic {
+        "ldr" | "str" | "ldur" | "stur" if first.starts_with('q') => (|| {
+            let rt = sreg(first)?;
+            if !ops[1].starts_with('[') {
+                return enc(ldr_literal_q(rt, imm(ops[1])?));
+            }
+            let op = if mnemonic.starts_with("ld") { FpMem::Ldr } else { FpMem::Str };
+            enc(ldst_q(op, rt, address(&ops[1..], 16, mnemonic.contains("ur"))?))
+        })(),
+        "mov" if arr == "16b" => (|| Ok(mov_16b(vreg(first)?, vreg(ops[1])?)))(),
+        "movi" if arr == "2d" => (|| enc(movi_2d(vreg(first)?, imm(ops[1])? as u64)))(),
+        "movi" if arr == "16b" => (|| {
+            let imm8 = u8::try_from(imm(ops[1])?).map_err(|_| "bad movi byte".to_string())?;
+            Ok(movi_16b(vreg(first)?, imm8))
+        })(),
+        "dup" if vector && ops[1].starts_with('v') => {
+            (|| enc(dup_lane(elem(ops[1])?, vreg(first)?, vreg(ops[1])?, lane_index(ops[1])?)))()
+        }
+        "dup" if vector => (|| enc(dup_gpr(elem(first)?, vreg(first)?, reg(ops[1])?)))(),
+        "mov" if vector && ops[1].starts_with('v') => (|| {
+            let e = elem(first)?;
+            enc(ins_lane(e, vreg(first)?, lane_index(first)?, vreg(ops[1])?, lane_index(ops[1])?))
+        })(),
+        "mov" if vector => (|| enc(ins_gpr(elem(first)?, vreg(first)?, lane_index(first)?, reg(ops[1])?)))(),
+        "mov" if ops[1].starts_with('v') && first.starts_with(['b', 'h', 's', 'd']) => {
+            (|| enc(mov_lane_scalar(elem(ops[1])?, sreg(first)?, vreg(ops[1])?, lane_index(ops[1])?)))()
+        }
+        "umov" | "mov" if ops[1].starts_with('v') => {
+            (|| enc(umov(elem(ops[1])?, reg(first)?, vreg(ops[1])?, lane_index(ops[1])?)))()
+        }
+        "smov" => (|| {
+            let (w, rd) = gpr(first)?;
+            enc(smov(elem(ops[1])?, w, rd, vreg(ops[1])?, lane_index(ops[1])?))
+        })(),
+        "ld1r" => (|| enc(ld1r(elem(first)?, list_reg(first)?, reg(ops[1].trim_matches(['[', ']']))?)))(),
+        "ld1" | "st1" => (|| {
+            let base = reg(ops[1].trim_matches(['[', ']']))?;
+            let rt = list_reg(first)?;
+            let e = elem(first.split_whitespace().nth(1).unwrap_or(first))?;
+            enc(ldst1_lane(mnemonic == "st1", e, rt, lane_index(first)?, base))
+        })(),
+            _ => return None,
+    };
+    Some(word)
+}
+
+/// The lane shape of an arrangement (`v3.16b`, `v3.4s`) or scalar lane (`h0`): the element
+/// size and whether the register is the full 128 bits.
+fn arrangement(text: &str) -> R<(VecElem, bool)> {
+    let elem = elem(text)?;
+    let suffix = text.rsplit('.').next().unwrap_or(text);
+    let digits = suffix.len() - suffix.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let q = matches!(
+        (&suffix[..digits], elem),
+        ("16", VecElem::B) | ("8", VecElem::H) | ("4", VecElem::S) | ("2", VecElem::D)
+    );
+    Ok((elem, q))
+}
+
+/// A vector or scalar SIMD register: `v3.16b`, `q3`, `d3`, `s3`, `h3`, `b3`.
+fn vec_reg(text: &str) -> R<Fpr> {
+    let body = text.trim_start_matches('v');
+    let digits = body.split('.').next().unwrap_or(body);
+    let digits = digits.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    let n: u8 = digits.parse().map_err(|_| format!("not a vector register: {text}"))?;
+    Fpr::d(n).ok_or_else(|| format!("bad vector register {text}"))
+}
+
+/// The three- and two-register vector forms, the immediate shifts and `tbl`.
+fn encode_vector(mnemonic: &str, ops: &[&str]) -> Option<R<u32>> {
+    // Several mnemonics are shared with the scalar encodings (`add`, `fadd`, `mul`, `and`);
+    // claim only the lines whose operands are vector registers, which are `vN` except for the
+    // lane reductions' scalar destination (`addv h0, v1.8h`).
+    let first = *ops.first()?;
+    let scalar_dest = matches!(mnemonic, "addv" | "umaxv" | "uminv")
+        && matches!(first.as_bytes().first(), Some(b'b' | b'h' | b's' | b'd'));
+    if !first.starts_with('v') && !scalar_dest {
+        return None;
+    }
+    let wide = mnemonic.strip_suffix('2').unwrap_or(mnemonic);
+    let high = mnemonic.ends_with('2');
+    if matches!(wide, "smull" | "umull") {
+        return Some((|| {
+            let (from, _) = arrangement(ops[1])?;
+            enc(vec_wide(wide == "smull", high, from, vec_reg(ops[0])?, vec_reg(ops[1])?, vec_reg(ops[2])?))
+        })());
+    }
+    if matches!(wide, "sqxtn" | "sqxtun" | "uqxtn") {
+        let kind = match wide {
+            "sqxtn" => VecNarrow::Signed,
+            "sqxtun" => VecNarrow::SignedToUnsigned,
+            _ => VecNarrow::Unsigned,
+        };
+        return Some((|| {
+            let (from, _) = arrangement(ops[1])?;
+            enc(vec_narrow(kind, high, from, vec_reg(ops[0])?, vec_reg(ops[1])?))
+        })());
+    }
+    if matches!(wide, "sxtl" | "uxtl") {
+        return Some((|| {
+            let (from, _) = arrangement(ops[1])?;
+            enc(xtl(wide.starts_with('s'), high, from, vec_reg(ops[0])?, vec_reg(ops[1])?))
+        })());
+    }
+    if mnemonic == "fcvtn" || mnemonic == "fcvtl" {
+        return Some((|| Ok(fcvt_half(mnemonic == "fcvtn", vec_reg(ops[0])?, vec_reg(ops[1])?)))());
+    }
+    if matches!(mnemonic, "shl" | "sshr" | "ushr") {
+        return Some((|| {
+            let (elem, q) = arrangement(ops[0])?;
+            let op = match mnemonic {
+                "shl" => VecShiftImm::Shl,
+                "sshr" => VecShiftImm::Sshr,
+                _ => VecShiftImm::Ushr,
+            };
+            enc(vec_shift_imm(op, elem, q, vec_reg(ops[0])?, vec_reg(ops[1])?, uimm(ops[2])?))
+        })());
+    }
+    if mnemonic == "tbl" {
+        return Some((|| {
+            let inner = ops[1].trim_matches(['{', '}', ' ']);
+            let mut regs = inner.split(',');
+            let base = vec_reg(regs.next().unwrap_or(inner).trim())?;
+            let count = 1 + u32::try_from(regs.count()).map_err(|_| "too many table registers")?;
+            enc(tbl(count, vec_reg(ops[0])?, base, vec_reg(ops[2])?))
+        })());
+    }
+    if let Some(op) = VecBin::ALL.into_iter().find(|op| op.name() == mnemonic) {
+        return Some((|| {
+            let (elem, q) = arrangement(ops[0])?;
+            // `cmeq ... #0` is the two-register zero comparison.
+            if op == VecBin::Cmeq && ops.get(2) == Some(&"#0") {
+                return Ok(vec_un(VecUn::CmeqZero, elem, q, vec_reg(ops[0])?, vec_reg(ops[1])?));
+            }
+            Ok(vec_bin(op, elem, q, vec_reg(ops[0])?, vec_reg(ops[1])?, vec_reg(ops[2])?))
+        })());
+    }
+    if let Some(op) = VecUn::ALL.into_iter().find(|op| op.name() == wide) {
+        return Some((|| {
+            let (elem, q) = arrangement(ops[0])?;
+            let (source, full) = arrangement(ops[1])?;
+            // The pairwise-add-long forms take the source lane size; the reductions and `addv`
+            // the source's register width.
+            let elem = match op {
+                VecUn::Saddlp | VecUn::Uaddlp => source,
+                _ => elem,
+            };
+            let q = match op {
+                VecUn::Addv | VecUn::Umaxv | VecUn::Uminv => full,
+                _ => q || high,
+            };
+            Ok(vec_un(op, elem, q, vec_reg(ops[0])?, vec_reg(ops[1])?))
+        })());
+    }
+    None
+}
+
 fn lookup<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
     table
         .iter()
@@ -384,6 +582,12 @@ fn lookup<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
 fn encode(line: &str) -> R<u32> {
     let (mnemonic, rest) = line.split_once(' ').unwrap_or((line, ""));
     let ops = operands(rest);
+    if let Some(word) = encode_simd(mnemonic, &ops) {
+        return word;
+    }
+    if let Some(word) = encode_vector(mnemonic, &ops) {
+        return word;
+    }
     if let Some(op) = addsub_op(mnemonic) {
         let (w, rd) = gpr(ops[0])?;
         let rn = reg(ops[1])?;

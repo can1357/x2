@@ -34,6 +34,10 @@ pub enum Operand {
     Lane(u8, char, u8),
     /// Consecutive vector registers in braces (numbers wrap from 31 to 0).
     List(u8, &'static str, u8),
+    /// One element of a single-register list, for example `{ v2.s }[3]`.
+    LaneList(u8, char, u8),
+    /// A `tbl` table: `count` consecutive 16-byte registers from `first`.
+    Table(u8, u8),
     /// Signed immediate or PC-relative byte displacement.
     Imm(i64),
     /// Unsigned decimal immediate, including full-width MOV constants.
@@ -105,6 +109,14 @@ impl fmt::Display for Operand {
                     write!(f, "v{}.{arrangement}", first.wrapping_add(i) & 31)?;
                 }
                 f.write_str(" }")
+            }
+            Self::LaneList(n, element, index) => write!(f, "{{ v{n}.{element} }}[{index}]"),
+            Self::Table(first, count) => {
+                for i in 0..count {
+                    f.write_str(if i == 0 { "{" } else { ", " })?;
+                    write!(f, "v{}.16b", first.wrapping_add(i) & 31)?;
+                }
+                f.write_str("}")
             }
             Self::Imm(n) => write!(f, "#{n}"),
             Self::UInt(n) => write!(f, "#{n}"),

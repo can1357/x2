@@ -47,6 +47,7 @@ use ::wasm::{
 };
 use abi::Value;
 use gc::Tracer;
+use num_bigint::BigInt;
 use objects::buffer::{
     self, BufferAccess, BufferExport, BufferFlags, BufferLease, BufferProcs, ExportCounter,
 };
@@ -350,6 +351,7 @@ fn val_type_arg(rt: &mut Rt, value: Value) -> PyResult<ValType> {
         "f64" => ValType::F64,
         "funcref" | "anyfunc" => ValType::FuncRef,
         "externref" => ValType::ExternRef,
+        "v128" => ValType::V128,
         _ => {
             return Err(rt.raise(
                 Exc::ValueError,
@@ -474,8 +476,10 @@ fn funcref_handle(rt: &mut Rt, value: Value) -> PyResult<Option<u64>> {
 }
 
 /// Converts a Python value to a `WebAssembly` value of type `ty`: `i32` takes ints in
-/// `-2**31 .. 2**32` (wrapping the unsigned half), `i64` ints in `-2**63 .. 2**64`, floats
-/// take floats and ints, references `None`, an object (`externref`) or a `wasm.FuncRef`.
+/// `-2**31 .. 2**32` (wrapping the unsigned half), `i64` ints in `-2**63 .. 2**64`, `v128`
+/// ints in `-2**127 .. 2**128` (its 16 bytes little-endian, negatives in two's complement),
+/// floats take floats and ints, references `None`, an object (`externref`) or a
+/// `wasm.FuncRef`.
 fn to_wasm(rt: &mut Rt, value: Value, ty: ValType) -> PyResult<WasmVal> {
     Ok(match ty {
         ValType::I32 => {
@@ -501,12 +505,23 @@ fn to_wasm(rt: &mut Rt, value: Value, ty: ValType) -> PyResult<WasmVal> {
         ValType::F64 => WasmVal::F64(number::as_f64(rt, value)?),
         ValType::ExternRef => WasmVal::ExternRef(extern_handle(rt, value)?),
         ValType::FuncRef => WasmVal::FuncRef(funcref_handle(rt, value)?),
-        ValType::V128 => return Err(rt.raise(Exc::TypeError, "SIMD-PLACEHOLDER")),
+        ValType::V128 => {
+            let index = number::index(rt, value)?;
+            let bits = int::with_big(index, |big| {
+                u128::try_from(big)
+                    .ok()
+                    .or_else(|| i128::try_from(big).ok().map(i128::cast_unsigned))
+            });
+            match bits {
+                Some(bits) => WasmVal::V128(bits),
+                None => return Err(rt.raise(Exc::OverflowError, "int out of range for wasm v128")),
+            }
+        }
     })
 }
 
-/// Converts a `WebAssembly` value to Python; a non-null `funcref` becomes a `wasm.FuncRef`
-/// that keeps `owner` alive.
+/// Converts a `WebAssembly` value to Python; a `v128` becomes the unsigned int of its 16
+/// bytes read little-endian, a non-null `funcref` a `wasm.FuncRef` that keeps `owner` alive.
 fn to_python(rt: &mut Rt, value: WasmVal, owner: Value) -> PyResult<Value> {
     Ok(match value {
         WasmVal::I32(number) => small_int(i64::from(number)),
@@ -520,7 +535,12 @@ fn to_python(rt: &mut Rt, value: WasmVal, owner: Value) -> PyResult<Value> {
             let class = registered(rt, &FUNCREF_TYPE);
             return native::alloc(rt, class, PyWasmFuncRef { handle, owner });
         }
-        WasmVal::V128(_) => return Err(rt.raise(Exc::TypeError, "SIMD-PLACEHOLDER")),
+        WasmVal::V128(bits) => {
+            return match i128::try_from(bits) {
+                Ok(number) => int::from_i128(rt, number),
+                Err(_) => int::from_big(rt, BigInt::from(bits)),
+            };
+        }
     })
 }
 
@@ -1615,7 +1635,7 @@ fn table_get(rt: &mut Rt, this: Value, index: Value) -> PyResult<Value> {
     let Ok(entry) = entry else {
         return Err(rt.raise(Exc::IndexError, "wasm table index out of range"));
     };
-    to_python(rt, WasmVal::from_raw(elem, entry.to_raw()), this)
+    to_python(rt, WasmVal::from_bits(elem, u128::from(entry.to_raw())), this)
 }
 
 fn table_set(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {

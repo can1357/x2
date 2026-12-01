@@ -6,7 +6,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use wasm::test_builder::ModuleBuilder;
-use wasm::types::{MemArg, Op, ValType};
+use wasm::types::{InitExpr, MemArg, Op, SimdOp, ValType};
 
 const I32: ValType = ValType::I32;
 const WORD: MemArg = MemArg {
@@ -2739,6 +2739,82 @@ fn typescript_wasm_python_triad() {
     let script = s.write("triad.ts", format!("{CHECK}{TRIAD_TS}"));
     let (stdout, _) = run_ok(&[], &script);
     assert_eq!(stdout, "triad ok 2\n");
+}
+
+/// Imports `env.vec: (v128) -> ()`; exports `id: (v128) -> v128`, `call_vec()` (calls
+/// `vec`), `plain() -> i32` and the immutable `v128` global `g`.
+fn v128_module() -> Vec<u8> {
+    let mut m = ModuleBuilder::new();
+    let vec = m.import_func("env", "vec", &[ValType::V128], &[]);
+    let id = m.func(&[ValType::V128], &[ValType::V128], |f| {
+        f.local_get(0);
+    });
+    m.export_func("id", id);
+    let call_vec = m.func(&[], &[], |f| {
+        f.op(Op::Simd(SimdOp::V128Const([7; 16]))).call(vec);
+    });
+    m.export_func("call_vec", call_vec);
+    let plain = m.func(&[], &[I32], |f| {
+        f.i32_const(7);
+    });
+    m.export_func("plain", plain);
+    let g = m.global(ValType::V128, false, InitExpr::V128Const([1; 16]));
+    m.export_global("g", g);
+    m.build()
+}
+
+/// Imports the immutable `v128` global `env.g`; exports `ok() -> i32`.
+fn v128_global_import_module() -> Vec<u8> {
+    let mut m = ModuleBuilder::new();
+    m.import_global("env", "g", ValType::V128, false);
+    let ok = m.func(&[], &[I32], |f| {
+        f.i32_const(1);
+    });
+    m.export_func("ok", ok);
+    m.build()
+}
+
+const V128_JS: &str = r#"
+function throwsType(fn, label) {
+    try { fn(); } catch (e) { check(e instanceof TypeError, label + ": " + e); return; }
+    throw new Error(label + " did not throw");
+}
+check(WebAssembly.validate(V128_BYTES), "validate a SIMD module");
+let called = false;
+const ex = new WebAssembly.Instance(new WebAssembly.Module(V128_BYTES), { env: { vec: () => { called = true; } } }).exports;
+check(ex.plain() === 7, "plain export");
+throwsType(() => ex.id(0), "export with a v128 signature");
+throwsType(() => ex.call_vec(), "JS import with a v128 signature");
+check(!called, "the JS import never ran");
+throwsType(() => ex.g.value, "v128 global get");
+throwsType(() => ex.g.valueOf(), "v128 global valueOf");
+throwsType(() => { ex.g.value = 1; }, "v128 global set");
+throwsType(() => new WebAssembly.Global({ value: "v128" }), "v128 Global from JS");
+throwsType(() => new WebAssembly.Global({ value: "v128", mutable: true }, 0), "v128 Global from JS with a value");
+const importer = new WebAssembly.Module(IMPORTER_BYTES);
+try {
+    new WebAssembly.Instance(importer, { env: { g: 1 } });
+    throw new Error("a Number for a v128 global import linked");
+} catch (e) {
+    check(e instanceof WebAssembly.LinkError, "Number for a v128 global import: " + e);
+}
+check(new WebAssembly.Instance(importer, { env: { g: ex.g } }).exports.ok() === 1, "exported v128 global as an import");
+WebAssembly.compile(V128_BYTES).then((m) => console.log("v128 ok", m instanceof WebAssembly.Module));
+"#;
+
+#[test]
+fn javascript_webassembly_keeps_v128_out_of_js() {
+    let s = Scratch::new("js_wasm_v128");
+    let script = s.write(
+        "v128.js",
+        format!(
+            "{CHECK}const V128_BYTES = new Uint8Array({:?});\nconst IMPORTER_BYTES = new Uint8Array({:?});\n{V128_JS}",
+            v128_module(),
+            v128_global_import_module(),
+        ),
+    );
+    let (stdout, _) = run_ok(&[], &script);
+    assert_eq!(stdout, "v128 ok true\n");
 }
 
 #[test]

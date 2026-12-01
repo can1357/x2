@@ -12,28 +12,34 @@
 //! expression register pool excludes those homes.
 //!
 //! Internal calling convention: integer and reference parameters in `rdi`, `rsi`, `rdx`,
-//! `rcx`, `r8`, `r9`, float parameters in `xmm0`-`xmm7` (each class counted separately), the
-//! rest in order on the stack at `[rsp + 8k]`. Results travel in `rax`/`rdx` and
-//! `xmm0`/`xmm1` when there are at most two of each class, otherwise every result is stored to
-//! the caller-provided buffer whose address is in `r10`. An `i32` value always has its upper
-//! 32 bits clear in a register, and every 8-byte frame slot written for an `i32` or `f32`
-//! value holds it zero-extended; 32-bit values are read back with 32-bit loads.
+//! `rcx`, `r8`, `r9`, float and `v128` parameters in `xmm0`-`xmm7` (each class counted
+//! separately), the rest in order on the stack at `[rsp + 8k]` (a `v128` takes two words, low
+//! word first). Results travel in `rax`/`rdx` and `xmm0`/`xmm1` when there are at most two of
+//! each class, otherwise every result is stored to the caller-provided buffer whose address is
+//! in `r10`, at the word offsets of a raw value array. An `i32` value always has its upper
+//! 32 bits clear in a register, and every frame slot written for an `i32` or `f32` value holds
+//! it zero-extended; 32-bit values are read back with 32-bit loads.
 //!
-//! Every type of [`Module::types`] gets an export trampoline (`WasmTrampolineFn`):
-//! `args_and_results[0..P]` hold the parameters, `args_and_results[max(P, R)]` the code address
-//! of the function to call, and the results are written back to `args_and_results[0..R]`.
+//! Raw value arrays (trampoline arguments, return and host-call buffers) put value `i` at word
+//! `raw_words(types[..i])`. Every type of [`Module::types`] gets an export trampoline
+//! (`WasmTrampolineFn`): `args_and_results` holds the parameters, word
+//! `max(raw_words(params), raw_words(results))` the code address of the function to call, and
+//! the results are written back from word 0.
 //!
 //! Host imports go through `RuntimeHelpers::call_host(current vmctx, callee_ctx as u32, buf)`;
 //! host `call_indirect` targets through `call_host(entry.vmctx, entry.is_host - 1, buf)`, with
-//! `buf = [u64; max(P, R)]` in the caller's frame.
+//! `buf = [u64; max(raw_words(params), raw_words(results))]` in the caller's frame.
+//!
+//! `v128` values need SSE4.1 (which implies SSSE3); they live in whole XMM registers and in the
+//! 16-byte slots of wide frames, and move with `movaps` / `movups`.
 
 use isa::x64::{
-    Alu, Cond, Emitter, Ext, FpCmp, Gpr, Mem, Parity, PdOp, PsOp, Round, Scale, Shift, ShiftX, SseOp, Width, Xmm,
-    fp_branch,
+    Alu, Cond, Emitter, Ext, FpCmp, Gpr, Mem, Parity, PdOp, PsOp, RegMem, Round, Scale, Shift, ShiftX, Sse41,
+    SseOp, Width, Xmm, forms, fp_branch,
 };
 use isa::x64::CpuFeatures;
 
-use super::asm_x64::{FP_SCRATCH, SCRATCH, X64Buf, patch_module_calls};
+use super::asm_x64::{FP_SCRATCH, SCRATCH, X64Buf, patch_module_calls, splat64};
 use super::vstack::{
     ControlFrame, CtrlKind, FrameLayout, FrameShape, Label, LocalHome, LocalPlan, Move, RegPool,
     StackSlot, VStack, ValLoc, X64_ALLOCATABLE_FPRS, X64_ALLOCATABLE_GPRS,
@@ -53,8 +59,11 @@ use crate::runtime::vmctx::{
 };
 use crate::types::{
     ArchFeatures, BlockType, CompileError, CompiledArtifact, ExportKind, FuncType, MemArg, Module, Op,
-    TargetArch, TrapCode, ValType, ValidatedFunc, ValidatedModule,
+    TargetArch, TrapCode, ValType, ValidatedFunc, ValidatedModule, raw_words,
 };
+
+#[path = "x64_simd.rs"]
+mod simd;
 
 type CResult<T = ()> = Result<T, CompileError>;
 
@@ -71,7 +80,7 @@ const RET_BUF: Gpr = Gpr::R10;
 const ARG_GPRS: [Gpr; 6] = [Gpr::RDI, Gpr::RSI, Gpr::RDX, Gpr::RCX, Gpr::R8, Gpr::R9];
 /// Integer result registers, in order.
 const RET_GPRS: [Gpr; 2] = [Gpr::RAX, Gpr::RDX];
-/// Number of float parameter registers (`xmm0`-`xmm7`).
+/// Number of float and `v128` parameter registers (`xmm0`-`xmm7`).
 const NUM_ARG_XMMS: u8 = 8;
 
 /// Every SSE register, by encoding.
@@ -143,6 +152,14 @@ fn internal(message: &str) -> CompileError {
     }
 }
 
+/// The SSE4.1 capability every function using `v128` needs.
+fn simd_isa(cpu: CpuFeatures) -> CResult<Sse41> {
+    cpu.sse41().ok_or_else(|| CompileError::Unsupported {
+        func: None,
+        message: "WebAssembly SIMD requires SSE4.1".into(),
+    })
+}
+
 /// `v` as an `i32` displacement.
 fn disp(v: u64) -> CResult<i32> {
     i32::try_from(v).map_err(|_| internal("displacement out of range"))
@@ -153,34 +170,50 @@ fn disp(v: u64) -> CResult<i32> {
 enum ArgLoc {
     Gpr(Gpr),
     Xmm(Xmm),
-    /// Stack argument `k` (`[rsp + 8k]` at the call, `[rbp + 16 + 8k]` in the callee).
+    /// Stack argument word `k` (`[rsp + 8k]` at the call, `[rbp + 16 + 8k]` in the callee;
+    /// a `v128` takes words `k` and `k + 1`).
     Stack(u32),
 }
 
 /// Parameter locations in signature order.
 fn arg_locs(params: &[ValType]) -> impl Iterator<Item = ArgLoc> + Clone + '_ {
     params.iter().scan((0usize, 0u8, 0u32), |(gprs, fprs, stack), ty| {
-        Some(if ty.is_float() && *fprs < NUM_ARG_XMMS {
+        Some(if ty.in_fpr() && *fprs < NUM_ARG_XMMS {
             *fprs += 1;
             ArgLoc::Xmm(xr(*fprs - 1))
-        } else if !ty.is_float() && *gprs < ARG_GPRS.len() {
+        } else if !ty.in_fpr() && *gprs < ARG_GPRS.len() {
             *gprs += 1;
             ArgLoc::Gpr(ARG_GPRS[*gprs - 1])
         } else {
-            *stack += 1;
-            ArgLoc::Stack(*stack - 1)
+            let k = *stack;
+            *stack += ty.words() as u32;
+            ArgLoc::Stack(k)
         })
     })
 }
 
+/// Stack argument words of a call with `params`.
 fn stack_arg_words(params: &[ValType]) -> u32 {
-    arg_locs(params).filter(|loc| matches!(loc, ArgLoc::Stack(_))).count() as u32
+    arg_locs(params)
+        .zip(params)
+        .filter(|(loc, _)| matches!(loc, ArgLoc::Stack(_)))
+        .map(|(_, ty)| ty.words() as u32)
+        .sum()
+}
+
+/// The word index of each of `types` in a raw value array.
+fn raw_offsets(types: &[ValType]) -> impl Iterator<Item = usize> + Clone + '_ {
+    types.iter().scan(0, |words, ty| {
+        let at = *words;
+        *words += ty.words();
+        Some(at)
+    })
 }
 
 /// Whether `results` come back in registers (at most two of each class).
 fn fits_in_regs(results: &[ValType]) -> bool {
-    let floats = results.iter().filter(|ty| ty.is_float()).count();
-    floats <= 2 && results.len() - floats <= 2
+    let fprs = results.iter().filter(|ty| ty.in_fpr()).count();
+    fprs <= 2 && results.len() - fprs <= 2
 }
 
 /// Register locations of `results`, or `None` when they go through the return buffer.
@@ -193,7 +226,7 @@ fn ret_locs(results: &[ValType]) -> Option<Vec<ArgLoc>> {
         results
             .iter()
             .map(|ty| {
-                if ty.is_float() {
+                if ty.in_fpr() {
                     fprs += 1;
                     ArgLoc::Xmm(xr(fprs - 1))
                 } else {
@@ -271,6 +304,24 @@ fn epilogue(buf: &mut X64Buf) {
     buf.emit(|e| e.ret());
 }
 
+/// Loads the float or `v128` of `ty` at `mem` into `dst` (`movss`, `movsd` or `movups`).
+const fn load_xmm(e: &mut Emitter<'_>, ty: ValType, dst: Xmm, mem: Mem) {
+    match ty {
+        ValType::F32 => e.movss_rm(dst, mem),
+        ValType::V128 => forms::movups_xmm_xmmm128(e, dst, RegMem::Mem(mem)),
+        _ => e.movsd_rm(dst, mem),
+    }
+}
+
+/// Stores the `f64` (`movsd`) or `v128` (`movups`) of `ty` in `src` to `mem`.
+fn store_xmm(e: &mut Emitter<'_>, ty: ValType, mem: Mem, src: Xmm) {
+    if ty == ValType::V128 {
+        forms::movups_xmmm128_xmm(e, RegMem::Mem(mem), src);
+    } else {
+        e.movsd_mr(mem, src);
+    }
+}
+
 /// `cdq` / `cqo`: sign-extends `eax` / `rax` into `edx` / `rdx` before `idiv`.
 const fn sign_extend_rax(e: &mut Emitter<'_>, wide: bool) {
     if wide {
@@ -289,7 +340,7 @@ fn float_pool(buf: &mut X64Buf, single: bool, value: f64) -> Label {
     } else {
         value.to_bits()
     };
-    buf.pool_label(bits)
+    buf.pool_label(splat64(bits))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -373,8 +424,8 @@ pub fn compile_module(
 fn emit_trampoline(buf: &mut X64Buf, ty: &FuncType) -> CResult {
     let locs = arg_locs(&ty.params);
     let rets = ret_locs(&ty.results);
-    let slot_count = ty.params.len().max(ty.results.len()) as u64;
-    let ret_words = if rets.is_none() { ty.results.len() as u64 } else { 0 };
+    let slot_count = raw_words(&ty.params).max(raw_words(&ty.results)) as u64;
+    let ret_words = if rets.is_none() { raw_words(&ty.results) as u64 } else { 0 };
     let out_base = 8 * u64::from(stack_arg_words(&ty.params));
     let frame_size = disp((8 + out_base + 8 * ret_words).next_multiple_of(16))?;
     // `rbp`-relative offset of the return buffer (`rsp + out_base`).
@@ -387,20 +438,22 @@ fn emit_trampoline(buf: &mut X64Buf, ty: &FuncType) -> CResult {
     buf.emit(|e| e.mov_rr(Width::W64, args, Gpr::RSI));
     // Stack arguments first (through `rax`, which carries no parameter), then registers
     // (which may include `rsi`, the incoming pointer: `r11` keeps it).
-    for (i, (loc, &pty)) in locs.clone().zip(ty.params.iter()).enumerate() {
+    let params = locs.clone().zip(ty.params.iter().copied()).zip(raw_offsets(&ty.params));
+    for ((loc, pty), w) in params.clone() {
         if let ArgLoc::Stack(k) = loc {
-            let src = at(args, disp(8 * i as u64)?);
-            let dst = at(Gpr::RSP, disp(8 * u64::from(k))?);
-            buf.emit(|e| e.mov_rm(width(pty), Gpr::RAX, src));
-            buf.emit(|e| e.mov_mr(Width::W64, dst, Gpr::RAX));
+            for j in 0..pty.words() {
+                let src = at(args, disp(8 * (w + j) as u64)?);
+                let dst = at(Gpr::RSP, disp(8 * (u64::from(k) + j as u64))?);
+                buf.emit(|e| e.mov_rm(width(pty), Gpr::RAX, src));
+                buf.emit(|e| e.mov_mr(Width::W64, dst, Gpr::RAX));
+            }
         }
     }
-    for (i, (loc, &pty)) in locs.zip(ty.params.iter()).enumerate() {
-        let src = at(args, disp(8 * i as u64)?);
+    for ((loc, pty), w) in params {
+        let src = at(args, disp(8 * w as u64)?);
         match loc {
             ArgLoc::Gpr(r) => buf.emit(|e| e.mov_rm(width(pty), r, src)),
-            ArgLoc::Xmm(x) if pty == ValType::F32 => buf.emit(|e| e.movss_rm(x, src)),
-            ArgLoc::Xmm(x) => buf.emit(|e| e.movsd_rm(x, src)),
+            ArgLoc::Xmm(x) => buf.emit(|e| load_xmm(e, pty, x, src)),
             ArgLoc::Stack(_) => {}
         }
     }
@@ -414,8 +467,9 @@ fn emit_trampoline(buf: &mut X64Buf, ty: &FuncType) -> CResult {
     match rets {
         Some(locs) => {
             // Integer results first: `rax` then serves as scratch for the float ones.
-            for (i, (&loc, &rty)) in locs.iter().zip(ty.results.iter()).enumerate() {
-                let dst = at(args, disp(8 * i as u64)?);
+            let results = locs.iter().zip(ty.results.iter()).zip(raw_offsets(&ty.results));
+            for ((&loc, &rty), w) in results.clone() {
+                let dst = at(args, disp(8 * w as u64)?);
                 match loc {
                     ArgLoc::Gpr(r) => {
                         if rty == ValType::I32 {
@@ -426,24 +480,24 @@ fn emit_trampoline(buf: &mut X64Buf, ty: &FuncType) -> CResult {
                     ArgLoc::Xmm(_) | ArgLoc::Stack(_) => {}
                 }
             }
-            for (i, (&loc, &rty)) in locs.iter().zip(ty.results.iter()).enumerate() {
-                let dst = at(args, disp(8 * i as u64)?);
+            for ((&loc, &rty), w) in results {
+                let dst = at(args, disp(8 * w as u64)?);
                 match loc {
                     ArgLoc::Xmm(x) if rty == ValType::F32 => {
                         buf.emit(|e| e.movd_rx(Gpr::RAX, x));
                         buf.emit(|e| e.mov_mr(Width::W64, dst, Gpr::RAX));
                     }
-                    ArgLoc::Xmm(x) => buf.emit(|e| e.movsd_mr(dst, x)),
+                    ArgLoc::Xmm(x) => buf.emit(|e| store_xmm(e, rty, dst, x)),
                     ArgLoc::Gpr(_) | ArgLoc::Stack(_) => {}
                 }
             }
         }
         None => {
-            for (i, &rty) in ty.results.iter().enumerate() {
-                let src = frame(ret_buf + disp(8 * i as u64)?);
-                let dst = at(args, disp(8 * i as u64)?);
-                buf.emit(|e| e.mov_rm(width(rty), Gpr::RAX, src));
-                buf.emit(|e| e.mov_mr(Width::W64, dst, Gpr::RAX));
+            // The buffer has the raw array layout already.
+            for w in 0..raw_words(&ty.results) {
+                let off = disp(8 * w as u64)?;
+                buf.emit(|e| e.mov_rm(Width::W64, Gpr::RAX, frame(ret_buf + off)));
+                buf.emit(|e| e.mov_mr(Width::W64, at(args, off), Gpr::RAX));
             }
         }
     }
@@ -507,13 +561,14 @@ impl CallNeeds {
             };
             needs.has_calls = true;
             needs.stack_args = needs.stack_args.max(stack_arg_words(&ty.params));
-            let ret_words = if fits_in_regs(&ty.results) { 0 } else { ty.results.len() };
             let words = if may_switch {
                 needs.save_vmctx = true;
                 // A host callee exchanges every parameter and result through the buffer.
-                ret_words.max(ty.params.len()).max(ty.results.len())
+                raw_words(&ty.params).max(raw_words(&ty.results))
+            } else if fits_in_regs(&ty.results) {
+                0
             } else {
-                ret_words
+                raw_words(&ty.results)
             };
             needs.buf_words = needs.buf_words.max(
                 u32::try_from(words).map_err(|_| internal("too many call values"))?,
@@ -833,6 +888,9 @@ impl<'a> FuncCompiler<'a> {
         {
             return Err(internal("local types do not match the signature"));
         }
+        if vf.uses_v128 {
+            simd_isa(cpu)?;
+        }
         let needs = CallNeeds::scan(module, cpu, ops)?;
         let has_ret_buf = !fits_in_regs(&ty.results);
         let max_depth = vf
@@ -1029,6 +1087,7 @@ impl<'a> FuncCompiler<'a> {
         let num_params = ty.params.len() as u32;
         if layout.num_locals() > num_params {
             let mut zeroed_scratch = false;
+            let mut zeroed_fp_scratch = false;
             for i in num_params..layout.num_locals() {
                 match self.locals.home(&layout, i) {
                     LocalHome::Gpr(dst) => {
@@ -1038,6 +1097,13 @@ impl<'a> FuncCompiler<'a> {
                     LocalHome::Fpr(dst) => {
                         let dst = xr(dst);
                         self.buf.emit(|e| e.xorps_rr(dst, dst));
+                    }
+                    LocalHome::Stack(off) if self.local_types[i as usize] == ValType::V128 => {
+                        if !zeroed_fp_scratch {
+                            self.buf.emit(|e| e.xorps_rr(FP_SCRATCH, FP_SCRATCH));
+                            zeroed_fp_scratch = true;
+                        }
+                        self.buf.emit(|e| store_xmm(e, ValType::V128, frame(off), FP_SCRATCH));
                     }
                     LocalHome::Stack(off) => {
                         if !zeroed_scratch {
@@ -1070,9 +1136,9 @@ impl<'a> FuncCompiler<'a> {
             None => {
                 let slot = frame(self.vs.layout().ret_buf_slot_offset());
                 self.buf.emit(|e| e.mov_rm(Width::W64, Gpr::RAX, slot));
-                for (i, &ty) in results.iter().enumerate() {
+                for (i, (&ty, w)) in results.iter().zip(raw_offsets(results)).enumerate() {
                     let src = self.vs.stack_slot_loc(i);
-                    self.store(ty, src, at(Gpr::RAX, 8 * i as i32));
+                    self.store(ty, src, at(Gpr::RAX, 8 * w as i32));
                 }
             }
         }
@@ -1122,6 +1188,20 @@ impl<'a> FuncCompiler<'a> {
     // -----------------------------------------------------------------------------------------
     // Value transfers.
 
+    /// Where the `v128` at `loc` (a register, a local or a frame slot) can be read.
+    fn v128_operand(&self, loc: ValLoc) -> RegMem<Xmm> {
+        match loc {
+            ValLoc::Fpr(r) => RegMem::Reg(xr(r)),
+            ValLoc::Stack(off) => RegMem::Mem(frame(off)),
+            ValLoc::Local(idx) => match self.locals.home(self.vs.layout(), idx) {
+                LocalHome::Fpr(r) => RegMem::Reg(xr(r)),
+                LocalHome::Stack(off) => RegMem::Mem(frame(off)),
+                LocalHome::Gpr(_) => unreachable!("v128 local pinned in a GPR"),
+            },
+            _ => unreachable!("v128 operand in a GPR or a scalar constant"),
+        }
+    }
+
     /// Loads the value of `ty` at `loc` into the GPR `dst` (32-bit values zero-extended).
     fn load_gpr(&mut self, ty: ValType, loc: ValLoc, dst: Gpr) {
         let w = width(ty);
@@ -1156,8 +1236,16 @@ impl<'a> FuncCompiler<'a> {
         }
     }
 
-    /// Loads the float of `ty` at `loc` into `dst`.
+    /// Loads the float or `v128` of `ty` at `loc` into `dst`.
     fn load_fpr(&mut self, ty: ValType, loc: ValLoc, dst: Xmm) {
+        if ty == ValType::V128 {
+            match self.v128_operand(loc) {
+                RegMem::Reg(src) if src == dst => {}
+                RegMem::Reg(src) => self.buf.emit(|e| e.movaps_rr(dst, src)),
+                RegMem::Mem(mem) => self.buf.emit(|e| load_xmm(e, ty, dst, mem)),
+            }
+            return;
+        }
         let single = is32(ty);
         match loc {
             ValLoc::Fpr(r) => {
@@ -1209,9 +1297,21 @@ impl<'a> FuncCompiler<'a> {
         }
     }
 
-    /// Stores the value of `ty` at `loc` into the 8-byte slot `mem`, zero-extending 32-bit
-    /// values. May clobber `r11` (never part of `mem`).
+    /// Stores the value of `ty` at `loc` into the 8-byte slot (16 bytes for `v128`) `mem`,
+    /// zero-extending 32-bit values. May clobber `r11` (never part of `mem`) and `xmm15`.
     fn store(&mut self, ty: ValType, loc: ValLoc, mem: Mem) {
+        if ty == ValType::V128 {
+            let src = match self.v128_operand(loc) {
+                RegMem::Reg(src) => src,
+                RegMem::Mem(src) if src == mem => return,
+                RegMem::Mem(src) => {
+                    self.buf.emit(|e| load_xmm(e, ty, FP_SCRATCH, src));
+                    FP_SCRATCH
+                }
+            };
+            self.buf.emit(|e| store_xmm(e, ty, mem, src));
+            return;
+        }
         match loc {
             ValLoc::Gpr(r) => self.buf.emit(|e| e.mov_mr(Width::W64, mem, g(r))),
             ValLoc::Local(idx) => match self.locals.home(self.vs.layout(), idx) {
@@ -1229,7 +1329,7 @@ impl<'a> FuncCompiler<'a> {
                     self.buf.emit(|e| e.movd_rx(SCRATCH, xr(r)));
                     self.buf.emit(|e| e.mov_mr(Width::W64, mem, SCRATCH));
                 } else {
-                    self.buf.emit(|e| e.movsd_mr(mem, xr(r)));
+                    self.buf.emit(|e| store_xmm(e, ty, mem, xr(r)));
                 }
             }
             ValLoc::Stack(off) => {
@@ -1492,7 +1592,7 @@ impl<'a> FuncCompiler<'a> {
                     self.buf.emit(|e| e.load_imm(dst, u64::from(v), false));
                     gi += 1;
                 }
-                HArg::Slot(slot) if slot.ty.is_float() => {
+                HArg::Slot(slot) if slot.ty.in_fpr() => {
                     self.load_fpr(slot.ty, slot.loc, xr(fi));
                     fi += 1;
                 }
@@ -1507,7 +1607,7 @@ impl<'a> FuncCompiler<'a> {
             reload_mem_size(self.buf);
         }
         match ret {
-            Some(ty) if ty.is_float() => {
+            Some(ty) if ty.in_fpr() => {
                 let mv = self.vs.take_specific_fpr(0, None);
                 self.emit_move(mv);
                 self.push_fpr(ty, 0);
@@ -1838,7 +1938,7 @@ impl FuncCompiler<'_> {
                 // below cannot clobber scratch while it still holds a parallel-copy source.
                 let (slot, _) = pending.iter().flatten().find(|(s, _)| s.loc.is_reg()).unwrap();
                 let from = slot.loc;
-                let tmp = if slot.ty.is_float() {
+                let tmp = if slot.ty.in_fpr() {
                     ValLoc::Fpr(FP_SCRATCH.code())
                 } else {
                     ValLoc::Gpr(SCRATCH.code())
@@ -1868,8 +1968,8 @@ impl FuncCompiler<'_> {
     /// `r11`), `call_host`, then register-sized results back into their ABI registers so the
     /// code after the call is shared with the `WebAssembly` path.
     fn host_call(&mut self, ty: &FuncType, args: &[StackSlot], set_ctx: impl FnOnce(&mut X64Buf)) {
-        for (i, slot) in args.iter().enumerate() {
-            let dst = frame(self.out_buf + 8 * i as i32);
+        for (slot, w) in args.iter().zip(raw_offsets(&ty.params)) {
+            let dst = frame(self.out_buf + 8 * w as i32);
             self.store(slot.ty, slot.loc, dst);
         }
         set_ctx(&mut *self.buf);
@@ -1879,8 +1979,8 @@ impl FuncCompiler<'_> {
         // HostCaller can replace the allocation, rather than just growing it in place.
         reload_mem(self.buf);
         if let Some(locs) = ret_locs(&ty.results) {
-            for (i, (&loc, &rty)) in locs.iter().zip(ty.results.iter()).enumerate() {
-                let src = ValLoc::Stack(self.out_buf + 8 * i as i32);
+            for ((&loc, &rty), w) in locs.iter().zip(ty.results.iter()).zip(raw_offsets(&ty.results)) {
+                let src = ValLoc::Stack(self.out_buf + 8 * w as i32);
                 match loc {
                     ArgLoc::Gpr(r) => self.load_gpr(rty, src, r),
                     ArgLoc::Xmm(x) => self.load_fpr(rty, src, x),
@@ -2057,9 +2157,9 @@ impl FuncCompiler<'_> {
                 }
             }
             None => {
-                for (i, &rty) in ty.results.iter().enumerate() {
+                for (&rty, w) in ty.results.iter().zip(raw_offsets(&ty.results)) {
                     let own = self.vs.stack_slot_loc(self.vs.len());
-                    let src = ValLoc::Stack(self.out_buf + 8 * i as i32);
+                    let src = ValLoc::Stack(self.out_buf + 8 * w as i32);
                     self.transfer(rty, src, own);
                     self.vs.push(rty, own);
                 }
@@ -2730,7 +2830,7 @@ impl FuncCompiler<'_> {
                 self.buf.emit(|e| e.ucomisd_rm(a, mem));
             }
         } else if let Some(bits) = rhs.loc.const_bits() {
-            let label = self.buf.pool_label(if single { bits | bits << 32 } else { bits });
+            let label = self.buf.pool_label(splat64(if single { bits | bits << 32 } else { bits }));
             if single {
                 self.buf.emit_rip(label, |e, m| e.ucomiss_rm(a, m));
             } else {
@@ -2779,7 +2879,7 @@ impl FuncCompiler<'_> {
                 self.buf.emit(|e| e.sse_rm(op, d, mem));
             }
         } else if let Some(bits) = rhs.loc.const_bits() {
-            let label = self.buf.pool_label(if single { bits | bits << 32 } else { bits });
+            let label = self.buf.pool_label(splat64(if single { bits | bits << 32 } else { bits }));
             if single {
                 self.buf.emit_rip(label, |e, m| e.ss_rm(op, d, m));
             } else {
@@ -3314,8 +3414,7 @@ impl FuncCompiler<'_> {
         let cell = at(SCRATCH, 0);
         match loc {
             ValLoc::Gpr(r) => self.buf.emit(|e| e.mov_rm(width(ty), g(r), cell)),
-            ValLoc::Fpr(r) if ty == ValType::F32 => self.buf.emit(|e| e.movss_rm(xr(r), cell)),
-            ValLoc::Fpr(r) => self.buf.emit(|e| e.movsd_rm(xr(r), cell)),
+            ValLoc::Fpr(r) => self.buf.emit(|e| load_xmm(e, ty, xr(r), cell)),
             _ => return Err(internal("global register class")),
         }
         self.vs.push(ty, loc);
@@ -3324,11 +3423,11 @@ impl FuncCompiler<'_> {
 
     fn global_set(&mut self, idx: u32) -> CResult {
         let val = self.pop()?;
-        // The whole 64-bit cell is written, 32-bit values zero-extended.
+        // The whole 64-bit cell is written, 32-bit values zero-extended; a `v128` fills the
+        // 16-byte cell.
         let (src, temp) = match val.loc {
             ValLoc::Gpr(r) => (r, ValLoc::Gpr(r)),
-            ValLoc::Fpr(r) if val.ty == ValType::F64 => (r, ValLoc::Fpr(r)),
-            _ if val.ty == ValType::F64 => {
+            _ if matches!(val.ty, ValType::F64 | ValType::V128) => {
                 let r = self.fpr_of(val);
                 (r, ValLoc::Fpr(r))
             }
@@ -3342,7 +3441,7 @@ impl FuncCompiler<'_> {
         self.global_cell(idx)?;
         let cell = at(SCRATCH, 0);
         match temp {
-            ValLoc::Fpr(_) => self.buf.emit(|e| e.movsd_mr(cell, xr(src))),
+            ValLoc::Fpr(_) => self.buf.emit(|e| store_xmm(e, val.ty, cell, xr(src))),
             _ => self.buf.emit(|e| e.mov_mr(Width::W64, cell, g(src))),
         }
         self.vs.release_loc(temp);
@@ -3368,7 +3467,7 @@ impl FuncCompiler<'_> {
             let (keep, other) = if c as u32 != 0 { (a, b) } else { (b, a) };
             self.vs.release_loc(other.loc);
             // A frame-slot operand must move: the result lives one position lower.
-            if ty.is_float() {
+            if ty.in_fpr() {
                 let r = self.fpr_of(keep);
                 self.push_fpr(ty, r);
             } else {
@@ -3379,7 +3478,7 @@ impl FuncCompiler<'_> {
         }
         self.keep_flags = flags.is_some();
         let cond_true = flags.unwrap_or(Cond::Ne);
-        if ty.is_float() {
+        if ty.in_fpr() {
             let dst = self.fpr_of(a);
             let (src, temp) = self.float_rhs(b);
             if let Some(loc) = cond {
@@ -3790,7 +3889,7 @@ impl FuncCompiler<'_> {
             | Op::I64Extend8S
             | Op::I64Extend16S
             | Op::I64Extend32S => self.int_convert(op)?,
-            Op::Simd(_) => return Err(internal("SIMD-PLACEHOLDER")),
+            Op::Simd(op) => self.simd(op)?,
             Op::I32TruncF32S => self.trunc(Trunc::new(F32, I32, true, false))?,
             Op::I32TruncF32U => self.trunc(Trunc::new(F32, I32, false, false))?,
             Op::I32TruncF64S => self.trunc(Trunc::new(F64, I32, true, false))?,

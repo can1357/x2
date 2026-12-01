@@ -8,7 +8,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
-use core::ptr;
+use core::{ptr, slice};
 use std::rc::Rc;
 
 use crate::runtime::memory::LinearMemory;
@@ -17,7 +17,7 @@ use crate::runtime::vmctx::{
     HostCaller, HostFuncEntry, ImportFunc, RuntimeHelpers, TableDesc, TableEntry, VmCtx, WasmVal,
 };
 use crate::trap::wasm_raise_trap;
-use crate::types::TrapCode;
+use crate::types::{TrapCode, raw_words};
 
 /// Everything an instance's compiled code reaches at run time, owned in one place.
 ///
@@ -48,9 +48,9 @@ pub struct InstanceRuntime {
     /// Imported functions ([`VmCtx::imported_funcs`]).
     pub imported_funcs: Box<[ImportFunc]>,
     /// Pointer to each global's value cell, imports first ([`VmCtx::globals`]).
-    pub global_ptrs: Box<[*mut u64]>,
+    pub global_ptrs: Box<[*mut u128]>,
     /// Keeps every global cell (defined and imported) alive; `global_ptrs` point into them.
-    pub owned_globals: Vec<Rc<Cell<u64>>>,
+    pub owned_globals: Vec<Rc<Cell<u128>>>,
     /// Canonical signature id per type index ([`VmCtx::type_ids`]).
     pub type_ids: Box<[u32]>,
     /// The instance's context, pinned by its compiled code.
@@ -536,8 +536,9 @@ unsafe extern "C" fn ref_func(vmctx: *mut VmCtx, func_idx: u32) -> u64 {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// # Safety
-/// `vmctx` is the context of a live, synced [`InstanceRuntime`] and `args_and_results` holds
-/// `max(params, results)` slots of host function `host_idx`'s signature.
+/// `vmctx` is the context of a live, synced [`InstanceRuntime`] and `args_and_results` is a
+/// raw value array of `max(raw_words(params), raw_words(results))` words for host function
+/// `host_idx`'s signature.
 unsafe fn call_host_impl(vmctx: *mut VmCtx, host_idx: u32, args_and_results: *mut u64) -> HelperResult<()> {
     // Copy out what the call needs, then release the runtime: the host function may re-enter
     // `WebAssembly`, which takes its own references.
@@ -551,14 +552,13 @@ unsafe fn call_host_impl(vmctx: *mut VmCtx, host_idx: u32, args_and_results: *mu
             .ok_or(HOST_ERROR)?;
         (entry, rt.memories.first().cloned(), rt.vmctx.host_state)
     };
-    let params = &entry.ty.params;
     let result_types = &entry.ty.results;
-    let mut args = Vec::with_capacity(params.len());
-    for (i, &ty) in params.iter().enumerate() {
-        // SAFETY: the caller guarantees `params.len()` readable slots.
-        let raw = unsafe { *args_and_results.add(i) };
-        args.push(WasmVal::from_raw(ty, raw));
-    }
+    let args = {
+        let params = &entry.ty.params;
+        // SAFETY: the caller guarantees `raw_words(params)` readable words.
+        let words = unsafe { slice::from_raw_parts(args_and_results, raw_words(params)) };
+        WasmVal::read_words(params, words)
+    };
     let mut results: Vec<WasmVal> = result_types.iter().map(|&ty| WasmVal::default_for(ty)).collect();
     let outcome = {
         // Hand out memory 0 unless the embedder holds a borrow of it. No runtime code holds a
@@ -579,15 +579,13 @@ unsafe fn call_host_impl(vmctx: *mut VmCtx, host_idx: u32, args_and_results: *mu
     if let Err(failure) = outcome {
         return Err(failure.code_and_detail());
     }
-    for (i, (value, &ty)) in results.iter().zip(result_types.iter()).enumerate() {
-        if value.val_type() != ty {
-            return Err(HOST_ERROR);
-        }
-        // SAFETY: the caller guarantees `results.len()` writable slots.
-        unsafe {
-            *args_and_results.add(i) = value.to_raw();
-        }
+    if results.iter().zip(result_types.iter()).any(|(value, &ty)| value.val_type() != ty) {
+        return Err(HOST_ERROR);
     }
+    // SAFETY: the caller guarantees `raw_words(results)` writable words, and no reference into
+    // the buffer is live.
+    let words = unsafe { slice::from_raw_parts_mut(args_and_results, raw_words(result_types)) };
+    WasmVal::write_words(&results, words);
     drop(memory);
     // SAFETY: forwarded to the caller; the host function may have grown memories or tables.
     let rt = unsafe { runtime(vmctx) };
@@ -600,8 +598,9 @@ unsafe fn call_host_impl(vmctx: *mut VmCtx, host_idx: u32, args_and_results: *mu
 /// raw results there; a failure traps (after every Rust value of the call is dropped).
 ///
 /// # Safety
-/// `vmctx` is the context of a live, synced [`InstanceRuntime`] and `args_and_results` holds
-/// `max(params, results)` slots of the host function's signature; called from AOT code.
+/// `vmctx` is the context of a live, synced [`InstanceRuntime`] and `args_and_results` is a
+/// raw value array of `max(raw_words(params), raw_words(results))` words for the host
+/// function's signature; called from AOT code.
 unsafe extern "C" fn call_host(vmctx: *mut VmCtx, host_idx: u32, args_and_results: *mut u64) {
     // SAFETY: forwarded to the caller.
     let result = unsafe { call_host_impl(vmctx, host_idx, args_and_results) };

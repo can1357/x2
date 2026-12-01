@@ -1,6 +1,12 @@
 //! Scalar FP and Advanced SIMD data-processing forms in the x2 profile.
 
-use super::{COND, Instruction, Operand, arrangement, field, gpr, lane, list, scalar, vector};
+use super::{
+    COND, Instruction, Operand, arrangement, field, gpr, lane, scalar, vector,
+};
+use crate::arm64::{
+    Fpr, VecBin, VecElem, VecNarrow, VecShiftImm, VecUn, fcvt_half, vec_bin, vec_narrow,
+    vec_shift_imm, vec_un, vec_wide,
+};
 
 pub(super) fn decode(w: u32) -> Option<Instruction> {
     let rd = field(w, 0, 5);
@@ -137,6 +143,42 @@ fn simd(w: u32, rd: u32, rn: u32, rm: u32) -> Option<Instruction> {
     if w & 0xbfe0_fc00 == 0x2e60_1c00 {
         return Some(three("bsl", bytes));
     }
+    if w & 0xbfe0_fc00 == 0x0ea0_1c00 {
+        return Some(if rn == rm {
+            Instruction::new("mov", [vector(rd, bytes), vector(rn, bytes)])
+        } else {
+            three("orr", bytes)
+        });
+    }
+    if w & 0xbff8_fc00 == 0x0f00_e400 {
+        let imm8 = field(w, 16, 3) << 5 | field(w, 5, 5);
+        return Some(Instruction::new(
+            "movi",
+            [vector(rd, bytes), Operand::Hex(u64::from(imm8))],
+        ));
+    }
+    if w & 0x9f80_fc00 == 0x0f00_a400 && field(w, 19, 4) != 0 {
+        // SSHLL/USHLL: the highest set bit of immh selects the source size.
+        let immh = field(w, 19, 4);
+        let src = immh.ilog2();
+        let shift = field(w, 16, 7) - (8 << src);
+        let unsigned = field(w, 29, 1) != 0;
+        let name = match (unsigned, q, shift) {
+            (false, false, 0) => "sxtl",
+            (false, true, 0) => "sxtl2",
+            (true, false, 0) => "uxtl",
+            (true, true, 0) => "uxtl2",
+            (false, false, _) => "sshll",
+            (false, true, _) => "sshll2",
+            (true, false, _) => "ushll",
+            (true, true, _) => "ushll2",
+        };
+        let insn = Instruction::new(
+            name,
+            [vector(rd, arrangement(true, src + 1)?), vector(rn, arrangement(q, src)?)],
+        );
+        return Some(if shift == 0 { insn } else { insn.with(Operand::UInt(u64::from(shift))) });
+    }
     if w & 0xbfff_fc00 == 0x0e20_5800 {
         return Some(Instruction::new(
             "cnt",
@@ -191,20 +233,22 @@ fn simd(w: u32, rd: u32, rn: u32, rm: u32) -> Option<Instruction> {
         ));
     }
     if w & 0xbfe0_9c00 == 0x0e00_0000 {
-        let table = list(rn, "16b", 1 + field(w, 13, 2));
+        let table = Operand::Table(rn as u8, (1 + field(w, 13, 2)) as u8);
         return Some(Instruction::new(
             "tbl",
             [vector(rd, bytes), table, vector(rm, bytes)],
         ));
     }
-    if w & 0xfff8_fc00 == 0x2f00_e400 {
+    if w & 0xbff8_fc00 == 0x2f00_e400 {
         // Each immediate bit selects an entire byte, rather than a bit within Dd.
         let mask = field(w, 16, 3) << 5 | field(w, 5, 5);
         let value = (0..8).fold(0, |v, i| v | (u64::from(mask >> i & 1) * 0xff) << (8 * i));
-        return Some(Instruction::new(
-            "movi",
-            [scalar(rd, 'd'), Operand::Hex(value)],
-        ));
+        let dest = if q { vector(rd, "2d") } else { scalar(rd, 'd') };
+        return Some(Instruction::new("movi", [dest, Operand::Hex(value)]));
+    }
+    // The three- and two-register arithmetic forms.
+    if let Some(insn) = vector_ops(w) {
+        return Some(insn);
     }
     // Copy instructions encode element size in the lowest set bit of imm5,
     // and the lane number in the bits above that bit.
@@ -240,12 +284,225 @@ fn simd(w: u32, rd: u32, rn: u32, rm: u32) -> Option<Instruction> {
             [lane(rd, element, index), lane(rn, element, src)],
         ));
     }
-    if w & 0xffe0_fc00 == 0x0e00_3c00 && elem_size < 3 {
-        let name = if elem_size == 2 { "mov" } else { "umov" };
+    // UMOV: `w` for B/H/S, and `x` for S (with Q) and D.
+    if w & 0xbfe0_fc00 == 0x0e00_3c00 && (elem_size == 2 || (elem_size == 3) == q) {
+        let name = if elem_size >= 2 { "mov" } else { "umov" };
         return Some(Instruction::new(
             name,
-            [gpr(rd, false, false), lane(rn, element, index)],
+            [gpr(rd, q && elem_size >= 2, false), lane(rn, element, index)],
+        ));
+    }
+    if w & 0xbfe0_fc00 == 0x0e00_2c00 && elem_size < 2 + u32::from(q) {
+        return Some(Instruction::new(
+            "smov",
+            [gpr(rd, q, false), lane(rn, element, index)],
+        ));
+    }
+    if w & 0xffe0_fc00 == 0x4e00_1c00 {
+        return Some(Instruction::new(
+            "mov",
+            [lane(rd, element, index), gpr(rn, elem_size == 3, false)],
         ));
     }
     None
+}
+
+// -------------------------------------------------------------------------------------------
+// The vector operations the arm64 backend emits, decoded from the same tables the encoders
+// are built from.
+
+/// The three-register forms' operand fields: `Q`, `size`, `Rm`, `Rn`, `Rd`.
+const THREE_MASK: u32 = 0xbf20_fc00;
+/// The two-register forms' operand fields: `Q`, `size`, `Rn`, `Rd`.
+const TWO_MASK: u32 = 0xbf3f_fc00;
+/// The float forms, whose one-bit `sz` field leaves bit 23 to the opcode.
+const THREESZ_MASK: u32 = 0xbfa0_fc00;
+/// The same for the two-register float forms.
+const TWOSZ_MASK: u32 = 0xbfbf_fc00;
+/// The three-register forms whose bits 23-22 are opcode rather than a lane arrangement: the
+/// bitwise operations and the widening multiplies.
+const THREE_FIXED_MASK: u32 = 0xbfe0_fc00;
+/// The same for the two-register bitwise forms.
+const TWOF_MASK: u32 = 0xbfff_fc00;
+/// The narrow and half-precision conversions, whose two-bit `size`/`sz` field is part of the
+/// opcode rather than a lane arrangement: `Q`, `Rn`, `Rd` are the operands.
+const HALF_MASK: u32 = 0xbfef_fc00;
+/// The shifted-immediate forms' operand fields: `Q`, `immh`, `immb`, `Rn`, `Rd`.
+const SHF_MASK: u32 = 0xbf80_fc00;
+
+/// The lane size of the two-bit `size` field.
+const SIZES: [VecElem; 4] = [VecElem::B, VecElem::H, VecElem::S, VecElem::D];
+
+/// The arrangement of a decoded operand.
+fn lanes(q: bool, elem: VecElem) -> Option<&'static str> {
+    arrangement(q, elem.log2())
+}
+
+/// Decodes the three-register, two-register, shifted-immediate and 64-bit-multiply forms.
+fn vector_ops(w: u32) -> Option<Instruction> {
+    let zero = Fpr::d(0)?;
+    let (raw, q) = (field(w, 22, 2), field(w, 30, 1) != 0);
+    let (rn, rm, rd) = (field(w, 5, 5), field(w, 16, 5), field(w, 0, 5));
+    let operand = |reg: u32, elem: VecElem, full: bool| Some(vector(reg, lanes(full, elem)?));
+    for op in VecBin::ALL {
+        let mask = if op.float_sz() {
+            THREESZ_MASK
+        } else if op.has_size() {
+            THREE_MASK
+        } else {
+            THREE_FIXED_MASK
+        };
+        if w & mask != vec_bin(op, VecElem::B, true, zero, zero, zero) & mask {
+            continue;
+        }
+        let (elem, full) = if !op.has_size() {
+            (VecElem::B, q)
+        } else if op.float_sz() {
+            (if raw & 1 == 1 { VecElem::D } else { VecElem::S }, true)
+        } else {
+            (SIZES[raw as usize], q)
+        };
+        return Some(Instruction::new(
+            op.name(),
+            [operand(rd, elem, full)?, operand(rn, elem, full)?, operand(rm, elem, full)?],
+        ));
+    }
+    for op in VecUn::ALL {
+        // The lane reductions name a scalar destination and are decoded above.
+        if matches!(op, VecUn::Addv | VecUn::Umaxv | VecUn::Uminv) {
+            continue;
+        }
+        let mask = if op.float_sz() {
+            TWOSZ_MASK
+        } else if op.has_size() {
+            TWO_MASK
+        } else {
+            TWOF_MASK
+        };
+        if w & mask != vec_un(op, VecElem::B, true, zero, zero) & mask {
+            continue;
+        }
+        let (elem, full) = if !op.has_size() {
+            (VecElem::B, q)
+        } else if op.float_sz() {
+            (if raw & 1 == 1 { VecElem::D } else { VecElem::S }, true)
+        } else {
+            (SIZES[raw as usize], q)
+        };
+        // The pairwise-add-long forms widen: the destination holds lanes one size up.
+        let (dest, source) = if matches!(op, VecUn::Saddlp | VecUn::Uaddlp) {
+            (SIZES[elem.log2() as usize + 1], elem)
+        } else {
+            (elem, elem)
+        };
+        if matches!(op, VecUn::CmeqZero) {
+            return Some(Instruction::new(
+                op.name(),
+                [operand(rd, dest, full)?, operand(rn, source, full)?, Operand::Imm(0)],
+            ));
+        }
+        return Some(Instruction::new(
+            op.name(),
+            [operand(rd, dest, full)?, operand(rn, source, full)?],
+        ));
+    }
+    // The widening multiplies (`smull`/`umull` and their `…2` halves).
+    for (signed, name) in [(true, "smull"), (false, "umull")] {
+        for (index, from) in SIZES.iter().copied().enumerate().take(3) {
+            for high in [false, true] {
+                if high != q
+                    || w & THREE_FIXED_MASK
+                        != vec_wide(signed, high, from, zero, zero, zero).ok()? & THREE_FIXED_MASK
+                {
+                    continue;
+                }
+                let dest = SIZES[index + 1];
+                return Some(Instruction::new(
+                    if high { concat2(name) } else { name },
+                    [
+                        vector(rd, arrangement(true, dest.log2())?),
+                        vector(rn, arrangement(high, from.log2())?),
+                        vector(rm, arrangement(high, from.log2())?),
+                    ],
+                ));
+            }
+        }
+    }
+    // The saturating narrows (`sqxtn`/`sqxtun`/`uqxtn` and their `…2` halves).
+    for (kind, name) in [
+        (VecNarrow::Signed, "sqxtn"),
+        (VecNarrow::SignedToUnsigned, "sqxtun"),
+        (VecNarrow::Unsigned, "uqxtn"),
+    ] {
+        for (index, from) in SIZES.iter().copied().enumerate().skip(1) {
+            for high in [false, true] {
+                // `Q` selects the half and is a masked-out operand bit.
+                if high != q || w & HALF_MASK != vec_narrow(kind, high, from, zero, zero).ok()? & HALF_MASK {
+                    continue;
+                }
+                let dest = SIZES[index - 1];
+                return Some(Instruction::new(
+                    if high { concat2(name) } else { name },
+                    [
+                        vector(rd, arrangement(high, dest.log2())?),
+                        vector(rn, arrangement(true, from.log2())?),
+                    ],
+                ));
+            }
+        }
+    }
+    // `fcvtn`/`fcvtl`: only the half-precision (`sz == 1`) forms are emitted.
+    for (narrow, name) in [(true, "fcvtn"), (false, "fcvtl")] {
+        if w & HALF_MASK != fcvt_half(narrow, zero, zero) & HALF_MASK {
+            continue;
+        }
+        let (dest, source) = if narrow { ("2s", "2d") } else { ("2d", "2s") };
+        return Some(Instruction::new(name, [vector(rd, dest), vector(rn, source)]));
+    }
+    // The shifted immediates: `immh:immb` counts up from the lane width for `shl` and down
+    // from twice it for the right shifts.
+    let immh = field(w, 19, 4);
+    if immh == 0 {
+        return None;
+    }
+    let size = immh.ilog2();
+    let esize = 8u32 << size;
+    let imm = immh << 3 | field(w, 16, 3);
+    for op in [VecShiftImm::Shl, VecShiftImm::Sshr, VecShiftImm::Ushr] {
+        // Any in-range amount has the same fixed bits, and the right shifts reject zero.
+        let canonical = vec_shift_imm(op, SIZES[size as usize], true, zero, zero, 1).ok()?;
+        if w & SHF_MASK != canonical & SHF_MASK {
+            continue;
+        }
+        let amount = match op {
+            VecShiftImm::Shl => imm - esize,
+            _ => 2 * esize - imm,
+        };
+        let name = match op {
+            VecShiftImm::Shl => "shl",
+            VecShiftImm::Sshr => "sshr",
+            VecShiftImm::Ushr => "ushr",
+        };
+        return Some(Instruction::new(
+            name,
+            [
+                vector(rd, arrangement(q, size)?),
+                vector(rn, arrangement(q, size)?),
+                Operand::UInt(u64::from(amount)),
+            ],
+        ));
+    }
+    None
+}
+
+/// `name` with the `…2` suffix of the high-half forms.
+fn concat2(name: &'static str) -> &'static str {
+    match name {
+        "sqxtn" => "sqxtn2",
+        "sqxtun" => "sqxtun2",
+        "uqxtn" => "uqxtn2",
+        "smull" => "smull2",
+        "umull" => "umull2",
+        _ => name,
+    }
 }

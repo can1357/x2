@@ -490,6 +490,22 @@ except TypeError:
     pass
 else:
     raise AssertionError("immutable global")
+# A v128 is an unsigned 128-bit int (its bytes little-endian); negatives wrap.
+vec = wasm.Global("v128", -1, mutable=True)
+assert vec.type == "v128" and vec.value == 2**128 - 1
+vec.value = 2**127
+assert vec.value == 2**127
+vec.value = -(2**127)
+assert vec.value == 2**127
+vec.value = 0x0F0E0D0C0B0A09080706050403020100
+assert vec.value.to_bytes(16, "little") == bytes(range(16))
+for out_of_range in (2**128, -(2**127) - 1):
+    try:
+        vec.value = out_of_range
+    except OverflowError:
+        pass
+    else:
+        raise AssertionError("v128 out of range")
 for bad in ({"env": {"mem": shared_mem, "g": const}}, {"env": {"mem": g, "g": g}}):
     try:
         wasm.instantiate(SHARED, bad)

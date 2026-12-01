@@ -76,11 +76,36 @@ pub(super) fn decode(w: u32) -> Option<Instruction> {
             [list(rt, arrangement, 3), Operand::Memory(mem)],
         ));
     }
+    // LD1/ST1 (single structure) and LD1R, without writeback.
+    if w & 0xbfbf_2000 == 0x0d00_0000 {
+        return single_structure(w, rt, rn);
+    }
     match w & 0x3a00_0000 {
         0x2800_0000 => pair(w, rt, rn),
         0x3800_0000 => single(w, rt, rn),
         _ => None,
     }
+}
+
+fn single_structure(w: u32, rt: u32, rn: u8) -> Option<Instruction> {
+    let q = field(w, 30, 1);
+    let load = field(w, 22, 1) != 0;
+    let s = field(w, 12, 1);
+    let size = field(w, 10, 2);
+    let mem = Operand::Memory(Memory::Offset(rn, 0));
+    let (element, index) = match field(w, 14, 2) {
+        0 => ('b', q << 3 | s << 2 | size),
+        1 if size & 1 == 0 => ('h', q << 2 | s << 1 | size >> 1),
+        2 if size == 0 => ('s', q << 1 | s),
+        2 if size == 1 && s == 0 => ('d', q),
+        3 if load && s == 0 => {
+            let list = list(rt, arrangement(q != 0, size)?, 1);
+            return Some(Instruction::new("ld1r", [list, mem]));
+        }
+        _ => return None,
+    };
+    let name = if load { "ld1" } else { "st1" };
+    Some(Instruction::new(name, [Operand::LaneList(rt as u8, element, index as u8), mem]))
 }
 
 fn pair(w: u32, rt: u32, rn: u8) -> Option<Instruction> {
@@ -122,13 +147,13 @@ fn single(w: u32, rt: u32, rn: u8) -> Option<Instruction> {
         let (kind, scale) = match (size, opc) {
             (2, 0 | 1) => ('s', 2),
             (3, 0 | 1) => ('d', 3),
-            (0, 3) if unsigned => ('q', 4), // LDR Q (unsigned offset), used by regex
+            (0, 2 | 3) => ('q', 4),
             _ => return None,
         };
         (
             scalar(rt, kind),
             scale,
-            if opc == 0 {
+            if opc & 1 == 0 {
                 ("str", "stur")
             } else {
                 ("ldr", "ldur")
