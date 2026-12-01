@@ -11,9 +11,9 @@ def work(n):
     total = 0
     for i in range(n):
         total += zlib.crc32(b"abc", i) & 1
-        total += len("Word".upper()) + int(math.sqrt(i))
+        total += len(b"Word".upper()) + (math.sqrt(i) > 20.0)
         try:
-            math.log(-1.0)
+            total += math.log(i % 50 - 0.5) > 1.0
         except ValueError:
             total += 1
     return total

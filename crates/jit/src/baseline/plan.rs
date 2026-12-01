@@ -1072,6 +1072,65 @@ pub(super) fn typed_target(
     valid.then_some((def, sig))
 }
 
+/// The definition of a cached native callee whose leaf body (`MethodDef::as_leaf`, ADR 0223)
+/// a call site may call through [`leaf_window`] with its `count` window values (a method
+/// descriptor's receiver first): one with a leaf declaration taking that many arguments.
+/// `None` keeps the generic call. The kinds are checked per call, by the helper.
+pub(super) fn leaf_target(callee: Value, count: usize) -> Option<&'static objects::MethodDef> {
+    use objects::descr::NativeEntry;
+    let (def, args) = match objects::descr::native_entry(callee)? {
+        NativeEntry::Bound { def, .. } => (def, count),
+        NativeEntry::Unbound { def, .. } => (def, count.checked_sub(1)?),
+    };
+    let leaf = def.leaf?;
+    ((leaf.args.is_empty() || args <= leaf.args.len()) && objects::descr::def_takes(def, args)).then_some(def)
+}
+
+/// Whether a leaf call of `def` neither allocates, raises, writes nor releases the GIL, so
+/// the site publishes no `pc` and needs no tier check after it.
+pub(super) fn leaf_quiet(def: &objects::MethodDef) -> bool {
+    use objects::SigEffects;
+    def.leaf.is_some_and(|leaf| {
+        !leaf.effects.contains(SigEffects::ALLOCATES)
+            && !leaf.effects.contains(SigEffects::THROWS)
+            && !leaf.effects.contains(SigEffects::WRITES)
+            && !leaf.effects.contains(SigEffects::YIELDS)
+    })
+}
+
+/// The leaf call of the native `callee` (whose definition word the site checked against
+/// [`leaf_target`]'s) with the `count` values at `window`: its body's result, `Value::ERR`
+/// with the exception pending, or `UNBOUND` (nothing ran: the generic call follows) when a
+/// receiver or argument is of no declared kind, the arity does not fit or a tracing function
+/// is active.
+///
+/// # Safety
+/// `th` is the running thread; `window` holds `count` values of its published frame.
+pub(super) unsafe extern "C" fn leaf_window(th: *mut Thread, callee: Value, window: *const Value, count: usize) -> u64 {
+    use objects::descr::{self, NativeEntry};
+    // SAFETY: emitted from a valid call window of the running thread.
+    let (vm, window) = unsafe { (VmThread::from_thread(th), core::slice::from_raw_parts(window, count)) };
+    if vm.tracing_active() {
+        return UNBOUND;
+    }
+    let rt = &mut vm.rt;
+    let (def, receiver, args) = match descr::native_entry(callee) {
+        Some(NativeEntry::Bound { def, bound }) => (def, bound, window),
+        Some(NativeEntry::Unbound { def, owner }) => {
+            let Some((&receiver, args)) = window.split_first() else { return UNBOUND };
+            if !def.any_receiver && !descr::receiver_fits(rt.type_of(receiver), owner) {
+                return UNBOUND;
+            }
+            (def, receiver, args)
+        }
+        None => return UNBOUND,
+    };
+    if !def.leaf.is_some_and(|leaf| leaf.accepts(rt, args)) {
+        return UNBOUND;
+    }
+    descr::call_def(rt, def, receiver, args).map_or(UNBOUND, objects::to_abi)
+}
+
 /// The inline allocation of a JS object literal (`BUILD_SHAPE`), as
 /// `dict::try_from_literal_template` makes it: a compact dict of the template's size class
 /// whose mode/shape word, frozen owner and `count` inline values follow the header

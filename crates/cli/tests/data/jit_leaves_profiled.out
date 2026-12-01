@@ -1,10 +1,11 @@
-69630
-485
+12479
+272
 ('c_call', 'crc32') 50
 ('c_call', 'log') 50
 ('c_call', 'sqrt') 50
 ('c_call', 'upper') 50
-('c_exception', 'log') 50
+('c_exception', 'log') 1
 ('c_return', 'crc32') 50
+('c_return', 'log') 49
 ('c_return', 'sqrt') 50
 ('c_return', 'upper') 50

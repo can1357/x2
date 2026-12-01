@@ -6192,6 +6192,82 @@ impl Compiler<'_, '_> {
         true
     }
 
+    /// The leaf body (`MethodDef::as_leaf`, ADR 0223) of the cached native `callee` (live in
+    /// `x11`), called through [`leaf_window`] with the `count` values from slot `first` when
+    /// its definition word is still the one compiled for; the helper checks the receiver and
+    /// the declared argument kinds and declines before running anything. The result to
+    /// `R[dest]`, then `done`. A decline continues at the code emitted after this, the generic
+    /// call, with the callee (`R[window - 2]`) back in `x11`. `false` (nothing emitted) when
+    /// the callee declares no leaf for this call.
+    #[allow(clippy::too_many_arguments, reason = "the call window's parts")]
+    fn leaf_native(
+        &mut self,
+        pc: usize,
+        len: usize,
+        callee: Value,
+        window: usize,
+        first: usize,
+        count: usize,
+        dest: usize,
+        done: Label,
+    ) -> bool {
+        let Some(def) = leaf_target(callee, count) else {
+            return false;
+        };
+        if (first + count) * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let (generic, decline) = (self.asm.label(), self.asm.label());
+        // The definition word: a library close may replace it.
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X12, X11, Value::PAYLOAD_MASK));
+        self.asm.ldr(X12, X12, NATIVE_DEF);
+        self.asm.imm(X16, core::ptr::from_ref(def).addr() as u64);
+        self.asm.put(a::cmp(X, X12, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, generic);
+        let quiet = leaf_quiet(def);
+        if !quiet {
+            self.asm.add_const(X17, KBASE, self.delta(pc));
+            self.asm.put(a::ldst_pair(
+                PairOp::StpX,
+                X17,
+                BASE,
+                PairAddr::Offset(TH, TH_PC),
+            ));
+        }
+        self.asm.mov(X0, TH);
+        self.asm.mov(X1, X11);
+        self.asm.add_const(X2, BASE, first as i64 * 8);
+        self.asm.imm(X3, count as u64);
+        let helper: unsafe extern "C" fn(*mut Thread, Value, *const Value, usize) -> u64 = leaf_window;
+        self.call_leaf(helper as *const ());
+        self.asm.imm(X16, UNBOUND);
+        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, decline);
+        let (raise, off) = (self.to_raise, self.asm.label());
+        if def.leaf.is_some_and(|leaf| leaf.effects.contains(SigEffects::THROWS)) {
+            self.asm.imm(X16, Value::ERR.to_bits());
+            self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Eq, raise);
+        }
+        self.asm.str(X0, BASE, dest as i64 * 8);
+        if !quiet {
+            self.asm.mem(IntMem::Ldrb, X17, TH, ALLOWED);
+            self.asm.cbz(false, W, X17, off);
+        }
+        self.asm.b(Target::Label(done));
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(off);
+        self.asm.add_const(X0, KBASE, self.delta(pc + len));
+        self.asm.b(Target::Label(self.to_continue));
+        self.asm.section = section;
+        self.asm.bind(decline);
+        // The call clobbered the callee register the generic call reads.
+        self.asm.ldr(X11, BASE, (window as i64 - 2) * 8);
+        self.asm.bind(generic);
+        true
+    }
+
     /// The `Value` of a typed entry's C result `ret` (in `x0`/`d0`) into `x0`, boxed as
     /// jit-ir.md §6.3 says (`Void` is `undefined` in JS code, `None` elsewhere).
     fn box_c_result(&mut self, ret: SigRet) {
@@ -6390,6 +6466,7 @@ impl Compiler<'_, '_> {
             (window, count + 1)
         };
         self.typed_native(pc, len, cached, !no_self, first, nargs, dest, done);
+        self.leaf_native(pc, len, cached, window, first, nargs, dest, done);
         self.asm.add_const(X17, KBASE, self.delta(pc));
         self.asm.put(a::ldst_pair(
             PairOp::StpX,
@@ -6776,6 +6853,7 @@ impl Compiler<'_, '_> {
         self.asm.bind(call);
         if aux == vm::jit_api::NATIVE_FUNCTION {
             self.typed_native(pc, len, cached, false, window, count, dest, done);
+            self.leaf_native(pc, len, cached, window, window, count, dest, done);
         }
         let native: unsafe extern "C" fn(*mut Thread, Value, *const Value, usize, u32) -> u64 =
             vm::jit_api::native_cached;

@@ -62,8 +62,9 @@ Python `_pydatetime`, and would still be a generic step once native.
   while the trace runs, as typed calls do not.
 - `dt + td` on native `datetime` runs as one typed call under two type guards; `NotImplemented`
   (another operand type at run time) leaves the trace once per site.
-- The baseline tier is unchanged: a leaf keeps its generic native call there, a typed entry
-  its typed path (ADR 0184).
+- The baseline tier calls a leaf through one helper (`plan::leaf_window`) that checks the
+  receiver and the argument kinds and declines to the generic native call, which keeps the
+  `c_call` events while a tool is active; a typed entry keeps its typed path (ADR 0184).
 
 ## Evidence
 

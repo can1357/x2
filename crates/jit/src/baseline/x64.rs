@@ -5979,6 +5979,70 @@ impl Compiler<'_, '_> {
         true
     }
 
+    /// The leaf body (`MethodDef::as_leaf`, ADR 0223) of the cached native `callee` (live in
+    /// `r10`), called through [`leaf_window`] with the `count` values from slot `first` when
+    /// its definition word is still the one compiled for; the helper checks the receiver and
+    /// the declared argument kinds and declines before running anything. The result to
+    /// `R[dest]`, then `done`. A decline continues at the code emitted after this, the generic
+    /// call, with the callee (`R[window - 2]`) back in `r10`. `false` (nothing emitted) when
+    /// the callee declares no leaf for this call.
+    #[allow(clippy::too_many_arguments, reason = "the call window's parts")]
+    fn leaf_native(
+        &mut self,
+        pc: usize,
+        len: usize,
+        callee: Value,
+        window: usize,
+        first: usize,
+        count: usize,
+        dest: usize,
+        done: Label,
+    ) -> bool {
+        let Some(def) = leaf_target(callee, count) else {
+            return false;
+        };
+        if (first + count) * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let generic = self.asm.label();
+        // The definition word: a library close may replace it.
+        self.asm.payload(RAX, R10);
+        self.asm.ld(RAX, RAX, NATIVE_DEF);
+        self.asm.cmpi(RAX, core::ptr::from_ref(def).addr() as u64);
+        self.asm.jcc(Cond::Ne, generic);
+        let quiet = leaf_quiet(def);
+        if !quiet {
+            self.publish(pc);
+        }
+        self.asm.mov(RDI, TH);
+        self.asm.mov(RSI, R10);
+        self.asm.lea(RDX, BASE, first as i64 * 8);
+        self.asm.imm(RCX, count as u64);
+        let helper: unsafe extern "C" fn(*mut Thread, Value, *const Value, usize) -> u64 = leaf_window;
+        self.call_leaf(helper as *const ());
+        self.asm.cmpi(RAX, UNBOUND);
+        self.asm.jcc(Cond::E, generic);
+        let (raise, off) = (self.to_raise, self.asm.label());
+        if def.leaf.is_some_and(|leaf| leaf.effects.contains(SigEffects::THROWS)) {
+            self.asm.cmpi(RAX, Value::ERR.to_bits());
+            self.asm.jcc(Cond::E, raise);
+        }
+        self.asm.st(RAX, BASE, dest as i64 * 8);
+        if !quiet {
+            self.asm.unless_allowed(off);
+        }
+        self.asm.jmp(done);
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(off);
+        self.asm.lea(RAX, KBASE, self.delta(pc + len));
+        self.asm.jmp(self.to_continue);
+        self.asm.section = section;
+        self.asm.bind(generic);
+        // A decline's call clobbered the callee register the generic call reads.
+        self.asm.ld(R10, BASE, (window as i64 - 2) * 8);
+        true
+    }
+
     /// The `Value` of a typed entry's C result `ret` (in `rax`/`xmm0`) into `rax`, boxed as
     /// jit-ir.md §6.3 says (`Void` is `undefined` in JS code, `None` elsewhere). Clobbers
     /// `rcx`, `rdx`, `rsi`, `r11` and `xmm15`, which the call clobbered.
@@ -6181,6 +6245,7 @@ impl Compiler<'_, '_> {
             (window, count + 1)
         };
         self.typed_native(pc, len, cached, !no_self, window, first, nargs, dest, done);
+        self.leaf_native(pc, len, cached, window, first, nargs, dest, done);
         self.publish(pc);
         self.asm.mov(RDI, TH);
         self.asm.imm(RSI, site);
@@ -6553,6 +6618,7 @@ impl Compiler<'_, '_> {
         self.asm.bind(call);
         if aux == vm::jit_api::NATIVE_FUNCTION {
             self.typed_native(pc, len, cached, false, window, window, count, dest, done);
+            self.leaf_native(pc, len, cached, window, window, count, dest, done);
         }
         let native: unsafe extern "C" fn(*mut Thread, Value, *const Value, usize, u32) -> u64 =
             vm::jit_api::native_cached;

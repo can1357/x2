@@ -16,7 +16,7 @@ use core::ops::Range;
 use abi::Value;
 use objects::descr::{self, NativeEntry};
 use objects::string::Str;
-use objects::{BuiltinType, Gc, LeafArg, MethodDef, Rt};
+use objects::{BuiltinType, Gc, LeafArg, MethodDef};
 
 use super::{Abort, Insn, RecResult, Recorder, guard_target, runtime, value_ref};
 use crate::helpers;
@@ -28,7 +28,7 @@ use crate::record::access::{guard_type_is, heap_ref, kptr};
 const MAX_ARGS: usize = 2;
 
 /// Whether `def` is a leaf compiled code can call with `count` positional arguments after its
-/// receiver, of the kinds its declaration lists (checked per call by [`accepts`]).
+/// receiver, of the kinds its declaration lists (checked per call by [`LeafArg::accepts`]).
 pub(super) fn callable(def: &MethodDef, count: usize) -> bool {
     def.leaf.is_some_and(|leaf| leaf.args.is_empty() || count <= leaf.args.len())
         && count <= MAX_ARGS
@@ -52,22 +52,8 @@ fn kind(def: &MethodDef, index: usize) -> LeafArg {
     def.leaf.and_then(|leaf| leaf.args.get(index).copied()).unwrap_or(LeafArg::Any)
 }
 
-/// Whether `value` is of the kind `kind` at recording.
-fn accepts(rt: &Rt, value: Value, kind: LeafArg) -> bool {
-    match kind {
-        LeafArg::Any => true,
-        LeafArg::Int { min, max } => value.is_int() && (min..=max).contains(&value.as_int()),
-        LeafArg::Number => value.is_int() || value.is_float(),
-        LeafArg::Str => Gc::<Str>::exact(value).is_some(),
-        LeafArg::Bytes { max_len } => {
-            rt.is_exact(value, BuiltinType::Bytes)
-                && objects::bytes::len(value).is_some_and(|len| len <= max_len as usize)
-        }
-        LeafArg::StrOrBytes => Gc::<Str>::exact(value).is_some() || rt.is_exact(value, BuiltinType::Bytes),
-    }
-}
-
-/// The boxed argument in `slot`, its kind `kind` guarded ([`accepts`] held at recording).
+/// The boxed argument in `slot`, its kind `kind` guarded ([`LeafArg::accepts`] held at
+/// recording).
 fn argument(rec: &mut Recorder, slot: usize, kind: LeafArg) -> RecResult<IrRef> {
     match kind {
         LeafArg::Any => {}
@@ -166,7 +152,7 @@ pub(super) fn record(
         return Ok(false);
     }
     let rt = runtime(rec);
-    if !rest.clone().enumerate().all(|(index, slot)| accepts(rt, rec.value(slot), kind(def, index))) {
+    if !rest.clone().enumerate().all(|(index, slot)| kind(def, index).accepts(rt, rec.value(slot))) {
         return Ok(false);
     }
     let Some(id) = helpers::typed::leaf(def) else { return Ok(false) };

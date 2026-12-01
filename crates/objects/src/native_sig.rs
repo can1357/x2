@@ -241,4 +241,31 @@ pub enum LeafArg {
 impl LeafArg {
     /// An immediate `int` of any value.
     pub const INT: Self = Self::Int { min: i64::MIN, max: i64::MAX };
+
+    /// Whether `value` is of this kind.
+    pub fn accepts(self, rt: &crate::Rt, value: abi::Value) -> bool {
+        use crate::{BuiltinType, Gc, string::Str};
+        match self {
+            Self::Any => true,
+            Self::Int { min, max } => value.is_int() && (min..=max).contains(&value.as_int()),
+            Self::Number => value.is_int() || value.is_float(),
+            Self::Str => Gc::<Str>::exact(value).is_some(),
+            Self::Bytes { max_len } => {
+                rt.is_exact(value, BuiltinType::Bytes)
+                    && crate::bytes::len(value).is_some_and(|len| len <= max_len as usize)
+            }
+            Self::StrOrBytes => Gc::<Str>::exact(value).is_some() || rt.is_exact(value, BuiltinType::Bytes),
+        }
+    }
+}
+
+impl Leaf {
+    /// Whether a call with the positional arguments `args` (after the receiver) is a leaf
+    /// call: no more of them than [`Self::args`] lists (any number when it is empty), each of
+    /// its kind.
+    pub fn accepts(&self, rt: &crate::Rt, args: &[abi::Value]) -> bool {
+        self.args.is_empty()
+            || (args.len() <= self.args.len()
+                && args.iter().zip(self.args).all(|(&value, kind)| kind.accepts(rt, value)))
+    }
 }

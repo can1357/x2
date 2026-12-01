@@ -2346,6 +2346,18 @@ the tier's allowed byte checked as after every native call. A failed check takes
 generic native call. A `CALL_NATIVE` of a method descriptor stays generic (its receiver is not
 guarded there).
 
+**Baseline leaf calls** (`baseline/{arm64,x64}.rs` `leaf_native`, `plan::leaf_window`). The
+same sites, when the cached callee declares a leaf (`MethodDef::as_leaf`) its arity fits and
+no typed entry answered: the callee's definition word compared with the compiled definition,
+`pc`/`base` published unless the leaf is pure or read-only, then one helper call with the
+callee and the call window. The helper declines (`UNBOUND`, nothing ran; the generic call
+follows with the callee reloaded) when a tracing, profiling or monitoring tool is active, a
+method descriptor's receiver fails its check, or an argument is not of its declared kind;
+otherwise it runs the boxed body. `ERR` (`THROWS`) takes the raise exit; the result goes to
+the destination, then the tier's allowed byte is checked unless the leaf is pure or
+read-only. A `CALL_NATIVE` of a method descriptor takes this path too: the helper checks the
+receiver.
+
 ### 6.4 Leaf calls and native special methods (ADR 0223)
 
 **Leaves** (`MethodDef::as_leaf(effects)`, `record/calls/declared.rs`). A definition declared
