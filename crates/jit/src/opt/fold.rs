@@ -660,6 +660,7 @@ fn cse_floor(buf: &IrBuf, ins: IrIns) -> u16 {
         | IrOp::XLOAD
         | IrOp::DPROBE
         | IrOp::TPROBE
+        | IrOp::LPRESENT
         | IrOp::CALLL => last_of(buf, CLOBBERS),
         IrOp::OBAR => last_gc_step(buf),
         IrOp::CARG => buf.chain(IrOp::LOOP).0,

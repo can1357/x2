@@ -852,6 +852,9 @@ impl Machine<'_> {
                 Some(raw) => raw,
                 None => return Ok(Step::Fail),
             },
+            IrOp::LPRESENT => {
+                return Ok(if self.list_present(ins)? { Step::Next } else { Step::Fail });
+            }
             IrOp::DPROBE => match self.dict_probe(r, ins)? {
                 Some(index) => index,
                 None => return Ok(Step::Fail),
@@ -1110,6 +1113,24 @@ impl Machine<'_> {
             IrOp::EQ => a == b,
             _ => a != b,
         })
+    }
+
+    /// Test an already bounded list index without consulting prototypes or guest code.
+    fn list_present(&mut self, ins: IrIns) -> Result<bool, InterpError> {
+        use objects::list;
+        let owner = self.val(ins.ref1())?;
+        let index = self.val(ins.ref2())?;
+        let aux = self.env.load(owner + u64::from(Field::HdrAux.offset()), Width::W32);
+        if aux & u64::from(list::JS_LOCKED) != 0 {
+            return Ok(false);
+        }
+        if aux & u64::from(list::JS_HOLES) == 0 {
+            return Ok(true);
+        }
+        let capacity = self.env.load(owner + u64::from(Field::ListCap.offset()), Width::W64);
+        let items = self.env.load(owner + u64::from(Field::ListItems.offset()), Width::W64);
+        let word = items + 8 * (capacity + list::BITMAP_PAST_CAP as u64 + index / 64);
+        Ok(self.env.load(word, Width::W64) & (1 << (index % 64)) == 0)
     }
 
     /// Probes for the exact key by identity, exiting when Python equality might be needed.

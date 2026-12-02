@@ -1204,6 +1204,20 @@ fn list_memory(buf: &IrBuf, loc: Loc) -> bool {
     ) || list_item_memory(buf, loc)
 }
 
+/// Whether `LPRESENT owner index` may observe a store to `loc`: its layout fields or
+/// its raw bitmap, never a typed item in a known value array.
+pub(super) fn list_presence_reads(buf: &IrBuf, owner: IrRef, loc: Loc) -> bool {
+    match loc {
+        Loc::Field {
+            obj,
+            field: Field::HdrAux | Field::ListCap | Field::ListItems,
+        } => obj_alias(buf, owner, obj) != Alias::No,
+        Loc::Field { .. } | Loc::Inline { .. } => false,
+        Loc::Item { base, .. } => items_owner(buf, base).is_none(),
+        Loc::Raw { ptr, .. } => region(buf, raw_parts(buf, ptr).0) == Region::Unknown,
+    }
+}
+
 /// Whether `loc` may alias list items, ignoring the list object's own fields.
 fn list_item_memory(buf: &IrBuf, loc: Loc) -> bool {
     match loc {

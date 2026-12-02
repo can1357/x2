@@ -3472,32 +3472,33 @@ fn set_elem(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let index_ref = index_ref(rec, key, index)?;
         let receiver = if subclass.is_some() { typed_receiver(rec, insn.b, object)? } else { rec.get(insn.b)? };
         let item = access::value_ref(rec, insn.a)?;
-        let dense = !list::has_holes(items);
-        if dense && index < list::len(items) {
-            access::guard_dense_list(rec, receiver)?;
+        // A locked array (frozen, sealed, not extensible, or a read-only element/length)
+        // needs the generic attribute checks, including for a present element.
+        if list::is_js_locked(items) || subclass.is_some() && items.header().aux() != 0 {
+            return generic::callg(rec, insn);
+        }
+        if list::has_own_index(items, index) {
+            let plain = items.header().aux() == 0;
+            if plain {
+                access::guard_dense_list(rec, receiver)?;
+            }
             let len = list_len(rec, receiver)?;
             let at = list_item(rec, receiver, len, index_ref)?;
+            if !plain {
+                // A fill of another slot can make the list dense without changing this
+                // element. Keep that continuation in the root trace, not a side trace.
+                rec.emit(IrOp::LPRESENT, IrType::NIL.guarded(), receiver.0, index_ref.0)?;
+            }
             rec.emit(IrOp::ASTORE, IrType::NIL, at.0, item.0)?;
             return access::item_barrier(rec, receiver, index_ref, item);
         }
-        // Any other store meets attributes on a locked array (frozen, sealed, not extensible,
-        // a read-only element or length), which only the generic step checks.
-        if list::is_js_locked(items) {
-            return generic::callg(rec, insn);
-        }
+        let dense = !list::has_holes(items);
         let aux = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::HdrAux as u16)?;
         let locked = access::k32(rec, list::JS_LOCKED)?;
         let locked = rec.emit(IrOp::BAND, IrType::U32, aux.0, locked.0)?;
         let zero = access::k32(rec, 0)?;
         rec.guard(IrOp::EQ, locked, zero)?;
-        let present = guard_own_array_index(rec, items, receiver, index_ref, index)?;
-        if present {
-            // A present element of an array with holes: its presence bit is clear already.
-            let len = list_len(rec, receiver)?;
-            let at = list_item(rec, receiver, len, index_ref)?;
-            rec.emit(IrOp::ASTORE, IrType::NIL, at.0, item.0)?;
-            return access::item_barrier(rec, receiver, index_ref, item);
-        }
+        guard_own_array_index(rec, items, receiver, index_ref, index)?;
         let prototype = js_runtime::array_proto(vm(rec));
         if indexed_proto_property(rec, prototype, index_ref, index, false)?.is_none() {
             return generic::callg(rec, insn);

@@ -10,7 +10,7 @@ use crate::ir::dump::dump;
 use crate::ir::interp::{self, Config, Env, Exit, Outcome, Width};
 use crate::ir::ops::{FPM_SQRT, SLOAD_TYPECHECK, UNBOX_INTS, conv_mode};
 use crate::ir::parse::parse;
-use crate::ir::{CallId, IrBuf, IrOp, IrRef, IrType, Operand, SnapEntry};
+use crate::ir::{CallId, Field, IrBuf, IrOp, IrRef, IrType, Operand, SnapEntry};
 
 // ── replay: an input trace emitted again through the optimiser ───────────────────────────
 
@@ -2138,6 +2138,44 @@ fn run(buf: &IrBuf, frame: &[u64]) -> Outcome {
     };
     interp::run(buf, &mut memory, &config)
         .unwrap_or_else(|error| panic!("interpreter: {error}\n{}", dump(buf)))
+}
+
+#[test]
+fn a_presence_check_after_a_bitmap_write_can_exit() {
+    use objects::list;
+
+    let owner = 0x30_0000u64;
+    let items = 0x40_0000u64;
+    let capacity = 128u64;
+    let bitmap_word = items + (capacity + list::BITMAP_PAST_CAP as u64 + 1) * 8;
+    let input = parse(&format!("{HEADER}k K004 i64 KI64 65
+k K006 ptr KPTR {bitmap_word:#x}
+k K008 i64 KI64 2
+k K010 int KINT 0
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 10 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > list SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 > nil LPRESENT 0002 K004
+0005 nil XSTORE K006 K008
+snap 1 ins 0006 pc 20 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0006 > nil LPRESENT 0002 K004
+snap 2 ins 0007 pc 30 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0007 > nil EQ 0003 K010
+")).expect("two guards separated by a bitmap store");
+    let mut memory = Memory::default();
+    let boxed = Value::heap(abi::Kind::List, core::ptr::without_provenance_mut::<u8>(owner as usize));
+    memory.store(FRAME, Width::W64, boxed.to_bits());
+    // An int so the fallback guard can exit at pc 30 if the bitmap check disappears.
+    memory.store(FRAME + 8, Width::W64, Value::int(1).expect("int").to_bits());
+    memory.store(owner + u64::from(Field::HdrAux.offset()), Width::W32, u64::from(list::JS_HOLES));
+    memory.store(owner + u64::from(Field::ListCap.offset()), Width::W64, capacity);
+    memory.store(owner + u64::from(Field::ListItems.offset()), Width::W64, items);
+    let config = Config { base: FRAME, th: THREAD, max_iterations: 10 };
+    let folded = replay(&input, OptFlags::ALL);
+    let result = interp::run(&folded, &mut memory, &config).expect("guard exit");
+    assert_eq!(summary(&result).1, 20, "store made the already checked element a hole");
 }
 
 /// A random frame for the loaded slots.

@@ -960,6 +960,10 @@ impl Checker<'_> {
             ),
             IrOp::SLOAD => Self::check_sload(ins),
             IrOp::FLOAD => self.check_fload(ins),
+            IrOp::LPRESENT => ensure(
+                t == IrType::NIL && a == IrType::LIST && b == IrType::I64,
+                || "LPRESENT needs an exact list and an i64 index".to_owned(),
+            ),
             IrOp::DPROBE => ensure(
                 t == IrType::I64
                     && a == IrType::PTR

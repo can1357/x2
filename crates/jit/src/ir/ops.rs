@@ -287,6 +287,9 @@ macro_rules! for_each_irop {
             /// input and length from the positions `js_regexp_find` left instead; guard: fails
             /// when the allocation fails.
             119 NEWMATCH [Alloc, Ref, No, M, SINK, GC],
+            /// Guard an in-bounds exact list's writable own indexed element. Reads its
+            /// auxiliary word and, only if sparse, its capacity, items pointer and hole bit.
+            120 LPRESENT [Load, Ref, Ref, M],
         }
     };
 }

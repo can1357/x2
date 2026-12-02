@@ -391,6 +391,7 @@ set), **M** guard bit mandatory.
 | 115 | `ATCAS` | ref | ref | S | `u8`, `u16`, `u32`, `i32` | Sequentially consistent compare-and-exchange at op1; op2 is `CARG expected replacement` of the result's type; returns the old element. |
 | 116 | `XASTORE` | ref | ref | S | nil | Relaxed store of an `i64` to a naturally aligned atomic word. Even an overwritten write is observable by other threads. |
 | 117 | `NEWTYPED` | ref | lit | A M | obj | Allocates a zeroed GC-inline typed view of the rooted builtin constructor. The literal contains its element kind and small fixed count. |
+| 120 | `LPRESENT` | ref | ref | L M | nil | Guard a writable own data element of an exact list op1 at an already bounded `i64` index op2. Reads the auxiliary word; if sparse, reads the capacity, backing pointer and presence bit. A dense plain array falls through without inspecting the bitmap; a locked array or a hole exits before the store. |
 
 Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
 ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads

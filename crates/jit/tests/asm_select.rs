@@ -386,6 +386,49 @@ fn check(machine: &mut Machine, text: &str, frame: &[u64]) {
     }
 }
 
+#[test]
+fn list_presence_guards_match_the_reference_interpreter() {
+    use objects::list;
+    let mut machine = Machine::new();
+    let rt = &mut machine.interpreter.main_context_mut().rt;
+    let list = list::with_capacity(rt, 130).expect("list");
+    list::resize_js(rt, list, 130).expect("holey length");
+    // SAFETY: this is an in-range initialized slot of the new list.
+    unsafe { list::set_item_unchecked(rt, list, 65, Value::TRUE) };
+    let list_bits = list.value(rt).to_bits();
+
+    let text = format!("{PRELUDE}k K004 int KINT 0
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc {HEADER} top 32 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > list SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 i64 CONV 0003 int.i64
+0005 > nil LPRESENT 0002 0004
+snap 1 ins 0006 pc {HEADER} top 32 depth 0 flags 0 count 0 mcofs 0 [ ]
+0006 > nil EQ 0003 K004
+");
+    let ir = jit::ir::parse::parse(&text).expect("a store presence guard");
+    let frame = |index| [list_bits, int(index)];
+    let assert_guard = |machine: &mut Machine, index, exit| {
+        let args = frame(index);
+        assert_eq!(interpret(&ir, &args).snapno, exit);
+        assert_eq!(machine.run(&ir, &args).0, exit);
+    };
+    assert_guard(&mut machine, 65, 1);
+    assert_guard(&mut machine, 1, 0);
+    assert_guard(&mut machine, 129, 0);
+
+    let rt = &mut machine.interpreter.main_context_mut().rt;
+    for i in 0..130 {
+        // SAFETY: each index is in range; there is no intervening allocation.
+        unsafe { list::set_item_unchecked(rt, list, i, Value::TRUE) };
+    }
+    assert_guard(&mut machine, 129, 1);
+    list::set_js_locked(list, true);
+    assert_guard(&mut machine, 65, 0);
+}
+
 /// Execute identical atomic IR in both engines, including unsigned overflow, failed and
 /// successful CAS, preservation of adjacent bytes, and an unused but effectful RMW.
 #[test]

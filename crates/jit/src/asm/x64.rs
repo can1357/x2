@@ -171,6 +171,7 @@ pub struct X64<'a> {
     cold_allocs: Vec<ColdAlloc>,
     /// Barrier and profiler calls emitted below the entry after the backward pass.
     cold_calls: Vec<ColdCall>,
+    cold_list_checks: Vec<ColdListPresent>,
     /// Unmodified scratch registers live across the loop backedge (known at `LOOP`).
     loop_live_scratch: RegSet,
     /// RIP-relative double constants, sorted by IR ref.
@@ -243,6 +244,7 @@ impl<'a> X64<'a> {
             island_end: 0,
             cold_allocs: Vec::new(),
             cold_calls: Vec::new(),
+            cold_list_checks: Vec::new(),
             loop_live_scratch: RegSet::EMPTY,
             fp_literals: Vec::new(),
             fp_masks: [None; 2],
@@ -396,6 +398,9 @@ impl Backend for X64<'_> {
             cold.emit(self)?;
         }
         for cold in core::mem::take(&mut self.cold_calls) {
+            cold.emit(self)?;
+        }
+        for cold in core::mem::take(&mut self.cold_list_checks) {
             cold.emit(self)?;
         }
         if let Some(fixup) = self.self_link.take() {
@@ -552,6 +557,7 @@ impl Backend for X64<'_> {
             }
             IrOp::FREF | IrOp::IREF | IrOp::AREF => address(cx, r, ins),
             IrOp::SLOAD | IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => load(cx, r, ins),
+            IrOp::LPRESENT => list_present(cx, ins),
             IrOp::DPROBE => dict_probe(cx, r, ins),
             IrOp::TPROBE => table_probe(cx, r, ins),
             IrOp::LREV => reverse_list(cx, ins),
@@ -3778,6 +3784,54 @@ fn reverse_list(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     e.mov_rr(Width::W64, hi, gpr(last));
     e.mov_rr(Width::W64, lo, gpr(first));
     Ok(())
+}
+
+/// Dense owners need only the ordinary `hdr.aux == 0` test; other layouts use a native stub.
+fn list_present(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
+    let owner = cx.alloc1(ins.ref1(), GPRS)?;
+    let index = gpr(cx.alloc1(ins.ref2(), GPRS.without(owner))?);
+    let owner = gpr(owner);
+    let be = &mut cx.be;
+    let join = be.e.addr();
+    let exit = be.stub_addr(cx.snapno);
+    let branch = be.e.jcc32_fixup(Cond::Ne);
+    be.e.alu_mi(Alu::Cmp, Width::W32, Mem::base(owner, Field::HdrAux.offset() as i32), 0);
+    be.cold_list_checks.push(ColdListPresent { owner, index, exit, join, branch });
+    Ok(())
+}
+
+struct ColdListPresent {
+    owner: Gpr,
+    index: Gpr,
+    exit: u64,
+    join: u64,
+    branch: Fixup,
+}
+
+impl ColdListPresent {
+    fn emit(self, be: &mut X64<'_>) -> Result<(), AsmError> {
+        use objects::list;
+        let Self { owner, index, exit, join, branch } = self;
+        let aux = Mem::base(owner, Field::HdrAux.offset() as i32);
+        let cap = Mem::base(owner, Field::ListCap.offset() as i32);
+        let items = Mem::base(owner, Field::ListItems.offset() as i32);
+        let e = &mut be.e;
+        e.jmp(join).map_err(asm_error)?;
+        e.jcc(Cond::B, exit).map_err(asm_error)?;
+        // Memory BT selects the word with the high bits of the bounded index and
+        // tests its low six bits. The entire word is part of the sparse backing.
+        forms::bt_rm64_r64(e, RegMem::Mem(Mem::base(TMP, 0)), index);
+        e.alu_rm(Alu::Add, Width::W64, TMP, items);
+        let bitmap = Mem::index_only(TMP, Scale::S8, (list::BITMAP_PAST_CAP * 8) as i32)
+            .expect("index register");
+        e.lea(Width::W64, TMP, bitmap);
+        e.mov_rm(Width::W64, TMP, cap);
+        e.jcc(Cond::E, join).map_err(asm_error)?;
+        e.test_mi(Width::W32, aux, list::JS_HOLES as i32);
+        e.jcc(Cond::Ne, exit).map_err(asm_error)?;
+        e.test_mi(Width::W32, aux, list::JS_LOCKED as i32);
+        e.fix(branch, e.addr()).map_err(asm_error)
+    }
 }
 
 /// A watched owner needs a barrier, unless the boxed RHS of an indexed store is immediate.

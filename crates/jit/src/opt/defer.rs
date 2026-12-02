@@ -27,7 +27,7 @@
 //! [`MAX_DEFERRED`] locations are deferred (each adds an entry to every later snapshot). An exit writes those entries into memory (with the write barrier) before the
 //! interpreter resumes, so memory is exactly as if the stores had run.
 
-use super::mem::{Alias, Loc, alias_at, load_loc, store_loc};
+use super::mem::{Alias, Loc, alias_at, list_presence_reads, load_loc, store_loc};
 use crate::ir::sunk::exit_allocates;
 use crate::ir::{Field, IrBuf, IrOp, IrRef, IrType, RID_NONE, RID_SINK, SnapEntry, StoreTarget};
 
@@ -176,6 +176,7 @@ fn observes(
         // The JS probe reads slots and entry keys/hashes through raw pointers. Unknown
         // raw addresses may alias a pending store just like an unclassified XLOAD.
         IrOp::TPROBE => true,
+        IrOp::LPRESENT => list_presence_reads(buf, ins.ref1(), loc),
         // A collection reads the object as memory has it (a list's `len` decides which items
         // it traces, an instance's `hdr.aux` its bound slots): no store may be pending there.
         op if op.is_sinkable() => !tolerant,
@@ -214,6 +215,7 @@ const fn may_observe(op: IrOp) -> bool {
             | IrOp::LREV
             | IrOp::DPROBE
             | IrOp::TPROBE
+            | IrOp::LPRESENT
             | IrOp::FLOAD
             | IrOp::ALOAD
             | IrOp::ILOAD

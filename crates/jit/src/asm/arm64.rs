@@ -110,6 +110,7 @@ pub struct Arm64<'a> {
     cold_funcs: Vec<ColdFunc>,
     /// Conditional barrier and profile calls emitted below the hot entry.
     cold_calls: Vec<ColdCall>,
+    cold_list_checks: Vec<ColdListPresent>,
     /// Scratch registers carrying unchanged values around the loop back edge.
     loop_live_scratch: RegSet,
     /// Straight-line constant initializers, consumed in reverse IR order.
@@ -196,6 +197,7 @@ impl<'a> Arm64<'a> {
             cold_allocs: Vec::new(),
             cold_funcs: Vec::new(),
             cold_calls: Vec::new(),
+            cold_list_checks: Vec::new(),
             loop_live_scratch: RegSet::EMPTY,
             images: Vec::new(),
             const_literals: Vec::new(),
@@ -465,6 +467,9 @@ impl Backend for Arm64<'_> {
         for cold in core::mem::take(&mut self.cold_calls) {
             cold.emit(self)?;
         }
+        for cold in core::mem::take(&mut self.cold_list_checks) {
+            cold.emit(self)?;
+        }
         if self.e.is_full() {
             return Err(AsmError::McodeFull);
         }
@@ -721,6 +726,7 @@ impl Backend for Arm64<'_> {
             }
             IrOp::FREF | IrOp::IREF | IrOp::AREF => address(cx, r, ins),
             IrOp::SLOAD | IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => load(cx, r, ins),
+            IrOp::LPRESENT => list_present(cx, ins),
             IrOp::DPROBE => dict_probe(cx, r, ins),
             IrOp::TPROBE => table_probe(cx, r, ins),
             IrOp::LREV => reverse_list(cx, ins),
@@ -3911,6 +3917,59 @@ fn reverse_list(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     cx.be.emit(enc::cmp(Width::X, lo, hi, Shift::Lsl, 0))?;
     cx.be.emit(enc::mov(Width::X, hi, gpr(last)))?;
     cx.be.emit(enc::mov(Width::X, lo, gpr(first)))
+}
+
+/// Dense owners need only the ordinary `hdr.aux == 0` test. The sparse continuation
+/// checks the bitmap and either rejoins after the guard or takes its snapshot's exit.
+fn list_present(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
+    let owner = cx.alloc1(ins.ref1(), GPRS)?;
+    let index = gpr(cx.alloc1(ins.ref2(), GPRS.without(owner))?);
+    let owner = gpr(owner);
+    let be = &mut cx.be;
+    let join = be.e.addr();
+    let exit = be.stub_addr(cx.snapno);
+    be.emit(enc::cbz(true, Width::W, TMP, 0))?;
+    let branch = be.e.pos();
+    be.emit(enc::ldst(
+        IntMem::LdrW,
+        TMP,
+        Addr::Scaled(owner, i64::from(Field::HdrAux.offset())),
+    ))?;
+    be.cold_list_checks.push(ColdListPresent { owner, index, exit, join, branch });
+    Ok(())
+}
+
+struct ColdListPresent {
+    owner: Gpr,
+    index: Gpr,
+    exit: u64,
+    join: u64,
+    branch: usize,
+}
+
+impl ColdListPresent {
+    fn emit(self, be: &mut Arm64<'_>) -> Result<(), AsmError> {
+        use objects::list;
+        let Self { owner, index, exit, join, branch } = self;
+        be.e.b(join).map_err(asm_error)?;
+        be.e.b_cond(Cond::Ne, exit).map_err(asm_error)?;
+        be.emit(enc::tst_imm(Width::W, TMP, 1))?;
+        be.emit(enc::data_reg(DataReg::Lsr, Width::X, TMP, TMP, index))?;
+        be.emit(enc::ldst(IntMem::LdrX, TMP, Addr::Index(TMP2, TMP, enc::IndexExt::Lsl, true)))?;
+        be.emit(enc::ldst(
+            IntMem::LdrX, TMP2, Addr::Scaled(owner, i64::from(Field::ListItems.offset())),
+        ))?;
+        be.emit(enc::add_shifted(AddSub::Add, Width::X, TMP, TMP, index, Shift::Lsr, 6))?;
+        be.emit(enc::add_imm(AddSub::Add, Width::X, TMP, TMP, list::BITMAP_PAST_CAP as u32, false))?;
+        be.emit(enc::ldst(
+            IntMem::LdrX, TMP, Addr::Scaled(owner, i64::from(Field::ListCap.offset())),
+        ))?;
+        branch_to_join(be, Cond::Eq, Cond::Ne, join)?;
+        be.emit(enc::tst_imm(Width::W, TMP, u64::from(list::JS_HOLES)))?;
+        be.e.b_cond(Cond::Ne, exit).map_err(asm_error)?;
+        be.emit(enc::tst_imm(Width::W, TMP, u64::from(list::JS_LOCKED)))?;
+        be.patch_cold(branch)
+    }
 }
 
 /// A watched owner needs a barrier, unless the boxed RHS of an indexed store is immediate.
