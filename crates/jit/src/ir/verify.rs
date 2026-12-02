@@ -1375,7 +1375,10 @@ impl Checker<'_> {
                     format!("{} requires a NEWTYPED allocation", field.name())
                 })?;
 
-                ensure(!field.readonly(), || {
+                let owner = self.buf.ins(addr.ref1());
+                let join_metadata = matches!(field, Field::StrLength | Field::StrState)
+                    && owner.op() == IrOp::NEWSTRJOIN && objects::string::inline_join_variable(owner.op2);
+                ensure(!field.readonly() || join_metadata, || {
                     format!("{} is read-only", field.name())
                 })?;
                 if field.kind() == FieldKind::Val {

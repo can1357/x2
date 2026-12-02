@@ -2475,6 +2475,32 @@ fn join_around(rt: &mut Rt, texts: &[Gc<Str>], index: usize) -> PyResult<Value> 
 /// Largest width-1 join whose complete byte payload and terminator fit in five words.
 pub const INLINE_JOIN_LIMIT: usize = 39;
 
+/// Flag on inline join recipes whose low byte encodes capacity instead of length.
+const INLINE_JOIN_VARIABLE: u16 = 0x200;
+
+/// Whether an inline join recipe uses runtime length and ASCII metadata.
+pub const fn inline_join_variable(spec: u16) -> bool {
+    spec & INLINE_JOIN_VARIABLE != 0
+}
+
+/// Smallest supported string size class for a variable inline join of the observed length.
+pub const fn inline_join_variable_spec(length: usize) -> Option<u16> {
+    let capacity = match length {
+        0..=7 => 7,
+        8..=23 => 23,
+        _ => return None,
+    };
+    Some(INLINE_JOIN_VARIABLE | capacity)
+}
+
+const _: () = {
+    // All flat strings (even the empty singleton) own their first padded payload word.
+    let Some(class) = gc::SizeClass::for_size(Str::DATA_OFFSET + 1) else {
+        panic!("string header must fit a small class");
+    };
+    assert!(Str::DATA_OFFSET + 8 <= class.bytes());
+};
+
 /// Length and ASCII flag of an inline JIT join.
 pub const fn inline_join_spec(length: usize, ascii: bool) -> Option<u16> {
     if length < 2 || length > INLINE_JOIN_LIMIT { return None; }
@@ -2485,7 +2511,11 @@ pub const fn inline_join_spec(length: usize, ascii: bool) -> Option<u16> {
 pub const fn inline_join_layout(spec: u16) -> Option<(usize, u64, u16)> {
     let n = (spec & 0xFF) as usize;
     let ascii = spec & 0x100 != 0;
-    if spec & !0x1FF != 0 || inline_join_spec(n, ascii).is_none() {
+    if inline_join_variable(spec) {
+        if !matches!(n, 7 | 23) || spec != INLINE_JOIN_VARIABLE | n as u16 {
+            return None;
+        }
+    } else if spec & !0x1FF != 0 || inline_join_spec(n, ascii).is_none() {
         return None;
     }
     let state = 1 | if ascii { ASCII as u64 } else { 0 };

@@ -907,8 +907,11 @@ fn initializes_bigint_payload(ir: &IrBuf, object: IrRef) -> bool {
 }
 
 /// All payload words are written before the first escape, guard or collection point.
-fn initializes_str_join(ir: &IrBuf, alloc: IrRef, words: u16) -> bool {
+fn initializes_str_join(ir: &IrBuf, alloc: IrRef, words: u16, variable: bool) -> bool {
     let mut pending = (1_u16 << words) - 1;
+    if variable {
+        pending |= 0x60; // The length and state follow the five possible payload bits.
+    }
     for r in (alloc.0 + 1..ir.nins().0).map(IrRef) {
         let ins = ir.ins(r);
         match ins.op() {
@@ -919,8 +922,14 @@ fn initializes_str_join(ir: &IrBuf, alloc: IrRef, words: u16) -> bool {
                 {
                     return false;
                 }
-                let Some(word) = crate::ir::Field::from_u16(addr.op2).and_then(crate::ir::Field::str_join_word) else {
-                    return false;
+                let word = match crate::ir::Field::from_u16(addr.op2) {
+                    Some(crate::ir::Field::StrLength) if variable => 5,
+                    Some(crate::ir::Field::StrState) if variable => 6,
+                    Some(field) => {
+                        let Some(word) = field.str_join_word() else { return false };
+                        word
+                    }
+                    None => return false,
                 };
                 pending &= !(1 << word);
                 if pending == 0 { return true; }
@@ -1037,9 +1046,17 @@ pub(crate) fn inline_alloc_plan(
             }
             let (size, state, words) = string::inline_join_layout(ins.op2)?;
             payload[0] = PayloadRun::words(Str::HASH_OFFSET, 1, u64::MAX);
-            payload[1] = PayloadRun::words(Str::LENGTH_OFFSET, 1, u64::from(ins.op2 & 0xFF));
-            payload[2] = PayloadRun::words(Str::STATE_OFFSET, 1, state);
-            if !initializes_str_join(ir, r, words) {
+            let variable = string::inline_join_variable(ins.op2);
+            let fills = initializes_str_join(ir, r, words, variable);
+            // The state store initializes only its low 32 bits; the adjacent UTF-16
+            // layout word must still be zero even when the recorder fills the payload.
+            if !variable || !fills {
+                payload[1] = PayloadRun::words(Str::LENGTH_OFFSET, 1, u64::from(ins.op2 & 0xFF));
+                payload[2] = PayloadRun::words(Str::STATE_OFFSET, 1, state);
+            } else {
+                payload[1] = PayloadRun::words(Str::STATE_OFFSET, 1, 0);
+            }
+            if !fills {
                 payload[3] = PayloadRun::words(Str::DATA_OFFSET, words, 0);
             }
             (abi::ObjKind::Str, ir.payload(ins.ref1()), size, 0)

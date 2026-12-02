@@ -2526,9 +2526,8 @@ fn fill_hole(rec: &mut Recorder, receiver: IrRef, index: IrRef, item: IrRef) -> 
 
 fn str_len(rec: &mut Recorder, source: IrRef, text: Gc<Str>) -> RecResult<IrRef> {
     if rec.ir().op(source) == IrOp::NEWSTRJOIN {
-        // Every packed join unit is Latin-1, so its fixed size is also its UTF-16 length.
-        let units = rec.ir().ins(source).op2 as u8;
-        return rec.ki64(i64::from(units));
+        // Every packed join unit is Latin-1, even when its length is computed at runtime.
+        return rec.emit(IrOp::FLOAD, IrType::I64, source.0, Field::StrLength as u16);
     }
     if let Some(known) = join::known_text(rec, source) {
         return rec.ki64(string::utf16_len(known) as i64);

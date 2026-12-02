@@ -170,8 +170,11 @@ pub fn store_target(buf: &IrBuf, store: IrIns) -> Option<(IrRef, SunkTarget)> {
         (IrOp::NEWOBJ, SunkTarget::Inline(_) | SunkTarget::Field(_)) => true,
         (IrOp::NEWCELL, SunkTarget::Field(Field::CellContents)) => true,
         (IrOp::NEWTYPED, SunkTarget::Field(field)) => field.typed_view_init(),
-        (IrOp::NEWSTRJOIN, SunkTarget::Field(field)) => field.str_join_word().is_some_and(|word|
-            objects::string::inline_join_layout(alloc.op2).is_some_and(|(_, _, n)| word < n)),
+        (IrOp::NEWSTRJOIN, SunkTarget::Field(field)) => {
+            (objects::string::inline_join_variable(alloc.op2) && matches!(field, Field::StrLength | Field::StrState))
+                || field.str_join_word().is_some_and(|word|
+                    objects::string::inline_join_layout(alloc.op2).is_some_and(|(_, _, n)| word < n))
+        }
         (IrOp::NEWBIGINT, SunkTarget::Field(field)) => {
             matches!(field, Field::IntLow | Field::IntHigh | Field::HdrAux)
         }

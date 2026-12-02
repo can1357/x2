@@ -97,6 +97,62 @@ for (let run = 0; run < 12; run++) {
     }
 }
 
+function retainWidths(left, right, n, edited) {
+    const rows = new Array(n);
+    for (let i = 0; i < n; i++) {
+        const a = i >= 80 && edited ? edited[(i - 80) & 7] : left[i & 7];
+        rows[i] = a + right[i & 7];
+    }
+    return rows;
+}
+
+const shortLeft = ['wx', 'wxy', 'éç', '', 'xy\0', 'w', 'abcde', 'abcdef'];
+const shortRight = ['_', '-', ':', 'q', 'r', 'xy', 'é', 'Z'];
+const wideLeft = ['1234567', '界', '123456789012345678901234567890123456789', 'é', '', '🌿', 'w\0', 'xyz'];
+for (let run = 0; run < 6; run++) {
+    const rows = retainWidths(shortLeft, shortRight, 112, wideLeft);
+    for (let i = 0; i < rows.length; i++) {
+        const a = i < 80 ? shortLeft[i & 7] : wideLeft[(i - 80) & 7];
+        check(rows[i] === [a, shortRight[i & 7]].join(''), 'runtime offsets and general-width side exits');
+    }
+}
+
+function retainClass(left, right, count) {
+    const rows = new Array(count);
+    for (let i = 0; i < count; i++) {
+        const a = left[i & 7], b = right[i & 7];
+        rows[i] = `${a}:${b}${a}${b}`;
+    }
+    return rows;
+}
+const mediumLeft = ['xyzq', 'éç', 'abcdef', 'abcde', 'xyz123', 'é\0', 'abcdefg', ''];
+const mediumRight = ['abcdefg', 'wxyz0', 'abcde', 'xyz123', 'xyz123', 'w', 'xyz123', '界'];
+for (let run = 0; run < 6; run++) {
+    const rows = retainClass(mediumLeft, mediumRight, 96);
+    for (let i = 0; i < rows.length; i++) {
+        const a = mediumLeft[i & 7], b = mediumRight[i & 7];
+        check(rows[i] === [a, ':', b, a, b].join(''), 'packed class boundaries and wide parts');
+    }
+}
+
+function widthsOnExit(n, stop, left, right) {
+    let count = 0;
+    for (let i = 0; i < n; i++) {
+        const joined = left[i & 7] + right[i & 7];
+        if (i === stop) return joined;
+        count += joined.length;
+    }
+    return count;
+}
+let widthCount = 0;
+for (let i = 0; i < 8; i++) widthCount += shortLeft[i].length + shortRight[i].length;
+for (let run = 0; run < 12; run++) {
+    check(widthsOnExit(128, -1, shortLeft, shortRight) === 16 * widthCount, 'mixed-width sunk length');
+    const stop = 104 + (run & 7);
+    check(widthsOnExit(128, stop, shortLeft, shortRight) === [shortLeft[stop & 7], shortRight[stop & 7]].join(''),
+        'mixed-width join from an exit snapshot');
+}
+
 function joinedOnExit(n, stop, a, b) {
     for (let i = 0; i < n; i++) {
         const joined = a + b;

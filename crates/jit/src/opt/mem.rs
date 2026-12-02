@@ -1445,7 +1445,9 @@ impl Events {
             return events;
         }
         let stores: &[IrOp] = match loc {
-            Loc::Field { field, .. } if field.readonly() => &[IrOp::XSTORE],
+            Loc::Field { obj, field } if field.readonly()
+                && !(matches!(field, Field::StrLength | Field::StrState) && buf.op(obj) == IrOp::NEWSTRJOIN
+                    && objects::string::inline_join_variable(buf.ins(obj).op2)) => &[IrOp::XSTORE],
             Loc::Field { .. } => &[IrOp::FSTORE, IrOp::XSTORE],
             Loc::Item { .. } => &[IrOp::ASTORE, IrOp::XSTORE],
             Loc::Inline { .. } => &[IrOp::ISTORE, IrOp::XSTORE],
@@ -1682,7 +1684,11 @@ pub fn forward_load(
             if obj == floor && buf.op(obj) == IrOp::NEWSTRJOIN =>
         {
             let k = if matches!(loc, Loc::Field { field: Field::StrLength, .. }) {
-                buf.ki64(i64::from(buf.ins(obj).op2 & 0xFF))?
+                let spec = buf.ins(obj).op2;
+                if objects::string::inline_join_variable(spec) {
+                    return Ok(None);
+                }
+                buf.ki64(i64::from(spec & 0xFF))?
             } else {
                 buf.k32(IrType::U32, 0)?
             };

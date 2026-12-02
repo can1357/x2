@@ -6073,25 +6073,31 @@ fn build_str_parts(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         rec.set(insn.a, joined);
         return Ok(());
     }
-    let plan = plan_parts(rec, insn, (&parts, &slots), js)?;
-    let formats = plan.iter().any(|part| matches!(part, PlanPart::Format(..)));
-    if formats || parts.len() > 4 && parts.iter().any(|part| part.is_const()) {
-        let text = build_planned(rec, &plan, js)?;
-        if js {
-            rec.end_run();
+    let short = if js && parts.len() <= SHORT_JOIN_PARTS {
+        let mut observed = [Value::NONE; SHORT_JOIN_PARTS];
+        for (value, &slot) in observed.iter_mut().zip(&slots) {
+            *value = rec.value(slot);
         }
-        rec.set(insn.a, text);
-        return Ok(());
-    }
-    // Up to four parts per `str_build` (one allocation each): the text so far, then three
-    // more parts per further step.
-    let (first, mut rest) = parts.split_at(parts.len().min(4));
-    let short = if js && rest.is_empty() {
-        let observed = short_join_values(rec, &slots);
-        short_str_join(rec, first.iter().copied().zip(observed))?
+        short_str_join(rec, parts.iter().copied().zip(observed))?
     } else {
         None
     };
+    if short.is_none() {
+        let plan = plan_parts(rec, insn, (&parts, &slots), js)?;
+        let formats = plan.iter().any(|part| matches!(part, PlanPart::Format(..)));
+        if formats || parts.len() > 4 && parts.iter().any(|part| part.is_const()) {
+            let text = build_planned(rec, &plan, js)?;
+            if js {
+                rec.end_run();
+            }
+            rec.set(insn.a, text);
+            return Ok(());
+        }
+    }
+    // Up to four parts per `str_build` (one allocation each): the text so far, then three
+    // more parts per further step.
+    let split = if short.is_some() { parts.len() } else { parts.len().min(4) };
+    let (first, mut rest) = parts.split_at(split);
     let mut text = match short {
         Some(text) => text,
         None => str_build(rec, first)?,
@@ -6112,7 +6118,7 @@ fn build_str_parts(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 sources[index] = if part.is_const() {
                     ConcatPart::Ref(part)
                 } else {
-                    ConcatPart::Reg(insn.b + index)
+                    ConcatPart::Reg(slots[index])
                 };
             }
             rec.set_fresh(text, insn.a, FreshKind::Concat { parts: sources, len: parts.len() as u8 });
@@ -6517,6 +6523,8 @@ fn str_plan(rec: &mut Recorder, items: &[Value], args: &[IrRef]) -> RecResult<Ir
     rec.emit(IrOp::UNBOX, IrType::STR.guarded(), built.0, 0)
 }
 
+const SHORT_JOIN_PARTS: usize = 8;
+
 /// A source for the short Latin-1 join: an exact text or a plain single decimal digit.
 #[derive(Clone, Copy)]
 enum ShortStrPart {
@@ -6524,12 +6532,12 @@ enum ShortStrPart {
     Digit(IrRef),
 }
 
-/// Bump-allocate a fixed-size Latin-1 result and initialize its packed payload in IR.
+/// Bump-allocate a short Latin-1 result and initialize its packed payload in IR.
 fn short_str_join(
     rec: &mut Recorder,
     parts: impl ExactSizeIterator<Item = (IrRef, Value)>,
 ) -> RecResult<Option<IrRef>> {
-    let mut sources = [None; 4];
+    let mut sources = [None; SHORT_JOIN_PARTS];
     if parts.len() > sources.len() {
         return Ok(None);
     }
@@ -6541,7 +6549,7 @@ fn short_str_join(
             return Ok(None);
         }
         let Some(bytes) = string::narrow_units(&text) else { return Ok(None) };
-        if bytes.is_empty() || bytes.len() > string::INLINE_JOIN_LIMIT {
+        if bytes.len() > string::INLINE_JOIN_LIMIT {
             return Ok(None);
         }
         total += bytes.len();
@@ -6552,27 +6560,23 @@ fn short_str_join(
             _ => return Ok(None),
         });
     }
+    if sources.iter().flatten().any(|source| matches!(source, ShortStrPart::Text(r, _) if !r.is_const())) {
+        let Some(spec) = string::inline_join_variable_spec(total) else { return Ok(None) };
+        if sources.iter().flatten().any(|source| matches!(source, ShortStrPart::Text(_, text) if string::len(*text) > 7)) {
+            return Ok(None);
+        }
+        return variable_str_join(rec, sources, spec).map(Some);
+    }
     let Some(spec) = string::inline_join_spec(total, ascii) else { return Ok(None) };
     helpers::guard_unobserved_allocs(rec)?;
     let zero = rec.ki64(0)?;
     let mut words = [zero; 5];
     let mut dst = 0;
     for source in sources.into_iter().flatten() {
-        let (part, text) = match source {
-            ShortStrPart::Text(part, text) => (part, text),
+        let text = match source {
+            ShortStrPart::Text(_, text) => text,
             ShortStrPart::Digit(part) => {
-                // In a side trace a previously masked digit can arrive in a stack slot.
-                // Keep the packed path there, but resume the general join if its width grows.
-                let digit = if let Some((digit, 0..=9)) = masked_int(rec, part) {
-                    digit
-                } else {
-                    let digit = widen(rec, part)?;
-                    let nine = rec.ki64(9)?;
-                    rec.guard(IrOp::ULE, digit, nine)?;
-                    digit
-                };
-                let ascii_zero = rec.ki64(i64::from(b'0'))?;
-                let byte = rec.emit(IrOp::BOR, IrType::I64, digit.0, ascii_zero.0)?;
+                let byte = short_join_digit(rec, part)?;
                 let word = &mut words[dst / 8];
                 *word = append_str_bits(rec, *word, byte, dst % 8)?;
                 dst += 1;
@@ -6580,30 +6584,12 @@ fn short_str_join(
             }
         };
         let bytes = string::narrow_units(&text).expect("checked Latin-1");
-        let dynamic = if part.is_const() {
-            None
-        } else {
-            let length = rec.emit(IrOp::FLOAD, IrType::I64, part.0, Field::StrLength as u16)?;
-            let n = rec.ki64(bytes.len() as i64)?;
-            rec.guard(IrOp::EQ, length, n)?;
-            let state = rec.emit(IrOp::FLOAD, IrType::U32, part.0, Field::StrState as u16)?;
-            let state = rec.emit(IrOp::CONV, IrType::I64, state.0, conv_mode(IrType::U32, IrType::I64))?;
-            let mask = rec.ki64(i64::from(7 | Str::PREFIX_FLAG | Str::ASCII_FLAG))?;
-            let state = rec.emit(IrOp::BAND, IrType::I64, state.0, mask.0)?;
-            let wanted = rec.ki64(i64::from(1 | if string::is_ascii(text) { Str::ASCII_FLAG } else { 0 }))?;
-            rec.guard(IrOp::EQ, state, wanted)?;
-            Some(rec.emit(IrOp::FREF, IrType::PTR, part.0, Field::StrData as u16)?)
-        };
         let mut src = 0;
         while src < bytes.len() {
             let n = (8 - dst % 8).min(bytes.len() - src);
-            let word = if let Some(data) = dynamic {
-                short_str_bits(rec, data, src, n, bytes.len())?
-            } else {
-                let mut word = [0; 8];
-                word[..n].copy_from_slice(&bytes[src..src + n]);
-                rec.ki64(i64::from_le_bytes(word))?
-            };
+            let mut word = [0; 8];
+            word[..n].copy_from_slice(&bytes[src..src + n]);
+            let word = rec.ki64(i64::from_le_bytes(word))?;
             let entry = &mut words[dst / 8];
             *entry = append_str_bits(rec, *entry, word, dst % 8)?;
             src += n;
@@ -6621,40 +6607,123 @@ fn short_str_join(
     Ok(Some(joined))
 }
 
-/// Read `n` bytes at `from` as the low bits of a word, never reading past the source.
-fn short_str_bits(rec: &mut Recorder, data: IrRef, from: usize, n: usize, len: usize) -> RecResult<IrRef> {
-    let load = |rec: &mut Recorder, from: usize, width: usize| {
-        let index = rec.ki64(from as i64)?;
-        let at = rec.emit(IrOp::ADD, IrType::PTR, data.0, index.0)?;
-        let ty = match width {
-            1 => IrType::U8,
-            2 => IrType::U16,
-            4 => IrType::U32,
-            _ => IrType::I64,
-        };
-        let word = rec.emit(IrOp::XLOAD, ty, at.0, XLOAD_READONLY | width.ilog2() as u16)?;
-        if ty == IrType::I64 { Ok(word) }
-        else { rec.emit(IrOp::CONV, IrType::I64, word.0, conv_mode(ty, IrType::I64)) }
+/// A plain decimal digit, guarded when the trace has no constant-mask proof.
+fn short_join_digit(rec: &mut Recorder, part: IrRef) -> RecResult<IrRef> {
+    let digit = if let Some((digit, 0..=9)) = masked_int(rec, part) {
+        digit
+    } else {
+        let digit = widen(rec, part)?;
+        let nine = rec.ki64(9)?;
+        rec.guard(IrOp::ULE, digit, nine)?;
+        digit
     };
-    let width = n.next_power_of_two();
-    if width <= len {
-        let at = from.min(len - width);
-        let mut word = load(rec, at, width)?;
-        let skip = from - at;
-        if skip != 0 {
-            let shift = rec.ki64((8 * skip) as i64)?;
-            word = rec.emit(IrOp::BSHR, IrType::I64, word.0, shift.0)?;
-        }
-        if n + skip < width {
-            let mask = rec.ki64((1_i64 << (8 * n)) - 1)?;
-            word = rec.emit(IrOp::BAND, IrType::I64, word.0, mask.0)?;
-        }
-        return Ok(word);
+    let ascii_zero = rec.ki64(i64::from(b'0'))?;
+    rec.emit(IrOp::BOR, IrType::I64, digit.0, ascii_zero.0)
+}
+
+/// Pack flat Latin-1 pieces into the observed size class, with runtime byte offsets.
+fn variable_str_join(
+    rec: &mut Recorder,
+    sources: [Option<ShortStrPart>; SHORT_JOIN_PARTS],
+    spec: u16,
+) -> RecResult<IrRef> {
+    helpers::guard_unobserved_allocs(rec)?;
+    let zero = rec.ki64(0)?;
+    let one = rec.ki64(1)?;
+    let ascii = rec.ki64(i64::from(Str::ASCII_FLAG))?;
+    let mut state = ascii;
+    let mut total = zero;
+    let capacity = i64::from(spec as u8);
+    let nwords = (capacity as usize + 1) / 8;
+    let mut fields = [None; SHORT_JOIN_PARTS];
+    for (field, source) in fields.iter_mut().zip(sources.into_iter().flatten()) {
+        let (word, length, dynamic) = match source {
+            ShortStrPart::Text(r, _) if !r.is_const() => {
+                let tag = rec.emit(IrOp::FLOAD, IrType::U32, r.0, Field::StrState as u16)?;
+                let tag = rec.emit(IrOp::CONV, IrType::I64, tag.0, conv_mode(IrType::U32, IrType::I64))?;
+                let mask = rec.ki64(i64::from(Str::FIELDS_PIN_MASK))?;
+                let layout = rec.emit(IrOp::BAND, IrType::I64, tag.0, mask.0)?;
+                rec.guard(IrOp::EQ, layout, one)?;
+                state = rec.emit(IrOp::BAND, IrType::I64, state.0, tag.0)?;
+                let length = rec.emit(IrOp::FLOAD, IrType::I64, r.0, Field::StrLength as u16)?;
+                if nwords != 1 {
+                    let seven = rec.ki64(7)?;
+                    rec.guard(IrOp::ULE, length, seven)?;
+                }
+                // A flat str owns the first eight bytes of its padded slot, even if
+                // fewer than eight are initialized. Mask out padding before using it.
+                let data = rec.emit(IrOp::FREF, IrType::PTR, r.0, Field::StrData as u16)?;
+                let word = rec.emit(IrOp::XLOAD, IrType::I64, data.0, XLOAD_READONLY | 3)?;
+                (word, length, true)
+            }
+            ShortStrPart::Text(_, text) => {
+                if !string::is_ascii(text) {
+                    state = zero;
+                }
+                let bytes = string::narrow_units(&text).expect("checked Latin-1");
+                let mut word = [0; 8];
+                word[..bytes.len()].copy_from_slice(bytes);
+                (rec.ki64(i64::from_le_bytes(word))?, rec.ki64(bytes.len() as i64)?, false)
+            }
+            ShortStrPart::Digit(r) => (short_join_digit(rec, r)?, one, false),
+        };
+        *field = Some((word, length, dynamic, total));
+        total = rec.emit(IrOp::ADD, IrType::I64, total.0, length.0)?;
     }
-    let first = width / 2;
-    let lo = load(rec, from, first)?;
-    let hi = short_str_bits(rec, data, from + first, n - first, len)?;
-    append_str_bits(rec, lo, hi, first)
+    let limit = rec.ki64(capacity)?;
+    rec.guard(IrOp::ULE, total, limit)?;
+    if nwords != 1 {
+        let seven = rec.ki64(7)?;
+        rec.guard(IrOp::UGT, total, seven)?;
+    }
+    let three = rec.ki64(3)?;
+    let all = rec.ki64(-1)?;
+    let mut payload = [zero; 3];
+    let mut max_suffix = 0_usize;
+    for (mut word, length, dynamic, offset) in fields.into_iter().flatten().rev() {
+        let bits = rec.emit(IrOp::BSHL, IrType::I64, length.0, three.0)?;
+        if dynamic {
+            let high = rec.emit(IrOp::BSHL, IrType::I64, all.0, bits.0)?;
+            let low = rec.emit(IrOp::BNOT, IrType::I64, high.0, 0)?;
+            word = rec.emit(IrOp::BAND, IrType::I64, word.0, low.0)?;
+        }
+        if nwords == 1 {
+            let offset = rec.emit(IrOp::BSHL, IrType::I64, offset.0, three.0)?;
+            let word = rec.emit(IrOp::BSHL, IrType::I64, word.0, offset.0)?;
+            payload[0] = rec.emit(IrOp::BOR, IrType::I64, payload[0].0, word.0)?;
+            continue;
+        }
+        // g << (8*n) across words. For n=0 two right shifts totalling 64,
+        // rather than one wrapping shift, make the incoming high bits zero.
+        let prior = max_suffix;
+        max_suffix += if dynamic { 7 } else { rec.ir().const_raw(length).expect("fixed length") as usize };
+        if prior != 0 {
+            let eight = rec.ki64(8)?;
+            let last = rec.ki64(56)?;
+            let down = rec.emit(IrOp::SUB, IrType::I64, last.0, bits.0)?;
+            for i in (1..max_suffix.div_ceil(8).min(nwords)).rev() {
+                let hi = rec.emit(IrOp::BSHR, IrType::I64, payload[i - 1].0, eight.0)?;
+                let hi = rec.emit(IrOp::BSHR, IrType::I64, hi.0, down.0)?;
+                let lo = rec.emit(IrOp::BSHL, IrType::I64, payload[i].0, bits.0)?;
+                payload[i] = rec.emit(IrOp::BOR, IrType::I64, hi.0, lo.0)?;
+            }
+        }
+        let lower = rec.emit(IrOp::BSHL, IrType::I64, payload[0].0, bits.0)?;
+        payload[0] = rec.emit(IrOp::BOR, IrType::I64, lower.0, word.0)?;
+    }
+    let state = rec.emit(IrOp::BOR, IrType::I64, state.0, one.0)?;
+    let state = rec.emit(IrOp::CONV, IrType::U32, state.0, conv_mode(IrType::I64, IrType::U32))?;
+    let class = runtime(rec).ty(BuiltinType::Str);
+    let class = rec.kobj(class.value(runtime(rec)))?;
+    let joined = rec.emit(IrOp::NEWSTRJOIN, IrType::STR.guarded(), class.0, spec)?;
+    let metadata = [(Field::StrLength as u16, total), (Field::StrState as u16, state)];
+    let payload = payload.into_iter().take(nwords).enumerate()
+        .map(|(i, word)| (Field::StrJoinWord0 as u16 + i as u16, word));
+    for (field, value) in metadata.into_iter().chain(payload) {
+        let at = rec.emit(IrOp::FREF, IrType::PTR, joined.0, field)?;
+        rec.emit(IrOp::FSTORE, IrType::NIL, at.0, value.0)?;
+    }
+    Ok(joined)
 }
 
 /// Add the low bytes of `high` at byte `pos` of a packed word.
@@ -7004,30 +7073,52 @@ pub(super) fn fuse_concat(
     if rec.code().has_flags(CodeFlags::JS) && !concat_can_regroup(rec, &parts[..=n]) {
         return Ok(None);
     }
-    let value = rec.fuse_previous(|rec| build_concat(rec, &parts[..=n]))?;
+    let mut observed = [Value::NONE; 4];
+    if rec.code().has_flags(CodeFlags::JS) {
+        for (index, (&part, out)) in parts[..=n].iter().zip(&mut observed).enumerate() {
+            *out = if index == if prepend { 0 } else { n } {
+                other.0.unwrap_or_else(|| rec.value(other.1))
+            } else {
+                observed_concat_part(rec, part).map_or(Value::NONE, |text| text.value(runtime(rec)))
+            };
+        }
+    }
+    let value = rec.fuse_previous(|rec| build_concat(rec, &parts[..=n], observed))?;
     rec.set_fresh(value, insn.a, FreshKind::Concat { parts, len: len + 1 });
     Ok(Some(value))
 }
 
 /// Re-read the exact string parts at the start of the joined group and build once.
-fn build_concat(rec: &mut Recorder, parts: &[ConcatPart]) -> RecResult<IrRef> {
-    helpers::guard_unobserved_allocs(rec)?;
+fn build_concat(rec: &mut Recorder, parts: &[ConcatPart], observed: [Value; 4]) -> RecResult<IrRef> {
     let mut refs = [IrRef::NONE; 4];
-    let js = rec.code().has_flags(CodeFlags::JS);
     for (out, &part) in refs.iter_mut().zip(parts) {
         *out = concat_part(rec, part)?;
-        if js {
-            guard_concat_decoded(rec, part, *out)?;
+    }
+    let refs = &refs[..parts.len()];
+    let js = rec.code().has_flags(CodeFlags::JS);
+    if js && let Some(joined) = short_str_join(rec, refs.iter().copied().zip(observed))? {
+        return Ok(joined);
+    }
+    helpers::guard_unobserved_allocs(rec)?;
+    if js {
+        for (&part, &r) in parts.iter().zip(refs) {
+            guard_concat_decoded(rec, part, r)?;
         }
     }
-    str_build(rec, &refs[..parts.len()])
+    str_build(rec, refs)
 }
 
 /// The observed input of a concatenation, when it has a bytecode slot or constant.
 fn observed_concat_part(rec: &Recorder, part: ConcatPart) -> Option<Gc<Str>> {
     match part {
         ConcatPart::Reg(slot) => Gc::<Str>::exact(rec.value(slot)),
-        ConcatPart::Ref(r) => rec.ir.const_bits(r).and_then(|bits| Gc::<Str>::exact(Value::from_bits(bits))),
+        ConcatPart::Ref(r) if r.is_const() => {
+            rec.ir.const_bits(r).and_then(|bits| Gc::<Str>::exact(Value::from_bits(bits)))
+        }
+        // An operand already in a register at the start of the joined group can be
+        // a Ref too (for example the second use of `w` in `"key-" + w + ":" + w`).
+        ConcatPart::Ref(r) => rec.slots[rec.baseslot..].iter().position(|&slot| slot == r)
+            .and_then(|slot| Gc::<Str>::exact(rec.value(slot))),
     }
 }
 

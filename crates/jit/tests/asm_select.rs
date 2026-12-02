@@ -345,6 +345,62 @@ snap 1 ins 0008 pc {HEADER} top 2 depth 0 flags 0 count 0 mcofs 0 [ 0:0002 ]
     assert_eq!(string::utf16_len(joined), bytes.len());
     assert!(!string::is_ascii(joined));
     assert!(string::cached_hash(joined).is_none());
+
+    let class = class.as_ptr().addr();
+    let bytes = b"A\0caf\xe9-0123456789abcdef";
+    for (length, capacity) in [(7, 7), (8, 23), (23, 23)] {
+        let spec = string::inline_join_variable_spec(length).expect("variable short join");
+        let mut payload = [0; 24];
+        payload[..length].copy_from_slice(&bytes[..length]);
+        let [lo, mid, hi] = core::array::from_fn(|i| {
+            i64::from_le_bytes(payload[i * 8..][..8].try_into().expect("eight bytes"))
+        });
+        let extra = if capacity == 7 {
+            ""
+        } else {
+            "0012 ptr FREF 0005 str.join_word1\n0013 nil FSTORE 0012 K008\n\
+             0014 ptr FREF 0005 str.join_word2\n0015 nil FSTORE 0014 K010\n"
+        };
+        let end = if capacity == 7 { 12 } else { 16 };
+        let text = format!("trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 obj KOBJ {class:#x}
+k K006 i64 KI64 {lo}
+k K008 i64 KI64 {mid}
+k K010 i64 KI64 {hi}
+k K012 i64 KI64 {capacity}
+k K014 u32 K32 1
+k K015 int KINT 0
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc {HEADER} top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #1 #0x1
+0003 i64 CONV 0002 int.i64
+0004 > nil ULE 0003 K012
+0005 > str NEWSTRJOIN K004 #{spec}
+0006 ptr FREF 0005 str.length
+0007 nil FSTORE 0006 0003
+0008 ptr FREF 0005 str.state
+0009 nil FSTORE 0008 K014
+0010 ptr FREF 0005 str.join_word0
+0011 nil FSTORE 0010 K006
+{extra}snap 1 ins {end:04} pc {HEADER} top 2 depth 0 flags 0 count 0 mcofs 0 [ 0:0005 ]
+{end:04} > nil EQ 0002 K015
+");
+        let ir = jit::ir::parse::parse(&text).expect("variable short join trace");
+        let (exit, frame) = machine.run(&ir, &[Value::NONE.to_bits(), int(length as i64)]);
+        assert_eq!(exit, 1);
+        let joined = Gc::<Str>::exact(Value::from_bits(frame[0])).expect("joined string");
+        assert_eq!(string::narrow_units(&joined), Some(&bytes[..length]));
+        assert_eq!(string::utf16_len(joined), length);
+        assert!(!string::is_ascii(joined));
+
+        let (exit, frame) = machine.run(&ir, &[Value::NONE.to_bits(), int(capacity + 1)]);
+        assert_eq!(exit, 0, "the next size class needs the exit");
+        assert_eq!(frame[0], Value::NONE.to_bits());
+    }
 }
 
 fn int(n: i64) -> u64 {
