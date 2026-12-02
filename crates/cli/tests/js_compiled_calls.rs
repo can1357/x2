@@ -1,5 +1,8 @@
-//! Compiled private member reads, stores, declarations and brand checks preserve their
-//! results across tiers and under GC and deoptimization stress.
+//! Calls compiled code answers without the native helper's published call: private member
+//! reads, stores, declarations and brand checks on an instance's own fields, and `new` of a
+//! builtin class through its direct construction. Every tier prints what Bun prints, with the
+//! baseline tier compiling the call sites after the interpreter planned them, and under
+//! collection and deoptimization stress.
 
 use std::process::Command;
 
@@ -33,4 +36,9 @@ fn prints(program: &str, expected: &str) {
 #[test]
 fn private_members_of_own_fields_keep_their_semantics() {
     prints(data!("js_compiled_private_members.js"), "9039000 6000 3000 30 30 210\n");
+}
+
+#[test]
+fn builtin_classes_construct_directly_with_their_semantics() {
+    prints(data!("js_compiled_builtin_new.js"), "2420876 trueobject\n");
 }

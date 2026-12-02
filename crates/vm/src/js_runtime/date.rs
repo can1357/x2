@@ -310,6 +310,11 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
 ///
 /// # Errors
 /// Allocation failures and the argument conversions of the constructor.
+/// Whether [`construct`] constructs `new ty(...)` (`ty` is exactly `Date`).
+pub(super) fn constructs(rt: &Rt, ty: Gc<Type>) -> bool {
+    type_rt(rt, &JS_DATE_TYPE) == Some(ty)
+}
+
 pub(super) fn construct(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Option<Value>> {
     let Some(ty) = type_rt(rt, &JS_DATE_TYPE) else {
         return Ok(None);

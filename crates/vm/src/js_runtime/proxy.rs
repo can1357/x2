@@ -264,6 +264,14 @@ fn constructor_call(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
     Err(type_error(rt, "Constructor Proxy requires 'new'"))
 }
 
+/// Whether [`new_hook`] constructs `new ctor(...)` (the `Proxy` constructor, a proxy or a
+/// bound function).
+pub(super) fn constructs(rt: &Rt, ctor: Value) -> bool {
+    is_proxy(rt, ctor)
+        || super::protos::bound_parts(ctor).is_some()
+        || (ctor.is_obj() && super::type_rt(rt, &CONSTRUCTOR_TYPE).is_some_and(|ty| ty.value(rt) == ctor))
+}
+
 /// `new ctor(...args)` when `ctor` is the `Proxy` constructor or a proxy; `None` for any
 /// other constructor.
 ///

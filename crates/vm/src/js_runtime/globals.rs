@@ -1917,6 +1917,11 @@ pub(super) fn is_native_wrapper(rt: &Rt, value: Value) -> bool {
     super::native_expando::accepts(rt, value) && wrapper_proto(rt, value).is_some()
 }
 
+/// Whether [`construct`] constructs `new class(...)` (`String`, `Number` or `Boolean`).
+pub(super) fn constructs(rt: &Rt, class: Gc<Type>) -> bool {
+    [&JS_STRING_CTOR, &JS_NUMBER_CTOR, &JS_BOOLEAN_CTOR].into_iter().any(|key| type_rt(rt, key) == Some(class))
+}
+
 /// `new String(v)`, `new Number(v)`, `new Boolean(v)` of the constructors themselves: their
 /// wrapper objects (a call without `new` converts instead). `None` for other constructors.
 pub(super) fn construct(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Option<Value>> {

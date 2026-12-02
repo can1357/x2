@@ -506,6 +506,15 @@ unsafe fn js_new_call(
                     ..Plan::new(Op::CALL_NATIVE, class.ty().version.get(), NATIVE_JS_NEW_NATIVE, ctor)
                 })
             });
+            let cache = cache.or_else(|| {
+                let class = Gc::<Type>::downcast(ctor).filter(|class| class.version.get() != 0 && class.ty().version.get() != 0)?;
+                let construct = js_runtime::js_builtin_new_plan(&vm.rt, ctor)?;
+                Some(Plan {
+                    class_version: class.version.get(),
+                    construct: Some(construct),
+                    ..Plan::new(Op::CALL_NATIVE, class.ty().version.get(), NATIVE_JS_NEW_BUILTIN, ctor)
+                })
+            });
             // SAFETY: the verified owner and site are live. Do not use `vm` after this
             // mutable access to its runtime until a fresh borrow is taken.
             unsafe { install_plan(st.th, owner, o.start(), site, Op::CALL, cache) };
@@ -665,6 +674,11 @@ pub const NATIVE_JS_CONSTRUCTOR_RESULT: u32 = 14;
 /// enters a private getter's frame (`js_runtime::private_getter`), and every other
 /// operation calls the helper's body directly ([`native_cached`]).
 pub const NATIVE_JS_PRIVATE: u32 = 15;
+/// `new C(...)` of a builtin class `js_new` constructs natively
+/// (`js_runtime::js_builtin_new_plan`): the class's identity and versions guarded, its
+/// direct construction (`construct`) on the arguments after the class; no hook probing,
+/// `type.__call__` or `__new__`/`__init__` lookup.
+const NATIVE_JS_NEW_BUILTIN: u32 = 16;
 
 /// The inline answer of a three-value [`NATIVE_JS_PRIVATE`] window `args` (selector,
 /// receiver, brand) for compiled tiers: a lexical data read or brand check
@@ -1008,6 +1022,7 @@ fn variant(plan: &Plan) -> &'static str {
             NATIVE_JS_NEW_CLASS => "js_new_class",
             NATIVE_JS_NEW_FUNCTION => "js_new_function",
             NATIVE_JS_NEW_NATIVE => "js_new_native",
+            NATIVE_JS_NEW_BUILTIN => "js_new_builtin",
             NATIVE_JS_CONTROL => "js_control",
             NATIVE_JS_UNWRAP => "js_unwrap",
             NATIVE_JS_CONSTRUCTOR_RESULT => "js_constructor_result",
@@ -1882,7 +1897,7 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: the code owns the record.
     let cache = unsafe { *site };
     // The JS plans below are tested in their own `aux` branches, cold for Python's calls.
-    if matches!(cache.aux, NATIVE_JS_NEW_CLASS | NATIVE_JS_NEW_FUNCTION | NATIVE_JS_NEW_NATIVE) {
+    if matches!(cache.aux, NATIVE_JS_NEW_CLASS | NATIVE_JS_NEW_FUNCTION | NATIVE_JS_NEW_NATIVE | NATIVE_JS_NEW_BUILTIN) {
         cold_path();
         if cache.aux == NATIVE_JS_NEW_CLASS
             // SAFETY: the X word was fetched; the window is verified.
@@ -2246,6 +2261,27 @@ unsafe fn js_new_cached(
         && ctor == cache.cached
         && cache.version != quicken::POISON
     {
+        if cache.aux == NATIVE_JS_NEW_BUILTIN {
+            let class = Gc::<Type>::downcast(ctor).filter(|class| {
+                class.version.get() == cache.class_version && class.ty().version.get() == cache.version
+            });
+            if let (Some(class), Some(construct)) = (class, cache.construct) {
+                if vm.tracing_active() {
+                    // SAFETY: retain the ordinary native call and its tracing events.
+                    return unsafe { call::call_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE) };
+                }
+                quicken::plans::taken(Op::CALL_NATIVE, "js_new_builtin");
+                // The arguments follow the constructor in the window.
+                let args = st.base.wrapping_add(o.b() + 1);
+                // SAFETY: identity and versions pin the class's construction; the window holds
+                // its `C - 1` arguments.
+                let value = slow!(st, o, construct_cached(st.th, class, args, o.c() - 1, construct));
+                // SAFETY: A is a register; a failed construction never overwrites it.
+                unsafe { st.w(o.a(), value) };
+                return Ctl::Next;
+            }
+            return call_miss!(st, o, site, miss_call);
+        }
         if cache.aux == NATIVE_JS_NEW_NATIVE {
             let class = Gc::<Type>::downcast(ctor).filter(|class| {
                 class.version.get() == cache.class_version && class.ty().version.get() == cache.version

@@ -738,6 +738,11 @@ fn stack_kind(rt: &Rt, ty: Gc<Type>) -> Option<bool> {
     })
 }
 
+/// Whether [`construct`] constructs `new ty(...)` (a stack class or a subclass of one).
+pub(super) fn constructs(rt: &Rt, ty: Gc<Type>) -> bool {
+    stack_kind(rt, ty).is_some()
+}
+
 /// `new C(...args)` for the stack classes and their subclasses (`None` for any other
 /// constructor): a pending stack of `C`. A JS subclass constructor then runs on it (its
 /// `super()` reaches the stacks' no-op `__init__`) and may return another object.

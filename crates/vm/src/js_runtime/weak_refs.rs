@@ -223,6 +223,11 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
 /// `new WeakRef(target)` and `new FinalizationRegistry(callback)` of the classes
 /// themselves; `None` for other constructors. (Subclasses allocate through `__new__` and
 /// initialize through `super(...)`.)
+/// Whether [`construct`] constructs `new class(...)` (`WeakRef` or `FinalizationRegistry`).
+pub(super) fn constructs(rt: &Rt, class: Gc<Type>) -> bool {
+    super::type_rt(rt, &JS_WEAK_REF_TYPE) == Some(class) || super::type_rt(rt, &JS_FINALIZATION_REGISTRY_TYPE) == Some(class)
+}
+
 pub(super) fn construct(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Option<Value>> {
     let Some(class) = Gc::<Type>::downcast(ctor) else { return Ok(None) };
     let init: fn(&mut Rt, Value, &[Value]) -> PyResult<Value> = if super::type_rt(rt, &JS_WEAK_REF_TYPE) == Some(class) {

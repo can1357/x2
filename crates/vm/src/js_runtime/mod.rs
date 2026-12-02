@@ -1404,6 +1404,54 @@ pub fn js_native_new_plan(rt: &Rt, class: Gc<Type>) -> Option<Value> {
     Gc::<Function>::exact(init).is_none().then_some(init)
 }
 
+/// The construction `new ctor(...args)` reduces to when `ctor` is the builtin class `class`
+/// that [`js_new`] constructs natively, for a call site to run directly once the class's
+/// identity and versions are guarded: an exact builtin typed array constructor (or Node's
+/// `Buffer`), which only the typed array hook constructs; or a class that no other hook
+/// claims, without a JavaScript class body or initializer, whose class call is the default
+/// one with a native `__new__` (`typeops::direct_construct`), which `js_new` calls as Python
+/// calls the class (`new Map()`, `new Set(items)`, `new RegExp(source)`). `None` for every
+/// other constructor. Runs no Python, allocates nothing.
+pub fn js_builtin_new_plan(rt: &Rt, ctor: Value) -> Option<typeops::DirectConstruct> {
+    let class = Gc::<Type>::downcast(ctor)?;
+    // The hooks `js_new` tries before the class paths, in its order.
+    if proxy::constructs(rt, ctor)
+        || symbols::is_constructor(rt, ctor)
+        || bigint::is_constructor(rt, ctor)
+        || resource::constructs(rt, class)
+        || date::constructs(rt, class)
+        || web::constructs(rt, class)
+    {
+        return None;
+    }
+    if buffers::native_constructor_kind(rt, class).is_some() {
+        return Some(construct_typed_array);
+    }
+    if globals::constructs(rt, class)
+        || weak_refs::constructs(rt, class)
+        || class.has_flags(TypeFlags::BASE_EXC_SUBCLASS)
+        || js_class_new_plan(rt, class).is_some()
+        || js_native_new_plan(rt, class).is_some()
+        || !typeops::uses_default_type_call(rt, class)
+        || typeops::instantiation_disallowed(rt, class)
+        || class_prototype::is_js_class(class)
+        || js_initializer(class).is_some()
+    {
+        return None;
+    }
+    typeops::direct_construct(rt, class)
+}
+
+/// `new class(...args)` of a builtin typed array constructor ([`js_builtin_new_plan`]); a
+/// class the typed array hook no longer claims takes [`js_new`] whole.
+fn construct_typed_array(rt: &mut Rt, class: Gc<Type>, args: &[Value]) -> PyResult<Value> {
+    if let Some(value) = buffers::construct_builtin(rt, class, args)? {
+        return Ok(value);
+    }
+    let window: Vec<Value> = core::iter::once(Value::heap(abi::Kind::Obj, class.as_ptr())).chain(args.iter().copied()).collect();
+    js_new(rt, Value::NONE, &window)
+}
+
 /// `new class(...args)` of a [`js_native_new_plan`] class: the default allocation, then the
 /// native `init` with the new object as `this`; an object it returns replaces the new one.
 ///
