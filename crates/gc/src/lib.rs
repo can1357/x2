@@ -55,6 +55,7 @@ pub use heap::{
     ValueStack,
 };
 pub use kind::{KindOps, ReleaseFn, SizeFn, TraceFn};
+pub use large::OWN_MAPPING_ABOVE;
 pub use native_stack::{NativeFloor, current_stack_base, current_stack_limit};
 #[cfg(not(target_os = "emscripten"))]
 pub use scratch::{ScratchAlloc, scratch};

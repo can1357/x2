@@ -1,7 +1,10 @@
 //! [`Tracer`]: the sink a kind's trace function reports outgoing references to.
 
+use core::hash::{BuildHasherDefault, Hasher};
 use core::ops::Range;
 use core::ptr::NonNull;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use abi::{GcHeader, Value};
 
@@ -30,21 +33,58 @@ pub enum TraceMode {
 /// some other path (an ephemeron); the table never keeps a key alive.
 ///
 /// A trace function reports such a table with [`Tracer::ephemerons`] and leaves its keys
-/// and values out. Once marking has drained, the collector calls `trace` on every table
-/// reported in this collection and marks what it reports, repeating until a round reports
-/// nothing, so chains of keys reached only through other entries' values settle. Before
-/// anything is freed it calls `sweep`, and every entry whose key died must go: the slot of
-/// a dead key can hold a new object afterwards.
+/// and values out. Once marking has drained, the collector calls `trace` once on every table
+/// reported in this collection; it passes each entry that may need its value kept to
+/// [`Tracer::ephemeron`], which reports the value now if the key is live and otherwise when
+/// marking marks the key, so chains of keys reached only through other entries' values
+/// settle without visiting a table twice. Before anything is freed it calls `sweep`, and
+/// every entry whose key died must go: the slot of a dead key can hold a new object
+/// afterwards.
 ///
 /// Both run during collection with the restrictions of a [`TraceFn`](crate::TraceFn): no
 /// allocation, no Python, no heap writes other than the table's own entries. The owner is
 /// a live (marked or, in a minor collection, old) object of the kind that reported it.
 pub struct EphemeronOps {
-    /// Reports to the tracer the value of every entry whose key `liveness` reports live and
-    /// whose value it does not report live yet.
+    /// Passes the entries whose values this collection may have to keep to
+    /// [`Tracer::ephemeron`]: all of them, or in a minor collection at least those with a
+    /// young key or value.
     pub trace: unsafe fn(NonNull<GcHeader>, &Liveness<'_>, &mut Tracer),
     /// Drops every entry whose key `liveness` reports dead.
     pub sweep: unsafe fn(NonNull<GcHeader>, &Liveness<'_>),
+}
+
+/// The values of settled weak-key entries waiting for one key: a key of several tables (an
+/// instance with private names from more than one class) has several.
+enum Waiting {
+    One(Value),
+    // Boxed to keep an entry at 16 bytes: a major can hold an entry per dead key.
+    Many(Box<Vec<Value>>),
+}
+
+/// Waiting-entry capacity a collection keeps for the next one (about 100 KiB): enough for a
+/// minor's short-lived weak keys without regrowing the table every collection.
+const WAITING_KEPT: usize = 4096;
+
+/// Hashes object addresses with one multiplication: objects are 16-byte aligned, so the
+/// low four bits carry nothing; the high half of the product is folded into the low bits
+/// that pick a bucket.
+#[derive(Default)]
+struct AddrHasher(u64);
+
+impl Hasher for AddrHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(byte)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.0 = (self.0 ^ (value as u64 >> 4)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
 }
 
 /// Values (or table entries) a trace function tests together before reporting any: see
@@ -97,6 +137,16 @@ pub struct Tracer {
     items: Range<usize>,
     /// The weak-key tables reported while marking, settled once it drains.
     ephemerons: Vec<(NonNull<GcHeader>, &'static EphemeronOps)>,
+    /// How many of `ephemerons` this collection has settled.
+    settled: usize,
+    /// Values of settled entries whose keys were not live yet, by key address: marking
+    /// reports them when it marks the key ([`Self::wake`]).
+    waiting: HashMap<usize, Waiting, BuildHasherDefault<AddrHasher>>,
+    /// Whether this major cycle's marking records [`Self::buffer_extent`] reports.
+    record_extents: bool,
+    /// `(header address, payload bytes)` of the buffers reported with
+    /// [`Self::buffer_extent`] while recording: what their owners can still read.
+    extents: Vec<(usize, usize)>,
     /// Last immutable shared owner reported during one uninterrupted mark walk.
     shared_owner: Option<NonNull<GcHeader>>,
     dedup_shared_owners: bool,
@@ -126,9 +176,11 @@ impl Tracer {
         }
     }
 
-    /// Bytes reserved for references not yet processed (the mark stack's capacity).
-    pub(crate) const fn reserved_bytes(&self) -> usize {
+    /// Bytes reserved for references not yet processed (the mark stack's capacity) and for
+    /// weak-key entries waiting for their keys.
+    pub(crate) fn reserved_bytes(&self) -> usize {
         self.pending.capacity() * size_of::<NonNull<GcHeader>>()
+            + self.waiting.capacity() * size_of::<(usize, Waiting)>()
     }
 
     const fn with_mode(mode: TraceMode) -> Self {
@@ -137,6 +189,10 @@ impl Tracer {
             mode,
             items: 0..usize::MAX,
             ephemerons: Vec::new(),
+            settled: 0,
+            waiting: HashMap::with_hasher(BuildHasherDefault::new()),
+            record_extents: false,
+            extents: Vec::new(),
             shared_owner: None,
             dedup_shared_owners: false,
             pins: Vec::new(),
@@ -278,6 +334,39 @@ impl Tracer {
         }
     }
 
+    /// [`Self::buffer`] for an owner that reads only the first `bytes` bytes of `buffer` and
+    /// never writes past them. A major collection gives the pages of a large buffer past
+    /// the largest extent its live owners reported back to the system
+    /// ([`Heap::trim_buffers`](crate::Heap)): an owner that may still write or read further
+    /// (an append buffer's latest string) reports an extent covering the whole buffer
+    /// (`usize::MAX`). Only extents are recorded, so every owner of a buffer reported this
+    /// way must report it this way: a plain [`Self::buffer`] report does not keep pages.
+    #[inline]
+    pub fn buffer_extent<T>(&mut self, buffer: *const T, bytes: usize) {
+        if buffer.is_null() {
+            return;
+        }
+        let header = buffer.cast::<u8>().wrapping_sub(GcHeader::SIZE);
+        if self.record_extents && self.mode == TraceMode::Mark {
+            self.extents.push((header.addr(), bytes));
+        }
+        self.object(header.cast_mut());
+    }
+
+    /// Starts or stops recording [`Self::buffer_extent`] reports (a major cycle's marking).
+    pub(crate) fn record_buffer_extents(&mut self, on: bool) {
+        self.record_extents = on;
+        if !on {
+            self.extents.clear();
+        }
+    }
+
+    /// The extents recorded in this cycle, which stops recording.
+    pub(crate) fn take_buffer_extents(&mut self) -> Vec<(usize, usize)> {
+        self.record_extents = false;
+        core::mem::take(&mut self.extents)
+    }
+
     /// Reports a buffer from [`Heap::alloc_buffer`](crate::Heap::alloc_buffer) or
     /// [`Heap::resize_buffer`](crate::Heap::resize_buffer), by the pointer those returned, so
     /// it stays alive; null is ignored. The `Value`s kept in it are reported separately.
@@ -300,14 +389,86 @@ impl Tracer {
         }
     }
 
+    /// Settles one entry of a weak-key table (from [`EphemeronOps::trace`]): reports `value`
+    /// now if `liveness` reports `key` live, else keeps it until marking marks `key` (until
+    /// the collection ends if it never does). An immediate value needs neither.
+    #[inline]
+    pub fn ephemeron(&mut self, liveness: &Liveness<'_>, key: Value, value: Value) {
+        if !value.is_heap() {
+            return;
+        }
+        if liveness.is_live(key) {
+            self.value(value);
+        } else {
+            self.wait(key.addr(), value);
+        }
+    }
+
+    fn wait(&mut self, key: usize, value: Value) {
+        match self.waiting.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(Waiting::One(value));
+            }
+            Entry::Occupied(mut slot) => {
+                let waiting = slot.get_mut();
+                match waiting {
+                    Waiting::One(first) => *waiting = Waiting::Many(Box::new(vec![*first, value])),
+                    Waiting::Many(values) => values.push(value),
+                }
+            }
+        }
+    }
+
+    /// Reports the values waiting for `object`, which marking has just marked.
+    #[inline(always)]
+    pub(crate) fn wake(&mut self, object: NonNull<GcHeader>) {
+        if !self.waiting.is_empty() {
+            self.wake_waiting(object);
+        }
+    }
+
+    #[inline(never)]
+    fn wake_waiting(&mut self, object: NonNull<GcHeader>) {
+        match self.waiting.remove(&object.addr().get()) {
+            None => {}
+            Some(Waiting::One(value)) => self.value(value),
+            Some(Waiting::Many(values)) => self.values(&values),
+        }
+    }
+
+    /// Calls `visit` with each key a settled entry still waits for.
+    #[cfg(debug_assertions)]
+    pub(crate) fn for_each_waiting_key(&self, mut visit: impl FnMut(NonNull<GcHeader>)) {
+        for &key in self.waiting.keys() {
+            visit(NonNull::new(core::ptr::with_exposed_provenance_mut(key)).expect("a heap key"));
+        }
+    }
+
     /// The weak-key table reported `index`th in this collection, if any.
+    #[cfg(test)]
     pub(crate) fn ephemeron_table(&self, index: usize) -> Option<(NonNull<GcHeader>, &'static EphemeronOps)> {
         self.ephemerons.get(index).copied()
     }
 
-    /// Takes every weak-key table reported in this collection, leaving none.
+    /// The next weak-key table reported in this collection that is not settled yet, if any,
+    /// counted as settled from now on.
+    pub(crate) fn next_unsettled_table(&mut self) -> Option<(NonNull<GcHeader>, &'static EphemeronOps)> {
+        let table = self.ephemerons.get(self.settled).copied()?;
+        self.settled += 1;
+        Some(table)
+    }
+
+    /// Takes every weak-key table reported in this collection, leaving none, and forgets
+    /// the entries still waiting for their keys: those keys are dead.
     pub(crate) fn take_ephemeron_tables(&mut self) -> Vec<(NonNull<GcHeader>, &'static EphemeronOps)> {
+        self.forget_waiting();
         core::mem::take(&mut self.ephemerons)
+    }
+
+    fn forget_waiting(&mut self) {
+        self.settled = 0;
+        self.waiting.clear();
+        self.waiting.shrink_to(WAITING_KEPT);
     }
 
     /// Takes the most recently reported reference that has not been taken yet.
@@ -324,6 +485,8 @@ impl Tracer {
     pub(crate) fn clear(&mut self) {
         self.pending.clear();
         self.ephemerons.clear();
+        self.record_buffer_extents(false);
+        self.forget_waiting();
     }
 
     /// Removes every pending reference to `object` before its address is reused.

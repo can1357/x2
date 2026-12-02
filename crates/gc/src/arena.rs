@@ -394,6 +394,18 @@ impl Arena {
         *self.at_mut(REGISTERED, slot / 64) &= !(1 << (slot % 64));
     }
 
+    /// Whether the object at `offset` survives as marking stands: marked, or (`minor`) old.
+    /// In a minor collection an arena off the young list holds only old objects.
+    #[inline]
+    fn survives(&self, offset: usize, minor: bool) -> bool {
+        if minor && !self.young {
+            return true;
+        }
+        let slot = self.slot_of(offset);
+        let (word, bit) = (slot / 64, 1 << (slot % 64));
+        (minor && self.at(OLD, word) & bit != 0) || self.at(MARKS, word) & bit != 0
+    }
+
     /// Whether bit `offset / slot size` of bitmap `map` is set.
     fn bit(&self, map: usize, offset: usize) -> bool {
         let slot = self.slot_of(offset);
@@ -875,6 +887,16 @@ impl Arenas {
         let (arena, offset) = self.locate(addr)?;
         // SAFETY: non-null table entries are live descriptors owned by this table.
         Some(unsafe { arena.as_ref() }.is_some_and(|arena| arena.bit(map, offset)))
+    }
+
+    /// Whether the arena object starting at `addr` survives as marking stands: marked, or
+    /// with `minor` (a minor collection, never during a major cycle) old. One descriptor
+    /// lookup answers both. `None` outside the reservation.
+    #[inline]
+    pub fn survives(&self, addr: usize, minor: bool) -> Option<bool> {
+        let (arena, offset) = self.locate(addr)?;
+        // SAFETY: non-null table entries are live descriptors owned by this table.
+        Some(unsafe { arena.as_ref() }.is_some_and(|arena| arena.survives(offset, minor)))
     }
 
     /// Whether the arena object starting at `addr` is marked; `None` outside the reservation.

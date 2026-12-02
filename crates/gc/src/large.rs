@@ -129,6 +129,14 @@ fn reservation(mapped: usize, wanted: usize) -> usize {
     }
 }
 
+/// Large objects of more bytes than this have mappings of their own: they can grow in place
+/// within a big reservation ([`LargeObjects::try_grow`]) and give pages back
+/// ([`LargeObjects::trim`]); smaller ones share pool chunks.
+pub const OWN_MAPPING_ABOVE: usize = POOL_LIMIT;
+
+/// The fewest bytes [`LargeObjects::trim`] gives back: below this the pages stay.
+pub const TRIM_MIN: usize = 64 << 10;
+
 /// Bytes mapped for a large object of `size` bytes: whole pages.
 pub fn mapped_size(size: usize) -> Result<usize, HeapError> {
     size.checked_next_multiple_of(page_size())
@@ -372,6 +380,29 @@ impl LargeObjects {
         Some(added)
     }
 
+    /// Gives back the pages of the large object starting at `addr`, in its own mapping, past
+    /// its first `size` bytes, when that frees at least [`TRIM_MIN`] bytes: its slot shrinks
+    /// to `size`, and the pages count as neither mapped nor allocated any more (their
+    /// address space stays reserved, so [`Self::try_grow`] could take them again). Returns
+    /// the bytes given back. Its owners must never touch the bytes past `size` again.
+    pub fn trim(&mut self, addr: usize, size: usize) -> usize {
+        let Some(object) = self.objects.get_mut(&addr) else { return 0 };
+        let Some(mapping) = &object.mapping else { return 0 };
+        let Ok(needed) = mapped_size(size.max(1)) else { return 0 };
+        if !cfg!(unix) || needed >= object.used || object.used - needed < TRIM_MIN {
+            return 0;
+        }
+        let released = object.used - needed;
+        mapping.decommit(needed, released);
+        object.used = needed;
+        object.slot_size = object.slot_size.min(size.next_multiple_of(16));
+        self.mapped -= released;
+        if object.old && object.leaf {
+            self.old_leaf = self.old_leaf.saturating_sub(released);
+        }
+        released
+    }
+
     /// Addresses from the lowest start of a large mapping ever made to the highest end:
     /// every large object lies inside (empty before the first mapping).
     pub const fn span(&self) -> Range<usize> {
@@ -520,6 +551,12 @@ impl LargeObjects {
     /// Slot size of the large object starting at `addr`; `None` if there is none.
     pub fn capacity(&self, addr: usize) -> Option<usize> {
         self.objects.get(&addr).map(|object| object.slot_size)
+    }
+
+    /// Whether the large object starting at `addr` survives as marking stands: marked, or
+    /// with `minor` old; `None` if there is none.
+    pub fn survives(&self, addr: usize, minor: bool) -> Option<bool> {
+        self.objects.get(&addr).map(|object| (minor && object.old) || object.marked)
     }
 
     /// Whether the large object starting at `addr` is marked; `None` if there is none.

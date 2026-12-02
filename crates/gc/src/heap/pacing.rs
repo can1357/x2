@@ -5,10 +5,21 @@ use core::time::Duration;
 use crate::arena::Census;
 
 pub(super) const DEFAULT_BUDGET: usize = 2 << 20;
-// Only churn-driven adaptation reaches this ceiling; the starting budget stays small.
-const SMALL_HEAP_MAX: usize = 16 << 20;
+/// The nursery ceiling of a heap whose live size no major has measured, or whose live heap is
+/// under four times it; past that, a quarter of the live heap. The nursery's unswept garbage
+/// is part of the footprint (`heapUsed`), so a small program keeps a small one. It is still
+/// past the lifetime of a render loop's per-frame data: at 4 MiB, minors promoted about 17%
+/// of a streaming TUI's allocation, and the majors that garbage paced landed in short
+/// interactive windows; at 6 MiB they mostly die young, for the same average `heapUsed`.
+const SMALL_HEAP_CEILING: usize = 6 << 20;
 pub(super) const DEFAULT_MAX_BUDGET: usize = 64 << 20;
-pub(super) const MAJOR_FLOOR: usize = 32 << 20;
+/// Old bytes below which no major starts (unless the starting nursery is larger). Above it,
+/// the growth policy alone paces majors; the floor only spares a small, growing old heap from
+/// majors that would find little garbage.
+pub(super) const MAJOR_FLOOR: usize = 16 << 20;
+/// Minors in a row whose survivors are under an eighth of the young bytes they examined
+/// that end a startup floor ([`super::Heap::set_startup_major_floor`]).
+pub(super) const STARTUP_QUIET_MINORS: u32 = 16;
 const MINOR_TARGET: Duration = Duration::from_millis(12);
 
 pub(super) struct Nursery {
@@ -29,7 +40,7 @@ impl Nursery {
             bytes: minimum,
             minimum,
             maximum: maximum.max(minimum),
-            ceiling: maximum.min(SMALL_HEAP_MAX).max(minimum),
+            ceiling: maximum.min(SMALL_HEAP_CEILING).max(minimum),
             pause_ceiling: maximum.max(minimum),
             promoted_since_major: 0,
             streak: 0,
@@ -112,7 +123,7 @@ impl Nursery {
     /// use the high-water allocation count (spikes of short-lived objects), or
     /// untraced external memory, as evidence that the live managed heap is large.
     pub(super) fn set_live_heap(&mut self, live: usize) {
-        self.ceiling = SMALL_HEAP_MAX.max(live / 4).min(self.maximum).max(self.minimum);
+        self.ceiling = SMALL_HEAP_CEILING.max(live / 4).min(self.maximum).max(self.minimum);
         self.bytes = self.bytes.min(self.ceiling);
     }
 
@@ -136,13 +147,16 @@ mod tests {
     fn large_nursery_needs_a_large_live_heap_and_contracts_after_a_spike() {
         let mut nursery = Nursery::new(DEFAULT_BUDGET, DEFAULT_MAX_BUDGET);
         for _ in 0..8 { nursery.grow(); }
-        assert_eq!(nursery.bytes, super::SMALL_HEAP_MAX);
+        assert_eq!(nursery.bytes, super::SMALL_HEAP_CEILING, "no major measured the live heap");
+        nursery.set_live_heap(32 << 20);
+        for _ in 0..8 { nursery.grow(); }
+        assert_eq!(nursery.bytes, 8 << 20, "a quarter of the live heap");
         nursery.set_live_heap(128 << 20);
         nursery.grow();
         nursery.grow();
         assert_eq!(nursery.bytes, 32 << 20);
         nursery.set_live_heap(12 << 20);
-        assert_eq!(nursery.bytes, super::SMALL_HEAP_MAX);
+        assert_eq!(nursery.bytes, super::SMALL_HEAP_CEILING);
     }
 
     fn sample(nursery: &mut Nursery, promoted: usize, rescued: usize, freed: usize) {

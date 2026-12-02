@@ -1,6 +1,7 @@
 //! Weak-key tables ([`EphemeronOps`]): a value is reachable through its table only while its
 //! key is live by another path, in minor, major and incremental collections.
 
+use core::cell::Cell;
 use core::ptr::{self, NonNull};
 
 use abi::{GcHeader, ObjKind, Value};
@@ -32,12 +33,18 @@ const unsafe fn size_table(_: NonNull<GcHeader>) -> usize {
     size_of::<Table>()
 }
 
+std::thread_local! {
+    /// Calls of [`trace_live_entries`] on this thread.
+    static TABLE_VISITS: Cell<usize> = const { Cell::new(0) };
+}
+
 unsafe fn trace_live_entries(object: NonNull<GcHeader>, liveness: &Liveness<'_>, tracer: &mut Tracer) {
+    TABLE_VISITS.set(TABLE_VISITS.get() + 1);
     // SAFETY: registered for `TABLE` objects only.
     let table = unsafe { object.cast::<Table>().as_ref() };
     for (&key, &value) in table.keys.iter().zip(&table.values) {
-        if key.is_heap() && liveness.is_live(key) && !liveness.is_live(value) {
-            tracer.value(value);
+        if key.is_heap() {
+            tracer.ephemeron(liveness, key, value);
         }
     }
 }
@@ -267,6 +274,101 @@ fn chains_through_several_tables_settle_to_a_fixed_point() {
     assert!(has_entry(&fixture, first, 1) && has_entry(&fixture, second, 1));
     assert!(!has_entry(&fixture, first, 2) && !has_entry(&fixture, second, 2));
     assert_eq!(fixture.heap.verify(), Ok(()));
+}
+
+/// The ways a test collects: a minor, a stop-the-world major, or a major marked in slices.
+#[derive(Clone, Copy, Debug)]
+enum Collection {
+    Minor,
+    Major,
+    Incremental,
+}
+
+impl Collection {
+    const ALL: [Self; 3] = [Self::Minor, Self::Major, Self::Incremental];
+
+    fn run(self, fixture: &mut Fixture) {
+        match self {
+            Self::Minor => collect_young(fixture),
+            Self::Major => collect(fixture),
+            Self::Incremental => {
+                mark_to_completion(fixture);
+                finish_cycle(fixture);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_chain_settles_with_each_table_visited_once() {
+    const TABLES: usize = 16;
+    const LINKS: usize = TABLES * SLOTS;
+    for collection in Collection::ALL {
+        let mut fixture = fixture();
+        let tables: Vec<usize> = (0..TABLES).map(|_| new_table(&mut fixture)).collect();
+        // k0 (rooted) → v0 → k1 → v1 → … → v63. Link i lives in table 15 - i % 16, so the
+        // tables in report order hold the links back to front: settling table by table in
+        // rounds would need a round per link.
+        let mut keys = Vec::with_capacity(LINKS);
+        let mut values = Vec::with_capacity(LINKS);
+        let mut next = None;
+        for link in (0..LINKS).rev() {
+            let key = pair(&mut fixture, link as i64, None);
+            let entry = pair(&mut fixture, 1000 + link as i64, next);
+            put(&fixture, tables[TABLES - 1 - link % TABLES], link / TABLES, key, entry);
+            keys.push(key);
+            values.push(entry);
+            next = Some(key);
+        }
+        keys.reverse();
+        values.reverse();
+        root(&mut fixture, keys[0]);
+        TABLE_VISITS.set(0);
+        collection.run(&mut fixture);
+        // A table reported twice in one collection (through a remembered owner) may be
+        // visited twice; a visit per link and table would be LINKS * TABLES.
+        assert!(TABLE_VISITS.get() <= 2 * TABLES, "{collection:?}: {} table visits", TABLE_VISITS.get());
+        for (link, &entry) in values.iter().enumerate() {
+            assert_eq!(first_of(&fixture, entry), int(1000 + link as i64), "{collection:?}: link {link}");
+        }
+        assert!(tables.iter().all(|&table| (0..SLOTS).all(|slot| has_entry(&fixture, table, slot))));
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        // Without its first key the whole chain is garbage, whichever generation holds it.
+        unroot(&mut fixture, keys[0]);
+        collect(&mut fixture);
+        assert!(keys.iter().chain(&values).all(|&hidden| !alive(&fixture, hidden)), "{collection:?}");
+        assert!(tables.iter().all(|&table| (0..SLOTS).all(|slot| !has_entry(&fixture, table, slot))));
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+}
+
+#[test]
+fn a_key_in_several_tables_keeps_each_of_its_values() {
+    for collection in Collection::ALL {
+        let mut fixture = fixture();
+        let tables = [new_table(&mut fixture), new_table(&mut fixture), new_table(&mut fixture)];
+        // The shared key is reached only through the value of `anchor`'s entry, which marking
+        // follows after every table has been visited: all three entries wait for it at once.
+        let shared = pair(&mut fixture, 1, None);
+        let anchor = pair(&mut fixture, 2, None);
+        let to_shared = pair(&mut fixture, 20, Some(shared));
+        let entries = [10, 11, 12].map(|tag| pair(&mut fixture, tag, None));
+        put(&fixture, tables[2], 0, anchor, to_shared);
+        for (&table, &entry) in tables.iter().zip(&entries) {
+            put(&fixture, table, 1, shared, entry);
+        }
+        root(&mut fixture, anchor);
+        collection.run(&mut fixture);
+        assert_eq!(first_of(&fixture, shared), int(1), "{collection:?}");
+        for (entry, tag) in entries.into_iter().zip([10, 11, 12]) {
+            assert_eq!(first_of(&fixture, entry), int(tag), "{collection:?}");
+        }
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        unroot(&mut fixture, anchor);
+        collect(&mut fixture);
+        assert!(!alive(&fixture, shared) && entries.iter().all(|&entry| !alive(&fixture, entry)));
+        assert!(tables.iter().all(|&table| !has_entry(&fixture, table, 1)), "{collection:?}");
+    }
 }
 
 #[test]

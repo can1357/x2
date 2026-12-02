@@ -39,7 +39,7 @@ pub use collect::{CollectionKind, Liveness, RootSource, Roots, ValueStack};
 #[cfg(debug_assertions)]
 pub use collect::ConservativeHit;
 use finalize::Finalizers;
-use pacing::{DEFAULT_BUDGET, DEFAULT_MAX_BUDGET, MAJOR_FLOOR, Nursery};
+use pacing::{DEFAULT_BUDGET, DEFAULT_MAX_BUDGET, MAJOR_FLOOR, Nursery, STARTUP_QUIET_MINORS};
 
 use crate::arena::{Arenas, Cursor, Cursors, Release};
 use crate::error::HeapError;
@@ -214,7 +214,8 @@ pub struct HeapUsage {
     pub large_cached_bytes: usize,
     /// Rust-heap bytes of arena descriptors, side bitmaps and chunk lists.
     pub side_bytes: usize,
-    /// Rust-heap bytes reserved by the mark stack and the remembered set.
+    /// Rust-heap bytes reserved by the mark stack, the weak-key entries waiting for their
+    /// keys and the remembered set.
     pub collector_bytes: usize,
 }
 
@@ -321,8 +322,12 @@ pub struct Heap {
     /// Old bytes (heap plus external) left by the last major collection; the next major
     /// cycle starts once the old generation outgrows it by `major_growth_percent`.
     size_after_major: usize,
-    /// Startup allowance, withdrawn once a major finds appreciable old garbage.
+    /// Startup allowance, withdrawn once a major finds appreciable old garbage or minors
+    /// find mostly garbage for a while ([`STARTUP_QUIET_MINORS`]).
     major_floor: usize,
+    /// Minors in a row, while a startup allowance holds, that kept under an eighth of the
+    /// young bytes they examined.
+    quiet_minors: u32,
     /// The first nursery's size when larger than the budget ([`Heap::set_startup_nursery`]);
     /// it lapses with the first collection.
     startup_nursery: usize,
@@ -415,6 +420,7 @@ impl Heap {
             external_at_slice: 0,
             size_after_major: 0,
             major_floor: MAJOR_FLOOR,
+            quiet_minors: 0,
             startup_nursery: 0,
             rescued: (0, 0),
             kept: Vec::new(),
@@ -565,9 +571,13 @@ impl Heap {
     }
 
     /// Gives a growing startup graph more room until a major finds that at least an
-    /// eighth of its old managed bytes died. Does not relax the independent leaf limit.
+    /// eighth of its old managed bytes died, or [`STARTUP_QUIET_MINORS`] minors in a row
+    /// keep under an eighth of what they examine: the program has stopped building its graph
+    /// and churns, and what it promotes now mostly dies old, where only a major frees it.
+    /// Does not relax the independent leaf limit.
     pub fn set_startup_major_floor(&mut self, bytes: usize) {
         self.major_floor = bytes.max(MAJOR_FLOOR);
+        self.quiet_minors = 0;
     }
 
     /// Lets the first nursery hold `bytes` (when more than the budget), so that a start-up
@@ -1460,6 +1470,37 @@ impl Heap {
         let header = unsafe { self.alloc_uninit(ObjKind::Buffer, ptr::null_mut(), size)? };
         // SAFETY: the payload starts right after the header, inside the allocation.
         Ok(unsafe { header.cast::<u8>().add(GcHeader::SIZE) })
+    }
+
+    /// [`Self::alloc_buffer`] for storage expected to keep growing (an append buffer that
+    /// outgrew its predecessor): a large one reserves [`GROWN_RESERVE`] times its pages of
+    /// address space (just under a huge page while it fills less than half of one), as a
+    /// buffer [`Self::resize_buffer`] had to move does, so that [`Self::try_grow_buffer`]
+    /// can grow it in place for longer.
+    pub fn alloc_growable_buffer(&mut self, bytes: usize) -> Result<NonNull<u8>, HeapError> {
+        self.regrowing = true;
+        let fresh = self.alloc_buffer(bytes);
+        self.regrowing = false;
+        fresh
+    }
+
+    /// Grows the large buffer `buffer` to `new_bytes` bytes where it is, when its reserved
+    /// address space holds them: whether it did. Never moves or copies it, so every pointer
+    /// into it stays valid; the new bytes count as allocation. A small buffer, or one without
+    /// room, stays as it was (`false`).
+    pub fn try_grow_buffer(&mut self, buffer: NonNull<u8>, new_bytes: usize) -> bool {
+        let header = buffer.as_ptr().wrapping_sub(GcHeader::SIZE).addr();
+        let Some(size) = new_bytes.checked_add(GcHeader::SIZE) else { return false };
+        if SizeClass::for_size(size).is_some() {
+            return false;
+        }
+        let Some(added) = self.large.try_grow(header, size) else { return false };
+        if added != 0 {
+            self.stats.bytes_allocated += added as u64;
+            self.note_committed();
+            self.trim_cursors();
+        }
+        true
     }
 
     /// Resizes out-of-line storage to `new_bytes` bytes, keeping its first `used` bytes (at

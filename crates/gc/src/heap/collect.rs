@@ -1050,6 +1050,9 @@ impl Heap {
         if pending.is_some() && !self.config.stress {
             self.nursery.note_promotions(census.promoted_bytes);
         }
+        if !self.config.stress {
+            self.note_startup_survival(&census);
+        }
         if sample {
             let before = self.nursery.bytes;
             let previous = self.log.last_stop();
@@ -1087,6 +1090,30 @@ impl Heap {
         self.verify_point("after a minor collection");
     }
 
+    /// Counts the minors in a row that kept under an eighth of the young bytes they examined
+    /// while a startup floor holds, and withdraws the floor at [`super::STARTUP_QUIET_MINORS`]
+    /// of them ([`Heap::set_startup_major_floor`]). A TS program importing its modules keeps
+    /// two thirds or more of each nursery; once it runs, a few percent.
+    fn note_startup_survival(&mut self, census: &Census) {
+        if self.major_floor == super::MAJOR_FLOOR {
+            return;
+        }
+        let surviving = census.promoted_bytes + census.retained_bytes;
+        let young = surviving + census.freed_bytes;
+        if young == 0 {
+            return;
+        }
+        if surviving >= young.div_ceil(8) {
+            self.quiet_minors = 0;
+            return;
+        }
+        self.quiet_minors += 1;
+        if self.quiet_minors >= super::STARTUP_QUIET_MINORS {
+            self.major_floor = super::MAJOR_FLOOR;
+            self.quiet_minors = 0;
+        }
+    }
+
     /// Starts a major cycle: pushes every root onto the mark stack. Marking proceeds in
     /// slices.
     fn start_major(&mut self) {
@@ -1095,6 +1122,7 @@ impl Heap {
         self.remark_deferred = false;
         self.set_slice_interval();
         let mut tracer = mem::take(&mut self.tracer);
+        tracer.record_buffer_extents(true);
         self.push_major_roots(&mut tracer);
         self.tracer = tracer;
         self.bytes_at_slice = self.stats.bytes_allocated;
@@ -1211,6 +1239,8 @@ impl Heap {
         }
         self.sweep_after_finalizers(Scope::Full);
         self.sweep_ephemerons(&mut tracer, Scope::Full);
+        let extents = tracer.take_buffer_extents();
+        self.trim_buffers(extents);
         tracer.trim(MARK_STACK_KEPT);
         self.tracer = tracer;
         for &owner in &remembered {
@@ -1500,6 +1530,7 @@ impl Heap {
                 continue;
             }
             marked += 1;
+            tracer.wake(object);
             if !old && walk != Mark::Rescue {
                 // SAFETY: the newly marked object is allocated and is being promoted.
                 unsafe {
@@ -1540,21 +1571,28 @@ impl Heap {
     }
 
     /// Settles the weak-key tables marking reported ([`EphemeronOps`]) once `tracer` has
-    /// drained: each reports the values of its entries whose keys are live, and `walk` marks
-    /// what they reach, until a round reports nothing. Marking can report more tables, which
-    /// the next round includes. Each round marks at least one new object, so this ends.
+    /// drained. Each table is visited once per collection: it reports every entry with
+    /// [`Tracer::ephemeron`], which reports the value at once when the key is live and
+    /// otherwise holds it until marking marks the key ([`Self::mark`] wakes it). `walk` marks
+    /// what they reach; marking can report more tables, settled in turn, so this ends once
+    /// marking drains with every reported table settled. Its cost is one visit per entry and
+    /// one lookup per object marked while entries wait, however long the chains of keys
+    /// reached only through other entries' values are. Later calls in the same collection
+    /// (after finalizers rescued objects) settle only the tables reported since.
     fn settle_ephemerons(&mut self, tracer: &mut Tracer, walk: Mark, scope: Scope) {
         loop {
             let liveness = Liveness { heap: self, scope };
-            let mut index = 0;
-            while let Some((owner, ops)) = tracer.ephemeron_table(index) {
+            while let Some((owner, ops)) = tracer.next_unsettled_table() {
                 // SAFETY: a reported table was traced in this collection, so it is marked
                 // (or old, in a minor) and stays allocated until the sweep; `ops` is the
                 // operations its kind reported it with.
                 unsafe { (ops.trace)(owner, &liveness, tracer) };
-                index += 1;
             }
             if tracer.is_empty() {
+                #[cfg(debug_assertions)]
+                tracer.for_each_waiting_key(|key| {
+                    debug_assert!(!liveness.is_object_live(key), "a live key's value still waits");
+                });
                 return;
             }
             self.mark(tracer, walk, usize::MAX);
@@ -1578,6 +1616,34 @@ impl Heap {
         tables
     }
 
+    /// Gives back the pages of the live large buffers past what their owners can still read
+    /// (`extents`, the [`Tracer::buffer_extent`] reports of this major cycle's marking): the
+    /// greatest extent reported for each. An owner that may still use the whole buffer
+    /// reports all of it, so this only trims buffers whose owners all read less (an append
+    /// buffer whose latest string died, kept by shorter strings and slices of them).
+    fn trim_buffers(&mut self, mut extents: Vec<(usize, usize)>) {
+        if extents.is_empty() {
+            return;
+        }
+        extents.sort_unstable();
+        let mut released = 0;
+        let mut at = 0;
+        while let Some(&(addr, _)) = extents.get(at) {
+            let mut extent = 0;
+            while let Some(&(next, bytes)) = extents.get(at).filter(|entry| entry.0 == addr) {
+                debug_assert_eq!(next, addr);
+                extent = extent.max(bytes);
+                at += 1;
+            }
+            if self.large.is_marked(addr) == Some(true) {
+                released += self.large.trim(addr, GcHeader::SIZE.saturating_add(extent));
+            }
+        }
+        if released != 0 {
+            self.note_committed();
+        }
+    }
+
     /// Whether the object starting at `addr` is marked; addresses outside the heap count as
     /// marked because they are never collected.
     pub(super) fn is_marked(&self, addr: usize) -> bool {
@@ -1590,7 +1656,11 @@ impl Heap {
     /// Whether the object starting at `addr` survives a collection of `scope` as marking
     /// stands: marked, or old in a minor collection.
     pub(super) fn survives(&self, addr: usize, scope: Scope) -> bool {
-        (scope == Scope::Young && self.is_old(addr)) || self.is_marked(addr)
+        let minor = scope == Scope::Young;
+        self.arenas
+            .survives(addr, minor)
+            .or_else(|| self.large.survives(addr, minor))
+            .unwrap_or(true)
     }
 
     /// Frees every object `scope` frees after running its kind's release function.
@@ -1666,6 +1736,10 @@ pub struct ConservativeHit {
 #[cfg(test)]
 #[path = "ephemeron_tests.rs"]
 mod ephemeron_tests;
+
+#[cfg(test)]
+#[path = "buffer_trim_tests.rs"]
+mod buffer_trim_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3795,12 +3869,38 @@ mod tests {
         fixture.roots().top = 0;
         collect(&mut fixture);
         assert_reclaimed(&fixture, owner);
-        assert_eq!(fixture.heap.major_limit(), 32 << 20, "old garbage");
+        assert_eq!(fixture.heap.major_limit(), super::super::MAJOR_FLOOR, "old garbage");
         fixture.heap.set_startup_major_floor(128 << 20);
         fixture.heap.set_major_growth_percent(50);
-        assert_eq!(fixture.heap.major_limit(), 32 << 20, "explicit policy wins");
+        assert_eq!(fixture.heap.major_limit(), super::super::MAJOR_FLOOR, "explicit policy wins");
         fixture.heap.size_after_major = 100 << 20;
         assert_eq!(fixture.heap.major_limit(), 150 << 20, "ordinary growth");
+    }
+
+    #[test]
+    fn startup_floor_ends_once_minors_find_mostly_garbage() {
+        let quiet_minor = |fixture: &mut Fixture| {
+            for n in 0..64 {
+                fixture.pair(int(n), Value::NONE);
+            }
+            collect_young(fixture);
+        };
+        let mut fixture = Fixture::small();
+        fixture.heap.set_startup_major_floor(128 << 20);
+        for _ in 1..super::super::STARTUP_QUIET_MINORS {
+            quiet_minor(&mut fixture);
+        }
+        assert_eq!(fixture.heap.major_limit(), 128 << 20, "a startup graph may still grow");
+        // A minor that keeps what it examines restarts the count.
+        let kept = root_pair(&mut fixture, Value::NONE);
+        collect_young(&mut fixture);
+        assert!(is_old(&fixture, kept));
+        for _ in 1..super::super::STARTUP_QUIET_MINORS {
+            quiet_minor(&mut fixture);
+        }
+        assert_eq!(fixture.heap.major_limit(), 128 << 20, "the count restarted");
+        quiet_minor(&mut fixture);
+        assert_eq!(fixture.heap.major_limit(), super::super::MAJOR_FLOOR, "the program churns");
     }
 
     #[test]
@@ -3812,7 +3912,7 @@ mod tests {
             ..HeapConfig::default()
         });
         let heap = &mut fixture.heap;
-        let floor = 32 << 20;
+        let floor = super::super::MAJOR_FLOOR;
         assert_eq!(heap.major_limit(), floor);
         heap.stats.live_bytes = floor;
         assert!(!heap.major_due(), "the old heap has not passed the floor");
@@ -3820,8 +3920,11 @@ mod tests {
         assert!(heap.major_due());
         heap.nursery.bytes = 8 << 20;
         assert_eq!(heap.major_limit(), floor, "nursery feedback is independent");
-        heap.size_after_major = 25 << 20;
-        assert_eq!(heap.major_limit(), (25 << 20) * 3 / 2);
+        // Under the floor, but grown by half above it.
+        let after = 15_000_000;
+        assert!(after < floor && after * 3 / 2 > floor + 1);
+        heap.size_after_major = after;
+        assert_eq!(heap.major_limit(), after * 3 / 2);
         assert!(!heap.major_due(), "now the growth threshold is higher");
         heap.set_major_growth_percent(0);
         assert!(
