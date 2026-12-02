@@ -1028,6 +1028,20 @@ fn javascript_narrow_slices_clamp_in_the_trace() {
     assert!(listing.contains("call:js_str_range"), "no trace-clamped slice:\n{listing}");
 }
 
+/// Anchored and sticky `test`/`exec` calls that fail on the subject's first character print
+/// what node prints, and the traces decide those misses without a regex call.
+#[test]
+fn javascript_regexp_first_character_misses_stay_in_the_trace() {
+    let program = data!("jit_shape_js_regexp_start_miss.js");
+    for tier in TIERS {
+        assert_eq!(run(tier, program).0, "0 0 0 2000\n", "under {tier:?}");
+    }
+    let listing = ir_listing(program);
+    for helper in ["call:js_regexp_match_end", "call:js_regexp_find", "call:js_regexp_exec"] {
+        assert!(!listing.contains(helper), "{helper} in a trace:\n{listing}");
+    }
+}
+
 /// Object spread, rest and literal definition, private writes and reads, `new` of a class
 /// constructor that reads `arguments`, and native leaves all record inside inlined frames.
 #[test]

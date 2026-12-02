@@ -267,6 +267,7 @@ pub use regexp::{
     RegExpDirectPlan, direct_exec as regexp_direct_exec, direct_match_end as regexp_direct_match_end,
     direct_plan as regexp_direct_plan, MATCH_POSITIONS as REGEXP_MATCH_POSITIONS, direct_find as regexp_direct_find,
     match_array_at as regexp_match_array_at, match_shape as regexp_match_shape,
+    StartReject as RegExpStartReject, start_reject as regexp_start_reject,
 };
 pub use protos::string_split_prototypes;
 pub use deep_equals::try_deep_equals;

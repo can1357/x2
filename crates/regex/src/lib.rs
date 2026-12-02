@@ -93,11 +93,22 @@ fn spare_captures() -> Vec<usize> {
     SPARE_CAPTURES.take()
 }
 
+/// Drops `captures`, without the out-of-line deallocation call when it owns no memory (the
+/// usual spare slot a search just took): a few nanoseconds of every short search.
+#[inline]
+fn forget_unallocated(captures: Vec<usize>) {
+    if captures.capacity() == 0 {
+        core::mem::forget(captures);
+    } else {
+        drop(captures);
+    }
+}
+
 /// Hands the capture registers of a match the caller is done with back for reuse by the
 /// next search on this thread, so a stream of short searches allocates no register files.
 pub fn recycle_captures(captures: Vec<usize>) {
     if captures.capacity() != 0 && captures.capacity() <= SPARE_CAPTURES_MAX {
-        SPARE_CAPTURES.set(captures);
+        forget_unallocated(SPARE_CAPTURES.replace(captures));
     }
 }
 
@@ -402,14 +413,19 @@ impl CompiledRegex {
             return false;
         }
         let input = classify(input, end);
+        if self.lacks_required(input, start, end, opts.anchored) {
+            return false;
+        }
         let mut from = start;
         if let Input::Latin1(bytes) = input {
             // A search tried only at `start` costs the native matcher a few steps; the lazy
-            // DFA would first lock its tables and look up its start state.
+            // DFA would first lock its tables and look up its start state. A warm pattern
+            // compiles its matcher here: a `test`-only pattern never reaches another path
+            // that would.
             #[cfg(not(target_family = "wasm"))]
             if (opts.anchored || self.analysis.anchored_start)
                 && self.warmup.is_warm()
-                && let Some(Some(jit)) = self.jit_1.get()
+                && let Some(jit) = self.jit_for_width(CharWidth::One)
             {
                 let (status, matched, _) =
                     self.run_jit(jit, bytes.as_ptr(), start, end, opts, JIT_DEFAULT_BUDGET, Vec::new());
@@ -470,6 +486,21 @@ impl CompiledRegex {
         unit < decided && mask[(unit >> 6) as usize] >> (unit & 63) & 1 == 0
     }
 
+    /// Whether a search of `input[start..end]` that may begin at any start (not `anchored`,
+    /// nor a start-anchored pattern) has no match because the one-byte subject holds none of
+    /// the bytes one of which every match consumes ([`analysis::RequiredBytes`]): one
+    /// `memchr` over the rest, before any engine. `false` whenever it cannot tell.
+    #[inline]
+    pub fn lacks_required(&self, input: Input<'_>, start: usize, end: usize, anchored: bool) -> bool {
+        if anchored || self.analysis.anchored_start {
+            return false;
+        }
+        match (input, &self.analysis.required_bytes) {
+            (Input::Latin1(bytes), Some(required)) => bytes.get(start..end).is_some_and(|rest| required.absent(rest)),
+            _ => false,
+        }
+    }
+
     /// [`Self::exec`] of the Latin-1 `bytes` from `start` to their end, only at `start` when
     /// `anchored`: the entry of front ends that run one search per call. A search tried only
     /// at one start rejects by its first byte ([`Self::rejects_start`]) and, once warm, runs
@@ -489,12 +520,22 @@ impl CompiledRegex {
         #[cfg(not(target_family = "wasm"))]
         if (anchored || self.analysis.anchored_start)
             && self.warmup.is_warm()
-            && let Some(Some(jit)) = self.jit_1.get()
+            && let Some(jit) = self.jit_for_width(CharWidth::One)
         {
             let (status, matched, _) =
                 self.run_jit(jit, bytes.as_ptr(), start, end, opts, JIT_DEFAULT_BUDGET, Vec::new());
             if status != JitStatus::Bail {
                 return matched;
+            }
+        }
+        // A whole-match filter (one class, one literal) answers a search from any start by
+        // itself, as the general path's prefilter step would.
+        if !anchored
+            && let Some(filter) = self.analysis.prefilter.as_ref().filter(|filter| filter.is_exact())
+        {
+            let (at, width) = filter.find(bytes, start, end)?;
+            if let Some(width) = width {
+                return Some(exact_match(at, width));
             }
         }
         self.exec(Input::Latin1(bytes), start, end, opts)
@@ -824,6 +865,9 @@ impl CompiledRegex {
         {
             return None;
         }
+        if prefilter && self.lacks_required(input, start, end, opts.anchored) {
+            return None;
+        }
         let mut from = start;
         if prefilter && !opts.anchored && !opts.fullmatch && !opts.must_advance {
             match input {
@@ -915,7 +959,7 @@ impl CompiledRegex {
         mut captures: Vec<usize>,
     ) -> (JitStatus, Option<MatchResult>, usize) {
         if captures.capacity() == 0 {
-            captures = spare_captures();
+            forget_unallocated(core::mem::replace(&mut captures, spare_captures()));
         }
         captures.clear();
         captures.resize(2 * self.captures_len(), UNSET);

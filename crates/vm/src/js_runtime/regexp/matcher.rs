@@ -113,7 +113,7 @@ pub(super) fn compile(pattern: Pattern, mode: Mode, unicode: bool, sets: bool) -
 
 impl Program {
     /// The shared engine's compiled pattern, when there is one.
-    fn native(&self) -> Option<&CompiledRegex> {
+    pub(super) fn native(&self) -> Option<&CompiledRegex> {
         match &self.engine {
             Engine::Regular(compiled) => Some(compiled),
             #[cfg(not(target_family = "wasm"))]
@@ -377,7 +377,9 @@ pub(super) fn exec(program: &Program, input: Input<'_>, start: usize, sticky: bo
     {
         return compiled.exec_latin1(bytes, start, sticky).map(|m| m.captures);
     }
-    if program.native().is_some_and(|native| native.rejects_start(input, start, sticky)) {
+    if program.native().is_some_and(|native| {
+        native.rejects_start(input, start, sticky) || native.lacks_required(input, start, input.len(), sticky)
+    }) {
         return None;
     }
     let opts = MatchOptions { anchored: sticky, ..MatchOptions::default() };

@@ -2914,6 +2914,19 @@ pub(super) fn latin1_item_at(
     index: IrRef,
     inline: bool,
 ) -> RecResult<IrRef> {
+    let unit = latin1_unit_at(rec, receiver, len, index, inline)?;
+    cached_latin1_char(rec, unit)
+}
+
+/// The Latin-1 unit (`i64`) at a physical index of a str whose storage kind is the observed
+/// one (`inline`): the index guarded below `len`, the str guarded one byte wide and stored so.
+pub(in crate::record) fn latin1_unit_at(
+    rec: &mut Recorder,
+    receiver: IrRef,
+    len: IrRef,
+    index: IrRef,
+    inline: bool,
+) -> RecResult<IrRef> {
     rec.guard(IrOp::ABC, len, index)?;
     let state = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::StrState as u16)?;
     let state = rec.emit(
@@ -2929,13 +2942,12 @@ pub(super) fn latin1_item_at(
     let data = str_units(rec, receiver, inline)?;
     let at = rec.emit(IrOp::ADD, IrType::PTR, data.0, index.0)?;
     let unit = rec.emit(IrOp::XLOAD, IrType::U8, at.0, XLOAD_READONLY)?;
-    let unit = rec.emit(
+    rec.emit(
         IrOp::CONV,
         IrType::I64,
         unit.0,
         conv_mode(IrType::U8, IrType::I64),
-    )?;
-    cached_latin1_char(rec, unit)
+    )
 }
 
 /// Load the exact one-character str from the rooted cache; `unit` is an in-bounds `i64`.

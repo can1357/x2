@@ -33,6 +33,9 @@ pub struct Analysis {
     pub start_bytes: Option<[u64; 4]>,
     /// Mandatory literal needle at a known fixed offset (even mid-pattern, for `memmem` skip).
     pub required_literal: Option<RequiredLiteral>,
+    /// Up to three bytes one of which every match consumes, when the start bytes do not
+    /// already say so: a one-byte subject without any of them has no match.
+    pub required_bytes: Option<RequiredBytes>,
     /// Byte-only solver for a capture-free run between single-byte delimiters.
     pub(crate) delimited: Option<Delimited>,
     /// Resolves an inexact prefilter candidate of a capture-free top-level alternation.
@@ -200,6 +203,109 @@ fn find_near(byte: u8, haystack: &[u8]) -> Option<usize> {
         .or_else(|| memchr::memchr(byte, &haystack[near.len()..]).map(|at| at + near.len()))
 }
 
+/// Bytes at least one of which every match consumes somewhere (`$` or `\\` in
+/// `(?:^|\n)[ \t>]*(?:\$\$|\\\[)`): a one-byte subject in which none occurs after the
+/// search start has no match there, which one `memchr` proves before any engine runs.
+/// No bytes: no match can consume only units below 256.
+#[derive(Clone, Copy, Debug)]
+pub struct RequiredBytes {
+    bytes: [u8; 3],
+    count: u8,
+}
+
+impl RequiredBytes {
+    /// Whether `haystack` holds none of the bytes, so no match lies in it.
+    #[inline]
+    #[must_use]
+    pub fn absent(&self, haystack: &[u8]) -> bool {
+        let [a, b, c] = self.bytes;
+        match self.count {
+            0 => true,
+            1 => memchr::memchr(a, haystack).is_none(),
+            2 => memchr::memchr2(a, b, haystack).is_none(),
+            _ => memchr::memchr3(a, b, c, haystack).is_none(),
+        }
+    }
+}
+
+/// The byte set (a mask of units below 256) one member of which every match of `expr`
+/// consumes; `None` when no such set is known (an arm or a repetition that may consume
+/// nothing, or only through a lookaround, backreference or assertion). Of a sequence's
+/// candidate sets the rarest small one ([`required_rank`]).
+fn required_set(expr: &Expr) -> Option<[u64; 4]> {
+    match expr {
+        Expr::Fail => Some([0; 4]),
+        Expr::Atom(atom) | Expr::RepeatAtom { atom, min: 1.., .. } => Some(atom.byte_mask()),
+        Expr::Literal(points) => points.iter().map(|&point| {
+            let mut mask = [0u64; 4];
+            if let Ok(byte) = u8::try_from(point) {
+                mask[usize::from(byte >> 6)] |= 1 << (byte & 63);
+            }
+            mask
+        }).min_by_key(required_rank),
+        Expr::Concat(items) => items.iter().filter_map(required_set).min_by_key(required_rank),
+        Expr::Alt(arms) => {
+            let mut union = [0u64; 4];
+            for arm in arms {
+                let set = required_set(arm)?;
+                for (word, part) in union.iter_mut().zip(set) {
+                    *word |= part;
+                }
+            }
+            Some(union)
+        }
+        Expr::Capture { body, .. } | Expr::Atomic(body) | Expr::Repeat { body, min: 1.., .. } => required_set(body),
+        _ => None,
+    }
+}
+
+/// How costly a required set is to scan for: sets of more than three bytes (no `memchr`) last,
+/// then by the summed frequency rank of their bytes in typical text.
+fn required_rank(mask: &[u64; 4]) -> u32 {
+    let count: u32 = mask.iter().map(|word| word.count_ones()).sum();
+    if count > 3 {
+        return u32::MAX - 1024 + count.min(1023);
+    }
+    (0..=255u8)
+        .filter(|&byte| mask[usize::from(byte >> 6)] >> (byte & 63) & 1 != 0)
+        .map(byte_rank)
+        .sum()
+}
+
+/// A rough frequency of `byte` in text and source: spaces and letters common, newlines and
+/// everyday punctuation less so, markup punctuation and control bytes rare.
+const fn byte_rank(byte: u8) -> u32 {
+    match byte {
+        b' ' => 255,
+        b'a'..=b'z' | b'A'..=b'Z' => 200,
+        b'0'..=b'9' => 150,
+        b'\n' => 120,
+        b'\t' | b'\r' => 80,
+        b'.' | b',' | b'-' | b':' | b'\'' | b'"' | b'(' | b')' | b'/' | b'_' | b'=' | b';' => 60,
+        0x80.. => 30,
+        b'!'..=b'~' => 20,
+        _ => 10,
+    }
+}
+
+/// [`RequiredBytes`] of `expr` when its set has at most three bytes and some byte outside it
+/// may start a match (else the start-byte scan already proves the same absence).
+fn required_bytes(expr: &Expr, start_bytes: Option<[u64; 4]>) -> Option<RequiredBytes> {
+    let set = required_set(expr)?;
+    if start_bytes.is_some_and(|start| set.iter().zip(start).all(|(word, start)| word & !start == 0)) {
+        return None;
+    }
+    let mut bytes = [0u8; 3];
+    let mut count = 0;
+    for byte in 0..=255u8 {
+        if set[usize::from(byte >> 6)] >> (byte & 63) & 1 != 0 {
+            *bytes.get_mut(count)? = byte;
+            count += 1;
+        }
+    }
+    Some(RequiredBytes { bytes, count: count as u8 })
+}
+
 /// A mandatory literal substring at a fixed offset from the start of a match.
 #[derive(Clone, Debug)]
 pub struct RequiredLiteral {
@@ -230,6 +336,9 @@ pub enum Prefilter {
         offset: usize,
         /// If true (`offset == 0`), finding `bytes` IS the complete match.
         exact: bool,
+        /// The `memmem` searcher of `bytes`, built once: building one costs more than
+        /// searching a line of text.
+        finder: memchr::memmem::Finder<'static>,
     },
     /// Two or three possible starting bytes (`memchr2` / `memchr3`).
     Bytes23 {
@@ -538,19 +647,26 @@ impl NibbleSieve {
 /// searcher (and even a `memchr` call per candidate) dominates a search of a short string.
 const SHORT_HAYSTACK: usize = 64;
 
-/// The first position of `needle` in `haystack`.
-fn find_literal(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+/// The first position of `needle` (searched by `finder` when long) in `haystack`.
+fn find_literal(haystack: &[u8], needle: &[u8], finder: &memchr::memmem::Finder<'_>) -> Option<usize> {
     let Some((&first, rest)) = needle.split_first() else {
         return Some(0);
     };
     if haystack.len() >= SHORT_HAYSTACK {
-        return memchr::memmem::find(haystack, needle);
+        return finder.find(haystack);
     }
     let last = haystack.len().checked_sub(needle.len())?;
     (0..=last).find(|&at| haystack[at] == first && haystack[at + 1..at + needle.len()] == *rest)
 }
 
 impl Prefilter {
+    /// A [`Self::Literal`] of `bytes` at `offset`, its searcher built.
+    #[must_use]
+    pub fn literal(bytes: Vec<u8>, offset: usize, exact: bool) -> Self {
+        let finder = memchr::memmem::Finder::new(&bytes).into_owned();
+        Self::Literal { bytes, offset, exact, finder }
+    }
+
     /// Finds the earliest candidate match start at or after `start` within `haystack[..end]`.
     /// Returns `Some((candidate_start, Some(exact_width)))` if the prefilter proved a complete
     /// match with no captures, `Some((candidate_start, None))` if the full engine must verify
@@ -575,12 +691,13 @@ impl Prefilter {
                 bytes,
                 offset,
                 exact,
+                finder,
             } => {
                 let search_from = start.checked_add(*offset)?;
                 if search_from + bytes.len() > end {
                     return None;
                 }
-                let off = find_literal(&haystack[search_from..end], bytes)?;
+                let off = find_literal(&haystack[search_from..end], bytes, finder)?;
                 Some((start + off, exact.then_some(bytes.len())))
             }
             Self::Bytes23 {
@@ -630,9 +747,19 @@ impl Prefilter {
             Self::Bytes23 { bytes: set, .. } => {
                 for at in memchr::memchr3_iter(set[0], set[1], set[2], bytes) { visit(at, at + 1); }
             }
-            Self::Literal { bytes: needle, offset, .. } => {
+            Self::Literal { bytes: needle, offset, finder, .. } => {
                 debug_assert_eq!(*offset, 0);
-                for at in memchr::memmem::find_iter(bytes, needle) { visit(at, at + needle.len()); }
+                if bytes.len() >= SHORT_HAYSTACK {
+                    for at in finder.find_iter(bytes) { visit(at, at + needle.len()); }
+                } else {
+                    // A short subject: the plain loop, without the searcher's setup.
+                    let mut from = 0;
+                    while let Some(off) = find_literal(&bytes[from..], needle, finder) {
+                        visit(from + off, from + off + needle.len());
+                        from += off + needle.len().max(1);
+                        if from > bytes.len() { break; }
+                    }
+                }
             }
             Self::Teddy { sieve, mask, first, last, width, .. } => {
                 let mut next = 0;
@@ -802,6 +929,7 @@ pub fn analyze(hir: &Hir) -> Analysis {
     let dfa_eligible = is_regular && !flags.has_large_repeat;
     let start_bytes = compute_start_bytes(&hir.root);
     let required_literal = extract_required_literal(&hir.root, hir.captures == 0);
+    let required_bytes = required_bytes(&hir.root, start_bytes);
     let prefilter = if anchored_start {
         None
     } else {
@@ -829,6 +957,7 @@ pub fn analyze(hir: &Hir) -> Analysis {
             .and_then(|_| ArmDispatch::from_expr(&hir.root)),
         prefilter,
         required_literal,
+        required_bytes,
     }
 }
 
@@ -1158,11 +1287,7 @@ fn extract_prefilter(
     // A whole literal needs no candidate verification. For a literal followed by a
     // class, prefer a scanner that can prove the entire match (e.g. `tHa[Nt]`).
     let literal = required_literal.filter(|req| req.bytes.len() >= 2);
-    let literal_filter = |req: &RequiredLiteral| Prefilter::Literal {
-        bytes: req.bytes.clone(),
-        offset: req.offset,
-        exact: req.exact,
-    };
+    let literal_filter = |req: &RequiredLiteral| Prefilter::literal(req.bytes.clone(), req.offset, req.exact);
     if let Some(req) = literal.filter(|req| req.exact) {
         return Some(literal_filter(req));
     }
@@ -1207,11 +1332,7 @@ fn extract_prefilter(
                     .map(single_byte_of_mask)
                     .collect::<Option<Vec<u8>>>()
             {
-                return Some(Prefilter::Literal {
-                    bytes: lit,
-                    offset: 0,
-                    exact,
-                });
+                return Some(Prefilter::literal(lit, 0, exact));
             }
             let mut mask = Box::new([0u64; 256]);
             let mut first = 0u64;
@@ -1265,11 +1386,7 @@ fn extract_prefilter(
         // Only prefer mid-pattern single byte over start_bytes if start_bytes is absent or wide.
         let start_pop = start_bytes.map_or(256, popcount_mask);
         if start_pop > 3 {
-            return Some(Prefilter::Literal {
-                bytes: req.bytes.clone(),
-                offset: req.offset,
-                exact: false,
-            });
+            return Some(Prefilter::literal(req.bytes.clone(), req.offset, false));
         }
     }
 

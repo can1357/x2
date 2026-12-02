@@ -792,6 +792,51 @@ fn inline_math(rec: &mut Recorder, leaf: JsLeaf, args: Range<usize>) -> RecResul
     Ok(Some(result))
 }
 
+/// A [`regexp_direct`] search tried at one start (`vm::js_runtime::regexp_start_reject`) that
+/// the recording saw fail on a one-byte subject's first unit there: the trace decides it
+/// without a call, the unit guarded outside the program's first-unit set (read from the
+/// pinned payload's program), a stateful program's `lastIndex` reset to 0, and the miss
+/// (`false`, or a `null` match). `None`, nothing emitted, for any other search.
+fn regexp_start_miss(
+    rec: &mut Recorder,
+    leaf: JsLeaf,
+    (receiver, text_slot, text): (Value, usize, IrRef),
+    plan: &vm::js_runtime::RegExpDirectPlan,
+    (start, at): (IrRef, IrRef),
+) -> RecResult<Option<IrRef>> {
+    let Some(reject) = vm::js_runtime::regexp_start_reject(plan.exact_fields[1].1) else { return Ok(None) };
+    let Some(subject) = Gc::<Str>::exact(rec.value(text_slot)) else { return Ok(None) };
+    let Some(bytes) = string::narrow_units(&subject) else { return Ok(None) };
+    let observed = objects::instance::field(runtime(rec), receiver, plan.index_field);
+    let from = if reject.sticky { observed.is_int().then(|| observed.as_int()) } else { Some(0) };
+    let Some(from) = from.and_then(|from| usize::try_from(from).ok()) else { return Ok(None) };
+    if !bytes.get(from).is_some_and(|&unit| reject.rejects(unit)) {
+        return Ok(None);
+    }
+    let from = if reject.sticky { start } else { rec.ki64(0)? };
+    let len = rec.emit(IrOp::FLOAD, IrType::I64, text.0, Field::StrLength as u16)?;
+    let unit = access::latin1_unit_at(rec, text, len, from, subject.has_inline_units())?;
+    // Bit `unit & 63` of mask word `unit >> 6`.
+    let six = rec.ki64(6)?;
+    let word = rec.emit(IrOp::BSHR, IrType::I64, unit.0, six.0)?;
+    let three = rec.ki64(3)?;
+    let offset = rec.emit(IrOp::BSHL, IrType::I64, word.0, three.0)?;
+    let mask = access::kptr(rec, core::ptr::from_ref(reject.mask) as usize)?;
+    let word_at = rec.emit(IrOp::ADD, IrType::PTR, mask.0, offset.0)?;
+    let word = rec.emit(IrOp::XLOAD, IrType::I64, word_at.0, 3 | XLOAD_READONLY)?;
+    let shifted = rec.emit(IrOp::BSHR, IrType::I64, word.0, unit.0)?;
+    let one = rec.ki64(1)?;
+    let bit = rec.emit(IrOp::BAND, IrType::I64, shifted.0, one.0)?;
+    let zero = rec.ki64(0)?;
+    rec.guard(IrOp::EQ, bit, zero)?;
+    if plan.stateful {
+        let reset = access::narrow(rec, zero)?;
+        rec.emit(IrOp::ISTORE, IrType::NIL, at.0, reset.0)?;
+    }
+    let miss = if leaf == JsLeaf::RegExpExec { Value::NONE } else { Value::from_bool(false) };
+    rec.constant(miss).map(Some)
+}
+
 /// An intrinsic `test` or `exec` of a plain `RegExp` on a string, run by the trace itself under
 /// a `vm::js_runtime::regexp_direct_plan`: the class and its version (the `exec` a `test`
 /// looks up), no instance dict, the compiled payload by identity (the program and flags), and
@@ -825,6 +870,9 @@ fn regexp_direct(
     let start = access::widen(rec, index)?;
     let text = rec.get(text_slot)?;
     let text = access::slice_typed(rec, text, IrType::STR)?;
+    if let Some(miss) = regexp_start_miss(rec, leaf, (receiver.1, text_slot, text), plan, (start, at))? {
+        return Ok(miss);
+    }
     if leaf == JsLeaf::RegExpExec {
         // The match array kept virtual, when the program's groups fit the positions buffer.
         let observed = objects::instance::field(runtime(rec), receiver.1, plan.index_field);

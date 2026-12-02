@@ -1043,6 +1043,46 @@ pub fn direct_exec(rt: &mut Rt, re: Value, subject: Value, last_index: i64) -> P
     })
 }
 
+/// The one start a [`direct_plan`] search of a compiled payload tries, and the first units a
+/// match there can begin with ([`start_reject`]).
+#[derive(Clone, Copy, Debug)]
+pub struct StartReject {
+    /// The program's first-unit set: bit `u & 63` of word `u >> 6` for a unit `u` below 256.
+    /// It lives as long as the payload (an immutable compiled program it holds).
+    pub mask: &'static [u64; 4],
+    /// The start is `lastIndex` (a sticky program), not 0 (a start-anchored one).
+    pub sticky: bool,
+}
+
+impl StartReject {
+    /// Whether no match starts with the one-byte unit `unit`.
+    #[must_use]
+    pub fn rejects(&self, unit: u8) -> bool {
+        self.mask[usize::from(unit >> 6)] >> (unit & 63) & 1 == 0
+    }
+}
+
+/// When every [`direct_plan`] search of the compiled `payload` is tried at one start (a sticky
+/// program at `lastIndex`, or a start-anchored one neither global nor sticky at 0) by a
+/// nonempty pattern whose first unit has a known set: that set. A one-byte subject whose unit
+/// there is outside it (or that ends before it) has no match, as the search itself would find
+/// first ([`regex::CompiledRegex::rejects_start`]); a trace decides that miss inline.
+pub fn start_reject(payload: Value) -> Option<StartReject> {
+    let compiled = native::get::<Compiled>(&payload)?;
+    let program = compiled.program.get()?;
+    let analysis = program.native()?.analysis();
+    let sticky = compiled.flags.sticky;
+    if analysis.min_len == 0 || !(sticky || analysis.anchored_start && !compiled.flags.global) {
+        return None;
+    }
+    let mask = analysis.start_bytes.as_ref()?;
+    // SAFETY: the mask is part of the program's immutable analysis, which the payload's `Arc`
+    // keeps at one address for the payload's life; a caller holds the payload (a trace pins
+    // it as a constant) while it reads the mask.
+    let mask = unsafe { &*core::ptr::from_ref(mask) };
+    Some(StartReject { mask, sticky })
+}
+
 /// The most capture positions (two per group, group 0 the whole match) a trace reads from
 /// [`direct_find`]: programs with more groups keep the real match array.
 pub const MATCH_POSITIONS: usize = 32;
@@ -2166,11 +2206,60 @@ fn replace_latin1_spans(
     unsafe { string::from_latin1_fill(rt, size, fill) }
 }
 
+/// [`regexp_replace`] of a plain `RegExp` neither global nor sticky, with an immediate integer
+/// `lastIndex` (read, and ignored, without a call; not written), on a one-byte string by a
+/// one-byte literal without `$`: the first match's units replaced in one allocation, or the
+/// subject itself. Borrows the program from the payload (`re`, held by the caller, keeps it)
+/// and coerces nothing. `None`, with nothing done, for any other call.
+fn replace_first_literal(rt: &mut Rt, re: Value, subject: Value, replacement: Value) -> Option<PyResult<Value>> {
+    let (text, literal) = (Gc::<Str>::exact(subject)?, Gc::<Str>::exact(replacement)?);
+    if !last_index_field(rt, re)?.is_int() {
+        return None;
+    }
+    let payload = instance::field(rt, re, PROGRAM);
+    let compiled = native::get::<Compiled>(&payload)?;
+    let flags = compiled.flags;
+    if flags.global || flags.sticky {
+        return None;
+    }
+    let program = compiled.program.get()?;
+    let (bytes, literal) = (string::narrow_units(&text)?, string::narrow_units(&literal)?);
+    if literal.contains(&b'$') {
+        return None;
+    }
+    let Some(found) = find_match(program, flags, Input::Latin1(bytes), 0) else { return Some(Ok(subject)) };
+    let (start, end) = (found.start(), found.end());
+    drop(found);
+    if &bytes[start..end] == literal {
+        return Some(Ok(subject));
+    }
+    let (prefix, suffix) = (&bytes[..start], &bytes[end..]);
+    let Some(size) = (bytes.len() - (end - start)).checked_add(literal.len()) else {
+        return Some(Err(rt.raise(objects::Exc::MemoryError, objects::ErrArg::Empty)));
+    };
+    // SAFETY: the three slices partition the output and contain all its bytes; the flag
+    // describes exactly those units. The subject and literal stay live in the caller, and the
+    // collector does not move their payloads.
+    Some(unsafe {
+        string::from_latin1_fill(rt, size, |out| {
+            let (a, rest) = out.split_at_mut(prefix.len());
+            let (b, c) = rest.split_at_mut(literal.len());
+            a.write_copy_of_slice(prefix);
+            b.write_copy_of_slice(literal);
+            c.write_copy_of_slice(suffix);
+            prefix.is_ascii() && literal.is_ascii() && suffix.is_ascii()
+        })
+    })
+}
+
 /// `subject.replace(re, replacement)` / `replaceAll`.
 ///
 /// # Errors
 /// `TypeError` for `replaceAll` with a non-global `RegExp`; the replacer's exceptions.
 pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value, all: bool) -> PyResult<Value> {
+    if !all && let Some(result) = replace_first_literal(rt, re, subject, replacement) {
+        return result;
+    }
     let (program, flags) = compiled(rt, re)?;
     if all && !flags.global {
         return Err(type_error(rt, "replaceAll must be called with a global RegExp"));

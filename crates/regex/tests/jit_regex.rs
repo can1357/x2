@@ -696,3 +696,61 @@ fn a_seeded_view_cursor_reads_like_a_fresh_one() {
         }
     }
 }
+
+/// A search that may begin anywhere rejects a one-byte subject holding none of the bytes one
+/// of which every match consumes, and a whole-match filter answers by itself: both agree with
+/// the interpreter in every entry, from every start, over alternations with assertion arms,
+/// lookarounds, case folding, wide characters, empty arms and literals found by `memmem` in
+/// short and long subjects.
+#[test]
+fn required_bytes_and_exact_filters_agree_with_the_interpreter() {
+    let patterns = [
+        r"(?:^|\n)[ \t>]*(?:\$\$|\\\[|\\begin\{)",
+        r"\n[ \t]*(?:`{3,}|~{3,})[ \t]*\n?$",
+        r"[\\`<\[!*_~\n]",
+        r"\\\|",
+        r"a(?=\$)",
+        r"(?:ab)+c",
+        r"x|",
+        r"(?i)\x{212A}",
+        r"(?i)caf\x{E9}",
+        r"\x{20AC}",
+        r"[^a]b",
+        r"needle",
+    ];
+    let long = format!("{}needle{}", "-".repeat(70), "-".repeat(70));
+    let subjects: [&[u8]; 11] = [
+        b"text $$ x", b"\n> \\[", b"no math here", b"```\n~~~\n", b"a\\|b\\|", b"CAF\xc9 k", b"", b"a$",
+        b"xxab", long.as_bytes(), b"needle needle",
+    ];
+    for pattern in patterns {
+        for warm in [false, true] {
+            let re = if warm { compile_with_dialect(pattern, Dialect::JavaScript) } else { cold_with_dialect(pattern, Dialect::JavaScript) };
+            for subject in subjects {
+                let input = Input::Latin1(subject);
+                let end = subject.len();
+                let mut spans = Vec::new();
+                re.for_each_latin1_span(subject, false, |at, to| spans.push((at, to)));
+                let mut want_spans = Vec::new();
+                let mut at = 0;
+                while let Some(m) = re.exec_interp(input, at, end, MatchOptions::default()) {
+                    want_spans.push((m.start, m.end));
+                    at = if m.end > m.start { m.end } else { m.end + 1 };
+                    if at > end { break; }
+                }
+                assert_eq!(spans, want_spans, "{pattern} spans on {subject:?}, warm {warm}");
+                for start in 0..=end {
+                    let opts = MatchOptions::default();
+                    let want = re.exec_interp(input, start, end, opts).map(|m| m.captures);
+                    let what = format!("{pattern} on {subject:?} from {start}, warm {warm}");
+                    assert_eq!(re.exec_latin1(subject, start, false).map(|m| m.captures), want, "{what}");
+                    assert_eq!(re.exec(input, start, end, opts).map(|m| m.captures), want, "{what}");
+                    assert_eq!(re.is_match_in(input, start, end, opts), want.is_some(), "{what}");
+                    if re.lacks_required(input, start, end, false) {
+                        assert!(want.is_none(), "{what}: a matching subject lacked a required byte");
+                    }
+                }
+            }
+        }
+    }
+}

@@ -18,7 +18,8 @@ use crate::helpers::{self, natives};
 use crate::record::{Insn, RecResult, Recorder, access};
 use crate::ir::ops::XLOAD_VOLATILE;
 use crate::record::access::XLOAD_WORD;
-use crate::ir::{IrOp, IrRef, IrType, Operand};
+use crate::ir::ops::conv_mode;
+use crate::ir::{Field, IrOp, IrRef, IrType, Operand};
 
 /// A virtual match array and what its reads are made of.
 #[derive(Clone, Debug)]
@@ -34,6 +35,9 @@ pub(crate) struct VirtualMatch {
     recorded: Vec<i64>,
     /// The program has named groups: `groups` is an object only the real array holds.
     named: bool,
+    /// The recorded subject was one byte wide: its groups are cut by `js_str_range`, the
+    /// width guarded at each cut.
+    narrow: bool,
 }
 
 /// Drops the virtual arrays instruction `op op1 op2` uses as a reference operand.
@@ -107,7 +111,8 @@ pub(in crate::record) fn exec(
     }
     // (A recording rolled back past an earlier one may have reused its reference.)
     rec.virtual_matches.retain(|earlier| earlier.array < array);
-    rec.virtual_matches.push(VirtualMatch { array, text: text.0, positions, recorded, named });
+    let narrow = string::unit_width(text.1) == 1;
+    rec.virtual_matches.push(VirtualMatch { array, text: text.0, positions, recorded, named, narrow });
     Ok(Some(array))
 }
 
@@ -129,6 +134,16 @@ fn group(rec: &mut Recorder, virtual_match: &VirtualMatch, group: usize) -> RecR
         return rec.kval(Value::UNDEFINED);
     }
     rec.guard(IrOp::GE, start, zero)?;
+    if virtual_match.narrow {
+        // UTF-16 positions are unit indices of a one-byte subject, and the search's own
+        // (`0 <= start <= end <= length`): the cut needs no clamping.
+        let state = rec.emit(IrOp::FLOAD, IrType::U32, virtual_match.text.0, Field::StrState as u16)?;
+        let state = rec.emit(IrOp::CONV, IrType::I64, state.0, conv_mode(IrType::U32, IrType::I64))?;
+        let wide = rec.ki64(6)?;
+        let width = rec.emit(IrOp::BAND, IrType::I64, state.0, wide.0)?;
+        rec.guard(IrOp::EQ, width, zero)?;
+        return helpers::call(rec, natives::JS_STR_RANGE, &[virtual_match.text, start, end]);
+    }
     helpers::call(rec, natives::JS_STR_SLICE, &[virtual_match.text, start, end])
 }
 
