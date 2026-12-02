@@ -1,13 +1,14 @@
 // node:tls — OpenSSL drives the record layer; node:net owns descriptor readiness.
 // Using memory BIOs rather than taking over a descriptor also supports TLS inside an HTTPS proxy tunnel.
 import { Buffer } from "node:buffer";
-import { readFileSync } from "node:fs";
+import type * as Fs from "node:fs";
 import { Socket, Server as NetServer, _normalizeArgs, isIP } from "node:net";
 import { blobInternal } from "internal:blob";
 import { nextTick } from "internal:loop";
 import { codedError, invalidArgType, invalidArgValue } from "internal:errors";
 import { validateInt32 } from "internal:validators";
 import { type X509Certificate, x509FromNative, x509ToLegacyObject } from "internal:crypto/x509";
+import * as natives from "internal:modules";
 import { lazyModule } from "internal:pyutil";
 import * as py from "py:builtins";
 import { ArrayPrototypeFilter, ArrayPrototypeJoin, ArrayPrototypePush, MapPrototypeGet, MapPrototypeSet, ObjectFreeze, StringPrototypeSplit, StringPrototypeStartsWith } from "internal:primordials";
@@ -29,7 +30,8 @@ function pem(value: Dynamic): string {
 			if (bytes !== null) { chunks.push(bytes); continue; }
 			const reference = store.reference;
 			if (reference === undefined) throw invalidArgType("certificate", ["string", "BufferSource", "BunFile"], value);
-			const file = readFileSync("path" in reference ? reference.path : reference.fd);
+			// `node:fs` loads only for a certificate in a `Bun.file`.
+			const file = (natives.builtin("node:fs") as typeof Fs.default).readFileSync("path" in reference ? reference.path : reference.fd);
 			chunks.push(file.subarray(offset, offset + length));
 		}
 		return Buffer.concat(chunks).toString("utf8");
@@ -112,7 +114,7 @@ export function createSecureContext(opts: Dynamic = {}, server = false): Dynamic
 	} else if (!server || requestCert) {
 		ctx.set_default_verify_paths();
 	}
-	// The default context is made while this module loads (`rootCertificates` on macOS).
+	// On macOS the first read of `rootCertificates` makes (and caches) the default context.
 	const ciphers = StringPrototypeSplit(cipherList, ":");
 	const suites = ArrayPrototypeFilter(ciphers, (item: string) => StringPrototypeStartsWith(item, "TLS_"));
 	const legacy = ArrayPrototypeFilter(ciphers, (item: string) => !StringPrototypeStartsWith(item, "TLS_"));
@@ -141,15 +143,21 @@ export function createSecureContext(opts: Dynamic = {}, server = false): Dynamic
 	return ctx;
 }
 
-// Python may supplement OpenSSL defaults with Linux fallback paths or Windows stores.
-const lib = ssl();
-const rootsContext = process.platform === "linux" || process.platform === "win32" ? lib.create_default_context() : createSecureContext();
-const rootCertificateList: string[] = [];
-{
+let rootCertificateList: readonly string[] | undefined;
+/** The PEM roots of the default trust store. Loading OpenSSL's store costs milliseconds, so it
+ * is read on first use, as Node's and Bun's `rootCertificates` getter does. */
+function loadRootCertificates(): readonly string[] {
+	if (rootCertificateList !== undefined) return rootCertificateList;
+	// Python may supplement OpenSSL defaults with Linux fallback paths or Windows stores.
+	const lib = ssl();
+	const rootsContext = process.platform === "linux" || process.platform === "win32" ? lib.create_default_context() : createSecureContext();
+	const list: string[] = [];
 	const certificates = rootsContext.get_ca_certs(true);
-	for (let index = 0; index < certificates.length; index++) ArrayPrototypePush(rootCertificateList, lib.DER_cert_to_PEM_cert(certificates[index]));
+	for (let index = 0; index < certificates.length; index++) ArrayPrototypePush(list, lib.DER_cert_to_PEM_cert(certificates[index]));
+	return rootCertificateList = ObjectFreeze(list);
 }
-export const rootCertificates = ObjectFreeze(rootCertificateList);
+export let rootCertificates: readonly string[];
+natives.lazyExport(import.meta, "rootCertificates", loadRootCertificates);
 
 const verifyCodes: Dynamic = {
 	2: "UNABLE_TO_GET_ISSUER_CERT", 7: "CERT_SIGNATURE_FAILURE", 9: "CERT_NOT_YET_VALID", 10: "CERT_HAS_EXPIRED",
@@ -560,4 +568,7 @@ export class Server extends NetServer {
 }
 export function createServer(options?: Dynamic, cb?: Dynamic): Server { return new Server(options, cb); }
 
-export default { connect, createServer, createSecureContext, checkServerIdentity, Server, TLSSocket, DEFAULT_CIPHERS, DEFAULT_MIN_VERSION, DEFAULT_MAX_VERSION, rootCertificates };
+export default {
+	connect, createServer, createSecureContext, checkServerIdentity, Server, TLSSocket, DEFAULT_CIPHERS, DEFAULT_MIN_VERSION, DEFAULT_MAX_VERSION,
+	get rootCertificates() { return loadRootCertificates(); },
+};

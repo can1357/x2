@@ -96,8 +96,9 @@ export class BlobInternal {
 	parts: Part[];
 	rawSize: number;
 	type: string;
-	/** Whether `type` is one of Bun's interned names (a slice without a type of its own keeps it). */
-	typeKnown: boolean;
+	/** `typeKnown` once read or assigned: checking `type` loads the MIME registry, which the
+	 * blobs made at start-up (`Bun.stdout`) never need. */
+	#typeKnown: boolean | undefined;
 	/** The file name (`File` objects; a blob's `name` can be assigned a string). */
 	name: string | undefined = undefined;
 	lastModified = NOT_A_FILE_TIME;
@@ -105,11 +106,20 @@ export class BlobInternal {
 	isFile = false;
 	object!: Blob;
 
-	constructor(parts: Part[], size: number, type: string, typeKnown = type !== "" && (mime().isKnownMimeType(type) || mime().isCanonicalMimeType(type))) {
+	constructor(parts: Part[], size: number, type: string, typeKnown?: boolean) {
 		this.parts = parts;
 		this.rawSize = size;
 		this.type = type;
-		this.typeKnown = typeKnown;
+		this.#typeKnown = typeKnown;
+	}
+
+	/** Whether `type` is one of Bun's interned names (a slice without a type of its own keeps it). */
+	get typeKnown(): boolean {
+		return this.#typeKnown ??= this.type !== "" && (mime().isKnownMimeType(this.type) || mime().isCanonicalMimeType(this.type));
+	}
+
+	set typeKnown(known: boolean) {
+		this.#typeKnown = known;
 	}
 
 	get size(): number {

@@ -37,10 +37,11 @@
 // - `Assert()` without `new` cannot be detected (`new.target` is unavailable).
 
 import * as builtins from "py:builtins";
-import * as linecache from "py:linecache";
 import * as sys from "py:sys";
 import { ambiguousArgument, invalidArgType, invalidArgValue, invalidReturnValue, missingArgs } from "internal:errors";
-import { colors, stderrColumns, stderrIsTTY } from "internal:tty";
+import type * as Tty from "internal:tty";
+import * as natives from "internal:modules";
+import { lazyModule } from "internal:pyutil";
 import { isDeepEqual, isDeepStrictEqual, isPartialStrictEqual } from "internal:util/comparisons";
 import { DELETE, type DiffEntry, INSERT, myersDiff, NOP } from "internal:assert/myers-diff";
 import { customInspectSymbol, format, getConstructorName, inspect, isError } from "internal:util/inspect";
@@ -62,7 +63,12 @@ interface AssertOptions {
 
 const kNopLinesToCollapse = 5;
 
+// Failure messages only: the terminal probe and `linecache` load with the first failed assertion.
+const tty = (): typeof Tty.default => natives.builtin("internal:tty");
+const linecache: () => Dynamic = lazyModule("linecache");
+
 function printSimpleMyersDiff(diff: DiffEntry[]): string {
+	const { colors } = tty();
 	let message = "";
 	for (let diffIdx = diff.length - 1; diffIdx >= 0; diffIdx--) {
 		const operation = diff[diffIdx][0];
@@ -76,6 +82,7 @@ function printSimpleMyersDiff(diff: DiffEntry[]): string {
 }
 
 function printMyersDiff(diff: DiffEntry[], operator: string): { message: string; skipped: boolean } {
+	const { colors } = tty();
 	let message = "";
 	let skipped = false;
 	let nopCount = 0;
@@ -156,10 +163,11 @@ function checkOperator(actual: unknown, expected: unknown, operator: string): st
 }
 
 function getStackedDiff(actual: string, expected: string): { message: string; header?: string; skipped?: boolean } {
+	const { colors } = tty();
 	const isStringComparison = typeof actual === "string" && typeof expected === "string";
 	let message = `\n${colors.green}+${colors.white} ${actual}\n${colors.red}- ${colors.white}${expected}`;
 	const stringsLen = actual.length + expected.length;
-	const maxTerminalLength = stderrIsTTY() ? stderrColumns() : 80;
+	const maxTerminalLength = tty().stderrIsTTY() ? tty().stderrColumns() : 80;
 	const showIndicator = isStringComparison && stringsLen <= maxTerminalLength;
 	if (showIndicator) {
 		let indicatorIdx = -1;
@@ -175,6 +183,7 @@ function getStackedDiff(actual: string, expected: string): { message: string; he
 }
 
 function getSimpleDiff(originalActual: unknown, actual: string, originalExpected: unknown, expected: string): { message: string; header?: string; skipped?: boolean } {
+	const { colors } = tty();
 	let stringsLen = actual.length + expected.length;
 	if (typeof originalActual === "string") stringsLen -= 2;
 	if (typeof originalExpected === "string") stringsLen -= 2;
@@ -194,6 +203,7 @@ function isSimpleDiff(actual: unknown, inspectedActual: string[], expected: unkn
 }
 
 function createErrDiff(actual: Dynamic, expected: Dynamic, operator: string, customMessage: unknown, diffType = "simple"): string {
+	const { colors } = tty();
 	operator = checkOperator(actual, expected, operator);
 	let skipped = false;
 	let message = "";
@@ -239,6 +249,7 @@ function addEllipsis(string: string): string {
 
 /** The message Node composes for an AssertionError without a custom message. */
 function generatedAssertionMessage(actual: Dynamic, expected: Dynamic, operator: string, diff: string): string {
+	const { colors } = tty();
 	if (kMethodsWithCustomMessageDiff.includes(operator)) return createErrDiff(actual, expected, operator, undefined, diff);
 	if (operator === "notDeepStrictEqual" || operator === "notStrictEqual") {
 		let base = kReadableOperator[operator];
@@ -285,6 +296,7 @@ interface AssertionErrorOptions {
 }
 
 function assertionMessage(options: AssertionErrorOptions): string {
+	const { colors } = tty();
 	validateObject(options, "options");
 	const message = options.message;
 	const operator = options.operator as string;
@@ -380,7 +392,7 @@ function getErrorSourceExpression(): string | undefined {
 		const [line, endLine, col, endCol] = [...position];
 		if (line === null || endLine === null || col === null || endCol === null) return undefined;
 		const lines: string[] = [];
-		for (let n = line; n <= endLine; n++) lines.push(String(linecache.getline(code.co_filename, n)).replace(/\r?\n$/, ""));
+		for (let n = line; n <= endLine; n++) lines.push(String(linecache().getline(code.co_filename, n)).replace(/\r?\n$/, ""));
 		if (lines.every((l) => l === "")) return undefined;
 		if (lines.length === 1) return lines[0].slice(col, endCol);
 		lines[lines.length - 1] = lines[lines.length - 1].slice(0, endCol);

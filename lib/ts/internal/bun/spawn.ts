@@ -17,7 +17,6 @@ import * as builtins from "py:builtins";
 import * as operator from "py:_operator";
 import * as errno from "py:errno";
 import * as posix from "py:posix";
-import * as pyos from "py:os";
 import * as sys from "py:sys";
 import { Buffer } from "node:buffer";
 import { constants as osConstants } from "node:os";
@@ -29,7 +28,11 @@ import { FileSink, kProcessExited } from "internal:bun/file-sink";
 import { IpcChannel, channelClosed, sendArguments, validateMessage, type Mode } from "internal:bun/ipc";
 import { Terminal, kChildExited, kInlineSpawned, kMarkInlineSpawned, kSlaveFd } from "internal:bun/terminal";
 import { which } from "internal:bun/which";
+import { lazyModule } from "internal:pyutil";
 import { MapPrototypeHas, MapPrototypeSet, SymbolFor } from "internal:primordials";
+
+// Python's `os` (for `fsencode`/`fsdecode`) loads with the first environment read.
+const pyos: () => Dynamic = lazyModule("os");
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -284,8 +287,8 @@ interface Spawn {
 
 /** A variable of the environment the program started with (Bun's env loader), or "". */
 export function startupEnv(name: string): string {
-	const key = pyos.fsencode(name);
-	return operator.contains(posix.environ, key) ? pyos.fsdecode(operator.getitem(posix.environ, key)) : "";
+	const key = pyos().fsencode(name);
+	return operator.contains(posix.environ, key) ? pyos().fsdecode(operator.getitem(posix.environ, key)) : "";
 }
 
 /**
@@ -296,7 +299,7 @@ function inheritedEnv(): string[] {
 	const environ = posix.environ;
 	const lines: string[] = [];
 	for (const key of builtins.list(environ)) {
-		lines.push(`${pyos.fsdecode(key)}=${pyos.fsdecode(operator.getitem(environ, key))}`);
+		lines.push(`${pyos().fsdecode(key)}=${pyos().fsdecode(operator.getitem(environ, key))}`);
 	}
 	return lines;
 }

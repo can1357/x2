@@ -12,7 +12,8 @@ import { placeholderRaster } from "internal:bun/image-placeholder";
 import { decodePng, encodePng, pngSize } from "internal:bun/image-png";
 import { filters, modulate, orient, resizeRaster, resizeSize, rotateRaster, type Modulate, type Resize } from "internal:bun/image-raster";
 import { codedError, uvException } from "internal:errors";
-import { registerImageBodyEncoder } from "internal:fetch/body";
+import type * as FetchBody from "internal:fetch/body";
+import * as natives from "internal:modules";
 import { submit } from "internal:fs";
 import { imageSystemBackend } from "internal:runtime";
 import { redefineInOrder, setName } from "internal:webstreams/util";
@@ -297,6 +298,12 @@ export const Image = new Proxy(class Image {
 			if (orientation !== undefined) autoOrient = Boolean(orientation);
 		}
 		this.#state = { source, maxPixels, autoOrient, pipeline: { rotate: 0, flip: false, flop: false }, width: -1, height: -1 };
+		// An image is a Fetch body once one exists: registering then spares loading the Fetch
+		// internals with `Bun`.
+		if (!bodyEncoderRegistered) {
+			bodyEncoderRegistered = true;
+			(natives.builtin("internal:fetch/body") as typeof FetchBody.default).registerImageBodyEncoder(encodeImageBody);
+		}
 	}
 
 	static get backend(): Backend { return currentBackend(); }
@@ -403,7 +410,10 @@ const modeDescriptor = ObjectGetOwnPropertyDescriptor(Image, "backend");
 if (modeDescriptor?.get && modeDescriptor.set) { setName(modeDescriptor.get, "backend"); setName(modeDescriptor.set, "backend"); }
 redefineInOrder(Image, ["backend", "clipboardChangeCount", "fromClipboard", "hasClipboardImage"], publicDescriptor);
 
-registerImageBodyEncoder((value) => {
+let bodyEncoderRegistered = false;
+
+/** The bytes and type of an `Image` used as a Fetch body, rendered now; `undefined` for other values. */
+function encodeImageBody(value: unknown): { bytes: Uint8Array; type: string } | undefined {
 	const state = imageStateOf(value);
 	if (!state) return undefined;
 	try {
@@ -427,4 +437,4 @@ registerImageBodyEncoder((value) => {
 		if (error instanceof Error && "code" in error && typeof error.code === "string" && (error.code.startsWith("ERR_IMAGE_") || error.code === "ERR_OUT_OF_MEMORY" || error.code === "ERR_INVALID_STATE")) throw new Error(error.message);
 		throw error;
 	}
-});
+}

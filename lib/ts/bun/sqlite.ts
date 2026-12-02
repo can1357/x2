@@ -1,14 +1,16 @@
 // bun:sqlite — synchronous SQLite connections using x2's _sqlite3. SQLite's own
 // compiler, not a JS SQL scanner, supplies statement boundaries and bind indexes.
-import * as sqlite from "py:_sqlite3";
-import * as statements from "py:_x2_sqlite3";
 import * as py from "py:builtins";
 import { callKw } from "internal:py";
+import { lazyModule } from "internal:pyutil";
 import { pathToFileURL } from "node:url";
 import { Buffer } from "node:buffer";
 
 // The Python connection, statement and cursor have interpreter-owned lifetimes.
 type Native = any;
+// `_sqlite3` (and with it `functools` and Python's `site`) loads with the first database.
+const sqlite: () => Native = lazyModule("_sqlite3");
+const statements: () => Native = lazyModule("_x2_sqlite3");
 type OpenOptions = { readonly?: boolean; readwrite?: boolean; create?: boolean; strict?: boolean; safeIntegers?: boolean };
 type Prepared = [Native, string, (string | null)[], boolean];
 
@@ -42,7 +44,7 @@ export class SQLiteError extends Error {
     code: string;
     errno: number;
     constructor(cause: Native) {
-        if (!(cause instanceof sqlite.Error)) throw new TypeError("SQLiteError can only be constructed by bun:sqlite");
+        if (!(cause instanceof sqlite().Error)) throw new TypeError("SQLiteError can only be constructed by bun:sqlite");
         super(py.str(cause));
         this.name = "SQLiteError";
         this.code = cause.sqlite_errorname;
@@ -51,7 +53,7 @@ export class SQLiteError extends Error {
 }
 
 function failed(e: Native): never {
-    if (e instanceof sqlite.Error) throw new SQLiteError(e);
+    if (e instanceof sqlite().Error) throw new SQLiteError(e);
     throw e;
 }
 
@@ -113,9 +115,9 @@ export class Statement<Row = Record<string, unknown>, Params extends Native[] = 
 
     get isFinalized(): boolean { return this.#finalized; }
     get paramsCount(): number { return this.#names.length; }
-    get columnNames(): string[] { return py.list(statements.columns(this.#stmt)); }
+    get columnNames(): string[] { return py.list(statements().columns(this.#stmt)); }
     get readonly(): boolean { return this.#readonly; }
-    get reader(): boolean { return py.len(statements.columns(this.#stmt)) !== 0; }
+    get reader(): boolean { return py.len(statements().columns(this.#stmt)) !== 0; }
     safeIntegers(value?: boolean): this | boolean {
         if (value === undefined) return this.#safe;
         this.#safe = value;
@@ -132,7 +134,7 @@ export class Statement<Row = Record<string, unknown>, Params extends Native[] = 
         this.#bind(args);
         try {
             this.#cursor ??= this.#connection.db.cursor();
-            return statements.query(this.#cursor, this.#stmt, this.#bound, mode, this.#safe);
+            return statements().query(this.#cursor, this.#stmt, this.#bound, mode, this.#safe);
         } catch (e) { failed(e); }
     }
     get(...args: Params): Row | null { return this.#query(args, 0); }
@@ -144,8 +146,9 @@ export class Statement<Row = Record<string, unknown>, Params extends Native[] = 
         // collected and release the read lock even while the Statement remains live.
         const cursor = this.#connection.db.cursor();
         try {
-            statements.execute(cursor, this.#stmt, this.#bound);
-            for (;;) { const row = statements.next_row(cursor, this.#safe); if (row === null) return; yield row; }
+            const native = statements();
+            native.execute(cursor, this.#stmt, this.#bound);
+            for (;;) { const row = native.next_row(cursor, this.#safe); if (row === null) return; yield row; }
         } catch (e) { failed(e); } finally { cursor.close(); }
     }
     run(...args: Params): { changes: number; lastInsertRowid: bigint | number } {
@@ -157,7 +160,7 @@ export class Statement<Row = Record<string, unknown>, Params extends Native[] = 
     }
     finalize(): void {
         if (!this.#finalized) {
-            if (this.#connection.db) statements.finalize(this.#stmt);
+            if (this.#connection.db) statements().finalize(this.#stmt);
             this.#finalized = true;
             this.#cursor = null;
             this.#bound = [];
@@ -191,7 +194,7 @@ export class Database {
         const uri = !memory && (readonly || !create);
         const target = uri ? `${pathToFileURL(filename).href}?mode=${readonly ? "ro" : "rw"}` : filename;
         try {
-            const db = callKw(sqlite.connect, [target], { timeout: 0, isolation_level: null, uri });
+            const db = callKw(sqlite().connect, [target], { timeout: 0, isolation_level: null, uri });
             this.#connection = { db, strict: !!options.strict, safe: !!options.safeIntegers };
         } catch (e) { failed(e); }
     }
@@ -204,7 +207,7 @@ export class Database {
     get inTransaction(): boolean { return this.#db().in_transaction; }
     #compile(sql: string): Prepared | null {
         if (typeof sql !== "string") throw new TypeError("Expected a SQL string");
-        try { return statements.prepare(this.#db(), sql); } catch (e) { failed(e); }
+        try { return statements().prepare(this.#db(), sql); } catch (e) { failed(e); }
     }
     prepare<Row = Record<string, unknown>, Params extends Native[] = Native[]>(sql: string, ...bindings: Native[]): Statement<Row, Params> {
         const compiled = this.#compile(sql);

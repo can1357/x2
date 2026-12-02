@@ -1,13 +1,18 @@
 // Node's FileHandle owns its descriptor. Submitting an operation borrows it until completion;
 // close stops new borrowers immediately, but cannot let the OS recycle an in-flight fd.
 import { EventEmitter } from "node:events";
-import { Interface } from "node:readline";
+import type { Interface } from "node:readline";
+import type * as Readline from "node:readline";
+import * as natives from "internal:modules";
 import { closeFileSync, fileFd, submit } from "internal:fs";
 import { registerFileHandleTransfer } from "internal:clone";
 import { codedError, invalidArgValue, uvException } from "internal:errors";
 import { validateBoolean, validateObject } from "internal:validators";
 import * as io from "internal:fs/fd";
-import { pullSource, makeWriter } from "internal:fs/handle-iter";
+import type * as HandleIter from "internal:fs/handle-iter";
+
+// The iterator protocol (`pull`, `writer`) and `readLines` load their stream modules on first use.
+const handleIter = (): typeof HandleIter => natives.builtin("internal:fs/handle-iter");
 
 // biome-ignore lint/suspicious/noExplicitAny: JS overloads and native Node streams
 type Dynamic = any;
@@ -172,7 +177,7 @@ export class FileHandle extends EventEmitter {
 		this.#check("createWriteStream");
 		return fileMethods.createWriteStream(undefined, {...options, fd: this});
 	}
-	readLines(options?: Dynamic): Interface { return new Interface({input: this.createReadStream(options), crlfDelay: Infinity}); }
+	readLines(options?: Dynamic): Interface { return new (natives.builtin("node:readline") as typeof Readline.default).Interface({input: this.createReadStream(options), crlfDelay: Infinity}); }
 	#lock(): void {
 		const state = fileFd(this.#owner) < 0 ? "closed" : this.#closing ? "closing" : this.#locked ? "locked" : null;
 		if (state) throw codedError("ERR_INVALID_STATE", `Invalid state: The FileHandle is ${state}`);
@@ -220,7 +225,7 @@ export class FileHandle extends EventEmitter {
 			close: () => this.close(), closeSync: () => this.#closeSync(),
 		};
 	}
-	pull(...args: Dynamic[]): Dynamic { return pullSource(this.#iterHooks(), args, false); }
-	pullSync(...args: Dynamic[]): Dynamic { return pullSource(this.#iterHooks(), args, true); }
-	writer(options: Dynamic = {}): Dynamic { return makeWriter(this.#iterHooks(), options); }
+	pull(...args: Dynamic[]): Dynamic { return handleIter().pullSource(this.#iterHooks(), args, false); }
+	pullSync(...args: Dynamic[]): Dynamic { return handleIter().pullSource(this.#iterHooks(), args, true); }
+	writer(options: Dynamic = {}): Dynamic { return handleIter().makeWriter(this.#iterHooks(), options); }
 }

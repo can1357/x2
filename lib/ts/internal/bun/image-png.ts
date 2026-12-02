@@ -1,4 +1,5 @@
-import { constants, crc32, deflateSync, inflateRawSync } from "node:zlib";
+import type * as Zlib from "node:zlib";
+import * as natives from "internal:modules";
 import { allocateBytes, dataView, guardPixels, imageError, matches, putASCII, type Encoding, type Raster } from "internal:bun/image-format";
 
 const SIGNATURE = "\x89PNG\r\n\x1a\n";
@@ -26,11 +27,15 @@ function predict(filter: number, a: number, b: number, c: number): number {
 	}
 }
 
+// `node:zlib` loads on first use: importing `Bun` (which has `Image`) needs no codec.
+let zlibModule: typeof Zlib.default | undefined;
+const zlib = (): typeof Zlib.default => zlibModule ??= natives.builtin("node:zlib");
+
 function inflate(input: Uint8Array, limit: number, finishFlush: number): Uint8Array {
 	const cmf = input[0], flg = input[1];
 	if (input.length < 2 || (cmf & 15) !== 8 || cmf >> 4 > 7 || (flg & 32) !== 0 || ((cmf << 8) + flg) % 31 !== 0) throw imageError("ERR_IMAGE_DECODE_FAILED");
 	// Bun deliberately ignores both PNG CRCs and the zlib Adler-32 trailer.
-	try { return inflateRawSync(input.subarray(2), { maxOutputLength: limit, finishFlush }); }
+	try { return zlib().inflateRawSync(input.subarray(2), { maxOutputLength: limit, finishFlush }); }
 	catch { throw imageError("ERR_IMAGE_DECODE_FAILED"); }
 }
 
@@ -67,7 +72,7 @@ export function decodePng(bytes: Uint8Array, maxPixels: number): Raster {
 			let zero = start;
 			while (zero < end && zero < start + 80 && bytes[zero] !== 0) zero++;
 			if (zero > start && zero < start + 80 && zero + 2 < end && bytes[zero] === 0 && bytes[zero + 1] === 0) {
-				icc = inflate(bytes.subarray(zero + 2, end), Math.min(0x7fffffff, Math.max(8 << 20, maxPixels * 4)), constants.Z_FINISH);
+				icc = inflate(bytes.subarray(zero + 2, end), Math.min(0x7fffffff, Math.max(8 << 20, maxPixels * 4)), zlib().constants.Z_FINISH);
 			}
 		} else if ((bytes[i + 4] & 32) === 0) {
 			throw imageError("ERR_IMAGE_DECODE_FAILED");
@@ -91,7 +96,7 @@ export function decodePng(bytes: Uint8Array, maxPixels: number): Raster {
 		expected += (row + 1) * h;
 	}
 	if (expected > 0xffffffff) throw imageError("ERR_OUT_OF_MEMORY");
-	const raw = inflate(compressed, expected, constants.Z_SYNC_FLUSH);
+	const raw = inflate(compressed, expected, zlib().constants.Z_SYNC_FLUSH);
 	if (raw.length !== expected) throw imageError("ERR_IMAGE_DECODE_FAILED");
 	const rgba = allocateBytes(width * height * 4);
 	const bpp = Math.ceil(bits / 8);
@@ -268,7 +273,7 @@ export function encodePng(image: Raster, options: Encoding): Uint8Array {
 	header[9] = options.palette ? 3 : 6;
 	const chunks: [string, Uint8Array][] = [["IHDR", header]];
 	if (icc?.length) {
-		const compressed = deflateSync(icc);
+		const compressed = zlib().deflateSync(icc);
 		const payload = allocateBytes(13 + compressed.length);
 		putASCII(payload, 0, "ICC Profile");
 		payload.set(compressed, 13);
@@ -288,7 +293,7 @@ export function encodePng(image: Raster, options: Encoding): Uint8Array {
 		pixels = indices;
 		step = 1;
 	}
-	const compressed = deflateSync(pngScanlines(pixels, width, height, step, step !== 1 && options.compressionLevel !== 0), { level: options.compressionLevel });
+	const compressed = zlib().deflateSync(pngScanlines(pixels, width, height, step, step !== 1 && options.compressionLevel !== 0), { level: options.compressionLevel });
 	for (let p = 0; p < compressed.length; p += 8192) chunks.push(["IDAT", compressed.subarray(p, p + 8192)]);
 	chunks.push(["IEND", new Uint8Array(0)]);
 	let length = 8;
@@ -301,7 +306,7 @@ export function encodePng(image: Raster, options: Encoding): Uint8Array {
 		putASCII(out, p + 4, name);
 		out.set(bytes, p + 8);
 		const end = p + 8 + bytes.length;
-		view.setUint32(end, crc32(out.subarray(p + 4, end)));
+		view.setUint32(end, zlib().crc32(out.subarray(p + 4, end)));
 		p = end + 4;
 	}
 	return out;

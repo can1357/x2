@@ -39,7 +39,12 @@ export function dlopen(...args: Dynamic[]): void {
 	natives.loadAddon(module, path, flags === undefined ? RTLD_LAZY : Number(flags) | 0);
 }
 
-/** A function whose calls run the C callback `record` describes (`napi_create_function`). */
+/**
+ * A function whose calls run the C callback `record` describes (`napi_create_function`).
+ * The runtime recognizes these closures by their code and runs a positional call's callback
+ * directly (`napi_api::direct_call`), without this frame and its rest array; the body
+ * serves any other entry.
+ */
 export function makeFunction(call: Dynamic, record: Dynamic, name: string): Dynamic {
 	const f = function (...args: Dynamic[]) {
 		return call(record, this, args);

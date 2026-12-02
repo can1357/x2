@@ -15,7 +15,6 @@
 
 import * as builtins from "py:builtins";
 import * as errno from "py:errno";
-import * as os from "py:os";
 import * as posix from "py:posix";
 import * as sys from "py:sys";
 import { directoryEntries, embedded, type EmbeddedStore } from "internal:bun/embedded";
@@ -36,7 +35,12 @@ import { nextTick } from "internal:loop";
 import { callKw } from "internal:py";
 import { inspect } from "internal:util/inspect";
 import { validateAbortSignal, validateBoolean, validateFunction, validateInt32, validateObject, validateUint32 } from "internal:validators";
+import { lazyModule } from "internal:pyutil";
 import { ObjectAssign, ObjectDefineProperty, ObjectSetPrototypeOf, SymbolFor } from "internal:primordials";
+
+// Python's `os` (about a millisecond and a third of a megabyte of live heap) loads with the
+// first call that needs it.
+const os: () => Dynamic = lazyModule("os");
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -137,7 +141,7 @@ function toPath(path: Dynamic, name = "path"): string {
 	if (typeof path === "string") {
 		text = path;
 	} else if (path instanceof Uint8Array) {
-		text = os.fsdecode(builtins.bytes(path));
+		text = os().fsdecode(builtins.bytes(path));
 	} else if (path !== null && typeof path === "object" && typeof path.href === "string") {
 		text = fileURLToPath(path);
 	} else {
@@ -479,9 +483,9 @@ export function readdirSync(path: PathLike, options?: Dynamic): Dynamic[] {
 	const pending = [""];
 	for (let next = 0; next < pending.length; next++) {
 		const relative = pending[next];
-		const dir = relative === "" ? root : os.path.join(root, relative);
+		const dir = relative === "" ? root : os().path.join(root, relative);
 		for (const [name, mode] of listDirectory(dir, true)) {
-			const entry = relative === "" ? name : os.path.join(relative, name);
+			const entry = relative === "" ? name : os().path.join(relative, name);
 			const type = direntType(mode);
 			if (recursive && type === UV_DIRENT_DIR) pending.push(entry);
 			const shown = encoding === "buffer" ? Buffer.from(withFileTypes ? name : entry) : withFileTypes ? name : entry;
@@ -643,7 +647,7 @@ function tempName(prefix: string): string {
 
 function encodedPath(path: string, encoding: string): string | Buffer {
 	if (encoding === "utf8" || encoding === "utf-8") return path;
-	const bytes = new Buffer(os.fsencode(path));
+	const bytes = new Buffer(os().fsencode(path));
 	return encoding === "buffer" ? bytes : bytes.toString(encoding);
 }
 
@@ -683,11 +687,11 @@ export function mkdirSync(path: PathLike, options?: Dynamic): string | undefined
 		}
 		return undefined;
 	}
-	const target = os.path.abspath(dir);
+	const target = os().path.abspath(dir);
 	const missing: string[] = [];
-	for (let current = target; !os.path.lexists(current); current = os.path.dirname(current)) missing.push(current);
+	for (let current = target; !os().path.lexists(current); current = os().path.dirname(current)) missing.push(current);
 	if (missing.length === 0) {
-		if (os.path.isdir(target)) return undefined;
+		if (os().path.isdir(target)) return undefined;
 		uvException(builtins.OSError(errno.EEXIST, "File exists"), "mkdir", dir);
 	}
 	for (let index = missing.length - 1; index >= 0; index--) {
@@ -765,7 +769,7 @@ export function renameSync(oldPath: PathLike, newPath: PathLike): void {
 export function copyFileSync(src: PathLike, dest: PathLike, mode = 0): void {
 	const from = toPath(src, "src");
 	const to = toPath(dest, "dest");
-	if (mode & constants.COPYFILE_EXCL && os.path.lexists(to)) {
+	if (mode & constants.COPYFILE_EXCL && os().path.lexists(to)) {
 		uvException(builtins.OSError(errno.EEXIST, "File exists"), "copyfile", from, to);
 	}
 	try {
@@ -775,12 +779,21 @@ export function copyFileSync(src: PathLike, dest: PathLike, mode = 0): void {
 	}
 }
 
+/** `os.path.abspath(file)`. A path already absolute and normal is its own, which spares the
+ * common call importing Python's `os`. */
+function absolutePath(file: Dynamic): Dynamic {
+	if (typeof file === "string" && file.startsWith("/") && !file.includes("/.") && !file.includes("//") && (file.length === 1 || !file.endsWith("/"))) {
+		return file;
+	}
+	return os().path.abspath(file);
+}
+
 function resolvePathSync(path: PathLike, options: Dynamic, native: boolean): string | Buffer {
 	const file = toPath(path);
 	const encoding = pathEncoding(options);
 	try {
 		// The regular API folds ".." before following links; .native passes the original path to the OS.
-		return encodedPath(canonicalPath(native ? file : os.path.abspath(file)), encoding);
+		return encodedPath(canonicalPath(native ? file : absolutePath(file)), encoding);
 	} catch (e) {
 		return uvException(e, native ? "realpath" : "lstat", file || undefined);
 	}
@@ -961,10 +974,10 @@ async function scanTree(root: string, encoding: Dynamic, withFileTypes: boolean,
 	const pending = [""];
 	for (let next = 0; next < pending.length; next++) {
 		const relative = pending[next];
-		const dir = relative === "" ? root : os.path.join(root, relative);
+		const dir = relative === "" ? root : os().path.join(root, relative);
 		const entries: Dynamic = directoryEntries(dir) ?? await submit("readdir", dir).catch((e: unknown) => uvException(e, "scandir", dir));
 		for (const [name, mode] of entries) {
-			const entry = relative === "" ? name : os.path.join(relative, name);
+			const entry = relative === "" ? name : os().path.join(relative, name);
 			const type = withFileTypes || recursive ? direntType(mode) : UV_DIRENT_UNKNOWN;
 			if (recursive && type === UV_DIRENT_DIR) pending.push(entry);
 			const shown = encodedPath(withFileTypes ? name : entry, encoding);
@@ -1135,7 +1148,7 @@ function copyFileAsync(src: PathLike, dest: PathLike, mode = 0): Promise<void> {
 function realpathAsync(path: PathLike, options: Dynamic, native: boolean): Promise<string | Buffer> {
 	const file = toPath(path);
 	const encoding = pathEncoding(options);
-	return submit("realpath", native ? file : os.path.abspath(file)).then(
+	return submit("realpath", native ? file : absolutePath(file)).then(
 		(result: string) => encodedPath(result, encoding),
 		(e: unknown) => uvException(e, native ? "realpath" : "lstat", file || undefined),
 	);

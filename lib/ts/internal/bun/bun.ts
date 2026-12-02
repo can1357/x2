@@ -6,49 +6,46 @@
 
 import * as runtime from "internal:runtime";
 import * as workers from "internal:worker";
-import { parseJSONC, resolveSync } from "internal:modules";
-import * as pyos from "py:os";
+import { builtin, lazyExport, lazyProperty, parseJSONC, resolveSync } from "internal:modules";
 import * as sys from "py:sys";
+import { importModule } from "internal:py";
 import * as thread from "py:_thread";
 import { Buffer } from "node:buffer";
 import { indexOfLine } from "internal:buffer";
-import { randomUUIDv5, randomUUIDv7 } from "internal:crypto/random";
 import { codedError } from "internal:errors";
-import { Archive } from "internal:bun/archive";
-import { build } from "internal:bun/build";
-import {
-	deflateSync, gunzipSync, gzipSync, inflateSync,
-	zstdCompress, zstdCompressSync, zstdDecompress, zstdDecompressSync,
-} from "internal:bun/compression";
-import { Cookie, CookieMap } from "internal:bun/cookie";
 import { invalidArguments, outOfRange } from "internal:bun/errors";
-import { bunInspect, bunInspectTable } from "internal:bun/inspect";
-import { CryptoHasher } from "internal:bun/crypto-hasher";
-import { stringWidth, stripANSI } from "internal:bun/display";
+import type * as Inspect from "internal:bun/inspect";
 import { deepEquals, escapeHTML } from "internal:runtime";
-import { embeddedFiles, file, stderr, stdin, stdout, write } from "internal:bun/files";
 import { standalone } from "internal:bun/embedded";
-import { Glob } from "internal:bun/glob";
-import { hash } from "internal:bun/hash";
-import { Image } from "internal:bun/image";
-import { JSONL } from "internal:bun/jsonl";
-import { SHA1, sha } from "internal:bun/legacy-hash";
-import { markdown } from "internal:bun/markdown";
-import { YAML } from "internal:bun/yaml";
-import { plugin } from "internal:bun/plugin";
-import { secrets } from "internal:bun/secrets";
-import { semver } from "internal:bun/semver";
-import { serve } from "internal:bun/serve";
-import { SHA256 } from "internal:bun/sha256";
-import { $ } from "internal:bun/shell";
-import { connect, listen } from "internal:bun/socket";
-import { spawn, spawnSync, startupEnv } from "internal:bun/spawn";
-import { SQL, sql } from "internal:bun/sql";
-import { Terminal } from "internal:bun/terminal";
-import { TOML } from "internal:bun/toml";
-import { Transpiler } from "internal:bun/transpiler";
-import { fileURLToPath, nanoseconds, pathToFileURL, wrapAnsi } from "internal:bun/utilities";
+import type * as Sockets from "internal:bun/socket";
 import { MAX_PATH_BYTES, which as findExecutable } from "internal:bun/which";
+import type * as ArchiveModule from "internal:bun/archive";
+import type * as BuildModule from "internal:bun/build";
+import type * as CompressionModule from "internal:bun/compression";
+import type * as CookieModule from "internal:bun/cookie";
+import type * as CryptoHasherModule from "internal:bun/crypto-hasher";
+import type * as CryptoRandomModule from "internal:crypto/random";
+import type * as DisplayModule from "internal:bun/display";
+import type * as FilesModule from "internal:bun/files";
+import type * as GlobModule from "internal:bun/glob";
+import type * as HashModule from "internal:bun/hash";
+import type * as ImageModule from "internal:bun/image";
+import type * as JsonlModule from "internal:bun/jsonl";
+import type * as LegacyHashModule from "internal:bun/legacy-hash";
+import type * as MarkdownModule from "internal:bun/markdown";
+import type * as PluginModule from "internal:bun/plugin";
+import type * as SecretsModule from "internal:bun/secrets";
+import type * as SemverModule from "internal:bun/semver";
+import type * as ServeModule from "internal:bun/serve";
+import type * as Sha256Module from "internal:bun/sha256";
+import type * as ShellModule from "internal:bun/shell";
+import type * as SpawnModule from "internal:bun/spawn";
+import type * as SqlModule from "internal:bun/sql";
+import type * as TerminalModule from "internal:bun/terminal";
+import type * as TomlModule from "internal:bun/toml";
+import type * as TranspilerModule from "internal:bun/transpiler";
+import type * as UtilitiesModule from "internal:bun/utilities";
+import type * as YamlModule from "internal:bun/yaml";
 import { ObjectDefineProperties, ObjectDefineProperty, StringPrototypeSlice, SymbolFor } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -74,9 +71,22 @@ export function which(command?: unknown, options: unknown = undefined): string |
 	const bin = command === undefined || command === null ? "" : String(command);
 	const opts: Dynamic = options !== null && typeof options === "object" ? options : {};
 	if (Buffer.byteLength(bin) >= MAX_PATH_BYTES) throw new Error("bin path is too long");
-	const path = opts.PATH !== undefined ? String(opts.PATH) : startupEnv("PATH");
+	const path = opts.PATH !== undefined ? String(opts.PATH) : (builtin("internal:bun/spawn", true) as typeof SpawnModule).startupEnv("PATH");
 	const dir = opts.cwd !== undefined ? String(opts.cwd) : process.cwd();
 	return findExecutable(path, dir, bin);
+}
+
+// TCP and TLS sockets load with the first `Bun.connect` or `Bun.listen`.
+let socketModule: typeof Sockets | undefined;
+
+/** `Bun.listen(options)`: a TCP or Unix socket server. */
+export function listen(options: unknown): ReturnType<typeof Sockets.listen> {
+	return (socketModule ??= builtin("internal:bun/socket")).listen(options);
+}
+
+/** `Bun.connect(options)`: a TCP or Unix socket client, a promise of the connected socket. */
+export function connect(options: unknown): ReturnType<typeof Sockets.connect> {
+	return (socketModule ??= builtin("internal:bun/socket")).connect(options);
 }
 
 /** Convert a CSS color or RGB value to a color string, terminal escape, or channel tuple. */
@@ -89,16 +99,21 @@ export function gc(force?: unknown): number {
 	return runtime.gc(Boolean(force));
 }
 
+// The console formatter (and its error printer) loads with the first `Bun.inspect` or
+// `console.log`, not with `Bun`.
+let inspectModule: typeof Inspect | undefined;
+const inspector = (): typeof Inspect => inspectModule ??= builtin("internal:bun/inspect");
+
 /** `Bun.inspect(value, options)`: Bun's console formatter (what `console.log` prints), strings
  * quoted; `inspect.custom` is `util.inspect.custom`, `inspect.table` the `console.table` text. */
 export function inspect(value?: unknown, options?: unknown): string {
-	return bunInspect(value, options);
+	return inspector().bunInspect(value, options);
 }
 ObjectDefineProperties(inspect, {
 	custom: { value: SymbolFor("nodejs.util.inspect.custom"), writable: true, enumerable: true, configurable: true },
 	table: {
 		value: function table(data?: unknown, properties?: unknown, options?: unknown): string {
-			return bunInspectTable(data, properties, options);
+			return inspector().bunInspectTable(data, properties, options);
 		},
 		writable: true,
 		enumerable: true,
@@ -171,60 +186,174 @@ let hasOverriddenMain = false;
 let resolvedMain: string | undefined;
 
 function getMain(): unknown {
-	if (hasOverriddenMain) return overriddenMain;
+	return hasOverriddenMain ? overriddenMain : resolveMain();
+}
+
+/** The entry script's resolved path (a `realpath`, so made on first use). */
+function resolveMain(): string {
 	if (resolvedMain === undefined) {
 		const script = process.argv[1];
-		resolvedMain = typeof script === "string" && script.length > 0 ? String(pyos.path.realpath(script)) : "";
+		resolvedMain = typeof script === "string" && script.length > 0 ? String(importModule("os").path.realpath(script)) : "";
 	}
 	return resolvedMain;
 }
 
-export {
-	$, Archive, build, connect, Cookie, CookieMap, CryptoHasher, deepEquals, deflateSync,
-	embeddedFiles, escapeHTML, file, fileURLToPath, Glob, gunzipSync, gzipSync, hash, Image, indexOfLine, inflateSync,
-	JSONL, listen, markdown, nanoseconds, pathToFileURL, plugin, randomUUIDv5, randomUUIDv7,
-	resolveSync, secrets, semver, serve, sha, SHA1, SHA256, spawn, spawnSync, SQL, sql, sql as postgres,
-	stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, wrapAnsi, write,
-	YAML, zstdCompress, zstdCompressSync, zstdDecompress, zstdDecompressSync,
+export { deepEquals, escapeHTML, indexOfLine, resolveSync };
+// The members (and named exports) whose module loads with their first use, not with `Bun`:
+// name → [module, its export]. Each reads the module's export, so `Bun.Glob` is the `Glob`
+// that `import { Glob } from "bun"` and `internal:bun/glob` give.
+export let $: typeof ShellModule.$;
+export let Archive: typeof ArchiveModule.Archive;
+export let build: typeof BuildModule.build;
+export let Cookie: typeof CookieModule.Cookie;
+export let CookieMap: typeof CookieModule.CookieMap;
+export let CryptoHasher: typeof CryptoHasherModule.CryptoHasher;
+export let deflateSync: typeof CompressionModule.deflateSync;
+export let embeddedFiles: typeof FilesModule.embeddedFiles;
+export let file: typeof FilesModule.file;
+export let fileURLToPath: typeof UtilitiesModule.fileURLToPath;
+export let Glob: typeof GlobModule.Glob;
+export let gunzipSync: typeof CompressionModule.gunzipSync;
+export let gzipSync: typeof CompressionModule.gzipSync;
+export let hash: typeof HashModule.hash;
+export let Image: typeof ImageModule.Image;
+export let inflateSync: typeof CompressionModule.inflateSync;
+export let JSONL: typeof JsonlModule.JSONL;
+export let markdown: typeof MarkdownModule.markdown;
+export let nanoseconds: typeof UtilitiesModule.nanoseconds;
+export let pathToFileURL: typeof UtilitiesModule.pathToFileURL;
+export let plugin: typeof PluginModule.plugin;
+export let randomUUIDv5: typeof CryptoRandomModule.randomUUIDv5;
+export let randomUUIDv7: typeof CryptoRandomModule.randomUUIDv7;
+export let secrets: typeof SecretsModule.secrets;
+export let semver: typeof SemverModule.semver;
+export let serve: typeof ServeModule.serve;
+export let sha: typeof LegacyHashModule.sha;
+export let SHA1: typeof LegacyHashModule.SHA1;
+export let SHA256: typeof Sha256Module.SHA256;
+export let spawn: typeof SpawnModule.spawn;
+export let spawnSync: typeof SpawnModule.spawnSync;
+export let SQL: typeof SqlModule.SQL;
+export let sql: typeof SqlModule.sql;
+export let postgres: typeof SqlModule.sql;
+export let stderr: typeof FilesModule.stderr;
+export let stdin: typeof FilesModule.stdin;
+export let stdout: typeof FilesModule.stdout;
+export let stringWidth: typeof DisplayModule.stringWidth;
+export let stripANSI: typeof DisplayModule.stripANSI;
+export let Terminal: typeof TerminalModule.Terminal;
+export let TOML: typeof TomlModule.TOML;
+export let Transpiler: typeof TranspilerModule.Transpiler;
+export let wrapAnsi: typeof UtilitiesModule.wrapAnsi;
+export let write: typeof FilesModule.write;
+export let YAML: typeof YamlModule.YAML;
+export let zstdCompress: typeof CompressionModule.zstdCompress;
+export let zstdCompressSync: typeof CompressionModule.zstdCompressSync;
+export let zstdDecompress: typeof CompressionModule.zstdDecompress;
+export let zstdDecompressSync: typeof CompressionModule.zstdDecompressSync;
+const deferred: Record<string, readonly [string, string]> = {
+	__proto__: null,
+	$: ["internal:bun/shell", "$"],
+	Archive: ["internal:bun/archive", "Archive"],
+	build: ["internal:bun/build", "build"],
+	Cookie: ["internal:bun/cookie", "Cookie"],
+	CookieMap: ["internal:bun/cookie", "CookieMap"],
+	CryptoHasher: ["internal:bun/crypto-hasher", "CryptoHasher"],
+	deflateSync: ["internal:bun/compression", "deflateSync"],
+	embeddedFiles: ["internal:bun/files", "embeddedFiles"],
+	file: ["internal:bun/files", "file"],
+	fileURLToPath: ["internal:bun/utilities", "fileURLToPath"],
+	Glob: ["internal:bun/glob", "Glob"],
+	gunzipSync: ["internal:bun/compression", "gunzipSync"],
+	gzipSync: ["internal:bun/compression", "gzipSync"],
+	hash: ["internal:bun/hash", "hash"],
+	Image: ["internal:bun/image", "Image"],
+	inflateSync: ["internal:bun/compression", "inflateSync"],
+	JSONL: ["internal:bun/jsonl", "JSONL"],
+	markdown: ["internal:bun/markdown", "markdown"],
+	nanoseconds: ["internal:bun/utilities", "nanoseconds"],
+	pathToFileURL: ["internal:bun/utilities", "pathToFileURL"],
+	plugin: ["internal:bun/plugin", "plugin"],
+	randomUUIDv5: ["internal:crypto/random", "randomUUIDv5"],
+	randomUUIDv7: ["internal:crypto/random", "randomUUIDv7"],
+	secrets: ["internal:bun/secrets", "secrets"],
+	semver: ["internal:bun/semver", "semver"],
+	serve: ["internal:bun/serve", "serve"],
+	sha: ["internal:bun/legacy-hash", "sha"],
+	SHA1: ["internal:bun/legacy-hash", "SHA1"],
+	SHA256: ["internal:bun/sha256", "SHA256"],
+	spawn: ["internal:bun/spawn", "spawn"],
+	spawnSync: ["internal:bun/spawn", "spawnSync"],
+	SQL: ["internal:bun/sql", "SQL"],
+	sql: ["internal:bun/sql", "sql"],
+	postgres: ["internal:bun/sql", "sql"],
+	stderr: ["internal:bun/files", "stderr"],
+	stdin: ["internal:bun/files", "stdin"],
+	stdout: ["internal:bun/files", "stdout"],
+	stringWidth: ["internal:bun/display", "stringWidth"],
+	stripANSI: ["internal:bun/display", "stripANSI"],
+	Terminal: ["internal:bun/terminal", "Terminal"],
+	TOML: ["internal:bun/toml", "TOML"],
+	Transpiler: ["internal:bun/transpiler", "Transpiler"],
+	wrapAnsi: ["internal:bun/utilities", "wrapAnsi"],
+	write: ["internal:bun/files", "write"],
+	YAML: ["internal:bun/yaml", "YAML"],
+	zstdCompress: ["internal:bun/compression", "zstdCompress"],
+	zstdCompressSync: ["internal:bun/compression", "zstdCompressSync"],
+	zstdDecompress: ["internal:bun/compression", "zstdDecompress"],
+	zstdDecompressSync: ["internal:bun/compression", "zstdDecompressSync"],
 };
-export const main: unknown = getMain();
+// Null prototypes, indexed reads: this can first load after program code changed the intrinsics.
+const computes: Record<string, () => unknown> = { __proto__: null } as Record<string, () => unknown>;
+for (const name in deferred) {
+	const specifier = deferred[name][0];
+	const binding = deferred[name][1];
+	const compute = (): unknown => builtin(specifier, true)[binding];
+	computes[name] = compute;
+	lazyExport(import.meta, name, compute);
+}
+export let main: string;
+lazyExport(import.meta, "main", resolveMain);
 
 const Bun: Dynamic = {};
 const value = (writable: boolean, enumerable: boolean, v: unknown) => ({ value: v, writable, enumerable, configurable: false });
-const members: [PropertyKey, PropertyDescriptor][] = [
-	["$", value(true, true, $)],
-	["Archive", value(true, true, Archive)],
-	["Cookie", value(false, true, Cookie)],
-	["CookieMap", value(false, true, CookieMap)],
-	["CryptoHasher", value(true, true, CryptoHasher)],
-	["Glob", value(true, true, Glob)],
-	["Image", value(true, true, Image)],
-	["SHA1", value(true, true, SHA1)],
-	["SHA256", value(true, true, SHA256)],
+/** A non-configurable data member made on first use ([`lazyProperty`]): its descriptor stays Bun's. */
+type Deferred = { compute: () => unknown; writable: boolean; enumerable: boolean };
+const deferredMember = (writable: boolean, enumerable: boolean, name: string): Deferred => ({ compute: computes[name], writable, enumerable });
+const members: [PropertyKey, PropertyDescriptor | Deferred][] = [
+	["$", deferredMember(true, true, "$")],
+	["Archive", deferredMember(true, true, "Archive")],
+	["Cookie", deferredMember(false, true, "Cookie")],
+	["CookieMap", deferredMember(false, true, "CookieMap")],
+	["CryptoHasher", deferredMember(true, true, "CryptoHasher")],
+	["Glob", deferredMember(true, true, "Glob")],
+	["Image", deferredMember(true, true, "Image")],
+	["SHA1", deferredMember(true, true, "SHA1")],
+	["SHA256", deferredMember(true, true, "SHA256")],
 	["JSONC", value(true, true, JSONC)],
-	["JSONL", value(true, true, JSONL)],
-	["markdown", value(true, true, markdown)],
-	["TOML", value(true, true, TOML)],
-	["YAML", value(true, true, YAML)],
-	["Transpiler", value(true, true, Transpiler)],
-	["embeddedFiles", value(true, true, embeddedFiles)],
+	["JSONL", deferredMember(true, true, "JSONL")],
+	["markdown", deferredMember(true, true, "markdown")],
+	["TOML", deferredMember(true, true, "TOML")],
+	["YAML", deferredMember(true, true, "YAML")],
+	["Transpiler", deferredMember(true, true, "Transpiler")],
+	["embeddedFiles", deferredMember(true, true, "embeddedFiles")],
 	["argv", value(true, true, argv)],
-	["build", value(true, true, build)],
+	["build", deferredMember(true, true, "build")],
 	["connect", value(true, true, connect)],
 	["cwd", value(true, false, cwd)],
 	["color", value(true, true, color)],
 	["deepEquals", value(true, true, deepEquals)],
-	["deflateSync", value(true, true, deflateSync)],
+	["deflateSync", deferredMember(true, true, "deflateSync")],
 	["env", value(false, true, env)],
 	["escapeHTML", value(true, true, escapeHTML)],
-	["file", value(true, true, file)],
-	["fileURLToPath", value(true, true, fileURLToPath)],
+	["file", deferredMember(true, true, "file")],
+	["fileURLToPath", deferredMember(true, true, "fileURLToPath")],
 	["gc", value(true, true, gc)],
-	["gunzipSync", value(true, true, gunzipSync)],
-	["gzipSync", value(true, true, gzipSync)],
-	["hash", value(true, true, hash)],
+	["gunzipSync", deferredMember(true, true, "gunzipSync")],
+	["gzipSync", deferredMember(true, true, "gzipSync")],
+	["hash", deferredMember(true, true, "hash")],
 	["indexOfLine", value(true, true, indexOfLine)],
-	["inflateSync", value(true, true, inflateSync)],
+	["inflateSync", deferredMember(true, true, "inflateSync")],
 	["inspect", value(true, true, inspect)],
 	["isMainThread", value(false, true, isMainThread)],
 	["isStandaloneExecutable", value(false, true, isStandaloneExecutable)],
@@ -241,42 +370,47 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 			configurable: false,
 		},
 	],
-	["nanoseconds", value(true, true, nanoseconds)],
+	["nanoseconds", deferredMember(true, true, "nanoseconds")],
 	["version_with_sha", value(false, false, version_with_sha)],
-	["pathToFileURL", value(true, true, pathToFileURL)],
-	["plugin", value(true, true, plugin)],
-	["randomUUIDv7", value(true, true, randomUUIDv7)],
-	["randomUUIDv5", value(true, true, randomUUIDv5)],
+	["pathToFileURL", deferredMember(true, true, "pathToFileURL")],
+	["plugin", deferredMember(true, true, "plugin")],
+	["randomUUIDv7", deferredMember(true, true, "randomUUIDv7")],
+	["randomUUIDv5", deferredMember(true, true, "randomUUIDv5")],
 	["resolveSync", value(true, true, resolveSync)],
 	["revision", value(false, true, revision)],
-	["semver", value(false, true, semver)],
-	["sql", value(true, true, sql)],
-	["postgres", value(true, true, sql)],
-	["SQL", value(true, true, SQL)],
-	["serve", value(true, true, serve)],
-	["sha", value(true, true, sha)],
+	["semver", deferredMember(false, true, "semver")],
+	["sql", deferredMember(true, true, "sql")],
+	["postgres", deferredMember(true, true, "postgres")],
+	["SQL", deferredMember(true, true, "SQL")],
+	["serve", deferredMember(true, true, "serve")],
+	["sha", deferredMember(true, true, "sha")],
 	["sleep", value(true, true, sleep)],
 	["sleepSync", value(true, true, sleepSync)],
-	["spawn", value(true, true, spawn)],
-	["spawnSync", value(true, true, spawnSync)],
-	["stderr", value(true, true, stderr)],
-	["stdin", value(true, true, stdin)],
-	["stdout", value(true, true, stdout)],
-	["stringWidth", value(true, true, stringWidth)],
-	["stripANSI", value(true, true, stripANSI)],
-	["wrapAnsi", value(true, true, wrapAnsi)],
-	["Terminal", value(true, true, Terminal)],
+	["spawn", deferredMember(true, true, "spawn")],
+	["spawnSync", deferredMember(true, true, "spawnSync")],
+	["stderr", deferredMember(true, true, "stderr")],
+	["stdin", deferredMember(true, true, "stdin")],
+	["stdout", deferredMember(true, true, "stdout")],
+	["stringWidth", deferredMember(true, true, "stringWidth")],
+	["stripANSI", deferredMember(true, true, "stripANSI")],
+	["wrapAnsi", deferredMember(true, true, "wrapAnsi")],
+	["Terminal", deferredMember(true, true, "Terminal")],
 	["unsafe", value(true, true, unsafe)],
 	["version", value(false, true, version)],
 	["which", value(true, true, which)],
-	["secrets", value(true, true, secrets)],
-	["write", value(true, true, write)],
-	["zstdCompressSync", value(true, true, zstdCompressSync)],
-	["zstdDecompressSync", value(true, true, zstdDecompressSync)],
-	["zstdCompress", value(true, true, zstdCompress)],
-	["zstdDecompress", value(true, true, zstdDecompress)],
+	["secrets", deferredMember(true, true, "secrets")],
+	["write", deferredMember(true, true, "write")],
+	["zstdCompressSync", deferredMember(true, true, "zstdCompressSync")],
+	["zstdDecompressSync", deferredMember(true, true, "zstdDecompressSync")],
+	["zstdCompress", deferredMember(true, true, "zstdCompress")],
+	["zstdDecompress", deferredMember(true, true, "zstdDecompress")],
 	[Symbol.toStringTag, { value: "Bun", writable: false, enumerable: false, configurable: true }],
 ];
-for (let i = 0; i < members.length; i++) ObjectDefineProperty(Bun, members[i][0], members[i][1]);
+for (let i = 0; i < members.length; i++) {
+	const key = members[i][0];
+	const descriptor = members[i][1];
+	if ("compute" in descriptor) lazyProperty(Bun, key, descriptor.compute, descriptor.writable, descriptor.enumerable, false);
+	else ObjectDefineProperty(Bun, key, descriptor);
+}
 
 export default Bun;

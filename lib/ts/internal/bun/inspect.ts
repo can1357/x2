@@ -11,11 +11,12 @@
 // `constructor` (`JSObject::calculatedClassName`), `Symbol.toStringTag`.
 
 import * as builtins from "py:builtins";
-import * as pyos from "py:os";
+import * as posix from "py:posix";
 import { formatError } from "internal:bun/print-error";
 import { prettyFmt } from "internal:bun/pretty-fmt";
-import { isBodyUsed } from "internal:fetch/body";
-import { responseInternal } from "internal:fetch/response";
+import type * as FetchBody from "internal:fetch/body";
+import type * as FetchResponse from "internal:fetch/response";
+import * as natives from "internal:modules";
 import { promiseStatus } from "internal:bun-test-native";
 import * as loop from "internal:loop";
 import {
@@ -777,10 +778,12 @@ export function formatSize(bytes: number): string {
  * size 0 only, `Locked` its stream, a `Blob` the blob, and a string or bytes their size (Bun's
  * `WTFStringImpl`/`InternalBlob`). */
 function bodyInfo(value: Dynamic): BodyFormatInfo {
+    // Only a `Response` or `Request` gets here: the Fetch modules are loaded by then.
+    const { responseInternal }: typeof FetchResponse = natives.builtin("internal:fetch/response");
     const response = responseInternal(value);
     if (response === undefined) return {};
     const body = response.body;
-    if (body === null || isBodyUsed(body)) return { size: 0 };
+    if (body === null || (natives.builtin("internal:fetch/body") as typeof FetchBody.default).isBodyUsed(body)) return { size: 0 };
     if (body.stream !== null) return { size: 0, stream: body.stream.object };
     const source = body.source;
     switch (source.kind) {
@@ -2594,7 +2597,7 @@ export function colorsFor(fd: number, env: Record<string, string | undefined>): 
     const force = env.FORCE_COLOR;
     if (force !== undefined && force !== "0" && force !== "false") return true;
     if (envFlag(env.NO_COLOR)) return false;
-    return pyos.isatty(fd);
+    return posix.isatty(fd);
 }
 
 /** Whether the console colors what it writes to `fd` (1 or 2), decided once per stream. */

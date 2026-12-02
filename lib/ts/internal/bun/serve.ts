@@ -17,12 +17,13 @@
 // `tls`, `maxRequestBodySize` and `reusePort`/`ipv6Only`.
 
 import * as native from "internal:net";
-import { syncBytesOf } from "internal:fetch/body";
-import { responseInternal } from "internal:fetch/response";
+import type * as FetchBody from "internal:fetch/body";
+import type * as FetchResponse from "internal:fetch/response";
 import { codedError, invalidArgType, lookupErrorCode, uvErrmapGet } from "internal:errors";
 import { Buffer } from "node:buffer";
-import * as http from "node:http";
-import { Readable } from "node:stream";
+import type * as Http from "node:http";
+import * as natives from "internal:modules";
+import type * as Stream from "node:stream";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -32,6 +33,10 @@ type FetchHandler = (this: Server, request: Request, server: Server) => unknown;
 type ErrorHandler = (this: Server, error: unknown) => unknown;
 
 const BACKLOG = 511;
+// Loaded with the first exchange: `Bun` itself needs neither streams nor the Fetch internals.
+let streamModule: typeof Stream.default | undefined;
+let responseModule: typeof FetchResponse | undefined;
+let bodyModule: typeof FetchBody.default | undefined;
 const DEFAULT_IDLE_TIMEOUT_S = 10;
 /** The connection a served `Request` arrived on, for `requestIP` and `timeout`. */
 const kSocket = Symbol("Bun.serve socket");
@@ -92,7 +97,8 @@ export class Server {
 		this.#setHandlers(options);
 		this.id = options.id == null ? "" : String(options.id);
 		this.development = options.development == null ? process.env.NODE_ENV !== "production" : !!options.development;
-		const server: Dynamic = http.createServer({ requireHostHeader: false, requestTimeout: 0 }, (req: Dynamic, res: Dynamic) => {
+		// `node:http` loads with the first server, not with `Bun`.
+		const server: Dynamic = (natives.builtin("node:http") as typeof Http.default).createServer({ requireHostHeader: false, requestTimeout: 0 }, (req: Dynamic, res: Dynamic) => {
 			void this.#respond(req, res);
 		});
 		this.#http = server;
@@ -252,7 +258,7 @@ export class Server {
 		const request = new Request(`http://${host}${req.url}`, {
 			method,
 			headers,
-			body: hasBody ? Readable.toWeb(req) : null,
+			body: hasBody ? (streamModule ??= natives.builtin("node:stream")).Readable.toWeb(req) : null,
 			duplex: "half",
 			signal: abort.signal,
 		} as RequestInit);
@@ -270,14 +276,14 @@ export class Server {
 		const cookies = response.headers.getSetCookie();
 		if (cookies.length > 0) res.setHeader("set-cookie", cookies);
 		// Read through the internals: the `body` getter would turn a body in memory into a stream.
-		const body = responseInternal(response)?.body ?? null;
+		const body = (responseModule ??= natives.builtin("internal:fetch/response")).responseInternal(response)?.body ?? null;
 		// A body in memory without a Content-Type header is sent with its own type (`text/plain;charset=utf-8` for text).
 		if (body?.type && !res.hasHeader("content-type")) res.setHeader("content-type", body.type);
 		if (body === null) {
 			res.end();
 			return;
 		}
-		const bytes = syncBytesOf(response);
+		const bytes = (bodyModule ??= natives.builtin("internal:fetch/body")).syncBytesOf(response);
 		if (bytes !== undefined) {
 			// Also for HEAD, whose response carries no body.
 			if (!res.hasHeader("content-length")) res.setHeader("content-length", bytes.byteLength);

@@ -104,7 +104,22 @@ programs never use:
    in a fresh process with every replaceable intrinsic method of the standard objects wrapped,
    and fails on a call from library code. Collections built from literals use
    `SafeSetOf`/`SafeMapOf`, which never consult the array iterator or `add`/`set`.
-8. **Smaller start-up costs of every script.**
+8. **`Bun` members load their modules on first use.** Reading `Bun` used to load every module
+   behind its members (`internal:bun/glob`, `sql`, `serve`, `shell`, `spawn` and some 25 more:
+   ≈2.2 MB of live heap for `Bun.version` alone, ≈1.3 MB in the pi TUI benchmark, which reads
+   only `Bun.hash` and `Bun.stringWidth` of them). Such members are now lazy data properties
+   (`natives.lazyProperty(object, key, compute, writable, enumerable, configurable)`,
+   `properties::define_lazy`): the key takes its place in the key order with its attributes at
+   once; its descriptor table entry holds `compute` with the flags `ACCESSOR | LAZY`, so every
+   cache and compiled read that declines accessors declines it too, and `properties::own`,
+   which every read, store and reflection of the key reaches, computes the value and stores it
+   in place as an ordinary data property (no entry moves, no compiled code is invalidated).
+   Attribute-only questions (`in`, `Object.keys`, `for … in`, `delete`) leave it pending
+   (`properties::own_attributes`). The `bun` module's matching named exports are lazy exports
+   computing the same value, so `Bun.Glob` and `import { Glob } from "bun"` stay one object.
+   `natives.builtin(name, true)` gives a library module's namespace even when it has a
+   `default` export.
+9. **Smaller start-up costs of every script.**
    - A build-tree binary finds its C modules in its own `vm` crate's `OUT_DIR` (one `stat`)
      before listing `<profile>/build` (`BuildTree::dynload`).
    - A JS main's real path is confirmed with one `getattrlist` on macOS when it is spelled as
@@ -135,6 +150,9 @@ programs never use:
   to a non-x2 process that started less than a second ago reports the failure up to a second
   later.
 - Subinterpreters other than JS workers still import `site` at creation.
+- Reading `Bun` loads only `internal:bun/bun` and its few eager dependencies; each member's
+  module loads with the first read, store or reflection of a member from it (or of the
+  matching named export of `bun`). `Bun`'s keys, their order and attributes are unchanged.
 - A JS program that never touches `process` or `Buffer` loads neither `node:process` nor
   `node:buffer`; `for … in` over the global object now also yields the other enumerable host
   globals not loaded yet (`Bun`, `BuildMessage`), as `Object.keys` already did.

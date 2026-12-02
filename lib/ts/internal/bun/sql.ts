@@ -5,9 +5,9 @@ import { parseOptions } from "internal:bun/sql-options";
 import type { Options, ParsedOptions } from "internal:bun/sql-options";
 import type * as SQLite from "internal:bun/sql-sqlite";
 import * as natives from "internal:modules";
-import { openPostgres, postgresArray, postgresCopy, PostgresJSON, PostgresListener } from "internal:bun/sql-postgres";
-import type { ListenSubscription } from "internal:bun/sql-postgres";
-import { openMySQL } from "internal:bun/sql-mysql";
+import type * as Postgres from "internal:bun/sql-postgres";
+import type { ListenSubscription, PostgresListener } from "internal:bun/sql-postgres";
+import type * as MySQL from "internal:bun/sql-mysql";
 import { Helper, Query } from "internal:bun/sql-query";
 import type { QuerySource, Runner } from "internal:bun/sql-query";
 import { dbError, MySQLError, notifyCallback, PostgresError, Results, SQLError, SQLiteError, transactionStart, transforms } from "internal:bun/sql-shared";
@@ -52,6 +52,9 @@ type Entry = {
 };
 type Waiter = { resolve(entry: Entry): void; reject(error: unknown): void; signal?: AbortSignal; cancel(): void };
 const fulfilled = PromiseResolve();
+// The network adapters load on first use: PostgreSQL's pulls in `bun:ffi` and DNS, MySQL's
+// `node:net`, which a program that only reads `Bun` does not need.
+const postgresAdapter = (): typeof Postgres => natives.builtin("internal:bun/sql-postgres");
 
 function entryJob<T>(entry: Entry, job: () => T | Promise<T>): Promise<T> {
 	const next = (entry.work ?? fulfilled).then(job);
@@ -183,7 +186,7 @@ class Pool {
 					if (!this.#dialing && !this.#entries.size) for (const waiter of this.#queue.splice(0)) waiter.reject(error);
 					this.#drained();
 				};
-				const open = options.adapter === "postgres" ? openPostgres : openMySQL;
+				const open = options.adapter === "postgres" ? postgresAdapter().openPostgres : (natives.builtin("internal:bun/sql-mysql") as typeof MySQL).openMySQL;
 				open(options, this.#dialSignal.signal).then(onConnect, onError);
 			}
 		}
@@ -247,7 +250,7 @@ class Pool {
 		if (ready !== undefined && typeof ready !== "function") throw invalidArgType("onlisten", "function", ready);
 		if (this.options.adapter !== "postgres") throw new Error("LISTEN/NOTIFY is not supported by this adapter (PostgreSQL only)");
 		if (this.closed) throw this.closedError();
-		return (this.#listener ??= new PostgresListener(this.options)).listen(channel, notify, ready);
+		return (this.#listener ??= new (postgresAdapter().PostgresListener)(this.options)).listen(channel, notify, ready);
 	}
 }
 
@@ -508,7 +511,7 @@ function makeHandle(pool: Pool, scope?: Scope): SQLHandle {
 			source, adapter: options.adapter, transform: options.transform, run: runner,
 			readFile: path => bunFile(path).text(),
 			copy: options.adapter === "postgres" ? (q, writable) => {
-				const stream = postgresCopy(q, writable, async job => {
+				const stream = postgresAdapter().postgresCopy(q, writable, async job => {
 					if (scope) {
 						if (!scope.accepting) throw scope.refusal();
 						return scope.chain(() => job(scope.entry.connection));
@@ -570,9 +573,9 @@ function makeHandle(pool: Pool, scope?: Scope): SQLHandle {
 		array(values: unknown, type?: number | string) {
 			if (options.adapter === "sqlite") throw new Error("SQLite doesn't support arrays");
 			if (options.adapter !== "postgres") throw new Error("MySQL doesn't support arrays");
-			return postgresArray(values, type);
+			return postgresAdapter().postgresArray(values, type);
 		},
-		json(value: unknown) { return options.adapter === "postgres" ? new PostgresJSON(value) : JSON.stringify(value); },
+		json(value: unknown) { return options.adapter === "postgres" ? new (postgresAdapter().PostgresJSON)(value) : JSON.stringify(value); },
 		options,
 		async connect(): Promise<SQLHandle> {
 			if (scope) { if (!scope.accepting) throw scope.refusal(); }

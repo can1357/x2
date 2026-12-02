@@ -12,12 +12,18 @@ import { dirname } from "node:path";
 import { Blob, blobBytes, blobInternal, blobTypeOf, createBlobFromStore, UNKNOWN_FILE_SIZE, type BlobStore } from "internal:blob";
 import { codedError, invalidArgType, uvException } from "internal:errors";
 import { submit } from "internal:fs";
-import { mimeTypeOfFileName } from "internal:mime-types";
+import type * as MimeTypes from "internal:mime-types";
+import * as natives from "internal:modules";
 import { validateInt32 } from "internal:validators";
 import { decodeUtf8, isAnyArrayBuffer, setLength, utf8, viewBytes, type Dynamic } from "internal:webstreams/util";
-import { createReadableStream, defaultControllerClose, defaultControllerEnqueue, type DefaultControllerInternal, type ReadableStreamInternal } from "internal:webstreams/readable";
+import type * as Readable from "internal:webstreams/readable";
+import type { DefaultControllerInternal, ReadableStreamInternal } from "internal:webstreams/readable";
 
 type Target = string | number;
+
+// The stream and MIME modules load on first use: `Bun.stdout` and the other start-up files need neither.
+let readableModule: typeof Readable | undefined;
+let mimeModule: typeof MimeTypes | undefined;
 
 const abandonedDescriptors = new FinalizationRegistry<number>((fd) => closeSync(fd));
 
@@ -131,6 +137,7 @@ class DiskStore implements BlobStore {
 				await submit("close", closing);
 			}
 		};
+		const { createReadableStream, defaultControllerClose, defaultControllerEnqueue } = readableModule ??= natives.builtin("internal:webstreams/readable");
 		const stream = createReadableStream(
 			() => undefined,
 			async () => {
@@ -201,7 +208,7 @@ class DiskStore implements BlobStore {
 export function file(pathOrFd: unknown, options: Dynamic = undefined): Blob {
 	const target = targetOf(pathOrFd, false);
 	const explicit = blobTypeOf(options?.type);
-	const type = explicit.type || (typeof target === "string" ? mimeTypeOfFileName(target) : undefined);
+	const type = explicit.type || (typeof target === "string" ? (mimeModule ??= natives.builtin("internal:mime-types")).mimeTypeOfFileName(target) : undefined);
 	const store = typeof target === "string" ? embedded?.get(target) : undefined;
 	if (store) {
 		const result = createBlobFromStore(store, 0, store.size, type || "");

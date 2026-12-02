@@ -16,7 +16,8 @@
 import * as time from "py:time";
 import * as loop from "internal:loop";
 import { setDateNow, waitForPromise } from "internal:bun-test-native";
-import { registerFakeTimers } from "internal:bun/inspect";
+import type * as Inspect from "internal:bun/inspect";
+import * as natives from "internal:modules";
 import { codedError } from "internal:errors";
 import { mockClock } from "internal:mock-clock";
 // Evaluated before the globals are replaced below: its timers stay on the event loop.
@@ -240,7 +241,15 @@ function setKeepAlive(record: TimerRecord, enable: boolean): void {
     }
 }
 
+let formatterKnowsFakes = false;
+
 function newTimer(kind: number, interval: number, callback: Dynamic, args: Dynamic[]): Timeout {
+    // The console formatter names the fake handles (`Timeout (#1)`); it knows the event loop's.
+    // Registering with the first fake timer spares `node:timers` loading the formatter.
+    if (!formatterKnowsFakes) {
+        formatterKnowsFakes = true;
+        (natives.builtin("internal:bun/inspect") as typeof Inspect).registerFakeTimers(fakeTimerInfo);
+    }
     const record: TimerRecord = {
         handle: undefined as unknown as Timeout,
         kind,
@@ -638,12 +647,12 @@ function schedule(kind: number, name: string, callback: Dynamic, delay: Dynamic,
     return newTimer(kind, countdown, callback, args);
 }
 
-// The console formatter names the fake handles (`Timeout (#1)`); it knows the event loop's.
-registerFakeTimers((value) => {
+/** What the console formatter shows for a fake handle; `undefined` for any other value. */
+function fakeTimerInfo(value: object): Inspect.TimerInfo | undefined {
     const record = findRecord(value);
     if (record === undefined) return undefined;
     return { kind: record.kind === KIND_INTERVAL ? "interval" : "timeout", id: record.id };
-});
+}
 
 /** The timer a `clearTimeout`/`clearInterval` argument names, when this module created it. */
 function namedRecord(value: Dynamic): TimerRecord | undefined {

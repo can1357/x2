@@ -30,7 +30,6 @@
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 import * as sys from "py:sys";
-import * as unicodedata from "py:unicodedata";
 import * as codec from "internal:buffer";
 import { codedError, invalidArgType, invalidArgValue, missingArgs } from "internal:errors";
 import { toASCII, toUnicode } from "internal:punycode";
@@ -38,7 +37,9 @@ import { inspect } from "internal:util/inspect";
 import { validateFunction, validateObject, kValidateObjectAllowObjects } from "internal:validators";
 import { Buffer } from "node:buffer";
 import { posix, win32 } from "node:path";
-import * as querystring from "node:querystring";
+import type * as QueryString from "node:querystring";
+import * as natives from "internal:modules";
+import { lazyModule } from "internal:pyutil";
 import { ObjectDefineProperty, SafeSetOf, StringPrototypeCodePointAt, SymbolFor } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -46,6 +47,11 @@ import { ObjectDefineProperty, SafeSetOf, StringPrototypeCodePointAt, SymbolFor 
 type Dynamic = any;
 
 const isWindows = sys.platform === "win32";
+
+// Loaded on first use: only percent-decoding, legacy `url.parse` queries and IDNA need them.
+let querystringModule: typeof QueryString.default | undefined;
+const querystring = (): typeof QueryString.default => querystringModule ??= natives.builtin("node:querystring");
+const unicodedata: () => Dynamic = lazyModule("unicodedata");
 
 interface URLRecord {
 	scheme: string;
@@ -707,7 +713,7 @@ const parser = (() => {
 
 	/** UTS #46 mapping approximated by NFKC plus lower-casing (nontransitional: `ß` and ZWJ/ZWNJ are kept). */
 	function mapDomain(domain: string): string {
-		return String(unicodedata.normalize("NFKC", domain))
+		return String(unicodedata().normalize("NFKC", domain))
 			.toLowerCase()
 			.replace(/[\u3002\uFF0E\uFF61]/g, ".");
 	}
@@ -1869,7 +1875,7 @@ function parseParams(qs: string): string[] {
 				continue;
 			}
 			if (lastPos < i) buf += qs.slice(lastPos, i);
-			if (encoded) buf = querystring.unescape(buf);
+			if (encoded) buf = querystring().unescape(buf);
 			out.push(buf);
 			if (!seenSep) out.push("");
 			seenSep = false;
@@ -1881,7 +1887,7 @@ function parseParams(qs: string): string[] {
 		}
 		if (!seenSep && code === 0x3d /* = */) {
 			if (lastPos < i) buf += qs.slice(lastPos, i);
-			if (encoded) buf = querystring.unescape(buf);
+			if (encoded) buf = querystring().unescape(buf);
 			out.push(buf);
 			seenSep = true;
 			buf = "";
@@ -1908,7 +1914,7 @@ function parseParams(qs: string): string[] {
 	}
 	if (pairStart === i) return out;
 	if (lastPos < i) buf += qs.slice(lastPos, i);
-	if (encoded) buf = querystring.unescape(buf);
+	if (encoded) buf = querystring().unescape(buf);
 	out.push(buf);
 	if (!seenSep) out.push("");
 	return out;
@@ -2707,7 +2713,7 @@ export class Url {
 				this.pathname = simplePath[1];
 				if (simplePath[2]) {
 					this.search = simplePath[2];
-					this.query = parseQueryString ? querystring.parse(this.search.slice(1)) : this.search.slice(1);
+					this.query = parseQueryString ? querystring().parse(this.search.slice(1)) : this.search.slice(1);
 				} else if (parseQueryString) {
 					this.search = null;
 					this.query = Object.create(null);
@@ -2843,7 +2849,7 @@ export class Url {
 				this.search = rest.slice(questionIdx, hashIdx);
 				this.query = rest.slice(questionIdx + 1, hashIdx);
 			}
-			if (parseQueryString) this.query = querystring.parse(this.query);
+			if (parseQueryString) this.query = querystring().parse(this.query);
 		} else if (parseQueryString) {
 			this.search = null;
 			this.query = Object.create(null);
@@ -2883,7 +2889,7 @@ export class Url {
 			if (this.port) host += `:${this.port}`;
 		}
 
-		if (this.query !== null && typeof this.query === "object") query = querystring.stringify(this.query);
+		if (this.query !== null && typeof this.query === "object") query = querystring().stringify(this.query);
 		let search = this.search || (query && `?${query}`) || "";
 
 		if (pathname.includes("#") || pathname.includes("?")) {

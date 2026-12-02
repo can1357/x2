@@ -156,11 +156,23 @@ export function endianness(): string {
 	return sys.byteorder === "little" ? "LE" : "BE";
 }
 
+/**
+ * `os.environ.get(name)`: Python's mapping once `os` is loaded (a Python program may have
+ * changed it), else the process environment it would copy, decoded as it would be. Importing
+ * `os` costs a process about a millisecond and a third of a megabyte of live heap, which a
+ * program reading `homedir()` or `tmpdir()` at start-up need not pay.
+ */
+function environmentVariable(name: string): Dynamic {
+	const os = builtins.dict.get(sys.modules, "os");
+	if (os != null) return os.environ.get(name);
+	const encoding: string = sys.getfilesystemencoding();
+	const value = builtins.dict.get(posix.environ, builtins.str.encode(name, encoding, "surrogateescape"));
+	return value == null ? value : value.decode(encoding, "surrogateescape");
+}
+
 /** `$HOME` when set and non-empty, else the passwd entry of the effective user (libuv `uv_os_homedir`). */
 export function homedir(): string {
-	// (Python's `os` is imported here, not with the module: it costs a process or worker about
-	// a millisecond, and most programs never call `homedir` or `tmpdir`.)
-	const home = builtins.__import__("os").environ.get("HOME");
+	const home = environmentVariable("HOME");
 	if (typeof home === "string" && home.length > 0) return home;
 	try {
 		return String(pwd.getpwuid(posix.geteuid()).pw_dir);
@@ -174,7 +186,7 @@ export function homedir(): string {
 export function tmpdir(): string {
 	let path = "/tmp";
 	for (const name of ["TMPDIR", "TMP", "TEMP", "TEMPDIR"]) {
-		const value = builtins.__import__("os").environ.get(name);
+		const value = environmentVariable(name);
 		if (typeof value === "string" && value.length > 0) {
 			path = value;
 			break;

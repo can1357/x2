@@ -292,4 +292,5 @@ export function syncBytesOf(value: unknown): Uint8Array | undefined {
 	return undefined;
 }
 
-export default { syncBytesOf };
+// What modules that load this one on first use (`natives.builtin`) read.
+export default { isBodyUsed, registerImageBodyEncoder, syncBytesOf };
