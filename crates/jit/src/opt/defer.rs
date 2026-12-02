@@ -169,6 +169,7 @@ fn observes(
             matches!(loc, Loc::Field { field, .. } if field.name().starts_with("set."))
         }
         IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG | IrOp::LREV => true,
+        op if op.is_atomic() => true,
         // `DPROBE` reads a dict's entries buffer (keys/hashes, never values, but conservative
         // against any dict-entry deferral if the probe could alias).
         IrOp::DPROBE => matches!(loc, Loc::Item { .. }),
@@ -203,7 +204,7 @@ fn observes(
 
 /// Whether an instruction of opcode `op` may observe memory for [`observes`]: every other
 /// instruction observes no location.
-fn may_observe(op: IrOp) -> bool {
+const fn may_observe(op: IrOp) -> bool {
     matches!(
         op,
         IrOp::CALLL
@@ -219,6 +220,7 @@ fn may_observe(op: IrOp) -> bool {
             | IrOp::XLOAD
     ) || op.is_sinkable()
         || op.is_memory_store()
+        || op.is_atomic()
 }
 
 /// A snapshot describes memory at the *start* of its instruction range. A guard after a

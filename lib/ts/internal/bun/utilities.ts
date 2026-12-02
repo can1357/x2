@@ -1,4 +1,4 @@
-// Bun's runtime utilities (BunObject.cpp and escapeHTML.cpp).
+// Bun's runtime utilities (BunObject.cpp).
 import * as sys from "py:sys";
 import { codedError, invalidArgType } from "internal:errors";
 import { nanoseconds as realNanoseconds } from "internal:loop";
@@ -84,11 +84,4 @@ export function pathToFileURL(input?: unknown): URL {
 		`%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`);
 	if (windows && path.startsWith("//")) return new URL(`file:${path}`);
 	return new URL(`file://${path.startsWith("/") ? "" : "/"}${path}`);
-}
-
-const htmlEntities: Record<string, string> = { '"': "&quot;", "&": "&amp;", "'": "&#x27;", "<": "&lt;", ">": "&gt;" };
-
-/** Convert input to a string, then escape the five HTML metacharacters. */
-export function escapeHTML(input?: unknown, _unused?: unknown): string {
-	return `${input}`.replace(/["&'<>]/g, (c) => htmlEntities[c]);
 }

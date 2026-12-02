@@ -13,3 +13,5 @@ export function unwrap(owner: unknown): Uint8Array {
 }
 export function readLast(): number { return bytes[3]; }
 export function setFirst(value: number): void { bytes[0] = value; }
+export function publishBytes(): ArrayBuffer { return bytes.buffer; }
+export function transferBytes(): ArrayBuffer { return bytes.buffer.transfer(); }

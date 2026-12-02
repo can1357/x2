@@ -3014,13 +3014,52 @@ impl Compiler<'_, '_> {
         self.asm.st(RAX, BASE, dest as i64 * 8);
     }
 
-    /// GC-free primitive unary conversions. A possible user conversion is a cold miss.
+    /// `SLOPPY_THIS` updates its source slot only when it needs conversion. The common
+    /// `List`/`Dict` tags share one high halfword, so no complete load or store is needed.
+    fn sloppy_this(&mut self, pc: usize, len: usize, slot: usize) {
+        let slow = self.slow(pc, len);
+        let (other, generic, done) = (self.asm.label(), self.asm.label(), self.pcs[pc + len]);
+        let tag = self.asm.m(BASE, slot as i64 * 8 + 6);
+        self.asm.e(|e| forms::cmp_rm16_imm16(e, RegMem::Mem(tag), (LIST_HI >> 1) as u16));
+        self.asm.jcc(Cond::Ne, other);
+
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(other);
+        self.asm.ld(RAX, BASE, slot as i64 * 8);
+        self.asm.tag(RDX, RAX);
+        self.asm.cmpi(RDX, STR_HI);
+        self.asm.jcc(Cond::Be, generic);
+        self.asm.cmpi(RDX, BIGINT_HI);
+        self.asm.jcc(Cond::Ne, done);
+        self.asm.jmp(slow);
+
+        self.asm.bind(generic);
+        self.asm.cmpi(RDX, HEAP_HI);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.payload(RAX, RAX);
+        self.asm.ldb(RDX, RAX, abi::GcHeader::KIND_OFFSET as i64);
+        self.asm.cmpi32(RDX, abi::ObjKind::BigInt as u32);
+        self.asm.jcc(Cond::E, slow);
+        self.asm.cmpi32(RDX, abi::ObjKind::Native as u32);
+        self.asm.jcc(Cond::Ne, done);
+        self.asm.jmp(slow);
+        self.asm.section = section;
+    }
+
+    /// Primitive unary operations. Conversions that may allocate or call out run cold.
     fn js_unary(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
         use compiler::opflags::{JS_UNARY_BOOL, JS_UNARY_NOT};
-        if ins.a() * 8 > MAX_SLOT_BYTES || !self.load(RAX, Operand::R(ins.b())) {
+        if ins.a() * 8 > MAX_SLOT_BYTES {
             return false;
         }
         let op = ins.c() as u32;
+        if op == compiler::opflags::JS_UNARY_SLOPPY_THIS {
+            self.sloppy_this(pc, len, ins.b());
+            return true;
+        }
+        if !self.load(RAX, Operand::R(ins.b())) {
+            return false;
+        }
         if matches!(op, JS_UNARY_BOOL | JS_UNARY_NOT) {
             self.bool_result(ins.a(), |this, yes, no| {
                 let (truthy, falsy) = if op == JS_UNARY_BOOL { (yes, no) } else { (no, yes) };
@@ -6440,6 +6479,35 @@ impl Compiler<'_, '_> {
                 self.asm.jmp(done);
                 self.asm.section = section;
                 return;
+            }
+            CompiledLeaf::Sign => {
+                // Both zeros and NaNs keep their bits; other Numbers select a signed unit.
+                let (double, sign, preserve, store) =
+                    (self.asm.label(), self.asm.label(), self.asm.label(), self.asm.label());
+                self.asm.cmpi(RCX, INT_HI);
+                self.asm.jcc(Cond::Ne, double);
+                self.asm.sext(R8, RAX);
+                self.asm.cmpi(R8, 0);
+                self.asm.jcc(Cond::E, preserve);
+                self.asm.jmp(sign);
+                self.asm.bind(double);
+                self.asm.jcc(Cond::A, rust);
+                self.asm.mov(R8, RAX);
+                self.asm.mov(RCX, RAX);
+                self.asm.shift(Shift::Shl, RCX, 1);
+                self.asm.jcc(Cond::E, preserve);
+                self.asm.imm(RDX, f64::INFINITY.to_bits() << 1);
+                self.asm.alu(Alu::Cmp, RCX, RDX);
+                self.asm.jcc(Cond::A, preserve);
+                self.asm.bind(sign);
+                self.asm.imm(RCX, Value::int(1).unwrap().to_bits());
+                self.asm.imm(RDX, Value::int(-1).unwrap().to_bits());
+                self.asm.cmpi(R8, 0);
+                self.asm.e(|e| e.cmov_rr(Cond::L, X, RCX, RDX));
+                self.asm.jmp(store);
+                self.asm.bind(preserve);
+                self.asm.mov(RCX, RAX);
+                self.asm.bind(store);
             }
             CompiledLeaf::Abs => {
                 // An int's magnitude (2^46 does not fit: the Rust leaf boxes it); a double

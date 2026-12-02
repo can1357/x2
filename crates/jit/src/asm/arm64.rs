@@ -86,6 +86,8 @@ pub struct Arm64<'a> {
     handler: u64,
     /// Scalar integer min/max, when the CPU supports CSSC.
     cssc: Option<enc::Cssc>,
+    /// Whether atomic read-modify-write can use the LSE instructions.
+    lse: bool,
     /// Buffer offset of exit stub 0.
     stubs: usize,
     referenced_exits: ExitSet,
@@ -182,6 +184,7 @@ impl<'a> Arm64<'a> {
             trace_id,
             handler,
             cssc: features.cssc(),
+            lse: features.lse,
             stubs: 0,
             referenced_exits: ExitSet::new(),
             step_exit: 0,
@@ -448,7 +451,7 @@ impl Backend for Arm64<'_> {
         matches!(
             op,
             IrOp::OBAR | IrOp::ABAR | IrOp::PROF | IrOp::NEWTUPLE | IrOp::NEWLIST
-                | IrOp::NEWCOMPACTDICT | IrOp::NEWCELL | IrOp::NEWBIGINT | IrOp::NEWOBJ | IrOp::NEWFUNC
+                | IrOp::NEWCOMPACTDICT | IrOp::NEWCELL | IrOp::NEWBIGINT | IrOp::NEWTYPED | IrOp::NEWSTRJOIN | IrOp::NEWOBJ | IrOp::NEWFUNC
         )
     }
 
@@ -682,6 +685,8 @@ impl Backend for Arm64<'_> {
                 cx.be.emit(Ok(enc::fcvt_d_from_s(fpr(dst), fpr(dst))))?;
                 cx.be.emit(enc::fmov_s_from_gpr(fpr(dst), gpr(src)))
             }
+            IrOp::BSWAP => byte_swap(cx, r, ins),
+            IrOp::FTOI32 => float_to_uint32(cx, r, ins),
             IrOp::FPMATH => fpmath(cx, r, ins),
             IrOp::SELECT => select(cx, r, ins),
             IrOp::MULERR => mul_error(cx, r, ins),
@@ -719,6 +724,7 @@ impl Backend for Arm64<'_> {
             IrOp::DPROBE => dict_probe(cx, r, ins),
             IrOp::TPROBE => table_probe(cx, r, ins),
             IrOp::LREV => reverse_list(cx, ins),
+            op if op.is_atomic() => atomic(cx, r, ins),
             op if op.is_memory_store() => store(cx, ins),
             IrOp::OBAR | IrOp::ABAR => barrier(cx, ins),
             IrOp::PROF => profile(cx, ins),
@@ -1381,6 +1387,17 @@ fn int_mul(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
 /// Floating-point `+ - * /`.
 fn fp_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let dst = cx.dest(r, FPRS)?;
+    if ins.op() == IrOp::MUL && ins.t.base() == IrType::FLT {
+        let (value, factor) = if ins.ref1().is_const() {
+            (ins.ref2(), ins.ref1())
+        } else {
+            (ins.ref1(), ins.ref2())
+        };
+        if let Some((value, fbits)) = fusable_fixed_point(cx, value, factor) {
+            let src = cx.alloc1(value, GPRS)?;
+            return cx.be.emit(enc::int_to_fp(true, Width::X, fpr(dst), gpr(src), fbits));
+        }
+    }
     let (left, right) = two_regs(cx, ins, dst, FPRS)?;
     let op = match ins.op() {
         IrOp::ADD => Fp2::Fadd,
@@ -1394,6 +1411,21 @@ fn fp_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         enc::fp2(op, fpr(dst), fpr(left), fpr(right))
     };
     cx.be.emit(Ok(word))
+}
+
+/// Fuse an `i64` conversion scaled by an exact power of two, as in `Math.random`.
+/// Scaling commutes with rounding: every nonzero scaled input and intermediate is normal.
+fn fusable_fixed_point(cx: &Cx<'_, '_>, value: IrRef, factor: IrRef) -> Option<(IrRef, u32)> {
+    let conv = fusable_value(cx, value)?;
+    if conv.op() != IrOp::CONV || conv.op2 != crate::ir::ops::conv_mode(IrType::I64, IrType::FLT) {
+        return None;
+    }
+    let bits = konst(cx.ir, factor)?;
+    let exponent = (bits >> 52) as u32;
+    if !(1023 - 64..1023).contains(&exponent) || bits & ((1 << 52) - 1) != 0 {
+        return None;
+    }
+    Some((conv.ref1(), 1023 - exponent))
 }
 
 /// `FSQRT2 a b`: both values into the lanes of the destination, then the two-lane `fsqrt`.
@@ -1955,6 +1987,51 @@ fn bitop(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         Shift::Lsl,
         0,
     ))
+}
+
+/// Byte reversal of the raw word, without operating on a binary64 as a number.
+fn byte_swap(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let t = ins.t.base();
+    if t == IrType::FLT {
+        let dst = cx.dest(r, FPRS)?;
+        let src = hint_alloc(cx, ins.ref1(), dst, FPRS)?;
+        cx.be.emit(enc::fmov_from_gpr(fpr(dst), TMP))?;
+        cx.be.emit(enc::data_reg1(enc::DataReg1::Rev, Width::X, TMP, TMP))?;
+        return cx.be.emit(enc::fmov_to_gpr(TMP, fpr(src)));
+    }
+    let dst = cx.dest(r, GPRS)?;
+    let src = hint_alloc(cx, ins.ref1(), dst, GPRS)?;
+    let (dst, src) = (gpr(dst), gpr(src));
+    match t {
+        IrType::U16 => cx.be.emit(enc::shift_imm(Shift::Lsr, Width::W, dst, dst, 16))?,
+        IrType::I32 => cx.be.emit(enc::extend(ExtendOp::Sxtw, Width::X, dst, dst))?,
+        _ => {}
+    }
+    let width = if t == IrType::I64 { Width::X } else { Width::W };
+    cx.be.emit(enc::data_reg1(enc::DataReg1::Rev, width, dst, src))
+}
+
+/// Truncate within the signed 64-bit range; for larger values only mantissa bits can
+/// contribute to the result. The implicit leading bit is already above bit 31.
+fn float_to_uint32(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let dst = gpr(cx.dest(r, GPRS)?);
+    let src = fpr(cx.alloc1(ins.ref1(), FPRS)?);
+    let done = cx.be.e.addr();
+    cx.be.emit(enc::cond_select(CondSel::Csneg, Width::W, dst, dst, dst, Cond::Pl))?;
+    cx.be.emit(enc::cmp_imm(Width::X, TMP, 0, false))?;
+    cx.be.emit(enc::data_reg(DataReg::Lsl, Width::W, dst, TMP, TMP2))?;
+    cx.be.e.b_cond(Cond::Hs, done).map_err(asm_error)?;
+    cx.be.emit(enc::cmp_imm(Width::W, TMP2, 32, false))?;
+    cx.be.emit(enc::mov(Width::W, dst, Gpr::ZR))?;
+    cx.be.emit(enc::add_imm(AddSub::Sub, Width::W, TMP2, TMP2, 1075, false))?;
+    let large = cx.be.e.addr();
+    cx.be.e.b(done).map_err(asm_error)?;
+    cx.be.emit(enc::mov(Width::W, dst, dst))?;
+    cx.be.emit(enc::fp_to_int(FpInt::Fcvtzs, Width::X, dst, src))?;
+    cx.be.e.b_cond(Cond::Hs, large).map_err(asm_error)?;
+    cx.be.emit(enc::cmp_imm(Width::X, TMP2, 1086, false))?;
+    cx.be.emit(enc::bitfield_alias(enc::BitfieldAlias::Ubfx, Width::X, TMP2, TMP, 52, 11))?;
+    cx.be.emit(enc::fmov_to_gpr(TMP, src))
 }
 
 /// Leading zero bits directly, trailing zero bits as `clz(rbit(x))` at the same width.
@@ -3618,6 +3695,106 @@ fn load(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     cx.be.emit(enc::ldst(IntMem::LdrX, TMP, addr))
 }
 
+/// One aligned sequentially consistent access; use exclusives without LSE.
+fn atomic(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let op = ins.op();
+    let ty = if op == IrOp::ATSTORE { cx.ir.ty(ins.ref2()) } else { ins.t }.base();
+    let shift = ty.width().trailing_zeros();
+    let dst = dest_if_used(cx, r)?;
+    // Exclusive loops and CAS may write the result register before consuming all the inputs.
+    let allow = dst.map_or(GPRS, |dst| GPRS.without(dst));
+    let addr = cx.alloc1(ins.ref1(), allow)?;
+    let allow = allow.without(addr);
+    let at = gpr(addr);
+    if op == IrOp::ATSTORE {
+        let source = if konst(cx.ir, ins.ref2()) == Some(0) { Gpr::ZR } else { gpr(cx.alloc1(ins.ref2(), allow)?) };
+        return cx.be.emit(enc::release_store(shift, source, at));
+    }
+    let old = dst.map_or(TMP, gpr);
+    if op == IrOp::ATLOAD {
+        if ty == IrType::I32 && dst.is_some() {
+            cx.be.emit(enc::extend(ExtendOp::Sxtw, Width::X, old, old))?;
+        }
+        return cx.be.emit(enc::acquire_load(shift, old, at));
+    }
+    let (rhs, replacement) = if op == IrOp::ATCAS {
+        let pair = cx.ir.ins(ins.ref2());
+        let rhs = cx.alloc1(pair.ref1(), allow)?;
+        let replacement = cx.alloc1(pair.ref2(), allow.without(rhs))?;
+        (rhs, Some(replacement))
+    } else {
+        (cx.alloc1(ins.ref2(), allow)?, None)
+    };
+    let status = if !cx.be.lse && dst.is_none() {
+        let saved = allow.without(rhs);
+        gpr(cx.scratch(replacement.map_or(saved, |reg| saved.without(reg)))?)
+    } else {
+        TMP
+    };
+    let rhs = gpr(rhs);
+    let replacement = replacement.map(gpr);
+    if ty == IrType::I32 && dst.is_some() {
+        cx.be.emit(enc::extend(ExtendOp::Sxtw, Width::X, old, old))?;
+    }
+    if cx.be.lse {
+        if let Some(replacement) = replacement {
+            cx.be.emit(enc::lse_cas(shift, old, replacement, at))?;
+            return cx.be.emit(enc::mov(Width::W, old, rhs));
+        }
+        let (mode, source) = match op {
+            IrOp::ATADD => (enc::LseOp::Add, rhs),
+            IrOp::ATSUB => (enc::LseOp::Add, TMP2),
+            IrOp::ATAND => (enc::LseOp::Clear, TMP2),
+            IrOp::ATOR => (enc::LseOp::Set, rhs),
+            IrOp::ATXOR => (enc::LseOp::Xor, rhs),
+            IrOp::ATXCHG => (enc::LseOp::Swap, rhs),
+            _ => unreachable!("atomic RMW"),
+        };
+        cx.be.emit(enc::lse_rmw(mode, shift, old, source, at))?;
+        return match op {
+            IrOp::ATSUB => cx.be.emit(enc::neg(Width::W, false, TMP2, rhs, Shift::Lsl, 0)),
+            IrOp::ATAND => cx.be.emit(enc::mvn(Width::W, TMP2, rhs, Shift::Lsl, 0)),
+            _ => Ok(()),
+        };
+    }
+    let mismatch = if replacement.is_some() {
+        let done = cx.be.e.addr();
+        cx.be.emit(Ok(enc::clear_exclusive()))?;
+        let clear = cx.be.e.addr();
+        cx.be.e.b(done).map_err(asm_error)?;
+        Some(clear)
+    } else {
+        None
+    };
+    cx.be.emit(enc::cbz(true, Width::W, status, 0))?;
+    let retry = cx.be.e.pos();
+    let operand = match op {
+        IrOp::ATCAS => replacement.expect("CAS pair"),
+        IrOp::ATXCHG => rhs,
+        _ => TMP2,
+    };
+    cx.be.emit(enc::release_exclusive(shift, status, operand, at))?;
+    match op {
+        IrOp::ATADD | IrOp::ATSUB => {
+            let mode = if op == IrOp::ATADD { AddSub::Add } else { AddSub::Sub };
+            cx.be.emit(enc::add_shifted(mode, Width::W, TMP2, old, rhs, Shift::Lsl, 0))?;
+        }
+        IrOp::ATAND | IrOp::ATOR | IrOp::ATXOR => {
+            let mode = match op { IrOp::ATAND => Logic::And, IrOp::ATOR => Logic::Orr, _ => Logic::Eor };
+            cx.be.emit(enc::logical_reg(mode, Width::W, TMP2, old, rhs, Shift::Lsl, 0))?;
+        }
+        IrOp::ATCAS => {
+            cx.be.e.b_cond(Cond::Ne, mismatch.expect("CAS mismatch")).map_err(asm_error)?;
+            cx.be.emit(enc::cmp(Width::W, old, rhs, Shift::Lsl, 0))?;
+        }
+        _ => {}
+    }
+    cx.be.emit(enc::acquire_exclusive(shift, old, at))?;
+    let offset = cx.be.e.addr().wrapping_sub(cx.be.e.addr_of(retry)) as i64;
+    cx.be.patch(retry, enc::cbz(true, Width::W, status, offset).map_err(asm_error)?);
+    Ok(())
+}
+
 /// `FSTORE`, `ASTORE`, `ISTORE`, `XSTORE`: a boxed value into `Value` memory, raw bits of the
 /// field's (or the value's) width otherwise.
 fn store(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
@@ -3695,7 +3872,7 @@ fn store_layout(ir: &IrBuf, ins: IrIns) -> Result<(bool, u32), AsmError> {
             let field = Field::from_u16(ir.ins(ins.ref1()).op2).ok_or(AsmError::BadIr("unknown field"))?;
             (field.kind() == FieldKind::Val, field.kind().width())
         }
-        IrOp::XSTORE => {
+        IrOp::XSTORE | IrOp::XASTORE => {
             let vt = ir.ty(ins.ref2()).base();
             (!vt.is_raw(), vt.width())
         }
@@ -4000,6 +4177,14 @@ fn allocation_info(cx: &Cx<'_, '_>, ins: IrIns) -> Result<(crate::ir::CallInfo, 
         IrOp::NEWOBJ => ("alloc_object", ins.op2),
         IrOp::NEWBIGINT => ("alloc_bigint", 0),
         IrOp::NEWCELL => ("alloc_cell", 0),
+        IrOp::NEWTYPED => (
+            crate::helpers::info(crate::helpers::constructors::JS_ALLOC_INLINE_TYPED_ARRAY).name,
+            ins.op2,
+        ),
+        IrOp::NEWSTRJOIN => (
+            crate::helpers::info(crate::helpers::constructors::JS_ALLOC_INLINE_JOIN).name,
+            ins.op2,
+        ),
         op => return Err(AsmError::Unsupported(op)),
     };
     let info = *cx
@@ -4031,7 +4216,7 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         // evict a live value just to replace an immediate; scratch registers remain
         // available on the hot path even with every allocatable register occupied.
         let mut allow = GPRS.without(object_reg);
-        let class = matches!(ins.op(), IrOp::NEWOBJ | IrOp::NEWCELL | IrOp::NEWBIGINT)
+        let class = matches!(ins.op(), IrOp::NEWOBJ | IrOp::NEWCELL | IrOp::NEWBIGINT | IrOp::NEWTYPED | IrOp::NEWSTRJOIN)
             .then(|| ins.ref1());
         let mut take = |r: Option<IrRef>, cx: &mut Cx<'_, '_>| -> Result<Option<Gpr>, AsmError> {
             let Some(r) = r else { return Ok(None) };
@@ -4449,9 +4634,9 @@ fn allocation_immediates(
             let template = ir.const_bits(ins.ref1()).ok_or(AsmError::BadIr("missing JS template"))?;
             Ok((Some(template), Some(count)))
         }
-        IrOp::NEWOBJ | IrOp::NEWBIGINT => {
+        IrOp::NEWOBJ | IrOp::NEWBIGINT | IrOp::NEWTYPED | IrOp::NEWSTRJOIN => {
             let class = konst(ir, ins.ref1()).ok_or(AsmError::BadIr("missing allocation class"))?;
-            Ok((Some(class), (ins.op() == IrOp::NEWOBJ).then_some(count)))
+            Ok((Some(class), (ins.op() != IrOp::NEWBIGINT).then_some(count)))
         }
         _ => Ok((Some(count), None)),
     }

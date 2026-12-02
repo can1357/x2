@@ -117,6 +117,9 @@ impl Effects {
     /// and index buffers) and immutable memory, so only a store that may reach a dict ends
     /// the validity of its result.
     pub const LOAD_DICT: Self = Self(0x400);
+    /// With [`Self::STORE`]: only the bytes of a buffer's element storage may be affected;
+    /// addresses, bounds, view metadata and existing heap objects are unchanged.
+    pub const STORE_BUFFER: Self = Self(0x800);
 
     /// True when every bit of `other` is set.
     pub const fn contains(self, other: Self) -> bool {
@@ -152,18 +155,22 @@ impl Effects {
     }
 
     /// Whether a helper with these effects may write dict memory: it runs Python, or it
-    /// stores without being confined to list, iterator or JS collection memory.
+    /// stores without being confined to lists, iterators, JS collections or buffers.
     pub const fn may_write_dicts(self) -> bool {
-        const ELSEWHERE: u16 = Effects::STORE_LIST.0 | Effects::STORE_ITER.0 | Effects::STORE_TABLE.0;
+        const ELSEWHERE: u16 = Effects::STORE_LIST.0
+            | Effects::STORE_ITER.0
+            | Effects::STORE_TABLE.0
+            | Effects::STORE_BUFFER.0;
         self.contains(Self::PYTHON)
             || (self.contains(Self::STORE) && (self.0 & ELSEWHERE == 0 || self.contains(Self::STORE_DICT)))
     }
 
-    /// True for a helper whose stores stay inside an iterator's private state
-    /// ([`Self::STORE_ITER`]) or JS collection memory ([`Self::STORE_TABLE`]) and that runs
-    /// no Python: it changes no dict's keys, no class and no function a trace depends on.
+    /// True for a helper confined to iterators, JS collections or buffer bytes that
+    /// runs no Python: it cannot change the dictionary keys, classes, functions, or
+    /// live view bounds a trace depends on.
     pub const fn keeps_versions(self) -> bool {
-        !self.contains(Self::PYTHON) && self.0 & (Self::STORE_ITER.0 | Self::STORE_TABLE.0) != 0
+        self.0 & (Self::PYTHON.0 | Self::STORE_DICT.0) == 0
+            && self.0 & (Self::STORE_ITER.0 | Self::STORE_TABLE.0 | Self::STORE_BUFFER.0) != 0
     }
 
     /// True when the call publishes `th.pc`/`th.base` first (it may allocate or raise).

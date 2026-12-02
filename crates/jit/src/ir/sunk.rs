@@ -90,12 +90,13 @@ pub struct SunkObject {
     pub op: IrOp,
     /// The allocation's IR type (`tuple`, `list`, `obj`).
     pub ty: IrType,
-    /// `NEWOBJ`, `NEWBIGINT`, `NEWCELL`: the type constant (`KOBJ`); `NEWITER`: the sequence (which may itself be a
-    /// sunk allocation); `NEWSTR`: its constant contents; `NEWFUNC`: its argument chain (the
+    /// `NEWOBJ`, `NEWBIGINT`, `NEWCELL`, `NEWTYPED`, `NEWSTRJOIN`: the type constant (`KOBJ`);
+    /// `NEWITER`: the sequence (which may itself be a sunk allocation); `NEWSTR`: its constant
+    /// contents; `NEWFUNC`: its argument chain (the
     /// code constant, spec, parent and window, [`format_args`]); otherwise ref 0.
     pub class: IrRef,
     /// Items (`NEWTUPLE`, `NEWLIST`), inline slots (`NEWOBJ`) or the iterator kind
-    /// (`NEWITER`: 0 list, 1 tuple, 2 range).
+    /// (`NEWITER`: 0 list, 1 tuple, 2 range); `NEWTYPED` and `NEWSTRJOIN`: the storage recipe.
     pub count: u16,
     /// The stores to replay, in instruction order.
     pub stores: Vec<SunkStore>,
@@ -156,6 +157,9 @@ pub fn store_target(buf: &IrBuf, store: IrIns) -> Option<(IrRef, SunkTarget)> {
         }
         (IrOp::NEWOBJ, SunkTarget::Inline(_) | SunkTarget::Field(_)) => true,
         (IrOp::NEWCELL, SunkTarget::Field(Field::CellContents)) => true,
+        (IrOp::NEWTYPED, SunkTarget::Field(field)) => field.typed_view_init(),
+        (IrOp::NEWSTRJOIN, SunkTarget::Field(field)) => field.str_join_word().is_some_and(|word|
+            objects::string::inline_join_layout(alloc.op2).is_some_and(|(_, _, n)| word < n)),
         (IrOp::NEWBIGINT, SunkTarget::Field(field)) => {
             matches!(field, Field::IntLow | Field::IntHigh | Field::HdrAux)
         }
@@ -182,6 +186,7 @@ pub fn sunk_object(buf: &IrBuf, alloc: IrRef, limit: IrRef) -> Option<SunkObject
     let (class, count) = match op {
         IrOp::NEWOBJ | IrOp::NEWITER | IrOp::NEWSTR | IrOp::NEWCOMPACTDICT => (ins.ref1(), ins.op2),
         IrOp::NEWBIGINT | IrOp::NEWCELL => (ins.ref1(), 0),
+        IrOp::NEWTYPED | IrOp::NEWSTRJOIN => (ins.ref1(), ins.op2),
         IrOp::NEWDICT => (IrRef::NONE_OPERAND, ins.op2),
         IrOp::VSTR => (IrRef::NONE_OPERAND, 0),
         IrOp::NEWMETHOD | IrOp::NEWFUNC => (ins.ref1(), 0),

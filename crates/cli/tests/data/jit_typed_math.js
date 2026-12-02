@@ -6,8 +6,8 @@
 // RUN: --jit=on --baseline=off --jit-hotloop=3 --deopt-stress %s
 // STDOUT-FILE: jit_typed_math.out
 
-// Natives with typed entries (ADR 0184) called from hot loops on boundary values: the
-// `Math` functions on doubles and `Atomics.load`. Plain JS, so Bun runs it too.
+// Typed `Math` entries and `Atomics.load` called from hot loops on boundary values.
+// Plain JS, so Bun runs it too.
 
 function fmt(x) {
     return Object.is(x, -0) ? "-0" : String(x);

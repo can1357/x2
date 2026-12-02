@@ -15,9 +15,13 @@ use crate::record::arith::compare_guard;
 
 mod base64;
 mod bits;
+mod bytes;
 mod character;
+mod atomics;
 mod integer;
+mod html;
 mod substring;
+mod text_utils;
 mod text;
 
 #[derive(Clone, Copy)]
@@ -58,18 +62,30 @@ pub(super) fn record(
         PyStartsWith | PyEndsWith | PyFind | JsStartsWith | JsEndsWith | JsIndexOf => text::lower,
         IntIsInteger | FloatIsInteger | NumberIsInteger | NumberIsSafeInteger => integer::lower,
         ByteCharacter | StringAt => character::lower,
+        AtomicsLoad | AtomicsStore | AtomicsAdd | AtomicsSub | AtomicsAnd | AtomicsOr | AtomicsXor | AtomicsExchange
+        | AtomicsCompareExchange => atomics::lower,
         BitLength | BitCount => bits::lower,
         Atob | Btoa => base64::lower,
+        EscapeHtml => html::lower,
         Substr => substring::lower,
+        kind if crate::record::js::data_view_kind(kind).is_some() => data_view,
         StringRepeat => repeat,
+        BunStripAnsi | BunStringWidth | BunHash => text_utils::lower,
         BufferIndex => buffer_index,
         ArrayAt | TypedArrayAt | IsArray => array,
         JsDefineResultIndex => define_result_index,
         JsAppendResult => append_result,
         CollectionForEachStep => collection_step,
         TypedArrayFill => typed_fill,
+        TypedArraySet | TypedArrayCopyWithin | TypedArraySlice | TypedArraySubarray => typed_copy,
         TypedArrayIndexOf | TypedArrayLastIndexOf | TypedArrayIncludes => typed_search,
         IndexOfLine => index_of_line,
+        ByteCompare | ByteCopy | ByteFillPattern | ByteIndexOf | ByteLastIndexOf
+        | ByteUtf8Length | ByteUtf8CompleteLength | ByteEncodeInto | ByteEncodeUtf8
+        | ByteEncodeUtf8Buffer | ByteEncodeLatin1 | ByteEncodeUtf16 | ByteDecodeBase64
+        | ByteDecodeHex | ByteDecodeUtf8 | ByteDecodeLatin1 | ByteDecodeAscii
+        | ByteDecodeWindows1252 | ByteDecodeUtf16Le | ByteDecodeUtf16Be
+        | ByteEncodeBase64 | ByteEncodeHex | ByteIsView => bytes::lower,
         JsHasOwn | JsHasOwnProperty | JsObjectKeys | JsOwnKeys | JsOwnSymbols | JsOwnDescriptor => property,
         IsFinite | IsNan => float_predicate,
         _ => return Ok(None),
@@ -78,7 +94,8 @@ pub(super) fn record(
         NativeEntry::Unbound { def, owner } => {
             let Some(slot) = args.next() else { return Ok(None) };
             let actual = runtime(rec).type_of(rec.value(slot));
-            let typed = matches!(kind, TypedArrayAt | TypedArrayFill | TypedArrayIndexOf | TypedArrayLastIndexOf | TypedArrayIncludes);
+            let typed = matches!(kind, TypedArrayAt | TypedArrayFill | TypedArrayIndexOf | TypedArrayLastIndexOf
+                | TypedArrayIncludes | TypedArraySet | TypedArrayCopyWithin | TypedArraySlice | TypedArraySubarray);
             if actual != owner && !(typed && objects::descr::receiver_fits(actual, owner)) {
                 return Ok(None);
             }
@@ -86,7 +103,9 @@ pub(super) fn record(
         }
         NativeEntry::Bound { def, bound } => {
             let first = if matches!(kind, PyStartsWith | PyEndsWith | PyFind | BufferIndex | IntIsInteger | FloatIsInteger | BitLength | BitCount
-                | TypedArrayAt | TypedArrayFill | TypedArrayIndexOf | TypedArrayLastIndexOf | TypedArrayIncludes)
+                | TypedArrayAt | TypedArrayFill | TypedArrayIndexOf | TypedArrayLastIndexOf | TypedArrayIncludes
+                | TypedArraySet | TypedArrayCopyWithin | TypedArraySlice | TypedArraySubarray)
+                || crate::record::js::data_view_kind(kind).is_some()
             {
                 Input::Bound(bound)
             } else if let Some(slot) = args.next() {
@@ -107,6 +126,28 @@ pub(super) fn record(
         }
     }
     lower(rec, kind, first, args)
+}
+
+/// Intrinsics whose proof also accepts values unpacked by `apply`.
+pub(super) fn packed(
+    rec: &mut Recorder,
+    def: &objects::MethodDef,
+    args: &[super::apply::Argument],
+) -> RecResult<Option<IrRef>> {
+    if def.intrinsic == Some(Intrinsic::ByteCharacter)
+        && let [arg] = *args
+        && arg.0.is_int()
+        && u8::try_from(arg.0.as_int()).is_ok()
+    {
+        let int = arg.typed(rec, IrType::INT)?;
+        return character::byte_character(rec, int).map(Some);
+    }
+    Ok(None)
+}
+
+fn data_view(rec: &mut Recorder, kind: Intrinsic, first: Input, args: Range<usize>) -> RecResult<Option<IrRef>> {
+    let receiver = first.get(rec)?;
+    crate::record::js::data_view_access(rec, first.value(rec), receiver, kind, args)
 }
 
 /// Exact i32 array with immediate integer operands. A miss exits before the original
@@ -216,6 +257,11 @@ fn typed_fill(rec: &mut Recorder, _: Intrinsic, first: Input, args: Range<usize>
     let result = helpers::call(rec, JS_TYPED_FILL, &[this, value, start, end])?;
     rec.guard_accepted(result)?;
     Ok(Some(this))
+}
+
+fn typed_copy(rec: &mut Recorder, kind: Intrinsic, first: Input, args: Range<usize>) -> RecResult<Option<IrRef>> {
+    let receiver = first.get(rec)?;
+    crate::record::js::lower_typed_copy(rec, kind, first.value(rec), receiver, args)
 }
 
 /// An integer fromIndex, or the omitted one (`lastIndexOf`'s is `i64::MAX`, the last

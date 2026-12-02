@@ -47,6 +47,7 @@ use crate::helpers::{self, ir_ok};
 use crate::ir::ops::{FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, conv_mode};
 use crate::ir::{CallId, Field, IrOp, IrRef, IrType};
 
+mod apply;
 mod declared;
 mod emit;
 mod intrinsic;
@@ -442,7 +443,6 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     // The typed read guards the window's shape: `NO_SELF` (a constant after
     // `LOAD_METHOD_MODULE`) or a receiver of its kind.
     rec.get(insn.b)?;
-    super::slice_use::js_substring(rec, insn, callee_slot, callee)?;
     // `EventEmitter.prototype.emit`, whose listener the interpreter runs as a frame.
     if insn.c >= 1 && !receiver.is_no_self() && vm::emit::is_emit(callee)
         && emit::record(rec, insn, callee_slot, callee, receiver)?
@@ -2418,21 +2418,22 @@ fn js_new(
     let ctor = rec.value(insn.b);
     let rt = runtime(rec);
     if let Some(class) = Gc::<Type>::downcast(ctor)
-        && let Some(kind) = js_runtime::buffers::native_constructor_kind(rt, class)
+        && let Some(kind) = js_runtime::buffers::trace_constructor_kind(rt, class)
         && (insn.c == 1 || js_runtime::buffers::trace_length_input(rec.value(insn.b + 1)))
     {
         let intrinsic_ref = value_ref(rec, callee_slot)?;
         guard_identity(rec, intrinsic_ref, intrinsic)?;
-        // The helper checks the actual constructor against the registered kind before any
-        // effect. Extra arguments to the primitive-length overload have already run.
+        // Bind the live constructor here so the native allocator does not look it up on
+        // every iteration. Extra argument expressions have already run.
         let ctor_ref = value_ref(rec, insn.b)?;
-        let ctor_ref = rec.boxed(ctor_ref)?;
-        let length = if insn.c == 1 {
-            kval(rec, Value::UNDEFINED)?
-        } else {
-            let first = value_ref(rec, insn.b + 1)?;
-            rec.boxed(first)?
-        };
+        guard_identity(rec, ctor_ref, ctor)?;
+        let ctor_ref = guard_constructor_class(rec, class)?;
+        let length = if insn.c == 1 { kval(rec, Value::UNDEFINED)? } else { value_ref(rec, insn.b + 1)? };
+        if let Some(array) = new_inline_typed(rec, insn, ctor_ref, kind, length)? {
+            rec.set(insn.a, array);
+            return Ok(true);
+        }
+        let length = rec.boxed(length)?;
         let kind = ki64(rec, kind as i64)?;
         let array = helpers::call(rec, helpers::constructors::JS_NEW_TYPED_ARRAY, &[kind, ctor_ref, length])?;
         rec.guard_accepted(array)?;
@@ -2796,6 +2797,56 @@ fn record_class_call(
     }
     rec.push_init_frame(init.value(rt), function_ref, window, arity, instance)?;
     Ok(true)
+}
+
+/// Bumps a small fixed view directly. Dynamic immediate lengths fill the geometry
+/// of a valid empty allocation before it can escape; longer lengths replay the call.
+fn new_inline_typed(
+    rec: &mut Recorder, insn: &Insn, class: IrRef, kind: vm::js_runtime::buffers::ElemKind, length: IrRef,
+) -> RecResult<Option<IrRef>> {
+    use vm::js_runtime::buffers::{INLINE_TYPED_STORAGE_TAG, inline_typed_array_max, inline_typed_array_spec};
+
+    if let Some(value) = rec.ir().const_bits(length).map(Value::from_bits) {
+        let count = if value.is_undefined() {
+            0
+        } else if value.is_int() && let Ok(count) = usize::try_from(value.as_int()) {
+            count
+        } else {
+            return Ok(None);
+        };
+        let Some(spec) = inline_typed_array_spec(kind, count) else { return Ok(None) };
+        return rec.emit(IrOp::NEWTYPED, IrType::OBJ.guarded(), class.0, spec).map(Some);
+    }
+    let seen = rec.value(insn.b + 1);
+    if !seen.is_int() || !usize::try_from(seen.as_int()).is_ok_and(|n| inline_typed_array_spec(kind, n).is_some()) {
+        return Ok(None);
+    }
+    let count = rec.get(insn.b + 1)?;
+    let count = access::widen(rec, count)?;
+    let limit = ki64(rec, inline_typed_array_max(kind) as i64)?;
+    rec.guard(IrOp::ULE, count, limit)?;
+    let spec = inline_typed_array_spec(kind, 0).expect("empty view");
+    let array = rec.emit(IrOp::NEWTYPED, IrType::OBJ.guarded(), class.0, spec)?;
+    let bytes = if kind.shift() == 0 {
+        count
+    } else {
+        let shift = ki64(rec, i64::from(kind.shift()))?;
+        rec.emit(IrOp::BSHL, IrType::I64, count.0, shift.0)?
+    };
+    let shift = ki64(rec, 8)?;
+    let capacity = rec.emit(IrOp::BSHL, IrType::I64, bytes.0, shift.0)?;
+    let tag = ki64(rec, i64::from(INLINE_TYPED_STORAGE_TAG))?;
+    let storage = rec.emit(IrOp::BOR, IrType::I64, capacity.0, tag.0)?;
+    for (field, value) in [
+        (Field::JsTaLength, count),
+        (Field::JsTaByteEnd, bytes),
+        (Field::JsTaInlineByteLength, bytes),
+        (Field::JsTaInlineStorage, storage),
+    ] {
+        let address = rec.emit(IrOp::FREF, IrType::PTR, array.0, field as u16)?;
+        rec.emit(IrOp::FSTORE, IrType::NIL, address.0, value.0)?;
+    }
+    Ok(Some(array))
 }
 
 /// Guards the class slots (including inherited slots) and metaclass `__call__` before
@@ -3516,6 +3567,11 @@ fn native_call(
     args: Range<usize>,
 ) -> RecResult<bool> {
     let Some(mut entry) = descr::native_entry(callee) else { return Ok(false) };
+    if let NativeEntry::Bound { def, .. } = entry
+        && def.intrinsic == Some(objects::Intrinsic::JsFunctionApply)
+    {
+        return apply::record(rec, insn, callee_slot, callee, def, args);
+    }
     let original_slot = callee_slot;
     let (mut callee_slot, mut callee, mut args) = (callee_slot, callee, args);
     if let NativeEntry::Bound { def, .. } = entry

@@ -103,6 +103,9 @@ pub struct ExportCounter {
 }
 
 impl ExportCounter {
+    /// Offset of the active count, for compiled private storage guards.
+    pub const ACTIVE_OFFSET: usize = core::mem::offset_of!(Self, active);
+
     /// Creates an idle counter, normally owned by an exporter's raw Rc field.
     pub const fn new() -> Self {
         Self {

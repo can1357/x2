@@ -1303,7 +1303,7 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             global_lookup as *const () as usize,
             &[VL, VL, VL],
             IrType::VAL,
-            Effects::LOAD,
+            Effects::LOAD.with(Effects::LOAD_DICT),
         ),
         entry(
             "set_remove",

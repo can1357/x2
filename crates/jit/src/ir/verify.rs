@@ -6,7 +6,7 @@ use core::hint::cold_path;
 
 use crate::ir::field::FieldKind;
 use crate::ir::ops::{
-    SLOAD_INTS, SLOAD_MASK, SLOAD_TYPECHECK, UNBOX_INTS, XLOAD_MASK, XLOAD_VALUE, XLOAD_WIDTH,
+    SLOAD_INTS, SLOAD_MASK, SLOAD_TYPECHECK, UNBOX_INTS, XLOAD_ATOMIC, XLOAD_MASK, XLOAD_VALUE, XLOAD_VOLATILE, XLOAD_WIDTH,
     conv_dst, conv_guard, conv_src,
 };
 use crate::ir::{
@@ -509,8 +509,11 @@ impl Checker<'_> {
             List,
             Dict,
         }
-        const CONFINED: u16 =
-            Effects::STORE_DICT.0 | Effects::STORE_LIST.0 | Effects::STORE_ITER.0 | Effects::STORE_TABLE.0;
+        const CONFINED: u16 = Effects::STORE_DICT.0
+            | Effects::STORE_LIST.0
+            | Effects::STORE_ITER.0
+            | Effects::STORE_TABLE.0
+            | Effects::STORE_BUFFER.0;
         let buf = self.buf;
         let refs: Vec<IrRef> = buf.inst_refs().collect();
         let loop_ref = refs.iter().copied().find(|r| buf.op(*r) == IrOp::LOOP);
@@ -906,6 +909,10 @@ impl Checker<'_> {
             IrOp::MIN | IrOp::MAX => same(matches!(t.0, 5 | 6 | 16)),
             IrOp::F32PACK => ensure(t == IrType::U32 && a == IrType::FLT, || "F32PACK needs flt -> u32".to_owned()),
             IrOp::F32UNPACK => ensure(t == IrType::FLT && a == IrType::U32, || "F32UNPACK needs u32 -> flt".to_owned()),
+            IrOp::BSWAP => ensure(a == t && matches!(t, IrType::U16 | IrType::I32 | IrType::U32 | IrType::I64 | IrType::FLT), || {
+                "BSWAP needs a raw 16-, 32- or 64-bit word".to_owned()
+            }),
+            IrOp::FTOI32 => ensure(t == IrType::U32 && a == IrType::FLT, || "FTOI32 needs flt -> u32".to_owned()),
             IrOp::FPMATH => ensure(
                 (t == IrType::FLT && a == IrType::FLT && ins.op2 <= crate::ir::ops::FPM_F32)
                     || (t == IrType::F32 && a == IrType::F32 && ins.op2 == crate::ir::ops::FPM_SQRT),
@@ -977,7 +984,21 @@ impl Checker<'_> {
                 Self::check_value_load(ins.t)
             }
             IrOp::XLOAD => self.check_xload(ins),
-            IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => self.check_store(op, ins),
+            IrOp::ATLOAD | IrOp::ATSTORE | IrOp::ATADD | IrOp::ATSUB | IrOp::ATAND | IrOp::ATOR
+            | IrOp::ATXOR | IrOp::ATXCHG | IrOp::ATCAS => {
+                let raw = |ty| matches!(ty, IrType::U8 | IrType::U16 | IrType::U32 | IrType::I32);
+                let valid = match op {
+                    IrOp::ATLOAD => raw(t),
+                    IrOp::ATSTORE => t == IrType::NIL && raw(b),
+                    IrOp::ATCAS => {
+                        let pair = self.buf.ins(ins.ref2());
+                        raw(t) && pair.op() == IrOp::CARG && self.ty(pair.op1) == t && self.ty(pair.op2) == t
+                    }
+                    _ => raw(t) && t == b,
+                };
+                ensure(a == IrType::PTR && valid, || format!("{name} needs a pointer and matching raw integer widths"))
+            }
+            IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE | IrOp::XASTORE => self.check_store(op, ins),
             IrOp::LREV => {
                 nil()?;
                 ensure(a == IrType::PTR && b == IrType::PTR, || {
@@ -1031,6 +1052,22 @@ impl Checker<'_> {
                 ensure(
                     t == IrType::OBJ && self.buf.op(ins.ref1()) == IrOp::KOBJ,
                     || format!("{op:?} needs an obj result and a KOBJ class"),
+                )?;
+                self.check_alloc_snapshot(r)
+            }
+            IrOp::NEWTYPED => {
+                ensure(
+                    t == IrType::OBJ && self.buf.op(ins.ref1()) == IrOp::KOBJ
+                        && vm::js_runtime::buffers::inline_typed_array_layout(ins.op2).is_some(),
+                    || "NEWTYPED needs a constant class and a small storage recipe".to_owned(),
+                )?;
+                self.check_alloc_snapshot(r)
+            }
+            IrOp::NEWSTRJOIN => {
+                ensure(
+                    t == IrType::STR && a == IrType::OBJ && self.buf.op(ins.ref1()) == IrOp::KOBJ
+                        && objects::string::inline_join_layout(ins.op2).is_some(),
+                    || "NEWSTRJOIN needs a constant class and a short string recipe".to_owned(),
                 )?;
                 self.check_alloc_snapshot(r)
             }
@@ -1176,6 +1213,7 @@ impl Checker<'_> {
                 .is_some_and(|(owner, _)| owner >= start);
             let changes = match ins.op() {
                 op if op.is_memory_store() => !fresh,
+                op if op.is_atomic() => true,
                 IrOp::LREV | IrOp::CALLS | IrOp::CALLG => true,
                 _ => false,
             };
@@ -1214,6 +1252,14 @@ impl Checker<'_> {
     /// The object operand of `FREF`/`FLOAD` for its field.
     fn check_field_object(&self, ins: IrIns) -> Result<Field, String> {
         let field = Field::from_u16(ins.op2).ok_or_else(|| format!("bad field {}", ins.op2))?;
+        if let Some(word) = field.str_join_word() {
+            let owner = self.buf.ins(ins.ref1());
+            ensure(
+                owner.op() == IrOp::NEWSTRJOIN
+                    && objects::string::inline_join_layout(owner.op2).is_some_and(|(_, _, n)| word < n),
+                || format!("{} requires an in-range NEWSTRJOIN word", field.name()),
+            )?;
+        }
         if field.is_thread() {
             ensure(ins.op1 == IrRef::TH.0, || {
                 "thread fields take TH".to_owned()
@@ -1279,6 +1325,11 @@ impl Checker<'_> {
             "XLOAD needs a ptr".to_owned()
         })?;
         ensure(ins.op2 & !XLOAD_MASK == 0, || "bad XLOAD flags".to_owned())?;
+        if ins.op2 & XLOAD_ATOMIC != 0 {
+            return ensure(ins.op2 == (XLOAD_ATOMIC | XLOAD_VOLATILE | 3) && ins.t == IrType::I64, || {
+                "XLOAD atomic needs volatile i64".to_owned()
+            });
+        }
         let width = 1_u32 << (ins.op2 & XLOAD_WIDTH);
         if ins.op2 & XLOAD_VALUE != 0 {
             ensure(width == 8, || "a Value is 8 bytes".to_owned())?;
@@ -1302,8 +1353,12 @@ impl Checker<'_> {
                 ensure(self.buf.op(ins.ref1()) == IrOp::FREF, || {
                     "FSTORE needs an FREF".to_owned()
                 })?;
-                let field = Field::from_u16(self.buf.ins(ins.ref1()).op2)
-                    .ok_or_else(|| "FSTORE through a bad field".to_owned())?;
+                let addr = self.buf.ins(ins.ref1());
+                let field = Field::from_u16(addr.op2).ok_or_else(|| "FSTORE through a bad field".to_owned())?;
+                ensure(!field.typed_view_init() || self.buf.op(addr.ref1()) == IrOp::NEWTYPED, || {
+                    format!("{} requires a NEWTYPED allocation", field.name())
+                })?;
+
                 ensure(!field.readonly(), || {
                     format!("{} is read-only", field.name())
                 })?;
@@ -1332,6 +1387,9 @@ impl Checker<'_> {
                 }
                 ensure(value.is_value(), || "items hold values".to_owned())
             }
+            IrOp::XASTORE => ensure(self.ty(ins.op1) == IrType::PTR && value == IrType::I64, || {
+                "XASTORE needs ptr and i64".to_owned()
+            }),
             _ => {
                 ensure(self.ty(ins.op1) == IrType::PTR, || {
                     "XSTORE needs a ptr".to_owned()

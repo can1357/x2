@@ -1421,6 +1421,18 @@ impl<'a> Emitter<'a> {
         width!(self, w, neg_rm32, neg_rm64, RegMem::Reg(reg));
     }
 
+    /// Reverse the bytes of a 32- or 64-bit register with `bswap`.
+    #[inline]
+    pub const fn bswap(&mut self, w: Width, reg: Gpr) {
+        width!(self, w, bswap_r32, bswap_r64, reg);
+    }
+
+    /// Reverse the low two bytes with `ror reg16, 8`, leaving the other bytes alone.
+    #[inline]
+    pub const fn bswap16(&mut self, reg: Gpr) {
+        forms::ror_rm16_imm8(self, RegMem::Reg(reg), 8);
+    }
+
     /// `mul src`: unsigned `rdx:rax = rax * src`.
     #[inline]
     pub const fn mul_r(&mut self, w: Width, src: Gpr) {

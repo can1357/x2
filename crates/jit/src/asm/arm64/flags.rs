@@ -84,7 +84,7 @@ fn keeps_flags(ir: &IrBuf, nan: &Payloads, ins: IrIns) -> bool {
         IrOp::FPMATH | IrOp::F32UNPACK => true,
         // `fcvt`, `fmov`, unless a payload NaN is canonicalized (`fcmp`, `b.vc`).
         IrOp::F32PACK => !nan.may(ins.ref1()),
-        IrOp::BSHL | IrOp::BSHR | IrOp::BSAR => true,
+        IrOp::BSHL | IrOp::BSHR | IrOp::BSAR | IrOp::BSWAP => true,
         IrOp::AREF | IrOp::FREF | IrOp::IREF => true,
         IrOp::CONV => matches!(
             (conv_src(ins.op2).base(), conv_dst(ins.op2).base()),
@@ -97,7 +97,7 @@ fn keeps_flags(ir: &IrBuf, nan: &Payloads, ins: IrIns) -> bool {
         // A raw integer or binary64 load is one `ldr` (`Value` loads may unbox).
         IrOp::XLOAD => (t.is_raw_int() || t.base() == IrType::FLT) && ins.op2 & XLOAD_VALUE == 0,
         // A raw integer store is one `str` (float and value stores may canonicalize or box).
-        IrOp::XSTORE => ir.ty(ins.ref2()).is_raw_int(),
+        IrOp::XSTORE | IrOp::XASTORE => ir.ty(ins.ref2()).is_raw_int(),
         _ => false,
     }
 }

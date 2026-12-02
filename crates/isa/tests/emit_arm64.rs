@@ -849,7 +849,7 @@ fn encode(line: &str) -> R<u32> {
         }
         "smin" | "smax" => {
             let (w, rd, rn, rm) = three(&ops)?;
-            let cssc = CpuFeatures { cssc: true }.cssc().ok_or("no CSSC token")?;
+            let cssc = CpuFeatures { cssc: true, ..CpuFeatures::BASELINE }.cssc().ok_or("no CSSC token")?;
             let op = if mnemonic == "smin" {
                 DataReg::Smin(cssc)
             } else {

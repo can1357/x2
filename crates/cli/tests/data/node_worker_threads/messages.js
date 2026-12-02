@@ -17,8 +17,10 @@ if (isMainThread) {
 		parentPort.postMessage({ echo: value, threadId: threadId > 0, isMainThread });
 	});
 } else if (workerData.mode === "transfer") {
-	parentPort.once("message", (buffer) => {
-		const bytes = new Uint8Array(buffer);
+	parentPort.once("message", ({buffer, bytes, tail}) => {
+		if (bytes.buffer !== buffer || tail.buffer !== buffer || tail.byteOffset !== 2 || tail[0] !== 3) {
+			throw new Error("worker transfer lost the shared view backing");
+		}
 		let sum = 0;
 		for (const byte of bytes) sum += byte;
 		const reply = new ArrayBuffer(4);
@@ -88,11 +90,14 @@ async function main() {
 		throw new Error(`worker message order: ${getterCalls} ${order}`);
 	}
 
-	const source = new ArrayBuffer(8);
-	new Uint8Array(source).set([1, 2, 3, 4, 5, 6, 7, 8]);
+	const bytes = new Uint8Array(8);
+	bytes.set([1, 2, 3, 4, 5, 6, 7, 8]);
+	const tail = bytes.subarray(2);
+	const source = tail.buffer;
 	const moved = await run({ mode: "transfer" }, {}, (worker, value, events) => {
 		if (value === undefined) {
-			worker.postMessage(source, [source]);
+			worker.postMessage({buffer: source, bytes, tail}, [source]);
+			if (bytes.length !== 0 || tail.length !== 0) throw new Error("worker transfer did not detach views");
 			events.push(`sent ${source.byteLength} ${source.detached}`);
 		} else {
 			events.push(`reply ${value.constructor.name} ${[...new Uint8Array(value)]}`);

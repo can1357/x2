@@ -260,7 +260,6 @@ pub fn lifetime(buf: &IrBuf, ins: IrIns, loc: Loc) -> Life {
             | Field::StrLength
             | Field::StrData
             | Field::FrozenKeyFilter
-            | Field::JsTaCell
             | Field::JsTaByteOffset
             | Field::JsTaLength
             | Field::JsTaByteEnd => Life::Immutable,
@@ -860,6 +859,13 @@ pub fn alias_in(buf: &IrBuf, a: Loc, b: Loc, at: Option<IrRef>, memo: Option<&mu
             if ra != Region::Unknown && rb != Region::Unknown && ra != rb {
                 return Alias::No;
             }
+            // A raw address inside a named heap object, including a compact dict's embedded
+            // table, cannot overlap the realm. Leave its aliasing with other memory unchanged.
+            if (ra == Region::RealmRandomState && heap_field_base(buf, bb))
+                || (rb == Region::RealmRandomState && heap_field_base(buf, ba))
+            {
+                return Alias::No;
+            }
             if ra == Region::ByteBuffer
                 && rb == Region::ByteBuffer
                 && at.is_some_and(|at| elements_apart(buf, pa, pb, at))
@@ -939,6 +945,8 @@ enum Region {
     /// instance inline value and no item of a known array lives in. A field may be the
     /// object's own.
     NativePayload,
+    /// The GIL-protected xorshift words named by `FREF realm realm.random_state`.
+    RealmRandomState,
     /// Anything else, including the heap.
     Unknown,
 }
@@ -949,6 +957,9 @@ fn region(buf: &IrBuf, base: IrRef) -> Region {
         return Region::Frame;
     }
     let ins = buf.ins(base);
+    if realm_random_addr(buf, base) {
+        return Region::RealmRandomState;
+    }
     let str_data = |r: IrRef| {
         !r.is_const() && buf.op(r) == IrOp::FREF && buf.ins(r).op2 == Field::StrData as u16
     };
@@ -991,6 +1002,16 @@ fn region(buf: &IrBuf, base: IrRef) -> Region {
     } else {
         Region::Unknown
     }
+}
+
+/// Whether the pointer is one of the realm's two named, non-heap xorshift words.
+pub(super) fn realm_random_addr(buf: &IrBuf, ptr: IrRef) -> bool {
+    let (base, offset) = raw_parts(buf, ptr);
+    if base < IrRef::FIRST || !matches!(offset, Some(0 | 8)) {
+        return false;
+    }
+    let ins = buf.ins(base);
+    ins.op() == IrOp::FREF && ins.op2 == Field::RealmRandomState as u16
 }
 
 /// Whether `base` is `FLOAD c backing.data`, or `ADD`s of it at any offsets.
@@ -1040,12 +1061,22 @@ fn raw_parts(buf: &IrBuf, ptr: IrRef) -> (IrRef, Option<i64>) {
     }
 }
 
+/// Whether a raw base was formed from a field of an actual GC object.
+fn heap_field_base(buf: &IrBuf, base: IrRef) -> bool {
+    if base.is_const() {
+        return false;
+    }
+    let ins = buf.ins(base);
+    ins.op() == IrOp::FREF && buf.ty(ins.ref1()).base().is_heap()
+}
+
 /// Whether `loc` is memory inside a heap object: a field, an inline value, or an item of a
 /// known heap array (tuple items, a list buffer, a generator image, dict entries), which never
 /// overlaps the value stack.
 fn heap_loc(buf: &IrBuf, loc: Loc) -> bool {
     match loc {
-        Loc::Field { .. } | Loc::Inline { .. } => true,
+        Loc::Field { field, .. } => field != Field::RealmRandomState,
+        Loc::Inline { .. } => true,
         Loc::Item { base, .. } => items_owner(buf, base).is_some(),
         Loc::Raw { .. } => false,
     }
@@ -1102,6 +1133,7 @@ fn kills(calls: &[CallInfo], life: Life, ins: IrIns, spared: Effects) -> bool {
         Life::Thread => op.is_call_point(),
         Life::Version | Life::Mutable => match op {
             IrOp::CALLG => true,
+            op if op.is_atomic() => !spared.contains(Effects::STORE_BUFFER),
             IrOp::CALLS => {
                 let e = effects(calls, ins.op2);
                 let confined = e.0 & spared.0 != 0;
@@ -1127,7 +1159,22 @@ fn spared_by(buf: &IrBuf, loc: Loc) -> Effects {
     if !table_memory(buf, loc) {
         spared = spared.with(Effects::STORE_TABLE);
     }
+    if !buffer_memory(buf, loc) {
+        spared = spared.with(Effects::STORE_BUFFER);
+    }
     spared
+}
+
+/// Whether `loc` may alias a buffer's bytes, through any view or an unknown pointer.
+fn buffer_memory(buf: &IrBuf, loc: Loc) -> bool {
+    match loc {
+        Loc::Field { .. } | Loc::Inline { .. } => false,
+        Loc::Item { base, .. } => items_owner(buf, base).is_none(),
+        Loc::Raw { ptr, .. } => matches!(
+            region(buf, raw_parts(buf, ptr).0),
+            Region::Unknown | Region::ByteBuffer
+        ),
+    }
 }
 
 /// Whether `loc` may be JS collection memory (`Effects::STORE_TABLE`): a native payload the
@@ -1341,7 +1388,7 @@ pub fn alias_blockers(buf: &IrBuf, calls: &[CallInfo], ins: IrIns) -> Vec<(IrRef
             }
         } else if op == ins.op() && other.op1 == ins.op1 && other.op2 == ins.op2 {
             return pairs;
-        } else if op.is_call_point() && kills(calls, life, other, spared) {
+        } else if (op.is_call_point() || op.is_atomic()) && kills(calls, life, other, spared) {
             return Vec::new();
         }
     }
@@ -1353,9 +1400,11 @@ const CALL_POINTS: &[IrOp] = opcodes_where!(op => op.is_call_point());
 // The calls that may end a version or mutable value (`kills`).
 const WRITING_CALLS: &[IrOp] = &[IrOp::CALLS, IrOp::CALLG];
 
-/// The most opcodes a search for an earlier access merges: the call points, four stores,
+// A sequentially consistent access orders even an ordinary read or write of aliased bytes.
+const ATOMICS: &[IrOp] = opcodes_where!(op => op.is_atomic());
+/// The most opcodes a search merges: the call points, atomic accesses, four scalar stores,
 /// `LREV` and the load's own opcode.
-const MAX_WALKED: usize = CALL_POINTS.len() + 6;
+const MAX_WALKED: usize = CALL_POINTS.len() + ATOMICS.len() + 6;
 
 /// The instructions a search for an earlier access to `loc` (a load `load` with lifetime
 /// `life`) must act on, between `floor` and `start` (both exclusive), newest first.
@@ -1394,7 +1443,12 @@ impl Events {
             Life::Version | Life::Mutable => WRITING_CALLS,
         };
         let lrev: &[IrOp] = if list_item_memory(buf, loc) { &[IrOp::LREV] } else { &[] };
-        for &op in stores.iter().chain(calls).chain(lrev) {
+        let atomics = if matches!(life, Life::Version | Life::Mutable) && buffer_memory(buf, loc) {
+            ATOMICS
+        } else {
+            &[]
+        };
+        for &op in stores.iter().chain(calls).chain(lrev).chain(atomics) {
             if op != load {
                 events.push(buf, op, start);
             }
@@ -1518,7 +1572,7 @@ pub fn forward_load(
             if value.is_some() || value_memory {
                 return Ok(value);
             }
-        } else if op.is_call_point()
+        } else if (op.is_call_point() || op.is_atomic())
             && kills(calls, life, other, *spared.get_or_insert_with(|| spared_by(buf, loc)))
         {
             return Ok(None);
@@ -1603,11 +1657,48 @@ pub fn forward_load(
             obj,
             field: Field::HdrType,
         } if obj == floor
-            && matches!(buf.op(obj), IrOp::NEWOBJ | IrOp::NEWBIGINT | IrOp::NEWCELL)
+            && matches!(buf.op(obj), IrOp::NEWOBJ | IrOp::NEWBIGINT | IrOp::NEWCELL | IrOp::NEWTYPED | IrOp::NEWSTRJOIN)
             && buf.op(buf.ins(obj).ref1()) == IrOp::KOBJ =>
         {
             let class = buf.payload(buf.ins(obj).ref1());
             let k = buf.kptr(class)?;
+            adapt(buf, ins, value_memory, k)
+        }
+        Loc::Field { obj, field: Field::StrLength | Field::StrUtf16Back }
+            if obj == floor && buf.op(obj) == IrOp::NEWSTRJOIN =>
+        {
+            let k = if matches!(loc, Loc::Field { field: Field::StrLength, .. }) {
+                buf.ki64(i64::from(buf.ins(obj).op2 & 0xFF))?
+            } else {
+                buf.k32(IrType::U32, 0)?
+            };
+            adapt(buf, ins, value_memory, k)
+        }
+        Loc::Field {
+            obj, field: Field::JsTaLength | Field::JsTaByteOffset | Field::JsTaByteEnd,
+        } if obj == floor && buf.op(obj) == IrOp::NEWTYPED => {
+            let spec = buf.ins(obj).op2;
+            let count = i64::from(spec as u8);
+            let kind = vm::js_runtime::buffers::ElemKind::from_tag((spec >> 8) as u8)
+                .expect("verified typed-array kind");
+            let value = match loc {
+                Loc::Field { field: Field::JsTaLength, .. } => count,
+                Loc::Field { field: Field::JsTaByteEnd, .. } => count << kind.shift(),
+                _ => 0,
+            };
+            let k = buf.ki64(value)?;
+            adapt(buf, ins, value_memory, k)
+        }
+        Loc::Field { obj, field: Field::JsTaFlags }
+            if obj == floor && buf.op(obj) == IrOp::NEWTYPED =>
+        {
+            let k = buf.k32(IrType::U8, 0)?;
+            adapt(buf, ins, value_memory, k)
+        }
+        Loc::Field { obj, field: Field::JsTaBuffer | Field::JsTaExpandos }
+            if obj == floor && buf.op(obj) == IrOp::NEWTYPED =>
+        {
+            let k = buf.kval(abi::Value::UNDEFINED.to_bits())?;
             adapt(buf, ins, value_memory, k)
         }
         // A fresh instance's inline slots below its count are bound to `None`; any other
@@ -1816,7 +1907,9 @@ pub fn eliminate_store(
     calls: &[CallInfo],
     ins: IrIns,
 ) -> Result<StoreAction, IrError> {
-    if buf.regsp_mode() {
+    // Atomic memory is disjoint from ordinary IR memory and its writes may be observed
+    // by other threads, even when overwritten without an intervening read on this trace.
+    if buf.regsp_mode() || ins.op() == IrOp::XASTORE {
         return Ok(StoreAction::Emit);
     }
     let Some(loc) = store_loc(buf, ins) else {
@@ -1898,7 +1991,7 @@ pub fn eliminate_store(
                 }
                 Alias::Must => return Ok(earlier_store(buf, ins, loc, r, other, value)),
             }
-        } else if matches!(op, IrOp::CALLS | IrOp::CALLG)
+        } else if (matches!(op, IrOp::CALLS | IrOp::CALLG) || op.is_atomic())
             && kills(calls, Life::Mutable, other, spared)
         {
             return Ok(StoreAction::Emit);

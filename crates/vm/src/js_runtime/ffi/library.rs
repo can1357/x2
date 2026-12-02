@@ -99,7 +99,7 @@ fn invoke(rt: &mut Rt, target: &SymbolTarget, args: &[Value]) -> PyResult<Value>
     let slots = &mut slots[..signature.args.len()];
     for (index, &ty) in signature.args.iter().enumerate() {
         let value = argument(args, index);
-        slots[index] = if let Some(slot) = convert::span_slot(ty, value) {
+        slots[index] = if let Some(slot) = convert::span_slot(rt, ty, value)? {
             arena.track(index, ty, value);
             slot
         } else {

@@ -78,15 +78,16 @@ export class TextEncoder {
 		return "utf-8";
 	}
 
-	encode(input: unknown = ""): Uint8Array {
-		return codec.encodeUtf8(String(input));
+	encode(input?: unknown): Uint8Array {
+		const text = typeof input === "string" ? input : input === undefined ? "" : `${input}`;
+		return codec.encodeUtf8(text);
 	}
 
 	encodeInto(source: string, destination: Uint8Array): { read: number; written: number } {
-		const text = String(source);
-		if (!(destination instanceof Uint8Array)) throw invalidArgType("dest", "a Uint8Array", destination);
-		const [read, written] = codec.encodeUtf8Into(text, destination, 0);
-		return { read, written };
+		const text = typeof source === "string" ? source : `${source}`;
+		if (!ArrayBuffer.isView(destination)) throw new TypeError("Expected Uint8Array");
+		const counts = codec.encodeUtf8Into(text, destination, 0);
+		return { read: counts[0], written: counts[1] };
 	}
 
 	get [Symbol.toStringTag](): string {
@@ -126,14 +127,17 @@ export class TextDecoder {
 		return this.#ignoreBOM;
 	}
 
-	decode(input?: unknown, options: { stream?: boolean } = {}): string {
+	decode(input: unknown = undefined, options?: { stream?: boolean }): string {
 		const source = ArrayBuffer.isView(input) || input instanceof ArrayBuffer || input instanceof SharedArrayBuffer;
 		if (input !== undefined && !source) {
 			throw invalidArgType("input", ["an instance of ArrayBuffer", "an instance of ArrayBufferView"], input);
 		}
-		const stream = Boolean(options?.stream);
+		const stream = !!options?.stream;
 		let data: Dynamic = input === undefined ? new Uint8Array(0) : input;
 		const pending = this.#pending;
+		if (!stream && pending === null && !this.#started && !this.#fatal && this.#encoding === "utf-8") {
+			return codec.decodeUtf8(data, 0, undefined, false, !this.#ignoreBOM);
+		}
 		if (pending !== null) {
 			const view = byteView(data);
 			const joined = new Uint8Array(pending.length + view.length);
@@ -208,9 +212,8 @@ export class TextDecoder {
 			default: {
 				const decode = this.#encoding === "utf-16be" ? codec.decodeUtf16be : codec.decodeUtf16le;
 				const odd = end % 2 === 1;
-				let text: string = decode(data, 0, end, !this.#fatal);
+				const text: string = decode(data, 0, end, !this.#fatal);
 				if (this.#fatal && (odd || hasLoneSurrogate(text))) throw this.#invalid();
-				if (odd) text += "\ufffd";
 				return text;
 			}
 		}

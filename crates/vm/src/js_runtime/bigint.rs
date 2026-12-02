@@ -26,7 +26,7 @@ use crate::registry::StateKey;
 const MAX_BITS: u64 = 1 << 30;
 
 /// `BigInt.prototype`.
-static JS_BIGINT_PROTO_KEY: StateKey = StateKey::new("js.BigInt.prototype");
+pub(super) static JS_BIGINT_PROTO_KEY: StateKey = StateKey::new("js.BigInt.prototype");
 
 /// Integer-kernel operand of a JS BigInt. Normalize immediate-range operands: the fast
 /// comparison and machine-word kernels rely on these being unboxed. Larger operands keep
@@ -57,6 +57,12 @@ fn output(rt: &mut Rt) -> PyResult<int::Output> {
 /// Converts an integer into the interpreter's distinct JavaScript primitive.
 pub(super) fn from_int(rt: &mut Rt, value: Value) -> PyResult<Value> {
     output(rt)?.convert(rt, value)
+}
+
+/// Packs an integer into a JS BigInt without an intermediate Python int.
+#[inline]
+pub(super) fn from_i128(rt: &mut Rt, value: i128) -> PyResult<Value> {
+    output(rt)?.word(rt, value)
 }
 
 pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
@@ -129,8 +135,11 @@ pub(super) fn mixed_operands(op: u32) -> &'static str {
 const NO_UNSIGNED_SHIFT: &str = "BigInt does not support >>> operator";
 
 /// `thisBigIntValue` of a `BigInt.prototype` method.
-fn this_integer(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    integer(this).ok_or_else(|| type_error(rt, THIS_BIGINT))
+fn this_bigint(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if integer(this).is_some() {
+        return Ok(this);
+    }
+    super::globals::bigint_object_data(rt, this).ok_or_else(|| type_error(rt, THIS_BIGINT))
 }
 
 fn parse(text: &str) -> Option<BigInt> {
@@ -187,6 +196,15 @@ fn convert(rt: &mut Rt, value: Value, allow_number: bool) -> PyResult<Value> {
     Err(type_error(rt, TO_BIGINT_TYPE))
 }
 
+/// `ToBigInt`: preserve an existing BigInt and reject Numbers.
+pub(super) fn to_bigint(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    if integer(value).is_some() {
+        return Ok(value);
+    }
+    let n = convert(rt, value, false)?;
+    from_int(rt, n)
+}
+
 fn construct(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = arg(args, 0);
     if integer(value).is_some() {
@@ -222,7 +240,8 @@ fn repr(rt: &mut Rt, value: Value) -> PyResult<Value> {
 
 /// `BigInt.prototype.toString(radix)`.
 fn to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let n = this_integer(rt, args[0])?;
+    let this = this_bigint(rt, args[0])?;
+    let n = integer(this).expect("thisBigIntValue returns a BigInt");
     let radix = match arg(args, 1) {
         value if value.is_undefined() => 10,
         value => {
@@ -248,17 +267,13 @@ fn to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 /// formatting with an `Intl.NumberFormat` (the cached one of the last locale string when only
 /// a locale string is given).
 fn to_locale_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let this = args[0];
-    if integer(this).is_none() {
-        return Err(type_error(rt, THIS_BIGINT));
-    }
+    let this = this_bigint(rt, args[0])?;
     super::intl::call_export(rt, "internal:intl/number-format", "bigIntToLocaleString", &[this, arg(args, 1), arg(args, 2)])
 }
 
 /// `BigInt.prototype.valueOf`.
 fn value_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    this_integer(rt, args[0])?;
-    Ok(args[0])
+    this_bigint(rt, args[0])
 }
 
 fn truth(rt: &mut Rt, value: Value) -> PyResult<Value> {

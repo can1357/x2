@@ -1,6 +1,6 @@
 // Bun’s non-cryptographic content hashes. All multibyte words are little-endian.
 import * as binascii from "py:binascii";
-import { wyhash as nativeWyhash } from "internal:runtime";
+import { hash as nativeHash, wyhash } from "internal:runtime";
 import { blobBytesSync, blobInternal } from "internal:blob";
 import { ObjectAssign } from "internal:primordials";
 
@@ -24,10 +24,6 @@ function seed64(value: unknown): bigint {
     if (typeof value !== "number" || Number.isNaN(value) || value === -Infinity) return 0n;
     if (value >= 2 ** 64) return MASK;
     return BigInt(Math.trunc(value)) & MASK;
-}
-
-function wyhash(input: unknown, seed: unknown = 0): bigint {
-    return nativeWyhash(typeof input === "string" ? input : bytesOf(input), seed64(seed));
 }
 
 const P1 = 0x9e3779b185ebca87n, P2 = 0xc2b2ae3d27d4eb4fn, P3 = 0x165667b19e3779f9n;
@@ -104,11 +100,11 @@ function xxHash32(input: unknown, seed: unknown = 0): number {
     return (h ^ (h >>> 16)) >>> 0;
 }
 
+type Wyhash = (input: unknown, seed?: unknown) => bigint;
+
 /** Content hashes used for cache keys and file checksums. The default is seeded wyhash. */
-export const hash = ObjectAssign(function hash(input: unknown, seed: unknown = 0): bigint {
-    return wyhash(input, seed);
-}, {
-    wyhash, xxHash32, xxHash64,
+export const hash = ObjectAssign(nativeHash as Wyhash, {
+    wyhash: wyhash as Wyhash, xxHash32, xxHash64,
     crc32(input: unknown, seed: unknown = 0): number {
         return binascii.crc32(bytesOf(input), Number(seed64(seed) & 0xffffffffn));
     },

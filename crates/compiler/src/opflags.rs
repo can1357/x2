@@ -321,8 +321,10 @@ pub const JS_UNARY_TONUMERIC: u32 = 7;
 pub const JS_UNARY_INC: u32 = 8;
 /// `JS_UNARY` C: `ToNumeric` followed by a decrement of the same numeric type.
 pub const JS_UNARY_DEC: u32 = 9;
+/// Binds the ordinary `this` of a non-strict function in place (`A == B`).
+pub const JS_UNARY_SLOPPY_THIS: u32 = 10;
 /// Largest valid `JS_UNARY` C.
-pub const JS_UNARY_MAX: u32 = JS_UNARY_DEC;
+pub const JS_UNARY_MAX: u32 = JS_UNARY_SLOPPY_THIS;
 
 /// `JS_BR_TRUTHY` B: jump when `R[A]` is falsy.
 pub const JS_BR_IF_FALSE: u32 = 0;

@@ -10,6 +10,14 @@ use crate::ir::ops::conv_mode;
 use crate::ir::{IrOp, IrRef, IrType};
 use crate::record::{access, join};
 
+/// Fetch the cached character after guarding that the integer is a Latin-1 code unit.
+pub(super) fn byte_character(rec: &mut Recorder, int: IrRef) -> RecResult<IrRef> {
+    let unit = rec.emit(IrOp::CONV, IrType::I64, int.0, conv_mode(IrType::INT, IrType::I64))?;
+    let limit = rec.ki64(256)?;
+    rec.guard(IrOp::ABC, limit, unit)?;
+    access::cached_latin1_char(rec, unit)
+}
+
 pub(super) fn lower(
     rec: &mut Recorder,
     kind: Intrinsic,
@@ -23,10 +31,7 @@ pub(super) fn lower(
             if rec.ty(int) != IrType::INT {
                 return Ok(None);
             }
-            let unit = rec.emit(IrOp::CONV, IrType::I64, int.0, conv_mode(IrType::INT, IrType::I64))?;
-            let limit = rec.ki64(256)?;
-            rec.guard(IrOp::ABC, limit, unit)?;
-            access::cached_latin1_char(rec, unit).map(Some)
+            byte_character(rec, int).map(Some)
         }
         Intrinsic::StringAt => {
             let Some(text) = Gc::<Str>::exact(value) else { return Ok(None) };

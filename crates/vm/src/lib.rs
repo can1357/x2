@@ -53,6 +53,7 @@
 //! ```
 // `likely`/`unlikely` mark rare conditions that have no block of their own for `cold_path`.
 #![feature(likely_unlikely)]
+#![feature(portable_simd)]
 #![feature(explicit_tail_calls)]
 #![cfg_attr(not(target_family = "wasm"), feature(rust_preserve_none_cc))]
 #![expect(

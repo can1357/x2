@@ -99,6 +99,8 @@ impl Str {
     /// Byte offset of the state word (`u32`; bits 0-2 the unit width, 1, 2 or 4), for
     /// compiled code.
     pub const STATE_OFFSET: usize = core::mem::offset_of!(Self, state);
+    /// State bit set for ASCII strings, for compiled byte kernels.
+    pub const ASCII_FLAG: u32 = ASCII;
     /// Byte offset of the simple UTF-16 layout word; see [`Self::utf16_back()`].
     pub const UTF16_BACK_OFFSET: usize = core::mem::offset_of!(Self, utf16_back);
     /// A cache miss (also used for multiple astrals and unrepresentable distances).
@@ -572,7 +574,7 @@ fn unfilled_with_width(rt: &mut Rt, length: usize, width: usize, ascii: bool) ->
     let ty = rt.ty(BuiltinType::Str);
     // SAFETY: the collector reads only `length` and `state`, written below before anything
     // can allocate; the payload is written by the caller before the string is published.
-    let text = unsafe { rt.alloc_uninit::<Str>(ty, size)? };
+    let text = unsafe { rt.alloc_uninit_fields::<Str, 0>(ty, size)? };
     init_fields(text, length, width, ascii);
     clear_utf16_index(text);
     // SAFETY: the terminator unit lies within the allocation sized above, aligned for its
@@ -615,6 +617,7 @@ fn storage_size(rt: &mut Rt, length: usize, width: usize) -> PyResult<usize> {
 
 /// Writes the fields of a fresh string in place, without reading the possibly uncleared
 /// old bytes.
+#[inline(always)]
 fn init_fields(text: Gc<Str>, length: usize, width: usize, ascii: bool) {
     let fields = text.as_ptr();
     let state = width as u32 | if ascii { ASCII } else { 0 };
@@ -720,6 +723,11 @@ fn from_bmp(rt: &mut Rt, points: &[u16], maximum: u32) -> PyResult<Value> {
     Ok(result.value(rt))
 }
 
+/// Construct from BMP code points without joining surrogate halves.
+pub fn from_bmp_code_points(rt: &mut Rt, units: &[u16]) -> PyResult<Value> {
+    from_bmp(rt, units, u32::from(units.iter().copied().max().unwrap_or(0)))
+}
+
 /// Decode contiguous UTF-16 input. A BMP-only slice may already have the
 /// destination's representation; keep lone halves, and decode actual pairs.
 pub fn from_utf16_slice(rt: &mut Rt, units: &[u16]) -> PyResult<Value> {
@@ -796,6 +804,61 @@ pub fn from_sized_code_points(
         let cp = points.next().expect("short code-point stream");
         assert!(cp <= maximum);
         write_point(text, index, cp);
+    }
+    Ok(text.value(rt))
+}
+
+/// Copy selected source ranges and optional following code points into one compact string.
+///
+/// # Safety
+/// `pieces` must describe exactly `length` code points, all at most `maximum`.
+/// `single_astral`, if given, is the position of the sole astral point in the result.
+/// The source is rooted across the allocation.
+#[inline]
+pub unsafe fn from_sized_spans(
+    rt: &mut Rt,
+    source: Gc<Str>,
+    length: usize,
+    maximum: u32,
+    single_astral: Option<usize>,
+    pieces: &[(core::ops::Range<usize>, Option<u32>)],
+) -> PyResult<Value> {
+    if length <= 1 {
+        let cp = pieces.iter().find_map(|(range, following)| {
+            if range.is_empty() { *following } else { Some(code_point_at(source, range.start)) }
+        });
+        return match cp {
+            Some(cp) => from_known(rt, &[cp], cp),
+            None => from_known(rt, &[], 0),
+        };
+    }
+    let text = unfilled_allocation(rt, length, maximum)?;
+    let width = text.width();
+    let same_width = width == source.width();
+    let data = source.payload();
+    let output = text.payload().cast_mut();
+    let mut at = 0;
+    for (range, following) in pieces {
+        if !range.is_empty() {
+            if same_width {
+                // SAFETY: the source range and destination span are in bounds by the
+                // caller's contract. The new allocation cannot alias the source.
+                unsafe { copy_bytes(data.add(range.start * width), output.add(at * width), range.len() * width) };
+            } else {
+                convert_range(text, at, source, range.start, range.len());
+            }
+            at += range.len();
+        }
+        if let Some(cp) = *following {
+            write_point(text, at, cp);
+            at += 1;
+        }
+    }
+    debug_assert_eq!(at, length);
+    if let Some(astral) = single_astral
+        && let Ok(back) = u32::try_from(length - astral)
+    {
+        text.utf16_back.store(back, Relaxed);
     }
     Ok(text.value(rt))
 }
@@ -1131,15 +1194,18 @@ unsafe fn write_narrow_utf8(data: *mut u8, length: usize, bytes: &[u8]) {
     }
 }
 
-/// The units of `units` from U+0080 (two UTF-8 bytes each), counted eight at a time.
+/// The units of `units` from U+0080 (two UTF-8 bytes each).
 fn high_units(units: &[u8]) -> usize {
-    let (words, rest) = units.as_chunks::<8>();
+    use core::simd::{Simd, num::SimdUint};
+    let (vectors, tail) = units.as_chunks::<32>();
+    let (words, rest) = tail.as_chunks::<8>();
     let mut count = rest.iter().filter(|&&unit| unit >= 0x80).count();
     for word in words {
         let high = u64::from_le_bytes(*word) & HIGH_BITS;
-        if high != 0 {
-            count += ((high >> 7).wrapping_mul(0x0101_0101_0101_0101) >> 56) as usize;
-        }
+        count += ((high >> 7).wrapping_mul(0x0101_0101_0101_0101) >> 56) as usize;
+    }
+    for vector in vectors {
+        count += usize::from((Simd::from_array(*vector) >> Simd::splat(7)).reduce_sum());
     }
     count
 }
@@ -1476,6 +1542,24 @@ pub unsafe fn from_latin1_fill(
         ascii
     );
     Ok(text.value(rt))
+}
+
+/// Fill a fresh string with the same code-unit width and ASCII status as `source`.
+///
+/// # Safety
+/// `fill` must initialize exactly `length` units without allocating on this runtime.
+/// It must leave the representation canonical: the widest code point must keep
+/// the source's width and ASCII status.
+#[inline]
+pub unsafe fn from_same_width_fill(
+    rt: &mut Rt,
+    source: Gc<Str>,
+    length: usize,
+    fill: impl FnOnce(*mut u8),
+) -> PyResult<Value> {
+    let text = unfilled_with_width(rt, length, source.width(), is_ascii(source))?;
+    fill(text.payload().cast_mut());
+    Ok(fresh_value(text))
 }
 
 /// Copies code points `start..end` of `source` to offset `at` of a fresh, unpublished
@@ -1899,6 +1983,52 @@ pub fn compare(left: Gc<Str>, right: Gc<Str>) -> Ordering {
     code_points(left).cmp(code_points(right))
 }
 
+/// Compare exact JavaScript strings in ECMAScript's UTF-16 code-unit order.
+#[inline]
+pub fn compare_utf16(left: Gc<Str>, right: Gc<Str>) -> Ordering {
+    if left.width() <= 2 && right.width() <= 2 {
+        return compare(left, right);
+    }
+    utf16::units(left).cmp(utf16::units(right))
+}
+
+/// Compare a concatenation of exact strings with `other` without allocating.
+///
+/// Equality uses the representation an ordinary join would publish; ordering uses
+/// UTF-16 units. In equality mode, only `Ordering::Equal` is meaningful.
+#[inline]
+pub fn compare_concat_utf16(parts: &[Gc<Str>], other: Gc<Str>, equality: bool) -> Ordering {
+    if let Some(mut remaining) = other.narrow()
+        && parts.iter().all(|text| text.width() == 1)
+    {
+        for &part in parts {
+            let bytes = part.narrow().expect("width-1 piece");
+            let n = remaining.len().min(bytes.len());
+            let order = bytes[..n].cmp(&remaining[..n]);
+            if !order.is_eq() { return order; }
+            if bytes.len() > n { return Ordering::Greater; }
+            remaining = &remaining[n..];
+        }
+        return 0.cmp(&remaining.len());
+    }
+    if !equality {
+        return parts.iter().copied().flat_map(utf16::units).cmp(utf16::units(other));
+    }
+    let parts = || parts.iter().copied().filter(|&text| len(text) != 0);
+    let points = parts().flat_map(code_points);
+    if sequence_joins_surrogates(parts()) {
+        return if other.width() == 4 {
+            decode_points(points).cmp(code_points(other))
+        } else {
+            Ordering::Greater
+        };
+    }
+    match parts().map(|text| text.width()).max().unwrap_or(1).cmp(&other.width()) {
+        Ordering::Equal => points.cmp(code_points(other)),
+        different => different,
+    }
+}
+
 /// Whether `point` is a high (leading) surrogate.
 const fn is_high_surrogate(point: u32) -> bool {
     matches!(point, 0xD800..=0xDBFF)
@@ -1907,6 +2037,19 @@ const fn is_high_surrogate(point: u32) -> bool {
 /// Whether `point` is a low (trailing) surrogate.
 const fn is_low_surrogate(point: u32) -> bool {
     matches!(point, 0xDC00..=0xDFFF)
+}
+
+/// Whether no adjacent stored surrogate halves still need decoding. A string supplied
+/// by Python can contain both halves as separate code points.
+#[inline]
+pub fn utf16_decoded(text: Gc<Str>) -> bool {
+    if text.width() == 1 || len(text) < 2 { return true; }
+    let mut previous = false;
+    for point in code_points(text) {
+        if previous && is_low_surrogate(point) { return false; }
+        previous = is_high_surrogate(point);
+    }
+    true
 }
 
 /// Whether JavaScript's concatenation of `left` then `right` forms a surrogate pair across
@@ -1943,7 +2086,11 @@ fn sequence_joins_surrogates(parts: impl Iterator<Item = Gc<Str>>) -> bool {
 /// Code points as UTF-16 decoding sees them. A stored astral point is already decoded,
 /// but a Python string can also store the two halves next to each other.
 fn decoded_points(text: Gc<Str>) -> impl Iterator<Item = u32> {
-    let mut points = code_points(text).peekable();
+    decode_points(code_points(text))
+}
+
+fn decode_points(points: impl Iterator<Item = u32>) -> impl Iterator<Item = u32> {
+    let mut points = points.peekable();
     std::iter::from_fn(move || {
         let high = points.next()?;
         if is_high_surrogate(high)
@@ -2122,9 +2269,19 @@ pub fn try_join_utf16(rt: &mut Rt, separator: Gc<Str>, parts: &[Value]) -> Optio
 ///
 /// # Errors
 /// As [`concat`].
+#[inline]
 pub fn concat_utf16(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>) -> PyResult<Value> {
+    let state = left.state.get() | right.state.get();
+    if state & WIDE == 0 {
+        return concat_narrow(rt, left, right);
+    }
+    concat_wide_utf16(rt, left, right)
+}
+
+#[inline(never)]
+fn concat_wide_utf16(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>) -> PyResult<Value> {
     if !joins_surrogates(left, right) {
-        return concat(rt, left, right);
+        return concat_wide(rt, left, right);
     }
     let parts = [left.value(rt), right.value(rt)];
     concat_utf16_parts(rt, &parts)
@@ -2144,22 +2301,136 @@ pub fn append_utf16_substring(
 }
 
 /// Concatenate into a new exact string with known canonical width.
+#[inline]
 pub fn concat(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>) -> PyResult<Value> {
+    if (left.state.get() | right.state.get()) & WIDE == 0 {
+        return concat_narrow(rt, left, right);
+    }
+    concat_wide(rt, left, right)
+}
+
+#[inline(always)]
+fn concat_narrow(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>) -> PyResult<Value> {
+    let (a, b) = (len(left), len(right));
+    if a == 0 {
+        return exact(rt, right);
+    }
+    if b == 0 {
+        return exact(rt, left);
+    }
+    let ls = left.state.get();
+    let ascii = ls & right.state.get() & ASCII != 0;
+    let length = joined_length(rt, a, b)?;
+    if ls & Str::PREFIX_FLAG != 0 && b <= a
+        && let Some(result) = accumulate::reuse_narrow(rt, left, right, length, ascii)
+    {
+        return result;
+    }
+    if appends_in_place(left, b) {
+        return grow_narrow_concat(rt, left, right, length, ascii);
+    }
+    let result = unfilled_with_width(rt, length, 1, ascii)?;
+    result.state.set(result.state.get() | CONCAT);
+    copy_narrow_at(result, 0, left);
+    copy_narrow_at(result, a, right);
+    Ok(fresh_value(result))
+}
+
+#[cold]
+#[inline(never)]
+fn grow_narrow_concat(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>, length: usize, ascii: bool) -> PyResult<Value> {
+    accumulate::append(rt, left, length, if ascii { 127 } else { 255 },
+        |result, at| copy_narrow_at(result, at, right))
+}
+
+#[inline(never)]
+fn concat_wide(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>) -> PyResult<Value> {
     if len(left) == 0 {
         return exact(rt, right);
     }
     if len(right) == 0 {
         return exact(rt, left);
     }
-    if !appends_in_place(left, len(right))
-        && let Some(joined) = narrow_join(rt, [left, right])
-    {
-        return joined.map(|result| {
-            result.state.set(result.state.get() | CONCAT);
-            fresh_value(result)
-        });
-    }
     concat_tail(rt, left, len(right), maximum_for(right), |result, at| copy_into(result, at, right))
+}
+
+/// Largest width-1 join whose complete byte payload and terminator fit in five words.
+pub const INLINE_JOIN_LIMIT: usize = 39;
+
+/// Length and ASCII flag of an inline JIT join.
+pub const fn inline_join_spec(length: usize, ascii: bool) -> Option<u16> {
+    if length < 2 || length > INLINE_JOIN_LIMIT { return None; }
+    Some(length as u16 | if ascii { 0x100 } else { 0 })
+}
+
+/// The size, initial metadata and padded payload length of an inline JIT join.
+pub const fn inline_join_layout(spec: u16) -> Option<(usize, u64, u16)> {
+    let n = (spec & 0xFF) as usize;
+    let ascii = spec & 0x100 != 0;
+    if spec & !0x1FF != 0 || inline_join_spec(n, ascii).is_none() {
+        return None;
+    }
+    let state = 1 | if ascii { ASCII as u64 } else { 0 };
+    Some((Str::DATA_OFFSET + n + 1, state, (n + 1).div_ceil(8) as u16))
+}
+
+/// Allocate a private, zero-filled inline join for a refill or exit reconstruction.
+/// Each payload word is replaced before publication.
+pub fn alloc_inline_join(rt: &mut Rt, spec: u16) -> PyResult<Value> {
+    let Some((size, _, words)) = inline_join_layout(spec) else {
+        return Err(rt.raise(Exc::SystemError, "invalid inline string join"));
+    };
+    let length = usize::from(spec & 0xFF);
+    let ty = rt.ty(BuiltinType::Str);
+    // SAFETY: the exact type has no instance fields or release hook. Its metadata and
+    // payload are fully initialized before any subsequent safepoint.
+    let text = unsafe { rt.alloc_uninit_unreleased::<Str>(ty, size)? };
+    init_fields(text, length, 1, spec & 0x100 != 0);
+    // SAFETY: this unpublished exact str has no trailing fields or backing reference.
+    unsafe { (*text.header_ptr().as_ptr()).set_flags(abi::GcFlags::NO_FIELDS) };
+
+    // SAFETY: size-class rounding covers the padded final word, including its terminator.
+    unsafe { text.tail().cast_mut().write_bytes(0, usize::from(words) * 8) };
+    Ok(fresh_value(text))
+}
+
+/// Copy a known width-1 string into freshly reserved width-1 storage.
+#[inline(always)]
+fn copy_narrow_at(target: Gc<Str>, at: usize, source: Gc<Str>) {
+    debug_assert!(target.width() == 1 && source.width() == 1 && at + len(source) <= len(target));
+    // SAFETY: the target is unpublished or written beyond the initialized backing
+    // frontier. The source prefix always ends before the destination if they alias.
+    unsafe { copy_bytes(source.payload(), target.payload().cast_mut().add(at), len(source)) };
+}
+
+/// Append `count` copies of a small piece if no surrogate pair joins across a seam.
+///
+/// Skipped intermediate strings must be dead and their allocations unobservable.
+/// `None` means replay ordinary adds.
+#[inline]
+pub fn try_append_repeated_utf16(rt: &mut Rt, left: Gc<Str>, piece: Gc<Str>, count: usize) -> Option<PyResult<Value>> {
+    let n = len(piece);
+    if n > 32 || !(1..=128).contains(&count) || joins_surrogates(left, piece)
+        || (count > 1 && joins_surrogates(piece, piece))
+    {
+        return None;
+    }
+    if n == 0 {
+        return Some(exact(rt, left));
+    }
+    if count == 1 {
+        return Some(concat(rt, left, piece));
+    }
+    if len(left) == 0 {
+        return Some(repeat(rt, piece, count));
+    }
+    Some(concat_tail(rt, left, n * count, maximum_for(piece), |result, at| {
+        copy_into(result, at, piece);
+        let width = result.width();
+        // SAFETY: the first period is initialized by copy_into; only the new,
+        // disjoint suffix is extended to its reserved length.
+        unsafe { repeat_prefix(result.payload().cast_mut().add(at * width), n * width, n * count * width) };
+    }))
 }
 
 /// The concatenation of `N` nonempty inline width-1 strings, as an exact `str`.
@@ -2172,8 +2443,7 @@ pub fn join_narrow<const N: usize>(rt: &mut Rt, texts: [Gc<Str>; N]) -> Option<P
     narrow_join(rt, texts).map(|joined| joined.map(fresh_value))
 }
 
-/// [`join_narrow`] before the result is published: [`concat`] marks it a concatenation.
-/// No width dispatch per part: each copy is one inline byte copy.
+/// [`join_narrow`] before the result is published, with no width dispatch per part.
 #[inline(always)]
 fn narrow_join<const N: usize>(rt: &mut Rt, texts: [Gc<Str>; N]) -> Option<PyResult<Gc<Str>>> {
     let mut length = 0_usize;

@@ -1352,6 +1352,7 @@ fn start_reading(rt: &mut Rt, handle: &Handle) -> PyResult<()> {
         return Ok(());
     }
     let buffer = field(rt, handle.owner.get(), &K_BUFFER)?;
+    buffers::pin_view(rt, buffer)?;
     let (dest, length) = match buffers::typed_array(&buffer) {
         Some(array) if array.kind() == buffers::ElemKind::U8 => array.byte_span().unwrap_or((core::ptr::null_mut(), 0)),
         _ => (core::ptr::null_mut(), 0),

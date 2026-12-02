@@ -1,9 +1,10 @@
 // Node Buffer: byte storage and Python buffer exports come from Uint8Array.
 import * as codec from "internal:buffer";
 import { Blob } from "internal:blob";
-import { codedError, invalidArgType } from "internal:errors";
+import { codedError, invalidArgType, outOfRange } from "internal:errors";
 import { addNumericMethods } from "internal:buffer-numbers";
 import { ObjectDefineProperty, SymbolFor } from "internal:primordials";
+import { isUint8Array } from "internal:types";
 
 type Encoding = "utf8" | "utf16le" | "latin1" | "ascii" | "hex" | "base64" | "base64url";
 
@@ -40,8 +41,13 @@ function search(buf: Uint8Array, value: unknown, byteOffset: unknown, enc: unkno
         enc = byteOffset;
         byteOffset = undefined;
     }
-    let offset = Math.min(Math.max(+(byteOffset as number), -0x80000000), 0x7fffffff);
-    offset = Number.isNaN(offset) ? (forward ? 0 : buf.length) : Math.trunc(offset);
+    let offset: number;
+    if (byteOffset === undefined) {
+        offset = forward ? 0 : buf.length;
+    } else {
+        offset = Math.min(Math.max(+(byteOffset as number), -0x80000000), 0x7fffffff);
+        offset = offset !== offset ? (forward ? 0 : buf.length) : Math.trunc(offset);
+    }
     if (typeof value === "number") {
         const start = searchStart(buf.length, offset, 1, forward);
         if (start < 0 || buf.length === 0) return -1;
@@ -51,20 +57,26 @@ function search(buf: Uint8Array, value: unknown, byteOffset: unknown, enc: unkno
     let needle: Uint8Array;
     let utf16 = false;
     if (typeof value === "string") {
-        const resolved = encoding(enc as string | undefined);
+        const resolved = enc === undefined || enc === "utf8" ? "utf8" : encoding(enc as string);
+        if (resolved === "utf8") {
+            if (forward) return codec.indexOf(buf, value, offset);
+            if (value.length === 0) return searchStart(buf.length, offset, 0, false);
+            return codec.lastIndexOf(buf, value, offset);
+        }
         needle = encode(value, resolved);
         utf16 = resolved === "utf16le";
-    } else if (value instanceof Uint8Array) {
-        needle = value;
+    } else if (isUint8Array(value)) {
+        needle = value as Uint8Array;
     } else {
         throw invalidArgType("value", ["number", "string", "Buffer", "Uint8Array"], value);
     }
     let start = searchStart(buf.length, offset, needle.length, forward);
     if (needle.length === 0) return start;
     if (buf.length === 0 || start < 0) return -1;
+    if (!utf16) return forward ? codec.indexOf(buf, needle, start) : codec.lastIndexOf(buf, needle, start);
     for (;;) {
         const found = forward ? codec.indexOf(buf, needle, start) : codec.lastIndexOf(buf, needle, start);
-        if (found === -1 || !utf16 || found % 2 === 0) return found;
+        if (found === -1 || found % 2 === 0) return found;
         start = forward ? found + 1 : found - 1;
         if (start < 0) return -1;
     }
@@ -88,6 +100,13 @@ function allocationSize(size: number): number {
         throw codedError("ERR_OUT_OF_RANGE", `Invalid buffer size: ${size}`, RangeError);
     }
     return Math.trunc(size);
+}
+
+/** Buffer.copy floors finite offsets; non-finite offsets count as zero. */
+function copyOffset(value: number): number {
+    const n = +value;
+    if ((n | 0) === n) return n;
+    return Number.isFinite(n) ? Math.floor(n) : 0;
 }
 
 export class Buffer extends Uint8Array {
@@ -141,8 +160,11 @@ export class Buffer extends Uint8Array {
     }
 
     static byteLength(value: unknown, enc?: string): number {
-        if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return value.byteLength;
-        if (typeof value !== "string") throw new TypeError("Expected a string or buffer");
+        if (typeof value !== "string") {
+            if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return value.byteLength;
+            throw new TypeError("Expected a string or buffer");
+        }
+        if (enc === undefined || enc === "utf8") return codec.utf8ByteLength(value);
         let resolved;
         try { resolved = encoding(enc); } catch { resolved = "utf8"; }
         switch (resolved) {
@@ -172,7 +194,7 @@ export class Buffer extends Uint8Array {
     }
 
     toString(enc?: string, start = 0, end = this.length): string {
-        if (enc === undefined) return codec.decodeUtf8(this, start, end);
+        if (enc === undefined || enc === "utf8") return codec.decodeUtf8(this, start, end);
         if (enc === "base64") return codec.encodeBase64(this, start, end);
         switch (encoding(enc)) {
             case "utf8": return codec.decodeUtf8(this, start, end);
@@ -193,8 +215,16 @@ export class Buffer extends Uint8Array {
     indexOf(value: unknown, byteOffset?: unknown, enc?: string): number { return search(this, value, byteOffset, enc, true); }
     lastIndexOf(value: unknown, byteOffset?: unknown, enc?: string): number { return search(this, value, byteOffset, enc, false); }
     includes(value: unknown, byteOffset?: unknown, enc?: string): boolean { return search(this, value, byteOffset, enc, true) !== -1; }
-    copy(target: Uint8Array, targetStart = 0, start = 0, end = this.length): number {
-        return codec.copyBytes(target, targetStart, this, start, end);
+    copy(target: Uint8Array, targetStart?: number, start?: number, end?: number): number {
+        if (!ArrayBuffer.isView(target)) throw invalidArgType("target", ["Buffer", "Uint8Array"], target);
+        const at = targetStart === undefined ? 0 : copyOffset(targetStart);
+        if (at < 0) throw outOfRange("targetStart", ">= 0", at);
+        const from = start === undefined ? 0 : copyOffset(start);
+        const length = this.length;
+        if (from < 0 || from > length) throw outOfRange("sourceStart", `>= 0 && <= ${length}`, from);
+        const to = end === undefined ? length : copyOffset(end);
+        if (to < 0) throw outOfRange("sourceEnd", ">= 0", to);
+        return codec.copyBytes(target, at, this, from, to);
     }
 
     write(text: string, offsetOrEncoding: number | string = 0, lengthOrEncoding?: number | string, enc?: string): number {

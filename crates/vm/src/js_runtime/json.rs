@@ -640,18 +640,32 @@ impl Writer {
     /// Serializes a scalar or opens a container; `false` for an omitted value.
     fn value(&mut self, rt: &mut Rt, out: &mut Text, holder: Value, key: Value, value: Value, range: *mut RootRange) -> PyResult<bool> {
         if self.replacer.is_undefined() && primitive(out, value) { return Ok(true); }
-        let mut value = value;
+        abi::rooted(rt, 2, |rt, roots| {
+            roots.set(0, value);
+            self.value_rooted(rt, out, holder, key, roots, range)
+        })
+    }
+
+    fn value_rooted(
+        &mut self, rt: &mut Rt, out: &mut Text, holder: Value, key: Value,
+        roots: &mut abi::RootSlots<'_>, range: *mut RootRange,
+    ) -> PyResult<bool> {
+        let mut value = roots[0];
         if super::bigint::integer(value).is_some() || !super::ops_helpers::is_primitive(value) {
             let to_json = name(rt, "toJSON")?;
             let method = get_prop(rt, value, to_json)?;
             if is_callable(rt, method) {
+                roots.set(1, method);
                 let key = js_to_string(rt, key)?;
                 value = super::call_this(rt, method, value, &[key])?;
+                roots.set(0, value);
+                roots.set(1, Value::UNDEFINED);
             }
         }
         if !self.replacer.is_undefined() {
             let key = js_to_string(rt, key)?;
             value = super::call_this(rt, self.replacer, holder, &[key, value])?;
+            roots.set(0, value);
         }
         if is_raw_json(rt, value)? {
             let key = name(rt, "rawJSON")?;
@@ -708,16 +722,19 @@ impl Writer {
 }
 
 /// `SerializeJSONProperty`'s unwrapping: a `Number` object as `ToNumber` of it, a `String`
-/// object as `ToString`, a `Boolean` object as its boolean; every other value as itself.
+/// object as `ToString`, and a `Boolean` or `BigInt` object as its primitive data.
 fn unwrap_primitive(rt: &mut Rt, value: Value) -> PyResult<Value> {
     if super::ops_helpers::is_primitive(value) {
         return Ok(value);
     }
-    if super::globals::number_value_of(rt, value).is_some() {
+    if super::globals::number_object_data(rt, value).is_some() {
         return Ok(super::number_value(js_to_number(rt, value)?));
     }
     if super::globals::string_object_data(rt, value).is_some() {
         return js_to_string(rt, value);
+    }
+    if let Some(bigint) = super::globals::bigint_object_data(rt, value) {
+        return Ok(bigint);
     }
     Ok(super::globals::boolean_value_of(rt, value).map_or(value, Value::from_bool))
 }
@@ -796,7 +813,7 @@ fn replacer_keys(rt: &mut Rt, items: Gc<List>) -> PyResult<Gc<List>> {
         for index in 0..count {
             let Some(value) = lookup_array_index(rt, items, index)? else { continue };
             let wrapper = super::globals::string_object_data(rt, value).is_some()
-                || (!super::ops_helpers::is_primitive(value) && super::globals::number_value_of(rt, value).is_some());
+                || super::globals::number_object_data(rt, value).is_some();
             if value.is_str() || value.is_int() || value.is_bigint() || value.is_float() || wrapper {
                 let key = js_to_string(rt, value)?;
                 let first = int_value(index as i64);
@@ -826,6 +843,13 @@ fn stringify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             (Value::UNDEFINED, Some(allow))
         } else {
             (Value::UNDEFINED, None)
+        };
+        let space = if super::globals::number_object_data(rt, space).is_some() {
+            super::number_value(js_to_number(rt, space)?)
+        } else if super::globals::string_object_data(rt, space).is_some() {
+            js_to_string(rt, space)?
+        } else {
+            space
         };
         let mut encoded_gap = false;
         let gap = if space.is_int() || space.is_float() {

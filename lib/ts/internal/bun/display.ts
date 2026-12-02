@@ -1,5 +1,6 @@
 // Terminal display operations from Bun 1.4.4's stringWidth.cpp, stripANSI.cpp and wrapAnsi.cpp.
 import * as icu from "internal:icu";
+import { stringWidth as nativeStringWidth, stripANSI as nativeStripANSI } from "internal:icu";
 import { SafeMapOf } from "internal:primordials";
 
 function text(value: unknown): string {
@@ -17,23 +18,8 @@ function option(options: object, key: string, fallback: boolean): boolean {
 	return fallback;
 }
 
-export function stringWidth(input?: unknown, options?: unknown): number {
-	if (input === undefined) return 0;
-	const str = text(input);
-	if (str === "") return 0;
-	if (options == null || (typeof options !== "object" && typeof options !== "function")) {
-		return icu.displayWidth(str, false, false, false);
-	}
-	const direct = icu.tryDisplayWidth(str, options);
-	if (direct !== undefined) return direct;
-	const countAnsi = option(options, "countAnsiEscapeCodes", false);
-	const wide = !option(options, "ambiguousIsNarrow", true);
-	return icu.displayWidth(str, countAnsi, wide, option(options, "perCodePoint", false));
-}
-
-export function stripANSI(input?: unknown): string {
-	return icu.stripANSI(text(input));
-}
+export const stringWidth: (input?: unknown, options?: unknown) => number = nativeStringWidth;
+export const stripANSI: (input?: unknown) => string = nativeStripANSI;
 
 export interface WrapAnsiOptions {
 	hard?: boolean;

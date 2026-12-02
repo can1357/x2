@@ -23,6 +23,8 @@ use crate::{StateKey, TypeKey};
 
 use super::JS_SYMBOL_VALUE_TYPE;
 static CONSTRUCTOR: TypeKey = TypeKey::new("js.Symbol.constructor");
+/// The shared prototype of symbol primitives and their wrappers.
+pub(super) static JS_SYMBOL_PROTO_KEY: StateKey = StateKey::new("js.Symbol.prototype");
 static REGISTRY: StateKey = StateKey::new("js.Symbol.registry");
 static DISPOSE: StateKey = StateKey::new("js.Symbol.dispose");
 static ASYNC_DISPOSE: StateKey = StateKey::new("js.Symbol.asyncDispose");
@@ -225,7 +227,9 @@ fn this_symbol(rt: &mut Rt, this: Value, method: &str) -> PyResult<Value> {
     if is_symbol_value(this) {
         return Ok(this);
     }
-    Err(type_error(rt, format_args!("Symbol.prototype.{method} requires that |this| be a symbol or a symbol object")))
+    super::globals::symbol_object_data(rt, this).ok_or_else(|| {
+        type_error(rt, format_args!("Symbol.prototype.{method} requires that |this| be a symbol or a symbol object"))
+    })
 }
 
 fn proto_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -242,7 +246,8 @@ fn proto_to_primitive(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
 }
 
 fn proto_description(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    description(rt, arg(args, 0))
+    let symbol = this_symbol(rt, arg(args, 0), "description")?;
+    description(rt, symbol)
 }
 
 /// A `Symbol.prototype` function: it takes `this` first and checks it itself, so a call on

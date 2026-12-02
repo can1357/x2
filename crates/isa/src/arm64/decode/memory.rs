@@ -53,12 +53,8 @@ impl fmt::Display for Memory {
 pub(super) fn decode(w: u32) -> Option<Instruction> {
     let rt = field(w, 0, 5);
     let rn = field(w, 5, 5) as u8;
-    if w & 0xbfff_fc00 == 0x88df_fc00 {
-        let data = gpr(rt, field(w, 30, 1) != 0, false);
-        return Some(Instruction::new(
-            "ldar",
-            [data, Operand::Memory(Memory::Offset(rn, 0))],
-        ));
+    if let Some(instruction) = atomic(w, rt, rn) {
+        return Some(instruction);
     }
     // LD3 (multiple structures): Q selects both total transfer length and arrangement.
     // No-writeback encodings have a fixed zero Rm; post-index Rm=31 implies a byte count.
@@ -83,6 +79,44 @@ pub(super) fn decode(w: u32) -> Option<Instruction> {
     match w & 0x3a00_0000 {
         0x2800_0000 => pair(w, rt, rn),
         0x3800_0000 => single(w, rt, rn),
+        _ => None,
+    }
+}
+
+fn atomic(w: u32, rt: u32, rn: u8) -> Option<Instruction> {
+    let size = field(w, 30, 2) as usize;
+    let data = gpr(rt, size == 3, false);
+    let at = Operand::Memory(Memory::Offset(rn, 0));
+    let mnemonics = match w & 0x3fff_fc00 {
+        0x08df_fc00 => Some(["ldarb", "ldarh", "ldar", "ldar"]),
+        0x089f_fc00 => Some(["stlrb", "stlrh", "stlr", "stlr"]),
+        0x085f_fc00 => Some(["ldaxrb", "ldaxrh", "ldaxr", "ldaxr"]),
+        _ => None,
+    };
+    if let Some(names) = mnemonics {
+        return Some(Instruction::new(names[size], [data, at]));
+    }
+    let rs = field(w, 16, 5);
+    match w & 0x3fe0_fc00 {
+        0x0800_fc00 => {
+            let name = ["stlxrb", "stlxrh", "stlxr", "stlxr"][size];
+            Some(Instruction::new(name, [gpr(rs, false, false), data, at]))
+        }
+        0x08e0_fc00 => {
+            let name = ["casalb", "casalh", "casal", "casal"][size];
+            Some(Instruction::new(name, [gpr(rs, size == 3, false), data, at]))
+        }
+        _ if w & 0x3fe0_0c00 == 0x38e0_0000 => {
+            let names = match field(w, 12, 4) {
+                0 => ["ldaddalb", "ldaddalh", "ldaddal", "ldaddal"],
+                1 => ["ldclralb", "ldclralh", "ldclral", "ldclral"],
+                2 => ["ldeoralb", "ldeoralh", "ldeoral", "ldeoral"],
+                3 => ["ldsetalb", "ldsetalh", "ldsetal", "ldsetal"],
+                8 => ["swpalb", "swpalh", "swpal", "swpal"],
+                _ => return None,
+            };
+            Some(Instruction::new(names[size], [gpr(rs, size == 3, false), data, at]))
+        }
         _ => None,
     }
 }

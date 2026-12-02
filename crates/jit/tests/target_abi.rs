@@ -12,7 +12,7 @@ fn cssc_selects_only_signed_integer_min_max() {
 
     #[cfg(not(target_arch = "aarch64"))]
     assert_eq!(CpuFeatures::detect(), CpuFeatures::BASELINE);
-    for features in [CpuFeatures::BASELINE, CpuFeatures { cssc: true }] {
+    for features in [CpuFeatures::BASELINE, CpuFeatures { cssc: true, ..CpuFeatures::BASELINE }] {
         for (ty, op, condition) in [
             ("int", "MIN", "lt"),
             ("int", "MAX", "gt"),

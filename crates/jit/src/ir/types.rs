@@ -244,6 +244,17 @@ pub const fn canonical_f64(bits: u64) -> u64 {
     Value::from_f64(f64::from_bits(bits)).to_bits()
 }
 
+/// Reverses the bytes of a raw word, preserving the IR type's register representation.
+pub(crate) const fn byte_swap(t: IrType, bits: u64) -> u64 {
+    match t {
+        IrType::U16 => (bits as u16).swap_bytes() as u64,
+        IrType::I32 => (bits as i32).swap_bytes() as i64 as u64,
+        IrType::U32 => (bits as u32).swap_bytes() as u64,
+        IrType::I64 | IrType::FLT => bits.swap_bytes(),
+        _ => unreachable!(),
+    }
+}
+
 /// Boxes the register contents `raw` of type `t` into `Value` bits; `None` for types that do
 /// not box (`nil` and the raw types).
 pub const fn box_bits(t: IrType, raw: u64) -> Option<u64> {

@@ -5,9 +5,9 @@ use abi::Value;
 use objects::buffer::{self, BufferAccess, BufferExport, BufferFlags, BufferProcs};
 use objects::dict::Dict;
 use objects::typeobj::Type;
-use objects::{Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, native, typeops};
+use objects::{Gc, Intrinsic, MethodDef, NativeFn, PyResult, Rt, TypeFlags, native, typeops};
 
-use super::element::{self, ElemKind, to_index};
+use super::element::{self, ElemKind, to_index, to_integer_or_infinity};
 use super::{
     BUFFER_RESIZABLE, CellLease, JS_DATA_VIEW_TYPE, JsDataView, ViewCore, ViewPlan, array_buffer,
     data_view,
@@ -43,7 +43,7 @@ macro_rules! accessors {
     ($($get:ident, $set:ident, $kind:expr;)*) => {
         $(
             fn $get(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-                view_get(rt, this, args, $kind, stringify!($get))
+                view_get(rt, this, args, $kind)
             }
             fn $set(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
                 view_set(rt, this, args, $kind, stringify!($set))
@@ -71,42 +71,65 @@ const fn method(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<
     MethodDef::method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
 }
 
+/// The accessor performs its own JS brand check before converting arguments.
+const fn accessor(
+    name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>, kind: Intrinsic, length: u16,
+) -> MethodDef {
+    method(name, f).with_any_receiver().as_intrinsic(kind).with_js_length(length)
+}
+
 static METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: view_new }),
     method("__init__", view_init),
     MethodDef::getter("buffer", get_buffer),
     MethodDef::getter("byteLength", get_byte_length),
     MethodDef::getter("byteOffset", get_byte_offset),
-    method("getInt8", get_int8),
-    method("setInt8", set_int8),
-    method("getUint8", get_uint8),
-    method("setUint8", set_uint8),
-    method("getInt16", get_int16),
-    method("setInt16", set_int16),
-    method("getUint16", get_uint16),
-    method("setUint16", set_uint16),
-    method("getInt32", get_int32),
-    method("setInt32", set_int32),
-    method("getUint32", get_uint32),
-    method("setUint32", set_uint32),
-    method("getFloat16", get_float16),
-    method("setFloat16", set_float16),
-    method("getFloat32", get_float32),
-    method("setFloat32", set_float32),
-    method("getFloat64", get_float64),
-    method("setFloat64", set_float64),
-    method("getBigInt64", get_big_int64),
-    method("setBigInt64", set_big_int64),
-    method("getBigUint64", get_big_uint64),
-    method("setBigUint64", set_big_uint64),
+    accessor("getInt8", get_int8, Intrinsic::DataViewGetInt8, 1),
+    accessor("setInt8", set_int8, Intrinsic::DataViewSetInt8, 2),
+    accessor("getUint8", get_uint8, Intrinsic::DataViewGetUint8, 1),
+    accessor("setUint8", set_uint8, Intrinsic::DataViewSetUint8, 2),
+    accessor("getInt16", get_int16, Intrinsic::DataViewGetInt16, 1),
+    accessor("setInt16", set_int16, Intrinsic::DataViewSetInt16, 2),
+    accessor("getUint16", get_uint16, Intrinsic::DataViewGetUint16, 1),
+    accessor("setUint16", set_uint16, Intrinsic::DataViewSetUint16, 2),
+    accessor("getInt32", get_int32, Intrinsic::DataViewGetInt32, 1),
+    accessor("setInt32", set_int32, Intrinsic::DataViewSetInt32, 2),
+    accessor("getUint32", get_uint32, Intrinsic::DataViewGetUint32, 1),
+    accessor("setUint32", set_uint32, Intrinsic::DataViewSetUint32, 2),
+    accessor("getFloat16", get_float16, Intrinsic::DataViewGetFloat16, 1),
+    accessor("setFloat16", set_float16, Intrinsic::DataViewSetFloat16, 2),
+    accessor("getFloat32", get_float32, Intrinsic::DataViewGetFloat32, 1),
+    accessor("setFloat32", set_float32, Intrinsic::DataViewSetFloat32, 2),
+    accessor("getFloat64", get_float64, Intrinsic::DataViewGetFloat64, 1),
+    accessor("setFloat64", set_float64, Intrinsic::DataViewSetFloat64, 2),
+    accessor("getBigInt64", get_big_int64, Intrinsic::DataViewGetBigInt64, 1),
+    accessor("setBigInt64", set_big_int64, Intrinsic::DataViewSetBigInt64, 2),
+    accessor("getBigUint64", get_big_uint64, Intrinsic::DataViewGetBigUint64, 1),
+    accessor("setBigUint64", set_big_uint64, Intrinsic::DataViewSetBigUint64, 2),
     MethodDef::method("__repr__", NativeFn::NoArgs(view_repr)),
     MethodDef::method("__buffer__", NativeFn::OneArg(buffer::dunder_buffer)),
     MethodDef::method("__release_buffer__", NativeFn::OneArg(buffer::dunder_release_buffer)),
 ];
 
+/// The unbound native method of a pristine exact `DataView`, pinned by its class version.
+pub fn method_plan(rt: &mut Rt, receiver: Value, key: Value) -> Option<(u32, Value)> {
+    use objects::attrs::{MethodPlan, ShadowCheck};
+    use objects::descr::{NativeEntry, native_entry};
+
+    let view = super::builtin_data_view(rt, &receiver)?;
+    let class = rt.type_of(receiver);
+    if view.expandos().is_some() || crate::js_runtime::class_prototype::reparented(rt, class) {
+        return None;
+    }
+    let MethodPlan::Method { type_version, function, shadow: ShadowCheck::None } =
+        objects::attrs::probe_method(rt, receiver, key).ok()? else { return None };
+    let NativeEntry::Unbound { owner, def } = native_entry(function)? else { return None };
+    (type_version != 0 && owner == class && def.intrinsic.is_some()).then_some((type_version, function))
+}
+
 /// The `DataView` receiver.
 fn this_view<'a>(rt: &mut Rt, this: &'a Value) -> PyResult<&'a JsDataView> {
-    data_view(this).ok_or_else(|| type_error(rt, "Receiver is not a DataView"))
+    data_view(this).ok_or_else(|| type_error(rt, "Receiver of DataView method must be a DataView"))
 }
 
 /// The view `new DataView(buffer, byteOffset, byteLength)` resolves to.
@@ -201,26 +224,40 @@ fn method_name(body: &str) -> String {
     name
 }
 
+/// The accessor's `ToIndex`, with distinct range errors before any memory check.
+fn access_index(rt: &mut Rt, value: Value) -> PyResult<usize> {
+    if value.is_int() && let Ok(index) = usize::try_from(value.as_int()) {
+        return Ok(index);
+    }
+    let index = to_integer_or_infinity(rt, value)?;
+    if index < 0.0 {
+        return Err(range_error(rt, "byteOffset cannot be negative"));
+    }
+    if index > 9_007_199_254_740_991.0 {
+        return Err(range_error(rt, "byteOffset larger than (2 ** 53) - 1"));
+    }
+    Ok(index as usize)
+}
+
 /// The address of the `width` bytes at `index` of the live view, or the `TypeError`
 /// (detached) / `RangeError` (outside the view).
-fn locate(rt: &mut Rt, view: &JsDataView, index: usize, width: usize, body: &str) -> PyResult<*mut u8> {
+fn locate(rt: &mut Rt, view: &JsDataView, index: usize, width: usize) -> PyResult<*mut u8> {
     let Some((data, length)) = view.core.bounds(0) else {
-        let shown = method_name(body);
-        return Err(type_error(rt, format_args!("Cannot perform DataView.prototype.{shown} on a detached ArrayBuffer")));
+        return Err(type_error(rt, "Underlying ArrayBuffer has been detached from the view or out-of-bounds"));
     };
     if index.checked_add(width).is_none_or(|end| end > length) {
-        return Err(range_error(rt, "Offset is outside the bounds of the DataView"));
+        return Err(range_error(rt, "Out of bounds access"));
     }
     Ok(data.wrapping_add(index))
 }
 
 /// `get<Kind>(byteOffset, littleEndian = false)`.
-fn view_get(rt: &mut Rt, this: Value, args: &[Value], kind: ElemKind, body: &str) -> PyResult<Value> {
+fn view_get(rt: &mut Rt, this: Value, args: &[Value], kind: ElemKind) -> PyResult<Value> {
     let view = this_view(rt, &this)?;
-    let index = to_index(rt, arg(args, 0), "offset")?;
+    let index = access_index(rt, arg(args, 0))?;
     let little = js_truthy(arg(args, 1));
     let width = kind.width();
-    let at = locate(rt, view, index, width, body)?;
+    let at = locate(rt, view, index, width)?;
     let mut raw = [0_u8; 8];
     let start = if little { 0 } else { 8 - width };
     // SAFETY: `locate` checked `width` bytes at `at` inside the live span; `raw` is local.
@@ -238,11 +275,11 @@ fn view_set(rt: &mut Rt, this: Value, args: &[Value], kind: ElemKind, body: &str
         let shown = method_name(body);
         return Err(type_error(rt, format_args!("Cannot perform DataView.prototype.{shown} on an immutable ArrayBuffer")));
     }
-    let index = to_index(rt, arg(args, 0), "offset")?;
+    let index = access_index(rt, arg(args, 0))?;
     let bits = element::encode(rt, kind, arg(args, 1))?;
     let little = js_truthy(arg(args, 2));
     let width = kind.width();
-    let at = locate(rt, view, index, width, body)?;
+    let at = locate(rt, view, index, width)?;
     let raw = if little { bits.to_le_bytes() } else { bits.to_be_bytes() };
     let start = if little { 0 } else { 8 - width };
     // SAFETY: `locate` checked `width` writable bytes at `at` inside the live span.

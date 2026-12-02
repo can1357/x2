@@ -483,6 +483,12 @@ pub(super) fn object_prototype(rt: &mut Rt, object: Value) -> PyResult<Value> {
     if let Some(proto) = super::typed_array::prototype_override(rt, object) {
         return Ok(proto);
     }
+    if let Some(storage) = super::native_expando::storage(rt, object)
+        && let Some(proto) = prototype(rt, storage)
+        && super::globals::is_native_wrapper(rt, object)
+    {
+        return Ok(proto);
+    }
     if let Some(items) = super::js_array(rt, object) {
         return super::array_props::array_prototype(rt, items);
     }
@@ -535,9 +541,9 @@ pub(super) fn object_prototype(rt: &mut Rt, object: Value) -> PyResult<Value> {
 /// A class instance changes class when `proto` is another class's prototype and both lay
 /// out their instances alike.
 pub(super) fn object_set_prototype(rt: &mut Rt, object: Value, proto: Value) -> PyResult<Outcome> {
-    if super::iterators::native_kind(rt, object).is_some() {
+    if super::iterators::native_kind(rt, object).is_some() || super::globals::is_native_wrapper(rt, object) {
         if object_prototype(rt, object)? == proto { return Ok(Ok(())); }
-        let storage = super::native_expando::materialize(rt, object)?.expect("enrolled native iterator");
+        let storage = super::native_expando::materialize(rt, object)?.expect("enrolled native object");
         if !extensible(rt, storage) { return Ok(Err(REFUSED_NOT_EXTENSIBLE)); }
         if !ordinary_chain_accepts(rt, object, proto)? { return Ok(Err("Cyclic __proto__ value")); }
         override_prototype(rt, storage, proto)?;
@@ -869,7 +875,8 @@ pub(super) fn enumerable_data(target: Gc<Dict>, mut hidden_key: impl FnMut(Value
 /// and frozen records qualify.
 pub(super) fn json_plain(rt: &Rt, target: Gc<Dict>) -> bool {
     let Some(data) = dict::metadata(target) else { return true };
-    dict::lookup_fast(rt, data, PROTOTYPE).flatten().is_none()
+    super::globals::wrapper_data(rt, target.value(rt)).is_none()
+        && dict::lookup_fast(rt, data, PROTOTYPE).flatten().is_none()
         && enumerable_data(target, symbols::is_symbol_value)
 }
 
@@ -1396,7 +1403,8 @@ impl Descriptor {
 }
 
 /// `SameValue`.
-pub(super) fn same_value(a: Value, b: Value) -> bool {
+#[inline]
+pub fn same_value(a: Value, b: Value) -> bool {
     match (
         super::ops_helpers::number_of(a),
         super::ops_helpers::number_of(b),

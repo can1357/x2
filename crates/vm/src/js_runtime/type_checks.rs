@@ -70,6 +70,39 @@ macro_rules! typed_array_kind {
     };
 }
 
+/// The primitive data for `util.inspect`, without user-defined coercion.
+fn boxed_primitive_value(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    Ok(globals::wrapper_data(rt, value).unwrap_or(Value::UNDEFINED))
+}
+
+extern "C" fn boxed_primitive_value_typed(th: *mut Thread, value: Value) -> Value {
+    // SAFETY: compiled code passes the running thread and does not access it during this call.
+    let rt = &unsafe { VmThread::from_thread(th) }.rt;
+    globals::wrapper_data(rt, value).unwrap_or(Value::UNDEFINED)
+}
+
+/// The string-hint coercion used by Bun's inspector for Number, String and Boolean objects.
+fn bun_inspect_wrapper_text(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    super::ops_helpers::bun_to_string(rt, value)
+}
+
+/// BigInt and Symbol objects have no virtual own keys; Bun's fast inspector walks their
+/// backing properties in insertion order, before `Reflect.ownKeys` groups the symbols.
+fn bun_inspect_wrapper_keys(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let Some(storage) = super::native_expando::storage(rt, value) else {
+        return objects::list::from_slice(rt, &[]);
+    };
+    abi::rooted(rt, 1, |rt, roots| {
+        let keys = objects::list::with_capacity(rt, objects::dict::len(storage))?;
+        roots.set(0, keys.value(rt));
+        let mut cursor = 0;
+        while let Some((key, _)) = objects::dict::next_item(storage, &mut cursor) {
+            objects::list::append(rt, keys, key)?;
+        }
+        Ok(keys.value(rt))
+    })
+}
+
 pub(super) static PREDICATES: &[MethodDef] = &[
     predicate!("isArgumentsObject", |rt, v| arguments::items(rt, v)
         .is_some()),
@@ -120,24 +153,20 @@ pub(super) static PREDICATES: &[MethodDef] = &[
     predicate!("isModuleNamespaceObject", |v| modules::is_namespace(v)),
     predicate!("isStringObject", |rt, v| globals::string_object_data(rt, v)
         .is_some()),
-    predicate!("isNumberObject", |rt, v| number_object(rt, v)),
+    predicate!("isNumberObject", |rt, v| globals::number_object_data(rt, v).is_some()),
     predicate!("isBooleanObject", |rt, v| globals::is_boolean_object(rt, v)),
-    predicate!("isBoxedPrimitive", |rt, v| v.is_obj()
-        && (number_object(rt, v)
-            || globals::string_object_data(rt, v).is_some()
-            || globals::is_boolean_object(rt, v))),
-    // None of these four object kinds has a runtime representation.
-    predicate!("isBigIntObject", |_v| false),
-    predicate!("isSymbolObject", |_v| false),
+    predicate!("isBoxedPrimitive", |rt, v| globals::wrapper_data(rt, v).is_some()),
+    predicate!("isBigIntObject", |rt, v| globals::bigint_object_data(rt, v).is_some()),
+    predicate!("isSymbolObject", |rt, v| globals::symbol_object_data(rt, v).is_some()),
+    definition!("boxedPrimitiveValue", boxed_primitive_value, boxed_primitive_value_typed, true, Value, SigEffects::READS),
+    MethodDef::method("bunInspectWrapperText", NativeFn::JsOneArg(bun_inspect_wrapper_text)),
+    MethodDef::method("bunInspectWrapperKeys", NativeFn::JsOneArg(bun_inspect_wrapper_keys)),
+    // Neither of these object kinds has a runtime representation.
     predicate!("isExternal", |_v| false),
     predicate!("isKeyObject", |_v| false),
     predicate!("isPlainObject", inspect plain_object),
     predicate!("isForeignPython", inspect foreign_python),
 ];
-
-fn number_object(rt: &Rt, v: Value) -> bool {
-    v.is_obj() && globals::number_value_of(rt, v).is_some()
-}
 
 fn generator_object(rt: &Rt, v: Value) -> bool {
     v.is_obj()
@@ -164,7 +193,7 @@ fn plain_object(rt: &mut Rt, v: Value) -> PyResult<bool> {
 }
 
 fn foreign_python(rt: &mut Rt, v: Value) -> PyResult<bool> {
-    if v.is_dict() || v.is_list() || is_callable(rt, v) || proxy::is_array(rt, v)? {
+    if v.is_dict() || v.is_list() || is_callable(rt, v) || globals::wrapper_data(rt, v).is_some() || proxy::is_array(rt, v)? {
         return Ok(false);
     }
     if py_instance(rt, v, BuiltinType::Module)? {

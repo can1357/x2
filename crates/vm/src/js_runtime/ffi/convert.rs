@@ -58,7 +58,7 @@ impl Arena {
     /// is converted.
     pub(super) fn settle(&self, slots: &mut [u64]) {
         for &(slot, ty, value) in &self.spans {
-            if let Some(current) = span_slot(ty, value) {
+            if let Some(current) = span_slot_current(ty, value) {
                 slots[slot] = current;
             }
         }
@@ -151,7 +151,14 @@ fn view(value: Value) -> Option<(*mut u8, usize)> {
 /// The slot a view or an `ArrayBuffer` gives as an argument of type `ty`, read without
 /// running JavaScript: its data address for a `buffer` (views only) or a pointer, its byte
 /// length for a `buffer_length` (views only); `None` for any other value or type.
-pub(super) fn span_slot(ty: FfiType, value: Value) -> Option<u64> {
+pub(super) fn span_slot(rt: &mut Rt, ty: FfiType, value: Value) -> PyResult<Option<u64>> {
+    if matches!(ty, FfiType::Buffer | FfiType::Ptr | FfiType::CString | FfiType::Function) {
+        buffers::pin_view(rt, value)?;
+    }
+    Ok(span_slot_current(ty, value))
+}
+
+fn span_slot_current(ty: FfiType, value: Value) -> Option<u64> {
     match ty {
         FfiType::Buffer => view(value).map(|(data, _)| data as u64),
         FfiType::BufferLength => view(value).map(|(_, length)| length as u64),
@@ -221,7 +228,7 @@ pub(super) fn write_slot(rt: &mut Rt, ty: FfiType, value: Value, arena: Option<&
         FfiType::Ptr | FfiType::CString | FfiType::Function | FfiType::Buffer => {
             write_pointer(rt, ty, value, arena)
         }
-        FfiType::BufferLength => span_slot(ty, value)
+        FfiType::BufferLength => span_slot_current(ty, value)
             .ok_or_else(|| type_error(rt, "bun:ffi 'buffer_length' argument must be a TypedArray or DataView")),
         FfiType::NapiValue => Ok(value.to_bits()),
         FfiType::Void | FfiType::NapiEnv => Ok(0),
@@ -242,7 +249,7 @@ pub(super) fn narrow(ty: FfiType, bits: u64) -> u64 {
 
 fn write_pointer(rt: &mut Rt, ty: FfiType, value: Value, arena: Option<&mut Arena>) -> PyResult<u64> {
     if ty == FfiType::Buffer {
-        return span_slot(ty, value)
+        return span_slot(rt, ty, value)?
             .ok_or_else(|| type_error(rt, "bun:ffi 'buffer' argument must be a TypedArray or DataView"));
     }
     if value.is_none() || value.is_undefined() {
@@ -266,7 +273,7 @@ fn write_pointer(rt: &mut Rt, ty: FfiType, value: Value, arena: Option<&mut Aren
     if !value.is_heap() || symbols::is_symbol(rt, value) {
         return Err(cannot_convert(rt, ty));
     }
-    if let Some(slot) = span_slot(ty, value) {
+    if let Some(slot) = span_slot(rt, ty, value)? {
         return Ok(slot);
     }
     if let Some(text) = Gc::<Str>::exact(value) {

@@ -45,6 +45,17 @@ impl FieldKind {
 }
 
 impl Field {
+    /// Raw geometry initialized only on a fresh `NEWTYPED`.
+    pub const fn typed_view_init(self) -> bool {
+        matches!(self, Self::JsTaLength | Self::JsTaByteEnd | Self::JsTaInlineByteLength | Self::JsTaInlineStorage)
+    }
+
+    /// Index of a raw payload word initialized only on a fresh `NEWSTRJOIN`.
+    pub const fn str_join_word(self) -> Option<u16> {
+        let index = (self as u16).wrapping_sub(Self::StrJoinWord0 as u16);
+        if index < 5 { Some(index) } else { None }
+    }
+
     /// These scalar updates accompany a list or dict entry write whose own barrier already
     /// ran on trace. Restoring them on exit must not upgrade its card to a full-owner scan.
     pub(crate) const fn is_item_metadata(self) -> bool {
@@ -54,7 +65,7 @@ impl Field {
 
 /// Generates [`Field`] from the field table.
 macro_rules! fields {
-    ($( $(#[$attr:meta])* $num:literal $name:ident $text:literal $offset:literal $kind:ident $ro:literal ),* $(,)?) => {
+    ($( $(#[$attr:meta])* $num:literal $name:ident $text:literal $offset:tt $kind:ident $ro:literal ),* $(,)?) => {
         /// A field id (op2 of `FLOAD`/`FREF`).
         #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
         #[repr(u16)]
@@ -257,18 +268,18 @@ fields! {
     /// First value in a compact dict's trailing array (`FREF` only, under a layout guard).
     71 DictInlineValues "dict.inline_values" 32 Val true,
     /// A typed array's `BackingCell` (`ViewCore.cell`, the first word of the native payload,
-    /// which follows the 32-byte `Native` header). Fixed once the base constructor ran.
-    72 JsTaCell "jsta.cell" 32 Ptr true,
+    /// which follows the 32-byte `Native` header). Promotion can replace it.
+    72 JsTaCell "jsta.cell" 32 Ptr false,
     /// The view's byte offset into its buffer.
     73 JsTaByteOffset "jsta.byte_offset" 40 U64 true,
     /// The element count of a fixed-length view.
-    74 JsTaLength "jsta.length" 48 U64 true,
+    74 JsTaLength "jsta.length" 48 U64 false,
     /// `byte_offset + length * width` of a fixed-length view.
-    75 JsTaByteEnd "jsta.byte_end" 56 U64 true,
+    75 JsTaByteEnd "jsta.byte_end" 56 U64 false,
     /// `VIEW_LENGTH_TRACKING`, `VIEW_READONLY` and `VIEW_PENDING`.
     76 JsTaFlags "jsta.flags" 65 U8 true,
     /// The first visible byte of a `BackingCell` (a raw pointer operand): moved or dangling
-    /// only by a resize, transfer or detach, all of them calls.
+    /// at calls that promote, resize, transfer or detach storage.
     77 BackingData "backing.data" 0 Ptr false,
     /// The visible byte length of a `BackingCell` (0 once detached).
     78 BackingByteLen "backing.byte_len" 8 U64 false,
@@ -296,12 +307,49 @@ fields! {
     88 DictPlainLayout "dict.plain_layout" 17 U8 false,
     /// The owned value-buffer pointer of an external compact dict.
     89 DictExternalValues "dict.external_values" 32 Ptr false,
+    /// The backing cell of an initialized `DataView`.
+    90 JsDvCell "jsdv.cell" 32 Ptr true,
+    /// The `DataView`'s start within the buffer.
+    91 JsDvByteOffset "jsdv.byte_offset" 40 U64 true,
+    /// The byte length of a fixed-length `DataView`.
+    92 JsDvByteLength "jsdv.byte_length" 48 U64 true,
+    /// The `DataView`'s fixed end within the buffer.
+    93 JsDvByteEnd "jsdv.byte_end" 56 U64 true,
+    /// The `DataView`'s length-tracking, read-only and pending flags.
+    94 JsDvFlags "jsdv.flags" 65 U8 true,
+    /// The ordinary own-property storage, also holding any prototype override.
+    95 JsDvExpandos "jsdv.expandos" 80 Val false,
+    /// The backing-cell pointer of an exact `ArrayBuffer`, fixed on construction.
+    96 JsAbCell "jsab.cell" 32 Ptr true,
+    /// The backing cell's live/private/detached state byte.
+    97 BackingState "backing.state" 16 U8 false,
+    /// The first xorshift state word in `RtShared`; `FREF` names the two-word region.
+    98 RealmRandomState "realm.random_state" (core::mem::offset_of!(objects::RtShared, js_random_state) as u32) U64 false,
+    /// Canonical buffer, published on demand for a privately backed typed array.
+    99 JsTaBuffer "jsta.buffer" 72 Val false,
+    /// The backing-cell length word, only used to initialize a `NEWTYPED`.
+    100 JsTaInlineByteLength "jsta.inline_byte_length" 96 U64 false,
+    /// The storage tag and capacity word, only used to initialize a `NEWTYPED`.
+    101 JsTaInlineStorage "jsta.inline_storage" 120 U64 false,
+    /// The first payload word of a `NEWSTRJOIN`.
+    102 StrJoinWord0 "str.join_word0" 40 U64 false,
+    /// The second payload word of a `NEWSTRJOIN`.
+    103 StrJoinWord1 "str.join_word1" 48 U64 false,
+    /// The third payload word of a `NEWSTRJOIN`.
+    104 StrJoinWord2 "str.join_word2" 56 U64 false,
+    /// The fourth payload word of a `NEWSTRJOIN`.
+    105 StrJoinWord3 "str.join_word3" 64 U64 false,
+    /// The fifth payload word of a `NEWSTRJOIN`.
+    106 StrJoinWord4 "str.join_word4" 72 U64 false,
 }
 
 const _: () = {
     use objects::bytes::{ByteArray, Bytes};
 
     assert!(Field::StrUtf16Back.offset() as usize == objects::string::Str::UTF16_BACK_OFFSET);
+    assert!(Field::StrJoinWord0.offset() as usize == objects::string::Str::DATA_OFFSET);
+    assert!(Field::StrJoinWord4.offset() as usize == objects::string::Str::DATA_OFFSET + 32);
+
     assert!(Field::NativeDef.offset() as usize == objects::descr::NativeFunction::DEF_OFFSET);
     assert!(Field::NativeProperties.offset() as usize == objects::descr::NativeFunction::JS_PROPERTIES_OFFSET);
     assert!(Field::DictShape.offset() as usize == objects::dict::Dict::SHAPE_OFFSET);
@@ -359,7 +407,19 @@ const _: () = {
         assert!(Field::JsTaLength.offset() as usize == payload + 16);
         assert!(Field::JsTaByteEnd.offset() as usize == payload + 24);
         assert!(Field::JsTaFlags.offset() as usize == payload + 33);
+        assert!(Field::JsTaBuffer.offset() as usize == vm::js_runtime::buffers::JsTypedArray::BUFFER_OFFSET);
+        assert!(Field::JsTaInlineByteLength.offset() as usize == vm::js_runtime::buffers::INLINE_TYPED_BYTE_LENGTH);
+        assert!(Field::JsTaInlineStorage.offset() as usize == vm::js_runtime::buffers::INLINE_TYPED_STORAGE);
         assert!(Field::JsTaExpandos.offset() as usize == payload + JsTypedArray::EXPANDOS_OFFSET);
+        // Both views start with the same `ViewCore`.
+        assert!(Field::JsDvCell.offset() == Field::JsTaCell.offset());
+        assert!(Field::JsDvByteOffset.offset() == Field::JsTaByteOffset.offset());
+        assert!(Field::JsDvByteLength.offset() == Field::JsTaLength.offset());
+        assert!(Field::JsDvByteEnd.offset() == Field::JsTaByteEnd.offset());
+        assert!(Field::JsDvFlags.offset() == Field::JsTaFlags.offset());
+        assert!(Field::JsDvExpandos.offset() as usize == payload + vm::js_runtime::buffers::JsDataView::EXPANDOS_OFFSET);
+        assert!(Field::JsAbCell.offset() as usize == payload + vm::js_runtime::buffers::JsArrayBuffer::CELL_OFFSET);
+        assert!(Field::BackingState.offset() as usize == vm::js_runtime::buffers::BackingCell::STATE_OFFSET);
     }
 };
 

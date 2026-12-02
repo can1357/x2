@@ -41,6 +41,7 @@ use crate::VmThread;
 use crate::registry::{StateKey, TypeKey};
 
 pub(crate) use case_mapping::to_locale_case;
+pub use display::{has_ansi, literal_string_columns, literal_width_options, string_columns, strip_ansi_text};
 pub(crate) use collator::{default_collator_ready, locale_compare};
 
 /// The native class of every ICU object payload.
@@ -110,6 +111,7 @@ pub(super) fn module(vm: &mut VmThread) -> PyResult<Value> {
             collator::FUNCTIONS,
             segmenter::FUNCTIONS,
             display::FUNCTIONS,
+            display::BUN_FUNCTIONS,
             number_format::FUNCTIONS,
             plural_rules::FUNCTIONS,
             duration_format::FUNCTIONS,

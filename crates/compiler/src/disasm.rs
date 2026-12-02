@@ -702,6 +702,7 @@ const JS_BINOPS: &[&str] = &[
 ];
 const JS_UNARY_OPS: &[&str] = &[
     "POS", "NEG", "BITNOT", "NOT", "BOOL", "TYPEOF", "TOSTRING", "TONUMERIC", "INC", "DEC",
+    "SLOPPY_THIS",
 ];
 const JS_COMPARISONS: &[&str] = &["SEQ", "SNE", "AEQ", "ANE", "LT", "LE", "GT", "GE"];
 

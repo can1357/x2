@@ -7,7 +7,7 @@ use core::{cell::Cell, ptr};
 
 use abi::Value;
 
-use super::{CONCAT, Str, clear_utf16_index, copy_into, init_fields, len, storage_size, tail_size};
+use super::{CONCAT, Str, clear_utf16_index, copy_into, fresh_value, init_fields, len, storage_size, tail_size};
 use crate::{BuiltinType, Gc, PyResult, Rt};
 
 /// A GC buffer of this header followed by `capacity` canonical units. Nothing but a
@@ -68,6 +68,43 @@ impl Str {
     }
 }
 
+/// Append two Latin-1 strings on an existing, not-yet-full backing. The fresh
+/// descriptor has a fixed size, independent of how much of the backing it exposes.
+#[inline(always)]
+pub(super) fn reuse_narrow(
+    rt: &mut Rt, left: Gc<Str>, right: Gc<Str>, length: usize, ascii: bool,
+) -> Option<PyResult<Value>> {
+    let backing = left.prefix().backing;
+    // SAFETY: the live left prefix traces a fully initialized backing.
+    let header = unsafe { &*backing };
+    let at = len(left);
+    if header.used.get() != at || length > header.capacity {
+        return None;
+    }
+    let ty = rt.ty(BuiltinType::Str);
+    // SAFETY: the exact str has no instance fields. Initialize the fixed prefix and
+    // tail without another allocation; `left` and `right` stay live across this one.
+    let result = match unsafe { rt.alloc_uninit_fields::<Str, 0>(ty, size_of::<Str>() + size_of::<Prefix>()) } {
+        Ok(result) => result,
+        Err(error) => return Some(Err(error)),
+    };
+    init_fields(result, length, 1, ascii);
+    result.state.set(result.state.get() | CONCAT | Str::PREFIX_FLAG);
+    // SAFETY: the new object's aligned tail is exactly a Prefix. The first byte is
+    // inherited unchanged; only unused bytes after `at` are initialized by the copy.
+    unsafe {
+        result.tail().cast_mut().cast::<Prefix>().write(Prefix {
+            first_byte: left.prefix().first_byte,
+            backing,
+            terminated: Cell::new(ptr::null_mut()),
+        });
+        crate::layout::copy_bytes(right.payload(), backing.add(1).cast::<u8>().add(at), len(right));
+    }
+    header.used.set(length);
+    rt.barrier(result);
+    Some(Ok(fresh_value(result)))
+}
+
 /// Append to the tail of `left` if still available. Otherwise copy both inputs to new
 /// storage with room for geometric growth. `fill` copies from live inputs, which can
 /// include `left` or a shared prefix: their ranges end at or before a reused tail.
@@ -98,7 +135,7 @@ pub(super) fn append(
     let size = size_of::<Str>() + tail_size(false, length, width);
     // SAFETY: initialize both header fields and the traceable tail before allocating again.
     // The inputs remain native roots across allocation (GC rule G1).
-    let result = unsafe { rt.alloc_uninit::<Str>(ty, size)? };
+    let result = unsafe { rt.alloc_uninit_fields::<Str, 0>(ty, size)? };
     init_fields(result, length, width, maximum < 128);
     let tail = result.tail().cast_mut().cast::<Prefix>();
     // SAFETY: aligned, freshly allocated tail, exclusively initialized before publication.

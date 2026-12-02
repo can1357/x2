@@ -72,6 +72,7 @@
 // `core::hint::likely`/`unlikely` mark rare leaves of `&&` chains and guards, which have no
 // block of their own for `cold_path()`.
 #![feature(likely_unlikely)]
+#![feature(portable_simd)]
 #![expect(
     clippy::unnecessary_wraps,
     reason = "native methods share one fallible signature, so many bodies wrap an infallible result"

@@ -383,6 +383,14 @@ set), **M** guard bit mandatory.
 | 99 | `F32UNPACK` | ref | — | N | flt | Widen `u32` binary32 bits; a NaN keeps its sign and payload (quieted, §2). |
 | 100–103 | `CMPEQ`, `CMPNE`, `CMPLT`, `CMPLE` | ref | ref | N | bool | Compare like-typed `int`, `i64` or `flt` operands without specializing the result; unordered floats satisfy only inequality. |
 | 104 | `SELECT` | ref | ref | N | any but nil | op1 an unboxed `bool`, op2 `CARG a b` of two values of the result's type (the `CARG` emits no code): `a` when op1 holds, else `b`; both are computed before it. Folds to the value for a pair of one value or a compare of constants; a `bool` select of two sign tests of one `flt` (`c ? x <= 0 : 0 <= x`, either order, or `<` for both) to one sign test of `SELECT c (CARG -x x)`. Backends select without a branch (arm64 `csel`/`fcsel`; x86-64 `cmov`, a short branch around a move for `flt`) and fuse a compare only selects use into the select's flags (arm64 fuses every non-PHI `CMPxx` of the select's section; a fused or materialized compare of the pair an earlier compare set the flags for, with nothing between that writes them, reads those flags). |
+| 105 | `BSWAP` | ref | — | N | `u16`, `i32`, `u32`, `i64`, `flt` | Reverse the bytes of a raw word, including NaN payload bits for `flt`. |
+| 106 | `FTOI32` | ref | — | N | `u32` | JavaScript `ToUint32` of a `flt`: truncate towards zero, then reduce modulo 2³²; NaN and infinities give zero. |
+| 107 | `ATLOAD` | ref | — | S | `u8`, `u16`, `u32`, `i32` | Sequentially consistent load of the raw element at address op1. |
+| 108 | `ATSTORE` | ref | ref | S | nil | Sequentially consistent store of the raw integer op2 at address op1. |
+| 109–114 | `ATADD`, `ATSUB`, `ATAND`, `ATOR`, `ATXOR`, `ATXCHG` | ref | ref | S | `u8`, `u16`, `u32`, `i32` | Sequentially consistent read-modify-write of the element at op1 with op2 (the same raw width); returns the old element. |
+| 115 | `ATCAS` | ref | ref | S | `u8`, `u16`, `u32`, `i32` | Sequentially consistent compare-and-exchange at op1; op2 is `CARG expected replacement` of the result's type; returns the old element. |
+| 116 | `XASTORE` | ref | ref | S | nil | Relaxed store of an `i64` to a naturally aligned atomic word. Even an overwritten write is observable by other threads. |
+| 117 | `NEWTYPED` | ref | lit | A M | obj | Allocates a zeroed GC-inline typed view of the rooted builtin constructor. The literal contains its element kind and small fixed count. |
 
 Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
 ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads
@@ -434,6 +442,9 @@ widened from binary32 (`F32UNPACK`, `CONV f32→flt`) is that value.
   neither the access nor its result needs a type guard. Like a typed native `F64` return,
   an ordered result stays in its FP register, while a NaN's sign is retained and its payload
   cleared. An x86 memory operand may not fuse this conversion away.
+  `ATOMIC 0x20` requires `VOLATILE`, width 3 and type `i64`; it reads a naturally aligned
+  atomic word with relaxed ordering. `XLOAD` and `XASTORE` atomic addresses are disjoint
+  from ordinary IR memory.
 
 ### 3.5 Bytecode → IR (canonical opcodes, `crates/abi/src/opcodes.rs`)
 
@@ -607,7 +618,9 @@ bits alone for equality. A `flt` key observed as an int converts with the guarde
 `CONV flt→int` (`-0` is `0`, as SameValueZero has it); one observed as a nonintegral float
 is guarded non-NaN and unequal to its truncation and compares by its boxed bits. Exact
 strings require a cached hash; a same-hash nonidentical string exits for content
-comparison. A word-sized `BigInt` key is unboxed and hashed in IR as the table hashes it,
+comparison. Boxed JavaScript primitives retain object identity; `BigInt` and `Symbol`
+wrapper objects never qualify for fast paths that guard the corresponding primitive type.
+A word-sized `BigInt` key is unboxed and hashed in IR as the table hashes it,
 probes in hash mode with a constant key operand (so a query nothing stores stays sunk), and
 on a hit guards that the found key is a word-sized `BigInt` of the same value (the entry
 position of a bucket-mode hit is read from the slot array). An existing `Set.add` needs no
@@ -811,6 +824,7 @@ private; offsets are derived from the `#[repr(C)]` definitions cited and re-chec
 | 61 | `set.cap` | 24 | u64 | Bucket count, zero or a power of two |
 | 62 | `set.filled` | 40 | u64 | Live keys plus dummies |
 | 63 | `set.mutations` | 48 | u64 | Mutation epoch (checked after reentrant equality) |
+| 98 | `realm.random_state` | `RtShared` layout | u64 | `FREF` names the first of the realm's two GIL-protected xorshift state words. Both are disjoint from heap objects and buffers but not from arbitrary raw addresses. |
 
 Instance inline values: `IREF obj, i` → `obj + 16 + 8*i` (`Instance` is a bare header followed by
 `capacity` values; crates/objects/src/instance.rs:38-80). The `th.*` fields take `REF_TH` as op1.
@@ -1670,6 +1684,9 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 59 `RAISE_CAUGHT` | `raise_caught` | `(th, exception, function, pc)` | val | ALLOC LOAD STORE | an exception raised natively in the loop frame (running `function`, at word offset `pc`, an immediate int) taken to the handler covering it (`vm::unwind::raise_caught`: implicit chaining, the frame's traceback entry with its frame object): the exception for `exc_dst`, or `UNBOUND` while tracing is active (nothing done); never raises |
 | 60 `RAISED_BY` | `raised_by` | `(th, kind i64, a, b)` | val | ALLOC LOAD STORE | the exception an operation the recorder proved raising raises (0: `a[b]`, 1: `a(b)` of a native callee), materialised and taken out of the runtime (`access::raise_natively`); `UNBOUND` when it did not raise |
 | `natives::JS_CONCAT2/3/4` | `js_concat2`, `js_concat3`, `js_concat4` | `(th, str, str[, str[, str]])` | val | ALLOC RAISE | Join exact, type-guarded JS strings as UTF-16. Native-stack input references stay rooted through allocation; no boxed operand window or type-decline check. A pair of adjacent lone surrogate halves joins even across empty pieces. |
+| `natives::JS_APPEND_REPEAT` | `js_append_repeat` | `(th, str, str, count i64)` | val | ALLOC | Append 1–128 copies of a piece of up to 32 code points. Declines a surrogate pair across any seam, active instrumentation, or allocation failure; a guarded unbox replays the original addition. |
+| `natives::JS_CONCAT_COMPARE` | `js_concat_compare` | `(str, str, str, str, str, equality i64)` | i64 | LOAD | Compare the joined first four parts to the fifth without a temporary string. Equality matches the join's canonical representation; relational operations compare UTF-16 units. |
+| `natives::JS_UTF16_DECODED` | `js_utf16_decoded` | `(str)` | i64 | LOAD | Whether the string contains no adjacent surrogate halves stored as separate code points. |
 | `natives::JS_CONCAT_INT/FLOAT` | `js_concat_int`, `js_concat_float` | `(th, str, value i64 \| f64, number_first i64)` | val | ALLOC RAISE | JS `+` of a type-guarded exact str and an `int`- or `flt`-typed number (`record::js` `concat_number`; `number_first` nonzero for `n + str`): `string::concat_i64` writes an int's digits straight into the joined string, `js_runtime::js_concat_number` a double's shortest spelling formatted on the stack. |
 | 61 `STR_BUILD` | `str_build` | `(th, n i64, p0, p1, p2, p3)` | val | ALLOC RAISE | `p0 + … + p(n-1)` of 2–4 exact strs in one allocation: a fused `+` chain (`access::str_concat_at`) or `BUILD_STR`'s pieces, both with one identity rule (one non-empty part is that part, an empty result the shared empty str); `UNBOUND` when a part is not an exact str |
 | 62 `STR_JOIN_ITEMS` | `str_join_items` | `(th, sep, n i64, i0, i1, i2)` | val | ALLOC RAISE | `sep.join(t)` of a tuple `t` the trace built (`access::tuple_items`), its 1–3 exact-str items passed directly so the tuple sinks; `UNBOUND` otherwise |
@@ -2022,6 +2039,36 @@ at the original call with the original operands. Signed ranges clamp in UTF-16;
 a split pair, a boundary pair, or a slice narrower than its source has the same
 stored code points and width as the two ordinary operations.
 
+A short JS join whose pieces are nonempty inline Latin-1 strings can instead emit
+`NEWSTRJOIN type, recipe` (guarded `str`). Length and representation guards precede
+the exact-size allocation; the recipe describes the result's length and ASCII bit.
+The backends take an unreleased size-class slot, initialize the unhashed `str` header
+with `str.utf16_back = 0`, and replay up to five packed payload words including the
+terminator. The collector marks its type pointer but skips field tracing for this
+certified leaf; heap verification still traces the fields to check the certificate.
+No safepoint separates a kept allocation from these stores. The refill
+and exit constructors make the same zero-filled layout; sunk exits replay the words
+into the private string before publishing it. A changed input shape keeps the normal
+UTF-16 join, including surrogate decoding and append buffers.
+
+A dying JS concatenation or all-string template of two to four parts can fuse with
+another `+`, `.length`, or an exact string comparison. Further concatenation joins the
+ordered parts at once. `.length` adds the pieces' UTF-16 lengths even if the seam
+would combine two surrogate halves into one code point. A comparison reads the pieces
+directly. The temporary must be dead even on both successors of a branch; allocation
+elisions guard the heap's observer flag, and fused exits replay from the first join.
+Regrouping strings that came from Python also guards that no surrogate pair is still
+stored as two adjacent surrogate code points.
+
+
+A counted JS loop whose whole body appends one invariant string, increments its
+integer induction variable and branches back below an invariant integer limit can
+append chunks of up to 128 pieces. The trace guards the remaining count and advances
+the counter by the skipped iterations; the ordinary final increment, comparison and
+poll retain their exit snapshots. No intermediate prefix or counter value can be read
+by the skipped iterations. Instrumentation or a refused batch resumes at the first
+addition with the original prefix and counter.
+
 `len(s.encode())` and `len(s.encode("utf-8"))` (`string::builtin_utf8`: no registry or
 error-handler lookup in any mode) of an exact str become `STR_UTF8_LEN` behind a `GE 0` guard;
 a surrogate exits before the encode, which raises `UnicodeEncodeError`. Other codecs and an
@@ -2057,15 +2104,45 @@ returns control to the language implementation, including its coercions and exce
 | Array `includes`, `indexOf`, `lastIndexOf` | The baseline native site and trace guard the selected builtin. Read ordinary dense slots without callbacks, comparing numeric representations including signed zero (NaN matches only for `includes`). For integer needles on short, stable arrays, guarding length and every slot permits a packed lookup instead of a scan. Other number needles on a dense exact array (zero `hdr.aux`) pass the item words, length and the boxed needle to the read-only scans `js_dense_includes` (a `bool`) and `js_dense_index` (the index or -1), which compare immediate words first and float items numerically. Omitted and explicit `undefined` starting positions are distinct for `lastIndexOf`. Holes, accessors and observable coercions take the original call. |
 | Array `shift`, `unshift` | Short fixed-length dense shifts move slot words directly in IR and publish the new length before the next bytecode. Otherwise move the overlap once; the items pointer stays at the GC buffer base. Compiled unshift requires spare capacity, ordinary writable elements and a prototype chain without indexed properties. A declined operation has not yet written anything. |
 | `substr(start, length)` | Immediate bounds on Latin-1/BMP strings normalize to a code-point range for the substring kernel. Wider strings keep UTF-16 slicing. |
+| `substring(start, end)` | Integral or omitted bounds clamp and swap in the UTF-16 substring kernel, which also handles surrogate halves. A directly consumed substring can still fuse with its consumer. |
+| `parseInt`, `Number.parseInt` | Scan the primitive string's digit prefix in its stored character width. Immediate Numbers with a decimal radix are unchanged. Object coercions stay in the native. |
 | `atob`, `btoa` | Primitive Latin-1 strings go directly to the allocating web base64 kernels. Decoding uses the forgiving web alphabet, padding and whitespace rules; errors remain `InvalidCharacterError`. |
-| Array and typed-array `.at(i)` | Reuse indexed loads after normalizing an in-range integer against length. Arrays guard dense storage; fixed-length numeric typed arrays also guard class, flags and live backing. Holes may need inherited reads, and detached views may throw. |
-| `new TypedArrayKind(length)` | `js_new_typed_array` checks the live registered constructor and a callback-free primitive length, then allocates a fresh buffer and view through the VM. The buffer is a real object even before `.buffer` is read. Resizable/growable buffers reserve their `maxByteLength` in the backing cell; the wrapper stores no duplicate capacity. Invalid lengths, allocation failure, objects and other constructors replay at the call site; no user coercion is repeated. |
+| `Bun.escapeHTML` | A primitive string goes directly to the allocating HTML escaper. Clean strings are returned unchanged; other inputs use the native's `ToString` coercion. |
+| Array and typed-array `.at(i)` | Reuse indexed loads after normalizing an in-range integer against length. Arrays guard dense storage; fixed-length numeric typed arrays also guard class, flags and live backing. Holes may need inherited reads. Detached and out-of-bounds typed arrays exit to the native method's `TypeError`, even when the requested index would be absent. |
+| `DataView.prototype.get*` / `set*` | Guard an exact fixed-length view, its live backing and an in-range integer byte offset. Inline unaligned loads and writable stores apply the same Number conversions as typed arrays and use `BSWAP` for non-native byte order. A boolean endian slot selects either order; omitted means big-endian. Float16 and BigInt use specialized conversion helpers; coercion, length tracking and invalid views take the original call. |
+| `new TypedArrayKind(length)` | After guarding the registered constructor and its versions, a small immediate length uses `NEWTYPED` from the unreleased size-class grant. Dynamic immediate lengths guard the inline limit and initialize the empty view's entire geometry before publication. Refill and snapshot materialization construct the same zeroed view; exits replay its geometry stores before exposing it. Other callback-free primitive lengths use `js_new_typed_array`. Small fixed storage is inline in the view's non-moving GC allocation. Before publishing `.buffer` or exporting a persistent raw address, promote those bytes to a pinned cell. Larger private storage is already pinned and the view accounts for it until its canonical `.buffer` is published. Neither case changes view geometry. Resizable/growable buffers reserve their `maxByteLength` in the backing cell; the wrapper stores no duplicate capacity. Invalid lengths, allocation failure, objects and other constructors replay at the call site; no user coercion is repeated. |
+| `Atomics.load`, `store`, `add`, `sub`, `and`, `or`, `xor`, `exchange`, `compareExchange` | Guard a live integer view and an in-bounds immediate index, then resolve the element address in IR. Aligned Number elements use sequentially consistent `ATLOAD`, `ATSTORE`, `ATADD`, `ATSUB`, `ATAND`, `ATOR`, `ATXOR`, `ATXCHG` and `ATCAS`. These are ordered effects even when unused: potentially aliased byte loads are invalidated, not view metadata. BigInts use `js_atomic_bigint` / `js_atomic_bigint_store`. Stores return the original int Number or BigInt, not the wrapped element. Coercions, unaligned Number elements and invalid views stay with the native. |
 | Typed-array `.fill(value, start?, end?)` | For integral Number operands `js_typed_fill` resolves bounds against the live writable Number view and writes its element bytes, returning the original receiver. The store invalidates aliased reads. Detached, out-of-bounds and immutable views decline before writing. |
+| Typed-array `.set(source, offset?)` | The trace resolves live typed-array spans and guards the destination bounds before copying. Coercive offsets and invalid spans fall back before copying, so the native method can coerce the offset before bounds validation. Different element kinds convert; overlapping typed views preserve the original source. An exact array must be dense and contain only primitives of the destination's content type before any store. |
+| Typed-array `.copyWithin(target, start, end?)` | A checked writable span and integral bounds feed an overlapping-safe move. Returns the receiver; the store invalidates aliased reads. |
+| Typed-array `.slice(start?, end?)` | Guards the receiver's constructor and inherited species getter, then allocates a builtin view and copies the selected elements into private fixed backing. The result publishes an independent `.buffer` when needed, promoting inline bytes as for the length constructor. |
+| Typed-array `.subarray(start?, end?)` | Uses the same species guards but allocates a view that shares the backing cell and canonical buffer with the receiver. If the buffer cannot replace its cell, the view borrows the cell through its traced buffer edge. Without a guard that the buffer is already published, the helper may promote the receiver's inline bytes. That path is a store effect and later accesses reload `jsta.cell` and `backing.data`. A length-tracking view over a resizable `ArrayBuffer` stays length-tracking when `end` is omitted. |
 | Typed-array `indexOf`, `lastIndexOf`, `includes` | With an integer or omitted fromIndex on a fixed-length view in bounds, the class, flags and live guards of `.at(i)` address the elements in IR. `js_typed_search` takes them, the count and the boxed search value, which it compares without coercion: it maps the value to the element bits of the kind (a float zero matches both zeros; NaN only for `includes`, element by element) and scans 64 bytes per step (`memchr`/`memrchr` for byte kinds). The index or -1 narrows to an int; `includes` compares it with zero. A view that went out of bounds exits, and the method throws. |
 | `Bun.indexOfLine(buffer, offset?)` | With an integer or omitted offset and a typed array guarded as for `indexOf`, `js_index_of_line` runs `memchr` for `\n` over the view's bytes. `ArrayBuffer`, `DataView` and length-tracking views keep the native. |
+| `Buffer` and text codec byte views | The class, fixed length, live bounds and private unexported backing are guarded, then the byte address and count are loaded in IR. `ArrayBuffer`, `DataView`, Python exporters, shared storage and length-tracking views keep the native. |
+| `ArrayBuffer.isView` | On a known typed array or `DataView`, the exact class proves the brand even when its backing is detached. Other values keep the native. |
+| `Buffer.equals` and `Buffer.compare` | `js_byte_compare` compares the two guarded byte intervals without allocating. |
+| `Buffer.copy` / `copyBytes` | `js_byte_copy` receives the destination address after clamping and copies the source interval with overlap allowed. |
+| `Buffer.alloc` with a byte pattern / `fillPattern` | `js_byte_fill` repeats the pattern with overlap allowed. It returns the original receiver. |
+| `Buffer.indexOf`, `lastIndexOf`, `includes` | `js_byte_search` searches a guarded byte needle; `js_byte_search_ascii` borrows a guarded ASCII needle directly and `js_byte_search_text` encodes other strings to UTF-8. |
+| `Buffer.byteLength(str)` | `js_byte_utf8_len` computes the UTF-8 size of a guarded string without allocation. |
+| `TextDecoder` streaming boundary / `utf8CompleteLength` | `js_byte_complete` reads only the end of the guarded byte interval. |
+| `Buffer.toString` and `TextDecoder.decode` | `js_byte_decode` allocates the decoded string from the guarded byte interval and already-evaluated flags, including UTF-8 fatal and BOM handling. UTF-8 replacement decoding writes compact string units without an intermediate heap UTF-8 string. |
+| `Buffer.from` and `TextEncoder.encode` | `js_byte_encode` allocates the byte array from a guarded string in the selected format. `js_byte_encode_buffer` allocates the builtin Buffer directly, but declines construction that could run user code. |
+| `TextEncoder.encodeInto` and `Buffer.write` | `js_byte_encode_into` writes whole scalars within a guarded writable byte interval and allocates the count pair. |
 | `Array.isArray`, `isinstance(x, list)` | The exact array tag proves the JS brand. List-backed `arguments` and proxies keep runtime brand checks. Python uses the `isinstance` class/MRO guards. |
+| `Function.prototype.apply`, `Reflect.apply` | Short dense arrays and unmodified `arguments` guard their length and load their own elements. Fixed live numeric typed arrays also guard the intrinsic `length` lookup. The argument refs enter a simple JS function's call window, or a guarded native leaf or typed signature. Null or undefined supplies no arguments only to `Function.prototype.apply`; observable reads keep the native. |
+| Non-strict ordinary `this` binding | Only a function with a receiver binding emits the in-place `JS_UNARY SLOPPY_THIS` in its prologue before parameter defaults. The interpreter and baseline pass through proven object receivers without a call or a write. Threaded `ENTER` can skip the adjacent binding when it has nothing to do and no instruction hook observes it. Direct and inlined calls, including `call` and `apply`, pass the raw argument. A nullish receiver uses the callee frame's realm global, guarded objects pass through, and other receivers use a helper shared with the interpreter's `ToObject` path. Strict and lexical receivers are not normalized. Inherited accessors keep the original receiver, including on primitives; a string index miss uses the same guarded prototype walk as an array hole, falling back when it may invoke a getter. |
 | `is_integer`, `isInteger`, `isSafeInteger` | Immediate integers are integral and safe. Floats compare with their truncation and a finite or safe magnitude bound. JS nonnumbers return false without coercion. |
+| `Object.is` | Immediate Numbers compare in IR, with signed zero distinguished and all NaNs equal. Boxed nonnumbers use SameValue without coercion. |
+| `Math.pow` | Shares the Number lowering with `**`. Small exact powers stay in IR, and guarded inputs that need no JavaScript special cases call the platform power function with unboxed doubles. |
+| `Math.sign` | Ordered comparisons select −1, 1, or the original zero or NaN. |
+| `Math.hypot` | Numeric operands use a scaled norm; infinity wins over NaN. Wider calls update the scale and sum without an argument pack. |
+| `Math.random` | Advances the realm's GIL-protected xorshift128+ state with ordinary memory operations, even when its result is unused. Unrolled draws can forward both words, but state is committed before any exit that can observe the draw. The seed and 53-bit output follow JSC; the same seed gives the same sequence in every tier. AArch64 fuses conversion and the exact binary scaling into a fixed-point conversion. |
 | `int.bit_length()`, `Math.clz32` | `CLZ` uses the absolute widened Python magnitude or the JS `ToUint32` input. The Python low-bit idiom `(x & -x).bit_length()` uses `CTZ` and yields zero for `x == 0`. |
+| `Bun.stripANSI` | An exact string without an ESC or C1 introducer returns the original string after a pure scan. The dirty path calls the allocating escape remover. |
+| `Bun.stringWidth` | An exact string uses a pure display width helper with default options, or reads live options under a literal-shape guard. Observable options and input coercions stay in the native call. |
+| `Bun.hash` | An exact string, a non-shared exact `ArrayBuffer`, or a guarded live typed-array span with an immediate or omitted seed reaches Wyhash and allocates its BigInt in an `ALLOC_RAISE` helper. |
 
 `JS_LOAD_METHOD` on a typed array, exact or a subclass instance (`Buffer`, `class X extends
 Float64Array`), can put the pinned method (an unbound native of the kind or

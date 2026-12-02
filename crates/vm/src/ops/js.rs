@@ -42,7 +42,7 @@ use compiler::opflags::{
     JS_OP_ADD, JS_OP_AEQ, JS_OP_ANE, JS_OP_BITAND, JS_OP_BITOR, JS_OP_BITXOR, JS_OP_DIV, JS_OP_GE,
     JS_OP_GT, JS_OP_IN, JS_OP_LE, JS_OP_LT, JS_OP_MOD, JS_OP_MUL, JS_OP_PREPARE_KEY, JS_OP_SEQ, JS_OP_SHL,
     JS_OP_SHR, JS_OP_SNE, JS_OP_SUB, JS_OP_USHR, JS_UNARY_BITNOT, JS_UNARY_BOOL, JS_UNARY_DEC,
-    JS_UNARY_INC, JS_UNARY_NEG, JS_UNARY_NOT, JS_UNARY_POS, JS_UNARY_TONUMERIC, JS_UNARY_TOSTRING,
+    JS_UNARY_INC, JS_UNARY_NEG, JS_UNARY_NOT, JS_UNARY_POS, JS_UNARY_SLOPPY_THIS, JS_UNARY_TONUMERIC, JS_UNARY_TOSTRING,
 };
 use objects::dict::{self, Dict};
 use objects::int;
@@ -940,6 +940,26 @@ pub unsafe fn JS_BINOP_K(st: &mut St, o: impl Operands) -> Ctl {
     unsafe { binop_into(st, o, flags & !JS_BINOP_K_LEFT, x, y) }
 }
 
+/// Proves an already-bound object without consulting the runtime. Only generic heap
+/// values with integer or native storage can hide a JS BigInt or Symbol.
+#[inline(always)]
+pub fn keep_sloppy_this(value: Value) -> bool {
+    const LIST_MIN: u64 = Value::NAN_BASE | ((abi::Kind::List as u64) << 47);
+    // Exact lists and dicts share the same high halfword.
+    if value.to_bits() >> 48 == LIST_MIN >> 48 {
+        return true;
+    }
+    if value.to_bits() >= LIST_MIN {
+        return !value.is_bigint();
+    }
+    if value.is_obj() {
+        // SAFETY: the OBJ tag represents a live heap object with a GC header.
+        let kind = unsafe { (*value.as_ptr::<abi::GcHeader>()).kind() };
+        return !matches!(kind, abi::ObjKind::BigInt | abi::ObjKind::Native);
+    }
+    false
+}
+
 /// `JS_UNARY A, B, C`: `R[A] = <op C> R[B]`.
 ///
 /// # Safety
@@ -971,6 +991,9 @@ pub unsafe fn JS_UNARY(st: &mut St, o: impl Operands) -> Ctl {
             unsafe { st.w(o.a(), result) };
             return Ctl::Next;
         }
+    }
+    if op == JS_UNARY_SLOPPY_THIS && keep_sloppy_this(value) {
+        return Ctl::Next;
     }
     let result = if let Some(result) = fast_unary(op, value) {
         result
@@ -1167,6 +1190,8 @@ pub mod hot {
             step(value, Value::int(-1).unwrap(), -1.0)
         } else if op == JS_UNARY_TOSTRING && value.is_str() {
             Some(value)
+        } else if op == JS_UNARY_SLOPPY_THIS && super::keep_sloppy_this(value) {
+            return Ctl::Next;
         } else {
             None
         };

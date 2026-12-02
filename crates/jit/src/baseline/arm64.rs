@@ -3494,13 +3494,52 @@ impl Compiler<'_, '_> {
         self.asm.str(X0, BASE, dest as i64 * 8);
     }
 
-    /// GC-free primitive unary conversions. A possible user conversion is a cold miss.
+    /// `SLOPPY_THIS` updates its source slot only when it needs conversion. The common
+    /// `List`/`Dict` tags share one high halfword, so no complete load or store is needed.
+    fn sloppy_this(&mut self, pc: usize, len: usize, slot: usize) {
+        let slow = self.slow(pc, len);
+        let (other, generic, done) = (self.asm.label(), self.asm.label(), self.pcs[pc + len]);
+        self.asm.mem(IntMem::LdrshW, X2, BASE, slot as i64 * 8 + 6);
+        self.asm.put(a::cmn_imm(W, X2, (0x1_0000 - (LIST_HI >> 1)) as u32, false));
+        self.asm.b_cond(Cond::Ne, other);
+
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(other);
+        self.asm.ldr(X0, BASE, slot as i64 * 8);
+        self.asm.tag(X2, X0);
+        self.asm.cmp_tag(X2, STR_HI);
+        self.asm.b_cond(Cond::Ls, generic);
+        self.asm.cmp_tag(X2, BIGINT_HI);
+        self.asm.b_cond(Cond::Ne, done);
+        self.asm.b(Target::Label(slow));
+
+        self.asm.bind(generic);
+        self.asm.cmp_tag(X2, HEAP_HI);
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.put(a::logical_imm(Logic::And, X, X0, X0, Value::PAYLOAD_MASK));
+        self.asm.mem(IntMem::Ldrb, X2, X0, abi::GcHeader::KIND_OFFSET as i64);
+        self.asm.put(a::cmp_imm(W, X2, abi::ObjKind::BigInt as u32, false));
+        self.asm.b_cond(Cond::Eq, slow);
+        self.asm.put(a::cmp_imm(W, X2, abi::ObjKind::Native as u32, false));
+        self.asm.b_cond(Cond::Ne, done);
+        self.asm.b(Target::Label(slow));
+        self.asm.section = section;
+    }
+
+    /// Primitive unary operations. Conversions that may allocate or call out run cold.
     fn js_unary(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
         use compiler::opflags::{JS_UNARY_BOOL, JS_UNARY_NOT};
-        if ins.a() * 8 > MAX_SLOT_BYTES || !self.load(X0, Operand::R(ins.b())) {
+        if ins.a() * 8 > MAX_SLOT_BYTES {
             return false;
         }
         let op = ins.c() as u32;
+        if op == compiler::opflags::JS_UNARY_SLOPPY_THIS {
+            self.sloppy_this(pc, len, ins.b());
+            return true;
+        }
+        if !self.load(X0, Operand::R(ins.b())) {
+            return false;
+        }
         if matches!(op, JS_UNARY_BOOL | JS_UNARY_NOT) {
             self.bool_result(ins.a(), |this, yes, no| {
                 let (truthy, falsy) = if op == JS_UNARY_BOOL { (yes, no) } else { (no, yes) };
@@ -6657,6 +6696,33 @@ impl Compiler<'_, '_> {
                 self.asm.b(Target::Label(done));
                 self.asm.section = section;
                 return;
+            }
+            CompiledLeaf::Sign => {
+                // Both zeros and NaNs keep their bits; other Numbers select a signed unit.
+                let (double, sign, preserve, store) =
+                    (self.asm.label(), self.asm.label(), self.asm.label(), self.asm.label());
+                self.asm.cmp_tag(X1, INT_HI);
+                self.asm.b_cond(Cond::Ne, double);
+                self.asm.sext(X7, X0);
+                self.asm.cbz(false, X, X7, preserve);
+                self.asm.b(Target::Label(sign));
+                self.asm.bind(double);
+                self.asm.b_cond(Cond::Hi, rust);
+                self.asm.put(a::logical_imm(Logic::And, X, X8, X0, !(1_u64 << 63)));
+                self.asm.cbz(false, X, X8, preserve);
+                self.asm.imm(X7, f64::INFINITY.to_bits());
+                self.asm.put(a::cmp(X, X8, X7, Shift::Lsl, 0));
+                self.asm.b_cond(Cond::Hi, preserve);
+                self.asm.mov(X7, X0);
+                self.asm.bind(sign);
+                self.asm.imm(X6, Value::int(1).unwrap().to_bits());
+                self.asm.imm(X8, Value::int(-1).unwrap().to_bits());
+                self.asm.put(a::cmp_imm(X, X7, 0, false));
+                self.asm.put(a::cond_select(CondSel::Csel, X, X6, X8, X6, Cond::Lt));
+                self.asm.b(Target::Label(store));
+                self.asm.bind(preserve);
+                self.asm.mov(X6, X0);
+                self.asm.bind(store);
             }
             CompiledLeaf::Abs => {
                 // An int's magnitude (2^46 does not fit: the Rust leaf boxes it); a double

@@ -350,7 +350,7 @@ pub unsafe extern "C" fn napi_get_typedarray_info(
     if buffers::typed_array(&value).is_none() {
         return env.set(status::INVALID_ARG);
     }
-    let Some(view) = napi_api::view(value) else { return env.set(status::INVALID_ARG) };
+    let Some(view) = js!(env, napi_api::view(env.rt(), value)) else { return env.set(status::INVALID_ARG) };
     // SAFETY: valid out-pointers when non-null.
     unsafe {
         if !kind.is_null() {
@@ -439,7 +439,7 @@ pub unsafe extern "C" fn napi_get_dataview_info(
     if buffers::data_view(&value).is_none() {
         return env.set(status::INVALID_ARG);
     }
-    let Some(view) = napi_api::view(value) else { return env.set(status::INVALID_ARG) };
+    let Some(view) = js!(env, napi_api::view(env.rt(), value)) else { return env.set(status::INVALID_ARG) };
     // SAFETY: valid out-pointers when non-null.
     unsafe {
         if !byte_length.is_null() {
@@ -474,7 +474,7 @@ pub unsafe extern "C" fn napi_create_buffer(env: napi_env, size: usize, data: *m
     // SAFETY: valid out-pointer.
     unsafe { env.put(result, buffer) };
     if !data.is_null() {
-        let view = napi_api::view(buffer).expect("a Buffer is a view");
+        let view = js!(env, napi_api::view(env.rt(), buffer)).expect("a Buffer is a view");
         // SAFETY: valid out-pointer.
         unsafe { *data = view_data(view.buffer, view.byte_offset) };
     }
@@ -525,7 +525,7 @@ pub unsafe extern "C" fn napi_create_buffer_copy(
         check_arg!(env, data);
     }
     let buffer = js!(env, helper_call(env, "buffer", &[napi_api::number(length as f64)]));
-    let view = napi_api::view(buffer).expect("a Buffer is a view");
+    let view = js!(env, napi_api::view(env.rt(), buffer)).expect("a Buffer is a view");
     let target = view_data(view.buffer, view.byte_offset);
     if length > 0 {
         // SAFETY: the fresh buffer has `length` bytes at `target`; `data` is readable.
@@ -592,7 +592,7 @@ pub unsafe extern "C" fn napi_is_buffer(env: napi_env, value: napi_value, result
 pub unsafe extern "C" fn napi_get_buffer_info(env: napi_env, value: napi_value, data: *mut *mut c_void, length: *mut usize) -> napi_status {
     let env = env_not_in_gc!(env);
     let value = value!(env, value);
-    let Some(view) = napi_api::view(value) else { return env.set(status::INVALID_ARG) };
+    let Some(view) = js!(env, napi_api::view(env.rt(), value)) else { return env.set(status::INVALID_ARG) };
     let bytes = view.length * view.kind.map_or(1, buffers::ElemKind::width);
     // SAFETY: valid out-pointers when non-null.
     unsafe {

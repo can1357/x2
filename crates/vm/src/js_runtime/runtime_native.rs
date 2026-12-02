@@ -207,6 +207,7 @@ pub(super) static RUNTIME_FUNCTIONS: &[MethodDef] = &[
     super::deep_equals::METHOD,
     positional("deepEqualsWithStack", 4, super::deep_equals::with_stack),
     super::wyhash::METHOD,
+    super::wyhash::BUN_METHOD,
     super::path_normalize::METHOD,
     super::yaml::PARSE,
     super::yaml::RESOLVE,
@@ -218,6 +219,7 @@ pub(super) static RUNTIME_FUNCTIONS: &[MethodDef] = &[
     positional("gcAggressionLevel", 1, gc_aggression_level).with_sig(&GC_AGGRESSION_SIG),
     positional("setJitDeferral", 1, set_jit_deferral).with_sig(&SET_JIT_DEFERRAL_SIG),
     positional("imageSystemBackend", 1, image_system_backend),
+    super::html::METHOD,
 ];
 
 /// The `internal:runtime` module object, built once per interpreter.

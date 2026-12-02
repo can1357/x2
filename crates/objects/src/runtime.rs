@@ -301,6 +301,12 @@ pub struct RtShared {
     jit_dep_hook: Option<JitDepHook>,
     /// Literal layout IDs contain only owned spelling data, not GC edges.
     pub(crate) literal_shapes: crate::dict::ShapeIds,
+    /// `Math.random` state for this JS realm, initialized when its globals are installed.
+    /// Workers and isolated tests have separate runtimes; threads sharing one serialize access
+    /// and publish updates through the interpreter GIL's mutex hand-off.
+    pub js_random_state: [u64; 2],
+    /// The last seed supplied to this realm's `Math.random` generator.
+    pub js_random_seed: u32,
 }
 
 /// The runtime context. See the module docs.
@@ -421,6 +427,8 @@ impl RtShared {
             capi_cyclic: 0,
             jit_dep_hook: None,
             literal_shapes: crate::dict::ShapeIds::default(),
+            js_random_state: [0; 2],
+            js_random_seed: 0,
         })
     }
     /// Reports the interpreter-wide object-runtime roots, without any thread-local roots.

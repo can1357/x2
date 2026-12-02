@@ -74,8 +74,6 @@ pub(super) struct Candidate {
     /// The register the slice lands in.
     result: usize,
     consumer: Use,
-    /// `substring`'s callee and its value: recorded as `CALLG`, its pin goes with the group.
-    callee: Option<(IrRef, Value)>,
     /// The consumer's pc, the recorder's instruction count there and the `CALLG` count.
     at: u32,
     count: u32,
@@ -128,7 +126,6 @@ fn use_of(
 }
 
 /// Registers a candidate for the producer `insn`, the consumer `distance` instructions on.
-#[expect(clippy::too_many_arguments, reason = "one candidate's parts")]
 fn register(
     rec: &mut Recorder,
     insn: &Insn,
@@ -137,7 +134,6 @@ fn register(
     bounds: [(IrRef, Value); 2],
     result: usize,
     (consumer, at, distance): (Use, u32, u32),
-    callee: Option<(IrRef, Value)>,
 ) {
     rec.slice_use = Some(Candidate {
         group: Group {
@@ -153,11 +149,9 @@ fn register(
         len_now: string::len(text.1),
         result,
         consumer,
-        callee,
         at,
         count: rec.count + distance,
-        // `substring` itself runs as a `CALLG` step.
-        callgs: rec.callgs + u32::from(callee.is_some()),
+        callgs: rec.callgs,
     });
 }
 
@@ -201,7 +195,7 @@ pub(super) fn python_slice(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let start = value_ref(rec, insn.b)?;
     let stop = value_ref(rec, insn.b + 1)?;
     let bounds = [(start, parts[0]), (stop, parts[1])];
-    register(rec, insn, helpers::STR_SLICE_PY, (source, text), bounds, item.a, (found, consumer.pc, 2), None);
+    register(rec, insn, helpers::STR_SLICE_PY, (source, text), bounds, item.a, (found, consumer.pc, 2));
     Ok(())
 }
 
@@ -232,7 +226,7 @@ pub(super) fn python_constant_slice(
     };
     let source = rec.get(insn.b)?;
     let bounds = [(rec.constant(start)?, start), (rec.constant(stop)?, stop)];
-    register(rec, insn, helpers::STR_SLICE_PY, (source, text), bounds, insn.a, (found, consumer.pc, 1), None);
+    register(rec, insn, helpers::STR_SLICE_PY, (source, text), bounds, insn.a, (found, consumer.pc, 1));
     Ok(())
 }
 
@@ -252,15 +246,16 @@ fn js_arguments(rec: &Recorder, insn: &Insn) -> Option<[Value; 2]> {
         .then_some(values)
 }
 
-/// A string whose UTF-16 length is its unit count.
-fn js_text(value: Value) -> Option<Gc<Str>> {
-    Gc::<Str>::exact(value).filter(|&text| string::unit_width(text) <= 2)
-}
-
-/// A `slice` leaf call on a string (`this`, arguments `args`), its callee guarded.
+/// A `slice` or `substring` leaf call on a string, with the callee already guarded.
 pub(super) fn js_producer(rec: &mut Recorder, insn: &Insn, leaf: JsLeaf, this: IrRef, args: [IrRef; 2]) {
-    if leaf != JsLeaf::StringSlice || !unobserved(rec)
-        || (!rec.frames.is_empty() && (rec.run.is_some()
+    let kind = match leaf {
+        JsLeaf::StringSlice => helpers::STR_SLICE_JS,
+        JsLeaf::StringSubstring => helpers::STR_SUBSTRING_JS,
+        _ => return,
+    };
+    let substring = kind == helpers::STR_SUBSTRING_JS;
+    if !unobserved(rec)
+        || (!rec.frames.is_empty() && (substring || rec.run.is_some()
             || rec.frames.iter().any(|frame| !frame.plain_return() || frame.generator.is_some())))
     {
         return;
@@ -268,13 +263,14 @@ pub(super) fn js_producer(rec: &mut Recorder, insn: &Insn, leaf: JsLeaf, this: I
     let Some(values) = js_arguments(rec, insn) else { return };
     let Some(text) = Gc::<Str>::exact(rec.value(insn.b)) else { return };
     let Some(consumer) = decode(rec.code(), insn.next) else { return };
-    let found = append_use(rec, &consumer, insn.a).or_else(|| {
+    let append = if substring { None } else { append_use(rec, &consumer, insn.a) };
+    let found = append.or_else(|| {
         if !rec.frames.is_empty() || string::unit_width(text) > 2 { return None; }
         use_of(rec, &consumer, insn.a, &[insn.a], insn.pc)
     });
     let Some(found) = found else { return };
     let bounds = [(args[0], values[0]), (args[1], values[1])];
-    register(rec, insn, helpers::STR_SLICE_JS, (this, text), bounds, insn.a, (found, consumer.pc, 1), None);
+    register(rec, insn, kind, (this, text), bounds, insn.a, (found, consumer.pc, 1));
 }
 
 /// Only an immediate `prefix + slice` of a dying temporary: no intervening operation,
@@ -290,43 +286,6 @@ fn append_use(rec: &Recorder, add: &Insn, result: usize) -> Option<Use> {
     writes_die(rec, add, Some(add.a), None, &[result]).then_some(Use::Append { prefix })
 }
 
-/// `String.prototype.substring` called as a method on a string: no lowering of its own (a
-/// `CALLG` step), so the group starts before the call's guards and its consumer guards the
-/// callee again.
-pub(super) fn js_substring(
-    rec: &mut Recorder,
-    insn: &Insn,
-    callee_slot: usize,
-    callee: Value,
-) -> RecResult<()> {
-    let substring = descr::native_def(callee).is_some_and(|def| def.js_receiver && def.name == "substring");
-    if !substring || !rec.code().has_flags(CodeFlags::JS) || !eligible(rec) {
-        return Ok(());
-    }
-    let (Some(text), Some(values)) = (js_text(rec.value(insn.b)), js_arguments(rec, insn)) else {
-        return Ok(());
-    };
-    let Some(consumer) = decode(rec.code(), insn.next) else {
-        return Ok(());
-    };
-    let Some(found) = use_of(rec, &consumer, insn.a, &[insn.a], insn.pc) else {
-        return Ok(());
-    };
-    let target = value_ref(rec, callee_slot)?;
-    let source = rec.get(insn.b)?;
-    let mut bounds = [(IrRef::NONE, Value::UNDEFINED); 2];
-    for (index, bound) in bounds.iter_mut().enumerate() {
-        *bound = if index < insn.c {
-            (value_ref(rec, insn.b + 1 + index)?, values[index])
-        } else {
-            (rec.kval(Value::UNDEFINED)?, Value::UNDEFINED)
-        };
-    }
-    let kind = helpers::STR_SUBSTRING_JS;
-    register(rec, insn, kind, (source, text), bounds, insn.a, (found, consumer.pc, 1), Some((target, callee)));
-    Ok(())
-}
-
 /// Takes the candidate waiting for `insn` when it is still valid there.
 fn take(rec: &mut Recorder, insn: &Insn) -> Option<Candidate> {
     if rec.slice_use.as_ref().is_none_or(|plan| plan.at != insn.pc) {
@@ -337,18 +296,10 @@ fn take(rec: &mut Recorder, insn: &Insn) -> Option<Candidate> {
         && rec.count == plan.count && rec.callgs == plan.callgs).then_some(plan)
 }
 
-/// Rolls the group back and records what every fused use needs first: the allocation
-/// observer guard, `substring`'s callee and the typed text.
+/// Rolls the group back and guards that the allocation is unobserved, on an exact string.
 fn begin(rec: &mut Recorder, plan: &Candidate) -> RecResult<IrRef> {
     restart(rec, plan.group.clone());
     helpers::guard_unobserved_allocs(rec)?;
-    if let Some((target, callee)) = plan.callee {
-        let function = calls::guard_identity(rec, target, callee)?;
-        let def = descr::native_def(callee).expect("substring is native");
-        let current = rec.emit(IrOp::FLOAD, IrType::PTR, function.0, Field::NativeDef as u16)?;
-        let expected = access::kptr(rec, core::ptr::from_ref(def).addr())?;
-        rec.guard(IrOp::EQ, current, expected)?;
-    }
     slice_typed(rec, plan.text, IrType::STR)
 }
 

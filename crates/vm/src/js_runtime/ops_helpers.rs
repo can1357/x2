@@ -24,7 +24,7 @@ use super::{
     JS_NUMBER_PROTO_KEY, JS_OBJECT_PROTO_KEY, JS_RANGE_ERROR_TYPE, JS_REFERENCE_ERROR_TYPE,
     JS_STRING_PROTO_KEY, JS_SYNTAX_ERROR_TYPE, JS_TYPE_ERROR_TYPE, arguments, bigint, binds_receiver,
     call_this, globals, int_value, is_callable, name, new_str, number_value, promise, properties,
-    rust_text, state_rt, str_is, symbols, type_error, type_rt, utf16_units,
+    rust_text, state_rt, str_is, symbols, type_error, type_rt,
 };
 use crate::state::{NameSlot, VmThread};
 
@@ -248,6 +248,15 @@ pub(super) fn integer_to_string(rt: &mut Rt, n: i64) -> PyResult<Value> {
 /// # Errors
 /// Propagates errors of user `toString`/`valueOf` methods.
 pub fn js_to_string(rt: &mut Rt, val: Value) -> PyResult<Value> {
+    to_string_with::<false>(rt, val)
+}
+
+/// `ToString` with Bun's error messages for failed coercion.
+pub(super) fn bun_to_string(rt: &mut Rt, val: Value) -> PyResult<Value> {
+    to_string_with::<true>(rt, val)
+}
+
+fn to_string_with<const BUN: bool>(rt: &mut Rt, val: Value) -> PyResult<Value> {
     match val {
         v if v.is_str() => Ok(v),
         v if v.is_int() => integer_to_string(rt, v.as_int()),
@@ -260,8 +269,8 @@ pub fn js_to_string(rt: &mut Rt, val: Value) -> PyResult<Value> {
         v if let Some(n) = bigint::integer(v) => new_str(rt, &int::decimal_text(n)),
         v if symbols::is_symbol(rt, v) => Err(type_error(rt, "Cannot convert a symbol to a string")),
         v => {
-            let primitive = to_primitive(rt, v, PrimitiveHint::String)?;
-            js_to_string(rt, primitive)
+            let primitive = to_primitive_with::<BUN>(rt, v, PrimitiveHint::String)?;
+            to_string_with::<BUN>(rt, primitive)
         }
     }
 }
@@ -290,15 +299,17 @@ impl PrimitiveHint {
     }
 }
 
-/// The JS prototype a class instance inherits after its class members: the prototype dict
-/// of the `String`/`Number`/`Boolean` it wraps or extends, or of the function its class
-/// extends.
+/// The JS prototype a wrapper or function subclass inherits after its class members.
 fn inherited_proto(rt: &Rt, obj: Value) -> Option<Value> {
     globals::wrapper_proto(rt, obj).or_else(|| super::function_base::instance_proto(rt, obj))
 }
 
 /// `ToPrimitive`, including an object's well-known `Symbol.toPrimitive` hook.
 pub(super) fn to_primitive(rt: &mut Rt, val: Value, hint: PrimitiveHint) -> PyResult<Value> {
+    to_primitive_with::<false>(rt, val, hint)
+}
+
+fn to_primitive_with<const BUN: bool>(rt: &mut Rt, val: Value, hint: PrimitiveHint) -> PyResult<Value> {
     if is_primitive(val) || symbols::is_symbol(rt, val) {
         return Ok(val);
     }
@@ -307,7 +318,12 @@ pub(super) fn to_primitive(rt: &mut Rt, val: Value, hint: PrimitiveHint) -> PyRe
         let method = get_prop(rt, val, key)?;
         if !method.is_undefined() && !method.is_none() {
             if !is_callable(rt, method) {
-                return Err(type_error(rt, "Symbol.toPrimitive is not callable"));
+                let message = if BUN {
+                    "Symbol.toPrimitive is not a function, undefined, or null"
+                } else {
+                    "Symbol.toPrimitive is not callable"
+                };
+                return Err(type_error(rt, message));
             }
             // A getter may have produced the only reference to `method`.
             let result = abi::rooted(rt, 1, |rt, roots| {
@@ -318,7 +334,8 @@ pub(super) fn to_primitive(rt: &mut Rt, val: Value, hint: PrimitiveHint) -> PyRe
             if is_primitive(result) || symbols::is_symbol(rt, result) {
                 return Ok(result);
             }
-            return Err(type_error(rt, "Cannot convert object to primitive value"));
+            let message = if BUN { "Symbol.toPrimitive returned an object" } else { "Cannot convert object to primitive value" };
+            return Err(type_error(rt, message));
         }
     }
     let order = if hint == PrimitiveHint::String {
@@ -370,7 +387,8 @@ pub(super) fn to_primitive(rt: &mut Rt, val: Value, hint: PrimitiveHint) -> PyRe
         }
         return repr::to_str(rt, val);
     }
-    Err(type_error(rt, "Cannot convert object to primitive value"))
+    let message = if BUN { "No default value" } else { "Cannot convert object to primitive value" };
+    Err(type_error(rt, message))
 }
 
 /// Whether the object `val` has no JS object model: no dict (a JS object), list (an array),
@@ -578,8 +596,8 @@ pub fn js_abstract_eq(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
     }
     let (object, primitive) = if is_primitive(a) { (b, a) } else { (a, b) };
     if primitive.is_bool() {
-        let x = js_to_number(rt, object)?;
-        return Ok(x == if primitive.as_bool() { 1.0 } else { 0.0 });
+        // Abstract equality converts the boolean, not the object, to a number first.
+        return js_abstract_eq(rt, object, int_value(i64::from(primitive.as_bool())));
     }
     let converted = to_primitive(rt, object, PrimitiveHint::Default)?;
     js_abstract_eq(rt, converted, primitive)
@@ -629,12 +647,7 @@ fn with_primitives<R>(
 /// `IsLessThan` once both operands are primitives.
 fn compare_primitives_lt(rt: &mut Rt, pa: Value, pb: Value) -> PyResult<Option<bool>> {
     if let (Some(x), Some(y)) = (Gc::<Str>::exact(pa), Gc::<Str>::exact(pb)) {
-        let ordering = if string::unit_width(x) <= 2 && string::unit_width(y) <= 2 {
-            string::compare(x, y)
-        } else {
-            utf16_units(x).cmp(&utf16_units(y))
-        };
-        return Ok(Some(ordering.is_lt()));
+        return Ok(Some(string::compare_utf16(x, y).is_lt()));
     }
     if bigint::integer(pa).is_some() || bigint::integer(pb).is_some() {
         return bigint::compare(rt, pa, pb, RichOp::Lt);
@@ -737,6 +750,7 @@ pub fn binop(rt: &mut Rt, op: u32, a: Value, b: Value) -> PyResult<Value> {
 /// allocation ([`string::concat_ascii`]: a number's digits never become a string of their
 /// own). `None` for any other pair (objects, symbols, `BigInt`s), which [`add`] converts.
 /// The `+` slow paths of every tier try it first.
+#[inline]
 pub fn js_concat_primitive(rt: &mut Rt, a: Value, b: Value) -> Option<PyResult<Value>> {
     let (text, other, text_first) = match Gc::<Str>::exact(a) {
         Some(text) => (text, b, true),
@@ -803,10 +817,28 @@ fn add(rt: &mut Rt, a: Value, b: Value) -> PyResult<Value> {
     })
 }
 
+/// JavaScriptCore's upper bound for repeated squaring instead of the platform power function.
+pub const JS_POW_INTEGER_LIMIT: f64 = 1000.0;
+
+// SAFETY: libm's scalar power takes no pointers and is total on binary64 inputs.
+unsafe extern "C" {
+    /// Platform power on two doubles, without JavaScript's exponentiation special cases.
+    #[link_name = "pow"]
+    pub safe fn js_pow_libm(x: f64, y: f64) -> f64;
+}
+
 /// JS `**` on doubles.
+#[inline]
 pub fn js_pow(x: f64, y: f64) -> f64 {
     if y.is_nan() || (x.abs() == 1.0 && y.is_infinite()) {
         return f64::NAN;
+    }
+    match y {
+        0.0 => return 1.0,
+        1.0 => return x,
+        2.0 => return x * x,
+        3.0 => return x * (x * x),
+        _ => {}
     }
     // Rounded as JavaScriptCore's `operationMathPow` rounds (Bun's results): `±0.5` through
     // a square root, an integer exponent in `0..=1000` by repeated squaring, the rest by
@@ -829,7 +861,7 @@ pub fn js_pow(x: f64, y: f64) -> f64 {
             1.0 / x.sqrt()
         };
     }
-    if (0.0..=1000.0).contains(&y) && y.trunc() == y {
+    if (0.0..=JS_POW_INTEGER_LIMIT).contains(&y) && y.trunc() == y {
         let (mut exponent, mut base, mut power) = (y as u32, x, 1.0);
         while exponent != 0 {
             if exponent & 1 != 0 {
@@ -840,7 +872,7 @@ pub fn js_pow(x: f64, y: f64) -> f64 {
         }
         return power;
     }
-    x.powf(y)
+    js_pow_libm(x, y)
 }
 
 /// `-`, `*`, `/`, `%`, `**`.
@@ -931,6 +963,18 @@ pub fn js_unary_slow(vm: &mut VmThread, op: u32, val: Value) -> PyResult<Value> 
         JS_UNARY_NOT => Ok(Value::from_bool(!js_truthy(val))),
         JS_UNARY_BOOL => Ok(Value::from_bool(js_truthy(val))),
         JS_UNARY_TONUMERIC => to_numeric(rt, val),
+        compiler::opflags::JS_UNARY_SLOPPY_THIS => {
+            if val.is_none() || val.is_undefined() {
+                // SAFETY: the slow unary handler publishes its active function's frame.
+                let function = unsafe {
+                    let word = crate::frame::header(rt.thread().base, abi::FUNC_SLOT);
+                    crate::function::frame_function(word)
+                };
+                Ok(function.builtins())
+            } else {
+                globals::to_object(rt, val)
+            }
+        }
         JS_UNARY_INC | JS_UNARY_DEC => {
             let value = to_numeric(rt, val)?;
             let increment = op == JS_UNARY_INC;
@@ -957,7 +1001,7 @@ pub fn js_unary_slow(vm: &mut VmThread, op: u32, val: Value) -> PyResult<Value> 
 }
 
 /// Runs `op` on `value`, keeping it rooted when user conversion of `source` produced it.
-fn with_converted<R>(
+pub(super) fn with_converted<R>(
     rt: &mut Rt,
     source: Value,
     value: Value,
@@ -974,7 +1018,7 @@ fn with_converted<R>(
 
 /// `key in obj`.
 pub fn has_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
-    if super::iterators::native_kind(rt, obj).is_some() {
+    if super::iterators::native_kind(rt, obj).is_some() || globals::is_native_wrapper(rt, obj) {
         let key = properties::key(rt, key)?;
         return Ok(lookup_chain(rt, obj, obj, key, false)?.is_some());
     }
@@ -1251,11 +1295,10 @@ fn has_instance_prototype_slow(rt: &mut Rt, value: Value, target: Value) -> PyRe
     Ok(false)
 }
 
-/// `value instanceof ctor` when the RHS is a Python-backed class and `value`'s type fixes
-/// the answer. `None` for a value whose `[[Prototype]]` is its own state (dicts, arrays, JS
-/// functions, typed arrays and buffers) or whose class's prototype chain
-/// `Object.setPrototypeOf` changed (which changes the class versions): the caller walks the
-/// JS prototype chain. No user code can run.
+/// `instanceof` on a Python-backed class when `value`'s type fixes the answer.
+///
+/// Returns `None` for objects with their own prototype state or a reparented class:
+/// the caller walks the JS prototype chain. No user code runs here.
 pub fn instance_of_type(rt: &Rt, value: Value, ty: Gc<Type>) -> Option<bool> {
     if is_primitive(value) || symbols::is_symbol(rt, value) {
         return Some(false);
@@ -1265,6 +1308,7 @@ pub fn instance_of_type(rt: &Rt, value: Value, ty: Gc<Type>) -> Option<bool> {
         || super::js_array(rt, value).is_some()
         || super::function_props::js_function(value).is_some()
         || super::buffers::typed_array(&value).is_some()
+        || globals::is_native_wrapper(rt, value)
         || super::buffers::array_buffer(&value).is_some()
         || super::class_prototype::reparented(rt, rt.type_of(value))
     {
@@ -1471,9 +1515,29 @@ pub(super) fn lookup_chain(rt: &mut Rt, start: Value, receiver: Value, key: Valu
     Err(type_error(rt, "Cyclic __proto__ value"))
 }
 
+/// The prototype at which primitive property access starts, without allocating a wrapper.
+#[inline]
+fn primitive_prototype(rt: &Rt, obj: Value) -> Option<Value> {
+    let key = if obj.is_str() {
+        &JS_STRING_PROTO_KEY
+    } else if obj.is_int() || obj.is_float() || obj.is_bigint() {
+        &JS_NUMBER_PROTO_KEY
+    } else if obj.is_bool() {
+        &globals::JS_BOOLEAN_PROTO_KEY
+    } else if bigint::integer(obj).is_some() {
+        return Some(bigint::prototype(rt));
+    } else {
+        return None;
+    };
+    Some(state_rt(rt, key))
+}
+
 /// The symbol-keyed property `key` of `obj`; `read` runs accessors (`Get`), else it only
 /// reports presence (`HasProperty`).
 fn symbol_property(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<Option<Value>> {
+    if globals::is_native_wrapper(rt, obj) {
+        return lookup_chain(rt, obj, obj, key, read);
+    }
     if let Some(property) = super::native_props::expando_own(rt, obj, key)? {
         return if read { property.read(rt, obj).map(Some) } else { Ok(Some(Value::TRUE)) };
     }
@@ -1513,16 +1577,7 @@ fn symbol_property(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<
         let proto = super::array_props::array_prototype(rt, items)?;
         return lookup_chain(rt, proto, obj, key, read);
     }
-    let prototype = if obj.is_str() {
-        Some(state_rt(rt, &JS_STRING_PROTO_KEY))
-    } else if obj.is_int() || obj.is_float() {
-        Some(state_rt(rt, &JS_NUMBER_PROTO_KEY))
-    } else if obj.is_bool() {
-        Some(state_rt(rt, &globals::JS_BOOLEAN_PROTO_KEY))
-    } else {
-        None
-    };
-    if let Some(proto) = prototype {
+    if let Some(proto) = primitive_prototype(rt, obj) {
         return lookup_chain(rt, proto, obj, key, read);
     }
     if let Some(proto) = super::typed_array::prototype_override(rt, obj) {
@@ -1640,7 +1695,7 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
 
 fn get_ordinary_prop_uncached(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
     let key = if key.is_str() { key } else { js_to_string(rt, key)? };
-    if super::iterators::native_kind(rt, obj).is_some() {
+    if super::iterators::native_kind(rt, obj).is_some() || globals::is_native_wrapper(rt, obj) {
         return Ok(lookup_chain(rt, obj, obj, key, true)?.unwrap_or(Value::UNDEFINED));
     }
     let text = Gc::<Str>::exact(key);
@@ -1678,19 +1733,14 @@ fn get_ordinary_prop_uncached(rt: &mut Rt, obj: Value, key: Value) -> PyResult<V
         if text.is_some_and(|t| str_is(t, "length")) {
             return Ok(int_value(i64::try_from(string::utf16_len(string_value)).unwrap_or(i64::MAX)));
         }
-        if let Some(index) = text.and_then(string::js_array_index) {
-            return Ok(string::utf16_char_at(rt, string_value, index)?.unwrap_or(Value::UNDEFINED));
+        if let Some(index) = text.and_then(string::js_array_index)
+            && let Some(unit) = string::utf16_char_at(rt, string_value, index)?
+        {
+            return Ok(unit);
         }
-        let proto = state_rt(rt, &JS_STRING_PROTO_KEY);
-        return Ok(chain_lookup(rt, proto, key)?.unwrap_or(Value::UNDEFINED));
     }
-    if obj.is_int() || obj.is_float() || obj.is_bigint() {
-        let proto = state_rt(rt, &JS_NUMBER_PROTO_KEY);
-        return Ok(chain_lookup(rt, proto, key)?.unwrap_or(Value::UNDEFINED));
-    }
-    if obj.is_bool() {
-        let proto = state_rt(rt, &globals::JS_BOOLEAN_PROTO_KEY);
-        return Ok(chain_lookup(rt, proto, key)?.unwrap_or(Value::UNDEFINED));
+    if let Some(proto) = primitive_prototype(rt, obj) {
+        return Ok(lookup_chain(rt, proto, obj, key, true)?.unwrap_or(Value::UNDEFINED));
     }
     // A `String` object's own `length` and indices (String exotic objects, §10.4.3).
     if let Some(data) = globals::string_object_data(rt, obj)
@@ -1709,10 +1759,6 @@ fn get_ordinary_prop_uncached(rt: &mut Rt, obj: Value, key: Value) -> PyResult<V
         && let Some(value) = inline_class_field(rt, obj, name)
     {
         return Ok(unbind_js_method(rt, obj, value));
-    }
-    if bigint::integer(obj).is_some() {
-        let proto = bigint::prototype(rt);
-        return Ok(chain_lookup(rt, proto, key)?.unwrap_or(Value::UNDEFINED));
     }
     if obj.is_none() || obj.is_undefined() {
         let shown = text.map_or_else(String::new, rust_text);
@@ -1761,8 +1807,7 @@ fn get_ordinary_prop_uncached(rt: &mut Rt, obj: Value, key: Value) -> PyResult<V
     {
         return Ok(value);
     }
-    // `String`/`Number`/`Boolean` objects, and instances of classes extending them or a
-    // function, inherit that prototype dict after their class members.
+    // Wrapper and function subclasses inherit the builtin prototype after class members.
     if let Some(proto) = inherited_proto(rt, obj) {
         return Ok(lookup_chain(rt, proto, obj, key, true)?.unwrap_or(Value::UNDEFINED));
     }
@@ -1877,9 +1922,10 @@ fn set_symbol_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<
     if let Some(items) = super::js_array(rt, obj) {
         return super::array_props::set(rt, items, key, val);
     }
-    if is_primitive(obj)
-        || symbols::is_symbol(rt, obj)
-        || super::native_props::set(rt, obj, key, val)?
+    if !super::is_js_object(obj) {
+        return set_primitive_prop(rt, obj, key, val);
+    }
+    if super::native_props::set(rt, obj, key, val)?
         || super::typed_array::set_symbol_property(rt, obj, key, val)?
     {
         return Ok(());
@@ -1896,6 +1942,27 @@ fn set_symbol_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<
         return Ok(());
     }
     symbols::set(rt, obj, key, val)
+}
+
+/// A primitive cannot acquire an own property, but an inherited setter takes the original
+/// receiver. A String's virtual own indices and `length` still shadow its prototype.
+fn set_primitive_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()> {
+    if let Some(text) = Gc::<Str>::exact(obj)
+        && let Some(name) = Gc::<Str>::exact(key)
+        && (str_is(name, "length")
+            || string::js_array_index(name).is_some_and(|index| index < string::utf16_len(text)))
+    {
+        return Ok(());
+    }
+    let proto = if let Some(proto) = primitive_prototype(rt, obj) {
+        proto
+    } else if symbols::is_symbol_value(obj) {
+        properties::object_prototype(rt, obj)?
+    } else {
+        return Ok(());
+    };
+    super::proxy::set(rt, proto, key, val, obj)?;
+    Ok(())
 }
 
 fn store_instance_property(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()> {
@@ -1945,8 +2012,10 @@ pub(super) fn set_ordinary_prop(rt: &mut Rt, obj: Value, key: Value, val: Value)
     {
         return Ok(());
     }
-    if is_primitive(obj)
-        || super::native_props::set(rt, obj, key, val)?
+    if !super::is_js_object(obj) {
+        return set_primitive_prop(rt, obj, key, val);
+    }
+    if super::native_props::set(rt, obj, key, val)?
         || super::class_prototype::set_property(rt, obj, key, val)?
     {
         return Ok(());
@@ -2028,7 +2097,7 @@ pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResu
         Some(method) => (method, Value::NO_SELF),
         None => (Value::UNDEFINED, Value::NO_SELF),
     };
-    if super::iterators::native_kind(rt, obj).is_some() {
+    if super::iterators::native_kind(rt, obj).is_some() || globals::is_native_wrapper(rt, obj) {
         let key = properties::key(rt, name)?;
         let found = lookup_chain(rt, obj, obj, key, true)?;
         return method_with_receiver(rt, found, obj);
@@ -2080,15 +2149,8 @@ pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResu
     if super::js_array(rt, obj).is_some() || Gc::<Str>::exact(obj).is_some() {
         return Ok(with_receiver(Some(get_ordinary_prop(rt, obj, key)?)));
     }
-    let proto = if obj.is_int() || obj.is_float() || obj.is_bigint() {
-        Some(state_rt(rt, &JS_NUMBER_PROTO_KEY))
-    } else if bigint::integer(obj).is_some() {
-        Some(bigint::prototype(rt))
-    } else {
-        None
-    };
-    if let Some(proto) = proto {
-        return Ok(with_receiver(chain_lookup(rt, proto, key)?));
+    if let Some(proto) = primitive_prototype(rt, obj) {
+        return Ok(with_receiver(lookup_chain(rt, proto, obj, key, true)?));
     }
     if obj.is_none() || obj.is_undefined() || !obj.is_heap() {
         let value = get_prop(rt, obj, key)?;
@@ -2138,20 +2200,18 @@ fn descr_has_own_call(rt: &Rt, object: Value, key: Value) -> bool {
         && !super::proxy::is_proxy(rt, object)
 }
 
-/// Whether `JS_LOAD_METHOD` on `obj` is Python's `LOAD_METHOD` ([`python_method`]): a plain
-/// heap object or tuple outside every JS storage family, exotic and prototype protocol that
-/// [`js_load_method_slow`] handles first (dicts, proxies, promises, typed arrays and buffers,
-/// `BigInt` objects, generators, callables, classes and their prototypes, arrays including
-/// instances of classes extending `Array`). Async generators, collections, iterators, JS
-/// class instances and Python objects qualify.
+/// Whether `JS_LOAD_METHOD` can use Python's `LOAD_METHOD` ([`python_method`]).
+///
+/// This excludes `[[Get]]` through JS storage families, exotics and prototype protocols
+/// handled earlier by [`js_load_method_slow`].
 ///
 /// Fixed by `type(obj)`, so a type-version guard keeps a cached answer valid.
 pub fn uses_python_methods(rt: &Rt, obj: Value) -> bool {
     (obj.is_obj() || obj.is_kind(abi::Kind::Tuple))
+        && !globals::is_native_wrapper(rt, obj)
         && super::iterators::native_kind(rt, obj).is_none()
         && Gc::<Dict>::downcast(obj).is_none()
-        && super::buffers::typed_array(&obj).is_none()
-        && super::buffers::array_buffer(&obj).is_none()
+        && !super::typed_array::is_buffer_family(obj)
         && super::js_array(rt, obj).is_none()
         && arguments::items(rt, obj).is_none()
         && !super::proxy::is_proxy(rt, obj)
@@ -2277,14 +2337,15 @@ pub fn get_elem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
         }
         return get_prop(rt, obj, property);
     }
-    if let Some(text) = Gc::<Str>::exact(obj) {
-        if let Some(index) = array_index(rt, key)? {
-            return Ok(string::utf16_char_at(rt, text, index)?.unwrap_or(Value::UNDEFINED));
+    if let Some(text) = Gc::<Str>::exact(obj)
+        && let Some(index) = canonical_index(key)
+    {
+        if let Some(unit) = string::utf16_char_at(rt, text, index)? {
+            return Ok(unit);
         }
-        if key.is_int() {
-            return Ok(Value::UNDEFINED);
-        }
-        return get_ordinary_prop(rt, obj, key);
+        let key = if key.is_str() { key } else { integer_to_string(rt, index as i64)? };
+        let proto = state_rt(rt, &JS_STRING_PROTO_KEY);
+        return Ok(lookup_chain(rt, proto, obj, key, true)?.unwrap_or(Value::UNDEFINED));
     }
     if is_primitive(obj) {
         return get_ordinary_prop(rt, obj, key);

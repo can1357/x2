@@ -786,6 +786,27 @@ impl Heap {
         self.allocate(kind, ty, size, Payload::Zeroed, Release::NotNeeded)
     }
 
+    /// Allocates fully overwritten, unreleased storage; poisons the content for verification.
+    ///
+    /// # Safety
+    /// The caller initializes every byte the tracer, finalizer, verifier or heap walker
+    /// can read before the next allocation, safepoint or other heap observation.
+    /// No later value in the object may require its family's release callback.
+    #[inline(always)]
+    pub unsafe fn alloc_uninit_unreleased(
+        &mut self,
+        kind: ObjKind,
+        ty: *mut OpaqueType,
+        size: usize,
+    ) -> Result<NonNull<GcHeader>, HeapError> {
+        let object = self.allocate(kind, ty, size, Payload::Uninitialised, Release::NotNeeded)?;
+        if cfg!(debug_assertions) || self.config.verify {
+            // SAFETY: this new allocation has `size` bytes, including its initialized header.
+            unsafe { object.as_ptr().cast::<u8>().add(GcHeader::SIZE).write_bytes(0xa5, size - GcHeader::SIZE) };
+        }
+        Ok(object)
+    }
+
     /// [`Self::alloc`] without clearing the payload: every byte after the header holds
     /// whatever a dead object left there.
     ///

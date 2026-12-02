@@ -124,6 +124,7 @@ fn buffer_bytes(value: Value) -> Option<(*mut u8, usize)> {
 /// `TypeError` for anything else.
 fn ptr(rt: &mut Rt, value: Value, offset: Value) -> PyResult<Value> {
     let error = |rt: &mut Rt, message: &str| new_error(rt, ErrorKind::TypeError, Some("ERR_INVALID_ARG_TYPE"), message);
+    buffers::pin_view(rt, value)?;
     let Some((data, length)) = buffer_bytes(value) else {
         let code = js_type_code(rt, value);
         return error(rt, &format!("Expected ArrayBufferView but received JSType({code})"));
@@ -167,7 +168,7 @@ static PTR_SIG: NativeSig = NativeSig {
     thread: true,
     args: &[SigArg::Value, SigArg::Value],
     ret: SigRet::Value,
-    effects: SigEffects::READS.union(SigEffects::ALLOCATES).union(SigEffects::THROWS),
+    effects: SigEffects::READS.union(SigEffects::WRITES).union(SigEffects::ALLOCATES).union(SigEffects::THROWS),
 };
 
 /// `ptr`.

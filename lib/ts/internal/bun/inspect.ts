@@ -18,7 +18,10 @@ import { isBodyUsed } from "internal:fetch/body";
 import { responseInternal } from "internal:fetch/response";
 import { promiseStatus } from "internal:bun-test-native";
 import * as loop from "internal:loop";
-import { isProxy } from "internal:types";
+import {
+    bunInspectWrapperKeys, bunInspectWrapperText, isBigIntObject, isBooleanObject, isNumberObject, isProxy, isStringObject, isSymbolObject,
+} from "internal:types";
+export { isBooleanObject, isNumberObject, isStringObject };
 import { formatForeignPython, functionKind, isForeignPython } from "internal:util/inspect";
 import { isArgumentsObject, isGeneratorObject, isMapIterator, isSetIterator } from "node:util/types";
 import { SymbolFor } from "internal:primordials";
@@ -100,15 +103,6 @@ export function isWeakSet(value: object): boolean {
 }
 export function isDate(value: object): boolean {
     return value instanceof Date;
-}
-export function isNumberObject(value: unknown): boolean {
-    return typeof value === "object" && value instanceof Number;
-}
-export function isStringObject(value: unknown): boolean {
-    return typeof value === "object" && value instanceof String;
-}
-export function isBooleanObject(value: unknown): boolean {
-    return typeof value === "object" && value instanceof Boolean;
 }
 export function isRegExp(value: object): boolean {
     return value instanceof RegExp;
@@ -388,6 +382,8 @@ function cellClassName(value: Dynamic): string {
     if (isNumberObject(value)) return "Number";
     if (isStringObject(value)) return "String";
     if (isBooleanObject(value)) return "Boolean";
+    if (isBigIntObject(value)) return "BigInt";
+    if (isSymbolObject(value)) return "Symbol";
     return "Object";
 }
 
@@ -1012,6 +1008,7 @@ export type Cell =
     | "None"
     | "String"
     | "StringObject"
+    | "BigIntOrSymbolObject"
     | "Symbol"
     | "BigInt"
     | "Object"
@@ -1196,6 +1193,7 @@ function consoleTag(value: unknown, opts: ConsoleTagOptions): ConsoleTagResult {
     const typed = typedArrayName(obj);
     if (typed !== undefined) return { tag: "TypedArray", cell: typed === "Uint8Array" ? "Uint8Array" : "TypedArray" };
     if (isEvent(obj)) return { tag: "Event", cell: "Event" };
+    if (isBigIntObject(obj) || isSymbolObject(obj)) return { tag: "Object", cell: "BigIntOrSymbolObject" };
     if (isGeneratorObject(obj)) return { tag: "JSON", cell: "Object" };
     if (isForeignPython(obj)) return { tag: "Python", cell: "Object" };
     return { tag: "Object", cell: "Object" };
@@ -1288,7 +1286,7 @@ const EVENT_MEMBERS = [
  * `Object.prototype`/`Function.prototype`, each name once; `constructor`, `__proto__` and
  * `Symbol.toStringTag` are skipped.
  */
-function consoleProperties(value: Dynamic): ConsoleProperty[] {
+function consoleProperties(value: Dynamic, boxed = false): ConsoleProperty[] {
     if (isDomWrapper(value)) return [];
     if (isEvent(value)) {
         const out: ConsoleProperty[] = [{ key: "isTrusted", value: value.isTrusted }];
@@ -1313,7 +1311,8 @@ function consoleProperties(value: Dynamic): ConsoleProperty[] {
     }
     while (fast) {
         let anyHits = false;
-        for (const key of Reflect.ownKeys(level)) {
+        const keys = boxed && level === value ? bunInspectWrapperKeys(value) : Reflect.ownKeys(level);
+        for (const key of keys) {
             if (key === "constructor") continue;
             if (level !== value && key === "__esModule") continue;
             if (visited.has(key)) continue;
@@ -1621,7 +1620,7 @@ class ConsoleFormatter implements MatcherPrinter, WebFormatter {
     }
 
     private printString(value: Dynamic, cell: Cell): void {
-        const str = cell === "StringObject" ? String(value.valueOf()) : String(value);
+        const str = cell === "StringObject" ? bunInspectWrapperText(value) : String(value);
         this.addForNewLine(str.length);
         if (this.quoteStrings && cell !== "RegExp") {
             if (str.length === 0) {
@@ -1648,7 +1647,7 @@ class ConsoleFormatter implements MatcherPrinter, WebFormatter {
     private printDouble(value: Dynamic): void {
         if (typeof value === "object") {
             const name = getClassName(value);
-            const text = String(value.valueOf());
+            const text = bunInspectWrapperText(value);
             if (name !== "Number") {
                 this.addForNewLine(name.length + text.length + "[Number ():]".length);
                 this.out += `${this.c("<r><yellow>")}[Number (${name}): ${text}]${this.c("<r>")}`;
@@ -1670,7 +1669,7 @@ class ConsoleFormatter implements MatcherPrinter, WebFormatter {
     private printBoolean(value: Dynamic): void {
         if (typeof value === "object") {
             const name = getClassName(value);
-            const text = String(value.valueOf());
+            const text = bunInspectWrapperText(value);
             if (name !== "Boolean") {
                 this.addForNewLine(text.length + name.length + "[Boolean (): ]".length);
                 this.out += `${this.c("<r><yellow>")}[Boolean (${name}): ${text}]${this.c("<r>")}`;
@@ -2439,7 +2438,7 @@ class ConsoleFormatter implements MatcherPrinter, WebFormatter {
             } else if (this.orderedProperties) {
                 properties = orderedProperties(value).map((p) => ({ key: p.key, value: p.accessor ? new GetterSetter(true, false) : p.value }));
             } else {
-                properties = consoleProperties(value);
+                properties = consoleProperties(value, cell === "BigIntOrSymbolObject");
             }
             const [count, iterAlwaysNewline] = this.printProperties(properties, value, 0, alwaysNewline);
             this.printObjectTail(value, cell, count, iterAlwaysNewline);
@@ -2685,7 +2684,7 @@ export function formatLog(args: readonly unknown[], fd: number): string {
     let index = 0;
     while (index < args.length) {
         // Among several arguments a `String` object is its text (`[String: …]` alone).
-        const arg = isStringObject(args[index]) ? String((args[index] as Dynamic).valueOf()) : args[index];
+        const arg = isStringObject(args[index]) ? bunInspectWrapperText(args[index]) : args[index];
         if (typeof arg === "string") {
             if (index + 1 < args.length && arg.includes("%")) {
                 const [text, next] = substitute(arg, args, index + 1, colors);

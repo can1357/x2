@@ -2,7 +2,6 @@
 //! constructors, the `Error` family, `parseInt`/`parseFloat`/`isNaN`/`isFinite`.
 
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use abi::Value;
 use compiler::CodeFlags;
@@ -20,14 +19,14 @@ use super::collections::{self, Cursor, is_map, is_set};
 use super::regexp::{is_regexp, regexp_type};
 use super::proxy;
 use super::ops_helpers::{
-    get_prop, is_js_space, is_primitive, number_of, same_value_zero, set_prop, to_text,
+    get_prop, is_js_space, is_primitive, number_of, set_prop, to_text,
 };
 use super::{properties, protos::has_own};
 use super::{
     JS_ARRAY_PROTO_KEY, JS_ERROR_TYPE, JS_MAP_TYPE, JS_NUMBER_PROTO_KEY,
     JS_OBJECT_PROTO_KEY, JS_RANGE_ERROR_TYPE, JS_REFERENCE_ERROR_TYPE, JS_SET_TYPE,
     JS_STRING_PROTO_KEY, JS_SYNTAX_ERROR_TYPE, JS_TYPE_ERROR_TYPE, TypeKey, add_natives, arg,
-    from_utf16, int_value, is_callable, js_strict_eq, js_to_number, js_to_string, js_to_uint32,
+    from_utf16, int_value, is_callable, js_to_number, js_to_string, js_to_uint32,
     js_truthy, name, new_str, number_value, own_keys, put, range_error, registered, rust_text,
     state_rt, string_keys, type_error, type_namespace, type_rt,
 };
@@ -118,6 +117,10 @@ pub fn install(vm: &mut VmThread) -> PyResult<Value> {
     let console_names = tuple::from_slice(rt, &keys)?;
     super::vm_of(rt).set_state(&CONSOLE_NAMES, console_names);
 
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x7F4A_7C15, |d| d.subsec_nanos() ^ (d.as_secs() as u32));
+    set_random_seed(rt, seed);
     let math = dict::new(rt)?;
     let math_dict = Gc::<Dict>::exact(math).expect("fresh dict");
     add_natives(rt, math_dict, MATH_FUNCTIONS)?;
@@ -162,8 +165,27 @@ enum Instances {
     Array,
 }
 
-/// The field of a `String`/`Number`/`Boolean` wrapper object holding its primitive value.
+/// A primitive wrapper's private data, before its ordinary own-property field.
 const WRAPPED: u32 = 0;
+
+static JS_BIGINT_WRAPPER: TypeKey = TypeKey::new("js.BigInt.wrapper");
+static JS_SYMBOL_WRAPPER: TypeKey = TypeKey::new("js.Symbol.wrapper");
+static JS_STRING_PROTO_DATA: super::StateKey = super::StateKey::new("js.String.prototype.data");
+
+/// Registers the object layout used by `ToObject` for the non-constructable primitives.
+fn install_non_constructor_wrappers(rt: &mut Rt) -> PyResult<()> {
+    let base = rt.ty(BuiltinType::Object);
+    let mut layout = base.layout();
+    layout.fields += 1;
+    for (key, name) in [(&JS_BIGINT_WRAPPER, "BigIntObject"), (&JS_SYMBOL_WRAPPER, "SymbolObject")] {
+        let ty = super::native_expando::new_type(rt, &typeops::StaticTypeSpec {
+            name, module: "js", doc: None, layout,
+            flags: TypeFlags::DISALLOW_INSTANTIATION, methods: &[],
+        }, &[base])?;
+        super::vm_of(rt).register_type(key, ty);
+    }
+    Ok(())
+}
 
 /// Creates a constructor class and adds it to the globals with its `prototype`.
 fn constructor_class(
@@ -210,6 +232,11 @@ fn constructor_class(
 
 /// `Object`, `Array`, `String`, `Number`, `Boolean`.
 fn install_constructors(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
+    install_non_constructor_wrappers(rt)?;
+    let empty = new_str(rt, "")?;
+    super::vm_of(rt).set_state(&JS_STRING_PROTO_DATA, empty);
+    let string_proto = Gc::<Dict>::exact(state_rt(rt, &JS_STRING_PROTO_KEY)).expect("installed String.prototype");
+    put(rt, string_proto, "length", int_value(0))?;
     use Instances::{Array, Ordinary, Wrapper};
     constructor_class(rt, globals, &JS_OBJECT_CTOR, "Object", OBJECT_STATICS, Some(&JS_OBJECT_PROTO_KEY), Ordinary)?;
     constructor_class(rt, globals, &JS_ARRAY_CTOR, "Array", ARRAY_STATICS, Some(&JS_ARRAY_PROTO_KEY), Array)?;
@@ -255,30 +282,134 @@ pub(super) static GLOBAL_FUNCTIONS: &[MethodDef] = &[
 
 /// `parseInt(string, radix)`.
 fn parse_int(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let text = to_text(rt, arg(args, 0))?;
-    let mut text = text.trim_start_matches(is_js_space);
-    let negative = text.starts_with('-');
-    if negative || text.starts_with('+') {
-        text = &text[1..];
+    let value = arg(args, 0);
+    let radix = arg(args, 1);
+    if value.is_int() && parse_int_decimal_radix(radix) {
+        return Ok(value);
     }
-    let mut radix = if arg(args, 1).is_undefined() { 0 } else { super::js_to_int32(rt, args[1])? };
+    let text = js_to_string(rt, value)?;
+    let radix = super::js_to_int32(rt, radix)?;
+    Ok(parse_int_string(Gc::<Str>::exact(text).expect("ToString returns a string"), radix))
+}
+
+/// Whether the primitive radix lets `parseInt` return the immediate Number unchanged.
+#[inline]
+pub const fn parse_int_decimal_radix(radix: Value) -> bool {
+    radix.is_undefined() || (radix.is_int() && matches!(radix.as_int() as i32, 0 | 10))
+}
+
+/// `parseInt` on a string and a radix already converted by `ToInt32`.
+#[inline]
+pub fn parse_int_string(text: Gc<Str>, radix: i32) -> Value {
     if radix != 0 && !(2..=36).contains(&radix) {
-        return Ok(Value::from_f64(f64::NAN));
+        return Value::from_f64(f64::NAN);
     }
-    if (radix == 0 || radix == 16) && (text.starts_with("0x") || text.starts_with("0X")) {
-        text = &text[2..];
+    let radix = radix as u32;
+    if let Some(units) = string::narrow_units(&text) {
+        parse_int_units(units, radix, |digits| {
+            std::str::from_utf8(digits).expect("ASCII digits").parse().expect("nonempty digit prefix")
+        })
+    } else if let Some(units) = string::ucs2_units(&text) {
+        parse_int_units(units, radix, wide_decimal)
+    } else {
+        parse_int_units(string::ucs4_units(&text).expect("string units"), radix, wide_decimal)
+    }
+}
+
+/// Reparse large decimals with correct rounding rather than accumulating rounded digits.
+fn wide_decimal<T: Copy + Into<u32>>(digits: &[T]) -> f64 {
+    let first = digits.iter().position(|&unit| unit.into() != u32::from(b'0')).expect("large decimal");
+    let digits = &digits[first..];
+    let mut ascii = [0; 309];
+    let Some(bytes) = ascii.get_mut(..digits.len()) else { return f64::INFINITY };
+    for (out, &digit) in bytes.iter_mut().zip(digits) {
+        *out = digit.into() as u8;
+    }
+    std::str::from_utf8(bytes).expect("ASCII digits").parse().expect("nonempty digit prefix")
+}
+
+const fn digit(unit: u32) -> u32 {
+    match unit {
+        48..=57 => unit - 48,
+        65..=90 => unit - 55,
+        97..=122 => unit - 87,
+        _ => u32::MAX,
+    }
+}
+
+fn parse_int_units<T: Copy + Into<u32>>(
+    mut units: &[T], mut radix: u32, decimal: impl FnOnce(&[T]) -> f64,
+) -> Value {
+    while units.first().is_some_and(|&unit| char::from_u32(unit.into()).is_some_and(is_js_space)) {
+        units = &units[1..];
+    }
+    let sign = units.first().map(|&unit| unit.into());
+    let negative = sign == Some(u32::from(b'-'));
+    if negative || sign == Some(u32::from(b'+')) {
+        units = &units[1..];
+    }
+    if matches!(radix, 0 | 16) && let [zero, x, rest @ ..] = units
+        && (*zero).into() == u32::from(b'0') && (*x).into() | 32 == u32::from(b'x')
+    {
+        units = rest;
         radix = 16;
     }
     if radix == 0 {
         radix = 10;
     }
-    let radix = u32::try_from(radix).unwrap_or(10);
-    let digits: Vec<u32> = text.chars().map_while(|c| c.to_digit(radix)).collect();
-    if digits.is_empty() {
-        return Ok(Value::from_f64(f64::NAN));
+
+    let mut length = 0;
+    let mut number = 0.0;
+    let base = f64::from(radix);
+    if radix == 10 {
+        let small_result = |n: i64, length| {
+            if length == 0 { Value::from_f64(f64::NAN) }
+            else if negative && n == 0 { Value::from_f64(-0.0) }
+            else { int_value(if negative { -n } else { n }) }
+        };
+        let mut small = 0_i64;
+        for &unit in units.iter().take(15) {
+            let digit = unit.into().wrapping_sub(u32::from(b'0'));
+            if digit >= 10 {
+                return small_result(small, length);
+            }
+            small = small * 10 + i64::from(digit);
+            length += 1;
+        }
+        if length == units.len() {
+            return small_result(small, length);
+        }
+        number = small as f64;
     }
-    let value = digits.iter().fold(0.0_f64, |acc, &d| acc.mul_add(f64::from(radix), f64::from(d)));
-    Ok(number_value(if negative { -value } else { value }))
+    while let Some(&unit) = units.get(length) {
+        let digit = digit(unit.into());
+        if digit >= radix {
+            break;
+        }
+        number = number * base + f64::from(digit);
+        length += 1;
+    }
+    if length == 0 {
+        return Value::from_f64(f64::NAN);
+    }
+    if number >= 9_007_199_254_740_992.0 {
+        let digits = &units[..length];
+        if radix == 10 {
+            number = decimal(digits);
+        } else if radix.is_power_of_two() {
+            // Power-of-two radices round at the high end of the mantissa.
+            number = 0.0;
+            let mut place = 1.0_f64;
+            for &unit in digits.iter().rev() {
+                let digit = digit(unit.into());
+                if digit != 0 {
+                    number += f64::from(digit) * place;
+                }
+                place *= base;
+            }
+        }
+    }
+    number_value(if negative { -number } else { number })
 }
 
 /// The longest prefix of `text` that is a `StrDecimalLiteral`, parsed.
@@ -828,8 +959,17 @@ pub(super) fn math_trunc(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
     rounding(rt, args, f64::trunc)
 }
 fn math_sign(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let x = num_arg(rt, args, 0)?;
-    Ok(if x.is_nan() || x == 0.0 { Value::from_f64(x) } else { int_value(if x > 0.0 { 1 } else { -1 }) })
+    let x = arg(args, 0);
+    if x.is_int() {
+        return Ok(int_value(x.as_int().signum()));
+    }
+    Ok(sign_number(js_to_number(rt, x)?))
+}
+
+/// The sign of a Number, preserving NaN and signed zero.
+#[inline]
+pub(super) fn sign_number(x: f64) -> Value {
+    if x.is_nan() || x == 0.0 { Value::from_f64(x) } else { int_value(if x > 0.0 { 1 } else { -1 }) }
 }
 pub(super) fn math_sqrt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     unary(rt, args, f64::sqrt)
@@ -838,7 +978,9 @@ fn math_cbrt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     unary(rt, args, |x| math_c::cbrt(x))
 }
 fn math_pow(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    super::ops_helpers::binop(rt, compiler::opflags::JS_OP_POW, arg(args, 0), arg(args, 1))
+    let x = num_arg(rt, args, 0)?;
+    let y = num_arg(rt, args, 1)?;
+    Ok(number_value(super::js_pow(x, y)))
 }
 
 /// `Math.min`/`Math.max`.
@@ -942,66 +1084,104 @@ pub(super) fn fround(x: f64) -> f64 {
 }
 #[crate::binding::native(js = "hypot")]
 fn math_hypot(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
-    let mut sum = 0.0_f64;
-    let mut infinite = false;
-    let mut nan = false;
-    for &value in args {
-        let x = js_to_number(rt, value)?;
-        infinite |= x.is_infinite();
-        nan |= x.is_nan();
-        sum = x.mul_add(x, sum);
+    let norm = match args {
+        [] => 0.0,
+        &[a] => js_to_number(rt, a)?.abs(),
+        &[a, b] => hypot2(js_to_number(rt, a)?, js_to_number(rt, b)?),
+        &[a, b, c] => hypot3(js_to_number(rt, a)?, js_to_number(rt, b)?, js_to_number(rt, c)?),
+        _ => hypot_scaled(args.iter().map(|&value| js_to_number(rt, value)))?,
+    };
+    Ok(Value::from_f64(norm))
+}
+
+/// The two-number norm, where either infinity wins over a NaN.
+#[inline]
+pub fn hypot2(x: f64, y: f64) -> f64 {
+    if x.is_infinite() || y.is_infinite() { f64::INFINITY } else { x.hypot(y) }
+}
+
+/// The three-number norm without overflow or underflow in the individual squares.
+#[inline]
+pub fn hypot3(x: f64, y: f64, z: f64) -> f64 {
+    let high = x.abs().max(y.abs()).max(z.abs());
+    if high.is_infinite() {
+        return high;
     }
-    Ok(Value::from_f64(if infinite { f64::INFINITY } else if nan { f64::NAN } else { sum.sqrt() }))
+    // Power-of-two scaling avoids rounding during normalization, even in the subnormal range.
+    const LIMIT: f64 = f64::from_bits((1023 + 511) << 52);
+    const UP: f64 = f64::from_bits((1023 + 564) << 52);
+    const DOWN: f64 = f64::from_bits((1023 - 564) << 52);
+    let scale = if high > LIMIT { DOWN } else if high < 1.0 / LIMIT { UP } else { 1.0 };
+    let (a, b, c) = (x * scale, y * scale, z * scale);
+    (a * a + b * b + c * c).sqrt() / scale
 }
 
-/// The `Math.random` generator state (xorshift64*), seeded from the clock on first use.
-static RANDOM_STATE: AtomicU64 = AtomicU64::new(0);
-/// The seed `RANDOM_STATE` started from (`bun:jsc`'s `getRandomSeed`/`setRandomSeed`).
-static RANDOM_SEED: AtomicU32 = AtomicU32::new(0);
-
-/// The xorshift state a 32-bit seed starts: its SplitMix64 mix, never zero.
-fn seeded_state(seed: u32) -> u64 {
-    let mut z = u64::from(seed).wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    (z ^ (z >> 31)) | 1
-}
-
-/// The current `Math.random` state, seeding it from the clock on first use.
-fn random_state() -> u64 {
-    let state = RANDOM_STATE.load(Ordering::Relaxed);
-    if state != 0 {
-        return state;
+#[inline]
+fn hypot_scaled<E>(values: impl IntoIterator<Item = Result<f64, E>>) -> Result<f64, E> {
+    let mut max = 0.0_f64;
+    let mut sum = 0.0;
+    for value in values {
+        let abs = value?.abs();
+        sum = hypot_step(max, sum, abs);
+        max = max.max(abs);
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0x7F4A_7C15, |d| d.subsec_nanos() ^ (d.as_secs() as u32));
-    set_random_seed(nanos);
-    RANDOM_STATE.load(Ordering::Relaxed)
+    Ok(if max.is_infinite() { max } else { sum.sqrt() * max })
 }
 
-/// The seed of `Math.random`'s current sequence.
-pub(super) fn random_seed() -> u32 {
-    random_state();
-    RANDOM_SEED.load(Ordering::Relaxed)
+/// Adds an absolute value to the scaled sum. A NaN remains sticky until the final infinity check.
+#[inline]
+pub fn hypot_step(max: f64, sum: f64, abs: f64) -> f64 {
+    if abs.is_nan() {
+        return f64::NAN;
+    }
+    if abs.is_infinite() {
+        return sum;
+    }
+    if max < abs {
+        let scale = max / abs;
+        return sum.mul_add(scale * scale, 1.0);
+    }
+    if max != 0.0 {
+        let scale = abs / max;
+        return scale.mul_add(scale, sum);
+    }
+    sum
 }
 
-/// Restarts `Math.random` from `seed`: the same seed gives the same sequence.
-pub(super) fn set_random_seed(seed: u32) {
-    RANDOM_SEED.store(seed, Ordering::Relaxed);
-    RANDOM_STATE.store(seeded_state(seed), Ordering::Relaxed);
+/// Shift counts for xorshift128+: low left, low right, then high right.
+pub const RANDOM_SHIFTS: [u32; 3] = [23, 17, 26];
+/// Number of random bits converted exactly into the binary64 significand.
+pub const RANDOM_BITS: u32 = 53;
+
+/// The next high word of JSC's xorshift128+ recurrence.
+#[inline]
+const fn next_random_word(mut low: u64, high: u64) -> u64 {
+    let [left, right, other] = RANDOM_SHIFTS;
+    low ^= low << left;
+    low ^= low >> right;
+    low ^ (high ^ (high >> other))
 }
 
-fn math_random(_: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
-    let mut state = random_state();
-    state ^= state >> 12;
-    state ^= state << 25;
-    state ^= state >> 27;
-    RANDOM_STATE.store(state, Ordering::Relaxed);
-    let bits = state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11;
-    let fraction = bits as f64 / (1_u64 << 53) as f64;
-    Ok(Value::from_f64(fraction))
+/// Restarts this realm's `Math.random` from `seed`: the same seed gives the same sequence.
+#[inline]
+pub(super) fn set_random_seed(rt: &mut Rt, seed: u32) {
+    let realm = rt.shared_mut();
+    realm.js_random_seed = seed;
+    // JSC initializes both words from the seed (nonzero) and advances once.
+    let word = u64::from(seed.max(1));
+    realm.js_random_state = [word, next_random_word(word, word)];
 }
+
+fn math_random(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    let realm = rt.shared_mut();
+    let [low, high] = realm.js_random_state;
+    let next = next_random_word(low, high);
+    realm.js_random_state = [high, next];
+    let bits = high.wrapping_add(next) & ((1_u64 << RANDOM_BITS) - 1);
+    Ok(Value::from_f64(bits as f64 / (1_u64 << RANDOM_BITS) as f64))
+}
+
+
 
 // ---------------------------------------------------------------------------------------
 // Object.
@@ -1047,7 +1227,7 @@ pub(super) static OBJECT_STATICS: &[MethodDef] = &[
     static_fn("create", object_create),
     static_fn("fromEntries", object_from_entries),
     static_fn("hasOwn", object_has_own).as_intrinsic(Intrinsic::JsHasOwn).with_sig(&HAS_OWN_SIG),
-    static_fn("is", object_is),
+    static_fn("is", object_is).with_js_length(2),
     static_fn("freeze", object_freeze),
     static_fn("seal", object_seal),
     static_fn("preventExtensions", object_prevent_extensions),
@@ -1073,32 +1253,39 @@ fn object_new(rt: &mut Rt, cls: Value, args: &[Value]) -> PyResult<Value> {
     if value.is_none() || value.is_undefined() {
         return dict::new(rt);
     }
-    if let Some(object) = wrap_primitive(rt, value)? {
-        return Ok(object);
-    }
-    if is_primitive(value) {
-        return dict::new(rt);
-    }
-    Ok(value)
+    to_object(rt, value)
 }
 
-/// `ToObject` of a string, number or boolean: a new wrapper object, as `new String(v)`,
-/// `new Number(v)` or `new Boolean(v)` make. `None` for every other value.
-fn wrap_primitive(rt: &mut Rt, value: Value) -> PyResult<Option<Value>> {
-    let key = if Gc::<Str>::exact(value).is_some() {
+/// Boxes a primitive with the corresponding internal slot and intrinsic prototype.
+fn wrap_primitive(rt: &mut Rt, mut value: Value) -> PyResult<Option<Value>> {
+    let key = if value.is_str() {
         &JS_STRING_CTOR
     } else if value.is_bool() {
         &JS_BOOLEAN_CTOR
     } else if value.is_int() || value.is_float() {
         &JS_NUMBER_CTOR
+    } else if super::bigint::integer(value).is_some() {
+        &JS_BIGINT_WRAPPER
+    } else if super::symbols::is_symbol_value(value) {
+        &JS_SYMBOL_WRAPPER
+    } else if value.is_bigint() {
+        value = number_value(js_to_number(rt, value)?);
+        &JS_NUMBER_CTOR
     } else {
         return Ok(None);
     };
-    let Some(class) = type_rt(rt, key) else { return Ok(None) };
+    let class = registered(rt, key)?;
     wrapper(rt, class, value).map(Some)
 }
 
-/// `ToObject` check for the `Object.*` functions.
+/// `ToObject`: reject nullish values, box primitives, and keep objects unchanged.
+#[inline]
+pub fn to_object(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    let value = require_object(rt, value)?;
+    Ok(wrap_primitive(rt, value)?.unwrap_or(value))
+}
+
+/// The nullish check for operations that can query primitive properties without boxing.
 fn require_object(rt: &mut Rt, value: Value) -> PyResult<Value> {
     if value.is_none() || value.is_undefined() {
         return Err(type_error(rt, "Cannot convert undefined or null to object"));
@@ -1176,15 +1363,18 @@ fn object_entries(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn object_assign(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let target = require_object(rt, arg(args, 0))?;
-    for &source in args.iter().skip(1) {
-        if super::object_literal::assign_literal(rt, target, source)? { continue; }
-        super::copy_enumerable(rt, source, |rt, key, property| {
-            let value = property.read(rt, source)?;
-            set_prop(rt, target, key, value)
-        })?;
-    }
-    Ok(target)
+    let value = arg(args, 0);
+    let target = to_object(rt, value)?;
+    super::ops_helpers::with_converted(rt, value, target, |rt, target| {
+        for &source in args.iter().skip(1) {
+            if super::object_literal::assign_literal(rt, target, source)? { continue; }
+            super::copy_enumerable(rt, source, |rt, key, property| {
+                let value = property.read(rt, source)?;
+                set_prop(rt, target, key, value)
+            })?;
+        }
+        Ok(target)
+    })
 }
 
 fn object_create(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1284,14 +1474,7 @@ fn object_has_own(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn object_is(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let (a, b) = (arg(args, 0), arg(args, 1));
-    if let (Some(x), Some(y)) = (number_of(a), number_of(b)) {
-        if x == 0.0 && y == 0.0 {
-            return Ok(Value::from_bool(x.is_sign_negative() == y.is_sign_negative()));
-        }
-        return Ok(Value::from_bool(same_value_zero(a, b)));
-    }
-    Ok(Value::from_bool(js_strict_eq(a, b)))
+    Ok(Value::from_bool(properties::same_value(arg(args, 0), arg(args, 1))))
 }
 
 fn object_freeze(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1606,8 +1789,7 @@ fn ignore_init(_: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
 /// `Boolean.prototype`: `toString`, `valueOf`.
 pub(super) static JS_BOOLEAN_PROTO_KEY: super::StateKey = super::StateKey::new("js.Boolean.prototype");
 
-/// Allocates a primitive wrapper object of `class` (`String`, `Number`, `Boolean` or a
-/// subclass) holding `value`.
+/// Allocates a primitive wrapper object of `class` holding `value`.
 fn wrapper(rt: &mut Rt, class: Gc<Type>, value: Value) -> PyResult<Value> {
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, value);
@@ -1617,9 +1799,22 @@ fn wrapper(rt: &mut Rt, class: Gc<Type>, value: Value) -> PyResult<Value> {
     })
 }
 
-/// The wrapped primitive of a `String`/`Number`/`Boolean` wrapper object (`key` its
-/// constructor), or of an instance of a subclass.
+/// The primitive data of a wrapper (including a subclass or a boxed built-in prototype).
 fn wrapped(rt: &Rt, value: Value, key: &'static TypeKey) -> Option<Value> {
+    // These prototypes keep their properties in dictionaries for primitive property
+    // lookup. As the intrinsic objects, they have their initial wrapper data too.
+    if value.is_dict() {
+        if std::ptr::eq(key, &JS_STRING_CTOR) && value == state_rt(rt, &JS_STRING_PROTO_KEY) {
+            return Some(state_rt(rt, &JS_STRING_PROTO_DATA));
+        }
+        if std::ptr::eq(key, &JS_NUMBER_CTOR) && value == state_rt(rt, &JS_NUMBER_PROTO_KEY) {
+            return Some(int_value(0));
+        }
+        if std::ptr::eq(key, &JS_BOOLEAN_CTOR) && value == state_rt(rt, &JS_BOOLEAN_PROTO_KEY) {
+            return Some(Value::FALSE);
+        }
+        return None;
+    }
     if !super::is_js_instance(rt, value, key) {
         return None;
     }
@@ -1640,12 +1835,35 @@ pub(super) fn string_object_data(rt: &Rt, value: Value) -> Option<Gc<Str>> {
     wrapped(rt, value, &JS_STRING_CTOR).and_then(Gc::<Str>::exact)
 }
 
+/// The BigInt a `BigInt` object wraps.
+pub(super) fn bigint_object_data(rt: &Rt, value: Value) -> Option<Value> {
+    wrapped(rt, value, &JS_BIGINT_WRAPPER)
+}
+
+/// The symbol a `Symbol` object wraps.
+pub(super) fn symbol_object_data(rt: &Rt, value: Value) -> Option<Value> {
+    wrapped(rt, value, &JS_SYMBOL_WRAPPER)
+}
+
+/// The primitive a boxed object wraps, without invoking guest code.
+#[inline]
+pub(super) fn wrapper_data(rt: &Rt, value: Value) -> Option<Value> {
+    [&JS_STRING_CTOR, &JS_NUMBER_CTOR, &JS_BOOLEAN_CTOR, &JS_BIGINT_WRAPPER, &JS_SYMBOL_WRAPPER]
+        .into_iter()
+        .find_map(|key| wrapped(rt, value, key))
+}
+
+/// The number a `Number` object wraps.
+pub(super) fn number_object_data(rt: &Rt, value: Value) -> Option<Value> {
+    wrapped(rt, value, &JS_NUMBER_CTOR)
+}
+
 /// `thisNumberValue(value)`: a number, or the number a `Number` object wraps.
 pub(super) fn number_value_of(rt: &Rt, value: Value) -> Option<Value> {
     if value.is_int() || value.is_float() {
         return Some(value);
     }
-    wrapped(rt, value, &JS_NUMBER_CTOR)
+    number_object_data(rt, value)
 }
 
 /// `thisBooleanValue(value)`: a boolean, or the boolean a `Boolean` object wraps.
@@ -1666,8 +1884,7 @@ pub(super) fn is_error(rt: &Rt, value: Value) -> bool {
     value.is_obj() && mro::is_subtype(rt.type_of(value), rt.ty(BuiltinType::BaseException))
 }
 
-/// The prototype dict a primitive wrapper object (or an instance of a subclass of
-/// `String`, `Number` or `Boolean`) inherits from after its class members.
+/// The intrinsic prototype a wrapper inherits from after its class members.
 pub(super) fn wrapper_proto(rt: &Rt, value: Value) -> Option<Value> {
     if !value.is_obj() {
         return None;
@@ -1676,10 +1893,18 @@ pub(super) fn wrapper_proto(rt: &Rt, value: Value) -> Option<Value> {
         (&JS_STRING_CTOR, &JS_STRING_PROTO_KEY),
         (&JS_NUMBER_CTOR, &JS_NUMBER_PROTO_KEY),
         (&JS_BOOLEAN_CTOR, &JS_BOOLEAN_PROTO_KEY),
+        (&JS_BIGINT_WRAPPER, &super::bigint::JS_BIGINT_PROTO_KEY),
+        (&JS_SYMBOL_WRAPPER, &super::symbols::JS_SYMBOL_PROTO_KEY),
     ]
     .into_iter()
     .find(|(key, _)| super::is_js_instance(rt, value, key))
     .map(|(_, proto)| state_rt(rt, proto))
+}
+
+/// Whether `value` uses native expando storage and a wrapper's ordinary property protocol.
+#[inline]
+pub(super) fn is_native_wrapper(rt: &Rt, value: Value) -> bool {
+    super::native_expando::accepts(rt, value) && wrapper_proto(rt, value).is_some()
 }
 
 /// `new String(v)`, `new Number(v)`, `new Boolean(v)` of the constructors themselves: their

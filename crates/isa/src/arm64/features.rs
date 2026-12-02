@@ -9,26 +9,26 @@ pub struct Cssc(());
 pub struct CpuFeatures {
     /// `FEAT_CSSC` (scalar signed integer `smin` and `smax`).
     pub cssc: bool,
+    /// `FEAT_LSE` (single-instruction atomic read-modify-write).
+    pub lse: bool,
 }
 
 impl CpuFeatures {
     /// Baseline `AArch64` without optional extensions.
-    pub const BASELINE: Self = Self { cssc: false };
+    pub const BASELINE: Self = Self { cssc: false, lse: false };
 
     /// The features of the running CPU; the baseline on non-AArch64 hosts.
     ///
-    /// One probe of the operating system per process, cached: `std_detect`'s first use reads
-    /// every feature it knows (dozens of `sysctl` calls on macOS, about 60 µs of the first
-    /// trace compile) where only CSSC matters.
+    /// The CSSC and LSE feature queries are cached for the process.
     #[cfg_attr(
         not(target_arch = "aarch64"),
-        expect(clippy::missing_const_for_fn, reason = "only AArch64 hosts query CSSC")
+        expect(clippy::missing_const_for_fn, reason = "only AArch64 hosts query these features")
     )]
     pub fn detect() -> Self {
         #[cfg(target_arch = "aarch64")]
         {
             static CSSC: std::sync::LazyLock<bool> = std::sync::LazyLock::new(probe_cssc);
-            Self { cssc: *CSSC }
+            Self { cssc: *CSSC, lse: std::arch::is_aarch64_feature_detected!("lse") }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {

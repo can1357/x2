@@ -1524,7 +1524,9 @@ impl Heap {
                     self.carried.push(object);
                 }
             }
-            self.trace_fields(object, tracer);
+            if !header.flags().contains(GcFlags::NO_FIELDS) {
+                self.trace_fields(object, tracer);
+            }
         }
         tracer.end_shared_owner_dedup();
         tracer.is_empty()

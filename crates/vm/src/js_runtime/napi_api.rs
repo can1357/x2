@@ -393,11 +393,13 @@ pub struct View {
 }
 
 /// The view `value` is, if it is a typed array or a `DataView`.
-#[must_use]
-pub fn view(value: Value) -> Option<View> {
-    let parts = buffers::view_parts(&value)?;
+///
+/// # Errors
+/// Allocation failures when first exposing the viewed buffer.
+pub fn view(rt: &mut Rt, value: Value) -> PyResult<Option<View>> {
+    let Some(parts) = buffers::view_parts(rt, value)? else { return Ok(None) };
     let current = buffers::typed_array(&value).map(buffers::JsTypedArray::length);
-    Some(match parts {
+    Ok(Some(match parts {
         Some(parts) => {
             let length = match parts.length {
                 Some(length) => length,
@@ -409,12 +411,12 @@ pub fn view(value: Value) -> Option<View> {
             View { buffer: parts.buffer, kind: parts.kind, byte_offset: parts.byte_offset, length }
         }
         None => View {
-            buffer: buffers::typed_array(&value).map_or(Value::UNDEFINED, buffers::JsTypedArray::buffer),
+            buffer: buffers::typed_array(&value).map_or(Value::UNDEFINED, buffers::JsTypedArray::published_buffer),
             kind: buffers::typed_array(&value).map(buffers::JsTypedArray::kind),
             byte_offset: 0,
             length: 0,
         },
-    })
+    }))
 }
 
 /// A new weak identity map (an ephemeron table, as a `WeakMap`'s): a value is reachable

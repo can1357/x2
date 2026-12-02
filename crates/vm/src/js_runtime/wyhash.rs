@@ -2,27 +2,109 @@
 
 use abi::Value;
 use objects::string::{self, Str};
-use objects::{Gc, MethodDef, NativeSig, PyResult, Rt, int};
+use objects::{Gc, Intrinsic, MethodDef, NativeFn, PyResult, Rt, int};
 
-use super::native_entry::{V2, positional, value_entry, value_sig};
-use super::{JS_BIGINT_TYPE, buffers, registered, type_error};
+use super::{JS_BIGINT_TYPE, arg, bigint, buffers, call_this, js_to_string, library, modules, registered, vm_of};
+use super::buffers::BackingCell;
+use super::js_error::invalid_arguments;
 
-value_entry!(entry, hash, source, seed);
-static SIG: NativeSig = value_sig(entry as *const (), V2);
-pub(super) const METHOD: MethodDef = positional("wyhash", 2, hash).with_sig(&SIG);
+const fn method(name: &'static str) -> MethodDef {
+    MethodDef::method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: bun_hash }).with_js_length(1)
+}
 
-fn hash(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let seed = int::operand_small(args[1]).ok_or_else(|| type_error(rt, "internal:runtime.wyhash expects a 64-bit seed"))? as u64;
-    let digest = if let Some(text) = Gc::<Str>::exact(args[0]) {
-        if string::is_ascii(text) {
-            wyhash(string::narrow_units(&text).expect("ASCII is narrow"), seed)
-        } else {
-            wyhash(&buffers::utf8_of(rt, text)?, seed)
+pub(super) const METHOD: MethodDef = method("wyhash");
+pub(super) const BUN_METHOD: MethodDef = method("hash").as_intrinsic(Intrinsic::BunHash);
+
+fn bun_hash(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let source = arg(args, 0);
+    if source.is_undefined() || source.is_none() {
+        return Err(invalid_arguments(rt, "data must be a string, ArrayBuffer, ArrayBufferView or Blob"));
+    }
+    let seed = seed_bits(arg(args, 1));
+    if let Some(text) = Gc::<Str>::exact(source) {
+        return hash_string(rt, text, seed);
+    }
+    if let Some(result) = hash_buffer(rt, source, seed) {
+        return result;
+    }
+    if source.is_obj() && bigint::integer(source).is_none() {
+        let module = library::load(vm_of(rt), "internal:blob")?;
+        let extract = modules::export_of(rt, module, "hashBlobBytes")?;
+        let bytes = call_this(rt, extract, Value::UNDEFINED, &[source])?;
+        if bytes.is_none() {
+            return Err(invalid_arguments(rt, "File blob cannot be used here"));
         }
-    } else {
-        buffers::with_source(rt, args[0], |_, bytes| Ok(wyhash(bytes, seed)))?
-    };
+        if !bytes.is_undefined() {
+            return hash_buffer(rt, bytes, seed).expect("Blob bytes are a typed array");
+        }
+    }
+    let text = js_to_string(rt, source)?;
+    hash_string(rt, Gc::<Str>::exact(text).expect("ToString"), seed)
+}
+
+#[inline]
+fn seed_bits(seed: Value) -> u64 {
+    if seed.is_int() {
+        return seed.as_int() as u64;
+    }
+    if seed.is_float() {
+        let n = seed.as_f64();
+        return if n < 0.0 { (n % 18446744073709551616.0) as i128 as u64 } else { n as u64 };
+    }
+    bigint::integer(seed).map_or(0, |integer| {
+        if let Some(n) = int::operand_small(integer) {
+            return n as u64;
+        }
+        int::with_big(integer, |big| {
+            let low = big.iter_u64_digits().next().unwrap_or(0);
+            if big.sign() == num_bigint::Sign::Minus { low.wrapping_neg() } else { low }
+        })
+    })
+}
+
+#[inline]
+fn digest_value(rt: &mut Rt, digest: u64) -> PyResult<Value> {
     int::Output::Js(registered(rt, &JS_BIGINT_TYPE)?).word(rt, i128::from(digest))
+}
+
+/// Hashes an exact string's UTF-8 bytes and boxes the unsigned digest as a JS BigInt.
+#[inline]
+pub fn hash_string(rt: &mut Rt, text: Gc<Str>, seed: u64) -> PyResult<Value> {
+    let digest = if string::is_ascii(text) {
+        wyhash(string::narrow_units(&text).expect("ASCII is narrow"), seed)
+    } else {
+        wyhash(&buffers::utf8_of(rt, text)?, seed)
+    };
+    digest_value(rt, digest)
+}
+
+#[inline]
+fn hash_buffer(rt: &mut Rt, source: Value, seed: u64) -> Option<PyResult<Value>> {
+    Some(match buffers::js_bytes(&source)? {
+        Some((cell, data, len, _)) => {
+            // SAFETY: the buffer or view's cell keeps its live span readable.
+            unsafe { hash_buffer_span(rt, &cell, data, len, seed) }
+        }
+        None => digest_value(rt, wyhash(&[], seed)),
+    })
+}
+
+/// Hashes a live byte span; shared storage is accessed through a byte snapshot.
+///
+/// # Safety
+/// `data..data + len` stays live in `cell` until this returns.
+#[inline]
+pub unsafe fn hash_buffer_span(
+    rt: &mut Rt, cell: &BackingCell, data: *const u8, len: usize, seed: u64,
+) -> PyResult<Value> {
+    let digest = if cell.can_compare() {
+        // SAFETY: the caller pins this live span, which the cell can lend exclusively.
+        wyhash(unsafe { core::slice::from_raw_parts(data, len) }, seed)
+    } else {
+        // SAFETY: the caller pins the live span through its snapshot.
+        wyhash(&unsafe { buffers::snapshot_bytes(rt, cell, data, len) }?, seed)
+    };
+    digest_value(rt, digest)
 }
 
 const P0: u64 = 0xa0761d6478bd642f;

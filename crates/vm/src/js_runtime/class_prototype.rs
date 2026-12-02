@@ -519,6 +519,15 @@ pub(super) fn intrinsic_species_getter(rt: &mut Rt, class: Gc<Type>) -> PyResult
         .is_some_and(|def| core::ptr::eq(def, &SPECIES_GET))))
 }
 
+/// Whether `class` inherits the native species getter immediately from `base`, without an own override.
+pub(super) fn inherits_intrinsic_species(rt: &mut Rt, class: Gc<Type>, base: Gc<Type>) -> PyResult<bool> {
+    let key = symbols::species(rt);
+    Ok(has_view(class) && class.ty() == rt.ty(BuiltinType::Type)
+        && constructor_parent(rt, class) == base.value(rt)
+        && static_own(rt, class, key)?.is_none()
+        && intrinsic_species_getter(rt, base)?)
+}
+
 /// `get [Symbol.species]() { return this; }`.
 fn species_get(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(args[0])

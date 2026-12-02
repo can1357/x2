@@ -136,13 +136,53 @@ fn wide_utf8_length<U: Copy + Into<u32>>(units: &[U]) -> usize {
     if surrogate { size - 2 * stored_pairs(units) } else { size }
 }
 
+/// Counts UTF-8 bytes for BMP storage and pairs adjacent stored surrogate halves, including
+/// those on a vector boundary.
+fn utf8_ucs2_length(units: &[u16]) -> usize {
+    use core::simd::{Select, Simd, cmp::SimdPartialOrd, num::SimdUint};
+    let (blocks, tail) = units.as_chunks::<16>();
+    if blocks.is_empty() {
+        return wide_utf8_length(units);
+    }
+    let one = Simd::splat(1u16);
+    let zero = Simd::splat(0u16);
+    let mut size = units.len();
+    let mut previous_high = false;
+    for block in blocks {
+        let units = Simd::from_array(*block);
+        let non_ascii = units.simd_ge(Simd::splat(0x80));
+        let three_bytes = units.simd_ge(Simd::splat(0x800));
+        size += usize::from((non_ascii.select(one, zero) + three_bytes.select(one, zero)).reduce_sum());
+        let surrogate = units.simd_ge(Simd::splat(0xd800)) & units.simd_lt(Simd::splat(0xe000));
+        if surrogate.any() {
+            let high = (surrogate & units.simd_lt(Simd::splat(0xdc00))).to_bitmask();
+            let low = (surrogate & units.simd_ge(Simd::splat(0xdc00))).to_bitmask();
+            size -= 2 * ((((high << 1) | u64::from(previous_high)) & low).count_ones() as usize);
+            previous_high = high & (1 << 15) != 0;
+        } else {
+            previous_high = false;
+        }
+    }
+    for &unit in tail {
+        size += usize::from(unit >= 0x80) + usize::from(unit >= 0x800);
+        if previous_high && (0xdc00..0xe000).contains(&unit) {
+            size -= 2;
+        }
+        previous_high = (0xd800..0xdc00).contains(&unit);
+    }
+    size
+}
+
 /// The length of the WHATWG UTF-8 encoding of `text` (`Buffer.byteLength`): a lone
 /// surrogate counts as the three bytes of U+FFFD.
+#[inline]
 pub fn utf8_length(text: Gc<Str>) -> usize {
-    if let Some(units) = text.narrow() {
+    if super::is_ascii(text) {
+        super::len(text)
+    } else if let Some(units) = text.narrow() {
         units.len() + high_units(units)
     } else if let Some(units) = text.ucs2() {
-        wide_utf8_length(units)
+        utf8_ucs2_length(units)
     } else {
         text.ucs4().map_or(0, wide_utf8_length)
     }

@@ -136,7 +136,19 @@ static napi_value buffers(napi_env env, napi_callback_info info) {
     args1(env, info, &arg);
     void* data;
     size_t length;
+    napi_value input_buffer;
+    napi_typedarray_type type;
+    size_t offset, buffer_length, typed_length;
+    void* typed_data;
+    CHECK(napi_get_typedarray_info(env, arg, &type, &typed_length, &typed_data, &input_buffer, &offset));
     CHECK(napi_get_buffer_info(env, arg, &data, &length));
+    void* buffer_data;
+    CHECK(napi_get_arraybuffer_info(env, input_buffer, &buffer_data, &buffer_length));
+    if (type != napi_uint8_array || buffer_length != 3 || offset != 0 ||
+        typed_length != length || typed_data != data || buffer_data != data) {
+        napi_throw_error(env, NULL, "typed array backing mismatch");
+        return NULL;
+    }
     unsigned sum = 0;
     for (size_t i = 0; i < length; i++) sum += ((unsigned char*)data)[i];
     void* copy;
@@ -149,6 +161,7 @@ static napi_value buffers(napi_env env, napi_callback_info info) {
     CHECK(napi_create_array(env, &pair));
     CHECK(napi_set_element(env, pair, 0, out));
     CHECK(napi_set_element(env, pair, 1, typed));
+    CHECK(napi_set_element(env, pair, 2, input_buffer));
     return pair;
 }
 
@@ -455,7 +468,10 @@ const [utf16, latin1] = addon.strings("h\u00e9\u{1F600}");
 assert(utf16 === "h\u00e9\u{1F600}" && latin1 === "caf\u00e9", "strings " + utf16 + " " + latin1);
 assert(addon.bigints(-(2n ** 64n) - 5n) === -(2n ** 64n) - 6n, "BigInt words");
 
-const [copy, typed] = addon.buffers(Buffer.from([1, 2, 3]));
+const input = new Uint8Array(3);
+input.set([1, 2, 3]);
+const [copy, typed, exposed] = addon.buffers(input);
+assert(exposed === input.buffer, "Node-API ArrayBuffer identity");
 assert(Buffer.isBuffer(copy) && copy[0] === 6 && copy[2] === 3, "buffer copy");
 assert(typed instanceof Int32Array && typed[1] === 77, "typed array over a C-written buffer");
 assert(addon.externalBuffer().toString() === "abc", "external buffer");

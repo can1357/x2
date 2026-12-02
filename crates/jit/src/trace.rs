@@ -412,6 +412,9 @@ pub enum SunkKind {
     CompactDict(Value),
     /// `NEWSTR`: a distinct exact str with the contents of this trace-rooted constant.
     String(Value),
+    /// `NEWSTRJOIN`: a fresh inline width-1 string of the recorded length and ASCII status.
+    JoinedString(u16),
+
     /// `NEWCELL`: an empty closure cell; stores restore its contents.
     Cell,
     /// `NEWLIST n`: an exact list of length `n`.
@@ -427,6 +430,13 @@ pub enum SunkKind {
     /// `NEWBIGINT`: a heap integer of this type (a `KOBJ`, rooted by the trace) holding 0
     /// inline; its replayed `int.low`/`int.high` stores set the payload.
     BigInt(Value),
+    /// `NEWTYPED`: a zeroed, fixed-length typed array with inline storage.
+    TypedArray {
+        /// The rooted native constructor type.
+        class: Value,
+        /// The kind and length of the inline view.
+        spec: u16,
+    },
     /// A compact format plan and its exact scalar inputs, materialised only on exit.
     Format {
         /// Rooted tuple describing literal strings and formatting words.

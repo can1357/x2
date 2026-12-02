@@ -30,7 +30,7 @@
 
 use abi::{CmpOp, Kind, Op, Value};
 use compiler::opflags::{
-    JS_BINOP_K_LEFT, JS_BR_CMP_CONST, JS_BR_CMP_CONST_LEFT, JS_BR_CMP_MAX, JS_BR_CMP_SENSE_BIT,
+    JS_BINOP_K_LEFT, JS_BR_CMP_CONST, JS_BR_CMP_CONST_LEFT, JS_BR_CMP_LT, JS_BR_CMP_MAX, JS_BR_CMP_SENSE_BIT,
     JS_BR_IF_TRUE, JS_OP_ADD, JS_OP_AEQ, JS_OP_ANE, JS_OP_BITAND, JS_OP_BITOR, JS_OP_BITXOR,
     JS_OP_DIV, JS_OP_GE, JS_OP_GT, JS_OP_IN, JS_OP_INSTANCEOF, JS_OP_LE, JS_OP_LT, JS_OP_MOD,
     JS_OP_MUL, JS_OP_POW, JS_OP_SEQ,
@@ -58,9 +58,21 @@ use crate::record::{generic, join};
 pub(super) mod control;
 pub(super) mod bigint;
 pub(super) mod diamond;
-mod typed;
+pub(super) mod typed;
+mod atomics;
+mod bytes;
+mod data_view;
+mod typed_copy;
 pub(super) mod utf16;
+pub(super) use atomics::atomic_access;
+pub(super) use bytes::{
+    ByteSpan, byte_compare, byte_complete, byte_copy, byte_decode, byte_encode_into, byte_fill,
+    byte_is_view, byte_search, byte_search_text,
+};
+pub(super) use data_view::{data_view_access, data_view_kind};
 pub(super) use typed::{index_of_line, typed_array_at, typed_array_search};
+pub(super) use typed::hash_view;
+pub(super) use typed_copy::lower as lower_typed_copy;
 
 /// An operand: a constant (`K` operand) or a register.
 #[derive(Clone, Copy)]
@@ -303,6 +315,9 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 Operand::reg(insn.b)
             };
             let (x, y) = if f & JS_BR_CMP_CONST_LEFT != 0 { (y, x) } else { (x, y) };
+            if fused_concat_comparison(rec, insn, op, x, y)? {
+                return Ok(());
+            }
             bigint::sign_adjust(rec, insn, op, x, y);
             match compare(rec, op, x, y)? {
                 Some(Scratch { mode: Mode::Numeric { .. }, .. }) if diamond::branch(rec, insn)? => Ok(()),
@@ -439,8 +454,19 @@ fn binop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if bigint::binary(rec, insn, op, x, y)? {
         return Ok(());
     }
+    if (JS_OP_SEQ..=JS_OP_GE).contains(&op) && fused_concat_comparison(rec, insn, op, x, y)? {
+        return Ok(());
+    }
     match op {
         JS_OP_ADD if exact_str(vx) && exact_str(vy) => {
+            if append_loop(rec, insn, x, y)? { return Ok(()); }
+            if y.constant.is_none()
+                && let Some(right) = rec.peek(y.slot)
+                && let Some(joined) = access::fuse_concat(rec, insn, right, (x.constant, x.slot), true)?
+            {
+                rec.set(insn.a, joined);
+                return Ok(());
+            }
             let left = x.load(rec)?;
             let joined =
                 access::str_concat_at(rec, insn, left, (x.constant, x.slot), (y.constant, y.slot))?;
@@ -491,6 +517,64 @@ fn binop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
 }
 
+/// Batch a counted loop whose whole body is `text += piece; ++i; if (i < bound) backedge`.
+/// `piece` and `bound` are invariant and no read can see an intermediate `text` or `i`.
+/// Publish the state *before the final increment* so the ordinary backedge guard,
+/// snapshots and poll still execute in order. A decline replays from the first add.
+fn append_loop(rec: &mut Recorder, insn: &Insn, left: Operand, piece: Operand) -> RecResult<bool> {
+    if left.constant.is_some() || left.slot != insn.a
+        || !rec.code().loops().contains(&insn.pc)
+    {
+        return Ok(false);
+    }
+    let Some(inc) = super::decode(rec.code(), insn.next) else { return Ok(false) };
+    let Some(branch) = super::decode(rec.code(), inc.next) else { return Ok(false) };
+    let index = inc.a;
+    if inc.op != Op::JS_UNARY || flags(inc.c) != JS_UNARY_INC || inc.b != index
+        || branch.op != Op::JS_BR_CMP || branch.a != index || branch.target() != insn.pc
+        || flags(branch.c) & !JS_BR_CMP_CONST != (JS_BR_CMP_LT << 1 | JS_BR_CMP_SENSE_BIT)
+        || index == insn.a || (piece.constant.is_none() && (index == piece.slot || insn.a == piece.slot))
+    {
+        return Ok(false);
+    }
+    let bound = if flags(branch.c) & JS_BR_CMP_CONST != 0 {
+        Operand::konst(rec, branch.b)?
+    } else {
+        if branch.b == insn.a || branch.b == index { return Ok(false); }
+        Operand::reg(branch.b)
+    };
+    let (observed_index, observed_bound) = (rec.value(index), bound.value(rec));
+    let a = Gc::<Str>::exact(left.value(rec)).expect("exact string");
+    let b = Gc::<Str>::exact(piece.value(rec)).expect("exact string");
+    if !observed_index.is_int() || !observed_bound.is_int()
+        || observed_index.as_int() >= observed_bound.as_int()
+        || string::len(b) > 32 || string::joins_surrogates(a, b) || string::joins_surrogates(b, b)
+    {
+        return Ok(false);
+    }
+    helpers::guard_unobserved_allocs(rec)?;
+    let index_ref = rec.get(index)?;
+    let end = bound.load(rec)?;
+    let i = conv(rec, index_ref, IrType::INT, IrType::I64)?;
+    let end = conv(rec, end, IrType::INT, IrType::I64)?;
+    let zero = rec.ki64(0)?;
+    let one = rec.ki64(1)?;
+    let max = rec.ki64(128)?;
+    let remaining = rec.emit(IrOp::SUB, IrType::I64, end.0, i.0)?;
+    rec.guard(IrOp::GT, remaining, zero)?;
+    let count = rec.emit(IrOp::MIN, IrType::I64, remaining.0, max.0)?;
+    let offset = rec.emit(IrOp::SUB, IrType::I64, count.0, one.0)?;
+    let advanced = rec.emit(IrOp::ADD, IrType::I64, i.0, offset.0)?;
+    let advanced = i64_to_int(rec, advanced)?;
+    let left = left.load(rec)?;
+    let piece = piece.load(rec)?;
+    let joined = helpers::call(rec, helpers::natives::JS_APPEND_REPEAT, &[left, piece, count])?;
+    let joined = rec.emit(IrOp::UNBOX, IrType::STR.guarded(), joined.0, 0)?;
+    rec.set(index, advanced);
+    rec.set(insn.a, joined);
+    Ok(true)
+}
+
 /// `x + y` of an exact str and a number (`text_first` when the str is `x`): an `int` through
 /// the `js_concat_int` native, which writes the digits straight into the joined string, a
 /// `flt` through `js_concat_float`; the result typed `str`. `None`, for the generic step,
@@ -534,6 +618,9 @@ fn arithmetic(rec: &mut Recorder, insn: &Insn, op: u32, x: Operand, y: Operand) 
     if op == JS_OP_MOD {
         return float_remainder(rec, insn, rx, ry, vx, vy);
     }
+    if op == JS_OP_POW {
+        return arith::js_pow(rec, rx, ry, (vx, vy));
+    }
     let fx = arith::to_flt(rec, rx)?;
     let fy = arith::to_flt(rec, ry)?;
     match op {
@@ -542,9 +629,7 @@ fn arithmetic(rec: &mut Recorder, insn: &Insn, op: u32, x: Operand, y: Operand) 
         JS_OP_MUL => rec.emit(IrOp::MUL, IrType::FLT, fx.0, fy.0),
         // IEEE division: `x / 0` is an infinity or `NaN`, no guard.
         JS_OP_DIV => rec.emit(IrOp::DIV, IrType::FLT, fx.0, fy.0),
-        // Even for constant exponents, powf need not round like MUL or SQRT. A cube
-        // introduces an additional rounding, and a bare sqrt also changes -0 and -infinity.
-        _ => helpers::call(rec, helpers::JS_POW, &[fx, fy]),
+        _ => unreachable!("JS arithmetic opcode"),
     }
 }
 
@@ -793,6 +878,91 @@ const fn cmp_op(op: u32) -> CmpOp {
         JS_OP_GE => CmpOp::Ge,
         _ => CmpOp::Eq,
     }
+}
+
+/// Compare the pieces of a dying concatenation instead of materializing it. A branch
+/// must leave the temporary dead on both successors; every guard resumes at the join.
+fn fused_concat_comparison(
+    rec: &mut Recorder, insn: &Insn, op: u32, x: Operand, y: Operand,
+) -> RecResult<bool> {
+    let branch = insn.op == Op::JS_BR_CMP;
+    let overwrites = (!branch).then_some(insn.a);
+    let fresh = |operand: Operand| {
+        if operand.constant.is_some() { return None; }
+        let r = rec.peek(operand.slot)?;
+        if branch { rec.take_fresh(r, insn.target(), None)?; }
+        match rec.take_fresh(r, insn.next, overwrites)? {
+            super::FreshKind::Concat { parts, len } => Some((parts, len)),
+            _ => None,
+        }
+    };
+    let ((parts, len), other, reversed) = if let Some(parts) = fresh(x) {
+        (parts, y, false)
+    } else if let Some(parts) = fresh(y) {
+        (parts, x, true)
+    } else {
+        return Ok(false);
+    };
+    let (Some(a), Some(b)) = (Gc::<Str>::exact(x.value(rec)), Gc::<Str>::exact(y.value(rec))) else {
+        return Ok(false);
+    };
+    if other.constant.is_none()
+        && rec.peek(other.slot).is_some_and(|r| rec.fresh_start().is_some_and(|start| r >= start))
+    {
+        return Ok(false);
+    }
+    let cmp = cmp_op(op);
+    let equality = matches!(cmp, CmpOp::Eq | CmpOp::Ne);
+    let parts = &parts[..usize::from(len)];
+    let regrouped = equality && len > 2;
+    if regrouped && !access::concat_can_regroup(rec, parts) {
+        return Ok(false);
+    }
+    let order = if equality {
+        if string::eq(a, b) { core::cmp::Ordering::Equal } else { core::cmp::Ordering::Greater }
+    } else {
+        string::compare_utf16(a, b)
+    };
+    let holds = match cmp {
+        CmpOp::Eq => order.is_eq(),
+        CmpOp::Ne => order.is_ne(),
+        CmpOp::Lt => order.is_lt(),
+        CmpOp::Le => order.is_le(),
+        CmpOp::Gt => order.is_gt(),
+        CmpOp::Ge => order.is_ge(),
+        _ => unreachable!("JavaScript comparison"),
+    };
+    let predicate = rec.fuse_previous(|rec| {
+        helpers::guard_unobserved_allocs(rec)?;
+        let empty = rec.kobj(access::runtime(rec).shared().consts.empty_str)?;
+        let mut args = [empty; 6];
+        for (out, &part) in args.iter_mut().zip(parts) {
+            *out = access::concat_part(rec, part)?;
+            if regrouped { access::guard_concat_decoded(rec, part, *out)?; }
+        }
+        args[4] = if let Some(value) = other.constant {
+            rec.constant(value)?
+        } else {
+            access::concat_part(rec, super::ConcatPart::Reg(other.slot))?
+        };
+        args[5] = rec.ki64(i64::from(equality))?;
+        let order = helpers::call(rec, helpers::natives::JS_CONCAT_COMPARE, &args)?;
+        let zero = rec.ki64(0)?;
+        let (a, b) = if reversed { (zero, order) } else { (order, zero) };
+        if branch {
+            rec.guard(arith::compare_guard(cmp, false, holds), a, b)?;
+            Ok(None)
+        } else {
+            arith::numeric_predicate(rec, cmp, a, b).map(Some)
+        }
+    })?;
+    if let Some(predicate) = predicate {
+        rec.set(insn.a, predicate);
+    } else {
+        rec.scratch = known_compare(op, holds != negated(op));
+        rec.pending = Pending::Js;
+    }
+    Ok(true)
 }
 
 /// The type guard of an operand of `JavaScript` type `t`: its typed ref, or `None` when the
@@ -1085,11 +1255,36 @@ fn unary_number(rec: &mut Recorder, source: Operand, bitwise: bool) -> RecResult
     Ok(None)
 }
 
+fn sloppy_this(rec: &mut Recorder, slot: usize) -> RecResult<IrRef> {
+    let observed = rec.value(slot);
+    if js_runtime::is_js_object(observed) {
+        let object = rec.get(slot)?;
+        // An OBJ tag also holds heap primitives: Symbol and BigInt.
+        if rec.ty(object).base() == IrType::OBJ {
+            let class = access::runtime(rec).type_of(observed);
+            access::guard_type_is(rec, object, class)?;
+        }
+        return Ok(object);
+    }
+    let receiver = rec.get_val(slot)?;
+    let function = access::frame_function_ref(rec)?;
+    let global = rec.emit(IrOp::FLOAD, IrType::VAL, function.0, Field::FuncBuiltins as u16)?;
+    if receiver.is_const() && (observed.is_none() || observed.is_undefined()) {
+        return Ok(global);
+    }
+    helpers::call(rec, members::JS_SLOPPY_THIS, &[receiver, global])
+}
+
 /// `JS_UNARY`: `R[A] = op R[B]`, the operator in C.
 fn unary(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let source = Operand::reg(insn.b);
     let value = source.value(rec);
     let op = flags(insn.c);
+    if op == compiler::opflags::JS_UNARY_SLOPPY_THIS {
+        let result = sloppy_this(rec, insn.b)?;
+        rec.set(insn.a, result);
+        return Ok(());
+    }
     // `typeof` and `ToString` retain their previous generic handling of Python wide ints.
     if source.wide(rec) && matches!(op, JS_UNARY_TYPEOF | JS_UNARY_TOSTRING) {
         return generic::callg(rec, insn);
@@ -1233,9 +1428,8 @@ fn js_uses_py_attr(rec: &Recorder, object: Value) -> bool {
         && !typed_array::is_buffer_family(object)
 }
 
-/// Whether `object` is a native function. Its JS own properties (`length`, `name`,
-/// expandos) live in a property dict the generic step consults before Python attributes
-/// and `Function.prototype`, so the recorder leaves its property accesses generic.
+/// Whether `object` is a native function whose own property dict precedes the
+/// `Function.prototype` lookup.
 fn is_native_function(object: Value) -> bool {
     Gc::<NativeFunction>::downcast(object).is_some()
 }
@@ -1950,7 +2144,8 @@ fn property_in(rec: &mut Recorder, insn: &Insn, key: Operand, rhs: Operand) -> R
             if guard_own_array_index(rec, items, receiver, at, index)? {
                 present = Some(true);
             } else if plain(rec)? {
-                present = array_proto_index(rec, at, index, false)?.map(|p| p.is_some());
+                let prototype = js_runtime::array_proto(vm(rec));
+                present = indexed_proto_property(rec, prototype, at, index, false)?.map(|p| p.is_some());
             }
         } else if let Some(text) = Gc::<Str>::exact(name) {
             rhs.load(rec)?;
@@ -2114,22 +2309,22 @@ fn list_item(rec: &mut Recorder, list: IrRef, len: IrRef, index: IrRef) -> RecRe
     access::aref(rec, items, index)
 }
 
-/// Guard the prototype result after a list own miss. In the usual case neither
+/// Guard the prototype result after an own indexed miss. In the usual case neither
 /// prototype has indexed keys: their keys-version guards cover every index.
-fn array_proto_index(
+fn indexed_proto_property(
     rec: &mut Recorder,
+    prototype: Value,
     index: IrRef,
     observed: usize,
     read: bool,
 ) -> RecResult<Option<Property>> {
-    let array = js_runtime::array_proto(vm(rec));
     let root = js_runtime::object_proto(vm(rec));
     let mut indexed = false;
-    for proto in [array, root] {
+    for proto in [prototype, root] {
         let Some(storage) = Gc::<Dict>::exact(proto) else {
             return Ok(None);
         };
-        if proto == array && dict::metadata(storage).is_some()
+        if proto == prototype && dict::metadata(storage).is_some()
             && !js_runtime::descriptor_table(access::runtime(rec), storage, None)
                 .is_some_and(|(_, parent)| parent.is_none_or(|parent| parent == root))
         {
@@ -2150,7 +2345,7 @@ fn array_proto_index(
                 if n == observed {
                     let expected = rec.ki64(observed as i64)?;
                     rec.guard(IrOp::EQ, index, expected)?;
-                    return chain_property(rec, array, None, Operand::name(name), read);
+                    return chain_property(rec, prototype, None, Operand::name(name), read);
                 }
                 indexed = true;
             }
@@ -2165,6 +2360,20 @@ fn array_proto_index(
         rec.guard(IrOp::EQ, index, expected)?;
     }
     Ok(Some(None))
+}
+
+/// Return a traced inherited value or a guarded `undefined`, declining observable reads.
+fn indexed_proto_read(
+    rec: &mut Recorder,
+    prototype: Value,
+    index: IrRef,
+    observed: usize,
+) -> RecResult<Option<IrRef>> {
+    match indexed_proto_property(rec, prototype, index, observed, true)? {
+        Some(Some((_, value))) => Ok(Some(value)),
+        Some(None) => rec.kval(Value::UNDEFINED).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// Guard an array's observed `HasOwnProperty` result; its holes may change
@@ -2231,12 +2440,6 @@ fn index_ref(rec: &mut Recorder, key: Operand, index: usize) -> RecResult<IrRef>
     Ok(raw)
 }
 
-fn negative_index(rec: &mut Recorder, key: Operand) -> RecResult<()> {
-    let r = key.load(rec)?;
-    let zero = rec.kint(0)?;
-    rec.guard(IrOp::LT, r, zero)
-}
-
 fn indexed_read(
     rec: &mut Recorder,
     slot: usize,
@@ -2254,11 +2457,6 @@ fn indexed_read(
     }
     let name = key.value(rec);
     let Some(index) = js_runtime::canonical_index(name) else {
-        if name.is_int() && name.as_int() < 0 && items.is_none() {
-            rec.get(slot)?;
-            negative_index(rec, key)?;
-            return rec.kval(Value::UNDEFINED).map(Some);
-        }
         return Ok(None);
     };
     if subclass.is_some_and(|items| !list::has_own_index(items, index)) {
@@ -2290,18 +2488,16 @@ fn indexed_read(
         if !guard_no_array_properties(rec, slot, object)? {
             return Ok(None);
         }
-        return match array_proto_index(rec, index_ref, index, true)? {
-            Some(Some((_, value))) => Ok(Some(value)),
-            Some(None) => rec.kval(Value::UNDEFINED).map(Some),
-            None => Ok(None),
-        };
+        let prototype = js_runtime::array_proto(vm(rec));
+        return indexed_proto_read(rec, prototype, index_ref, index);
     }
     let text = text.expect("indexed string");
     if index >= string::utf16_len(text) {
         guard_index(rec, index_ref)?;
         let len = str_len(rec, receiver, text)?;
         rec.guard(IrOp::ULE, len, index_ref)?;
-        return rec.kval(Value::UNDEFINED).map(Some);
+        let prototype = js_runtime::string_proto(vm(rec));
+        return indexed_proto_read(rec, prototype, index_ref, index);
     }
     if text.has_inline_units() && string::unit_width(text) == 1 {
         let source = join::contents(rec, receiver);
@@ -2309,7 +2505,9 @@ fn indexed_read(
         return access::latin1_item_at(rec, source, len, index_ref).map(Some);
     }
     guard_index(rec, index_ref)?;
-    helpers::call(rec, members::JS_UTF16_ITEM, &[receiver, index_ref]).map(Some)
+    let item = helpers::call(rec, members::JS_UTF16_ITEM, &[receiver, index_ref])?;
+    rec.guard_accepted(item)?;
+    Ok(Some(item))
 }
 
 fn typed_receiver(rec: &mut Recorder, slot: usize, object: Value) -> RecResult<IrRef> {
@@ -2544,6 +2742,32 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let Some((name, text)) = attr_name(rec, insn) else {
         return generic::callg(rec, insn);
     };
+    if is_length(text)
+        && let Some(receiver) = rec.peek(insn.b)
+        && let Some(super::FreshKind::Concat { parts, len }) =
+            rec.take_fresh(receiver, insn.next, Some(insn.a))
+    {
+        let length = rec.fuse_previous(|rec| {
+            helpers::guard_unobserved_allocs(rec)?;
+            let mut length = rec.ki64(0)?;
+            for &source in &parts[..usize::from(len)] {
+                let part = access::concat_part(rec, source)?;
+                let n = if let Some(text) = join::known_text(rec, part) {
+                    rec.ki64(string::utf16_len(text) as i64)?
+                } else if let super::ConcatPart::Reg(slot) = source
+                    && Gc::<Str>::exact(rec.value(slot)).is_some_and(|text| text.utf16_back().is_none())
+                {
+                    helpers::call(rec, members::JS_UTF16_LEN, &[part])?
+                } else {
+                    utf16::length(rec, part)?
+                };
+                length = rec.emit(IrOp::ADD, IrType::I64, length.0, n.0)?;
+            }
+            i64_to_int(rec, length)
+        })?;
+        rec.set(insn.a, length);
+        return Ok(());
+    }
     if disabled_named_site(rec, insn) && shared_named_read(rec, insn, name)? { return Ok(()); }
     if access::js_class_static(rec, insn, text, false)? { return Ok(()); }
     if access::native_own_entry(rec, insn, name, false)? { return Ok(()); }
@@ -2834,7 +3058,7 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     {
         return generic::callg(rec, insn);
     }
-    if typed::load_method(rec, insn, object, name)? {
+    if data_view::load_method(rec, insn, object, name)? || typed::load_method(rec, insn, object, name)? {
         return Ok(());
     }
     if typed_array::is_buffer_family(object) { return generic::callg(rec, insn); }
@@ -2855,7 +3079,7 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         Some(Some((next, live)))
     } else if object.is_dict()
         && let Some(observed) = js_runtime::own_data(access::runtime(rec), object, name)
-        && Gc::<Function>::exact(observed).is_some()
+        && (Gc::<Function>::exact(observed).is_some() || is_native_function(observed))
         // Other properties on this receiver may be accessors. Only this name's
         // descriptor matters; named_property checks the live data slot on a hit.
         && let Some(value) = named_site_property(rec, insn, name, text)?
@@ -2877,16 +3101,21 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         access::guard_type_is(rec, receiver, access::runtime(rec).type_of(object))?;
         let proto = vm(rec).state(&js_runtime::JS_GENERATOR_PROTO_KEY);
         chain_property(rec, proto, None, key, true)?.filter(|found| found.is_some())
-    } else if objects::descr::native_def(object).is_some_and(|def| def.intrinsic == Some(objects::Intrinsic::JsHasOwnProperty))
-        && objects::descr::native_js_properties(object).is_none() && string::narrow_units(&text) == Some(b"call")
+    } else if string::narrow_units(&text) == Some(b"apply")
+        && js_runtime::apply::pristine_native(access::runtime(rec), object)
+        || string::narrow_units(&text) == Some(b"call")
+            && objects::descr::native_def(object).is_some_and(|def| def.intrinsic == Some(objects::Intrinsic::JsHasOwnProperty))
+            && objects::descr::native_js_properties(object).is_none()
     {
         let receiver = rec.get(insn.b)?;
         let expected = rec.kobj(object)?;
         guard_identity(rec, receiver, expected)?;
+        let version = access::runtime(rec).type_of(object).version.get();
+        access::guard_type_version(rec, expected, version)?;
         let props = rec.emit(IrOp::FLOAD, IrType::VAL, expected.0, Field::NativeProperties as u16)?;
         let undefined = rec.kval(Value::UNDEFINED)?;
         rec.guard(IrOp::EQ, props, undefined)?;
-        chain_property(rec, js_runtime::function_proto(vm(rec)), None, key, true)?
+        chain_property(rec, js_runtime::function_proto(vm(rec)), None, key, true)?.filter(|found| found.is_some())
     } else if js_checks_function_proto(rec, object) && !is_native_function(object) {
         let proto = js_runtime::function_proto(vm(rec));
         // The lookup order (prototype before Python attributes) is itself type sensitive.
@@ -2989,7 +3218,8 @@ fn set_elem(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
         let present = guard_own_array_index(rec, items, receiver, index_ref, index)?;
         if !present {
-            if array_proto_index(rec, index_ref, index, false)?.is_none() {
+            let prototype = js_runtime::array_proto(vm(rec));
+            if indexed_proto_property(rec, prototype, index_ref, index, false)?.is_none() {
                 return generic::callg(rec, insn);
             }
             let max = rec.ki64(MAX_LIST_INDEX as i64)?;

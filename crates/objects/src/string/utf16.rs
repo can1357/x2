@@ -312,6 +312,12 @@ impl Cursor {
     }
 }
 
+/// All UTF-16 units in order, preserving isolated surrogates.
+pub(super) fn units(text: Gc<Str>) -> impl Iterator<Item = u16> {
+    let mut cursor = Cursor::at(text, 0);
+    core::iter::from_fn(move || cursor.step::<false>())
+}
+
 fn decoded(units: impl Iterator<Item = u16>) -> impl Iterator<Item = u32> {
     char::decode_utf16(units).map(|result| match result {
         Ok(ch) => u32::from(ch),

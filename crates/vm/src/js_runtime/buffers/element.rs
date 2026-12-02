@@ -64,6 +64,7 @@ impl ElemKind {
     ];
 
     /// The kind with discriminant `tag`.
+    #[inline]
     pub const fn from_tag(tag: u8) -> Option<Self> {
         if (tag as usize) < Self::ALL.len() { Some(Self::ALL[tag as usize]) } else { None }
     }
@@ -118,6 +119,12 @@ impl ElemKind {
             Self::BigI64 => "BigInt64Array",
             Self::BigU64 => "BigUint64Array",
         }
+    }
+
+    /// Whether an integer element of this kind can be used by `Atomics`.
+    #[inline]
+    pub const fn supports_atomics(self) -> bool {
+        !self.is_float() && !matches!(self, Self::U8Clamped)
     }
 
     /// Whether elements are BigInts (content type `BigInt` rather than `Number`).
@@ -201,8 +208,7 @@ pub fn float_value(f: f64) -> Value {
 #[inline]
 pub fn decode(rt: &mut Rt, kind: ElemKind, bits: u64) -> PyResult<Value> {
     if kind.is_bigint() {
-        let n = int::from_i128(rt, integer(kind, bits))?;
-        return super::super::bigint::from_int(rt, n);
+        return super::super::bigint::from_i128(rt, integer(kind, bits));
     }
     Ok(decode_number(kind, bits))
 }
@@ -256,7 +262,7 @@ pub fn number(kind: ElemKind, bits: u64) -> f64 {
 pub fn from_int(kind: ElemKind, value: i64) -> u64 {
     match kind {
         ElemKind::U8Clamped => value.clamp(0, 255) as u64,
-        ElemKind::F16 => u64::from(to_half(value as f64)),
+        ElemKind::F16 => u64::from(float16_bits(value as f64)),
         ElemKind::F32 => u64::from((value as f32).to_bits()),
         ElemKind::F64 => (value as f64).to_bits(),
         _ => value as u64,
@@ -276,7 +282,7 @@ pub fn from_number(kind: ElemKind, value: f64) -> u64 {
                 value.round_ties_even() as u64
             }
         }
-        ElemKind::F16 => u64::from(to_half(value)),
+        ElemKind::F16 => u64::from(float16_bits(value)),
         ElemKind::F32 => u64::from((value as f32).to_bits()),
         ElemKind::F64 => value.to_bits(),
         ElemKind::BigI64 | ElemKind::BigU64 => value as i64 as u64,
@@ -284,9 +290,10 @@ pub fn from_number(kind: ElemKind, value: f64) -> u64 {
     }
 }
 
-/// IEEE binary16 bits, overflowing to a signed infinity as JS requires.
-fn to_half(value: f64) -> u16 {
-    buffer::f64_to_half(value).unwrap_or(if value.is_sign_negative() { 0xFC00 } else { 0x7C00 })
+/// IEEE binary16 bits for a JavaScript Number, with overflow to signed infinity.
+#[inline]
+pub fn float16_bits(value: f64) -> u16 {
+    buffer::f64_to_half(value).unwrap_or_else(|| if value.is_sign_negative() { 0xFC00 } else { 0x7C00 })
 }
 
 /// Converts element bits of `source` into bits of `target` without running guest code; both
@@ -329,12 +336,8 @@ pub fn to_bigint64(rt: &mut Rt, value: Value) -> PyResult<u64> {
     if value.is_bool() {
         return Ok(u64::from(value.as_bool()));
     }
-    if let Some(n) = super::super::bigint::integer(value) {
-        if let Some(small) = int::operand_small(n) {
-            return Ok(small as u64);
-        }
-        let magnitude = int::with_big(n, |n| n.magnitude().iter_u64_digits().next().unwrap_or(0));
-        return Ok(if int::is_negative(n) { magnitude.wrapping_neg() } else { magnitude });
+    if let Some(bits) = int::js_low_word(value) {
+        return Ok(bits);
     }
     if let Some(text) = Gc::<Str>::exact(value) {
         let source = rust_text(text);

@@ -22,7 +22,7 @@ use super::regexp::{regexp_match, regexp_replace, regexp_search, regexp_split, i
 use super::ops_helpers::{
     MAX_ARRAY_LENGTH, function_text, get_prop, is_js_space, is_primitive, lookup_array_index as indexed_item,
     number_to_string as decimal_number_string, number_to_text, resize_list, same_value_zero, set_index,
-    to_text,
+    to_text, with_converted,
 };
 use super::{
     JS_ARRAY_PROTO_KEY, JS_FUNCTION_PROTO_KEY, JS_GENERATOR_PROTO_KEY, JS_NUMBER_PROTO_KEY,
@@ -726,8 +726,31 @@ pub(super) fn array_join(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
 }
 
 fn array_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let _array = this_array!(rt, args, "toString");
-    array_join(rt, Value::NONE, &args[..1])
+    let this = args[0];
+    if this.is_none() || this.is_undefined() {
+        let shown = if this.is_none() { "null" } else { "undefined" };
+        return Err(type_error(rt, format_args!("{shown} is not an object")));
+    }
+    super::check_native_stack(rt)?;
+    if super::is_js_object(this) {
+        return array_to_string_object(rt, this);
+    }
+    abi::rooted(rt, 1, |rt, roots| {
+        let object = super::globals::to_object(rt, this)?;
+        roots.set(0, object);
+        array_to_string_object(rt, object)
+    })
+}
+
+/// The shared `toString` invokes `join` with the object produced by `ToObject(this)`.
+fn array_to_string_object(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let key = super::name(rt, "join")?;
+    let join = get_prop(rt, this, key)?;
+    if is_callable(rt, join) {
+        call_this(rt, join, this, &[])
+    } else {
+        object_to_string(rt, Value::NONE, &[this])
+    }
 }
 
 /// The objects whose `Array.prototype.toLocaleString` is running: JSC's
@@ -794,22 +817,30 @@ fn locale_string_parts(rt: &mut Rt, this: Value, locales: Value, options: Value)
             Some(items) => get_item(rt, items, index as usize)?,
             None => get_prop(rt, this, int_value(i64::try_from(index).unwrap_or(i64::MAX)))?,
         };
-        if !element.is_none() && !element.is_undefined() {
-            let text = abi::rooted(rt, 1, |rt, roots| {
-                roots.set(0, element);
-                let key = super::name(rt, "toLocaleString")?;
-                let method = get_prop(rt, roots[0], key)?;
-                if !is_callable(rt, method) {
-                    return Err(type_error(rt, "toLocaleString is not callable"));
-                }
-                let result = call_this(rt, method, roots[0], &[locales, options])?;
-                js_to_string(rt, result)
-            })?;
-            out.extend(utf16_units(Gc::<Str>::exact(text).expect("ToString returns a string")));
-        }
+        append_locale_element(rt, &mut out, element, locales, options)?;
         index += 1;
     }
     from_utf16(rt, &out)
+}
+
+/// Appends `ToString(element.toLocaleString(locales, options))` for a non-nullish element.
+pub(super) fn append_locale_element(
+    rt: &mut Rt, out: &mut Vec<u16>, element: Value, locales: Value, options: Value,
+) -> PyResult<()> {
+    if !element.is_none() && !element.is_undefined() {
+        let text = abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, element);
+            let key = super::name(rt, "toLocaleString")?;
+            let method = get_prop(rt, roots[0], key)?;
+            if !is_callable(rt, method) {
+                return Err(type_error(rt, "toLocaleString is not callable"));
+            }
+            let result = call_this(rt, method, roots[0], &[locales, options])?;
+            js_to_string(rt, result)
+        })?;
+        super::append_utf16_units(Gc::<Str>::exact(text).expect("ToString returns a string"), out);
+    }
+    Ok(())
 }
 
 // Recheck both shape and captured length *after* coercing fromIndex. Coercion can
@@ -1771,9 +1802,23 @@ pub(super) fn string_slice(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
 
 fn string_substring(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = this_str(rt, args)?;
+    let (a, b) = (arg(args, 1), arg(args, 2));
+    if (a.is_int() || a.is_undefined()) && (b.is_int() || b.is_undefined()) {
+        return text_substring(rt, text, if a.is_int() { a.as_int() } else { 0 },
+            if b.is_int() { b.as_int() } else { i64::MAX });
+    }
     let len = string::utf16_len(text);
-    let a = clamped(rt, arg(args, 1), len, 0)?;
-    let b = clamped(rt, arg(args, 2), len, len)?;
+    let a = clamped(rt, a, len, 0)?;
+    let b = clamped(rt, b, len, len)?;
+    string::utf16_substring(rt, text, a.min(b), a.max(b))
+}
+
+/// `substring` on a primitive string and uncoerced integer bounds.
+#[inline]
+pub fn text_substring(rt: &mut Rt, text: Gc<Str>, start: i64, end: i64) -> PyResult<Value> {
+    let len = string::utf16_len(text);
+    let clamp = |bound: i64| usize::try_from(bound.max(0)).unwrap_or(usize::MAX).min(len);
+    let (a, b) = (clamp(start), clamp(end));
     string::utf16_substring(rt, text, a.min(b), a.max(b))
 }
 
@@ -2666,47 +2711,46 @@ fn object_is_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
 
 /// Formats the JavaScript built-in tag, honoring `Symbol.toStringTag`.
 pub(super) fn object_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let this = args[0];
-    if !this.is_none() && !this.is_undefined() {
+    let value = args[0];
+    if value.is_undefined() {
+        return new_str(rt, "[object Undefined]");
+    }
+    if value.is_none() {
+        return new_str(rt, "[object Null]");
+    }
+    let this = super::globals::to_object(rt, value)?;
+    with_converted(rt, value, this, |rt, this| {
+        let tag = if this.is_list() {
+            "Array"
+        } else if super::arguments::items(rt, this).is_some() {
+            "Arguments"
+        } else if super::date::is_date(rt, this) {
+            "Date"
+        } else if super::globals::string_object_data(rt, this).is_some() {
+            "String"
+        } else if super::globals::number_object_data(rt, this).is_some() {
+            "Number"
+        } else if super::globals::is_boolean_object(rt, this) {
+            "Boolean"
+        } else if super::proxy::is_proxy(rt, this) && super::proxy::is_array(rt, this)? {
+            "Array"
+        } else if super::globals::is_error(rt, this) {
+            "Error"
+        } else if is_callable(rt, this) {
+            "Function"
+        } else {
+            "Object"
+        };
         let key = super::symbols::to_string_tag(rt);
         if let Some(tag) = Gc::<Str>::exact(get_prop(rt, this, key)?) {
             return new_str(rt, &format!("[object {}]", rust_text(tag)));
         }
-    }
-    let tag = if this.is_undefined() {
-        "Undefined"
-    } else if this.is_none() {
-        "Null"
-    } else if this.is_list() {
-        "Array"
-    } else if super::arguments::items(rt, this).is_some() {
-        "Arguments"
-    } else if super::bigint::integer(this).is_some() {
-        "BigInt"
-    } else if super::date::is_date(rt, this) {
-        "Date"
-    } else if super::symbols::is_symbol(rt, this) {
-        "Symbol"
-    } else if this.is_str() || super::globals::string_object_data(rt, this).is_some() {
-        "String"
-    } else if this.is_int() || this.is_float() || super::globals::number_value_of(rt, this).is_some() {
-        "Number"
-    } else if this.is_bool() || super::globals::is_boolean_object(rt, this) {
-        "Boolean"
-    } else if super::proxy::is_proxy(rt, this) && super::proxy::is_array(rt, this)? {
-        "Array"
-    } else if super::globals::is_error(rt, this) {
-        "Error"
-    } else if is_callable(rt, this) {
-        "Function"
-    } else {
-        "Object"
-    };
-    new_str(rt, &format!("[object {tag}]"))
+        new_str(rt, &format!("[object {tag}]"))
+    })
 }
 
-const fn object_value_of(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(args[0])
+fn object_value_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    super::globals::to_object(rt, args[0])
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2886,7 +2930,7 @@ fn number_value_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 static FUNCTION_METHODS: &[MethodDef] = &js_receivers([
     method("call", function_call).with_js_length(1).as_intrinsic(objects::Intrinsic::JsFunctionCall),
-    method("apply", function_apply).with_js_length(2),
+    method("apply", function_apply).with_js_length(2).as_intrinsic(objects::Intrinsic::JsFunctionApply),
     method("bind", function_bind),
     method("toString", function_to_string).with_js_length(0),
 ]);
@@ -2935,25 +2979,20 @@ fn function_apply(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let target = this_function(rt, args)?;
     let this = arg(args, 1);
     let source = arg(args, 2);
+    let invoke = |rt: &mut Rt, args: &[Value]| super::apply::invoke(rt, target, this, args);
     if source.is_none() || source.is_undefined() {
-        return call_this(rt, target, this, &[]);
+        return invoke(rt, &[]);
     }
-    if let Some(items) = Gc::<List>::downcast(source) {
-        if super::arguments::items(rt, source).is_some() && super::native_expando::storage(rt, source).is_some() {
-            return super::proxy::with_arguments(rt, source, |rt, args| call_this(rt, target, this, args));
-        }
-        return with_list_arguments(rt, items, |rt, args| call_this(rt, target, this, args));
+    if !super::is_js_object(source) {
+        return Err(type_error(rt, "second argument to Function.prototype.apply must be an Array-like object"));
     }
-    if let Some(items) = Gc::<Tuple>::downcast(source) {
-        return call_this(rt, target, this, tuple::as_slice(&items));
+    if let Some(items) = super::arguments::items(rt, source)
+        && super::native_expando::storage(rt, source).is_none()
+    {
+        super::apply::check_count(rt, list::len(items))?;
+        return with_list_arguments(rt, items, invoke);
     }
-    let value = typeops::sequence_tuple(rt, source)?;
-    let values = Gc::<Tuple>::downcast(value)
-        .ok_or_else(|| type_error(rt, "CreateListFromArrayLike called on non-object"))?;
-    abi::rooted(rt, 1, |rt, roots| {
-        roots.set(0, value);
-        call_this(rt, target, this, tuple::as_slice(&values))
-    })
+    super::proxy::with_arguments(rt, source, invoke)
 }
 
 fn function_bind(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

@@ -43,7 +43,7 @@
 import * as builtins from "py:builtins";
 import * as icu from "internal:icu";
 import {
-	isDate, isForeignPython, isModuleNamespaceObject, isNativeError as isError, isPlainObject,
+	boxedPrimitiveValue, isDate, isForeignPython, isModuleNamespaceObject, isNativeError as isError, isPlainObject,
 	isTypedArray, isWeakMap, isWeakSet, previewEntries, promiseDetails,
 } from "internal:types";
 export { isError, isForeignPython };
@@ -299,7 +299,7 @@ export function functionKind(value: unknown): string {
  * `constructor` function and default to `Object` when the chain reaches
  * `Object.prototype`.
  */
-export function getConstructorName(value: Dynamic): string | null {
+export function getConstructorName(value: Dynamic, boxed = false): string | null {
 	if (value === null || value === undefined) return null;
 	if (Array.isArray(value)) return "Array";
 	if (typeof value === "function") return isClass(value) ? "Function" : functionKind(value);
@@ -321,7 +321,7 @@ export function getConstructorName(value: Dynamic): string | null {
 	// The runtime's JS types (module `js`) and generators: the first own `constructor` on the
 	// prototype chain that `value` is an instance of, as Node looks it up (`Object` for
 	// iterators and generators); other values name their Python type.
-	if (builtins.type(value).__module__ === "js" || isGeneratorObject(value)) {
+	if (boxed || builtins.type(value).__module__ === "js" || isGeneratorObject(value)) {
 		for (let proto = value; proto !== null && proto !== undefined; proto = Object.getPrototypeOf(proto)) {
 			const ctor = Object.getOwnPropertyDescriptor(proto, "constructor")?.value;
 			if (typeof ctor === "function" && ctor.name !== "" && isInstance(value, ctor)) return String(ctor.name);
@@ -631,6 +631,7 @@ function formatNamespace(ctx: Context, value: Dynamic, recurseTimes: number): st
 
 function formatRaw(ctx: Context, value: Dynamic, recurseTimes: number, typedArray?: boolean): string {
 	let keys: string[] = [];
+	let symbols: symbol[] | undefined;
 	let base = "";
 	let formatter: (ctx: Context, value: Dynamic, recurseTimes: number) => string[] = getEmptyFormatArray;
 	let braces: string[] = ["{", "}"];
@@ -640,10 +641,25 @@ function formatRaw(ctx: Context, value: Dynamic, recurseTimes: number, typedArra
 	if (isModuleNamespaceObject(value)) return formatNamespace(ctx, value, recurseTimes);
 	if (isForeignPython(value)) return ctx.stylize(formatForeignPython(value, ctx.maxStringLength), "special");
 
-	const constructor = getConstructorName(value);
+	const boxed = boxedPrimitiveValue(value);
+	const constructor = boxed !== undefined && Object.getPrototypeOf(value) === null ? null : getConstructorName(value, boxed !== undefined);
 	const tag = getTag(ctx, value);
 
-	if (Array.isArray(value)) {
+	if (boxed !== undefined && constructor !== "Object") {
+		const type = typeof boxed;
+		const kind = type === "bigint" ? "BigInt" : type[0].toUpperCase() + type.slice(1);
+		let label = kind;
+		if (constructor !== kind) label += ` (${constructor ?? "null prototype"})`;
+		keys = ctx.showHidden ? Object.getOwnPropertyNames(value) : Object.keys(value);
+		// The string's virtual indexed characters are already in the displayed payload.
+		if (type === "string") keys = keys.filter((key) => !isArrayIndex(key) || Number(key) >= boxed.length);
+		symbols = Object.getOwnPropertySymbols(value).filter(
+			(key) => ctx.showHidden || Object.prototype.propertyIsEnumerable.call(value, key),
+		);
+		base = ctx.stylize(`[${label}: ${formatPrimitive((text) => text, boxed, ctx)}]`, type);
+		if (tag !== "" && tag !== kind && tag !== constructor) base += ` [${tag}]`;
+		if (keys.length === 0 && symbols.length === 0) return base;
+	} else if (Array.isArray(value)) {
 		const prefix = constructor !== "Array" ? getPrefix(constructor, tag, "Array", `(${value.length})`) : "";
 		braces = [`${prefix}[`, "]"];
 		keys = getKeys(value, ctx).filter((key) => !isArrayIndex(key));
@@ -748,7 +764,10 @@ function formatRaw(ctx: Context, value: Dynamic, recurseTimes: number, typedArra
 		output.push(formatted);
 	}
 	for (let i = 0; i < keys.length; i++) {
-		output.push(formatProperty(ctx, value, recurseTimes, keys[i], extrasType));
+		output.push(formatProperty(ctx, value, recurseTimes, keys[i], extrasType, symbols !== undefined));
+	}
+	if (symbols !== undefined) for (const symbol of symbols) {
+		output.push(formatProperty(ctx, value, recurseTimes, symbol, extrasType, true));
 	}
 	const circularAt = ctx.circularValues.indexOf(value);
 	if (circularAt !== -1) {
@@ -952,19 +971,23 @@ function formatExtraProperty(ctx: Context, value: Dynamic, recurseTimes: number,
 	return `${ctx.stylize(`[${key}]`, "string")}: ${str}`;
 }
 
-function formatProperty(ctx: Context, value: Dynamic, recurseTimes: number, key: Dynamic, type: number): string {
+function formatProperty(ctx: Context, value: Dynamic, recurseTimes: number, key: Dynamic, type: number, boxed = false): string {
 	let name: string;
 	let extra = " ";
 	const diff = ctx.compact !== true || type !== kObjectType ? 2 : 3;
 	ctx.indentationLvl += diff;
-	const str = formatValue(ctx, value[key], recurseTimes);
+	const desc = boxed ? Object.getOwnPropertyDescriptor(value, key) : undefined;
+	const str = desc && !("value" in desc)
+		? formatAccessor(ctx, value, recurseTimes, desc)
+		: formatValue(ctx, desc ? desc.value : value[key], recurseTimes);
 	if (diff === 3 && ctx.breakLength < getStringWidth(str, ctx.colors)) {
 		extra = `\n${" ".repeat(ctx.indentationLvl)}`;
 	}
 	ctx.indentationLvl -= diff;
 	if (type === kArrayType) return str;
 	if (typeof key === "symbol") {
-		name = ctx.stylize(String(key), "symbol");
+		const shown = ctx.stylize(String(key), "symbol");
+		name = Object.prototype.propertyIsEnumerable.call(value, key) ? shown : `[${shown}]`;
 	} else if (ctx.showHidden && Object.getOwnPropertyDescriptor(value, key)?.enumerable === false) {
 		name = `[${key}]`;
 	} else if (keyStrRegExp.test(key)) {
@@ -973,6 +996,21 @@ function formatProperty(ctx: Context, value: Dynamic, recurseTimes: number, key:
 		name = ctx.stylize(strEscape(key), "string");
 	}
 	return `${name}:${extra}${str}`;
+}
+
+/** An accessor on a boxed primitive is displayed without calling it unless requested. */
+function formatAccessor(ctx: Context, receiver: Dynamic, depth: number, desc: PropertyDescriptor): string {
+	const label = desc.get ? (desc.set ? "Getter/Setter" : "Getter") : "Setter";
+	if (desc.get && (ctx.getters === true || ctx.getters === (desc.set ? "set" : "get"))) {
+		let result: Dynamic;
+		try {
+			result = desc.get.call(receiver);
+		} catch (error) {
+			return ctx.stylize(`[${label}: <Inspection threw (${(error as Dynamic)?.message})>]`, "special");
+		}
+		return `[${ctx.stylize(label, "special")}: ${formatValue(ctx, result, depth)}]`;
+	}
+	return ctx.stylize(`[${label}]`, "special");
 }
 
 function addQuotes(str: string, quotes: number): string {

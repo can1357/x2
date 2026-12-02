@@ -920,6 +920,13 @@ unsafe fn materialise(
                 Some(ty) => objects::int::new_zero_inline(rt, ty),
                 None => Err(rt.raise(Exc::SystemError, "x2: sunk integer of a non-type")),
             },
+            SunkKind::JoinedString(spec) => objects::string::alloc_inline_join(rt, spec),
+
+            SunkKind::TypedArray { class, spec } => match Gc::<Type>::downcast(class) {
+                // SAFETY: this is the rooted native class and layout from the guarded NEWTYPED.
+                Some(ty) => unsafe { vm::js_runtime::buffers::alloc_inline_typed_array(rt, ty, spec) },
+                None => Err(rt.raise(Exc::SystemError, "x2: sunk typed array of a non-type")),
+            },
             SunkKind::Object { class, .. } => match Gc::<Type>::downcast(class) {
                 Some(ty) => instance::new(rt, ty),
                 None => Err(rt.raise(Exc::SystemError, "x2: sunk object of a non-type")),

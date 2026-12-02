@@ -222,8 +222,7 @@ fn install(vm: &mut VmThread, entry: Gc<List>, result: Value) -> PyResult<Value>
         string = text;
         borrowed_rust_text(&string)
     } else if let Some((ptr, len)) = buffers::view_bytes(&contents) {
-        let shared = buffers::view_parts(&contents).flatten()
-            .and_then(|view| buffers::array_buffer(&view.buffer).map(|b| b.is_shared())).unwrap_or(false);
+        let shared = buffers::is_shared_view(&contents);
         let bytes = if shared {
             // Other workers can write a SharedArrayBuffer while the parser runs. Snapshot
             // with atomic byte reads; never hand the parser a Rust slice of shared memory.

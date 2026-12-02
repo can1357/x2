@@ -126,6 +126,21 @@ impl BigInt {
         Some((aux & NEGATIVE != 0, words))
     }
 
+    /// The low two's-complement word, without materializing an arbitrary-precision temporary.
+    #[inline]
+    pub fn low_u64(&self) -> u64 {
+        if let Some(value) = self.inline() {
+            return value as u64;
+        }
+        let (negative, low) = if let Some((negative, words)) = self.magnitude() {
+            (negative, words[0])
+        } else {
+            let wide = self.wide().expect("wide integer");
+            (wide.sign() == num_bigint::Sign::Minus, wide.iter_u64_digits().next().unwrap_or(0))
+        };
+        if negative { low.wrapping_neg() } else { low }
+    }
+
     /// The arbitrary-precision payload of a value outside `i128`.
     #[inline]
     pub(crate) fn wide(&self) -> Option<&Integer> {
@@ -435,6 +450,12 @@ pub fn js_object(value: Value) -> Option<Gc<BigInt>> {
     if !value.is_obj() { return None; }
     let object = Gc::<BigInt>::downcast(value)?;
     (!object.ty().has_flags(TypeFlags::INT_SUBCLASS)).then_some(object)
+}
+
+/// Gets a JS BigInt's low two's-complement word without materializing its magnitude.
+#[inline]
+pub fn js_low_word(value: Value) -> Option<u64> {
+    Some(js_object(value)?.low_u64())
 }
 
 #[inline]

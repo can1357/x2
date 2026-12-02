@@ -19,8 +19,9 @@
 //! Cloneable values: primitives other than symbols; ordinary objects (dicts, `JsProtoDict`s
 //! and instances of JS classes, whose prototypes are not cloned: own enumerable string-keyed
 //! properties are read with `[[Get]]` and become plain data properties of a new object);
-//! arrays (holes kept); `Map`, `Set`, `Date`, `RegExp`, `ArrayBuffer`, the typed arrays and
-//! `DataView` (as the builtin classes, sharing the clone of their buffer); a
+//! arrays (holes kept); boxed Boolean, Number, String and BigInt values (their primitive
+//! data only); `Map`, `Set`, `Date`, `RegExp`, `ArrayBuffer`, the typed arrays and `DataView`
+//! (as the builtin classes, sharing the clone of their buffer); a
 //! `SharedArrayBuffer`, whose clone shares its bytes (ADR 0194); the `Error` family and
 //! `DOMException`. Anything else (functions, symbols, promises, weak collections, proxies,
 //! Python objects, …) throws a `DataCloneError` `DOMException`.
@@ -45,7 +46,7 @@ use super::ops_helpers::{get_prop, is_primitive, resize_list, set_index};
 use super::{
     JS_ERROR_TYPE, JS_EVAL_ERROR_TYPE, JS_MAP_TYPE, JS_PROTO_DICT_TYPE, JS_RANGE_ERROR_TYPE,
     JS_REFERENCE_ERROR_TYPE, JS_SET_TYPE, JS_SYNTAX_ERROR_TYPE, JS_TYPE_ERROR_TYPE,
-    JS_URI_ERROR_TYPE, arg, bigint, control, date, int_value, is_callable, is_js_instance,
+    JS_URI_ERROR_TYPE, arg, bigint, control, date, globals, int_value, is_callable, is_js_instance,
     js_to_string, name, number_value, own_keys, properties, registered, rust_text, str_is,
     symbols, type_error, type_rt, vm_of, web,
 };
@@ -377,6 +378,17 @@ impl Cloner {
     }
 
     fn serialize_object(&self, rt: &mut Rt, value: Value) -> PyResult<Gc<List>> {
+        // Bun rejects these two intrinsic prototype objects, which have no wrapper data.
+        if value == bigint::prototype(rt) || value == super::state_rt(rt, &symbols::JS_SYMBOL_PROTO_KEY) {
+            return Err(data_clone_error(rt, "The object can not be cloned."));
+        }
+        if let Some(primitive) = globals::wrapper_data(rt, value) {
+            if symbols::is_symbol_value(primitive) {
+                return Err(data_clone_error(rt, "The object can not be cloned."));
+            }
+            let copy = globals::to_object(rt, primitive)?;
+            return self.record(rt, value, LEAF, copy, &[]);
+        }
         if let Some(buffer) = buffers::array_buffer(&value) {
             if buffer.is_shared() {
                 // The clone is a new `SharedArrayBuffer` over the same bytes (HTML's
@@ -392,7 +404,7 @@ impl Cloner {
             };
             return self.record(rt, value, LEAF, copy, &[]);
         }
-        if let Some(parts) = buffers::view_parts(&value) {
+        if let Some(parts) = buffers::view_parts(rt, value)? {
             let Some(parts) = parts else {
                 return Err(data_clone_error(rt, "An ArrayBuffer view is out of bounds and could not be cloned."));
             };

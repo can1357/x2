@@ -157,6 +157,32 @@ fn compact_dict_shape_is_an_initializer_not_an_invariant() {
 }
 
 #[test]
+fn realm_random_and_embedded_dict_words_forward_independently() {
+    let mut t = T::new();
+    let realm = t.buf.kptr(0x1000).expect("realm");
+    let state = t.emit(IrOp::FREF, IrType::PTR, realm, Field::RealmRandomState as u16);
+    let dict = t.emit(IrOp::SLOAD, IrType::DICT.guarded(), IrRef(0), SLOAD_TYPECHECK);
+    let tail = t.emit(IrOp::FREF, IrType::PTR, dict, Field::DictLiteralOwner as u16);
+    let off = t.ki64(8);
+    let table = t.emit(IrOp::ADD, IrType::PTR, tail, off.0);
+    let old = t.emit(IrOp::XLOAD, IrType::I64, table, 3);
+    let next = t.ki64(42);
+    let changed = t.ki64(7);
+
+    t.store(IrOp::XSTORE, state, next);
+    assert_eq!(t.load(IrOp::XLOAD, IrType::I64, table, 3), Some(old));
+    t.store(IrOp::XSTORE, table, changed);
+    assert_eq!(t.load(IrOp::XLOAD, IrType::I64, state, 3), Some(next));
+    assert_eq!(t.load(IrOp::XLOAD, IrType::I64, table, 3), Some(changed));
+
+    // An unclassified raw pointer may still name either word.
+    let unknown = t.emit(IrOp::XLOAD, IrType::PTR, realm, 3);
+    t.store(IrOp::XSTORE, unknown, changed);
+    assert_eq!(t.load(IrOp::XLOAD, IrType::I64, state, 3), None);
+    assert_eq!(t.load(IrOp::XLOAD, IrType::I64, table, 3), None);
+}
+
+#[test]
 fn store_forwards_to_a_load_of_the_same_field() {
     let mut t = T::new();
     let obj = t.kobj(IrType::OBJ, 0x1000);
@@ -447,6 +473,29 @@ fn element_stores_through_another_view_spare_loads_only_past_a_span_guard() {
     let mine = view_element(&mut t, a, j);
     assert_eq!(t.store(IrOp::XSTORE, mine, seven), StoreAction::Emit);
     assert_eq!(t.load(IrOp::XLOAD, IrType::I64, at, 3), None);
+}
+
+#[test]
+fn atomic_writes_invalidate_element_reads_through_other_views() {
+    let mut t = T::new();
+    let (a, b) = (t.slot_obj(0), t.slot_obj(1));
+    let zero = t.ki64(0);
+    let at = view_element(&mut t, a, zero);
+    let alias = view_element(&mut t, b, zero);
+    let cell = t.emit(IrOp::FLOAD, IrType::PTR, a, Field::JsTaCell as u16);
+    let length = t.emit(IrOp::FLOAD, IrType::I64, cell, Field::BackingByteLen as u16);
+    let unknown = t.buf.kptr(0x1000).expect("room");
+    t.emit(IrOp::XLOAD, IrType::I64, at, 3);
+    t.emit(IrOp::XLOAD, IrType::U8, unknown, 0);
+    let value = t.buf.k32(IrType::U32, 3).expect("room");
+    t.emit(IrOp::ATSTORE, IrType::NIL, alias, value.0);
+    let calls = crate::helpers::table();
+    let mut load = |op, ty, object: IrRef, arg| {
+        forward_load(&mut t.buf, calls, IrIns::new(op, ty, object.0, arg)).expect("room")
+    };
+    assert_eq!(load(IrOp::FLOAD, IrType::I64, cell, Field::BackingByteLen as u16), Some(length));
+    assert_eq!(load(IrOp::XLOAD, IrType::I64, at, 3), None);
+    assert_eq!(load(IrOp::XLOAD, IrType::U8, unknown, 0), None);
 }
 
 #[test]

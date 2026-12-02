@@ -1568,6 +1568,33 @@ k K024 i64 KI64 -12
 }
 
 #[test]
+fn dict_only_call_reuses_result_across_realm_random_store_but_not_raw_store() {
+    let input = trace(
+        "k K004 ptr KPTR 0x1000\nk K006 ptr KPTR 0x2000\nk K008 i64 KI64 8\nk K010 i64 KI64 19\n",
+        "0002 val SLOAD #0 #0
+0003 val SLOAD #1 #0
+0004 val SLOAD #2 #0
+0005 nil CARG 0003 0004
+0006 nil CARG 0002 0005
+0007 val CALLL 0006 call:global_lookup
+0008 ptr FREF K004 realm.random_state
+0009 ptr ADD 0008 K008
+0010 nil XSTORE 0008 K010
+0011 nil XSTORE 0009 K010
+0012 val CALLL 0006 call:global_lookup
+0013 nil XSTORE K006 K008
+0014 nil XSTORE 0008 K010
+0015 val CALLL 0006 call:global_lookup
+",
+    );
+    let input = parse(&input).expect("well-formed IR");
+    let (_, map) = replay_mapped(&input, OptFlags::ALL);
+    let result = |i| map[&(crate::ir::REF_BIAS + i)];
+    assert_eq!(result(12), result(7), "the realm's state cannot change global lookup");
+    assert_ne!(result(15), result(12), "the unknown raw write may change global lookup");
+}
+
+#[test]
 fn call_arguments_cse_to_the_earlier_cell() {
     let consts = "k K004 i64 KI64 1
 ";

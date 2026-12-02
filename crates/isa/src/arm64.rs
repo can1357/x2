@@ -400,6 +400,11 @@ macro_rules! tri {
     };
 }
 
+mod atomic;
+pub use atomic::{
+    LseOp, acquire_exclusive, acquire_load, clear_exclusive, lse_cas, lse_rmw, release_exclusive, release_store,
+};
+
 #[inline]
 const fn fits_signed(value: i64, bits: u32) -> bool {
     let limit = 1i64 << (bits - 1);

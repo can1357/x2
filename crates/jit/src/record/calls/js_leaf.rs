@@ -1,6 +1,8 @@
 //! Stdlib leaves for JS calls. The property recorder owns lookup; the call always guards
 //! the value that lookup actually selected, including aliases and prototype overrides.
 
+mod tier2;
+
 use core::ops::Range;
 
 use abi::Value;
@@ -52,6 +54,12 @@ pub(super) fn record(
         && !descr::receiver_fits(runtime(rec).type_of(receiver), owner)
     {
         return Ok(false);
+    }
+    if matches!(leaf, JsLeaf::StringSubstring | JsLeaf::ParseInt | JsLeaf::ObjectIs
+        | JsLeaf::Pow | JsLeaf::Sign | JsLeaf::Hypot | JsLeaf::Random)
+    {
+        let def = match entry { NativeEntry::Bound { def, .. } | NativeEntry::Unbound { def, .. } => def };
+        return tier2::record(rec, insn, (callee_slot, callee, def), leaf, recv_slot, args);
     }
     if leaf == JsLeaf::ReflectGet && args.len() != 2 { return Ok(false); }
     if leaf == JsLeaf::StringLocaleCompare && args.len() != 1 {
@@ -229,6 +237,108 @@ pub(super) fn record(
     Ok(true)
 }
 
+/// Records a JS native leaf with operands loaded from an apply source, not a bytecode
+/// window. Helpers which decline do so before any mutation or observable conversion.
+pub(super) fn packed(
+    rec: &mut Recorder,
+    target: Value,
+    mut args: &[super::apply::Argument],
+) -> RecResult<Option<IrRef>> {
+    use JsLeaf::*;
+    let Some(leaf) = JsLeaf::of(target) else { return Ok(None) };
+    if leaf.collection() || matches!(leaf, IteratorNext | DeepEquals | ReflectGet)
+    {
+        return Ok(None);
+    }
+    let receiver = if leaf.takes_positional_this() {
+        let Some((this, rest)) = args.split_first() else { return Ok(None) };
+        args = rest;
+        Some(*this)
+    } else {
+        None
+    };
+    let seen = receiver.map_or(Value::NONE, |arg| arg.0);
+    let value = |i: usize| args.get(i).map_or(Value::UNDEFINED, |arg| arg.0);
+    if matches!(leaf, Min | Max) {
+        if !args.iter().all(|arg| js_leaf_primitive(arg.0)) {
+            return Ok(None);
+        }
+        if let Some(result) = inline_extrema(rec, leaf, args.len(), |_, i| value(i), |rec, i| {
+            args[i].typed(rec, crate::record::value_type(value(i)))
+        })? {
+            return Ok(Some(result));
+        }
+    } else if (leaf == StringLocaleCompare && args.len() != 1)
+        || !leaf.accepts(runtime(rec), seen, value(0), value(1))
+    {
+        return Ok(None);
+    }
+    if leaf == ArrayPush && !args.is_empty()
+        && let Some(items) = Gc::<List>::exact(seen)
+        && items.header().aux() == 0
+        && list::len(items) + args.len() <= list::capacity(items)
+        && u32::try_from(list::capacity(items)).is_ok()
+    {
+        let items = receiver.expect("push receiver").typed(rec, IrType::LIST)?;
+        access::guard_dense_list(rec, items)?;
+        let capacity = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListCap as u16)?;
+        let max = rec.ki64(i64::from(u32::MAX))?;
+        rec.guard(IrOp::ULE, capacity, max)?;
+        let mut values = [IrRef::NONE; vm::js_runtime::apply::MAX_PACKED_APPLY];
+        for (r, &arg) in values.iter_mut().zip(args) {
+            *r = if super::is_number(arg.0) {
+                arg.typed(rec, crate::record::value_type(arg.0))?
+            } else {
+                arg.1
+            };
+        }
+        access::append_many_with_room(rec, items, &values[..args.len()])?;
+        let len = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListLen as u16)?;
+        return rec.emit(IrOp::CONV, IrType::INT, len.0, conv_mode(IrType::I64, IrType::INT)).map(Some);
+    }
+    let selector = rec.ki64(leaf as i64)?;
+    let undef = rec.kval(Value::UNDEFINED)?;
+    let this = receiver.map_or(undef, |arg| arg.1);
+    let operand = |i: usize| args.get(i).map_or(undef, |arg| arg.1);
+    let result = if matches!(leaf, Min | Max | ArrayPush | ArrayUnshift) && args.len() <= 3 {
+        let count = rec.ki64(args.len() as i64)?;
+        let (a, b, c) = (operand(0), operand(1), operand(2));
+        match leaf {
+            ArrayPush => helpers::call(rec, natives::JS_ARRAY_PUSH, &[count, this, a, b, c])?,
+            ArrayUnshift => helpers::call(rec, natives::JS_ARRAY_UNSHIFT, &[count, this, a, b, c])?,
+            _ => helpers::call(rec, natives::JS_EXTREME, &[selector, count, a, b, c])?,
+        }
+    } else if matches!(leaf, ArrayPush | ArrayUnshift) {
+        // Allocation is observable. A decline after creating the temporary tuple must
+        // not retry the apply; leave the wide mutation to the interpreter.
+        return Ok(None);
+    } else if matches!(leaf, Min | Max) {
+        let mut values = [IrRef::NONE; vm::js_runtime::apply::MAX_PACKED_APPLY];
+        for (r, arg) in values.iter_mut().zip(args) { *r = arg.primitive(rec)?; }
+        let mut best = rec.kflt(if leaf == Min { f64::INFINITY } else { f64::NEG_INFINITY })?;
+        for &arg in &values[..args.len()] {
+            let boxed = helpers::call(rec, natives::JS_PRIMITIVE_NUMBER, &[arg])?;
+            let n = rec.emit(IrOp::UNBOX, IrType::FLT.guarded(), boxed.0, 0)?;
+            best = helpers::call(rec, natives::JS_EXTREME_STEP, &[selector, best, n])?;
+        }
+        return Ok(Some(best));
+    } else {
+        match leaf {
+            ArrayIncludes | ArrayIndexOf | ArrayLastIndexOf => {
+                let from = if args.len() >= 2 { operand(1) } else { rec.kval(Value::MISSING)? };
+                helpers::call(rec, natives::JS_ARRAY_SEARCH, &[selector, this, operand(0), from])?
+            }
+            ArrayShift => helpers::call(rec, natives::JS_ARRAY_SHIFT, &[this])?,
+            ArrayPop => helpers::call(rec, natives::JS_ARRAY_POP, &[this])?,
+            StringReplace => helpers::call(rec, natives::JS_REGEXP_REPLACE, &[this, operand(0), operand(1)])?,
+            _ => helpers::call(rec, natives::JS_LEAF, &[selector, this, operand(0), operand(1)])?,
+        }
+    };
+    let unbound = rec.kval(Value::UNBOUND)?;
+    rec.guard(IrOp::NE, result, unbound)?;
+    Ok(Some(result))
+}
+
 /// Execute a freshly initialized literal using its immutable program (a `match`, or with
 /// `replace` a `replace`). An escaping wrapper still materializes; otherwise object sinking
 /// removes it.
@@ -278,7 +388,7 @@ fn fresh_regexp(rec: &mut Recorder, text_slot: usize, args: Range<usize>, replac
             let Some(&(field, value)) = expected.next() else { return Ok(None) };
             if at.op() != IrOp::IREF || at.ref1() != object || at.op2 != field
                 || ir.const_bits(ins.ref2()) != Some(value.to_bits()) { return Ok(None); }
-        } else if op.is_memory_store() || op.is_call_point() || op == IrOp::POLL { return Ok(None); }
+        } else if op.is_memory_store() || op.is_atomic() || op.is_call_point() || op == IrOp::POLL { return Ok(None); }
     }
     if expected.next().is_some() { return Ok(None); }
     let text = rec.get(text_slot)?;
@@ -504,62 +614,67 @@ fn number_clz32(rec: &mut Recorder, slot: usize, value: Value) -> RecResult<IrRe
     rec.emit(IrOp::CONV, IrType::INT, count.0, conv_mode(IrType::I64, IrType::INT))
 }
 
+fn inline_extrema(
+    rec: &mut Recorder,
+    leaf: JsLeaf,
+    count: usize,
+    value: impl Fn(&Recorder, usize) -> Value,
+    load: impl Fn(&mut Recorder, usize) -> RecResult<IrRef>,
+) -> RecResult<Option<IrRef>> {
+    let inf = if leaf == JsLeaf::Min { f64::INFINITY } else { f64::NEG_INFINITY };
+    if count == 0 {
+        return rec.kflt(inf).map(Some);
+    }
+    let op = if leaf == JsLeaf::Min { IrOp::MIN } else { IrOp::MAX };
+    if (0..count).all(|i| value(rec, i).is_int()) {
+        let mut best = load(rec, 0)?;
+        for i in 1..count {
+            let next = load(rec, i)?;
+            best = rec.emit(op, IrType::INT, best.0, next.0)?;
+        }
+        return Ok(Some(best));
+    }
+    if !(0..count).all(|i| super::is_number(value(rec, i))) {
+        return Ok(None);
+    }
+    // Python MIN/MAX IR is first-wins; JS propagates NaN and orders signed zeros.
+    // The two agree if there are no NaNs and the final result is nonzero.
+    let mut recorded = inf;
+    for i in 0..count {
+        let v = value(rec, i);
+        let x = if v.is_int() { v.as_int() as f64 } else { v.as_f64() };
+        recorded = leaf.extreme_step(recorded, x);
+    }
+    if !recorded.is_nan() && recorded != 0.0 {
+        let first = load(rec, 0)?;
+        let mut best = as_float(rec, first)?;
+        rec.guard(IrOp::EQ, best, best)?;
+        for i in 1..count {
+            let x = load(rec, i)?;
+            let x = as_float(rec, x)?;
+            rec.guard(IrOp::EQ, x, x)?;
+            best = rec.emit(op, IrType::FLT, best.0, x.0)?;
+        }
+        let zero = rec.kflt(0.0)?;
+        rec.guard(IrOp::NE, best, zero)?;
+        return Ok(Some(best));
+    }
+
+    let selector = rec.ki64(leaf as i64)?;
+    let mut best = rec.kflt(inf)?;
+    for i in 0..count {
+        let candidate = load(rec, i)?;
+        let candidate = as_float(rec, candidate)?;
+        best = helpers::call(rec, natives::JS_EXTREME_STEP, &[selector, best, candidate])?;
+    }
+    Ok(Some(best))
+}
+
 fn inline_math(rec: &mut Recorder, leaf: JsLeaf, args: Range<usize>) -> RecResult<Option<IrRef>> {
     use JsLeaf::*;
     let is_number = |value: Value| value.is_int() || value.is_float();
     if matches!(leaf, Min | Max) {
-        let inf = if leaf == Min { f64::INFINITY } else { f64::NEG_INFINITY };
-        if args.is_empty() {
-            return rec.kflt(inf).map(Some);
-        }
-        if args.clone().all(|slot| rec.value(slot).is_int()) {
-            let op = if leaf == Min { IrOp::MIN } else { IrOp::MAX };
-            let mut best = rec.get(args.start)?;
-            for slot in args.start + 1..args.end {
-                let next = rec.get(slot)?;
-                best = rec.emit(op, IrType::INT, best.0, next.0)?;
-            }
-            return Ok(Some(best));
-        }
-        if args.clone().all(|slot| is_number(rec.value(slot))) {
-            // Python's MIN/MAX IR is first-wins; JS propagates NaN and orders signed zeros.
-            // Without a NaN and with a nonzero result the two agree: inline that case.
-            let number = |value: Value| if value.is_int() { value.as_int() as f64 } else { value.as_f64() };
-            let mut recorded = inf;
-            let mut nan = false;
-            for slot in args.clone() {
-                let x = number(rec.value(slot));
-                nan |= x.is_nan();
-                recorded = leaf.extreme_step(recorded, x);
-            }
-            if !nan && recorded != 0.0 {
-                let op = if leaf == Min { IrOp::MIN } else { IrOp::MAX };
-                let mut best: Option<IrRef> = None;
-                for slot in args {
-                    let x = rec.get(slot)?;
-                    let x = as_float(rec, x)?;
-                    rec.guard(IrOp::EQ, x, x)?;
-                    best = Some(match best {
-                        Some(best) => rec.emit(op, IrType::FLT, best.0, x.0)?,
-                        None => x,
-                    });
-                }
-                let best = best.expect("nonempty extrema");
-                let zero = rec.kflt(0.0)?;
-                rec.guard(IrOp::NE, best, zero)?;
-                return Ok(Some(best));
-            }
-            // Fuse the variadic numeric case without allocating an argument pack.
-            let selector = rec.ki64(leaf as i64)?;
-            let mut best = rec.kflt(inf)?;
-            for slot in args {
-                let candidate = rec.get(slot)?;
-                let candidate = as_float(rec, candidate)?;
-                best = helpers::call(rec, natives::JS_EXTREME_STEP, &[selector, best, candidate])?;
-            }
-            return Ok(Some(best));
-        }
-        return Ok(None);
+        return inline_extrema(rec, leaf, args.len(), |rec, i| rec.value(args.start + i), |rec, i| rec.get(args.start + i));
     }
     if args.is_empty() {
         return if leaf == Clz32 { rec.kint(32).map(Some) } else { Ok(None) };

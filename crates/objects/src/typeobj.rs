@@ -812,6 +812,50 @@ pub enum Intrinsic {
     ArrayAt,
     /// `%TypedArray%.prototype.at` on an in-bounds fixed-length numeric view.
     TypedArrayAt,
+    /// `DataView.prototype.getInt8` on a live, fixed-length view.
+    DataViewGetInt8,
+    /// `DataView.prototype.setInt8` on a live, fixed-length view.
+    DataViewSetInt8,
+    /// `DataView.prototype.getUint8` on a live, fixed-length view.
+    DataViewGetUint8,
+    /// `DataView.prototype.setUint8` on a live, fixed-length view.
+    DataViewSetUint8,
+    /// `DataView.prototype.getInt16` on a live, fixed-length view.
+    DataViewGetInt16,
+    /// `DataView.prototype.setInt16` on a live, fixed-length view.
+    DataViewSetInt16,
+    /// `DataView.prototype.getUint16` on a live, fixed-length view.
+    DataViewGetUint16,
+    /// `DataView.prototype.setUint16` on a live, fixed-length view.
+    DataViewSetUint16,
+    /// `DataView.prototype.getInt32` on a live, fixed-length view.
+    DataViewGetInt32,
+    /// `DataView.prototype.setInt32` on a live, fixed-length view.
+    DataViewSetInt32,
+    /// `DataView.prototype.getUint32` on a live, fixed-length view.
+    DataViewGetUint32,
+    /// `DataView.prototype.setUint32` on a live, fixed-length view.
+    DataViewSetUint32,
+    /// `DataView.prototype.getFloat16` on a live, fixed-length view.
+    DataViewGetFloat16,
+    /// `DataView.prototype.setFloat16` on a live, fixed-length view.
+    DataViewSetFloat16,
+    /// `DataView.prototype.getFloat32` on a live, fixed-length view.
+    DataViewGetFloat32,
+    /// `DataView.prototype.setFloat32` on a live, fixed-length view.
+    DataViewSetFloat32,
+    /// `DataView.prototype.getFloat64` on a live, fixed-length view.
+    DataViewGetFloat64,
+    /// `DataView.prototype.setFloat64` on a live, fixed-length view.
+    DataViewSetFloat64,
+    /// `DataView.prototype.getBigInt64` on a live, fixed-length view.
+    DataViewGetBigInt64,
+    /// `DataView.prototype.setBigInt64` on a live, fixed-length view.
+    DataViewSetBigInt64,
+    /// `DataView.prototype.getBigUint64` on a live, fixed-length view.
+    DataViewGetBigUint64,
+    /// `DataView.prototype.setBigUint64` on a live, fixed-length view.
+    DataViewSetBigUint64,
     /// `%TypedArray%.prototype.fill` with integral Number value and bounds.
     TypedArrayFill,
     /// `%TypedArray%.prototype.indexOf`: a vector scan of the live elements.
@@ -820,10 +864,82 @@ pub enum Intrinsic {
     TypedArrayLastIndexOf,
     /// `%TypedArray%.prototype.includes`: a vector scan of the live elements.
     TypedArrayIncludes,
+    /// `%TypedArray%.prototype.set`: copies a live typed view or dense exact array.
+    TypedArraySet,
+    /// `%TypedArray%.prototype.copyWithin`: moves elements within a writable view.
+    TypedArrayCopyWithin,
+    /// `%TypedArray%.prototype.slice`: allocates and copies using the guarded builtin species.
+    TypedArraySlice,
+    /// `%TypedArray%.prototype.subarray`: allocates a view using the guarded builtin species.
+    TypedArraySubarray,
     /// `Bun.indexOfLine`: `memchr` of `\n` in a JS buffer's bytes.
     IndexOfLine,
+    /// UTF-8 bytes of a guarded string as a fresh `Uint8Array`.
+    ByteEncodeUtf8,
+    /// UTF-8 bytes of a guarded string as a registered Node Buffer.
+    ByteEncodeUtf8Buffer,
+    /// UTF-8 scalars written within the bounds of a live byte view.
+    ByteEncodeInto,
+    /// UTF-8 decoding of a live view's byte interval.
+    ByteDecodeUtf8,
+    /// UTF-8-complete prefix length of a live view's byte interval.
+    ByteUtf8CompleteLength,
+    /// UTF-8 length of a guarded string.
+    ByteUtf8Length,
+    /// Low bytes of a guarded string's UTF-16 units.
+    ByteEncodeLatin1,
+    /// Latin-1 decoding of a live view's byte interval.
+    ByteDecodeLatin1,
+    /// ASCII decoding of a live view's byte interval.
+    ByteDecodeAscii,
+    /// Windows-1252 decoding of a live view's byte interval.
+    ByteDecodeWindows1252,
+    /// Little-endian UTF-16 encoding of a guarded string.
+    ByteEncodeUtf16,
+    /// Little-endian UTF-16 decoding of a live view's byte interval.
+    ByteDecodeUtf16Le,
+    /// Big-endian UTF-16 decoding of a live view's byte interval.
+    ByteDecodeUtf16Be,
+    /// Base64 encoding of a live view's byte interval.
+    ByteEncodeBase64,
+    /// Lenient base64 decoding of a guarded string.
+    ByteDecodeBase64,
+    /// Hex encoding of a live view's byte interval.
+    ByteEncodeHex,
+    /// Hex decoding of a guarded string.
+    ByteDecodeHex,
+    /// Lexicographic order of two byte views.
+    ByteCompare,
+    /// First match of a byte view or UTF-8 needle in a byte view.
+    ByteIndexOf,
+    /// Last match of a byte view or UTF-8 needle in a byte view.
+    ByteLastIndexOf,
+    /// Repeat a pattern over a writable byte view's interval.
+    ByteFillPattern,
+    /// Overlap-safe copy between two live byte views.
+    ByteCopy,
+    /// `ArrayBuffer.isView` on a guarded typed-array or `DataView` class.
+    ByteIsView,
     /// JavaScript `Array.isArray` for inputs whose tag decides the brand.
     IsArray,
+    /// `Atomics.load` on a live integer typed array.
+    AtomicsLoad,
+    /// `Atomics.store` on a live integer typed array.
+    AtomicsStore,
+    /// `Atomics.add` on a live integer typed array.
+    AtomicsAdd,
+    /// `Atomics.sub` on a live integer typed array.
+    AtomicsSub,
+    /// `Atomics.and` on a live integer typed array.
+    AtomicsAnd,
+    /// `Atomics.or` on a live integer typed array.
+    AtomicsOr,
+    /// `Atomics.xor` on a live integer typed array.
+    AtomicsXor,
+    /// `Atomics.exchange` on a live integer typed array.
+    AtomicsExchange,
+    /// `Atomics.compareExchange` on a live integer typed array.
+    AtomicsCompareExchange,
     /// `Object.keys`: enumerable own strings.
     JsObjectKeys,
     /// `Reflect.ownKeys`: all own names and symbols.
@@ -838,6 +954,8 @@ pub enum Intrinsic {
     JsHasOwnProperty,
     /// `Function.prototype.call`, with the target as its first positional argument.
     JsFunctionCall,
+    /// `Function.prototype.apply` or `Reflect.apply`, with a packed argument source.
+    JsFunctionApply,
     /// Python `int.is_integer` on its receiver.
     IntIsInteger,
     /// Python `float.is_integer` on its receiver.
@@ -854,10 +972,18 @@ pub enum Intrinsic {
     Atob,
     /// JavaScript `btoa` on an exact binary string.
     Btoa,
+    /// `Bun.escapeHTML` on an exact string, without coercion.
+    EscapeHtml,
     /// JavaScript `String.prototype.substr(start, length)`, in UTF-16 units.
     Substr,
     /// JavaScript `String.prototype.repeat` on an exact string and nonnegative integer.
     StringRepeat,
+    /// `Bun.stripANSI` on an exact string.
+    BunStripAnsi,
+    /// `Bun.stringWidth` on an exact string with default or literal options.
+    BunStringWidth,
+    /// `Bun.hash` on exact strings and live typed arrays with integer seeds.
+    BunHash,
     /// `sum(it)`: a trace may fold an immediately consumed, read-only map.
     Sum,
     /// `next(it)`: an exact generator is resumed in the caller's driver.

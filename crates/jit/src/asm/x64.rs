@@ -379,7 +379,7 @@ impl Backend for X64<'_> {
         matches!(
             op,
             IrOp::OBAR | IrOp::ABAR | IrOp::PROF | IrOp::NEWTUPLE | IrOp::NEWLIST
-                | IrOp::NEWCOMPACTDICT | IrOp::NEWCELL | IrOp::NEWBIGINT | IrOp::NEWOBJ
+                | IrOp::NEWCOMPACTDICT | IrOp::NEWCELL | IrOp::NEWBIGINT | IrOp::NEWTYPED | IrOp::NEWSTRJOIN | IrOp::NEWOBJ
         )
     }
 
@@ -524,6 +524,8 @@ impl Backend for X64<'_> {
                 cx.be.e.movd_xr(xmm(dst), gpr(src));
                 Ok(())
             }
+            IrOp::BSWAP => byte_swap(cx, r, ins),
+            IrOp::FTOI32 => float_to_uint32(cx, r, ins),
             IrOp::FPMATH => fpmath(cx, r, ins),
             IrOp::SELECT => select(cx, r, ins),
             IrOp::MULERR => mul_error(cx, r, ins),
@@ -553,6 +555,7 @@ impl Backend for X64<'_> {
             IrOp::DPROBE => dict_probe(cx, r, ins),
             IrOp::TPROBE => table_probe(cx, r, ins),
             IrOp::LREV => reverse_list(cx, ins),
+            op if op.is_atomic() => atomic(cx, r, ins),
             op if op.is_memory_store() => store(cx, ins),
             IrOp::OBAR | IrOp::ABAR => barrier(cx, ins),
             IrOp::PROF => profile(cx, ins),
@@ -2161,6 +2164,66 @@ fn popcount(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     Ok(())
 }
 
+/// Byte reversal of the raw word. The 16-bit BSWAP encoding has undefined behavior.
+fn byte_swap(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let t = ins.t.base();
+    if t == IrType::FLT {
+        let dst = xmm(cx.dest(r, FPRS)?);
+        let src = xmm(cx.alloc1(ins.ref1(), FPRS)?);
+        cx.be.e.movq_xr(dst, TMP);
+        cx.be.e.bswap(Width::W64, TMP);
+        cx.be.e.movq_rx(TMP, src);
+        return Ok(());
+    }
+    let dst = cx.dest(r, GPRS)?;
+    let reg = gpr(dst);
+    match t {
+        IrType::U16 => cx.be.e.bswap16(reg),
+        IrType::I32 => {
+            cx.be.e.movsxd_rr(reg, reg);
+            cx.be.e.bswap(Width::W32, reg);
+        }
+        IrType::U32 => cx.be.e.bswap(Width::W32, reg),
+        IrType::I64 => cx.be.e.bswap(Width::W64, reg),
+        _ => unreachable!(),
+    }
+    cx.left(dst, ins.ref1())
+}
+
+/// `cvttsd2si` gives `i64::MIN` for overflow, NaN and precisely `-2^63`. Those values use
+/// the exponent and fraction directly, as in the saturating-conversion fallback on arm64.
+fn float_to_uint32(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let mut dst = cx.dest(r, GPRS.without(RCX))?;
+    if dst == RCX {
+        dst = cx.scratch(GPRS.without(RCX))?;
+        cx.be.e.mov_rr(Width::W32, Gpr::RCX, gpr(dst));
+    }
+    cx.scratch(RegSet::single(RCX))?;
+    let dst = gpr(dst);
+    let src = xmm(cx.alloc1(ins.ref1(), FPRS)?);
+    let e = &mut cx.be.e;
+    let done = e.addr();
+    e.mov_rr(Width::W32, dst, dst);
+    let normalize = e.addr();
+    e.neg_r(Width::W32, dst);
+    e.jcc(Cond::Ns, normalize).map_err(asm_error)?;
+    e.test_rr(Width::W64, TMP, TMP);
+    e.shift_cl(Shift::Shl, Width::W32, dst);
+    e.mov_rr(Width::W32, dst, TMP);
+    e.jcc(Cond::Ae, done).map_err(asm_error)?;
+    e.alu_ri(Alu::Cmp, Width::W32, Gpr::RCX, 32);
+    e.alu_rr(Alu::Xor, Width::W32, dst, dst);
+    e.alu_ri(Alu::Sub, Width::W32, Gpr::RCX, 1075);
+    e.alu_ri(Alu::And, Width::W32, Gpr::RCX, 0x7ff);
+    e.shift_ri(Shift::Shr, Width::W64, Gpr::RCX, 52);
+    e.mov_rr(Width::W64, Gpr::RCX, TMP);
+    e.movq_rx(TMP, src);
+    e.jcc(Cond::No, normalize).map_err(asm_error)?;
+    e.alu_ri(Alu::Cmp, Width::W64, dst, 1);
+    e.cvttsd2si_rr(Width::W64, dst, src);
+    Ok(())
+}
+
 /// `~a`: an int flips the payload bits only; raw values flip every bit.
 fn bnot(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let dst = cx.dest(r, GPRS)?;
@@ -3545,6 +3608,107 @@ fn store_value(cx: &mut Cx<'_, '_>, mem: Mem, value: IrRef) -> Result<(), AsmErr
     box_emit(cx, TMP, value, boxed)
 }
 
+/// A sequentially consistent access on x86's TSO memory model.
+fn atomic(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let op = ins.op();
+    let ty = if op == IrOp::ATSTORE { cx.ir.ty(ins.ref2()) } else { ins.t }.base();
+    let dst = dest_if_used(cx, r)?;
+    if op == IrOp::ATLOAD {
+        let mem = mem_operand(cx, ins.ref1(), GPRS)?;
+        atomic_load(&mut cx.be.e, ty, dst.map_or(TMP, gpr), mem);
+        return Ok(());
+    }
+    if matches!(op, IrOp::ATCAS | IrOp::ATAND | IrOp::ATOR | IrOp::ATXOR) {
+        return atomic_cmpxchg(cx, ins, ty, dst);
+    }
+    let allow = dst.map_or(GPRS, |dst| GPRS.without(dst));
+    let addr = cx.alloc1(ins.ref1(), allow)?;
+    let src = gpr(cx.alloc1(ins.ref2(), allow.without(addr))?);
+    let dst_reg = dst.map_or(TMP, gpr);
+    let mem = Mem::base(gpr(addr), 0);
+    let e = &mut cx.be.e;
+    if dst.is_some() {
+        atomic_result(e, ty, dst_reg, dst_reg);
+    }
+    let byte = isa::x64::ByteReg::low(dst_reg);
+    match (op, ty.width()) {
+        (IrOp::ATADD | IrOp::ATSUB, 1) => forms::lock_xadd_rm8_r8(e, mem, byte).expect("low byte register"),
+        (IrOp::ATADD | IrOp::ATSUB, 2) => forms::lock_xadd_rm16_r16(e, mem, dst_reg),
+        (IrOp::ATADD | IrOp::ATSUB, _) => forms::lock_xadd_rm32_r32(e, mem, dst_reg),
+        (_, 1) => forms::xchg_rm8_r8(e, RegMem::Mem(mem), byte).expect("low byte register"),
+        (_, 2) => forms::xchg_rm16_r16(e, RegMem::Mem(mem), dst_reg),
+        _ => forms::xchg_rm32_r32(e, RegMem::Mem(mem), dst_reg),
+    }
+    if op == IrOp::ATSUB {
+        e.neg_r(Width::W32, dst_reg);
+    }
+    if dst_reg != src {
+        e.mov_rr(Width::W32, dst_reg, src);
+    }
+    Ok(())
+}
+
+/// Compare-and-exchange directly, or in a retry loop for bitwise read-modify-write.
+fn atomic_cmpxchg(cx: &mut Cx<'_, '_>, ins: IrIns, ty: IrType, dst: Option<Reg>) -> Result<(), AsmError> {
+    if dst != Some(RAX) {
+        cx.evict_set(RegSet::single(RAX))?;
+    }
+    let allow = GPRS.without(RAX);
+    let addr = cx.alloc1(ins.ref1(), allow)?;
+    let allow = allow.without(addr);
+    let op = ins.op();
+    let pair = (op == IrOp::ATCAS).then(|| cx.ir.ins(ins.ref2()));
+    let (rhs, replacement) = if let Some(pair) = pair {
+        let rhs = cx.alloc1(pair.ref1(), allow)?;
+        (gpr(rhs), gpr(cx.alloc1(pair.ref2(), allow.without(rhs))?))
+    } else {
+        (gpr(cx.alloc1(ins.ref2(), allow)?), TMP)
+    };
+    let e = &mut cx.be.e;
+    let mem = Mem::base(gpr(addr), 0);
+    let ax = Gpr::RAX;
+    if let Some(dst) = dst {
+        atomic_result(e, ty, gpr(dst), ax);
+    }
+    let retry = pair.is_none().then(|| e.jcc32_fixup(Cond::Ne));
+    match ty.width() {
+        1 => forms::lock_cmpxchg_rm8_r8(e, mem, isa::x64::ByteReg::low(replacement)).expect("low byte register"),
+        2 => forms::lock_cmpxchg_rm16_r16(e, mem, replacement),
+        _ => forms::lock_cmpxchg_rm32_r32(e, mem, replacement),
+    }
+    if let Some(retry) = retry {
+        let mode = match op { IrOp::ATAND => Alu::And, IrOp::ATOR => Alu::Or, _ => Alu::Xor };
+        e.alu_rr(mode, Width::W32, TMP, rhs);
+        e.mov_rr(Width::W32, TMP, ax);
+        e.fix(retry, e.addr()).map_err(asm_error)?;
+        atomic_load(e, ty, ax, mem);
+    } else {
+        e.mov_rr(Width::W32, ax, rhs);
+    }
+    Ok(())
+}
+
+/// The result of a raw atomic load with the register representation of `ty`.
+const fn atomic_load(e: &mut Emitter<'_>, ty: IrType, dst: Gpr, mem: Mem) {
+    match ty {
+        IrType::U8 => e.movzx_rm(Width::W32, dst, Ext::Byte, mem),
+        IrType::U16 => e.movzx_rm(Width::W32, dst, Ext::Word, mem),
+        IrType::I32 => e.movsxd_rm(dst, mem),
+        _ => e.mov_rm(Width::W32, dst, mem),
+    }
+}
+
+/// Normalize the old memory word written by an x86 RMW instruction.
+fn atomic_result(e: &mut Emitter<'_>, ty: IrType, dst: Gpr, src: Gpr) {
+    match ty {
+        IrType::U8 => e.movzx_rr(Width::W32, dst, Ext::Byte, src),
+        IrType::U16 => e.movzx_rr(Width::W32, dst, Ext::Word, src),
+        IrType::I32 => e.movsxd_rr(dst, src),
+        _ if dst != src => e.mov_rr(Width::W32, dst, src),
+        _ => {}
+    }
+}
+
 /// `FSTORE`, `ASTORE`, `ISTORE`, `XSTORE`: a boxed value into `Value` memory, raw bits of the
 /// field's (or the value's) width otherwise.
 fn store(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
@@ -3556,7 +3720,7 @@ fn store(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
             let field = Field::from_u16(field).ok_or(AsmError::BadIr("unknown field"))?;
             (field.kind() == FieldKind::Val, field.kind().width())
         }
-        IrOp::XSTORE => (!vt.is_raw(), vt.width()),
+        IrOp::XSTORE | IrOp::XASTORE => (!vt.is_raw(), vt.width()),
         _ => (true, 8),
     };
     // The value's register first, kept out of the address: allocating it after the address
@@ -3768,6 +3932,8 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         IrOp::NEWOBJ => "alloc_object",
         IrOp::NEWBIGINT => "alloc_bigint",
         IrOp::NEWCELL => "alloc_cell",
+        IrOp::NEWTYPED => crate::helpers::info(crate::helpers::constructors::JS_ALLOC_INLINE_TYPED_ARRAY).name,
+        IrOp::NEWSTRJOIN => crate::helpers::info(crate::helpers::constructors::JS_ALLOC_INLINE_JOIN).name,
         op => return Err(AsmError::Unsupported(op)),
     };
     let info = *cx
@@ -3828,7 +3994,7 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         cx.call_arguments(&args, info.args)?;
     } else {
         let (count, class) = match ins.op() {
-            IrOp::NEWOBJ => (ins.op2, Some(ins.ref1())),
+            IrOp::NEWOBJ | IrOp::NEWTYPED | IrOp::NEWSTRJOIN => (ins.op2, Some(ins.ref1())),
             IrOp::NEWBIGINT => (0, Some(ins.ref1())),
             _ => (ins.op1, None),
         };
@@ -3871,7 +4037,7 @@ fn defer_alloc(
     plan: InlineAlloc,
     helper: usize,
 ) -> Result<(), AsmError> {
-    let class_ref = (ins.op() == IrOp::NEWOBJ).then(|| ins.ref1());
+    let class_ref = matches!(ins.op(), IrOp::NEWOBJ | IrOp::NEWTYPED | IrOp::NEWSTRJOIN).then(|| ins.ref1());
     let header_ref = cx.alloc_word_ref(plan.header[1]);
     let cursor_ref = cx.alloc_cursor_ref(plan.cursor);
     let mut allow = GPRS.without(dst);
@@ -3891,9 +4057,9 @@ fn defer_alloc(
         IrOp::NEWCELL => (None, None),
         IrOp::NEWCOMPACTDICT => (Some(cx.ir.const_bits(ins.ref1())
             .ok_or(AsmError::BadIr("missing JS template"))?), None),
-        IrOp::NEWOBJ | IrOp::NEWBIGINT => {
+        IrOp::NEWOBJ | IrOp::NEWBIGINT | IrOp::NEWTYPED | IrOp::NEWSTRJOIN => {
             let class = konst(cx.ir, ins.ref1()).ok_or(AsmError::BadIr("missing allocation class"))?;
-            (Some(class), (ins.op() == IrOp::NEWOBJ).then_some(u64::from(ins.op2)))
+            (Some(class), (ins.op() != IrOp::NEWBIGINT).then_some(u64::from(ins.op2)))
         }
         _ => (Some(u64::from(ins.op1)), None),
     };

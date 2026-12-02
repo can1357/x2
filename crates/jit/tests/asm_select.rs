@@ -8,6 +8,7 @@
 #![cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use abi::Value;
 use jit::Engine;
@@ -71,8 +72,11 @@ impl Env for Memory {
         }
     }
 
-    fn store(&mut self, _addr: u64, _width: Width, _bits: u64) {
-        panic!("the test traces do not store")
+    fn store(&mut self, addr: u64, width: Width, bits: u64) {
+        let word = self.words.get_mut(&(addr & !7)).expect("interpreter-owned storage");
+        let shift = (addr & 7) * 8;
+        let mask = u64::MAX >> (64 - width.bytes() * 8);
+        *word = (*word & !(mask << shift)) | ((bits & mask) << shift);
     }
 
     fn alloc(&mut self, _op: IrOp, _type_addr: u64, _count: u16) -> u64 {
@@ -94,6 +98,9 @@ impl Env for Memory {
 struct Machine {
     interpreter: Box<Interpreter>,
     code: Gc<Code>,
+    /// Exercise the exclusive-loop lowering even on AArch64 machines with LSE.
+    #[cfg(target_arch = "aarch64")]
+    exclusive_atomics: bool,
     /// The IR of the last installed trace, with its registers and spill slots.
     assembled: Option<IrBuf>,
     /// The instruction words of the last installed trace, up to its exit stubs.
@@ -124,7 +131,14 @@ impl Machine {
         let f = dict::lookup(&mut vm.rt, namespace, key).expect("lookup").expect("defined");
         call::call_python(vm, f, &[Value::int(3).expect("int")], Value::NONE).expect("f(3)");
         let code = Gc::<Function>::exact(f).expect("a function").code();
-        Self { interpreter, code, assembled: None, words: Vec::new() }
+        Self {
+            interpreter,
+            code,
+            #[cfg(target_arch = "aarch64")]
+            exclusive_atomics: false,
+            assembled: None,
+            words: Vec::new(),
+        }
     }
 
     fn engine(&mut self) -> &'static Engine {
@@ -139,22 +153,50 @@ impl Machine {
         let code_addr = self.code.at(0).addr() as u64;
         let mut assembled_ir = None;
         let mut words = Vec::new();
+        let alloc = ir.inst_refs().any(|r| matches!(ir.op(r), jit::ir::IrOp::NEWTYPED | jit::ir::IrOp::NEWSTRJOIN)).then(|| jit::asm::AllocFast {
+            heap: core::ptr::from_ref(self.interpreter.main_context_mut().rt.heap()),
+            tuple_type: 0,
+            list_type: 0,
+            dict_type: 0,
+            function_type: 0,
+            empty_tuple: 0,
+            dunder_name: 0,
+            function_version: 0,
+            function_watch: 0,
+        });
+        #[cfg(target_arch = "aarch64")]
+        let exclusive = self.exclusive_atomics;
         let id = engine.install_trace(spec, &mut |reservation, trace_id| {
             let origin = reservation.lo().addr() as u64;
             let mut ir = ir.clone();
             let input = Input {
-                calls: &[],
+                calls: if alloc.is_some() { jit::helpers::table() } else { &[] },
                 code_addr,
                 parent: None,
                 link: None,
                 rebase: false,
                 uprec: None,
                 downrec: None,
-                alloc: None,
+                alloc,
                 room_check: None,
                 marks: false,
                 samples: 0,
             };
+            #[cfg(target_arch = "aarch64")]
+            let (assembled, exit_stubs) = if exclusive {
+                let features = isa::arm64::CpuFeatures { lse: false, ..isa::arm64::CpuFeatures::detect() };
+                let handler = jit::entry::exit_handler_address() as u64;
+                let backend = backend::Arm64::new(reservation.buffer(), origin, trace_id, handler, features);
+                let (assembled, backend) =
+                    jit::asm::assemble(&mut ir, backend, input).map_err(|error| Abort(error.reason()))?;
+                let stubs = backend.stubs();
+                let start = backend.e.finish().map_err(|_| Abort("code did not fit"))?;
+                (assembled, stubs - start)
+            } else {
+                backend::assemble_into(&mut ir, reservation.buffer(), origin, trace_id, input)
+                    .map_err(|error: AsmError| Abort(error.reason()))?
+            };
+            #[cfg(target_arch = "x86_64")]
             let (assembled, exit_stubs) =
                 backend::assemble_into(&mut ir, reservation.buffer(), origin, trace_id, input)
                     .map_err(|error: AsmError| Abort(error.reason()))?;
@@ -220,6 +262,92 @@ fn run_source(vm: &mut VmThread, source: &str) -> Value {
     globals
 }
 
+#[test]
+fn inline_typed_allocations_publish_fresh_bytes_on_both_allocation_paths() {
+    use vm::js_runtime::buffers::{self, ElemKind};
+
+    let mut machine = Machine::new();
+    let vm = machine.interpreter.main_context_mut();
+    builtins::install(vm).expect("native standard library");
+    vm::js_runtime::ensure_installed(vm).expect("JS runtime");
+    let globals = Gc::<Dict>::exact(vm.state(&vm::js_runtime::JS_BUILTINS_KEY)).expect("JS globals");
+    let key = intern::intern_static(&mut vm.rt, "Uint16Array").expect("constructor key");
+    let ctor = dict::lookup(&mut vm.rt, globals, key).expect("lookup").expect("Uint16Array");
+    let class = Gc::<objects::Type>::downcast(ctor).expect("native class");
+    let spec = buffers::inline_typed_array_spec(ElemKind::U16, 3).expect("inline length");
+    let text = format!("trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 obj KOBJ {:#x}
+k K006 int KINT 0
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc {HEADER} top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > obj NEWTYPED K004 #{spec}
+0003 > int SLOAD #1 #0x1
+snap 1 ins 0004 pc {HEADER} top 2 depth 0 flags 0 count 0 mcofs 0 [ 0:0002 ]
+0004 > nil EQ 0003 K006
+", class.as_ptr().addr());
+    let ir = jit::ir::parse::parse(&text).expect("typed-array trace");
+
+    let (_, first) = machine.run(&ir, &[Value::NONE.to_bits(), int(1)]);
+    let a = Value::from_bits(first[0]);
+    let (_, second) = machine.run(&ir, &[Value::NONE.to_bits(), int(1)]);
+    let b = Value::from_bits(second[0]);
+    let (first, second) = (buffers::typed_array(&a).expect("first view"), buffers::typed_array(&b).expect("second view"));
+    assert_ne!(a, b, "the second allocation cannot reuse a reachable first view");
+    assert_eq!((first.length(), second.length()), (3, 3));
+    assert_eq!(second.number_at(2), Value::int(0).expect("zero"));
+    let rt = &mut machine.interpreter.main_context_mut().rt;
+    first.set(rt, 1, Value::int(619).expect("element")).expect("write backing");
+    let buffer = first.buffer(rt, a).expect("publish backing");
+    assert_eq!(first.buffer(rt, a).expect("same buffer"), buffer);
+    assert_eq!(buffers::array_buffer(&buffer).expect("ArrayBuffer").byte_len(), 6);
+    assert_eq!(first.number_at(1), Value::int(619).expect("element"));
+    assert_eq!(second.number_at(1), Value::int(0).expect("zero"));
+}
+
+#[test]
+fn inline_str_join_publishes_all_bytes_and_metadata() {
+    use objects::string::{self, Str};
+
+    let mut machine = Machine::new();
+    let rt = &machine.interpreter.main_context_mut().rt;
+    let class = rt.ty(objects::BuiltinType::Str);
+    let bytes = b"ab\0cdef\xffz";
+    let spec = string::inline_join_spec(bytes.len(), false).expect("short join");
+    let low = i64::from_le_bytes(*bytes.first_chunk::<8>().expect("first word"));
+    let high = bytes[8];
+    let text = format!("trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 obj KOBJ {:#x}
+k K006 i64 KI64 {low}
+k K008 i64 KI64 {high}
+k K010 int KINT 0
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc {HEADER} top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > str NEWSTRJOIN K004 #{spec}
+0003 ptr FREF 0002 str.join_word0
+0004 nil FSTORE 0003 K006
+0005 ptr FREF 0002 str.join_word1
+0006 nil FSTORE 0005 K008
+0007 > int SLOAD #1 #0x1
+snap 1 ins 0008 pc {HEADER} top 2 depth 0 flags 0 count 0 mcofs 0 [ 0:0002 ]
+0008 > nil EQ 0007 K010
+", class.as_ptr().addr());
+    let ir = jit::ir::parse::parse(&text).expect("short string trace");
+    let (_, frame) = machine.run(&ir, &[Value::NONE.to_bits(), int(1)]);
+    let joined = Gc::<Str>::exact(Value::from_bits(frame[0])).expect("joined string");
+    assert_eq!(string::narrow_units(&joined), Some(&bytes[..]));
+    assert_eq!(string::utf16_len(joined), bytes.len());
+    assert!(!string::is_ascii(joined));
+    assert!(string::cached_hash(joined).is_none());
+}
+
 fn int(n: i64) -> u64 {
     Value::int(n).expect("int").to_bits()
 }
@@ -256,6 +384,85 @@ fn check(machine: &mut Machine, text: &str, frame: &[u64]) {
             "slot {} for frame {frame:x?}: got {:#x}, want {:#x}\n{text}",
             slot.slot, words[slot.slot as usize], slot.bits
         );
+    }
+}
+
+/// Execute identical atomic IR in both engines, including unsigned overflow, failed and
+/// successful CAS, preservation of adjacent bytes, and an unused but effectful RMW.
+#[test]
+fn atomic_buffer_ops_match_the_reference_interpreter() {
+    let mut machine = Machine::new();
+    #[cfg(target_arch = "aarch64")]
+    for exclusive in [false, true] {
+        machine.exclusive_atomics = exclusive;
+        if !exclusive && !isa::arm64::CpuFeatures::detect().lse {
+            continue;
+        }
+        check_atomics(&mut machine);
+    }
+    #[cfg(target_arch = "x86_64")]
+    check_atomics(&mut machine);
+}
+
+fn check_atomics(machine: &mut Machine) {
+    for ty in ["u8", "u16", "u32", "i32"] {
+        let mut storage = 0xcafe_beef_dead_f00du64;
+        let addr = (&raw mut storage).addr() as u64;
+        let text = format!("{PRELUDE}k K004 ptr KPTR {addr:#x}
+k K006 int KINT 1
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 32 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 i64 CONV 0002 int.i64
+0005 i64 CONV 0003 int.i64
+0006 {ty} CONV 0004 i64.{ty}
+0007 {ty} CONV 0005 i64.{ty}
+0008 nil ATSTORE K004 0007
+0009 {ty} ATLOAD K004
+0010 {ty} ATADD K004 0006
+0011 {ty} ATSUB K004 0006
+0012 {ty} ATAND K004 0006
+0013 {ty} ATOR K004 0006
+0014 {ty} ATXOR K004 0006
+0015 {ty} ATXCHG K004 0007
+0016 nil CARG 0006 0006
+0017 {ty} ATCAS K004 0016
+0018 nil CARG 0007 0006
+0019 {ty} ATCAS K004 0018
+0020 {ty} ATADD K004 0006
+0021 {ty} ATLOAD K004
+0022 int CONV 0009 {ty}.int
+0023 int CONV 0010 {ty}.int
+0024 int CONV 0011 {ty}.int
+0025 int CONV 0012 {ty}.int
+0026 int CONV 0013 {ty}.int
+0027 int CONV 0014 {ty}.int
+0028 int CONV 0015 {ty}.int
+0029 int CONV 0017 {ty}.int
+0030 int CONV 0019 {ty}.int
+0031 int CONV 0021 {ty}.int
+snap 1 ins 0032 pc 1 top 32 depth 0 flags 0 count 0 mcofs 0 [ 8:0022 9:0023 10:0024 11:0025 12:0026 13:0027 14:0028 15:0029 16:0030 17:0031 ]
+0032 > nil NE 0002 K006
+");
+        let ir = jit::ir::parse::parse(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
+        let ir = jit::ir::parse::parse(&jit::ir::dump::dump(&ir)).expect("atomics round-trip");
+        jit::ir::verify::verify(&ir, None).expect("well-typed atomic IR");
+        let frame = [int(1), int(-1)];
+        let mut env = Memory {
+            words: HashMap::from([(addr, storage), (BASE_ADDR, frame[0]), (BASE_ADDR + 8, frame[1])]),
+        };
+        let config = Config { base: BASE_ADDR, th: TH_ADDR, max_iterations: 1 };
+        let Outcome::Exit(expected) = interp::run(&ir, &mut env, &config).expect("interprets") else {
+            panic!("must exit");
+        };
+        let (exit, words) = machine.run(&ir, &frame);
+        assert_eq!(exit, expected.snapno, "{ty}");
+        for slot in expected.slots {
+            assert_eq!(words[slot.slot as usize], slot.bits, "{ty}, slot {}", slot.slot);
+        }
+        assert_eq!(storage, env.words[&addr], "{ty} touched a neighboring byte");
     }
 }
 
@@ -492,6 +699,118 @@ fn compares_of_one_pair_share_the_flags() {
         assert_eq!(fcmps, 4, "one fcmp per run");
     }
 }
+
+#[test]
+fn float_to_uint32_and_swaps_match_the_interpreter() {
+    let mut machine = Machine::new();
+    let text = format!("{PRELUDE}\
+k K004 i64 KI64 81985529216486895
+k K006 i64 KI64 32
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 16 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > flt SLOAD #0 #0x1
+0003 u32 FTOI32 0002
+0004 u32 BSWAP 0003
+0005 i64 CONV 0003 u32.i64
+0006 u16 CONV 0005 i64.u16
+0007 u16 BSWAP 0006
+0008 int CONV 0004 u32.int
+0009 int CONV 0007 u16.int
+0010 flt BSWAP 0002
+0011 i32 CONV 0005 i64.i32
+0012 i32 BSWAP 0011
+0013 int CONV 0012 i32.int
+0014 int CONV 0003 u32.int
+0015 i64 BSWAP K004
+0016 i64 BSHR 0015 K006
+0017 u32 CONV 0015 i64.u32
+0018 u32 CONV 0016 i64.u32
+0019 int CONV 0017 u32.int
+0020 int CONV 0018 u32.int
+snap 1 ins 0021 pc 1 top 16 depth 0 flags 0 count 0 mcofs 0 [ 4:0008 5:0009 6:0010 7:0013 8:0014 9:0019 10:0020 ]
+");
+    for x in [
+        0.0,
+        -0.0,
+        f64::from(0x1020_3080) + 0.5,
+        -(f64::from(0x1020_3080) + 0.5),
+        f64::from(u32::MAX) + 2.5,
+        -(f64::from(u32::MAX) + 2.5),
+        2.0_f64.powi(63) - 1024.0,
+        -2.0_f64.powi(63),
+        2.0_f64.powi(64) + 4096.0,
+        -(2.0_f64.powi(64) + 4096.0),
+        2.0_f64.powi(83) + 2.0_f64.powi(31),
+        -(2.0_f64.powi(83) + 2.0_f64.powi(31)),
+        2.0_f64.powi(84),
+        f64::MAX,
+        -f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        // A finite Number reversing to a NaN in the VM's tagged range.
+        f64::from_bits(0x0001_0203_0405_fdff),
+    ] {
+        check(&mut machine, &text, &[flt(x)]);
+    }
+}
+
+#[test]
+fn relaxed_store_and_random_sequence_match_the_interpreter() {
+    use vm::js_runtime::{RANDOM_BITS, RANDOM_SHIFTS};
+
+    let mut machine = Machine::new();
+    let seed = [0x1234_5678_9abc_def1, 0x0fed_cba9_8765_4321];
+    let storage = seed.map(AtomicU64::new);
+    let [low, high] = storage.each_ref().map(|word| word.as_ptr().addr() as u64);
+    let [a, b, c] = RANDOM_SHIFTS;
+    let mask = (1_u64 << RANDOM_BITS) - 1;
+    let scale = (1.0 / (1_u64 << RANDOM_BITS) as f64).to_bits();
+    let text = format!("{PRELUDE}\
+k K004 ptr KPTR {low:#x}
+k K006 ptr KPTR {high:#x}
+k K008 i64 KI64 {a}
+k K010 i64 KI64 {b}
+k K012 i64 KI64 {c}
+k K014 i64 KI64 {mask}
+k K016 flt KFLT {scale:#x}
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 16 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 i64 XLOAD K004 #0x27
+0003 i64 XLOAD K006 #0x27
+0004 i64 BSHL 0002 K008
+0005 i64 BXOR 0002 0004
+0006 i64 BSHR 0005 K010
+0007 i64 BXOR 0005 0006
+0008 i64 BSHR 0003 K012
+0009 i64 BXOR 0003 0008
+0010 i64 BXOR 0007 0009
+0011 nil XASTORE K004 0003
+0012 nil XASTORE K006 0010
+0013 i64 ADD 0003 0010
+0014 i64 BAND 0013 K014
+0015 flt CONV 0014 i64.flt
+0016 flt MUL 0015 K016
+snap 1 ins 0017 pc 1 top 16 depth 0 flags 0 count 0 mcofs 0 [ 4:0016 ]
+");
+    let ir = jit::ir::parse::parse(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
+    jit::ir::verify::verify(&ir, None).expect("well-typed random draw");
+    let mut env = Memory { words: HashMap::from([(low, seed[0]), (high, seed[1])]) };
+    let config = Config { base: BASE_ADDR, th: TH_ADDR, max_iterations: 1 };
+    for _ in 0..16 {
+        let Outcome::Exit(expected) = interp::run(&ir, &mut env, &config).expect("interprets") else {
+            panic!("must exit");
+        };
+        let (exit, words) = machine.run(&ir, &[]);
+        assert_eq!(exit, expected.snapno);
+        assert_eq!(words[4], expected.slots[0].bits);
+        assert_eq!(storage[0].load(Ordering::Relaxed), env.words[&low]);
+        assert_eq!(storage[1].load(Ordering::Relaxed), env.words[&high]);
+    }
+}
+
 
 /// `FPMATH f32` and the unfused round trip of the same value through raw binary32 bits.
 const ROUNDS: &str = "0000 ptr BASE #0 #0

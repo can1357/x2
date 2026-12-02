@@ -135,7 +135,7 @@ const fn function(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResul
 }
 
 pub(super) static REFLECT_FUNCTIONS: &[MethodDef] = &[
-    function("apply", reflect_apply).with_js_length(3),
+    function("apply", reflect_apply).with_js_length(3).as_intrinsic(objects::Intrinsic::JsFunctionApply),
     function("construct", reflect_construct).with_js_length(2),
     function("defineProperty", reflect_define_property).with_js_length(3),
     function("deleteProperty", reflect_delete_property).with_js_length(2),
@@ -184,6 +184,7 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     }
     let constructor = registered(rt, &CONSTRUCTOR_TYPE)?.value(rt);
     put(rt, globals, "Proxy", constructor)?;
+    super::apply::install(rt)?;
     let reflect = dict::new(rt)?;
     rooted(rt, 1, |rt, roots| {
         roots.set(0, reflect);
@@ -363,7 +364,7 @@ pub(super) fn call(rt: &mut Rt, func: Value, this: Value, args: &[Value]) -> PyR
 }
 
 /// `IsConstructor`.
-fn is_constructor(rt: &mut Rt, value: Value) -> PyResult<bool> {
+pub(super) fn is_constructor(rt: &mut Rt, value: Value) -> PyResult<bool> {
     if let Some(data) = native::get::<ProxyData>(&value) {
         if !is_callable(rt, value) {
             return Ok(false);
@@ -1328,12 +1329,14 @@ pub(super) fn with_arguments(
     invoke: impl FnOnce(&mut Rt, &[Value]) -> PyResult<Value>,
 ) -> PyResult<Value> {
     if let Some(items) = Gc::<List>::exact(source) {
+        super::apply::check_count(rt, list::len(items))?;
         return super::protos::with_list_arguments(rt, items, invoke);
     }
     if !is_js_object(source) {
         return Err(type_error(rt, "CreateListFromArrayLike called on non-object"));
     }
     let len = array_like_length(rt, source)?;
+    super::apply::check_count(rt, len)?;
     if len <= 8 {
         return rooted(rt, len, |rt, args| {
             for index in 0..len {
@@ -1350,9 +1353,13 @@ pub(super) fn with_arguments(
 fn reflect_apply(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let func = arg(args, 0);
     if !is_callable(rt, func) {
-        return Err(type_error(rt, "Function.prototype.apply was called on a non-function"));
+        return Err(type_error(rt, "Reflect.apply requires the first argument be a function"));
     }
-    with_arguments(rt, arg(args, 2), |rt, values| call(rt, func, arg(args, 1), values))
+    let source = arg(args, 2);
+    if !is_js_object(source) {
+        return Err(type_error(rt, "Reflect.apply requires the third argument be an object"));
+    }
+    with_arguments(rt, source, |rt, values| super::apply::invoke(rt, func, arg(args, 1), values))
 }
 
 fn reflect_construct(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

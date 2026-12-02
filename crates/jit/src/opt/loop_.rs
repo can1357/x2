@@ -326,7 +326,10 @@ fn apart_views(buf: &IrBuf, state: &Unroll) -> Vec<(IrRef, IrRef)> {
     let invar = state.invar;
     let invariant = |r: IrRef| state.sub(r.0) == r.0 && !has(buf, r, IrType::PHI);
     let pre_roll = || (IrRef::FIRST.0..invar.0).map(IrRef);
-    if pre_roll().any(|r| matches!(buf.op(r), IrOp::CALLS | IrOp::CALLG | IrOp::LREV)) {
+    if pre_roll().any(|r| {
+        let op = buf.op(r);
+        op.is_atomic() || matches!(op, IrOp::CALLS | IrOp::CALLG | IrOp::LREV)
+    }) {
         return Vec::new();
     }
     let Some(stores) = pre_roll()

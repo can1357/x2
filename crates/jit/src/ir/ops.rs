@@ -251,6 +251,36 @@ macro_rules! for_each_irop {
             /// The first value of the `CARG` pair op2 when the unboxed boolean op1 holds, else
             /// the second; both have the result's type. Both values are computed before it.
             104 SELECT [Pure, Ref, Ref],
+            /// Reverse the bytes of a raw 16-, 32- or 64-bit word, including binary64 bits.
+            105 BSWAP [Pure, Ref, No],
+            /// JavaScript `ToUint32` of a `flt`: truncate and take its low 32 bits.
+            106 FTOI32 [Pure, Ref, No],
+            /// Sequentially consistent load of raw integer width `t` at op1.
+            107 ATLOAD [Store, Ref, No],
+            /// Sequentially consistent store of raw integer op2 at op1.
+            108 ATSTORE [Store, Ref, Ref],
+            /// Sequentially consistent fetch-add of op2 at op1; returns the old element.
+            109 ATADD [Store, Ref, Ref],
+            /// Sequentially consistent fetch-subtract of op2 at op1; returns the old element.
+            110 ATSUB [Store, Ref, Ref],
+            /// Sequentially consistent fetch-and of op2 at op1; returns the old element.
+            111 ATAND [Store, Ref, Ref],
+            /// Sequentially consistent fetch-or of op2 at op1; returns the old element.
+            112 ATOR [Store, Ref, Ref],
+            /// Sequentially consistent fetch-xor of op2 at op1; returns the old element.
+            113 ATXOR [Store, Ref, Ref],
+            /// Sequentially consistent exchange of op2 at op1; returns the old element.
+            114 ATXCHG [Store, Ref, Ref],
+            /// Sequentially consistent compare-and-exchange at op1, with expected and
+            /// replacement in the `CARG` pair op2; returns the old element.
+            115 ATCAS [Store, Ref, Ref],
+            /// Relaxed store of an `i64` to a naturally aligned atomic word at op1.
+            116 XASTORE [Store, Ref, Ref, STORE],
+            /// Zeroed fixed-length typed view of a constant class and inline storage recipe.
+            117 NEWTYPED [Alloc, Ref, Lit, M, SINK, GC],
+            /// Short width-1 string of an exact class and a length/ASCII recipe.
+            118 NEWSTRJOIN [Alloc, Ref, Lit, M, SINK, GC],
+
         }
     };
 }
@@ -491,6 +521,12 @@ impl IrOp {
     /// A scalar memory store whose operands are the destination and the stored value.
     pub const fn is_memory_store(self) -> bool {
         self.info().flags & flag::STORE != 0
+    }
+
+    /// A sequentially consistent access to an aligned buffer element; an ordering barrier.
+    pub const fn is_atomic(self) -> bool {
+        matches!(self, Self::ATLOAD | Self::ATSTORE | Self::ATADD | Self::ATSUB | Self::ATAND
+            | Self::ATOR | Self::ATXOR | Self::ATXCHG | Self::ATCAS)
     }
 
     /// True for helper calls (`CALLN` through `CALLS`).
@@ -758,8 +794,10 @@ pub const XLOAD_VOLATILE: u16 = 0x04;
 pub const XLOAD_READONLY: u16 = 0x08;
 /// `XLOAD` flag: the 64-bit word is a `Value` (typed and guarded like `SLOAD`).
 pub const XLOAD_VALUE: u16 = 0x10;
+/// `XLOAD` flag: relaxed read of a naturally aligned atomic `i64`; requires `VOLATILE`.
+pub const XLOAD_ATOMIC: u16 = 0x20;
 /// All `XLOAD` flags.
-pub const XLOAD_MASK: u16 = 0x1f;
+pub const XLOAD_MASK: u16 = 0x3f;
 
 /// `UNBOX` op2: accept a bool as an int.
 pub const UNBOX_INTS: u16 = 1;

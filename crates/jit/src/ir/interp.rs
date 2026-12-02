@@ -63,6 +63,14 @@ pub trait Env {
     fn load(&mut self, addr: u64, width: Width) -> u64;
     /// Writes the low `width` bytes of `bits` at `addr`.
     fn store(&mut self, addr: u64, width: Width, bits: u64);
+    /// Reads an aligned 64-bit atomic word with relaxed ordering (plain in a serial memory model).
+    fn load_atomic(&mut self, addr: u64) -> u64 {
+        self.load(addr, Width::W64)
+    }
+    /// Writes an aligned 64-bit atomic word with relaxed ordering (plain in a serial memory model).
+    fn store_atomic(&mut self, addr: u64, bits: u64) {
+        self.store(addr, Width::W64, bits);
+    }
     /// Allocates the shell for `op`, or returns zero on failure. `count` gives the number
     /// of tuple/list items or instance slots, or the iterator kind. `type_addr` identifies
     /// the instance class, string template, or prepared JS literal template (the environment
@@ -519,6 +527,8 @@ impl Machine<'_> {
             self.bound_method(alloc, abi::Value::NONE.to_bits())?
         } else if object.op == IrOp::NEWCELL {
             self.empty_cell(class)
+        } else if object.op == IrOp::NEWTYPED {
+            self.fresh_typed_array(alloc, class, object.count)?
         } else {
             self.env.alloc(object.op, class, object.count)
         };
@@ -576,6 +586,22 @@ impl Machine<'_> {
         }
         self.env.barrier(addr);
         Ok(bits)
+    }
+
+    /// The same inline backing recipe as the assembler and native refill.
+    fn fresh_typed_array(&mut self, at: IrRef, class: u64, spec: u16) -> Result<u64, InterpError> {
+        let layout = vm::js_runtime::buffers::inline_typed_array_layout(spec)
+            .ok_or_else(|| error(at, "invalid typed-array allocation recipe"))?;
+        let addr = self.env.alloc(IrOp::NEWTYPED, class, spec);
+        if addr != 0 {
+            for (index, mut bits) in layout.words.into_iter().enumerate() {
+                if index == layout.cell || index == layout.data {
+                    bits += addr;
+                }
+                self.env.store(addr + (abi::GcHeader::SIZE + 8 * index) as u64, Width::W64, bits);
+            }
+        }
+        Ok(addr)
     }
 
     /// The same empty shell for a kept allocation and for an exit before store replay.
@@ -824,6 +850,7 @@ impl Machine<'_> {
                 self.store(op, ins)?;
                 0
             }
+            op if op.is_atomic() => self.atomic(ins)?,
             IrOp::LREV => {
                 let (mut lo, mut hi) = (self.val(ins.ref1())?, self.val(ins.ref2())?);
                 while hi.saturating_sub(lo) > 8 {
@@ -863,17 +890,25 @@ impl Machine<'_> {
             | IrOp::NEWLIST
             | IrOp::NEWOBJ
             | IrOp::NEWSTR
+            | IrOp::NEWSTRJOIN
             | IrOp::NEWCOMPACTDICT
             | IrOp::NEWBIGINT => {
                 let (type_addr, count) = if matches!(
                     op,
-                    IrOp::NEWOBJ | IrOp::NEWSTR | IrOp::NEWCOMPACTDICT | IrOp::NEWBIGINT
+                    IrOp::NEWOBJ | IrOp::NEWSTR | IrOp::NEWSTRJOIN | IrOp::NEWCOMPACTDICT | IrOp::NEWBIGINT
                 ) {
                     (self.val(ins.ref1())?, ins.op2)
                 } else {
                     (0, ins.op1)
                 };
                 match self.env.alloc(op, type_addr, count) {
+                    0 => return Ok(Step::Fail),
+                    addr => addr,
+                }
+            }
+            IrOp::NEWTYPED => {
+                let class = self.val(ins.ref1())?;
+                match self.fresh_typed_array(r, class, ins.op2)? {
                     0 => return Ok(Step::Fail),
                     addr => addr,
                 }
@@ -1155,6 +1190,7 @@ impl Machine<'_> {
                 let bits = self.env.load(base, Width::W64);
                 Self::typed(r, ins.t, bits, false)
             }
+            IrOp::XLOAD if ins.op2 & crate::ir::ops::XLOAD_ATOMIC != 0 => Ok(Some(self.env.load_atomic(base))),
             _ => {
                 let width = Width::of_bytes(1 << (ins.op2 & XLOAD_WIDTH));
                 let bits = self.env.load(base, width);
@@ -1169,9 +1205,54 @@ impl Machine<'_> {
         }
     }
 
-    /// Stores through `FSTORE`, `ASTORE`, `ISTORE`, `XSTORE`.
+    /// One atomic step in the reference interpreter's single-agent memory model.
+    fn atomic(&mut self, ins: IrIns) -> Result<u64, InterpError> {
+        let op = ins.op();
+        let addr = self.val(ins.ref1())?;
+        let width = Width::of_bytes(if op == IrOp::ATSTORE {
+            self.buf.ty(ins.ref2()).width()
+        } else {
+            ins.t.width()
+        });
+        if op == IrOp::ATSTORE {
+            let value = self.val(ins.ref2())?;
+            self.env.store(addr, width, value);
+            return Ok(0);
+        }
+        let old = normalize(ins.t, self.env.load(addr, width));
+        if op == IrOp::ATLOAD {
+            return Ok(old);
+        }
+        let new = if op == IrOp::ATCAS {
+            let pair = self.buf.ins(ins.ref2());
+            if old != self.val(pair.ref1())? {
+                return Ok(old);
+            }
+            self.val(pair.ref2())?
+        } else {
+            let rhs = self.val(ins.ref2())?;
+            match op {
+                IrOp::ATADD => old.wrapping_add(rhs),
+                IrOp::ATSUB => old.wrapping_sub(rhs),
+                IrOp::ATAND => old & rhs,
+                IrOp::ATOR => old | rhs,
+                IrOp::ATXOR => old ^ rhs,
+                IrOp::ATXCHG => rhs,
+                _ => unreachable!("atomic RMW"),
+            }
+        };
+        self.env.store(addr, width, new);
+        Ok(old)
+    }
+
+    /// Stores through a field, item, raw or relaxed atomic address.
     fn store(&mut self, op: IrOp, ins: IrIns) -> Result<(), InterpError> {
         let addr = self.val(ins.ref1())?;
+        if op == IrOp::XASTORE {
+            let bits = self.val(ins.ref2())?;
+            self.env.store_atomic(addr, bits);
+            return Ok(());
+        }
         let field = if op == IrOp::FSTORE {
             let fref = self.buf.ins(ins.ref1());
             Some(
@@ -1236,6 +1317,8 @@ impl Machine<'_> {
             IrOp::MAX => Some(if (b as i64) > (a as i64) { b } else { a }),
             IrOp::F32PACK => Some(u64::from((f(a) as f32).to_bits())),
             IrOp::F32UNPACK => Some(fr(f64::from(f32::from_bits(a as u32)))),
+            IrOp::BSWAP => Some(crate::ir::types::byte_swap(t, a)),
+            IrOp::FTOI32 => Some(u64::from(vm::js_runtime::js_to_int32_f64(f(a)) as u32)),
             IrOp::FPMATH => {
                 let x = f(a);
                 let y = match ins.op2 {

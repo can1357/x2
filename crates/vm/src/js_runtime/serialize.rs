@@ -212,7 +212,7 @@ fn serialize(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 /// `deserialize(data, transfers?)`.
 fn deserialize(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let data = arg(args, 0);
-    if buffers::array_buffer(&data).is_none() && buffers::view_parts(&data).is_none() {
+    if buffers::array_buffer(&data).is_none() && buffers::typed_array(&data).is_none() && buffers::data_view(&data).is_none() {
         return Err(type_error(rt, "First argument must be an ArrayBuffer"));
     }
     // A copy: another thread may write a `SharedArrayBuffer` meanwhile.
@@ -473,7 +473,7 @@ impl Writer {
             }
         } else if buffers::array_buffer(&value).is_some() {
             self.buffer(rt, value)?;
-        } else if let Some(parts) = buffers::view_parts(&value) {
+        } else if let Some(parts) = buffers::view_parts(rt, value)? {
             self.view(rt, value, parts)?;
         } else if structured_clone::is_class_instance(rt, value) {
             let (tag, items) = if structured_clone::is_message_port(rt, value)? {

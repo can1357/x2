@@ -734,6 +734,36 @@ impl Rt {
         Ok(self.finish_object(ty, object, size, true))
     }
 
+    /// Allocates uninitialized content that needs no release, initializing trailing fields.
+    ///
+    /// # Safety
+    /// The caller initializes every content byte the tracer, finalizer, verifier or heap
+    /// walker reads before the next allocation, safepoint or other heap observation.
+    /// No later payload state may require its family's release callback.
+    #[inline]
+    pub unsafe fn alloc_uninit_unreleased<T: HeapObject>(
+        &mut self, ty: Gc<Type>, size: usize,
+    ) -> PyResult<Gc<T>> {
+        if crate::instance::trailing_fields(ty.layout()) == 0
+            && !ty.has_flags(TypeFlags::HAS_FINALIZER)
+        {
+            // SAFETY: forwarded caller contract; there are no trailing fields.
+            let object = unsafe {
+                self.shared.get_mut().heap.alloc_uninit_unreleased(T::KIND, ty.as_ptr().cast(), size)
+            };
+            let Ok(object) = object else { return Err(self.raise(Exc::MemoryError, ErrArg::Empty)); };
+            // SAFETY: freshly allocated with family `T::KIND`.
+            return Ok(unsafe { Gc::from_header(object) });
+        }
+        let total = self.object_total::<T>(ty, size)?;
+        // SAFETY: forwarded caller contract; trailing fields are initialized below.
+        let object = unsafe {
+            self.shared.get_mut().heap.alloc_uninit_unreleased(T::KIND, ty.as_ptr().cast(), total)
+        };
+        let Ok(object) = object else { return Err(self.raise(Exc::MemoryError, ErrArg::Empty)); };
+        Ok(self.finish_object(ty, object, size, true))
+    }
+
     /// [`Rt::alloc_uninit`] that leaves the object unregistered for finalization even when
     /// `ty` has `__del__`: for a native type whose own `__del__` the caller knows has nothing
     /// to do for this instance (vm's `async for` step awaitable, awaited at once, whose

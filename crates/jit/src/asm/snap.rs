@@ -397,6 +397,11 @@ fn sunk_record(
             ir.const_bits(object.class)
                 .ok_or(AsmError::BadIr("NEWBIGINT without a type constant"))?,
         )),
+        IrOp::NEWTYPED => SunkKind::TypedArray {
+            class: Value::from_bits(ir.const_bits(object.class)
+                .ok_or(AsmError::BadIr("NEWTYPED without a type constant"))?),
+            spec: object.count,
+        },
         IrOp::NEWDICT => SunkKind::Dict,
         IrOp::NEWCELL => SunkKind::Cell,
         IrOp::NEWCOMPACTDICT => SunkKind::CompactDict(Value::from_bits(
@@ -404,6 +409,8 @@ fn sunk_record(
         )),
         IrOp::NEWTUPLE => SunkKind::Tuple(object.count),
         IrOp::NEWLIST => SunkKind::List(object.count),
+        IrOp::NEWSTRJOIN => SunkKind::JoinedString(object.count),
+
         IrOp::NEWSTR => SunkKind::String(Value::from_bits(
             ir.const_bits(object.class)
                 .ok_or(AsmError::BadIr("NEWSTR without a constant template"))?,

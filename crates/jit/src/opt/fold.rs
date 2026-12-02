@@ -181,11 +181,11 @@ fold_rules! {
     (NEG | ABS | BNOT | CONV | BOX, KINT, any) => kfold;
     (PSHL | PSAR, KINT, KI64) => kfold;
     (ADD | SUB | MUL | DIV | MIN | MAX | MULERR, KFLT, KFLT) => kfold;
-    (NEG | ABS | FPMATH | F32PACK | CONV | BOX, KFLT, any) => kfold;
+    (NEG | ABS | FPMATH | F32PACK | BSWAP | FTOI32 | CONV | BOX, KFLT, any) => kfold;
     (ADD | SUB | MUL | UMULH | BAND | BOR | BXOR | BSHL | BSHR | BSAR | MIN | MAX, KI64, KI64) => kfold;
-    (NEG | ABS | BNOT | CLZ | CTZ | POPCNT | CONV, KI64, any) => kfold;
+    (NEG | ABS | BNOT | CLZ | CTZ | POPCNT | BSWAP | CONV, KI64, any) => kfold;
     (ADD | SUB | BAND | BOR | BXOR, K32, K32) => kfold;
-    (CONV | F32UNPACK, K32, any) => kfold;
+    (CONV | F32UNPACK | BSWAP, K32, any) => kfold;
     (ADD | SUB | BSHL | BSHR, KPTR, KI64) => kfold;
     (BOX, KOBJ, any) => kfold;
     (BOX, KPRI, any) => kfold;
@@ -589,24 +589,33 @@ const COLLECTING: &[IrOp] = opcodes_where!(op => op.may_collect());
 /// the next poll and frees nothing the trace can still reach.
 const RUNS_CODE: &[IrOp] = opcodes_where!(op => op.may_collect() && !op.is_sinkable());
 const CLOBBERS: &[IrOp] =
-    opcodes_where!(op => op.may_collect() || op.is_memory_store() || matches!(op, IrOp::LREV));
+    opcodes_where!(op => op.may_collect() || op.is_memory_store() || op.is_atomic() || matches!(op, IrOp::LREV));
 
 /// A write barrier cannot cover a later iteration or survive a collection.
 fn last_gc_step(buf: &IrBuf) -> u16 {
     buf.chain(IrOp::LOOP).0.max(last_of(buf, COLLECTING))
 }
 
-/// Ops other than helper calls after which a dict-only load ([`crate::ir::Effects::reads_only_dicts`])
-/// must be repeated: any memory store, the interpreter (`CALLG`), `LREV`, and a collecting op
-/// that may run code. A sinkable allocation's collection changes no dict.
-const DICT_CLOBBERS: &[IrOp] = opcodes_where!(op => !matches!(op, IrOp::CALLA | IrOp::CALLS)
+/// Ops other than helpers and raw stores after which a dict-only load
+/// ([`crate::ir::Effects::reads_only_dicts`]) must be repeated. A sinkable allocation's
+/// collection changes no dict.
+const DICT_CLOBBERS: &[IrOp] = opcodes_where!(op => !matches!(op, IrOp::CALLA | IrOp::CALLS | IrOp::XSTORE)
     && (op.is_memory_store() || matches!(op, IrOp::LREV | IrOp::CALLG) || (op.may_collect() && !op.is_sinkable())));
 
-/// The CSE floor of a helper call that reads only dict memory: the last [`DICT_CLOBBERS`] op
-/// or helper call that may write a dict ([`crate::ir::Effects::may_write_dicts`]). Calls confined to
-/// list, iterator or JS collection memory (a `Map` update, an iterator step) leave it valid.
+/// The CSE floor of a helper call that reads only dict memory: the last [`DICT_CLOBBERS`] op,
+/// raw store, or helper call that may write a dict ([`crate::ir::Effects::may_write_dicts`]).
+/// A raw store of the realm's xorshift state, or a call confined to unrelated memory, leaves it valid.
 fn dict_load_floor(buf: &IrBuf) -> u16 {
     let mut floor = last_of(buf, DICT_CLOBBERS);
+    let mut r = buf.chain(IrOp::XSTORE).0;
+    while r > floor && r >= REF_BIAS {
+        let store = buf.ins(IrRef(r));
+        if !super::mem::realm_random_addr(buf, store.ref1()) {
+            floor = r;
+            break;
+        }
+        r = store.prev;
+    }
     for op in [IrOp::CALLA, IrOp::CALLS] {
         let mut r = buf.chain(op).0;
         while r > floor && r >= REF_BIAS {
@@ -796,6 +805,12 @@ fn eval(op: IrOp, t: IrType, a_t: IrType, a: u64, b: u64) -> Eval {
         IrOp::MAX => Eval::Val(if (b as i64) > (a as i64) { b } else { a }),
         IrOp::F32PACK => Eval::Val(u64::from((f(a) as f32).to_bits())),
         IrOp::F32UNPACK => Eval::Val(fr(f64::from(f32::from_bits(a as u32)))),
+        IrOp::BSWAP => {
+            let bits = crate::ir::types::byte_swap(base, a);
+            // KFLT cannot represent arbitrary NaN payloads, and an endian store may read them.
+            if flt && Value::from_f64(f(bits)).to_bits() != bits { Eval::Unknown } else { Eval::Val(bits) }
+        }
+        IrOp::FTOI32 => Eval::Val(u64::from(vm::js_runtime::js_to_int32_f64(f(a)) as u32)),
         IrOp::FPMATH => {
             let x = f(a);
             let y = match b as u16 {

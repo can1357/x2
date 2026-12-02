@@ -25,7 +25,7 @@ import { invalidArguments, outOfRange } from "internal:bun/errors";
 import { bunInspect, bunInspectTable } from "internal:bun/inspect";
 import { CryptoHasher } from "internal:bun/crypto-hasher";
 import { stringWidth, stripANSI } from "internal:bun/display";
-import { deepEquals } from "internal:runtime";
+import { deepEquals, escapeHTML } from "internal:runtime";
 import { embeddedFiles, file, stderr, stdin, stdout, write } from "internal:bun/files";
 import { standalone } from "internal:bun/embedded";
 import { Glob } from "internal:bun/glob";
@@ -47,7 +47,7 @@ import { SQL, sql } from "internal:bun/sql";
 import { Terminal } from "internal:bun/terminal";
 import { TOML } from "internal:bun/toml";
 import { Transpiler } from "internal:bun/transpiler";
-import { escapeHTML, fileURLToPath, nanoseconds, pathToFileURL, wrapAnsi } from "internal:bun/utilities";
+import { fileURLToPath, nanoseconds, pathToFileURL, wrapAnsi } from "internal:bun/utilities";
 import { MAX_PATH_BYTES, which as findExecutable } from "internal:bun/which";
 import { ObjectDefineProperties, ObjectDefineProperty, StringPrototypeSlice, SymbolFor } from "internal:primordials";
 

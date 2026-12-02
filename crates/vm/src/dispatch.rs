@@ -819,6 +819,20 @@ fn cached_method_stages_only_until_the_first_observed_boundary() {
 // still see its instruction, even if a trampoline entered our fast handler.
 #[cfg(not(target_family = "wasm"))]
 macro_rules! fuse_threaded_successor {
+    (ENTER, $st:ident, $next:ident, $dispatch:ident) => {
+        // A non-resumable sloppy function binds its receiver in slot zero right after
+        // ENTER. An object needs no write; avoid dispatching its separate binding op.
+        const BIND_THIS: u32 = Ins::abc(
+            Op::JS_UNARY, 0, 0, compiler::opflags::JS_UNARY_SLOPPY_THIS as u8,
+        ).bits();
+        if $next.bits() == BIND_THIS
+            && core::ptr::fn_addr_eq((*$dispatch.add(Op::JS_UNARY as usize)).0,
+                threaded::JS_UNARY as abi::Handler)
+            && ops::js::keep_sloppy_this($st.r(0))
+        {
+            $next = $st.fetch();
+        }
+    };
     (JS_LOAD_METHOD_CACHED, $st:ident, $next:ident, $dispatch:ident) => {
         // The verifier makes the narrow load's attr site unique: its nonzero span ends
         // at a call in this same immutable word layout.

@@ -47,6 +47,8 @@ impl GcFlags {
     /// Its registered finalizer would do nothing in the current state. Cleared before
     /// the resource is reopened or a different finalizer takes over.
     pub const INERT_FINALIZER: Self = Self(1 << 5);
+    /// The constructor certified that there are no traced fields besides the type pointer.
+    pub const NO_FIELDS: Self = Self(1 << 6);
 
     /// Flags from a raw `gc` byte.
     #[inline(always)]

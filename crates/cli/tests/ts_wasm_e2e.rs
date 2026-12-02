@@ -2708,7 +2708,7 @@ console.log("new fill ok");
         &["--baseline=off", "--jit=on", "--jit-hotloop=4", "--jit-dump=ir", "--gc-verify"], &script,
     );
     assert!(listing.lines().any(|line| line == "new fill ok"));
-    assert!(listing.split("[jit] ir\n").any(|ir| ir.contains("call:js_new_typed_array")
+    assert!(listing.split("[jit] ir\n").any(|ir| ir.contains("NEWTYPED")
         && ir.contains("call:js_typed_fill") && !ir.contains("CALLG")), "missing typed-array loop:\n{listing}");
 }
 
@@ -2728,7 +2728,7 @@ console.log('buffer alloc ok');
 "#));
     let (listing, _) = run_ok(&["--jit=on", "--baseline=off", "--jit-hotloop=4", "--jit-dump=ir", "--gc-verify"], &script);
     assert!(listing.lines().any(|line| line == "buffer alloc ok"));
-    assert!(listing.contains("call:js_new_typed_array"), "no native Buffer allocation:\n{listing}");
+    assert!(listing.contains("NEWTYPED"), "no inline Buffer allocation:\n{listing}");
 }
 
 #[test]

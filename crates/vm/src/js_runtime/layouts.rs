@@ -1137,6 +1137,7 @@ fn install_symbol(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     class_prototype::install_builtin(rt, values, "Symbol", 0, &[], SYMBOL_PROTO)?;
     class_prototype::install_builtin(rt, constructor, "Symbol", 0, SYMBOL_STATICS, &[])?;
     let prototype = class_prototype::prototype_of_class(rt, values)?;
+    super::vm_of(rt).set_state(&super::symbols::JS_SYMBOL_PROTO_KEY, prototype);
     class_prototype::set_builtin_prototype(rt, constructor, prototype)
 }
 

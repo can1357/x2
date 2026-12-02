@@ -25,7 +25,7 @@ use objects::{Gc, PyResult, Rt};
 
 use super::buffers::{
     ElemKind, JsArrayBuffer, JsDataView, JsTypedArray, array_buffer, builtin_prototype,
-    construct_builtin, data_view, is_builtin_instance, typed_array as payload,
+    construct_builtin, data_view, is_builtin_instance, is_typed_array_payload, typed_array as payload,
 };
 use super::ops_helpers::{
     get_ordinary_prop, integer_to_string, number_of, number_text, same_value_zero,
@@ -262,7 +262,7 @@ pub fn is_buffer_family(value: Value) -> bool {
     let Some(id) = Gc::<objects::native::Native>::downcast(value).and_then(|obj| obj.payload_type()) else {
         return false;
     };
-    id == TypeId::of::<JsTypedArray>() || id == TypeId::of::<JsArrayBuffer>() || id == TypeId::of::<JsDataView>()
+    is_typed_array_payload(id) || id == TypeId::of::<JsArrayBuffer>() || id == TypeId::of::<JsDataView>()
 }
 
 /// Outer `None` means not a buffer/view; inner `None` means no payload dictionary.

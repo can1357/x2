@@ -14,7 +14,7 @@ use compiler::{CellSource, CodeFlags, FunctionInputs};
 use objects::dict::{self, Dict};
 use objects::instance::Instance;
 use objects::list::{self, List};
-use objects::string::Str;
+use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, Rt, Slot, Type, TypeFlags, format, instance, set};
 use vm::code::AttrCache;
@@ -5664,7 +5664,18 @@ fn build_str_parts(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     // Up to four parts per `str_build` (one allocation each): the text so far, then three
     // more parts per further step.
     let (first, mut rest) = parts.split_at(parts.len().min(4));
-    let mut text = str_build(rec, first)?;
+    let short = if js && rest.is_empty() {
+        let observed: [Value; 4] = core::array::from_fn(|i| {
+            if i < first.len() { rec.value(insn.b + i) } else { Value::NONE }
+        });
+        short_str_join(rec, first, &observed[..first.len()])?
+    } else {
+        None
+    };
+    let mut text = match short {
+        Some(text) => text,
+        None => str_build(rec, first)?,
+    };
     while !rest.is_empty() {
         let (next, tail) = rest.split_at(rest.len().min(3));
         let mut step = Vec::with_capacity(4);
@@ -5675,6 +5686,17 @@ fn build_str_parts(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     if js {
         rec.end_run();
+        if parts.len() <= 4 {
+            let mut sources = [ConcatPart::Ref(IrRef::NONE); 4];
+            for (index, &part) in parts.iter().enumerate() {
+                sources[index] = if part.is_const() {
+                    ConcatPart::Ref(part)
+                } else {
+                    ConcatPart::Reg(insn.b + index)
+                };
+            }
+            rec.set_fresh(text, insn.a, FreshKind::Concat { parts: sources, len: parts.len() as u8 });
+        }
     }
     rec.set(insn.a, text);
     Ok(())
@@ -5985,6 +6007,118 @@ fn str_plan(rec: &mut Recorder, items: &[Value], args: &[IrRef]) -> RecResult<Ir
     rec.emit(IrOp::UNBOX, IrType::STR.guarded(), built.0, 0)
 }
 
+/// Bump-allocate a fixed-size Latin-1 result and initialize its packed payload in IR.
+fn short_str_join(rec: &mut Recorder, parts: &[IrRef], observed: &[Value]) -> RecResult<Option<IrRef>> {
+    let len = parts.len();
+    let mut texts = [None; 4];
+    let mut total = 0;
+    let mut ascii = true;
+    for ((slot, &part), &value) in texts.iter_mut().zip(parts).zip(observed) {
+        let Some(text) = Gc::<Str>::exact(value) else { return Ok(None) };
+        if rec.ty(part).base() != IrType::STR || !text.has_inline_units() {
+            return Ok(None);
+        }
+        let Some(bytes) = string::narrow_units(&text) else { return Ok(None) };
+        if bytes.is_empty() || bytes.len() > string::INLINE_JOIN_LIMIT {
+            return Ok(None);
+        }
+        total += bytes.len();
+        ascii &= string::is_ascii(text);
+        *slot = Some(text);
+    }
+    let Some(spec) = string::inline_join_spec(total, ascii) else { return Ok(None) };
+    helpers::guard_unobserved_allocs(rec)?;
+    let zero = rec.ki64(0)?;
+    let mut words = [zero; 5];
+    let mut dst = 0;
+    for (&part, text) in parts.iter().zip(texts[..len].iter().flatten().copied()) {
+        let bytes = string::narrow_units(&text).expect("checked Latin-1");
+        let dynamic = if part.is_const() {
+            None
+        } else {
+            let length = rec.emit(IrOp::FLOAD, IrType::I64, part.0, Field::StrLength as u16)?;
+            let n = rec.ki64(bytes.len() as i64)?;
+            rec.guard(IrOp::EQ, length, n)?;
+            let state = rec.emit(IrOp::FLOAD, IrType::U32, part.0, Field::StrState as u16)?;
+            let state = rec.emit(IrOp::CONV, IrType::I64, state.0, conv_mode(IrType::U32, IrType::I64))?;
+            let mask = rec.ki64(i64::from(7 | Str::PREFIX_FLAG | Str::ASCII_FLAG))?;
+            let state = rec.emit(IrOp::BAND, IrType::I64, state.0, mask.0)?;
+            let wanted = rec.ki64(i64::from(1 | if string::is_ascii(text) { Str::ASCII_FLAG } else { 0 }))?;
+            rec.guard(IrOp::EQ, state, wanted)?;
+            Some(rec.emit(IrOp::FREF, IrType::PTR, part.0, Field::StrData as u16)?)
+        };
+        let mut src = 0;
+        while src < bytes.len() {
+            let n = (8 - dst % 8).min(bytes.len() - src);
+            let word = if let Some(data) = dynamic {
+                short_str_bits(rec, data, src, n, bytes.len())?
+            } else {
+                let mut word = [0; 8];
+                word[..n].copy_from_slice(&bytes[src..src + n]);
+                rec.ki64(i64::from_le_bytes(word))?
+            };
+            let entry = &mut words[dst / 8];
+            *entry = append_str_bits(rec, *entry, word, dst % 8)?;
+            src += n;
+            dst += n;
+        }
+    }
+    let ty = runtime(rec).ty(BuiltinType::Str);
+    let class = rec.kobj(ty.value(runtime(rec)))?;
+    let joined = rec.emit(IrOp::NEWSTRJOIN, IrType::STR.guarded(), class.0, spec)?;
+    for (i, &word) in words[..(total + 1).div_ceil(8)].iter().enumerate() {
+        let field = Field::StrJoinWord0 as u16 + i as u16;
+        let at = rec.emit(IrOp::FREF, IrType::PTR, joined.0, field)?;
+        rec.emit(IrOp::FSTORE, IrType::NIL, at.0, word.0)?;
+    }
+    Ok(Some(joined))
+}
+
+/// Read `n` bytes at `from` as the low bits of a word, never reading past the source.
+fn short_str_bits(rec: &mut Recorder, data: IrRef, from: usize, n: usize, len: usize) -> RecResult<IrRef> {
+    let load = |rec: &mut Recorder, from: usize, width: usize| {
+        let index = rec.ki64(from as i64)?;
+        let at = rec.emit(IrOp::ADD, IrType::PTR, data.0, index.0)?;
+        let ty = match width {
+            1 => IrType::U8,
+            2 => IrType::U16,
+            4 => IrType::U32,
+            _ => IrType::I64,
+        };
+        let word = rec.emit(IrOp::XLOAD, ty, at.0, XLOAD_READONLY | width.ilog2() as u16)?;
+        if ty == IrType::I64 { Ok(word) }
+        else { rec.emit(IrOp::CONV, IrType::I64, word.0, conv_mode(ty, IrType::I64)) }
+    };
+    let width = n.next_power_of_two();
+    if width <= len {
+        let at = from.min(len - width);
+        let mut word = load(rec, at, width)?;
+        let skip = from - at;
+        if skip != 0 {
+            let shift = rec.ki64((8 * skip) as i64)?;
+            word = rec.emit(IrOp::BSHR, IrType::I64, word.0, shift.0)?;
+        }
+        if n + skip < width {
+            let mask = rec.ki64((1_i64 << (8 * n)) - 1)?;
+            word = rec.emit(IrOp::BAND, IrType::I64, word.0, mask.0)?;
+        }
+        return Ok(word);
+    }
+    let first = width / 2;
+    let lo = load(rec, from, first)?;
+    let hi = short_str_bits(rec, data, from + first, n - first, len)?;
+    append_str_bits(rec, lo, hi, first)
+}
+
+/// Add the low bytes of `high` at byte `pos` of a packed word.
+fn append_str_bits(rec: &mut Recorder, low: IrRef, mut high: IrRef, pos: usize) -> RecResult<IrRef> {
+    if pos != 0 {
+        let shift = rec.ki64((8 * pos) as i64)?;
+        high = rec.emit(IrOp::BSHL, IrType::I64, high.0, shift.0)?;
+    }
+    rec.emit(IrOp::BOR, IrType::I64, low.0, high.0)
+}
+
 /// `str_build` of the 2 to 4 typed `str` refs `parts`, its `UNBOUND` guard and the result
 /// typed `str`.
 fn str_build(rec: &mut Recorder, parts: &[IrRef]) -> RecResult<IrRef> {
@@ -6237,10 +6371,8 @@ fn latin1_word_equal(
 /// that is a dying fresh concatenation of fewer than four parts (`a + ":"` just before) is
 /// fused with it ([`Recorder::fuse_previous`]): one `str_build` of every part, one
 /// allocation; the result is itself a fresh concatenation, so `a + ":" + b + "!"` is one
-/// string built once. The right operand is read only after the fusion check: its load or
-/// unbox guard would be IR emitted since the producer. Fused, it is the ref its register
-/// holds now when that predates the producer (an unboxed `val`: `str_build` checks the
-/// kind), or the register read again at the group's start when the trace never touched it.
+/// string built once. Read the other operand only after the fusion check, so a new load
+/// or unbox guard does not break adjacency to the producer.
 pub(super) fn str_concat_at(
     rec: &mut Recorder,
     insn: &Insn,
@@ -6248,26 +6380,7 @@ pub(super) fn str_concat_at(
     a: (Option<Value>, usize),
     b: (Option<Value>, usize),
 ) -> RecResult<IrRef> {
-    let start = rec.fresh_start();
-    let part = match b.0 {
-        Some(value) => Some(ConcatPart::Ref(rec.constant(value)?)),
-        None => match rec.peek(b.1) {
-            None => Some(ConcatPart::Reg(b.1)),
-            Some(r) if r.is_const() || start.is_some_and(|start| r < start) => {
-                Some(ConcatPart::Ref(r))
-            }
-            Some(_) => None,
-        },
-    };
-    if let Some(part) = part
-        && let Some(FreshKind::Concat { parts, len }) = rec.take_fresh(x, insn.next, Some(insn.a))
-        && usize::from(len) < parts.len()
-    {
-        let mut parts = parts;
-        parts[usize::from(len)] = part;
-        let len = len + 1;
-        let value = rec.fuse_previous(|rec| build_concat(rec, &parts[..usize::from(len)]))?;
-        rec.set_fresh(value, insn.a, FreshKind::Concat { parts, len });
+    if let Some(value) = fuse_concat(rec, insn, x, b, false)? {
         return Ok(value);
     }
     let y = match b.0 {
@@ -6276,7 +6389,12 @@ pub(super) fn str_concat_at(
     };
     // JS `+` joins a surrogate pair split across the operands: `str_build` with its JS flag.
     let value = if rec.code().has_flags(CodeFlags::JS) {
-        str_build(rec, &[x, y])?
+        let refs = [x, y];
+        let observed = [a, b].map(|(value, slot)| value.unwrap_or_else(|| rec.value(slot)));
+        match short_str_join(rec, &refs, &observed)? {
+            Some(joined) => joined,
+            None => str_build(rec, &refs)?,
+        }
     } else {
         let joined = helpers::call(rec, helpers::STR_CONCAT, &[x, y])?;
         rec.emit(IrOp::UNBOX, IrType::STR.guarded(), joined.0, 0)?
@@ -6295,18 +6413,100 @@ pub(super) fn str_concat_at(
     Ok(value)
 }
 
-/// The concatenation of `parts` (each an exact str) as one `str_build`, read again at the
-/// start of a fused run (registers typed `str`, guarded as the producer read them), its
-/// `UNBOUND` guard and the result typed `str`.
-fn build_concat(rec: &mut Recorder, parts: &[ConcatPart]) -> RecResult<IrRef> {
-    let mut refs = Vec::with_capacity(parts.len());
-    for part in parts {
-        refs.push(match *part {
-            ConcatPart::Reg(slot) => rec.get(slot)?,
-            ConcatPart::Ref(r) => r,
-        });
+/// Add the other operand to a dying, adjacent concatenation. Its value must already
+/// be available at the start of the joined group (or in an untouched register).
+pub(super) fn fuse_concat(
+    rec: &mut Recorder,
+    insn: &Insn,
+    value: IrRef,
+    other: (Option<Value>, usize),
+    prepend: bool,
+) -> RecResult<Option<IrRef>> {
+    let Some(FreshKind::Concat { mut parts, len }) = rec.take_fresh(value, insn.next, Some(insn.a)) else {
+        return Ok(None);
+    };
+    let n = usize::from(len);
+    if n == parts.len() {
+        return Ok(None);
     }
-    str_build(rec, &refs)
+    let part = if let Some(value) = other.0 {
+        ConcatPart::Ref(rec.constant(value)?)
+    } else {
+        match rec.peek(other.1) {
+            None => ConcatPart::Reg(other.1),
+            Some(r) if r.is_const() || rec.fresh_start().is_some_and(|start| r < start) => ConcatPart::Ref(r),
+            Some(_) => return Ok(None),
+        }
+    };
+    if prepend {
+        parts.copy_within(..n, 1);
+    }
+    parts[if prepend { 0 } else { n }] = part;
+    if rec.code().has_flags(CodeFlags::JS) && !concat_can_regroup(rec, &parts[..=n]) {
+        return Ok(None);
+    }
+    let value = rec.fuse_previous(|rec| build_concat(rec, &parts[..=n]))?;
+    rec.set_fresh(value, insn.a, FreshKind::Concat { parts, len: len + 1 });
+    Ok(Some(value))
+}
+
+/// Re-read the exact string parts at the start of the joined group and build once.
+fn build_concat(rec: &mut Recorder, parts: &[ConcatPart]) -> RecResult<IrRef> {
+    helpers::guard_unobserved_allocs(rec)?;
+    let mut refs = [IrRef::NONE; 4];
+    let js = rec.code().has_flags(CodeFlags::JS);
+    for (out, &part) in refs.iter_mut().zip(parts) {
+        *out = concat_part(rec, part)?;
+        if js {
+            guard_concat_decoded(rec, part, *out)?;
+        }
+    }
+    str_build(rec, &refs[..parts.len()])
+}
+
+/// The observed input of a concatenation, when it has a bytecode slot or constant.
+fn observed_concat_part(rec: &Recorder, part: ConcatPart) -> Option<Gc<Str>> {
+    match part {
+        ConcatPart::Reg(slot) => Gc::<Str>::exact(rec.value(slot)),
+        ConcatPart::Ref(r) => rec.ir.const_bits(r).and_then(|bits| Gc::<Str>::exact(Value::from_bits(bits))),
+    }
+}
+
+/// Do not regroup observed strings that keep Python's separate surrogate halves.
+pub(super) fn concat_can_regroup(rec: &Recorder, parts: &[ConcatPart]) -> bool {
+    parts.iter().all(|&part| observed_concat_part(rec, part).is_none_or(string::utf16_decoded))
+}
+
+/// Regrouping UTF-16 joins is associative except for Python's separately stored halves,
+/// which a particular binary seam can normalize earlier or later in the expression.
+pub(super) fn guard_concat_decoded(rec: &mut Recorder, part: ConcatPart, text: IrRef) -> RecResult<()> {
+    if super::join::known_text(rec, text).is_some_and(string::utf16_decoded) {
+        return Ok(());
+    }
+    if observed_concat_part(rec, part).is_some_and(|text| string::unit_width(text) == 1) {
+        let state = rec.emit(IrOp::FLOAD, IrType::U32, text.0, Field::StrState as u16)?;
+        let state = rec.emit(IrOp::CONV, IrType::I64, state.0, conv_mode(IrType::U32, IrType::I64))?;
+        let mask = rec.ki64(6)?;
+        let wide = rec.emit(IrOp::BAND, IrType::I64, state.0, mask.0)?;
+        let zero = rec.ki64(0)?;
+        return rec.guard(IrOp::EQ, wide, zero);
+    }
+    let canonical = helpers::call(rec, helpers::natives::JS_UTF16_DECODED, &[text])?;
+    let one = rec.ki64(1)?;
+    rec.guard(IrOp::EQ, canonical, one)
+}
+
+/// Recover the exact string argument of a rolled-back concatenation.
+pub(super) fn concat_part(rec: &mut Recorder, part: ConcatPart) -> RecResult<IrRef> {
+    let r = match part {
+        ConcatPart::Reg(slot) => rec.get(slot)?,
+        ConcatPart::Ref(r) => r,
+    };
+    if rec.ty(r).base() == IrType::STR {
+        Ok(r)
+    } else {
+        rec.emit(IrOp::UNBOX, IrType::STR.guarded(), r.0, 0)
+    }
 }
 
 /// `BUILD_TUPLE A, B, C`: the shared empty tuple for C = 0, else a `NEWTUPLE` of `R[B..B+C]`

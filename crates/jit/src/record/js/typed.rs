@@ -11,14 +11,14 @@
 //! length-tracking views and non-number stored values keep the non-coercive helpers.
 
 use abi::Value;
-use vm::js_runtime::buffers::{self, ElemKind, JsTypedArray, VIEW_LENGTH_TRACKING, VIEW_PENDING};
+use vm::js_runtime::buffers::{self, BackingCell, ElemKind, JsTypedArray, VIEW_LENGTH_TRACKING, VIEW_PENDING};
 use vm::js_runtime::typed_array::{self, Member, MemberPlan};
 
 use super::{JsType, Operand, conv, guard_type, i64_to_int, int32_input, typed_receiver};
 use crate::helpers::{self, ir_ok, members};
 use crate::ir::field::Field;
 use crate::ir::ops::conv_mode;
-use crate::ir::{IrOp, IrRef, IrType};
+use crate::ir::{CallId, IrOp, IrRef, IrType};
 use crate::record::{Abort, Insn, RecResult, Recorder, access};
 
 /// The Number-kind payload of a typed array of any class.
@@ -27,7 +27,7 @@ pub(super) fn number_array(object: &Value) -> Option<&JsTypedArray> {
 }
 
 /// The raw element type of a kind with native access; `None` for the helper kinds.
-fn element_type(kind: ElemKind) -> Option<IrType> {
+pub(super) fn element_type(kind: ElemKind) -> Option<IrType> {
     Some(match kind {
         ElemKind::I8 | ElemKind::U8 | ElemKind::U8Clamped => IrType::U8,
         ElemKind::I16 | ElemKind::U16 => IrType::U16,
@@ -39,12 +39,12 @@ fn element_type(kind: ElemKind) -> Option<IrType> {
 }
 
 /// Whether a view with `flags` has a fixed length in an initialized object.
-const fn fixed_length(flags: u8) -> bool {
+pub(super) const fn fixed_length(flags: u8) -> bool {
     flags & (VIEW_LENGTH_TRACKING | VIEW_PENDING) == 0
 }
 
 /// Guards the view's flags to their recorded value.
-fn guard_flags(rec: &mut Recorder, receiver: IrRef, flags: u8) -> RecResult<()> {
+pub(super) fn guard_flags(rec: &mut Recorder, receiver: IrRef, flags: u8) -> RecResult<()> {
     let loaded = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::JsTaFlags as u16)?;
     let expected = ir_ok(rec.ir().k32(IrType::U8, u32::from(flags)))?;
     rec.guard(IrOp::EQ, loaded, expected)
@@ -53,25 +53,39 @@ fn guard_flags(rec: &mut Recorder, receiver: IrRef, flags: u8) -> RecResult<()> 
 /// The view's backing cell, after guarding that the whole view lies inside the buffer's
 /// visible bytes (false once the buffer is detached or shrank below the view): per view, or,
 /// before the trace calls anything, by [`no_shrink`] for every view at once.
-fn guard_live(rec: &mut Recorder, receiver: IrRef) -> RecResult<IrRef> {
+pub(super) fn guard_live(rec: &mut Recorder, receiver: IrRef) -> RecResult<IrRef> {
     let cell = rec.emit(IrOp::FLOAD, IrType::PTR, receiver.0, Field::JsTaCell as u16)?;
     if no_shrink(rec)? {
         return Ok(cell);
     }
+    guard_backing_state(rec, cell, IrOp::NE, BackingCell::DETACHED_STATE)?;
     let available = rec.emit(IrOp::FLOAD, IrType::I64, cell.0, Field::BackingByteLen as u16)?;
     let end = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::JsTaByteEnd as u16)?;
     rec.guard(IrOp::ULE, end, available)?;
     Ok(cell)
 }
 
-/// Guards, when no backing cell ever shrank and nothing was called yet, that none has: every
-/// initialized fixed-length view is then inside its buffer (a view is made inside it, and only
-/// a shrink, which sets the flag, takes bytes away). False, nothing emitted, otherwise. A loop
-/// root that calls something reads the flag again at its header (`Recorder::recheck_dependencies`).
-fn no_shrink(rec: &mut Recorder) -> RecResult<bool> {
+fn guard_backing_state(rec: &mut Recorder, cell: IrRef, op: IrOp, state: u8) -> RecResult<()> {
+    let loaded = rec.emit(IrOp::FLOAD, IrType::U8, cell.0, Field::BackingState as u16)?;
+    let expected = ir_ok(rec.ir().k32(IrType::U8, u32::from(state)))?;
+    rec.guard(op, loaded, expected)
+}
+
+/// Guards that no backing cell has shrunk when the trace has not called anything that can
+/// shrink one. Every initialized fixed-length view is then inside its buffer. False, without
+/// guards, when the flag is set or an earlier call may have changed it.
+pub(super) fn no_shrink(rec: &mut Recorder) -> RecResult<bool> {
     let ir = rec.ir();
-    if buffers::bounds_shrunk() || ir.chain(IrOp::CALLG).0 != 0 || ir.chain(IrOp::CALLS).0 != 0 {
+    if buffers::bounds_shrunk() || ir.chain(IrOp::CALLG).0 != 0 {
         return Ok(false);
+    }
+    let mut call = ir.chain(IrOp::CALLS);
+    while call.0 != 0 {
+        let ins = ir.ins(call);
+        if !helpers::info(CallId(ins.op2)).effects.keeps_versions() {
+            return Ok(false);
+        }
+        call = IrRef(ins.prev);
     }
     let flag = access::kptr(rec, buffers::bounds_shrunk_flag() as usize)?;
     let shrunk = rec.emit(IrOp::XLOAD, IrType::U8, flag.0, crate::ir::ops::XLOAD_READONLY)?;
@@ -82,13 +96,13 @@ fn no_shrink(rec: &mut Recorder) -> RecResult<bool> {
 }
 
 /// The fixed element count.
-fn length(rec: &mut Recorder, receiver: IrRef) -> RecResult<IrRef> {
+pub(super) fn length(rec: &mut Recorder, receiver: IrRef) -> RecResult<IrRef> {
     rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::JsTaLength as u16)
 }
 
 /// The key as an `i64` index (unchecked) with its recorded value: an int, or a float holding
 /// an immediate-range integer (`-0` is index 0); `None` for every other key.
-fn index(rec: &mut Recorder, key: Operand) -> RecResult<Option<(IrRef, i64)>> {
+pub(super) fn index(rec: &mut Recorder, key: Operand) -> RecResult<Option<(IrRef, i64)>> {
     let seen = key.value(rec);
     let recorded = if seen.is_int() {
         seen.as_int()
@@ -107,9 +121,19 @@ fn index(rec: &mut Recorder, key: Operand) -> RecResult<Option<(IrRef, i64)>> {
 }
 
 /// The address of element `index` (checked) of the live view `receiver` of `kind`.
-fn element(rec: &mut Recorder, receiver: IrRef, kind: ElemKind, index: IrRef) -> RecResult<IrRef> {
+pub(super) fn element(rec: &mut Recorder, receiver: IrRef, kind: ElemKind, index: IrRef) -> RecResult<IrRef> {
     let (first, count) = elements(rec, receiver)?;
+    checked_element_address(rec, first, count, kind, index)
+}
+
+/// Scales `index` into the already-resolved view after its unsigned bounds check.
+pub(super) fn checked_element_address(rec: &mut Recorder, first: IrRef, count: IrRef, kind: ElemKind, index: IrRef) -> RecResult<IrRef> {
     rec.guard(IrOp::ABC, count, index)?;
+    element_address(rec, first, kind, index)
+}
+
+/// The address of element `index` after the caller has checked its bounds.
+pub(super) fn element_address(rec: &mut Recorder, first: IrRef, kind: ElemKind, index: IrRef) -> RecResult<IrRef> {
     if kind.shift() == 3 {
         // AREF is base + index * 8: both backends can use a scaled memory operand.
         return rec.emit(IrOp::AREF, IrType::PTR, first.0, index.0);
@@ -125,24 +149,59 @@ fn element(rec: &mut Recorder, receiver: IrRef, kind: ElemKind, index: IrRef) ->
 }
 
 /// The address of the first element and the element count of the live view `receiver`.
-fn elements(rec: &mut Recorder, receiver: IrRef) -> RecResult<(IrRef, IrRef)> {
+pub(super) fn elements(rec: &mut Recorder, receiver: IrRef) -> RecResult<(IrRef, IrRef)> {
     let cell = guard_live(rec, receiver)?;
     let count = length(rec, receiver)?;
-    let data = rec.emit(IrOp::FLOAD, IrType::PTR, cell.0, Field::BackingData as u16)?;
     let offset = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::JsTaByteOffset as u16)?;
-    let first = rec.emit(IrOp::ADD, IrType::PTR, data.0, offset.0)?;
+    let first = first_element(rec, cell, offset)?;
     Ok((first, count))
+}
+
+fn first_element(rec: &mut Recorder, cell: IrRef, offset: IrRef) -> RecResult<IrRef> {
+    let data = rec.emit(IrOp::FLOAD, IrType::PTR, cell.0, Field::BackingData as u16)?;
+    rec.emit(IrOp::ADD, IrType::PTR, data.0, offset.0)
+}
+
+/// Resolves a live initialized span, including the current count of a private tracking view.
+pub(super) fn copy_view(rec: &mut Recorder, array: &JsTypedArray, receiver: IrRef) -> RecResult<(IrRef, IrRef)> {
+    if fixed_length(array.flags()) {
+        return view(rec, array, receiver);
+    }
+    guard_flags(rec, receiver, array.flags())?;
+    let cell = guard_live(rec, receiver)?;
+    // A shared grow can change its count without updating this cell's local length.
+    guard_backing_state(rec, cell, IrOp::EQ, BackingCell::PRIVATE_STATE)?;
+    let available = rec.emit(IrOp::FLOAD, IrType::I64, cell.0, Field::BackingByteLen as u16)?;
+    let offset = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::JsTaByteOffset as u16)?;
+    let bytes = rec.emit(IrOp::SUB, IrType::I64, available.0, offset.0)?;
+    let count = if array.kind().shift() == 0 {
+        bytes
+    } else {
+        let shift = rec.ki64(i64::from(array.kind().shift()))?;
+        rec.emit(IrOp::BSHR, IrType::I64, bytes.0, shift.0)?
+    };
+    Ok((first_element(rec, cell, offset)?, count))
 }
 
 /// Reads the element at `at` as the interpreter's Number: an immediate int for the integer
 /// kinds, a canonical float for the float kinds, never a tagged `Value` read from its bytes.
-fn load(rec: &mut Recorder, kind: ElemKind, ty: IrType, at: IrRef) -> RecResult<IrRef> {
+pub(super) fn load(rec: &mut Recorder, kind: ElemKind, ty: IrType, at: IrRef) -> RecResult<IrRef> {
     let raw = rec.emit(IrOp::XLOAD, ty, at.0, ty.width().trailing_zeros() as u16)?;
+    decode_number(rec, kind, ty, raw)
+}
+
+/// Decodes raw native-endian bits of an inline Number element.
+pub(super) fn decode_number(rec: &mut Recorder, kind: ElemKind, ty: IrType, raw: IrRef) -> RecResult<IrRef> {
     match kind {
         ElemKind::F64 => return Ok(raw),
         ElemKind::F32 => return rec.emit(IrOp::F32UNPACK, IrType::FLT, raw.0, 0),
         _ => {}
     }
+    integer_result(rec, kind, ty, raw)
+}
+
+/// The immediate Number corresponding to raw integer element bits.
+pub(super) fn integer_result(rec: &mut Recorder, kind: ElemKind, ty: IrType, raw: IrRef) -> RecResult<IrRef> {
     let bias = match kind {
         ElemKind::I8 => 0x80,
         ElemKind::I16 => 0x8000,
@@ -159,14 +218,14 @@ fn load(rec: &mut Recorder, kind: ElemKind, ty: IrType, at: IrRef) -> RecResult<
 
 /// Writes the Number `value` (`int` or `flt`) at `at` with the element conversion: `ToInt32`
 /// wrapped to the width, clamping of an int for `Uint8ClampedArray`, rounding for binary32.
-fn store(rec: &mut Recorder, kind: ElemKind, ty: IrType, at: IrRef, value: IrRef) -> RecResult<()> {
+pub(super) fn store(rec: &mut Recorder, kind: ElemKind, ty: IrType, at: IrRef, value: IrRef) -> RecResult<()> {
     let bits = bits(rec, kind, ty, value)?;
     rec.emit(IrOp::XSTORE, IrType::NIL, at.0, bits.0)?;
     Ok(())
 }
 
 /// The element bits (of the raw type `ty`) [`store`] writes for the Number `value`.
-fn bits(rec: &mut Recorder, kind: ElemKind, ty: IrType, value: IrRef) -> RecResult<IrRef> {
+pub(super) fn bits(rec: &mut Recorder, kind: ElemKind, ty: IrType, value: IrRef) -> RecResult<IrRef> {
     Ok(if matches!(kind, ElemKind::F32 | ElemKind::F64) {
         let number = if rec.ty(value) == IrType::INT {
             conv(rec, value, IrType::INT, IrType::FLT)?
@@ -182,6 +241,12 @@ fn bits(rec: &mut Recorder, kind: ElemKind, ty: IrType, value: IrRef) -> RecResu
             let clamped = rec.emit(IrOp::MAX, IrType::INT, value.0, low.0)?;
             let clamped = rec.emit(IrOp::MIN, IrType::INT, clamped.0, high.0)?;
             conv(rec, clamped, IrType::INT, IrType::I64)?
+        } else if rec.ty(value) == IrType::FLT {
+            let low = rec.emit(IrOp::FTOI32, IrType::U32, value.0, 0)?;
+            if ty == IrType::U32 {
+                return Ok(low);
+            }
+            conv(rec, low, IrType::U32, IrType::I64)?
         } else {
             int32_input(rec, value)?
         };
@@ -272,7 +337,7 @@ pub(super) fn arm_load(
 /// `store`, whose receiver held `stored`: false, nothing emitted, when they share one now.
 pub(super) fn apart(rec: &mut Recorder, store: &ArmStore, stored: Value, receiver: IrRef, object: Value) -> RecResult<bool> {
     let (Some(a), Some(b)) = (number_array(&stored), number_array(&object)) else { return Ok(false) };
-    if a.buffer() == b.buffer() || a.buffer().is_undefined() || b.buffer().is_undefined() {
+    if a.shares_backing(b) {
         return Ok(false);
     }
     let x = rec.emit(IrOp::FLOAD, IrType::PTR, store.receiver.0, Field::JsTaCell as u16)?;
@@ -351,22 +416,8 @@ fn guard_member(
     access::guard_shape(rec, receiver, object, plan.version)?;
     // VIEW_PROTOTYPE is set when metadata overrides the instance's prototype.
     guard_flags(rec, receiver, array.flags())?;
-    if access::runtime(rec).type_of(object).layout().has_dict() {
-        if !access::unshadowed_inline(rec, receiver, object, key)? {
-            return Ok(false);
-        }
-    } else {
-        let own = rec.emit(IrOp::FLOAD, IrType::VAL, receiver.0, Field::JsTaExpandos as u16)?;
-        if typed_array::existing_expandos(access::runtime(rec), object).is_some() {
-            let map = rec.emit(IrOp::UNBOX, IrType::DICT.guarded(), own.0, 0)?;
-            let key = rec.kobj(key)?;
-            let found = helpers::call(rec, helpers::DICT_LOOKUP, &[map, key])?;
-            let missing = rec.kval(Value::MISSING)?;
-            rec.guard(IrOp::EQ, found, missing)?;
-        } else {
-            let undefined = rec.kval(Value::UNDEFINED)?;
-            rec.guard(IrOp::EQ, own, undefined)?;
-        }
+    if !guard_own_absent(rec, receiver, object, key)? {
+        return Ok(false);
     }
     if let Some((prototype, parent, keys)) = kind_prototype {
         let value = prototype.value(access::runtime(rec));
@@ -375,6 +426,44 @@ fn guard_member(
         let link = rec.emit(IrOp::FLOAD, IrType::VAL, proto.0, Field::DictPrototype as u16)?;
         let expected = rec.constant(parent)?;
         super::guard_identity(rec, link, expected)?;
+    }
+    Ok(true)
+}
+
+/// Proves an apply source still has the intrinsic length getter and the recorded live span.
+pub(in crate::record) fn apply_items(
+    rec: &mut Recorder,
+    slot: usize,
+    object: Value,
+    count: usize,
+    out: &mut [IrRef],
+) -> RecResult<bool> {
+    let array = buffers::typed_array(&object).expect("packed apply view");
+    let kind = array.kind();
+    let key = vm::js_runtime::apply::length_key(access::runtime(rec));
+    let Some(plan) = typed_array::member_plan(access::runtime_mut(rec), object, key, false)
+        .filter(|plan| plan.member == Member::Metadata)
+    else {
+        return Ok(false);
+    };
+    let recv = rec.get(slot)?;
+    if !guard_member(rec, recv, object, array, key, &plan)? {
+        return Ok(false);
+    }
+    let (base, len) = elements(rec, recv)?;
+    let expected = rec.ki64(count as i64)?;
+    rec.guard(IrOp::EQ, len, expected)?;
+    for (i, operand) in out.iter_mut().enumerate() {
+        *operand = if let Some(ty) = element_type(kind) {
+            let at = if i == 0 { base } else {
+                let offset = rec.ki64((i << kind.shift()) as i64)?;
+                rec.emit(IrOp::ADD, IrType::PTR, base.0, offset.0)?
+            };
+            load(rec, kind, ty, at)?
+        } else {
+            let index = rec.kint(i as i64)?;
+            helpers::call(rec, members::JS_TYPED_GET, &[recv, index])?
+        };
     }
     Ok(true)
 }
@@ -410,15 +499,34 @@ pub(in crate::record) fn typed_array_at(
     load(rec, kind, ty, at).map(Some)
 }
 
+/// Proves `key` remains absent in the receiver's own property storage.
+pub(super) fn guard_own_absent(rec: &mut Recorder, receiver: IrRef, object: Value, key: Value) -> RecResult<bool> {
+    if access::runtime(rec).type_of(object).layout().has_dict() {
+        return access::unshadowed_inline(rec, receiver, object, key);
+    }
+    let own = rec.emit(IrOp::FLOAD, IrType::VAL, receiver.0, Field::JsTaExpandos as u16)?;
+    if typed_array::existing_expandos(access::runtime(rec), object).is_some() {
+        let map = rec.emit(IrOp::UNBOX, IrType::DICT.guarded(), own.0, 0)?;
+        let key = rec.kobj(key)?;
+        let found = helpers::call(rec, helpers::DICT_LOOKUP, &[map, key])?;
+        let missing = rec.kval(Value::MISSING)?;
+        rec.guard(IrOp::EQ, found, missing)?;
+    } else {
+        let undefined = rec.kval(Value::UNDEFINED)?;
+        rec.guard(IrOp::EQ, own, undefined)?;
+    }
+    Ok(true)
+}
+
 /// A typed array of any kind whose elements a trace can address: fixed-length and in bounds.
-fn addressable(object: &Value) -> Option<&JsTypedArray> {
+pub(super) fn addressable(object: &Value) -> Option<&JsTypedArray> {
     buffers::typed_array(object).filter(|array| fixed_length(array.flags()) && array.byte_span().is_some())
 }
 
 /// The first element and the element count of the [`addressable`] `array`'s view `receiver`,
 /// whose class (fixing the kind) the caller guarded: its flags and live bounds are guarded,
 /// leaving views that went out of bounds to the interpreter.
-fn view(rec: &mut Recorder, array: &JsTypedArray, receiver: IrRef) -> RecResult<(IrRef, IrRef)> {
+pub(super) fn view(rec: &mut Recorder, array: &JsTypedArray, receiver: IrRef) -> RecResult<(IrRef, IrRef)> {
     guard_flags(rec, receiver, array.flags())?;
     elements(rec, receiver)
 }
@@ -460,6 +568,25 @@ pub(in crate::record) fn index_of_line(rec: &mut Recorder, slot: usize, offset: 
         }
     };
     helpers::call(rec, members::JS_INDEX_OF_LINE, &[first, bytes, offset]).map(Some)
+}
+
+/// Hashes a fixed view's guarded live byte span with an immediate seed.
+pub(in crate::record) fn hash_view(rec: &mut Recorder, slot: usize, seed: IrRef) -> RecResult<Option<IrRef>> {
+    let object = rec.value(slot);
+    let Some(array) = addressable(&object) else { return Ok(None) };
+    let receiver = typed_receiver(rec, slot, object)?;
+    let (first, count) = view(rec, array, receiver)?;
+    let cell = rec.emit(IrOp::FLOAD, IrType::PTR, receiver.0, Field::JsTaCell as u16)?;
+    let bytes = match array.kind().shift() {
+        0 => count,
+        shift => {
+            let shift = rec.ki64(i64::from(shift))?;
+            rec.emit(IrOp::BSHL, IrType::I64, count.0, shift.0)?
+        }
+    };
+    let digest = helpers::call(rec, helpers::natives::JS_HASH_BYTES, &[cell, first, bytes, seed])?;
+    rec.emit(IrOp::USE, IrType::NIL, receiver.0, 0)?;
+    Ok(Some(digest))
 }
 
 /// `R[A] = R[B][key]` for a typed array `object` and a Number key.

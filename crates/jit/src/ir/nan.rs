@@ -207,11 +207,11 @@ pub fn uses(
                     IrOp::BOX | IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::F32PACK => {
                         FltUse::Canonical
                     }
-                    IrOp::XSTORE => FltUse::Raw,
+                    IrOp::XSTORE | IrOp::BSWAP => FltUse::Raw,
                     op if op.is_compare() || op.predicate().is_some() => FltUse::Numeric,
                     IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::DIV | IrOp::NEG | IrOp::ABS
                     | IrOp::MIN | IrOp::MAX | IrOp::FPMATH | IrOp::MULERR | IrOp::FSQRT2
-                    | IrOp::FHI | IrOp::CONV | IrOp::PHI | IrOp::USE | IrOp::RENAME => {
+                    | IrOp::FHI | IrOp::CONV | IrOp::FTOI32 | IrOp::PHI | IrOp::USE | IrOp::RENAME => {
                         FltUse::Numeric
                     }
                     _ => return Err(format!("{} of a flt has no NaN payload rule", op.name())),

@@ -15,7 +15,7 @@ use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, call, nativ
 
 use super::element::{relative_index, to_index};
 use super::{
-    BUFFER_FOREIGN, BUFFER_PENDING, BUFFER_READONLY, BUFFER_RESIZABLE, BUFFER_SHARED, BackingCell,
+    BUFFER_FOREIGN, BUFFER_PENDING, BUFFER_READONLY, BUFFER_REBINDABLE, BUFFER_RESIZABLE, BUFFER_SHARED, BackingCell,
     CellLease, JS_ARRAY_BUFFER_TYPE, JS_SHARED_ARRAY_BUFFER_TYPE, JsArrayBuffer, alloc_zeroed,
     array_buffer, array_buffer_from_python, data_view, new_array_buffer, new_cell, owned_buffer,
     realloc_storage, typed_array,
@@ -68,7 +68,7 @@ static METHODS: &[MethodDef] = &[
     method("transfer", transfer),
     method("transferToFixedLength", transfer_to_fixed_length),
     method("transferToImmutable", transfer_to_immutable),
-    static_fn("isView", is_view),
+    static_fn("isView", is_view).as_intrinsic(objects::Intrinsic::ByteIsView).with_js_length(1),
     static_fn("fromBuffer", from_buffer),
     MethodDef::method("__repr__", NativeFn::NoArgs(repr)),
     MethodDef::method("__buffer__", NativeFn::OneArg(buffer::dunder_buffer)),
@@ -142,7 +142,9 @@ fn construct_new(rt: &mut Rt, class: Value, args: &[Value], shared: bool) -> PyR
     let class = Gc::<Type>::downcast(class).ok_or_else(|| type_error(rt, "ArrayBuffer.__new__ expects a class"))?;
     let key = if shared { &JS_SHARED_ARRAY_BUFFER_TYPE } else { &JS_ARRAY_BUFFER_TYPE };
     if registered(rt, key)? != class {
-        return new_array_buffer(rt, class, BackingCell::empty(), BUFFER_PENDING | family_flags(shared, false), Value::UNDEFINED);
+        return new_array_buffer(
+            rt, class, BackingCell::empty(), BUFFER_PENDING | BUFFER_REBINDABLE | family_flags(shared, false), Value::UNDEFINED,
+        );
     }
     let (length, max) = constructor_args(rt, args)?;
     owned_buffer(rt, shared, length, max).map(|(value, _)| value)
@@ -161,7 +163,7 @@ fn buffer_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let cell = new_cell(buffer.is_shared(), length, max)
         .ok_or_else(|| range_error(rt, "Array buffer allocation failed"))?;
     buffer.cell.replace(cell);
-    buffer.flags.set(family_flags(buffer.is_shared(), max.is_some()));
+    buffer.flags.set(BUFFER_REBINDABLE | family_flags(buffer.is_shared(), max.is_some()));
     native::sync_external::<JsArrayBuffer>(rt, &this);
     Ok(Value::NONE)
 }

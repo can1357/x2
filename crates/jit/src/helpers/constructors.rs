@@ -13,7 +13,14 @@ super::js_helpers!(constructors;
     /// Constructs an exact JS Error with an explicit virtual-frame stack prefix.
     JS_NEW_ERROR => ("js_new_error", new_error, &[TH, ArgKind::Ptr, VL, VL], IrType::VAL, Effects::ALLOC),
     /// Exact registered typed array, fresh zeroed backing, callback-free primitive length.
-    JS_NEW_TYPED_ARRAY => ("js_new_typed_array", new_typed_array, &[TH, ArgKind::I64, VL, VL], IrType::VAL, Effects::ALLOC),
+    JS_NEW_TYPED_ARRAY => ("js_new_typed_array", new_typed_array,
+        &[TH, ArgKind::I64, ArgKind::Ptr, VL], IrType::VAL, Effects::ALLOC),
+    /// Refills the small typed-array allocation grant and returns a zeroed inline view.
+    JS_ALLOC_INLINE_TYPED_ARRAY => ("js_alloc_inline_typed_array", alloc_inline_typed_array,
+        &[TH, ArgKind::Ptr, ArgKind::I64], IrType::VAL, Effects::ALLOC),
+    /// Refill the size-class grant and make a short inline string for the payload stores.
+    JS_ALLOC_INLINE_JOIN => ("js_alloc_inline_join", alloc_inline_join,
+        &[TH, ArgKind::Ptr, ArgKind::I64], IrType::VAL, Effects::ALLOC),
     /// Strict unmapped arguments captured before a constructor binds its formal parameters.
     JS_ORIGINAL_ARGUMENTS => ("js_original_arguments", original_arguments, &[TH, ArgKind::I64, VL, VL, VL],
         IrType::VAL, super::ALLOC_RAISE),
@@ -55,14 +62,35 @@ unsafe extern "C" fn new_receiver(th: *mut Thread, ctor: Value) -> u64 {
 }
 
 /// # Safety
-/// `th` is the live trace thread; `ctor` and `length` are live across the allocation.
-unsafe extern "C" fn new_typed_array(th: *mut Thread, kind: i64, ctor: Value, length: Value) -> u64 {
+/// `th` is the live trace thread; the recorder guarded `class` for `kind`, and `length` is live.
+unsafe extern "C" fn new_typed_array(th: *mut Thread, kind: i64, class: Gc<Type>, length: Value) -> u64 {
     use vm::js_runtime::buffers::{ElemKind, trace_new_length};
     let kind = ElemKind::from_tag(kind as u8).expect("recorded typed-array kind");
     // SAFETY: this allocating helper publishes its caller.
     let rt = unsafe { runtime(th) };
-    let result = trace_new_length(rt, kind, ctor, length);
+    // SAFETY: the recorder guards the registered native constructor and its versions.
+    let result = unsafe { trace_new_length(rt, kind, class, length) };
     allocated(rt, result)
+}
+
+/// # Safety
+/// `th` is published and `class` is the rooted native constructor of the `NEWTYPED` recipe.
+unsafe extern "C" fn alloc_inline_typed_array(th: *mut Thread, class: Gc<Type>, spec: u64) -> u64 {
+    // SAFETY: the allocating refill publishes its caller and supplies a checked recipe.
+    let rt = unsafe { runtime(th) };
+    // SAFETY: `class` and the recipe are pinned by the allocation instruction.
+    let made = unsafe { vm::js_runtime::buffers::alloc_inline_typed_array(rt, class, spec as u16) };
+    allocated(rt, made)
+}
+
+/// # Safety
+/// `th` is published and `class` is the rooted exact `str` type of the allocation.
+unsafe extern "C" fn alloc_inline_join(th: *mut Thread, class: Gc<Type>, spec: u64) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    if class != rt.ty(objects::BuiltinType::Str) { return Value::MISSING.to_bits(); }
+    let made = objects::string::alloc_inline_join(rt, spec as u16);
+    allocated(rt, made)
 }
 
 /// # Safety

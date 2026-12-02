@@ -34,7 +34,7 @@ use objects::string::Str;
 use vm::dunder::Operator;
 
 use crate::helpers;
-use crate::ir::ops::{FPM_SQRT, conv_mode};
+use crate::ir::ops::{FPM_SQRT, FPM_TRUNC, conv_mode};
 use crate::ir::{Field, IrOp, IrRef, IrType};
 use crate::record::calls::{self, OperandRef};
 use crate::record::js::bigint::ProductMod;
@@ -174,6 +174,75 @@ pub(super) fn to_int(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
         ),
         _ => Err(Abort("not a number")),
     }
+}
+
+/// JavaScript Number exponentiation, shared by `**` and `Math.pow`.
+pub(super) fn js_pow(rec: &mut Recorder, x: IrRef, y: IrRef, (a, b): (Value, Value)) -> RecResult<IrRef> {
+    let numeric = |v: Value| {
+        if v.is_int() { v.as_int() as f64 }
+        else if v.is_float() { v.as_f64() }
+        else if v.is_undefined() { f64::NAN }
+        else { f64::from(v == Value::TRUE) }
+    };
+    let exponent = rec.ir().const_bits(y).map(Value::from_bits).map(numeric);
+    if exponent == Some(0.0) {
+        return rec.kint(1);
+    }
+    if exponent.is_some_and(f64::is_nan) {
+        return rec.kflt(f64::NAN);
+    }
+    if let Some(power @ (1.0 | 2.0 | 3.0)) = exponent {
+        if rec.ty(x) == IrType::INT && a.is_int()
+            && a.as_int().checked_pow(power as u32).and_then(Value::int).is_some()
+        {
+            // Fitting powers of immediate integers have no rounding or negative zero.
+            let int = IrType::INT.guarded();
+            if power == 1.0 { return Ok(x); }
+            let square = rec.emit(IrOp::MULOV, int, x.0, x.0)?;
+            return if power == 2.0 { Ok(square) } else { rec.emit(IrOp::MULOV, int, x.0, square.0) };
+        }
+        if !numeric(a).is_nan() {
+            let x = to_flt(rec, x)?;
+            rec.guard(IrOp::EQ, x, x)?;
+            if power == 1.0 { return Ok(x); }
+            let square = rec.emit(IrOp::MUL, IrType::FLT, x.0, x.0)?;
+            return if power == 2.0 { Ok(square) } else { rec.emit(IrOp::MUL, IrType::FLT, x.0, square.0) };
+        }
+    }
+
+    let x = to_flt(rec, x)?;
+    let y = to_flt(rec, y)?;
+    let exp = exponent.unwrap_or_else(|| numeric(b));
+    let limit = vm::js_runtime::JS_POW_INTEGER_LIMIT;
+    if numeric(a) >= 0.0 && exp.is_finite() && exp.abs() != 0.5
+        && (!(0.0..=limit).contains(&exp) || exp.trunc() != exp)
+    {
+        let zero = rec.kflt(0.0)?;
+        // A nonnegative base and these exponents never produce a NaN payload to canonicalize.
+        rec.guard(IrOp::GE, x, zero)?;
+        if exponent.is_none() {
+            if exp < 0.0 {
+                let inf = rec.kflt(f64::NEG_INFINITY)?;
+                let root = rec.kflt(-0.5)?;
+                rec.guard(IrOp::LT, y, zero)?;
+                rec.guard(IrOp::GT, y, inf)?;
+                rec.guard(IrOp::NE, y, root)?;
+            } else if exp > limit {
+                let start = rec.kflt(limit)?;
+                let inf = rec.kflt(f64::INFINITY)?;
+                rec.guard(IrOp::GT, y, start)?;
+                rec.guard(IrOp::LT, y, inf)?;
+            } else {
+                let root = rec.kflt(0.5)?;
+                let trunc = rec.emit(IrOp::FPMATH, IrType::FLT, y.0, FPM_TRUNC)?;
+                rec.guard(IrOp::GT, y, zero)?;
+                rec.guard(IrOp::NE, y, trunc)?;
+                rec.guard(IrOp::NE, y, root)?;
+            }
+        }
+        return helpers::call(rec, helpers::natives::JS_POW_LIBM, &[x, y]);
+    }
+    helpers::call(rec, helpers::JS_POW, &[x, y])
 }
 
 /// `r` as a `flt`: itself, or `CONV int→flt` of its `int` form.

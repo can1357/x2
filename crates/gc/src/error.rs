@@ -90,6 +90,11 @@ pub enum VerifyError {
         /// The address referred to.
         target: usize,
     },
+    /// An object certified as a leaf reported an outgoing reference other than its type.
+    LeafHasFields {
+        /// The object.
+        object: usize,
+    },
     /// A precise root reported by the root source is not the start of an allocated object.
     BadRoot {
         /// The address the root points at.
@@ -155,6 +160,10 @@ impl fmt::Display for VerifyError {
                     "object {object:#x} refers to {target:#x}, which is not a live object"
                 )
             }
+            Self::LeafHasFields { object } => {
+                write!(f, "object {object:#x} is marked as a leaf but has traced fields")
+            }
+
             Self::BadRoot { target } => {
                 write!(
                     f,

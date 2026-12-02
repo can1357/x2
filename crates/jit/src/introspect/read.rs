@@ -150,7 +150,7 @@ fn disasm(rt: &mut Rt, data: Value, args: &[Value]) -> Result<Vec<Instruction>, 
     if len == 0 {
         return Ok(Vec::new());
     }
-    if array_buffer(&array.buffer()).is_some_and(|buffer| buffer.is_shared()) {
+    if array_buffer(&array.published_buffer()).is_some_and(|buffer| buffer.is_shared()) {
         // Use the runtime's unordered element reads, not a shared Rust reference into the
         // backing storage, since another agent may write it during disassembly.
         let bytes: Vec<_> = (0..len).map(|i| array.number_at(i).as_int() as u8).collect();

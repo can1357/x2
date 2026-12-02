@@ -1,6 +1,9 @@
 //! Direct trace entries for exact native builtins.
 
 use abi::{Thread, Value};
+use core::slice;
+use objects::string::{self, Str};
+use vm::js_runtime::buffers::{self, ByteDecode, ByteEncode};
 use objects::to_abi;
 use objects::tuple::{self, Tuple};
 use objects::Gc;
@@ -138,6 +141,21 @@ super::js_helpers!(natives;
     /// Pure UTF-16 membership, with no need to compute the offset of a match.
     JS_STR_INCLUDES => ("js_str_includes", str_includes, &[ArgKind::Ptr, ArgKind::Ptr, ArgKind::I64],
         IrType::VAL, Effects::PURE),
+    /// ESC/C1 scan over the immutable contents of an exact string.
+    JS_HAS_ANSI => ("js_has_ansi", has_ansi, &[ArgKind::Ptr], IrType::I64, Effects::PURE),
+    /// Strip ANSI from a guarded string, allocating only when it contains an escape.
+    JS_STRIP_ANSI => ("js_strip_ansi", strip_ansi, &[TH, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
+    /// Bun's default display width of the exact string.
+    JS_STRING_WIDTH => ("js_string_width", string_width, &[ArgKind::Ptr], IrType::I64, Effects::PURE),
+    /// Display width with live literal options; -1 replays a changed or observable option bag.
+    JS_STRING_WIDTH_OPTIONS => ("js_string_width_options", string_width_options, &[TH, ArgKind::Ptr, VL],
+        IrType::I64, Effects::LOAD),
+    /// Seeded Wyhash of an exact string, boxed as a JS BigInt.
+    JS_HASH_STRING => ("js_hash_string", hash_string, &[TH, ArgKind::Ptr, ArgKind::I64],
+        IrType::VAL, ALLOC_RAISE),
+    /// Seeded Wyhash over a guarded view of a live backing cell, boxed as a JS BigInt.
+    JS_HASH_BYTES => ("js_hash_bytes", hash_bytes, &[TH, ArgKind::Ptr, ArgKind::Ptr, ArgKind::I64, ArgKind::I64],
+        IrType::VAL, ALLOC_RAISE.with(Effects::LOAD)),
     /// UTF-16 slice of a rooted primitive with signed relative bounds (without coercion).
     JS_STR_SLICE => ("js_str_slice", str_slice, &[TH, ArgKind::Ptr, ArgKind::I64, ArgKind::I64],
         IrType::VAL, ALLOC_RAISE),
@@ -145,6 +163,15 @@ super::js_helpers!(natives;
     JS_CONCAT2 => ("js_concat2", concat2, &[TH, ArgKind::Ptr, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
     JS_CONCAT3 => ("js_concat3", concat3, &[TH, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
     JS_CONCAT4 => ("js_concat4", concat4, &[TH, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
+    /// Append a small string repeatedly. A blocked or failed batch can be replayed as adds.
+    JS_APPEND_REPEAT => ("js_append_repeat", append_repeat, &[TH, ArgKind::Ptr, ArgKind::Ptr, ArgKind::I64],
+        IrType::VAL, Effects::ALLOC),
+    /// The string has no adjacent surrogate halves stored as separate code points.
+    JS_UTF16_DECODED => ("js_utf16_decoded", utf16_decoded, &[ArgKind::Ptr], IrType::I64, Effects::LOAD),
+    /// Lexicographic order (or just equality) of a concatenation against an exact string.
+    JS_CONCAT_COMPARE => ("js_concat_compare", concat_compare,
+        &[ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::I64],
+        IrType::I64, Effects::LOAD),
     /// A trace-guarded string and an immediate int's digits (`"id" + i`; `i + "px"` when the
     /// flag is nonzero), joined in one allocation.
     JS_CONCAT_INT => ("js_concat_int", concat_int, &[TH, ArgKind::Ptr, ArgKind::I64, ArgKind::I64], IrType::VAL, ALLOC_RAISE),
@@ -154,7 +181,156 @@ super::js_helpers!(natives;
     /// store invalidates the result, but the scan cannot change or borrow the backing layout.
     BUFFER_INDEX_I32 => ("buffer_index_i32", buffer_index_i32,
         &[ArgKind::Ptr, ArgKind::I64, ArgKind::I64, ArgKind::I64, ArgKind::I64], IrType::I64, Effects::LOAD),
+    /// Lexicographic order of two guarded byte spans.
+    JS_BYTE_COMPARE => ("js_byte_compare", byte_compare,
+        &[ArgKind::Ptr, ArgKind::I64, ArgKind::Ptr, ArgKind::I64], IrType::I64, Effects::LOAD),
+    /// Overlap-safe copy from a live source interval into the remaining writable span.
+    JS_BYTE_COPY => ("js_byte_copy", byte_copy,
+        &[ArgKind::Ptr, ArgKind::I64, ArgKind::Ptr, ArgKind::I64, ArgKind::I64, ArgKind::I64], IrType::I64, Effects::STORE),
+    /// Repeat a possibly aliased byte pattern over a writable view.
+    JS_BYTE_FILL => ("js_byte_fill", byte_fill,
+        &[ArgKind::Ptr, ArgKind::I64, ArgKind::Ptr, ArgKind::I64, ArgKind::I64, ArgKind::I64], IrType::NIL, Effects::STORE),
+    /// Forward or reverse substring search over two live byte spans.
+    JS_BYTE_SEARCH => ("js_byte_search", byte_search,
+        &[ArgKind::Ptr, ArgKind::I64, ArgKind::Ptr, ArgKind::I64, ArgKind::I64, ArgKind::I64], IrType::I64, Effects::LOAD),
+    /// Byte search for a guarded ASCII string, whose storage is its UTF-8 bytes.
+    JS_BYTE_SEARCH_ASCII => ("js_byte_search_ascii", byte_search_ascii,
+        &[ArgKind::Ptr, ArgKind::I64, ArgKind::Ptr, ArgKind::I64, ArgKind::I64], IrType::I64, Effects::LOAD),
+    /// Byte search for the UTF-8 bytes of a string, with temporary storage if needed.
+    JS_BYTE_SEARCH_TEXT => ("js_byte_search_text", byte_search_text,
+        &[TH, ArgKind::Ptr, ArgKind::I64, ArgKind::Ptr, ArgKind::I64, ArgKind::I64], IrType::VAL, ALLOC_RAISE.with(Effects::LOAD)),
+    /// UTF-8 byte length of a guarded string, including replacement for lone surrogates.
+    JS_BYTE_UTF8_LEN => ("js_byte_utf8_len", byte_utf8_len,
+        &[ArgKind::Ptr], IrType::I64, Effects::PURE),
+    /// UTF-8-complete prefix length of a guarded byte interval.
+    JS_BYTE_COMPLETE => ("js_byte_complete", byte_complete,
+        &[ArgKind::Ptr, ArgKind::I64, ArgKind::I64, ArgKind::I64], IrType::I64, Effects::LOAD),
+    /// Decodes a guarded byte interval to a string (format and flags in `options`).
+    JS_BYTE_DECODE => ("js_byte_decode", byte_decode,
+        &[TH, ArgKind::Ptr, ArgKind::I64, ArgKind::I64, ArgKind::I64, ArgKind::I64], IrType::VAL, ALLOC_RAISE.with(Effects::LOAD)),
+    /// Encodes a guarded string to a fresh `Uint8Array`.
+    JS_BYTE_ENCODE => ("js_byte_encode", byte_encode,
+        &[TH, ArgKind::Ptr, ArgKind::I64], IrType::VAL, ALLOC_RAISE),
+    /// Encodes a guarded string to the builtin Buffer, declining observable construction.
+    JS_BYTE_ENCODE_BUFFER => ("js_byte_encode_buffer", byte_encode_buffer,
+        &[TH, ArgKind::Ptr, VL], IrType::VAL, ALLOC_RAISE),
+    /// Writes complete UTF-8 scalars to a guarded view and allocates the count pair.
+    JS_BYTE_ENCODE_INTO => ("js_byte_encode_into", byte_encode_into,
+        &[TH, ArgKind::Ptr, ArgKind::Ptr, ArgKind::I64, ArgKind::I64], IrType::VAL, ALLOC_RAISE.with(Effects::STORE)),
+    /// Slice clamped, ordered UTF-16 indices, with no bound coercions.
+    JS_STR_SUBSTRING => ("js_str_substring", str_substring, &[TH, ArgKind::Ptr, ArgKind::I64, ArgKind::I64],
+        IrType::VAL, ALLOC_RAISE),
+    /// Parse the immutable string's valid digit prefix using a primitive radix.
+    JS_PARSE_INT => ("js_parse_int", parse_int, &[ArgKind::Ptr, VL], IrType::VAL, Effects::PURE),
+    /// `SameValue` for boxed operands, including string and `BigInt` content equality.
+    JS_SAME_VALUE => ("js_same_value", same_value, &[VL, VL], IrType::VAL, Effects::PURE),
+    /// The scaled norm of two or three `Number` arguments.
+    JS_HYPOT2 => ("js_hypot2", hypot2, &[ArgKind::F64, ArgKind::F64], IrType::FLT, Effects::PURE),
+    JS_HYPOT3 => ("js_hypot3", hypot3, &[ArgKind::F64, ArgKind::F64, ArgKind::F64], IrType::FLT, Effects::PURE),
+    /// One update to the scaled sum for a variadic `Math.hypot`.
+    JS_HYPOT_STEP => ("js_hypot_step", hypot_step, &[ArgKind::F64, ArgKind::F64, ArgKind::F64],
+        IrType::FLT, Effects::PURE),
+    /// The platform power function when the trace has ruled out JavaScript's special cases.
+    JS_POW_LIBM => ("js_pow_libm", vm::js_runtime::js_pow_libm,
+        &[ArgKind::F64, ArgKind::F64], IrType::FLT, Effects::PURE),
 );
+
+/// # Safety
+/// `data` is a private, live span readable for `len` bytes.
+#[inline]
+const unsafe fn byte_slice<'a>(data: *const u8, len: usize) -> &'a [u8] {
+    // SAFETY: caller contract.
+    unsafe { slice::from_raw_parts(data, len) }
+}
+
+/// # Safety
+/// Both intervals satisfy `byte_slice`.
+unsafe extern "C" fn byte_compare(a: *const u8, n: usize, b: *const u8, m: usize) -> i64 {
+    // SAFETY: the trace guarded both byte views and keeps their owners live.
+    unsafe { buffers::compare_bytes(byte_slice(a, n), byte_slice(b, m)) }
+}
+
+/// # Safety
+/// The destination is writable for `room` bytes and `source` readable for `len` bytes.
+unsafe extern "C" fn byte_copy(out: *mut u8, room: usize, source: *const u8, len: usize, start: i64, end: i64) -> i64 {
+    // SAFETY: recorder guards both spans and computes remaining capacity after clamping.
+    unsafe { buffers::copy_span(out, room, source, len, start, end) }
+}
+
+/// # Safety
+/// The destination is writable for `len` bytes and `pattern` readable for `size` bytes.
+unsafe extern "C" fn byte_fill(out: *mut u8, len: usize, pattern: *const u8, size: usize, start: i64, end: i64) {
+    // SAFETY: the trace guards live spans through the call.
+    unsafe { buffers::fill_bytes(out, len, pattern, size, start, end) };
+}
+
+/// # Safety
+/// Both intervals satisfy `byte_slice`.
+unsafe extern "C" fn byte_search(hay: *const u8, len: usize, needle: *const u8, size: usize, from: i64, reverse: i64) -> i64 {
+    // SAFETY: both guarded intervals are live throughout.
+    unsafe { buffers::search_bytes(byte_slice(hay, len), byte_slice(needle, size), from, reverse != 0) }
+}
+
+/// # Safety
+/// The haystack satisfies `byte_slice`, and `text` is a live exact ASCII string.
+unsafe extern "C" fn byte_search_ascii(hay: *const u8, len: usize, text: Gc<Str>, from: i64, reverse: i64) -> i64 {
+    let needle = string::narrow_units(&text).expect("ASCII string");
+    // SAFETY: the recorder guards the view and roots its owner.
+    buffers::search_bytes(unsafe { byte_slice(hay, len) }, needle, from, reverse != 0)
+}
+
+/// # Safety
+/// The haystack satisfies `byte_slice`, `th` is the running thread, `text` a live exact string.
+unsafe extern "C" fn byte_search_text(
+    th: *mut Thread, hay: *const u8, len: usize, text: Gc<Str>, from: i64, reverse: i64,
+) -> u64 {
+    // SAFETY: the trace owns the thread and roots the haystack and string.
+    let result = unsafe { buffers::search_text(runtime(th), byte_slice(hay, len), text, from, reverse != 0) };
+    to_abi(result.map(|index| Value::int(index).unwrap_or_else(|| Value::from_f64(index as f64))))
+}
+
+extern "C" fn byte_utf8_len(text: Gc<Str>) -> i64 {
+    string::utf8_length(text) as i64
+}
+
+/// # Safety
+/// The byte interval satisfies `byte_slice`.
+unsafe extern "C" fn byte_complete(data: *const u8, len: usize, start: i64, end: i64) -> i64 {
+    // SAFETY: the trace guards and roots the span's owner.
+    buffers::complete_span(unsafe { byte_slice(data, len) }, start, end)
+}
+
+/// # Safety
+/// The interval satisfies `byte_slice`, `th` is the running thread, and the low byte of
+/// `options` is a `ByteDecode` variant supplied by the recorder.
+unsafe extern "C" fn byte_decode(th: *mut Thread, data: *const u8, len: usize, start: i64, end: i64, options: i64) -> u64 {
+    // SAFETY: the recorder supplies the low byte from this enum's discriminant.
+    let format = unsafe { core::mem::transmute::<i64, ByteDecode>(options & 255) };
+    // SAFETY: the trace owns the thread and roots the span's owner through the allocation.
+    to_abi(unsafe { buffers::decode_bytes(runtime(th), byte_slice(data, len), start, end, format, options >> 8) })
+}
+
+/// # Safety
+/// `th` is the running thread, `text` is a live exact string.
+unsafe extern "C" fn byte_encode(th: *mut Thread, text: Gc<Str>, format: ByteEncode) -> u64 {
+    // SAFETY: the trace owns the thread and roots the string.
+    to_abi(buffers::encode_bytes(unsafe { runtime(th) }, text, format))
+}
+
+/// # Safety
+/// `th` is the running thread, `text` is a live exact string.
+unsafe extern "C" fn byte_encode_buffer(th: *mut Thread, text: Gc<Str>, ctor: Value) -> u64 {
+    // SAFETY: the trace owns the thread and roots the string and constructor.
+    to_abi(buffers::encode_buffer(unsafe { runtime(th) }, text, ctor))
+}
+
+/// # Safety
+/// `th` is the running thread, `text` is a live exact string, and the destination is writable
+/// for `len` bytes and remains live through the call.
+unsafe extern "C" fn byte_encode_into(th: *mut Thread, text: Gc<Str>, data: *mut u8, len: usize, offset: usize) -> u64 {
+    // SAFETY: the trace guards and roots the view and string, and owns the thread.
+    to_abi(unsafe { buffers::encode_into(runtime(th), text, data, len, offset) })
+}
 
 /// # Safety
 /// `base` describes `len` readable native i32 words through the call; no guest code runs.
@@ -202,6 +378,36 @@ unsafe extern "C" fn concat3(th: *mut Thread, a: Gc<objects::string::Str>, b: Gc
 unsafe extern "C" fn concat4(th: *mut Thread, a: Gc<objects::string::Str>, b: Gc<objects::string::Str>, c: Gc<objects::string::Str>, d: Gc<objects::string::Str>) -> u64 {
     // SAFETY: caller contract.
     to_abi(objects::format::js_template(unsafe { runtime(th) }, [a, b, c, d]))
+}
+
+/// # Safety
+/// The trace published its state, rooted both exact strings and guarded allocation observers.
+unsafe extern "C" fn append_repeat(
+    th: *mut Thread, left: Gc<objects::string::Str>, piece: Gc<objects::string::Str>, count: i64,
+) -> u64 {
+    // SAFETY: the caller holds the running thread.
+    let rt = unsafe { runtime(th) };
+    if tool_active(rt) { return Value::MISSING.to_bits(); }
+    let Ok(count) = usize::try_from(count) else { return Value::MISSING.to_bits() };
+    match objects::string::try_append_repeated_utf16(rt, left, piece, count) {
+        Some(Ok(joined)) => joined.to_bits(),
+        Some(Err(_)) => {
+            rt.clear_exception();
+            Value::MISSING.to_bits()
+        }
+        None => Value::MISSING.to_bits(),
+    }
+}
+
+extern "C" fn utf16_decoded(text: Gc<objects::string::Str>) -> i64 {
+    i64::from(objects::string::utf16_decoded(text))
+}
+
+extern "C" fn concat_compare(
+    a: Gc<objects::string::Str>, b: Gc<objects::string::Str>, c: Gc<objects::string::Str>,
+    d: Gc<objects::string::Str>, other: Gc<objects::string::Str>, equality: i64,
+) -> i64 {
+    objects::string::compare_concat_utf16(&[a, b, c, d], other, equality != 0) as i64
 }
 
 /// [`JS_RECEIVER_CALL`].
@@ -361,6 +567,38 @@ extern "C" fn str_includes(text: Gc<objects::string::Str>, pattern: Gc<objects::
 unsafe extern "C" fn str_slice(th: *mut Thread, text: Gc<objects::string::Str>, start: i64, end: i64) -> u64 {
     // SAFETY: the allocating call publishes its state; the trace guards the string and bounds.
     to_abi(objects::string::utf16_slice(unsafe { runtime(th) }, text, start, end))
+}
+
+unsafe extern "C" fn str_substring(th: *mut Thread, text: Gc<objects::string::Str>, start: i64, end: i64) -> u64 {
+    // SAFETY: the trace publishes its state before calling the allocating string kernel.
+    to_abi(vm::js_runtime::text_substring(unsafe { runtime(th) }, text, start, end))
+}
+
+extern "C" fn parse_int(text: Gc<objects::string::Str>, radix: Value) -> u64 {
+    let radix = if radix.is_int() {
+        radix.as_int() as i32
+    } else if radix.is_float() {
+        vm::js_runtime::js_to_int32_f64(radix.as_f64())
+    } else {
+        i32::from(radix == Value::TRUE)
+    };
+    vm::js_runtime::parse_int_string(text, radix).to_bits()
+}
+
+extern "C" fn same_value(a: Value, b: Value) -> u64 {
+    Value::from_bool(vm::js_runtime::same_value(a, b)).to_bits()
+}
+
+extern "C" fn hypot2(x: f64, y: f64) -> f64 {
+    vm::js_runtime::hypot2(x, y)
+}
+
+extern "C" fn hypot3(x: f64, y: f64, z: f64) -> f64 {
+    vm::js_runtime::hypot3(x, y, z)
+}
+
+extern "C" fn hypot_step(max: f64, sum: f64, abs: f64) -> f64 {
+    vm::js_runtime::hypot_step(max, sum, abs)
 }
 
 /// [`JS_STR_AFFIX_AT`]. The kernel clamps the positive position at the end.
@@ -545,6 +783,36 @@ unsafe extern "C" fn packed(th: *mut Thread, leaf: JsLeaf, receiver: Value, args
     let rt = unsafe { runtime(th) };
     let args = Gc::<Tuple>::exact(args).expect("JS leaf argument pack");
     to_abi(leaf.run_variadic(rt, receiver, tuple::as_slice(&args)))
+}
+
+extern "C" fn has_ansi(text: Gc<objects::string::Str>) -> i64 {
+    i64::from(vm::js_runtime::has_ansi(text))
+}
+
+unsafe extern "C" fn strip_ansi(th: *mut Thread, text: Gc<objects::string::Str>) -> u64 {
+    // SAFETY: the trace guards and roots the string and publishes the running thread.
+    to_abi(vm::js_runtime::strip_ansi_text(unsafe { runtime(th) }, text))
+}
+
+extern "C" fn string_width(text: Gc<objects::string::Str>) -> i64 {
+    vm::js_runtime::string_columns(text)
+}
+
+unsafe extern "C" fn string_width_options(th: *mut Thread, text: Gc<objects::string::Str>, options: Value) -> i64 {
+    // SAFETY: the trace supplies its running thread, a guarded str and a live option value.
+    vm::js_runtime::literal_string_columns(unsafe { runtime(th) }, text, options)
+}
+
+unsafe extern "C" fn hash_string(th: *mut Thread, text: Gc<objects::string::Str>, seed: u64) -> u64 {
+    // SAFETY: the trace guards and roots the string and publishes the running thread.
+    to_abi(vm::js_runtime::hash_string(unsafe { runtime(th) }, text, seed))
+}
+
+unsafe extern "C" fn hash_bytes(
+    th: *mut Thread, cell: *const vm::js_runtime::buffers::BackingCell, data: *const u8, len: usize, seed: u64,
+) -> u64 {
+    // SAFETY: the trace guards the span's live bounds and roots its view across the helper.
+    to_abi(unsafe { vm::js_runtime::hash_buffer_span(runtime(th), &*cell, data, len, seed) })
 }
 
 unsafe extern "C" fn repeat(th: *mut Thread, text: Gc<objects::string::Str>, count: usize) -> u64 {

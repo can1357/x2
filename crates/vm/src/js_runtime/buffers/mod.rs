@@ -48,6 +48,7 @@ mod typed_array;
 pub(super) use codecs::{base64_text, forgiving_base64_text};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) use codecs::utf8_of;
+pub(super) use codecs::snapshot_bytes;
 
 
 use core::alloc::Layout;
@@ -70,13 +71,20 @@ use objects::native::{self, NativeObject};
 use objects::typeobj::Type;
 use objects::{Gc, PyResult, Rt, object_of};
 
-pub use element::ElemKind;
+pub use atomics::{AtomicOp, atomic_bigint, atomic_bigint_store};
+pub use data_view::method_plan as data_view_method;
+pub use element::{ElemKind, decode as decode_element, float16_bits};
 pub(crate) use shared::SharedStore;
 
 use super::{registered, type_rt};
 pub(crate) use typed_array::builtin_prototype;
 pub use codecs::line_index;
-pub use typed_array::{Search, fill_int_range, search_elements, trace_length_input, trace_new_length};
+pub use codecs::{
+    ByteDecode, ByteEncode, compare_bytes, complete_span, copy_span, decode_bytes, encode_buffer,
+    encode_bytes, encode_into, fill_bytes, is_buffer_encoder_class, search_bytes, search_text,
+};
+pub use typed_array::{Search, fill_int_range, search_elements, trace_constructor_kind, trace_length_input, trace_new_length};
+pub use typed_array::{copy_within_elements, default_copy_species, dense_set_source, set_array_elements, set_elements, slice_elements, subarray_view};
 pub(crate) use typed_array::install_symbols as install_typed_array_symbols;
 use crate::registry::TypeKey;
 
@@ -164,11 +172,16 @@ enum BackingState {
     Detached,
 }
 
+const INLINE_BYTES: usize = size_of::<[u64; 4]>();
+/// `Storage::Inline` tag; the next byte is the capacity for compiled initialization.
+pub const INLINE_TYPED_STORAGE_TAG: u8 = 1;
+
 /// Mutually exclusive owners. Small fixed buffers fit their aligned bytes in
-/// the space otherwise used for storage pointers, inside the pinned Rc.
+/// the space otherwise used for storage pointers.
+#[repr(u8)]
 enum Storage {
     Allocation(Cell<*mut [u8]>),
-    Inline { words: UnsafeCell<[u64; 4]>, length: u8 },
+    Inline { length: u8, words: UnsafeCell<[u64; 4]> } = INLINE_TYPED_STORAGE_TAG,
     External { _pin: Option<Rc<dyn BufferLease>> },
     Shared(Arc<SharedStore>),
 }
@@ -215,6 +228,26 @@ fn alloc_zeroed(len: usize) -> Option<*mut [u8]> {
     (!data.is_null()).then(|| ptr::slice_from_raw_parts_mut(data, len))
 }
 
+/// A private copy of `length` initialized bytes. No zeroing is needed for a separate allocation.
+#[inline]
+unsafe fn copy_cell(source: *const u8, length: usize) -> Option<Rc<BackingCell>> {
+    if length <= INLINE_BYTES {
+        let cell = BackingCell::inline(length as u8);
+        // SAFETY: the caller keeps the source live for `length` bytes; the destination is fresh.
+        unsafe { ptr::copy_nonoverlapping(source, cell.data(), length) };
+        return Some(cell);
+    }
+    let layout = Layout::array::<u8>(length).ok()?;
+    // SAFETY: the layout has a nonzero size.
+    let bytes = unsafe { std::alloc::alloc(layout) };
+    if bytes.is_null() {
+        return None;
+    }
+    // SAFETY: the new allocation and the caller's source have `length` bytes and do not overlap.
+    unsafe { ptr::copy_nonoverlapping(source, bytes, length) };
+    Some(BackingCell::owning(ptr::slice_from_raw_parts_mut(bytes, length), length))
+}
+
 /// Resizes an owned allocation to `capacity`, zeroing new bytes; `None` (with `storage`
 /// still valid and unchanged) when the allocator refuses.
 fn realloc_storage(storage: *mut [u8], capacity: usize) -> Option<*mut [u8]> {
@@ -256,6 +289,11 @@ impl BackingCell {
     pub const STATE_OFFSET: usize = offset_of!(Self, state);
     /// State byte for a live VM-owned backing allocation.
     pub const PRIVATE_STATE: u8 = BackingState::Private as u8;
+    /// Offset of the live export count; a slice is exclusive to the VM only at zero.
+    pub const EXPORT_COUNT_OFFSET: usize = offset_of!(Self, exports) + ExportCounter::ACTIVE_OFFSET;
+
+    /// State byte for a detached cell, including detached empty views.
+    pub const DETACHED_STATE: u8 = BackingState::Detached as u8;
 
     /// A cell owning `storage`, of which `byte_len` bytes are visible.
     fn owning(storage: *mut [u8], byte_len: usize) -> Rc<Self> {
@@ -270,16 +308,22 @@ impl BackingCell {
         })
     }
 
+    #[inline]
     fn inline(length: u8) -> Rc<Self> {
-        debug_assert!(usize::from(length) <= size_of::<[u64; 4]>());
-        Rc::new(Self {
+        Rc::new(Self::inline_bytes(length, [0; 4]))
+    }
+
+    #[inline]
+    fn inline_bytes(length: u8, words: [u64; 4]) -> Self {
+        debug_assert!(usize::from(length) <= INLINE_BYTES);
+        Self {
             data: Cell::new(NonNull::dangling().as_ptr()),
             byte_len: Cell::new(usize::from(length)),
             state: Cell::new(BackingState::Private),
             transfer_pinned: Cell::new(false),
             exports: ExportCounter::new(),
-            storage: Storage::Inline { words: UnsafeCell::new([0; 4]), length },
-        })
+            storage: Storage::Inline { words: UnsafeCell::new(words), length },
+        }
     }
 
     /// A cell over the bytes of `store`, with its current length.
@@ -363,7 +407,8 @@ impl BackingCell {
     }
 
     /// Can this interpreter borrow the live bytes until the next guest call?
-    fn can_compare(&self) -> bool {
+    #[inline]
+    pub(super) fn can_compare(&self) -> bool {
         self.state.get() == BackingState::Private && self.exports.active() == 0
     }
 
@@ -461,10 +506,12 @@ impl Drop for CellLease {
 struct CellRc(Cell<*const BackingCell>);
 
 impl CellRc {
+    #[inline]
     fn new(cell: Rc<BackingCell>) -> Self {
         Self(Cell::new(Self::pinned_raw(cell)))
     }
 
+    #[inline]
     fn pinned_raw(cell: Rc<BackingCell>) -> *const BackingCell {
         // Publish the compiled-code data word only under this strong Rc.
         // While a VM buffer or view exists, the allocation cannot move.
@@ -474,12 +521,15 @@ impl CellRc {
 
     /// The cell. Callers do not keep this borrow across guest code (rule 1): a pending
     /// object's constructor may replace the cell.
-    fn get(&self) -> &BackingCell {
-        // SAFETY: the pointer came from `Rc::into_raw` and this value owns that reference.
+    #[inline]
+    const fn get(&self) -> &BackingCell {
+        // SAFETY: the pointer came from `Rc::into_raw`; this value owns the reference,
+        // or the immutable backing of its traced buffer owns it.
         unsafe { &*self.0.get() }
     }
 
     /// A new strong reference to the cell.
+    #[inline]
     fn rc(&self) -> Rc<BackingCell> {
         let raw = self.0.get();
         // SAFETY: as in `get`; the count is raised before the new owner is made.
@@ -519,8 +569,11 @@ const BUFFER_FOREIGN: u8 = 4;
 const BUFFER_PENDING: u8 = 8;
 /// `JsArrayBuffer` flag: a `SharedArrayBuffer` (never detached; `grow` instead of `resize`).
 const BUFFER_SHARED: u8 = 16;
+/// The buffer was created pending, so a reentrant initializer may still replace its cell.
+const BUFFER_REBINDABLE: u8 = 32;
 
 /// The payload of a JS `ArrayBuffer`.
+#[repr(C)]
 pub struct JsArrayBuffer {
     cell: CellRc,
     flags: Cell<u8>,
@@ -547,6 +600,9 @@ unsafe impl NativeObject for JsArrayBuffer {
 }
 
 impl JsArrayBuffer {
+    /// Offset of the backing-cell pointer from the native payload start, for compiled code.
+    pub const CELL_OFFSET: usize = offset_of!(Self, cell);
+
     /// The shared storage cell.
     pub fn cell(&self) -> Rc<BackingCell> {
         self.cell.rc()
@@ -609,6 +665,7 @@ pub fn builtin_array_buffer<'a>(rt: &Rt, value: &'a Value) -> Option<&'a JsArray
 }
 
 /// Allocates an `ArrayBuffer` of class `class` over `cell`.
+#[inline]
 fn new_array_buffer(rt: &mut Rt, class: Gc<Type>, cell: Rc<BackingCell>, flags: u8, owner: Value) -> PyResult<Value> {
     // A host may wrap even an originally VM-owned cell. All its aliases (including
     // previously constructed views) must agree that its bytes are no longer private.
@@ -633,27 +690,27 @@ fn owned_array_buffer(rt: &mut Rt, len: usize, max: Option<usize>) -> PyResult<(
 /// A fresh zeroed owned `ArrayBuffer`, or `SharedArrayBuffer` when `shared`, of `len` bytes
 /// (resizable or growable up to `max` when given).
 fn owned_buffer(rt: &mut Rt, shared: bool, len: usize, max: Option<usize>) -> PyResult<(Value, Rc<BackingCell>)> {
-    try_owned_buffer(rt, shared, len, max)?
-        .ok_or_else(|| super::range_error(rt, "Array buffer allocation failed"))
+    let cell = new_cell(shared, len, max).ok_or_else(|| super::range_error(rt, "Array buffer allocation failed"))?;
+    publish_owned_buffer(rt, cell, shared, max.is_some())
 }
 
-/// As `owned_buffer`, declining without an exception if the byte allocation fails. A trace
-/// can then replay construction at its original call site (including inlined frames).
-fn try_owned_buffer(rt: &mut Rt, shared: bool, len: usize, max: Option<usize>) -> PyResult<Option<(Value, Rc<BackingCell>)>> {
-    let Some(cell) = new_cell(shared, len, max) else { return Ok(None) };
+/// Publishes a JS buffer over initialized, owned storage.
+#[inline]
+fn publish_owned_buffer(rt: &mut Rt, cell: Rc<BackingCell>, shared: bool, resizable: bool) -> PyResult<(Value, Rc<BackingCell>)> {
     let class = registered(rt, if shared { &JS_SHARED_ARRAY_BUFFER_TYPE } else { &JS_ARRAY_BUFFER_TYPE })?;
-    let flags = (if max.is_some() { BUFFER_RESIZABLE } else { 0 }) | if shared { BUFFER_SHARED } else { 0 };
+    let flags = (if resizable { BUFFER_RESIZABLE } else { 0 }) | if shared { BUFFER_SHARED } else { 0 };
     let value = new_array_buffer(rt, class, Rc::clone(&cell), flags, Value::UNDEFINED)?;
-    Ok(Some((value, cell)))
+    Ok((value, cell))
 }
 
 /// The zeroed storage of a fresh buffer of `len` bytes (resizable or growable up to `max`):
 /// owned, or a new [`SharedStore`] when `shared`.
+#[inline]
 fn new_cell(shared: bool, len: usize, max: Option<usize>) -> Option<Rc<BackingCell>> {
     if shared {
         return Some(BackingCell::shared(Arc::new(SharedStore::new(len, max)?)));
     }
-    if max.is_none() && (1..=size_of::<[u64; 4]>()).contains(&len) {
+    if max.is_none() && (1..=INLINE_BYTES).contains(&len) {
         return Some(BackingCell::inline(len as u8));
     }
     Some(BackingCell::owning(alloc_zeroed(max.unwrap_or(len))?, len))
@@ -779,7 +836,7 @@ pub fn array_buffer_from_python(rt: &mut Rt, exporter: Value) -> PyResult<Value>
 // Views (typed arrays and DataView).
 // ---------------------------------------------------------------------------------------
 
-/// View flag: the view tracks the length of a resizable buffer (compiled traces bail).
+/// View flag: the view tracks the length of a resizable buffer.
 pub const VIEW_LENGTH_TRACKING: u8 = 1;
 /// View flag: the buffer is readonly; JS writes raise (compiled traces bail).
 pub const VIEW_READONLY: u8 = 2;
@@ -791,11 +848,12 @@ pub const VIEW_PROTOTYPE: u8 = 8;
 
 /// The fields shared by typed arrays and `DataView`, at the offsets compiled traces use:
 /// `cell` 0, `byte_offset` 8, `length` 16, `byte_end` 24, `kind` 32, `flags` 33,
-/// `buffer` 40. All but `buffer`'s barrier-guarded store are written once, when the
-/// object's base constructor runs.
+/// `buffer` 40. The base constructor sets geometry; promotion only changes the
+/// backing pointer and the traced `buffer` edge.
 #[repr(C)]
 struct ViewCore {
-    cell: CellRc,
+    /// `Drop` releases this handle only for a view holding a strong Rust reference.
+    cell: core::mem::ManuallyDrop<CellRc>,
     byte_offset: Cell<usize>,
     /// Element count (bytes for a `DataView`) of a fixed-length view; 0 when tracking.
     length: Cell<usize>,
@@ -803,6 +861,8 @@ struct ViewCore {
     byte_end: Cell<usize>,
     kind: u8,
     flags: Cell<u8>,
+    /// Other views use either their own inline bytes or the cell of their traced buffer.
+    owns_cell: bool,
     buffer: Cell<Value>,
 }
 
@@ -817,32 +877,70 @@ struct ViewPlan {
 }
 
 impl ViewCore {
+    #[inline]
     fn new(kind: u8, shift: u32, plan: ViewPlan) -> Self {
         let (length, byte_end, flags) = Self::geometry(shift, &plan);
         Self {
-            cell: CellRc::new(plan.cell),
+            cell: core::mem::ManuallyDrop::new(CellRc::new(plan.cell)),
             byte_offset: Cell::new(plan.byte_offset),
             length: Cell::new(length),
             byte_end: Cell::new(byte_end),
             kind,
             flags: Cell::new(flags),
+            owns_cell: true,
             buffer: Cell::new(plan.buffer),
+        }
+    }
+
+    /// A view over a published buffer that owns this cell.
+    ///
+    /// # Safety
+    /// `plan.buffer` permanently holds a strong reference to `plan.cell`.
+    #[inline]
+    unsafe fn borrowed(kind: u8, shift: u32, plan: &ViewPlan) -> Self {
+        let (length, byte_end, flags) = Self::geometry(shift, plan);
+        Self {
+            cell: core::mem::ManuallyDrop::new(CellRc(Cell::new(Rc::as_ptr(&plan.cell)))),
+            byte_offset: Cell::new(plan.byte_offset),
+            length: Cell::new(length),
+            byte_end: Cell::new(byte_end),
+            kind,
+            flags: Cell::new(flags),
+            owns_cell: false,
+            buffer: Cell::new(plan.buffer),
+        }
+    }
+
+    /// A fixed view whose bytes live in the enclosing GC allocation until promotion.
+    #[inline]
+    const fn inline(kind: u8, count: usize, bytes: usize) -> Self {
+        Self {
+            cell: core::mem::ManuallyDrop::new(CellRc(Cell::new(ptr::null()))),
+            byte_offset: Cell::new(0),
+            length: Cell::new(count),
+            byte_end: Cell::new(bytes),
+            kind,
+            flags: Cell::new(0),
+            owns_cell: false,
+            buffer: Cell::new(Value::UNDEFINED),
         }
     }
 
     fn pending(kind: u8) -> Self {
         Self {
-            cell: CellRc::new(BackingCell::empty()),
+            cell: core::mem::ManuallyDrop::new(CellRc::new(BackingCell::empty())),
             byte_offset: Cell::new(0),
             length: Cell::new(0),
             byte_end: Cell::new(0),
             kind,
             flags: Cell::new(VIEW_PENDING),
+            owns_cell: true,
             buffer: Cell::new(Value::UNDEFINED),
         }
     }
 
     /// `(length, byte_end, flags)` of a plan.
+    #[inline]
     fn geometry(shift: u32, plan: &ViewPlan) -> (usize, usize, u8) {
         let (length, byte_end, mut flags) = match plan.length {
             Some(length) => (length, plan.byte_offset + (length << shift), 0),
@@ -864,6 +962,7 @@ impl ViewCore {
         self.byte_offset.set(plan.byte_offset);
         self.length.set(length);
         self.byte_end.set(byte_end);
+        debug_assert!(self.owns_cell);
         self.cell.replace(plan.cell);
         self.flags.set(flags);
     }
@@ -872,11 +971,19 @@ impl ViewCore {
         self.flags.get() & VIEW_PENDING != 0
     }
 
-    fn is_readonly(&self) -> bool {
+    /// A private backing residing in the view's own non-moving allocation.
+    #[inline]
+    const fn is_inline(&self) -> bool {
+        !self.owns_cell && self.buffer.get().is_undefined()
+    }
+
+    #[inline]
+    const fn is_readonly(&self) -> bool {
         self.flags.get() & VIEW_READONLY != 0
     }
 
-    fn is_tracking(&self) -> bool {
+    #[inline]
+    const fn is_tracking(&self) -> bool {
         self.flags.get() & VIEW_LENGTH_TRACKING != 0
     }
 
@@ -912,6 +1019,15 @@ impl ViewCore {
     }
 }
 
+impl Drop for ViewCore {
+    fn drop(&mut self) {
+        if self.owns_cell {
+            // SAFETY: only the owning representation holds a strong reference.
+            unsafe { core::mem::ManuallyDrop::drop(&mut self.cell) };
+        }
+    }
+}
+
 /// The payload of a typed array (every `ElemKind`; the class fixes the kind).
 #[repr(C)]
 pub struct JsTypedArray {
@@ -933,6 +1049,136 @@ const _: () = {
     assert!(offset_of!(ViewCore, buffer) == 40);
 };
 
+/// The same view prefix, with a fixed backing in its immovable GC allocation.
+// Keep the prefix first: code addressing either payload uses the same offsets.
+#[repr(C)]
+struct JsInlineTypedArray {
+    view: JsTypedArray,
+    backing: BackingCell,
+}
+
+// SAFETY: `view` traces the two inline Values. Inline storage owns no Rust allocation;
+// after promotion the view only borrows a cell through its traced buffer.
+unsafe impl NativeObject for JsInlineTypedArray {
+    fn trace(&self, tracer: &mut Tracer) {
+        self.view.trace(tracer);
+    }
+}
+
+/// The fixed-width recipe of a small typed array after its `GcHeader`.
+pub struct InlineTypedArrayLayout {
+    /// Each initialized payload word, including the two self-relative pointer offsets.
+    pub words: [u64; INLINE_TYPED_ARRAY_WORDS],
+    /// The word index of the pointer to the in-object backing cell.
+    pub cell: usize,
+    /// The word index of the backing cell's pointer to its in-object bytes.
+    pub data: usize,
+}
+
+const INLINE_TYPED_ARRAY_SIZE: usize = size_of::<native::Native>() + size_of::<JsInlineTypedArray>();
+const INLINE_TYPED_BACKING_OFFSET: usize = size_of::<native::Native>() + offset_of!(JsInlineTypedArray, backing);
+
+/// Object-relative length word in the backing cell of an inline typed array.
+pub const INLINE_TYPED_BYTE_LENGTH: usize = INLINE_TYPED_BACKING_OFFSET + offset_of!(BackingCell, byte_len);
+
+/// Object-relative storage tag and capacity word of an inline typed array.
+pub const INLINE_TYPED_STORAGE: usize = INLINE_TYPED_BACKING_OFFSET + offset_of!(BackingCell, storage);
+
+/// Number of payload words in a GC-inline typed array, including its native operations.
+pub const INLINE_TYPED_ARRAY_WORDS: usize = (INLINE_TYPED_ARRAY_SIZE - abi::GcHeader::SIZE) / 8;
+
+const _: () = {
+    assert!(align_of::<JsInlineTypedArray>() <= align_of::<native::Native>());
+    assert!(INLINE_TYPED_ARRAY_SIZE.is_multiple_of(8));
+    // With repr(u8), the inline variant is a C-layout struct of (tag, length, words).
+    assert!(size_of::<Storage>() == 8 + INLINE_BYTES);
+};
+
+/// The largest element count that fits in a GC-inline view of `kind`.
+pub const fn inline_typed_array_max(kind: ElemKind) -> usize {
+    INLINE_BYTES >> kind.shift()
+}
+
+/// Encodes a kind and a constant element count for a small zeroed view.
+pub const fn inline_typed_array_spec(kind: ElemKind, count: usize) -> Option<u16> {
+    if count <= inline_typed_array_max(kind) {
+        Some(((kind as u16) << 8) | count as u16)
+    } else {
+        None
+    }
+}
+
+fn inline_typed_array_parts(spec: u16) -> Option<(ElemKind, usize)> {
+    let kind = ElemKind::from_tag((spec >> 8) as u8)?;
+    let count = usize::from(spec as u8);
+    inline_typed_array_spec(kind, count).map(|_| (kind, count))
+}
+
+/// The payload of a zero-filled GC-inline view, ready for generated code to initialize.
+pub fn inline_typed_array_layout(spec: u16) -> Option<InlineTypedArrayLayout> {
+    let (kind, count) = inline_typed_array_parts(spec)?;
+    let bytes = count << kind.shift();
+    const NATIVE: usize = size_of::<native::Native>();
+    const VIEW: usize = NATIVE + offset_of!(JsInlineTypedArray, view) + offset_of!(JsTypedArray, core);
+    const BACKING: usize = INLINE_TYPED_BACKING_OFFSET;
+    const STORAGE: usize = INLINE_TYPED_STORAGE;
+    const fn word(offset: usize) -> usize {
+        assert!(offset >= abi::GcHeader::SIZE && offset.is_multiple_of(8));
+        (offset - abi::GcHeader::SIZE) / 8
+    }
+    let mut words = [0; INLINE_TYPED_ARRAY_WORDS];
+    let cell = word(VIEW + offset_of!(ViewCore, cell));
+    let data = word(BACKING + offset_of!(BackingCell, data));
+    words[word(native::Native::OPERATIONS_OFFSET)] = native::operations_word::<JsInlineTypedArray>() as u64;
+    words[cell] = BACKING as u64;
+    words[word(VIEW + offset_of!(ViewCore, length))] = count as u64;
+    words[word(VIEW + offset_of!(ViewCore, byte_end))] = bytes as u64;
+    words[word(VIEW + offset_of!(ViewCore, kind))] = kind as u64;
+    words[word(VIEW + offset_of!(ViewCore, buffer))] = Value::UNDEFINED.to_bits();
+    words[word(NATIVE + offset_of!(JsTypedArray, expandos))] = Value::UNDEFINED.to_bits();
+    words[data] = (STORAGE + 8) as u64;
+    words[word(INLINE_TYPED_BYTE_LENGTH)] = bytes as u64;
+    debug_assert_eq!(BackingCell::PRIVATE_STATE, 0);
+    words[word(STORAGE)] = u64::from_ne_bytes([INLINE_TYPED_STORAGE_TAG, bytes as u8, 0, 0, 0, 0, 0, 0]);
+    Some(InlineTypedArrayLayout { words, cell, data })
+}
+
+/// Allocates a zeroed GC-inline view for a refill or exit.
+///
+/// # Safety
+/// `class` is the recorded native typed-array class for the encoded kind in `spec`.
+///
+/// # Errors
+/// A malformed recipe or allocation failure.
+#[inline]
+pub unsafe fn alloc_inline_typed_array(rt: &mut Rt, class: Gc<Type>, spec: u16) -> PyResult<Value> {
+    let Some((kind, count)) = inline_typed_array_parts(spec) else {
+        return Err(rt.raise(objects::Exc::SystemError, "invalid inline typed-array allocation"));
+    };
+    JsInlineTypedArray::alloc(rt, class, kind, count, [0; 4])
+}
+
+impl JsInlineTypedArray {
+    #[inline]
+    fn alloc(rt: &mut Rt, class: Gc<Type>, kind: ElemKind, count: usize, words: [u64; 4]) -> PyResult<Value> {
+        let bytes = count << kind.shift();
+        let payload = Self {
+            view: JsTypedArray::with_core(ViewCore::inline(kind as u8, count, bytes)),
+            backing: BackingCell::inline_bytes(bytes as u8, words),
+        };
+        // SAFETY: both GC edges are inline, and inline bytes need no release. Promotion
+        // changes the borrowed pointer and its GC edge, but never adds a Rust resource.
+        let value = unsafe { native::alloc_uninit_unreleased_direct(rt, class, payload) }?;
+        // SAFETY: allocation succeeded, the payload is initialized and its address cannot
+        // move. No safepoint separates publication from pinning the interior pointers.
+        let array = unsafe { native::get_unchecked::<Self>(&value) };
+        let backing = &array.backing;
+        backing.data.set(backing.data());
+        array.view.core.cell.0.set(ptr::from_ref(backing));
+        Ok(value)
+    }
+}
+
 // SAFETY: both GC edges (`buffer`, `expandos`) are traced and stored under a barrier once
 // published; dropping releases only the Rust cell reference.
 unsafe impl NativeObject for JsTypedArray {
@@ -940,16 +1186,28 @@ unsafe impl NativeObject for JsTypedArray {
         tracer.value(self.core.buffer.get());
         tracer.value(self.expandos.get());
     }
+
+    fn external_bytes(&self) -> usize {
+        if self.core.buffer.get().is_undefined() && !self.core.is_pending() {
+            self.core.cell.get().capacity()
+        } else {
+            0
+        }
+    }
 }
 
 impl JsTypedArray {
     /// Object-relative kind discriminant, guarded after checking the native payload brand.
     pub const KIND_OFFSET: usize = size_of::<native::Native>() + offset_of!(ViewCore, kind);
 
+    /// Object-relative offset of the canonical buffer (undefined before publication).
+    pub const BUFFER_OFFSET: usize = size_of::<native::Native>() + offset_of!(ViewCore, buffer);
+
     /// Payload-relative offset of the expando `Value`, for a compiled method lookup.
     pub const EXPANDOS_OFFSET: usize = offset_of!(Self, expandos);
 
-    fn with_core(core: ViewCore) -> Self {
+    #[inline]
+    const fn with_core(core: ViewCore) -> Self {
         Self { core, expandos: Cell::new(Value::UNDEFINED) }
     }
 
@@ -1096,9 +1354,51 @@ impl JsTypedArray {
         self.core.flags.set(self.core.flags.get() | VIEW_PROTOTYPE);
     }
 
-    /// The `ArrayBuffer` (`undefined` while pending).
-    pub fn buffer(&self) -> Value {
+    /// Whether both views currently name the same backing cell.
+    pub fn shares_backing(&self, other: &Self) -> bool {
+        self.core.cell.0.get() == other.core.cell.0.get()
+    }
+
+    /// The already published `ArrayBuffer` (`undefined` for pending or private storage).
+    pub const fn published_buffer(&self) -> Value {
         self.core.buffer.get()
+    }
+
+    /// The canonical `ArrayBuffer`, published on first exposure.
+    /// Pending subclass views still return `undefined`.
+    ///
+    /// # Errors
+    /// Allocation failures.
+    #[inline]
+    pub fn buffer(&self, rt: &mut Rt, owner: Value) -> PyResult<Value> {
+        let buffer = self.published_buffer();
+        if !buffer.is_undefined() || self.core.is_pending() {
+            return Ok(buffer);
+        }
+        let class = registered(rt, &JS_ARRAY_BUFFER_TYPE)?;
+        let inline = self.core.is_inline();
+        let cell = if inline {
+            let backing = self.core.cell.get();
+            // SAFETY: an unpublished inline view has live fixed bytes, with no aliases
+            // outside this object. Copy before any allocating call can expose a pointer.
+            unsafe { copy_cell(backing.data.get(), backing.byte_len()) }
+                .ok_or_else(|| super::range_error(rt, "Array buffer allocation failed"))?
+        } else {
+            self.core.cell.rc()
+        };
+        let backing = Rc::as_ptr(&cell);
+        let buffer = new_array_buffer(rt, class, cell, 0, Value::UNDEFINED)?;
+        if let Some(object) = object_of(owner) {
+            rt.barrier_object(object);
+        }
+        self.core.buffer.set(buffer);
+        if inline {
+            self.core.cell.0.set(backing);
+        } else {
+            // From publication on, the buffer accounts for the bytes (including detach).
+            native::sync_external::<JsTypedArray>(rt, &owner);
+        }
+        Ok(buffer)
     }
 
     /// `byteOffset` (0 when out of bounds).
@@ -1118,9 +1418,8 @@ impl JsTypedArray {
         self.core.bounds(self.kind().shift())
     }
 
-    /// The first byte's address and the byte length while in bounds, for natives that lend the
-    /// bytes to the OS until they are replaced (a socket's `onread` buffer, as Node lends it to
-    /// libuv); `None` once detached or out of bounds.
+    /// The first byte's address and the byte length while in bounds. Borrow only until the
+    /// next guest call; callers retaining the address must first promote with `pin_view`.
     pub fn byte_span(&self) -> Option<(*mut u8, usize)> {
         let shift = self.kind().shift();
         self.core.bounds(shift).map(|(data, count)| (data, count << shift))
@@ -1139,7 +1438,7 @@ impl JsTypedArray {
     /// runs. Read the cell bound to this view, not its buffer object's (possibly rebound)
     /// cell. Pending views and pre-initialization buffer cells are never private.
     #[inline]
-    pub(super) fn private_comparison_span(&self) -> Option<(*mut u8, usize)> {
+    pub fn private_comparison_span(&self) -> Option<(*mut u8, usize)> {
         let cell = self.core.cell.get();
         if !cell.can_compare() {
             return None;
@@ -1201,11 +1500,57 @@ impl JsTypedArray {
     }
 }
 
+enum TypedArrayPayload {
+    Ordinary,
+    Inline,
+}
+
+impl TypedArrayPayload {
+    #[inline]
+    fn of(id: core::any::TypeId) -> Option<Self> {
+        use core::any::TypeId;
+        if id == TypeId::of::<JsTypedArray>() {
+            Some(Self::Ordinary)
+        } else if id == TypeId::of::<JsInlineTypedArray>() {
+            Some(Self::Inline)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether a native payload has the JS typed-array brand, regardless of backing layout.
+#[inline]
+pub(super) fn is_typed_array_payload(id: core::any::TypeId) -> bool {
+    TypedArrayPayload::of(id).is_some()
+}
+
 /// The typed array payload of `value`, if it is one (any kind, any subclass). Element
 /// access on such a value takes precedence over every property and prototype lookup.
 #[inline(always)]
 pub fn typed_array(value: &Value) -> Option<&JsTypedArray> {
-    native::get::<JsTypedArray>(value)
+    let native = Gc::<native::Native>::downcast(*value)?;
+    let layout = TypedArrayPayload::of(native.payload_type()?)?;
+    // SAFETY: the published type id identifies the initialized payload of this live Native.
+    Some(unsafe {
+        match layout {
+            TypedArrayPayload::Ordinary => native::get_unchecked::<JsTypedArray>(value),
+            TypedArrayPayload::Inline => &native::get_unchecked::<JsInlineTypedArray>(value).view,
+        }
+    })
+}
+
+/// Promotes private inline bytes before a raw pointer can outlive a synchronous borrow.
+///
+/// # Errors
+/// Allocation failures on first promotion.
+pub(crate) fn pin_view(rt: &mut Rt, value: Value) -> PyResult<()> {
+    if let Some(array) = typed_array(&value)
+        && array.core.is_inline()
+    {
+        array.buffer(rt, value)?;
+    }
+    Ok(())
 }
 
 /// Keeps an input buffer attached across guest callbacks. Its bytes are not borrowed
@@ -1215,14 +1560,15 @@ pub(super) fn with_pinned_byte_source(
     source: Value,
     run: impl FnOnce(&mut Rt, Value) -> PyResult<Value>,
 ) -> PyResult<Value> {
-    let owner = if let Some(view) = typed_array(&source) {
-        view.buffer()
-    } else if let Some(view) = data_view(&source) {
-        view.core.buffer.get()
+    pin_view(rt, source)?;
+    let (cell, resizable) = if let Some(view) = typed_array(&source) {
+        let buffer = view.published_buffer();
+        (view.core.cell.rc(), array_buffer(&buffer).is_some_and(|b| b.has(BUFFER_RESIZABLE)))
     } else {
-        source
+        let owner = data_view(&source).map_or(source, |view| view.core.buffer.get());
+        let Some(buffer) = array_buffer(&owner) else { return run(rt, source) };
+        (buffer.cell(), buffer.has(BUFFER_RESIZABLE))
     };
-    let Some(buffer) = array_buffer(&owner) else { return run(rt, source); };
     struct Pin {
         cell: Rc<BackingCell>,
         was_pinned: bool,
@@ -1232,10 +1578,9 @@ pub(super) fn with_pinned_byte_source(
             self.cell.transfer_pinned.set(self.was_pinned);
         }
     }
-    let cell = buffer.cell();
     let was_pinned = cell.transfer_pinned.replace(true);
     let _pin = Pin { cell, was_pinned };
-    if buffer.has(BUFFER_RESIZABLE) {
+    if resizable {
         let bytes = owned_byte_source(rt, source)?;
         return abi::rooted(rt, 1, |rt, roots| {
             let snapshot = uint8_from_vec(rt, bytes)?;
@@ -1263,7 +1608,22 @@ unsafe impl NativeObject for JsDataView {
     }
 }
 
+const _: () = assert!(align_of::<JsDataView>() <= 8 && offset_of!(JsDataView, core) == 0);
+
 impl JsDataView {
+    /// The offset of the expando slot from the payload start, used by compiled method loads.
+    pub const EXPANDOS_OFFSET: usize = offset_of!(Self, expandos);
+
+    /// The view's flags, including length tracking and read-only storage.
+    pub const fn flags(&self) -> u8 {
+        self.core.flags.get()
+    }
+
+    /// The current in-bounds byte length, or `None` when detached or out of bounds.
+    pub fn byte_length(&self) -> Option<usize> {
+        self.core.bounds(0).map(|(_, length)| length)
+    }
+
     fn with_core(core: ViewCore) -> Self {
         Self { core, expandos: Cell::new(Value::UNDEFINED) }
     }
@@ -1316,23 +1676,43 @@ pub(crate) struct ViewParts {
     pub length: Option<usize>,
 }
 
-/// The parts of a view: `None` when `value` is no typed array or `DataView`, `Some(None)`
-/// when it is out of bounds (detached or shrunk) or not yet constructed.
-pub(crate) fn view_parts(value: &Value) -> Option<Option<ViewParts>> {
-    let (core, kind) = if let Some(array) = typed_array(value) {
-        (&array.core, Some(array.kind()))
+/// Whether `value` is a view over a `SharedArrayBuffer`.
+pub(crate) fn is_shared_view(value: &Value) -> bool {
+    let buffer = if let Some(array) = typed_array(value) {
+        array.published_buffer()
+    } else if let Some(view) = data_view(value) {
+        view.core.buffer.get()
     } else {
-        (&data_view(value)?.core, None)
+        return false;
+    };
+    array_buffer(&buffer).is_some_and(JsArrayBuffer::is_shared)
+}
+
+/// The parts of a view, with the canonical buffer published. `None` when `value` is no
+/// typed array or `DataView`, `Some(None)` when out of bounds or not yet constructed.
+#[expect(clippy::option_option, reason = "a non-view is distinct from an out-of-bounds view")]
+pub(crate) fn view_parts(rt: &mut Rt, value: Value) -> PyResult<Option<Option<ViewParts>>> {
+    let array = typed_array(&value);
+    let (core, kind) = if let Some(array) = array {
+        (&array.core, Some(array.kind()))
+    } else if let Some(view) = data_view(&value) {
+        (&view.core, None)
+    } else {
+        return Ok(None);
     };
     if core.is_pending() || core.bounds(kind.map_or(0, ElemKind::shift)).is_none() {
-        return Some(None);
+        return Ok(Some(None));
     }
-    Some(Some(ViewParts {
-        buffer: core.buffer.get(),
+    let buffer = match array {
+        Some(array) => array.buffer(rt, value)?,
+        None => core.buffer.get(),
+    };
+    Ok(Some(Some(ViewParts {
+        buffer,
         kind,
         byte_offset: core.byte_offset.get(),
         length: (!core.is_tracking()).then(|| core.length.get()),
-    }))
+    })))
 }
 
 /// A fresh owned copy of the `ArrayBuffer` (or `SharedArrayBuffer`) `value` with the same
@@ -1424,21 +1804,66 @@ pub(crate) fn transfer_array_buffer(rt: &mut Rt, value: Value) -> PyResult<Value
     array_buffer::transfer_whole(rt, value)
 }
 
+/// Keeps a synchronous byte borrow alive without promoting inline bytes.
+pub(super) struct BytePin(BytePinBacking);
+
+enum BytePinBacking {
+    Rust(Rc<BackingCell>),
+    Inline { owner: Value, cell: *const BackingCell },
+}
+
+impl core::ops::Deref for BytePin {
+    type Target = BackingCell;
+
+    fn deref(&self) -> &BackingCell {
+        match &self.0 {
+            BytePinBacking::Rust(cell) => cell,
+            BytePinBacking::Inline { cell, .. } => {
+                // SAFETY: the cell lives inside the rooted, non-moving owner and is
+                // only used while the borrow runs no guest code.
+                unsafe { &**cell }
+            }
+        }
+    }
+}
+
+impl Drop for BytePin {
+    fn drop(&mut self) {
+        if let BytePinBacking::Inline { owner, .. } = &self.0 {
+            // Keep the owner visible to conservative native roots until the borrow ends.
+            core::hint::black_box(*owner);
+        }
+    }
+}
+
+type JsByteSpan = (BytePin, *mut u8, usize, bool);
+
 /// The live bytes of any JS buffer object (an `ArrayBuffer`, typed array or `DataView`):
 /// the cell (keeping the storage alive), the first byte, the length and whether JS may
 /// write. `None` for other values; `Some(None)` when the object is detached/out of bounds.
-fn js_bytes(value: &Value) -> Option<Option<(Rc<BackingCell>, *mut u8, usize, bool)>> {
+#[inline]
+#[expect(clippy::option_option, reason = "a non-buffer is distinct from a detached or out-of-bounds buffer")]
+pub(super) fn js_bytes(value: &Value) -> Option<Option<JsByteSpan>> {
     if let Some(array) = typed_array(value) {
         let shift = array.kind().shift();
-        return Some(array.span().map(|(data, count)| (array.core.cell.rc(), data, count << shift, !array.core.is_readonly())));
+        return Some(array.span().map(|(data, count)| {
+            let pin = if array.core.is_inline() {
+                BytePinBacking::Inline { owner: *value, cell: array.core.cell.0.get() }
+            } else {
+                BytePinBacking::Rust(array.core.cell.rc())
+            };
+            (BytePin(pin), data, count << shift, !array.core.is_readonly())
+        }));
     }
     if let Some(view) = data_view(value) {
-        return Some(view.core.bounds(0).map(|(data, len)| (view.core.cell.rc(), data, len, !view.core.is_readonly())));
+        return Some(view.core.bounds(0).map(|(data, len)| {
+            (BytePin(BytePinBacking::Rust(view.core.cell.rc())), data, len, !view.core.is_readonly())
+        }));
     }
     if let Some(buffer) = array_buffer(value) {
         let cell = buffer.cell.rc();
         let writable = !buffer.is_readonly();
-        return Some(cell.live_span().map(|(data, len)| (cell, data, len, writable)));
+        return Some(cell.live_span().map(|(data, len)| (BytePin(BytePinBacking::Rust(cell)), data, len, writable)));
     }
     None
 }

@@ -103,6 +103,12 @@ pub unsafe fn CALL(st: &mut St, o: impl Operands) -> Ctl {
     }
     if owner.has_flags(CodeFlags::JS)
         // SAFETY: the X word is fetched and the window verified.
+        && let Some(ctl) = unsafe { enter_function_adapter(st, o, callee, false) }
+    {
+        return ctl;
+    }
+    if owner.has_flags(CodeFlags::JS)
+        // SAFETY: the X word is fetched and the window verified.
         && let Some(ctl) = unsafe { enter_js_loose(st, o, callee) }
     {
         return ctl;
@@ -188,16 +194,56 @@ unsafe fn enter_js_loose(st: &mut St, o: impl Operands, callee: Value) -> Option
 }
 
 
-/// The original Function.prototype.call on an exact user function has the same
-/// argument window as an explicit reference call. The resolved native (not its name)
-/// determines whether to bypass it.
+/// Enter a simple JS target reached through an exact call or apply adapter.
+/// Apply's guard picks sources with no observable reads, as the recorder does.
+///
+/// # Safety
+/// The X word is fetched. `method` tells whether B is the `receiver/NO_SELF` slot.
 #[inline]
-unsafe fn enter_function_call(st: &mut St, o: impl Operands, callee: Value, target: Value) -> Option<Ctl> {
-    if !target.is_func() || !matches!(descr::native_entry(callee), Some(NativeEntry::Bound { def, .. })
-        if def.intrinsic == Some(Intrinsic::JsFunctionCall)) {
+unsafe fn enter_function_adapter(st: &mut St, o: impl Operands, callee: Value, method: bool) -> Option<Ctl> {
+    if !callee.is_obj() { return None; }
+    // SAFETY: B is in a verified method window, or holds the first plain argument.
+    let staged = if method || o.c() != 0 { unsafe { st.r(o.b()) } } else { return None; };
+    let has_self = method && !staged.is_no_self();
+    let skip = usize::from(method && !has_self);
+    let count = o.c() + usize::from(has_self);
+    if count == 0 { return None; }
+    let first = o.b() + skip;
+    // SAFETY: count > 0 proves the effective window begins with the target.
+    let target = if skip == 0 { staged } else { unsafe { st.r(first) } };
+    let function = Gc::<Function>::exact(target)?;
+    let Some(NativeEntry::Bound { def, .. }) = descr::native_entry(callee) else { return None };
+    if has_self && def.intrinsic == Some(Intrinsic::JsFunctionCall) {
+        // SAFETY: this method adapter's window starts with its call target.
+        return unsafe { enter_js_reference(st, o, count) };
+    }
+    if def.intrinsic != Some(Intrinsic::JsFunctionApply) {
         return None;
     }
-    unsafe { enter_js_reference(st, o, 1 + o.c()) }
+    let (shift, params) = function.reference_window()?;
+    // SAFETY: the running thread is live. Reads from the verified window happen before reuse.
+    let vm = unsafe { VmThread::from_thread(st.th) };
+    if vm.tracing_active() || st.base.wrapping_add(o.b() + params) > vm.rt.th.stack_end {
+        return None;
+    }
+    // SAFETY: only the verified portion of the window is read.
+    let arg = |i| if i < count { unsafe { st.r(first + i) } } else { Value::UNDEFINED };
+    let this = arg(1);
+    let source = js_runtime::apply::ApplySource::of(&mut vm.rt, arg(2), def.js_receiver)?;
+    // SAFETY: the verified call reserves the header before B and room was checked above.
+    let ctl = unsafe { frame::enter_py(st, o, o.a(), o.b(), params, target) };
+    if ctl == Ctl::Next {
+        let has_this = shift == 1;
+        // SAFETY: `enter_py` established the frame with `params` slots. Direct source reads
+        // do not invoke guest code, allocate, or move the argument storage.
+        let rt = unsafe { Rt::from_thread(st.th) };
+        for i in 0..params {
+            let value = if has_this && i == 0 { this } else { source.get(rt, i - usize::from(has_this)) };
+            // SAFETY: this parameter slot is in the entered frame.
+            unsafe { st.w(i, value) };
+        }
+    }
+    Some(ctl)
 }
 
 /// `CALL_KW`: the call site's immutable keyword tuple names the final arguments.
@@ -279,7 +325,8 @@ pub unsafe fn CALL_METHOD(st: &mut St, o: impl Operands) -> Ctl {
             receiver_type,
         )
     };
-    if let Some(ctl) = unsafe { enter_function_call(st, o, callee, st.r(o.b())) } {
+    // SAFETY: the X word is fetched and the method window was verified.
+    if let Some(ctl) = unsafe { enter_function_adapter(st, o, callee, true) } {
         return ctl;
     }
     if o.c() <= 1 && js_runtime::is_generator_next(callee)
@@ -1814,6 +1861,10 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         let index = st.fetch().bits() as usize;
         (call_site(st, index), st.r(o.b() - 2))
     };
+    // SAFETY: the X word is fetched and the plain argument window was verified.
+    if let Some(ctl) = unsafe { enter_function_adapter(st, o, callee, false) } {
+        return ctl;
+    }
     // SAFETY: the code owns the record.
     let cache = unsafe { *site };
     // The JS plans below are tested in their own `aux` branches, cold for Python's calls.
@@ -2549,7 +2600,8 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: the live code owns the record.
     let cache = unsafe { *site };
     let aux = cache.aux;
-    if let Some(ctl) = unsafe { enter_function_call(st, o, callee, receiver) } {
+    // SAFETY: the X word is fetched and the method window was verified.
+    if let Some(ctl) = unsafe { enter_function_adapter(st, o, callee, true) } {
         return ctl;
     }
     if likely(callee == cache.cached) {

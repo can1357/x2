@@ -1409,7 +1409,7 @@ impl<'a> Cx<'a> {
         })
     }
 
-    /// `ENTER`, the function-scope cells, `RESUME`.
+    /// `ENTER`, the function-scope cells, `RESUME`, and the ordinary `this` binding.
     fn prologue(&mut self, func: FuncId, first_line: u32, module: bool) {
         let t = self.t;
         let scope = &t.funcs[func];
@@ -1420,6 +1420,13 @@ impl<'a> Cx<'a> {
         };
         self.e().set_location(location);
         self.e().ad(Op::ENTER, (), ());
+        // Bind once, before parameter defaults or a capturing arrow can see `this`.
+        // Functions that never use the receiver have no binding and emit nothing here.
+        let sloppy_this = scope.this_binding.filter(|_| !self.unit().strict);
+        if !scope.is_resumable() && let Some(binding) = sloppy_this {
+            let slot = Reg::new(t.bindings[binding].slot);
+            self.bind_sloppy_this(slot);
+        }
         let keep = scope
             .this_binding
             .iter()
@@ -1437,7 +1444,17 @@ impl<'a> Cx<'a> {
             let sent = self.alloc();
             self.e().ad(Op::RESUME, sent, Flags(RESUME_START));
             self.free_reg(sent);
+            if let Some(binding) = sloppy_this {
+                let receiver = self.load_binding(binding);
+                self.bind_sloppy_this(receiver.reg);
+                self.store_binding(binding, receiver.reg);
+                self.free(receiver);
+            }
         }
+    }
+
+    fn bind_sloppy_this(&mut self, slot: Reg) {
+        self.e().abc(Op::JS_UNARY, slot, slot, Flags(compiler::opflags::JS_UNARY_SLOPPY_THIS));
     }
 
     fn body(&mut self, func: FuncId, body: Body<'a>) {

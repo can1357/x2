@@ -13,6 +13,8 @@
 //! `require` and the other wrapper names themselves (`commonjs`).
 
 mod class_prototype;
+/// Packed apply sources shared by call dispatch and trace recording.
+pub mod apply;
 mod arguments;
 mod array_props;
 pub(crate) mod asyncfn;
@@ -100,6 +102,8 @@ mod color;
 mod js_error;
 mod native_entry;
 mod runtime_native;
+mod html;
+pub use html::escape_html_string;
 mod wyhash;
 mod path_normalize;
 mod units;
@@ -140,14 +144,21 @@ pub use bigint::{js_bigint_binary, js_bigint_binop, js_bigint_operator, js_bigin
 pub(crate) use collections::CollectionMethod;
 pub(crate) use host::on_thread_exit;
 pub(crate) use open_class::build as build_open_class;
+pub use globals::{
+    RANDOM_BITS, RANDOM_SHIFTS, hypot2, hypot3, hypot_step, parse_int_decimal_radix, parse_int_string,
+};
+pub use properties::same_value;
+pub use protos::text_substring;
 pub use ops_helpers::{
     canonical_index, has_instance_override, instance_of_function_fast, instance_of_type, set_index,
     js_abstract_eq, js_binop_slow, js_compare_lt, js_get_elem_slow, js_get_prop_slow,
-    js_load_method_slow, js_pow, js_set_elem_slow, js_strict_eq, js_to_int32,
+    js_load_method_slow, js_pow, js_pow_libm, js_set_elem_slow, js_strict_eq, js_to_int32, JS_POW_INTEGER_LIMIT,
     js_to_int32_f64, js_to_number, js_to_string, js_to_uint32, js_truthy, js_typeof, typeof_spelling,
     js_unary_slow, uses_python_methods,
 };
 pub use ops_helpers::{js_concat_number, js_concat_primitive};
+pub use intl::{has_ansi, literal_string_columns, literal_width_options, string_columns, strip_ansi_text};
+pub use wyhash::{hash_buffer_span, hash_string};
 
 pub use bigint::js_bigint_compare;
 pub use class_prototype::{
@@ -771,6 +782,12 @@ pub(crate) fn str_is(text: Gc<Str>, lit: &str) -> bool {
 /// The UTF-16 code units of a string.
 pub(crate) fn utf16_units(text: Gc<Str>) -> Vec<u16> {
     let mut units = Vec::with_capacity(string::len(text));
+    append_utf16_units(text, &mut units);
+    units
+}
+
+/// Appends a string's UTF-16 code units without allocating an intermediate string.
+fn append_utf16_units(text: Gc<Str>, units: &mut Vec<u16>) {
     for cp in string::code_points(text) {
         if cp > 0xFFFF {
             let v = cp - 0x1_0000;
@@ -780,7 +797,6 @@ pub(crate) fn utf16_units(text: Gc<Str>) -> Vec<u16> {
             units.push(u16::try_from(cp).unwrap_or(0xFFFD));
         }
     }
-    units
 }
 
 /// A string from UTF-16 code units: valid pairs combine, lone surrogates stay code points.
@@ -1183,13 +1199,27 @@ pub(super) fn materialize_function_prototype(rt: &mut Rt, ctor: Value) -> PyResu
     })
 }
 
-/// Whether a constructor's result replaces the new object (`return obj` in a constructor).
-fn is_js_object(value: Value) -> bool {
+/// Whether `value` is an ECMAScript object rather than a primitive.
+#[inline]
+pub fn is_js_object(value: Value) -> bool {
     value.is_heap()
         && !value.is_str()
         && !value.is_bigint()
         && bigint::integer(value).is_none()
         && !symbols::is_symbol_value(value)
+}
+
+/// Binds a non-strict function's receiver; `global` is the callee realm's global object.
+///
+/// # Errors
+/// A primitive wrapper allocation may fail.
+#[inline]
+pub fn bind_sloppy_this(rt: &mut Rt, receiver: Value, global: Value) -> PyResult<Value> {
+    if receiver.is_none() || receiver.is_undefined() {
+        Ok(global)
+    } else {
+        globals::to_object(rt, receiver)
+    }
 }
 
 fn js_readonly(rt: &mut Rt, _: Value) -> PyResult<Value> {

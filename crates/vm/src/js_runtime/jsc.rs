@@ -87,15 +87,15 @@ static TRIP_NEXT_ENTRY: NativeSig = NativeSig {
 
 static GET_RANDOM_SEED: NativeSig = NativeSig {
     entry: get_random_seed_typed as *const (),
-    thread: false,
+    thread: true,
     args: &[],
     ret: SigRet::U32,
-    effects: SigEffects::READS.union(SigEffects::WRITES),
+    effects: SigEffects::READS,
 };
 
 static SET_RANDOM_SEED: NativeSig = NativeSig {
     entry: set_random_seed_typed as *const (),
-    thread: false,
+    thread: true,
     args: &[SigArg::U32],
     ret: SigRet::Void,
     effects: SigEffects::WRITES,
@@ -261,23 +261,29 @@ extern "C" fn trip_next_entry_typed(value: Value) -> bool {
     trip(value)
 }
 
-fn get_random_seed(_: &mut Rt, _: Value) -> PyResult<Value> {
-    Ok(number_value(f64::from(globals::random_seed())))
+fn get_random_seed(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    Ok(number_value(f64::from(rt.shared().js_random_seed)))
 }
 
-extern "C" fn get_random_seed_typed() -> u32 {
-    globals::random_seed()
+#[inline]
+const extern "C" fn get_random_seed_typed(th: *mut Thread) -> u32 {
+    // SAFETY: the trace or baseline caller holds the GIL for this live thread.
+    unsafe { VmThread::from_thread_ref(th) }.rt.shared().js_random_seed
 }
 
-fn set_random_seed(_: &mut Rt, _: Value, seed: Value) -> PyResult<Value> {
+fn set_random_seed(rt: &mut Rt, _: Value, seed: Value) -> PyResult<Value> {
     let seed = if seed.is_int() { seed.as_int() as u32 } else { 0 };
-    globals::set_random_seed(seed);
+    globals::set_random_seed(rt, seed);
     Ok(Value::UNDEFINED)
 }
 
-extern "C" fn set_random_seed_typed(seed: u32) {
-    globals::set_random_seed(seed);
+#[inline]
+extern "C" fn set_random_seed_typed(th: *mut Thread, seed: u32) {
+    // SAFETY: the trace or baseline caller holds the GIL for this live thread.
+    let vm = unsafe { VmThread::from_thread(th) };
+    globals::set_random_seed(&mut vm.rt, seed);
 }
+
 
 fn start(vm: &mut VmThread, interval: Value) -> PyResult<Value> {
     let micros = if interval.is_int() {

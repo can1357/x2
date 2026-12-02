@@ -232,6 +232,8 @@ pub(crate) enum MathLeaf {
     Max,
     /// `Math.imul(x, y)`.
     Imul,
+    /// `Math.sign(x)`.
+    Sign,
 }
 
 impl MathLeaf {
@@ -250,6 +252,7 @@ impl MathLeaf {
             ("min", 2) => Self::Min,
             ("max", 2) => Self::Max,
             ("imul", 2) => Self::Imul,
+            ("sign", 1) => Self::Sign,
             _ => return None,
         })
     }
@@ -266,6 +269,7 @@ impl MathLeaf {
             7 => Self::Min,
             8 => Self::Max,
             9 => Self::Imul,
+            10 => Self::Sign,
             _ => return None,
         })
     }
@@ -300,6 +304,8 @@ impl MathLeaf {
             Self::Abs if x.is_int() => Some(int_value(x.as_int().abs())),
             Self::Abs => Some(Value::from_f64(number(x)?.abs())),
             Self::Sqrt => Some(Value::from_f64(number(x)?.sqrt())),
+            Self::Sign if x.is_int() => Some(int_value(x.as_int().signum())),
+            Self::Sign => Some(globals::sign_number(number(x)?)),
             Self::Min | Self::Max => {
                 let max = self == Self::Max;
                 if x.is_int() && y.is_int() {
@@ -356,6 +362,8 @@ pub enum CompiledLeaf {
     Min,
     /// `Math.max(x, y)`.
     Max,
+    /// `Math.sign(x)`.
+    Sign,
 }
 
 impl CompiledLeaf {
@@ -380,6 +388,7 @@ impl CompiledLeaf {
             MathLeaf::Sqrt => Self::Sqrt,
             MathLeaf::Min => Self::Min,
             MathLeaf::Max => Self::Max,
+            MathLeaf::Sign => Self::Sign,
             MathLeaf::Imul => return None,
         })
     }
@@ -399,6 +408,7 @@ impl CompiledLeaf {
             Self::Sqrt => MathLeaf::Sqrt as u8,
             Self::Min => MathLeaf::Min as u8,
             Self::Max => MathLeaf::Max as u8,
+            Self::Sign => MathLeaf::Sign as u8,
         })
     }
 

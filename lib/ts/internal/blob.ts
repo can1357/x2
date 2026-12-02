@@ -260,6 +260,12 @@ export function blobBytesSync(blob: BlobInternal): Uint8Array | null {
 	return concatBytes(chunks, blob.size);
 }
 
+/** Synchronous hash input: `undefined` for non-Blobs, `null` for file-backed Blobs. */
+export function hashBlobBytes(value: unknown): Uint8Array | null | undefined {
+	const blob = blobInternal(value);
+	return blob === undefined ? undefined : blobBytesSync(blob);
+}
+
 /** The blob's bytes. The result may share a bytes store's memory: callers must not write to it. */
 export function blobBytes(blob: BlobInternal): Promise<Uint8Array> {
 	const bytes = blobBytesSync(blob);

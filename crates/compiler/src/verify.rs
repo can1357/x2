@@ -537,7 +537,10 @@ fn verify_flags(code: &CodeUnit, ins: &Instruction, value: u32) -> Result<(), Ve
         Op::IMPORT_NAME => value & IMPORT_MODE_MASK != IMPORT_MODE_MASK,
         Op::JS_BINOP => value <= JS_OP_MAX || value == JS_OP_PREPARE_KEY,
         Op::JS_BINOP_K => value & !JS_BINOP_K_LEFT <= JS_OP_MAX,
-        Op::JS_UNARY => value <= JS_UNARY_MAX,
+        Op::JS_UNARY => {
+            value <= JS_UNARY_MAX
+                && (value != crate::opflags::JS_UNARY_SLOPPY_THIS || ins.value(0) == ins.value(1))
+        }
         Op::JS_BR_TRUTHY => value <= JS_BR_IF_TRUE,
         Op::JS_BR_CMP => {
             value & !(JS_BR_CMP_MAX | JS_BR_CMP_CONST | JS_BR_CMP_CONST_LEFT) == 0

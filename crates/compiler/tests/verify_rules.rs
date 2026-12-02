@@ -230,12 +230,15 @@ fn js_flags_are_range_checked() {
     );
     rejected(&binop_k(2 * JS_BINOP_K_LEFT), "flags");
 
-    let unary = |flags| unit(&[Ins::abc(Op::JS_UNARY, 0, 1, flags)]);
+    let unary = |flags| unit(&[Ins::abc(Op::JS_UNARY, 0, 0, flags)]);
     pair(
         "flags",
         &unary(JS_UNARY_MAX as u8),
         &unary(JS_UNARY_MAX as u8 + 1),
     );
+    rejected(&unit(&[Ins::abc(
+        Op::JS_UNARY, 0, 1, compiler::opflags::JS_UNARY_SLOPPY_THIS as u8,
+    )]), "flags");
 
     let truthy = |flags| unit(&[Ins::abc(Op::JS_BR_TRUTHY, 0, flags, 0), Ins::x_jump(0)]);
     accepted(&truthy(0));

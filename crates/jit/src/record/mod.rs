@@ -1773,7 +1773,7 @@ impl Recorder {
         if matches!(op, IrOp::ILOAD | IrOp::ALOAD) {
             self.tell_apart(IrIns::new(op, t, op1, op2))?;
         }
-        if op.is_memory_store() || matches!(op, IrOp::CALLS | IrOp::CALLG) {
+        if op.is_memory_store() || op.is_atomic() || matches!(op, IrOp::CALLS | IrOp::CALLG) {
             self.stored = true;
         }
         let keeps = op == IrOp::CALLS

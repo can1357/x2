@@ -10,6 +10,14 @@ const { symbols: s } = dlopen(lib, {
 });
 const bytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
 const p = ptr(bytes);
+const privateBytes = new Uint8Array(16);
+privateBytes[1] = 77;
+const privatePtr = ptr(privateBytes);
+const exposed = new Uint8Array(privateBytes.buffer);
+exposed[1] = 55;
+if (ptr(exposed) !== privatePtr || read.u8(privatePtr, 1) !== 55) {
+  throw new Error("FFI pointer changed after ArrayBuffer publication");
+}
 console.log(typeof p, ptr(bytes, 4) - p, ptr(bytes, 16) - p, ptr(bytes, null) === p, ptr(bytes, 1.9) - p, ptr(new Float64Array(2), 8) > 0);
 const wide = new Uint8Array(4096);
 console.log(ptr(new DataView(wide.buffer, 2)) - ptr(wide), ptr(wide.buffer) === ptr(wide));

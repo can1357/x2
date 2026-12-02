@@ -128,9 +128,54 @@ pub(super) fn record(
     Ok(true)
 }
 
+/// Calls a typed native using values supplied by an unpacked argument list.
+pub(super) fn packed(
+    rec: &mut Recorder,
+    def: &'static MethodDef,
+    owner: Option<Gc<Type>>,
+    args: &[super::apply::Argument],
+) -> RecResult<Option<IrRef>> {
+    let Some(sig) = def.sig else { return Ok(None) };
+    if typed::disabled() || sig.args.len() != args.len() || (exposes_frames(sig) && rec.depth() != 0) {
+        return Ok(None);
+    }
+    let python_ints = def.typed_window.is_some_and(|window| window.python_ints);
+    if !args.iter().zip(sig.args).all(|(arg, &kind)| accepts(arg.0, kind, python_ints)) {
+        return Ok(None);
+    }
+    if let Some(owner) = owner {
+        let Some(&receiver) = args.first() else { return Ok(None) };
+        let class = runtime(rec).type_of(receiver.0);
+        if !descr::receiver_fits(class, owner) {
+            return Ok(None);
+        }
+        let live = receiver.typed(rec, crate::record::value_type(receiver.0))?;
+        if rec.ty(live).base() == IrType::OBJ {
+            guard_type_is(rec, live, class)?;
+        }
+    }
+    let Some(id) = typed::native(def) else { return Ok(None) };
+    let mut refs = [IrRef::NONE; vm::js_runtime::apply::MAX_PACKED_APPLY + 1];
+    for ((slot, arg), &kind) in refs.iter_mut().zip(args).zip(sig.args) {
+        *slot = match kind {
+            SigArg::Value => arg.1,
+            SigArg::Bool => arg.typed(rec, IrType::BOOL)?,
+            SigArg::F64 | SigArg::F32 => {
+                let number = arg.typed(rec, crate::record::value_type(arg.0))?;
+                as_float(rec, number)?
+            }
+            _ => {
+                let number = arg.typed(rec, crate::record::value_type(arg.0))?;
+                integer_argument(rec, number, kind, python_ints)?
+            }
+        };
+    }
+    finish(rec, id, sig, &refs[..args.len()]).map(Some)
+}
+
 /// Whether a call by `sig` lets other code look at the running thread's frames (a callback,
 /// another thread while it releases the GIL), so it is recorded only at inline depth 0.
-pub(super) fn exposes_frames(sig: &objects::NativeSig) -> bool {
+pub(super) const fn exposes_frames(sig: &objects::NativeSig) -> bool {
     sig.effects.contains(SigEffects::CALLBACKS) || sig.effects.contains(SigEffects::YIELDS)
 }
 
@@ -248,38 +293,36 @@ fn argument(rec: &mut Recorder, slot: usize, kind: SigArg, python_ints: bool) ->
             as_float(rec, number)
         }
         _ => {
-            let (low, high) = int_range(kind).unwrap_or((i64::MIN, i64::MAX));
             let number = rec.get(slot)?;
-            let ty = rec.ty(number).base();
-            // `get` guards the observed tag on load/unbox. Don't pass an existing ref
-            // with a different representation to a binding that requires that exact tag.
-            if python_ints && ty != IrType::INT {
-                return Err(Abort("Python native integer argument is not an immediate int"));
-            }
-            let int = if ty == IrType::FLT {
-                rec.emit(
-                    IrOp::CONV,
-                    IrType::INT.guarded(),
-                    number.0,
-                    conv_mode(IrType::FLT, IrType::INT),
-                )?
-            } else {
-                number
-            };
-            let raw = rec.emit(IrOp::CONV, IrType::I64, int.0, conv_mode(IrType::INT, IrType::I64))?;
-            // Every immediate is inside `i64`; narrower and unsigned kinds guard their range.
-            let payload = -(1_i64 << 46)..(1_i64 << 46);
-            if low > payload.start {
-                let bound = rec.ki64(low)?;
-                rec.guard(IrOp::GE, raw, bound)?;
-            }
-            if high < payload.end {
-                let bound = rec.ki64(high)?;
-                rec.guard(IrOp::LE, raw, bound)?;
-            }
-            Ok(raw)
+            integer_argument(rec, number, kind, python_ints)
         }
     }
+}
+
+fn integer_argument(rec: &mut Recorder, number: IrRef, kind: SigArg, python_ints: bool) -> RecResult<IrRef> {
+    let (low, high) = int_range(kind).unwrap_or((i64::MIN, i64::MAX));
+    let ty = rec.ty(number).base();
+    // `get` or the unpacked operand guards the recorded tag. Python bindings
+    // must not take an existing ref with another numeric representation.
+    if python_ints && ty != IrType::INT {
+        return Err(Abort("Python native integer argument is not an immediate int"));
+    }
+    let int = if ty == IrType::FLT {
+        rec.emit(IrOp::CONV, IrType::INT.guarded(), number.0, conv_mode(IrType::FLT, IrType::INT))?
+    } else {
+        number
+    };
+    let raw = rec.emit(IrOp::CONV, IrType::I64, int.0, conv_mode(IrType::INT, IrType::I64))?;
+    let payload = -(1_i64 << 46)..(1_i64 << 46);
+    if low > payload.start {
+        let bound = rec.ki64(low)?;
+        rec.guard(IrOp::GE, raw, bound)?;
+    }
+    if high < payload.end {
+        let bound = rec.ki64(high)?;
+        rec.guard(IrOp::LE, raw, bound)?;
+    }
+    Ok(raw)
 }
 
 #[cfg(test)]

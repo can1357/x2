@@ -675,13 +675,30 @@ impl PayloadRun {
 /// Space for either constructor's fixed words and one trailing item run.
 const JS_DICT_WORDS: usize =
     (objects::dict::Dict::INLINE_VALUES_OFFSET - abi::GcHeader::SIZE) / size_of::<u64>();
-const PAYLOAD_RUNS: usize = if JS_DICT_WORDS > objects::list::LIST_WORDS {
-    JS_DICT_WORDS + 1
-} else {
-    objects::list::LIST_WORDS + 1
+const PAYLOAD_RUNS: usize = {
+    let list_or_dict = if JS_DICT_WORDS > objects::list::LIST_WORDS { JS_DICT_WORDS } else { objects::list::LIST_WORDS };
+    let typed = vm::js_runtime::buffers::INLINE_TYPED_ARRAY_WORDS;
+    if typed > list_or_dict + 1 { typed } else { list_or_dict + 1 }
 };
 
-/// The constants of a small tuple, list, instance or compact dict allocated inline
+fn laid_out_words(payload: &mut [PayloadRun], words: &[u64], relative: impl Fn(usize) -> bool) -> usize {
+    let mut runs = 0;
+    for (index, &word) in words.iter().enumerate() {
+        let relative = relative(index);
+        if runs != 0 && !relative && !payload[runs - 1].relative && payload[runs - 1].word == word {
+            payload[runs - 1].count += 1;
+        } else {
+            payload[runs] = PayloadRun {
+                relative,
+                ..PayloadRun::words(abi::GcHeader::SIZE + 8 * index, 1, word)
+            };
+            runs += 1;
+        }
+    }
+    runs
+}
+
+/// The constants of an object allocated inline from a size-class grant
 /// (jit-ir.md §3.6).
 pub(crate) struct InlineAlloc {
     /// The size class's cursor.
@@ -891,13 +908,39 @@ fn initializes_bigint_payload(ir: &IrBuf, object: IrRef) -> bool {
     false
 }
 
+/// All payload words are written before the first escape, guard or collection point.
+fn initializes_str_join(ir: &IrBuf, alloc: IrRef, words: u16) -> bool {
+    let mut pending = (1_u16 << words) - 1;
+    for r in (alloc.0 + 1..ir.nins().0).map(IrRef) {
+        let ins = ir.ins(r);
+        match ins.op() {
+            IrOp::FSTORE => {
+                let addr = ir.ins(ins.ref1());
+                if addr.op() != IrOp::FREF || addr.ref1() != alloc
+                    || (ir.sink_tags && matches!(ins.r(), RID_SINK | RID_SUNK))
+                {
+                    return false;
+                }
+                let Some(word) = crate::ir::Field::from_u16(addr.op2).and_then(crate::ir::Field::str_join_word) else {
+                    return false;
+                };
+                pending &= !(1 << word);
+                if pending == 0 { return true; }
+            }
+            IrOp::FREF => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// The inline plan of `ins` (jit-ir.md §3.6) when the runtime's allocation data `alloc` is
 /// known and the object fits a small size class: a `NEWTUPLE` of 1 or more items (length,
 /// `None` items), a `NEWCOMPACTDICT` with a prepared literal template and inline values,
 /// a `NEWLIST` of at most `INLINE_MAX` items (the struct `list::fresh_layout`
 /// describes, inline `None` items), or a `NEWOBJ` of an `Instance`-family class without a
 /// finalizer (the header's inline counts, `None` in the bound slots, `UNBOUND` trailing
-/// fields, as `alloc_object` makes it), or a `NEWBIGINT` (from the unreleased cursor).
+/// fields, as `alloc_object` makes it). `NEWBIGINT`, `NEWTYPED` and `NEWSTRJOIN` use the unreleased cursor.
 /// `None`: the helper only.
 /// A tuple, list or compact dict skips `None` fills only for the contiguous prefix
 /// definitely initialized before any observation; the refill helper still constructs
@@ -930,21 +973,7 @@ pub(crate) fn inline_alloc_plan(
         IrOp::NEWLIST => {
             let count = ins.op1;
             let fresh = objects::list::fresh_layout(usize::from(count))?;
-            let mut runs = 0;
-            for (index, &word) in fresh.words.iter().enumerate() {
-                let relative = fresh.items_word == Some(index);
-                if runs != 0 && !relative && !payload[runs - 1].relative
-                    && payload[runs - 1].word == word
-                {
-                    payload[runs - 1].count += 1;
-                } else {
-                    payload[runs] = PayloadRun {
-                        relative,
-                        ..PayloadRun::words(abi::GcHeader::SIZE + 8 * index, 1, word)
-                    };
-                    runs += 1;
-                }
-            }
+            let runs = laid_out_words(&mut payload, &fresh.words, |index| fresh.items_word == Some(index));
             let prefix = initialized_item_prefix(ir, r, count);
             payload[runs] = PayloadRun::words(
                 fresh.items_offset + 8 * usize::from(prefix), count - prefix, none,
@@ -999,6 +1028,39 @@ pub(crate) fn inline_alloc_plan(
             }
             (abi::ObjKind::BigInt, ir.payload(ins.ref1()), objects::int::INLINE_SIZE, 0)
         }
+        IrOp::NEWSTRJOIN if ir.op(ins.ref1()) == IrOp::KOBJ => {
+            use objects::string::{self, Str};
+            let class = objects::Gc::<objects::Type>::downcast(Value::from_bits(ir.const_bits(ins.ref1())?))?;
+            if class.layout().kind != Some(abi::ObjKind::Str) || class.has_flags(objects::TypeFlags::HAS_FINALIZER)
+                || !class.has_flags(objects::TypeFlags::IMMUTABLE)
+                || objects::instance::trailing_fields(class.layout()) != 0
+            {
+                return None;
+            }
+            let (size, state, words) = string::inline_join_layout(ins.op2)?;
+            payload[0] = PayloadRun::words(Str::HASH_OFFSET, 1, u64::MAX);
+            payload[1] = PayloadRun::words(Str::LENGTH_OFFSET, 1, u64::from(ins.op2 & 0xFF));
+            payload[2] = PayloadRun::words(Str::STATE_OFFSET, 1, state);
+            if !initializes_str_join(ir, r, words) {
+                payload[3] = PayloadRun::words(Str::DATA_OFFSET, words, 0);
+            }
+            (abi::ObjKind::Str, ir.payload(ins.ref1()), size, 0)
+        }
+
+        IrOp::NEWTYPED if ir.op(ins.ref1()) == IrOp::KOBJ => {
+            let address = ir.payload(ins.ref1());
+            let header = core::ptr::NonNull::new(core::ptr::with_exposed_provenance_mut::<abi::GcHeader>(address as usize))?;
+            // SAFETY: the recorder supplies the live native class, rooted with the trace.
+            let class = unsafe { objects::Gc::<objects::Type>::from_header(header) };
+            if class.layout().kind != Some(abi::ObjKind::Native) || class.has_flags(objects::TypeFlags::HAS_FINALIZER)
+                || objects::instance::trailing_fields(class.layout()) != 0
+            {
+                return None;
+            }
+            let layout = vm::js_runtime::buffers::inline_typed_array_layout(ins.op2)?;
+            laid_out_words(&mut payload, &layout.words, |index| index == layout.cell || index == layout.data);
+            (abi::ObjKind::Native, address, abi::GcHeader::SIZE + size_of_val(&layout.words), 0)
+        }
         IrOp::NEWOBJ if ir.op(ins.ref1()) == IrOp::KOBJ => {
             let address = ir.payload(ins.ref1());
             let header = core::ptr::NonNull::new(core::ptr::with_exposed_provenance_mut::<
@@ -1043,9 +1105,12 @@ pub(crate) fn inline_alloc_plan(
         class.layout(),
     );
     header[1] |= u64::from(aux) << (8 * (abi::GcHeader::AUX_OFFSET - 8));
-    // An inline integer owns nothing outside the heap: the unreleased cursor, as
-    // `Rt::alloc_unreleased` allocates it.
-    let (cursor, release) = if ins.op() == IrOp::NEWBIGINT {
+    if ins.op() == IrOp::NEWSTRJOIN {
+        header[1] |= u64::from(abi::GcFlags::NO_FIELDS.bits()) << (8 * (abi::GcHeader::GC_OFFSET - 8));
+    }
+
+    // Inline integers, strings and privately backed views own nothing outside the heap.
+    let (cursor, release) = if matches!(ins.op(), IrOp::NEWBIGINT | IrOp::NEWTYPED | IrOp::NEWSTRJOIN) {
         (heap.unreleased_cursor_addr(class), false)
     } else {
         (heap.cursor_addr(class, kind), heap.needs_release(kind))
@@ -1241,7 +1306,7 @@ impl Hoisted {
                     continue;
                 }
                 note(&mut words, plan.header[1], in_loop && costly(plan.header[1]));
-                if !matches!(ins.op(), IrOp::NEWOBJ | IrOp::NEWCELL | IrOp::NEWBIGINT)
+                if !matches!(ins.op(), IrOp::NEWOBJ | IrOp::NEWCELL | IrOp::NEWBIGINT | IrOp::NEWTYPED | IrOp::NEWSTRJOIN)
                     && costly(plan.header[0])
                 {
                     note(&mut words, plan.header[0], in_loop);

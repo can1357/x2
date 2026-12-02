@@ -137,13 +137,17 @@ impl Heap {
             });
         }
         // SAFETY: the header was validated above.
-        tracer.object(unsafe { object.as_ref() }.ty());
+        let header = unsafe { object.as_ref() };
         if let Some(trace) = ops.trace {
             // SAFETY: the object is allocated and of the kind `trace` was registered for.
             unsafe {
                 trace(object, tracer);
             }
         }
+        if header.flags().contains(GcFlags::NO_FIELDS) && !tracer.is_empty() {
+            return Err(VerifyError::LeafHasFields { object: addr });
+        }
+        tracer.object(header.ty());
         let targets: Vec<NonNull<GcHeader>> = tracer.drain().collect();
         for &target in &targets {
             if !self.is_object_start(target) {

@@ -156,6 +156,7 @@ pub(super) fn decode(w: u32, pc: u64) -> Option<Instruction> {
         _ if w & 0xffe0_001f == 0xd420_0000 => {
             Instruction::new("brk", [Operand::UInt(field(w, 5, 16).into())])
         }
+        0xd503_3f5f => Instruction::new("clrex", []),
         _ if w & !0xf00 == 0xd503_30bf => Instruction::new("dmb", [barrier_option(field(w, 8, 4))]),
         _ if w == 0xd503_3fdf => Instruction::new("isb", []),
         _ if w & !0xf00 == 0xd503_30df => {

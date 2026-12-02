@@ -84,6 +84,20 @@ pub enum JsLeaf {
     WeakSetAdd,
     WeakSetHas,
     WeakSetDelete,
+    /// `String.prototype.substring`.
+    StringSubstring,
+    /// The shared global and `Number.parseInt` function.
+    ParseInt,
+    /// `Object.is`.
+    ObjectIs,
+    /// `Math.pow`.
+    Pow,
+    /// `Math.sign`.
+    Sign,
+    /// `Math.hypot`.
+    Hypot,
+    /// `Math.random`.
+    Random,
 }
 
 /// The weak collection a [`JsLeaf::weak`] leaf runs on.
@@ -106,6 +120,10 @@ impl JsLeaf {
         Some(if in_table(globals::MATH_FUNCTIONS) {
             match def.name {
                 "sqrt" => Sqrt,
+                "pow" => Pow,
+                "sign" => Sign,
+                "hypot" => Hypot,
+                "random" => Random,
                 "sin" => Sin,
                 "cos" => Cos,
                 "floor" => Floor,
@@ -120,8 +138,12 @@ impl JsLeaf {
                 "fround" => Fround,
                 _ => return None,
             }
-        } else if in_table(globals::GLOBAL_FUNCTIONS) && def.name == "parseFloat" {
-            ParseFloat
+        } else if in_table(globals::GLOBAL_FUNCTIONS) {
+            match def.name {
+                "parseFloat" => ParseFloat,
+                "parseInt" => ParseInt,
+                _ => return None,
+            }
         } else if in_table(super::proxy::REFLECT_FUNCTIONS) && def.name == "get" {
             ReflectGet
         } else if in_table(super::runtime_native::RUNTIME_FUNCTIONS) && def.name == "deepEquals" {
@@ -130,6 +152,7 @@ impl JsLeaf {
             match def.name {
                 "keys" => ObjectKeys,
                 "hasOwn" => ObjectHasOwn,
+                "is" => ObjectIs,
                 _ => return None,
             }
         } else if in_table(protos::ARRAY_METHODS) {
@@ -164,6 +187,7 @@ impl JsLeaf {
                 "includes" => StringIncludes,
                 "lastIndexOf" => StringLastIndexOf,
                 "slice" => StringSlice,
+                "substring" => StringSubstring,
                 _ => return None,
             }
         } else if in_table(super::regexp::REGEXP_METHODS) && def.name == "test" {
@@ -237,7 +261,7 @@ impl JsLeaf {
     pub const fn takes_positional_this(self) -> bool {
         use JsLeaf::*;
         matches!(self, ArrayPush | ArrayPop | ArrayJoin | ArraySlice | ArrayIndexOf
-            | StringCharCodeAt | StringCodePointAt | StringIndexOf | StringSlice
+            | StringCharCodeAt | StringCodePointAt | StringIndexOf | StringSlice | StringSubstring
             | StringSplit | StringUpper | StringLower | StringPadStart | StringPadEnd | ObjectHasOwnProperty
             | StringCharAt | StringAt | StringMatch | StringReplace | StringLocaleCompare | StringTrim
             | StringIncludes | StringLastIndexOf | ArrayIncludes | ArrayLastIndexOf | ArrayShift | ArrayUnshift)
@@ -315,6 +339,7 @@ impl JsLeaf {
             ArrayShift | ArrayUnshift => Gc::<List>::exact(receiver).is_some_and(|l| l.header().aux() == 0),
             ReflectGet => a0.is_dict() && a1.is_str() && super::own_data(rt, a0, a1).is_some(),
             ParseFloat => a0.is_str(),
+            StringSubstring | ParseInt | ObjectIs | Pow | Sign | Hypot | Random => false,
             ArrayJoin => plain(a0) && dense_list(receiver).is_some_and(|items| {
                 (0..list::len(items)).all(|i| plain(list::item_at(items, i).expect("in bounds")))
             }),

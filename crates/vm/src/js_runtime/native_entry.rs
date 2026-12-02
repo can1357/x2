@@ -7,7 +7,7 @@
 //! arguments, so the trampoline needs no marshalling.
 //!
 //! Lives here rather than beside its users because nothing about it is platform-specific:
-//! `color` and `wyhash` are pure computations registered the same way `internal:spawn`'s and
+//! `color` is a pure computation registered the same way `internal:spawn`'s and
 //! `node:net`'s natives are.
 
 use abi::Value;

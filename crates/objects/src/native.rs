@@ -255,8 +255,42 @@ pub fn alloc<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T) -> PyResult<V
 /// # Safety
 /// `value.trace` reports only `Value`s stored directly in `value`, none held in Rust-owned
 /// containers (heap memory the collector does not scan).
+#[inline]
 pub unsafe fn alloc_direct<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T) -> PyResult<Value> {
     alloc_payload(rt, ty, value)
+}
+
+/// Allocates a native payload whose only resources are inline data and traced heap edges.
+///
+/// # Safety
+/// Edges must be stored inline, as for [`alloc_direct`]. Skipping destruction must remain
+/// valid for the payload throughout its lifetime.
+#[inline]
+pub unsafe fn alloc_unreleased_direct<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T) -> PyResult<Value> {
+    debug_assert_eq!(value.external_bytes(), 0);
+    // SAFETY: the caller guarantees that both the current and all later payloads need no release.
+    let object = unsafe { rt.alloc_unreleased::<Native>(ty, For::<T>::OPERATIONS.content_size)? };
+    Ok(write_payload(rt, object, value, 0))
+}
+
+/// Allocates and publishes a complete inline native payload without pre-clearing it.
+///
+/// # Safety
+/// Edges must be stored inline, as for [`alloc_direct`]. Skipping destruction must remain
+/// valid for the payload throughout its lifetime.
+#[inline]
+pub unsafe fn alloc_uninit_unreleased_direct<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T) -> PyResult<Value> {
+    debug_assert_eq!(value.external_bytes(), 0);
+    // SAFETY: the next step writes the complete payload the native walker reads, then
+    // publishes its operations table. No observer or safepoint intervenes.
+    let object = unsafe { rt.alloc_uninit_unreleased::<Native>(ty, For::<T>::OPERATIONS.content_size)? };
+    Ok(write_payload(rt, object, value, 0))
+}
+
+/// The operation table word for a fully initialized compiled allocation of `T`.
+#[inline]
+pub fn operations_word<T: NativeObject>() -> usize {
+    ptr::from_ref(&For::<T>::OPERATIONS).addr()
 }
 
 /// The payload of `value`, an object already known to hold an initialized `T`, without
@@ -280,6 +314,11 @@ fn alloc_payload<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T) -> PyResu
     // SAFETY: only this frame refers to the object until all its fields are initialized
     // below. No allocating operation intervenes.
     let object = unsafe { rt.alloc_uninit::<Native>(ty, For::<T>::OPERATIONS.content_size)? };
+    Ok(write_payload(rt, object, value, external))
+}
+
+#[inline(always)]
+fn write_payload<T: NativeObject>(rt: &mut Rt, object: Gc<Native>, value: T, external: usize) -> Value {
     let base = object.as_ptr();
     // SAFETY: the allocation includes Native and enough room for an aligned T. Write
     // through raw pointers until every field is initialized, publishing the table last.
@@ -292,7 +331,7 @@ fn alloc_payload<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T) -> PyResu
     if external != 0 {
         rt.heap_mut().note_external_alloc(external);
     }
-    Ok(object.value(rt))
+    object.value(rt)
 }
 
 fn typed<T: NativeObject>(value: Value) -> Option<Gc<Native>> {
