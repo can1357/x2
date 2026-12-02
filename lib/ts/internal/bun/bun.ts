@@ -11,6 +11,7 @@ import * as pyos from "py:os";
 import * as sys from "py:sys";
 import * as thread from "py:_thread";
 import { Buffer } from "node:buffer";
+import { indexOfLine } from "internal:buffer";
 import { randomUUIDv5, randomUUIDv7 } from "internal:crypto/random";
 import { codedError } from "internal:errors";
 import { Archive } from "internal:bun/archive";
@@ -180,7 +181,7 @@ function getMain(): unknown {
 
 export {
 	$, Archive, build, connect, Cookie, CookieMap, CryptoHasher, deepEquals, deflateSync,
-	embeddedFiles, escapeHTML, file, fileURLToPath, Glob, gunzipSync, gzipSync, hash, Image, inflateSync,
+	embeddedFiles, escapeHTML, file, fileURLToPath, Glob, gunzipSync, gzipSync, hash, Image, indexOfLine, inflateSync,
 	JSONL, listen, markdown, nanoseconds, pathToFileURL, plugin, randomUUIDv5, randomUUIDv7,
 	resolveSync, secrets, semver, serve, sha, SHA1, SHA256, spawn, spawnSync, SQL, sql, sql as postgres,
 	stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, wrapAnsi, write,
@@ -222,6 +223,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["gunzipSync", value(true, true, gunzipSync)],
 	["gzipSync", value(true, true, gzipSync)],
 	["hash", value(true, true, hash)],
+	["indexOfLine", value(true, true, indexOfLine)],
 	["inflateSync", value(true, true, inflateSync)],
 	["inspect", value(true, true, inspect)],
 	["isMainThread", value(false, true, isMainThread)],
