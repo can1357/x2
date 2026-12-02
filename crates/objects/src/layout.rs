@@ -299,6 +299,8 @@ pub unsafe fn copy_bytes(source: *const u8, target: *mut u8, count: usize) {
 
 /// Compares two byte ranges of the same `count`; short ones (most strings compared as dict
 /// keys or against one-character constants) with a few fixed-size loads instead of `memcmp`.
+/// Long ranges at the same address are equal without reading them: strings that share their
+/// units (slices and prefixes of one text, compared by `startsWith` or as keys) often are.
 ///
 /// # Safety
 /// Both ranges are readable for `count` bytes.
@@ -328,7 +330,7 @@ pub(crate) unsafe fn equal_bytes(a: *const u8, b: *const u8, count: usize) -> bo
             4..=7 => ends::<u32>(a, b, count),
             8..=15 => ends::<u64>(a, b, count),
             16..=32 => ends::<u128>(a, b, count),
-            _ => slice::from_raw_parts(a, count) == slice::from_raw_parts(b, count),
+            _ => ptr::eq(a, b) || slice::from_raw_parts(a, count) == slice::from_raw_parts(b, count),
         }
     }
 }

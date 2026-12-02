@@ -398,6 +398,38 @@ fn joins_in_front_of_a_wide_accumulation_keep_code_points() {
     runtime.verify_heap();
 }
 
+/// Slices that start at the same unit of one text compare by their lengths alone (equality,
+/// order, `startsWith`/`endsWith`), and like copies of their text.
+#[test]
+fn slices_sharing_their_start_compare_like_copies() {
+    let mut runtime = support::Runtime::new();
+    abi::rooted(&mut *runtime, 8, |rt, slots| {
+        let piece = kib_piece();
+        slots.set(0, text(rt, &piece));
+        accumulate_into(rt, slots, 0, 200);
+        let whole = piece.repeat(201);
+        let latest = Gc::<Str>::exact(slots[1]).expect("exact str");
+        for (at, (start, end)) in [(2, (0, 100_000)), (3, (0, 100_000)), (4, (0, 100_001)), (5, (1, 100_001))] {
+            slots.set(at, string::substring(rt, latest, start, end).expect("slice"));
+        }
+        slots.set(6, text(rt, &whole[..100_000]));
+        let at = |index: usize| Gc::<Str>::exact(slots[index]).expect("exact str");
+        assert_eq!(units_address(slots[2]), units_address(slots[4]), "the slices share their start");
+        assert!(string::eq(at(2), at(3)) && string::eq(at(2), at(6)));
+        assert!(!string::eq(at(2), at(4)) && !string::eq(at(2), at(5)));
+        assert_eq!(string::compare(at(2), at(4)), core::cmp::Ordering::Less);
+        assert_eq!(string::compare(at(4), at(2)), core::cmp::Ordering::Greater);
+        assert_eq!(string::compare(at(2), at(3)), core::cmp::Ordering::Equal);
+        assert_eq!(string::compare(at(4), at(5)), whole[..100_001].cmp(&whole[1..100_001]));
+        assert!(string::utf16_affix(at(4), at(2), 0, false), "a longer slice starts with the shorter");
+        assert!(!string::utf16_affix(at(2), at(4), 0, false));
+        assert!(string::utf16_affix(at(1), at(5), 100_001, true));
+        assert!(string::utf16_affix(at(1), at(2), 0, false) && string::utf16_affix(at(1), at(6), 0, false));
+        assert_eq!(string::hash(rt, at(2)), string::hash(rt, at(6)));
+    });
+    runtime.verify_heap();
+}
+
 #[test]
 fn keyed_source_hash_matches_cpython() {
     // CPython 3.14.6 MAGIC_NUMBER 2b0e0d0a, interpreted little-endian.

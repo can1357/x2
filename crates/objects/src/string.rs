@@ -2016,6 +2016,11 @@ pub fn eq_short(left: Gc<Str>, right: Gc<Str>) -> Option<bool> {
 /// Compare strings in Unicode code-point order without invoking Python.
 pub fn compare(left: Gc<Str>, right: Gc<Str>) -> Ordering {
     if let (Some(a), Some(b)) = (left.narrow(), right.narrow()) {
+        // Strings sharing their first unit (slices and prefixes of one text) agree up to
+        // the shorter one.
+        if ptr::eq(a.as_ptr(), b.as_ptr()) {
+            return a.len().cmp(&b.len());
+        }
         return a.cmp(b);
     }
     code_points(left).cmp(code_points(right))
