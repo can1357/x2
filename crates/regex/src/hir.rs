@@ -282,6 +282,76 @@ impl Hir {
     pub fn optimize(&mut self) {
         let root = core::mem::replace(&mut self.root, Expr::Empty);
         self.root = optimize_expr(root);
+        settle_lazy(&mut self.root);
+    }
+}
+
+/// Largest code point any frontend's atoms test.
+const MAX_CODE_POINT: u32 = 0x10_FFFF;
+
+/// Makes greedy every lazy single-atom repeat (also inside a capture) that the next item of
+/// its concatenation can only follow at the end of the repeat's run: where the subject ends
+/// or holds a character the atom rejects ([`starts_outside`]). Then the lazy repeat's first
+/// successful stop and the greedy one's last are the same single position, so the match and
+/// its captures are unchanged, while a greedy run scans in one loop instead of trying the
+/// continuation after every character (`(.*?)(?:\n|$)` costs one scan, not one attempt per
+/// character).
+fn settle_lazy(expr: &mut Expr) {
+    match expr {
+        Expr::Concat(items) => {
+            items.iter_mut().for_each(settle_lazy);
+            for i in 1..items.len() {
+                let (head, rest) = items.split_at_mut(i);
+                if let Some(Expr::RepeatAtom { atom, greedy, possessive: false, .. }) = lazy_run(&mut head[i - 1])
+                    && !*greedy
+                    && starts_outside(&rest[0], &atom.to_charset(MAX_CODE_POINT))
+                {
+                    *greedy = true;
+                }
+            }
+        }
+        Expr::Alt(items) => items.iter_mut().for_each(settle_lazy),
+        // A JavaScript lookbehind matches right to left: what follows a repeat there is the
+        // item before it. Lookbehinds keep their quantifiers as written.
+        Expr::Capture { body, .. }
+        | Expr::Repeat { body, .. }
+        | Expr::Atomic(body)
+        | Expr::Look { body, behind: false, .. } => settle_lazy(body),
+        Expr::GroupExists { yes, no, .. } => {
+            settle_lazy(yes);
+            settle_lazy(no);
+        }
+        _ => {}
+    }
+}
+
+/// The single-atom repeat `expr` is, directly or as the whole body of (nested) captures.
+fn lazy_run(expr: &mut Expr) -> Option<&mut Expr> {
+    match expr {
+        Expr::RepeatAtom { .. } => Some(expr),
+        Expr::Capture { body, .. } => lazy_run(body),
+        _ => None,
+    }
+}
+
+/// Whether every match of `expr` begins at a position that is the end of the subject or holds
+/// a character outside `run`: never inside a run of `run`'s characters. Conservative.
+fn starts_outside(expr: &Expr, run: &CharSet) -> bool {
+    let outside = |atom: &Atom| atom.to_charset(MAX_CODE_POINT).intersect(run).is_empty();
+    let lacks = |points: &[u32]| points.iter().all(|&point| !run.contains(point));
+    match expr {
+        Expr::Atom(atom) => outside(atom),
+        Expr::Literal(points) => points.first().is_some_and(|&first| !run.contains(first)),
+        Expr::Concat(items) => items.first().is_some_and(|first| starts_outside(first, run)),
+        Expr::Alt(items) => items.iter().all(|item| starts_outside(item, run)),
+        Expr::Capture { body, .. } | Expr::Atomic(body) => starts_outside(body, run),
+        Expr::Look { body, behind: false, negative: false, .. } => starts_outside(body, run),
+        Expr::RepeatAtom { atom, min, .. } => *min > 0 && outside(atom),
+        Expr::Repeat { body, min, .. } => *min > 0 && starts_outside(body, run),
+        Expr::Assert(Assertion::EndText) => true,
+        Expr::Assert(Assertion::EndTextOrBeforeFinalNewline | Assertion::EndLineLf) => lacks(&[0x0A]),
+        Expr::Assert(Assertion::EndLineJs) => lacks(&[0x0A, 0x0D, 0x2028, 0x2029]),
+        _ => false,
     }
 }
 

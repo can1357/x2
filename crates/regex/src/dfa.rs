@@ -14,7 +14,7 @@
 //!   exact candidate start positions in linear time before running the capture engine.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use crate::spin::SpinMutex;
 
 use crate::hir::{Assertion, Atom, Expr, Hir};
 #[cfg(not(target_family = "wasm"))]
@@ -440,7 +440,7 @@ pub const DFA_HIT: i32 = -3;
 pub struct LazyDfa {
     nfa: ByteNfa,
     anchored: bool,
-    inner: Mutex<DfaState>,
+    inner: SpinMutex<DfaState>,
 }
 
 #[derive(Debug)]
@@ -475,7 +475,7 @@ impl LazyDfa {
         Some(Self {
             nfa,
             anchored,
-            inner: Mutex::new(DfaState {
+            inner: SpinMutex::new(DfaState {
                 epoch: 0,
                 ids: HashMap::new(),
                 cores: Vec::new(),
@@ -516,7 +516,7 @@ impl LazyDfa {
         if start > end || end > bytes.len() {
             return None;
         }
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.lock();
         let before = self.pos_flags(bytes, start);
         let mut state = self.initial_state(&mut st, before);
         let mut pos = start;
@@ -593,7 +593,7 @@ impl LazyDfa {
     /// returning a snapshot suitable for cross-arch disassembly / testing.
     #[cfg(not(target_family = "wasm"))]
     pub fn build_snapshot(&self, max_states: usize) -> DfaSnapshot {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.lock();
         self.initial_state(&mut st, POS_START);
         let max_states = max_states.min(MAX_DFA_STATES);
         // BFS prefill up to `max_states`.
@@ -616,7 +616,7 @@ impl LazyDfa {
     /// Compiles and installs the native JIT DFA scan kernel for the current cached states.
     #[cfg(not(target_family = "wasm"))]
     pub fn compile_jit_now(&self) -> bool {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.lock();
         let _ = self.initial_state(&mut st, POS_START);
         let width = self.nfa.alphabet.num_classes;
         let mut cursor = 0usize;

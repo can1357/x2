@@ -38,6 +38,7 @@ pub mod jit;
 #[cfg(not(target_family = "wasm"))]
 pub mod mcode;
 pub mod parser;
+mod spin;
 mod stream;
 pub mod tier;
 pub use stream::RegexStream;
@@ -74,7 +75,8 @@ const JIT_DEFAULT_BUDGET: i64 = 16_384;
 
 #[cfg(not(target_family = "wasm"))]
 thread_local! {
-    static JIT_BT_STACK: RefCell<Vec<u64>> = RefCell::new(vec![0u64; JIT_BT_STACK_WORDS]);
+    /// Const-initialized (no lazy-init test on each access) and sized on first use.
+    static JIT_BT_STACK: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Largest capture register file kept for reuse (in slots).
@@ -103,7 +105,7 @@ pub fn recycle_captures(captures: Vec<usize>) {
 /// and JavaScript `RegExp`.
 ///
 /// `CompiledRegex` is immutable after construction (internal caches use [`OnceLock`] and
-/// [`std::sync::Mutex`]) and implements `Send + Sync`.
+/// a spin lock around each lazy DFA's tables) and implements `Send + Sync`.
 #[derive(Debug)]
 pub struct CompiledRegex {
     hir: Hir,
@@ -393,12 +395,28 @@ impl CompiledRegex {
         if opts.budget.is_some() || opts.fullmatch || opts.must_advance {
             return self.exec(input, start, end, opts).is_some();
         }
-        if self.analysis.anchored_start && start != 0 || self.analysis.min_len > end - start {
+        if self.analysis.anchored_start && start != 0
+            || self.analysis.min_len > end - start
+            || self.rejects_start(input, start, opts.anchored)
+        {
             return false;
         }
         let input = classify(input, end);
         let mut from = start;
         if let Input::Latin1(bytes) = input {
+            // A search tried only at `start` costs the native matcher a few steps; the lazy
+            // DFA would first lock its tables and look up its start state.
+            #[cfg(not(target_family = "wasm"))]
+            if (opts.anchored || self.analysis.anchored_start)
+                && self.warmup.is_warm()
+                && let Some(Some(jit)) = self.jit_1.get()
+            {
+                let (status, matched, _) =
+                    self.run_jit(jit, bytes.as_ptr(), start, end, opts, JIT_DEFAULT_BUDGET, Vec::new());
+                if status != JitStatus::Bail {
+                    return matched.map(|m| recycle_captures(m.captures)).is_some();
+                }
+            }
             if !opts.anchored
                 && let Some(pf) = &self.analysis.prefilter
             {
@@ -430,6 +448,56 @@ impl CompiledRegex {
         opts: MatchOptions,
     ) -> Option<MatchResult> {
         self.program.exec(input, start, end, opts)
+    }
+
+    /// Whether no match can begin at `start` of `input` when that is the only start a
+    /// search tries (`anchored`, or a start-anchored pattern): a nonempty pattern whose
+    /// first consumed character ([`Analysis::start_bytes`]) cannot be the code unit there.
+    /// The mask decides units below 256 (below 128 in UTF-8, where wider bytes only begin
+    /// a sequence); one table lookup, before any matcher setup; `false` whenever it cannot
+    /// tell.
+    #[inline]
+    pub fn rejects_start(&self, input: Input<'_>, start: usize, anchored: bool) -> bool {
+        if !(anchored || self.analysis.anchored_start) || self.analysis.min_len == 0 {
+            return false;
+        }
+        let Some(mask) = &self.analysis.start_bytes else { return false };
+        if start >= input.len() {
+            return true;
+        }
+        let unit = input.raw_unit(start);
+        let decided = if matches!(input, Input::Utf8(_)) { 0x80 } else { 0x100 };
+        unit < decided && mask[(unit >> 6) as usize] >> (unit & 63) & 1 == 0
+    }
+
+    /// [`Self::exec`] of the Latin-1 `bytes` from `start` to their end, only at `start` when
+    /// `anchored`: the entry of front ends that run one search per call. A search tried only
+    /// at one start rejects by its first byte ([`Self::rejects_start`]) and, once warm, runs
+    /// the native matcher directly, without the general path's input classification,
+    /// prefilter and tier dispatch. Other searches take [`Self::exec`].
+    #[inline]
+    pub fn exec_latin1(&self, bytes: &[u8], start: usize, anchored: bool) -> Option<MatchResult> {
+        let end = bytes.len();
+        if start > end
+            || (self.analysis.anchored_start && start != 0)
+            || self.analysis.min_len > end - start
+            || self.rejects_start(Input::Latin1(bytes), start, anchored)
+        {
+            return None;
+        }
+        let opts = MatchOptions { anchored, ..MatchOptions::default() };
+        #[cfg(not(target_family = "wasm"))]
+        if (anchored || self.analysis.anchored_start)
+            && self.warmup.is_warm()
+            && let Some(Some(jit)) = self.jit_1.get()
+        {
+            let (status, matched, _) =
+                self.run_jit(jit, bytes.as_ptr(), start, end, opts, JIT_DEFAULT_BUDGET, Vec::new());
+            if status != JitStatus::Bail {
+                return matched;
+            }
+        }
+        self.exec(Input::Latin1(bytes), start, end, opts)
     }
 
     /// Searches `[start,end)` and returns the first leftmost-first match. An exhausted
@@ -620,7 +688,10 @@ impl CompiledRegex {
                 .program
                 .exec_with_poll(input, start, end, opts, poll_interval, poll);
         }
-        if self.analysis.anchored_start && start != 0 || self.analysis.min_len > end - start {
+        if self.analysis.anchored_start && start != 0
+            || self.analysis.min_len > end - start
+            || self.rejects_start(input, start, opts.anchored)
+        {
             return ExecStop::NoMatch;
         }
         // Use fixed-width inputs directly. Classifying a long UTF-8 or UTF-16 subject would
@@ -749,6 +820,7 @@ impl CompiledRegex {
         if start > end
             || (self.analysis.anchored_start && start != 0)
             || self.analysis.min_len > end - start
+            || self.rejects_start(input, start, opts.anchored)
         {
             return None;
         }
@@ -860,6 +932,9 @@ impl CompiledRegex {
 
         let (status, resume_pos, lastindex) = JIT_BT_STACK.with(|cell| {
             let mut stack = cell.borrow_mut();
+            if stack.is_empty() {
+                stack.resize(JIT_BT_STACK_WORDS, 0);
+            }
             let base = stack.as_mut_ptr();
             // SAFETY: `stack.len()` is the exact allocation length in `u64` words.
             let limit = unsafe { base.add(stack.len()) };

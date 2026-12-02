@@ -1,6 +1,8 @@
 //! Input abstraction over 1-byte (UTF-8 / Latin-1 / raw bytes), 2-byte (UCS-2 / UTF-16),
 //! and 4-byte (UCS-4) subjects, plus UTF-16 surrogate-pair decoding for JS Unicode mode.
 
+use core::cell::{Cell, OnceCell};
+
 /// Subject encoding width and code-point decoding mode.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Encoding {
@@ -67,6 +69,209 @@ pub enum Input<'a> {
     Utf16(&'a [u16]),
     /// Fixed-width 32-bit code points (Python UCS-4).
     Ucs4(&'a [u32]),
+    /// The UTF-16 code units of UCS-4 code points, read in place and indexed by UTF-16
+    /// offset (a JS string holding astral characters). Surrogate pairs combine in its
+    /// [`WideUnits::pairs`] (`u`/`v`) mode. Only the portable matchers read it.
+    Wide(&'a WideUnits<'a>),
+}
+
+/// UTF-16 code units over a code-point sequence, without transcoding it: positions
+/// are UTF-16 offsets, and an astral code point contributes its two surrogate halves.
+/// Below the first astral, offsets index the points directly; beyond it a cursor walks
+/// to each lookup from the previous one, so a forward or backtracking scan costs O(1)
+/// per unit and the matcher touches only the units it inspects.
+#[derive(Debug)]
+pub struct WideUnits<'a> {
+    points: &'a [u32],
+    /// UTF-16 length.
+    len: usize,
+    /// The first astral point (its index is also its UTF-16 offset), or `points.len()`.
+    first: usize,
+    /// Whether the first astral is the only one: later offsets are one past their point.
+    single: bool,
+    pairs: bool,
+    /// A point at or after `first` and its UTF-16 offset.
+    cursor: Cell<(usize, usize)>,
+    /// All the units, once a matcher asks for them ([`Self::utf16`]).
+    copy: OnceCell<Vec<u16>>,
+}
+
+const fn utf16_width(cp: u32) -> usize {
+    if cp > 0xFFFF { 2 } else { 1 }
+}
+
+const fn is_high(unit: u32) -> bool {
+    unit >= 0xD800 && unit < 0xDC00
+}
+
+const fn is_low(unit: u32) -> bool {
+    unit >= 0xDC00 && unit < 0xE000
+}
+
+impl<'a> WideUnits<'a> {
+    /// `points` with UTF-16 length `len`, whose first astral is `first` (or the point
+    /// count). `pairs` combines surrogate pairs as JS `u`/`v` mode does.
+    #[must_use]
+    pub fn new(points: &'a [u32], len: usize, first: usize, pairs: bool) -> Self {
+        let first = first.min(points.len());
+        debug_assert!(first == points.len() || points[first] > 0xFFFF);
+        Self {
+            points, len, first, single: len == points.len() + 1, pairs,
+            cursor: Cell::new((first, first)), copy: OnceCell::new(),
+        }
+    }
+
+    /// This view with its lookup cursor at the code point `point`, which starts at UTF-16
+    /// offset `offset` (a pair known to the caller, say from the string's own position
+    /// cache): the first lookup near `offset` then walks from there, not from the first
+    /// astral. A point before the first astral needs no cursor and is ignored.
+    #[must_use]
+    pub fn with_cursor(self, point: usize, offset: usize) -> Self {
+        if point >= self.first && point < self.points.len() {
+            debug_assert!(offset >= point);
+            self.cursor.set((point, offset));
+        }
+        self
+    }
+
+    /// The units [`Self::utf16`] already transcoded, if any.
+    #[must_use]
+    pub fn copied(&self) -> Option<&[u16]> {
+        self.copy.get().map(Vec::as_slice)
+    }
+
+    /// Every UTF-16 unit, transcoded once on first use: for a search that inspects so
+    /// much of the subject that a native matcher over a copy is cheaper than the view.
+    #[must_use]
+    pub fn utf16(&self) -> &[u16] {
+        self.copy.get_or_init(|| {
+            let mut out = Vec::with_capacity(self.len);
+            let mut rest = self.points;
+            let mut bmp = self.first.min(rest.len());
+            loop {
+                out.extend(rest[..bmp].iter().map(|&cp| cp as u16));
+                let Some(&cp) = rest.get(bmp) else { break };
+                if cp > 0xFFFF {
+                    let v = cp - 0x1_0000;
+                    out.extend([(0xD800 | (v >> 10)) as u16, (0xDC00 | (v & 0x3FF)) as u16]);
+                } else {
+                    out.push(cp as u16);
+                }
+                rest = &rest[bmp + 1..];
+                bmp = rest.iter().position(|&cp| cp > 0xFFFF).unwrap_or(rest.len());
+            }
+            out
+        })
+    }
+
+    /// The UTF-16 length.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the subject is empty.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Whether surrogate pairs decode as one character (JS `u`/`v` mode).
+    #[inline]
+    #[must_use]
+    pub const fn pairs(&self) -> bool {
+        self.pairs
+    }
+
+    /// The point holding UTF-16 offset `pos` (at or after the first astral, below the
+    /// length) and the offset where that point starts.
+    fn locate(&self, pos: usize) -> (usize, usize) {
+        debug_assert!(pos >= self.first && pos < self.len);
+        if self.single {
+            return if pos <= self.first + 1 { (self.first, self.first) } else { (pos - 1, pos - 1) };
+        }
+        let (mut at, mut off) = self.cursor.get();
+        if pos < off && pos - self.first < off - pos {
+            (at, off) = (self.first, self.first);
+        }
+        while pos < off {
+            at -= 1;
+            off -= utf16_width(self.points[at]);
+        }
+        loop {
+            let next = off + utf16_width(self.points[at]);
+            if pos < next {
+                break;
+            }
+            at += 1;
+            off = next;
+        }
+        self.cursor.set((at, off));
+        (at, off)
+    }
+
+    /// The UTF-16 code unit at `pos` (below the length).
+    #[inline]
+    #[must_use]
+    pub fn unit(&self, pos: usize) -> u32 {
+        if pos < self.first {
+            return self.points[pos];
+        }
+        let (at, off) = self.locate(pos);
+        let cp = self.points[at];
+        if cp <= 0xFFFF {
+            cp
+        } else if pos == off {
+            0xD800 | ((cp - 0x1_0000) >> 10)
+        } else {
+            0xDC00 | ((cp - 0x1_0000) & 0x3FF)
+        }
+    }
+
+    /// The UTF-16 code units in `start..end`.
+    pub fn units(&self, start: usize, end: usize) -> impl Iterator<Item = u16> + '_ {
+        (start..end).map(|pos| self.unit(pos) as u16)
+    }
+
+    fn decode_forward(&self, pos: usize, limit: usize) -> (u32, usize) {
+        let unit = if pos < self.first {
+            self.points[pos]
+        } else {
+            let (at, off) = self.locate(pos);
+            let cp = self.points[at];
+            if cp > 0xFFFF {
+                return if pos != off {
+                    (0xDC00 | ((cp - 0x1_0000) & 0x3FF), pos + 1)
+                } else if self.pairs && pos + 1 < limit {
+                    (cp, pos + 2)
+                } else {
+                    (0xD800 | ((cp - 0x1_0000) >> 10), pos + 1)
+                };
+            }
+            cp
+        };
+        // Stored surrogate halves read as the units they are, and may pair up.
+        if self.pairs && is_high(unit) && pos + 1 < limit {
+            let low = self.unit(pos + 1);
+            if is_low(low) {
+                return (0x1_0000 + ((unit - 0xD800) << 10) + (low - 0xDC00), pos + 2);
+            }
+        }
+        (unit, pos + 1)
+    }
+
+    fn decode_backward(&self, pos: usize, floor: usize) -> (u32, usize) {
+        let unit = self.unit(pos - 1);
+        if self.pairs && is_low(unit) && pos >= floor + 2 {
+            let high = self.unit(pos - 2);
+            if is_high(high) {
+                return (0x1_0000 + ((high - 0xD800) << 10) + (unit - 0xDC00), pos - 2);
+            }
+        }
+        (unit, pos - 1)
+    }
 }
 
 impl<'a> Input<'a> {
@@ -79,6 +284,8 @@ impl<'a> Input<'a> {
             Self::Ucs2(_) => Encoding::Ucs2,
             Self::Utf16(_) => Encoding::Utf16,
             Self::Ucs4(_) => Encoding::Ucs4,
+            Self::Wide(w) if w.pairs => Encoding::Utf16,
+            Self::Wide(_) => Encoding::Ucs2,
         }
     }
 
@@ -90,6 +297,7 @@ impl<'a> Input<'a> {
             Self::Utf8(s) => s.len(),
             Self::Ucs2(u) | Self::Utf16(u) => u.len(),
             Self::Ucs4(u) => u.len(),
+            Self::Wide(w) => w.len,
         }
     }
 
@@ -107,6 +315,7 @@ impl<'a> Input<'a> {
             Self::Utf8(s) => s.as_ptr(),
             Self::Ucs2(u) | Self::Utf16(u) => u.as_ptr().cast::<u8>(),
             Self::Ucs4(u) => u.as_ptr().cast::<u8>(),
+            Self::Wide(w) => w.points.as_ptr().cast::<u8>(),
         }
     }
 
@@ -116,7 +325,7 @@ impl<'a> Input<'a> {
         match self {
             Self::Latin1(b) => Some(b),
             Self::Utf8(s) => Some(s.as_bytes()),
-            Self::Ucs2(_) | Self::Utf16(_) | Self::Ucs4(_) => None,
+            Self::Ucs2(_) | Self::Utf16(_) | Self::Ucs4(_) | Self::Wide(_) => None,
         }
     }
 
@@ -179,6 +388,7 @@ impl<'a> Input<'a> {
                 Some((unit, pos + 1))
             }
             Self::Ucs4(u) => Some((u[pos], pos + 1)),
+            Self::Wide(w) => Some(w.decode_forward(pos, limit)),
         }
     }
 
@@ -213,6 +423,7 @@ impl<'a> Input<'a> {
                 Some((unit, pos - 1))
             }
             Self::Ucs4(u) => Some((u[pos - 1], pos - 1)),
+            Self::Wide(w) => Some(w.decode_backward(pos, floor)),
         }
     }
 
@@ -245,6 +456,13 @@ impl<'a> Input<'a> {
                     pos + 1
                 }
             }
+            Self::Wide(w) => {
+                if w.pairs && is_high(w.unit(pos)) && pos + 1 < limit && is_low(w.unit(pos + 1)) {
+                    pos + 2
+                } else {
+                    pos + 1
+                }
+            }
         }
     }
 
@@ -256,6 +474,17 @@ impl<'a> Input<'a> {
             Self::Utf8(s) => u32::from(s.as_bytes()[pos]),
             Self::Ucs2(u) | Self::Utf16(u) => u32::from(u[pos]),
             Self::Ucs4(u) => u[pos],
+            Self::Wide(w) => w.unit(pos),
+        }
+    }
+
+    /// Whether surrogate pairs decode as one character: JS `u`/`v` mode over UTF-16 units.
+    #[inline]
+    pub const fn pairs(self) -> bool {
+        match self {
+            Self::Utf16(_) => true,
+            Self::Wide(w) => w.pairs,
+            _ => false,
         }
     }
 }

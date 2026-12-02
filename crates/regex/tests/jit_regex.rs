@@ -527,3 +527,172 @@ fn jit_budget_bail_and_resume() {
             .is_none()
     );
 }
+
+/// One shared program's lazy DFA grows its tables while four threads search it at once: every
+/// answer is the one a fresh program gives on one thread.
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn multithreaded_shared_lazy_dfa() {
+    const PATTERN: &str = r"[a-c]+x[0-9]{2,3}y|z+q|\bw[a-f]{3,}\b";
+    let texts: Vec<String> = (0..96)
+        .map(|i| {
+            let digits = "0123456789".repeat(1 + i % 3);
+            format!("{} abcx{}y zz{}q wabcdef{} tail", &digits[..i % 7], &digits[..2 + i % 3], "z".repeat(i % 4), i % 5)
+        })
+        .collect();
+    let expected: Vec<bool> = texts.iter().map(|text| Regex::new(PATTERN).unwrap().is_match(text)).collect();
+    let re = Arc::new(Regex::new(PATTERN).unwrap());
+    let texts = Arc::new(texts);
+    let expected = Arc::new(expected);
+    let handles: Vec<_> = (0..4)
+        .map(|tid| {
+            let (re, texts, expected) = (Arc::clone(&re), Arc::clone(&texts), Arc::clone(&expected));
+            thread::spawn(move || {
+                for round in 0..200 {
+                    let offset = (tid * 17 + round) % texts.len();
+                    for k in 0..texts.len() {
+                        let at = (offset + k) % texts.len();
+                        assert_eq!(re.is_match(&texts[at]), expected[at], "text {at}");
+                    }
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+}
+
+/// Each lazy single-atom repeat in `expr`, in order: `true` if it is still lazy.
+fn lazy_repeats(expr: &regex::hir::Expr, out: &mut Vec<bool>) {
+    use regex::hir::Expr;
+    match expr {
+        Expr::RepeatAtom { greedy, .. } => out.push(!greedy),
+        Expr::Concat(items) | Expr::Alt(items) => items.iter().for_each(|item| lazy_repeats(item, out)),
+        Expr::Capture { body, .. } | Expr::Repeat { body, .. } | Expr::Atomic(body) | Expr::Look { body, .. } => {
+            lazy_repeats(body, out);
+        }
+        Expr::GroupExists { yes, no, .. } => {
+            lazy_repeats(yes, out);
+            lazy_repeats(no, out);
+        }
+        _ => {}
+    }
+}
+
+/// A lazy run whose continuation can only begin where the run ends turns greedy; every
+/// match and capture equals the still-lazy reference's (`(?=[\s\S])` before the
+/// continuation hides it from the rewrite without changing what matches), in every tier.
+#[test]
+fn lazy_runs_with_one_possible_stop_match_as_greedy_ones() {
+    let cases = [
+        (
+            r"^( {0,3})([*+-])(?:[ \t]+|(?=\n|$))(.*?)(?:\n|$)$",
+            r"^( {0,3})([*+-])(?:[ \t]+|(?=\n|$))(.*?)(?=[\s\S]|$)(?:\n|$)$",
+        ),
+        (r"a(x*?)y", r"a(x*?)(?=[\s\S])y"),
+        (r"(\d{2,5}?)(?:px|em|$)", r"(\d{2,5}?)(?=[\s\S]|$)(?:px|em|$)"),
+        (r"(?m)^(.*?)$", r"(?m)^(.*?)(?=[\s\S]|$)$"),
+        (r"<([^>]*?)>", r"<([^>]*?)(?=[\s\S])>"),
+    ];
+    let subjects: [&[u8]; 12] = [
+        b"- item text here\n", b"- item\nnext\n", b"   * x", b"* ", b"-\n", b"axxxy", b"axxx",
+        b"12px 3456em 7", b"99999999px", b"line one\nline two", b"<a><b c>d>", b"",
+    ];
+    for (pattern, reference) in cases {
+        for dialect in [Dialect::Rust, Dialect::Python, Dialect::JavaScript] {
+            let settled = compile_with_dialect(pattern, dialect);
+            let lazy = compile_with_dialect(reference, dialect);
+            let mut flags = Vec::new();
+            lazy_repeats(&settled.hir().root, &mut flags);
+            assert!(flags.iter().all(|lazy| !lazy), "{pattern}: {flags:?}");
+            let mut kept = Vec::new();
+            lazy_repeats(&lazy.hir().root, &mut kept);
+            assert!(kept.contains(&true), "{reference} lost its lazy repeat");
+            for subject in subjects {
+                for start in 0..=subject.len() {
+                    let opts = MatchOptions::default();
+                    let input = Input::Latin1(subject);
+                    let want = lazy.exec_interp(input, start, subject.len(), opts).map(|m| m.captures);
+                    let interp = settled.exec_interp(input, start, subject.len(), opts).map(|m| m.captures);
+                    let tiered = settled.exec(input, start, subject.len(), opts).map(|m| m.captures);
+                    assert_eq!(interp, want, "{pattern} on {subject:?} from {start}");
+                    assert_eq!(tiered, want, "{pattern} (tiered) on {subject:?} from {start}");
+                }
+            }
+        }
+    }
+    // A continuation the run's characters can begin stays lazy: `b` is in `.`.
+    let open = compile_with_dialect(r"a.*?b", Dialect::Rust);
+    let mut flags = Vec::new();
+    lazy_repeats(&open.hir().root, &mut flags);
+    assert_eq!(flags, [true]);
+    let span = open.exec(Input::Latin1(b"axbxb"), 0, 5, MatchOptions::default()).map(|m| (m.start, m.end));
+    assert_eq!(span, Some((0, 3)));
+    // So does a run at the end of the pattern, which stops as early as it can.
+    let last = compile_with_dialect(r"a(x*?)", Dialect::Rust);
+    flags.clear();
+    lazy_repeats(&last.hir().root, &mut flags);
+    assert_eq!(flags, [true]);
+    // And one inside a lookbehind, which JavaScript matches right to left.
+    let behind = compile_with_dialect(r"(?<=(x*?)y)z", Dialect::JavaScript);
+    flags.clear();
+    lazy_repeats(&behind.hir().root, &mut flags);
+    assert_eq!(flags, [true]);
+}
+
+/// A search tried only at one start (sticky, or a start-anchored pattern) whose first byte no
+/// match can begin with returns no match from every entry, cold or warm, and agrees with the
+/// interpreter everywhere else, including patterns that can match empty.
+#[test]
+fn single_start_searches_reject_by_first_byte_in_every_entry() {
+    let patterns = [r"^[a-z]+\d", r"ab|cd", r"^( {0,3})([*+-]|\d{1,9}[.)])", r"(?:x|)y?", r"\bword", r"(?<=a)b", r"^"];
+    let subjects: [&[u8]; 7] = [b"abc1", b"cdab", b"  - item", b"12. x", b"word word", b"ab", b""];
+    for pattern in patterns {
+        for warm in [false, true] {
+            let re = if warm { compile_with_dialect(pattern, Dialect::JavaScript) } else { cold_with_dialect(pattern, Dialect::JavaScript) };
+            for subject in subjects {
+                let input = Input::Latin1(subject);
+                let end = subject.len();
+                for start in 0..=end {
+                    for anchored in [false, true] {
+                        let opts = MatchOptions { anchored, ..MatchOptions::default() };
+                        let want = re.exec_interp(input, start, end, opts).map(|m| m.captures);
+                        let what = format!("{pattern} on {subject:?} from {start}, anchored {anchored}, warm {warm}");
+                        assert_eq!(re.exec_latin1(subject, start, anchored).map(|m| m.captures), want, "{what}");
+                        assert_eq!(re.exec(input, start, end, opts).map(|m| m.captures), want, "{what}");
+                        assert_eq!(re.is_match_in(input, start, end, opts), want.is_some(), "{what}");
+                        let polled = match re.exec_with_poll(input, start, end, opts, 4096, || Ok::<(), ()>(())) {
+                            ExecStop::Matched(m) => Some(m.captures),
+                            _ => None,
+                        };
+                        assert_eq!(polled, want, "{what}");
+                        if re.rejects_start(input, start, anchored) {
+                            assert!(want.is_none(), "{what}: rejected a matching start");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A view whose cursor starts where a search starts reads the same units as a fresh one,
+/// before, inside and after each pair, and from either side of the cursor.
+#[test]
+fn a_seeded_view_cursor_reads_like_a_fresh_one() {
+    use regex::input::WideUnits;
+    let points: Vec<u32> = (0..60).map(|i| if i % 9 == 4 { 0x1F600 + i } else { 0x61 + i % 26 }).collect();
+    let units: Vec<u16> = points.iter().flat_map(|&cp| {
+        let mut buf = [0; 2];
+        char::from_u32(cp).expect("scalar").encode_utf16(&mut buf).to_vec()
+    }).collect();
+    let first = points.iter().position(|&cp| cp > 0xFFFF).expect("an astral");
+    for (point, offset) in [(4, 4), (13, 14), (40, 44), (59, 66)] {
+        assert_eq!(units.len(), points.len() + points.iter().filter(|&&cp| cp > 0xFFFF).count());
+        let view = WideUnits::new(&points, units.len(), first, false).with_cursor(point, offset);
+        for pos in (0..units.len()).rev().chain(0..units.len()) {
+            assert_eq!(view.unit(pos), u32::from(units[pos]), "cursor {point}/{offset} at {pos}");
+        }
+    }
+}

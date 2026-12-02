@@ -646,12 +646,13 @@ pub(crate) fn search_start(
                 start += 1;
             }
         }
-        Input::Utf16(units)
-            if dialect == Dialect::JavaScript
+        Input::Utf16(_) | Input::Wide(_)
+            if input.pairs()
+                && dialect == Dialect::JavaScript
                 && start > 0
                 && start < end
-                && (0xdc00..0xe000).contains(&units[start])
-                && (0xd800..0xdc00).contains(&units[start - 1]) =>
+                && (0xdc00..0xe000).contains(&input.raw_unit(start))
+                && (0xd800..0xdc00).contains(&input.raw_unit(start - 1)) =>
         {
             start -= 1;
         }
