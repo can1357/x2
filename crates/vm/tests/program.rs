@@ -19,7 +19,7 @@ use objects::string;
 use support::{config, int, start_vm as start, text};
 use vm::program::{
     CliError, Command, Flags, Invocation, Target, help_text, main_path, parse_command_line,
-    run_file, usage_text, version_text,
+    run_file, trailing_argv, usage_text, version_text,
 };
 use vm::state::{JitPerf, VTUNE_COLLECTOR};
 use vm::{Driver, StateKey, VmThread};
@@ -634,6 +634,23 @@ fn tiered_js_warmup_preserves_explicit_thresholds() {
         &no_environment,
     ).config;
     assert_eq!((config.jit_hotloop, config.hot_func, config.baseline_hotfunc), (56, 3000, Some(100)));
+}
+
+#[test]
+fn bun_options_never_supply_the_target_or_arguments() {
+    for options in ["--preload=/tmp/nope.js", "--preload /tmp/nope.js", "-r ./hook.cjs --no-addons", "--smol"] {
+        let env = |name: &str| (name == "BUN_OPTIONS").then(|| options.to_owned());
+        let python = invocation(&["-c", "print(1)"], &env);
+        assert_eq!(python.target, Target::Command("print(1)".to_owned()), "{options}");
+        assert_eq!(trailing_argv(&python), 0, "{options}");
+        let script = invocation(&["argv.js", "a", "b"], &env);
+        assert_eq!(script.target, Target::Script("argv.js".to_owned()), "{options}");
+        assert_eq!((script.argv.as_slice(), trailing_argv(&script)), (args(&["argv.js", "a", "b"]).as_slice(), 3), "{options}");
+        assert_eq!(script.no_addons, options.contains("--no-addons"), "{options}");
+        let test = invocation(&["test", "x.test.ts"], &env);
+        assert_eq!(test.argv, args(&["-c", "x.test.ts"]), "{options}");
+        assert!(matches!(parse_command_line(&args(&["--help"]), &env), Ok(Command::Help)), "{options}");
+    }
 }
 
 #[test]

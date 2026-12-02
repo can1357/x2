@@ -573,8 +573,11 @@ fn takes_test_value(arg: &str) -> bool {
 ///   directory; `x2 -p CODE` / `--print` prints the value of the script `CODE`;
 /// - `x2 test [args...]` runs Bun's test runner (`internal:bun/test/cli`).
 ///
-/// `BUN_OPTIONS` (split as a shell would) goes before the arguments, as in Bun. Bun's runtime
-/// flags (including [`ProfileOptions`], `--no-ffi-cc` and `--no-addons`) may stand before
+/// `BUN_OPTIONS` (split as a shell would) adds Bun's runtime flags to these command lines, as
+/// if before the arguments. Its other options are skipped, the value of one that takes a value
+/// included ([`BunFlags::take_options`]): they never become the command or the file, nor
+/// arguments of the program. Bun's runtime flags (including [`ProfileOptions`], `--no-ffi-cc`
+/// and `--no-addons`) may stand before
 /// the command, between `run` and its file, or among `test`'s options. `--no-addons` sets [`Invocation::no_addons`] and
 /// `--no-ffi-cc` is accepted and ignored (`bun:ffi`'s `cc` never compiles). `process.argv` is `[execPath, ...args]` for `-e`, `-p` and
 /// `test`. `None` for every other command line, which is CPython's.
@@ -582,15 +585,17 @@ fn parse_bun_command_line(
     args: &[String],
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<Result<Command, CliError>> {
-    let mut tokens = env("BUN_OPTIONS").map(|text| shell_split(&text)).unwrap_or_default();
-    tokens.extend(args.iter().cloned());
+    let options = env("BUN_OPTIONS");
     let mut flags = BunFlags::default();
+    if let Some(options) = &options {
+        flags.take_options(options);
+    }
     let mut index = 0;
-    while index < tokens.len() && flags.take(&tokens[index]) {
+    while index < args.len() && flags.take(&args[index]) {
         index += 1;
     }
-    let first = tokens.get(index)?.clone();
-    let rest = &tokens[index + 1..];
+    let first = args.get(index)?;
+    let rest = &args[index + 1..];
     let as_module = |filename: String, source: String, rest: &[String], flags: BunFlags| {
         let mut python = vec!["-c".to_owned(), String::new()];
         python.extend(rest.iter().cloned());
@@ -636,6 +641,7 @@ fn parse_bun_command_line(
             as_module(in_cwd("[eval]"), source, rest, flags)
         }
         "test" => {
+            let mut tokens = args.to_vec();
             let mut literal = false;
             let mut value = false;
             tokens.extract_if(index + 1.., |arg| {
@@ -654,8 +660,8 @@ fn parse_bun_command_line(
                 flags,
             )
         }
-        file if is_ts_or_js_file(Path::new(file)) && (index > 0 || env("BUN_OPTIONS").is_some()) => {
-            as_file(&tokens[index..], flags)
+        file if is_ts_or_js_file(Path::new(file)) && (index > 0 || options.is_some()) => {
+            as_file(&args[index..], flags)
         }
         _ => return None,
     })
@@ -684,6 +690,21 @@ impl BunFlags {
             _ => return self.profiles.take(arg),
         }
         true
+    }
+
+    /// Takes the runtime flags of `BUN_OPTIONS` (`text`). Bun's other options are skipped, with
+    /// the value of those that take one: x2 runs no preloads (`--preload`, `-r`, `--require`,
+    /// `--import`) and has no `--cwd`, `--env-file`, `--define`, ….
+    fn take_options(&mut self, text: &str) {
+        let mut words = shell_split(text).into_iter();
+        while let Some(word) = words.next() {
+            let takes_value = matches!(word.as_str(), "-r" | "--preload" | "--require" | "--import"
+                | "--cwd" | "--env-file" | "-d" | "--define" | "-l" | "--loader" | "--conditions"
+                | "--tsconfig-override" | "--title" | "--console-depth" | "--port");
+            if !self.take(&word) && takes_value {
+                words.next();
+            }
+        }
     }
 
     fn apply(self, invocation: &mut Invocation) {
