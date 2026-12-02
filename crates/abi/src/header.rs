@@ -50,6 +50,7 @@ impl GcFlags {
     /// The constructor certified that there are no traced fields besides the type pointer.
     pub const NO_FIELDS: Self = Self(1 << 6);
 
+
     /// Flags from a raw `gc` byte.
     #[inline(always)]
     pub const fn from_bits(bits: u8) -> Self {

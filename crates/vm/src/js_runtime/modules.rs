@@ -17,7 +17,9 @@
 //! binding's current value, so imports, re-exports and `export *` are live; a binding read
 //! before its declaration ran throws Bun's `ReferenceError`. `import x from`/`import { x }`
 //! in the importing module read the exporting module's globals once the binding there is
-//! initialized ([`binding`]), else through the namespace too.
+//! initialized ([`binding`]), else through the namespace too. A builtin module can leave an
+//! export unset and name the function that makes it ([`lazy_export`]): the first read through
+//! the namespace computes and stores it, so importing the module does not pay for it.
 //!
 //! Modules that are not ES module code get a synthetic record whose exports are every
 //! string key of a dict ([`synthetic`]): a CommonJS module imported by an ES module
@@ -87,6 +89,9 @@ struct NamespaceData {
     meta: Cell<Value>,
     /// The module's `require` function, created on first use (`None` before).
     require: Cell<Value>,
+    /// The local exports still waiting for their first read ([`lazy_export`]): a dict of
+    /// binding name → the function computing the value (`None` before the first one).
+    lazy: Cell<Value>,
     /// [`REQUIRED`], [`MAIN`].
     flags: Cell<u32>,
 }
@@ -104,6 +109,7 @@ unsafe impl NativeObject for NamespaceData {
             &self.file,
             &self.meta,
             &self.require,
+            &self.lazy,
         ] {
             tracer.value(cell.get());
         }
@@ -204,6 +210,7 @@ fn new_record(rt: &mut Rt, env: Value, file: Value) -> PyResult<Value> {
                 file: Cell::new(roots[1]),
                 meta: Cell::new(Value::NONE),
                 require: Cell::new(Value::NONE),
+                lazy: Cell::new(Value::NONE),
                 flags: Cell::new(0),
             },
         )
@@ -649,6 +656,7 @@ fn linked_module(data: &NamespaceData, request: Value) -> Value {
 }
 
 /// The value of a resolved export; an uninitialized binding throws Bun's `ReferenceError`.
+/// A pending lazy export ([`lazy_export`]) is computed by this first read.
 fn read(rt: &mut Rt, resolution: Resolution, export: Value) -> PyResult<Value> {
     let uninitialized = |rt: &mut Rt| {
         let shown = Gc::<Str>::exact(export).map(rust_text).unwrap_or_default();
@@ -657,13 +665,118 @@ fn read(rt: &mut Rt, resolution: Resolution, export: Value) -> PyResult<Value> {
     match resolution {
         Resolution::Local(env, key) => match dict::lookup(rt, env, key)? {
             Some(value) => Ok(value),
-            None => Err(uninitialized(rt)),
+            None => match compute_lazy(rt, env, key)? {
+                Some(value) => Ok(value),
+                None => Err(uninitialized(rt)),
+            },
         },
         Resolution::Namespace(module) => Ok(module),
         Resolution::Attribute(module, key) => super::ops_helpers::get_prop(rt, module, key),
         Resolution::Unlinked => Err(uninitialized(rt)),
         Resolution::Ambiguous | Resolution::Missing => Ok(Value::UNDEFINED),
     }
+}
+
+/// `lazyExport(meta, name, compute)` (`internal:modules`): the local export `name` of the
+/// module whose `import.meta` is `meta` gets its value from `compute()` on its first read
+/// (through the namespace, an import binding or a re-export), the way JSC reifies a builtin's
+/// lazy property. For a builtin module's export that is costly to make and seldom read
+/// (`tls.rootCertificates`), so importing the module does not pay for it. The module's own
+/// binding is unset until then: importers bind through the namespace ([`binding`]), and the
+/// module's code must not read it.
+///
+/// # Errors
+/// `TypeError` for a `meta` that is no `import.meta`, a `name` that is no local export or a
+/// `compute` that is not callable; allocation failures.
+pub(super) fn lazy_export(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (meta, export, compute) = (arg(args, 0), arg(args, 1), arg(args, 2));
+    let Some(meta) = meta_data(&meta) else {
+        return Err(type_error(rt, "lazyExport() needs the module's import.meta"));
+    };
+    let record = meta.namespace.get();
+    let data = namespace_data(&record).expect("import.meta of a record");
+    let exports = Gc::<Dict>::exact(data.exports.get()).expect("export table");
+    let key = match dict::lookup(rt, exports, export)? {
+        Some(key) if key.is_str() => key,
+        _ => return Err(type_error(rt, "lazyExport() needs a local export of the module")),
+    };
+    if !super::is_callable(rt, compute) {
+        return Err(type_error(rt, "lazyExport() needs a function computing the export"));
+    }
+    let env = Gc::<Dict>::downcast(data.env.get()).expect("module env");
+    rooted(rt, 3, |rt, roots| {
+        roots.set(0, record);
+        roots.set(1, key);
+        roots.set(2, compute);
+        let table = match Gc::<Dict>::exact(data.lazy.get()) {
+            Some(table) => table,
+            None => {
+                let table = dict::new(rt)?;
+                set(rt, roots[0], &data.lazy, table);
+                Gc::<Dict>::exact(table).expect("fresh dict")
+            }
+        };
+        dict::setitem(rt, table, roots[1], roots[2])?;
+        dict::delitem_if(rt, env, roots[1], |_, _| true)?;
+        Ok(Value::UNDEFINED)
+    })
+}
+
+/// `lazyProperty(object, key, compute, writable, enumerable, configurable)`
+/// (`internal:modules`): defines `key` of the plain object `object` as a data property with
+/// those attributes whose value is `compute()`, made when the property is first read,
+/// reflected or stored to ([`properties::define_lazy`]): a builtin object's member (`Bun.Glob`)
+/// whose module need not load with the object. `compute` must return the same value on
+/// every call.
+///
+/// # Errors
+/// `TypeError` for an `object` that is no plain object or a `compute` that is not callable;
+/// allocation failures.
+pub(super) fn lazy_property(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (object, key, compute) = (arg(args, 0), arg(args, 1), arg(args, 2));
+    let Some(target) = Gc::<Dict>::exact(object) else {
+        return Err(type_error(rt, "lazyProperty() needs a plain object"));
+    };
+    if !super::is_callable(rt, compute) {
+        return Err(type_error(rt, "lazyProperty() needs a function computing the value"));
+    }
+    let flag = |index: usize, bit: u32| if arg(args, index) == Value::TRUE { bit } else { 0 };
+    let flags = flag(3, properties::WRITABLE) | flag(4, properties::ENUMERABLE) | flag(5, properties::CONFIGURABLE);
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, object);
+        roots.set(1, compute);
+        let key = properties::key(rt, key)?;
+        properties::define_lazy(rt, target, key, roots[1], flags)?;
+        Ok(Value::UNDEFINED)
+    })
+}
+
+/// Computes the pending lazy export `key` of the module whose globals are `env` and stores it
+/// as the module's binding; `None` when `key` is not pending (an uninitialized binding). The
+/// function is taken out of the table while it runs, so reading the export from its own
+/// computation is a read before initialization; one that throws stays pending.
+fn compute_lazy(rt: &mut Rt, env: Gc<Dict>, key: Value) -> PyResult<Option<Value>> {
+    let Some(record) = record_of_globals(rt, env)? else { return Ok(None) };
+    let data = namespace_data(&record).expect("a record");
+    let Some(table) = Gc::<Dict>::exact(data.lazy.get()) else { return Ok(None) };
+    let Some(compute) = dict::lookup(rt, table, key)? else { return Ok(None) };
+    rooted(rt, 4, |rt, roots| {
+        roots.set(0, record);
+        roots.set(1, env.value(rt));
+        roots.set(2, key);
+        roots.set(3, compute);
+        dict::delitem_if(rt, table, key, |_, _| true)?;
+        let value = match call_this(rt, roots[3], Value::UNDEFINED, &[]) {
+            Ok(value) => value,
+            Err(raised) => {
+                dict::setitem(rt, table, roots[2], roots[3])?;
+                return Err(raised);
+            }
+        };
+        let env = Gc::<Dict>::downcast(roots[1]).expect("module env");
+        dict::setitem(rt, env, roots[2], value)?;
+        Ok(Some(value))
+    })
 }
 
 /// JSC's `JSModuleNamespaceObject::overrideExportValue` (`mock.module`, `spyOn` on a

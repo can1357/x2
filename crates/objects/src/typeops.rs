@@ -47,7 +47,7 @@ use crate::{attrs, descr};
 pub(crate) use builtin_docs::{attribute_doc, function_doc, type_doc};
 pub use checks::{isinstance, isinstance_quick, issubclass};
 pub(crate) use class::{decide_inline_capacity, mangle};
-pub use class::new_class;
+pub use class::{new_class, reserve_private_fields};
 use docs::native_type_doc;
 pub use metatype::{TYPE_METHODS, graft_bases};
 pub(crate) use metatype::{doc_without_signature, text_signature, type_module};

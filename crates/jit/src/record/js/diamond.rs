@@ -718,11 +718,15 @@ fn split(
 ) -> RecResult<Option<(IrRef, Num)>> {
     let taken = test.now == test.sense;
     let mut successor = |rec: &mut Recorder, pc: u32| -> RecResult<Option<(IrRef, Num)>> {
-        let (mark, slots) = (rec.ir.nins(), rec.slots.clone());
+        let (mark, slots, needsnap) = (rec.ir.nins(), rec.slots.clone(), rec.needsnap);
         let value = tail(rec, budget, state.clone(), pc)?;
         if value.is_none() {
+            // The rollback drops the branch snapshot a guard of the tail may have taken: the
+            // guard left behind takes it again (the state before the branch, not an older one
+            // a store has since overtaken).
             rec.ir.rollback(mark);
             rec.slots = slots;
+            rec.needsnap = needsnap;
             rec.generic = false;
         }
         Ok(value)

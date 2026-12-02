@@ -16,10 +16,18 @@
 //!
 //! When an object changes, the runtime's dependency hook ([`on_change`], installed as
 //! `Rt::set_jit_dep_hook`) reaches the engine, which takes the object's dependents from the
-//! table ([`Deps::take`]), marks them invalid and closes them: a root trace's anchor is
-//! unpatched and its entry jumps to its exit stub 0 (links from other traces leave there for
-//! the interpreter), a side trace is unlinked from its parent exit. A recording whose
+//! table ([`Deps::take_change`]), marks them invalid and closes them: a root trace's anchor
+//! is unpatched and its entry jumps to its exit stub 0 (links from other traces leave there
+//! for the interpreter), a side trace is unlinked from its parent exit. A recording whose
 //! dependency changed is not installed.
+//!
+//! A load of an entry a dict holds (a global, a module attribute) depends on the dict's
+//! *layout* only ([`depend_layout`]): a key appended without moving the other entries (a
+//! lazily resolved JavaScript global such as `performance`, with its attributes; a module's
+//! new attribute) is reported as [`objects::JitDepChange::EntriesKept`] and invalidates only the dependents that
+//! relied on the key set (a name's absence), and a loop root that calls checks such an
+//! entry again in place rather than the dict's keys version
+//! (`access::guard_entries_in_place`).
 //!
 //! An object whose changes invalidated traces [`UNSTABLE_AFTER`] times is guarded again by
 //! later recordings ([`Deps::usable`]). A flush keeps the table while flushed traces may still
@@ -51,6 +59,14 @@ pub const UNSTABLE_AFTER: u8 = 2;
 
 /// The id the recording in progress registers its dependencies under (trace ids start at 1).
 const PENDING: u32 = 0;
+
+/// The tag of a *layout* dependency on a dict, registered under the dict's address with
+/// this bit set (heap objects are word-aligned): the trace loads entries that were present
+/// at their indices ([`depend_layout`]) and does not rely on any key being absent. A key
+/// appended or a key's attributes changed without moving any entry
+/// ([`objects::JitDepChange::EntriesKept`]) leaves such dependents valid; every other change
+/// of the dict invalidates them too.
+const LAYOUT: usize = 1;
 
 /// How a recording's entry is closed when one of its dependencies changes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -190,17 +206,34 @@ impl Deps {
         self.inner.try_borrow_mut().is_ok()
     }
 
-    /// The object at `object` changed: marks its dependents (and the recording) invalid,
-    /// counts the change and returns the ids of the installed dependents.
-    pub fn take(&self, object: usize) -> Vec<u32> {
+    /// The object at `object` changed as `change` says: marks the dependents that change
+    /// affects (and the recording) invalid, counts the change and returns the ids of the
+    /// installed ones. A change of a dict that keeps its entries (`EntriesKept`) affects only its
+    /// key-set dependents; any other change also its layout dependents ([`LAYOUT`]).
+    pub fn take_change(&self, object: usize, change: objects::JitDepChange) -> Vec<u32> {
+        let mut ids = self.take(object);
+        if change == objects::JitDepChange::Changed {
+            for id in self.take(object | LAYOUT) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
+    /// The registrations under `key` (an object's address, [`LAYOUT`]-tagged or not) are
+    /// out of date: marks them (and the recording) invalid, counts the change against the
+    /// object and returns the ids of the installed dependents.
+    pub fn take(&self, key: usize) -> Vec<u32> {
         let mut inner = self.inner.borrow_mut();
         if inner.dependents.is_empty() {
             return Vec::new();
         }
-        let Some(ids) = inner.dependents.remove(&object) else {
+        let Some(ids) = inner.dependents.remove(&key) else {
             return Vec::new();
         };
-        let count = inner.changes.entry(object).or_insert(0);
+        let count = inner.changes.entry(key & !LAYOUT).or_insert(0);
         *count = count.saturating_add(1);
         let mut installed = Vec::with_capacity(ids.len());
         for id in ids {
@@ -264,6 +297,21 @@ impl Inner {
 /// # Errors
 /// As [`Recorder::kobj`].
 pub fn depend(rec: &mut Recorder, object: Value) -> RecResult<bool> {
+    depend_as(rec, object, 0)
+}
+
+/// [`depend`] on the dict `dict` (a dict value) for loads of entries that are present only: the trace
+/// reads them at their current indices and relies on no key being absent (a global the
+/// frame's own globals hold). An appended key leaves such a trace valid ([`LAYOUT`]).
+///
+/// # Errors
+/// As [`Recorder::kobj`].
+pub fn depend_layout(rec: &mut Recorder, dict: Value) -> RecResult<bool> {
+    depend_as(rec, dict, LAYOUT)
+}
+
+/// [`depend`], registered under the object's address with `tag`.
+fn depend_as(rec: &mut Recorder, object: Value, tag: usize) -> RecResult<bool> {
     if !rec.allows_dependencies() {
         return Ok(false);
     }
@@ -294,7 +342,7 @@ pub fn depend(rec: &mut Recorder, object: Value) -> RecResult<bool> {
     if let Some(dict) = Gc::<Dict>::downcast(object) {
         dict::watch_keys_for_jit(dict);
     }
-    deps.add(address);
+    deps.add(address | tag);
     Ok(true)
 }
 
@@ -323,21 +371,22 @@ pub fn guard_version(
     rec.guard(IrOp::EQ, loaded, expected)
 }
 
-/// The runtime's dependency hook (`Rt::set_jit_dep_hook`): `object` changed, so the traces
-/// that depend on it are invalidated.
-pub fn on_change(rt: &Rt, object: NonNull<GcHeader>) {
+/// The runtime's dependency hook (`Rt::set_jit_dep_hook`): `object` changed as `change`
+/// says, so the traces that relied on what changed are invalidated.
+pub fn on_change(rt: &Rt, object: NonNull<GcHeader>, change: objects::JitDepChange) {
     // SAFETY: the hook is installed on VM-backed runtimes, holds the interpreter's GIL,
     // and uses the context only to reach the shared engine.
     let vm = unsafe { VmThread::from_rt_ref(rt) };
     // SAFETY: a registered engine is a live box owned by the interpreter.
     if let Some(engine) = unsafe { Engine::of(vm) } {
-        engine.invalidate(object.as_ptr().addr());
+        engine.invalidate(object.as_ptr().addr(), change);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Deps, Entry, UNSTABLE_AFTER};
+    use super::{Deps, Entry, LAYOUT, UNSTABLE_AFTER};
+    use objects::JitDepChange;
 
     #[test]
     fn installed_dependents_are_invalidated_once() {
@@ -429,5 +478,23 @@ mod tests {
         assert_eq!(deps.entry(), Entry::Patched);
         assert!(deps.pending_valid());
         assert_eq!(deps.watched(), 0);
+    }
+
+    #[test]
+    fn an_append_keeps_layout_dependents() {
+        let deps = Deps::new();
+        deps.begin(Entry::Unlinked);
+        deps.add(0x1000 | LAYOUT);
+        deps.adopt(7);
+        deps.begin(Entry::Unlinked);
+        deps.add(0x1000);
+        deps.adopt(8);
+        assert_eq!(deps.take_change(0x1000, JitDepChange::EntriesKept), vec![8]);
+        assert!(deps.valid(7), "an entry load survives an appended key");
+        assert_eq!(deps.take_change(0x1000, JitDepChange::EntriesKept), Vec::<u32>::new());
+        assert!(deps.usable(0x1000), "an append that invalidated nothing more is not counted");
+        assert_eq!(deps.take_change(0x1000, JitDepChange::Changed), vec![7]);
+        assert!(!deps.valid(7));
+        assert!(!deps.usable(0x1000), "changes count against the object, whatever their kind");
     }
 }

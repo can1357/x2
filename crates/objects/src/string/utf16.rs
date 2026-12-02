@@ -21,8 +21,9 @@ use super::Str;
 /// cursor.
 #[repr(C)]
 pub(super) struct Utf16Index {
-    /// Low half: one more than the astral count, or zero if not counted. High half:
-    /// the first astral position (saturated). Read both facts in one relaxed load.
+    /// Low half: one more than the astral count ([`COUNT`] bits), or zero if not counted,
+    /// and [`CLEAN`] if no surrogate half is stored. High half: the first astral position
+    /// (saturated). Read all facts in one relaxed load.
     astral: AtomicU64,
     /// The code point the last lookup found (low half) and the astral code points before it
     /// (high half).
@@ -50,31 +51,77 @@ fn slice_bounds(size: usize, start: i64, end: i64) -> (usize, usize) {
     (lo, clamp(end).max(lo))
 }
 
+/// The astral count (plus one) bits of the low half of [`Utf16Index::astral`].
+const COUNT: u32 = !CLEAN;
+/// Set in [`Utf16Index::astral`] when the string stores no surrogate half: no
+/// substring of it has adjacent halves that its UTF-16 decoding would combine.
+const CLEAN: u32 = 1 << 31;
+
 /// Each stored code point contributes one UTF-16 unit, plus one if it is outside the BMP.
 #[inline]
 fn count_astral(units: &[u32]) -> usize {
     units.iter().map(|&cp| usize::from(cp > 0xFFFF)).sum()
 }
 
+/// Whether `units` store a surrogate half. One branch-free pass the compiler vectorizes.
+#[inline]
+fn has_halves(units: &[u32]) -> bool {
+    units.iter().fold(false, |any, &cp| any | (cp.wrapping_sub(0xD800) < 0x800))
+}
+
+/// The first astral code point of `units`, testing 16 at a time.
+#[inline]
+fn first_astral(units: &[u32]) -> Option<usize> {
+    let (chunks, tail) = units.as_chunks::<16>();
+    let wide = |cp: &u32| *cp > 0xFFFF;
+    for (i, chunk) in chunks.iter().enumerate() {
+        if chunk.iter().fold(false, |any, &cp| any | (cp > 0xFFFF)) {
+            return chunk.iter().position(wide).map(|at| i * 16 + at);
+        }
+    }
+    tail.iter().position(wide).map(|at| chunks.len() * 16 + at)
+}
+
 /// The astral code points of `units`, counted once into `index`.
 pub(super) fn astral_count(units: &[u32], index: &Utf16Index, back: &AtomicU32) -> usize {
-    let known = index.astral.load(Relaxed) as u32;
+    let known = index.astral.load(Relaxed) as u32 & COUNT;
     if known != 0 {
         return known as usize - 1;
     }
-    let first = units.iter().position(|&cp| cp > 0xffff);
-    let count = first.map_or(0, |at| 1 + count_astral(&units[at + 1..]));
+    let first = first_astral(units);
+    let (count, halves) = match first {
+        Some(at) => {
+            let rest = &units[at + 1..];
+            (1 + count_astral(rest), has_halves(&units[..at]) || has_halves(rest))
+        }
+        None => (0, has_halves(units)),
+    };
+    record(units, index, back, count, first.unwrap_or(0), !halves);
+    count
+}
+
+/// Store the astral facts of `units`: `count`, the `first` astral position and whether the
+/// text is `clean` of surrogate halves. A unique astral's distance from the end goes into
+/// `back` too.
+fn record(units: &[u32], index: &Utf16Index, back: &AtomicU32, count: usize, first: usize, clean: bool) {
     if count <= 1 {
-        let distance = first.map_or(0, |at| units.len() - at);
+        let distance = if count == 0 { 0 } else { units.len() - first };
         if let Ok(distance) = u32::try_from(distance) {
             back.store(distance, Relaxed);
         }
     }
-    if let Ok(stored) = u32::try_from(count + 1) {
-        let position = u32::try_from(first.unwrap_or(0)).unwrap_or(u32::MAX);
-        index.astral.store(u64::from(position) << 32 | u64::from(stored), Relaxed);
+    if let Ok(stored) = u32::try_from(count + 1)
+        && stored & CLEAN == 0
+    {
+        let position = u32::try_from(first).unwrap_or(u32::MAX);
+        let flag = if clean { CLEAN } else { 0 };
+        index.astral.store(u64::from(position) << 32 | u64::from(stored | flag), Relaxed);
     }
-    count
+}
+
+/// Whether a counted four-byte string is known to store no surrogate half.
+fn is_clean(text: Gc<Str>) -> bool {
+    text.utf16().is_some_and(|(_, index)| index.astral.load(Relaxed) as u32 & CLEAN != 0)
 }
 
 /// The code point holding the `UTF-16` offset `offset` of `units`, and whether `offset` is
@@ -82,7 +129,7 @@ pub(super) fn astral_count(units: &[u32], index: &Utf16Index, back: &AtomicU32) 
 #[inline]
 pub(super) fn locate(units: &[u32], index: &Utf16Index, offset: usize) -> Option<(usize, bool)> {
     let known = index.astral.load(Relaxed);
-    let count_plus_one = known as u32;
+    let count_plus_one = known as u32 & COUNT;
     if count_plus_one != 0 {
         if count_plus_one == 1 {
             return (offset < units.len()).then_some((offset, false));
@@ -228,17 +275,121 @@ fn substring_at(
     if start == end { return super::substring(rt, text, 0, 0); }
     let lo = Cursor::at(text, start);
     if !lo.low {
-        let hi = Cursor::at(text, end);
+        // A suffix needs no seek to the end: its end boundary is the last point.
+        let hi = if end == size { Cursor { text, at: super::len(text), low: false } } else { Cursor::at(text, end) };
         if !hi.low {
             let points = &text.ucs4().expect("four-byte string")[lo.at..hi.at];
-            if let Some(maximum) = wide_run_max(points) {
-                let result = super::from_known(rt, points, maximum);
+            // A point-aligned offset exceeds its point index by the astrals before it.
+            let astrals = (end - hi.at) - (start - lo.at);
+            let result = if astrals != 0 && (is_clean(text) || !has_halves(points)) {
+                // No stored surrogate halves to pair up: the points are the result's,
+                // and the boundaries already counted its astrals.
+                Some(wide_copy(rt, text, lo.at, points, astrals))
+            } else {
+                wide_run_max(points).map(|maximum| super::from_known(rt, points, maximum))
+            };
+            if let Some(result) = result {
                 core::hint::black_box(text);
                 return result;
             }
         }
     }
     from_units(rt, || lo.units(end - start))
+}
+
+/// A four-byte string of `points`, the code points of `text` from `at`, which hold
+/// `astrals` astral code points and no surrogate halves: a shared slice when long enough
+/// ([`super::shares`]), else a copy. Its [`Utf16Index`] starts counted and clean: `length`,
+/// offset lookups and slices of it need no scan of their own.
+fn wide_copy(
+    rt: &mut crate::Rt, text: Gc<Str>, at: usize, points: &[u32], astrals: usize,
+) -> crate::PyResult<abi::Value> {
+    // The first astral of `text` at or after `at` is the copy's first one.
+    let known = text.utf16().map_or(0, |(_, index)| index.astral.load(Relaxed));
+    let source_first = (known >> 32) as usize;
+    let first = if known as u32 & COUNT != 0 && source_first != u32::MAX as usize && at <= source_first {
+        source_first - at
+    } else {
+        first_astral(points).expect("an astral point")
+    };
+    let copy = if super::shares(text, points.len()) {
+        super::accumulate::share(rt, text, at, points.len(), false)?
+    } else {
+        let copy = super::unfilled_allocation(rt, points.len(), 0x10_FFFF)?;
+        // SAFETY: the fresh, unpublished four-byte payload holds `points.len()` units and
+        // shares no memory with `points`.
+        unsafe { core::ptr::copy_nonoverlapping(points.as_ptr(), copy.payload().cast_mut().cast::<u32>(), points.len()) };
+        copy
+    };
+    let (units, index) = copy.utf16().expect("a four-byte copy");
+    record(units, index, &copy.utf16_back, astrals, first, true);
+    Ok(super::fresh_value(copy))
+}
+
+
+/// The code point of a four-byte string holding `UTF-16` offset `offset`, and the offset at
+/// which that point starts (one less when `offset` is a low surrogate half). Found through
+/// the string's shared lookup cursor, so successive nearby offsets cost O(1) each. `None`
+/// for a narrower string or an offset at or past the end.
+pub fn point_at(text: &Gc<Str>, offset: usize) -> Option<(usize, usize)> {
+    let (units, index) = text.utf16()?;
+    let (at, low) = locate(units, index, offset)?;
+    Some((at, offset - usize::from(low)))
+}
+
+/// A four-byte string's code points, `UTF-16` length and first astral point (whose index
+/// is also its `UTF-16` offset; the point count without one). `None` for a narrower string,
+/// whose code points are its `UTF-16` units.
+pub fn layout(text: &Gc<Str>) -> Option<(&[u32], usize, usize)> {
+    let (units, index) = text.utf16()?;
+    let count = astral_count(units, index, &text.utf16_back);
+    let known = index.astral.load(Relaxed);
+    let first = if count == 0 {
+        units.len()
+    } else if known as u32 & COUNT != 0 && (known >> 32) < u64::from(u32::MAX) {
+        (known >> 32) as usize
+    } else {
+        first_astral(units).expect("an astral point")
+    };
+    Some((units, units.len() + count, first))
+}
+
+/// Append the `UTF-16` code units of `text`. Runs of BMP code points copy in bulk; only
+/// astral code points split.
+pub fn extend_units(out: &mut Vec<u16>, text: Gc<Str>) {
+    if let Some(bytes) = text.narrow() {
+        out.extend(bytes.iter().map(|&b| u16::from(b)));
+        return;
+    }
+    if let Some(units) = text.ucs2() {
+        out.extend_from_slice(units);
+        return;
+    }
+    let (points, size, first) = layout(&text).expect("a four-byte string");
+    out.reserve(size);
+    let mut rest = points;
+    let mut bmp = first;
+    loop {
+        out.extend(rest[..bmp].iter().map(|&cp| cp as u16));
+        let Some(&cp) = rest.get(bmp) else { break };
+        let v = cp - 0x1_0000;
+        out.extend([(0xD800 | (v >> 10)) as u16, (0xDC00 | (v & 0x3FF)) as u16]);
+        rest = &rest[bmp + 1..];
+        bmp = rest.iter().position(|&cp| cp > 0xFFFF).unwrap_or(rest.len());
+    }
+}
+
+/// `UTF-16` code-unit order (`JavaScript`'s `<` on strings), reading only up to the first
+/// difference: identical code points have identical units.
+pub fn compare(x: Gc<Str>, y: Gc<Str>) -> core::cmp::Ordering {
+    let shorter = super::len(x).min(super::len(y));
+    let same = match (x.ucs4(), y.ucs4()) {
+        (Some(a), Some(b)) => a.iter().zip(b).position(|(a, b)| a != b).unwrap_or(shorter),
+        _ => (0..shorter).find(|&i| x.point(i) != y.point(i)).unwrap_or(shorter),
+    };
+    let mut a = Cursor { text: x, at: same, low: false };
+    let mut b = Cursor { text: y, at: same, low: false };
+    core::iter::from_fn(|| a.step::<false>()).cmp(core::iter::from_fn(|| b.step::<false>()))
 }
 
 /// A proper, point-aligned UCS-4 substring can be copied directly unless its UTF-16
@@ -428,12 +579,13 @@ fn find_latin1<const OFFSET: bool>(
     if !OFFSET { return Some(hit); }
     let known = index.astral.load(Relaxed);
     let first = (known >> 32) as usize;
+    let count_plus_one = known as u32 & COUNT;
     // The first astral position can be saturated for a very large string. In
     // that case it still proves the prefix, but cannot locate the low half.
-    if known as u32 != 0 && (known as u32 == 1 || hit <= first) {
+    if count_plus_one != 0 && (count_plus_one == 1 || hit <= first) {
         return Some(hit);
     }
-    if known as u32 == 2 && first != u32::MAX as usize {
+    if count_plus_one == 2 && first != u32::MAX as usize {
         return Some(hit + 1);
     }
     Some(pos - usize::from(low) + (hit - at) + count_astral(&points[at..hit]))

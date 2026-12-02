@@ -80,17 +80,17 @@ pub fn to_unit(vm: &VmThread, code: Gc<Code>) -> Option<CodeUnit> {
         slot_names: code.slot_names().to_vec(),
         cells: code.cells().to_vec(),
         sites: Sites {
-            attr: code.block_table(&code.attr_names).to_vec(),
-            global: code.block_table(&code.global_names).to_vec(),
+            attr: code.block_table(&code.block_tables().attr_names).to_vec(),
+            global: code.block_table(&code.block_tables().global_names).to_vec(),
             call: code
-                .block_table(&code.call_kwnames)
+                .block_table(&code.block_tables().call_kwnames)
                 .iter()
                 .map(|&index| CallSite {
                     kwnames: (index != NO_KWNAMES).then(|| ConstIdx::new(index)),
                 })
                 .collect(),
             item: code.item_count.get(),
-            iter: code.block_table(&code.iter_kinds).to_vec(),
+            iter: code.block_table(&code.block_tables().iter_kinds).to_vec(),
         },
         exceptions: code.exceptions().to_vec(),
         positions: code.positions().into_owned(),
@@ -98,7 +98,7 @@ pub fn to_unit(vm: &VmThread, code: Gc<Code>) -> Option<CodeUnit> {
         docstring: (code.docstring_index() != NO_DOCSTRING)
             .then(|| ConstIdx::new(code.docstring_index())),
         live_tops: if code.narrow_tops() {
-            code.block_table(&code.live_tops_narrow)
+            code.block_table(&code.block_tables().live_tops_narrow)
                 .iter()
                 .map(|&top| u16::from(top))
                 .collect()

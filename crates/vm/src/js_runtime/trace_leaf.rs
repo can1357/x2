@@ -39,6 +39,7 @@ pub enum JsLeaf {
     StringIndexOf,
     StringSlice,
     ObjectKeys,
+    ObjectIs,
     ObjectHasOwn,
     ObjectHasOwnProperty,
     DeepEquals,
@@ -67,6 +68,7 @@ pub enum JsLeaf {
     StringMatch,
     StringReplace,
     RegExpTest,
+    RegExpExec,
     StringLocaleCompare,
     StringTrim,
     StringIncludes,
@@ -84,12 +86,12 @@ pub enum JsLeaf {
     WeakSetAdd,
     WeakSetHas,
     WeakSetDelete,
+    ObjectCreate,
+    ObjectGetPrototypeOf,
     /// `String.prototype.substring`.
     StringSubstring,
     /// The shared global and `Number.parseInt` function.
     ParseInt,
-    /// `Object.is`.
-    ObjectIs,
     /// `Math.pow`.
     Pow,
     /// `Math.sign`.
@@ -151,8 +153,10 @@ impl JsLeaf {
         } else if in_table(globals::OBJECT_STATICS) {
             match def.name {
                 "keys" => ObjectKeys,
-                "hasOwn" => ObjectHasOwn,
                 "is" => ObjectIs,
+                "hasOwn" => ObjectHasOwn,
+                "create" => ObjectCreate,
+                "getPrototypeOf" => ObjectGetPrototypeOf,
                 _ => return None,
             }
         } else if in_table(protos::ARRAY_METHODS) {
@@ -190,8 +194,12 @@ impl JsLeaf {
                 "substring" => StringSubstring,
                 _ => return None,
             }
-        } else if in_table(super::regexp::REGEXP_METHODS) && def.name == "test" {
-            RegExpTest
+        } else if in_table(super::regexp::REGEXP_METHODS) {
+            match def.name {
+                "test" => RegExpTest,
+                "exec" => RegExpExec,
+                _ => return None,
+            }
         } else if in_table(protos::OBJECT_METHODS) && def.name == "hasOwnProperty" {
             ObjectHasOwnProperty
         } else if in_table(collections::MAP_METHODS) {
@@ -308,6 +316,16 @@ impl JsLeaf {
         collections::trace_collection_probe(rt, receiver, self.map(), key)
     }
 
+    /// For `get`/`has` of an exact `Map` or `Set` `receiver` and the string `key`: the key of
+    /// the entry the table hints when it equals `key` by content
+    /// ([`Self::TABLE_HINT_POS_OFFSET`]).
+    pub fn hinted_text(self, rt: &Rt, receiver: Value, key: Value) -> Option<Value> {
+        if !matches!(self, Self::MapGet | Self::MapHas | Self::SetHas) {
+            return None;
+        }
+        collections::trace_hinted_text(rt, receiver, self.map(), key)
+    }
+
     /// Number of arguments examined (not including the receiver). `None` is truly variadic.
     pub const fn arg_limit(self) -> Option<usize> {
         use JsLeaf::*;
@@ -320,7 +338,7 @@ impl JsLeaf {
             | SetKeys | SetEntries | SetSize | IteratorNext => Some(0),
             Imul | ArraySlice | ArrayIndexOf | StringIndexOf | StringLastIndexOf | StringIncludes | StringSlice | ObjectHasOwn
             | StringSplit | StringReplace | StringPadStart | StringPadEnd | ArrayIncludes | ReflectGet | MapSet
-            | WeakMapSet => Some(2),
+            | WeakMapSet | ObjectIs | ParseInt | ObjectCreate => Some(2),
             _ => Some(1),
         }
     }
@@ -339,6 +357,11 @@ impl JsLeaf {
             ArrayShift | ArrayUnshift => Gc::<List>::exact(receiver).is_some_and(|l| l.header().aux() == 0),
             ReflectGet => a0.is_dict() && a1.is_str() && super::own_data(rt, a0, a1).is_some(),
             ParseFloat => a0.is_str(),
+            // `null` or an object as the prototype, without a properties argument (whose
+            // descriptors are read through getters).
+            ObjectCreate => (a0.is_none() || super::is_js_object(a0)) && a1.is_undefined(),
+            // An ordinary object: a proxy's or a module namespace's prototype is a trap's.
+            ObjectGetPrototypeOf => super::is_js_object(a0) && !super::proxy::is_proxy(rt, a0),
             StringSubstring | ParseInt | ObjectIs | Pow | Sign | Hypot | Random => false,
             ArrayJoin => plain(a0) && dense_list(receiver).is_some_and(|items| {
                 (0..list::len(items)).all(|i| plain(list::item_at(items, i).expect("in bounds")))
@@ -347,6 +370,7 @@ impl JsLeaf {
             StringMatch => receiver.is_str() && super::regexp::trace_readable(rt, a0, true),
             StringReplace => receiver.is_str() && a1.is_str() && super::regexp::trace_replaceable(rt, a0),
             RegExpTest => a0.is_str() && super::regexp::trace_readable(rt, receiver, false),
+            RegExpExec => a0.is_str() && super::regexp::trace_step(rt, receiver, false) == Some(false),
             StringLocaleCompare => receiver.is_str() && a0.is_str() && super::intl::default_collator_ready(rt),
             StringUpper | StringLower | StringTrim => receiver.is_str(),
             StringIncludes | StringLastIndexOf => receiver.is_str() && a0.is_str()
@@ -431,6 +455,8 @@ impl JsLeaf {
             ArrayShift => Ok(self.dense_front(rt, receiver, &[])),
             ReflectGet => Ok(super::own_data(rt, a0, a1).unwrap_or(Value::UNBOUND)),
             ParseFloat => globals::parse_float(rt, Value::NONE, &args),
+            ObjectCreate => globals::object_create(rt, Value::NONE, &args[..1]),
+            ObjectGetPrototypeOf => globals::object_get_prototype_of(rt, Value::NONE, &args[..1]),
             StringSplit => protos::string_split(rt, Value::NONE, &method),
             StringUpper => protos::string_upper(rt, Value::NONE, &method),
             StringLower => protos::string_lower(rt, Value::NONE, &method),
@@ -448,9 +474,38 @@ impl JsLeaf {
             StringMatch => super::regexp::regexp_match(rt, a0, receiver),
             StringReplace => super::regexp::regexp_replace(rt, a0, receiver, a1, false),
             RegExpTest => Ok(super::regexp::trace_test(rt, receiver, a0)),
+            RegExpExec => super::regexp::regexp_exec(rt, receiver, &[a0]),
             StringLocaleCompare => super::intl::locale_compare(rt, receiver, a0, Value::UNDEFINED, Value::UNDEFINED),
             ObjectKeys => globals::object_keys(rt, Value::NONE, &args),
             _ => unreachable!("fixed JS leaf"),
+        }
+    }
+
+    /// Whether a fixed-arity call qualifies only through [`Self::run_storing`]: a callback-free
+    /// `exec`/`test` step of a global or sticky `RegExp`, which writes its `lastIndex` field
+    /// (memory a trace may have read), on a string.
+    pub fn stores(self, rt: &Rt, receiver: Value, a0: Value) -> bool {
+        matches!(self, Self::RegExpTest | Self::RegExpExec)
+            && a0.is_str()
+            && super::regexp::trace_step(rt, receiver, self == Self::RegExpTest) == Some(true)
+    }
+
+    /// [`Self::run`] for a call that [`Self::accepts`] or that [`Self::stores`]; `UNBOUND`
+    /// (nothing done) for any other.
+    ///
+    /// # Errors
+    /// The leaf's own errors (allocation failures).
+    pub fn run_storing(self, rt: &mut Rt, receiver: Value, a0: Value, a1: Value) -> PyResult<Value> {
+        if self.accepts(rt, receiver, a0, a1) {
+            return self.run(rt, receiver, a0, a1);
+        }
+        if !self.stores(rt, receiver, a0) {
+            return Ok(Value::UNBOUND);
+        }
+        match self {
+            Self::RegExpTest => super::regexp::regexp_test(rt, receiver, &[a0]),
+            Self::RegExpExec => super::regexp::regexp_exec(rt, receiver, &[a0]),
+            _ => unreachable!("storing JS leaf"),
         }
     }
 
@@ -511,6 +566,14 @@ impl JsLeaf {
 
     /// Byte offset of the entry buffer address in the guarded table.
     pub const TABLE_ENTRIES_OFFSET: i64 = collections::TABLE_ENTRIES_OFFSET;
+
+    /// Byte offset of the hint's entry position (a `u32`) in the guarded table: the entry the
+    /// last helper or interpreter lookup or insertion found or added, or
+    /// [`Self::TABLE_NO_HINT`].
+    pub const TABLE_HINT_POS_OFFSET: i64 = collections::TABLE_HINT_POS_OFFSET;
+
+    /// The hint position naming no entry.
+    pub const TABLE_NO_HINT: u32 = collections::TABLE_NO_HINT;
 
     /// For a collection leaf on `receiver` (a `Map`, `Set`, `WeakMap` or `WeakSet`), the
     /// classes a trace guards so that the leaf runs on the receiver's table directly

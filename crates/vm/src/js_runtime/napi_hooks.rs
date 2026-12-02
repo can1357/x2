@@ -4,7 +4,8 @@
 //! CommonJS loader and `process.dlopen` load `.node` addons (an ESM `import` of one is
 //! refused, as in Bun) through
 //! [`NapiHooks::load_addon`], `new` on a function made by `napi_create_function` or
-//! `napi_define_class` runs its C callback through [`NapiHooks::construct`]. Before
+//! `napi_define_class` runs its C callback through [`NapiHooks::construct`], and a call of
+//! one through [`NapiHooks::call`]. Before
 //! the table is registered (an embedding without `crates/napi`), addons fail to load with
 //! `ERR_DLOPEN_FAILED`.
 
@@ -27,6 +28,9 @@ pub struct NapiHooks {
     /// receiver `this` and `new_target` (the constructor `new` was applied to); the result is
     /// the callback's value (`new` keeps `this` unless it is an object).
     pub construct: fn(rt: &mut Rt, record: Value, this: Value, new_target: Value, args: &[Value]) -> PyResult<Value>,
+    /// A call of a Node-API function: runs the C callback `record` describes with the
+    /// receiver the call bound (`undefined` for a plain call) and the call's arguments.
+    pub call: fn(rt: &mut Rt, record: Value, this: Value, args: &[Value]) -> PyResult<Value>,
 }
 
 static HOOKS: OnceLock<&'static NapiHooks> = OnceLock::new();

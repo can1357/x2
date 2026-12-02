@@ -36,7 +36,7 @@ use objects::{ErrArg, Exc, Gc, PyResult, Rt, int, numeric, object_of};
 use super::super::{bigint, ops_helpers, symbols};
 
 /// An index slot holding no entry.
-const EMPTY: u32 = u32::MAX;
+pub(super) const EMPTY: u32 = u32::MAX;
 pub(super) const HASH_MULTIPLIER: i64 = 0x9e37_79b9_7f4a_7c15_u64 as i64;
 pub(super) const HASH_SHIFT: i64 = 29;
 /// XORed into a `BigInt` key's unmixed hash: small n and n BigInt are never the same key,
@@ -523,6 +523,23 @@ impl Table {
     /// Fixed offset of the `u64` epoch a cursor's position is valid in.
     pub(super) const EPOCH_OFFSET: i64 = (size_of::<native::Native>() + offset_of!(Self, epoch)) as i64;
 
+    /// Fixed offset of the hint's entry position, a `u32`: [`EMPTY`] for none (a known vacancy
+    /// or no hint), else the position of the live entry the last helper or interpreter lookup
+    /// found or added, at [`TRACE_ENTRY_LAYOUT`] from the published entry buffer.
+    pub(super) const HINT_POS_OFFSET: i64 = (size_of::<native::Native>()
+        + offset_of!(Self, hint)
+        + offset_of!(Hint, pos)) as i64;
+
+    /// The key of the entry the hint names, for a trace that compares a query with it by
+    /// content ([`Self::HINT_POS_OFFSET`]).
+    pub(super) fn hinted_key(&self) -> Option<Value> {
+        let pos = self.hint.get().pos;
+        if pos == EMPTY {
+            return None;
+        }
+        self.entries.borrow().get(pos as usize).filter(|entry| entry.is_live()).map(|entry| entry.key)
+    }
+
     /// Fixed offset of the published entry buffer address ([`TraceLayout`]).
     pub(super) const ENTRIES_OFFSET: i64 =
         (size_of::<native::Native>() + offset_of!(Self, trace_layout) + offset_of!(TraceLayout, entries)) as i64;
@@ -530,6 +547,44 @@ impl Table {
     /// Number of live entries.
     pub(super) fn len(&self) -> usize {
         self.live.get()
+    }
+
+    /// [`Key::fast`] of a query of this table. A string whose hash is not cached yet (a key
+    /// built afresh for each lookup, such as a template literal) that equals the hinted
+    /// entry's key takes that key's hash instead of hashing its contents: a string key's hash
+    /// is its content hash, so a repeated lookup of one spelling hashes it only once.
+    #[inline]
+    pub(super) fn key_fast(&self, rt: &Rt, value: Value) -> Option<Key> {
+        if let Some(text) = Gc::<Str>::exact(value)
+            && string::cached_hash(text).is_none()
+            && let Some(hash) = self.hinted_text_hash(text)
+        {
+            return Some(Key { value, hash });
+        }
+        Key::fast(rt, value)
+    }
+
+    /// [`Key::new`] of a query of this table, as [`Self::key_fast`].
+    #[inline]
+    pub(super) fn key(&self, rt: &mut Rt, value: Value) -> Key {
+        match self.key_fast(rt, value) {
+            Some(key) => key,
+            None => Key::new(rt, value),
+        }
+    }
+
+    /// The hash of the hinted entry's key when that key is a string equal to `text`.
+    fn hinted_text_hash(&self, text: Gc<Str>) -> Option<u64> {
+        let pos = self.hint.get().pos;
+        if pos == EMPTY {
+            return None;
+        }
+        // SAFETY: as in `probe`. The lookup is bounds-checked and a hole's key is no string,
+        // so any position the hint holds is safe to read.
+        let entries = unsafe { &*self.entries.as_ptr() };
+        let entry = entries.get(pos as usize)?;
+        let stored = Gc::<Str>::exact(entry.key)?;
+        string::eq(stored, text).then_some(entry.hash)
     }
 
     /// The slot and entry position of `key`, or the empty slot that ends its probe (where it
@@ -1367,6 +1422,99 @@ mod tests {
                 table.hint.set(super::Hint { bits: b.value.to_bits(), ..stale });
                 assert_eq!(table.get(rt, b), Some(Value::FALSE));
             }
+        });
+    }
+
+    #[test]
+    fn the_published_hint_position_names_the_last_found_or_added_live_entry() {
+        let mut vm = crate::Interpreter::new(Default::default()).expect("interpreter");
+        let rt = &mut vm.main_context_mut().rt;
+        let ty = super::super::private_type(rt, &super::super::TABLE_TYPE).expect("table type");
+        abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, super::native::alloc(rt, ty, Table::default()).unwrap());
+            let owner = roots[0];
+            let table = super::of(&owner);
+            // What a trace reads at `HINT_POS_OFFSET` from the table's header.
+            // SAFETY: the offset lies inside the live table's native payload.
+            let published = || unsafe {
+                (owner.addr() as *const u8).add(Table::HINT_POS_OFFSET as usize).cast::<u32>().read_unaligned()
+            };
+            assert_eq!(table.hinted_key(), None);
+            assert_eq!(published(), EMPTY);
+            for n in 0..20 {
+                let k = Key::fast(rt, Value::int(n).unwrap()).unwrap();
+                table.set(rt, owner, k, Value::TRUE).unwrap();
+                assert_eq!(table.hinted_key(), Some(Value::int(n).unwrap()));
+                assert_eq!(published(), n as u32, "the appended entry's position");
+            }
+            let five = Key::fast(rt, Value::int(5).unwrap()).unwrap();
+            assert_eq!(table.get(rt, five), Some(Value::TRUE));
+            assert_eq!((table.hinted_key(), published()), (Some(Value::int(5).unwrap()), 5));
+            // Deleting any key leaves no hinted entry.
+            let seven = Key::fast(rt, Value::int(7).unwrap()).unwrap();
+            assert!(table.delete(rt, owner, seven));
+            assert_eq!((table.hinted_key(), published()), (None, EMPTY));
+            table.clear(rt, owner);
+            assert_eq!((table.hinted_key(), published()), (None, EMPTY));
+        });
+    }
+
+    #[test]
+    fn fresh_string_equal_to_the_hinted_key_takes_its_hash_unhashed() {
+        let mut vm = crate::Interpreter::new(Default::default()).expect("interpreter");
+        let rt = &mut vm.main_context_mut().rt;
+        let ty = super::super::private_type(rt, &super::super::TABLE_TYPE).expect("table type");
+        let spellings = ["80x", "81x", "a key longer than sixteen bytes", "wide \u{4e2d}\u{6587}"];
+        abi::rooted(rt, 1 + 2 * spellings.len(), |rt, roots| {
+            roots.set(0, super::native::alloc(rt, ty, Table::default()).unwrap());
+            let owner = roots[0];
+            let table = super::of(&owner);
+            // A fresh copy of a spelling for every query: never the stored object.
+            fn fresh(rt: &mut super::Rt, roots: &mut abi::RootSlots<'_>, spelling: &str, at: usize) -> Value {
+                roots.set(at, super::string::from_str(rt, spelling).unwrap());
+                let text = super::Gc::<super::Str>::exact(roots[at]).unwrap();
+                assert_eq!(super::string::cached_hash(text), None, "a fresh string is unhashed");
+                roots[at]
+            }
+            for (i, _) in spellings.iter().enumerate() {
+                let stored = fresh(rt, roots, spellings[i], 1 + i);
+                let key = table.key(rt, stored);
+                table.set(rt, owner, key, Value::int(i as i64).unwrap()).unwrap();
+            }
+            for round in 0..3 {
+                for (i, _) in spellings.iter().enumerate() {
+                    // The hint names the previous spelling: this query is hashed and found.
+                    let query = fresh(rt, roots, spellings[i], 1 + spellings.len() + i);
+                    let key = table.key_fast(rt, query).unwrap();
+                    let text = super::Gc::<super::Str>::exact(query).unwrap();
+                    assert_eq!(super::string::cached_hash(text), Some(key.hash as i64));
+                    assert_eq!(table.get(rt, key), Some(Value::int(i as i64).unwrap()), "round {round}");
+                    // Now the hint names it: a second fresh copy takes the stored hash unhashed.
+                    let again = fresh(rt, roots, spellings[i], 1 + spellings.len() + i);
+                    let hinted = table.key_fast(rt, again).unwrap();
+                    let text = super::Gc::<super::Str>::exact(again).unwrap();
+                    assert_eq!(super::string::cached_hash(text), None, "the hint spared the hash");
+                    assert_eq!(hinted.hash, key.hash);
+                    assert_eq!(table.get(rt, hinted), Some(Value::int(i as i64).unwrap()));
+                    assert!(table.has(rt, hinted));
+                }
+            }
+            // A deleted key leaves the hint a vacancy: an equal fresh string misses.
+            let query = fresh(rt, roots, spellings[1], 1 + spellings.len());
+            let key = table.key(rt, query);
+            assert!(table.delete(rt, owner, key));
+            let again = fresh(rt, roots, spellings[1], 1 + spellings.len());
+            let key = table.key(rt, again);
+            assert_eq!(table.get(rt, key), None);
+            assert_eq!(table.len(), spellings.len() - 1);
+            // An unequal string of the hinted key's length is hashed and misses.
+            let other = fresh(rt, roots, spellings[0], 1 + spellings.len());
+            let key = table.key(rt, other);
+            assert_eq!(table.get(rt, key), Some(Value::int(0).unwrap()));
+            roots.set(1 + spellings.len(), super::string::from_str(rt, "80y").unwrap());
+            let key = table.key(rt, roots[1 + spellings.len()]);
+            assert_eq!(table.get(rt, key), None);
+            assert_index_live(table);
         });
     }
 

@@ -372,9 +372,9 @@ fn a_callback_under_a_running_trace_records() {
 }
 
 /// A loop run 200 times per "action", each action allocating about 7 MB besides: its
-/// `--jit-hotloop` count spreads over more than the trip window's allocation, as code run a few
-/// times per user action of a long-running application does; and a loop whose count comes in
-/// one call.
+/// `--jit-hotloop` count spreads over more than the trip window's allocation (about 38 MB
+/// against 16 MB), as code run a few times per user action of a long-running application
+/// does; and a loop whose count comes in one call. `ACTIONS` is the number of actions.
 const PACED: &str = "\
 function rare(n) {
     let total = 0;
@@ -392,7 +392,7 @@ function hot(n) {
     return total;
 }
 let sum = 0;
-for (let action = 0; action < 40; action++) {
+for (let action = 0; action < ACTIONS; action++) {
     sum += rare(200);
     sum += churn(60000);
 }
@@ -518,22 +518,35 @@ fn a_loop_in_a_large_module_body_costs_its_iterations() {
 }
 
 #[test]
-fn javascript_trips_spread_over_much_allocation_do_not_record() {
+fn javascript_trips_spread_over_much_allocation_wait_out_refusals() {
     let dir = scratch("paced");
-    let script = dir.join("paced.js");
-    std::fs::write(&script, PACED).expect("write the script");
     let traced = |stderr: &str, name: &str| {
         stderr
             .lines()
             .any(|line| line.starts_with("[jit] summary trace") && line.contains(&format!("Loop at {name} pc")))
     };
-    let (stdout, stderr) = trace_dump(&script);
-    assert_eq!(stdout, "2428000 30000\n");
+    let slow_trips = |stderr: &str| stderr.lines().filter(|line| line.starts_with("[jit] slow trip at pc")).count();
+    let run = |actions: u32, env: &[(&str, &str)]| {
+        let script = dir.join(format!("paced{actions}.js"));
+        std::fs::write(&script, PACED.replace("ACTIONS", &actions.to_string())).expect("write the script");
+        trace_dump_with(&script, env)
+    };
+    // Eight actions: one count of `rare`, spread over more than the window, is refused and
+    // nothing else comes before the program ends.
+    let (stdout, stderr) = run(8, &[]);
+    assert_eq!(stdout, "485600 30000\n");
     assert!(stderr.contains("[jit] slow trip at pc"), "the slow count is refused: {stderr}");
-    assert!(!traced(&stderr, "rare"), "the slowly counted loop is not traced: {stderr}");
+    assert!(!traced(&stderr, "rare"), "the slowly counted loop waits: {stderr}");
     assert!(traced(&stderr, "hot"), "the loop counted in one call is traced: {stderr}");
-    let (stdout, stderr) = trace_dump_with(&script, &[("X2_JIT_TRIP_WINDOW", "0")]);
-    let _ = std::fs::remove_dir_all(&dir);
+    // Forty actions: each refused count doubles the window of the next, until one fits.
+    let (stdout, stderr) = run(40, &[]);
     assert_eq!(stdout, "2428000 30000\n");
-    assert!(traced(&stderr, "rare"), "without the window the loop is traced: {stderr}");
+    assert!(slow_trips(&stderr) >= 1, "the slow count is refused at first: {stderr}");
+    assert!(traced(&stderr, "rare"), "the widened window lets the steady loop record: {stderr}");
+    assert!(traced(&stderr, "hot"), "the loop counted in one call is traced: {stderr}");
+    let (stdout, stderr) = run(8, &[("X2_JIT_TRIP_WINDOW", "0")]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(stdout, "485600 30000\n");
+    assert_eq!(slow_trips(&stderr), 0, "without the window no count is refused: {stderr}");
+    assert!(traced(&stderr, "rare"), "without the window the loop is traced at once: {stderr}");
 }

@@ -883,6 +883,15 @@ unsafe fn materialise(
             SunkKind::Method(function) => {
                 objects::descr::new_bound_method(rt, function, Value::NONE)
             }
+            SunkKind::Match { payload, subject, last_index } => {
+                // The subject and `lastIndex` are values (the sink pass keeps the recipe's
+                // arguments real), rooted by the saved state and the conservative scan.
+                // SAFETY: caller contract; only value locations, never other sunk objects.
+                let subject = box_value(unsafe { state.raw(subject.loc) }, subject.ty);
+                // SAFETY: as above.
+                let last_index = box_value(unsafe { state.raw(last_index.loc) }, last_index.ty);
+                vm::js_runtime::regexp_match_array_at(rt, payload, subject, last_index)
+            }
             SunkKind::Function { code, spec, args } => {
                 // The arguments are values (the sink pass keeps call arguments real), rooted
                 // by the saved state and the conservative scan across the allocation.

@@ -674,8 +674,28 @@ pub const MAX_SIDE: usize = 100;
 /// Side traces per resume instruction in one tree.
 const MAX_SITE_SIDES: usize = 2;
 
-/// Machine code a root spends on side traces before it stops recording more exits.
+/// Side traces per `RETURN` in one tree: a caller guard that fails there returns into another
+/// caller, and each side trace is a return link into one more caller's continuation. An
+/// accessor read from many places (a reactive `computed`'s `() => node.read()`) returns into
+/// as many continuations; past the limit every return into another caller is a slow exit
+/// back at the `RETURN` (17 k per scenarios.tsx run with two links per site).
+const MAX_RETURN_SITE_SIDES: usize = 8;
+
+/// Machine code a root spends on side traces before it stops recording more exits: at least
+/// this much, or [`SIDE_BYTES_PER_ROOT_BYTE`] times the root's own code (`Engine::side_budget`).
 const MAX_SIDE_BYTES: usize = 128 * 1024;
+
+/// The side-trace budget per byte of the root's own code. A side trace runs on from its exit
+/// in the root's inlined frames to the root's anchor, so it inlines about as deep as the root
+/// does and is about as large: the marked lexer's `blockTokens` loop (17 KB, a dozen inlined
+/// frames) grew side traces of 6 to 30 KB, and 128 KiB was used up after five to twenty of
+/// them. Its exits left over (an `inlineQueue.push` that grows the array, about four per
+/// document, with a sunk object in 6 to 8 inlined frames, so no fast exit block either) took
+/// slow exits for good. [`MAX_SIDE`] still bounds the count.
+const SIDE_BYTES_PER_ROOT_BYTE: usize = 32;
+
+/// The most machine code any root spends on side traces.
+const MAX_SIDE_BYTES_SCALED: usize = 1 << 20;
 
 
 /// Retirements of one anchor's traces before the anchor is blacklisted for the run.
@@ -758,9 +778,59 @@ pub const RETURN_REARM: u32 = 1024;
 /// count took longer is armed again instead, so a count that later comes fast enough records.
 /// A count starts at the anchor's last trip, a stitch's arming, a side exit's trace install, or
 /// for a loop's or entry's first count where the code's counters were armed
-/// ([`Code::counters_armed_mib`]). Only for JavaScript code under the baseline tier, which runs
-/// what is not traced.
+/// ([`Code::counters_armed_mib`]). An entry's count, about eleven times a loop's, gets as many
+/// times this window ([`scaled_window`]), so both need the same rate of events per byte: held
+/// to a loop's window, the marked lexer's entries spread their counts over 10 to 64 windows
+/// and made 98 of its 167 refused trips in 2,000 documents. Only for JavaScript code under
+/// the baseline tier, which runs what is not traced.
 pub const TRIP_WINDOW_BYTES: u64 = 16 << 20;
+
+/// Doublings of [`TRIP_WINDOW_BYTES`] an anchor or exit earns by counting slowly: each count
+/// refused for spreading over more than its window widens the next one's ([`widened_window`]),
+/// up to this many doublings (64×, 1 GiB). Code that keeps coming back at a steady rate is hot,
+/// however much the program allocates meanwhile: the marked lexer allocates 0.7 MB per 2.5 KB
+/// document, so an exit taken four times per document spread each hot count of 256 over
+/// 45 MB and was refused for good (1,244 refused counts per 1,000 documents, 318 exits per
+/// document resuming in the interpreter; 9.1 M instructions per document against 7.5 M
+/// without the window). Rare code (an interactive session's once-a-turn paths) still waits
+/// its refusals out first, a count of hot trips each.
+pub const TRIP_WINDOW_DOUBLINGS: u8 = 6;
+
+/// Doublings one refused count may add to the next one's window ([`widened_window`]).
+pub const TRIP_WINDOW_STEP: u8 = 2;
+
+/// [`TRIP_WINDOW_BYTES`] (or its override `window`) widened by `slow` doublings.
+const fn paced_window(window: u64, slow: u8) -> u64 {
+    let doublings = if slow < TRIP_WINDOW_DOUBLINGS { slow } else { TRIP_WINDOW_DOUBLINGS };
+    window.saturating_mul(1 << doublings)
+}
+
+/// The window of a count of `events` events, `window` being the one of a count of `per` (a
+/// loop's `--jit-hotloop` back edges): as many times wider as the count is longer, never
+/// narrower.
+const fn scaled_window(window: u64, events: u16, per: u16) -> u64 {
+    if events <= per || per == 0 {
+        window
+    } else {
+        window.saturating_mul(events as u64) / per as u64
+    }
+}
+
+/// The doublings of the next count's window after a count that spread over `elapsed` bytes was
+/// refused under `slow` doublings: at least one more, and as many as make the window hold a
+/// quarter more than that count's spread, up to [`TRIP_WINDOW_STEP`] at once. A count that
+/// came at a steady rate then trips the next time (the marked lexer's exits spread each count
+/// over two to three windows, and waited out two refusals where one now does), while code
+/// whose counts spread over far more still climbs a refusal per step.
+const fn widened_window(window: u64, slow: u8, elapsed: u64) -> u8 {
+    let wanted = elapsed.saturating_add(elapsed / 4);
+    let most = slow.saturating_add(TRIP_WINDOW_STEP);
+    let mut next = slow.saturating_add(1);
+    while next < most && next < TRIP_WINDOW_DOUBLINGS && paced_window(window, next) < wanted {
+        next += 1;
+    }
+    next
+}
 
 /// Back edges a loop whose recordings left it twice must run in one activation before it is
 /// recorded again (`LOOP_UNROLL` + 1).
@@ -836,6 +906,10 @@ const JS_GUARD_WARMUP: u32 = 256;
 pub const STITCH_RETRY_ARRIVALS: u16 = 512;
 
 const NO_PROGRESS: Abort = Abort("exits keep returning to the anchor");
+
+/// Retires a bare return link that returns into more callers than its `RETURN` may link
+/// ([`MAX_RETURN_SITE_SIDES`]).
+const MANY_CALLERS: Abort = Abort("returns into more callers than it links");
 
 /// Hot-counter trips of a loop in code without `OPTIMIZED` before the baseline tier compiles it.
 ///
@@ -1003,8 +1077,9 @@ pub(crate) struct State {
     /// Loop anchors whose first trip waited ([`FIRST_TRIP_EDGES`]).
     pub(crate) first_waits: HashSet<usize, BuildHasherDefault<WordHasher>>,
     /// The heap's allocation clock at each paced anchor's last trip or arming, by anchor
-    /// address ([`TRIP_WINDOW_BYTES`]).
-    pub(crate) trip_clock: WordMap<usize, u64>,
+    /// address ([`TRIP_WINDOW_BYTES`]), and the doublings of its window that its counts refused
+    /// for spreading over more than their window earned ([`widened_window`]).
+    pub(crate) trip_clock: WordMap<usize, (u64, u8)>,
     /// Machine-code memory, mapped at the first install.
     pub(crate) mcode: Option<McodeArea>,
     /// Set when mapping failed: no trace is installed any more.
@@ -1455,9 +1530,11 @@ impl Engine {
     /// re-armed with a penalty (no retirement is counted), and the entry of a root without a
     /// loop (whose recording relied on that) jumps to its exit 0; a side trace is unlinked
     /// from its parent exit, which may grow a new side trace. An entry that cannot be patched
-    /// flushes every trace.
-    pub(crate) fn invalidate(&self, object: usize) {
-        for id in self.deps.take(object) {
+    /// flushes every trace. A change of a dict that keeps its entries (`change`: an append, a
+    /// key's attributes) invalidates only the traces that relied on its key set, not those
+    /// that load its entries (`crate::deps::LAYOUT`).
+    pub(crate) fn invalidate(&self, object: usize, change: objects::JitDepChange) {
+        for id in self.deps.take_change(object, change) {
             let Some(trace) = self.trace(id) else {
                 continue;
             };
@@ -1502,6 +1579,11 @@ impl Engine {
             self.forget_anchor(pc);
             unpatch_anchor(entry.code, entry.offset, entry.saved);
             self.unpublish_slot(&trace);
+            // Its entry jumps to its exit 0 now: the links into it leave there (through a
+            // fast exit block from the next one on), until the anchor's next root adopts them
+            // as it adopts a retired root's (`adopt_links`).
+            self.superseded.borrow_mut().entry(pc).or_default().push(id);
+            self.release_anchor_exits(&trace);
             let random = self.random();
             let penalty = {
                 let mut state = self.state.borrow_mut();
@@ -1773,14 +1855,16 @@ impl Engine {
     }
 
     /// True when the loop anchored at `header` (a loop header in its code's execution copy)
-    /// is known to be short: blacklisted, retired for short runs, or its recent recordings
-    /// left the loop (LuaJIT `innerloopleft`); a root recording may then unroll it instead of
-    /// aborting at it.
+    /// is known to be short: blacklisted, retired for short runs, or its recordings left the
+    /// loop (LuaJIT `innerloopleft`: the latest one, or twice, after which it waits for a long
+    /// activation, `LONG_LOOP_EDGES`); a recording may then unroll it instead of aborting or
+    /// stopping at it.
     pub fn unroll_inner(&self, header: *const Ins) -> bool {
         let state = self.state.borrow();
         let pc = header.addr();
         state.blacklist.contains(&pc)
             || state.short_loops.contains(&pc)
+            || state.left.get(&pc).is_some_and(|&left| left >= 2)
             || state
                 .penalties
                 .reason(pc)
@@ -1817,6 +1901,12 @@ impl Engine {
     /// inside that loop. A replacement root should link into it instead.
     pub(crate) fn failed_inner(&self, outer: *const Ins, inner: *const Ins) -> bool {
         self.state.borrow().failed_inner.get(&outer.addr()) == Some(&inner.addr())
+    }
+
+    /// The reason the last recording at the anchor at `pc` was given up for, while the anchor
+    /// is penalized.
+    pub(crate) fn last_abort(&self, pc: *const Ins) -> Option<Abort> {
+        self.state.borrow().penalties.reason(pc.addr())
     }
 
     /// Whether the anchor at `pc` will never start a trace again.
@@ -2170,6 +2260,71 @@ impl Engine {
         self.dump_trace(format_args!("cut the links into trace {}", trace.id));
     }
 
+    /// Whether root `root` still holds its anchor (it is neither retired nor invalidated).
+    fn holds_anchor(&self, root: &Trace) -> bool {
+        self.state
+            .borrow()
+            .anchors
+            .get(&root.code.at(root.anchor).addr())
+            .is_some_and(|entry| entry.trace == root.id)
+    }
+
+    /// Whether exit `exitno` of `trace` resumes in its loop frame at its tree root's anchor
+    /// (an entry root's entry guards included), not through its tail: the exits that take the
+    /// slow path while the root holds the anchor, so that the interpreter runs the anchored
+    /// instruction before the tree is entered there again (`decline_once`). Not a side
+    /// trace's exit at its own start that made no progress (outside a `RETURN`): the start
+    /// chain's give-up (`UNLINK_START_EXITS`) still counts those.
+    fn back_at_anchor(trace: &Trace, exitno: u32) -> bool {
+        let root = trace.root();
+        trace.tail.get() != Some(exitno)
+            && trace.code == root.code
+            && trace.snapshots.get(exitno as usize).is_some_and(|snapshot| {
+                snapshot.kind == ExitKind::Guard
+                    && snapshot.frames.is_empty()
+                    && snapshot.generators.is_empty()
+                    && (snapshot.pc == root.anchor
+                        || (trace.parent.is_none()
+                            && trace.kind == AnchorKind::Entry
+                            && exitno == 0))
+                    && !(trace.parent.is_some()
+                        && snapshot.pc == trace.anchor
+                        && !trace.resumes_at_return(exitno))
+            })
+    }
+
+    /// The anchor of root `root` no longer enters its tree (the root was retired or
+    /// invalidated), but links into the root still run it (a caller's call or return link, a
+    /// stitch tail, a side trace of another tree that ends at the anchor) until a new root of
+    /// the anchor adopts them. The tree's exits back at that anchor need the slow path no more:
+    /// the next entry attempt there runs the anchored instruction or enters the anchor's next
+    /// root, never this tree. Each such exit a fast exit block can restore gets one at its next
+    /// exit, which never comes back to the engine (`Engine::exit`). Without it every one of
+    /// them was a slow exit for good: a retired loop entered through its links (72 k per
+    /// lexer run at `TextStops.textLength`), an invalidated stitch (81 k at `askStartFrom`).
+    fn release_anchor_exits(&self, root: &Trace) {
+        let tree: Vec<Rc<Trace>> = self
+            .state
+            .borrow()
+            .traces
+            .iter()
+            .filter(|trace| trace.root().id == root.id)
+            .cloned()
+            .collect();
+        for trace in tree {
+            let mut pending = trace.pending_fast.borrow_mut();
+            for (exitno, snapshot) in trace.snapshots.iter().enumerate() {
+                let exitno = exitno as u32;
+                if Self::back_at_anchor(&trace, exitno)
+                    && trace.fast_slot(exitno).is_none()
+                    && crate::compile::fast_eligible(snapshot)
+                {
+                    pending.insert(exitno);
+                }
+            }
+        }
+    }
+
     /// Moves the links into the retired roots of `trace`'s anchor to `trace`, a root just
     /// installed there (its floor is set): each retired root's entry becomes a jump to
     /// `trace`'s entry, which has the same contract (the state in memory at the anchor, as a
@@ -2432,7 +2587,7 @@ impl Engine {
         }
         if self.trip_window(code).is_some() {
             let now = self.allocated();
-            self.state.borrow_mut().trip_clock.insert(pc, now);
+            self.state.borrow_mut().trip_clock.entry(pc).or_insert((0, 0)).0 = now;
         }
         self.forget_anchor(pc);
         self.dump_trace(format_args!("arm stitch at pc {cont}"));
@@ -2967,6 +3122,13 @@ impl Engine {
         })
     }
 
+    /// The calls an entry counts past its baseline warm-up before it trips, as `entry_trip`
+    /// arms it.
+    fn entry_count(vm: &VmThread) -> u16 {
+        let config = vm.config();
+        vm::hot::scaled(vm, config.hot_func.saturating_sub(vm::hot::rearm(config, false)).max(1))
+    }
+
     /// Whether the trip of `start` came within its allocation window of where its hot count
     /// started ([`TRIP_WINDOW_BYTES`]), or its trips are not paced. Otherwise the anchor is
     /// armed again with its threshold and the trip starts nothing; either way the next count
@@ -2975,28 +3137,38 @@ impl Engine {
         let Some(window) = self.trip_window(start.code) else {
             return true;
         };
+        let loop_count = vm::hot::scaled(vm, vm::hot::rearm(vm.config(), true));
+        let entry_count = Self::entry_count(vm);
+        // An entry's count is many times a loop's: its window is as many times wider, so that
+        // both kinds need the same rate of events per byte allocated to trip.
+        let window = match start.kind {
+            AnchorKind::Entry => scaled_window(window, entry_count, loop_count),
+            AnchorKind::Loop | AnchorKind::Stitch => window,
+        };
         let now = self.allocated();
-        let armed = self.state.borrow_mut().trip_clock.insert(start.pc.addr(), now);
+        let (armed, slow) = {
+            let mut state = self.state.borrow_mut();
+            let entry = state.trip_clock.entry(start.pc.addr()).or_insert((u64::MAX, 0));
+            let armed = core::mem::replace(&mut entry.0, now);
+            // Counts spread too widely widen the next one's window (`widened_window`).
+            let slow = entry.1;
+            (armed, slow)
+        };
         // A first count started where the code's counters were armed, in MiB modulo 2^16.
-        let elapsed = armed.map_or_else(
-            || u64::from(((now >> 20) as u16).wrapping_sub(start.code.counters_armed_mib())) << 20,
-            |armed| now.saturating_sub(armed),
-        );
-        if elapsed <= window {
+        let elapsed = if armed == u64::MAX {
+            u64::from(((now >> 20) as u16).wrapping_sub(start.code.counters_armed_mib())) << 20
+        } else {
+            now.saturating_sub(armed)
+        };
+        if elapsed <= paced_window(window, slow) {
             return true;
         }
-        let config = vm.config();
+        if let Some(entry) = self.state.borrow_mut().trip_clock.get_mut(&start.pc.addr()) {
+            entry.1 = widened_window(window, slow, elapsed);
+        }
         match start.kind {
-            AnchorKind::Loop => {
-                let count = vm::hot::scaled(vm, vm::hot::rearm(config, true));
-                self.park(start.code, start.kind, start.anchor, count);
-            }
-            AnchorKind::Entry => {
-                // The count past the baseline warm-up, as `entry_trip` arms it.
-                let count = config.hot_func.saturating_sub(vm::hot::rearm(config, false)).max(1);
-                let count = vm::hot::scaled(vm, count);
-                self.park(start.code, start.kind, start.anchor, count);
-            }
+            AnchorKind::Loop => self.park(start.code, start.kind, start.anchor, loop_count),
+            AnchorKind::Entry => self.park(start.code, start.kind, start.anchor, entry_count),
             AnchorKind::Stitch => {
                 if let Some((left, _)) = self.state.borrow_mut().armed.get_mut(&start.pc.addr()) {
                     *left = JS_STITCH_WARMUP;
@@ -3764,6 +3936,7 @@ impl Engine {
             .entry(pc.addr())
             .or_default()
             .push(trace.id);
+        self.release_anchor_exits(trace);
         self.count(|stats| &mut stats.retired);
         self.dump_event(
             format_args!("retire trace {}: {}", trace.id, reason.0),
@@ -3984,7 +4157,12 @@ impl Engine {
         if retired || (exitno == 0 && trace.entry_cut.get()) {
             // A trace of a retired generation, still on a stack: restore and leave, nothing
             // grows from it or is patched into it any more. So does a link into a retired
-            // root whose entry was cut (`cut_entry`): the interpreter goes on at its anchor.
+            // root whose entry was cut (`cut_entry`): the interpreter goes on at its anchor,
+            // from the next link on through a fast exit block that never comes back here
+            // (`release_anchor_exits` made exit 0 eligible).
+            if !retired {
+                self.promote_exit(&trace, exitno, state, (0, u32::MAX));
+            }
             if snapshot.kind != ExitKind::Sync {
                 let code = if trace.tail.get() == Some(exitno) {
                     trace.tail_code.get().unwrap_or(trace.code)
@@ -4105,8 +4283,13 @@ impl Engine {
         // hot return notification. In particular it must not arm a caller's stitch.
         let warming = trace.pending_fast.borrow().contains(exitno);
         let hotexit = self.exit_threshold(&trace, exitno);
-        let promoted = counter.get() == self.options.hotexit().clamp(1, 3)
+        // Tried once, at the third exit, or at the next exit after the exit became eligible
+        // later (`release_anchor_exits`).
+        let promoted = counter.get() >= self.options.hotexit().clamp(1, 3)
             && self.promote_exit(&trace, exitno, state, (counter.get(), hotexit));
+        // An exit back at the anchor of a tree that no longer holds it: its root was retired
+        // or invalidated, and only links into it still run it (`release_anchor_exits`).
+        let released = Self::back_at_anchor(&trace, exitno) && !self.holds_anchor(root);
         let mut tail_side = false;
         if tail {
             // The interpreter makes the call the trace stopped at: the word after it is a
@@ -4245,6 +4428,15 @@ impl Engine {
         let resume = unsafe { (*th).pc };
         // SAFETY: caller contract; nothing else borrows the interpreter state here.
         let vm = unsafe { VmThread::from_thread(th) };
+        if released {
+            // The anchor enters another root or none: nothing to decline, grow or retire, and
+            // the exit's fast exit block (promoted above) need not come back.
+            trace.rearm_exit(exitno, u32::MAX);
+            if vm.rt.thread().pending_poll() != 0 && !Self::service_poll(vm) {
+                return EXIT_RAISE;
+            }
+            return EXIT_CONTINUE;
+        }
         // Exits with inlined frames start side traces that keep the frames virtual (the head
         // stores their slots, docs/contracts/jit.md §10.5; sunk objects are materialised by
         // the head, `exit::x2_jit_unsink`, a sunk closure running in a frame among them, which
@@ -4454,8 +4646,12 @@ impl Engine {
             {
                 vm.jit_local.redirect.set(Some((anchor.addr(), side)));
             }
+            // So does a stitch root whose first guard rejects the arrivals (a branch on the
+            // call's result taken the other way: blockTokens' `isBlankNewline` loop, 35 k exits
+            // per lexer run): its side trace records that path from the stitch point. (An
+            // entry trace's entry guards are judged by `note_entry_guard_exit` instead.)
             let side = (recordable || restore_side)
-                && trace.kind == AnchorKind::Loop
+                && matches!(trace.kind, AnchorKind::Loop | AnchorKind::Stitch)
                 && trace
                     .side_aborts
                     .get(exitno as usize)
@@ -4485,6 +4681,23 @@ impl Engine {
             {
                 self.retire(&trace, NO_PROGRESS, false);
             }
+        } else if counter.get() >= hotexit
+            && recordable
+            && root.kind == AnchorKind::Stitch
+            && resume == root.code.at(root.anchor)
+            && !self.options.knobs().noreclink
+            && trace.resumes_at_return(exitno)
+            // SAFETY: the exit restored and published the returning frame at its BASE.
+            && unsafe { Self::site_full(root, trace.code, (resume, 0), state.base()) }
+        {
+            // A bare return link (a stitch at the `RETURN` after a call, which the callee's
+            // return link enters) that returns into more callers than its site may link: every
+            // return into another caller came back here through the slow path, which declines
+            // the anchor so that the interpreter runs the `RETURN` (a reactive `computed`'s
+            // `() => node.read()`: 36 k per engine.tsx run). Retired for good: its links keep
+            // running the callers it links, and the others leave at the `RETURN` through fast
+            // exit blocks (`release_anchor_exits`).
+            self.retire(root, MANY_CALLERS, true);
         } else if counter.get() >= hotexit && recordable {
             // An exit that resumes at a `RETURN` of a recursive call returns into the same
             // code: the code after that call becomes a continuation, the target of a return
@@ -4522,13 +4735,25 @@ impl Engine {
                     // SAFETY: the exit restored and published the returning frame at its BASE.
                     unsafe { self.arm_return_continuation(state.base(), Some(trace.code)) };
                 }
+                // A side trace's exit back at its root's anchor after the side trace's progress
+                // (a loop root's side trace that recorded the loop's last pass, its guard on the
+                // loop condition failing at every other pass: blockTokens' `lineStarts.push`
+                // loop, 23 k exits per lexer run) starts there after the full restore, as the
+                // root's own exits there do: it records through the anchor and links back to
+                // the root when it comes round, instead of every such pass running one
+                // iteration in the interpreter.
+                let back_at_root = trace.parent.is_some()
+                    && snapshot.frames.is_empty()
+                    && snapshot.generators.is_empty()
+                    && matches!(root.kind, AnchorKind::Loop | AnchorKind::Stitch)
+                    && resume == root.code.at(root.anchor);
                 self.start_side(
                     vm,
                     &trace,
                     exitno,
                     snapshot,
                     resume,
-                    (returns && resume == anchor, event),
+                    ((returns && resume == anchor) || back_at_root, event),
                 );
             }
         } else if counter.get() >= hotexit && restore_side {
@@ -5201,6 +5426,14 @@ impl Engine {
         true
     }
 
+    /// The machine code `root`'s tree may spend on side traces: [`MAX_SIDE_BYTES`], or
+    /// [`SIDE_BYTES_PER_ROOT_BYTE`] times the root's own code up to [`MAX_SIDE_BYTES_SCALED`].
+    fn side_budget(root: &Trace) -> usize {
+        root.len
+            .saturating_mul(SIDE_BYTES_PER_ROOT_BYTE)
+            .clamp(MAX_SIDE_BYTES, MAX_SIDE_BYTES_SCALED)
+    }
+
     /// Count installs, not attempts or live links. The list is bounded by MAX_SIDE,
     /// allocated only on roots that actually grow, and discarded with the root.
     fn site_sides(root: &Trace, (pc, depth): (*const Ins, usize)) -> usize {
@@ -5245,28 +5478,39 @@ impl Engine {
     }
 
     /// Whether `root`'s tree used its [`MAX_SITE_SIDES`] side traces resuming at `pc` of
-    /// `code`. Return links of a frame returning into its own code are exempt: recursion needs
-    /// one per self-call (binarytrees' `createTree` returns into both of its calls and into
-    /// `main`), those are few, and [`MAX_SIDE`] and `MAX_SIDE_BYTES` still bound the tree.
+    /// `code`, or its [`MAX_RETURN_SITE_SIDES`] at a `RETURN` (return links into other
+    /// callers). Return links of a frame returning into its own code are exempt: recursion
+    /// needs one per self-call (binarytrees' `createTree` returns into both of its calls and
+    /// into `main`), those are few, and [`MAX_SIDE`] and `MAX_SIDE_BYTES` still bound the tree.
     ///
     /// # Safety
     /// `base` is the published base of the frame running `code` at `pc`.
     unsafe fn site_full(root: &Trace, code: Gc<Code>, (pc, depth): (*const Ins, usize), base: *mut Value) -> bool {
-        Self::site_sides(root, (pc, depth)) >= MAX_SITE_SIDES
-            && !(code
-                .offset_of(pc)
-                .and_then(|at| code.canon().get(at as usize))
-                .is_some_and(|ins| matches!(ins.op(), Some(Op::RETURN | Op::RETURN_NONE)))
-                // SAFETY: caller contract.
-                && unsafe { return_continuation(base) }.is_some_and(|(caller, _)| caller == code))
+        let sides = Self::site_sides(root, (pc, depth));
+        if sides < MAX_SITE_SIDES {
+            return false;
+        }
+        let at_return = code
+            .offset_of(pc)
+            .and_then(|at| code.canon().get(at as usize))
+            .is_some_and(|ins| matches!(ins.op(), Some(Op::RETURN | Op::RETURN_NONE)));
+        if !at_return {
+            return true;
+        }
+        // SAFETY: caller contract.
+        if unsafe { return_continuation(base) }.is_some_and(|(caller, _)| caller == code) {
+            return false;
+        }
+        sides >= MAX_RETURN_SITE_SIDES
     }
 
     /// Starts recording a side trace of the hot exit `exitno` of `trace`, which resumed the
     /// interpreter at `resume` in the loop frame (LuaJIT `trace_hotside`): unless the exit is
     /// linked or blacklisted already, resumes at another trace's anchor (the interpreter enters
     /// that trace at once; `restored`: an exit inside inlined generator bodies or back to the
-    /// root's own anchor, whose side trace starts at `resume` in the loop frame after the full
-    /// restore and runs through that anchor), or the engine cannot record now.
+    /// root's own anchor, the root's or one of its side traces' after their progress, whose
+    /// side trace starts at `resume` in the loop frame after the full restore and runs through
+    /// that anchor), or the engine cannot record now.
     fn start_side(
         &self,
         vm: &mut VmThread,
@@ -5291,8 +5535,12 @@ impl Engine {
         // a side trace: it records on in those frames (through the loop, or into its trace
         // with a call link) where the exit would materialise them and enter that trace
         // from the interpreter at every pass.
+        let tree_root = trace.root();
         let at_anchor = snapshot.frames.is_empty()
-            && (!restored || resume != trace.code.at(trace.anchor))
+            && (!restored
+                || (resume != trace.code.at(trace.anchor)
+                    && (!snapshot.generators.is_empty()
+                        || resume != tree_root.code.at(tree_root.anchor))))
             && vm::jit_api::is_anchor(byte)
             && byte != vm::jit_api::JBASE;
         if blacklisted
@@ -5317,7 +5565,12 @@ impl Engine {
                 0 => trace.installed_at.get(),
                 armed => armed,
             };
-            if now.saturating_sub(armed) > window {
+            let slow = trace.hot_slow.get(exit).map_or(0, Cell::get);
+            let elapsed = now.saturating_sub(armed);
+            if elapsed > paced_window(window, slow) {
+                if let Some(cell) = trace.hot_slow.get(exit) {
+                    cell.set(widened_window(window, slow, elapsed));
+                }
                 if let Some(counter) = trace.exit_counts.get(exit) {
                     counter.set(0);
                 }
@@ -5325,7 +5578,7 @@ impl Engine {
                 self.dump_trace(format_args!(
                     "slow hot exit {exitno} of trace {}: {} bytes allocated since armed",
                     trace.id,
-                    now.saturating_sub(armed)
+                    elapsed
                 ));
                 return;
             }
@@ -5346,7 +5599,8 @@ impl Engine {
                     >= Self::site_limit(root, resume, &snapshot.frames)
             };
         if site_full
-            || root.side_sites.borrow().len() >= MAX_SIDE || root.side_bytes.get() >= MAX_SIDE_BYTES
+            || root.side_sites.borrow().len() >= MAX_SIDE
+            || root.side_bytes.get() >= Self::side_budget(root)
         {
             // A few large branches can use the budget before the trace count does.
             if let Some(aborts) = trace.side_aborts.get(exit) {
@@ -6269,5 +6523,45 @@ impl JitEngine for Engine {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TRIP_WINDOW_DOUBLINGS, paced_window, scaled_window, widened_window};
+
+    const W: u64 = 16 << 20;
+
+    /// A refused count widens the next window to hold its own spread with a quarter to spare,
+    /// two doublings at most per refusal and never past the cap; a count just over its window
+    /// still earns one doubling.
+    #[test]
+    fn a_refused_count_widens_the_next_window_to_its_spread() {
+        // Just over the window: one doubling, as before.
+        assert_eq!(widened_window(W, 0, W + 1), 1);
+        // 2.3 windows (the lexer's exits): four windows at once, so a steady second count fits.
+        let next = widened_window(W, 0, W * 23 / 10);
+        assert_eq!(next, 2);
+        assert!(paced_window(W, next) >= W * 23 / 10);
+        // 1.7 windows wants 2.1 with the margin: two doublings, not one.
+        assert_eq!(widened_window(W, 0, W * 17 / 10), 2);
+        // Far more spread: two doublings per refusal, a count of hot trips each.
+        assert_eq!(widened_window(W, 0, 40 * W), 2);
+        assert_eq!(widened_window(W, 2, 40 * W), 4);
+        assert_eq!(widened_window(W, 4, 40 * W), 6);
+        // At the cap the count stays refused, its window no wider.
+        let capped = widened_window(W, TRIP_WINDOW_DOUBLINGS, 1000 * W);
+        assert_eq!(paced_window(W, capped), paced_window(W, TRIP_WINDOW_DOUBLINGS));
+        assert_eq!(widened_window(W, 5, 1000 * W), 6);
+    }
+
+    /// An entry's count of 11,488 calls gets eleven loop windows; a count no longer than a
+    /// loop's keeps the loop's window.
+    #[test]
+    fn a_longer_count_gets_a_proportionally_wider_window() {
+        assert_eq!(scaled_window(W, 11_488, 1024), W * 11_488 / 1024);
+        assert_eq!(scaled_window(W, 1024, 1024), W);
+        assert_eq!(scaled_window(W, 256, 1024), W);
+        assert_eq!(scaled_window(W, 100, 0), W);
     }
 }

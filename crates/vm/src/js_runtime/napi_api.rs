@@ -35,6 +35,9 @@ pub use super::remote::{Remote, RemoteTask, hold_work, release_work, remote};
 static FUNCTIONS: StateKey = StateKey::new("js.napi.functions");
 /// The `internal:napi-natives` dict, built once per interpreter.
 static NATIVES: StateKey = StateKey::new("js.napi.natives");
+/// The first function [`register_function`] recorded: every Node-API function is a closure
+/// of its code (`makeFunction`'s wrapper), which [`direct_call`] recognizes.
+static WRAPPER: StateKey = StateKey::new("js.napi.wrapper");
 
 /// `typeof`, as Node-API's `napi_valuetype` sees it (externals are objects here; the C API
 /// tells them apart).
@@ -455,7 +458,57 @@ pub fn register_function(vm: &mut VmThread, function: Value, record: Value) -> P
         map = weak_collections::new_map(&mut vm.rt)?;
         vm.set_state(&FUNCTIONS, map);
     }
-    weak_collections::put(&mut vm.rt, map, function, record)
+    weak_collections::put(&mut vm.rt, map, function, record)?;
+    if vm.state(&WRAPPER).is_unbound() && Gc::<Function>::exact(function).is_some() {
+        vm.set_state(&WRAPPER, function);
+    }
+    Ok(())
+}
+
+/// Whether `function` is a Node-API function: a closure of `makeFunction`'s wrapper, which
+/// [`register_function`] records as it is made. Pure; a call of it runs no frame of its own
+/// ([`direct_call`]).
+#[must_use]
+pub fn is_function(vm: &VmThread, function: Gc<Function>) -> bool {
+    Gc::<Function>::exact(vm.state(&WRAPPER)).is_some_and(|wrapper| wrapper.code() == function.code())
+}
+
+/// A positional call of `function` with receiver `receiver` (`None`: a plain call) and
+/// `args`, run as its body would run it when it is a Node-API function (`makeFunction`'s
+/// wrapper: `call(record, this, args)`), straight into [`super::NapiHooks::call`] without
+/// the wrapper's frame and rest array. `None`, with nothing done, for every other function.
+///
+/// The wrapper is `JS_THIS` code without `METHOD`, so a plain call binds `undefined`.
+pub(crate) fn direct_call(
+    vm: &mut VmThread,
+    function: Gc<Function>,
+    receiver: Option<Value>,
+    args: &[Value],
+) -> Option<PyResult<Value>> {
+    if !is_function(vm, function) {
+        return None;
+    }
+    let hooks = napi_hooks()?;
+    let map = vm.state(&FUNCTIONS);
+    let rt = &mut vm.rt;
+    let record = weak_collections::get(rt, map, function.value(rt)).ok()??;
+    // The receiver and arguments may lie in native storage: rooted until the callback holds
+    // them in handles.
+    let this = receiver.unwrap_or(Value::UNDEFINED);
+    let mut this_root = abi::RootRange::new(&raw const this, 1);
+    let mut args_root = abi::RootRange::new(args.as_ptr(), args.len());
+    // SAFETY: both ranges and their storage outlive the links; unlinked in reverse order.
+    unsafe {
+        rt.th.link_roots(&raw mut this_root);
+        rt.th.link_roots(&raw mut args_root);
+    }
+    let result = (hooks.call)(rt, record, this, args);
+    // SAFETY: linked above.
+    unsafe {
+        rt.th.unlink_roots(&raw mut args_root);
+        rt.th.unlink_roots(&raw mut this_root);
+    }
+    Some(result)
 }
 
 /// `new ctor(...args)` of a Node-API function: a receiver inheriting `ctor.prototype`, passed

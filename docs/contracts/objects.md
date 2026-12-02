@@ -146,6 +146,20 @@ or 255 (no prediction, including ID zero). Pointers to published projections rem
 valid until runtime teardown; an assigned ordinal is never changed. Projections
 neither root receivers nor record their values.
 
+**JS private names.** A JS class with instance private names (`#x` fields, methods and
+accessors) gets one hidden trailing field per name, appended to its instance layout right
+after the class is created and before any instance exists
+(`typeops::reserve_private_fields`, `Type::js_private_fields`). Instances of the class and
+of its subclasses (whose layouts extend it) keep each element in its field; `UNBOUND` means
+the element is absent, which is the brand check. No descriptor names these fields, so JS
+reflection, enumeration, proxies, freezing and `__dict__` never see them. A class that
+would inherit an inline `__dict__` switches back to a trailing one, as a `__slots__`
+subclass does, and a class with hidden fields never takes the inline form. Two classes
+that each added hidden fields never trade instances through `__class__` assignment
+(`mro::check_compatible`). Every other receiver of a private name (an object a base
+constructor returned, an array, a proxy, a native or builtin-subclass instance, a class's
+static names) keeps its elements in a record in the private environment's weak table.
+
 **JS properties on native objects.** A native JS receiver's internal payload is
 not its own-property namespace. Enrolled native JS types use a traced trailing
 dictionary field (reusing an existing instance dictionary if present), without
@@ -164,6 +178,14 @@ getter must prove the receiver has no shadowing own property; materializing the
 dictionary does not change the receiver's type version. A cached index is valid
 only under its current storage/layout and key guards. In particular, string
 layout IDs alone never prove symbol identity.
+
+A builtin object's lazy data property (`properties::define_lazy`) is an ordinary
+own key with its attributes from the start; its table entry holds the function
+computing the value, flagged `ACCESSOR | LAZY`. `properties::own` computes it
+and stores the value in place on first read, store or reflection; only
+attribute-only internal methods (`HasProperty`, own-key filtering, `[[Delete]]`)
+use `properties::own_attributes`, which reports it without computing it. Freezing
+or sealing computes every pending one first.
 
 Strings: intern identifiers, attribute/global names and `sys.intern` only (weak table). Hash is SipHash-1-3 with a per-process key, computed lazily, cached. Dict lookups with an interned key try pointer equality first.
 

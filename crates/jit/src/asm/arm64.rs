@@ -4174,6 +4174,7 @@ fn allocation_info(cx: &Cx<'_, '_>, ins: IrIns) -> Result<(crate::ir::CallInfo, 
         IrOp::NEWSTR => ("str_copy", 0),
         IrOp::NEWMETHOD => ("new_method", 0),
         IrOp::NEWFUNC => ("new_function", 0),
+        IrOp::NEWMATCH => ("new_match", 0),
         IrOp::NEWOBJ => ("alloc_object", ins.op2),
         IrOp::NEWBIGINT => ("alloc_bigint", 0),
         IrOp::NEWCELL => ("alloc_cell", 0),
@@ -4615,6 +4616,12 @@ fn alloc_slow_call(
         // `new_function(th, code, spec, parent, w0, w1)` from the argument chain.
         let args = crate::ir::sunk::format_args(cx.ir, ins.ref1())
             .ok_or(AsmError::BadIr("bad NEWFUNC arguments"))?;
+        cx.call_arguments(&args, info.args)?;
+        return publish(cx, r);
+    } else if ins.op() == IrOp::NEWMATCH {
+        // `new_match(th, payload, subject, last_index)` from the argument chain.
+        let args = crate::ir::sunk::match_args(cx.ir, ins.ref1())
+            .ok_or(AsmError::BadIr("bad NEWMATCH arguments"))?;
         cx.call_arguments(&args, info.args)?;
         return publish(cx, r);
     }

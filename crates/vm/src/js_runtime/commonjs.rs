@@ -58,7 +58,11 @@ static NATIVE_FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("setMainModule", NativeFn::JsOneArg(set_main_module)),
     MethodDef::method("run", NativeFn::Positional { min: 1, max: 1, f: run }),
     // No `NativeSig`: loads library modules and imports Python modules.
-    MethodDef::method("builtin", NativeFn::Positional { min: 1, max: 1, f: builtin }),
+    MethodDef::method("builtin", NativeFn::Positional { min: 1, max: 2, f: builtin }),
+    // No `NativeSig`: the export's first read calls back into JavaScript.
+    MethodDef::method("lazyExport", NativeFn::Positional { min: 3, max: 3, f: super::modules::lazy_export }),
+    // No `NativeSig`: the property's first use calls back into JavaScript.
+    MethodDef::method("lazyProperty", NativeFn::Positional { min: 6, max: 6, f: super::modules::lazy_property }),
     // No `NativeSig`: reads the file system and raises a `ResolveMessage` built by running
     // JavaScript (`internal:resolve-message`).
     MethodDef::method("resolve", NativeFn::Positional { min: 2, max: 3, f: loader::native_resolve }),
@@ -336,8 +340,10 @@ fn environment_text(rt: &mut Rt, value: Value) -> PyResult<Value> {
 
 /// `builtin(name)`: what `require` returns for a module the resolver names rather than a file
 /// (`node:fs`, `bun:ffi`, `internal:blob`): a library module's `default` export, or its
-/// namespace when it has none; for `py:<name>`, the Python module. A builtin x2 has no
-/// module for throws Bun's `ERR_UNKNOWN_BUILTIN_MODULE` `ResolveMessage`.
+/// namespace when it has none; for `py:<name>`, the Python module. `builtin(name, true)` is a
+/// library module's namespace even when it has a `default` export (the library's own lazy
+/// reads of a named export). A builtin x2 has no module for throws Bun's
+/// `ERR_UNKNOWN_BUILTIN_MODULE` `ResolveMessage`.
 fn builtin(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let Some(specifier) = Gc::<Str>::exact(arg(args, 0)).map(rust_text) else {
         return Err(type_error(rt, "builtin() needs a module specifier"));
@@ -355,6 +361,9 @@ fn builtin(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     };
     let module = library::load(vm, &library_name)?;
     let namespace = modules::exported(&mut vm.rt, module)?;
+    if arg(args, 1) == Value::TRUE {
+        return Ok(namespace);
+    }
     let default = modules::export_of(&mut vm.rt, module, "default")?;
     Ok(if default.is_undefined() { namespace } else { default })
 }

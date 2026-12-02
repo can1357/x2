@@ -116,6 +116,10 @@ pub(super) fn record(
     } else {
         leaf.accepts(runtime(rec), receiver, value(0), value(1))
     };
+    // A global or sticky `RegExp` step writes `lastIndex`: the call goes through the leaf's
+    // storing entry, which the trace treats as a store.
+    let storing = !accepts && leaf.stores(runtime(rec), receiver, value(0));
+    let accepts = accepts || storing;
     if !accepts {
         return Ok(false);
     }
@@ -224,7 +228,10 @@ pub(super) fn record(
             // A candidate registered above rolls back whatever is recorded from here on.
             match join::js_case(rec, leaf, this)? {
                 Some(result) => result,
-                None => helpers::call(rec, natives::JS_LEAF, &[selector, this, a0, a1])?,
+                None => {
+                    let id = if storing { natives::JS_LEAF_STORE } else { natives::JS_LEAF };
+                    helpers::call(rec, id, &[selector, this, a0, a1])?
+                }
             }
         };
         if rec.ty(result) == IrType::VAL {
@@ -445,6 +452,32 @@ fn string_range_leaf(
         let needle = access::slice_typed(rec, first, IrType::STR)?;
         let pos = bound(rec, 1, second, 0)?;
         helpers::call(rec, natives::JS_STR_INCLUDES, &[source, needle, pos]).map(Some)
+    } else if let Some(text) = Gc::<Str>::exact(rec.value(slot)).filter(|&text| string::unit_width(text) == 1) {
+        // One byte per unit: UTF-16 offsets are unit indices, so the trace clamps the bounds
+        // itself (specialized on their observed signs) and only the cut is a call.
+        let contents = join::contents(rec, source);
+        let state = rec.emit(IrOp::FLOAD, IrType::U32, contents.0, Field::StrState as u16)?;
+        let state = rec.emit(IrOp::CONV, IrType::I64, state.0, conv_mode(IrType::U32, IrType::I64))?;
+        let wide = rec.ki64(6)?;
+        let width = rec.emit(IrOp::BAND, IrType::I64, state.0, wide.0)?;
+        let zero = rec.ki64(0)?;
+        rec.guard(IrOp::EQ, width, zero)?;
+        let len = rec.emit(IrOp::FLOAD, IrType::I64, contents.0, Field::StrLength as u16)?;
+        let len_now = string::len(text);
+        let mut ends = [zero, len];
+        for (index, (end, operand)) in ends.iter_mut().zip([first, second]).enumerate() {
+            let observed = args.clone().nth(index).map_or(Value::UNDEFINED, |slot| rec.value(slot));
+            if observed.is_undefined() {
+                // The default bound; a present `undefined` argument is guarded as one.
+                crate::record::slice_use::js_bound(rec, (operand, observed), 0)?;
+            } else {
+                *end = access::unit_bound(rec, (operand, observed), len, len_now, *end)?;
+            }
+        }
+        let [lo, hi] = ends;
+        // A reversed interval selects nothing.
+        let hi = rec.emit(IrOp::MAX, IrType::I64, hi.0, lo.0)?;
+        helpers::call(rec, natives::JS_STR_RANGE, &[source, lo, hi]).map(Some)
     } else {
         let start = bound(rec, 0, first, 0)?;
         let end = bound(rec, 1, second, i64::MAX)?;
@@ -759,6 +792,73 @@ fn inline_math(rec: &mut Recorder, leaf: JsLeaf, args: Range<usize>) -> RecResul
     Ok(Some(result))
 }
 
+/// An intrinsic `test` or `exec` of a plain `RegExp` on a string, run by the trace itself under
+/// a `vm::js_runtime::regexp_direct_plan`: the class and its version (the `exec` a `test`
+/// looks up), no instance dict, the compiled payload by identity (the program and flags), and
+/// `lastIndex` an immediate integer read in place. A `test` is the payload's match end
+/// (`js_regexp_match_end`, which allocates nothing) and, for a global or sticky program, the
+/// trace's own store of the new `lastIndex` (the end, or 0); an `exec` builds its match array
+/// in `js_regexp_exec`, which writes a stateful program's `lastIndex` itself.
+fn regexp_direct(
+    rec: &mut Recorder,
+    leaf: JsLeaf,
+    receiver: (Option<usize>, Value),
+    text_slot: usize,
+    plan: &vm::js_runtime::RegExpDirectPlan,
+    capacity: u32,
+) -> RecResult<IrRef> {
+    let object = access::receiver_object(rec, receiver)?;
+    let version = runtime(rec).type_of(receiver.1).version.get();
+    access::guard_shape(rec, object, receiver.1, version)?;
+    for (field, expected) in plan.exact_fields {
+        let at = access::field_ref(rec, object, capacity, field)?;
+        let live = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+        let expected = rec.constant(expected)?;
+        let expected = rec.boxed(expected)?;
+        rec.guard(IrOp::EQ, live, expected)?;
+    }
+    // ToLength(Get(re, "lastIndex")) calls nothing for an immediate integer; any other value
+    // (a `valueOf` hook) exits.
+    let at = access::field_ref(rec, object, capacity, plan.index_field)?;
+    let index = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+    let index = rec.emit(IrOp::UNBOX, IrType::INT.guarded(), index.0, 0)?;
+    let start = access::widen(rec, index)?;
+    let text = rec.get(text_slot)?;
+    let text = access::slice_typed(rec, text, IrType::STR)?;
+    if leaf == JsLeaf::RegExpExec {
+        // The match array kept virtual, when the program's groups fit the positions buffer.
+        let observed = objects::instance::field(runtime(rec), receiver.1, plan.index_field);
+        if let Some(subject) = Gc::<Str>::exact(rec.value(text_slot))
+            && observed.is_int()
+            && let Some(result) = crate::record::js::regexp_match::exec(
+                rec,
+                plan.exact_fields[1].1,
+                (text, subject),
+                (index, observed.as_int()),
+                start,
+                at,
+                plan.stateful,
+            )?
+        {
+            return Ok(result);
+        }
+        let id = if plan.stateful { natives::JS_REGEXP_EXEC_STORE } else { natives::JS_REGEXP_EXEC };
+        return helpers::call(rec, id, &[object, text, start]);
+    }
+    let payload = rec.constant(plan.exact_fields[1].1)?;
+    let payload = rec.boxed(payload)?;
+    let end = helpers::call(rec, natives::JS_REGEXP_MATCH_END, &[payload, text, start])?;
+    let zero = rec.ki64(0)?;
+    let matched = rec.emit(IrOp::CMPLE, IrType::BOOL, zero.0, end.0)?;
+    if plan.stateful {
+        let pair = rec.emit(IrOp::CARG, IrType::NIL, end.0, zero.0)?;
+        let next = rec.emit(IrOp::SELECT, IrType::I64, matched.0, pair.0)?;
+        let next = access::narrow(rec, next)?;
+        rec.emit(IrOp::ISTORE, IrType::NIL, at.0, next.0)?;
+    }
+    Ok(matched)
+}
+
 /// Receiver leaves with an inline lowering: exact Map/Set probes, dense array push/pop and
 /// `charCodeAt`/`codePointAt`/`charAt`/`at` of an int index into eligible inline string storage.
 fn inline_receiver(
@@ -801,6 +901,13 @@ fn inline_receiver(
         } else {
             helpers::call(rec, natives::JS_REGEXP_RANGE_SEARCH, &[text, lo, hi]).map(Some)
         };
+    }
+    if matches!(leaf, JsLeaf::RegExpTest | JsLeaf::RegExpExec) && args.len() == 1
+        && Gc::<Str>::exact(rec.value(args.start)).is_some()
+        && let Some(plan) = vm::js_runtime::regexp_direct_plan(runtime(rec), receiver, leaf == JsLeaf::RegExpTest)
+        && let Some(capacity) = access::instance_fields(runtime(rec), receiver, plan.index_field)
+    {
+        return regexp_direct(rec, leaf, (recv_slot, receiver), args.start, &plan, capacity).map(Some);
     }
     if matches!(leaf, JsLeaf::MapGet | JsLeaf::MapHas | JsLeaf::MapSet | JsLeaf::SetHas
         | JsLeaf::SetAdd | JsLeaf::MapDelete | JsLeaf::SetDelete) {
@@ -1045,7 +1152,7 @@ fn char_at(
     } else {
         usize::try_from(at.as_int()).is_ok_and(|index| index < len)
     };
-    if hit && (width != 1 || !text.has_inline_units()) {
+    if hit && width != 1 {
         return Ok(None);
     }
     let source = rec.get(slot)?;
@@ -1056,7 +1163,7 @@ fn char_at(
     let source = join::contents(rec, source);
     if hit {
         let key = access::Key::Slot { key: index, negative };
-        return access::latin1_str_item(rec, source, key).map(Some);
+        return access::latin1_str_item(rec, source, key, text.has_inline_units()).map(Some);
     }
     let state = rec.emit(IrOp::FLOAD, IrType::U32, source.0, Field::StrState as u16)?;
     let state = rec.emit(IrOp::CONV, IrType::I64, state.0, conv_mode(IrType::U32, IrType::I64))?;

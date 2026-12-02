@@ -13,22 +13,23 @@ use crate::ir::ops::{XLOAD_READONLY, conv_mode};
 use crate::ir::{Field, IrBuf, IrOp, IrRef, IrType};
 use crate::record::{access, calls::guard_identity};
 
-fn inline_latin1(value: Value) -> Option<Gc<Str>> {
-    Gc::<Str>::exact(value).filter(|s| s.has_inline_units() && string::unit_width(*s) == 1)
+fn latin1(value: Value) -> Option<Gc<Str>> {
+    Gc::<Str>::exact(value).filter(|s| string::unit_width(*s) == 1)
 }
 
 fn raw(rec: &mut Recorder, value: IrRef, ty: IrType) -> RecResult<IrRef> {
     rec.emit(IrOp::CONV, IrType::I64, value.0, conv_mode(ty, IrType::I64))
 }
 
-/// The STR tag proves the exact type; the state guard proves `StrData` is its byte payload.
-fn guard_inline(rec: &mut Recorder, s: IrRef) -> RecResult<()> {
+/// The STR tag proves the exact type; the state guard proves one byte per unit and the
+/// observed storage kind (`inline`, else out of line: [`access::str_units`]).
+fn guard_latin1(rec: &mut Recorder, s: IrRef, inline: bool) -> RecResult<()> {
     let state = rec.emit(IrOp::FLOAD, IrType::U32, s.0, Field::StrState as u16)?;
     let state = raw(rec, state, IrType::U32)?;
     let mask = rec.ki64(i64::from(Str::PREFIX_FLAG | 6))?;
     let state = rec.emit(IrOp::BAND, IrType::I64, state.0, mask.0)?;
-    let zero = rec.ki64(0)?;
-    rec.guard(IrOp::EQ, state, zero)
+    let expected = rec.ki64(access::storage_bits(inline))?;
+    rec.guard(IrOp::EQ, state, expected)
 }
 
 /// The code-point count is also the UTF-16 length, including for append-buffer
@@ -101,8 +102,8 @@ pub(super) fn lower(
         // A variable needle isn't a character just because it was one during
         // recording. The Latin-1 character table proves width one for every hit.
         if (!needle.is_const() && crate::opt::mem::table_char(rec.ir(), needle).is_none())
-            || inline_latin1(pattern).is_none_or(|p| string::len(p) != 1)
-            || inline_latin1(first.value(rec)).is_none()
+            || latin1(pattern).is_none_or(|p| string::len(p) != 1)
+            || latin1(first.value(rec)).is_none()
         {
             let text = first.get(rec)?;
             let text = access::slice_typed(rec, text, IrType::STR)?;
@@ -132,8 +133,8 @@ pub(super) fn lower(
         // Keep inline short-constant compares on Latin-1. Dynamic affixes
         // or wide strings with an integer position need no JS coercion,
         // RegExp hook lookup or receiver-call trampoline.
-        if !pattern_ref.is_const() || inline_latin1(first.value(rec)).is_none()
-            || inline_latin1(pattern).is_none_or(|s| string::len(s) > 8)
+        if !pattern_ref.is_const() || latin1(first.value(rec)).is_none()
+            || latin1(pattern).is_none_or(|s| string::len(s) > 8)
         {
             let source = first.get(rec)?;
             let source = access::slice_typed(rec, source, IrType::STR)?;
@@ -150,30 +151,31 @@ pub(super) fn lower(
         // (a fresh prefix per outer iteration) would fail the identity guard below.
         let pattern_ref = rec.get(arg)?;
         let inline = pattern_ref.is_const()
-            && inline_latin1(first.value(rec)).is_some()
-            && inline_latin1(pattern).is_some_and(|needle| string::len(needle) <= 8);
+            && latin1(first.value(rec)).is_some()
+            && latin1(pattern).is_some_and(|needle| string::len(needle) <= 8);
         if !inline {
             let source = first.get(rec)?;
             let source = access::slice_typed(rec, source, IrType::STR)?;
             let needle = access::slice_typed(rec, pattern_ref, IrType::STR)?;
             if !suffix
-                && let Some(src) = inline_latin1(first.value(rec))
-                && let Some(pat) = inline_latin1(pattern)
+                && let Some(src) = latin1(first.value(rec))
+                && let Some(pat) = latin1(pattern)
                 && let (Some(&a), Some(&b)) = (string::narrow_units(&src).and_then(|s| s.first()),
                                                string::narrow_units(&pat).and_then(|s| s.first()))
                 && a != b
             {
                 // A mismatch of the first UTF-16 units decides startsWith, even
                 // for two changing strings. Don't guard the identities or lengths.
-                let first_byte = |rec: &mut Recorder, text: IrRef| -> RecResult<IrRef> {
-                    guard_inline(rec, text)?;
+                // Out-of-line units keep a copy of their first byte at `StrData` too.
+                let first_byte = |rec: &mut Recorder, text: IrRef, inline: bool| -> RecResult<IrRef> {
+                    guard_latin1(rec, text, inline)?;
                     let n = rec.emit(IrOp::FLOAD, IrType::I64, text.0, Field::StrLength as u16)?;
                     let zero = rec.ki64(0)?;
                     rec.guard(IrOp::GT, n, zero)?;
                     rec.emit(IrOp::FLOAD, IrType::U8, text.0, Field::StrData as u16)
                 };
-                let a = first_byte(rec, source)?;
-                let b = first_byte(rec, needle)?;
+                let a = first_byte(rec, source, src.has_inline_units())?;
+                let b = first_byte(rec, needle, pat.has_inline_units())?;
                 rec.guard(IrOp::NE, a, b)?;
                 return Ok(Some(IrBuf::kbool(false)));
             }
@@ -181,8 +183,8 @@ pub(super) fn lower(
             return helpers::call(rec, natives::JS_STR_AFFIX, &[source, needle, suffix]).map(Some);
         }
     }
-    let Some(text) = inline_latin1(first.value(rec)) else { return Ok(None) };
-    let Some(needle) = inline_latin1(pattern) else { return Ok(None) };
+    let Some(text) = latin1(first.value(rec)) else { return Ok(None) };
+    let Some(needle) = latin1(pattern) else { return Ok(None) };
     let size = string::len(needle);
     if (find && size != 1) || size > 8 {
         return Ok(None);
@@ -190,7 +192,8 @@ pub(super) fn lower(
 
     let source = first.get(rec)?;
     let pattern_ref = rec.get(arg)?;
-    guard_inline(rec, source)?;
+    let inline = text.has_inline_units();
+    guard_latin1(rec, source, inline)?;
     let zero = Bound { ir: rec.ki64(0)?, value: 0 };
     let len = Bound {
         ir: rec.emit(IrOp::FLOAD, IrType::I64, source.0, Field::StrLength as u16)?,
@@ -210,7 +213,7 @@ pub(super) fn lower(
         let unit = if let Some(unit) = crate::opt::mem::table_char(rec.ir(), pattern_ref) {
             unit
         } else {
-            guard_inline(rec, pattern_ref)?;
+            guard_latin1(rec, pattern_ref, needle.has_inline_units())?;
             let n = rec.emit(IrOp::FLOAD, IrType::I64, pattern_ref.0, Field::StrLength as u16)?;
             let one = rec.ki64(1)?;
             rec.guard(IrOp::EQ, n, one)?;
@@ -239,7 +242,7 @@ pub(super) fn lower(
     } else {
         start.ir
     };
-    let data = rec.emit(IrOp::FREF, IrType::PTR, source.0, Field::StrData as u16)?;
+    let data = access::str_units(rec, source, inline)?;
     let address = rec.emit(IrOp::ADD, IrType::PTR, data.0, offset.0)?;
     let expected = string::narrow_units(&needle).expect("checked Latin-1 affix");
     // At most two native-word loads; the last may overlap the first but never overreads.

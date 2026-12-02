@@ -1377,7 +1377,7 @@ fn object_assign(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     })
 }
 
-fn object_create(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn object_create(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let proto = arg(args, 0);
     let created = properties::create(rt, proto)?;
     let properties = arg(args, 1);
@@ -1580,7 +1580,7 @@ fn object_integrity(rt: &mut Rt, value: Value, frozen: bool) -> PyResult<Value> 
     Ok(Value::from_bool(result))
 }
 
-fn object_get_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn object_get_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let obj = require_object(rt, arg(args, 0))?;
     proxy::get_prototype_of(rt, obj)
 }
@@ -1752,12 +1752,15 @@ fn array_from_items(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
         roots.set(1, method.unwrap_or(Value::UNDEFINED));
         let out = list::with_capacity(rt, Gc::<List>::downcast(source).map_or(0, list::len))?;
         roots.set(0, out.value(rt));
+        // Classified once, so each call reuses the callee's prepared entry.
+        let callback = (!map.is_undefined()).then(|| super::callback::Callback::new(map, this_arg));
         let append = |rt: &mut Rt, item| {
-            let item = if map.is_undefined() {
-                item
-            } else {
-                let index = int_value(list::len(out) as i64);
-                super::call_this(rt, map, this_arg, &[item, index])?
+            let item = match &callback {
+                None => item,
+                Some(callback) => {
+                    let index = int_value(list::len(out) as i64);
+                    callback.call(rt, &[item, index])?
+                }
             };
             list::append(rt, out, item)
         };
@@ -1767,8 +1770,15 @@ fn array_from_items(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
             let key = name(rt, "length")?;
             let length = get_prop(rt, source, key)?;
             let n = js_to_number(rt, length)?.clamp(0.0, 4_294_967_295.0) as usize;
+            // `Array.from({ length: n }, fn)`: a plain object with no elements reads as
+            // `undefined` at every index, without a property lookup each.
+            let empty = if n > 1 { super::ops_helpers::IndexFree::of(rt, source) } else { None };
             for index in 0..n {
-                let value = super::ops_helpers::get_elem(rt, source, int_value(index as i64))?;
+                let value = if empty.is_some_and(|empty| empty.holds()) {
+                    Value::UNDEFINED
+                } else {
+                    super::ops_helpers::get_elem(rt, source, int_value(index as i64))?
+                };
                 append(rt, value)?;
             }
         }

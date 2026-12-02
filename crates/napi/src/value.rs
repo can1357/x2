@@ -89,9 +89,9 @@ unsafe fn c_units<'a>(text: *const u16, length: usize) -> Option<&'a [u16]> {
 
 /// A JS string from UTF-8 (malformed sequences become U+FFFD, as V8 decodes).
 pub(crate) fn string_from_utf8(rt: &mut objects::Rt, bytes: &[u8]) -> objects::PyResult<Value> {
-    match core::str::from_utf8(bytes) {
-        Ok(text) => string::from_str(rt, text),
-        Err(_) => string::from_str(rt, &String::from_utf8_lossy(bytes)),
+    match string::decode_utf8(rt, bytes, false)? {
+        Some((text, _)) => Ok(text),
+        None => string::from_str(rt, &String::from_utf8_lossy(bytes)),
     }
 }
 
@@ -528,6 +528,116 @@ fn string_arg(env: &mut crate::Env, handle: napi_value) -> Result<Gc<Str>, napi_
     Gc::<Str>::exact(unsafe { *handle }).ok_or_else(|| env.set(status::STRING_EXPECTED))
 }
 
+/// Writes the longest prefix of whole scalars of `text` that fits in `room` bytes at `out`,
+/// encoded as V8's `WriteUtf8` with `REPLACE_INVALID_UTF8` does (and as
+/// [`string::utf8_length`] counts): two stored surrogate halves next to each other are one
+/// scalar, a lone surrogate is U+FFFD. Returns the bytes written.
+///
+/// # Safety
+/// `out` is writable for `room` bytes and does not overlap the string.
+unsafe fn write_utf8(text: Gc<Str>, out: *mut u8, room: usize) -> usize {
+    /// Writes scalar `c` (U+0080 or above) when its encoding fits in `room - written`.
+    ///
+    /// # Safety
+    /// `out` is writable for `room` bytes.
+    #[inline(always)]
+    unsafe fn put(c: u32, out: *mut u8, written: usize, room: usize) -> Option<usize> {
+        let size = if c < 0x800 { 2 } else if c < 0x1_0000 { 3 } else { 4 };
+        if written + size > room {
+            return None;
+        }
+        // SAFETY: `size` bytes fit (above).
+        unsafe {
+            let at = out.add(written);
+            match size {
+                2 => {
+                    at.write(0xC0 | (c >> 6) as u8);
+                    at.add(1).write(0x80 | (c & 63) as u8);
+                }
+                3 => {
+                    at.write(0xE0 | (c >> 12) as u8);
+                    at.add(1).write(0x80 | ((c >> 6) & 63) as u8);
+                    at.add(2).write(0x80 | (c & 63) as u8);
+                }
+                _ => {
+                    at.write(0xF0 | (c >> 18) as u8);
+                    at.add(1).write(0x80 | ((c >> 12) & 63) as u8);
+                    at.add(2).write(0x80 | ((c >> 6) & 63) as u8);
+                    at.add(3).write(0x80 | (c & 63) as u8);
+                }
+            }
+        }
+        Some(written + size)
+    }
+
+    /// The wide-storage encoder: an ASCII run is copied a unit per byte.
+    ///
+    /// # Safety
+    /// As [`write_utf8`].
+    unsafe fn wide<U: Copy + Into<u32>>(units: &[U], out: *mut u8, room: usize) -> usize {
+        let (mut index, mut written) = (0, 0);
+        while let Some(&unit) = units.get(index) {
+            let mut c = unit.into();
+            if c < 0x80 {
+                if written == room {
+                    break;
+                }
+                // SAFETY: `written < room`.
+                unsafe { out.add(written).write(c as u8) };
+                written += 1;
+                index += 1;
+                continue;
+            }
+            let mut step = 1;
+            if c.wrapping_sub(0xD800) < 0x800 {
+                let low = units.get(index + 1).map_or(0, |&low| low.into());
+                c = if c < 0xDC00 && low.wrapping_sub(0xDC00) < 0x400 {
+                    step = 2;
+                    0x1_0000 + ((c - 0xD800) << 10) + (low - 0xDC00)
+                } else {
+                    0xFFFD
+                };
+            }
+            // SAFETY: caller contract.
+            let Some(next) = (unsafe { put(c, out, written, room) }) else { break };
+            written = next;
+            index += step;
+        }
+        written
+    }
+
+    if let Some(bytes) = string::narrow_units(&text) {
+        if string::is_ascii(text) {
+            let n = room.min(bytes.len());
+            // SAFETY: `n <= room` bytes of `out`; the string does not overlap it.
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), out, n) };
+            return n;
+        }
+        let mut written = 0;
+        for &byte in bytes {
+            if byte < 0x80 {
+                if written == room {
+                    break;
+                }
+                // SAFETY: `written < room`.
+                unsafe { out.add(written).write(byte) };
+                written += 1;
+            } else {
+                // SAFETY: caller contract.
+                let Some(next) = (unsafe { put(u32::from(byte), out, written, room) }) else { break };
+                written = next;
+            }
+        }
+        return written;
+    }
+    if let Some(units) = string::ucs2_units(&text) {
+        // SAFETY: caller contract.
+        return unsafe { wide(units, out, room) };
+    }
+    // SAFETY: caller contract.
+    unsafe { wide(string::ucs4_units(&text).expect("four-byte string"), out, room) }
+}
+
 /// `napi_get_value_string_utf8`: the length in bytes (`buf` null), or as many whole
 /// characters as fit in `bufsize - 1` bytes, NUL-terminated (lone surrogates as U+FFFD).
 ///
@@ -546,27 +656,16 @@ pub unsafe extern "C" fn napi_get_value_string_utf8(
         Ok(text) => text,
         Err(code) => return code,
     };
-    let char_of = |point: u32| char::from_u32(point).unwrap_or('\u{FFFD}');
     if buf.is_null() {
         check_arg!(env, result);
-        let length = string::code_points(text).map(|point| char_of(point).len_utf8()).sum();
         // SAFETY: valid out-pointer.
-        unsafe { *result = length };
+        unsafe { *result = string::utf8_length(text) };
         return env.ok();
     }
     let mut written = 0;
     if bufsize != 0 {
-        let room = bufsize - 1;
-        let mut encoded = [0u8; 4];
-        for point in string::code_points(text) {
-            let bytes = char_of(point).encode_utf8(&mut encoded).as_bytes();
-            if written + bytes.len() > room {
-                break;
-            }
-            // SAFETY: `written + len <= bufsize - 1` bytes of `buf`.
-            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>().add(written), bytes.len()) };
-            written += bytes.len();
-        }
+        // SAFETY: Node-API's caller supplies `bufsize` writable bytes; one stays for the NUL.
+        written = unsafe { write_utf8(text, buf.cast::<u8>(), bufsize - 1) };
         // SAFETY: `written <= bufsize - 1`.
         unsafe { *buf.add(written) = 0 };
     }

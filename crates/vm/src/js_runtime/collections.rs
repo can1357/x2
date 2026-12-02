@@ -404,9 +404,9 @@ impl CollectionMethod {
         if storage.is_unbound() {
             return None;
         }
-        let key = Key::fast(rt, key)?;
         // SAFETY: non-UNBOUND storage in an exact Map was made by `new_storage`.
         let table = unsafe { guarded(&storage) };
+        let key = table.key_fast(rt, key)?;
         match self {
             Self::Get => Some(table.get(rt, key).unwrap_or(Value::UNDEFINED)),
             Self::Set | Self::Add => {
@@ -459,14 +459,16 @@ fn map_init(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
 
 /// Sets `key` to `value` in the table `target`.
 fn store(rt: &mut Rt, target: Value, key: Value, value: Value) -> PyResult<()> {
-    let key = Key::new(rt, key);
-    table::of(&target).set(rt, target, key, value)
+    let table = table::of(&target);
+    let key = table.key(rt, key);
+    table.set(rt, target, key, value)
 }
 
 fn map_get(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    let key = Key::new(rt, key);
-    Ok(table::of(&target).get(rt, key).unwrap_or(Value::UNDEFINED))
+    let table = table::of(&target);
+    let key = table.key(rt, key);
+    Ok(table.get(rt, key).unwrap_or(Value::UNDEFINED))
 }
 
 fn map_set(rt: &mut Rt, this: Value, key: Value, value: Value) -> PyResult<Value> {
@@ -477,14 +479,16 @@ fn map_set(rt: &mut Rt, this: Value, key: Value, value: Value) -> PyResult<Value
 
 fn collection_has(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    let key = Key::new(rt, key);
-    Ok(Value::from_bool(table::of(&target).has(rt, key)))
+    let table = table::of(&target);
+    let key = table.key(rt, key);
+    Ok(Value::from_bool(table.has(rt, key)))
 }
 
 fn collection_delete(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    let key = Key::new(rt, key);
-    Ok(Value::from_bool(table::of(&target).delete(rt, target, key)))
+    let table = table::of(&target);
+    let key = table.key(rt, key);
+    Ok(Value::from_bool(table.delete(rt, target, key)))
 }
 
 fn collection_clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -604,16 +608,18 @@ pub(super) static SET_METHODS: &[MethodDef] = &[
 fn set_init(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
     for_each_item(rt, iterable, |rt, item| {
-        let key = Key::new(rt, item);
-        table::of(&target).set(rt, target, key, key.value())
+        let table = table::of(&target);
+        let key = table.key(rt, item);
+        table.set(rt, target, key, key.value())
     })?;
     Ok(Value::NONE)
 }
 
 fn set_add(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    let key = Key::new(rt, key);
-    table::of(&target).set(rt, target, key, key.value())?;
+    let table = table::of(&target);
+    let key = table.key(rt, key);
+    table.set(rt, target, key, key.value())?;
     Ok(this)
 }
 
@@ -1057,9 +1063,16 @@ pub(super) fn trace_collection_probe(
         // is the same key, so the trace compares the value of the first same-hash entry.
         i64::try_from(object.inline()?).ok()?;
         by_hash = true;
-    } else if !(key.is_int() || key.is_dict() || key.is_list() || key.is_tuple() || key.is_func()) {
-        // Only tags for which hashing the boxed bits is correct without reading
-        // a payload.
+    } else if !(key.is_int()
+        || key.is_dict()
+        || key.is_list()
+        || key.is_tuple()
+        || key.is_func()
+        || key.is_obj() && Gc::<int::BigInt>::downcast(key).is_none())
+    {
+        // Only tags for which hashing the boxed bits is correct without reading a payload,
+        // and `obj` keys outside the integer family (class instances, symbols, functions),
+        // which the trace tells from a `BigInt` by their header's immutable kind.
         return None;
     }
     let storage = trace_storage(rt, this, map)?;
@@ -1078,12 +1091,31 @@ pub(super) fn trace_collection_probe(
     })
 }
 
+/// The key of the entry an exact `Map` (`map`) or `Set` `this` hints (its last helper or
+/// interpreter lookup or insertion) when that key is a string equal to the string `key`: a
+/// trace can then read that entry ([`TABLE_HINT_POS_OFFSET`]) after comparing the two by
+/// content, without hashing a query built afresh for each lookup.
+pub(super) fn trace_hinted_text(rt: &Rt, this: Value, map: bool, key: Value) -> Option<Value> {
+    let text = Gc::<Str>::exact(key)?;
+    let storage = trace_storage(rt, this, map)?;
+    let stored = table::of(&storage).hinted_key()?;
+    string::eq(Gc::<Str>::exact(stored)?, text).then_some(stored)
+}
+
+/// The hint's entry position of a guarded private table (a `u32`), as a byte offset from its
+/// GC header; [`TABLE_NO_HINT`] when it names no entry.
+pub(super) const TABLE_HINT_POS_OFFSET: i64 = Table::HINT_POS_OFFSET;
+
+/// The hint position naming no entry.
+pub(super) const TABLE_NO_HINT: u32 = table::EMPTY;
+
 pub(super) fn trace_key_supported(key: Value) -> bool {
     Key::normalize_fast(key).is_some()
 }
 
 pub(super) fn trace_probe(rt: &Rt, storage: Value, key: Value) -> Option<Option<Value>> {
-    Key::fast(rt, key).map(|key| table::of(&storage).get(rt, key))
+    let table = table::of(&storage);
+    table.key_fast(rt, key).map(|key| table.get(rt, key))
 }
 
 pub(super) fn trace_store(
@@ -1092,9 +1124,10 @@ pub(super) fn trace_store(
     key: Value,
     value: Option<Value>,
 ) -> Option<PyResult<()>> {
-    let key = Key::fast(rt, key)?;
+    let table = table::of(&storage);
+    let key = table.key_fast(rt, key)?;
     let value = value.unwrap_or(key.value());
-    Some(table::of(&storage).set(rt, storage, key, value))
+    Some(table.set(rt, storage, key, value))
 }
 
 // The guarded trace operations: the trace proved the receiver's exact class and its storage's
@@ -1187,9 +1220,10 @@ unsafe fn guarded(storage: &Value) -> &Table {
 /// As [`guarded`].
 #[inline(never)]
 pub(super) unsafe fn guarded_probe(rt: &Rt, storage: Value, key: Value) -> Option<Option<Value>> {
-    let key = Key::fast(rt, key)?;
     // SAFETY: caller contract.
-    Some(unsafe { guarded(&storage) }.get(rt, key))
+    let table = unsafe { guarded(&storage) };
+    let key = table.key_fast(rt, key)?;
+    Some(table.get(rt, key))
 }
 
 /// [`trace_store`] into a guarded table.
@@ -1203,10 +1237,11 @@ pub(super) unsafe fn guarded_store(
     key: Value,
     value: Option<Value>,
 ) -> Option<PyResult<()>> {
-    let key = Key::fast(rt, key)?;
-    let value = value.unwrap_or(key.value());
     // SAFETY: caller contract.
-    Some(unsafe { guarded(&storage) }.set(rt, storage, key, value))
+    let table = unsafe { guarded(&storage) };
+    let key = table.key_fast(rt, key)?;
+    let value = value.unwrap_or(key.value());
+    Some(table.set(rt, storage, key, value))
 }
 
 /// Append a normalized key after a trace's SameValueZero miss, without probing again.
@@ -1237,9 +1272,10 @@ pub unsafe fn trace_table_delete(rt: &mut Rt, storage: Value, slot: usize) {
 /// As [`guarded`].
 #[inline(never)]
 pub(super) unsafe fn guarded_delete(rt: &mut Rt, storage: Value, key: Value) -> Option<bool> {
-    let key = Key::fast(rt, key)?;
     // SAFETY: caller contract.
-    Some(unsafe { guarded(&storage) }.delete(rt, storage, key))
+    let table = unsafe { guarded(&storage) };
+    let key = table.key_fast(rt, key)?;
+    Some(table.delete(rt, storage, key))
 }
 
 /// A fresh iterator over the table `storage` (of a trace's guarded receiver) of a `Map`

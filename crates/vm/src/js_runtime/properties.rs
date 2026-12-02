@@ -28,6 +28,12 @@ pub(super) const ENUMERABLE: u32 = 1;
 pub(super) const CONFIGURABLE: u32 = 2;
 pub(super) const WRITABLE: u32 = 4;
 pub(super) const ACCESSOR: u32 = 8;
+/// With [`ACCESSOR`], in a descriptor table only: a lazy data property ([`define_lazy`]),
+/// whose entry is a placeholder and whose descriptor holds the function computing its value
+/// in the getter's place. Every reader that decodes the table without [`own`] already
+/// declines an accessor, so only [`own`] (which every reflection, store and read of the key
+/// reaches) needs to know: it computes the value and leaves an ordinary data property.
+const LAZY: u32 = 16;
 const DEFAULT: u32 = ENUMERABLE | CONFIGURABLE | WRITABLE;
 // JS property keys are strings or symbols and cannot collide with these two entries.
 const PROTOTYPE: Value = Value::FALSE;
@@ -226,7 +232,7 @@ pub(super) fn metadata_set(rt: &mut Rt, target: Gc<Dict>, data: Gc<Dict>, key: V
     if key.is_str() && target.keys_version.get() != 0 && result.is_ok() {
         // Even a proof recorded after the pre-write invalidation, but before
         // publication of a newly allocated descriptor, must miss.
-        dict::invalidate_keys_version(rt, target);
+        dict::invalidate_keys_metadata(rt, target);
     }
     target.shape.forget_plain_table();
     result
@@ -236,7 +242,7 @@ fn metadata(rt: &mut Rt, target: Gc<Dict>) -> PyResult<Gc<Dict>> {
     if let Some(existing) = dict::metadata(target) {
         // The caller may write arbitrary descriptor or prototype state to this table.
         if target.shape.strings() != 0 || target.shape.plain_table() {
-            dict::invalidate_keys_version(rt, target);
+            dict::invalidate_keys_metadata(rt, target);
         }
         return Ok(existing);
     }
@@ -658,7 +664,7 @@ pub fn own_getter(rt: &Rt, object: Value, key: Value) -> Option<Value> {
     }
     let data = dict::metadata(target)?;
     let fields = Gc::<Tuple>::exact(dict::lookup_fast(rt, data, key)??)?;
-    if tuple::item(fields, 0).as_int() as u32 & ACCESSOR == 0 {
+    if tuple::item(fields, 0).as_int() as u32 & (ACCESSOR | LAZY) != ACCESSOR {
         return None;
     }
     dict::lookup_fast(rt, target, key)??;
@@ -720,7 +726,8 @@ impl GetterProof {
         // resolved on, which fixes the inline value word of that entry.
         let info = unsafe { dict::inline_value_at(data, u32::from(self.position)) };
         let fields = Gc::<Tuple>::exact(info)?;
-        (tuple::item(fields, 0).as_int() as u32 & ACCESSOR != 0).then(|| tuple::item(fields, 1))
+        // A lazy data property is no accessor: its compiled read leaves through `own`.
+        (tuple::item(fields, 0).as_int() as u32 & (ACCESSOR | LAZY) == ACCESSOR).then(|| tuple::item(fields, 1))
     }
 }
 
@@ -888,7 +895,73 @@ fn plain_flags(rt: &Rt, target: Gc<Dict>) -> u32 {
     }
 }
 
+/// `[[GetOwnProperty]]` of `target`'s `key`. A lazy data property ([`define_lazy`]) is
+/// computed first and stays an ordinary data property from then on.
 pub(super) fn own(rt: &mut Rt, target: Gc<Dict>, key: Value) -> PyResult<Option<Property>> {
+    match described(rt, target, key)? {
+        Some(property) if property.flags & LAZY != 0 => resolve_lazy(rt, target, key, property),
+        found => Ok(found),
+    }
+}
+
+/// [`own`] for a caller that reads only the attributes (presence, enumerability,
+/// configurability): a lazy data property is reported as the data property it stands for
+/// without computing it, so its value here is a placeholder that must not be read.
+pub(super) fn own_attributes(rt: &mut Rt, target: Gc<Dict>, key: Value) -> PyResult<Option<Property>> {
+    Ok(described(rt, target, key)?.map(|property| {
+        if property.flags & LAZY == 0 {
+            property
+        } else {
+            Property::from_parts(property.flags & DEFAULT, Value::UNDEFINED, Value::UNDEFINED, Value::UNDEFINED)
+        }
+    }))
+}
+
+/// Defines `key` of the JS object `target` as a data property with the attributes in `flags`
+/// ([`WRITABLE`], [`ENUMERABLE`], [`CONFIGURABLE`]) whose value `compute()` makes when the
+/// property is first read, reflected or stored to: a builtin object's member that is costly
+/// to make and seldom used (a `Bun` member whose module would load with it). It takes the
+/// key's place in the key order now; until then reflection that needs only the attributes
+/// (`in`, `Object.keys`, `for`-`in`, `delete`) leaves it pending. `compute` runs with
+/// `this` undefined and must return the same value however often it is called.
+pub(super) fn define_lazy(rt: &mut Rt, target: Gc<Dict>, key: Value, compute: Value, flags: u32) -> PyResult<()> {
+    rooted(rt, 3, |rt, roots| {
+        roots.set(0, target.value(rt));
+        roots.set(1, key);
+        roots.set(2, compute);
+        store_js(rt, target, roots[1], Value::UNDEFINED)?;
+        let lazy = Property::from_parts(LAZY | ACCESSOR | (flags & DEFAULT), Value::UNDEFINED, roots[2], Value::UNDEFINED);
+        save(rt, target, roots[1], lazy)
+    })
+}
+
+/// Computes the pending lazy data property `key` of `target` described by `pending` and
+/// stores it with its attributes in place, so the key keeps its position. The computation
+/// may itself have settled or removed the property: the entry is then taken as it is.
+#[cold]
+fn resolve_lazy(rt: &mut Rt, target: Gc<Dict>, key: Value, pending: Property) -> PyResult<Option<Property>> {
+    rooted(rt, 4, |rt, roots| {
+        roots.set(0, target.value(rt));
+        roots.set(1, key);
+        roots.set(2, pending.getter);
+        let value = call_this(rt, roots[2], Value::UNDEFINED, &[])?;
+        roots.set(3, value);
+        match described(rt, target, roots[1])? {
+            Some(current) if current.flags & LAZY != 0 && current.getter == roots[2] => {
+                let flags = current.flags & DEFAULT;
+                store_js(rt, target, roots[1], roots[3])?;
+                save_data_flags(rt, target, roots[1], flags)?;
+                Ok(Some(Property::from_parts(flags, roots[3], Value::UNDEFINED, Value::UNDEFINED)))
+            }
+            Some(current) if current.flags & LAZY != 0 => resolve_lazy(rt, target, roots[1], current),
+            settled => Ok(settled),
+        }
+    })
+}
+
+/// The own property `key` of `target` as its entry and descriptor table record it; a lazy
+/// data property comes back as its pending descriptor (flag [`LAZY`]).
+fn described(rt: &mut Rt, target: Gc<Dict>, key: Value) -> PyResult<Option<Property>> {
     if let Some(slot) = super::control::iterator_slot(rt, target, key) {
         return Ok(super::control::slot_property(rt, slot));
     }
@@ -999,7 +1072,7 @@ fn save_data_flags(rt: &mut Rt, target: Gc<Dict>, key: Value, flags: u32) -> PyR
     {
         return metadata_set(rt, target, data, key, info);
     }
-    dict::invalidate_keys_version(rt, target);
+    dict::invalidate_keys_metadata(rt, target);
     describe(rt, target, key, info)
 }
 
@@ -1649,7 +1722,7 @@ pub(super) fn delete(rt: &mut Rt, target: Gc<Dict>, key: Value) -> PyResult<()> 
 
 /// [`delete`] reporting a non-configurable property instead of throwing.
 pub(super) fn remove(rt: &mut Rt, target: Gc<Dict>, key: Value) -> PyResult<Outcome> {
-    let Some(property) = own(rt, target, key)? else {
+    let Some(property) = own_attributes(rt, target, key)? else {
         return Ok(Ok(()));
     };
     if !property.configurable() {

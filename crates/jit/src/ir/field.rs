@@ -341,6 +341,8 @@ fields! {
     105 StrJoinWord3 "str.join_word3" 64 U64 false,
     /// The fifth payload word of a `NEWSTRJOIN`.
     106 StrJoinWord4 "str.join_word4" 72 U64 false,
+    /// `Dict.entries_len`: the end of the initialized entries of an embedded table.
+    107 DictEntriesLen "dict.entries_len" 32 U64 false,
 }
 
 const _: () = {
@@ -363,6 +365,7 @@ const _: () = {
         + vm::js_runtime::PROTO_FIELD as usize * size_of::<abi::Value>());
     assert!(Field::FrozenKeyFilter.offset() as usize == objects::dict::FrozenDict::KEY_FILTER_OFFSET);
     assert!(Field::DictUsed.offset() as usize == objects::dict::Dict::USED_OFFSET);
+    assert!(Field::DictEntriesLen.offset() as usize == objects::dict::Dict::ENTRIES_LEN_OFFSET);
     {
         use vm::function::Function;
         assert!(Field::FuncKbase.offset() as usize == Function::KBASE_OFFSET);

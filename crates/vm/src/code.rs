@@ -618,6 +618,73 @@ impl<T: Copy> Table<T> {
     }
 }
 
+impl<T> Table<T> {
+    /// A table not placed yet.
+    const EMPTY: Self = Self { offset: Cell::new(0), len: Cell::new(0), element: PhantomData };
+}
+
+/// The descriptors of the tables in a code object's load block, kept at the end of that block
+/// ([`build_block`], [`Code::block_tables`]) rather than in the object: most code objects of a
+/// program are never prepared (functions that never run), and theirs would all be empty.
+#[repr(C, align(8))]
+struct BlockTables {
+    /// The name of each attribute site (immutable descriptors the cache arrays are built from).
+    attr_names: Table<NameIdx>,
+    /// The name of each global site.
+    global_names: Table<NameIdx>,
+    /// The `KwNames` constant of each call site, or [`NO_KWNAMES`].
+    call_kwnames: Table<u32>,
+    /// What each iterator site iterates for.
+    iter_kinds: Table<IterSite>,
+    slot_names: Table<NameIdx>,
+    exceptions: Table<ExceptionEntry>,
+    /// The live tops: one byte per word when `framesize` fits a byte, else two
+    /// ([`Self::live_tops_wide`] views the same table).
+    live_tops_narrow: Table<u8>,
+    /// The position runs; `narrow_positions` selects the entry layout.
+    positions: Table<PositionEntry>,
+    loops: Table<u32>,
+    hot: Table<u16>,
+}
+
+impl BlockTables {
+    const EMPTY: Self = Self {
+        attr_names: Table::EMPTY,
+        global_names: Table::EMPTY,
+        call_kwnames: Table::EMPTY,
+        iter_kinds: Table::EMPTY,
+        slot_names: Table::EMPTY,
+        exceptions: Table::EMPTY,
+        live_tops_narrow: Table::EMPTY,
+        positions: Table::EMPTY,
+        loops: Table::EMPTY,
+        hot: Table::EMPTY,
+    };
+
+    /// The live-tops table read as two bytes per word, for code whose `framesize` does not
+    /// fit a byte.
+    const fn live_tops_wide(&self) -> &Table<u16> {
+        // SAFETY: `Table` is `#[repr(C)]` with an offset, a length and a zero-sized marker,
+        // so its layout does not depend on the element type.
+        unsafe { &*(&raw const self.live_tops_narrow).cast::<Table<u16>>() }
+    }
+
+    /// The position table read as narrow runs.
+    const fn narrow_position_table(&self) -> &Table<NarrowPosition> {
+        // SAFETY: `Table<T>` has the same layout for any `T`. Its element type is
+        // used only when writing/reading the entries in the separate load block.
+        unsafe { &*(&raw const self.positions).cast::<Table<NarrowPosition>>() }
+    }
+}
+
+/// The tables of a code object without a load block: all empty, never placed.
+struct NoBlockTables(BlockTables);
+
+// SAFETY: never written: tables are placed only in a load block's own `BlockTables`.
+unsafe impl Sync for NoBlockTables {}
+
+static NO_BLOCK_TABLES: NoBlockTables = NoBlockTables(BlockTables::EMPTY);
+
 /// Places the tables of one allocation: each gets the next offset aligned for its element
 /// type, so a code object's tables share one exact-size block ([`Code`] layout).
 struct Planner {
@@ -648,7 +715,8 @@ impl Planner {
 
 /// A code object; see the module docs.
 ///
-/// Fields are ordered by alignment, so the object takes 320 bytes (a size class of its own).
+/// Fields are ordered by alignment, so the object fits the 240-byte size class; the
+/// descriptors of its load block's tables live in that block ([`BlockTables`]).
 #[repr(C)]
 pub struct Code {
     header: GcHeader,
@@ -684,29 +752,15 @@ pub struct Code {
     /// Set for bodies built or replaced through Python's code API. Their public
     /// `co_flags` round-trip verbatim, but do not grant compiler-only GC guarantees.
     user_created: Cell<bool>,
-    /// The name of each attribute site (immutable descriptors the cache arrays are built from).
-    attr_names: Table<NameIdx>,
-    /// The name of each global site.
-    global_names: Table<NameIdx>,
-    /// The `KwNames` constant of each call site, or [`NO_KWNAMES`].
-    call_kwnames: Table<u32>,
-    /// What each iterator site iterates for.
-    iter_kinds: Table<IterSite>,
+    /// The cache arrays, in the cache block `sites` (the other tables' descriptors live in
+    /// the load block: [`BlockTables`]).
     attr: Table<AttrCache>,
     global: Table<GlobalCache>,
     call: Table<CallCache>,
     item: Table<ItemCache>,
     iter: Table<IterCache>,
-    slot_names: Table<NameIdx>,
+    /// In the load block, but kept here: the closure-variable instructions read it.
     cells: Table<CellDesc>,
-    exceptions: Table<ExceptionEntry>,
-    /// The live tops: one byte per word when `framesize` fits a byte, else two
-    /// ([`Self::live_tops_wide`] views the same table).
-    live_tops_narrow: Table<u8>,
-    /// The position runs; `narrow_positions` selects the entry layout.
-    positions: Table<PositionEntry>,
-    loops: Table<u32>,
-    hot: Table<u16>,
     name: ValueCell,
     qualname: ValueCell,
     filename: ValueCell,
@@ -816,8 +870,8 @@ impl Default for Analyses {
 }
 
 const _: () = assert!(
-    size_of::<Code>() <= 320,
-    "a code object fits its 320-byte size class"
+    size_of::<Code>() <= 240,
+    "a code object fits its 240-byte size class"
 );
 
 // SAFETY: `#[repr(C)]` with the header first; all-zero is valid (null tables, zero counts,
@@ -1391,6 +1445,24 @@ impl Code {
         unsafe { table.as_ptr(self.block.get()) }
     }
 
+    /// The descriptors of the load block's tables, at its end ([`build_block`]); all empty
+    /// for code without one (not prepared, or released).
+    #[inline(always)]
+    const fn block_tables(&self) -> &BlockTables {
+        let block = self.block.get();
+        if block.is_null() {
+            return &NO_BLOCK_TABLES.0;
+        }
+        // SAFETY: a load block of `block_words` words ends with its `BlockTables`, which
+        // lives as long as the block, which the code (borrowed by `self`) owns.
+        unsafe {
+            &*block
+                .cast::<u8>()
+                .add(self.block_words.get() as usize * size_of::<Value>() - size_of::<BlockTables>())
+                .cast::<BlockTables>()
+        }
+    }
+
     /// The elements of `table`, one of this code's cache arrays (empty until it first ran).
     #[inline]
     const fn sites_table<'a, T: Copy>(&'a self, table: &'a Table<T>) -> &'a [T] {
@@ -1414,9 +1486,7 @@ impl Code {
     /// The live-tops table read as two bytes per word, for code whose `framesize` does not
     /// fit a byte.
     const fn live_tops_wide(&self) -> &Table<u16> {
-        // SAFETY: `Table` is `#[repr(C)]` with an offset, a length and a zero-sized marker,
-        // so its layout does not depend on the element type.
-        unsafe { &*(&raw const self.live_tops_narrow).cast::<Table<u16>>() }
+        self.block_tables().live_tops_wide()
     }
 
     /// The canonical instruction words (never quickened).
@@ -1614,19 +1684,19 @@ impl Code {
     /// Number of attribute sites.
     #[inline]
     pub const fn attr_site_count(&self) -> usize {
-        self.attr_names.len()
+        self.block_tables().attr_names.len()
     }
 
     /// Number of global sites.
     #[inline]
     pub const fn global_site_count(&self) -> usize {
-        self.global_names.len()
+        self.block_tables().global_names.len()
     }
 
     /// Number of call sites.
     #[inline]
     pub const fn call_site_count(&self) -> usize {
-        self.call_kwnames.len()
+        self.block_tables().call_kwnames.len()
     }
 
     /// Number of subscript sites.
@@ -1638,20 +1708,20 @@ impl Code {
     /// Number of iterator sites.
     #[inline]
     pub const fn iter_site_count(&self) -> usize {
-        self.iter_kinds.len()
+        self.block_tables().iter_kinds.len()
     }
 
     /// Names indexed by the attribute and global cache operands, respectively.
     pub fn site_names(&self) -> (&[NameIdx], &[NameIdx]) {
         (
-            self.block_table(&self.attr_names),
-            self.block_table(&self.global_names),
+            self.block_table(&self.block_tables().attr_names),
+            self.block_table(&self.block_tables().global_names),
         )
     }
 
     /// Keyword tuple indices of all call sites, `NO_KWNAMES` for positional calls.
     pub(crate) fn call_keywords(&self) -> &[u32] {
-        self.block_table(&self.call_kwnames)
+        self.block_table(&self.block_tables().call_kwnames)
     }
 
     /// The private intrinsic entries of this prepared code's constant pool.
@@ -1687,17 +1757,17 @@ impl Code {
 
     /// The interned name of attribute site `site`.
     pub fn attr_name(&self, site: usize) -> Value {
-        self.name_at(self.block_table(&self.attr_names)[site])
+        self.name_at(self.block_table(&self.block_tables().attr_names)[site])
     }
 
     /// The interned name of global site `site`.
     pub fn global_name(&self, site: usize) -> Value {
-        self.name_at(self.block_table(&self.global_names)[site])
+        self.name_at(self.block_table(&self.block_tables().global_names)[site])
     }
 
     /// The `KwNames` tuple of call site `site`, or `None` for positional calls.
     pub const fn call_kwnames(&self, site: usize) -> Value {
-        match self.block_table(&self.call_kwnames)[site] {
+        match self.block_table(&self.block_tables().call_kwnames)[site] {
             NO_KWNAMES => Value::NONE,
             index => self.consts()[index as usize],
         }
@@ -1705,7 +1775,7 @@ impl Code {
 
     /// What iterator site `site` iterates for.
     pub const fn iter_site_kind(&self, site: usize) -> IterSite {
-        self.block_table(&self.iter_kinds)[site]
+        self.block_table(&self.block_tables().iter_kinds)[site]
     }
 
     /// The quickening state of site `index` of `kind`: the record's while the code has run,
@@ -1764,7 +1834,7 @@ impl Code {
     /// The name of every fixed slot `0 .. nlocals` (`.generator`, `.locals` for slot 0).
     #[inline]
     pub const fn slot_names(&self) -> &[NameIdx] {
-        self.block_table(&self.slot_names)
+        self.block_table(&self.block_tables().slot_names)
     }
 
     /// The interned name of fixed slot `slot` (for `UnboundLocalError` messages).
@@ -1781,7 +1851,7 @@ impl Code {
     /// The exception table, sorted and disjoint.
     #[inline]
     pub const fn exceptions(&self) -> &[ExceptionEntry] {
-        self.block_table(&self.exceptions)
+        self.block_table(&self.block_tables().exceptions)
     }
 
     /// The entry covering word offset `pc`, if any.
@@ -1799,7 +1869,7 @@ impl Code {
     /// is past its end. A unit may supply a table; otherwise it is computed on first use.
     /// The collector scans exactly these slots of a frame at `pc` and clears the rest.
     pub fn live_top(&self, pc: u32) -> usize {
-        if self.live_tops_narrow.len.get() == 0 && (pc as usize) < self.canon_len() {
+        if self.block_tables().live_tops_narrow.len.get() == 0 && (pc as usize) < self.canon_len() {
             self.analyses()
                 .tops
                 .get_or_init(|| compiler::bounded_live_tops(&CodeLive(self)));
@@ -1817,7 +1887,7 @@ impl Code {
         if index >= self.canon_len() {
             return Some(framesize);
         }
-        let top = if self.live_tops_narrow.len.get() == 0 {
+        let top = if self.block_tables().live_tops_narrow.len.get() == 0 {
             let analyses = self.analyses.get();
             if analyses.is_null() {
                 return None;
@@ -1832,7 +1902,7 @@ impl Code {
                 .copied()
                 .map(usize::from)
         } else if self.narrow_tops() {
-            self.block_table(&self.live_tops_narrow)
+            self.block_table(&self.block_tables().live_tops_narrow)
                 .get(index)
                 .map(|&top| usize::from(top))
         } else {
@@ -1884,7 +1954,7 @@ impl Code {
     /// map alone still pay only for the one they need.
     pub(crate) fn collector_live_top_at(&self, pc: *const Ins) -> Option<usize> {
         let offset = self.offset_of(pc)?;
-        if self.live_tops_narrow.len.get() == 0 {
+        if self.block_tables().live_tops_narrow.len.get() == 0 {
             let analyses = self.analyses();
             if analyses.tops.get().is_none() && analyses.collector.get().is_none() {
                 let (sets, tops) = compiler::collector_sets_and_tops(&CodeLive(self));
@@ -2006,7 +2076,7 @@ impl Code {
         let analyses = self.analyses();
         analyses.live.get_or_init(|| {
             // The recorder's snapshots read the tops too: project both from one solve.
-            if self.live_tops_narrow.len.get() == 0 && analyses.tops.get().is_none() {
+            if self.block_tables().live_tops_narrow.len.get() == 0 && analyses.tops.get().is_none() {
                 let (sets, tops) = compiler::live_sets_and_tops(&CodeLive(self));
                 let _ = analyses.tops.set(tops);
                 return sets.map(std::sync::Arc::new);
@@ -2033,9 +2103,7 @@ impl Code {
     }
 
     const fn narrow_position_table(&self) -> &Table<NarrowPosition> {
-        // SAFETY: `Table<T>` has the same layout for any `T`. Its element type is
-        // used only when writing/reading the entries in the separate load block.
-        unsafe { &*(&raw const self.positions).cast::<Table<NarrowPosition>>() }
+        self.block_tables().narrow_position_table()
     }
 
     fn narrow_position_runs(&self) -> &[NarrowPosition] {
@@ -2050,7 +2118,7 @@ impl Code {
         if self.narrow_positions.get() {
             &[]
         } else {
-            self.block_table(&self.positions)
+            self.block_table(&self.block_tables().positions)
         }
     }
 
@@ -2071,7 +2139,7 @@ impl Code {
         } else {
             size_of::<PositionEntry>()
         };
-        self.positions.len() * entry_size
+        self.block_tables().positions.len() * entry_size
     }
 
     /// The positions introspection shows (`co_positions()`, `co_lines()`, `dis`), one per code word.
@@ -2185,7 +2253,7 @@ impl Code {
         // Every raw position run contributes at most one shown run; a positionless run
         // can delay its start through leading jumps, but that cannot add a transition.
         // Each shown run then adds at most one partial eight-word entry.
-        let runs = 1 + self.positions.len();
+        let runs = 1 + self.block_tables().positions.len();
         let entries = words.min(words / 8 + runs);
         entries > limit / LineTableEntry::MAX_SIZE
     }
@@ -2219,13 +2287,13 @@ impl Code {
     /// Loop-header PCs, ascending.
     #[inline]
     pub const fn loops(&self) -> &[u32] {
-        self.block_table(&self.loops)
+        self.block_table(&self.block_tables().loops)
     }
 
     /// The hot counters' loop slots ([`Self::loop_counter`]).
     #[inline]
     pub const fn hot(&self) -> *mut u16 {
-        self.block_table_ptr(&self.hot)
+        self.block_table_ptr(&self.block_tables().hot)
     }
 
     /// The fast-entry slot of the anchor at `pc` (an instruction of the execution copy), as
@@ -2289,22 +2357,22 @@ impl Code {
 
     /// The number of loop hot-counter slots.
     pub const fn hot_slots(&self) -> usize {
-        self.hot.len()
+        self.block_tables().hot.len()
     }
 
     /// The loop hot-counter slot the execution-copy address `pc` selects.
     #[inline(always)]
     pub fn hot_slot(&self, pc: *const Ins) -> usize {
-        (pc.addr() >> 2) & (self.hot.len() - 1)
+        (pc.addr() >> 2) & (self.block_tables().hot.len() - 1)
     }
 
     /// The hot counter of the loop header at word offset `header` ([`crate::hot`]): the loop
     /// slot its execution-copy address selects.
     #[inline]
     pub fn loop_counter(&self, header: u32) -> *mut u16 {
-        let mask = self.hot.len() - 1;
+        let mask = self.block_tables().hot.len() - 1;
         let slot = (self.at(header).addr() >> 2) & mask;
-        self.block_table_ptr(&self.hot).wrapping_add(slot)
+        self.block_table_ptr(&self.block_tables().hot).wrapping_add(slot)
     }
 
     /// The tier controls a program set on this code ([`JitPolicy`]).
@@ -3616,7 +3684,10 @@ fn build_block(
         Tops::Wide(_) => plan.reserve::<u16>(tops_len),
     };
     let iter_kinds = plan.reserve::<IterSite>(parts.iter_kinds.len());
+    // The descriptors end the block (`Code::block_tables`).
+    let tables_at = plan.reserve::<BlockTables>(1);
     let total = plan.words();
+    debug_assert_eq!(tables_at + size_of::<BlockTables>(), total * size_of::<Value>());
     // Table offsets are `u32` bytes: the whole block's size must fit.
     let Ok(total_words) = u32::try_from(total) else {
         return Err(rt.raise(Exc::SystemError, "code object table too large"));
@@ -3626,6 +3697,12 @@ fn build_block(
     }
     let block = rt.buffer_alloc::<Value>(total)?.as_ptr();
     let base = block.cast::<u8>();
+    // SAFETY: the planner reserved the block's last `BlockTables`, aligned, inside the block.
+    let tables = unsafe {
+        let at = base.add(tables_at).cast::<BlockTables>();
+        at.write(BlockTables::EMPTY);
+        &*at
+    };
     // SAFETY: the planner gave every table an aligned, disjoint range inside the fresh
     // block of `total` values, and checked that every length fits `u32`; the K block comes
     // first at offset 0, 8-byte aligned like its header.
@@ -3689,15 +3766,15 @@ fn build_block(
         match &parts.positions {
             // A blob row is the record's little-endian bytes (`compiler::cache`).
             BlockPositions::Narrow(rows) if cfg!(target_endian = "little") => {
-                code.narrow_position_table()
+                tables.narrow_position_table()
                     .place_bytes(base, positions, positions_len, rows.bytes());
             }
             BlockPositions::Narrow(rows) => {
-                code.narrow_position_table()
+                tables.narrow_position_table()
                     .place(base, positions, positions_len, rows.clone());
             }
             BlockPositions::Wide(rows) if narrow_positions => {
-                code.narrow_position_table().place(
+                tables.narrow_position_table().place(
                     base,
                     positions,
                     positions_len,
@@ -3706,38 +3783,38 @@ fn build_block(
                 );
             }
             BlockPositions::Wide(rows) => {
-                code.positions
+                tables.positions
                     .place(base, positions, positions_len, rows.iter());
             }
         }
         let exceptions_len = parts.exceptions.len();
-        code.exceptions
+        tables.exceptions
             .place(base, exceptions, exceptions_len, parts.exceptions.iter());
         code.cells
             .place(base, cells, parts.cells.len(), parts.cells.iter());
         let slot_names_len = parts.slot_names.len();
-        code.slot_names
+        tables.slot_names
             .place(base, slot_names, slot_names_len, parts.slot_names.iter());
-        code.loops
+        tables.loops
             .place(base, loops, parts.loops.len(), parts.loops.iter());
         let attr_len = parts.attr_names.len();
-        code.attr_names
+        tables.attr_names
             .place(base, attr_names, attr_len, parts.attr_names.iter());
         let global_len = parts.global_names.len();
-        code.global_names
+        tables.global_names
             .place(base, global_names, global_len, parts.global_names.iter());
         let call_len = parts.call_kwnames.len();
-        code.call_kwnames
+        tables.call_kwnames
             .place(base, call_kwnames, call_len, parts.call_kwnames.iter());
-        code.hot
+        tables.hot
             .place(base, hot, slots, core::iter::repeat(counters.loop_slots));
         match &parts.tops {
             Tops::Narrow(values) => {
-                code.live_tops_narrow
+                tables.live_tops_narrow
                     .place(base, tops, tops_len, values.iter().copied());
             }
             Tops::Narrowing(values) => {
-                code.live_tops_narrow.place(
+                tables.live_tops_narrow.place(
                     base,
                     tops,
                     tops_len,
@@ -3745,18 +3822,19 @@ fn build_block(
                 );
             }
             Tops::Wide(values) => {
-                code.live_tops_wide()
+                tables.live_tops_wide()
                     .place(base, tops, tops_len, values.iter());
             }
         }
         let iter_len = parts.iter_kinds.len();
-        code.iter_kinds
+        tables.iter_kinds
             .place(base, iter_kinds, iter_len, parts.iter_kinds.iter());
     }
     code.item_count.set(parts.item_count);
     code.nconsts.set(parts.consts.len() as u32);
-    code.block.set(block);
+    // The size first: with the block, `block_tables` locates the descriptors by it.
     code.block_words.set(total_words);
+    code.block.set(block);
     rt.barrier(code);
     Ok(())
 }
@@ -4238,7 +4316,7 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
         exceptions: Part::Slice(code.exceptions()),
         // `build_block` fills exactly one of the two live-top tables.
         tops: if code.narrow_tops() {
-            Tops::Narrow(code.block_table(&code.live_tops_narrow))
+            Tops::Narrow(code.block_table(&code.block_tables().live_tops_narrow))
         } else {
             Tops::Wide(Part::Slice(code.block_table(code.live_tops_wide())))
         },
@@ -4246,10 +4324,10 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
             shifted.as_deref().unwrap_or(&original_positions),
         )),
         loops: Part::Slice(code.loops()),
-        attr_names: Part::Slice(code.block_table(&code.attr_names)),
-        global_names: Part::Slice(code.block_table(&code.global_names)),
-        call_kwnames: CallNames::Indices(Part::Slice(code.block_table(&code.call_kwnames))),
-        iter_kinds: Part::Slice(code.block_table(&code.iter_kinds)),
+        attr_names: Part::Slice(code.block_table(&code.block_tables().attr_names)),
+        global_names: Part::Slice(code.block_table(&code.block_tables().global_names)),
+        call_kwnames: CallNames::Indices(Part::Slice(code.block_table(&code.block_tables().call_kwnames))),
+        iter_kinds: Part::Slice(code.block_table(&code.block_tables().iter_kinds)),
         item_count: code.item_count.get(),
         steps: compiler::step_sites(code.canon()),
     };

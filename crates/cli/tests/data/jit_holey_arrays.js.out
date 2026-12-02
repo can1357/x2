@@ -1,0 +1,6 @@
+frames 984:184:184
+census 74/15/4501/10/76 1
+proto 1.3.5. 1.3P5. 1.3.5.
+fill 1179,1365,1729,2080,2795,4225,8385,6615,true,2415,70
+overwrite 20:16:12||14||16|||19
+frozen {"ok/ok/ok":40,"TypeError/TypeError/TypeError":20} false false 1 39 2 42

@@ -11,7 +11,8 @@ assert (c.base, c.field, c.known, c.parameter, c.direct, c.dynamic) == (1, 2, 3,
 assert c.getPrivate() == 4 and not hasattr(c, "#privateField")
 c.method()
 assert c.arrow == 8 and c.field == 3
-# The five public derived names use slots; the private field uses its lexical brand.
-assert c.__sizeof__() - classes.Base().__sizeof__() == 5 * 8
+# The five public derived names use slots, the private field a hidden slot, and a class with
+# private fields keeps its trailing __dict__ word.
+assert c.__sizeof__() - classes.Base().__sizeof__() == 7 * 8
 # STDOUT: layout ok
 print("layout ok")

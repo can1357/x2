@@ -912,6 +912,31 @@ impl Rt {
         }
     }
 
+    /// [`Rt::heap_buffer`] for storage expected to keep growing: a large one reserves room to
+    /// grow in place for longer ([`gc::Heap::alloc_growable_buffer`]). May collect.
+    pub fn growable_heap_buffer<E: Copy>(&mut self, cap: usize) -> PyResult<NonNull<E>> {
+        let Some(bytes) = cap
+            .checked_mul(size_of::<E>())
+            .filter(|&n| isize::try_from(n).is_ok())
+        else {
+            return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
+        };
+        match self.shared.get_mut().heap.alloc_growable_buffer(bytes) {
+            Ok(buffer) => Ok(buffer.cast()),
+            Err(_) => Err(self.raise(Exc::MemoryError, ErrArg::Empty)),
+        }
+    }
+
+    /// Grows `buffer` (from [`Rt::heap_buffer`] or [`Rt::growable_heap_buffer`]) to `new_cap`
+    /// elements where it is, without collecting, moving or copying it: whether it did
+    /// ([`gc::Heap::try_grow_buffer`]). Every pointer into it stays valid.
+    pub fn try_grow_heap_buffer<E: Copy>(&mut self, buffer: NonNull<E>, new_cap: usize) -> bool {
+        new_cap
+            .checked_mul(size_of::<E>())
+            .filter(|&n| isize::try_from(n).is_ok())
+            .is_some_and(|bytes| self.shared.get_mut().heap.try_grow_buffer(buffer.cast(), bytes))
+    }
+
     /// A new garbage-collected buffer of `new_cap` elements holding the first
     /// `min(used, new_cap)` elements of `buffer`; the old buffer is left to the collector.
     /// May collect.

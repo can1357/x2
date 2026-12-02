@@ -248,6 +248,13 @@ impl<B: Backend> Asm<'_, B> {
                     self.snap_alloc1(arg)?;
                 }
             }
+            if self.ir.op(r) == IrOp::NEWMATCH {
+                // A match array is made again from its subject and starting `lastIndex`.
+                let [_, subject, last_index] = crate::ir::sunk::match_args(self.ir, self.ir.ins(r).ref1())
+                    .ok_or(AsmError::BadIr("bad NEWMATCH arguments"))?;
+                self.snap_alloc1(subject)?;
+                self.snap_alloc1(last_index)?;
+            }
             let mut store = self.snapref;
             while store.0 > r.0 + 1 {
                 store = IrRef(store.0 - 1);
@@ -364,6 +371,22 @@ fn sunk_record(
             SunkKind::Format {
                 plan: Value::from_bits(ir.const_bits(plan).ok_or(AsmError::BadIr("format plan"))?),
                 args: [value_of(a)?, value_of(b)?, value_of(c)?, value_of(d)?],
+            }
+        }
+        IrOp::NEWMATCH => {
+            let [payload, subject, last_index] = crate::ir::sunk::match_args(ir, ir.ins(object.alloc).ref1())
+                .ok_or(AsmError::BadIr("bad NEWMATCH arguments"))?;
+            let (subject, last_index) = (value_of(subject)?, value_of(last_index)?);
+            // The sink pass keeps its arguments real: the exit reads them as values.
+            if matches!(subject.loc, Loc::Sunk(_)) || matches!(last_index.loc, Loc::Sunk(_)) {
+                return Err(AsmError::BadIr("a sunk NEWMATCH argument"));
+            }
+            SunkKind::Match {
+                payload: Value::from_bits(
+                    ir.const_bits(payload).ok_or(AsmError::BadIr("NEWMATCH without a payload constant"))?,
+                ),
+                subject,
+                last_index,
             }
         }
         IrOp::NEWMETHOD => SunkKind::Method(Value::from_bits(

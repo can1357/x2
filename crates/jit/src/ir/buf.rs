@@ -74,6 +74,43 @@ pub struct IrBuf {
     allocation_shapes: Vec<(IrRef, u32)>,
     /// The sites `PROF` op1 names (`--cpu-prof`); the installed trace keeps them.
     pub sample_sites: Vec<SampleSite>,
+    /// The hash index of the constants [`Self::find_const`] interns through.
+    kindex: ConstIndex,
+}
+
+/// A hash index of an [`IrBuf`]'s constant slots: a cache brought up to date on use (a
+/// rollback rebuilds it) whose hits [`IrBuf::find_const`] checks against the slots, so it
+/// never decides equality itself. It takes no part in comparing buffers.
+#[derive(Clone)]
+struct ConstIndex {
+    table: fast_hash::IndexTable,
+    /// The lowest constant ref indexed: the constants from here up to `REF_BIAS` are.
+    low: u16,
+}
+
+impl ConstIndex {
+    const fn new() -> Self {
+        Self { table: fast_hash::IndexTable::new(), low: REF_BIAS }
+    }
+
+    /// The hash of a constant's opcode, type, operands and (two-slot) payload.
+    fn hash(o: u8, t: IrType, op12: (u16, u16), payload: Option<u64>) -> u64 {
+        fast_hash::hash_of(&(o, t, op12, payload))
+    }
+}
+
+impl PartialEq for ConstIndex {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ConstIndex {}
+
+impl fmt::Debug for ConstIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ConstIndex")
+    }
 }
 
 /// The emptied vectors of a dropped [`IrBuf`], parked per thread for the next buffer: a
@@ -85,6 +122,8 @@ struct Spare {
     insts: Vec<IrIns>,
     snaps: Vec<SnapShot>,
     snapmap: Vec<SnapEntry>,
+    /// The constant index's table, emptied.
+    kindex: fast_hash::IndexTable,
 }
 
 thread_local! {
@@ -111,6 +150,7 @@ impl Spare {
                 insts: Vec::with_capacity(256),
                 snaps: Vec::with_capacity(32),
                 snapmap: Vec::with_capacity(256),
+                kindex: fast_hash::IndexTable::new(),
             })
     }
 }
@@ -129,7 +169,9 @@ impl Drop for IrBuf {
             insts: core::mem::take(&mut self.insts),
             snaps: core::mem::take(&mut self.snaps),
             snapmap: core::mem::take(&mut self.snapmap),
+            kindex: core::mem::take(&mut self.kindex.table),
         };
+        spare.kindex.clear();
         spare.consts.clear();
         spare.insts.clear();
         spare.snaps.clear();
@@ -156,6 +198,7 @@ impl Clone for IrBuf {
             mut insts,
             mut snaps,
             mut snapmap,
+            kindex,
         } = Spare::take();
         consts.extend_from_slice(&self.consts);
         insts.extend_from_slice(&self.insts);
@@ -179,6 +222,8 @@ impl Clone for IrBuf {
             char_table: self.char_table,
             allocation_shapes: self.allocation_shapes.clone(),
             sample_sites: self.sample_sites.clone(),
+            // The copy indexes its constants when it first interns one.
+            kindex: ConstIndex { table: kindex, low: REF_BIAS },
         }
     }
 }
@@ -232,6 +277,7 @@ impl IrBuf {
             insts,
             snaps,
             snapmap,
+            kindex,
         } = Spare::take();
         let mut buf = Self {
             id,
@@ -251,6 +297,7 @@ impl IrBuf {
             char_table: 0,
             allocation_shapes: Vec::new(),
             sample_sites: Vec::new(),
+            kindex: ConstIndex { table: kindex, low: REF_BIAS },
         };
         for t in [IrType::NONE, IrType::FALSE, IrType::TRUE] {
             buf.push_const(IrIns::new(IrOp::KPRI, t, 0, 0), None);
@@ -285,6 +332,7 @@ impl IrBuf {
             char_table: 0,
             allocation_shapes: Vec::new(),
             sample_sites: Vec::new(),
+            kindex: ConstIndex::new(),
         }
     }
 
@@ -662,33 +710,55 @@ impl IrBuf {
         }
     }
 
-    /// Finds an interned constant: same opcode, type and (for two-slot constants) payload.
+    /// Finds an interned constant: same opcode, type and (for two-slot constants) payload,
+    /// through the hash index ([`ConstIndex`]) in either mode: one probe, not a walk of the
+    /// opcode's chain (or, in register mode, of every constant).
     fn find_const(
-        &self,
+        &mut self,
         op: IrOp,
         t: IrType,
         op12: (u16, u16),
         payload: Option<u64>,
     ) -> Option<IrRef> {
-        if self.regsp_mode() {
-            return self.const_refs().into_iter().find(|&r| {
-                let ins = self.ins(r);
-                ins.op() == op
-                    && ins.t == t
-                    && (ins.op1, ins.op2) == op12
-                    && payload.is_none_or(|bits| self.payload(r) == bits)
-            });
-        }
-        let mut r = self.chain[op as usize];
-        while r != 0 && r < REF_BIAS {
-            let ins = self.ins(IrRef(r));
-            let same_payload = payload.is_none_or(|bits| self.payload(IrRef(r)) == bits);
-            if ins.t == t && (ins.op1, ins.op2) == op12 && same_payload {
-                return Some(IrRef(r));
+        self.index_consts();
+        let hash = ConstIndex::hash(op as u8, t, op12, payload);
+        let nk = self.nk().0.max(MIN_CONST_REF);
+        let found = self.kindex.table.find(hash, |entry| {
+            // An entry a rollback dropped, or a slot rewritten since, is no match.
+            let r = IrRef(entry as u16);
+            if r.0 < nk || r.0 >= REF_BIAS {
+                return false;
             }
-            r = ins.prev;
+            let ins = self.ins(r);
+            ins.o == op as u8
+                && ins.t == t
+                && (ins.op1, ins.op2) == op12
+                && payload.is_none_or(|bits| self.payload(r) == bits)
+        });
+        found.map(|entry| IrRef(entry as u16))
+    }
+
+    /// Brings the constant index up to the current constants: indexes the ones added since
+    /// it last did, or all of them after a rollback dropped indexed ones.
+    fn index_consts(&mut self) {
+        let nk = self.nk().0.max(MIN_CONST_REF);
+        if self.kindex.low < nk {
+            self.kindex.table.clear();
+            self.kindex.low = REF_BIAS;
         }
-        None
+        // Constants are laid out downward from `REF_BIAS - 1`, a two-slot one's payload in
+        // the slot below it: each indexed boundary is the start of the next constant.
+        let mut boundary = self.kindex.low;
+        while boundary > nk {
+            let r = IrRef(boundary - 1);
+            let ins = self.ins(r);
+            let two_slot = ins.op().info().two_slot();
+            let payload = two_slot.then(|| self.payload(r));
+            let hash = ConstIndex::hash(ins.o, ins.t, (ins.op1, ins.op2), payload);
+            self.kindex.table.insert(hash, u32::from(r.0));
+            boundary = r.0 - u16::from(two_slot);
+        }
+        self.kindex.low = boundary;
     }
 
     /// Interns a two-slot constant.
@@ -1043,6 +1113,42 @@ mod tests {
         let zero = buf.kint(0).expect("room");
         assert_eq!(zero, IrRef(mark.0 - 1));
         assert_eq!(buf.payload(zero), 0);
+    }
+
+    /// Interning goes through the hash index in chain and register mode alike: thousands of
+    /// constants each come back as the slot first made, a clone finds them too, constants of
+    /// another opcode or type with the same bits stay distinct, and a rollback followed by
+    /// more constants interns the new ones afresh.
+    #[test]
+    fn constants_intern_through_the_index_in_both_modes() {
+        for assembled in [false, true] {
+            let mut buf = IrBuf::new(1, 0, 0, 0);
+            buf.assembled = assembled;
+            let wide: Vec<IrRef> = (0..2000).map(|i| buf.ki64(i).expect("room")).collect();
+            let words: Vec<IrRef> = (0..1000).map(|i| buf.k32(IrType::U32, i).expect("room")).collect();
+            let mut copy = buf.clone();
+            for (i, &r) in wide.iter().enumerate() {
+                assert_eq!(buf.ki64(i as i64), Ok(r));
+            }
+            for (i, &r) in words.iter().enumerate() {
+                assert_eq!(buf.k32(IrType::U32, i as u32), Ok(r));
+            }
+            assert_eq!(copy.ki64(1999), Ok(wide[1999]));
+            assert_eq!(copy.k32(IrType::U32, 999), Ok(words[999]));
+            let int = buf.kint(5).expect("room");
+            assert_ne!(int, wide[5]);
+            let signed = buf.k32(IrType::I32, 5).expect("room");
+            assert_ne!(signed, words[5]);
+            assert_eq!(buf.k32(IrType::I32, 5), Ok(signed));
+            let mark = buf.nk();
+            let dropped = buf.ki64(-1).expect("room");
+            buf.rollback_consts(mark);
+            assert_eq!(buf.ki64(7), Ok(wide[7]));
+            let again = buf.ki64(-2).expect("room");
+            assert_eq!(again, dropped, "the freed slot");
+            assert_eq!(buf.payload(again), (-2_i64) as u64);
+            assert_eq!(buf.ki64(-2), Ok(again));
+        }
     }
 
     #[test]

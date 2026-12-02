@@ -19,7 +19,26 @@ unsafe extern "C" fn native_four(th: *mut Thread, body: *const objects::typeobj:
     body(rt, Value::NONE, &[a, b, c, d], Value::NONE).map_or(Value::MISSING.to_bits(), to_abi)
 }
 
+/// [`JS_ARGUMENTS`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; `values` is a live exact list.
+unsafe extern "C" fn arguments_object(th: *mut Thread, values: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let list = objects::Gc::<objects::list::List>::exact(values).expect("an exact list of the explicit arguments");
+    to_abi(abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, values);
+        // SAFETY: the rooted list is not resized while its items are copied (the heap does
+        // not move objects).
+        vm::js_runtime::original_arguments(rt, unsafe { objects::list::items_slice(&list) })
+    }))
+}
+
 super::js_helpers!(natives;
+    /// The `arguments` object of an inlined JS call: a new arguments object holding the
+    /// items of the list of its explicit arguments (`call::bind`'s).
+    JS_ARGUMENTS => ("js_arguments", arguments_object, &[TH, VL], IrType::VAL, ALLOC_RAISE),
     /// A guarded standalone definition's checked body, four positional values and no receiver;
     /// like `trace_native`, the body runs no guest code.
     JS_NATIVE_FOUR => ("js_native_four", native_four, &[TH, ArgKind::Ptr, VL, VL, VL, VL], IrType::VAL,
@@ -31,6 +50,10 @@ super::js_helpers!(natives;
     JS_CAN_WINDOW => ("js_can_window", can_window, &[TH, VL, ArgKind::I64], IrType::I64, Effects::LOAD),
     /// Fixed-arity math, string, and read-only array/object operations.
     JS_LEAF => ("js_leaf", fixed, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
+    /// [`JS_LEAF`] that may also write its receiver's state (`JsLeaf::run_storing`: a global
+    /// or sticky `RegExp` step's `lastIndex`).
+    JS_LEAF_STORE => ("js_leaf_store", fixed_store, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL,
+        ALLOC_RAISE.with(Effects::STORE)),
     /// A non-global literal match on an exact string; only the result is allocated.
     JS_LITERAL_MATCH => ("js_literal_match", literal_match, &[TH, VL, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
     /// Fresh global class-run regexp, empty replacement, short Latin-1 subject.
@@ -43,6 +66,29 @@ super::js_helpers!(natives;
     JS_REGEXP_REPLACE => ("js_regexp_replace", regexp_replace, &[TH, VL, VL, VL], IrType::VAL,
         ALLOC_RAISE.with(Effects::STORE)),
     /// Pure membership scans after guarding an intrinsic `RegExp.test` and its payload.
+    /// The end of a guarded `RegExp` payload's match on a string from an integer `lastIndex`,
+    /// or -1 (`vm::js_runtime::regexp_direct_match_end`): an intrinsic `test`, with no VM
+    /// allocation; the trace writes a stateful program's `lastIndex`.
+    JS_REGEXP_MATCH_END => ("js_regexp_match_end", regexp_match_end, &[VL, ArgKind::Ptr, ArgKind::I64], IrType::I64,
+        Effects::PURE),
+    /// The match a guarded `RegExp` payload makes on a string from an integer `lastIndex`, as
+    /// positions in this thread's buffer (`vm::js_runtime::regexp_direct_find`), which the
+    /// trace reads right after the call (volatile loads): an `exec` whose match array stays
+    /// virtual. It writes only that buffer, which the interpreter never reads, so the call
+    /// is a `CALLA` (never merged with another, no state the `NEWMATCH`'s exit re-runs `exec`
+    /// over), not a `CALLS` that would end what the trace may assume about the heap.
+    JS_REGEXP_FIND => ("js_regexp_find", regexp_find, &[VL, ArgKind::Ptr, ArgKind::I64], IrType::PTR,
+        Effects::ALLOC),
+    /// An unsunk `NEWMATCH`: the match array made again from the payload, the subject and
+    /// the boxed `lastIndex` the search started from (`vm::js_runtime::regexp_match_array_at`),
+    /// or `MISSING` with the allocation failure dropped.
+    NEW_MATCH => ("new_match", new_match, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
+    /// The intrinsic `exec` of a guarded plain `RegExp` neither global nor sticky on a string
+    /// (`vm::js_runtime::regexp_direct_exec`): the match array or `null`.
+    JS_REGEXP_EXEC => ("js_regexp_exec", regexp_exec_direct, &[TH, VL, VL, ArgKind::I64], IrType::VAL, ALLOC_RAISE),
+    /// [`JS_REGEXP_EXEC`] of a global or sticky `RegExp`, which writes its `lastIndex` field.
+    JS_REGEXP_EXEC_STORE => ("js_regexp_exec_store", regexp_exec_direct, &[TH, VL, VL, ArgKind::I64], IrType::VAL,
+        ALLOC_RAISE.with(Effects::STORE)),
     JS_REGEXP_RANGE_SEARCH => ("js_regexp_range_search", regexp_range_search,
         &[ArgKind::Ptr, ArgKind::I64, ArgKind::I64], IrType::BOOL, Effects::PURE),
     JS_REGEXP_RANGE_WHOLE => ("js_regexp_range_whole", regexp_range_whole,
@@ -158,6 +204,11 @@ super::js_helpers!(natives;
         IrType::VAL, ALLOC_RAISE.with(Effects::LOAD)),
     /// UTF-16 slice of a rooted primitive with signed relative bounds (without coercion).
     JS_STR_SLICE => ("js_str_slice", str_slice, &[TH, ArgKind::Ptr, ArgKind::I64, ArgKind::I64],
+        IrType::VAL, ALLOC_RAISE),
+    /// The code-point (here also UTF-16) range `lo..hi` of a trace-guarded one-byte string,
+    /// its bounds clamped by the trace (`lo <= hi <= len`): shared or copied by
+    /// `objects::string::substring`.
+    JS_STR_RANGE => ("js_str_range", str_range, &[TH, ArgKind::Ptr, ArgKind::I64, ArgKind::I64],
         IrType::VAL, ALLOC_RAISE),
     /// Built from exactly two, three or four trace-guarded strings. No coercion or decline.
     JS_CONCAT2 => ("js_concat2", concat2, &[TH, ArgKind::Ptr, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
@@ -489,6 +540,37 @@ unsafe extern "C" fn literal_replace(
     to_abi(unsafe { vm::js_runtime::regexp_fresh_replace(runtime(th), program, subject, literal) })
 }
 
+extern "C" fn regexp_find(payload: Value, text: Gc<objects::string::Str>, last_index: i64) -> *const i64 {
+    vm::js_runtime::regexp_direct_find(payload, text, last_index)
+}
+
+/// # Safety
+/// The calling trace has published its state and roots the payload constant.
+unsafe extern "C" fn new_match(th: *mut Thread, payload: Value, subject: Value, last_index: Value) -> u64 {
+    // SAFETY: the running trace owns `th`.
+    let rt = unsafe { runtime(th) };
+    match vm::js_runtime::regexp_match_array_at(rt, payload, subject, last_index) {
+        Ok(array) => array.to_bits(),
+        Err(_) => {
+            // Only an allocation failure: the interpreter, re-executing the `exec`, raises it.
+            rt.clear_exception();
+            Value::MISSING.to_bits()
+        }
+    }
+}
+
+extern "C" fn regexp_match_end(payload: Value, text: Gc<objects::string::Str>, last_index: i64) -> i64 {
+    vm::js_runtime::regexp_direct_match_end(payload, text, last_index)
+}
+
+/// # Safety
+/// The calling trace has published its state, guarded the receiver's plan and passes a string.
+unsafe extern "C" fn regexp_exec_direct(th: *mut Thread, re: Value, subject: Value, last_index: i64) -> u64 {
+    // SAFETY: the running trace owns `th`.
+    let rt = unsafe { runtime(th) };
+    to_abi(vm::js_runtime::regexp_direct_exec(rt, re, subject, last_index))
+}
+
 extern "C" fn regexp_range_search(text: Gc<objects::string::Str>, lo: u32, hi: u32) -> u64 {
     u64::from(vm::js_runtime::RangePredicate { lo, hi, repeat: None }.test(text))
 }
@@ -512,6 +594,19 @@ unsafe extern "C" fn fixed(
     // SAFETY: the running trace owns `th`; it emitted a valid `JsLeaf`.
     let rt = unsafe { runtime(th) };
     to_abi(leaf.run(rt, receiver, a0, a1))
+}
+
+/// [`fixed`] through [`JsLeaf::run_storing`].
+unsafe extern "C" fn fixed_store(
+    th: *mut Thread,
+    leaf: JsLeaf,
+    receiver: Value,
+    a0: Value,
+    a1: Value,
+) -> u64 {
+    // SAFETY: the running trace owns `th`; it emitted a valid `JsLeaf`.
+    let rt = unsafe { runtime(th) };
+    to_abi(leaf.run_storing(rt, receiver, a0, a1))
 }
 
 /// # Safety
@@ -569,6 +664,17 @@ unsafe extern "C" fn str_slice(th: *mut Thread, text: Gc<objects::string::Str>, 
     to_abi(objects::string::utf16_slice(unsafe { runtime(th) }, text, start, end))
 }
 
+/// [`JS_STR_RANGE`].
+///
+/// # Safety
+/// The allocating call publishes its state; the trace guards the string's width and bounds.
+unsafe extern "C" fn str_range(th: *mut Thread, text: Gc<objects::string::Str>, lo: i64, hi: i64) -> u64 {
+    // The trace clamped both bounds into `0..=len` with `lo <= hi`.
+    let (lo, hi) = (lo as usize, hi as usize);
+    // SAFETY: the allocating call publishes its state; the trace guards the string and bounds.
+    to_abi(objects::string::substring(unsafe { runtime(th) }, text, lo, hi))
+}
+
 unsafe extern "C" fn str_substring(th: *mut Thread, text: Gc<objects::string::Str>, start: i64, end: i64) -> u64 {
     // SAFETY: the trace publishes its state before calling the allocating string kernel.
     to_abi(vm::js_runtime::text_substring(unsafe { runtime(th) }, text, start, end))
@@ -623,15 +729,15 @@ unsafe extern "C" fn table_iter_next(th: *mut Thread, iterator: Value) -> u64 {
 }
 
 /// # Safety
-/// The recorder keeps `text` live and guards an inline Latin-1 layout, `start >= 0`,
-/// and `0 <= end <= text.len()`. Python allows `start` beyond the end of the string.
+/// The recorder keeps `text` live and guards a Latin-1 layout, `start >= 0`, and
+/// `0 <= end <= text.len()`. Python allows `start` beyond the end of the string.
 unsafe extern "C" fn latin1_find_byte(text: Gc<objects::string::Str>, unit: i64, start: i64, end: i64) -> i64 {
     if start >= end {
         return -1;
     }
-    // SAFETY: the nonempty interval is within the string's immutable inline payload.
+    let data = objects::string::narrow_units(&text).expect("guarded Latin-1 str").as_ptr();
+    // SAFETY: the nonempty interval is within the string's immutable payload.
     unsafe {
-        let data = text.as_ptr().cast::<u8>().add(objects::string::Str::DATA_OFFSET);
         let hit = libc::memchr(data.add(start as usize).cast(), unit as libc::c_int, (end - start) as usize);
         if hit.is_null() { -1 } else { hit.cast::<u8>().offset_from(data) as i64 }
     }

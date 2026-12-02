@@ -664,28 +664,29 @@ fn str_exhausted(iterator: Value) -> bool {
             .is_some_and(|text| index >= objects::string::len(text))
 }
 
-/// True when the exact str iterator `iterator` walks inline one-byte units.
-fn narrow_source(iterator: Value) -> bool {
+/// When the exact str iterator `iterator` walks one-byte units: whether they are inline.
+fn narrow_source(iterator: Value) -> Option<bool> {
     // SAFETY: an exact str iterator is a `SeqIter` (jit-ir.md §4 fields).
     let source = unsafe { read_field(iterator, Field::SeqItSequence) };
     Gc::<objects::string::Str>::exact(source)
-        .is_some_and(|text| text.has_inline_units() && objects::string::unit_width(text) == 1)
+        .filter(|&text| objects::string::unit_width(text) == 1)
+        .map(|text| text.has_inline_units())
 }
 
 /// One inline step of the exact str iterator `it` (type `ty`, guarded) over a one-byte str:
 /// the source unboxes to the str (a released iterator holds `None` and exits), the index
-/// bound by `str.length` is the exhaustion exit; the state guard excludes wide units
-/// and append-buffer prefixes (even an ASCII iterator can walk a prefix). The unit
-/// (`XLOAD u8` at `str.data + index`) indexes the runtime's table of shared one-character
+/// bound by `str.length` is the exhaustion exit; the state guard excludes wide units and
+/// proves the observed storage kind (`inline`, or out of line: an append-buffer prefix or a
+/// shared slice). The unit (`XLOAD u8` at its units + index) indexes the runtime's table of shared one-character
 /// strs (filled by `string::init`, never changed), and the index advances. Every guard
 /// precedes the store, so an exit leaves the iterator for the interpreter's step. The item
 /// typed `str`.
-fn str_step(rec: &mut Recorder, it: IrRef) -> RecResult<IrRef> {
+fn str_step(rec: &mut Recorder, it: IrRef, inline: bool) -> RecResult<IrRef> {
     let field = Field::SeqItSequence as u16;
     let source = rec.emit(IrOp::FLOAD, IrType::STR.guarded(), it.0, field)?;
     let index = rec.emit(IrOp::FLOAD, IrType::I64, it.0, Field::SeqItIndex as u16)?;
     let len = rec.emit(IrOp::FLOAD, IrType::I64, source.0, Field::StrLength as u16)?;
-    let item = latin1_item_at(rec, source, len, index)?;
+    let item = latin1_item_at(rec, source, len, index, inline)?;
     let one = ki64(rec, 1)?;
     let next = rec.emit(IrOp::ADD, IrType::I64, index.0, one.0)?;
     store(rec, it, Field::SeqItIndex, next)?;
@@ -705,8 +706,8 @@ fn str_next(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult<()> {
     };
     let ty = runtime(rec).type_of(iterator);
     guard_type_is(rec, it, ty)?;
-    if !str_exhausted(iterator) && narrow_source(iterator) {
-        let item = str_step(rec, it)?;
+    if !str_exhausted(iterator) && let Some(inline) = narrow_source(iterator) {
+        let item = str_step(rec, it, inline)?;
         rec.set(insn.a, item);
         return Ok(());
     }

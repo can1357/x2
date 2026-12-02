@@ -31,7 +31,7 @@ use objects::native::{self, NativeObject};
 use objects::string::{self, Str};
 use objects::typeobj::Type;
 use objects::{BuiltinType, Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, TypeFlags, call, instance, typeops};
-use regex::input::Input;
+use regex::input::{Input, WideUnits};
 
 use super::ops_helpers::{get_prop, js_to_number, set_prop};
 use super::properties::{self, Attributes, Property};
@@ -500,23 +500,61 @@ fn units_of(rt: &mut Rt, value: Value) -> PyResult<Vec<u16>> {
 /// Keep the coerced string rooted while matching or calling JS. Narrow strings can run
 /// directly through the byte JIT; only four-byte VM strings need conversion to JS indices.
 fn with_subject<T>(
-    rt: &mut Rt, value: Value, unicode: bool,
+    rt: &mut Rt, value: Value, program: &Program, flags: Flags,
     f: impl FnOnce(&mut Rt, Value, Input<'_>) -> PyResult<T>,
 ) -> PyResult<T> {
     let value = js_to_string(rt, value)?;
     rooted(rt, 1, |rt, roots| {
         roots.set(0, value);
         let text = Gc::<Str>::exact(value).expect("ToString returns a string");
-        f(rt, value, subject_input(&text, unicode, &OnceCell::new()))
+        let (view, copy) = (OnceCell::new(), OnceCell::new());
+        f(rt, value, subject_input(&text, program, flags, 0, &view, &copy))
     })
 }
 
-fn subject_input<'a>(text: &'a Gc<Str>, unicode: bool, wide: &'a OnceCell<Vec<u16>>) -> Input<'a> {
+/// Four-byte subjects up to this many UTF-16 units may be copied for the native matcher:
+/// the copy costs about as much as the view's lookups would.
+const WIDE_COPY_LIMIT: usize = 256;
+
+/// The matcher input of a subject: its own units when they are UTF-16 already (one- and
+/// two-byte strings). A four-byte string reads its code points through a UTF-16 view
+/// (`view`), so a match costs only the units it inspects, not a transcoding of the whole
+/// subject per call. Unicode-mode UTF-16 always takes the portable matcher, and a regular
+/// program switches from the view to a copy by itself ([`Program::reads_view`]). For the
+/// other (backtracking) programs a non-Unicode search makes a UTF-16 copy (`copy`) the
+/// native matcher can run over when the subject is short, or when the search starts at
+/// zero and is not anchored, so may scan the whole subject anyway. A search resuming at
+/// `start` (a step of an exec loop) reads the view unless an owner such as a match
+/// iterator already holds the copy.
+fn subject_input<'a>(
+    text: &'a Gc<Str>, program: &Program, flags: Flags, start: usize,
+    view: &'a OnceCell<WideUnits<'a>>, copy: &'a OnceCell<Vec<u16>>,
+) -> Input<'a> {
     if let Some(bytes) = string::narrow_units(text) {
         return Input::Latin1(bytes);
     }
-    let units = string::ucs2_units(text).unwrap_or_else(|| wide.get_or_init(|| utf16_units(*text)));
-    if unicode { Input::Utf16(units) } else { Input::Ucs2(units) }
+    let unicode = flags.full_unicode();
+    if let Some(units) = string::ucs2_units(text) {
+        return if unicode { Input::Utf16(units) } else { Input::Ucs2(units) };
+    }
+    if !unicode && let Some(units) = copy.get() {
+        return Input::Ucs2(units);
+    }
+    let bounded = flags.sticky || start > 0 || program.anchored();
+    if unicode || program.reads_view() || view.get().is_some() || bounded && string::utf16_len(*text) > WIDE_COPY_LIMIT {
+        return Input::Wide(view.get_or_init(|| {
+            let (points, size, first) = string::utf16_layout(text).expect("a four-byte string");
+            let view = WideUnits::new(points, size, first, unicode);
+            // Start the view's cursor where the search starts, found through the string's
+            // own cursor: a scan resuming at successive offsets (a sticky lexer) then walks
+            // only from the previous offset, not from the first astral on every call.
+            match string::utf16_point_at(text, start) {
+                Some((point, offset)) => view.with_cursor(point, offset),
+                None => view,
+            }
+        }));
+    }
+    Input::Ucs2(copy.get_or_init(|| utf16_units(*text)))
 }
 
 fn regexp_stream(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
@@ -908,6 +946,183 @@ pub(super) fn trace_readable(rt: &Rt, re: Value, protocol: bool) -> bool {
     }
 }
 
+/// A callback-free intrinsic `exec` step (`test`: a `test` step, which looks `exec` up) on the
+/// plain `RegExp` `re`: an integer `lastIndex` in its field, a compiled program, no instance
+/// dict and, for `test`, the intrinsic `exec` that lookup finds. `Some(true)` when the step
+/// writes `lastIndex` back (a global or sticky program), `Some(false)` when it only reads.
+/// Like [`trace_readable`], never warms the protocol cache.
+pub(super) fn trace_step(rt: &Rt, re: Value, test: bool) -> Option<bool> {
+    if !last_index_field(rt, re).is_some_and(Value::is_int)
+        || rt.heap().alloc_observed()
+        || objects::attrs::existing_dict(rt, re).is_some()
+        || (test && !intrinsic_exec_version(rt, re))
+    {
+        return None;
+    }
+    let program = instance::field(rt, re, PROGRAM);
+    let flags = native::get::<Compiled>(&program)?.flags;
+    Some(flags.global || flags.sticky)
+}
+
+/// The fields a trace guards to run a plain `RegExp`'s intrinsic `exec` or `test` itself
+/// ([`direct_match_end`], [`direct_exec`]): no instance dict (so no own `exec` and
+/// `lastIndex` in its field), the compiled payload pinned by identity (so the program and its
+/// flags are the recorded ones) and an immediate integer `lastIndex`, which the trace reads
+/// and, for a stateful program, writes itself. The class version pins the intrinsic `exec`
+/// a `test` looks up ([`trace_step`]).
+pub struct RegExpDirectPlan {
+    /// The instance dict (`UNBOUND`) and the compiled payload, guarded by identity.
+    pub exact_fields: [(u32, Value); 2],
+    /// The `lastIndex` field: an immediate integer at every run.
+    pub index_field: u32,
+    /// A global or sticky program: the step starts at `lastIndex` and writes it back.
+    pub stateful: bool,
+}
+
+/// The [`RegExpDirectPlan`] of the plain `RegExp` `re` for `exec` (`test` false) or `test`
+/// when the intrinsic step reads only its field `lastIndex`, an immediate integer, and calls
+/// nothing ([`trace_step`]), with its program compiled already. Never compiles or warms a cache.
+pub fn direct_plan(rt: &Rt, re: Value, test: bool) -> Option<RegExpDirectPlan> {
+    let stateful = trace_step(rt, re, test)?;
+    let payload = instance::field(rt, re, PROGRAM);
+    native::get::<Compiled>(&payload)?.program.get()?;
+    Some(RegExpDirectPlan { exact_fields: [(DICT, Value::UNBOUND), (PROGRAM, payload)], index_field: LAST_INDEX, stateful })
+}
+
+/// The match of a [`direct_plan`]'s compiled `payload` on `text` that `RegExpBuiltinExec` makes
+/// with the integer `last_index` (`ToLength`: a negative one is 0; a program neither global nor
+/// sticky ignores it and searches from 0): the match's end, or -1 for none. The caller writes a
+/// stateful program's `lastIndex` (the end, or 0 for none). Allocates no VM object and calls
+/// nothing: the whole of an intrinsic `test`.
+///
+/// # Panics
+/// When `payload` is not a compiled `RegExp` payload (a caller that did not guard it).
+pub fn direct_match_end(payload: Value, text: Gc<Str>, last_index: i64) -> i64 {
+    let compiled = native::get::<Compiled>(&payload).expect("a guarded compiled RegExp payload");
+    let (program, flags) = (compiled.program(), compiled.flags);
+    if !(flags.global || flags.sticky) {
+        return if test_from_zero(program, flags, text) { 0 } else { -1 };
+    }
+    let start = usize::try_from(last_index).unwrap_or(0);
+    let (view, copy) = (OnceCell::new(), OnceCell::new());
+    find_match(program, flags, subject_input(&text, program, flags, start, &view, &copy), start)
+        .map_or(-1, |found| i64::try_from(found.end()).unwrap_or(i64::MAX))
+}
+
+/// The intrinsic `exec` of the plain `RegExp` `re` on the string `subject` under a
+/// [`direct_plan`] its caller guarded, with that `lastIndex` (an immediate integer): writes a
+/// stateful program's `lastIndex` (the match's end, or 0 for none), then the match array or
+/// `null`. Nothing calls JS: no `ToString`, `lastIndex` coercion or property lookup.
+///
+/// # Errors
+/// Allocation failures building the match array.
+///
+/// # Panics
+/// When `re` or `subject` is not what the plan guarded.
+pub fn direct_exec(rt: &mut Rt, re: Value, subject: Value, last_index: i64) -> PyResult<Value> {
+    let payload = instance::field(rt, re, PROGRAM);
+    let compiled = native::get::<Compiled>(&payload).expect("a guarded compiled RegExp payload");
+    // No reference count: the rooted `re` holds the payload, and nothing below runs JS that
+    // could replace it.
+    let (program, flags) = (compiled.program(), compiled.flags);
+    let text = Gc::<Str>::exact(subject).expect("a guarded string subject");
+    let stateful = flags.global || flags.sticky;
+    let start = if stateful { usize::try_from(last_index).unwrap_or(0) } else { 0 };
+    let (view, copy) = (OnceCell::new(), OnceCell::new());
+    let found = find_match(program, flags, subject_input(&text, program, flags, start, &view, &copy), start);
+    if stateful {
+        let end = found.as_ref().map_or(0, Found::end);
+        instance::set_field(rt, re, LAST_INDEX, int_value(i64::try_from(end).unwrap_or(i64::MAX)));
+    }
+    let Some(found) = found else { return Ok(Value::NONE) };
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, subject);
+        roots.set(1, re);
+        let units = subject_input(&text, program, flags, start, &view, &copy);
+        match_array(rt, program, flags, roots[0], units, &found)
+    })
+}
+
+/// The most capture positions (two per group, group 0 the whole match) a trace reads from
+/// [`direct_find`]: programs with more groups keep the real match array.
+pub const MATCH_POSITIONS: usize = 32;
+
+thread_local! {
+    /// [`direct_find`]'s positions, read by the calling trace right after the call.
+    static FOUND_POSITIONS: core::cell::UnsafeCell<[i64; MATCH_POSITIONS]> =
+        const { core::cell::UnsafeCell::new([-1; MATCH_POSITIONS]) };
+}
+
+/// What a trace needs to keep an `exec` result virtual: the number of positions
+/// [`direct_find`] writes (two per group, the whole match first) and whether the program
+/// has named groups (whose `groups` object only the real array holds). `None` for a
+/// payload with more than [`MATCH_POSITIONS`] positions.
+pub fn match_shape(payload: Value) -> Option<(usize, bool)> {
+    let program = native::get::<Compiled>(&payload)?.program.get()?;
+    let positions = 2 * (program.captures + 1);
+    (positions <= MATCH_POSITIONS).then_some((positions, !program.names.is_empty()))
+}
+
+/// The match [`direct_exec`] makes with the compiled `payload` on `text` from the integer
+/// `last_index` (ignored, as there, by a program neither global nor sticky), as positions in
+/// a buffer of this thread: two per group (UTF-16 start and end, -1 for a group that did not
+/// participate), the whole match first, and -1 at index 0 for no match. The buffer holds
+/// them until the thread's next call; allocates no VM object, writes no VM memory and calls
+/// nothing. A trace reads the positions to keep the match array virtual, materialised only
+/// when it escapes ([`match_array_at`] from the same `last_index`).
+///
+/// # Panics
+/// When `payload` is not a compiled `RegExp` payload with at most [`MATCH_POSITIONS`]
+/// positions (a caller that did not check [`match_shape`]).
+pub fn direct_find(payload: Value, text: Gc<Str>, last_index: i64) -> *const i64 {
+    let compiled = native::get::<Compiled>(&payload).expect("a guarded compiled RegExp payload");
+    let (program, flags) = (compiled.program(), compiled.flags);
+    let start = if flags.global || flags.sticky { usize::try_from(last_index).unwrap_or(0) } else { 0 };
+    let (view, copy) = (OnceCell::new(), OnceCell::new());
+    let found = find_match(program, flags, subject_input(&text, program, flags, start, &view, &copy), start);
+    FOUND_POSITIONS.with(|cell| {
+        let buffer = cell.get();
+        // SAFETY: this thread's buffer; no reference into it outlives this call.
+        let positions = unsafe { &mut *buffer };
+        match found {
+            Some(found) => {
+                let count = (2 * (program.captures + 1)).min(MATCH_POSITIONS);
+                for (out, &at) in positions[..count].iter_mut().zip(&found.slots) {
+                    *out = if at == UNSET { -1 } else { i64::try_from(at).unwrap_or(i64::MAX) };
+                }
+            }
+            None => positions[0] = -1,
+        }
+        buffer.cast::<i64>().cast_const()
+    })
+}
+
+/// The match array `exec` returned for the compiled `payload` on the string `subject` from
+/// the boxed integer `last_index`, made again: an exit, or an escape the trace could not keep
+/// virtual, materialises a [`direct_find`] result this way. The match is deterministic, so
+/// it is the one the trace read; `lastIndex` is not written (the trace did that). `null`
+/// when nothing matches (which a caller that saw a match never meets).
+///
+/// # Errors
+/// Allocation failures.
+pub fn match_array_at(rt: &mut Rt, payload: Value, subject: Value, last_index: Value) -> PyResult<Value> {
+    let (Some(compiled), Some(text)) = (native::get::<Compiled>(&payload), Gc::<Str>::exact(subject)) else {
+        return Err(rt.raise(objects::Exc::SystemError, "x2: invalid virtual RegExp match"));
+    };
+    let (program, flags) = (Arc::clone(compiled.program()), compiled.flags);
+    let last_index = if last_index.is_int() { last_index.as_int() } else { 0 };
+    let start = if flags.global || flags.sticky { usize::try_from(last_index).unwrap_or(0) } else { 0 };
+    let (view, copy) = (OnceCell::new(), OnceCell::new());
+    let found = find_match(&program, flags, subject_input(&text, &program, flags, start, &view, &copy), start);
+    let Some(found) = found else { return Ok(Value::NONE) };
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, subject);
+        roots.set(1, payload);
+        let units = subject_input(&text, &program, flags, start, &view, &copy);
+        match_array(rt, &program, flags, roots[0], units, &found)
+    })
+}
+
 /// Physical field guards and immutable operands for a range-only `RegExp.test`.
 pub struct RegExpTestPlan {
     /// Empty instance dictionary, then the compiled program to pin.
@@ -992,8 +1207,8 @@ pub unsafe fn fresh_match(rt: &mut Rt, payload: Value, text: Gc<Str>) -> PyResul
     // SAFETY: the recorder rooted the exact recipe payload.
     let compiled = unsafe { native::get_unchecked::<Compiled>(&payload) };
     let program = compiled.program.get().expect("warmed literal program");
-    let wide = OnceCell::new();
-    let units = subject_input(&text, compiled.flags.full_unicode(), &wide);
+    let (view, copy) = (OnceCell::new(), OnceCell::new());
+    let units = subject_input(&text, program, compiled.flags, 0, &view, &copy);
     match find_match(program, compiled.flags, units, 0) {
         Some(found) => match_array(rt, program, compiled.flags, text.value(rt), units, &found),
         None => Ok(Value::NONE),
@@ -1073,6 +1288,14 @@ pub(super) fn own_last_index(rt: &Rt, value: Value, key: Value) -> Option<Proper
         return None;
     }
     last_index_field(rt, value).map(|index| Property::data(index, true, false, false))
+}
+
+/// The trailing field that holds the plain `RegExp` `re`'s `lastIndex` while it lives there,
+/// for a trace's direct `re.lastIndex` read or store ([`own_last_index`],
+/// [`store_last_index`]); `None` for another receiver or key. A property dict takes
+/// `lastIndex` over and leaves the field `UNBOUND`, so a trace guards the field bound.
+pub fn last_index_slot(rt: &Rt, re: Value, key: Value) -> Option<u32> {
+    (is_last_index_key(key) && last_index_field(rt, re).is_some()).then_some(LAST_INDEX)
 }
 
 /// Assigns a plain `RegExp`'s `lastIndex` while it lives in its field: `false` otherwise.
@@ -1174,7 +1397,9 @@ fn update_match_index(rt: &mut Rt, re: Value, flags: Flags, found: Option<&Found
 }
 
 fn input_string(rt: &mut Rt, input: Input<'_>, start: usize, end: usize) -> PyResult<Value> {
-    if let Some(bytes) = input.as_bytes() {
+    if let Input::Wide(view) = input {
+        string::from_utf16_units(rt, || view.units(start, end))
+    } else if let Some(bytes) = input.as_bytes() {
         string::from_latin1(rt, &bytes[start..end])
     } else {
         from_utf16(rt, &input.as_u16().expect("a JS UTF-16 subject")[start..end])
@@ -1209,23 +1434,23 @@ fn groups_object(rt: &mut Rt, program: &Program, units: Input<'_>, found: &Found
 
 /// The match array `exec` returns.
 fn match_array(rt: &mut Rt, program: &Program, flags: Flags, subject: Value, units: Input<'_>, found: &Found) -> PyResult<Value> {
-    let indices = flags.indices;
-    let out = list::with_capacity(rt, program.captures + 1)?;
     rooted(rt, 3, |rt, roots| {
-        roots.set(0, out.value(rt));
         roots.set(1, subject);
-        for group in 0..=program.captures {
-            let value = substring(rt, units, found.group(group))?;
-            list::append(rt, out, value)?;
-        }
+        // The named properties first, so the array is made with them in its backing (no
+        // reallocation to add them), then the groups it holds.
         let groups = groups_object(rt, program, units, found)?;
         roots.set(2, groups);
         let index = int_value(i64::try_from(found.start()).unwrap_or(i64::MAX));
         let template = match_template(rt)?;
         let named = objects::dict::from_literal_template(rt, template, &[index, roots[1], roots[2]])?;
         roots.set(2, named);
-        list::set_js_properties(rt, out, Some(named))?;
-        if indices {
+        let out = list::with_js_properties(rt, program.captures + 1, roots[2])?;
+        roots.set(0, out.value(rt));
+        for group in 0..=program.captures {
+            let value = substring(rt, units, found.group(group))?;
+            list::append(rt, out, value)?;
+        }
+        if flags.indices {
             let pairs = index_pairs(rt, program, found)?;
             super::array_props::define_data(rt, out, "indices", pairs)?;
         }
@@ -1283,7 +1508,14 @@ fn index_pairs(rt: &mut Rt, program: &Program, found: &Found) -> PyResult<Value>
     })
 }
 
-fn regexp_exec(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn regexp_exec(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let input = arg(args, 0);
+    // A plain RegExp with an immediate integer `lastIndex` on a string: one check of the
+    // receiver, then the step, with no `ToString`, coercion or repeated receiver checks.
+    if Gc::<Str>::exact(input).is_some() && trace_step(rt, this, false).is_some() {
+        let index = instance::field(rt, this, LAST_INDEX).as_int();
+        return direct_exec(rt, this, input, index);
+    }
     let (program, flags) = compiled(rt, this)?;
     let subject = js_to_string(rt, arg(args, 0))?;
     rooted(rt, 1, |rt, roots| {
@@ -1301,7 +1533,13 @@ fn exec_array(
 ) -> PyResult<Value> {
     let start = last_index(rt, re)?;
     let was_wide = wide.get().is_some();
-    let found = find_match(program, flags, subject_input(&text, flags.full_unicode(), wide), start);
+    // A match iterator steps through the whole subject: one copy it keeps serves every step.
+    if !was_wide && owner.is_some() && !flags.full_unicode() && string::ucs4_units(&text).is_some() {
+        wide.get_or_init(|| utf16_units(text));
+    }
+    let view = OnceCell::new();
+    let from = if flags.global || flags.sticky { start } else { 0 };
+    let found = find_match(program, flags, subject_input(&text, program, flags, from, &view, wide), start);
     if !was_wide && wide.get().is_some() && let Some(owner) = owner {
         native::sync_external::<MatchIterator>(rt, owner);
     }
@@ -1309,7 +1547,7 @@ fn exec_array(
     match found {
         Some(found) => {
             let subject = text.value(rt);
-            let units = subject_input(&text, flags.full_unicode(), wide);
+            let units = subject_input(&text, program, flags, from, &view, wide);
             match_array(rt, program, flags, subject, units, &found)
         }
         None => Ok(Value::NONE),
@@ -1322,8 +1560,8 @@ fn test_from_zero(program: &Program, flags: Flags, text: Gc<Str>) -> bool {
     if let Some(predicate) = &program.predicate {
         return predicate.test(text);
     }
-    let wide = OnceCell::new();
-    program.is_match(subject_input(&text, flags.full_unicode(), &wide), 0)
+    let (view, copy) = (OnceCell::new(), OnceCell::new());
+    program.is_match(subject_input(&text, program, flags, 0, &view, &copy), 0)
 }
 
 /// `trace_readable(rt, re, false)` established an intrinsic `exec`, an integer `lastIndex`
@@ -1339,6 +1577,16 @@ pub(super) fn regexp_test(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<
     let input = arg(args, 0);
     if input.is_str() && trace_readable(rt, this, false) {
         return Ok(trace_test(rt, this, input));
+    }
+    // A global or sticky one under the same conditions, with the intrinsic `exec` it would
+    // look up: its match, and `lastIndex` written in place.
+    if let Some(text) = Gc::<Str>::exact(input)
+        && trace_step(rt, this, true) == Some(true)
+    {
+        let index = instance::field(rt, this, LAST_INDEX).as_int();
+        let end = direct_match_end(instance::field(rt, this, PROGRAM), text, index);
+        instance::set_field(rt, this, LAST_INDEX, int_value(end.max(0)));
+        return Ok(Value::from_bool(end >= 0));
     }
     if !super::is_js_object(this) {
         return Err(type_error(rt, "RegExp method called on an incompatible receiver"));
@@ -1366,8 +1614,8 @@ pub(super) fn regexp_test(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<
         if !flags.global && !flags.sticky {
             return Ok(Value::from_bool(test_from_zero(&program, flags, text)));
         }
-        let wide = OnceCell::new();
-        let found = find_match(&program, flags, subject_input(&text, flags.full_unicode(), &wide), start);
+        let (view, copy) = (OnceCell::new(), OnceCell::new());
+        let found = find_match(&program, flags, subject_input(&text, &program, flags, start, &view, &copy), start);
         update_match_index(rt, this, flags, found.as_ref())?;
         Ok(Value::from_bool(found.is_some()))
     })
@@ -1477,7 +1725,7 @@ pub fn regexp_match(rt: &mut Rt, pattern: Value, subject: Value) -> PyResult<Val
     rooted(rt, 2, |rt, roots| {
         roots.set(0, re);
         let (program, flags) = compiled(rt, re)?;
-        with_subject(rt, subject, flags.full_unicode(), |rt, subject, units| {
+        with_subject(rt, subject, &program, flags, |rt, subject, units| {
             if !flags.global {
                 return match builtin_exec(rt, re, &program, flags, units)? {
                     Some(found) => match_array(rt, &program, flags, subject, units, &found),
@@ -1605,7 +1853,7 @@ pub fn regexp_search(rt: &mut Rt, pattern: Value, subject: Value) -> PyResult<Va
     rooted(rt, 2, |rt, roots| {
         roots.set(0, re);
         let (program, flags) = compiled(rt, re)?;
-        with_subject(rt, subject, flags.full_unicode(), |rt, _, units| {
+        with_subject(rt, subject, &program, flags, |rt, _, units| {
             let key = last_index_key(rt)?;
             roots.set(1, get_prop(rt, re, key)?);
             set_last_index(rt, re, 0)?;
@@ -1638,7 +1886,7 @@ fn split_match(program: &Program, units: Input<'_>, start: usize) -> Option<Foun
 /// Allocation failures.
 pub fn regexp_split(rt: &mut Rt, re: Value, subject: Value, limit: usize) -> PyResult<Value> {
     let (program, flags) = compiled(rt, re)?;
-    with_subject(rt, subject, flags.full_unicode(), |rt, subject, units| {
+    with_subject(rt, subject, &program, flags, |rt, subject, units| {
         if limit == 0 { return list::from_slice(rt, &[]); }
         if let (Some(bytes), Some(mask)) = (units.as_bytes(), program.latin1_separator()) {
             let member = |b: &u8| mask[usize::from(*b >> 6)] & (1 << (*b & 63)) != 0;
@@ -1690,7 +1938,9 @@ pub fn regexp_split(rt: &mut Rt, re: Value, subject: Value, limit: usize) -> PyR
 }
 
 fn append_input(out: &mut Vec<u16>, input: Input<'_>, start: usize, end: usize) {
-    if let Some(bytes) = input.as_bytes() {
+    if let Input::Wide(view) = input {
+        out.extend(view.units(start, end));
+    } else if let Some(bytes) = input.as_bytes() {
         out.extend(bytes[start..end].iter().copied().map(u16::from));
     } else {
         out.extend_from_slice(&input.as_u16().expect("a JS UTF-16 subject")[start..end]);
@@ -1929,7 +2179,7 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
         roots.set(0, re);
         roots.set(1, subject);
         roots.set(2, replacement);
-        with_subject(rt, subject, flags.full_unicode(), |rt, subject, units| {
+        with_subject(rt, subject, &program, flags, |rt, subject, units| {
             let functional = is_callable(rt, replacement);
             if !functional {
                 let value = js_to_string(rt, replacement)?;

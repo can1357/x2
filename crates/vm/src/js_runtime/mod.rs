@@ -154,7 +154,7 @@ pub use ops_helpers::{
     js_abstract_eq, js_binop_slow, js_compare_lt, js_get_elem_slow, js_get_prop_slow,
     js_load_method_slow, js_pow, js_pow_libm, js_set_elem_slow, js_strict_eq, js_to_int32, JS_POW_INTEGER_LIMIT,
     js_to_int32_f64, js_to_number, js_to_string, js_to_uint32, js_truthy, js_typeof, typeof_spelling,
-    js_unary_slow, uses_python_methods,
+    js_unary_slow, resize_list, uses_python_methods,
 };
 pub use ops_helpers::{js_concat_number, js_concat_primitive};
 pub use intl::{has_ansi, literal_string_columns, literal_width_options, string_columns, strip_ansi_text};
@@ -195,6 +195,14 @@ pub fn native_expando_storage(rt: &Rt, object: Value) -> Option<Gc<Dict>> {
     native_expando::storage(rt, object)
 }
 
+/// The list of a JS `arguments` object, `None` for any other value. While the object has no
+/// own-property table ([`native_expando_storage`]), its `length` is the list's and its
+/// indices below it are the list's items.
+#[inline]
+pub fn arguments_items(rt: &Rt, value: Value) -> Option<Gc<List>> {
+    arguments::items(rt, value)
+}
+
 /// Training-time eligibility. A per-type cache must not infer absence of a
 /// virtual property from one particular instance's current state.
 pub fn native_expando_cacheable_key(rt: &Rt, object: Value, key: Value) -> bool {
@@ -230,7 +238,10 @@ pub fn native_expando_own_key(rt: &Rt, object: Value, key: Value) -> bool {
 pub use objects::dict::learn_plain_table;
 pub use lazy_globals::{own_data, probe_own_data};
 pub use named_read::{named_own_data, named_property};
-pub use symbols::{inline_symbol_add, inline_symbol_slot, plain_symbol_own};
+pub use symbols::{
+    inline_symbol_add, inline_symbol_miss, inline_symbol_slot, instance_symbol_dict, instance_symbol_store,
+    instance_symbol_store_plan, plain_symbol_own,
+};
 
 /// Whether an exact JS dictionary's symbol entries can be read as raw data: a
 /// projected string/symbol layout or a materialized table certified by the VM.
@@ -252,7 +263,10 @@ pub(crate) use ops_helpers::is_primitive;
 pub use trace_leaf::{IteratorPick, JsLeaf, plain as js_leaf_primitive};
 pub use regexp::{
     RangePredicate, RegExpTestPlan, split_miss as regexp_split_miss, split_miss_plan as regexp_split_miss_plan,
-    test_plan as regexp_test_plan,
+    last_index_slot as regexp_last_index_slot, test_plan as regexp_test_plan,
+    RegExpDirectPlan, direct_exec as regexp_direct_exec, direct_match_end as regexp_direct_match_end,
+    direct_plan as regexp_direct_plan, MATCH_POSITIONS as REGEXP_MATCH_POSITIONS, direct_find as regexp_direct_find,
+    match_array_at as regexp_match_array_at, match_shape as regexp_match_shape,
 };
 pub use protos::string_split_prototypes;
 pub use deep_equals::try_deep_equals;
@@ -261,7 +275,7 @@ pub use private::{
     call as private_call, is_helper as is_private_helper, quick as private_quick, quick_getter as private_getter,
     quick_write as private_quick_write, trace_read as private_read,
     trace_hashed as private_hashed, trace_record as private_record, trace_slot as private_slot,
-    trace_table as private_table,
+    trace_fields as private_fields, trace_table as private_table,
 };
 pub use web::{btoa_string, try_atob_string};
 pub(crate) use control::{ArrayBindingGuard, next_binding_pair, spread_into};
@@ -781,22 +795,14 @@ pub(crate) fn str_is(text: Gc<Str>, lit: &str) -> bool {
 
 /// The UTF-16 code units of a string.
 pub(crate) fn utf16_units(text: Gc<Str>) -> Vec<u16> {
-    let mut units = Vec::with_capacity(string::len(text));
-    append_utf16_units(text, &mut units);
+    let mut units = Vec::new();
+    string::extend_utf16_units(&mut units, text);
     units
 }
 
 /// Appends a string's UTF-16 code units without allocating an intermediate string.
 fn append_utf16_units(text: Gc<Str>, units: &mut Vec<u16>) {
-    for cp in string::code_points(text) {
-        if cp > 0xFFFF {
-            let v = cp - 0x1_0000;
-            units.push(0xD800 + u16::try_from(v >> 10).unwrap_or(0));
-            units.push(0xDC00 + u16::try_from(v & 0x3FF).unwrap_or(0));
-        } else {
-            units.push(u16::try_from(cp).unwrap_or(0xFFFD));
-        }
-    }
+    string::extend_utf16_units(units, text);
 }
 
 /// A string from UTF-16 code units: valid pairs combine, lone surrogates stay code points.
@@ -993,7 +999,7 @@ fn string_keys(rt: &mut Rt, obj: Value, enumerable_only: bool) -> PyResult<Gc<Li
         if let Some(storage) = Gc::<Dict>::downcast(obj) {
             let filter = enumerable_only && dict::metadata(storage).is_some();
             object_literal::visit_dict_keys(rt, storage, false, |rt, original, key| {
-                if !filter || properties::own(rt, storage, original)?.is_some_and(properties::Property::enumerable) {
+                if !filter || properties::own_attributes(rt, storage, original)?.is_some_and(properties::Property::enumerable) {
                     list::append(rt, out, key)?;
                 }
                 Ok(())

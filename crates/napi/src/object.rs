@@ -2,7 +2,8 @@
 //!
 //! A function made from a C callback (`napi_create_function`, `napi_define_class`, a
 //! property's method, getter or setter) is a JS function from `internal:napi`'s
-//! `makeFunction`: it passes its receiver and arguments to the native trampoline with its
+//! `makeFunction` (whose positional calls the runtime runs through [`call_hook`] without
+//! entering it): it passes its receiver and arguments to the native trampoline with its
 //! [`Callback`] record, so it binds `this` like any JS function, holds properties, has a
 //! `prototype` and inherits `Function.prototype`. `new` on it reaches the runtime's construct
 //! hook ([`construct_hook`]), which passes `new.target`.
@@ -105,14 +106,23 @@ unsafe extern "C" fn trampoline_entry(th: *mut abi::Thread, record: Value, this:
     objects::to_abi(trampoline(rt, Value::NONE, &[record, this, list]))
 }
 
-/// `napiCall(record, this, args)`: runs the C callback of `record`.
+/// `napiCall(record, this, args)`: runs the C callback of `record` (the body of
+/// `makeFunction`'s wrapper, for calls [`call_hook`] does not take).
 fn trampoline(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let (record, this, list) = (args[0], args[1], args[2]);
-    let Some(callback) = native::get::<Callback>(&record) else {
-        return Err(rt.raise(objects::Exc::TypeError, "not a Node-API function record"));
-    };
     let Some(list) = Gc::<List>::exact(list) else {
         return Err(rt.raise(objects::Exc::TypeError, "Node-API arguments must be an array"));
+    };
+    // SAFETY: the list is rooted by the caller's frame and not resized before `invoke` copies
+    // it into handles.
+    call_hook(rt, record, this, unsafe { list::items_slice(&list) })
+}
+
+/// [`vm::js_runtime::NapiHooks::call`]: a call of a Node-API function, its receiver `this`
+/// and arguments `args` rooted by the caller.
+pub(crate) fn call_hook(rt: &mut Rt, record: Value, this: Value, args: &[Value]) -> PyResult<Value> {
+    let Some(callback) = native::get::<Callback>(&record) else {
+        return Err(rt.raise(objects::Exc::TypeError, "not a Node-API function record"));
     };
     // SAFETY: the record's env outlives every function made with it.
     let env = unsafe { &mut *callback.env };
@@ -126,10 +136,7 @@ fn trampoline(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     } else {
         helper_call(env, "toObject", &[this])?
     };
-    // SAFETY: the list is rooted by the caller's frame and not resized before `invoke` copies
-    // it into handles.
-    let values = unsafe { list::items_slice(&list) };
-    invoke(env, cb, data, this, values, None)
+    invoke(env, cb, data, this, args, None)
 }
 
 /// [`vm::js_runtime::NapiHooks::construct`]: `new` on a Node-API function.

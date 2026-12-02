@@ -746,6 +746,31 @@ impl LiveSets {
         reg < self.framesize && self.input_word(index, bit / 64) & (1 << (bit % 64)) != 0
     }
 
+    /// Calls `dead` with each register below `end`, ascending, that [`Self::needs_input`]
+    /// reports not needed at row `index`: one [`Self::input_word`] per 64 registers and one
+    /// step per dead register, instead of a lookup per register.
+    pub fn for_each_dead_input(&self, index: usize, end: u32, mut dead: impl FnMut(u32)) {
+        let live_end = end.min(self.framesize);
+        let mut reg = self.nlocals;
+        while reg < live_end {
+            let word_index = ((reg - self.nlocals) / 64) as usize;
+            let word_start = self.nlocals + word_index as u32 * 64;
+            let word_end = (word_start + 64).min(live_end);
+            // The bits of the registers `reg..word_end` within the word.
+            let (low, high) = (reg - word_start, word_end - word_start);
+            let below_high = if high == 64 { u64::MAX } else { (1 << high) - 1 };
+            let mut bits = !self.input_word(index, word_index) & below_high & !((1 << low) - 1);
+            while bits != 0 {
+                dead(word_start + bits.trailing_zeros());
+                bits &= bits - 1;
+            }
+            reg = word_end;
+        }
+        for r in live_end.max(self.nlocals)..end {
+            dead(r);
+        }
+    }
+
     /// Whether register `reg` is live on entry to instruction `index`.
     pub fn contains(&self, index: usize, reg: u32) -> bool {
         if reg < self.nlocals {
@@ -1481,6 +1506,16 @@ mod tests {
         );
         assert!(!sets.needs_input(2, 0), "UNPACK does not read the old destination");
         assert!(sets.needs_input(2, 2), "captured cells remain observable inputs");
+        // The word-at-a-time walk reports exactly the registers `needs_input` rejects, past
+        // the frame and across the 64-register word boundary included.
+        for index in 0..sets.len() {
+            for end in [0, 1, 3, 63, 64, 65, 66, 67, 70] {
+                let mut dead = Vec::new();
+                sets.for_each_dead_input(index, end, |reg| dead.push(reg));
+                let expected: Vec<u32> = (0..end).filter(|&reg| !sets.needs_input(index, reg)).collect();
+                assert_eq!(dead, expected, "row {index} below {end}");
+            }
+        }
         assert_eq!(sets.input_word(2, 1), 1, "preserve a cell in the second word");
         assert_eq!(
             row(3),

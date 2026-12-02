@@ -290,10 +290,10 @@ impl WeakTable {
 unsafe impl NativeObject for WeakTable {
     const WEAK_KEYS: bool = true;
 
+    // Each entry is visited once per collection: `Tracer::ephemeron` holds the value of a
+    // key that is not live yet until marking reaches the key.
     fn trace_live_entries(&self, liveness: &Liveness<'_>, tracer: &mut Tracer) {
-        let mut settle = |key, value| {
-            if liveness.is_live(key) && !liveness.is_live(value) { tracer.value(value); }
-        };
+        let mut settle = |key, value| tracer.ephemeron(liveness, key, value);
         if !self.settles_touched(liveness) {
             return self.visit(settle);
         }

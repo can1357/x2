@@ -1126,6 +1126,18 @@ impl Checker<'_> {
                 )?;
                 self.check_alloc_snapshot(r)
             }
+            IrOp::NEWMATCH => {
+                let args = crate::ir::sunk::match_args(self.buf, ins.ref1());
+                ensure(
+                    t == IrType::LIST
+                        && args.is_some_and(|[_, subject, start]| {
+                            matches!(self.ty(subject.0), IrType::STR | IrType::VAL)
+                                && matches!(self.ty(start.0), IrType::INT | IrType::VAL)
+                        }),
+                    || "NEWMATCH is list of (payload KOBJ, subject str, lastIndex int)".to_owned(),
+                )?;
+                self.check_alloc_snapshot(r)
+            }
             IrOp::VSTR => ensure(
                 t == IrType::STR && crate::ir::sunk::format_args(self.buf, ins.ref1()).is_some(),
                 || "VSTR requires a compact format plan and its four arguments".to_owned(),

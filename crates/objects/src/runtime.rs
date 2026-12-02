@@ -103,7 +103,21 @@ pub type CallWindowFloor = fn(&Rt) -> *const u8;
 ///
 /// Called with the runtime only shared: it must not allocate on the heap, run Python or
 /// raise.
-pub type JitDepHook = fn(&Rt, NonNull<GcHeader>);
+pub type JitDepHook = fn(&Rt, NonNull<GcHeader>, JitDepChange);
+
+/// What changed in an object reported through [`JitDepHook`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JitDepChange {
+    /// Anything a dependent may rely on: a type's version, a dict's key set or its storage
+    /// (a key removed, a rebuild, a clear, a role change).
+    Changed,
+    /// Every entry of a dict is where it was, with its key and value, and only what was
+    /// recorded about its keys changed: a key appended to its table, or a key's attributes
+    /// (JavaScript descriptor metadata). Only what relied on the key set (a key's absence,
+    /// an attribute) is out of date, not a load of an entry. The dict stays marked for the
+    /// JIT.
+    EntriesKept,
+}
 
 /// The globals of the innermost running Python code (CPython's `PyEval_GetGlobals`).
 ///
@@ -1144,7 +1158,16 @@ impl Rt {
     #[inline]
     pub fn jit_dep_changed(&self, object: NonNull<GcHeader>) {
         if let Some(hook) = self.shared.get().jit_dep_hook {
-            report_jit_dep(self, hook, object);
+            report_jit_dep(self, hook, object, JitDepChange::Changed);
+        }
+    }
+
+    /// Reports to the JIT that the keys of the dict `object` changed without moving any
+    /// entry ([`JitDepChange::EntriesKept`]); nothing without a hook.
+    #[inline]
+    pub fn jit_dep_entries_kept(&self, object: NonNull<GcHeader>) {
+        if let Some(hook) = self.shared.get().jit_dep_hook {
+            report_jit_dep(self, hook, object, JitDepChange::EntriesKept);
         }
     }
 
@@ -1170,6 +1193,6 @@ impl Rt {
 /// The out-of-line call of [`Rt::jit_dep_changed`].
 #[cold]
 #[inline(never)]
-fn report_jit_dep(rt: &Rt, hook: JitDepHook, object: NonNull<GcHeader>) {
-    hook(rt, object);
+fn report_jit_dep(rt: &Rt, hook: JitDepHook, object: NonNull<GcHeader>, change: JitDepChange) {
+    hook(rt, object, change);
 }

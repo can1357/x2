@@ -1,7 +1,8 @@
 //! Immutable Python strings with canonical one-, two-, or four-byte storage.
 //!
 //! Payloads never move. Most are inline and zero-terminated; growing concatenations
-//! can share immutable prefixes of an append-only buffer. A four-byte string also carries
+//! can share immutable prefixes of an append-only buffer, and a long slice can share the
+//! units of the string it was cut from ([`substring`]). A four-byte string also carries
 //! a `UTF-16` lookup cache after its units or prefix ([`utf16`]).
 //! Code-point iterators are lossless, including lone surrogates; diagnostic `Display`
 //! replaces surrogates with U+FFFD. Unicode semantics come from the pinned `unicode`
@@ -38,8 +39,10 @@ pub use search::count_range;
 pub use split::{join_parts, split_units, split_word_count};
 
 pub use utf16::{
-    affix as utf16_affix, contains as utf16_contains, find as utf16_find,
-    from_units as from_utf16_units, slice as utf16_slice, substring as utf16_substring,
+    affix as utf16_affix, contains as utf16_contains,
+    extend_units as extend_utf16_units, find as utf16_find, from_units as from_utf16_units,
+    layout as utf16_layout, point_at as utf16_point_at, slice as utf16_slice,
+    substring as utf16_substring,
 };
 use utf16::Utf16Index;
 
@@ -58,12 +61,16 @@ const JSON_PLAIN: u32 = 256;
 // because a string containing no cased characters satisfies both conditions.
 const LOWER_UNCHANGED: u32 = 512;
 const UPPER_UNCHANGED: u32 = 1024;
+// With `Str::PREFIX_FLAG`: the out-of-line units belong to another string, the owner the
+// descriptor names, not to an append buffer ([`accumulate::share`]).
+const SLICE: u32 = 2048;
 // The high byte is slot index + 1 on the canonical interned special-method names.
 // Zero on every other string (including a non-interned copy of a dunder).
 const SLOT_SHIFT: u32 = 24;
 const _: () = assert!(crate::Slot::COUNT <= u8::MAX as usize);
 
-/// The immutable `str` family, followed by inline units or an append-buffer prefix.
+/// The immutable `str` family, followed by inline units or the descriptor of out-of-line
+/// units (an append-buffer prefix or a shared slice).
 #[repr(C)]
 pub struct Str {
     header: GcHeader,
@@ -86,7 +93,7 @@ unsafe impl HeapObject for Str {
 
     fn trace(&self, tracer: &mut gc::Tracer) {
         if !self.has_inline_units() {
-            self.prefix().trace(tracer);
+            self.prefix().trace(tracer, self.is_slice(), self.length.get(), self.width());
         }
     }
 }
@@ -123,7 +130,10 @@ impl Str {
         (self.state.get() & 7).max(1) as usize
     }
 
-    /// State bit for append-buffer prefixes, for compiled code accessing inline units.
+    /// State bit for out-of-line units (an append-buffer prefix or a shared slice), for
+    /// compiled code accessing inline units. Its units start at the pointer stored
+    /// [`Self::PREFIX_UNITS_OFFSET`] past [`Self::DATA_OFFSET`]. Only strings of at least
+    /// [`SHARE_MIN`] (64) units carry it.
     pub const PREFIX_FLAG: u32 = 64;
 
     /// Where a str subclass instance's trailing fields begin ([`crate::instance::FieldsAt`]):
@@ -252,8 +262,8 @@ impl Str {
     }
 }
 
-/// Bytes after the fixed fields: the inline units and terminator, or the append-buffer
-/// prefix; a four-byte string's [`Utf16Index`] follows at the next 8-byte boundary.
+/// Bytes after the fixed fields: the inline units and terminator, or the out-of-line units'
+/// descriptor; a four-byte string's [`Utf16Index`] follows at the next 8-byte boundary.
 const fn tail_size(inline: bool, length: usize, width: usize) -> usize {
     let units = if inline {
         (length + 1) * width
@@ -1413,12 +1423,32 @@ pub(crate) fn maximum_for(text: Gc<Str>) -> u32 {
     }
 }
 
+/// A slice of at least this many units may share its source's units ([`shares`]).
+const SHARE_MIN: usize = 64;
+/// A shared slice covers at least `1 / SHARE_RATIO` of its owner's units, so it keeps
+/// alive at most `SHARE_RATIO` times the units it holds (plus the owner's header). Cutting
+/// successive suffixes or tokens off one string therefore shares until the rest is an
+/// eighth of the original, then copies it once and shares from that copy: linear overall.
+const SHARE_RATIO: usize = 8;
+
+/// Whether a `length`-unit slice of `text` of the same canonical width shares its units
+/// instead of copying them. The owner a ratio is measured against is the string whose
+/// storage would be kept alive: `text`, or the owner `text` itself shares.
+#[inline]
+fn shares(text: Gc<Str>, length: usize) -> bool {
+    length >= SHARE_MIN && {
+        let owner = if text.is_slice() { len(text.prefix().owner()) } else { len(text) };
+        length.saturating_mul(SHARE_RATIO) >= owner
+    }
+}
+
 /// Return the narrowest substring at code-point offsets `start..end`.
 ///
 /// Requires `start <= end <= len(text)` and panics otherwise. Empty ranges return
 /// the canonical empty string; a nonempty full range reuses an exact builtin
-/// string, while subclasses are copied into an exact `str`.
-/// Uncached proper ranges copy directly into one allocation, without an intermediate buffer.
+/// string, while subclasses are copied into an exact `str`. A long proper range of the
+/// source's own canonical width shares its units ([`shares`]); other proper ranges copy
+/// directly into one allocation, without an intermediate buffer.
 pub fn substring(rt: &mut Rt, text: Gc<Str>, start: usize, end: usize) -> PyResult<Value> {
     assert!(
         start <= end && end <= len(text),
@@ -1439,10 +1469,18 @@ pub fn substring(rt: &mut Rt, text: Gc<Str>, start: usize, end: usize) -> PyResu
     }
     let result = if let Some(units) = text.ucs2() {
         let points = &units[start..end];
-        from_bmp(rt, points, u32::from(*points.iter().max().expect("nonempty range")))
+        let maximum = u32::from(*points.iter().max().expect("nonempty range"));
+        if maximum > 255 && shares(text, points.len()) {
+            return accumulate::share(rt, text, start, points.len(), false).map(fresh_value);
+        }
+        from_bmp(rt, points, maximum)
     } else {
         let points = &text.ucs4().expect("wide string")[start..end];
-        from_known(rt, points, *points.iter().max().expect("nonempty range"))
+        let maximum = *points.iter().max().expect("nonempty range");
+        if maximum > 0xFFFF && shares(text, points.len()) {
+            return accumulate::share(rt, text, start, points.len(), false).map(fresh_value);
+        }
+        from_known(rt, points, maximum)
     };
     core::hint::black_box(text); // roots the borrowed prefix or inline payload across allocation
     result
@@ -1473,11 +1511,11 @@ fn narrow_substring(
         _ => {}
     }
     // A Latin-1 slice is ASCII or not; one word-at-a-time pass decides.
-    let maximum = if is_ascii(text) || part.is_ascii() {
-        127
-    } else {
-        255
-    };
+    let ascii = is_ascii(text) || part.is_ascii();
+    if shares(text, part.len()) {
+        return accumulate::share(rt, text, start, part.len(), ascii).map(fresh_value);
+    }
+    let maximum = if ascii { 127 } else { 255 };
     let result = unfilled_allocation(rt, part.len(), maximum)?;
     write_latin1(result, 0, part);
     Ok(result.value(rt))
@@ -1989,7 +2027,7 @@ pub fn compare_utf16(left: Gc<Str>, right: Gc<Str>) -> Ordering {
     if left.width() <= 2 && right.width() <= 2 {
         return compare(left, right);
     }
-    utf16::units(left).cmp(utf16::units(right))
+    utf16::compare(left, right)
 }
 
 /// Compare a concatenation of exact strings with `other` without allocating.
@@ -2329,6 +2367,17 @@ fn concat_narrow(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>) -> PyResult<Value> 
     if appends_in_place(left, b) {
         return grow_narrow_concat(rt, left, right, length, ascii);
     }
+    if right.state.get() & Str::PREFIX_FLAG != 0 && a < b
+        && let Some(result) = accumulate::prepend(rt, left, right, length, if ascii { 127 } else { 255 })
+    {
+        return result;
+    }
+    if accumulate::gathers(length, 1) {
+        return accumulate::gather(rt, length, if ascii { 127 } else { 255 }, |result| {
+            copy_narrow_at(result, 0, left);
+            copy_narrow_at(result, a, right);
+        });
+    }
     let result = unfilled_with_width(rt, length, 1, ascii)?;
     result.state.set(result.state.get() | CONCAT);
     copy_narrow_at(result, 0, left);
@@ -2351,7 +2400,77 @@ fn concat_wide(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>) -> PyResult<Value> {
     if len(right) == 0 {
         return exact(rt, left);
     }
+    if right.state.get() & Str::PREFIX_FLAG != 0 && len(left) < len(right) {
+        let length = joined_length(rt, len(left), len(right))?;
+        let maximum = maximum_for(left).max(maximum_for(right));
+        if let Some(result) = accumulate::prepend(rt, left, right, length, maximum) {
+            return result;
+        }
+    }
     concat_tail(rt, left, len(right), maximum_for(right), |result, at| copy_into(result, at, right))
+}
+
+/// Shortest part that makes a JS template [`template_in_place`].
+const IN_PLACE_TEMPLATE_MIN: usize = 1024;
+
+/// A JS template of `texts` with a long part (of at least [`IN_PLACE_TEMPLATE_MIN`] units):
+/// - an accumulated string that the other parts can extend in its buffer (the latest
+///   string of its buffer, with room in front for the parts before it): joined pairwise
+///   ([`concat_utf16`]), so the long part is not copied;
+/// - else, when the result is long enough ([`accumulate::gathers`]), one copy into a new
+///   append buffer that later joins in front or after extend in place.
+///
+/// `None` (the caller copies every part into an exact string) otherwise.
+///
+/// # Errors
+/// As [`concat_utf16`].
+pub fn template_in_place(rt: &mut Rt, texts: &[Gc<Str>]) -> Option<PyResult<Value>> {
+    let (index, &long) = texts.iter().enumerate().max_by_key(|&(_, &text)| len(text))?;
+    if len(long) < IN_PLACE_TEMPLATE_MIN {
+        return None;
+    }
+    let maximum = texts.iter().map(|&text| maximum_for(text)).max().unwrap_or(0);
+    let before = texts[..index].iter().map(|&text| len(text)).sum();
+    if long.state.get() & Str::PREFIX_FLAG != 0 && accumulate::extends_in_place(long, before, maximum) {
+        return Some(join_around(rt, texts, index));
+    }
+    let length = texts.iter().try_fold(0_usize, |sum, &text| sum.checked_add(len(text)))?;
+    if !accumulate::gathers(length, width_for(maximum)) {
+        return None;
+    }
+    // A lone surrogate pair across a seam joins into one code point: the general join.
+    let mut last: Option<Gc<Str>> = None;
+    for &text in texts.iter().filter(|&&text| len(text) != 0) {
+        if last.is_some_and(|last| joins_surrogates(last, text)) {
+            return None;
+        }
+        last = Some(text);
+    }
+    Some(accumulate::gather(rt, length, maximum, |result| {
+        let mut at = 0;
+        for &text in texts {
+            copy_into(result, at, text);
+            at += len(text);
+        }
+    }))
+}
+
+/// `texts` joined as JavaScript `+` does, the parts before `texts[index]` first.
+#[inline(never)]
+fn join_around(rt: &mut Rt, texts: &[Gc<Str>], index: usize) -> PyResult<Value> {
+    let joined = |value: Value| Gc::<Str>::exact(value).expect("a JS join is an exact str");
+    let mut text = texts[index];
+    if let [first, rest @ ..] = &texts[..index] {
+        let mut head = *first;
+        for &part in rest {
+            head = joined(concat_utf16(rt, head, part)?);
+        }
+        text = joined(concat_utf16(rt, head, text)?);
+    }
+    for &part in &texts[index + 1..] {
+        text = joined(concat_utf16(rt, text, part)?);
+    }
+    Ok(text.value(rt))
 }
 
 /// Largest width-1 join whose complete byte payload and terminator fit in five words.
@@ -2433,7 +2552,7 @@ pub fn try_append_repeated_utf16(rt: &mut Rt, left: Gc<Str>, piece: Gc<Str>, cou
     }))
 }
 
-/// The concatenation of `N` nonempty inline width-1 strings, as an exact `str`.
+/// The concatenation of `N` nonempty width-1 strings, as an exact `str`.
 ///
 /// One allocation for JS template literals. A width-1 string holds no surrogate, so this is
 /// also the UTF-16 join. `None`, with nothing done, when a part is empty, wider than one byte
@@ -2450,7 +2569,8 @@ fn narrow_join<const N: usize>(rt: &mut Rt, texts: [Gc<Str>; N]) -> Option<PyRes
     let mut ascii = ASCII;
     for text in texts {
         let state = text.state.get();
-        if len(text) == 0 || state & (WIDE | Str::PREFIX_FLAG) != 0 {
+        // An accumulation prefix takes the general join, which may append in place.
+        if len(text) == 0 || state & WIDE != 0 || state & (Str::PREFIX_FLAG | SLICE) == Str::PREFIX_FLAG {
             return None;
         }
         length = length.checked_add(len(text)).filter(|&length| isize::try_from(length).is_ok())?;
@@ -2467,8 +2587,8 @@ fn narrow_join<const N: usize>(rt: &mut Rt, texts: [Gc<Str>; N]) -> Option<PyRes
     let mut at = 0;
     for text in texts {
         // SAFETY: the fresh inline width-1 payload holds `length` units, the sum of these
-        // inline width-1 parts' lengths; each lands after the previous ones.
-        unsafe { copy_bytes(text.tail(), to.add(at), len(text)) };
+        // width-1 parts' lengths; each lands after the previous ones.
+        unsafe { copy_bytes(text.payload(), to.add(at), len(text)) };
         at += len(text);
     }
     Some(Ok(result))
@@ -2633,6 +2753,12 @@ fn concat_tail(
     let maximum = maximum_for(left).max(maximum);
     if appends_in_place(left, count) {
         return accumulate::append(rt, left, length, maximum, fill);
+    }
+    if accumulate::gathers(length, width_for(maximum)) {
+        return accumulate::gather(rt, length, maximum, |result| {
+            copy_into(result, 0, left);
+            fill(result, len(left));
+        });
     }
     let result = unfilled_allocation(rt, length, maximum)?;
     result.state.set(result.state.get() | CONCAT);

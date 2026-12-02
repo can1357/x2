@@ -10,8 +10,9 @@
 // through the host's `onExit` hook. `exit`, `beforeExit`, `uncaughtException` and
 // `unhandledRejection` listeners install their host hook when added. `process.env` is a
 // snapshot of the environment taken on first use; writes of `TZ` also set the process time
-// zone, as Bun's do (JSEnvironmentVariableMap.cpp). x2 has no separate JS heap:
-// `memoryUsage()` reports the resident set size for the heap figures.
+// zone, as Bun's do (JSEnvironmentVariableMap.cpp). `memoryUsage()` reports the collector's
+// heap (`internal:runtime`'s `memoryUsage`) for the heap figures and the current resident
+// set size for `rss`.
 //
 // The version members report Bun 1.4.4 and the Node 26.3.0 it claims to be, except `title`,
 // which defaults to "x2". The credential calls (`setuid`, `setgroups`, …) resolve names
@@ -24,6 +25,7 @@ import * as builtins from "py:builtins";
 import * as operator from "py:_operator";
 import * as posix from "py:posix";
 import * as sys from "py:sys";
+import { memoryUsage as runtimeMemoryUsage } from "internal:runtime";
 import * as icu from "internal:icu";
 import * as loop from "internal:loop";
 import { EventEmitter } from "node:events";
@@ -254,22 +256,15 @@ function rusage(thread = false): Dynamic {
 	return resourceModule.getrusage(thread ? builtins.getattr(resourceModule, "RUSAGE_THREAD", self) : self);
 }
 
-/** The resident set size in bytes: `/proc/self/statm` on Linux, else the peak RSS. */
-function residentSetSize(): number {
-	if (sys.platform.startsWith("linux")) {
-		try {
-			const statm = builtins.open("/proc/self/statm", "r");
-			try {
-				return Number(statm.read().split(" ")[1]) * posix.sysconf("SC_PAGE_SIZE");
-			} finally {
-				statm.close();
-			}
-		} catch {
-			// Fall back to the peak below.
-		}
+/** `[rss, heapTotal, heapUsed, external]` in bytes, `rss` the current resident set size, or
+ * the peak where the platform cannot tell the current one. */
+function memoryFigures(): [number, number, number, number] {
+	const figures = runtimeMemoryUsage();
+	if (figures[0] === 0) {
+		const peak = rusage().ru_maxrss;
+		figures[0] = sys.platform === "darwin" ? peak : peak * 1024;
 	}
-	const peak = rusage().ru_maxrss;
-	return sys.platform === "darwin" ? peak : peak * 1024;
+	return figures;
 }
 
 function platformName(): string {
@@ -450,7 +445,7 @@ function diagnosticReport(err?: Dynamic): Dynamic {
 	for (const line of String(source.stack ?? "").split("\n")) {
 		if (line.trimStart().startsWith("at ")) stack.push(line.trim());
 	}
-	const rss = residentSetSize();
+	const [rss, heapTotal, heapUsed] = memoryFigures();
 	const cpu = {
 		userCpuSeconds: usage.ru_utime,
 		kernelCpuSeconds: usage.ru_stime,
@@ -487,7 +482,7 @@ function diagnosticReport(err?: Dynamic): Dynamic {
 			stack,
 			errorProperties: source.code === undefined ? {} : { code: source.code },
 		},
-		javascriptHeap: { totalMemory: rss, usedMemory: rss, availableMemory: process.availableMemory() },
+		javascriptHeap: { totalMemory: heapTotal, usedMemory: heapUsed, availableMemory: process.availableMemory() },
 		nativeStack: [],
 		resourceUsage: {
 			...cpu,
@@ -962,8 +957,8 @@ class Process extends EventEmitter {
 	}
 
 	memoryUsage(): { rss: number; heapTotal: number; heapUsed: number; external: number; arrayBuffers: number } {
-		const rss = residentSetSize();
-		return { rss, heapTotal: rss, heapUsed: rss, external: 0, arrayBuffers: 0 };
+		const [rss, heapTotal, heapUsed, external] = memoryFigures();
+		return { rss, heapTotal, heapUsed, external, arrayBuffers: 0 };
 	}
 
 	getuid(): number {

@@ -2113,6 +2113,8 @@ fn replace_literal(rt: &mut Rt, this: Gc<Str>, needle: Gc<Str>, replacement: Val
         return replace_literal_callbacks(rt, this, needle, replacement, bytes,
             |from| string::find_str_from(this, needle, from), string::from_latin1);
     }
+    // A miss returns the receiver: find it in place before transcoding either string.
+    if string::utf16_find::<false>(this, needle, 0).is_none() { return Ok(this.value(rt)); }
     let units = utf16_units(this);
     let pattern = utf16_units(needle);
     if batch {
@@ -2429,7 +2431,7 @@ fn create_html(rt: &mut Rt, args: &[Value], method: &str, tag: &str, attribute: 
         out.push(u16::from(b'"'));
     }
     out.push(u16::from(b'>'));
-    out.extend(utf16_units(text));
+    string::extend_utf16_units(&mut out, text);
     out.extend("</".encode_utf16());
     out.extend(tag.encode_utf16());
     out.push(u16::from(b'>'));

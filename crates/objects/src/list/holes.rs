@@ -11,6 +11,13 @@ use abi::Value;
 
 // The count and bitmap occupy Value-sized slots, independent of pointer width.
 const BITS: usize = u64::BITS as usize;
+/// The hole count's word, in `Value` words from the items pointer past the item capacity (after
+/// the JS properties word), of a list that [`has_holes`]: what a compiled hole fill updates.
+pub const COUNT_PAST_CAP: usize = 1;
+/// The first bitmap word (holding the bits of items 0 to 63, bit `i % 64` set for a hole), in
+/// `Value` words from the items pointer past the capacity, of a list that [`has_holes`]: what a
+/// compiled hole test reads.
+pub const BITMAP_PAST_CAP: usize = COUNT_PAST_CAP + 1;
 const _: () = {
     assert!(size_of::<u64>() == size_of::<Value>());
     assert!(align_of::<u64>() <= align_of::<Value>());
@@ -20,6 +27,11 @@ const _: () = {
 #[inline(always)]
 pub const fn has_holes(list: Gc<List>) -> bool {
     list.header().aux() & super::JS_HOLES != 0
+}
+
+/// The number of holes below the length of `list`.
+pub fn hole_count(list: Gc<List>) -> usize {
+    if has_holes(list) { Map::of(list).count } else { 0 }
 }
 
 /// Whether `index` is an own element, as opposed to a hole or an out-of-range index.
@@ -49,7 +61,7 @@ impl Map {
         // SAFETY: after `cap` item words, the backing stores the optional JS properties Value,
         // then this initialized count and bitmap.
         unsafe {
-            let header = list.items.get().add(list.cap.get() + 1).cast::<u64>();
+            let header = list.items.get().add(list.cap.get() + COUNT_PAST_CAP).cast::<u64>();
             Self { header, count: header.read() as usize }
         }
     }
@@ -138,7 +150,7 @@ pub(super) fn reserve_backing(
         }
         buffer.add(cap).write(super::js_properties(list).unwrap_or(Value::MISSING));
         if bitmap {
-            let header = buffer.add(cap + 1).cast::<u64>();
+            let header = buffer.add(cap + COUNT_PAST_CAP).cast::<u64>();
             if list.bitmap.get() {
                 let map = Map::of(list);
                 let old_words = old_cap.div_ceil(BITS);

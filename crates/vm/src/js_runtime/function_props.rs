@@ -267,9 +267,32 @@ pub(super) fn define_own(rt: &mut Rt, function: Gc<Function>, key: Value, reques
         if !requested.compatible(current, true) {
             return Ok(Err("Attempting to change configurable attribute of an unconfigurable property."));
         }
-        save(rt, function, key, requested.apply(current))?;
+        let property = requested.apply(current);
+        if renames_in_place(rt, function, key, property)? {
+            crate::function::set_field(super::vm_of(rt), function, FunctionField::Name, property.value());
+            return Ok(Ok(()));
+        }
+        save(rt, function, key, property)?;
         Ok(Ok(()))
     })
+}
+
+/// Whether defining `property` as `key` only gives the function another name: a string `name`
+/// with the built-in attributes while the key is still the built-in one (never stored,
+/// deleted or given other attributes). The name field then holds it, as it holds a declared
+/// name, and the function keeps no property dict for it (`Object.defineProperty(f, "name",
+/// { value })`, which libraries and N-API wrappers do for every function they make, would
+/// otherwise cost each one a dict and its descriptor table).
+fn renames_in_place(rt: &mut Rt, function: Gc<Function>, key: Value, property: Property) -> PyResult<bool> {
+    if builtin(function, key) != Some(Builtin::Name)
+        || property.accessor()
+        || Gc::<Str>::exact(property.value()).is_none()
+        || (property.writable(), property.enumerable(), property.configurable()) != builtin_flags(Builtin::Name)
+    {
+        return Ok(false);
+    }
+    let Some(storage) = storage(rt, function) else { return Ok(true) };
+    Ok(properties::own(rt, storage, key)?.is_none() && !has_metadata_entry(rt, storage, key)? && !deleted(rt, Some(storage), key)?)
 }
 
 /// `[[Delete]]`.

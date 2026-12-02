@@ -121,6 +121,27 @@ impl Recorder {
         }))
     }
 
+    /// Seeded frames whose dynamic function the parent exit sank (a closure made in the
+    /// parent's loop and called there, `items.map(item => …)`): the head writes no header
+    /// word for a replayed object, so the function [`Self::seed_frames`] loaded from the
+    /// frame's `FUNC_SLOT` is whatever an earlier frame left in that stack word. Each such
+    /// frame runs the replayed closure the slot map now names for that slot instead, and its
+    /// snapshots restore that one. Called after each copy ([`Self::inherit`],
+    /// [`Self::inherited`]).
+    pub(super) fn rebind_inherited_functions(&mut self) {
+        for level in 0..self.frames.len() {
+            let frame = &self.frames[level];
+            if frame.function.is_const() {
+                continue;
+            }
+            let Some(slot) = frame.base_slot.checked_add_signed(abi::FUNC_SLOT) else { continue };
+            let Some(&r) = self.slots.get(slot) else { continue };
+            if r != IrRef::NONE_OPERAND && r != frame.function && !r.is_const() && self.ir.op(r) == IrOp::NEWFUNC {
+                self.frames[level].function = r;
+            }
+        }
+    }
+
     /// After snapshot 0 (at `pc`): its pending image stores of the first copy, then the
     /// second copy with the parent's image stores made for real, which the slot map names
     /// from here on, and the snapshot the recording continues under (same `pc`).

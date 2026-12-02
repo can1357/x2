@@ -589,6 +589,40 @@ fn has_inline_values(rt: &Rt, ty: Gc<Type>) -> bool {
         && static_base == Some(rt.ty(BuiltinType::Object))
 }
 
+/// Appends `count` hidden trailing fields to the instance layout of the JS class `ty`, one per
+/// instance private name, and returns the index of the first. Runs right after the class is
+/// created, before any instance or subclass exists: an instance allocated earlier would
+/// lack the fields. `None` (nothing changed) when instances are not plain `Instance`s, when
+/// an allocation already decided the inline capacity, or when the class already has some.
+///
+/// The fields follow the inherited ones, so a subclass keeps them at the same indices. A
+/// class that would inherit an inline `__dict__` switches back to a trailing one after the
+/// new fields, as a `__slots__` subclass does: a class with `INLINE_DICT_FIELD` keeps zero
+/// physical trailing fields.
+pub fn reserve_private_fields(ty: Gc<Type>, count: u16) -> Option<u32> {
+    let mut layout = ty.layout();
+    if count == 0
+        || !ty.has_flags(TypeFlags::HEAP_TYPE)
+        || layout.kind != Some(ObjKind::Instance)
+        || ty.inline_capacity.get() != UNDECIDED_CAPACITY
+        || ty.js_private_fields.get() != 0
+    {
+        return None;
+    }
+    let physical = crate::instance::trailing_fields(layout) as u16;
+    let first = if crate::instance::has_inline_dict(layout) && physical == 0 {
+        layout.fields = count.checked_add(1)?;
+        layout.dict_field = count;
+        0
+    } else {
+        layout.fields = layout.fields.checked_add(count)?;
+        physical
+    };
+    ty.layout.set(layout);
+    ty.js_private_fields.set(count);
+    Some(u32::from(first))
+}
+
 /// Decides and fixes the inline attribute capacity of class `ty`, whose instances keep their
 /// attributes inline (objects-api §15.1): the number of distinct names in the
 /// `__static_attributes__` and the `__dataclass_fields__` keys of `ty` and its heap bases (or

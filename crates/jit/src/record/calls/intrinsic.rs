@@ -475,7 +475,6 @@ fn array(rec: &mut Recorder, kind: Intrinsic, first: Input, args: Range<usize>) 
         return crate::record::js::typed_array_at(rec, value, receiver, args.into_iter().next());
     }
     let Some(list) = Gc::<List>::exact(value) else { return Ok(None) };
-    if list::has_holes(list) { return Ok(None) }
     let index = if let Some(slot) = args.into_iter().next() {
         let v = rec.value(slot);
         if !v.is_int() { return Ok(None) }
@@ -486,8 +485,14 @@ fn array(rec: &mut Recorder, kind: Intrinsic, first: Input, args: Range<usize>) 
         (access::Key::Const(0), 0)
     };
     let len = list::len(list);
-    if access::position(index.1, len).is_none() { return Ok(None) }
+    let in_range = access::position(index.1, len).is_some();
+    // Past either end reads no element (a hole there is no concern): `undefined`.
+    if in_range && list::has_holes(list) { return Ok(None) }
     let items = first.get(rec)?;
     if rec.ty(items) != IrType::LIST { return Ok(None) }
+    if !in_range {
+        access::list_index_misses(rec, items, index.0)?;
+        return rec.kval(Value::UNDEFINED).map(Some);
+    }
     access::dense_list_item(rec, items, index.0, len).map(Some)
 }

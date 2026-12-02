@@ -3929,6 +3929,7 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         IrOp::NEWSTR => "str_copy",
         IrOp::NEWMETHOD => "new_method",
         IrOp::NEWFUNC => "new_function",
+        IrOp::NEWMATCH => "new_match",
         IrOp::NEWOBJ => "alloc_object",
         IrOp::NEWBIGINT => "alloc_bigint",
         IrOp::NEWCELL => "alloc_cell",
@@ -3991,6 +3992,11 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         // `new_function(th, code, spec, parent, w0, w1)` from the argument chain.
         let args = crate::ir::sunk::format_args(cx.ir, ins.ref1())
             .ok_or(AsmError::BadIr("bad NEWFUNC arguments"))?;
+        cx.call_arguments(&args, info.args)?;
+    } else if ins.op() == IrOp::NEWMATCH {
+        // `new_match(th, payload, subject, last_index)` from the argument chain.
+        let args = crate::ir::sunk::match_args(cx.ir, ins.ref1())
+            .ok_or(AsmError::BadIr("bad NEWMATCH arguments"))?;
         cx.call_arguments(&args, info.args)?;
     } else {
         let (count, class) = match ins.op() {

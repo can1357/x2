@@ -57,7 +57,11 @@ impl CallbackKernel {
             return Ok(None);
         }
         let threshold = vm.config().jit_hotloop.max(1).min(self.loop_budget);
-        if !eligible_callback(rt, callback, this_arg, work, threshold) { return Ok(None); }
+        // An array traversal longer than a window body unrolls takes its kernel: the site's
+        // reuse (below) amortizes the kernel's loop trace, which a traversal of a few dozen
+        // items pays back as well as a long one; a native loop calls the callback per item.
+        let minimum = if array_kernel { super::protos::WINDOW_MAX + 1 } else { 4 * usize::from(threshold) };
+        if !eligible_callback(rt, callback, this_arg, work, minimum) { return Ok(None); }
         if !tracing {
             // The baseline tier compiles the shared body, not a new trace tree
             // for each site. Its bytecode-to-bytecode calls keep callback frames
@@ -135,7 +139,7 @@ impl CallbackKernel {
         let field = |index| list::item_at(state, index).expect("kernel trial field");
         let mut remaining = field(2).as_int();
         let mut window = field(3).as_int();
-        if remaining == 0 {
+        if remaining <= 0 && window >= REVIEW_WORK {
             let scope = Gc::<Code>::downcast(field(1)).expect("kernel code");
             let (live, entries) = coverage(vm_of(rt), scope, fn_code, self.helpers);
             let previous = field(4).as_int() as u64;
@@ -155,7 +159,7 @@ impl CallbackKernel {
             window = 0;
         }
         let steps = if self.helpers { work.saturating_mul(work.ilog2() as usize + 1) } else { work };
-        set_trial(rt, state, 2, remaining - 1);
+        set_trial(rt, state, 2, (remaining - 1).max(0));
         set_trial(rt, state, 3, capped((window as u64).saturating_add(steps as u64)));
         Ok(Some(SelectedKernel(field(0))))
     }
@@ -202,6 +206,12 @@ impl CallbackKernel {
 
 const TRIAL_CALLS: i64 = 2;
 const REVIEW_CALLS: i64 = 16;
+/// Items a kernel's loop must have visited since its last review before the next one judges
+/// its re-entries: a loop exit becomes a side trace only after a few hundred hits (the JIT's
+/// JavaScript guard warm-up), so a branchy callback over a few dozen items re-enters the loop
+/// on most items of its first calls. Counted over this many items, that warm-up stays under
+/// the quarter the review allows; a loop that keeps leaving at every item does not.
+const REVIEW_WORK: i64 = 4096;
 
 fn capped(n: u64) -> i64 { n.min((1 << 46) - 1) as i64 }
 
@@ -240,15 +250,15 @@ impl SelectedKernel {
 pub(super) fn direct_callback(rt: &Rt, callback: Value, this_arg: Value, count: usize) -> bool {
     // SAFETY: JS builtins always receive the active VM runtime.
     let vm = unsafe { crate::VmThread::from_rt_ref(rt) };
-    vm.config().jit && eligible_callback(rt, callback, this_arg, count, vm.config().jit_hotloop.max(1))
+    vm.config().jit && eligible_callback(rt, callback, this_arg, count, 4 * usize::from(vm.config().jit_hotloop.max(1)))
 }
 
-fn eligible_callback(rt: &Rt, callback: Value, this_arg: Value, count: usize, threshold: u16) -> bool {
+/// Whether `callback` may run inside a library loop over `count` items: at least `minimum`
+/// (a helper loop first interprets its prefix and records/compiles a native pass, which a
+/// traversal barely over the hot threshold cannot amortize unless it is reused).
+fn eligible_callback(rt: &Rt, callback: Value, this_arg: Value, count: usize, minimum: usize) -> bool {
     // SAFETY: js_runtime builtins always receive the active VM runtime.
     let vm = unsafe { crate::VmThread::from_rt_ref(rt) };
-    // A helper loop first interprets its prefix and records/compiles a native
-    // pass. A traversal barely over the hot threshold cannot amortize that.
-    let minimum = 4 * usize::from(threshold);
     if !this_arg.is_undefined() || count < minimum
         || vm.tracing_active() || rt.heap().alloc_observed()
     {

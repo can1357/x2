@@ -395,15 +395,23 @@ dozen loop iterations or a few hundred calls during startup rarely repay optimiz
 path. Hot counters never decay, so in such a
 target a trip also has to come soon enough: a JavaScript anchor (a loop, an entry past its
 baseline warm-up, a stitch, an exit's hot count) starts a recording only when the heap
-allocated at most `TRIP_WINDOW_BYTES` (16 MiB; `X2_JIT_TRIP_WINDOW=N` bytes, `0` off) since
-the count started; otherwise it is armed again with its threshold (`--jit-dump=trace`: `slow
-trip at pc P`, `slow hot exit E of trace T`). A count starts at the anchor's last trip, a
+allocated at most `TRIP_WINDOW_BYTES` (16 MiB; `X2_JIT_TRIP_WINDOW=N` bytes, `0` off; an
+entry's window is as many times wider as its count is longer than a loop's, so both need the
+same rate of events per byte) since the count started; otherwise it is armed again with its threshold (`--jit-dump=trace`: `slow
+trip at pc P`, `slow hot exit E of trace T`). Each count so refused widens the anchor's or
+exit's next window by at least one doubling, and by as many more as make it hold a quarter
+more than the refused count's spread, up to `TRIP_WINDOW_STEP` (2) doublings per refusal and
+`TRIP_WINDOW_DOUBLINGS` (6) in all: code that keeps coming back
+counts at a steady rate, however much the program allocates between its passes (the marked
+lexer allocates 0.7 MB per 2.5 KB document; its exits taken four to eight times per document
+were refused for good, 318 exits per document resuming in the interpreter). A count starts at the anchor's last trip, a
 stitch's arming, a side exit's trace install, or, for a loop's or entry's first count, where
 the code's counters were armed (`KBlockHeader::hot_armed_mib`, §2: the MiB allocated, modulo
 2^16, when its block was built; 0 for Python code, which is never paced, so preparing it
 skips the heap's exact allocation count). Code that runs a few dozen times per
-user action of a long-running application thus never records (an interactive agent installed
-90 traces per turn at its eighth turn without it). Not under `--jit-stress`, not without the
+user action of a long-running application thus records late, if ever: only once its
+refused counts widened its window past the allocation of the counts it takes (an interactive
+agent installed 90 traces per turn at its eighth turn without the window). Not under `--jit-stress`, not without the
 baseline tier, not for Python code. Explicit `--jit-hotloop`,
 `--baseline-hotfunc` and `--hot-func` take precedence independently. `--jit-stress` makes both
 trace thresholds 2. A `--jit-stress` run is reproducible: its coin
@@ -664,7 +672,11 @@ module.
   its start) with a final snapshot there. It also ends at the header of a loop the baseline
   tier runs as a native numeric region, and at the header of a loop outside its root's loop
   (any loop, under an entry or stitch root), as an entry trace does: unrolling such a loop
-  would record until the trace grew too long. A loop that encloses the root's loop is the
+  would record until the trace grew too long. It stops there only after `OUTER_LOOP_UNROLL`
+  (2) passes of an untraced loop, though: arrivals through exits never pass that loop's anchor,
+  which counts only the back edges the interpreter runs, so a loop of one or two passes per
+  arrival (blockTokens' `while` over the next blank lines, after the block extensions' loop
+  trace) never tripped and every arrival ran interpreted. A loop that encloses the root's loop is the
   exception (`Recorder::encloses_root`): one pass of it leads back to the root's anchor, so an
   inner loop's exit side trace runs the outer body and links back into the inner loop's trace,
   one transition per outer iteration. A root recording at such an outer loop that would only
@@ -698,7 +710,11 @@ module.
   the side trace is unlinked from its parent exit (the original stub bytes, saved by
   `link_exit`, come back) and that parent exit is given up, unless the root is retired
   instead (below). A root trace stops growing side traces after `MAX_SIDE` installs
-  (100, `maxside`) or once the installed side code reaches 128 KiB. The byte budget
+  (100, `maxside`) or once the installed side code reaches its byte budget: 128 KiB, or 32
+  times the root's own code (`SIDE_BYTES_PER_ROOT_BYTE`) up to 1 MiB. A side trace inlines
+  about as deep as its root, so a root of deep inlining has side traces about its own size
+  (the marked lexer's 17 KB `blockTokens` loop: 6 to 30 KB each; a flat 128 KiB gave up
+  exits taken four times per document for good). The byte budget
   also limits compilation in trees with a few large side traces. Within one tree at most
   two sides install at a resume instruction (including starts inside inlined functions,
   distinguished by code address and inlined-frame depth, so recursion unrolled to several
@@ -708,7 +724,10 @@ module.
   (a filter callback whose verdict varies per item). Inside a frame of
   `JitPolicy::BOUNDED_LOOPS` code (window bodies, whose loop every recording unrolls) it gets
   at least `LOOP_UNROLL` times the budget. The loop frame's own sites keep two: more sides
-  at a polymorphic header grew longer chains (richards 20% slower). Return links of an outermost frame returning into its own
+  at a polymorphic header grew longer chains (richards 20% slower). A `RETURN` gets
+  `MAX_RETURN_SITE_SIDES` (8): each side there is a return link into one more caller's
+  continuation (a reactive `computed`'s `() => node.read()`, read from many places, sent
+  every return into a third caller through a slow exit: 36 k per engine.tsx run). Return links of an outermost frame returning into its own
   code are exempt: recursion needs one per self-call (PLB binarytrees' `createTree` returns
   into both its calls and `main`; capped, it ran 2.7× slower). So are exits of a branch's
   outcome guard (`SNAP_BRANCH`, `ExitSnapshot::branch`): each side is another path through the
@@ -781,7 +800,9 @@ module.
 - **Loops left early.** A loop anchor whose recordings were given up with "left the loop" twice
   records again only after its counter, armed with `LONG_LOOP_EDGES` (16), trips again in the
   same frame (base) that armed it: an activation that iterates long, not a few iterations per
-  call.
+  call. Such a loop counts as short (`Engine::unroll_inner`): while it has no trace, root loop
+  and side recordings of its frame unroll it (up to `LOOP_UNROLL` back edges) instead of
+  aborting (`inner loop`) or stopping at its header.
 - **Linked traces' windows.** Entry and stitch traces are judged after `LINKED_RUN_MIN_ENTRIES`
   (256) measured entries rather than 64: their call, return and continuation links form over
   time. In every window, past the first `TIMED_RUN_HEAD` (16) measured entries, measuring is
@@ -790,7 +811,11 @@ module.
   `RETURN_REARM` (1024): each slow tail exit arms the continuation of the caller it returns
   to. Once that continuation has a trace, the hot tail grows a side trace at the `RETURN` (a
   bare return link into it; its caller guard's exit grows the links to the other callers), so
-  recursion whose recorded path is the base case returns in machine code. A class call's
+  recursion whose recorded path is the base case returns in machine code. A stitch root that
+  is such a bare return link (anchored at the `RETURN`) whose caller guard's hot exit finds the
+  site's return budget used up is retired for good (`returns into more callers than it
+  links`): its links keep running the callers it links, and the returns into the others leave
+  at the `RETURN` through fast exit blocks (the anchor is released, below). A class call's
   `__init__` returning through its `CONT_INIT` frame counts as a plain return. An entry trace
   entered (slow, sampled) `CALLER_ARM_ENTRIES` (64) times from one interpreted call site
   (`JS_STITCH_WARMUP`, 256, for JavaScript callers outside JIT stress) arms
@@ -870,13 +895,23 @@ module.
     side trace or declining (`Engine::exit`, the path of a retired generation's exits).
     Otherwise every pass of a trace linked into it ran its code to an exit that costs more
     than interpreting. A later root of the anchor adopts the cut entry as above.
+  - **releases its anchor** (`Engine::release_anchor_exits`, also for an invalidated root):
+    the exits of its tree back at that anchor (an entry root's entry guards included) no
+    longer need the slow path, since the next entry attempt there runs the anchored
+    instruction or enters the anchor's next root, never this tree. Each such exit a fast exit
+    block can restore (`compile::fast_eligible`) gets one at its next exit (promotion is
+    tried once an exit has fired three times), armed with `u32::MAX`; such an exit grows,
+    declines and retires nothing (`Engine::exit`). A cut entry's exit 0 gets its block at the
+    next link. Before, links into a retired root left through slow exits for good (72 k per
+    lexer run at a retired `TextStops.textLength` loop, 81 k at an invalidated stitch).
   Any other retired root keeps running for the links into it until a new root adopts them:
   entered by a jump it has no entering cost, which is what most retirements charge it with.
   `Stats::links_moved` and `links_cut` count both; `--jit-dump=trace` prints `move the links
   into trace A to trace B` and `cut the links into trace A`.
 - **Exits back to the anchor and retirement** (root traces): an exit of any trace of a tree
   (a tail exit included) that resumes at the root's anchor makes the next entry attempt there
-  run the anchored instruction (`decline_once`, LuaJIT exits to `startins`). Such exits get no fast exit block,
+  run the anchored instruction (`decline_once`, LuaJIT exits to `startins`). While the root
+  holds its anchor, such exits get no fast exit block,
   so every one reaches the engine: progress is structural, never left to a clock rule (19:12
   debug richards spun between the root's class guard at the scheduler header and its side
   trace's guard at the same start, through the side's fast block). A side trace's guard at
@@ -937,7 +972,14 @@ module.
   over ints, and items that are floats later still retrain it (4.6 ns per item through the
   side traces, 0.8 ns retrained). When such an exit of a loop trace is hot and
   recordable, it first grows a side trace that starts at the anchor itself (the recorder runs
-  the anchor's saved instruction and links back to the root at the header). Otherwise, once
+  the anchor's saved instruction and links back to the root at the header). So does a stitch
+  root whose first guard rejects its arrivals (a branch on the call's result taken the other
+  way: 35 k exits per lexer run at blockTokens' `isBlankNewline` loop); an entry root's entry
+  guards are judged by `note_entry_guard_exit` instead. A side trace's hot exit back at its
+  loop or stitch root's anchor after the side trace's progress (a side trace that recorded the
+  loop's last pass, whose guard on the loop condition fails at every other pass: blockTokens'
+  `lineStarts.push` loop, 23 k exits per lexer run) starts its side trace there the same way,
+  instead of every such pass running an iteration in the interpreter. Otherwise, once
   it has fired `hotexit` times and accounts for at least 3/4 of the trace's entries, the
   trace is retired (anchor unpatched and penalised, re-recorded later; the `MAX_RETIRES`
   (3)th retirement blacklists the anchor). An exit inside inlined generator bodies of a root
@@ -1613,6 +1655,26 @@ inlined consumer or generator; ADR 0161): a nest of short loops in a callee is u
 the calling loop's trace. The recording
 dispatch runs the anchor's saved instruction for it, as for armed stitch anchors.
 
+**Loops of inlined callees in side, entry and continuation recordings.** Such a recording runs
+the first `OUTER_LOOP_UNROLL` (2) passes of an untraced loop of an inlined callee even when the
+engine does not know it to be short yet (`short_untraced`), and those passes do not end the
+recording at a `LoopLink` callee either (a callee with loops and an entry trace; its
+`LOOP_LINK_BUDGET` and `LOOP_LINK_TOTAL` instruction budgets still apply). The recording is
+made once, usually before the loop's own recordings show it short: `isBlankNewline(next)`
+returns from its first pass on a text line, and ending before the call (or linking into the
+callee's entry trace, whose return reaches the caller's loop latch, where no continuation is
+armed) left the rest of blockTokens' body to the interpreter after every blank line. A loop
+that runs on ends the recording as before at its third pass.
+
+**Ending before a call inside inlined frames.** A side trace that starts inside inlined frames
+has no loop-frame call to end before (`stitch`). A plain call (`CALL`, `CALL_METHOD`,
+`CALL_KW`, no constructor) that such a recording makes inside inlined frames keeps the state
+before the callee's frame (`CallPoint`); a failure deeper inside the callee (a loop it cannot
+record through: `new CodeRuns(src)` under lexToNested's side traces) rolls back to the
+innermost one still valid and ends the trace there, the caller frames written back and the
+interpreter making the call (`Recorder::close_before_call`), instead of giving the side trace
+up.
+
 **Strip groups.** A root loop recording at its own header with a counted latch at least four
 trips from its bound (`Recorder::trip_distance`) records up to `STRIP_GROUP` = 4 iterations
 before closing; the loop optimisation then copies the whole group as the body. The group holds
@@ -2241,6 +2303,22 @@ An explicit `f.call(thisArg, ...args)` with a positional method window uses the
 same binding only after ordinary property lookup resolves the original native
 `Function.prototype.call`. A trace guards that native and its definition as well as
 the target code; an own `call`, a changed prototype method, and a proxy remain observable.
+
+An inlined JS callee binds a rest parameter to a `NEWLIST` of the inputs past its
+positional parameters and `arguments` to the `js_arguments` helper's object of the explicit
+inputs, both made before the call window is written (an exit there runs the call again).
+While it has no own-property table, an `arguments` object's `length` and in-bounds items are
+its list's, read under guards of its exact type and the table's absence. A trace inlines only
+calls the interpreter enters as frames in the caller's dispatch: `target.apply`,
+`Reflect.apply` and `JsReferenceApply` run their target in a nested call of the native, so a
+trace calls the native (inlining their target left the loop frame at recording). A `*` pack
+that is a list the trace made and nothing used since (`fresh_list_items`: no reads, writes,
+passes or stores, no `CALLG` or Python-running helper after it) gives its stored values. A
+spread (`ArraySpread`, Python's `LIST_EXTEND`) into such a fresh list of another fresh list or
+tuple, or (JS) of an ordinary dense array of at most 16 items guarded to its header and
+length and loaded, makes a new list of both, which every slot holding the target then
+holds, so the rest array, the spread's argument list and the literal all sink when the
+callee does not keep them.
 
 A lexical private brand uses the weak identity table's inline key/value pair for
 its first receiver. It is an ephemeron entry, not a strong cache: the table marks its
@@ -2929,7 +3007,8 @@ comparing the version in machine code; the object is rooted by the trace.
 | Fact | Guarded before | With a dependency |
 |---|---|---|
 | constructor class, raised class (constants) at V | `type.version == V` | nothing |
-| globals / builtins / module / `__kwdefaults__` keys at V (`guard_keys_version`) | `dict.keys_version == V` | nothing |
+| globals / builtins / `__kwdefaults__` keys at V where a name's absence is relied on (`guard_keys_version`) | `dict.keys_version == V` | nothing |
+| an entry of the globals (or of the builtins) / a module namespace loaded where it is at V (`guard_entry_layout`) | `dict.keys_version == V` | nothing: a *layout* dependency |
 | inlined defaults of a function at V | `func.version == V` | nothing |
 | an inlined function's code (`__code__`, defaults, closure) at V (`Recorder::push`) | `func.version == V` | nothing |
 | an initialized JavaScript `const` binding's contents X (`access::load_cell`, `CellDesc.constant`) | `cell.contents == X` | nothing |
@@ -2944,7 +3023,27 @@ would cost more instructions (a 64-bit address to materialise) than the version 
   version changes, by a dict marked with `dict::watch_keys_for_jit` (`MODE_JIT`) once when its
   keys version is dropped (the mark is cleared), and by `vm::function::{set_field, set_code,
   redirect}` when a function's version changes. The hook takes `&Rt` and must not allocate on
-  the GC heap, run Python or raise.
+  the GC heap, run Python or raise. It is told what changed (`objects::JitDepChange`): a change of
+  a marked dict's own table that moves no entry and changes no value reports `EntriesKept`
+  (`Rt::jit_dep_entries_kept`) and keeps the mark: a key appended without a rebuild, and
+  JavaScript descriptor metadata (`dict::invalidate_keys_metadata`: a key's attributes, the
+  prototype, extensibility; an accessor reports `Changed` first), and a growth that keeps
+  every entry's index (a dict filled without deletions; the buffer may move, which compiled
+  loads read through the dict). A compact or projected dict, and every other key change,
+  reports `Changed`.
+- **Layout dependencies.** A load of an entry the namespace holds (a global found in the
+  globals, a name found in the builtins, a module attribute) does not rely on the key set,
+  only on the entry staying where it is (`deps::depend_layout`, registered under the dict's
+  address tagged `deps::LAYOUT`). `EntriesKept` invalidates only the key-set dependents (a name
+  found in the builtins relies on its absence from the globals, which an append can end);
+  `Changed` invalidates both. The first touch of a lazy JavaScript global (`performance`,
+  `TextEncoder`: `lazy_globals::resolve` installs it into the global object) or a Python
+  module's new global thus leaves the traces loading the namespace's other entries valid.
+  A loop root that calls checks a layout entry again in place instead of the keys version
+  (`access::guard_entries_in_place`: per dict, `dict.keys_version` is not the uncacheable
+  mark (a lazy-import object stored over an entry), `dict.mode` keeps an embedded table of
+  the same entry layout and `dict.entries_len` is past the entry; the entry's key word holds
+  its key, which a removal overwrites with a hole); a compact dict's entry is checked by its keys version.
 - **Cells.** Bytecode never stores into an initialized `const` cell, but Python can
   (`cell_contents`, `PyCell_Set`, a frame's locals): those stores go through
   `vm::cell::set_external`, which calls the hook for the cell, so a trace holding the old
@@ -2964,7 +3063,9 @@ would cost more instructions (a 64-bit address to materialise) than the version 
   which leave the trace (re-entry meets the patched entry).
 - **Invalidation** (`Engine::invalidate`): the dependents are marked invalid; a root's anchor
   and fast-entry slot are unpatched (penalised re-arm, no retirement counted) and its entry
-  is patched into a jump to its exit stub 0; a side trace is unlinked from its parent exit
+  is patched into a jump to its exit stub 0, which the links into it then take through a fast
+  exit block (its anchor is released) until the anchor's next root adopts them, as it adopts
+  a retired root's; a side trace is unlinked from its parent exit
   (`unlink_side(side, false)`: the exit may grow a new side trace). An entry that cannot be
   patched or a side trace that cannot be unlinked flushes the engine. Installs are refused
   with `dependency changed` when a dependency changed during the recording or a side trace's

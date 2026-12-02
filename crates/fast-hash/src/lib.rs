@@ -120,6 +120,11 @@ pub struct IndexTable {
 impl IndexTable {
     const EMPTY: u32 = u32::MAX;
 
+    /// An empty index (no allocation until the first insert).
+    pub const fn new() -> Self {
+        Self { slots: Vec::new(), len: 0 }
+    }
+
     /// Removes the indexed entries without releasing their backing storage.
     pub fn clear(&mut self) {
         if self.len != 0 {

@@ -324,12 +324,38 @@ pub(in crate::record) fn record(
         Plan::Spread(source) => {
             let list = rec.get(object)?;
             let from = rec.get(source)?;
-            access::guard_dense_list(rec, from)?;
-            array_proto_keys(rec, true)?;
-            let done = helpers::call(rec, helpers::LIST_EXTEND, &[list, from])?;
-            let missing = rec.kval(Value::MISSING)?;
-            rec.guard(IrOp::NE, done, missing)?;
-            list
+            // A target this trace made and nothing touched since (a spread call's argument
+            // list): the result is a new array of its items and the source's, which slots
+            // then hold in place of the target, so it may sink. The source's items are the
+            // values it was made of when it is fresh too (a rest array or a literal, which may
+            // sink as well), else those of an ordinary dense array of at most
+            // `MAX_STAR_ITEMS` loaded behind its density and length guards (the length a
+            // spread call's pack guards anyway).
+            let head = access::fresh_list_items(rec, list);
+            let fresh_tail = if head.is_some() { access::fresh_list_items(rec, from) } else { None };
+            let small = Gc::<List>::exact(rec.value(source)).is_some_and(|items| list::len(items) <= calls::MAX_STAR_ITEMS);
+            let tail = match (&head, fresh_tail) {
+                (Some(_), Some(tail)) => Some(tail),
+                (Some(_), None) if small => {
+                    access::guard_dense_list(rec, from)?;
+                    access::pack_items(rec, source, calls::MAX_STAR_ITEMS)?
+                }
+                _ => None,
+            };
+            if let (Some(mut items), Some(tail)) = (head, tail) {
+                array_proto_keys(rec, true)?;
+                items.extend(tail);
+                let joined = access::new_list(rec, &items)?;
+                rec.replace_held(list, joined);
+                joined
+            } else {
+                access::guard_dense_list(rec, from)?;
+                array_proto_keys(rec, true)?;
+                let done = helpers::call(rec, helpers::LIST_EXTEND, &[list, from])?;
+                let missing = rec.kval(Value::MISSING)?;
+                rec.guard(IrOp::NE, done, missing)?;
+                list
+            }
         }
     };
     rec.set(insn.a, result);
@@ -366,7 +392,8 @@ pub(in crate::record) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult
                 store_field(rec, it, js_runtime::BINDING_KIND, done)?;
                 rec.pending = Pending::IterEnd;
             } else {
-                let item = access::latin1_item_at(rec, text, len, i)?;
+                let inline = matches!(step, js_runtime::TextStep::Item { inline: true });
+                let item = access::latin1_item_at(rec, text, len, i, inline)?;
                 let one = rec.kint(1)?;
                 let next = rec.emit(IrOp::ADDOV, IrType::INT.guarded(), index.0, one.0)?;
                 store_field(rec, it, js_runtime::BINDING_INDEX, next)?;

@@ -1474,6 +1474,54 @@ pub(crate) fn lookup_array_index(rt: &mut Rt, items: Gc<List>, index: usize) -> 
     lookup_chain(rt, proto, receiver, key, true)
 }
 
+/// A plain object whose indexed `Get`s all find nothing: an exact dict without descriptor
+/// metadata (so it inherits from `Object.prototype`), where neither its keys nor
+/// `Object.prototype`'s include an array index or any other non-string, non-symbol key. Such
+/// a read is `undefined` with no lookup, while [`Self::holds`] does: it checks in constant
+/// time that neither dict's keys changed ([`dict::keys_epoch`]) and no prototype or
+/// descriptor was set on the object since, so a callback run between reads
+/// (`Array.from({ length: n }, fn)`) that adds an element anywhere on the chain sends the next
+/// read through [`get_elem`] again.
+#[derive(Clone, Copy)]
+pub(super) struct IndexFree {
+    object: Gc<Dict>,
+    prototype: Gc<Dict>,
+    own_keys: u64,
+    inherited_keys: u64,
+}
+
+impl IndexFree {
+    /// `value`'s proof, if it is such an object now. It scans both dicts' keys once.
+    pub(super) fn of(rt: &Rt, value: Value) -> Option<Self> {
+        let object = Gc::<Dict>::exact(value).filter(|&object| dict::metadata(object).is_none())?;
+        let prototype = Gc::<Dict>::downcast(state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+        let no_index = |rt: &Rt, map: Gc<Dict>| {
+            let mut cursor = 0;
+            while let Some((key, _)) = dict::next_item(map, &mut cursor) {
+                let named = match Gc::<Str>::exact(key) {
+                    Some(text) => property_index(text).is_none(),
+                    None => symbols::is_symbol(rt, key),
+                };
+                if !named {
+                    return false;
+                }
+            }
+            true
+        };
+        if !no_index(rt, object) || !no_index(rt, prototype) {
+            return None;
+        }
+        Some(Self { object, prototype, own_keys: dict::keys_epoch(object), inherited_keys: dict::keys_epoch(prototype) })
+    }
+
+    /// Whether every indexed `Get` of the object still finds nothing.
+    pub(super) fn holds(&self) -> bool {
+        dict::metadata(self.object).is_none()
+            && dict::keys_epoch(self.object) == self.own_keys
+            && dict::keys_epoch(self.prototype) == self.inherited_keys
+    }
+}
+
 /// Looks `key` up from `start` along the prototype chain; getters run against `receiver`.
 /// `read` false reports presence only (`HasProperty`) and never calls a getter.
 pub(super) fn lookup_chain(rt: &mut Rt, start: Value, receiver: Value, key: Value, read: bool) -> PyResult<Option<Value>> {
@@ -1507,7 +1555,9 @@ pub(super) fn lookup_chain(rt: &mut Rt, start: Value, receiver: Value, key: Valu
                 attribute::getattr_opt(rt, current, key)
             };
         };
-        if let Some(property) = properties::own(rt, storage, key)? {
+        // `HasProperty` leaves a lazy data property pending.
+        let found = if read { properties::own(rt, storage, key)? } else { properties::own_attributes(rt, storage, key)? };
+        if let Some(property) = found {
             return if read { property.read(rt, receiver).map(Some) } else { Ok(Some(Value::TRUE)) };
         }
         current = properties::prototype_or_default(rt, storage);

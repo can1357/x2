@@ -195,7 +195,7 @@ pub fn uses(
         }
         // A recipe's arguments are boxed: by the constructor call's `Val` arguments, or by
         // the exit that materializes the sunk object.
-        IrOp::NEWFUNC | IrOp::VSTR => chain(buf, ins.ref1(), FltUse::Canonical, use_, cell),
+        IrOp::NEWFUNC | IrOp::VSTR | IrOp::NEWMATCH => chain(buf, ins.ref1(), FltUse::Canonical, use_, cell),
         _ => {
             let info = op.info();
             let direct = [

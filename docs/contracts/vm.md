@@ -897,9 +897,12 @@ still raises the coroutine reuse error.
 
 ### 11.1 `code` (`code::Code`, family `Code`, type `code`)
 
-Fixed-size object (320 bytes, its own size class) owning two out-of-line blocks, each one exact-size
-allocation (its tables are views into them, each kept as a `u32` byte offset into its block
-and a `u32` length; the blocks and `words` are the direct pointers, and the K block starts the block):
+Fixed-size object (240 bytes, its own size class) owning two out-of-line blocks, each one
+exact-size allocation (its tables are views into them, each kept as a `u32` byte offset into its
+block and a `u32` length; the blocks and `words` are the direct pointers, and the K block starts
+the block). The descriptors of the cache arrays and of `cells` are fields of the object; those
+of the load block's other tables end the load block (`BlockTables`, `Code::block_tables`), so a
+code object that was never prepared, as most of a program's are, carries none:
 
 - **The block** (`build_block`, when the unit is prepared): the **K block** (`KBlockHeader` then the
   constants; `KBASE = K[0]`), `words` (execution copy;

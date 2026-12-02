@@ -30,8 +30,9 @@ pub unsafe trait NativeObject: 'static {
     /// (see [`gc::EphemeronOps`]). Every store of an entry runs the owner's barrier.
     const WEAK_KEYS: bool = false;
 
-    /// For a [`Self::WEAK_KEYS`] payload: reports the value of every entry whose key
-    /// `liveness` reports live and whose value it does not report live yet.
+    /// For a [`Self::WEAK_KEYS`] payload: passes its entries to [`Tracer::ephemeron`] (all
+    /// of them, or in a minor collection at least those with a young key or value), once
+    /// per collection.
     fn trace_live_entries(&self, _liveness: &Liveness<'_>, _tracer: &mut Tracer) {}
 
     /// For a [`Self::WEAK_KEYS`] payload: drops every entry whose key `liveness` reports

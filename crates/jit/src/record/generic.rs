@@ -24,6 +24,8 @@ use crate::ir::{Field, IrOp, IrRef, IrType};
 /// Records `insn` as `CALLG` (from `before`, or from `after` for an outcome the trace cannot
 /// specialise on): the instruction's snapshot, then the step.
 pub(super) fn callg(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    // The step may write any object the frame reaches, a virtual match array included.
+    super::js::regexp_match::forget_all(rec);
     if rec.depth() != 0 {
         if rec.callg_ops.is_some() && matches!(insn.op, Op::CALL | Op::CALL_KW | Op::CALL_METHOD) {
             eprintln!("[jit] unsupported inline call at pc {}: {}", insn.pc, rec.describe_callee(insn));

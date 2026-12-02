@@ -512,6 +512,11 @@ impl Machine<'_> {
             done.push((alloc, bits));
             return Ok(bits);
         }
+        if object.op == IrOp::NEWMATCH {
+            let bits = self.new_match(alloc)?;
+            done.push((alloc, bits));
+            return Ok(bits);
+        }
         if object.op == IrOp::VSTR {
             let args = self.args(self.buf.ins(alloc).ref1())?;
             let bits = self.env.call(crate::helpers::STR_PLAN, &args);
@@ -629,6 +634,15 @@ impl Machine<'_> {
     }
 
     /// Calls the same constructor for a real allocation and for an exit's private recipe.
+    /// A `NEWMATCH`'s array, made by `new_match` from its argument chain: `MISSING` when the
+    /// allocation failed.
+    fn new_match(&mut self, r: IrRef) -> Result<u64, InterpError> {
+        let [payload, subject, last_index] = crate::ir::sunk::match_args(self.buf, self.buf.ins(r).ref1())
+            .ok_or_else(|| error(r, "bad NEWMATCH arguments"))?;
+        let args = [self.boxed(payload)?, self.boxed(subject)?, self.boxed(last_index)?];
+        Ok(self.env.call(crate::helpers::natives::NEW_MATCH, &args))
+    }
+
     fn make_function(&mut self, r: IrRef) -> Result<u64, InterpError> {
         let [code, spec, parent, w0, w1] =
             crate::ir::sunk::format_args(self.buf, self.buf.ins(r).ref1())
@@ -957,6 +971,11 @@ impl Machine<'_> {
                 unbox_bits(IrType::DICT, bits, false)
                     .ok_or_else(|| error(r, "dictionary recipe did not make a dict"))?
             }
+            IrOp::NEWMATCH => match self.new_match(r)? {
+                bits if bits == abi::Value::MISSING.to_bits() => return Ok(Step::Fail),
+                bits => unbox_bits(IrType::LIST, bits, false)
+                    .ok_or_else(|| error(r, "new_match returned no list"))?,
+            },
             IrOp::NEWFUNC => {
                 match self.make_function(r)? {
                     bits if bits == abi::Value::ERR.to_bits() => return Ok(Step::Fail),

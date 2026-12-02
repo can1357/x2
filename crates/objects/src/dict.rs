@@ -307,6 +307,14 @@ pub fn keys_version(rt: &mut Rt, dict: Gc<Dict>) -> u32 {
     }
 }
 
+/// The epoch of `dict`'s keys and storage, which iterators compare: it moves with every key
+/// inserted or removed and every rebuild, never back, and draws no version (unlike
+/// [`keys_version`]), so a native loop may take one from each fresh object it is handed.
+/// Equal epochs read from one dict mean it holds the same keys.
+pub fn keys_epoch(dict: Gc<Dict>) -> u64 {
+    dict.mutations()
+}
+
 /// A record of `dict`'s keys for [`keys_unchanged`]: whether a loop over its items that ran
 /// Python code (an update from it) saw its keys change.
 #[derive(Clone, Copy, Debug)]
@@ -337,6 +345,22 @@ pub fn keys_unchanged(dict: Gc<Dict>, snapshot: KeysSnapshot) -> bool {
 /// `__dict__`): a fresh version is assigned when a cache next asks.
 pub fn invalidate_keys_version(rt: &Rt, dict: Gc<Dict>) {
     if dict.keys_version.get() != KEYS_UNCACHEABLE {
+        dict.set_keys_version(rt, KEYS_UNVERSIONED);
+    }
+}
+
+/// [`invalidate_keys_version`] for a change of what is recorded about `dict`'s keys alone
+/// (JavaScript descriptor metadata: a key's attributes, the prototype, extensibility), which
+/// moves no entry and changes no value: compiled loads of its entries stay valid
+/// ([`crate::JitDepChange::EntriesKept`]). An accessor is no such change (its entry's value
+/// is not the property's): it goes through [`invalidate_keys_version`] first.
+pub fn invalidate_keys_metadata(rt: &Rt, dict: Gc<Dict>) {
+    if dict.keys_version.get() == KEYS_UNCACHEABLE {
+        return;
+    }
+    if dict.keeps_entries_for_jit() {
+        dict.report_entries_kept(rt, |dict| dict.set_keys_version(rt, KEYS_UNVERSIONED));
+    } else {
         dict.set_keys_version(rt, KEYS_UNVERSIONED);
     }
 }
@@ -399,7 +423,7 @@ pub fn set_metadata(rt: &mut Rt, dict: Gc<Dict>, metadata: Gc<Dict>) -> PyResult
     }
     dict.writable().metadata.set(Some(metadata));
     dict.mode.set(dict.mode.get() | MODE_METADATA);
-    invalidate_keys_version(rt, dict);
+    invalidate_keys_metadata(rt, dict);
     rt.barrier(dict);
     Ok(())
 }
@@ -908,6 +932,35 @@ impl Dict {
         self.invalidate_layout(rt);
     }
 
+    /// [`Dict::changed`] for an entry appended at the end of the table, where nothing else
+    /// moved: every earlier entry keeps its index, its key and its value. A compiled load of
+    /// an entry that was there survives the append (a lazily resolved global installed into
+    /// a program's warm globals): see [`Dict::report_entries_kept`].
+    fn appended(&self, rt: &Rt) {
+        if self.keeps_entries_for_jit() {
+            self.report_entries_kept(rt, |dict| dict.changed(rt));
+        } else {
+            self.changed(rt);
+        }
+    }
+
+    /// Whether a change that moves no entry reports [`crate::JitDepChange::EntriesKept`]: the
+    /// JIT marked the dict ([`watch_keys_for_jit`]) and its values live in its own table. A
+    /// compact or projected layout, whose values live elsewhere, reports an ordinary change.
+    /// (A rebuild before such a change reported it and cleared the mark already.)
+    fn keeps_entries_for_jit(&self) -> bool {
+        self.mode.get() & MODE_JIT != 0 && self.has_embedded_table() && !self.shape.projected()
+    }
+
+    /// Makes `change` (which moves no entry) with the JIT mark lifted, then reports it as
+    /// [`crate::JitDepChange::EntriesKept`] and keeps the dict marked.
+    fn report_entries_kept(&self, rt: &Rt, change: impl FnOnce(&Self)) {
+        self.mode.set(self.mode.get() & !MODE_JIT);
+        change(self);
+        self.mode.set(self.mode.get() | MODE_JIT);
+        rt.jit_dep_entries_kept(core::ptr::NonNull::from(&self.header));
+    }
+
     fn invalidate_layout(&self, rt: &Rt) {
         self.shape.set(0);
         let mode = self.mode.get();
@@ -962,7 +1015,7 @@ fn append_entry(rt: &Rt, dict: Gc<Dict>, slot: usize, entry: Entry) {
     if entry.key.is_heap() || entry.value.is_heap() {
         rt.barrier_range(dict, end, index..end);
     }
-    dict.changed(rt);
+    dict.appended(rt);
 }
 
 /// One buffer: entries, probe-dependency flags, then compact indices. Returns pointers to
@@ -1153,6 +1206,14 @@ fn rebuild_ordered(
     let old_len = dict.entries_len();
     let head = dict.first();
     let used = dict.used();
+    // Every live entry keeps its index (its words may move to a new buffer): no hole is
+    // squeezed out, none skipped in front, none moved, and the entry layout stays.
+    let keeps_indices = !dict.inline()
+        && moved.is_none()
+        && general == dict.general()
+        && head == 0
+        && first == 0
+        && old_len == used;
     let live = if grown {
         used
     } else if !dict.inline()
@@ -1221,8 +1282,14 @@ fn rebuild_ordered(
     if collisions {
         dict.mode.set(dict.mode.get() | MODE_COLLISIONS);
     }
-    // A replaced buffer is no longer reported, so the collector reclaims it.
-    dict.changed(rt);
+    // A replaced buffer is no longer reported, so the collector reclaims it. A growth that
+    // kept every index (a dict filled without deletions) leaves compiled loads of its
+    // entries valid, which read the buffer through the dict.
+    if keeps_indices && dict.keeps_entries_for_jit() {
+        dict.report_entries_kept(rt, |dict| dict.changed(rt));
+    } else {
+        dict.changed(rt);
+    }
     Ok(())
 }
 
@@ -2314,6 +2381,54 @@ pub unsafe fn value_slot(dict: Gc<Dict>, index: u32) -> *const Value {
     dict.value_ptr(index as usize)
 }
 
+/// A live entry of a dict's own embedded table, found by its value slot
+/// ([`table_entry_at`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TableEntry {
+    /// The table's entry buffer ([`Dict::ENTRIES_OFFSET`]) now.
+    pub entries: *const Value,
+    /// Whether entries carry hashes ([`MODE_GENERAL`]), which fixes the entry layout.
+    pub general: bool,
+    /// The entry's index, below the table's `entries_len` ([`Dict::ENTRIES_LEN_OFFSET`])
+    /// while it is live.
+    pub index: usize,
+    /// The word of the entry's key from `entries`, the one before its value.
+    pub key_word: usize,
+    /// The key.
+    pub key: Value,
+}
+
+/// The entry of `dict`'s embedded table whose value is at `slot`, or `None` when `dict`
+/// keeps its values elsewhere (compact or detached storage) or `slot` is no live entry's
+/// value. While the dict keeps an embedded table of the same entry layout and the index is
+/// below `entries_len`, the entry holds the same key exactly when it was not removed or
+/// moved (keys are unique, a removal writes a hole over the key, and a growth that keeps
+/// every index copies the entries to the same places).
+pub fn table_entry_at(dict: Gc<Dict>, slot: *const Value) -> Option<TableEntry> {
+    if !dict.has_embedded_table() {
+        return None;
+    }
+    let entries = dict.entries();
+    let words = dict.entry_words();
+    let word = (slot as usize)
+        .checked_sub(entries as usize)
+        .filter(|bytes| bytes.is_multiple_of(size_of::<Value>()))?
+        / size_of::<Value>();
+    let index = word / words;
+    if word % words != words - 1 || index < dict.first() || index >= dict.entries_len() {
+        return None;
+    }
+    // SAFETY: `index` is below `entries_len`, so its words are initialized entry words.
+    let key = unsafe { entries.add(word - 1).read() };
+    (key != HOLE.key).then_some(TableEntry {
+        entries,
+        general: dict.general(),
+        index,
+        key_word: word - 1,
+        key,
+    })
+}
+
 /// Replaces a version-guarded entry value with a barrier, preserving its key version.
 ///
 /// # Safety
@@ -2749,6 +2864,21 @@ pub fn detached_named_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, us
     physical_probe_layout(dict, key)
 }
 
+/// [`identity_probe_layout`] of a JS symbol `key`, which hashes and compares by identity
+/// ([`fast_key_hash`]), with that hash: a trace probes a constant symbol (guarded identical)
+/// with this hash as a constant.
+pub fn symbol_probe_layout(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<(u8, usize, Option<Value>, i64)> {
+    if !dict.has_embedded_table()
+        || !key.is_obj()
+        || rt.shared.get().literal_shapes.symbol_type != Some(rt.type_of(key))
+    {
+        return None;
+    }
+    let hash = hashing::identity(key);
+    let (mode, slots, found) = probe_layout_hashed(dict, key, hash)?;
+    Some((mode, slots, found, hash))
+}
+
 fn physical_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, usize, Option<Value>)> {
     let hash = if key.is_bigint() && int::to_i64(key)? != i64::MIN {
         int::hash(key)
@@ -2757,6 +2887,11 @@ fn physical_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, usize, Optio
     } else {
         return None;
     };
+    probe_layout_hashed(dict, key, hash)
+}
+
+/// [`physical_probe_layout`] of `key` whose hash is `hash`.
+fn probe_layout_hashed(dict: Gc<Dict>, key: Value, hash: i64) -> Option<(u8, usize, Option<Value>)> {
     let slots = dict.slots();
     if slots == 0 {
         return None;

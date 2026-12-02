@@ -117,7 +117,7 @@ fn flush(rt: &mut Rt, args: &[Value]) -> Result<(), Fault> {
     if let Some((code, dependency)) = target {
         engine.retire_code(code, Abort("flush"), true)?;
         if let Some(object) = dependency {
-            engine.invalidate(object);
+            engine.invalidate(object, objects::JitDepChange::Changed);
         }
     } else {
         // SAFETY: the native is running with a live VM's runtime, and only `vm` is used here.

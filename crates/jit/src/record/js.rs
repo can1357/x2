@@ -58,6 +58,7 @@ use crate::record::{generic, join};
 pub(super) mod control;
 pub(super) mod bigint;
 pub(super) mod diamond;
+pub(super) mod regexp_match;
 pub(super) mod typed;
 mod atomics;
 mod bytes;
@@ -981,7 +982,8 @@ fn guard_type(rec: &mut Recorder, operand: Operand, t: JsType) -> RecResult<Opti
     let typed = match t {
         JsType::Number => matches!(rec.ty(r), IrType::INT | IrType::FLT),
         JsType::String => rec.ty(r) == IrType::STR,
-        JsType::Boolean => matches!(rec.ty(r), IrType::TRUE | IrType::FALSE),
+        // A computed `BOOL` (a comparison's result) is a boolean as much as a constant one.
+        JsType::Boolean => matches!(rec.ty(r), IrType::TRUE | IrType::FALSE | IrType::BOOL),
         JsType::Null => rec.ty(r) == IrType::NONE,
         JsType::BigInt if rec.ty(r) == IrType::OBJ => {
             if !r.is_const() {
@@ -1049,7 +1051,14 @@ fn compare(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<Opt
         return Ok(Some(known_compare(op, false)));
     }
     Ok(Some(match tx {
-        JsType::Boolean => known_compare(op, vx == vy),
+        JsType::Boolean if fixed_bool(rec, rx) && fixed_bool(rec, ry) => known_compare(op, vx == vy),
+        // A computed boolean (`/re/.test(s) !== flag`): booleans are equal exactly when they
+        // are the same singleton.
+        JsType::Boolean => Scratch {
+            x: boxed_bool(rec, rx, vx)?,
+            y: boxed_bool(rec, ry, vy)?,
+            mode: Mode::Identity,
+        },
         JsType::String => {
             let [x, y] = access::str_equal(rec, (rx, vx), (ry, vy))?;
             Scratch { x, y, mode: Mode::Identity }
@@ -1063,6 +1072,16 @@ fn compare(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<Opt
         },
         JsType::Number | JsType::Undefined | JsType::Null | JsType::BigInt => return Ok(None),
     }))
+}
+
+/// Whether the boolean `r`'s value is fixed by its type (a constant or a guarded load).
+fn fixed_bool(rec: &Recorder, r: IrRef) -> bool {
+    matches!(rec.ty(r), IrType::TRUE | IrType::FALSE)
+}
+
+/// The boxed boolean `r` (recorded as `value`): the singleton when its type fixes it.
+fn boxed_bool(rec: &mut Recorder, r: IrRef, value: Value) -> RecResult<IrRef> {
+    if fixed_bool(rec, r) { rec.kval(value) } else { rec.boxed(r) }
 }
 
 /// An equality comparison settled by existing type or value guards.
@@ -2049,6 +2068,15 @@ fn named_property(
         }
         rec.get(slot)?;
         chain_property(rec, proto, None, key, true)?
+    } else if js_runtime::arguments_items(access::runtime(rec), object).is_some() {
+        if js_runtime::canonical_index(key.value(rec)).is_some() {
+            return indexed_read(rec, slot, object, key);
+        }
+        if !is_length(text) {
+            return Ok(None);
+        }
+        guard_key_name(rec, key)?;
+        return arguments_read(rec, slot, object, None);
     } else if js_runtime::array_subclass_items(access::runtime(rec), object).is_some() {
         if js_runtime::canonical_index(key.value(rec)).is_some() {
             return indexed_read(rec, slot, object, key);
@@ -2387,15 +2415,94 @@ fn guard_own_array_index(
 ) -> RecResult<bool> {
     let present = list::has_own_index(items, observed);
     if list::has_holes(items) {
-        let found = helpers::call(rec, members::JS_LIST_OWN, &[receiver, index])?;
-        let missing = rec.kval(Value::MISSING)?;
-        rec.guard(if present { IrOp::NE } else { IrOp::EQ }, found, missing)?;
+        guard_holey_index(rec, items, receiver, index, observed)?;
     } else {
         access::guard_dense_elements(rec, receiver)?;
         let len = list_len(rec, receiver)?;
         rec.guard(if present { IrOp::ABC } else { IrOp::ULE }, len, index)?;
     }
     Ok(present)
+}
+
+/// Guards the own-index outcome `HasOwnProperty(index)` of the exact array `receiver` (`items`
+/// now, with holes) for the item `observed` (`index`, an `i64` already guarded below
+/// `u32::MAX`), whether it is present, without a call: that the array still has holes (only
+/// then is its hole bitmap there), the index against the length and, within it, the item's
+/// bit in the bitmap past the item capacity ([`list::BITMAP_PAST_CAP`]), set for a hole.
+fn guard_holey_index(
+    rec: &mut Recorder,
+    items: Gc<List>,
+    receiver: IrRef,
+    index: IrRef,
+    observed: usize,
+) -> RecResult<bool> {
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::HdrAux as u16)?;
+    let mask = access::k32(rec, list::JS_HOLES)?;
+    let holes = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+    let zero = access::k32(rec, 0)?;
+    rec.guard(IrOp::NE, holes, zero)?;
+    let len = list_len(rec, receiver)?;
+    if observed >= list::len(items) {
+        rec.guard(IrOp::ULE, len, index)?;
+        return Ok(false);
+    }
+    rec.guard(IrOp::ABC, len, index)?;
+    let six = rec.ki64(6)?;
+    let word = rec.emit(IrOp::BSHR, IrType::I64, index.0, six.0)?;
+    let at = hole_word(rec, receiver, list::BITMAP_PAST_CAP, word)?;
+    let bits = rec.emit(IrOp::XLOAD, IrType::I64, at.0, access::XLOAD_WORD)?;
+    // A raw shift counts modulo 64: the item's bit within its word.
+    let shifted = rec.emit(IrOp::BSHR, IrType::I64, bits.0, index.0)?;
+    let one = rec.ki64(1)?;
+    let hole = rec.emit(IrOp::BAND, IrType::I64, shifted.0, one.0)?;
+    let present = list::has_own_index(items, observed);
+    let none = rec.ki64(0)?;
+    rec.guard(if present { IrOp::EQ } else { IrOp::NE }, hole, none)?;
+    Ok(present)
+}
+
+/// The address of the `u64` word `word` (an `i64` ref) words past `past` words past the item
+/// capacity of the exact array `receiver` with holes: its hole count
+/// ([`list::COUNT_PAST_CAP`], `word` zero) or a word of its hole bitmap
+/// ([`list::BITMAP_PAST_CAP`]).
+fn hole_word(rec: &mut Recorder, receiver: IrRef, past: usize, word: IrRef) -> RecResult<IrRef> {
+    let base = rec.emit(IrOp::FLOAD, IrType::PTR, receiver.0, Field::ListItems as u16)?;
+    let cap = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::ListCap as u16)?;
+    let past = rec.ki64(past as i64)?;
+    let first = rec.emit(IrOp::ADD, IrType::I64, cap.0, past.0)?;
+    let word = rec.emit(IrOp::ADD, IrType::I64, first.0, word.0)?;
+    let three = rec.ki64(3)?;
+    let offset = rec.emit(IrOp::BSHL, IrType::I64, word.0, three.0)?;
+    rec.emit(IrOp::ADD, IrType::PTR, base.0, offset.0)
+}
+
+/// Fills the hole at `index` (an `i64` ref the caller guarded a hole of the exact array
+/// `receiver` with holes, and below its length) with `item` without a call, as
+/// `list::set_item_unchecked` does: clears its bitmap bit and counts one hole less, under a
+/// guard that another hole remains (filling the last one makes the array dense, which the
+/// runtime records in its header), then stores the item behind the barrier.
+fn fill_hole(rec: &mut Recorder, receiver: IrRef, index: IrRef, item: IrRef) -> RecResult<()> {
+    let zero = rec.ki64(0)?;
+    let counted = hole_word(rec, receiver, list::COUNT_PAST_CAP, zero)?;
+    let count = rec.emit(IrOp::XLOAD, IrType::I64, counted.0, access::XLOAD_WORD)?;
+    let one = rec.ki64(1)?;
+    rec.guard(IrOp::LT, one, count)?;
+    let six = rec.ki64(6)?;
+    let word = rec.emit(IrOp::BSHR, IrType::I64, index.0, six.0)?;
+    let at = hole_word(rec, receiver, list::BITMAP_PAST_CAP, word)?;
+    let bits = rec.emit(IrOp::XLOAD, IrType::I64, at.0, access::XLOAD_WORD)?;
+    // A raw shift counts modulo 64; the bit is set (a hole), so flipping it clears it.
+    let bit = rec.emit(IrOp::BSHL, IrType::I64, one.0, index.0)?;
+    let cleared = rec.emit(IrOp::BXOR, IrType::I64, bits.0, bit.0)?;
+    let fewer = rec.emit(IrOp::SUB, IrType::I64, count.0, one.0)?;
+    // No guard from here on: an exit must not see the fill half done. The caller's hole guard
+    // already bounded the index by the length.
+    let base = rec.emit(IrOp::FLOAD, IrType::PTR, receiver.0, Field::ListItems as u16)?;
+    let slot = access::aref(rec, base, index)?;
+    rec.emit(IrOp::ASTORE, IrType::NIL, slot.0, item.0)?;
+    rec.emit(IrOp::XSTORE, IrType::NIL, at.0, cleared.0)?;
+    rec.emit(IrOp::XSTORE, IrType::NIL, counted.0, fewer.0)?;
+    access::item_barrier(rec, receiver, index, item)
 }
 
 fn str_len(rec: &mut Recorder, source: IrRef, text: Gc<Str>) -> RecResult<IrRef> {
@@ -2446,6 +2553,11 @@ fn indexed_read(
     object: Value,
     key: Operand,
 ) -> RecResult<Option<IrRef>> {
+    if js_runtime::arguments_items(access::runtime(rec), object).is_some() {
+        let Some(index) = js_runtime::canonical_index(key.value(rec)) else { return Ok(None) };
+        let index_ref = raw_index(rec, key, index)?;
+        return arguments_read(rec, slot, object, Some((index, index_ref)));
+    }
     // An instance of a class extending `Array` reads its own elements alike, under a guard
     // of its class; a miss would consult its class's prototypes, which only the
     // interpreter walks.
@@ -2465,7 +2577,14 @@ fn indexed_read(
     let index_ref = raw_index(rec, key, index)?;
     let receiver = if subclass.is_some() { typed_receiver(rec, slot, object)? } else { rec.get(slot)? };
     if let Some(items) = items {
-        if list::has_holes(items) {
+        if list::has_holes(items) && subclass.is_none() {
+            guard_index(rec, index_ref)?;
+            if guard_holey_index(rec, items, receiver, index_ref, index)? {
+                let base = rec.emit(IrOp::FLOAD, IrType::PTR, receiver.0, Field::ListItems as u16)?;
+                let at = access::aref(rec, base, index_ref)?;
+                return rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0).map(Some);
+            }
+        } else if list::has_holes(items) {
             guard_index(rec, index_ref)?;
             let found = helpers::call(rec, members::JS_LIST_OWN, &[receiver, index_ref])?;
             let missing = rec.kval(Value::MISSING)?;
@@ -2499,15 +2618,47 @@ fn indexed_read(
         let prototype = js_runtime::string_proto(vm(rec));
         return indexed_proto_read(rec, prototype, index_ref, index);
     }
-    if text.has_inline_units() && string::unit_width(text) == 1 {
+    if string::unit_width(text) == 1 {
         let source = join::contents(rec, receiver);
         let len = rec.emit(IrOp::FLOAD, IrType::I64, source.0, Field::StrLength as u16)?;
-        return access::latin1_item_at(rec, source, len, index_ref).map(Some);
+        return access::latin1_item_at(rec, source, len, index_ref, text.has_inline_units()).map(Some);
     }
     guard_index(rec, index_ref)?;
     let item = helpers::call(rec, members::JS_UTF16_ITEM, &[receiver, index_ref])?;
     rec.guard_accepted(item)?;
     Ok(Some(item))
+}
+
+/// A read of the `arguments` object `object` (slot `slot`) while it has no own-property
+/// table: its `length` (`index` `None`), the list's, or the item at `index` (with its `i64`
+/// ref) below it, under guards of its exact type, of the table's absence and of the bound.
+/// `None`, with nothing emitted, for a table, or an index at or past the length (a miss
+/// goes on to `Object.prototype`, which the interpreter walks).
+fn arguments_read(
+    rec: &mut Recorder,
+    slot: usize,
+    object: Value,
+    index: Option<(usize, IrRef)>,
+) -> RecResult<Option<IrRef>> {
+    let rt = access::runtime(rec);
+    let Some(items) = js_runtime::arguments_items(rt, object) else { return Ok(None) };
+    if js_runtime::native_expando_storage(rt, object).is_some()
+        || index.is_some_and(|(index, _)| index >= list::len(items))
+    {
+        return Ok(None);
+    }
+    let receiver = typed_receiver(rec, slot, object)?;
+    if !access::guard_pristine_native(rec, slot, object)? {
+        return Ok(None);
+    }
+    let len = list_len(rec, receiver)?;
+    match index {
+        None => i64_to_int(rec, len).map(Some),
+        Some((_, index_ref)) => {
+            let at = list_item(rec, receiver, len, index_ref)?;
+            rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0).map(Some)
+        }
+    }
 }
 
 fn typed_receiver(rec: &mut Recorder, slot: usize, object: Value) -> RecResult<IrRef> {
@@ -2726,6 +2877,23 @@ fn plain_symbol_read(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
     let actual = access::value_ref(rec, insn.c)?;
     super::calls::guard_identity(rec, actual, key)?;
     let receiver = access::value_ref(rec, insn.b)?;
+    // An own entry is read in the trace, the receiver guarded another object than the
+    // builtins namespace (whose entries may be lazy imports), as the helper declines it.
+    if own.is_some()
+        && let Some(map) = Gc::<Dict>::exact(object)
+    {
+        let builtins = vm(rec).state(&js_runtime::JS_BUILTINS_KEY);
+        if object != builtins {
+            if !builtins.is_unbound() {
+                let builtins = rec.kval(builtins)?;
+                rec.guard(IrOp::NE, receiver, builtins)?;
+            }
+            if let Some(value) = access::symbol_entry(rec, map, receiver, key)? {
+                rec.set(insn.a, value);
+                return Ok(true);
+            }
+        }
+    }
     let miss = rec.ki64(i64::from(miss_ok))?;
     let value = helpers::call(rec, members::JS_DICT_SYMBOL, &[receiver, actual, miss])?;
     rec.guard_accepted(value)?;
@@ -2742,6 +2910,7 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let Some((name, text)) = attr_name(rec, insn) else {
         return generic::callg(rec, insn);
     };
+    if regexp_match::get_prop(rec, insn, text)? { return Ok(()); }
     if is_length(text)
         && let Some(receiver) = rec.peek(insn.b)
         && let Some(super::FreshKind::Concat { parts, len }) =
@@ -2770,6 +2939,8 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     if disabled_named_site(rec, insn) && shared_named_read(rec, insn, name)? { return Ok(()); }
     if access::js_class_static(rec, insn, text, false)? { return Ok(()); }
+    if access::regexp_last_index(rec, insn, name)? { return Ok(()); }
+    if array_own_data(rec, insn, name)? { return Ok(()); }
     if access::native_own_entry(rec, insn, name, false)? { return Ok(()); }
     if access::native_own_data(rec, insn, name)? { return Ok(()); }
     if let Some(value) = named_site_property(rec, insn, name, text)? {
@@ -2839,7 +3010,19 @@ fn own_getter_read(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bo
 fn set_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let object = rec.value(insn.b);
     if let Some((name, _)) = attr_name(rec, insn)
+        && access::regexp_last_index(rec, insn, name)?
+    {
+        return Ok(());
+    }
+    if let Some((name, _)) = attr_name(rec, insn)
         && (access::native_own_entry(rec, insn, name, false)? || dict_set(rec, insn, Operand::name(name))?)
+    {
+        return Ok(());
+    }
+    if let Some((_, text)) = attr_name(rec, insn)
+        && is_length(text)
+        && let Some(items) = Gc::<List>::exact(object)
+        && list_length_store(rec, insn, items)?
     {
         return Ok(());
     }
@@ -2861,6 +3044,36 @@ fn set_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return Ok(());
     }
     generic::callg(rec, insn)
+}
+
+/// `array.length = n` on the exact array `items` (in `R[B]`) for an int `n` that is a valid
+/// length, through `js_list_resize`, under guards that the array has neither element
+/// descriptors nor named properties (which `ArraySetLength` would consult) nor a lock (a
+/// read-only length or element). `false`, emitting nothing, otherwise.
+fn list_length_store(rec: &mut Recorder, insn: &Insn, items: Gc<List>) -> RecResult<bool> {
+    let value = rec.value(insn.a);
+    if !value.is_int() || !(0..=i64::from(u32::MAX)).contains(&value.as_int())
+        || list::js_properties(items).is_some() || list::is_js_locked(items)
+    {
+        return Ok(false);
+    }
+    let length = rec.get(insn.a)?;
+    if !matches!(rec.ty(length).base(), IrType::INT | IrType::VAL) {
+        return Ok(false);
+    }
+    let length = access::slice_typed(rec, length, IrType::INT)?;
+    let receiver = rec.get(insn.b)?;
+    let receiver = access::slice_typed(rec, receiver, IrType::LIST)?;
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::HdrAux as u16)?;
+    let mask = access::k32(rec, list::JS_PROPERTIES | list::JS_LOCKED)?;
+    let flags = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+    let zero = access::k32(rec, 0)?;
+    rec.guard(IrOp::EQ, flags, zero)?;
+    let length = conv(rec, length, IrType::INT, IrType::I64)?;
+    let limit = rec.ki64(i64::from(u32::MAX))?;
+    rec.guard(IrOp::ULE, length, limit)?;
+    helpers::call(rec, members::JS_LIST_RESIZE, &[receiver, length])?;
+    Ok(true)
 }
 
 /// Guard the receiver convention: a JS function's code fixes the convention for
@@ -2905,13 +3118,48 @@ fn guard_array_lacks(rec: &mut Recorder, receiver: IrRef, items: Gc<List>, key: 
         return Ok(true);
     };
     rec.guard(IrOp::EQ, flag, mask)?;
+    let loaded = array_properties(rec, receiver)?;
+    access::guard_dict_lacks(rec, loaded, storage, key)
+}
+
+/// The JS-properties object of the list `receiver`, whose header flag the caller guarded set:
+/// the value where it lies after the `cap` item words (`List::properties_slot`).
+fn array_properties(rec: &mut Recorder, receiver: IrRef) -> RecResult<IrRef> {
     let buffer = rec.emit(IrOp::FLOAD, IrType::PTR, receiver.0, Field::ListItems as u16)?;
     let cap = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::ListCap as u16)?;
     let three = rec.ki64(3)?;
     let bytes = rec.emit(IrOp::BSHL, IrType::I64, cap.0, three.0)?;
     let at = rec.emit(IrOp::ADD, IrType::PTR, buffer.0, bytes.0)?;
-    let loaded = rec.emit(IrOp::XLOAD, IrType::VAL, at.0, crate::ir::ops::XLOAD_VALUE | 3)?;
-    access::guard_dict_lacks(rec, loaded, storage, key)
+    rec.emit(IrOp::XLOAD, IrType::VAL, at.0, crate::ir::ops::XLOAD_VALUE | 3)
+}
+
+/// `R[A] = R[B].name` of an own named data property of an exact array (`match.index`,
+/// `match.input`, `match.groups` of an `exec` result), as
+/// `vm::jit_api::js_cache::array_data_bits` trains it: the list type, its JS-properties flag,
+/// then the `js_native_data` leaf on the live properties object, which checks the trained
+/// entry index, the name and its data attributes (`MISSING`, guarded, otherwise). Receivers
+/// built the same way (every `exec` result) share the entry.
+fn array_own_data(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bool> {
+    let object = rec.value(insn.b);
+    let Some(bits) = vm::jit_api::js_cache::array_data_bits(access::runtime_mut(rec), object, name) else {
+        return Ok(false);
+    };
+    let receiver = rec.get(insn.b)?;
+    if rec.ty(receiver) != IrType::LIST {
+        return Ok(false);
+    }
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::HdrAux as u16)?;
+    let mask = access::k32(rec, objects::list::JS_PROPERTIES)?;
+    let flag = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+    rec.guard(IrOp::EQ, flag, mask)?;
+    let storage = array_properties(rec, receiver)?;
+    let bits = rec.ki64(bits.cast_signed())?;
+    let key = rec.kobj(name)?;
+    let value = helpers::call(rec, members::JS_NATIVE_DATA, &[storage, bits, key])?;
+    let missing = rec.kval(Value::MISSING)?;
+    rec.guard(IrOp::NE, value, missing)?;
+    rec.set(insn.a, value);
+    Ok(true)
 }
 
 /// The named member `key` (a constant name) of an instance of a class extending `Array`
@@ -3166,6 +3414,7 @@ fn get_elem(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if key.wide(rec) {
         return generic::callg(rec, insn);
     }
+    if regexp_match::get_elem(rec, insn)? { return Ok(()); }
     if access::native_own_entry(rec, insn, seen, true)? { return Ok(()); }
     if !js_runtime::native_expando_receiver(access::runtime(rec), object) && seen.is_obj() && access::js_symbol(rec, insn)? {
         return Ok(());
@@ -3216,19 +3465,38 @@ fn set_elem(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             rec.emit(IrOp::ASTORE, IrType::NIL, at.0, item.0)?;
             return access::item_barrier(rec, receiver, index_ref, item);
         }
-        let present = guard_own_array_index(rec, items, receiver, index_ref, index)?;
-        if !present {
-            let prototype = js_runtime::array_proto(vm(rec));
-            if indexed_proto_property(rec, prototype, index_ref, index, false)?.is_none() {
-                return generic::callg(rec, insn);
-            }
-            let max = rec.ki64(MAX_LIST_INDEX as i64)?;
-            rec.guard(IrOp::ULE, index_ref, max)?;
+        // Any other store meets attributes on a locked array (frozen, sealed, not extensible,
+        // a read-only element or length), which only the generic step checks.
+        if list::is_js_locked(items) {
+            return generic::callg(rec, insn);
         }
+        let aux = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::HdrAux as u16)?;
+        let locked = access::k32(rec, list::JS_LOCKED)?;
+        let locked = rec.emit(IrOp::BAND, IrType::U32, aux.0, locked.0)?;
+        let zero = access::k32(rec, 0)?;
+        rec.guard(IrOp::EQ, locked, zero)?;
+        let present = guard_own_array_index(rec, items, receiver, index_ref, index)?;
+        if present {
+            // A present element of an array with holes: its presence bit is clear already.
+            let len = list_len(rec, receiver)?;
+            let at = list_item(rec, receiver, len, index_ref)?;
+            rec.emit(IrOp::ASTORE, IrType::NIL, at.0, item.0)?;
+            return access::item_barrier(rec, receiver, index_ref, item);
+        }
+        let prototype = js_runtime::array_proto(vm(rec));
+        if indexed_proto_property(rec, prototype, index_ref, index, false)?.is_none() {
+            return generic::callg(rec, insn);
+        }
+        let max = rec.ki64(MAX_LIST_INDEX as i64)?;
+        rec.guard(IrOp::ULE, index_ref, max)?;
         if dense && index == list::len(items) {
             let len = list_len(rec, receiver)?;
             rec.guard(IrOp::EQ, index_ref, len)?;
             return access::append(rec, object, receiver, item);
+        }
+        // A hole below the length that is not the last one (whose fill the runtime records).
+        if !dense && index < list::len(items) && list::hole_count(items) > 1 {
+            return fill_hole(rec, receiver, index_ref, item);
         }
         helpers::call(rec, members::JS_LIST_SET, &[receiver, index_ref, item])?;
         return Ok(());

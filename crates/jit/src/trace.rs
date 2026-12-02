@@ -456,6 +456,17 @@ pub enum SunkKind {
         /// other sunk objects: the sink pass keeps call arguments real).
         args: [SunkValue; 3],
     },
+    /// `NEWMATCH`: the RegExp `exec` match array of this compiled payload (a `KOBJ`, rooted by
+    /// the trace) on `subject` from the integer `last_index`, made again
+    /// (`vm::js_runtime::regexp_match_array_at`).
+    Match {
+        /// The compiled payload.
+        payload: Value,
+        /// The string subject (never another sunk object).
+        subject: SunkValue,
+        /// The boxed integer `lastIndex` the search started from.
+        last_index: SunkValue,
+    },
     /// `NEWITER` of a range iterator: an exhausted `range_iterator` of step 1 (the stores
     /// set its current value and remaining count).
     RangeIter,
@@ -649,6 +660,9 @@ pub struct Trace {
     ///
     /// [`TRIP_WINDOW_BYTES`]: crate::engine::TRIP_WINDOW_BYTES
     pub hot_clock: Vec<Cell<u64>>,
+    /// Doublings of each exit's window earned by hot counts refused for spreading over more
+    /// than their window, by exit number (`Engine`'s `widened_window`).
+    pub hot_slow: Vec<Cell<u8>>,
     /// The heap's allocation clock when the trace was installed: where its exits' first hot
     /// counts start.
     pub installed_at: Cell<u64>,
@@ -842,6 +856,7 @@ impl Trace {
             linked: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),
             side_aborts: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),
             hot_clock: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),
+            hot_slow: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),
             installed_at: Cell::new(0),
             snapshots: placed.snapshots,
             roots: placed.roots.into_boxed_slice(),

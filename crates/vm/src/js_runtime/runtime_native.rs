@@ -95,39 +95,85 @@ fn sleep_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 value_entry!(sleep_sync_entry, sleep_sync, a);
 static SLEEP_SYNC_SIG: NativeSig = value_sig(sleep_sync_entry as *const (), V1);
 
+/// The 64-bit words of macOS's `task_vm_info_data_t` for this task, if the kernel answers.
+#[cfg(target_os = "macos")]
+fn task_vm_info() -> Option<[u64; 40]> {
+    #[repr(C)]
+    struct VmInfo {
+        words: [u64; 40],
+    }
+    unsafe extern "C" {
+        fn task_info(task: u32, flavor: i32, info: *mut VmInfo, count: *mut u32) -> i32;
+        static mach_task_self_: u32;
+    }
+    const TASK_VM_INFO: i32 = 22;
+    let mut info = VmInfo { words: [0; 40] };
+    let mut count = (core::mem::size_of::<VmInfo>() / 4) as u32;
+    // SAFETY: a live, large enough record and its size in natural words.
+    let done = unsafe { task_info(mach_task_self_, TASK_VM_INFO, &raw mut info, &raw mut count) };
+    (done == 0).then_some(info.words)
+}
+
+/// Linux's resident set size in bytes (`/proc/self/statm`), 0 when unreadable.
+#[cfg(target_os = "linux")]
+fn statm_resident() -> f64 {
+    let Ok(text) = std::fs::read_to_string("/proc/self/statm") else { return 0.0 };
+    let resident: f64 = text.split_whitespace().nth(1).and_then(|n| n.parse().ok()).unwrap_or(0.0);
+    // SAFETY: plain query.
+    resident * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as f64
+}
+
 /// The process's memory footprint in bytes: macOS's `phys_footprint`, Linux's resident set.
 extern "C" fn memory_footprint_entry() -> f64 {
     #[cfg(target_os = "macos")]
     {
-        #[repr(C)]
-        struct VmInfo {
-            words: [u64; 40],
-        }
-        unsafe extern "C" {
-            fn task_info(task: u32, flavor: i32, info: *mut VmInfo, count: *mut u32) -> i32;
-            static mach_task_self_: u32;
-        }
-        const TASK_VM_INFO: i32 = 22;
         // `phys_footprint` is the 19th 64-bit field of `task_vm_info_data_t`.
         const PHYS_FOOTPRINT: usize = 18;
-        let mut info = VmInfo { words: [0; 40] };
-        let mut count = (core::mem::size_of::<VmInfo>() / 4) as u32;
-        // SAFETY: a live, large enough record and its size in natural words.
-        let done = unsafe { task_info(mach_task_self_, TASK_VM_INFO, &raw mut info, &raw mut count) };
-        if done != 0 { 0.0 } else { info.words[PHYS_FOOTPRINT] as f64 }
+        task_vm_info().map_or(0.0, |words| words[PHYS_FOOTPRINT] as f64)
     }
     #[cfg(target_os = "linux")]
     {
-        let Ok(text) = std::fs::read_to_string("/proc/self/statm") else { return 0.0 };
-        let resident: f64 = text.split_whitespace().nth(1).and_then(|n| n.parse().ok()).unwrap_or(0.0);
-        // SAFETY: plain query.
-        resident * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as f64
+        statm_resident()
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         // No portable way to ask; `memoryFootprint()` reports `undefined`.
         0.0
     }
+}
+
+/// The process's current resident set size in bytes (what Node's `process.memoryUsage().rss`
+/// reports, not the peak `getrusage` gives); 0 when the platform cannot tell.
+fn resident_size() -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        // `resident_size` is the third 64-bit field of `task_vm_info_data_t`, after
+        // `virtual_size` and the `region_count`/`page_size` pair.
+        const RESIDENT_SIZE: usize = 2;
+        task_vm_info().map_or(0.0, |words| words[RESIDENT_SIZE] as f64)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        statm_resident()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        0.0
+    }
+}
+
+/// `memoryUsage()`: `[rss, heapTotal, heapUsed, external]` for `process.memoryUsage()`. The
+/// heap figures are the collector's, as V8's are its heap's: `heapUsed` counts the allocated
+/// small-object slots and large objects, garbage not swept yet included, `heapTotal` the
+/// memory the heap has committed, and `external` the out-of-heap memory objects own. `rss`
+/// is the current resident set size, 0 where the platform cannot tell.
+fn memory_usage(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    let usage = rt.heap().usage();
+    let stats = rt.heap().stats();
+    let used = usage.class_used_bytes.iter().sum::<usize>() + usage.large_bytes;
+    let figures = [resident_size(), stats.committed_bytes.max(used) as f64, used as f64, stats.external_bytes as f64];
+    let items = figures.map(super::number_value);
+    objects::list::from_slice(rt, &items)
 }
 
 /// `memoryFootprint()`: the footprint, `undefined` when the platform cannot tell.
@@ -215,6 +261,7 @@ pub(super) static RUNTIME_FUNCTIONS: &[MethodDef] = &[
     positional("heapSize", 0, heap_size_native).with_sig(&HEAP_SIZE_SIG),
     positional("sleepSync", 1, sleep_sync).with_sig(&SLEEP_SYNC_SIG),
     positional("memoryFootprint", 0, memory_footprint).with_sig(&MEMORY_FOOTPRINT_SIG),
+    positional("memoryUsage", 0, memory_usage),
     positional("heapReport", 0, heap_report).with_sig(&HEAP_REPORT_SIG),
     positional("gcAggressionLevel", 1, gc_aggression_level).with_sig(&GC_AGGRESSION_SIG),
     positional("setJitDeferral", 1, set_jit_deferral).with_sig(&SET_JIT_DEFERRAL_SIG),

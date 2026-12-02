@@ -447,7 +447,7 @@ fn sizeof(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let text = receiver(this);
     let mut size = typeops::allocation_size(rt, this);
     if !text.has_inline_units() {
-        size += text.prefix().retained_bytes(len(text), text.width());
+        size += text.prefix().retained_bytes(len(text), text.width(), text.is_slice());
     }
     int::from_i64(rt, size as i64)
 }

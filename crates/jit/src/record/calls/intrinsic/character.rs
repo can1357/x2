@@ -37,7 +37,7 @@ pub(super) fn lower(
             let Some(text) = Gc::<Str>::exact(value) else { return Ok(None) };
             let Some(slot) = args.next() else { return Ok(None) };
             let index = rec.value(slot);
-            if !text.has_inline_units() || string::unit_width(text) != 1 || !index.is_int()
+            if string::unit_width(text) != 1 || !index.is_int()
                 || access::position(index.as_int(), string::len(text)).is_none()
             {
                 return Ok(None);
@@ -49,7 +49,7 @@ pub(super) fn lower(
             }
             let source = join::contents(rec, receiver);
             let key = access::Key::Slot { key, negative: index.as_int() < 0 };
-            access::latin1_str_item(rec, source, key).map(Some)
+            access::latin1_str_item(rec, source, key, text.has_inline_units()).map(Some)
         }
         _ => Ok(None),
     }

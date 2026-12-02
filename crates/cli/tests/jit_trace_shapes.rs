@@ -346,6 +346,63 @@ fn javascript_map_keys_probe_inline() {
         "WeakMap/WeakSet still take the generic native call:\n{listing}");
 }
 
+/// `Set.add`/`has` of class instances loaded untyped from an array probe the table in the
+/// trace (the key guarded an object and no `BigInt`); reads of an array with holes test its
+/// hole bitmap without the `js_list_own` call, and filling a hole (not the last) updates the
+/// bitmap and count in the trace without `js_list_set`; `get`/`has` of a key built afresh
+/// compare it with the entry the table hints, without the table helper.
+#[test]
+fn javascript_identity_keys_and_holes_inline() {
+    let program = data!("jit_shape_identity_keys.js");
+    for tier in TIERS {
+        assert_eq!(run(tier, program).0, "identity keys ok\n", "under {tier:?}");
+    }
+    let (listing, _) = run(&["--jit=on", "--baseline=off", "--jit-hotloop=7", "--jit-dump=asm"], program);
+    let traced = |function: &str, wanted: &[&str], unwanted: &[&str]| {
+        listing.split("=== trace ").any(|block| block.contains(&format!(" at {function} "))
+            && wanted.iter().all(|text| block.contains(text))
+            && !unwanted.iter().any(|text| block.contains(text)))
+    };
+    assert!(traced("observe", &[" TPROBE "], &["call:js_table_read", "call:js_table_store"]),
+        "object keys still call the table helpers:\n{listing}");
+    assert!(traced("lazyFill", &[" XSTORE "], &["call:js_list_own", "call:js_list_set"]),
+        "holey reads or hole fills still call js_list_own or js_list_set:\n{listing}");
+    let lookup_loops: Vec<&str> = listing.split("=== trace ")
+        .filter(|block| block.split('\n').next().is_some_and(|head| head.contains(" loop at paintLookup ")))
+        .collect();
+    assert!(!lookup_loops.is_empty() && lookup_loops.iter().all(|block| !block.contains("call:js_table_read")),
+        "fresh string keys still call the table helper:\n{listing}");
+}
+
+/// A method with a loop of its own that returns before the loop (a computed's clean
+/// `refresh`) and already has an entry trace is inlined along that early return by the hot
+/// loop's trace, which then needs no link into the entry trace and no stitch trace after the
+/// call (`Stitch at Node.read`).
+#[test]
+fn javascript_loop_callee_inlines_its_early_return() {
+    let program = data!("jit_shape_loop_callee.js");
+    let flags = ["--jit=on", "--baseline=off", "--hot-func=20", "--hot-loop=300"];
+    assert_eq!(run(&flags, program).0, "loop callee ok\n");
+    let traced = [&flags[..], &["--jit-dump=trace"]].concat();
+    let (out, err) = run(&traced, program);
+    assert_eq!(out, "loop callee ok\n");
+    assert!(err.contains("Entry at Node.refresh "), "refresh has no entry trace to link to:\n{err}");
+    assert!(!err.contains("Stitch at Node.read "), "the early return still links and stitches:\n{err}");
+}
+
+/// A method with a loop of its own and an entry trace whose taken path is long (past
+/// `LOOP_LINK_BUDGET` instructions) is linked, not inlined: the hot loop's trace ends at the
+/// call and a stitch trace resumes after it.
+#[test]
+fn javascript_long_loop_callee_path_links() {
+    let program = data!("jit_shape_loop_callee_budget.js");
+    let flags = ["--jit=on", "--baseline=off", "--hot-func=20", "--hot-loop=300", "--jit-dump=trace"];
+    let (out, err) = run(&flags, program);
+    assert_eq!(out, "loop callee budget ok\n");
+    assert!(err.contains("Entry at Cell.render "), "render has no entry trace to link to:\n{err}");
+    assert!(err.contains("Stitch at sweep "), "the long path was inlined instead of linked:\n{err}");
+}
+
 /// Python dict and `OrderedDict` LRUs: `k in d` and `d.get(k, default)` probe the table in
 /// the trace (an `OrderedDict` too), and `next(iter(d))` steps the fresh dict iterator
 /// without the generic call; the fixture checks order, equal keys of other types, leading
@@ -950,6 +1007,27 @@ fn javascript_template_parts_convert_and_pad_as_node_does() {
         "no string build in the traces"
     );
 }
+/// `slice` of one-byte strings with negative, past-the-end, reversed, `undefined` and absent
+/// bounds, then of strings that turn two-byte, astral or shared under the compiled code,
+/// prints what node prints; the hot one-byte cuts clamp their bounds in the trace and call
+/// `js_str_range`.
+#[test]
+fn javascript_narrow_slices_clamp_in_the_trace() {
+    let program = data!("jit_shape_js_slice_bounds.js");
+    let expected = r####"606191 "Prose","se with **bo","words.\n","words","","Prose with *","","Pros","ose with **b","","Prose with *","ds.\n",
+602526 "rose ","e with **bol","words.\n","words","","rose with **","","rose","se with **bo","","rose with **","s.\n",
+454750 "Prose","se with **bö","words.\n","words","","Prose with *","","Pros","ose with **b","","Prose with *","ds.\n",
+454750 "Prose","se with **b語","words.\n","words","","Prose with *","","Pros","ose with **b","","Prose with *","ds.\n",
+456000 "Prose","se with **b\ud83d","words.\n","words","","Prose with *","","Pros","ose with **b","","Prose with *","rds.\n",
+37
+"####;
+    for tier in TIERS {
+        assert_eq!(run(tier, program).0, expected, "under {tier:?}");
+    }
+    let listing = ir_listing(program);
+    assert!(listing.contains("call:js_str_range"), "no trace-clamped slice:\n{listing}");
+}
+
 /// Object spread, rest and literal definition, private writes and reads, `new` of a class
 /// constructor that reads `arguments`, and native leaves all record inside inlined frames.
 #[test]
@@ -959,13 +1037,23 @@ fn javascript_inline_intrinsics() {
     for helper in ["js_original_arguments", "js_native_four", "js_numeric_leaf"] {
         assert!(listing.contains(&format!("call:{helper}")), "missing {helper}\n{listing}");
     }
-    // A private read finds the record through the helper or probes the brand's table in
-    // place, hashing the receiver with the table's multiplier.
-    let probe = format!("KI64 {}", 0x9E37_79B9_7F4A_7C15_u64.cast_signed());
-    assert!(
-        listing.contains("call:js_private_record") || listing.contains(&probe),
-        "no private record lookup\n{listing}"
-    );
+    // A class instance keeps its private fields in fields of its own: no record lookup.
+    for helper in ["js_private_record", "js_private_read"] {
+        assert!(!listing.contains(&format!("call:{helper}")), "{helper} in a trace\n{listing}");
+    }
+}
+
+/// Instances of classes with `#private` fields keep them in fields of their own: hot reads,
+/// stores, brand checks and constructions (inherited names included) record as guarded
+/// instance-field loads and stores, without the private-name helper's checked body (a
+/// store through `js_native_four` or `trace_native`) or a record lookup (`js_private_*`).
+#[test]
+fn javascript_private_fields_are_instance_fields() {
+    let listing = ir_listing(data!("jit_shape_js_private_fields.js"));
+    for helper in ["js_private", "js_native_four", "trace_native"] {
+        assert!(!listing.contains(&format!("call:{helper}")), "{helper} in a trace\n{listing}");
+    }
+    assert!(listing.contains("ISTORE"), "no inline private store\n{listing}");
 }
 
 /// Small numeric diamonds record both arms: values merge with SELECT (floats, ints, bools)
@@ -1023,4 +1111,178 @@ fn javascript_rows_link_back_into_the_inner_loop() {
             && line.contains(" at grid pc ")),
         "no side trace of the inner loop's trace:\n{log}"
     );
+}
+
+/// The `[jit] fall back …` lines of `log` that end an inlined callee named in `callees` for
+/// a reason containing `reason`.
+fn inline_fall_backs<'a>(log: &'a str, reason: &str, callees: &[&str]) -> Vec<&'a str> {
+    log.lines()
+        .filter(|line| line.starts_with("[jit] fall back at pc ") && line.contains(reason))
+        .filter(|line| callees.iter().any(|callee| line.contains(&format!("[{callee} "))))
+        .collect()
+}
+
+/// Inlined callees reading a missing symbol-keyed cache on a class instance, `at` past
+/// either end of an array, `Object.is` through a field, a non-global `exec` and its result's
+/// `index`, and `lastIndex` stores and loads around global and sticky steps: each is
+/// recorded in the caller's trace instead of ending its recording before the call.
+#[test]
+fn javascript_leaves_record_inside_inlined_frames() {
+    let program = data!("jit_shape_inline_leaves.js");
+    let expected = "347655 9000 374 136200 16203 570\n";
+    for flags in TIERS {
+        let (stdout, _) = run(flags, program);
+        assert_eq!(stdout, expected, "under {flags:?}");
+    }
+    let (stdout, log) = run(&["--jit=on", "--baseline=off", "--jit-dump=trace"], program);
+    assert_eq!(stdout, expected);
+    let callees = ["cached", "last", "past", "Signal.write", "rule", "Stops.schemeFrom", "Stops.opener"];
+    for reason in ["generic instruction in an inlined frame", "frame-exposing helper"] {
+        let ended = inline_fall_backs(&log, reason, &callees);
+        assert!(ended.is_empty(), "inlined callees still end the recording: {ended:?}\n{log}");
+    }
+}
+
+/// Short loops inside inlined callees: an early-exit scan whose own recordings leave its
+/// loop is unrolled once the engine knows that (at most the first recording, made before,
+/// ends at it), and a counted loop of at most three trips is unrolled in any recording,
+/// side traces included.
+#[test]
+fn javascript_short_loops_unroll_inside_inlined_frames() {
+    let program = data!("jit_shape_inline_short_loop.js");
+    let expected = "short loops 25350000\n";
+    for flags in TIERS {
+        let (stdout, _) = run(flags, program);
+        assert_eq!(stdout, expected, "under {flags:?}");
+    }
+    let (stdout, log) = run(&["--jit=on", "--baseline=off", "--jit-dump=trace"], program);
+    assert_eq!(stdout, expected);
+    let scans = inline_fall_backs(&log, "inner loop", &["isBlank"]);
+    assert!(scans.len() <= 1, "recordings keep ending at the scan: {scans:?}\n{log}");
+    let counted = inline_fall_backs(&log, "inner loop", &["lead"]);
+    assert!(counted.is_empty(), "recordings end at the counted loop: {counted:?}\n{log}");
+}
+
+/// A closure the loop makes and calls only through `map` is sunk by the loop's trace. The
+/// side trace of a guard inside the function the closure calls inherits the sunk closure
+/// and returns into the closure's frame: its `LOAD_CELL k` must read the replayed closure,
+/// not the stack word under the frame's header that the side head never writes (a stale
+/// closure of an earlier iteration, or zero: a crash at `[0 + 0x58]`).
+#[test]
+fn side_trace_returns_into_a_frame_of_a_sunk_closure() {
+    let program = data!("jit_shape_sunk_closure_frame.js");
+    let expected = "sunk closure 400412000\n";
+    let stress: [&[&str]; 4] = [
+        &["--jit=on", "--baseline=off"],
+        &["--jit=on", "--baseline=off", "--jit-hotloop=3"],
+        &["--jit=on", "--baseline=off", "--deopt-stress"],
+        &["--jit=on", "--baseline=off", "--gc-stress"],
+    ];
+    for flags in TIERS.iter().chain(stress.iter()) {
+        let (stdout, _) = run(flags, program);
+        assert_eq!(stdout, expected, "under {flags:?}");
+    }
+    let (_, log) = run(&["--jit=on", "--baseline=off", "--jit-dump=trace"], program);
+    assert!(
+        log.lines().any(|line| line.starts_with("[jit] install side trace ")),
+        "no side trace exercises the inherited closure frame:\n{log}"
+    );
+}
+
+/// RegExp `exec` and `test` on string subjects run the compiled program from the trace: the
+/// class, the instance's dict, the compiled payload and an integer `lastIndex` guarded in
+/// place, then `js_regexp_match_end` (a `test`, allocating nothing; the trace writes a sticky
+/// or global RegExp's `lastIndex`) or `js_regexp_find` (an `exec`, its match array virtual),
+/// never the generic leaf and its checks.
+#[test]
+fn regexp_steps_run_the_compiled_program_directly() {
+    let program = data!("jit_shape_regexp_direct.js");
+    let expected = "regexp direct 137500 2500 62675 1117350\n";
+    for flags in TIERS {
+        let (stdout, _) = run(flags, program);
+        assert_eq!(stdout, expected, "under {flags:?}");
+    }
+    let (listing, _) = run(&["--jit=on", "--baseline=off", "--jit-dump=ir"], program);
+    assert!(listing.starts_with(expected) || listing.contains(expected), "output:\n{listing}");
+    for helper in ["call:js_regexp_match_end", "call:js_regexp_find"] {
+        assert!(listing.contains(helper), "no trace calls {helper}:\n{listing}");
+    }
+    let generic: Vec<&str> = listing
+        .lines()
+        .filter(|line| line.ends_with("call:js_leaf") || line.ends_with("call:js_leaf_store"))
+        .collect();
+    assert!(generic.is_empty(), "RegExp steps through the generic leaf: {generic:?}\n{listing}");
+    // `test` reads and writes `lastIndex` in the trace: no store helper for it.
+    let stores = listing.lines().filter(|line| line.contains(" ISTORE ")).count();
+    assert!(stores > 0, "no inline lastIndex store:\n{listing}");
+}
+
+/// A loop whose bool flag one item sets and the next iteration clears: a recording that
+/// starts right after such an item enters with the flag true, which no iteration ends with,
+/// so its loop cannot close. It is given up and recorded again from another iteration
+/// instead of staying a trace that leaves to the interpreter at every iteration (whichever
+/// iteration the hot count trips at).
+#[test]
+fn a_loop_entered_with_a_rare_flag_value_closes() {
+    let program = data!("jit_shape_bool_flag_loop.js");
+    for hotloop in 3..=8 {
+        let flag = format!("--jit-hotloop={hotloop}");
+        let (stdout, _) = run(&["--jit=on", "--baseline=off", &flag], program);
+        assert_eq!(stdout, "flag loop 375440 closed\n", "under {flag}");
+    }
+}
+
+/// An if-converted ternary whose other successor cannot convert keeps the outcome behind a
+/// guard with the branch's own snapshot, even when the abandoned successor took (and rolled
+/// back) one: an older snapshot from before the sticky `test` would run the `test` again from
+/// the `lastIndex` the trace already stored.
+#[test]
+fn if_converted_tail_guards_exit_at_their_branch() {
+    let program = data!("jit_shape_tail_guard_snapshot.js");
+    for flags in TIERS {
+        assert_eq!(run(flags, program).0, "tail snapshot 810\n", "under {flags:?}");
+    }
+}
+
+/// A loop that execs a RegExp and reads only `index`, `length` and a group keeps the match
+/// array virtual: the trace reads the positions `js_regexp_find` leaves, its `NEWMATCH` is sunk
+/// (`@129`, `RID_SINK`) and no array or properties dict is allocated.
+#[test]
+fn regexp_exec_results_read_in_place_allocate_no_array() {
+    let program = data!("jit_shape_regexp_match_virtual.js");
+    let expected = "match virtual 405829\n";
+    for flags in TIERS {
+        let (stdout, _) = run(flags, program);
+        assert_eq!(stdout, expected, "under {flags:?}");
+    }
+    let listing = ir_listing(program);
+    assert!(listing.contains("call:js_regexp_find"), "the search does not leave positions:\n{listing}");
+    let arrays: Vec<&str> = listing.lines().filter(|line| line.contains(" NEWMATCH ")).collect();
+    assert!(!arrays.is_empty(), "no virtual match array:\n{listing}");
+    assert!(
+        arrays.iter().all(|line| line.contains(" @129/")),
+        "a match array is allocated: {arrays:?}\n{listing}"
+    );
+    for allocation in ["call:js_regexp_exec", " NEWLIST ", " NEWDICT ", "call:new_match"] {
+        assert!(!listing.contains(allocation), "the loop allocates ({allocation}):\n{listing}");
+    }
+}
+
+/// Match arrays kept virtual and made real when they escape (pushed to an array), are
+/// mutated (an element, `index`, `push`), carry named groups, or an exit needs them (a deopt
+/// in the callee that reads them, the stress modes): every tier prints what node prints.
+#[test]
+fn virtual_regexp_match_arrays_materialise_exactly() {
+    let program = data!("jit_shape_regexp_match_sink.js");
+    let expected = "match sink 379757 220000 21070 82750 126962 398329 19600 50000\n";
+    let stress: [&[&str]; 4] = [
+        &["--jit=on", "--baseline=off", "--jit-hotloop=3"],
+        &["--jit=on", "--baseline=off", "--deopt-stress"],
+        &["--jit=on", "--baseline=off", "--jit-stress"],
+        &["--jit=on", "--baseline=off", "--gc-stress"],
+    ];
+    for flags in TIERS.iter().chain(stress.iter()) {
+        let (stdout, _) = run(flags, program);
+        assert_eq!(stdout, expected, "under {flags:?}");
+    }
 }

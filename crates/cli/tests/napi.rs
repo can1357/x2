@@ -119,6 +119,40 @@ static napi_value strings(napi_env env, napi_callback_info info) {
     return out;
 }
 
+// [argc, this, first argument]: what a call passed, as napi_get_cb_info reports it.
+static napi_value arg_info(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value argv[4], self, out, count;
+    CHECK(napi_get_cb_info(env, info, &argc, argv, &self, NULL));
+    CHECK(napi_create_array_with_length(env, 3, &out));
+    CHECK(napi_create_uint32(env, (uint32_t)argc, &count));
+    CHECK(napi_set_element(env, out, 0, count));
+    CHECK(napi_set_element(env, out, 1, self));
+    CHECK(napi_set_element(env, out, 2, argv[0]));
+    return out;
+}
+
+// [UTF-8 length, the string read back through a buffer of `size` bytes].
+static napi_value utf8_echo(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2], out, length, text;
+    CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    uint32_t size;
+    CHECK(napi_get_value_uint32(env, argv[1], &size));
+    char buf[256];
+    memset(buf, 0x7f, sizeof buf);
+    size_t total, written;
+    CHECK(napi_get_value_string_utf8(env, argv[0], NULL, 0, &total));
+    CHECK(napi_get_value_string_utf8(env, argv[0], buf, size, &written));
+    if (size != 0 && buf[written] != 0) { napi_throw_error(env, NULL, "utf8 terminator"); return NULL; }
+    CHECK(napi_create_uint32(env, (uint32_t)total, &length));
+    CHECK(napi_create_string_utf8(env, buf, written, &text));
+    CHECK(napi_create_array_with_length(env, 2, &out));
+    CHECK(napi_set_element(env, out, 0, length));
+    CHECK(napi_set_element(env, out, 1, text));
+    return out;
+}
+
 static napi_value bigints(napi_env env, napi_callback_info info) {
     napi_value arg, result;
     args1(env, info, &arg);
@@ -397,6 +431,8 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"throwError", NULL, throw_error, NULL, NULL, NULL, napi_enumerable, NULL},
         {"callCatching", NULL, call_catching, NULL, NULL, NULL, napi_enumerable, NULL},
         {"strings", NULL, strings, NULL, NULL, NULL, napi_enumerable, NULL},
+        {"argInfo", NULL, arg_info, NULL, NULL, NULL, napi_enumerable, NULL},
+        {"utf8Echo", NULL, utf8_echo, NULL, NULL, NULL, napi_enumerable, NULL},
         {"bigints", NULL, bigints, NULL, NULL, NULL, napi_enumerable, NULL},
         {"buffers", NULL, buffers, NULL, NULL, NULL, napi_enumerable, NULL},
         {"externalBuffer", NULL, external_buffer, NULL, NULL, NULL, napi_enumerable, NULL},
@@ -442,6 +478,41 @@ assert(Object.keys(addon).includes("add") && !Object.keys(addon).includes("missi
 let total = 0;
 for (let i = 0; i < 3000; i++) total = addon.add(total, 1);
 assert(total === 3000, "hot calls into C: " + total);
+
+// Receivers and argument counts of every call form, cold and hot (the tiers' direct calls).
+const argInfo = addon.argInfo;
+const holder = { argInfo };
+for (let i = 0; i < 300; i++) {
+    let [argc, self, first] = argInfo();
+    assert(argc === 0 && self === globalThis && first === undefined, "plain call: global receiver, no arguments");
+    [argc, self, first] = argInfo(i, 2, 3, 4, 5, 6);
+    assert(argc === 6 && self === globalThis && first === i, "more arguments than the callback reads: " + argc);
+    [argc, self] = addon.argInfo(1);
+    assert(argc === 1 && self === addon, "method call on the exports");
+    [argc, self] = holder.argInfo(1, 2);
+    assert(argc === 2 && self === holder, "method call on another object");
+    [argc, self] = argInfo.call(holder, "a");
+    assert(argc === 1 && self === holder, "call");
+    [argc, self] = argInfo.apply(null, [1, 2, 3]);
+    assert(argc === 3 && self === globalThis, "apply with a null receiver");
+    [argc, self] = Reflect.apply(argInfo, "text", []);
+    assert(argc === 0 && self instanceof String && String(self) === "text", "a primitive receiver is boxed");
+    [argc, self, first] = argInfo(...[i, i]);
+    assert(argc === 2 && first === i, "spread arguments");
+}
+const echo = (text, size) => addon.utf8Echo(text, size);
+const same = (a, b) => a[0] === b[0] && a[1] === b[1];
+assert(same(echo("abcdef", 4), [6, "abc"]), "ASCII truncation " + echo("abcdef", 4));
+assert(same(echo("abc", 64), [3, "abc"]), "ASCII copy");
+assert(same(echo("abc", 0), [3, ""]), "no buffer room");
+assert(same(echo("caf\u00e9!", 5), [6, "caf"]), "a two-byte character that does not fit");
+assert(same(echo("caf\u00e9!", 6), [6, "caf\u00e9"]), "Latin-1 to UTF-8 " + echo("caf\u00e9!", 6));
+assert(same(echo("x\u{1F600}y", 4), [6, "x"]), "an astral character that does not fit");
+assert(same(echo("x\u{1F600}y", 64), [6, "x\u{1F600}y"]), "astral");
+assert(same(echo("a\ud800b\udc00", 64), [8, "a\ufffdb\ufffd"]), "lone surrogates " + echo("a\ud800b\udc00", 64));
+const halves = ["\ud83d", "\ude00"].join("");
+assert(same(echo(halves + "\u2014", 64), [7, "\u{1F600}\u2014"]), "a pair of halves is one character");
+assert(same(echo("\u2014".repeat(3), 7), [9, "\u2014\u2014"]), "BMP truncation");
 
 const nested = () => { addon.add(1, 2); Bun.gc(true); };
 assert(addon.nestedHandles(nested).saved === nested, "parent handle after nested scope/collection");

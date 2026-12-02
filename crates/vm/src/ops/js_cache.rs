@@ -547,6 +547,25 @@ pub fn native_data_bits(rt: &mut Rt, object: Value, name: Value) -> Option<u64> 
     Some(u64::from(index) | (u64::from(proof.to_bits()) << 32))
 }
 
+/// [`native_data_bits`] for an own named data property `name` of the exact JS array `object`,
+/// held in its JS-properties dict (an `exec` or `match` result's `index`, `input` and
+/// `groups`): for [`native_data_entry`] on the live array's properties slot. `None` for
+/// another receiver or key: an element index or `length` (never in that dict), a missing or
+/// accessor property, or a lazy import.
+pub fn array_data_bits(rt: &mut Rt, object: Value, name: Value) -> Option<u64> {
+    let items = Gc::<List>::exact(object)?;
+    let map = Gc::<Dict>::exact(list::js_properties(items)?)?;
+    let text = Gc::<Str>::exact(name)?;
+    if js_runtime::canonical_index(name).is_some() || string::narrow_units(&text) == Some(b"length".as_slice()) {
+        return None;
+    }
+    let index = exact_entry(rt, map, name)?;
+    let value = dict::identical_entry(map, index, name)?;
+    if rt.is_lazy_import(value) { return None; }
+    let proof = js_runtime::data_proof(rt, map, name)?;
+    Some(u64::from(index) | (u64::from(proof.to_bits()) << 32))
+}
+
 /// The own data entry `bits` ([`native_data_bits`]) locate in `storage`, or `MISSING`.
 ///
 /// `storage` is the live storage of a receiver of the trained class; `MISSING` when it no

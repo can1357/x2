@@ -103,6 +103,13 @@ pub fn call_python(
     let Some(function) = Gc::<Function>::exact(callable) else {
         return call::call(&mut vm.rt, callable, args, kwnames);
     };
+    // A Node-API function: its C callback without the wrapper's frame ([`enter_python`]).
+    if kwnames.is_none()
+        && function.code().has_flags(CodeFlags::VARARGS)
+        && let Some(result) = crate::js_runtime::napi_api::direct_call(vm, function, None, args)
+    {
+        return result;
+    }
     if function.entry().is_null() {
         let mut args_root = RootRange::new(args.as_ptr(), args.len());
         let mut names_root = RootRange::new(&raw const kwnames, 1);
@@ -159,6 +166,12 @@ pub fn call_python_with_this(
     this: Value,
     args: &[Value],
 ) -> PyResult<Value> {
+    // A Node-API function: its C callback without the wrapper's frame ([`enter_python`]).
+    if function.code().has_flags(CodeFlags::VARARGS)
+        && let Some(result) = crate::js_runtime::napi_api::direct_call(vm, function, Some(this), args)
+    {
+        return result;
+    }
     if function.entry().is_null() {
         let mut this_root = RootRange::new(&raw const this, 1);
         let mut args_root = RootRange::new(args.as_ptr(), args.len());
@@ -1183,6 +1196,17 @@ unsafe fn enter_python(
     nargs: usize,
     kwnames: Value,
 ) -> PyResult<Value> {
+    // A Node-API function: its wrapper (a rest-parameter function) only passes the call on
+    // to the C callback, which runs here without the wrapper's frame and arguments array.
+    if kwnames.is_none()
+        && function.code().has_flags(CodeFlags::VARARGS)
+        // SAFETY: caller contract: `nargs` readable values, rooted by the caller.
+        && let Some(result) = crate::js_runtime::napi_api::direct_call(vm, function, receiver, unsafe {
+            slice::from_raw_parts(args, nargs)
+        })
+    {
+        return result;
+    }
     function::prepare(vm, function)?;
     if function.code().is_resumable() {
         // SAFETY: caller contract.
@@ -1622,6 +1646,14 @@ unsafe fn bind(
             return Ok(());
         }
         // SAFETY: the target window fits (above); caller contract for `args`.
+        if kwnames.is_none() && unsafe { bind_js_rest(&mut vm.rt, &code, receiver, args, nargs, frame.add(base))? } {
+            if let Some(slot) = code.locals_slot() {
+                // SAFETY: room checked above; stack slots never need a barrier.
+                unsafe { frame.add(slot).write(function.globals()) };
+            }
+            return Ok(());
+        }
+        // SAFETY: the target window fits (above); caller contract for `args`.
         if !code.has_flags(CodeFlags::JS)
             && unsafe { bind_defaults(&mut vm.rt, function, &code, receiver, args, nargs, kwnames, frame.add(base))? }
         {
@@ -1660,20 +1692,107 @@ unsafe fn bind(
     })
 }
 
+/// Runs `allocate` with the receiver `this` and the `nargs` values at `args` linked as roots,
+/// for a binder that allocates while its inputs may lie in unrooted native storage.
+///
+/// # Safety
+/// `args` is readable for `nargs` values, unchanged while `allocate` runs.
+unsafe fn with_rooted<R>(rt: &mut Rt, this: Value, args: *const Value, nargs: usize, allocate: impl FnOnce(&mut Rt) -> R) -> R {
+    let mut this_root = RootRange::new(&raw const this, 1);
+    let mut args_root = RootRange::new(args, nargs);
+    // SAFETY: both ranges and their storage outlive the links; unlinked in reverse order.
+    unsafe {
+        rt.th.link_roots(&raw mut this_root);
+        rt.th.link_roots(&raw mut args_root);
+    }
+    let result = allocate(rt);
+    // SAFETY: linked above.
+    unsafe {
+        rt.th.unlink_roots(&raw mut args_root);
+        rt.th.unlink_roots(&raw mut this_root);
+    }
+    result
+}
+
+/// [`bind`] of a positional JS call of a function with a rest parameter (`function
+/// (a, ...rest)`) straight into the frame's parameter slots `params`, without the general
+/// binder's scratch copy: the receiver and leading arguments go to their parameters (missing
+/// ones `undefined`), the others into a new array for the rest parameter. `false`, with the
+/// arguments untouched, for any other signature (`arguments`, keyword-only parameters) or a
+/// receiver that no parameter takes; the general binder then decides.
+///
+/// The only allocation is the array, before any argument moves, with the inputs linked as
+/// roots ([`with_rooted`]); it runs no JS and the heap does not move objects.
+///
+/// # Safety
+/// `params` has room for the code's parameters; `args` holds `nargs` readable values, which
+/// may overlap `params`.
+#[inline(never)]
+unsafe fn bind_js_rest(
+    rt: &mut Rt,
+    code: &Code,
+    receiver: Option<Value>,
+    args: *const Value,
+    nargs: usize,
+    params: *mut Value,
+) -> PyResult<bool> {
+    if !code.has_flags(CodeFlags::JS)
+        || !code.has_flags(CodeFlags::VARARGS)
+        || code.has_flags(CodeFlags::VARKEYWORDS)
+        || code.has_flags(CodeFlags::JS_ARGUMENTS)
+        || code.kwonly() != 0
+    {
+        return Ok(false);
+    }
+    let argcount = code.argcount();
+    let lead = usize::from(receiver.is_some());
+    if argcount < lead || code.param_count() != argcount + 1 {
+        return Ok(false);
+    }
+    let fixed = (argcount - lead).min(nargs);
+    let this = receiver.unwrap_or(Value::UNDEFINED);
+    // SAFETY: caller contract: `nargs` readable values, unchanged until written below.
+    let rest = unsafe {
+        with_rooted(rt, this, args, nargs, |rt| {
+            list::from_slice(rt, slice::from_raw_parts(args.add(fixed), nargs - fixed))
+        })
+    }?;
+    // SAFETY: caller contract. The rest values are in the array before anything is written
+    // (the parameter slots may overlap them); a memmove for the positional overlap. Nothing
+    // collects from here to the frame push.
+    unsafe {
+        let supplied = match receiver {
+            Some(this) => {
+                prepend_receiver(params, args, fixed, this);
+                fixed + 1
+            }
+            None => {
+                if !ptr::eq(params, args) {
+                    ptr::copy(args, params, fixed);
+                }
+                fixed
+            }
+        };
+        slice::from_raw_parts_mut(params.add(supplied), argcount - supplied).fill(Value::UNDEFINED);
+        params.add(argcount).write(rest);
+    }
+    Ok(true)
+}
+
 /// [`bind`] of a Python call straight into the frame's parameter slots `params`, without
 /// temporary roots, when every parameter takes a positional argument, a keyword argument
 /// whose (interned) name is the parameter's own name object, a positional default, a
 /// keyword-only default found by identity as the next entry of `__kwdefaults__` (as
-/// `MAKE_FUNCTION` builds it, in parameter order under the interned names), an empty `*args`
-/// or a new `**kwargs` dict holding the keywords no parameter is named by. `false`
-/// otherwise, with the arguments untouched: the general binder then decides (a keyword equal
-/// to a parameter's name but another string object, more than [`FAST_KEYWORDS`] keywords, a
-/// renamed or reordered `__kwdefaults__`, extra positional arguments, missing or duplicate
-/// ones and their errors).
+/// `MAKE_FUNCTION` builds it, in parameter order under the interned names), the positional
+/// arguments past them as `*args`, or a new `**kwargs` dict holding the keywords no parameter
+/// is named by. `false` otherwise, with the arguments untouched: the general binder then
+/// decides (a keyword equal to a parameter's name but another string object, more than
+/// [`FAST_KEYWORDS`] keywords, a renamed or reordered `__kwdefaults__`, extra positional
+/// arguments without `*args`, missing or duplicate ones and their errors).
 ///
-/// The only allocations are the `**kwargs` dict and its entries, after every check and before
-/// any argument moves; they run no Python (`str` keys) and the heap does not move objects, so
-/// the defaults read before them stay valid.
+/// The only allocations are the `*args` tuple and the `**kwargs` dict and its entries, after
+/// every check and before any argument moves; they run no Python (`str` keys) and the heap
+/// does not move objects, so the defaults read before them stay valid.
 ///
 /// # Safety
 /// `params` has room for the code's parameters; `args` holds `nargs` readable values (the
@@ -1699,10 +1818,15 @@ unsafe fn bind_defaults(
         return Ok(false);
     }
     let positional = nargs - names.len();
-    let given = positional + usize::from(receiver.is_some());
-    if given > argcount {
+    let lead = usize::from(receiver.is_some());
+    let given = positional + lead;
+    // Positional arguments past the parameters go to `*args`; a receiver that no parameter
+    // takes (it would lead `*args`) is the general binder's.
+    let var_positional = code.has_flags(CodeFlags::VARARGS);
+    if given > argcount && (!var_positional || argcount < lead) {
         return Ok(false);
     }
+    let filled = given.min(argcount);
     // The parameter each keyword names, by identity with the interned parameter name; a
     // keyword equal to no parameter's name past the positional-only ones goes to `**kwargs`
     // (`EXTRA`).
@@ -1710,7 +1834,7 @@ unsafe fn bind_defaults(
     let var_keyword = code.has_flags(CodeFlags::VARKEYWORDS);
     let mut targets = [0_usize; FAST_KEYWORDS];
     for (index, &name) in names.iter().enumerate() {
-        let slot = match (code.posonly().max(given)..total).find(|&slot| param_name(slot) == name) {
+        let slot = match (code.posonly().max(filled)..total).find(|&slot| param_name(slot) == name) {
             Some(slot) => slot,
             None if var_keyword && !names_a_parameter(code, name) => EXTRA,
             None => return Ok(false),
@@ -1747,6 +1871,18 @@ unsafe fn bind_defaults(
             }
         }
     }
+    // The positional arguments past the parameters, read before anything is written.
+    let var_args = if given > argcount {
+        let this = receiver.unwrap_or(Value::UNDEFINED);
+        // SAFETY: caller contract: `nargs` readable values; `argcount >= lead` (above).
+        Some(unsafe {
+            with_rooted(rt, this, args, nargs, |rt| {
+                tuple::from_slice(rt, slice::from_raw_parts(args.add(argcount - lead), given - argcount))
+            })
+        }?)
+    } else {
+        None
+    };
     let kwargs = if var_keyword {
         let kwargs = dict::new(rt)?;
         let dict = Gc::<Dict>::exact(kwargs).expect("a fresh dict");
@@ -1772,9 +1908,10 @@ unsafe fn bind_defaults(
         for (index, value) in values.iter_mut().enumerate().take(names.len()) {
             *value = args.add(positional + index).read();
         }
+        let copied = filled - lead;
         match receiver {
-            Some(receiver) => prepend_receiver(params, args, positional, receiver),
-            None if !ptr::eq(params, args) => ptr::copy(args, params, positional),
+            Some(receiver) => prepend_receiver(params, args, copied, receiver),
+            None if !ptr::eq(params, args) => ptr::copy(args, params, copied),
             None => {}
         }
         for slot in given..argcount {
@@ -1789,8 +1926,8 @@ unsafe fn bind_defaults(
             }
         }
         let mut next = total;
-        if code.has_flags(CodeFlags::VARARGS) {
-            params.add(next).write(rt.shared().consts.empty_tuple);
+        if var_positional {
+            params.add(next).write(var_args.unwrap_or(rt.shared().consts.empty_tuple));
             next += 1;
         }
         if let Some(kwargs) = kwargs {

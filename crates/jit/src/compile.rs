@@ -790,6 +790,39 @@ const fn fast_wide(entry: &crate::trace::RestoreEntry) -> bool {
     }
 }
 
+/// Whether a fast exit block can restore `snapshot` in machine code, wherever it resumes: a
+/// guard exit whose sunk objects (materialised by the block's unsink call, as a side trace's
+/// head does) lie outside inlined frames and generator records, whose delayed stores the
+/// block can write, whose wide ints it can box (a constant beyond the immediate range never
+/// fits), and whose generator records lie outside inlined frames and belong to no asyncio
+/// task step (ADR 0121: its exits undo the step). [`assemble`] adds where the exit resumes;
+/// the engine asks again for exits back at an anchor its tree no longer holds.
+pub(crate) fn fast_eligible(snapshot: &crate::trace::ExitSnapshot) -> bool {
+    snapshot.kind == ExitKind::Guard
+        && (snapshot.sunk.is_empty()
+            || (snapshot.frames.is_empty()
+                && snapshot.generators.iter().all(|generator| {
+                    !matches!(generator.object.loc, Loc::Sunk(_))
+                        && generator
+                            .slots
+                            .iter()
+                            .all(|entry| !matches!(entry.loc, Loc::Sunk(_)))
+                })))
+        && snapshot
+            .stores
+            .iter()
+            .all(|store| store.names_sunk() || fast_store(store))
+        && snapshot.entries.iter().all(fast_wide)
+        && (snapshot.generators.is_empty() || snapshot.frames.is_empty())
+        && snapshot.generators.first().is_none_or(|generator| {
+            generator.flags & vm::generator::INFO_TASK_RESUMER == 0
+        })
+        && snapshot
+            .generators
+            .iter()
+            .all(|generator| generator.slots.iter().all(fast_wide))
+}
+
 /// Whether a fast exit block can write the delayed store `store` (jit-ir.md §5.10): into a
 /// 64-bit field or an inline value of an object that is not sunk, a value neither sunk nor a
 /// wide int.
@@ -877,40 +910,7 @@ fn assemble(
                 // A removed or fused guard can leave a snapshot with no incoming branch.
                 // Keep its numbered stub, not an entire unreachable restore block.
                 assembled.referenced_exits.as_ref().is_none_or(|exits| exits.contains(exitno as u32))
-                    && snapshot.kind == ExitKind::Guard
-                    // Sunk objects are materialised by the block's unsink call (as a side
-                    // trace's head does), but not inside inlined frames, and not as a
-                    // generator marker's object or image slot.
-                    && (snapshot.sunk.is_empty()
-                        || (snapshot.frames.is_empty()
-                            && snapshot.generators.iter().all(|generator| {
-                                !matches!(generator.object.loc, Loc::Sunk(_))
-                                    && generator
-                                        .slots
-                                        .iter()
-                                        .all(|entry| !matches!(entry.loc, Loc::Sunk(_)))
-                            })))
-                    // Delayed stores (jit-ir.md §5.10) the blocks write: 64-bit fields and
-                    // inline values of live objects, no wide ints (both backends); the unsink
-                    // call makes those naming a sunk object.
-                    && snapshot
-                        .stores
-                        .iter()
-                        .all(|store| store.names_sunk() || fast_store(store))
-                    // Wide ints (jit-ir.md §2.1): the block boxes those in the immediate range
-                    // and takes the slow path for the others; a constant beyond it never fits.
-                    && snapshot.entries.iter().all(fast_wide)
-                    // Generator records are written back by the block, but not inside
-                    // inlined function frames.
-                    && (snapshot.generators.is_empty() || snapshot.frames.is_empty())
-                    // An asyncio task step's coroutine (ADR 0121): its exits undo the step.
-                    && snapshot.generators.first().is_none_or(|generator| {
-                        generator.flags & vm::generator::INFO_TASK_RESUMER == 0
-                    })
-                    && snapshot
-                        .generators
-                        .iter()
-                        .all(|generator| generator.slots.iter().all(fast_wide))
+                    && fast_eligible(snapshot)
                     && anchor.is_none_or(|(anchor, kind, own_tail)| {
                         // The loop frame's resume pc: inside generator bodies, the outermost
                         // generator's consumer.

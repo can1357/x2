@@ -70,11 +70,9 @@ pub(in crate::record) fn unit(
     rec.guard(if inline { IrOp::EQ } else { IrOp::NE }, prefix, zero)?;
     let tail = rec.emit(IrOp::FREF, IrType::PTR, source.0, Field::StrData as u16)?;
     let data = if inline { tail } else {
-        let offset = rec.ki64(Str::PREFIX_BACKING_OFFSET as i64)?;
+        let offset = rec.ki64(Str::PREFIX_UNITS_OFFSET as i64)?;
         let slot = rec.emit(IrOp::ADD, IrType::PTR, tail.0, offset.0)?;
-        let backing = rec.emit(IrOp::XLOAD, IrType::PTR, slot.0, 3 | XLOAD_READONLY)?;
-        let header = rec.ki64(Str::BACKING_UNITS_OFFSET as i64)?;
-        rec.emit(IrOp::ADD, IrType::PTR, backing.0, header.0)?
+        rec.emit(IrOp::XLOAD, IrType::PTR, slot.0, 3 | XLOAD_READONLY)?
     };
     let raw = if pair {
         let scale = rec.ki64(2)?;

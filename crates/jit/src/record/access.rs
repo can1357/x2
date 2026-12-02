@@ -42,7 +42,7 @@ const USED_MASK: u32 = 0xff00;
 /// Bit position of `used` in `hdr.aux`.
 const USED_SHIFT: u32 = 8;
 /// `XLOAD` width code of an 8-byte word.
-const XLOAD_WORD: u16 = 3;
+pub(super) const XLOAD_WORD: u16 = 3;
 /// Byte offset of the frame header's function word from `BASE` (slots are 8-byte `Value`s).
 const FUNC_OFFSET: i64 = FUNC_SLOT as i64 * 8;
 
@@ -228,27 +228,24 @@ pub(super) fn load_global(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if !hit {
         return generic::callg(rec, insn);
     }
-    let func = frame_function_ref(rec)?;
-    guard_namespace(rec, func, Field::FuncGlobals, globals, site.globals_version)?;
-    if site.builtins_version != 0 {
-        guard_namespace(
-            rec,
-            func,
-            Field::FuncBuiltins,
-            builtins,
-            site.builtins_version,
-        )?;
-    }
     // The name lives in builtins when its version was recorded, else in globals.
-    let holder = if site.builtins_version != 0 {
-        builtins
-    } else {
-        globals
-    };
-    let holder = Gc::<Dict>::exact(holder).ok_or(Abort("global namespace"))?;
+    let in_globals = site.builtins_version == 0;
+    let holder = Gc::<Dict>::exact(if in_globals { globals } else { builtins })
+        .ok_or(Abort("global namespace"))?;
     if !holder.has_embedded_table() && dict::inline_key_owner(holder).is_none() {
         // The cached pointer is in external metadata, not a field of this allocation.
         return uncached_global(rec, insn, site.name);
+    }
+    let func = frame_function_ref(rec)?;
+    // The holder's entry is read where it is: a key appended to the holder later (a lazily
+    // resolved global) does not move it. A name found in the builtins also relies on its
+    // absence from the globals, which an appended key can end.
+    let slot = Some(site.slot);
+    if in_globals {
+        guard_namespace(rec, func, Field::FuncGlobals, globals, site.globals_version, slot)?;
+    } else {
+        guard_namespace(rec, func, Field::FuncGlobals, globals, site.globals_version, None)?;
+        guard_namespace(rec, func, Field::FuncBuiltins, builtins, site.builtins_version, slot)?;
     }
     let value = slot_value(rec, holder, site.slot)?;
     rec.set(insn.a, value);
@@ -311,12 +308,15 @@ fn uncached_global(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<()
 /// Guards that the function `func`'s namespace `field` is the dict `dict` and that its keys
 /// version is `version`. A constant `func` (an inlined frame's, its identity guarded) needs
 /// no namespace guard: `__globals__` and `__builtins__` are fixed when a function is made.
+/// With the value `slot` of an entry it holds, the load relies on that entry only, not on
+/// the absence of any key ([`guard_entry_layout`]).
 fn guard_namespace(
     rec: &mut Recorder,
     func: IrRef,
     field: Field,
     dict: Value,
     version: u32,
+    slot: Option<*const Value>,
 ) -> RecResult<()> {
     if !func.is_const() {
         let loaded = rec.emit(IrOp::FLOAD, IrType::VAL, func.0, field as u16)?;
@@ -324,7 +324,97 @@ fn guard_namespace(
         rec.guard(IrOp::EQ, loaded, bits)?;
     }
     let expected = rec.kobj(dict)?;
-    guard_keys_version(rec, expected, Gc::<Dict>::downcast(dict), version)
+    match slot {
+        Some(slot) => guard_entry_layout(rec, expected, Gc::<Dict>::downcast(dict), version, slot),
+        None => guard_keys_version(rec, expected, Gc::<Dict>::downcast(dict), version),
+    }
+}
+
+/// A dict entry a trace loads, checked in place ([`guard_entries_in_place`]): the constant
+/// dict and the entry of its table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EntryPlace {
+    dict: IrRef,
+    entry: dict::TableEntry,
+}
+
+/// [`guard_keys_version`] for a trace that loads only the entry of `mapping` whose value is
+/// at `slot`, valid at `version`. The trace depends on the dict's layout, which a key
+/// appended without moving the other entries keeps (`crate::deps::depend_layout`), and a
+/// loop root that calls checks the entry in place again ([`guard_entries_in_place`]), not
+/// the version an append changes. Storage other than an embedded table is checked again by
+/// its version (an append to it is no plain append: `objects::JitDepChange`). When the
+/// trace may not depend on the dict (past a call, or an unstable dict), it guards the
+/// version.
+pub(super) fn guard_entry_layout(
+    rec: &mut Recorder,
+    dict: IrRef,
+    mapping: Option<Gc<Dict>>,
+    version: u32,
+    slot: *const Value,
+) -> RecResult<()> {
+    if let Some(mapping) = mapping
+        && version != 0
+        && version != u32::MAX
+        && mapping.keys_version.get() == version
+        && crate::deps::depend_layout(rec, mapping.value(runtime(rec)))?
+    {
+        match dict::table_entry_at(mapping, slot) {
+            Some(entry) => rec.note_layout_slot(EntryPlace { dict, entry }),
+            None => rec.note_dependency(dict, Field::DictKeysVersion, version),
+        }
+        return Ok(());
+    }
+    guard_keys_version(rec, dict, mapping, version)
+}
+
+/// Guards that the entries `places` are still where they were: per dict, its keys are not
+/// uncacheable (a lazy-import object stored over an entry, which a load must resolve), it
+/// keeps an embedded table of the same entry layout, initialized past the last of them; and
+/// each entry holds its key. Keys are unique and a removal writes a hole over its key, so
+/// the key word still holding the key means the entry is the one loaded, wherever the
+/// table's buffer is now (a growth that keeps every index moves it).
+pub(crate) fn guard_entries_in_place(rec: &mut Recorder, places: &[EntryPlace]) -> RecResult<()> {
+    let mut checked = vec![false; places.len()];
+    for (at, first) in places.iter().enumerate() {
+        if checked[at] {
+            continue;
+        }
+        let same = |place: &EntryPlace| place.dict == first.dict && place.entry.general == first.entry.general;
+        let dict = first.dict;
+        let version = rec.emit(IrOp::FLOAD, IrType::U32, dict.0, Field::DictKeysVersion as u16)?;
+        let uncacheable = k32(rec, u32::MAX)?;
+        rec.guard(IrOp::NE, version, uncacheable)?;
+        let mode = rec.emit(IrOp::FLOAD, IrType::U8, dict.0, Field::DictMode as u16)?;
+        let mask = ir_ok(rec.ir().k32(
+            IrType::U8,
+            u32::from(dict::MODE_GENERAL | dict::MODE_INLINE | dict::MODE_DETACHED),
+        ))?;
+        let layout = rec.emit(IrOp::BAND, IrType::U8, mode.0, mask.0)?;
+        let general = u32::from(if first.entry.general { dict::MODE_GENERAL } else { 0 });
+        let expected = ir_ok(rec.ir().k32(IrType::U8, general))?;
+        rec.guard(IrOp::EQ, layout, expected)?;
+        let last = places.iter().filter(|place| same(place)).map(|place| place.entry.index).max();
+        let len = rec.emit(IrOp::FLOAD, IrType::I64, dict.0, Field::DictEntriesLen as u16)?;
+        let last = ki64(rec, i64::try_from(last.unwrap_or(0)).map_err(|_| Abort("entry index"))?)?;
+        rec.guard(IrOp::ULT, last, len)?;
+        let storage = rec.emit(IrOp::FLOAD, IrType::PTR, dict.0, Field::DictEntries as u16)?;
+        for (index, place) in places.iter().enumerate().skip(at) {
+            if checked[index] || !same(place) {
+                continue;
+            }
+            checked[index] = true;
+            let word = ki64(rec, i64::try_from(place.entry.key_word).map_err(|_| Abort("entry index"))?)?;
+            let address = aref(rec, storage, word)?;
+            let key = rec.emit(IrOp::ALOAD, IrType::VAL, address.0, 0)?;
+            // The key is a constant of the trace (rooted), compared by its boxed bits with
+            // the `val` word loaded.
+            rec.kobj(place.entry.key)?;
+            let expected = kval(rec, place.entry.key)?;
+            rec.guard(IrOp::EQ, key, expected)?;
+        }
+    }
+    Ok(())
 }
 
 /// Guards that the dict constant `dict` (the dict `mapping`) has keys version `version`:
@@ -696,7 +786,14 @@ fn emit_load(
             let expected = rec.kobj(module)?;
             rec.guard(IrOp::EQ, object, expected)?;
             let dict = rec.kobj(namespace.value(runtime(rec)))?;
-            guard_keys_version(rec, dict, Some(namespace), keys)?;
+            if namespace.has_embedded_table() {
+                // SAFETY: a module plan is made at the namespace's current keys version
+                // (`keys`), so `index` is a live entry of its current storage.
+                let slot = unsafe { dict::value_slot(namespace, index) };
+                guard_entry_layout(rec, dict, Some(namespace), keys, slot)?;
+            } else {
+                guard_keys_version(rec, dict, Some(namespace), keys)?;
+            }
             versioned_slot(rec, namespace, dict, index)
         }
     }
@@ -1012,7 +1109,11 @@ fn guard_inline(rec: &mut Recorder, aux: IrRef, instance: Gc<Instance>, index: u
 pub(super) fn js_symbol(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
     let object = rec.value(insn.b);
     let Some((version, index)) = vm::js_runtime::inline_symbol_slot(runtime(rec), object, rec.value(insn.c)) else {
-        return if insn.op == Op::JS_SET_ELEM { js_symbol_add(rec, insn) } else { Ok(false) };
+        return if insn.op == Op::JS_SET_ELEM {
+            Ok(js_symbol_add(rec, insn)? || js_symbol_store(rec, insn)?)
+        } else {
+            js_symbol_miss(rec, insn)
+        };
     };
     let Some(receiver) = heap_ref(rec, insn.b)? else { return Ok(false) };
     guard_shape(rec, receiver, object, version)?;
@@ -1049,10 +1150,32 @@ fn js_symbol_add(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
     if used != index || runtime(rec).is_lazy_import(rec.value(insn.a)) {
         return Ok(false);
     }
-    let instance = Gc::<Instance>::downcast(object).expect("an inline symbol pair belongs to an instance");
     let Some(receiver) = heap_ref(rec, insn.b)? else { return Ok(false) };
     let operand = value_ref(rec, insn.c)?;
     let value = value_ref(rec, insn.a)?;
+    let (observed_aux, expected) = guard_symbol_absent(rec, receiver, operand, (object, key), version)?;
+    let lit = u16::try_from(index).map_err(|_| Abort("inline index out of range"))?;
+    let key_slot = rec.emit(IrOp::IREF, IrType::PTR, receiver.0, lit)?;
+    let value_slot = rec.emit(IrOp::IREF, IrType::PTR, receiver.0, lit + 1)?;
+    // The pair first, then the count that makes the collector trace it.
+    rec.emit(IrOp::ISTORE, IrType::NIL, key_slot.0, expected.0)?;
+    rec.emit(IrOp::ISTORE, IrType::NIL, value_slot.0, value.0)?;
+    let next = k32(rec, instance::aux_with_used(observed_aux, index + 2))?;
+    let field = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::HdrAux as u16)?;
+    rec.emit(IrOp::FSTORE, IrType::NIL, field.0, next.0)?;
+    rec.emit(IrOp::OBAR, IrType::NIL, receiver.0, 0)?;
+    Ok(true)
+}
+
+/// The proof that the JS class instance `receiver` (seen as `object`) holds no own pair of
+/// the ordinary symbol `key` (in `operand`), under the class version `version` the caller's
+/// `vm::js_runtime` plan returned: the symbol's identity, the class guard, the exact header
+/// word (inline count, limit and capacity: a new pair or a dict changes it) and each present
+/// pair's key slot holding another symbol. The observed header word and the boxed symbol.
+fn guard_symbol_absent(
+    rec: &mut Recorder, receiver: IrRef, operand: IrRef, (object, key): (Value, Value), version: u32,
+) -> RecResult<(u32, IrRef)> {
+    let instance = Gc::<Instance>::downcast(object).expect("an inline symbol pair belongs to an instance");
     // The plan holds for this ordinary symbol only, not for a string or `@@iterator`.
     let constant = super::calls::guard_identity(rec, operand, key)?;
     guard_shape(rec, receiver, object, version)?;
@@ -1066,16 +1189,162 @@ fn js_symbol_add(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
         let other = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
         rec.guard(IrOp::NE, other, expected)?;
     }
-    let lit = u16::try_from(index).map_err(|_| Abort("inline index out of range"))?;
-    let key_slot = rec.emit(IrOp::IREF, IrType::PTR, receiver.0, lit)?;
-    let value_slot = rec.emit(IrOp::IREF, IrType::PTR, receiver.0, lit + 1)?;
-    // The pair first, then the count that makes the collector trace it.
-    rec.emit(IrOp::ISTORE, IrType::NIL, key_slot.0, expected.0)?;
-    rec.emit(IrOp::ISTORE, IrType::NIL, value_slot.0, value.0)?;
-    let next = k32(rec, instance::aux_with_used(observed_aux, index + 2))?;
-    let field = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::HdrAux as u16)?;
-    rec.emit(IrOp::FSTORE, IrType::NIL, field.0, next.0)?;
-    rec.emit(IrOp::OBAR, IrType::NIL, receiver.0, 0)?;
+    Ok((observed_aux, expected))
+}
+
+/// `R[B][sym] = R[A]` on a JS class instance where neither an inline overwrite nor a
+/// gap-free inline append applies (its properties live in its dict, or a new pair does not
+/// fit inline): the class and its version, which pin `vm::js_runtime::instance_symbol_store_plan`
+/// (no descriptor on the class side decides the store), the symbol's identity, then
+/// `js_symbol_store`, which writes the receiver's own storage and declines (`MISSING`, guarded)
+/// a receiver whose dict carries descriptor metadata.
+fn js_symbol_store(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
+    let object = rec.value(insn.b);
+    let key = rec.value(insn.c);
+    let Some(version) = vm::js_runtime::instance_symbol_store_plan(runtime(rec), object, key) else {
+        return Ok(false);
+    };
+    if runtime(rec).is_lazy_import(rec.value(insn.a)) {
+        return Ok(false);
+    }
+    let Some(receiver) = heap_ref(rec, insn.b)? else { return Ok(false) };
+    let operand = value_ref(rec, insn.c)?;
+    let value = value_ref(rec, insn.a)?;
+    guard_shape(rec, receiver, object, version)?;
+    let constant = super::calls::guard_identity(rec, operand, key)?;
+    let symbol = rec.boxed(constant)?;
+    let done = helpers::call(rec, helpers::members::JS_SYMBOL_STORE, &[receiver, symbol, value])?;
+    rec.guard_accepted(done)?;
+    Ok(true)
+}
+
+/// `R[A] = R[B][sym]` of an ordinary symbol a JS class instance lacks (`node[kCache]` before
+/// the first store): `undefined`, as `vm::js_runtime::inline_symbol_miss` proves it, with the
+/// receiver's own absence guarded ([`guard_symbol_absent`]) and `Object.prototype`'s pinned
+/// by its keys version. A receiver whose inline storage was retired reads its dict instead
+/// ([`js_symbol_dict`]).
+fn js_symbol_miss(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
+    let object = rec.value(insn.b);
+    let key = rec.value(insn.c);
+    if let Some(version) = vm::js_runtime::inline_symbol_miss(runtime_mut(rec), object, key) {
+        let Some(root) = absent_from_object_proto(rec, key) else { return Ok(false) };
+        let Some(receiver) = heap_ref(rec, insn.b)? else { return Ok(false) };
+        let operand = value_ref(rec, insn.c)?;
+        guard_symbol_absent(rec, receiver, operand, (object, key), version)?;
+        guard_object_proto(rec, root)?;
+        let undefined = rec.kval(Value::UNDEFINED)?;
+        rec.set(insn.a, undefined);
+        return Ok(true);
+    }
+    js_symbol_dict(rec, insn)
+}
+
+/// `R[A] = R[B][sym]` of an ordinary symbol on a JS class instance whose properties live in
+/// its materialized dict (a symbol stored past the inline limit retires inline storage), as
+/// `vm::js_runtime::instance_symbol_dict` trains it: the class and its version, the live dict
+/// read in place, then `js_dict_symbol` on it, which reads the entry or (for a miss proven on
+/// the class side, `Object.prototype` pinned by its keys version) `undefined`, and declines
+/// with `MISSING` otherwise (a receiver still inline, an accessor).
+fn js_symbol_dict(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
+    let object = rec.value(insn.b);
+    let key = rec.value(insn.c);
+    let Some((version, found)) = vm::js_runtime::instance_symbol_dict(runtime_mut(rec), object, key) else {
+        return Ok(false);
+    };
+    let root = if found {
+        None
+    } else {
+        let Some(root) = absent_from_object_proto(rec, key) else { return Ok(false) };
+        Some(root)
+    };
+    let operand = value_ref(rec, insn.c)?;
+    let Some((live, _)) = native_slot(rec, insn.b, object)? else { return Ok(false) };
+    let Some(receiver) = heap_ref(rec, insn.b)? else { return Ok(false) };
+    guard_shape(rec, receiver, object, version)?;
+    let constant = super::calls::guard_identity(rec, operand, key)?;
+    let symbol = rec.boxed(constant)?;
+    if let Some(root) = root {
+        guard_object_proto(rec, root)?;
+    }
+    if found
+        && let Some(map) = Gc::<Dict>::exact(objects::instance::field(
+            runtime(rec), object, u32::from(runtime(rec).type_of(object).layout().dict_field),
+        ))
+        && let Some(value) = symbol_entry(rec, map, live, key)?
+    {
+        rec.set(insn.a, value);
+        return Ok(true);
+    }
+    let miss = ki64(rec, i64::from(!found))?;
+    let value = helpers::call(rec, helpers::members::JS_DICT_SYMBOL, &[live, symbol, miss])?;
+    rec.guard_accepted(value)?;
+    rec.set(insn.a, value);
+    Ok(true)
+}
+
+/// The own data value of the constant symbol `key` (its identity guarded by the caller) in the
+/// dict `live` (`map` now, which holds it), probed in the trace with the symbol's identity hash
+/// ([`dict::symbol_probe_layout`]) under the guards that `live` is an exact dict without
+/// descriptor metadata (which could make the entry an accessor). `None`, the guards possibly
+/// emitted, when the table cannot be probed so (a compact literal layout, a collision).
+pub(super) fn symbol_entry(rec: &mut Recorder, map: Gc<Dict>, live: IrRef, key: Value) -> RecResult<Option<IrRef>> {
+    if dict::metadata(map).is_some() || map.shape.get() != 0 {
+        return Ok(None);
+    }
+    let receiver = slice_typed(rec, live, IrType::DICT)?;
+    guard_plain_js_dict(rec, receiver)?;
+    match js_own_probe(rec, map, receiver, key, None, false)? {
+        Some((at, _, observed)) => dict_entry_load(rec, at, observed).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// `Object.prototype` with its keys version when it lacks `key` and that version can pin it.
+fn absent_from_object_proto(rec: &Recorder, key: Value) -> Option<(Gc<Dict>, u32)> {
+    // SAFETY: recorded frames always belong to this runtime's live VM.
+    let root = vm::js_runtime::object_proto(unsafe { vm::VmThread::from_rt_ref(runtime(rec)) });
+    let root = Gc::<Dict>::exact(root)?;
+    let keys = objects::dict::keys_version(runtime_mut(rec), root);
+    (keys != 0 && objects::dict::lookup_fast(runtime(rec), root, key) == Some(None)).then_some((root, keys))
+}
+
+/// Guards `Object.prototype`'s keys version ([`absent_from_object_proto`]).
+fn guard_object_proto(rec: &mut Recorder, (root, keys): (Gc<Dict>, u32)) -> RecResult<()> {
+    let base = rec.kobj(root.value(runtime(rec)))?;
+    guard_keys_version(rec, base, Some(root), keys)
+}
+
+/// `R[A] = R[B].lastIndex` (`JS_GET_PROP`) or `R[B].lastIndex = R[A]` (`JS_SET_PROP`) of a
+/// plain `RegExp` whose `lastIndex` still lives in its trailing field
+/// (`vm::js_runtime::regexp_last_index_slot`): the exact class, the field's address and the
+/// guard that it is bound (a property dict that took `lastIndex` over leaves it `UNBOUND`),
+/// then the load, or the store and its barrier. `false` (nothing emitted) otherwise, and for a
+/// receiver this trace allocated, whose trailing fields the sink pass replays.
+pub(super) fn regexp_last_index(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bool> {
+    let object = rec.value(insn.b);
+    let rt = runtime(rec);
+    let Some(field) = vm::js_runtime::regexp_last_index_slot(rt, object, name) else { return Ok(false) };
+    let Some(capacity) = instance_fields(rt, object, field) else { return Ok(false) };
+    let store = insn.op == Op::JS_SET_PROP;
+    if store && rt.is_lazy_import(rec.value(insn.a)) {
+        return Ok(false);
+    }
+    let Some(receiver) = heap_ref(rec, insn.b)? else { return Ok(false) };
+    if !receiver.is_const() && rec.ir().op(receiver) == IrOp::NEWOBJ {
+        return Ok(false);
+    }
+    guard_type_is(rec, receiver, rt.type_of(object))?;
+    let at = field_ref(rec, receiver, capacity, field)?;
+    let current = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+    let unbound = rec.kval(Value::UNBOUND)?;
+    rec.guard(IrOp::NE, current, unbound)?;
+    if store {
+        let value = value_ref(rec, insn.a)?;
+        rec.emit(IrOp::ISTORE, IrType::NIL, at.0, value.0)?;
+        rec.emit(IrOp::OBAR, IrType::NIL, receiver.0, 0)?;
+    } else {
+        rec.set(insn.a, current);
+    }
     Ok(true)
 }
 
@@ -2288,6 +2557,29 @@ pub(super) fn dense_list_item(rec: &mut Recorder, items: IrRef, key: Key, len: u
     rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)
 }
 
+/// The guards that `key` names no position of the list `items` under the negative-index
+/// rule (`Array.prototype.at` of an empty array, or past either end), so the read gives
+/// `undefined` without looking at an element.
+pub(super) fn list_index_misses(rec: &mut Recorder, items: IrRef, key: Key) -> RecResult<()> {
+    let len = seq_len(rec, Seq::List, items)?;
+    let zero = ki64(rec, 0)?;
+    let (raw, negative) = match key {
+        Key::Slot { key, negative } => {
+            let mode = conv_mode(IrType::INT, IrType::I64);
+            let raw = rec.emit(IrOp::CONV, IrType::I64, key.0, mode)?;
+            rec.guard(if negative { IrOp::LT } else { IrOp::GE }, raw, zero)?;
+            (raw, negative)
+        }
+        Key::Const(key) => (ki64(rec, key)?, key < 0),
+    };
+    if negative {
+        let index = rec.emit(IrOp::ADD, IrType::I64, raw.0, len.0)?;
+        rec.guard(IrOp::LT, index, zero)
+    } else {
+        rec.guard(IrOp::GE, raw, len)
+    }
+}
+
 fn checked_index(rec: &mut Recorder, len: IrRef, key: Key, len_now: usize) -> RecResult<IrRef> {
     let index = match key {
         Key::Slot { key, negative } => {
@@ -2565,7 +2857,7 @@ fn key_operand(rec: &mut Recorder, insn: &Insn, key: Value, constant: bool) -> R
 }
 
 /// Load the cached one-character string for an in-range index into an inline Latin-1 str.
-pub(super) fn latin1_str_item(rec: &mut Recorder, receiver: IrRef, key: Key) -> RecResult<IrRef> {
+pub(super) fn latin1_str_item(rec: &mut Recorder, receiver: IrRef, key: Key, inline: bool) -> RecResult<IrRef> {
     let len = rec.emit(
         IrOp::FLOAD,
         IrType::I64,
@@ -2590,15 +2882,37 @@ pub(super) fn latin1_str_item(rec: &mut Recorder, receiver: IrRef, key: Key) -> 
         // An index that changes sign fails the unsigned bounds guard in `latin1_item_at`.
         raw
     };
-    latin1_item_at(rec, receiver, len, index)
+    latin1_item_at(rec, receiver, len, index, inline)
 }
 
-/// An inline Latin-1 character at a physical (non-Python) index.
+/// The address of the canonical units of the str `source`, whose storage kind a guard on
+/// its state's [`Str::PREFIX_FLAG`] proved (`inline` when clear, see [`storage_bits`]):
+/// inline at `StrData`, or out of line (an append-buffer prefix or a shared slice) at the
+/// immutable pointer in the descriptor there.
+pub(in crate::record) fn str_units(rec: &mut Recorder, source: IrRef, inline: bool) -> RecResult<IrRef> {
+    let data = rec.emit(IrOp::FREF, IrType::PTR, source.0, Field::StrData as u16)?;
+    if inline {
+        return Ok(data);
+    }
+    let offset = ki64(rec, Str::PREFIX_UNITS_OFFSET as i64)?;
+    let slot = rec.emit(IrOp::ADD, IrType::PTR, data.0, offset.0)?;
+    rec.emit(IrOp::XLOAD, IrType::PTR, slot.0, 3 | XLOAD_READONLY)
+}
+
+/// The value the [`Str::PREFIX_FLAG`] bit of a guarded state word must have for an
+/// observed storage kind, `inline` or out of line ([`str_units`]).
+pub(in crate::record) const fn storage_bits(inline: bool) -> i64 {
+    if inline { 0 } else { Str::PREFIX_FLAG as i64 }
+}
+
+/// A Latin-1 character at a physical (non-Python) index, of a str whose storage kind is
+/// the observed one (`inline`, guarded).
 pub(super) fn latin1_item_at(
     rec: &mut Recorder,
     receiver: IrRef,
     len: IrRef,
     index: IrRef,
+    inline: bool,
 ) -> RecResult<IrRef> {
     rec.guard(IrOp::ABC, len, index)?;
     let state = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::StrState as u16)?;
@@ -2610,9 +2924,9 @@ pub(super) fn latin1_item_at(
     )?;
     let mask = ki64(rec, i64::from(6 | Str::PREFIX_FLAG))?;
     let indirect_or_wide = rec.emit(IrOp::BAND, IrType::I64, state.0, mask.0)?;
-    let zero = ki64(rec, 0)?;
-    rec.guard(IrOp::EQ, indirect_or_wide, zero)?;
-    let data = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::StrData as u16)?;
+    let expected = ki64(rec, storage_bits(inline))?;
+    rec.guard(IrOp::EQ, indirect_or_wide, expected)?;
+    let data = str_units(rec, receiver, inline)?;
     let at = rec.emit(IrOp::ADD, IrType::PTR, data.0, index.0)?;
     let unit = rec.emit(IrOp::XLOAD, IrType::U8, at.0, XLOAD_READONLY)?;
     let unit = rec.emit(
@@ -2677,13 +2991,10 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         && key.is_int()
     {
         let len = objects::string::len(text);
-        if text.has_inline_units()
-            && objects::string::unit_width(text) == 1
-            && position(key.as_int(), len).is_some()
-        {
+        if objects::string::unit_width(text) == 1 && position(key.as_int(), len).is_some() {
             let receiver = rec.get(insn.b)?;
             let key = int_key(rec, insn, key, constant)?;
-            let value = latin1_str_item(rec, receiver, key)?;
+            let value = latin1_str_item(rec, receiver, key, text.has_inline_units())?;
             rec.set(insn.a, value);
             return Ok(());
         }
@@ -3442,7 +3753,7 @@ pub(super) fn js_collection_probe(
     };
     let key_now = rec.value(key_slot);
     let Some(probe) = leaf.collection_probe(runtime(rec), receiver.1, key_now) else {
-        return Ok(None);
+        return js_hinted_text(rec, leaf, receiver, key_slot);
     };
     let delete = matches!(leaf, JsLeaf::MapDelete | JsLeaf::SetDelete);
     let append = matches!(leaf, JsLeaf::MapSet | JsLeaf::SetAdd) && !probe.hit;
@@ -3502,6 +3813,9 @@ pub(super) fn js_collection_probe(
             let expected = if int_key { IrType::INT } else { super::value_type(key_now) };
             if rec.ty(key).base() != expected {
                 return Ok(None);
+            }
+            if expected == IrType::OBJ {
+                guard_not_bigint(rec, key)?;
             }
             (Some(key), Some(rec.boxed(key)?), None)
         }
@@ -3619,12 +3933,62 @@ pub(super) fn js_collection_probe(
     Ok(Some(object))
 }
 
+/// `get`/`has` of a string key the table's hint answers (`JsLeaf::hinted_text`): a key built
+/// afresh for each lookup (a template literal), whose hash is not cached, or a distinct copy
+/// of the stored key, which the hash-decided probe leaves to the helper. The trace reads the
+/// hinted entry, guards its key a string equal to the query by content ([`str_equal`], inline
+/// for short Latin-1 keys), and reads its value. Another hint or a changed entry leaves the
+/// trace, whose side trace takes the helper.
+fn js_hinted_text(
+    rec: &mut Recorder,
+    leaf: JsLeaf,
+    receiver: (Option<usize>, Value),
+    key_slot: usize,
+) -> RecResult<Option<IrRef>> {
+    let key_now = rec.value(key_slot);
+    let Some(stored_now) = leaf.hinted_text(runtime(rec), receiver.1, key_now) else {
+        return Ok(None);
+    };
+    let query = rec.get(key_slot)?;
+    if !matches!(rec.ty(query).base(), IrType::STR | IrType::VAL) {
+        return Ok(None);
+    }
+    let query = slice_typed(rec, query, IrType::STR)?;
+    let storage = js_table(rec, leaf, receiver)?;
+    let header = rec.emit(IrOp::FREF, IrType::PTR, storage.0, Field::HdrType as u16)?;
+    let at = js_probe_address(rec, header, JsLeaf::TABLE_HINT_POS_OFFSET)?;
+    // Width code 2: a `u32`.
+    let pos = rec.emit(IrOp::XLOAD, IrType::U32, at.0, 2)?;
+    let none = ir_ok(rec.ir().k32(IrType::U32, JsLeaf::TABLE_NO_HINT))?;
+    rec.guard(IrOp::NE, pos, none)?;
+    let pos = rec.emit(IrOp::CONV, IrType::I64, pos.0, conv_mode(IrType::U32, IrType::I64))?;
+    let entries = js_probe_load(rec, header, JsLeaf::TABLE_ENTRIES_OFFSET, IrType::PTR)?;
+    let [stride, key_offset, value_offset, _] = JsLeaf::ITERATOR_ENTRY_LAYOUT;
+    let stride = ki64(rec, stride)?;
+    let offset = rec.emit(IrOp::MUL, IrType::I64, pos.0, stride.0)?;
+    let entry = rec.emit(IrOp::ADD, IrType::PTR, entries.0, offset.0)?;
+    let at = js_probe_address(rec, entry, key_offset)?;
+    let stored = rec.emit(IrOp::XLOAD, IrType::VAL, at.0, XLOAD_VALUE | XLOAD_WORD)?;
+    let stored = rec.emit(IrOp::UNBOX, IrType::STR.guarded(), stored.0, 0)?;
+    let [x, y] = str_equal(rec, (stored, stored_now), (query, key_now))?;
+    rec.guard(IrOp::EQ, x, y)?;
+    if leaf != JsLeaf::MapGet {
+        return rec.constant(Value::TRUE).map(Some);
+    }
+    let at = js_probe_address(rec, entry, value_offset)?;
+    rec.emit(IrOp::XLOAD, IrType::VAL, at.0, XLOAD_VALUE | XLOAD_WORD).map(Some)
+}
+
 /// The key in register `slot` (whose value is `now`) in its table form: a `flt` whose value
 /// is an int now becomes that int (guarded integral and in range, `-0` as `0`, as
 /// SameValueZero normalizes it), and one that is a nonintegral float now stays one, guarded
 /// neither NaN nor integral (an integral float, an infinity included, is another key form).
 fn js_probe_number(rec: &mut Recorder, slot: usize, now: Value, int_key: bool) -> RecResult<IrRef> {
-    let key = rec.get(slot)?;
+    let mut key = rec.get(slot)?;
+    if rec.ty(key).base() == IrType::VAL {
+        // A key loaded untyped (an array item, a property) is guarded to its observed kind.
+        key = slice_typed(rec, key, super::value_type(now))?;
+    }
     if rec.ty(key).base() != IrType::FLT {
         return Ok(key);
     }
@@ -3638,6 +4002,18 @@ fn js_probe_number(rec: &mut Recorder, slot: usize, now: Value, int_key: bool) -
         rec.guard(IrOp::NE, key, truncated)?;
     }
     Ok(key)
+}
+
+/// Guards that the `obj` key `key` is no `BigInt` (nor an `int` subclass instance): its
+/// header's immutable kind. Any other `obj` is the same table key only as itself, so its
+/// boxed bits are its hash input and bit equality decides the probe.
+fn guard_not_bigint(rec: &mut Recorder, key: IrRef) -> RecResult<()> {
+    let header = rec.emit(IrOp::FREF, IrType::PTR, key.0, Field::HdrType as u16)?;
+    let offset = ki64(rec, GcHeader::KIND_OFFSET as i64)?;
+    let at = rec.emit(IrOp::ADD, IrType::PTR, header.0, offset.0)?;
+    let kind = rec.emit(IrOp::XLOAD, IrType::U8, at.0, XLOAD_READONLY)?;
+    let bigint = ir_ok(rec.ir().k32(IrType::U8, abi::ObjKind::BigInt as u32))?;
+    rec.guard(IrOp::NE, kind, bigint)
 }
 
 /// Guards that the table entry at `entry`, the first with a word-sized `BigInt` query's hash,
@@ -3766,7 +4142,15 @@ fn emit_dict_probe(
     } else {
         dict
     };
+    // A JS symbol hashes by identity: the trace probes the constant key with its hash.
+    let mut symbol_hash = None;
     let shape = if detached_table { dict::detached_named_probe_layout(table, key) }
+        else if key.is_obj() && dict.shape.get() == 0 {
+            dict::symbol_probe_layout(runtime(rec), table, key).map(|(mode, slots, previous, hash)| {
+                symbol_hash = Some(hash);
+                (mode, slots, previous)
+            })
+        }
         else { dict::identity_probe_layout(table, key) };
     let Some((mode, slots, previous)) = shape else {
         return Ok(None);
@@ -3782,12 +4166,18 @@ fn emit_dict_probe(
         return Ok(None);
     }
     let key_ref = key_ref(rec)?;
+    if symbol_hash.is_some() && !key_ref.is_const() {
+        // Only a constant symbol (its identity guarded) has the hash computed here.
+        return Ok(None);
+    }
     if key.is_bigint() && rec.ty(key_ref).base() == IrType::I64 && kind != DictProbeKind::Absent {
         // Re-boxing this SSA word cannot reproduce a stored heap key's identity.
         return Ok(None);
     }
     let minus_one = ki64(rec, -1)?;
-    let hash = if key.is_int() {
+    let hash = if let Some(hash) = symbol_hash {
+        ki64(rec, hash)?
+    } else if key.is_int() {
         rec.emit(
             IrOp::CONV,
             IrType::I64,
@@ -5639,11 +6029,26 @@ fn build_str_parts(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if !(0..insn.c).all(|index| rec.value(insn.b + index).is_str()) {
         return generic::callg(rec, insn);
     }
+    // A constant `""` part (a defaulted `${x ?? ""}`) adds nothing to the text.
     let mut parts = Vec::with_capacity(insn.c);
+    let mut slots = Vec::with_capacity(insn.c);
     for slot in insn.b..insn.b + insn.c {
-        parts.push(rec.get(slot)?);
+        let part = rec.get(slot)?;
+        if part.is_const() && Gc::<Str>::exact(rec.value(slot)).is_some_and(|text| objects::string::len(text) == 0) {
+            continue;
+        }
+        parts.push(part);
+        slots.push(slot);
     }
     let js = rec.code().has_flags(CodeFlags::JS);
+    if parts.is_empty() {
+        if js {
+            rec.end_run();
+        }
+        let empty = rec.kobj(runtime(rec).shared().consts.empty_str)?;
+        rec.set(insn.a, empty);
+        return Ok(());
+    }
     if let [only] = parts[..] {
         if js {
             rec.end_run();
@@ -5651,7 +6056,7 @@ fn build_str_parts(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         rec.set(insn.a, only);
         return Ok(());
     }
-    let plan = plan_parts(rec, insn, &parts, js)?;
+    let plan = plan_parts(rec, insn, (&parts, &slots), js)?;
     let formats = plan.iter().any(|part| matches!(part, PlanPart::Format(..)));
     if formats || parts.len() > 4 && parts.iter().any(|part| part.is_const()) {
         let text = build_planned(rec, &plan, js)?;
@@ -5715,11 +6120,15 @@ enum PlanPart {
 
 /// A field produced in the current pure run and used only by this template becomes its
 /// operand and format word. The run's snapshots predate any producer we drop.
-fn plan_parts(rec: &mut Recorder, insn: &Insn, parts: &[IrRef], js: bool) -> RecResult<Vec<PlanPart>> {
+fn plan_parts(
+    rec: &mut Recorder,
+    insn: &Insn,
+    (parts, slots): (&[IrRef], &[usize]),
+    js: bool,
+) -> RecResult<Vec<PlanPart>> {
     let start = rec.run_start();
     let mut plan = Vec::with_capacity(parts.len());
-    for (index, &part) in parts.iter().enumerate() {
-        let slot = insn.b + index;
+    for (&part, &slot) in parts.iter().zip(slots) {
         if part.is_const() {
             plan.push(PlanPart::Const(rec.value(slot)));
             continue;
@@ -5854,11 +6263,11 @@ fn fuse_js_field(
             dropped[..7].copy_from_slice(&[
                 part, call, IrRef(call.0 + 1), refusal, tail, fill.ref1(), width.ref1(),
             ]);
-            if let Some((number, conversion)) = js_int_conversion(ir, receiver, start) {
-                dropped[7..].copy_from_slice(&conversion);
-                if private(&dropped) {
+            if let Some((number, conversion, count)) = js_int_conversion(ir, receiver, start) {
+                dropped[7..7 + count].copy_from_slice(&conversion[..count]);
+                if private(&dropped[..7 + count]) {
                     let word = format::js_template_word(true, target, point, at_start)?;
-                    (number, word, dropped.len())
+                    (number, word, 7 + count)
                 } else {
                     let word = format::js_template_word(false, target, point, at_start)?;
                     (receiver, word, 7)
@@ -5868,10 +6277,10 @@ fn fuse_js_field(
                 (receiver, word, 7)
             }
         } else {
-            let (number, conversion) = js_int_conversion(ir, part, start)?;
-            dropped[..4].copy_from_slice(&conversion);
+            let (number, conversion, count) = js_int_conversion(ir, part, start)?;
+            dropped[..count].copy_from_slice(&conversion[..count]);
             let word = format::js_template_word(true, 0, u32::from(b' '), false)?;
-            (number, word, conversion.len())
+            (number, word, count)
         };
         if n == 7 && ir.ty(operand).base() != IrType::STR {
             return None;
@@ -5907,14 +6316,25 @@ fn js_string_call(ir: &IrBuf, part: IrRef, start: IrRef) -> Option<(IrRef, crate
         .then_some((call, called))
 }
 
-fn js_int_conversion(ir: &IrBuf, part: IrRef, start: IrRef) -> Option<(IrRef, [IrRef; 4])> {
+/// The int `ToString` converted for the template part `part` in the run from `start`, with
+/// the refs to drop for it and their count: the part, the call and its check, and the `BOX`
+/// that made its argument. A boxed value the int was unboxed from (a typed argument whose
+/// box `Recorder::boxed` reused) stays, and the run's own `UNBOX` of it is the int.
+fn js_int_conversion(ir: &IrBuf, part: IrRef, start: IrRef) -> Option<(IrRef, [IrRef; 4], usize)> {
     let (call, called) = js_string_call(ir, part, start)?;
     let boxed = called.ref1();
-    if called.op2 != helpers::JS_TO_STRING.0 || boxed < start || ir.op(boxed) != IrOp::BOX {
+    if called.op2 != helpers::JS_TO_STRING.0 {
         return None;
     }
-    let number = ir.ins(boxed).ref1();
-    (ir.ty(number).base() == IrType::INT).then_some((number, [part, call, IrRef(call.0 + 1), boxed]))
+    let check = IrRef(call.0 + 1);
+    if boxed >= start && ir.op(boxed) == IrOp::BOX {
+        let number = ir.ins(boxed).ref1();
+        return (ir.ty(number).base() == IrType::INT).then_some((number, [part, call, check, boxed], 4));
+    }
+    let number = (start.0..call.0).map(IrRef).find(|&r| {
+        ir.op(r) == IrOp::UNBOX && ir.ins(r).ref1() == boxed && ir.ty(r).base() == IrType::INT
+    })?;
+    Some((number, [part, call, check, check], 3))
 }
 
 fn js_field_private(
@@ -6155,6 +6575,7 @@ fn str_build(rec: &mut Recorder, parts: &[IrRef]) -> RecResult<IrRef> {
 /// For two Latin-1 table loads, compare their indices directly. The original string refs
 /// remain in the slot map for other consumers and for exits between the two producers.
 ///
+/// Against the constant empty str and a typed `str`: compare its length with zero.
 /// Against a constant one-character str below U+0100 (`c`) and a typed `str`: no call, compare
 /// `(length ^ 1) | (state & 6) | (unit0 ^ c)` with zero:
 /// a canonical str of one code point below U+0100 has width 1 (`state & 6 == 0`), and its
@@ -6182,6 +6603,17 @@ pub(super) fn str_equal(
             .and_then(objects::string::single_code_point)
             .filter(|&point| point < 256)
     };
+    // `s === ""`: the empty string is the only one of length 0.
+    let empty = |rec: &mut Recorder, r: IrRef, value: Value| {
+        r.is_const() && rec.ir().op(r) == IrOp::KOBJ && Gc::<Str>::exact(value).is_some_and(|text| objects::string::len(text) == 0)
+    };
+    let other = if empty(rec, b, vb) { Some(a) } else if empty(rec, a, va) { Some(b) } else { None };
+    if let Some(other) = other
+        && rec.ir().ty(other).base() == IrType::STR
+    {
+        let len = rec.emit(IrOp::FLOAD, IrType::I64, other.0, Field::StrLength as u16)?;
+        return Ok([len, ki64(rec, 0)?]);
+    }
     let single = match (constant(rec, b, vb), constant(rec, a, va)) {
         (Some(point), _) => Some((a, ua, point)),
         (None, Some(point)) => Some((b, ub, point)),
@@ -6541,7 +6973,10 @@ pub(super) fn new_tuple(rec: &mut Recorder, values: &[IrRef]) -> RecResult<IrRef
 
 /// `LIST_EXTEND A, D` (`R[A].extend(R[D])`: a list display or a `*` pack being built): an
 /// exact list extended by an exact list or tuple (no Python runs), both kinds guarded, through
-/// the `list_extend` helper; anything else through `CALLG`.
+/// the `list_extend` helper; anything else through `CALLG`. A list this trace made and nothing
+/// touched since, extended by a list or tuple of this trace's whose items it knows, becomes a
+/// new list of both their items in every slot holding it ([`fresh_list_items`]), so both may
+/// sink.
 pub(super) fn list_extend(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let source_slot = insn.d as usize;
     let source = rec.value(source_slot);
@@ -6552,6 +6987,15 @@ pub(super) fn list_extend(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     let target = rec.get(insn.a)?;
     let items = rec.get(source_slot)?;
+    if let Some(mut head) = fresh_list_items(rec, target)
+        && let Some(tail) = tuple_items(rec, items).or_else(|| fresh_list_items(rec, items))
+        && head.len() + tail.len() <= usize::from(u16::MAX)
+    {
+        head.extend(tail);
+        let joined = new_list(rec, &head)?;
+        rec.replace_held(target, joined);
+        return Ok(());
+    }
     let done = helpers::call(rec, helpers::LIST_EXTEND, &[target, items])?;
     let missing = kval(rec, Value::MISSING)?;
     rec.guard(IrOp::NE, done, missing)
@@ -6601,6 +7045,10 @@ pub(super) fn pack_items(
     };
     let receiver = rec.get(slot)?;
     if let Some(items) = tuple_items(rec, receiver) {
+        return Ok(Some(items));
+    }
+    // A list this trace made and nothing touched since (a spread call's argument list).
+    if let Some(items) = fresh_list_items(rec, receiver) {
         return Ok(Some(items));
     }
     let loaded_len = seq_len(rec, seq, receiver)?;
@@ -6714,6 +7162,58 @@ pub(super) fn tuple_items(rec: &mut Recorder, tuple: IrRef) -> Option<Vec<IrRef>
             .and_then(|raw| usize::try_from(raw).ok());
         if let Some(slot) = slot.filter(|&slot| slot < width) {
             items[slot] = Some(IrRef(store.op2));
+        }
+    }
+    items.into_iter().collect()
+}
+
+/// The items of `list` when it is a `NEWLIST` of this trace that no instruction has used
+/// since but its initialising stores ([`new_list`]): the values they wrote, in order; `None`
+/// for any other ref, or one read, written, passed or stored since (an operand that only
+/// looks like the ref counts as a use), or after a step that may run guest code over the
+/// frame (`CALLG`, a helper that runs Python), which reaches it through the frame's slots.
+pub(super) fn fresh_list_items(rec: &mut Recorder, list: IrRef) -> Option<Vec<IrRef>> {
+    let ir = rec.ir();
+    if list.is_const() || ir.op(list) != IrOp::NEWLIST {
+        return None;
+    }
+    let width = usize::from(ir.ins(list).op1);
+    let mut items = vec![None; width];
+    let mut buffers: Vec<u16> = Vec::new();
+    let mut addresses: Vec<(u16, usize)> = Vec::new();
+    for r in ir.inst_refs().filter(|&r| r > list) {
+        let ins = ir.ins(r);
+        let op = ir.op(r);
+        if op == IrOp::CALLG
+            || (op.is_call() && helpers::info(crate::ir::CallId(ins.op2)).effects.contains(crate::ir::Effects::PYTHON))
+        {
+            return None;
+        }
+        if op == IrOp::FLOAD && ins.op1 == list.0 && ins.op2 == Field::ListItems as u16 {
+            buffers.push(r.0);
+            continue;
+        }
+        if op == IrOp::AREF && buffers.contains(&ins.op1) {
+            let index = IrRef(ins.op2);
+            let slot = index
+                .is_const()
+                .then(|| ir.const_raw(index))
+                .flatten()
+                .and_then(|raw| usize::try_from(raw).ok())
+                .filter(|&slot| slot < width)?;
+            addresses.push((r.0, slot));
+            continue;
+        }
+        if op == IrOp::ASTORE
+            && let Some(&(_, slot)) = addresses.iter().find(|&&(address, _)| address == ins.op1)
+            && ins.op2 != list.0
+        {
+            items[slot] = Some(IrRef(ins.op2));
+            continue;
+        }
+        let uses = |r: u16| ins.op1 == r || ins.op2 == r;
+        if uses(list.0) || buffers.iter().any(|&b| uses(b)) || addresses.iter().any(|&(a, _)| uses(a)) {
+            return None;
         }
     }
     items.into_iter().collect()

@@ -7,7 +7,8 @@
 //! that changed once and stays): the recording closes then.
 
 use super::{RecResult, Recorder};
-use crate::ir::IrType;
+use crate::ir::ops::SLOAD_TYPECHECK;
+use crate::ir::{IrOp, IrType};
 use crate::opt::loop_::LoopError;
 
 /// Extra iterations a root loop recording follows past its header while the loop
@@ -21,18 +22,25 @@ impl Recorder {
     /// iterations were recorded and the header types differ from the previous attempt's, the
     /// IR and the snapshot state go back to before the attempt and the result is `false`: the
     /// recording goes on through the header for one more iteration. Otherwise the trace stays
-    /// plain (every recorded iteration, then the `POLL` exiting to the header).
+    /// plain (every recorded iteration, then the `POLL` exiting to the header), unless the
+    /// recording entered with a slot of a constant type (a bool, `null`) its iterations
+    /// changed and its anchor's last recording was not given up for that: then this one is
+    /// ([`super::UNSTABLE_ENTRY`]), and a later one starts from another iteration. A bool that
+    /// is true at one iteration's entry and false at every other one's (a flag a rare item
+    /// sets and the next iteration clears) otherwise leaves a trace that exits to the
+    /// interpreter at every iteration.
     ///
     /// # Errors
-    /// As [`Self::close`].
+    /// As [`Self::close`]; [`super::UNSTABLE_ENTRY`] as above.
     pub(super) fn close_root(&mut self) -> RecResult<bool> {
         let saved = (self.ir.clone(), self.pc, self.needsnap);
         self.close()?;
-        if self.loop_error != Some(LoopError::TypeInstability) || self.instunroll >= INSTUNROLL {
+        if self.loop_error != Some(LoopError::TypeInstability) {
             return Ok(true);
         }
         let types = self.header_types();
-        if types == self.unstable_types {
+        if self.instunroll >= INSTUNROLL || types == self.unstable_types {
+            self.unstable_entry(&types)?;
             return Ok(true);
         }
         (self.ir, self.pc, self.needsnap) = saved;
@@ -41,6 +49,31 @@ impl Recorder {
         self.plain = None;
         self.instunroll += 1;
         Ok(false)
+    }
+
+    /// [`super::UNSTABLE_ENTRY`] for a root loop that entered with a constant-typed slot whose
+    /// type at the header (`header`) is another, unless its anchor's last recording was given
+    /// up for that already.
+    fn unstable_entry(&self, header: &[(u32, IrType)]) -> RecResult<()> {
+        if !self.is_loop_root() {
+            return Ok(());
+        }
+        let kpri = |t: IrType| matches!(t.base(), IrType::NONE | IrType::FALSE | IrType::TRUE);
+        let changed = self.ir.inst_refs().any(|r| {
+            let ins = self.ir.ins(r);
+            ins.op() == IrOp::SLOAD
+                && ins.op2 & SLOAD_TYPECHECK != 0
+                && kpri(ins.t)
+                && header.iter().any(|&(slot, t)| slot == u32::from(ins.op1) && t.base() != ins.t.base())
+        });
+        if !changed {
+            return Ok(());
+        }
+        // SAFETY: the recording's thread is the running one, with its engine registered.
+        let vm = unsafe { vm::VmThread::from_thread_ref(self.st.th) };
+        let retried = unsafe { crate::engine::Engine::of(vm) }
+            .is_some_and(|engine| engine.last_abort(self.start.pc).is_some_and(|reason| reason.0 == super::UNSTABLE_ENTRY));
+        if retried { Ok(()) } else { Err(super::Abort(super::UNSTABLE_ENTRY)) }
     }
 
     /// The slot types of the loop snapshot (the IR's last snapshot, which a failed loop

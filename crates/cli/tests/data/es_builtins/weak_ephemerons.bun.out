@@ -1,0 +1,5 @@
+live keys keep values true,true,true,true
+dead keys free values true/true,true/true,false/false,false/false
+chain 3000 2999
+chain freed undefined
+private chain 4498500 2250000

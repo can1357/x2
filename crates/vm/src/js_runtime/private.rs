@@ -1,20 +1,34 @@
 //! Class private elements. Each class evaluation makes a private environment (a brand) for
-//! its instance names and another for its static names. A brand maps each receiver holding
-//! any of its elements, by identity and weakly, to that receiver's record: a private table
-//! with one slot per name in declaration order (the compiler resolves each reference to
-//! its slot), holding a field's value, a method's function or an accessor's descriptor,
-//! or [`ABSENT`] before the element is added. An instance with many private members thus
-//! costs one weak entry per class. Neither ordinary property lookup nor Proxy traps
-//! participate in this protocol, so any object can carry elements.
+//! its instance names and another for its static names. A receiver holds one element per
+//! name in declaration order (the compiler resolves each reference to its slot): a field's
+//! value, a method's function or an accessor's descriptor, or [`ABSENT`] before the element
+//! is added.
+//!
+//! **Own fields.** Once its class exists, an instance environment is bound to it
+//! (`JsPrivateOp::Bind`): the class's layout gains one hidden trailing field per name
+//! (`typeops::reserve_private_fields`), and every `Instance` of the class or of a subclass
+//! keeps its elements there, at the same indices. No descriptor names these fields, so
+//! reflection, enumeration and proxies never see them, and a frozen or non-extensible
+//! instance still takes new elements. An element is present exactly when its field is not
+//! [`ABSENT`], which is the brand check; interpreted, baseline and compiled code read and
+//! write the fields with the guards public instance fields use.
+//!
+//! **Records.** Every other receiver (a static environment's class, an object a base
+//! constructor returned, an array, a proxy, an instance whose class could not be bound)
+//! keeps its elements in a record, a private table the brand maps it to by identity and
+//! weakly. Neither ordinary property lookup nor Proxy traps participate in either protocol,
+//! so any object can carry elements. Whether a receiver uses fields depends on its type
+//! alone, so it never mixes the two.
 
 use core::cell::Cell;
 use abi::Value;
 use compiler::opflags::JsPrivateOp;
 use gc::Tracer;
+use objects::instance::{self, Instance};
 use objects::native::{self, NativeObject};
 use objects::string::Str;
 use objects::tuple::{self, Tuple};
-use objects::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, typeops};
+use objects::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, typeops};
 use compiler::CodeFlags;
 
 use crate::function::Function;
@@ -36,6 +50,12 @@ struct Brand {
     // The last descriptors defined per slot, a half pair (one function) and a full one:
     // a class evaluation installs the same immutable pair on every instance.
     accessors: Box<[[Cell<Value>; 2]]>,
+    /// The class whose instances (and its subclasses') keep this environment's elements in
+    /// fields of their own ([`own_fields`]); `None` until `JsPrivateOp::Bind`, and for static
+    /// environments and classes whose layout could not take the fields.
+    owner: Cell<Option<Gc<Type>>>,
+    /// The field holding slot 0 in `owner`'s instances.
+    first: Cell<u32>,
 }
 
 // SAFETY: all outgoing references are traced; the table itself has weak keys.
@@ -43,6 +63,9 @@ unsafe impl NativeObject for Brand {
     fn trace(&self, tracer: &mut Tracer) {
         tracer.value(self.names);
         tracer.value(self.entries);
+        if let Some(owner) = self.owner.get() {
+            tracer.object(owner.as_ptr());
+        }
         for accessor in self.accessors.iter().flatten() {
             tracer.value(accessor.get());
         }
@@ -90,6 +113,24 @@ pub fn is_helper(def: &MethodDef) -> bool {
     core::ptr::eq(def, &PRIVATE)
 }
 
+/// The field holding slot 0 of `brand`'s elements in `obj` when `obj` keeps them in fields
+/// of its own: an `Instance` of the class the brand is bound to or of one of its subclasses,
+/// whose layouts extend the class's. Every other receiver keeps them in a record.
+#[inline(always)]
+fn own_fields(brand: &Brand, obj: Value) -> Option<u32> {
+    let owner = brand.owner.get()?;
+    let instance = Gc::<Instance>::downcast(obj)?;
+    let ty = instance.ty();
+    let mut class = ty;
+    while class != owner {
+        class = class.base.get()?;
+    }
+    let first = brand.first.get();
+    // The bound class's layout has the fields; a subclass's extends it. Checked anyway:
+    // the fields are read without a bounds check.
+    (first as usize + brand.accessors.len() <= instance::trailing_fields(ty.layout())).then_some(first)
+}
+
 /// The record of `obj` in `brand`, if it has one. Only objects have records.
 #[inline(always)]
 fn record(brand: &Brand, obj: Value) -> Option<Gc<Tuple>> {
@@ -100,7 +141,28 @@ fn record(brand: &Brand, obj: Value) -> Option<Gc<Tuple>> {
 /// The element at `slot` of `obj` in `brand`, if `obj` has it.
 #[inline(always)]
 fn element(brand: &Brand, obj: Value, slot: usize) -> Option<Value> {
-    tuple::item_at(record(brand, obj)?, slot).filter(|value| *value != ABSENT)
+    if slot >= brand.accessors.len() {
+        return None;
+    }
+    let value = match own_fields(brand, obj) {
+        // SAFETY: `own_fields` checked that the instance has every field of the brand.
+        Some(first) => unsafe { instance::field_unchecked(obj, first + slot as u32) },
+        None => tuple::item_at(record(brand, obj)?, slot)?,
+    };
+    (value != ABSENT).then_some(value)
+}
+
+/// Stores `value` as the element at `slot` (below the brand's slot count) of `obj` in the
+/// brand `token`, in its field or in its record, made when `obj` has none.
+fn put(rt: &mut Rt, token: Value, obj: Value, slot: usize, value: Value) -> PyResult<()> {
+    let brand = native::get::<Brand>(&token).expect("a private brand");
+    if let Some(first) = own_fields(brand, obj) {
+        instance::set_field(rt, obj, first + slot as u32, value);
+        return Ok(());
+    }
+    let record = record_or_new(rt, token, obj)?;
+    tuple::set_private_item(rt, record, slot, value);
+    Ok(())
 }
 
 /// The record of `obj` in the brand `token`, made empty when `obj` has none.
@@ -117,12 +179,37 @@ fn record_or_new(rt: &mut Rt, token: Value, obj: Value) -> PyResult<Gc<Tuple>> {
 
 /// Adds `value` as the element at `slot` of `obj` in the brand `token`; whether `obj` lacked it.
 fn add(rt: &mut Rt, token: Value, obj: Value, slot: usize, value: Value) -> PyResult<bool> {
-    let record = record_or_new(rt, token, obj)?;
-    if tuple::item(record, slot) != ABSENT {
+    let brand = native::get::<Brand>(&token).expect("a private brand");
+    if element(brand, obj, slot).is_some() {
         return Ok(false);
     }
-    tuple::set_private_item(rt, record, slot, value);
+    put(rt, token, obj, slot, value)?;
     Ok(true)
+}
+
+/// The fields of `obj` holding the elements of the brand `token`, when `obj` keeps them in
+/// fields of its own: the first field and the number of elements. A trace guards the brand
+/// and the receiver's type, then reads and writes the fields as instance fields.
+pub fn trace_fields(obj: Value, token: Value) -> Option<(u32, usize)> {
+    let brand = native::get::<Brand>(&token)?;
+    Some((own_fields(brand, obj)?, brand.accessors.len()))
+}
+
+/// Binds the instance environment `token` to the class `class` it was made for, which has no
+/// instance yet: its instances and its subclasses' keep the elements in fields of their own.
+fn bind(rt: &mut Rt, token: Value, class: Value) {
+    let Some(brand) = native::get::<Brand>(&token) else { return };
+    let Some(ty) = Gc::<Type>::downcast(class) else { return };
+    if brand.owner.get().is_some() {
+        return;
+    }
+    let Ok(count) = u16::try_from(brand.accessors.len()) else { return };
+    let Some(first) = typeops::reserve_private_fields(ty, count) else { return };
+    if let Some(object) = objects::object_of(token) {
+        rt.barrier_object(object);
+    }
+    brand.owner.set(Some(ty));
+    brand.first.set(first);
 }
 
 /// For a data field or method of a brand whose only receiver is `obj`, the weak table, the offset of its inline
@@ -207,8 +294,14 @@ fn trace_write(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<Py
 /// whether it did.
 #[inline]
 fn write_field(rt: &Rt, brand: &Brand, obj: Value, slot: usize, value: Value) -> bool {
+    if element(brand, obj, slot).is_none() {
+        return false;
+    }
+    if let Some(first) = own_fields(brand, obj) {
+        instance::set_field(rt, obj, first + slot as u32, value);
+        return true;
+    }
     let Some(record) = record(brand, obj) else { return false };
-    if tuple::item_at(record, slot).is_none_or(|current| current == ABSENT) { return false; }
     tuple::set_private_item(rt, record, slot, value);
     true
 }
@@ -226,29 +319,36 @@ pub fn quick(args: &[Value]) -> Option<Value> {
 }
 
 /// The interpreter's answer to a cached `js_private` field store or field or method
-/// declaration needing no native call: the instruction's result once the immediate `value`
-/// is stored.
+/// declaration needing no native call: the instruction's result once `value` is stored.
 ///
 /// `args` is the call window (selector, receiver, brand, value). `None` for every other
-/// operation, a heap value (whose store may need the record's write barrier), a receiver
-/// without a record yet (a first declaration makes it) and a store to an absent element or
-/// a declaration of a present one (both raise).
+/// operation, a store to an absent element or a declaration of a present one (both raise),
+/// and for a receiver keeping its elements in a record: a heap value (whose store may need
+/// the record's write barrier) and a receiver without a record yet (a first declaration
+/// makes it). A receiver's own fields take any value behind the instance's barrier.
 #[inline]
 pub fn quick_write(rt: &Rt, args: &[Value]) -> Option<Value> {
     let &[selector, obj, token, value] = args else { return None };
-    if !selector.is_int() || value.is_heap() { return None; }
+    if !selector.is_int() { return None; }
     let (op, slot) = JsPrivateOp::decode(selector.as_int())?;
     let brand = native::get::<Brand>(&token)?;
-    match op {
-        JsPrivateOp::SetField => write_field(rt, brand, obj, slot, value).then_some(value),
-        JsPrivateOp::Field | JsPrivateOp::Method => {
-            let record = record(brand, obj)?;
-            if tuple::item_at(record, slot)? != ABSENT { return None; }
-            tuple::set_private_item(rt, record, slot, value);
-            Some(Value::UNDEFINED)
-        }
-        _ => None,
+    if slot >= brand.accessors.len() || !matches!(op, JsPrivateOp::SetField | JsPrivateOp::Field | JsPrivateOp::Method) {
+        return None;
     }
+    if let Some(first) = own_fields(brand, obj) {
+        let field = first + slot as u32;
+        // SAFETY: `own_fields` checked that the instance has every field of the brand.
+        let present = unsafe { instance::field_unchecked(obj, field) } != ABSENT;
+        if present != (op == JsPrivateOp::SetField) { return None; }
+        instance::set_field(rt, obj, field, value);
+        return Some(if present { value } else { Value::UNDEFINED });
+    }
+    if value.is_heap() { return None; }
+    let record = record(brand, obj)?;
+    let present = tuple::item_at(record, slot)? != ABSENT;
+    if present != (op == JsPrivateOp::SetField) { return None; }
+    tuple::set_private_item(rt, record, slot, value);
+    Some(if present { value } else { Value::UNDEFINED })
 }
 
 /// The getter a cached `js_private` read of a private accessor runs.
@@ -302,12 +402,17 @@ fn dispatch(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
         let accessors = (0..tuple::len(names)).map(|_| [Cell::new(Value::UNDEFINED), Cell::new(Value::UNDEFINED)]).collect();
         let ty = registered(rt, &BRAND_TYPE)?;
         let entries = weak_collections::new_sparse_map(rt)?;
-        return native::alloc(rt, ty, Brand { names: obj, entries, accessors });
+        let brand = Brand { names: obj, entries, accessors, owner: Cell::new(None), first: Cell::new(0) };
+        return native::alloc(rt, ty, brand);
     }
     let token = *args.get(2).ok_or_else(|| rt.raise(Exc::SystemError, "missing private brand"))?;
     let Some(brand) = native::get::<Brand>(&token).filter(|brand| slot < brand.accessors.len()) else {
         return Err(rt.raise(Exc::SystemError, "invalid private brand"));
     };
+    if op == JsPrivateOp::Bind {
+        bind(rt, token, obj);
+        return Ok(Value::UNDEFINED);
+    }
     let value = args.get(3).copied().unwrap_or(Value::UNDEFINED);
     if !is_js_object(obj) {
         return Err(type_error(rt, "Private members require an object receiver"));
@@ -374,23 +479,24 @@ fn dispatch(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
 /// Installs the accessor pair `data` as the element at `slot` of `obj`, sharing the brand's
 /// descriptor of the same pair.
 fn define_descriptor(rt: &mut Rt, token: Value, obj: Value, slot: usize, data: Accessor) -> PyResult<Value> {
-    let record = record_or_new(rt, token, obj)?;
     let brand = native::get::<Brand>(&token).expect("a private brand");
     let cache = &brand.accessors[slot][usize::from(!data.get.is_undefined() && !data.set.is_undefined())];
     let cached = cache.get();
     if let Some(&Accessor { get, set }) = native::get::<Accessor>(&cached)
         && get == data.get && set == data.set
     {
-        tuple::set_private_item(rt, record, slot, cached);
+        put(rt, token, obj, slot, cached)?;
         return Ok(Value::UNDEFINED);
     }
     let ty = registered(rt, &BRAND_TYPE)?;
-    abi::rooted(rt, 2, |rt, roots| {
-        roots.set(0, record.value(rt));
+    abi::rooted(rt, 3, |rt, roots| {
+        roots.set(0, obj);
+        roots.set(1, token);
         let descriptor = native::alloc(rt, ty, data)?;
-        roots.set(1, descriptor);
-        tuple::set_private_item(rt, record, slot, descriptor);
-        cache.set(descriptor);
+        roots.set(2, descriptor);
+        put(rt, token, obj, slot, descriptor)?;
+        let brand = native::get::<Brand>(&token).expect("a private brand");
+        brand.accessors[slot][usize::from(!data.get.is_undefined() && !data.set.is_undefined())].set(descriptor);
         if let Some(object) = objects::object_of(token) {
             rt.barrier_object(object);
         }

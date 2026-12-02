@@ -338,6 +338,12 @@ pub trait Backend {
 /// around it gets the full count; the trace's length bounds the total.
 pub const LOOP_UNROLL: u32 = 15;
 
+/// Back edges a side trace follows to the header of an untraced loop outside its root's
+/// loop before it stops there for that loop's own root trace (`Recorder::step`'s
+/// `short_untraced`): a loop of one or two passes per arrival through an exit is covered, a
+/// longer one gets its root trace.
+pub const OUTER_LOOP_UNROLL: u32 = 2;
+
 /// Most iterations of a small counted root loop the strip unroll records in one group.
 const STRIP_GROUP: usize = 4;
 /// Instructions a strip group may record before its last iteration starts.
@@ -396,6 +402,11 @@ pub const FUSED_HEADER: &str = "loop header fused into its ITER_NEXT";
 /// trace's exits record the rest of the outer body back to its anchor instead (one
 /// transition per outer iteration).
 pub const ENTERS_INNER_TRACE: &str = "outer loop runs into its inner loop's trace";
+
+/// A root loop recording that entered with a slot holding a constant-typed value (a bool,
+/// `null`) its iteration replaced (`record::unstable`): recorded once more, from another
+/// iteration, before the trace stays a plain one.
+pub const UNSTABLE_ENTRY: &str = "loop entered with a value its iterations change";
 
 /// Why a recording entering a code without live sets ends: the analysis refuses it, or it is
 /// too large for one (`compiler::MAX_SET_WORDS`). The engine gives such a start up at once.
@@ -582,6 +593,54 @@ enum ConstructorReturn {
     Python(IrRef),
     JavaScript(IrRef),
 }
+
+/// An inlined callee with loops of its own whose recording links to its entry trace `id`
+/// should its path reach a loop ([`Recorder::close_loop_link`]).
+struct LoopLink {
+    /// The frame count with the callee's frame pushed.
+    depth: usize,
+    id: u32,
+    /// The first IR ref and the slot map at the callee's `ENTER`.
+    point: Option<(IrRef, Vec<IrRef>)>,
+    /// The instruction before `point` then: the IR below `point` is still the one recorded
+    /// up to the callee's `ENTER` while it is unchanged (no rollback below `point` since).
+    before: Option<IrIns>,
+    /// The callee's frame (function, base slot, return pc): still the frame at `depth`.
+    frame: (Value, usize, u32),
+    /// The recording's instruction count at `point`: past [`LOOP_LINK_BUDGET`] more inside
+    /// the callee, the recording links instead.
+    count: u32,
+}
+
+/// A plain call made inside inlined frames by a recording that has no loop-frame call to end
+/// before (a side trace that starts inside inlined frames, [`Recorder::seed_frames`]): a
+/// failure deeper inside the callee (a loop it cannot record through, `new CodeRuns(src)`
+/// under `lexToNested`'s side traces) rolls back to the call and ends the trace there, the
+/// caller frames written back, so the interpreter makes the call
+/// ([`Recorder::close_before_call`]); without it the whole side trace was given up.
+struct CallPoint {
+    /// The frame count with the callee's frame pushed (at least 2: the caller is inlined).
+    depth: usize,
+    /// The caller's call instruction, which the interpreter executes again.
+    call_pc: u32,
+    /// The first IR ref and the slot map before the call pushed the callee's frame.
+    point: (IrRef, Vec<IrRef>),
+    /// The instruction before `point` then (as [`LoopLink::before`]).
+    before: Option<IrIns>,
+    /// The callee's frame (function, base slot, return pc): still the frame at `depth`.
+    frame: (Value, usize, u32),
+}
+
+/// Most instructions a recording follows inside a callee with loops and an entry trace
+/// ([`LoopLink`]) before it links to that entry trace instead: the early return of a cache
+/// check takes a few, while a long path through a large function only grows the trace
+/// (side traces of the Markdown table painter grew to 16 KB).
+pub const LOOP_LINK_BUDGET: u32 = 48;
+
+/// Most instructions a recording follows inside such callees in all ([`LOOP_LINK_BUDGET`]
+/// each): copies of an unrolled loop body that each inline one (a cold stitch trace through a
+/// 50-row paint loop grew to 600 exits and 32 KB) link once they add up past it.
+pub const LOOP_LINK_TOTAL: u32 = 4 * LOOP_LINK_BUDGET;
 
 /// An inlined frame while recording (LuaJIT's frame link in the slot map): the callee's
 /// header data, and the caller's state to restore when the callee returns.
@@ -786,6 +845,16 @@ pub struct Recorder {
     /// failure inside the callee rolls back to here and links to the callee's entry trace
     /// ([`Self::close_call`]).
     push_point: Option<(IrRef, Vec<IrRef>)>,
+    /// Inlined callees with loops of their own and a live entry trace, innermost last: a
+    /// failure inside one (its path reached a loop the trace cannot record through) rolls back
+    /// to its `ENTER` and links to its entry trace, as a call link made at the call would
+    /// have ([`Self::close_loop_link`]).
+    loop_links: Vec<LoopLink>,
+    /// Plain calls inside inlined frames without a loop-frame call, innermost last
+    /// ([`CallPoint`]).
+    call_points: Vec<CallPoint>,
+    /// Instructions recorded inside [`LoopLink`] callees so far ([`LOOP_LINK_TOTAL`]).
+    loop_link_spent: u32,
     /// For seeded generator bodies ([`Self::seed_generators`]): the word offsets at which the
     /// interpreter resumes the chain, level by level (each consuming instruction, then the
     /// innermost body's exit pc).
@@ -849,6 +918,10 @@ pub struct Recorder {
     parent_headers: Vec<(IrRef, Field, u64)>,
     /// Inline field identities proven across the direct edge, in the child trace's SSA.
     parent_children: Vec<(IrRef, u16, IrRef)>,
+    /// RegExp `exec` match arrays kept virtual (`NEWMATCH`), whose reads the recording takes
+    /// from the positions the search left until anything else uses the array
+    /// ([`js::regexp_match`]).
+    pub(crate) virtual_matches: Vec<js::regexp_match::VirtualMatch>,
     /// A side trace's loop-frame slots whose type its parent exit fixed (the exit writes them
     /// boxed as that type): their first loads need no type check. Dropped once the frame
     /// may have changed under the trace (a `CALLG`, a collecting publication).
@@ -972,6 +1045,10 @@ pub struct Recorder {
     /// The constant cells of `const` bindings whose contents the recording holds as
     /// constants (`crate::deps`): a loop root that calls compares them again.
     pinned_cells: Vec<(IrRef, Value)>,
+    /// The dict entries the recording loads under a layout dependency (`crate::deps`): a
+    /// loop root that calls checks each entry again ([`access::guard_entries_in_place`]), not
+    /// the dict's keys version, which a key appended elsewhere changes.
+    layout_slots: Vec<access::EntryPlace>,
     /// Instruction addresses whose native trace body refused at run time
     /// (`calls::may_trace_native`), shared by every recording of the engine.
     refused_natives: Rc<RefCell<HashSet<usize>>>,
@@ -1122,6 +1199,9 @@ impl Recorder {
             uprec: false,
             link_call: None,
             push_point: None,
+            loop_links: Vec::new(),
+            call_points: Vec::new(),
+            loop_link_spent: 0,
             chain: Vec::new(),
             chain_at: 0,
             passed_start: false,
@@ -1137,6 +1217,7 @@ impl Recorder {
             identity_guards: Vec::new(),
             parent_headers: Vec::new(),
             parent_children: Vec::new(),
+            virtual_matches: Vec::new(),
             parent_types: Vec::new(),
             stored: false,
             inner_group: None,
@@ -1203,6 +1284,7 @@ impl Recorder {
             deps_stale: false,
             view_bounds: false,
             pinned_cells: Vec::new(),
+            layout_slots: Vec::new(),
             refused_natives: Rc::default(),
             observing_handlers: Rc::default(),
         };
@@ -1221,9 +1303,13 @@ impl Recorder {
             Some(parent) => recorder.inherit(vm, parent)?,
             None => None,
         };
+        if inherited.is_some() {
+            recorder.rebind_inherited_functions();
+        }
         recorder.take_snapshot(snap_pc, 0)?;
         if let Some(inherited) = &inherited {
             recorder.inherited(inherited, snap_pc)?;
+            recorder.rebind_inherited_functions();
         }
         if fed {
             // Entered only while a native consumer feeds the generator.
@@ -1714,6 +1800,11 @@ impl Recorder {
         } else {
             op2
         };
+        if !self.virtual_matches.is_empty() {
+            // Any instruction that uses a virtual match array (a store into it, a call it
+            // reaches, a box that lets it escape) may change what its elements read later.
+            js::regexp_match::forget_used(self, op, op1, op2);
+        }
         if !self.parent_children.is_empty() {
             if !header::preserves(op) {
                 self.parent_children.clear();
@@ -1782,7 +1873,10 @@ impl Recorder {
                 .is_some_and(|info| info.effects.keeps_versions());
         if matches!(op, IrOp::CALLG | IrOp::CALLS)
             && !keeps
-            && (!self.dependencies.is_empty() || self.view_bounds || !self.pinned_cells.is_empty())
+            && (!self.dependencies.is_empty()
+                || self.view_bounds
+                || !self.pinned_cells.is_empty()
+                || !self.layout_slots.is_empty())
         {
             // Code the call runs may change what the trace depends on (not a helper that
             // stores only into sets or an iterator's state).
@@ -1807,6 +1901,13 @@ impl Recorder {
         let dependency = (constant, field, version);
         if !self.dependencies.contains(&dependency) {
             self.dependencies.push(dependency);
+        }
+    }
+
+    /// Notes that the recording loads the dict entry `place` under a layout dependency.
+    pub(crate) fn note_layout_slot(&mut self, place: access::EntryPlace) {
+        if !self.layout_slots.contains(&place) {
+            self.layout_slots.push(place);
         }
     }
 
@@ -1841,6 +1942,8 @@ impl Recorder {
             let expected = full(self.ir.k32(IrType::U32, version))?;
             self.guard(IrOp::EQ, loaded, expected)?;
         }
+        let layout_slots = self.layout_slots.clone();
+        access::guard_entries_in_place(self, &layout_slots)?;
         for (cell, value) in self.pinned_cells.clone() {
             let loaded = self.emit(IrOp::FLOAD, IrType::VAL, cell.0, Field::CellContents as u16)?;
             let expected = self.kval(value)?;
@@ -1997,6 +2100,16 @@ impl Recorder {
     /// How many slots of the slot map hold `r`.
     pub fn slots_holding(&self, r: IrRef) -> usize {
         self.slots.iter().filter(|&&slot| slot == r).count()
+    }
+
+    /// Makes every slot of the slot map holding `old` hold `new`: an object of this trace
+    /// that only slots refer to, replaced by an equal one the guest cannot tell apart.
+    pub(crate) fn replace_held(&mut self, old: IrRef, new: IrRef) {
+        for index in 0..self.slots.len() {
+            if self.slots[index] == old {
+                self.put(index, new);
+            }
+        }
     }
 
     /// True when `insn` keeps a pure run going: it writes only registers, from constants or
@@ -2902,6 +3015,17 @@ impl Recorder {
         if self.knobs.noinline {
             return Err(Abort("inlining switched off"));
         }
+        // A plain call of an inlined frame with no loop-frame call to end before: the state
+        // before the callee's frame, where a failure inside it can end the trace.
+        let call_point = (self.call_insn.is_none()
+            && !self.frames.is_empty()
+            && instance.is_none()
+            && matches!(insn.op, Op::CALL | Op::CALL_METHOD | Op::CALL_KW))
+        .then(|| {
+            let point = self.ir.nins();
+            let before = (point.0 > 0).then(|| self.ir.ins(IrRef(point.0 - 1)));
+            (point, self.slots.clone(), before)
+        });
         // A call inside inlined generator bodies (ADR 0117): an exit inside the callee pushes
         // the bodies as the running frames their consumers' resumes push, which an async
         // generator stepped through an `asend` awaitable (its resume protocol) and a consumer's
@@ -2996,11 +3120,17 @@ impl Recorder {
             // `CONT_FILTER` frame.
             return Err(Abort("call link in a context frame"));
         }
-        let link_call = if refused || active >= UPREC_DEPTH || has_loops {
+        // A callee with loops of its own is inlined along the path the call takes now (a
+        // method returning early, before its loop, as a cache check does); only when that path
+        // reaches one of its loops does the recording link to the callee's entry trace,
+        // which already leads into the loop's trace ([`Self::close_loop_link`]). A loop nest,
+        // which cannot end inside a callee, links at the call.
+        let link_call = if refused || active >= UPREC_DEPTH || (has_loops && self.start.nest) {
             self.entry_trace(callee.code())
         } else {
             None
         };
+        let loop_link = if link_call.is_none() && has_loops { self.entry_trace(callee.code()) } else { None };
         if refused && link_call.is_none() {
             return Err(Abort(if too_deep {
                 "call too deep"
@@ -3129,6 +3259,25 @@ impl Recorder {
         self.max_frames = self.max_frames.max(self.depth());
         self.uprec = (uprec && active >= UPREC_DEPTH) || link_call.is_some();
         self.link_call = link_call;
+        if let Some(id) = loop_link {
+            self.loop_links.push(LoopLink {
+                depth: self.frames.len(),
+                id,
+                point: None,
+                before: None,
+                frame: (function, base_slot, insn.next),
+                count: 0,
+            });
+        }
+        if let Some((point, slots, before)) = call_point {
+            self.call_points.push(CallPoint {
+                depth: self.frames.len(),
+                call_pc: insn.pc,
+                point: (point, slots),
+                before,
+                frame: (function, base_slot, insn.next),
+            });
+        }
         Ok(())
     }
 
@@ -3328,11 +3477,8 @@ impl Recorder {
         let Some((sets, row)) = js_local_row(self.prune_js_locals, &code, pc) else { return };
         let base = self.baseslot;
         if let Some(slots) = self.slots.get_mut(base..) {
-            for (slot, value) in slots.iter_mut().take(code.nlocals()).enumerate() {
-                if !sets.needs_input(row, slot as u32) {
-                    *value = IrRef::NONE_OPERAND;
-                }
-            }
+            let end = slots.len().min(code.nlocals());
+            sets.for_each_dead_input(row, end as u32, |slot| slots[slot as usize] = IrRef::NONE_OPERAND);
         }
     }
 
@@ -3807,6 +3953,46 @@ impl Recorder {
         // loop header instead of ending with a link there, which would write every live value
         // back for the continuation to load and guard again.
         let anchor = anchor && (backward || !self.continuation(vm, offset));
+        // A callee with an entry trace that is inlined only along a path that skips its loops
+        // ([`LoopLink`]) has its loops, and those of everything it calls, neither recorded nor
+        // unrolled: at the first back edge inside it, the recording links to its entry trace
+        // as the call would have. (Unrolling short loops of such callees, as `small_trip` and
+        // `inlined_short` would below, grew a cold stitch trace to 600 exits and 32 KB.)
+        // So is a long path through one (past [`LOOP_LINK_BUDGET`] instructions), and past
+        // [`LOOP_LINK_TOTAL`] instructions inside such callees in all.
+        // A back edge or loop header of the current frame: not its `ENTER` (offset 0), which a
+        // callee's first steps meet with `last` still the caller's call (or 0 again, at an
+        // entry trace's `JENTER` over it).
+        let loop_edge = offset != 0 && (backward || self.code.loops().contains(&offset));
+        // Except a loop the engine knows to be short (its recordings left it: one pass and a
+        // `return` from inside, blockTokens' `isBlankNewline(next)` on a text line), or the
+        // first [`OUTER_LOOP_UNROLL`] passes of a side, entry or continuation recording
+        // (`short_untraced`), which the recording unrolls within the budgets below: linking
+        // there ended the trace in the callee's entry trace, whose return left the rest of the
+        // caller's loop body (its continuation at a loop latch is never armed) to the
+        // interpreter.
+        let loop_edge = loop_edge
+            && !(backward
+                && ((self.side || self.entry || self.stitch) && self.unrolled_at(offset) < OUTER_LOOP_UNROLL
+                    // SAFETY: the recording's thread has its engine registered for its life.
+                    || unsafe { Engine::of(vm) }.is_some_and(|engine| engine.unroll_inner(self.code.at(offset)))));
+        if !self.frames.is_empty() {
+            let mut inside = false;
+            let mut exceeded = false;
+            for link in &self.loop_links {
+                if link.depth <= self.frames.len() && link.point.is_some() {
+                    inside = true;
+                    exceeded |= loop_edge || self.count.saturating_sub(link.count) > LOOP_LINK_BUDGET;
+                }
+            }
+            if inside {
+                self.loop_link_spent += 1;
+                exceeded |= self.loop_link_spent > LOOP_LINK_TOTAL;
+            }
+            if exceeded && self.loop_links.iter().any(|link| link.depth <= self.frames.len() && self.loop_link_valid(link)) {
+                return self.fall_back(Abort("loop or long path of a linked callee"));
+            }
+        }
         // A root loop recording unrolls an inner loop whose trace runs only a few iterations
         // per entry, recording through its anchor (one trace for the loop nest).
         // A failed nest's replacement is an ordinary root. Even when the iterator now has
@@ -3832,7 +4018,9 @@ impl Recorder {
         // Code whose loops are all short (an array window body) unrolls in any recording.
         let bounded = self.code.jit_policy().contains(vm::code::JitPolicy::BOUNDED_LOOPS);
         let small_trip = backward && !failed_inner
-            && (bounded || self.is_loop_root() || (!self.frames.is_empty() && (self.entry || self.stitch)))
+            && (bounded
+                || self.is_loop_root()
+                || (!self.frames.is_empty() && (self.entry || self.stitch || self.side)))
             && if self.frames.is_empty() && !bounded {
                 // Only a loop nested in the trace's own (an enclosing loop is left, not
                 // unrolled).
@@ -3841,6 +4029,19 @@ impl Recorder {
                 self.consumer.is_none() && self.frames.iter().all(|frame| frame.generator.is_none())
             }
             && self.small_trip(offset);
+        // A loop of an inlined callee that the engine knows to be short (its own recordings
+        // keep leaving it, or it is blacklisted or retired for short runs: LuaJIT
+        // `innerloopleft`) unrolls in any recording that inlines the callee, up to
+        // `LOOP_UNROLL` back edges, instead of ending the recording before the call: an
+        // early-exit scan (`for (…; i < len; …) if (…) return …`) whose counted distance says
+        // nothing about its trip count.
+        let inlined_short = backward
+            && !failed_inner
+            && !self.frames.is_empty()
+            && self.consumer.is_none()
+            && self.frames.iter().all(|frame| frame.generator.is_none())
+            // SAFETY: the recording's thread has its engine registered for its life.
+            && unsafe { Engine::of(vm) }.is_some_and(|engine| engine.unroll_inner(self.code.at(offset)));
         // An entry or continuation recording goes on through the header of a loop of its own
         // frame that the engine knows to be short (a trace of a few iterations per entry, or
         // one given up), unrolling it up to `LOOP_UNROLL` back edges, on to its frame's
@@ -3858,7 +4059,54 @@ impl Recorder {
                 let at = self.code.at(offset);
                 engine.short_inner_trace(at) || engine.unroll_inner(at)
             }));
-        let short_inner = short_inner || small_trip || short_loop;
+        // So does a side trace or a root loop trace, through a loop of its own frame that has no
+        // trace and that the engine knows to be short: its recordings left it (parseList's
+        // continuation lines of an item: one or two passes per arrival) or it was given up.
+        // Such a loop never gets a root trace of its own (its anchor only counts towards a long
+        // activation, `LONG_LOOP_EDGES`), so stopping at its header would leave every arrival
+        // to the interpreter, the rest of the outer body included, up to the outer loop's
+        // anchor; and the outer loop's own recording would abort there ("inner loop") every
+        // time. Past `LOOP_UNROLL` back edges the recording stops at the header as before.
+        // A side trace also runs [`OUTER_LOOP_UNROLL`] passes of any other untraced loop
+        // outside its root's loop before it stops at that loop's header for the loop's own
+        // root trace (`outer_header`): arrivals through exits never pass that loop's anchor,
+        // which counts only the back edges the interpreter runs, so a loop of one or two passes
+        // per arrival (blockTokens' `while` over the next blank lines, entered from the exit of
+        // the block extensions' loop) never trips and its arrivals stayed interpreted.
+        // In an inlined callee, a side, entry or continuation recording runs
+        // [`OUTER_LOOP_UNROLL`] passes of an untraced loop it does not know to be short yet
+        // (a scan that returns from its first pass: `isBlankNewline(next)` on a text line, a
+        // lazily built index of a source's backtick runs) instead of ending before the call:
+        // that recording is made once, usually before the loop's own recordings show it short,
+        // and its fall back left the callee's caller to the interpreter for good.
+        let short_untraced = (backward || self.code.loops().contains(&offset))
+            // SAFETY: the recording's thread has its engine registered for its life.
+            && unsafe { Engine::of(vm) }.is_some_and(|engine| {
+                if engine.trace_at(self.code, offset).is_some() {
+                    return false;
+                }
+                let unrolled = self.unrolled_at(offset);
+                if !self.frames.is_empty() {
+                    return (self.side || self.entry || self.stitch)
+                        && unrolled < OUTER_LOOP_UNROLL
+                        && self.consumer.is_none()
+                        && self.frames.iter().all(|frame| frame.generator.is_none());
+                }
+                if offset == self.header {
+                    return false;
+                }
+                if (self.side || (self.is_loop_root() && !failed_inner))
+                    && engine.unroll_inner(self.code.at(offset))
+                {
+                    return unrolled < LOOP_UNROLL;
+                }
+                self.side
+                    && !bounded
+                    && unrolled < OUTER_LOOP_UNROLL
+                    && !self.in_root_loop(vm, offset)
+                    && !self.encloses_root(vm, offset)
+            });
+        let short_inner = short_inner || small_trip || short_loop || inlined_short || short_untraced;
         // A side trace whose exit resumed at a compiled loop's own header records through
         // that anchor (its saved instruction) and links back to it when it comes round.
         let own_start = self.side && self.count == 0 && offset == self.header;
@@ -3881,6 +4129,23 @@ impl Recorder {
         }
         let anchor = anchor && !short_inner && !own_start && !in_body;
         let inlined = !self.frames.is_empty();
+        // A frame a loop link belongs to returned (or was dropped): its point is gone.
+        while self.loop_links.last().is_some_and(|link| link.depth > self.frames.len()) {
+            self.loop_links.pop();
+        }
+        while self.call_points.last().is_some_and(|point| point.depth > self.frames.len()) {
+            self.call_points.pop();
+        }
+        if offset == 0
+            && let Some(link) = self.loop_links.last_mut()
+            && link.depth == self.frames.len()
+            && link.point.is_none()
+        {
+            let point = self.ir.nins();
+            link.before = (point.0 > 0).then(|| self.ir.ins(IrRef(point.0 - 1)));
+            link.point = Some((point, self.slots.clone()));
+            link.count = self.count;
+        }
         if offset == 0
             && self.frames.len() == 1
             && self.frames[0].generator.is_none()
@@ -3989,6 +4254,7 @@ impl Recorder {
             && !inlined
             && header
             && !anchor
+            && !short_untraced
             && offset != self.header
             && !self.in_root_loop(vm, offset)
             && !self.encloses_root(vm, offset);
@@ -4006,7 +4272,7 @@ impl Recorder {
         // unrolls an inner loop the engine knows to be short (LuaJIT `innerloopleft`,
         // `loopunroll`).
         let in_generator = self.generator().is_some();
-        let unrolls = strip || (!inlined || in_generator || small_trip)
+        let unrolls = strip || (!inlined || in_generator || small_trip || inlined_short || short_untraced)
             && backward
             && !anchor
             && (self.side
@@ -4323,6 +4589,18 @@ impl Recorder {
             // (Its register holds no object in the slot map: no snapshot may name it.)
             return Step::Stop(End::Abort(abort));
         }
+        // The innermost inlined callee with loops whose recording failed links to its entry
+        // trace at its start, as the call would have linked had its path been known.
+        if let Some(index) = self.loop_links.iter().rposition(|link| self.loop_link_valid(link)) {
+            let link = self.loop_links.swap_remove(index);
+            self.loop_links.clear();
+            self.call_insn = None;
+            self.push_point = None;
+            return match self.close_loop_link(link) {
+                Ok(()) => Step::Stop(End::Closed),
+                Err(abort) => Step::Stop(End::Abort(abort)),
+            };
+        }
         // A callee whose function has an entry trace is not ended before its call: the trace
         // links into that entry trace at the callee's start (polymorphic call sites: each
         // receiver's method gets its own side trace and link).
@@ -4346,6 +4624,20 @@ impl Recorder {
         {
             self.call_insn = None;
             return match self.close_inner(pc, Link::Stop) {
+                Ok(()) => Step::Stop(End::Closed),
+                Err(abort) => Step::Stop(End::Abort(abort)),
+            };
+        }
+        // No loop-frame call (a side trace that started inside inlined frames): the innermost
+        // plain call made in them ends the trace before it, its callee to the interpreter.
+        if self.call_insn.is_none()
+            && let Some(index) = self.call_points.iter().rposition(|point| self.call_point_valid(point))
+        {
+            let point = self.call_points.swap_remove(index);
+            self.call_points.clear();
+            self.loop_links.clear();
+            self.push_point = None;
+            return match self.close_before_call(point) {
                 Ok(()) => Step::Stop(End::Closed),
                 Err(abort) => Step::Stop(End::Abort(abort)),
             };
@@ -6434,6 +6726,97 @@ impl Recorder {
         self.ir.rollback(start);
         self.slots = slots;
         self.link_call = Some(id);
+        self.close_uprec()
+    }
+
+    /// Whether the recording can still end before the call of `point`
+    /// ([`Self::close_before_call`]): the IR below its point is unchanged, its callee's frame
+    /// is still the one at its depth, the frames below it return plainly (no generator body),
+    /// and nothing that a rollback before the call would orphan is pending.
+    fn call_point_valid(&self, point: &CallPoint) -> bool {
+        let (start, _) = &point.point;
+        let unchanged = self.ir.nins() >= *start
+            && (start.0 == 0 || point.before.is_some_and(|before| {
+                let now = self.ir.ins(IrRef(start.0 - 1));
+                (now.o, now.t, now.op1, now.op2) == (before.o, before.t, before.op1, before.op2)
+            }));
+        unchanged
+            && point.depth >= 2
+            && self.frames.get(point.depth - 1).is_some_and(|frame| {
+                (frame.value, frame.base_slot, frame.ret_pc) == point.frame
+            })
+            && self.frames[..point.depth - 1]
+                .iter()
+                .all(|frame| frame.generator.is_none() && frame.plain_return())
+            && self.consumer.is_none()
+            && self.deferred_gen.is_none()
+            && self.elided.is_none()
+            && self.run.is_none()
+            && self.snap_override.is_none()
+            && self.count > 0
+    }
+
+    /// Ends the recording before the call of `point` ([`CallPoint`]): the callee's frame and
+    /// those above it go, the IR and the slot map are rolled back to the state before the
+    /// call, and the final snapshot writes the caller frames back, resuming at the call.
+    fn close_before_call(&mut self, point: CallPoint) -> RecResult<()> {
+        let CallPoint { depth, call_pc, point: (start, slots), .. } = point;
+        while self.frames.len() >= depth {
+            let frame = self.frames.pop().ok_or(Abort("loop frame left"))?;
+            self.code = frame.caller_code;
+            self.live = frame.caller_live;
+            self.baseslot = frame.caller_baseslot;
+            self.cur_base = frame.caller_base;
+            self.last = frame.caller_last;
+        }
+        self.ir.rollback(start);
+        self.slots = slots;
+        self.close_inner(call_pc, Link::Stop)
+    }
+
+    /// Whether `link` can still close the recording ([`Self::close_loop_link`]): its point was
+    /// taken, the IR below it is unchanged, its callee's frame is still the one at its depth,
+    /// every frame up to it returns plainly (no generator body), and no state that a
+    /// rollback to the callee's `ENTER` would orphan is pending (a consumer, a deferred
+    /// generator, an elided raise, a pure run, an overridden snapshot).
+    fn loop_link_valid(&self, link: &LoopLink) -> bool {
+        let Some((point, _)) = &link.point else { return false };
+        let unchanged = self.ir.nins() >= *point
+            && (point.0 == 0 || link.before.is_some_and(|before| {
+                let now = self.ir.ins(IrRef(point.0 - 1));
+                (now.o, now.t, now.op1, now.op2) == (before.o, before.t, before.op1, before.op2)
+            }));
+        unchanged
+            && link.depth >= 1
+            && self.frames.get(link.depth - 1).is_some_and(|frame| {
+                (frame.value, frame.base_slot, frame.ret_pc) == link.frame
+            })
+            && self.frames[..link.depth]
+                .iter()
+                .all(|frame| frame.generator.is_none() && frame.plain_return())
+            && self.consumer.is_none()
+            && self.deferred_gen.is_none()
+            && self.elided.is_none()
+            && self.run.is_none()
+            && self.snap_override.is_none()
+    }
+
+    /// [`Self::close_call`] for the inlined callee of `link`: the frames it entered are
+    /// dropped, the IR and the slot map go back to its `ENTER`, and the trace closes with a
+    /// call link into its entry trace.
+    fn close_loop_link(&mut self, link: LoopLink) -> RecResult<()> {
+        let (start, slots) = link.point.ok_or(Abort("loop link without its entry point"))?;
+        while self.frames.len() > link.depth {
+            let frame = self.frames.pop().ok_or(Abort("loop frame left"))?;
+            self.code = frame.caller_code;
+            self.live = frame.caller_live;
+            self.baseslot = frame.caller_baseslot;
+            self.cur_base = frame.caller_base;
+            self.last = frame.caller_last;
+        }
+        self.ir.rollback(start);
+        self.slots = slots;
+        self.link_call = Some(link.id);
         self.close_uprec()
     }
 

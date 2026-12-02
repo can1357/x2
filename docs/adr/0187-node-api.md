@@ -31,7 +31,12 @@ x2's JS values live on a precise, tracing, non-moving collector, its JS runtime 
    one native trampoline with the C callback's record: such functions bind `this` (sloppy, as
    V8 calls API functions), hold properties and a `prototype` like any JS function. `new` on
    one reaches the construct hook (`js_new`), which passes `new.target`. A class is such a
-   function whose prototype carries the instance properties.
+   function whose prototype carries the instance properties. The runtime knows these
+   closures by their code: a call runs the C callback through the call hook
+   (`napi_api::direct_call`) with the receiver and arguments as bound, without the
+   wrapper's frame and rest array, and a trace records it as a generic step pinned to the
+   function. The wrapper's body, which does the same through a native trampoline, serves
+   any other entry.
 5. **Lifetimes ride the collector's ephemerons.** A `napi_ref` roots its value while counted;
    at zero it is listed in a per-thread native object whose weak-key sweep clears it when the
    value dies. Finalizers (wraps, `napi_add_finalizer`, externals, external buffers and

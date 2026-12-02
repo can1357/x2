@@ -78,6 +78,7 @@ pub const NAPI_VERSION_EXPERIMENTAL: i32 = i32::MAX;
 static HOOKS: NapiHooks = NapiHooks {
     load_addon: module::load_addon,
     construct: object::construct_hook,
+    call: object::call_hook,
 };
 
 /// Registers Node-API with the JS runtime: `process.dlopen`, `require` of `.node` files,

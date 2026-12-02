@@ -646,7 +646,11 @@ pub const BINDING_DONE: i64 = DONE;
 /// Recorded state of the native string binding's next step.
 pub enum TextStep {
     /// Return an in-bounds Latin-1 character.
-    Item,
+    Item {
+        /// Whether the source's units are inline, not out of line
+        /// ([`objects::string::Str::PREFIX_FLAG`]).
+        inline: bool,
+    },
     /// Mark the binding exhausted without returning a character.
     End,
     /// Already exhausted.
@@ -775,10 +779,15 @@ pub fn text_binding(rt: &Rt, value: Value) -> Option<(Gc<Type>, TextStep)> {
     if kind != int_value(TEXT) { return None; }
     let text = Gc::<Str>::exact(instance::field(rt, value, BIND_SOURCE))?;
     let index = instance::field(rt, value, BIND_INDEX);
-    if !index.is_int() || index.as_int() < 0 || !text.has_inline_units() || string::unit_width(text) != 1 {
+    if !index.is_int() || index.as_int() < 0 || string::unit_width(text) != 1 {
         return None;
     }
-    Some((class, if index.as_int() as usize >= string::len(text) { TextStep::End } else { TextStep::Item }))
+    let step = if index.as_int() as usize >= string::len(text) {
+        TextStep::End
+    } else {
+        TextStep::Item { inline: text.has_inline_units() }
+    };
+    Some((class, step))
 }
 
 /// The exact class of the binding state `value` and the iterator in its [`BINDING_SOURCE`],
@@ -1488,7 +1497,7 @@ fn snapshot_keys(rt: &mut Rt, state: Value, source: Value, storage: Gc<Dict>) ->
         let text = Gc::<Str>::exact(key);
         let non_enumerable = text.is_some_and(|text| methods.iter().any(|def| super::str_is(text, def.name)))
             || (described
-                && !super::properties::own(rt, storage, key)?
+                && !super::properties::own_attributes(rt, storage, key)?
                     .is_some_and(super::properties::Property::enumerable));
         if non_enumerable {
             if mark_visited && text.is_some() {

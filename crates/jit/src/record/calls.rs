@@ -227,6 +227,13 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             return inline_js(rec, function, target, insn.b + shift,
                              JsInputs::Window(insn.c - shift), shift == 1);
         }
+        if callee == private
+            && matches!(insn.c, 3 | 4)
+            && rec.value(insn.b).is_int()
+            && private_fields(rec, insn, callee_slot, callee)?
+        {
+            return Ok(());
+        }
         if callee == private && insn.c == 3 && rec.value(insn.b).is_int() {
             let op = rec.value(insn.b).as_int();
             let receiver = rec.value(insn.b + 1);
@@ -1362,6 +1369,72 @@ fn bind_defaults(
     fill_defaults(rec, function, window, given, fill)
 }
 
+/// A private-name operation on a receiver that keeps the brand's elements in fields of its
+/// own (`vm::js_runtime::private_fields`): a field or method read or a brand check (a window
+/// of three values), or a field store or a field or method declaration (four). Guards the
+/// helper, the operation, the brand and the receiver's exact type, which fixes where the
+/// fields are, then reads or writes the element's field as an instance field behind the
+/// presence guard the operation needs: a read or store needs the element, a declaration
+/// its absence (on an instance this trace allocated, the load folds to the fresh field's
+/// `UNBOUND` and the allocation can still sink). `false`, with nothing emitted, otherwise.
+fn private_fields(rec: &mut Recorder, insn: &Insn, callee_slot: usize, callee: Value) -> RecResult<bool> {
+    use compiler::opflags::JsPrivateOp;
+    let selector = rec.value(insn.b).as_int();
+    let Some((op, slot)) = JsPrivateOp::decode(selector) else { return Ok(false) };
+    let receiver = rec.value(insn.b + 1);
+    let token = rec.value(insn.b + 2);
+    let Some((first, count)) = vm::js_runtime::private_fields(receiver, token) else { return Ok(false) };
+    if slot >= count {
+        return Ok(false);
+    }
+    let field = first + slot as u32;
+    let rt = runtime(rec);
+    let Some(capacity) = access::instance_fields(rt, receiver, field) else { return Ok(false) };
+    // SAFETY: `private_fields` checked that the receiver's layout has every field of the brand.
+    let present = unsafe { objects::instance::field_unchecked(receiver, field) } != Value::UNBOUND;
+    let read = insn.c == 3;
+    let fits = match op {
+        JsPrivateOp::GetData => read && present,
+        JsPrivateOp::Has => read,
+        JsPrivateOp::SetField => !read && present,
+        JsPrivateOp::Field | JsPrivateOp::Method => !read && !present,
+        _ => false,
+    };
+    if !fits || (!read && rt.is_lazy_import(rec.value(insn.b + 3))) {
+        return Ok(false);
+    }
+    let class = rt.type_of(receiver);
+    let Some(object) = access::object_ref(rec, insn.b + 1)? else { return Ok(false) };
+    let function = value_ref(rec, callee_slot)?;
+    guard_identity(rec, function, callee)?;
+    let selector_ref = rec.get(insn.b)?;
+    let expected = rec.kint(selector)?;
+    rec.guard(IrOp::EQ, selector_ref, expected)?;
+    let brand = rec.get(insn.b + 2)?;
+    guard_identity(rec, brand, token)?;
+    guard_type_is(rec, object, class)?;
+    let at = access::field_ref(rec, object, capacity, field)?;
+    let loaded = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+    let absent = kval(rec, Value::UNBOUND)?;
+    rec.guard(if present { IrOp::NE } else { IrOp::EQ }, loaded, absent)?;
+    let result = match op {
+        JsPrivateOp::GetData => loaded,
+        JsPrivateOp::Has => kval(rec, Value::from_bool(present))?,
+        _ => {
+            let value = value_ref(rec, insn.b + 3)?;
+            rec.emit(IrOp::ISTORE, IrType::NIL, at.0, value.0)?;
+            rec.emit(IrOp::OBAR, IrType::NIL, object.0, 0)?;
+            if op == JsPrivateOp::SetField {
+                value
+            } else {
+                kval(rec, Value::UNDEFINED)?
+            }
+        }
+    };
+    rec.set(insn.a, result);
+    Ok(true)
+}
+
 /// A private method or function-/int-valued field (element `slot`) of a brand with one
 /// receiver: its weak table's inline pair holds the receiver and its record. Keep the
 /// table, not its weak key or the record, in trace roots.
@@ -1609,6 +1682,15 @@ fn inline_python(
     let Some(function) = Gc::<Function>::exact(callee) else {
         return refused("call into Python: not a function");
     };
+    // A Node-API function runs its C callback without a frame of its own
+    // (`napi_api::direct_call`): the call is a generic step, as a native's is, pinned to
+    // this function (another closure of its code is another C callback).
+    // SAFETY: this is the active recording's live runtime.
+    if vm::js_runtime::napi_api::is_function(unsafe { vm::VmThread::from_rt_ref(runtime(rec)) }, function) {
+        let callee_ref = value_ref(rec, callee_slot)?;
+        guard_identity(rec, callee_ref, callee)?;
+        return generic::callg(rec, insn);
+    }
     if function.code().is_resumable() {
         return new_generator(rec, insn, callee_slot, callee, window, given);
     }
@@ -1712,7 +1794,7 @@ fn new_generator(
 const MAX_KEYWORDS: usize = 8;
 
 /// Most items of a `*` pack a `CALL_EX` unpacks at recording.
-const MAX_STAR_ITEMS: usize = 16;
+pub(in crate::record) const MAX_STAR_ITEMS: usize = 16;
 
 /// Where one parameter of a call bound at recording ([`bind_plan`]) gets its value.
 #[derive(Clone)]
@@ -1972,6 +2054,7 @@ fn guard_linked_closure(rec: &mut Recorder, actual: IrRef, code: Gc<vm::code::Co
 }
 
 /// `CALL` already has its inputs in the right window; a spread call does not.
+#[derive(Clone, Copy)]
 enum JsInputs<'a> {
     Window(usize),
     Packed(&'a [IrRef]),
@@ -1981,14 +2064,21 @@ enum JsInputs<'a> {
 /// closure identity or Python defaults. Use the live function in frame snapshots,
 /// global namespace guards, and capture loads. Handles a staged method receiver and
 /// missing/excess callback arguments as well as an exact call window.
+///
+/// A rest parameter (`...rest`) is bound to a new array of the inputs past the positional
+/// parameters (`NEWLIST`, sunk when it does not escape), and `arguments` to a new arguments
+/// object of the explicit inputs, as the interpreter's binder (`call::bind`) makes them.
 fn inline_js(
     rec: &mut Recorder, function: Gc<Function>, actual: IrRef, window: usize,
     inputs: JsInputs<'_>, has_receiver: bool,
 ) -> RecResult<()> {
     let code = function.code();
     let params = code.argcount();
-    if code.kwonly() != 0 || code.param_base() != 0 || code.param_count() != params
-        || code.flags() & (CodeFlags::VARARGS | CodeFlags::VARKEYWORDS | CodeFlags::JS_ARGUMENTS).bits() != 0
+    let rest = code.has_flags(CodeFlags::VARARGS);
+    let arguments = code.has_flags(CodeFlags::JS_ARGUMENTS);
+    let bound = params + usize::from(rest) + usize::from(arguments);
+    if code.kwonly() != 0 || code.param_base() != 0 || code.param_count() != bound
+        || code.has_flags(CodeFlags::VARKEYWORDS)
     {
         return refused("call into Python: binding refused");
     }
@@ -2018,6 +2108,34 @@ fn inline_js(
     };
     let given = match inputs { JsInputs::Window(count) => count, JsInputs::Packed(refs) => refs.len() };
     let copied = given.min(params - shift);
+    // The inputs the rest array and `arguments` hold, read before the window moves below.
+    let input = |rec: &mut Recorder, index: usize| match inputs {
+        JsInputs::Window(_) => value_ref(rec, window + index),
+        JsInputs::Packed(refs) => Ok(refs[index]),
+    };
+    let rest_values = if rest {
+        (copied..given).map(|index| input(rec, index)).collect::<RecResult<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    // As `call::bind_js_params`: every input but one bound to a `this` slot.
+    let this_input = usize::from(
+        !implicit_this && (code.has_flags(CodeFlags::JS_THIS) || code.has_flags(CodeFlags::METHOD)),
+    );
+    let explicit = if arguments {
+        (this_input.min(given)..given).map(|index| input(rec, index)).collect::<RecResult<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    // Both are made before the window is written: an exit at their allocation runs the call
+    // again in the interpreter, from the window as the caller left it.
+    let rest_array = if rest { Some(access::new_list(rec, &rest_values)?) } else { None };
+    let arguments_object = if arguments {
+        let values = access::new_list(rec, &explicit)?;
+        Some(helpers::call(rec, helpers::natives::JS_ARGUMENTS, &[values])?)
+    } else {
+        None
+    };
     // Shift backwards so inserting a missing JS `this` doesn't clobber a live input.
     match inputs {
         JsInputs::Window(_) if implicit_this => {
@@ -2038,8 +2156,14 @@ fn inline_js(
         if implicit_this { rec.set(window, undef); }
         for index in shift + copied..params { rec.set(window + index, undef); }
     }
+    if let Some(array) = rest_array {
+        rec.set(window + params, array);
+    }
+    if let Some(object) = arguments_object {
+        rec.set(window + params + usize::from(rest), object);
+    }
     let value = function.value(runtime(rec));
-    rec.push(value, super::Binding::Window(window), params, None, Some(typed))
+    rec.push(value, super::Binding::Window(window), bound, None, Some(typed))
 }
 
 /// The values of the call window slots `slots`, in order.

@@ -2046,6 +2046,10 @@ pub fn call(rec: &mut Recorder, id: CallId, args: &[IrRef]) -> RecResult<IrRef> 
     if calls_python && rec.has_virtual_js_locals() {
         return Err(Abort("frame-exposing helper with virtual JS locals"));
     }
+    if calls_python {
+        // Python may reach and change any object, a virtual match array included.
+        rec.virtual_matches.clear();
+    }
     if info.effects.publishes() {
         rec.snap()?;
     }

@@ -232,6 +232,10 @@ index and a `properties::GetterProof`, the descriptor layout and the position of
 descriptor, read on each hit for its getter. The interpreter runs that getter as a frame
 above when it is a JS function of `this` alone; the trace calls the leaf helpers
 `JS_DICT_DATA` and `JS_DICT_GETTER` with the same packed index and proof.
+A lazy data property (`properties::define_lazy`, flags `ACCESSOR | LAZY`) proves neither: no
+`DataProof` holds for it and `GetterProof::getter`/`own_getter` decline it, so its first read
+reaches `properties::own`, which stores the value in place; the key's descriptor then becomes
+plain data attributes, which a `DataProof` accepts from then on.
 
 **JS site fields (shared by all tiers).** After every training attempt a named JS site
 (`JS_GET_PROP`, `JS_SET_PROP`, `JS_LOAD_METHOD`) mirrors its first PIC way in its own

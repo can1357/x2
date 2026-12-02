@@ -154,7 +154,7 @@ pub use number::{BinOp, UnaryOp};
 pub use registry::{BuiltinSpec, BuiltinType, BuiltinTypes};
 pub use runtime::{
     CallHook, CallerGlobalsHook, CapiHooks, GeneratorConsumeHook, GeneratorNextHook,
-    GenericAliasHook, Hooks, ImportHook, JitDepHook, ModuleGetattrOpt, Rt, RtConfig, RtLocal,
+    GenericAliasHook, Hooks, ImportHook, JitDepChange, JitDepHook, ModuleGetattrOpt, Rt, RtConfig, RtLocal,
     RtShared, Singletons, UnraisableHook,
 };
 pub use typeobj::{

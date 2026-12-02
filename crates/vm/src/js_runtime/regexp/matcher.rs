@@ -112,6 +112,36 @@ pub(super) fn compile(pattern: Pattern, mode: Mode, unicode: bool, sets: bool) -
 }
 
 impl Program {
+    /// The shared engine's compiled pattern, when there is one.
+    fn native(&self) -> Option<&CompiledRegex> {
+        match &self.engine {
+            Engine::Regular(compiled) => Some(compiled),
+            #[cfg(not(target_family = "wasm"))]
+            Engine::Extended { native, .. } => native.as_ref(),
+            #[cfg(target_family = "wasm")]
+            Engine::Extended { .. } => None,
+        }
+    }
+
+    /// Whether every match starts at offset zero (a leading non-multiline `^`): a search
+    /// inspects only the units such a match reads, never the whole subject.
+    pub(super) fn anchored(&self) -> bool {
+        match &self.engine {
+            Engine::Regular(compiled) => compiled.analysis().anchored_start,
+            #[cfg(not(target_family = "wasm"))]
+            Engine::Extended { native: Some(native), .. } if native.analysis().anchored_start => true,
+            Engine::Extended { fallback, .. } => {
+                matches!(fallback.insts.first(), Some(Inst::LineStart { multiline: false }))
+            }
+        }
+    }
+
+    /// Whether a non-Unicode search over a [`Input::Wide`] view can switch to the native
+    /// matcher over a copy when it inspects much of the subject ([`exec`]).
+    pub(super) const fn reads_view(&self) -> bool {
+        cfg!(not(target_family = "wasm")) && matches!(self.engine, Engine::Regular(_))
+    }
+
     /// Unlike a general start-byte filter, a single atom consumes exactly one
     /// matching byte, with no assertions or captures to confirm.
     pub(super) fn latin1_separator(&self) -> Option<&[u64; 4]> {
@@ -169,7 +199,7 @@ impl Program {
     /// needs neither capture slots nor the leftmost match's end.
     pub(super) fn is_match(&self, input: Input<'_>, start: usize) -> bool {
         if let Engine::Regular(compiled) = &self.engine
-            && !matches!(input, Input::Utf16(_))
+            && !matches!(input, Input::Utf16(_) | Input::Wide(_))
         {
             return compiled.is_match_in(input, start, input.len(), MatchOptions::default());
         }
@@ -340,14 +370,49 @@ struct Matcher<'a> {
 /// Matches `program` against `input` from `start` (and, unless `sticky`, each later
 /// position). Returns the capture slots: start and end of the match, then of each group.
 pub(super) fn exec(program: &Program, input: Input<'_>, start: usize, sticky: bool) -> Option<Vec<usize>> {
+    // One search per call over bytes: the shared engine's lean entry, or, before the
+    // backtracker's setup, a first byte no match at the only start can begin with.
+    if let Input::Latin1(bytes) = input
+        && let Engine::Regular(compiled) = &program.engine
+    {
+        return compiled.exec_latin1(bytes, start, sticky).map(|m| m.captures);
+    }
+    if program.native().is_some_and(|native| native.rejects_start(input, start, sticky)) {
+        return None;
+    }
     let opts = MatchOptions { anchored: sticky, ..MatchOptions::default() };
     let captures = program.captures;
+    // Without `m`, a leading `^` matches only at offset zero: never try a later start.
+    let anchored = program.anchored();
     // `tier`: the shared engine whose tier policy the backtracker below reports its work to.
     let (program, start, tier) = match &program.engine {
         Engine::Regular(compiled) => {
+            #[cfg(not(target_family = "wasm"))]
+            if let Input::Wide(wide) = input
+                && !wide.pairs()
+            {
+                // The view costs only the units a match inspects, but only the portable
+                // matcher reads it. A search that runs past a small budget, proportional
+                // to the subject, retries natively over a one-time copy: never much
+                // slower than copying up front, and as cheap as the view when it is short.
+                if let Some(units) = wide.copied() {
+                    return compiled.exec(Input::Ucs2(units), start, units.len(), opts).map(|m| m.captures);
+                }
+                let budget = i64::try_from(32 + input.len() / 16).unwrap_or(i64::MAX);
+                let probe = MatchOptions { budget: Some(budget), ..opts };
+                return match compiled.exec_with_budget(input, start, input.len(), probe) {
+                    regex::interp::ExecStop::Matched(m) => Some(m.captures),
+                    regex::interp::ExecStop::NoMatch => None,
+                    regex::interp::ExecStop::Budget { .. } => {
+                        let units = Input::Ucs2(wide.utf16());
+                        compiled.exec(units, start, units.len(), opts).map(|m| m.captures)
+                    }
+                    regex::interp::ExecStop::PollError(never) => match never {},
+                };
+            }
             // UTF-16 is variable-width. Don't scan the whole subject to prove it's BMP
             // on every call: match directly over pairs and lone surrogates.
-            let res = if matches!(input, Input::Utf16(_)) {
+            let res = if input.pairs() {
                 compiled.exec_interp(input, start, input.len(), opts)
             } else {
                 compiled.exec(input, start, input.len(), opts)
@@ -358,6 +423,9 @@ pub(super) fn exec(program: &Program, input: Input<'_>, start: usize, sticky: bo
         Engine::Extended { fallback } => (fallback, start, None::<&CompiledRegex>),
         #[cfg(not(target_family = "wasm"))]
         Engine::Extended { native, fallback } => {
+            if anchored && start != 0 {
+                return None;
+            }
             let mut from = start;
             // An unanchored search of bytes begins at a byte some match can start with (a
             // lookbehind consumes none): with none left there is no match to search for.
@@ -403,14 +471,15 @@ pub(super) fn exec(program: &Program, input: Input<'_>, start: usize, sticky: bo
                 break;
             }
         }
-        if sticky {
+        if sticky || anchored {
             break;
         }
         at = input.advance_one(at, input.len());
     }
     // This backtracker is the pattern's portable tier: charge the units it scanned.
     if let Some(native) = tier {
-        native.warmup().charge(found.unwrap_or(input.len()).saturating_sub(start) + 1);
+        let scanned = if sticky || anchored { found.unwrap_or(start) } else { found.unwrap_or(input.len()) };
+        native.warmup().charge(scanned.saturating_sub(start) + 1);
     }
     found.map(|_| matcher.captures)
 }
@@ -494,9 +563,10 @@ impl Matcher<'_> {
             a == end && b == range.end
         } else if let Some(bytes) = self.input.as_bytes() {
             bytes[start..end] == bytes[range.clone()]
-        } else {
-            let units = self.input.as_u16().expect("a JS UTF-16 subject");
+        } else if let Some(units) = self.input.as_u16() {
             units[start..end] == units[range.clone()]
+        } else {
+            (start..end).zip(range.clone()).all(|(a, b)| self.input.raw_unit(a) == self.input.raw_unit(b))
         };
         let to = if back { range.start } else { range.end };
         (same && !self.splits_pair(to)).then_some(to)
@@ -505,11 +575,11 @@ impl Matcher<'_> {
     /// Whether `pos` falls between the two units of a surrogate pair in a `u`/`v`-mode
     /// subject, which reads the pair as one code point: no match can end there.
     fn splits_pair(&self, pos: usize) -> bool {
-        let Input::Utf16(units) = self.input else { return false };
-        pos > 0
-            && pos < units.len()
-            && (0xD800..0xDC00).contains(&units[pos - 1])
-            && (0xDC00..0xE000).contains(&units[pos])
+        self.input.pairs()
+            && pos > 0
+            && pos < self.input.len()
+            && (0xD800..0xDC00).contains(&self.input.raw_unit(pos - 1))
+            && (0xDC00..0xE000).contains(&self.input.raw_unit(pos))
     }
 
     /// Runs from `pc` at `pos` until a `Match` (returning the position, with the

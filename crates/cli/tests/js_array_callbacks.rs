@@ -65,3 +65,42 @@ fn singleton_filter_records_arbitrary_predicates_without_replay() {
     // Entering the window body guards the native recursion headroom it needs.
     assert!(stdout.contains(" th.recursion_limit"), "no guest singleton implementation:\n{stdout}");
 }
+
+/// `Array.from` over a plain array-like object reads its missing indices as `undefined`
+/// without a lookup each, and sees an element a callback adds to the object or to
+/// `Object.prototype`, a getter it defines, or a prototype it sets: every tier prints what
+/// node prints.
+#[test]
+fn array_from_array_like_sees_elements_its_callback_adds() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/js_array_callbacks/from_array_like.js");
+    let expected = "[[\"u\",0],[\"u\",1],[\"u\",2],[\"u\",3]]\n[\"u\",\"u\",\"u\",\"own\",\"u\"]\n\
+[\"u\",\"u\",\"inherited\",\"u\",\"u\"]\n[\"u\",\"u\",\"getter\",\"u\"]\n[\"u\",\"p1\",\"u\",\"p3\"]\n\
+[\"u\",\"b\",\"u\"]\n[\"zero\",\"u\"]\n[[\"t\",2],[\"t\",2]]\n[\"u\",\"u\",\"u\"]\n67477500\n";
+    for flags in [&["--jit=off", "--baseline=off"][..], &["--jit=on", "--baseline=off", "--jit-hotloop=4"], &["--jit=on"]] {
+        let out = Command::new(support::x2()).args(flags).arg(script).output().unwrap();
+        assert!(out.status.success(), "{flags:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "under {flags:?}");
+    }
+}
+
+/// Callback methods over arrays of a few dozen items (past what a window body unrolls) take
+/// their site's kernel, a traced loop, instead of the native loop's call per item; a filter
+/// whose loop leaves at its branch until a side trace grows there keeps its kernel.
+#[test]
+fn medium_length_callback_methods_run_in_kernels() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/js_array_callbacks/medium_kernels.js");
+    for flags in [&["--jit=off", "--baseline=off"][..], &["--jit=on"]] {
+        let out = Command::new(support::x2()).args(flags).arg(script).output().unwrap();
+        assert!(out.status.success(), "{flags:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "medium kernels 552500\n", "under {flags:?}");
+    }
+    let flags = ["--jit=on", "--baseline=off", "--jit-dump=trace"];
+    let out = Command::new(support::x2()).args(flags).arg(script).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "medium kernels 552500\n");
+    for kernel in ["map", "filter", "forEach", "test", "find", "reduce"] {
+        assert!(stderr.contains(&format!("[jit] callback kernel {kernel} at main ")), "no {kernel} kernel:\n{stderr}");
+    }
+    assert!(!stderr.contains(" to baseline: ") && !stderr.contains(" to native: "), "a kernel was given up:\n{stderr}");
+}

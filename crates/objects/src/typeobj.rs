@@ -356,6 +356,11 @@ pub struct Type {
     /// JS class prototype handle: `UNBOUND` for non-JS types, `None` for a JS class
     /// whose prototype has not been materialized. Owned by the VM; never inherited.
     pub js_prototype: ValueCell,
+    /// Hidden trailing fields this JS class added to its instance layout for its instance
+    /// private names ([`crate::typeops::reserve_private_fields`]); 0 for every other type.
+    /// No descriptor names them, so only the class's private-name operations reach them.
+    /// Never inherited: a subclass keeps the fields at the same indices through its layout.
+    pub js_private_fields: Cell<u16>,
 }
 
 // SAFETY: `#[repr(C)]` with the header first; all-zero is valid (zero cells, `None`
@@ -1323,6 +1328,7 @@ fn init_type(ty: Gc<Type>) {
     ty.builtin.set(None);
     ty.inline_capacity.set(0);
     ty.js_computed_fields.set(0);
+    ty.js_private_fields.set(0);
     ty.js_native_expando.set(false);
     ty.js_ordinary_mro_version.set(0);
     ty.shared_key_bloom.set(0);

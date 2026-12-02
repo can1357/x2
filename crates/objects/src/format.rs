@@ -282,6 +282,9 @@ fn narrow_template<const N: usize>(rt: &mut Rt, values: &[Value; N]) -> Option<P
 /// The first pass checks boundaries only when needed; the second copies from the same typed
 /// references. No second type check or root list.
 pub fn js_template<const N: usize>(rt: &mut Rt, texts: [Gc<Str>; N]) -> PyResult<Value> {
+    if let Some(joined) = string::template_in_place(rt, &texts) {
+        return joined;
+    }
     if let Some(joined) = string::join_narrow(rt, texts) {
         return joined;
     }

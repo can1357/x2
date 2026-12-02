@@ -675,8 +675,12 @@ pub fn check_compatible(rt: &mut Rt, old: Gc<Type>, new: Gc<Type>, attr: &str) -
     while let Some(base) = same_layout_as_base(rt, old_base) {
         old_base = base;
     }
+    // Hidden private-name fields are no slots: two classes that each added some must not
+    // trade instances, or one class's private names would read the other's fields.
     let compatible = (new_base == old_base
         || (new_base.base.get() == old_base.base.get()
+            && new_base.js_private_fields.get() == 0
+            && old_base.js_private_fields.get() == 0
             && same_slots_added(rt, new_base, old_base)?))
         && old.layout() == new.layout()
         && has_weakref(rt, old) == has_weakref(rt, new)

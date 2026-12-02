@@ -280,7 +280,13 @@ macro_rules! for_each_irop {
             117 NEWTYPED [Alloc, Ref, Lit, M, SINK, GC],
             /// Short width-1 string of an exact class and a length/ASCII recipe.
             118 NEWSTRJOIN [Alloc, Ref, Lit, M, SINK, GC],
-
+            /// A RegExp `exec` match array, made again from the three-argument `CARG` chain
+            /// op1 (the compiled payload constant, the string subject, the boxed integer
+            /// `lastIndex` the search started from; `vm::js_runtime::regexp_match_array_at`)
+            /// when it escapes or an exit materialises it. The trace reads its groups, index,
+            /// input and length from the positions `js_regexp_find` left instead; guard: fails
+            /// when the allocation fails.
+            119 NEWMATCH [Alloc, Ref, No, M, SINK, GC],
         }
     };
 }

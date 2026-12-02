@@ -23,6 +23,18 @@ pub fn format_args(buf: &IrBuf, mut chain: IrRef) -> Option<[IrRef; 5]> {
     (chain.is_const() && buf.op(chain) == IrOp::KOBJ).then_some(args)
 }
 
+/// The three arguments of a `NEWMATCH`'s `CARG` chain: the compiled payload constant, the
+/// string subject and the boxed integer `lastIndex` its search started from.
+pub fn match_args(buf: &IrBuf, chain: IrRef) -> Option<[IrRef; 3]> {
+    let outer = buf.get(chain)?;
+    let inner = buf.get(outer.ref1())?;
+    if outer.op() != IrOp::CARG || inner.op() != IrOp::CARG {
+        return None;
+    }
+    let payload = inner.ref1();
+    (payload.is_const() && buf.op(payload) == IrOp::KOBJ).then_some([payload, inner.ref2(), outer.ref2()])
+}
+
 /// Decodes a `NEWDICT` recipe in insertion order. No heap objects are dereferenced:
 /// a key must be a trace-rooted exact str constant and a value must be boxable.
 pub fn dict_fields(buf: &IrBuf, ins: IrIns) -> Option<Vec<(IrRef, IrRef)>> {
@@ -188,7 +200,7 @@ pub fn sunk_object(buf: &IrBuf, alloc: IrRef, limit: IrRef) -> Option<SunkObject
         IrOp::NEWBIGINT | IrOp::NEWCELL => (ins.ref1(), 0),
         IrOp::NEWTYPED | IrOp::NEWSTRJOIN => (ins.ref1(), ins.op2),
         IrOp::NEWDICT => (IrRef::NONE_OPERAND, ins.op2),
-        IrOp::VSTR => (IrRef::NONE_OPERAND, 0),
+        IrOp::VSTR | IrOp::NEWMATCH => (IrRef::NONE_OPERAND, 0),
         IrOp::NEWMETHOD | IrOp::NEWFUNC => (ins.ref1(), 0),
         _ => (IrRef::NONE_OPERAND, ins.op1),
     };

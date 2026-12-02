@@ -406,6 +406,122 @@ pub fn inline_symbol_add(rt: &Rt, obj: Value, key: Value) -> Option<(u32, u32, u
     plain.then_some((version, used, index))
 }
 
+/// The nonzero class version under which `obj[key]` reads `undefined` on a plain JS class
+/// instance with no such own pair, as `ops_helpers::symbol_property` decides it:
+/// an ordinary symbol, the receiver's hooks as for [`inline_symbol_slot`], live inline
+/// storage (no dict) without a `key` pair, no class namespace on its MRO holding `key`,
+/// and no prototype view declaring it, the views ending at `Object.prototype`. The version
+/// pins everything but the receiver's own pairs, which the caller checks under a guard of
+/// the receiver's exact inline header (a pair or a dict changes it), and `Object.prototype`,
+/// whose absence of `key` the caller guards.
+pub fn inline_symbol_miss(rt: &mut Rt, obj: Value, key: Value) -> Option<u32> {
+    if !is_symbol_value(key) || super::control::is_iterator_key(rt, key) {
+        return None;
+    }
+    let instance = Gc::<objects::instance::Instance>::downcast(obj)?;
+    if instance.limit() == 0 || attrs::inline_symbol(obj, key).is_some() || attrs::existing_dict(rt, obj).is_some() {
+        return None;
+    }
+    let ty = rt.type_of(obj);
+    let version = ty.version.get();
+    let plain = version != 0
+        && !ty.js_prototype.get().is_unbound()
+        && super::class_prototype::ordinary_instance(rt, obj)
+        && super::iterators::instance_proto(rt, obj).is_none()
+        && super::ops_helpers::uses_python_methods(rt, obj)
+        && !super::native_expando_receiver(rt, obj)
+        && mro::mro_types(ty).all(|base| dict::lookup_fast(rt, type_namespace(base), key) == Some(None))
+        && super::class_prototype::instance_lookup_misses(rt, ty, key);
+    plain.then_some(version)
+}
+
+/// The nonzero class version under which `obj[key]` reads the plain JS class instance's
+/// materialized dict (its inline storage retired, as an instance that took a pair past its
+/// inline limit has): `Some((version, true))` when the dict holds `key` as plain data,
+/// `Some((version, false))` when it lacks `key` and, as for [`inline_symbol_miss`], no
+/// class namespace on the MRO or prototype view declares it (the caller guards
+/// `Object.prototype`'s absence). The dict itself is read live ([`plain_symbol_own`]), so
+/// the version pins only the hooks and the class side.
+pub fn instance_symbol_dict(rt: &mut Rt, obj: Value, key: Value) -> Option<(u32, bool)> {
+    if !is_symbol_value(key) || super::control::is_iterator_key(rt, key) {
+        return None;
+    }
+    let instance = Gc::<objects::instance::Instance>::downcast(obj)?;
+    if instance.limit() != 0 {
+        return None;
+    }
+    let map = attrs::existing_dict(rt, obj)?;
+    let found = plain_symbol_own(rt, map.value(rt), key, true)?.is_some();
+    let ty = rt.type_of(obj);
+    let version = ty.version.get();
+    let plain = version != 0
+        && super::class_prototype::ordinary_instance(rt, obj)
+        && super::iterators::instance_proto(rt, obj).is_none()
+        && super::ops_helpers::uses_python_methods(rt, obj)
+        && !super::native_expando_receiver(rt, obj)
+        && (found
+            || (mro::mro_types(ty).all(|base| dict::lookup_fast(rt, type_namespace(base), key) == Some(None))
+                && super::class_prototype::instance_lookup_misses(rt, ty, key)));
+    plain.then_some((version, found))
+}
+
+/// The nonzero class version under which [`instance_symbol_store`] performs `obj[key] =
+/// value` as [`set`] does for the plain JS class instance `obj` and the ordinary symbol
+/// `key`, whatever the receiver's own storage: no class namespace on its MRO holds `key`
+/// (no descriptor decides the store), its hooks are those of [`inline_symbol_slot`], and
+/// its class is not reparented (which a store through its JS chain would take). The version
+/// pins all of these; the receiver's own storage is checked by the store itself.
+pub fn instance_symbol_store_plan(rt: &Rt, obj: Value, key: Value) -> Option<u32> {
+    if !is_symbol_value(key) || super::control::is_iterator_key(rt, key) {
+        return None;
+    }
+    Gc::<objects::instance::Instance>::downcast(obj)?;
+    let ty = rt.type_of(obj);
+    let version = ty.version.get();
+    let plain = version != 0
+        && super::class_prototype::ordinary_instance(rt, obj)
+        && super::iterators::instance_proto(rt, obj).is_none()
+        && super::ops_helpers::uses_python_methods(rt, obj)
+        && !super::native_expando_receiver(rt, obj)
+        && !super::class_prototype::reparented(rt, ty)
+        && super::class_prototype::descriptor_storage(rt, obj).is_none()
+        && mro::mro_types(ty).all(|base| dict::lookup_fast(rt, type_namespace(base), key) == Some(None));
+    plain.then_some(version)
+}
+
+/// `obj[key] = value` under an [`instance_symbol_store_plan`] the caller guarded (the class
+/// and its version): an inline pair overwritten or appended in place, else the instance's
+/// dict (materialised first, as [`set`] does when the pair does not fit) written. Never
+/// grows the class's symbol mask (that would modify the class under the caller's guard), so
+/// the instance's dict takes a pair that does not fit. `Ok(false)`, with nothing done, for a
+/// receiver whose dict carries descriptor metadata (a sealed, frozen or non-extensible
+/// object, or an accessor): the ordinary `[[Set]]` decides those.
+///
+/// # Errors
+/// Allocation failures.
+pub fn instance_symbol_store(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult<bool> {
+    let Some(instance) = Gc::<objects::instance::Instance>::downcast(obj) else { return Ok(false) };
+    if instance.limit() != 0 {
+        if attrs::inline_symbol(obj, key).is_some() {
+            // An own pair is overwritten in place.
+            return attrs::try_store_inline_symbol(rt, obj, key, Some(value));
+        }
+        if let Some((used, index)) = attrs::inline_symbol_append_slot(obj, key)
+            && attrs::append_inline_symbol(rt, obj, used, index, key, value)
+        {
+            return Ok(true);
+        }
+    } else if attrs::existing_dict(rt, obj).is_some_and(|map| dict::metadata(map).is_some()) {
+        return Ok(false);
+    }
+    let Some(storage) = attrs::instance_dict(rt, obj)? else { return Ok(false) };
+    if dict::metadata(storage).is_some() {
+        return Ok(false);
+    }
+    dict::setitem(rt, storage, key, value)?;
+    Ok(true)
+}
+
 fn inline_own(obj: Value, key: Value) -> Option<Value> {
     attrs::inline_symbol(obj, key).map(|(_, value)| value)
 }

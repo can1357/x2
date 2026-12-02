@@ -168,6 +168,9 @@ pub enum JsPrivateOp {
     SetMethod,
     /// Calls the setter of a branded accessor.
     SetAccessor,
+    /// Gives the instance private environment (the brand, argument 2) fields of its own in
+    /// the instances of the class just created (argument 1), before any instance exists.
+    Bind,
 }
 
 impl JsPrivateOp {
@@ -198,6 +201,7 @@ impl JsPrivateOp {
             8 => Self::GetAccessor,
             9 => Self::SetMethod,
             10 => Self::SetAccessor,
+            11 => Self::Bind,
             _ => return None,
         };
         Some((op, (selector >> Self::SLOT_SHIFT) as usize))

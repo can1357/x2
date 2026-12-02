@@ -25,6 +25,10 @@ super::js_helpers!(members;
     /// Indexed assignment to an exact array, creating holes and publishing presence.
     JS_LIST_SET => ("js_list_set", list_set, &[TH, VL, ArgKind::I64, VL], IrType::VAL,
         ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_LIST)),
+    /// `length` assignment to an exact array without element descriptors or locks: truncates,
+    /// or grows with holes.
+    JS_LIST_RESIZE => ("js_list_resize", list_resize, &[TH, VL, ArgKind::I64], IrType::VAL,
+        ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_LIST)),
     /// Reads own data on an exact ordinary dict; declines accessors and inherited keys.
     JS_OWN_DATA => ("js_own_data", own_data, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
     /// The getter of an exact plain dict's own accessor (`js_runtime::own_getter`), or
@@ -43,12 +47,18 @@ super::js_helpers!(members;
     /// A JS symbol's own data on an exact plain dict, or `undefined` for an own miss when the
     /// trace pinned `Object.prototype`'s absence of the key (nonzero third argument).
     JS_DICT_SYMBOL => ("js_dict_symbol", dict_symbol, &[TH, VL, VL, ArgKind::I64], IrType::VAL, Effects::LOAD),
+    /// `obj[sym] = value` on a JS class instance under a guarded
+    /// `js_runtime::instance_symbol_store_plan`: `None` once stored (inline, or in its dict,
+    /// materialised first when the pair does not fit), `MISSING` with nothing done when its
+    /// dict carries descriptor metadata.
+    JS_SYMBOL_STORE => ("js_symbol_store", symbol_store, &[TH, VL, VL, VL], IrType::VAL,
+        ALLOC_RAISE.with(Effects::STORE)),
     /// Reads a native receiver's own data entry at its trained index and proof
     /// (`vm::jit_api::js_cache::native_data_bits`), or `MISSING`.
     JS_NATIVE_DATA => ("js_native_data", native_data, &[TH, VL, ArgKind::I64, VL], IrType::VAL, Effects::LOAD),
     /// Callback-free `instanceof` on an exact function, or `MISSING` before any lookup effects.
     JS_FUNCTION_INSTANCEOF => ("js_function_instanceof", function_instanceof, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
-    /// Current length of a TypedArray; its buffer may detach or resize.
+    /// Current length of a TypedArray of any element kind; its buffer may detach or resize.
     JS_TYPED_LEN => ("js_typed_len", typed_len, &[VL], IrType::I64, Effects::LOAD),
     /// Sequentially consistent BigInt load or RMW; allocates the old element after the access.
     JS_ATOMIC_BIGINT => ("js_atomic_bigint", atomic_bigint,
@@ -257,6 +267,13 @@ unsafe extern "C" fn list_set(th: *mut Thread, items: Value, index: i64, item: V
     unit_to_abi(js_runtime::set_index(rt, items, index as usize, item))
 }
 
+unsafe extern "C" fn list_resize(th: *mut Thread, items: Value, length: i64) -> u64 {
+    let items = Gc::<List>::exact(items).expect("exact list guard");
+    // SAFETY: the trace publishes its live values before this allocating helper.
+    let rt = unsafe { runtime(th) };
+    unit_to_abi(js_runtime::resize_list(rt, items, length as usize))
+}
+
 unsafe extern "C" fn own_data(th: *mut Thread, object: Value, key: Value) -> u64 {
     // SAFETY: the running thread and boxed arguments are live throughout this leaf call.
     js_runtime::named_own_data(unsafe { runtime(th) }, object, key).unwrap_or(Value::MISSING).to_bits()
@@ -298,6 +315,12 @@ unsafe extern "C" fn dict_symbol(th: *mut Thread, object: Value, key: Value, mis
     .to_bits()
 }
 
+unsafe extern "C" fn symbol_store(th: *mut Thread, object: Value, key: Value, value: Value) -> u64 {
+    // SAFETY: the trace publishes its live values before this allocating helper.
+    let rt = unsafe { runtime(th) };
+    lookup_to_abi(js_runtime::instance_symbol_store(rt, object, key, value).map(|done| done.then_some(Value::NONE)))
+}
+
 unsafe extern "C" fn native_data(th: *mut Thread, storage: Value, bits: i64, name: Value) -> u64 {
     // SAFETY: the running thread and boxed arguments are live throughout this leaf call.
     let rt = unsafe { runtime(th) };
@@ -325,7 +348,8 @@ unsafe extern "C" fn atomic_bigint_store(at: *mut u8, kind: i64, value: Value) {
 }
 
 extern "C" fn typed_len(array: Value) -> i64 {
-    typed_array::storage_view(&array).expect("TypedArray class guard").len() as i64
+    // Any element kind: the trace reads `length` of `BigInt64Array`s too.
+    vm::js_runtime::buffers::typed_array(&array).expect("TypedArray class guard").length() as i64
 }
 
 extern "C" fn typed_get(array: Value, key: Value) -> u64 {

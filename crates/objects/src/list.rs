@@ -29,7 +29,7 @@ use crate::typeobj::{InstanceLayout, MethodDef, NativeFn, Type};
 use crate::typeops;
 
 mod holes;
-pub use holes::{delete_js_index, has_holes, has_own_index, resize_js};
+pub use holes::{BITMAP_PAST_CAP, COUNT_PAST_CAP, delete_js_index, has_holes, has_own_index, hole_count, resize_js};
 
 /// A list and its item storage.
 ///
@@ -154,6 +154,32 @@ pub fn set_js_properties(rt: &mut Rt, list: Gc<List>, value: Option<Value>) -> P
         unsafe { (*list.header_ptr().as_ptr()).set_aux(list.header().aux() & !JS_PROPERTIES) };
     }
     Ok(())
+}
+
+/// A new exact empty list with room for `count` items whose JS own-properties object is
+/// `properties` from the start ([`set_js_properties`]): one heap buffer of `count` item
+/// words plus the properties slot, so neither the inline items nor a later reallocation that
+/// [`set_js_properties`] would make for them is paid (an `exec` match array: its groups, then
+/// `index`, `input` and `groups`).
+///
+/// The caller keeps `properties` reachable while this allocates: the buffer is no root.
+///
+/// # Errors
+/// Allocation failures.
+pub fn with_js_properties(rt: &mut Rt, count: usize, properties: Value) -> PyResult<Gc<List>> {
+    let total = count.checked_add(1).ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    // Allocated before its owner, as `with_capacity` does: pinned by this frame meanwhile.
+    let buffer = rt.heap_buffer::<Value>(total)?;
+    // SAFETY: the word past the capacity is the properties slot; it is written before the flag
+    // that makes the collector trace it is published, with no safepoint in between.
+    unsafe { buffer.as_ptr().add(count).write(properties) };
+    let list = empty(rt)?;
+    list.items.set(buffer.as_ptr());
+    list.cap.set(count);
+    // SAFETY: just this type-local header word of the fresh list, under the GIL.
+    unsafe { (*list.header_ptr().as_ptr()).set_aux(list.header().aux() | JS_PROPERTIES) };
+    rt.barrier(list);
+    Ok(list)
 }
 
 /// Whether JS element stores and appends must check attributes (see [`set_js_locked`]).

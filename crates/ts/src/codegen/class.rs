@@ -76,6 +76,9 @@ impl<'a> Cx<'a> {
         self.enter_block(BlockKey::Class(class.span.start), &[]);
         // Every evaluation of the class makes new private names: one environment for its
         // instance names and one for its static names, which each name's binding holds.
+        // The instance environment stays in a register until the class exists, which then
+        // gives its instances fields for the names (`JsPrivateOp::Bind`).
+        let mut instance_environment = None;
         for is_static in [false, true] {
             let mut placement = info.privates.iter().filter(|private| private.is_static == is_static).peekable();
             if placement.peek().is_none() {
@@ -88,7 +91,11 @@ impl<'a> Cx<'a> {
             for private in info.privates.iter().filter(|private| private.is_static == is_static) {
                 self.store_binding(private.binding, environment);
             }
-            self.free_reg(environment);
+            if is_static {
+                self.free_reg(environment);
+            } else {
+                instance_environment = Some(environment);
+            }
         }
         self.classes.push(info.binding);
         let mut window = self.regs().open_call();
@@ -108,6 +115,12 @@ impl<'a> Cx<'a> {
         let count = Count(window.args());
         self.e().abcx(Op::CALL, dst, start, count, site);
         self.regs().close_call(window);
+        if let Some(environment) = instance_environment {
+            let bound = self.alloc();
+            self.private_op(JsPrivateOp::Bind, 0, &[dst, environment], bound);
+            self.free_reg(bound);
+            self.free_reg(environment);
+        }
         self.store_binding(info.binding, dst);
         for member in class.members {
             if let ClassMember::Method {

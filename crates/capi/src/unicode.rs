@@ -2,7 +2,7 @@
 //! character predicates, over x2's canonical fixed-width string storage.
 //!
 //! A `str` crosses as a mirror of kind `Str` pointing at stable, NUL-terminated units
-//! (materialized once for append-buffer prefixes). `PyUnicode_New` allocates the x2 string
+//! (materialized once for out-of-line units: append-buffer prefixes and shared slices). `PyUnicode_New` allocates the x2 string
 //! at once, so C fills it in place before publishing it. The UTF-8 form of a non-ASCII
 //! string is cached in the mirror and freed with it. This module also holds the small
 //! helpers the other text and buffer files share.
