@@ -165,7 +165,8 @@ pub(crate) unsafe extern "C" fn buffer_index_i32(base: *const [u8; 4], len: i64,
     if start >= stop { return -1 }
     // SAFETY: 0 <= start < stop <= len; [u8; 4] imposes no alignment on the buffer.
     let words = unsafe { core::slice::from_raw_parts(base.add(start as usize), (stop - start) as usize) };
-    objects::buffer::position_i32(words, needle).map_or(-1, |i| start + i as i64)
+    let probe = objects::buffer::Probe::exact(u64::from(needle.cast_unsigned()));
+    objects::buffer::position(words, probe).map_or(-1, |i| start + i as i64)
 }
 
 /// # Safety
