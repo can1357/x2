@@ -814,6 +814,14 @@ pub enum Intrinsic {
     TypedArrayAt,
     /// `%TypedArray%.prototype.fill` with integral Number value and bounds.
     TypedArrayFill,
+    /// `%TypedArray%.prototype.indexOf`: a vector scan of the live elements.
+    TypedArrayIndexOf,
+    /// `%TypedArray%.prototype.lastIndexOf`: a reverse vector scan of the live elements.
+    TypedArrayLastIndexOf,
+    /// `%TypedArray%.prototype.includes`: a vector scan of the live elements.
+    TypedArrayIncludes,
+    /// `Bun.indexOfLine`: `memchr` of `\n` in a JS buffer's bytes.
+    IndexOfLine,
     /// JavaScript `Array.isArray` for inputs whose tag decides the brand.
     IsArray,
     /// `Object.keys`: enumerable own strings.
