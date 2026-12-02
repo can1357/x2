@@ -69,6 +69,7 @@ impl ElemKind {
     }
 
     /// `log2` of the element width.
+    #[inline]
     pub const fn shift(self) -> u32 {
         match self {
             Self::I8 | Self::U8 | Self::U8Clamped => 0,
@@ -79,6 +80,7 @@ impl ElemKind {
     }
 
     /// Bytes per element (`BYTES_PER_ELEMENT`).
+    #[inline]
     pub const fn width(self) -> usize {
         1 << self.shift()
     }
@@ -119,11 +121,13 @@ impl ElemKind {
     }
 
     /// Whether elements are BigInts (content type `BigInt` rather than `Number`).
+    #[inline]
     pub const fn is_bigint(self) -> bool {
         matches!(self, Self::BigI64 | Self::BigU64)
     }
 
     /// Whether elements are floating point.
+    #[inline]
     pub const fn is_float(self) -> bool {
         matches!(self, Self::F16 | Self::F32 | Self::F64)
     }

@@ -75,7 +75,8 @@ pub(crate) use shared::SharedStore;
 
 use super::{registered, type_rt};
 pub(crate) use typed_array::builtin_prototype;
-pub use typed_array::{fill_int_range, trace_length_input, trace_new_length};
+pub use codecs::line_index;
+pub use typed_array::{Search, fill_int_range, search_elements, trace_length_input, trace_new_length};
 pub(crate) use typed_array::install_symbols as install_typed_array_symbols;
 use crate::registry::TypeKey;
 

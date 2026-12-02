@@ -159,11 +159,11 @@ static METHODS: &[MethodDef] = &[
     method("findLast", find_last),
     method("findLastIndex", find_last_index),
     method("forEach", for_each),
-    method("includes", includes),
-    method("indexOf", index_of),
+    method("includes", includes).as_intrinsic(objects::Intrinsic::TypedArrayIncludes),
+    method("indexOf", index_of).as_intrinsic(objects::Intrinsic::TypedArrayIndexOf),
     method("join", join),
     method("keys", keys),
-    method("lastIndexOf", last_index_of),
+    method("lastIndexOf", last_index_of).as_intrinsic(objects::Intrinsic::TypedArrayLastIndexOf),
     method("map", map),
     method("reduce", reduce),
     method("reduceRight", reduce_right),
@@ -878,138 +878,212 @@ fn filter(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     Ok(created)
 }
 
-/// Which index search runs.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Search {
+/// The search a `%TypedArray%.prototype` method makes; compiled code passes it to
+/// [`search_elements`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(i64)]
+pub enum Search {
+    /// `includes`: `SameValueZero`, answered with a boolean.
     Includes,
+    /// `indexOf`: strict equality, the first index from fromIndex.
     IndexOf,
+    /// `lastIndexOf`: strict equality, the last index up to fromIndex.
     LastIndexOf,
 }
 
-/// A search value in the representation elements compare against.
-enum Needle {
-    Number(f64),
-    Integer(i128),
+impl Search {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Includes => "includes",
+            Self::IndexOf => "indexOf",
+            Self::LastIndexOf => "lastIndexOf",
+        }
+    }
+
+    fn answer(self, found: Option<usize>) -> Value {
+        match (self, found) {
+            (Self::Includes, found) => Value::from_bool(found.is_some()),
+            (_, Some(index)) => int_value(index as i64),
+            (_, None) => int_value(-1),
+        }
+    }
 }
 
-impl Needle {
-    /// The needle for `value`; `None` when no element can match (other types, or `NaN`
-    /// outside `includes`).
-    fn of(kind: ElemKind, value: Value, same_value_zero: bool) -> Option<Self> {
+/// The elements of a kind a search value equals.
+enum Target {
+    /// None: another type, a fraction, or outside the kind's range or precision.
+    None,
+    /// The elements whose bits the probe accepts.
+    Bits(buffer::Probe),
+    /// Every NaN (`includes(NaN)` of a float kind: NaN has many encodings).
+    NaN,
+}
+
+impl Target {
+    #[inline]
+    fn of(kind: ElemKind, value: Value, same_value_zero: bool) -> Self {
         if kind.is_bigint() {
-            return objects::int::operand_small(super::super::bigint::integer(value)?).map(Self::Integer);
+            let integer = super::super::bigint::integer(value).and_then(objects::int::operand_small);
+            let bits = integer.and_then(|integer| match kind {
+                ElemKind::BigI64 => i64::try_from(integer).ok().map(i64::cast_unsigned),
+                _ => u64::try_from(integer).ok(),
+            });
+            return bits.map_or(Self::None, |bits| Self::Bits(buffer::Probe::exact(bits)));
         }
-        let number = number_of(value)?;
-        if number.is_nan() && !same_value_zero {
-            return None;
-        }
-        Some(Self::Number(number))
-    }
-
-    fn matches(&self, kind: ElemKind, bits: u64) -> bool {
-        match *self {
-            Self::Integer(integer) => element::integer(kind, bits) == integer,
-            Self::Number(number) => {
-                let item = element::number(kind, bits);
-                if number.is_nan() { item.is_nan() } else { item == number }
+        if kind.is_float() {
+            let Some(number) = number_of(value) else { return Self::None };
+            if number.is_nan() {
+                return if same_value_zero { Self::NaN } else { Self::None };
             }
+            let (bits, sign) = match kind {
+                ElemKind::F16 => match buffer::f64_to_half(number) {
+                    Some(half) if buffer::half_to_f64(half) == number => (u64::from(half), 1 << 15),
+                    _ => return Self::None,
+                },
+                ElemKind::F32 => {
+                    let single = number as f32;
+                    if f64::from(single) != number {
+                        return Self::None;
+                    }
+                    (u64::from(single.to_bits()), 1 << 31)
+                }
+                _ => (number.to_bits(), 1 << 63),
+            };
+            // Both zeros equal zero: their sign bit is not compared.
+            return Self::Bits(if number == 0.0 {
+                buffer::Probe { bits: 0, mask: !sign }
+            } else {
+                buffer::Probe::exact(bits)
+            });
         }
-    }
-
-    /// The byte to look for in a width-1 array, when the needle is one.
-    fn byte(&self, kind: ElemKind) -> Option<u8> {
-        let Self::Number(number) = *self else {
-            return None;
+        let integer = if value.is_int() {
+            value.as_int()
+        } else {
+            match number_of(value) {
+                // A NaN or infinite fraction fails too; the cast saturates past every range.
+                Some(number) if number.fract() == 0.0 => number as i64,
+                _ => return Self::None,
+            }
         };
-        if number.fract() != 0.0 {
-            return None;
+        let (low, high) = match kind {
+            ElemKind::I8 => (i8::MIN.into(), i8::MAX.into()),
+            ElemKind::U8 | ElemKind::U8Clamped => (0, u8::MAX.into()),
+            ElemKind::I16 => (i16::MIN.into(), i16::MAX.into()),
+            ElemKind::U16 => (0, u16::MAX.into()),
+            ElemKind::I32 => (i32::MIN.into(), i32::MAX.into()),
+            _ => (0, u32::MAX.into()),
+        };
+        if !(low..=high).contains(&integer) {
+            return Self::None;
         }
-        match kind {
-            ElemKind::I8 if (-128.0..=127.0).contains(&number) => Some(number as i8 as u8),
-            ElemKind::U8 | ElemKind::U8Clamped if (0.0..=255.0).contains(&number) => Some(number as u8),
-            _ => None,
-        }
+        let bits = integer.cast_unsigned() & (u64::MAX >> (64 - 8 * kind.width()));
+        Self::Bits(buffer::Probe::exact(bits))
     }
+}
+
+/// The first (with `last`, the last) element of `kind` in `start..end` at `data` that
+/// `target` names.
+///
+/// # Safety
+/// `start <= end` and `end` elements of `kind` lie in the live span at `data`; no guest code
+/// runs meanwhile.
+#[inline]
+unsafe fn locate(data: *const u8, kind: ElemKind, start: usize, end: usize, target: Target, last: bool) -> Option<usize> {
+    /// # Safety
+    /// `count` words of `N` bytes are readable at `at`.
+    #[inline(always)]
+    unsafe fn words<const N: usize>(at: *const u8, count: usize, probe: buffer::Probe, last: bool) -> Option<usize> {
+        // SAFETY: the caller's words; `[u8; N]` needs no alignment.
+        let words = unsafe { slice::from_raw_parts(at.cast::<[u8; N]>(), count) };
+        if last { buffer::rposition(words, probe) } else { buffer::position(words, probe) }
+    }
+    let count = end - start;
+    let found = match target {
+        Target::None => None,
+        Target::NaN => {
+            debug_assert!(!last, "only includes matches NaN");
+            // SAFETY: every probed index is below `end`.
+            (start..end).position(|index| element::number(kind, unsafe { read(data, kind, index) }).is_nan())
+        }
+        // SAFETY: `start..end` lies in the live span.
+        Target::Bits(probe) => unsafe {
+            let at = data.add(start << kind.shift());
+            match kind.width() {
+                1 => words::<1>(at, count, probe, last),
+                2 => words::<2>(at, count, probe, last),
+                4 => words::<4>(at, count, probe, last),
+                _ => words::<8>(at, count, probe, last),
+            }
+        },
+    };
+    found.map(|offset| start + offset)
+}
+
+/// The elements a search from `from` (`ToIntegerOrInfinity` of fromIndex, saturated; `i64::MAX`
+/// for `lastIndexOf`'s omitted one) visits among `length`; `None` when there are none.
+#[inline]
+fn window(from: i64, length: usize, mode: Search) -> Option<(usize, usize)> {
+    let length = length as i64;
+    if mode == Search::LastIndexOf {
+        let last = if from >= 0 { from.min(length - 1) } else { length.saturating_add(from) };
+        (last >= 0).then(|| (0, last as usize + 1))
+    } else {
+        let first = if from >= 0 { from } else { length.saturating_add(from).max(0) };
+        (first < length).then_some((first as usize, length as usize))
+    }
+}
+
+/// The match of `value` from `from` in a view of `length` elements before fromIndex's
+/// coercion, searching the elements it has now. For `includes`, `undefined` also matches the
+/// elements a shrink during the coercion took away.
+fn search(array: &JsTypedArray, value: Value, from: i64, length: usize, mode: Search) -> Option<usize> {
+    let (start, end) = window(from, length, mode)?;
+    let span = array.span();
+    let current = span.map_or(0, |(_, count)| count);
+    if mode == Search::Includes && value.is_undefined() && end > current.max(start) {
+        return Some(current.max(start));
+    }
+    let (data, _) = span?;
+    let end = end.min(current);
+    if start >= end {
+        return None;
+    }
+    let kind = array.kind();
+    let target = Target::of(kind, value, mode == Search::Includes);
+    // SAFETY: `start < end <= current`, the live count; the scan runs no guest code.
+    unsafe { locate(data, kind, start, end, target, mode == Search::LastIndexOf) }
 }
 
 /// `includes`/`indexOf`/`lastIndexOf`.
 fn index_search(rt: &mut Rt, this: Value, args: &[Value], mode: Search) -> PyResult<Value> {
-    let method = match mode {
-        Search::Includes => "includes",
-        Search::IndexOf => "indexOf",
-        Search::LastIndexOf => "lastIndexOf",
-    };
-    let not_found = if mode == Search::Includes { Value::FALSE } else { int_value(-1) };
     let array = this_array(rt, &this)?;
-    let kind = array.kind();
-    let (_, length) = live(rt, array, method)?;
+    let (_, length) = live(rt, array, mode.name())?;
     if length == 0 {
-        return Ok(not_found);
+        return Ok(mode.answer(None));
     }
-    let search = arg(args, 0);
-    let (start, end) = if mode == Search::LastIndexOf {
-        let from = if args.len() > 1 { to_integer_or_infinity(rt, args[1])? } else { length as f64 - 1.0 };
-        let last = if from >= 0.0 { from.min(length as f64 - 1.0) } else { length as f64 + from };
-        if last < 0.0 {
-            return Ok(not_found);
-        }
-        (0, last as usize + 1)
-    } else {
-        let from = to_integer_or_infinity(rt, arg(args, 1))?;
-        let first = if from >= 0.0 { from } else { (length as f64 + from).max(0.0) };
-        if first >= length as f64 {
-            return Ok(not_found);
-        }
-        (first as usize, length)
+    let from = match args.get(1) {
+        None if mode == Search::LastIndexOf => i64::MAX,
+        // Saturating, as is the cast of an infinity.
+        from => to_integer_or_infinity(rt, from.copied().unwrap_or(Value::UNDEFINED))? as i64,
     };
-    let span = array.span();
-    let current = span.map_or(0, |(_, count)| count);
-    if mode == Search::Includes && search.is_undefined() && end > current.max(start) {
-        return Ok(Value::TRUE);
-    }
-    let Some((data, _)) = span else {
-        return Ok(not_found);
-    };
-    let Some(needle) = Needle::of(kind, search, mode == Search::Includes) else {
-        return Ok(not_found);
-    };
-    let limit = end.min(current);
-    if start >= limit {
-        return Ok(not_found);
-    }
-    let found = if kind == ElemKind::I32 && mode != Search::LastIndexOf
-        && let Needle::Number(number) = needle && array.core.cell.get().can_compare()
-    {
-        let word = number as i32;
-        if f64::from(word) != number {
-            return Ok(not_found);
-        }
-        // SAFETY: the post-coercion window is in bounds, the cell is private and
-        // unexported, and no guest code runs during the scan. Byte arrays need no alignment.
-        let words = unsafe { slice::from_raw_parts(data.cast::<[u8; 4]>().add(start), limit - start) };
-        buffer::position_i32(words, word).map(|offset| start + offset)
-    } else if let Some(byte) = needle.byte(kind) {
-        // SAFETY: `start..limit` lies inside the live span; no guest code runs while the
-        // slice exists.
-        let bytes = unsafe { slice::from_raw_parts(data.add(start), limit - start) };
-        let position = if mode == Search::LastIndexOf {
-            bytes.iter().rposition(|&item| item == byte)
-        } else {
-            bytes.iter().position(|&item| item == byte)
-        };
-        position.map(|offset| start + offset)
-    } else if mode == Search::LastIndexOf {
-        // SAFETY: every probed index is below `limit`, inside the live span.
-        (start..limit).rev().find(|&index| needle.matches(kind, unsafe { read(data, kind, index) }))
-    } else {
-        // SAFETY: as above.
-        (start..limit).find(|&index| needle.matches(kind, unsafe { read(data, kind, index) }))
-    };
-    Ok(match (found, mode) {
-        (Some(_), Search::Includes) => Value::TRUE,
-        (Some(index), _) => int_value(index as i64),
-        (None, _) => not_found,
-    })
+    Ok(mode.answer(search(array, arg(args, 0), from, length, mode)))
+}
+
+/// The [`Search`] `mode` of `value` in a view compiled code resolved: the index found or `-1`
+/// (`includes` too).
+///
+/// The view has `count` elements of `kind` at `data`, and the search starts at the integer
+/// fromIndex `from` (`i64::MAX` for `lastIndexOf`'s omitted one); no coercion runs.
+///
+/// # Safety
+/// `count` elements of `kind` are readable at `data` through the call.
+#[inline]
+pub unsafe fn search_elements(data: *const u8, count: usize, kind: ElemKind, value: Value, from: i64, mode: Search) -> i64 {
+    let Some((start, end)) = window(from, count, mode) else { return -1 };
+    let target = Target::of(kind, value, mode == Search::Includes);
+    // SAFETY: the window lies among the caller's elements.
+    let found = unsafe { locate(data, kind, start, end, target, mode == Search::LastIndexOf) };
+    found.map_or(-1, |index| index as i64)
 }
 
 fn includes(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {

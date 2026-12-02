@@ -25,6 +25,7 @@
 //! | `encodeHex(src, start?, end?)` / `decodeHex(str)` | lowercase hex; decoding stops at the first invalid pair |
 //! | `compare(a, b)` | `-1`, `0` or `1` (bytewise) |
 //! | `indexOf(hay, needle, from?)` / `lastIndexOf(hay, needle, from?)` | byte offset or `-1` |
+//! | `indexOfLine(buffer, offset?)` | `Bun.indexOfLine`: the byte offset of the first `\n` at or after `offset`, or `-1` (JS buffers only) |
 //! | `fillPattern(dst, pattern, start?, end?)` | `dst`, with `pattern` repeated over the range (aliasing allowed) |
 //! | `copyBytes(dst, dstStart, src, srcStart?, srcEnd?)` | bytes copied (truncated to fit; overlap allowed) |
 
@@ -43,6 +44,7 @@ use super::{
     BackingCell, JsTypedArray, ViewCore, ViewPlan, array_buffer_from_vec, js_bytes, kind_class,
     typed_array,
 };
+use crate::js_runtime::js_error::invalid_arguments;
 use crate::js_runtime::ops_helpers::{get_prop, is_primitive, js_truthy};
 use crate::js_runtime::{
     add_natives, arg, from_utf16, int_value, name, put, rust_text, syntax_error, type_error,
@@ -75,6 +77,7 @@ static FUNCTIONS: &[MethodDef] = &[
     function("compare", compare),
     function("indexOf", index_of),
     function("lastIndexOf", last_index_of),
+    function("indexOfLine", index_of_line).as_intrinsic(objects::Intrinsic::IndexOfLine).with_js_length(1),
     function("fillPattern", fill_pattern),
     function("copyBytes", copy_bytes),
 ];
@@ -734,6 +737,45 @@ fn last_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             Ok(int_value(found.map_or(-1, |offset| offset as i64)))
         })
     })
+}
+
+/// `Bun.indexOfLine(buffer, offset?)`. The offset is a Number (`ToNumber`, truncated) or a
+/// BigInt, saturated to 64 bits as Bun's `coerce(i64)` does.
+///
+/// # Errors
+/// Bun's `ERR_INVALID_ARG_TYPE` `TypeError` when `buffer` is no `ArrayBuffer`, typed array or
+/// `DataView` (before the offset is read); errors of the offset's `valueOf`.
+fn index_of_line(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let buffer = arg(args, 0);
+    if js_bytes(&buffer).is_none() {
+        return Err(invalid_arguments(rt, "buffer must be an ArrayBuffer or ArrayBufferView"));
+    }
+    let offset = arg(args, 1);
+    let offset = if objects::int::js_object(offset).is_some() {
+        match objects::int::operand_small(offset) {
+            Some(small) => small.clamp(i64::MIN.into(), i64::MAX.into()) as i64,
+            None if objects::int::is_negative(offset) => i64::MIN,
+            None => i64::MAX,
+        }
+    } else {
+        // Saturating, as is the cast of an infinity.
+        to_integer_or_infinity(rt, offset)? as i64
+    };
+    // The offset's coercion may have detached the buffer: then it has no bytes.
+    let Some(Some((cell, data, length, _))) = js_bytes(&buffer) else { return Ok(int_value(-1)) };
+    // SAFETY: the live span `cell` keeps; nothing runs while the slice exists.
+    let found = line_index(unsafe { slice::from_raw_parts(data, length) }, offset);
+    drop(cell);
+    Ok(int_value(found))
+}
+
+/// The offset of the first `\n` in `bytes` at or after `offset` (a negative one counts from 0),
+/// or -1: `Bun.indexOfLine` past its coercions, for compiled code too.
+#[inline]
+pub fn line_index(bytes: &[u8], offset: i64) -> i64 {
+    let start = usize::try_from(offset).unwrap_or(0);
+    let Some(rest) = bytes.get(start..) else { return -1 };
+    memchr::memchr(b'\n', rest).map_or(-1, |at| (start + at) as i64)
 }
 
 fn fill_pattern(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
