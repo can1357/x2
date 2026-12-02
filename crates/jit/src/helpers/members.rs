@@ -4,6 +4,7 @@ use abi::{Thread, Value};
 use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::{Gc, lookup_to_abi, to_abi, unit_to_abi};
+use vm::js_runtime::buffers::{ElemKind, Search};
 use vm::js_runtime::{self, typed_array};
 
 use super::{ALLOC_RAISE, ArgKind, Effects, IrType, TH, VL, runtime};
@@ -55,6 +56,14 @@ super::js_helpers!(members;
     JS_TYPED_SET => ("js_typed_set", typed_set, &[VL, VL, VL], IrType::NIL, Effects::STORE),
     /// Fills an integer-bounded range of a live, writable Number typed array.
     JS_TYPED_FILL => ("js_typed_fill", typed_fill, &[VL, ArgKind::I64, ArgKind::I64, ArgKind::I64], IrType::VAL, Effects::STORE),
+    /// `indexOf`/`lastIndexOf`/`includes` of any value from an integer fromIndex over the
+    /// elements of a live fixed-length view the trace resolved (`buffers::search_elements`):
+    /// the index or -1.
+    JS_TYPED_SEARCH => ("js_typed_search", typed_search,
+        &[ArgKind::Ptr, ArgKind::I64, VL, ArgKind::I64, ArgKind::I64, ArgKind::I64], IrType::I64, Effects::LOAD),
+    /// `Bun.indexOfLine` from an integer offset over the bytes of a live view the trace
+    /// resolved (`buffers::line_index`): the index or -1.
+    JS_INDEX_OF_LINE => ("js_index_of_line", index_of_line, &[ArgKind::Ptr, ArgKind::I64, ArgKind::I64], IrType::I64, Effects::LOAD),
     /// The `for … in` key iterator of a source whose enumeration starts without user code
     /// (`js_runtime::for_in_iterator`), or `MISSING` before any effect.
     JS_FOR_IN => ("js_for_in", for_in, &[TH, VL], IrType::VAL, ALLOC_RAISE.with(Effects::LOAD)),
@@ -88,6 +97,22 @@ unsafe extern "C" fn for_in_end(th: *mut Thread, state: Value) -> i64 {
 
 extern "C" fn typed_fill(this: Value, value: i64, start: i64, end: i64) -> u64 {
     js_runtime::buffers::fill_int_range(this, value, start, end).to_bits()
+}
+
+/// # Safety
+/// The trace proved `count` elements of `kind` live at `data`.
+unsafe extern "C" fn typed_search(
+    data: *const u8, count: i64, value: Value, from: i64, kind: ElemKind, mode: Search,
+) -> i64 {
+    // SAFETY: caller contract.
+    unsafe { js_runtime::buffers::search_elements(data, count as usize, kind, value, from, mode) }
+}
+
+/// # Safety
+/// The trace proved `len` bytes live at `data`.
+unsafe extern "C" fn index_of_line(data: *const u8, len: i64, offset: i64) -> i64 {
+    // SAFETY: caller contract.
+    js_runtime::buffers::line_index(unsafe { core::slice::from_raw_parts(data, len as usize) }, offset)
 }
 
 extern "C" fn switch_key(value: Value, table: Value) -> u64 {

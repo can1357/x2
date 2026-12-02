@@ -68,6 +68,8 @@ pub(super) fn record(
         JsAppendResult => append_result,
         CollectionForEachStep => collection_step,
         TypedArrayFill => typed_fill,
+        TypedArrayIndexOf | TypedArrayLastIndexOf | TypedArrayIncludes => typed_search,
+        IndexOfLine => index_of_line,
         JsHasOwn | JsHasOwnProperty | JsObjectKeys | JsOwnKeys | JsOwnSymbols | JsOwnDescriptor => property,
         IsFinite | IsNan => float_predicate,
         _ => return Ok(None),
@@ -76,13 +78,16 @@ pub(super) fn record(
         NativeEntry::Unbound { def, owner } => {
             let Some(slot) = args.next() else { return Ok(None) };
             let actual = runtime(rec).type_of(rec.value(slot));
-            if actual != owner && !(matches!(kind, TypedArrayAt | TypedArrayFill) && objects::descr::receiver_fits(actual, owner)) {
+            let typed = matches!(kind, TypedArrayAt | TypedArrayFill | TypedArrayIndexOf | TypedArrayLastIndexOf | TypedArrayIncludes);
+            if actual != owner && !(typed && objects::descr::receiver_fits(actual, owner)) {
                 return Ok(None);
             }
             (def, Input::Slot(slot), Some(actual))
         }
         NativeEntry::Bound { def, bound } => {
-            let first = if matches!(kind, PyStartsWith | PyEndsWith | PyFind | BufferIndex | IntIsInteger | FloatIsInteger | BitLength | BitCount | TypedArrayAt | TypedArrayFill) {
+            let first = if matches!(kind, PyStartsWith | PyEndsWith | PyFind | BufferIndex | IntIsInteger | FloatIsInteger | BitLength | BitCount
+                | TypedArrayAt | TypedArrayFill | TypedArrayIndexOf | TypedArrayLastIndexOf | TypedArrayIncludes)
+            {
                 Input::Bound(bound)
             } else if let Some(slot) = args.next() {
                 Input::Slot(slot)
@@ -211,6 +216,57 @@ fn typed_fill(rec: &mut Recorder, _: Intrinsic, first: Input, args: Range<usize>
     let result = helpers::call(rec, JS_TYPED_FILL, &[this, value, start, end])?;
     rec.guard_accepted(result)?;
     Ok(Some(this))
+}
+
+/// An integer fromIndex, or the omitted one (`lastIndexOf`'s is `i64::MAX`, the last
+/// element), widened; `None` for another operand, which a coercion may observe.
+fn integer_or_omitted(rec: &mut Recorder, slot: Option<usize>, omitted: i64) -> RecResult<Option<IrRef>> {
+    let Some(slot) = slot else { return rec.ki64(omitted).map(Some) };
+    if !rec.value(slot).is_int() {
+        return Ok(None);
+    }
+    let r = rec.get(slot)?;
+    if rec.ty(r) != IrType::INT {
+        return Ok(None);
+    }
+    access::widen(rec, r).map(Some)
+}
+
+/// `indexOf`, `lastIndexOf` or `includes` of a typed array of a guarded class with any search
+/// value (compared without coercion) and an integer or omitted fromIndex.
+fn typed_search(rec: &mut Recorder, kind: Intrinsic, first: Input, args: Range<usize>) -> RecResult<Option<IrRef>> {
+    use vm::js_runtime::buffers::Search;
+    let mode = match kind {
+        Intrinsic::TypedArrayIncludes => Search::Includes,
+        Intrinsic::TypedArrayIndexOf => Search::IndexOf,
+        _ => Search::LastIndexOf,
+    };
+    if !(1..=2).contains(&args.len()) {
+        return Ok(None);
+    }
+    let omitted = if mode == Search::LastIndexOf { i64::MAX } else { 0 };
+    let Some(from) = integer_or_omitted(rec, args.clone().nth(1), omitted)? else { return Ok(None) };
+    let value = access::value_ref(rec, args.start)?;
+    let receiver = first.get(rec)?;
+    let Some(index) = crate::record::js::typed_array_search(rec, first.value(rec), receiver, value, from, mode)? else {
+        return Ok(None);
+    };
+    if mode == Search::Includes {
+        let zero = rec.ki64(0)?;
+        return rec.emit(IrOp::CMPLE, IrType::BOOL, zero.0, index.0).map(Some);
+    }
+    access::narrow(rec, index).map(Some)
+}
+
+/// `Bun.indexOfLine(buffer, offset?)` with an integer or omitted offset on a typed array.
+fn index_of_line(rec: &mut Recorder, _: Intrinsic, first: Input, mut args: Range<usize>) -> RecResult<Option<IrRef>> {
+    let Input::Slot(slot) = first else { return Ok(None) };
+    if args.len() > 1 {
+        return Ok(None);
+    }
+    let Some(offset) = integer_or_omitted(rec, args.next(), 0)? else { return Ok(None) };
+    let Some(index) = crate::record::js::index_of_line(rec, slot, offset)? else { return Ok(None) };
+    access::narrow(rec, index).map(Some)
 }
 
 /// A filter traverses many inputs into one dense result. Record its amortized

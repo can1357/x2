@@ -60,7 +60,7 @@ pub(super) mod bigint;
 pub(super) mod diamond;
 mod typed;
 pub(super) mod utf16;
-pub(super) use typed::typed_array_at;
+pub(super) use typed::{index_of_line, typed_array_at, typed_array_search};
 
 /// An operand: a constant (`K` operand) or a register.
 #[derive(Clone, Copy)]

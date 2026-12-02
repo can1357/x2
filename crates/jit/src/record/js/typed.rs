@@ -108,12 +108,8 @@ fn index(rec: &mut Recorder, key: Operand) -> RecResult<Option<(IrRef, i64)>> {
 
 /// The address of element `index` (checked) of the live view `receiver` of `kind`.
 fn element(rec: &mut Recorder, receiver: IrRef, kind: ElemKind, index: IrRef) -> RecResult<IrRef> {
-    let cell = guard_live(rec, receiver)?;
-    let count = length(rec, receiver)?;
+    let (first, count) = elements(rec, receiver)?;
     rec.guard(IrOp::ABC, count, index)?;
-    let data = rec.emit(IrOp::FLOAD, IrType::PTR, cell.0, Field::BackingData as u16)?;
-    let offset = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::JsTaByteOffset as u16)?;
-    let first = rec.emit(IrOp::ADD, IrType::PTR, data.0, offset.0)?;
     if kind.shift() == 3 {
         // AREF is base + index * 8: both backends can use a scaled memory operand.
         return rec.emit(IrOp::AREF, IrType::PTR, first.0, index.0);
@@ -126,6 +122,16 @@ fn element(rec: &mut Recorder, receiver: IrRef, kind: ElemKind, index: IrRef) ->
         }
     };
     rec.emit(IrOp::ADD, IrType::PTR, first.0, bytes.0)
+}
+
+/// The address of the first element and the element count of the live view `receiver`.
+fn elements(rec: &mut Recorder, receiver: IrRef) -> RecResult<(IrRef, IrRef)> {
+    let cell = guard_live(rec, receiver)?;
+    let count = length(rec, receiver)?;
+    let data = rec.emit(IrOp::FLOAD, IrType::PTR, cell.0, Field::BackingData as u16)?;
+    let offset = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::JsTaByteOffset as u16)?;
+    let first = rec.emit(IrOp::ADD, IrType::PTR, data.0, offset.0)?;
+    Ok((first, count))
 }
 
 /// Reads the element at `at` as the interpreter's Number: an immediate int for the integer
@@ -402,6 +408,58 @@ pub(in crate::record) fn typed_array_at(
     }
     let at = element(rec, receiver, kind, i)?;
     load(rec, kind, ty, at).map(Some)
+}
+
+/// A typed array of any kind whose elements a trace can address: fixed-length and in bounds.
+fn addressable(object: &Value) -> Option<&JsTypedArray> {
+    buffers::typed_array(object).filter(|array| fixed_length(array.flags()) && array.byte_span().is_some())
+}
+
+/// The first element and the element count of the [`addressable`] `array`'s view `receiver`,
+/// whose class (fixing the kind) the caller guarded: its flags and live bounds are guarded,
+/// leaving views that went out of bounds to the interpreter.
+fn view(rec: &mut Recorder, array: &JsTypedArray, receiver: IrRef) -> RecResult<(IrRef, IrRef)> {
+    guard_flags(rec, receiver, array.flags())?;
+    elements(rec, receiver)
+}
+
+/// `%TypedArray%.prototype.indexOf`/`lastIndexOf`/`includes` (`mode`) of the boxed `value`
+/// from the widened integer `from`, on the guarded `receiver` of an [`addressable`] `object`:
+/// the view's elements in IR, then a read-only scan (`js_typed_search`), the index or -1.
+pub(in crate::record) fn typed_array_search(
+    rec: &mut Recorder,
+    object: Value,
+    receiver: IrRef,
+    value: IrRef,
+    from: IrRef,
+    mode: buffers::Search,
+) -> RecResult<Option<IrRef>> {
+    let Some(array) = addressable(&object) else { return Ok(None) };
+    if rec.ty(receiver) != IrType::OBJ {
+        return Ok(None);
+    }
+    let (first, count) = view(rec, array, receiver)?;
+    let kind = rec.ki64(array.kind() as i64)?;
+    let mode = rec.ki64(mode as i64)?;
+    helpers::call(rec, members::JS_TYPED_SEARCH, &[first, count, value, from, kind, mode]).map(Some)
+}
+
+/// `Bun.indexOfLine(buffer, offset)` with the widened integer `offset`, for an
+/// [`addressable`] typed array in `slot`: its class guarded and its bytes in IR, then
+/// `memchr` (`js_index_of_line`), the index or -1. Other buffers keep the native.
+pub(in crate::record) fn index_of_line(rec: &mut Recorder, slot: usize, offset: IrRef) -> RecResult<Option<IrRef>> {
+    let object = rec.value(slot);
+    let Some(array) = addressable(&object) else { return Ok(None) };
+    let receiver = typed_receiver(rec, slot, object)?;
+    let (first, count) = view(rec, array, receiver)?;
+    let bytes = match array.kind().shift() {
+        0 => count,
+        shift => {
+            let shift = rec.ki64(i64::from(shift))?;
+            rec.emit(IrOp::BSHL, IrType::I64, count.0, shift.0)?
+        }
+    };
+    helpers::call(rec, members::JS_INDEX_OF_LINE, &[first, bytes, offset]).map(Some)
 }
 
 /// `R[A] = R[B][key]` for a typed array `object` and a Number key.
