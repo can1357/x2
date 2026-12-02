@@ -10,8 +10,8 @@
 //! or constant, `id => id === wanted` or `entry => entry.weight * 2`, and a projection
 //! `return x.name`, `entry => entry.enabled`, run the same way for every builtin calling it,
 //! without a frame. A body that returns a literal (`() => 4`) or one of its arguments
-//! unchanged (`(_, i) => i`) has no effects at all ([`Pure`]): `Array.from` and `map` fill its
-//! results without the calls. A callback
+//! unchanged (`(_, i) => i`) has no effects at all ([`Pure`]): `Array.from`, `map`, `filter`,
+//! `forEach`, `some` and `every` compute their results without the calls. A callback
 //! goes through [`RepeatedJsCall`], which reuses a validated entry frame or falls back to
 //! ordinary `call_this` dispatch for an exotic callable.
 
@@ -235,10 +235,7 @@ impl Pure {
     pub(super) fn of(rt: &mut Rt, callback: Value) -> PyResult<Option<Self>> {
         let Some(function) = Gc::<Function>::exact(callback) else { return Ok(None) };
         let code = function.code();
-        if !plain_body_flags(code) || vm_of(rt).local.trace.active() {
-            return Ok(None);
-        }
-        let param = first_param(code);
+        // The length first: most callbacks are longer.
         let (enter, ret, load) = if let Some([enter, ret]) = code.short_body() {
             (enter, ret, None)
         } else if let Some([enter, load, ret]) = code.short_body() {
@@ -246,6 +243,10 @@ impl Pure {
         } else {
             return Ok(None);
         };
+        if !plain_body_flags(code) || vm_of(rt).local.trace.active() {
+            return Ok(None);
+        }
+        let param = first_param(code);
         let returned = match load {
             None => (param..code.argcount()).contains(&ret.a()),
             Some(load) => {

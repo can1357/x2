@@ -1170,14 +1170,44 @@ fn array_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     })
 }
 
-/// `map` of an array without holes by a [`Pure`] callback: the results without calls. Every
-/// element is an own data property (an accessor element is a hole), so no `Get` runs code.
-fn filled_map(rt: &mut Rt, items: Gc<List>, callback: Value, array: Value) -> PyResult<Option<Value>> {
-    let Some(pure) = Pure::of(rt, callback)? else { return Ok(None) };
-    // After classifying, which may allocate.
+/// The [`Pure`] class of an iteration method's `callback` when the method may answer from it
+/// without visiting `items`: every element of an array without holes is an own data property
+/// (an accessor element is a hole), so no `Get` runs code.
+fn pure_over(rt: &mut Rt, items: Gc<List>, callback: Value) -> PyResult<Option<Pure>> {
     if list::has_holes(items) {
         return Ok(None);
     }
+    Pure::of(rt, callback)
+}
+
+/// Which elements of an array without holes a [`Pure`] callback, called with the iteration
+/// methods' arguments `(value, index, array)`, answers truthy for.
+#[derive(Clone, Copy)]
+enum Truthy {
+    /// All of them, or none: a literal, the array, or an argument not passed.
+    Every(bool),
+    /// All but the first: `(_, i) => i`.
+    AfterFirst,
+    /// Those whose value is truthy: `x => x`.
+    Value,
+}
+
+impl Truthy {
+    fn of(pure: Pure) -> Self {
+        match pure {
+            Pure::Constant(value) => Self::Every(js_truthy(value)),
+            Pure::Argument(0) => Self::Value,
+            Pure::Argument(1) => Self::AfterFirst,
+            // The array is an object.
+            Pure::Argument(2) => Self::Every(true),
+            Pure::Argument(_) => Self::Every(false),
+        }
+    }
+}
+
+/// `map` of an array without holes by a [`Pure`] callback: the results without calls.
+fn filled_map(rt: &mut Rt, items: Gc<List>, callback: Value, array: Value) -> PyResult<Option<Value>> {
+    let Some(pure) = pure_over(rt, items, callback)? else { return Ok(None) };
     let len = list::len(items);
     let out = match pure {
         Pure::Constant(value) => list::from_fn(rt, len, |_| value)?,
@@ -1194,11 +1224,28 @@ fn filled_map(rt: &mut Rt, items: Gc<List>, callback: Value, array: Value) -> Py
 fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "filter");
     default_species_or!(rt, items, args, "filter");
+    let callback = iteration_callable(rt, args)?;
+    if let Some(pure) = pure_over(rt, items, callback)? {
+        let len = list::len(items);
+        return match Truthy::of(pure) {
+            Truthy::Every(true) => list::copy_range(rt, items, 0, len),
+            Truthy::Every(false) => list::from_slice(rt, &[]),
+            Truthy::AfterFirst => list::copy_range(rt, items, len.min(1), len.saturating_sub(1)),
+            Truthy::Value => {
+                // SAFETY: `js_truthy` runs no code, and allocating does not move the items.
+                let values = unsafe { list::items_slice(&items) };
+                // Counted first, so that the result is allocated once.
+                let count = values.iter().filter(|&&value| js_truthy(value)).count();
+                let mut kept = values.iter().copied().filter(|&value| js_truthy(value));
+                Ok(list::from_fn(rt, count, |_| kept.next().expect("a counted element"))?.value(rt))
+            }
+        };
+    }
     let len = list::len(items);
     if let Some(result) = callback_arrays::collect(rt, args, len, true)? {
         return Ok(result);
     }
-    let callback = iteration_callback(rt, args)?;
+    let callback = Callback::new(callback, arg(args, 2));
     if len == 1 {
         let Some(value) = present_item(rt, items, 0)? else { return list::from_slice(rt, &[]); };
         return abi::rooted(rt, 1, |rt, root| {
@@ -1289,11 +1336,16 @@ fn array_reduce_right(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
 
 fn array_for_each(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "forEach");
+    let callback = iteration_callable(rt, args)?;
+    // Neither the reads nor the calls would be observed.
+    if pure_over(rt, items, callback)?.is_some() {
+        return Ok(Value::UNDEFINED);
+    }
     let len = list::len(items);
     if let Some(result) = callback_arrays::foreach(rt, args, len)? {
         return Ok(result);
     }
-    let callback = iteration_callback(rt, args)?;
+    let callback = Callback::new(callback, arg(args, 2));
     for index in 0..len {
         if let Some(value) = present_item(rt, items, index)? {
             visit(rt, &callback, value, index, args[0])?;
@@ -1371,11 +1423,23 @@ fn array_every(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 /// Finds a present index whose predicate has the requested truth value.
 fn array_test<const MATCH: bool>(rt: &mut Rt, args: &[Value], export: &'static str) -> PyResult<Value> {
     let items = this_array!(rt, args, export);
+    let callback = iteration_callable(rt, args)?;
+    if let Some(pure) = pure_over(rt, items, callback)? {
+        let len = list::len(items);
+        let found = match Truthy::of(pure) {
+            Truthy::Every(truth) => len > 0 && truth == MATCH,
+            // Index 0 is the only falsy one.
+            Truthy::AfterFirst => len > usize::from(MATCH),
+            // SAFETY: `js_truthy` runs no code.
+            Truthy::Value => unsafe { list::items_slice(&items) }.iter().any(|&value| js_truthy(value) == MATCH),
+        };
+        return Ok(Value::from_bool(if found { MATCH } else { !MATCH }));
+    }
     let len = list::len(items);
     if let Some(result) = callback_arrays::test(rt, args, len, MATCH)? {
         return Ok(result);
     }
-    let callback = iteration_callback(rt, args)?;
+    let callback = Callback::new(callback, arg(args, 2));
     for index in 0..len {
         if let Some(value) = present_item(rt, items, index)?
             && js_truthy(visit(rt, &callback, value, index, args[0])?) == MATCH

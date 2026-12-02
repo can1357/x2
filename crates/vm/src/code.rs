@@ -1220,7 +1220,21 @@ impl Code {
     /// and no error possible; prepared code is read through [`Self::canon`]. `None` for any
     /// other length, and for a JS function still held as source only, which only a call
     /// compiles: its caller treats it as unclassified until then.
+    #[inline]
     pub(crate) fn short_body<const N: usize>(&self) -> Option<[Ins; N]> {
+        if !self.is_prepared() {
+            return self.deferred_short_body();
+        }
+        // The length first: `canon` lays out the cache block to place the words.
+        if self.canon_len() != N {
+            return None;
+        }
+        self.canon().try_into().ok()
+    }
+
+    /// [`Self::short_body`] of code not prepared yet.
+    #[inline(never)]
+    fn deferred_short_body<const N: usize>(&self) -> Option<[Ins; N]> {
         if let Some(unit) = self.pending_unit() {
             return unit.code.as_slice().try_into().ok();
         }
@@ -1228,15 +1242,9 @@ impl Code {
             return None;
         }
         // SAFETY: a non-null pointer after the unit/lazy cases above points to the owned blob.
-        if let Some(blob) = unsafe { self.pending.get().cast::<BlobImage>().as_ref() } {
-            let mut words = blob.unit(self.blob_unit.get()).expect("indexed code unit").code();
-            return (words.len() == N).then(|| core::array::from_fn(|_| words.next().expect("counted word")));
-        }
-        // The length first: `canon` lays out the cache block to place the words.
-        if self.canon_len() != N {
-            return None;
-        }
-        self.canon().try_into().ok()
+        let blob = unsafe { self.pending.get().cast::<BlobImage>().as_ref() }?;
+        let mut words = blob.unit(self.blob_unit.get()).expect("indexed code unit").code();
+        (words.len() == N).then(|| core::array::from_fn(|_| words.next().expect("counted word")))
     }
 
     /// The number of closure cells from the loaded table or its deferred input.
