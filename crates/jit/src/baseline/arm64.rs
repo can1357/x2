@@ -197,6 +197,19 @@ struct Asm {
     /// The 64-bit constants literal loads read, placed after the code.
     pool: Vec<u64>,
     ok: bool,
+    /// Every test-bit branch as the inverse test over an unconditional `b`
+    /// ([`Self::tbz`]): for a function whose code is too long for `tbz`'s ±32 KiB.
+    long_tests: bool,
+}
+
+/// Why [`Asm::finish`] made no code.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Unfinished {
+    /// A test-bit branch's target lies beyond its ±32 KiB: assembling again with
+    /// [`Asm::long_tests`] reaches it.
+    TestRange,
+    /// Anything else.
+    Other,
 }
 
 /// What [`Asm::finish`] returns: the code bytes, the label positions (in words), the runtime
@@ -872,6 +885,7 @@ impl Asm {
             far: Vec::new(),
             pool: Vec::new(),
             ok: true,
+            long_tests: false,
         }
     }
 
@@ -893,6 +907,7 @@ impl Asm {
             far: Vec::with_capacity(words + 16),
             pool: Vec::new(),
             ok: true,
+            long_tests: false,
         }
     }
 
@@ -985,7 +1000,13 @@ impl Asm {
     }
 
     fn tbz(&mut self, nonzero: bool, rt: Gpr, bit: u32, label: Label) {
-        self.branch(a::tbz(nonzero, rt, bit, 0), Target::Label(label));
+        if self.long_tests {
+            // The inverse test skips a `b`, which reaches ±128 MiB; the flags stay as they were.
+            self.put(a::tbz(!nonzero, rt, bit, 8));
+            self.b(Target::Label(label));
+        } else {
+            self.branch(a::tbz(nonzero, rt, bit, 0), Target::Label(label));
+        }
     }
 
     /// Loads or stores through `[base, #offset]`, or through `x17` as an index when the
@@ -1179,16 +1200,21 @@ impl Asm {
 
     /// The code: both sections, labels resolved; with the label positions (in words) and the
     /// runtime branches (in bytes), and the bytes before the constant pool.
-    fn finish(mut self) -> Option<Finished> {
+    fn finish(self) -> Option<Finished> {
+        self.finish_checked().ok()
+    }
+
+    /// [`Self::finish`], saying why it made no code.
+    fn finish_checked(mut self) -> Result<Finished, Unfinished> {
         let hot_len = self.hot.len();
         let code = hot_len + self.cold.len();
         // The constant pool, 8-byte aligned (`brk` padding).
         let pool = code + code % 2;
         // Label positions in words (unbound ones stay `UNBOUND_LABEL`).
-        let hot_words = u32::try_from(hot_len).ok()?;
+        let hot_words = u32::try_from(hot_len).map_err(|_| Unfinished::Other)?;
         for label in &mut self.labels {
             if *label != UNBOUND_LABEL && *label & COLD_LABEL != 0 {
-                *label = (*label & !COLD_LABEL).checked_add(hot_words)?;
+                *label = (*label & !COLD_LABEL).checked_add(hot_words).ok_or(Unfinished::Other)?;
             }
         }
         for (at, _) in &mut self.far {
@@ -1204,22 +1230,25 @@ impl Asm {
             if target & Fixup::POOL == 0 {
                 let to = self.labels[target as usize];
                 if to == UNBOUND_LABEL {
-                    return None;
+                    return Err(Unfinished::Other);
                 }
                 let offset = (i64::from(to) - at as i64) * 4;
-                *word = a::with_branch_offset(*word, offset).ok()?;
+                *word = a::with_branch_offset(*word, offset).map_err(|_| {
+                    // `tbz`/`tbnz` (bits 25..31 `x011011`) reach ±32 KiB only.
+                    if *word & 0x7e00_0000 == 0x3600_0000 { Unfinished::TestRange } else { Unfinished::Other }
+                })?;
             } else {
                 // `ldr xt, literal`: imm19 words at bits 5..24, within ±1 MiB.
                 let index = (target & !Fixup::POOL) as usize;
                 let offset = (pool + index * 2) as i64 - at as i64;
                 if !(-(1 << 18)..1 << 18).contains(&offset) {
-                    return None;
+                    return Err(Unfinished::Other);
                 }
                 *word = *word & !(0x7_ffff << 5) | ((offset as u32 & 0x7_ffff) << 5);
             }
         }
         if !self.ok {
-            return None;
+            return Err(Unfinished::Other);
         }
         for position in &mut self.labels {
             if *position == UNBOUND_LABEL {
@@ -1238,7 +1267,7 @@ impl Asm {
             labels: Vec::new(),
             fixups: self.fixups,
         });
-        Some((bytes, self.labels, self.far, pool * 4))
+        Ok((bytes, self.labels, self.far, pool * 4))
     }
 }
 
@@ -2081,8 +2110,20 @@ struct Compiler<'a, 'b> {
 /// Emit each template once. Generic entries and template misses use cold bodies;
 /// bind those after selection, when adjacent generic instructions can be coalesced.
 pub fn assemble(input: &Input<'_>) -> Option<Assembled> {
+    match assemble_with(input, false) {
+        Ok(assembled) => Some(assembled),
+        // A function too long for `tbz`'s range: its test-bit branches as an inverse test
+        // over a `b` each (`Asm::long_tests`).
+        Err(Unfinished::TestRange) => assemble_with(input, true).ok(),
+        Err(Unfinished::Other) => None,
+    }
+}
+
+/// [`assemble`], with every test-bit branch in its long form when `long_tests`.
+fn assemble_with(input: &Input<'_>, long_tests: bool) -> Result<Assembled, Unfinished> {
     let words = input.canon.len();
     let mut asm = Asm::for_words(words);
+    asm.long_tests = long_tests;
     // The labels of the words come first: label `pc` is word `pc`'s.
     asm.labels.resize(words + 1, UNBOUND_LABEL);
     let pcs: Vec<Label> = (0..=words).map(Label).collect();
@@ -2116,10 +2157,10 @@ pub fn assemble(input: &Input<'_>) -> Option<Assembled> {
     let mut starts = Vec::with_capacity(words);
     let mut pc = 0;
     while pc < words {
-        let len = instruction_len(input.canon, pc)?;
+        let len = instruction_len(input.canon, pc).ok_or(Unfinished::Other)?;
         if pc + len > words {
             cold_path();
-            return None;
+            return Err(Unfinished::Other);
         }
         starts.push(pc);
         let label = compiler.pcs[pc];
@@ -2134,7 +2175,7 @@ pub fn assemble(input: &Input<'_>) -> Option<Assembled> {
     compiler.asm.bind(end);
     compiler.asm.put(Ok(a::brk(0)));
     if !input.stress && !compiler.generic.is_empty() {
-        compiler.runs = Runs::of(input.canon, &compiler.generic)?;
+        compiler.runs = Runs::of(input.canon, &compiler.generic).ok_or(Unfinished::Other)?;
     }
     compiler.asm.section = Section::Cold;
     for (label, pc, len, miss) in core::mem::take(&mut compiler.pending) {
@@ -2150,14 +2191,14 @@ pub fn assemble(input: &Input<'_>) -> Option<Assembled> {
     }
     let pcs = compiler.pcs;
     let generic = core::mem::take(&mut compiler.generic);
-    let (bytes, positions, far, pool) = compiler.asm.finish()?;
+    let (bytes, positions, far, pool) = compiler.asm.finish_checked()?;
     let mut map = vec![0_u32; words];
     for start in starts {
-        map[start] = positions[pcs[start].0].checked_mul(4)?;
+        map[start] = positions[pcs[start].0].checked_mul(4).ok_or(Unfinished::Other)?;
     }
     let hot = positions[pcs[words].0] as usize * 4;
     Scratch::keep(Scratch { labels: positions, ..Scratch::default() });
-    Some(Assembled {
+    Ok(Assembled {
         js_regions,
         bytes,
         map,
