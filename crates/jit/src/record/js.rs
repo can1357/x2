@@ -1044,6 +1044,21 @@ fn compare(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<Opt
         // `1 == "1"`, `true == 1`, `obj == "x"`: conversions.
         return Ok(None);
     }
+    // One object on both sides (`==` alike): the identity guard alone decides, `x` typed by
+    // its load (no float, so no NaN). Neither side needs the header load proving it is no
+    // primitive `obj`: a BigInt or Symbol equals itself as well.
+    if tx == JsType::Object && vx == vy && x.constant.is_none() && y.constant.is_none() {
+        let rx = rec.get(x.slot)?;
+        let ry = rec.get_val(y.slot)?;
+        if rx == ry {
+            return Ok(Some(known_compare(op, true)));
+        }
+        return Ok(Some(Scratch {
+            x: rec.boxed(rx)?,
+            y: rec.boxed(ry)?,
+            mode: Mode::Identity,
+        }));
+    }
     let (Some(rx), Some(ry)) = (guard_type(rec, x, tx)?, guard_type(rec, y, ty)?) else {
         return Ok(None);
     };

@@ -1286,3 +1286,30 @@ fn virtual_regexp_match_arrays_materialise_exactly() {
         assert_eq!(stdout, expected, "under {flags:?}");
     }
 }
+
+/// `while (d < n && a[d] === b[d]) d++` with `n` the arrays' length: the loop's range guard
+/// admits the index it just tested (`n <= len`), so the trace runs the whole scan instead of
+/// leaving at its own header every iteration (a side trace there, or the loop retired).
+#[test]
+fn javascript_loop_tested_at_its_step_keeps_its_trace() {
+    let program = data!("jit_shape_prefix_loop.js");
+    for baseline in ["--baseline=off", "--baseline=on"] {
+        let (out, err) = run(&["--jit=on", baseline, "--jit-dump=trace"], program);
+        assert_eq!(out, "prefix ok\n");
+        let root = err
+            .lines()
+            .find_map(|line| {
+                let rest = line.split_once("summary trace ")?.1;
+                let (id, rest) = rest.split_once(" Loop at prefix pc ")?;
+                Some((id.to_owned(), rest.split_once(':')?.0.to_owned()))
+            })
+            .unwrap_or_else(|| panic!("no live loop trace in prefix:\n{err}"));
+        let (id, pc) = root;
+        let (side, header) = (format!("side of {id}."), format!(" at prefix pc {pc}:"));
+        assert!(
+            !err.lines().any(|line| line.contains(&side) && line.contains(&header)),
+            "exits of the loop trace resume at its header:\n{err}"
+        );
+        assert!(!err.contains("exits keep returning to the anchor"), "{err}");
+    }
+}

@@ -1066,6 +1066,45 @@ fn range_checks_hoist_for_checked_counters_in_both_directions() {
     }
 }
 
+/// `while (i < n && v[i] === x) i++` entered at its step: one iteration steps `i`, tests it
+/// against `n` and only then indexes with the value it tested.
+#[test]
+fn a_counter_tested_before_its_index_bounds_the_limit_itself() {
+    let text = trace(
+        "k K004 int KINT 1
+",
+        "snap 0 ins 0002 pc 9 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #2 #0x1
+0003 > list SLOAD #1 #0x1
+0004 > int SLOAD #0 #0x1
+0005 > int ADDOV 0002 K004
+snap 1 ins 0006 pc 10 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0005 ]
+0006 > nil LT 0005 0004
+0007 i64 FLOAD 0003 list.len
+0008 i64 CONV 0005 int.i64
+snap 2 ins 0009 pc 12 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0005 ]
+0009 > nil ABC 0007 0008
+0010 ptr FLOAD 0003 list.items
+0011 ptr AREF 0010 0008
+0012 val ALOAD 0011
+0013 > int UNBOX 0012 #0
+snap 3 ins 0014 pc 9 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0005 3:0013 ]
+",
+    );
+    let mut buf = load(&text);
+    optimize(&mut buf, &mut range_opt()).expect("optimises");
+    verify(&buf, None).expect("loop verifies");
+    assert_eq!(body_count(&buf, IrOp::ABC), 0, "\n{}", dump(&buf));
+    let [bound] = buf.range_bounds() else {
+        panic!("expected a range bound\n{}", dump(&buf));
+    };
+    // `i < n` admits the index itself: `n <= len`, not `n + 1 <= len`, which fails whenever
+    // `n` is the length and gave the trace up.
+    let guard = bound.members[1];
+    assert_eq!(buf.op(guard), IrOp::ULE, "\n{}", dump(&buf));
+    assert_eq!(buf.op(buf.ins(guard).ref1()), IrOp::CONV, "\n{}", dump(&buf));
+}
+
 #[test]
 fn an_induction_bound_keeps_checks_for_a_changing_length() {
     let text = counted_index_plain(true, true).replace(

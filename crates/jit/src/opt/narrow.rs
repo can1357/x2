@@ -328,18 +328,24 @@ pub(super) fn bound_counters(
         });
     }
     let mut phases = Vec::new();
+    let guarded_phases = |phases: &mut Vec<Induction>, counter: Counter, base: IrRef, limit: IrRef| {
+        for g in pre_roll().filter_map(|r| bounds_of(buf, r)).flatten().filter(|g| {
+            g.x == base && g.upper == (counter.step > 0) && g.n == limit
+        }) {
+            phases.push(Induction { counter, base, guard: g.at, limit, inclusive: !g.strict });
+        }
+    };
     for (counter, limit, strict) in limits {
+        // The carried value itself, past the loop test that compares it: a loop entered at its
+        // step (`while (i < n && a[i] === b[i]) i++`) indexes with the value it just tested.
+        guarded_phases(&mut phases, counter, counter.last, limit);
         let mut update = counter.last;
         while let Some((base, _)) = int_delta(buf, update) {
             if base == counter.first {
                 let inclusive = !strict;
                 phases.push(Induction { counter, base, guard: IrRef::NONE_OPERAND, limit, inclusive });
             }
-            for g in pre_roll().filter_map(|r| bounds_of(buf, r)).flatten().filter(|g| {
-                g.x == base && g.upper == (counter.step > 0) && g.n == limit
-            }) {
-                phases.push(Induction { counter, base, guard: g.at, limit, inclusive: !g.strict });
-            }
+            guarded_phases(&mut phases, counter, base, limit);
             if base == counter.first {
                 break;
             }
