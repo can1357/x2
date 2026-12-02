@@ -336,6 +336,25 @@ pub fn from_slice(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
     Ok(Value::heap(Kind::List, list.as_ptr()))
 }
 
+/// A new exact list of `count` items, item `i` being `item(i)`.
+///
+/// For `[x] * n` and the uniform results of `Array.from({length: n}, () => 4)`. `item` must
+/// neither allocate nor reach a safepoint: the items are stored without a barrier into the
+/// list allocated last.
+pub fn from_fn(rt: &mut Rt, count: usize, mut item: impl FnMut(usize) -> Value) -> PyResult<Gc<List>> {
+    let list = with_capacity(rt, count)?;
+    if count != 0 {
+        // SAFETY: the new, distinct list has room for `count` items.
+        let items = unsafe { from_raw_parts_mut(list.items.get().cast::<core::mem::MaybeUninit<Value>>(), count) };
+        for (index, slot) in items.iter_mut().enumerate() {
+            slot.write(item(index));
+        }
+        list.len.set(count);
+    }
+    // The owner was allocated last and cannot have been promoted.
+    Ok(list)
+}
+
 /// Returns the current list length without invoking Python.
 #[inline]
 pub fn len(list: Gc<List>) -> usize {
@@ -2969,17 +2988,9 @@ pub fn repeat(rt: &mut Rt, source: Gc<List>, count: isize) -> PyResult<Value> {
         return Ok(empty(rt)?.value(rt));
     }
     if length == 1 {
-        let total = count as usize;
-        let out = with_capacity(rt, total)?;
-        // SAFETY: source has one initialized item and the new, distinct list has room.
-        unsafe {
-            let value = source.items.get().read();
-            let items = out.items.get().cast::<core::mem::MaybeUninit<Value>>();
-            core::slice::from_raw_parts_mut(items, total).fill(core::mem::MaybeUninit::new(value));
-        }
-        out.len.set(total);
-        // The owner was allocated last and cannot have been promoted.
-        return Ok(out.value(rt));
+        // SAFETY: source has one initialized item.
+        let value = unsafe { source.items.get().read() };
+        return Ok(from_fn(rt, count as usize, |_| value)?.value(rt));
     }
     let total = length
         .checked_mul(count as usize)

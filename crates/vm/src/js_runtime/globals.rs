@@ -21,6 +21,7 @@ use super::proxy;
 use super::ops_helpers::{
     get_prop, is_js_space, is_primitive, number_of, set_prop, to_text,
 };
+use super::callback::{Callback, Pure};
 use super::{properties, protos::has_own};
 use super::{
     JS_ARRAY_PROTO_KEY, JS_ERROR_TYPE, JS_MAP_TYPE, JS_NUMBER_PROTO_KEY,
@@ -1737,53 +1738,80 @@ fn array_from(rt: &mut Rt, cls: Value, args: &[Value]) -> PyResult<Value> {
 fn array_from_items(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     let source = arg(args, 0);
     let map = arg(args, 1);
-    let this_arg = arg(args, 2);
     if !map.is_undefined() && !is_callable(rt, map) {
         return Err(type_error(rt, "Array.from mapper is not callable"));
     }
     if source.is_none() || source.is_undefined() {
         return Err(type_error(rt, "Array.from requires an array-like or iterable object"));
     }
+    let callback = if map.is_undefined() { None } else { Some(Callback::mapper(rt, map, arg(args, 2))?) };
     let method = super::control::iterator_property(rt, source)?;
     // Objects supplied by Python may be iterable through their slots.
     let native = method.is_none() && super::control::python_iteration_fallback(rt, source);
-    let iterable = method.is_some_and(|value| !value.is_none() && !value.is_undefined()) || native;
+    if !method.is_some_and(|value| !value.is_none() && !value.is_undefined()) && !native {
+        return array_like_items(rt, source, callback.as_ref());
+    }
     abi::rooted(rt, 2, |rt, roots| {
         roots.set(1, method.unwrap_or(Value::UNDEFINED));
         let out = list::with_capacity(rt, Gc::<List>::downcast(source).map_or(0, list::len))?;
         roots.set(0, out.value(rt));
-        // Classified once, so each call reuses the callee's prepared entry.
-        let callback = (!map.is_undefined()).then(|| super::callback::Callback::new(map, this_arg));
-        let append = |rt: &mut Rt, item| {
+        super::control::for_each_value(rt, source, method, |rt, item| {
             let item = match &callback {
                 None => item,
-                Some(callback) => {
-                    let index = int_value(list::len(out) as i64);
-                    callback.call(rt, &[item, index])?
-                }
+                Some(callback) => callback.call(rt, &[item, int_value(list::len(out) as i64)])?,
             };
             list::append(rt, out, item)
-        };
-        if iterable {
-            super::control::for_each_value(rt, source, method, append)?;
-        } else {
-            let key = name(rt, "length")?;
-            let length = get_prop(rt, source, key)?;
-            let n = js_to_number(rt, length)?.clamp(0.0, 4_294_967_295.0) as usize;
-            // `Array.from({ length: n }, fn)`: a plain object with no elements reads as
-            // `undefined` at every index, without a property lookup each.
-            let empty = if n > 1 { super::ops_helpers::IndexFree::of(rt, source) } else { None };
-            for index in 0..n {
-                let value = if empty.is_some_and(|empty| empty.holds()) {
-                    Value::UNDEFINED
-                } else {
-                    super::ops_helpers::get_elem(rt, source, int_value(index as i64))?
-                };
-                append(rt, value)?;
-            }
+        })?;
+        Ok(roots[0])
+    })
+}
+
+/// `Array.from`'s items of the array-like `source`. A plain object without elements
+/// ([`IndexFree`](super::ops_helpers::IndexFree)) reads as `undefined` at every index without
+/// a lookup: all at once without a callback or with a [`Pure`] one ([`filled_items`]), else
+/// each until a call gives it an element.
+fn array_like_items(rt: &mut Rt, source: Value, callback: Option<&Callback>) -> PyResult<Value> {
+    let key = name(rt, "length")?;
+    let length = get_prop(rt, source, key)?;
+    let n = js_to_number(rt, length)?.clamp(0.0, 4_294_967_295.0) as usize;
+    // Only now: the `length` getter or `valueOf` may have given `source` an element.
+    let empty = if n > 1 { super::ops_helpers::IndexFree::of(rt, source) } else { None };
+    if empty.is_some() && let Some(items) = filled_items(rt, n, callback)? {
+        return Ok(items.value(rt));
+    }
+    abi::rooted(rt, 1, |rt, roots| {
+        let out = list::with_capacity(rt, Gc::<List>::downcast(source).map_or(0, list::len))?;
+        roots.set(0, out.value(rt));
+        for index in 0..n {
+            let index = int_value(index as i64);
+            let value = if empty.is_some_and(|empty| empty.holds()) {
+                Value::UNDEFINED
+            } else {
+                super::ops_helpers::get_elem(rt, source, index)?
+            };
+            let value = match callback {
+                None => value,
+                Some(callback) => callback.call(rt, &[value, index])?,
+            };
+            list::append(rt, out, value)?;
         }
         Ok(roots[0])
     })
+}
+
+/// The `n` items of an array-like source without elements when no call needs a frame:
+/// without a callback, or with a [`Pure`] one; `None` for any other callback.
+fn filled_items(rt: &mut Rt, n: usize, callback: Option<&Callback>) -> PyResult<Option<Gc<List>>> {
+    let Some(callback) = callback else { return list::from_fn(rt, n, |_| Value::UNDEFINED).map(Some) };
+    let items = match callback.pure(rt) {
+        None => return Ok(None),
+        // `(_, i) => i`: the index, the second argument.
+        Some(Pure::Argument(1)) => list::from_fn(rt, n, |index| int_value(index as i64))?,
+        // The item and any argument past the index.
+        Some(Pure::Argument(_)) => list::from_fn(rt, n, |_| Value::UNDEFINED)?,
+        Some(Pure::Constant(value)) => list::from_fn(rt, n, |_| value)?,
+    };
+    Ok(Some(items))
 }
 
 fn array_of(rt: &mut Rt, cls: Value, args: &[Value]) -> PyResult<Value> {

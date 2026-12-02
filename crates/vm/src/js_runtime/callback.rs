@@ -9,7 +9,9 @@
 //! body `return x OP c` (or `x.name OP c`) of its first parameter and one captured variable
 //! or constant, `id => id === wanted` or `entry => entry.weight * 2`, and a projection
 //! `return x.name`, `entry => entry.enabled`, run the same way for every builtin calling it,
-//! without a frame. A callback
+//! without a frame. A body that returns a literal (`() => 4`) or one of its arguments
+//! unchanged (`(_, i) => i`) has no effects at all ([`Pure`]): `Array.from` fills its results
+//! without the calls. A callback
 //! goes through [`RepeatedJsCall`], which reuses a validated entry frame or falls back to
 //! ordinary `call_this` dispatch for an exotic callable.
 
@@ -211,6 +213,61 @@ impl Inline {
     }
 }
 
+/// A whole body without effects, whose results need no call to know: a builtin calling it
+/// repeatedly may fill them in instead.
+#[derive(Clone, Copy)]
+pub(super) enum Pure {
+    /// `return k` of a literal (`() => 4`, `() => "x"`, `function () { return null; }`): `k`,
+    /// the result of every call.
+    Constant(Value),
+    /// `return a` of the explicit parameter at this position (`x => x`, `(_, i) => i`).
+    Argument(usize),
+}
+
+impl Pure {
+    /// The class of `callback`'s body, if it is pure. Such a body's code is prepared now
+    /// rather than at a call that may never come: that reads its constant, and makes the
+    /// next classification read the prepared words instead of the deferred unit.
+    ///
+    /// # Errors
+    /// `MemoryError` while preparing the code.
+    fn of(rt: &mut Rt, callback: Value) -> PyResult<Option<Self>> {
+        let Some(function) = Gc::<Function>::exact(callback) else { return Ok(None) };
+        let code = function.code();
+        if !plain_body_flags(code) {
+            return Ok(None);
+        }
+        let param = first_param(code);
+        let (enter, ret, load) = if let Some([enter, ret]) = code.short_body() {
+            (enter, ret, None)
+        } else if let Some([enter, load, ret]) = code.short_body() {
+            (enter, ret, Some(load))
+        } else {
+            return Ok(None);
+        };
+        let returned = match load {
+            None => (param..code.argcount()).contains(&ret.a()),
+            Some(load) => {
+                ret.a() == load.a()
+                    && matches!(load.op(), Some(Op::LOAD_SMALLINT | Op::LOAD_NONE | Op::LOAD_BOOL | Op::LOAD_CONST))
+            }
+        };
+        if enter.op() != Some(Op::ENTER) || ret.op() != Some(Op::RETURN) || !returned {
+            return Ok(None);
+        }
+        crate::code::prepare_rt(rt, code)?;
+        let Some(load) = load else { return Ok(Some(Self::Argument(ret.a() - param))) };
+        // What the `ops::moves` handlers load.
+        let value = match load.op() {
+            Some(Op::LOAD_SMALLINT) => Value::int(load.sd() as i64),
+            Some(Op::LOAD_NONE) => Some(Value::NONE),
+            Some(Op::LOAD_BOOL) => Some(Value::from_bool(load.d() != 0)),
+            _ => code.consts().get(load.d()).copied(),
+        };
+        Ok(value.map(Self::Constant))
+    }
+}
+
 /// A body `return x OP y`: the `JS_BINOP` kind and the parameter (0 or 1) of each operand.
 #[derive(Clone, Copy)]
 struct Binop {
@@ -310,6 +367,7 @@ impl Binop {
 pub(super) struct Callback {
     binop: Option<Binop>,
     inline: Option<Inline>,
+    pure: Option<Pure>,
     /// Only this builtin call reaches the cache, and never from inside one of its own calls.
     repeated: UnsafeCell<RepeatedJsCall>,
 }
@@ -321,6 +379,7 @@ impl Callback {
         Self {
             binop: None,
             inline: Inline::of(value),
+            pure: None,
             repeated: UnsafeCell::new(RepeatedJsCall::new(value, this)),
         }
     }
@@ -329,6 +388,17 @@ impl Callback {
     /// `return x OP y` body worth running inline: a comparator, a `reduce` function.
     pub(super) fn binary(value: Value, this: Value) -> Self {
         Self { binop: Binop::of(value), ..Self::new(value, this) }
+    }
+
+    /// [`Self::new`] for a callback whose results a builtin fills in without the calls
+    /// when its body is [`Pure`]: `Array.from`'s mapper.
+    ///
+    /// # Errors
+    /// `MemoryError` while preparing a pure body's code ([`Pure::of`]).
+    pub(super) fn mapper(rt: &mut Rt, value: Value, this: Value) -> PyResult<Self> {
+        let Some(pure) = Pure::of(rt, value)? else { return Ok(Self::new(value, this)) };
+        // Such a body has no operation to run inline.
+        Ok(Self { binop: None, inline: None, pure: Some(pure), repeated: UnsafeCell::new(RepeatedJsCall::new(value, this)) })
     }
 
     /// A native loop can evaluate this whole callback without entering a guest
@@ -352,6 +422,12 @@ impl Callback {
         // SAFETY: only this builtin call reaches the cache, never from inside one of its own
         // calls: no other reference to it is live.
         unsafe { &mut *self.repeated.get() }.call(rt, args)
+    }
+
+    /// The body's [`Pure`] result, unless a tracing function must see its calls.
+    #[inline]
+    pub(super) fn pure(&self, rt: &mut Rt) -> Option<Pure> {
+        self.pure.filter(|_| !vm_of(rt).local.trace.active())
     }
 
     /// The body's operation on `(a, b)` when it runs inline: never while a tracing function

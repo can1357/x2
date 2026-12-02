@@ -49,6 +49,11 @@ arguments with a `memmove` call.
   `reduce`/`reduceRight`. (`RepeatedJsCall`, `EntryFrame` and the native numeric sort came
   from a9ec425a, which applied them to `sort` and `reduce` only; this change replaced that
   commit's per-comparison pattern check and merge sort and widened the frame reuse.)
+- `Array.from` classifies its mapper with `Callback::mapper`. Over a plain array-like
+  without elements (`ops_helpers::IndexFree`), a mapper whose whole body returns a literal or
+  one of its arguments (`callback::Pure`: `() => 4`, `(_, i) => i`) fills the result
+  (`list::from_fn`) without reads or calls, unless a tracing function is active. Classifying
+  prepares such a body's deferred code, which reads its constant.
 - `run_match` is never inlined, `leave` returns `ENTRY` and `PY` frames without a stack frame
   (the generator and continuation returns moved to a cold `leave_slow`), `push_entry` stores
   up to four arguments directly, and the timsort's one-item moves skip `memmove`.
