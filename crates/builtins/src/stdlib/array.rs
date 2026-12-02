@@ -1198,7 +1198,7 @@ fn index(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             let data = array.storage.data.borrow();
             let (words, _) = data.as_chunks::<4>();
             let window = words.get(start..stop.min(words.len()))?;
-            buffer::position_i32(window, needle).map(|i| start + i)
+            buffer::position(window, buffer::Probe::exact(u64::from(needle.cast_unsigned()))).map(|i| start + i)
         })
     } else {
         find(rt, this, needle, start, stop)?
