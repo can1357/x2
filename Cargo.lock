@@ -1135,6 +1135,7 @@ dependencies = [
  "libc",
  "libuv-sys2",
  "lightningcss",
+ "memchr",
  "notify",
  "num-bigint",
  "objects",
