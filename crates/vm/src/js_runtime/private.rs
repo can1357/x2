@@ -58,6 +58,32 @@ struct Brand {
     first: Cell<u32>,
 }
 
+/// Where compiled code finds a private environment's own-field binding ([`own_fields`]) in
+/// its object, for a field access that needs no call: a brand's payload follows its
+/// [`native::Native`] head.
+#[derive(Clone, Copy, Debug)]
+pub struct BrandLayout {
+    /// The operations word ([`native::Native::OPERATIONS_OFFSET`]) of every brand object.
+    pub operations: usize,
+    /// Byte offset of the class bound to the brand (a type pointer, null while unbound).
+    pub owner: usize,
+    /// Byte offset of the `u32` index of the field holding element 0 in the bound class's
+    /// instances (after their inline values).
+    pub first: usize,
+}
+
+const _: () = assert!(align_of::<Brand>() <= align_of::<native::Native>(), "a brand's payload directly follows its head");
+
+/// The [`BrandLayout`] of this process's brand objects.
+pub fn brand_layout() -> BrandLayout {
+    let payload = size_of::<native::Native>();
+    BrandLayout {
+        operations: native::operations_word::<Brand>(),
+        owner: payload + core::mem::offset_of!(Brand, owner),
+        first: payload + core::mem::offset_of!(Brand, first),
+    }
+}
+
 // SAFETY: all outgoing references are traced; the table itself has weak keys.
 unsafe impl NativeObject for Brand {
     fn trace(&self, tracer: &mut Tracer) {

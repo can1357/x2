@@ -679,6 +679,20 @@ pub unsafe extern "C" fn private_cached(args: *const Value) -> u64 {
     js_runtime::private_quick(args).unwrap_or(Value::MISSING).to_bits()
 }
 
+/// The inline answer of a four-value [`NATIVE_JS_PRIVATE`] window `args` (selector,
+/// receiver, brand, value) for compiled tiers, as the interpreter's fast variant gives it: a
+/// field store or a field or method declaration that needs no native call
+/// (`js_runtime::private_quick_write`), or `MISSING` when the helper must run. Allocates
+/// nothing and runs no JS; a store into the receiver's own field passes its write barrier.
+///
+/// # Safety
+/// `th` is the running thread and `args` points at four readable values.
+pub unsafe extern "C" fn private_write_cached(th: *mut Thread, args: *const Value) -> u64 {
+    // SAFETY: caller contract.
+    let (rt, args) = unsafe { (Rt::from_thread(th), slice::from_raw_parts(args, 4)) };
+    js_runtime::private_quick_write(rt, args).unwrap_or(Value::MISSING).to_bits()
+}
+
 /// The inline answer of a [`NATIVE_JS_UNWRAP`] or [`NATIVE_JS_CONSTRUCTOR_RESULT`] call on
 /// `args`, or `None` when the helper must run. Reads only.
 #[inline(always)]
@@ -3014,7 +3028,11 @@ pub unsafe extern "C" fn native_cached(
     }
     if kind == NATIVE_JS_PRIVATE {
         // The plan pinned the helper, whose arity this site's window fits.
-        return to_abi(js_runtime::private_quick(args).map_or_else(|| js_runtime::private_call(rt, args), Ok));
+        return to_abi(
+            js_runtime::private_quick(args)
+                .or_else(|| js_runtime::private_quick_write(rt, args))
+                .map_or_else(|| js_runtime::private_call(rt, args), Ok),
+        );
     }
     let result = if kind == NATIVE_CLASS {
         typeops::call_type(

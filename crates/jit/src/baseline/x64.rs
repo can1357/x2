@@ -6649,6 +6649,9 @@ impl Compiler<'_, '_> {
         if isinstance && count == 2 {
             self.isinstance(window, dest, call, done);
         }
+        if aux == vm::jit_api::NATIVE_JS_PRIVATE && count == 4 {
+            self.private_write(window, dest, call, done);
+        }
         if (aux == length || aux == ordinal) && count == 1 {
             let have = self.asm.label();
             self.asm.ld(RAX, BASE, window as i64 * 8);
@@ -6749,6 +6752,28 @@ impl Compiler<'_, '_> {
         self.asm.cmpi(RAX, Value::MISSING.to_bits());
         self.asm.jcc(Cond::E, slow);
         self.asm.st(RAX, BASE, dest as i64 * 8);
+    }
+
+    /// The `NATIVE_JS_PRIVATE` store or declaration of the four-value window at `window`, its
+    /// result into `R[dest]` and then `done`: a field store or a field or method declaration
+    /// answered by `private_write_cached` without publishing the frame; anything else (a
+    /// record's heap value, a setter, a failed check) goes to `call`, the helper's published
+    /// call, with the callee back in `r10`.
+    fn private_write(&mut self, window: usize, dest: usize, call: Label, done: Label) {
+        self.asm.mov(RDI, TH);
+        self.asm.lea(RSI, BASE, window as i64 * 8);
+        let helper: unsafe extern "C" fn(*mut Thread, *const Value) -> u64 =
+            vm::jit_api::private_write_cached;
+        self.asm.imm(R11, (helper as usize) as u64);
+        self.asm.e(|e| e.call_r(R11));
+        self.asm.cmpi(RAX, Value::MISSING.to_bits());
+        let miss = self.asm.label();
+        self.asm.jcc(Cond::E, miss);
+        self.asm.st(RAX, BASE, dest as i64 * 8);
+        self.asm.jmp(done);
+        self.asm.bind(miss);
+        self.asm.ld(R10, BASE, (window as i64 - 2) * 8);
+        self.asm.jmp(call);
     }
 
     /// Direct exact-arity class construction. `JsNew` caches its first argument (the

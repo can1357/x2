@@ -276,7 +276,8 @@ pub use private::{
     call as private_call, is_helper as is_private_helper, quick as private_quick, quick_getter as private_getter,
     quick_write as private_quick_write, trace_read as private_read,
     trace_hashed as private_hashed, trace_record as private_record, trace_slot as private_slot,
-    trace_fields as private_fields, trace_table as private_table,
+    trace_fields as private_fields, trace_table as private_table, BrandLayout as PrivateBrandLayout,
+    brand_layout as private_brand_layout,
 };
 pub use web::{btoa_string, try_atob_string};
 pub(crate) use control::{ArrayBindingGuard, next_binding_pair, spread_into};

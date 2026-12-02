@@ -6869,12 +6869,22 @@ impl Compiler<'_, '_> {
         self.asm.put(a::cmp(W, X12, X16, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Eq, slow);
         if aux == vm::jit_api::NATIVE_JS_PRIVATE && count == 3 {
+            let (helper, done) = (self.asm.label(), self.asm.label());
+            self.private_own_read(window, dest, helper, done);
+            self.asm.bind(helper);
             self.private_read(window, dest, slow);
+            self.asm.bind(done);
             return true;
         }
         let (call, done) = (self.asm.label(), self.asm.label());
         if isinstance && count == 2 {
             self.isinstance(window, dest, call, done);
+        }
+        if aux == vm::jit_api::NATIVE_JS_PRIVATE && count == 4 {
+            let helper = self.asm.label();
+            self.private_own_write(window, dest, helper, done);
+            self.asm.bind(helper);
+            self.private_write(window, dest, call, done);
         }
         if (aux == length || aux == ordinal) && count == 1 {
             let have = self.asm.label();
@@ -6986,6 +6996,134 @@ impl Compiler<'_, '_> {
         self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Eq, slow);
         self.asm.str(X0, BASE, dest as i64 * 8);
+    }
+
+    /// Locates the own field of a `NATIVE_JS_PRIVATE` window at `window` (selector, receiver,
+    /// brand, ...) as `js_runtime::private_fields` finds it, else branches to `miss`: the brand
+    /// is a brand object bound to exactly the receiver's class (`Instance`s keep the brand's
+    /// elements in fields of their own from the bound field on), the selector an int whose
+    /// operation (`x6`, its low bits) the caller checks. Leaves the receiver's object in `x5`
+    /// and its element's field at `[x8, 16]` (an `IREF` past the inline values).
+    fn private_own_field(&mut self, window: usize, miss: Label) {
+        let layout = vm::js_runtime::private_brand_layout();
+        self.asm.ldr(X0, BASE, window as i64 * 8);
+        self.asm.tag(X6, X0);
+        self.asm.cmp_tag(X6, INT_HI);
+        self.asm.b_cond(Cond::Ne, miss);
+        self.asm.ldr(X1, BASE, (window as i64 + 2) * 8);
+        self.asm.tag(X6, X1);
+        self.asm.cmp_tag(X6, HEAP_HI);
+        self.asm.b_cond(Cond::Ne, miss);
+        self.asm.put(a::logical_imm(Logic::And, X, X4, X1, Value::PAYLOAD_MASK));
+        self.asm.ldr(X6, X4, objects::native::Native::OPERATIONS_OFFSET as i64);
+        self.asm.imm(X16, layout.operations as u64);
+        self.asm.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, miss);
+        self.asm.ldr(X2, BASE, (window as i64 + 1) * 8);
+        self.asm.tag(X6, X2);
+        self.asm.cmp_tag(X6, HEAP_HI);
+        self.asm.b_cond(Cond::Ne, miss);
+        self.asm.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
+        self.asm.mem(IntMem::Ldrb, X6, X5, HDR_KIND);
+        self.asm.put(a::cmp_imm(W, X6, ObjKind::Instance as u32, false));
+        self.asm.b_cond(Cond::Ne, miss);
+        // An unbound brand's null owner matches no class.
+        self.asm.ldr(X6, X5, HDR_TY);
+        self.asm.ldr(X7, X4, layout.owner as i64);
+        self.asm.put(a::cmp(X, X6, X7, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, miss);
+        // Field `first + slot` after the instance's inline values (`hdr.aux` bits 0..8).
+        self.asm.put(a::bitfield_alias(BitfieldAlias::Ubfx, X, X7, X0, 4, 43));
+        self.asm.mem(IntMem::LdrW, X6, X4, layout.first as i64);
+        self.asm.put(a::add_shifted(AddSub::Add, X, X7, X7, X6, Shift::Lsl, 0));
+        self.asm.mem(IntMem::Ldrb, X6, X5, HDR_AUX);
+        self.asm.put(a::add_shifted(AddSub::Add, X, X7, X7, X6, Shift::Lsl, 0));
+        self.asm.put(a::add_shifted(AddSub::Add, X, X8, X5, X7, Shift::Lsl, 3));
+        self.asm.put(a::logical_imm(Logic::And, X, X6, X0, 0xf));
+    }
+
+    /// The `NATIVE_JS_PRIVATE` read of the three-value window at `window` into `R[dest]` from
+    /// the receiver's own field ([`Self::private_own_field`]), then `done`: a present field or
+    /// method, or the brand check of such a receiver; anything else goes to `miss`.
+    fn private_own_read(&mut self, window: usize, dest: usize, miss: Label, done: Label) {
+        use compiler::opflags::JsPrivateOp;
+        let has = self.asm.label();
+        self.private_own_field(window, miss);
+        self.asm.ldr(X0, X8, 16);
+        self.asm.imm(X16, Value::UNBOUND.to_bits());
+        self.asm.put(a::cmp_imm(X, X6, JsPrivateOp::Has as u32, false));
+        self.asm.b_cond(Cond::Eq, has);
+        self.asm.put(a::cmp_imm(X, X6, JsPrivateOp::GetData as u32, false));
+        self.asm.b_cond(Cond::Ne, miss);
+        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, miss);
+        self.asm.str(X0, BASE, dest as i64 * 8);
+        self.asm.b(Target::Label(done));
+        // `#x in obj` of an instance of the bound class: whether the field is set.
+        self.asm.bind(has);
+        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+        self.asm.put(a::cset(X, X0, Cond::Ne));
+        self.asm.imm(X16, FALSE);
+        self.asm.put(a::logical_reg(Logic::Orr, X, X0, X0, X16, Shift::Lsl, 0));
+        self.asm.str(X0, BASE, dest as i64 * 8);
+        self.asm.b(Target::Label(done));
+    }
+
+    /// The `NATIVE_JS_PRIVATE` store or declaration of the four-value window at `window` into
+    /// the receiver's own field ([`Self::private_own_field`]), its result into `R[dest]`, then
+    /// `done`: a store to a present field (the value), or a field or method declaration of an
+    /// absent one (`undefined`), whose store needs no barrier work; anything else goes to `miss`.
+    fn private_own_write(&mut self, window: usize, dest: usize, miss: Label, done: Label) {
+        use compiler::opflags::JsPrivateOp;
+        let (declare, store) = (self.asm.label(), self.asm.label());
+        self.private_own_field(window, miss);
+        self.asm.ldr(X0, X8, 16);
+        self.asm.imm(X16, Value::UNBOUND.to_bits());
+        self.asm.put(a::cmp_imm(X, X6, JsPrivateOp::SetField as u32, false));
+        self.asm.b_cond(Cond::Ne, declare);
+        // A store needs the element present.
+        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, miss);
+        self.asm.ldr(X3, BASE, (window as i64 + 3) * 8);
+        self.asm.mov(X0, X3);
+        self.asm.b(Target::Label(store));
+        // A declaration needs it absent; its result is `undefined`.
+        self.asm.bind(declare);
+        self.asm.put(a::cmp_imm(X, X6, JsPrivateOp::Field as u32, false));
+        self.asm.put(a::ccmp(false, X, X6, CcmpOperand::Imm(JsPrivateOp::Method as u32), 0b0100, Cond::Ne));
+        self.asm.b_cond(Cond::Ne, miss);
+        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, miss);
+        self.asm.ldr(X3, BASE, (window as i64 + 3) * 8);
+        self.asm.imm(X0, UNDEFINED);
+        self.asm.bind(store);
+        self.asm.guard_element_store(X5, X3, miss);
+        self.asm.str(X3, X8, 16);
+        self.asm.str(X0, BASE, dest as i64 * 8);
+        self.asm.b(Target::Label(done));
+    }
+
+    /// The `NATIVE_JS_PRIVATE` store or declaration of the four-value window at `window`, its
+    /// result into `R[dest]` and then `done`: a field store or a field or method declaration
+    /// answered by `private_write_cached` without publishing the frame; anything else (a
+    /// record's heap value, a setter, a failed check) goes to `call`, the helper's published
+    /// call, with the callee back in `x11`.
+    fn private_write(&mut self, window: usize, dest: usize, call: Label, done: Label) {
+        self.asm.mov(X0, TH);
+        self.asm.add_const(X1, BASE, window as i64 * 8);
+        let helper: unsafe extern "C" fn(*mut Thread, *const Value) -> u64 =
+            vm::jit_api::private_write_cached;
+        self.asm.imm(X16, (helper as usize) as u64);
+        self.asm.put(a::branch_reg(BranchReg::Blr, X16));
+        self.asm.imm(X16, Value::MISSING.to_bits());
+        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+        let miss = self.asm.label();
+        self.asm.b_cond(Cond::Eq, miss);
+        self.asm.str(X0, BASE, dest as i64 * 8);
+        self.asm.b(Target::Label(done));
+        self.asm.bind(miss);
+        self.asm.ldr(X11, BASE, (window as i64 - 2) * 8);
+        self.asm.b(Target::Label(call));
     }
 
     /// Direct exact-arity class construction. `JsNew` caches its first argument (the
