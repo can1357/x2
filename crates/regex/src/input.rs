@@ -190,7 +190,7 @@ impl<'a> WideUnits<'a> {
     fn locate(&self, pos: usize) -> (usize, usize) {
         debug_assert!(pos >= self.first && pos < self.len);
         if self.single {
-            return if pos <= self.first + 1 { (self.first, self.first) } else { (pos - 1, pos - 1) };
+            return if pos <= self.first + 1 { (self.first, self.first) } else { (pos - 1, pos) };
         }
         let (mut at, mut off) = self.cursor.get();
         if pos < off && pos - self.first < off - pos {
@@ -228,6 +228,45 @@ impl<'a> WideUnits<'a> {
         };
         let (from, to) = (point(start), point(end));
         self.points.get(from..to.max(from)).unwrap_or_default()
+    }
+
+    /// The first UTF-16 offset in `at..end` (else `end`) whose unit satisfies `stop`, walking
+    /// the points once rather than looking each unit up; the cursor is left at the point found.
+    pub(crate) fn find_unit(&self, at: usize, end: usize, stop: impl Fn(u32) -> bool) -> usize {
+        let end = end.min(self.len);
+        let mut pos = at;
+        while pos < end && pos < self.first {
+            if stop(self.points[pos]) {
+                return pos;
+            }
+            pos += 1;
+        }
+        if pos >= end {
+            return end;
+        }
+        let (mut point, mut off) = self.locate(pos);
+        while off < end {
+            let cp = self.points[point];
+            if cp > 0xFFFF {
+                let v = cp - 0x1_0000;
+                for (k, unit) in [(0, 0xD800 | (v >> 10)), (1, 0xDC00 | (v & 0x3FF))] {
+                    let at = off + k;
+                    if at >= pos && at < end && stop(unit) {
+                        self.cursor.set((point, off));
+                        return at;
+                    }
+                }
+                off += 2;
+            } else {
+                if off >= pos && stop(cp) {
+                    self.cursor.set((point, off));
+                    return off;
+                }
+                off += 1;
+            }
+            point += 1;
+        }
+        end
     }
 
     /// The UTF-16 code unit at `pos` (below the length).

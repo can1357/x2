@@ -388,6 +388,15 @@ fn long_wide_atom_run_preserves_poll_and_budget_boundaries() {
     assert_eq!(re.exec_with_poll(input, 0, units.len(), opts, 8, || Err("stop")), ExecStop::PollError("stop"));
     assert!(matches!(re.exec_with_budget(input, 0, units.len(), MatchOptions { budget: Some(8), ..opts }),
         ExecStop::Budget { .. }));
+
+    // A wide subject can skip the ASCII prefix in one pass, but not during a polled search.
+    let mut points = vec![u32::from(b' '); 1_024];
+    points.extend([0x1f680, u32::from(b'a')]);
+    let wide = regex::input::WideUnits::new(&points, points.len() + 1, 1_024, false);
+    assert_eq!(
+        re.exec_with_poll(Input::Wide(&wide), 0, wide.len(), opts, 100, || Err("stop")),
+        ExecStop::PollError("stop"),
+    );
 }
 
 #[test]
@@ -802,6 +811,73 @@ fn required_units_reject_wide_subjects_like_the_interpreter() {
                         if re.lacks_required(input, start, end, false) {
                             assert!(want.is_none(), "{what}: a matching subject lacked a required character");
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A search that may begin anywhere skips the units no match starts with and finds the
+/// leftmost match a start-by-start anchored search finds, over every input width (one-byte,
+/// UTF-16 with and without pairs, code points, views over code points with and without
+/// pairs, UTF-8), from every start: classes and alternations of markup characters, a folded
+/// alternation, a folded atom a wider character matches (the Kelvin sign), a word boundary
+/// before the first unit, and a wide first character.
+#[test]
+fn portable_searches_skip_units_no_match_starts_with() {
+    use regex::input::WideUnits;
+    let patterns = [
+        r"[\\`<\[!*_~\n]", r"(?i)https?://|ftp://|www\.", r"(?i)k", r"\x{E9}+", r"\bword", r"x|y",
+        r"\x{1F600}", r"[^a]b", r"\$\$|\\\[",
+    ];
+    let subjects = [
+        "Prose with **bold**, a [link](https://example.com) and \u{1F680} emoji,\nwww.x.org",
+        "\u{1F600}\u{212A}elvin kay", "caf\u{E9}\u{E9} ab ba", "a\u{1F600}b word", "$$ \\[ x", "", "xy",
+        "\u{8a9e}\u{8a9e}\u{1F600} \u{1F600}www.", "plain words only",
+    ];
+    for pattern in patterns {
+        let re = cold_with_dialect(pattern, Dialect::JavaScript);
+        for subject in subjects {
+            let units: Vec<u16> = subject.encode_utf16().collect();
+            let points: Vec<u32> = subject.chars().map(u32::from).collect();
+            let first = points.iter().position(|&point| point > 0xFFFF).unwrap_or(points.len());
+            let view = WideUnits::new(&points, units.len(), first, false);
+            let pairs = WideUnits::new(&points, units.len(), first, true);
+            let latin1: Option<Vec<u8>> = points.iter().map(|&p| u8::try_from(p).ok()).collect();
+            let mut inputs = vec![
+                (Input::Ucs2(&units), units.len()),
+                (Input::Utf16(&units), units.len()),
+                (Input::Wide(&view), units.len()),
+                (Input::Wide(&pairs), units.len()),
+                (Input::Ucs4(&points), points.len()),
+                (Input::Utf8(subject), subject.len()),
+            ];
+            if let Some(bytes) = &latin1 {
+                inputs.push((Input::Latin1(bytes), bytes.len()));
+            }
+            for (kind, (input, end)) in inputs.into_iter().enumerate() {
+                let boundary = |at: usize| !matches!(input, Input::Utf8(_)) || subject.is_char_boundary(at);
+                for start in (0..=end).filter(|&at| boundary(at)) {
+                    let anchored = MatchOptions { anchored: true, ..MatchOptions::default() };
+                    let mut want = None;
+                    let mut at = start;
+                    while at <= end {
+                        if let Some(m) = re.exec_interp(input, at, end, anchored) {
+                            want = Some(m.captures);
+                            break;
+                        }
+                        if at == end {
+                            break;
+                        }
+                        at = input.advance_one(at, end);
+                    }
+                    let what = format!("{pattern} on {subject:?} as input {kind} from {start}");
+                    let opts = MatchOptions::default();
+                    assert_eq!(re.exec_interp(input, start, end, opts).map(|m| m.captures), want, "{what}");
+                    let budget = MatchOptions { budget: Some(64), ..opts };
+                    if let ExecStop::Matched(m) = re.exec_with_budget(input, start, end, budget) {
+                        assert_eq!(Some(m.captures), want, "{what}, budgeted");
                     }
                 }
             }

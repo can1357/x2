@@ -78,6 +78,9 @@ pub struct Program {
     track_lastindex: bool,
     anchored_start: bool,
     min_len: usize,
+    /// The units below 256 a match can begin with ([`Analysis::start_bytes`]): a search
+    /// that may begin anywhere skips the others without entering the VM.
+    first: Option<[u64; 4]>,
 }
 
 type Pc = usize;
@@ -480,6 +483,7 @@ impl Program {
             track_lastindex: hir.track_lastindex,
             anchored_start: info.anchored_start,
             min_len: info.min_len,
+            first: info.start_bytes,
         }
     }
     /// Number of capturing groups (excluding group 0).
@@ -599,7 +603,17 @@ impl Program {
             key_buf: Vec::new(),
         };
         let mut at = start;
+        // Polling callers must still get a callback while examining a long rejected prefix.
+        let first = self.first.as_ref().filter(|_| {
+            timer.period == 0 && self.min_len != 0 && !(self.anchored_start || opts.anchored || opts.fullmatch)
+        });
         while at <= end && end - at >= self.min_len {
+            if let Some(mask) = first {
+                at = next_start(input, at, end, mask);
+                if end - at < self.min_len {
+                    break;
+                }
+            }
             match vm.run(at, start, opts, timer) {
                 Ok(Some(to)) => {
                     vm.regs[0] = at;
@@ -624,6 +638,26 @@ impl Program {
             vm.regs.fill(UNSET);
         }
         ExecStop::NoMatch
+    }
+}
+
+/// The first position in `at..end` (else `end`) whose unit may begin a match: one in `mask`,
+/// or a unit the mask does not decide (at least 256; at least 128 in UTF-8, where such
+/// bytes belong to wider characters). Every position skipped is a char boundary's unit that
+/// starts no match, so the search finds the same leftmost match.
+fn next_start(input: Input<'_>, at: usize, end: usize, mask: &[u64; 4]) -> usize {
+    let decided = if matches!(input, Input::Utf8(_)) { 0x80 } else { 0x100 };
+    let starts = |unit: u32| unit >= decided || mask[(unit >> 6) as usize] >> (unit & 63) & 1 != 0;
+    match input {
+        Input::Latin1(bytes) => bytes[at..end].iter().position(|&b| starts(u32::from(b))).map_or(end, |k| at + k),
+        Input::Ucs2(units) | Input::Utf16(units) => {
+            units[at..end].iter().position(|&u| starts(u32::from(u))).map_or(end, |k| at + k)
+        }
+        Input::Ucs4(points) => points[at..end].iter().position(|&p| starts(p)).map_or(end, |k| at + k),
+        Input::Utf8(text) => {
+            text.as_bytes()[at..end].iter().position(|&b| starts(u32::from(b))).map_or(end, |k| at + k)
+        }
+        Input::Wide(view) => view.find_unit(at, end, starts),
     }
 }
 
