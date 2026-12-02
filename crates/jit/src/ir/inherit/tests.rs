@@ -121,6 +121,7 @@ fn yield_from_exit() -> ExitSnapshot {
         speculated: false,
         declined: false,
         branch: false,
+        preroll: false,
         top: TOP,
         frames: Vec::new(),
         entries: Vec::new(),

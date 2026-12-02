@@ -1231,6 +1231,23 @@ fn regexp_steps_run_the_compiled_program_directly() {
     assert!(stores > 0, "no inline lastIndex store:\n{listing}");
 }
 
+/// An inner loop recorded at a rare iteration (a blank row whose hoisted blank test then
+/// rejects every pass over another row) gets a sibling root recorded on such a pass, which
+/// the side trace of the rejecting exit links to; every tier prints what node prints.
+#[test]
+fn a_root_rejecting_most_passes_gets_a_sibling() {
+    let program = data!("jit_shape_sibling_root.js");
+    for flags in TIERS {
+        assert_eq!(run(flags, program).0, "sibling root 10200\n", "under {flags:?}");
+    }
+    for flags in [&["--jit=on", "--baseline=off", "--jit-hotloop=3"][..], &["--jit=on", "--baseline=off", "--jit-stress"]] {
+        assert_eq!(run(flags, program).0, "sibling root 10200\n", "under {flags:?}");
+    }
+    let (stdout, log) = run(&["--jit=on", "--baseline=off", "--jit-dump=trace"], program);
+    assert_eq!(stdout, "sibling root 10200\n");
+    assert!(log.contains(": sibling of trace "), "no sibling root:\n{log}");
+}
+
 /// A loop whose bool flag one item sets and the next iteration clears: a recording that
 /// starts right after such an item enters with the flag true, which no iteration ends with,
 /// so its loop cannot close. It is given up and recorded again from another iteration

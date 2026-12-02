@@ -471,6 +471,21 @@ fn jump_target(code: Gc<Code>, at: u32) -> Option<u32> {
     u32::try_from(next + displacement as i64).ok()
 }
 
+/// The last back edge to the loop header at word offset `header` of `code` (its latch).
+fn loop_latch(code: Gc<Code>, header: u32) -> Option<u32> {
+    let canon = code.canon();
+    let mut at = header;
+    let mut latch = None;
+    while let Some(&first) = canon.get(at as usize) {
+        let Some(op) = first.op() else { break };
+        if jump_target(code, at) == Some(header) {
+            latch = Some(at);
+        }
+        at += 1 + op.x_words() as u32;
+    }
+    latch
+}
+
 /// Whether every path through the loop of `code` headed at word offset `header` (its back
 /// edges at or before `latch`) passes through the words `inner` (a loop nested in it, whose
 /// test may come first): no path from the header that avoids them comes back to the header.
@@ -700,6 +715,10 @@ const MAX_SIDE_BYTES_SCALED: usize = 1 << 20;
 
 /// Retirements of one anchor's traces before the anchor is blacklisted for the run.
 pub const MAX_RETIRES: u8 = 3;
+
+/// Sibling root recordings started at one loop header ([`Engine::sibling_tail`]) before it
+/// gets none: a recording that aborts (the pass left the loop, say) may be tried once more.
+const SIBLING_TRIES: u8 = 2;
 
 /// A kind of retraining of a root loop ([`Engine::take_retrain`]), as a bit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1040,6 +1059,15 @@ pub(crate) struct State {
     /// Loop headers a recording of which was given up for an identity guard that is not
     /// loop invariant (`record::VARYING_IDENTITY`): they are recorded without such guards.
     pub(crate) no_apart: HashSet<usize, BuildHasherDefault<WordHasher>>,
+    /// Exits (trace, exit) of root loops in their pre-roll that reject most of the root's
+    /// entries ([`Engine::note_sibling_exit`]): a side trace of one back at the root's anchor
+    /// links to the anchor's sibling root, not to the root that rejected the pass.
+    sibling_exits: HashSet<(u32, u32)>,
+    /// By anchored loop header: its sibling root (`Engine::install_root`), the loop traced on
+    /// the passes the anchored root's pre-roll rejects. At most one per header.
+    siblings: WordMap<usize, u32>,
+    /// By loop header: the sibling recordings started there (at most `SIBLING_TRIES`).
+    sibling_tries: WordMap<usize, u8>,
     /// By loop header: the loops (code and anchor offset) that handed it their trip, which
     /// become nest roots in turn when its nest fails. The codes are rooted.
     pub(crate) handed: WordMap<usize, Vec<(Gc<Code>, u32)>>,
@@ -1113,6 +1141,8 @@ impl State {
         self.no_nest.retain(|pc| !gone(pc));
         self.failed_inner.retain(|pc, inner| !gone(pc) && !gone(inner));
         self.no_apart.retain(|pc| !gone(pc));
+        self.siblings.retain(|pc, _| !gone(pc));
+        self.sibling_tries.retain(|pc, _| !gone(pc));
         self.handed.retain(|pc, _| !gone(pc));
         self.nest_waits.retain(|pc, _| !gone(pc));
         self.prompt.retain(|pc| !gone(pc));
@@ -1182,6 +1212,9 @@ pub struct Engine {
     /// Cleared while the interpreter starts up (`JitEngine::set_recording_allowed`): trips
     /// start no recordings then.
     pub(crate) recording_allowed: Cell<bool>,
+    /// The sibling root being recorded ([`Engine::start_sibling`]): its anchor's address and
+    /// the anchored root it is the sibling of.
+    sibling_recording: Cell<Option<(usize, u32)>>,
     /// The current machine-code generation: its `running` counts the entries of its traces
     /// on the native stack of every thread (parked threads' entries stay counted until they
     /// return, docs/design/threads.md §7.5).
@@ -1371,6 +1404,9 @@ impl Engine {
                 no_nest: HashSet::default(),
                 failed_inner: WordMap::default(),
                 no_apart: HashSet::default(),
+                sibling_exits: HashSet::default(),
+                siblings: WordMap::default(),
+                sibling_tries: WordMap::default(),
                 handed: WordMap::default(),
                 nest_waits: WordMap::default(),
                 prompt: HashSet::default(),
@@ -1397,6 +1433,7 @@ impl Engine {
             retired: RefCell::new(Vec::new()),
             parked: Cell::new(0),
             flush_pending: Cell::new(false),
+            sibling_recording: Cell::new(None),
             area_full: Cell::new(false),
             caller_hits: RefCell::new(WordMap::default()),
             unoptimized_trips: RefCell::new(WordMap::default()),
@@ -1851,6 +1888,134 @@ impl Engine {
             .get(&pc)
             .map(|anchor| anchor.trace)
             .filter(|&trace| trace != 0 && trace != BASELINE_ANCHOR)
+    }
+
+    /// A live root loop at word `offset` of `code` other than the root `root`: the trace
+    /// anchored there or the anchor's sibling root ([`Self::sibling_tail`]).
+    pub(crate) fn sibling_of(&self, code: Gc<Code>, offset: u32, root: u32) -> Option<u32> {
+        let pc = code.at(offset).addr();
+        let sibling = self.state.borrow().siblings.get(&pc).copied();
+        self.trace_at(code, offset).into_iter().chain(sibling).find(|&id| {
+            id != root
+                && self.deps.valid(id)
+                && self.trace(id).is_some_and(|trace| {
+                    trace.parent.is_none() && trace.kind == AnchorKind::Loop && !trace.generation.retired.get()
+                })
+        })
+    }
+
+    /// The trace the tail of the recording `start` links to when it stops at word `offset` of
+    /// its root frame (docs/contracts/jit.md §14): the trace anchored there; for a side trace
+    /// of a sibling exit ([`Self::note_sibling_exit`]) back at its root's anchor, the
+    /// anchor's other root, if any (else the tail exits there, [`Self::sibling_tail`]).
+    pub(crate) fn stop_target(&self, start: &TraceStart, offset: u32) -> Option<u32> {
+        if let Some(parent) = start.parent
+            && self.state.borrow().sibling_exits.contains(&(parent.trace, parent.exit))
+            && let Some(parent) = self.trace(parent.trace)
+            && parent.root().code == start.code
+            && parent.root().anchor == offset
+        {
+            return self.sibling_of(start.code, offset, parent.root().id);
+        }
+        self.trace_at(start.code, offset)
+    }
+
+    /// Notes exit `exitno` of the root loop `trace` as a sibling exit when it is hot, leaves
+    /// in the pre-roll inside the loop and rejects most entries: the passes it rejects run a
+    /// guard on a value the loop does not change (`matchRows` recorded at a blank row, whose
+    /// blank test fails for every pass over another row). Its side trace stops at the anchor
+    /// instead of linking back into the root that rejects them, and a sibling root recorded
+    /// there on such a pass ([`Self::sibling_tail`]) loops over them.
+    fn note_sibling_exit(&self, trace: &Trace, exitno: u32, snapshot: &crate::trace::ExitSnapshot, count: u32) {
+        if trace.parent.is_some()
+            || trace.kind != AnchorKind::Loop
+            || trace.tail.get().is_some()
+            || !snapshot.preroll
+            || snapshot.kind != ExitKind::Guard
+            || !snapshot.frames.is_empty()
+            || !snapshot.generators.is_empty()
+            || snapshot.pc == trace.anchor
+            || u64::from(count).saturating_mul(2) <= trace.all_entries()
+            || self.options.knobs().noside
+        {
+            return;
+        }
+        let inside = loop_latch(trace.code, trace.anchor).is_some_and(|latch| snapshot.pc <= latch);
+        if inside && self.state.borrow_mut().sibling_exits.insert((trace.id, exitno)) {
+            self.dump_trace(format_args!("sibling exit {exitno} of trace {}", trace.id));
+        }
+    }
+
+    /// The tail of the side trace `side` of a sibling exit of `root` ran at the root's anchor,
+    /// the loop frame restored: the pass is one the root rejects. With a sibling root there
+    /// now, the side trace is unlinked, so the exit records it again and links its tail to
+    /// that root; without, a sibling root is recorded from this pass, once or twice per anchor
+    /// (`SIBLING_TRIES`). It is not anchored: only these tails enter it.
+    fn sibling_tail(&self, vm: &mut VmThread, side: &Trace, root: &Trace) {
+        if self.sibling_of(root.code, root.anchor, root.id).is_some() {
+            self.unlink_side(side, false);
+            return;
+        }
+        let pc = root.code.at(root.anchor);
+        if self.state.borrow().sibling_tries.get(&pc.addr()).is_some_and(|&tries| tries >= SIBLING_TRIES) {
+            // No sibling root here: the exit is an ordinary one again, its side trace
+            // recorded anew to link back into the root.
+            if let Some(parent) = side.parent {
+                self.state.borrow_mut().sibling_exits.remove(&(parent.trace, parent.exit));
+            }
+            self.unlink_side(side, false);
+            return;
+        }
+        if vm.jit_local.inhibited.get()
+            || self.flush_pending.get()
+            || self.recording.get().is_some()
+            || !self.recording_allowed.get()
+        {
+            return;
+        }
+        let Some(compiler) = self.compiler.get() else {
+            return;
+        };
+        if compiler.record_sink().is_some() {
+            return;
+        }
+        let Some(latch) = loop_latch(root.code, root.anchor) else {
+            return;
+        };
+        let apart = {
+            let mut state = self.state.borrow_mut();
+            *state.sibling_tries.entry(pc.addr()).or_insert(0) += 1;
+            !state.no_apart.contains(&pc.addr())
+        };
+        let start = TraceStart {
+            code: root.code,
+            kind: AnchorKind::Loop,
+            anchor: root.anchor,
+            pc,
+            latch: root.code.at(latch),
+            base: vm.rt.thread().base,
+            parent: None,
+            seed_generators: false,
+            nest: false,
+            apart,
+        };
+        self.sibling_recording.set(Some((pc.addr(), root.id)));
+        self.count(|stats| &mut stats.starts);
+        self.dump_event(
+            format_args!("start sibling of trace {} at pc {}", root.id, root.anchor),
+            || Event::Start {
+                code: start.code, pc: start.anchor, trace_kind: "loop", parent: None,
+            },
+        );
+        self.began_recording(&start);
+        if let Err(reason) = compiler.start(self, vm, &start) {
+            self.abort(&start, reason);
+        }
+    }
+
+    /// Whether the recording `start` is a sibling root's ([`Self::sibling_tail`]).
+    pub(crate) fn records_sibling(&self, start: &TraceStart) -> bool {
+        start.parent.is_none() && self.sibling_recording.get().is_some_and(|(pc, _)| pc == start.pc.addr())
     }
 
     /// True when the loop anchored at `header` (a loop header in its code's execution copy)
@@ -2335,6 +2500,10 @@ impl Engine {
             return;
         }
         let pc = trace.code.at(trace.anchor).addr();
+        // A sibling root takes no links: they belong to the anchor's own roots.
+        if self.state.borrow().siblings.get(&pc) == Some(&trace.id) {
+            return;
+        }
         let retired: Vec<u32> = self
             .superseded
             .borrow()
@@ -3273,6 +3442,18 @@ impl Engine {
             self.capture.abort(start, reason);
         }
         self.ended_recording(start.pc.addr(), false);
+        if self.records_sibling(start) {
+            // The anchored root keeps its anchor: no penalty, no park.
+            self.sibling_recording.set(None);
+            self.state.borrow_mut().stats.aborts += 1;
+            self.dump_event(
+                format_args!("abort sibling at pc {}: {}", start.anchor, reason.0),
+                || Event::Abort {
+                    code: start.code, pc: start.anchor, reason: reason.0, penalty: 0, blacklisted: false,
+                },
+            );
+            return;
+        }
         if let Some(parent) = start.parent {
             self.abort_side(start, parent, reason);
             return;
@@ -3452,6 +3633,12 @@ impl Engine {
             return Err(crate::deps::DEP_CHANGED);
         }
         let pc = spec.code.at(spec.anchor).addr();
+        if spec.kind == AnchorKind::Loop
+            && let Some((at, of)) = self.sibling_recording.get()
+            && at == pc
+        {
+            return self.install_sibling(spec, assemble, of);
+        }
         // A baseline-tier anchor gives way: the trace patches its own byte.
         let baseline = self
             .state
@@ -3559,6 +3746,44 @@ impl Engine {
             },
         );
         self.mark_recording(|| format!("record trace {id}: {} at pc {anchor}", kind_name(kind)));
+        Ok(id)
+    }
+
+    /// Installs the sibling root of the root `of` ([`Engine::sibling_tail`]) at its anchor
+    /// without the anchor: the anchored root keeps it, and side traces of its sibling exits
+    /// link to this one.
+    fn install_sibling(
+        &self,
+        spec: TraceSpec,
+        assemble: &mut dyn FnMut(&mut Reservation<'_>, u32) -> Result<Placed, Abort>,
+        of: u32,
+    ) -> Result<u32, Abort> {
+        let pc = spec.code.at(spec.anchor).addr();
+        // A full area flushes at the next trip; the abort that follows ends this recording.
+        let (id, placed, entry, start, len) = self.assemble_into_area(assemble)?;
+        let (code, anchor, kind) = (spec.code, spec.anchor, spec.kind);
+        self.deps.adopt(id);
+        let mut trace = Trace::new(id, spec, placed, entry, start, len);
+        trace.installed_at.set(self.allocated());
+        trace.generation = Rc::clone(&self.generation.borrow());
+        let trace = Rc::new(trace);
+        {
+            let mut state = self.state.borrow_mut();
+            debug_assert_eq!(id, state.next_id());
+            state.traces.push(Rc::clone(&trace));
+            state.siblings.insert(pc, id);
+            state.stats.installed += 1;
+        }
+        self.sibling_recording.set(None);
+        self.ended_recording(pc, true);
+        self.dump_event(
+            format_args!("install trace {id}: sibling of trace {of} at pc {anchor}, {} exits, {len} bytes", trace.snapshots.len()),
+            || Event::Install {
+                trace: id, trace_kind: kind_name(kind), code, pc: anchor,
+                exits: trace.snapshots.len(), bytes: len, link: None,
+            },
+        );
+        self.mark_recording(|| format!("record trace {id}: sibling at pc {anchor}"));
         Ok(id)
     }
 
@@ -3881,6 +4106,9 @@ impl Engine {
             state.no_nest.clear();
             state.failed_inner.clear();
             state.no_apart.clear();
+            state.sibling_exits.clear();
+            state.siblings.clear();
+            state.sibling_tries.clear();
             state.handed.clear();
             state.nest_waits.clear();
             state.prompt.clear();
@@ -4436,6 +4664,22 @@ impl Engine {
             }
             return EXIT_CONTINUE;
         }
+        // The tail of a sibling exit's side trace, back at its root's anchor on a pass the root
+        // rejects: it links to the anchor's sibling root, or one is recorded from this pass.
+        if tail
+            && snapshot.frames.is_empty()
+            && let Some(parent) = trace.parent
+            && self.state.borrow().sibling_exits.contains(&(parent.trace, parent.exit))
+        {
+            let root = trace.root();
+            if root.code == trace.code && resume == root.code.at(root.anchor) {
+                self.sibling_tail(vm, &trace, &root);
+                if vm.rt.thread().pending_poll() != 0 && !Self::service_poll(vm) {
+                    return EXIT_RAISE;
+                }
+                return EXIT_CONTINUE;
+            }
+        }
         // Exits with inlined frames start side traces that keep the frames virtual (the head
         // stores their slots, docs/contracts/jit.md §10.5; sunk objects are materialised by
         // the head, `exit::x2_jit_unsink`, a sunk closure running in a frame among them, which
@@ -4537,6 +4781,9 @@ impl Engine {
             && !snapshot.declined
             && self.start_chain(&trace) < START_CHAIN_MAX;
         let exhausted_start = no_progress && !start_chain;
+        if hot {
+            self.note_sibling_exit(&trace, exitno, snapshot, counter.get());
+        }
         if hot && snapshot.speculated {
             // The value the recording speculated on varies (a divisor, an absent key's
             // filter bit): the instruction (where the exit resumes) no longer speculates.

@@ -819,6 +819,9 @@ pub struct Recorder {
     frames: Vec<InlineFrame>,
     /// A side trace (from a parent exit): no loop, it ends at an anchor or at its start.
     side: bool,
+    /// A sibling root (`Engine::sibling_tail`): a root loop recorded at an anchor another
+    /// root holds, through that anchor's saved instruction.
+    sibling: bool,
     /// A function-entry trace: it ends at its frame's `RETURN`, at a loop header of its
     /// frame, or links back to its own entry from a self-recursive call.
     entry: bool,
@@ -1129,6 +1132,8 @@ impl Recorder {
         }
         let live = live_of(code)?;
         let side = start.parent.is_some();
+        // SAFETY: the recording's thread has its engine registered for its life.
+        let sibling = unsafe { Engine::of(vm) }.is_some_and(|engine| engine.records_sibling(start));
         let stitch = start.kind == AnchorKind::Stitch;
         if stitch && code.loops().contains(&start.anchor) {
             // The loop's own anchor takes over there.
@@ -1191,6 +1196,7 @@ impl Recorder {
             baseslot: 0,
             frames: Vec::new(),
             side,
+            sibling,
             entry,
             stitch,
             fed,
@@ -4109,7 +4115,8 @@ impl Recorder {
         let short_inner = short_inner || small_trip || short_loop || inlined_short || short_untraced;
         // A side trace whose exit resumed at a compiled loop's own header records through
         // that anchor (its saved instruction) and links back to it when it comes round.
-        let own_start = self.side && self.count == 0 && offset == self.header;
+        // So does a sibling root at its anchor (`Engine::sibling_tail`).
+        let own_start = (self.side || self.sibling) && self.count == 0 && offset == self.header;
         // An anchor inside an inlined generator body (the body's own loop, traced while a
         // native consumer fed it, or a stitch point) is recorded through like an untraced loop
         // header, its back edges unrolled: the consumer's trace cannot link into the body.

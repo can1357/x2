@@ -204,6 +204,7 @@ impl Fixture {
             speculated: false,
             declined: false,
             branch: false,
+            preroll: false,
             top: 3,
             frames: Vec::new(),
             entries: vec![
@@ -258,6 +259,7 @@ impl Fixture {
             speculated: false,
             declined: false,
             branch: false,
+            preroll: false,
             top: code.framesize() as u32,
             frames: Vec::new(),
             entries: Vec::new(),
@@ -785,6 +787,7 @@ fn link_polls_resume_the_destination_in_its_own_frame_without_claiming_its_slot(
             speculated: false,
             declined: false,
             branch: false,
+            preroll: false,
             top: 3,
             frames: Vec::new(),
             entries: Vec::new(),
@@ -988,6 +991,7 @@ fn exits_materialise_sunk_objects() {
             speculated: false,
             declined: false,
             branch: false,
+            preroll: false,
             top: 3,
             frames: Vec::new(),
             entries: vec![

@@ -231,6 +231,10 @@ pub struct ExitSnapshot {
     /// This guard tests a branch's outcome; the exit resumes on the path the trace did not take
     /// (`SNAP_BRANCH`).
     pub branch: bool,
+    /// This exit leaves a loop trace in its pre-roll (the first, peeled pass, before `LOOP`):
+    /// a guard on a value the loop does not change fails there, at the pass the trace was
+    /// entered for, and never in the body.
+    pub preroll: bool,
     /// The highest slot extent (exclusive) over all frames, relative to the loop BASE.
     pub top: u32,
     /// Inlined frames, outermost first (none at depth 0).

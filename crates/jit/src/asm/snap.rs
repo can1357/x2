@@ -654,6 +654,7 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
     // Consecutive exits often leave the same typed slots: they share one list.
     let none: Arc<[(u32, IrType)]> = Arc::from([]);
     let mut shared = Arc::clone(&none);
+    let loop_at = Some(ir.chain(IrOp::LOOP)).filter(|at| at.0 != 0);
     for (n, snap) in ir.snaps().iter().enumerate() {
         let snapno = n as u32;
         // A snapshot no exit leaves through has no locations (nothing allocated it).
@@ -665,6 +666,7 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
             speculated: snap.flags & crate::ir::snap::SNAP_SPECULATED != 0,
             declined: snap.flags & crate::ir::snap::SNAP_DECLINED != 0,
             branch: snap.flags & crate::ir::snap::SNAP_BRANCH != 0,
+            preroll: loop_at.is_some_and(|at| snap.ins < at),
             top: u32::from(snap.topslot),
             frames: Vec::new(),
             entries: Vec::new(),

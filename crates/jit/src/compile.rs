@@ -201,7 +201,7 @@ impl Compiler {
             .then(|| ir.snaps().last())
             .flatten()
             .filter(|snap| snap.depth == 0)
-            .and_then(|snap| engine.trace_at(start.code, snap.pc))
+            .and_then(|snap| engine.stop_target(&start, snap.pc))
             .and_then(|id| engine.trace(id));
         // The jump skips the target's entry check: this trace covers the target's room as it is
         // now (jit.md §14 "Room").
