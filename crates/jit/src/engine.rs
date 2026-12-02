@@ -6493,18 +6493,25 @@ impl JitEngine for Engine {
             };
             if trace.code != kernel || trace.kind != AnchorKind::Loop || trace.parent.is_some()
                 || trace.generation.retired.get() || !self.deps.valid(trace.id)
-                || trace.tail.get().is_some() || trace.max_frames.get() == 0
+                || trace.tail.get().is_some()
             {
                 continue;
             }
             // A trace without LOOP has a tail at its last snapshot. Require positive
-            // evidence from a frame in this root itself, not a linked side or entry.
-            // A trivial inline with no exit in its body may leave only a rooted
-            // function/code guard. Roots don't identify a guard vs. an incidental
-            // constant; in that case conservatively let the caller go native.
-            if trace.snapshots.iter().any(|exit| {
+            // evidence from this root itself, not a linked side or entry: a frame of the
+            // callback in one of its exits, or for a trivial inline with no exit in its
+            // body (`(_, i) => i`) the callback's code among its roots, or a function of it.
+            // The kernel's body makes no function, so they are there only for the guard of
+            // an inlined call: a closure's code (`guard_closure_code`) or a top-level
+            // function's identity, never as incidental constants.
+            let framed = trace.max_frames.get() != 0 && trace.snapshots.iter().any(|exit| {
                 exit.frames.iter().any(|frame| frame.function.code() == Some(callback))
-            }) {
+            });
+            let guarded = || trace.roots().iter().any(|&root| {
+                Gc::<Code>::downcast(root) == Some(callback)
+                    || Gc::<vm::function::Function>::exact(root).is_some_and(|function| function.code() == callback)
+            });
+            if framed || guarded() {
                 coverage.productive = true;
                 coverage.entries = coverage.entries.saturating_add(trace.all_entries());
             }

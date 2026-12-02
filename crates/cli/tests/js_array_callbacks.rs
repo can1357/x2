@@ -104,3 +104,17 @@ fn medium_length_callback_methods_run_in_kernels() {
     }
     assert!(!stderr.contains(" to baseline: ") && !stderr.contains(" to native: "), "a kernel was given up:\n{stderr}");
 }
+
+/// A map kernel whose callback inlines to nothing that can exit (`(_, index) => index`) keeps
+/// its kernel: the guard of the inlined call is the evidence that the loop covers it.
+#[test]
+fn a_kernel_covering_a_trivial_callback_is_kept() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/js_array_callbacks/trivial_kernel.js");
+    let flags = ["--jit=on", "--baseline=off", "--jit-dump=trace"];
+    let out = Command::new(support::x2()).args(flags).arg(script).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "trivial kernel 9800\n");
+    assert!(stderr.contains("[jit] callback kernel map at project "), "no map kernel:\n{stderr}");
+    assert!(!stderr.contains("covered=false"), "the kernel was given up:\n{stderr}");
+}
