@@ -707,10 +707,10 @@ pub struct Trace {
     pub tail: Cell<Option<u32>>,
     /// The guarded destination of a tail link that polls, set once after installation.
     pub link_poll_target: Cell<Option<u32>>,
-    /// Resume instruction address and inlined-frame depth of each installed side in this
-    /// root's tree (including unlinked sides). The address distinguishes equal offsets in
-    /// different inlinees; the depth, one function unrolled at several depths (ADR 0162).
-    pub side_sites: RefCell<Vec<(usize, usize)>>,
+    /// Distinct side variants attached to this root, including ones whose links are now unpatched.
+    pub(crate) side_sites: RefCell<Vec<SideSite>>,
+    /// Total side installs (including replacements), which still occupy machine-code space.
+    pub(crate) side_installs: Cell<usize>,
     /// Machine-code bytes installed by those side traces, including exit stubs.
     pub side_bytes: Cell<usize>,
     /// The stitch point a stitch-ended trace's tail leads to: the word after the call the
@@ -772,6 +772,17 @@ pub struct ParentExit {
     pub trace: u32,
     /// Its exit (= snapshot) number.
     pub exit: u32,
+}
+
+/// One parent's guard specialized at a resume instruction and inlined-frame depth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SideSite {
+    /// Resume instruction address, distinguishing equal offsets in different inlinees.
+    pub(crate) pc: usize,
+    /// Inlined-frame depth, distinguishing recursive or unrolled callers.
+    pub(crate) depth: usize,
+    /// The guard owning this variant; replacing its link does not add a variant.
+    pub(crate) parent: ParentExit,
 }
 
 /// A trace's recorded work ([`Trace::work`]): `(resume pc, work before it)` pairs sorted by
@@ -888,6 +899,7 @@ impl Trace {
             tail: Cell::new(None),
             link_poll_target: Cell::new(None),
             side_sites: RefCell::default(),
+            side_installs: Cell::new(0),
             side_bytes: Cell::new(0),
             stitch: Cell::new(None),
             returns: Cell::new(false),

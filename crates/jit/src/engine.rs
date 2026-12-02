@@ -3582,16 +3582,30 @@ impl Engine {
                 parent.trace, parent.exit, reason.0
             )
         });
+        self.dump_side_abort(start.code, start.anchor, parent, reason.0, penalty, blacklisted);
+    }
+
+    /// Report a real side abort or a refused side start using the same trace event.
+    fn dump_side_abort(&self, code: Gc<Code>, pc: u32, parent: ParentExit, reason: &'static str, penalty: u32, blacklisted: bool) {
         self.dump_event(
             format_args!(
                 "abort side trace of trace {} exit {}: {} ({})",
                 parent.trace,
                 parent.exit,
-                reason.0,
+                reason,
                 if blacklisted { "blacklisted" } else { "penalty" }
             ),
-            || Event::Abort { code: start.code, pc: start.anchor, reason: reason.0, penalty, blacklisted },
+            || Event::Abort { code, pc, reason, penalty, blacklisted },
         );
+    }
+
+    /// Stop trying this exit without starting a recording, and report why.
+    fn refuse_side(&self, trace: &Trace, parent: ParentExit, pc: u32, reason: &'static str) {
+        if let Some(aborts) = trace.side_aborts.get(parent.exit as usize) {
+            aborts.set(SIDE_MAX_ABORTS);
+        }
+        trace.rearm_exit(parent.exit, u32::MAX);
+        self.dump_side_abort(trace.code, pc, parent, reason, 0, true);
     }
 
     /// Installs the trace `spec` whose machine code `assemble` writes, and returns its id.
@@ -3861,7 +3875,13 @@ impl Engine {
         // The tree grew: its root's short-run account starts over.
         let root = parent_trace.root();
         let depth = parent_trace.snapshots.get(parent.exit as usize).map_or(0, |snapshot| snapshot.frames.len());
-        root.side_sites.borrow_mut().push((start.pc.addr(), depth));
+        let site = crate::trace::SideSite { pc: start.pc.addr(), depth, parent };
+        let mut sites = root.side_sites.borrow_mut();
+        if !sites.contains(&site) {
+            sites.push(site);
+        }
+        drop(sites);
+        root.side_installs.update(|count| count + 1);
         root.side_bytes.update(|bytes| bytes + len);
         root.runs.set(0);
         root.window.set((0, 0));
@@ -5680,10 +5700,9 @@ impl Engine {
             .clamp(MAX_SIDE_BYTES, MAX_SIDE_BYTES_SCALED)
     }
 
-    /// Count installs, not attempts or live links. The list is bounded by MAX_SIDE,
-    /// allocated only on roots that actually grow, and discarded with the root.
+    /// Count distinct specialized exits at this site, not replacements of the same exit.
     fn site_sides(root: &Trace, (pc, depth): (*const Ins, usize)) -> usize {
-        root.side_sites.borrow().iter().filter(|&&site| site == (pc.addr(), depth)).count()
+        root.side_sites.borrow().iter().filter(|site| (site.pc, site.depth) == (pc.addr(), depth)).count()
     }
 
     /// Side traces `root`'s tree may install resuming inside the inlined `frames`, at `pc`
@@ -5834,25 +5853,29 @@ impl Engine {
         // access at its site; the tree budgets below bound those.
         // Restored generator exits start at the consumer, not the inner guard. They
         // have their own chain accounting and retirement below.
-        // An outermost exit resumes in the loop frame, published at the thread's BASE.
-        // SAFETY: the exit restored that frame before calling here.
+        let parent = ParentExit { trace: trace.id, exit: exitno };
+        let site = crate::trace::SideSite { pc: resume.addr(), depth: snapshot.frames.len(), parent };
         let site_full = snapshot.generators.is_empty()
             && !snapshot.branch
+            && !root.side_sites.borrow().contains(&site)
             && if snapshot.frames.is_empty() {
+                // SAFETY: the exit restored the outermost frame at the thread's BASE.
                 unsafe { Self::site_full(root, trace.code, (resume, 0), vm.rt.thread().base) }
             } else {
                 Self::site_sides(root, (resume, snapshot.frames.len()))
                     >= Self::site_limit(root, resume, &snapshot.frames)
             };
-        if site_full
-            || root.side_sites.borrow().len() >= MAX_SIDE
-            || root.side_bytes.get() >= Self::side_budget(root)
-        {
-            // A few large branches can use the budget before the trace count does.
-            if let Some(aborts) = trace.side_aborts.get(exit) {
-                aborts.set(SIDE_MAX_ABORTS);
-            }
-            trace.rearm_exit(exitno, u32::MAX);
+        let budget = if site_full {
+            Some("side trace site budget")
+        } else if root.side_installs.get() >= MAX_SIDE {
+            Some("side trace count budget")
+        } else if root.side_bytes.get() >= Self::side_budget(root) {
+            Some("side trace byte budget")
+        } else {
+            None
+        };
+        if let Some(reason) = budget {
+            self.refuse_side(trace, parent, snapshot.pc, reason);
             return;
         }
         // In generator code the recorder refuses the fragments that would only run to the
@@ -5868,10 +5891,7 @@ impl Engine {
                 .get(snapshot.pc as usize)
                 .is_some_and(|ins| matches!(ins.op(), Some(Op::RETURN | Op::RETURN_NONE)));
         if returns {
-            if let Some(aborts) = trace.side_aborts.get(exit) {
-                aborts.set(SIDE_MAX_ABORTS);
-            }
-            trace.rearm_exit(exitno, u32::MAX);
+            self.refuse_side(trace, parent, snapshot.pc, "side trace needs a return link");
             return;
         }
         let Some(compiler) = self.compiler.get() else {
@@ -5880,10 +5900,6 @@ impl Engine {
         if compiler.record_sink().is_some() {
             return;
         }
-        let parent = ParentExit {
-            trace: trace.id,
-            exit: exitno,
-        };
         let start = TraceStart {
             code: trace.code,
             kind: AnchorKind::Loop,

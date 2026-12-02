@@ -1248,6 +1248,38 @@ fn a_root_rejecting_most_passes_gets_a_sibling() {
     assert!(log.contains(": sibling of trace "), "no sibling root:\n{log}");
 }
 
+/// Replacing a side after its sibling root installs leaves room at that site for another guard.
+#[test]
+fn replacing_a_sibling_side_keeps_room_for_another_exit() {
+    let (stdout, log) = run(
+        &["--jit=on", "--jit-dump=trace"],
+        data!("jit_shape_sibling_side_budget.js"),
+    );
+    assert_eq!(stdout, "wwwww3- wwwww10- wwwww4f-\n");
+
+    let (before, after) = log.split_once(": sibling of trace ").expect("sibling installs");
+    let (root, after) = after.split_once(" at pc ").expect("sibling has a parent root");
+    let installs = format!(" of trace {root} exit ");
+    let sides_at_root = |log: &str| {
+        log.lines()
+            .filter(|line| line.starts_with("[jit] install side trace "))
+            .filter_map(|line| {
+                let (_, tail) = line.split_once(&installs)?;
+                let (exit, pc) = tail.split_once(" at pc ")?;
+                Some((exit.parse::<u32>().ok()?, pc.split_once(',')?.0.parse::<u32>().ok()?))
+            })
+            .collect::<Vec<_>>()
+    };
+    let initial = sides_at_root(before);
+    let &(first_exit, pc) = initial.last().expect("side installed before sibling");
+    let grown = sides_at_root(after);
+    assert!(grown.contains(&(first_exit, pc)), "first side was not replaced:\n{log}");
+    assert!(
+        grown.iter().any(|&(exit, site)| site == pc && exit != first_exit),
+        "replacing a side blocked another hot guard at the same resume PC:\n{log}"
+    );
+}
+
 /// A loop whose bool flag one item sets and the next iteration clears: a recording that
 /// starts right after such an item enters with the flag true, which no iteration ends with,
 /// so its loop cannot close. It is given up and recorded again from another iteration
