@@ -248,6 +248,13 @@ pub fn lookup_name(rt: &Rt, ty: Gc<Type>, name: Name) -> Option<Value> {
     lookup(ty, text)
 }
 
+/// [`lookup_cached`] for an interned identifier: how a special method without a slot of its
+/// own (`__round__`, `__format__`, …) is found, as the slot table would have found it.
+pub fn lookup_name_cached(rt: &Rt, ty: Gc<Type>, name: Name) -> Option<Value> {
+    let text = Gc::<Str>::downcast(rt.name(name))?;
+    lookup_cached(rt, ty, text)
+}
+
 /// The types in a `__bases__` tuple.
 pub(crate) fn bases_types(bases: Gc<Tuple>) -> impl Iterator<Item = Gc<Type>> {
     (0..tuple::len(bases)).filter_map(move |index| Gc::<Type>::downcast(tuple::item(bases, index)))

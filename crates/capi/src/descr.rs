@@ -2010,7 +2010,9 @@ unsafe fn set_function_member(
         };
         function::notify(vm, event, function, shown);
     }
-    function::set_field(vm, function, field, stored);
+    if function::set_field(vm, function, field, stored).is_err() {
+        return -1;
+    }
     0
 }
 
@@ -2312,7 +2314,7 @@ pub unsafe extern "C" fn PyFunction_NewWithQualName(
         };
         let made = function::new(vm, code, globals_value, builtins)?;
         if let Some(qualname) = qualname.filter(|qualname| !qualname.is_none()) {
-            function::set_field(vm, made, FunctionField::QualName, qualname);
+            function::set_field(vm, made, FunctionField::QualName, qualname)?;
         }
         Ok(made.value(&vm.rt))
     })();

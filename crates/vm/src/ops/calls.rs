@@ -3276,7 +3276,9 @@ pub unsafe extern "C" fn make_function(th: *mut Thread, code: Value, spec: Value
         if spec.inputs.contains(flag) {
             // SAFETY: each present flag consumes one verified input slot.
             let value = unsafe { vm.rt.th.base.add(offset).read() };
-            function::init_field(&vm.rt, function, field, value);
+            if function::init_input(&mut vm.rt, function, field, value).is_err() {
+                return Value::ERR.to_bits();
+            }
             offset += 1;
         }
     }

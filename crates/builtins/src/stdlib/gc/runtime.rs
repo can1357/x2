@@ -345,11 +345,20 @@ pub(super) fn referents(rt: &Rt, value: Value, mut visitor: impl FnMut(Value)) {
         }
     } else {
         // An owner's storage buffer is not a referent CPython would show; the owner's trace
-        // function reports the values kept in it directly.
+        // function reports the values kept in it directly. Neither is a private table (a
+        // function's out-of-line members): its values are the owner's.
         rt.heap().visit_referents(object, |referent| {
             if is_python_object(referent) {
                 // SAFETY: kind tracing yields live object headers; no collection occurs.
-                visitor(unsafe { rt.box_object(referent) });
+                let referent = unsafe { rt.box_object(referent) };
+                match objects::Gc::<objects::tuple::Tuple>::exact(referent).filter(|&table| objects::tuple::is_private_table(table)) {
+                    Some(table) => {
+                        for index in 0..objects::tuple::len(table) {
+                            visitor(objects::tuple::item(table, index));
+                        }
+                    }
+                    None => visitor(referent),
+                }
             }
         });
     }

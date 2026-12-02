@@ -406,13 +406,17 @@ the MRO rule. It runs no Python code and does not change versions.
 ### 5.2 The slot table and names
 
 `Slot` lists the special methods cached per type, in this order: `New Init Del Repr Str Bytes
-Format Hash Bool GetAttribute GetAttr SetAttr DelAttr Get Set Delete Call Lt Le Eq Ne Gt Ge Len
-LengthHint GetItem SetItem DelItem Missing Iter Next Reversed Contains`, the 14 forward number
+Hash Bool GetAttribute GetAttr SetAttr DelAttr Get Set Delete Call Lt Le Eq Ne Gt Ge Len
+GetItem SetItem DelItem Missing Iter Next Contains`, the 14 forward number
 methods `Add Sub Mul MatMul TrueDiv FloorDiv Mod DivMod Pow LShift RShift And Xor Or`, the 14
 reflected ones in the same order (`RAdd …`), the 13 in-place ones (`IAdd …`, no `IDivMod`), `Neg Pos
-Abs Invert Complex Int Float Index Round Trunc Floor Ceil Enter Exit AEnter AExit Await AIter
-ANext InstanceCheck SubclassCheck`. `slot.dunder()` gives the spelling and
-`Slot::from_dunder(&str)` the reverse lookup.
+Abs Invert Complex Int Float Index Enter Exit AEnter AExit Await AIter
+ANext`. `slot.dunder()` gives the spelling and
+`Slot::from_dunder(&str)` the reverse lookup. Special methods only builtins call
+(`__format__`, `__length_hint__`, `__reversed__`, `__round__`, `__trunc__`, `__floor__`,
+`__ceil__`, `__instancecheck__`, `__subclasscheck__`) have no slot, which keeps a type object in
+a 1024-byte slot: `mro::lookup_name_cached` finds them through the method cache, the same value a
+slot would hold, and `call::call_special` calls one as `call::call_slot` does.
 
 A slot holds **what an MRO lookup of the dunder finds**: the class attribute itself (function,
 method descriptor, staticmethod, `None`, any object), or `MISSING`. WP5 refreshes the table

@@ -349,7 +349,6 @@ impl Fixture {
                 .addr() as u64,
             // No inline `NEWFUNC`: these traces have none.
             function_type: 0,
-            empty_tuple: 0,
             dunder_name: 0,
             function_version: 0,
             function_watch: 0,

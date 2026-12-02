@@ -234,6 +234,9 @@ pub type IterNextIntoFn = fn(&mut Rt, Value, &mut abi::RootSlots<'_>) -> Option<
 /// capacity yet (objects-api §15.1). Above every real capacity (at most `u8::MAX`).
 pub(crate) const UNDECIDED_CAPACITY: u16 = u16::MAX;
 
+// Every class is a type object: keep one in the 1024-byte size class.
+const _: () = assert!(size_of::<Type>() <= 1024);
+
 /// A type object. Its own type (the header's `ty`) is the metaclass.
 ///
 /// Every `Value` member starts as `Value::UNBOUND` ([`Rt::alloc_type`]) until the types
@@ -338,7 +341,10 @@ pub struct Type {
     /// module that creates the type; never inherited. Only `__flags__` reads it.
     pub native_heap: Cell<bool>,
     /// The special-method slot table, indexed by [`Slot`]: what an MRO lookup of the dunder
-    /// finds, or `Value::MISSING`. Refreshed whenever the version changes.
+    /// finds, or `Value::MISSING`. Refreshed whenever the version changes. Special methods
+    /// only builtins call (`__round__`, `__format__`, `__reversed__`, …) have no slot: a
+    /// cached MRO lookup finds them (`mro::lookup_name_cached`), which keeps a type in a
+    /// 1024-byte slot.
     pub slots: [ValueCell; Slot::COUNT],
     /// A checked native next step; unlike `iternext` it says nothing about `__iter__`.
     pub iternext_fast: Cell<Option<IterNextFastFn>>,

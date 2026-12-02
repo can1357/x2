@@ -128,7 +128,6 @@ fn shifts_bit_counts_and_sparse_alloc_gate_cpu_instructions_independently() {
             list_type: 0,
             dict_type: 0,
             function_type: 0,
-            empty_tuple: 0,
             dunder_name: 0,
             function_version: 0,
             function_watch: 0,

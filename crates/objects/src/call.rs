@@ -157,6 +157,15 @@ pub fn call_slot(rt: &mut Rt, slot: Slot, self_: Value, args: &[Value]) -> PyRes
     call_method_value(rt, method, self_, args, Value::NONE).map(Some)
 }
 
+/// [`call_slot`] for a special method without a slot of its own, found by a cached MRO
+/// lookup ([`crate::mro::lookup_name_cached`]).
+pub fn call_special(rt: &mut Rt, name: Name, self_: Value, args: &[Value]) -> PyResult<Option<Value>> {
+    let Some(method) = crate::mro::lookup_name_cached(rt, rt.type_of(self_), name) else {
+        return Ok(None);
+    };
+    call_method_value(rt, method, self_, args, Value::NONE).map(Some)
+}
+
 /// `obj.name(*args)`: full attribute lookup, then a call.
 pub fn call_method(rt: &mut Rt, obj: Value, name: Name, args: &[Value]) -> PyResult<Value> {
     let name = rt.name(name);

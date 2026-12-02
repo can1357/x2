@@ -51,8 +51,8 @@ fn readonly(rt: &mut Rt, _this: Value, _value: Option<Value>) -> PyResult<()> {
     Err(rt.raise(Exc::AttributeError, "readonly attribute"))
 }
 
-fn field_get<const FIELD: usize>(_rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(function(this).field(FIELDS[FIELD]))
+fn field_get<const FIELD: usize>(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(function::field_value(rt, function(this), FIELDS[FIELD]))
 }
 
 const FIELDS: [FunctionField; 12] = [
@@ -110,8 +110,7 @@ fn field_set<const FIELD: usize>(rt: &mut Rt, this: Value, value: Option<Value>)
         };
         function::notify(vm, event, function(this), shown);
     }
-    function::set_field(vm, function(this), field, value);
-    Ok(())
+    function::set_field(vm, function(this), field, value)
 }
 
 fn get_code(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -186,7 +185,7 @@ fn get_annotations(rt: &mut Rt, this: Value) -> PyResult<Value> {
         function,
         FunctionField::Annotations,
         annotations,
-    );
+    )?;
     Ok(annotations)
 }
 
@@ -210,9 +209,8 @@ fn set_annotations(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<(
         } else {
             value
         },
-    );
-    function::set_field(vm, function, FunctionField::Annotate, Value::NONE);
-    Ok(())
+    )?;
+    function::set_field(vm, function, FunctionField::Annotate, Value::NONE)
 }
 
 fn set_annotate(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
@@ -225,9 +223,9 @@ fn set_annotate(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> 
     // SAFETY: native methods execute on the VM's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
     let function = function(this);
-    function::set_field(vm, function, FunctionField::Annotate, value);
+    function::set_field(vm, function, FunctionField::Annotate, value)?;
     if !value.is_none() {
-        function::set_field(vm, function, FunctionField::Annotations, Value::UNBOUND);
+        function::set_field(vm, function, FunctionField::Annotations, Value::UNBOUND)?;
     }
     Ok(())
 }
@@ -421,7 +419,7 @@ fn function_new(rt: &mut Rt, _this: Value, args: &[Value], kwnames: Value) -> Py
             (5, FunctionField::KwDefaults),
         ] {
             if !values[index].is_none() {
-                function::set_field(vm, function, field, values[index]);
+                function::set_field(vm, function, field, values[index])?;
             }
         }
         Ok(function.value(&vm.rt))

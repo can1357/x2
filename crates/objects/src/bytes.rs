@@ -1030,7 +1030,7 @@ fn length_hint(rt: &mut Rt, source: Value) -> PyResult<usize> {
             Err(raised) => return Err(raised),
         }
     }
-    if let Some(hint) = call::call_slot(rt, Slot::LengthHint, source, &[])? {
+    if let Some(hint) = call::call_special(rt, crate::Name::LengthHint, source, &[])? {
         if hint.is_not_implemented() {
             return Ok(32);
         }

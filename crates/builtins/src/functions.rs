@@ -449,7 +449,7 @@ fn pow(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
 }
 fn round(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [value, digits] = bind(rt, "round", args, names, ["number", "ndigits"], 0, 1)?;
-    let Some(method) = rt.type_of(value).slot(Slot::Round) else {
+    let Some(method) = objects::mro::lookup_name_cached(rt, rt.type_of(value), objects::Name::Round) else {
         return Err(rt.raise(
             Exc::TypeError,
             format!(

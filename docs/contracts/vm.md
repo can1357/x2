@@ -1069,9 +1069,16 @@ Hot fields `kbase()`, `entry()`, `code()`; `version()`, `fast_arity()` (`NO_FAST
 `fast_arity()`, set for `JavaScript` code whose slot 0 is `this`: `CodeFlags::JS_THIS`);
 `positional_arity()` (unlinked, a native's or Python caller's positional count: a class
 method's or accessor's (`METHOD | JS_THIS`) includes the receiver);
-`globals() builtins() defaults() kwdefaults() closure()`, `field(FunctionField)`. Mutation:
-`function::set_field(vm, f, FunctionField, v)` (new version for `Defaults`, `KwDefaults`,
-`Closure`), `function::set_code(vm, f, code)`. Creation: `function::new(vm, code, globals,
+`globals() builtins() defaults() kwdefaults() closure()`, `field(FunctionField)` (an unset
+`__type_params__` reads `UNBOUND`; `function::field_value(rt, f, field)` gives `()`). Mutation:
+`function::set_field(vm, f, FunctionField, v) -> PyResult<()>` (new version for `Defaults`,
+`KwDefaults`, `Closure`), `function::init_field(rt, f, field, v)` for an inline member of a
+fresh function (never allocates), `function::init_input(rt, f, field, v) -> PyResult<()>` for
+any member, `function::set_code(vm, f, code)`. A function is 128 bytes with its `__dict__`
+field: `Name QualName Doc Annotate Annotations TypeParams` (`FunctionField::is_extra`) live in
+a private six-entry table allocated by the first store that differs from the default (the
+shown code's name and qualname, `None`, `None`, `UNBOUND`, `()`; for JS code a name equal in
+text to the default counts as the default). `set_code` stores the old names first. Creation: `function::new(vm, code, globals,
 builtins) -> PyResult<Gc<Function>>` (name/qualname/doc from the code, `__module__` from
 `globals['__name__']`, `__type_params__ = ()`, `__annotations__` UNBOUND = not computed).
 `unsafe frame_function(func: Value) -> &Function` reads a frame's function unchecked.

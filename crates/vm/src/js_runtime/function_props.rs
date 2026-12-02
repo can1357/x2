@@ -269,7 +269,7 @@ pub(super) fn define_own(rt: &mut Rt, function: Gc<Function>, key: Value, reques
         }
         let property = requested.apply(current);
         if renames_in_place(rt, function, key, property)? {
-            crate::function::set_field(super::vm_of(rt), function, FunctionField::Name, property.value());
+            crate::function::set_field(super::vm_of(rt), function, FunctionField::Name, property.value())?;
             return Ok(Ok(()));
         }
         save(rt, function, key, property)?;

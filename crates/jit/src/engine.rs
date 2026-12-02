@@ -1326,7 +1326,6 @@ fn install_with(vm: &mut VmThread, backend: Option<Box<dyn crate::record::Backen
         list_type: vm.rt.ty(objects::BuiltinType::List).as_ptr().addr() as u64,
         dict_type: vm.rt.ty(objects::BuiltinType::Dict).as_ptr().addr() as u64,
         function_type: vm.rt.ty(objects::BuiltinType::Function).as_ptr().addr() as u64,
-        empty_tuple: vm.rt.shared().consts.empty_tuple.to_bits(),
         dunder_name: vm.rt.name(objects::Name::DunderName).to_bits(),
         function_version: function_version.addr() as u64,
         function_watch: function_watch.addr() as u64,

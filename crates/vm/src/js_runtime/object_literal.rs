@@ -420,7 +420,7 @@ fn define_property(rt: &mut Rt, object: Value, key: Value, value: Value, flags: 
                 string::concat(rt, Gc::<Str>::exact(prefix).unwrap(), Gc::<Str>::exact(key_name).unwrap())
             })?
         };
-        function::set_field(vm_of(rt), function, FunctionField::Name, key_name);
+        function::set_field(vm_of(rt), function, FunctionField::Name, key_name)?;
     }
     if flags == 4
         && let Some(class) = Gc::<Type>::downcast(value)

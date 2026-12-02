@@ -12,6 +12,12 @@
 //! Instances carry one trailing field, `__dict__` (field 0, created on first use by the
 //! generic attribute code), for function attributes.
 //!
+//! `__name__`, `__qualname__`, `__doc__`, `__annotate__`, `__annotations__` and
+//! `__type_params__` keep their defaults for most functions, so they live out of line
+//! ([`FunctionField::is_extra`]) and a function fills a 128-byte slot: until one of them is
+//! stored with another value, the names are the shown code's and the others `None`,
+//! `UNBOUND` and `()`. The first such store allocates a private table holding all six.
+//!
 //! # Python-visible attributes (for the builtins engineers)
 //!
 //! | Attribute | Access | Notes |
@@ -39,6 +45,7 @@ use compiler::CodeFlags;
 use gc::Tracer;
 use objects::dict::{self, Dict};
 use objects::string::Str;
+use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, HeapObject, InstanceLayout, Name, PyResult, Rt, ValueCell};
 
 use crate::code::{self, Code};
@@ -78,6 +85,29 @@ pub enum FunctionField {
     Annotations,
     /// `__type_params__`: a tuple.
     TypeParams,
+}
+
+impl FunctionField {
+    /// Whether this member lives out of line ([`EXTRA_FIELDS`]): storing one that differs
+    /// from its default allocates the function's table, so [`set_field`] and
+    /// [`init_input`] can fail where [`init_field`] cannot.
+    #[must_use]
+    pub const fn is_extra(self) -> bool {
+        extra_index(self).is_some()
+    }
+}
+
+/// The position of `field` in a function's out-of-line table.
+const fn extra_index(field: FunctionField) -> Option<usize> {
+    match field {
+        FunctionField::Name => Some(0),
+        FunctionField::QualName => Some(1),
+        FunctionField::Doc => Some(2),
+        FunctionField::Annotate => Some(3),
+        FunctionField::Annotations => Some(4),
+        FunctionField::TypeParams => Some(5),
+        _ => None,
+    }
 }
 
 /// A change a function watcher is told about (CPython's `PyFunction_WatchEvent`, same values).
@@ -129,15 +159,26 @@ pub struct Function {
     defaults: ValueCell,
     kwdefaults: ValueCell,
     closure: ValueCell,
-    name: ValueCell,
-    qualname: ValueCell,
-    doc: ValueCell,
     module: ValueCell,
-    annotate: ValueCell,
-    annotations: ValueCell,
-    type_params: ValueCell,
+    /// The members few functions change from their defaults ([`FunctionField::is_extra`]): a
+    /// private table of [`EXTRA_FIELDS`] once one is stored, `None` while each has its
+    /// default ([`Function::extra_default`]).
+    extra: ValueCell,
     shown_code: Cell<Option<Gc<Code>>>,
 }
+
+// A function with its `__dict__` field fills a 128-byte slot.
+const _: () = assert!(objects::layout::fields_offset(size_of::<Function>()) + size_of::<Value>() <= 128);
+
+/// The members a function keeps out of line, in their table order.
+const EXTRA_FIELDS: [FunctionField; 6] = [
+    FunctionField::Name,
+    FunctionField::QualName,
+    FunctionField::Doc,
+    FunctionField::Annotate,
+    FunctionField::Annotations,
+    FunctionField::TypeParams,
+];
 
 // SAFETY: `#[repr(C)]` with the header first; all-zero is valid (null pointers, no code,
 // `0.0` values); `trace` reports the code and every value member; fixed size.
@@ -287,44 +328,61 @@ impl Function {
         self.closure.get()
     }
 
-    /// Any value member.
-    pub const fn field(&self, field: FunctionField) -> Value {
-        self.cell(field).get()
+    /// Any value member. An unset `__type_params__` reads as `UNBOUND`, which stands for the
+    /// runtime's empty tuple ([`field_value`] gives that).
+    pub fn field(&self, field: FunctionField) -> Value {
+        match extra_index(field) {
+            None => self.inline_cell(field).get(),
+            Some(index) => match self.extra_table() {
+                Some(table) => tuple::item(table, index),
+                None => self.extra_default(field),
+            },
+        }
     }
 
-    /// The storage of a value member.
-    const fn cell(&self, field: FunctionField) -> &ValueCell {
+    /// The out-of-line table, once a member in it was stored.
+    #[inline]
+    fn extra_table(&self) -> Option<Gc<Tuple>> {
+        Gc::<Tuple>::exact(self.extra.get())
+    }
+
+    /// An out-of-line member's value while the function has no table: the name and
+    /// qualified name of the code Python sees (a change of `__code__` stores the old ones
+    /// first, [`set_code`]), no docstring (a function made with one stores it, [`new`]), no
+    /// `__annotate__`, `__annotations__` not computed, and `__type_params__` `UNBOUND` for
+    /// the empty tuple.
+    fn extra_default(&self, field: FunctionField) -> Value {
+        match field {
+            FunctionField::Name => self.shown_code().name(),
+            FunctionField::QualName => self.shown_code().qualname(),
+            FunctionField::Doc | FunctionField::Annotate => Value::NONE,
+            _ => Value::UNBOUND,
+        }
+    }
+
+    /// The storage of an inline value member.
+    const fn inline_cell(&self, field: FunctionField) -> &ValueCell {
         match field {
             FunctionField::Globals => &self.globals,
             FunctionField::Builtins => &self.builtins,
             FunctionField::Defaults => &self.defaults,
             FunctionField::KwDefaults => &self.kwdefaults,
             FunctionField::Closure => &self.closure,
-            FunctionField::Name => &self.name,
-            FunctionField::QualName => &self.qualname,
-            FunctionField::Doc => &self.doc,
             FunctionField::Module => &self.module,
-            FunctionField::Annotate => &self.annotate,
-            FunctionField::Annotations => &self.annotations,
-            FunctionField::TypeParams => &self.type_params,
+            _ => panic!("an out-of-line member has no inline cell"),
         }
     }
 
     /// Every value member, for tracing.
-    const fn cells(&self) -> [&ValueCell; 12] {
+    const fn cells(&self) -> [&ValueCell; 7] {
         [
             &self.globals,
             &self.builtins,
             &self.defaults,
             &self.kwdefaults,
             &self.closure,
-            &self.name,
-            &self.qualname,
-            &self.doc,
             &self.module,
-            &self.annotate,
-            &self.annotations,
-            &self.type_params,
+            &self.extra,
         ]
     }
 
@@ -440,8 +498,11 @@ pub fn new(
         // `function` has its `__dict__` field alone and no finalizer (`init`).
         unsafe { rt.alloc_uninit_fields::<Function, 1>(ty, size_of::<Function>()) }
     })?;
-    // Nothing below allocates, so the half-built function is never traced in between.
-    fill(vm, function, (code, globals, builtins), doc, version);
+    // Nothing in `fill` allocates, so the half-built function is never traced in between.
+    fill(vm, function, (code, globals, builtins), version);
+    if !doc.is_none() {
+        init_input(&mut vm.rt, function, FunctionField::Doc, doc)?;
+    }
     notify(vm, FunctionEvent::Create, function, Value::UNBOUND);
     Ok(function)
 }
@@ -467,7 +528,7 @@ pub fn try_new(vm: &mut VmThread, code: Gc<Code>, globals: Value, builtins: Valu
     // SAFETY: freshly allocated with family `Function`.
     let function = unsafe { Gc::<Function>::from_header(header) };
     let version = vm.new_function_version();
-    fill(vm, function, (code, globals, builtins), Value::NONE, version);
+    fill(vm, function, (code, globals, builtins), version);
     Some(function)
 }
 
@@ -476,8 +537,8 @@ pub fn try_new(vm: &mut VmThread, code: Gc<Code>, globals: Value, builtins: Valu
 /// in place (the JIT's inline `NEWFUNC`). Its version (at [`Function::VERSION_OFFSET`]) is
 /// 0 and its `__module__` and `__closure__` are `None`: the caller stores the counter's next
 /// version, `globals['__name__']` as [`try_new`] reads it and the closure. `None` where
-/// [`try_new`] always declines (`code` has a docstring). `empty_tuple` is the runtime's.
-pub fn image(code: Gc<Code>, globals: Value, builtins: Value, empty_tuple: Value) -> Option<Vec<u64>> {
+/// [`try_new`] always declines (`code` has a docstring).
+pub fn image(code: Gc<Code>, globals: Value, builtins: Value) -> Option<Vec<u64>> {
     const HEADER: usize = size_of::<GcHeader>();
     const { assert!(size_of::<Function>().is_multiple_of(8) && HEADER.is_multiple_of(8)) };
     if code.docstring_index() != code::NO_DOCSTRING {
@@ -495,13 +556,8 @@ pub fn image(code: Gc<Code>, globals: Value, builtins: Value, empty_tuple: Value
             (&raw mut (*function).defaults, Value::NONE),
             (&raw mut (*function).kwdefaults, Value::NONE),
             (&raw mut (*function).closure, Value::NONE),
-            (&raw mut (*function).name, code.name()),
-            (&raw mut (*function).qualname, code.qualname()),
-            (&raw mut (*function).doc, Value::NONE),
             (&raw mut (*function).module, Value::NONE),
-            (&raw mut (*function).annotate, Value::NONE),
-            (&raw mut (*function).annotations, Value::UNBOUND),
-            (&raw mut (*function).type_params, empty_tuple),
+            (&raw mut (*function).extra, Value::NONE),
         ] {
             field.write(ValueCell::new(value));
         }
@@ -522,7 +578,6 @@ fn fill(
     vm: &mut VmThread,
     function: Gc<Function>,
     (code, globals, builtins): (Gc<Code>, Value, Value),
-    doc: Value,
     version: u32,
 ) {
     function.link_code(code);
@@ -544,15 +599,8 @@ fn fill(
     function.defaults.set_immediate(Value::NONE);
     function.kwdefaults.set_immediate(Value::NONE);
     function.closure.set_immediate(Value::NONE);
-    function.name.set(rt, function, code.name());
-    function.qualname.set(rt, function, code.qualname());
-    function.doc.set(rt, function, doc);
     function.module.set(rt, function, module);
-    function.annotate.set_immediate(Value::NONE);
-    function.annotations.set_immediate(Value::UNBOUND);
-    function
-        .type_params
-        .set(rt, function, rt.shared().consts.empty_tuple);
+    function.extra.set_immediate(Value::NONE);
 }
 
 /// `globals['__name__']`, the module of a function [`new`] makes. The entry index is cached
@@ -573,9 +621,23 @@ fn module_name(vm: &mut VmThread, globals: Gc<Dict>, key: Gc<Str>) -> Value {
     unsafe { dict::value_at(globals, index) }
 }
 
+/// [`Function::field`], with an unset `__type_params__` as the runtime's empty tuple.
+pub fn field_value(rt: &Rt, function: Gc<Function>, field: FunctionField) -> Value {
+    let value = function.field(field);
+    if field == FunctionField::TypeParams && value.is_unbound() {
+        rt.shared().consts.empty_tuple
+    } else {
+        value
+    }
+}
+
 /// Stores a value member behind the barrier; `__defaults__`, `__kwdefaults__` and
 /// `__closure__` also give the function a new version.
-pub fn set_field(vm: &mut VmThread, function: Gc<Function>, field: FunctionField, value: Value) {
+///
+/// # Errors
+/// Allocation failure, when an out-of-line member ([`FunctionField::is_extra`]) is the
+/// function's first to change.
+pub fn set_field(vm: &mut VmThread, function: Gc<Function>, field: FunctionField, value: Value) -> PyResult<()> {
     if matches!(
         field,
         FunctionField::Defaults | FunctionField::KwDefaults | FunctionField::Closure
@@ -583,15 +645,64 @@ pub fn set_field(vm: &mut VmThread, function: Gc<Function>, field: FunctionField
         function.version.set(vm.new_function_version());
         vm.rt.jit_dep_changed(function.header_ptr());
     }
-    function.cell(field).set(&vm.rt, function, value);
+    init_input(&mut vm.rt, function, field, value)
 }
 
-/// Stores a value member of a function [`new`] just made, before anything used it:
-/// `MAKE_FUNCTION`'s inputs and closure. No new version and no dependency notice, which
-/// [`set_field`] gives a function code may already have specialised on (CPython's
-/// `SET_FUNCTION_ATTRIBUTE` stores the field directly too).
+/// Stores an inline value member ([`FunctionField::is_extra`] false) of a function [`new`]
+/// just made, before anything used it: `MAKE_FUNCTION`'s defaults and closure. No new
+/// version and no dependency notice, which [`set_field`] gives a function code may already
+/// have specialised on (CPython's `SET_FUNCTION_ATTRIBUTE` stores the field directly too).
+/// Never allocates.
 pub fn init_field(rt: &Rt, function: Gc<Function>, field: FunctionField, value: Value) {
-    function.cell(field).set(rt, function, value);
+    function.inline_cell(field).set(rt, function, value);
+}
+
+/// [`init_field`] for any member: an out-of-line one (`__annotate__`, `__type_params__`)
+/// allocates the function's table on its first store.
+///
+/// # Errors
+/// Allocation failure.
+pub fn init_input(rt: &mut Rt, function: Gc<Function>, field: FunctionField, value: Value) -> PyResult<()> {
+    let Some(index) = extra_index(field) else {
+        init_field(rt, function, field, value);
+        return Ok(());
+    };
+    if let Some(table) = function.extra_table() {
+        tuple::set_private_item(rt, table, index, value);
+        return Ok(());
+    }
+    let current = field_value(rt, function, field);
+    // JS strings have no identity: a JS method named after its key, as its code is, keeps
+    // the default. Python's `__name__` keeps the very object stored.
+    let same_text = || {
+        function.code().has_flags(CodeFlags::JS)
+            && match (Gc::<Str>::exact(current), Gc::<Str>::exact(value)) {
+                (Some(current), Some(value)) => objects::string::eq(current, value),
+                _ => false,
+            }
+    };
+    if current == value || same_text() {
+        // Its default already: no table.
+        return Ok(());
+    }
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, function.value(rt));
+        roots.set(1, value);
+        let table = materialize_extra(rt, function)?;
+        tuple::set_private_item(rt, table, index, roots[1]);
+        Ok(())
+    })
+}
+
+/// Gives `function` (rooted by the caller) its out-of-line table, holding each member's
+/// current default.
+fn materialize_extra(rt: &mut Rt, function: Gc<Function>) -> PyResult<Gc<Tuple>> {
+    let table = tuple::new_private_table(rt, EXTRA_FIELDS.len())?;
+    for (index, field) in EXTRA_FIELDS.into_iter().enumerate() {
+        tuple::set_private_item(rt, table, index, field_value(rt, function, field));
+    }
+    function.extra.set(rt, function, table.value(rt));
+    Ok(table)
 }
 
 /// `__code__ = code`: relinks the call fields and gives the function a new version.
@@ -604,6 +715,10 @@ pub fn set_code(vm: &mut VmThread, function: Gc<Function>, code: Gc<Code>) -> Py
         roots.set(1, code.value(&vm.rt));
         // A running or suspended frame can still refer to this function's entry pointers.
         code::prepare(vm, code)?;
+        // The name and qualified name stay the old code's: store them before they would follow.
+        if function.extra_table().is_none() && function.shown_code() != code {
+            materialize_extra(&mut vm.rt, function)?;
+        }
         notify(vm, FunctionEvent::ModifyCode, function, roots[1]);
         install_code(vm, function, code);
         Ok(())

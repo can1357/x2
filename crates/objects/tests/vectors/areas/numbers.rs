@@ -1,8 +1,7 @@
 // Numeric constructors and rounding; arithmetic operators belong to the core area.
 
 use abi::Value;
-use objects::call::call_slot;
-use objects::{BuiltinType, Exc, PyResult, Rt, Slot};
+use objects::{BuiltinType, Exc, PyResult, Rt};
 
 use crate::helpers::{call_method, call_type};
 use crate::registry::Registry;
@@ -21,6 +20,6 @@ pub fn register(registry: &mut Registry) {
 }
 
 fn round(rt: &mut Rt, value: Value, args: &[Value]) -> PyResult<Value> {
-    if let Some(result) = call_slot(rt, Slot::Round, value, args)? { return Ok(result); }
+    if let Some(result) = objects::call::call_special(rt, objects::Name::Round, value, args)? { return Ok(result); }
     Err(rt.raise(Exc::TypeError, format!("type {} doesn't define __round__ method", rt.type_name(value))))
 }

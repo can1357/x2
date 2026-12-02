@@ -137,7 +137,7 @@ pub fn make_function(vm: &mut VmThread, unit: &CodeUnit) -> Gc<Function> {
 
 /// Sets a value member of a function.
 pub fn set(vm: &mut VmThread, function: Gc<Function>, field: FunctionField, value: Value) {
-    function::set_field(vm, function, field, value);
+    function::set_field(vm, function, field, value).expect("set a function member");
 }
 
 /// Calls `function` with `args` (positionals, then the values of `kwnames`).

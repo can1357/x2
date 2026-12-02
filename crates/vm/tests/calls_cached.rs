@@ -888,7 +888,7 @@ fn cached_init_uses_live_function_code_and_defaults_without_changing_the_class_s
                 .get();
             function::set_code(&mut vm, init, replacement.code()).expect("replace");
             let defaults = tuple::from_slice(&mut vm.rt, &[int(20)]).expect("default y");
-            function::set_field(&mut vm, init, FunctionField::Defaults, defaults);
+            function::set_field(&mut vm, init, FunctionField::Defaults, defaults).expect("set defaults");
             for value in 0..32 {
                 let object =
                     invoke(&mut vm, caller, &[class, int(value)], &[]).expect("live init metadata");
@@ -1050,7 +1050,7 @@ fn init_function_stays_rooted_when_default_lookup_replaces_the_class_slot_and_co
             .expect("default");
             let class = get(&mut vm, globals, "C");
             let init = Gc::<Function>::exact(attr(&mut vm, class, "__init__")).expect("init");
-            function::set_field(&mut vm, init, FunctionField::KwDefaults, defaults);
+            function::set_field(&mut vm, init, FunctionField::KwDefaults, defaults).expect("set kwdefaults");
             let caller = Gc::<Function>::exact(get(&mut vm, globals, "invoke")).expect("caller");
             let object =
                 invoke(&mut vm, caller, &[class, int(5)], &[]).expect("old init remains alive");

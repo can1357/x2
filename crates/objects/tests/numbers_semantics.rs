@@ -13,7 +13,7 @@ use objects::call;
 use objects::compare::RichOp;
 use objects::number::{BinOp, UnaryOp};
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, bytes, complex, container,
+    BuiltinType, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Type, bytes, complex, container,
     descr, dict, float, int, list, number, numeric, string, tuple, typeops,
 };
 
@@ -445,9 +445,9 @@ fn integer_properties_and_large_negative_rounding() {
     let mut runtime = support::Runtime::new();
     for (integer, expected) in [(1250, 1200), (1350, 1400), (-1250, -1200), (-1350, -1400)] {
         let value = Value::int(integer).expect("small constant");
-        let result = call::call_slot(
+        let result = call::call_special(
             &mut runtime,
-            Slot::Round,
+            Name::Round,
             value,
             &[Value::int(-2).expect("small constant")],
         );
@@ -502,9 +502,9 @@ fn float_repr_hex_and_decimal_rounding_match_python() {
         (0.125, 2, 0.12),
         (-0.5, 0, -0.0),
     ] {
-        let result = call::call_slot(
+        let result = call::call_special(
             &mut runtime,
-            Slot::Round,
+            Name::Round,
             Value::from_f64(number),
             &[Value::int(digits).expect("small constant")],
         );

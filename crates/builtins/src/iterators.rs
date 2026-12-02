@@ -578,7 +578,7 @@ fn reversed_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyRe
     positional_only(rt, class, "reversed", args, names, 1)?;
     let source = args[0];
     let ty = rt.type_of(source);
-    if let Some(method) = ty.slot(Slot::Reversed) {
+    if let Some(method) = objects::mro::lookup_name_cached(rt, ty, objects::Name::Reversed) {
         if rt.type_of(method).has_flags(TypeFlags::METHOD_DESCRIPTOR) {
             return call::call_method_value(rt, method, source, &[], Value::NONE);
         }

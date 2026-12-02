@@ -101,7 +101,7 @@ pub fn format(rt: &mut Rt, value: Value, spec: Value) -> PyResult<Value> {
         }
         return string::format(rt, text, spec_text);
     }
-    let Some(method) = rt.type_of(value).slot(Slot::Format) else {
+    let Some(method) = crate::mro::lookup_name_cached(rt, rt.type_of(value), crate::Name::Format) else {
         return Err(rt.raise(
             Exc::TypeError,
             format_args!("Type {} doesn't define __format__", rt.type_name(value)),

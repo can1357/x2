@@ -4,7 +4,7 @@ use core::hint::cold_path;
 
 use abi::Value;
 use objects::{
-    BinOp, Exc, Gc, Intrinsic, LeafArg, MethodDef, NativeFn, PyResult, Rt, SigEffects, Slot,
+    BinOp, Exc, Gc, Intrinsic, LeafArg, MethodDef, Name, NativeFn, PyResult, Rt, SigEffects, Slot,
     TypeFlags, call, container, float, int, number, string, tuple,
 };
 use vm::VmThread;
@@ -228,12 +228,12 @@ fn radians(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     ))
 }
 
-fn rounding(rt: &mut Rt, value: Value, slot: Slot) -> PyResult<Value> {
+fn rounding(rt: &mut Rt, value: Value, method: Name) -> PyResult<Value> {
     if !value.is_float() {
-        if let Some(method) = rt.type_of(value).slot(slot) {
+        if let Some(method) = objects::mro::lookup_name_cached(rt, rt.type_of(value), method) {
             return call::call_method_value(rt, method, value, &[], Value::NONE);
         }
-        if slot == Slot::Trunc {
+        if method == Name::Trunc {
             return Err(rt.raise(
                 Exc::TypeError,
                 format!(
@@ -246,21 +246,21 @@ fn rounding(rt: &mut Rt, value: Value, slot: Slot) -> PyResult<Value> {
     let x = number::as_f64(rt, value)?;
     float::to_int(
         rt,
-        match slot {
-            Slot::Floor => x.floor(),
-            Slot::Ceil => x.ceil(),
+        match method {
+            Name::Floor => x.floor(),
+            Name::Ceil => x.ceil(),
             _ => x.trunc(),
         },
     )
 }
 fn ceil(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
-    rounding(rt, value, Slot::Ceil)
+    rounding(rt, value, Name::Ceil)
 }
 fn floor(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
-    rounding(rt, value, Slot::Floor)
+    rounding(rt, value, Name::Floor)
 }
 fn trunc(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
-    rounding(rt, value, Slot::Trunc)
+    rounding(rt, value, Name::Trunc)
 }
 
 /// Checks the arity of a positional-only `math` or `math.integer` function; `module` is the

@@ -347,8 +347,6 @@ pub struct AllocFast {
     pub dict_type: u64,
     /// The `function` type's raw address.
     pub function_type: u64,
-    /// The runtime's empty tuple (`Value` bits).
-    pub empty_tuple: u64,
     /// The interned `'__name__'` (`Value` bits) a new function's `__module__` is read under.
     pub dunder_name: u64,
     /// The next function version's address (a `u32`, `VmThread::function_creation_words`).
@@ -1218,7 +1216,7 @@ pub(crate) fn inline_func_plan(alloc: Option<AllocFast>, ir: &IrBuf, r: IrRef) -
     }
     let parent = Gc::<Function>::exact(Value::from_bits(ir.const_bits(parent)?))?;
     let (globals, builtins) = (parent.globals(), parent.builtins());
-    let image = vm::function::image(code, globals, builtins, Value::from_bits(alloc.empty_tuple))?;
+    let image = vm::function::image(code, globals, builtins)?;
     let names = Gc::<Dict>::exact(globals)?;
     let version = names.keys_version.get();
     if version == 0 || version == u32::MAX {
