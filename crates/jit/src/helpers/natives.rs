@@ -214,6 +214,9 @@ super::js_helpers!(natives;
     JS_CONCAT2 => ("js_concat2", concat2, &[TH, ArgKind::Ptr, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
     JS_CONCAT3 => ("js_concat3", concat3, &[TH, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
     JS_CONCAT4 => ("js_concat4", concat4, &[TH, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
+    /// Write strings and numeric fields using the trace's packed operand kinds, in one allocation.
+    JS_TEMPLATE_NUMBER => ("js_template_number", template_number, &[TH, ArgKind::I64, VL, VL, VL, VL],
+        IrType::VAL, ALLOC_RAISE),
     /// Append a small string repeatedly. A blocked or failed batch can be replayed as adds.
     JS_APPEND_REPEAT => ("js_append_repeat", append_repeat, &[TH, ArgKind::Ptr, ArgKind::Ptr, ArgKind::I64],
         IrType::VAL, Effects::ALLOC),
@@ -394,6 +397,14 @@ pub(crate) unsafe extern "C" fn buffer_index_i32(base: *const [u8; 4], len: i64,
     let words = unsafe { core::slice::from_raw_parts(base.add(start as usize), (stop - start) as usize) };
     let probe = objects::buffer::Probe::exact(u64::from(needle.cast_unsigned()));
     objects::buffer::position(words, probe).map_or(-1, |i| start + i as i64)
+}
+
+/// # Safety
+/// The trace published `th` and supplies the packed kinds of its live operands.
+unsafe extern "C" fn template_number(th: *mut Thread, layout: u64, a: Value, b: Value, c: Value, d: Value) -> u64 {
+    // SAFETY: the trace owns the thread; `join` roots its inputs across allocation.
+    let rt = unsafe { runtime(th) };
+    to_abi(string::template::join(rt, layout as u8, &[a, b, c, d], vm::js_runtime::number_text))
 }
 
 /// # Safety

@@ -585,7 +585,11 @@ fn concat_number(rec: &mut Recorder, x: Operand, y: Operand, text_first: bool) -
     if number.wide(rec) {
         return Ok(None);
     }
+    let empty = text.constant.and_then(Gc::<Str>::exact).is_some_and(|s| string::len(s) == 0);
     let number = number.load(rec)?;
+    if empty && let Some(cached) = access::cached_masked_int_str(rec, number)? {
+        return Ok(Some(cached));
+    }
     let text = text.load(rec)?;
     if rec.ty(text).base() != IrType::STR {
         return Ok(None);
@@ -1390,7 +1394,7 @@ fn unary(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             else {
                 return generic::callg(rec, insn);
             };
-            if value.is_int() {
+            if value.is_int() || value.is_float() {
                 rec.begin_run()?;
             }
             let Some(x) = guard_type(rec, Operand::reg(insn.b), t)? else {
@@ -2521,6 +2525,11 @@ fn fill_hole(rec: &mut Recorder, receiver: IrRef, index: IrRef, item: IrRef) -> 
 }
 
 fn str_len(rec: &mut Recorder, source: IrRef, text: Gc<Str>) -> RecResult<IrRef> {
+    if rec.ir().op(source) == IrOp::NEWSTRJOIN {
+        // Every packed join unit is Latin-1, so its fixed size is also its UTF-16 length.
+        let units = rec.ir().ins(source).op2 as u8;
+        return rec.ki64(i64::from(units));
+    }
     if let Some(known) = join::known_text(rec, source) {
         return rec.ki64(string::utf16_len(known) as i64);
     }

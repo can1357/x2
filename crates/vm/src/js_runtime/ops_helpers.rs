@@ -214,8 +214,8 @@ fn finite_number_text(f: f64, bytes: &mut [u8; 64]) -> &str {
     objects::json::js_decimal(f, bytes)
 }
 
-/// `Number::toString(10)`, borrowing optional scratch storage.
-pub(super) fn number_text(f: f64, bytes: &mut [u8; 64]) -> &str {
+/// `Number::toString(10)` for primitive conversion and compiled joins, using caller scratch.
+pub fn number_text(f: f64, bytes: &mut [u8; 64]) -> &str {
     special_number_text(f).unwrap_or_else(|| finite_number_text(f, bytes))
 }
 
@@ -227,15 +227,16 @@ pub fn number_to_text(f: f64) -> String {
 /// `Number::toString(10)`, without allocating a temporary Rust string. An integral value
 /// below [`string::SMALL_INT_STRS`] gets the shared string an int immediate gets.
 pub(super) fn number_to_string(rt: &mut Rt, f: f64) -> PyResult<Value> {
+    if f >= 0.0 && f < string::SMALL_INT_STRS as f64 && f.fract() == 0.0 {
+        return string::from_i64(rt, f as i64);
+    }
     if let Some(text) = special_number_text(f) {
         return name(rt, text);
-    }
-    if f > 0.0 && f < string::SMALL_INT_STRS as f64 && f.fract() == 0.0 {
-        return integer_to_string(rt, f as i64);
     }
     new_str(rt, finite_number_text(f, &mut [0; 64]))
 }
 
+/// Name of an integer property index; intern the common index `"0"`.
 pub(super) fn integer_to_string(rt: &mut Rt, n: i64) -> PyResult<Value> {
     if n == 0 {
         return name(rt, "0");
@@ -259,7 +260,7 @@ pub(super) fn bun_to_string(rt: &mut Rt, val: Value) -> PyResult<Value> {
 fn to_string_with<const BUN: bool>(rt: &mut Rt, val: Value) -> PyResult<Value> {
     match val {
         v if v.is_str() => Ok(v),
-        v if v.is_int() => integer_to_string(rt, v.as_int()),
+        v if v.is_int() => string::from_i64(rt, v.as_int()),
         v if v.is_float() => number_to_string(rt, v.as_f64()),
         v if v.is_undefined() => name(rt, "undefined"),
         v if v.is_none() => name(rt, "null"),
@@ -785,6 +786,9 @@ pub fn js_concat_primitive(rt: &mut Rt, a: Value, b: Value) -> Option<PyResult<V
 /// # Errors
 /// Only allocation failures.
 pub fn js_concat_number(rt: &mut Rt, text: Gc<Str>, f: f64, number_first: bool) -> PyResult<Value> {
+    if string::len(text) == 0 {
+        return number_to_string(rt, f);
+    }
     let mut digits = [0; 64];
     string::concat_ascii(rt, text, number_text(f, &mut digits).as_bytes(), number_first)
 }

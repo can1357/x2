@@ -6068,6 +6068,11 @@ fn build_str_parts(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         rec.set(insn.a, only);
         return Ok(());
     }
+    if js && let Some(joined) = js_plain_number_join(rec, insn, &parts, &slots)? {
+        rec.end_run();
+        rec.set(insn.a, joined);
+        return Ok(());
+    }
     let plan = plan_parts(rec, insn, (&parts, &slots), js)?;
     let formats = plan.iter().any(|part| matches!(part, PlanPart::Format(..)));
     if formats || parts.len() > 4 && parts.iter().any(|part| part.is_const()) {
@@ -6082,10 +6087,8 @@ fn build_str_parts(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     // more parts per further step.
     let (first, mut rest) = parts.split_at(parts.len().min(4));
     let short = if js && rest.is_empty() {
-        let observed: [Value; 4] = core::array::from_fn(|i| {
-            if i < first.len() { rec.value(insn.b + i) } else { Value::NONE }
-        });
-        short_str_join(rec, first, &observed[..first.len()])?
+        let observed = short_join_values(rec, &slots);
+        short_str_join(rec, first.iter().copied().zip(observed))?
     } else {
         None
     };
@@ -6333,6 +6336,11 @@ fn js_string_call(ir: &IrBuf, part: IrRef, start: IrRef) -> Option<(IrRef, crate
 /// that made its argument. A boxed value the int was unboxed from (a typed argument whose
 /// box `Recorder::boxed` reused) stays, and the run's own `UNBOX` of it is the int.
 fn js_int_conversion(ir: &IrBuf, part: IrRef, start: IrRef) -> Option<(IrRef, [IrRef; 4], usize)> {
+    js_number_conversion(ir, part, start).filter(|&(number, _, _)| ir.ty(number).base() == IrType::INT)
+}
+
+fn js_number_conversion(ir: &IrBuf, part: IrRef, start: IrRef) -> Option<(IrRef, [IrRef; 4], usize)> {
+    let numeric = |r| matches!(ir.ty(r).base(), IrType::INT | IrType::FLT);
     let (call, called) = js_string_call(ir, part, start)?;
     let boxed = called.ref1();
     if called.op2 != helpers::JS_TO_STRING.0 {
@@ -6341,10 +6349,10 @@ fn js_int_conversion(ir: &IrBuf, part: IrRef, start: IrRef) -> Option<(IrRef, [I
     let check = IrRef(call.0 + 1);
     if boxed >= start && ir.op(boxed) == IrOp::BOX {
         let number = ir.ins(boxed).ref1();
-        return (ir.ty(number).base() == IrType::INT).then_some((number, [part, call, check, boxed], 4));
+        return numeric(number).then_some((number, [part, call, check, boxed], 4));
     }
     let number = (start.0..call.0).map(IrRef).find(|&r| {
-        ir.op(r) == IrOp::UNBOX && ir.ins(r).ref1() == boxed && ir.ty(r).base() == IrType::INT
+        ir.op(r) == IrOp::UNBOX && ir.ins(r).ref1() == boxed && numeric(r)
     })?;
     Some((number, [part, call, check, check], 3))
 }
@@ -6376,6 +6384,76 @@ fn js_field_private(
         && !(0..ir.snaps().len() as u32).any(|n| {
             ir.snap_entries(n).iter().any(|entry| dropped.contains(&entry.value()))
         })
+}
+
+/// A short join's recorded values, in the same order as its surviving parts.
+fn short_join_values(rec: &Recorder, slots: &[usize]) -> [Value; 4] {
+    let mut observed = [Value::NONE; 4];
+    for (value, &slot) in observed.iter_mut().zip(slots) {
+        *value = rec.value(slot);
+    }
+    observed
+}
+
+/// Replace private primitive conversions with raw numeric operands to a typed join.
+fn js_plain_number_join(
+    rec: &mut Recorder,
+    insn: &Insn,
+    parts: &[IrRef],
+    slots: &[usize],
+) -> RecResult<Option<IrRef>> {
+    use string::template::PartKind;
+    let Some(start) = rec.run_start() else { return Ok(None) };
+    let mut operands = [IrRef::NONE; 4];
+    let mut dropped = [[IrRef::NONE; 4]; 4];
+    if parts.len() > operands.len() {
+        return Ok(None);
+    }
+    let mut layout = 0_i64;
+    let mut has_number = false;
+    for (i, &text) in parts.iter().enumerate() {
+        // Keep the existing padded-field plan, including its nonescaping length rewrite.
+        if js_string_call(&rec.ir, text, start).is_some_and(|(_, call)| call.op2 == helpers::natives::JS_LEAF.0) {
+            return Ok(None);
+        }
+        let (operand, kind) = if let Some((number, conversion, count)) = js_number_conversion(&rec.ir, text, start)
+            && js_field_private(rec, insn, parts, text, start, &conversion[..count])
+        {
+            dropped[i][..count].copy_from_slice(&conversion[..count]);
+            has_number = true;
+            (number, if rec.ty(number).base() == IrType::INT { PartKind::Integer } else { PartKind::Double })
+        } else {
+            (text, PartKind::Text)
+        };
+        operands[i] = operand;
+        layout |= i64::from(kind as u8) << (2 * i);
+    }
+    if !has_number {
+        return Ok(None);
+    }
+    for r in dropped.into_iter().flatten().filter(|r| *r != IrRef::NONE) {
+        rec.ir().nop(r);
+        for slot in &mut rec.slots {
+            if *slot == r {
+                *slot = IrRef::NONE_OPERAND;
+            }
+        }
+    }
+    let observed = short_join_values(rec, slots);
+    if let Some(joined) = short_str_join(rec, operands[..parts.len()].iter().copied().zip(observed))? {
+        return Ok(Some(joined));
+    }
+    helpers::guard_unobserved_allocs(rec)?;
+    let layout = rec.ki64(layout)?;
+    let none = kval(rec, Value::NONE)?;
+    for arg in &mut operands {
+        if *arg == IrRef::NONE {
+            *arg = none;
+        }
+    }
+    let [a, b, c, d] = operands;
+    let joined = helpers::call(rec, helpers::natives::JS_TEMPLATE_NUMBER, &[layout, a, b, c, d])?;
+    rec.emit(IrOp::UNBOX, IrType::STR.guarded(), joined.0, 0).map(Some)
 }
 
 /// `BUILD_STR` by `str_plan` steps over `parts`, each taking up to four refs (the text so
@@ -6439,15 +6517,27 @@ fn str_plan(rec: &mut Recorder, items: &[Value], args: &[IrRef]) -> RecResult<Ir
     rec.emit(IrOp::UNBOX, IrType::STR.guarded(), built.0, 0)
 }
 
+/// A source for the short Latin-1 join: an exact text or a plain single decimal digit.
+#[derive(Clone, Copy)]
+enum ShortStrPart {
+    Text(IrRef, Gc<Str>),
+    Digit(IrRef),
+}
+
 /// Bump-allocate a fixed-size Latin-1 result and initialize its packed payload in IR.
-fn short_str_join(rec: &mut Recorder, parts: &[IrRef], observed: &[Value]) -> RecResult<Option<IrRef>> {
-    let len = parts.len();
-    let mut texts = [None; 4];
+fn short_str_join(
+    rec: &mut Recorder,
+    parts: impl ExactSizeIterator<Item = (IrRef, Value)>,
+) -> RecResult<Option<IrRef>> {
+    let mut sources = [None; 4];
+    if parts.len() > sources.len() {
+        return Ok(None);
+    }
     let mut total = 0;
     let mut ascii = true;
-    for ((slot, &part), &value) in texts.iter_mut().zip(parts).zip(observed) {
+    for (slot, (part, value)) in sources.iter_mut().zip(parts) {
         let Some(text) = Gc::<Str>::exact(value) else { return Ok(None) };
-        if rec.ty(part).base() != IrType::STR || !text.has_inline_units() {
+        if !text.has_inline_units() {
             return Ok(None);
         }
         let Some(bytes) = string::narrow_units(&text) else { return Ok(None) };
@@ -6456,14 +6546,39 @@ fn short_str_join(rec: &mut Recorder, parts: &[IrRef], observed: &[Value]) -> Re
         }
         total += bytes.len();
         ascii &= string::is_ascii(text);
-        *slot = Some(text);
+        *slot = Some(match rec.ty(part).base() {
+            IrType::STR => ShortStrPart::Text(part, text),
+            IrType::INT if matches!(bytes, [b'0'..=b'9']) => ShortStrPart::Digit(part),
+            _ => return Ok(None),
+        });
     }
     let Some(spec) = string::inline_join_spec(total, ascii) else { return Ok(None) };
     helpers::guard_unobserved_allocs(rec)?;
     let zero = rec.ki64(0)?;
     let mut words = [zero; 5];
     let mut dst = 0;
-    for (&part, text) in parts.iter().zip(texts[..len].iter().flatten().copied()) {
+    for source in sources.into_iter().flatten() {
+        let (part, text) = match source {
+            ShortStrPart::Text(part, text) => (part, text),
+            ShortStrPart::Digit(part) => {
+                // In a side trace a previously masked digit can arrive in a stack slot.
+                // Keep the packed path there, but resume the general join if its width grows.
+                let digit = if let Some((digit, 0..=9)) = masked_int(rec, part) {
+                    digit
+                } else {
+                    let digit = widen(rec, part)?;
+                    let nine = rec.ki64(9)?;
+                    rec.guard(IrOp::ULE, digit, nine)?;
+                    digit
+                };
+                let ascii_zero = rec.ki64(i64::from(b'0'))?;
+                let byte = rec.emit(IrOp::BOR, IrType::I64, digit.0, ascii_zero.0)?;
+                let word = &mut words[dst / 8];
+                *word = append_str_bits(rec, *word, byte, dst % 8)?;
+                dst += 1;
+                continue;
+            }
+        };
         let bytes = string::narrow_units(&text).expect("checked Latin-1");
         let dynamic = if part.is_const() {
             None
@@ -6835,7 +6950,7 @@ pub(super) fn str_concat_at(
     let value = if rec.code().has_flags(CodeFlags::JS) {
         let refs = [x, y];
         let observed = [a, b].map(|(value, slot)| value.unwrap_or_else(|| rec.value(slot)));
-        match short_str_join(rec, &refs, &observed)? {
+        match short_str_join(rec, refs.into_iter().zip(observed))? {
             Some(joined) => joined,
             None => str_build(rec, &refs)?,
         }
@@ -7856,6 +7971,40 @@ pub(super) fn wide_binary(
     } else {
         Ok(Some(r))
     }
+}
+
+/// The underlying `i64` and unsigned upper bound of a masked immediate integer.
+fn masked_int(rec: &Recorder, int: IrRef) -> Option<(IrRef, u64)> {
+    let ir = &rec.ir;
+    let narrow = ir.get(int)?;
+    if narrow.op() != IrOp::CONV || narrow.op2 != conv_mode(IrType::I64, IrType::INT) {
+        return None;
+    }
+    let number = narrow.ref1();
+    let mask = ir.get(number)?;
+    if mask.op() != IrOp::BAND || mask.t.base() != IrType::I64 {
+        return None;
+    }
+    let bound = [mask.ref1(), mask.ref2()].into_iter()
+        .filter_map(|r| ir.const_raw(r)).min()?;
+    Some((number, bound))
+}
+
+/// Read the rooted decimal cache for a proven in-range int; a miss replays the conversion.
+pub(super) fn cached_masked_int_str(rec: &mut Recorder, int: IrRef) -> RecResult<Option<IrRef>> {
+    let Some((index, bound)) = masked_int(rec, int) else { return Ok(None) };
+    if bound >= string::SMALL_INT_STRS as u64 {
+        return Ok(None);
+    }
+    // Shared runtime storage never moves. An entry can only change from UNBOUND to an
+    // exact immutable str and stays rooted for the lifetime of this trace's interpreter.
+    let address = runtime(rec).shared().consts.small_int_strs.as_ptr().addr();
+    let table = kptr(rec, address)?;
+    let at = aref(rec, table, index)?;
+    let text = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+    let missing = rec.kval(Value::UNBOUND)?;
+    rec.guard(IrOp::NE, text, missing)?;
+    rec.emit(IrOp::UNBOX, IrType::STR.guarded(), text.0, 0).map(Some)
 }
 
 /// `r` (an `int` or `i64` ref) as an `i64`: itself, or `CONV int.i64`.

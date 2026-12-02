@@ -3608,7 +3608,11 @@ fn call_leaf(
         guard_identity(rec, target, callee)?;
         guard_constructor_class(rec, class)?;
         let operand = rec.get(args.start)?;
-        let text = if rec.ty(operand).base() == IrType::STR { operand } else {
+        let text = if rec.ty(operand).base() == IrType::STR {
+            operand
+        } else if let Some(cached) = access::cached_masked_int_str(rec, operand)? {
+            cached
+        } else {
             let boxed = rec.boxed(operand)?;
             let text = helpers::call(rec, helpers::JS_TO_STRING, &[boxed])?;
             rec.emit(IrOp::UNBOX, IrType::STR.guarded(), text.0, 0)?

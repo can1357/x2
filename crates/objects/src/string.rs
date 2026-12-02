@@ -20,6 +20,8 @@ use crate::{BuiltinType, ErrArg, Exc, Gc, HeapObject, InstanceLayout, PyResult, 
 use crate::{format as formatting, list, number, seqiter, slice as slicing};
 
 mod accumulate;
+/// Size and write trace-guarded numeric template operands directly into the result.
+pub mod template;
 mod case;
 mod codecs;
 mod fold_eq;
@@ -1263,9 +1265,8 @@ pub unsafe fn from_ascii_unchecked(rt: &mut Rt, units: &[u8]) -> PyResult<Value>
     Ok(text.value(rt))
 }
 
-/// Non-negative ints below this have one shared decimal str per runtime (JSC's
-/// `NumericStrings`): `0` to `9` the one-character strs, the rest
-/// [`crate::runtime::Singletons::small_int_strs`].
+/// An 8 KiB table of roots covers all nonnegative one- to three-digit decimal strings
+/// with power-of-two capacity; entries above nine are filled only when used.
 pub const SMALL_INT_STRS: usize = 1024;
 
 /// The decimal spelling of `value` as an exact str: its digits are counted, then written
@@ -1274,21 +1275,14 @@ pub const SMALL_INT_STRS: usize = 1024;
 /// Values below [`SMALL_INT_STRS`] share one immutable str each, created on first use, which
 /// must never be written in place. Language-level digit limits are the caller's.
 pub fn from_i64(rt: &mut Rt, value: i64) -> PyResult<Value> {
-    let magnitude = value.unsigned_abs();
-    if value >= 0 && magnitude < 10 {
-        let unit = u32::from(b'0' + magnitude as u8);
-        return from_known(rt, &[unit], unit);
-    }
-    let cached = usize::try_from(value)
-        .ok()
-        .filter(|&value| value < SMALL_INT_STRS)
-        .map(|value| value - 10);
+    let cached = usize::try_from(value).ok().filter(|&value| value < SMALL_INT_STRS);
     if let Some(index) = cached {
         let shared = rt.shared.get().consts.small_int_strs[index];
         if !shared.is_unbound() {
             return Ok(shared);
         }
     }
+    let magnitude = value.unsigned_abs();
     let length = decimal_count(magnitude) + usize::from(value < 0);
     let text = unfilled_allocation(rt, length, 127)?;
     // SAFETY: the fresh, unpublished width-1 payload holds `length` units.
@@ -2961,6 +2955,8 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
     for cp in 0..256 {
         rt.shared.get_mut().consts.latin1_chars[cp as usize] = from_known(rt, &[cp], cp)?;
     }
+    let consts = &mut rt.shared.get_mut().consts;
+    consts.small_int_strs[..10].copy_from_slice(&consts.latin1_chars[usize::from(b'0')..=usize::from(b'9')]);
     Ok(())
 }
 

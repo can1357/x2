@@ -182,9 +182,8 @@ pub struct Singletons {
     /// The shared JS BigInts from [`crate::int::SMALL_JS_BIGINT_MIN`] up, each created on
     /// first use.
     pub small_js_bigints: [Value; crate::int::SMALL_JS_BIGINTS],
-    /// The decimal strs of 10 to [`crate::string::SMALL_INT_STRS`] - 1, at the value minus
-    /// 10, each created on first use by `string::from_i64` (0 to 9 are `latin1_chars`).
-    pub small_int_strs: [Value; crate::string::SMALL_INT_STRS - 10],
+    /// Decimal strings indexed by integer value: digit singletons, then strings filled on first use.
+    pub small_int_strs: [Value; crate::string::SMALL_INT_STRS],
     /// A preallocated `MemoryError` instance, so materialising one never allocates (set by
     /// `exceptions::init`).
     pub memory_error: Value,
@@ -207,7 +206,7 @@ impl Singletons {
         latin1_chars: [Value::UNBOUND; 256],
         single_bytes: [Value::UNBOUND; 256],
         small_js_bigints: [Value::UNBOUND; crate::int::SMALL_JS_BIGINTS],
-        small_int_strs: [Value::UNBOUND; crate::string::SMALL_INT_STRS - 10],
+        small_int_strs: [Value::UNBOUND; crate::string::SMALL_INT_STRS],
         memory_error: Value::UNBOUND,
         print_file_keyword: Value::UNBOUND,
         write_name: Value::UNBOUND,
