@@ -1232,6 +1232,10 @@ impl Code {
             let mut words = blob.unit(self.blob_unit.get()).expect("indexed code unit").code();
             return (words.len() == N).then(|| core::array::from_fn(|_| words.next().expect("counted word")));
         }
+        // The length first: `canon` lays out the cache block to place the words.
+        if self.canon_len() != N {
+            return None;
+        }
         self.canon().try_into().ok()
     }
 

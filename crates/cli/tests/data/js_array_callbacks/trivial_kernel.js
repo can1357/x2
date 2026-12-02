@@ -1,7 +1,8 @@
-// A map whose callback inlines to nothing that can exit (`(_, index) => index`): its kernel's
-// loop has no exit inside the callback, and still counts as covering it.
+// A map whose callback inlines to nothing that can exit (a register move; `(_, index) => index`
+// itself is filled without calls): its kernel's loop has no exit inside the callback, and
+// still counts as covering it.
 function project(rows) {
-  return rows.map((_, index) => index);
+  return rows.map((_, index) => { const i = index; return i; });
 }
 function main() {
   const rows = Array.from({ length: 50 }, (_, i) => `row ${i}`);

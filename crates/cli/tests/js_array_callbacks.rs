@@ -105,7 +105,7 @@ fn medium_length_callback_methods_run_in_kernels() {
     assert!(!stderr.contains(" to baseline: ") && !stderr.contains(" to native: "), "a kernel was given up:\n{stderr}");
 }
 
-/// A map kernel whose callback inlines to nothing that can exit (`(_, index) => index`) keeps
+/// A map kernel whose callback inlines to nothing that can exit (a register move) keeps
 /// its kernel: the guard of the inlined call is the evidence that the loop covers it.
 #[test]
 fn a_kernel_covering_a_trivial_callback_is_kept() {

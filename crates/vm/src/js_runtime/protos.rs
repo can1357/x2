@@ -14,7 +14,7 @@ use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, Type, TypeFlags, descr, instance, typeops};
 
 use super::array_props;
-use super::callback::{Callback, JsOrder};
+use super::callback::{Callback, JsOrder, Pure};
 use super::selfhosted::arrays as callback_arrays;
 use super::native_entry::{V1, V2, V3, callback_sig, value_entry, value_sig};
 use super::symbols::Matcher;
@@ -375,12 +375,17 @@ fn visit(rt: &mut Rt, callback: &Callback, value: Value, index: usize, array: Va
 
 /// The callback argument (`args[1]`) of an iteration method with its `thisArg` (`args[2]`).
 fn iteration_callback(rt: &mut Rt, args: &[Value]) -> PyResult<Callback> {
+    Ok(Callback::new(iteration_callable(rt, args)?, arg(args, 2)))
+}
+
+/// The callback argument (`args[1]`) of an iteration method, checked callable.
+fn iteration_callable(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     let callback = callable(rt, arg(args, 1))?;
     if args.len() == 2 && callback.is_func() && vm_of(rt).config().jit {
         // A trace may run such a call as its window body: load the bodies outside the recorder.
         callback_arrays::warm_windows(rt)?;
     }
-    Ok(Callback::new(callback, arg(args, 2)))
+    Ok(callback)
 }
 
 /// Checks that `callback` is callable.
@@ -1142,11 +1147,15 @@ fn write_sorted(rt: &mut Rt, items: Gc<List>, values: Gc<List>, undefined: usize
 fn array_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "map");
     default_species_or!(rt, items, args, "map");
+    let callback = iteration_callable(rt, args)?;
+    if let Some(result) = filled_map(rt, items, callback, args[0])? {
+        return Ok(result);
+    }
     let len = list::len(items);
     if let Some(result) = callback_arrays::collect(rt, args, len, false)? {
         return Ok(result);
     }
-    let callback = iteration_callback(rt, args)?;
+    let callback = Callback::new(callback, arg(args, 2));
     let out = list::with_capacity(rt, len)?;
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, out.value(rt));
@@ -1159,6 +1168,27 @@ fn array_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         resize_list(rt, out, len)?;
         Ok(roots[0])
     })
+}
+
+/// `map` of an array without holes by a [`Pure`] callback: the results without calls. Every
+/// element is an own data property (an accessor element is a hole), so no `Get` runs code.
+fn filled_map(rt: &mut Rt, items: Gc<List>, callback: Value, array: Value) -> PyResult<Option<Value>> {
+    let Some(pure) = Pure::of(rt, callback)? else { return Ok(None) };
+    // After classifying, which may allocate.
+    if list::has_holes(items) {
+        return Ok(None);
+    }
+    let len = list::len(items);
+    let out = match pure {
+        Pure::Constant(value) => list::from_fn(rt, len, |_| value)?,
+        // `x => x`: a copy.
+        Pure::Argument(0) => return list::copy_range(rt, items, 0, len).map(Some),
+        Pure::Argument(1) => list::from_fn(rt, len, index_value)?,
+        // `(x, i, array) => array`.
+        Pure::Argument(2) => list::from_fn(rt, len, |_| array)?,
+        Pure::Argument(_) => list::from_fn(rt, len, |_| Value::UNDEFINED)?,
+    };
+    Ok(Some(out.value(rt)))
 }
 
 fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

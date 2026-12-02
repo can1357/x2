@@ -10,8 +10,8 @@
 //! or constant, `id => id === wanted` or `entry => entry.weight * 2`, and a projection
 //! `return x.name`, `entry => entry.enabled`, run the same way for every builtin calling it,
 //! without a frame. A body that returns a literal (`() => 4`) or one of its arguments
-//! unchanged (`(_, i) => i`) has no effects at all ([`Pure`]): `Array.from` fills its results
-//! without the calls. A callback
+//! unchanged (`(_, i) => i`) has no effects at all ([`Pure`]): `Array.from` and `map` fill its
+//! results without the calls. A callback
 //! goes through [`RepeatedJsCall`], which reuses a validated entry frame or falls back to
 //! ordinary `call_this` dispatch for an exotic callable.
 
@@ -225,16 +225,17 @@ pub(super) enum Pure {
 }
 
 impl Pure {
-    /// The class of `callback`'s body, if it is pure. Such a body's code is prepared now
-    /// rather than at a call that may never come: that reads its constant, and makes the
-    /// next classification read the prepared words instead of the deferred unit.
+    /// The class of `callback`'s body, if it is pure and no tracing function must see its
+    /// calls now. Such a body's code is prepared now rather than at a call that may never
+    /// come: that reads its constant, and makes the next classification read the prepared
+    /// words instead of the deferred unit.
     ///
     /// # Errors
     /// `MemoryError` while preparing the code.
-    fn of(rt: &mut Rt, callback: Value) -> PyResult<Option<Self>> {
+    pub(super) fn of(rt: &mut Rt, callback: Value) -> PyResult<Option<Self>> {
         let Some(function) = Gc::<Function>::exact(callback) else { return Ok(None) };
         let code = function.code();
-        if !plain_body_flags(code) {
+        if !plain_body_flags(code) || vm_of(rt).local.trace.active() {
             return Ok(None);
         }
         let param = first_param(code);
@@ -424,7 +425,8 @@ impl Callback {
         unsafe { &mut *self.repeated.get() }.call(rt, args)
     }
 
-    /// The body's [`Pure`] result, unless a tracing function must see its calls.
+    /// The body's [`Pure`] result, unless a tracing function must see its calls (one may
+    /// have started since [`Self::mapper`]).
     #[inline]
     pub(super) fn pure(&self, rt: &mut Rt) -> Option<Pure> {
         self.pure.filter(|_| !vm_of(rt).local.trace.active())

@@ -1,4 +1,4 @@
-"""Helpers for array_from_fill_trace.mjs: a tracing function, and a dict key equal to an index."""
+"""Helpers for pure_callback_trace.mjs: a tracing function, and a dict key equal to an index."""
 
 import sys
 
