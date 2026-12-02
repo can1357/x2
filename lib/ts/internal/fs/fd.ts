@@ -82,6 +82,8 @@ export async function write(fd: Descriptor, buffer: Dynamic, offset?: Dynamic, l
 		position = typeof offset === "number" ? offset : null;
 	} else {
 		bytes = view(buffer);
+		// `write(fd, buffer, {offset, length, position})`.
+		if (offset !== null && typeof offset === "object") ({offset, length, position} = offset);
 		offset ??= 0;
 		length ??= bytes.byteLength - offset;
 		range(bytes.byteLength, offset, length);

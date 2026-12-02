@@ -1263,6 +1263,55 @@ export function read(fd: number, ...args: Dynamic[]): void {
 }
 ObjectDefineProperty(read, SymbolFor("nodejs.util.promisify.custom"), {value: promiseForm(fdOps.readResult), configurable: true});
 
+/**
+ * `write(fd, buffer[, offset[, length[, position]]], cb)`, `write(fd, buffer, options, cb)` or
+ * `write(fd, string[, position[, encoding]], cb)`: `cb(error, written, bufferOrString)`.
+ */
+export function write(fd: number, data: Dynamic, ...args: Dynamic[]): void {
+	const cb = args.pop();
+	validateFunction(cb, "cb");
+	validateFd(fd);
+	fdOps.write(fd, data, ...args).then(
+		(written: number) => nextTick(cb, null, written, data),
+		(error: unknown) => nextTick(cb, error),
+	);
+}
+ObjectDefineProperty(write, SymbolFor("nodejs.util.promisify.custom"), {
+	value: (fd: number, data: Dynamic, ...args: Dynamic[]): Promise<Dynamic> =>
+		promiseForm(fdOps.write)(fd, data, ...args).then((bytesWritten: number) => ({bytesWritten, buffer: data})),
+	configurable: true,
+});
+
+/** `writev(fd, buffers[, position], cb)`: `cb(error, bytesWritten, buffers)`. */
+export function writev(fd: number, buffers: Dynamic[], ...args: Dynamic[]): void {
+	const cb = args.pop();
+	validateFunction(cb, "cb");
+	validateFd(fd);
+	fdOps.writev(fd, buffers, ...args).then(
+		({bytesWritten}) => nextTick(cb, null, bytesWritten, buffers),
+		(error: unknown) => nextTick(cb, error),
+	);
+}
+ObjectDefineProperty(writev, SymbolFor("nodejs.util.promisify.custom"), {value: promiseForm(fdOps.writev), configurable: true});
+
+/** `readv(fd, buffers[, position], cb)`: `cb(error, bytesRead, buffers)`. */
+export function readv(fd: number, buffers: Dynamic[], ...args: Dynamic[]): void {
+	const cb = args.pop();
+	validateFunction(cb, "cb");
+	validateFd(fd);
+	fdOps.readv(fd, buffers, ...args).then(
+		({bytesRead}) => nextTick(cb, null, bytesRead, buffers),
+		(error: unknown) => nextTick(cb, error),
+	);
+}
+ObjectDefineProperty(readv, SymbolFor("nodejs.util.promisify.custom"), {value: promiseForm(fdOps.readv), configurable: true});
+
+export const fsync = callbackForm(fdOps.fsync);
+export const fdatasync = callbackForm(fdOps.fdatasync);
+export const ftruncate = callbackForm(fdOps.ftruncate);
+export const fchmod = callbackForm(fdOps.fchmod);
+export const fchown = callbackForm(fdOps.fchown);
+
 const makeFileHandle = bindFileMethods({
 	readFile: readFileAsync, writeFile: writeFileDataAsync, stat: fstatAsync,
 	readSync, writeSync, createReadStream, createWriteStream,
@@ -1667,6 +1716,14 @@ export default {
 	createReadStream,
 	createWriteStream,
 	read,
+	readv,
+	write,
+	writev,
+	fsync,
+	fdatasync,
+	ftruncate,
+	fchmod,
+	fchown,
 	openSync,
 	closeSync,
 	readFileSync,
