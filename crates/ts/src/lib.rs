@@ -348,9 +348,10 @@ fn verified(unit: compiler::CodeUnit) -> Result<compiler::CodeUnit, CompileError
 /// dialect of its name ([`Dialect::of_filename`]), as the module system Node gives it.
 ///
 /// `.cjs` and `.cts` files are CommonJS, and ES module syntax in them is a syntax error.
-/// `.mjs` and `.mts` files are ES modules. For other extensions, an `import` declaration,
-/// a top-level `export` declaration (even a type-only one), or a top-level `await` selects
-/// the ES module goal.
+/// Every other file is an ES module exactly when it has ES module syntax (an `import`
+/// declaration, a top-level `export` declaration, even a type-only one, or a top-level
+/// `await`), whatever its extension or `package.json` `"type"`: Bun's module type, so a
+/// syntax-free `.mjs` file is sloppy CommonJS with `module`, `exports` and `require`.
 /// `import.meta` works in CommonJS files too. A CommonJS unit carries
 /// `CodeFlags::JS_COMMONJS` ([`codegen::compile_analyzed`]).
 ///
@@ -637,8 +638,8 @@ fn is_commonjs(
         .iter()
         .find(|stmt| matches!(stmt, ast::Stmt::Import(_) | ast::Stmt::Export(..)));
     let top_level_await = table.funcs[scope::MODULE].is_async;
-    let esm = is(["mjs", "mts"]) || declaration.is_some() || program.has_export || top_level_await;
-    if esm && let Some(span) = program.top_level_return {
+    let module_syntax = declaration.is_some() || program.has_export || top_level_await;
+    if module_syntax && let Some(span) = program.top_level_return {
         return Err(CompileError::at("`return` is only valid inside a function", span));
     }
     if is(["cjs", "cts"]) {
@@ -658,7 +659,7 @@ fn is_commonjs(
         }
         return Ok(true);
     }
-    Ok(!esm)
+    Ok(!module_syntax)
 }
 
 #[cfg(test)]

@@ -85,14 +85,13 @@ fn math_and_atomics_pilots_are_typed_calls() {
     for line in sum.lines().filter(|line| line.contains(":atan2") || line.ends_with(":log")) {
         assert!(line.contains(" CALLN "), "a pure call: {line}");
     }
+    // `Atomics.load` compiles inline: an `ATLOAD` of a Number element, a helper that boxes
+    // a BigInt one, and no generic call.
     let loads = blocks
         .iter()
-        .find(|block| calls(block, "load"))
-        .unwrap_or_else(|| panic!("no typed call of Atomics.load:\n{}", blocks.concat()));
-    // Read-only, but raising and allocating (an error, a BigInt element).
-    for line in loads.lines().filter(|line| line.ends_with(":load")) {
-        assert!(line.contains(" CALLA "), "an allocating call: {line}");
-    }
+        .find(|block| block.contains(" ATLOAD ") && block.contains(" call:js_atomic_bigint "))
+        .unwrap_or_else(|| panic!("no compiled Atomics.load loop:\n{}", blocks.concat()));
+    assert!(!loads.contains("CALLG"), "the load loop steps the interpreter:\n{loads}");
     let (asm, _) = run(
         &["--jit=on", "--baseline=off", "--jit-hotloop=3", "--jit-dump=asm"],
         &[],

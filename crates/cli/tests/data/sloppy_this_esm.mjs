@@ -3,6 +3,9 @@
 // RUN: --jit=on --baseline=off --jit-hotloop=3 %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 --deopt-stress %s
 
+// An ES module by its syntax: Bun runs a `.mjs` file without any as sloppy CommonJS.
+export {};
+
 function check(ok, message) { if (!ok) throw new Error(message); }
 function read() { return this; }
 function capture() { return () => this; }
