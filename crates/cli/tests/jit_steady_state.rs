@@ -14,8 +14,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 /// A loop whose branch at one element of 64 exits its trace once per call, while every call
-/// allocates about 2.6 KB: with a 64 KiB window each hot count of the exit (256 exits) spreads
-/// over about ten windows.
+/// allocates about 2.6 KB: with a 64 KiB window each hot count of the exit spreads over
+/// about five windows.
 const PACED_EXIT: &str = "
 const jit = require('x2:jit');
 jit.opt('trip_window=65536');
@@ -130,10 +130,8 @@ fn an_exit_whose_counts_keep_coming_slowly_records() {
     let (stdout, _) = run("paced", PACED_EXIT, &[]);
     let [total, slow, sides] = numbers(&stdout)[..] else { panic!("{stdout}") };
     assert_eq!(total, -60_480_000, "{stdout}");
-    // Refused 78 times and never recorded before (each count spread over 667 KB, about ten
-    // windows). Each refusal widens the next window to fit that spread, two doublings at a
-    // time: refused at one and four windows, it trips at sixteen (doubling alone refused four
-    // counts).
+    // Each refusal widens the next window to fit the count's spread, up to two doublings
+    // per refusal. A repeatedly taken exit records without waiting out every doubling.
     assert!(slow <= 3, "{slow} refused counts: {stdout}");
     assert!(sides >= 1, "the branch's exit grew a side trace: {stdout}");
 }

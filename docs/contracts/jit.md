@@ -386,7 +386,7 @@ Without an engine (`--jit=off --baseline=off`; the command line's default is bot
 `vm::program::TIERS_BY_DEFAULT`) none of this runs: no handler reads the engine,
 and anchor bytes never exist. The threshold of loops is `--jit-hotloop` (default 56) with
 `--jit`. For a JavaScript/TypeScript CLI target running both tiers (`--jit=on --baseline=on`),
-the defaults are 1024 back edges before tracing a loop, 512 calls before installing a baseline
+the defaults are 256 back edges before tracing a loop, 512 calls before installing a baseline
 floor and 12000 calls before recording an entry (`VmConfig::warm_up_for`; explicit
 `--jit-hotloop`, `--hot-func` and `--baseline-hotfunc` win). `_x2.run_js_main`, which runs a
 JavaScript main inside a Python process (the micro benchmark worker), applies the same

@@ -371,7 +371,7 @@ fn a_callback_under_a_running_trace_records() {
     );
 }
 
-/// A loop run 200 times per "action", each action allocating about 7 MB besides: its
+/// A loop run 50 times per "action", each action allocating about 7 MB besides: its
 /// `--jit-hotloop` count spreads over more than the trip window's allocation (about 38 MB
 /// against 16 MB), as code run a few times per user action of a long-running application
 /// does; and a loop whose count comes in one call. `ACTIONS` is the number of actions.
@@ -393,7 +393,7 @@ function hot(n) {
 }
 let sum = 0;
 for (let action = 0; action < ACTIONS; action++) {
-    sum += rare(200);
+    sum += rare(50);
     sum += churn(60000);
 }
 console.log(sum, hot(20000));
@@ -488,7 +488,7 @@ console.log(total, hot(20000), spent);
 fn a_loop_in_a_large_module_body_costs_its_iterations() {
     let dir = scratch("large");
     let mut spent = Vec::new();
-    // More classes than a script's loop threshold (1024 trips), so the module loop trips.
+    // More classes than the loop threshold, so the module loop trips.
     for classes in [2000_usize, 8000] {
         let script = dir.join(format!("large{classes}.js"));
         std::fs::write(&script, large_module(classes)).expect("write the script");
@@ -534,19 +534,19 @@ fn javascript_trips_spread_over_much_allocation_wait_out_refusals() {
     // Eight actions: one count of `rare`, spread over more than the window, is refused and
     // nothing else comes before the program ends.
     let (stdout, stderr) = run(8, &[]);
-    assert_eq!(stdout, "485600 30000\n");
+    assert_eq!(stdout, "481352 30000\n");
     assert!(stderr.contains("[jit] slow trip at pc"), "the slow count is refused: {stderr}");
     assert!(!traced(&stderr, "rare"), "the slowly counted loop waits: {stderr}");
     assert!(traced(&stderr, "hot"), "the loop counted in one call is traced: {stderr}");
     // Forty actions: each refused count doubles the window of the next, until one fits.
     let (stdout, stderr) = run(40, &[]);
-    assert_eq!(stdout, "2428000 30000\n");
+    assert_eq!(stdout, "2406760 30000\n");
     assert!(slow_trips(&stderr) >= 1, "the slow count is refused at first: {stderr}");
     assert!(traced(&stderr, "rare"), "the widened window lets the steady loop record: {stderr}");
     assert!(traced(&stderr, "hot"), "the loop counted in one call is traced: {stderr}");
     let (stdout, stderr) = run(8, &[("X2_JIT_TRIP_WINDOW", "0")]);
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(stdout, "485600 30000\n");
+    assert_eq!(stdout, "481352 30000\n");
     assert_eq!(slow_trips(&stderr), 0, "without the window no count is refused: {stderr}");
     assert!(traced(&stderr, "rare"), "without the window the loop is traced at once: {stderr}");
 }

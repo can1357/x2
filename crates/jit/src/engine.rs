@@ -919,7 +919,7 @@ const JS_STITCH_WARMUP: u16 = 256;
 
 /// Guard hits before recording another path through JavaScript code. Its baseline
 /// tier handles cold variants without paying to optimize and install a side tree.
-const JS_GUARD_WARMUP: u32 = 256;
+const JS_GUARD_WARMUP: u32 = 128;
 
 /// Minimum fresh arrivals at a continuation before retrying a stitch that made no progress.
 pub const STITCH_RETRY_ARRIVALS: u16 = 512;

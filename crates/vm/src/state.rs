@@ -255,7 +255,7 @@ pub struct TraceWarmup {
 }
 
 /// The tiered JavaScript warmup's loop threshold: back edges before tracing a loop.
-pub const JS_JIT_HOTLOOP: u16 = 1024;
+pub const JS_JIT_HOTLOOP: u16 = 256;
 /// The tiered JavaScript warmup's entry threshold: calls before recording an entry.
 pub const JS_HOT_FUNC: u16 = 12000;
 /// The tiered JavaScript warmup's baseline threshold: calls before the baseline floor.
