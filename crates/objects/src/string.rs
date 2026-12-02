@@ -587,7 +587,7 @@ fn unfilled_with_width(rt: &mut Rt, length: usize, width: usize, ascii: bool) ->
     // SAFETY: the collector reads only `length` and `state`, written below before anything
     // can allocate; the payload is written by the caller before the string is published.
     let text = unsafe { rt.alloc_uninit_fields::<Str, 0>(ty, size)? };
-    init_fields(text, length, width, ascii);
+    init_inline_fields(text, length, width, ascii);
     clear_utf16_index(text);
     // SAFETY: the terminator unit lies within the allocation sized above, aligned for its
     // width (the payload is 8-aligned).
@@ -641,6 +641,20 @@ fn init_fields(text: Gc<Str>, length: usize, width: usize, ascii: bool) {
         let back = if width == 4 { Str::UTF16_COMPLEX } else { 0 };
         (&raw mut (*fields).utf16_back).write(AtomicU32::new(back));
     }
+}
+
+/// Initializes and certifies a fresh exact `str` with permanent inline units.
+/// A subclass can have trailing fields and is allocated separately; the immutable builtin
+/// does not allow reassignment of `__class__`. Appending or sharing creates a separate
+/// prefix or slice object, leaving these units
+/// inline. The hash, intern state and UTF-16 index contain only numeric metadata; the
+/// intern table owns its pointers separately. Only the header's type is a GC edge.
+#[inline(always)]
+fn init_inline_fields(text: Gc<Str>, length: usize, width: usize, ascii: bool) {
+    init_fields(text, length, width, ascii);
+    // SAFETY: both callers pass an unpublished exact str with inline units and no
+    // trailing fields. No allocation can have changed its fresh collector flags.
+    unsafe { (*text.header_ptr().as_ptr()).set_flags(abi::GcFlags::NO_FIELDS) };
 }
 
 fn write_point(text: Gc<Str>, index: usize, cp: u32) {
@@ -2533,9 +2547,7 @@ pub fn alloc_inline_join(rt: &mut Rt, spec: u16) -> PyResult<Value> {
     // SAFETY: the exact type has no instance fields or release hook. Its metadata and
     // payload are fully initialized before any subsequent safepoint.
     let text = unsafe { rt.alloc_uninit_unreleased::<Str>(ty, size)? };
-    init_fields(text, length, 1, spec & 0x100 != 0);
-    // SAFETY: this unpublished exact str has no trailing fields or backing reference.
-    unsafe { (*text.header_ptr().as_ptr()).set_flags(abi::GcFlags::NO_FIELDS) };
+    init_inline_fields(text, length, 1, spec & 0x100 != 0);
 
     // SAFETY: size-class rounding covers the padded final word, including its terminator.
     unsafe { text.tail().cast_mut().write_bytes(0, usize::from(words) * 8) };
