@@ -212,6 +212,24 @@ impl<'a> WideUnits<'a> {
         (at, off)
     }
 
+    /// The code points holding UTF-16 offsets `start..end`: a scan for BMP characters over
+    /// them is a scan of those units, without the view's per-unit lookups (an astral point
+    /// cut by either end holds no BMP character).
+    #[must_use]
+    pub fn points_in(&self, start: usize, end: usize) -> &'a [u32] {
+        let point = |pos: usize| {
+            if pos < self.first {
+                pos
+            } else if pos >= self.len {
+                self.points.len()
+            } else {
+                self.locate(pos).0
+            }
+        };
+        let (from, to) = (point(start), point(end));
+        self.points.get(from..to.max(from)).unwrap_or_default()
+    }
+
     /// The UTF-16 code unit at `pos` (below the length).
     #[inline]
     #[must_use]

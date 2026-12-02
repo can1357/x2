@@ -754,3 +754,57 @@ fn required_bytes_and_exact_filters_agree_with_the_interpreter() {
         }
     }
 }
+
+/// A search that may begin anywhere rejects a subject of any width (UTF-16 units with and
+/// without pair decoding, code points, a view over code points, UTF-8) holding none of the
+/// characters one of which every match consumes, and agrees with the interpreter from every
+/// start, cold and warm: line-ending and tab replacement patterns over text with astral
+/// characters, folded atoms whose matches include wider characters (the Kelvin sign for
+/// `k`), Latin-1 and wider literals, and classes reaching past 255.
+#[test]
+fn required_units_reject_wide_subjects_like_the_interpreter() {
+    use regex::input::WideUnits;
+    let patterns = [
+        r"\r\n|\r", r"\t", r"(?i)k", r"[ \t]+#", r"caf\x{E9}", r"\x{20AC}x", r"[\x{E9}-\x{10F}]", r"a(?=b)b",
+        r"(?:^|\n)[ \t>]*(?:\$\$|\\\[)", r"\d+px",
+    ];
+    let subjects = [
+        "x\u{1F600}y\r\nz", "\u{212A}elvin", "\u{8a9e}\tcol", "plain words", "caf\u{E9} \u{1F680}", "\u{20AC}x",
+        "\u{1F600}\u{1F600}", "", "\u{17F}ab", "line\n> $$ \u{1F600}", "w 12px \u{1F600}", "\u{10F}",
+    ];
+    for pattern in patterns {
+        for warm in [false, true] {
+            let re = if warm { compile_with_dialect(pattern, Dialect::JavaScript) } else { cold_with_dialect(pattern, Dialect::JavaScript) };
+            for subject in subjects {
+                let units: Vec<u16> = subject.encode_utf16().collect();
+                let points: Vec<u32> = subject.chars().map(u32::from).collect();
+                let first = points.iter().position(|&point| point > 0xFFFF).unwrap_or(points.len());
+                let view = WideUnits::new(&points, units.len(), first, false);
+                let pairs = WideUnits::new(&points, units.len(), first, true);
+                let inputs = [
+                    (Input::Ucs2(&units), units.len()),
+                    (Input::Utf16(&units), units.len()),
+                    (Input::Wide(&view), units.len()),
+                    (Input::Wide(&pairs), units.len()),
+                    (Input::Ucs4(&points), points.len()),
+                    (Input::Utf8(subject), subject.len()),
+                ];
+                for (kind, (input, end)) in inputs.into_iter().enumerate() {
+                    for start in 0..=end {
+                        if matches!(input, Input::Utf8(_)) && !subject.is_char_boundary(start) {
+                            continue;
+                        }
+                        let opts = MatchOptions::default();
+                        let want = re.exec_interp(input, start, end, opts).map(|m| m.captures);
+                        let what = format!("{pattern} on {subject:?} as input {kind} from {start}, warm {warm}");
+                        assert_eq!(re.exec(input, start, end, opts).map(|m| m.captures), want, "{what}");
+                        assert_eq!(re.is_match_in(input, start, end, opts), want.is_some(), "{what}");
+                        if re.lacks_required(input, start, end, false) {
+                            assert!(want.is_none(), "{what}: a matching subject lacked a required character");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

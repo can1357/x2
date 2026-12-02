@@ -4,6 +4,7 @@
 //! and `pi`'s `scanner-prefix.ts` / `sre/sieve.rs`.
 
 use crate::charset::CharSet;
+use crate::charset::CaseFold;
 use crate::hir::{Assertion, Atom, Expr, Hir};
 
 /// Static properties computed once per compiled regex.
@@ -36,6 +37,11 @@ pub struct Analysis {
     /// Up to three bytes one of which every match consumes, when the start bytes do not
     /// already say so: a one-byte subject without any of them has no match.
     pub required_bytes: Option<RequiredBytes>,
+    /// Up to three characters below 256 one of which every match consumes, on subjects of
+    /// any width: each set it is chosen from holds every character its atom can match (no
+    /// case folding, no class reaching past 255), so a UTF-16, UCS-4 or UTF-8 subject
+    /// without any of them has no match either.
+    pub required_units: Option<RequiredBytes>,
     /// Byte-only solver for a capture-free run between single-byte delimiters.
     pub(crate) delimited: Option<Delimited>,
     /// Resolves an inexact prefilter candidate of a capture-free top-level alternation.
@@ -214,6 +220,31 @@ pub struct RequiredBytes {
 }
 
 impl RequiredBytes {
+    /// Whether `units` (UTF-16 units or code points) hold none of the characters, so no match
+    /// lies in them. Blocks of units are tested whole, which the compiler vectorizes.
+    #[must_use]
+    pub fn absent_in<T: Copy + Into<u32>>(&self, units: &[T]) -> bool {
+        let [a, b, c] = self.bytes.map(u32::from);
+        let (b, c) = match self.count {
+            0 => return true,
+            1 => (a, a),
+            2 => (b, b),
+            _ => (b, c),
+        };
+        units.chunks(64).all(|block| {
+            !block.iter().fold(false, |hit, &unit| {
+                let unit = unit.into();
+                hit | (unit == a) | (unit == b) | (unit == c)
+            })
+        })
+    }
+
+    /// Whether every required character is ASCII: a UTF-8 subject holds it only as that byte.
+    #[must_use]
+    pub fn ascii(&self) -> bool {
+        self.bytes[..usize::from(self.count)].is_ascii()
+    }
+
     /// Whether `haystack` holds none of the bytes, so no match lies in it.
     #[inline]
     #[must_use]
@@ -232,30 +263,51 @@ impl RequiredBytes {
 /// consumes; `None` when no such set is known (an arm or a repetition that may consume
 /// nothing, or only through a lookaround, backreference or assertion). Of a sequence's
 /// candidate sets the rarest small one ([`required_rank`]).
-fn required_set(expr: &Expr) -> Option<[u64; 4]> {
+///
+/// `closed` takes only sets that hold every character their atom matches, so the set
+/// stays required on subjects of any width: an exact character below 256, or a plain class
+/// within 0..=255 (a folded atom or a wider class contributes nothing).
+fn required_set(expr: &Expr, closed: bool) -> Option<[u64; 4]> {
     match expr {
         Expr::Fail => Some([0; 4]),
-        Expr::Atom(atom) | Expr::RepeatAtom { atom, min: 1.., .. } => Some(atom.byte_mask()),
-        Expr::Literal(points) => points.iter().map(|&point| {
+        Expr::Atom(atom) | Expr::RepeatAtom { atom, min: 1.., .. } => {
+            (!closed || closed_atom(atom)).then(|| atom.byte_mask())
+        }
+        Expr::Literal(points) => points.iter().filter_map(|&point| {
             let mut mask = [0u64; 4];
-            if let Ok(byte) = u8::try_from(point) {
-                mask[usize::from(byte >> 6)] |= 1 << (byte & 63);
+            match u8::try_from(point) {
+                Ok(byte) => mask[usize::from(byte >> 6)] |= 1 << (byte & 63),
+                // A wide character: never in a one-byte subject; no set on a wider one.
+                Err(_) if closed => return None,
+                Err(_) => {}
             }
-            mask
+            Some(mask)
         }).min_by_key(required_rank),
-        Expr::Concat(items) => items.iter().filter_map(required_set).min_by_key(required_rank),
+        Expr::Concat(items) => items.iter().filter_map(|item| required_set(item, closed)).min_by_key(required_rank),
         Expr::Alt(arms) => {
             let mut union = [0u64; 4];
             for arm in arms {
-                let set = required_set(arm)?;
+                let set = required_set(arm, closed)?;
                 for (word, part) in union.iter_mut().zip(set) {
                     *word |= part;
                 }
             }
             Some(union)
         }
-        Expr::Capture { body, .. } | Expr::Atomic(body) | Expr::Repeat { body, min: 1.., .. } => required_set(body),
+        Expr::Capture { body, .. } | Expr::Atomic(body) | Expr::Repeat { body, min: 1.., .. } => {
+            required_set(body, closed)
+        }
         _ => None,
+    }
+}
+
+/// Whether every character `atom` matches is below 256, without case folding: its byte mask
+/// is then all it matches in a subject of any width.
+fn closed_atom(atom: &Atom) -> bool {
+    match atom {
+        Atom::Char(point) => *point < 256,
+        Atom::Class { set, negated: false, fold: CaseFold::None } => !set.has_non_latin1(),
+        _ => false,
     }
 }
 
@@ -291,10 +343,15 @@ const fn byte_rank(byte: u8) -> u32 {
 /// [`RequiredBytes`] of `expr` when its set has at most three bytes and some byte outside it
 /// may start a match (else the start-byte scan already proves the same absence).
 fn required_bytes(expr: &Expr, start_bytes: Option<[u64; 4]>) -> Option<RequiredBytes> {
-    let set = required_set(expr)?;
+    let set = required_set(expr, false)?;
     if start_bytes.is_some_and(|start| set.iter().zip(start).all(|(word, start)| word & !start == 0)) {
         return None;
     }
+    byte_set(&set)
+}
+
+/// The members of `set` as [`RequiredBytes`], when it has at most three.
+fn byte_set(set: &[u64; 4]) -> Option<RequiredBytes> {
     let mut bytes = [0u8; 3];
     let mut count = 0;
     for byte in 0..=255u8 {
@@ -930,6 +987,7 @@ pub fn analyze(hir: &Hir) -> Analysis {
     let start_bytes = compute_start_bytes(&hir.root);
     let required_literal = extract_required_literal(&hir.root, hir.captures == 0);
     let required_bytes = required_bytes(&hir.root, start_bytes);
+    let required_units = required_set(&hir.root, true).and_then(|set| byte_set(&set));
     let prefilter = if anchored_start {
         None
     } else {
@@ -958,6 +1016,7 @@ pub fn analyze(hir: &Hir) -> Analysis {
         prefilter,
         required_literal,
         required_bytes,
+        required_units,
     }
 }
 

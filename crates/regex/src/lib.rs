@@ -487,17 +487,32 @@ impl CompiledRegex {
     }
 
     /// Whether a search of `input[start..end]` that may begin at any start (not `anchored`,
-    /// nor a start-anchored pattern) has no match because the one-byte subject holds none of
-    /// the bytes one of which every match consumes ([`analysis::RequiredBytes`]): one
-    /// `memchr` over the rest, before any engine. `false` whenever it cannot tell.
+    /// nor a start-anchored pattern) has no match because the subject holds none of the
+    /// characters one of which every match consumes: one scan over the rest, before any
+    /// engine, transcoding or copy. A one-byte subject is scanned for
+    /// [`analysis::Analysis::required_bytes`] by `memchr`; a wider one (UTF-16 units, code
+    /// points, the points under a [`input::WideUnits`] view, or the bytes of UTF-8 for ASCII
+    /// characters) for [`analysis::Analysis::required_units`], whose sets hold every
+    /// character their atoms match. `false` whenever it cannot tell.
     #[inline]
     pub fn lacks_required(&self, input: Input<'_>, start: usize, end: usize, anchored: bool) -> bool {
-        if anchored || self.analysis.anchored_start {
+        if anchored || self.analysis.anchored_start || start > end {
             return false;
         }
-        match (input, &self.analysis.required_bytes) {
-            (Input::Latin1(bytes), Some(required)) => bytes.get(start..end).is_some_and(|rest| required.absent(rest)),
-            _ => false,
+        if let Input::Latin1(bytes) = input {
+            return self.analysis.required_bytes.is_some_and(|required| {
+                bytes.get(start..end).is_some_and(|rest| required.absent(rest))
+            });
+        }
+        let Some(required) = self.analysis.required_units else { return false };
+        match input {
+            Input::Utf8(text) => {
+                required.ascii() && text.as_bytes().get(start..end).is_some_and(|rest| required.absent(rest))
+            }
+            Input::Ucs2(units) | Input::Utf16(units) => units.get(start..end).is_some_and(|rest| required.absent_in(rest)),
+            Input::Ucs4(points) => points.get(start..end).is_some_and(|rest| required.absent_in(rest)),
+            Input::Wide(view) => end <= view.len() && required.absent_in(view.points_in(start, end)),
+            Input::Latin1(_) => false,
         }
     }
 
