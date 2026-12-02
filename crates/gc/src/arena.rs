@@ -24,7 +24,7 @@ use core::ptr::{self, NonNull};
 use core::slice;
 use std::sync::{Mutex, PoisonError};
 
-use abi::GcHeader;
+use abi::{GcFlags, GcHeader};
 
 use crate::error::HeapError;
 use crate::mapping::{Access, Mapping};
@@ -63,9 +63,19 @@ pub enum Scope {
     Full,
 }
 
-/// Which walk discovered an object. Minor roots promote immediately; the later rescue
-/// walk marks without ageing. Majors defer the side age update until their final sweep
-/// so the remark can still find young objects marked between slices.
+/// Whether this arena object's header permits leaving it young for one more minor.
+/// Traced objects, notably weak-reference objects, must promote immediately: weak
+/// tables can drop an old referent's entry from the minor scan once its refs promote.
+#[inline]
+pub const fn fresh_leaf(flags: GcFlags) -> bool {
+    flags.contains(GcFlags::NO_FIELDS)
+        && !flags.contains(GcFlags::AGED)
+        && !flags.contains(GcFlags::OLD)
+}
+
+/// Which walk discovered an object. Minor roots may promote or age objects; the later
+/// rescue walk marks without ageing. Majors defer the side age update until their final
+/// sweep so remark can still find young objects marked between slices.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
     /// The ordinary roots and remembered edges of a minor.
@@ -348,8 +358,10 @@ impl Arena {
         }
     }
 
-    /// Marks the slot for `walk`, returning its previous age and whether the mark is new.
-    fn mark(&mut self, offset: usize, walk: Mark) -> (bool, bool) {
+    /// Marks the slot for `walk`, returning whether it was already old or stays young this
+    /// minor and whether the mark is new. Major walks read a new mark's age from its header.
+    #[inline(always)]
+    fn mark(&mut self, offset: usize, walk: Mark, age_leaves: bool) -> (bool, bool) {
         // Taking a cursor always puts its arena on the young list. If the last
         // sweep left no young survivors and no allocation has reused this arena
         // since, every child pointing here is old: no slot or bitmap access.
@@ -364,17 +376,28 @@ impl Arena {
             "marking offset {offset:#x}, which is not the start of an allocated slot"
         );
         let (word, bit) = (slot / 64, 1 << (slot % 64));
-        let old = self.at(OLD, word) & bit != 0;
-        if old && walk != Mark::Major {
+        if walk != Mark::Major && self.at(OLD, word) & bit != 0 {
             return (true, false);
         }
         let marks = self.at_mut(MARKS, word);
-        let unmarked = *marks & bit == 0;
-        if unmarked { *marks |= bit; }
+        if *marks & bit != 0 {
+            return (false, false);
+        }
+        *marks |= bit;
         if walk == Mark::Minor {
+            if age_leaves && self.at(REGISTERED, word) & bit == 0 {
+                // SAFETY: this is a freshly marked allocated slot; the collector alone
+                // writes its flags. Leave the side age clear to sweep it young.
+                let header = unsafe { self.slot(slot).as_mut() };
+                let flags = header.flags();
+                if fresh_leaf(flags) {
+                    header.set_flags(flags.with(GcFlags::AGED));
+                    return (true, true);
+                }
+            }
             *self.at_mut(OLD, word) |= bit;
         }
-        (old, unmarked)
+        (false, true)
     }
 
     /// Sets the registration bit of the object starting at byte `offset`; true if it was
@@ -453,8 +476,8 @@ impl Arena {
             }
             kept += survivors.count_ones() as usize;
             freed += dead.count_ones() as usize;
-            // A minor never marks an already-old slot: marks with OLD are exactly
-            // ordinary promotions; marks without OLD were reached only by rescue.
+            // A minor never marks an already-old slot: marks with OLD are promotions;
+            // other marks are ordinary survivors kept young or objects reached by rescue.
             match scope {
                 Scope::Young => {
                     promoted += (marks & old).count_ones() as usize;
@@ -821,21 +844,47 @@ impl Arenas {
     }
 
     /// Marks the arena object starting at `addr` for `walk`, with one
-    /// lookup: `Some((old, newly marked))`, or `None` outside the reservation. A chunk of the
-    /// reservation that is not an arena reports `(false, false)`: never marked, never old.
+    /// lookup: `Some((already old or kept young in a minor, newly marked))`, or `None`
+    /// outside the reservation.
+    /// An inactive chunk reports `(false, false)`: never marked, never old.
     #[inline]
     #[expect(
         clippy::needless_pass_by_ref_mut,
         reason = "marking writes to the arena descriptors this table owns"
     )]
-    pub(crate) fn mark(&mut self, addr: usize, walk: Mark) -> Option<(bool, bool)> {
-        let (arena, offset) = self.locate(addr)?;
-        debug_assert!(
-            !arena.is_null(),
-            "{addr:#x} points into a chunk that is not an arena"
-        );
+    pub(crate) fn mark(&mut self, addr: usize, walk: Mark, age_leaves: bool) -> Option<(bool, bool)> {
+        let offset = addr.wrapping_sub(self.region.addr());
+        // Every published chunk is inside the reservation. Test its table index first,
+        // so an arena edge does not also need the reservation's upper bound.
+        let arena = self
+            .table
+            .get(offset >> ARENA_SHIFT)
+            .copied()
+            .unwrap_or(ptr::null_mut());
         // SAFETY: non-null table entries are live descriptors owned by this table.
-        Some(unsafe { arena.as_mut() }.map_or((false, false), |arena| arena.mark(offset, walk)))
+        if let Some(arena) = unsafe { arena.as_mut() } {
+            return Some(arena.mark(offset & (ARENA_SIZE - 1), walk, age_leaves));
+        }
+        let inside = offset < self.region.size();
+        debug_assert!(!inside, "{addr:#x} points into a chunk that is not an arena");
+        inside.then_some((false, false))
+    }
+
+    /// Makes a marked survivor old when the minor cannot retain its incoming remembered edges.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "promotion writes to the arena descriptors this table owns"
+    )]
+    pub(crate) fn promote_kept(&mut self, addr: usize) -> bool {
+        let Some((arena, offset)) = self.locate(addr) else {
+            return false;
+        };
+        // SAFETY: a retained object still has a published descriptor owned by this table.
+        let arena = unsafe { arena.as_mut() }.expect("a kept arena object");
+        debug_assert!(arena.bit(MARKS, offset) && !arena.bit(OLD, offset));
+        let slot = arena.slot_of(offset);
+        *arena.at_mut(OLD, slot / 64) |= 1 << (slot % 64);
+        true
     }
 
     /// Records that the arena object starting at `addr` is registered for finalization:
@@ -1627,13 +1676,13 @@ mod tests {
         };
         for _ in 0..3 {
             let slot = allocate(&mut arenas);
-            arenas.mark(slot.addr().get(), Mark::Rescue);
+            arenas.mark(slot.addr().get(), Mark::Rescue, false);
         }
         arenas.sweep(Scope::Young, false, 0, &mut |_| {});
         // All three have free slots. Take one; the minor closes the other two while
         // they are still listed as available and promotes the new occupant of the third.
         let live = allocate(&mut arenas);
-        arenas.mark(live.addr().get(), Mark::Minor);
+        arenas.mark(live.addr().get(), Mark::Minor, false);
         let next = arenas.sweep(Scope::Young, false, 0, &mut |_| {});
         assert_eq!((next.freed_objects, next.promoted_objects), (3, 1));
         assert_eq!(arenas.committed_bytes(), ARENA_SIZE);
@@ -1655,7 +1704,7 @@ mod tests {
             .take(class.bytes(), Release::NotNeeded)
             .expect("slot");
         arenas.publish(&mut cursor);
-        arenas.mark(old.addr().get(), Mark::Minor);
+        arenas.mark(old.addr().get(), Mark::Minor, false);
         let minor = arenas.sweep(Scope::Young, false, 0, &mut |_| {});
         assert_eq!(minor.promoted_bytes, class.bytes());
 
@@ -1735,7 +1784,7 @@ mod tests {
         }
         let old = cursor.take(bytes, Release::NotNeeded).expect("survivor");
         arenas.publish(&mut cursor);
-        arenas.mark(old.addr().get(), Mark::Minor);
+        arenas.mark(old.addr().get(), Mark::Minor, false);
         arenas.sweep(Scope::Young, false, 0, &mut |_| {});
 
         let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; 2];
@@ -1794,7 +1843,7 @@ mod tests {
             .collect();
         arenas.publish(&mut cursor);
         for slot in slots.iter().step_by(2) {
-            arenas.mark(slot.addr().get(), Mark::Minor);
+            arenas.mark(slot.addr().get(), Mark::Minor, false);
         }
         arenas.sweep(Scope::Young, false, 0, &mut |_| {});
 

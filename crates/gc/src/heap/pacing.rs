@@ -5,12 +5,11 @@ use core::time::Duration;
 use crate::arena::Census;
 
 pub(super) const DEFAULT_BUDGET: usize = 2 << 20;
-/// The nursery ceiling of a heap whose live size no major has measured, or whose live heap is
-/// under four times it; past that, a quarter of the live heap. The nursery's unswept garbage
-/// is part of the footprint (`heapUsed`), so a small program keeps a small one. It is still
-/// past the lifetime of a render loop's per-frame data: at 4 MiB, minors promoted about 17%
-/// of a streaming TUI's allocation, and the majors that garbage paced landed in short
-/// interactive windows; at 6 MiB they mostly die young, for the same average `heapUsed`.
+/// Default ceiling before a major measures live heap size or sustained promotion churn.
+/// The nursery's unswept garbage is part of `heapUsed`: a small program keeps a small
+/// budget, but not a budget shorter than one render frame. A streaming TUI promoted about
+/// 17% of its allocation at 4 MiB; at 6 MiB most objects died young at the same average
+/// `heapUsed`.
 const SMALL_HEAP_CEILING: usize = 6 << 20;
 pub(super) const DEFAULT_MAX_BUDGET: usize = 64 << 20;
 /// Old bytes below which no major starts (unless the starting nursery is larger). Above it,
@@ -21,6 +20,9 @@ pub(super) const MAJOR_FLOOR: usize = 16 << 20;
 /// that end a startup floor ([`super::Heap::set_startup_major_floor`]).
 pub(super) const STARTUP_QUIET_MINORS: u32 = 16;
 const MINOR_TARGET: Duration = Duration::from_millis(12);
+/// Age fieldless arena survivors only when they are common: the 256K string ring kept
+/// 46–70% of candidates alive, but the 1K ring kept less than 1%, too few to replay owners.
+const AGING_SURVIVAL_DIVISOR: usize = 8;
 
 pub(super) struct Nursery {
     pub(super) bytes: usize,
@@ -30,6 +32,9 @@ pub(super) struct Nursery {
     /// Largest budget consistent with the latest byte-paced minor's measured pause.
     pause_ceiling: usize,
     promoted_since_major: usize,
+    fieldless_survivors: usize,
+    /// Whether recent byte-paced minors had enough fieldless survivors to age them.
+    pub(super) age_leaves: bool,
     /// Positive for consecutive high-survival samples, negative for low ones.
     streak: i8,
 }
@@ -43,6 +48,8 @@ impl Nursery {
             ceiling: maximum.min(SMALL_HEAP_CEILING).max(minimum),
             pause_ceiling: maximum.max(minimum),
             promoted_since_major: 0,
+            fieldless_survivors: 0,
+            age_leaves: false,
             streak: 0,
         }
     }
@@ -61,6 +68,21 @@ impl Nursery {
     /// heuristic, but the next major's old deaths still include these promotions.
     pub(super) const fn note_promotions(&mut self, promoted: usize) {
         self.promoted_since_major = self.promoted_since_major.saturating_add(promoted);
+    }
+
+    /// Accounts for fieldless arena objects that ordinary marking reached in this minor.
+    pub(super) const fn note_fieldless(&mut self, survivors: usize) {
+        self.fieldless_survivors += survivors;
+    }
+
+    /// Updates age eligibility on byte-paced minors; forced collections cannot train it.
+    pub(super) fn sample_aging(&mut self, candidates: usize, byte_paced: bool) {
+        let fieldless = core::mem::take(&mut self.fieldless_survivors);
+        if byte_paced && candidates != 0 {
+            // Hysteresis keeps a near-threshold workload from switching arms every minor.
+            let divisor = AGING_SURVIVAL_DIVISOR * if self.age_leaves { 2 } else { 1 };
+            self.age_leaves = fieldless >= candidates.div_ceil(divisor);
+        }
     }
 
     pub(super) fn after_minor(&mut self, census: &Census, costly: bool, pause: Duration) {
@@ -106,24 +128,35 @@ impl Nursery {
         }
     }
 
-    /// Use old deaths as a proxy for premature promotions, not deaths among the young
-    /// allocations made during marking. No per-object promotion epoch is needed.
-    pub(super) fn after_major(&mut self, freed_old_bytes: Option<usize>) {
+    /// Train on old deaths, not deaths among allocations made during marking. Holding
+    /// onto one more nursery can prevent promotion of the objects the major just freed.
+    pub(super) fn after_major(&mut self, sample: Option<&Census>) {
         let promoted = core::mem::take(&mut self.promoted_since_major);
-        if let Some(freed) = freed_old_bytes
-            && promoted != 0
-            && promoted >= self.bytes
-            && freed >= promoted.div_ceil(2)
-        {
+        let Some(census) = sample else { return };
+        let freed = census.freed_old_bytes;
+        // Raise the small-heap ceiling only after the collector has exhausted it and
+        // measured at least that much churn. A small nursery or a long-lived graph
+        // that just died is not itself a reason to raise the limit.
+        let churn = promoted.min(freed);
+        let credit = if self.bytes >= SMALL_HEAP_CEILING && churn >= SMALL_HEAP_CEILING {
+            churn
+        } else {
+            0
+        };
+        self.set_ceiling(census.bytes, credit);
+        if promoted >= self.bytes && freed >= promoted.div_ceil(2) {
             self.grow();
         }
     }
 
-    /// A large *surviving* heap can amortize longer nursery intervals. Never
-    /// use the high-water allocation count (spikes of short-lived objects), or
-    /// untraced external memory, as evidence that the live managed heap is large.
-    pub(super) fn set_live_heap(&mut self, live: usize) {
-        self.ceiling = SMALL_HEAP_CEILING.max(live / 4).min(self.maximum).max(self.minimum);
+    /// A large surviving heap or measured promotion churn can amortize longer nursery
+    /// intervals. Spikes in allocations or external memory are not evidence of either.
+    fn set_ceiling(&mut self, live: usize, churn: usize) {
+        self.ceiling = SMALL_HEAP_CEILING
+            .saturating_add(churn)
+            .max(live / 4)
+            .min(self.maximum)
+            .max(self.minimum);
         self.bytes = self.bytes.min(self.ceiling);
     }
 
@@ -139,7 +172,7 @@ mod tests {
 
     fn adaptive() -> Nursery {
         let mut nursery = Nursery::new(DEFAULT_BUDGET, DEFAULT_MAX_BUDGET);
-        nursery.set_live_heap(DEFAULT_MAX_BUDGET * 4);
+        nursery.set_ceiling(DEFAULT_MAX_BUDGET * 4, 0);
         nursery
     }
 
@@ -148,15 +181,66 @@ mod tests {
         let mut nursery = Nursery::new(DEFAULT_BUDGET, DEFAULT_MAX_BUDGET);
         for _ in 0..8 { nursery.grow(); }
         assert_eq!(nursery.bytes, super::SMALL_HEAP_CEILING, "no major measured the live heap");
-        nursery.set_live_heap(32 << 20);
+        nursery.set_ceiling(32 << 20, 0);
         for _ in 0..8 { nursery.grow(); }
         assert_eq!(nursery.bytes, 8 << 20, "a quarter of the live heap");
-        nursery.set_live_heap(128 << 20);
+        nursery.set_ceiling(128 << 20, 0);
         nursery.grow();
         nursery.grow();
         assert_eq!(nursery.bytes, 32 << 20);
-        nursery.set_live_heap(12 << 20);
+        nursery.set_ceiling(12 << 20, 0);
         assert_eq!(nursery.bytes, super::SMALL_HEAP_CEILING);
+    }
+
+    #[test]
+    fn aging_requires_a_byte_paced_sample_with_many_fieldless_survivors() {
+        let mut nursery = adaptive();
+        nursery.note_fieldless(120);
+        nursery.sample_aging(120, false);
+        nursery.sample_aging(120, true);
+        assert!(!nursery.age_leaves, "forced collections cannot enable aging");
+        nursery.note_fieldless(14);
+        nursery.sample_aging(120, true);
+        assert!(!nursery.age_leaves);
+        nursery.note_fieldless(15);
+        nursery.sample_aging(120, true);
+        assert!(nursery.age_leaves);
+        nursery.note_fieldless(8);
+        nursery.sample_aging(120, true);
+        assert!(nursery.age_leaves, "avoid flapping near the activation threshold");
+        nursery.note_fieldless(7);
+        nursery.sample_aging(120, true);
+        assert!(!nursery.age_leaves, "stop when the survivor pressure ends");
+    }
+
+    fn major_sample(nursery: &mut Nursery, freed: usize) {
+        nursery.after_major(Some(&Census {
+            bytes: DEFAULT_MAX_BUDGET * 4,
+            freed_old_bytes: freed,
+            ..Census::default()
+        }));
+    }
+
+    #[test]
+    fn old_churn_funds_a_larger_nursery_until_it_stops() {
+        let mut nursery = Nursery::new(DEFAULT_BUDGET, DEFAULT_MAX_BUDGET);
+        let cap = super::SMALL_HEAP_CEILING;
+        let census = Census {
+            bytes: 12 << 20,
+            freed_old_bytes: 2 * cap,
+            ..Census::default()
+        };
+        nursery.note_promotions(2 * cap);
+        nursery.after_major(Some(&census));
+        nursery.grow();
+        nursery.grow();
+        nursery.grow();
+        assert_eq!(nursery.bytes, cap, "a small nursery earns no credit");
+        nursery.note_promotions(2 * cap);
+        nursery.after_major(Some(&census));
+        assert_eq!(nursery.bytes, 2 * cap);
+        nursery.after_major(Some(&census));
+        assert_eq!(nursery.bytes, cap, "old deaths alone do not justify growth");
     }
 
     fn sample(nursery: &mut Nursery, promoted: usize, rescued: usize, freed: usize) {
@@ -174,7 +258,7 @@ mod tests {
         let mut nursery = adaptive();
         nursery.note_promotions(DEFAULT_BUDGET);
         assert_eq!(nursery.bytes, DEFAULT_BUDGET);
-        nursery.after_major(Some(DEFAULT_BUDGET));
+        major_sample(&mut nursery, DEFAULT_BUDGET);
         assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
     }
 
@@ -245,7 +329,8 @@ mod tests {
         nursery.after_minor(&census, true, super::MINOR_TARGET * 2);
         assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
         nursery.note_promotions(nursery.bytes);
-        nursery.after_major(Some(nursery.bytes));
+        let promoted = nursery.bytes;
+        major_sample(&mut nursery, promoted);
         assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET, "major cannot undo the pause limit");
         nursery.after_minor(&census, true, super::MINOR_TARGET);
         nursery.after_minor(&census, true, super::MINOR_TARGET);
@@ -280,20 +365,20 @@ mod tests {
     fn majors_only_grow_on_substantial_old_deaths_since_the_previous_major() {
         let mut nursery = adaptive();
         sample(&mut nursery, DEFAULT_BUDGET - 1, 0, 0);
-        nursery.after_major(Some(DEFAULT_BUDGET));
+        major_sample(&mut nursery, DEFAULT_BUDGET);
         assert_eq!(nursery.bytes, DEFAULT_BUDGET, "too few promotions");
         sample(&mut nursery, DEFAULT_BUDGET, 0, 0);
         nursery.after_major(None);
-        nursery.after_major(Some(DEFAULT_BUDGET));
+        major_sample(&mut nursery, DEFAULT_BUDGET);
         assert_eq!(
             nursery.bytes, DEFAULT_BUDGET,
             "forced sweep reset the sample"
         );
         sample(&mut nursery, DEFAULT_BUDGET, 0, 0);
-        nursery.after_major(Some(DEFAULT_BUDGET / 2 - 1));
+        major_sample(&mut nursery, DEFAULT_BUDGET / 2 - 1);
         assert_eq!(nursery.bytes, DEFAULT_BUDGET, "mostly retained promotions");
         sample(&mut nursery, DEFAULT_BUDGET, 0, 0);
-        nursery.after_major(Some(DEFAULT_BUDGET / 2));
+        major_sample(&mut nursery, DEFAULT_BUDGET / 2);
         assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
     }
 }

@@ -259,6 +259,7 @@ pub struct Heap {
     remembered: RefCell<Vec<NonNull<GcHeader>>>,
     /// Partial writes on old, watched owners; a whole-owner barrier supersedes these cards.
     cards: RefCell<cards::DirtyCards>,
+    card_cache_base: Cell<*const u64>,
     /// Set while a major marking cycle is in progress.
     marking: bool,
     stack_base: StackBase,
@@ -332,15 +333,17 @@ pub struct Heap {
     /// it lapses with the first collection.
     startup_nursery: usize,
     /// Objects and bytes in `stats.live_*` last counted as young survivors: those only a
-    /// finalizer rescue reached, and the large leaf objects a minor keeps young once.
+    /// finalizer rescue reached, and the leaf objects a minor keeps young once.
     rescued: (usize, usize),
-    /// The large leaf objects the minor in progress keeps young once (`LargeObjects::mark`).
+    /// Explicit measurement override for adaptive arena survivor aging.
+    arena_aging: Option<bool>,
+    /// The ordinary survivors the minor in progress keeps young.
     kept: Vec<NonNull<GcHeader>>,
-    /// The objects the minor in progress promotes while it may keep large leaf objects
+    /// The objects the minor in progress promotes while it may keep objects
     /// young: the next minor rescans them if it does (`Heap::minor`).
     carried: Vec<NonNull<GcHeader>>,
     /// Old objects the next minor rescans, as it does remembered ones, because the last
-    /// minor kept a large leaf young: what it promoted or rescanned. They keep `WATCH`.
+    /// minor kept an object young: what it promoted or rescanned. They keep `WATCH`.
     /// Only old objects, which only a major frees; its sweep empties the list.
     held: Vec<NonNull<GcHeader>>,
     /// Bytes of large objects without references and of external memory the last major
@@ -392,6 +395,7 @@ impl Heap {
             tracer: Tracer::new(),
             remembered: RefCell::new(Vec::new()),
             cards: RefCell::default(),
+            card_cache_base: Cell::new(core::ptr::null()),
             marking: false,
             stack_base: StackBase::default(),
             native_floor: None,
@@ -423,6 +427,11 @@ impl Heap {
             quiet_minors: 0,
             startup_nursery: 0,
             rescued: (0, 0),
+            arena_aging: match std::env::var("X2_MINOR_AGING").as_deref() {
+                Ok("leaves") => Some(true),
+                Ok("off") => Some(false),
+                _ => None,
+            },
             kept: Vec::new(),
             carried: Vec::new(),
             held: Vec::new(),

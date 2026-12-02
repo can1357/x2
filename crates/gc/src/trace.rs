@@ -150,8 +150,8 @@ pub struct Tracer {
     /// Last immutable shared owner reported during one uninterrupted mark walk.
     shared_owner: Option<NonNull<GcHeader>>,
     dedup_shared_owners: bool,
-    /// Young large objects a minor's root source reported other than as stable roots
-    /// (`Roots::stable_values`): they promote even if the minor keeps fresh leaves young.
+    /// Young leaves reported through roots not guaranteed to repeat (`Roots::stable_values`):
+    /// they promote on this minor so their source may stop reporting them.
     pins: Vec<NonNull<GcHeader>>,
 }
 
@@ -499,7 +499,7 @@ impl Tracer {
         &self.pending
     }
 
-    /// Notes a young large object a root source reported as an ordinary root.
+    /// Pins an aging candidate reported through an ordinary root so this minor promotes it.
     pub(crate) fn pin(&mut self, object: NonNull<GcHeader>) {
         self.pins.push(object);
     }

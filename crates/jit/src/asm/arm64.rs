@@ -3917,17 +3917,18 @@ fn reverse_list(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
 /// The hot path tests the watch bit; the conditional call is emitted below the entry.
 fn barrier(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     let call = cx.barrier_call(ins)?;
+    let cache = call.index.and_then(|_| cx.card_cache_address());
     let end = cx.be.e.addr();
     let branch = cold_test(&mut cx.be, 0)?;
-    let offset = i64::from(Field::HdrGc.offset());
     cx.be.emit(enc::ldst(
         IntMem::Ldrb,
         TMP,
-        Addr::Scaled(gpr(call.owner), offset),
+        Addr::Scaled(gpr(call.owner), i64::from(Field::HdrGc.offset())),
     ))?;
-    defer_call(cx, ColdHelper::Barrier(call), branch, end);
+    defer_call(cx, ColdHelper::Barrier(call, cache), branch, end);
     Ok(())
 }
+
 
 /// `PROF` (`--cpu-prof`): with the sampler's request pending (`POLL_CPU_PROFILE`), calls
 /// [`crate::trace::sample`] for the instruction's site in an out-of-line stub.
@@ -3956,7 +3957,7 @@ fn cold_test(be: &mut Arm64<'_>, bit: u32) -> Result<usize, AsmError> {
 }
 
 enum ColdHelper {
-    Barrier(BarrierCall),
+    Barrier(BarrierCall, Option<usize>),
     Profile(usize),
 }
 
@@ -3984,13 +3985,13 @@ impl ColdCall {
         let bytes = (8 * live.len()).next_multiple_of(16);
         be.e.b(self.join).map_err(asm_error)?;
         cold_frame(be, live, bytes, false)?;
-        let value = match self.helper {
-            ColdHelper::Barrier(call) => {
+        let (value, cache) = match self.helper {
+            ColdHelper::Barrier(call, cache) => {
                 be.call_addr(call.addr)?;
                 call.arguments::<Arm64<'_>>(TMP.code() as Reg, |dst, src| {
                     be.emit_quietly(enc::mov(Width::X, gpr(dst), gpr(src)));
                 });
-                call.value
+                (call.value, cache.zip(call.index).map(|(base, index)| (base, call.owner, index)))
             }
             ColdHelper::Profile(site) => {
                 let helper: crate::trace::SampleFn = crate::trace::sample;
@@ -3999,24 +4000,63 @@ impl ColdCall {
                 be.imm(gpr(args[2]), site as u64)?;
                 be.emit(enc::mov(Width::X, gpr(args[1]), BASE))?;
                 be.emit(enc::mov(Width::X, gpr(args[0]), TH))?;
-                None
+                (None, None)
             }
         };
         cold_frame(be, live, bytes, true)?;
+        if let Some((base, owner, index)) = cache {
+            dirty_card_test(be, base, gpr(owner), gpr(index), self.join)?;
+        }
         if let Some(value) = value {
             // The watched owner still needs no barrier for an immediate RHS.
             // Return without opening the temporary stack window.
-            let invoke = be.e.addr();
-            if target::bcond_reaches(invoke.wrapping_sub(4), self.join) {
-                be.e.b_cond(Cond::Lo, self.join).map_err(asm_error)?;
-            } else {
-                be.e.b(self.join).map_err(asm_error)?;
-                be.e.b_cond(Cond::Hs, invoke).map_err(asm_error)?;
-            }
+            branch_to_join(be, Cond::Lo, Cond::Hs, self.join)?;
             be.emit(enc::cmp(Width::X, gpr(value), TMP, Shift::Lsl, 0))?;
             be.imm(TMP, abi::Value::HEAP_MIN)?;
         }
         be.patch_cold(self.branch)
+    }
+}
+
+/// Only watched owners reach this native test; a tag hit skips the call frame altogether.
+fn dirty_card_test(
+    be: &mut Arm64<'_>,
+    base: usize,
+    owner: Gpr,
+    index: Gpr,
+    join: u64,
+) -> Result<(), AsmError> {
+    use gc::Heap;
+
+    let miss = be.e.addr();
+    let shift = Heap::CARD_SHIFT as u32;
+    branch_to_join(be, Cond::Eq, Cond::Ne, join)?;
+    be.emit(enc::cmp(Width::X, TMP, TMP2, Shift::Lsl, 0))?;
+    be.emit(enc::logical_reg(Logic::Orr, Width::X, TMP2, TMP2, index, Shift::Lsr, shift))?;
+    be.emit(enc::shift_imm(Shift::Lsl, Width::X, TMP2, owner, Heap::CARD_OWNER_SHIFT))?;
+    be.emit(enc::ldst(IntMem::LdrX, TMP, Addr::Index(TMP2, TMP, enc::IndexExt::Lsl, true)))?;
+    be.emit(enc::logical_imm(Logic::And, Width::X, TMP, TMP, Heap::CARD_CACHE_MASK as u64))?;
+    be.emit(enc::add_shifted(AddSub::Add, Width::X, TMP, TMP, index, Shift::Lsr, shift))?;
+    be.emit(enc::shift_imm(Shift::Lsr, Width::X, TMP, owner, 4))?;
+    be.e.cbz(false, Width::X, TMP2, miss).map_err(asm_error)?;
+    be.emit(enc::ldst(IntMem::LdrX, TMP2, Addr::Scaled(TMP2, 0)))?;
+    be.imm(TMP2, base as u64)?;
+    be.e.cbz(true, Width::X, TMP, miss).map_err(asm_error)?;
+    be.emit(enc::shift_imm(Shift::Lsr, Width::X, TMP, index, Heap::CARD_INDEX_LIMIT.trailing_zeros()))
+}
+
+fn branch_to_join(
+    be: &mut Arm64<'_>,
+    hit: Cond,
+    miss: Cond,
+    join: u64,
+) -> Result<(), AsmError> {
+    let next = be.e.addr();
+    if target::bcond_reaches(next.wrapping_sub(4), join) {
+        be.e.b_cond(hit, join).map_err(asm_error)
+    } else {
+        be.e.b(join).map_err(asm_error)?;
+        be.e.b_cond(miss, next).map_err(asm_error)
     }
 }
 

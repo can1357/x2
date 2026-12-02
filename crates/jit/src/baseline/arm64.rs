@@ -317,9 +317,12 @@ impl Asm {
         self.put(a::cmp(W, X6, X7, Shift::Lsl, 0));
         self.b_cond(Cond::Ne, probe);
         self.ldr(X6, X1, JS_SLOT_PTR);
+        if store {
+            self.mem(IntMem::LdrW, X7, X1, JS_SLOT_ENTRY);
+        }
         self.bind(access);
         if store {
-            self.guard_element_store(X5, X3, probe);
+            self.guard_indexed_store(X5, X3, X7, probe);
             // A lazy import (generic Obj tag) must invalidate the receiver's guard.
             self.tag(X7, X3);
             self.cmp_tag(X7, HEAP_HI);
@@ -498,7 +501,7 @@ impl Asm {
         if store {
             self.mem(IntMem::Ldrb, X8, X5, LIST_SORTING);
             self.cbz(true, W, X8, probe);
-            self.guard_element_store(X5, X4, probe);
+            self.guard_indexed_store(X5, X4, X6, probe);
             self.put(a::ldst(IntMem::StrX, X4, at));
         } else {
             self.put(a::ldst(IntMem::LdrX, X0, at));
@@ -830,6 +833,32 @@ impl Asm {
         self.imm(X16, Value::HEAP_MIN);
         self.put(a::cmp(X, value, X16, Shift::Lsl, 0));
         self.b_cond(Cond::Hs, slow);
+        self.bind(store);
+    }
+
+    /// A dirty indexed slot is already covered even while its owner is watched.
+    fn guard_indexed_store(&mut self, owner: Gpr, value: Gpr, index: Gpr, slow: Label) {
+        use gc::Heap;
+
+        let store = self.label();
+        self.mem(IntMem::Ldrb, X9, owner, HDR_GC);
+        self.tbz(false, X9, 0, store);
+        self.imm(X16, Value::HEAP_MIN);
+        self.put(a::cmp(X, value, X16, Shift::Lsl, 0));
+        self.b_cond(Cond::Lo, store);
+        self.put(a::shift_imm(Shift::Lsr, X, X9, index, Heap::CARD_INDEX_LIMIT.trailing_zeros()));
+        self.cbz(true, X, X9, slow);
+        self.ldr(X16, SHARED, SHARED_CARD_CACHE);
+        self.ldr(X16, X16, 0);
+        self.cbz(false, X, X16, slow);
+        self.put(a::shift_imm(Shift::Lsr, X, X9, owner, 4));
+        self.put(a::add_shifted(AddSub::Add, X, X9, X9, index, Shift::Lsr, Heap::CARD_SHIFT as u32));
+        self.put(a::logical_imm(Logic::And, X, X9, X9, Heap::CARD_CACHE_MASK as u64));
+        self.put(a::ldst(IntMem::LdrX, X9, Addr::Index(X16, X9, IndexExt::Lsl, true)));
+        self.put(a::shift_imm(Shift::Lsl, X, X16, owner, Heap::CARD_OWNER_SHIFT));
+        self.put(a::logical_reg(Logic::Orr, X, X16, X16, index, Shift::Lsr, Heap::CARD_SHIFT as u32));
+        self.put(a::cmp(X, X9, X16, Shift::Lsl, 0));
+        self.b_cond(Cond::Ne, slow);
         self.bind(store);
     }
 
@@ -5075,7 +5104,7 @@ impl Compiler<'_, '_> {
         self.asm.mem(IntMem::Ldrb, X9, X5, LIST_SORTING);
         self.asm.cbz(true, W, X9, slow);
         self.asm.ldr(X10, BASE, ins.a() as i64 * 8);
-        self.asm.guard_element_store(X5, X10, slow);
+        self.asm.guard_indexed_store(X5, X10, X3, slow);
         self.asm.put(a::ldst(
             IntMem::StrX,
             X10,
@@ -5155,7 +5184,7 @@ impl Compiler<'_, '_> {
         self.asm.put(a::cmp(X, X4, X5, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Hs, grow);
         self.asm.ldr(X6, X3, LIST_ITEMS);
-        self.asm.guard_element_store(X3, X7, slow);
+        self.asm.guard_indexed_store(X3, X7, X4, slow);
         self.asm.put(a::ldst(
             IntMem::StrX,
             X7,
@@ -6577,7 +6606,7 @@ impl Compiler<'_, '_> {
                 self.asm.put(a::shift_imm(Shift::Lsr, X, X5, X6, 32));
                 self.asm.cbz(true, X, X5, rust);
                 self.asm.ldr(X7, BASE, arg);
-                self.asm.guard_element_store(X2, X7, rust);
+                self.asm.guard_indexed_store(X2, X7, X4, rust);
                 self.asm.ldr(X8, X2, LIST_ITEMS);
                 self.asm.put(a::ldst(IntMem::StrX, X7, Addr::Index(X8, X4, IndexExt::Lsl, true)));
                 self.asm.str(X6, X2, LIST_LEN);

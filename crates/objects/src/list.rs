@@ -364,11 +364,21 @@ pub unsafe fn items_slice(list: &Gc<List>) -> &[Value] {
     unsafe { core::slice::from_raw_parts(list.items.get(), length) }
 }
 
-/// Barrier for one item; on append `extent` includes the slot being published.
+/// Records the heap value written by a compiled indexed store, whether or not length is published.
 #[inline(always)]
-fn barrier_item(rt: &Rt, list: Gc<List>, extent: usize, index: usize, value: Value) {
+pub fn barrier_at(rt: &Rt, list: Gc<List>, index: usize) {
+    barrier_range(rt, list, index..index + 1);
+}
+
+#[inline(always)]
+fn barrier_range(rt: &Rt, list: Gc<List>, slots: Range<usize>) {
+    rt.barrier_cached(list, len(list).max(slots.end), slots);
+}
+
+#[inline(always)]
+fn barrier_item(rt: &Rt, list: Gc<List>, index: usize, value: Value) {
     if value.is_heap() {
-        rt.barrier_range(list, extent, index..index + 1);
+        barrier_at(rt, list, index);
     }
 }
 
@@ -386,7 +396,7 @@ fn copy_needs_barrier(list: Gc<List>, slots: Range<usize>) -> bool {
 /// Barrier for a copy or permutation. A moved reference may lie outside its original card.
 fn barrier_items(rt: &Rt, list: Gc<List>, slots: Range<usize>) {
     if copy_needs_barrier(list, slots.clone()) {
-        rt.barrier_range(list, len(list), slots);
+        barrier_range(rt, list, slots);
     }
 }
 
@@ -514,7 +524,7 @@ pub fn resize_filled(rt: &mut Rt, list: Gc<List>, length: usize, value: Value) -
     unsafe { core::slice::from_raw_parts_mut(list.items.get().add(old), length - old) }.fill(value);
     list.len.set(length);
     if value.is_heap() {
-        rt.barrier_range(list, length, old..length);
+        barrier_range(rt, list, old..length);
     }
     changed(list);
     Ok(())
@@ -543,7 +553,7 @@ pub fn index_for(list: Gc<List>, index: Value) -> Option<usize> {
 #[inline(always)]
 pub unsafe fn set_item_unchecked(rt: &Rt, list: Gc<List>, index: usize, value: Value) {
     holes::publish(list, index);
-    barrier_item(rt, list, len(list), index, value);
+    barrier_item(rt, list, index, value);
     // SAFETY: `index` is below the current initialised length (caller contract).
     unsafe { list.items.get().add(index).write(value) };
     changed(list);
@@ -555,8 +565,8 @@ pub unsafe fn set_item_unchecked(rt: &Rt, list: Gc<List>, index: usize, value: V
 ///
 /// # Safety
 /// `index < len(list)` (for example from [`index_for`] with no call in between), and the
-/// store needs no barrier: `value` is not a heap reference or `list`'s header lacks `WATCH`
-/// (`Heap::needs_barrier`), with nothing run since that test.
+/// store needs no barrier (the caller has tested [`Rt::needs_indexed_barrier`]), with
+/// nothing run since that test.
 #[inline(always)]
 pub unsafe fn set_item_unwatched(list: Gc<List>, index: usize, value: Value) {
     holes::publish(list, index);
@@ -714,7 +724,7 @@ fn append_within_capacity(rt: &Rt, list: Gc<List>, value: Value) -> bool {
     if length >= list.cap.get() || list.sorting.get() {
         return false;
     }
-    barrier_item(rt, list, length + 1, length, value);
+    barrier_item(rt, list, length, value);
     // SAFETY: `length < cap`, so the slot lies in the current storage (a nonzero capacity
     // always has storage); nothing runs between reading the length and the store.
     unsafe { list.items.get().add(length).write(value) };
@@ -745,7 +755,7 @@ fn append_growing(rt: &mut Rt, list: Gc<List>, value: Value) -> PyResult<()> {
     // SAFETY: reserve provided the slot, and no Python ran between length and store.
     unsafe { list.items.get().add(length).write(value) };
     list.len.set(required);
-    barrier_item(rt, list, required, length, value);
+    barrier_item(rt, list, length, value);
     changed(list);
     Ok(())
 }
@@ -1220,7 +1230,6 @@ unsafe fn assign_stride<const SPARSE: bool, const WATCHED: bool>(
     values: &[Value],
 ) {
     let items = list.items.get();
-    let extent = len(list);
     for &value in values {
         let slot = index as usize;
         if SPARSE {
@@ -1229,7 +1238,7 @@ unsafe fn assign_stride<const SPARSE: bool, const WATCHED: bool>(
         // SAFETY: caller contract.
         unsafe { items.add(slot).write(value) };
         if WATCHED {
-            barrier_item(rt, list, extent, slot, value);
+            barrier_item(rt, list, slot, value);
         }
         index = index.wrapping_add(step);
     }
@@ -1534,7 +1543,7 @@ fn repeat_count(rt: &mut Rt, list: Gc<List>, count: isize) -> PyResult<()> {
     if total != old {
         // All appended runs have the same contents: inspect just the first one.
         if copy_needs_barrier(list, old..2 * old) {
-            rt.barrier_range(list, total, old..total);
+            barrier_range(rt, list, old..total);
         }
         changed(list);
     }

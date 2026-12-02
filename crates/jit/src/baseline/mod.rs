@@ -141,6 +141,8 @@ pub struct Shared {
     /// and leaves the second (lazily loaded names) to the leaf. Both live as long as the
     /// runtime, and objects never move.
     pub js_in_words: [Cell<u64>; 2],
+    /// The stable address of this runtime's nullable GC card-cache base.
+    card_cache: *const *const u64,
 }
 
 /// Whether `--baseline-stress` sends this step to the interpreter.
@@ -833,6 +835,10 @@ impl Tier {
                 running: Cell::new(0),
                 typeof_words: core::array::from_fn(|_| Cell::new(0)),
                 js_in_words: [Cell::new(0), Cell::new(0)],
+                card_cache: core::ptr::from_ref(vm.rt.heap())
+                    .cast::<u8>()
+                    .wrapping_add(gc::Heap::CARD_CACHE_OFFSET)
+                    .cast(),
                 trace_entries: Cell::new(0),
                 flush_pending: Cell::new(false),
                 stress: config.baseline_stress,

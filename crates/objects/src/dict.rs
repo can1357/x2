@@ -1013,7 +1013,7 @@ fn append_entry(rt: &Rt, dict: Gc<Dict>, slot: usize, entry: Entry) {
     table.used.set(table.used.get() + 1);
     table.usable.set(table.usable.get() - 1);
     if entry.key.is_heap() || entry.value.is_heap() {
-        rt.barrier_range(dict, end, index..end);
+        barrier_at(rt, dict, index);
     }
     dict.appended(rt);
 }
@@ -1726,7 +1726,7 @@ fn move_entry(
         // SAFETY: the probe that found `entry` supplied a slot of this index allocation.
         unsafe { index::store(table.indices.get(), slot, index_width(table.slots.get()), destination) };
         if key.is_heap() || value.is_heap() {
-            rt.barrier_range(dict, table.entries_len.get(), destination..destination + 1);
+            barrier_at(rt, dict, destination);
         }
         dict.changed(rt);
         return Ok(true);
@@ -1760,7 +1760,7 @@ fn move_entry(
         dict.write_entry(entry, HOLE);
         dict.set_bucket(slot, destination);
         if old.key.is_heap() || old.value.is_heap() {
-            rt.barrier_range(dict, dict.entries_len(), destination..destination + 1);
+            barrier_at(rt, dict, destination);
         }
         dict.changed(rt);
     } else {
@@ -2133,6 +2133,12 @@ fn entry_value(dict: Gc<Dict>, index: usize) -> Value {
     unsafe { dict.value_ptr(index).read() }
 }
 
+/// Records a new heap edge at a dict's physical entry index, including compiled stores.
+#[inline(always)]
+pub fn barrier_at(rt: &Rt, dict: Gc<Dict>, index: usize) {
+    rt.barrier_cached(dict, dict.entries_len(), index..index + 1);
+}
+
 #[inline]
 fn set_entry_value(rt: &Rt, dict: Gc<Dict>, index: usize, value: Value) {
     if crate::runtime::is_lazy_import(value) {
@@ -2147,7 +2153,7 @@ fn set_entry_value(rt: &Rt, dict: Gc<Dict>, index: usize, value: Value) {
         // SAFETY: the owner exclusively owns the slot; no references into its buffer escape.
         unsafe { slot.write(value) };
         if value.is_heap() {
-            rt.barrier_range(dict, dict.entries_len(), index..index + 1);
+            barrier_at(rt, dict, index);
         }
     }
 }
@@ -2467,8 +2473,8 @@ pub fn identical_entry(dict: Gc<Dict>, index: u32, name: Value) -> Option<Value>
 /// Replaces a guarded entry without a GC write barrier or lazy-import invalidation.
 ///
 /// # Safety
-/// The conditions of [`set_value_at`] must hold. `dict` must be unwatched, `value` must not
-/// be a lazy import, and either `value` is immediate or the dict's GC barrier is unarmed.
+/// The conditions of [`set_value_at`] must hold. `value` is not a lazy import, and this
+/// indexed store needs no barrier (the caller has tested [`Rt::needs_indexed_barrier`]).
 #[inline(always)]
 pub unsafe fn set_value_at_unwatched(dict: Gc<Dict>, index: u32, value: Value) {
     // SAFETY: the guard in the caller identifies the live value slot, with exclusive writes.
@@ -2700,7 +2706,7 @@ impl<'a> PlainTable<'a> {
         table.used.set(table.used.get() + 1);
         table.usable.set(usable - 1);
         if entry.key.is_heap() || entry.value.is_heap() {
-            rt.barrier_range(dict, index + 1, index..index + 1);
+            barrier_at(rt, dict, index);
         }
         // `Dict::changed` of a plain table: no watcher, metadata or JIT mark to report to.
         table.mutations.set(table.mutations.get().wrapping_add(1));

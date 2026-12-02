@@ -3784,7 +3784,17 @@ fn reverse_list(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
 fn barrier(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     let call = cx.barrier_call(ins)?;
     let gc = Mem::base(gpr(call.owner), Field::HdrGc.offset() as i32);
-    defer_call(cx, ColdHelper::Barrier(call));
+    let cache = if let (Some(index), Some(base)) = (call.index, cx.card_cache_address()) {
+        let mut allow = GPRS.without(call.owner).without(index);
+        if let Some(value) = call.value {
+            allow = allow.without(value);
+        }
+        let work = gpr(cx.scratch(allow)?);
+        Some((base, work))
+    } else {
+        None
+    };
+    defer_call(cx, ColdHelper::Barrier(call, cache));
     cx.be.e.test_mi8(gc, 1);
     Ok(())
 }
@@ -3821,7 +3831,7 @@ impl ColdLive {
 }
 
 enum ColdHelper {
-    Barrier(BarrierCall),
+    Barrier(BarrierCall, Option<(usize, Gpr)>),
     Profile(usize),
 }
 
@@ -3849,13 +3859,13 @@ impl ColdCall {
             be.e.alu_ri(Alu::Add, Width::W64, SP, bytes);
             save_restore(&mut be.e, live, false);
         }
-        let value = match self.helper {
-            ColdHelper::Barrier(call) => {
+        let (value, cache) = match self.helper {
+            ColdHelper::Barrier(call, cache) => {
                 be.call_addr(call.addr)?;
                 call.arguments::<X64<'_>>(TMP.code(), |dst, src| {
                     be.e.mov_rr(Width::W64, gpr(dst), gpr(src));
                 });
-                call.value
+                (call.value, cache.zip(call.index).map(|(cache, index)| (cache, call.owner, index)))
             }
             ColdHelper::Profile(site) => {
                 let helper: crate::trace::SampleFn = crate::trace::sample;
@@ -3864,12 +3874,15 @@ impl ColdCall {
                 be.e.load_imm(gpr(args[2]), site as u64, false);
                 be.e.mov_rr(Width::W64, gpr(args[1]), BASE);
                 be.e.mov_rr(Width::W64, gpr(args[0]), TH);
-                None
+                (None, None)
             }
         };
         if bytes != 0 {
             save_restore(&mut be.e, live, true);
             be.e.alu_ri(Alu::Sub, Width::W64, SP, bytes);
+        }
+        if let Some(((base, work), owner, index)) = cache {
+            dirty_card_test(&mut be.e, base, gpr(owner), gpr(index), work, self.join)?;
         }
         if let Some(value) = value {
             // Even a watched owner needs no indexed barrier for an immediate RHS.
@@ -3880,6 +3893,38 @@ impl ColdCall {
         }
         be.e.fix(self.branch, be.e.addr()).map_err(asm_error)
     }
+}
+
+/// Test the exact packed card tag on the watched path, before saving call registers.
+fn dirty_card_test(
+    e: &mut Emitter<'_>,
+    base: usize,
+    owner: Gpr,
+    index: Gpr,
+    work: Gpr,
+    join: u64,
+) -> Result<(), AsmError> {
+    use gc::Heap;
+
+    let miss = e.addr();
+    let shift = Heap::CARD_SHIFT as u8;
+    e.jcc(Cond::E, join).map_err(asm_error)?;
+    e.alu_rr(Alu::Cmp, Width::W64, TMP, owner);
+    e.shift_ri(Shift::Ror, Width::W64, TMP, Heap::CARD_OWNER_SHIFT as u8);
+    e.alu_rr(Alu::Xor, Width::W64, TMP, work);
+    e.shift_ri(Shift::Shr, Width::W64, work, shift);
+    e.mov_rr(Width::W64, work, index);
+    e.mov_rm(Width::W64, TMP, Mem::indexed(TMP, work, Scale::S8, 0).expect("GPR index"));
+    e.alu_ri(Alu::And, Width::W32, work, Heap::CARD_CACHE_MASK as i32);
+    e.shift_ri(Shift::Shr, Width::W64, work, shift);
+    e.lea(Width::W64, work, Mem::indexed(index, owner, Scale::S8, 0).expect("GPR index"));
+    e.jcc(Cond::E, miss).map_err(asm_error)?;
+    e.test_rr(Width::W64, TMP, TMP);
+    e.mov_rm(Width::W64, TMP, Mem::base(TMP, 0));
+    e.load_imm(TMP, base as u64, false);
+    e.jcc(Cond::Ae, miss).map_err(asm_error)?;
+    e.alu_ri(Alu::Cmp, Width::W64, index, Heap::CARD_INDEX_LIMIT as i32);
+    Ok(())
 }
 
 /// Stores (`save`) or loads the registers `live` at `[rsp + 8 * i]`.

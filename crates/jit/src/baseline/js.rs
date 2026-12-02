@@ -20,13 +20,21 @@ pub(super) struct Site {
     pub(super) shape: Cell<u32>,
     pub(super) index: Cell<u32>,
     pub(super) version: Cell<u32>,
+    /// Physical entry index paired with `version`, not with the projected shape.
+    pub(super) entry: Cell<u32>,
     pub(super) ptr: Cell<*const Value>,
 }
 
 impl Site {
-    pub(super) fn new(site: &AttrCache) -> Self {
-        Self { interpreter: site, shape: Cell::new(0), index: Cell::new(0),
-            version: Cell::new(0), ptr: Cell::new(core::ptr::null()) }
+    pub(super) const fn new(site: &AttrCache) -> Self {
+        Self {
+            interpreter: site,
+            shape: Cell::new(0),
+            index: Cell::new(0),
+            version: Cell::new(0),
+            entry: Cell::new(0),
+            ptr: Cell::new(core::ptr::null()),
+        }
     }
 
     fn cache(&self) -> &AttrCache {
@@ -187,6 +195,7 @@ fn train_slot(rt: &mut Rt, slot: &Site, map: Gc<Dict>) -> Option<Value> {
         slot.index.set(index);
     } else if let version @ 1.. = dict::keys_version(rt, map) {
         slot.version.set(version);
+        slot.entry.set(index);
         // SAFETY: a just-probed live slot in this version's storage.
         slot.ptr.set(unsafe { dict::value_slot(map, index) });
     }

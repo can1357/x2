@@ -1955,6 +1955,12 @@ impl<B: Backend> Asm<'_, B> {
         })
     }
 
+    /// Address of the cache base pointer, on a trace tied to an installed runtime heap.
+    fn card_cache_address(&self) -> Option<usize> {
+        let heap = self.input.alloc?.heap;
+        (!heap.is_null()).then(|| heap.addr() + gc::Heap::CARD_CACHE_OFFSET)
+    }
+
     /// The noncollecting helper used by this barrier, without allocating its operands.
     fn barrier_helper(&self, ins: IrIns) -> Result<usize, AsmError> {
         let (id, name) = if ins.op() == IrOp::ABAR {

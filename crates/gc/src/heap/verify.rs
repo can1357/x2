@@ -180,7 +180,11 @@ impl Heap {
         // During a major cycle, objects become `OLD` when marked and old at the sweep.
         let age_agrees = flagged_old == old || (self.marking && flagged_old && marked);
         let watch_agrees = flags.contains(GcFlags::WATCH) == (flagged_old && !remembered);
-        if !age_agrees || !watch_agrees || remembered != sets.remembered.contains(&object) {
+        if !age_agrees
+            || !watch_agrees
+            || (flagged_old && flags.contains(GcFlags::AGED))
+            || remembered != sets.remembered.contains(&object)
+        {
             return Err(VerifyError::BadFlags {
                 object: addr,
                 flags: flags.bits(),

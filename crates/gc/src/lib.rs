@@ -10,11 +10,18 @@
 //! global heap. Per-kind behaviour (tracing, size, release of
 //! out-of-line memory) is registered by the `objects` crate as [`KindOps`].
 //!
-//! Collection is generational and in place: minor collections free young objects and promote
-//! the survivors, using a remembered set that [`Heap::barrier`] (an inline `WATCH` test on
-//! the owner's header) maintains; major collections mark incrementally in slices and finish
-//! stop-the-world. Collection runs only from the allocation slow path (nursery or object
-//! threshold, every allocation in stress mode, never while automatic collection is disabled
+//! Collection is generational and in place: minors free young garbage, normally promoting
+//! survivors. A minor can give leaf objects one more collection to die young: this includes
+//! some large leaves and, adaptively, certified fieldless arena objects. A byte-paced minor
+//! enables arena aging at one eighth fieldless survivors among young candidates, and disables
+//! it below one sixteenth. This saves premature promotions when many leaves survive and avoids
+//! extra scanning when few do. [`abi::GcFlags::AGED`] records the first survival; promotion
+//! clears it. [`Heap::barrier`] maintains remembered edges to young objects across minors.
+//! Weak tables must revisit entries that stay young. Registered finalizers promote if reached
+//! by the ordinary walk; rescue of a newly dead finalizer does not advance its age.
+//! Major collections mark incrementally and finish stop-the-world. Collection runs only
+//! from the allocation slow path (nursery or object threshold, every allocation in stress
+//! mode, never while automatic collection is disabled
 //! except to avoid running out of memory) or from [`Heap::collect`]. Roots are the
 //! embedder's [`RootSource`] (value stack, globals, extra roots), a conservative scan of the
 //! native stack and callee-saved registers, the frozen objects and the finalizer queue; weak

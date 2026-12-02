@@ -31,7 +31,7 @@ use abi::{GcFlags, GcHeader, Value};
 
 use super::log::{Collection, perf_counter_ns};
 use super::{Heap, HeapStats, PAUSE_BUCKETS, update_flags};
-use crate::arena::{ARENA_SIZE, Census, Mark, Scope};
+use crate::arena::{ARENA_SIZE, Census, Mark, Scope, fresh_leaf};
 use crate::native_stack;
 use crate::trace::{EphemeronOps, Tracer};
 
@@ -169,7 +169,7 @@ impl<'a> Roots<'a> {
             kind,
             verify: false,
             search: None,
-            aging: matches!(kind, CollectionKind::Minor) && heap.large.is_aging(),
+            aging: matches!(kind, CollectionKind::Minor) && heap.ages_young(),
             stable: false,
         }
     }
@@ -295,8 +295,8 @@ impl<'a> Roots<'a> {
     }
 
     /// Reports root values that the source reports again at every collection for as long as
-    /// it holds them, such as an interpreter's value stack. A large byte string or str that
-    /// only such roots (and old objects that stay remembered) reach may stay young past one
+    /// it holds them, such as an interpreter's value stack. An aging object that only
+    /// such roots (and old objects that stay remembered) reach may stay young past one
     /// minor collection, and then dies young when they drop it. Every other root promotes
     /// what it reaches directly, so a source may stop reporting what it reported once in a
     /// minor (constants compiled into code, cached names): it is old afterwards.
@@ -363,7 +363,14 @@ impl<'a> Roots<'a> {
         }
         if self.aging && !self.stable {
             let addr = header.addr().get();
-            if self.heap.large.span().contains(&addr) && !self.heap.arenas.span().contains(&addr) {
+            let in_arena = self.heap.arenas.span().contains(&addr);
+            let pin = if in_arena {
+                // SAFETY: this root is an allocated object start.
+                self.heap.ages_arena_leaves() && fresh_leaf(unsafe { header.as_ref() }.flags())
+            } else {
+                self.heap.large.span().contains(&addr)
+            };
+            if pin {
                 self.tracer.pin(header);
             }
         }
@@ -415,10 +422,9 @@ impl Liveness<'_> {
         self.heap.survives(object.addr().get(), self.scope)
     }
 
-    /// [`Self::is_young`] for the object starting at `object`. A survivor of a minor stays
-    /// young when only a finalizer rescue reached it or when the minor keeps it, a large byte
-    /// string or str, young once: a weak table that visits only its young referents in a
-    /// minor must visit it again in the next one.
+    /// [`Self::is_young`] for the object starting at `object`. A weak table whose minor
+    /// sweep visits only young referents must retain the entry until this returns false
+    /// or the object dies: ordinary aging and finalizer rescue can keep a survivor young.
     #[inline]
     pub fn is_object_young(&self, object: NonNull<GcHeader>) -> bool {
         self.heap.is_young(object.addr().get())
@@ -492,12 +498,7 @@ impl Heap {
     /// a store into them). Those become young again: their flags are cleared and they leave
     /// the remembered set, which only holds old owners outside a cycle.
     fn abandon_major(&mut self) {
-        let marked_young: Vec<NonNull<GcHeader>> = self
-            .arenas
-            .marked_young()
-            .chain(self.large.marked_young())
-            .collect();
-        for object in marked_young {
+        for object in self.arenas.marked_young().chain(self.large.marked_young()) {
             // SAFETY: a marked object is allocated; its flags are the collector's.
             unsafe {
                 update_flags(object, |flags| {
@@ -955,14 +956,23 @@ impl Heap {
         let heap_size = self.live_object_count();
         self.verify_point("before a minor collection");
         self.reset_cursors();
-        let aging = self.large.start_aging();
+        self.large.start_aging();
+        let aging = self.ages_young();
         let mut tracer = mem::take(&mut self.tracer);
         self.report_roots(&mut tracer, CollectionKind::Minor);
         if aging {
             let pins = tracer.take_pins();
             for &pin in &pins {
-                // Nothing is marked yet: an ordinary root promotes what it reaches directly.
-                self.large.pin(pin.addr().get());
+                // Nothing is marked yet. A non-repeating root must promote its leaf
+                // immediately; its source may omit it from the next minor's roots.
+                let addr = pin.addr().get();
+                if self.arenas.span().contains(&addr) {
+                    // SAFETY: this young root is allocated; setting its survivor bit
+                    // makes it promote even if its root source only reports young entries.
+                    unsafe { update_flags(pin, |flags| flags.with(GcFlags::AGED)) };
+                } else {
+                    self.large.pin(addr);
+                }
             }
             tracer.return_pins(pins);
         }
@@ -978,10 +988,20 @@ impl Heap {
         for &owner in &remembered {
             self.trace_children(owner, &mut tracer);
         }
-        // The objects the previous minor held for this one (it kept a large leaf young).
+        // A held owner not already scanned as remembered can stay held if it still
+        // points to a new young survivor. Never add it through both paths: a mutable
+        // owner could otherwise accumulate one redundant full scan every minor.
         let mut held = mem::take(&mut self.held);
         for &owner in &held {
+            // SAFETY: held owners are old and live until a major clears the list.
+            if unsafe { owner.as_ref() }.flags().contains(GcFlags::REMEMBERED) {
+                continue;
+            }
+            let before = tracer.pending().len();
             self.trace_children(owner, &mut tracer);
+            if aging && tracer.pending()[before..].iter().any(|&child| self.stays_young(child)) {
+                self.carried.push(owner);
+            }
         }
         self.trace_dirty_cards(Scope::Young, &mut tracer);
         let marking = Instant::now();
@@ -1007,29 +1027,34 @@ impl Heap {
         let mut kept = mem::take(&mut self.kept);
         if !kept.is_empty() && held.len() + remembered.len() + tables.len() > HELD_LIMIT {
             // Rescanning that many objects at the next minor would cost more than a major's
-            // share for the leaves: promote them now, as any other object.
+            // share for those objects: promote them now, as any other object.
             for &object in &kept {
-                self.large.promote_kept(object.addr().get());
+                if !self.arenas.promote_kept(object.addr().get()) {
+                    self.large.promote_kept(object.addr().get());
+                }
                 // SAFETY: a kept object is marked and allocated; the collector owns its flags.
                 unsafe { update_flags(object, promoted) };
             }
             kept.clear();
         }
-        if !kept.is_empty() {
-            // This minor kept a large leaf young, so "a minor promotes what it reaches" does
-            // not hold for it: the next minor rescans every object this one promoted or
-            // rescanned, so it sees every reference to that leaf, those a store with an
-            // elided barrier makes before the next allocation included (`gc.md`, "Ordinary
-            // minor roots always promote"). They are watched again, so later stores into them
-            // take the barrier and each is held for one minor only. A weak-key table does not
-            // report a value it settled twice, so the old tables it settled are held too.
-            held.extend(remembered.iter().copied());
-            held.extend(tables.iter().map(|&(owner, _)| owner).filter(|owner| {
-                // SAFETY: a settled table is a live object.
-                unsafe { owner.as_ref() }.flags().contains(GcFlags::OLD)
-            }));
-        } else {
+        if kept.is_empty() {
             held.clear();
+        } else {
+            // Some ordinary survivors stayed young. Replay whole remembered owners and
+            // newly promoted owners, including ones an elided barrier may write just after
+            // resuming. They have WATCH again, so later writes take the barrier as usual.
+            // A weak-key table does not report a value it settled twice; replay the old
+            // tables it settled too. Dirty cards have their own replay in trace_dirty_cards.
+            held.extend(remembered.iter().copied());
+            if !tables.is_empty() {
+                held.extend(tables.iter().map(|&(owner, _)| owner).filter(|owner| {
+                    // SAFETY: a settled table is a live object.
+                    unsafe { owner.as_ref() }.flags().contains(GcFlags::OLD)
+                }));
+                // A settled table can also be remembered, held, or freshly promoted.
+                held.sort_unstable();
+                held.dedup();
+            }
         }
         self.held = held;
         self.carried.shrink_to(CARRIED_KEPT);
@@ -1071,8 +1096,9 @@ impl Heap {
         self.stats.minor_collections += 1;
         self.stats.minor_collections_since_major += 1;
         self.stats.minor_objects_collected += census.freed_objects as u64;
-        let candidates =
-            (census.freed_objects + census.promoted_objects + census.retained_young) as u64;
+        let candidates = census.freed_objects + census.promoted_objects + census.retained_young;
+        self.nursery.sample_aging(candidates, sample);
+        let candidates = candidates as u64;
         self.stats.minor_candidates += candidates;
         self.stats.minor_time += elapsed;
         self.log.record(
@@ -1179,13 +1205,18 @@ impl Heap {
             }
         }
         self.trace_dirty_cards(Scope::Full, &mut tracer);
-        let marked_young: Vec<NonNull<GcHeader>> = self
-            .arenas
-            .marked_young()
-            .chain(self.large.marked_young())
-            .collect();
-        for object in marked_young {
-            self.trace_children(object, &mut tracer);
+        let mut last_type = ptr::null_mut();
+        for object in self.arenas.marked_young().chain(self.large.marked_young()) {
+            // SAFETY: a marked young object is allocated; its header is initialized.
+            let header = unsafe { object.as_ref() };
+            let ty = header.ty();
+            if ty != last_type {
+                tracer.object(ty);
+                last_type = ty;
+            }
+            if !header.flags().contains(GcFlags::NO_FIELDS) {
+                self.trace_fields(object, &mut tracer);
+            }
         }
         let budget = if !self.remark_deferred && pending.is_some_and(|n| n < self.nursery.bytes) {
             self.slice_work
@@ -1254,10 +1285,7 @@ impl Heap {
         remembered.clear();
         *self.remembered.get_mut() = remembered;
         let census = self.sweep(Scope::Full);
-        if sample {
-            self.nursery.set_live_heap(census.bytes);
-        }
-        self.nursery.after_major(sample.then_some(census.freed_old_bytes));
+        self.nursery.after_major(sample.then_some(&census));
         let old = self.stats.live_bytes - self.rescued.1;
         if census.freed_old_bytes != 0 && census.freed_old_bytes >= old.div_ceil(8) {
             self.major_floor = super::MAJOR_FLOOR;
@@ -1512,18 +1540,39 @@ impl Heap {
     /// then pushes their builtin types just once each; a subclass has its own pointer.
     /// The earlier edge is pending or marked until the walk drains.
     fn mark(&mut self, tracer: &mut Tracer, walk: Mark, budget: usize) -> bool {
+        if walk == Mark::Major {
+            self.mark_walk::<true, false>(tracer, walk, budget)
+        } else if walk == Mark::Minor && self.ages_arena_leaves() {
+            self.mark_walk::<false, true>(tracer, walk, budget)
+        } else {
+            self.mark_walk::<false, false>(tracer, walk, budget)
+        }
+    }
+
+    /// Major walks can read age from the header and bypass the per-kind cache for leaves.
+    /// An aging minor leaves only certified leaves young; old owners that can still
+    /// reach them are retained once, so the mutator resumes with no unrecorded edges.
+    fn mark_walk<const MAJOR: bool, const ARENA_AGING: bool>(
+        &mut self,
+        tracer: &mut Tracer,
+        walk: Mark,
+        budget: usize,
+    ) -> bool {
+        let walk = if MAJOR { Mark::Major } else { walk };
         let mut marked = 0;
         let mut last_types = [ptr::null_mut(); 32];
-        let aging = walk == Mark::Minor && self.large.is_aging();
+        let mut last_leaf_type = ptr::null_mut();
+        let aging = walk == Mark::Minor && (ARENA_AGING || self.large.is_aging());
+        let mut old_leaf_type = ptr::null_mut();
+        let mut fieldless_survivors = 0;
         tracer.begin_shared_owner_dedup();
         while marked < budget {
             let Some(object) = tracer.pop() else {
                 break;
             };
             let addr = object.addr().get();
-            let (old, fresh) = self
-                .arenas
-                .mark(addr, walk)
+            let arena_mark = self.arenas.mark(addr, walk, ARENA_AGING);
+            let (old, fresh) = arena_mark
                 .or_else(|| self.large.mark(addr, walk))
                 .unwrap_or((false, false));
             if !fresh {
@@ -1532,42 +1581,94 @@ impl Heap {
             marked += 1;
             tracer.wake(object);
             if !old && walk != Mark::Rescue {
-                // SAFETY: the newly marked object is allocated and is being promoted.
+                // SAFETY: the newly marked object is allocated and the collector owns its flags.
                 unsafe {
-                    update_flags(object, promoted);
+                    if MAJOR {
+                        let byte = super::gc_byte(object);
+                        let flags = GcFlags::from_bits(byte.read());
+                        if !flags.contains(GcFlags::OLD) {
+                            byte.write(promoted(flags).bits());
+                        }
+                    } else {
+                        update_flags(object, promoted);
+                    }
                 }
             }
             // SAFETY: allocated objects start with a header written at allocation.
             let header = unsafe { object.as_ref() };
             let ty = header.ty();
+            let fieldless = header.flags().contains(GcFlags::NO_FIELDS);
+            if !MAJOR && fieldless && arena_mark.is_some() && walk == Mark::Minor {
+                fieldless_survivors += 1;
+            }
+            if aging {
+                // A kept object must be promotable if rescanning all affected owners
+                // exceeds the limit. Remember promoted owners even if their current
+                // fields go old together: a store can elide its barrier across this minor.
+                if old {
+                    self.kept.push(object);
+                } else if fieldless {
+                    // No mutable field can acquire a reference; an old type remains old
+                    // throughout a minor, and changing a published type uses its own barrier.
+                    if ty != old_leaf_type {
+                        if self.is_old(ty.addr()) {
+                            old_leaf_type = ty;
+                        } else {
+                            self.carried.push(object);
+                        }
+                    }
+                } else {
+                    self.carried.push(object);
+                }
+            }
+            if MAJOR && fieldless {
+                if ty != last_leaf_type {
+                    tracer.object(ty);
+                    last_leaf_type = ty;
+                }
+                continue;
+            }
             let slot = header.kind() as usize & (last_types.len() - 1);
             let last = &mut last_types[slot];
             if ty != *last {
                 tracer.object(ty);
                 *last = ty;
             }
-            if aging {
-                // A fresh object reported old in a minor is a leaf it keeps young; the
-                // others it promotes, and the next minor rescans them if a leaf stays young.
-                if old {
-                    self.kept.push(object);
-                } else {
-                    self.carried.push(object);
-                }
-            }
-            if !header.flags().contains(GcFlags::NO_FIELDS) {
+            if !fieldless {
                 self.trace_fields(object, tracer);
             }
+        }
+        if !MAJOR && walk == Mark::Minor {
+            self.nursery.note_fieldless(fieldless_survivors);
         }
         tracer.end_shared_owner_dedup();
         tracer.is_empty()
     }
 
-    /// Whether `object` is a large leaf the minor in progress leaves young; arena objects are
-    /// rejected without a lookup.
+    /// Whether this minor may age fieldless arena objects, after any measurement override.
+    const fn ages_arena_leaves(&self) -> bool {
+        match self.arena_aging {
+            Some(aging) => aging,
+            None => self.nursery.age_leaves,
+        }
+    }
+
+    /// Whether this minor may retain ordinary survivors young.
+    pub(super) const fn ages_young(&self) -> bool {
+        self.ages_arena_leaves() || self.large.is_aging()
+    }
+
+    /// Whether a dirty card may still point to a young object after ordinary marking.
+    /// Cards are scanned before the first mark, after non-repeating roots are pinned.
     pub(super) fn stays_young(&self, object: NonNull<GcHeader>) -> bool {
         let addr = object.addr().get();
-        !self.arenas.span().contains(&addr) && self.large.stays_young(addr)
+        if self.arenas.span().contains(&addr) {
+            // SAFETY: trace functions report only allocated object starts. A registered
+            // object may actually promote; conservatively retaining its scan is safe.
+            self.ages_arena_leaves() && fresh_leaf(unsafe { object.as_ref() }.flags())
+        } else {
+            self.large.stays_young(addr)
+        }
     }
 
     /// Settles the weak-key tables marking reported ([`EphemeronOps`]) once `tracer` has
@@ -1695,7 +1796,7 @@ impl Heap {
 
 /// Flags of a young object that becomes old: watched from now on.
 const fn promoted(flags: GcFlags) -> GcFlags {
-    flags.with(GcFlags::OLD).with(GcFlags::WATCH)
+    flags.without(GcFlags::AGED).with(GcFlags::OLD).with(GcFlags::WATCH)
 }
 
 /// Flags of a remembered owner once the remembered set is emptied: old and watched again.
@@ -1703,12 +1804,12 @@ const fn rewatch(flags: GcFlags) -> GcFlags {
     flags.without(GcFlags::REMEMBERED).with(GcFlags::WATCH)
 }
 
-/// Capacity of the list of objects a minor that keeps fresh leaves young promotes, kept
+/// Capacity of the list of objects an aging minor promotes, kept
 /// between minors (16 KiB).
 const CARRIED_KEPT: usize = 2048;
 
 /// The most objects a minor holds for the next one to rescan (`Heap::held`); past it, it
-/// promotes the large leaf objects it would keep young instead.
+/// promotes the ordinary survivors it would keep young instead.
 const HELD_LIMIT: usize = 4096;
 
 /// The [`HeapStats::pause_histogram`](super::HeapStats::pause_histogram) bucket of `pause`:
@@ -2626,6 +2727,181 @@ mod tests {
         hide(young.addr().get())
     }
 
+    /// The pair has no heap edges; certify its initialized, immediate-only payload.
+    #[inline(never)]
+    fn certify_test_leaf(fixture: &Fixture, hidden: usize) {
+        let mut object = fixture.heap.object_containing(unhide(hidden)).expect("leaf");
+        // SAFETY: the tests construct these pairs with immediate-only fields and do
+        // not mutate their payload afterward. The collector owns the flags.
+        unsafe { object.as_mut() }.set_flags(GcFlags::NO_FIELDS);
+    }
+
+    /// The flags on a certified leaf immediately after promotion.
+    const PROMOTED_LEAF: GcFlags = PROMOTED.with(GcFlags::NO_FIELDS);
+    /// The flags on a certified leaf after its first minor survival.
+    const AGED_LEAF: GcFlags = GcFlags::AGED.with(GcFlags::NO_FIELDS);
+
+    #[test]
+    fn a_stably_rooted_arena_survivor_promotes_on_its_second_minor() {
+        let mut fixture = Fixture::small();
+        fixture.heap.arena_aging = Some(true);
+        let rooted = root_pair(&mut fixture, int(13));
+        certify_test_leaf(&fixture, rooted);
+        collect_young(&mut fixture);
+        assert_eq!(ages(&fixture, [rooted]), [(false, AGED_LEAF)]);
+        collect_young(&mut fixture);
+        assert_eq!(ages(&fixture, [rooted]), [(true, PROMOTED_LEAF)]);
+        assert_eq!(first_of(&fixture, rooted), int(13));
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
+    /// Records a stack value as weak without leaving it in the test's native registers.
+    #[inline(never)]
+    fn watch_stack_leaf(fixture: &mut Fixture) {
+        let roots = fixture.roots();
+        roots.weak.push(roots.stack[0]);
+    }
+
+    /// Compares the weak entry without spilling the raw target address into the caller.
+    #[inline(never)]
+    fn expect_weak_leaf(fixture: &mut Fixture, leaf: usize, live: bool) {
+        assert_eq!(fixture.roots().weak_seen, [(unhide(leaf), live, int(13))]);
+    }
+
+    #[test]
+    fn a_weak_entry_clears_when_an_aged_leaf_dies_in_the_next_minor() {
+        let mut fixture = Fixture::small();
+        fixture.heap.arena_aging = Some(true);
+        let leaf = root_pair(&mut fixture, int(13));
+        certify_test_leaf(&fixture, leaf);
+        watch_stack_leaf(&mut fixture);
+        collect_young(&mut fixture);
+        assert_eq!(ages(&fixture, [leaf]), [(false, AGED_LEAF)]);
+        expect_weak_leaf(&mut fixture, leaf, true);
+        let roots = fixture.roots();
+        roots.weak_seen.clear();
+        roots.stack[0] = Value::NONE;
+        collect_young(&mut fixture);
+        expect_weak_leaf(&mut fixture, leaf, false);
+        assert!(fixture.roots().weak.is_empty());
+        assert_reclaimed(&fixture, leaf);
+    }
+
+    #[test]
+    fn a_registered_leaf_promotes_on_its_first_minor() {
+        let mut fixture = Fixture::small();
+        fixture.heap.arena_aging = Some(true);
+        let leaf = root_pair(&mut fixture, int(13));
+        certify_test_leaf(&fixture, leaf);
+        register_finalizer(&mut fixture, leaf);
+        collect_young(&mut fixture);
+        assert_eq!(ages(&fixture, [leaf]), [(true, PROMOTED_LEAF)]);
+        fixture.roots().stack[0] = Value::NONE;
+        collect(&mut fixture);
+        assert_eq!(pop_finalizer(&mut fixture), Some(leaf));
+    }
+
+    #[test]
+    fn a_traced_owner_promotes_even_when_its_leaf_target_ages() {
+        let mut fixture = Fixture::small();
+        fixture.heap.arena_aging = Some(true);
+        let owner = root_pair(&mut fixture, int(13));
+        let leaf = store_new_pair(&mut fixture, owner, Store::Barriered);
+        certify_test_leaf(&fixture, leaf);
+        collect_young(&mut fixture);
+        // A weak-reference table relies on this immediate promotion of traced
+        // owners. Retaining them would let a later minor free one unreported.
+        assert_eq!(ages(&fixture, [owner, leaf]), [(true, PROMOTED), (false, AGED_LEAF)]);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        collect(&mut fixture);
+        assert_eq!(ages(&fixture, [leaf]), [(true, PROMOTED_LEAF)]);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
+    #[test]
+    fn a_major_promotes_an_aged_arena_survivor_without_carrying_its_age_bit() {
+        let mut fixture = Fixture::small();
+        fixture.heap.arena_aging = Some(true);
+        let rooted = root_pair(&mut fixture, int(13));
+        certify_test_leaf(&fixture, rooted);
+        collect_young(&mut fixture);
+        assert_eq!(ages(&fixture, [rooted]), [(false, AGED_LEAF)]);
+        collect(&mut fixture);
+        assert_eq!(ages(&fixture, [rooted]), [(true, PROMOTED_LEAF)]);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
+    #[test]
+    fn a_whole_remembered_owner_keeps_its_aged_target_for_the_next_minor() {
+        let mut fixture = Fixture::small();
+        let owner = root_pair(&mut fixture, int(1));
+        collect_young(&mut fixture);
+        fixture.heap.arena_aging = Some(true);
+        let child = store_new_pair(&mut fixture, owner, Store::Barriered);
+        certify_test_leaf(&fixture, child);
+        collect_young(&mut fixture);
+        assert_eq!(ages(&fixture, [child]), [(false, AGED_LEAF)]);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        collect_young(&mut fixture);
+        assert_eq!(ages(&fixture, [child]), [(true, PROMOTED_LEAF)]);
+        assert_eq!(first_of(&fixture, child), int(42));
+    }
+
+    #[test]
+    fn a_held_owner_that_is_written_again_is_replayed_once() {
+        let mut fixture = Fixture::small();
+        let owner = root_pair(&mut fixture, int(1));
+        collect_young(&mut fixture);
+        fixture.heap.arena_aging = Some(true);
+        for _ in 0..4 {
+            let child = store_new_pair(&mut fixture, owner, Store::Barriered);
+            certify_test_leaf(&fixture, child);
+            collect_young(&mut fixture);
+            assert_eq!(ages(&fixture, [child]), [(false, AGED_LEAF)]);
+        }
+        let owner = fixture.heap.object_containing(unhide(owner)).expect("owner");
+        assert_eq!(fixture.heap.held, [owner]);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
+    /// Writes a small object only through a cached indexed store; hides it from the stack.
+    #[inline(never)]
+    fn store_aged_pair_on_card(fixture: &mut Fixture, owner: NonNull<Holder>, at: usize) -> usize {
+        let pair = fixture.pair(int(23), Value::NONE);
+        // SAFETY: the owner is a rooted holder and the slot lies in its initialized buffer.
+        unsafe {
+            let holder = owner.as_ref();
+            holder.items.add(at).write(value(pair));
+            super::Heap::barrier_cached_for(owner.cast(), holder.len, at..at + 1, || &fixture.heap);
+        }
+        let hidden = hide(pair.addr().get());
+        certify_test_leaf(fixture, hidden);
+        hidden
+    }
+
+    #[test]
+    fn a_retained_card_rescans_aged_targets_and_can_cache_new_stores() {
+        let mut fixture = Fixture::small();
+        let owner = fixture.holder(&vec![Value::NONE; 4096]);
+        fixture.roots().extra.push(value(owner));
+        collect(&mut fixture);
+        fixture.heap.arena_aging = Some(true);
+        let first = store_aged_pair_on_card(&mut fixture, owner, 3002);
+        let same_card = store_aged_pair_on_card(&mut fixture, owner, 3003);
+        assert!(fixture.heap.remembered.borrow().is_empty());
+        collect_young(&mut fixture);
+        assert_eq!(ages(&fixture, [first, same_card]), [(false, AGED_LEAF); 2]);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        let new = store_aged_pair_on_card(&mut fixture, owner, 3004);
+        collect_young(&mut fixture);
+        assert_eq!(ages(&fixture, [first, same_card]), [(true, PROMOTED_LEAF); 2]);
+        assert_eq!(ages(&fixture, [new]), [(false, AGED_LEAF)]);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        collect_young(&mut fixture);
+        assert_eq!(ages(&fixture, [new]), [(true, PROMOTED_LEAF)]);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
     #[test]
     fn minor_collections_free_young_garbage_and_promote_survivors() {
         let mut fixture = Fixture::small();
@@ -2946,6 +3222,45 @@ mod tests {
             }
             assert_eq!(fixture.heap.verify(), Ok(()));
         }
+    }
+
+    #[inline(never)]
+    fn root_card_owner(fixture: &mut Fixture) -> usize {
+        let owner = fixture.holder(&vec![Value::NONE; 4096]);
+        fixture.roots().extra.push(value(owner));
+        hide(owner.addr().get())
+    }
+
+    #[inline(never)]
+    fn store_cached_card(fixture: &mut Fixture, hidden: usize, n: i64) -> usize {
+        let child = fixture.pair(int(n), Value::NONE);
+        let owner = fixture.heap.object_containing(unhide(hidden)).expect("owner");
+        // SAFETY: this test allocates only `Holder` owners with an initialized slot 128.
+        unsafe {
+            let holder = owner.cast::<Holder>().as_ref();
+            holder.items.add(128).write(value(child));
+            crate::Heap::barrier_cached_for(owner, holder.len, 128..129, || &fixture.heap);
+        }
+        hide(child.addr().get())
+    }
+
+    #[test]
+    fn a_reused_owner_address_does_not_inherit_its_dirty_cards() {
+        let mut fixture = Fixture::small();
+        let first = root_card_owner(&mut fixture);
+        collect_young(&mut fixture);
+        store_cached_card(&mut fixture, first, 1);
+        fixture.roots().extra.clear();
+        collect(&mut fixture);
+        assert_reclaimed(&fixture, first);
+
+        let second = root_card_owner(&mut fixture);
+        assert_eq!(second, first, "replacement must reuse the released owner slot");
+        collect_young(&mut fixture);
+        let child = store_cached_card(&mut fixture, second, 2);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        collect_young(&mut fixture);
+        assert_eq!(first_of(&fixture, child), int(2));
     }
 
     #[test]

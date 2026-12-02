@@ -890,6 +890,26 @@ impl Rt {
         }
     }
 
+    /// Records writes to logical list or dict slots with the owner's inline card-cache check.
+    #[inline(always)]
+    pub(crate) fn barrier_cached<T>(
+        &self,
+        owner: Gc<T>,
+        extent: usize,
+        slots: Range<usize>,
+    ) {
+        // SAFETY: the owner is live, and the slots belong to its visitor.
+        unsafe { Heap::barrier_cached_for(owner.0.cast(), extent, slots, || self.heap()) };
+    }
+
+    /// Whether an indexed leaf store of this value must call the barrier before a safepoint.
+    #[inline(always)]
+    pub fn needs_indexed_barrier<T>(&self, owner: Gc<T>, index: usize, value: Value) -> bool {
+        // SAFETY: `owner` is live; this lookup does not allocate or call guest code.
+        value.is_heap()
+            && unsafe { Heap::needs_indexed_barrier(owner.0.cast(), index, || self.heap()) }
+    }
+
     /// Write barrier for a store into an untyped owner.
     #[inline(always)]
     pub fn barrier_object(&self, owner: NonNull<GcHeader>) {

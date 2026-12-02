@@ -2087,16 +2087,15 @@ unsafe extern "C" fn barrier(th: *mut Thread, owner: *mut GcHeader) {
 /// # Safety
 /// `th` is the running thread; the trace just stored into `index` of this exact list.
 unsafe extern "C" fn list_barrier(th: *mut Thread, owner: Gc<List>, index: usize) {
-    // Use capacity: the optimiser may have deferred publishing the appended length.
     // SAFETY: caller contract.
-    unsafe { runtime(th) }.barrier_range(owner, list::capacity(owner), index..index + 1);
+    list::barrier_at(unsafe { runtime(th) }, owner, index);
 }
 
 /// # Safety
 /// `th` is the running thread; the trace just overwrote this exact dict's `index`th entry.
 unsafe extern "C" fn dict_barrier(th: *mut Thread, owner: Gc<Dict>, index: usize) {
     // SAFETY: caller contract.
-    unsafe { runtime(th) }.barrier_range(owner, dict::entries_end(owner), index..index + 1);
+    dict::barrier_at(unsafe { runtime(th) }, owner, index);
 }
 
 /// [`FLT_FLOORDIV`].

@@ -196,9 +196,12 @@ impl Asm {
         self.cmpm_w(RAX, R9, DICT_KEYS_VERSION);
         self.jcc(Cond::Ne, probe);
         self.ld(R10, RSI, JS_SLOT_PTR);
+        if store {
+            self.ld32(RAX, RSI, JS_SLOT_ENTRY);
+        }
         self.bind(access);
         if store {
-            self.guard_element_store(R9, RCX, probe);
+            self.guard_indexed_store(R9, RCX, RAX, R8, probe);
             self.tag(RAX, RCX);
             self.cmpi(RAX, HEAP_HI);
             self.jcc(Cond::E, probe);
@@ -366,15 +369,16 @@ impl Asm {
 
     fn js_array_slot(&mut self, store: bool, probe: Label) {
         self.guard_js_array_index(store, probe);
-        self.ld(R10, R9, LIST_ITEMS);
         let at = self.mi(R10, RAX, Scale::S8, 0);
         if store {
             self.ldb(R11, R9, LIST_SORTING);
             self.test(R11);
             self.jcc(Cond::Ne, probe);
-            self.guard_element_store(R9, R8, probe);
+            self.guard_indexed_store(R9, R8, RAX, R10, probe);
+            self.ld(R10, R9, LIST_ITEMS);
             self.e(|e| e.mov_mr(X, at, R8));
         } else {
+            self.ld(R10, R9, LIST_ITEMS);
             self.e(|e| e.mov_rm(X, RAX, at));
         }
     }
@@ -544,6 +548,37 @@ impl Asm {
         self.jcc(Cond::E, store);
         self.cmpi(value, Value::HEAP_MIN);
         self.jcc(Cond::Ae, slow);
+        self.bind(store);
+    }
+
+    /// A dirty indexed slot is already covered even while its owner is watched.
+    fn guard_indexed_store(&mut self, owner: Gpr, value: Gpr, index: Gpr, work: Gpr, slow: Label) {
+        use gc::Heap;
+
+        let store = self.label();
+        let flags = self.m(owner, HDR_GC);
+        self.e(|e| e.test_mi8(flags, 1));
+        self.jcc(Cond::E, store);
+        self.cmpi(value, Value::HEAP_MIN);
+        self.jcc(Cond::B, store);
+        self.cmpi(index, Heap::CARD_INDEX_LIMIT as u64);
+        self.jcc(Cond::Ae, slow);
+        self.ld(R11, SHARED, SHARED_CARD_CACHE);
+        self.ld(R11, R11, 0);
+        self.test(R11);
+        self.jcc(Cond::E, slow);
+        let sum = self.mi(index, owner, Scale::S8, 0);
+        self.e(|e| e.lea(X, work, sum));
+        self.shift(Shift::Shr, work, Heap::CARD_SHIFT as u8);
+        self.alui(Alu::And, work, Heap::CARD_CACHE_MASK as i32);
+        let tag = self.mi(R11, work, Scale::S8, 0);
+        self.e(|e| e.mov_rm(X, R11, tag));
+        self.mov(work, index);
+        self.shift(Shift::Shr, work, Heap::CARD_SHIFT as u8);
+        self.alu(Alu::Xor, R11, work);
+        self.shift(Shift::Ror, R11, Heap::CARD_OWNER_SHIFT as u8);
+        self.alu(Alu::Cmp, R11, owner);
+        self.jcc(Cond::Ne, slow);
         self.bind(store);
     }
 
@@ -4903,7 +4938,7 @@ impl Compiler<'_, '_> {
         self.asm.e(|e| e.test_rr(W, R11, R11));
         self.asm.jcc(Cond::Ne, slow);
         self.asm.ld(RDX, BASE, ins.a() as i64 * 8);
-        self.asm.guard_element_store(R8, RDX, slow);
+        self.asm.guard_indexed_store(R8, RDX, RSI, RAX, slow);
         let item = self.asm.mi(R10, RSI, Scale::S8, 0);
         self.asm.e(|e| e.mov_mr(X, item, RDX));
         true
@@ -4975,7 +5010,7 @@ impl Compiler<'_, '_> {
         self.asm.cmpm(RDI, RSI, LIST_CAP);
         self.asm.jcc(Cond::Ae, grow);
         self.asm.ld(R9, RSI, LIST_ITEMS);
-        self.asm.guard_element_store(RSI, R10, slow);
+        self.asm.guard_indexed_store(RSI, R10, RDI, RDX, slow);
         let item = self.asm.mi(R9, RDI, Scale::S8, 0);
         self.asm.e(|e| e.mov_mr(X, item, R10));
         self.asm.alui(Alu::Add, RDI, 1);
@@ -6350,7 +6385,7 @@ impl Compiler<'_, '_> {
                 self.asm.shift(Shift::Shr, R8, 32);
                 self.asm.jcc(Cond::Ne, rust);
                 self.asm.ld(R8, BASE, arg);
-                self.asm.guard_element_store(RDX, R8, rust);
+                self.asm.guard_indexed_store(RDX, R8, RDI, R9, rust);
                 self.asm.ld(R9, RDX, LIST_ITEMS);
                 let item = self.asm.mi(R9, RDI, Scale::S8, 0);
                 self.asm.e(|e| e.mov_mr(X, item, R8));

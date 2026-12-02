@@ -95,7 +95,7 @@ pub(super) unsafe fn constant_slot(
 /// Replaces a guarded entry; the fast handler bails before any barrier or invalidation.
 ///
 /// # Safety
-/// `index` is a live entry in the unwatched mutable `map`, either freshly probed or
+/// `index` is a live entry in the mutable `map`, either freshly probed or
 /// covered by a current shape or keys-version guard.
 #[inline(always)]
 pub(super) unsafe fn indexed_store(
@@ -106,7 +106,9 @@ pub(super) unsafe fn indexed_store(
     leaf: bool,
 ) -> bool {
     if leaf {
-        if watched_store(map.header_ptr(), value) || objects::runtime::is_lazy_import(value) {
+        if rt.needs_indexed_barrier(map, index as usize, value)
+            || objects::runtime::is_lazy_import(value)
+        {
             return false;
         }
         // SAFETY: the guard pins the entry, and no GC or invalidation work is needed.
@@ -495,18 +497,19 @@ pub unsafe fn SET_ITEM_LIST_INT(st: &mut St, o: impl Operands) -> Ctl {
     if let Some(list) = Gc::<List>::exact(object)
         && let Some(index) = list::index_for(list, key)
     {
-        // An owner the barrier must remember stores in the generic variant (D8).
-        let watched = watched_store(list.header_ptr(), value);
-        if watched {
+        // SAFETY: the driver owns this running thread.
+        let rt = unsafe { Rt::from_thread_ref(st.th) };
+        let needs_barrier = rt.needs_indexed_barrier(list, index, value);
+        if needs_barrier {
             generic!(st, o);
         }
         // SAFETY: the verified X word is consumed once; `index` is in range and nothing ran
         // since it was computed; the driver exclusively owns the thread's runtime, and an
-        // unwatched store needs no barrier (tested just above).
+        // fast store needs no barrier (tested just above).
         unsafe {
             let _ = st.fetch();
-            if watched {
-                list::set_item_unchecked(Rt::from_thread_ref(st.th), list, index, value);
+            if needs_barrier {
+                list::set_item_unchecked(rt, list, index, value);
             } else {
                 list::set_item_unwatched(list, index, value);
             }

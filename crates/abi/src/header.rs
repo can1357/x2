@@ -49,6 +49,8 @@ impl GcFlags {
     pub const INERT_FINALIZER: Self = Self(1 << 5);
     /// The constructor certified that there are no traced fields besides the type pointer.
     pub const NO_FIELDS: Self = Self(1 << 6);
+    /// This young arena object promotes on its next ordinary minor mark.
+    pub const AGED: Self = Self(1 << 7);
 
 
     /// Flags from a raw `gc` byte.
@@ -392,6 +394,8 @@ mod tests {
             GcFlags::FINALIZED,
             GcFlags::MARK,
             GcFlags::INERT_FINALIZER,
+            GcFlags::NO_FIELDS,
+            GcFlags::AGED,
         ];
         let mut union = GcFlags::EMPTY;
         for flag in all {
@@ -400,7 +404,7 @@ mod tests {
             union = union.with(flag);
             assert!(union.contains(flag));
         }
-        assert_eq!(union.bits(), 0b11_1111);
+        assert_eq!(union.bits(), u8::MAX);
         assert_eq!(GcFlags::WATCH.bits(), 1, "barriers test bit 0");
 
         let state = union.without(GcFlags::REMEMBERED);
