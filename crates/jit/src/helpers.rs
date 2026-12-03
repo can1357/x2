@@ -3835,7 +3835,13 @@ unsafe extern "C" fn capture_function(th: *mut Thread, code: Value, parent: Valu
     let vm = unsafe { VmThread::from_thread(th) };
     let code = Gc::<vm::code::Code>::downcast(code).expect("code constant");
     let parent = Gc::<vm::function::Function>::exact(parent).expect("frame function");
-    let result = vm::function::new(vm, code, parent.globals(), parent.builtins()).map(|function| {
+    let (globals, builtins) = (parent.globals(), parent.builtins());
+    // As `make_function`: no docstring, no watcher and a granted object need no rooting.
+    if let Some(function) = vm::function::try_new(vm, code, globals, builtins) {
+        vm::function::init_field(&vm.rt, function, vm::function::FunctionField::Closure, closure);
+        return function.value(&vm.rt).to_bits();
+    }
+    let result = vm::function::new(vm, code, globals, builtins).map(|function| {
         vm::function::init_field(&vm.rt, function, vm::function::FunctionField::Closure, closure);
         function.value(&vm.rt)
     });
