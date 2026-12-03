@@ -326,6 +326,10 @@ pub struct Heap {
     /// Startup allowance, withdrawn once a major finds appreciable old garbage or minors
     /// find mostly garbage for a while ([`STARTUP_QUIET_MINORS`]).
     major_floor: usize,
+    /// Automatic majors in a row that freed under an eighth of the old managed bytes, up to
+    /// [`pacing::MAJOR_BACKOFF_LIMIT`]: each after the first doubles the growth the next
+    /// cycle waits for ([`Self::major_limit`]).
+    major_backoff: u32,
     /// Minors in a row, while a startup allowance holds, that kept under an eighth of the
     /// young bytes they examined.
     quiet_minors: u32,
@@ -424,6 +428,7 @@ impl Heap {
             external_at_slice: 0,
             size_after_major: 0,
             major_floor: MAJOR_FLOOR,
+            major_backoff: 0,
             quiet_minors: 0,
             startup_nursery: 0,
             rescued: (0, 0),
@@ -572,6 +577,7 @@ impl Heap {
     pub const fn set_major_growth_percent(&mut self, percent: u32) {
         self.config.major_growth_percent = percent;
         self.major_floor = MAJOR_FLOOR;
+        self.major_backoff = 0;
     }
 
     /// The major growth policy set by [`Self::set_major_growth_percent`].
@@ -608,13 +614,27 @@ impl Heap {
     /// since [`Self::set_startup_major_floor`]), the growth is doubled: a startup graph that
     /// is still mostly live would otherwise be traced again every 1.5× of growth for little
     /// garbage (omp's launch: majors at 128, 172 and 233 MiB of old bytes freed 11–13% each).
+    ///
+    /// The same holds after startup: from the second automatic major in a row that freed
+    /// under an eighth of the old managed bytes, each doubles the growth (twice at most,
+    /// [`pacing::MAJOR_BACKOFF_LIMIT`]), and one that frees an eighth restores it. One such
+    /// major is ordinary (a program still building its first structures) and changes
+    /// nothing. The doubled growth applies only
+    /// while the minors since the last major kept at least half the young bytes they
+    /// examined: a program that goes on to churn short-lived objects (binary_trees after
+    /// building its long-lived tree) gets the ordinary limit back at once. A burst that
+    /// keeps what it allocates until it ends (50k pending async calls: 56 to 147 MiB) was
+    /// otherwise marked in full halfway for 0.1% of its old bytes, 290M of the 500M
+    /// instructions the collector spent on it.
     const fn major_limit(&self) -> usize {
         let percent = self.config.major_growth_percent as usize;
-        let percent = if self.major_floor > MAJOR_FLOOR {
-            percent.saturating_mul(2)
+        let startup = if self.major_floor > MAJOR_FLOOR { 2 } else { 1 };
+        let backoff = if self.nursery.old_growth_survives() {
+            1 << self.major_backoff.saturating_sub(1)
         } else {
-            percent
+            1
         };
+        let percent = percent.saturating_mul(if startup > backoff { startup } else { backoff });
         let growth = 100 + percent;
         let grown = (self.size_after_major / 100).saturating_mul(growth);
         let start = self.config.budget_bytes;

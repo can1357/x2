@@ -1072,6 +1072,9 @@ impl Heap {
         let ts_stop = perf_counter_ns();
         if pending.is_some() && !self.config.stress {
             self.nursery.note_promotions(census.promoted_bytes);
+            self.nursery.note_examined(
+                census.promoted_bytes + census.retained_bytes + census.freed_bytes,
+            );
         }
         if !self.config.stress {
             self.note_startup_survival(&census);
@@ -1277,8 +1280,19 @@ impl Heap {
         let census = self.sweep(Scope::Full);
         self.nursery.after_major(sample.then_some(&census));
         let old = self.stats.live_bytes - self.rescued.1;
-        if census.freed_old_bytes != 0 && census.freed_old_bytes >= old.div_ceil(8) {
+        let productive =
+            census.freed_old_bytes != 0 && census.freed_old_bytes >= old.div_ceil(8);
+        if productive {
             self.major_floor = super::MAJOR_FLOOR;
+        }
+        if sample {
+            // Like the nursery, the growth trains on automatic cycles only: an explicit
+            // collection runs wherever the program asks, not where the limit put it.
+            self.major_backoff = if productive {
+                0
+            } else {
+                (self.major_backoff + 1).min(super::pacing::MAJOR_BACKOFF_LIMIT)
+            };
         }
         self.stats.major_collections += 1;
         self.stats.minor_collections_since_major = 0;
@@ -4180,6 +4194,50 @@ mod tests {
         assert_eq!(fixture.heap.major_limit(), super::super::MAJOR_FLOOR, "explicit policy wins");
         fixture.heap.size_after_major = 100 << 20;
         assert_eq!(fixture.heap.major_limit(), 150 << 20, "ordinary growth");
+    }
+
+    /// Runs a whole major cycle as an automatic step would, pretends it left 100 MiB and that
+    /// a minor since promoted `promoted` of the 4 MiB it examined; returns the limit the next
+    /// cycle waits for.
+    #[inline(never)]
+    fn automatic_major(fixture: &mut Fixture, promoted: usize) -> usize {
+        mark_to_completion(fixture);
+        scrub_stack();
+        fixture.heap.finish_major(Some(usize::MAX));
+        assert!(!fixture.heap.marking);
+        fixture.heap.size_after_major = 100 << 20;
+        fixture.heap.nursery.note_promotions(promoted);
+        fixture.heap.nursery.note_examined(4 << 20);
+        fixture.heap.major_limit()
+    }
+
+    /// From the second automatic major in a row that frees under an eighth of the old
+    /// bytes, each doubles the growth the next cycle waits for, twice at most and only
+    /// while the minors since kept at least half of what they examined; one that frees an
+    /// eighth restores it, and an explicit collection does not train it.
+    #[test]
+    fn unproductive_automatic_majors_back_off_the_growth_of_a_surviving_heap() {
+        let mut fixture = Fixture::small();
+        let owner = root_pair(&mut fixture, Value::NONE);
+        collect_young(&mut fixture);
+        assert!(is_old(&fixture, owner));
+        fixture.heap.size_after_major = 100 << 20;
+        assert_eq!(fixture.heap.major_limit(), 150 << 20);
+        assert_eq!(automatic_major(&mut fixture, 2 << 20), 150 << 20, "one is ordinary");
+        assert_eq!(automatic_major(&mut fixture, 2 << 20), 200 << 20, "nothing old died");
+        assert_eq!(automatic_major(&mut fixture, 2 << 20), 300 << 20);
+        assert_eq!(automatic_major(&mut fixture, 2 << 20), 300 << 20, "at most two doublings");
+        fixture.heap.nursery.note_examined(1);
+        assert_eq!(fixture.heap.major_limit(), 150 << 20, "most young bytes die");
+        collect(&mut fixture);
+        fixture.heap.size_after_major = 100 << 20;
+        fixture.heap.nursery.note_promotions(1);
+        assert_eq!(fixture.heap.major_limit(), 300 << 20, "explicit collections do not train");
+        for _ in 0..8 {
+            garbage_pair(&mut fixture, size_of::<Pair>());
+        }
+        fixture.heap.promote_all();
+        assert_eq!(automatic_major(&mut fixture, 4 << 20), 150 << 20, "old garbage");
     }
 
     #[test]

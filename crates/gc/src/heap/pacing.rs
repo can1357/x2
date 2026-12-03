@@ -16,6 +16,11 @@ pub(super) const DEFAULT_MAX_BUDGET: usize = 64 << 20;
 /// the growth policy alone paces majors; the floor only spares a small, growing old heap from
 /// majors that would find little garbage.
 pub(super) const MAJOR_FLOOR: usize = 16 << 20;
+/// Automatic majors in a row freeing under an eighth of the old bytes that the collector
+/// counts ([`super::Heap::major_limit`]): each after the first doubles the major growth, so
+/// at the default 50% a cycle then starts at up to three times what the last major left,
+/// while minors keep most young bytes.
+pub(super) const MAJOR_BACKOFF_LIMIT: u32 = 3;
 /// Minors in a row whose survivors are under an eighth of the young bytes they examined
 /// that end a startup floor ([`super::Heap::set_startup_major_floor`]).
 pub(super) const STARTUP_QUIET_MINORS: u32 = 16;
@@ -32,6 +37,8 @@ pub(super) struct Nursery {
     /// Largest budget consistent with the latest byte-paced minor's measured pause.
     pause_ceiling: usize,
     promoted_since_major: usize,
+    /// Young bytes the automatic minors since the last major examined.
+    examined_since_major: usize,
     fieldless_survivors: usize,
     /// Whether recent byte-paced minors had enough fieldless survivors to age them.
     pub(super) age_leaves: bool,
@@ -48,6 +55,7 @@ impl Nursery {
             ceiling: maximum.min(SMALL_HEAP_CEILING).max(minimum),
             pause_ceiling: maximum.max(minimum),
             promoted_since_major: 0,
+            examined_since_major: 0,
             fieldless_survivors: 0,
             age_leaves: false,
             streak: 0,
@@ -68,6 +76,20 @@ impl Nursery {
     /// heuristic, but the next major's old deaths still include these promotions.
     pub(super) const fn note_promotions(&mut self, promoted: usize) {
         self.promoted_since_major = self.promoted_since_major.saturating_add(promoted);
+    }
+
+    /// Counts the young bytes an automatic minor examined: what it promoted, kept young
+    /// and freed.
+    pub(super) const fn note_examined(&mut self, young: usize) {
+        self.examined_since_major = self.examined_since_major.saturating_add(young);
+    }
+
+    /// Whether the old generation grew since the last major because the minors kept most
+    /// of what they examined (at least half its bytes): a retained structure being built,
+    /// not short-lived objects promoted early.
+    pub(super) const fn old_growth_survives(&self) -> bool {
+        self.promoted_since_major != 0
+            && self.promoted_since_major >= self.examined_since_major.div_ceil(2)
     }
 
     /// Accounts for fieldless arena objects that ordinary marking reached in this minor.
@@ -126,6 +148,7 @@ impl Nursery {
     /// onto one more nursery can prevent promotion of the objects the major just freed.
     pub(super) fn after_major(&mut self, sample: Option<&Census>) {
         let promoted = core::mem::take(&mut self.promoted_since_major);
+        self.examined_since_major = 0;
         let Some(census) = sample else { return };
         let freed = census.freed_old_bytes;
         // Raise the small-heap ceiling only after the collector has exhausted it and
