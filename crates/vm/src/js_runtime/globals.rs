@@ -1619,6 +1619,9 @@ fn define(rt: &mut Rt, obj: Value, key: Value, descriptor: Value) -> PyResult<()
 }
 
 fn object_define_property(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if let Some(defined) = properties::define_quietly(rt, arg(args, 0), arg(args, 1), arg(args, 2)) {
+        return defined.map(|()| arg(args, 0));
+    }
     let obj = require_object(rt, arg(args, 0))?;
     define(rt, obj, arg(args, 1), arg(args, 2))?;
     Ok(obj)

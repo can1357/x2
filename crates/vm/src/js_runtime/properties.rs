@@ -1286,7 +1286,7 @@ fn describe(rt: &mut Rt, target: Gc<Dict>, key: Value, info: Value) -> PyResult<
     rooted(rt, 2, |rt, roots| {
         roots.set(0, key);
         roots.set(1, info);
-        let Some(template) = dict::shared_js_template(rt, [key].into_iter())? else {
+        let Some(template) = described_template(rt, key)? else {
             let data = metadata(rt, target)?;
             return metadata_set(rt, target, data, roots[0], roots[1]);
         };
@@ -1301,6 +1301,30 @@ fn describe(rt: &mut Rt, target: Gc<Dict>, key: Value, info: Value) -> PyResult<
         target.shape.forget_plain_table();
         Ok(())
     })
+}
+
+/// The string key [`describe`] last started a descriptor table for, by identity.
+static DESCRIBED_KEY: StateKey = StateKey::new("js.describe.key");
+/// The one-key literal template of [`DESCRIBED_KEY`].
+static DESCRIBED_TEMPLATE: StateKey = StateKey::new("js.describe.template");
+
+/// `dict::shared_js_template` of the one string `key`, remembered for the next object a
+/// site describes the same key of: the template depends on the key alone.
+fn described_template(rt: &mut Rt, key: Value) -> PyResult<Option<Gc<dict::FrozenDict>>> {
+    if state_rt(rt, &DESCRIBED_KEY) == key
+        && !rt.heap().alloc_observed()
+        && let Some(template) = Gc::<dict::FrozenDict>::downcast(state_rt(rt, &DESCRIBED_TEMPLATE))
+    {
+        return Ok(Some(template));
+    }
+    let template = dict::shared_js_template(rt, [key].into_iter())?;
+    if let Some(template) = template {
+        let owner = template.value(rt);
+        let vm = super::vm_of(rt);
+        vm.set_state(&DESCRIBED_KEY, key);
+        vm.set_state(&DESCRIBED_TEMPLATE, owner);
+    }
+    Ok(template)
 }
 
 /// Defines the accessor `key` of a builtin prototype that is never a namespace
@@ -1856,6 +1880,49 @@ pub(super) fn install_accessor(
             setter,
         },
     )
+}
+
+/// The storage and parsed descriptor of a `[[DefineOwnProperty]]` of `key` on `object`
+/// with `descriptor` that runs no guest code and has nothing to validate against but
+/// extensibility: `object` is an exact dict or `JsProtoDict` other than the global object
+/// that nothing watches, `key` a string it lacks (so no lazy value to compute and no
+/// current property), and `descriptor` a data descriptor literal of a remembered layout
+/// ([`layout_descriptor_fields`]), whose fields are read without a lookup.
+fn quiet_define(rt: &Rt, object: Value, key: Value, descriptor: Value) -> Option<(Gc<Dict>, Descriptor)> {
+    let target = super::exact_js_dict(rt, object)?;
+    if !key.is_str()
+        || object == state_rt(rt, &super::JS_BUILTINS_KEY)
+        || dict::watchers(target) != 0
+        || dict::lookup_fast(rt, target, key) != Some(None)
+    {
+        return None;
+    }
+    let [enumerable, configurable, value, writable, None, None] = layout_descriptor_fields(rt, descriptor)? else {
+        return None;
+    };
+    let (enumerable, configurable, writable) =
+        (enumerable.map(js_truthy), configurable.map(js_truthy), writable.map(js_truthy));
+    Some((target, Descriptor { value, getter: None, setter: None, enumerable, configurable, writable }))
+}
+
+/// `Object.defineProperty(object, key, descriptor)` in its common form ([`quiet_define`]),
+/// without the proxy, exotic-receiver and current-property steps the general define takes
+/// before reaching the same [`save`]. `None`, changing nothing, for any other form.
+///
+/// # Errors
+/// `TypeError` for a non-extensible `object`; allocation errors.
+pub(super) fn define_quietly(rt: &mut Rt, object: Value, key: Value, descriptor: Value) -> Option<PyResult<()>> {
+    let (target, requested) = quiet_define(rt, object, key, descriptor)?;
+    if !extensible(rt, target) {
+        return Some(Err(type_error(rt, "Cannot define property")));
+    }
+    let property = requested.complete();
+    Some(rooted(rt, 3, |rt, roots| {
+        roots.set(0, object);
+        roots.set(1, key);
+        roots.set(2, property.value);
+        save(rt, target, roots[1], property)
+    }))
 }
 
 /// `ValidateAndApplyPropertyDescriptor` on a dict, reporting a refusal.
