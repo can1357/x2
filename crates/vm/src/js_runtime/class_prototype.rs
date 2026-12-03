@@ -2000,9 +2000,19 @@ pub(super) fn set_property(rt: &mut Rt, obj: Value, key: Value, value: Value) ->
     Ok(true)
 }
 
-/// `[[DefineOwnProperty]]` of a prototype view or a class.
+/// `[[DefineOwnProperty]]` of an instance, a prototype view or a class.
 pub(super) fn define_own(rt: &mut Rt, obj: Value, key: Value, requested: &Descriptor) -> PyResult<Option<Outcome>> {
     if let Some(storage) = materialize_instance(rt, obj)? {
+        // A plain own value is a raw `__dict__` entry, which Python's lookup lets a data
+        // descriptor of the class (an accessor's `property`) beat. A descriptor table, even
+        // an empty one, makes the instance's own properties decide first
+        // ([`descriptor_storage`]) for reads, stores and deletes alike.
+        if dict::metadata(storage).is_none()
+            && let Some(name) = Gc::<Str>::exact(key)
+            && mro::lookup_cached(rt, rt.type_of(obj), name).is_some_and(|member| slots::is_data_descriptor(rt, member))
+        {
+            properties::metadata_of(rt, storage)?;
+        }
         return properties::define_checked(rt, storage, key, requested).map(Some);
     }
     let Some((side, class)) = resolve(rt, obj) else { return Ok(None) };
