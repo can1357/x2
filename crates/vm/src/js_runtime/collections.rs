@@ -209,6 +209,15 @@ fn is_exact(rt: &Rt, this: Value) -> bool {
     }
 }
 
+/// Whether `object`, an instance of the exact `Map` or `Set` class `class`, has own
+/// properties: its class's dict field holds their dictionary.
+#[inline]
+pub(super) fn exact_has_own_properties(object: Value, class: Gc<Type>) -> bool {
+    // SAFETY: an instance of `class` has the fields of its layout, the dict field among them.
+    let own = unsafe { instance::field_unchecked(object, u32::from(class.layout().dict_field)) };
+    Gc::<Dict>::downcast(own).is_some()
+}
+
 /// The existing table of an exact `Map` or `Set`.
 #[inline]
 fn exact_storage(rt: &Rt, this: Value) -> Option<Value> {
@@ -262,12 +271,13 @@ fn storage_slow(rt: &mut Rt, this: Value) -> PyResult<Value> {
     new_storage(rt, this)
 }
 
-#[cold]
 fn new_storage(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let ty = private_type(rt, &TABLE_TYPE)?;
     // SAFETY: an empty table has no outgoing GC edges.
     let fresh = unsafe { native::alloc_direct_in_place::<Table>(rt, ty, |table| Table::open_at(table)) }?;
-    instance::set_field(rt, this, STORAGE, fresh);
+    // SAFETY: every caller passes a `Map` or `Set` (or an instance of a subclass), whose
+    // first field is the storage.
+    unsafe { instance::set_field_unchecked(rt, this, STORAGE, fresh) };
     Ok(fresh)
 }
 
@@ -365,8 +375,9 @@ pub(super) fn construct_quiet(rt: &mut Rt, class: Gc<Type>, map: bool, args: &[V
             // An empty array leaves the table for the first insertion, as no iterable does.
             Some(items) if list::len(items) == 0 => {}
             Some(items) if !map => {
-                let target = storage(rt, object)?;
-                let table = table::of(&target);
+                let target = new_storage(rt, object)?;
+                // SAFETY: `new_storage` gives the private table.
+                let table = unsafe { guarded(&target) };
                 let mut index = 0;
                 while let Some(item) = list::item_at(items, index) {
                     let key = table.key(rt, item);
@@ -627,7 +638,8 @@ fn map_init(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
 
 /// Sets `key` to `value` in the table `target`.
 fn store(rt: &mut Rt, target: Value, key: Value, value: Value) -> PyResult<()> {
-    let table = table::of(&target);
+    // SAFETY: every caller passes the table [`storage`] gave it.
+    let table = unsafe { guarded(&target) };
     let key = table.key(rt, key);
     table.set(rt, target, key, value)
 }
@@ -812,7 +824,8 @@ fn set_init(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
 
 fn set_add(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    let table = table::of(&target);
+    // SAFETY: `storage` gives the private table.
+    let table = unsafe { guarded(&target) };
     let key = table.key(rt, key);
     table.set(rt, target, key, key.value())?;
     Ok(this)
@@ -1054,11 +1067,15 @@ pub(super) fn preview_entries(rt: &mut Rt, value: Value) -> PyResult<Option<Valu
 /// # Errors
 /// Allocation failure.
 pub(super) fn spread_plain(rt: &mut Rt, source: Value, map: bool, target: Gc<List>) -> PyResult<()> {
-    if !map && let Some(table) = existing(rt, source)? {
+    if !map {
+        let Some(table) = existing(rt, source)? else {
+            return Ok(());
+        };
         // On the native stack, which the collector scans; the table keeps them alive too.
-        let mut keys = [Value::UNDEFINED; 8];
-        if let Some(count) = table::of(&table).copy_keys(&mut keys) {
-            return list::extend_from_slice(rt, target, &keys[..count]);
+        let mut keys = [const { core::mem::MaybeUninit::<Value>::uninit() }; 8];
+        // SAFETY: `existing` gives the private table.
+        if let Some(keys) = unsafe { guarded(&table) }.copy_keys(&mut keys) {
+            return list::extend_from_slice(rt, target, keys);
         }
     }
     drain_plain(rt, source, map, |rt, value| list::append(rt, target, value))

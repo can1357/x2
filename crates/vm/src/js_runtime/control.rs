@@ -1,6 +1,7 @@
 //! Iteration-based destructuring, `for … in` cursors, static switch lookup and the async
 //! iteration steps of `for await` and `yield*` (`asyncfn`).
 
+use core::cell::Cell;
 use std::cmp::Ordering;
 
 use abi::Value;
@@ -31,6 +32,22 @@ static DEFAULT_ITERATOR: StateKey = StateKey::new("js.defaultIterator");
 pub(super) static ARRAY_VALUES: StateKey = StateKey::new("js.Array.values builtin");
 static RETURN_NAME: StateKey = StateKey::new("js.IteratorClose.return");
 
+/// The iteration proofs of an interpreter, each in its own cell: a check reads the words it
+/// compares and nothing else. Nothing replaces the whole record, so a shared reference to it
+/// ([`proofs`]) stays valid.
+#[derive(Default)]
+pub(crate) struct ArrayBindingGuard {
+    array: Cell<ArrayProof>,
+    /// The proofs of [`plain_table`] for `Set` and `Map`, in that order.
+    tables: [Cell<Option<TableProof>>; 2],
+    /// The type versions at which `Set` and `Map`, in that order, had their builtin `add`
+    /// and `set` ([`builtin_adder_version`]); 0 while unknown.
+    adders: [Cell<u32>; 2],
+    /// The versions of `Set` and `Map`, in that order, each with its metatype's, at which
+    /// the class constructed natively ([`native_constructor_versions`]); 0 while unknown.
+    constructors: [Cell<(u32, u32)>; 2],
+}
+
 /// The proof that default array iteration is intact, read with loads and compares alone: no
 /// state-table lookup and no downcast. `chain` is the array iterator prototype, its parent
 /// and `Object.prototype` as [`refresh_array_binding`] walked them (`None`: unproved); the
@@ -42,20 +59,20 @@ static RETURN_NAME: StateKey = StateKey::new("js.IteratorClose.return");
 /// Invariant: the first and last dictionaries are state roots, and the parent is read only
 /// after the first one's raw prototype link still names it, so no pointer is followed dead.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct ArrayBindingGuard {
+struct ArrayProof {
     chain: Option<[Gc<Dict>; 3]>,
     keys: [u32; 3],
     next_index: u32,
     next: Option<Value>,
     values: bool,
-    /// The proofs of [`plain_table`] for `Set` and `Map`, in that order.
-    tables: [Option<TableProof>; 2],
-    /// The type versions at which `Set` and `Map`, in that order, had their builtin `add`
-    /// and `set` ([`builtin_adder_version`]); 0 while unknown.
-    adders: [u32; 2],
-    /// The versions of `Set` and `Map`, in that order, each with its metatype's, at which
-    /// the class constructed natively ([`native_constructor_versions`]); 0 while unknown.
-    constructors: [(u32, u32); 2],
+}
+
+/// The iteration proofs of the interpreter running `rt`.
+#[inline(always)]
+fn proofs(rt: &Rt) -> &ArrayBindingGuard {
+    // SAFETY: JS helpers execute on the thread owning this Rt, and the record is only ever
+    // changed through its own cells.
+    unsafe { &*VmThread::from_rt_ref(rt).interpreter().js_array_binding.as_ptr() }
 }
 
 /// The proof that iterating an exact `Set` or `Map` without own properties runs no code:
@@ -288,8 +305,7 @@ pub(super) fn store_slot(rt: &mut Rt, target: Gc<Dict>, slot: &'static StateKey,
     vm_of(rt).set_state(slot, held);
     if core::ptr::eq(slot, &ARRAY_ITERATOR_PROPERTY) {
         // The kept proof of default array iteration records this slot's value.
-        let guard = &vm_of(rt).interpreter().js_array_binding;
-        guard.set(ArrayBindingGuard { chain: None, ..guard.get() });
+        proofs(rt).array.set(ArrayProof::default());
     }
     // The slot stands for a key of the prototype: compiled code that guards the
     // prototype's keys (or depends on them) relies on the slot too.
@@ -361,13 +377,11 @@ pub(super) fn array_iterator_close_absent(rt: &mut Rt) -> bool {
 /// prototype link and the live `next` value.
 #[inline]
 fn array_binding_intact(rt: &Rt) -> bool {
-    // SAFETY: JS helpers execute on the thread owning this Rt.
-    let guard = unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_array_binding.get();
-    array_chain_intact(rt, guard)
+    array_chain_intact(rt, proofs(rt).array.get())
 }
 
-#[inline]
-fn array_chain_intact(rt: &Rt, guard: ArrayBindingGuard) -> bool {
+#[inline(always)]
+fn array_chain_intact(rt: &Rt, guard: ArrayProof) -> bool {
     let Some([proto, parent, root]) = guard.chain else { return false };
     // The cached layout has one mutable raw link. In the exact parent dict, changing
     // its prototype override invalidates its keys. Object.prototype always ends the walk.
@@ -387,8 +401,7 @@ fn array_chain_intact(rt: &Rt, guard: ArrayBindingGuard) -> bool {
 /// the proof is out of date: a caller then decides by the lookups it replaces.
 #[inline]
 pub(super) fn array_iteration_intact(rt: &Rt) -> bool {
-    // SAFETY: JS helpers execute on the thread owning this Rt.
-    let guard = unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_array_binding.get();
+    let guard = proofs(rt).array.get();
     let intact = guard.values && array_chain_intact(rt, guard);
     debug_assert!(!intact || builtin_array_values(rt));
     intact
@@ -406,8 +419,7 @@ fn refresh_array_binding(rt: &mut Rt) -> bool {
         let keys = chain.map(|dict| dict::keys_version(rt, dict));
         if !keys.contains(&0) {
             let values = builtin_array_values(rt);
-            let guard = &vm_of(rt).interpreter().js_array_binding;
-            guard.set(ArrayBindingGuard { chain: Some(chain), keys, next_index, next: Some(next), values, ..guard.get() });
+            proofs(rt).array.set(ArrayProof { chain: Some(chain), keys, next_index, next: Some(next), values });
         }
     }
     true
@@ -1137,16 +1149,14 @@ fn plain_table(rt: &Rt, source: Value) -> Option<bool> {
         return None;
     }
     let class = rt.type_of(source);
-    // SAFETY: JS helpers execute on the thread owning this Rt.
-    let guard = unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_array_binding.get();
-    for (map, proof) in [false, true].into_iter().zip(guard.tables) {
-        if let Some(proof) = proof
+    for (map, proof) in [false, true].into_iter().zip(&proofs(rt).tables) {
+        if let Some(proof) = proof.get()
             && proof.class == class
             && class.version.get() == proof.version
             && proof.proto.keys_version.get() == proof.keys
             // SAFETY: the unique nonzero keys version still identifies this dict and slot.
             && unsafe { dict::value_at(proof.proto, proof.next_index) } == proof.next
-            && super::native_expando::storage(rt, source).is_none()
+            && !super::collections::exact_has_own_properties(source, class)
         {
             debug_assert_eq!(plain_table_lookups(rt, source), Some(map));
             return Some(map);
@@ -1161,34 +1171,24 @@ fn plain_table(rt: &Rt, source: Value) -> Option<bool> {
 /// hold its builtin `set` or `add`, which its constructor then need not look up; 0 when
 /// unknown.
 pub(super) fn builtin_adder_version(rt: &Rt, map: bool) -> u32 {
-    // SAFETY: JS helpers execute on the thread owning this Rt.
-    unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_array_binding.get().adders[usize::from(map)]
+    proofs(rt).adders[usize::from(map)].get()
 }
 
 /// Records `version` for [`builtin_adder_version`].
 pub(super) fn note_builtin_adder(rt: &Rt, map: bool, version: u32) {
-    // SAFETY: JS helpers execute on the thread owning this Rt.
-    let guard = &unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_array_binding;
-    let mut noted = guard.get();
-    noted.adders[usize::from(map)] = version;
-    guard.set(noted);
+    proofs(rt).adders[usize::from(map)].set(version);
 }
 
 /// The nonzero versions of the exact `Map` (`map`) or `Set` class and of its metatype at
 /// which the class was last seen to construct through its builtin `__new__` and initializer
 /// under the default type call; zeros when unknown.
 pub(super) fn native_constructor_versions(rt: &Rt, map: bool) -> (u32, u32) {
-    // SAFETY: JS helpers execute on the thread owning this Rt.
-    unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_array_binding.get().constructors[usize::from(map)]
+    proofs(rt).constructors[usize::from(map)].get()
 }
 
 /// Records `versions` for [`native_constructor_versions`].
 pub(super) fn note_native_constructor(rt: &Rt, map: bool, versions: (u32, u32)) {
-    // SAFETY: JS helpers execute on the thread owning this Rt.
-    let guard = &unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_array_binding;
-    let mut noted = guard.get();
-    noted.constructors[usize::from(map)] = versions;
-    guard.set(noted);
+    proofs(rt).constructors[usize::from(map)].set(versions);
 }
 
 /// [`plain_table`] by the lookups its kept proof stands for.
@@ -1205,11 +1205,7 @@ fn prove_plain_table(rt: &Rt, class: Gc<Type>, map: bool) {
     let Some((proto, next_index, next)) = kind.next_slot(rt) else { return };
     let (version, keys) = (class.version.get(), proto.keys_version.get());
     if version != 0 && keys != 0 && keys != dict::KEYS_UNCACHEABLE {
-        // SAFETY: JS helpers execute on the thread owning this Rt.
-        let guard = &unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_array_binding;
-        let mut proofs = guard.get();
-        proofs.tables[usize::from(map)] = Some(TableProof { class, version, proto, keys, next_index, next });
-        guard.set(proofs);
+        proofs(rt).tables[usize::from(map)].set(Some(TableProof { class, version, proto, keys, next_index, next }));
     }
 }
 

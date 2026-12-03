@@ -1197,11 +1197,10 @@ fn trace_js_new(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<P
     if !names.is_none() {
         return None;
     }
-    if proxy::is_proxy_constructor(rt, ctor) {
-        return Some(proxy::create(rt, arg(rest, 0), arg(rest, 1)));
+    if let Some((class, map)) = collections::quiet_class(rt, ctor, rest) {
+        return Some(collections::construct_quiet(rt, class, map, rest));
     }
-    let (class, map) = collections::quiet_class(rt, ctor, rest)?;
-    Some(collections::construct_quiet(rt, class, map, rest))
+    proxy::is_proxy_constructor(rt, ctor).then(|| proxy::create(rt, arg(rest, 0), arg(rest, 1)))
 }
 static JS_CONSTRUCTOR_RESULT: MethodDef = MethodDef::method(
     "_js_constructor_result",

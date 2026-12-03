@@ -150,6 +150,10 @@ impl Key {
         if value.is_int() {
             return Self::mix(value, value.as_int() as u64);
         }
+        if !value.is_heap() {
+            // No string and no `BigInt`: an immediate is its own key.
+            return Self::mix(value, value.to_bits());
+        }
         if let Some(text) = Gc::<Str>::exact(value) {
             // The runtime's salted content hash is already distributed.
             return Self { value, hash: string::hash(rt, text) as u64 };
@@ -640,18 +644,23 @@ impl Table {
         }
     }
 
-    /// The live keys in insertion order when they fit `keys`, without stepping a cursor;
-    /// `None` when there are more.
-    pub(super) fn copy_keys(&self, keys: &mut [Value]) -> Option<usize> {
+    /// The live keys in insertion order, written to the front of `keys`, when they fit it,
+    /// without stepping a cursor; `None` when there are more.
+    pub(super) fn copy_keys<'a>(&self, keys: &'a mut [MaybeUninit<Value>]) -> Option<&'a [Value]> {
         let live = self.live.get();
         if live > keys.len() {
             return None;
         }
-        let entries = self.entries.borrow();
-        for (slot, entry) in keys.iter_mut().zip(entries.iter().filter(|entry| entry.is_live())) {
-            *slot = entry.key;
+        // SAFETY: as in `probe`: nothing mutates the entries while they are read here.
+        let entries = unsafe { &*self.entries.as_ptr() };
+        let mut count = 0;
+        for entry in entries.iter().filter(|entry| entry.is_live()) {
+            keys[count].write(entry.key);
+            count += 1;
         }
-        Some(live)
+        debug_assert_eq!(count, live);
+        // SAFETY: the first `count` elements were written just above.
+        Some(unsafe { core::slice::from_raw_parts(keys.as_ptr().cast::<Value>(), count) })
     }
 
     /// Publishes the buffer addresses after growth, compaction or clear and before the
@@ -1087,7 +1096,35 @@ impl Table {
         }
     }
 
-    fn append(&self, rt: &mut Rt, owner: Value, key: Key, value: Value, mut slot: usize) -> PyResult<()> {
+    /// Appends the absent `key`, whose probe ended at the empty `slot` (any slot for a table
+    /// without an index). The entry that fits the spare capacity under the index's load
+    /// limit is a handful of stores; growth, reindexing and the cursor index are out of line.
+    #[inline]
+    fn append(&self, rt: &mut Rt, owner: Value, key: Key, value: Value, slot: usize) -> PyResult<()> {
+        // SAFETY: as in `append_slow`; the cursor index is only read.
+        let (entries, slots, cursor_index) =
+            unsafe { (&mut *self.entries.as_ptr(), &mut *self.slots.as_ptr(), &*self.live_index.as_ptr()) };
+        let live = self.live.get() + 1;
+        let pos = entries.len();
+        if live * INDEX_SPREAD > slots.len() || pos >= entries.capacity() || pos >= EMPTY as usize || cursor_index.is_some() {
+            return self.append_slow(rt, owner, key, value, slot);
+        }
+        let seq = self.next_seq.get();
+        entries.push(Entry { key: key.value, value: Cell::new(value), hash: key.hash, seq });
+        self.count.set(pos + 1);
+        self.next_seq.set(seq + 1);
+        // SAFETY: the caller's probe of this index, which is not empty, ended at `slot`.
+        unsafe { *slots.get_unchecked_mut(slot) = pos as u32 };
+        self.remember(rt, key.value, slot, pos as u32);
+        self.live.set(live);
+        if key.value.is_heap() || value.is_heap() {
+            barrier(rt, owner);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn append_slow(&self, rt: &mut Rt, owner: Value, key: Key, value: Value, mut slot: usize) -> PyResult<()> {
         let live = self.live.get() + 1;
         // SAFETY: Table is thread-confined, no caller holds a borrow of either buffer, and
         // nothing runs guest code, allocates on the GC heap or reenters the table before the
