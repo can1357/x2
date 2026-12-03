@@ -741,6 +741,11 @@ lowering. The recipe is documented on `gc::Heap::cursor_addr`, with all offsets 
   version the `__name__` entry was found under. The tuple is complete before the function's
   grant, so any failure (a check, or a size class without a contiguous or sparse slot)
   calls `new_function` with at most an unreferenced tuple made.
+  A parent that is not a constant (a frame function read from its header) qualifies below
+  two captures: the recorder leaves the function it ran in the unused window word `w1` as a
+  witness, the image is built from the witness's namespaces, and two compares of the
+  parent's `globals` and `builtins` against them come first, leaving through the
+  instruction's exit on a mismatch.
 - **Always the helper** for large sizes, for empty tuples, for lists with a heap buffer, and
   for types with a finalizer (`HAS_FINALIZER`, registered by `finish_object`; the flag only
   appears with a namespace change, which fails the `type.version` guard the recorder emits
