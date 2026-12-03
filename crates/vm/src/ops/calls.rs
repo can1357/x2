@@ -518,8 +518,16 @@ unsafe fn js_new_call(
     // SAFETY: the running thread, borrowed after the construction above gave its runtime back.
     let vm = unsafe { VmThread::from_thread_ref(st.th) };
     // What `js_new`'s first hook constructs (the `Proxy` constructor, a proxy, a bound
-    // function) has no plan: the probes below would only look its class up to find none.
-    if !tracing && !js_runtime::proxy::constructs(&vm.rt, ctor) {
+    // function) has no plan, and the probes below would only look its class up to find
+    // none: the hook runs here, as `js_new` would run it first.
+    if !tracing && js_runtime::proxy::constructs(&vm.rt, ctor) {
+        let (args, nargs) = (st.base.wrapping_add(o.b() + 1), o.c() - 1);
+        let value = slow!(st, o, js_new_hooked(st.th, ctor, args, nargs));
+        // SAFETY: A is a verified register, written only after the construction succeeded.
+        unsafe { st.w(o.a(), value) };
+        return Ctl::Next;
+    }
+    if !tracing {
         let plan = js_runtime::js_new_plan(&vm.rt, ctor);
         // A class whose initializer is a native taking `this` (an open class's).
         let native = Gc::<Type>::downcast(ctor)
@@ -583,6 +591,20 @@ unsafe fn js_new_call(
 /// # Safety
 /// As `CALL`, generic variant, X fetched; B holds the constructor `class`, the `C - 1`
 /// arguments follow it, and `init` is its current initializer.
+/// `new ctor(...args)` for a constructor `proxy::constructs` answers for.
+///
+/// # Safety
+/// `th` is published by `slow!` and `args` points at the verified, rooted argument window.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn js_new_hooked(th: *mut Thread, ctor: Value, args: *const Value, nargs: usize) -> u64 {
+    // SAFETY: caller contract.
+    let (rt, args) = unsafe { (Rt::from_thread(th), slice::from_raw_parts(args, nargs)) };
+    to_abi(js_runtime::proxy::new_hook(rt, ctor, args).map(|constructed| {
+        constructed.expect("the hook constructs what `constructs` answers for")
+    }))
+}
+
 unsafe fn js_new_native_call(st: &mut St, o: impl Operands, class: Gc<Type>, init: Value) -> Ctl {
     let args = st.base.wrapping_add(o.b() + 1);
     let nargs = o.c() - 1;

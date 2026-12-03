@@ -272,7 +272,7 @@ pub(crate) fn constructs(rt: &Rt, ctor: Value) -> bool {
 ///
 /// # Errors
 /// As `ProxyCreate` and a proxy's `[[Construct]]`.
-pub(super) fn new_hook(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Option<Value>> {
+pub(crate) fn new_hook(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Option<Value>> {
     if is_proxy(rt, ctor) || super::protos::bound_parts(ctor).is_some() {
         return construct(rt, ctor, args, ctor).map(Some);
     }
