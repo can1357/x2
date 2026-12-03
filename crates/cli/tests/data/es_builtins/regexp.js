@@ -18,6 +18,20 @@ t("literal identity", () => { const lit = () => /z/g; const a = lit(); a.lastInd
 t("clone", () => { const r = /q/gi; r.lastIndex = 5; const c = structuredClone(r); return [String(c), c.lastIndex, Reflect.ownKeys(c)]; });
 t("subclass", () => { class R extends RegExp { constructor(s) { super(s, "g"); this.extra = 1; } } const r = new R("b"); return [r.lastIndex, r.test("abc"), r.lastIndex]; });
 
+// A warmed literal site must still allocate a new object with a fresh lastIndex.
+{
+  const fresh = () => /x/g;
+  let previous = fresh();
+  for (let i = 0; i < 96; i++) {
+    previous.lastIndex = 42;
+    const next = fresh();
+    if (previous === next || !next.test("x") || next.lastIndex !== 1 || previous.lastIndex !== 42) {
+      throw new Error("repeated RegExp literal reused a receiver or its lastIndex");
+    }
+    previous = next;
+  }
+}
+
 // Exercise one warmed boolean call site across storage widths, then change its exec.
 {
   function check(ok, step) { if (!ok) throw new Error("RegExp.test: " + step); }

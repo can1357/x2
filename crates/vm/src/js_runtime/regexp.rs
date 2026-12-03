@@ -653,13 +653,13 @@ fn regexp_literal(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let source = objects::tuple::item(recipe, 0);
     let flags = objects::tuple::item(recipe, 1);
     let mut sites = super::state_rt(rt, &LITERAL_SITES);
-    if sites.is_unbound() {
-        sites = super::weak_collections::new_map(rt)?;
-        super::vm_of(rt).set_state(&LITERAL_SITES, sites);
-    }
-    let compiled = match super::weak_collections::get(rt, sites, site)? {
+    let compiled = match super::weak_collections::trusted_get(sites, site) {
         Some(compiled) => compiled,
         None => {
+            if sites.is_unbound() {
+                sites = super::weak_collections::new_map(rt)?;
+                super::vm_of(rt).set_state(&LITERAL_SITES, sites);
+            }
             if !source.is_str() || !flags.is_str() {
                 return Err(type_error(rt, "expected string RegExp literal source and flags"));
             }
@@ -669,12 +669,7 @@ fn regexp_literal(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         }
     };
     let ty = regexp_type(rt)?;
-    let result = instance::new(rt, ty)?;
-    instance::set_field(rt, result, SOURCE, source);
-    instance::set_field(rt, result, FLAGS, flags);
-    instance::set_field(rt, result, PROGRAM, compiled);
-    instance::set_field(rt, result, LAST_INDEX, int_value(0));
-    Ok(result)
+    instance::new_with_fields(rt, ty, [source, flags, compiled, Value::UNBOUND, int_value(0)])
 }
 
 fn shared_compiled(rt: &mut Rt, source: Value, flags: Value) -> PyResult<Value> {
