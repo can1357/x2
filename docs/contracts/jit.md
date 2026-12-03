@@ -2409,9 +2409,9 @@ descriptors behind their shadow checks).
 
 **Generator frames: guards and fields** (VmCallFast's half of Main's decision (c); frames,
 snapshots and the alias class are the recorder core's). The generator object
-(`vm::generator::GenCore`, `#[repr(C)]`, slot image inline at byte 128) is addressed through
+(`vm::generator::GenCore`, `#[repr(C)]`, slot image inline at byte 112) is addressed through
 the field ids `gen.state` (u8 @16), `gen.pc` (u32 @24, the resume word offset), `gen.yield_pc`
-(u32 @28), `gen.image_top` (u32 @40), `gen.func` (val @48, read-only) and `gen.image` (val @128,
+(u32 @28), `gen.image_top` (u32 @40), `gen.func` (val @48, read-only) and `gen.image` (val @112,
 the first image slot: `FREF gen.image`, then `AREF`/`ALOAD`/`ASTORE` with a `KI64` slot index,
 exactly like `tuple.item0`). Inlining the body of a generator `g` from its resume point
 (`access::gen_frame_guards(rec, g, code, pc)`):

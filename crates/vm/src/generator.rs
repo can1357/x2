@@ -9,9 +9,12 @@
 //! All three families share [`GenCore`] followed inline by the **slot image**. JS coroutines
 //! start with the argument prefix or the largest suspension seen; other images cover the full frame. Slot 0 is the object
 //! itself. The core holds the state ([`GenState`]), the function (giving the code, `KBASE`
-//! and globals), `__name__`/`__qualname__`, the resume PC, the PC of the suspended `YIELD`,
+//! and globals), the resume PC, the PC of the suspended `YIELD`,
 //! the slot that receives the next sent value, and the object's own handled-exception entry
 //! (codegen.md §1.2), which is linked on top of the thread's stack while the frame runs.
+//! An object whose body is not JavaScript keeps the `__name__` and `__qualname__` its
+//! function had at creation in two slots after the image; a JavaScript body reads its
+//! function's until Python assigns one ([`GenCore::name`]).
 //!
 //! # Entering and leaving a `GEN` frame
 //!
@@ -254,9 +257,10 @@ pub struct GenCore {
     /// the padding before `func`; the native frame/slot offsets stay unchanged.
     image_capacity: Cell<u32>,
     func: Cell<Value>,
-    name: Cell<Value>,
-    qualname: Cell<Value>,
-    finalizer: Cell<Value>,
+    /// The `sys.set_asyncgen_hooks` finalizer of an async generator whose body is not
+    /// JavaScript. A JavaScript body is never finalized: there the word holds the
+    /// `(name, qualname)` tuple Python assigned, `None` while it reads its function's.
+    finalizer_or_js_names: Cell<Value>,
     frame: Cell<Value>,
     /// `cr_origin` for coroutines; the lazily created own-property dict for JS generators.
     /// The two uses are disjoint by family. Both are strong edges, initially `None`.
@@ -398,23 +402,53 @@ impl GenCore {
         Gc::<Function>::exact(self.func.get()).expect("a generator's function is a function")
     }
 
-    /// `__name__`.
+    /// `__name__`: the function's when the object was created, or the one assigned since.
+    /// A JavaScript body reads its function's current one until Python assigns one.
     #[inline]
-    pub const fn name(&self) -> Value {
-        self.name.get()
+    pub fn name(&self) -> Value {
+        self.name_at(0, FunctionField::Name)
     }
 
-    /// `__qualname__`.
+    /// `__qualname__`, as [`Self::name`].
     #[inline]
-    pub const fn qualname(&self) -> Value {
-        self.qualname.get()
+    pub fn qualname(&self) -> Value {
+        self.name_at(1, FunctionField::QualName)
+    }
+
+    fn name_at(&self, index: usize, field: FunctionField) -> Value {
+        if self.flags.get() & JS_BODY == 0 {
+            // SAFETY: both slots are written at creation.
+            return unsafe { self.names().add(index).read() };
+        }
+        match Gc::<tuple::Tuple>::exact(self.finalizer_or_js_names.get()) {
+            Some(names) => tuple::item(names, index),
+            None => self.func().field(field),
+        }
+    }
+
+    /// The `__name__` and `__qualname__` slots of an object whose body is not JavaScript:
+    /// [`NAME_SLOTS`] values after its inline image, which such an object never spills.
+    const fn names(&self) -> *mut Value {
+        debug_assert!(self.flags.get() & JS_BODY == 0 && !self.spilled.get());
+        // SAFETY: the allocation of such an object extends that far (`object_size`).
+        unsafe {
+            ptr::from_ref(self)
+                .add(1)
+                .cast::<Value>()
+                .cast_mut()
+                .add(self.image_capacity.get() as usize)
+        }
     }
 
     /// The finalizer `sys.set_asyncgen_hooks` installed when an async generator first ran
     /// ([`finalize`] calls it), or `None`.
     #[inline]
     pub const fn finalizer(&self) -> Value {
-        self.finalizer.get()
+        if self.flags.get() & JS_BODY == 0 {
+            self.finalizer_or_js_names.get()
+        } else {
+            Value::NONE
+        }
     }
 
     /// The cached frame object ([`traceback::generator_frame`]), or `None` before the first
@@ -451,9 +485,9 @@ impl GenCore {
         &self.exc
     }
 
-    /// Content size: the core plus the image.
+    /// Content size: the core, the image and the names of a body that is not JavaScript.
     const fn content_size(&self) -> usize {
-        size_of::<Self>() + self.image_capacity.get() as usize * size_of::<Value>()
+        object_size(self.image_capacity.get() as usize, self.flags.get() & JS_BODY != 0)
     }
 
     /// The initialised prefix of the image (`[0, image_top)`), read through `self`'s own
@@ -487,12 +521,14 @@ impl GenCore {
         }
         tracer.values(&[
             self.func.get(),
-            self.name.get(),
-            self.qualname.get(),
-            self.finalizer.get(),
+            self.finalizer_or_js_names.get(),
             self.origin_or_js_dict.get(),
             self.exc.value(),
         ]);
+        if self.flags.get() & JS_BODY == 0 {
+            // SAFETY: both slots are written at creation.
+            tracer.values(unsafe { slice::from_raw_parts(self.names().cast_const(), NAME_SLOTS) });
+        }
         tracer.borrowed(self.frame.get());
         let warn_only =
             self.header.kind() == ObjKind::Coroutine && self.state.get() == GenState::Created;
@@ -805,21 +841,46 @@ impl AnyGen {
     }
 
     /// Sets `__name__`.
-    pub fn set_name(self, rt: &Rt, name: Value) {
-        rt.barrier_object(self.header_ptr());
-        self.name.set(name);
+    ///
+    /// # Errors
+    /// Allocation failure, for a JavaScript body's first assigned name.
+    pub fn set_name(self, rt: &mut Rt, name: Value) -> PyResult<()> {
+        self.store_name(rt, 0, name)
     }
 
     /// Sets `__qualname__`.
-    pub fn set_qualname(self, rt: &Rt, qualname: Value) {
-        rt.barrier_object(self.header_ptr());
-        self.qualname.set(qualname);
+    ///
+    /// # Errors
+    /// As [`Self::set_name`].
+    pub fn set_qualname(self, rt: &mut Rt, qualname: Value) -> PyResult<()> {
+        self.store_name(rt, 1, qualname)
     }
 
-    /// Records the async-generator finalizer (the protocol's first iteration does).
-    pub fn set_finalizer(self, rt: &Rt, finalizer: Value) {
+    /// Stores an assigned name: in its slot, or for a JavaScript body, which has none, in a
+    /// new record of both names.
+    fn store_name(self, rt: &mut Rt, index: usize, value: Value) -> PyResult<()> {
+        if self.flags() & JS_BODY == 0 {
+            rt.barrier_object(self.header_ptr());
+            // SAFETY: one of the object's two name slots.
+            unsafe { self.names().add(index).write(value) };
+            return Ok(());
+        }
+        // A native-stack array: the conservative scan keeps both alive across the allocation.
+        let mut names = [self.name(), self.qualname()];
+        names[index] = value;
+        let record = tuple::from_slice(rt, &names)?;
         rt.barrier_object(self.header_ptr());
-        self.finalizer.set(finalizer);
+        self.finalizer_or_js_names.set(record);
+        Ok(())
+    }
+
+    /// Records the async-generator finalizer (the protocol's first iteration does). A
+    /// JavaScript body is never finalized ([`finalize`]), so it keeps none.
+    pub fn set_finalizer(self, rt: &Rt, finalizer: Value) {
+        if self.flags() & JS_BODY == 0 {
+            rt.barrier_object(self.header_ptr());
+            self.finalizer_or_js_names.set(finalizer);
+        }
     }
 
     /// Caches the frame object ([`traceback::generator_frame`] does).
@@ -1031,7 +1092,7 @@ fn plan(rt: &mut Rt, kind: GenKind, code: Gc<Code>) -> PyResult<(usize, Gc<Type>
     };
     let plan = rt
         .heap()
-        .alloc_site(family, content_size(capacity))
+        .alloc_site(family, object_size(capacity, code.has_flags(CodeFlags::JS)))
         .filter(|_| plain)
         .map(|site| GenPlan { ty: ty.header_ptr().cast(), site, capacity: capacity as u32 });
     if let Some(plan) = plan {
@@ -1040,9 +1101,14 @@ fn plan(rt: &mut Rt, kind: GenKind, code: Gc<Code>) -> PyResult<(usize, Gc<Type>
     Ok((capacity, ty, plan))
 }
 
-/// Content size of an object whose inline image holds `capacity` slots.
-const fn content_size(capacity: usize) -> usize {
-    size_of::<GenCore>() + capacity * size_of::<Value>()
+/// The `__name__` and `__qualname__` slots after the image of an object whose body is not
+/// JavaScript ([`GenCore::names`]).
+const NAME_SLOTS: usize = 2;
+
+/// Content size of an object whose inline image holds `capacity` slots: the core, the
+/// image and, unless the body is JavaScript (`js`), the name slots.
+const fn object_size(capacity: usize, js: bool) -> usize {
+    size_of::<GenCore>() + (capacity + if js { 0 } else { NAME_SLOTS }) * size_of::<Value>()
 }
 
 /// [`alloc`] without the origin: a granted slot of the plan cached on the code, then each
@@ -1072,7 +1138,7 @@ fn alloc_object(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<
 fn alloc_object_slow(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<AnyGen> {
     let code = function.code();
     let (capacity, ty, _) = plan(rt, kind, code)?;
-    let size = content_size(capacity);
+    let size = object_size(capacity, code.has_flags(CodeFlags::JS));
     // SAFETY: as in `alloc_object`.
     let header = unsafe {
         match kind {
@@ -1102,8 +1168,8 @@ fn registered(rt: &mut Rt, object: AnyGen) -> PyResult<AnyGen> {
 /// Allocates nothing: the object is complete before anything can trace it.
 ///
 /// # Safety
-/// `header` is a new allocation of [`content_size`]`(capacity)` bytes with its header
-/// written, of the family of `kind`.
+/// `header` is a new allocation of [`object_size`] bytes for `capacity` and `code` with its
+/// header written, of the family of `kind`.
 #[inline(always)]
 unsafe fn init_core(
     header: NonNull<GcHeader>,
@@ -1128,14 +1194,18 @@ unsafe fn init_core(
         (&raw mut (*core).image_top).write(Cell::new(0));
         (&raw mut (*core).image_capacity).write(Cell::new(capacity as u32));
         (&raw mut (*core).func).write(Cell::new(Value::heap(Kind::Func, function.as_ptr())));
-        (&raw mut (*core).name).write(Cell::new(function.field(FunctionField::Name)));
-        (&raw mut (*core).qualname).write(Cell::new(function.field(FunctionField::QualName)));
-        (&raw mut (*core).finalizer).write(Cell::new(Value::NONE));
+        (&raw mut (*core).finalizer_or_js_names).write(Cell::new(Value::NONE));
         (&raw mut (*core).frame)
             .write(Cell::new(if capacity == nslots { Value::NONE } else { Value::MISSING }));
         (&raw mut (*core).origin_or_js_dict).write(Cell::new(Value::NONE));
         (&raw mut (*core).auxiliary).write(Cell::new(ptr::null_mut()));
         (&raw mut (*core).exc).write(ExcEntry::owned(header));
+        if !js {
+            // The function's names now: Python sees them even after it renames the function.
+            let names = core.add(1).cast::<Value>().add(capacity);
+            names.write(function.field(FunctionField::Name));
+            names.add(1).write(function.field(FunctionField::QualName));
+        }
     }
     AnyGen {
         core: header.cast(),

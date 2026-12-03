@@ -205,9 +205,9 @@ fields! {
     41 GenFunc "gen.func" 48 Val true,
     /// The first slot of a generator's inline slot image (`FREF` base for `AREF`, like
     /// `tuple.item0`).
-    42 GenImage "gen.image" 128 Val false,
+    42 GenImage "gen.image" 112 Val false,
     /// `GenCore.frame`: the cached `gi_frame` object, or `None`.
-    43 GenFrame "gen.frame" 80 Val false,
+    43 GenFrame "gen.frame" 64 Val false,
     /// `Dict.slots`: the index table's size (a power of two, or 0).
     44 DictSlots "dict.slots" 56 U64 false,
     /// `Dict.indices`: the index table (entry numbers, `index_width(slots)` bytes each).
@@ -252,7 +252,7 @@ fields! {
     63 SetMutations "set.mutations" 48 U64 false,
     /// The handled exception of a generator's own entry (`GenCore.exc.value`): `None` unless
     /// the object was suspended inside an `except` clause.
-    64 GenExc "gen.exc" 104 Val false,
+    64 GenExc "gen.exc" 88 Val false,
     /// The list sort's mutation sentinel: stores must not bypass it while set.
     65 ListSorting "list.sorting" 40 U8 true,
     /// The start value of an exact slice.

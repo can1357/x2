@@ -1142,8 +1142,7 @@ fn set_name(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
     let Some(value) = value.filter(|v| rt.has_type_flags(*v, TypeFlags::STR_SUBCLASS)) else {
         return Err(rt.raise(Exc::TypeError, "__name__ must be set to a string object"));
     };
-    gen_of(this).set_name(rt, value);
-    Ok(())
+    gen_of(this).set_name(rt, value)
 }
 fn set_qualname(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
     let Some(value) = value.filter(|v| rt.has_type_flags(*v, TypeFlags::STR_SUBCLASS)) else {
@@ -1152,8 +1151,7 @@ fn set_qualname(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> 
             "__qualname__ must be set to a string object",
         ));
     };
-    gen_of(this).set_qualname(rt, value);
-    Ok(())
+    gen_of(this).set_qualname(rt, value)
 }
 fn code(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(gen_of(this).func().code().value(rt))

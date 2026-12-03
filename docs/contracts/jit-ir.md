@@ -812,8 +812,8 @@ private; offsets are derived from the `#[repr(C)]` definitions cited and re-chec
 | 39 | `gen.yield_pc` | 28 | u32 | `GenCore.yield_pc` |
 | 40 | `gen.image_top` | 40 | u32 | `GenCore.image_top` |
 | 41 | `gen.func` | 48 | val ro | `GenCore.func` |
-| 42 | `gen.image` | 128 | val | first slot of the inline slot image (`size_of::<GenCore>()`); `FREF` base for `AREF`/`ALOAD`/`ASTORE` like `tuple.item0`. A separate alias class in `opt::mem`, keyed by the generator |
-| 43 | `gen.frame` | 80 | val | `GenCore.frame`: the cached `gi_frame` object, or `None` |
+| 42 | `gen.image` | 112 | val | first slot of the inline slot image (`size_of::<GenCore>()`); `FREF` base for `AREF`/`ALOAD`/`ASTORE` like `tuple.item0`. A separate alias class in `opt::mem`, keyed by the generator |
+| 43 | `gen.frame` | 64 | val | `GenCore.frame`: the cached `gi_frame` object, or `None` |
 | 44 | `dict.slots` | 48 | u64 | `Dict.slots` (crates/objects/src/dict.rs:52-69): index table size, power of two or 0 |
 | 45 | `dict.indices` | 56 | ptr | `Dict.indices`: entry numbers, `index_width(slots)` bytes each, `max` = EMPTY, `max-1` = DUMMY |
 | 46 | `dict.entries` | 64 | ptr | `Dict.entries`: `[key, value]` words, `[hash, key, value]` when `mode & 1`; base of `AREF` (own alias class) |
