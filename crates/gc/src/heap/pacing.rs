@@ -25,6 +25,13 @@ pub(super) const MAJOR_BACKOFF_LIMIT: u32 = 3;
 /// that end a startup floor ([`super::Heap::set_startup_major_floor`]).
 pub(super) const STARTUP_QUIET_MINORS: u32 = 16;
 const MINOR_TARGET: Duration = Duration::from_millis(12);
+/// The pause past which a minor that kept most of what it examined stops the budget's
+/// growth: its survivors are marked once at any budget, so a longer interval concentrates
+/// the same marking rather than adding to it.
+const SURVIVING_TARGET: Duration = Duration::from_millis(24);
+/// How far past `max_budget_bytes` the budget may grow while minors keep most of what they
+/// examine ([`Nursery::limit`]).
+const SURVIVING_BUDGET_FACTOR: usize = 4;
 /// Age fieldless arena survivors only when they are common: the 256K string ring kept
 /// 46–70% of candidates alive, but the 1K ring kept less than 1%, too few to replay owners.
 const AGING_SURVIVAL_DIVISOR: usize = 8;
@@ -122,11 +129,15 @@ impl Nursery {
         let freed = census.freed_bytes;
         let young = census.promoted_bytes + census.retained_bytes + freed;
         let surviving = young != 0 && freed < young.div_ceil(2);
+        if young != 0 && !surviving && self.surviving {
+            self.surviving = false;
+            self.bytes = self.bytes.min(self.ceiling);
+        }
         self.pause_ceiling = if surviving {
             // A minor that keeps most of what it examines marks the same survivors at any
             // budget: half the budget would repeat the marking sooner, not shorten it, so a
-            // pause over target only stops the growth.
-            if pause > MINOR_TARGET { self.bytes } else { self.maximum }
+            // long pause only stops the growth.
+            if pause > SURVIVING_TARGET { self.bytes } else { usize::MAX }
         } else if pause > MINOR_TARGET {
             (self.bytes / 2).max(self.minimum)
         } else if pause > MINOR_TARGET / 2 {
@@ -147,15 +158,11 @@ impl Nursery {
         if surviving {
             // The survivors are marked once whatever the budget, and those that die before
             // a later minor are then never marked: 50k pending async calls that settle
-            // after the burst took four minors promoting 585k objects, and one promoting
-            // 358k with the budget at the live heap's size.
+            // after the burst took four minors promoting 585k objects, one promoting 358k
+            // with the budget held to 64 MiB, and none at the live heap's size.
             self.surviving = true;
             self.grow();
             return;
-        }
-        if self.surviving {
-            self.surviving = false;
-            self.bytes = self.bytes.min(self.ceiling);
         }
         // Every minor pays its root scan and sweep whatever survives: fewer scans.
         self.streak += 1;
@@ -199,11 +206,15 @@ impl Nursery {
     }
 
     /// The largest budget growth may reach: the ceiling, or while minors keep most of what
-    /// they examine the live heap's size. Such a nursery holds mostly live objects, so it
-    /// adds less garbage to the peak than a quarter of the live heap that mostly dies.
+    /// they examine the live heap's size (JSC's eden for a small heap is as large, and a
+    /// burst of retained objects no larger than that is then never marked young), within
+    /// [`SURVIVING_BUDGET_FACTOR`] times the maximum. Such a nursery holds mostly live
+    /// objects, so it adds less garbage to the peak than a quarter of the live heap that
+    /// mostly dies. Twice the live heap cost binary_trees 1.7% of its instructions.
     fn limit(&self) -> usize {
         if self.surviving {
-            self.ceiling.max(self.live.min(self.maximum))
+            let reach = self.maximum.saturating_mul(SURVIVING_BUDGET_FACTOR);
+            self.ceiling.max(self.live.min(reach))
         } else {
             self.ceiling
         }
@@ -342,15 +353,23 @@ mod tests {
         nursery.set_ceiling(32 << 20, 0);
         sample(&mut nursery, 51, 0, 49);
         assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET, "at once");
+        let census = Census { promoted_bytes: 75, freed_bytes: 25, ..Census::default() };
+        nursery.after_minor(&census, super::SURVIVING_TARGET * 2);
+        assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET, "a long pause stops the growth, no more");
         for _ in 0..8 {
             sample(&mut nursery, 100, 0, 0);
         }
         assert_eq!(nursery.bytes, 32 << 20, "the live heap, past the 8 MiB ceiling");
-        let census = Census { promoted_bytes: 75, freed_bytes: 25, ..Census::default() };
         nursery.after_minor(&census, super::MINOR_TARGET * 2);
         assert_eq!(nursery.bytes, 32 << 20, "half the budget would mark the same sooner");
         nursery.set_ceiling(16 << 20, 0);
         assert_eq!(nursery.bytes, 16 << 20, "the live heap shrank");
+        nursery.set_ceiling(1 << 30, 0);
+        for _ in 0..8 {
+            sample(&mut nursery, 100, 0, 0);
+        }
+        assert_eq!(nursery.bytes, 4 * DEFAULT_MAX_BUDGET, "never past four times the maximum");
+        nursery.set_ceiling(16 << 20, 0);
         sample(&mut nursery, 50, 0, 50);
         assert_eq!(nursery.bytes, super::SMALL_HEAP_CEILING, "half died: back to the ceiling");
         sample(&mut nursery, 0, 10, 90);

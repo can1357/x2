@@ -434,12 +434,14 @@ allocation is smaller than the budget.
 The budget doubles after two consecutive samples that freed at least half of the young bytes
 they examined: every minor pays its root scan and sweep even when most objects die young.
 A sample that kept more than half doubles it at once, and while such samples last the
-budget may pass the ceiling, up to the live bytes the last automatic major left (never past
-`max_budget_bytes`): the survivors are marked once whatever the budget, the ones that die
+budget may pass the ceiling, up to the live bytes the last automatic major left (never
+past four times `max_budget_bytes`): the survivors are marked once whatever the budget, the ones that die
 before a later minor are then never marked, and a nursery that mostly survives adds little
 garbage to the peak. The first sample that frees half returns the budget to the ceiling.
 On pi's event fan-out (50k pending async calls that settle after the burst) four minors
-promoting 585k objects became one promoting about 358k. Growth reads byte counts only, so
+promoting 585k objects became one promoting about 358k with the budget held to
+`max_budget_bytes` and none past it (JSC collects nothing in that burst either: 72 MiB over
+a 48 MiB heap). Growth reads byte counts only, so
 identical runs grow the nursery at the same collections. Until Dec 3 a sample that promoted
 less than an eighth counted only when the minor took at least one sixteenth of the time
 since the preceding collection. Allocation-heavy programs sat on that threshold (deltablue:
@@ -454,7 +456,7 @@ process +5.0% (3667 → 3850 M instructions). A sampled pause longer than 12 ms 
 budget (never below its minimum); a sample over 6 ms
 disallows growth, even on old deaths at the next major, until a shorter sample. A sample
 that kept more than half of its young bytes is exempt from both: half the budget would
-repeat the same marking sooner, not shorten it, so only a pause over 12 ms stops its growth.
+repeat the same marking sooner, not shorten it, so only a pause over 24 ms stops its growth.
 Low survival does not shrink a budget at or under the ceiling: only a long pause, a lower
 ceiling after a major, or the end of mostly surviving samples takes budget away. An automatic
 major also doubles the budget when automatic minors promoted at least one current nursery
