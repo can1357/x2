@@ -4389,11 +4389,15 @@ fn step(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     let snapno = cx.snapno;
     if let Some(frames) = cx.step_frames(snapno)? {
         // The step runs in the innermost inlined frame: `x2_jit_step_frames(th, pc, base,
-        // next, frames)` after the frames' header words are written (it publishes the pair).
+        // next, frames, top)` after the frames' header words are written (it publishes the
+        // pair).
         let pc_addr = frames.code_addr.wrapping_add(4 * pc);
         let next = pc_addr.wrapping_add(4 * u64::from(ins.op2));
         X64::call(cx, crate::exit::x2_jit_step_frames as *const () as usize)?;
-        cx.be.e.load_imm(Gpr::R8, u64::from(frames.depth), true);
+        cx.be
+            .e
+            .lea(Width::W64, Gpr::R9, Mem::base(BASE, slot_disp(frames.top)?));
+        cx.be.e.load_imm(Gpr::R8, frames.frames, true);
         cx.be.e.load_imm(Gpr::RCX, next, true);
         cx.be
             .e

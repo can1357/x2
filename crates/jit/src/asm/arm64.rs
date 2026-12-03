@@ -5437,12 +5437,14 @@ fn step(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     let (x0, x1, x2) = (gpr(0), gpr(1), gpr(2));
     if let Some(frames) = cx.step_frames(snapno)? {
         // The step runs in the innermost inlined frame: `x2_jit_step_frames(th, pc, base,
-        // next, frames)` after the frames' header words are written (it publishes the pair).
+        // next, frames, top)` after the frames' header words are written (it publishes the
+        // pair).
         let pc_addr = frames.code_addr.wrapping_add(4 * pc);
         let next = pc_addr.wrapping_add(4 * u64::from(ins.op2));
         Arm64::call(cx, crate::exit::x2_jit_step_frames as *const () as usize)?;
         cx.clear_dead_roots();
-        cx.be.imm(gpr(4), u64::from(frames.depth))?;
+        slot_ptr(cx, gpr(5), frames.top)?;
+        cx.be.imm(gpr(4), frames.frames)?;
         cx.be.imm(gpr(3), next)?;
         slot_ptr(cx, x2, frames.base_slot)?;
         cx.be.emit(enc::mov(Width::X, x0, TH))?;

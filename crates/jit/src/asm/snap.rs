@@ -147,6 +147,7 @@ impl<B: Backend> Asm<'_, B> {
     pub fn step_frames(&self, snapno: u32) -> Result<Option<StepFrames>, AsmError> {
         let entries = self.ir.snap_entries(snapno);
         let mut out: Option<StepFrames> = None;
+        let mut kinds = Vec::new();
         let mut caller = (0_u32, self.input.code_addr);
         let mut index = 0;
         while let Some(entry) = entries.get(index) {
@@ -180,11 +181,25 @@ impl<B: Backend> Asm<'_, B> {
                 frames.words.push((header(FUNC_SLOT)?, function.to_bits()));
             }
             frames.words.push((header(INFO_SLOT)?, info.to_value().to_bits()));
-            frames.depth += 1;
+            kinds.push(kind);
+            frames.top = frames.top.max(frame.top());
             caller = (frame.base_slot, code.at(0).addr() as u64);
         }
         if let Some(frames) = &mut out {
             (frames.base_slot, frames.code_addr) = caller;
+            if kinds.len() > crate::exit::STEP_FRAMES_MAX {
+                return Err(AsmError::BadIr("CALLG in too many inlined frames"));
+            }
+            frames.frames = kinds.len() as u64;
+            // (The helper counts the frames from the innermost.)
+            for (n, kind) in kinds.iter().rev().enumerate() {
+                match kind {
+                    abi::FrameKind::Gen => frames.frames |= 1 << (crate::exit::STEP_GEN_SHIFT + n as u32),
+                    abi::FrameKind::Cont => frames.frames |= crate::exit::STEP_CONT,
+                    _ => {}
+                }
+            }
+            frames.top = frames.top.max(u32::from(self.ir.snaps()[snapno as usize].topslot));
         }
         Ok(out)
     }
@@ -640,8 +655,11 @@ pub struct StepFrames {
     pub base_slot: u32,
     /// The address of word 0 of the innermost frame's code.
     pub code_addr: u64,
-    /// How many frames.
-    pub depth: u32,
+    /// The `frames` word of `exit::x2_jit_step_frames`: how many frames, which are `GEN`
+    /// frames and whether one is a `CONT` frame.
+    pub frames: u64,
+    /// One past the frames' highest slot (what an exit raises the high-water mark to).
+    pub top: u32,
 }
 
 struct ExitUse {

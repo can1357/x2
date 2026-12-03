@@ -24,7 +24,7 @@
 use core::mem::MaybeUninit;
 use core::ptr::{NonNull, with_exposed_provenance_mut};
 
-use abi::{CALLER_BASE_SLOT, CallerBase, FRAME_HEADER_SLOTS, FUNC_SLOT, FrameInfo, FrameKind, FrameRet, INFO_SLOT, Ins, Op, RET_SLOT, Thread, Value, Wide};
+use abi::{CALLER_BASE_SLOT, CallerBase, FRAME_HEADER_SLOTS, FUNC_SLOT, FrameInfo, FrameRet, INFO_SLOT, Ins, Op, RET_SLOT, Thread, Value, Wide};
 use abi::{GcHeader, RootRange};
 use objects::list::{self, List};
 use objects::tuple::{self, Tuple};
@@ -528,104 +528,92 @@ pub unsafe fn restore(
 /// the engine continues the driver at the published `(th.pc, th.base)`.
 pub const STEP_ELSEWHERE: u64 = u64::MAX - 7;
 
-/// Links (`link`) or unlinks the handled-exception entries of the coroutines running in the
-/// `GEN` frames among the `frames` innermost frames from `base`: linked outermost first.
-///
-/// # Safety
-/// The `frames` innermost frames from `base` are complete; slot 0 of each `GEN` one is its
-/// coroutine.
-unsafe fn link_inline_bodies(vm: &VmThread, base: *mut Value, frames: u64, link: bool) {
-    use vm::frame::header;
-    if frames == 0 {
-        return;
-    }
-    // SAFETY: caller contract.
-    unsafe {
-        let caller = CallerBase::from_value(header(base, CALLER_BASE_SLOT)).base();
-        let body = (FrameRet::from_value(header(base, RET_SLOT)).kind() == FrameKind::Gen)
-            .then(|| AnyGen::downcast(base.read()))
-            .flatten();
-        if link {
-            link_inline_bodies(vm, caller, frames - 1, link);
-            if let Some(body) = body {
-                vm.push_handled(body.exc());
-            }
-        } else {
-            if let Some(body) = body {
-                vm.pop_handled(body.exc());
-            }
-            link_inline_bodies(vm, caller, frames - 1, link);
-        }
-    }
-}
+/// Bit of [`x2_jit_step_frames`]'s `frames` word from which the `GEN` frames are marked: bit
+/// `STEP_GEN_SHIFT + n` for the `n`th frame counted from the innermost.
+pub const STEP_GEN_SHIFT: u32 = 8;
+/// Bit of [`x2_jit_step_frames`]'s `frames` word: one of the frames is a `CONT` frame.
+pub const STEP_CONT: u64 = 1 << 24;
+/// Most frames [`x2_jit_step_frames`] makes real (the marks above have room for them).
+pub const STEP_FRAMES_MAX: usize = 16;
+const _: () = assert!(crate::record::MAX_INLINE_DEPTH <= STEP_FRAMES_MAX);
 
-/// Whether a frame object exists for one of the `frames` innermost frames from `base`
-/// (`sys._getframe`, a traceback entry, `cr_frame`): it reads its frame on the stack, so the
-/// frame must stay there.
-///
-/// # Safety
-/// As [`link_inline_bodies`].
-unsafe fn inline_frames_observed(vm: &VmThread, mut base: *mut Value, frames: u64) -> bool {
-    use vm::frame::{INFO_FRAME_OBJECT, header};
-    for _ in 0..frames {
-        // SAFETY: caller contract.
-        let observed = unsafe {
-            let info = FrameInfo::from_value(header(base, INFO_SLOT));
-            match FrameRet::from_value(header(base, RET_SLOT)).kind() {
-                FrameKind::Py | FrameKind::Entry => info.flags() & INFO_FRAME_OBJECT != 0,
-                FrameKind::Cont => vm::traceback::has_cont_frame_objects(vm),
-                FrameKind::Gen => AnyGen::downcast(base.read())
-                    .is_some_and(|body| !body.frame().is_none()),
-            }
-        };
-        if observed {
-            return true;
-        }
-        // SAFETY: caller contract.
-        base = unsafe { CallerBase::from_value(header(base, CALLER_BASE_SLOT)).base() };
-    }
-    false
-}
-
-/// [`vm::jit_api::x2_jit_step`] of the instruction at `pc` in the innermost of the `frames` frames a trace
-/// inlined above its loop frame: the trace wrote their headers and live slots as its exit
-/// there would restore them (the `CALLG` of an inlined frame, jit-ir.md §5.5).
+/// [`vm::jit_api::x2_jit_step`] of the instruction at `pc` in the innermost of the frames a
+/// trace inlined above its loop frame: the trace wrote their headers and live slots as its
+/// exit there would restore them (the `CALLG` of an inlined frame, jit-ir.md §5.5). The low
+/// byte of `frames` is their number, the bits above say which are `GEN` frames (the bodies of
+/// inline async calls: [`STEP_GEN_SHIFT`]) and whether one is a `CONT` frame ([`STEP_CONT`]);
+/// `top` is the innermost frame's top.
 ///
 /// For the step the frames are real: the recursion depth and the high-water mark cover them
-/// and the coroutine of every inline async body has its handled-exception entry linked. When
-/// the step ends at `next` in the same frame they are the trace's again (entries unlinked, the
-/// depth back) and [`vm::jit_api::STEP_EXIT`] returns; at any other boundary in the driver, or when the
-/// step made a frame object for one of them (which reads its frame on the stack), they stay
-/// and [`STEP_ELSEWHERE`] returns; a driver exit word returns as it is.
+/// and the coroutine of every inline async body has its handled-exception entry linked,
+/// outermost first. When the step ends at `next` in the same frame they are the trace's
+/// again (entries unlinked, the depth back) and [`vm::jit_api::STEP_EXIT`] returns; at any
+/// other boundary in the driver, or when the step made a frame object for one of them
+/// (`sys._getframe`, a traceback entry, `cr_frame`: it reads its frame on the stack), they
+/// stay and [`STEP_ELSEWHERE`] returns; a driver exit word returns as it is.
 ///
 /// # Safety
-/// As [`vm::jit_api::x2_jit_step`]; the `frames` innermost frames from `base` are complete, slot 0 of each
-/// `GEN` one is its running coroutine, and the recursion limit and the value stack have room
-/// for them (the trace's entry check).
+/// As [`vm::jit_api::x2_jit_step`]; the frames from `base` are complete and of the kinds
+/// `frames` says, slot 0 of each `GEN` one is its running coroutine, and the recursion limit
+/// and the value stack have room for them up to `top` (the trace's entry check).
 pub unsafe extern "C" fn x2_jit_step_frames(
     th: *mut Thread,
     pc: *const Ins,
     base: *mut Value,
     next: *const Ins,
     frames: u64,
+    top: *mut Value,
 ) -> u64 {
-    // SAFETY: caller contract.
+    use vm::frame::{INFO_FRAME_OBJECT, header};
+    let count = ((frames & 0xff) as usize).min(STEP_FRAMES_MAX);
+    let marks = frames >> STEP_GEN_SHIFT;
+    // The frames that are no async body, and the coroutines of those that are, both from the
+    // innermost out.
+    let mut plain = [MaybeUninit::<*mut Value>::uninit(); STEP_FRAMES_MAX];
+    let mut bodies = [MaybeUninit::<AnyGen>::uninit(); STEP_FRAMES_MAX];
+    let (mut plains, mut running) = (0, 0);
+    // SAFETY: caller contract; the arrays are read up to what the walk wrote.
     unsafe {
-        link_inline_bodies(VmThread::from_thread(th), base, frames, true);
-        (*th).depth += frames as u32;
-        note_top(&mut *th, vm::frame::frame_top(base));
+        let vm = VmThread::from_thread(th);
+        let mut at = base;
+        for n in 0..count {
+            if marks >> n & 1 == 0 {
+                plain[plains].write(at);
+                plains += 1;
+            } else {
+                bodies[running].write(vm::generator::running(at));
+                running += 1;
+            }
+            at = CallerBase::from_value(header(at, CALLER_BASE_SLOT)).base();
+        }
+        let plain = core::slice::from_raw_parts(plain.as_ptr().cast::<*mut Value>(), plains);
+        let bodies = core::slice::from_raw_parts(bodies.as_ptr().cast::<AnyGen>(), running);
+        for body in bodies.iter().rev() {
+            vm.push_handled(body.exc());
+        }
+        (*th).depth += count as u32;
+        note_top(&mut *th, top);
         let word = vm::jit_api::x2_jit_step(th, pc, base);
         if word != vm::jit_api::STEP_EXIT {
             return word;
         }
-        if (*th).pc != next
+        let vm = VmThread::from_thread(th);
+        let mut observed = (*th).pc != next
             || (*th).base != base
-            || inline_frames_observed(VmThread::from_thread(th), base, frames)
-        {
+            || (frames & STEP_CONT != 0 && vm::traceback::has_cont_frame_objects(vm));
+        for &at in plain {
+            observed |= FrameInfo::from_value(header(at, INFO_SLOT)).flags() & INFO_FRAME_OBJECT != 0;
+        }
+        for body in bodies {
+            observed |= !body.frame().is_none();
+        }
+        if observed {
             return STEP_ELSEWHERE;
         }
-        link_inline_bodies(VmThread::from_thread(th), base, frames, false);
-        (*th).depth -= frames as u32;
+        for body in bodies {
+            vm.pop_handled(body.exc());
+        }
+        (*th).depth -= count as u32;
         vm::jit_api::STEP_EXIT
     }
 }
