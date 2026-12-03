@@ -2847,7 +2847,7 @@ fn js_new(
         rec.set(insn.a, error);
         return Ok(true);
     }
-    if insn.c == 1 && let Some((class, wrapper, target, table_class)) = js_runtime::empty_collection_plan(rt, ctor) {
+    if insn.c == 1 && let Some((class, wrapper, target)) = js_runtime::empty_collection_plan(rt, ctor) {
         let intrinsic_ref = value_ref(rec, callee_slot)?;
         guard_identity(rec, intrinsic_ref, intrinsic)?;
         let ctor_ref = value_ref(rec, insn.b)?;
@@ -2856,8 +2856,7 @@ fn js_new(
         let held = access::wrapped_callable(rec, wrapper)?;
         guard_identity(rec, held, target)?;
         helpers::guard_unobserved_allocs(rec)?;
-        let table = rec.kobj(table_class.value(rt))?;
-        let instance = helpers::call(rec, helpers::constructors::JS_EMPTY_COLLECTION, &[class, table])?;
+        let instance = helpers::call(rec, helpers::constructors::JS_EMPTY_COLLECTION, &[class])?;
         rec.guard_accepted(instance)?;
         rec.set(insn.a, instance);
         return Ok(true);

@@ -6,7 +6,7 @@ use super::{ArgKind, Effects, IrType, TH, Thread, VL, Value, allocated, runtime}
 
 super::js_helpers!(constructors;
     /// Stock empty Map/Set construction after guarding class, metaclass and allocator.
-    JS_EMPTY_COLLECTION => ("js_empty_collection", empty_collection, &[TH, ArgKind::Ptr, ArgKind::Ptr],
+    JS_EMPTY_COLLECTION => ("js_empty_collection", empty_collection, &[TH, ArgKind::Ptr],
         IrType::VAL, Effects::ALLOC),
     /// Allocates a receiver using the function's live object-valued prototype, or declines.
     JS_NEW_RECEIVER => ("js_new_receiver", new_receiver, &[TH, VL], IrType::VAL, Effects::ALLOC),
@@ -138,10 +138,10 @@ unsafe extern "C" fn new_error(th: *mut Thread, class: Gc<Type>, message: Value,
     allocated(rt, result)
 }
 
-unsafe extern "C" fn empty_collection(th: *mut Thread, class: Gc<Type>, table: Gc<Type>) -> u64 {
-    // SAFETY: allocating trace call; the recorder fixed the initializer, allocator
-    // and private table type before entering this leaf.
+unsafe extern "C" fn empty_collection(th: *mut Thread, class: Gc<Type>) -> u64 {
+    // SAFETY: allocating trace call; the recorder fixed the initializer and allocator
+    // before entering this leaf.
     let rt = unsafe { runtime(th) };
-    let result = unsafe { vm::js_runtime::trace_empty_collection(rt, class, table) };
+    let result = unsafe { vm::js_runtime::trace_empty_collection(rt, class) };
     allocated(rt, result)
 }

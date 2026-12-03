@@ -302,6 +302,19 @@ impl JsLeaf {
         collections::trace_empty(rt, receiver, self.map()).then_some(miss)
     }
 
+    /// A lookup in, a removal from or the size of a collection that has no table yet,
+    /// decided independently of its key: the result and the receiver's exact class, which
+    /// the trace guards beside the unbound [`Self::TABLE_FIELD`].
+    pub fn absent_table(self, rt: &Rt, receiver: Value) -> Option<(Gc<Type>, Value)> {
+        let result = match self {
+            Self::MapGet => Value::UNDEFINED,
+            Self::MapHas | Self::SetHas | Self::MapDelete | Self::SetDelete => Value::FALSE,
+            Self::MapSize | Self::SetSize => super::int_value(0),
+            _ => return None,
+        };
+        Some((collections::trace_absent(rt, receiver, self.map())?, result))
+    }
+
     /// Metadata for a non-iterating Map/Set operation on a probeable key.
     pub fn collection_probe(
         self,
@@ -388,10 +401,20 @@ impl JsLeaf {
                 }
             }
             IteratorNext => collections::is_iterator(rt, receiver),
-            MapKeys | MapValues | MapEntries | MapSize | SetKeys | SetEntries | SetSize => {
+            MapKeys | MapValues | MapEntries | SetKeys | SetEntries => {
                 collections::trace_storage(rt, receiver, self.map()).is_some()
             }
-            MapGet | MapHas | MapSet | MapDelete | SetAdd | SetHas | SetDelete => {
+            MapSize | SetSize => {
+                collections::trace_storage(rt, receiver, self.map()).is_some()
+                    || self.absent_table(rt, receiver).is_some()
+            }
+            MapGet | MapHas | MapDelete | SetHas | SetDelete => {
+                collections::trace_key_supported(a0)
+                    && collections::trace_storage(rt, receiver, self.map()).is_some()
+                    || self.absent_table(rt, receiver).is_some()
+            }
+            // The first insertion makes the table in the method itself.
+            MapSet | SetAdd => {
                 collections::trace_key_supported(a0)
                     && collections::trace_storage(rt, receiver, self.map()).is_some()
             }

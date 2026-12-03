@@ -2984,8 +2984,13 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     {
         let receiver = rec.get(insn.b)?;
         access::guard_type_version(rec, receiver, type_version)?;
-        let table = access::js_table(rec, leaf, (Some(insn.b), object))?;
-        let value = access::js_table_len(rec, table)?;
+        let value = match access::js_absent_table(rec, leaf, (Some(insn.b), object))? {
+            Some(size) => rec.kint(size.as_int())?,
+            None => {
+                let table = access::js_table(rec, leaf, (Some(insn.b), object))?;
+                access::js_table_len(rec, table)?
+            }
+        };
         rec.set(insn.a, value);
         return Ok(());
     }

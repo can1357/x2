@@ -1,7 +1,8 @@
 //! JS `Map` and `Set`.
 //!
 //! `Map` and `Set` are static classes whose instances keep a [`table::Table`] in trailing
-//! field 0 (`Set` maps each member to itself): keys meet by SameValueZero without calling
+//! field 0 (`Set` maps each member to itself), made by the first insertion or iterator: a
+//! collection without one is empty. Keys meet by SameValueZero without calling
 //! Python, and `forEach` and the native `MapIterator`/`SetIterator` follow mutation made
 //! while they run. `Symbol.iterator` (the `entries`/`values` descriptor) and `__iter__` make
 //! `for…of`, spread and Python iteration work; the iterators are their own `Symbol.iterator`.
@@ -184,7 +185,7 @@ pub(super) fn is_iterator(rt: &Rt, value: Value) -> bool {
             .any(|key| type_rt(rt, key) == Some(rt.type_of(value)))
 }
 
-/// The table of a `Map`/`Set`, created on first use.
+/// The table of a `Map`/`Set` for an insertion or an iterator, created on first use.
 #[inline]
 fn storage(rt: &mut Rt, this: Value) -> PyResult<Value> {
     // An exact collection needs no subtype walk.
@@ -208,6 +209,34 @@ fn exact_storage(rt: &Rt, this: Value) -> Option<Value> {
     // `new_storage` writes it, so an initialized field necessarily holds a Table.
     let storage = unsafe { instance::field_unchecked(this, STORAGE) };
     (!storage.is_unbound()).then_some(storage)
+}
+
+/// The table of a `Map`/`Set` for a read or a removal: `None` for one that has none yet,
+/// which is empty.
+///
+/// # Errors
+/// `TypeError` when `this` is not a `Map` or `Set`.
+#[inline]
+fn existing(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
+    if this.is_obj() {
+        let ty = Some(rt.type_of(this));
+        if ty == type_rt(rt, &JS_MAP_TYPE) || ty == type_rt(rt, &JS_SET_TYPE) {
+            // SAFETY: as in `exact_storage`.
+            let storage = unsafe { instance::field_unchecked(this, STORAGE) };
+            return Ok((!storage.is_unbound()).then_some(storage));
+        }
+    }
+    existing_slow(rt, this)
+}
+
+/// [`existing`] of a subclass instance.
+#[cold]
+fn existing_slow(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
+    if !is_map(rt, this) && !is_set(rt, this) {
+        return Err(type_error(rt, "Map/Set method called on an incompatible receiver"));
+    }
+    let existing = instance::field(rt, this, STORAGE);
+    Ok(native::get::<Table>(&existing).is_some().then_some(existing))
 }
 
 /// [`storage`] of a subclass instance, or of a collection whose table is not made yet.
@@ -235,7 +264,7 @@ fn new_storage(rt: &mut Rt, this: Value) -> PyResult<Value> {
 /// Recording-time proof for zero-argument `new Map()`/`new Set()`. Their public
 /// constructors are mutable Python types; the caller guards both versions and
 /// the callable in the exact staticmethod wrapper before bypassing the hooks.
-pub fn empty_collection_plan(rt: &Rt, ctor: Value) -> Option<(Gc<Type>, Value, Value, Gc<Type>)> {
+pub fn empty_collection_plan(rt: &Rt, ctor: Value) -> Option<(Gc<Type>, Value, Value)> {
     use objects::{Slot, descr};
     let class = Gc::<Type>::downcast(ctor)?;
     let defs = if type_rt(rt, &JS_SET_TYPE) == Some(class) { SET_METHODS }
@@ -250,22 +279,16 @@ pub fn empty_collection_plan(rt: &Rt, ctor: Value) -> Option<(Gc<Type>, Value, V
     if !descr::native_def(target).is_some_and(|def| core::ptr::eq(def, &defs[0]))
         || !descr::native_def(class.slot(Slot::Init)?).is_some_and(|def| core::ptr::eq(def, &defs[1]))
     { return None; }
-    Some((class, wrapper, target, type_rt(rt, &TABLE_TYPE)?))
+    Some((class, wrapper, target))
 }
 
-/// Constructs the two fresh allocations used by the builtin zero-argument constructor.
+/// The instance the builtin zero-argument constructor makes: its table waits for the first
+/// insertion, as after `map_init`/`set_init` of no iterable.
 ///
 /// # Safety
-/// Both types come from the live `empty_collection_plan`, with its guards intact.
-pub unsafe fn trace_empty_collection(rt: &mut Rt, class: Gc<Type>, table_class: Gc<Type>) -> PyResult<Value> {
-    let object = instance::new(rt, class)?;
-    abi::rooted(rt, 1, |rt, roots| {
-        roots.set(0, object);
-        // SAFETY: a newly allocated empty table has no outgoing edges.
-        let table = unsafe { native::alloc_direct(rt, table_class, Table::default()) }?;
-        instance::set_field(rt, object, STORAGE, table);
-        Ok(object)
-    })
+/// `class` comes from the live `empty_collection_plan`, with its guards intact.
+pub unsafe fn trace_empty_collection(rt: &mut Rt, class: Gc<Type>) -> PyResult<Value> {
+    instance::new(rt, class)
 }
 
 /// Iterates an iterable, feeding each item to `each`.
@@ -355,7 +378,7 @@ impl CollectionMethod {
         // SAFETY: as in `run`.
         let storage = unsafe { instance::field_unchecked(receiver, STORAGE) };
         if storage.is_unbound() {
-            return None;
+            return self.without_table();
         }
         let key = Key::leaf(key)?;
         // SAFETY: as in `run`.
@@ -386,6 +409,17 @@ impl CollectionMethod {
         }
     }
 
+    /// The result on a collection that has no table yet, which holds no key; `None` leaves
+    /// an insertion for the native body, which makes the table.
+    #[inline(always)]
+    const fn without_table(self) -> Option<Value> {
+        match self {
+            Self::Get => Some(Value::UNDEFINED),
+            Self::Has | Self::Delete => Some(Value::FALSE),
+            Self::Set | Self::Add => None,
+        }
+    }
+
     /// Runs without allocating or calling Python; `None` leaves the operation for the
     /// native body (lazy storage, key conversion, watched store, insertion or compaction).
     ///
@@ -402,7 +436,7 @@ impl CollectionMethod {
         // SAFETY: both exact collection types have this field. Only `new_storage` populates it.
         let storage = unsafe { instance::field_unchecked(receiver, STORAGE) };
         if storage.is_unbound() {
-            return None;
+            return self.without_table();
         }
         // SAFETY: non-UNBOUND storage in an exact Map was made by `new_storage`.
         let table = unsafe { guarded(&storage) };
@@ -427,6 +461,10 @@ impl CollectionMethod {
 }
 
 fn map_init(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
+    if iterable.is_none() || iterable.is_undefined() {
+        existing(rt, this)?;
+        return Ok(Value::NONE);
+    }
     let target = storage(rt, this)?;
     for_each_item(rt, iterable, |rt, entry| {
         if let Some(items) = Gc::<List>::exact(entry) {
@@ -465,7 +503,9 @@ fn store(rt: &mut Rt, target: Value, key: Value, value: Value) -> PyResult<()> {
 }
 
 fn map_get(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
-    let target = storage(rt, this)?;
+    let Some(target) = existing(rt, this)? else {
+        return Ok(Value::UNDEFINED);
+    };
     let table = table::of(&target);
     let key = table.key(rt, key);
     Ok(table.get(rt, key).unwrap_or(Value::UNDEFINED))
@@ -478,22 +518,27 @@ fn map_set(rt: &mut Rt, this: Value, key: Value, value: Value) -> PyResult<Value
 }
 
 fn collection_has(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
-    let target = storage(rt, this)?;
+    let Some(target) = existing(rt, this)? else {
+        return Ok(Value::FALSE);
+    };
     let table = table::of(&target);
     let key = table.key(rt, key);
     Ok(Value::from_bool(table.has(rt, key)))
 }
 
 fn collection_delete(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
-    let target = storage(rt, this)?;
+    let Some(target) = existing(rt, this)? else {
+        return Ok(Value::FALSE);
+    };
     let table = table::of(&target);
     let key = table.key(rt, key);
     Ok(Value::from_bool(table.delete(rt, target, key)))
 }
 
 fn collection_clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let target = storage(rt, this)?;
-    table::of(&target).clear(rt, target);
+    if let Some(target) = existing(rt, this)? {
+        table::of(&target).clear(rt, target);
+    }
     Ok(Value::UNDEFINED)
 }
 
@@ -527,7 +572,9 @@ fn for_each(
     if !is_callable(rt, callback) {
         return Err(type_error(rt, not_callable));
     }
-    let target = storage(rt, this)?;
+    let Some(target) = existing(rt, this)? else {
+        return Ok(Value::UNDEFINED);
+    };
     static KERNEL: CallbackKernel =
         CallbackKernel::new("internal:callback-collections", "collectionForEach");
     if let Some(kernel) = KERNEL.select(rt, callback, this_arg, table::of(&target).len())? {
@@ -606,6 +653,10 @@ pub(super) static SET_METHODS: &[MethodDef] = &[
 ];
 
 fn set_init(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
+    if iterable.is_none() || iterable.is_undefined() {
+        existing(rt, this)?;
+        return Ok(Value::NONE);
+    }
     let target = storage(rt, this)?;
     for_each_item(rt, iterable, |rt, item| {
         let table = table::of(&target);
@@ -861,7 +912,9 @@ pub(super) fn drain_plain(
     map: bool,
     mut visit: impl FnMut(&mut Rt, Value) -> PyResult<()>,
 ) -> PyResult<()> {
-    let table = storage(rt, source)?;
+    let Some(table) = existing(rt, source)? else {
+        return Ok(());
+    };
     let pick = if map { Pick::Entries } else { Pick::Values };
     abi::rooted(rt, 2, |rt, roots| {
         roots.set(0, table);
@@ -962,27 +1015,39 @@ pub fn is_set(rt: &Rt, value: Value) -> bool {
 /// both), advancing it; entries added or deleted between calls are seen as iteration does.
 ///
 /// # Errors
-/// `TypeError` when `collection` is not a `Map` or `Set`; allocation failure of the table.
+/// `TypeError` when `collection` is not a `Map` or `Set`.
 pub fn next_entry(rt: &mut Rt, collection: Value, cursor: &mut Cursor) -> PyResult<Option<(Value, Value)>> {
-    let target = storage(rt, collection)?;
+    let Some(target) = existing(rt, collection)? else {
+        return Ok(None);
+    };
     Ok(table::of(&target).next(rt, target, cursor))
 }
 
 /// The number of entries of a `Map`/`Set`.
 ///
 /// # Errors
-/// `TypeError` when `collection` is not a `Map` or `Set`; allocation failure of the table.
+/// `TypeError` when `collection` is not a `Map` or `Set`.
 pub fn len(rt: &mut Rt, collection: Value) -> PyResult<usize> {
-    let target = storage(rt, collection)?;
-    Ok(table::of(&target).len())
+    Ok(existing(rt, collection)?.map_or(0, |target| table::of(&target).len()))
+}
+
+/// The table of the `Map`/`Set` `collection`, made when it has none yet.
+///
+/// # Errors
+/// `TypeError` when `collection` is not a `Map` or `Set`; allocation failure of the table.
+pub(super) fn table_of(rt: &mut Rt, collection: Value) -> PyResult<Value> {
+    storage(rt, collection)
 }
 
 /// The `size` of an exact `Map` or `Set` read without the getter call, for the interpreter's
 /// cached `size` reads (`js_cache`'s `Plan::NativeGetter`); `None` for any other receiver.
 #[inline]
 pub fn quick_size(rt: &Rt, this: Value) -> Option<Value> {
-    let storage = trace_storage(rt, this, true).or_else(|| trace_storage(rt, this, false))?;
-    int_value(i64::try_from(table::of(&storage).len()).ok()?).into()
+    let storage = trace_field(rt, this, true).or_else(|| trace_field(rt, this, false))?;
+    let Some(table) = native::get::<Table>(&storage) else {
+        return storage.is_unbound().then_some(int_value(0));
+    };
+    int_value(i64::try_from(table.len()).ok()?).into()
 }
 
 // The trace operations share the interpreter's tables and key normalization; they decline
@@ -990,18 +1055,30 @@ pub fn quick_size(rt: &Rt, this: Value) -> Option<Value> {
 // A subclass instance (`class LRU extends Map`) qualifies too: its type has a version a trace
 // guards exactly, and the inherited builtins work on the same table field.
 pub(super) fn trace_storage(rt: &Rt, this: Value, map: bool) -> Option<Value> {
+    trace_field(rt, this, map).filter(|storage| native::get::<Table>(storage).is_some())
+}
+
+/// The exact class of `this` when it is a `Map` (`map`) or `Set` a trace can guard that has
+/// no table yet: every lookup in it misses and its size is 0, which a trace decides from
+/// the class and the unbound table field alone.
+pub(super) fn trace_absent(rt: &Rt, this: Value, map: bool) -> Option<Gc<Type>> {
+    (this.is_obj() && trace_field(rt, this, map)?.is_unbound()).then(|| rt.type_of(this))
+}
+
+/// The table field of `this` when it is a `Map` (`map`) or `Set` a trace can guard: its
+/// table, or `UNBOUND` before the first insertion.
+fn trace_field(rt: &Rt, this: Value, map: bool) -> Option<Value> {
     let key = if map { &JS_MAP_TYPE } else { &JS_SET_TYPE };
     let base = type_rt(rt, key)?;
     let ty = rt.type_of(this);
-    let storage = if ty == base {
+    if ty == base {
         // SAFETY: the exact collection type has a trailing storage field.
-        unsafe { instance::field_unchecked(this, STORAGE) }
+        Some(unsafe { instance::field_unchecked(this, STORAGE) })
     } else if ty.version.get() != 0 && mro::is_subtype(ty, base) {
-        instance::field(rt, this, STORAGE)
+        Some(instance::field(rt, this, STORAGE))
     } else {
-        return None;
-    };
-    native::get::<Table>(&storage).is_some().then_some(storage)
+        None
+    }
 }
 
 pub(super) fn trace_empty(rt: &Rt, this: Value, map: bool) -> bool {
@@ -1020,8 +1097,12 @@ pub(super) fn deep_equal(
     if !map && Some(ty) != type_rt(rt, &JS_SET_TYPE) {
         return None;
     }
-    let (left, right) = (exact_storage(rt, a)?, exact_storage(rt, b)?);
-    table::of(&left).deep_equal(rt, table::of(&right), map, child)
+    match (exact_storage(rt, a), exact_storage(rt, b)) {
+        (Some(left), Some(right)) => table::of(&left).deep_equal(rt, table::of(&right), map, child),
+        // A collection without a table is empty.
+        (None, None) => Some(true),
+        (Some(one), None) | (None, Some(one)) => Some(table::of(&one).len() == 0),
+    }
 }
 
 /// The observed result of a Map/Set identity probe and the offsets needed to run it in IR.

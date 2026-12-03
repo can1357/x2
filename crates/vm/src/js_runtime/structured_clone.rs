@@ -696,10 +696,8 @@ impl Cloner {
 
 /// The table of a fresh `Map`/`Set` `collection`.
 pub(super) fn new_table(rt: &mut Rt, collection: Value, is_map: bool) -> PyResult<Value> {
-    // Asking for the size creates the table of a fresh collection.
-    collections::len(rt, collection)?;
-    collections::trace_storage(rt, collection, is_map)
-        .ok_or_else(|| rt.raise(Exc::SystemError, "a fresh collection has no table"))
+    debug_assert!(if is_map { collections::is_map(rt, collection) } else { collections::is_set(rt, collection) });
+    collections::table_of(rt, collection)
 }
 
 /// Adds `key` (with `item` for a `Map`) to a collection table, as `set`/`add` do.

@@ -1074,8 +1074,30 @@ pub(super) fn js_table_fits(rec: &Recorder, leaf: JsLeaf, receiver: Value) -> bo
     if leaf == JsLeaf::IteratorNext {
         return JsLeaf::iterator_class(runtime(rec), receiver).is_some();
     }
-    leaf.table_classes(runtime(rec), receiver).is_some()
+    (leaf.table_classes(runtime(rec), receiver).is_some() || leaf.absent_table(runtime(rec), receiver).is_some())
         && instance_fields(runtime(rec), receiver, JsLeaf::TABLE_FIELD).is_some()
+}
+
+/// The result (a constant) of the collection leaf `leaf` on the `Map`/`Set` `receiver` (in slot
+/// `slot`, or bound) when it has no table yet ([`JsLeaf::absent_table`]): guards the receiver's exact
+/// class, its inline capacity and the unbound table field, which the first insertion fills.
+pub(super) fn js_absent_table(
+    rec: &mut Recorder,
+    leaf: JsLeaf,
+    (slot, receiver): (Option<usize>, Value),
+) -> RecResult<Option<Value>> {
+    let field = JsLeaf::TABLE_FIELD;
+    let Some((class, result)) = leaf.absent_table(runtime(rec), receiver) else {
+        return Ok(None);
+    };
+    let capacity = instance_fields(runtime(rec), receiver, field).ok_or(Abort("no collection table field"))?;
+    let object = receiver_object(rec, (slot, receiver))?;
+    guard_type_is(rec, object, class)?;
+    let at = field_ref(rec, object, capacity, field)?;
+    let table = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+    let unbound = kval(rec, Value::UNBOUND)?;
+    rec.guard(IrOp::EQ, table, unbound)?;
+    Ok(Some(result))
 }
 
 /// The table (an `obj` ref) of the `Map`/`Set` (or versioned subclass instance) `receiver` (in slot `slot`, or bound) for
@@ -3779,6 +3801,9 @@ pub(super) fn js_collection_probe(
     key_slot: Option<usize>,
     value_slot: Option<usize>,
 ) -> RecResult<Option<IrRef>> {
+    if let Some(result) = js_absent_table(rec, leaf, receiver)? {
+        return rec.kval(result).map(Some);
+    }
     if let Some(result) = leaf.empty_lookup(runtime(rec), receiver.1) {
         // The brand and GC storage are still checked. Unlike a miss in a
         // populated table this needs neither a hash nor a guard on the key.
