@@ -1,0 +1,19 @@
+lengths 2 6 ('z',) 1
+self-assign ok a0
+rebuilt ok a0
+rebuilt sibling ok z0!
+shared state z0!!
+sibling code ok ['z0!!!', 'z0!!!!']
+code past the closure ValueError
+closure too short ValueError
+lone q1? q1??
+cell read of a value ValueError
+cell read of a value, rebuilt TypeError
+value closure rebuilt ok p
+mixed p mp
+exec past the closure TypeError
+no closure TypeError
+child code reading another entry ValueError
+python inner requires closure of length 2, not 1
+python single requires closure of length 1, not 2
+python single() requires a code object with 1 free vars, not 2

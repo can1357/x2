@@ -101,6 +101,14 @@ and targets, §1.5.2), omitting those an earlier site stored when only straight-
 lies between the two (no label is bound and no cell of the entry's binding is made in
 between). A lazily compiled function reads the same indices (`LazyCapture::index`).
 
+Python's checks of a code object against a closure follow the layout (`Code::closure_len`,
+one past the largest entry the code reads): `function.__code__ = code`,
+`types.FunctionType(code, …, closure)` and `exec(code, closure=…)` require exactly
+`len(co_freevars)` cells for Python code, as CPython does, and for JavaScript code a closure
+with room for every entry the code reads and a cell at each entry it reads as one;
+`code.replace(co_consts=…)` lets a JavaScript child code be replaced only by one that reads
+no entry the old one does not read the same way.
+
 As in JavaScriptCore and V8, a closure therefore keeps alive every binding a sibling made by
 the same activation captured (once that sibling's site ran), not only its own: `WeakRef` and
 `FinalizationRegistry` can observe an object staying reachable through a sibling's closure.

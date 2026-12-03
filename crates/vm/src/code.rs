@@ -82,7 +82,7 @@ use std::sync::Arc;
 use abi::{GcHeader, Ins, ObjKind, Op, St, Thread, Value};
 use compiler::cache::{Blob, CachedStr, ConstView, NarrowPosition, Record, Records, UnitView};
 use compiler::{
-    CallSite, CellDesc, CodeFlags, CodeUnit, ConstIdx, Constant, ExceptionEntry,
+    CallSite, CellDesc, CellSource, CodeFlags, CodeUnit, ConstIdx, Constant, ExceptionEntry,
     FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, LiveCode, LiveSets, Location, NameIdx,
     PositionEntry,
 };
@@ -1266,6 +1266,89 @@ impl Code {
                 .filter(|&cell| is_free(cell))
                 .count()
         }
+    }
+
+    /// The closure entry each free variable reads, from the loaded table or its deferred
+    /// input, in descriptor order.
+    fn closure_sources(&self) -> Vec<CellSource> {
+        let is_free = |cell: &CellDesc| cell.source.closure_entry().is_some();
+        let pending = self.pending.get();
+        if let Some(unit) = self.pending_unit() {
+            return unit.cells.iter().filter(|cell| is_free(cell)).map(|cell| cell.source).collect();
+        }
+        if let Some(lazy) = self.pending_lazy_js() {
+            return lazy
+                .captures
+                .iter()
+                .map(|capture| {
+                    if capture.by_value {
+                        CellSource::Value(capture.index)
+                    } else {
+                        CellSource::Closure(capture.index)
+                    }
+                })
+                .collect();
+        }
+        // SAFETY: a non-null pointer after the unit/lazy cases above points to the owned blob.
+        if let Some(blob) = unsafe { pending.cast::<BlobImage>().as_ref() } {
+            blob.unit(self.blob_unit.get())
+                .expect("indexed code unit")
+                .cells()
+                .filter(is_free)
+                .map(|cell| cell.source)
+                .collect()
+        } else {
+            self.cells().iter().filter(|cell| is_free(cell)).map(|cell| cell.source).collect()
+        }
+    }
+
+    /// The length a closure tuple needs for this code: one past the largest entry it reads.
+    /// That is [`Code::free_count`] unless the code is a JavaScript function reading its
+    /// creator's shared environment at that tuple's indices (codegen.md §1.2).
+    pub fn closure_len(&self) -> usize {
+        self.closure_sources()
+            .into_iter()
+            .filter_map(CellSource::closure_entry)
+            .map(|entry| entry as usize + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether a function running this code may have a closure of `len` entries (0 for
+    /// none): exactly its free variables for Python code, as CPython requires; room for
+    /// every entry it reads for JavaScript code, whose closure can be a shared environment
+    /// holding its siblings' captures too.
+    pub fn closure_len_fits(&self, len: usize) -> bool {
+        if self.has_flags(CodeFlags::JS) {
+            self.closure_len() <= len
+        } else {
+            self.free_count() == len
+        }
+    }
+
+    /// The first entry of `closure` this code reads as a cell that is not one, if any (a
+    /// captured value's entry holds anything). `closure` has room for the code
+    /// ([`Code::closure_len_fits`]).
+    pub fn closure_cell_mismatch(&self, closure: &[Value]) -> Option<usize> {
+        self.closure_sources().into_iter().find_map(|source| match source {
+            CellSource::Closure(entry) => {
+                let entry = entry as usize;
+                Gc::<crate::cell::ClosureCell>::downcast(closure[entry]).is_none().then_some(entry)
+            }
+            _ => None,
+        })
+    }
+
+    /// Whether `other` can replace this code as a child of the same `MAKE_FUNCTION`: the
+    /// same number of free variables for Python code; for JavaScript code no closure entry
+    /// read that this code does not read the same way, since the creation site supplies
+    /// exactly those.
+    pub fn closure_layout_admits(&self, other: Gc<Self>) -> bool {
+        if !self.has_flags(CodeFlags::JS) && !other.has_flags(CodeFlags::JS) {
+            return self.free_count() == other.free_count();
+        }
+        let own = self.closure_sources();
+        other.closure_sources().iter().all(|source| own.contains(source))
     }
 
     #[inline(always)]

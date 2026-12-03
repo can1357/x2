@@ -871,11 +871,17 @@ fn execute(rt: &mut Rt, args: &[Value], names: Value, execution: Execution) -> P
         ));
     }
     if !closure.is_unbound() && !closure.is_none() {
+        // Python code: exactly its cells. JavaScript code: room for every entry it reads
+        // and a cell wherever it reads one (`Code::closure_len_fits`).
+        let python = !code.has_flags(compiler::CodeFlags::JS);
         let valid = Gc::<tuple::Tuple>::exact(closure).is_some_and(|values| {
-            tuple::len(values) == freevars
-                && (0..freevars).all(|i| {
-                    Gc::<vm::cell::ClosureCell>::downcast(tuple::item(values, i)).is_some()
-                })
+            let items = tuple::as_slice(&values);
+            code.closure_len_fits(items.len())
+                && if python {
+                    items.iter().all(|&item| Gc::<vm::cell::ClosureCell>::downcast(item).is_some())
+                } else {
+                    code.closure_cell_mismatch(items).is_none()
+                }
         });
         if freevars == 0 {
             return Err(rt.raise(Exc::TypeError, "cannot use a closure with this code object"));

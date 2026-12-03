@@ -3,7 +3,7 @@
 use core::hash::{Hash, Hasher};
 
 use abi::{Ins, Op, Role, SiteKind, Value, Wide};
-use compiler::{CellSource, Location, NameIdx};
+use compiler::{CellSource, CodeFlags, Location, NameIdx};
 use objects::dict::{self, Dict};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
@@ -125,14 +125,27 @@ fn set_code(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
         return Err(rt.raise(Exc::TypeError, "__code__ must be set to a code object"));
     };
     let function = function(this);
-    let needed = Gc::<Tuple>::downcast(function.closure()).map_or(0, tuple::len);
-    let actual = code.free_count();
-    if needed != actual {
+    let closure = Gc::<Tuple>::downcast(function.closure());
+    let needed = closure.map_or(0, tuple::len);
+    // The closure stays: the code must read no entry it lacks, and no cell where it holds
+    // something else (a JavaScript closure's captured values and unset environment entries).
+    if !code.closure_len_fits(needed) {
+        let actual = code.closure_len();
         let name = Gc::<Str>::downcast(function.field(FunctionField::Name)).expect("function name");
         return Err(rt.raise(
             Exc::ValueError,
             format_args!(
                 "{}() requires a code object with {needed} free vars, not {actual}",
+                *name
+            ),
+        ));
+    }
+    if let Some(entry) = closure.and_then(|closure| code.closure_cell_mismatch(tuple::as_slice(&closure))) {
+        let name = Gc::<Str>::downcast(function.field(FunctionField::Name)).expect("function name");
+        return Err(rt.raise(
+            Exc::ValueError,
+            format_args!(
+                "{}() requires a code object whose free variables match its closure, not a cell at entry {entry}",
                 *name
             ),
         ));
@@ -372,21 +385,25 @@ fn function_new(rt: &mut Rt, _this: Value, args: &[Value], kwnames: Value) -> Py
                 return Err(rt.raise(Exc::TypeError, message));
             }
         }
-        let count = code.free_count();
+        let count = code.closure_len();
         let closure = Gc::<Tuple>::downcast(values[4]);
         if count != 0 && closure.is_none() {
             return Err(rt.raise(Exc::TypeError, "arg 5 (closure) must be tuple"));
         }
         if let Some(closure) = closure {
             let actual = tuple::len(closure);
-            if count != actual {
+            if !code.closure_len_fits(actual) {
                 let name = Gc::<Str>::downcast(code.name()).expect("code name");
                 return Err(rt.raise(
                     Exc::ValueError,
                     format_args!("{} requires closure of length {count}, not {actual}", *name),
                 ));
             }
-            for index in 0..actual {
+            // Python code: every entry is a cell. JavaScript code: the entries it reads as
+            // cells; the others are captured values or a shared environment's other entries.
+            let python = !code.has_flags(CodeFlags::JS);
+            let mismatch = code.closure_cell_mismatch(tuple::as_slice(&closure));
+            for index in (0..actual).filter(|&index| python || mismatch == Some(index)) {
                 let cell = tuple::item(closure, index);
                 if Gc::<ClosureCell>::downcast(cell).is_none() {
                     return Err(rt.raise(
@@ -1607,7 +1624,7 @@ fn replacement_consts(rt: &mut Rt, code: Gc<Code>, consts: Gc<Tuple>) -> PyResul
         }
         if let Some(old) = Gc::<Code>::downcast(old) {
             let count = old.free_count();
-            if Gc::<Code>::downcast(new).is_none_or(|new| new.free_count() != count) {
+            if Gc::<Code>::downcast(new).is_none_or(|new| !old.closure_layout_admits(new)) {
                 return Err(rt.raise(
                     Exc::ValueError,
                     format!(
