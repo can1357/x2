@@ -540,10 +540,16 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     // A native taking `this` first with a checked trace body (`Promise.prototype.then`):
     // that body runs no guest code and exposes no frame, unlike the receiver call below.
     if !receiver.is_no_self()
-        && matches!(descr::native_entry(callee), Some(NativeEntry::Bound { def, .. }) if def.js_receiver && def.trace.is_some())
-        && trace_call(rec, insn, callee_slot, callee, insn.b..insn.b + 1 + insn.c, Value::NONE)?
+        && let Some(NativeEntry::Bound { def, bound }) = descr::native_entry(callee)
+        && def.js_receiver
+        && def.trace.is_some()
     {
-        return Ok(());
+        let slots = insn.b..insn.b + 1 + insn.c;
+        if receiver_body(rec, insn, callee_slot, callee, def, bound, slots.clone())?
+            || trace_call(rec, insn, callee_slot, callee, slots, Value::NONE)?
+        {
+            return Ok(());
+        }
     }
     if receiver_native(rec, insn, callee_slot, callee, receiver)? {
         return Ok(());
@@ -1193,6 +1199,42 @@ fn with_exit_python(
         args.push(rest);
     }
     rec.push_above_frame(method.function(), &args, AboveResult::Write(insn.a))
+}
+
+/// A `this`-taking native with a probed trace body, called with at most one argument: the
+/// body is called directly under the callee's identity guard, without the helper's
+/// descriptor lookup and argument scan.
+fn receiver_body(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    callee: Value,
+    def: &'static objects::MethodDef,
+    bound: Value,
+    slots: Range<usize>,
+) -> RecResult<bool> {
+    // Only a probed body is known to answer whenever its probe does; any other keeps the
+    // helper call it has.
+    if def.probe.is_none()
+        || slots.len() > 2
+        || !site_allows_native(rec)
+        || trace_declines(rec, callee, &slots, Value::NONE)
+    {
+        return Ok(false);
+    }
+    let Some(body) = def.trace.as_ref() else {
+        return Ok(false);
+    };
+    guard_target(rec, callee_slot, callee, def)?;
+    let receiver = rec.constant(bound)?;
+    let count = slots.len();
+    let mut args = [IrRef::NONE; 2];
+    for (arg, slot) in args.iter_mut().zip(slots) {
+        *arg = value_ref(rec, slot)?;
+    }
+    let result = direct_native(rec, body, receiver, &args[..count])?;
+    rec.set(insn.a, result);
+    Ok(true)
 }
 
 fn trace_call(

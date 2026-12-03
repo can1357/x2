@@ -1304,32 +1304,43 @@ static PROTO_METHODS: &[MethodDef] = &js_receivers([
 /// `Promise.prototype.then` is the native one, so no `then` or `constructor` lookup can
 /// reach guest code, and it is still pending, so no job is queued (queuing one may ask a
 /// Python event loop for a drain).
-fn stores_reaction(rt: &mut Rt, args: &[Value], names: Value) -> bool {
-    let vm = vm_of(rt);
-    let Some(&this) = args.first() else { return false };
-    names.is_none()
-        && is_exact(&vm.rt, this)
-        && instance::field(&vm.rt, this, u32::from(P_DICT)).is_unbound()
-        && bits(&vm.rt, this) & STATE_MASK == 0
-        && pristine_then(vm)
+/// The receiver of such a call, validated once: the bodies below store their reaction on it
+/// without the checks of the generic entries.
+#[inline]
+fn stores_reaction(vm: &VmThread, args: &[Value], names: Value) -> Option<Value> {
+    let &this = args.first()?;
+    if !names.is_none() || !is_exact(&vm.rt, this) {
+        return None;
+    }
+    let fields = View::of(this)?;
+    (fields.get(P_DICT as usize).is_unbound()
+        && state_word(fields.get(P_STATE as usize)) & STATE_MASK == 0
+        && pristine_then(vm))
+    .then_some(this)
 }
 
-/// The probe of the three trace bodies: a receiver settled or patched when a trace is
-/// recorded keeps the generic call.
+/// The probe of the trace bodies: a receiver settled or patched when a trace is recorded
+/// keeps the generic call.
 fn probe_reaction(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> bool {
-    stores_reaction(rt, args, names)
+    stores_reaction(vm_of(rt), args, names).is_some()
 }
 
-fn trace_then(rt: &mut Rt, bound: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
-    stores_reaction(rt, args, names).then(|| proto_then(rt, bound, args))
+fn trace_then(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let vm = vm_of(rt);
+    let this = stores_reaction(vm, args, names)?;
+    Some(then_exact(vm, this, arg(args, 1), arg(args, 2)))
 }
 
-fn trace_catch(rt: &mut Rt, bound: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
-    stores_reaction(rt, args, names).then(|| proto_catch(rt, bound, args))
+fn trace_catch(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let vm = vm_of(rt);
+    let this = stores_reaction(vm, args, names)?;
+    Some(then_exact(vm, this, Value::UNDEFINED, arg(args, 1)))
 }
 
-fn trace_finally(rt: &mut Rt, bound: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
-    stores_reaction(rt, args, names).then(|| proto_finally(rt, bound, args))
+fn trace_finally(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let vm = vm_of(rt);
+    let this = stores_reaction(vm, args, names)?;
+    Some(finally_exact(vm, this, arg(args, 1)))
 }
 
 /// `AggregateError.prototype`'s `constructor`, `name` and `message`: writable, configurable,
@@ -1596,16 +1607,34 @@ fn this_promise(vm: &mut VmThread, this: Value, method: &str) -> PyResult<Value>
 /// `PerformPromiseThen` with the derived promise of `this`'s species (a capability for a
 /// subclass instance, an exact promise otherwise).
 fn then_impl(vm: &mut VmThread, this: Value, on_ok: Value, on_err: Value) -> PyResult<Value> {
-    let derived = if is_exact(&vm.rt, this) {
-        new_promise(vm)?
-    } else {
-        let ctor = vm.rt.type_of(this).value(&vm.rt);
-        new_capability(vm, ctor)?
-    };
+    if is_exact(&vm.rt, this) {
+        return then_exact(vm, this, on_ok, on_err);
+    }
+    let ctor = vm.rt.type_of(this).value(&vm.rt);
+    let derived = new_capability(vm, ctor)?;
     let on_ok = if is_callable(&vm.rt, on_ok) { on_ok } else { Value::UNDEFINED };
     let on_err = if is_callable(&vm.rt, on_err) { on_err } else { Value::UNDEFINED };
     push(vm, this, ReactionKind::Then, derived, on_ok, on_err)?;
     Ok(derived_promise(derived))
+}
+
+/// [`then_impl`] of an exact promise: an exact derived promise.
+fn then_exact(vm: &mut VmThread, this: Value, on_ok: Value, on_err: Value) -> PyResult<Value> {
+    let derived = new_promise(vm)?;
+    let on_ok = if is_callable(&vm.rt, on_ok) { on_ok } else { Value::UNDEFINED };
+    let on_err = if is_callable(&vm.rt, on_err) { on_err } else { Value::UNDEFINED };
+    push(vm, this, ReactionKind::Then, derived, on_ok, on_err)?;
+    Ok(derived)
+}
+
+/// `finally(on_finally)` of an exact promise whose `then` is the native one.
+fn finally_exact(vm: &mut VmThread, this: Value, on_finally: Value) -> PyResult<Value> {
+    if !is_callable(&vm.rt, on_finally) {
+        return then_exact(vm, this, on_finally, on_finally);
+    }
+    let target = new_promise(vm)?;
+    push(vm, this, ReactionKind::Finally, target, on_finally, Value::UNDEFINED)?;
+    Ok(target)
 }
 
 fn proto_then(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1660,12 +1689,7 @@ fn proto_finally(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let this = generic_this(vm, args[0], "finally")?;
     let on_finally = arg(args, 1);
     if fast_then(vm, this)? {
-        if !is_callable(&vm.rt, on_finally) {
-            return then_impl(vm, this, on_finally, on_finally);
-        }
-        let target = new_promise(vm)?;
-        push(vm, this, ReactionKind::Finally, target, on_finally, Value::UNDEFINED)?;
-        return Ok(target);
+        return finally_exact(vm, this, on_finally);
     }
     let (on_ok, on_err) = if is_callable(&vm.rt, on_finally) {
         (
