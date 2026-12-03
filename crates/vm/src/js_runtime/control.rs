@@ -583,6 +583,9 @@ fn switch_rank(key: Value) -> Option<u8> {
     else { None }
 }
 
+/// Longest `switch` table [`switch_lookup`] scans for the scrutinee's identity first.
+const IDENTITY_SCAN: usize = 32;
+
 /// Match the compiler's sorted table of primitive switch cases, with the same
 /// numeric and string ordering as the ordinary Switch control instruction.
 pub fn switch_lookup(value: Value, keys: Gc<Tuple>) -> Value {
@@ -603,6 +606,14 @@ pub fn switch_lookup(value: Value, keys: Gc<Tuple>) -> Value {
             return int_value(i64::from(index) - 1);
         }
         return miss();
+    }
+    // A string scrutinee is most often the interned constant of its case label: identity
+    // answers a small table without an ordering comparison.
+    if keys.len() <= IDENTITY_SCAN
+        && Gc::<Str>::exact(value).is_some()
+        && let Some(index) = keys.iter().position(|&key| key == value)
+    {
+        return int_value(index as i64);
     }
     let Some(rank) = switch_rank(value) else { return miss() };
     let ordinal = keys.binary_search_by(|&key| {

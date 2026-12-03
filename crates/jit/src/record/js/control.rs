@@ -271,6 +271,12 @@ pub(in crate::record) fn record(
                 let expected = rec.kint(observed.as_int())?;
                 rec.guard(IrOp::EQ, key, expected)?;
                 rec.kint(ordinal)?
+            } else if let Some(ordinal) = string_case(rec, slot, keys, observed) {
+                // The same string object always selects the same case. An equal string
+                // of another identity exits here, and the side trace calls the lookup.
+                let value = access::value_ref(rec, object)?;
+                calls::guard_identity(rec, value, observed)?;
+                rec.kint(ordinal)?
             } else {
                 let value = access::value_ref(rec, object)?;
                 helpers::call(rec, helpers::members::JS_SWITCH, &[value, keys])?
@@ -450,6 +456,21 @@ enum Plan {
 
 /// `value` when it is a builtin array iterator whose fields the trace may address: an
 /// instance of the class without inline slots, so field `n` is `IREF n`.
+/// The case of a constant `switch` table that the string `observed` selects, for a guard
+/// of its identity. `None` for the default arm, and in a side trace starting at the switch,
+/// whose parent's identity guard just failed there: that one calls the lookup.
+fn string_case(rec: &Recorder, slot: usize, keys: IrRef, observed: Value) -> Option<i64> {
+    if !keys.is_const()
+        || Gc::<objects::string::Str>::exact(observed).is_none()
+        || (rec.side && rec.start.pc == rec.code.at(rec.pc))
+    {
+        return None;
+    }
+    let table = Gc::<objects::tuple::Tuple>::exact(rec.value(slot))?;
+    let ordinal = js_runtime::switch_lookup(observed, table).as_int();
+    (ordinal >= 0).then_some(ordinal)
+}
+
 fn array_iterator(rt: &objects::Rt, value: Value) -> Option<Value> {
     let class = js_runtime::array_iterator_type(rt)?;
     let layout = instance::fresh_layout(class)?;
