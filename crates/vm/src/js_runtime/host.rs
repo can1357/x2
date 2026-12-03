@@ -111,7 +111,7 @@ impl Job {
             // A Then with a custom species carries a capability tuple rather than a
             // native derived promise. Its arbitrary resolve/reject functions do not
             // establish a traversable await edge.
-            JobKind::Reaction(ReactionKind::Then | ReactionKind::Await | ReactionKind::AwaitValue, _)
+            JobKind::Reaction(ReactionKind::Then | ReactionKind::Finally | ReactionKind::Await | ReactionKind::AwaitValue, _)
             | JobKind::Resume | JobKind::AsyncIteratorItem => self.v[0],
             _ => Value::UNDEFINED,
         }

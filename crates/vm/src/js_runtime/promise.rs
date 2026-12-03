@@ -130,6 +130,8 @@ pub(crate) enum ReactionKind {
     Import = 8,
     /// Direct JS await: send the fulfillment value or throw the rejection into driver `a`.
     AwaitValue = 9,
+    /// `a` the exact derived promise, `b` the cleanup to call for either outcome.
+    Finally = 10,
 }
 
 impl ReactionKind {
@@ -144,6 +146,7 @@ impl ReactionKind {
             7 => Self::WatchMain,
             8 => Self::Import,
             9 => Self::AwaitValue,
+            10 => Self::Finally,
             _ => return None,
         })
     }
@@ -523,14 +526,6 @@ fn settle(vm: &mut VmThread, p: Value, to: PromiseState, value: Value) -> PyResu
         return Ok(());
     }
     let rt = &vm.rt;
-    let first = [
-        instance::field(rt, p, P_R0_KIND),
-        instance::field(rt, p, P_R0_A),
-        instance::field(rt, p, P_R0_B),
-        instance::field(rt, p, P_R0_C),
-        instance::field(rt, p, P_R0_FRAME),
-    ];
-    let more = instance::field(rt, p, P_REACTIONS);
     instance::set_field(rt, p, P_RESULT, value);
     let mut word = (b & !(STATE_MASK | LOCKED)) | to as i64;
     let untracked = to == PromiseState::Rejected && b & HANDLED == 0;
@@ -541,9 +536,20 @@ fn settle(vm: &mut VmThread, p: Value, to: PromiseState, value: Value) -> PyResu
     if untracked {
         host::track_rejection(vm, p)?;
     }
-    if !first[0].is_unbound() {
-        enqueue_reaction(vm, first, to, value)?;
+    let rt = &vm.rt;
+    let kind = instance::field(rt, p, P_R0_KIND);
+    if kind.is_unbound() {
+        return Ok(());
     }
+    let first = [
+        kind,
+        instance::field(rt, p, P_R0_A),
+        instance::field(rt, p, P_R0_B),
+        instance::field(rt, p, P_R0_C),
+        instance::field(rt, p, P_R0_FRAME),
+    ];
+    let more = instance::field(rt, p, P_REACTIONS);
+    enqueue_reaction(vm, first, to, value)?;
     if let Some(items) = Gc::<List>::exact(more) {
         let mut index = 0;
         while index + 4 < list::len(items) {
@@ -669,8 +675,12 @@ fn fast_then(vm: &mut VmThread, value: Value) -> PyResult<bool> {
     if !is_exact(&vm.rt, value) {
         return Ok(false);
     }
+    let own = instance::field(&vm.rt, value, u32::from(P_DICT));
+    if own.is_unbound() && pristine_then(vm) {
+        return Ok(true);
+    }
     let key = name(&mut vm.rt, "then")?;
-    if let Some(own) = Gc::<Dict>::downcast(instance::field(&vm.rt, value, u32::from(P_DICT)))
+    if let Some(own) = Gc::<Dict>::downcast(own)
         && dict::lookup(&mut vm.rt, own, key)?.is_some()
     {
         return Ok(false);
@@ -808,6 +818,10 @@ fn run_reaction(
         ReactionKind::Adopt if fulfilled => resolve_unlocked(vm, a, value),
         ReactionKind::Adopt => settle(vm, a, PromiseState::Rejected, value),
         ReactionKind::Future => complete_future(vm, a, fulfilled, value),
+        ReactionKind::Finally => match finally_step(vm, b, to, value) {
+            Ok(outcome) => resolve_unlocked(vm, a, outcome),
+            Err(_) => reject_abrupt(vm, a),
+        },
         ReactionKind::FinallyPass => {
             if !fulfilled {
                 return settle(vm, a, PromiseState::Rejected, value);
@@ -1392,6 +1406,14 @@ fn proto_finally(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let vm = vm_of(rt);
     let this = generic_this(vm, args[0], "finally")?;
     let on_finally = arg(args, 1);
+    if fast_then(vm, this)? {
+        if !is_callable(&vm.rt, on_finally) {
+            return then_impl(vm, this, on_finally, on_finally);
+        }
+        let target = new_promise(vm)?;
+        push(vm, this, ReactionKind::Finally, target, on_finally, Value::UNDEFINED)?;
+        return Ok(target);
+    }
     let (on_ok, on_err) = if is_callable(&vm.rt, on_finally) {
         (
             descr::new_native_function(&mut vm.rt, &FINALLY_FULFILLED, on_finally)?,
@@ -1400,9 +1422,6 @@ fn proto_finally(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     } else {
         (on_finally, on_finally)
     };
-    if fast_then(vm, this)? {
-        return then_impl(vm, this, on_ok, on_err);
-    }
     invoke_then(vm, this, on_ok, on_err)
 }
 
@@ -1410,6 +1429,17 @@ fn proto_finally(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 /// like `Promise.resolve(result)` rejects, or else with the original outcome.
 fn finally_step(vm: &mut VmThread, on_finally: Value, to: PromiseState, value: Value) -> PyResult<Value> {
     let outcome = call_this(&mut vm.rt, on_finally, Value::UNDEFINED, &[])?;
+    if !is_object(outcome) {
+        // PromiseResolve would produce a private, already-fulfilled promise. Enqueue
+        // its pass-through reaction in the same context and at the same queue position.
+        let target = new_promise(vm)?;
+        let job = Job {
+            kind: JobKind::Reaction(ReactionKind::FinallyPass, PromiseState::Fulfilled),
+            v: [target, small(to as i64), value, outcome],
+        };
+        host::enqueue_reaction(vm, job, host::async_frame(vm))?;
+        return Ok(target);
+    }
     let source = resolved(vm, outcome)?;
     let target = new_promise(vm)?;
     push(vm, source, ReactionKind::FinallyPass, target, small(to as i64), value)?;
