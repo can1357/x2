@@ -7059,7 +7059,7 @@ fn unequal_lengths(
     if !sized(rec, a) || !sized(rec, b) {
         return Ok(None);
     }
-    let mut length = |rec: &mut Recorder, r: IrRef, text: Gc<Str>| {
+    let length = |rec: &mut Recorder, r: IrRef, text: Gc<Str>| {
         if r.is_const() {
             ki64(rec, i64::try_from(string::len(text)).unwrap_or(i64::MAX))
         } else {
