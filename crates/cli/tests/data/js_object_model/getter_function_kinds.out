@@ -1,0 +1,7 @@
+arguments: 3 3 4 5 3
+newTarget: 3 3 4 5 3
+async: true true true true true
+generator: 3 3 4 5 3
+asyncGenerator: function function function function function
+plain: 3 3 4 5 3
+literal: 6 6

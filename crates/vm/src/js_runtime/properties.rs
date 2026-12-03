@@ -816,19 +816,21 @@ pub fn frame_getter(getter: Value) -> Option<Gc<crate::function::Function>> {
     use compiler::CodeFlags;
     let function = Gc::<crate::function::Function>::exact(getter)?;
     let code = function.code();
-    if !code.has_flags(CodeFlags::JS) || code.has_flags(CodeFlags::VARARGS) {
+    // A frame pushed with the arguments alone binds no `arguments` object or `new.target`,
+    // and a resumable function's call makes its generator or promise instead of a frame.
+    if !code.has_flags(CodeFlags::JS)
+        || code.has_flags(CodeFlags::VARARGS)
+        || code.has_flags(CodeFlags::JS_ARGUMENTS)
+        || code.has_flags(CodeFlags::JS_NEW_TARGET)
+        || code.is_resumable()
+    {
         return None;
     }
     let accepted = if code.has_flags(CodeFlags::JS_THIS) {
         code.argcount() == 1
     } else {
         // A plain call of no arguments, which the exact-arity entry takes as it stands.
-        code.argcount() == 0
-            && !code.has_flags(CodeFlags::METHOD)
-            && !code.has_flags(CodeFlags::JS_ARGUMENTS)
-            && !code.has_flags(CodeFlags::JS_NEW_TARGET)
-            && !code.is_resumable()
-            && function.fast_arity() == 0
+        code.argcount() == 0 && !code.has_flags(CodeFlags::METHOD) && function.fast_arity() == 0
     };
     accepted.then_some(function)
 }
