@@ -79,6 +79,32 @@ closure) may name it. `dis` prints `value closure i`.
 The `U` operand indexes `code.cells`. Slot cells come first, closure cells after, in closure
 order: the order in which `MAKE_FUNCTION`'s spec window supplies them (§1.5).
 
+**Shared environments (JavaScript).** A function whose code makes two or more closures over
+bindings that have one instance per activation keeps one closure tuple per activation, its
+*environment*, in a hidden fixed slot (`.env`, unbound at entry, kept across suspension like
+any live local). Each such closure takes that tuple as its `func.closure` and names its free
+variables by the tuple's indices, so in JavaScript code the closure entries of `code.cells`
+are distinct but need not be consecutive or start at 0, and `func.closure` can be longer than
+the function's free-variable list (`co_freevars` and a frame's `f_locals` list only the
+variables the function itself references). A closure shares its parent's environment when
+every binding it captures is either captured by the parent too (it comes from the parent's
+own closure) or owned by the parent and declared outside every loop of it (a loop head's
+bindings and anything declared in a scope nested in a loop body are per iteration, and a
+closure of one iteration must not see another's), and neither function has a direct `eval`
+or `debugger` anywhere in it. Other closures, and those of a parent with fewer than two
+sharing children, take a tuple of their own as before; one function can make both kinds.
+An entry holds what a private tuple's would: the binding's cell, or its value
+(`CellSource::Value`). The layout is the union of the sharing children's free variables;
+entries not yet stored hold JavaScript `undefined`, and no closure that reads them exists
+yet. A creation site stores the entries its child reads before making it (the spec's window
+and targets, §1.5.2), omitting those an earlier site stored when only straight-line code
+lies between the two (no label is bound and no cell of the entry's binding is made in
+between). A lazily compiled function reads the same indices (`LazyCapture::index`).
+
+As in JavaScriptCore and V8, a closure therefore keeps alive every binding a sibling made by
+the same activation captured (once that sibling's site ran), not only its own: `WeakRef` and
+`FinalizationRegistry` can observe an object staying reachable through a sibling's closure.
+
 `CellDesc.constant` marks a JavaScript `const` binding's cell (slot, lazy slot or closure):
 once initialized, no bytecode stores into it again, so the JIT may hold its contents as a
 constant (jit.md §16). The code cache stores it as bit `0x80` of the cell's source tag;
@@ -147,7 +173,8 @@ Guarantees, for every instruction (violating one is a lost object):
    push), multi-register outputs (`UNPACK*`, `W_PAIR`, `LOAD_METHOD`), and the implicit
    registers: `DICT_MERGE` reads `R[A-3]` (the callee, for messages); a delegated `YIELD`
    reads `R[A-1]` (the delegate, which `throw`/`close` reach while suspended);
-   `MAKE_FUNCTION` reads its spec window `R[base .. base + inputs + cells]`. Operands the
+   `MAKE_FUNCTION` reads its spec window `R[base .. base + inputs + cells]` and, with an
+   environment spec, the environment's slot (it also writes that fixed slot). Operands the
    vm ignores are not counted: `RAISE` reads A only with `RAISE_EXC` and B only with
    `RAISE_CAUSE`; `ASSERT_FAIL` with `ASSERT_NO_MESSAGE` reads nothing; `IMPORT_FROM` reads
    `R[A+1]` and writes `R[A]`.
@@ -372,7 +399,7 @@ whatever that code raises).
 | `STORE_CELL` | A U, D R | Cell A's contents = `R[D]` (barrier). | no |
 | `DELETE_CELL` | A U | Empty → the `LOAD_CELL` errors; else empty the cell. | no / those |
 | `CELL_REF` | A W, D U | `R[A]` = the cell object D itself. | no |
-| `MAKE_FUNCTION` | A W, B K, C K | `R[A]` = a new function. `K[B]` is a `Code`, `K[C]` a `Function` spec `{inputs, base, cells}`. The spec's window `R[base ..]` holds, in this order and only if the flag is set: `DEFAULTS` (exact tuple → `__defaults__`), `KWDEFAULTS` (exact dict → `__kwdefaults__`), `ANNOTATE` (callable → `__annotate__`), `TYPE_PARAMS` (exact tuple → `__type_params__`); then `cells` cell objects forming `__closure__` (cell `i` for the child's `Closure(i)`). Name and qualname come from the code; `__doc__` from `code.docstring`; `__module__` = `globals.get('__name__')`; globals and builtins are the running function's. Generator-ness is the code's flag. The compiler guarantees `cells` equals the child's closure-cell count. | no |
+| `MAKE_FUNCTION` | A W, B K, C K | `R[A]` = a new function. `K[B]` is a `Code`, `K[C]` a `Function` spec `{inputs, base, cells}`. The spec's window `R[base ..]` holds, in this order and only if the flag is set: `DEFAULTS` (exact tuple → `__defaults__`), `KWDEFAULTS` (exact dict → `__kwdefaults__`), `ANNOTATE` (callable → `__annotate__`), `TYPE_PARAMS` (exact tuple → `__type_params__`); then `cells` cell objects forming `__closure__` (cell `i` for the child's `Closure(i)`). Name and qualname come from the code; `__doc__` from `code.docstring`; `__module__` = `globals.get('__name__')`; globals and builtins are the running function's. Generator-ness is the code's flag. The compiler guarantees `cells` equals the child's closure-cell count. With an environment (`spec{base rN, cells N, env rS[LEN] at I J …}`, no optional inputs, JavaScript only; §1.2 "Shared environments") `__closure__` is instead the tuple in the fixed slot `R[S]`, made with `LEN` entries of JavaScript `undefined` when the slot is unbound, after window entry `k` is stored at its index, the `k`-th target; every closure index of the child is below `LEN`. | no |
 
 #### 1.5.3 Names
 

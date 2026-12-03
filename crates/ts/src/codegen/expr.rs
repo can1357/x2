@@ -15,7 +15,7 @@ use compiler::opflags::{
     JS_OP_PREPARE_KEY, JS_UNARY_DEC, JS_UNARY_INC, JS_UNARY_TONUMERIC,
     JS_UNARY_TOSTRING, JS_UNARY_TYPEOF, YIELD_DELEGATED, YIELD_VALUE,
 };
-use compiler::{ConstIdx, Constant, FunctionInputs, FunctionSpec, Int, Intrinsic};
+use compiler::{CodeUnit, ConstIdx, Constant, EnvSpec, FunctionInputs, FunctionSpec, Int, Intrinsic};
 use fast_hash::FastMap;
 
 use super::{Body, Callee, Cx, FunctionHead, Storage, Val, number_constant, number_key};
@@ -2406,11 +2406,22 @@ impl<'a> Cx<'a> {
         dst: Reg,
         span: Span,
     ) {
-        let code = match self.try_make_lazy(func, name, body, span) {
-            Some(stub) => stub,
-            None => self.compile_unit(func, name, body, span),
-        };
         let t = self.t;
+        // The function shares this unit's environment when this unit is the parent the
+        // analysis laid it out for (a field initializer's closure can be made elsewhere).
+        let creator = self.func();
+        let env = (t.funcs[func].shares_env && t.funcs[func].parent == Some(creator))
+            .then(|| t.funcs[creator].env)
+            .flatten();
+        let shared = env.map(|_| creator);
+        let code = match self.try_make_lazy(func, name, body, span, shared) {
+            Some(stub) => stub,
+            None => self.compile_unit_in(func, name, body, span, shared),
+        };
+        if let Some(env) = env {
+            self.make_shared_function(func, code, dst, env);
+            return;
+        }
         let base = self.regs().top();
         let mut cells = 0;
         for &binding in &t.funcs[func].free {
@@ -2434,9 +2445,60 @@ impl<'a> Cx<'a> {
             inputs: FunctionInputs::empty(),
             base: base.index(),
             cells,
+            env: None,
         }));
         self.e().abc(Op::MAKE_FUNCTION, dst, code, spec);
         self.regs().release_to(base);
+    }
+
+    /// `MAKE_FUNCTION` of `code`, the unit of scope `func`, whose closure is this unit's
+    /// shared environment in the slot of `env`: stages the entries `func` reads that
+    /// straight-line code has not stored since, and names their indices in the spec.
+    fn make_shared_function(&mut self, func: FuncId, code: CodeUnit, dst: Reg, env: BindingId) {
+        let t = self.t;
+        let creator = self.func();
+        let mark = self.unit().env_mark;
+        if !self.e().straight_since(mark) {
+            self.u().env_stored.clear();
+        }
+        let base = self.regs().top();
+        let mut targets = Vec::new();
+        for &binding in &t.funcs[func].free {
+            let index = t.env_index[&(creator, binding)];
+            if self.unit().env_stored.contains(&index) {
+                continue;
+            }
+            let slot = self.alloc();
+            if t.bindings[binding].by_value {
+                self.load_binding_storage_to(binding, slot);
+            } else if let Some(cell) = self.cell_of(binding) {
+                self.e().ad(Op::CELL_REF, slot, cell);
+            } else {
+                let name = &t.bindings[binding].name;
+                self.fail(
+                    format!("internal error: no cell for `{name}`"),
+                    Span::default(),
+                );
+            }
+            targets.push(index);
+        }
+        let code = self.e().code(code);
+        let spec = self.e().constant(Constant::Function(FunctionSpec {
+            inputs: FunctionInputs::empty(),
+            base: base.index(),
+            cells: targets.len() as u32,
+            env: Some(EnvSpec {
+                slot: t.bindings[env].slot,
+                len: t.funcs[creator].env_layout.len() as u32,
+                targets: targets.as_slice().into(),
+            }),
+        }));
+        self.e().abc(Op::MAKE_FUNCTION, dst, code, spec);
+        self.regs().release_to(base);
+        let mark = self.e().position();
+        let unit = self.u();
+        unit.env_stored.extend(targets);
+        unit.env_mark = mark;
     }
 
     /// A function expression; a named one sees itself through its own (fresh) cell.

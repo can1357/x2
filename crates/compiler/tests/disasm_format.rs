@@ -281,7 +281,19 @@ fn listing_preserves_hidden_metadata_and_exact_constant_references() {
         Constant::ClassPattern(ClassPattern { positional: 2, keywords: Box::new([NameIdx::new(1)]) }),
         Constant::Code(1),
         Constant::Code(0),
-        Constant::Function(FunctionSpec { inputs: FunctionInputs::from_bits_retain(16), base: 0, cells: 0 }),
+        Constant::Function(FunctionSpec { inputs: FunctionInputs::from_bits_retain(16), base: 0, cells: 0, env: None }),
+        Constant::Function(FunctionSpec {
+            inputs: FunctionInputs::empty(),
+            base: 3,
+            cells: 2,
+            env: Some(compiler::EnvSpec { slot: 0, len: 9, targets: Box::new([8, 0]) }),
+        }),
+        Constant::Function(FunctionSpec {
+            inputs: FunctionInputs::empty(),
+            base: 3,
+            cells: 0,
+            env: Some(compiler::EnvSpec { slot: 0, len: 1, targets: Box::new([]) }),
+        }),
         Constant::Intrinsic(Intrinsic::JsReferenceApply),
         Constant::Filename,
     ];

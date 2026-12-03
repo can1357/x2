@@ -232,6 +232,7 @@ fn make_function_reads_flag_order_and_preserves_closure_order() {
                     | FunctionInputs::TYPE_PARAMS,
                 base: 0,
                 cells: 3,
+                env: None,
             }),
         ];
         let maker = make_function(&mut vm, &unit);
@@ -676,6 +677,7 @@ fn code_tables_are_derived_without_private_specs_or_lost_parameter_cells() {
             inputs: FunctionInputs::empty(),
             base: 2,
             cells: 0,
+            env: None,
         }),
         Constant::None,
     ];

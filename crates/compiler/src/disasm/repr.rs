@@ -79,7 +79,9 @@ impl fmt::Display for ConstantRepr<'_> {
 }
 
 impl fmt::Display for FunctionSpec {
-    /// `spec{INPUTS, base rN, cells N}`, as `x2 --dump=bc` prints `MAKE_FUNCTION` specs.
+    /// `spec{INPUTS, base rN, cells N}`, as `x2 --dump=bc` prints `MAKE_FUNCTION` specs; with
+    /// a shared environment `spec{base rN, cells N, env rS[LEN] at I J …}` (`at` and the
+    /// target indices only with cells).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("spec{")?;
         let mut first = true;
@@ -110,6 +112,13 @@ impl fmt::Display for FunctionSpec {
             f.write_str(", ")?;
         }
         write!(f, "base r{}, cells {}", self.base, self.cells)?;
+        if let Some(env) = &self.env {
+            write!(f, ", env r{}[{}]", env.slot, env.len)?;
+            for (index, target) in env.targets.iter().enumerate() {
+                f.write_str(if index == 0 { " at " } else { " " })?;
+                write!(f, "{target}")?;
+            }
+        }
         f.write_char('}')
     }
 }
@@ -519,8 +528,27 @@ mod tests {
                     inputs: FunctionInputs::empty(),
                     base: 4,
                     cells: 1,
+                    env: None,
                 }),
                 "spec{base r4, cells 1}",
+            ),
+            (
+                Constant::Function(FunctionSpec {
+                    inputs: FunctionInputs::empty(),
+                    base: 4,
+                    cells: 2,
+                    env: Some(crate::code::EnvSpec { slot: 3, len: 7, targets: Box::new([5, 0]) }),
+                }),
+                "spec{base r4, cells 2, env r3[7] at 5 0}",
+            ),
+            (
+                Constant::Function(FunctionSpec {
+                    inputs: FunctionInputs::empty(),
+                    base: 4,
+                    cells: 0,
+                    env: Some(crate::code::EnvSpec { slot: 3, len: 7, targets: Box::new([]) }),
+                }),
+                "spec{base r4, cells 0, env r3[7]}",
             ),
             (
                 Constant::Function(FunctionSpec {
@@ -530,6 +558,7 @@ mod tests {
                         | FunctionInputs::TYPE_PARAMS,
                     base: 2,
                     cells: 0,
+                    env: None,
                 }),
                 "spec{DEFAULTS|KWDEFAULTS|ANNOTATE|TYPE_PARAMS, base r2, cells 0}",
             ),

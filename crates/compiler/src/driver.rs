@@ -2095,7 +2095,7 @@ mod tests {
                 Ins::ad(Op::RETURN, 1, 0),
             ]
         );
-        let Constant::Function(spec) = outer.consts[1] else {
+        let Constant::Function(spec) = &outer.consts[1] else {
             panic!("function spec")
         };
         assert_eq!(

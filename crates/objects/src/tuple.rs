@@ -137,6 +137,60 @@ pub fn try_from_slice(rt: &mut Rt, values: &[Value]) -> Option<Value> {
     }
 }
 
+/// A new exact tuple of `count` (not zero) items, each `fill`, for a closure environment
+/// ([`set_environment_item`]) made by a caller that must not collect: `None`, having made
+/// nothing visible, unless the heap grants the tuple without collecting.
+#[inline(always)]
+pub fn try_filled(rt: &mut Rt, count: usize, fill: Value) -> Option<Gc<Tuple>> {
+    let ty = rt.ty(BuiltinType::Tuple);
+    let size = size_of::<Tuple>() + count * size_of::<Value>();
+    let header = rt.heap_mut().try_alloc_granted(abi::ObjKind::Tuple, ty.as_ptr().cast(), size)?;
+    // SAFETY: a fresh zeroed exact tuple with room for `count` items after the length.
+    let result = unsafe { Gc::<Tuple>::from_header(header) };
+    let items = result.as_ptr().wrapping_add(1).cast::<Value>();
+    // SAFETY: as above; nothing allocates before every item is written.
+    unsafe {
+        (&raw mut (*result.as_ptr()).len).write(Cell::new(count));
+        for index in 0..count {
+            items.add(index).write(fill);
+        }
+    }
+    rt.barrier(result);
+    Some(result)
+}
+
+/// [`try_filled`] for callers that may collect.
+pub fn filled(rt: &mut Rt, count: usize, fill: Value) -> PyResult<Gc<Tuple>> {
+    let size = content_size(rt, count)?;
+    let ty = rt.ty(BuiltinType::Tuple);
+    // SAFETY: the length and every item, all the content the trace and size functions read,
+    // are written below before anything can allocate.
+    let result: Gc<Tuple> = unsafe { rt.alloc_uninit(ty, size)? };
+    let items = result.as_ptr().wrapping_add(1).cast::<Value>();
+    // SAFETY: fresh object with room for `count` items after the length.
+    unsafe {
+        (&raw mut (*result.as_ptr()).len).write(Cell::new(count));
+        for index in 0..count {
+            items.add(index).write(fill);
+        }
+    }
+    rt.barrier(result);
+    Ok(result)
+}
+
+/// Stores entry `index` of a closure environment ([`try_filled`]): the one tuple the code
+/// that made it keeps writing, each entry before any function that reads it exists. The
+/// caller follows its stores with [`Rt::barrier`] on the tuple.
+///
+/// # Safety
+/// `index` is in bounds and no borrowed slice of the tuple's items is live.
+#[inline(always)]
+pub unsafe fn set_environment_item(tuple: Gc<Tuple>, index: usize, value: Value) {
+    debug_assert!(index < len(tuple), "environment store out of bounds");
+    // SAFETY: caller contract.
+    unsafe { tuple.as_ptr().add(1).cast::<Value>().add(index).write(value) };
+}
+
 #[inline(always)]
 fn try_from_array<const N: usize>(rt: &mut Rt, values: [Value; N]) -> Option<Value> {
     let ty = rt.ty(BuiltinType::Tuple);

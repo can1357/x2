@@ -1895,7 +1895,9 @@ The compiler never emits quickened forms; they are installed at run time (`cache
 5. Unassigned opcode bytes are routed to a `SystemError`-raising body (`slow::invalid_opcode`).
 6. Python-visible attributes of vm types are installed after bootstrap with
    `install_methods` (bootstrap has no hook for them).
-7. Runtime-private constants: `MAKE_FUNCTION` specs are immediate ints, class patterns tuples.
+7. Runtime-private constants: `MAKE_FUNCTION` specs are immediate ints (with a shared
+   environment an exact tuple of ints: that int, the environment's slot, its length, then
+   the targets; `vm::environment`), class patterns tuples.
 8. Context chaining happens in the unwinder for fresh exceptions only (`last_annotated`).
 9. Traceback entries are `traceback` objects holding (function, pc); frame objects are
    materialised on demand, with empty `f_locals` once the frame is gone.

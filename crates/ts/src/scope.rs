@@ -261,6 +261,10 @@ pub struct Binding<'p> {
     pub ns_mirror: Option<BindingId>,
     /// Whether any code references it.
     pub referenced: bool,
+    /// Whether an activation of its owner can hold several instances of it: it is declared
+    /// in the head of a loop of the owner or in a scope nested in a loop's body (a `var`
+    /// declared there belongs to the function's top scope, so it is not).
+    pub in_loop: bool,
 }
 
 /// One function-like scope.
@@ -315,6 +319,22 @@ pub struct FuncScope {
     pub captured_locals: usize,
     /// The closure: captured bindings of enclosing functions, in closure order.
     pub free: Vec<BindingId>,
+    /// The closure tuple index of each `free` entry of a lazily compiled root function whose
+    /// closure is its creator's shared environment; empty when `free` is the closure itself.
+    pub free_index: Vec<u32>,
+    /// The hidden binding whose slot holds the shared environment of an activation: the
+    /// one closure tuple of every function it makes that shares it ([`Self::shares_env`]).
+    /// Unbound until the first of them is made.
+    pub env: Option<BindingId>,
+    /// The shared environment's entries: the union of the `free` lists of the functions
+    /// that share it, in first-use order. Each holds what a private closure tuple would: the
+    /// binding's cell, or its value ([`Binding::by_value`]).
+    pub env_layout: Vec<BindingId>,
+    /// Whether the function, when its parent's code makes it, takes the parent's shared
+    /// environment as its closure and reads its free variables at that layout's indices:
+    /// every binding it captures has one instance per activation of the parent, which
+    /// therefore stores it at most once ([`Analyzer::settle_environments`]).
+    pub shares_env: bool,
     /// Bitmask of `LAZY_*` flags inhibiting lazy codegen.
     pub lazy_flags: u8,
     /// Private module primitive constants folded inside this function (or nested functions).
@@ -486,6 +506,9 @@ pub struct ScopeTable<'p> {
     /// The binding each `new.target` expression reads, by its `span.start`; absent where
     /// `new.target` is always `undefined` (methods, accessors, static initializers).
     pub new_targets: SpanMap,
+    /// The index of each entry of each function's shared environment
+    /// ([`FuncScope::env_layout`]), by the function and the binding.
+    pub env_index: FastMap<(FuncId, BindingId), u32>,
     /// Whether code names `require` where no declaration binds it, so an ES module's
     /// prologue binds Bun's module `require` (as a direct `eval` might name it too).
     pub names_require: bool,
@@ -699,6 +722,9 @@ pub(crate) fn analyze_lazy<'p>(
     for (&binding, capture) in capture_bindings.iter().zip(captures) {
         table.bindings[binding].by_value = capture.by_value;
     }
+    if captures.iter().zip(0..).any(|(capture, position)| capture.index != position) {
+        table.funcs[func].free_index = captures.iter().map(|capture| capture.index).collect();
+    }
     for &binding in &capture_bindings {
         if table.bindings[binding].capture.is_none() {
             table.capture_count = table.capture_count.checked_add(1).expect("capture index fits u32");
@@ -748,6 +774,8 @@ struct Frame {
     first_name: Option<usize>,
     class: Option<BindingId>,
     export: ExportTarget,
+    /// Whether the scope is entered once per iteration of a loop of `func`.
+    in_loop: bool,
 }
 
 /// An installed name: its outer shadow and the next name to undo on frame exit.
@@ -803,6 +831,8 @@ struct Analyzer<'p> {
     /// The block enclosing each block scope in the same function, `None` directly in the
     /// function's top scope.
     block_parents: FastMap<BlockKey, Option<BlockKey>>,
+    /// How many loops of each function enclose the code being analyzed.
+    loops: Vec<u32>,
     error: Option<CompileError>,
     /// The exported member names of every block of each namespace binding: a block reads
     /// and writes the other blocks' exports as properties of the namespace object.
@@ -862,6 +892,7 @@ impl<'p> Analyzer<'p> {
             hoisting_cases: false,
             declaring: false,
             block_parents: FastMap::default(),
+            loops: Vec::new(),
             error: None,
             ns_exports: FastMap::default(),
             enum_members: FastMap::default(),
@@ -907,10 +938,20 @@ impl<'p> Analyzer<'p> {
             slots: Vec::new(),
             captured_locals: 0,
             free: Vec::new(),
+            free_index: Vec::new(),
+            env: None,
+            env_layout: Vec::new(),
+            shares_env: false,
             lazy_flags: 0,
             module_const_refs: Vec::new(),
         });
+        self.loops.push(0);
         self.t.funcs.len() - 1
+    }
+
+    /// Whether the code being analyzed is inside a loop of `func`.
+    fn in_loop(&self, func: FuncId) -> bool {
+        self.loops.get(func).is_some_and(|&depth| depth != 0)
     }
 
     fn push_frame(&mut self, key: FrameKey, export: ExportTarget) {
@@ -934,6 +975,7 @@ impl<'p> Analyzer<'p> {
             first_name: None,
             class: None,
             export,
+            in_loop: !matches!(key, FrameKey::Func(_)) && self.in_loop(self.func),
         });
     }
 
@@ -1046,6 +1088,7 @@ impl<'p> Analyzer<'p> {
             mirrors: Vec::new(),
             ns_mirror: None,
             referenced: false,
+            in_loop: self.in_loop(owner),
         });
         self.t.bindings.len() - 1
     }
@@ -1071,8 +1114,9 @@ impl<'p> Analyzer<'p> {
             }
             self.shadows[at].binding = next;
             let frame = &self.frames[index];
-            let (func, key) = (frame.func, frame.key);
+            let (func, key, in_loop) = (frame.func, frame.key, frame.in_loop);
             let binding = self.new_binding(name, kind, func);
+            self.t.bindings[binding].in_loop = in_loop;
             match key {
                 FrameKey::Func(func) if !matches!(kind, BindKind::Param | BindKind::This) => {
                     self.t.funcs[func].body_bindings.push(binding);
@@ -2288,8 +2332,10 @@ impl<'p> Analyzer<'p> {
                 }
             }
             Stmt::While { test, body, .. } | Stmt::DoWhile { body, test, .. } => {
+                self.loops[self.func] += 1;
                 self.expr(test);
                 self.stmt(body);
+                self.loops[self.func] -= 1;
             }
             Stmt::For {
                 init,
@@ -2298,6 +2344,7 @@ impl<'p> Analyzer<'p> {
                 body,
                 span,
             } => {
+                self.loops[self.func] += 1;
                 self.push_frame(FrameKey::Block(BlockKey::For(span.start)), ExportTarget::None);
                 match init {
                     Some(ForInit::VarDecl { kind, decls, .. }) => {
@@ -2337,6 +2384,7 @@ impl<'p> Analyzer<'p> {
                 }
                 self.stmt(body);
                 self.pop_frame();
+                self.loops[self.func] -= 1;
             }
             Stmt::ForIn {
                 left, right, body, span,
@@ -2407,6 +2455,7 @@ impl<'p> Analyzer<'p> {
     }
 
     fn for_each(&mut self, left: &'p ForEachLeft<'p>, right: &'p Expr<'p>, body: &'p Stmt<'p>, start: u32) {
+        self.loops[self.func] += 1;
         self.push_frame(FrameKey::Block(BlockKey::ForEach(start)), ExportTarget::None);
         if let ForEachLeft::VarDecl { kind, .. } = left
             && *kind == VarKind::AwaitUsing
@@ -2429,6 +2478,7 @@ impl<'p> Analyzer<'p> {
         self.pattern(pat);
         self.stmt(body);
         self.pop_frame();
+        self.loops[self.func] -= 1;
     }
 
     fn export(&mut self, decl: &'p ExportDecl<'p>) {
@@ -2980,6 +3030,53 @@ impl<'p> Analyzer<'p> {
     }
 
 
+    /// Lays out the shared closure environments ([`FuncScope::env`]). A function shares its
+    /// parent's when every binding it captures has one instance per activation of the
+    /// parent and keeps the cell (or value) the parent first stores for it: the parent
+    /// captures it itself, so its own closure holds it, or owns it outside every loop
+    /// ([`Binding::in_loop`]; a closure per iteration must hold that iteration's binding).
+    /// Neither may inspect locals dynamically. A parent with fewer than two such children
+    /// keeps private tuples: one environment would only replace one tuple.
+    fn settle_environments(&mut self) {
+        let dynamic = self.dynamic_funcs();
+        let mut sharers = vec![0_u32; self.t.funcs.len()];
+        let mut shares = vec![false; self.t.funcs.len()];
+        for (id, scope) in self.t.funcs.iter().enumerate() {
+            let Some(parent) = scope.parent else { continue };
+            if scope.free.is_empty() || dynamic[id] || dynamic[parent] {
+                continue;
+            }
+            shares[id] = scope.free.iter().all(|&binding| {
+                let entry = &self.t.bindings[binding];
+                entry.owner != parent || !(entry.in_loop || entry.lazy_cell)
+            });
+            sharers[parent] += u32::from(shares[id]);
+        }
+        for id in 0..self.t.funcs.len() {
+            let Some(parent) = self.t.funcs[id].parent.filter(|&parent| shares[id] && sharers[parent] > 1)
+            else {
+                continue;
+            };
+            self.t.funcs[id].shares_env = true;
+            for index in 0..self.t.funcs[id].free.len() {
+                let binding = self.t.funcs[id].free[index];
+                let layout = &mut self.t.funcs[parent].env_layout;
+                let next = u32::try_from(layout.len()).expect("environment index fits u32");
+                if !self.t.env_index.contains_key(&(parent, binding)) {
+                    self.t.env_index.insert((parent, binding), next);
+                    layout.push(binding);
+                }
+            }
+            if self.t.funcs[parent].env.is_none() {
+                // Not a body binding: nothing initializes the slot, which `ENTER` leaves
+                // unbound, and no code can name it.
+                let env = self.new_binding(".env", BindKind::Hidden, parent);
+                self.t.bindings[env].in_loop = false;
+                self.t.funcs[parent].env = Some(env);
+            }
+        }
+    }
+
     /// The functions with code that inspects locals dynamically anywhere in them.
     fn dynamic_funcs(&self) -> Vec<bool> {
         let funcs = &self.t.funcs;
@@ -3091,6 +3188,7 @@ impl<'p> Analyzer<'p> {
             }
         }
         self.settle_by_value();
+        self.settle_environments();
         // Install the calling-convention prefix first. The remaining bindings
         // already occur in declaration order; append them to their owner directly.
         for scope in &mut self.t.funcs {

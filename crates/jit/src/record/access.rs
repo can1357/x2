@@ -5340,10 +5340,20 @@ fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(I
                 return Ok(None);
             };
             let func = frame_function_ref(rec)?;
+            // A function this trace made over its frame's shared environment reads that
+            // tuple: what the trace stored in the entry, else the entry itself.
+            let env = if rec.generator().is_none() {
+                super::fresh_function::Recipe::of(rec.ir(), func).and_then(|recipe| recipe.env())
+            } else {
+                None
+            };
             if rec.generator().is_none()
-                && let Some(capture) = super::fresh_function::Recipe::of(rec.ir(), func)
-                    .and_then(|recipe| recipe.cell(entry as usize))
-                && super::fresh_function::private(rec.ir(), func)
+                && let Some(capture) = match env {
+                    Some(env) => super::fresh_function::env_entry(rec.ir(), env, entry as usize),
+                    None => super::fresh_function::Recipe::of(rec.ir(), func)
+                        .and_then(|recipe| recipe.cell(entry as usize))
+                        .filter(|_| super::fresh_function::private(rec.ir(), func)),
+                }
             {
                 let capture = if rec.ir().ty(capture).base() == IrType::VAL {
                     rec.emit(IrOp::UNBOX, IrType::OBJ.guarded(), capture.0, 0)?
@@ -5376,7 +5386,10 @@ fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(I
             // Do not derive the live tuple's layout or its cells from the recording instance.
             let python = !code.has_flags(CodeFlags::JS);
             let checked = |ty: IrType| if python { ty.guarded() } else { ty };
-            let closure_ref = rec.emit(IrOp::FLOAD, checked(IrType::TUPLE), func.0, Field::FuncClosure as u16)?;
+            let closure_ref = match env {
+                Some(env) => env,
+                None => rec.emit(IrOp::FLOAD, checked(IrType::TUPLE), func.0, Field::FuncClosure as u16)?,
+            };
             let offset = ki64(rec, i64::from(entry))?;
             if python {
                 let len = rec.emit(IrOp::FLOAD, IrType::I64, closure_ref.0, Field::TupleLen as u16)?;
@@ -5442,17 +5455,29 @@ fn captured_value(rec: &mut Recorder, index: usize) -> RecResult<Option<IrRef>> 
         .and_then(|closure| tuple::item_at(closure, entry as usize))
         .ok_or(Abort("captured value outside its closure"))?;
     let func = frame_function_ref(rec)?;
+    // As [`cell_ref`]: the shared environment of a function this trace made.
+    let env = if rec.generator().is_none() {
+        super::fresh_function::Recipe::of(rec.ir(), func).and_then(|recipe| recipe.env())
+    } else {
+        None
+    };
     if rec.generator().is_none()
-        && let Some(window) = super::fresh_function::Recipe::of(rec.ir(), func)
-            .and_then(|recipe| recipe.cell(entry as usize))
-        && super::fresh_function::private(rec.ir(), func)
+        && let Some(window) = match env {
+            Some(env) => super::fresh_function::env_entry(rec.ir(), env, entry as usize),
+            None => super::fresh_function::Recipe::of(rec.ir(), func)
+                .and_then(|recipe| recipe.cell(entry as usize))
+                .filter(|_| super::fresh_function::private(rec.ir(), func)),
+        }
     {
         return Ok(Some(window));
     }
     if func.is_const() {
         return rec.constant(value).map(Some);
     }
-    let closure = rec.emit(IrOp::FLOAD, IrType::TUPLE, func.0, Field::FuncClosure as u16)?;
+    let closure = match env {
+        Some(env) => env,
+        None => rec.emit(IrOp::FLOAD, IrType::TUPLE, func.0, Field::FuncClosure as u16)?,
+    };
     let first = rec.emit(IrOp::FREF, IrType::PTR, closure.0, Field::TupleItem0 as u16)?;
     let offset = ki64(rec, i64::from(entry))?;
     let at = aref(rec, first, offset)?;
@@ -5590,12 +5615,20 @@ pub(super) fn make_function(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     .into_iter()
     .filter(|&flag| spec.inputs.contains(flag))
     .count();
-    let count = inputs + spec.cells as usize;
+    // A shared environment is the one window word: the closure itself.
+    let count = if spec.env.is_some() { 1 } else { inputs + spec.cells as usize };
     if Gc::<vm::code::Code>::downcast(code_k).is_none()
         || runtime(rec).heap().alloc_observed()
     {
         return generic::callg(rec, insn);
     }
+    let env = match &spec.env {
+        Some(env) => match environment(rec, &spec, env)? {
+            Some(tuple) => Some(tuple),
+            None => return generic::callg(rec, insn),
+        },
+        None => None,
+    };
     if count > 2 {
         if inputs != 0 { return generic::callg(rec, insn); }
         helpers::guard_unobserved_allocs(rec)?;
@@ -5612,12 +5645,17 @@ pub(super) fn make_function(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     let none = kval(rec, Value::NONE)?;
     let mut window = [none; 2];
-    for (index, entry) in window.iter_mut().enumerate().take(count) {
-        *entry = value_ref(rec, spec.base as usize + index)?;
+    match env {
+        Some(tuple) => window[0] = tuple,
+        None => {
+            for (index, entry) in window.iter_mut().enumerate().take(count) {
+                *entry = value_ref(rec, spec.base as usize + index)?;
+            }
+        }
     }
     helpers::guard_unobserved_allocs(rec)?;
     let code_ref = rec.kobj(code_k)?;
-    let spec_ref = ki64(rec, spec_k.as_int())?;
+    let spec_ref = ki64(rec, if env.is_some() { vm::code::CLOSURE_SPEC } else { spec_k.as_int() })?;
     let mut parent = frame_function_ref(rec)?;
     // MAKE_FUNCTION reads only its parent's immutable globals and builtins. For a nested
     // construction the original parent supplies both; merely nesting two functions must
@@ -5665,6 +5703,63 @@ pub(super) fn make_function(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
+
+/// The largest shared environment a trace makes inline.
+const MAX_INLINE_ENV: u32 = 64;
+
+/// The shared environment of the `MAKE_FUNCTION` with `spec`, holding this site's entries:
+/// the tuple the trace made or found in the frame's slot (a tuple there is the environment),
+/// stored into with a barrier, or a new one when the slot is unbound, as the recording found
+/// it. `None`: leave the instruction to the interpreter.
+fn environment(rec: &mut Recorder, spec: &compiler::FunctionSpec, env: &compiler::EnvSpec) -> RecResult<Option<IrRef>> {
+    let slot = env.slot as usize;
+    let live = rec.value(slot);
+    let staged = (0..spec.cells as usize)
+        .map(|index| value_ref(rec, spec.base as usize + index))
+        .collect::<RecResult<Vec<_>>>()?;
+    let current = rec.get_val(slot)?;
+    if Gc::<Tuple>::exact(live).is_some() {
+        let tuple = match rec.ir().ty(current).base() {
+            IrType::TUPLE => current,
+            IrType::VAL => {
+                let tuple = rec.emit(IrOp::UNBOX, IrType::TUPLE.guarded(), current.0, 0)?;
+                rec.set(slot, tuple);
+                tuple
+            }
+            _ => return Ok(None),
+        };
+        if !staged.is_empty() {
+            let first = rec.emit(IrOp::FREF, IrType::PTR, tuple.0, Field::TupleItem0 as u16)?;
+            for (value, &target) in staged.iter().zip(&env.targets) {
+                let offset = ki64(rec, i64::from(target))?;
+                let at = aref(rec, first, offset)?;
+                rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
+            }
+            // The tuple may be old: one barrier for the stores.
+            rec.emit(IrOp::OBAR, IrType::NIL, tuple.0, 0)?;
+        }
+        return Ok(Some(tuple));
+    }
+    if !live.is_unbound() || env.len > MAX_INLINE_ENV {
+        return Ok(None);
+    }
+    let unbound = kval(rec, Value::UNBOUND)?;
+    if current != unbound {
+        if rec.ir().ty(current).base() != IrType::VAL {
+            return Ok(None);
+        }
+        rec.guard(IrOp::EQ, current, unbound)?;
+    }
+    helpers::guard_unobserved_allocs(rec)?;
+    let undefined = kval(rec, Value::UNDEFINED)?;
+    let mut values = vec![undefined; env.len as usize];
+    for (value, &target) in staged.iter().zip(&env.targets) {
+        values[target as usize] = *value;
+    }
+    let tuple = new_tuple(rec, &values)?;
+    rec.set(slot, tuple);
+    Ok(Some(tuple))
+}
 
 /// The current contents of the cell `cell`.
 fn cell_contents(cell: Value) -> Option<Value> {

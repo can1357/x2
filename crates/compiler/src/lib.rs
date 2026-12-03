@@ -89,7 +89,7 @@ pub mod build {
 
 pub use code::{
     CallSite, CellDesc, CellIdx, CellSource, ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant,
-    ExceptionEntry, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, LimitError, Location,
+    EnvSpec, ExceptionEntry, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, LimitError, Location,
     MAX_FRAMESIZE, NameIdx, PositionEntry, Sites,
 };
 pub use decode::{DecodeError, Instruction, StepSites, decode, step_sites};

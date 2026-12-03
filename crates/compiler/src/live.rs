@@ -62,7 +62,7 @@ impl LiveCode for CodeUnit {
 
     fn function_spec(&self, index: u32) -> Option<FunctionSpec> {
         match self.consts.get(index as usize) {
-            Some(Constant::Function(spec)) => Some(*spec),
+            Some(Constant::Function(spec)) => Some(spec.clone()),
             _ => None,
         }
     }
@@ -203,6 +203,10 @@ pub fn effects<C: LiveCode + ?Sized>(ins: &Instruction, code: &C) -> Option<Effe
                 .checked_add(spec.inputs.len())?
                 .checked_add(spec.cells)?;
             effects.reads.push(spec.base, end);
+            // The shared environment's slot: read (made on first use) and kept.
+            if let Some(env) = &spec.env {
+                effects.reads.push(env.slot, env.slot.checked_add(1)?);
+            }
         }
         _ => {}
     }

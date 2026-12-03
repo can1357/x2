@@ -271,6 +271,10 @@ fn verify_frame(code: &CodeUnit) -> Result<(), VerifyError> {
     }
     let mut closure = 0_u64;
     let mut owned = BTreeSet::new();
+    // A JavaScript function reads a shared environment at that tuple's indices, which are
+    // distinct but neither consecutive nor ordered.
+    let mut entries = BTreeSet::new();
+    let js = code.flags.contains(CodeFlags::JS);
     let uses_lazy_cells = code
         .cells
         .iter()
@@ -291,8 +295,8 @@ fn verify_frame(code: &CodeUnit) -> Result<(), VerifyError> {
             CellSource::Slot(slot) if closure == 0 && slot < code.nlocals => {}
             CellSource::LazySlot(slot)
                 if closure == 0 && slot < code.nlocals && code.flags.contains(CodeFlags::JS) => {}
-            CellSource::Closure(index) if u64::from(index) == closure => closure += 1,
-            CellSource::Value(index) if u64::from(index) == closure && code.flags.contains(CodeFlags::JS) => {
+            CellSource::Closure(index) if u64::from(index) == closure && !js => closure += 1,
+            CellSource::Closure(index) | CellSource::Value(index) if js && entries.insert(index) => {
                 closure += 1;
             }
             _ => {
@@ -300,7 +304,7 @@ fn verify_frame(code: &CodeUnit) -> Result<(), VerifyError> {
                     code,
                     None,
                     "frame",
-                    "cells must have valid slots followed by consecutive closure indices",
+                    "cells must have valid slots followed by distinct closure indices, consecutive in Python code",
                 ));
             }
         }
@@ -406,6 +410,23 @@ fn verify_constants(code: &CodeUnit) -> Result<(), VerifyError> {
                         None,
                         "consts-order",
                         "Function input window exceeds the frame",
+                    ));
+                }
+                // A shared environment lives in a fixed slot below the window, has room
+                // for every target and takes one target per window entry.
+                if let Some(env) = &spec.env
+                    && (env.slot >= code.nlocals
+                        || env.slot >= spec.base
+                        || env.len == 0
+                        || env.targets.len() as u64 != u64::from(spec.cells)
+                        || !spec.inputs.is_empty()
+                        || env.targets.iter().any(|&target| target >= env.len))
+                {
+                    return Err(error(
+                        code,
+                        None,
+                        "consts-order",
+                        "Function environment is not a fixed slot with in-range targets",
                     ));
                 }
             }
@@ -592,12 +613,13 @@ fn verify_constant_operands(code: &CodeUnit, ins: &Instruction) -> Result<(), Ve
                     "Code references an absent child",
                 ));
             };
-            let cells = child
-                .cells
-                .iter()
-                .filter(|cell| cell.source.closure_entry().is_some())
-                .count();
-            if u64::from(spec.cells) != cells as u64 {
+            let mut entries = child.cells.iter().filter_map(|cell| cell.source.closure_entry());
+            let fits = match &spec.env {
+                // The child reads the shared environment at its own indices.
+                Some(env) => entries.all(|entry| entry < env.len),
+                None => u64::from(spec.cells) == entries.count() as u64,
+            };
+            if !fits {
                 return Err(error(
                     code,
                     pc,

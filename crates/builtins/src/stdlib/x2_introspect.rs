@@ -118,7 +118,7 @@ fn write_code_alone(rt: &mut Rt, out: &mut String, code: Gc<Code>, adaptive: boo
     for (index, &value) in code.consts().iter().enumerate() {
         consts.push(if let Some(child) = Gc::<Code>::downcast(value) {
             format!("<code {}>", Text(&text_of(child.qualname())))
-        } else if specs.contains(&index) && value.is_int() {
+        } else if specs.contains(&index) && vm::code::is_function_spec(value) {
             function_spec(value).to_string()
         } else {
             let repr = objects::repr::repr(rt, value)?;
@@ -421,7 +421,7 @@ fn code_info(rt: &mut Rt, _: Value, obj: Value) -> PyResult<Value> {
     for (index, &value) in code.consts().iter().enumerate() {
         consts.push(if let Some(child) = Gc::<Code>::downcast(value) {
             format!("<code {}>", text_of(child.qualname()))
-        } else if specs.contains(&index) && value.is_int() {
+        } else if specs.contains(&index) && vm::code::is_function_spec(value) {
             function_spec(value).to_string()
         } else {
             let repr = objects::repr::repr(rt, value)?;
@@ -505,7 +505,7 @@ impl LiveCode for LoadedLive {
 
     fn function_spec(&self, index: u32) -> Option<FunctionSpec> {
         let value = *self.0.consts().get(index as usize)?;
-        value.is_int().then(|| function_spec(value))
+        vm::code::is_function_spec(value).then(|| function_spec(value))
     }
 }
 

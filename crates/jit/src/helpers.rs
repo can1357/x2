@@ -3747,7 +3747,10 @@ unsafe extern "C" fn make_function(
     let vm = unsafe { VmThread::from_thread(th) };
     let code = Gc::<vm::code::Code>::downcast(code).expect("MAKE_FUNCTION code constant");
     let parent = Gc::<vm::function::Function>::exact(parent).expect("frame function");
-    let spec = vm::code::function_spec(Value::int(spec).expect("MAKE_FUNCTION spec constant"));
+    if spec == vm::code::CLOSURE_SPEC {
+        return make_shared_function(vm, code, parent, w0);
+    }
+    let spec = vm::code::window_spec(Value::int(spec).expect("MAKE_FUNCTION spec constant"));
     // A native-stack array: the conservative scan keeps the window alive.
     let window = [w0, w1];
     // A closure without optional inputs, when the heap grants both objects at once.
@@ -3801,6 +3804,28 @@ unsafe extern "C" fn make_function(
         };
         vm::function::init_field(&vm.rt, function, vm::function::FunctionField::Closure, closure);
     }
+    function.value(&vm.rt).to_bits()
+}
+
+/// [`make_function`] with `vm::code::CLOSURE_SPEC`: the closure is the frame's shared
+/// environment, which the trace holds in `closure` (a native-stack value: the conservative
+/// scan keeps it alive). Out of line, for the other specs' registers.
+#[inline(never)]
+fn make_shared_function(
+    vm: &mut VmThread,
+    code: Gc<vm::code::Code>,
+    parent: Gc<vm::function::Function>,
+    closure: Value,
+) -> u64 {
+    let (globals, builtins) = (parent.globals(), parent.builtins());
+    let function = match vm::function::try_new(vm, code, globals, builtins) {
+        Some(function) => function,
+        None => match vm::function::new(vm, code, globals, builtins) {
+            Ok(function) => function,
+            Err(_) => return Value::ERR.to_bits(),
+        },
+    };
+    vm::function::init_field(&vm.rt, function, vm::function::FunctionField::Closure, closure);
     function.value(&vm.rt).to_bits()
 }
 

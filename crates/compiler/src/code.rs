@@ -236,16 +236,34 @@ impl FunctionInputs {
 /// Immutable description of `MAKE_FUNCTION`'s register inputs.
 ///
 /// The inputs occupy the window `R[base .. base + inputs.len() + cells]`: first the optional
-/// inputs present in `inputs`, in flag order, then one cell object per free variable of the
-/// child code, in the order of its `CellSource::Closure` descriptors.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+/// inputs present in `inputs`, in flag order, then the closure entries. Without `env` those
+/// are the child's whole closure: one cell object (or captured value) per free variable of
+/// the child code, in the order of its closure entries. With `env` the child's closure is the
+/// running frame's shared environment tuple and the entries are the ones this site stores
+/// into it first.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct FunctionSpec {
     /// Optional inputs present.
     pub inputs: FunctionInputs,
     /// First slot of the window.
     pub base: u32,
-    /// Closure cells after the optional inputs.
+    /// Closure entries after the optional inputs.
     pub cells: u32,
+    /// The shared environment the function closes over, instead of a tuple of its own.
+    pub env: Option<EnvSpec>,
+}
+
+/// The shared closure environment of a `MAKE_FUNCTION` ([`FunctionSpec::env`]): one tuple
+/// per activation of the creating function, the closure of every function that activation
+/// makes with such a spec. Each child reads its free variables at the tuple's indices.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct EnvSpec {
+    /// The fixed frame slot holding the tuple; unbound until the first creation makes it.
+    pub slot: u32,
+    /// The tuple's length.
+    pub len: u32,
+    /// The tuple index each window entry is stored at, in window order: `cells` of them.
+    pub targets: Box<[u32]>,
 }
 
 /// Immutable description of a class pattern for `MATCH_CLASS`.

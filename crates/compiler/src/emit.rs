@@ -1048,6 +1048,17 @@ impl Emitter {
         }
     }
 
+    /// The index of the next instruction: a mark for [`Emitter::straight_since`].
+    pub fn position(&self) -> u32 {
+        u32::try_from(self.insts.len()).expect("fewer than 2**32 instructions")
+    }
+
+    /// Whether every instruction emitted since [`Emitter::position`] returned `mark` runs
+    /// only after the one before it: no label was bound and no code was dropped since.
+    pub const fn straight_since(&self, mark: u32) -> bool {
+        self.last_target < mark
+    }
+
     /// Whether control can reach the next instruction.
     pub const fn is_reachable(&self) -> bool {
         self.flow.is_reachable()

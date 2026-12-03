@@ -3269,6 +3269,20 @@ pub unsafe fn CALL_EX(st: &mut St, o: impl Operands) -> Ctl {
 pub unsafe fn MAKE_FUNCTION(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: B and C index verified code/spec constants.
     let (code, spec) = unsafe { (st.k(o.b()), st.k(o.c())) };
+    if crate::environment::is_env_spec(spec) {
+        // A shared environment, out of line and without `St`: this handler's own fast
+        // path keeps its registers.
+        // SAFETY: the running thread and frame; the spec's window is verified.
+        let granted = unsafe { crate::environment::try_make_function_granted(st.th, st.base, code, spec) };
+        let value = if granted.is_missing() {
+            slow!(st, o, make_function(st.th, code, spec))
+        } else {
+            granted
+        };
+        // SAFETY: A is a register and no input is overwritten before success.
+        unsafe { st.w(o.a(), value) };
+        return Ctl::Next;
+    }
     // SAFETY: the running thread and frame; the spec's window is verified.
     let value = match unsafe { try_make_function(st.th, st.base, code, spec) } {
         Some(value) => value,
@@ -3289,7 +3303,7 @@ pub unsafe fn MAKE_FUNCTION(st: &mut St, o: impl Operands) -> Ctl {
 unsafe fn try_make_function(th: *mut Thread, base: *mut Value, code: Value, spec: Value) -> Option<Value> {
     // SAFETY: caller contract; nothing below collects or raises.
     let vm = unsafe { VmThread::from_thread(th) };
-    let spec = code::function_spec(spec);
+    let spec = code::window_spec(spec);
     if !spec.inputs.is_empty() || spec.cells > 4 {
         return None;
     }
@@ -3438,8 +3452,12 @@ pub unsafe extern "C" fn make_cell(th: *mut Thread, contents: Value) -> u64 {
 pub unsafe extern "C" fn make_function(th: *mut Thread, code: Value, spec: Value) -> u64 {
     // SAFETY: caller contract.
     let vm = unsafe { VmThread::from_thread(th) };
+    if crate::environment::is_env_spec(spec) {
+        // SAFETY: caller contract: the published frame is the instruction's.
+        return unsafe { crate::environment::make_function_published(th, code, spec) };
+    }
     let code = Gc::<Code>::downcast(code).expect("MAKE_FUNCTION code constant");
-    let spec = code::function_spec(spec);
+    let spec = code::window_spec(spec);
     // SAFETY: the published frame has a function and the window is inside its slots.
     let parent = unsafe { frame_function(frame::header(vm.rt.th.base, FUNC_SLOT)) };
     let Ok(function) = function::new(vm, code, parent.globals(), parent.builtins()) else {

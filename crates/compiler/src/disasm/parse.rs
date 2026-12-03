@@ -12,7 +12,7 @@ use frontend::ast::{Ast, PyString};
 use super::CODE_FLAGS;
 use crate::code::{
     CallSite, CellDesc, CellSource, ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant,
-    ExceptionEntry, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, Location, NameIdx,
+    EnvSpec, ExceptionEntry, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, Location, NameIdx,
     PositionEntry, Sites,
 };
 use crate::opflags::*;
@@ -936,8 +936,29 @@ fn parse_constant(line: Line<'_>, text: &str, unit: &CodeUnit, depth: usize) -> 
                 ("TYPE_PARAMS", FunctionInputs::TYPE_PARAMS.bits()),
             ])?, window)
         };
+        let (window, env) = match window.split_once(", env r") {
+            Some((window, env)) => (window, Some(env)),
+            None => (window, None),
+        };
         let (base, cells) = line.split(line.strip(window, "base r")?, ", cells ")?;
-        return Ok(Constant::Function(FunctionSpec { inputs: FunctionInputs::from_bits_retain(inputs), base: line.number(base)?, cells: line.number(cells)? }));
+        let cells = line.number(cells)?;
+        let env = match env {
+            Some(env) => {
+                let (slot, rest) = line.split(env, "[")?;
+                let (len, targets) = line.split(rest, "]")?;
+                let targets = match targets {
+                    "" => Box::default(),
+                    targets => line
+                        .strip(targets, " at ")?
+                        .split(' ')
+                        .map(|target| line.number(target))
+                        .collect::<Result<Box<[u32]>, _>>()?,
+                };
+                Some(EnvSpec { slot: line.number(slot)?, len: line.number(len)?, targets })
+            }
+            None => None,
+        };
+        return Ok(Constant::Function(FunctionSpec { inputs: FunctionInputs::from_bits_retain(inputs), base: line.number(base)?, cells, env }));
     }
     if let Some(body) = wrap("float_bits(", ")") {
         return Ok(Constant::Float(hex_bits(line, body)?));

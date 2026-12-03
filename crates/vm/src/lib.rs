@@ -79,6 +79,7 @@ pub mod cpu_profile;
 mod dispatch;
 pub mod dunder;
 pub mod emit;
+pub mod environment;
 pub mod exc;
 pub mod exec;
 pub mod frame;

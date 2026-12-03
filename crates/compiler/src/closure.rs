@@ -103,6 +103,7 @@ impl Compiler<'_> {
             inputs: function.inputs,
             base: function.base.index(),
             cells,
+            env: None,
         };
         let code = self.emit().code(code);
         let spec = self.emit().constant(Constant::Function(spec));

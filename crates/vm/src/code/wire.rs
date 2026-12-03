@@ -269,9 +269,17 @@ pub fn encode(code: Gc<Code>) -> Vec<u8> {
             ConstRole::Public => {}
             ConstRole::Function => {
                 let spec = function_spec(value);
-                out.bytes([spec.inputs.bits() as u8]);
+                // Bit 4: a shared environment (slot, length and one target per cell) follows.
+                out.bytes([spec.inputs.bits() as u8 | u8::from(spec.env.is_some()) << 4]);
                 out.u32(spec.base);
                 out.u32(spec.cells);
+                if let Some(env) = &spec.env {
+                    out.u32(env.slot);
+                    out.u32(env.len);
+                    for &target in &env.targets {
+                        out.u32(target);
+                    }
+                }
             }
             ConstRole::DictShape => out.indices(
                 dict::literal_indices(value)
@@ -354,13 +362,25 @@ impl Reader<'_> {
             0 => WireConst::Public,
             1 => {
                 let bits = u32::from(self.byte()?);
-                if bits & !15 != 0 {
+                if bits & !31 != 0 {
                     return None;
                 }
+                let (base, cells) = (self.u32()?, self.u32()?);
+                let env = if bits & 16 != 0 {
+                    let (slot, len) = (self.u32()?, self.u32()?);
+                    let mut targets = Vec::new();
+                    for _ in 0..cells {
+                        targets.push(self.u32()?);
+                    }
+                    Some(compiler::EnvSpec { slot, len, targets: targets.into() })
+                } else {
+                    None
+                };
                 WireConst::Function(FunctionSpec {
-                    inputs: FunctionInputs::from_bits_retain(bits),
-                    base: self.u32()?,
-                    cells: self.u32()?,
+                    inputs: FunctionInputs::from_bits_retain(bits & 15),
+                    base,
+                    cells,
+                    env,
                 })
             }
             2 => WireConst::DictShape(
@@ -845,7 +865,7 @@ fn verifier_constants(
                 dummy_string.get_or_insert_with(|| ConstIdx::new(index as u32));
                 Constant::Str(PyString::new())
             }
-            WireConst::Function(spec) => Constant::Function(*spec),
+            WireConst::Function(spec) => Constant::Function(spec.clone()),
             WireConst::DictShape(keys) => Constant::DictShape(keys.clone()),
             WireConst::ClassPattern { positional, count } => Constant::ClassPattern(ClassPattern {
                 positional: *positional,
@@ -934,7 +954,7 @@ fn load(vm: &mut VmThread, body: Body, fields: &[Value; 18]) -> PyResult<Value> 
                 WireConst::Public | WireConst::Template(_) | WireConst::KwNames(_) => {
                     supplied.next().expect("verified value count")
                 }
-                WireConst::Function(spec) => function_spec_value(&mut vm.rt, spec)?,
+                WireConst::Function(spec) => function_spec_value(&mut vm.rt, &spec)?,
                 WireConst::DictShape(keys) => dict::literal_descriptor(
                     &mut vm.rt,
                     keys.iter().map(|&key| (key.raw(), roots[key.index() + 2])),

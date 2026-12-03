@@ -368,7 +368,7 @@ pub fn compile_module(
     compile_module_with_dialect(source, filename, Dialect::of_filename(filename), parses_jsx(filename).then_some(jsx))
 }
 
-/// One outer closure binding captured by a [`LazyJsUnit`], in exact closure slot order `0..N`.
+/// One outer closure binding captured by a [`LazyJsUnit`], in closure order.
 #[derive(Clone, Debug)]
 pub struct LazyCapture {
     /// Binding name in the enclosing lexical environment.
@@ -381,6 +381,9 @@ pub struct LazyCapture {
     pub mirrors: Box<[Box<str>]>,
     /// The closure holds the binding's value, not a cell (`scope::Binding::by_value`).
     pub by_value: bool,
+    /// Its index in the closure tuple: its position among the captures, or its index in the
+    /// creating function's shared environment (`scope::FuncScope::env_layout`).
+    pub index: u32,
 }
 
 /// Syntax form of a [`LazyJsUnit`]'s source slice.
@@ -432,7 +435,7 @@ pub struct LazyJsUnit {
     pub strict: bool,
     /// Whether this function is nested inside a non-module scope (`CodeFlags::NESTED`).
     pub is_nested: bool,
-    /// Ordered closure captures matching `MAKE_FUNCTION`'s closure slots `0..N`.
+    /// The closure captures, each naming its closure tuple entry.
     pub captures: Box<[LazyCapture]>,
     /// Private module-level primitive constants folded inside this function.
     pub module_constants: Box<[(Box<str>, compiler::Constant)]>,

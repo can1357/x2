@@ -60,6 +60,7 @@ fn rich_unit() -> CodeUnit {
             inputs: FunctionInputs::DEFAULTS | FunctionInputs::ANNOTATE,
             base: 300,
             cells: 7,
+            env: None,
         }), // 15
         Constant::KwNames([NameIdx::new(2), NameIdx::new(3)].into()), // 16
         Constant::ClassPattern(ClassPattern {

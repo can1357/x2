@@ -78,6 +78,7 @@ fn function() -> CodeUnit {
         inputs: FunctionInputs::empty(),
         base: 8,
         cells: 0,
+        env: None,
     }));
     code
 }
@@ -394,6 +395,7 @@ fn const_rule() {
             inputs: FunctionInputs::empty(),
             base: 8,
             cells: 0,
+            env: None,
         }),
         Constant::ClassPattern(ClassPattern {
             positional: 0,
@@ -797,6 +799,7 @@ fn consts_order_rule() {
         inputs: FunctionInputs::empty(),
         base: 8,
         cells: 1,
+        env: None,
     });
     pair("consts-order", &valid, &invalid);
     let mut invalid = valid.clone();
@@ -804,8 +807,45 @@ fn consts_order_rule() {
         inputs: FunctionInputs::empty(),
         base: 0,
         cells: 1,
+        env: None,
     });
     pair("consts-order", &valid, &invalid);
+    // A shared environment: a fixed slot below the window, one in-range target per entry,
+    // and a child whose closure indices all lie inside the tuple.
+    let shared = |slot, len, base, targets: &[u32]| {
+        Constant::Function(FunctionSpec {
+            inputs: FunctionInputs::empty(),
+            base,
+            cells: targets.len() as u32,
+            env: Some(compiler::EnvSpec { slot, len, targets: targets.into() }),
+        })
+    };
+    let mut valid = function();
+    valid.flags |= CodeFlags::JS;
+    named_slot(&mut valid, ".env");
+    valid.framesize = valid.framesize.max(12);
+    valid.live_tops = vec![];
+    let child = &mut valid.children[0];
+    child.flags |= CodeFlags::JS;
+    child.names.push("x".into());
+    child.cells = vec![
+        CellDesc { name: NameIdx::new(0), source: CellSource::Closure(2), constant: false },
+        CellDesc { name: NameIdx::new(0), source: CellSource::Value(0), constant: false },
+    ];
+    valid.consts[1] = shared(0, 3, 8, &[2, 0]);
+    for spec in [
+        shared(1, 3, 8, &[2, 0]),
+        shared(0, 3, 8, &[3, 0]),
+        shared(0, 2, 8, &[1, 0]),
+        shared(0, 0, 8, &[]),
+    ] {
+        let mut invalid = valid.clone();
+        invalid.consts[1] = spec;
+        pair("consts-order", &valid, &invalid);
+    }
+    let mut invalid = valid.clone();
+    invalid.children[0].cells[1].source = CellSource::Value(2);
+    pair("children", &valid, &invalid);
     for descriptor in [
         Constant::KwNames(Box::new([NameIdx::new(0)])),
         Constant::ClassPattern(ClassPattern {
@@ -1009,6 +1049,7 @@ fn random_and_truncated_words_never_panic() {
                     inputs: FunctionInputs::DEFAULTS,
                     base: random(),
                     cells: random(),
+                    env: None,
                 });
             }
             _ => code.docstring = Some(ConstIdx::new(random())),

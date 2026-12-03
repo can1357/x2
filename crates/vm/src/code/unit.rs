@@ -28,7 +28,9 @@ use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, bytes, complex, dict, int, set, slice};
 
 use super::wire::{ConstRole, constant_roles};
-use super::{Code, NO_DOCSTRING, NO_KWNAMES, SiteState, class_pattern, function_spec};
+use super::{
+    Code, NO_DOCSTRING, NO_KWNAMES, SiteState, class_pattern, function_spec, is_function_spec,
+};
 use crate::state::VmThread;
 
 /// The unit `code` was loaded from, or an equivalent one (same words, tables and constant
@@ -199,9 +201,9 @@ impl Builder<'_> {
     fn constant(&mut self, index: usize) -> Option<Constant> {
         let value = self.consts[index];
         match self.roles[index] {
-            ConstRole::Function => value
-                .is_int()
-                .then(|| Constant::Function(function_spec(value))),
+            ConstRole::Function => {
+                is_function_spec(value).then(|| Constant::Function(function_spec(value)))
+            }
             ConstRole::KwNames => Some(Constant::KwNames(self.name_tuple(value)?)),
             ConstRole::DictShape => Some(Constant::DictShape(
                 dict::literal_indices(value)?

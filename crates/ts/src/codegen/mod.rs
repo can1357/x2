@@ -392,6 +392,12 @@ pub(crate) struct Unit<'a> {
     pub strict: bool,
     /// `co_qualname`.
     pub qualname: Box<str>,
+    /// The entries of the unit's shared environment (`FuncScope::env_layout`) that every
+    /// path to the next instruction has stored, while the code since `env_mark` is
+    /// straight-line: a creation site stores only the others.
+    pub env_stored: Vec<u32>,
+    /// The emitter position `env_stored` was last brought up to date at.
+    pub env_mark: u32,
 }
 
 /// The code generator. Recursive child compilation saves the parent on the Rust stack.
@@ -948,6 +954,10 @@ impl<'a> Cx<'a> {
                 let slot = Reg::new(entry.slot);
                 let flags = if entry.lazy_cell { MAKE_CELL_LAZY_EMPTY } else { 0 };
                 self.e().ad(Op::MAKE_CELL, slot, Flags(flags));
+                // The shared environment, if it has the binding, holds the old cell.
+                if let Some(&index) = self.t.env_index.get(&(entry.owner, binding)) {
+                    self.u().env_stored.retain(|&stored| stored != index);
+                }
             }
         }
     }
@@ -1091,6 +1101,7 @@ impl<'a> Cx<'a> {
         name: &str,
         body: Body<'a>,
         span: Span,
+        env: Option<FuncId>,
     ) -> Option<CodeUnit> {
         if self.lazy.is_none() || self.lowered_source_prefix.is_some() {
             return None;
@@ -1183,9 +1194,14 @@ impl<'a> Cx<'a> {
             scope
                 .free
                 .iter()
-                .map(|&binding| {
+                .zip(0..)
+                .map(|(&binding, position)| {
                     let entry = &t.bindings[binding];
                     crate::LazyCapture {
+                        index: match env {
+                            Some(env) => t.env_index[&(env, binding)],
+                            None => position,
+                        },
                         name: entry.name.as_ref().into(),
                         kind: entry.kind,
                         import_name: t.import_values.get(&binding).cloned(),
@@ -1288,6 +1304,20 @@ impl<'a> Cx<'a> {
         body: Body<'a>,
         span: Span,
     ) -> CodeUnit {
+        self.compile_unit_in(func, name, body, span, None)
+    }
+
+    /// [`Cx::compile_unit`] of a function whose closure is the shared environment of
+    /// `env`, the function creating it, when given: it reads its free variables at that
+    /// layout's indices.
+    pub(crate) fn compile_unit_in(
+        &mut self,
+        func: FuncId,
+        name: &str,
+        body: Body<'a>,
+        span: Span,
+        env: Option<FuncId>,
+    ) -> CodeUnit {
         let first_line = span.line;
         let t = self.t;
         let scope = &t.funcs[func];
@@ -1330,12 +1360,16 @@ impl<'a> Cx<'a> {
         }
         for (index, &binding) in scope.free.iter().enumerate() {
             let name = emit.name(&t.bindings[binding].name);
+            let index = match env {
+                Some(env) => t.env_index[&(env, binding)],
+                None => scope.free_index.get(index).copied().unwrap_or(index as u32),
+            };
             let cell = emit.add_cell(CellDesc {
                 name,
                 source: if t.bindings[binding].by_value {
-                    CellSource::Value(index as u32)
+                    CellSource::Value(index)
                 } else {
-                    CellSource::Closure(index as u32)
+                    CellSource::Closure(index)
                 },
                 constant: t.bindings[binding].kind == BindKind::Const,
             });
@@ -1361,6 +1395,8 @@ impl<'a> Cx<'a> {
             ctor_state,
             strict,
             qualname,
+            env_stored: Vec::new(),
+            env_mark: 0,
         });
         self.prologue(func, first_line, matches!(body, Body::Module(_)));
         self.body(func, body);

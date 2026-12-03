@@ -42,7 +42,7 @@ use fast_hash::FastMap;
 
 use crate::code::{
     CallSite, CellDesc, CellSource, ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant,
-    ExceptionEntry, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, Location, NameIdx,
+    EnvSpec, ExceptionEntry, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, Location, NameIdx,
     PositionEntry, Sites,
 };
 use crate::decode::StepSites;
@@ -53,7 +53,7 @@ use crate::decode::StepSites;
 /// without verifying again (ADR 0033). Edits to the compiler's, front end's, `abi`'s and
 /// `unicode`'s sources change [`magic`] by themselves (the build script hashes them); bump this
 /// for a deliberate format change.
-pub const FORMAT_VERSION: u32 = 14;
+pub const FORMAT_VERSION: u32 = 15;
 
 /// The first bytes of every blob.
 const TAG: [u8; 4] = *b"X2CO";
@@ -1652,10 +1652,16 @@ impl Writer {
                 self.u32(*child);
             }
             Constant::Function(spec) => {
-                self.u8(13);
+                // Tag 23: the same with a shared environment (slot, length, targets).
+                self.u8(if spec.env.is_some() { 23 } else { 13 });
                 self.u32(spec.inputs.bits());
                 self.u32(spec.base);
                 self.u32(spec.cells);
+                if let Some(env) = &spec.env {
+                    self.u32(env.slot);
+                    self.u32(env.len);
+                    self.indices(env.targets.iter().copied());
+                }
             }
             Constant::KwNames(names) => {
                 self.u8(14);
@@ -1977,16 +1983,25 @@ impl<'a, const INDEXED: bool> Reader<'a, INDEXED> {
                 }
                 ConstView::Code(child)
             }
-            13 => {
+            tag @ (13 | 23) => {
                 let inputs = self.u32()?;
                 if !INDEXED && inputs & !FUNCTION_INPUT_BITS != 0 {
                     cold_path();
                     return Err(invalid("bad function inputs"));
                 }
+                let (base, cells) = (self.u32()?, self.u32()?);
+                let env = if tag == 23 {
+                    let (slot, len) = (self.u32()?, self.u32()?);
+                    let targets: Records<'a, u32, 4> = self.records()?;
+                    Some(EnvSpec { slot, len, targets: targets.collect() })
+                } else {
+                    None
+                };
                 ConstView::Function(FunctionSpec {
                     inputs: FunctionInputs::from_bits_retain(inputs),
-                    base: self.u32()?,
-                    cells: self.u32()?,
+                    base,
+                    cells,
+                    env,
                 })
             }
             14 => ConstView::KwNames(self.names(context)?),

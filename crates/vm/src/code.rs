@@ -1015,7 +1015,7 @@ impl LiveCode for CodeLive<'_> {
 
     fn function_spec(&self, index: u32) -> Option<FunctionSpec> {
         let value = *self.0.consts().get(index as usize)?;
-        value.is_int().then(|| function_spec(value))
+        is_function_spec(value).then(|| function_spec(value))
     }
 }
 
@@ -2980,7 +2980,7 @@ fn unit_constant(
             slice_object::new(rt, consts[start.index()], consts[stop.index()], consts[step.index()])
         }
         Constant::Code(_) => unreachable!("code constants are loaded as shells"),
-        Constant::Function(spec) => function_spec_value(rt, *spec),
+        Constant::Function(spec) => function_spec_value(rt, spec),
         Constant::KwNames(items) => name_tuple(rt, names, items.iter().copied()),
         Constant::DictShape(items) => dict::literal_descriptor(
             rt, items.iter().map(|item| (item.raw(), consts[item.index()])),
@@ -4107,7 +4107,7 @@ fn constant_value(
             let child = new_pending(vm, blob, &child, strings, filename)?;
             Ok(child.value(&vm.rt))
         }
-        ConstView::Function(spec) => function_spec_value(rt, spec),
+        ConstView::Function(spec) => function_spec_value(rt, &spec),
         ConstView::KwNames(items) => name_tuple(rt, names, items),
         ConstView::DictShape(items) => {
             dict::literal_descriptor(rt, items.map(|item| (item.raw(), consts[item.index()])))
@@ -4219,8 +4219,9 @@ const SPEC_INPUTS: [FunctionInputs; 4] = [
 ];
 
 /// A `MAKE_FUNCTION` spec as `K[C]`: a runtime-private immediate int
-/// `inputs | base << 4 | cells << 24` (never visible to Python code).
-fn function_spec_value(rt: &mut Rt, spec: FunctionSpec) -> PyResult<Value> {
+/// `inputs | base << 4 | cells << 24` (never visible to Python code); with a shared
+/// environment an exact tuple of ints `(that int, slot, length, target…)`.
+fn function_spec_value(rt: &mut Rt, spec: &FunctionSpec) -> PyResult<Value> {
     let encoded = (spec.base < 1 << SPEC_BASE_BITS)
         .then(|| {
             i64::from(spec.inputs.bits())
@@ -4228,15 +4229,80 @@ fn function_spec_value(rt: &mut Rt, spec: FunctionSpec) -> PyResult<Value> {
                 | i64::from(spec.cells) << (SPEC_INPUT_BITS + SPEC_BASE_BITS)
         })
         .and_then(Value::int);
-    match encoded {
-        Some(value) => Ok(value),
-        None => Err(rt.raise(Exc::SystemError, "MAKE_FUNCTION spec out of range")),
+    let Some(window) = encoded else {
+        return Err(rt.raise(Exc::SystemError, "MAKE_FUNCTION spec out of range"));
+    };
+    let Some(env) = &spec.env else { return Ok(window) };
+    let int = |value: u32| Value::int(i64::from(value)).expect("u32 fits a small integer");
+    let mut items = Vec::with_capacity(ENV_SPEC_TARGETS + env.targets.len());
+    items.extend([window, int(env.slot), int(env.len)]);
+    items.extend(env.targets.iter().map(|&target| int(target)));
+    tuple::from_slice(rt, &items)
+}
+
+/// The spec word of a trace's function whose closure is a tuple it already holds (its
+/// frame's shared environment, as the first window word) rather than window cells: no
+/// `MAKE_FUNCTION` constant decodes to this cell count.
+pub const CLOSURE_SPEC: i64 = 1 << 45;
+
+/// Index of the first target in an environment spec tuple, after the window int, the
+/// environment's slot and its length.
+pub const ENV_SPEC_TARGETS: usize = 3;
+
+/// The first window slot of a spec's window int.
+#[inline(always)]
+pub(crate) fn spec_window_base(window: Value) -> usize {
+    ((window.as_int() as u64 >> SPEC_INPUT_BITS) & ((1 << SPEC_BASE_BITS) - 1)) as usize
+}
+
+/// The window of a `MAKE_FUNCTION` spec without an environment: what the handlers decode.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowSpec {
+    /// Optional inputs present.
+    pub inputs: FunctionInputs,
+    /// First slot of the window.
+    pub base: u32,
+    /// Closure cells after the optional inputs.
+    pub cells: u32,
+}
+
+/// Decodes the immediate int `K[C]` of a `MAKE_FUNCTION` without an environment
+/// ([`function_spec`] decodes either form, allocating the targets of one with).
+#[inline(always)]
+pub fn window_spec(value: Value) -> WindowSpec {
+    let bits = value.as_int() as u64;
+    WindowSpec {
+        inputs: FunctionInputs::from_bits_retain(bits as u32 & ((1 << SPEC_INPUT_BITS) - 1)),
+        base: ((bits >> SPEC_INPUT_BITS) & ((1 << SPEC_BASE_BITS) - 1)) as u32,
+        cells: (bits >> (SPEC_INPUT_BITS + SPEC_BASE_BITS)) as u32,
     }
 }
 
+/// Whether `value` has the form of a `MAKE_FUNCTION` spec constant.
+pub fn is_function_spec(value: Value) -> bool {
+    value.is_int()
+        || Gc::<Tuple>::exact(value).is_some_and(|spec| {
+            let items = tuple::as_slice(&spec);
+            items.len() >= ENV_SPEC_TARGETS && items.iter().all(|item| item.is_int())
+        })
+}
+
 /// Decodes `MAKE_FUNCTION`'s `K[C]`: the window's optional inputs, its first slot and its
-/// closure-cell count (codegen.md §1.5.2).
+/// closure-entry count, and the shared environment if any (codegen.md §1.5.2).
 pub fn function_spec(value: Value) -> FunctionSpec {
+    let (value, env) = match Gc::<Tuple>::exact(value) {
+        Some(spec) => {
+            let items = tuple::as_slice(&spec);
+            let int = |item: Value| item.as_int() as u32;
+            let env = compiler::EnvSpec {
+                slot: int(items[1]),
+                len: int(items[2]),
+                targets: items[ENV_SPEC_TARGETS..].iter().map(|&item| int(item)).collect(),
+            };
+            (items[0], Some(env))
+        }
+        None => (value, None),
+    };
     let bits = value.as_int() as u64;
     let mut inputs = FunctionInputs::empty();
     for flag in SPEC_INPUTS {
@@ -4248,6 +4314,7 @@ pub fn function_spec(value: Value) -> FunctionSpec {
         inputs,
         base: ((bits >> SPEC_INPUT_BITS) & ((1 << SPEC_BASE_BITS) - 1)) as u32,
         cells: (bits >> (SPEC_INPUT_BITS + SPEC_BASE_BITS)) as u32,
+        env,
     }
 }
 

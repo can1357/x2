@@ -4461,7 +4461,7 @@ fn newfunc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, helper: usize, image: imag
         boxed_regs = boxed_regs.with(reg);
         *slot = gpr(reg);
     }
-    let tuple_reg = if plan.cells == 0 { None } else { Some(cx.scratch(allow)?) };
+    let tuple_reg = if plan.tuple.is_none() { None } else { Some(cx.scratch(allow)?) };
     if let Some(reg) = tuple_reg {
         allow = allow.without(reg);
     }
@@ -4493,6 +4493,9 @@ fn newfunc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, helper: usize, image: imag
     if let Some(reg) = tuple_reg {
         cx.be.emit(enc::ldst(IntMem::StrX, TMP, at(object, Function::CLOSURE_OFFSET)))?;
         box_tag(&mut cx.be.e, TMP, gpr(reg), tag_of(IrType::TUPLE).unwrap_or(0))?;
+    } else if plan.shared {
+        // The boxed window value is the closure: the frame's shared environment.
+        cx.be.emit(enc::ldst(IntMem::StrX, boxed[0], at(object, Function::CLOSURE_OFFSET)))?;
     }
     cx.be.emit(enc::ldst(IntMem::StrW, fresh, at(object, Function::VERSION_OFFSET)))?;
     image.copy(&mut cx.be, object, true)?;

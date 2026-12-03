@@ -2864,8 +2864,12 @@ pub unsafe extern "C" fn try_cell(th: *mut Thread, value: Value) -> u64 {
 pub unsafe extern "C" fn make_function(th: *mut Thread, code: Value, spec: Value) -> u64 {
     // SAFETY: caller contract.
     let vm = unsafe { VmThread::from_thread(th) };
+    if vm::environment::is_env_spec(spec) {
+        // SAFETY: caller contract: the published frame is the instruction's.
+        return unsafe { vm::environment::make_function_published(th, code, spec) };
+    }
     let code = Gc::<Code>::downcast(code).expect("MAKE_FUNCTION code constant");
-    let spec = vm::code::function_spec(spec);
+    let spec = vm::code::window_spec(spec);
     // SAFETY: the published frame has a function and the window is inside its slots.
     let parent = unsafe {
         vm::function::frame_function(vm::frame::header(vm.rt.thread().base, abi::FUNC_SLOT))

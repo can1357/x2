@@ -1196,6 +1196,9 @@ pub(crate) struct InlineFunc {
     pub(crate) tuple: Option<Bump>,
     /// The captures: the window's first `cells` values.
     pub(crate) cells: usize,
+    /// The one window value is the closure tuple itself (`vm::code::CLOSURE_SPEC`), stored
+    /// as it is: no tuple is made.
+    pub(crate) shared: bool,
     /// Where the module comes from; `None` for a compact function, which stores none.
     pub(crate) module: Option<ModuleRead>,
     /// The next function version's address.
@@ -1233,11 +1236,17 @@ pub(crate) fn inline_func_plan(alloc: Option<AllocFast>, ir: &IrBuf, r: IrRef) -
     let args = crate::ir::sunk::format_args(ir, ins.ref1())?;
     let [code, spec, parent, _, w1] = args;
     let code = Gc::<vm::code::Code>::downcast(Value::from_bits(ir.const_bits(code)?))?;
-    let spec = vm::code::function_spec(Value::int(ir.const_raw(spec)?.cast_signed())?);
-    let cells = spec.cells as usize;
-    if !spec.inputs.is_empty() || cells > 2 {
-        return None;
-    }
+    let spec = ir.const_raw(spec)?.cast_signed();
+    let shared = spec == vm::code::CLOSURE_SPEC;
+    let cells = if shared {
+        1
+    } else {
+        let spec = vm::code::function_spec(Value::int(spec)?);
+        if !spec.inputs.is_empty() || spec.cells > 2 {
+            return None;
+        }
+        spec.cells as usize
+    };
     let origin = if ir.op(parent) == IrOp::KOBJ {
         parent
     } else if cells < 2 && ins.t.is_guard() && ir.ty(parent).base() == IrType::FUNC && ir.op(w1) == IrOp::KOBJ {
@@ -1268,7 +1277,7 @@ pub(crate) fn inline_func_plan(alloc: Option<AllocFast>, ir: &IrBuf, r: IrRef) -
     // (`AllocFast`); only its cursor addresses are read.
     let heap = unsafe { &*alloc.heap };
     let function = Bump::new(heap, alloc.function_type, abi::ObjKind::Function, 8 * (2 + image.len()))?;
-    let tuple = if cells == 0 {
+    let tuple = if cells == 0 || shared {
         None
     } else {
         let size = size_of::<Tuple>() + 8 * cells;
@@ -1279,6 +1288,7 @@ pub(crate) fn inline_func_plan(alloc: Option<AllocFast>, ir: &IrBuf, r: IrRef) -
         image,
         tuple,
         cells,
+        shared,
         module,
         version: alloc.function_version,
         watch: alloc.function_watch,

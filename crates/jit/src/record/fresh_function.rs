@@ -9,13 +9,15 @@ use vm::function::Function;
 use super::{Abort, RecResult, Recorder, access};
 use crate::ir::{CallId, Field, IrBuf, IrOp, IrRef, IrType};
 
-/// The code, optional inputs, and cells of a `NEWFUNC` (at most two window words).
+/// The code, optional inputs, and cells of a `NEWFUNC` (at most two window words), or
+/// the shared environment that is its closure.
 pub(super) struct Recipe {
     pub code: IrRef,
     window: [IrRef; 2],
     inputs: usize,
     cells: usize,
     defaults: bool,
+    shared: bool,
 }
 
 impl Recipe {
@@ -24,12 +26,21 @@ impl Recipe {
             return None;
         }
         let [code, spec, _, w0, w1] = crate::ir::sunk::format_args(ir, ir.ins(function).ref1())?;
-        let spec = vm::code::function_spec(Value::int(ir.const_raw(spec)?.cast_signed())?);
+        let spec = ir.const_raw(spec)?.cast_signed();
+        if spec == vm::code::CLOSURE_SPEC {
+            return Some(Self { code, window: [w0, w1], inputs: 0, cells: 0, defaults: false, shared: true });
+        }
+        let spec = vm::code::function_spec(Value::int(spec)?);
         let inputs = [FunctionInputs::DEFAULTS, FunctionInputs::KWDEFAULTS,
             FunctionInputs::ANNOTATE, FunctionInputs::TYPE_PARAMS]
             .into_iter().filter(|&flag| spec.inputs.contains(flag)).count();
         Some(Self { code, window: [w0, w1], inputs, cells: spec.cells as usize,
-            defaults: spec.inputs.contains(FunctionInputs::DEFAULTS) })
+            defaults: spec.inputs.contains(FunctionInputs::DEFAULTS), shared: false })
+    }
+
+    /// The shared environment tuple that is the function's closure, if it has one.
+    pub(super) fn env(&self) -> Option<IrRef> {
+        self.shared.then_some(self.window[0])
     }
 
     /// The closure tuple is immutable; its entries are the very cells from the window.
@@ -38,6 +49,27 @@ impl Recipe {
         if index >= self.cells { return None; }
         self.window.get(self.inputs + index).copied()
     }
+}
+
+/// What the trace last stored in entry `entry` of the environment tuple `env`, if it stored
+/// one. A creation site stores an entry before it makes a function that reads it and no
+/// store changes what the entry holds, so this is the function's capture.
+pub(super) fn env_entry(ir: &IrBuf, env: IrRef, entry: usize) -> Option<IrRef> {
+    let mut store = ir.chain(IrOp::ASTORE);
+    while store.0 != 0 && store > env {
+        let ins = ir.ins(store);
+        if let Some(crate::opt::mem::Loc::Item { base, index, .. }) = crate::opt::mem::store_loc(ir, ins)
+            && ir.op(base) == IrOp::FREF
+            && ir.ins(base).op1 == env.0
+            && ir.ins(base).op2 == Field::TupleItem0 as u16
+            && ir.op(index) == IrOp::KI64
+            && ir.payload(index) as usize == entry
+        {
+            return Some(ins.ref2());
+        }
+        store = IrRef(ins.prev);
+    }
+    None
 }
 
 /// A move or an inlined wrapper passing an argument preserves its SSA ref. Any earlier IR
