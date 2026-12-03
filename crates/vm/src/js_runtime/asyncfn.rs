@@ -1875,6 +1875,22 @@ pub(crate) fn finish_eager_returned(vm: &mut VmThread, value: Value) -> PyResult
     })
 }
 
+/// The driver promise of an in-driver async call whose coroutine `object` suspended on
+/// `value`: fresh, driving `object`, and subscribed to what it awaits (as [`step`] does
+/// after a resumption).
+pub(crate) fn finish_eager_suspended(vm: &mut VmThread, object: AnyGen, value: Value) -> PyResult<Value> {
+    abi::rooted(vm, 3, |vm, roots| {
+        roots.set(0, value);
+        // Suspended and off the stack: only this slot holds the object until it is driven.
+        roots.set(2, object.value());
+        let driver = promise::new_promise(vm)?;
+        roots.set(1, driver);
+        promise::set_driven(&vm.rt, driver, object.value());
+        finish_stepped(vm, driver, object, Ok(Sent::Yielded(roots[0])), false)?;
+        Ok(driver)
+    })
+}
+
 /// Complete an in-driver eager async-function entry. The call needs its own
 /// promise even when returning another promise (thenable adoption is observable).
 pub(crate) fn finish_eager_in_driver(vm: &mut VmThread, object: AnyGen, end: StepEnd) -> PyResult<Value> {

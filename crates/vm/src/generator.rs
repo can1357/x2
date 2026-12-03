@@ -2132,6 +2132,14 @@ pub unsafe fn suspend<O: Operands>(st: &mut St, o: O, value: Value, send_slot: u
                 .sub(back)
         }
     });
+    if !o.fast() && info.flags() & INFO_JS_ASYNC_RESUMER != 0 {
+        // An in-driver JS call (never a native resumer's frame): straight to its end.
+        // SAFETY: caller contract; the generic variant runs here (bailed above).
+        unsafe {
+            frame::pop_depth(&mut *st.th);
+            return end_js_call(st, object, info, StepEnd::Yielded(value));
+        }
+    }
     // A delegated yield keeps an asend active; use this YIELD's verified flag directly,
     // rather than decoding the instruction again through the newly suspended object.
     let completion = Completion::Yielded { flag, elided_await: flag != o.c() as u32 };
@@ -2231,9 +2239,11 @@ pub unsafe fn finish(st: &mut St, value: Value) -> Ctl {
     let object = unsafe { running(st.base) };
     // SAFETY: `st.th` is the running thread.
     let vm = unsafe { VmThread::from_thread(st.th) };
-    let pc = vm.rt.th.pc;
-    // SAFETY: `st.base` is the object's frame, still intact, at the published `RETURN`.
-    unsafe { crate::traceback::generator_finished(vm, object, st.base, pc) };
+    if !object.frame().is_none() {
+        let pc = vm.rt.th.pc;
+        // SAFETY: `st.base` is the object's frame, still intact, at the published `RETURN`.
+        unsafe { crate::traceback::generator_finished(vm, object, st.base, pc) };
+    }
     finish_object(vm, object);
     // SAFETY: caller contract.
     unsafe {
@@ -3510,6 +3520,17 @@ unsafe fn end_js_call(st: &mut St, object: AnyGen, info: FrameInfo, end: StepEnd
         }
         // No wrapper to keep: the finished coroutine is not needed again.
         return match crate::js_runtime::asyncfn::finish_eager_returned(vm, value) {
+            Ok(promise) => {
+                // SAFETY: `ret_dst` is the call's destination in the live caller.
+                unsafe { caller.add(info.ret_dst()).write(promise) };
+                st.pc = resume;
+                Ctl::Next
+            }
+            Err(_) => Ctl::Raise,
+        };
+    }
+    if object.kind() == GenKind::Coroutine && let StepEnd::Yielded(value) = end {
+        return match crate::js_runtime::asyncfn::finish_eager_suspended(vm, object, value) {
             Ok(promise) => {
                 // SAFETY: `ret_dst` is the call's destination in the live caller.
                 unsafe { caller.add(info.ret_dst()).write(promise) };
