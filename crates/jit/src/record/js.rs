@@ -3027,6 +3027,7 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     if disabled_named_site(rec, insn) && shared_named_read(rec, insn, name)? { return Ok(()); }
     if access::js_class_static(rec, insn, text, false)? { return Ok(()); }
+    if class_getter_read(rec, insn, text)? { return Ok(()); }
     if access::regexp_last_index(rec, insn, name)? { return Ok(()); }
     if array_own_data(rec, insn, name)? { return Ok(()); }
     if access::native_own_entry(rec, insn, name, false)? { return Ok(()); }
@@ -3140,6 +3141,45 @@ fn own_getter_read(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bo
         rec.guard(IrOp::EQ, found, expected)?;
         rec.push_above_frame(value, args, AboveResult::Write(insn.a))?;
     }
+    Ok(true)
+}
+
+/// `JS_GET_PROP` of a constructor's own accessor (`js_runtime::class_static_accessor`, the
+/// interpreter's class-getter plan) whose getter is a native declared a leaf that takes no
+/// `this`: one call of its body. The class's identity and version pin the accessor object,
+/// whose getter is guarded as well (the object's own `__init__` can replace it). `false`,
+/// with nothing emitted, for an accessor with any other getter or none: only a leaf is known
+/// to run no guest code under the frames the trace inlined.
+fn class_getter_read(rec: &mut Recorder, insn: &Insn, name: Gc<Str>) -> RecResult<bool> {
+    let rt = access::runtime(rec);
+    let object = rec.value(insn.b);
+    let Some(accessor) = js_runtime::class_static_accessor(rt, object, name) else {
+        return Ok(false);
+    };
+    let field = objects::descr::PROPERTY_GETTER_FIELD as u32;
+    let getter = js_runtime::accessor_getter(accessor);
+    // An adapted getter (a JS function behind its `this` adapter) is not the held word.
+    let (Some(capacity), true) = (
+        access::instance_fields(rt, accessor, field),
+        objects::descr::cached_getter(accessor) == Some(getter)
+            && objects::descr::native_def(getter).is_some_and(|def| !def.js_receiver && def.leaf.is_some()),
+    ) else {
+        return Ok(false);
+    };
+    let Some(receiver) = access::heap_ref(rec, insn.b)? else { return Ok(false); };
+    let class = Gc::<Type>::downcast(object).expect("a constructor's accessor");
+    let class = access::guard_class_version(rec, receiver, object, class.version.get())?;
+    access::guard_type_is(rec, class, rt.ty(objects::BuiltinType::Type))?;
+    let holder = rec.kobj(accessor)?;
+    let at = access::field_ref(rec, holder, capacity, field)?;
+    let found = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+    let expected = rec.kobj(getter)?;
+    let expected = rec.boxed(expected)?;
+    rec.guard(IrOp::EQ, found, expected)?;
+    let Some(value) = super::calls::leaf_getter(rec, getter)? else {
+        return Err(Abort("class getter without a leaf body"));
+    };
+    rec.set(insn.a, value);
     Ok(true)
 }
 

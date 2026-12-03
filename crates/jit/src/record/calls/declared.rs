@@ -225,3 +225,23 @@ pub(super) fn slot(
     }
     call(rec, id, def, receiver, args.len(), values).map(Some)
 }
+
+/// The leaf body of the native function `function` called with no arguments, as a call
+/// without `this` runs it: its bound receiver alone, under a guard of its definition. The
+/// caller fixed the function's identity. `None`, with nothing emitted, when it is no bound
+/// native declared a leaf for that call, or one that takes `this` first.
+///
+/// # Errors
+/// As [`Recorder::emit`].
+pub(super) fn bound(rec: &mut Recorder, function: Value) -> RecResult<Option<IrRef>> {
+    let Some(NativeEntry::Bound { def, bound }) = descr::native_entry(function) else { return Ok(None) };
+    if def.js_receiver || !slot_callable(def, 0) {
+        return Ok(None);
+    }
+    let Some(id) = helpers::typed::leaf(def) else { return Ok(None) };
+    let callee = rec.kobj(function)?;
+    super::guard_definition(rec, callee, def)?;
+    let receiver = rec.constant(bound)?;
+    let receiver = rec.boxed(receiver)?;
+    call(rec, id, def, receiver, 0, [IrRef::NONE; MAX_ARGS]).map(Some)
+}

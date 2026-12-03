@@ -2107,7 +2107,7 @@ fn class_attribute(rec: &Recorder, insn: &Insn, object: Value) -> Option<(u32, L
 }
 
 /// Fixes the identity and version of a class receiver, for accesses to its own namespace.
-fn guard_class_version(
+pub(super) fn guard_class_version(
     rec: &mut Recorder,
     receiver: IrRef,
     object: Value,

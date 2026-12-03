@@ -1,0 +1,14 @@
+counter 125400 600
+other -357400 1800
+counter again 665700 2400
+replaced 6600 4200
+data 6000 4200
+deleted NaN 4200
+setter only NaN 4200
+thrower 3000 600
+RangeError: past 900 901
+native 3000 1950
+subclass 3000 3000
+ERR_OUT_OF_RANGE
+kept 3000
+getter 10 10

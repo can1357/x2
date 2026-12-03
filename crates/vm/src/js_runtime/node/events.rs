@@ -161,7 +161,7 @@ impl EventEmitter {
 
     /// `EventEmitter.defaultMaxListeners`.
     #[getter]
-    #[native(enumerable)]
+    #[native(enumerable, leaf(reads))]
     fn default_max_listeners(rt: &mut Rt) -> Value {
         default_max(rt)
     }

@@ -86,7 +86,10 @@ impl EventEmitter {
   enumerable unless `#[native(hidden)]`, accessors are not unless `#[native(enumerable)]`;
   `#[native(alias = "on")]` adds a key for the same function, `js = "[Symbol.iterator]"`
   keys by a well-known symbol, and `#[native(setup)] fn setup(rt, class, prototype)` adds
-  data properties before the members are defined. `fields` names the own properties the
+  data properties before the members are defined. `#[native(leaf)]` or
+  `#[native(leaf(reads, writes))]` on a member without positional parameters declares its
+  body a leaf as in a Python open class (below): a trace then reads a constructor's accessor
+  with such a getter by one call of it. `fields` names the own properties the
   initializer creates (inline storage). Node's `EventEmitter`, streams, `net` and `http`
   classes (`js_runtime::node`) are open classes over sealed state records.
 - **Python open classes** (`#[native(py, open, module = "...", name = "Outer.Inner", bases =

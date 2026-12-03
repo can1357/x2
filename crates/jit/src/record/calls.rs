@@ -971,6 +971,12 @@ pub(super) fn direct_native(
     Ok(result)
 }
 
+/// The call of the native function `function`, whose identity the caller fixed, with no
+/// arguments and no `this`, through its declared leaf body; `None` without one.
+pub(super) fn leaf_getter(rec: &mut Recorder, function: Value) -> RecResult<Option<IrRef>> {
+    declared::bound(rec, function)
+}
+
 /// Whether the native slot `slot` has a body compiled code calls directly with its receiver
 /// and `count` more boxed arguments: a typed entry taking values, or a leaf body.
 pub(super) fn has_direct_slot(slot: Value, count: usize) -> bool {

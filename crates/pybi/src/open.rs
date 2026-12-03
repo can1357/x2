@@ -27,6 +27,8 @@ struct Member {
     on_class: bool,
     params: Params,
     policy: Policy,
+    /// `leaf(...)`: the effects the body declares besides its binder's.
+    leaf: Option<Vec<syn::Ident>>,
     cfg: Vec<syn::Attribute>,
 }
 
@@ -44,8 +46,14 @@ impl Member {
         if options.renames().py.is_some() || options.selected() == (true, false) {
             return fail("a JavaScript open class's members are JavaScript only");
         }
-        if options.signature.is_some() || options.attr || options.doc.is_some() || options.same.is_some() || options.leaf.is_some() {
-            return fail("`signature`, `attr`, `doc`, `same` and `leaf` belong to Python open classes");
+        if options.signature.is_some() || options.attr || options.doc.is_some() || options.same.is_some() {
+            return fail("`signature`, `attr`, `doc` and `same` belong to Python open classes");
+        }
+        if options.leaf.is_some() && role == Some(Role::Constructor) {
+            return fail("a constructor initializes `this`: it is no leaf");
+        }
+        if options.leaf.is_some() && (params.count() != 0 || params.variadic()) {
+            return fail("a leaf runs no guest code: it takes no positional arguments, whose conversion could");
         }
         let role = match role {
             Some(Role::Constructor) if !params.this => {
@@ -88,6 +96,7 @@ impl Member {
             on_class: options.class || !params.this,
             params,
             policy: options.policy.unwrap_or(policy),
+            leaf: options.leaf,
             cfg: function.attrs.iter().filter(|attr| attr.path().is_ident("cfg")).cloned().collect(),
         })
     }
@@ -104,7 +113,8 @@ impl Member {
         let entry = self.entry(ty, Receiver::FirstArgument);
         let length = self.params.count();
         let receiver = self.params.this.then(|| quote!(.with_js_receiver()));
-        quote!(&::vm::binding::MethodDef::method(#name, #entry).with_js_length(#length) #receiver)
+        let leaf = self.leaf.as_deref().map(crate::open_py::as_leaf);
+        quote!(&::vm::binding::MethodDef::method(#name, #entry).with_js_length(#length) #receiver #leaf)
     }
 }
 

@@ -104,8 +104,8 @@ pub struct Options {
     /// `same = "__and__"`: a Python open class member binding, at its own position, the
     /// namespace entry an earlier member made (`__rand__ = __and__` later in a class body).
     pub same: Option<LitStr>,
-    /// `leaf` or `leaf(reads, writes, allocates, throws)`: a Python open class member whose
-    /// body runs no Python, inspects no frame and keeps the GIL, with those effects besides
+    /// `leaf` or `leaf(reads, writes, allocates, throws)`: an open class member whose body
+    /// runs no guest code, inspects no frame and keeps the GIL, with those effects besides
     /// its binder's (`MethodDef::as_leaf`).
     pub leaf: Option<Vec<Ident>>,
 }

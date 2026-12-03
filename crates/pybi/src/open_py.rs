@@ -559,17 +559,7 @@ impl Member {
     fn def(&self, ty: &Type, qualname: &str) -> TokenStream {
         let name = &self.name;
         let entry = self.entry(ty, qualname);
-        // The binder raises argument errors (allocating them) besides what the body declares.
-        let leaf = self.leaf.as_ref().map(|effects| {
-            let effects = effects.iter().map(|effect| match effect.to_string().as_str() {
-                "reads" => quote!(.union(::vm::binding::SigEffects::READS)),
-                "writes" => quote!(.union(::vm::binding::SigEffects::WRITES)),
-                _ => quote!(),
-            });
-            quote! {
-                .as_leaf(::vm::binding::SigEffects::ALLOCATES.union(::vm::binding::SigEffects::THROWS) #(#effects)*)
-            }
-        });
+        let leaf = self.leaf.as_deref().map(as_leaf);
         let text = format!(
             "{name}{}\n--\n\n{}",
             self.signature.text_signature(!matches!(self.kind, Kind::Static)),
@@ -745,4 +735,17 @@ pub fn methods(options: Options, mut item: ItemImpl) -> syn::Result<TokenStream>
             };
         }
     })
+}
+
+/// The `.as_leaf(...)` call a member's `leaf(...)` option adds to its `MethodDef`: the binder
+/// raises argument errors (allocating them) besides what the body declares.
+pub(crate) fn as_leaf(effects: &[Ident]) -> TokenStream {
+    let effects = effects.iter().map(|effect| match effect.to_string().as_str() {
+        "reads" => quote!(.union(::vm::binding::SigEffects::READS)),
+        "writes" => quote!(.union(::vm::binding::SigEffects::WRITES)),
+        _ => quote!(),
+    });
+    quote! {
+        .as_leaf(::vm::binding::SigEffects::ALLOCATES.union(::vm::binding::SigEffects::THROWS) #(#effects)*)
+    }
 }
