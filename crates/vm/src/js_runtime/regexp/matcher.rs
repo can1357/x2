@@ -6,6 +6,7 @@
 //! lookarounds are atomic, and lookbehinds match right to left. Backtracking uses an
 //! explicit stack of choice points and undo records, so deep inputs do not recurse.
 
+use regex::charset::{CaseFold, CharSet as JitCharSet};
 use regex::input::Input;
 #[cfg(not(target_family = "wasm"))]
 use regex::jit::JitStatus;
@@ -22,8 +23,6 @@ pub(super) const UNSET: usize = usize::MAX;
 enum SetMode {
     /// Plain membership.
     Exact,
-    /// Some member canonicalizes like the character (`i` without `v`).
-    Equivalent,
     /// The members are case-folded; test the folded character (`i` with `v`).
     Folded,
 }
@@ -244,12 +243,17 @@ impl Compiler {
             }
             Node::Any => Test::Any { dot_all: mode.dot_all },
             Node::Class { set, invert } => {
-                let set_mode = match (mode.ignore_case, self.class_sets) {
-                    (false, _) => SetMode::Exact,
-                    (true, false) => SetMode::Equivalent,
-                    (true, true) => SetMode::Folded,
+                let set_mode = if mode.ignore_case && self.class_sets { SetMode::Folded } else { SetMode::Exact };
+                // Ignoring case outside `v`, a character is in the class when some member
+                // canonicalizes alike: the set closed under Canonicalize once holds exactly those.
+                let set = if mode.ignore_case && !self.class_sets {
+                    let fold = if self.unicode { CaseFold::JsUnicode } else { CaseFold::JsLegacy };
+                    let closed = regex::charset::close_case_fold(&JitCharSet::from_sorted_ranges(set.ranges()), fold);
+                    CharSet::from_ranges(closed.ranges().to_vec())
+                } else {
+                    set.clone()
                 };
-                self.sets.push(set.clone());
+                self.sets.push(set);
                 Test::Set { index: self.sets.len() - 1, mode: set_mode, invert: *invert }
             }
             _ => return None,
@@ -528,7 +532,6 @@ impl Matcher<'_> {
                 let set = &self.program.sets[index];
                 let found = match mode {
                     SetMode::Exact => set.contains(c),
-                    SetMode::Equivalent => charset::contains_ignoring_case(set, c, self.program.unicode),
                     SetMode::Folded => set.contains(charset::canonicalize(c, true)),
                 };
                 found != invert

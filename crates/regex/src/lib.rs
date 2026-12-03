@@ -79,6 +79,10 @@ thread_local! {
     static JIT_BT_STACK: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Largest register file [`CompiledRegex::jit_test`] keeps on the stack (in slots).
+#[cfg(not(target_family = "wasm"))]
+const STACK_CAPTURES: usize = 16;
+
 /// Largest capture register file kept for reuse (in slots).
 const SPARE_CAPTURES_MAX: usize = 256;
 
@@ -136,6 +140,12 @@ pub struct CompiledRegex {
     utf8_exact: bool,
     /// The only byte every match starts with, when `analysis.start_bytes` holds just one.
     start_byte: Option<u8>,
+    /// The units a match can begin with, for a search of a wide subject.
+    #[cfg(not(target_family = "wasm"))]
+    starts: Option<interp::Starts>,
+    /// `analysis.required_literal` of two or more bytes, for wide subjects: built by the
+    /// first search of one, so patterns only ever run over bytes never pay for it.
+    wide_literal: OnceLock<Option<analysis::WideLiteral>>,
     /// The pattern as one code unit between one-unit lookarounds, if it is one.
     unit_looks: Option<UnitLooks>,
     dfa_unanchored: OnceLock<Option<LazyDfa>>,
@@ -254,6 +264,8 @@ impl CompiledRegex {
             let word = mask.iter().position(|&word| word != 0)?;
             (total == 1).then(|| (word * 64 + mask[word].trailing_zeros() as usize) as u8)
         });
+        #[cfg(not(target_family = "wasm"))]
+        let starts = interp::Starts::of(&analysis);
         Self {
             hir,
             analysis,
@@ -261,6 +273,9 @@ impl CompiledRegex {
             utf8_prefix,
             utf8_exact,
             start_byte,
+            #[cfg(not(target_family = "wasm"))]
+            starts,
+            wide_literal: OnceLock::new(),
             unit_looks,
             dfa_unanchored: OnceLock::new(),
             dfa_anchored: OnceLock::new(),
@@ -423,11 +438,11 @@ impl CompiledRegex {
             return false;
         }
         let input = classify(input, end);
-        if self.lacks_required(input, start, end, opts.anchored) {
-            return false;
-        }
         let mut from = start;
         if let Input::Latin1(bytes) = input {
+            if self.lacks_required(input, start, end, opts.anchored) {
+                return false;
+            }
             // A search tried only at `start` costs the native matcher a few steps; the lazy
             // DFA would first lock its tables and look up its start state. A warm pattern
             // compiles its matcher here: a `test`-only pattern never reaches another path
@@ -437,10 +452,10 @@ impl CompiledRegex {
                 && self.warmup.is_warm()
                 && let Some(jit) = self.jit_for_width(CharWidth::One)
             {
-                let (status, matched, _) =
-                    self.run_jit(jit, bytes.as_ptr(), start, end, opts, JIT_DEFAULT_BUDGET, Vec::new());
-                if status != JitStatus::Bail {
-                    return matched.map(|m| recycle_captures(m.captures)).is_some();
+                match self.jit_test(jit, bytes.as_ptr(), start, end, opts) {
+                    JitStatus::Matched => return true,
+                    JitStatus::NoMatch => return false,
+                    JitStatus::Bail => {}
                 }
             }
             if !opts.anchored
@@ -461,7 +476,11 @@ impl CompiledRegex {
                 return dfa.first_match_end(bytes, from, end).is_some();
             }
         }
-        self.exec_classified(input, from, end, opts, false, Vec::new())
+        // A wider subject has no byte prefilter here: the search checks the required
+        // characters and tries only the units that may start a match.
+        let wide = !matches!(input, Input::Latin1(_));
+        self.exec_classified(input, from, end, opts, wide, Vec::new())
+            .map(|m| recycle_captures(m.captures))
             .is_some()
     }
 
@@ -480,8 +499,8 @@ impl CompiledRegex {
     /// search tries (`anchored`, or a start-anchored pattern): a nonempty pattern whose
     /// first consumed character ([`Analysis::start_bytes`]) cannot be the code unit there.
     /// The mask decides units below 256 (below 128 in UTF-8, where wider bytes only begin
-    /// a sequence); one table lookup, before any matcher setup; `false` whenever it cannot
-    /// tell.
+    /// a sequence), and wider units too when it is closed ([`Analysis::start_closed`]); one
+    /// table lookup, before any matcher setup; `false` whenever it cannot tell.
     #[inline]
     pub fn rejects_start(&self, input: Input<'_>, start: usize, anchored: bool) -> bool {
         if !(anchored || self.analysis.anchored_start) || self.analysis.min_len == 0 {
@@ -492,8 +511,23 @@ impl CompiledRegex {
             return true;
         }
         let unit = input.raw_unit(start);
-        let decided = if matches!(input, Input::Utf8(_)) { 0x80 } else { 0x100 };
-        unit < decided && mask[(unit >> 6) as usize] >> (unit & 63) & 1 == 0
+        if matches!(input, Input::Utf8(_)) {
+            return unit < 0x80 && mask[(unit >> 6) as usize] >> (unit & 63) & 1 == 0;
+        }
+        if unit >= 0x100 {
+            return self.analysis.start_closed;
+        }
+        mask[(unit >> 6) as usize] >> (unit & 63) & 1 == 0
+    }
+
+    /// `analysis.required_literal` of two or more bytes, for a wide subject.
+    fn wide_literal(&self) -> Option<&analysis::WideLiteral> {
+        self.wide_literal
+            .get_or_init(|| {
+                let literal = self.analysis.required_literal.as_ref().filter(|literal| literal.bytes.len() >= 2)?;
+                Some(analysis::WideLiteral::new(&literal.bytes))
+            })
+            .as_ref()
     }
 
     /// Whether a search of `input[start..end]` that may begin at any start (not `anchored`,
@@ -503,7 +537,9 @@ impl CompiledRegex {
     /// [`analysis::Analysis::required_bytes`] by `memchr`; a wider one (UTF-16 units, code
     /// points, the points under a [`input::WideUnits`] view, or the bytes of UTF-8 for ASCII
     /// characters) for [`analysis::Analysis::required_units`], whose sets hold every
-    /// character their atoms match. `false` whenever it cannot tell.
+    /// character their atoms match. UTF-16 units and code points are also searched for the
+    /// required literal of two or more characters ([`analysis::WideLiteral`]),
+    /// which a one-byte subject's prefilter finds instead. `false` whenever it cannot tell.
     #[inline]
     pub fn lacks_required(&self, input: Input<'_>, start: usize, end: usize, anchored: bool) -> bool {
         if anchored || self.analysis.anchored_start || start > end {
@@ -514,14 +550,24 @@ impl CompiledRegex {
                 bytes.get(start..end).is_some_and(|rest| required.absent(rest))
             });
         }
-        let Some(required) = self.analysis.required_units else { return false };
+        let required = self.analysis.required_units;
         match input {
-            Input::Utf8(text) => {
+            Input::Utf8(text) => required.is_some_and(|required| {
                 required.ascii() && text.as_bytes().get(start..end).is_some_and(|rest| required.absent(rest))
-            }
-            Input::Ucs2(units) | Input::Utf16(units) => units.get(start..end).is_some_and(|rest| required.absent_in(rest)),
-            Input::Ucs4(points) => points.get(start..end).is_some_and(|rest| required.absent_in(rest)),
-            Input::Wide(view) => end <= view.len() && required.absent_in(view.points_in(start, end)),
+            }),
+            Input::Ucs2(units) | Input::Utf16(units) => units.get(start..end).is_some_and(|rest| {
+                required.is_some_and(|required| required.absent_in(rest))
+                    || self.wide_literal().is_some_and(|literal| literal.find(rest).is_none())
+            }),
+            Input::Ucs4(points) => points.get(start..end).is_some_and(|rest| {
+                required.is_some_and(|required| required.absent_in(rest))
+                    || self.wide_literal().is_some_and(|literal| literal.find(rest).is_none())
+            }),
+            Input::Wide(view) => end <= view.len() && (required.is_some() || self.wide_literal().is_some()) && {
+                let rest = view.points_in(start, end);
+                required.is_some_and(|required| required.absent_in(rest))
+                    || self.wide_literal().is_some_and(|literal| literal.find(rest).is_none())
+            },
             Input::Latin1(_) => false,
         }
     }
@@ -947,11 +993,17 @@ impl CompiledRegex {
             // One budget for all the starts, as the unanchored run has: a pattern that
             // backtracks heavily still reaches the memoized matcher below.
             let mut budget = JIT_DEFAULT_BUDGET;
-            for _ in 0..SPARSE_ATTEMPTS {
-                from = interp::next_start(input, from, end, mask);
+            let mut attempts = 0;
+            while attempts < SPARSE_ATTEMPTS {
+                from = mask.next(input, from, end);
                 if end - from < self.analysis.min_len {
                     return None;
                 }
+                if self.misses_prefix(input, from, end) {
+                    from += 1;
+                    continue;
+                }
+                attempts += 1;
                 let (status, matched, _, left) =
                     self.run_jit_counted(jit, input.as_ptr(), from, end, anchored, budget, Vec::new());
                 match status {
@@ -1016,11 +1068,37 @@ impl CompiledRegex {
         }
     }
 
+    /// Whether the units at `at` (before `end`) of a fixed-width wide subject fall outside the
+    /// sets of a match's leading characters ([`analysis::Analysis::prefix_masks`]), so no
+    /// match starts there; `false` when there are none past the first, which the caller's
+    /// start search already tested.
+    #[cfg(not(target_family = "wasm"))]
+    fn misses_prefix(&self, input: Input<'_>, at: usize, end: usize) -> bool {
+        fn misses<T: Copy + Into<u32>>(units: &[T], at: usize, masks: &[[u64; 4]]) -> bool {
+            masks.iter().enumerate().any(|(k, mask)| {
+                units.get(at + k).is_none_or(|&unit| {
+                    let unit = unit.into();
+                    unit > 0xFF || mask[(unit >> 6) as usize] >> (unit & 63) & 1 == 0
+                })
+            })
+        }
+        let masks = &self.analysis.prefix_masks;
+        if masks.len() < 2 {
+            return false;
+        }
+        match input {
+            Input::Ucs2(units) | Input::Utf16(units) => misses(&units[..end], at, masks),
+            Input::Ucs4(points) => misses(&points[..end], at, masks),
+            _ => false,
+        }
+    }
+
     /// The first-unit set of a pattern searched over fixed-width UTF-16 units or code points
     /// that few units can begin a match with (at most [`SPARSE_STARTS`] of the 256 it
-    /// decides; wider units always may), and the native matcher's width for that input.
+    /// decides; wider units may too unless the set is closed), and the native matcher's width
+    /// for that input.
     #[cfg(not(target_family = "wasm"))]
-    fn sparse_wide_start(&self, input: Input<'_>) -> Option<(&[u64; 4], CharWidth)> {
+    fn sparse_wide_start(&self, input: Input<'_>) -> Option<(&interp::Starts, CharWidth)> {
         let width = match input {
             Input::Ucs2(_) => CharWidth::Two,
             Input::Ucs4(_) => CharWidth::Four,
@@ -1030,7 +1108,8 @@ impl CompiledRegex {
             return None;
         }
         let mask = self.analysis.start_bytes.as_ref()?;
-        (mask.iter().map(|word| word.count_ones()).sum::<u32>() <= SPARSE_STARTS).then_some((mask, width))
+        let starts = self.starts.as_ref()?;
+        (mask.iter().map(|word| word.count_ones()).sum::<u32>() <= SPARSE_STARTS).then_some((starts, width))
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -1046,6 +1125,81 @@ impl CompiledRegex {
     ) -> (JitStatus, Option<MatchResult>, usize) {
         let (status, matched, resume, _) = self.run_jit_counted(jit, subject_ptr, start, end, opts, budget, captures);
         (status, matched, resume)
+    }
+
+    /// Runs `jit` once with `captures` as its register file: the status, the position to
+    /// resume from, Python's `lastindex` and the budget left.
+    ///
+    /// # Safety
+    /// `subject_ptr` covers `0..end` code units of `jit.width`, and `captures` points to
+    /// `2 * (self.hir.captures + 1)` writable slots, each `UNSET`.
+    #[cfg(not(target_family = "wasm"))]
+    #[allow(clippy::too_many_arguments, reason = "one native matcher entry's whole context")]
+    #[inline]
+    unsafe fn execute_jit(
+        &self,
+        jit: &JitMatcher,
+        subject_ptr: *const u8,
+        start: usize,
+        end: usize,
+        opts: MatchOptions,
+        budget: i64,
+        captures: *mut usize,
+    ) -> (JitStatus, usize, u32, i64) {
+        let mut flags = 0u32;
+        if opts.anchored {
+            flags |= JitContext::FLAG_ANCHORED;
+        }
+        if opts.fullmatch {
+            flags |= JitContext::FLAG_FULLMATCH;
+        }
+        if opts.must_advance {
+            flags |= JitContext::FLAG_MUST_ADVANCE;
+        }
+        JIT_BT_STACK.with(|cell| {
+            let mut stack = cell.borrow_mut();
+            if stack.is_empty() {
+                stack.resize(JIT_BT_STACK_WORDS, 0);
+            }
+            let base = stack.as_mut_ptr();
+            // SAFETY: `stack.len()` is the exact allocation length in `u64` words.
+            let limit = unsafe { base.add(stack.len()) };
+            let mut ctx = JitContext {
+                subject: subject_ptr,
+                start,
+                end,
+                captures,
+                stack_base: base,
+                stack_limit: limit,
+                budget,
+                tables: core::ptr::null(),
+                flags,
+                lastindex: 0,
+                resume_pos: start,
+            };
+            // SAFETY: the caller's subject and register file, and `base..limit`, our valid
+            // stack buffer.
+            let status = unsafe { jit.execute(&mut ctx) };
+            (status, ctx.resume_pos, ctx.lastindex, ctx.budget)
+        })
+    }
+
+    /// [`Self::run_jit`] for a search that needs only whether it matched: a register file of
+    /// up to [`STACK_CAPTURES`] slots lives on the stack, so the thread's spare one is
+    /// neither taken nor handed back.
+    #[cfg(not(target_family = "wasm"))]
+    fn jit_test(&self, jit: &JitMatcher, subject_ptr: *const u8, start: usize, end: usize, opts: MatchOptions) -> JitStatus {
+        let slots = 2 * self.captures_len();
+        if slots > STACK_CAPTURES {
+            let (status, matched, _) = self.run_jit(jit, subject_ptr, start, end, opts, JIT_DEFAULT_BUDGET, Vec::new());
+            if let Some(matched) = matched {
+                recycle_captures(matched.captures);
+            }
+            return status;
+        }
+        let mut captures = [UNSET; STACK_CAPTURES];
+        // SAFETY: the caller's subject; `captures` has at least `slots` slots, each `UNSET`.
+        unsafe { self.execute_jit(jit, subject_ptr, start, end, opts, JIT_DEFAULT_BUDGET, captures.as_mut_ptr()) }.0
     }
 
     /// [`Self::run_jit`], also returning the budget the run left.
@@ -1065,43 +1219,9 @@ impl CompiledRegex {
         }
         captures.clear();
         captures.resize(2 * self.captures_len(), UNSET);
-        let mut flags = 0u32;
-        if opts.anchored {
-            flags |= JitContext::FLAG_ANCHORED;
-        }
-        if opts.fullmatch {
-            flags |= JitContext::FLAG_FULLMATCH;
-        }
-        if opts.must_advance {
-            flags |= JitContext::FLAG_MUST_ADVANCE;
-        }
-
-        let (status, resume_pos, lastindex, left) = JIT_BT_STACK.with(|cell| {
-            let mut stack = cell.borrow_mut();
-            if stack.is_empty() {
-                stack.resize(JIT_BT_STACK_WORDS, 0);
-            }
-            let base = stack.as_mut_ptr();
-            // SAFETY: `stack.len()` is the exact allocation length in `u64` words.
-            let limit = unsafe { base.add(stack.len()) };
-            let mut ctx = JitContext {
-                subject: subject_ptr,
-                start,
-                end,
-                captures: captures.as_mut_ptr(),
-                stack_base: base,
-                stack_limit: limit,
-                budget,
-                tables: core::ptr::null(),
-                flags,
-                lastindex: 0,
-                resume_pos: start,
-            };
-            // SAFETY: `subject_ptr` covers `0..end` code units of `jit.width`, `captures` has
-            // `2 * (self.hir.captures + 1)` slots, and `base..limit` is our valid stack buffer.
-            let status = unsafe { jit.execute(&mut ctx) };
-            (status, ctx.resume_pos, ctx.lastindex, ctx.budget)
-        });
+        // SAFETY: `captures` has `2 * (self.hir.captures + 1)` slots.
+        let (status, resume_pos, lastindex, left) =
+            unsafe { self.execute_jit(jit, subject_ptr, start, end, opts, budget, captures.as_mut_ptr()) };
         if status != JitStatus::Matched {
             recycle_captures(captures);
             return (status, None, resume_pos, left);

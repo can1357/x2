@@ -6,6 +6,7 @@
 use crate::charset::CharSet;
 use crate::charset::CaseFold;
 use crate::hir::{Assertion, Atom, Expr, Hir};
+use memchr::memmem;
 
 /// Static properties computed once per compiled regex.
 #[derive(Clone, Debug)]
@@ -32,8 +33,15 @@ pub struct Analysis {
     pub prefilter: Option<Prefilter>,
     /// Mandatory single-byte mask at offset 0 (if every match starts with a byte in this set).
     pub start_bytes: Option<[u64; 4]>,
+    /// Whether `start_bytes` lists every character a match can start with: no character
+    /// above U+00FF (nor a case variant of one) does, so a wider unit never begins a match.
+    pub start_closed: bool,
     /// Mandatory literal needle at a known fixed offset (even mid-pattern, for `memmem` skip).
     pub required_literal: Option<RequiredLiteral>,
+    /// The sets of the first characters of every match, position by position (at most
+    /// [`PREFIX_MASKS`], each closed: no character above U+00FF is in a match there); empty
+    /// when the first position is not decided that way.
+    pub prefix_masks: Vec<[u64; 4]>,
     /// Up to three bytes one of which every match consumes, when the start bytes do not
     /// already say so: a one-byte subject without any of them has no match.
     pub required_bytes: Option<RequiredBytes>,
@@ -230,20 +238,15 @@ impl RequiredBytes {
     /// Whether `units` (UTF-16 units or code points) hold none of the characters, so no match
     /// lies in them. Blocks of units are tested whole, which the compiler vectorizes.
     #[must_use]
-    pub fn absent_in<T: Copy + Into<u32>>(&self, units: &[T]) -> bool {
-        let [a, b, c] = self.bytes.map(u32::from);
+    pub fn absent_in<T: CodeUnit>(&self, units: &[T]) -> bool {
+        let [a, b, c] = self.bytes;
         let (b, c) = match self.count {
             0 => return true,
             1 => (a, a),
             2 => (b, b),
             _ => (b, c),
         };
-        units.chunks(64).all(|block| {
-            !block.iter().fold(false, |hit, &unit| {
-                let unit = unit.into();
-                hit | (unit == a) | (unit == b) | (unit == c)
-            })
-        })
+        find_units3(units, [a, b, c]).is_none()
     }
 
     /// Whether every required character is ASCII: a UTF-8 subject holds it only as that byte.
@@ -347,11 +350,107 @@ const fn byte_rank(byte: u8) -> u32 {
     }
 }
 
+/// A UTF-16 unit or a code point: a plain integer whose bytes can be searched directly.
+pub trait CodeUnit: Copy + PartialEq + From<u8> {}
+impl CodeUnit for u16 {}
+impl CodeUnit for u32 {}
+
+/// The first index in `units` (UTF-16 units or code points) holding one of the bytes
+/// `members` (repeat one to fill the slots). The units' bytes are searched by `memchr`; a hit
+/// counts when it is a unit's low byte and the unit's other bytes are zero. A zero member
+/// would hit inside most units, and text whose wide characters keep holding a member byte
+/// (a CJK run) would restart the search at each, so those are tested in blocks of units.
+#[must_use]
+pub fn find_units3<T: CodeUnit>(units: &[T], [a, b, c]: [u8; 3]) -> Option<usize> {
+    /// Misses tolerated before the rest is tested in blocks.
+    const MISSES: u32 = 16;
+    let hit = |unit: T| (unit == T::from(a)) | (unit == T::from(b)) | (unit == T::from(c));
+    let blocks = |from: usize| {
+        let mut done = from;
+        for block in units[from..].chunks(32) {
+            if block.iter().fold(false, |any, &unit| any | hit(unit)) {
+                return block.iter().position(|&unit| hit(unit)).map(|at| done + at);
+            }
+            done += block.len();
+        }
+        None
+    };
+    if a == 0 || b == 0 || c == 0 {
+        return blocks(0);
+    }
+    let size = size_of::<T>();
+    let bytes = unit_bytes(units);
+    let low = if cfg!(target_endian = "little") { 0 } else { size - 1 };
+    let (mut from, mut misses) = (0, 0);
+    loop {
+        let rest = &bytes[from..];
+        let at = from + if a == b && b == c {
+            memchr::memchr(a, rest)
+        } else if a == c || b == c {
+            memchr::memchr2(a, b, rest)
+        } else if a == b {
+            memchr::memchr2(a, c, rest)
+        } else {
+            memchr::memchr3(a, b, c, rest)
+        }?;
+        if at % size == low && hit(units[at / size]) {
+            return Some(at / size);
+        }
+        misses += 1;
+        if misses == MISSES {
+            return blocks(at / size);
+        }
+        from = at + 1;
+    }
+}
+
+/// The bytes of `units` in memory order.
+fn unit_bytes<T: CodeUnit>(units: &[T]) -> &[u8] {
+    // SAFETY: `CodeUnit` types are integers without padding, so every byte is initialized.
+    unsafe { core::slice::from_raw_parts(units.as_ptr().cast::<u8>(), size_of_val(units)) }
+}
+
+/// [`Analysis::required_literal`] of two or more bytes encoded as UTF-16 units and as code
+/// points, to search a wider subject's memory for it with `memmem`.
+#[derive(Clone, Debug)]
+pub struct WideLiteral {
+    units: memmem::Finder<'static>,
+    points: memmem::Finder<'static>,
+}
+
+impl WideLiteral {
+    pub(crate) fn new(literal: &[u8]) -> Self {
+        let units: Vec<u8> = literal.iter().flat_map(|&byte| u16::from(byte).to_ne_bytes()).collect();
+        let points: Vec<u8> = literal.iter().flat_map(|&byte| u32::from(byte).to_ne_bytes()).collect();
+        Self {
+            units: memmem::Finder::new(&units).into_owned(),
+            points: memmem::Finder::new(&points).into_owned(),
+        }
+    }
+
+    /// The first index in `units` (UTF-16 units or code points) where the literal occurs.
+    #[must_use]
+    pub fn find<T: CodeUnit>(&self, units: &[T]) -> Option<usize> {
+        let size = size_of::<T>();
+        let finder = if size == 2 { &self.units } else { &self.points };
+        let bytes = unit_bytes(units);
+        let mut from = 0;
+        loop {
+            let at = from + finder.find(&bytes[from..])?;
+            // A hit straddling two units is not the literal; one may still start a byte later.
+            if at % size == 0 {
+                return Some(at / size);
+            }
+            from = at + 1;
+        }
+    }
+}
+
 /// [`RequiredBytes`] of `expr` when its set has at most three bytes and some byte outside it
 /// may start a match (else the start-byte scan already proves the same absence).
 fn required_bytes(expr: &Expr, start_bytes: Option<[u64; 4]>) -> Option<RequiredBytes> {
     let set = required_set(expr, false)?;
-    if start_bytes.is_some_and(|start| set.iter().zip(start).all(|(word, start)| word & !start == 0)) {
+    if start_bytes.is_some_and(|start| start.iter().zip(set).all(|(start, word)| start & !word == 0)) {
         return None;
     }
     byte_set(&set)
@@ -991,7 +1090,7 @@ pub fn analyze(hir: &Hir) -> Analysis {
     let is_regular =
         !flags.has_backref && !flags.has_lookaround && !flags.has_conditional && !flags.has_atomic;
     let dfa_eligible = is_regular && !flags.has_large_repeat;
-    let start_bytes = compute_start_bytes(&hir.root);
+    let (start_bytes, start_closed) = compute_start_bytes(&hir.root);
     let required_literal = extract_required_literal(&hir.root, hir.captures == 0);
     let required_bytes = required_bytes(&hir.root, start_bytes);
     let required_units = required_set(&hir.root, true).and_then(|set| byte_set(&set));
@@ -1015,12 +1114,14 @@ pub fn analyze(hir: &Hir) -> Analysis {
         is_regular,
         dfa_eligible,
         start_bytes,
+        start_closed,
         delimited: if hir.captures == 0 { Delimited::from_expr(&hir.root) } else { None },
         dispatch: prefilter
             .as_ref()
             .filter(|filter| hir.captures == 0 && !filter.is_exact())
             .and_then(|_| ArmDispatch::from_expr(&hir.root)),
         prefilter,
+        prefix_masks: closed_prefix(&hir.root, PREFIX_MASKS),
         required_literal,
         required_bytes,
         required_units,
@@ -1190,21 +1291,21 @@ fn is_anchored_start(expr: &Expr) -> bool {
 }
 
 /// Computes a conservative 256-bit mask of bytes that can start a match on 1-byte inputs,
-/// or `None` if the pattern is nullable or can start with any byte.
-fn compute_start_bytes(expr: &Expr) -> Option<[u64; 4]> {
+/// or `None` if the pattern is nullable or can start with any byte, and whether no wider
+/// character can start one ([`Analysis::start_closed`]).
+fn compute_start_bytes(expr: &Expr) -> (Option<[u64; 4]>, bool) {
     let mut mask = [0u64; 4];
-    if collect_start_bytes(expr, &mut mask) {
-        return None;
+    let mut closed = true;
+    if collect_start_bytes(expr, &mut mask, &mut closed) || mask == [u64::MAX; 4] {
+        return (None, false);
     }
-    if mask == [u64::MAX; 4] {
-        return None;
-    }
-    Some(mask)
+    (Some(mask), closed)
 }
 
-/// Adds possible leading bytes to `out`; returns `true` if `expr` may match without consuming
-/// a byte (or cannot be bounded).
-fn collect_start_bytes(expr: &Expr, out: &mut [u64; 4]) -> bool {
+/// Adds possible leading bytes to `out`, clearing `closed` when a leading atom may also match
+/// a character above U+00FF; returns `true` if `expr` may match without consuming a byte (or
+/// cannot be bounded).
+fn collect_start_bytes(expr: &Expr, out: &mut [u64; 4], closed: &mut bool) -> bool {
     match expr {
         Expr::Empty | Expr::Assert(_) | Expr::Look { .. } => true,
         Expr::BackRef { .. } => {
@@ -1217,12 +1318,14 @@ fn collect_start_bytes(expr: &Expr, out: &mut [u64; 4]) -> bool {
             for i in 0..4 {
                 out[i] |= m[i];
             }
+            *closed &= closed_atom(atom);
             false
         }
         Expr::Literal(v) => {
             if let Some(&first) = v.first() {
-                if let Ok(b) = u8::try_from(first) {
-                    out[(b >> 6) as usize] |= 1u64 << (b & 63);
+                match u8::try_from(first) {
+                    Ok(b) => out[(b >> 6) as usize] |= 1u64 << (b & 63),
+                    Err(_) => *closed = false,
                 }
                 false
             } else {
@@ -1231,7 +1334,7 @@ fn collect_start_bytes(expr: &Expr, out: &mut [u64; 4]) -> bool {
         }
         Expr::Concat(items) => {
             for item in items {
-                if !collect_start_bytes(item, out) {
+                if !collect_start_bytes(item, out, closed) {
                     return false;
                 }
             }
@@ -1240,24 +1343,25 @@ fn collect_start_bytes(expr: &Expr, out: &mut [u64; 4]) -> bool {
         Expr::Alt(items) => {
             let mut nullable = false;
             for item in items {
-                nullable |= collect_start_bytes(item, out);
+                nullable |= collect_start_bytes(item, out, closed);
             }
             nullable
         }
-        Expr::Capture { body, .. } | Expr::Atomic(body) => collect_start_bytes(body, out),
+        Expr::Capture { body, .. } | Expr::Atomic(body) => collect_start_bytes(body, out, closed),
         Expr::RepeatAtom { atom, min, .. } => {
             let m = atom.byte_mask();
             for i in 0..4 {
                 out[i] |= m[i];
             }
+            *closed &= closed_atom(atom);
             *min == 0
         }
         Expr::Repeat { body, min, .. } => {
-            let body_null = collect_start_bytes(body, out);
+            let body_null = collect_start_bytes(body, out, closed);
             *min == 0 || body_null
         }
         Expr::GroupExists { yes, no, .. } => {
-            collect_start_bytes(yes, out) | collect_start_bytes(no, out)
+            collect_start_bytes(yes, out, closed) | collect_start_bytes(no, out, closed)
         }
     }
 }
@@ -1323,6 +1427,64 @@ fn flatten_seq<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
         Expr::Empty => {}
         other => out.push(other),
     }
+}
+
+/// The most leading positions [`Analysis::prefix_masks`] describes.
+pub const PREFIX_MASKS: usize = 4;
+
+/// The closed sets of the first `cap` characters of every match of `expr`, as far as each
+/// position consumes exactly one character no wider than U+00FF.
+fn closed_prefix(expr: &Expr, cap: usize) -> Vec<[u64; 4]> {
+    let mut items = Vec::new();
+    flatten_seq(expr, &mut items);
+    let mut masks = Vec::new();
+    for item in items {
+        if masks.len() >= cap {
+            break;
+        }
+        match item {
+            Expr::Literal(points) => {
+                for &point in points.iter().take(cap - masks.len()) {
+                    let Ok(byte) = u8::try_from(point) else { return masks };
+                    let mut mask = [0u64; 4];
+                    mask[usize::from(byte >> 6)] |= 1 << (byte & 63);
+                    masks.push(mask);
+                }
+            }
+            Expr::Atom(atom) if closed_atom(atom) => masks.push(atom.byte_mask()),
+            Expr::RepeatAtom { atom, min: 1.., .. } if closed_atom(atom) => {
+                masks.push(atom.byte_mask());
+                return masks;
+            }
+            Expr::Alt(arms) if !arms.is_empty() => {
+                let mut union: Option<Vec<[u64; 4]>> = None;
+                for arm in arms {
+                    let arm_masks = closed_prefix(arm, cap - masks.len());
+                    union = Some(match union {
+                        None => arm_masks,
+                        Some(mut union) => {
+                            union.truncate(arm_masks.len());
+                            for (into, mask) in union.iter_mut().zip(arm_masks) {
+                                for (word, part) in into.iter_mut().zip(mask) {
+                                    *word |= part;
+                                }
+                            }
+                            union
+                        }
+                    });
+                }
+                let union = union.unwrap_or_default();
+                let complete = union.len() == cap - masks.len();
+                masks.extend(union);
+                // A shorter arm leaves the positions after it undecided.
+                if !complete {
+                    return masks;
+                }
+            }
+            _ => return masks,
+        }
+    }
+    masks
 }
 
 /// Extracts a prefix sequence of single-byte masks for one alternation arm.

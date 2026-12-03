@@ -1,7 +1,6 @@
 //! Code point sets for `RegExp` classes: sorted inclusive ranges, the Unicode property
 //! tables `\p{…}` names, and the case canonicalization of `RegExp`'s `Canonicalize`.
 
-use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use unicode::Category;
@@ -111,7 +110,7 @@ impl CharSet {
 
     /// `MaybeSimpleCaseFolding`: every member replaced by its simple case folding.
     pub(super) fn fold(&self) -> Self {
-        let changers = &folding().unicode_changers;
+        let changers = &*UNICODE_CHANGERS;
         let mut removed = Vec::new();
         let mut added = Vec::new();
         for &c in changers {
@@ -166,58 +165,13 @@ pub(super) fn canonicalize(c: u32, unicode: bool) -> u32 {
     }
 }
 
-/// Per-mode inverse canonicalization: every code point whose canonical form differs from
-/// itself, grouped by that form.
-struct Folding {
-    unicode: HashMap<u32, Vec<u32>>,
-    legacy: HashMap<u32, Vec<u32>>,
-    unicode_changers: Vec<u32>,
-}
-
 /// Case mappings end well below this bound (the last cased script is Adlam).
 const CASED_END: u32 = 0x1_F000;
 
-static FOLDING: LazyLock<Folding> = LazyLock::new(|| {
-    let mut unicode = HashMap::<u32, Vec<u32>>::new();
-    let mut legacy = HashMap::<u32, Vec<u32>>::new();
-    let mut unicode_changers = Vec::new();
-    for c in 0..CASED_END {
-        if (0xD800..0xE000).contains(&c) {
-            continue;
-        }
-        let folded = canonicalize(c, true);
-        if folded != c {
-            unicode.entry(folded).or_default().push(c);
-            unicode_changers.push(c);
-        }
-        if c <= 0xFFFF {
-            let upper = canonicalize(c, false);
-            if upper != c {
-                legacy.entry(upper).or_default().push(c);
-            }
-        }
-    }
-    Folding { unicode, legacy, unicode_changers }
+/// The code points whose simple case folding differs from themselves.
+static UNICODE_CHANGERS: LazyLock<Vec<u32>> = LazyLock::new(|| {
+    (0..CASED_END).filter(|&c| !(0xD800..0xE000).contains(&c) && canonicalize(c, true) != c).collect()
 });
-
-fn folding() -> &'static Folding {
-    &FOLDING
-}
-
-/// Whether some member `a` of `set` has `Canonicalize(a) == Canonicalize(c)`.
-pub(super) fn contains_ignoring_case(set: &CharSet, c: u32, unicode: bool) -> bool {
-    if set.contains(c) {
-        return true;
-    }
-    let canonical = canonicalize(c, unicode);
-    if canonical != c && canonicalize(canonical, unicode) == canonical && set.contains(canonical) {
-        return true;
-    }
-    let table = if unicode { &folding().unicode } else { &folding().legacy };
-    table
-        .get(&canonical)
-        .is_some_and(|members| members.iter().any(|&m| m != c && set.contains(m)))
-}
 
 /// `\d`.
 pub(super) fn digits() -> CharSet {

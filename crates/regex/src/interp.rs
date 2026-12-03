@@ -78,9 +78,9 @@ pub struct Program {
     track_lastindex: bool,
     anchored_start: bool,
     min_len: usize,
-    /// The units below 256 a match can begin with ([`Analysis::start_bytes`]): a search
-    /// that may begin anywhere skips the others without entering the VM.
-    first: Option<[u64; 4]>,
+    /// The units a match can begin with ([`Analysis::start_bytes`]): a search that may
+    /// begin anywhere skips the others without entering the VM.
+    first: Option<Starts>,
 }
 
 type Pc = usize;
@@ -483,7 +483,7 @@ impl Program {
             track_lastindex: hir.track_lastindex,
             anchored_start: info.anchored_start,
             min_len: info.min_len,
-            first: info.start_bytes,
+            first: Starts::of(info),
         }
     }
     /// Number of capturing groups (excluding group 0).
@@ -609,7 +609,7 @@ impl Program {
         });
         while at <= end && end - at >= self.min_len {
             if let Some(mask) = first {
-                at = next_start(input, at, end, mask);
+                at = mask.next(input, at, end);
                 if end - at < self.min_len {
                     break;
                 }
@@ -641,23 +641,71 @@ impl Program {
     }
 }
 
-/// The first position in `at..end` (else `end`) whose unit may begin a match: one in `mask`,
-/// or a unit the mask does not decide (at least 256; at least 128 in UTF-8, where such
-/// bytes belong to wider characters). Every position skipped is a char boundary's unit that
-/// starts no match, so the search finds the same leftmost match.
-pub(crate) fn next_start(input: Input<'_>, at: usize, end: usize, mask: &[u64; 4]) -> usize {
-    let decided = if matches!(input, Input::Utf8(_)) { 0x80 } else { 0x100 };
-    let starts = |unit: u32| unit >= decided || mask[(unit >> 6) as usize] >> (unit & 63) & 1 != 0;
-    match input {
-        Input::Latin1(bytes) => bytes[at..end].iter().position(|&b| starts(u32::from(b))).map_or(end, |k| at + k),
-        Input::Ucs2(units) | Input::Utf16(units) => {
-            units[at..end].iter().position(|&u| starts(u32::from(u))).map_or(end, |k| at + k)
+/// The units a match can begin with: those below 256 in `mask` ([`Analysis::start_bytes`]),
+/// and every wider one unless the set is `closed` ([`Analysis::start_closed`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Starts {
+    mask: [u64; 4],
+    closed: bool,
+    /// The one to three members of a closed `mask`, the first repeated into unused slots.
+    members: Option<[u8; 3]>,
+}
+
+impl Starts {
+    pub(crate) fn of(info: &Analysis) -> Option<Self> {
+        let mask = info.start_bytes?;
+        let closed = info.start_closed;
+        Some(Self { mask, closed, members: if closed { few_members(&mask) } else { None } })
+    }
+
+    /// The first position in `at..end` (else `end`) whose unit may begin a match: one in the
+    /// mask, or a unit it does not decide (at least 256 unless it is closed; at least 128 in
+    /// UTF-8, where such bytes belong to wider characters). Every position skipped is a char
+    /// boundary's unit that starts no match, so the search finds the same leftmost match.
+    pub(crate) fn next(&self, input: Input<'_>, at: usize, end: usize) -> usize {
+        let mask = &self.mask;
+        // A closed mask decides every unit but UTF-8's wider bytes, which only begin a sequence.
+        let decided = match input {
+            Input::Utf8(_) => 0x80,
+            _ if self.closed => u32::MAX,
+            _ => 0x100,
+        };
+        let starts = |unit: u32| unit >= decided || unit < 0x100 && mask[(unit >> 6) as usize] >> (unit & 63) & 1 != 0;
+        match input {
+            Input::Latin1(bytes) => bytes[at..end].iter().position(|&b| starts(u32::from(b))).map_or(end, |k| at + k),
+            Input::Ucs2(units) | Input::Utf16(units) => {
+                let units = &units[at..end];
+                if units.len() > 32 && let Some(members) = self.members {
+                    return crate::analysis::find_units3(units, members).map_or(end, |k| at + k);
+                }
+                units.iter().position(|&u| starts(u32::from(u))).map_or(end, |k| at + k)
+            }
+            Input::Ucs4(points) => points[at..end].iter().position(|&p| starts(p)).map_or(end, |k| at + k),
+            Input::Utf8(text) => {
+                text.as_bytes()[at..end].iter().position(|&b| starts(u32::from(b))).map_or(end, |k| at + k)
+            }
+            Input::Wide(view) => view.find_unit(at, end, starts),
         }
-        Input::Ucs4(points) => points[at..end].iter().position(|&p| starts(p)).map_or(end, |k| at + k),
-        Input::Utf8(text) => {
-            text.as_bytes()[at..end].iter().position(|&b| starts(u32::from(b))).map_or(end, |k| at + k)
+    }
+}
+
+/// The one to three members of `mask`, the first repeated into the unused slots.
+fn few_members(mask: &[u64; 4]) -> Option<[u8; 3]> {
+    let mut members = [0u8; 3];
+    let mut count = 0;
+    for (word, &bits) in (0u8..).zip(mask) {
+        let mut bits = bits;
+        while bits != 0 {
+            *members.get_mut(count)? = word * 64 + bits.trailing_zeros() as u8;
+            count += 1;
+            bits &= bits - 1;
         }
-        Input::Wide(view) => view.find_unit(at, end, starts),
+    }
+    match count {
+        0 => None,
+        1 => Some([members[0]; 3]),
+        2 => Some([members[0], members[1], members[0]]),
+        _ => Some(members),
     }
 }
 

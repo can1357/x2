@@ -62,15 +62,17 @@ fn cold_patterns_use_the_interpreter_until_their_work_pays_for_the_compiled_tier
     #[cfg(not(target_family = "wasm"))]
     assert!(re.try_exec_jit_slice(input, 0, short.len(), opts).is_some());
 
-    // One search long enough to pay for the compiled tier prepares it before running.
+    // One search long enough to pay for the compiled tier prepares it before running. The
+    // subject holds every byte a match needs (one required-byte scan cannot reject it), not
+    // in order.
     let mut long = b"ab".repeat(regex::tier::LONG_SEARCH / 2);
-    long.push(b'x');
-    let fresh = cold_with_dialect(r"(a|b)*c", Dialect::Rust);
+    long.extend_from_slice(b"dcx");
+    let fresh = cold_with_dialect(r"(a|b)*cd", Dialect::Rust);
     assert!(fresh.exec(Input::Latin1(&long), 0, long.len(), opts).is_none());
     assert!(fresh.warmup().is_warm());
     // An anchored match over as long a span, failing at once, does not.
     long.reverse();
-    let anchored = cold_with_dialect(r"(a|b)*c", Dialect::Rust);
+    let anchored = cold_with_dialect(r"(a|b)*cd", Dialect::Rust);
     let at_start = MatchOptions { anchored: true, ..opts };
     assert!(anchored.exec(Input::Latin1(&long), 0, long.len(), at_start).is_none());
     assert!(!anchored.warmup().is_warm());
@@ -775,10 +777,10 @@ fn required_units_reject_wide_subjects_like_the_interpreter() {
     use regex::input::WideUnits;
     let patterns = [
         r"\r\n|\r", r"\t", r"(?i)k", r"[ \t]+#", r"caf\x{E9}", r"\x{20AC}x", r"[\x{E9}-\x{10F}]", r"a(?=b)b",
-        r"(?:^|\n)[ \t>]*(?:\$\$|\\\[)", r"\d+px",
+        r"(?:^|\n)[ \t>]*(?:\$\$|\\\[)", r"\d+px", r"\x1b7\x1b\[(\d+)A", r"\x1b_G|\x1bP|\x1b\]1337;",
     ];
     let subjects = [
-        "x\u{1F600}y\r\nz", "\u{212A}elvin", "\u{8a9e}\tcol", "plain words", "caf\u{E9} \u{1F680}", "\u{20AC}x",
+        "\x1b[1m\u{2502}\x1b7\x1b[3A\u{1F600}", "\x1b7\x1b\u{1F600}[3A \x1b]1337", "\u{2502}\x1b7\x1b[", "x\u{1F600}y\r\nz", "\u{212A}elvin", "\u{8a9e}\tcol", "plain words", "caf\u{E9} \u{1F680}", "\u{20AC}x",
         "\u{1F600}\u{1F600}", "", "\u{17F}ab", "line\n> $$ \u{1F600}", "w 12px \u{1F600}", "\u{10F}",
     ];
     for pattern in patterns {
@@ -829,7 +831,7 @@ fn portable_searches_skip_units_no_match_starts_with() {
     use regex::input::WideUnits;
     let patterns = [
         r"[\\`<\[!*_~\n]", r"(?i)https?://|ftp://|www\.", r"(?i)k", r"\x{E9}+", r"\bword", r"x|y",
-        r"\x{1F600}", r"[^a]b", r"\$\$|\\\[",
+        r"\x{1F600}", r"[^a]b", r"\$\$|\\\[", r"\x1b_G|\x1bP|\x1b\]1337;",
     ];
     let subjects = [
         "Prose with **bold**, a [link](https://example.com) and \u{1F680} emoji,\nwww.x.org",
@@ -894,9 +896,11 @@ fn portable_searches_skip_units_no_match_starts_with() {
 fn sparse_wide_starts_agree_with_the_interpreter() {
     let patterns = [
         r"(?i)https?://|ftp://|www\.", r"[\\`<\[!*_~\n]", r"(?<=a)(b)c", r"(x+x+)+y$", r"(?i)k(e)", r"\[([^\]]*)\]",
-        r"\x{E9}t\x{E9}",
+        r"\x{E9}t\x{E9}", r"\x1b_G|\x1bP|\x1b\]1337;|\x1b\]66;", r"\x1b7\x1b\[(\d+)A",
     ];
     let subjects = [
+        "\x1b[38;5;245m\u{2502}\x1b[0m text \x1b[1mb\x1b[22m \u{1F600}\x1b]66;x \x1b7\x1b[12A\x1b_G".to_string(),
+        format!("{}\x1b7\x1b[\x1bP", "\u{2502}\x1b[0m".repeat(20)),
         "Prose with **bold**, a [link](https://example.com) and \u{1F680} emoji,\nwww.x.org FTP://h".to_string(),
         "\u{212A}elvin KEY ke abc ab bc".to_string(),
         format!("{}y", "x".repeat(40)),
