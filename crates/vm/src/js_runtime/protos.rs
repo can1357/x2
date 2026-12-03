@@ -1365,11 +1365,15 @@ fn find_position<const REVERSE: bool>(rt: &mut Rt, args: &[Value], export: &'sta
     let Some(items) = super::arguments::array_items(rt, args[0]) else {
         return super::selfhosted::call(rt, export, args).map(Found::Generic);
     };
+    let callback = iteration_callable(rt, args)?;
+    if let Some(pure) = pure_over(rt, items, callback)? {
+        return Ok(Found::At(pure_find::<REVERSE>(items, Truthy::of(pure))));
+    }
     let len = list::len(items);
     if let Some(result) = callback_arrays::find(rt, args, len, REVERSE, matches!(export, "findIndex" | "findLastIndex"))? {
         return Ok(Found::Generic(result));
     }
-    let callback = iteration_callback(rt, args)?;
+    let callback = Callback::new(callback, arg(args, 2));
     abi::rooted(rt, 1, |rt, roots| {
         for offset in 0..len {
             let index = if REVERSE { len - 1 - offset } else { offset };
@@ -1382,6 +1386,27 @@ fn find_position<const REVERSE: bool>(rt: &mut Rt, args: &[Value], export: &'sta
         }
         Ok(Found::At(None))
     })
+}
+
+/// The first index (the last for `REVERSE`) of `items`, an array without holes, whose
+/// [`Truthy`] answer is true, with its element.
+fn pure_find<const REVERSE: bool>(items: Gc<List>, truthy: Truthy) -> Option<(usize, Value)> {
+    let len = list::len(items);
+    let index = match truthy {
+        Truthy::Every(truth) => (truth && len > 0).then(|| if REVERSE { len - 1 } else { 0 }),
+        // Index 0 is the only falsy one.
+        Truthy::AfterFirst => (len > 1).then(|| if REVERSE { len - 1 } else { 1 }),
+        Truthy::Value => {
+            // SAFETY: `js_truthy` runs no code.
+            let values = unsafe { list::items_slice(&items) };
+            if REVERSE {
+                values.iter().rposition(|&value| js_truthy(value))
+            } else {
+                values.iter().position(|&value| js_truthy(value))
+            }
+        }
+    }?;
+    Some((index, item(items, index)))
 }
 
 fn array_find(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

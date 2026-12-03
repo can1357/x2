@@ -55,8 +55,9 @@ arguments with a `memmove` call.
   (`list::from_fn`) without reads or calls, unless a tracing function is active. Over an
   array without holes (`protos::pure_over`), before choosing a kernel, `map` fills its result
   the same way, `filter` keeps the elements whose results are truthy, `some`/`every` answer
-  from the results, and `forEach` returns at once. Classifying prepares such a body's
-  deferred code, which reads its constant.
+  from the results, `find`, `findIndex`, `findLast` and `findLastIndex` take the first or last
+  truthy one, and `forEach` returns at once. Classifying prepares such a body's deferred
+  code, which reads its constant.
 - `run_match` is never inlined, `leave` returns `ENTRY` and `PY` frames without a stack frame
   (the generator and continuation returns moved to a cold `leave_slow`), `push_entry` stores
   up to four arguments directly, and the timsort's one-item moves skip `memmove`.

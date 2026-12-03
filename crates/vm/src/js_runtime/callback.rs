@@ -11,9 +11,9 @@
 //! `return x.name`, `entry => entry.enabled`, run the same way for every builtin calling it,
 //! without a frame. A body that returns a literal (`() => 4`) or one of its arguments
 //! unchanged (`(_, i) => i`) has no effects at all ([`Pure`]): `Array.from`, `map`, `filter`,
-//! `forEach`, `some` and `every` compute their results without the calls. A callback
-//! goes through [`RepeatedJsCall`], which reuses a validated entry frame or falls back to
-//! ordinary `call_this` dispatch for an exotic callable.
+//! `forEach`, `some`, `every` and the `find` family compute their results without the calls.
+//! A callback goes through [`RepeatedJsCall`], which reuses a validated entry frame or falls
+//! back to ordinary `call_this` dispatch for an exotic callable.
 
 use core::cell::{Cell, UnsafeCell};
 use core::ops::Range;
