@@ -241,6 +241,25 @@ fn a_store_to_an_escaped_cell_spares_the_capture_of_an_older_function() {
 }
 
 #[test]
+fn a_guard_tells_an_escaped_cell_from_a_later_capture() {
+    let mut t = T::new();
+    let class = t.kobj(IrType::OBJ, 0x3000);
+    let fresh = t.emit(IrOp::NEWCELL, IrType::OBJ.guarded(), class, 0);
+    let home = t.kobj(IrType::OBJ, 0x1000);
+    t.fstore(home, Field::CellContents, fresh);
+    // A function loaded after the cell escaped may have been made over it.
+    let younger = t.slot_obj(1);
+    let read = capture(&mut t, younger, 0);
+    let first = t.emit(IrOp::FLOAD, IrType::VAL, read, Field::CellContents as u16);
+    let five = t.kint(5);
+    t.fstore(fresh, Field::CellContents, five);
+    assert_eq!(t.fload(read, Field::CellContents, IrType::VAL), None);
+    t.emit(IrOp::NE, IrType::NIL.guarded(), read, fresh.0);
+    assert_eq!(t.fload(read, Field::CellContents, IrType::VAL), Some(first));
+    assert_eq!(t.fload(fresh, Field::CellContents, IrType::INT), Some(five));
+}
+
+#[test]
 fn a_store_through_an_unknown_object_may_alias() {
     let mut t = T::new();
     let a = t.kobj(IrType::OBJ, 0x1000);
