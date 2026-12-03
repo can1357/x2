@@ -86,6 +86,7 @@ pub use codecs::{
 pub use typed_array::{Search, fill_int_range, search_elements, trace_constructor_kind, trace_length_input, trace_new_length};
 pub use typed_array::{copy_within_elements, default_copy_species, dense_set_source, set_array_elements, set_elements, slice_elements, subarray_view};
 pub(crate) use typed_array::install_symbols as install_typed_array_symbols;
+pub(in crate::js_runtime) use typed_array::{METHODS as TYPED_ARRAY_METHODS, pure_typed, pure_typed_accepts};
 use crate::registry::TypeKey;
 
 /// The exact embedded `node:buffer` forwarding subclass, not its user subclasses.

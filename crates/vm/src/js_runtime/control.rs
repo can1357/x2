@@ -199,6 +199,14 @@ pub(super) fn prototype_iterator_slot(rt: &Rt, target: Gc<Dict>) -> Option<&'sta
     iterator_property_slot(rt, target.value(rt))
 }
 
+/// Whether neither the plain object `object` (inheriting from `Object.prototype`) nor
+/// `Object.prototype` has `@@iterator`: `Array.from` then takes `object` as an array-like,
+/// decided here without running code.
+pub(super) fn plain_without_iterator(rt: &Rt, object: Gc<Dict>) -> bool {
+    state_rt(rt, &OBJECT_ITERATOR_PROPERTY).is_unbound()
+        && dict::lookup_fast(rt, object, super::symbols::iterator(rt, false)) == Some(None)
+}
+
 /// The property a slot holds, `None` while absent.
 pub(super) fn slot_property(rt: &Rt, slot: &'static StateKey) -> Option<Property> {
     let held = state_rt(rt, slot);

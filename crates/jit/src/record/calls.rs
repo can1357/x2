@@ -36,6 +36,7 @@ use objects::{BuiltinType, Gc, Name, Rt, Slot, Type, TypeFlags, float, list, mro
 use vm::dunder::ExitParams;
 use vm::function::{Function, NO_FAST_ARITY};
 use vm::generator::{AnyGen, GenKind};
+use vm::js_runtime::{PureCall, PureOn, PureOp};
 use vm::module::{self, Module};
 
 use super::access::{
@@ -462,16 +463,17 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let given = insn.c + usize::from(!no_self);
         return inline_python(rec, insn, callee_slot, callee, window, given, !no_self);
     }
-    // `source.find(cb)` and the other window methods with a callback whose body is pure: the
-    // trace answers without the call, whatever the array's length. A short array's window
-    // body below inlines to less than the helper most answers call; `forEach` calls none.
-    if (1..=2).contains(&insn.c) && insn.next == insn.pc + 2 && receiver.is_list()
+    // `source.find(cb)`, `reduce`, `flatMap`, the typed array methods and `Array.from(source,
+    // cb)` with a callback whose body is pure: the trace answers without the call, whatever
+    // the length. A short array's window body below inlines to less than the helper most
+    // answers call; an array's `forEach` calls none.
+    if (1..=3).contains(&insn.c) && insn.next == insn.pc + 2
         && let Some(def) = descr::native_def(callee)
-        && let Some(plan) = vm::js_runtime::pure_window(runtime(rec), def, receiver, rec.value(insn.b + 1))
-        && (plan.window == vm::js_runtime::Window::ForEach || insn.c != 1
+        && let Some(plan) = pure_plan(rec, insn, def, receiver)
+        && (!plan.helper() || insn.c != 1 || plan.on != PureOn::Array
             || vm::js_runtime::window_body(runtime(rec), def, receiver).is_none())
     {
-        return record_pure_window(rec, insn, callee_slot, callee, def, plan);
+        return record_pure_call(rec, insn, callee_slot, callee, def, plan);
     }
     // `source.find(cb)` and the other callback methods with a window body: the trace runs
     // the body's bytecode, so it inlines the loop and the callback, not a native call.
@@ -1481,23 +1483,33 @@ fn inline_private_slot(
     rec.emit(IrOp::UNBOX, ty.guarded(), raw.0, 0).map(Some)
 }
 
-/// Records `array.method(callback)` (or with a `thisArg`, which a pure body never reads) of
-/// the window method `def` that [`vm::js_runtime::pure_window`] planned: guards keeping the
-/// plan valid, then the result without the call. `forEach` needs nothing more; the other
-/// methods call one helper on the array, so a closure made in the trace for the call stays
-/// sunk.
-fn record_pure_window(
+/// The [`PureCall`] of the method call `insn` (`def` on `receiver`), if any.
+fn pure_plan(rec: &Recorder, insn: &Insn, def: &objects::MethodDef, receiver: Value) -> Option<PureCall> {
+    let mut args = [Value::UNDEFINED; 3];
+    for (index, arg) in args.iter_mut().enumerate().take(insn.c) {
+        *arg = rec.value(insn.b + 1 + index);
+    }
+    vm::js_runtime::pure_call(runtime_mut(rec), def, receiver, &args[..insn.c])
+}
+
+/// Records the call `insn` of the builtin `def` that [`vm::js_runtime::pure_call`] planned,
+/// with a callback whose body is pure (and maybe a `thisArg`, which such a body never reads):
+/// guards keeping the plan valid, then the result without the call. An array's `forEach`
+/// needs nothing more; the other calls make one helper call, so a closure made in the trace
+/// for the call stays sunk.
+fn record_pure_call(
     rec: &mut Recorder,
     insn: &Insn,
     callee_slot: usize,
     callee: Value,
     def: &objects::MethodDef,
-    plan: vm::js_runtime::PureWindow,
+    plan: PureCall,
 ) -> RecResult<()> {
-    let callback = Gc::<Function>::exact(rec.value(insn.b + 1)).expect("a pure callback is a function");
+    let slot = insn.b + 1 + plan.callback();
+    let callback = Gc::<Function>::exact(rec.value(slot)).expect("a pure callback is a function");
     guard_target(rec, callee_slot, callee, def)?;
-    let arg = rec.get(insn.b + 1)?;
-    if rec.ty(arg) != IrType::FUNC { return Err(Abort("untyped array callback")); }
+    let arg = rec.get(slot)?;
+    if rec.ty(arg) != IrType::FUNC { return Err(Abort("untyped pure callback")); }
     // The code fixes the body, and with it the plan.
     let k = rec.kobj(callback.code().value(runtime(rec)))?;
     if super::fresh_function::Recipe::of(rec.ir(), arg).is_none_or(|recipe| recipe.code != k) {
@@ -1505,24 +1517,44 @@ fn record_pure_window(
         let expected = access::kptr(rec, callback.code().as_ptr().addr())?;
         rec.guard(IrOp::EQ, code, expected)?;
     }
-    let array = value_ref(rec, insn.b)?;
-    let list = list_ref(rec, array)?;
-    // No holes or own properties: every element is an own data property.
-    let aux = rec.emit(IrOp::FLOAD, IrType::U32, list.0, Field::HdrAux as u16)?;
-    let zero = access::k32(rec, 0)?;
-    rec.guard(IrOp::EQ, aux, zero)?;
-    if plan.window.species() && guard_array_species(rec, array)? {
-        return Err(Abort("array species unproven for a pure callback"));
+    let receiver = value_ref(rec, insn.b)?;
+    match plan.on {
+        PureOn::Array => {
+            let list = list_ref(rec, receiver)?;
+            // No holes or own properties: every element is an own data property.
+            let aux = rec.emit(IrOp::FLOAD, IrType::U32, list.0, Field::HdrAux as u16)?;
+            let zero = access::k32(rec, 0)?;
+            rec.guard(IrOp::EQ, aux, zero)?;
+            if plan.species() && guard_array_species(rec, receiver)? {
+                return Err(Abort("array species unproven for a pure callback"));
+            }
+        }
+        // The helper checks the receiver.
+        PureOn::Typed => {}
+        PureOn::From => {
+            guard_identity(rec, receiver, rec.value(insn.b))?;
+        }
     }
     // A tracing function set while the trace runs must see the calls.
     guard_unset(rec, vm::js_runtime::window_observers(runtime(rec)).tracing)?;
-    let result = if plan.window == vm::js_runtime::Window::ForEach {
-        rec.kval(Value::UNDEFINED)?
-    } else {
-        let window = rec.ki64(plan.window as i64)?;
+    let result = if plan.helper() {
+        let extra = match plan.op {
+            _ if plan.on == PureOn::From => value_ref(rec, insn.b + 1)?,
+            PureOp::Reduce | PureOp::ReduceRight if insn.c == 2 => value_ref(rec, insn.b + 2)?,
+            PureOp::Reduce | PureOp::ReduceRight => rec.kval(Value::MISSING)?,
+            _ => rec.kval(Value::UNDEFINED)?,
+        };
+        let selector = rec.ki64(plan.selector())?;
         let argument = rec.ki64(plan.argument)?;
         let constant = rec.constant(plan.constant)?;
-        helpers::call(rec, helpers::natives::JS_PURE_WINDOW, &[window, argument, constant, array])?
+        let result = helpers::call(rec, helpers::natives::JS_PURE_CALL, &[selector, argument, constant, receiver, extra])?;
+        if plan.declines() {
+            let unbound = rec.kval(Value::UNBOUND)?;
+            rec.guard(IrOp::NE, result, unbound)?;
+        }
+        result
+    } else {
+        rec.kval(Value::UNDEFINED)?
     };
     rec.set(insn.a, result);
     Ok(())

@@ -7,7 +7,7 @@ use vm::js_runtime::buffers::{self, ByteDecode, ByteEncode};
 use objects::to_abi;
 use objects::tuple::{self, Tuple};
 use objects::Gc;
-use vm::js_runtime::{JsLeaf, Window, js_to_number};
+use vm::js_runtime::{JsLeaf, js_to_number};
 
 use super::{ALLOC_RAISE, ANYTHING, ArgKind, Effects, IrType, TH, VL, runtime, tool_active};
 
@@ -48,10 +48,11 @@ super::js_helpers!(natives;
     /// Whether a callback method's window body may run over this array now (`species`: with
     /// an unobservable default species); `can_trace_window`.
     JS_CAN_WINDOW => ("js_can_window", can_window, &[TH, VL, ArgKind::I64], IrType::I64, Effects::LOAD),
-    /// The result of a window method over a guarded array for a callback with a pure body,
-    /// without calling it (`run_pure_window`): the window, the returned parameter (-1 for the
-    /// literal), the literal and the array.
-    JS_PURE_WINDOW => ("js_pure_window", pure_window, &[TH, ArgKind::I64, ArgKind::I64, VL, VL], IrType::VAL,
+    /// The result of an iteration builtin for a callback with a pure body, without calling it
+    /// (`run_pure_call`): the plan's selector, returned parameter (-1 for the literal) and
+    /// literal, the receiver and `reduce`'s initial value or `Array.from`'s source. UNBOUND
+    /// declines before any effect.
+    JS_PURE_CALL => ("js_pure_call", pure_call, &[TH, ArgKind::I64, ArgKind::I64, VL, VL, VL], IrType::VAL,
         ALLOC_RAISE),
     /// Fixed-arity math, string, and read-only array/object operations.
     JS_LEAF => ("js_leaf", fixed, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
@@ -530,9 +531,16 @@ unsafe extern "C" fn can_window(th: *mut Thread, receiver: Value, species: i64) 
     i64::from(vm::js_runtime::can_trace_window(unsafe { runtime(th) }, receiver, species != 0))
 }
 
-unsafe extern "C" fn pure_window(th: *mut Thread, window: Window, argument: i64, constant: Value, array: Value) -> u64 {
-    // SAFETY: the running trace owns `th` and guarded the plan of `vm::js_runtime::pure_window`.
-    to_abi(vm::js_runtime::run_pure_window(unsafe { runtime(th) }, window, argument, constant, array))
+unsafe extern "C" fn pure_call(
+    th: *mut Thread,
+    selector: i64,
+    argument: i64,
+    constant: Value,
+    receiver: Value,
+    extra: Value,
+) -> u64 {
+    // SAFETY: the running trace owns `th` and guarded the plan of `vm::js_runtime::pure_call`.
+    to_abi(vm::js_runtime::run_pure_call(unsafe { runtime(th) }, selector, argument, constant, receiver, extra))
 }
 
 unsafe extern "C" fn regexp_replace(th: *mut Thread, subject: Value, pattern: Value, replacement: Value) -> u64 {

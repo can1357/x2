@@ -26,6 +26,7 @@ use super::{
     exact_kind_of_class, kind_of_class, typed_array,
 };
 use crate::js_runtime::callback::{Callback, Pure, Truthy};
+use crate::js_runtime::pure_call::{PureOp, pure_reduce};
 use crate::js_runtime::{control, iterators::NativeKind};
 use crate::js_runtime::ops_helpers::{
     get_elem, get_prop, is_primitive, js_to_string, js_truthy, lookup_array_index, number_of,
@@ -155,7 +156,7 @@ const fn class_fn(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResul
     MethodDef::class_method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f }).with_js_receiver()
 }
 
-static METHODS: &[MethodDef] = &[
+pub(in crate::js_runtime) static METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: typed_array_new }),
     method("__init__", typed_array_init),
     MethodDef::getter("buffer", get_buffer),
@@ -975,87 +976,172 @@ fn copy_within(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     Ok(this)
 }
 
-/// What a callback scan returns.
-#[derive(Clone, Copy)]
-enum Scan {
-    All,
-    Any,
-    Find,
-    FindIndex,
-    FindLast,
-    FindLastIndex,
-    ForEach,
-}
-
 /// `every`/`some`/`find*`/`forEach`: one callback per element, each read afresh.
-fn scan(rt: &mut Rt, this: Value, args: &[Value], mode: Scan) -> PyResult<Value> {
+fn scan(rt: &mut Rt, this: Value, args: &[Value], op: PureOp) -> PyResult<Value> {
     let array = this_array(rt, &this)?;
     let (_, length) = copy_span(rt, array)?;
     let callback = callback_arg(rt, args, 0)?;
     let callback = Callback::new(rt, callback, arg(args, 1))?;
-    let backwards = matches!(mode, Scan::FindLast | Scan::FindLastIndex);
     if let Some(pure) = callback.pure(rt) {
-        // Element reads run no code: only an answer that depends on one reads it.
-        let first = |rt: &mut Rt, want| Truthy::of(pure).first(want, length, backwards, |index| array.get(rt, index));
-        return Ok(match mode {
-            Scan::ForEach => Value::UNDEFINED,
-            Scan::All => Value::from_bool(first(rt, false)?.is_none()),
-            Scan::Any => Value::from_bool(first(rt, true)?.is_some()),
-            Scan::Find | Scan::FindLast => match first(rt, true)? {
-                Some(index) => array.get(rt, index)?,
-                None => Value::UNDEFINED,
-            },
-            Scan::FindIndex | Scan::FindLastIndex => first(rt, true)?.map_or_else(|| int_value(-1), |index| int_value(index as i64)),
-        });
+        return pure_scan(rt, array, length, pure, op);
     }
+    let backwards = matches!(op, PureOp::FindLast | PureOp::FindLastIndex);
+    // The result's truthiness that ends the scan: `every` stops at a falsy one.
+    let stop = match op {
+        PureOp::ForEach => None,
+        PureOp::Every => Some(false),
+        _ => Some(true),
+    };
     for step in 0..length {
         let index = if backwards { length - 1 - step } else { step };
         let value = array.get(rt, index)?;
         let key = int_value(index as i64);
         let result = callback.call(rt, &[value, key, this])?;
-        let truthy = js_truthy(result);
-        match mode {
-            Scan::All if !truthy => return Ok(Value::FALSE),
-            Scan::Any if truthy => return Ok(Value::TRUE),
-            Scan::Find | Scan::FindLast if truthy => return Ok(value),
-            Scan::FindIndex | Scan::FindLastIndex if truthy => return Ok(key),
-            _ => {}
+        if stop == Some(js_truthy(result)) {
+            return Ok(match op {
+                PureOp::Every => Value::FALSE,
+                PureOp::Some => Value::TRUE,
+                PureOp::FindIndex | PureOp::FindLastIndex => key,
+                _ => value,
+            });
         }
     }
-    Ok(match mode {
-        Scan::All => Value::TRUE,
-        Scan::Any => Value::FALSE,
-        Scan::Find | Scan::FindLast | Scan::ForEach => Value::UNDEFINED,
-        Scan::FindIndex | Scan::FindLastIndex => int_value(-1),
+    Ok(match op {
+        PureOp::Every => Value::TRUE,
+        PureOp::Some => Value::FALSE,
+        PureOp::FindIndex | PureOp::FindLastIndex => int_value(-1),
+        _ => Value::UNDEFINED,
     })
 }
 
+/// [`scan`]'s answer (`every`, `some`, `find*`, `forEach`) over the first `length` elements of
+/// `array` for a [`Pure`] callback: element reads run no code, and only an answer that
+/// depends on one reads it.
+fn pure_scan(rt: &mut Rt, array: &JsTypedArray, length: usize, pure: Pure, op: PureOp) -> PyResult<Value> {
+    let backwards = matches!(op, PureOp::FindLast | PureOp::FindLastIndex);
+    let first = |rt: &mut Rt, want| Truthy::of(pure).first(want, length, backwards, |index| array.get(rt, index));
+    Ok(match op {
+        PureOp::Every => Value::from_bool(first(rt, false)?.is_none()),
+        PureOp::Some => Value::from_bool(first(rt, true)?.is_some()),
+        PureOp::Find | PureOp::FindLast => match first(rt, true)? {
+            Some(index) => array.get(rt, index)?,
+            None => Value::UNDEFINED,
+        },
+        PureOp::FindIndex | PureOp::FindLastIndex => {
+            first(rt, true)?.map_or_else(|| int_value(-1), |index| int_value(index as i64))
+        }
+        PureOp::ForEach => Value::UNDEFINED,
+        PureOp::Map | PureOp::Filter | PureOp::Reduce | PureOp::ReduceRight | PureOp::FlatMap => {
+            unreachable!("not a scan")
+        }
+    })
+}
+
+/// Whether [`pure_typed`] answers `op` on `receiver` for a [`Pure`] callback now, running no
+/// code: `receiver` is a typed array in bounds, a `map` or `filter` creates its result with
+/// the builtin species ([`default_copy_species`]), and a `map` converts no object into its
+/// elements.
+pub(in crate::js_runtime) fn pure_typed_accepts(rt: &mut Rt, op: PureOp, receiver: Value, pure: Pure) -> bool {
+    if typed_array(&receiver).is_none_or(|array| array.span().is_none()) {
+        return false;
+    }
+    match op {
+        PureOp::Map => match pure {
+            // `(x, i, array) => array` converts the receiver.
+            Pure::Argument(2) => false,
+            Pure::Constant(value) if !is_primitive(value) => false,
+            _ => default_copy_species(rt, receiver).is_some(),
+        },
+        PureOp::Filter => default_copy_species(rt, receiver).is_some(),
+        PureOp::FlatMap => false,
+        _ => true,
+    }
+}
+
+/// The result of the `%TypedArray%.prototype` method `op` on `receiver` for a [`Pure`]
+/// callback, `extra` being `reduce`'s initial value (`MISSING` when not passed), when it runs
+/// no code ([`pure_typed_accepts`]); `None`, with nothing done, otherwise. Traces answer here
+/// (`pure_call::run_pure_call`).
+///
+/// # Errors
+/// `MemoryError` allocating a result; `reduce`'s `TypeError` for no elements and no initial
+/// value; a `map`'s `TypeError` storing a `BigInt` into a Number array or the reverse.
+pub(in crate::js_runtime) fn pure_typed(rt: &mut Rt, op: PureOp, receiver: Value, pure: Pure, extra: Value) -> PyResult<Option<Value>> {
+    if !pure_typed_accepts(rt, op, receiver, pure) {
+        return Ok(None);
+    }
+    let array = typed_array(&receiver).expect("an accepted typed array");
+    let (data, length) = copy_span(rt, array)?;
+    let kind = array.kind();
+    // The builtin species: the receiver's class.
+    let class = rt.type_of(receiver);
+    Ok(Some(match op {
+        PureOp::Map => {
+            let created = alloc_fresh_array(rt, class, kind, length)?;
+            let target = typed_array(&created).expect("a fresh typed array");
+            if !store_pure(rt, array, target, length, pure)? {
+                for index in 0..length {
+                    let value = array.get(rt, index)?;
+                    target.set(rt, index, pure.result(&[value, int_value(index as i64), receiver]))?;
+                }
+            }
+            created
+        }
+        PureOp::Filter => {
+            // SAFETY: `index < length` keeps each element inside the live span, which nothing
+            // changes before the kept elements are read.
+            let load = |index: usize| unsafe { read(data, kind, index) };
+            let keep = |index: usize| match Truthy::of(pure) {
+                Truthy::Every(keep) => keep,
+                Truthy::AfterFirst => index > 0,
+                Truthy::Value if kind.is_bigint() => load(index) != 0,
+                Truthy::Value => js_truthy(element::decode_number(kind, load(index))),
+            };
+            // The kept elements' bits, so that each is read once and none converted.
+            let kept: Vec<u64> = (0..length).filter(|&index| keep(index)).map(load).collect();
+            let created = alloc_fresh_array(rt, class, kind, kept.len())?;
+            let target = typed_array(&created).expect("a fresh typed array");
+            let (into, _) = target.span().expect("a fresh typed array's span");
+            for (at, &bits) in kept.iter().enumerate() {
+                // SAFETY: the fresh array holds `kept.len()` writable elements of the same kind.
+                unsafe { write(into, kind, at, bits) };
+            }
+            created
+        }
+        PureOp::Reduce | PureOp::ReduceRight => {
+            let read = |rt: &mut Rt, index| array.get(rt, index);
+            pure_reduce(rt, pure, length, read, extra, op == PureOp::ReduceRight, receiver)?
+        }
+        _ => pure_scan(rt, array, length, pure, op)?,
+    }))
+}
+
 fn every(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    scan(rt, this, args, Scan::All)
+    scan(rt, this, args, PureOp::Every)
 }
 
 fn some(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    scan(rt, this, args, Scan::Any)
+    scan(rt, this, args, PureOp::Some)
 }
 
 fn find(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    scan(rt, this, args, Scan::Find)
+    scan(rt, this, args, PureOp::Find)
 }
 
 fn find_index(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    scan(rt, this, args, Scan::FindIndex)
+    scan(rt, this, args, PureOp::FindIndex)
 }
 
 fn find_last(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    scan(rt, this, args, Scan::FindLast)
+    scan(rt, this, args, PureOp::FindLast)
 }
 
 fn find_last_index(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    scan(rt, this, args, Scan::FindLastIndex)
+    scan(rt, this, args, PureOp::FindLastIndex)
 }
 
 fn for_each(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    scan(rt, this, args, Scan::ForEach)
+    scan(rt, this, args, PureOp::ForEach)
 }
 
 /// Stores `bits` into elements `start..end`.
@@ -1513,6 +1599,10 @@ fn fold(rt: &mut Rt, this: Value, args: &[Value], right: bool) -> PyResult<Value
     let (_, length) = copy_span(rt, array)?;
     let callback = callback_arg(rt, args, 0)?;
     let callback = Callback::binary(rt, callback, Value::UNDEFINED)?;
+    if let Some(pure) = callback.pure(rt) {
+        let initial = if args.len() > 1 { args[1] } else { Value::MISSING };
+        return pure_reduce(rt, pure, length, |rt, index| array.get(rt, index), initial, right, this);
+    }
     let at = |step: usize| if right { length - 1 - step } else { step };
     let mut step = 0;
     let mut accumulator = if args.len() > 1 {

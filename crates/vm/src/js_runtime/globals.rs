@@ -1628,7 +1628,7 @@ fn object_define_property(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
 // Array, String, Number, Boolean.
 // ---------------------------------------------------------------------------------------
 
-static ARRAY_STATICS: &[MethodDef] = &[
+pub(super) static ARRAY_STATICS: &[MethodDef] = &[
     constructor(array_new),
     MethodDef::method("__init__", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: array_init }),
     static_fn("isArray", array_is_array).as_intrinsic(Intrinsic::IsArray),
@@ -1745,6 +1745,11 @@ fn array_from_items(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
         return Err(type_error(rt, "Array.from requires an array-like or iterable object"));
     }
     let callback = if map.is_undefined() { None } else { Some(Callback::new(rt, map, arg(args, 2))?) };
+    if let Some(pure) = callback.as_ref().and_then(|callback| callback.pure(rt))
+        && let Some(items) = pure_from(rt, source, pure)?
+    {
+        return Ok(items);
+    }
     let method = super::control::iterator_property(rt, source)?;
     // Objects supplied by Python may be iterable through their slots.
     let native = method.is_none() && super::control::python_iteration_fallback(rt, source);
@@ -1776,8 +1781,11 @@ fn array_like_items(rt: &mut Rt, source: Value, callback: Option<&Callback>) -> 
     let n = js_to_number(rt, length)?.clamp(0.0, 4_294_967_295.0) as usize;
     // Only now: the `length` getter or `valueOf` may have given `source` an element.
     let empty = if n > 1 { super::ops_helpers::IndexFree::of(rt, source) } else { None };
-    if empty.is_some() && let Some(items) = filled_items(rt, n, callback)? {
-        return Ok(items.value(rt));
+    // No callback leaves each item, as `x => x` would.
+    if empty.is_some()
+        && let Some(pure) = callback.map_or(Some(Pure::Argument(0)), |callback| callback.pure(rt))
+    {
+        return Ok(filled_items(rt, n, pure)?.value(rt));
     }
     abi::rooted(rt, 1, |rt, roots| {
         let out = list::with_capacity(rt, Gc::<List>::downcast(source).map_or(0, list::len))?;
@@ -1799,19 +1807,53 @@ fn array_like_items(rt: &mut Rt, source: Value, callback: Option<&Callback>) -> 
     })
 }
 
-/// The `n` items of an array-like source without elements when no call needs a frame:
-/// without a callback, or with a [`Pure`] one; `None` for any other callback.
-fn filled_items(rt: &mut Rt, n: usize, callback: Option<&Callback>) -> PyResult<Option<Gc<List>>> {
-    let Some(callback) = callback else { return list::from_fn(rt, n, |_| Value::UNDEFINED).map(Some) };
-    let items = match callback.pure(rt) {
-        None => return Ok(None),
+/// The `n` items of an array-like source without elements for a [`Pure`] callback.
+fn filled_items(rt: &mut Rt, n: usize, pure: Pure) -> PyResult<Gc<List>> {
+    match pure {
         // `(_, i) => i`: the index, the second argument.
-        Some(Pure::Argument(1)) => list::from_fn(rt, n, |index| int_value(index as i64))?,
+        Pure::Argument(1) => list::from_fn(rt, n, |index| int_value(index as i64)),
         // The item and any argument past the index.
-        Some(Pure::Argument(_)) => list::from_fn(rt, n, |_| Value::UNDEFINED)?,
-        Some(Pure::Constant(value)) => list::from_fn(rt, n, |_| value)?,
-    };
-    Ok(Some(items))
+        Pure::Argument(_) => list::from_fn(rt, n, |_| Value::UNDEFINED),
+        Pure::Constant(value) => list::from_fn(rt, n, |_| value),
+    }
+}
+
+/// Whether `Array.from(source, f)` reads `source` without running code ([`pure_from`]): an
+/// exact list without holes or own properties under the builtin array iteration, or a plain
+/// object without elements ([`IndexFree`](super::ops_helpers::IndexFree)) or `@@iterator`
+/// whose own `length` is a number.
+pub(super) fn pure_from_accepts(rt: &mut Rt, source: Value) -> bool {
+    if let Some(items) = Gc::<List>::exact(source) {
+        return items.header().aux() == 0 && !list::has_holes(items) && super::control::default_array_iteration(rt);
+    }
+    let Some(object) = Gc::<Dict>::exact(source) else { return false };
+    let Ok(key) = name(rt, "length") else { return false };
+    super::ops_helpers::IndexFree::of(rt, source).is_some()
+        && super::control::plain_without_iterator(rt, object)
+        && super::lazy_globals::own_data(rt, source, key).is_some_and(|length| length.is_int() || length.is_float())
+}
+
+/// `Array.from(source, f)` for a callback with a [`Pure`] body, when reading `source` runs no
+/// code ([`pure_from_accepts`]); `None`, with nothing done, otherwise. The native answers
+/// here, as do traces (`pure_call::run_pure_call`).
+///
+/// # Errors
+/// `MemoryError` allocating the result.
+pub(super) fn pure_from(rt: &mut Rt, source: Value, pure: Pure) -> PyResult<Option<Value>> {
+    if !pure_from_accepts(rt, source) {
+        return Ok(None);
+    }
+    if let Some(items) = Gc::<List>::exact(source) {
+        // `f` gets each value and its index.
+        return match pure {
+            Pure::Argument(0) => list::copy_range(rt, items, 0, list::len(items)).map(Some),
+            pure => Ok(Some(filled_items(rt, list::len(items), pure)?.value(rt))),
+        };
+    }
+    let key = name(rt, "length")?;
+    let length = super::lazy_globals::own_data(rt, source, key).expect("an accepted length");
+    let n = js_to_number(rt, length)?.clamp(0.0, 4_294_967_295.0) as usize;
+    Ok(Some(filled_items(rt, n, pure)?.value(rt)))
 }
 
 fn array_of(rt: &mut Rt, cls: Value, args: &[Value]) -> PyResult<Value> {

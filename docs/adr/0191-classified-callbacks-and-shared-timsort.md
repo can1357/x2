@@ -60,11 +60,15 @@ arguments with a `memmove` call.
   holes (`protos::pure_over`), before choosing a kernel, `map` fills or copies its result,
   `filter` keeps the elements whose results are truthy, and `some`/`every`/`find*` answer from
   `callback::Truthy`, as do the typed-array scans; `forEach` returns at once; typed `map`
-  converts a literal once and fills, or copies the elements (`typed_array::store_pure`).
-  `flatMap` runs no kernel for such a callback. A trace answers the window methods over an
-  array longer than a window body the same way (`protos::pure_window`): guards, then one
-  helper call on the array (none for `forEach`), so the closure the call would take stays
-  sunk.
+  converts a literal once and fills, or copies the elements (`typed_array::store_pure`);
+  `reduce` answers from its last call alone (`pure_call::pure_reduce`); `flatMap` copies the
+  results, flattening only arrays without holes; `Array.from` over an array without holes
+  fills, copies or numbers. A trace answers these calls the same way (`js_runtime::pure_call`
+  plans, `run_pure_call` answers), for window methods only over an array longer than a
+  window body: guards, then one helper call (none for an array's `forEach`), so the closure
+  the call would take stays sunk. The helper declines before any effect where the trace
+  leaves a condition to it (a typed receiver and its species, `Array.from`'s source, a
+  flattening that could run code).
 - `run_match` is never inlined, `leave` returns `ENTRY` and `PY` frames without a stack frame
   (the generator and continuation returns moved to a cold `leave_slow`), `push_entry` stores
   up to four arguments directly, and the timsort's one-item moves skip `memmove`.

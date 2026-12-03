@@ -2284,14 +2284,23 @@ ordinary frame and the visited element recover the exact remaining work even if 
 callback changed the array.
 
 The same calls with a callback whose whole body returns a literal or one of its
-arguments (`js_runtime::pure_window`: `() => 0`, `x => x`, `(_, i) => i`), with or
+arguments (`js_runtime::pure_call`: `() => 0`, `x => x`, `(_, i) => i`), with or
 without a `thisArg`, run neither the callback nor a window body, whatever the array's
-length: the trace guards the resolved native, the callback's code, an array without
-holes or own properties, the default species for `map` and `filter` (as above) and no
-tracing function, then answers `forEach` with `undefined` and the others with one
-`js_pure_window` call on the array alone, so a callback the trace made stays sunk. On an
-array of at most `WINDOW_MAX` items the window body is recorded instead, except for
-`forEach`: it inlines to less than that helper call.
+length, and so do `reduce`, `reduceRight` and `flatMap` with such a callback, the typed
+array methods (`forEach`, `map`, `filter`, `some`, `every`, `find*`, `reduce`,
+`reduceRight`) and `Array.from(source, callback)` on `Array`. The trace guards the
+resolved native, the callback's code and no tracing function; for an `Array.prototype`
+method an array without holes or own properties and the default species for `map`,
+`filter` and `flatMap` (as above); for `Array.from` the receiver. It then answers an
+array's `forEach` with `undefined` and the others with one `js_pure_call` call, so a
+callback the trace made stays sunk. That helper checks what the trace leaves to it (a
+typed receiver in bounds with the builtin species, a `map` storing no object; a source
+`Array.from` reads without code: an array without holes under the builtin iteration, or
+a plain object without elements or `@@iterator` whose own `length` is a number; nested
+arrays `flatMap` flattens without code) and declines with `UNBOUND` before any effect,
+which the trace guards. On an array of at most `WINDOW_MAX` items the window body is
+recorded instead of a window method, except for `forEach`: it inlines to less than that
+helper call.
 
 After two trial invocations the runtime looks for a live closed kernel loop containing
 an inlined frame for the callback; a bridge or an unrelated loop does not count.

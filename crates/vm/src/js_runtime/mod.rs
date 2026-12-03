@@ -95,6 +95,7 @@ pub use regexp::{
 pub mod event_loop;
 mod remote;
 mod protos;
+mod pure_call;
 mod reactor;
 mod net_native;
 mod spawn_native;
@@ -299,10 +300,10 @@ pub use control::{
 };
 pub(crate) use protos::ArraySpeciesGuard;
 pub use protos::{
-    PureWindow, WINDOW_MAX, WindowObservers, array_species_proof, can_trace_window, pure_window, run_pure_window,
-    window_body, window_observers,
+    WINDOW_MAX, WindowObservers, array_species_proof, can_trace_window, window_body, window_observers,
 };
-pub use selfhosted::arrays::{Window, is_flat_map_writer, is_new_result};
+pub use pure_call::{PureCall, PureOn, PureOp, pure_call, run_pure_call};
+pub use selfhosted::arrays::{is_flat_map_writer, is_new_result};
 pub use protos::{
     has_affix as js_has_affix, ARRAY_ITER_INDEX, ARRAY_ITER_KIND, ARRAY_ITER_SOURCE, ARRAY_ITER_VALUES, array_iterator_type, repeat_text,
 };
