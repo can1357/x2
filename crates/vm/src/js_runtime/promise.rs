@@ -1946,16 +1946,17 @@ fn static_reject(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Value> {
 
 /// `Promise.withResolvers()`: `{ promise, resolve, reject }`.
 fn static_with_resolvers(rt: &mut Rt, ctor: Value, _: &[Value]) -> PyResult<Value> {
+    /// The keys shared by every `{ promise, resolve, reject }` result of this interpreter.
+    static TEMPLATE: StateKey = StateKey::new("js.Promise.withResolvers.template");
     let vm = vm_of(rt);
     let derived = new_derived(vm, ctor)?;
     let (resolve_fn, reject_fn) = derived_functions(vm, derived, &mut None)?;
-    let rt = &mut vm.rt;
-    let out = dict::new(rt)?;
-    let storage = Gc::<Dict>::exact(out).expect("fresh dict");
-    put(rt, storage, "promise", derived_promise(derived))?;
-    put(rt, storage, "resolve", resolve_fn)?;
-    put(rt, storage, "reject", reject_fn)?;
-    Ok(out)
+    super::node::literal(
+        &mut vm.rt,
+        &TEMPLATE,
+        ["promise", "resolve", "reject"],
+        [derived_promise(derived), resolve_fn, reject_fn],
+    )
 }
 
 /// `Promise.try(fn, ...args)`: a promise of `fn(...args)`'s result or throw.
