@@ -3013,6 +3013,15 @@ root must cover the loop trace's room and frames (`Trace::covers`, §14 "Room"):
 no link into it relies on its room, else the link is made only within its floor (test
 `entry.rs` `tail_links_into_loop_traces_check_the_loops_room`, near the value stack's end).
 
+A trace that ended before a call (`Link::Stitch`) was recorded when the callee could not be
+followed. Once the function that `CALL` runs (the callee, a bound method's function, or the
+target of a JS reference call; not the trace's own function, whose recursion has its links)
+has an entry trace, a recording made now would follow the
+callee or call-link into that trace, so the hot tail grows a side trace at the call
+(`Engine::calls_traced_entry`, read from the restored frame; fixture
+`jit_call_tail_side_trace.js`). A loop entered through its continuation trace is never retired
+as too short, and without this its call went to the interpreter at every pass.
+
 **Anchor.** `JSTITCH` uses the anchor handlers of `JLOOP` in every table (entering, stress,
 saved, recording). `Engine::enter` at an armed anchor counts down. At zero it starts a root
 recording, `TraceStart { kind: Stitch, anchor: cont, pc, latch: null, base, parent: None }`,

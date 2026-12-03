@@ -1916,6 +1916,43 @@ impl Engine {
             .filter(|&trace| trace != 0 && trace != BASELINE_ANCHOR)
     }
 
+    /// Whether the instruction at `pc` of `caller` is a `CALL` that runs another function with
+    /// an entry trace: its callee in the frame at `base`, a bound method's function, or the
+    /// function a JS reference call (`Intrinsic::JsReferenceCall`) forwards to. A call of
+    /// `caller` itself is not one: recursion has its own links (jit.md §14.1).
+    ///
+    /// # Safety
+    /// `pc` is an instruction start of the code running in the live frame at `base`, whose
+    /// slots are written.
+    unsafe fn calls_traced_entry(&self, vm: &VmThread, caller: Gc<Code>, pc: *const Ins, base: *mut Value) -> bool {
+        // SAFETY: caller contract.
+        let word = unsafe { pc.read() };
+        let byte = word.op_byte();
+        let op = if vm::jit_api::is_anchor(byte) {
+            self.saved_byte(pc).and_then(Op::from_u8)
+        } else {
+            Op::from_u8(byte)
+        };
+        let Some(slot) = word.b().checked_sub(2).filter(|_| op.map(Op::canonical) == Some(Op::CALL)) else {
+            return false;
+        };
+        // SAFETY: a verified `CALL`'s callee register and argument window lie in its frame.
+        let callee = unsafe { base.add(slot).read() };
+        let callee = if word.c() >= 2 && callee == vm.intrinsic(compiler::Intrinsic::JsReferenceCall) {
+            // SAFETY: as above; the window has the function first.
+            unsafe { base.add(word.b()).read() }
+        } else {
+            Gc::<objects::descr::BoundMethod>::downcast(callee).map_or(callee, |method| method.function())
+        };
+        Gc::<Function>::exact(callee).is_some_and(|function| {
+            function.code() != caller
+                && self
+                    .trace_at(function.code(), 0)
+                    .and_then(|id| self.trace(id))
+                    .is_some_and(|entry| entry.kind == AnchorKind::Entry)
+        })
+    }
+
     /// A live root loop at word `offset` of `code` other than the root `root`: the trace
     /// anchored there or the anchor's sibling root ([`Self::sibling_tail`]).
     pub(crate) fn sibling_of(&self, code: Gc<Code>, offset: u32, root: u32) -> Option<u32> {
@@ -4648,6 +4685,7 @@ impl Engine {
         // or invalidated, and only links into it still run it (`release_anchor_exits`).
         let released = Self::back_at_anchor(&trace, exitno) && !self.holds_anchor(root);
         let mut tail_side = false;
+        let mut call_tail = false;
         if tail {
             // The interpreter makes the call the trace stopped at: the word after it is a
             // stitch point once the tail is hot (a fast tail counted down to zero, or
@@ -4737,6 +4775,14 @@ impl Engine {
                     && trace.exit_kind(exitno as usize) == ExitKind::Guard
                     && snapshot.sunk.is_empty()
                     && snapshot.generators.is_empty());
+            // The hot tail of a trace that ended before a call: a side trace may grow at the
+            // call, decided below from the callee the restored frame holds.
+            call_tail = hot_tail
+                && trace.stitch.get().is_some()
+                && trace.exit_kind(exitno as usize) == ExitKind::Guard
+                && snapshot.frames.is_empty()
+                && snapshot.sunk.is_empty()
+                && snapshot.generators.is_empty();
         } else if fast_zero {
             // The fast exit block counted the exit hot: re-arm it, and let the exit be hot.
             counter.set(counter.get().max(hotexit));
@@ -4781,8 +4827,16 @@ impl Engine {
         let anchor = trace.code.at(trace.anchor);
         // SAFETY: caller contract; the resume point is published.
         let resume = unsafe { (*th).pc };
+        // A trace that ended before a call (its recording could not follow the callee, a
+        // function without an entry trace then) hands every pass to the interpreter for that
+        // call. Once the callee has an entry trace, a recording made now would not end there:
+        // it follows the callee or links into that trace. The hot tail grows a side trace at
+        // the call, which records exactly that.
         // SAFETY: caller contract; nothing else borrows the interpreter state here.
         let vm = unsafe { VmThread::from_thread(th) };
+        // SAFETY: restore published the frame the call is made in at the trace's BASE, and
+        // the tail resumes at the call.
+        let tail_side = tail_side || (call_tail && unsafe { self.calls_traced_entry(vm, trace.code, resume, state.base()) });
         if released {
             // The anchor enters another root or none: nothing to decline, grow or retire, and
             // the exit's fast exit block (promoted above) need not come back.
