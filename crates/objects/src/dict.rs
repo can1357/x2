@@ -2491,6 +2491,18 @@ pub unsafe fn key_at(dict: Gc<Dict>, index: u32) -> Value {
     dict.entry_unhashed(index as usize).key
 }
 
+/// The key and value of entry `index` of `dict`, in any representation; `None` for an index
+/// past the entries or a hole. Never hashes, compares strings or calls anything.
+#[inline]
+pub fn entry_pair(dict: Gc<Dict>, index: u32) -> Option<(Value, Value)> {
+    let index = index as usize;
+    if index >= dict.entries_len() {
+        return None;
+    }
+    let entry = dict.entry_unhashed(index);
+    (!entry.key.is_missing()).then_some((entry.key, entry.value))
+}
+
 /// The value of entry `index` of `dict` when that entry's key is `name` itself.
 ///
 /// Any representation; `None` for an index past the entries, a hole or another key. Never

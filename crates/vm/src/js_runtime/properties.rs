@@ -1292,7 +1292,7 @@ static DESCRIPTOR_NAMES: StateKey = StateKey::new("js.ToPropertyDescriptor.names
 /// override, each an own data property or absent from it and from `Object.prototype`: no
 /// read can run code, so `HasProperty` and `Get` of a field are one raw probe. `None` sends
 /// any other descriptor to the general reads.
-fn plain_descriptor_fields(rt: &Rt, descriptor: Value, names: &[Value; 6]) -> Option<[Option<Value>; 6]> {
+fn plain_descriptor_fields(rt: &mut Rt, descriptor: Value, names: &[Value; 6]) -> Option<[Option<Value>; 6]> {
     let map = Gc::<Dict>::exact(descriptor)?;
     let root = Gc::<Dict>::exact(state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
     // `raw_readable` refuses accessors and a `[[Prototype]]` override, so the chain is
@@ -1301,6 +1301,25 @@ fn plain_descriptor_fields(rt: &Rt, descriptor: Value, names: &[Value; 6]) -> Op
         return None;
     }
     let mut fields = [None; 6];
+    // A descriptor literal's keys are the interned names themselves: when every entry is
+    // one of them by identity, the other names are absent without a probe.
+    let entries = dict::entries_end(map);
+    let mut found = 0;
+    if entries <= names.len() {
+        for index in 0..entries {
+            let Some((key, value)) = dict::entry_pair(map, index as u32) else { continue };
+            if let Some(field) = names.iter().position(|&name| name == key) {
+                if objects::runtime::is_lazy_import(value) {
+                    return None;
+                }
+                fields[field] = Some(value);
+                found += 1;
+            }
+        }
+        if found == dict::len(map) && descriptor_free_root(rt, root, names) {
+            return Some(fields);
+        }
+    }
     for (field, &key) in fields.iter_mut().zip(names) {
         match dict::lookup_fast(rt, map, key)? {
             Some(value) => *field = Some(value),
@@ -1309,6 +1328,28 @@ fn plain_descriptor_fields(rt: &Rt, descriptor: Value, names: &[Value; 6]) -> Op
         }
     }
     Some(fields)
+}
+
+/// The keys version of `Object.prototype` at which none of the descriptor field names was
+/// a key of it: while it stands, a descriptor's missing field is missing from its chain.
+static DESCRIPTOR_FREE_ROOT: StateKey = StateKey::new("js.ToPropertyDescriptor.root");
+
+/// Whether `Object.prototype` (`root`) has none of the descriptor field names, proved once
+/// per keys version of it.
+fn descriptor_free_root(rt: &mut Rt, root: Gc<Dict>, names: &[Value; 6]) -> bool {
+    let version = dict::keys_version(rt, root);
+    if version == 0 {
+        return false;
+    }
+    let proved = state_rt(rt, &DESCRIPTOR_FREE_ROOT);
+    if proved.is_int() && proved.as_int() == i64::from(version) {
+        return true;
+    }
+    if !names.iter().all(|&key| dict::lookup_fast(rt, root, key) == Some(None)) {
+        return false;
+    }
+    super::vm_of(rt).set_state(&DESCRIPTOR_FREE_ROOT, int_value(i64::from(version)));
+    true
 }
 
 impl Descriptor {
@@ -1622,6 +1663,11 @@ pub(super) fn define_checked(
 /// elements, then dicts; other objects take a data value through an assignment and refuse
 /// accessors.
 pub(super) fn define_own(rt: &mut Rt, object: Value, key: Value, requested: &Descriptor) -> PyResult<Outcome> {
+    // A plain object is none of the receivers the hooks below answer for (a boxed string,
+    // an error, a buffer family member).
+    if let Some(storage) = super::exact_js_dict(rt, object) {
+        return define_checked(rt, storage, key, requested);
+    }
     if let Some(property) = super::native_props::boxed_property(rt, object, key)? {
         return Ok(if requested.compatible(Some(property), false) { Ok(()) } else { Err("Cannot redefine property") });
     }

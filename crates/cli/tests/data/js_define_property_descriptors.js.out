@@ -1,0 +1,11 @@
+v=0[e] v=0[] v=1[wec] v=0[ec] g=function s=undefined[c] g=undefined s=function[e] v=undefined[] v=0[w] v=undefined[] v=0[e] v=own[we] v=from array[] v=0[e] v=0[e] none keys=7,a,c,d,f,j,k e=0 in=true TTTTTTT!
+19: v=19[e] v=19[] v=20[wec] v=19[ec] g=function s=undefined[c] g=undefined s=function[e] v=undefined[] v=19[w] v=undefined[] v=19[e] v=own[we] v=from array[] v=19[e] v=19[e] none keys=7,a,c,d,f,j,k e=19 in=true TTTTTTT!
+29: v=29[e] v=29[e] v=30[wec] v=29[ec] g=function s=undefined[ec] g=undefined s=function[e] v=undefined[e] v=29[w] v=undefined[] v=29[e] v=own[we] v=from array[e] v=29[e] v=29[e] none keys=7,a,b,c,d,e,f,g,j,k,m e=29 in=true TTTTTTT!
+44: threw TypeError
+59: v=59[e] v=59[] v=60[wec] v=59[ec] g=function s=undefined[c] g=undefined s=function[e] v=undefined[] v=59[w] v=undefined[] v=59[e] v=own[we] v=from array[] v=59[e] v=59[e] none keys=7,a,c,d,f,j,k e=59 in=true TTTTTTT!
+v=proxied[e]
+has enumerable,get enumerable,has configurable,has value,get value,has writable,has get,has set
+TypeError
+2490
+true
+true
