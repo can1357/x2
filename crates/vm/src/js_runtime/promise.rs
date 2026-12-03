@@ -32,7 +32,7 @@ use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::typeobj::Type;
 use objects::{
-    ErrArg, Exc, Fields, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, Rt, TypeFlags,
+    ErrArg, Exc, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, Rt, TypeFlags,
     attribute, call, descr, instance, mro, repr, typeops,
 };
 
@@ -575,8 +575,9 @@ pub(crate) fn take_unhandled(rt: &Rt, p: Value) -> bool {
 // The state machine.
 // ---------------------------------------------------------------------------------------
 
+#[inline]
 fn bits(rt: &Rt, p: Value) -> i64 {
-    state_word(instance::field(rt, p, P_STATE))
+    state_word(field(rt, p, P_STATE))
 }
 
 /// The trailing fields of a promise, validated once per operation: those of an object
@@ -671,13 +672,25 @@ fn state_word(word: Value) -> i64 {
 }
 
 #[inline]
-fn reaction_fields(rt: &mut Rt, p: Value) -> PyResult<Fields> {
-    rt.fields(p).filter(|f| f.len() >= PROMISE_FIELDS as usize)
+fn reaction_fields(rt: &mut Rt, p: Value) -> PyResult<View> {
+    match View::of(p) {
+        Some(fields) => Ok(fields),
+        None => foreign_reaction_fields(rt, p),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn foreign_reaction_fields(rt: &mut Rt, p: Value) -> PyResult<View> {
+    rt.fields(p)
+        .filter(|f| f.len() >= PROMISE_FIELDS as usize)
+        .map(|f| View { owner: f.owner(), slots: f.as_ptr() })
         .ok_or_else(|| type_error(rt, "incompatible promise receiver"))
 }
 
+#[inline]
 fn set_bits(rt: &Rt, p: Value, word: i64) {
-    instance::set_field(rt, p, P_STATE, small(word));
+    set_field(rt, p, P_STATE, small(word));
 }
 
 /// Whether a value is a JS object for resolution (`then` is looked up only on objects).
