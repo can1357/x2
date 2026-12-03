@@ -1692,6 +1692,14 @@ impl VmThread {
         self.match_key & 0x0f == RECORD
     }
 
+    /// Whether a nested activation holds the JIT engine's recording suspended
+    /// ([`Self::suspend_jit_recording`]): the recording state is then not installed while
+    /// the engine still records.
+    #[inline(always)]
+    pub(crate) const fn jit_recording_suspended(&self) -> bool {
+        self.local.recording_suspended != 0
+    }
+
     /// Suspends the JIT engine's active recording, if any (a `--record` text recording is
     /// left alone), for a nested activation: the normal dispatch state is installed until
     /// [`Self::resume_jit_recording`]. True when it suspended one. Every nested driver

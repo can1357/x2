@@ -3914,12 +3914,16 @@ pub unsafe extern "C" fn try_job_yield<const CALL: bool>(
 #[inline(never)]
 unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd, yielded: Option<(u32, bool)>) -> Ctl {
     let base = st.base;
-    // SAFETY: caller contract: `st.th` is the running thread.
-    let chain = !unsafe { crate::record::recording(st) };
     // SAFETY: caller contract: this job frame's saved driver is still live.
     let driver = unsafe { base.sub(JOB_DRIVER_SLOT).read() };
     // SAFETY: as above.
     let vm = unsafe { VmThread::from_thread(st.th) };
+    // A recording has its dispatch state installed unless a tracing function runs (no
+    // chain either way, below) or a nested activation suspended it: only then is the
+    // engine asked, as `suspend_jit_recording` leaves its common case to one test.
+    let chain = !vm.recording()
+        // SAFETY: caller contract: `st.th` is the running thread.
+        && (!vm.jit_recording_suspended() || !unsafe { crate::record::recording(st) });
     // Whether `run_job_traces` stepped the instruction that leaves this frame: it goes on
     // with the next job itself. The unwinder may run inside a trace's own step.
     let looped = vm.jit_local.job_step.replace(false) || matches!(end, StepEnd::Raised);
