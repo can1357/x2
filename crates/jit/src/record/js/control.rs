@@ -456,12 +456,13 @@ enum Plan {
 
 /// `value` when it is a builtin array iterator whose fields the trace may address: an
 /// instance of the class without inline slots, so field `n` is `IREF n`.
-/// The case of a constant `switch` table that the string `observed` selects, for a guard
-/// of its identity. `None` for the default arm, and in a side trace starting at the switch,
-/// whose parent's identity guard just failed there: that one calls the lookup.
+/// The case of a constant `switch` table that the interned string `observed` selects, for
+/// a guard of its identity (a string built at run time rarely comes back as the same
+/// object). `None` for the default arm, and in a side trace starting at the switch, whose
+/// parent's identity guard just failed there: that one calls the lookup.
 fn string_case(rec: &Recorder, slot: usize, keys: IrRef, observed: Value) -> Option<i64> {
     if !keys.is_const()
-        || Gc::<objects::string::Str>::exact(observed).is_none()
+        || !Gc::<objects::string::Str>::exact(observed).is_some_and(objects::string::is_interned)
         || (rec.side && rec.start.pc == rec.code.at(rec.pc))
     {
         return None;

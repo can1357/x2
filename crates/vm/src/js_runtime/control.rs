@@ -607,10 +607,10 @@ pub fn switch_lookup(value: Value, keys: Gc<Tuple>) -> Value {
         }
         return miss();
     }
-    // A string scrutinee is most often the interned constant of its case label: identity
+    // An interned scrutinee is most often the constant of its case label: identity
     // answers a small table without an ordering comparison.
     if keys.len() <= IDENTITY_SCAN
-        && Gc::<Str>::exact(value).is_some()
+        && Gc::<Str>::exact(value).is_some_and(string::is_interned)
         && let Some(index) = keys.iter().position(|&key| key == value)
     {
         return int_value(index as i64);
