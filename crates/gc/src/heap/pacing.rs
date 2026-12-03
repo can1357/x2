@@ -36,13 +36,18 @@ pub(super) struct Nursery {
     ceiling: usize,
     /// Largest budget consistent with the latest byte-paced minor's measured pause.
     pause_ceiling: usize,
+    /// Bytes the last automatic major left live.
+    live: usize,
+    /// Whether the latest byte-paced minor kept more than half of the young bytes it
+    /// examined: the budget may then pass the ceiling ([`Self::limit`]).
+    surviving: bool,
     promoted_since_major: usize,
     /// Young bytes the automatic minors since the last major examined.
     examined_since_major: usize,
     fieldless_survivors: usize,
     /// Whether recent byte-paced minors had enough fieldless survivors to age them.
     pub(super) age_leaves: bool,
-    /// Consecutive samples that freed at least an eighth of their young bytes.
+    /// Consecutive samples that freed at least half of their young bytes.
     streak: u8,
 }
 
@@ -54,6 +59,8 @@ impl Nursery {
             maximum: maximum.max(minimum),
             ceiling: maximum.min(SMALL_HEAP_CEILING).max(minimum),
             pause_ceiling: maximum.max(minimum),
+            live: 0,
+            surviving: false,
             promoted_since_major: 0,
             examined_since_major: 0,
             fieldless_survivors: 0,
@@ -112,11 +119,19 @@ impl Nursery {
     /// Growth reads byte counts only, so identical runs collect on identical schedules;
     /// the pause can only take budget away.
     pub(super) fn after_minor(&mut self, census: &Census, pause: Duration) {
-        // Hysteresis avoids shrinking on a near-target sample or doubling just because a
-        // pause was slightly under target.
-        self.pause_ceiling = if pause > MINOR_TARGET {
+        let freed = census.freed_bytes;
+        let young = census.promoted_bytes + census.retained_bytes + freed;
+        let surviving = young != 0 && freed < young.div_ceil(2);
+        self.pause_ceiling = if surviving {
+            // A minor that keeps most of what it examines marks the same survivors at any
+            // budget: half the budget would repeat the marking sooner, not shorten it, so a
+            // pause over target only stops the growth.
+            if pause > MINOR_TARGET { self.bytes } else { self.maximum }
+        } else if pause > MINOR_TARGET {
             (self.bytes / 2).max(self.minimum)
         } else if pause > MINOR_TARGET / 2 {
+            // Hysteresis avoids shrinking on a near-target sample or doubling just because
+            // a pause was slightly under target.
             self.bytes
         } else {
             self.maximum
@@ -126,21 +141,26 @@ impl Nursery {
             self.streak = 0;
             return;
         }
-        let freed = census.freed_bytes;
-        let young = census.promoted_bytes + census.retained_bytes + freed;
         if young == 0 {
             return;
         }
-        // Every minor pays its root scan and sweep whatever survives, and mixed survival
-        // can mean premature promotion: both argue for fewer scans. Require actual
-        // garbage; delaying a scan of an almost-live heap won't help.
-        if freed >= young.div_ceil(8) {
-            self.streak += 1;
-            if self.streak == 2 {
-                self.grow();
-            }
-        } else {
-            self.streak = 0;
+        if surviving {
+            // The survivors are marked once whatever the budget, and those that die before
+            // a later minor are then never marked: 50k pending async calls that settle
+            // after the burst took four minors promoting 585k objects, and one promoting
+            // 358k with the budget at the live heap's size.
+            self.surviving = true;
+            self.grow();
+            return;
+        }
+        if self.surviving {
+            self.surviving = false;
+            self.bytes = self.bytes.min(self.ceiling);
+        }
+        // Every minor pays its root scan and sweep whatever survives: fewer scans.
+        self.streak += 1;
+        if self.streak == 2 {
+            self.grow();
         }
     }
 
@@ -174,11 +194,23 @@ impl Nursery {
             .max(live / 4)
             .min(self.maximum)
             .max(self.minimum);
-        self.bytes = self.bytes.min(self.ceiling);
+        self.live = live;
+        self.bytes = self.bytes.min(self.limit());
+    }
+
+    /// The largest budget growth may reach: the ceiling, or while minors keep most of what
+    /// they examine the live heap's size. Such a nursery holds mostly live objects, so it
+    /// adds less garbage to the peak than a quarter of the live heap that mostly dies.
+    fn limit(&self) -> usize {
+        if self.surviving {
+            self.ceiling.max(self.live.min(self.maximum))
+        } else {
+            self.ceiling
+        }
     }
 
     fn grow(&mut self) {
-        self.bytes = self.bytes.saturating_mul(2).min(self.ceiling).min(self.pause_ceiling);
+        self.bytes = self.bytes.saturating_mul(2).min(self.limit()).min(self.pause_ceiling);
         self.streak = 0;
     }
 }
@@ -296,9 +328,6 @@ mod tests {
         let mut nursery = adaptive();
         sample(&mut nursery, 25, 0, 75);
         assert_eq!(nursery.bytes, DEFAULT_BUDGET);
-        sample(&mut nursery, 100, 0, 0);
-        sample(&mut nursery, 25, 0, 75);
-        assert_eq!(nursery.bytes, DEFAULT_BUDGET, "streak was interrupted");
         sample(&mut nursery, 25, 0, 75);
         assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
         for _ in 0..12 {
@@ -308,21 +337,24 @@ mod tests {
     }
 
     #[test]
-    fn an_eighth_of_garbage_grows_but_near_total_survival_alone_does_not() {
-        let mut nursery = adaptive();
-        for _ in 0..4 {
+    fn mostly_surviving_minors_double_the_budget_up_to_the_live_heap_and_fall_back() {
+        let mut nursery = Nursery::new(DEFAULT_BUDGET, DEFAULT_MAX_BUDGET);
+        nursery.set_ceiling(32 << 20, 0);
+        sample(&mut nursery, 51, 0, 49);
+        assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET, "at once");
+        for _ in 0..8 {
             sample(&mut nursery, 100, 0, 0);
         }
-        assert_eq!(nursery.bytes, DEFAULT_BUDGET);
-        sample(&mut nursery, 88, 0, 12);
-        sample(&mut nursery, 88, 0, 12);
-        assert_eq!(nursery.bytes, DEFAULT_BUDGET, "less than an eighth died");
-        sample(&mut nursery, 87, 0, 13);
-        sample(&mut nursery, 87, 0, 13);
-        assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
-        sample(&mut nursery, 0, 0, 100);
+        assert_eq!(nursery.bytes, 32 << 20, "the live heap, past the 8 MiB ceiling");
+        let census = Census { promoted_bytes: 75, freed_bytes: 25, ..Census::default() };
+        nursery.after_minor(&census, super::MINOR_TARGET * 2);
+        assert_eq!(nursery.bytes, 32 << 20, "half the budget would mark the same sooner");
+        nursery.set_ceiling(16 << 20, 0);
+        assert_eq!(nursery.bytes, 16 << 20, "the live heap shrank");
+        sample(&mut nursery, 50, 0, 50);
+        assert_eq!(nursery.bytes, super::SMALL_HEAP_CEILING, "half died: back to the ceiling");
         sample(&mut nursery, 0, 10, 90);
-        assert_eq!(nursery.bytes, 4 * DEFAULT_BUDGET, "few survivors still pay the scan and sweep");
+        assert_eq!(nursery.bytes, super::SMALL_HEAP_CEILING, "few survivors cannot pass it");
     }
 
     #[test]
@@ -348,20 +380,20 @@ mod tests {
     #[test]
     fn majors_only_grow_on_substantial_old_deaths_since_the_previous_major() {
         let mut nursery = adaptive();
-        sample(&mut nursery, DEFAULT_BUDGET - 1, 0, 0);
+        nursery.note_promotions(DEFAULT_BUDGET - 1);
         major_sample(&mut nursery, DEFAULT_BUDGET);
         assert_eq!(nursery.bytes, DEFAULT_BUDGET, "too few promotions");
-        sample(&mut nursery, DEFAULT_BUDGET, 0, 0);
+        nursery.note_promotions(DEFAULT_BUDGET);
         nursery.after_major(None);
         major_sample(&mut nursery, DEFAULT_BUDGET);
         assert_eq!(
             nursery.bytes, DEFAULT_BUDGET,
             "forced sweep reset the sample"
         );
-        sample(&mut nursery, DEFAULT_BUDGET, 0, 0);
+        nursery.note_promotions(DEFAULT_BUDGET);
         major_sample(&mut nursery, DEFAULT_BUDGET / 2 - 1);
         assert_eq!(nursery.bytes, DEFAULT_BUDGET, "mostly retained promotions");
-        sample(&mut nursery, DEFAULT_BUDGET, 0, 0);
+        nursery.note_promotions(DEFAULT_BUDGET);
         major_sample(&mut nursery, DEFAULT_BUDGET / 2);
         assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
     }

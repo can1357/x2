@@ -431,9 +431,15 @@ An automatic collection step runs on the allocation slow path when a trigger is 
 budget (heap plus external bytes, as the nursery trigger counts them) contributes a sample,
 and only if heap allocations already filled at least half the budget and the pending
 allocation is smaller than the budget.
-The budget doubles after two consecutive samples freeing at least an eighth of young bytes,
-whatever survives: every minor pays its root scan and sweep even when most objects die
-young, and mixed survival can mean premature promotion. Growth reads byte counts only, so
+The budget doubles after two consecutive samples that freed at least half of the young bytes
+they examined: every minor pays its root scan and sweep even when most objects die young.
+A sample that kept more than half doubles it at once, and while such samples last the
+budget may pass the ceiling, up to the live bytes the last automatic major left (never past
+`max_budget_bytes`): the survivors are marked once whatever the budget, the ones that die
+before a later minor are then never marked, and a nursery that mostly survives adds little
+garbage to the peak. The first sample that frees half returns the budget to the ceiling.
+On pi's event fan-out (50k pending async calls that settle after the burst) four minors
+promoting 585k objects became one promoting about 358k. Growth reads byte counts only, so
 identical runs grow the nursery at the same collections. Until Dec 3 a sample that promoted
 less than an eighth counted only when the minor took at least one sixteenth of the time
 since the preceding collection. Allocation-heavy programs sat on that threshold (deltablue:
@@ -445,10 +451,12 @@ instructions −0.2% geomean and none above +0.3%, list_comprehension −3.9%, d
 json_encode −2.1% with about a third of the minors (550 → 185); peak footprint +2 to +4 MiB
 on twelve programs whose budget now reaches the ceiling; five runs of binary_trees in one
 process +5.0% (3667 → 3850 M instructions). A sampled pause longer than 12 ms instead halves the
-budget (never below its minimum); a sample over 6 ms disallows growth, even on old
-deaths at the next major, until a shorter sample. Near-total survival alone does not grow it.
-Low survival does not shrink it: only a long pause or a lower ceiling after a major takes
-budget away. An automatic
+budget (never below its minimum); a sample over 6 ms
+disallows growth, even on old deaths at the next major, until a shorter sample. A sample
+that kept more than half of its young bytes is exempt from both: half the budget would
+repeat the same marking sooner, not shorten it, so only a pause over 12 ms stops its growth.
+Low survival does not shrink a budget at or under the ceiling: only a long pause, a lower
+ceiling after a major, or the end of mostly surviving samples takes budget away. An automatic
 major also doubles the budget when automatic minors promoted at least one current nursery
 since the last major and the sweep frees at least half that many bytes of old objects.
 This promotion counter includes intervals triggered partly by external allocations:
