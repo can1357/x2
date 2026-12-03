@@ -27,10 +27,10 @@ const START: usize = 1 << 20;
 enum M {
     Mov(Reg, Reg),
     Const(Reg, u64),
-    SpillLoad(Reg, u8),
-    SpillStore(Reg, u8),
-    SpillCopy(u8, u8),
-    SpillZero(u8),
+    SpillLoad(Reg, u16),
+    SpillStore(Reg, u16),
+    SpillCopy(u16, u16),
+    SpillZero(u16),
     Call(usize),
     Op {
         r: IrRef,
@@ -137,15 +137,15 @@ impl Backend for Mock {
         cx.be.code.push(M::Const(dst, raw));
     }
 
-    fn spill_load(cx: &mut Asm<'_, Self>, dst: Reg, slot: u8) {
+    fn spill_load(cx: &mut Asm<'_, Self>, dst: Reg, slot: u16) {
         cx.be.code.push(M::SpillLoad(dst, slot));
     }
 
-    fn spill_store(cx: &mut Asm<'_, Self>, src: Reg, slot: u8) {
+    fn spill_store(cx: &mut Asm<'_, Self>, src: Reg, slot: u16) {
         cx.be.code.push(M::SpillStore(src, slot));
     }
 
-    fn spill_copy(cx: &mut Asm<'_, Self>, to: u8, from: u8) {
+    fn spill_copy(cx: &mut Asm<'_, Self>, to: u16, from: u16) {
         cx.be.code.push(M::SpillCopy(to, from));
     }
 
@@ -198,7 +198,7 @@ impl Backend for Mock {
         write_back(cx, &stores)
     }
 
-    fn clear_roots(cx: &mut Asm<'_, Self>, regs: RegSet, slots: &[u8]) {
+    fn clear_roots(cx: &mut Asm<'_, Self>, regs: RegSet, slots: &[u16]) {
         for reg in regs.iter() {
             cx.be.code.push(M::Const(reg, 0));
         }
