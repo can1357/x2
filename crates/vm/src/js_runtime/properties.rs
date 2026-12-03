@@ -259,6 +259,16 @@ fn slot_halves(raw: Value) -> (Value, Value) {
     }
 }
 
+/// The value word of the string `key` of `target` as stored: an accessor's halves when its
+/// descriptor is the bare attributes ([`slot_accessor`]), which ordinary reads of the entry
+/// show as `undefined` (`dict::slot_word`).
+#[inline]
+fn slot_word(rt: &Rt, target: Gc<Dict>, key: Value) -> Option<Value> {
+    let index = u32::try_from(dict::find_fast(rt, target, key)??).ok()?;
+    // SAFETY: the probe just found this live entry.
+    Some(unsafe { dict::slot_word(target, index) })
+}
+
 /// Whether the descriptor `info` is the attributes of an accessor whose halves are in the
 /// entry's own value word ([`slot_halves`]).
 #[inline(always)]
@@ -701,10 +711,10 @@ pub fn own_getter(rt: &Rt, object: Value, key: Value) -> Option<Value> {
     }
     let data = dict::metadata(target)?;
     let info = dict::lookup_fast(rt, data, key)??;
-    let raw = dict::lookup_fast(rt, target, key)??;
     if slot_accessor(info) {
-        return Some(slot_halves(raw).0);
+        return Some(slot_halves(slot_word(rt, target, key)?).0);
     }
+    dict::lookup_fast(rt, target, key)??;
     let fields = Gc::<Tuple>::exact(info)?;
     if tuple::item(fields, 0).as_int() as u32 & (ACCESSOR | LAZY) != ACCESSOR {
         return None;
@@ -753,7 +763,7 @@ pub fn shared_slot(rt: &Rt, object: Value, key: Value) -> Option<SharedSlot> {
     let word = match info {
         Some(info) if slot_accessor(info) => {
             // SAFETY: the probe just found this live entry.
-            let raw = unsafe { dict::value_at(target, index) };
+            let raw = unsafe { dict::slot_word(target, index) };
             match Gc::<Tuple>::exact(raw) {
                 Some(pair) if tuple::len(pair) == 2 => SharedWord::Pair,
                 _ => {
@@ -897,7 +907,7 @@ pub fn getter_proof(rt: &Rt, target: Gc<Dict>, key: Value) -> Option<GetterProof
     }
     let position = u8::try_from(dict::find_fast(rt, data, key)??).ok()?;
     let proof = GetterProof { shape, position };
-    proof.getter(target, || dict::lookup_fast(rt, target, key).flatten()).is_some().then_some(proof)
+    proof.getter(target, || slot_word(rt, target, key)).is_some().then_some(proof)
 }
 
 /// Whether the present key `key` of JS storage `target` may be an accessor, whose raw entry
@@ -1133,7 +1143,7 @@ fn described(rt: &mut Rt, target: Gc<Dict>, key: Value) -> PyResult<Option<Prope
         if info.is_int() {
             property.flags = info.as_int() as u32;
             if slot_accessor(info) {
-                (property.getter, property.setter) = slot_halves(value);
+                (property.getter, property.setter) = slot_word(rt, target, key).map_or((value, Value::UNDEFINED), slot_halves);
                 property.value = Value::UNDEFINED;
             }
         } else if let Some(fields) = Gc::<Tuple>::exact(info) {

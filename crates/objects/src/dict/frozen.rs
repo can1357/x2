@@ -37,6 +37,9 @@ pub struct FrozenDict {
     pub(super) transition_from: Cell<u16>,
     /// Low hash bits of exact string keys, set once when sealing a literal template.
     pub(super) key_filter: Cell<u16>,
+    /// On the accessor form of a template only: bit `i` set when entry `i` (below 64) is an
+    /// accessor, whose value word in a receiver holds its halves, not a value.
+    pub(super) accessor_entries: Cell<u64>,
 }
 
 // SAFETY: C layout with the dict (header first) at offset zero; zero cells are valid (an

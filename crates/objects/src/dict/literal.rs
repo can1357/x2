@@ -689,6 +689,7 @@ pub fn share_accessors(rt: &mut Rt, dict: Gc<Dict>, slots: &[usize], info: Value
             }
             twin.key_filter.set(plain.key_filter.get());
             twin.literal_flags.set(plain.literal_flags.get() & INTERNED_KEYS);
+            twin.accessor_entries.set(mask[0]);
             table.embedded().metadata.set(Gc::<Dict>::exact(roots[0]));
             // Names every receiver's layout (`super::shared_layout_version`).
             table.keys_version.set(rt.new_type_version());
@@ -895,6 +896,8 @@ fn accessor_twin(
         }
         twin.key_filter.set(source.key_filter.get() | key_bit(string::hash(rt, name)));
         twin.literal_flags.set(source.literal_flags.get() & INTERNED_KEYS | BUFFERED_RECEIVERS);
+        // At most `MAX_JS_SHAPE_KEYS` entries: every accessor has its bit.
+        twin.accessor_entries.set(source.accessor_entries.get() | 1 << slot);
         table.embedded().metadata.set(Gc::<Dict>::exact(roots[0]));
         // Names every receiver's layout (`super::shared_layout_version`).
         table.keys_version.set(rt.new_type_version());
@@ -904,17 +907,53 @@ fn accessor_twin(
     })
 }
 
+/// Whether entry `index` of the accessor form `owner` is an accessor: every key its
+/// descriptors name is one.
+#[inline]
+pub(super) fn accessor_entry(owner: &Dict, index: usize) -> bool {
+    // SAFETY: an accessor form is a `FrozenDict`, which starts with its `Dict`.
+    let form = unsafe { &*ptr::from_ref(owner).cast::<FrozenDict>() };
+    if index < 64 {
+        return form.accessor_entries.get() >> index & 1 != 0;
+    }
+    let key = owner.embedded().entries.get().wrapping_add(index * 2);
+    // SAFETY: a live dense entry of the template; its descriptors are exact string keyed.
+    let key = unsafe { key.read() };
+    owner.embedded().metadata.get().is_some_and(|described| {
+        Gc::<Str>::exact(key).is_some_and(|key| super::str_entry(described, key).is_some())
+    })
+}
+
+/// The private descriptors of `dict`, a receiver sharing its accessor form's: the form's
+/// layout, each accessor described by the tuple `(attributes, getter, setter)` the
+/// JavaScript runtime keeps in a table of an object's own (`undefined` for an absent
+/// half), its halves taken from the receiver's value word.
+pub(super) fn private_descriptors(rt: &mut Rt, dict: Gc<Dict>) -> PyResult<Value> {
+    let shared = dict.attached_metadata().expect("shared descriptor table");
+    let layout = Gc::<FrozenDict>::downcast(shared.literal_owner()).expect("descriptor literal owner");
+    let count = shared.used();
+    abi::rooted(rt, count, |rt, roots| {
+        for index in 0..count {
+            let entry = shared.entry_unhashed(index);
+            let name = Gc::<Str>::exact(entry.key).expect("described string key");
+            let at = super::str_entry(dict, name).expect("a described key of the layout");
+            // SAFETY: a live entry of the receiver.
+            let word = unsafe { dict.string_values().add(at).read() };
+            let (getter, setter) = match Gc::<tuple::Tuple>::exact(word) {
+                Some(pair) if tuple::len(pair) == 2 => (tuple::item(pair, 0), tuple::item(pair, 1)),
+                _ => (word, Value::UNDEFINED),
+            };
+            let described = tuple::from_slice(rt, &[entry.value, getter, setter])?;
+            roots.set(index, described);
+        }
+        // SAFETY: the rooted slots are stable and hold `count` initialized values.
+        unsafe { from_literal_window(rt, layout, roots.as_ptr(), count) }
+    })
+}
+
 /// Whether every receiver of the accessor form `owner` keeps its value words inline.
 pub(super) fn inline_receivers(owner: Gc<FrozenDict>) -> bool {
     owner.literal_flags.get() & BUFFERED_RECEIVERS == 0
-}
-
-/// A new compact literal with the keys, layout and values of the compact literal `source`.
-pub(super) fn copy_literal(rt: &mut Rt, source: Gc<Dict>) -> PyResult<Value> {
-    debug_assert!(source.inline());
-    let owner = Gc::<FrozenDict>::downcast(source.literal_owner()).expect("inline literal owner");
-    // SAFETY: the caller keeps `source` reachable; its live values never move.
-    unsafe { from_literal_window(rt, owner, source.string_values(), source.used()) }
 }
 
 /// Inline receivers with a spare word. A watched/lazy or JIT-dependent dict takes the

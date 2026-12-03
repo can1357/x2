@@ -380,8 +380,10 @@ fn literal_shapes_do_not_bypass_watchers_or_lazy_values() {
         assert!(super::shared_layout_owner(shared).is_some());
         assert!(!super::define_accessor(rt, shared, key, i(11), lazy).unwrap());
         if raw {
+            // The leaf stores decline a shared layout's receiver whatever the value: a store
+            // over an accessor entry or of a lazy import first gives it its own table.
             // SAFETY: an immediate value needs no barrier.
-            assert!(unsafe { super::store_first_unwatched(shared, key, i(5)) });
+            assert!(!unsafe { super::store_first_unwatched(shared, key, i(5)) });
             assert!(super::shared_layout_owner(shared).is_some());
             assert!(!super::store_first(rt, shared, key, lazy));
             rt.barrier(shared);
@@ -392,7 +394,8 @@ fn literal_shapes_do_not_bypass_watchers_or_lazy_values() {
         setitem(rt, shared, key, lazy).unwrap();
         assert!(super::shared_layout_owner(shared).is_none() && !super::metadata_shared(shared));
         assert_eq!(lookup(rt, shared, key).unwrap(), Some(lazy));
-        assert_eq!(lookup(rt, super::metadata(shared).unwrap(), key).unwrap(), Some(i(11)));
+        let described = lookup(rt, super::metadata(shared).unwrap(), key).unwrap().and_then(Gc::<crate::tuple::Tuple>::exact).expect("descriptor");
+        assert_eq!(crate::tuple::item(described, 0), i(11));
     }
 
     let leaf = literal(rt, template, &[i(2)]);
@@ -960,6 +963,12 @@ fn defined_accessors_share_one_form_per_transition() {
         roots.set(0, literal_template(rt, [base, extra].into_iter()).unwrap());
         roots.set(1, literal_template(rt, [base, total, extra].into_iter()).unwrap());
         let (info, hidden) = (i(11), i(8));
+        // An accessor's word as stored; every ordinary read of the entry shows `undefined`.
+        let word = |dict: Gc<Dict>, key: Value| {
+            let index = str_entry_index(dict, Gc::exact(key).unwrap()).expect("entry");
+            // SAFETY: the probe just found this live entry.
+            unsafe { super::slot_word(dict, index) }
+        };
         let make = |rt: &mut Rt, roots: &mut abi::RootSlots<'_>, slot: usize, wide: bool| {
             let object = if wide {
                 literal(rt, Gc::downcast(roots[1]).unwrap(), &[i(1), i(0), i(2)])
@@ -981,13 +990,14 @@ fn defined_accessors_share_one_form_per_transition() {
         assert_eq!(a.mode.get(), super::SHARED_ACCESSOR_MODE | super::MODE_BUFFERED_VALUES);
         assert_eq!((a.shape.get(), keys_version(rt, a)), (0, 0));
         assert_eq!((len(a), str_entry_index(a, Gc::exact(total).unwrap())), (3, Some(2)));
-        assert_eq!(lookup(rt, a, total).unwrap(), Some(i(70)));
-        assert_eq!(lookup(rt, b, total).unwrap(), Some(i(71)));
+        assert_eq!((word(a, total), word(b, total)), (i(70), i(71)));
+        assert_eq!(lookup(rt, a, total).unwrap(), Some(Value::UNDEFINED));
+        assert_eq!(super::next_item(a, &mut 2), Some((total, Value::UNDEFINED)));
         assert_eq!(lookup(rt, b, extra).unwrap(), Some(i(2)));
         assert_eq!(lookup(rt, metadata(a).unwrap(), total).unwrap(), Some(info));
         // The same attributes again keep the form and replace the word.
         assert!(define_accessor(rt, a, total, info, i(72)).unwrap());
-        assert_eq!((shared_layout_version(a), lookup(rt, a, total).unwrap()), (shared, Some(i(72))));
+        assert_eq!((shared_layout_version(a), word(a, total)), (shared, i(72)));
         // Other attributes, and a second accessor, are other forms; both orders differ.
         let c = make(rt, roots, 4, false);
         assert!(define_accessor(rt, c, total, hidden, i(73)).unwrap());
@@ -1000,7 +1010,7 @@ fn defined_accessors_share_one_form_per_transition() {
         assert!(define_accessor(rt, d, other, info, i(76)).unwrap());
         assert!(define_accessor(rt, d, total, info, i(77)).unwrap());
         assert_ne!(shared_layout_version(d), shared_layout_version(a));
-        assert_eq!((len(d), lookup(rt, d, total).unwrap(), lookup(rt, d, other).unwrap()), (4, Some(i(77)), Some(i(76))));
+        assert_eq!((len(d), word(d, total), word(d, other)), (4, i(77), i(76)));
         // An existing data key converts in place, inline.
         let e = make(rt, roots, 6, true);
         let f = make(rt, roots, 7, true);
@@ -1008,21 +1018,23 @@ fn defined_accessors_share_one_form_per_transition() {
         assert!(define_accessor(rt, f, total, info, i(79)).unwrap());
         assert_eq!(shared_layout_version(e), shared_layout_version(f));
         assert_eq!(str_entry_index(e, Gc::exact(total).unwrap()), Some(1));
-        assert_eq!((lookup(rt, e, total).unwrap(), lookup(rt, e, extra).unwrap()), (Some(i(78)), Some(i(2))));
+        assert_eq!((word(e, total), lookup(rt, e, extra).unwrap()), (i(78), Some(i(2))));
         rt.collect();
         rt.heap().verify().expect("heap");
         // A key change privatizes one object; its sibling and the next object stay shared.
         delitem(rt, a, base).unwrap();
         assert!(!metadata_shared(a) && shared_layout_version(a) == 0);
-        assert_eq!(lookup(rt, metadata(a).unwrap(), other).unwrap(), Some(info));
-        assert_eq!((lookup(rt, a, total).unwrap(), lookup(rt, a, other).unwrap()), (Some(i(72)), Some(i(74))));
+        // Its accessors' halves moved to its own descriptors: `(attributes, getter, setter)`.
+        let described = lookup(rt, metadata(a).unwrap(), other).unwrap().and_then(Gc::<crate::tuple::Tuple>::exact).expect("descriptor");
+        assert_eq!(crate::tuple::as_slice(&described), [info, i(74), Value::UNDEFINED]);
+        assert_eq!((lookup(rt, a, total).unwrap(), lookup(rt, a, other).unwrap()), (Some(Value::UNDEFINED), Some(Value::UNDEFINED)));
         assert!(!define_accessor(rt, a, extra, info, i(80)).unwrap());
         assert!(metadata_shared(b) && lookup(rt, b, base).unwrap() == Some(i(1)));
         // The site's later literals have room: the same form, its word inline.
         let g = make(rt, roots, 8, false);
         assert!(define_accessor(rt, g, total, info, i(81)).unwrap());
         assert_eq!((shared_layout_version(g), g.mode.get()), (shared, super::SHARED_ACCESSOR_MODE));
-        assert_eq!((lookup(rt, g, total).unwrap(), lookup(rt, g, extra).unwrap()), (Some(i(81)), Some(i(2))));
+        assert_eq!((word(g, total), lookup(rt, g, extra).unwrap()), (i(81), Some(i(2))));
         // A literal's accessor form has inline receivers only; a defined one's may have
         // either storage, and says so to the readers that pick the load.
         let owner_of = |dict| super::shared_layout_owner(dict).expect("shared layout");
@@ -1032,7 +1044,7 @@ fn defined_accessors_share_one_form_per_transition() {
         assert!(super::shared_layout_inline(owner_of(written)));
         assert!(define_accessor(rt, written, other, info, i(83)).unwrap());
         assert!(!super::shared_layout_inline(owner_of(written)));
-        assert_eq!(lookup(rt, written, other).unwrap(), Some(i(83)));
+        assert_eq!(word(written, other), i(83));
         // A computed spelling of the key takes the same edge.
         let spelled = string::from_str(rt, "total").unwrap();
         roots.set(9, spelled);
@@ -1053,8 +1065,16 @@ fn defined_accessors_share_one_form_per_transition() {
         assert_eq!(lookup(rt, wide, extra).unwrap(), Some(i(2)));
         rt.collect();
         rt.heap().verify().expect("heap");
-        assert_eq!(lookup(rt, h, total).unwrap(), Some(i(82)));
-        assert_eq!(lookup(rt, d, other).unwrap(), Some(i(76)));
+        assert_eq!((word(h, total), word(d, other)), (i(82), i(76)));
+        // A store by a raw writer over an accessor's entry leaves the accessor described and
+        // the entry an ordinary word; a copy holds no halves.
+        let copied = Gc::<Dict>::exact(super::copy(rt, h).unwrap()).unwrap();
+        assert_eq!((lookup(rt, copied, total).unwrap(), metadata(copied).is_none()), (Some(Value::UNDEFINED), true));
+        setitem(rt, h, total, i(5)).unwrap();
+        assert!(!metadata_shared(h));
+        assert_eq!(lookup(rt, h, total).unwrap(), Some(i(5)));
+        let described = lookup(rt, metadata(h).unwrap(), total).unwrap().and_then(Gc::<crate::tuple::Tuple>::exact).expect("descriptor");
+        assert_eq!(crate::tuple::as_slice(&described), [info, i(82), Value::UNDEFINED]);
     });
 }
 

@@ -712,7 +712,17 @@ impl Dict {
     /// ([`own_metadata`]).
     #[inline(always)]
     const fn shares_metadata(&self) -> bool {
-        self.mode.get() & MODE_METADATA != 0 && self.inline()
+        // One compare: every entry read asks.
+        self.mode.get() & (MODE_METADATA | MODE_INLINE | MODE_DETACHED) == MODE_METADATA | MODE_INLINE
+    }
+
+    /// Whether the value word of entry `index` holds an accessor's halves rather than a
+    /// value: an accessor entry of a receiver sharing its template's descriptors. Every
+    /// reader of entries shows `undefined` for it, as a table of the object's own holds;
+    /// the JavaScript runtime reads the word itself ([`slot_word`]).
+    #[inline(always)]
+    fn holds_halves(&self, index: usize) -> bool {
+        self.shares_metadata() && literal::accessor_entry(self.key_table(), index)
     }
 
     /// Metadata for lookup and iteration, independent of who owns the value words.
@@ -917,7 +927,11 @@ impl Dict {
                 Entry {
                     hash: 0,
                     key: self.key_table().embedded().entries.get().add(index * 2).read(),
-                    value: self.string_values().add(index).read(),
+                    value: if self.mode.get() & MODE_METADATA != 0 {
+                        shared_entry_value(Gc::from_header(NonNull::from(&self.header)), index)
+                    } else {
+                        self.string_values().add(index).read()
+                    },
                 }
             };
         }
@@ -1203,10 +1217,11 @@ fn clone_table(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> PyResult<()> 
     }
     if target.shares_metadata() {
         // Materializing an accessor literal: the template's descriptor table describes its
-        // other receivers too, so this one leaves with a copy it may edit.
+        // other receivers too, so this one leaves with a copy it may edit, in which each
+        // accessor's halves move from its value word to its descriptor: a table of an
+        // object's own holds `undefined` for an accessor, as every raw reader expects.
         debug_assert!(core::ptr::eq(target.as_ptr(), source.as_ptr()));
-        let shared = target.attached_metadata().expect("shared descriptor table");
-        let copy = literal::copy_literal(rt, shared)?;
+        let copy = literal::private_descriptors(rt, target)?;
         return abi::rooted(rt, 1, |rt, roots| {
             roots.set(0, copy);
             clone_entries(rt, target, target)?;
@@ -1238,10 +1253,12 @@ fn clone_entries(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> PyResult<()
             flags + slots * width,
         );
         if source.inline() {
+            let shared = source.shares_metadata();
             for i in 0..count {
                 let pair = entries.as_ptr().add(i * 2);
                 pair.write(keys.entries().add(i * 2).read());
-                pair.add(1).write(source.entries().add(i).read());
+                let word = source.entries().add(i).read();
+                pair.add(1).write(if shared && literal::accessor_entry(keys, i) { Value::UNDEFINED } else { word });
             }
         } else {
             core::ptr::copy_nonoverlapping(source.entries(), entries.as_ptr(), count * words);
@@ -2263,10 +2280,36 @@ fn locate_str(dict: Gc<Dict>, key: Gc<Str>, hash: i64) -> Location {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn entry_value(dict: Gc<Dict>, index: usize) -> Value {
+    if dict.shares_metadata() {
+        return shared_entry_value(dict, index);
+    }
     // SAFETY: callers supply a live entry index obtained from a validated lookup/cache.
     unsafe { dict.value_ptr(index).read() }
+}
+
+/// [`entry_value`] of a receiver sharing its template's descriptors: `undefined` for an
+/// accessor entry, whose word holds its halves ([`Dict::holds_halves`]).
+#[inline(never)]
+fn shared_entry_value(dict: Gc<Dict>, index: usize) -> Value {
+    if literal::accessor_entry(dict.key_table(), index) {
+        return Value::UNDEFINED;
+    }
+    // SAFETY: a live entry of an inline receiver, which has one value word for each.
+    unsafe { dict.string_values().add(index).read() }
+}
+
+/// The value word of entry `index` as it is stored: for an accessor entry of a receiver
+/// sharing its template's descriptors ([`metadata_shared`]) the accessor's halves, which
+/// [`value_at`] and every other reader of entries replace with `undefined`.
+///
+/// # Safety
+/// As [`value_at`].
+#[inline(always)]
+pub unsafe fn slot_word(dict: Gc<Dict>, index: u32) -> Value {
+    // SAFETY: the caller's.
+    unsafe { dict.value_ptr(index as usize).read() }
 }
 
 /// Records a new heap edge at a dict's physical entry index, including compiled stores.
@@ -2649,6 +2692,26 @@ pub fn identical_entry(dict: Gc<Dict>, index: u32, name: Value) -> Option<Value>
     }
     let entry = dict.entry_unhashed(index);
     (entry.key == name).then_some(entry.value)
+}
+
+/// [`identical_entry`] giving the value word as it is stored ([`slot_word`]): for a caller
+/// that knows from the dict's descriptors what the entry is.
+#[inline]
+pub fn identical_word(dict: Gc<Dict>, index: u32, name: Value) -> Option<Value> {
+    let at = index as usize;
+    if at >= dict.entries_len() {
+        return None;
+    }
+    if !dict.inline() {
+        // Only a receiver with shared keys shows another value than its word.
+        let entry = dict.entry_unhashed(at);
+        return (entry.key == name).then_some(entry.value);
+    }
+    // SAFETY: an initialized dense entry of the template, and the receiver's word for it.
+    unsafe {
+        let key = dict.key_table().embedded().entries.get().add(at * 2).read();
+        (key == name).then(|| dict.string_values().add(at).read())
+    }
 }
 
 /// Replaces a guarded entry without a GC write barrier or lazy-import invalidation.
@@ -3115,8 +3178,9 @@ pub fn store_first(rt: &Rt, dict: Gc<Dict>, key: Value, value: Value) -> bool {
     if dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 {
         return false;
     }
-    if dict.shares_metadata() && crate::runtime::is_lazy_import(value) {
-        // The receiver leaves its shared layout first, which allocates ([`replace_value`]).
+    if dict.shares_metadata() {
+        // A lazy import or a store over an accessor entry first gives the receiver its own
+        // table, which allocates ([`replace_value`]).
         return false;
     }
     let Some(Some(index)) = first_entry::<true>(dict, key) else {
@@ -3139,7 +3203,7 @@ pub unsafe fn store_first_unwatched(dict: Gc<Dict>, key: Value, value: Value) ->
         return false;
     }
     let lazy = crate::runtime::is_lazy_import(value);
-    if lazy && (dict.mode.get() & MODE_JIT != 0 || dict.shape.projected() || dict.shares_metadata()) {
+    if dict.shares_metadata() || (lazy && (dict.mode.get() & MODE_JIT != 0 || dict.shape.projected())) {
         // The keys version change must reach the JIT, which needs the runtime, as does a
         // receiver leaving its shared layout ([`replace_value`]).
         return false;
@@ -3512,10 +3576,12 @@ fn replace_value(
         cold_path();
         notify(rt, dict, DictEvent::Modified, key, value);
     }
-    if dict.shares_metadata() && crate::runtime::is_lazy_import(value) {
+    if dict.shares_metadata() && (crate::runtime::is_lazy_import(value) || dict.holds_halves(index)) {
         // Readers find a shared layout's receiver by its mode and owner alone
-        // ([`shared_layout_owner`]): one that takes a lazy import leaves the layout first.
-        // Its entries keep their indices.
+        // ([`shared_layout_owner`]): one that takes a lazy import leaves the layout first,
+        // and so does one whose accessor entry is stored to (a Python `d[key] = value`, a
+        // redefinition as data), which moves the halves to its own descriptors and leaves
+        // the entry an ordinary word. Its entries keep their indices.
         cold_path();
         own_metadata(rt, dict)?;
     }

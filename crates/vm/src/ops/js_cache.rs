@@ -627,7 +627,8 @@ fn dict_data_value(rt: &Rt, object: Value, index: u32, name: Value, proof: js_ru
 /// [`dict_data_value`] on the receiver's storage.
 #[inline(always)]
 fn dict_data_at(rt: &Rt, map: Gc<Dict>, index: u32, name: Value, proof: js_runtime::DataProof) -> Option<Value> {
-    let value = dict::identical_entry(map, index, name)?;
+    // The proof makes the entry data: its word is its value.
+    let value = dict::identical_word(map, index, name)?;
     (proof.holds(map) && !rt.is_lazy_import(value)).then_some(value)
 }
 
@@ -702,8 +703,8 @@ fn dict_getter(rt: &Rt, object: Value, index: u32, name: Value, proof: js_runtim
 /// [`dict_getter`] on the receiver's storage.
 #[inline(always)]
 fn dict_getter_at(map: Gc<Dict>, index: u32, name: Value, proof: js_runtime::GetterProof) -> Option<Value> {
-    let raw = dict::identical_entry(map, index, name)?;
-    proof.getter(map, || Some(raw))
+    let word = dict::identical_word(map, index, name)?;
+    proof.getter(map, || Some(word))
 }
 
 /// [`Plan::ProtoData`] or [`Plan::ProtoGetter`] for a named read of `object` that its
@@ -724,7 +725,8 @@ fn proto_described(rt: &Rt, object: Value, name: Value) -> Option<Plan> {
 #[inline(always)]
 fn proto_data_value(rt: &Rt, object: Value, index: u32, name: Value, proof: js_runtime::DataProof) -> Option<Value> {
     let holder = js_runtime::proto_holder(rt, object, name)?;
-    let value = dict::identical_entry(holder, index, name)?;
+    // The proof makes the entry data: its word is its value.
+    let value = dict::identical_word(holder, index, name)?;
     (proof.holds(holder) && !rt.is_lazy_import(value)).then_some(value)
 }
 
@@ -733,8 +735,8 @@ fn proto_data_value(rt: &Rt, object: Value, index: u32, name: Value, proof: js_r
 #[inline(always)]
 fn proto_getter(rt: &Rt, object: Value, index: u32, name: Value, proof: js_runtime::GetterProof) -> Option<Value> {
     let holder = js_runtime::proto_holder(rt, object, name)?;
-    let raw = dict::identical_entry(holder, index, name)?;
-    proof.getter(holder, || Some(raw))
+    let word = dict::identical_word(holder, index, name)?;
+    proof.getter(holder, || Some(word))
 }
 
 /// [`Plan::ProtoGetter`]'s entry index and proof for a named read of `object`, packed for
