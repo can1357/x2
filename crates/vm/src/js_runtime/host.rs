@@ -48,7 +48,7 @@ use objects::tuple::{self, Tuple};
 use objects::typeobj::Type;
 use objects::weakref::{self, WeakKind, WeakRef};
 use objects::{
-    BuiltinType, ErrArg, Exc, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, Rt, TypeFlags,
+    BuiltinType, ErrArg, Exc, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, Rt, SigEffects, TypeFlags,
     attribute, call, descr, instance, mro, string, typeops,
 };
 
@@ -2340,11 +2340,17 @@ pub(super) fn promisified_timer(def: &MethodDef) -> Option<&'static str> {
         .map(|timer| timer.name)
 }
 
+const ASYNC_FRAME_READ: SigEffects = SigEffects::READS.union(SigEffects::WRITES);
+const ASYNC_FRAME_WRITE: SigEffects = ASYNC_FRAME_READ.union(SigEffects::ALLOCATES).union(SigEffects::THROWS);
+
 static LOOP_FUNCTIONS: &[MethodDef] = &[
     QUEUE_MICROTASK,
     function("nextTick", next_tick),
-    function("getAsyncFrame", get_async_frame),
-    function("setAsyncFrame", set_async_frame),
+    // Leaves (they read and replace one host slot; the first call of a thread may allocate
+    // its host), so a trace that inlined `AsyncLocalStorage.run` calls them directly. Both
+    // declare the write: a read is never merged with another across compiled code.
+    function("getAsyncFrame", get_async_frame).as_leaf(ASYNC_FRAME_READ),
+    function("setAsyncFrame", set_async_frame).as_leaf(ASYNC_FRAME_WRITE),
     function("setTickInitHook", set_tick_init_hook),
     function("callSoon", set_immediate),
     function("callLater", call_later),
