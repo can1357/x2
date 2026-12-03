@@ -50,7 +50,8 @@ impl BinaryAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ProtoStart {
-    Array,
+    // A named site owns the key when it has to check an array's own table for shadows.
+    Array(Option<Value>),
     String,
     Object(DictGuard),
     // A compiled JS function with no expando storage, or storage proven to
@@ -755,7 +756,7 @@ fn absent_guard(rt: &mut Rt, map: Gc<Dict>) -> Option<DictGuard> {
 
 fn probe_proto(rt: &mut Rt, start: ProtoStart, key: Value) -> Option<Plan> {
     let first_key = match start {
-        ProtoStart::Array => &JS_ARRAY_PROTO_KEY,
+        ProtoStart::Array(_) => &JS_ARRAY_PROTO_KEY,
         ProtoStart::String => &JS_STRING_PROTO_KEY,
         ProtoStart::Object(_) => &JS_OBJECT_PROTO_KEY,
         ProtoStart::Function(_) => &js_runtime::JS_FUNCTION_PROTO_KEY,
@@ -796,6 +797,13 @@ fn probe_proto(rt: &mut Rt, start: ProtoStart, key: Value) -> Option<Plan> {
     Some(Plan::Prototype { start, prior, owner })
 }
 
+#[inline(always)]
+fn array_properties_lack(rt: &Rt, properties: Value, key: Value) -> bool {
+    Gc::<Dict>::exact(properties).is_some_and(|map| {
+        dict::metadata(map).is_none() && dict::find_fast(rt, map, key).is_some_and(|index| index.is_none())
+    })
+}
+
 fn method_proto_start(rt: &mut Rt, object: Value, key: Value) -> Option<ProtoStart> {
     if (object.is_list() || object.is_str())
         && (is_length(key) || js_runtime::canonical_index(key).is_some())
@@ -828,8 +836,13 @@ fn method_proto_start(rt: &mut Rt, object: Value, key: Value) -> Option<ProtoSta
         }
         return Some(ProtoStart::Builtin(kind));
     }
-    if object.is_list() {
-        Some(ProtoStart::Array)
+    if let Some(array) = Gc::<List>::exact(object) {
+        let own = match list::js_properties(array) {
+            None => None,
+            Some(properties) if array_properties_lack(rt, properties, key) => Some(key),
+            _ => return None,
+        };
+        Some(ProtoStart::Array(own))
     } else if object.is_str() {
         Some(ProtoStart::String)
     } else {
@@ -1086,7 +1099,7 @@ fn array_member(rt: &mut Rt, op: Op, object: Value, name: Value) -> Option<Plan>
             if next != js_runtime::state_rt(rt, &JS_ARRAY_PROTO_KEY) {
                 return None;
             }
-            let Plan::Prototype { prior, owner, .. } = probe_proto(rt, ProtoStart::Array, name)? else { return None };
+            let Plan::Prototype { prior, owner, .. } = probe_proto(rt, ProtoStart::Array(None), name)? else { return None };
             ArrayFound::Chain { prior, owner }
         }
     };
@@ -1400,11 +1413,13 @@ fn method_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<(Valu
         }
         Plan::Prototype { start, prior, owner } => {
             match start {
-                // An array's own properties or `[[Prototype]]` override precede the prototype.
-                ProtoStart::Array
-                    if !Gc::<List>::exact(object).is_some_and(|items| list::js_properties(items).is_none()) =>
-                {
-                    return None;
+                ProtoStart::Array(name) => {
+                    let array = Gc::<List>::exact(object)?;
+                    if let Some(properties) = list::js_properties(array)
+                        && !name.is_some_and(|key| array_properties_lack(rt, properties, key))
+                    {
+                        return None;
+                    }
                 }
                 ProtoStart::String if !object.is_str() => return None,
                 ProtoStart::Object(guard) if !Gc::<Dict>::exact(object).is_some_and(|map| guard.matches(map)) => return None,
@@ -1494,12 +1509,12 @@ pub(super) fn mirror_first_way(site: &mut AttrCache, form: Op, object: Value) {
         (
             Op::JS_LOAD_METHOD_CACHED,
             Some(Plan::Prototype {
-                start: start @ (ProtoStart::Array | ProtoStart::String),
+                start: start @ (ProtoStart::Array(None) | ProtoStart::String),
                 prior: None,
                 owner: Prototype { owner, guard: DictGuard::Keys(keys), index },
             }),
         ) => {
-            let kind = if start == ProtoStart::Array { Holder::Array } else { Holder::String };
+            let kind = if start == ProtoStart::Array(None) { Holder::Array } else { Holder::String };
             holder = Gc::<Dict>::exact(owner)
                 .filter(|map| map.keys_version.get() == keys)
                 .map(|map| (kind, map, owner, keys, index));
