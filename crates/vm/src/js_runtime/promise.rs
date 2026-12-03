@@ -787,6 +787,16 @@ fn settle_pending(
 /// a fulfilled promise nobody holds ([`enqueue_reaction`]).
 #[inline(always)]
 fn inline_job(fields: View, kind: Value, to: PromiseState, value: Value) -> Option<Job> {
+    let v = [
+        fields.get(P_R0_A as usize),
+        fields.get(P_R0_B as usize),
+        fields.get(P_R0_C as usize),
+        value,
+    ];
+    // (A driver's awaiter, the usual one of a promise settled from a job: no decode.)
+    if kind == small(ReactionKind::AwaitValue as i64) {
+        return Some(Job { kind: JobKind::Reaction(ReactionKind::AwaitValue, to), v });
+    }
     let kind = kind.is_int().then(|| kind.as_int()).and_then(ReactionKind::from_int)?;
     if kind == ReactionKind::Handle
         && to == PromiseState::Fulfilled
@@ -794,15 +804,7 @@ fn inline_job(fields: View, kind: Value, to: PromiseState, value: Value) -> Opti
     {
         return None;
     }
-    Some(Job {
-        kind: JobKind::Reaction(kind, to),
-        v: [
-            fields.get(P_R0_A as usize),
-            fields.get(P_R0_B as usize),
-            fields.get(P_R0_C as usize),
-            value,
-        ],
-    })
+    Some(Job { kind: JobKind::Reaction(kind, to), v })
 }
 
 /// Fulfills the driver promise `p` with what its coroutine returned, as [`clear_driven`]

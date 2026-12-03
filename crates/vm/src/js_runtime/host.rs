@@ -999,14 +999,20 @@ fn enqueue_on(vm: &mut VmThread, hv: Value, job: Job, frame: Value) -> PyResult<
 
 /// [`enqueue_on`] without the drain request: the last microtask of the host `h` of `hv`.
 #[inline(always)]
-fn append(rt: &Rt, hv: Value, h: &JsHost, mut job: Job, frame: Value) {
+fn append(rt: &Rt, hv: Value, h: &JsHost, job: Job, frame: Value) {
+    h.microtasks.borrow_mut().push_back(ScheduledJob { job: queued(job), frame });
+    barrier(rt, hv);
+}
+
+/// `job` as the queue holds it.
+#[inline(always)]
+fn queued(mut job: Job) -> Job {
     // The unselected `then` callback and its captured values need not survive
     // settlement just because the selected callback is waiting for its FIFO turn.
     if let JobKind::Reaction(ReactionKind::Then | ReactionKind::Handle, to) = job.kind {
         job.v[if to == PromiseState::Fulfilled { 2 } else { 1 }] = Value::UNDEFINED;
     }
-    h.microtasks.borrow_mut().push_back(ScheduledJob { job, frame });
-    barrier(rt, hv);
+    job
 }
 
 /// The straight end of a job of the persistent job driver whose coroutine, driven by the
@@ -1156,21 +1162,37 @@ pub(super) fn claimed_resumption(
 ) -> Option<asyncfn::JobResumption> {
     let hv = bound(vm);
     let h = bound_host(&hv);
-    if let Some((job, frame)) = settled {
-        if h.microtasks.borrow().is_empty() {
-            let Some(resumption) = fitting_resumption(vm, &job, room).filter(claim) else {
-                append(&vm.rt, hv, h, job, frame);
-                return None;
-            };
-            h.enter_job(&vm.rt, hv, frame, resumption.driver);
-            return Some(resumption);
-        }
-        append(&vm.rt, hv, h, job, frame);
-    }
     let mut queue = h.microtasks.borrow_mut();
-    let &ScheduledJob { job, frame } = queue.front()?;
-    let resumption = fitting_resumption(vm, &job, room).filter(claim)?;
-    queue.pop_front();
+    // `settled` alone in line is the front microtask without a turn in the queue.
+    let alone = match settled {
+        Some(settled) if queue.is_empty() => Some(settled),
+        Some((job, frame)) => {
+            queue.push_back(ScheduledJob { job: queued(job), frame });
+            barrier(&vm.rt, hv);
+            None
+        }
+        None => None,
+    };
+    let (job, frame) = match &alone {
+        Some((job, frame)) => (job, *frame),
+        None => {
+            let front = queue.front()?;
+            (&front.job, front.frame)
+        }
+    };
+    let resumption = match fitting_resumption(vm, job, room) {
+        Some(resumption) if claim(&resumption) => resumption,
+        _ => {
+            if let Some((job, frame)) = alone {
+                queue.push_back(ScheduledJob { job: queued(job), frame });
+                barrier(&vm.rt, hv);
+            }
+            return None;
+        }
+    };
+    if alone.is_none() {
+        queue.pop_front();
+    }
     drop(queue);
     h.enter_job(&vm.rt, hv, frame, resumption.driver);
     Some(resumption)

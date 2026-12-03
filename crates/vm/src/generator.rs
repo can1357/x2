@@ -695,6 +695,13 @@ impl AnyGen {
         Self { core: unsafe { NonNull::new_unchecked(value.as_ptr::<GenCore>()) }, kind: GenKind::Coroutine }
     }
 
+    /// [`Self::downcast`] for a coroutine alone, in line: `None` for anything else.
+    #[inline(always)]
+    pub(crate) fn downcast_coroutine(value: Value) -> Option<Self> {
+        // SAFETY: the header names a coroutine object.
+        (family_of(value)? == ObjKind::Coroutine).then(|| unsafe { Self::coroutine(value) })
+    }
+
     /// Own-property storage is available on raw JS generator objects, never on Python
     /// generators or coroutines (whose `cr_origin` uses the same word).
     #[inline]
@@ -2478,6 +2485,7 @@ pub unsafe fn finish(st: &mut St, value: Value) -> Ctl {
 
 /// Marks the running `object` (whose frame is the innermost) finished: no references kept,
 /// entry unlinked. The unwinder uses this too when an exception leaves a `GEN` frame.
+#[inline]
 pub fn finish_object(vm: &mut VmThread, object: AnyGen) {
     retire(&mut vm.rt, object);
     vm.pop_handled(object.exc());
@@ -2548,6 +2556,7 @@ pub unsafe fn push_traced(
 /// A finished object needs no finalization (no `close()`, no "never awaited" warning, no
 /// async-generator finalizer hook): its registration is withdrawn, so the collection that
 /// finds it dead frees it at once.
+#[inline]
 fn retire(rt: &mut Rt, object: AnyGen) {
     if object.frame().is_none() {
         object.image_top.set(0);
@@ -2561,6 +2570,7 @@ fn retire(rt: &mut Rt, object: AnyGen) {
 ///
 /// It needs no `close()`, warning or finalizer hook any more. JIT traces that finish an inlined body call
 /// this after storing its `Finished` state.
+#[inline]
 pub fn withdraw_finalizer(rt: &mut Rt, object: AnyGen) {
     if object.flags() & FINALIZER_REGISTERED != 0 {
         object.set_flags(object.flags() & !FINALIZER_REGISTERED);
@@ -4365,11 +4375,12 @@ unsafe fn traced_job_next(
             let Some(slot) = code.jit_slot(pc).as_ref() else {
                 return false;
             };
-            // (The claim counts the frame the activation below pushes.)
-            if !slot.trace
-                || (*th).depth.saturating_add(slot.frames.get().saturating_add(1)) > (*th).recursion_limit()
-                || !slot.try_claim(th, pc, base, code)
-            {
+            // The frame the activation below pushes is counted first (the resumption fits
+            // the recursion limit), for the claim's own check to count it; a failed claim
+            // uncounts it.
+            (*th).depth += 1;
+            if !slot.trace || !slot.try_claim(th, pc, base, code) {
+                (*th).depth -= 1;
                 return false;
             }
             entry.set(slot.mcode);
@@ -4379,12 +4390,10 @@ unsafe fn traced_job_next(
     let Some(next) = next else {
         return TracedJob::Ended;
     };
-    // SAFETY: the resumption fits `room` above `base` and the recursion limit, the header at
-    // `base` is intact (nothing allocated or ran since the job ended), and the object is
-    // suspended, or created with `None` sent.
+    // SAFETY: the resumption fits `room` above `base` and the recursion limit (its frame
+    // counted by the claim), the header at `base` is intact (nothing allocated or ran since
+    // the job ended), and the object is suspended, or created with `None` sent.
     unsafe {
-        let counted = frame::push_depth(&mut vm.rt.th);
-        debug_assert!(counted, "the claim checked the recursion depth");
         base.sub(JOB_DRIVER_SLOT).write(next.driver);
         activate_image(vm, next.object, base, Some(next.sent), false);
     }
@@ -4402,13 +4411,14 @@ unsafe fn traced_job_next(
 #[cfg(not(target_family = "wasm"))]
 #[inline(always)]
 unsafe fn traced_job(vm: &VmThread, base: *mut Value) -> Option<AnyGen> {
-    // SAFETY: caller contract.
-    let (info, object) = unsafe { (FrameInfo::from_value(frame::header(base, INFO_SLOT)), running(base)) };
+    // SAFETY: caller contract: slot 0 of resumable code is its object.
+    let (info, object) = unsafe {
+        (FrameInfo::from_value(frame::header(base, INFO_SLOT)), AnyGen::downcast_coroutine(base.read())?)
+    };
     (vm.jit_local.job_trace.get() == base
         && info.flags() == frame::INFO_NATIVE_RESUMER | INFO_JOB_RESUMER
         && !vm.recording()
         && !vm.tracing_active()
-        && object.kind() == GenKind::Coroutine
         && object.frame().is_none())
     .then_some(object)
 }
