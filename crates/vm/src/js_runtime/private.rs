@@ -75,11 +75,12 @@ pub struct BrandLayout {
 
 const _: () = assert!(align_of::<Brand>() <= align_of::<native::Native>(), "a brand's payload directly follows its head");
 
-/// The [`BrandLayout`] of this process's brand objects.
+/// The [`BrandLayout`] of this process's brand objects. Its operations word is the one
+/// live brands carry ([`BRAND_OPERATIONS`]), zero (no object's word) before the first.
 pub fn brand_layout() -> BrandLayout {
     let payload = size_of::<native::Native>();
     BrandLayout {
-        operations: native::operations_word::<Brand>(),
+        operations: BRAND_OPERATIONS.load(Ordering::Relaxed),
         owner: payload + core::mem::offset_of!(Brand, owner),
         first: payload + core::mem::offset_of!(Brand, first),
     }
