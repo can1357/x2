@@ -558,7 +558,9 @@ impl Checker<'_> {
             derived[i] = match ins.op() {
                 IrOp::FLOAD => match Field::from_u16(ins.op2) {
                     Some(Field::ListItems) => Some(BufferKind::List),
-                    Some(Field::DictEntries | Field::DictIndices) => Some(BufferKind::Dict),
+                    Some(Field::DictEntries | Field::DictIndices | Field::DictTable) => {
+                        Some(BufferKind::Dict)
+                    }
                     _ => None,
                 },
                 IrOp::AREF | IrOp::ADD if ins.t.base() == IrType::PTR => {
@@ -2128,6 +2130,9 @@ snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
         assert!(verify(&trace("dict", "dict.entries", 1), Some(&calls)).is_err());
         assert!(verify(&trace("dict", "dict.entries", 3), Some(&calls)).is_err());
         assert!(verify(&trace("dict", "dict.entries", 4), Some(&calls)).is_err());
+        assert_eq!(verify(&trace("dict", "dict.table", 0), Some(&calls)), Ok(()));
+        assert!(verify(&trace("dict", "dict.table", 1), Some(&calls)).is_err());
+        assert!(verify(&trace("dict", "dict.table", 3), Some(&calls)).is_err());
         assert_eq!(verify(&trace("list", "list.items", 1), Some(&calls)), Ok(()));
         assert_eq!(verify(&trace("list", "list.items", 2), Some(&calls)), Ok(()));
         assert!(verify(&trace("list", "list.items", 0), Some(&calls)).is_err());

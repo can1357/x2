@@ -461,7 +461,7 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | cells | `LOAD_CELL STORE_CELL DELETE_CELL CELL_REF MAKE_CELL` | `FLOAD/FSTORE cell.contents` (+`OBAR`, `NE UNBOUND`); `NEWCELL` under an allocation-observer guard. Lazy raw slots stay unboxed until captured; guards distinguish an actual cell from an ordinary object. A delete or unsupported lazy transition uses G. |
 | `const` cells | `LOAD_CELL` of a cell whose `CellDesc.constant` is set, under a constant cell ref, initialized at recording | the contents as a constant, no load or guard, under a dependency on the cell (jit.md §16): no bytecode stores into an initialized JavaScript `const` again. Otherwise as cells. |
 | functions | `MAKE_FUNCTION` | `NEWFUNC` for up to two inputs; a larger capture-only window builds the live closure tuple and passes it to `capture_function`. Other windows use G. |
-| globals/names | `LOAD_GLOBAL` / `LOAD_GLOBAL_CACHED` | P14: `FLOAD dict.keys_version` == K32 guards (globals, builtins), `XLOAD KPTR(slot) VALUE`; P13: G |
+| globals/names | `LOAD_GLOBAL` / `LOAD_GLOBAL_CACHED` | P14: `FLOAD dict.keys_version` == K32 guards (globals, builtins) or a dependency on the dict (jit.md §16), then the entry's value through the dict that holds it: `ALOAD (AREF base K)` with `base` `FLOAD dict.entries` (embedded table), `FLOAD dict.table` (detached table: `K` counts words from the table pointer), `FREF dict.inline_values` or `FLOAD dict.external_values` (compact). A holder whose value is in none of these (a projected dict's string values) and a site that is not cached call `global_lookup` and guard `NE UNBOUND`; P13: G |
 | | `STORE_GLOBAL DELETE_GLOBAL LOAD_NAME STORE_NAME DELETE_NAME LOAD_LOCALS LOAD_FROM_DICT_OR_GLOBALS LOAD_FROM_DICT_OR_DEREF` | G (code without `OPTIMIZED` is not compiled in Phase 13) |
 | attributes | `LOAD_ATTR` forms `_DICT _SLOT _NAMESPACE _CLASS _MODULE _POLY _PROPERTY _GETSET`, `STORE_ATTR` forms `_DICT _SLOT _NAMESPACE _PROPERTY`, `LOAD_METHOD` forms `_FUNC _POLY _MODULE` | P14: `FLOAD hdr.type`, `FLOAD type.version` == K32, `ILOAD/FLOAD` + `NE UNBOUND`, or `KOBJ cached`; stores + `OBAR`; properties inline the accessor frame; P13: G |
 | | `LOAD_ATTR STORE_ATTR DELETE_ATTR LOAD_METHOD LOAD_SUPER_ATTR LOAD_SUPER_METHOD` (canonical) | G |
@@ -826,6 +826,7 @@ private; offsets are derived from the `#[repr(C)]` definitions cited and re-chec
 | 62 | `set.filled` | 40 | u64 | Live keys plus dummies |
 | 63 | `set.mutations` | 48 | u64 | Mutation epoch (checked after reentrant equality) |
 | 98 | `realm.random_state` | `RtShared` layout | u64 | `FREF` names the first of the realm's two GIL-protected xorshift state words. Both are disjoint from heap objects and buffers but not from arbitrary raw addresses. |
+| 108 | `dict.table` | 24 | ptr | A detached dict's table pointer (`Dict::DETACHED_TABLE_OFFSET`; `dict.mode & (INLINE \| DETACHED) == DETACHED`): the buffer that starts with the table's metadata, replaced by a rebuild or a growth and null after a clear. Base of `AREF` (own alias class): the entries start `Dict::DETACHED_ENTRIES_OFFSET` = 72 bytes in, so entry word `w` is item `9 + w`. The same word is `dict.used` on an embedded table and `dict.literal_owner` on a compact dict (§11.1). Loaded only where the dict's keys version is checked (a guard or a dependency), which a clear, a rebuild and a growth all reset |
 
 Instance inline values: `IREF obj, i` → `obj + 16 + 8*i` (`Instance` is a bare header followed by
 `capacity` values; crates/objects/src/instance.rs:38-80). The `th.*` fields take `REF_TH` as op1.
@@ -1763,7 +1764,10 @@ scan.
 **Phase 13 lowerings** (`record/{access,iter,calls}.rs`; every one first checks at record time
 that the interpreter is about to take the same hit, else `CALLG`): `LOAD_GLOBAL_CACHED` loads
 the frame function (`XLOAD [BASE-16]`), guards `func.globals`/`func.builtins` identity and
-their `dict.keys_version`, then `XLOAD KPTR(value slot) VALUE`; `LOAD_ATTR_DICT` /
+their `dict.keys_version` (or depends on the dicts, jit.md §16), then loads the value through
+the holder's storage (§3.5: `dict.entries`, `dict.table`, or a compact dict's values), never
+through the cached slot address, which a detached table's rebuild leaves dangling;
+`LOAD_ATTR_DICT` /
 `STORE_ATTR_DICT` (overwrite of a bound value) guard `type.version` and `used > index`
 (`hdr.aux & 0xff00`), then `ILOAD`/`ISTORE` + `NE UNBOUND` (+ `OBAR`); `LOAD_ATTR_CLASS`,
 `LOAD_METHOD_FUNC` (no shadow check) are `KOBJ cached` behind the type version (a class
@@ -2889,8 +2893,8 @@ values the refs denote at `at` in every iteration in which `at` runs.
 with a `KI64` `k`; any other address is its own base at 0). Two addresses with one base are
 disjoint when their bytes do not overlap and the same word when offset and width agree. A base
 of known region never aliases a `Field`, an `Inline` value, an `Item` whose base has a known
-owner (`FREF tuple.item0`, `FLOAD list.items`, `FREF gen.image`, `FLOAD dict.entries`) or a
-base of the other region:
+owner (`FREF tuple.item0`, `FLOAD list.items`, `FREF gen.image`, `FLOAD dict.entries`,
+`FLOAD dict.table`) or a base of the other region:
 
 - *Frame*: `BASE` (frame header words and slots of the loop frame and of the frames inlined on
   top of it). The value stack is its own `mmap` (`vm::stack`), disjoint from the GC heap, from
@@ -2926,6 +2930,30 @@ base of the other region:
 
 Any other raw base (`FLOAD th.base`, a loaded pointer, a pointer constant against a non-constant
 address) may alias everything; an `Item` of an unknown base may alias any raw address.
+
+**Detached dict tables.** `FLOAD d dict.table` is the base of an item array of its own kind,
+owned by `d`: the detached dict's private buffer, which is no embedded table's entries and no
+other known array, so items of the two dict kinds never alias. Its items are dict memory (a
+`STORE_DICT` helper ends them, as it ends the `dict.table` load: a growth or a rebuild
+replaces the buffer, and `ir::verify` rejects a pointer derived from it across such a call).
+Two rules follow from where the pointer and its items sit:
+
+- *One word, three names.* `dict.table` is the word that is `dict.used` on an embedded table
+  and `dict.literal_owner` on a compact dict. A store through either of those names is `May`
+  against `dict.table` of an object that may be the same one, and never `Must` (the stored
+  word is not a table pointer to forward). Every other pair of different fields stays `No`.
+- *Index origin.* An item of `dict.table` counts words from the table pointer; the same
+  table reached through a raw load of its entries pointer (a JavaScript named access:
+  `XLOAD` from `FREF d dict.literal_owner`, an array of unknown owner) counts from the
+  first entry. An item of `dict.table` against an item of an unknown owner is therefore
+  `May` whatever the two indices are. A raw store through such a loaded pointer has unknown
+  region and may alias everything.
+
+*Obligation (the recorder's; `access::detached_global_value`, the only reader, loads globals):*
+an item of `dict.table` is loaded only where the dict's keys
+version is checked (a guard, or a dependency that closes the trace's entry), with the entry
+resolved at that version (`dict::detached_value_word`); a clear, a rebuild and a growth reset
+the version, so the pointer is neither null nor stale there.
 
 **Typed-array views apart (`opt::mem::views_apart`).** An element address is a view's first
 element `ADD (FLOAD (FLOAD v jsta.cell) backing.data) (FLOAD v jsta.byte_offset)` plus `ADD`s

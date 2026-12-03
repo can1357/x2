@@ -497,6 +497,13 @@ impl Dict {
     pub const ENTRIES_LEN_OFFSET: usize = size_of::<Self>() + core::mem::offset_of!(Table, entries_len);
     /// Byte offset of the traced frozen owner (`Value`), present only with inline storage.
     pub const LITERAL_OWNER_OFFSET: usize = size_of::<Self>();
+    /// Byte offset of a detached dict's table pointer ([`MODE_DETACHED`] without
+    /// [`MODE_INLINE`]): the start of its private table buffer, or null after a clear.
+    pub const DETACHED_TABLE_OFFSET: usize = size_of::<Self>();
+    /// Bytes from a detached dict's table pointer to its first entry: the table's metadata
+    /// leads the buffer its entries live in ([`detached_value_word`]). A whole number of
+    /// `Value` words.
+    pub const DETACHED_ENTRIES_OFFSET: usize = size_of::<Table>();
     /// Byte offset of the first inline property value.
     pub const INLINE_VALUES_OFFSET: usize = Self::LITERAL_OWNER_OFFSET + size_of::<Value>();
     /// Byte offset of the owned values pointer on an external string shape.
@@ -2414,6 +2421,21 @@ pub fn table_entry_at(dict: Gc<Dict>, slot: *const Value) -> Option<TableEntry> 
     if !dict.has_embedded_table() {
         return None;
     }
+    let key_word = live_value_word(&dict, slot)? - 1;
+    let entries = dict.entries();
+    Some(TableEntry {
+        entries,
+        general: dict.general(),
+        index: key_word / dict.entry_words(),
+        key_word,
+        // SAFETY: the word before a live entry's value is its initialized key.
+        key: unsafe { entries.add(key_word).read() },
+    })
+}
+
+/// The word of `slot` from the private entries of `dict` (not inline), when `slot` is the
+/// value of one of its live entries.
+fn live_value_word(dict: &Dict, slot: *const Value) -> Option<usize> {
     let entries = dict.entries();
     let words = dict.entry_words();
     let word = (slot as usize)
@@ -2426,13 +2448,30 @@ pub fn table_entry_at(dict: Gc<Dict>, slot: *const Value) -> Option<TableEntry> 
     }
     // SAFETY: `index` is below `entries_len`, so its words are initialized entry words.
     let key = unsafe { entries.add(word - 1).read() };
-    (key != HOLE.key).then_some(TableEntry {
-        entries,
-        general: dict.general(),
-        index,
-        key_word: word - 1,
-        key,
-    })
+    (key != HOLE.key).then_some(word)
+}
+
+// Compiled code addresses a detached table's entries as `Value` words from its pointer.
+const _: () = assert!(Dict::DETACHED_ENTRIES_OFFSET.is_multiple_of(size_of::<Value>()));
+
+/// The word, from `dict`'s detached table pointer ([`Dict::DETACHED_TABLE_OFFSET`]), of
+/// `slot`: the value of a live entry of that table, whose entries start
+/// [`Dict::DETACHED_ENTRIES_OFFSET`] bytes past the pointer. For machine code that loads
+/// the value through that pointer under the dict's keys version: every key or storage
+/// change resets the version, and a rebuild, a growth or a clear also replaces or drops
+/// the buffer, so the pointer is read from the dict at each load. `None` for every other
+/// storage (an embedded table, a compact or projected dict, whose string values live
+/// outside the table, a cleared dict) and for a slot that is no live entry's value.
+pub fn detached_value_word(dict: Gc<Dict>, slot: *const Value) -> Option<usize> {
+    if dict.mode.get() & (MODE_INLINE | MODE_DETACHED) != MODE_DETACHED {
+        return None;
+    }
+    let table = dict.detached_table()?;
+    let entries = core::ptr::from_ref(table).addr() + Dict::DETACHED_ENTRIES_OFFSET;
+    if table.entries.get().addr() != entries {
+        return None;
+    }
+    Some(Dict::DETACHED_ENTRIES_OFFSET / size_of::<Value>() + live_value_word(&dict, slot)?)
 }
 
 /// Replaces a version-guarded entry value with a barrier, preserving its key version.

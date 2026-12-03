@@ -3044,7 +3044,7 @@ would cost more instructions (a 64-bit address to materialise) than the version 
   JavaScript descriptor metadata (`dict::invalidate_keys_metadata`: a key's attributes, the
   prototype, extensibility; an accessor reports `Changed` first), and a growth that keeps
   every entry's index (a dict filled without deletions; the buffer may move, which compiled
-  loads read through the dict). A compact or projected dict, and every other key change,
+  loads read through the dict). A compact, detached or projected dict, and every other key change,
   reports `Changed`.
 - **Layout dependencies.** A load of an entry the namespace holds (a global found in the
   globals, a name found in the builtins, a module attribute) does not rely on the key set,
@@ -3058,7 +3058,10 @@ would cost more instructions (a 64-bit address to materialise) than the version 
   (`access::guard_entries_in_place`: per dict, `dict.keys_version` is not the uncacheable
   mark (a lazy-import object stored over an entry), `dict.mode` keeps an embedded table of
   the same entry layout and `dict.entries_len` is past the entry; the entry's key word holds
-  its key, which a removal overwrites with a hole); a compact dict's entry is checked by its keys version.
+  its key, which a removal overwrites with a hole); a compact dict's entry and a detached
+  table's (read through `dict.table`) are checked by the keys version. An append to a
+  detached globals dict therefore invalidates the traces that load its entries, where an
+  embedded table keeps them.
 - **Cells.** Bytecode never stores into an initialized `const` cell, but Python can
   (`cell_contents`, `PyCell_Set`, a frame's locals): those stores go through
   `vm::cell::set_external`, which calls the hook for the cell, so a trace holding the old

@@ -224,13 +224,19 @@ enum Items {
     GenImage,
     /// A dict's entry array (`FLOAD dict.entries`; keys and values as `Value` words).
     DictEntries,
+    /// A detached dict's table buffer (`FLOAD dict.table`): the table's metadata, then its
+    /// entries (keys and values as `Value` words), so an index counts words from the table
+    /// pointer, not from the first entry.
+    DictTable,
     /// Values in a compact dict's inline tail. Layout changes kill cached dict memory.
     DictInline,
 }
 
 /// The kind and owner of an item array address: `FREF obj tuple.item0`, `FLOAD obj
-/// list.items`, `FREF obj gen.image`, `FREF obj dict.inline_values` or `FLOAD obj dict.entries`. Arrays of different kinds
-/// never overlap.
+/// list.items`, `FREF obj gen.image`, `FREF obj dict.inline_values`, `FLOAD obj dict.entries`
+/// or `FLOAD obj dict.table`. Arrays of different kinds never overlap: a dict keeps the
+/// storage class it was allocated with, so no buffer is an embedded table's entries for one
+/// dict and a detached table for another.
 fn items_owner(buf: &IrBuf, base: IrRef) -> Option<(Items, IrRef)> {
     let ins = buf.ins(base);
     match (ins.op(), Field::from_u16(ins.op2)) {
@@ -238,9 +244,31 @@ fn items_owner(buf: &IrBuf, base: IrRef) -> Option<(Items, IrRef)> {
         (IrOp::FLOAD, Some(Field::ListItems)) => Some((Items::List, ins.ref1())),
         (IrOp::FREF, Some(Field::GenImage)) => Some((Items::GenImage, ins.ref1())),
         (IrOp::FLOAD, Some(Field::DictEntries)) => Some((Items::DictEntries, ins.ref1())),
+        (IrOp::FLOAD, Some(Field::DictTable)) => Some((Items::DictTable, ins.ref1())),
         (IrOp::FREF, Some(Field::DictInlineValues)) => Some((Items::DictInline, ins.ref1())),
         _ => None,
     }
+}
+
+/// Whether one of the item arrays at `a` and `b` is a detached dict's table and the other
+/// has no known owner: the latter may be that table's entries reached through a raw load
+/// of its entries pointer, indexed from the first entry where the table is indexed from
+/// its pointer, so equal or different indices decide nothing.
+fn index_origins_differ(buf: &IrBuf, a: IrRef, b: IrRef) -> bool {
+    let table = |base| matches!(items_owner(buf, base), Some((Items::DictTable, _)));
+    (table(a) && items_owner(buf, b).is_none()) || (table(b) && items_owner(buf, a).is_none())
+}
+
+/// Whether `a` and `b` are `dict.table` and another name of the word it reads: an embedded
+/// table's `dict.used` or a compact dict's `dict.literal_owner`. A dict has one of the three
+/// storages at a time, but the refs do not say which, so a store through either name ends
+/// what is known of the table pointer.
+const fn names_table_word(a: Field, b: Field) -> bool {
+    matches!(
+        (a, b),
+        (Field::DictTable, Field::DictUsed | Field::DictLiteralOwner)
+            | (Field::DictUsed | Field::DictLiteralOwner, Field::DictTable)
+    )
 }
 
 /// How long the value loaded by `ins` from `loc` stays valid.
@@ -805,6 +833,12 @@ pub fn alias_in(buf: &IrBuf, a: Loc, b: Loc, at: Option<IrRef>, memo: Option<&mu
         (Loc::Field { obj: oa, field: fa }, Loc::Field { obj: ob, field: fb }) => {
             if fa == fb {
                 obj_alias_in(buf, oa, ob, at, memo)
+            } else if names_table_word(fa, fb) {
+                // Two views of one word: never `Must`, the stored value is not the loaded one.
+                match obj_alias_in(buf, oa, ob, at, memo) {
+                    Alias::No => Alias::No,
+                    Alias::May | Alias::Must => Alias::May,
+                }
             } else {
                 Alias::No
             }
@@ -825,7 +859,9 @@ pub fn alias_in(buf: &IrBuf, a: Loc, b: Loc, at: Option<IrRef>, memo: Option<&mu
                 return Alias::Must;
             }
             match (base_alias(buf, ba, bb, at, memo), index_alias(buf, ia, ib)) {
-                (Alias::No, _) | (_, Alias::No) => Alias::No,
+                (Alias::No, _) => Alias::No,
+                _ if index_origins_differ(buf, ba, bb) => Alias::May,
+                (_, Alias::No) => Alias::No,
                 (Alias::Must, Alias::Must) => Alias::Must,
                 _ => Alias::May,
             }
@@ -1040,7 +1076,8 @@ fn byte_buffer(buf: &IrBuf, mut base: IrRef) -> bool {
 fn holds_dict_entries(buf: &IrBuf, loc: Loc) -> bool {
     matches!(
         loc,
-        Loc::Item { base, .. } if matches!(items_owner(buf, base), Some((Items::DictEntries, _)))
+        Loc::Item { base, .. }
+            if matches!(items_owner(buf, base), Some((Items::DictEntries | Items::DictTable, _)))
     )
 }
 
@@ -1246,7 +1283,9 @@ fn dict_memory(buf: &IrBuf, loc: Loc) -> bool {
     match loc {
         Loc::Field { field, .. } => field.name().starts_with("dict."),
         Loc::Item { base, .. } => {
-            items_owner(buf, base).is_none_or(|(kind, _)| matches!(kind, Items::DictEntries | Items::DictInline))
+            items_owner(buf, base).is_none_or(|(kind, _)| {
+                matches!(kind, Items::DictEntries | Items::DictTable | Items::DictInline)
+            })
         }
         Loc::Inline { .. } => false,
         Loc::Raw { ptr, .. } => matches!(

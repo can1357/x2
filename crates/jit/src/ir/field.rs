@@ -343,6 +343,11 @@ fields! {
     106 StrJoinWord4 "str.join_word4" 72 U64 false,
     /// `Dict.entries_len`: the end of the initialized entries of an embedded table.
     107 DictEntriesLen "dict.entries_len" 32 U64 false,
+    /// A detached dict's table pointer (`Dict::DETACHED_TABLE_OFFSET`): the buffer that
+    /// starts with the table's metadata, null after a clear. Base of `AREF`: the entries
+    /// follow `Dict::DETACHED_ENTRIES_OFFSET` bytes in. The word is `dict.used` on an
+    /// embedded table and `dict.literal_owner` on a compact dict.
+    108 DictTable "dict.table" 24 Ptr false,
 }
 
 const _: () = {
@@ -366,6 +371,9 @@ const _: () = {
     assert!(Field::FrozenKeyFilter.offset() as usize == objects::dict::FrozenDict::KEY_FILTER_OFFSET);
     assert!(Field::DictUsed.offset() as usize == objects::dict::Dict::USED_OFFSET);
     assert!(Field::DictEntriesLen.offset() as usize == objects::dict::Dict::ENTRIES_LEN_OFFSET);
+    assert!(Field::DictTable.offset() as usize == objects::dict::Dict::DETACHED_TABLE_OFFSET);
+    // jit-ir.md §4 cites the entries' distance from the table pointer.
+    assert!(objects::dict::Dict::DETACHED_ENTRIES_OFFSET == 72);
     {
         use vm::function::Function;
         assert!(Field::FuncKbase.offset() as usize == Function::KBASE_OFFSET);

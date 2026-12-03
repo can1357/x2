@@ -1409,6 +1409,64 @@ fn virtual_regexp_match_arrays_materialise_exactly() {
     }
 }
 
+/// Code exec'd into a dict literal has a globals dict whose table lives outside the object
+/// (the literal is allocated compact, the names `exec` adds detach it). Its traces load a
+/// global through the dict's table, not with a `global_lookup` call per read, and every tier
+/// prints what the interpreter prints while the dict is rebound, shrunk, grown, rebuilt,
+/// cleared and given a lazy import under the hot loops, from outside and by the loops.
+#[test]
+fn globals_of_code_execd_into_a_dict_literal_load_through_its_table() {
+    let program = data!("jit_shape_detached_globals.py");
+    let (expected, _) = run(TIERS[0], program);
+    assert!(expected.ends_with("'module', 'cmath')\n"), "the last case ran: {expected}");
+    let early: &[&str] = &["--jit=on", "--baseline=off", "--jit-hotloop=3"];
+    for flags in TIERS[1..].iter().chain([&early]) {
+        let (stdout, _) = run(flags, program);
+        assert_eq!(stdout, expected, "under {flags:?}");
+    }
+    let probe = r"
+import _jit as jit
+source = '''
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+def total(n):
+    s = 0
+    for i in range(n):
+        s += step + len(seq)
+    return s
+'''
+namespace = {'__name__': 'literal', 'step': 2, 'seq': (1, 2, 3)}
+exec(compile(source, 'literal', 'exec'), namespace)
+jit.retain('ir')
+print(namespace['fib'](24), namespace['total'](20000))
+for trace in jit.traces():
+    if not trace.retired and trace.code.co_filename == 'literal':
+        print(trace.code.co_qualname, trace.kind)
+        print(trace.ir())
+";
+    for baseline in ["--baseline=off", "--baseline=on"] {
+        let (listing, _) = run(&["--jit=on", baseline, "-c"], probe);
+        assert!(listing.starts_with("46368 100000\n"), "under {baseline}: {listing}");
+        for function in ["fib", "total"] {
+            assert!(
+                listing.lines().any(|line| line.starts_with(function)),
+                "no live trace of {function} under {baseline}:\n{listing}"
+            );
+        }
+        assert!(
+            !listing.contains("call:global_lookup"),
+            "a global read calls the lookup helper under {baseline}:\n{listing}"
+        );
+        assert!(
+            listing.lines().any(|line| line.contains(" FLOAD ") && line.contains("dict.table")),
+            "no global is loaded through the detached table under {baseline}:\n{listing}"
+        );
+    }
+}
+
 /// `while (d < n && a[d] === b[d]) d++` with `n` the arrays' length: the loop's range guard
 /// admits the index it just tested (`n <= len`), so the trace runs the whole scan instead of
 /// leaving at its own header every iteration (a side trace there, or the loop retired).

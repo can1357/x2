@@ -2313,6 +2313,116 @@ fn table_updates_kill_only_raw_collection_memory() {
     let _ = live;
 }
 
+/// The table pointer of the detached dict `dict` and the address of entry word `word` of
+/// its table, as a global load through a detached holder reads them.
+fn detached_entry(t: &mut T, dict: IrRef, word: i64) -> (IrRef, IrRef) {
+    let table = t.emit(IrOp::FLOAD, IrType::PTR, dict, Field::DictTable as u16);
+    let entries = (objects::dict::Dict::DETACHED_ENTRIES_OFFSET / size_of::<Value>()) as i64;
+    let word = t.ki64(entries + word);
+    (table, t.emit(IrOp::AREF, IrType::PTR, table, word.0))
+}
+
+#[test]
+fn a_detached_table_entry_is_dict_memory_of_its_own_kind() {
+    // fib exec'd into a dict literal: its globals' entry is read through `dict.table`. Stores
+    // into lists, into another dict's embedded entries and into collection tables leave
+    // the load; a helper that stores into dicts ends it and the table pointer (a growth
+    // replaces the buffer).
+    let mut t = T::new();
+    let dict = t.slot_obj(0);
+    let other = t.slot_obj(1);
+    let list = t.slot_obj(2);
+    let (table, at) = detached_entry(&mut t, dict, 3);
+    let value = t.emit(IrOp::ALOAD, IrType::VAL, at, 0);
+    let five = t.kint(5);
+    let k3 = t.ki64(3);
+    let items = t.emit(IrOp::FLOAD, IrType::PTR, list, Field::ListItems as u16);
+    let item_at = t.emit(IrOp::AREF, IrType::PTR, items, k3.0);
+    t.store(IrOp::ASTORE, item_at, five);
+    let embedded = t.emit(IrOp::FLOAD, IrType::PTR, other, Field::DictEntries as u16);
+    let embedded_at = t.emit(IrOp::AREF, IrType::PTR, embedded, k3.0);
+    t.store(IrOp::ASTORE, embedded_at, five);
+    let args = t.emit(IrOp::CARG, IrType::NIL, list, k3.0);
+    t.call(IrOp::CALLS, IrType::NIL, args, 6);
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, at, 0), Some(value));
+    assert_eq!(t.fload(dict, Field::DictTable, IrType::PTR), Some(table));
+    let args = t.emit(IrOp::CARG, IrType::NIL, other, five.0);
+    let args = t.emit(IrOp::CARG, IrType::NIL, args, five.0);
+    t.call(IrOp::CALLS, IrType::VAL, args, 4);
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, at, 0), None);
+    assert_eq!(t.fload(dict, Field::DictTable, IrType::PTR), None);
+}
+
+#[test]
+fn stores_through_the_other_names_of_its_word_end_a_table_pointer() {
+    // `dict.table` is the word an embedded table keeps `dict.used` in and a compact dict its
+    // key owner: a store through either name into a dict that may be the same one must not
+    // leave an earlier table pointer in use. A store to another field of that dict does.
+    for field in [Field::DictUsed, Field::DictLiteralOwner] {
+        let mut t = T::new();
+        let dict = t.slot_obj(0);
+        let other = t.slot_obj(1);
+        let table = t.emit(IrOp::FLOAD, IrType::PTR, dict, Field::DictTable as u16);
+        let epoch = t.ki64(7);
+        assert_eq!(t.fstore(other, Field::DictMutations, epoch), StoreAction::Emit);
+        assert_eq!(t.fload(dict, Field::DictTable, IrType::PTR), Some(table));
+        let stored = if field == Field::DictUsed { t.ki64(2) } else { t.slot_obj(2) };
+        assert_eq!(t.fstore(other, field, stored), StoreAction::Emit);
+        assert_eq!(t.fload(dict, Field::DictTable, IrType::PTR), None, "{field:?}");
+        // The same dict: the stored word is no table pointer to forward either.
+        let table = t.emit(IrOp::FLOAD, IrType::PTR, dict, Field::DictTable as u16);
+        assert_eq!(t.fstore(dict, field, stored), StoreAction::Emit);
+        assert_eq!(t.fload(dict, Field::DictTable, IrType::PTR), None, "{field:?}");
+        let _ = table;
+    }
+}
+
+#[test]
+fn raw_and_unowned_stores_into_a_table_end_its_entry_loads() {
+    // A JavaScript named access follows a detached table by raw loads from the dict's tail
+    // word, so its entry stores have no known owner and count words from the first entry,
+    // where `dict.table` counts from the table pointer. Such a store into a dict that may
+    // be the same ends a load through `dict.table` whatever the two indices are: here the
+    // same entry word has different indices, and equal indices name different words. A raw
+    // store into the table ends it too, and one to the tail word ends the table pointer.
+    let mut t = T::new();
+    let dict = t.slot_obj(0);
+    let other = t.slot_obj(1);
+    let (table, at) = detached_entry(&mut t, dict, 3);
+    let value = t.emit(IrOp::ALOAD, IrType::VAL, at, 0);
+    let tail = t.emit(IrOp::FREF, IrType::PTR, other, Field::DictLiteralOwner as u16);
+    let k0 = t.ki64(0);
+    let tail_at = t.emit(IrOp::ADD, IrType::PTR, tail, k0.0);
+    let raw_table = t.emit(IrOp::XLOAD, IrType::PTR, tail_at, 3);
+    let entries_offset = t.ki64((objects::dict::Dict::ENTRIES_OFFSET - size_of::<objects::dict::Dict>()) as i64);
+    let entries_at = t.emit(IrOp::ADD, IrType::PTR, raw_table, entries_offset.0);
+    let raw_entries = t.emit(IrOp::XLOAD, IrType::PTR, entries_at, 3);
+    let five = t.kint(5);
+    let k3 = t.ki64(3);
+    let same_word = t.emit(IrOp::AREF, IrType::PTR, raw_entries, k3.0);
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, at, 0), Some(value));
+    t.store(IrOp::ASTORE, same_word, five);
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, at, 0), None);
+    let value = t.emit(IrOp::ALOAD, IrType::VAL, at, 0);
+    let table_index = t.buf.ins(at).op2;
+    let same_index = t.emit(IrOp::AREF, IrType::PTR, raw_entries, table_index);
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, at, 0), Some(value));
+    t.store(IrOp::ASTORE, same_index, five);
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, at, 0), None);
+
+    assert_eq!(t.fload(dict, Field::DictTable, IrType::PTR), Some(table));
+    let bits = t.ki64(9);
+    t.store(IrOp::XSTORE, tail_at, bits);
+    assert_eq!(t.fload(dict, Field::DictTable, IrType::PTR), None);
+
+    let value = t.emit(IrOp::ALOAD, IrType::VAL, at, 0);
+    let k96 = t.ki64(96);
+    let raw_at = t.emit(IrOp::ADD, IrType::PTR, raw_table, k96.0);
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, at, 0), Some(value));
+    t.store(IrOp::XSTORE, raw_at, bits);
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, at, 0), None);
+}
+
 #[test]
 fn latin1_table_strs_have_known_length_unit_and_width() {
     // json_encode: a character of a str iterated one byte at a time is the shared one-unit str

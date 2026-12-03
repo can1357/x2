@@ -232,14 +232,20 @@ pub(super) fn load_global(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let in_globals = site.builtins_version == 0;
     let holder = Gc::<Dict>::exact(if in_globals { globals } else { builtins })
         .ok_or(Abort("global namespace"))?;
-    if !holder.has_embedded_table() && dict::inline_key_owner(holder).is_none() {
-        // The cached pointer is in external metadata, not a field of this allocation.
-        return uncached_global(rec, insn, site.name);
-    }
+    let detached = if holder.has_embedded_table() || dict::inline_key_owner(holder).is_some() {
+        None
+    } else {
+        let Some(word) = dict::detached_value_word(holder, site.slot) else {
+            // The cached pointer is in storage no field of the holder leads to (a projected
+            // dict's string values).
+            return uncached_global(rec, insn, site.name);
+        };
+        Some(word)
+    };
     let func = frame_function_ref(rec)?;
-    // The holder's entry is read where it is: a key appended to the holder later (a lazily
-    // resolved global) does not move it. A name found in the builtins also relies on its
-    // absence from the globals, which an appended key can end.
+    // The holder's entry is read where it is: a key appended to an embedded table later (a
+    // lazily resolved global) does not move it. A name found in the builtins also relies on
+    // its absence from the globals, which an appended key can end.
     let slot = Some(site.slot);
     if in_globals {
         guard_namespace(rec, func, Field::FuncGlobals, globals, site.globals_version, slot)?;
@@ -247,9 +253,25 @@ pub(super) fn load_global(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         guard_namespace(rec, func, Field::FuncGlobals, globals, site.globals_version, None)?;
         guard_namespace(rec, func, Field::FuncBuiltins, builtins, site.builtins_version, slot)?;
     }
-    let value = slot_value(rec, holder, site.slot)?;
+    let value = match detached {
+        Some(word) => detached_global_value(rec, holder, word)?,
+        None => slot_value(rec, holder, site.slot)?,
+    };
     rec.set(insn.a, value);
     Ok(())
+}
+
+/// The value of the global whose entry is item `word` of the detached table of the
+/// namespace `dict` ([`dict::detached_value_word`]): `FLOAD dict.table`, the table pointer
+/// read where the load is (a rebuild or a growth replaces the buffer), then `AREF` and
+/// `ALOAD`. The caller checked the dict's keys version ([`guard_namespace`]), which a
+/// clear, a rebuild and a growth reset, so the table is there with the entry in place.
+fn detached_global_value(rec: &mut Recorder, dict: Gc<Dict>, word: usize) -> RecResult<IrRef> {
+    let dict_ref = rec.kobj(dict.value(runtime(rec)))?;
+    let table = rec.emit(IrOp::FLOAD, IrType::PTR, dict_ref.0, Field::DictTable as u16)?;
+    let index = ki64(rec, i64::try_from(word).map_err(|_| Abort("entry index"))?)?;
+    let at = aref(rec, table, index)?;
+    rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)
 }
 
 /// The value at `slot`, an entry value of `dict`'s current storage, loaded through the dict
