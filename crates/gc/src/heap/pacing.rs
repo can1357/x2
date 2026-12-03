@@ -38,6 +38,9 @@ const PREMATURE_FLOOR: usize = 4 << 20;
 /// Age fieldless arena survivors only when they are common: the 256K string ring kept
 /// 46–70% of candidates alive, but the 1K ring kept less than 1%, too few to replay owners.
 const AGING_SURVIVAL_DIVISOR: usize = 8;
+/// Turn's-end checks in a row, after turns under half the turn-sized budget, that end it
+/// ([`Nursery::turn_ended`]).
+const TURN_FLOOR_TURNS: u8 = 4;
 
 pub(super) struct Nursery {
     pub(super) bytes: usize,
@@ -52,6 +55,11 @@ pub(super) struct Nursery {
     /// examined: the budget may then pass the ceiling ([`Self::limit`]).
     surviving: bool,
     promoted_since_major: usize,
+    /// The budget that holds a whole event-loop turn ([`Self::turn_ended`]), or zero: a
+    /// floor under the ceiling.
+    turn: usize,
+    /// Turns in a row under half of `turn`.
+    small_turns: u8,
     /// Bytes the minors promoted that the next major found dead again, as the latest
     /// majors measured them: a burst this long would have died young in a nursery that
     /// much larger ([`Self::limit`]).
@@ -76,6 +84,8 @@ impl Nursery {
             live: 0,
             surviving: false,
             promoted_since_major: 0,
+            turn: 0,
+            small_turns: 0,
             premature: 0,
             examined_since_major: 0,
             fieldless_survivors: 0,
@@ -139,7 +149,7 @@ impl Nursery {
         let surviving = young != 0 && freed < young.div_ceil(2);
         if young != 0 && !surviving && self.surviving {
             self.surviving = false;
-            self.bytes = self.bytes.min(self.ceiling);
+            self.bytes = self.bytes.min(if self.ceiling > self.turn { self.ceiling } else { self.turn });
         }
         self.pause_ceiling = if surviving {
             // A minor that keeps most of what it examines marks the same survivors at any
@@ -153,7 +163,8 @@ impl Nursery {
             // a pause was slightly under target.
             self.bytes
         } else {
-            self.maximum
+            // A turn-sized budget may pass the maximum: its minor runs at the turn's end.
+            self.maximum.max(self.turn)
         };
         if self.bytes > self.pause_ceiling {
             self.bytes = self.pause_ceiling;
@@ -183,6 +194,64 @@ impl Nursery {
         self.streak += 1;
         if self.streak == 2 {
             self.grow();
+        }
+    }
+
+    /// Notes the size of the event-loop turn that just ended. `kept` is whether a budget
+    /// minor inside it kept most of what it examined: the budget ran out inside the turn's
+    /// burst, whose objects die by the turn's end, where a collection frees them unmarked.
+    /// The nursery then holds such a turn whole (its bytes and an eighth) as a floor under
+    /// the ceiling, when that fits the live bytes plus the premature promotions the majors
+    /// measured ([`Self::limit`]'s surviving reach); a longer turn starts the next one at
+    /// half the ceiling. [`TURN_FLOOR_TURNS`] turn's-end checks in a row after turns under half the
+    /// floor end it.
+    pub(super) fn turn_ended(&mut self, turn: usize, kept: bool) {
+        if self.minimum >= self.maximum {
+            return;
+        }
+        if kept {
+            let reach = self.maximum.saturating_mul(SURVIVING_BUDGET_FACTOR);
+            let cap = self.live.saturating_add(self.premature).min(reach);
+            let wanted = turn.saturating_add(turn / 8);
+            if wanted > cap {
+                // Too long to hold, and longer than the budget: the next turn's first minor
+                // finds its burst live at
+                // any budget it can have, and promotes less of it at half the ceiling. The
+                // samples inside the turn grow the budget back.
+                self.turn = 0;
+                if turn > self.bytes {
+                    self.bytes = self.bytes.min((self.ceiling / 2).max(self.minimum));
+                }
+            } else if wanted > self.turn {
+                self.turn = wanted;
+                self.small_turns = 0;
+                if wanted > self.bytes {
+                    self.bytes = wanted;
+                    self.streak = 0;
+                }
+            }
+        } else if self.turn != 0 {
+            if turn < self.turn / 2 {
+                self.small_turns += 1;
+                if self.small_turns == TURN_FLOOR_TURNS {
+                    self.turn = 0;
+                    self.bytes = self.bytes.min(self.limit());
+                }
+            } else {
+                self.small_turns = 0;
+            }
+        }
+    }
+
+    /// Drops the turn-sized budget: the program's turns are small again.
+    pub(super) fn leave_bursts(&mut self) {
+        if self.turn != 0 {
+            self.turn = 0;
+            self.small_turns = 0;
+            let limit = self.limit();
+            if self.bytes > limit {
+                self.bytes = limit;
+            }
         }
     }
 
@@ -250,13 +319,14 @@ impl Nursery {
     /// objects, so it adds less garbage to the peak than a quarter of the live heap that
     /// mostly dies. Twice the live heap cost binary_trees 1.7% of its instructions.
     fn limit(&self) -> usize {
-        if self.surviving {
+        let limit = if self.surviving {
             let reach = self.maximum.saturating_mul(SURVIVING_BUDGET_FACTOR);
             let burst = self.premature.saturating_sub(self.promoted_since_major);
             self.ceiling.max(self.live.saturating_add(burst).min(reach))
         } else {
             self.ceiling
-        }
+        };
+        limit.max(self.turn)
     }
 
     fn grow(&mut self) {
@@ -391,6 +461,54 @@ mod tests {
         assert_eq!(burst_budget(&mut nursery, 0), live + 20 * MB, "the promotions stayed live");
         major(&mut nursery, 400 * MB, 400 * MB);
         assert_eq!(burst_budget(&mut nursery, 0), 4 * DEFAULT_MAX_BUDGET, "within the reach");
+    }
+
+    /// A turn whose burst a budget minor found live is held whole, but only when it fits
+    /// the live bytes plus the premature promotions the majors measured.
+    #[test]
+    fn a_turn_is_held_only_within_the_live_bytes_and_measured_premature_promotion() {
+        const MB: usize = 1 << 20;
+        let mut nursery = Nursery::new(DEFAULT_BUDGET, DEFAULT_MAX_BUDGET);
+        let major = |nursery: &mut Nursery, promoted: usize, freed: usize| {
+            nursery.note_promotions(promoted);
+            nursery.after_major(&Census {
+                bytes: 48 * MB,
+                freed_old_bytes: freed,
+                ..Census::default()
+            }, false);
+        };
+        major(&mut nursery, 0, 0);
+        nursery.turn_ended(64 * MB, true);
+        assert_eq!(nursery.bytes, DEFAULT_BUDGET, "no major found promotions dead");
+        nursery.turn_ended(40 * MB, true);
+        assert_eq!(nursery.bytes, 45 * MB, "within the live bytes: the turn and an eighth");
+        major(&mut nursery, 40 * MB, 40 * MB);
+        nursery.turn_ended(64 * MB, true);
+        assert_eq!(nursery.bytes, 72 * MB);
+        nursery.turn_ended(32 * MB, true);
+        assert_eq!(nursery.bytes, 72 * MB, "a shorter turn takes nothing away");
+        major(&mut nursery, 0, 0);
+        assert_eq!(nursery.bytes, 72 * MB, "a major's ceiling leaves the held turn");
+        nursery.turn_ended(80 * MB, true);
+        assert_eq!(nursery.bytes, super::SMALL_HEAP_CEILING / 2, "too long: half the ceiling");
+        nursery.after_major(&Census { bytes: 48 * MB, ..Census::default() }, true);
+        assert_eq!(nursery.bytes, super::SMALL_HEAP_CEILING / 2);
+
+        nursery.turn_ended(64 * MB, true);
+        assert_eq!(nursery.bytes, 72 * MB);
+        for _ in 1..super::TURN_FLOOR_TURNS {
+            nursery.turn_ended(MB, false);
+        }
+        nursery.turn_ended(64 * MB, false);
+        for _ in 1..super::TURN_FLOOR_TURNS {
+            nursery.turn_ended(MB, false);
+        }
+        assert_eq!(nursery.bytes, 72 * MB, "a turn of its size keeps the floor");
+        nursery.turn_ended(MB, false);
+        assert_eq!(nursery.bytes, 12 * MB, "the turns shrank");
+        let mut fixed = Nursery::new(DEFAULT_BUDGET, DEFAULT_BUDGET);
+        fixed.turn_ended(DEFAULT_BUDGET * 2, true);
+        assert_eq!(fixed.bytes, DEFAULT_BUDGET, "a fixed nursery keeps its size");
     }
 
     #[test]

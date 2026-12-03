@@ -2190,6 +2190,9 @@ fn run_until_idle(vm: &mut VmThread) -> PyResult<()> {
             }
             continue;
         }
+        if vm.rt.heap_mut().note_turn() {
+            collect_at_turn(vm)?;
+        }
         run_due_timers(vm, hv)?;
         run_io(vm, hv)?;
         run_immediates(vm, hv)?;
@@ -2208,6 +2211,19 @@ fn run_until_idle(vm: &mut VmThread) -> PyResult<()> {
         }
         wait_for_work(vm, hv)?;
     }
+}
+
+/// The end of a loop turn: the job queues are empty and the next timers, IO callbacks and
+/// immediates have not started, so what the turn's jobs allocated is mostly dead. Lets the
+/// heap collect it now ([`gc::Heap::collect_at_turn`]) rather than in the middle of the next
+/// turn's burst, when the nursery budget happens to run out.
+#[cold]
+fn collect_at_turn(vm: &mut VmThread) -> PyResult<()> {
+    let floor = vm.driver_native_sp();
+    if vm.rt.heap_mut().collect_at_turn(floor) {
+        vm.service_collector_queues()?;
+    }
+    Ok(())
 }
 
 /// Calls the `onIdle` hook (Node's `beforeExit`); true when it scheduled more work.

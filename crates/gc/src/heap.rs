@@ -388,6 +388,28 @@ pub struct Heap {
     major_generation: usize,
     /// `stats.major_time` when the last major collection was logged.
     major_time_logged: Duration,
+    /// Whether a minor inside the turn left work for its end ([`Self::note_turn`]).
+    turn_forced: bool,
+    /// Whether the heap is in burst mode, where the turn rules hold ([`Self::note_turn`]).
+    burst: bool,
+    /// Turns in a row, in burst mode, under an eighth of the nursery budget.
+    small_turns: u8,
+    /// Turn ends the event loop reported ([`Self::note_turn`]).
+    turns: u32,
+    /// `turns` at the last major collection and at the one before it: a heap whose turns
+    /// ended since then starts its cycles at a turn's end.
+    turns_at_major: u32,
+    turns_before_major: u32,
+    /// Whether a minor inside a turn left old growth past the limit of a turn's end.
+    turn_major: bool,
+    /// Whether a budget minor inside the turn kept most of what it examined.
+    turn_kept: bool,
+    /// `stats.bytes_allocated` at the last turn end, and its growth over the turn that
+    /// ended there: the turn's bytes, give or take the change of the unused grants.
+    turn_start: u64,
+    turn_bytes: u64,
+    /// Whether the limit of a turn's end applies ([`Self::major_limit`]).
+    at_turn: bool,
     /// The function space's cursors ([`Space::Functions`]): out of line and declared last,
     /// so the fields the generic allocation paths use lie as they did without the space.
     function_cursors: Box<FunctionCursors>,
@@ -470,7 +492,18 @@ impl Heap {
             conservative_hits: Vec::new(),
             log: CollectionLog::default(),
             major_generation: 2,
-            major_time_logged: Duration::ZERO,            function_cursors: Box::new([Cursor::EMPTY; CLASS_COUNT]),
+            major_time_logged: Duration::ZERO,
+            turn_forced: false,
+            burst: false,
+            small_turns: 0,
+            turns: 0,
+            turns_at_major: 0,
+            turns_before_major: 0,
+            turn_major: false,
+            turn_kept: false,
+            turn_start: 0,
+            turn_bytes: 0,
+            at_turn: false,            function_cursors: Box::new([Cursor::EMPTY; CLASS_COUNT]),
             function_grants: 0,
 
         };
@@ -656,6 +689,10 @@ impl Heap {
         } else {
             1
         };
+        // A heap whose turns end starts its cycle at a turn's end, where the turn's burst
+        // is dead: inside a turn the growth is doubled.
+        let turn = if self.burst && self.turns != self.turns_before_major && !self.at_turn { 4 } else { 1 };
+        let backoff = if backoff > turn { backoff } else { turn };
         let percent = percent.saturating_mul(if startup > backoff { startup } else { backoff });
         let growth = 100 + percent;
         let grown = (self.size_after_major / 100).saturating_mul(growth);

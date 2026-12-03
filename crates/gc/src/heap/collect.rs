@@ -431,6 +431,16 @@ impl Liveness<'_> {
     }
 }
 
+/// The part of the nursery budget (one in this many) that must be in use for a turn's end
+/// to collect.
+const TURN_FLOOR_DIVISOR: usize = 8;
+/// Turns in a row under an eighth of the nursery budget that end burst mode
+/// ([`Heap::note_turn`]).
+const TURN_BURST_TURNS: u8 = 4;
+/// The most bytes the last major may have left for a cycle that starts at a turn's end to
+/// run in that one pause.
+const TURN_MAJOR_BYTES: usize = 64 << 20;
+
 /// Collection requested at an explicit mutator safepoint.
 #[repr(u8)]
 #[derive(Clone, Copy)]
@@ -439,6 +449,8 @@ enum ExplicitCollection {
     Young,
     Finish,
     Snapshot,
+    Turn,
+    TurnMajor,
 }
 
 /// The snapshot entry shim takes this instead of a bare heap pointer, keeping the result
@@ -621,6 +633,165 @@ impl Heap {
         self.collect_explicit(ExplicitCollection::Young);
     }
 
+    /// Notes the end of an event-loop turn and returns whether [`Self::collect_at_turn`]
+    /// may collect. For an event loop to call at every turn: a heap outside burst mode
+    /// whose turn was small only counts the turn's bytes.
+    ///
+    /// The turn rules ([`Self::collect_at_turn`], [`Self::major_limit`]) hold in burst
+    /// mode alone. A turn after the first collection that allocated at least an eighth of
+    /// the nursery budget enters it: such a turn's end is a point where much of the nursery just died.
+    /// [`TURN_BURST_TURNS`] smaller turns in a row leave it; where every turn is small a
+    /// turn's end is always near and tells the heap nothing, and it collects by its
+    /// budget and limits alone, as a heap without an event loop.
+    #[inline]
+    pub fn note_turn(&mut self) -> bool {
+        // `bytes_allocated` counts grants whole and falls when a collection or a revocation
+        // refunds their unused parts: the difference is the turn's bytes plus the change of
+        // the unused parts, which falls below zero for a turn that allocated less than was
+        // refunded in it. Such a turn counts as empty.
+        let allocated = self.stats.bytes_allocated;
+        self.turn_bytes = allocated.saturating_sub(self.turn_start);
+        self.turn_start = allocated;
+        if !self.burst && self.turn_bytes < (self.nursery.bytes / TURN_FLOOR_DIVISOR) as u64 {
+            return false;
+        }
+        self.note_burst_turn()
+    }
+
+    /// [`Self::note_turn`] for a burst turn or a heap in burst mode.
+    #[cold]
+    fn note_burst_turn(&mut self) -> bool {
+        // `turn_bytes` counts grants whole: a refill that took a fresh arena looks like a
+        // quarter of a mebibyte allocated. Less the grants still unused it is a lower bound.
+        let turn = self.turn_bytes.saturating_sub(self.unused().1);
+        if self.stats.collections == 0 {
+            // Start-up runs before the first collection in a nursery of its own size
+            // ([`Self::set_startup_nursery`]); its turns are no bursts of the program.
+            return false;
+        }
+        if turn >= (self.nursery.bytes / TURN_FLOOR_DIVISOR) as u64 {
+            self.burst = true;
+            self.small_turns = 0;
+        } else if !self.burst {
+            return false;
+        } else {
+            self.small_turns += 1;
+            if self.small_turns == TURN_BURST_TURNS {
+                self.leave_burst_mode();
+                return false;
+            }
+        }
+        self.turns = self.turns.wrapping_add(1);
+        self.turn_forced
+            || self.stats.bytes_allocated.saturating_add(self.turn_bytes) > self.bytes_limit
+    }
+
+    /// Ends burst mode: the turn rules stop and what they left pending is dropped.
+    fn leave_burst_mode(&mut self) {
+        self.burst = false;
+        self.small_turns = 0;
+        self.turn_forced = false;
+        self.turn_kept = false;
+        self.turn_major = false;
+        self.turns_before_major = self.turns;
+        self.turns_at_major = self.turns;
+        self.nursery.leave_bursts();
+        self.refresh_limits();
+    }
+
+    /// Whether old growth is past the limit that holds at a turn's end, for a heap in
+    /// burst mode whose turns end ([`Self::major_limit`]).
+    fn due_at_turn(&mut self) -> bool {
+        if self.config.stress || !self.burst || self.turns == self.turns_before_major {
+            return false;
+        }
+        self.at_turn = true;
+        let due = self.major_due();
+        self.at_turn = false;
+        due
+    }
+
+    /// Collects at the end of an event-loop turn ([`Self::note_turn`]): the program's job
+    /// queue is empty and it is about to run the next task or wait for one. What the turn
+    /// allocated is then mostly dead (a burst of pending promises has settled), so a minor
+    /// collection here marks only roots, and the next turn starts with an empty nursery
+    /// instead of running out of budget in the middle of its burst, when everything the
+    /// burst holds is live and would be promoted for nothing.
+    ///
+    /// The minor runs when the next turn would not fit: the bytes allocated since the last
+    /// collection plus those of the turn that just ended pass the nursery budget, and at
+    /// least an eighth of the budget is in use. A program of small turns thus collects
+    /// within one turn of where the budget alone would have it, and a burst as large as
+    /// the budget at its own end. The minor is an automatic one in every respect: a sample
+    /// for the budget when the allocation path's would be, and it may start a major cycle.
+    /// A cycle that a minor inside the turn left for its end runs first
+    /// ([`Self::major_limit`]). Returns whether anything was collected.
+    ///
+    /// `floor` as for [`Self::collect_young_with_native_floor`].
+    ///
+    /// # Panics
+    /// As [`Self::collect`].
+    pub fn collect_at_turn(&mut self, floor: *const u8) -> bool {
+        self.turn_forced = false;
+        if !self.automatic || self.marking || self.config.stress || self.observer.is_some() {
+            cold_path();
+            return false;
+        }
+        let turn = self.turn_bytes as usize;
+        let before = self.nursery.bytes;
+        self.nursery.turn_ended(turn, mem::take(&mut self.turn_kept));
+        if self.nursery.bytes != before {
+            self.refresh_limits();
+        }
+        let operation = if mem::take(&mut self.turn_major) && self.due_at_turn() {
+            ExplicitCollection::TurnMajor
+        } else {
+            let allocated =
+                (self.bytes_since_collection() as u64).saturating_sub(self.reclaimed.0) as usize;
+            let budget = self.nursery.bytes;
+            if allocated < budget / TURN_FLOOR_DIVISOR || allocated.saturating_add(turn) <= budget {
+                return false;
+            }
+            ExplicitCollection::Turn
+        };
+        self.native_floor = Some(floor.addr());
+        self.collect_explicit(operation);
+        self.native_floor = None;
+        true
+    }
+
+    fn collect_turn(&mut self) {
+        let started = self.enter();
+        // The allocation the budget is asked to hold next: another turn like this one.
+        self.minor(Some(self.turn_bytes as usize));
+        if self.due_at_turn() || self.major_due() {
+            self.turn_major_cycle();
+        }
+        self.leave(started);
+    }
+
+    /// The major cycle of a turn's end. What the turn allocated is dead here, so the cycle
+    /// marks the live heap alone; one that starts inside a later turn also marks the burst
+    /// that turn holds and keeps what the turn allocates while it marks. A heap whose last
+    /// major left at most [`TURN_MAJOR_BYTES`] is collected in this pause; a larger one
+    /// gets the incremental cycle.
+    fn turn_major_cycle(&mut self) {
+        self.start_major();
+        if self.size_after_major <= TURN_MAJOR_BYTES {
+            // An automatic cycle: it trains the nursery ceiling and the growth like one
+            // that the allocation path finishes.
+            self.at_turn = true;
+            self.finish_major(None);
+            self.at_turn = false;
+        }
+    }
+
+    fn collect_turn_major(&mut self) {
+        let started = self.enter();
+        self.turn_major_cycle();
+        self.leave(started);
+    }
+
     fn collect_minor_or_finish(&mut self) {
         let started = self.enter();
         if self.marking {
@@ -656,8 +827,20 @@ impl Heap {
                 self.verify_point("after a marking slice");
             }
         } else {
-            self.minor(Some(pending));
-            if self.major_due() {
+            let census = self.minor(Some(pending));
+            let kept = census.promoted_bytes + census.retained_bytes;
+            if self.burst && kept != 0 && kept >= census.freed_bytes {
+                // The budget ran out inside a turn's burst: the turn's end sizes it.
+                self.turn_kept = true;
+                self.turn_forced = true;
+            }
+            if !self.major_due() {
+                // Past the ordinary limit inside a turn: the cycle waits for the turn's end.
+                if self.due_at_turn() {
+                    self.turn_major = true;
+                    self.turn_forced = true;
+                }
+            } else {
                 self.start_major();
                 // An allocation of a nursery or more would finish the cycle at the next step
                 // anyway ([`Self::slice_budget`]); finishing it now frees the garbage it
@@ -891,6 +1074,8 @@ impl Heap {
         match operation {
             ExplicitCollection::Full => heap.collect_full(|_| {}),
             ExplicitCollection::Young => heap.collect_minor_or_finish(),
+            ExplicitCollection::Turn => heap.collect_turn(),
+            ExplicitCollection::TurnMajor => heap.collect_turn_major(),
             ExplicitCollection::Finish => heap.finish_cycle_inner(),
             ExplicitCollection::Snapshot => {
                 let roots = snapshot.expect("snapshot request");
@@ -947,7 +1132,7 @@ impl Heap {
 
     /// A minor collection: marks the young objects reachable from the roots and the
     /// remembered owners, then keeps newly discovered finalizers and their referents young.
-    fn minor(&mut self, pending: Option<usize>) {
+    fn minor(&mut self, pending: Option<usize>) -> Census {
         let started = Instant::now();
         let sample = !self.config.stress
             && pending.is_some_and(|pending| {
@@ -1110,6 +1295,7 @@ impl Heap {
         self.count_young_survivors(&census);
         self.finish_collection(census);
         self.verify_point("after a minor collection");
+        census
     }
 
     /// Counts the minors in a row that kept under an eighth of the young bytes they examined
@@ -1187,7 +1373,7 @@ impl Heap {
     /// marking, and sweeps the whole heap. A normal automatic step carries its pending
     /// allocation, may defer a long remark walk once, and samples old deaths on completion.
     fn finish_major(&mut self, pending: Option<usize>) {
-        let sample = pending.is_some();
+        let sample = pending.is_some() || self.at_turn;
         let started = Instant::now();
         let heap_size = self.live_object_count();
         self.verify_point("before a major collection's final phase");
@@ -1297,6 +1483,8 @@ impl Heap {
                 (self.major_backoff + 1).min(super::pacing::MAJOR_BACKOFF_LIMIT)
             };
         }
+        self.turns_before_major = self.turns_at_major;
+        self.turns_at_major = self.turns;
         self.stats.major_collections += 1;
         self.stats.minor_collections_since_major = 0;
         self.stats.major_objects_collected += census.freed_objects as u64;
@@ -4241,6 +4429,166 @@ mod tests {
         }
         fixture.heap.promote_all();
         assert_eq!(automatic_major(&mut fixture, 4 << 20), 150 << 20, "old garbage");
+    }
+
+    /// A turn's end collects when another turn like the one that ended would not fit
+    /// the budget, so small turns collect where the budget would and a burst at its end.
+    #[test]
+    fn a_turns_end_collects_when_the_next_turn_would_not_fit() {
+        let turn = |fixture: &mut Fixture, bytes: usize| {
+            let from = fixture.heap.stats().bytes_allocated;
+            while ((fixture.heap.stats().bytes_allocated - from) as usize) < bytes {
+                garbage_pair(fixture, 1024);
+            }
+            scrub_stack();
+            fixture.heap.note_turn() && fixture.heap.collect_at_turn(ptr::null())
+        };
+        let mut fixture = Fixture::small();
+        collect_young(&mut fixture);
+        let budget = fixture.heap.nursery.bytes;
+        // Burst turns: none collects until one more would pass the budget.
+        let mut turns = 0;
+        while !turn(&mut fixture, budget / 10 * 3) {
+            turns += 1;
+            assert!(turns < 3, "the budget's own minor came first");
+        }
+        assert_eq!(turns, 2, "three turns of three tenths fit, a fourth would not");
+        assert_eq!(fixture.heap.stats().minor_collections, 2);
+        assert_eq!(fixture.heap.bytes_since_collection(), 0);
+        // A burst of most of the budget is collected at its own end.
+        let budget = fixture.heap.nursery.bytes;
+        assert!(turn(&mut fixture, budget / 4 * 3));
+        assert_eq!(fixture.heap.stats().minor_collections, 3);
+        // Under an eighth of the budget in use, even a turn that would not fit waits.
+        fixture.heap.turn_bytes = 2 * fixture.heap.nursery.bytes as u64;
+        garbage_pair(&mut fixture, 1024);
+        assert!(!fixture.heap.collect_at_turn(ptr::null()));
+    }
+
+    /// The turn rules hold in burst mode alone: a turn of an eighth of the budget enters
+    /// it, and a few small turns in a row leave it and drop what the rules left pending.
+    #[test]
+    fn a_burst_turn_enters_burst_mode_and_small_turns_leave_it() {
+        let mut fixture = Fixture::small();
+        let burst = |fixture: &mut Fixture| {
+            let from = fixture.heap.stats().bytes_allocated;
+            // Twice the share: the heap discounts the grants still unused.
+            while ((fixture.heap.stats().bytes_allocated - from) as usize) < fixture.heap.nursery.bytes / 4 {
+                garbage_pair(fixture, 1024);
+            }
+            fixture.heap.note_turn();
+        };
+        burst(&mut fixture);
+        assert!(!fixture.heap.burst, "start-up, before the first collection, is no burst");
+        collect_young(&mut fixture);
+        fixture.heap.size_after_major = 100 << 20;
+        for _ in 0..64 {
+            garbage_pair(&mut fixture, 1024);
+            assert!(!fixture.heap.note_turn(), "small turns only count bytes");
+        }
+        assert!(!fixture.heap.burst);
+        assert_eq!(fixture.heap.major_limit(), 150 << 20);
+        fixture.heap.stats.live_bytes = 200 << 20;
+        assert!(!fixture.heap.due_at_turn());
+
+        burst(&mut fixture);
+        assert!(fixture.heap.burst);
+        assert_eq!(fixture.heap.major_limit(), 300 << 20, "inside a turn");
+        assert!(fixture.heap.due_at_turn());
+        fixture.heap.turn_major = true;
+        fixture.heap.turn_forced = true;
+
+        for _ in 1..super::TURN_BURST_TURNS {
+            garbage_pair(&mut fixture, 1024);
+            assert!(fixture.heap.note_turn(), "the pending cycle still asks for a turn's end");
+            assert!(fixture.heap.burst);
+        }
+        garbage_pair(&mut fixture, 1024);
+        assert!(!fixture.heap.note_turn());
+        assert!(!fixture.heap.burst && !fixture.heap.turn_major && !fixture.heap.turn_forced);
+        assert_eq!(fixture.heap.major_limit(), 150 << 20, "the ordinary limit again");
+        assert!(!fixture.heap.due_at_turn());
+    }
+
+    /// Puts `heap` in burst mode with a turn's end seen.
+    fn in_burst(heap: &mut super::Heap) {
+        heap.burst = true;
+        heap.turns += 1;
+    }
+
+    /// A heap whose turns end starts its major cycle at a turn's end, where the turn's
+    /// burst is dead: inside a turn the growth is four times as large, and the state ends
+    /// with the second major in a row that saw no turn end.
+    #[test]
+    fn a_heap_with_turns_defers_its_major_cycle_to_a_turns_end() {
+        let mut fixture = Fixture::small();
+        fixture.heap.size_after_major = 100 << 20;
+        assert_eq!(fixture.heap.major_limit(), 150 << 20, "no turn has ended");
+        in_burst(&mut fixture.heap);
+        assert_eq!(fixture.heap.major_limit(), 300 << 20, "inside a turn");
+        fixture.heap.stats.live_bytes = 200 << 20;
+        assert!(!fixture.heap.major_due());
+        assert!(fixture.heap.due_at_turn(), "the limit of a turn's end is the ordinary one");
+        for limit in [300, 150] {
+            collect(&mut fixture);
+            fixture.heap.size_after_major = 100 << 20;
+            assert_eq!(fixture.heap.major_limit(), limit << 20);
+        }
+        assert!(!fixture.heap.due_at_turn(), "the program stopped having turns");
+    }
+
+    /// The cycle a minor inside a turn left for the turn's end runs there, in that pause
+    /// when the last major left a small heap and incrementally otherwise.
+    #[test]
+    fn a_turns_end_runs_the_major_a_minor_inside_the_turn_left_for_it() {
+        let wanted = |fixture: &mut Fixture, after_major: usize| {
+            in_burst(&mut fixture.heap);
+            fixture.heap.size_after_major = after_major;
+            fixture.heap.stats.live_bytes = 3 * after_major;
+            fixture.heap.turn_major = true;
+            fixture.heap.turn_forced = true;
+            assert!(fixture.heap.note_turn());
+            scrub_stack();
+            assert!(fixture.heap.collect_at_turn(ptr::null()));
+        };
+        let mut fixture = Fixture::small();
+        root_pair(&mut fixture, Value::NONE);
+        collect_young(&mut fixture);
+        wanted(&mut fixture, super::TURN_MAJOR_BYTES);
+        assert!(!fixture.heap.marking, "a small heap is collected in the pause");
+        assert_eq!(fixture.heap.stats().major_collections, 1);
+        assert!(!fixture.heap.turn_major);
+
+        wanted(&mut fixture, super::TURN_MAJOR_BYTES + 1);
+        assert!(fixture.heap.marking, "a larger heap gets the incremental cycle");
+        assert_eq!(fixture.heap.stats().major_collections, 1);
+        collect(&mut fixture);
+    }
+
+    /// A budget minor inside a turn that keeps an appreciable part of what it examined asks
+    /// the turn's end to size the nursery; one that frees nearly all does not.
+    #[test]
+    fn a_budget_minor_that_keeps_most_inside_a_turn_asks_for_the_turns_end() {
+        let mut fixture = Fixture::small();
+        in_burst(&mut fixture.heap);
+        let minors = fixture.heap.stats().minor_collections;
+        while fixture.heap.stats().minor_collections == minors {
+            garbage_pair(&mut fixture, 1024);
+        }
+        assert!(!fixture.heap.turn_kept, "the minor freed most");
+        assert!(!fixture.heap.turn_forced);
+
+        let minors = fixture.heap.stats().minor_collections;
+        let mut head = Value::NONE;
+        while fixture.heap.stats().minor_collections == minors {
+            head = value(fixture.pair(head, Value::NONE));
+            let roots = fixture.roots();
+            roots.stack[0] = head;
+            roots.top = 1;
+            roots.high_water = 1;
+        }
+        assert!(fixture.heap.turn_kept, "the list was live");
+        assert!(fixture.heap.turn_forced);
     }
 
     /// An automatic cycle that an explicit collection supersedes freed nothing: it counts
