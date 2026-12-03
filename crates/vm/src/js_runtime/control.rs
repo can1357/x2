@@ -919,6 +919,14 @@ pub(super) fn array_values_method(rt: &Rt, method: Option<Value>) -> bool {
     method == Some(state_rt(rt, &ARRAY_VALUES)) && NativeKind::Array.pristine_next(rt)
 }
 
+/// Whether iterating `value` runs no code: an exact array without own properties or holes
+/// under the pristine array iterator, which [`for_each_value`] walks by index.
+pub(super) fn plain_array_iteration(rt: &Rt, value: Value) -> bool {
+    Gc::<List>::exact(value).is_some_and(|items| {
+        array_values_method(rt, plain_iterator_method(rt, value)) && !list::has_holes(items)
+    })
+}
+
 /// A missing JS method may use Python iteration only on interop objects, never on a
 /// JS iterable whose public method was removed.
 pub(super) fn python_iteration_fallback(rt: &Rt, value: Value) -> bool {

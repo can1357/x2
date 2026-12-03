@@ -262,9 +262,12 @@ fn constructor_call(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
 /// Whether [`new_hook`] constructs `new ctor(...)` (the `Proxy` constructor, a proxy or a
 /// bound function).
 pub(crate) fn constructs(rt: &Rt, ctor: Value) -> bool {
-    is_proxy(rt, ctor)
-        || super::protos::bound_parts(ctor).is_some()
-        || (ctor.is_obj() && super::type_rt(rt, &CONSTRUCTOR_TYPE).is_some_and(|ty| ty.value(rt) == ctor))
+    is_proxy(rt, ctor) || super::protos::bound_parts(ctor).is_some() || is_proxy_constructor(rt, ctor)
+}
+
+/// Whether `ctor` is the `Proxy` constructor, whose `new` only allocates.
+pub(crate) fn is_proxy_constructor(rt: &Rt, ctor: Value) -> bool {
+    ctor.is_obj() && super::type_rt(rt, &CONSTRUCTOR_TYPE).is_some_and(|ty| ty.value(rt) == ctor)
 }
 
 /// `new ctor(...args)` when `ctor` is the `Proxy` constructor or a proxy; `None` for any
@@ -276,7 +279,7 @@ pub(crate) fn new_hook(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Opt
     if is_proxy(rt, ctor) || super::protos::bound_parts(ctor).is_some() {
         return construct(rt, ctor, args, ctor).map(Some);
     }
-    if ctor.is_obj() && super::type_rt(rt, &CONSTRUCTOR_TYPE).is_some_and(|ty| ty.value(rt) == ctor) {
+    if is_proxy_constructor(rt, ctor) {
         return create(rt, arg(args, 0), arg(args, 1)).map(Some);
     }
     Ok(None)

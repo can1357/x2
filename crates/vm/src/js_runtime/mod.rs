@@ -1182,7 +1182,21 @@ fn js_reference_apply(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
 static JS_NEW: MethodDef = MethodDef::method(
     "_js_new",
     NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: js_new },
-);
+).with_trace(trace_js_new);
+
+/// `new ctor(...args)` from a trace when the construction runs no guest code: the `Proxy`
+/// constructor, or the builtin `Map`/`Set` over items its initializer reads natively
+/// ([`collections::trace_construct`]).
+fn trace_js_new(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let (&ctor, rest) = args.split_first()?;
+    if !names.is_none() {
+        return None;
+    }
+    if proxy::is_proxy_constructor(rt, ctor) {
+        return Some(proxy::new_hook(rt, ctor, rest).map(|made| made.expect("the Proxy constructor constructs")));
+    }
+    collections::trace_construct(rt, ctor, rest)
+}
 static JS_CONSTRUCTOR_RESULT: MethodDef = MethodDef::method(
     "_js_constructor_result",
     NativeFn::Positional { min: 1, max: 3, f: js_constructor_result },

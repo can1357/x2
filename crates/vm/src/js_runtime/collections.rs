@@ -291,6 +291,35 @@ pub unsafe fn trace_empty_collection(rt: &mut Rt, class: Gc<Type>) -> PyResult<V
     instance::new(rt, class)
 }
 
+/// `new Map(items)`/`new Set(items)` of the builtin class `ctor` from a compiled trace, when
+/// the construction runs no guest code: the class keeps its builtin `__new__` and
+/// initializer ([`empty_collection_plan`]) and `items` is absent or an array the pristine
+/// array iterator walks (of hole-free `[key, value]` arrays for a `Map`). `None` otherwise.
+pub(super) fn trace_construct(rt: &mut Rt, ctor: Value, args: &[Value]) -> Option<PyResult<Value>> {
+    let (class, ..) = empty_collection_plan(rt, ctor)?;
+    let map = type_rt(rt, &JS_MAP_TYPE) == Some(class);
+    let iterable = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if !(iterable.is_none() || iterable.is_undefined()) {
+        let items = Gc::<List>::exact(iterable)?;
+        let entries = || {
+            (0..list::len(items)).all(|index| {
+                list::item_at(items, index)
+                    .and_then(|entry| Gc::<List>::exact(entry))
+                    .is_some_and(|entry| list::len(entry) >= 2 && !list::has_holes(entry))
+            })
+        };
+        if !super::control::plain_array_iteration(rt, iterable) || (map && !entries()) {
+            return None;
+        }
+    }
+    Some(abi::rooted(rt, 1, |rt, roots| {
+        let object = instance::new(rt, class)?;
+        roots.set(0, object);
+        if map { map_init(rt, object, iterable) } else { set_init(rt, object, iterable) }?;
+        Ok(object)
+    }))
+}
+
 /// Iterates an iterable, feeding each item to `each`.
 fn for_each_item(rt: &mut Rt, iterable: Value, each: impl FnMut(&mut Rt, Value) -> PyResult<()>) -> PyResult<()> {
     if iterable.is_none() || iterable.is_undefined() {
