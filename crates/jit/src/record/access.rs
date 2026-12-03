@@ -6808,6 +6808,8 @@ fn str_build(rec: &mut Recorder, parts: &[IrRef]) -> RecResult<IrRef> {
 /// Against a constant Latin-1 str of 2 to 8 units and a typed inline `str` (no
 /// [`Str::PREFIX_FLAG`], guarded): compare `(length ^ n) | (state & 6) | ((word0 & mask) ^ k)`
 /// with zero, where `word0` is the first 8 data bytes ([`latin1_word_equal`]).
+/// Two strs whose lengths differed at recording: guard the lengths apart ([`unequal_lengths`])
+/// and compare two constants that never match.
 /// Otherwise compare the pure `str_eq` helper's result with `True`.
 pub(super) fn str_equal(
     rec: &mut Recorder,
@@ -6883,8 +6885,45 @@ pub(super) fn str_equal(
         let zero = ki64(rec, 0)?;
         return Ok([key, zero]);
     }
+    if let Some(unequal) = unequal_lengths(rec, (a, va), (b, vb))? {
+        return Ok(unequal);
+    }
     let outcome = helpers::call(rec, helpers::STR_EQ, &[a, b])?;
     Ok([outcome, rec.kval(Value::TRUE)?])
+}
+
+/// [`str_equal`] of two strs (typed `str` refs or constants) whose lengths differ at
+/// recording: the lengths are guarded apart, which proves the strs unequal (equal strs are
+/// stored alike), and the answer is two constants that never compare equal. A `switch` over
+/// string tags rejects most of its cases this way without a call. `None` for other operands
+/// or equal lengths; the exit of the guard runs the comparison again.
+fn unequal_lengths(
+    rec: &mut Recorder,
+    (a, va): (IrRef, Value),
+    (b, vb): (IrRef, Value),
+) -> RecResult<Option<[IrRef; 2]>> {
+    let (Some(x), Some(y)) = (Gc::<Str>::exact(va), Gc::<Str>::exact(vb)) else {
+        return Ok(None);
+    };
+    if string::len(x) == string::len(y) {
+        return Ok(None);
+    }
+    let sized = |rec: &mut Recorder, r: IrRef| {
+        (r.is_const() && rec.ir().op(r) == IrOp::KOBJ) || rec.ir().ty(r).base() == IrType::STR
+    };
+    if !sized(rec, a) || !sized(rec, b) {
+        return Ok(None);
+    }
+    let mut length = |rec: &mut Recorder, r: IrRef, text: Gc<Str>| {
+        if r.is_const() {
+            ki64(rec, i64::try_from(string::len(text)).unwrap_or(i64::MAX))
+        } else {
+            rec.emit(IrOp::FLOAD, IrType::I64, r.0, Field::StrLength as u16)
+        }
+    };
+    let (first, second) = (length(rec, a, x)?, length(rec, b, y)?);
+    rec.guard(IrOp::NE, first, second)?;
+    Ok(Some([ki64(rec, 0)?, ki64(rec, 1)?]))
 }
 
 /// [`str_equal`] of two typed `str`s that were inline Latin-1 strs at recording, the first of
