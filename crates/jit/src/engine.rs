@@ -250,6 +250,9 @@ pub struct Knobs {
     /// `X2_JIT_TRIP_WINDOW=N`: the allocation window (bytes) of a JavaScript anchor's hot
     /// count instead of [`TRIP_WINDOW_BYTES`]; `0` turns the pacing off.
     pub trip_window: Option<u64>,
+    /// `X2_JIT_VERIFY`: every closed recording's IR goes through `ir::verify::verify` before
+    /// its install (always in debug builds).
+    pub verify: bool,
 }
 
 impl Knobs {
@@ -287,6 +290,7 @@ impl Knobs {
             ir_picos: number("X2_JIT_IR_PICOS"),
             stress_seed: number("X2_JIT_STRESS_SEED"),
             trip_window: number("X2_JIT_TRIP_WINDOW"),
+            verify: cfg!(debug_assertions) || on("X2_JIT_VERIFY"),
         }
     }
 }

@@ -10,12 +10,14 @@ macro_rules! data {
     };
 }
 
-/// Runs x2 with `flags` on `program`: its stdout and stderr.
+/// Runs x2 with `flags` on `program`, verifying every closed recording's IR: its stdout and
+/// stderr.
 fn run(flags: &[&str], program: &str) -> (String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_x2"))
         .args(flags)
         .arg(program)
         .env("PYTHONHASHSEED", "0")
+        .env("X2_JIT_VERIFY", "1")
         .output()
         .expect("run x2");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();

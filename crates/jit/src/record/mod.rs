@@ -7548,6 +7548,7 @@ impl TraceRecorder {
     fn complete(&self, engine: &Engine, recorder: Recorder) -> Result<(), Abort> {
         // A trace that mostly steps the interpreter (`CALLG`) costs more than it saves.
         let most = recorder.knobs.callgmax.unwrap_or(CALLG_MAX_PERCENT);
+        let verify = recorder.knobs.verify;
         // A `CALLG` step costs several interpreted instructions (a nested stepping run and its
         // boundary checks): it weighs `CALLG_WEIGHT` in the share.
         // A side or stitch trace replaces an exit's interpreted path, which runs the same steps
@@ -7591,7 +7592,7 @@ impl TraceRecorder {
             link,
             ..
         } = recorder;
-        if let Err(error) = verify::verify(&ir, Some(crate::helpers::table())) {
+        if verify && let Err(error) = verify::verify(&ir, Some(crate::helpers::table())) {
             if engine.options().dump() & JIT_DUMP_IR != 0 {
                 eprint!("[jit] invalid IR: {error}\n{}", dump::dump(&ir));
             }

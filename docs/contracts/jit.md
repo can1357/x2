@@ -872,7 +872,8 @@ module.
   needs no fast block. `X2_JIT_CALLGMAX=P` sets the recorder's quality gate (a trace with more than
   `P` percent (default 50) of its recorded instructions run as `CALLG` steps, each step weighted
   as 4 instructions, is not installed: `mostly fallback`; a side or stitch trace only when it
-  is nothing but `CALLG` steps).
+  is nothing but `CALLG` steps). `X2_JIT_VERIFY` verifies each closed recording's IR in
+  release builds too (§11).
 - **Retired roots.** Retirement unpatches the anchor, but other traces' tails still jump to
   the retired root's entry (a `Stop` link from a stitch, entry or side trace, a call, return or
   generator-call link, a fast tail linked to a loop, the root's own recursion link), with the
@@ -2580,8 +2581,9 @@ function object (globals and builtins through `func.globals`/`func.builtins`, fr
 through `func.closure`) come from the frame's function word (`XLOAD [BASE - 16]` at depth 0),
 so one entry trace serves every closure of the same code.
 
-A closed trace is verified and handed to the registered `record::Backend`
-(`TraceRecorder::set_backend`). With `--jit-dump=ir`, stdout shows `[jit] ir` and the
+A closed trace is handed to the registered `record::Backend` (`TraceRecorder::set_backend`),
+verified first (`ir::verify::verify`, a failure gives the start up as `invalid IR: …`) in debug
+builds and under `X2_JIT_VERIFY`, which the corpus runner and jitfuzz set. With `--jit-dump=ir`, stdout shows `[jit] ir` and the
 IR under the installed trace ID, matching native listings and summaries even after a
 failed recording. A backend rejection prints `[jit] uninstalled ir` and the recording's
 IR. Without a backend the recorder dumps and keeps the IR (`TraceRecorder::take_finished`)

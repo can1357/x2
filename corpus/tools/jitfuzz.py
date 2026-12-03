@@ -2438,6 +2438,9 @@ def main(blob):
             k, kind, flags, env_extra, hash_seed, limit = job
             env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/"), "PYTHONHASHSEED": hash_seed,
                    "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1", **env_extra}
+            if kind != "oracle":
+                # Every closed recording's IR is verified before its install (release builds skip it).
+                env["X2_JIT_VERIFY"] = "1"
             exe = [py] if kind == "oracle" else [req["x2"], *flags]
             if kind == "x2-noaslr":
                 exe = ["setarch", os.uname().machine, "-R", *exe]

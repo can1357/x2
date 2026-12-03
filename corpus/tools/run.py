@@ -137,6 +137,8 @@ def check(test: Path, cmd: list[str], strict: bool, timeout: float, args: argpar
     replay = {}
     if args.impl == "x2":
         replay["PYTHONHASHSEED"] = str(args.hash_seed if args.hash_seed is not None else test_seed(test, "hash"))
+        # Every closed recording's IR is verified before its install (release builds skip it).
+        replay["X2_JIT_VERIFY"] = "1"
         if args.jit_stress:
             replay["X2_JIT_STRESS_SEED"] = str(test_seed(test, "jit-stress"))
         env.update(replay)
