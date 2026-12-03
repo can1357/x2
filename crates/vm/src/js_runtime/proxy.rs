@@ -691,6 +691,16 @@ pub(super) fn define_own_property(rt: &mut Rt, object: Value, key: Value, descri
     })
 }
 
+/// `CreateDataProperty`: defines `value` as `object`'s own writable, enumerable and
+/// configurable data property `key`, or reports the refusal (a proxy's `defineProperty`
+/// trap answers for it).
+///
+/// # Errors
+/// Whatever a trap throws; `TypeError` for a broken proxy invariant.
+pub(super) fn create_data_property(rt: &mut Rt, object: Value, key: Value, value: Value) -> PyResult<Outcome> {
+    define(rt, object, key, &Descriptor::plain(value))
+}
+
 /// `[[DefineOwnProperty]]` of a parsed descriptor, whose values the caller keeps alive.
 fn define(rt: &mut Rt, object: Value, key: Value, requested: &Descriptor) -> PyResult<Outcome> {
     if modules::is_exotic(object) {

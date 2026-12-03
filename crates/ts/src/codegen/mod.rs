@@ -713,6 +713,13 @@ impl<'a> Cx<'a> {
         self.e().abc(Op::JS_SET_PROP, value, object, site);
     }
 
+    /// Defines class field `name` of `R[object]` as `R[value]`: `JS_SET_PROP` on a field site
+    /// (`compiler::Sites::fields`), which no accessor or read-only member intercepts.
+    pub(crate) fn define_field(&mut self, value: Reg, object: Reg, name: &str) {
+        let site = self.e().field_site(name);
+        self.e().abc(Op::JS_SET_PROP, value, object, site);
+    }
+
     /// `R[dst] = R[object][R[key]]` (`JS_GET_ELEM`).
     pub(crate) fn get_elem(&mut self, dst: Reg, object: Reg, key: Reg) {
         let site = self.e().item_site();

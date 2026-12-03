@@ -374,6 +374,7 @@ fn parse_sites(line: Line<'_>, text: &str, names: &[Box<str>], indices: &SymbolI
     let (call, tail) = line.split(tail, "; item ")?;
     let (item, iter) = line.split(tail, "; iter")?;
     let iter = iter.strip_prefix(' ').unwrap_or(iter);
+    let (iter, fields) = iter.split_once("; field ").unwrap_or((iter, ""));
     let mut out = Sites {
         attr: list(attr).map(|name| name_index(line, names, name, Some(indices))).collect::<Result<_>>()?,
         global: list(global).map(|name| name_index(line, names, name, Some(indices))).collect::<Result<_>>()?,
@@ -392,6 +393,9 @@ fn parse_sites(line: Line<'_>, text: &str, names: &[Box<str>], indices: &SymbolI
             "yield-from" => IterSite::YieldFrom,
             _ => return Err(line.error("unknown iterator purpose")),
         });
+    }
+    for entry in list(fields) {
+        out.fields.push(line.number(entry)?);
     }
     Ok(out)
 }

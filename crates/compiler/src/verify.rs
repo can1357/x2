@@ -74,6 +74,15 @@ fn error(
     }
 }
 
+/// `Sites::fields` names attribute sites, each once, ascending.
+fn verify_field_sites(code: &CodeUnit) -> Result<(), VerifyError> {
+    let fields = &code.sites.fields;
+    if fields.iter().any(|&site| site as usize >= code.sites.attr.len()) || !fields.is_sorted_by(|a, b| a < b) {
+        return Err(error(code, None, "site", "field sites must be ascending attribute sites"));
+    }
+    Ok(())
+}
+
 fn verify_unit(code: &CodeUnit) -> Result<(), VerifyError> {
     let instructions =
         decode(&code.code).map_err(|failure| error(code, failure.pc, "decode", failure.detail))?;
@@ -87,6 +96,7 @@ fn verify_unit(code: &CodeUnit) -> Result<(), VerifyError> {
     }
     verify_frame(code)?;
     verify_constants(code)?;
+    verify_field_sites(code)?;
     let mut sites = SiteUses::default();
     let mut backwards = BTreeSet::new();
     let mut call_ex = BTreeMap::new();

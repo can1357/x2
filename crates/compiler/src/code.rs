@@ -453,7 +453,8 @@ pub enum Intrinsic {
     JsControl,
     /// Copies the enumerable own properties of a spread operand into a fresh literal.
     JsObjectSpread,
-    /// Defines an own data or accessor property in a JavaScript object literal.
+    /// Defines an own data or accessor property in a JavaScript object literal, or a class
+    /// field on its receiver.
     JsObjectDefine,
     /// Applies an object literal's `__proto__` initializer without a global lookup.
     JsObjectWithProto,
@@ -584,6 +585,10 @@ pub struct CallSite {
 pub struct Sites {
     /// Attribute sites (`LOAD_ATTR`, `STORE_ATTR`, `DELETE_ATTR`, `LOAD_METHOD`): their name.
     pub attr: Vec<NameIdx>,
+    /// The attribute sites, ascending, whose `JS_SET_PROP` defines a class field
+    /// (`CreateDataPropertyOrThrow`) instead of assigning: a member of the receiver's class
+    /// that would intercept the assignment (an accessor, a read-only value) is shadowed.
+    pub fields: Vec<u32>,
     /// Global sites (`LOAD_GLOBAL`, `STORE_GLOBAL`, `DELETE_GLOBAL`, `LOAD_BUILD_CLASS`): their name.
     pub global: Vec<NameIdx>,
     /// Call sites.

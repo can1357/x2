@@ -584,7 +584,8 @@ macro_rules! for_each_op {
             0x9b XORKV [ABC(W, R, K)],
             /// `R[A] = K[C] | R[B]`.
             0x9c ORKV [ABC(W, R, K)],
-            /// `JavaScript` property store `R[B].name = R[A]`, name from attribute site C.
+            /// `JavaScript` property store `R[B].name = R[A]`, name from attribute site C; on a
+            /// field site (`Sites::fields`) it defines the class field instead of assigning.
             0x9d JS_SET_PROP [ABC(R, R, I_ATTR)],
             /// `JavaScript` method lookup on `R[B]`: callable to `R[A]`, receiver or `NoSelf` to
             /// `R[A+2]` (F6), as `LOAD_METHOD` leaves them; name from attribute site C.

@@ -29,7 +29,7 @@ use crate::state::VmThread;
 /// CPython 3.15's NOP, used for every opcode byte of the carrier.
 const NOP: u8 = 25;
 /// Format and version of the unwrapped payload.
-const TAG: [u8; 4] = *b"x2w\x02";
+const TAG: [u8; 4] = *b"x2w\x03";
 /// No entry in the referenced table (or `__build_class__` in the global sites table).
 const NONE: u32 = u32::MAX;
 /// An unused global cache site, as distinct from a `LOAD_BUILD_CLASS` site.
@@ -234,6 +234,7 @@ pub fn encode(code: Gc<Code>) -> Vec<u8> {
         out.u32(public);
     }
     out.indices(attr.iter().map(|name| positions[name.index()]));
+    out.indices(code.block_table(&code.block_tables().field_sites).iter().copied());
     out.indices(global.iter().zip(build_class).map(|(name, build)| {
         if build {
             NONE
@@ -532,6 +533,7 @@ fn read_body(input: &mut Reader<'_>, fields: &[Value; 18], ints: [i64; 18]) -> O
     let cell_records =
         input.vector(9, |input| Some((input.byte()?, input.u32()?, input.u32()?)))?;
     let attr_refs = input.indices()?;
+    let field_sites = input.indices()?;
     let global_refs = input.indices()?;
     let call = input.vector(4, |input| {
         let index = input.u32()?;
@@ -747,6 +749,7 @@ fn read_body(input: &mut Reader<'_>, fields: &[Value; 18], ints: [i64; 18]) -> O
         cells,
         sites: Sites {
             attr,
+            fields: field_sites,
             global,
             call,
             item,
@@ -985,6 +988,7 @@ fn load(vm: &mut VmThread, body: Body, fields: &[Value; 18]) -> PyResult<Value> 
             positions: BlockPositions::Wide(Part::Slice(&unit.positions)),
             loops: Part::Slice(&unit.loops),
             attr_names: Part::Slice(&unit.sites.attr),
+            field_sites: Part::Slice(&unit.sites.fields),
             global_names: Part::Slice(&unit.sites.global),
             call_kwnames: super::CallNames::Indices(Part::Slice(&call)),
             item_count: unit.sites.item,

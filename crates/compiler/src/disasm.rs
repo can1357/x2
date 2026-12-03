@@ -528,6 +528,13 @@ fn write_sites(out: &mut String, code: &CodeUnit, repeated: &FastSet<&str>) -> f
         };
         write!(out, "T{i} {purpose}")?;
     }
+    if !code.sites.fields.is_empty() {
+        out.push_str("; field ");
+        for (i, site) in code.sites.fields.iter().enumerate() {
+            separator(out, i);
+            write!(out, "{site}")?;
+        }
+    }
     out.push('\n');
     Ok(())
 }

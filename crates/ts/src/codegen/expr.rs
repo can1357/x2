@@ -1870,7 +1870,8 @@ impl<'a> Cx<'a> {
             None
         };
         let value = self.alloc();
-        // JsObjectDefine uses 0/1/2 for data/get/set; bit 2 requests a computed name.
+        // JsObjectDefine uses 0/1/2 for data/get/set; bit 2 requests a computed name, bit 3
+        // marks a class field (`init_field`).
         let kind = match prop {
             ObjectProp::KeyValue { value: expr, .. } => {
                 self.expr_named(expr, value, prop_name(key));

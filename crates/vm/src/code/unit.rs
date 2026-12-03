@@ -81,6 +81,7 @@ pub fn to_unit(vm: &VmThread, code: Gc<Code>) -> Option<CodeUnit> {
         cells: code.cells().to_vec(),
         sites: Sites {
             attr: code.block_table(&code.block_tables().attr_names).to_vec(),
+            fields: code.block_table(&code.block_tables().field_sites).to_vec(),
             global: code.block_table(&code.block_tables().global_names).to_vec(),
             call: code
                 .block_table(&code.block_tables().call_kwnames)

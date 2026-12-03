@@ -108,6 +108,20 @@ fn wide_pc_lines_slots_cells_sites_and_tables_have_the_contract_layout() {
 }
 
 #[test]
+fn field_sites_round_trip_after_an_empty_or_filled_iterator_list() {
+    for iter in [vec![], vec![IterSite::For]] {
+        let mut code = unit("f");
+        code.names = vec!["a".into(), "b".into()];
+        code.sites.attr = vec![NameIdx::new(0), NameIdx::new(1)];
+        code.sites.fields = vec![1];
+        code.sites.iter = iter;
+        let listing = disassemble(&code);
+        assert!(listing.contains("; field 1\n"), "{listing}");
+        assert_eq!(parse_listing(&listing).unwrap(), code);
+    }
+}
+
+#[test]
 fn units_are_depth_first_with_exactly_one_blank_separator() {
     let mut root = unit("root");
     let mut first = unit("first");

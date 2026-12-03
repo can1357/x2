@@ -630,6 +630,8 @@ impl<T> Table<T> {
 struct BlockTables {
     /// The name of each attribute site (immutable descriptors the cache arrays are built from).
     attr_names: Table<NameIdx>,
+    /// The attribute sites that define a class field (`compiler::Sites::fields`), ascending.
+    field_sites: Table<u32>,
     /// The name of each global site.
     global_names: Table<NameIdx>,
     /// The `KwNames` constant of each call site, or [`NO_KWNAMES`].
@@ -650,6 +652,7 @@ struct BlockTables {
 impl BlockTables {
     const EMPTY: Self = Self {
         attr_names: Table::EMPTY,
+        field_sites: Table::EMPTY,
         global_names: Table::EMPTY,
         call_kwnames: Table::EMPTY,
         iter_kinds: Table::EMPTY,
@@ -1749,6 +1752,12 @@ impl Code {
     /// The interned name of attribute site `site`.
     pub fn attr_name(&self, site: usize) -> Value {
         self.name_at(self.block_table(&self.block_tables().attr_names)[site])
+    }
+
+    /// Whether attribute site `site` is a `JS_SET_PROP` that defines a class field
+    /// (`compiler::Sites::fields`) rather than assigning.
+    pub fn is_field_site(&self, site: usize) -> bool {
+        u32::try_from(site).is_ok_and(|site| self.block_table(&self.block_tables().field_sites).binary_search(&site).is_ok())
     }
 
     /// The interned name of global site `site`.
@@ -2854,6 +2863,7 @@ fn prepare_unit(
             positions: BlockPositions::Wide(Part::Slice(&unit.positions)),
             loops: Part::Slice(&unit.loops),
             attr_names: Part::Slice(&unit.sites.attr),
+            field_sites: Part::Slice(&unit.sites.fields),
             global_names: Part::Slice(&unit.sites.global),
             call_kwnames: CallNames::Sites(&unit.sites.call),
             iter_kinds: Part::Slice(&unit.sites.iter),
@@ -3304,6 +3314,7 @@ fn prepare_block(
         },
         loops: Part::Blob(unit.loops()),
         attr_names: Part::Blob(unit.attr_names()),
+        field_sites: Part::Blob(unit.field_sites()),
         global_names: Part::Blob(unit.global_names()),
         call_kwnames: CallNames::Indices(Part::Blob(unit.call_kwnames())),
         iter_kinds: Part::Blob(unit.iter_sites()),
@@ -3567,6 +3578,8 @@ struct BlockParts<'a> {
     loops: Part<'a, u32, 4>,
     /// Attribute-site names.
     attr_names: Part<'a, NameIdx, 4>,
+    /// The field-defining attribute sites, ascending.
+    field_sites: Part<'a, u32, 4>,
     /// Global-site names.
     global_names: Part<'a, NameIdx, 4>,
     /// The call sites' [`NO_KWNAMES`]-or-constant-index keyword names.
@@ -3624,6 +3637,7 @@ fn build_block(
         parts.positions.len(),
         parts.loops.len(),
         parts.attr_names.len(),
+        parts.field_sites.len(),
         parts.global_names.len(),
         parts.call_kwnames.len(),
         parts.iter_kinds.len(),
@@ -3669,6 +3683,7 @@ fn build_block(
     let attr_names = plan.reserve::<NameIdx>(parts.attr_names.len());
     let global_names = plan.reserve::<NameIdx>(parts.global_names.len());
     let call_kwnames = plan.reserve::<u32>(parts.call_kwnames.len());
+    let field_sites = plan.reserve::<u32>(parts.field_sites.len());
     let hot = plan.reserve::<u16>(slots);
     let tops = match &parts.tops {
         Tops::Narrow(_) | Tops::Narrowing(_) => plan.reserve::<u8>(tops_len),
@@ -3797,6 +3812,8 @@ fn build_block(
         let call_len = parts.call_kwnames.len();
         tables.call_kwnames
             .place(base, call_kwnames, call_len, parts.call_kwnames.iter());
+        tables.field_sites
+            .place(base, field_sites, parts.field_sites.len(), parts.field_sites.iter());
         tables.hot
             .place(base, hot, slots, core::iter::repeat(counters.loop_slots));
         match &parts.tops {
@@ -4316,6 +4333,7 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
         )),
         loops: Part::Slice(code.loops()),
         attr_names: Part::Slice(code.block_table(&code.block_tables().attr_names)),
+        field_sites: Part::Slice(code.block_table(&code.block_tables().field_sites)),
         global_names: Part::Slice(code.block_table(&code.block_tables().global_names)),
         call_kwnames: CallNames::Indices(Part::Slice(code.block_table(&code.block_tables().call_kwnames))),
         iter_kinds: Part::Slice(code.block_table(&code.block_tables().iter_kinds)),

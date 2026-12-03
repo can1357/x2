@@ -183,6 +183,15 @@ pub fn js_set_prop_slow(vm: &mut VmThread, obj: Value, name: Value, val: Value) 
     ops_helpers::js_set_prop_slow(vm, obj, name, val)
 }
 
+/// `obj.name = val` as a class field definition (`CreateDataPropertyOrThrow`): the slow path
+/// of a `JS_SET_PROP` on a field site (`compiler::Sites::fields`).
+///
+/// # Errors
+/// `TypeError` when `obj` refuses the property; whatever a proxy trap throws.
+pub fn js_define_field_slow(vm: &mut VmThread, obj: Value, name: Value, val: Value) -> PyResult<()> {
+    object_literal::define_field(&mut vm.rt, obj, name, val)
+}
+
 /// Whether the receiver keeps ordinary JS properties beside a native payload.
 #[inline]
 pub fn native_expando_receiver(rt: &Rt, object: Value) -> bool {

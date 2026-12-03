@@ -3032,6 +3032,14 @@ fn own_getter_read(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bo
 /// `JS_SET_PROP`: `R[B].name = R[A]`.
 fn set_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let object = rec.value(insn.b);
+    if rec.code().is_field_site(insn.c) {
+        // A class field definition: only a plain own store lowers (its plans never run a
+        // setter); the interpreter's handler defines the field over anything intercepting.
+        if js_uses_py_attr(rec, object) && access::js_store_attr(rec, insn, object)? {
+            return Ok(());
+        }
+        return generic::callg(rec, insn);
+    }
     if let Some((name, _)) = attr_name(rec, insn)
         && access::regexp_last_index(rec, insn, name)?
     {

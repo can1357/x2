@@ -577,6 +577,14 @@ impl Emitter {
         Self::site(SiteKind::Attr, self.sites.attr.len())
     }
 
+    /// A new attribute site for `name` whose `JS_SET_PROP` defines a class field
+    /// ([`Sites::fields`]).
+    pub fn field_site(&mut self, name: &str) -> Site {
+        let site = self.attr_site(name);
+        self.sites.fields.push(site.index);
+        site
+    }
+
     /// A new global site for `name`.
     pub fn global_site(&mut self, name: &str) -> Site {
         let name = self.name(name);

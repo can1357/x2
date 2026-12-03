@@ -2415,7 +2415,7 @@ code <qualname> name=<name> file=<filename> line=<first_line>
   cells: U0 <name> slot r<s>, U1 <name> closure <i>  (omitted when empty)
   consts:                                            (omitted when empty)
     K<i> = <repr>
-  sites: attr <names>; global <names>; call <C<i> kw=K<j> …>; item <n>; iter <T<i> for|async-for|yield-from …>
+  sites: attr <names>; global <names>; call <C<i> kw=K<j> …>; item <n>; iter <T<i> for|async-for|yield-from …>[; field <attr site>, …]
   code:
   <pc:5> <line:5>  <MNEMONIC> <operands>[ [wide]]
   exceptions:                                        (omitted when empty)
@@ -2423,6 +2423,9 @@ code <qualname> name=<name> file=<filename> line=<first_line>
   loops: <pc>, …                                     (omitted when empty)
 ```
 
+- `field` (omitted when empty) lists, ascending, the attribute sites whose `JS_SET_PROP`
+  defines a class field (`CreateDataPropertyOrThrow`) instead of assigning: on a cache miss
+  the own property is defined over any accessor or read-only member of the receiver's class.
 - Flag names: `OPTIMIZED NEWLOCALS VARARGS VARKEYWORDS NESTED GENERATOR COROUTINE
   ASYNC_GENERATOR FUTURE_ANNOTATIONS HAS_DOCSTRING METHOD`.
 - `<line>` is the position table's line, `-` for 0.

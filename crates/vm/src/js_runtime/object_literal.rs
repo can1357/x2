@@ -6,7 +6,7 @@ use objects::list::{self, List};
 use objects::runtime::{is_lazy_import, try_rooted};
 use objects::string::{self, Str};
 use objects::typeobj::Type;
-use objects::{Gc, MethodDef, NativeFn, PyResult, Rt};
+use objects::{Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, mro, slots};
 
 use super::{
     JS_OBJECT_PROTO_KEY, canonical_index, is_js_object, is_proto_dict, js_to_string, name,
@@ -401,7 +401,32 @@ fn trace_define(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<P
     Some(create_data(rt, target, key, value).map(|()| object))
 }
 
+/// [`define`]'s flag bit for a class field: `object` is any receiver, not a literal.
+const FIELD: i64 = 8;
+
+/// A class field, `CreateDataPropertyOrThrow(object, key, value)`: the own data property is
+/// defined without consulting the prototype chain, so a member of the class (or of a base)
+/// that would intercept an assignment, an accessor or a read-only value, is shadowed. On an
+/// ordinary instance whose class intercepts nothing the assignment does the same, through
+/// the instance's inline storage.
+pub(super) fn define_field(rt: &mut Rt, object: Value, key: Value, value: Value) -> PyResult<()> {
+    if let Some(name) = Gc::<Str>::exact(key)
+        && super::class_prototype::ordinary_instance(rt, object)
+        && ops_helpers::uses_python_methods(rt, object)
+        && super::globals::store_key(key).is_none()
+        && !rt.type_of(object).has_flags(TypeFlags::CUSTOM_SETATTR)
+        && !mro::lookup_cached(rt, rt.type_of(object), name).is_some_and(|member| slots::is_data_descriptor(rt, member))
+    {
+        return ops_helpers::set_prop(rt, object, key, value);
+    }
+    let outcome = super::proxy::create_data_property(rt, object, key, value)?;
+    properties::strict(rt, outcome)
+}
+
 fn define_property(rt: &mut Rt, object: Value, key: Value, value: Value, flags: i64) -> PyResult<Value> {
+    if flags & FIELD != 0 {
+        return define_field(rt, object, key, value).map(|()| object);
+    }
     let kind = flags & 3;
     if flags & 4 != 0
         && let Some(function) = Gc::<Function>::exact(value)

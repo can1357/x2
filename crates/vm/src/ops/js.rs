@@ -621,9 +621,16 @@ unsafe extern "C" fn set_prop_slow(
 ) -> u64 {
     // SAFETY: caller contract.
     let vm = unsafe { VmThread::from_thread(th) };
-    // SAFETY: the slow path's contract applies to the probe.
+    // SAFETY: the slow path's contract applies to the probe. Its plans store only where no
+    // class member intercepts, which a field definition does the same way.
     unsafe { train_attr(vm, owner, Op::JS_SET_PROP_CACHED, site, object) };
-    unit_to_abi(js_runtime::js_set_prop_slow(vm, object, unsafe { (*site).name }, value))
+    // SAFETY: the live site is an element of `owner`'s attribute site array.
+    let (name, index) = unsafe { ((*site).name, site.cast_const().offset_from_unsigned(owner.attr_sites().as_ptr())) };
+    unit_to_abi(if owner.is_field_site(index) {
+        js_runtime::js_define_field_slow(vm, object, name, value)
+    } else {
+        js_runtime::js_set_prop_slow(vm, object, name, value)
+    })
 }
 
 /// Slow method lookup; the receiver output is untouched on failure.

@@ -577,20 +577,25 @@ impl<'a> Cx<'a> {
             None => self.load_undefined(item),
         }
         let object = self.load_binding(this);
-        match (computed, key) {
-            (Some(key), _) => self.set_elem(item, object.reg, key.reg),
-            (None, PropKey::Private(name)) => {
-                let (binding, slot) = self.private_binding(class, name);
-                let brand = self.load_binding(binding);
-                let result = self.alloc();
-                self.private_op(JsPrivateOp::Field, slot, &[object.reg, brand.reg, item], result);
-                self.free_reg(result);
-                self.free(brand);
-            }
-            (None, _) => {
-                let name = static_key(key).unwrap_or_default();
-                self.set_prop(item, object.reg, &name);
-            }
+        if let (None, PropKey::Private(name)) = (&computed, key) {
+            let (binding, slot) = self.private_binding(class, name);
+            let brand = self.load_binding(binding);
+            let result = self.alloc();
+            self.private_op(JsPrivateOp::Field, slot, &[object.reg, brand.reg, item], result);
+            self.free_reg(result);
+            self.free(brand);
+        } else if let Some(key) = &computed {
+            // A field is `CreateDataPropertyOrThrow`: the own property is defined without
+            // consulting the prototype chain, so a base class's accessor or read-only member
+            // of that name is shadowed instead of run or obeyed (`JsObjectDefine`, bit 3).
+            let flags = self.alloc();
+            self.load_int(flags, 8);
+            let result = self.alloc();
+            self.call_with(Callee::Intrinsic(Intrinsic::JsObjectDefine), &[object.reg, key.reg, item, flags], result);
+            self.free_reg(result);
+            self.free_reg(flags);
+        } else {
+            self.define_field(item, object.reg, &static_key(key).unwrap_or_default());
         }
         self.free(object);
         self.free_reg(item);

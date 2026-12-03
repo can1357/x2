@@ -53,7 +53,7 @@ use crate::decode::StepSites;
 /// without verifying again (ADR 0033). Edits to the compiler's, front end's, `abi`'s and
 /// `unicode`'s sources change [`magic`] by themselves (the build script hashes them); bump this
 /// for a deliberate format change.
-pub const FORMAT_VERSION: u32 = 13;
+pub const FORMAT_VERSION: u32 = 14;
 
 /// The first bytes of every blob.
 const TAG: [u8; 4] = *b"X2CO";
@@ -61,9 +61,9 @@ const TAG: [u8; 4] = *b"X2CO";
 /// Deepest nesting of child units accepted (the compiler's own nesting limit is lower).
 const MAX_DEPTH: usize = 256;
 
-/// The smallest unit: three string indices, seven scalars, twelve table counts, the item
+/// The smallest unit: three string indices, seven scalars, thirteen table counts, the item
 /// count, the docstring index, the child and constant counts, and the position-width byte.
-const MIN_UNIT_BYTES: usize = 4 * (3 + 7 + 12 + 2 + 2 + 3) + 1;
+const MIN_UNIT_BYTES: usize = 4 * (3 + 7 + 13 + 2 + 2 + 3) + 1;
 
 /// The index a blob stores for "none": a call site without keyword names, a unit without a
 /// docstring (the runtime's `NO_KWNAMES` has the same value).
@@ -883,6 +883,11 @@ impl<'a> UnitView<'a> {
         self.records(self.header.attr)
     }
 
+    /// [`Sites::fields`].
+    pub fn field_sites(&self) -> Records<'a, u32, 4> {
+        self.records(self.header.fields)
+    }
+
     /// [`Sites::global`].
     pub fn global_names(&self) -> Records<'a, NameIdx, 4> {
         self.records(self.header.global)
@@ -1072,6 +1077,7 @@ impl<'a> UnitView<'a> {
             cells: self.cells().collect(),
             sites: Sites {
                 attr: self.attr_names().collect(),
+                fields: self.field_sites().collect(),
                 global: self.global_names().collect(),
                 call: self
                     .call_kwnames()
@@ -1156,6 +1162,7 @@ struct Header {
     slot_names: Span,
     cells: Span,
     attr: Span,
+    fields: Span,
     global: Span,
     call: Span,
     item: u32,
@@ -1519,6 +1526,7 @@ impl Writer {
             }
         }
         self.indices(unit.sites.attr.iter().map(|name| name.raw()));
+        self.indices(unit.sites.fields.iter().copied());
         self.indices(unit.sites.global.iter().map(|name| name.raw()));
         self.indices(
             unit.sites
@@ -1829,6 +1837,7 @@ impl<'a, const INDEXED: bool> Reader<'a, INDEXED> {
         let slot_names = self.span(4)?;
         let cells = self.span(9)?;
         let attr = self.span(4)?;
+        let fields = self.span(4)?;
         let global = self.span(4)?;
         let call = self.span(4)?;
         let item = self.u32()?;
@@ -1858,6 +1867,7 @@ impl<'a, const INDEXED: bool> Reader<'a, INDEXED> {
             slot_names,
             cells,
             attr,
+            fields,
             global,
             call,
             item,
