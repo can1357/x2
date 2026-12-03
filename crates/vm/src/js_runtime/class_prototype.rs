@@ -11,7 +11,9 @@
 //! order. The namespace value encodes what Python instance lookup must do: a writable data
 //! value as itself (a JS function that takes no `this` in a `staticmethod`), a
 //! non-writable one in a [`ReadOnly`] data descriptor that refuses instance stores, an
-//! accessor as `property(get, set)`. Every namespace change bumps the type's version, so
+//! accessor as `property(get, set)`, or as a [`LateAccessor`] when it arrives after
+//! instances may already hold an own value of its name, which must keep shadowing it (both
+//! wrappers defer to such an own value). Every namespace change bumps the type's version, so
 //! the caches and traces that loaded a member through Python's protocol (method loads,
 //! shape guards) miss once it is redefined as an accessor, made non-writable or deleted.
 //!
@@ -50,6 +52,7 @@ use crate::state::VmThread;
 
 static PROTOTYPE_TYPE: TypeKey = TypeKey::new("JsClassPrototype");
 static READ_ONLY_TYPE: TypeKey = TypeKey::new("JsReadOnlyMember");
+static LATE_ACCESSOR_TYPE: TypeKey = TypeKey::new("JsLateAccessor");
 
 /// The prototype view's fields. Every one is created on first need.
 /// Prototype own keys in order → attribute bits; absent while the members are implicit.
@@ -214,6 +217,101 @@ fn read_only_delete(rt: &mut Rt, this: Value, instance: Value) -> PyResult<Value
         dict::delitem(rt, storage, data.key)?;
     }
     Ok(Value::NONE)
+}
+
+/// A prototype accessor installed while instances of the class (or of a subclass) may
+/// already hold an own value of its name ([`instances_may_hold_own`]). Python's attribute
+/// protocol lets a data descriptor beat the instance's storage, as a `property` would; this
+/// one defers to an own value for reads, stores and deletes, as JS's own-first lookup does,
+/// and otherwise runs the JS halves with the instance as `this`.
+struct LateAccessor {
+    getter: Value,
+    setter: Value,
+    key: Value,
+}
+
+// SAFETY: the values are immutable after allocation and reported here.
+unsafe impl native::NativeObject for LateAccessor {
+    fn trace(&self, tracer: &mut Tracer) {
+        tracer.value(self.getter);
+        tracer.value(self.setter);
+        tracer.value(self.key);
+    }
+}
+
+static LATE_ACCESSOR_METHODS: &[MethodDef] = &[
+    MethodDef::method("__get__", NativeFn::Positional { min: 1, max: 2, f: late_accessor_get }),
+    MethodDef::method("__set__", NativeFn::Positional { min: 2, max: 2, f: late_accessor_set }),
+    MethodDef::method("__delete__", NativeFn::OneArg(late_accessor_delete)),
+];
+
+fn late_accessor(value: Value) -> Option<&'static LateAccessor> {
+    native::get::<LateAccessor>(&value).map(|data| {
+        // SAFETY: the payload lives as long as its object, which the caller holds.
+        unsafe { &*core::ptr::from_ref(data) }
+    })
+}
+
+fn late_accessor_get(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let data = late_accessor(this).expect("a late accessor");
+    let instance = args[0];
+    if instance.is_none() {
+        return Ok(this);
+    }
+    if let Some(own) = attrs::instance_attribute(rt, instance, data.key)? {
+        return Ok(own);
+    }
+    if data.getter.is_undefined() {
+        return Ok(Value::UNDEFINED);
+    }
+    call_this(rt, data.getter, instance, &[])
+}
+
+fn late_accessor_set(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let data = late_accessor(this).expect("a late accessor");
+    let (instance, value) = (args[0], args[1]);
+    if attrs::instance_attribute(rt, instance, data.key)?.is_some()
+        && let Some(storage) = attrs::instance_dict(rt, instance)?
+    {
+        dict::setitem(rt, storage, data.key, value)?;
+        return Ok(Value::NONE);
+    }
+    if data.setter.is_undefined() {
+        return Err(type_error(rt, READ_ONLY_MESSAGE));
+    }
+    call_this(rt, data.setter, instance, &[value])?;
+    Ok(Value::NONE)
+}
+
+fn late_accessor_delete(rt: &mut Rt, this: Value, instance: Value) -> PyResult<Value> {
+    let data = late_accessor(this).expect("a late accessor");
+    if attrs::instance_attribute(rt, instance, data.key)?.is_some()
+        && let Some(storage) = attrs::instance_dict(rt, instance)?
+    {
+        dict::delitem(rt, storage, data.key)?;
+    }
+    Ok(Value::NONE)
+}
+
+/// Whether an instance of `class` or of one of its subclasses may hold an own value in its
+/// storage: one stored an attribute (its class has shared keys) or took a descriptor table.
+/// A class nothing has instantiated yet answers false, so a prototype patched before use
+/// keeps a plain `property`.
+fn instances_may_hold_own(rt: &Rt, class: Gc<Type>) -> bool {
+    objects::subclasses::any_in_hierarchy(rt, class, &mut |ty| {
+        Gc::<Dict>::downcast(ty.shared_keys.get()).is_some_and(|keys| dict::len(keys) != 0)
+            || state_bits(rt, ty) & INSTANCE_DESCRIPTORS != 0
+    })
+}
+
+/// Whether `member`, found on an ordinary instance's class, is one a JS class body or
+/// prototype view put there (a method, a plain value, an accessor, a read-only member)
+/// rather than a native data descriptor with storage of its own.
+fn js_member(rt: &Rt, member: Value) -> bool {
+    !slots::is_data_descriptor(rt, member)
+        || rt.is_exact(member, BuiltinType::Property)
+        || read_only(member).is_some()
+        || late_accessor(member).is_some()
 }
 
 fn owner(value: Value) -> Option<Gc<Type>> {
@@ -596,6 +694,19 @@ pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
         &[base],
     )?;
     vm.register_type(&READ_ONLY_TYPE, member);
+    let late = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "JsLateAccessor",
+            module: "js",
+            doc: Some("A JS class prototype accessor that defers to an instance's own value."),
+            layout: native::layout(0),
+            flags: TypeFlags::DISALLOW_INSTANTIATION,
+            methods: LATE_ACCESSOR_METHODS,
+        },
+        &[base],
+    )?;
+    vm.register_type(&LATE_ACCESSOR_TYPE, late);
     Ok(())
 }
 
@@ -897,6 +1008,9 @@ fn accessor_halves(rt: &mut Rt, class: Gc<Type>, key: Value, raw: Option<Value>)
     if rt.is_exact(raw, BuiltinType::Property) {
         return Ok(halves(raw));
     }
+    if let Some(data) = late_accessor(raw) {
+        return Ok((data.getter, data.setter));
+    }
     if let Some(cache) = field_dict(rt, class, ACCESSORS)
         && let Some(property) = dict::lookup(rt, cache, key)?
     {
@@ -1174,7 +1288,10 @@ fn store_proto(rt: &mut Rt, class: Gc<Type>, key: Value, property: Property) -> 
             dict::delitem(rt, cache, key)?;
         }
         let value = property.value();
-        let stored = if property.accessor() {
+        let stored = if property.accessor() && instances_may_hold_own(rt, class) {
+            let ty = registered(rt, &LATE_ACCESSOR_TYPE)?;
+            Some(native::alloc(rt, ty, LateAccessor { getter: property.getter(), setter: property.setter(), key })?)
+        } else if property.accessor() {
             Some(proto_accessor(rt, property.getter(), property.setter())?)
         } else if is_constructor_key(key) && property.writable() && value == class.value(rt) {
             None
@@ -2040,6 +2157,16 @@ pub(super) fn define_own(rt: &mut Rt, obj: Value, key: Value, requested: &Descri
 pub(super) fn delete_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Outcome>> {
     if let Some(storage) = descriptor_storage(rt, obj) {
         return properties::remove(rt, storage, key).map(Some);
+    }
+    // `delete` removes an own property only: a member an ordinary instance inherits from its
+    // class stays, and Python's protocol, which would run the member's deleter (a `property`
+    // has none) or miss the attribute, is not consulted.
+    if ordinary_instance(rt, obj)
+        && let Some(name) = Gc::<Str>::exact(key)
+        && attrs::instance_attribute(rt, obj, key)?.is_none()
+        && mro::lookup_cached(rt, rt.type_of(obj), name).is_some_and(|member| js_member(rt, member))
+    {
+        return Ok(Some(Ok(())));
     }
     let Some((side, class)) = resolve(rt, obj) else { return Ok(None) };
     if !is_key(rt, key) {

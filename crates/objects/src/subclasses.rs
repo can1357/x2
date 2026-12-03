@@ -102,6 +102,16 @@ const fn header(ty: Gc<Type>) -> NonNull<GcHeader> {
     unsafe { NonNull::new_unchecked(ty.as_ptr().cast::<GcHeader>()) }
 }
 
+/// Whether `found` holds for `ty` or for one of its live subclasses, at any depth. Never
+/// allocates or runs Python; a class reached through several bases is asked again.
+pub fn any_in_hierarchy(rt: &Rt, ty: Gc<Type>, found: &mut impl FnMut(Gc<Type>) -> bool) -> bool {
+    if found(ty) {
+        return true;
+    }
+    let table = &rt.shared().subclasses;
+    (0..table.row_len(ty)).any(|index| table.get(ty, index).is_some_and(|subclass| any_in_hierarchy(rt, subclass, found)))
+}
+
 /// `type.__subclasses__()`: a new list of the live direct subclasses of `ty`.
 pub fn list_of(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
     let mut subclasses = Vec::new();
