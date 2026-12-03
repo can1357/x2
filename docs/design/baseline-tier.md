@@ -306,9 +306,11 @@ as the `STRESS` table does for quickened bytes.
 
 ### 7.4 Recompilation
 
-When `misses` passes 64 since the last compilation, or a site's execution-copy byte no longer
-matches the compiled form, the next slow path asks the tier to recompile the function from the
-current quickened state. The new code replaces `kbase[-9]`, the anchor slots are re-pointed, and
+When `misses` passes `RECOMPILE_MISSES` (1024) since the last compilation, or
+`RECOMPILE_MISSES_PER_WORD` (8) per canonical word of a bigger function (the counter starts that
+far below the threshold the templates check: a recompilation costs about the function's size),
+the next slow path asks the tier to recompile the function from the current quickened state,
+provided a site's execution-copy byte quickened to another form since. The new code replaces `kbase[-9]`, the anchor slots are re-pointed, and
 the slow path leaves through the transfer, which picks up the new code at the next boundary. Old
 code stays in the area until the next flush. Native return addresses into it can exist only in
 helper calls of outer activations, which return into it safely. After 3 recompilations, sites that

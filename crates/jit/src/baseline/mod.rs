@@ -107,6 +107,20 @@ pub const RECOMPILE_MISSES: u32 = 1024;
 /// Recompilations of one code object before its misses stay generic steps.
 pub const MAX_RECOMPILES: u8 = 3;
 
+/// Inline-cache misses per canonical word of a code object before it is compiled again, when
+/// that is more than [`RECOMPILE_MISSES`]: a recompilation costs about its size, and a big
+/// function's sites keep quickening for longer (`TermBackend.#compose`, 2199 words, was
+/// compiled again three times in 60 frames of pi's TUI bench at a flat 1024).
+pub const RECOMPILE_MISSES_PER_WORD: u32 = 8;
+
+/// The miss counter's start for `code`: the templates recompile when the count crosses
+/// [`RECOMPILE_MISSES`] (wrapping), so a code object bigger than `RECOMPILE_MISSES /
+/// RECOMPILE_MISSES_PER_WORD` words starts that much further below it.
+fn miss_start(code: Gc<Code>) -> u32 {
+    let words = u32::try_from(code.canon().len()).unwrap_or(u32::MAX);
+    RECOMPILE_MISSES.wrapping_sub(RECOMPILE_MISSES.max(words.saturating_mul(RECOMPILE_MISSES_PER_WORD)))
+}
+
 /// One in this many generic steps leaves for the interpreter under `--baseline-stress`.
 const STRESS_ODDS: u64 = 8;
 
@@ -1252,7 +1266,7 @@ impl Tier {
             return None;
         }
         let runtime = self.runtime()?;
-        let misses = Box::new(Cell::new(0));
+        let misses = Box::new(Cell::new(miss_start(code)));
         let exec = exec_bytes(engine, code);
         let js_sites: Box<[js::Site]> = if code.has_flags(compiler::CodeFlags::JS) {
             code.attr_sites().iter().map(js::Site::new).collect()
@@ -1619,7 +1633,7 @@ impl Tier {
             if record.recompiles.get() >= MAX_RECOMPILES || self.shared.flush_pending.get() {
                 return false;
             }
-            record.misses.set(0);
+            record.misses.set(miss_start(code));
             // Only a site that quickened to another form since compilation gains from a new
             // compilation; despecialised sites (back to canonical) would lose their templates.
             let now = exec_bytes(engine, code);
@@ -1960,7 +1974,7 @@ impl Tier {
             hot: record.hot,
             pool: record.pool,
             generic: generic.iter().map(|&(word, op)| (word, op.name())).collect(),
-            misses: record.misses.get() as usize,
+            misses: record.misses.get().wrapping_sub(miss_start(record.code)) as usize,
             recompiles: usize::from(record.recompiles.get()),
             reentry: reentry.iter().map(|point| point.offset()).collect(),
         }))
