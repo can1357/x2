@@ -43,17 +43,25 @@ pub(super) fn heap_size(rt: &Rt) -> usize {
     usage.class_used_bytes.iter().sum::<usize>() + usage.large_bytes + rt.heap().stats().external_bytes
 }
 
-/// Runs Python's `gc.collect()` (`full`) or `gc.collect(0)` and returns [`heap_size`].
+/// Runs a full (`full`) or young collection, then the weak callbacks and finalizers it
+/// queued, and returns [`heap_size`]: `Bun.gc` and `gcAggressionLevel`.
+///
+/// A plain collection, not Python's `gc.collect()`: JavaScript has no use for CPython's
+/// cyclic-garbage census, the finalizer fixpoint or `gc.callbacks`, and the census alone
+/// made a full `Bun.gc(true)` 3–5× slower (it indexes every dead object).
 ///
 /// # Errors
-/// What the collection's callbacks raise.
+/// What the weak callbacks and finalizers raise.
 pub(super) fn collect_garbage(vm: &mut VmThread, full: bool) -> PyResult<usize> {
-    let module = super::name(&mut vm.rt, "gc")?;
-    let gc = crate::import::import_module(vm, module)?;
-    let collect = super::name(&mut vm.rt, "collect")?;
-    let collect = objects::attribute::getattr(&mut vm.rt, gc, collect)?;
-    let generation = int_value(if full { 2 } else { 0 });
-    objects::call::call(&mut vm.rt, collect, &[generation], Value::NONE)?;
+    let floor = vm.driver_native_sp();
+    if full {
+        // SAFETY: as Python's `gc.collect()`: `floor` is the active driver's native stack
+        // pointer, and the native call that got here keeps its values in VM frames.
+        unsafe { vm.rt.heap_mut().collect_at_native_floor(floor) };
+    } else {
+        vm.rt.heap_mut().collect_young_with_native_floor(floor);
+    }
+    vm.service_collector_queues()?;
     Ok(heap_size(&vm.rt))
 }
 
