@@ -192,6 +192,11 @@ impl Backend for Mock {
         Ok(())
     }
 
+    fn tail_job_end(cx: &mut Asm<'_, Self>) -> Result<(), AsmError> {
+        cx.be.code.push(M::Link(vm::jit_api::EXIT_JOB_ENDED));
+        Ok(())
+    }
+
     fn tail_link(cx: &mut Asm<'_, Self>, snapno: u32, target: u64) -> Result<(), AsmError> {
         cx.be.code.push(M::Link(target));
         let stores = cx.snapshot_stores(snapno)?;
@@ -525,6 +530,7 @@ fn check_with(
         parent: None,
         link,
         rebase: false,
+        job_end: false,
         uprec,
         downrec,
         alloc: None,
@@ -1081,6 +1087,7 @@ fn errors_are_reported_not_panicked() {
         parent: None,
         link: None,
         rebase: false,
+        job_end: false,
         uprec: None,
         downrec: None,
         alloc: None,

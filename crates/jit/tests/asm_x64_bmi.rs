@@ -65,6 +65,7 @@ fn input(alloc: Option<AllocFast>) -> Input<'static> {
         parent: None,
         link: None,
         rebase: false,
+        job_end: false,
         uprec: None,
         downrec: None,
         alloc,

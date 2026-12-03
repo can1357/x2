@@ -47,6 +47,7 @@ pub(crate) mod header;
 mod inherit;
 pub(crate) mod iter;
 mod iter_first;
+mod job;
 mod join;
 mod js;
 mod js_locals;
@@ -320,6 +321,12 @@ pub enum Link {
     /// relative to the current BASE, then `BASE := th.base`, and jumps to the given trace (a
     /// loop trace of the generator's code at its resume pc).
     GenCall(u32),
+    /// A job-ending tail (jit.md §15.1): the trace's last IR is a helper call that ended the
+    /// job of the root frame, a JS coroutine's job frame, at its own `await` or `return`
+    /// (`record::job`), guarded by the last snapshot (the helper's decline, before that
+    /// instruction). The tail writes nothing back and returns to the job driver. The word
+    /// offset is the await's resume point, a stitch point.
+    JobEnd(Option<u32>),
 }
 
 /// What turns a finished recording into an installed trace: optimisation and assembly.
@@ -4749,7 +4756,12 @@ impl Recorder {
             // The loop frame suspends (a generator's loop resumed by Python): the trace ends
             // before the `YIELD`, whose tail exits to the interpreter to suspend it; a path
             // that does not yield stays a loop.
-            return match self.stitch(insn) {
+            // (A continuation root in a job frame ends the job itself: `record::job`.)
+            let closed = match self.job_await(&insn) {
+                Ok(false) => self.stitch(insn),
+                ended => ended.map(drop),
+            };
+            return match closed {
                 Ok(()) => Step::Stop(End::Closed),
                 Err(abort) => Step::Stop(End::Abort(abort)),
             };
@@ -7137,6 +7149,9 @@ impl Recorder {
         caller: Option<ReturnTarget>,
     ) -> RecResult<()> {
         let Some(caller) = caller else {
+            if self.job_return(insn)? {
+                return Ok(());
+            }
             return self.close_side(offset, Link::Return);
         };
         // The guards exit to the `RETURN` itself (its own snapshot, not the previous

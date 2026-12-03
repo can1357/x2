@@ -367,6 +367,7 @@ impl Compiler {
             parent: head_parent,
             link: target,
             rebase: gen_call.is_some(),
+            job_end: matches!(link, Link::JobEnd(_)),
             uprec,
             downrec,
             alloc: engine.alloc_fast(),
@@ -515,7 +516,7 @@ impl Compiler {
                     .tail
                     .set(trace.snapshots.len().checked_sub(1).map(|last| last as u32));
             }
-            if let Link::Stitch(cont) = link {
+            if let Link::Stitch(cont) | Link::JobEnd(Some(cont)) = link {
                 trace.stitch.set(Some(cont));
             }
             trace.returns.set(link == Link::Return);

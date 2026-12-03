@@ -4102,7 +4102,7 @@ unsafe fn leave_job_as(
 #[cfg(not(target_family = "wasm"))]
 #[inline(never)]
 unsafe fn run_job_traces(st: &mut St) -> Ctl {
-    use crate::jit_api::{self, EXIT_CONTINUE, EXIT_RAISE};
+    use crate::jit_api::{self, EXIT_CONTINUE, EXIT_JOB_ENDED, EXIT_RAISE};
     let th = st.th;
     let base = st.base;
     // SAFETY: caller contract.
@@ -4136,10 +4136,32 @@ unsafe fn run_job_traces(st: &mut St) -> Ctl {
                 return Ctl::Next;
             }
             entered = true;
+            vm.jit_local.job_trace.set(base);
             let word = jit_api::run_claimed(th, slot, base, st.kbase);
+            vm.jit_local.job_trace.set(core::ptr::null_mut());
             let (pc, at) = ((*th).pc, (*th).base);
             match word {
                 EXIT_CONTINUE => {}
+                EXIT_JOB_ENDED => {
+                    // The trace's tail ended the job (`traced_job_awaits`,
+                    // `traced_job_returns`): the frame at `base` is uncounted, its header
+                    // and slot 0 as the activation left them (nothing was written back),
+                    // its object suspended with its await subscribed, or finished with its
+                    // driver promise settled. Neither stepped nor ended again: only the
+                    // microtask that follows is found.
+                    vm.jit_local.job_step.set(true);
+                    match leave_job_as(st, running(base), None, None) {
+                        Ctl::Next => {}
+                        ctl => {
+                            vm.jit_local.job_step.set(false);
+                            return ctl;
+                        }
+                    }
+                    if vm.jit_local.job_step.replace(false) || st.base != base {
+                        return Ctl::Next;
+                    }
+                    continue;
+                }
                 EXIT_RAISE => {
                     st.pc = pc.add(1);
                     st.base = at;
@@ -4256,16 +4278,108 @@ unsafe fn suspend_job(st: &mut St, pc: *const Ins, ins: Ins) -> Option<AnyGen> {
     // SAFETY: the frame holds `nslots >= live` slots and the image at least `live`.
     unsafe {
         copy_values(base, object.slots(), live);
-        object.image_top.set(live as u32);
         vm.rt.barrier_object(object.header_ptr());
-        object.pc.set(yield_pc + 1);
-        object.yield_pc.set(yield_pc);
-        object.send_slot.set(ins.b() as u32);
-        object.set_state(GenState::Suspended);
-        vm.pop_handled(object.exc());
-        frame::pop_depth(&mut *st.th);
+        job_suspended_at(vm, object, yield_pc, ins, live);
     }
     Some(object)
+}
+
+/// Leaves the running `object` of a plain job frame, whose live slots `[0, live)` are in
+/// its image (barrier done), suspended at the `YIELD` `ins` at word `yield_pc` as
+/// [`suspend`] leaves it, its frame (the innermost, counted one) uncounted.
+#[cfg(not(target_family = "wasm"))]
+#[inline(always)]
+fn job_suspended_at(vm: &mut VmThread, object: AnyGen, yield_pc: u32, ins: Ins, live: usize) {
+    object.image_top.set(live as u32);
+    object.pc.set(yield_pc + 1);
+    object.yield_pc.set(yield_pc);
+    object.send_slot.set(ins.b() as u32);
+    object.set_state(GenState::Suspended);
+    vm.pop_handled(object.exc());
+    frame::pop_depth(&mut vm.rt.th);
+}
+
+/// The coroutine whose job a trace running in the frame at `base` may end in place of the
+/// job driver: `base` is the plain job frame [`run_job_traces`] entered the trace for
+/// (another entrant, or the same trace under another resumer, takes the trace's exit
+/// instead), no frame object is involved, and no recording or tracing function watches the
+/// instruction. `None` otherwise.
+///
+/// # Safety
+/// `base` is the published `GEN` frame of the running thread `vm`.
+#[cfg(not(target_family = "wasm"))]
+#[inline(always)]
+unsafe fn traced_job(vm: &VmThread, base: *mut Value) -> Option<AnyGen> {
+    // SAFETY: caller contract.
+    let (info, object) = unsafe { (FrameInfo::from_value(frame::header(base, INFO_SLOT)), running(base)) };
+    (vm.jit_local.job_trace.get() == base
+        && info.flags() == frame::INFO_NATIVE_RESUMER | INFO_JOB_RESUMER
+        && !vm.recording()
+        && !vm.tracing_active()
+        && object.kind() == GenKind::Coroutine
+        && object.frame().is_none())
+    .then_some(object)
+}
+
+/// [`suspend_job`] from a job-ending trace tail (docs/contracts/jit.md §15.1) at the plain
+/// `await` (the `YIELD … JS_AWAIT` word at `pc`) of `value` in the published frame, whose
+/// live slots `[0, top)` the trace stored into the image (capacity and absent frame object
+/// guarded, barrier done): the await is subscribed and the object suspended, its frame
+/// uncounted, with no allocation, safepoint or user code. False, with nothing done, where
+/// the job driver would not do the same ([`traced_job`], a finalizer, a host that is not
+/// draining, an operand `asyncfn::job_awaits` declines): the trace takes its exit.
+///
+/// # Safety
+/// `vm` runs a trace whose published `th.base` is the `GEN` frame of the code `pc` lies in;
+/// the object's image has room for `top` slots.
+#[cfg(not(target_family = "wasm"))]
+pub unsafe fn traced_job_awaits(vm: &mut VmThread, pc: *const Ins, top: usize, value: Value) -> bool {
+    let base = vm.rt.th.base;
+    // SAFETY: caller contract; the job frame keeps its driver below its header.
+    let (object, driver, ins) = unsafe {
+        let Some(object) = traced_job(vm, base) else {
+            return false;
+        };
+        (object, base.sub(JOB_DRIVER_SLOT).read(), pc.read())
+    };
+    if object.flags() & (FINALIZER_REGISTERED | JS_BODY) == 0
+        || !crate::js_runtime::asyncfn::job_drains(vm)
+        || !crate::js_runtime::asyncfn::job_awaits(vm, driver, value)
+    {
+        return false;
+    }
+    // SAFETY: caller contract: `pc` is an instruction of the frame's execution copy.
+    let yield_pc = unsafe { crate::code::running_code_at(frame::kbase_of(base)).pc_of(pc) };
+    job_suspended_at(vm, object, yield_pc, ins, top);
+    true
+}
+
+/// The job driver's return path ([`finish`], `asyncfn::job_returned`) from a job-ending
+/// trace tail (docs/contracts/jit.md §15.1) for the coroutine in the published frame
+/// returning `value`: the driver promise is fulfilled and its one reaction queued, the
+/// object finished and its frame uncounted, with no allocation, safepoint or user code.
+/// False, with nothing done, where that path would do more ([`traced_job`], an object
+/// value, a promise past its inline reaction, a host that is not draining): the trace
+/// takes its exit.
+///
+/// # Safety
+/// `vm` runs a trace whose published `th.base` is a `GEN` frame at its `RETURN`.
+#[cfg(not(target_family = "wasm"))]
+pub unsafe fn traced_job_returns(vm: &mut VmThread, value: Value) -> bool {
+    let base = vm.rt.th.base;
+    // SAFETY: caller contract; the job frame keeps its driver below its header.
+    let (object, driver) = unsafe {
+        let Some(object) = traced_job(vm, base) else {
+            return false;
+        };
+        (object, base.sub(JOB_DRIVER_SLOT).read())
+    };
+    if !crate::js_runtime::asyncfn::job_settled(vm, driver, value) {
+        return false;
+    }
+    finish_object(vm, object);
+    frame::pop_depth(&mut vm.rt.th);
+    true
 }
 
 /// [`leave_job`] for the job driver's frame at `st.base` that the pending exception is

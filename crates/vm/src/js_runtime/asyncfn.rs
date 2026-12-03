@@ -2091,6 +2091,19 @@ pub(crate) fn job_suspended(vm: &VmThread, room: usize) -> JobReturned {
     host::job_suspended(vm, room)
 }
 
+/// Whether the running checkpoint goes on with the microtask that follows a job
+/// (`host::job_drains`).
+#[inline]
+pub(crate) fn job_drains(vm: &VmThread) -> bool {
+    host::job_drains(vm)
+}
+
+/// [`job_returned`] without the microtask that follows (`host::job_settled`).
+#[inline]
+pub(crate) fn job_settled(vm: &VmThread, driver: Value, value: Value) -> bool {
+    host::job_settled(vm, driver, value)
+}
+
 /// The resumption the microtask `job` makes when the persistent job driver can run it: an
 /// `Await` or fulfilled `AwaitValue` reaction, or a `Resume` job, whose driver's frame is
 /// suspended (a driver promise's coroutine, or the raw generator of an async generator

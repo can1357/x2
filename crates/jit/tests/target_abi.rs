@@ -42,6 +42,7 @@ snap 1 ins 0005 pc 1 top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0004 ]
                 parent: None,
                 link: None,
                 rebase: false,
+                job_end: false,
                 uprec: None,
                 downrec: None,
                 alloc: None,

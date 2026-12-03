@@ -327,6 +327,7 @@ pub(crate) const fn link_name(link: Link, linked: bool) -> &'static str {
         Link::Return | Link::DownRec { .. } | Link::DownExit { .. } => "return",
         Link::UpRec | Link::Call(_) | Link::GenCall(_) => "call",
         Link::Stitch(_) => "stitch",
+        Link::JobEnd(_) => "job",
     }
 }
 

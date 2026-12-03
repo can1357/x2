@@ -324,7 +324,20 @@ super::js_helpers!(natives;
     /// the value (guarded quiet): a fresh driver promise subscribed to it. Runs no guest code.
     JS_ASYNC_SUSPENDED => ("js_async_suspended", async_suspended, &[TH, VL, VL], IrType::VAL,
         ALLOC_RAISE.with(Effects::STORE).with(Effects::LOAD)),
+    /// The end of a job at its frame's own plain `await` of the promise (jit.md §15.1,
+    /// `vm::generator::traced_job_awaits`), given the `YIELD`'s word and the live top the
+    /// trace stored into the image: `None`, or `MISSING` before any effect. Neither
+    /// allocates nor raises: the effect publishes the frame it reads.
+    JS_JOB_AWAITS => ("js_job_awaits", job_awaits, &[TH, VL, ArgKind::Ptr, ArgKind::I64], IrType::VAL,
+        JOB_END),
+    /// The end of a job at its frame's `return` of the value (jit.md §15.1,
+    /// `vm::generator::traced_job_returns`): `None`, or `MISSING` before any effect.
+    JS_JOB_RETURNS => ("js_job_returns", job_returns, &[TH, VL], IrType::VAL, JOB_END),
 );
+
+/// A job-ending helper: publishes its frame (as a raising one does) and writes the
+/// coroutine, the awaited or driver promise and the microtask queue.
+const JOB_END: Effects = Effects::RAISE.with(Effects::STORE).with(Effects::LOAD);
 
 /// # Safety
 /// `data` is a private, live span readable for `len` bytes.
@@ -549,6 +562,30 @@ unsafe extern "C" fn async_suspended(th: *mut Thread, object: Value, value: Valu
     let vm = unsafe { vm::VmThread::from_thread(th) };
     let object = vm::generator::AnyGen::downcast(object).expect("the trace's coroutine");
     to_abi(vm::jit_api::traced_eager_suspended(vm, object, value))
+}
+
+/// [`JS_JOB_AWAITS`].
+///
+/// # Safety
+/// The calling trace has published its root frame, a `GEN` frame at the `YIELD` word `pc`
+/// of its code, and stored the live slots below `top` into the object's image.
+unsafe extern "C" fn job_awaits(th: *mut Thread, value: Value, pc: *const abi::Ins, top: i64) -> u64 {
+    // SAFETY: the running trace owns the thread; the rest is the caller contract.
+    let ended = unsafe {
+        vm::generator::traced_job_awaits(vm::VmThread::from_thread(th), pc, top as usize, value)
+    };
+    if ended { Value::NONE } else { Value::MISSING }.to_bits()
+}
+
+/// [`JS_JOB_RETURNS`].
+///
+/// # Safety
+/// The calling trace has published its root frame, a `GEN` frame at its `RETURN`; `value`
+/// is live.
+unsafe extern "C" fn job_returns(th: *mut Thread, value: Value) -> u64 {
+    // SAFETY: the running trace owns the thread; the rest is the caller contract.
+    let ended = unsafe { vm::generator::traced_job_returns(vm::VmThread::from_thread(th), value) };
+    if ended { Value::NONE } else { Value::MISSING }.to_bits()
 }
 
 /// [`JS_RECEIVER_CALL`].

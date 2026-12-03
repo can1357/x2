@@ -174,6 +174,7 @@ impl Machine {
                 parent: None,
                 link: None,
                 rebase: false,
+                job_end: false,
                 uprec: None,
                 downrec: None,
                 alloc,

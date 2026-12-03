@@ -1066,6 +1066,40 @@ pub(super) fn job_suspended(vm: &VmThread, room: usize) -> asyncfn::JobReturned 
     next_resumption(vm, hv, h, room)
 }
 
+/// Whether a checkpoint of this thread's host is running its jobs with no exit requested:
+/// what [`job_returned`] and [`job_suspended`] need to go on with the next microtask.
+#[inline]
+pub(super) fn job_drains(vm: &VmThread) -> bool {
+    let hv = bound(vm);
+    if hv.is_unbound() {
+        return false;
+    }
+    let h = bound_host(&hv);
+    h.draining.get() && !h.exit_requested.get()
+}
+
+/// The settling half of [`job_returned`], for a job a trace ends in place
+/// (`generator::traced_job_returns`): true once `driver` is fulfilled with `value` and its
+/// one reaction queued; false, with nothing done, where [`job_returned`] is `Unsettled`.
+#[inline]
+pub(super) fn job_settled(vm: &VmThread, driver: Value, value: Value) -> bool {
+    let hv = bound(vm);
+    if hv.is_unbound() {
+        return false;
+    }
+    let h = bound_host(&hv);
+    if !h.draining.get() || h.exit_requested.get() {
+        return false;
+    }
+    let Some(reaction) = promise::fulfill_driver(&vm.rt, driver, value) else {
+        return false;
+    };
+    if let Some((job, frame)) = reaction {
+        append(&vm.rt, hv, h, job, frame);
+    }
+    true
+}
+
 /// Pops the front microtask of the draining host `h` of `hv` when it is a resumption whose
 /// frame fits `room` value-stack slots and the recursion limit, its context installed;
 /// `Settled`, with nothing done, for anything else.

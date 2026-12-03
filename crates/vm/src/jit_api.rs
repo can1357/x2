@@ -121,6 +121,11 @@ pub const EXIT_RAISE: u64 = u64::MAX - 4;
 /// [`JitEngine::enter`]: a recording started at this anchor; the anchor runs again through
 /// the thread's current dispatch table (the recording one), so the recorder sees it.
 pub const RESTART: u64 = u64::MAX - 5;
+/// A job-ending trace tail (docs/contracts/jit.md §15.1): the trace ended the job of the job
+/// driver's frame it ran in (`generator::traced_job_awaits`/`traced_job_returns`): the
+/// frame is uncounted and its slots are not written back. Only `generator::run_job_traces`
+/// receives it, for the frame it names in [`JitLocal::job_trace`].
+pub const EXIT_JOB_ENDED: u64 = u64::MAX - 8;
 
 /// A live generation's identity and activation count on one parked native stack.
 pub type ParkedTraceEntries = (usize, u32);
@@ -158,6 +163,9 @@ pub struct JitLocal {
     /// (`generator::run_job_traces`): the step's `leave_job` clears it and leaves the next
     /// job to that loop.
     pub job_step: Cell<bool>,
+    /// The job driver's frame whose continuation trace `generator::run_job_traces` is
+    /// running and takes [`EXIT_JOB_ENDED`] for; null otherwise.
+    pub job_trace: Cell<*mut Value>,
     /// One recorder-selected implementation for the next narrow CALL_METHOD.
     /// The function is rooted by the internal builtin registry.
     pub recorded_method: Cell<Option<(usize, Value)>>,
@@ -183,6 +191,7 @@ impl JitLocal {
             parked_baseline: Cell::new(0),
             floor_running: Cell::new(0),
             job_step: Cell::new(false),
+            job_trace: Cell::new(core::ptr::null_mut()),
             recorded_method: Cell::new(None),
         }
     }

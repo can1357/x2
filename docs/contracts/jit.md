@@ -436,7 +436,8 @@ The anchor publishes `(th.pc, th.base)` = (anchor, frame) and calls `enter`. Exi
 `EXIT_CONTINUE` (= `STEP_EXIT`: the anchor continues at the published boundary inside the
 driver, through the thread's table, which is switched in place, or the `match` driver's
 key check), `EXIT_RAISE` (an exception is pending at the published
-`th.pc`; the handler unwinds from there), or any other word (a driver exit word: returned
+`th.pc`; the handler unwinds from there), `EXIT_JOB_ENDED` (only to
+`generator::run_job_traces`: a job-ending tail, §15.1), or any other word (a driver exit word: returned
 value bits or `ERR`). `--step-reenter` therefore never enters traces, and `sys.settrace`
 inhibits entries and recording while active. `jit_api::x2_jit_step(th, pc, base)` runs one
 instruction with the step machinery (a trace's `CALLG` fallback).
@@ -1440,7 +1441,7 @@ generation raises `LookupError`. Properties: `id`, `kind` (`loop`, `entry`, `sti
 
 | Method | Result |
 |---|---|
-| `info()` | `entries` (slow entries), `fast_entries`, `runs`, `timed`, `bytes`, `address`, `entry`, `link` (`loop`, `stop`, `return`, `call`, `stitch`, `root`), `floor`, `max_top`, `max_frames`, `root` (tree root id), `self_link`, `recursive`, `int_slots`, `carried_slots`. |
+| `info()` | `entries` (slow entries), `fast_entries`, `runs`, `timed`, `bytes`, `address`, `entry`, `link` (`loop`, `stop`, `return`, `call`, `stitch`, `job`, `root`), `floor`, `max_top`, `max_frames`, `root` (tree root id), `self_link`, `recursive`, `int_slots`, `carried_slots`. |
 | `exits()` | One record per exit: `exit`, `pc`, `kind`, `count`, `side` (linked side trace id, zero for none), `aborts`, `depth` (inlined frames), `sunk`, `stores`, `fast` (promoted). |
 | `ir(plain=False)` | Retained pre-assembly IR text; `plain` selects the form before loop optimisation. Raises if unavailable. |
 | `mcode()` | A copy of the machine code: body, stubs and data. |
@@ -3064,6 +3065,38 @@ Their short-run rule counts only what the run costs beyond the round trip
 **Interim policy, until stitching lands:** a recording that would emit a nested-activation
 call into Python aborts (`call into Python`). This applies to root loop, side and entry
 recordings alike.
+
+### 15.1 Job-ending tails (`Link::JobEnd`)
+
+A continuation root recorded in a plain job frame (flags exactly `INFO_NATIVE_RESUMER |
+INFO_JOB_RESUMER`, a coroutine without a frame object) ends the job itself at the frame's
+own narrow `YIELD JS_AWAIT` of an exact promise or at its `RETURN`/`RETURN_NONE` of a value
+that is no object (`record::job`), instead of leaving for the driver to step the instruction:
+
+- **await**: guards on the operand's type, on the absent frame object and on the image
+  capacity (all before the first store), `ASTORE`s of the live slots `[0, live_top)` into
+  the image with the barrier, then `js_job_awaits(th, promise, pc, top)`
+  (`vm::generator::traced_job_awaits`), which subscribes the await and suspends the object
+  as `suspend_job` does.
+- **return**: `js_job_returns(th, value)` (`vm::generator::traced_job_returns`), which
+  fulfills the driver promise, queues its one reaction, finishes the object and uncounts
+  the frame, as `finish` and `asyncfn::job_returned` do.
+
+Each helper checks at run time what the driver checks (the frame flags, the object's kind
+and frame object, no recording or tracing function, a draining host with no exit requested,
+the promise's state) and that the frame is the one `run_job_traces` entered the trace for
+(`JitLocal::job_trace`; the same trace entered by an anchor or by baseline code, or run
+under another resumer, has no receiver for the tail's word). It declines with `MISSING`
+before any effect of its own; the guard's snapshot (`SNAP_DECLINED`, the trace's tail exit)
+is the state before the instruction, which the interpreter then runs as before. The image
+stores of a declined await are dead: an image's slots are not read while its object runs
+without a frame object.
+
+Past the guard the tail writes no slot back and returns `EXIT_JOB_ENDED` from the entry
+frame. `run_job_traces` then neither steps nor ends the job: `leave_job_as` finds the
+microtask that follows. The frame's header and slot 0 are as the activation left them.
+The await's resume point is the trace's stitch point, as for a `Stitch` link. The x86-64
+backend has no such tail: its recordings keep the exit.
 
 ## 16. Trace dependencies (`jit::deps`, ADR 0085)
 

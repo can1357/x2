@@ -211,6 +211,10 @@ pub trait Backend: Sized {
     /// ([`Input::link`]): writes the values of snapshot `snapno`
     /// ([`Asm::snapshot_stores`]) into their frame slots, then branches to `target`.
     fn tail_link(cx: &mut Asm<'_, Self>, snapno: u32, target: u64) -> Result<(), AsmError>;
+    /// The end of a trace without `LOOP` whose last helper call ended its root frame's job
+    /// ([`Input::job_end`]): returns `EXIT_JOB_ENDED` from the entry frame. No snapshot is
+    /// written: the frame is dead.
+    fn tail_job_end(cx: &mut Asm<'_, Self>) -> Result<(), AsmError>;
     /// The end of a trace without `LOOP` that recurses up ([`Input::uprec`], jit-ir.md §7.7):
     /// guards the room for another pass from the innermost frame of snapshot `snapno`
     /// (failure exits through it), writes its values and frame headers into memory, moves
@@ -311,6 +315,10 @@ pub struct Input<'a> {
     /// pushed, e.g. `gen_push`) right before the branch, after the last snapshot's values are
     /// written relative to the old BASE (a generator call link).
     pub rebase: bool,
+    /// The trace's last helper call ended the job of its root frame, guarded by the last
+    /// snapshot (a job-ending tail, jit.md §15.1): its end writes nothing back and returns
+    /// `EXIT_JOB_ENDED` from the entry frame.
+    pub job_end: bool,
     /// The up-recursion link of a trace without `LOOP` whose last snapshot is a self-call's
     /// entry (jit-ir.md §7.7): its end enters the trace's own start again one frame up.
     pub uprec: Option<UpRecLink>,
@@ -1613,20 +1621,25 @@ impl<B: Backend> Asm<'_, B> {
             let Some(last) = nsnap.checked_sub(1) else {
                 return Err(AsmError::BadIr("trace without LOOP or snapshot"));
             };
-            self.snapno = last;
-            self.mark_tail_snapshot(last);
-            if let Some(link) = self.input.downrec {
-                if link.exit {
-                    self.snap_alloc(last)?;
-                }
-                B::tail_downrec(self, last, link)?;
-            } else if let Some(link) = self.input.uprec {
-                B::tail_uprec(self, last, link)?;
-            } else if let Some(target) = self.input.link {
-                B::tail_link(self, last, target)?;
+            if self.input.job_end {
+                // The last snapshot is a guard's, not the tail's: allocated with its guard.
+                B::tail_job_end(self)?;
             } else {
-                self.snap_alloc(last)?;
-                B::tail_exit(self, last)?;
+                self.snapno = last;
+                self.mark_tail_snapshot(last);
+                if let Some(link) = self.input.downrec {
+                    if link.exit {
+                        self.snap_alloc(last)?;
+                    }
+                    B::tail_downrec(self, last, link)?;
+                } else if let Some(link) = self.input.uprec {
+                    B::tail_uprec(self, last, link)?;
+                } else if let Some(target) = self.input.link {
+                    B::tail_link(self, last, target)?;
+                } else {
+                    self.snap_alloc(last)?;
+                    B::tail_exit(self, last)?;
+                }
             }
             self.snapno = nsnap;
         }
