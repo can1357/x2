@@ -1916,7 +1916,18 @@ pub(crate) fn finish_eager_suspended(vm: &mut VmThread, object: AnyGen, value: V
         let driver = promise::new_promise(vm)?;
         roots.set(1, driver);
         promise::set_driven(&vm.rt, driver, object.value());
-        finish_stepped(vm, driver, object, Ok(Sent::Yielded(roots[0])), false)?;
+        // A plain `await` of an exact promise only subscribes the driver: what
+        // `after_resumption` comes to for a coroutine, with no outcome or tail to serve.
+        if promise::is_exact(&vm.rt, roots[0])
+            && object.js_await_flag() == Some(compiler::opflags::YIELD_JS_AWAIT)
+        {
+            if promise::await_exact(vm, roots[0], driver).is_err() {
+                let exception = vm.rt.take_exception();
+                step(vm, driver, StepInput::Throw(exception))?;
+            }
+        } else {
+            finish_stepped(vm, driver, object, Ok(Sent::Yielded(roots[0])), false)?;
+        }
         Ok(driver)
     })
 }

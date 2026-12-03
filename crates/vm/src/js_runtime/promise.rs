@@ -363,11 +363,17 @@ pub(crate) fn resume_after(vm: &mut VmThread, p: Value, driver: Value) -> PyResu
 /// suspension): its outcome is sent or thrown into the frame from a job. Even a primitive
 /// schedules one FIFO job, but doesn't need a fulfilled promise to hold it.
 pub(super) fn await_value(vm: &mut VmThread, value: Value, driver: Value) -> PyResult<()> {
-    let u = Value::UNDEFINED;
     if is_exact(&vm.rt, value) {
-        return push(vm, value, ReactionKind::AwaitValue, driver, u, u);
+        return await_exact(vm, value, driver);
     }
     await_other(vm, value, driver)
+}
+
+/// [`await_value`] of the exact promise `p`.
+#[inline]
+pub(super) fn await_exact(vm: &mut VmThread, p: Value, driver: Value) -> PyResult<()> {
+    let u = Value::UNDEFINED;
+    push(vm, p, ReactionKind::AwaitValue, driver, u, u)
 }
 
 /// [`await_value`] of anything but an exact promise.
