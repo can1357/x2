@@ -1630,8 +1630,7 @@ fn object_define_property(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
 }
 
 /// Whether `Object.defineProperty(obj, key, desc)` is the form that runs no guest code
-/// ([`properties::define_quietly`]): a new data key of a plain object from a descriptor
-/// literal.
+/// ([`properties::define_quietly`]): a new key of a plain object from a descriptor literal.
 fn probe_define_property(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> bool {
     names.is_none() && properties::defines_quietly(rt, arg(args, 0), arg(args, 1), arg(args, 2))
 }

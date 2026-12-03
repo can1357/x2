@@ -1886,23 +1886,25 @@ pub(super) fn install_accessor(
 /// with `descriptor` that runs no guest code and has nothing to validate against but
 /// extensibility: `object` is an exact dict or `JsProtoDict` other than the global object
 /// that nothing watches, `key` a string it lacks (so no lazy value to compute and no
-/// current property), and `descriptor` a data descriptor literal of a remembered layout
-/// ([`layout_descriptor_fields`]), whose fields are read without a lookup.
+/// current property), and `descriptor` a descriptor literal of a remembered layout
+/// ([`layout_descriptor_fields`]), whose fields are read without a lookup, that is valid
+/// (the general parse reports a mixed descriptor or an accessor that is no function).
 fn quiet_define(rt: &Rt, object: Value, key: Value, descriptor: Value) -> Option<(Gc<Dict>, Descriptor)> {
     let target = super::exact_js_dict(rt, object)?;
-    if !key.is_str()
-        || object == state_rt(rt, &super::JS_BUILTINS_KEY)
-        || dict::watchers(target) != 0
-        || dict::lookup_fast(rt, target, key) != Some(None)
+    if !key.is_str() || object == state_rt(rt, &super::JS_BUILTINS_KEY) || dict::watchers(target) != 0 {
+        return None;
+    }
+    let [enumerable, configurable, value, writable, getter, setter] = layout_descriptor_fields(rt, descriptor)?;
+    let (enumerable, configurable, writable) =
+        (enumerable.map(js_truthy), configurable.map(js_truthy), writable.map(js_truthy));
+    let requested = Descriptor { value, getter, setter, enumerable, configurable, writable };
+    if requested.accessor()
+        && (requested.is_data()
+            || [getter, setter].into_iter().flatten().any(|half| !half.is_undefined() && !is_callable(rt, half)))
     {
         return None;
     }
-    let [enumerable, configurable, value, writable, None, None] = layout_descriptor_fields(rt, descriptor)? else {
-        return None;
-    };
-    let (enumerable, configurable, writable) =
-        (enumerable.map(js_truthy), configurable.map(js_truthy), writable.map(js_truthy));
-    Some((target, Descriptor { value, getter: None, setter: None, enumerable, configurable, writable }))
+    (dict::lookup_fast(rt, target, key) == Some(None)).then_some((target, requested))
 }
 
 /// Whether [`define_quietly`] takes the define: compiled code's probe for calling it
@@ -1923,10 +1925,12 @@ pub(super) fn define_quietly(rt: &mut Rt, object: Value, key: Value, descriptor:
         return Some(Err(type_error(rt, "Cannot define property")));
     }
     let property = requested.complete();
-    Some(rooted(rt, 3, |rt, roots| {
+    Some(rooted(rt, 5, |rt, roots| {
         roots.set(0, object);
         roots.set(1, key);
         roots.set(2, property.value);
+        roots.set(3, property.getter);
+        roots.set(4, property.setter);
         save(rt, target, roots[1], property)
     }))
 }
