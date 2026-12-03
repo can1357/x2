@@ -143,6 +143,11 @@ pub(super) enum Plan {
     // As `DictData` for an own accessor: the descriptor `proof` locates must be an accessor,
     // whose getter of `this` alone the interpreter runs as a frame above the read.
     DictGetter { index: u32, name: Value, proof: js_runtime::GetterProof },
+    // As `DictData` and `DictGetter` for a member the receiver, an exact `JsProtoDict`
+    // without the key, inherits from its prototype (`js_runtime::proto_holder`): the index
+    // and proof are checked on that live holder. Neither object is retained.
+    ProtoData { index: u32, name: Value, proof: js_runtime::DataProof },
+    ProtoGetter { index: u32, name: Value, proof: js_runtime::GetterProof },
     // A private symbol miss on an exact Map/Set. The symbol is strong; the
     // receiver is never retained. A zero own version means no attached storage.
     NativeSymbolMiss { version: u32, own: u32, root: DictGuard, key: Value },
@@ -597,9 +602,9 @@ fn native_data_value(
 }
 
 /// [`Plan::DictData`] or [`Plan::DictGetter`] for a named read of `object`, an exact dict
-/// with a descriptor table, when it holds `name` and its descriptor layout proves what.
+/// or `JsProtoDict` with a descriptor table, when it holds `name` and its descriptor layout proves what.
 fn dict_described(rt: &Rt, object: Value, map: Gc<Dict>, name: Value) -> Option<Plan> {
-    if Gc::<Dict>::exact(object).is_none() || dict::metadata(map).is_none()
+    if js_runtime::exact_js_dict(rt, object).is_none() || dict::metadata(map).is_none()
         || object == js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY)
     {
         return None;
@@ -616,7 +621,12 @@ fn dict_described(rt: &Rt, object: Value, map: Gc<Dict>, name: Value) -> Option<
 /// A [`Plan::DictData`] hit: the entry its trained index holds on this receiver.
 #[inline(always)]
 fn dict_data_value(rt: &Rt, object: Value, index: u32, name: Value, proof: js_runtime::DataProof) -> Option<Value> {
-    let map = Gc::<Dict>::exact(object)?;
+    dict_data_at(rt, js_runtime::exact_js_dict(rt, object)?, index, name, proof)
+}
+
+/// [`dict_data_value`] on the receiver's storage.
+#[inline(always)]
+fn dict_data_at(rt: &Rt, map: Gc<Dict>, index: u32, name: Value, proof: js_runtime::DataProof) -> Option<Value> {
     let value = dict::identical_entry(map, index, name)?;
     (proof.holds(map) && !rt.is_lazy_import(value)).then_some(value)
 }
@@ -624,7 +634,7 @@ fn dict_data_value(rt: &Rt, object: Value, index: u32, name: Value, proof: js_ru
 /// [`Plan::DictData`]'s entry index and proof for a named read of `object`, packed for
 /// [`dict_data_entry`]: the trace recorder's form of the plan.
 pub fn dict_data_bits(rt: &Rt, object: Value, name: Value) -> Option<u64> {
-    let map = Gc::<Dict>::exact(object)?;
+    let map = js_runtime::exact_js_dict(rt, object)?;
     let Plan::DictData { index, proof, .. } = dict_described(rt, object, map, name)? else { return None };
     Some(u64::from(index) | (u64::from(proof.to_bits()) << 32))
 }
@@ -635,14 +645,27 @@ pub fn dict_data_bits(rt: &Rt, object: Value, name: Value) -> Option<u64> {
 #[inline]
 #[expect(clippy::cast_possible_truncation, reason = "unpacks the fields dict_data_bits packed")]
 pub fn dict_data_entry(rt: &Rt, object: Value, bits: u64, name: Value) -> Value {
+    // An exact dict answers without a call; a `JsProtoDict` takes the tail call.
+    let Some(map) = Gc::<Dict>::exact(object) else { return proto_dict_data_entry(rt, object, bits, name) };
     let proof = js_runtime::DataProof::from_bits((bits >> 32) as u32);
-    dict_data_value(rt, object, bits as u32, name, proof).unwrap_or(Value::MISSING)
+    dict_data_at(rt, map, bits as u32, name, proof).unwrap_or(Value::MISSING)
+}
+
+/// [`dict_data_entry`] for a receiver that is no exact dict.
+#[cold]
+#[inline(never)]
+#[expect(clippy::cast_possible_truncation, reason = "unpacks the fields dict_data_bits packed")]
+fn proto_dict_data_entry(rt: &Rt, object: Value, bits: u64, name: Value) -> Value {
+    let proof = js_runtime::DataProof::from_bits((bits >> 32) as u32);
+    js_runtime::exact_proto_dict(rt, object)
+        .and_then(|map| dict_data_at(rt, map, bits as u32, name, proof))
+        .unwrap_or(Value::MISSING)
 }
 
 /// [`Plan::DictGetter`]'s entry index and proof for a named read of `object`, packed for
 /// [`dict_getter_entry`]: the trace recorder's form of the plan.
 pub fn dict_getter_bits(rt: &Rt, object: Value, name: Value) -> Option<u64> {
-    let map = Gc::<Dict>::exact(object)?;
+    let map = js_runtime::exact_js_dict(rt, object)?;
     let Plan::DictGetter { index, proof, .. } = dict_described(rt, object, map, name)? else { return None };
     Some(u64::from(index) | (u64::from(proof.to_bits()) << 32))
 }
@@ -652,17 +675,83 @@ pub fn dict_getter_bits(rt: &Rt, object: Value, name: Value) -> Option<u64> {
 /// compiled read's leaf.
 #[inline]
 #[expect(clippy::cast_possible_truncation, reason = "unpacks the fields dict_getter_bits packed")]
-pub fn dict_getter_entry(object: Value, bits: u64, name: Value) -> Value {
+pub fn dict_getter_entry(rt: &Rt, object: Value, bits: u64, name: Value) -> Value {
+    // An exact dict answers without a call; a `JsProtoDict` takes the tail call.
+    let Some(map) = Gc::<Dict>::exact(object) else { return proto_dict_getter_entry(rt, object, bits, name) };
     let proof = js_runtime::GetterProof::from_bits((bits >> 32) as u32);
-    dict_getter(object, bits as u32, name, proof).unwrap_or(Value::MISSING)
+    dict_getter_at(map, bits as u32, name, proof).unwrap_or(Value::MISSING)
+}
+
+/// [`dict_getter_entry`] for a receiver that is no exact dict.
+#[cold]
+#[inline(never)]
+#[expect(clippy::cast_possible_truncation, reason = "unpacks the fields dict_getter_bits packed")]
+fn proto_dict_getter_entry(rt: &Rt, object: Value, bits: u64, name: Value) -> Value {
+    let proof = js_runtime::GetterProof::from_bits((bits >> 32) as u32);
+    js_runtime::exact_proto_dict(rt, object)
+        .and_then(|map| dict_getter_at(map, bits as u32, name, proof))
+        .unwrap_or(Value::MISSING)
 }
 
 /// A [`Plan::DictGetter`] hit: the getter of the accessor its trained index and proof find.
 #[inline(always)]
-fn dict_getter(object: Value, index: u32, name: Value, proof: js_runtime::GetterProof) -> Option<Value> {
-    let map = Gc::<Dict>::exact(object)?;
+fn dict_getter(rt: &Rt, object: Value, index: u32, name: Value, proof: js_runtime::GetterProof) -> Option<Value> {
+    dict_getter_at(js_runtime::exact_js_dict(rt, object)?, index, name, proof)
+}
+
+/// [`dict_getter`] on the receiver's storage.
+#[inline(always)]
+fn dict_getter_at(map: Gc<Dict>, index: u32, name: Value, proof: js_runtime::GetterProof) -> Option<Value> {
     dict::identical_entry(map, index, name)?;
     proof.getter(map)
+}
+
+/// [`Plan::ProtoData`] or [`Plan::ProtoGetter`] for a named read of `object` that its
+/// prototype answers (`js_runtime::proto_holder`), when the holder's entry and descriptor
+/// layout prove what the member is.
+fn proto_described(rt: &Rt, object: Value, name: Value) -> Option<Plan> {
+    let holder = js_runtime::proto_holder(rt, object, name)?;
+    let index = exact_entry(rt, holder, name)?;
+    let value = dict::identical_entry(holder, index, name)?;
+    if let Some(proof) = js_runtime::getter_proof(rt, holder, name) {
+        return Some(Plan::ProtoGetter { index, name, proof });
+    }
+    if rt.is_lazy_import(value) { return None; }
+    Some(Plan::ProtoData { index, name, proof: js_runtime::data_proof(rt, holder, name)? })
+}
+
+/// A [`Plan::ProtoData`] hit: the entry its trained index holds on the receiver's prototype.
+#[inline(always)]
+fn proto_data_value(rt: &Rt, object: Value, index: u32, name: Value, proof: js_runtime::DataProof) -> Option<Value> {
+    let holder = js_runtime::proto_holder(rt, object, name)?;
+    let value = dict::identical_entry(holder, index, name)?;
+    (proof.holds(holder) && !rt.is_lazy_import(value)).then_some(value)
+}
+
+/// A [`Plan::ProtoGetter`] hit: the getter of the accessor its trained index and proof find
+/// on the receiver's prototype.
+#[inline(always)]
+fn proto_getter(rt: &Rt, object: Value, index: u32, name: Value, proof: js_runtime::GetterProof) -> Option<Value> {
+    let holder = js_runtime::proto_holder(rt, object, name)?;
+    dict::identical_entry(holder, index, name)?;
+    proof.getter(holder)
+}
+
+/// [`Plan::ProtoGetter`]'s entry index and proof for a named read of `object`, packed for
+/// [`proto_getter_entry`]: the trace recorder's form of the plan.
+pub fn proto_getter_bits(rt: &Rt, object: Value, name: Value) -> Option<u64> {
+    let Plan::ProtoGetter { index, proof, .. } = proto_described(rt, object, name)? else { return None };
+    Some(u64::from(index) | (u64::from(proof.to_bits()) << 32))
+}
+
+/// The getter of the accessor `bits` ([`proto_getter_bits`]) locate on the prototype of
+/// `object`, or `MISSING` when a read of `name` no longer reaches such an accessor there.
+/// Calls nothing: a compiled read's leaf.
+#[inline]
+#[expect(clippy::cast_possible_truncation, reason = "unpacks the fields proto_getter_bits packed")]
+pub fn proto_getter_entry(rt: &Rt, object: Value, bits: u64, name: Value) -> Value {
+    let proof = js_runtime::GetterProof::from_bits((bits >> 32) as u32);
+    proto_getter(rt, object, bits as u32, name, proof).unwrap_or(Value::MISSING)
 }
 
 fn data_entry(rt: &mut Rt, object: Value, map: Gc<Dict>, key: Value, read: bool) -> Option<Plan> {
@@ -909,6 +998,9 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
     }
     if let Some(map) = Gc::<Dict>::downcast(object) {
         if op == Op::JS_GET_PROP && let Some(plan) = dict_described(rt, object, map, name) {
+            return Some(plan);
+        }
+        if op == Op::JS_GET_PROP && let Some(plan) = proto_described(rt, object, name) {
             return Some(plan);
         }
         if object.is_dict() && dict::learn_plain_table(rt, map)
@@ -1347,6 +1439,8 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<Value> 
             .map(|(_, _, value)| value),
         Plan::NativeData { version, index, name, proof } => native_data_value(rt, object, version, index, name, proof),
         Plan::DictData { index, name, proof } => dict_data_value(rt, object, index, name, proof),
+        // The own-absence probe compares strings: not for a leaf.
+        Plan::ProtoData { index, name, proof } if !leaf => proto_data_value(rt, object, index, name, proof),
         Plan::NativeEntry { version, keys, index, name: Some(_) } => {
             let map = native_map(rt, object, version, keys)?;
             // SAFETY: the live map's unique version fixes the immutable site's key.
@@ -2032,13 +2126,17 @@ pub fn getter_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<(Value, Gc
     None
 }
 
-/// The JS getter a [`Plan::DictGetter`] way finds on `object` that the interpreter runs as a
-/// frame above the read (`js_runtime::frame_getter`).
-pub(super) fn own_getter_hit(site: &AttrCache, object: Value) -> Option<Gc<Function>> {
+/// The JS getter a [`Plan::DictGetter`] or [`Plan::ProtoGetter`] way finds for a read of
+/// `object` that the interpreter runs as a frame above the read
+/// (`js_runtime::frame_getter`), with `object` as its `this`.
+pub(super) fn dict_getter_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<Gc<Function>> {
     for &plan in active_attr_cache(site)?.plans() {
-        if let Plan::DictGetter { index, name, proof } = plan
-            && let Some(getter) = dict_getter(object, index, name, proof)
-        {
+        let getter = match plan {
+            Plan::DictGetter { index, name, proof } => dict_getter(rt, object, index, name, proof),
+            Plan::ProtoGetter { index, name, proof } => proto_getter(rt, object, index, name, proof),
+            _ => None,
+        };
+        if let Some(getter) = getter {
             return js_runtime::frame_getter(getter);
         }
     }

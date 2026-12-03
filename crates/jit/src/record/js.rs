@@ -3001,24 +3001,36 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     generic::callg(rec, insn)
 }
 
-/// `R[A] = R[B].name` where the exact plain dict `R[B]` holds `name` as an own accessor
-/// whose getter is a JS function of at most `this` (`js_runtime::frame_getter`): the getter
-/// (found at every execution by `js_dict_getter` at the trained entry and descriptor layout,
-/// else by `js_own_getter`) runs as an inlined frame with `R[B]` as `this`. A nested
+/// `R[A] = R[B].name` where the exact JS dict `R[B]` holds `name` as an own accessor, or
+/// inherits it from its prototype (`js_runtime::proto_holder`), and the getter is a JS
+/// function of at most `this` (`js_runtime::frame_getter`): the getter (found at every
+/// execution by `js_dict_getter` or `js_proto_getter` at the trained entry and descriptor
+/// layout, else by `js_own_getter`) runs as an inlined frame with `R[B]` as `this`. A nested
 /// function is guarded by its code, not its identity: a literal's getter is a new closure in
 /// each object. One with another getter, or none, exits.
 fn own_getter_read(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bool> {
     let object = rec.value(insn.b);
-    let Some(getter) = js_runtime::own_js_getter(access::runtime(rec), object, name) else {
+    let Some(getter) = js_runtime::read_js_getter(access::runtime(rec), object, name) else {
         return Ok(false);
+    };
+    let inherited = js_runtime::own_getter(access::runtime(rec), object, name).is_none();
+    let bits = if inherited {
+        // No untrained form: the helper proves the receiver's miss and the holder's entry.
+        let Some(bits) = vm::jit_api::js_cache::proto_getter_bits(access::runtime(rec), object, name) else {
+            return Ok(false);
+        };
+        Some(bits)
+    } else {
+        vm::jit_api::js_cache::dict_getter_bits(access::runtime(rec), object, name)
     };
     let receiver = access::value_ref(rec, insn.b)?;
     let key = rec.kobj(name)?;
     let key = rec.boxed(key)?;
     // Receivers of one key and descriptor layout share the trained entry.
-    let found = if let Some(bits) = vm::jit_api::js_cache::dict_getter_bits(access::runtime(rec), object, name) {
+    let found = if let Some(bits) = bits {
         let bits = rec.ki64(bits.cast_signed())?;
-        helpers::call(rec, members::JS_DICT_GETTER, &[receiver, bits, key])?
+        let helper = if inherited { members::JS_PROTO_GETTER } else { members::JS_DICT_GETTER };
+        helpers::call(rec, helper, &[receiver, bits, key])?
     } else {
         helpers::call(rec, members::JS_OWN_GETTER, &[receiver, key])?
     };

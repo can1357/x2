@@ -169,7 +169,7 @@ pub use class_prototype::{
 };
 pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descriptors, view_chain_member};
 pub(crate) use class_prototype::instance_lookup_misses;
-pub use properties::{DataProof, GetterProof, data_proof, getter_proof, frame_getter, getter_args, is_accessor, named_write_exception, own_getter, own_js_getter, own_string_storage, plain_writable, raw_readable, small_string_keys};
+pub use properties::{DataProof, GetterProof, data_proof, getter_proof, frame_getter, getter_args, is_accessor, named_write_exception, own_getter, read_js_getter, proto_holder, own_string_storage, plain_writable, raw_readable, small_string_keys};
 
 /// `obj.name = val` ([`ops_helpers::js_set_prop_slow`]).
 ///
@@ -647,13 +647,18 @@ pub fn null_proto_table(rt: &Rt, value: Value) -> Option<Gc<Dict>> {
 }
 
 /// The storage of an exact dict or exact `JsProtoDict`, descriptor metadata or not.
+#[inline(always)]
 pub fn exact_js_dict(rt: &Rt, value: Value) -> Option<Gc<Dict>> {
-    Gc::<Dict>::exact(value).or_else(|| {
-        let ty = type_rt(rt, &JS_PROTO_DICT_TYPE)?;
-        (value.is_obj() && rt.type_of(value).as_ptr() == ty.as_ptr())
-            .then(|| Gc::<Dict>::downcast(value))
-            .flatten()
-    })
+    Gc::<Dict>::exact(value).or_else(|| exact_proto_dict(rt, value))
+}
+
+/// [`exact_js_dict`] for a value that is no exact dict: the storage of an exact `JsProtoDict`.
+#[inline(never)]
+pub(crate) fn exact_proto_dict(rt: &Rt, value: Value) -> Option<Gc<Dict>> {
+    let ty = type_rt(rt, &JS_PROTO_DICT_TYPE)?;
+    (value.is_obj() && rt.type_of(value).as_ptr() == ty.as_ptr())
+        .then(|| Gc::<Dict>::downcast(value))
+        .flatten()
 }
 
 /// The descriptor table of exact JS storage `storage` when it does not make `key` (if any)

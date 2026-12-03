@@ -1,0 +1,29 @@
+fresh receivers: 34782 400 67
+start: own-ui1,1,10,2,undefined,2,ok self=true
+receiver gains data: own-ui1,own memory,10,NaN,undefined,own memory1,ok self=true
+receiver loses it: own-ui1,1,10,2,undefined,2,ok self=true
+receiver gains getter: own-ui1,1,own getter own-ui1,2,undefined,2,ok self=true
+assignment runs the inherited setter: own-ui1,1,55,2,undefined,2,ok self=true own=false holder=55
+receiver shadows this-getter: own-ui1,1,55,own data,undefined,2,ok self=true
+receiver emptied: holder-ui1,1,55,2,undefined,2,ok self=true keys=0
+receiver frozen: holder-ui1,1,55,2,undefined,2,ok self=true
+other holder: own-ui2,4,40,8,undefined,5,ok self=true
+no holder: own-ui2,undefined,undefined,undefined,undefined,threw TypeError,undefined self=false
+two levels: own-ui2,5,50,10,undefined,6,ok self=true
+proxy holder: trapped 50 NaN
+array holder: undefined
+function holder: undefined
+before: own-ui0,0,0,0,undefined,1,ok self=true | holder-ui0,0,0,0,undefined,1,ok self=true
+holder getter->data: own-ui0,0,holder data,0,undefined,1,ok self=true | holder-ui0,0,holder data,0,undefined,1,ok self=true
+holder data->getter: own-ui0,40,holder data,80,undefined,41,ok self=true | holder-ui0,40,holder data,80,undefined,41,ok self=true
+holder key deleted: own-ui0,undefined,holder data,NaN,undefined,NaN,ok self=true | holder-ui0,undefined,holder data,NaN,undefined,NaN,ok self=true
+holder key re-added: own-ui0,7,holder data,14,undefined,8,ok self=true | holder-ui0,7,holder data,14,undefined,8,ok self=true
+holder arrow getter: own-ui0,7,holder data,arrow getter,undefined,8,ok self=true | holder-ui0,7,holder data,arrow getter,undefined,8,ok self=true
+holder native getter: own-ui0,7,holder data,arrow getter,undefined,8,ok self=true | holder-ui0,7,holder data,arrow getter,undefined,8,ok self=true
+holder gets a prototype: own-ui0,7,holder data,arrow getter,from above,8,ok self=true 7 | holder-ui0,7,holder data,arrow getter,from above,8,ok self=true 7
+holder frozen: own-ui0,7,holder data,arrow getter,from above,8,ok self=true | holder-ui0,7,holder data,arrow getter,from above,8,ok self=true
+plain holder: 448 p,3,undefined,undefined,undefined,plain 3,undefined self=false
+deep: 3 30 threw RangeError
+global holder: global memory string
+global holder after delete: undefined
+again: 42;84;60;63;62;56;40;

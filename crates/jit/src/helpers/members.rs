@@ -37,9 +37,13 @@ super::js_helpers!(members;
     /// Reads an exact dict's own data entry at its trained index and descriptor-layout proof
     /// (`vm::jit_api::js_cache::dict_data_bits`), or `MISSING`.
     JS_DICT_DATA => ("js_dict_data", dict_data, &[TH, VL, ArgKind::I64, VL], IrType::VAL, Effects::LOAD),
-    /// The getter of an exact dict's own accessor at its trained index and descriptor-layout
+    /// The getter of an exact JS dict's own accessor at its trained index and descriptor-layout
     /// proof (`vm::jit_api::js_cache::dict_getter_bits`), or `MISSING`.
-    JS_DICT_GETTER => ("js_dict_getter", dict_getter, &[VL, ArgKind::I64, VL], IrType::VAL, Effects::LOAD),
+    JS_DICT_GETTER => ("js_dict_getter", dict_getter, &[TH, VL, ArgKind::I64, VL], IrType::VAL, Effects::LOAD),
+    /// The getter of the accessor an exact `JsProtoDict` inherits from its prototype, at its
+    /// trained index and descriptor-layout proof on that prototype
+    /// (`vm::jit_api::js_cache::proto_getter_bits`), or `MISSING`.
+    JS_PROTO_GETTER => ("js_proto_getter", proto_getter, &[TH, VL, ArgKind::I64, VL], IrType::VAL, Effects::LOAD),
     /// Named ordinary data read across layouts, including a proven chain miss.
     JS_NAMED_PROPERTY => ("js_named_property", named_property, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
     /// Live named-property PIC action. Untrained sites and accessor calls decline.
@@ -290,8 +294,16 @@ unsafe extern "C" fn dict_data(th: *mut Thread, object: Value, bits: i64, name: 
     vm::jit_api::js_cache::dict_data_entry(rt, object, bits.cast_unsigned(), name).to_bits()
 }
 
-extern "C" fn dict_getter(object: Value, bits: i64, name: Value) -> u64 {
-    vm::jit_api::js_cache::dict_getter_entry(object, bits.cast_unsigned(), name).to_bits()
+unsafe extern "C" fn dict_getter(th: *mut Thread, object: Value, bits: i64, name: Value) -> u64 {
+    // SAFETY: the running thread and boxed arguments are live throughout this leaf call.
+    let rt = unsafe { runtime(th) };
+    vm::jit_api::js_cache::dict_getter_entry(rt, object, bits.cast_unsigned(), name).to_bits()
+}
+
+unsafe extern "C" fn proto_getter(th: *mut Thread, object: Value, bits: i64, name: Value) -> u64 {
+    // SAFETY: the running thread and boxed arguments are live throughout this leaf call.
+    let rt = unsafe { runtime(th) };
+    vm::jit_api::js_cache::proto_getter_entry(rt, object, bits.cast_unsigned(), name).to_bits()
 }
 
 unsafe extern "C" fn named_property(th: *mut Thread, object: Value, key: Value) -> u64 {

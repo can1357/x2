@@ -20,7 +20,7 @@ use super::ops_helpers::{MAX_CHAIN, get_prop, has_property, js_truthy, property_
 use super::{
     JS_FUNCTION_PROTO_KEY, JS_NUMBER_PROTO_KEY, JS_OBJECT_PROTO_KEY,
     JS_STRING_PROTO_KEY, PROTO_FIELD, call_this, int_value, is_callable, is_js_object,
-    is_proto_dict, js_strict_eq, js_to_string, name, new_proto_dict_rt, proto_dict_proto, put,
+    is_proto_dict, js_strict_eq, js_to_string, name, new_proto_dict_rt, put,
     state_rt, symbols, type_error,
 };
 
@@ -333,7 +333,13 @@ pub(super) fn prototype(rt: &Rt, target: Gc<Dict>) -> Option<Value> {
         return Some(proto);
     }
     let value = target.value(rt);
-    is_proto_dict(rt, value).then(|| proto_dict_proto(rt, value))
+    if value.is_dict() || !is_proto_dict(rt, value) {
+        return None;
+    }
+    Some(match instance::field(rt, value, PROTO_FIELD) {
+        proto if proto.is_unbound() => Value::NONE,
+        proto => proto,
+    })
 }
 
 /// The next object examined during ordinary dictionary property lookup.
@@ -653,12 +659,12 @@ pub fn raw_readable(rt: &Rt, target: Gc<Dict>) -> bool {
         || metadata_entries_all(rt, target, |flags| flags & ACCESSOR == 0)
 }
 
-/// The getter of the own accessor `key` (a string) of the exact plain dict `object`: what its
+/// The getter of the own accessor `key` (a string) of the exact JS dict `object`: what its
 /// `[[Get]]` calls with `object` as `this` (`undefined` for an accessor without one). `None`
 /// for data, absence, another key or receiver, or a table needing a slow lookup. Runs no
 /// guest code; the trace's own-getter read checks it at every execution.
 pub fn own_getter(rt: &Rt, object: Value, key: Value) -> Option<Value> {
-    let target = Gc::<Dict>::exact(object)?;
+    let target = super::exact_js_dict(rt, object)?;
     if !key.is_str() {
         return None;
     }
@@ -671,10 +677,44 @@ pub fn own_getter(rt: &Rt, object: Value, key: Value) -> Option<Value> {
     Some(tuple::item(fields, 1))
 }
 
-/// [`own_getter`] when a read can run it as a frame above ([`frame_getter`]): the interpreter
-/// enters it there (`ops::js::JS_GET_PROP`), which a trace then records inline.
-pub fn own_js_getter(rt: &Rt, object: Value, key: Value) -> Option<Gc<crate::function::Function>> {
-    frame_getter(own_getter(rt, object, key)?)
+/// The getter a read of `object.key` calls with `object` as `this` when a read can run it as
+/// a frame above ([`frame_getter`]): an own accessor's ([`own_getter`]), or one inherited
+/// from the object's prototype ([`proto_holder`]). The interpreter enters it there
+/// (`ops::js::JS_GET_PROP`), which a trace then records inline.
+pub fn read_js_getter(rt: &Rt, object: Value, key: Value) -> Option<Gc<crate::function::Function>> {
+    let getter = own_getter(rt, object, key).or_else(|| {
+        let holder = proto_holder(rt, object, key)?;
+        own_getter(rt, holder.value(rt), key)
+    })?;
+    frame_getter(getter)
+}
+
+/// The prototype an ordinary read of `object.key` goes on to: `object` is an exact
+/// `JsProtoDict` (`Object.create(proto)`) without an own `key` and its prototype is an exact
+/// dict other than the global object. Everything is read from the live objects, so a caller
+/// that then proves `key` on the holder ([`DataProof`], [`GetterProof`]) retains nothing: an
+/// own `key` gained, a prototype replaced or a holder redefined all show at the next call.
+/// Runs no guest code.
+#[inline]
+pub fn proto_holder(rt: &Rt, object: Value, key: Value) -> Option<Gc<Dict>> {
+    let ty = super::type_rt(rt, &super::JS_PROTO_DICT_TYPE)?;
+    if !object.is_obj() || rt.type_of(object).as_ptr() != ty.as_ptr() || !key.is_str() {
+        return None;
+    }
+    let storage = Gc::<Dict>::downcast(object)?;
+    // A `JsProtoDict` keeps its prototype in its field; decline a table that says otherwise.
+    if let Some(data) = dict::metadata(storage)
+        && dict::lookup_fast(rt, data, PROTOTYPE) != Some(None)
+    {
+        return None;
+    }
+    // An object made by `Object.create` and given nothing of its own has no key to probe.
+    if dict::len(storage) != 0 && dict::find_fast(rt, storage, key) != Some(None) {
+        return None;
+    }
+    let proto = instance::field(rt, object, PROTO_FIELD);
+    let holder = Gc::<Dict>::exact(proto)?;
+    (proto != state_rt(rt, &super::JS_BUILTINS_KEY)).then_some(holder)
 }
 
 /// `getter` when it is a JS function a read can run as a frame above with

@@ -1426,8 +1426,8 @@ pub unsafe fn JS_GET_PROP(st: &mut St, o: impl Operands) -> Ctl {
         && let Some(value) = js_runtime::named_property(unsafe { Rt::from_thread(st.th) }, object, unsafe { (*site).name })
     {
         value
-    } else if let Some(getter) = js_runtime::own_js_getter(rt, object, unsafe { (*site).name }) {
-        // An own accessor's JS getter of at most `this` runs as a frame above, as a cached
+    } else if let Some(getter) = js_runtime::read_js_getter(rt, object, unsafe { (*site).name }) {
+        // An own or inherited accessor's JS getter of at most `this` runs as a frame above, as a cached
         // getter does (`JS_GET_PROP_CACHED`), so a trace records its body inline.
         generic!(st, o);
         // SAFETY: the active frame roots the code and its site.
@@ -1460,8 +1460,8 @@ pub unsafe fn JS_GET_PROP_CACHED(st: &mut St, o: impl Operands) -> Ctl {
     let cache = unsafe { &*site };
     let hit = if o.fast() {
         js_cache::get_prop_leaf(rt, cache, object)
-    } else if let Some(getter) = js_cache::own_getter_hit(cache, object) {
-        // SAFETY: the receiver's proven own accessor holds this getter of at most `this`. The
+    } else if let Some(getter) = js_cache::dict_getter_hit(rt, cache, object) {
+        // SAFETY: the receiver's proven accessor holds this getter of at most `this`. The
         // instruction has no extension; its return and exception continuations both point
         // past the load.
         return unsafe { frame::enter_py_above(st, o, getter, js_runtime::getter_args(getter, &object), AfterCall::Write(o.a())) };
