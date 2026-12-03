@@ -1,0 +1,95 @@
+-- shapes
+keys promise,resolve,reject true
+resolve function length=1 name="" same=true differs=true proto=true
+reject length=1 name="" own=length,name
+returns undefined undefined undefined undefined
+first wins 1
+executor fns true 1 1 ""
+reject wins caught no
+pairs differ true true
+expando expando true
+undefined outcomes undefined rejected undefined
+-- selfAndThenables
+self TypeError
+resolve: get then
+resolve: sync done
+resolve: then called function function 1 1 ""
+resolve: fulfilled value-resolve
+twice: get then
+twice: sync done
+twice: then called function function 1 1 ""
+twice: fulfilled value-twice
+reject: get then
+reject: sync done
+reject: then called function function 1 1 ""
+reject: rejected reason
+throw: get then
+throw: sync done
+throw: then called function function 1 1 ""
+throw: rejected throw threw
+after-throw: get then
+after-throw: sync done
+after-throw: then called function function 1 1 ""
+after-throw: fulfilled value-after-throw
+outer: get then
+outer: then called function function 1 1 ""
+inner: get then
+inner: then called function function 1 1 ""
+nested 42
+static: get then
+static: sync done
+static: then called function function 1 1 ""
+static s
+ordered: get then
+ordered: then called function function 1 1 ""
+order job1,job2,thenable,job3,job4
+-- plainValues
+resolve identity true true 5 undefined null
+Object.prototype.then
+inherited then hijacked
+after delete {"b":2}
+non-callable then true
+proto then from proto
+primitive 7
+function function thenable Symbol(s)
+-- subclasses
+Tracked constructor
+subclass true true false
+Tracked.then
+Tracked constructor
+Tracked.then
+Tracked constructor
+subclass value 1
+Tracked constructor
+subclass withResolvers true function
+Tracked.then
+Tracked constructor
+subclass settled tw
+Tracked constructor
+Tracked constructor
+Tracked.then
+Tracked constructor
+Tracked.then
+Tracked constructor
+Tracked constructor
+Tracked.then
+Tracked constructor
+Tracked.then
+Tracked constructor
+race 1
+-- races
+race values 1 a
+race empty pending
+raced: get then
+raced: then called function function 1 1 ""
+race thenable tv
+race reject r1
+patched then calls 3 true
+patched race 5
+own then
+own then own! own
+race non-iterable true
+race generator 1 s x
+-- unhandled
+unhandled unhandled-a,unhandled-c,unhandled-e
+hot 0 t 0 2 x50 | 1 plain 1 0 x100 | 0 plain 0 0 x100 | 1 t 1 2 x50

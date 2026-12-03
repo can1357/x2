@@ -104,6 +104,8 @@ pub(crate) struct PromiseRealm {
     index: Cell<u32>,
     /// The original `Promise.prototype.then`.
     then: Cell<Value>,
+    /// The registered class of resolving records ([`resolving_functions`]).
+    record: Cell<Option<Gc<Type>>>,
 }
 
 impl PromiseRealm {
@@ -115,6 +117,7 @@ impl PromiseRealm {
             version: Cell::new(0),
             index: Cell::new(0),
             then: Cell::new(Value::UNBOUND),
+            record: Cell::new(None),
         }
     }
 }
@@ -1285,7 +1288,7 @@ fn resolve_thenable_job(vm: &mut VmThread, p: Value, thenable: Value, then: Valu
     let (resolve_fn, reject_fn, record) = resolving_functions(vm, p)?;
     if call_this(&mut vm.rt, then, thenable, &[resolve_fn, reject_fn]).is_err() {
         let reason = caught(vm)?;
-        if claim(&mut vm.rt, record)? {
+        if claim(&vm.rt, record) {
             settle(vm, p, PromiseState::Rejected, reason)?;
         }
     }
@@ -1348,10 +1351,15 @@ fn derived_promise(derived: Value) -> Value {
 // Resolving functions and capabilities.
 // ---------------------------------------------------------------------------------------
 
-/// Record of a resolving-function pair: `[promise, already_resolved, owner host]`.
-const R_PROMISE: usize = 0;
-const R_ALREADY: usize = 1;
-const R_HOST: usize = 2;
+/// The private class of a resolving-function pair's record: a fixed instance, one sized
+/// allocation, whose fields are the promise, `already_resolved` and the owner thread's host.
+/// Only [`resolving_functions`] makes one, and the class has no subclass, so an object of
+/// this class has exactly these fields.
+static RESOLVING_RECORD_TYPE: TypeKey = TypeKey::new("js.PromiseResolvingRecord");
+const R_PROMISE: u32 = 0;
+const R_ALREADY: u32 = 1;
+const R_HOST: u32 = 2;
+const RECORD_FIELDS: u16 = 3;
 
 static RESOLVE_FN: MethodDef = MethodDef::method(
     "",
@@ -1366,31 +1374,43 @@ static REJECT_FN: MethodDef = MethodDef::method(
 /// owner thread's host, so a call from another thread settles `p` on its owner.
 pub(crate) fn resolving_functions(vm: &mut VmThread, p: Value) -> PyResult<(Value, Value, Value)> {
     let owner = host::host_value(vm)?;
+    let ty = match realm(&vm.rt).record.get() {
+        Some(ty) => ty,
+        None => registered(&mut vm.rt, &RESOLVING_RECORD_TYPE)?,
+    };
     let rt = &mut vm.rt;
-    let record = list::from_slice(rt, &[p, Value::FALSE, owner])?;
+    let record = instance::new_fixed::<{ RECORD_FIELDS as usize }>(rt, ty)?;
+    for (index, value) in [(R_PROMISE, p), (R_ALREADY, Value::FALSE), (R_HOST, owner)] {
+        // SAFETY: a record has `RECORD_FIELDS` fields.
+        unsafe { instance::set_field_unchecked(rt, record, index, value) };
+    }
     let resolve_fn = descr::new_native_function(rt, &RESOLVE_FN, record)?;
     let reject_fn = descr::new_native_function(rt, &REJECT_FN, record)?;
     Ok((resolve_fn, reject_fn, record))
 }
 
-/// Sets a resolving record's `already_resolved`; false when it was already set.
-fn claim(rt: &mut Rt, record: Value) -> PyResult<bool> {
-    let Some(items) = Gc::<List>::exact(record) else {
-        return Ok(false);
-    };
-    if item(items, R_ALREADY) == Value::TRUE {
-        return Ok(false);
+/// Sets a resolving record's `already_resolved`; false when it was already set, or when
+/// `record` is no record.
+#[inline]
+fn claim(rt: &Rt, record: Value) -> bool {
+    let is_record = record.is_obj()
+        && realm(rt).record.get().is_some_and(|ty| rt.type_of(record).as_ptr() == ty.as_ptr());
+    // SAFETY: a record has `RECORD_FIELDS` fields.
+    if !is_record || unsafe { instance::field_unchecked(record, R_ALREADY) } == Value::TRUE {
+        return false;
     }
-    list::setitem(rt, items, small(R_ALREADY as i64), Value::TRUE)?;
-    Ok(true)
+    // SAFETY: as above.
+    unsafe { instance::set_field_unchecked(rt, record, R_ALREADY, Value::TRUE) };
+    true
 }
 
 fn resolving_call(rt: &mut Rt, record: Value, args: &[Value], fulfil: bool) -> PyResult<Value> {
-    if !claim(rt, record)? {
+    if !claim(rt, record) {
         return Ok(Value::UNDEFINED);
     }
-    let items = Gc::<List>::exact(record).expect("a resolving record");
-    let (p, owner, value) = (item(items, R_PROMISE), item(items, R_HOST), arg(args, 0));
+    // SAFETY: `claim` accepted a record, which has `RECORD_FIELDS` fields.
+    let (p, owner) = unsafe { (instance::field_unchecked(record, R_PROMISE), instance::field_unchecked(record, R_HOST)) };
+    let value = arg(args, 0);
     let vm = vm_of(rt);
     if host::post_to_owner(vm, owner, p, fulfil, value)? {
         return Ok(Value::UNDEFINED);
@@ -1421,7 +1441,8 @@ fn queues_quietly(vm: &VmThread) -> bool {
 /// no `then` lookup can (a primitive, or an exact promise without own properties under the
 /// native `then`), and the jobs queue quietly ([`queues_quietly`]).
 fn resolves_quietly(vm: &VmThread, value: Value) -> bool {
-    queues_quietly(vm) && needs_no_then(vm, value, pristine_then(vm))
+    // A primitive never reaches `then`: its state is not read.
+    queues_quietly(vm) && (!is_object(value) || needs_no_then(vm, value, pristine_then(vm)))
 }
 
 /// [`resolves_quietly`]'s condition on `value` alone, given whether `then` is the native one.
@@ -1690,9 +1711,24 @@ pub(crate) fn install(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
         &[],
     )?;
     vm.register_type(&JS_PROMISE_TYPE, ty);
-    // A repeated installation keeps the earlier type and replaces the prototype.
+    let base = vm.rt.ty(objects::BuiltinType::Object);
+    let record = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "PromiseResolvingRecord",
+            module: "js",
+            doc: Some("The record a promise's resolving functions share."),
+            layout: instance::layout(RECORD_FIELDS),
+            flags: TypeFlags::DISALLOW_INSTANTIATION,
+            methods: &[],
+        },
+        &[base],
+    )?;
+    vm.register_type(&RESOLVING_RECORD_TYPE, record);
+    // A repeated installation keeps the earlier types and replaces the prototype.
     let realm = &vm.interpreter().js_promise;
     realm.ty.set(vm.registered_type(&JS_PROMISE_TYPE));
+    realm.record.set(vm.registered_type(&RESOLVING_RECORD_TYPE));
     realm.proto.set(None);
     let rt = &mut vm.rt;
     let proto = dict::new(rt)?;
@@ -1772,7 +1808,7 @@ fn promise_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let (resolve_fn, reject_fn, record) = resolving_functions(vm, this)?;
     if call_this(&mut vm.rt, executor, Value::UNDEFINED, &[resolve_fn, reject_fn]).is_err() {
         let reason = caught(vm)?;
-        if claim(&mut vm.rt, record)? {
+        if claim(&vm.rt, record) {
             settle(vm, this, PromiseState::Rejected, reason)?;
         }
     }
