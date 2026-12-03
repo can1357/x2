@@ -111,7 +111,7 @@ fn text(constant: &Constant) -> &str {
 /// The `MAKE_FUNCTION` spec of instruction `ins`.
 fn spec(code: &CodeUnit, ins: &Instruction) -> (FunctionInputs, u32, u32) {
     assert_eq!(ins.op, Op::MAKE_FUNCTION);
-    let Constant::Function(spec) = code.consts[ins.c] else {
+    let Constant::Function(spec) = &code.consts[ins.c] else {
         panic!("{:?} is not a spec", code.consts[ins.c])
     };
     (spec.inputs, spec.base, spec.cells)
