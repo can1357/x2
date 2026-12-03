@@ -168,6 +168,10 @@ pub(super) enum Plan {
     NativeGetter { address: usize, version: u32, descriptor: Value },
     Getter { version: u32, descriptor: Value },
     AbsentDict { receiver: DictGuard, prototype: DictGuard, plain_name: Option<Value> },
+    // An own miss on a receiver that shares its accessor layout: the layout version names
+    // its keys and admits no `[[Prototype]]` override, so the chain ends at the guarded
+    // `Object.prototype`, where the name was absent too.
+    AbsentShared { layout: u32, prototype: DictGuard },
     // The sealed template identifies both the prior shape and the single added key.
     AddDict { template: Value, prototype: DictGuard },
     // A named site on materialized objects: the index is a hint, not a guard.
@@ -618,6 +622,15 @@ fn dict_described(rt: &Rt, object: Value, map: Gc<Dict>, name: Value) -> Option<
     Some(Plan::DictData { index, name, proof: js_runtime::data_proof(rt, map, name)? })
 }
 
+/// A [`Plan::AbsentShared`] hit: `undefined` while the receiver keeps the trained shared
+/// layout and `Object.prototype` its guarded keys.
+#[inline(always)]
+fn absent_shared(rt: &Rt, object: Value, layout: u32, prototype: DictGuard) -> Option<Value> {
+    let map = Gc::<Dict>::exact(object)?;
+    let proto = Gc::<Dict>::exact(leaf_state(rt, &JS_OBJECT_PROTO_KEY))?;
+    (dict::shared_layout_version(map) == layout && prototype.matches(proto)).then_some(Value::UNDEFINED)
+}
+
 /// A [`Plan::DictData`] hit: the entry its trained index holds on this receiver.
 #[inline(always)]
 fn dict_data_value(rt: &Rt, object: Value, index: u32, name: Value, proof: js_runtime::DataProof) -> Option<Value> {
@@ -1040,6 +1053,17 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
                 return Some(Plan::AbsentDict {
                     receiver, prototype, plain_name: map.shape.plain_table().then_some(name),
                 });
+            }
+        }
+        if matches!(op, Op::JS_GET_PROP | Op::JS_LOAD_METHOD)
+            && let layout @ 1.. = dict::shared_layout_version(map)
+            && dict::find_fast(rt, map, name)?.is_none()
+        {
+            let proto = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+            if let Some(prototype) = absent_guard(rt, proto)
+                && dict::find_fast(rt, proto, name)?.is_none()
+            {
+                return Some(Plan::AbsentShared { layout, prototype });
             }
         }
         if op == Op::JS_LOAD_METHOD {
@@ -1474,6 +1498,7 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<Value> 
                 && object != js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY))
                 .then_some(Value::UNDEFINED)
         }
+        Plan::AbsentShared { layout, prototype } => absent_shared(rt, object, layout, prototype),
         Plan::Dict { guard, index, proto_type } => {
             // SAFETY: this guard pins the live entry for the site's immutable name.
             Some(unsafe { guard.value_at(dict_plan(object, guard, proto_type)?, index) })
@@ -1946,6 +1971,7 @@ pub(super) fn get_prop_leaf(rt: &Rt, site: &AttrCache, object: Value) -> Option<
                 && object != leaf_state(rt, &js_runtime::JS_BUILTINS_KEY))
                 .then_some(Value::UNDEFINED)
         }
+        Plan::AbsentShared { layout, prototype } => absent_shared(rt, object, layout, prototype),
         Plan::ClassStatic { version, member: js_runtime::ClassStatic::Value(value) } => {
             (Gc::<Type>::downcast(object)?.version.get() == version).then_some(value)
         }

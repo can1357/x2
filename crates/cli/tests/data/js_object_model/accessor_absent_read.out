@@ -1,0 +1,22 @@
+absent: undefined
+absent two: undefined/undefined/theme-a
+absent call: undefined
+sibling: undefined
+own data: 1
+sibling after add: undefined
+own deleted: undefined
+own getter: got-b
+getter deleted: undefined
+root mid-loop: undefined,root,root-c,undefined
+prototype replaced: undefined|undefined/undefined/theme-d,undefined|undefined/parent-other/theme-d,parent|parent/parent-other/theme-d,undefined|undefined/parent-other/theme-d,undefined|undefined/undefined/theme-d
+inherited miss: undefined/undefined/theme-e
+inherited hit: from-proto/undefined/theme-e
+frozen: undefined/undefined/theme-f
+frozen proto: undefined/undefined/theme-g
+before proxy: undefined
+proxy proto: proxy-optional-h
+defined absent: undefined/undefined/t-p
+defined sibling: undefined/q-other/t-q undefined/undefined/t-p
+call absent: TypeError
+call present: called-r
+mixed: has-0,undefined,has-1

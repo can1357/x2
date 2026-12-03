@@ -4713,13 +4713,27 @@ pub(super) fn guard_string_shape(rec: &mut Recorder, receiver: IrRef, shape: u16
     rec.guard(IrOp::EQ, strings, expected)
 }
 
-/// Prove an own string is absent on a receiver whose metadata affects only
-/// symbol keys. For a materialized table the certificate fixes no key positions.
+/// Prove an own string is absent on a receiver whose metadata affects only symbol keys
+/// or is the accessor descriptors its layout shares.
+/// For a materialized table the certificate fixes no key positions.
 pub(super) fn ordinary_named_miss(
     rec: &mut Recorder, receiver: IrRef, map: Gc<Dict>, key: Value,
 ) -> RecResult<bool> {
     if map.shape.strings() != 0 {
         guard_string_shape(rec, receiver, map.shape.strings())?;
+    } else if let Some(owner) = dict::shared_layout_owner(map) {
+        // The layout fixes the receiver's keys and its default prototype: writing an
+        // override first gives the receiver descriptors of its own, clearing the mode.
+        let mode = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictMode as u16)?;
+        let mode = rec.emit(IrOp::CONV, IrType::I64, mode.0, conv_mode(IrType::U8, IrType::I64))?;
+        let buffer_bit = ki64(rec, i64::from(dict::MODE_BUFFERED_VALUES))?;
+        let either = rec.emit(IrOp::BOR, IrType::I64, mode.0, buffer_bit.0)?;
+        let shared = ki64(rec, i64::from(dict::SHARED_ACCESSOR_MODE | dict::MODE_BUFFERED_VALUES))?;
+        rec.guard(IrOp::EQ, either, shared)?;
+        let loaded = rec.emit(IrOp::FLOAD, IrType::VAL, receiver.0, Field::DictLiteralOwner as u16)?;
+        let template = rec.kobj(owner)?;
+        let template = rec.boxed(template)?;
+        rec.guard(IrOp::EQ, loaded, template)?;
     } else {
         if !vm::js_runtime::learn_plain_table(runtime(rec), map) || map.keys_version.get() == dict::KEYS_UNCACHEABLE {
             return Ok(false);

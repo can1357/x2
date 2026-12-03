@@ -368,7 +368,10 @@ pub(super) fn small_key_list(rt: &mut Rt, object: Value) -> PyResult<Option<Gc<L
 /// The explicit `[[Prototype]]`, including `null`: an exact dict's metadata override, else
 /// a `JsProtoDict`'s field. `None` means `Object.prototype`.
 pub(super) fn prototype(rt: &Rt, target: Gc<Dict>) -> Option<Value> {
+    // A template's shared descriptors name accessors only: an override is written to a
+    // receiver's own copy (`metadata_set`).
     if let Some(data) = dict::metadata(target)
+        && !dict::metadata_shared(target)
         && let Some(proto) = dict::lookup_fast(rt, data, PROTOTYPE).flatten()
     {
         return Some(proto);

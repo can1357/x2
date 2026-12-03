@@ -33,7 +33,11 @@ pub fn named_property(rt: &mut Rt, object: Value, key: Value) -> Option<Value> {
     if object == interp.state(&JS_BUILTINS_KEY) { return None; }
     let root = interp.state(&JS_OBJECT_PROTO_KEY);
     if object == root { return Some(Value::UNDEFINED); }
-    if object.is_dict() && (dict::metadata(map).is_none() || map.shape.plain_table() || map.shape.strings() != 0) {
+    // Shared accessor descriptors hold no `[[Prototype]]` override (`properties::prototype`).
+    if object.is_dict()
+        && (dict::metadata(map).is_none() || map.shape.plain_table() || map.shape.strings() != 0
+            || dict::metadata_shared(map))
+    {
         let root = Gc::<Dict>::exact(root)?;
         return Some(named_own(rt, root, key)?.unwrap_or(Value::UNDEFINED));
     }
