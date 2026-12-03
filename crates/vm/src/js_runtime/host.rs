@@ -31,6 +31,7 @@
 use core::cell::OnceCell;
 use core::cell::{Cell, RefCell};
 use core::cmp::Ordering;
+use core::hash::{BuildHasherDefault, Hasher};
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::fd::RawFd;
@@ -141,6 +142,27 @@ pub(crate) enum JobKind {
     Immediate,
 }
 
+/// Hashes a timeout id. The ids are one host's counter, so a multiply spreads them over the
+/// table's index and tag bits.
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn write_i64(&mut self, id: i64) {
+        self.0 = id.cast_unsigned().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
 /// A scheduled timer: due at `deadline`, ties broken by creation order (`seq`); stale when
 /// the handle was cleared or rescheduled since (its `H_SEQ` differs).
 struct TimerEntry {
@@ -246,7 +268,7 @@ pub(crate) struct JsHost {
     immediates: RefCell<VecDeque<ScheduledJob>>,
     timers: RefCell<BinaryHeap<TimerEntry>>,
     /// Active timeouts by id (numeric `clearTimeout`).
-    ids: RefCell<HashMap<i64, Value>>,
+    ids: RefCell<HashMap<i64, Value, BuildHasherDefault<IdHasher>>>,
     /// Promises rejected without a handler, reported at the end of the checkpoint.
     unhandled: RefCell<VecDeque<Value>>,
     /// Settlements posted by other threads.
@@ -297,7 +319,7 @@ impl JsHost {
             microtasks: RefCell::new(VecDeque::new()),
             immediates: RefCell::new(VecDeque::new()),
             timers: RefCell::new(BinaryHeap::new()),
-            ids: RefCell::new(HashMap::new()),
+            ids: RefCell::new(HashMap::default()),
             unhandled: RefCell::new(VecDeque::new()),
             inbox: RefCell::new(Vec::new()),
             adopted: RefCell::new(HashMap::new()),
