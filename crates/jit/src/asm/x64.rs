@@ -1123,6 +1123,9 @@ fn frame_headers(
     frames: &[crate::trace::FrameRecord],
     code_addr: u64,
 ) -> Result<(), AsmError> {
+    if frames.iter().any(crate::trace::FrameRecord::eager) {
+        return Err(AsmError::BadIr("machine-code frames over an inline async body"));
+    }
     let mut caller_slot = 0;
     let mut caller_code: Option<Gc<Code>> = None;
     for frame in frames {

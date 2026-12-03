@@ -1661,6 +1661,31 @@ unsafe fn receiver_target(
     }
 }
 
+/// Whether the `CALL_PY_EXACT` at call site `index` of `owner`, calling the JS async function
+/// `function` with `nargs` plain arguments, starts its coroutine in the driver
+/// ([`CALL_PY_EXACT`]'s generator plan; a tool or a text recording still declines it). For
+/// the JIT's recorder, which then follows the body.
+pub fn plain_call_starts_coroutine(
+    owner: &Code,
+    index: usize,
+    function: Gc<Function>,
+    nargs: usize,
+) -> bool {
+    let Some(site) = owner.call_sites().get(index) else {
+        return false;
+    };
+    let code = function.code();
+    site.aux & PY_GENERATOR != 0
+        && site.aux >> DEFAULTS_SHIFT == 0
+        && site.version != quicken::POISON
+        && function.fast_arity() == NO_FAST_ARITY
+        && code.is_resumable()
+        && call::takes_positionally(&code, nargs)
+        && !code.has_flags(CodeFlags::METHOD)
+        && !code.has_flags(CodeFlags::JS_THIS)
+        && code.has_flags(CodeFlags::JS | CodeFlags::COROUTINE)
+}
+
 /// `CALL_PY_EXACT`: pushes the frame directly ([`enter_exact`]) for any exact Python
 /// function whose fast arity is the argument count, or, under identity and function-version
 /// guards, for the cached function filling trailing defaults, a bound `method` of it, or an

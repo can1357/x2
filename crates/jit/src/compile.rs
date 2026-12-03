@@ -813,6 +813,8 @@ pub(crate) fn fast_eligible(snapshot: &crate::trace::ExitSnapshot, kind: ExitKin
             .iter()
             .all(|store| store.names_sunk() || fast_store(store))
         && snapshot.entries.iter().all(fast_wide)
+        // (An inline async body's frame is linked by the handler only.)
+        && snapshot.frames.iter().all(|frame| !frame.eager())
         && (snapshot.generators.is_empty() || snapshot.frames.is_empty())
         && snapshot.generators.first().is_none_or(|generator| {
             generator.flags & vm::generator::INFO_TASK_RESUMER == 0

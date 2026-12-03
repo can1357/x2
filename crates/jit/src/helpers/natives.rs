@@ -293,6 +293,21 @@ super::js_helpers!(natives;
     /// The platform power function when the trace has ruled out JavaScript's special cases.
     JS_POW_LIBM => ("js_pow_libm", vm::js_runtime::js_pow_libm,
         &[ArgKind::F64, ArgKind::F64], IrType::FLT, Effects::PURE),
+    /// The coroutine of a JS async function's call a trace starts inline
+    /// (`vm::generator::alloc_traced_eager`): running, its image empty.
+    JS_CORO_NEW => ("js_coro_new", coro_new, &[TH, VL], IrType::VAL, ALLOC_RAISE),
+    /// Whether awaiting the value only stores a reaction or enqueues a job
+    /// (`vm::jit_api::awaits_quietly`): 1 or 0. Reads only.
+    JS_AWAITS_QUIETLY => ("js_awaits_quietly", awaits_quietly, &[TH, VL], IrType::I64, Effects::LOAD),
+    /// The end of an inline async call whose body returned the value: a fresh promise
+    /// resolved with it; `MISSING` before any effect for a value whose resolution reads
+    /// guest state (a possible thenable). Runs no guest code.
+    JS_ASYNC_RETURNED => ("js_async_returned", async_returned, &[TH, VL], IrType::VAL,
+        ALLOC_RAISE.with(Effects::STORE).with(Effects::LOAD)),
+    /// The end of an inline async call whose coroutine the trace suspended at an `await` of
+    /// the value (guarded quiet): a fresh driver promise subscribed to it. Runs no guest code.
+    JS_ASYNC_SUSPENDED => ("js_async_suspended", async_suspended, &[TH, VL, VL], IrType::VAL,
+        ALLOC_RAISE.with(Effects::STORE).with(Effects::LOAD)),
 );
 
 /// # Safety
@@ -476,6 +491,48 @@ extern "C" fn concat_compare(
     d: Gc<objects::string::Str>, other: Gc<objects::string::Str>, equality: i64,
 ) -> i64 {
     objects::string::compare_concat_utf16(&[a, b, c, d], other, equality != 0) as i64
+}
+
+/// [`JS_CORO_NEW`].
+///
+/// # Safety
+/// The calling trace has published its state; `function` is a live linked JS async function.
+unsafe extern "C" fn coro_new(th: *mut Thread, function: Value) -> u64 {
+    // SAFETY: the running trace owns the thread.
+    let vm = unsafe { vm::VmThread::from_thread(th) };
+    let function = Gc::<vm::function::Function>::exact(function).expect("a guarded function");
+    to_abi(vm::jit_api::alloc_traced_eager(vm, function).map(|object| object.value()))
+}
+
+/// [`JS_AWAITS_QUIETLY`].
+///
+/// # Safety
+/// `th` is the running thread; `value` is live.
+unsafe extern "C" fn awaits_quietly(th: *mut Thread, value: Value) -> i64 {
+    // SAFETY: the running trace owns the thread.
+    i64::from(vm::jit_api::awaits_quietly(unsafe { runtime(th) }, value))
+}
+
+/// [`JS_ASYNC_RETURNED`].
+///
+/// # Safety
+/// The calling trace has published its state; `value` is live.
+unsafe extern "C" fn async_returned(th: *mut Thread, value: Value) -> u64 {
+    // SAFETY: the running trace owns the thread.
+    let vm = unsafe { vm::VmThread::from_thread(th) };
+    vm::jit_api::traced_eager_returned(vm, value).map_or(Value::MISSING.to_bits(), to_abi)
+}
+
+/// [`JS_ASYNC_SUSPENDED`].
+///
+/// # Safety
+/// The calling trace has published its state and suspended `object`, a coroutine it made,
+/// at an `await` of `value`.
+unsafe extern "C" fn async_suspended(th: *mut Thread, object: Value, value: Value) -> u64 {
+    // SAFETY: the running trace owns the thread.
+    let vm = unsafe { vm::VmThread::from_thread(th) };
+    let object = vm::generator::AnyGen::downcast(object).expect("the trace's coroutine");
+    to_abi(vm::jit_api::traced_eager_suspended(vm, object, value))
 }
 
 /// [`JS_RECEIVER_CALL`].

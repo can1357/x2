@@ -5018,6 +5018,9 @@ fn frame_headers(
     frames: &[crate::trace::FrameRecord],
     code_addr: u64,
 ) -> Result<Option<Gc<Code>>, AsmError> {
+    if frames.iter().any(crate::trace::FrameRecord::eager) {
+        return Err(AsmError::BadIr("machine-code frames over an inline async body"));
+    }
     let header = |frame: &crate::trace::FrameRecord, offset: isize| {
         let slot = i64::from(frame.base_slot) + offset as i64;
         u16::try_from(slot).map_err(|_| AsmError::BadIr("frame header below the trace's BASE"))

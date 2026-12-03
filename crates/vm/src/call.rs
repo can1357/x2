@@ -1528,6 +1528,20 @@ unsafe fn bind_generator(
     Ok(object)
 }
 
+/// How a trace binds the in-driver start of the JS async function `function`
+/// ([`start_js_coroutine`]'s frame binding): `Some(implicit_this)` when the receiver (or
+/// `undefined`, with `implicit_this`, for `this`-reading code called without one) and the
+/// positional arguments go straight into the frame, missing ones `undefined`; `None` for a
+/// function that is not linked, not a JS coroutine's, or needs the binder.
+pub fn eager_frame_binding(function: Gc<Function>) -> Option<bool> {
+    let code = function.code();
+    (!function.entry().is_null()
+        && is_js_coroutine(&code)
+        && takes_positionally(&code, code.argcount())
+        && code.locals_slot().is_none())
+    .then(|| takes_undefined_this(&code))
+}
+
 /// Whether `code` is a JS async function's: its call starts a coroutine and gives a promise.
 #[inline]
 pub(crate) fn is_js_coroutine(code: &Code) -> bool {
@@ -1548,7 +1562,12 @@ pub(crate) unsafe fn start_js_coroutine(
     receiver: Option<Value>, first: usize, nargs: usize,
 ) -> Option<Ctl> {
     let vm = unsafe { VmThread::from_thread(st.th) };
-    if vm.tracing_active() || vm.rt.heap().alloc_observed() || vm.recording() {
+    // A JIT recording follows the frame (`jit::record::Recorder::push_eager_frame`) or has
+    // ended before this call; the `--record` text recorder sees the ordinary call.
+    if vm.tracing_active()
+        || vm.rt.heap().alloc_observed()
+        || (vm.recording() && vm.interpreter().hot.recording())
+    {
         return None;
     }
     unsafe { crate::slow::publish(st, o) };

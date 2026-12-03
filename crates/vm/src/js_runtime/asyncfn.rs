@@ -1863,6 +1863,36 @@ pub(crate) fn finish_next_in_driver(
     Ok(target)
 }
 
+/// Whether a trace may end an inline async call that returns `value` by itself: resolving
+/// the fresh promise with it runs nothing of the guest's (a primitive, or an exact promise
+/// adopted without a `then` lookup).
+pub fn returns_quietly(vm: &VmThread, value: Value) -> bool {
+    super::is_primitive(value) || promise::adopts_quietly(vm, value)
+}
+
+/// Whether a trace may suspend an inline async call on `value` by itself: awaiting it only
+/// stores a reaction or enqueues a job (a primitive, or an exact promise).
+pub fn awaits_quietly(rt: &Rt, value: Value) -> bool {
+    super::is_primitive(value) || promise::is_exact(rt, value)
+}
+
+/// The exact `Promise` type of the realm, once made.
+pub fn exact_promise_type(rt: &Rt) -> Option<Gc<Type>> {
+    promise::exact_type(rt)
+}
+
+/// [`finish_eager_returned`] for a trace; `None` before any effect unless
+/// [`returns_quietly`].
+pub fn traced_eager_returned(vm: &mut VmThread, value: Value) -> Option<PyResult<Value>> {
+    returns_quietly(vm, value).then(|| finish_eager_returned(vm, value))
+}
+
+/// [`finish_eager_suspended`] for a trace that suspended `object` on `value`
+/// ([`awaits_quietly`], which the trace guarded).
+pub fn traced_eager_suspended(vm: &mut VmThread, object: AnyGen, value: Value) -> PyResult<Value> {
+    finish_eager_suspended(vm, object, value)
+}
+
 /// The driver promise of an in-driver async call whose body returned `value` without
 /// suspending: fresh (thenable adoption is observable) and resolved with it.
 pub(crate) fn finish_eager_returned(vm: &mut VmThread, value: Value) -> PyResult<Value> {

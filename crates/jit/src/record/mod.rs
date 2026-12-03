@@ -644,6 +644,16 @@ pub const LOOP_LINK_TOTAL: u32 = 4 * LOOP_LINK_BUDGET;
 
 /// An inlined frame while recording (LuaJIT's frame link in the slot map): the callee's
 /// header data, and the caller's state to restore when the callee returns.
+/// The call that started an inline JS async function body ([`InlineFrame::eager`]).
+#[derive(Clone, Copy)]
+struct EagerCall {
+    /// The call's window (its B): the coroutine is kept in the window's spare header word
+    /// (`vm::generator::task_saved_slot`) while the body's frame runs.
+    window: usize,
+    /// The `FrameInfo` flags of the `GEN` frame `resume_for_js_call` pushes for the call.
+    flags: u16,
+}
+
 struct InlineFrame {
     /// The callee's BASE relative to the loop BASE.
     base_slot: usize,
@@ -711,6 +721,11 @@ struct InlineFrame {
     /// A context manager's `__enter__` (`CONT_WITH_ENTER`): its saved word is the bound
     /// `__exit__`, which its `RETURN` writes with the result.
     with_enter: bool,
+    /// A JS async function's body started in the driver by the call being recorded
+    /// ([`Recorder::push_eager_frame`]): a `GEN` frame above the caller's whose slot 0 is
+    /// the coroutine; its first `await` or its `RETURN` ends the call with the driver
+    /// promise.
+    eager: Option<EagerCall>,
 }
 
 impl InlineFrame {
@@ -726,7 +741,10 @@ impl InlineFrame {
     /// The `FrameData` flags of the frame's marker: 0 for a `PY` frame, otherwise a continuation
     /// id with [`FRAME_CONT`].
     const fn data_flags(&self) -> u16 {
-        if let Some(instance) = self.instance {
+        if let Some(eager) = self.eager {
+            // (No `FRAME_CONT`: an exit builds a `GEN` frame, `exit::restore`.)
+            eager.flags
+        } else if let Some(instance) = self.instance {
             match instance {
                 ConstructorReturn::Python(_) => vm::frame::CONT_INIT | FRAME_CONT,
                 ConstructorReturn::JavaScript(_) => vm::frame::CONT_JS_NEW | FRAME_CONT,
@@ -771,7 +789,11 @@ impl InlineFrame {
     /// True for a frame whose return or unwinding the interpreter continues as a plain call's
     /// (no `Context.run` exit, no `map`/`filter` step): one a call link's tail may write.
     const fn plain_return(&self) -> bool {
-        !self.context && self.iter_call.is_none() && self.emit.is_none() && !self.with_enter
+        !self.context
+            && self.iter_call.is_none()
+            && self.emit.is_none()
+            && !self.with_enter
+            && self.eager.is_none()
     }
 }
 
@@ -1409,13 +1431,27 @@ impl Recorder {
                 && iter_call.is_none()
                 && emit.is_none();
             let operator = (other && !init && !js_new && !discard).then_some(frame.flags & !FRAME_CONT);
+            // The body of an inline async call (a `GEN` frame the parent's exit rebuilt,
+            // its coroutine in slot 0): the call's window names its saved word.
+            let eager = if frame.eager() {
+                let wide = u32::from(frame.flags & vm::generator::INFO_ITER_WIDE != 0);
+                let call = frame
+                    .ret_pc
+                    .checked_sub(2 + wide)
+                    .and_then(|start| decode(self.code, start))
+                    .ok_or(Abort("side trace in an async body without its call"))?;
+                Some(EagerCall { window: call.b, flags: frame.flags })
+            } else {
+                None
+            };
             let known = init
                 || js_new
                 || discard
                 || with_enter
                 || operator.is_some()
                 || iter_call.is_some()
-                || emit.is_some();
+                || emit.is_some()
+                || eager.is_some();
             if frame.flags != 0 && !known {
                 return Err(Abort("side trace in a continuation frame"));
             }
@@ -1439,7 +1475,7 @@ impl Recorder {
             };
             let callee = Gc::<Function>::exact(value).ok_or(Abort("callee is not a function"))?;
             let code = callee.code();
-            if !code.has_flags(CodeFlags::OPTIMIZED) || code.is_resumable() {
+            if !code.has_flags(CodeFlags::OPTIMIZED) || (code.is_resumable() && eager.is_none()) {
                 return Err(Abort("callee without OPTIMIZED"));
             }
             let live = live_of(code)?;
@@ -1499,6 +1535,7 @@ impl Recorder {
                 emit,
                 js_next: false,
                 with_enter,
+                eager,
             });
             self.code = code;
             self.baseslot = base_slot;
@@ -1536,14 +1573,31 @@ impl Recorder {
                     .slots
                     .get(index)
                     .is_some_and(|&r| r != IrRef::NONE_OPERAND);
-                if !is_live || known || (relative < code.nlocals()
-                    && fixed.is_some_and(|(sets, row)| !sets.needs_input(row, reg)))
+                // (An inline async body's coroutine, its slot 0, whatever the liveness.)
+                let forced = relative == 0 && self.frames[level].eager.is_some();
+                if known
+                    || (!forced
+                        && (!is_live
+                            || (relative < code.nlocals()
+                                && fixed.is_some_and(|(sets, row)| !sets.needs_input(row, reg)))))
                 {
                     continue;
                 }
                 let literal = slot_literal(index)?;
                 let loaded = self.emit(IrOp::SLOAD, IrType::VAL, literal, 0)?;
                 self.put(index, loaded);
+            }
+            // The coroutine an inline async call keeps in its window's saved word, when the
+            // caller is an inlined frame too (the loop frame's stays in memory).
+            if level > 0 && let Some(eager) = self.frames[level].eager {
+                let frame = &self.frames[level];
+                let index = frame.caller_baseslot
+                    + vm::generator::task_saved_slot(eager.window, usize::from(frame.ret_dst));
+                if self.slots.get(index).is_none_or(|&r| r == IrRef::NONE_OPERAND) {
+                    let literal = slot_literal(index)?;
+                    let loaded = self.emit(IrOp::SLOAD, IrType::VAL, literal, 0)?;
+                    self.put(index, loaded);
+                }
             }
         }
         // The interpreter's depth counts the frames the restore built.
@@ -1684,6 +1738,7 @@ impl Recorder {
                 // through `g.next()` (a stepping call takes Python generators).
                 js_next: consumer.op == Op::CALL_METHOD && code.has_flags(CodeFlags::JS),
                 with_enter: false,
+                eager: None,
             });
             // The parent's exit raised the image top only to the extent at this body's
             // suspension: every slot from there up is dead and gets `None` (as
@@ -2589,6 +2644,7 @@ impl Recorder {
             emit: None,
             js_next,
             with_enter: false,
+            eager: None,
         });
         self.code = code;
         self.baseslot = base_slot;
@@ -3139,7 +3195,15 @@ impl Recorder {
             && emit.is_none()
             && with_enter.is_none()
             && self.frames.iter().all(InlineFrame::plain_return);
-        if !plain && (refused || active > 0 || has_loops) {
+        // Above an inline async call's body a callee is still recorded along the path it
+        // takes; only a link is out.
+        let above_eager = !plain
+            && context.is_none()
+            && iter_call.is_none()
+            && emit.is_none()
+            && with_enter.is_none()
+            && self.frames.iter().all(|frame| frame.plain_return() || frame.eager.is_some());
+        if !plain && (refused || active > 0 || (has_loops && !above_eager)) {
             // A link's tail writes plain frame markers, not a `CONT_CONTEXT`, `CONT_MAP` or
             // `CONT_FILTER` frame.
             return Err(Abort("call link in a context frame"));
@@ -3149,12 +3213,19 @@ impl Recorder {
         // reaches one of its loops does the recording link to the callee's entry trace,
         // which already leads into the loop's trace ([`Self::close_loop_link`]). A loop nest,
         // which cannot end inside a callee, links at the call.
-        let link_call = if refused || active >= UPREC_DEPTH || (has_loops && self.start.nest) {
+        let link_call = if refused
+            || active >= UPREC_DEPTH
+            || (has_loops && self.start.nest && !above_eager)
+        {
             self.entry_trace(callee.code())
         } else {
             None
         };
-        let loop_link = if link_call.is_none() && has_loops { self.entry_trace(callee.code()) } else { None };
+        let loop_link = if link_call.is_none() && has_loops && !above_eager {
+            self.entry_trace(callee.code())
+        } else {
+            None
+        };
         if refused && link_call.is_none() {
             return Err(Abort(if too_deep {
                 "call too deep"
@@ -3245,6 +3316,7 @@ impl Recorder {
             emit,
             js_next: false,
             with_enter: with_enter.is_some(),
+            eager: None,
         });
         self.code = code;
         self.baseslot = base_slot;
@@ -3686,10 +3758,15 @@ impl Recorder {
             };
             // An asyncio task step's `CALL_EX` keeps the previous context in a spare header
             // word (ADR 0121), dead at the call by liveness but needed by the step's end.
-            let task_saved = callee.filter(|callee| callee.task).and_then(|callee| {
+            // An inline async call keeps its coroutine there while the body's frame runs.
+            let eager_saved = callee.and_then(|callee| {
+                let eager = callee.eager?;
+                Some(base + vm::generator::task_saved_slot(eager.window, usize::from(callee.ret_dst)))
+            });
+            let task_saved = eager_saved.or_else(|| callee.filter(|callee| callee.task).and_then(|callee| {
                 let call = decode(callee.caller_code, callee.ret_pc)?;
                 Some(base + vm::generator::task_saved_slot(call.b, usize::from(callee.ret_dst)))
-            });
+            }));
             let outer = level
                 .checked_sub(1)
                 .and_then(|outer| self.frames.get(outer));
@@ -3760,6 +3837,13 @@ impl Recorder {
                     continue;
                 }
                 let relative = (slot - base) as u32;
+                // Slot 0 of an inline async body is its coroutine, which the frame's
+                // `YIELD`, `RETURN` and unwinding read whatever the liveness says.
+                if relative == 0 && outer.is_some_and(|frame| frame.eager.is_some()) {
+                    entries.push(SnapEntry::new(slot as u32, self.snapshot_value(r), 0));
+                    highest = slot as u32 + 1;
+                    continue;
+                }
                 let js_fixed = fixed.is_some() && slot - base < level_code.nlocals();
                 if js_fixed && fixed.is_some_and(|(sets, row)| !sets.needs_input(row, relative)) {
                     continue;
@@ -5417,6 +5501,8 @@ impl Recorder {
             Op::CALL_METHOD => calls::call_method(self, insn),
             Op::YIELD if self.consuming() => self.consumer_yield(insn),
             Op::RETURN | Op::RETURN_NONE if self.consuming() => self.consumer_return(),
+            Op::YIELD if self.eager_body() => self.eager_yield(insn),
+            Op::RETURN | Op::RETURN_NONE if self.eager_body() => self.eager_return(insn),
             Op::YIELD if self.generator().is_some() => self.yield_frame(insn),
             Op::YIELD if self.fed && self.frames.is_empty() && insn.c as u32 != YIELD_DELEGATED => {
                 iter::feed_yield(self, insn)
@@ -5969,6 +6055,281 @@ impl Recorder {
         generic::callg(self, insn)?;
         let (pc, base) = (self.code.at(insn.next), self.frame_base);
         generic::after(self, insn, pc, base)
+    }
+
+    /// Whether the current frame is the body of an inline JS async call
+    /// ([`Self::push_eager_frame`]).
+    fn eager_body(&self) -> bool {
+        self.frames.last().is_some_and(|frame| frame.eager.is_some())
+    }
+
+    /// Enters the body of the JS async function `function` for the call being recorded, as
+    /// the interpreter's in-driver start does (`vm::call::start_js_coroutine`): the coroutine
+    /// is made (`JS_CORO_NEW`, running, its image empty) and kept in the call window's spare
+    /// header word, and the body's frame starts above the caller's with the coroutine in slot
+    /// 0, `receiver` (or `undefined` with `implicit_this`) and `args` bound as its parameters,
+    /// missing ones `undefined`. `typed` is the guarded function, `boxed` its value.
+    ///
+    /// The frame is a `GEN` frame with `INFO_JS_ASYNC_RESUMER` at exits (`exit::restore`
+    /// links its handled-exception entry); its first `await` ([`Self::eager_yield`]) or its
+    /// `RETURN` ([`Self::eager_return`]) ends the call with the driver promise in A.
+    ///
+    /// # Errors
+    /// The abort when the body is not recorded (the trace then ends before the call).
+    pub(super) fn push_eager_frame(
+        &mut self,
+        function: Gc<Function>,
+        typed: IrRef,
+        boxed: IrRef,
+        receiver: Option<IrRef>,
+        args: &[IrRef],
+        implicit_this: bool,
+    ) -> RecResult<()> {
+        let insn = self.insn.ok_or(Abort("call outside an instruction"))?;
+        if self.knobs.noinline {
+            return Err(Abort("inlining switched off"));
+        }
+        if self.consumer.is_some()
+            || self.deferred_gen.is_some()
+            || self.frames.iter().any(|frame| frame.generator.is_some())
+        {
+            return Err(Abort("async call in a generator body"));
+        }
+        if self.frames.len() >= MAX_INLINE_DEPTH {
+            return Err(Abort("call too deep"));
+        }
+        let code = function.code();
+        if code.jit_policy().contains(vm::code::JitPolicy::NO_INLINE) {
+            return Err(Abort("callee is not inlined (noInline)"));
+        }
+        if !code.has_flags(CodeFlags::OPTIMIZED) {
+            return Err(Abort("callee without OPTIMIZED"));
+        }
+        let value = function.value(access::runtime(self));
+        // SAFETY: the loop frame is live and its header holds its function.
+        let loop_function = unsafe { vm::frame::header(self.frame_base, FUNC_SLOT) };
+        if loop_function == value || self.frames.iter().any(|frame| frame.value == value) {
+            return Err(Abort("recursion"));
+        }
+        // The call's core and X word follow at most one `WIDE` prefix
+        // (`vm::generator::task_resumer_call`).
+        let prefix = self.code.canon().get(insn.pc as usize).map_or(0, |word| word.prefix_words());
+        let wide = match prefix {
+            0 => 0,
+            1 => vm::generator::INFO_ITER_WIDE,
+            _ => return Err(Abort("async call with a wide prefix")),
+        };
+        if insn.b < FRAME_HEADER_SLOTS {
+            return Err(Abort("malformed call window"));
+        }
+        let count = code.argcount();
+        let this = if implicit_this {
+            Some(match receiver {
+                Some(receiver) => receiver,
+                None => self.kval(Value::UNDEFINED)?,
+            })
+        } else {
+            receiver
+        };
+        let offset = usize::from(this.is_some());
+        if offset > count {
+            return Err(Abort("malformed JS function"));
+        }
+        let live = live_of(code)?;
+        let made = crate::helpers::call(self, crate::helpers::natives::JS_CORO_NEW, &[boxed])?;
+        let g = self.emit(IrOp::UNBOX, IrType::OBJ.guarded(), made.0, 0)?;
+        let ret_dst = u16::try_from(insn.a).map_err(|_| Abort("slot out of range"))?;
+        let window = self.code.framesize() + FRAME_HEADER_SLOTS;
+        let base_slot = self.baseslot + window;
+        let saved = self.baseslot + vm::generator::task_saved_slot(insn.b, insn.a);
+        self.put(saved, g);
+        let marker = if typed.is_const() {
+            typed
+        } else {
+            self.kobj(code.value(access::runtime(self)))?
+        };
+        self.frames.push(InlineFrame {
+            base_slot,
+            function: typed,
+            value,
+            marker,
+            ret_pc: insn.next,
+            ret_dst,
+            nargs: 0,
+            caller_code: self.code,
+            caller_live: core::mem::replace(&mut self.live, live),
+            caller_baseslot: self.baseslot,
+            caller_base: self.cur_base,
+            caller_last: self.last.take(),
+            instance: None,
+            generator: None,
+            discard: false,
+            operator: None,
+            seeded: false,
+            created: false,
+            asend: None,
+            context: false,
+            task: false,
+            iter_call: None,
+            emit: None,
+            js_next: false,
+            with_enter: false,
+            eager: Some(EagerCall {
+                window: insn.b,
+                flags: vm::generator::INFO_JS_ASYNC_RESUMER | wide,
+            }),
+        });
+        self.code = code;
+        self.baseslot = base_slot;
+        self.cur_base = self.cur_base.wrapping_add(window);
+        self.slots.truncate(base_slot);
+        self.put(base_slot, g);
+        // As `vm::generator::AnyGen::bind_args`: the receiver first.
+        let first = base_slot + code.param_base();
+        if let Some(this) = this {
+            self.put(first, this);
+        }
+        let copied = args.len().min(count - offset);
+        for (index, &arg) in args[..copied].iter().enumerate() {
+            self.put(first + offset + index, arg);
+        }
+        if offset + copied < count {
+            let undefined = self.kval(Value::UNDEFINED)?;
+            for index in offset + copied..count {
+                self.put(first + index, undefined);
+            }
+        }
+        let extent = base_slot + code.framesize() + FRAME_HEADER_SLOTS;
+        self.max_top = self.max_top.max(u32::try_from(extent).unwrap_or(u32::MAX));
+        self.max_frames = self.max_frames.max(self.depth());
+        Ok(())
+    }
+
+    /// The frame of an inline async call's body is left: the caller's state comes back and
+    /// its A holds `promise`, the call's result.
+    fn leave_eager_frame(&mut self, promise: IrRef) -> RecResult<()> {
+        let frame = self.frames.pop().ok_or(Abort("loop frame left"))?;
+        self.code = frame.caller_code;
+        self.live = frame.caller_live;
+        self.baseslot = frame.caller_baseslot;
+        self.cur_base = frame.caller_base;
+        self.last = frame.caller_last;
+        self.slots.truncate(frame.base_slot);
+        self.set(usize::from(frame.ret_dst), promise);
+        Ok(())
+    }
+
+    /// The coroutine of the inline async body being recorded, whose handled-exception entry
+    /// must be empty where the body leaves its frame (the trace runs the body with the entry
+    /// unlinked and never stores it).
+    fn eager_coroutine(&mut self) -> RecResult<IrRef> {
+        let object = AnyGen::downcast(self.value(0)).ok_or(Abort("async body without its coroutine"))?;
+        if !object.exc().value().is_none() {
+            return Err(Abort("async body left in a catch clause"));
+        }
+        // (Typed: a side trace that starts in the body loads it from the frame.)
+        access::heap_ref(self, 0)?.ok_or(Abort("async body without its coroutine"))
+    }
+
+    /// The first `await` of an inline async call's body (`YIELD … JS_AWAIT`), as the
+    /// interpreter's `suspend` and `end_js_call` do it: the awaited value is guarded one
+    /// whose await runs no guest code (an exact promise, or a primitive), the coroutine is
+    /// suspended (the live slots into its image, whose capacity is guarded; the resume
+    /// state), `JS_ASYNC_SUSPENDED` makes the driver promise and subscribes it, and the call
+    /// gives the promise.
+    fn eager_yield(&mut self, insn: &Insn) -> RecResult<()> {
+        if insn.c as u32 != compiler::opflags::YIELD_JS_AWAIT {
+            return Err(Abort("async body suspends in an iteration step"));
+        }
+        let g = self.eager_coroutine()?;
+        let awaited = self.value(insn.a);
+        let rt = access::runtime(self);
+        if !vm::jit_api::awaits_quietly(rt, awaited) {
+            return Err(Abort("await of a thenable"));
+        }
+        let promise_type = vm::jit_api::exact_promise_type(rt)
+            .filter(|class| awaited.is_heap() && rt.type_of(awaited).as_ptr() == class.as_ptr());
+        let value = match promise_type {
+            Some(class) => {
+                let object = access::heap_ref(self, insn.a)?
+                    .ok_or(Abort("promise without a heap ref"))?;
+                access::guard_type_is(self, object, class)?;
+                self.boxed(object)?
+            }
+            None => {
+                let value = self.get_val(insn.a)?;
+                let value = self.boxed(value)?;
+                let quiet = crate::helpers::call(
+                    self,
+                    crate::helpers::natives::JS_AWAITS_QUIETLY,
+                    &[value],
+                )?;
+                let one = self.ki64(1)?;
+                self.guard(IrOp::EQ, quiet, one)?;
+                value
+            }
+        };
+        let image_top = self.code.live_top(insn.pc).min(self.code.framesize());
+        let top = u32::try_from(image_top).map_err(|_| Abort("slot out of range"))?;
+        // The helper sized the image by what the function's suspensions needed so far
+        // (`Code::async_image_slots`); a smaller one suspends in the interpreter, which grows
+        // it and notes the size.
+        let capacity = self.emit(IrOp::FLOAD, IrType::U32, g.0, Field::GenImageCapacity as u16)?;
+        let needed = full(self.ir.k32(IrType::U32, top))?;
+        self.guard(IrOp::UGE, capacity, needed)?;
+        // Every slot below the top is traced once the object is suspended: a slot the body
+        // never wrote holds `None`.
+        let base = self.baseslot;
+        let none = self.kval(Value::NONE)?;
+        let mut stored = Vec::with_capacity(image_top);
+        for slot in 0..image_top {
+            let mapped = self
+                .slots
+                .get(base + slot)
+                .copied()
+                .filter(|&r| r != IrRef::NONE_OPERAND);
+            let value = match mapped {
+                Some(r) => self.boxed(r)?,
+                None => none,
+            };
+            stored.push((slot, value));
+        }
+        let send_slot = u32::try_from(insn.b).map_err(|_| Abort("slot out of range"))?;
+        access::gen_suspend(self, g, insn.next, insn.pc, send_slot, top, &stored)?;
+        let object = self.boxed(g)?;
+        let promise = crate::helpers::call(
+            self,
+            crate::helpers::natives::JS_ASYNC_SUSPENDED,
+            &[object, value],
+        )?;
+        self.leave_eager_frame(promise)
+    }
+
+    /// `RETURN`/`RETURN_NONE` of an inline async call's body that never suspended, as the
+    /// interpreter's `finish` and `end_js_call` do it: `JS_ASYNC_RETURNED` resolves a fresh
+    /// promise with the value (declining, before any effect, a value whose resolution reads
+    /// guest state), and the call gives the promise. The coroutine is dropped as it is: the
+    /// trace made it and nothing else holds it.
+    fn eager_return(&mut self, insn: &Insn) -> RecResult<()> {
+        self.eager_coroutine()?;
+        let value = if insn.op == Op::RETURN {
+            // SAFETY: the recording's thread; only read.
+            let vm = unsafe { VmThread::from_thread(self.st.th) };
+            if !vm::jit_api::returns_quietly(vm, self.value(insn.a)) {
+                return Err(Abort("async body returned an object"));
+            }
+            let value = self.get_val(insn.a)?;
+            self.boxed(value)?
+        } else {
+            self.kval(Value::NONE)?
+        };
+        let promise = crate::helpers::call(
+            self,
+            crate::helpers::natives::JS_ASYNC_RETURNED,
+            &[value],
+        )?;
+        self.guard_accepted(promise)?;
+        self.leave_eager_frame(promise)
     }
 
     /// `ENTER` of an inlined frame: its non-parameter locals become `UNBOUND` (the stack check

@@ -832,6 +832,7 @@ private; offsets are derived from the `#[repr(C)]` definitions cited and re-chec
 | 63 | `set.mutations` | 48 | u64 | Mutation epoch (checked after reentrant equality) |
 | 98 | `realm.random_state` | `RtShared` layout | u64 | `FREF` names the first of the realm's two GIL-protected xorshift state words. Both are disjoint from heap objects and buffers but not from arbitrary raw addresses. |
 | 108 | `dict.table` | 24 | ptr | A detached dict's table pointer (`Dict::DETACHED_TABLE_OFFSET`; `dict.mode & (INLINE \| DETACHED) == DETACHED`): the buffer that starts with the table's metadata, replaced by a rebuild or a growth and null after a clear. Base of `AREF` (own alias class): the entries start `Dict::DETACHED_ENTRIES_OFFSET` = 72 bytes in, so entry word `w` is item `9 + w`. The same word is `dict.used` on an embedded table and `dict.literal_owner` on a compact dict (§11.1). Loaded only where the dict's keys version is checked (a guard or a dependency), which a clear, a rebuild and a growth all reset |
+| 109 | `gen.image_capacity` | 44 | u32 | `GenCore.image_capacity`: the slots the object's inline image holds; read-only on traces (guarded before an inline async body's suspension stores its live slots) |
 
 Instance inline values: `IREF obj, i` → `obj + 16 + 8*i` (`Instance` is a bare header followed by
 `capacity` values; crates/objects/src/instance.rs:38-80). The `th.*` fields take `REF_TH` as op1.

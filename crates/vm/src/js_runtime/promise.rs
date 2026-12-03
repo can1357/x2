@@ -224,6 +224,18 @@ pub(super) fn is_exact(rt: &Rt, value: Value) -> bool {
         && realm(rt).ty.get().is_some_and(|ty| rt.type_of(value).as_ptr() == ty.as_ptr())
 }
 
+/// Whether resolving a promise with `value` adopts it without a `then` lookup: an exact
+/// promise without own properties while `Promise.prototype.then` is the original
+/// ([`resolve_unlocked`]'s first test). Reads only.
+pub(super) fn adopts_quietly(vm: &VmThread, value: Value) -> bool {
+    is_exact(&vm.rt, value) && field(&vm.rt, value, P_DICT.into()).is_unbound() && pristine_then(vm)
+}
+
+/// The realm's exact `Promise` type, once made.
+pub(super) fn exact_type(rt: &Rt) -> Option<Gc<Type>> {
+    realm(rt).ty.get()
+}
+
 /// The version guarding an exact Promise's native prototype lookup at a named JS cache site.
 pub fn bare_promise_version(rt: &Rt, obj: Value) -> Option<u32> {
     if !is_exact(rt, obj) || !field(rt, obj, P_DICT.into()).is_unbound() {

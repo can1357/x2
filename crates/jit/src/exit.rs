@@ -402,8 +402,13 @@ pub unsafe fn restore(
                 .offset(CALLER_BASE_SLOT)
                 .write(CallerBase::new(caller_base).to_value());
             // An inlined `__init__` returns through a continuation frame (jit-ir.md §5.7).
+            // The body of an inline JS async call is the `GEN` frame the call's in-driver
+            // start pushes (`vm::generator::resume_for_js_call`).
+            let eager = frame.eager();
             let (kind, flags) = if frame.flags & FRAME_CONT != 0 {
                 (FrameKind::Cont, frame.flags & !FRAME_CONT)
+            } else if eager {
+                (FrameKind::Gen, frame.flags)
             } else {
                 (FrameKind::Py, frame.flags)
             };
@@ -413,6 +418,11 @@ pub unsafe fn restore(
             callee
                 .offset(INFO_SLOT)
                 .write(FrameInfo::new(frame.ret_dst, flags, u32::from(frame.nargs)).to_value());
+            if eager && let Some(object) = AnyGen::downcast(callee.read()) {
+                // Slot 0 (among the entries written above) is the coroutine the trace made:
+                // running, its handled-exception entry linked above its caller's.
+                vm::jit_api::adopt_traced_eager(VmThread::from_thread(th), object);
+            }
             caller_base = callee;
             frame_count += 1;
             if let Some(code) = frame.function.code() {

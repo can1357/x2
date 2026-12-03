@@ -348,6 +348,8 @@ fields! {
     /// follow `Dict::DETACHED_ENTRIES_OFFSET` bytes in. The word is `dict.used` on an
     /// embedded table and `dict.literal_owner` on a compact dict.
     108 DictTable "dict.table" 24 Ptr false,
+    /// `GenCore.image_capacity`: the slots the object's inline image holds.
+    109 GenImageCapacity "gen.image_capacity" 44 U32 true,
 }
 
 const _: () = {
@@ -372,6 +374,9 @@ const _: () = {
     assert!(Field::DictUsed.offset() as usize == objects::dict::Dict::USED_OFFSET);
     assert!(Field::DictEntriesLen.offset() as usize == objects::dict::Dict::ENTRIES_LEN_OFFSET);
     assert!(Field::DictTable.offset() as usize == objects::dict::Dict::DETACHED_TABLE_OFFSET);
+    assert!(
+        Field::GenImageCapacity.offset() as usize == vm::generator::GenCore::IMAGE_CAPACITY_OFFSET
+    );
     // jit-ir.md §4 cites the entries' distance from the table pointer.
     assert!(objects::dict::Dict::DETACHED_ENTRIES_OFFSET == 72);
     {

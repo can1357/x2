@@ -277,6 +277,8 @@ pub struct GenCore {
 const _: () = assert!(GenCore::JS_EXPANDO_OFFSET == GenCore::FRAME_OFFSET + size_of::<Value>());
 
 impl GenCore {
+    /// Byte offset of the physical image size (`u32` slot count), for compiled code.
+    pub const IMAGE_CAPACITY_OFFSET: usize = core::mem::offset_of!(Self, image_capacity);
     /// Byte offset of the life-cycle state (a `u8` [`GenState`]), for compiled code.
     pub const STATE_OFFSET: usize = core::mem::offset_of!(Self, state);
     /// Byte offset of the flag word (`u32`: [`ASYNC_RUNNING`], [`ASYNC_HOOKS_INITED`],
@@ -2014,6 +2016,30 @@ unsafe fn resume_in_driver(
     // SAFETY: `pc` is a word offset inside that copy (the start or a recorded resume point).
     st.pc = unsafe { function.entry().add(object.pc() as usize) };
     Ctl::Next
+}
+
+/// The coroutine of a JS async call a trace starts inline (`jit` `JS_CORO_NEW`): as
+/// `call::start_js_coroutine` leaves it once its frame runs, `Running` with an empty image,
+/// its handled-exception entry not linked while the body runs on the trace.
+///
+/// # Errors
+/// Allocation failure.
+pub fn alloc_traced_eager(vm: &mut VmThread, function: Gc<Function>) -> PyResult<AnyGen> {
+    let object = alloc(&mut vm.rt, GenKind::Coroutine, function)?;
+    object.set_state(GenState::Running);
+    Ok(object)
+}
+
+/// Makes the frame a trace exit rebuilt for a coroutine a trace started inline
+/// ([`alloc_traced_eager`]) the running frame `resume_for_js_call` pushes: its
+/// handled-exception entry linked (outermost frame first).
+///
+/// # Safety
+/// `object` runs in the frame just written above the frames linked so far, innermost of them.
+pub unsafe fn adopt_traced_eager(vm: &mut VmThread, object: AnyGen) {
+    object.set_state(GenState::Running);
+    // SAFETY: caller contract: the entry is the object's, linked above its caller's.
+    unsafe { vm.push_handled(object.exc()) };
 }
 
 /// The object running in the current `GEN` frame (slot 0).

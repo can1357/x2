@@ -181,6 +181,15 @@ pub struct FrameRecord {
 }
 
 impl FrameRecord {
+    /// Whether the frame is the body of an inline JS async call
+    /// (`record::Recorder::push_eager_frame`): the `GEN` frame the call's in-driver start
+    /// pushes, which only [`crate::exit::restore`] rebuilds (it links the coroutine's
+    /// handled-exception entry).
+    pub const fn eager(&self) -> bool {
+        self.flags & (crate::record::FRAME_CONT | vm::generator::INFO_JS_ASYNC_RESUMER)
+            == vm::generator::INFO_JS_ASYNC_RESUMER
+    }
+
     /// One past the frame's last slot, relative to the loop frame's BASE: `base_slot +
     /// max(framesize, nargs)`, the extent a frame push raises the high-water mark to
     /// (`vm::frame::frame_top`).

@@ -499,6 +499,7 @@ impl Recorder {
             emit: None,
             js_next: false,
             with_enter: false,
+            eager: None,
         });
         self.code = code;
         self.baseslot = base_slot;

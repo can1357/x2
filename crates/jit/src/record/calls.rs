@@ -222,7 +222,19 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             && let Some(function) = Gc::<Function>::exact(rec.value(insn.b))
             && js_async_function(function)
         {
-            return Err(Abort(JS_ASYNC_CALL));
+            // As `js_runtime::call_this` binds (`vm::ops::calls::CALL`): `this` for
+            // `JS_THIS` code, first for code that is a method only, dropped otherwise.
+            let code = function.code();
+            let (receiver, first) = if code.has_flags(CodeFlags::JS_THIS) {
+                (Some(insn.b + 1), insn.b + 2)
+            } else if code.has_flags(CodeFlags::METHOD) {
+                (None, insn.b + 1)
+            } else {
+                (None, insn.b + 2)
+            };
+            let intrinsic = value_ref(rec, callee_slot)?;
+            guard_identity(rec, intrinsic, callee)?;
+            return eager_call(rec, insn.b, function, receiver, first..insn.b + insn.c);
         }
         if callee == reference && insn.c >= 2
             && let Some(function) = Gc::<Function>::exact(rec.value(insn.b))
@@ -1853,7 +1865,7 @@ fn inline_python(
         return generic::callg(rec, insn);
     }
     if function.code().is_resumable() {
-        return new_generator(rec, insn, callee_slot, callee, window, given);
+        return new_generator(rec, insn, callee_slot, callee, window, given, has_receiver);
     }
     let callee_ref = value_ref(rec, callee_slot)?;
     if super::fresh_function::inline(rec, function, callee_ref, window, given)? {
@@ -1897,6 +1909,7 @@ fn new_generator(
     callee: Value,
     window: usize,
     given: usize,
+    has_receiver: bool,
 ) -> RecResult<()> {
     let Some(function) = Gc::<Function>::exact(callee) else {
         return generic::callg(rec, insn);
@@ -1906,6 +1919,23 @@ fn new_generator(
     // a JS async generator's returns its wrapper (`vm::call::finish_generator`). Neither is
     // the raw object `gen_new` makes, so the interpreter's call does it.
     if js_async_function(function) {
+        // The interpreter starts the coroutine in the driver from a method call that binds
+        // its receiver as `this` (`call::js_this_method_from_frame`, the canonical form), and
+        // from a plain call's `CALL_PY_EXACT` generator plan.
+        if has_receiver {
+            if insn.op == Op::CALL_METHOD
+                && insn.form == Op::CALL_METHOD
+                && code.has_flags(CodeFlags::JS_THIS)
+            {
+                return eager_call(rec, callee_slot, function, Some(window), window + 1..window + given);
+            }
+        } else if insn.op == Op::CALL
+            && insn.form == Op::CALL_PY_EXACT
+            && window == insn.b
+            && vm::jit_api::plain_call_starts_coroutine(&rec.code(), insn.x as usize, function, given)
+        {
+            return eager_call(rec, callee_slot, function, None, window..window + given);
+        }
         return Err(Abort(JS_ASYNC_CALL));
     }
     if code.has_flags(CodeFlags::JS)
@@ -1959,6 +1989,46 @@ fn new_generator(
 /// `CALLG` step would leave the trace for on every run: the trace ends before the call
 /// ([`Recorder::fall_back`]) and goes on at the stitch point after it.
 const JS_ASYNC_CALL: &str = "JS async call starts in the interpreter";
+
+/// Records the call of the JS async function `function` (in slot `target_slot`), which the
+/// interpreter starts in the driver, through its body ([`Recorder::push_eager_frame`]):
+/// `receiver` is the slot bound as `this` (none for a call that binds none), `args` the
+/// argument slots. A function whose start needs the binder ends the trace before the call.
+fn eager_call(
+    rec: &mut Recorder,
+    target_slot: usize,
+    function: Gc<Function>,
+    receiver: Option<usize>,
+    args: Range<usize>,
+) -> RecResult<()> {
+    let Some(implicit_this) = vm::jit_api::eager_frame_binding(function) else {
+        return Err(Abort(JS_ASYNC_CALL));
+    };
+    // An allocation observer sees the ordinary call (`vm::call::start_js_coroutine` declines
+    // while one is armed): no inline start then, and a trace leaves before the call once
+    // one is.
+    if runtime(rec).heap().alloc_observed() {
+        return Err(Abort(JS_ASYNC_CALL));
+    }
+    helpers::guard_unobserved_allocs(rec)?;
+    let code = function.code();
+    let actual = rec.get(target_slot)?;
+    let typed = if actual.is_const() {
+        let value = function.value(runtime(rec));
+        let version = function.version();
+        crate::deps::guard_version(rec, value, actual, Field::FuncVersion, version, version)?;
+        actual
+    } else {
+        guard_linked_closure(rec, actual, code)?
+    };
+    let boxed = value_ref(rec, target_slot)?;
+    let receiver = match receiver {
+        Some(slot) => Some(rec.get_val(slot)?),
+        None => None,
+    };
+    let args = args.map(|slot| rec.get_val(slot)).collect::<RecResult<Vec<_>>>()?;
+    rec.push_eager_frame(function, typed, boxed, receiver, &args, implicit_this)
+}
 
 /// Whether `function` is a JS async function.
 fn js_async_function(function: Gc<Function>) -> bool {

@@ -1331,6 +1331,23 @@ scheduler's coroutine job, with pristine promise operations, no pending work, po
 or observer. The check is made *after* the callee has run. Other cases return a real
 promise and run the original await.
 
+A trace records through such a call (`Recorder::push_eager_frame`, for the reference,
+`this` method and `CALL_PY_EXACT` forms the interpreter starts in the driver; not while an
+allocation observer is armed, guarded). `JS_CORO_NEW` makes the coroutine (running, image
+empty) and the body is an inlined frame above the caller's, as `resume_for_js_call` pushes
+it: slot 0 the coroutine, the receiver and arguments bound from the window. Its first
+`YIELD JS_AWAIT` of an exact promise (type guard) or a primitive (`JS_AWAITS_QUIETLY`)
+suspends the coroutine (`access::gen_suspend` of every slot below the live top, under a
+`gen.image_capacity` guard) and `JS_ASYNC_SUSPENDED` makes and subscribes the driver
+promise; its `RETURN` of a primitive or of an exact promise adopted without a `then`
+lookup gives `JS_ASYNC_RETURNED`'s promise (the helper declines anything else before any
+effect). Neither helper runs guest code. Any other await or return, and one inside a catch
+clause, ends the trace before the call. An exit inside the body rebuilds its frame as a
+`GEN` frame with `INFO_JS_ASYNC_RESUMER`, the coroutine in the call window's saved word,
+and links the coroutine's handled-exception entry (`exit::restore` only: such a snapshot
+gets no fast exit block and no link tail); a side trace starts in it as in a function
+frame. The immediately-awaited-return shortcut is not taken on a trace.
+
 The async driver can deliver a native generator's yielded item without creating an
 iterator-result object. The compiler emits a `YIELD JS_AWAIT_NEXT_ITEM A, B` followed
 by a one-word `JMP slow_unpack`. The ordinary job sends the full iterator result

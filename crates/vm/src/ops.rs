@@ -156,7 +156,7 @@ pub use calls::{
     NATIVE_ISINSTANCE, NATIVE_JS_CONTROL, NATIVE_JS_NEW_CLASS, NATIVE_JS_CONSTRUCTOR_RESULT, NATIVE_JS_PRIVATE, NATIVE_JS_UNWRAP, NATIVE_LEN, NATIVE_ORD, private_cached, private_write_cached,
     TRY_COUNT_RANGE_BIT, isinstance_cached, method_leaf_site, native_cached, native_method_site,
 };
-pub use calls::{AUX_ASYNC_NEXT, marked_async_next};
+pub use calls::{AUX_ASYNC_NEXT, marked_async_next, plain_call_starts_coroutine};
 pub use calls::{MATH_LEAF_OFFSET, compiled_method_leaf};
 pub use control::{BR_FALSE, BR_TRUE, ENTER, JMP, RETURN, RETURN_NONE, WIDE, WIDE32};
 pub use coro::{

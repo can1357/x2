@@ -45,6 +45,14 @@ use crate::code::running_code_at;
 use crate::frame::note_top;
 use crate::state::VmThread;
 
+/// Inline JS async calls of traces (`jit::record::Recorder::push_eager_frame`).
+pub use crate::call::eager_frame_binding;
+pub use crate::ops::plain_call_starts_coroutine;
+pub use crate::generator::{adopt_traced_eager, alloc_traced_eager};
+pub use crate::js_runtime::asyncfn::{
+    awaits_quietly, exact_promise_type, returns_quietly, traced_eager_returned,
+    traced_eager_suspended,
+};
 pub use crate::dispatch::STEP_EXIT;
 #[cfg(not(target_family = "wasm"))]
 pub use crate::dispatch::{RUN_STOP, jit_resume, x2_jit_step};
