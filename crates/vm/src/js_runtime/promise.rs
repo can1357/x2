@@ -743,8 +743,13 @@ fn settle_pending(
     if b & SPILLED != 0 {
         return settle_spilled(vm, fields, kind, to, value);
     }
-    // The one inline reaction: its job straight from the fields.
-    if let Some(kind) = kind.is_int().then(|| kind.as_int()).and_then(ReactionKind::from_int) {
+    // The one inline reaction: its job straight from the fields, unless it is the
+    // pass-through of a fulfilled promise nobody holds ([`enqueue_reaction`]).
+    if let Some(kind) = kind.is_int().then(|| kind.as_int()).and_then(ReactionKind::from_int)
+        && !(kind == ReactionKind::Handle
+            && to == PromiseState::Fulfilled
+            && fields.get(P_R0_B as usize).is_undefined())
+    {
         let job = Job {
             kind: JobKind::Reaction(kind, to),
             v: [
