@@ -405,8 +405,15 @@ fn existing(vm: &VmThread) -> Option<Value> {
 }
 
 /// Capturing a context before the first job or `enterWith` does not create a host.
+#[inline]
 pub(super) fn async_frame(vm: &VmThread) -> Value {
-    existing(vm).map_or(Value::UNDEFINED, |hv| host_ref(&hv).slot(S_ASYNC_FRAME))
+    let hv = vm.state(&JS_HOST_KEY);
+    if hv.is_unbound() {
+        return Value::UNDEFINED;
+    }
+    // SAFETY: `host_value` is the only writer of this per-thread key and stores the `JsHost`
+    // it allocated, so a bound value needs no payload-type check.
+    unsafe { native::get_unchecked::<JsHost>(&hv) }.slot(S_ASYNC_FRAME)
 }
 
 /// The native boundary and result of this host callback. Physical callers outside
