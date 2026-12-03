@@ -3503,7 +3503,8 @@ unsafe fn end_js_call(st: &mut St, object: AnyGen, info: FrameInfo, end: StepEnd
             // A stitch point after the call (jit.md §15) hides the word's opcode.
             // SAFETY: `st.kbase` is the caller's, whose code `resume` points into.
             let code = unsafe { running_code(st) };
-            next = code.canon()[code.pc_of(resume) as usize];
+            // SAFETY: `resume` is the caller's return address in that execution copy.
+            next = code.canon()[unsafe { code.pc_of(resume) } as usize];
         }
         if next.op_byte() == Op::YIELD as u8 && next.c() == YIELD_JS_AWAIT as usize
             && next.a() == info.ret_dst() && next.b() == info.ret_dst()
