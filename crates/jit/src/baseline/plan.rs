@@ -948,7 +948,9 @@ pub(super) fn yield_plan(code: Gc<Code>, pc: usize, len: usize) -> Option<YieldP
     Some(YieldPlan {
         live,
         resume,
-        needs_registration: async_for || code.handler_at(at).is_some(),
+        // JS bodies never register (`vm::generator::finalize` drops them as JS does).
+        needs_registration: async_for
+            || (!code.has_flags(compiler::CodeFlags::JS) && code.handler_at(at).is_some()),
         async_for,
     })
 }

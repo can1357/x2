@@ -1044,8 +1044,8 @@ fn alloc_object(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<
         object.flags.set(JS_BODY);
     }
     if kind == GenKind::Coroutine && !code.has_flags(CodeFlags::JS) {
-        // An unstarted Python coroutine warns when it dies. JS async functions start
-        // eagerly and have no such warning; register only if they actually suspend.
+        // An unstarted Python coroutine warns when it dies. JS bodies have no finalization
+        // ([`finalize`]), so they never register.
         register_finalizer(rt, object);
     }
     Ok(object)
@@ -1059,9 +1059,10 @@ pub fn register_for_finalization(rt: &mut Rt, object: AnyGen) {
     register_finalizer(rt, object);
 }
 
-/// Registers `object` with the heap's finalizer list, once.
+/// Registers `object` with the heap's finalizer list, once. A JS body never registers:
+/// [`finalize`] drops it without running anything, as JS does.
 fn register_finalizer(rt: &mut Rt, object: AnyGen) {
-    if object.flags() & FINALIZER_REGISTERED == 0 {
+    if object.flags() & (FINALIZER_REGISTERED | JS_BODY) == 0 {
         object.set_flags(object.flags() | FINALIZER_REGISTERED);
         rt.register_finalizer(object.value());
     }
@@ -2069,13 +2070,12 @@ pub unsafe fn suspend<O: Operands>(st: &mut St, o: O, value: Value, send_slot: u
     } else {
         (object.image_top.get() as usize).max(live) - live
     };
-    // A generator suspended inside a try/with/finally must run that cleanup when it dies, and
-    // an async generator may have a finalizer hook: both need finalization (registered once,
-    // so a registered object skips the handler-table search).
-    let register = object.flags() & FINALIZER_REGISTERED == 0
-        && (object.kind() == GenKind::AsyncGenerator
-            || (object.kind() == GenKind::Coroutine && object.flags() & JS_BODY != 0)
-            || code.handler_at(yield_pc).is_some());
+    // A Python generator suspended inside a try/with/finally must run that cleanup when it
+    // dies, and a Python async generator may have a finalizer hook: both need finalization
+    // (registered once, so a registered object skips the handler-table search). JS bodies
+    // have none.
+    let register = object.flags() & (FINALIZER_REGISTERED | JS_BODY) == 0
+        && (object.kind() == GenKind::AsyncGenerator || code.handler_at(yield_pc).is_some());
     // The steady state (short copies, no remembered-set entry, no registration) makes no
     // call, so the fast variant is a leaf; the rest runs in the generic variant (D8). Nothing
     // was written yet.
@@ -3626,7 +3626,7 @@ pub unsafe extern "C" fn try_job_yield<const CALL: bool>(
     // SAFETY: the job flag proves the saved driver; the caller proves the raw generator.
     let driver = unsafe { base.sub(JOB_DRIVER_SLOT).read() };
     let object = unsafe { running(base) };
-    if object.flags() & FINALIZER_REGISTERED == 0 || !object.can_inline_image()
+    if object.flags() & (FINALIZER_REGISTERED | JS_BODY) == 0 || !object.can_inline_image()
         || live as usize > object.nslots()
     {
         return ptr::null();
