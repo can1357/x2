@@ -401,17 +401,14 @@ pub fn metadata(dict: Gc<Dict>) -> Option<Gc<Dict>> {
 /// Attaches property state, materializing the receiver's table when it still shares a
 /// frozen template's. Existing shape and entry guards can no longer use this receiver.
 ///
-/// `metadata` gets a table of its own too, unless it is a literal of one entry: a removal
-/// from `dict` edits the attached table where it cannot fail ([`forget_metadata_key`]),
-/// which for shared keys is only possible by emptying the literal.
+/// `metadata` may stay a literal sharing its keys: a removal from `dict` edits the attached
+/// table where it cannot fail ([`forget_metadata_key`]), which for shared keys empties the
+/// literal or leaves `None` for the key.
 ///
 /// # Errors
-/// Allocation errors while materializing the receiver's or the metadata's entries.
+/// Allocation errors while materializing the receiver's entries.
 pub fn set_metadata(rt: &mut Rt, dict: Gc<Dict>, metadata: Gc<Dict>) -> PyResult<()> {
     debug_assert!(dict.attached_metadata().is_none());
-    if metadata.inline() && len(metadata) > 1 {
-        clone_table(rt, metadata, metadata)?;
-    }
     if dict.inline() {
         // Inline receivers own only their value words; keys, flags and buckets belong to
         // the shared template, which must never carry one receiver's metadata. Its index
@@ -3596,10 +3593,14 @@ fn forget_metadata_key(rt: &mut Rt, metadata: Gc<Dict>, removed: Entry) {
             if stored == removed.key
                 || (text.zip(Gc::<Str>::exact(stored)).is_some_and(|(a, b)| string::eq(a, b)))
             {
-                if metadata.inline() {
-                    // Its one entry ([`set_metadata`]) lives in the template's key table:
-                    // emptying the literal is the removal, and allocates nothing.
+                if metadata.inline() && metadata.used() == 1 {
+                    // Its one entry lives in the template's key table: emptying the
+                    // literal is the removal, and allocates nothing.
                     clear(rt, metadata);
+                } else if metadata.inline() {
+                    // A literal of several keys keeps its layout, which read caches prove
+                    // the other keys by: `None` describes nothing, as an absent key.
+                    set_entry_value(rt, metadata, index, Value::NONE);
                 } else {
                     remove_at(rt, metadata, probe.slot, index);
                 }

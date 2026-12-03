@@ -870,7 +870,8 @@ fn exhausted_key_version_counter_never_reuses_tags_or_issues_cache_poison() {
 /// A one-entry literal attached as descriptor metadata keeps sharing its template's keys.
 /// Removing the described key from the owner (`del`, the fast delete, `clear`) empties that
 /// literal alone: the template and its other literals keep the key, and the emptied table
-/// takes a descriptor again. A literal of more entries gets its own table when attached.
+/// takes a descriptor again. A literal of more entries keeps its layout, which read caches
+/// prove its other keys by, and describes the removed key with `None`.
 #[test]
 fn removals_empty_a_shared_descriptor_literal_in_place() {
     let mut runtime = TestRuntime::new();
@@ -908,8 +909,11 @@ fn removals_empty_a_shared_descriptor_literal_in_place() {
         roots.set(7, literal_template(rt, [message, other].into_iter()).unwrap());
         let pair = literal(rt, Gc::downcast(roots[7]).unwrap(), &[i(4), i(5)]);
         super::set_metadata(rt, owner(roots, 3), pair).unwrap();
+        let layout = pair.shape.get();
+        assert_ne!(layout, 0);
         delitem(rt, owner(roots, 3), message).unwrap();
-        assert_eq!(super::len(pair), 1);
+        assert_eq!(pair.shape.get(), layout);
+        assert_eq!(lookup(rt, pair, message).unwrap(), Some(Value::NONE));
         assert_eq!(lookup(rt, pair, other).unwrap(), Some(i(5)));
         let again = literal(rt, Gc::downcast(roots[7]).unwrap(), &[i(8), i(9)]);
         assert_eq!(lookup(rt, again, message).unwrap(), Some(i(8)));
