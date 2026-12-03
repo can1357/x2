@@ -1889,6 +1889,15 @@ fn inline_python(
     }
     guard_identity(rec, callee_ref, callee)?;
     let Some((arity, fill)) = binds_positionally(function, given) else {
+        let code = function.code();
+        if code.has_flags(CodeFlags::JS)
+            && (code.has_flags(CodeFlags::VARARGS) || code.has_flags(CodeFlags::JS_ARGUMENTS))
+        {
+            // A rest parameter or `arguments` of a function known by identity (a method
+            // found on its class) is bound as a live closure's is.
+            let actual = rec.get(callee_slot)?;
+            return inline_js(rec, function, actual, window, JsInputs::Window(given), has_receiver);
+        }
         let inputs = window_refs(rec, window..window + given)?;
         return inline_bound(rec, callee, window, &inputs, given, &[], true, has_receiver);
     };
