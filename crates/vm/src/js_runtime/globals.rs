@@ -1237,7 +1237,9 @@ pub(super) static OBJECT_STATICS: &[MethodDef] = &[
     static_fn("isSealed", object_is_sealed),
     static_fn("getPrototypeOf", object_get_prototype_of),
     static_fn("setPrototypeOf", object_set_prototype_of),
-    static_fn("defineProperty", object_define_property),
+    static_fn("defineProperty", object_define_property)
+        .with_trace(trace_define_property)
+        .with_probe(probe_define_property),
     static_fn("defineProperties", object_define_properties),
     static_fn("getOwnPropertyDescriptors", object_descriptors),
     static_fn("groupBy", object_group_by),
@@ -1625,6 +1627,21 @@ fn object_define_property(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
     let obj = require_object(rt, arg(args, 0))?;
     define(rt, obj, arg(args, 1), arg(args, 2))?;
     Ok(obj)
+}
+
+/// Whether `Object.defineProperty(obj, key, desc)` is the form that runs no guest code
+/// ([`properties::define_quietly`]): a new data key of a plain object from a descriptor
+/// literal.
+fn probe_define_property(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> bool {
+    names.is_none() && properties::defines_quietly(rt, arg(args, 0), arg(args, 1), arg(args, 2))
+}
+
+fn trace_define_property(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    if !names.is_none() {
+        return None;
+    }
+    properties::define_quietly(rt, arg(args, 0), arg(args, 1), arg(args, 2))
+        .map(|defined| defined.map(|()| arg(args, 0)))
 }
 
 // ---------------------------------------------------------------------------------------

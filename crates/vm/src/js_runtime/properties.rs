@@ -1905,6 +1905,12 @@ fn quiet_define(rt: &Rt, object: Value, key: Value, descriptor: Value) -> Option
     Some((target, Descriptor { value, getter: None, setter: None, enumerable, configurable, writable }))
 }
 
+/// Whether [`define_quietly`] takes the define: compiled code's probe for calling it
+/// without publishing a frame.
+pub(super) fn defines_quietly(rt: &Rt, object: Value, key: Value, descriptor: Value) -> bool {
+    quiet_define(rt, object, key, descriptor).is_some()
+}
+
 /// `Object.defineProperty(object, key, descriptor)` in its common form ([`quiet_define`]),
 /// without the proxy, exotic-receiver and current-property steps the general define takes
 /// before reaching the same [`save`]. `None`, changing nothing, for any other form.
