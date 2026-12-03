@@ -918,6 +918,39 @@ fn push_inline(vm: &VmThread, p: Value, kind: ReactionKind, a: Value, b: Value, 
     true
 }
 
+/// [`await_exact`] for `driver` from a job of the running checkpoint when `p` is an exact
+/// promise whose subscription takes no allocation, safepoint or barrier call: pending with
+/// its inline reaction free ([`push_inline`]), or settled, whose job is appended as
+/// [`push_any`] enqueues it (`host::append_job`). False, with nothing done, otherwise.
+#[inline]
+pub(super) fn await_inline(vm: &VmThread, p: Value, driver: Value) -> bool {
+    let u = Value::UNDEFINED;
+    if !is_exact(&vm.rt, p) {
+        return false;
+    }
+    if push_inline(vm, p, ReactionKind::AwaitValue, driver, u, u) {
+        return true;
+    }
+    let Some(fields) = View::of(p) else {
+        return false;
+    };
+    let word = state_word(fields.get(P_STATE as usize));
+    let to = PromiseState::of(word);
+    if to == PromiseState::Pending {
+        return false;
+    }
+    let value = outcome_value(fields.get(P_PAYLOAD as usize));
+    let job = Job { kind: JobKind::Reaction(ReactionKind::AwaitValue, to), v: [driver, u, u, value] };
+    if !host::append_job(vm, job) {
+        return false;
+    }
+    if word & HANDLED == 0 {
+        // SAFETY: an immediate.
+        unsafe { fields.put(P_STATE as usize, small(word | HANDLED)) };
+    }
+    true
+}
+
 /// Makes the fresh promise `driver` drive `coro` (as [`set_driven`]) and await the exact
 /// promise `p` (as [`await_exact`]) when neither takes an allocation, a safepoint or a
 /// barrier call; false, with nothing done, otherwise (and for any other `p`).

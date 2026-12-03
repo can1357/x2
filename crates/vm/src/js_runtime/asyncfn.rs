@@ -2055,7 +2055,8 @@ pub(crate) struct JobResumption {
     pub(crate) skip_unpack: bool,
 }
 
-/// What became of a job whose coroutine returned ([`job_returned`]).
+/// What became of a job whose coroutine returned ([`job_returned`]) or suspended
+/// ([`job_suspended`]).
 pub(crate) enum JobReturned {
     /// Nothing was done: [`job_left`] settles the driver promise.
     Unsettled,
@@ -2075,10 +2076,26 @@ pub(crate) fn job_returned(vm: &VmThread, driver: Value, value: Value, room: usi
     host::job_returned(vm, driver, value, room)
 }
 
+/// Subscribes `driver` to the plain `await` of `value` its coroutine is suspending at, when
+/// that takes no allocation, safepoint or user code (`promise::await_inline`: a pending
+/// exact promise with its inline reaction free); false, with nothing done, otherwise.
+#[inline]
+pub(crate) fn job_awaits(vm: &VmThread, driver: Value, value: Value) -> bool {
+    promise::await_inline(vm, value, driver)
+}
+
+/// What follows a job whose coroutine suspended with its await subscribed ([`job_awaits`]),
+/// given `room` as [`job_returned`]: never `Unsettled`.
+#[inline]
+pub(crate) fn job_suspended(vm: &VmThread, room: usize) -> JobReturned {
+    host::job_suspended(vm, room)
+}
+
 /// The resumption the microtask `job` makes when the persistent job driver can run it: an
 /// `Await` or fulfilled `AwaitValue` reaction, or a `Resume` job, whose driver's frame is
 /// suspended (a driver promise's coroutine, or the raw generator of an async generator
 /// serving a request). Any other job runs through `promise::run_job` and [`step`].
+#[inline]
 pub(crate) fn job_resumption(rt: &Rt, job: &Job) -> Option<JobResumption> {
     let (driver, sent) = match job.kind {
         JobKind::Reaction(ReactionKind::Await, _) | JobKind::Resume => (job.v[0], Value::NONE),
@@ -2095,6 +2112,7 @@ pub(crate) fn job_resumption(rt: &Rt, job: &Job) -> Option<JobResumption> {
 }
 
 /// A scheduler driver's suspended frame, if one can be resumed without calling user code.
+#[inline]
 fn suspended_driver(rt: &Rt, driver: Value) -> Option<AnyGen> {
     if !driver.is_obj() {
         return None;

@@ -3969,8 +3969,24 @@ pub unsafe extern "C" fn try_job_yield<const CALL: bool>(
 /// # Safety
 /// `st` is a running handler's (or the unwinder's) state in a job driver's frame, its header
 /// and saved word intact.
-#[inline(never)]
+#[inline(always)]
 unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd, yielded: Option<(u32, bool)>) -> Ctl {
+    // SAFETY: caller contract.
+    unsafe { leave_job_as(st, object, Some(end), yielded) }
+}
+
+/// [`leave_job`], with `end` `None` for a microtask that is finished already: its object
+/// suspended with its await subscribed ([`suspend_job`]).
+///
+/// # Safety
+/// As [`leave_job`].
+#[inline(never)]
+unsafe fn leave_job_as(
+    st: &mut St,
+    object: AnyGen,
+    end: Option<StepEnd>,
+    yielded: Option<(u32, bool)>,
+) -> Ctl {
     let base = st.base;
     // SAFETY: caller contract: this job frame's saved driver is still live.
     let driver = unsafe { base.sub(JOB_DRIVER_SLOT).read() };
@@ -3984,12 +4000,12 @@ unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd, yielded: Option<(
         && (!vm.jit_recording_suspended() || !unsafe { crate::record::recording(st) });
     // Whether `run_job_traces` stepped the instruction that leaves this frame: it goes on
     // with the next job itself. The unwinder may run inside a trace's own step.
-    let looped = vm.jit_local.job_step.replace(false) || matches!(end, StepEnd::Raised);
+    let looped = vm.jit_local.job_step.replace(false) || matches!(end, Some(StepEnd::Raised));
     let room = (chain && !vm.tracing_active())
         .then(|| vm.rt.th.stack_end.addr().saturating_sub(base.addr()) / size_of::<Value>());
     let value = match end {
-        StepEnd::Yielded(value) | StepEnd::Returned(value) => value,
-        StepEnd::Raised => Value::NONE,
+        Some(StepEnd::Yielded(value) | StepEnd::Returned(value)) => value,
+        Some(StepEnd::Raised) | None => Value::NONE,
     };
     let handoff = room
         .zip(yielded.filter(|&(flag, _)| crate::js_runtime::asyncfn::hands_off(flag)))
@@ -4000,12 +4016,13 @@ unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd, yielded: Option<(
     // allocation or user code keeps the frame's linkage, as a direct handoff does.
     use crate::js_runtime::asyncfn::JobReturned;
     let returned = match (end, room) {
-        (StepEnd::Returned(value), Some(room)) if object.kind() == GenKind::Coroutine => {
+        (Some(StepEnd::Returned(value)), Some(room)) if object.kind() == GenKind::Coroutine => {
             crate::js_runtime::asyncfn::job_returned(vm, driver, value, room)
         }
+        (None, Some(room)) => crate::js_runtime::asyncfn::job_suspended(vm, room),
         _ => JobReturned::Unsettled,
     };
-    let left = (!matches!(returned, JobReturned::Settled)).then_some(end);
+    let left = if matches!(returned, JobReturned::Settled) { None } else { end };
     let next = if let Some(next) = handoff {
         next
     } else if let JobReturned::Next(next) = returned {
@@ -4058,8 +4075,15 @@ unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd, yielded: Option<(
         st.kbase = function.kbase();
         st.pc = function.entry().add(next.object.pc() as usize + usize::from(next.skip_unpack));
     }
+    // (Most resume points have no continuation trace: the test stays here, the loop out of
+    // line.)
     #[cfg(not(target_family = "wasm"))]
-    if !looped {
+    // SAFETY: `st.kbase` is the activated frame's `K[0]`, `st.pc` its resume point; a slot
+    // lives while its code does.
+    if !looped
+        && unsafe { crate::code::running_code_at(st.kbase).jit_slot(st.pc).as_ref() }
+            .is_some_and(|slot| slot.trace)
+    {
         // SAFETY: the next job's frame is complete at `st.base`, at its resume point.
         return unsafe { run_job_traces(st) };
     }
@@ -4076,6 +4100,7 @@ unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd, yielded: Option<(
 /// # Safety
 /// As [`leave_job`], with the frame at `st.base` complete and `st.pc` its next instruction.
 #[cfg(not(target_family = "wasm"))]
+#[inline(never)]
 unsafe fn run_job_traces(st: &mut St) -> Ctl {
     use crate::jit_api::{self, EXIT_CONTINUE, EXIT_RAISE};
     let th = st.th;
@@ -4139,6 +4164,42 @@ unsafe fn run_job_traces(st: &mut St) -> Ctl {
                 return Ctl::Next;
             }
             vm.jit_local.job_step.set(true);
+            let info = FrameInfo::from_value(frame::header(base, INFO_SLOT));
+            if ins.op() != Some(Op::YIELD)
+                && info.flags() == frame::INFO_NATIVE_RESUMER | INFO_JOB_RESUMER
+            {
+                // A plain job frame's return (no frame object to release) is its
+                // object's completion: what the stepped `RETURN` comes to, the boundary
+                // the trace published being that instruction.
+                let value = if ins.op() == Some(Op::RETURN) { base.add(ins.a()).read() } else { Value::NONE };
+                st.pc = pc.add(1);
+                match finish(st, value) {
+                    Ctl::Next => {}
+                    ctl => {
+                        vm.jit_local.job_step.set(false);
+                        return ctl;
+                    }
+                }
+                if vm.jit_local.job_step.replace(false) || st.base != base {
+                    return Ctl::Next;
+                }
+                continue;
+            }
+            if info.flags() == frame::INFO_NATIVE_RESUMER | INFO_JOB_RESUMER
+                && let Some(object) = suspend_job(st, pc, ins)
+            {
+                match leave_job_as(st, object, None, None) {
+                    Ctl::Next => {}
+                    ctl => {
+                        vm.jit_local.job_step.set(false);
+                        return ctl;
+                    }
+                }
+                if vm.jit_local.job_step.replace(false) || st.base != base {
+                    return Ctl::Next;
+                }
+                continue;
+            }
             let word = crate::dispatch::x2_jit_step(th, pc, base);
             let left = !vm.jit_local.job_step.replace(false);
             if word != crate::dispatch::STEP_EXIT {
@@ -4152,6 +4213,59 @@ unsafe fn run_job_traces(st: &mut St) -> Ctl {
             }
         }
     }
+}
+
+/// The plain `await` (`ins`, a narrow `YIELD … JS_AWAIT` at `pc`) of the coroutine in the
+/// plain job frame at `st.base`, done without the generic handler when nothing in it can
+/// allocate or run code: the operand is a pending exact promise that takes the driver's
+/// reaction inline (`asyncfn::job_awaits`), the image holds the live slots, and no frame
+/// object or finalizer is involved. The object is then suspended as [`suspend`] leaves it
+/// and its frame uncounted, for [`leave_job_as`] to go on. `None`, with nothing done, for
+/// anything else.
+///
+/// # Safety
+/// As [`leave_job`], with the frame at `st.base` complete at the instruction boundary `pc`
+/// of its code, whose word is `ins`.
+#[cfg(not(target_family = "wasm"))]
+unsafe fn suspend_job(st: &mut St, pc: *const Ins, ins: Ins) -> Option<AnyGen> {
+    let base = st.base;
+    // SAFETY: caller contract: a `GEN` frame of the running thread.
+    let (object, vm, code) = unsafe {
+        (running(base), VmThread::from_thread(st.th), crate::code::running_code_at(st.kbase))
+    };
+    if object.kind() != GenKind::Coroutine
+        || !object.frame().is_none()
+        || object.flags() & (FINALIZER_REGISTERED | JS_BODY) == 0
+    {
+        return None;
+    }
+    // SAFETY: `pc` is an instruction of the frame's execution copy.
+    let yield_pc = unsafe { code.pc_of(pc) };
+    // SAFETY: `st.kbase` is the frame's `K[0]`.
+    let live = unsafe { crate::code::cached_yield_top(st.kbase, yield_pc) }
+        .or_else(|| code.known_live_top(yield_pc))?
+        .min(object.nslots());
+    if live > object.image_capacity.get() as usize {
+        return None;
+    }
+    // SAFETY: the job frame keeps its driver below its header; A is a verified register.
+    let (driver, value) = unsafe { (base.sub(JOB_DRIVER_SLOT).read(), base.add(ins.a()).read()) };
+    if !crate::js_runtime::asyncfn::job_awaits(vm, driver, value) {
+        return None;
+    }
+    // SAFETY: the frame holds `nslots >= live` slots and the image at least `live`.
+    unsafe {
+        copy_values(base, object.slots(), live);
+        object.image_top.set(live as u32);
+        vm.rt.barrier_object(object.header_ptr());
+        object.pc.set(yield_pc + 1);
+        object.yield_pc.set(yield_pc);
+        object.send_slot.set(ins.b() as u32);
+        object.set_state(GenState::Suspended);
+        vm.pop_handled(object.exc());
+        frame::pop_depth(&mut *st.th);
+    }
+    Some(object)
 }
 
 /// [`leave_job`] for the job driver's frame at `st.base` that the pending exception is

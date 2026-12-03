@@ -1031,6 +1031,46 @@ pub(super) fn job_returned(vm: &VmThread, driver: Value, value: Value, room: usi
     if let Some((job, frame)) = reaction {
         append(&vm.rt, hv, h, job, frame);
     }
+    next_resumption(vm, hv, h, room)
+}
+
+/// [`enqueue`] from a job of the running checkpoint: appends `job` in the current context
+/// with no drain to request, so nothing allocates on the heap or runs. False, with nothing
+/// done, when no checkpoint of this thread's host is running.
+#[inline]
+pub(super) fn append_job(vm: &VmThread, job: Job) -> bool {
+    let hv = bound(vm);
+    if hv.is_unbound() {
+        return false;
+    }
+    let h = bound_host(&hv);
+    if !h.draining.get() {
+        return false;
+    }
+    append(&vm.rt, hv, h, job, h.slot(S_ASYNC_FRAME));
+    true
+}
+
+/// The end of a job whose coroutine suspended again with its await subscribed
+/// (`generator::suspend_job`): what follows it, as [`job_returned`] finds it.
+#[inline]
+pub(super) fn job_suspended(vm: &VmThread, room: usize) -> asyncfn::JobReturned {
+    let hv = bound(vm);
+    if hv.is_unbound() {
+        return asyncfn::JobReturned::Settled;
+    }
+    let h = bound_host(&hv);
+    if !h.draining.get() || h.exit_requested.get() {
+        return asyncfn::JobReturned::Settled;
+    }
+    next_resumption(vm, hv, h, room)
+}
+
+/// Pops the front microtask of the draining host `h` of `hv` when it is a resumption whose
+/// frame fits `room` value-stack slots and the recursion limit, its context installed;
+/// `Settled`, with nothing done, for anything else.
+#[inline(always)]
+fn next_resumption(vm: &VmThread, hv: Value, h: &JsHost, room: usize) -> asyncfn::JobReturned {
     let mut queue = h.microtasks.borrow_mut();
     let Some(&ScheduledJob { job, frame }) = queue.front() else {
         return asyncfn::JobReturned::Settled;
