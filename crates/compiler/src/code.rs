@@ -476,9 +476,9 @@ pub enum Intrinsic {
     JsObjectDefine,
     /// Applies an object literal's `__proto__` initializer without a global lookup.
     JsObjectWithProto,
-    /// `(object, names, get0, set0, get1, set1, ...)`: defines the accessors of a fresh
-    /// object literal, one getter/setter pair per name of the constant tuple `names`
-    /// (`undefined` for an absent half).
+    /// `(object, slots)`: makes the entries of a fresh object literal at the constant
+    /// indices `slots` accessors. The value of each is its getter, or a
+    /// `(getter, setter)` pair.
     JsObjectAccessors,
     /// `js_await(value)`: the promise a `JavaScript` `await` suspends on (any value, thenable
     /// or Python awaitable converted, marked handled); the delegate of the `await` loop.

@@ -228,6 +228,7 @@ impl Property {
 /// The descriptor table may grow during the write and an allocation observer can
 /// reenter JS. Also retire a proof learned during that callback, after publication.
 pub(super) fn metadata_set(rt: &mut Rt, target: Gc<Dict>, data: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
+    let data = if dict::metadata_shared(target) { own_metadata(rt, target)? } else { data };
     let result = dict::setitem(rt, data, key, value);
     if key.is_str() && target.keys_version.get() != 0 && result.is_ok() {
         // Even a proof recorded after the pre-write invalidation, but before
@@ -238,7 +239,36 @@ pub(super) fn metadata_set(rt: &mut Rt, target: Gc<Dict>, data: Gc<Dict>, key: V
     result
 }
 
+/// The descriptor table of an accessor literal that shared its template's
+/// ([`dict::metadata_shared`]), after giving it a copy of its own to write: the receiver
+/// leaves the shared layout, as it does when its keys change.
+fn own_metadata(rt: &mut Rt, target: Gc<Dict>) -> PyResult<Gc<Dict>> {
+    dict::own_metadata(rt, target)?;
+    Ok(dict::metadata(target).expect("an accessor literal keeps its descriptors"))
+}
+
+/// The getter and setter (`undefined` when absent) an accessor entry's own value word
+/// holds when its descriptor is the bare attributes (an object literal's accessor,
+/// [`define_accessors`]): the getter itself, or a pair when there is a setter.
+#[inline(always)]
+fn slot_halves(raw: Value) -> (Value, Value) {
+    match Gc::<Tuple>::exact(raw) {
+        Some(pair) if tuple::len(pair) == 2 => (tuple::item(pair, 0), tuple::item(pair, 1)),
+        _ => (raw, Value::UNDEFINED),
+    }
+}
+
+/// Whether the descriptor `info` is the attributes of an accessor whose halves are in the
+/// entry's own value word ([`slot_halves`]).
+#[inline(always)]
+fn slot_accessor(info: Value) -> bool {
+    info.is_int() && info.as_int() as u32 & ACCESSOR != 0
+}
+
 fn metadata(rt: &mut Rt, target: Gc<Dict>) -> PyResult<Gc<Dict>> {
+    if dict::metadata_shared(target) {
+        return own_metadata(rt, target);
+    }
     if let Some(existing) = dict::metadata(target) {
         // The caller may write arbitrary descriptor or prototype state to this table.
         if target.shape.strings() != 0 || target.shape.plain_table() {
@@ -669,11 +699,15 @@ pub fn own_getter(rt: &Rt, object: Value, key: Value) -> Option<Value> {
         return None;
     }
     let data = dict::metadata(target)?;
-    let fields = Gc::<Tuple>::exact(dict::lookup_fast(rt, data, key)??)?;
+    let info = dict::lookup_fast(rt, data, key)??;
+    let raw = dict::lookup_fast(rt, target, key)??;
+    if slot_accessor(info) {
+        return Some(slot_halves(raw).0);
+    }
+    let fields = Gc::<Tuple>::exact(info)?;
     if tuple::item(fields, 0).as_int() as u32 & (ACCESSOR | LAZY) != ACCESSOR {
         return None;
     }
-    dict::lookup_fast(rt, target, key)??;
     Some(tuple::item(fields, 1))
 }
 
@@ -775,9 +809,10 @@ impl GetterProof {
 
     /// The getter (`undefined` for none) of the accessor this proof locates in `target`'s
     /// descriptor table, or `None` when the table has another layout or the entry is no
-    /// accessor now. The caller proves the key an own entry of `target`.
+    /// accessor now. The caller proves the key an own entry of `target`; `raw` reads its
+    /// value word, which holds the halves of an object literal's accessor.
     #[inline(always)]
-    pub fn getter(self, target: Gc<Dict>) -> Option<Value> {
+    pub fn getter(self, target: Gc<Dict>, raw: impl FnOnce() -> Option<Value>) -> Option<Value> {
         let data = dict::metadata(target)?;
         if data.shape.get() != self.shape {
             return None;
@@ -785,7 +820,9 @@ impl GetterProof {
         // SAFETY: the complete literal shape just matched is the one `position` was
         // resolved on, which fixes the inline value word of that entry.
         let info = unsafe { dict::inline_value_at(data, u32::from(self.position)) };
-        let fields = Gc::<Tuple>::exact(info)?;
+        let Some(fields) = Gc::<Tuple>::exact(info) else {
+            return if slot_accessor(info) { raw().map(|raw| slot_halves(raw).0) } else { None };
+        };
         // A lazy data property is no accessor: its compiled read leaves through `own`.
         (tuple::item(fields, 0).as_int() as u32 & (ACCESSOR | LAZY) == ACCESSOR).then(|| tuple::item(fields, 1))
     }
@@ -801,7 +838,7 @@ pub fn getter_proof(rt: &Rt, target: Gc<Dict>, key: Value) -> Option<GetterProof
     }
     let position = u8::try_from(dict::find_fast(rt, data, key)??).ok()?;
     let proof = GetterProof { shape, position };
-    proof.getter(target).is_some().then_some(proof)
+    proof.getter(target, || dict::lookup_fast(rt, target, key).flatten()).is_some().then_some(proof)
 }
 
 /// Whether the present key `key` of JS storage `target` may be an accessor, whose raw entry
@@ -813,7 +850,8 @@ pub fn is_accessor(rt: &Rt, target: Gc<Dict>, key: Value) -> bool {
     let Some(data) = dict::metadata(target) else {
         return false;
     };
-    dict::lookup_fast(rt, data, key).is_none_or(|info| info.is_some_and(|info| !info.is_int() && !info.is_none()))
+    dict::lookup_fast(rt, data, key)
+        .is_none_or(|info| info.is_some_and(|info| slot_accessor(info) || (!info.is_int() && !info.is_none())))
 }
 
 /// What makes a string key of JS storage a data property across receivers.
@@ -1035,6 +1073,10 @@ fn described(rt: &mut Rt, target: Gc<Dict>, key: Value) -> PyResult<Option<Prope
     {
         if info.is_int() {
             property.flags = info.as_int() as u32;
+            if slot_accessor(info) {
+                (property.getter, property.setter) = slot_halves(value);
+                property.value = Value::UNDEFINED;
+            }
         } else if let Some(fields) = Gc::<Tuple>::exact(info) {
             property.flags = tuple::item(fields, 0).as_int() as u32;
             property.getter = tuple::item(fields, 1);
@@ -1727,46 +1769,30 @@ pub(super) fn define_accessor_half(
     save(rt, target, key, descriptor.apply(current))
 }
 
-/// Defines the accessors of an object literal: `halves` holds a getter and a setter
-/// (`undefined` when absent) for each of `names`, whose entries `target` already has.
+/// Makes the entries `slots` of a fresh object literal accessor properties, enumerable and
+/// configurable: the value word of each already holds its halves ([`slot_halves`]).
 ///
-/// A fresh literal has no descriptor table, so the whole table is instantiated from the
-/// shared layout of `names` and attached once, leaving the state successive
-/// [`define_accessor_half`] calls would.
-pub(super) fn define_accessors(rt: &mut Rt, target: Gc<Dict>, names: &[Value], halves: &[Value]) -> PyResult<()> {
-    if dict::metadata(target).is_none() && target.value(rt).is_dict() {
-        let attached = rooted(rt, names.len(), |rt, roots| {
-            let Some(template) = dict::shared_js_template(rt, names.iter().copied())? else {
-                return Ok(false);
-            };
-            let flags = int_value(i64::from(ACCESSOR | ENUMERABLE | CONFIGURABLE));
-            for (index, pair) in halves.chunks_exact(2).enumerate() {
-                let descriptor = tuple::from_slice(rt, &[flags, pair[0], pair[1]])?;
-                roots.set(index, descriptor);
-            }
-            let data = dict::from_literal_template(rt, template, roots)?;
-            let data = Gc::<Dict>::exact(data).expect("fresh dict");
-            if dict::metadata(target).is_some() {
-                return Ok(false);
-            }
-            dict::invalidate_keys_version(rt, target);
-            dict::mark_accessor(rt, target);
-            dict::set_metadata(rt, target, data)?;
-            target.shape.forget_plain_table();
-            Ok(true)
-        })?;
-        if attached {
-            return Ok(());
-        }
+/// The literal keeps its inline storage: its template's accessor form supplies the one
+/// descriptor table all such literals read (`dict::share_accessors`), and the first write
+/// to a descriptor gives the object its own. A literal that cannot share (no inline
+/// storage, an exhausted table) gets each accessor as [`save`] records it.
+pub(super) fn define_accessors(rt: &mut Rt, target: Gc<Dict>, slots: &[usize]) -> PyResult<()> {
+    let info = int_value(i64::from(ACCESSOR | ENUMERABLE | CONFIGURABLE));
+    if target.value(rt).is_dict() && dict::share_accessors(rt, target, slots, info)? {
+        return Ok(());
     }
-    for (&key, pair) in names.iter().zip(halves.chunks_exact(2)) {
-        for (function, setter) in [(pair[0], false), (pair[1], true)] {
-            if !function.is_undefined() {
-                define_accessor_half(rt, target, key, function, setter)?;
-            }
+    rooted(rt, 3, |rt, roots| {
+        for &slot in slots {
+            let mut cursor = slot;
+            let Some((key, raw)) = dict::next_item(target, &mut cursor) else { continue };
+            let (getter, setter) = slot_halves(raw);
+            roots.set(0, key);
+            roots.set(1, getter);
+            roots.set(2, setter);
+            save(rt, target, key, Property::accessor_pair(getter, setter, true, true))?;
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// A strict JS assignment. Descriptor lookups need no calling operation until the selected
@@ -1890,6 +1916,7 @@ pub(super) fn forget(rt: &mut Rt, target: Gc<Dict>, key: Value) -> PyResult<()> 
     if let Some(data) = dict::metadata(target)
         && dict::lookup(rt, data, key)?.is_some()
     {
+        let data = if dict::metadata_shared(target) { own_metadata(rt, target)? } else { data };
         dict::delitem(rt, data, key)?;
     }
     Ok(())

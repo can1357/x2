@@ -27,19 +27,24 @@ pub(super) static WITH_PROTO: MethodDef = MethodDef::method(
     NativeFn::Positional { min: 2, max: 2, f: with_proto },
 );
 
-/// Accessor names one object literal defines through [`ACCESSORS`]; the front end splits
-/// a literal with more.
-pub const MAX_ACCESSORS: usize = 16;
+/// `(object, slots)`: the entries of the fresh literal `object` at the constant indices
+/// `slots` are accessors, whose halves the literal's values already hold
+/// ([`properties::define_accessors`]).
 pub(super) static ACCESSORS: MethodDef = MethodDef::method(
     "_js_object_accessors",
-    NativeFn::Positional { min: 2, max: 2 + 2 * MAX_ACCESSORS as u16, f: accessors },
+    NativeFn::Positional { min: 2, max: 2, f: accessors },
 );
 
 fn accessors(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let object = args[0];
     let target = Gc::<Dict>::downcast(object).expect("object literal is a dict");
-    let names = Gc::<objects::tuple::Tuple>::exact(args[1]).expect("accessor names are a constant tuple");
-    properties::define_accessors(rt, target, objects::tuple::as_slice(&names), &args[2..])?;
+    let indices = Gc::<objects::tuple::Tuple>::exact(args[1]).expect("accessor slots are a constant tuple");
+    let mut slots = [0; dict::MAX_SHARED_ACCESSORS];
+    let count = objects::tuple::len(indices).min(slots.len());
+    for (slot, index) in slots.iter_mut().zip(objects::tuple::as_slice(&indices)) {
+        *slot = index.as_int() as usize;
+    }
+    properties::define_accessors(rt, target, &slots[..count])?;
     Ok(object)
 }
 

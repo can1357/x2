@@ -66,6 +66,13 @@ struct SpreadPlan {
     slots: Box<[(u8, u8)]>,
 }
 
+/// One bit per entry of a compact literal ([`MAX_INLINE_VALUES`] at most).
+type AccessorSlots = [u64; 4];
+const _: () = assert!(MAX_INLINE_VALUES < 256);
+const MAX_ACCESSOR_TEMPLATES: usize = 1024;
+/// Accessor entries one literal may share through its template.
+pub const MAX_SHARED_ACCESSORS: usize = 16;
+
 struct NamedProjection {
     name: Box<[u32]>,
     filled: usize,
@@ -92,6 +99,10 @@ pub struct ShapeIds {
     /// allocating. Bounded by the shape IDs; a colliding layout takes the full path.
     exemplars: FastMap<u64, Gc<FrozenDict>>,
     spreads: FastMap<SpreadKey, SpreadPlan>,
+    /// The accessor form of a literal template ([`share_accessors`]), by the template's
+    /// address and the set of its entries that are accessors. Each entry roots the
+    /// template too, so the address in the key cannot be recycled.
+    accessors: FastMap<(usize, AccessorSlots), (Gc<FrozenDict>, Gc<FrozenDict>)>,
     // Per-store-site shortcut for a repeated literal suffix. Both the added name
     // and the template are permanently rooted by `transitions`; PC aliasing is
     // harmless because key identity and the full source shape are guarded.
@@ -116,6 +127,10 @@ impl ShapeIds {
             .chain(self.exemplars.values())
         {
             roots.object(template.as_ptr());
+        }
+        for (plain, accessors) in self.accessors.values() {
+            roots.object(plain.as_ptr());
+            roots.object(accessors.as_ptr());
         }
     }
 
@@ -578,6 +593,98 @@ pub fn new_dynamic_with_type(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Gc<Dict>> {
     // SAFETY: freshly allocated with zeroed planned content and separate type fields.
     unsafe { init_inline(rt, dict, plan, ptr::null()) };
     Ok(dict)
+}
+
+/// Makes the entries `slots` of the fresh compact literal `dict` accessor properties with
+/// the attributes `info` (an immediate the descriptor readers decode), without giving the
+/// object a table of its own: its owner becomes the accessor form of its template, which
+/// has the same keys, no shape id (so no layout guard of a data literal accepts it) and one
+/// descriptor table that every such receiver reads ([`super::metadata_shared`]). The value
+/// word of an accessor entry stays what the caller put there.
+///
+/// `false`, changing nothing, unless `dict` is an exact, unshared inline literal of a
+/// prepared template and the bounded tables have room.
+///
+/// # Errors
+/// Allocation errors while a template's accessor form is first made.
+pub fn share_accessors(rt: &mut Rt, dict: Gc<Dict>, slots: &[usize], info: Value) -> PyResult<bool> {
+    if dict.mode.get() != MODE_INLINE
+        || dict.shape.get() == 0
+        || dict.shape.external()
+        || dict.ty() != rt.ty(BuiltinType::Dict)
+        || slots.is_empty()
+        || slots.len() > MAX_SHARED_ACCESSORS
+        || rt.heap().alloc_observed()
+    {
+        return Ok(false);
+    }
+    let Some(plain) = Gc::<FrozenDict>::downcast(dict.literal_owner()) else { return Ok(false) };
+    let source = FrozenDict::table(plain);
+    let count = source.used();
+    if plain.literal_shape.get() != dict.shape.get() || dict.used() != count {
+        return Ok(false);
+    }
+    let mut mask = AccessorSlots::default();
+    for &slot in slots {
+        if slot >= count || mask[slot / 64] & (1 << (slot % 64)) != 0 {
+            return Ok(false);
+        }
+        mask[slot / 64] |= 1 << (slot % 64);
+    }
+    let key = (plain.as_ptr().addr(), mask);
+    let known = rt.shared.get().literal_shapes.accessors.get(&key).map(|&(_, twin)| twin);
+    let twin = if let Some(twin) = known {
+        twin
+    } else {
+        let shapes = &mut rt.shared.get_mut().literal_shapes;
+        if shapes.accessors.len() >= MAX_ACCESSOR_TEMPLATES || shapes.accessors.try_reserve(1).is_err() {
+            return Ok(false);
+        }
+        let names = slots.iter().map(move |&slot| source.entry_unhashed(slot).key);
+        let Some(layout) = shared_js_template(rt, names)? else { return Ok(false) };
+        let made = abi::rooted(rt, 2, |rt, roots| {
+            let values = [info; MAX_SHARED_ACCESSORS];
+            let described = from_literal_template(rt, layout, &values[..slots.len()])?;
+            roots.set(0, described);
+            let ty = rt.ty(BuiltinType::FrozenDict);
+            let twin = frozen::allocate(rt, ty)?;
+            roots.set(1, twin.value(rt));
+            let table = FrozenDict::table(twin);
+            reserve_strings(rt, table, count)?;
+            for index in 0..count {
+                let entry = source.entry_unhashed(index);
+                setitem(rt, table, entry.key, entry.value)?;
+            }
+            if table.used() != count {
+                return Ok(None);
+            }
+            twin.key_filter.set(plain.key_filter.get());
+            twin.literal_flags.set(plain.literal_flags.get() & INTERNED_KEYS);
+            table.embedded().metadata.set(Gc::<Dict>::exact(roots[0]));
+            table.mode.set(table.mode.get() | MODE_TEMPLATE);
+            rt.barrier(table);
+            Ok(Some(twin))
+        })?;
+        let Some(twin) = made else { return Ok(false) };
+        rt.shared.get_mut().literal_shapes.accessors.insert(key, (plain, twin));
+        twin
+    };
+    // The key words, their indices and the count are the same on both templates.
+    // SAFETY: an inline dict's owner word; the new owner is a rooted template.
+    unsafe { dict.tail().cast::<Value>().write(twin.value(rt)) };
+    dict.shape.set(0);
+    dict.keys_version.set(KEYS_UNCACHEABLE);
+    dict.mode.set(MODE_INLINE | super::MODE_METADATA);
+    rt.barrier(dict);
+    Ok(true)
+}
+
+/// A new compact literal with the keys, layout and values of the compact literal `source`.
+pub(super) fn copy_literal(rt: &mut Rt, source: Gc<Dict>) -> PyResult<Value> {
+    debug_assert!(source.inline());
+    let owner = Gc::<FrozenDict>::downcast(source.literal_owner()).expect("inline literal owner");
+    // SAFETY: the caller keeps `source` reachable; its live values never move.
+    unsafe { from_literal_window(rt, owner, source.string_values(), source.used()) }
 }
 
 /// Inline receivers with a spare word. A watched/lazy or JIT-dependent dict takes the

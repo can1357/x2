@@ -1780,17 +1780,25 @@ impl<'a> Cx<'a> {
 
     fn static_object_to(&mut self, plan: StaticObject<'a>, dst: Reg) {
         let count = plan.keys.len() as u32;
-        // Accessor keys in slot order; the pair of each follows the shape's value window.
+        // Accessor keys in slot order. The value of such a slot is the getter itself, or
+        // a `(getter, setter)` pair when the literal has a setter for the key, whose
+        // halves are staged past the shape's value window until all members ran.
         let accessors: Vec<usize> = (0..plan.keys.len()).filter(|&slot| plan.accessor[slot]).collect();
-        let names: Box<[ConstIdx]> = accessors.iter().map(|&slot| plan.keys[slot].0).collect();
+        let paired: Vec<usize> = accessors.iter().copied().filter(|&slot| {
+            plan.values.iter().any(|&(prop, other)| {
+                other == slot && matches!(prop, ObjectProp::Method { kind: MethodKind::Set, .. })
+            })
+        }).collect();
+        let slots: Box<[ConstIdx]> = accessors.iter()
+            .map(|&slot| self.e().constant(Constant::Int(Int::Small(slot as i64))))
+            .collect();
         let shape = self.e().constant(Constant::DictShape(
             plan.keys.into_iter().map(|(name, _)| name).collect(),
         ));
-        let pairs = 2 * accessors.len() as u32;
+        let pairs = 2 * paired.len() as u32;
         let base = if count == 0 { dst } else { self.regs().reserve(count + pairs) };
-        // Functions evaluate in source order like every other member. The slot of an
-        // accessor holds `undefined`; its halves are defined once the object exists.
-        let mut seen = vec![false; accessors.len()];
+        // Functions evaluate in source order like every other member.
+        let mut seen = vec![false; paired.len()];
         for &(prop, slot) in &plan.values {
             match prop {
                 ObjectProp::KeyValue { key, value, .. } => {
@@ -1803,24 +1811,29 @@ impl<'a> Cx<'a> {
                 ObjectProp::Method { key, kind, .. } => {
                     let name = static_key(key).unwrap_or_default();
                     let setter = matches!(kind, MethodKind::Set);
-                    let index = accessors.iter().position(|&other| other == slot).expect("accessor slot");
+                    let name = format!("{} {name}", if setter { "set" } else { "get" });
+                    let Some(index) = paired.iter().position(|&other| other == slot) else {
+                        self.object_method_to(prop, &name, base.offset(slot as u32));
+                        continue;
+                    };
                     let pair = base.offset(count + 2 * index as u32);
                     if !core::mem::replace(&mut seen[index], true) {
-                        self.load_undefined(base.offset(slot as u32));
                         self.load_undefined(pair.offset(u32::from(!setter)));
                     }
-                    let name = format!("{} {name}", if setter { "set" } else { "get" });
                     self.object_method_to(prop, &name, pair.offset(u32::from(setter)));
                 }
                 ObjectProp::Spread(..) => unreachable!("only named members are staged in a shape"),
             }
         }
+        for (index, &slot) in paired.iter().enumerate() {
+            let pair = base.offset(count + 2 * index as u32);
+            self.e().abc(Op::BUILD_TUPLE, base.offset(slot as u32), pair, Count(2));
+        }
         self.e().abcx(Op::BUILD_DICT_SHAPE, dst, base, Count(count), shape);
-        if pairs != 0 {
+        if !accessors.is_empty() {
             let spec = self.alloc();
-            self.load_const(spec, Constant::Tuple(names));
-            let args: Vec<Reg> = [dst, spec].into_iter().chain((0..pairs).map(|half| base.offset(count + half))).collect();
-            self.call_with(Callee::Intrinsic(Intrinsic::JsObjectAccessors), &args, dst);
+            self.load_const(spec, Constant::Tuple(slots));
+            self.call_with(Callee::Intrinsic(Intrinsic::JsObjectAccessors), &[dst, spec], dst);
             self.free_reg(spec);
         }
         if count != 0 {

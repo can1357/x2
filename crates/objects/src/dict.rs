@@ -40,7 +40,8 @@ pub use literal::{
     from_literal_descriptor_window, from_literal_window, literal_descriptor, literal_indices,
     literal_template, try_literal_template, lookup_js_transition, lookup_transition, new_dynamic_with_type,
     ordered_literal_keys, prepared_literal_plan, register_js_symbol_type, seed_literal_spread, seed_spread_entries,
-    set_js_property, shape_excludes, shared_js_template, try_from_literal_template, try_literal_pair,
+    set_js_property, shape_excludes, share_accessors, shared_js_template, try_from_literal_template, try_literal_pair,
+    MAX_SHARED_ACCESSORS,
 };
 pub use views::new_view;
 
@@ -426,6 +427,26 @@ pub fn set_metadata(rt: &mut Rt, dict: Gc<Dict>, metadata: Gc<Dict>) -> PyResult
     Ok(())
 }
 
+/// Whether `dict`'s descriptor table is its literal template's, shared with every receiver
+/// of the template: an accessor literal that nothing has redefined. Such a table is
+/// read-only; a writer takes [`own_metadata`] first.
+#[inline]
+pub fn metadata_shared(dict: Gc<Dict>) -> bool {
+    dict.shares_metadata()
+}
+
+/// Gives a receiver sharing its template's descriptor table ([`metadata_shared`]) a table
+/// of its own entries and a private copy of the descriptors, which keep their layout.
+///
+/// # Errors
+/// Allocation errors, before anything changed.
+pub fn own_metadata(rt: &mut Rt, dict: Gc<Dict>) -> PyResult<()> {
+    if dict.shares_metadata() {
+        clone_table(rt, dict, dict)?;
+    }
+    Ok(())
+}
+
 /// The descriptor table for a JS symbol data property, if the receiver still has a
 /// projected string shape.
 ///
@@ -595,14 +616,31 @@ impl Dict {
     }
 
     /// Auxiliary JavaScript property state ([`metadata`]) attached at the receiver's own
-    /// private table. An inline receiver shares the template's table and owns none.
+    /// private table. An inline receiver shares its template's table and with it the
+    /// immutable descriptor table of an accessor literal ([`Self::shares_metadata`]).
     #[inline(always)]
     fn attached_metadata(&self) -> Option<Gc<Self>> {
-        if self.mode.get() & MODE_METADATA == 0 {
-            None
-        } else {
-            self.private_table().and_then(|table| table.metadata.get())
+        let mode = self.mode.get();
+        if mode & MODE_METADATA == 0 {
+            return None;
         }
+        // This runs on every described read: a materialized literal (the usual home of
+        // descriptors) is decided by the first test, as it was before templates shared any.
+        if mode & MODE_DETACHED != 0 {
+            self.detached_table().and_then(|table| table.metadata.get())
+        } else if mode & MODE_INLINE != 0 {
+            self.key_table().embedded().metadata.get()
+        } else {
+            self.embedded().metadata.get()
+        }
+    }
+
+    /// Whether the descriptor table belongs to the literal template (`literal::share_accessors`)
+    /// rather than to this receiver: it describes every receiver of the template and is
+    /// never written. A receiver gets its own copy with its own table ([`own_metadata`]).
+    #[inline(always)]
+    const fn shares_metadata(&self) -> bool {
+        self.mode.get() & MODE_METADATA != 0 && self.inline()
     }
 
     /// Metadata for lookup and iteration, independent of who owns the value words.
@@ -1091,6 +1129,25 @@ fn clone_table(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> PyResult<()> 
     if target.mode.get() & MODE_TEMPLATE != 0 {
         return Err(rt.raise(Exc::TypeError, "cannot modify a frozendict"));
     }
+    if target.shares_metadata() {
+        // Materializing an accessor literal: the template's descriptor table describes its
+        // other receivers too, so this one leaves with a copy it may edit.
+        debug_assert!(core::ptr::eq(target.as_ptr(), source.as_ptr()));
+        let shared = target.attached_metadata().expect("shared descriptor table");
+        let copy = literal::copy_literal(rt, shared)?;
+        return abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, copy);
+            clone_entries(rt, target, target)?;
+            target.writable().metadata.set(Gc::<Dict>::exact(roots[0]));
+            rt.barrier(target);
+            Ok(())
+        });
+    }
+    clone_entries(rt, target, source)
+}
+
+/// The body of [`clone_table`]; attached metadata is carried over as it is.
+fn clone_entries(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> PyResult<()> {
     let slots = source.slots();
     let count = source.entries_len();
     let keys = source.key_table();
@@ -1154,6 +1211,8 @@ fn rebuild_ordered(
     if dict.mode.get() & MODE_TEMPLATE != 0 {
         return Err(rt.raise(Exc::TypeError, "cannot modify a frozendict"));
     }
+    // An accessor literal first takes its own entries and descriptors.
+    own_metadata(rt, dict)?;
     if dict.shape.projected() {
         // A buffer allocation can fail. Invalidate cached slot addresses before
         // spilling, even if no replacement table will end up being installed.
@@ -3729,6 +3788,11 @@ pub fn clear(rt: &mut Rt, dict: Gc<Dict>) {
         dict.mode.get() & MODE_TEMPLATE == 0,
         "cannot clear a frozen literal template"
     );
+    if dict.shares_metadata() {
+        // The template's descriptors describe only the keys being removed, and stay with
+        // its other receivers.
+        dict.mode.set(dict.mode.get() & !MODE_METADATA);
+    }
     let metadata = dict.attached_metadata();
     if let Some(metadata) = metadata {
         for index in 0..dict.entries_len() {
