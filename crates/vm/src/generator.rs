@@ -2238,6 +2238,11 @@ pub unsafe fn finish(st: &mut St, value: Value) -> Ctl {
     // SAFETY: caller contract.
     unsafe {
         let info = FrameInfo::from_value(frame::header(st.base, INFO_SLOT));
+        if info.flags() & INFO_JS_ASYNC_RESUMER != 0 {
+            // An in-driver JS call (never a native resumer's frame): straight to its end.
+            frame::pop_depth(&mut *st.th);
+            return end_js_call(st, object, info, StepEnd::Returned(value));
+        }
         deliver(st, object, value, Completion::Returned, info)
     }
 }
@@ -3483,7 +3488,13 @@ unsafe fn end_js_call(st: &mut St, object: AnyGen, info: FrameInfo, end: StepEnd
         // An immediately awaited return whose promise never escapes. The same
         // register is overwritten by successful await, with no callback, poll or
         // other job in between. Check *after* the inner body: it could enqueue work.
-        let next = unsafe { *resume };
+        let mut next = unsafe { *resume };
+        if crate::jit_api::is_anchor(next.op_byte()) {
+            // A stitch point after the call (jit.md §15) hides the word's opcode.
+            // SAFETY: `st.kbase` is the caller's, whose code `resume` points into.
+            let code = unsafe { running_code(st) };
+            next = code.canon()[code.pc_of(resume) as usize];
+        }
         if next.op_byte() == Op::YIELD as u8 && next.c() == YIELD_JS_AWAIT as usize
             && next.a() == info.ret_dst() && next.b() == info.ret_dst()
             && crate::js_runtime::is_primitive(value)
@@ -3497,6 +3508,16 @@ unsafe fn end_js_call(st: &mut St, object: AnyGen, info: FrameInfo, end: StepEnd
             unsafe { caller.add(info.ret_dst()).write(value); st.pc = resume.add(1); }
             return Ctl::Next;
         }
+        // No wrapper to keep: the finished coroutine is not needed again.
+        return match crate::js_runtime::asyncfn::finish_eager_returned(vm, value) {
+            Ok(promise) => {
+                // SAFETY: `ret_dst` is the call's destination in the live caller.
+                unsafe { caller.add(info.ret_dst()).write(promise) };
+                st.pc = resume;
+                Ctl::Next
+            }
+            Err(_) => Ctl::Raise,
+        };
     }
     // The caller now executes its call, whose header words (the saved register among them) a
     // collection clears: the wrapper and the value stay rooted here (rule G1).

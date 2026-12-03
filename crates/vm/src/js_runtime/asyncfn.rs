@@ -1863,6 +1863,18 @@ pub(crate) fn finish_next_in_driver(
     Ok(target)
 }
 
+/// The driver promise of an in-driver async call whose body returned `value` without
+/// suspending: fresh (thenable adoption is observable) and resolved with it.
+pub(crate) fn finish_eager_returned(vm: &mut VmThread, value: Value) -> PyResult<Value> {
+    abi::rooted(vm, 2, |vm, roots| {
+        roots.set(0, value);
+        let driver = promise::new_promise(vm)?;
+        roots.set(1, driver);
+        promise::resolve(vm, driver, roots[0])?;
+        Ok(driver)
+    })
+}
+
 /// Complete an in-driver eager async-function entry. The call needs its own
 /// promise even when returning another promise (thenable adoption is observable).
 pub(crate) fn finish_eager_in_driver(vm: &mut VmThread, object: AnyGen, end: StepEnd) -> PyResult<Value> {

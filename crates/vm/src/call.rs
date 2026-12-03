@@ -1556,10 +1556,56 @@ pub(crate) unsafe fn start_js_coroutine(
     if function::prepare(vm, function).is_err() {
         return Some(Ctl::Raise);
     }
-    let Ok(object) = (unsafe { bind_generator(vm, function, receiver, args, nargs, Value::NONE) }) else {
+    let code = function.code();
+    // Positional parameters go from the call window straight into the frame: the image of
+    // a running object is not read, and the first suspension copies the live frame into it.
+    let direct = takes_positionally(&code, code.argcount()) && code.locals_slot().is_none();
+    let object = if direct {
+        let kind = GenKind::of(&code).expect("resumable code has a generator kind");
+        generator::alloc(&mut vm.rt, kind, function)
+    } else {
+        // SAFETY: caller contract: the window holds `nargs` values at `args`.
+        unsafe { bind_generator(vm, function, receiver, args, nargs, Value::NONE) }
+    };
+    let Ok(object) = object else {
         return Some(Ctl::Raise);
     };
-    if unsafe { generator::resume_for_js_call(st, o, object, Value::NONE, object.value(), o.b()) } {
+    let receiver = if takes_undefined_this(&code) {
+        Some(receiver.unwrap_or(Value::UNDEFINED))
+    } else {
+        receiver
+    };
+    let pushed = unsafe { generator::resume_for_js_call(st, o, object, Value::NONE, object.value(), o.b()) };
+    if direct {
+        let (count, offset) = (code.argcount(), usize::from(receiver.is_some()));
+        if pushed {
+            // As `AnyGen::bind_args`: the receiver first, missing arguments `undefined`.
+            // SAFETY: `st.base` is the pushed frame, above the caller's window; nothing
+            // allocates between the push and these writes.
+            unsafe {
+                st.base.write(object.value());
+                if count != 0 {
+                    let dest = st.base.add(code.param_base());
+                    if let Some(this) = receiver {
+                        dest.write(this);
+                    }
+                    let copied = nargs.min(count - offset);
+                    ptr::copy_nonoverlapping(args, dest.add(offset), copied);
+                    for index in offset + copied..count {
+                        dest.add(index).write(Value::UNDEFINED);
+                    }
+                }
+            }
+        } else {
+            // The native entry below starts the object from its image.
+            let vm = unsafe { VmThread::from_thread(st.th) };
+            // SAFETY: caller contract: the window holds `nargs` values at `args`.
+            let args = if nargs == 0 { &[] } else { unsafe { slice::from_raw_parts(args, nargs) } };
+            object.bind_args(&vm.rt, code.param_base(), count, receiver, args);
+            object.set_slot(&vm.rt, 0, object.value());
+        }
+    }
+    if pushed {
         return Some(Ctl::Next);
     }
     // Stack pressure: use the ordinary checked native entry (and its rejection
