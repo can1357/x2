@@ -884,3 +884,73 @@ fn portable_searches_skip_units_no_match_starts_with() {
         }
     }
 }
+
+/// Warm searches over fixed-width UTF-16 units and code points whose patterns few units can
+/// start run the native matcher at each candidate start, and agree with the interpreter from
+/// every start: folded alternations, markup classes, captures, a lookbehind before the first
+/// unit, a heavily backtracking pattern that exhausts the shared budget, and wide subjects
+/// whose candidates are sparse or absent.
+#[test]
+fn sparse_wide_starts_agree_with_the_interpreter() {
+    let patterns = [
+        r"(?i)https?://|ftp://|www\.", r"[\\`<\[!*_~\n]", r"(?<=a)(b)c", r"(x+x+)+y$", r"(?i)k(e)", r"\[([^\]]*)\]",
+        r"\x{E9}t\x{E9}",
+    ];
+    let subjects = [
+        "Prose with **bold**, a [link](https://example.com) and \u{1F680} emoji,\nwww.x.org FTP://h".to_string(),
+        "\u{212A}elvin KEY ke abc ab bc".to_string(),
+        format!("{}y", "x".repeat(40)),
+        format!("{}yz", "x".repeat(40)),
+        format!("{}https://example.com", "h".repeat(40)),
+        "\u{8a9e}\u{E9}t\u{E9} [a\u{1F600}] www.".to_string(),
+        String::new(),
+    ];
+    for pattern in patterns {
+        let re = compile_with_dialect(pattern, Dialect::JavaScript);
+        for subject in &subjects {
+            let units: Vec<u16> = subject.encode_utf16().collect();
+            let points: Vec<u32> = subject.chars().map(u32::from).collect();
+            for (kind, (input, end)) in [(Input::Ucs2(&units), units.len()), (Input::Ucs4(&points), points.len())].into_iter().enumerate() {
+                for start in 0..=end {
+                    let opts = MatchOptions::default();
+                    let want = re.exec_interp(input, start, end, opts).map(|m| m.captures);
+                    let what = format!("{pattern} on {subject:?} as input {kind} from {start}");
+                    assert_eq!(re.exec(input, start, end, opts).map(|m| m.captures), want, "{what}");
+                    assert_eq!(re.is_match_in(input, start, end, opts), want.is_some(), "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// A view's point and offset maps invert each other at every point boundary, and an offset
+/// between a pair's halves names no point, from either side of the cursor.
+#[test]
+fn wide_view_points_and_offsets_invert() {
+    use regex::input::WideUnits;
+    for subject in ["ab\u{1F600}cd\u{1F680}\u{1F680}e", "\u{1F600}", "x\u{1F600}yz", "plain"] {
+        let units: Vec<u16> = subject.encode_utf16().collect();
+        let points: Vec<u32> = subject.chars().map(u32::from).collect();
+        let first = points.iter().position(|&point| point > 0xFFFF).unwrap_or(points.len());
+        let view = WideUnits::new(&points, units.len(), first, false);
+        let mut offsets = vec![0];
+        for &point in &points {
+            offsets.push(offsets.last().copied().unwrap_or(0) + if point > 0xFFFF { 2 } else { 1 });
+        }
+        for order in [false, true] {
+            let mut indices: Vec<usize> = (0..offsets.len()).collect();
+            if order {
+                indices.reverse();
+            }
+            for point in indices {
+                assert_eq!(view.offset_of(point), offsets[point], "{subject:?} point {point}");
+                assert_eq!(view.point_of(offsets[point]), Some(point), "{subject:?} offset {}", offsets[point]);
+            }
+        }
+        for offset in 0..=units.len() + 1 {
+            if !offsets.contains(&offset) {
+                assert_eq!(view.point_of(offset), None, "{subject:?} offset {offset}");
+            }
+        }
+    }
+}

@@ -389,6 +389,24 @@ pub(super) fn exec(program: &Program, input: Input<'_>, start: usize, sticky: bo
     // `tier`: the shared engine whose tier policy the backtracker below reports its work to.
     let (program, start, tier) = match &program.engine {
         Engine::Regular(compiled) => {
+            // A pattern that matches only BMP characters outside the surrogates, consuming at
+            // least one: its matches over astral text lie between code points, so the search
+            // reads the points in place (natively once warm), from a start on a point, and maps
+            // its positions back to UTF-16 offsets. No copy, in either Unicode mode.
+            if let Input::Wide(wide) = input
+                && compiled.analysis().bmp_closed
+                && compiled.analysis().min_len > 0
+                && let Some(from) = wide.point_of(start)
+            {
+                let points = wide.points();
+                let mut captures = compiled.exec(Input::Ucs4(points), from, points.len(), opts)?.captures;
+                for slot in &mut captures {
+                    if *slot != UNSET {
+                        *slot = wide.offset_of(*slot);
+                    }
+                }
+                return Some(captures);
+            }
             #[cfg(not(target_family = "wasm"))]
             if let Input::Wide(wide) = input
                 && !wide.pairs()

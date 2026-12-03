@@ -42,6 +42,13 @@ pub struct Analysis {
     /// case folding, no class reaching past 255), so a UTF-16, UCS-4 or UTF-8 subject
     /// without any of them has no match either.
     pub required_units: Option<RequiredBytes>,
+    /// Every character any atom of the pattern can match is a BMP character outside the
+    /// surrogates (folded atoms included: no astral or surrogate code point folds to one).
+    /// Over a JS string of astral code points, every match of a pattern that consumes a
+    /// character starts and ends on code point boundaries, and its units are those
+    /// characters: a search may read the code points themselves (`Input::Ucs4`), its
+    /// positions mapped to UTF-16 offsets, in either Unicode mode.
+    pub bmp_closed: bool,
     /// Byte-only solver for a capture-free run between single-byte delimiters.
     pub(crate) delimited: Option<Delimited>,
     /// Resolves an inexact prefilter candidate of a capture-free top-level alternation.
@@ -1017,6 +1024,30 @@ pub fn analyze(hir: &Hir) -> Analysis {
         required_literal,
         required_bytes,
         required_units,
+        bmp_closed: bmp_closed(&hir.root),
+    }
+}
+
+/// [`Analysis::bmp_closed`] of `expr`.
+fn bmp_closed(expr: &Expr) -> bool {
+    const fn bmp(point: u32) -> bool {
+        point < 0xD800 || (point > 0xDFFF && point <= 0xFFFF)
+    }
+    match expr {
+        Expr::Empty | Expr::Fail | Expr::Assert(_) | Expr::BackRef { .. } => true,
+        Expr::Atom(atom) | Expr::RepeatAtom { atom, .. } => match atom {
+            Atom::Char(point) | Atom::CharFold { target: point, .. } => bmp(*point),
+            Atom::Class { set, negated: false, .. } => {
+                set.ranges().iter().all(|&(lo, hi)| bmp(lo) && bmp(hi) && (hi < 0xD800 || lo > 0xDFFF))
+            }
+            _ => false,
+        },
+        Expr::Literal(points) => points.iter().all(|&point| bmp(point)),
+        Expr::Concat(items) | Expr::Alt(items) => items.iter().all(bmp_closed),
+        Expr::Capture { body, .. } | Expr::Atomic(body) | Expr::Repeat { body, .. } | Expr::Look { body, .. } => {
+            bmp_closed(body)
+        }
+        Expr::GroupExists { yes, no, .. } => bmp_closed(yes) && bmp_closed(no),
     }
 }
 

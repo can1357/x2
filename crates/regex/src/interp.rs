@@ -645,7 +645,7 @@ impl Program {
 /// or a unit the mask does not decide (at least 256; at least 128 in UTF-8, where such
 /// bytes belong to wider characters). Every position skipped is a char boundary's unit that
 /// starts no match, so the search finds the same leftmost match.
-fn next_start(input: Input<'_>, at: usize, end: usize, mask: &[u64; 4]) -> usize {
+pub(crate) fn next_start(input: Input<'_>, at: usize, end: usize, mask: &[u64; 4]) -> usize {
     let decided = if matches!(input, Input::Utf8(_)) { 0x80 } else { 0x100 };
     let starts = |unit: u32| unit >= decided || mask[(unit >> 6) as usize] >> (unit & 63) & 1 != 0;
     match input {

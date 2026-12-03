@@ -212,6 +212,55 @@ impl<'a> WideUnits<'a> {
         (at, off)
     }
 
+    /// The code points the view reads.
+    #[must_use]
+    pub const fn points(&self) -> &'a [u32] {
+        self.points
+    }
+
+    /// The index of the point starting at UTF-16 offset `offset` (the point count at the
+    /// length), or `None` for an offset between a pair's halves or past the length.
+    #[must_use]
+    pub fn point_of(&self, offset: usize) -> Option<usize> {
+        if offset < self.first {
+            return Some(offset);
+        }
+        if offset >= self.len {
+            return (offset == self.len).then_some(self.points.len());
+        }
+        let (point, start) = self.locate(offset);
+        (start == offset).then_some(point)
+    }
+
+    /// The UTF-16 offset where point `point` starts (the length for the point count), walked
+    /// from the lookup cursor, which it leaves there.
+    #[must_use]
+    pub fn offset_of(&self, point: usize) -> usize {
+        if point <= self.first {
+            return point;
+        }
+        if point >= self.points.len() {
+            return self.len;
+        }
+        if self.single {
+            return point + 1;
+        }
+        let (mut at, mut off) = self.cursor.get();
+        if point < at && point - self.first < at - point {
+            (at, off) = (self.first, self.first);
+        }
+        while at > point {
+            at -= 1;
+            off -= utf16_width(self.points[at]);
+        }
+        while at < point {
+            off += utf16_width(self.points[at]);
+            at += 1;
+        }
+        self.cursor.set((at, off));
+        off
+    }
+
     /// The code points holding UTF-16 offsets `start..end`: a scan for BMP characters over
     /// them is a scan of those units, without the view's per-unit lookups (an astral point
     /// cut by either end holds no BMP character).

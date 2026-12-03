@@ -82,6 +82,16 @@ thread_local! {
 /// Largest capture register file kept for reuse (in slots).
 const SPARE_CAPTURES_MAX: usize = 256;
 
+/// The most units below 256 a match may begin with for which a wide search runs the native
+/// matcher anchored at each candidate start: past this, candidates in text are frequent
+/// enough that each entry costs more than the matcher's own loop over the starts.
+#[cfg(not(target_family = "wasm"))]
+const SPARSE_STARTS: u32 = 12;
+
+/// Bound the speculation: even a small first-unit set can be dense in this input.
+#[cfg(not(target_family = "wasm"))]
+const SPARSE_ATTEMPTS: usize = 8;
+
 thread_local! {
     /// One capture register file a finished search handed back: the next search on this
     /// thread takes it instead of allocating (a failed search hands its own back).
@@ -919,12 +929,54 @@ impl CompiledRegex {
                 _ => {}
             }
         }
+        #[cfg(not(target_family = "wasm"))]
+        let mut sparse_budget = None;
+        // A wide subject has no byte prefilter. When few units may begin a match, the warm
+        // native matcher tries only those starts, each anchored, as the interpreter does.
+        #[cfg(not(target_family = "wasm"))]
+        if prefilter
+            && !opts.anchored
+            && !opts.fullmatch
+            && !opts.must_advance
+            && opts.budget.is_none()
+            && let Some((mask, width)) = self.sparse_wide_start(input)
+            && self.warmup.ready(true, end - from)
+            && let Some(jit) = self.jit_for_width(width)
+        {
+            let anchored = MatchOptions { anchored: true, ..opts };
+            // One budget for all the starts, as the unanchored run has: a pattern that
+            // backtracks heavily still reaches the memoized matcher below.
+            let mut budget = JIT_DEFAULT_BUDGET;
+            for _ in 0..SPARSE_ATTEMPTS {
+                from = interp::next_start(input, from, end, mask);
+                if end - from < self.analysis.min_len {
+                    return None;
+                }
+                let (status, matched, _, left) =
+                    self.run_jit_counted(jit, input.as_ptr(), from, end, anchored, budget, Vec::new());
+                match status {
+                    JitStatus::Matched => return matched,
+                    // Fixed-width units: the next start is the next unit.
+                    JitStatus::NoMatch if left > 0 => {
+                        budget = left;
+                        from += 1;
+                    }
+                    JitStatus::NoMatch | JitStatus::Bail => {
+                        budget = 0;
+                        break;
+                    }
+                }
+            }
+            sparse_budget = Some(budget);
+        }
         #[cfg(target_family = "wasm")]
         drop(captures); // The portable interpreter owns its register file.
         #[cfg(not(target_family = "wasm"))]
         let mut opts = opts;
         #[cfg(not(target_family = "wasm"))]
-        let budget_limit = if !opts.fullmatch && matches!(self.hir.root,
+        let budget_limit = if let Some(budget) = sparse_budget {
+            budget
+        } else if !opts.fullmatch && matches!(self.hir.root,
             hir::Expr::RepeatAtom { min: 1, max: u32::MAX, greedy: true, .. })
         {
             // For a bare atom+ each missed start costs one test; the first
@@ -934,7 +986,9 @@ impl CompiledRegex {
             i64::MAX
         } else { JIT_DEFAULT_BUDGET };
         #[cfg(not(target_family = "wasm"))]
-        if let Some((status, matched, resume)) = self.jit_slice(input, from, end, opts, captures, budget_limit) {
+        if budget_limit > 0
+            && let Some((status, matched, resume)) = self.jit_slice(input, from, end, opts, captures, budget_limit)
+        {
             match status {
                 JitStatus::Matched | JitStatus::NoMatch => return matched,
                 JitStatus::Bail => {
@@ -962,6 +1016,23 @@ impl CompiledRegex {
         }
     }
 
+    /// The first-unit set of a pattern searched over fixed-width UTF-16 units or code points
+    /// that few units can begin a match with (at most [`SPARSE_STARTS`] of the 256 it
+    /// decides; wider units always may), and the native matcher's width for that input.
+    #[cfg(not(target_family = "wasm"))]
+    fn sparse_wide_start(&self, input: Input<'_>) -> Option<(&[u64; 4], CharWidth)> {
+        let width = match input {
+            Input::Ucs2(_) => CharWidth::Two,
+            Input::Ucs4(_) => CharWidth::Four,
+            _ => return None,
+        };
+        if self.analysis.anchored_start || self.analysis.min_len == 0 {
+            return None;
+        }
+        let mask = self.analysis.start_bytes.as_ref()?;
+        (mask.iter().map(|word| word.count_ones()).sum::<u32>() <= SPARSE_STARTS).then_some((mask, width))
+    }
+
     #[cfg(not(target_family = "wasm"))]
     fn run_jit(
         &self,
@@ -971,8 +1042,24 @@ impl CompiledRegex {
         end: usize,
         opts: MatchOptions,
         budget: i64,
-        mut captures: Vec<usize>,
+        captures: Vec<usize>,
     ) -> (JitStatus, Option<MatchResult>, usize) {
+        let (status, matched, resume, _) = self.run_jit_counted(jit, subject_ptr, start, end, opts, budget, captures);
+        (status, matched, resume)
+    }
+
+    /// [`Self::run_jit`], also returning the budget the run left.
+    #[cfg(not(target_family = "wasm"))]
+    fn run_jit_counted(
+        &self,
+        jit: &JitMatcher,
+        subject_ptr: *const u8,
+        start: usize,
+        end: usize,
+        opts: MatchOptions,
+        budget: i64,
+        mut captures: Vec<usize>,
+    ) -> (JitStatus, Option<MatchResult>, usize, i64) {
         if captures.capacity() == 0 {
             forget_unallocated(core::mem::replace(&mut captures, spare_captures()));
         }
@@ -989,7 +1076,7 @@ impl CompiledRegex {
             flags |= JitContext::FLAG_MUST_ADVANCE;
         }
 
-        let (status, resume_pos, lastindex) = JIT_BT_STACK.with(|cell| {
+        let (status, resume_pos, lastindex, left) = JIT_BT_STACK.with(|cell| {
             let mut stack = cell.borrow_mut();
             if stack.is_empty() {
                 stack.resize(JIT_BT_STACK_WORDS, 0);
@@ -1013,11 +1100,11 @@ impl CompiledRegex {
             // SAFETY: `subject_ptr` covers `0..end` code units of `jit.width`, `captures` has
             // `2 * (self.hir.captures + 1)` slots, and `base..limit` is our valid stack buffer.
             let status = unsafe { jit.execute(&mut ctx) };
-            (status, ctx.resume_pos, ctx.lastindex)
+            (status, ctx.resume_pos, ctx.lastindex, ctx.budget)
         });
         if status != JitStatus::Matched {
             recycle_captures(captures);
-            return (status, None, resume_pos);
+            return (status, None, resume_pos, left);
         }
         let matched = MatchResult {
             start: captures[0],
@@ -1025,7 +1112,7 @@ impl CompiledRegex {
             captures,
             lastindex: (self.hir.track_lastindex && lastindex != 0).then_some(lastindex as usize),
         };
-        (status, Some(matched), resume_pos)
+        (status, Some(matched), resume_pos, left)
     }
 }
 
