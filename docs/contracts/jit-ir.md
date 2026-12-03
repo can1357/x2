@@ -924,7 +924,7 @@ before the call, where a side trace can inline it.
 to the one the recorded step went on at). The frames exist only in the trace, so the step
 makes them real as an exit through the snapshot would (§5.3): the backend writes the value
 entries of every frame and, per frame marker, the four header words (`asm::Asm::step_frames`),
-then calls `vm::dispatch::x2_jit_step_frames(th, pc, innermost base, next, depth)`, which adds
+then calls `exit::x2_jit_step_frames(th, pc, innermost base, next, depth)`, which adds
 the frames to `th.depth`, raises the high-water mark, links the handled-exception entry of each
 inline async body's coroutine (slot 0 of its `GEN` frame) and steps. The recorder first boxes
 wide ints in every frame and makes the coroutine of each inline async body that has none

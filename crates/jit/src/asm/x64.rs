@@ -4392,7 +4392,7 @@ fn step(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
         // next, frames)` after the frames' header words are written (it publishes the pair).
         let pc_addr = frames.code_addr.wrapping_add(4 * pc);
         let next = pc_addr.wrapping_add(4 * u64::from(ins.op2));
-        X64::call(cx, vm::jit_api::x2_jit_step_frames as *const () as usize)?;
+        X64::call(cx, crate::exit::x2_jit_step_frames as *const () as usize)?;
         cx.be.e.load_imm(Gpr::R8, u64::from(frames.depth), true);
         cx.be.e.load_imm(Gpr::RCX, next, true);
         cx.be

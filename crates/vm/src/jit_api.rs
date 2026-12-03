@@ -55,7 +55,7 @@ pub use crate::js_runtime::asyncfn::{
 };
 pub use crate::dispatch::STEP_EXIT;
 #[cfg(not(target_family = "wasm"))]
-pub use crate::dispatch::{RUN_STOP, STEP_ELSEWHERE, jit_resume, x2_jit_step, x2_jit_step_frames};
+pub use crate::dispatch::{RUN_STOP, jit_resume, x2_jit_step};
 /// Guarded JavaScript site actions used by the interpreter and baseline tier.
 pub mod js_cache {
     pub use crate::ops::js_cache::{

@@ -4497,7 +4497,7 @@ impl Engine {
             // (A step in inlined frames that ended at another boundary than the recorded one
             // left them real: the driver goes on there.)
             return match state.gpr[STEP_RESULT_INDEX] {
-                vm::jit_api::STEP_ELSEWHERE => EXIT_CONTINUE,
+                crate::exit::STEP_ELSEWHERE => EXIT_CONTINUE,
                 word => word,
             };
         }
