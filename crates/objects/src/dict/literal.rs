@@ -661,6 +661,8 @@ pub fn share_accessors(rt: &mut Rt, dict: Gc<Dict>, slots: &[usize], info: Value
             twin.key_filter.set(plain.key_filter.get());
             twin.literal_flags.set(plain.literal_flags.get() & INTERNED_KEYS);
             table.embedded().metadata.set(Gc::<Dict>::exact(roots[0]));
+            // Names every receiver's layout (`super::shared_layout_version`).
+            table.keys_version.set(rt.new_type_version());
             table.mode.set(table.mode.get() | MODE_TEMPLATE);
             rt.barrier(table);
             Ok(Some(twin))
@@ -672,6 +674,9 @@ pub fn share_accessors(rt: &mut Rt, dict: Gc<Dict>, slots: &[usize], info: Value
     // The key words, their indices and the count are the same on both templates.
     // SAFETY: an inline dict's owner word; the new owner is a rooted template.
     unsafe { dict.tail().cast::<Value>().write(twin.value(rt)) };
+    // No shape id and no keys version: a guard on either admits only receivers whose
+    // entries are plain data where it expects them, in inline words (a shape) or a private
+    // table (a version). This receiver is neither, and is found by its mode and owner.
     dict.shape.set(0);
     dict.keys_version.set(KEYS_UNCACHEABLE);
     dict.mode.set(MODE_INLINE | super::MODE_METADATA);

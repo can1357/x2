@@ -435,6 +435,27 @@ pub fn metadata_shared(dict: Gc<Dict>) -> bool {
     dict.shares_metadata()
 }
 
+/// The version naming the complete layout of an accessor literal that still shares its
+/// template's descriptors ([`metadata_shared`]): the keys, their entry positions and which
+/// of them are accessors, the same for every receiver of the template. 0 for any other
+/// dict, or when the version counter ran out.
+///
+/// A cache may key what it learned about a *name* on one such receiver by this version and
+/// apply it to another, reading the value through the dict accessors ([`value_at`]). It is
+/// not the receiver's keys version: that stays uncacheable, because an inline receiver
+/// without a shape id has no private table, and every path that pairs a keys version with
+/// loads from `Table` (compiled code above all) would read its owner word as one.
+#[inline]
+pub fn shared_layout_version(dict: Gc<Dict>) -> u32 {
+    // One test of the mode: the name cache asks on every read of an uncacheable dict.
+    const SHARED: u8 = MODE_METADATA | MODE_INLINE;
+    if dict.mode.get() & (SHARED | MODE_DETACHED) != SHARED {
+        return 0;
+    }
+    // SAFETY: an inline dict's owner is its traced template, which starts with its `Dict`.
+    unsafe { (*dict.literal_owner().as_ptr::<Dict>()).keys_version.get() }
+}
+
 /// Gives a receiver sharing its template's descriptor table ([`metadata_shared`]) a table
 /// of its own entries and a private copy of the descriptors, which keep their layout.
 ///

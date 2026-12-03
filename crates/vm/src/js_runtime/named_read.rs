@@ -63,13 +63,23 @@ fn named_own(rt: &mut Rt, map: Gc<Dict>, key: Gc<Str>) -> Option<Option<Value>> 
         }
         return checked_value(rt, map, index.map_or(ABSENT, |i| i as u32));
     }
-    let version = map.keys_version.get();
+    let own = map.keys_version.get();
+    // An accessor literal has no keys version of its own: all receivers of its template
+    // share one layout (`dict::shared_layout_version`), which names the entry as well.
+    let shared = if own == dict::KEYS_UNCACHEABLE { dict::shared_layout_version(map) } else { 0 };
+    let version = if shared != 0 { shared } else { own };
     if version != 0 && version != dict::KEYS_UNCACHEABLE {
         let key = key.value(rt);
         let epoch = rt.heap().collection_count();
         if let Some(cache) = vm_of(rt).interpreter().js_named.get() {
             let entry = cache[slot(key, version)].get();
             if entry.version == version && entry.name == key.to_bits() && entry.epoch == epoch {
+                if shared != 0 && entry.index != ABSENT {
+                    // SAFETY: a receiver of the layout keeps one inline value word for
+                    // each entry of its template, which the version names.
+                    let value = unsafe { dict::inline_value_at(map, entry.index) };
+                    return (!rt.is_lazy_import(value)).then_some(Some(value));
+                }
                 return checked_value(rt, map, entry.index);
             }
         }
@@ -104,7 +114,10 @@ fn fill(rt: &mut Rt, map: Gc<Dict>, key: Gc<Str>, version: u32) -> Option<Option
         None => ABSENT,
     };
     let value = checked_value(rt, map, index)?;
-    let version = dict::keys_version(rt, map);
+    let version = match dict::shared_layout_version(map) {
+        0 => dict::keys_version(rt, map),
+        shared => shared,
+    };
     if version != 0 {
         let epoch = rt.heap().collection_count();
         let cache = vm_of(rt).interpreter().js_named.get_or_init(|| {
