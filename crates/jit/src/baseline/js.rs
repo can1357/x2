@@ -23,6 +23,14 @@ pub(super) struct Site {
     /// Physical entry index paired with `version`, not with the projected shape.
     pub(super) entry: Cell<u32>,
     pub(super) ptr: Cell<*const Value>,
+    /// The shared layout (`dict::shared_layout_owner`, by address) on which the site's name
+    /// was last resolved, 0 before that. The runtime keeps every such layout, so the
+    /// address names it for good.
+    pub(super) layout: Cell<usize>,
+    /// The name's entry on `layout`.
+    pub(super) layout_index: Cell<u32>,
+    /// Whether the name is an accessor on `layout` (1) or data (0).
+    pub(super) layout_accessor: Cell<u32>,
 }
 
 impl Site {
@@ -34,6 +42,9 @@ impl Site {
             version: Cell::new(0),
             entry: Cell::new(0),
             ptr: Cell::new(core::ptr::null()),
+            layout: Cell::new(0),
+            layout_index: Cell::new(0),
+            layout_accessor: Cell::new(0),
         }
     }
 
@@ -63,6 +74,9 @@ impl Slot {
 
     pub(super) const fn helper(self) -> *const () {
         match self {
+            #[cfg(target_arch = "aarch64")]
+            Self::GetProp => get_prop_above as *const (),
+            #[cfg(not(target_arch = "aarch64"))]
             Self::GetProp => get_prop as *const (),
             Self::SetProp => set_prop as *const (),
             Self::GetElem => get_elem as *const (),
@@ -140,6 +154,7 @@ pub(super) unsafe extern "C" fn push_call<const METHOD: bool>(
 }
 
 /// Returns the value of a live guarded attribute, or [`MISS`].
+#[cfg(not(target_arch = "aarch64"))]
 pub(super) unsafe extern "C" fn get_prop(
     th: *mut Thread,
     slot: *const Site,
@@ -147,6 +162,88 @@ pub(super) unsafe extern "C" fn get_prop(
 ) -> u64 {
     // SAFETY: live, exclusive VM and verified attribute site. No guest callbacks here.
     let (rt, slot) = unsafe { (Rt::from_thread(th), &*slot) };
+    if let Some((accessor, word)) = shared_word(rt, slot, object) {
+        // An accessor's getter is the interpreter's to run.
+        return if accessor { MISS } else { word.to_bits() };
+    }
+    cached_read(rt, slot, object)
+}
+
+/// What [`get_prop_above`] answers, in the two result registers: the attribute's value, or
+/// [`MISS`] with `getter` nonzero when the site is to call the getter prepared in its window.
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+pub(super) struct Read {
+    value: u64,
+    getter: u64,
+}
+
+/// As `get_prop` of the other backend, for a site that passes the first window above its
+/// frame at `base` by its code's frame size (null when out of a call word's reach). When
+/// the attribute is an own accessor of an object sharing its layout's descriptors whose
+/// getter (the value word, or the first of a `(getter, setter)` pair) is a JS function a
+/// frame can run (`js_runtime::frame_getter`), writes the function and `this` (`NO_SELF`
+/// for a getter that takes none) as a method call's window there for the site to call. A
+/// plain [`MISS`] leaves everything the frame can see unchanged.
+#[cfg(target_arch = "aarch64")]
+pub(super) unsafe extern "C" fn get_prop_above(
+    th: *mut Thread,
+    slot: *const Site,
+    object: Value,
+    window: *mut Value,
+    base: *mut Value,
+) -> Read {
+    const DECLINED: Read = Read { value: MISS, getter: 0 };
+    // SAFETY: verified attribute site.
+    let site = unsafe { &*slot };
+    let Some((accessor, word)) = resolved_word(site, object) else {
+        // SAFETY: as the caller's.
+        return Read { value: unsafe { unresolved_read(th, slot, object) }, getter: 0 };
+    };
+    if !accessor {
+        return Read { value: word.to_bits(), getter: 0 };
+    }
+    let getter = match Gc::<objects::tuple::Tuple>::exact(word) {
+        Some(pair) if objects::tuple::len(pair) == 2 => objects::tuple::item(pair, 0),
+        _ => word,
+    };
+    let Some(function) = vm::js_runtime::frame_getter(getter) else { return DECLINED };
+    // SAFETY: `base` is the running frame, whose header holds its argument count; the
+    // stack's end bounds the words written here and the frame header the call stub writes
+    // below them (a `NO_SELF` window's frame starts one slot higher).
+    unsafe {
+        // The window is above the frame's registers; arguments past them would reach it.
+        let passed = abi::FrameInfo::from_value(base.offset(abi::INFO_SLOT).read()).nargs();
+        if window.is_null()
+            || base.wrapping_add(passed + abi::FRAME_HEADER_SLOTS).addr() > window.addr()
+            || window.wrapping_add(2).addr() > (*th).stack_end.addr()
+        {
+            return DECLINED;
+        }
+        window.sub(2).write(getter);
+        window.write(if function.code().argcount() == 0 { Value::NO_SELF } else { object });
+    }
+    Read { value: MISS, getter: 1 }
+}
+
+/// [`get_prop_above`] for a receiver the site has no layout for: any other object, or a
+/// shared layout met for the first time, whose data entry is read here (an accessor's
+/// getter runs in the interpreter this once).
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+unsafe fn unresolved_read(th: *mut Thread, slot: *const Site, object: Value) -> u64 {
+    // SAFETY: live, exclusive VM and verified attribute site. No guest callbacks here.
+    let (rt, slot) = unsafe { (Rt::from_thread(th), &*slot) };
+    match shared_word(rt, slot, object) {
+        Some((false, word)) => word.to_bits(),
+        Some((true, _)) => MISS,
+        None => cached_read(rt, slot, object),
+    }
+}
+
+/// The value of a live guarded attribute by the interpreter's caches and the site's own
+/// slot, or [`MISS`].
+fn cached_read(rt: &mut Rt, slot: &Site, object: Value) -> u64 {
     let site = slot.cache();
     let specialised = site.state.counter == vm::quicken::SPECIALISED;
     let mirrored = site.type_version != 0 || site.aux_version != 0;
@@ -174,6 +271,36 @@ pub(super) unsafe extern "C" fn get_prop(
     } else {
         MISS
     }
+}
+
+/// The value word `object` holds for the site's name and whether the name is an accessor
+/// there, when `object` shares its layout's descriptors (an accessor literal, an object
+/// given accessors by `Object.defineProperty`): the layout fixes the entry, which the site
+/// remembers, and no such word is a lazy import. `None` for any other object, a name the
+/// layout lacks, or an accessor without a getter function when first met.
+fn shared_word(rt: &Rt, slot: &Site, object: Value) -> Option<(bool, Value)> {
+    if let Some(resolved) = resolved_word(slot, object) {
+        return Some(resolved);
+    }
+    let owner = dict::shared_layout_owner(Gc::<Dict>::exact(object)?)?;
+    let shared = vm::js_runtime::shared_slot(rt, object, slot.cache().name)?;
+    // The entry first: compiled code reads the site once the layout matches.
+    slot.layout_index.set(shared.index);
+    slot.layout_accessor.set(u32::from(shared.word != vm::js_runtime::SharedWord::Data));
+    slot.layout.set(owner.addr());
+    resolved_word(slot, object)
+}
+
+/// [`shared_word`] when the site remembers `object`'s layout.
+#[inline(always)]
+fn resolved_word(slot: &Site, object: Value) -> Option<(bool, Value)> {
+    let map = Gc::<Dict>::exact(object)?;
+    let owner = dict::shared_layout_owner(map)?;
+    if slot.layout.get() != owner.addr() {
+        return None;
+    }
+    // SAFETY: `owner` names the layout the entry was resolved on.
+    Some((slot.layout_accessor.get() != 0, unsafe { dict::shared_layout_value(map, slot.layout_index.get()) }))
 }
 
 /// Train the native shortcut for a live own data slot.

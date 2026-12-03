@@ -22,3 +22,4 @@ literalPair: between 2309896 setter 510256 redefine 502885 keys 3333333333423333
 literal: between 2309896 setter 1490000 redefine 1355909 keys 3333333333423333
 mixed getters: 348750
 several layouts: 220000 220000
+after a getter: 440000

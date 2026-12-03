@@ -681,7 +681,7 @@ impl AccessPlan {
         let (helper, arg, value, dest) = match op {
             Op::GET_ITEM_K => (super::dict_slot_get as *const (), None, None, Some(ins.a())),
             Op::SET_ITEM_K => (super::dict_slot_set as *const (), Some(Slot(ins.a())), None, None),
-            Op::JS_GET_PROP => (js::get_prop as *const (), None, None, Some(ins.a())),
+            Op::JS_GET_PROP => (js::Slot::GetProp.helper(), None, None, Some(ins.a())),
             Op::JS_SET_PROP => (js::set_prop as *const (), Some(Slot(ins.a())), None, None),
             Op::JS_LOAD_METHOD => (
                 js::load_method as *const (),

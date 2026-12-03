@@ -208,4 +208,26 @@ for (const name of ["defined", "definedPair", "wide", "widePair", "literalPair",
   }
 }
 
+// Reads of absent, data and accessor names of mixed objects after a getter ran in the same
+// frame: a read that finds no getter must not run the one the last read left prepared.
+{
+  const num = value => typeof value === "number" && value === value ? value : typeof value === "string" ? value.length : 3;
+  const objects = [];
+  for (let i = 0; i < 24; i++) {
+    const object = [defined, definedPair, literal, literalPair, wide][i % 5](i);
+    if (i % 7 === 3) Object.defineProperties(object, { k0: { get: scaled, enumerable: true, configurable: true }, k1: { get: total, set: setBase, configurable: true } });
+    if (i % 11 === 5) object.k0 = "plain";
+    objects.push(object);
+  }
+  let sum = 0;
+  for (let round = 0; round < 400; round++) {
+    for (const object of objects) {
+      let first, second;
+      try { first = object.total; second = object.missing; } catch (error) { first = "E"; }
+      sum += num(first) + num(second) + num(object.base) + num(object.extra) + num(object.k0) + num(object.k1) + num(object.absent);
+    }
+  }
+  lines.push(`after a getter: ${sum}`);
+}
+
 console.log(lines.join("\n"));

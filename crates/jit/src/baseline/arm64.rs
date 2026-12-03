@@ -294,6 +294,15 @@ fn imm_sequence(rd: Gpr, value: u64) -> Result<([u32; 4], usize), EmitError> {
     Ok((words.map(|word| word | code), len))
 }
 
+/// Byte offsets of the layout way of a property read's site (`js::shared_word`).
+const JS_SLOT_LAYOUT: i64 = core::mem::offset_of!(js::Site, layout) as i64;
+const JS_SLOT_LAYOUT_INDEX: i64 = core::mem::offset_of!(js::Site, layout_index) as i64;
+const JS_SLOT_LAYOUT_ACCESSOR: i64 = core::mem::offset_of!(js::Site, layout_accessor) as i64;
+/// Byte offset of a compact dict's owner word.
+const DICT_LITERAL_OWNER: i64 = objects::dict::Dict::LITERAL_OWNER_OFFSET as i64;
+/// The mode byte of a receiver sharing its layout's descriptors, its buffer bit set.
+const SHARED_BUFFERED_MODE: u8 = objects::dict::SHARED_ACCESSOR_MODE | objects::dict::MODE_BUFFERED_VALUES;
+
 /// Distance of a tagged high field (`bits >> 47`) from the end of the 17-bit space.
 const fn tag_distance(hi: u64) -> u32 {
     ((1 << 17) - hi) as u32
@@ -301,8 +310,9 @@ const fn tag_distance(hi: u64) -> u32 {
 
 impl Asm {
     /// Projected string slots reload from the receiver; only unique keys versions may
-    /// dereference a cached slot pointer. X1..X4 remain live on a miss.
-    fn js_dict_slot(&mut self, store: bool, shared_load: bool, probe: Label) {
+    /// dereference a cached slot pointer. X1..X4 remain live on a miss: `probe` for a
+    /// receiver the hash read may still answer, `helper` for one only the leaf can.
+    fn js_dict_slot(&mut self, store: bool, shared_load: bool, probe: Label, helper: Label) {
         let (versioned, access) = (self.label(), self.label());
         self.tag(X6, X2);
         self.cmp_tag(X6, DICT_HI);
@@ -325,7 +335,32 @@ impl Asm {
         self.b(Target::Label(access));
         self.bind(versioned);
         self.mem(IntMem::LdrW, X6, X1, JS_SLOT_VERSION);
-        self.cbz(false, W, X6, probe);
+        if shared_load {
+            // A receiver sharing its layout's descriptors has neither a shape nor a version:
+            // its mode byte (with or without the buffer bit) and owner word name the layout
+            // the site resolved a data entry on (`js::shared_word`).
+            let keyed = self.label();
+            self.cbz(true, W, X6, keyed);
+            self.mem(IntMem::Ldrb, X7, X5, DICT_MODE);
+            self.put(a::logical_imm(Logic::Orr, W, X6, X7, u64::from(objects::dict::MODE_BUFFERED_VALUES)));
+            self.put(a::cmp_imm(W, X6, u32::from(SHARED_BUFFERED_MODE), false));
+            self.b_cond(Cond::Ne, probe);
+            self.ldr(X6, X5, DICT_LITERAL_OWNER);
+            self.put(a::logical_imm(Logic::And, X, X6, X6, Value::PAYLOAD_MASK));
+            self.ldr(X8, X1, JS_SLOT_LAYOUT);
+            self.put(a::cmp(X, X6, X8, Shift::Lsl, 0));
+            self.b_cond(Cond::Ne, probe);
+            // An accessor's getter is the helper's to prepare.
+            self.mem(IntMem::LdrW, X8, X1, JS_SLOT_LAYOUT_ACCESSOR);
+            self.cbz(true, W, X8, helper);
+            self.js_values_base(X6, X7, u32::from(objects::dict::MODE_BUFFERED_VALUES));
+            self.mem(IntMem::LdrW, X7, X1, JS_SLOT_LAYOUT_INDEX);
+            self.put(a::add_shifted(AddSub::Add, X, X6, X6, X7, Shift::Lsl, 3));
+            self.b(Target::Label(access));
+            self.bind(keyed);
+        } else {
+            self.cbz(false, W, X6, probe);
+        }
         self.mem(IntMem::LdrW, X7, X5, DICT_KEYS_VERSION);
         self.put(a::cmp(W, X6, X7, Shift::Lsl, 0));
         self.b_cond(Cond::Ne, probe);
@@ -1865,7 +1900,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
         asm.bind(entry);
         let store = matches!(slot, js::Slot::SetProp | js::Slot::SetElem);
         let property = !matches!(slot, js::Slot::GetElem | js::Slot::SetElem);
-        if property { asm.js_dict_slot(store, slot == js::Slot::GetProp, probe); } else { asm.js_array_slot(store, probe); }
+        if property { asm.js_dict_slot(store, slot == js::Slot::GetProp, probe, miss); } else { asm.js_array_slot(store, probe); }
         asm.bind(result);
         if store { asm.imm(X0, NONE); }
         if slot == js::Slot::LoadMethod { asm.js_method_window(miss); }
@@ -3916,7 +3951,19 @@ impl Compiler<'_, '_> {
             self.asm.bind(miss);
             if !site_first { self.asm.imm(X1, plan.site as u64); }
         }
+        // A property read's leaf may prepare a getter's call in the window above this frame.
+        let above = (op == Op::JS_GET_PROP).then(|| self.input.code.framesize() + abi::FRAME_HEADER_SLOTS);
+        let getter = above
+            .and_then(|window| Some((u8::try_from(ins.a()).ok()?, u8::try_from(window).ok()?)))
+            .filter(|&(_, window)| (usize::from(window) + 1) * 8 <= MAX_SLOT_BYTES);
         if let Some(slot) = js::Slot::of(op) {
+            if above.is_some() {
+                match getter {
+                    Some((_, window)) => self.asm.add_const(X3, BASE, i64::from(window) * 8),
+                    None => self.asm.imm(X3, 0),
+                }
+                self.asm.mov(X4, BASE);
+            }
             self.asm.branch(a::bl(0), Target::Far(Far::JsSlot(slot)));
         } else {
             self.asm.mov(X0, TH);
@@ -3924,7 +3971,21 @@ impl Compiler<'_, '_> {
         }
         self.asm.imm(X16, super::MISS);
         self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
-        self.asm.b_cond(Cond::Eq, slow);
+        if let Some((dest, window)) = getter {
+            // A miss with the leaf's second result set (`js::Read`): the getter in the
+            // window runs as a method call through the shared frame stub, its result going
+            // to the read's destination; a frame the stub declines takes `slow`.
+            let value = self.asm.label();
+            self.asm.b_cond(Cond::Ne, value);
+            self.asm.cbz(false, X, X1, slow);
+            self.asm.add_const(X2, KBASE, self.delta(pc + len));
+            self.asm.imm(X3, u64::from(Ins::abc(Op::CALL_METHOD, dest, window, 0).bits()));
+            self.asm.branch_linked(Far::JsCall(true));
+            self.asm.b(Target::Label(slow));
+            self.asm.bind(value);
+        } else {
+            self.asm.b_cond(Cond::Eq, slow);
+        }
         if let Some(dest) = plan.dest {
             self.asm.str(X0, BASE, dest as i64 * 8);
         }
