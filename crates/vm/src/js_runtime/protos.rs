@@ -15,7 +15,7 @@ use objects::{BuiltinType, Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, Typ
 
 use super::array_props;
 use super::callback::{Callback, JsOrder, Pure, Truthy};
-use super::selfhosted::arrays as callback_arrays;
+use super::selfhosted::arrays::{self as callback_arrays, Window};
 use super::native_entry::{V1, V2, V3, callback_sig, value_entry, value_sig};
 use super::symbols::Matcher;
 use super::regexp::{regexp_match, regexp_replace, regexp_search, regexp_split, is_regexp};
@@ -233,9 +233,50 @@ pub fn window_observers(rt: &Rt) -> WindowObservers {
 /// argument of [`can_trace_window`], which must hold); `None` for any other method.
 pub fn window_body(rt: &Rt, def: &MethodDef, array: Value) -> Option<(Value, bool)> {
     if !ARRAY_METHODS.as_ptr_range().contains(&core::ptr::from_ref(def)) { return None; }
-    let window = callback_arrays::Window::of(def.name)?;
+    let window = Window::of(def.name)?;
     if !can_trace_window(rt, array, window.species()) { return None; }
     Some((callback_arrays::window_body(rt, window)?, window.species()))
+}
+
+/// How a trace answers `array.method(callback)` of an intrinsic window method whose
+/// callback's body is [`Pure`], without the call ([`pure_window`]).
+#[derive(Clone, Copy)]
+pub struct PureWindow {
+    /// The method.
+    pub window: Window,
+    /// The parameter the body returns, or -1 for [`Self::constant`].
+    pub argument: i64,
+    /// The literal the body returns; `undefined` for a parameter.
+    pub constant: Value,
+}
+
+/// The [`PureWindow`] of `array.method(callback)` (the intrinsic method `def`), if any.
+///
+/// A trace may answer the call with [`run_pure_window`] when `array` is an exact list with no
+/// holes or own properties, `map` and `filter` have the default species
+/// ([`array_species_proof`]), and `callback` is a JS function with a pure body whose code is
+/// prepared, while no tracing function is set. The trace guards each of these.
+pub fn pure_window(rt: &Rt, def: &MethodDef, array: Value, callback: Value) -> Option<PureWindow> {
+    if !ARRAY_METHODS.as_ptr_range().contains(&core::ptr::from_ref(def)) { return None; }
+    let window = Window::of(def.name)?;
+    Gc::<List>::exact(array).filter(|items| items.header().aux() == 0)?;
+    if window.species() && array_species_proof(rt).is_none() { return None; }
+    let (argument, constant) = match Pure::classify(rt, callback)? {
+        Pure::Constant(value) => (-1, value),
+        Pure::Argument(index) => (i64::try_from(index).ok()?, Value::UNDEFINED),
+    };
+    Some(PureWindow { window, argument, constant })
+}
+
+/// The result of `array.method(callback)` that [`pure_window`] planned (its `window`,
+/// `argument` and `constant`), for the exact list `array` under the trace's guards.
+///
+/// # Errors
+/// `MemoryError` allocating a `map` or `filter` result.
+pub fn run_pure_window(rt: &mut Rt, window: Window, argument: i64, constant: Value, array: Value) -> PyResult<Value> {
+    let items = Gc::<List>::exact(array).expect("the trace guards an exact list");
+    let pure = usize::try_from(argument).map_or(Pure::Constant(constant), Pure::Argument);
+    pure_answer(rt, window, items, pure, array)
 }
 
 /// Whether `ArraySpeciesCreate(items, n)` is `ArrayCreate(n)`: `items` has no own
@@ -1149,8 +1190,8 @@ fn array_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "map");
     default_species_or!(rt, items, args, "map");
     let callback = iteration_callable(rt, args)?;
-    if let Some(result) = filled_map(rt, items, callback, args[0])? {
-        return Ok(result);
+    if let Some(pure) = pure_over(rt, items, callback)? {
+        return pure_answer(rt, Window::Map, items, pure, args[0]);
     }
     let len = list::len(items);
     if let Some(result) = callback_arrays::collect(rt, args, len, false)? {
@@ -1181,20 +1222,49 @@ fn pure_over(rt: &mut Rt, items: Gc<List>, callback: Value) -> PyResult<Option<P
     Pure::of(rt, callback)
 }
 
-/// `map` of an array without holes by a [`Pure`] callback: the results without calls.
-fn filled_map(rt: &mut Rt, items: Gc<List>, callback: Value, array: Value) -> PyResult<Option<Value>> {
-    let Some(pure) = pure_over(rt, items, callback)? else { return Ok(None) };
+/// The result of the iteration method `window` over `items`, an array without holes whose
+/// value is `array`, for a [`Pure`] callback: no element read runs code and nothing is
+/// called. The natives answer here, as do traces ([`run_pure_window`]).
+///
+/// # Errors
+/// `MemoryError` allocating a `map` or `filter` result.
+fn pure_answer(rt: &mut Rt, window: Window, items: Gc<List>, pure: Pure, array: Value) -> PyResult<Value> {
     let len = list::len(items);
-    let out = match pure {
-        Pure::Constant(value) => list::from_fn(rt, len, |_| value)?,
-        // `x => x`: a copy.
-        Pure::Argument(0) => return list::copy_range(rt, items, 0, len).map(Some),
-        Pure::Argument(1) => list::from_fn(rt, len, index_value)?,
-        // `(x, i, array) => array`.
-        Pure::Argument(2) => list::from_fn(rt, len, |_| array)?,
-        Pure::Argument(_) => list::from_fn(rt, len, |_| Value::UNDEFINED)?,
-    };
-    Ok(Some(out.value(rt)))
+    let truthy = Truthy::of(pure);
+    let first = |want, backwards| truthy.first(want, len, backwards, |index| Ok(item(items, index)));
+    Ok(match window {
+        Window::ForEach => Value::UNDEFINED,
+        Window::Some => Value::from_bool(first(true, false)?.is_some()),
+        Window::Every => Value::from_bool(first(false, false)?.is_none()),
+        Window::Find | Window::FindLast => {
+            first(true, window == Window::FindLast)?.map_or(Value::UNDEFINED, |index| item(items, index))
+        }
+        Window::FindIndex | Window::FindLastIndex => {
+            first(true, window == Window::FindLastIndex)?.map_or_else(|| int_value(-1), index_value)
+        }
+        Window::Map => match pure {
+            Pure::Constant(value) => list::from_fn(rt, len, |_| value)?.value(rt),
+            // `x => x`: a copy.
+            Pure::Argument(0) => list::copy_range(rt, items, 0, len)?,
+            Pure::Argument(1) => list::from_fn(rt, len, index_value)?.value(rt),
+            // `(x, i, array) => array`.
+            Pure::Argument(2) => list::from_fn(rt, len, |_| array)?.value(rt),
+            Pure::Argument(_) => list::from_fn(rt, len, |_| Value::UNDEFINED)?.value(rt),
+        },
+        Window::Filter => match truthy {
+            Truthy::Every(true) => list::copy_range(rt, items, 0, len)?,
+            Truthy::Every(false) => list::from_slice(rt, &[])?,
+            Truthy::AfterFirst => list::copy_range(rt, items, len.min(1), len.saturating_sub(1))?,
+            Truthy::Value => {
+                // SAFETY: `js_truthy` runs no code, and allocating does not move the items.
+                let values = unsafe { list::items_slice(&items) };
+                // Counted first, so that the result is allocated once.
+                let count = values.iter().filter(|&&value| js_truthy(value)).count();
+                let mut kept = values.iter().copied().filter(|&value| js_truthy(value));
+                list::from_fn(rt, count, |_| kept.next().expect("a counted element"))?.value(rt)
+            }
+        },
+    })
 }
 
 fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1202,20 +1272,7 @@ fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     default_species_or!(rt, items, args, "filter");
     let callback = iteration_callable(rt, args)?;
     if let Some(pure) = pure_over(rt, items, callback)? {
-        let len = list::len(items);
-        return match Truthy::of(pure) {
-            Truthy::Every(true) => list::copy_range(rt, items, 0, len),
-            Truthy::Every(false) => list::from_slice(rt, &[]),
-            Truthy::AfterFirst => list::copy_range(rt, items, len.min(1), len.saturating_sub(1)),
-            Truthy::Value => {
-                // SAFETY: `js_truthy` runs no code, and allocating does not move the items.
-                let values = unsafe { list::items_slice(&items) };
-                // Counted first, so that the result is allocated once.
-                let count = values.iter().filter(|&&value| js_truthy(value)).count();
-                let mut kept = values.iter().copied().filter(|&value| js_truthy(value));
-                Ok(list::from_fn(rt, count, |_| kept.next().expect("a counted element"))?.value(rt))
-            }
-        };
+        return pure_answer(rt, Window::Filter, items, pure, args[0]);
     }
     let len = list::len(items);
     if let Some(result) = callback_arrays::collect(rt, args, len, true)? {
@@ -1313,9 +1370,8 @@ fn array_reduce_right(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
 fn array_for_each(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "forEach");
     let callback = iteration_callable(rt, args)?;
-    // Neither the reads nor the calls would be observed.
-    if pure_over(rt, items, callback)?.is_some() {
-        return Ok(Value::UNDEFINED);
+    if let Some(pure) = pure_over(rt, items, callback)? {
+        return pure_answer(rt, Window::ForEach, items, pure, args[0]);
     }
     let len = list::len(items);
     if let Some(result) = callback_arrays::foreach(rt, args, len)? {
@@ -1337,23 +1393,24 @@ enum Found {
     At(Option<(usize, Value)>),
 }
 
-fn find_position<const REVERSE: bool>(rt: &mut Rt, args: &[Value], export: &'static str) -> PyResult<Found> {
+fn find_position(rt: &mut Rt, args: &[Value], window: Window) -> PyResult<Found> {
     let Some(items) = super::arguments::array_items(rt, args[0]) else {
-        return super::selfhosted::call(rt, export, args).map(Found::Generic);
+        return super::selfhosted::call(rt, window.method(), args).map(Found::Generic);
     };
     let callback = iteration_callable(rt, args)?;
     if let Some(pure) = pure_over(rt, items, callback)? {
-        let found = Truthy::of(pure).first(true, list::len(items), REVERSE, |index| Ok(item(items, index)))?;
-        return Ok(Found::At(found.map(|index| (index, item(items, index)))));
+        return pure_answer(rt, window, items, pure, args[0]).map(Found::Generic);
     }
     let len = list::len(items);
-    if let Some(result) = callback_arrays::find(rt, args, len, REVERSE, matches!(export, "findIndex" | "findLastIndex"))? {
+    let reverse = matches!(window, Window::FindLast | Window::FindLastIndex);
+    let index = matches!(window, Window::FindIndex | Window::FindLastIndex);
+    if let Some(result) = callback_arrays::find(rt, args, len, reverse, index)? {
         return Ok(Found::Generic(result));
     }
     let callback = Callback::new(rt, callback, arg(args, 2))?;
     abi::rooted(rt, 1, |rt, roots| {
         for offset in 0..len {
-            let index = if REVERSE { len - 1 - offset } else { offset };
+            let index = if reverse { len - 1 - offset } else { offset };
             // Unlike some/every, find-style methods visit absent indices.
             let value = get_item(rt, items, index)?;
             roots.set(0, value);
@@ -1366,62 +1423,63 @@ fn find_position<const REVERSE: bool>(rt: &mut Rt, args: &[Value], export: &'sta
 }
 
 fn array_find(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(match find_position::<false>(rt, args, "find")? {
+    Ok(match find_position(rt, args, Window::Find)? {
         Found::Generic(result) => result,
         Found::At(found) => found.map_or(Value::UNDEFINED, |(_, v)| v),
     })
 }
 
 fn array_find_index(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(match find_position::<false>(rt, args, "findIndex")? {
+    Ok(match find_position(rt, args, Window::FindIndex)? {
         Found::Generic(result) => result,
         Found::At(found) => found.map_or_else(|| int_value(-1), |(i, _)| index_value(i)),
     })
 }
 
 fn array_find_last(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(match find_position::<true>(rt, args, "findLast")? {
+    Ok(match find_position(rt, args, Window::FindLast)? {
         Found::Generic(result) => result,
         Found::At(found) => found.map_or(Value::UNDEFINED, |(_, v)| v),
     })
 }
 
 fn array_find_last_index(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(match find_position::<true>(rt, args, "findLastIndex")? {
+    Ok(match find_position(rt, args, Window::FindLastIndex)? {
         Found::Generic(result) => result,
         Found::At(found) => found.map_or_else(|| int_value(-1), |(i, _)| index_value(i)),
     })
 }
 
 fn array_some(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    array_test::<true>(rt, args, "some")
+    array_test(rt, args, Window::Some)
 }
 
 fn array_every(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    array_test::<false>(rt, args, "every")
+    array_test(rt, args, Window::Every)
 }
 
-/// Finds a present index whose predicate has the requested truth value.
-fn array_test<const MATCH: bool>(rt: &mut Rt, args: &[Value], export: &'static str) -> PyResult<Value> {
-    let items = this_array!(rt, args, export);
+/// `some` or `every`: finds a present index whose predicate has the truth value that ends it.
+fn array_test(rt: &mut Rt, args: &[Value], window: Window) -> PyResult<Value> {
+    let items = this_array!(rt, args, window.method());
     let callback = iteration_callable(rt, args)?;
     if let Some(pure) = pure_over(rt, items, callback)? {
-        let found = Truthy::of(pure).first(MATCH, list::len(items), false, |index| Ok(item(items, index)))?;
-        return Ok(Value::from_bool(if found.is_some() { MATCH } else { !MATCH }));
+        return pure_answer(rt, window, items, pure, args[0]);
     }
+    // `some` stops at a truthy result, `every` at a falsy one.
+    let stop = window == Window::Some;
     let len = list::len(items);
-    if let Some(result) = callback_arrays::test(rt, args, len, MATCH)? {
+    if let Some(result) = callback_arrays::test(rt, args, len, stop)? {
         return Ok(result);
     }
     let callback = Callback::new(rt, callback, arg(args, 2))?;
     for index in 0..len {
         if let Some(value) = present_item(rt, items, index)?
-            && js_truthy(visit(rt, &callback, value, index, args[0])?) == MATCH
+            && js_truthy(visit(rt, &callback, value, index, args[0])?) == stop
         {
-            return Ok(Value::from_bool(MATCH));
+            return Ok(Value::from_bool(stop));
         }
     }
-    Ok(Value::from_bool(!MATCH))
+    Ok(Value::from_bool(!stop))
 }
 
 /// Appends the items of `source` to `out`, flattening nested lists `depth` levels deep.

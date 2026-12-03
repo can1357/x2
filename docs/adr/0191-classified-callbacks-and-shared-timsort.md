@@ -61,7 +61,10 @@ arguments with a `memmove` call.
   `filter` keeps the elements whose results are truthy, and `some`/`every`/`find*` answer from
   `callback::Truthy`, as do the typed-array scans; `forEach` returns at once; typed `map`
   converts a literal once and fills, or copies the elements (`typed_array::store_pure`).
-  `flatMap` runs no kernel for such a callback.
+  `flatMap` runs no kernel for such a callback. A trace answers the window methods over an
+  array longer than a window body the same way (`protos::pure_window`): guards, then one
+  helper call on the array (none for `forEach`), so the closure the call would take stays
+  sunk.
 - `run_match` is never inlined, `leave` returns `ENTRY` and `PY` frames without a stack frame
   (the generator and continuation returns moved to a cold `leave_slow`), `push_entry` stores
   up to four arguments directly, and the timsort's one-item moves skip `memmove`.

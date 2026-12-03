@@ -19,6 +19,8 @@ static WINDOWS: StateKey = StateKey::new("js.array_window_bodies");
 /// as the bytecode of its window body (`findIn` … `filterIn` in `callback-array.ts`), so the
 /// trace inlines the loop and the callback instead of calling the native.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(i64)]
+#[expect(missing_docs, reason = "each variant is the method it names")]
 pub enum Window { Find, FindIndex, FindLast, FindLastIndex, Some, Every, ForEach, Map, Filter }
 
 impl Window {
@@ -32,7 +34,8 @@ impl Window {
         Self::ALL.into_iter().find(|window| window.method() == name)
     }
 
-    const fn method(self) -> &'static str {
+    /// The method's name, which is also its generic algorithm's export.
+    pub(in crate::js_runtime) const fn method(self) -> &'static str {
         match self {
             Self::Find => "find",
             Self::FindIndex => "findIndex",

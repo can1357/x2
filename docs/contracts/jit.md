@@ -2283,6 +2283,16 @@ normally, including its reads, writes and abrupt completion. On an interior exit
 ordinary frame and the visited element recover the exact remaining work even if the
 callback changed the array.
 
+The same calls with a callback whose whole body returns a literal or one of its
+arguments (`js_runtime::pure_window`: `() => 0`, `x => x`, `(_, i) => i`), with or
+without a `thisArg`, run neither the callback nor a window body, whatever the array's
+length: the trace guards the resolved native, the callback's code, an array without
+holes or own properties, the default species for `map` and `filter` (as above) and no
+tracing function, then answers `forEach` with `undefined` and the others with one
+`js_pure_window` call on the array alone, so a callback the trace made stays sunk. On an
+array of at most `WINDOW_MAX` items the window body is recorded instead, except for
+`forEach`: it inlines to less than that helper call.
+
 After two trial invocations the runtime looks for a live closed kernel loop containing
 an inlined frame for the callback; a bridge or an unrelated loop does not count.
 Existing slow/fast trace-entry counters detect repeated returns to the dispatcher.

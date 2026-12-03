@@ -32,6 +32,7 @@ use crate::call::RepeatedJsCall;
 use crate::cell::ClosureCell;
 use crate::code::Code;
 use crate::function::Function;
+use crate::state::VmThread;
 
 /// The code flags a callback body evaluated natively may carry: a synchronous,
 /// non-generator JS function whose receiver the body never reads.
@@ -234,19 +235,28 @@ impl Pure {
     /// # Errors
     /// `MemoryError` while preparing the code.
     pub(super) fn of(rt: &mut Rt, callback: Value) -> PyResult<Option<Self>> {
-        let Some(function) = Gc::<Function>::exact(callback) else { return Ok(None) };
+        if let Some(function) = Gc::<Function>::exact(callback) {
+            crate::code::prepare_rt(rt, function.code())?;
+        }
+        Ok(Self::classify(rt, callback))
+    }
+
+    /// [`Self::of`] without preparing: `None` for code not prepared yet. A trace recorder
+    /// classifies this way the callback the interpreter already classified.
+    pub(super) fn classify(rt: &Rt, callback: Value) -> Option<Self> {
+        let function = Gc::<Function>::exact(callback)?;
         let code = function.code();
-        crate::code::prepare_rt(rt, code)?;
         // The length first: most callbacks are longer.
         let (enter, ret, load) = if let Some([enter, ret]) = code.short_body() {
             (enter, ret, None)
         } else if let Some([enter, load, ret]) = code.short_body() {
             (enter, ret, Some(load))
         } else {
-            return Ok(None);
+            return None;
         };
-        if !plain_body_flags(code) || vm_of(rt).local.trace.active() {
-            return Ok(None);
+        // SAFETY: builtins and the recorder run on this VM thread; this read cannot re-enter it.
+        if !plain_body_flags(code) || unsafe { VmThread::from_rt_ref(rt) }.local.trace.active() {
+            return None;
         }
         let param = first_param(code);
         let returned = match load {
@@ -257,9 +267,9 @@ impl Pure {
             }
         };
         if enter.op() != Some(Op::ENTER) || ret.op() != Some(Op::RETURN) || !returned {
-            return Ok(None);
+            return None;
         }
-        let Some(load) = load else { return Ok(Some(Self::Argument(ret.a() - param))) };
+        let Some(load) = load else { return Some(Self::Argument(ret.a() - param)) };
         // What the `ops::moves` handlers load.
         let value = match load.op() {
             Some(Op::LOAD_SMALLINT) => Value::int(load.sd() as i64),
@@ -267,7 +277,7 @@ impl Pure {
             Some(Op::LOAD_BOOL) => Some(Value::from_bool(load.d() != 0)),
             _ => code.consts().get(load.d()).copied(),
         };
-        Ok(value.map(Self::Constant))
+        value.map(Self::Constant)
     }
 
     /// The body's result for the arguments `args`: `undefined` for a parameter not passed.

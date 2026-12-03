@@ -52,6 +52,26 @@ fn filter_appends_accepted_values_without_recording_growth_in_the_loop() {
     }
 }
 
+/// Window methods whose callbacks have pure bodies, over an array longer than a window body:
+/// the loop trace answers them through `js_pure_window` (`forEach` with guards alone), never
+/// calls the native method, and keeps every closure made for the calls sunk.
+#[test]
+fn pure_callbacks_are_answered_in_traces_without_calls_or_closures() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/js_array_callbacks/pure_windows.js");
+    let flags = ["--jit=on", "--baseline=off", "--jit-hotloop=4", "--jit-dump=asm"];
+    let out = Command::new(support::x2()).args(flags).arg(script).output().expect("run x2");
+    assert!(out.status.success(), "{flags:?}: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.lines().any(|line| line == "pure windows 42800"));
+    let trace = stdout.split("=== trace ")
+        .find(|block| block.lines().next().is_some_and(|header| header.contains(" loop at run ")))
+        .expect("a loop trace of `run`");
+    assert!(trace.contains("call:js_pure_window"), "no pure answer:\n{trace}");
+    assert!(!trace.contains("call:js_receiver_call"), "a native method was called:\n{trace}");
+    assert!(trace.lines().filter(|line| line.contains(" NEWFUNC ")).all(|line| line.ends_with("@sink")),
+        "a closure was made:\n{trace}");
+}
+
 /// A singleton filter runs the guest predicate, with ordinary callback
 /// arguments and `this`, inside the caller's trace. Guards precede side effects.
 #[test]
