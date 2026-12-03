@@ -1759,7 +1759,11 @@ const fn small(value: i64) -> Value {
 }
 
 fn int_field(rt: &Rt, handle: Value, field: u32) -> i64 {
-    let value = instance::field(rt, handle, field);
+    // A handle's header caches its field count: no layout is consulted.
+    let value = match instance::cached_fields(handle) {
+        Some(fields) => fields.get(field as usize),
+        None => instance::field(rt, handle, field),
+    };
     if value.is_int() { value.as_int() } else { 0 }
 }
 
@@ -1768,7 +1772,10 @@ fn flags(rt: &Rt, handle: Value) -> i64 {
 }
 
 fn set_flags(rt: &Rt, handle: Value, value: i64) {
-    instance::set_field(rt, handle, H_FLAGS, small(value));
+    match instance::cached_fields(handle) {
+        Some(fields) => fields.set(rt, H_FLAGS as usize, small(value)),
+        None => instance::set_field(rt, handle, H_FLAGS, small(value)),
+    }
 }
 
 /// The delay of a timeout handle.
@@ -1877,7 +1884,7 @@ fn schedule_timer(vm: &mut VmThread, hv: Value, handle: Value, deadline: Instant
     compact(&vm.rt, h);
     h.timers.borrow_mut().push(TimerEntry { deadline, seq, handle });
     barrier(&vm.rt, hv);
-    if vm.state(&JS_HOST_KEY) == hv {
+    if bound(vm) == hv {
         arm_if_running(vm, hv)?;
     }
     Ok(())
@@ -1887,22 +1894,28 @@ fn schedule_timer(vm: &mut VmThread, hv: Value, handle: Value, deadline: Instant
 fn new_handle(vm: &mut VmThread, key: &'static TypeKey, callback: Value, args: &[Value], delay: f64, f: i64) -> PyResult<(Value, Value)> {
     let hv = host_value(vm)?;
     let ty = registered(&mut vm.rt, key)?;
-    let handle = instance::new(&mut vm.rt, ty)?;
     let args = tuple::from_slice(&mut vm.rt, args)?;
     let h = host_ref(&hv);
     let id = h.next_id.get() + 1;
     h.next_id.set(id);
-    let rt = &vm.rt;
-    instance::set_field(rt, handle, H_ID, small(id));
-    instance::set_field(rt, handle, H_CALLBACK, callback);
-    instance::set_field(rt, handle, H_ARGS, args);
-    instance::set_field(rt, handle, H_DELAY, Value::from_f64(delay));
-    instance::set_field(rt, handle, H_SEQ, small(0));
-    instance::set_field(rt, handle, H_HOST, hv);
-    if f & IMMEDIATE == 0 {
-        instance::set_field(rt, handle, H_FRAME, h.slot(S_ASYNC_FRAME));
-    }
-    set_flags(rt, handle, f | REFED);
+    let frame = if f & IMMEDIATE == 0 { h.slot(S_ASYNC_FRAME) } else { Value::UNBOUND };
+    // In `H_*` order. The caller's window keeps `callback` alive and the host `frame`; the
+    // fresh argument tuple needs a root across the handle's allocation.
+    let fields: [Value; HANDLE_FIELDS as usize] = [
+        small(id),
+        callback,
+        args,
+        Value::from_f64(delay),
+        small(f | REFED),
+        small(0),
+        hv,
+        frame,
+        Value::UNBOUND,
+    ];
+    let handle = abi::rooted(&mut vm.rt, 1, |rt, roots| {
+        roots.set(0, args);
+        instance::new_with_fields(rt, ty, fields)
+    })?;
     Ok((hv, handle))
 }
 
@@ -2516,7 +2529,7 @@ const QUEUE_MICROTASK: MethodDef = MethodDef::method(
 );
 
 static GLOBAL_FUNCTIONS: &[MethodDef] = &[
-    function("setTimeout", set_timeout).with_trace(trace_set_timeout),
+    function("setTimeout", set_timeout).with_trace(trace_set_timeout).with_probe(probe_set_timeout),
     function("setInterval", set_interval),
     // Leaves: clearing a timer rewrites its handle's flags and the host's counters.
     function("clearTimeout", clear_timer).as_leaf(TIMER_CLEAR),
@@ -2693,16 +2706,19 @@ fn set_timeout(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     timer_global(rt, args, false)
 }
 
-/// `setTimeout(callback, delay?)` from a trace when it runs no guest code: the delay is a
-/// number (no `valueOf`), there are no extra arguments, and no asyncio loop is running
-/// (arming one calls its `call_later`).
-fn trace_set_timeout(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+/// Whether `setTimeout(callback, delay?)` runs no guest code: the delay is a number (no
+/// `valueOf`), there are no extra arguments, and no asyncio loop is running (arming one
+/// calls its `call_later`).
+fn probe_set_timeout(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> bool {
     let delay = arg(args, 1);
-    let quiet = names.is_none()
+    names.is_none()
         && args.len() <= 2
         && (delay.is_undefined() || delay.is_int() || delay.is_float())
-        && running_loop(vm_of(rt)).is_none();
-    quiet.then(|| set_timeout(rt, this, args))
+        && running_loop(vm_of(rt)).is_none()
+}
+
+fn trace_set_timeout(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    probe_set_timeout(rt, this, args, names).then(|| set_timeout(rt, this, args))
 }
 
 fn set_interval(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
