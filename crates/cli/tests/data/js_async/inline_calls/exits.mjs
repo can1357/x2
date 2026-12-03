@@ -38,6 +38,16 @@ class K {
     return r + "!" + (await plain(1)) + (await this.pub(2, 3, 4));
   }
   async pub(a, b) { return a + b; }
+  // An exit with a wide int and a sunk object live in bodies whose coroutines the trace
+  // had not made.
+  async #wide(i, flip) {
+    const w = ((i % 30) + 1) * 140737488355328;
+    const o = { a: i, w };
+    if (flip) return String(o.a + o.w);
+    return o.w - w + i;
+  }
+  async #wmid(i, flip) { const v = await this.#wide(i, flip); return flip ? v + "#" : v; }
+  wrun(i, flip) { return this.#wmid(i, flip); }
   run(x, mode) { return this.#top(x, mode); }
 }
 const k = new K();
@@ -59,7 +69,14 @@ async function driver() {
   for (let round = 0; round < 120; round++) {
     const rs = await Promise.all(burst(round));
     if (round % 29 === 0 || round > 116) out.push(rs.join(","));
+    const ws = await Promise.all(wburst(round));
+    if (round % 41 === 0 || round > 117) out.push(ws.join(","));
   }
+}
+function wburst(round) {
+  const ps = [];
+  for (let j = 0; j < 30; j++) ps.push(k.wrun(j + round, round > 80 && j % 6 === 1));
+  return ps;
 }
 function burst(round) {
   const ps = [];
