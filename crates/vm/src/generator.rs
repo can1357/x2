@@ -948,18 +948,25 @@ pub fn alloc(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<Any
         // SAFETY: resumable objects are created only on the runtime a `VmThread` embeds.
         let vm = unsafe { VmThread::from_rt(rt) };
         let depth = vm.coroutine_origin_depth() as usize;
-        if depth > 0 {
-            let origin = coroutine_origin(vm, depth)?;
-            return rooted(&mut vm.rt, 1, |rt, slots| {
-                slots.set(0, origin);
-                let object = alloc_object(rt, kind, function)?;
-                rt.barrier_object(object.header_ptr());
-                object.origin_or_js_dict.set(slots[0]);
-                Ok(object)
-            });
+        if unlikely(depth > 0) {
+            return alloc_with_origin(vm, function, depth);
         }
     }
     alloc_object(rt, kind, function)
+}
+
+/// [`alloc`] of a coroutine while origin tracking is on.
+#[cold]
+#[inline(never)]
+fn alloc_with_origin(vm: &mut VmThread, function: Gc<Function>, depth: usize) -> PyResult<AnyGen> {
+    let origin = coroutine_origin(vm, depth)?;
+    rooted(&mut vm.rt, 1, |rt, slots| {
+        slots.set(0, origin);
+        let object = alloc_object(rt, GenKind::Coroutine, function)?;
+        rt.barrier_object(object.header_ptr());
+        object.origin_or_js_dict.set(slots[0]);
+        Ok(object)
+    })
 }
 
 /// CPython's `compute_cr_origin`: `(co_filename, line, co_name)` of up to `depth` Python
@@ -989,22 +996,84 @@ fn coroutine_origin(vm: &mut VmThread, depth: usize) -> PyResult<Value> {
     })
 }
 
-/// [`alloc`] without the origin.
-fn alloc_object(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<AnyGen> {
-    let code = function.code();
+/// What [`alloc`] needs of a code object, found once and kept with the code
+/// ([`Code::gen_plan`]): where its resumable objects are allocated and how large their
+/// images are.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GenPlan {
+    /// The family's type (a builtin, never collected).
+    ty: NonNull<abi::OpaqueType>,
+    site: gc::AllocSite,
+    /// Image slots.
+    capacity: u32,
+}
+
+/// The size, type and, for a small object of a plain type, plan of `kind` objects running
+/// `code`; the plan is cached on the code.
+fn plan(rt: &mut Rt, kind: GenKind, code: Gc<Code>) -> PyResult<(usize, Gc<Type>, Option<GenPlan>)> {
     let nslots = code.framesize();
-    let Ok(count) = u32::try_from(nslots) else {
+    if u32::try_from(nslots).is_err() {
         return Err(rt.raise(Exc::SystemError, "generator frame too large"));
-    };
+    }
     let capacity = if kind == GenKind::Coroutine && code.has_flags(CodeFlags::JS) {
         code.async_image_slots()
     } else {
         nslots
     };
-    let size = size_of::<GenCore>() + capacity * size_of::<Value>();
     let ty = rt.ty(kind.builtin());
-    // SAFETY: the core is zeroed below before anything can allocate; with `image_top` 0
-    // the trace reads only the core, and the size reads `nslots`, set right after.
+    // A type with trailing fields or `__del__` needs the generic allocator's finish.
+    let plain = objects::instance::trailing_fields(ty.layout()) == 0
+        && !ty.has_flags(objects::TypeFlags::HAS_FINALIZER);
+    let family = match kind {
+        GenKind::Generator => ObjKind::Generator,
+        GenKind::Coroutine => ObjKind::Coroutine,
+        GenKind::AsyncGenerator => ObjKind::AsyncGenerator,
+    };
+    let plan = rt
+        .heap()
+        .alloc_site(family, content_size(capacity))
+        .filter(|_| plain)
+        .map(|site| GenPlan { ty: ty.header_ptr().cast(), site, capacity: capacity as u32 });
+    if let Some(plan) = plan {
+        code.cache_gen_plan(plan);
+    }
+    Ok((capacity, ty, plan))
+}
+
+/// Content size of an object whose inline image holds `capacity` slots.
+const fn content_size(capacity: usize) -> usize {
+    size_of::<GenCore>() + capacity * size_of::<Value>()
+}
+
+/// [`alloc`] without the origin: a granted slot of the plan cached on the code, then each
+/// core field written once. Everything else (no plan yet, a large object, an empty grant)
+/// leaves through [`alloc_object_slow`], so this path makes no call that returns here.
+#[inline(always)]
+fn alloc_object(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<AnyGen> {
+    let code = function.code();
+    if let Some(plan) = code.gen_plan()
+        // SAFETY: the plan's site is this heap's for the family and size (`plan`); `init_core`
+        // writes every core field before anything can allocate; with `image_top` 0 the trace
+        // reads only the core, and the size reads `image_capacity`.
+        && let Some(header) = unsafe { rt.heap_mut().try_alloc_uninit_at(plan.site, plan.ty.as_ptr()) }
+    {
+        // SAFETY: a fresh object of the plan's size.
+        let object = unsafe { init_core(header, kind, function, code, plan.capacity as usize) };
+        if kind == GenKind::Coroutine && object.flags() & JS_BODY == 0 {
+            return registered(rt, object);
+        }
+        return Ok(object);
+    }
+    alloc_object_slow(rt, kind, function)
+}
+
+/// [`alloc_object`] through the generic allocator, which refills grants and collects.
+#[inline(never)]
+fn alloc_object_slow(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<AnyGen> {
+    let code = function.code();
+    let (capacity, ty, _) = plan(rt, kind, code)?;
+    let size = content_size(capacity);
+    // SAFETY: as in `alloc_object`.
     let header = unsafe {
         match kind {
             GenKind::Generator => rt.alloc_uninit::<Generator>(ty, size)?.header_ptr(),
@@ -1012,43 +1081,66 @@ fn alloc_object(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<
             GenKind::AsyncGenerator => rt.alloc_uninit::<AsyncGenerator>(ty, size)?.header_ptr(),
         }
     };
-    // SAFETY: the allocation spans `size >= size_of::<GenCore>()` bytes; the bytes after the
-    // header are the core's fields, for which all-zero is a valid `Created` state.
-    unsafe {
-        header
-            .cast::<u8>()
-            .add(size_of::<GcHeader>())
-            .write_bytes(0, size_of::<GenCore>() - size_of::<GcHeader>());
-    }
-    let object = AnyGen {
-        core: header.cast(),
-        kind,
-    };
-    // Nothing below allocates: the object is complete before anything can trace it again.
-    object.nslots.set(count);
-    object.image_capacity.set(capacity as u32);
-    object.image_top.set(0);
-    object.func.set(Value::heap(Kind::Func, function.as_ptr()));
-    object.name.set(function.field(FunctionField::Name));
-    object.qualname.set(function.field(FunctionField::QualName));
-    object.finalizer.set(Value::NONE);
-    object.frame.set(if capacity == nslots { Value::NONE } else { Value::MISSING });
-    object.origin_or_js_dict.set(Value::NONE);
-    object.auxiliary.set(ptr::null_mut());
-    object.spilled.set(false);
-    object.exc.clear();
-    object.exc.set_owner(object.header_ptr());
-    object.send_slot.set(NO_SEND_SLOT);
-    object.state.set(GenState::Created);
-    if code.has_flags(CodeFlags::JS) {
-        object.flags.set(JS_BODY);
-    }
-    if kind == GenKind::Coroutine && !code.has_flags(CodeFlags::JS) {
-        // An unstarted Python coroutine warns when it dies. JS bodies have no finalization
-        // ([`finalize`]), so they never register.
-        register_finalizer(rt, object);
+    // SAFETY: a fresh object of that size.
+    let object = unsafe { init_core(header, kind, function, code, capacity) };
+    if kind == GenKind::Coroutine {
+        return registered(rt, object);
     }
     Ok(object)
+}
+
+/// An unstarted Python coroutine warns when it dies, so it is registered for finalization.
+/// JS bodies have no finalization ([`finalize`]) and never register.
+#[inline(never)]
+fn registered(rt: &mut Rt, object: AnyGen) -> PyResult<AnyGen> {
+    register_finalizer(rt, object);
+    Ok(object)
+}
+
+/// Writes every field of the core of the fresh object at `header`, a `Created` `kind`
+/// object of `function` (whose code is `code`) with an empty image of `capacity` slots.
+/// Allocates nothing: the object is complete before anything can trace it.
+///
+/// # Safety
+/// `header` is a new allocation of [`content_size`]`(capacity)` bytes with its header
+/// written, of the family of `kind`.
+#[inline(always)]
+unsafe fn init_core(
+    header: NonNull<GcHeader>,
+    kind: GenKind,
+    function: Gc<Function>,
+    code: Gc<Code>,
+    capacity: usize,
+) -> AnyGen {
+    let nslots = code.framesize();
+    let js = code.has_flags(CodeFlags::JS);
+    let core = header.cast::<GenCore>().as_ptr();
+    // SAFETY: caller contract: the core lies inside the allocation; each field is written
+    // exactly once, in place.
+    unsafe {
+        (&raw mut (*core).state).write(Cell::new(GenState::Created));
+        (&raw mut (*core).spilled).write(Cell::new(false));
+        (&raw mut (*core).flags).write(Cell::new(if js { JS_BODY } else { 0 }));
+        (&raw mut (*core).pc).write(Cell::new(0));
+        (&raw mut (*core).yield_pc).write(Cell::new(0));
+        (&raw mut (*core).send_slot).write(Cell::new(NO_SEND_SLOT));
+        (&raw mut (*core).nslots).write(Cell::new(nslots as u32));
+        (&raw mut (*core).image_top).write(Cell::new(0));
+        (&raw mut (*core).image_capacity).write(Cell::new(capacity as u32));
+        (&raw mut (*core).func).write(Cell::new(Value::heap(Kind::Func, function.as_ptr())));
+        (&raw mut (*core).name).write(Cell::new(function.field(FunctionField::Name)));
+        (&raw mut (*core).qualname).write(Cell::new(function.field(FunctionField::QualName)));
+        (&raw mut (*core).finalizer).write(Cell::new(Value::NONE));
+        (&raw mut (*core).frame)
+            .write(Cell::new(if capacity == nslots { Value::NONE } else { Value::MISSING }));
+        (&raw mut (*core).origin_or_js_dict).write(Cell::new(Value::NONE));
+        (&raw mut (*core).auxiliary).write(Cell::new(ptr::null_mut()));
+        (&raw mut (*core).exc).write(ExcEntry::owned(header));
+    }
+    AnyGen {
+        core: header.cast(),
+        kind,
+    }
 }
 
 /// Registers `object` for finalization as a suspension does when it must be.

@@ -57,7 +57,8 @@ pub use error::{HeapError, VerifyError};
 #[cfg(debug_assertions)]
 pub use heap::ConservativeHit;
 pub use heap::{
-    AllocObserver, CollectionKind, CollectionLog, CollectionRecord, Heap, HeapConfig, HeapStats,
+    AllocObserver, AllocSite, CollectionKind, CollectionLog, CollectionRecord, Heap, HeapConfig,
+    HeapStats,
     HeapUsage, Liveness, PAUSE_BUCKETS, RootSource, Roots, Stress, UnpublishedAllocation,
     ValueStack,
 };

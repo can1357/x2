@@ -834,6 +834,10 @@ struct Analyses {
     tops: OnceCell<Option<Vec<u16>>>,
     /// Largest live prefix observed at a JS coroutine suspension.
     async_image_slots: Cell<usize>,
+    /// The allocation plan of this code's resumable objects (`generator::alloc`): `None`
+    /// until computed, and again once [`Code::note_async_image_slots`] changes what it
+    /// depends on.
+    gen_plan: Cell<Option<crate::generator::GenPlan>>,
     /// The collector sets ([`Code::collector_temporaries_at`]), for the collector.
     collector: OnceCell<Option<LiveSets>>,
     /// Fixed-slot collector/snapshot mask for eligible JS functions. Don't reserve a full
@@ -862,6 +866,7 @@ impl Default for Analyses {
         Self {
             tops: OnceCell::new(),
             async_image_slots: Cell::new(0),
+            gen_plan: Cell::new(None),
             collector: OnceCell::new(),
             js_locals: OnceCell::new(),
             live: OnceCell::new(),
@@ -1955,8 +1960,28 @@ impl Code {
 
     /// Avoid the same spill on subsequent calls of this function.
     pub(crate) fn note_async_image_slots(&self, live: usize) {
-        let known = &self.analyses().async_image_slots;
-        known.set(known.get().max(live));
+        let analyses = self.analyses();
+        analyses.async_image_slots.set(analyses.async_image_slots.get().max(live));
+        analyses.gen_plan.set(None);
+    }
+
+    /// The cached allocation plan of this code's resumable objects.
+    #[inline(always)]
+    pub(crate) const fn gen_plan(&self) -> Option<crate::generator::GenPlan> {
+        // SAFETY: a non-null `analyses` is this code's live box.
+        match unsafe { self.analyses.get().as_ref() } {
+            Some(analyses) => analyses.gen_plan.get(),
+            None => None,
+        }
+    }
+
+    /// Caches `plan` when nothing but [`Self::note_async_image_slots`] can still change
+    /// what it was computed from: prepared code keeps its frame size, flags and parameter
+    /// prefix.
+    pub(crate) fn cache_gen_plan(&self, plan: crate::generator::GenPlan) {
+        if self.is_prepared() {
+            self.analyses().gen_plan.set(Some(plan));
+        }
     }
 
     /// [`Self::live_top`] for a code pointer, or `None` when `pc` is not inside this code's

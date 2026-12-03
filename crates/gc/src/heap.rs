@@ -91,6 +91,20 @@ pub const PAUSE_BUCKETS: usize = 32;
 #[cfg(not(target_os = "emscripten"))]
 const GROWN_RESERVE: usize = 8;
 
+/// The cursor small objects of one kind and size come from ([`Heap::alloc_site`]), with
+/// what their header needs.
+#[derive(Clone, Copy, Debug)]
+pub struct AllocSite {
+    /// Byte offset of the cursor in its heap.
+    cursor: u32,
+    /// Slot size of the class.
+    bytes: u16,
+    /// The header's `layout`: the class index.
+    layout: u8,
+    release: Release,
+    kind: ObjKind,
+}
+
 /// Maximum size of one contiguous refill grant, in slots.
 const MAX_RUN_SLOTS: usize = 512;
 
@@ -864,6 +878,41 @@ impl Heap {
     ) -> Result<NonNull<GcHeader>, HeapError> {
         let release = self.kinds.release_of(kind);
         self.allocate(kind, ty, size, Payload::Uninitialised, release)
+    }
+
+    /// Where small `kind` objects of `size` bytes are allocated, for a caller that makes
+    /// many of them ([`Self::try_alloc_uninit_at`]); `None` for a large object.
+    pub fn alloc_site(&self, kind: ObjKind, size: usize) -> Option<AllocSite> {
+        let class = SizeClass::for_size(size)?;
+        let release = self.kinds.release_of(kind);
+        let cursor = &raw const self.cursors[release.index()][class.index()];
+        let offset = cursor.addr() - ptr::from_ref(self).addr();
+        Some(AllocSite {
+            cursor: u32::try_from(offset).ok()?,
+            bytes: class.bytes() as u16,
+            layout: class.layout() as u8,
+            release,
+            kind,
+        })
+    }
+
+    /// [`Self::try_alloc_granted`] at a site found once, without the size-class and
+    /// release-policy lookups and without clearing the payload: only the header is written.
+    /// A miss changes nothing; the caller then takes [`Self::alloc_uninit`].
+    ///
+    /// # Safety
+    /// `site` is this heap's [`Self::alloc_site`] for the object's kind and size; then as
+    /// [`Self::alloc_uninit`].
+    #[inline(always)]
+    pub unsafe fn try_alloc_uninit_at(
+        &mut self,
+        site: AllocSite,
+        ty: *mut OpaqueType,
+    ) -> Option<NonNull<GcHeader>> {
+        // SAFETY: the byte offset of one of this heap's cursors (`alloc_site`).
+        let cursor = unsafe { &mut *ptr::from_mut(self).byte_add(site.cursor as usize).cast::<Cursor>() };
+        let slot = cursor.take(usize::from(site.bytes), site.release)?;
+        Some(Self::write_header(slot, site.kind, ty, u16::from(site.layout)))
     }
 
     /// Stable address of the class and kind's release-policy cursor for compiled allocation.

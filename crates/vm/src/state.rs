@@ -409,6 +409,15 @@ impl ExcEntry {
         self.value.set(value);
     }
 
+    /// The entry of the fresh heap object `owner`: no handled exception, unlinked.
+    pub(crate) const fn owned(owner: NonNull<GcHeader>) -> Self {
+        Self {
+            value: Cell::new(Value::NONE),
+            previous: Cell::new(null()),
+            owner: Cell::new(owner.as_ptr()),
+        }
+    }
+
     /// Makes `owner` the object this entry lives in; called once when the object is built.
     pub fn set_owner(&self, owner: NonNull<GcHeader>) {
         self.owner.set(owner.as_ptr());
