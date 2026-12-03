@@ -1014,7 +1014,7 @@ fn parse_intrinsic(line: Line<'_>, text: &str) -> Result<Intrinsic> {
         StopAsyncIteration, PrintExpr, TypeVar, TypeVarWithBound, TypeVarWithConstraints,
         ParamSpec, TypeVarTuple, SetTypeParamDefault, SubscriptGeneric, TypeAlias, JsNew,
         JsDeleteProp, JsEnumKeys, JsConstructorResult, JsUnwrapExc, JsObjectRest, JsImport,
-        JsControl, JsObjectSpread, JsObjectDefine, JsObjectWithProto, JsAwait, JsGetAsyncIterator,
+        JsControl, JsObjectSpread, JsObjectDefine, JsObjectWithProto, JsObjectAccessors, JsAwait, JsGetAsyncIterator,
         JsImportAsync, JsAddDisposable, JsDispose, JsReadonly, JsCloseIterator, JsDirectEval,
         JsPrivate, JsSetGlobal, JsRegExpLiteral, JsReferenceCall, JsReferenceApply,
     )

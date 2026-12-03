@@ -1621,6 +1621,48 @@ pub(super) fn define_accessor_half(
     save(rt, target, key, descriptor.apply(current))
 }
 
+/// Defines the accessors of an object literal: `halves` holds a getter and a setter
+/// (`undefined` when absent) for each of `names`, whose entries `target` already has.
+///
+/// A fresh literal has no descriptor table, so the whole table is instantiated from the
+/// shared layout of `names` and attached once, leaving the state successive
+/// [`define_accessor_half`] calls would.
+pub(super) fn define_accessors(rt: &mut Rt, target: Gc<Dict>, names: &[Value], halves: &[Value]) -> PyResult<()> {
+    if dict::metadata(target).is_none() && target.value(rt).is_dict() {
+        let attached = rooted(rt, names.len(), |rt, roots| {
+            let Some(template) = dict::shared_js_template(rt, names.iter().copied())? else {
+                return Ok(false);
+            };
+            let flags = int_value(i64::from(ACCESSOR | ENUMERABLE | CONFIGURABLE));
+            for (index, pair) in halves.chunks_exact(2).enumerate() {
+                let descriptor = tuple::from_slice(rt, &[flags, pair[0], pair[1]])?;
+                roots.set(index, descriptor);
+            }
+            let data = dict::from_literal_template(rt, template, roots)?;
+            let data = Gc::<Dict>::exact(data).expect("fresh dict");
+            if dict::metadata(target).is_some() {
+                return Ok(false);
+            }
+            dict::invalidate_keys_version(rt, target);
+            dict::mark_accessor(rt, target);
+            dict::set_metadata(rt, target, data)?;
+            target.shape.forget_plain_table();
+            Ok(true)
+        })?;
+        if attached {
+            return Ok(());
+        }
+    }
+    for (&key, pair) in names.iter().zip(halves.chunks_exact(2)) {
+        for (function, setter) in [(pair[0], false), (pair[1], true)] {
+            if !function.is_undefined() {
+                define_accessor_half(rt, target, key, function, setter)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A strict JS assignment. Descriptor lookups need no calling operation until the selected
 /// setter. Python dict subclasses keep their raw mapping store.
 pub(super) fn set(rt: &mut Rt, target: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {

@@ -1,0 +1,74 @@
+--- 0
+mixed: a[ecw] 0, b[eca] get:get b set:set b, c[ecw] fn:c, method[ecw] fn:method, self[eca] get:get self set:undefined, d[ecw] "x", only[eca] get:undefined set:set only, am[ecw] fn:am, gen[ecw] fn:gen, e[ecw] [0] | keys=a,b,c,method,self,d,only,am,gen,e | json={"a":0,"b":0,"d":"x","e":[0]}
+get-then-get: a[eca] get:get a set:undefined, x[ecw] 0 | keys=a,x | json={"a":2,"x":0}
+get-set-get: a[eca] get:get a set:set a | keys=a | json={"a":3}
+data-then-get: a[eca] get:get a set:undefined, b[ecw] 1 | keys=a,b | json={"a":4,"b":1}
+get-then-data: a[ecw] 0, b[ecw] 1 | keys=a,b | json={"a":0,"b":1}
+get-data-set: a[eca] get:undefined set:set a | keys=a | json={}
+method-then-get: a[eca] get:get a set:undefined | keys=a | json={"a":7}
+numeric: 1[ecw] "one", 2[eca] get:get 2 set:set 2, 3[eca] get:get 3 set:undefined, b[ecw] 1, a[ecw] 0 | keys=1,2,3,b,a | json={"1":"one","2":"two","3":3,"b":1,"a":0}
+proto-accessor: __proto__[eca] get:get __proto__ set:undefined, x[ecw] 0 | keys=__proto__,x | json={"__proto__":"own","x":0}
+proto-setter: a[eca] get:get a set:set a, b[ecw] 0 | keys=a,b | json={"a":8,"b":0}
+proto-shorthand-after: a[eca] get:get a set:undefined, __proto__[ecw] 0, c[eca] get:get c set:undefined | keys=a,__proto__,c | json={"a":9,"__proto__":0,"c":10}
+computed: a[eca] get:get a set:set a, b0[ecw] 1, c0[eca] get:get c0 set:undefined | keys=a,b0,c0 | json={"a":11,"b0":1,"c0":12}
+symbol: a[eca] get:get a set:undefined, Symbol(Symbol.toStringTag)[eca] get:get [Symbol.toStringTag] set:undefined, Symbol(Symbol.iterator)[ecw] null | keys=a | json={"a":13}
+spread-after: a[ecw] 0, b[ecw] 1, c[ecw] 2 | keys=a,b,c | json={"a":0,"b":1,"c":2}
+spread-before: a[eca] get:get a set:undefined, c[eca] get:undefined set:set c | keys=a,c | json={"a":15}
+spread-getter-source: x[eca] get:get x set:undefined, a[ecw] 0, b[ecw] 2 | keys=x,a,b | json={"x":16,"a":0,"b":2}
+spread-dynamic: a[eca] get:get a set:undefined, z[eca] get:get z set:undefined | keys=a,z | json={"a":17,"z":18}
+only-accessors: a[eca] get:get a set:undefined, b[eca] get:undefined set:set b, c[eca] get:get c set:set c | keys=a,b,c | json={"a":19,"c":20}
+strings: quoted key[eca] get:get quoted key set:set quoted key, plain[ecw] 0 | keys=quoted key,plain | json={"quoted key":21,"plain":0}
+wide: d0[ecw] 0, a0[eca] get:get a0 set:set a0, a1[eca] get:get a1 set:undefined, a2[eca] get:get a2 set:undefined, a3[eca] get:get a3 set:undefined, a4[eca] get:get a4 set:undefined, a5[eca] get:get a5 set:undefined, a6[eca] get:get a6 set:undefined, a7[eca] get:get a7 set:undefined, d1[ecw] 1, a8[eca] get:get a8 set:undefined, a9[eca] get:get a9 set:undefined, a10[eca] get:get a10 set:undefined, a11[eca] get:get a11 set:undefined, a12[eca] get:get a12 set:undefined, a13[eca] get:get a13 set:undefined, a14[eca] get:get a14 set:undefined, a15[eca] get:get a15 set:undefined, a16[eca] get:get a16 set:undefined, a17[eca] get:undefined set:set a17, a18[eca] get:get a18 set:undefined, d2[ecw] 2, a19[eca] get:get a19 set:undefined | keys=d0,a0,a1,a2,a3,a4,a5,a6,a7,d1,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,d2,a19 | json={"d0":0,"a0":0,"a1":1,"a2":2,"a3":3,"a4":4,"a5":5,"a6":6,"a7":7,"d1":1,"a8":8,"a9":9,"a10":10,"a11":11,"a12":12,"a13":13,"a14":14,"a15":15,"a16":16,"a18":18,"d2":2,"a19":2}
+observe: ade 0 redefined 1 101 false true false 0 a,b,c,method,d,only,am,gen,e,late
+wide19: 2 16
+--- 1
+mixed: a[ecw] 1, b[eca] get:get b set:set b, c[ecw] fn:c, method[ecw] fn:method, self[eca] get:get self set:undefined, d[ecw] "x", only[eca] get:undefined set:set only, am[ecw] fn:am, gen[ecw] fn:gen, e[ecw] [1] | keys=a,b,c,method,self,d,only,am,gen,e | json={"a":1,"b":2,"d":"x","e":[1]}
+get-then-get: a[eca] get:get a set:undefined, x[ecw] 1 | keys=a,x | json={"a":2,"x":1}
+get-set-get: a[eca] get:get a set:set a | keys=a | json={"a":3}
+data-then-get: a[eca] get:get a set:undefined, b[ecw] 1 | keys=a,b | json={"a":4,"b":1}
+get-then-data: a[ecw] 1, b[ecw] 1 | keys=a,b | json={"a":1,"b":1}
+get-data-set: a[eca] get:undefined set:set a | keys=a | json={}
+method-then-get: a[eca] get:get a set:undefined | keys=a | json={"a":7}
+numeric: 1[ecw] "one", 2[eca] get:get 2 set:set 2, 3[eca] get:get 3 set:undefined, b[ecw] 1, a[ecw] 1 | keys=1,2,3,b,a | json={"1":"one","2":"two","3":3,"b":1,"a":1}
+proto-accessor: __proto__[eca] get:get __proto__ set:undefined, x[ecw] 1 | keys=__proto__,x | json={"__proto__":"own","x":1}
+proto-setter: a[eca] get:get a set:set a, b[ecw] 1 | keys=a,b | json={"a":8,"b":1}
+proto-shorthand-after: a[eca] get:get a set:undefined, __proto__[ecw] 1, c[eca] get:get c set:undefined | keys=a,__proto__,c | json={"a":9,"__proto__":1,"c":10}
+computed: a[eca] get:get a set:set a, b1[ecw] 1, c1[eca] get:get c1 set:undefined | keys=a,b1,c1 | json={"a":11,"b1":1,"c1":12}
+symbol: a[eca] get:get a set:undefined, Symbol(Symbol.toStringTag)[eca] get:get [Symbol.toStringTag] set:undefined, Symbol(Symbol.iterator)[ecw] null | keys=a | json={"a":13}
+spread-after: a[ecw] 1, b[ecw] 1, c[ecw] 2 | keys=a,b,c | json={"a":1,"b":1,"c":2}
+spread-before: a[eca] get:get a set:undefined, c[eca] get:undefined set:set c | keys=a,c | json={"a":15}
+spread-getter-source: x[eca] get:get x set:undefined, a[ecw] 1, b[ecw] 2 | keys=x,a,b | json={"x":16,"a":1,"b":2}
+spread-dynamic: a[ecw] 1, z[eca] get:get z set:undefined | keys=a,z | json={"a":1,"z":18}
+only-accessors: a[eca] get:get a set:undefined, b[eca] get:undefined set:set b, c[eca] get:get c set:set c | keys=a,b,c | json={"a":19,"c":20}
+strings: quoted key[eca] get:get quoted key set:set quoted key, plain[ecw] 1 | keys=quoted key,plain | json={"quoted key":21,"plain":1}
+wide: d0[ecw] 1, a0[eca] get:get a0 set:set a0, a1[eca] get:get a1 set:undefined, a2[eca] get:get a2 set:undefined, a3[eca] get:get a3 set:undefined, a4[eca] get:get a4 set:undefined, a5[eca] get:get a5 set:undefined, a6[eca] get:get a6 set:undefined, a7[eca] get:get a7 set:undefined, d1[ecw] 2, a8[eca] get:get a8 set:undefined, a9[eca] get:get a9 set:undefined, a10[eca] get:get a10 set:undefined, a11[eca] get:get a11 set:undefined, a12[eca] get:get a12 set:undefined, a13[eca] get:get a13 set:undefined, a14[eca] get:get a14 set:undefined, a15[eca] get:get a15 set:undefined, a16[eca] get:get a16 set:undefined, a17[eca] get:undefined set:set a17, a18[eca] get:get a18 set:undefined, d2[ecw] 3, a19[eca] get:get a19 set:undefined | keys=d0,a0,a1,a2,a3,a4,a5,a6,a7,d1,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,d2,a19 | json={"d0":1,"a0":0,"a1":1,"a2":2,"a3":3,"a4":4,"a5":5,"a6":6,"a7":7,"d1":2,"a8":8,"a9":9,"a10":10,"a11":11,"a12":12,"a13":13,"a14":14,"a15":15,"a16":16,"a18":18,"d2":3,"a19":3}
+observe: ade 2 redefined 2 101 false true false 1 a,b,c,method,d,only,am,gen,e,late
+wide19: 3 16
+--- 59
+mixed: a[ecw] 59, b[eca] get:get b set:set b, c[ecw] fn:c, method[ecw] fn:method, self[eca] get:get self set:undefined, d[ecw] "x", only[eca] get:undefined set:set only, am[ecw] fn:am, gen[ecw] fn:gen, e[ecw] [59] | keys=a,b,c,method,self,d,only,am,gen,e | json={"a":59,"b":118,"d":"x","e":[59]}
+get-then-get: a[eca] get:get a set:undefined, x[ecw] 59 | keys=a,x | json={"a":2,"x":59}
+get-set-get: a[eca] get:get a set:set a | keys=a | json={"a":3}
+data-then-get: a[eca] get:get a set:undefined, b[ecw] 1 | keys=a,b | json={"a":4,"b":1}
+get-then-data: a[ecw] 59, b[ecw] 1 | keys=a,b | json={"a":59,"b":1}
+get-data-set: a[eca] get:undefined set:set a | keys=a | json={}
+method-then-get: a[eca] get:get a set:undefined | keys=a | json={"a":7}
+numeric: 1[ecw] "one", 2[eca] get:get 2 set:set 2, 3[eca] get:get 3 set:undefined, b[ecw] 1, a[ecw] 59 | keys=1,2,3,b,a | json={"1":"one","2":"two","3":3,"b":1,"a":59}
+proto-accessor: __proto__[eca] get:get __proto__ set:undefined, x[ecw] 59 | keys=__proto__,x | json={"__proto__":"own","x":59}
+proto-setter: a[eca] get:get a set:set a, b[ecw] 59 | keys=a,b | json={"a":8,"b":59}
+proto-shorthand-after: a[eca] get:get a set:undefined, __proto__[ecw] 59, c[eca] get:get c set:undefined | keys=a,__proto__,c | json={"a":9,"__proto__":59,"c":10}
+computed: a[eca] get:get a set:set a, b1[ecw] 1, c1[eca] get:get c1 set:undefined | keys=a,b1,c1 | json={"a":11,"b1":1,"c1":12}
+symbol: a[eca] get:get a set:undefined, Symbol(Symbol.toStringTag)[eca] get:get [Symbol.toStringTag] set:undefined, Symbol(Symbol.iterator)[ecw] null | keys=a | json={"a":13}
+spread-after: a[ecw] 59, b[ecw] 1, c[ecw] 2 | keys=a,b,c | json={"a":59,"b":1,"c":2}
+spread-before: a[eca] get:get a set:undefined, c[eca] get:undefined set:set c | keys=a,c | json={"a":15}
+spread-getter-source: x[eca] get:get x set:undefined, a[ecw] 59, b[ecw] 2 | keys=x,a,b | json={"x":16,"a":59,"b":2}
+spread-dynamic: a[ecw] 1, z[eca] get:get z set:undefined | keys=a,z | json={"a":1,"z":18}
+only-accessors: a[eca] get:get a set:undefined, b[eca] get:undefined set:set b, c[eca] get:get c set:set c | keys=a,b,c | json={"a":19,"c":20}
+strings: quoted key[eca] get:get quoted key set:set quoted key, plain[ecw] 59 | keys=quoted key,plain | json={"quoted key":21,"plain":59}
+wide: d0[ecw] 59, a0[eca] get:get a0 set:set a0, a1[eca] get:get a1 set:undefined, a2[eca] get:get a2 set:undefined, a3[eca] get:get a3 set:undefined, a4[eca] get:get a4 set:undefined, a5[eca] get:get a5 set:undefined, a6[eca] get:get a6 set:undefined, a7[eca] get:get a7 set:undefined, d1[ecw] 60, a8[eca] get:get a8 set:undefined, a9[eca] get:get a9 set:undefined, a10[eca] get:get a10 set:undefined, a11[eca] get:get a11 set:undefined, a12[eca] get:get a12 set:undefined, a13[eca] get:get a13 set:undefined, a14[eca] get:get a14 set:undefined, a15[eca] get:get a15 set:undefined, a16[eca] get:get a16 set:undefined, a17[eca] get:undefined set:set a17, a18[eca] get:get a18 set:undefined, d2[ecw] 61, a19[eca] get:get a19 set:undefined | keys=d0,a0,a1,a2,a3,a4,a5,a6,a7,d1,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,d2,a19 | json={"d0":59,"a0":0,"a1":1,"a2":2,"a3":3,"a4":4,"a5":5,"a6":6,"a7":7,"d1":60,"a8":8,"a9":9,"a10":10,"a11":11,"a12":12,"a13":13,"a14":14,"a15":15,"a16":16,"a18":18,"d2":61,"a19":61}
+observe: ade 118 redefined 60 101 false true false 59 a,b,c,method,d,only,am,gen,e,late
+wide19: 61 16
+function function get b set b 0 1
+true false
+[["a",1],["b",2],["c",null]]
+[{"a":1,"b":2},{"a":1,"b":2}]
+true a,b

@@ -27,6 +27,22 @@ pub(super) static WITH_PROTO: MethodDef = MethodDef::method(
     NativeFn::Positional { min: 2, max: 2, f: with_proto },
 );
 
+/// Accessor names one object literal defines through [`ACCESSORS`]; the front end splits
+/// a literal with more.
+pub const MAX_ACCESSORS: usize = 16;
+pub(super) static ACCESSORS: MethodDef = MethodDef::method(
+    "_js_object_accessors",
+    NativeFn::Positional { min: 2, max: 2 + 2 * MAX_ACCESSORS as u16, f: accessors },
+);
+
+fn accessors(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let object = args[0];
+    let target = Gc::<Dict>::downcast(object).expect("object literal is a dict");
+    let names = Gc::<objects::tuple::Tuple>::exact(args[1]).expect("accessor names are a constant tuple");
+    properties::define_accessors(rt, target, objects::tuple::as_slice(&names), &args[2..])?;
+    Ok(object)
+}
+
 /// `CreateDataPropertyOrThrow`: replaces an own accessor, never calls a setter.
 fn create_data(rt: &mut Rt, target: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
     properties::define_data(rt, target, key, value)

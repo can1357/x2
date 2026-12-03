@@ -56,7 +56,11 @@ pub enum Key<'a> {
 struct StaticObject<'a> {
     keys: Vec<(ConstIdx, u32)>,
     slots: FastMap<ConstIdx, usize>,
+    /// Every staged member in evaluation order; an accessor's function is staged past the
+    /// shape's value window and installed on its slot once the object exists.
     values: Vec<(&'a ObjectProp<'a>, usize)>,
+    /// Per slot: the key is an accessor (`get`/`set` members only).
+    accessor: Vec<bool>,
 }
 
 impl StaticObject<'_> {
@@ -64,6 +68,7 @@ impl StaticObject<'_> {
         *self.slots.entry(key.0).or_insert_with(|| {
             let slot = self.keys.len();
             self.keys.push(key);
+            self.accessor.push(false);
             slot
         })
     }
@@ -86,6 +91,9 @@ impl StaticObject<'_> {
         }
     }
 }
+
+/// Accessor keys one `JsObjectAccessors` call defines (`vm::js_runtime::object_literal`).
+const MAX_STATIC_ACCESSORS: usize = 16;
 
 /// Whether `expr` always evaluates to a string primitive (or throws), so a template's
 /// `ToString` of it is the value itself: string literals, untagged templates, `typeof`, a
@@ -1717,16 +1725,26 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// Plan a value window for the longest plain prefix. A nested literal used solely as a
-    /// spread source needs no intermediate allocation when all of its properties are data.
+    /// Plan a value window for the longest prefix of statically named members. A nested
+    /// literal used solely as a spread source needs no intermediate allocation when all of
+    /// its properties are data.
+    ///
+    /// A named `get`/`set` member takes a slot of the shape at its key's first position, as
+    /// its definition would, and its function is installed after the allocation. A key that
+    /// is both an accessor and a data property ends the prefix: the later definition
+    /// replaces the earlier one's kind, which only the ordered definitions express.
     fn static_object_prefix(&mut self, props: &'a [ObjectProp<'a>], out: &mut StaticObject<'a>) -> usize {
         for (index, prop) in props.iter().enumerate() {
-            let key = match prop {
-                ObjectProp::KeyValue { key, .. } if prop.proto_setter_span().is_none() => key,
-                ObjectProp::Method { key, kind: MethodKind::Method, .. } => key,
+            let (key, accessor) = match prop {
+                ObjectProp::KeyValue { key, .. } if prop.proto_setter_span().is_none() => (key, false),
+                ObjectProp::Method { key, kind, .. } => (key, !matches!(kind, MethodKind::Method)),
                 ObjectProp::Spread(Expr::Object(props, _), _) => {
                     let mut source = StaticObject::default();
-                    if self.static_object_prefix(props, &mut source) != props.len() {
+                    // A spread reads its source's accessors; only data copies by slot.
+                    if self.static_object_prefix(props, &mut source) != props.len()
+                        || source.accessor.contains(&true)
+                        || source.keys.iter().any(|(name, _)| out.slots.get(name).is_some_and(|&slot| out.accessor[slot]))
+                    {
                         return index;
                     }
                     out.spread(source);
@@ -1739,7 +1757,22 @@ impl<'a> Cx<'a> {
                 PropKey::Num(value) => Cow::Owned(number_key(*value)),
                 PropKey::Private(_) | PropKey::Computed(_) => return index,
             };
-            let slot = out.slot((self.str_const(&name), object_index(&name)));
+            let id = (self.str_const(&name), object_index(&name));
+            match out.slots.get(&id.0) {
+                Some(&slot) if out.accessor[slot] != accessor => return index,
+                Some(_) => {}
+                // An integer index is ordered by the runtime's own definition, and one
+                // call defines a bounded number of accessors.
+                None if accessor
+                    && (id.1 != u32::MAX
+                        || out.accessor.iter().filter(|&&accessor| accessor).count() == MAX_STATIC_ACCESSORS) =>
+                {
+                    return index;
+                }
+                None => {}
+            }
+            let slot = out.slot(id);
+            out.accessor[slot] = accessor;
             out.values.push((prop, slot));
         }
         props.len()
@@ -1747,23 +1780,49 @@ impl<'a> Cx<'a> {
 
     fn static_object_to(&mut self, plan: StaticObject<'a>, dst: Reg) {
         let count = plan.keys.len() as u32;
+        // Accessor keys in slot order; the pair of each follows the shape's value window.
+        let accessors: Vec<usize> = (0..plan.keys.len()).filter(|&slot| plan.accessor[slot]).collect();
+        let names: Box<[ConstIdx]> = accessors.iter().map(|&slot| plan.keys[slot].0).collect();
         let shape = self.e().constant(Constant::DictShape(
             plan.keys.into_iter().map(|(name, _)| name).collect(),
         ));
-        let base = if count == 0 { dst } else { self.regs().reserve(count) };
-        for (prop, slot) in plan.values {
+        let pairs = 2 * accessors.len() as u32;
+        let base = if count == 0 { dst } else { self.regs().reserve(count + pairs) };
+        // Functions evaluate in source order like every other member. The slot of an
+        // accessor holds `undefined`; its halves are defined once the object exists.
+        let mut seen = vec![false; accessors.len()];
+        for &(prop, slot) in &plan.values {
             match prop {
                 ObjectProp::KeyValue { key, value, .. } => {
                     self.expr_named(value, base.offset(slot as u32), prop_name(key));
                 }
-                ObjectProp::Method { key, .. } => {
+                ObjectProp::Method { key, kind: MethodKind::Method, .. } => {
                     let name = static_key(key).unwrap_or_default();
                     self.object_method_to(prop, &name, base.offset(slot as u32));
                 }
-                _ => unreachable!("only ordinary properties are staged in a shape"),
+                ObjectProp::Method { key, kind, .. } => {
+                    let name = static_key(key).unwrap_or_default();
+                    let setter = matches!(kind, MethodKind::Set);
+                    let index = accessors.iter().position(|&other| other == slot).expect("accessor slot");
+                    let pair = base.offset(count + 2 * index as u32);
+                    if !core::mem::replace(&mut seen[index], true) {
+                        self.load_undefined(base.offset(slot as u32));
+                        self.load_undefined(pair.offset(u32::from(!setter)));
+                    }
+                    let name = format!("{} {name}", if setter { "set" } else { "get" });
+                    self.object_method_to(prop, &name, pair.offset(u32::from(setter)));
+                }
+                ObjectProp::Spread(..) => unreachable!("only named members are staged in a shape"),
             }
         }
         self.e().abcx(Op::BUILD_DICT_SHAPE, dst, base, Count(count), shape);
+        if pairs != 0 {
+            let spec = self.alloc();
+            self.load_const(spec, Constant::Tuple(names));
+            let args: Vec<Reg> = [dst, spec].into_iter().chain((0..pairs).map(|half| base.offset(count + half))).collect();
+            self.call_with(Callee::Intrinsic(Intrinsic::JsObjectAccessors), &args, dst);
+            self.free_reg(spec);
+        }
         if count != 0 {
             self.regs().release_to(base);
         }

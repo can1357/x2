@@ -530,6 +530,7 @@ pub(crate) fn install_language(vm: &mut VmThread) -> PyResult<()> {
         (Intrinsic::JsObjectSpread, &object_literal::SPREAD),
         (Intrinsic::JsObjectDefine, &object_literal::DEFINE),
         (Intrinsic::JsObjectWithProto, &object_literal::WITH_PROTO),
+        (Intrinsic::JsObjectAccessors, &object_literal::ACCESSORS),
         (Intrinsic::JsImport, &JS_IMPORT),
         (Intrinsic::JsControl, &control::CONTROL),
         (Intrinsic::JsDirectEval, &dynamic_source::DIRECT_EVAL),

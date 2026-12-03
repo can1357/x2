@@ -74,7 +74,8 @@ fn static_object_prefix_shapes_survive_cache() {
            const c = {x: 1, [f()]: 2};
            const d = {x: 1, ...a};
            const e = {x: 1, __proto__: a};
-           const m = {x: 1, method() {}, get y() { return 2; }};"#,
+           const m = {x: 1, method() {}, get y() { return 2; }, set y(v) {}};
+           const k = {get z() { return 1; }, w: 2, z: 3};"#,
         "objects.js",
         &ts::JsxOptions::default(),
     ).unwrap();
@@ -90,9 +91,10 @@ fn static_object_prefix_shapes_survive_cache() {
         }
         _ => None,
     }).collect();
-    // The duplicate reuses one slot; computed, spread, prototype and accessor
-    // properties stop the static prefix. An ordinary method can remain in it.
-    assert_eq!(shapes, [vec!["right", "left", "3"], vec!["x"], vec!["x", "method"]]);
+    // The duplicate reuses one slot; computed, spread and prototype properties stop the
+    // static prefix, as does a key that is both an accessor and a data property. Methods
+    // and both halves of an accessor remain in it.
+    assert_eq!(shapes, [vec!["right", "left", "3"], vec!["x"], vec!["x", "method", "y"], vec!["z", "w"]]);
 }
 
 /// Whether `root` or any descendant unit carries `flag`.
