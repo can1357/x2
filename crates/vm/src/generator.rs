@@ -3933,9 +3933,11 @@ unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd, yielded: Option<(
         StepEnd::Yielded(value) | StepEnd::Returned(value) => value,
         StepEnd::Raised => Value::NONE,
     };
-    let handoff = room.zip(yielded).and_then(|(room, (flag, elided_await))| {
-        crate::js_runtime::asyncfn::handoff_yield(vm, driver, object, flag, elided_await, value, room)
-    });
+    let handoff = room
+        .zip(yielded.filter(|&(flag, _)| crate::js_runtime::asyncfn::hands_off(flag)))
+        .and_then(|(room, (flag, elided_await))| {
+            crate::js_runtime::asyncfn::handoff_yield(vm, driver, object, flag, elided_await, value, room)
+        });
     let next = if let Some(next) = handoff {
         next
     } else {

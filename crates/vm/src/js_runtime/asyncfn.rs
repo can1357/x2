@@ -2112,6 +2112,16 @@ pub(crate) fn can_elide_primitive_yield(vm: &VmThread, job_driver: Option<Value>
     !vm.tracing_active() && host::can_elide_await(vm)
 }
 
+/// Whether a `YIELD` with `flag` can end in a direct handoff ([`handoff_yield`]): a plain
+/// `await`, the usual job leave, never does.
+#[inline(always)]
+pub(crate) const fn hands_off(flag: u32) -> bool {
+    use compiler::opflags::{
+        YIELD_JS_AWAIT_CALL_ITEM, YIELD_JS_AWAIT_NEXT, YIELD_JS_AWAIT_NEXT_ITEM, YIELD_VALUE,
+    };
+    matches!(flag, YIELD_JS_AWAIT_NEXT | YIELD_JS_AWAIT_NEXT_ITEM | YIELD_JS_AWAIT_CALL_ITEM | YIELD_VALUE)
+}
+
 /// Serves either side of a direct iterator request in the vacated job frame. A request
 /// starts its producer synchronously; a projected value resumes its consumer only when
 /// its delivery would be the next job. All guards precede the inline queue changes; no
