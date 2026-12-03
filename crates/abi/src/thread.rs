@@ -455,6 +455,7 @@ impl Thread {
     /// [`Self::unlink_roots`] removes it. Its covered values must be readable by the
     /// collector whenever it can run; any writes must permit such reads without aliasing
     /// an exclusive reference to the values.
+    #[inline]
     pub const unsafe fn link_roots(&mut self, range: *mut RootRange) {
         // SAFETY: the caller guarantees `range` is valid and unlinked; the current head, if
         // any, is a linked node and therefore valid.
@@ -472,6 +473,7 @@ impl Thread {
     ///
     /// # Safety
     /// `range` is currently linked into this thread's list.
+    #[inline]
     pub const unsafe fn unlink_roots(&mut self, range: *mut RootRange) {
         // SAFETY: `range` and its neighbours are linked nodes of this list, hence valid.
         unsafe {
