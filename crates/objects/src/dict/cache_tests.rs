@@ -1051,6 +1051,16 @@ fn defined_accessors_share_one_form_per_transition() {
         let h = make(rt, roots, 10, false);
         assert!(define_accessor(rt, h, spelled, info, i(82)).unwrap());
         assert_eq!(shared_layout_version(h), shared);
+        // Changing one accessor's attributes back and forth learns no transition: the
+        // object takes its own table at the first change and the shared table stays bounded.
+        let edges = super::literal::accessor_edge_count(rt);
+        for round in 0..5000 {
+            let toggled = make(rt, roots, 10, false);
+            assert!(define_accessor(rt, toggled, total, info, i(1)).unwrap());
+            assert!(!define_accessor(rt, toggled, total, if round % 2 == 0 { hidden } else { i(9) }, i(2)).unwrap());
+            assert!(metadata_shared(toggled));
+        }
+        assert_eq!(super::literal::accessor_edge_count(rt), edges);
         // Past the compact width an object keeps what it has and declines.
         let wide = make(rt, roots, 11, false);
         for index in 0..super::MAX_JS_SHAPE_KEYS {

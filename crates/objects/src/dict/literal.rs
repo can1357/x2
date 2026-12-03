@@ -714,6 +714,12 @@ pub fn share_accessors(rt: &mut Rt, dict: Gc<Dict>, slots: &[usize], info: Value
     Ok(true)
 }
 
+/// The number of transitions [`define_accessor`] has learned.
+#[cfg(test)]
+pub(super) fn accessor_edge_count(rt: &Rt) -> usize {
+    rt.shared.get().literal_shapes.accessor_edges.len()
+}
+
 /// Whether [`define_accessor`] may take `dict`: an exact compact object with nothing about
 /// it but its inline or buffered value words and, at most, the descriptors of its template's
 /// accessor form (no watcher, no compiled dependency, no lazy-import value).
@@ -816,11 +822,16 @@ fn learn_accessor(rt: &mut Rt, source: Gc<FrozenDict>, text: Gc<Str>, info: Valu
             return Ok(None);
         }
         let slot = found.unwrap_or(count);
-        // Defining an accessor again with the attributes it has keeps the layout.
-        let unchanged = found.is_some()
-            && keys.embedded().metadata.get()
-                .is_some_and(|described| super::lookup_fast(rt, described, key) == Some(Some(info)));
-        let twin = if unchanged {
+        let described = found
+            .and_then(|_| keys.embedded().metadata.get())
+            .and_then(|described| super::lookup_fast(rt, described, key).flatten());
+        // Defining an accessor again with the attributes it has keeps the layout. With
+        // other attributes the object takes a table of its own: a form per change of one
+        // key's attributes would make a program toggling them fill the table for good.
+        if described.is_some_and(|former| former != info) {
+            return Ok(None);
+        }
+        let twin = if described.is_some() {
             source
         } else {
             let Some(twin) = accessor_twin(rt, source, key, slot, info)? else { return Ok(None) };
