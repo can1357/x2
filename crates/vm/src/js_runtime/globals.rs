@@ -1744,7 +1744,7 @@ fn array_from_items(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     if source.is_none() || source.is_undefined() {
         return Err(type_error(rt, "Array.from requires an array-like or iterable object"));
     }
-    let callback = if map.is_undefined() { None } else { Some(Callback::mapper(rt, map, arg(args, 2))?) };
+    let callback = if map.is_undefined() { None } else { Some(Callback::new(rt, map, arg(args, 2))?) };
     let method = super::control::iterator_property(rt, source)?;
     // Objects supplied by Python may be iterable through their slots.
     let native = method.is_none() && super::control::python_iteration_fallback(rt, source);

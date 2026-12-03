@@ -2349,7 +2349,8 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
             let template = if functional { Vec::new() } else {
                 utf16_units(Gc::<Str>::exact(roots[2]).expect("rooted replacement string"))
             };
-            let callback = functional.then(|| super::callback::Callback::new(replacement, Value::UNDEFINED));
+            let callback =
+                if functional { Some(super::callback::Callback::new(rt, replacement, Value::UNDEFINED)?) } else { None };
             let mut out = Vec::with_capacity(units.len());
             let mut next = 0;
             for found in &results {

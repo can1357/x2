@@ -25,7 +25,7 @@ use super::{
     JS_TYPED_ARRAY_TYPE, JsInlineTypedArray, JsTypedArray, ViewCore, ViewPlan, array_buffer, kind_class,
     exact_kind_of_class, kind_of_class, typed_array,
 };
-use crate::js_runtime::callback::Callback;
+use crate::js_runtime::callback::{Callback, Pure, Truthy};
 use crate::js_runtime::{control, iterators::NativeKind};
 use crate::js_runtime::ops_helpers::{
     get_elem, get_prop, is_primitive, js_to_string, js_truthy, lookup_array_index, number_of,
@@ -992,8 +992,22 @@ fn scan(rt: &mut Rt, this: Value, args: &[Value], mode: Scan) -> PyResult<Value>
     let array = this_array(rt, &this)?;
     let (_, length) = copy_span(rt, array)?;
     let callback = callback_arg(rt, args, 0)?;
-    let callback = Callback::new(callback, arg(args, 1));
+    let callback = Callback::new(rt, callback, arg(args, 1))?;
     let backwards = matches!(mode, Scan::FindLast | Scan::FindLastIndex);
+    if let Some(pure) = callback.pure(rt) {
+        // Element reads run no code: only an answer that depends on one reads it.
+        let first = |rt: &mut Rt, want| Truthy::of(pure).first(want, length, backwards, |index| array.get(rt, index));
+        return Ok(match mode {
+            Scan::ForEach => Value::UNDEFINED,
+            Scan::All => Value::from_bool(first(rt, false)?.is_none()),
+            Scan::Any => Value::from_bool(first(rt, true)?.is_some()),
+            Scan::Find | Scan::FindLast => match first(rt, true)? {
+                Some(index) => array.get(rt, index)?,
+                None => Value::UNDEFINED,
+            },
+            Scan::FindIndex | Scan::FindLastIndex => first(rt, true)?.map_or_else(|| int_value(-1), |index| int_value(index as i64)),
+        });
+    }
     for step in 0..length {
         let index = if backwards { length - 1 - step } else { step };
         let value = array.get(rt, index)?;
@@ -1128,7 +1142,7 @@ fn filter(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let kind = array.kind();
     let (_, length) = copy_span(rt, array)?;
     let callback = callback_arg(rt, args, 0)?;
-    let callback = Callback::new(callback, arg(args, 1));
+    let callback = Callback::new(rt, callback, arg(args, 1))?;
     let kept = list::with_capacity(rt, 0)?;
     for index in 0..length {
         let value = array.get(rt, index)?;
@@ -1440,9 +1454,14 @@ fn map(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let kind = array.kind();
     let (_, length) = copy_span(rt, array)?;
     let callback = callback_arg(rt, args, 0)?;
-    let callback = Callback::new(callback, arg(args, 1));
+    let callback = Callback::new(rt, callback, arg(args, 1))?;
     let created = species_create(rt, this, kind, Species::Length(length))?;
     let target = typed_array(&created).expect("validated typed array");
+    if let Some(pure) = callback.pure(rt)
+        && store_pure(rt, array, target, length, pure)?
+    {
+        return Ok(created);
+    }
     for index in 0..length {
         let value = array.get(rt, index)?;
         let key = int_value(index as i64);
@@ -1452,12 +1471,48 @@ fn map(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     Ok(created)
 }
 
+/// [`map`]'s `length` stores into `target` for a [`Pure`] callback, in bulk where no store
+/// converts anything that could run code: one primitive (a literal, or an argument not
+/// passed) converted once, or the elements of `array` copied while it still holds them all
+/// (the species constructor may have shrunk it). `false`, with nothing stored, otherwise,
+/// and for a target that refuses writes.
+///
+/// # Errors
+/// What converting the primitive raises (a `BigInt` into a Number array, or the reverse).
+fn store_pure(rt: &mut Rt, array: &JsTypedArray, target: &JsTypedArray, length: usize, pure: Pure) -> PyResult<bool> {
+    if length == 0 {
+        return Ok(true);
+    }
+    if target.is_readonly() {
+        return Ok(false);
+    }
+    let value = match pure {
+        Pure::Argument(0) => {
+            let (Some((src, held)), Some((dst, room))) = (array.span(), target.span()) else { return Ok(false) };
+            if array.kind() != target.kind() || held < length || room < length {
+                return Ok(false);
+            }
+            copy_slice(array.kind(), src, target.kind(), dst, length);
+            return Ok(true);
+        }
+        Pure::Argument(1 | 2) => return Ok(false),
+        Pure::Argument(_) => Value::UNDEFINED,
+        Pure::Constant(value) if is_primitive(value) => value,
+        Pure::Constant(_) => return Ok(false),
+    };
+    let bits = element::encode(rt, target.kind(), value)?;
+    let Some((dst, _)) = target.span().filter(|&(_, room)| room >= length) else { return Ok(false) };
+    // SAFETY: the target's current writable span holds `length` elements.
+    unsafe { fill_bits(target, dst, 0, length, bits) };
+    Ok(true)
+}
+
 /// `reduce`/`reduceRight`.
 fn fold(rt: &mut Rt, this: Value, args: &[Value], right: bool) -> PyResult<Value> {
     let array = this_array(rt, &this)?;
     let (_, length) = copy_span(rt, array)?;
     let callback = callback_arg(rt, args, 0)?;
-    let callback = Callback::binary(callback, Value::UNDEFINED);
+    let callback = Callback::binary(rt, callback, Value::UNDEFINED)?;
     let at = |step: usize| if right { length - 1 - step } else { step };
     let mut step = 0;
     let mut accumulator = if args.len() > 1 {
@@ -1698,7 +1753,7 @@ fn sort_bits(rt: &mut Rt, kind: ElemKind, bits: &mut Vec<u64>, comparator: Value
         bits.sort_by(|a, b| default_order(kind, *a, *b));
         return Ok(());
     }
-    let callback = Callback::binary(comparator, Value::UNDEFINED);
+    let callback = Callback::binary(rt, comparator, Value::UNDEFINED)?;
     merge_sort(bits, |a, b| {
         let x = element::decode(rt, kind, a)?;
         let y = element::decode(rt, kind, b)?;

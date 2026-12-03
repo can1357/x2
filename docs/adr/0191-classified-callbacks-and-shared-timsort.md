@@ -49,15 +49,19 @@ arguments with a `memmove` call.
   `reduce`/`reduceRight`. (`RepeatedJsCall`, `EntryFrame` and the native numeric sort came
   from a9ec425a, which applied them to `sort` and `reduce` only; this change replaced that
   commit's per-comparison pattern check and merge sort and widened the frame reuse.)
-- `Array.from` classifies its mapper with `Callback::mapper`. Over a plain array-like
-  without elements (`ops_helpers::IndexFree`), a mapper whose whole body returns a literal or
-  one of its arguments (`callback::Pure`: `() => 4`, `(_, i) => i`) fills the result
-  (`list::from_fn`) without reads or calls, unless a tracing function is active. Over an
-  array without holes (`protos::pure_over`), before choosing a kernel, `map` fills its result
-  the same way, `filter` keeps the elements whose results are truthy, `some`/`every` answer
-  from the results, `find`, `findIndex`, `findLast` and `findLastIndex` take the first or last
-  truthy one, and `forEach` returns at once. Classifying prepares such a body's deferred
-  code, which reads its constant.
+- A callback whose whole body returns a literal or one of its arguments (`callback::Pure`:
+  `() => 4`, `(_, i) => i`) is never called while no tracing function is active:
+  `Callback::call` answers from the arguments, for every builtin (typed-array methods,
+  `flatMap`, `reduce`, `sort`, collection `forEach`, functional `replace`), with each read and
+  conversion around the call unchanged. Classifying prepares the callback's code, so a body
+  never called is read cheaply again (and a constant is readable). Some builtins decide their
+  results in bulk instead: `Array.from` over a plain array-like without elements
+  (`ops_helpers::IndexFree`) fills them (`list::from_fn`) without reads; over an array without
+  holes (`protos::pure_over`), before choosing a kernel, `map` fills or copies its result,
+  `filter` keeps the elements whose results are truthy, and `some`/`every`/`find*` answer from
+  `callback::Truthy`, as do the typed-array scans; `forEach` returns at once; typed `map`
+  converts a literal once and fills, or copies the elements (`typed_array::store_pure`).
+  `flatMap` runs no kernel for such a callback.
 - `run_match` is never inlined, `leave` returns `ENTRY` and `PY` frames without a stack frame
   (the generator and continuation returns moved to a cold `leave_slow`), `push_entry` stores
   up to four arguments directly, and the timsort's one-item moves skip `memmove`.

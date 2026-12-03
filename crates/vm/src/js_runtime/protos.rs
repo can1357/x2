@@ -14,7 +14,7 @@ use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, Type, TypeFlags, descr, instance, typeops};
 
 use super::array_props;
-use super::callback::{Callback, JsOrder, Pure};
+use super::callback::{Callback, JsOrder, Pure, Truthy};
 use super::selfhosted::arrays as callback_arrays;
 use super::native_entry::{V1, V2, V3, callback_sig, value_entry, value_sig};
 use super::symbols::Matcher;
@@ -375,7 +375,8 @@ fn visit(rt: &mut Rt, callback: &Callback, value: Value, index: usize, array: Va
 
 /// The callback argument (`args[1]`) of an iteration method with its `thisArg` (`args[2]`).
 fn iteration_callback(rt: &mut Rt, args: &[Value]) -> PyResult<Callback> {
-    Ok(Callback::new(iteration_callable(rt, args)?, arg(args, 2)))
+    let callback = iteration_callable(rt, args)?;
+    Callback::new(rt, callback, arg(args, 2))
 }
 
 /// The callback argument (`args[1]`) of an iteration method, checked callable.
@@ -1003,7 +1004,7 @@ fn sort_with_callback(rt: &mut Rt, values: Gc<List>, comparator: Value) -> PyRes
         "growSortBuffer",
         NativeFn::Positional { min: 2, max: 2, f: grow_sort_buffer },
     );
-    let callback = Callback::binary(comparator, Value::UNDEFINED);
+    let callback = Callback::binary(rt, comparator, Value::UNDEFINED)?;
     if callback.sort_numbers(rt, values) {
         return Ok(());
     }
@@ -1038,7 +1039,7 @@ fn sort_array(rt: &mut Rt, args: &[Value], copy: bool) -> PyResult<Value> {
     // every element of this receiver is an own writable data property: nothing can observe
     // the steps between the snapshot, the sort and the writes, so the storage is sorted
     // directly. The collector may: it reads no heap reference from a number.
-    if !copy && !sparse && Callback::binary(comparator, Value::UNDEFINED).sort_numbers(rt, items) {
+    if !copy && !sparse && Callback::binary(rt, comparator, Value::UNDEFINED)?.sort_numbers(rt, items) {
         return Ok(args[0]);
     }
     // SAFETY: no code runs or writes the input during this scan. A dense, defined array
@@ -1155,7 +1156,7 @@ fn array_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if let Some(result) = callback_arrays::collect(rt, args, len, false)? {
         return Ok(result);
     }
-    let callback = Callback::new(callback, arg(args, 2));
+    let callback = Callback::new(rt, callback, arg(args, 2))?;
     let out = list::with_capacity(rt, len)?;
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, out.value(rt));
@@ -1178,31 +1179,6 @@ fn pure_over(rt: &mut Rt, items: Gc<List>, callback: Value) -> PyResult<Option<P
         return Ok(None);
     }
     Pure::of(rt, callback)
-}
-
-/// Which elements of an array without holes a [`Pure`] callback, called with the iteration
-/// methods' arguments `(value, index, array)`, answers truthy for.
-#[derive(Clone, Copy)]
-enum Truthy {
-    /// All of them, or none: a literal, the array, or an argument not passed.
-    Every(bool),
-    /// All but the first: `(_, i) => i`.
-    AfterFirst,
-    /// Those whose value is truthy: `x => x`.
-    Value,
-}
-
-impl Truthy {
-    fn of(pure: Pure) -> Self {
-        match pure {
-            Pure::Constant(value) => Self::Every(js_truthy(value)),
-            Pure::Argument(0) => Self::Value,
-            Pure::Argument(1) => Self::AfterFirst,
-            // The array is an object.
-            Pure::Argument(2) => Self::Every(true),
-            Pure::Argument(_) => Self::Every(false),
-        }
-    }
 }
 
 /// `map` of an array without holes by a [`Pure`] callback: the results without calls.
@@ -1245,7 +1221,7 @@ fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if let Some(result) = callback_arrays::collect(rt, args, len, true)? {
         return Ok(result);
     }
-    let callback = Callback::new(callback, arg(args, 2));
+    let callback = Callback::new(rt, callback, arg(args, 2))?;
     if len == 1 {
         let Some(value) = present_item(rt, items, 0)? else { return list::from_slice(rt, &[]); };
         return abi::rooted(rt, 1, |rt, root| {
@@ -1304,7 +1280,7 @@ fn reduce_over(
             }
         }
     };
-    let callback = Callback::binary(callback, Value::UNDEFINED);
+    let callback = Callback::binary(rt, callback, Value::UNDEFINED)?;
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, acc);
         if args[0].is_list() && !callback.has_binary_fast_path()
@@ -1345,7 +1321,7 @@ fn array_for_each(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if let Some(result) = callback_arrays::foreach(rt, args, len)? {
         return Ok(result);
     }
-    let callback = Callback::new(callback, arg(args, 2));
+    let callback = Callback::new(rt, callback, arg(args, 2))?;
     for index in 0..len {
         if let Some(value) = present_item(rt, items, index)? {
             visit(rt, &callback, value, index, args[0])?;
@@ -1367,13 +1343,14 @@ fn find_position<const REVERSE: bool>(rt: &mut Rt, args: &[Value], export: &'sta
     };
     let callback = iteration_callable(rt, args)?;
     if let Some(pure) = pure_over(rt, items, callback)? {
-        return Ok(Found::At(pure_find::<REVERSE>(items, Truthy::of(pure))));
+        let found = Truthy::of(pure).first(true, list::len(items), REVERSE, |index| Ok(item(items, index)))?;
+        return Ok(Found::At(found.map(|index| (index, item(items, index)))));
     }
     let len = list::len(items);
     if let Some(result) = callback_arrays::find(rt, args, len, REVERSE, matches!(export, "findIndex" | "findLastIndex"))? {
         return Ok(Found::Generic(result));
     }
-    let callback = Callback::new(callback, arg(args, 2));
+    let callback = Callback::new(rt, callback, arg(args, 2))?;
     abi::rooted(rt, 1, |rt, roots| {
         for offset in 0..len {
             let index = if REVERSE { len - 1 - offset } else { offset };
@@ -1386,27 +1363,6 @@ fn find_position<const REVERSE: bool>(rt: &mut Rt, args: &[Value], export: &'sta
         }
         Ok(Found::At(None))
     })
-}
-
-/// The first index (the last for `REVERSE`) of `items`, an array without holes, whose
-/// [`Truthy`] answer is true, with its element.
-fn pure_find<const REVERSE: bool>(items: Gc<List>, truthy: Truthy) -> Option<(usize, Value)> {
-    let len = list::len(items);
-    let index = match truthy {
-        Truthy::Every(truth) => (truth && len > 0).then(|| if REVERSE { len - 1 } else { 0 }),
-        // Index 0 is the only falsy one.
-        Truthy::AfterFirst => (len > 1).then(|| if REVERSE { len - 1 } else { 1 }),
-        Truthy::Value => {
-            // SAFETY: `js_truthy` runs no code.
-            let values = unsafe { list::items_slice(&items) };
-            if REVERSE {
-                values.iter().rposition(|&value| js_truthy(value))
-            } else {
-                values.iter().position(|&value| js_truthy(value))
-            }
-        }
-    }?;
-    Some((index, item(items, index)))
 }
 
 fn array_find(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1450,21 +1406,14 @@ fn array_test<const MATCH: bool>(rt: &mut Rt, args: &[Value], export: &'static s
     let items = this_array!(rt, args, export);
     let callback = iteration_callable(rt, args)?;
     if let Some(pure) = pure_over(rt, items, callback)? {
-        let len = list::len(items);
-        let found = match Truthy::of(pure) {
-            Truthy::Every(truth) => len > 0 && truth == MATCH,
-            // Index 0 is the only falsy one.
-            Truthy::AfterFirst => len > usize::from(MATCH),
-            // SAFETY: `js_truthy` runs no code.
-            Truthy::Value => unsafe { list::items_slice(&items) }.iter().any(|&value| js_truthy(value) == MATCH),
-        };
-        return Ok(Value::from_bool(if found { MATCH } else { !MATCH }));
+        let found = Truthy::of(pure).first(MATCH, list::len(items), false, |index| Ok(item(items, index)))?;
+        return Ok(Value::from_bool(if found.is_some() { MATCH } else { !MATCH }));
     }
     let len = list::len(items);
     if let Some(result) = callback_arrays::test(rt, args, len, MATCH)? {
         return Ok(result);
     }
-    let callback = Callback::new(callback, arg(args, 2));
+    let callback = Callback::new(rt, callback, arg(args, 2))?;
     for index in 0..len {
         if let Some(value) = present_item(rt, items, index)?
             && js_truthy(visit(rt, &callback, value, index, args[0])?) == MATCH
@@ -1535,11 +1484,14 @@ pub(super) fn flatten_mapped_array(rt: &mut Rt, out: Gc<List>, mapped: Value) ->
 fn array_flat_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "flatMap");
     default_species_or!(rt, items, args, "flatMap");
+    let callback = iteration_callback(rt, args)?;
     let len = list::len(items);
-    if let Some(result) = callback_arrays::flat_map(rt, args, len)? {
+    // A kernel would call a pure callback; this loop reads and flattens without the calls.
+    if callback.pure(rt).is_none()
+        && let Some(result) = callback_arrays::flat_map(rt, args, len)?
+    {
         return Ok(result);
     }
-    let callback = iteration_callback(rt, args)?;
     let out = list::with_capacity(rt, 0)?;
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, out.value(rt));

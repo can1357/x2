@@ -538,7 +538,7 @@ fn for_each(
             kernel.call(rt, &[this, callback, cursor, step])
         });
     }
-    let callback = super::callback::Callback::new(callback, this_arg);
+    let callback = super::callback::Callback::new(rt, callback, this_arg)?;
     let mut cursor = Cursor::default();
     while let Some((key, value)) = table::of(&target).next(rt, target, &mut cursor) {
         callback.call(rt, &[value, key, this])?;
