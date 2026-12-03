@@ -3002,16 +3002,16 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 }
 
 /// `R[A] = R[B].name` where the exact plain dict `R[B]` holds `name` as an own accessor
-/// whose getter is a JS function of `this` alone: the getter (found at every execution by
-/// `js_dict_getter` at the trained entry and descriptor layout, else by `js_own_getter`, and
-/// guarded by identity) runs as an inlined frame with `R[B]` as `this`. One with another
-/// getter, or none, exits.
+/// whose getter is a JS function of at most `this` (`js_runtime::frame_getter`): the getter
+/// (found at every execution by `js_dict_getter` at the trained entry and descriptor layout,
+/// else by `js_own_getter`) runs as an inlined frame with `R[B]` as `this`. A nested
+/// function is guarded by its code, not its identity: a literal's getter is a new closure in
+/// each object. One with another getter, or none, exits.
 fn own_getter_read(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bool> {
     let object = rec.value(insn.b);
     let Some(getter) = js_runtime::own_js_getter(access::runtime(rec), object, name) else {
         return Ok(false);
     };
-    let getter = getter.value(access::runtime(rec));
     let receiver = access::value_ref(rec, insn.b)?;
     let key = rec.kobj(name)?;
     let key = rec.boxed(key)?;
@@ -3022,10 +3022,19 @@ fn own_getter_read(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bo
     } else {
         helpers::call(rec, members::JS_OWN_GETTER, &[receiver, key])?
     };
-    let expected = rec.kobj(getter)?;
-    let expected = rec.boxed(expected)?;
-    rec.guard(IrOp::EQ, found, expected)?;
-    rec.push_above_frame(getter, &[receiver], AboveResult::Write(insn.a))?;
+    let args = js_runtime::getter_args(getter, &receiver);
+    let nested = getter.code().has_flags(compiler::CodeFlags::NESTED);
+    let value = getter.value(access::runtime(rec));
+    if nested {
+        let function = super::calls::guard_closure_code(rec, found, getter.code())?;
+        rec.push_above_closure_frame(value, function, args, AboveResult::Write(insn.a))?;
+    } else {
+        // One function per evaluation of its module: its identity is the cheaper guard.
+        let expected = rec.kobj(value)?;
+        let expected = rec.boxed(expected)?;
+        rec.guard(IrOp::EQ, found, expected)?;
+        rec.push_above_frame(value, args, AboveResult::Write(insn.a))?;
+    }
     Ok(true)
 }
 

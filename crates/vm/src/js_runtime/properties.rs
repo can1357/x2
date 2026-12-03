@@ -671,22 +671,42 @@ pub fn own_getter(rt: &Rt, object: Value, key: Value) -> Option<Value> {
     Some(tuple::item(fields, 1))
 }
 
-/// [`own_getter`] when it is a JS function of `this` alone: the interpreter enters it as a
-/// frame above the read (`ops::js::JS_GET_PROP`), which a trace then records inline.
+/// [`own_getter`] when a read can run it as a frame above ([`frame_getter`]): the interpreter
+/// enters it there (`ops::js::JS_GET_PROP`), which a trace then records inline.
 pub fn own_js_getter(rt: &Rt, object: Value, key: Value) -> Option<Gc<crate::function::Function>> {
-    this_getter(own_getter(rt, object, key)?)
+    frame_getter(own_getter(rt, object, key)?)
 }
 
-/// `getter` when it is a JS function of `this` alone, which a read can run as a frame above.
+/// `getter` when it is a JS function a read can run as a frame above with
+/// [`getter_args`]: one whose only parameter is `this`, or one that takes nothing and never
+/// reads `this` (an arrow function, or a getter whose body does not mention it).
 #[inline]
-pub fn this_getter(getter: Value) -> Option<Gc<crate::function::Function>> {
+pub fn frame_getter(getter: Value) -> Option<Gc<crate::function::Function>> {
     use compiler::CodeFlags;
     let function = Gc::<crate::function::Function>::exact(getter)?;
     let code = function.code();
-    (code.has_flags(CodeFlags::JS | CodeFlags::JS_THIS)
-        && !code.has_flags(CodeFlags::VARARGS)
-        && code.argcount() == 1)
-        .then_some(function)
+    if !code.has_flags(CodeFlags::JS) || code.has_flags(CodeFlags::VARARGS) {
+        return None;
+    }
+    let accepted = if code.has_flags(CodeFlags::JS_THIS) {
+        code.argcount() == 1
+    } else {
+        // A plain call of no arguments, which the exact-arity entry takes as it stands.
+        code.argcount() == 0
+            && !code.has_flags(CodeFlags::METHOD)
+            && !code.has_flags(CodeFlags::JS_ARGUMENTS)
+            && !code.has_flags(CodeFlags::JS_NEW_TARGET)
+            && !code.is_resumable()
+            && function.fast_arity() == 0
+    };
+    accepted.then_some(function)
+}
+
+/// The arguments the frame of a [`frame_getter`] takes for a read of `receiver`: `this`,
+/// unless the getter has no parameter for it.
+#[inline]
+pub fn getter_args<T>(getter: Gc<crate::function::Function>, receiver: &T) -> &[T] {
+    if getter.code().argcount() == 0 { &[] } else { core::slice::from_ref(receiver) }
 }
 
 /// What makes a string key of JS storage an own accessor across receivers: a descriptor

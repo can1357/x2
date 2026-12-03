@@ -2998,6 +2998,21 @@ impl Recorder {
         self.push(function, Binding::Above(args, after), args.len(), None, None)
     }
 
+    /// [`Self::push_above_frame`] for a closure the caller has guarded by its code alone:
+    /// `function_ref` is the live function, whose cells the frame reads.
+    ///
+    /// # Errors
+    /// As [`Self::push_frame`].
+    pub fn push_above_closure_frame(
+        &mut self,
+        function: Value,
+        function_ref: IrRef,
+        args: &[IrRef],
+        after: AboveResult,
+    ) -> RecResult<()> {
+        self.push(function, Binding::Above(args, after), args.len(), None, Some(function_ref))
+    }
+
     /// The current frame's top relative to its base (`frame::frame_top`): its frame size, or
     /// its `nargs` when larger.
     fn frame_top(&self) -> usize {

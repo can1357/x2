@@ -1427,7 +1427,7 @@ pub unsafe fn JS_GET_PROP(st: &mut St, o: impl Operands) -> Ctl {
     {
         value
     } else if let Some(getter) = js_runtime::own_js_getter(rt, object, unsafe { (*site).name }) {
-        // An own accessor's JS getter of `this` alone runs as a frame above, as a cached
+        // An own accessor's JS getter of at most `this` runs as a frame above, as a cached
         // getter does (`JS_GET_PROP_CACHED`), so a trace records its body inline.
         generic!(st, o);
         // SAFETY: the active frame roots the code and its site.
@@ -1435,7 +1435,7 @@ pub unsafe fn JS_GET_PROP(st: &mut St, o: impl Operands) -> Ctl {
         let _ = slow!(st, o, train_get_prop(st.th, owner, site, object));
         // SAFETY: the getter takes the receiver alone. The instruction has no extension; its
         // return and exception continuations both point past the load.
-        return unsafe { frame::enter_py_above(st, o, getter, &[object], AfterCall::Write(o.a())) };
+        return unsafe { frame::enter_py_above(st, o, getter, js_runtime::getter_args(getter, &object), AfterCall::Write(o.a())) };
     } else {
         // SAFETY: the active frame roots the code and its site.
         let owner = unsafe { running_code(st) };
@@ -1461,10 +1461,10 @@ pub unsafe fn JS_GET_PROP_CACHED(st: &mut St, o: impl Operands) -> Ctl {
     let hit = if o.fast() {
         js_cache::get_prop_leaf(rt, cache, object)
     } else if let Some(getter) = js_cache::own_getter_hit(cache, object) {
-        // SAFETY: the receiver's proven own accessor holds this getter of `this` alone. The
+        // SAFETY: the receiver's proven own accessor holds this getter of at most `this`. The
         // instruction has no extension; its return and exception continuations both point
         // past the load.
-        return unsafe { frame::enter_py_above(st, o, getter, &[object], AfterCall::Write(o.a())) };
+        return unsafe { frame::enter_py_above(st, o, getter, js_runtime::getter_args(getter, &object), AfterCall::Write(o.a())) };
     } else {
         js_cache::get_prop_hit(rt, cache, object)
     };

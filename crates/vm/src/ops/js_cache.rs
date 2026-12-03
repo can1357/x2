@@ -2032,14 +2032,14 @@ pub fn getter_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<(Value, Gc
     None
 }
 
-/// The JS getter of `this` alone a [`Plan::DictGetter`] way finds on `object`, which the
-/// interpreter runs as a frame above the read.
+/// The JS getter a [`Plan::DictGetter`] way finds on `object` that the interpreter runs as a
+/// frame above the read (`js_runtime::frame_getter`).
 pub(super) fn own_getter_hit(site: &AttrCache, object: Value) -> Option<Gc<Function>> {
     for &plan in active_attr_cache(site)?.plans() {
         if let Plan::DictGetter { index, name, proof } = plan
             && let Some(getter) = dict_getter(object, index, name, proof)
         {
-            return js_runtime::this_getter(getter);
+            return js_runtime::frame_getter(getter);
         }
     }
     None

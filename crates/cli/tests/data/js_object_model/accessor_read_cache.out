@@ -1,0 +1,37 @@
+warm: 238400
+getter->data: 1,101,data now,2,undefined self=true keys=uimodemodeltoolsselfdoubledlast | other 2,102,20,4,undefined self=true keys=uimodemodeltoolsselfdoubledlast
+assigned data: 1,101,assigned,2,undefined self=true keys=uimodemodeltoolsselfdoubledlast
+data->getter: 1,101,getter again,2,undefined self=true keys=uimodemodeltoolsselfdoubledlast
+data->this getter: 102,101,getter again,204,undefined self=true keys=uimodemodeltoolsselfdoubledlast
+back to hidden data: 77,101,getter again,154,undefined self=true keys=uimodemodeltoolsselfdoubledlast enumerable=true
+deleted getter: 2,102,undefined,4,undefined self=true keys=uimodetoolsselfdoubledlast
+re-added as data: 2,102,plain,4,undefined self=true keys=uimodetoolsselfdoubledlastmodel {"value":"plain","writable":true,"enumerable":true,"configurable":true}
+deleted data: undefined,102,plain,NaN,undefined self=true keys=modetoolsselfdoubledlastmodel
+re-added data: 5,102,plain,10,undefined self=true keys=modetoolsselfdoubledlastmodeluiextra
+no accessors left: 5,102,plain,undefined,undefined self=false keys=modetoolslastmodeluiextra 6
+accessor returns: 5,102,plain,15,undefined self=false keys=modetoolslastmodeluiextradoubled
+setter only: 3,undefined,30,6,undefined self=true keys=uimodemodeltoolsselfdoubledlast
+throwing getter: 3,undefined,threw no model,6,undefined self=true keys=uimodemodeltoolsselfdoubledlast
+throws every time: 300
+getter deleting itself: 150 150 false
+inherited: 5,105,50,10,undefined self=true keys= true
+own shadows data: 50,105,50,100,undefined self=true keys=ui
+own shadows getter: 50,105,own,100,undefined self=true keys=ui
+shadow removed: 50,105,50,100,undefined self=true keys=ui
+receiver got a prototype: 5,105,50,10,from proto self=true keys=uimodemodeltoolsselfdoubledlast 5 50
+null prototype: 5,105,50,10,undefined self=true keys=uimodemodeltoolsselfdoubledlast
+child moved: 50,106,60,100,undefined self=true keys=ui
+frozen: 6,106,123,12,undefined self=true keys=uimodemodeltoolsselfdoubledlast true TypeError
+sealed: sealed write,107,9,NaN,undefined self=true keys=uimodemodeltoolsselfdoubledlast true
+proxy: 9,109,90,18,undefined self=true keys=uimodemodeltoolsselfdoubledlast true
+proxy trap: trapped,109,90,NaN,undefined self=true keys=uimodemodeltoolsselfdoubledlast true
+getter kind 0: 1 2 3 4
+getter kind 1: plain plain plain plain
+getter kind 2: arrow arrow arrow arrow
+getter kind 3: 41 41 41 41
+getter kind 4: 5 6 7 8
+getter kind 5: 0 0 0 0
+getter kind 6: 0 0 0 0
+getter kind 7: promise promise promise promise
+getter kind 8: holder holder holder holder
+again: 70650
