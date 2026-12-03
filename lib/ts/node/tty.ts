@@ -13,6 +13,7 @@ import { Writable } from "node:stream";
 import { ReadStream } from "internal:stdin";
 import { systemError } from "internal:bun/errors";
 import * as natives from "internal:modules";
+import { ObjectDefineProperty } from "internal:primordials";
 import { writeBytes } from "internal:pyutil";
 import { validateInt32, validateInteger } from "internal:validators";
 import type * as Readline from "node:readline";
@@ -42,8 +43,9 @@ function windowSize(fd: number): [number, number] | number {
  * `tty.WriteStream`: output to a terminal. Writes to descriptors 1 and 2 go through
  * Python's `sys.stdout`/`sys.stderr`, as `console`'s and `print`'s do, so all three stay in
  * order (and a worker's reach its parent); other descriptors are written directly, and
- * closed on destroy. `columns` and `rows` read the window size on each access; a `resize`
- * listener subscribes the stream to `SIGWINCH`.
+ * closed on destroy. `columns` and `rows` read the window size on each access until
+ * assigned, as tests faking a width do; a `resize` listener subscribes the stream to
+ * `SIGWINCH`.
  */
 export class WriteStream extends Writable {
 	readonly fd: number;
@@ -98,9 +100,17 @@ export class WriteStream extends Writable {
 		return typeof size === "number" ? undefined : size[0];
 	}
 
+	set columns(value: number | undefined) {
+		ObjectDefineProperty(this, "columns", { value, writable: true, enumerable: true, configurable: true });
+	}
+
 	get rows(): number | undefined {
 		const size = windowSize(this.fd);
 		return typeof size === "number" ? undefined : size[1];
+	}
+
+	set rows(value: number | undefined) {
+		ObjectDefineProperty(this, "rows", { value, writable: true, enumerable: true, configurable: true });
 	}
 
 	/** Emits `resize` when the window size differs from the one the last call saw. */

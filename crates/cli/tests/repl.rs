@@ -139,7 +139,8 @@ fake.on("error", error => output.write(`${error.syscall} failed, raw ${fake.isRa
 fake.setRawMode(true);
 fake.destroy();
 console.log(tty.isatty(0), tty.isatty(1), process.stdin instanceof tty.ReadStream, output instanceof tty.WriteStream, process.stderr instanceof tty.WriteStream);
-output.write(`${output.columns}x${output.rows}\n`);
+process.stderr.columns = 42;
+output.write(`${output.columns}x${output.rows} ${process.stderr.columns}\n`);
 output.on("resize", () => output.write(`resize ${output.columns}x${output.rows}\n`));
 input.setRawMode(true);
 input.setEncoding("utf8");
@@ -174,7 +175,7 @@ output.write("ready\n");
     assert!(status.success(), "{status}: {output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output),
-        "setRawMode failed, raw false\r\ntrue true true true true\r\n100x24\r\nready\r\n\
+        "setRawMode failed, raw false\r\ntrue true true true true\r\n100x24 42\r\nready\r\n\
          resize 120x30\r\nkey 1\r\n"
     );
 }
