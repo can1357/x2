@@ -3938,7 +3938,19 @@ unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd, yielded: Option<(
         .and_then(|(room, (flag, elided_await))| {
             crate::js_runtime::asyncfn::handoff_yield(vm, driver, object, flag, elided_await, value, room)
         });
+    // A coroutine's return that settles its promise and finds the next resumption with no
+    // allocation or user code keeps the frame's linkage, as a direct handoff does.
+    use crate::js_runtime::asyncfn::JobReturned;
+    let returned = match (end, room) {
+        (StepEnd::Returned(value), Some(room)) if object.kind() == GenKind::Coroutine => {
+            crate::js_runtime::asyncfn::job_returned(vm, driver, value, room)
+        }
+        _ => JobReturned::Unsettled,
+    };
+    let left = (!matches!(returned, JobReturned::Settled)).then_some(end);
     let next = if let Some(next) = handoff {
+        next
+    } else if let JobReturned::Next(next) = returned {
         next
     } else {
         // Only this path can allocate or enter user code. Publish the caller and
@@ -3955,7 +3967,7 @@ unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd, yielded: Option<(
         match rooted(vm, 2, |vm, slots| {
             slots.set(0, driver);
             slots.set(1, value);
-            crate::js_runtime::asyncfn::job_left(vm, driver, object, end, room)
+            crate::js_runtime::asyncfn::job_left(vm, driver, object, left, room)
         }) {
             Ok(Some(next)) => {
                 // This path can reenter or collect with the caller published.
@@ -4014,13 +4026,14 @@ unsafe fn run_job_traces(st: &mut St) -> Ctl {
     let vm = unsafe { VmThread::from_thread(th) };
     // No trace runs from a trace's own step, nor under a dispatch state that keeps anchors
     // from entering (recording, tracing, stepping, stress).
-    let nested = vm.jit_engine_ptr().is_none_or(|engine| {
-        // SAFETY: the installed engine lives until this VM drops or replaces it.
-        unsafe { engine.as_ref() }.running_traces() > vm.jit_local.floor_running.get()
-    });
-    if nested {
-        return Ctl::Next;
-    }
+    // (Asked only once a job has a trace to enter: most resume points have none.)
+    let nested = |vm: &VmThread| {
+        vm.jit_engine_ptr().is_none_or(|engine| {
+            // SAFETY: the installed engine lives until this VM drops or replaces it.
+            unsafe { engine.as_ref() }.running_traces() > vm.jit_local.floor_running.get()
+        })
+    };
+    let mut entered = false;
     loop {
         // SAFETY: `th` is the running thread; `st` is the job's frame at an instruction
         // start; a claimed slot is live and entered at once; after the trace the published
@@ -4036,9 +4049,10 @@ unsafe fn run_job_traces(st: &mut St) -> Ctl {
             let Some(slot) = code.jit_slot(st.pc).as_ref() else {
                 return Ctl::Next;
             };
-            if !slot.trace || !slot.try_claim(th, st.pc, base, code) {
+            if !slot.trace || (!entered && nested(vm)) || !slot.try_claim(th, st.pc, base, code) {
                 return Ctl::Next;
             }
+            entered = true;
             let word = jit_api::run_claimed(th, slot, base, st.kbase);
             let (pc, at) = ((*th).pc, (*th).base);
             match word {

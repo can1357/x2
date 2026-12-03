@@ -988,19 +988,65 @@ fn enqueue_first(vm: &mut VmThread, job: Job, frame: Option<Value>) -> PyResult<
 /// Appends `job`, to run in the context `frame`, to the microtasks of the host `hv` (the
 /// bound value of `JS_HOST_KEY`).
 #[inline(always)]
-fn enqueue_on(vm: &mut VmThread, hv: Value, mut job: Job, frame: Value) -> PyResult<()> {
+fn enqueue_on(vm: &mut VmThread, hv: Value, job: Job, frame: Value) -> PyResult<()> {
+    let h = bound_host(&hv);
+    append(&vm.rt, hv, h, job, frame);
+    if h.draining.get() {
+        return Ok(());
+    }
+    request_drain(vm, hv, h)
+}
+
+/// [`enqueue_on`] without the drain request: the last microtask of the host `h` of `hv`.
+#[inline(always)]
+fn append(rt: &Rt, hv: Value, h: &JsHost, mut job: Job, frame: Value) {
     // The unselected `then` callback and its captured values need not survive
     // settlement just because the selected callback is waiting for its FIFO turn.
     if let JobKind::Reaction(ReactionKind::Then | ReactionKind::Handle, to) = job.kind {
         job.v[if to == PromiseState::Fulfilled { 2 } else { 1 }] = Value::UNDEFINED;
     }
-    let h = bound_host(&hv);
     h.microtasks.borrow_mut().push_back(ScheduledJob { job, frame });
-    barrier(&vm.rt, hv);
-    if h.draining.get() {
-        return Ok(());
+    barrier(rt, hv);
+}
+
+/// The straight end of a job of the persistent job driver whose coroutine, driven by the
+/// promise `driver`, returned `value`, as `asyncfn::job_left` does it when settling takes
+/// no allocation, safepoint or user code (`promise::fulfill_driver`): the promise's one
+/// reaction is queued in its context, and the microtask that follows is popped when it is a
+/// resumption whose frame fits `room` value-stack slots and the recursion limit. Only the
+/// job driver calls this, with no tracing function active.
+#[inline]
+pub(super) fn job_returned(vm: &VmThread, driver: Value, value: Value, room: usize) -> asyncfn::JobReturned {
+    let hv = bound(vm);
+    if hv.is_unbound() {
+        return asyncfn::JobReturned::Unsettled;
     }
-    request_drain(vm, hv, h)
+    let h = bound_host(&hv);
+    if !h.draining.get() || h.exit_requested.get() {
+        return asyncfn::JobReturned::Unsettled;
+    }
+    let Some(reaction) = promise::fulfill_driver(&vm.rt, driver, value) else {
+        return asyncfn::JobReturned::Unsettled;
+    };
+    if let Some((job, frame)) = reaction {
+        append(&vm.rt, hv, h, job, frame);
+    }
+    let mut queue = h.microtasks.borrow_mut();
+    let Some(&ScheduledJob { job, frame }) = queue.front() else {
+        return asyncfn::JobReturned::Settled;
+    };
+    let Some(resumption) = asyncfn::job_resumption(&vm.rt, &job) else {
+        return asyncfn::JobReturned::Settled;
+    };
+    if resumption.object.nslots() + FRAME_HEADER_SLOTS > room
+        || vm.rt.th.depth >= vm.rt.th.recursion_limit()
+    {
+        return asyncfn::JobReturned::Settled;
+    }
+    queue.pop_front();
+    drop(queue);
+    h.enter_job(&vm.rt, hv, frame, resumption.driver);
+    asyncfn::JobReturned::Next(resumption)
 }
 
 /// `queueMicrotask(f)`: calls `f()` from the next checkpoint; its errors are uncaught.

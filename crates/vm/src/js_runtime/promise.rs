@@ -755,22 +755,7 @@ fn settle_pending(
     if b & SPILLED != 0 {
         return settle_spilled(vm, fields, kind, to, value);
     }
-    // The one inline reaction: its job straight from the fields, unless it is the
-    // pass-through of a fulfilled promise nobody holds ([`enqueue_reaction`]).
-    if let Some(kind) = kind.is_int().then(|| kind.as_int()).and_then(ReactionKind::from_int)
-        && !(kind == ReactionKind::Handle
-            && to == PromiseState::Fulfilled
-            && fields.get(P_R0_B as usize).is_undefined())
-    {
-        let job = Job {
-            kind: JobKind::Reaction(kind, to),
-            v: [
-                fields.get(P_R0_A as usize),
-                fields.get(P_R0_B as usize),
-                fields.get(P_R0_C as usize),
-                value,
-            ],
-        };
+    if let Some(job) = inline_job(fields, kind, to, value) {
         host::enqueue_reaction(vm, job, fields.get(P_CONTEXT as usize))?;
     }
     for index in [P_R0_A, P_R0_B, P_R0_C, P_CONTEXT] {
@@ -778,6 +763,58 @@ fn settle_pending(
         unsafe { fields.put(index as usize, Value::UNBOUND) };
     }
     Ok(())
+}
+
+/// The job of the one inline reaction `kind` of the promise whose fields are `fields`,
+/// settling as `to` with `value`: straight from the fields; `None` for the pass-through of
+/// a fulfilled promise nobody holds ([`enqueue_reaction`]).
+#[inline(always)]
+fn inline_job(fields: View, kind: Value, to: PromiseState, value: Value) -> Option<Job> {
+    let kind = kind.is_int().then(|| kind.as_int()).and_then(ReactionKind::from_int)?;
+    if kind == ReactionKind::Handle
+        && to == PromiseState::Fulfilled
+        && fields.get(P_R0_B as usize).is_undefined()
+    {
+        return None;
+    }
+    Some(Job {
+        kind: JobKind::Reaction(kind, to),
+        v: [
+            fields.get(P_R0_A as usize),
+            fields.get(P_R0_B as usize),
+            fields.get(P_R0_C as usize),
+            value,
+        ],
+    })
+}
+
+/// Fulfills the driver promise `p` with what its coroutine returned, as [`clear_driven`]
+/// and [`resolve`] do, when that takes no allocation, safepoint or user code: `value` is no
+/// object (nothing to adopt) and `p` is pending with at most its inline reaction, whose job
+/// and context are returned for the caller to enqueue (`Some(None)`: nothing awaits `p`).
+/// `None`, with nothing done, for anything else.
+#[inline]
+pub(super) fn fulfill_driver(rt: &Rt, p: Value, value: Value) -> Option<Option<(Job, Value)>> {
+    let fields = View::of(p)?;
+    let b = state_word(fields.get(P_STATE as usize));
+    if is_object(value) || b & (STATE_MASK | LOCKED | SPILLED) != 0 {
+        return None;
+    }
+    let kind = fields.get(P_PAYLOAD as usize);
+    let reaction = if kind.is_unbound() {
+        None
+    } else {
+        inline_job(fields, kind, PromiseState::Fulfilled, value)
+            .map(|job| (job, fields.get(P_CONTEXT as usize)))
+    };
+    fields.set(rt, P_PAYLOAD as usize, value);
+    for index in [P_R0_A, P_R0_B, P_R0_C, P_CONTEXT, P_CORO] {
+        // SAFETY: an immediate.
+        unsafe { fields.put(index as usize, Value::UNBOUND) };
+    }
+    // SAFETY: an immediate.
+    unsafe { fields.put(P_STATE as usize, small(b | PromiseState::Fulfilled as i64)) };
+    Some(reaction)
 }
 
 /// The reactions of a promise that spilled past its inline one, settled as `to` with

@@ -2014,6 +2014,26 @@ pub(crate) struct JobResumption {
     pub(crate) skip_unpack: bool,
 }
 
+/// What became of a job whose coroutine returned ([`job_returned`]).
+pub(crate) enum JobReturned {
+    /// Nothing was done: [`job_left`] settles the driver promise.
+    Unsettled,
+    /// The driver promise is settled; [`job_left`] goes on with the microtasks that follow.
+    Settled,
+    /// The driver promise is settled and the next microtask, a resumption, is popped with
+    /// its context installed.
+    Next(JobResumption),
+}
+
+/// The straight end of a job whose coroutine, driven by the promise `driver`, returned
+/// `value` in the persistent job driver with `room` value-stack slots above its frame's
+/// base and no tracing function active: no allocation, safepoint or user code
+/// (`host::job_returned`).
+#[inline]
+pub(crate) fn job_returned(vm: &VmThread, driver: Value, value: Value, room: usize) -> JobReturned {
+    host::job_returned(vm, driver, value, room)
+}
+
 /// The resumption the microtask `job` makes when the persistent job driver can run it: an
 /// `Await` or fulfilled `AwaitValue` reaction, or a `Resume` job, whose driver's frame is
 /// suspended (a driver promise's coroutine, or the raw generator of an async generator
@@ -2196,7 +2216,8 @@ pub(crate) fn handoff_yield(
 }
 
 /// Finishes the microtask whose frame, the raw object `object` of `driver`, left the
-/// persistent job driver as `end` (the exception pending for [`StepEnd::Raised`]), as
+/// persistent job driver as `end` (the exception pending for [`StepEnd::Raised`]; `None`
+/// when `host::job_returned` finished it already), as
 /// [`step`] does; then, given the `room` (value-stack slots above the frame's base) to go on
 /// in place, runs the microtasks that follow up to the next one the driver can run, which
 /// it pops and returns (`host::next_job_resumption`).
@@ -2207,21 +2228,26 @@ pub(crate) fn job_left(
     vm: &mut VmThread,
     driver: Value,
     object: AnyGen,
-    end: StepEnd,
+    end: Option<StepEnd>,
     room: Option<usize>,
 ) -> PyResult<Option<JobResumption>> {
     // Only wrapper jobs resume raw async generators; a promise driver resumes a
     // coroutine or iterator (suspended_driver). No driver subtype lookup needed.
-    if object.kind() == GenKind::AsyncGenerator {
-        let result = sent_of(vm, end);
-        finish_resumed(vm, driver, object, result, true)?;
-    } else if let StepEnd::Returned(value) = end {
-        // The coroutine's return settles its promise (`finish_stepped`'s first arm).
-        promise::clear_driven(&vm.rt, driver);
-        promise::resolve(vm, driver, value)?;
-    } else {
-        let result = sent_of(vm, end);
-        finish_stepped(vm, driver, object, result, true)?;
+    match end {
+        None => {}
+        Some(end) if object.kind() == GenKind::AsyncGenerator => {
+            let result = sent_of(vm, end);
+            finish_resumed(vm, driver, object, result, true)?;
+        }
+        Some(StepEnd::Returned(value)) => {
+            // The coroutine's return settles its promise (`finish_stepped`'s first arm).
+            promise::clear_driven(&vm.rt, driver);
+            promise::resolve(vm, driver, value)?;
+        }
+        Some(end) => {
+            let result = sent_of(vm, end);
+            finish_stepped(vm, driver, object, result, true)?;
+        }
     }
     match room {
         Some(room) => host::next_job_resumption(vm, room),
