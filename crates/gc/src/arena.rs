@@ -185,9 +185,11 @@ pub struct Arena {
     slot_magic: u64,
     /// Set while the arena may hold young objects and needs the next minor sweep.
     young: bool,
-    /// Index in the class's free-slot list, if listed. A retained young arena can be
-    /// swept again without a cursor having taken it off that list.
+    /// Index in its free-slot list, if listed. A retained young arena can be swept again
+    /// without a cursor having taken it off that list.
     available: Option<usize>,
+    /// Free slots when it was listed: selects its list ([`Self::band`]).
+    listed_free: usize,
     /// Words per bitmap: one bit per slot.
     words: usize,
     /// The [`BITMAPS`] side bitmaps, each `words` long, one after the other: bit `i` of
@@ -205,6 +207,16 @@ pub struct Arena {
 /// builds and `--gc-verify`): a freed object then reads as kind 0xcb (unregistered) with a
 /// non-canonical type pointer, so a use after free traps or fails verification at once.
 pub const POISON: u8 = 0xcb;
+
+/// Occupancy bands of the free-slot lists: quarters of an arena's slots in use.
+const BANDS: usize = 4;
+/// Bands whose arenas a cursor takes before any other memory: under a quarter in use, so
+/// objects allocated together land in long free runs next to each other. The other bands
+/// are dense: their free slots lie scattered between old objects.
+const SPARSE_BANDS: usize = 1;
+/// The share of the committed arena bytes (one in this many) that the free slots of
+/// listed dense arenas may add up to while cursors pass them over for empty chunks.
+const HOLE_SHARE: usize = 16;
 
 /// Bitmap of allocated slots.
 const ALLOCATED: usize = 0;
@@ -233,6 +245,7 @@ impl Arena {
             slot_magic: (1_u64 << MAGIC_SHIFT).div_ceil(class.bytes() as u64),
             young: false,
             available: None,
+            listed_free: 0,
             words,
             bits: vec![0; BITMAPS * words].into_boxed_slice(),
         }
@@ -255,6 +268,11 @@ impl Arena {
 
     const fn word_count(&self) -> usize {
         self.words
+    }
+
+    /// The occupancy band of its free-slot list: the quarter of its slots in use.
+    const fn band(&self) -> usize {
+        (self.slot_count - self.listed_free) * BANDS / self.slot_count
     }
 
     /// Word `word` (below [`Self::word_count`]) of bitmap `map` (below [`BITMAPS`]).
@@ -654,8 +672,11 @@ pub struct Arenas {
     /// cycle lets a same-class refill reuse both it and its bitmap allocation.
     #[expect(clippy::vec_box, reason = "recycle the descriptor allocation as well as its bitmaps")]
     cached_chunks: Vec<Box<Arena>>,
-    /// Per class, the arenas a sweep left with free slots, not yet given to a cursor.
-    available: [Vec<usize>; CLASS_COUNT],
+    /// Per class and occupancy band ([`Arena::band`]), the arenas a sweep left with free
+    /// slots, not yet given to a cursor.
+    available: [[Vec<usize>; BANDS]; CLASS_COUNT],
+    /// Bytes of the free slots in the listed arenas of the dense bands.
+    dense_free: usize,
     /// Arenas that may hold young objects, from allocation or finalizer rescue.
     young: Vec<usize>,
 }
@@ -715,7 +736,8 @@ impl Arenas {
             free_chunks: spare.free_chunks,
             spare_chunks: spare.dirty_chunks,
             cached_chunks: Vec::new(),
-            available: [const { Vec::new() }; CLASS_COUNT],
+            available: [const { [const { Vec::new() }; BANDS] }; CLASS_COUNT],
+            dense_free: 0,
             young: Vec::new(),
         }
     }
@@ -976,8 +998,8 @@ impl Arenas {
     }
 
     /// Points an exhausted `cursor` at up to `max_slots` free slots: further slots of its
-    /// arena, then arenas a sweep left with room, then a new arena. Every arena a cursor
-    /// takes joins the young list.
+    /// arena, then the arena [`Self::take_listed`] picks among those a sweep left with
+    /// room, then a new arena. Every arena a cursor takes joins the young list.
     pub fn refill(
         &mut self,
         cursor: &mut Cursor,
@@ -1004,14 +1026,13 @@ impl Arenas {
                     return Ok(());
                 }
             }
-            let arena = match self.available[class.index()].pop() {
-                Some(chunk) => self.table[chunk],
+            let arena = match self.take_listed(class) {
+                Some(arena) => arena,
                 None => self.open_arena(class)?.as_ptr(),
             };
             // SAFETY: the arena is a live descriptor owned by this table; the place
             // expressions create no references.
             unsafe {
-                (*arena).available = None;
                 if !(*arena).young {
                     (*arena).young = true;
                     self.young.push((*arena).chunk);
@@ -1020,6 +1041,65 @@ impl Arenas {
             cursor.arena = arena;
             cursor.next_word = 0;
         }
+    }
+
+    /// Takes the listed arena of `class` that a cursor should fill next; `None` when an
+    /// empty chunk is the better choice or nothing is listed.
+    ///
+    /// Sparse arenas come first. A dense arena's holes scatter the objects a cursor puts
+    /// there between old ones (pi's event fan-out spent a tenth of its mutator time on the
+    /// cache misses), so an empty chunk is preferred to them while the holes passed over
+    /// stay within the [`HOLE_SHARE`] of the committed bytes; past it the cursor fills the
+    /// emptiest dense arenas of its class until they are. A cursor thus takes an empty
+    /// chunk past a listed dense arena only while all the unused holes cost at most that
+    /// share.
+    fn take_listed(&mut self, class: SizeClass) -> Option<*mut Arena> {
+        let lists = &self.available[class.index()];
+        let listed = |bands: &[Vec<usize>]| bands.iter().position(|list| !list.is_empty());
+        let band = match listed(&lists[..SPARSE_BANDS]) {
+            Some(band) => band,
+            None if self.dense_free.saturating_mul(HOLE_SHARE) <= self.committed_bytes() => {
+                return None;
+            }
+            None => SPARSE_BANDS + listed(&lists[SPARSE_BANDS..])?,
+        };
+        let arena = self.table[*lists[band].last()?];
+        self.unlist(arena);
+        Some(arena)
+    }
+
+    /// Takes `arena`, a live descriptor of this table, off its free-slot list, if listed.
+    fn unlist(&mut self, arena: *mut Arena) {
+        // SAFETY: the caller passes a live descriptor owned by this table and holds no
+        // reference to it.
+        let entry = unsafe { &mut *arena };
+        let Some(index) = entry.available.take() else {
+            return;
+        };
+        let band = entry.band();
+        if band >= SPARSE_BANDS {
+            self.dense_free -= entry.listed_free * entry.class.bytes();
+        }
+        let list = &mut self.available[entry.class.index()][band];
+        list.swap_remove(index);
+        if let Some(&moved) = list.get(index) {
+            // SAFETY: the free lists contain distinct, live chunks.
+            unsafe { (*self.table[moved]).available = Some(index) };
+        }
+    }
+
+    /// Lists `arena`, a live unlisted descriptor of this table with `free` free slots.
+    fn list(&mut self, arena: *mut Arena, free: usize) {
+        // SAFETY: as in `unlist`.
+        let entry = unsafe { &mut *arena };
+        entry.listed_free = free;
+        let band = entry.band();
+        if band >= SPARSE_BANDS {
+            self.dense_free += free * entry.class.bytes();
+        }
+        let list = &mut self.available[entry.class.index()][band];
+        entry.available = Some(list.len());
+        list.push(entry.chunk);
     }
 
     /// Reuses a committed empty chunk, or commits one, as an arena of `class`.
@@ -1084,16 +1164,7 @@ impl Arenas {
     fn close_arena(&mut self, chunk: usize, cache_chunks: usize, poison: bool) {
         let arena = self.table[chunk];
         // A minor may empty a retained arena before a cursor reuses its free slots.
-        // SAFETY: `chunk` names a live descriptor, still owned by the table.
-        let entry = unsafe { &*arena };
-        if let Some(index) = entry.available {
-            let list = &mut self.available[entry.class.index()];
-            list.swap_remove(index);
-            if let Some(&moved) = list.get(index) {
-                // SAFETY: the free list contains distinct, live chunks.
-                unsafe { (*self.table[moved]).available = Some(index) };
-            }
-        }
+        self.unlist(arena);
         self.table[chunk] = ptr::null_mut();
         // SAFETY: the entry came from `Box::into_raw`, and it was just removed from the table.
         let descriptor = unsafe { Box::from_raw(arena) };
@@ -1192,7 +1263,7 @@ impl Arenas {
             .chain(self.cached_chunks.iter().map(Box::as_ref))
             .map(|arena| size_of::<Arena>() + arena.bits.len() * size_of::<u64>())
             .sum();
-        let lists: usize = self.available.iter().map(Vec::capacity).sum::<usize>()
+        let lists: usize = self.available.iter().flatten().map(Vec::capacity).sum::<usize>()
             + self.free_chunks.capacity()
             + self.cached_chunks.capacity()
             + self.young.capacity();
@@ -1214,34 +1285,40 @@ impl Arenas {
         let mut young = mem::take(&mut self.young);
         let slots = self.table.len();
         if scope == Scope::Full {
-            for list in &mut self.available {
+            for list in self.available.iter_mut().flatten() {
                 list.clear();
             }
+            self.dense_free = 0;
         }
         let mut census = Census::default();
         let mut sweep = |chunk: usize| {
+            let entry = self.table[chunk];
             // SAFETY: non-null table entries are live descriptors owned by this table, and
             // nothing else refers to them during the sweep.
-            let Some(arena) = (unsafe { self.table[chunk].as_mut() }) else {
+            let Some(arena) = (unsafe { entry.as_mut() }) else {
                 return false;
             };
             if scope == Scope::Full {
                 arena.available = None;
             }
             let counts = arena.sweep(scope, poison, release);
-            let (class, slot_count) = (arena.class, arena.slot_count);
+            let free = arena.slot_count - counts.objects;
+            let listed = arena.available.is_some().then_some(arena.listed_free);
+            arena.young = counts.retained_young != 0;
+            let young = arena.young;
             census = census.plus(counts);
             if counts.objects == 0 {
                 self.close_arena(chunk, cache_chunks, poison);
                 return false;
             }
-            if counts.objects < slot_count && arena.available.is_none() {
-                let list = &mut self.available[class.index()];
-                arena.available = Some(list.len());
-                list.push(chunk);
+            // A retained arena that lost objects since it was listed may change band.
+            if listed != Some(free) {
+                self.unlist(entry);
+                if free != 0 {
+                    self.list(entry, free);
+                }
             }
-            arena.young = counts.retained_young != 0;
-            arena.young
+            young
         };
         match scope {
             Scope::Young => young.retain(|&chunk| sweep(chunk)),
@@ -1690,6 +1767,50 @@ mod tests {
             assert_ne!(allocate(&mut arenas), live);
         }
         assert_eq!(arenas.committed_bytes(), 3 * ARENA_SIZE);
+    }
+
+    /// Dense arenas' holes scatter what a cursor allocates between old objects: a cursor
+    /// fills sparse arenas, then empty chunks, and dense holes only while they exceed
+    /// their share of the committed bytes.
+    #[test]
+    fn cursors_pass_dense_holes_for_empty_chunks_only_within_their_share() {
+        let mut arenas = Arenas::reserve(8 * ARENA_SIZE).expect("reserve");
+        let class = SizeClass::from_index(CLASS_COUNT - 1);
+        let slots = ARENA_SIZE / class.bytes();
+        // Free slots of each dense arena: two such arenas pass the share, one does not.
+        let holes = slots / 8;
+        let base = arenas.span().start;
+        let chunk = |slot: NonNull<u8>| (slot.addr().get() - base) / ARENA_SIZE;
+        let take = |arenas: &mut Arenas, cursor: &mut Cursor, count: usize| {
+            arenas
+                .refill(cursor, class, count, Release::NotNeeded)
+                .expect("refill");
+            let taken: Vec<_> = (0..count)
+                .map(|_| cursor.take(class.bytes(), Release::NotNeeded).expect("slot"))
+                .collect();
+            arenas.publish(cursor);
+            taken
+        };
+        // Chunk 0 keeps one object; chunks 1 and 2 keep all but `holes`.
+        let mut cursor = Cursor::EMPTY;
+        for kept in [1, slots - holes, slots - holes] {
+            for &slot in &take(&mut arenas, &mut cursor, slots)[..kept] {
+                arenas.mark(slot.addr().get(), Mark::Minor, false);
+            }
+        }
+        arenas.sweep(Scope::Young, false, 0, &mut |_| {});
+        assert_eq!(arenas.committed_bytes(), 3 * ARENA_SIZE);
+
+        let mut cursor = Cursor::EMPTY;
+        let sparse = take(&mut arenas, &mut cursor, slots - 1);
+        assert!(sparse.iter().all(|&slot| chunk(slot) == 0), "the sparse arena first");
+        let dense = take(&mut arenas, &mut cursor, holes);
+        assert!(dense.iter().all(|&slot| chunk(slot) == chunk(dense[0])));
+        assert!(matches!(chunk(dense[0]), 1 | 2), "dense holes past their share");
+        assert_eq!(arenas.committed_bytes(), 3 * ARENA_SIZE);
+        // The holes left are within it: an empty chunk keeps the next objects together.
+        let fresh = take(&mut arenas, &mut cursor, holes);
+        assert!(fresh.iter().all(|&slot| chunk(slot) == 3), "an empty chunk");
     }
 
     #[test]
