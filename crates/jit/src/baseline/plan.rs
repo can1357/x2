@@ -94,11 +94,16 @@ pub(super) const SHARED_ENTRIES: i64 = offset_of!(Shared, entries) as i64;
 pub(super) const SHARED_EXITS: i64 = offset_of!(Shared, exits) as i64;
 pub(super) const SHARED_JS_IN: i64 = offset_of!(Shared, js_in_words) as i64;
 pub(super) const SHARED_CARD_CACHE: i64 = offset_of!(Shared, card_cache) as i64;
+/// `KBASE` of a function: its code's once linked, else the unlinked header's.
 pub(super) const FUNC_KBASE: i64 = Function::KBASE_OFFSET as i64;
-pub(super) const FUNC_ENTRY: i64 = Function::ENTRY_OFFSET as i64;
+/// The entry word in the K block header, from a function's `KBASE`.
+pub(super) const K_ENTRY: i64 = vm::code::Code::K_ENTRY_OFFSET as i64;
 pub(super) const FUNC_VERSION: i64 = Function::VERSION_OFFSET as i64;
-pub(super) const FUNC_ARITY: i64 = Function::FAST_ARITY_OFFSET as i64;
-pub(super) const FUNC_RECEIVER_ARITY: i64 = Function::RECEIVER_ARITY_OFFSET as i64;
+/// The exact arities in the K block header, from a function's `KBASE` (none in the
+/// unlinked header: the compare with a call's count is what keeps unlinked functions off
+/// the exact paths).
+pub(super) const K_ARITY: i64 = vm::code::Code::K_FAST_ARITY_OFFSET as i64;
+pub(super) const K_RECEIVER_ARITY: i64 = vm::code::Code::K_RECEIVER_ARITY_OFFSET as i64;
 pub(super) const FUNC_CODE: i64 = Function::CODE_OFFSET as i64;
 pub(super) const CODE_FRAMESIZE: i64 = vm::code::Code::FRAMESIZE_OFFSET as i64;
 pub(super) const FUNC_GLOBALS: i64 = Function::GLOBALS_OFFSET as i64;

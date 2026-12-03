@@ -1303,13 +1303,18 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
             asm.cmpm(R11, R8, 0);
             asm.jcc(Cond::Ne, receiver);
             asm.alui(Alu::Add, R8, 8);
-            asm.ldh(RAX, R10, FUNC_ARITY);
+            asm.ld(RAX, R10, FUNC_KBASE);
+            asm.ldh(RAX, RAX, K_ARITY);
             asm.jmp(compare);
             asm.bind(receiver);
             asm.alui(Alu::Add, RSI, 1);
-            asm.ldh(RAX, R10, FUNC_RECEIVER_ARITY);
+            asm.ld(RAX, R10, FUNC_KBASE);
+            asm.ldh(RAX, RAX, K_RECEIVER_ARITY);
             asm.bind(compare);
-        } else { asm.ldh(RAX, R10, FUNC_ARITY); }
+        } else {
+            asm.ld(RAX, R10, FUNC_KBASE);
+            asm.ldh(RAX, RAX, K_ARITY);
+        }
         let bound = asm.label();
         asm.alu(Alu::Cmp, RAX, RSI);
         asm.jcc(Cond::E, bound);
@@ -1354,8 +1359,8 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
         asm.payload(R10, RAX);
         asm.bind(finish);
         asm.alui(Alu::Add, RSP, 8);
-        asm.ld(RAX, R10, FUNC_ENTRY);
         asm.ld(KBASE, R10, FUNC_KBASE);
+        asm.ld(RAX, KBASE, K_ENTRY);
         asm.unless_allowed(exit_continue);
         asm.ld(R11, KBASE, K_BASELINE);
         asm.test(R11);
@@ -5549,7 +5554,8 @@ impl Compiler<'_, '_> {
         // The resume point: the function's entry word plus the object's pc.
         self.asm.ld32(RSI, RCX, GEN_PC);
         self.asm.payload(R10, R10);
-        self.asm.ld(RAX, R10, FUNC_ENTRY);
+        self.asm.ld(RAX, R10, FUNC_KBASE);
+        self.asm.ld(RAX, RAX, K_ENTRY);
         let resume = self.asm.mi(RAX, RSI, Scale::S4, 0);
         self.asm.e(|e| e.lea(X, RAX, resume));
         self.asm.mov(BASE, R8);
@@ -6857,7 +6863,8 @@ impl Compiler<'_, '_> {
         // `__init__` (live: the current class holds it) takes exactly the arguments; its
         // frame fits the stack.
         self.asm.payload(R11, R11);
-        self.asm.ldh(RCX, R11, FUNC_ARITY);
+        self.asm.ld(RCX, R11, FUNC_KBASE);
+        self.asm.ldh(RCX, RCX, K_ARITY);
         self.asm.cmpi32(RCX, (count + 1) as u32);
         self.asm.jcc(Cond::Ne, slow);
         self.asm.ld(RCX, R11, FUNC_CODE);
@@ -6976,7 +6983,7 @@ impl Compiler<'_, '_> {
                 }
                 let with_this = method && !no_self;
                 self.push_frame(pc, len, ins, window + usize::from(no_self), count + usize::from(with_this),
-                    if with_this { FUNC_RECEIVER_ARITY } else { FUNC_ARITY }, miss, miss);
+                    if with_this { K_RECEIVER_ARITY } else { K_ARITY }, miss, miss);
                 cold = Some(core::mem::replace(&mut self.asm.section, Section::Cold));
                 self.asm.bind(miss);
             }
@@ -6993,17 +7000,17 @@ impl Compiler<'_, '_> {
             self.asm.imm(R11, NO_SELF);
             self.asm.cmpm(R11, BASE, window as i64 * 8);
             self.asm.jcc(Cond::E, no_self);
-            self.push_frame(pc, len, ins, window, count + 1, FUNC_RECEIVER_ARITY, slow, slow);
+            self.push_frame(pc, len, ins, window, count + 1, K_RECEIVER_ARITY, slow, slow);
             // A `NoSelf` window and a bound method are out of line: a method call's
             // receiver is in its window when `LOAD_METHOD` found a function.
             let section = core::mem::replace(&mut self.asm.section, Section::Cold);
             self.asm.bind(no_self);
-            self.push_frame(pc, len, ins, window + 1, count, FUNC_ARITY, slow, bound);
+            self.push_frame(pc, len, ins, window + 1, count, K_ARITY, slow, bound);
             self.asm.bind(bound);
             self.push_bound(pc, len, ins, count, slow, false);
             self.asm.section = section;
         } else {
-            self.push_frame(pc, len, ins, window, count, FUNC_ARITY, slow, bound);
+            self.push_frame(pc, len, ins, window, count, K_ARITY, slow, bound);
             let section = core::mem::replace(&mut self.asm.section, Section::Cold);
             self.asm.bind(bound);
             self.push_bound(pc, len, ins, count, slow, true);
@@ -7014,8 +7021,8 @@ impl Compiler<'_, '_> {
 
     /// The frame push of a call whose callee is in `R[B-2]` and whose `nargs` arguments start
     /// at `R[window]`; `bound` when the callee is no exact Python function (`rax` = the
-    /// callee, `rcx` = its tag), `slow` unless its `arity` field ([`FUNC_ARITY`], or
-    /// [`FUNC_RECEIVER_ARITY`] when the window starts with a receiver) is `nargs`.
+    /// callee, `rcx` = its tag), `slow` unless its `arity` field ([`K_ARITY`], or
+    /// [`K_RECEIVER_ARITY`] when the window starts with a receiver) is `nargs`.
     fn push_frame(
         &mut self,
         pc: usize,
@@ -7058,7 +7065,7 @@ impl Compiler<'_, '_> {
         self.asm.tag(RCX, RAX);
         self.asm.cmpi(RCX, FUNC_HI);
         self.asm.jcc(Cond::Ne, slow);
-        self.enter_frame(pc, len, ins, ins.b(), given + 1, FUNC_RECEIVER_ARITY, slow, Some(shift));
+        self.enter_frame(pc, len, ins, ins.b(), given + 1, K_RECEIVER_ARITY, slow, Some(shift));
     }
 
     /// The common frame push (`rax` = the exact function): the guard of its `arity` field
@@ -7078,7 +7085,10 @@ impl Compiler<'_, '_> {
     ) {
         self.asm.imm(RDX, Value::PAYLOAD_MASK);
         self.asm.alu(Alu::And, RDX, RAX);
-        let arity = self.asm.m(RDX, arity);
+        // The callee's `KBASE`, whose header holds its arities; `rdi` is free until the
+        // depth check.
+        self.asm.ld(RDI, RDX, FUNC_KBASE);
+        let arity = self.asm.m(RDI, arity);
         // A frame holds at most 4095 arguments (`call`), so the count fits 16 bits.
         self.asm.e(|e| forms::cmp_rm16_imm16(e, RegMem::Mem(arity), nargs as u16));
         self.asm.jcc(Cond::Ne, slow);
@@ -7121,8 +7131,8 @@ impl Compiler<'_, '_> {
     /// its machine code from its `ENTER` when it has some and the tier is still allowed, else
     /// the interpreter at its word 0.
     fn enter_callee(&mut self) {
-        self.asm.ld(RAX, RDX, FUNC_ENTRY);
         self.asm.ld(KBASE, RDX, FUNC_KBASE);
+        self.asm.ld(RAX, KBASE, K_ENTRY);
         let interpret = self.to_continue;
         self.asm.unless_allowed(interpret);
         // No machine code of this tier: the transfer enters a function-entry trace anchored

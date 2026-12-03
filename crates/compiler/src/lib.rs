@@ -90,7 +90,7 @@ pub mod build {
 pub use code::{
     CallSite, CellDesc, CellIdx, CellSource, ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant,
     EnvSpec, ExceptionEntry, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, LimitError, Location,
-    MAX_FRAMESIZE, NameIdx, PositionEntry, Sites,
+    MAX_FRAMESIZE, MAX_PARAMETERS, NameIdx, PositionEntry, Sites,
 };
 pub use decode::{DecodeError, Instruction, StepSites, decode, step_sites};
 pub use disasm::{

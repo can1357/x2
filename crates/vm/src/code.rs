@@ -164,6 +164,18 @@ pub const KBASE_BASELINE_SLOT: isize = -9;
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct KBlockHeader {
+    /// `kbase[-14]`: the entry word, the first of the execution copy (`ENTER`). A call
+    /// reaches it and the arities below through the callee function's `KBASE`; the header
+    /// an unlinked function points at ([`unlinked_kbase`]) has none.
+    pub entry: *const Ins,
+    /// `kbase[-13]`, bits 0..16: the positional count the exact-arity call path accepts
+    /// from a plain call (F7), or [`NO_FAST_ARITY`] (always for `CodeFlags::JS_THIS` code,
+    /// whose plain call binds `this` through the binder).
+    pub fast_arity: u16,
+    /// `kbase[-13]`, bits 16..32: the count that path accepts from a call that supplies a
+    /// receiver first, or [`NO_FAST_ARITY`].
+    pub receiver_arity: u16,
+    reserved: u32,
     /// `kbase[-12]`, `kbase[-11]`: the live tops of the two `YIELD`s that last suspended this
     /// code ([`cached_yield_top`]), each `pc << 32 | live_top(pc)`; [`NO_YIELD_TOP`] when
     /// empty. Handlers fill them ([`Code::yield_live_top`]); untraced, never copied.
@@ -201,7 +213,7 @@ pub struct KBlockHeader {
 
 const _: () = assert!(size_of::<KBlockHeader>().is_multiple_of(size_of::<Value>()));
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(KBLOCK_HEADER_WORDS == 12);
+const _: () = assert!(KBLOCK_HEADER_WORDS == 14);
 
 /// An empty [`KBlockHeader::yield_tops`] entry: its PC half, `u32::MAX`, is no instruction's
 /// (word offsets are below the `u32` word count).
@@ -724,8 +736,6 @@ impl Planner {
 pub struct Code {
     header: GcHeader,
     argcount: Cell<u32>,
-    posonly: Cell<u32>,
-    kwonly: Cell<u32>,
     nlocals: Cell<u32>,
     framesize: Cell<u32>,
     param_count: Cell<u32>,
@@ -744,6 +754,9 @@ pub struct Code {
     /// `SiteState::counter` of a cold site of this code ([`crate::quicken::COLD`], or
     /// `DISABLED` under `--no-quicken`).
     cold_counter: Cell<u16>,
+    /// Parameter counts fit 16 bits: a frame holds at most 4095 arguments.
+    posonly: Cell<u16>,
+    kwonly: Cell<u16>,
     param_base: Cell<u8>,
     locals_slot: Cell<u8>,
     canon_words: Cell<u32>,
@@ -770,13 +783,14 @@ pub struct Code {
     names: ValueCell,
     /// Stand-in fields, or, while `pending` is non-null, its private shared string table.
     stand_in: ValueCell,
-    /// The block of immutable tables, the K block and the execution copy ([`build_block`]);
-    /// the K block starts it.
-    block: Cell<*mut Value>,
-    /// The block of the five cache arrays, null until the code first runs ([`materialise`]).
-    sites: Cell<*mut Value>,
+    /// `KBASE` of frames running this code: `K[0]` in the load block, past its K block
+    /// header ([`Self::block`]); null until the block is built. Machine code loads it and
+    /// the entry word after it as a pair ([`Self::CALL_KBASE_OFFSET`]).
+    kbase: Cell<*mut Value>,
     /// The execution copy: as many words as `canon`, in the load block.
     words: Cell<*mut Ins>,
+    /// The block of the five cache arrays, null until the code first runs ([`materialise`]).
+    sites: Cell<*mut Value>,
     /// The JIT's fast-entry slot of the function-entry anchor (null: none).
     jit_entry: Cell<*const EntrySlot>,
     /// The JIT's fast-entry slots of loop and stitch anchors, indexed by
@@ -792,6 +806,46 @@ pub struct Code {
     /// unit, null or a strong `BlobImage` reference holding the JS source text that
     /// `prepare_blob` left out of `K` ([`Code::kept_source`]).
     pending_data: Cell<*const ()>,
+}
+
+/// A fast or receiver arity of code every call must bind with the full binder, and of a
+/// function not linked yet ([`unlinked_kbase`]).
+pub const NO_FAST_ARITY: u16 = u16::MAX;
+
+/// The header [`unlinked_kbase`] sits behind, read through that pointer alone.
+#[repr(transparent)]
+struct UnlinkedBlock(#[allow(dead_code)] KBlockHeader);
+
+// SAFETY: never written; read only as the header of a function that is not linked.
+unsafe impl Sync for UnlinkedBlock {}
+
+static UNLINKED: UnlinkedBlock = UnlinkedBlock(KBlockHeader {
+    entry: null(),
+    fast_arity: NO_FAST_ARITY,
+    receiver_arity: NO_FAST_ARITY,
+    reserved: 0,
+    yield_tops: [NO_YIELD_TOP; 2],
+    js_bin: null_mut(),
+    baseline: null(),
+    hot_mask: 0,
+    hot_entry: 0,
+    hot_armed_mib: 0,
+    hot: null_mut(),
+    code: Value::NONE,
+    attr: null_mut(),
+    global: null_mut(),
+    call: null_mut(),
+    item: null_mut(),
+    iter: null_mut(),
+});
+
+/// `KBASE` of a function that is not linked: its code is not prepared, or was prepared
+/// after the function was made and the function not called since. The header before it
+/// has no exact arity and a null entry word, so every exact-arity path declines the
+/// function and the binder links it (`function::prepare`). It has no constants.
+#[inline(always)]
+pub fn unlinked_kbase() -> *const Value {
+    (&raw const UNLINKED).wrapping_add(1).cast()
 }
 
 /// `blob_unit` tag for an in-memory unit rather than a blob index.
@@ -984,7 +1038,7 @@ unsafe impl HeapObject for Code {
         // SAFETY: each block is released once, here; every table is a view into one of them.
         let sites = unsafe { release_block(&self.sites, &self.sites_words) };
         // SAFETY: as above.
-        let block = unsafe { release_block(&self.block, &self.block_words) };
+        let block = unsafe { release_block(&Cell::new(self.block()), &self.block_words) };
         poly + js + block + if counted { sites } else { 0 }
     }
 }
@@ -1037,6 +1091,62 @@ impl Code {
     pub const FRAMESIZE_OFFSET: usize = core::mem::offset_of!(Self, framesize);
     /// Code flags inspected by the JS method-window stub on an exact function.
     pub const FLAGS_OFFSET: usize = core::mem::offset_of!(Self, flags);
+    /// Byte offset of the entry word pointer ([`Self::words`]), for the JIT's field table.
+    pub const ENTRY_OFFSET: usize = core::mem::offset_of!(Self, words);
+    /// Byte offset of the positional parameter count (a `u32`), for the JIT's field table.
+    pub const ARGCOUNT_OFFSET: usize = core::mem::offset_of!(Self, argcount);
+    /// Byte offset from `KBASE` of the entry word in the K block header, for machine code
+    /// that calls a function through its `KBASE`.
+    pub const K_ENTRY_OFFSET: isize =
+        core::mem::offset_of!(KBlockHeader, entry) as isize - size_of::<KBlockHeader>() as isize;
+    /// Byte offset from `KBASE` of the `u16` fast arity ([`NO_FAST_ARITY`]: none).
+    pub const K_FAST_ARITY_OFFSET: isize =
+        core::mem::offset_of!(KBlockHeader, fast_arity) as isize - size_of::<KBlockHeader>() as isize;
+    /// Byte offset from `KBASE` of the `u16` receiver arity ([`NO_FAST_ARITY`]: none).
+    pub const K_RECEIVER_ARITY_OFFSET: isize =
+        core::mem::offset_of!(KBlockHeader, receiver_arity) as isize - size_of::<KBlockHeader>() as isize;
+
+    /// The first instruction a call runs ([`Self::words`]); null until the code is
+    /// prepared, which sends a call through `function::prepare`.
+    #[inline(always)]
+    pub const fn entry(&self) -> *const Ins {
+        self.words.get()
+    }
+
+    /// The load block: its K block header, then `K`. Null until built.
+    #[inline(always)]
+    const fn block(&self) -> *mut Value {
+        let kbase = self.kbase.get();
+        if kbase.is_null() { kbase } else { kbase.wrapping_sub(KBLOCK_HEADER_WORDS) }
+    }
+
+    /// The exact positional signature of a call from Python code or a native, linked or
+    /// not: a class member's (`METHOD | JS_THIS`) counts the receiver Python passes first,
+    /// a `JS_THIS` function has none.
+    pub fn positional_arity(&self) -> u16 {
+        if self.has_flags(CodeFlags::JS_THIS) && !self.has_flags(CodeFlags::METHOD) {
+            NO_FAST_ARITY
+        } else {
+            self.exact_arity()
+        }
+    }
+
+    /// The exact-arity count (F7) of a call that supplies a receiver first: plain
+    /// positional parameters only, no generator.
+    fn exact_arity(&self) -> u16 {
+        const BLOCKING: u32 = CodeFlags::GENERATOR.bits()
+            | CodeFlags::COROUTINE.bits()
+            | CodeFlags::ASYNC_GENERATOR.bits()
+            | CodeFlags::JS_ARGUMENTS.bits()
+            | CodeFlags::VARARGS.bits()
+            | CodeFlags::VARKEYWORDS.bits();
+        let simple = self.flags() & BLOCKING == 0 && self.kwonly() == 0 && self.param_base() == 0;
+        match u16::try_from(self.argcount()) {
+            Ok(arity) if simple && arity != NO_FAST_ARITY => arity,
+            _ => NO_FAST_ARITY,
+        }
+    }
+
 
     /// The `types.CodeType` fields a stand-in ([`new_stand_in`]) or a twin ([`new_twin`])
     /// reports, in constructor order (`co_argcount` … `co_cellvars`, 18 items; a twin's tuple
@@ -1520,21 +1630,21 @@ impl Code {
     #[inline]
     const fn block_table<'a, T: Copy>(&'a self, table: &'a Table<T>) -> &'a [T] {
         // SAFETY: every table passed here is placed in the load block by `build_block`.
-        unsafe { table.as_slice(self.block.get()) }
+        unsafe { table.as_slice(self.block()) }
     }
 
     /// The first element of `table`, one of this code's tables in its load block.
     #[inline(always)]
     const fn block_table_ptr<T: Copy>(&self, table: &Table<T>) -> *mut T {
         // SAFETY: as in `block_table`.
-        unsafe { table.as_ptr(self.block.get()) }
+        unsafe { table.as_ptr(self.block()) }
     }
 
     /// The descriptors of the load block's tables, at its end ([`build_block`]); all empty
     /// for code without one (not prepared, or released).
     #[inline(always)]
     const fn block_tables(&self) -> &BlockTables {
-        let block = self.block.get();
+        let block = self.block();
         if block.is_null() {
             return &NO_BLOCK_TABLES.0;
         }
@@ -1687,13 +1797,13 @@ impl Code {
     /// `KBASE` for frames of this code: `K[0]`.
     #[inline(always)]
     pub const fn kbase(&self) -> *const Value {
-        self.block.get().wrapping_add(KBLOCK_HEADER_WORDS)
+        self.kbase.get()
     }
 
     /// The constants `K`, materialised.
     #[inline]
     pub const fn consts(&self) -> &[Value] {
-        let kblock = self.block.get();
+        let kblock = self.block();
         if kblock.is_null() {
             return &[];
         }
@@ -2511,7 +2621,7 @@ impl Code {
     /// baseline tier) considers it at its next call (`bun:jsc`'s `optimizeNextInvocation`).
     /// Code whose block is not built yet trips on its own schedule.
     pub fn trip_next_entry(&self) {
-        if !self.block.get().is_null() {
+        if !self.block().is_null() {
             // SAFETY: a built block starts with its K block header, which lives as long as
             // the code object.
             unsafe { *self.entry_counter() = 1 };
@@ -2549,16 +2659,14 @@ impl Code {
         rt.barrier(code);
         // SAFETY: the K block holds `nconsts` slots after the header.
         unsafe {
-            code.block
-                .get()
-                .add(KBLOCK_HEADER_WORDS + index)
+            code.kbase.get().add(index)
                 .write(value);
         };
     }
 
     /// The K block header.
     const fn kblock_header(&self) -> *mut KBlockHeader {
-        self.block.get().cast()
+        self.block().cast()
     }
 
     /// The baseline tier's record of this code's machine code (`kbase[-9]`), null when none.
@@ -2869,8 +2977,8 @@ fn new_unit_shell(rt: &mut Rt, unit: &CodeUnit, filename: Value) -> PyResult<Gc<
         let code = rt.alloc::<Code>(rt.ty(BuiltinType::Code), size_of::<Code>())?;
         let param_base = unit.param_base();
         code.argcount.set(unit.argcount);
-        code.posonly.set(unit.posonly);
-        code.kwonly.set(unit.kwonly);
+        code.posonly.set(parameter_count(unit.posonly));
+        code.kwonly.set(parameter_count(unit.kwonly));
         code.nlocals.set(unit.nlocals);
         code.framesize.set(unit.framesize);
         code.param_base.set(param_base as u8);
@@ -3468,6 +3576,12 @@ fn set_scalars(code: Gc<Code>, unit: &UnitView<'_>) {
     );
 }
 
+/// A positional-only or keyword-only parameter count as the code object keeps it. The
+/// verifier bounds both (`compiler::MAX_PARAMETERS`; `posonly <= argcount`).
+fn parameter_count(count: u32) -> u16 {
+    u16::try_from(count).expect("verified parameter count")
+}
+
 /// Publishes the frame shape of a checked code unit.
 fn set_frame_shape(
     code: Gc<Code>,
@@ -3479,8 +3593,8 @@ fn set_frame_shape(
     let [argcount, posonly, kwonly, nlocals, framesize] = counts;
     let param_base = flags.param_base();
     code.argcount.set(argcount);
-    code.posonly.set(posonly);
-    code.kwonly.set(kwonly);
+    code.posonly.set(parameter_count(posonly));
+    code.kwonly.set(parameter_count(kwonly));
     code.nlocals.set(nlocals);
     code.framesize.set(framesize);
     code.param_base.set(param_base as u8);
@@ -3842,7 +3956,12 @@ fn build_block(
         let kblock = base.add(kblock).cast::<Value>();
         let execution = base.add(words).cast::<Ins>();
         let bin_sites = base.add(binary).cast::<JsBinSite>();
+        let receiver_arity = code.exact_arity();
         kblock.cast::<KBlockHeader>().write(KBlockHeader {
+            entry: execution,
+            fast_arity: if code.has_flags(CodeFlags::JS_THIS) { NO_FAST_ARITY } else { receiver_arity },
+            receiver_arity,
+            reserved: 0,
             js_bin: if binary_len == 0 {
                 null_mut()
             } else {
@@ -3968,7 +4087,7 @@ fn build_block(
     code.nconsts.set(parts.consts.len() as u32);
     // The size first: with the block, `block_tables` locates the descriptors by it.
     code.block_words.set(total_words);
-    code.block.set(block);
+    code.kbase.set(block.wrapping_add(KBLOCK_HEADER_WORDS));
     rt.barrier(code);
     Ok(())
 }
@@ -4460,8 +4579,6 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
     let copy = vm.rt.alloc::<Code>(ty, size_of::<Code>())?;
     for (target, source) in [
         (&copy.argcount, &code.argcount),
-        (&copy.posonly, &code.posonly),
-        (&copy.kwonly, &code.kwonly),
         (&copy.nlocals, &code.nlocals),
         (&copy.framesize, &code.framesize),
         (&copy.param_count, &code.param_count),
@@ -4469,6 +4586,8 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
     ] {
         target.set(source.get());
     }
+    copy.posonly.set(code.posonly.get());
+    copy.kwonly.set(code.kwonly.get());
     copy.user_created.set(true);
     copy.param_base.set(code.param_base.get());
     copy.locals_slot.set(code.locals_slot.get());

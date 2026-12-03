@@ -118,6 +118,10 @@ macro_rules! fields {
     };
 }
 
+/// Offsets of the `Code` members in the table.
+const CODE_ENTRY: u32 = vm::code::Code::ENTRY_OFFSET as u32;
+const CODE_ARGCOUNT: u32 = vm::code::Code::ARGCOUNT_OFFSET as u32;
+
 fields! {
     /// The object's type pointer (`GcHeader::TY_OFFSET`).
     0 HdrType "hdr.type" 0 Ptr false,
@@ -141,27 +145,27 @@ fields! {
     9 DictUsed "dict.used" 24 U64 false,
     /// `Dict.keys_version`: deletion of a key invalidates it.
     10 DictKeysVersion "dict.keys_version" 20 U32 false,
-    /// `Function.kbase`.
-    11 FuncKbase "func.kbase" 16 Ptr true,
-    /// `Function.entry`.
-    12 FuncEntry "func.entry" 24 Ptr true,
+    /// `Function.kbase`: its code's `KBASE` once linked, the unlinked header's before.
+    11 FuncKbase "func.kbase" 48 Ptr true,
+    /// `Code.words`, from a code pointer (`func.code`): its entry word, null until prepared.
+    12 CodeEntry "code.entry" CODE_ENTRY Ptr true,
     /// `Function.code`.
-    13 FuncCode "func.code" 32 Ptr true,
+    13 FuncCode "func.code" 16 Ptr true,
     /// `Function.version`: the header's `aux` word.
     14 FuncVersion "func.version" 12 U32 true,
-    /// `Function.fast_arity`.
-    15 FuncFastArity "func.fast_arity" 40 U16 true,
+    /// `Code.argcount`, from a code pointer (`func.code`).
+    15 CodeArgcount "code.argcount" CODE_ARGCOUNT U32 true,
     /// `Function.globals`.
-    16 FuncGlobals "func.globals" 48 Val true,
+    16 FuncGlobals "func.globals" 24 Val true,
     /// `Function.builtins`.
-    17 FuncBuiltins "func.builtins" 56 Val true,
+    17 FuncBuiltins "func.builtins" 32 Val true,
     /// `__defaults__` in a full function's tail; a compact function has no such word
     /// (`vm::function::is_compact`), so no trace loads it.
-    18 FuncDefaults "func.defaults" 88 Val true,
+    18 FuncDefaults "func.defaults" 72 Val true,
     /// `__kwdefaults__` in a full function's tail, as [`Field::FuncDefaults`].
-    19 FuncKwdefaults "func.kwdefaults" 96 Val true,
+    19 FuncKwdefaults "func.kwdefaults" 80 Val true,
     /// `Function.closure`.
-    20 FuncClosure "func.closure" 64 Val true,
+    20 FuncClosure "func.closure" 40 Val true,
     /// `ClosureCell.contents`.
     21 CellContents "cell.contents" 16 Val false,
     /// `RangeIter.current`.
@@ -383,10 +387,8 @@ const _: () = {
     {
         use vm::function::Function;
         assert!(Field::FuncKbase.offset() as usize == Function::KBASE_OFFSET);
-        assert!(Field::FuncEntry.offset() as usize == Function::ENTRY_OFFSET);
         assert!(Field::FuncCode.offset() as usize == Function::CODE_OFFSET);
         assert!(Field::FuncVersion.offset() as usize == Function::VERSION_OFFSET);
-        assert!(Field::FuncFastArity.offset() as usize == Function::FAST_ARITY_OFFSET);
         assert!(Field::FuncGlobals.offset() as usize == Function::GLOBALS_OFFSET);
         assert!(Field::FuncBuiltins.offset() as usize == Function::BUILTINS_OFFSET);
         assert!(Field::FuncDefaults.offset() as usize == Function::DEFAULTS_OFFSET);
@@ -600,7 +602,7 @@ mod tests {
     fn kinds() {
         assert_eq!(Field::ListLen.kind().ir_type(), IrType::I64);
         assert_eq!(Field::RangeItCurrent.kind(), FieldKind::Val);
-        assert_eq!(Field::FuncFastArity.kind().width(), 2);
+        assert_eq!(Field::DictShape.kind().width(), 2);
         assert!(Field::ThPoll.is_thread() && !Field::SeqItIndex.is_thread());
         assert!(Field::ThRecursionLimit.is_thread() && !Field::MethodFunc.is_thread());
     }

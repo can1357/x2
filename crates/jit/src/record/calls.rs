@@ -2291,10 +2291,16 @@ pub(super) fn guard_closure_code(rec: &mut Recorder, actual: IrRef, code: Gc<vm:
 }
 
 fn guard_linked_closure(rec: &mut Recorder, actual: IrRef, code: Gc<vm::code::Code>) -> RecResult<IrRef> {
+    // A linked function's `KBASE` is its code's: frames the trace builds for it return
+    // through it. One made before the code was prepared keeps the unlinked header's until
+    // the binder links it.
+    if !code.is_prepared() || code.kbase().is_null() {
+        return Err(Abort("unlinked closure"));
+    }
     let typed = guard_closure_code(rec, actual, code)?;
-    let entry = rec.emit(IrOp::FLOAD, IrType::PTR, typed.0, Field::FuncEntry as u16)?;
-    let null = access::kptr(rec, 0)?;
-    rec.guard(IrOp::NE, entry, null)?;
+    let kbase = rec.emit(IrOp::FLOAD, IrType::PTR, typed.0, Field::FuncKbase as u16)?;
+    let linked = access::kptr(rec, code.kbase().addr())?;
+    rec.guard(IrOp::EQ, kbase, linked)?;
     Ok(typed)
 }
 

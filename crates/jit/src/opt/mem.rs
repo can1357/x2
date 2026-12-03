@@ -303,11 +303,11 @@ pub fn lifetime(buf: &IrBuf, ins: IrIns, loc: Loc) -> Life {
             | Field::StrState
             | Field::StrUtf16Back
             | Field::FuncKbase
-            | Field::FuncEntry
+            | Field::CodeEntry
             | Field::FuncCode
             | Field::NativeDef
             | Field::FuncVersion
-            | Field::FuncFastArity
+            | Field::CodeArgcount
             | Field::FuncGlobals
             | Field::FuncBuiltins
             | Field::FuncDefaults
@@ -1828,16 +1828,16 @@ pub fn forward_load(
                     let from_parent = buf.cse(IrOp::FLOAD, IrType::VAL, parent.0, field as u16)?;
                     adapt(buf, ins, value_memory, from_parent)
                 }
-                // `link_code` points it at the code's words once the code is prepared,
-                // which it stays.
-                Field::FuncEntry => {
+                // A function made for prepared code is linked: its `KBASE` is the
+                // code's, which stays (`vm::function::fill`).
+                Field::FuncKbase => {
                     let Some(code) = buf.const_bits(code)
                         .and_then(|bits| objects::Gc::<vm::code::Code>::downcast(abi::Value::from_bits(bits)))
-                        .filter(|code| code.is_prepared())
+                        .filter(|code| code.is_prepared() && !code.kbase().is_null())
                     else {
                         return Ok(None);
                     };
-                    let k = buf.kptr(code.words().addr() as u64)?;
+                    let k = buf.kptr(code.kbase().addr() as u64)?;
                     adapt(buf, ins, value_memory, k)
                 }
                 _ => Ok(None),

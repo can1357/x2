@@ -122,7 +122,7 @@ const _: () = assert!(
     SHARED_RUNNING == 0,
     "slots find the shared block through `running`"
 );
-const _: () = assert!(RET == CALLER_BASE + 8 && INFO == FUNC + 8 && FUNC_ENTRY == FUNC_KBASE + 8);
+const _: () = assert!(RET == CALLER_BASE + 8 && INFO == FUNC + 8 && K_ARITY == K_ENTRY + 8);
 const _: () = assert!(ALLOWED >= 0 && ALLOWED <= 4095, "TH-relative byte load");
 const _: () = assert!(TH_INTERP >= 0 && TH_INTERP <= 4095 * 8 && TH_INTERP % 8 == 0);
 const _: () = assert!(TH_WORD >= 0 && TH_WORD <= 4095 * 8 && TH_WORD % 8 == 0);
@@ -1687,6 +1687,8 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
         asm.put(a::logical_imm(Logic::And, X, X5, X0, Value::PAYLOAD_MASK));
         asm.put(a::shift_imm(Shift::Lsr, W, X6, X3, 16));
         asm.put(a::logical_imm(Logic::And, W, X6, X6, 255));
+        // The callee's `KBASE`: its arities and entry word are in the header before it.
+        asm.ldr(X8, X5, FUNC_KBASE);
         if method {
             let (receiver, compare) = (asm.label(), asm.label());
             asm.ldr(X10, X9, 0);
@@ -1694,13 +1696,13 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
             asm.put(a::cmp(X, X10, X16, Shift::Lsl, 0));
             asm.b_cond(Cond::Ne, receiver);
             asm.add_const(X9, X9, 8);
-            asm.mem(IntMem::Ldrh, X7, X5, FUNC_ARITY);
+            asm.mem(IntMem::Ldrh, X7, X8, K_ARITY);
             asm.b(Target::Label(compare));
             asm.bind(receiver);
             asm.add_const(X6, X6, 1);
-            asm.mem(IntMem::Ldrh, X7, X5, FUNC_RECEIVER_ARITY);
+            asm.mem(IntMem::Ldrh, X7, X8, K_RECEIVER_ARITY);
             asm.bind(compare);
-        } else { asm.mem(IntMem::Ldrh, X7, X5, FUNC_ARITY); }
+        } else { asm.mem(IntMem::Ldrh, X7, X8, K_ARITY); }
         let bound = asm.label();
         asm.put(a::cmp(W, X7, X6, Shift::Lsl, 0));
         asm.b_cond(Cond::Eq, bound);
@@ -1740,8 +1742,8 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
         asm.ldr(X5, BASE, FUNC);
         asm.put(a::logical_imm(Logic::And, X, X5, X5, Value::PAYLOAD_MASK));
         asm.bind(finish);
-        asm.ldr(X0, X5, FUNC_ENTRY);
         asm.ldr(KBASE, X5, FUNC_KBASE);
+        asm.ldr(X0, KBASE, K_ENTRY);
         asm.mem(IntMem::Ldrb, X16, TH, ALLOWED);
         asm.cbz(false, W, X16, exit_continue);
         asm.ldr(X16, KBASE, K_BASELINE);
@@ -5816,7 +5818,8 @@ impl Compiler<'_, '_> {
         self.asm.mem(IntMem::LdrW, X9, X1, GEN_PC);
         self.asm
             .put(a::logical_imm(Logic::And, X, X10, X10, Value::PAYLOAD_MASK));
-        self.asm.ldr(X0, X10, FUNC_ENTRY);
+        self.asm.ldr(X0, X10, FUNC_KBASE);
+        self.asm.ldr(X0, X0, K_ENTRY);
         self.asm
             .put(a::add_shifted(AddSub::Add, X, X0, X0, X9, Shift::Lsl, 2));
         self.asm.mov(BASE, X5);
@@ -7262,8 +7265,9 @@ impl Compiler<'_, '_> {
         // frame fits the stack.
         self.asm
             .put(a::logical_imm(Logic::And, X, X13, X13, Value::PAYLOAD_MASK));
-        self.asm.mem(IntMem::Ldrh, X14, X13, FUNC_ARITY);
-        self.asm.put(a::cmp_imm(W, X14, (count + 1) as u32, false));
+        self.asm.ldr(X15, X13, FUNC_KBASE);
+        self.asm.mem(IntMem::Ldrh, X15, X15, K_ARITY);
+        self.asm.put(a::cmp_imm(W, X15, (count + 1) as u32, false));
         self.asm.b_cond(Cond::Ne, slow);
         self.asm.ldr(X14, X13, FUNC_CODE);
         if js {
@@ -7362,6 +7366,7 @@ impl Compiler<'_, '_> {
         self.asm.str(X8, X6, INFO);
         self.asm.mov(BASE, X6);
         self.asm.imm(X2, init.to_bits() & Value::PAYLOAD_MASK);
+        self.asm.ldr(X3, X2, FUNC_KBASE);
         self.enter_callee();
         true
     }
@@ -7406,7 +7411,7 @@ impl Compiler<'_, '_> {
                 }
                 let with_this = method && !no_self;
                 self.push_frame(pc, len, ins, window + usize::from(no_self), count + usize::from(with_this),
-                    if with_this { FUNC_RECEIVER_ARITY } else { FUNC_ARITY }, miss, miss);
+                    if with_this { K_RECEIVER_ARITY } else { K_ARITY }, miss, miss);
                 cold = Some(core::mem::replace(&mut self.asm.section, Section::Cold));
                 self.asm.bind(miss);
             }
@@ -7424,17 +7429,17 @@ impl Compiler<'_, '_> {
             self.asm.imm(X16, NO_SELF);
             self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
             self.asm.b_cond(Cond::Eq, no_self);
-            self.push_frame(pc, len, ins, window, count + 1, FUNC_RECEIVER_ARITY, slow, slow);
+            self.push_frame(pc, len, ins, window, count + 1, K_RECEIVER_ARITY, slow, slow);
             // A `NoSelf` window and a bound method are out of line: a method call's
             // receiver is in its window when `LOAD_METHOD` found a function.
             let section = core::mem::replace(&mut self.asm.section, Section::Cold);
             self.asm.bind(no_self);
-            self.push_frame(pc, len, ins, window + 1, count, FUNC_ARITY, slow, bound);
+            self.push_frame(pc, len, ins, window + 1, count, K_ARITY, slow, bound);
             self.asm.bind(bound);
             self.push_bound(pc, len, ins, count, slow, false);
             self.asm.section = section;
         } else {
-            self.push_frame(pc, len, ins, window, count, FUNC_ARITY, slow, bound);
+            self.push_frame(pc, len, ins, window, count, K_ARITY, slow, bound);
             let section = core::mem::replace(&mut self.asm.section, Section::Cold);
             self.asm.bind(bound);
             self.push_bound(pc, len, ins, count, slow, true);
@@ -7446,7 +7451,7 @@ impl Compiler<'_, '_> {
     /// The frame push of a call whose callee is in `R[B-2]` and whose `nargs` arguments start
     /// at `R[window]`, then the callee's entry; `bound` when the callee is no exact Python
     /// function (`x0` = the callee, `x1` = its tag), `slow` unless its `arity` field
-    /// ([`FUNC_ARITY`], or [`FUNC_RECEIVER_ARITY`] when the window starts with a receiver) is
+    /// ([`K_ARITY`], or [`K_RECEIVER_ARITY`] when the window starts with a receiver) is
     /// `nargs` and the recursion limit allows it.
     fn push_frame(
         &mut self,
@@ -7492,7 +7497,7 @@ impl Compiler<'_, '_> {
         self.asm.tag(X1, X0);
         self.asm.cmp_tag(X1, FUNC_HI);
         self.asm.b_cond(Cond::Ne, slow);
-        self.enter_frame(pc, len, ins, ins.b(), given + 1, FUNC_RECEIVER_ARITY, slow, Some(shift));
+        self.enter_frame(pc, len, ins, ins.b(), given + 1, K_RECEIVER_ARITY, slow, Some(shift));
     }
 
     /// The common frame push (`x0` = the exact function): the guard of its `arity` field
@@ -7512,8 +7517,10 @@ impl Compiler<'_, '_> {
     ) {
         self.asm
             .put(a::logical_imm(Logic::And, X, X2, X0, Value::PAYLOAD_MASK));
-        self.asm.mem(IntMem::Ldrh, X3, X2, arity);
-        self.asm.put(a::cmp_imm(W, X3, nargs as u32, false));
+        // The callee's `KBASE` stays in `x3` for `enter_callee`.
+        self.asm.ldr(X3, X2, FUNC_KBASE);
+        self.asm.mem(IntMem::Ldrh, X4, X3, arity);
+        self.asm.put(a::cmp_imm(W, X4, nargs as u32, false));
         self.asm.b_cond(Cond::Ne, slow);
         if receiver == Some(true) {
             self.asm.add_const(X5, BASE, ((window + nargs) * 8) as i64);
@@ -7550,11 +7557,13 @@ impl Compiler<'_, '_> {
         self.enter_callee();
     }
 
-    /// Enters the callee whose frame BASE now is and whose function's address is in `x2`: its
+    /// Enters the callee whose frame BASE now is, whose function's address is in `x2` and
+    /// whose `KBASE` is in `x3`: its
     /// machine code from its `ENTER` when it has some and the tier is still allowed, else the
     /// interpreter at its word 0.
     fn enter_callee(&mut self) {
-        self.asm.put(a::ldst_pair(PairOp::LdpX, KBASE, X0, PairAddr::Offset(X2, FUNC_KBASE)));
+        self.asm.ldr(X0, X3, K_ENTRY);
+        self.asm.mov(KBASE, X3);
         let interpret = self.to_continue;
         self.asm.mem(IntMem::Ldrb, X17, TH, ALLOWED);
         self.asm.cbz(false, W, X17, interpret);

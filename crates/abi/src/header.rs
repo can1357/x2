@@ -333,6 +333,19 @@ impl GcHeader {
         self.layout
     }
 
+    /// The type-local tag: the high byte of the `layout` word, which no size or layout
+    /// class uses (they fit the low byte). 0 at allocation.
+    #[inline(always)]
+    pub const fn tag(&self) -> u8 {
+        (self.layout >> 8) as u8
+    }
+
+    /// Overwrites the type-local tag, leaving the layout class.
+    #[inline(always)]
+    pub const fn set_tag(&mut self, tag: u8) {
+        self.layout = (self.layout & 0xFF) | ((tag as u16) << 8);
+    }
+
     /// The type-local auxiliary word.
     #[inline(always)]
     pub const fn aux(&self) -> u32 {

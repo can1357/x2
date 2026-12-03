@@ -779,6 +779,10 @@ impl CodeUnit {
 /// the verifier rejects it, so a corrupted unit cannot make the vm allocate a huge frame.
 pub const MAX_FRAMESIZE: u32 = 0x1_0000;
 
+/// The most positional, positional-only or keyword-only parameters a code unit declares:
+/// the vm keeps those counts in 16 bits. The verifier rejects more.
+pub const MAX_PARAMETERS: u32 = u16::MAX as u32;
+
 /// An operand that does not fit its field even with `WIDE`: the code object is too large.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct LimitError {

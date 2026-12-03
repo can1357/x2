@@ -1,25 +1,31 @@
 //! The `function` family (PLAN.md §2.4 `Function`): a Python function, always tagged
 //! `Kind::Func` (function cannot be subclassed, V2).
 //!
-//! The first three words are what calls and returns read on every Python call: `kbase` (F4
-//! loads it from the caller's function on `RETURN`), `entry` (the first word of the code's
-//! execution copy, `ENTER`) and the code. `fast_arity` is the positional count the
-//! exact-arity call path accepts (F7), or [`NO_FAST_ARITY`]; `receiver_arity` the count it
-//! accepts when the call supplies a receiver first. `version` changes whenever
-//! something a call-site cache may depend on changes (`__code__`, `__defaults__`,
-//! `__kwdefaults__`); 0 means "never cache". It is the header's `aux` word.
+//! A function holds what varies per function: its code, `__globals__`, `__builtins__`,
+//! `__closure__` and `KBASE`, the word calls and returns read (F4 loads it from the
+//! caller's function on `RETURN`). What else a call needs is the code's and sits in the K
+//! block header just before `KBASE`: the entry word (the first word of the code's
+//! execution copy, `ENTER`) and the exact arities (`fast_arity`: the positional count the
+//! exact-arity call path accepts (F7), or [`NO_FAST_ARITY`]; `receiver_arity`: the count it
+//! accepts when the call supplies a receiver first). A function made before its code is
+//! prepared is unlinked: its `KBASE` is `code::unlinked_kbase`, whose header has no exact
+//! arity and no entry word, until its first call links it ([`prepare`]). `version` changes
+//! whenever something a call-site cache may depend on changes (`__code__`,
+//! `__defaults__`, `__kwdefaults__`); 0 means "never cache". It is the header's `aux` word.
 //!
 //! A function has one of two layouts, chosen when it is made and never changed
-//! ([`is_compact`]). Both start with the members calls, global lookups and closures read
-//! (the three words above, the arities, `__globals__`, `__builtins__`, `__closure__`),
-//! followed by the `__dict__` field: all a compact function has, 80 bytes. A full function
-//! goes on with a tail: `__defaults__`, `__kwdefaults__`, `__module__`, the out-of-line
-//! table and the code shown while a trampoline runs, 120 bytes in a 128-byte slot. Functions
-//! of `JavaScript` code are compact, as closures there are made by the thousand and leave
-//! every tail member at its default; all others are full. A compact function reads each
-//! tail member as its default until one is stored, which allocates a private table for all
-//! of them, found through a weak identity map of the runtime ([`init_input`]), so storing
-//! any member works on either layout. Machine code loads no tail member.
+//! ([`is_compact`]). Both start with the code, `__globals__`, `__builtins__`,
+//! `__closure__` and `KBASE`, followed by the `__dict__` field: all a compact function
+//! has, 64 bytes. A full function goes on with a tail: `__defaults__`,
+//! `__kwdefaults__`, `__module__`, the out-of-line table and the code shown while a
+//! trampoline runs, 104 bytes in a 112-byte slot. The slot's size class in the header tells
+//! them apart.
+//! Functions of `JavaScript` code are compact, as closures there are made by the thousand
+//! and leave every tail member at its default; all others are full. A compact function
+//! reads each tail member as its default until one is stored, which allocates a private
+//! table for all of them, found through a weak identity map of the runtime
+//! ([`init_input`]) and flagged in the header's tag, so storing any member works on either
+//! layout. Machine code loads no tail member.
 //!
 //! Instances carry one trailing field, `__dict__` (field 0, created on first use by the
 //! generic attribute code), for function attributes.
@@ -69,7 +75,7 @@ use crate::scratch::rooted;
 use crate::state::VmThread;
 
 /// [`Function::fast_arity`] of functions every call must bind with the full binder.
-pub const NO_FAST_ARITY: u16 = u16::MAX;
+pub use crate::code::NO_FAST_ARITY;
 
 /// The index of the `__dict__` field among a function's trailing fields.
 pub const DICT_FIELD: u16 = 0;
@@ -167,24 +173,28 @@ pub fn notify(vm: &mut VmThread, event: FunctionEvent, function: Gc<Function>, n
 #[repr(C)]
 pub struct Function {
     header: GcHeader,
-    kbase: Cell<*const Value>,
-    entry: Cell<*const Ins>,
     code: Cell<Option<Gc<Code>>>,
-    fast_arity: Cell<u16>,
-    positional_arity: Cell<u16>,
-    receiver_arity: Cell<u16>,
-    /// [`FULL`] and [`OUTLINED`].
-    layout: Cell<u16>,
     globals: ValueCell,
     builtins: ValueCell,
     closure: ValueCell,
+    /// `KBASE` of frames running this function: its code's once linked, else
+    /// [`code::unlinked_kbase`]. The header before it holds the entry word and the arities.
+    kbase: Cell<*const Value>,
 }
 
-/// [`Function::layout`] of a function with a [`Tail`]: fixed at allocation.
-const FULL: u16 = 1;
-/// [`Function::layout`] of a compact function that stored a tail member: its table is in the
-/// runtime's weak side table ([`outline`]).
-const OUTLINED: u16 = 2;
+/// The header's layout class ([`GcHeader::layout`]) of a compact function: a function in
+/// any other class is a full one, with a [`Tail`]. Fixed at allocation.
+const COMPACT_CLASS: u16 = match gc::SizeClass::for_size(COMPACT_SIZE) {
+    Some(class) => class.layout(),
+    None => panic!("a compact function is a small object"),
+};
+const _: () = match gc::SizeClass::for_size(FULL_SIZE) {
+    Some(class) => assert!(class.layout() != COMPACT_CLASS && class.layout() < 256),
+    None => panic!("a full function is a small object"),
+};
+/// The header tag ([`GcHeader::tag`]) of a compact function that stored a tail member: its
+/// table is in the runtime's weak side table ([`outline`]).
+const OUTLINED: u8 = 1;
 
 /// The members of a full function after its `__dict__` field: what a compact function has no
 /// words for, because code made for it (`JavaScript`) leaves each at its default.
@@ -253,8 +263,8 @@ const COMPACT_SIZE: usize = TAIL_OFFSET;
 /// Allocation size of a full function.
 const FULL_SIZE: usize = TAIL_OFFSET + size_of::<Tail>();
 
-// A compact function fills an 80-byte slot, a full one a 128-byte slot.
-const _: () = assert!(COMPACT_SIZE == 80 && FULL_SIZE <= 128);
+// A compact function fills a 64-byte slot, a full one takes a 112-byte slot (104 used).
+const _: () = assert!(COMPACT_SIZE == 64 && FULL_SIZE == 104);
 
 /// The members a function keeps out of line, in their table order.
 const EXTRA_FIELDS: [FunctionField; 6] = [
@@ -295,15 +305,9 @@ unsafe impl HeapObject for Function {
 }
 
 impl Function {
-    /// Byte offset of the `KBASE` word in a function object, for machine code that reloads
-    /// `KBASE` from a frame's function (the baseline tier's transfers).
+    /// Byte offset of the `KBASE` word, for machine code: a call reads the callee's (and the
+    /// entry word and arities behind it), a return the caller's.
     pub const KBASE_OFFSET: usize = core::mem::offset_of!(Self, kbase);
-    /// Byte offset of the entry word (the execution copy's `ENTER`), for machine code.
-    pub const ENTRY_OFFSET: usize = core::mem::offset_of!(Self, entry);
-    /// Byte offset of the `u16` fast arity ([`NO_FAST_ARITY`]: none), for machine code.
-    pub const FAST_ARITY_OFFSET: usize = core::mem::offset_of!(Self, fast_arity);
-    /// Byte offset of the `u16` receiver arity ([`NO_FAST_ARITY`]: none), for machine code.
-    pub const RECEIVER_ARITY_OFFSET: usize = core::mem::offset_of!(Self, receiver_arity);
     /// Byte offset of the code pointer (`Option<Gc<Code>>`, a plain pointer), for machine code.
     pub const CODE_OFFSET: usize = core::mem::offset_of!(Self, code);
     /// Byte offset of the globals value, for machine code.
@@ -332,13 +336,22 @@ impl Function {
     /// The first instruction of the execution copy, or null until this function is linked.
     #[inline(always)]
     pub const fn entry(&self) -> *const Ins {
-        self.entry.get()
+        self.k().entry
     }
 
     /// `__code__`.
     #[inline(always)]
     pub const fn code(&self) -> Gc<Code> {
         self.code.get().expect("a function always has code")
+    }
+
+    /// The K block header behind this function's `KBASE`: its code's once linked, the
+    /// unlinked one before.
+    #[inline(always)]
+    const fn k(&self) -> &code::KBlockHeader {
+        // SAFETY: `kbase` is a linked code's `KBASE`, whose block lives as long as the code
+        // this function holds, or `code::unlinked_kbase`.
+        unsafe { code::kblock_header(self.kbase.get()) }
     }
 
     /// `__code__` as Python sees it: the code a C vectorcall trampoline stands in for
@@ -374,7 +387,7 @@ impl Function {
     /// plain call binds `this` through the binder).
     #[inline(always)]
     pub const fn fast_arity(&self) -> u16 {
-        self.fast_arity.get()
+        self.k().fast_arity
     }
 
     /// The count, receiver included, a linked function accepts on the exact-arity path from a
@@ -384,7 +397,7 @@ impl Function {
     /// `this`, while a plain call binds `undefined` there.
     #[inline(always)]
     pub const fn receiver_arity(&self) -> u16 {
-        self.receiver_arity.get()
+        self.k().receiver_arity
     }
 
     /// Parameter window for a linked, simple JS `o[k](...)` / `o.#m(...)`.
@@ -401,8 +414,13 @@ impl Function {
     /// continuation has linked the function: a class member's (`METHOD | JS_THIS`) counts the
     /// receiver Python passes first, a `JS_THIS` function has none.
     #[inline]
-    pub const fn positional_arity(&self) -> u16 {
-        self.positional_arity.get()
+    pub fn positional_arity(&self) -> u16 {
+        // A linked function without `this` in slot 0: its fast arity.
+        let fast = self.fast_arity();
+        if fast != NO_FAST_ARITY {
+            return fast;
+        }
+        self.code().positional_arity()
     }
 
     /// `__globals__`.
@@ -452,7 +470,7 @@ impl Function {
     /// The tail of a full function.
     #[inline(always)]
     fn tail(&self) -> Option<&Tail> {
-        if self.layout.get() & FULL == 0 {
+        if self.header.layout() & 0xFF == COMPACT_CLASS {
             return None;
         }
         // SAFETY: a full function was allocated with `FULL_SIZE` bytes, its tail written
@@ -464,7 +482,7 @@ impl Function {
     /// shown code and the [`EXTRA_FIELDS`].
     #[inline]
     fn outlined(&self) -> Option<Gc<Tuple>> {
-        if self.layout.get() & OUTLINED == 0 {
+        if self.header.tag() & OUTLINED == 0 {
             return None;
         }
         cold_path();
@@ -525,25 +543,13 @@ impl Function {
         }
     }
 
-    /// Points the call fields at `code` (no allocation, no barrier needed for raw words).
+    /// Runs `code` from the next call on, linked when it is prepared: `KBASE` is the code's,
+    /// with its entry word and arities in the header before it. No allocation; the caller
+    /// runs the barrier on a function something can reach.
     fn link_code(&self, code: Gc<Code>) {
-        let receiver = receiver_arity(&code);
-        let this = code.has_flags(CodeFlags::JS_THIS);
-        let arity = if this { NO_FAST_ARITY } else { receiver };
-        // A class member takes the receiver first from Python code and natives.
-        let positional = if this && !code.has_flags(CodeFlags::METHOD) { NO_FAST_ARITY } else { receiver };
-        self.positional_arity.set(positional);
-        if code.is_prepared() {
-            self.kbase.set(code.kbase());
-            self.entry.set(code.words());
-            self.fast_arity.set(arity);
-            self.receiver_arity.set(receiver);
-        } else {
-            self.kbase.set(core::ptr::null());
-            self.entry.set(core::ptr::null());
-            self.fast_arity.set(NO_FAST_ARITY);
-            self.receiver_arity.set(NO_FAST_ARITY);
-        }
+        let kbase = code.kbase();
+        let linked = code.is_prepared() && !kbase.is_null();
+        self.kbase.set(if linked { kbase } else { code::unlinked_kbase() });
         self.code.set(Some(code));
     }
 }
@@ -585,28 +591,6 @@ fn prepare_cold(vm: &mut VmThread, function: Gc<Function>) -> PyResult<()> {
             }
         }
     })
-}
-
-/// The exact-arity count for `code` (F7) of a call that supplies a receiver first: plain
-/// positional parameters only, no generator.
-///
-/// [`Function::link_code`] takes it as the fast and positional arities too, except for
-/// `JavaScript` code whose slot 0 is `this` (`CodeFlags::JS_THIS`): a plain call of that
-/// code goes through the binder, which supplies `undefined` as `this` (`call::bind`). A
-/// class member (`METHOD` too) keeps the positional arity: Python code passes its receiver
-/// first.
-fn receiver_arity(code: &Code) -> u16 {
-    const BLOCKING: u32 = CodeFlags::GENERATOR.bits()
-        | CodeFlags::COROUTINE.bits()
-        | CodeFlags::ASYNC_GENERATOR.bits()
-        | CodeFlags::JS_ARGUMENTS.bits()
-        | CodeFlags::VARARGS.bits()
-        | CodeFlags::VARKEYWORDS.bits();
-    let simple = code.flags() & BLOCKING == 0 && code.kwonly() == 0 && code.param_base() == 0;
-    match u16::try_from(code.argcount()) {
-        Ok(arity) if simple && arity != NO_FAST_ARITY => arity,
-        _ => NO_FAST_ARITY,
-    }
 }
 
 /// Registers the `Function` family and the `function` type's layout (one `__dict__` field,
@@ -726,7 +710,6 @@ pub fn image(code: Gc<Code>, globals: Value, builtins: Value) -> Option<Vec<u64>
     // member without dropping anything; the padding stays zero.
     let words = unsafe {
         (*function).link_code(code);
-        (*function).layout.set(if compact { 0 } else { FULL });
         for (field, value) in [
             (&raw mut (*function).globals, globals),
             (&raw mut (*function).builtins, builtins),
@@ -758,10 +741,7 @@ fn fill(
 ) {
     function.link_code(code);
     set_version(function, version);
-    if is_compact(&code) {
-        function.layout.set(0);
-    } else {
-        function.layout.set(FULL);
+    if !is_compact(&code) {
         let module_key = Gc::<Str>::exact(vm.rt.name(Name::DunderName));
         // CPython reads `__name__` with `PyDict_GetItem`: a dict subclass's storage, no
         // `__getitem__`.
@@ -954,7 +934,8 @@ fn outline(rt: &mut Rt, function: Gc<Function>) -> PyResult<Gc<Tuple>> {
             ty.native_data.set(rt, ty, tables);
         }
         weak_collections::put(rt, tables, function.boxed(), roots[0])?;
-        function.layout.set(function.layout.get() | OUTLINED);
+        // SAFETY: a live function; nothing else uses a function's header tag.
+        unsafe { (*function.header_ptr().as_ptr()).set_tag(OUTLINED) };
         Ok(table)
     })
 }

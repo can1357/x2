@@ -983,7 +983,9 @@ records only once they exist. `vm.fail_next_materialisation()` makes the next on
 (the `MemoryError` path's test hook).
 
 ```rust
-#[repr(C)] pub struct KBlockHeader {     // kbase[-12] .. kbase[-1]
+#[repr(C)] pub struct KBlockHeader {     // kbase[-14] .. kbase[-1]
+    pub entry: *const Ins,                                        // kbase[-14]: the entry word
+    pub fast_arity: u16, pub receiver_arity: u16, reserved: u32,  // kbase[-13]
     pub yield_tops: [u64; 2],             // pc << 32 | live_top(pc) of the last two YIELDs (NO_YIELD_TOP: empty)
     js_bin: *mut JsBinSite, pub baseline: *const u8,              // kbase[-10], kbase[-9]
     pub hot_mask: u32, pub hot_entry: u16, pub hot_armed_mib: u16,  // jit.md §2, §10.1
@@ -1064,7 +1066,7 @@ CPython name table by spelling (ADR 0181).
 
 ### 11.2 `function` (`function::Function`, tag `Kind::Func`, one `__dict__` field)
 
-Hot fields `kbase()`, `entry()`, `code()`; `version()`, `fast_arity()` (`NO_FAST_ARITY`), and
+Hot fields `code()` and `kbase()`; through the K block header before `KBASE` (`kbase[-14]` the entry word, `kbase[-13]` the two arities) `entry()`; `version()`, `fast_arity()` (`NO_FAST_ARITY`), and
 `receiver_arity()`, the count a call whose receiver leads the window accepts (unlike
 `fast_arity()`, set for `JavaScript` code whose slot 0 is `this`: `CodeFlags::JS_THIS`);
 `positional_arity()` (unlinked, a native's or Python caller's positional count: a class
@@ -1076,10 +1078,12 @@ method's or accessor's (`METHOD | JS_THIS`) includes the receiver);
 or closure of a fresh function (never allocates), `function::init_input(rt, f, field, v) ->
 PyResult<()>` for any member, `function::set_code(vm, f, code)`. A function has one of two
 layouts, fixed when it is made (`function::is_compact(code)`: `CodeFlags::JS`). Both start
-with the header (its `aux` word is the version), `kbase`, `entry`, the code, the arities,
-globals, builtins and closure, then the `__dict__` field: a compact function is those 80
-bytes. A full function goes on with the out-of-line table, `__defaults__`, `__kwdefaults__`,
-`__module__` and the shown code: 120 bytes, a 128-byte slot. A compact function reads those
+with the header (its `aux` word is the version), the code, globals, builtins, closure and
+`KBASE`, then the `__dict__` field: a compact function is those 64 bytes. A full function
+goes on with the out-of-line table, `__defaults__`, `__kwdefaults__`, `__module__` and the
+shown code: 104 bytes, a 112-byte slot. The slot's size class tells the layouts apart. A
+function made before its code is prepared is unlinked until its first call: its `KBASE` is
+`code::unlinked_kbase()`, whose header has `NO_FAST_ARITY` arities and a null entry word. A compact function reads those
 as their defaults (`None`; `__module__` as `globals['__name__']` when read, `UNBOUND` from
 `field`, resolved by `field_value`) until one is stored: the first store allocates one private
 table for all of them, held in a weak identity map in the `function` type's native data, so

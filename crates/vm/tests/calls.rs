@@ -987,8 +987,8 @@ fn callable_attributes_mutation_and_cell_contents_are_python_visible() {
 #[test]
 fn machine_code_images_are_the_functions_made_for_each_layout() {
     // The JIT builds a function in place from `function::image`: word for word what
-    // `try_new` makes, 80 bytes for JavaScript code and 120 with the tail otherwise.
-    for (flags, bytes) in [(CodeFlags::empty(), 120), (CodeFlags::JS, 80)] {
+    // `try_new` makes, 64 bytes for JavaScript code and 104 with the tail otherwise.
+    for (flags, bytes) in [(CodeFlags::empty(), 104), (CodeFlags::JS, 64)] {
         let mut vm = start(config(MODES[0].0, MODES[0].1, false));
         let mut unit = function_unit(
             "made",

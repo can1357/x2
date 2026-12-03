@@ -781,16 +781,16 @@ private; offsets are derived from the `#[repr(C)]` definitions cited and re-chec
 | 8 | `tuple.item0` | 24 | val ro | first inline item (`FREF` base for `AREF`) |
 | 9 | `dict.used` | 16 | u64 | `Dict.used` (crates/objects/src/dict.rs:49-63) |
 | 10 | `dict.keys_version` | 76 | u32 | `Dict.keys_version` |
-| 11 | `func.kbase` | 16 | ptr | `Function.kbase` (crates/vm/src/function.rs:82-101) |
-| 12 | `func.entry` | 24 | ptr | `Function.entry` |
-| 13 | `func.code` | 32 | ptr | `Function.code` |
+| 11 | `func.kbase` | 48 | ptr | `Function.kbase`: its code's `KBASE` once linked, the unlinked header's (`vm::code::unlinked_kbase`) before; the entry word and arities are in the K block header before it |
+| 12 | `code.entry` | `Code::ENTRY_OFFSET` | ptr | the entry word of a code (base: the `func.code` pointer), null until prepared |
+| 13 | `func.code` | 16 | ptr | `Function.code` |
 | 14 | `func.version` | 12 | u32 | `Function.version` (the header's `aux` word) |
-| 15 | `func.fast_arity` | 40 | u16 | `Function.fast_arity` |
-| 16 | `func.globals` | 48 | val | `Function.globals` (after `positional_arity`, `receiver_arity` and the layout flags, not IR fields) |
-| 17 | `func.builtins` | 56 | val | |
-| 18 | `func.defaults` | 88 | val | a full function's tail (after the `__dict__` field at 72); a compact function has no such word, no trace loads it |
-| 19 | `func.kwdefaults` | 96 | val | as `func.defaults` |
-| 20 | `func.closure` | 64 | val | |
+| 15 | `code.argcount` | `Code::ARGCOUNT_OFFSET` | u32 | the positional parameter count of a code (base: the `func.code` pointer) |
+| 16 | `func.globals` | 24 | val | `Function.globals` |
+| 17 | `func.builtins` | 32 | val | |
+| 18 | `func.defaults` | 72 | val | a full function's tail (after the `__dict__` field at 56); a compact function has no such word, no trace loads it |
+| 19 | `func.kwdefaults` | 80 | val | as `func.defaults` |
+| 20 | `func.closure` | 40 | val | |
 | 21 | `cell.contents` | 16 | val | `ClosureCell.contents` (crates/vm/src/cell.rs:19-22) |
 | 22 | `rangeit.current` | 16 | val | `RangeIter.current` (crates/objects/src/range.rs:54-59) |
 | 23 | `rangeit.step` | 24 | val | `RangeIter.step` |

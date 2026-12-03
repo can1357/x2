@@ -6,7 +6,9 @@ use std::fmt;
 
 use abi::{CmpFlags, CommonConst, Op, Role, SiteKind, Span};
 
-use crate::code::{CellSource, CodeFlags, CodeUnit, Constant, IterSite, MAX_FRAMESIZE};
+use crate::code::{
+    CellSource, CodeFlags, CodeUnit, Constant, IterSite, MAX_FRAMESIZE, MAX_PARAMETERS,
+};
 use crate::decode::{Instruction, decode, projected_call, projected_resume};
 use crate::live::{Graph, TempSets};
 use crate::opflags::{
@@ -255,6 +257,14 @@ fn verify_frame(code: &CodeUnit) -> Result<(), VerifyError> {
                 "frame size {} exceeds the {MAX_FRAMESIZE} registers the encoding can address",
                 code.framesize
             ),
+        ));
+    }
+    if code.argcount > MAX_PARAMETERS || code.kwonly > MAX_PARAMETERS {
+        return Err(error(
+            code,
+            None,
+            "frame",
+            format!("more than {MAX_PARAMETERS} positional or keyword-only parameters"),
         ));
     }
     if code.slot_names.len() as u64 != u64::from(code.nlocals)
