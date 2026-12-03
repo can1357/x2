@@ -1,0 +1,4 @@
+186480
+('inner', False, True, True, True, 'NoneType', True)
+('outer', False, 'outer', ('acc', 'got', 'x'), True, 'NoneType', True)
+('outer', False, True, True, True, 'NoneType', True)

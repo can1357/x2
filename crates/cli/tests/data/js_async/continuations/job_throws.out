@@ -1,0 +1,2 @@
+catch:caught:boom rethrow:caught:boom plain:ok:1:2 plain2:ok:1:2 catch:middle:recovered:middle<top plain:middle:2:middle<top plain2:middle:2:middle<top catch:top:recovered:top rethrow:top-caught:boom:top plain:top:2:top plain2:top:2:top
+true
