@@ -1630,13 +1630,19 @@ fn object_define_property(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
 }
 
 /// Whether `Object.defineProperty(obj, key, desc)` is the form that runs no guest code
-/// ([`properties::define_quietly`]): a new key of a plain object from a descriptor literal.
+/// ([`properties::define_quietly`]): a new key of a plain object from a descriptor literal,
+/// with no allocation observer armed. The define allocates (the descriptor table, the
+/// object's own table), and an observer reads the running frame at each allocation, which
+/// compiled code has not published.
 fn probe_define_property(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> bool {
-    names.is_none() && properties::defines_quietly(rt, arg(args, 0), arg(args, 1), arg(args, 2))
+    names.is_none()
+        && !rt.heap().alloc_observed()
+        && properties::defines_quietly(rt, arg(args, 0), arg(args, 1), arg(args, 2))
 }
 
 fn trace_define_property(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
-    if !names.is_none() {
+    // An observer armed after the trace was recorded sends the call back to the interpreter.
+    if !names.is_none() || rt.heap().alloc_observed() {
         return None;
     }
     properties::define_quietly(rt, arg(args, 0), arg(args, 1), arg(args, 2))
