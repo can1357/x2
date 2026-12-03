@@ -23,10 +23,10 @@ use objects::{
 pub use table::Cursor;
 use table::{Key, Table};
 
-use super::ops_helpers::{get_elem, lookup_array_index};
+use super::ops_helpers::{get_elem, get_prop, lookup_array_index};
 use super::selfhosted::{CallbackKernel, kernel_native};
 use super::{
-    JS_MAP_TYPE, JS_SET_TYPE, int_value, is_callable, is_js_instance, name, new_str,
+    JS_MAP_TYPE, JS_SET_TYPE, call_this, int_value, is_callable, is_js_instance, name, new_str,
     registered, type_error, type_rt,
 };
 use crate::registry::{StateKey, TypeKey};
@@ -263,7 +263,7 @@ fn storage_slow(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn new_storage(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let ty = private_type(rt, &TABLE_TYPE)?;
     // SAFETY: an empty table has no outgoing GC edges.
-    let fresh = unsafe { native::alloc_direct(rt, ty, Table::default()) }?;
+    let fresh = unsafe { native::alloc_direct_in_place::<Table>(rt, ty, |table| Table::open_at(table)) }?;
     instance::set_field(rt, this, STORAGE, fresh);
     Ok(fresh)
 }
@@ -303,8 +303,26 @@ pub unsafe fn trace_empty_collection(rt: &mut Rt, class: Gc<Type>) -> PyResult<V
 /// ([`empty_collection_plan`]) and `items` is absent or an array the pristine array iterator
 /// walks (of hole-free `[key, value]` arrays for a `Map`). `None` otherwise.
 pub(super) fn quiet_class(rt: &Rt, ctor: Value, args: &[Value]) -> Option<(Gc<Type>, bool)> {
-    let (class, ..) = empty_collection_plan(rt, ctor)?;
-    let map = type_rt(rt, &JS_MAP_TYPE) == Some(class);
+    if !ctor.is_obj() {
+        return None;
+    }
+    let class = Gc::<Type>::downcast(ctor)?;
+    let map = if type_rt(rt, &JS_SET_TYPE) == Some(class) {
+        false
+    } else if type_rt(rt, &JS_MAP_TYPE) == Some(class) {
+        true
+    } else {
+        return None;
+    };
+    // Everything the plan reads of the class and of its metatype changes their versions.
+    let versions = (class.version.get(), class.ty().version.get());
+    if versions.0 == 0 || versions.1 == 0 {
+        return None;
+    }
+    if super::control::native_constructor_versions(rt, map) != versions {
+        empty_collection_plan(rt, ctor)?;
+        super::control::note_native_constructor(rt, map, versions);
+    }
     let iterable = args.first().copied().unwrap_or(Value::UNDEFINED);
     if !(iterable.is_none() || iterable.is_undefined()) {
         let items = Gc::<List>::exact(iterable)?;
@@ -315,7 +333,11 @@ pub(super) fn quiet_class(rt: &Rt, ctor: Value, args: &[Value]) -> Option<(Gc<Ty
                     .is_some_and(|entry| list::len(entry) >= 2 && !list::has_holes(entry))
             })
         };
-        if !super::control::plain_array_iteration(rt, iterable) || (map && !entries()) {
+        // The constructor feeds each item to the instance's `add`/`set`: the builtin's.
+        if super::control::builtin_adder_version(rt, map) != class.version.get()
+            || !super::control::plain_array_iteration(rt, iterable)
+            || (map && !entries())
+        {
             return None;
         }
     }
@@ -330,6 +352,8 @@ pub(super) fn construct_quiet(rt: &mut Rt, class: Gc<Type>, map: bool, args: &[V
         roots.set(0, object);
         match Gc::<List>::exact(iterable) {
             // The accepted array's own elements, in order: what its pristine iterator gives.
+            // An empty array leaves the table for the first insertion, as no iterable does.
+            Some(items) if list::len(items) == 0 => {}
             Some(items) if !map => {
                 let target = storage(rt, object)?;
                 let table = table::of(&target);
@@ -515,37 +539,78 @@ impl CollectionMethod {
     }
 }
 
+/// The `add` (`set` of a `Map`) the constructor of `this` feeds its iterable's items to, read
+/// once before the iteration: `None` for the builtin, which stores without a call.
+///
+/// # Errors
+/// The lookup's; `TypeError` when the property is not callable.
+fn adder(rt: &mut Rt, this: Value, map: bool) -> PyResult<Option<Value>> {
+    let class = rt.type_of(this);
+    let version = class.version.get();
+    // An exact collection without own properties finds the method in its class, whose
+    // version pins that namespace.
+    let pinned = version != 0 && is_exact(rt, this) && super::native_expando::storage(rt, this).is_none();
+    if pinned && super::control::builtin_adder_version(rt, map) == version {
+        return Ok(None);
+    }
+    let (label, builtin) = if map { ("set", &MAP_METHODS[3]) } else { ("add", &SET_METHODS[2]) };
+    let key = name(rt, label)?;
+    // The class is its own prototype, so its namespace holds the method before any base.
+    if pinned
+        && dict::lookup_fast(rt, super::type_namespace(class), key)
+            .flatten()
+            .and_then(objects::descr::native_def)
+            .is_some_and(|def| core::ptr::eq(def, builtin))
+    {
+        super::control::note_builtin_adder(rt, map, version);
+        return Ok(None);
+    }
+    let method = get_prop(rt, this, key)?;
+    if !is_callable(rt, method) {
+        return Err(type_error(rt, if map { "Map constructor: 'set' is not a function" } else { "Set constructor: 'add' is not a function" }));
+    }
+    Ok(Some(method))
+}
+
 fn map_init(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
     if iterable.is_none() || iterable.is_undefined() {
         existing(rt, this)?;
         return Ok(Value::NONE);
     }
     let target = storage(rt, this)?;
-    for_each_item(rt, iterable, |rt, entry| {
-        if let Some(items) = Gc::<List>::exact(entry) {
-            if let (Some(key), Some(value)) = (list::item_at(items, 0), list::item_at(items, 1))
-                && !list::has_holes(items)
-            {
-                return store(rt, target, key, value);
+    abi::rooted(rt, 1, |rt, adder_root| {
+        let adder = adder(rt, this, true)?;
+        adder_root.set(0, adder.unwrap_or(Value::UNDEFINED));
+        let put = |rt: &mut Rt, key: Value, value: Value| match adder {
+            None => store(rt, target, key, value),
+            Some(adder) => call_this(rt, adder, this, &[key, value]).map(drop),
+        };
+        for_each_item(rt, iterable, |rt, entry| {
+            if let Some(items) = Gc::<List>::exact(entry) {
+                if let (Some(key), Some(value)) = (list::item_at(items, 0), list::item_at(items, 1))
+                    && !list::has_holes(items)
+                {
+                    return put(rt, key, value);
+                }
+                return abi::rooted(rt, 1, |rt, roots| {
+                    roots.set(0, lookup_array_index(rt, items, 0)?.unwrap_or(Value::UNDEFINED));
+                    let value = lookup_array_index(rt, items, 1)?.unwrap_or(Value::UNDEFINED);
+                    put(rt, roots[0], value)
+                });
             }
-            return abi::rooted(rt, 1, |rt, roots| {
-                roots.set(0, lookup_array_index(rt, items, 0)?.unwrap_or(Value::UNDEFINED));
-                let value = lookup_array_index(rt, items, 1)?.unwrap_or(Value::UNDEFINED);
-                store(rt, target, roots[0], value)
-            });
-        }
-        let zero = int_value(0);
-        let one = int_value(1);
-        if Gc::<Dict>::downcast(entry).is_some() {
-            return abi::rooted(rt, 1, |rt, roots| {
-                roots.set(0, get_elem(rt, entry, zero)?);
-                let value = get_elem(rt, entry, one)?;
-                store(rt, target, roots[0], value)
-            });
-        }
-        let key = container::getitem(rt, entry, zero)?;
-        let value = container::getitem(rt, entry, one)?;
-        store(rt, target, key, value)
+            let zero = int_value(0);
+            let one = int_value(1);
+            if Gc::<Dict>::downcast(entry).is_some() {
+                return abi::rooted(rt, 1, |rt, roots| {
+                    roots.set(0, get_elem(rt, entry, zero)?);
+                    let value = get_elem(rt, entry, one)?;
+                    put(rt, roots[0], value)
+                });
+            }
+            let key = container::getitem(rt, entry, zero)?;
+            let value = container::getitem(rt, entry, one)?;
+            put(rt, key, value)
+        })
     })?;
     Ok(Value::NONE)
 }
@@ -720,10 +785,17 @@ fn set_init(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
         return Ok(Value::NONE);
     }
     let target = storage(rt, this)?;
-    for_each_item(rt, iterable, |rt, item| {
-        let table = table::of(&target);
-        let key = table.key(rt, item);
-        table.set(rt, target, key, key.value())
+    abi::rooted(rt, 1, |rt, adder_root| {
+        let adder = adder(rt, this, false)?;
+        adder_root.set(0, adder.unwrap_or(Value::UNDEFINED));
+        for_each_item(rt, iterable, |rt, item| match adder {
+            None => {
+                let table = table::of(&target);
+                let key = table.key(rt, item);
+                table.set(rt, target, key, key.value())
+            }
+            Some(adder) => call_this(rt, adder, this, &[item]).map(drop),
+        })
     })?;
     Ok(Value::NONE)
 }
@@ -963,6 +1035,23 @@ pub(super) fn preview_entries(rt: &mut Rt, value: Value) -> PyResult<Option<Valu
         let key_value = Value::from_bool(matches!(pick, Pick::Entries));
         list::from_slice(rt, &[items.value(rt), key_value]).map(Some)
     })
+}
+
+/// Appends to the array `target` what a spread of the `Map` (`map`) or `Set` `source` whose
+/// iteration runs no code ([`drain_plain`]) appends: a small `Set`'s members as one sized
+/// extension, since appending cannot change the table.
+///
+/// # Errors
+/// Allocation failure.
+pub(super) fn spread_plain(rt: &mut Rt, source: Value, map: bool, target: Gc<List>) -> PyResult<()> {
+    if !map && let Some(table) = existing(rt, source)? {
+        // On the native stack, which the collector scans; the table keeps them alive too.
+        let mut keys = [Value::UNDEFINED; 8];
+        if let Some(count) = table::of(&table).copy_keys(&mut keys) {
+            return list::extend_from_slice(rt, target, &keys[..count]);
+        }
+    }
+    drain_plain(rt, source, map, |rt, value| list::append(rt, target, value))
 }
 
 /// Visits what a loop draining the native binding of a fresh iterator of the `Map` (`map`:

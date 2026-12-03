@@ -48,6 +48,29 @@ pub(crate) struct ArrayBindingGuard {
     next_index: u32,
     next: Option<Value>,
     values: bool,
+    /// The proofs of [`plain_table`] for `Set` and `Map`, in that order.
+    tables: [Option<TableProof>; 2],
+    /// The type versions at which `Set` and `Map`, in that order, had their builtin `add`
+    /// and `set` ([`builtin_adder_version`]); 0 while unknown.
+    adders: [u32; 2],
+    /// The versions of `Set` and `Map`, in that order, each with its metatype's, at which
+    /// the class constructed natively ([`native_constructor_versions`]); 0 while unknown.
+    constructors: [(u32, u32); 2],
+}
+
+/// The proof that iterating an exact `Set` or `Map` without own properties runs no code:
+/// `class` at the type version that pins the builtin `@@iterator` in its namespace, and the
+/// builtin `next` as the data entry `next_index` of its iterator prototype `proto` under the
+/// keys version `keys`. The class is compared before anything is read through it, and the
+/// prototype is a state root.
+#[derive(Clone, Copy)]
+struct TableProof {
+    class: Gc<Type>,
+    version: u32,
+    proto: Gc<Dict>,
+    keys: u32,
+    next_index: u32,
+    next: Value,
 }
 // The own `@@iterator` of each builtin prototype below: the only storage of that property
 // (the prototype's dict never holds the key). `UNBOUND` while absent; the value itself for
@@ -86,8 +109,7 @@ fn probe_control(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> bool {
 
 fn trace_control(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
     let (target, map) = plain_spread(rt, args, names)?;
-    let drained = super::collections::drain_plain(rt, args[2], map, |rt, value| list::append(rt, target, value));
-    Some(drained.map(|()| args[1]))
+    Some(super::collections::spread_plain(rt, args[2], map, target).map(|()| args[1]))
 }
 static DEFAULT_ITERATOR_DEF: MethodDef = MethodDef::method(
     "[Symbol.iterator]", NativeFn::Positional { min: 1, max: 1, f: default_iterator },
@@ -266,7 +288,8 @@ pub(super) fn store_slot(rt: &mut Rt, target: Gc<Dict>, slot: &'static StateKey,
     vm_of(rt).set_state(slot, held);
     if core::ptr::eq(slot, &ARRAY_ITERATOR_PROPERTY) {
         // The kept proof of default array iteration records this slot's value.
-        vm_of(rt).interpreter().js_array_binding.set(ArrayBindingGuard::default());
+        let guard = &vm_of(rt).interpreter().js_array_binding;
+        guard.set(ArrayBindingGuard { chain: None, ..guard.get() });
     }
     // The slot stands for a key of the prototype: compiled code that guards the
     // prototype's keys (or depends on them) relies on the slot too.
@@ -383,9 +406,8 @@ fn refresh_array_binding(rt: &mut Rt) -> bool {
         let keys = chain.map(|dict| dict::keys_version(rt, dict));
         if !keys.contains(&0) {
             let values = builtin_array_values(rt);
-            vm_of(rt).interpreter().js_array_binding.set(ArrayBindingGuard {
-                chain: Some(chain), keys, next_index, next: Some(next), values,
-            });
+            let guard = &vm_of(rt).interpreter().js_array_binding;
+            guard.set(ArrayBindingGuard { chain: Some(chain), keys, next_index, next: Some(next), values, ..guard.get() });
         }
     }
     true
@@ -1034,7 +1056,7 @@ fn fresh_array_binding(rt: &mut Rt, items: Gc<List>) -> PyResult<Value> {
 /// list iterator cannot invoke user code, so its source can be copied in bulk.
 pub(crate) fn spread_into(rt: &mut Rt, target: Gc<List>, source: Value) -> PyResult<()> {
     if let Some(map) = plain_table(rt, source) {
-        return super::collections::drain_plain(rt, source, map, |rt, value| list::append(rt, target, value));
+        return super::collections::spread_plain(rt, source, map, target);
     }
     if self_table_iterator(rt, source) {
         return super::collections::drain_iterator(rt, source, |rt, value| list::append(rt, target, value));
@@ -1111,8 +1133,84 @@ fn self_table_iterator(rt: &mut Rt, source: Value) -> bool {
 /// the builtin `next` in place), which [`super::collections::drain_plain`] walks without the
 /// iterator or binding.
 fn plain_table(rt: &Rt, source: Value) -> Option<bool> {
+    if !source.is_obj() {
+        return None;
+    }
+    let class = rt.type_of(source);
+    // SAFETY: JS helpers execute on the thread owning this Rt.
+    let guard = unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_array_binding.get();
+    for (map, proof) in [false, true].into_iter().zip(guard.tables) {
+        if let Some(proof) = proof
+            && proof.class == class
+            && class.version.get() == proof.version
+            && proof.proto.keys_version.get() == proof.keys
+            // SAFETY: the unique nonzero keys version still identifies this dict and slot.
+            && unsafe { dict::value_at(proof.proto, proof.next_index) } == proof.next
+            && super::native_expando::storage(rt, source).is_none()
+        {
+            debug_assert_eq!(plain_table_lookups(rt, source), Some(map));
+            return Some(map);
+        }
+    }
+    let map = plain_table_lookups(rt, source)?;
+    prove_plain_table(rt, class, map);
+    Some(map)
+}
+
+/// The nonzero type version at which the exact `Map` (`map`) or `Set` class was last seen to
+/// hold its builtin `set` or `add`, which its constructor then need not look up; 0 when
+/// unknown.
+pub(super) fn builtin_adder_version(rt: &Rt, map: bool) -> u32 {
+    // SAFETY: JS helpers execute on the thread owning this Rt.
+    unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_array_binding.get().adders[usize::from(map)]
+}
+
+/// Records `version` for [`builtin_adder_version`].
+pub(super) fn note_builtin_adder(rt: &Rt, map: bool, version: u32) {
+    // SAFETY: JS helpers execute on the thread owning this Rt.
+    let guard = &unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_array_binding;
+    let mut noted = guard.get();
+    noted.adders[usize::from(map)] = version;
+    guard.set(noted);
+}
+
+/// The nonzero versions of the exact `Map` (`map`) or `Set` class and of its metatype at
+/// which the class was last seen to construct through its builtin `__new__` and initializer
+/// under the default type call; zeros when unknown.
+pub(super) fn native_constructor_versions(rt: &Rt, map: bool) -> (u32, u32) {
+    // SAFETY: JS helpers execute on the thread owning this Rt.
+    unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_array_binding.get().constructors[usize::from(map)]
+}
+
+/// Records `versions` for [`native_constructor_versions`].
+pub(super) fn note_native_constructor(rt: &Rt, map: bool, versions: (u32, u32)) {
+    // SAFETY: JS helpers execute on the thread owning this Rt.
+    let guard = &unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_array_binding;
+    let mut noted = guard.get();
+    noted.constructors[usize::from(map)] = versions;
+    guard.set(noted);
+}
+
+/// [`plain_table`] by the lookups its kept proof stands for.
+fn plain_table_lookups(rt: &Rt, source: Value) -> Option<bool> {
     let map = super::collections::plain_iteration(rt, source)?;
     (if map { NativeKind::Map } else { NativeKind::Set }).pristine_next(rt).then_some(map)
+}
+
+/// Keeps the proof of [`plain_table`] for `class` (`Map` when `map`, else `Set`), whose
+/// instance just passed its lookups, once both versions it rests on are assigned.
+#[cold]
+fn prove_plain_table(rt: &Rt, class: Gc<Type>, map: bool) {
+    let kind = if map { NativeKind::Map } else { NativeKind::Set };
+    let Some((proto, next_index, next)) = kind.next_slot(rt) else { return };
+    let (version, keys) = (class.version.get(), proto.keys_version.get());
+    if version != 0 && keys != 0 && keys != dict::KEYS_UNCACHEABLE {
+        // SAFETY: JS helpers execute on the thread owning this Rt.
+        let guard = &unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_array_binding;
+        let mut proofs = guard.get();
+        proofs.tables[usize::from(map)] = Some(TableProof { class, version, proto, keys, next_index, next });
+        guard.set(proofs);
+    }
 }
 
 /// Visits the values of the binding `iterator` until it is done; a failed visit closes it.

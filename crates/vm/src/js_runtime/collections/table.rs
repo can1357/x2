@@ -600,6 +600,60 @@ const fn home(hash: u64, mask: usize) -> usize {
 }
 
 impl Table {
+    /// Writes at `table` an empty table whose inline buffers are its capacity, with an empty
+    /// index, and publishes both: the insertions that fit them (up to [`INLINE_ENTRIES`])
+    /// append in place ([`Self::set_leaf`]) without growing or rebuilding anything. Field
+    /// by field: nothing the size of a table is built and moved, and the inline entries stay
+    /// unwritten. Nothing else distinguishes the result from a table without capacity.
+    ///
+    /// # Safety
+    /// `table` is valid for writes of a `Table` and is where the table stays (its buffers
+    /// point into it: [`Buf`]'s invariant).
+    #[inline(always)]
+    pub(super) unsafe fn open_at(table: *mut Self) {
+        // SAFETY: the caller's contract; each buffer's pointer is taken from its final place.
+        unsafe {
+            table.write(Self {
+                live_index: RefCell::new(None),
+                live: Cell::new(0),
+                hint: Cell::new(Hint::default()),
+                head: Cell::new(0),
+                next_seq: Cell::new(0),
+                epoch: Cell::new(0),
+                count: Cell::new(0),
+                trace_layout: Cell::new(TraceLayout::default()),
+                entries: RefCell::new(Buf::default()),
+                slots: RefCell::new(Buf::default()),
+            });
+            let table = &mut *table;
+            let entries = table.entries.get_mut();
+            entries.ptr = NonNull::from(&mut entries.inline).cast();
+            entries.cap = INLINE_ENTRIES;
+            let entries = entries.ptr.as_ptr().cast_const();
+            let slots = table.slots.get_mut();
+            slots.inline = [MaybeUninit::new(EMPTY); INLINE_SLOTS];
+            slots.ptr = NonNull::from(&mut slots.inline).cast();
+            slots.cap = INLINE_SLOTS;
+            slots.len = INLINE_SLOTS;
+            let slots = slots.ptr.as_ptr().cast_const();
+            table.trace_layout.set(TraceLayout { mask: INLINE_SLOTS - 1, slots, entries });
+        }
+    }
+
+    /// The live keys in insertion order when they fit `keys`, without stepping a cursor;
+    /// `None` when there are more.
+    pub(super) fn copy_keys(&self, keys: &mut [Value]) -> Option<usize> {
+        let live = self.live.get();
+        if live > keys.len() {
+            return None;
+        }
+        let entries = self.entries.borrow();
+        for (slot, entry) in keys.iter_mut().zip(entries.iter().filter(|entry| entry.is_live())) {
+            *slot = entry.key;
+        }
+        Some(live)
+    }
+
     /// Publishes the buffer addresses after growth, compaction or clear and before the
     /// interpreter can reenter compiled code. In-place key and value changes need no update.
     fn refresh_trace_layout(&self) {

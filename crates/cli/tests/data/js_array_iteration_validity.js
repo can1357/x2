@@ -1,3 +1,8 @@
+// RUN: %tiers %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=off --jit-hotloop=3 --deopt-stress %s
+// RUN: --jit=on --baseline=always --jit-hotloop=3 %s
+// STDOUT-FILE: js_array_iteration_validity.out
 // Default array iteration patched and restored mid-loop: every consumer (destructuring,
 // spread, for-of, new Set/Map, Promise.race/all, Array.from) must see each change at once.
 const ArrayIteratorPrototype = Object.getPrototypeOf([][Symbol.iterator]());

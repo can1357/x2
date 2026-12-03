@@ -261,6 +261,30 @@ pub unsafe fn alloc_direct<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T)
     alloc_payload(rt, ty, value)
 }
 
+/// [`alloc_direct`] of a payload `init` writes where it stays: one too large to build and
+/// move, or one that points into itself.
+///
+/// # Safety
+/// As for [`alloc_direct`]. `init` fully initializes the `T` at the address it is given, to a
+/// payload without external bytes, and neither allocates on the GC heap nor runs Python.
+#[inline]
+pub unsafe fn alloc_direct_in_place<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, init: impl FnOnce(*mut T)) -> PyResult<Value> {
+    // SAFETY: only this frame refers to the object until all its fields are initialized
+    // below. No allocating operation intervenes.
+    let object = unsafe { rt.alloc_uninit::<Native>(ty, For::<T>::OPERATIONS.content_size)? };
+    let base = object.as_ptr();
+    // SAFETY: as in `write_payload`, with `init` writing the payload in its place.
+    unsafe {
+        let payload = payload_at(base, align_of::<T>()).cast::<T>();
+        init(payload);
+        debug_assert_eq!((*payload).external_bytes(), 0);
+        (&raw mut (*base).external).write(Cell::new(0));
+        (&raw mut (*base).operations).write(Cell::new(&For::<T>::OPERATIONS));
+    }
+    rt.barrier(object);
+    Ok(object.value(rt))
+}
+
 /// Allocates a native payload whose only resources are inline data and traced heap edges.
 ///
 /// # Safety
