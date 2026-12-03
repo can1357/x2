@@ -3972,12 +3972,14 @@ impl Compiler<'_, '_> {
         self.asm.imm(X16, super::MISS);
         self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
         if let Some((dest, window)) = getter {
-            // A miss with the leaf's second result set (`js::Read`): the getter in the
+            // A miss with the leaf's second result 1 (`js::Read`): the getter in the
             // window runs as a method call through the shared frame stub, its result going
             // to the read's destination; a frame the stub declines takes `slow`.
             let value = self.asm.label();
             self.asm.b_cond(Cond::Ne, value);
-            self.asm.cbz(false, X, X1, slow);
+            // Exactly the leaf's flag: a miss the stub passed on has the site's address here.
+            self.asm.put(a::cmp_imm(X, X1, 1, false));
+            self.asm.b_cond(Cond::Ne, slow);
             self.asm.add_const(X2, KBASE, self.delta(pc + len));
             self.asm.imm(X3, u64::from(Ins::abc(Op::CALL_METHOD, dest, window, 0).bits()));
             self.asm.branch_linked(Far::JsCall(true));

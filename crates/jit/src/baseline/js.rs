@@ -170,7 +170,9 @@ pub(super) unsafe extern "C" fn get_prop(
 }
 
 /// What [`get_prop_above`] answers, in the two result registers: the attribute's value, or
-/// [`MISS`] with `getter` nonzero when the site is to call the getter prepared in its window.
+/// [`MISS`] with `getter` 1 when the site is to call the getter prepared in its window. The
+/// site tests for exactly 1: a return that did not come through the leaf leaves another
+/// word in the second register.
 #[cfg(target_arch = "aarch64")]
 #[repr(C)]
 pub(super) struct Read {
