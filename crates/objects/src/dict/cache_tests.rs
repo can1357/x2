@@ -922,6 +922,109 @@ fn removals_empty_a_shared_descriptor_literal_in_place() {
     });
 }
 
+/// Objects of one layout given the same accessor share one accessor form through the
+/// transition table, whether the key is new (a buffer for a full literal, a spare inline
+/// word for the literals its site makes afterwards) or an existing data key; other
+/// attributes lead elsewhere; a redefinition with the same attributes keeps the form; a key
+/// change gives one object its own table and descriptors and leaves its siblings shared.
+#[test]
+fn defined_accessors_share_one_form_per_transition() {
+    use super::{define_accessor, len, metadata, metadata_shared, shared_layout_version};
+    let mut runtime = TestRuntime::new();
+    abi::rooted(&mut *runtime.rt, 12, |rt, roots| {
+        let names = ["base", "extra", "total", "other"].map(|name| intern::intern_static(rt, name).unwrap());
+        let [base, extra, total, other] = names;
+        roots.set(0, literal_template(rt, [base, extra].into_iter()).unwrap());
+        roots.set(1, literal_template(rt, [base, total, extra].into_iter()).unwrap());
+        let (info, hidden) = (i(11), i(8));
+        let make = |rt: &mut Rt, roots: &mut abi::RootSlots<'_>, slot: usize, wide: bool| {
+            let object = if wide {
+                literal(rt, Gc::downcast(roots[1]).unwrap(), &[i(1), i(0), i(2)])
+            } else {
+                literal(rt, Gc::downcast(roots[0]).unwrap(), &[i(1), i(2)])
+            };
+            roots.set(slot, object.value(rt));
+            object
+        };
+        // No spare word: the values move to a buffer and the key is appended.
+        let a = make(rt, roots, 2, false);
+        let b = make(rt, roots, 3, false);
+        assert!(define_accessor(rt, a, total, info, i(70)).unwrap());
+        assert!(define_accessor(rt, b, total, info, i(71)).unwrap());
+        let shared = shared_layout_version(a);
+        assert_ne!(shared, 0);
+        assert_eq!(shared_layout_version(b), shared);
+        assert!(metadata_shared(a) && metadata(a) == metadata(b));
+        assert_eq!(a.mode.get(), super::SHARED_ACCESSOR_MODE | super::MODE_BUFFERED_VALUES);
+        assert_eq!((a.shape.get(), keys_version(rt, a)), (0, 0));
+        assert_eq!((len(a), str_entry_index(a, Gc::exact(total).unwrap())), (3, Some(2)));
+        assert_eq!(lookup(rt, a, total).unwrap(), Some(i(70)));
+        assert_eq!(lookup(rt, b, total).unwrap(), Some(i(71)));
+        assert_eq!(lookup(rt, b, extra).unwrap(), Some(i(2)));
+        assert_eq!(lookup(rt, metadata(a).unwrap(), total).unwrap(), Some(info));
+        // The same attributes again keep the form and replace the word.
+        assert!(define_accessor(rt, a, total, info, i(72)).unwrap());
+        assert_eq!((shared_layout_version(a), lookup(rt, a, total).unwrap()), (shared, Some(i(72))));
+        // Other attributes, and a second accessor, are other forms; both orders differ.
+        let c = make(rt, roots, 4, false);
+        assert!(define_accessor(rt, c, total, hidden, i(73)).unwrap());
+        assert_ne!(shared_layout_version(c), shared);
+        assert!(define_accessor(rt, a, other, info, i(74)).unwrap());
+        assert!(define_accessor(rt, b, other, info, i(75)).unwrap());
+        assert_eq!(shared_layout_version(a), shared_layout_version(b));
+        assert_ne!(shared_layout_version(a), shared);
+        let d = make(rt, roots, 5, false);
+        assert!(define_accessor(rt, d, other, info, i(76)).unwrap());
+        assert!(define_accessor(rt, d, total, info, i(77)).unwrap());
+        assert_ne!(shared_layout_version(d), shared_layout_version(a));
+        assert_eq!((len(d), lookup(rt, d, total).unwrap(), lookup(rt, d, other).unwrap()), (4, Some(i(77)), Some(i(76))));
+        // An existing data key converts in place, inline.
+        let e = make(rt, roots, 6, true);
+        let f = make(rt, roots, 7, true);
+        assert!(define_accessor(rt, e, total, info, i(78)).unwrap());
+        assert!(define_accessor(rt, f, total, info, i(79)).unwrap());
+        assert_eq!(shared_layout_version(e), shared_layout_version(f));
+        assert_eq!(str_entry_index(e, Gc::exact(total).unwrap()), Some(1));
+        assert_eq!((lookup(rt, e, total).unwrap(), lookup(rt, e, extra).unwrap()), (Some(i(78)), Some(i(2))));
+        rt.collect();
+        rt.heap().verify().expect("heap");
+        // A key change privatizes one object; its sibling and the next object stay shared.
+        delitem(rt, a, base).unwrap();
+        assert!(!metadata_shared(a) && shared_layout_version(a) == 0);
+        assert_eq!(lookup(rt, metadata(a).unwrap(), other).unwrap(), Some(info));
+        assert_eq!((lookup(rt, a, total).unwrap(), lookup(rt, a, other).unwrap()), (Some(i(72)), Some(i(74))));
+        assert!(!define_accessor(rt, a, extra, info, i(80)).unwrap());
+        assert!(metadata_shared(b) && lookup(rt, b, base).unwrap() == Some(i(1)));
+        // The site's later literals have room: the same form, its word inline.
+        let g = make(rt, roots, 8, false);
+        assert!(define_accessor(rt, g, total, info, i(81)).unwrap());
+        assert_eq!((shared_layout_version(g), g.mode.get()), (shared, super::SHARED_ACCESSOR_MODE));
+        assert_eq!((lookup(rt, g, total).unwrap(), lookup(rt, g, extra).unwrap()), (Some(i(81)), Some(i(2))));
+        // A computed spelling of the key takes the same edge.
+        let spelled = string::from_str(rt, "total").unwrap();
+        roots.set(9, spelled);
+        let h = make(rt, roots, 10, false);
+        assert!(define_accessor(rt, h, spelled, info, i(82)).unwrap());
+        assert_eq!(shared_layout_version(h), shared);
+        // Past the compact width an object keeps what it has and declines.
+        let wide = make(rt, roots, 11, false);
+        for index in 0..super::MAX_JS_SHAPE_KEYS {
+            let key = string::from_str(rt, &format!("k{index}")).unwrap();
+            let taken = define_accessor(rt, wide, key, info, i(index as i64)).unwrap();
+            assert_eq!(taken, index + 2 < super::MAX_JS_SHAPE_KEYS, "key {index}");
+            if !taken {
+                break;
+            }
+        }
+        assert_eq!(len(wide), super::MAX_JS_SHAPE_KEYS);
+        assert_eq!(lookup(rt, wide, extra).unwrap(), Some(i(2)));
+        rt.collect();
+        rt.heap().verify().expect("heap");
+        assert_eq!(lookup(rt, h, total).unwrap(), Some(i(82)));
+        assert_eq!(lookup(rt, d, other).unwrap(), Some(i(76)));
+    });
+}
+
 /// Int keys stored and counted through the plain-table path (`set_fast`, `increment_counter`,
 /// `setitem`) keep the general path's results: colliding buckets, reused deleted buckets,
 /// growth, the first equal key (a bool or float equal to an int), insertion order, a fresh

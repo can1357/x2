@@ -41,7 +41,7 @@ pub use literal::{
     literal_template, try_literal_template, lookup_js_transition, lookup_transition, new_dynamic_with_type,
     ordered_literal_keys, prepared_literal_plan, register_js_symbol_type, seed_literal_spread, seed_spread_entries,
     set_js_property, shape_excludes, share_accessors, shared_js_template, try_from_literal_template, try_literal_pair,
-    MAX_SHARED_ACCESSORS,
+    MAX_SHARED_ACCESSORS, define_accessor, takes_defined_accessor,
 };
 pub use views::new_view;
 
@@ -428,8 +428,9 @@ pub fn set_metadata(rt: &mut Rt, dict: Gc<Dict>, metadata: Gc<Dict>) -> PyResult
 }
 
 /// Whether `dict`'s descriptor table is its literal template's, shared with every receiver
-/// of the template: an accessor literal that nothing has redefined. Such a table is
-/// read-only; a writer takes [`own_metadata`] first.
+/// of the template: an accessor literal, or an object given its accessors by
+/// [`define_accessor`], that nothing has changed otherwise. Such a table is read-only; a
+/// writer takes [`own_metadata`] first.
 #[inline]
 pub fn metadata_shared(dict: Gc<Dict>) -> bool {
     dict.shares_metadata()
@@ -441,7 +442,8 @@ pub fn metadata_shared(dict: Gc<Dict>) -> bool {
 /// dict, or when the version counter ran out.
 ///
 /// A cache may key what it learned about a *name* on one such receiver by this version and
-/// apply it to another, reading the value through the dict accessors ([`value_at`]). It is
+/// apply it to another, reading the value where that receiver keeps it
+/// ([`shared_layout_value`]). It is
 /// not the receiver's keys version: that stays uncacheable, because an inline receiver
 /// without a shape id has no private table, and every path that pairs a keys version with
 /// loads from `Table` (compiled code above all) would read its owner word as one.
@@ -454,6 +456,26 @@ pub fn shared_layout_version(dict: Gc<Dict>) -> u32 {
     }
     // SAFETY: an inline dict's owner is its traced template, which starts with its `Dict`.
     unsafe { (*dict.literal_owner().as_ptr::<Dict>()).keys_version.get() }
+}
+
+/// The value word of entry `index` of a receiver sharing its template's layout, inline or
+/// in the receiver's buffer.
+///
+/// # Safety
+/// [`shared_layout_version`] of `dict` is nonzero and `index` is an entry of the layout it
+/// names.
+#[inline(always)]
+pub unsafe fn shared_layout_value(dict: Gc<Dict>, index: u32) -> Value {
+    // SAFETY: the layout gives every entry one initialized word; a buffered receiver's
+    // first inline word is its buffer.
+    unsafe {
+        let values = if dict.mode.get() & MODE_BUFFERED_VALUES != 0 {
+            dict.inline_values().cast::<*mut Value>().read()
+        } else {
+            dict.inline_values()
+        };
+        values.add(index as usize).read()
+    }
 }
 
 /// The owner of an accessor literal that still shares its template's descriptors and has
@@ -674,9 +696,10 @@ impl Dict {
         table.and_then(|table| table.metadata.get())
     }
 
-    /// Whether the descriptor table belongs to the literal template (`literal::share_accessors`)
-    /// rather than to this receiver: it describes every receiver of the template and is
-    /// never written. A receiver gets its own copy with its own table ([`own_metadata`]).
+    /// Whether the descriptor table belongs to the literal template (`literal::share_accessors`,
+    /// `literal::define_accessor`) rather than to this receiver: it describes every receiver
+    /// of the template and is never written. A receiver gets its own copy with its own table
+    /// ([`own_metadata`]).
     #[inline(always)]
     const fn shares_metadata(&self) -> bool {
         self.mode.get() & MODE_METADATA != 0 && self.inline()

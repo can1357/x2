@@ -1,0 +1,174 @@
+getterOnly layout: base[ecw]=5 extra[ecw]=5 total[eca]=total/undefined
+getterOnly orders: base,extra,total | base,extra,total | {"base":5,"extra":5,"total":10} | base,extra,total | base=5,extra=5,total=10
+getterOnly reads: 17760
+getterOnly writes: TypeError/ok 4 3
+getterOnly sibling: base[ecw]=4 extra[ecw]=4 total[eca]=total/undefined
+roomy layout: base[ecw]=5 extra[ecw]=5 total[eca]=total/undefined
+roomy orders: base,extra,total | base,extra,total | {"base":5,"extra":5,"total":10} | base,extra,total | base=5,extra=5,total=10
+roomy reads: 17760
+roomy writes: TypeError/ok 4 3
+roomy sibling: base[ecw]=4 extra[ecw]=4 total[eca]=total/undefined
+wide layout: k0[ecw]=0 k1[ecw]=1 k2[ecw]=2 k3[ecw]=3 base[ecw]=5 k4[ecw]=4 k5[ecw]=5 k6[ecw]=6 extra[ecw]=5 k7[ecw]=7 total[eca]=total/undefined double[eca]=twice/setExtra
+wide orders: k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | {"k0":0,"k1":1,"k2":2,"k3":3,"base":5,"k4":4,"k5":5,"k6":6,"extra":5,"k7":7,"total":10,"double":10} | k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | k0=0,k1=1,k2=2,k3=3,base=5,k4=4,k5=5,k6=6,extra=5,k7=7,total=10,double=10
+wide reads: 17760
+wide writes: TypeError/ok 4 3
+wide sibling: k0[ecw]=0 k1[ecw]=1 k2[ecw]=2 k3[ecw]=3 base[ecw]=4 k4[ecw]=4 k5[ecw]=5 k6[ecw]=6 extra[ecw]=4 k7[ecw]=7 total[eca]=total/undefined double[eca]=twice/setExtra
+converted layout: base[ecw]=5 total[eca]=total/undefined extra[ecw]=5
+converted orders: base,total,extra | base,total,extra | {"base":5,"total":10,"extra":5} | base,total,extra | base=5,total=10,extra=5
+converted reads: 17760
+converted writes: TypeError/ok 4 3
+converted sibling: base[ecw]=4 total[eca]=total/undefined extra[ecw]=4
+setterOnly layout: base[ecw]=5 extra[ecw]=5 total[eca]=undefined/setBase
+setterOnly orders: base,extra,total | base,extra,total | {"base":5,"extra":5} | base,extra,total | base=5,extra=5,total=undefined
+setterOnly reads: 963360
+setterOnly writes: ok/ok 51 3
+setterOnly sibling: base[ecw]=4 extra[ecw]=4 total[eca]=undefined/setBase
+pair layout: base[ecw]=5 extra[ecw]=5 total[eca]=total/setBase
+pair orders: base,extra,total | base,extra,total | {"base":5,"extra":5,"total":10} | base,extra,total | base=5,extra=5,total=10
+pair reads: 17760
+pair writes: ok/ok 51 3
+pair sibling: base[ecw]=4 extra[ecw]=4 total[eca]=total/setBase
+locked layout: base[ecw]=5 extra[ecw]=5 total[--a]=total/undefined
+locked orders: base,extra | base,extra | {"base":5,"extra":5} | base,extra | base=5,extra=5
+locked reads: 17760
+locked writes: TypeError/ok 4 3
+locked sibling: base[ecw]=4 extra[ecw]=4 total[--a]=total/undefined
+several layout: base[ecw]=5 extra[ecw]=5 total[eca]=total/undefined twice[-ca]=twice/setExtra plain[ecw]=5 last[e-a]=undefined/setBase
+several orders: base,extra,total,plain,last | base,extra,total,plain,last | {"base":5,"extra":5,"total":10,"plain":5} | base,extra,total,plain,last | base=5,extra=5,total=10,plain=5,last=undefined
+several reads: 17760
+several writes: TypeError/ok 4 3
+several sibling: base[ecw]=4 extra[ecw]=4 total[eca]=total/undefined twice[-ca]=twice/setExtra plain[ecw]=4 last[e-a]=undefined/setBase
+redefine warm: 3000
+redefine reads: 0,2,4,6,,10,own closure 6,14,8,10,12,14
+redefine 0: base[ecw]=0 extra[ecw]=0 total[eca]=total/undefined
+redefine 1: base[ecw]=1 extra[ecw]=1 total[eca]=twice/undefined
+redefine 2: base[ecw]=2 extra[ecw]=2 total[-ca]=twice/undefined
+redefine 3: base[ecw]=3 extra[ecw]=3 total[eca]=total/setBase
+redefine 4: base[ecw]=4 extra[ecw]=4 total[eca]=undefined/undefined
+redefine 5: base[ecw]=5 extra[ecw]=5 total[e-a]=total/undefined
+redefine 6: base[ecw]=6 extra[ecw]=6 total[eca]=get/undefined
+redefine 7: base[ecw]=7 extra[ecw]=7 total[eca]=total/undefined
+redefine locked: ok/TypeError/TypeError/TypeError/TypeError
+redefine set: 77 0,2,4,80,,10,own closure 6,14,8,10,12,14
+redefine again: 4680
+redefine fresh: base[ecw]=3 extra[ecw]=3 total[eca]=total/undefined
+getterOnly convert sum: 33720
+getterOnly convert writes: TypeError/ok/ok
+getterOnly convert 0: base[ecw]=0 extra[ecw]=0 total[ec-]=500 # base,extra,total | base,extra,total | {"base":0,"extra":0,"total":500} | base,extra,total | base=0,extra=0,total=500
+getterOnly convert 1: base[ecw]=1 extra[ecw]=1 total[ecw]=2 # base,extra,total | base,extra,total | {"base":1,"extra":1,"total":2} | base,extra,total | base=1,extra=1,total=2
+getterOnly convert 2: base[ecw]=2 extra[ecw]=2 total[-cw]=502 # base,extra | base,extra | {"base":2,"extra":2} | base,extra | base=2,extra=2
+getterOnly convert 3: base[eca]=get/undefined extra[ecw]=3 total[eca]=total/undefined # base,extra,total | base,extra,total | {"base":40,"extra":3,"total":43} | base,extra,total | base=40,extra=3,total=43
+getterOnly convert 4: base[ecw]=9 extra[eca]=twice/setBase total[eca]=total/undefined # base,extra,total | base,extra,total | {"base":9,"extra":18,"total":27} | base,extra,total | base=9,extra=18,total=27
+getterOnly convert 5: base[ecw]=5 extra[ecw]=5 total[eca]=twice/undefined # base,extra,total | base,extra,total | {"base":5,"extra":5,"total":10} | base,extra,total | base=5,extra=5,total=10
+getterOnly convert 6: base[ecw]=6 extra[ecw]=6 total[eca]=total/undefined # base,extra,total | base,extra,total | {"base":6,"extra":6,"total":12} | base,extra,total | base=6,extra=6,total=12
+roomy convert sum: 33720
+roomy convert writes: TypeError/ok/ok
+roomy convert 0: base[ecw]=0 extra[ecw]=0 total[ec-]=500 # base,extra,total | base,extra,total | {"base":0,"extra":0,"total":500} | base,extra,total | base=0,extra=0,total=500
+roomy convert 1: base[ecw]=1 extra[ecw]=1 total[ecw]=2 # base,extra,total | base,extra,total | {"base":1,"extra":1,"total":2} | base,extra,total | base=1,extra=1,total=2
+roomy convert 2: base[ecw]=2 extra[ecw]=2 total[-cw]=502 # base,extra | base,extra | {"base":2,"extra":2} | base,extra | base=2,extra=2
+roomy convert 3: base[eca]=get/undefined extra[ecw]=3 total[eca]=total/undefined # base,extra,total | base,extra,total | {"base":40,"extra":3,"total":43} | base,extra,total | base=40,extra=3,total=43
+roomy convert 4: base[ecw]=9 extra[eca]=twice/setBase total[eca]=total/undefined # base,extra,total | base,extra,total | {"base":9,"extra":18,"total":27} | base,extra,total | base=9,extra=18,total=27
+roomy convert 5: base[ecw]=5 extra[ecw]=5 total[eca]=twice/undefined # base,extra,total | base,extra,total | {"base":5,"extra":5,"total":10} | base,extra,total | base=5,extra=5,total=10
+roomy convert 6: base[ecw]=6 extra[ecw]=6 total[eca]=total/undefined # base,extra,total | base,extra,total | {"base":6,"extra":6,"total":12} | base,extra,total | base=6,extra=6,total=12
+wide convert sum: 33720
+wide convert writes: TypeError/ok/ok
+wide convert 0: k0[ecw]=0 k1[ecw]=1 k2[ecw]=2 k3[ecw]=3 base[ecw]=0 k4[ecw]=4 k5[ecw]=5 k6[ecw]=6 extra[ecw]=0 k7[ecw]=7 total[ec-]=500 double[eca]=twice/setExtra # k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | {"k0":0,"k1":1,"k2":2,"k3":3,"base":0,"k4":4,"k5":5,"k6":6,"extra":0,"k7":7,"total":500,"double":0} | k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | k0=0,k1=1,k2=2,k3=3,base=0,k4=4,k5=5,k6=6,extra=0,k7=7,total=500,double=0
+wide convert 1: k0[ecw]=0 k1[ecw]=1 k2[ecw]=2 k3[ecw]=3 base[ecw]=1 k4[ecw]=4 k5[ecw]=5 k6[ecw]=6 extra[ecw]=1 k7[ecw]=7 total[ecw]=2 double[eca]=twice/setExtra # k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | {"k0":0,"k1":1,"k2":2,"k3":3,"base":1,"k4":4,"k5":5,"k6":6,"extra":1,"k7":7,"total":2,"double":2} | k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | k0=0,k1=1,k2=2,k3=3,base=1,k4=4,k5=5,k6=6,extra=1,k7=7,total=2,double=2
+wide convert 2: k0[ecw]=0 k1[ecw]=1 k2[ecw]=2 k3[ecw]=3 base[ecw]=2 k4[ecw]=4 k5[ecw]=5 k6[ecw]=6 extra[ecw]=2 k7[ecw]=7 total[-cw]=502 double[eca]=twice/setExtra # k0,k1,k2,k3,base,k4,k5,k6,extra,k7,double | k0,k1,k2,k3,base,k4,k5,k6,extra,k7,double | {"k0":0,"k1":1,"k2":2,"k3":3,"base":2,"k4":4,"k5":5,"k6":6,"extra":2,"k7":7,"double":4} | k0,k1,k2,k3,base,k4,k5,k6,extra,k7,double | k0=0,k1=1,k2=2,k3=3,base=2,k4=4,k5=5,k6=6,extra=2,k7=7,double=4
+wide convert 3: k0[ecw]=0 k1[ecw]=1 k2[ecw]=2 k3[ecw]=3 base[eca]=get/undefined k4[ecw]=4 k5[ecw]=5 k6[ecw]=6 extra[ecw]=3 k7[ecw]=7 total[eca]=total/undefined double[eca]=twice/setExtra # k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | {"k0":0,"k1":1,"k2":2,"k3":3,"base":40,"k4":4,"k5":5,"k6":6,"extra":3,"k7":7,"total":43,"double":80} | k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | k0=0,k1=1,k2=2,k3=3,base=40,k4=4,k5=5,k6=6,extra=3,k7=7,total=43,double=80
+wide convert 4: k0[ecw]=0 k1[ecw]=1 k2[ecw]=2 k3[ecw]=3 base[ecw]=9 k4[ecw]=4 k5[ecw]=5 k6[ecw]=6 extra[eca]=twice/setBase k7[ecw]=7 total[eca]=total/undefined double[eca]=twice/setExtra # k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | {"k0":0,"k1":1,"k2":2,"k3":3,"base":9,"k4":4,"k5":5,"k6":6,"extra":18,"k7":7,"total":27,"double":18} | k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | k0=0,k1=1,k2=2,k3=3,base=9,k4=4,k5=5,k6=6,extra=18,k7=7,total=27,double=18
+wide convert 5: k0[ecw]=0 k1[ecw]=1 k2[ecw]=2 k3[ecw]=3 base[ecw]=5 k4[ecw]=4 k5[ecw]=5 k6[ecw]=6 extra[ecw]=5 k7[ecw]=7 total[eca]=twice/undefined double[eca]=twice/setExtra # k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | {"k0":0,"k1":1,"k2":2,"k3":3,"base":5,"k4":4,"k5":5,"k6":6,"extra":5,"k7":7,"total":10,"double":10} | k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | k0=0,k1=1,k2=2,k3=3,base=5,k4=4,k5=5,k6=6,extra=5,k7=7,total=10,double=10
+wide convert 6: k0[ecw]=0 k1[ecw]=1 k2[ecw]=2 k3[ecw]=3 base[ecw]=6 k4[ecw]=4 k5[ecw]=5 k6[ecw]=6 extra[ecw]=6 k7[ecw]=7 total[eca]=total/undefined double[eca]=twice/setExtra # k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | {"k0":0,"k1":1,"k2":2,"k3":3,"base":6,"k4":4,"k5":5,"k6":6,"extra":6,"k7":7,"total":12,"double":12} | k0,k1,k2,k3,base,k4,k5,k6,extra,k7,total,double | k0=0,k1=1,k2=2,k3=3,base=6,k4=4,k5=5,k6=6,extra=6,k7=7,total=12,double=12
+pair convert sum: 33720
+pair convert writes: TypeError/ok/ok
+pair convert 0: base[ecw]=0 extra[ecw]=0 total[ec-]=500 # base,extra,total | base,extra,total | {"base":0,"extra":0,"total":500} | base,extra,total | base=0,extra=0,total=500
+pair convert 1: base[ecw]=1 extra[ecw]=1 total[ecw]=2 # base,extra,total | base,extra,total | {"base":1,"extra":1,"total":2} | base,extra,total | base=1,extra=1,total=2
+pair convert 2: base[ecw]=2 extra[ecw]=2 total[-cw]=502 # base,extra | base,extra | {"base":2,"extra":2} | base,extra | base=2,extra=2
+pair convert 3: base[eca]=get/undefined extra[ecw]=3 total[eca]=total/setBase # base,extra,total | base,extra,total | {"base":40,"extra":3,"total":43} | base,extra,total | base=40,extra=3,total=43
+pair convert 4: base[ecw]=9 extra[eca]=twice/setBase total[eca]=total/setBase # base,extra,total | base,extra,total | {"base":9,"extra":18,"total":27} | base,extra,total | base=9,extra=18,total=27
+pair convert 5: base[ecw]=5 extra[ecw]=5 total[eca]=twice/undefined # base,extra,total | base,extra,total | {"base":5,"extra":5,"total":10} | base,extra,total | base=5,extra=5,total=10
+pair convert 6: base[ecw]=6 extra[ecw]=6 total[eca]=total/setBase # base,extra,total | base,extra,total | {"base":6,"extra":6,"total":12} | base,extra,total | base=6,extra=6,total=12
+delete: ok/ok/TypeError/ok
+delete sum: 6940
+delete 0: base[ecw]=0 extra[ecw]=0 twice[-ca]=twice/setExtra plain[ecw]=0 last[e-a]=undefined/setBase total[eca]=twice/undefined # base,extra,plain,last,total | base,extra,plain,last,total | {"base":0,"extra":0,"plain":0,"total":0} | base,extra,plain,last,total | base=0,extra=0,plain=0,last=undefined,total=0
+delete 1: base[ecw]=1 extra[ecw]=1 total[eca]=total/undefined plain[ecw]=1 last[e-a]=undefined/setBase twice[ecw]="assigned" # base,extra,total,plain,last,twice | base,extra,total,plain,last,twice | {"base":1,"extra":1,"total":2,"plain":1,"twice":"assigned"} | base,extra,total,plain,last,twice | base=1,extra=1,total=2,plain=1,last=undefined,twice=assigned
+delete 2: base[ecw]=2 extra[ecw]=2 total[eca]=total/undefined twice[-ca]=twice/setExtra plain[ecw]=2 last[e-a]=undefined/setBase # base,extra,total,plain,last | base,extra,total,plain,last | {"base":2,"extra":2,"total":4,"plain":2} | base,extra,total,plain,last | base=2,extra=2,total=4,plain=2,last=undefined
+delete 3: extra[ecw]=3 total[eca]=total/undefined twice[-ca]=twice/setExtra plain[ecw]=3 last[e-a]=undefined/setBase base[ecw]=9 # extra,total,plain,last,base | extra,total,plain,last,base | {"extra":3,"total":12,"plain":3,"base":9} | extra,total,plain,last,base | extra=3,total=12,plain=3,last=undefined,base=9
+delete 4: base[ecw]=4 extra[ecw]=4 total[eca]=total/undefined twice[-ca]=twice/setExtra plain[ecw]=4 last[e-a]=undefined/setBase newer[eca]=twice/undefined # base,extra,total,plain,last,newer | base,extra,total,plain,last,newer | {"base":4,"extra":4,"total":8,"plain":4,"newer":8} | base,extra,total,plain,last,newer | base=4,extra=4,total=8,plain=4,last=undefined,newer=8
+delete 5: base[ecw]=5 extra[ecw]=5 total[eca]=total/undefined twice[-ca]=twice/setExtra plain[ecw]=5 last[e-a]=undefined/setBase # base,extra,total,plain,last | base,extra,total,plain,last | {"base":5,"extra":5,"total":10,"plain":5} | base,extra,total,plain,last | base=5,extra=5,total=10,plain=5,last=undefined
+lock: freeze before TypeError/TypeError/ok base[e--]=1 extra[e--]=2
+lock: freeze after TypeError/TypeError/TypeError/TypeError/TypeError/TypeError base[e--]=2 extra[e--]=2 total[e-a]=total/setBase true true false
+lock: freeze sum 2240 sibling base[ecw]=3 extra[ecw]=3 total[eca]=total/setBase true
+lock: seal before TypeError/TypeError/ok base[e-w]=1 extra[e-w]=2
+lock: seal after ok/ok/TypeError/TypeError/TypeError/TypeError base[e-w]=30 extra[e-w]=4 total[e-a]=total/setBase false true false
+lock: seal sum 2840 sibling base[ecw]=3 extra[ecw]=3 total[eca]=total/setBase true
+lock: preventExtensions before TypeError/ok/ok base[ec-]=1 extra[ecw]=2
+lock: preventExtensions after ok/ok/TypeError/ok/TypeError/ok base[ecw]=30 extra[ecw]=4 false false false
+lock: preventExtensions sum NaN sibling base[ecw]=3 extra[ecw]=3 total[eca]=total/setBase true
+keys sum: 6900
+keys layout: 2[eca]=total/setBase 7[eca]=twice/undefined base[ecw]=3 extra[ecw]=1 total[eca]=total/undefined -1[eca]=twice/undefined Symbol(tag)[eca]=total/undefined
+keys orders: 2,7,base,extra,total,-1 | 2,7,base,extra,total,-1 | {"2":4,"7":6,"base":3,"extra":1,"total":4,"-1":6} | 2,7,base,extra,total,-1 | 2=4,7=6,base=3,extra=1,total=4,-1=6
+keys set: 100 101 200
+keys index order: 9,10,base,extra | 9,10,base,extra | {"9":2,"10":2,"base":1,"extra":1} | 9,10,base,extra | 9=2,10=2,base=1,extra=1
+array: 30 one 1,one,3 0,1,2,total 0[ecw]=1 1[eca]=get/undefined 2[ecw]=3 length[--w]=3 total[eca]=get/undefined
+function: callable! 42 both,base length[-c-]=0 name[-c-]="callable" prototype[--w]={} total[-ca]=get/undefined both[e-a]=twice/setBase base[ecw]=21
+class: 7500 base[ecw]=1 extra[ecw]=1 total[eca]=total/undefined # base[ecw]=2 extra[ecw]=1 total[ec-]=-5 # base,extra,total | base,extra,total | {"base":1,"extra":1,"total":2} | base,extra,total | base=1,extra=1,total=2
+null prototype: 1950 base[ecw]=4 extra[ecw]=2 total[eca]=total/undefined base,extra,total | base,extra,total | {"base":4,"extra":2,"total":6} | base,extra,total | base=4,extra=2,total=6 null
+inherited: 7740
+inherited redefined: 7710 base[ecw]=5 extra[ecw]=5 total[eca]=twice/undefined hiddenTotal[--a]=twice/undefined # base[ecw]=3 total[eca]=get/undefined # base,total | base,total,extra | {"base":3,"total":-1} | base,total | base=3,total=-1
+inherited deleted: ,,,-1,,,,,,,,
+set prototype: 7 7 base[ecw]=3 extra[ecw]=4 own[eca]=total/undefined
+self first: gone 0/0/first/1 gone 1/3/first/1 gone 2/6/first/1
+self later: undefined/27/18/6 undefined/30/20/6 undefined/33/22/6
+self layout: base[ecw]=2 extra[ecw]=1 memo[ecw]=6 swap[eca]=twice/undefined grow[eca]=get/undefined added2[ecw]=true count[ecw]=6 # base,extra,memo,swap,grow,added2,count | base,extra,memo,swap,grow,added2,count | {"base":2,"extra":1,"memo":6,"swap":4,"grow":7,"added2":true,"count":7} | base,extra,memo,swap,grow,added2,count | base=2,extra=1,memo=6,swap=4,grow=9,added2=true,count=9
+self fresh: base[ecw]=1 extra[ecw]=1 vanish[eca]=total/undefined
+many keys: 1409416
+many layout: base[ecw]=0 extra[ecw]=1 key0[eca]=total/undefined key1[eca]=twice/setBase # base,extra,key0,key1 | base,extra,key0,key1 | {"base":0,"extra":1,"key0":1,"key1":0} | base,extra,key0,key1 | base=0,extra=1,key0=1,key1=0
+many layout: base[ecw]=130 extra[ecw]=1 key130[eca]=total/undefined # base,extra,key130 | base,extra,key130 | {"base":130,"extra":1,"key130":131} | base,extra,key130 | base=130,extra=1,key130=131
+many layout: base[ecw]=260 extra[ecw]=1 key260[eca]=total/undefined # base,extra,key260 | base,extra,key260 | {"base":260,"extra":1,"key260":261} | base,extra,key260 | base=260,extra=1,key260=261
+many layout: base[ecw]=390 extra[ecw]=1 key390[eca]=total/undefined key391[eca]=twice/setBase # base,extra,key390,key391 | base,extra,key390,key391 | {"base":390,"extra":1,"key390":391,"key391":780} | base,extra,key390,key391 | base=390,extra=1,key390=391,key391=780
+many layout: base[ecw]=520 extra[ecw]=1 key520[eca]=total/undefined # base,extra,key520 | base,extra,key520 | {"base":520,"extra":1,"key520":521} | base,extra,key520 | base=520,extra=1,key520=521
+many layout: base[ecw]=650 extra[ecw]=1 key650[eca]=total/undefined # base,extra,key650 | base,extra,key650 | {"base":650,"extra":1,"key650":651} | base,extra,key650 | base=650,extra=1,key650=651
+many layout: base[ecw]=780 extra[ecw]=1 key780[eca]=total/undefined key781[eca]=twice/setBase # base,extra,key780,key781 | base,extra,key780,key781 | {"base":780,"extra":1,"key780":781,"key781":1560} | base,extra,key780,key781 | base=780,extra=1,key780=781,key781=1560
+many layout: base[ecw]=910 extra[ecw]=1 key910[eca]=total/undefined # base,extra,key910 | base,extra,key910 | {"base":910,"extra":1,"key910":911} | base,extra,key910 | base=910,extra=1,key910=911
+many layout: base[ecw]=1040 extra[ecw]=1 key1040[eca]=total/undefined # base,extra,key1040 | base,extra,key1040 | {"base":1040,"extra":1,"key1040":1041} | base,extra,key1040 | base=1040,extra=1,key1040=1041
+many layout: base[ecw]=1170 extra[ecw]=1 key1170[eca]=total/undefined key1171[eca]=twice/setBase # base,extra,key1170,key1171 | base,extra,key1170,key1171 | {"base":1170,"extra":1,"key1170":1171,"key1171":2340} | base,extra,key1170,key1171 | base=1170,extra=1,key1170=1171,key1171=2340
+many layout: base[ecw]=1297 extra[ecw]=1 key1297[eca]=total/undefined # base,extra,key1297 | base,extra,key1297 | {"base":1297,"extra":1,"key1297":1298} | base,extra,key1297 | base=1297,extra=1,key1297=1298
+many layout: base[ecw]=1298 extra[ecw]=1 key1298[eca]=total/undefined # base,extra,key1298 | base,extra,key1298 | {"base":1298,"extra":1,"key1298":1299} | base,extra,key1298 | base=1298,extra=1,key1298=1299
+many layout: base[ecw]=1299 extra[ecw]=1 key1299[eca]=total/undefined key1300[-ca]=twice/setBase # base,extra,key1299 | base,extra,key1299 | {"base":1299,"extra":1,"key1299":1300} | base,extra,key1299 | base=1299,extra=1,key1299=1300
+many again: 135450
+wide: 315 58 72 w67,w68,w69
+orders sum: 7650
+orders forward: base[ecw]=2 extra[ecw]=1 first[eca]=total/undefined second[eca]=twice/undefined # base,extra,first,second | base,extra,first,second | {"base":2,"extra":1,"first":3,"second":4} | base,extra,first,second | base=2,extra=1,first=3,second=4
+orders backward: base[ecw]=2 extra[ecw]=1 second[eca]=twice/undefined first[eca]=total/undefined # base,extra,second,first | base,extra,second,first | {"base":2,"extra":1,"second":4,"first":3} | base,extra,second,first | base=2,extra=1,second=4,first=3
+proxy target: 9 9 base[ecw]=4 extra[ecw]=5 total[eca]=total/undefined define total get,enumerable,configurable;get total;get base;get extra
+proxy descriptor: 12 base[ecw]=6 extra[ecw]=1 total[eca]=twice/undefined has enumerable;field enumerable;has configurable;field configurable;has value;has writable;has get;field get;has set
+proxy refuse: TypeError false
+proxy prototype: 21
+round trip: true true true 6 ["configurable","enumerable","get","set"]
+round trip: true true true 6 ["configurable","enumerable","get","set"]
+round trip: true true true 6 ["configurable","enumerable","get","set"]
+round trip: true true true 6 ["configurable","enumerable","get","set"]
+round trip: true true true undefined ["configurable","enumerable","get","set"]
+round trip: true true true 6 ["configurable","enumerable","get","set"]
+round trip: true true true 6 ["configurable","enumerable","get","set"]
+round trip: true true true 6 ["configurable","enumerable","get","set"]
+reflect result: true,false,true,false
+invalid: TypeError/TypeError/TypeError/TypeError
+hot before: 98600
+hot after: NaN
+hot 0: base[ecw]=0 extra[ecw]=0 total[eca]=total/undefined fresh[ecw]=1
+hot 2: k0[ecw]=0 k1[ecw]=1 k2[ecw]=2 k3[ecw]=3 base[ecw]=2 k4[ecw]=4 k5[ecw]=5 k6[ecw]=6 k7[ecw]=7 total[eca]=total/undefined double[eca]=twice/setExtra
+hot 4: base[ecw]=4 extra[ecw]=4 total[eca]=twice/undefined
+hot 6: k0[ecw]=0 k1[ecw]=1 k2[ecw]=2 k3[ecw]=3 base[ecw]=6 k4[ecw]=4 k5[ecw]=5 k6[ecw]=6 extra[ecw]=6 k7[ecw]=7 total[ecw]=3 double[eca]=twice/setExtra
+hot 8: base[e--]=8 extra[e--]=0 total[e-a]=total/undefined
+hot 10: k0[ecw]=0 k1[ecw]=1 k2[ecw]=2 k3[ecw]=3 base[ecw]=10 k4[ecw]=4 k5[ecw]=5 k6[ecw]=6 extra[ecw]=2 k7[ecw]=7 total[eca]=total/undefined double[eca]=twice/setExtra 
+hot 12: base[ecw]=12 extra[ecw]=4 total[eca]=total/undefined
+hot 14: k0[ecw]=0 k1[ecw]=1 k2[ecw]=2 k3[ecw]=3 base[ecw]=14 k4[ecw]=4 k5[ecw]=5 k6[ecw]=6 extra[ecw]=6 k7[ecw]=7 double[eca]=twice/setExtra
+hot 16: base[eca]=get/undefined extra[ecw]=0 total[eca]=total/undefined
+hot 18: 4[ecw]="index" k0[ecw]=0 k1[ecw]=1 k2[ecw]=2 k3[ecw]=3 base[ecw]=18 k4[ecw]=4 k5[ecw]=5 k6[ecw]=6 extra[ecw]=2 k7[ecw]=7 total[eca]=total/undefined double[eca]=
+hot 20: base[ecw]=20 extra[ecw]=4 total[eca]=total/undefined extra0[ecw]=0 extra1[ecw]=1 extra2[ecw]=2 extra3[ecw]=3 extra4[ecw]=4 extra5[ecw]=5 extra6[ecw]=6 extra7[ec
+hot 22: k0[ecw]=0 k1[ecw]=1 k2[ecw]=2 k3[ecw]=3 base[ecw]=22 k4[ecw]=4 k5[ecw]=5 k6[ecw]=6 extra[ecw]=50 k7[ecw]=7 total[eca]=total/undefined double[eca]=twice/setExtra
+hot sibling: base[ecw]=1 extra[ecw]=1 total[eca]=total/undefined # base[ecw]=3 extra[ecw]=3 total[eca]=total/setBase # base[ecw]=5 extra[ecw]=5 total[eca]=total/undefined
+hot written: NaN
+hot fresh: base[ecw]=2 extra[ecw]=2 total[eca]=total/undefined # base[ecw]=2 extra[ecw]=2 total[eca]=total/undefined # k0[ecw]=0 k1[ecw]=1 k2[ecw]=2 k3[ecw]=3 base[ecw]=2 k4[ecw]=4 k5[ecw]=5 k6[ecw]=6 extra[ecw]=2 k7[ecw]=7 total[eca]=total/undefined double[eca]=twice/setExtra # base[ecw]=2 extra[ecw]=2 total[eca]=total/setBase

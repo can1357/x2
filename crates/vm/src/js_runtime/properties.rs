@@ -249,7 +249,8 @@ fn own_metadata(rt: &mut Rt, target: Gc<Dict>) -> PyResult<Gc<Dict>> {
 
 /// The getter and setter (`undefined` when absent) an accessor entry's own value word
 /// holds when its descriptor is the bare attributes (an object literal's accessor,
-/// [`define_accessors`]): the getter itself, or a pair when there is a setter.
+/// [`define_accessors`], or one defined on a compact object, [`share_accessor`]): the
+/// getter itself, or a pair when there is a setter.
 #[inline(always)]
 fn slot_halves(raw: Value) -> (Value, Value) {
     match Gc::<Tuple>::exact(raw) {
@@ -1172,6 +1173,9 @@ pub(super) fn save(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property
     if let Some(slot) = super::control::iterator_slot(rt, target, key) {
         return super::control::store_slot(rt, target, slot, Some(property));
     }
+    if property.flags & (ACCESSOR | LAZY) == ACCESSOR && share_accessor(rt, target, key, property)? {
+        return Ok(());
+    }
     let raw = if property.accessor() { Value::UNDEFINED } else { property.value };
     store_js(rt, target, key, raw)?;
     if property.flags == plain_flags(rt, target) {
@@ -1183,6 +1187,27 @@ pub(super) fn save(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property
     dict::invalidate_keys_version(rt, target);
     dict::mark_accessor(rt, target);
     record_accessor(rt, target, key, property)
+}
+
+/// Defines the accessor `property` of `key` on a compact object without giving it a table
+/// of its own (`dict::define_accessor`): its layout's accessor form describes the key by its
+/// attributes and the key's value word takes the halves ([`slot_halves`]). `false`,
+/// changing nothing, when `target` is no such object or `key` no string.
+fn share_accessor(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property) -> PyResult<bool> {
+    if !key.is_str() || !dict::takes_defined_accessor(rt, target) {
+        return Ok(false);
+    }
+    let info = int_value(i64::from(property.flags));
+    rooted(rt, 3, |rt, roots| {
+        roots.set(0, key);
+        roots.set(1, property.getter);
+        roots.set(2, property.setter);
+        if !property.setter.is_undefined() {
+            let pair = tuple::from_slice(rt, &[property.getter, property.setter])?;
+            roots.set(1, pair);
+        }
+        dict::define_accessor(rt, target, roots[0], info, roots[1])
+    })
 }
 
 fn save_data_flags(rt: &mut Rt, target: Gc<Dict>, key: Value, flags: u32) -> PyResult<()> {

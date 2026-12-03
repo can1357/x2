@@ -73,6 +73,24 @@ const MAX_ACCESSOR_TEMPLATES: usize = 1024;
 /// Accessor entries one literal may share through its template.
 pub const MAX_SHARED_ACCESSORS: usize = 16;
 
+/// An edge of the defined-accessor transition table: the source layout (its template's
+/// address), the interned key (its address) and the accessor's attribute bits.
+type AccessorEdge = (usize, usize, u8);
+/// Bounds the layouts `Object.defineProperty` accessors may add; past it an object gets a
+/// table of its own.
+const MAX_ACCESSOR_EDGES: usize = 1024;
+
+/// Where an [`AccessorEdge`] leads: the accessor form `twin` holding the key at entry
+/// `slot` (the source's own form when the key was that accessor already). Roots `source`
+/// and `key`, so neither address in the edge can be recycled.
+#[derive(Clone, Copy)]
+struct AccessorStep {
+    source: Gc<FrozenDict>,
+    key: Value,
+    twin: Gc<FrozenDict>,
+    slot: u8,
+}
+
 struct NamedProjection {
     name: Box<[u32]>,
     filled: usize,
@@ -103,6 +121,9 @@ pub struct ShapeIds {
     /// address and the set of its entries that are accessors. Each entry roots the
     /// template too, so the address in the key cannot be recycled.
     accessors: FastMap<(usize, AccessorSlots), (Gc<FrozenDict>, Gc<FrozenDict>)>,
+    /// What defining an accessor makes of a layout ([`define_accessor`]), as a transition
+    /// table: every object built the same way lands on one accessor form.
+    accessor_edges: FastMap<AccessorEdge, AccessorStep>,
     // Per-store-site shortcut for a repeated literal suffix. Both the added name
     // and the template are permanently rooted by `transitions`; PC aliasing is
     // harmless because key identity and the full source shape are guarded.
@@ -131,6 +152,11 @@ impl ShapeIds {
         for (plain, accessors) in self.accessors.values() {
             roots.object(plain.as_ptr());
             roots.object(accessors.as_ptr());
+        }
+        for step in self.accessor_edges.values() {
+            roots.object(step.source.as_ptr());
+            roots.value(step.key);
+            roots.object(step.twin.as_ptr());
         }
     }
 
@@ -682,6 +708,197 @@ pub fn share_accessors(rt: &mut Rt, dict: Gc<Dict>, slots: &[usize], info: Value
     dict.mode.set(MODE_INLINE | super::MODE_METADATA);
     rt.barrier(dict);
     Ok(true)
+}
+
+/// Whether [`define_accessor`] may take `dict`: an exact compact object with nothing about
+/// it but its inline or buffered value words and, at most, the descriptors of its template's
+/// accessor form (no watcher, no compiled dependency, no lazy-import value).
+#[inline]
+pub fn takes_defined_accessor(rt: &Rt, dict: Gc<Dict>) -> bool {
+    let mode = dict.mode.get();
+    mode & !(MODE_BUFFERED_VALUES | super::MODE_METADATA) == MODE_INLINE
+        && (mode & super::MODE_METADATA != 0 || dict.shape.get() != 0)
+        && dict.ty() == rt.ty(BuiltinType::Dict)
+        && !rt.heap().alloc_observed()
+}
+
+/// Makes the string `key` of the compact object `dict` an accessor property with the
+/// attributes `info` (an immediate the descriptor readers decode) whose value word is
+/// `word`, adding the key at the end when `dict` lacks it, without giving the object a
+/// table of its own: its owner becomes the accessor form the transition table holds for
+/// its layout, `key` and `info` ([`ShapeIds::accessor_edges`]), which every object defined
+/// the same way shares, as the receivers of [`share_accessors`] share theirs. An object
+/// without a spare inline word moves its values to a buffer; whichever storage it has, its
+/// mode byte tells.
+///
+/// `false`, changing nothing, unless [`takes_defined_accessor`] holds and the bounded
+/// tables have room. The caller keeps `dict`, `key` and `word` rooted.
+///
+/// # Errors
+/// Allocation errors, before anything changed.
+pub fn define_accessor(rt: &mut Rt, dict: Gc<Dict>, key: Value, info: Value, word: Value) -> PyResult<bool> {
+    if !takes_defined_accessor(rt, dict) {
+        return Ok(false);
+    }
+    let (Some(text), Some(source)) = (Gc::<Str>::exact(key), Gc::<FrozenDict>::downcast(dict.literal_owner())) else {
+        return Ok(false);
+    };
+    if dict.shape.get() != 0 && source.literal_shape.get() != shape_id(dict) {
+        return Ok(false);
+    }
+    let known = intern::existing(rt, text).and_then(|key| {
+        let edge = (source.as_ptr().addr(), key.addr(), info.as_int() as u8);
+        rt.shared.get().literal_shapes.accessor_edges.get(&edge).copied()
+    });
+    let step = match known {
+        Some(step) => step,
+        None => match learn_accessor(rt, source, text, info)? {
+            Some(step) => step,
+            None => return Ok(false),
+        },
+    };
+    let count = dict.used();
+    let slot = usize::from(step.slot);
+    if slot < count || count < dict.compact_capacity() {
+        // SAFETY: a live entry's word, or the spare word the capacity check found.
+        unsafe { dict.string_values().add(slot).write(word) };
+        if slot == count && dict.external_values() {
+            advance_epoch(dict, 1);
+        }
+    } else {
+        // As a data key added to a full literal does (`try_growable_insert`): the site's
+        // next literals reserve spare inline words, so their accessor needs no buffer.
+        if dict.shape.get() != 0 && count == dict.header().aux() as usize && count < DYNAMIC_CAPACITY {
+            source.literal_flags.set(source.literal_flags.get() | GROWABLE);
+        }
+        let values = buffer_values(rt, count + 1, dict.mutations().wrapping_add(1))?;
+        // SAFETY: no callbacks during the buffer allocation. The source has `count` live
+        // words and the new buffer has at least one further word.
+        unsafe {
+            ptr::copy_nonoverlapping(dict.string_values(), values, count);
+            values.add(count).write(word);
+        }
+        install_values(dict, values);
+    }
+    // SAFETY: an inline dict's owner word; the new owner is a rooted template whose
+    // entries the value words just written cover.
+    unsafe { dict.tail().cast::<Value>().write(step.twin.value(rt)) };
+    // As in `share_accessors`: neither a shape id nor a keys version names this receiver.
+    dict.shape.set(0);
+    dict.keys_version.set(KEYS_UNCACHEABLE);
+    dict.mode.set(dict.mode.get() | super::MODE_METADATA);
+    rt.barrier(dict);
+    Ok(true)
+}
+
+/// The [`AccessorStep`] of defining `text` with the attributes `info` on the layout
+/// `source`, made and entered in the transition table. `None` when a bounded table is full
+/// or the layout would outgrow a compact object.
+#[cold]
+fn learn_accessor(rt: &mut Rt, source: Gc<FrozenDict>, text: Gc<Str>, info: Value) -> PyResult<Option<AccessorStep>> {
+    let edges = &mut rt.shared.get_mut().literal_shapes.accessor_edges;
+    if edges.len() >= MAX_ACCESSOR_EDGES || edges.try_reserve(1).is_err() {
+        return Ok(None);
+    }
+    let key = intern::intern(rt, text)?;
+    // The intern table holds `key` weakly until the edge roots it.
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, key);
+        let name = Gc::<Str>::exact(key).expect("interned string");
+        let keys = FrozenDict::table(source);
+        let count = keys.used();
+        let found = super::str_entry(keys, name);
+        if found.is_none() && count >= MAX_JS_SHAPE_KEYS {
+            return Ok(None);
+        }
+        let slot = found.unwrap_or(count);
+        // Defining an accessor again with the attributes it has keeps the layout.
+        let unchanged = found.is_some()
+            && keys.embedded().metadata.get()
+                .is_some_and(|described| super::lookup_fast(rt, described, key) == Some(Some(info)));
+        let twin = if unchanged {
+            source
+        } else {
+            let Some(twin) = accessor_twin(rt, source, key, slot, info)? else { return Ok(None) };
+            twin
+        };
+        let step = AccessorStep { source, key, twin, slot: slot as u8 };
+        let edge = (source.as_ptr().addr(), key.addr(), info.as_int() as u8);
+        rt.shared.get_mut().literal_shapes.accessor_edges.insert(edge, step);
+        Ok(Some(step))
+    })
+}
+
+/// The accessor form of the layout `source` in which entry `slot` (one past its entries
+/// for a key it lacks) is the interned `key`, an accessor with the attributes `info`: the
+/// source's keys and descriptors with that one added or redescribed. `None` when a bounded
+/// table is full.
+fn accessor_twin(
+    rt: &mut Rt, source: Gc<FrozenDict>, key: Value, slot: usize, info: Value,
+) -> PyResult<Option<Gc<FrozenDict>>> {
+    let keys = FrozenDict::table(source);
+    let count = keys.used();
+    let name = Gc::<Str>::exact(key).expect("interned string");
+    let mut names = [Value::NONE; MAX_JS_SHAPE_KEYS];
+    let mut infos = [Value::NONE; MAX_JS_SHAPE_KEYS];
+    let mut described = 0;
+    let mut redescribed = false;
+    if let Some(former) = keys.embedded().metadata.get() {
+        if former.used() >= MAX_JS_SHAPE_KEYS {
+            return Ok(None);
+        }
+        for index in 0..former.used() {
+            let entry = former.entry_unhashed(index);
+            let same = entry.key == key
+                || string::eq(Gc::<Str>::exact(entry.key).expect("described string key"), name);
+            redescribed |= same;
+            names[described] = entry.key;
+            infos[described] = if same { info } else { entry.value };
+            described += 1;
+        }
+    }
+    if !redescribed {
+        names[described] = key;
+        infos[described] = info;
+        described += 1;
+    }
+    let total = count.max(slot + 1);
+    abi::rooted(rt, 2, |rt, roots| {
+        // A template of its own, so the layouts spreads share keep their budget; receivers
+        // with the same described keys still agree on its shape id, which proves their
+        // descriptors to the read caches.
+        let Some(layout) = try_literal_template(rt, names[..described].iter().copied())? else { return Ok(None) };
+        roots.set(0, layout);
+        let layout = Gc::<FrozenDict>::downcast(layout).expect("frozen literal");
+        if layout.literal_shape.get() == 0 {
+            return Ok(None);
+        }
+        let descriptors = from_literal_template(rt, layout, &infos[..described])?;
+        roots.set(0, descriptors);
+        let ty = rt.ty(BuiltinType::FrozenDict);
+        let twin = frozen::allocate(rt, ty)?;
+        roots.set(1, twin.value(rt));
+        let table = FrozenDict::table(twin);
+        reserve_strings(rt, table, total)?;
+        for index in 0..count {
+            let entry = keys.entry_unhashed(index);
+            setitem(rt, table, if index == slot { key } else { entry.key }, entry.value)?;
+        }
+        if slot == count {
+            setitem(rt, table, key, Value::NONE)?;
+        }
+        if table.used() != total {
+            return Ok(None);
+        }
+        twin.key_filter.set(source.key_filter.get() | key_bit(string::hash(rt, name)));
+        twin.literal_flags.set(source.literal_flags.get() & INTERNED_KEYS);
+        table.embedded().metadata.set(Gc::<Dict>::exact(roots[0]));
+        // Names every receiver's layout (`super::shared_layout_version`).
+        table.keys_version.set(rt.new_type_version());
+        table.mode.set(table.mode.get() | MODE_TEMPLATE);
+        rt.barrier(table);
+        Ok(Some(twin))
+    })
 }
 
 /// A new compact literal with the keys, layout and values of the compact literal `source`.

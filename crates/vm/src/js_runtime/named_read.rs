@@ -75,9 +75,9 @@ fn named_own(rt: &mut Rt, map: Gc<Dict>, key: Gc<Str>) -> Option<Option<Value>> 
             let entry = cache[slot(key, version)].get();
             if entry.version == version && entry.name == key.to_bits() && entry.epoch == epoch {
                 if shared != 0 && entry.index != ABSENT {
-                    // SAFETY: a receiver of the layout keeps one inline value word for
-                    // each entry of its template, which the version names.
-                    let value = unsafe { dict::inline_value_at(map, entry.index) };
+                    // SAFETY: a receiver of the layout keeps one value word, inline or in
+                    // its buffer, for each entry of its template, which the version names.
+                    let value = unsafe { dict::shared_layout_value(map, entry.index) };
                     return (!rt.is_lazy_import(value)).then_some(Some(value));
                 }
                 return checked_value(rt, map, entry.index);

@@ -702,9 +702,8 @@ fn dict_getter(rt: &Rt, object: Value, index: u32, name: Value, proof: js_runtim
 /// [`dict_getter`] on the receiver's storage.
 #[inline(always)]
 fn dict_getter_at(map: Gc<Dict>, index: u32, name: Value, proof: js_runtime::GetterProof) -> Option<Value> {
-    dict::identical_entry(map, index, name)?;
-    // SAFETY: `index` was just proven a live entry of `map`.
-    proof.getter(map, || Some(unsafe { dict::value_at(map, index) }))
+    let raw = dict::identical_entry(map, index, name)?;
+    proof.getter(map, || Some(raw))
 }
 
 /// [`Plan::ProtoData`] or [`Plan::ProtoGetter`] for a named read of `object` that its
@@ -734,9 +733,8 @@ fn proto_data_value(rt: &Rt, object: Value, index: u32, name: Value, proof: js_r
 #[inline(always)]
 fn proto_getter(rt: &Rt, object: Value, index: u32, name: Value, proof: js_runtime::GetterProof) -> Option<Value> {
     let holder = js_runtime::proto_holder(rt, object, name)?;
-    dict::identical_entry(holder, index, name)?;
-    // SAFETY: `index` was just proven a live entry of `holder`.
-    proof.getter(holder, || Some(unsafe { dict::value_at(holder, index) }))
+    let raw = dict::identical_entry(holder, index, name)?;
+    proof.getter(holder, || Some(raw))
 }
 
 /// [`Plan::ProtoGetter`]'s entry index and proof for a named read of `object`, packed for
