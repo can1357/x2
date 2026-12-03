@@ -2815,6 +2815,11 @@ unsafe extern "C" fn trace_native(
                     .flatten()
             })
         }
+        // A class-method descriptor called on a class of its owner, the class its receiver.
+        None if count > keywords => descr::class_method_entry(callee).and_then(|(def, owner)| {
+            let call = def.trace?;
+            descr::class_fits(args[0], owner).then(|| call(rt, args[0], &args[1..], names)).flatten()
+        }),
         _ => None,
     };
     result.map_or(Value::MISSING.to_bits(), to_abi)

@@ -489,6 +489,26 @@ pub fn native_entry(callable: Value) -> Option<NativeEntry> {
     }
 }
 
+/// The definition and owner of the class-method descriptor `callable`, which a call site
+/// calls with the class as its first argument ([`class_fits`]); `None` for anything else.
+/// Pure.
+#[inline]
+pub fn class_method_entry(callable: Value) -> Option<(&'static MethodDef, Gc<Type>)> {
+    let function = Gc::<NativeFunction>::downcast(callable)?;
+    let def = function.def.get()?;
+    match (function.ty().builtin.get()?, def.kind) {
+        (BuiltinType::ClassMethodDescriptor, MethodKind::ClassMethod(_)) => Some((def, function.owner()?)),
+        _ => None,
+    }
+}
+
+/// True when `class` may be passed to a class-method descriptor of `owner` (what the
+/// descriptor's receiver check accepts): a class deriving from it.
+#[inline]
+pub fn class_fits(class: Value, owner: Gc<Type>) -> bool {
+    Gc::<Type>::downcast(class).is_some_and(|class| mro::is_subtype(class, owner))
+}
+
 /// True when a receiver of exact type `receiver_type` may be passed to an
 /// [`NativeEntry::Unbound`] of `owner` (what the descriptor's receiver check would accept).
 #[inline]

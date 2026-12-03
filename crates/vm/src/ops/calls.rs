@@ -1242,6 +1242,13 @@ fn plan_call(
                         plan
                     });
                 }
+                // A class-method descriptor called on a class (a JavaScript static,
+                // `Promise.resolve(x)`): the hit checks the class against the owner and
+                // calls the body ([`native_method_cached`]), so the plan has no direct entry.
+                None if descr::class_method_entry(callee).is_some() => {
+                    return (version != 0)
+                        .then(|| Plan::new(Op::CALL_METHOD_NATIVE, version, window as u32, callee));
+                }
                 _ => return None,
             };
             // `list.append(x)` gets the leaf append of `CALL_METHOD_NATIVE` (see there); a
@@ -3141,7 +3148,11 @@ pub unsafe extern "C" fn native_method_cached(
             Some(NativeEntry::Bound { def, bound }) => {
                 descr::call_def_from_frame(rt, def, bound, args)
             }
-            None => None,
+            // A class-method descriptor: the class it is called on is its receiver, checked
+            // as the descriptor's own call checks it (any other receiver gets that call's error).
+            None => descr::class_method_entry(callee)
+                .filter(|&(_, owner)| descr::class_fits(args[0], owner))
+                .and_then(|(def, _)| descr::call_def_from_frame(rt, def, args[0], &args[1..])),
         }
     };
     quicken::plans::taken(
