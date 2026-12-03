@@ -601,7 +601,7 @@ fn emit_body(
     }
 }
 
-pub(in super::super) fn emit(c: &mut Compiler<'_, '_>, p: &Plan) {
+pub(in super::super) fn emit(c: &mut Compiler<'_, '_>, p: &Plan, state: &super::super::super::RegionState) {
     let first = p.header();
     let bounds = bounds::analyze(p);
     let homes = Homes::new(p, &bounds);
@@ -615,7 +615,10 @@ pub(in super::super) fn emit(c: &mut Compiler<'_, '_>, p: &Plan) {
     let frame = save + 80; // 4 borrowed register pairs, original LR, alignment.
     let a = &mut c.asm;
     let (entry, ordinary, rejected, restore) = (a.label(), a.label(), a.label(), a.label());
-    a.b(Target::Label(entry));
+    // A retired region (`RegionState::note_reject`) runs its header as an ordinary loop.
+    a.imm(X16, state.retired_flag() as u64);
+    a.mem(IntMem::Ldrb, X16, X16, 0);
+    a.cbz(false, W, X16, entry);
     a.bind(ordinary);
     let section = core::mem::replace(&mut a.section, Section::Cold);
     a.bind(entry);
@@ -673,7 +676,7 @@ pub(in super::super) fn emit(c: &mut Compiler<'_, '_>, p: &Plan) {
             _ => mask,
         });
     a.imm(X6, float_inputs);
-    a.imm(X7, first as u64);
+    a.imm(X7, core::ptr::from_ref(state).addr() as u64);
     a.imm(X16, bind as *const () as usize as u64);
     a.put(a::branch_reg(BranchReg::Blr, X16));
     a.cbz(false, W, X0, rejected);
@@ -783,6 +786,9 @@ pub(in super::super) fn emit(c: &mut Compiler<'_, '_>, p: &Plan) {
                 a.imm(X16, note as *const () as usize as u64);
                 a.put(a::branch_reg(BranchReg::Blr, X16));
             }
+            a.imm(X0, core::ptr::from_ref(state).addr() as u64);
+            a.imm(X16, super::rejected as *const () as usize as u64);
+            a.put(a::branch_reg(BranchReg::Blr, X16));
             a.b(Target::Label(rejected));
         }
     }

@@ -2152,8 +2152,10 @@ fn assemble_with(input: &Input<'_>, long_tests: bool) -> Result<Assembled, Unfin
     compiler.asm.imm(X0, vm::jit_api::EXIT_RAISE);
     compiler.asm.b(Target::Far(Far::ExitWord));
     let plans = region::plans(input);
-    let js_regions = plans.iter().map(|plan| plan.header() as u32).collect();
-    let mut regions = plans.into_iter().peekable();
+    // Each region's state has its final address before its code names it.
+    let js_regions: Box<[super::RegionState]> =
+        plans.iter().map(|plan| super::RegionState::new(plan.header() as u32)).collect();
+    let mut regions = plans.into_iter().zip(js_regions.iter()).peekable();
     let mut starts = Vec::with_capacity(words);
     let mut pc = 0;
     while pc < words {
@@ -2165,8 +2167,9 @@ fn assemble_with(input: &Input<'_>, long_tests: bool) -> Result<Assembled, Unfin
         starts.push(pc);
         let label = compiler.pcs[pc];
         compiler.asm.bind(label);
-        if regions.peek().is_some_and(|plan| plan.header() == pc) {
-            region::emit(&mut compiler, &regions.next().expect("peeked region"));
+        if regions.peek().is_some_and(|(plan, _)| plan.header() == pc) {
+            let (plan, state) = regions.next().expect("peeked region");
+            region::emit(&mut compiler, &plan, state);
         }
         compiler.instruction(pc, len);
         pc += len;

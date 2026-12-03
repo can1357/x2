@@ -376,7 +376,8 @@ pub(super) fn plans(input: &Input<'_>) -> Vec<Plan> {
     let mut plans = Vec::new();
     let mut next = 0;
     for r in ranges {
-        let planned = if *r.start() >= next { plan(input, &mut decoded, *r.start(), *r.end()) } else { None };
+        let retired = input.retired_regions.binary_search(&(*r.start() as u32)).is_ok();
+        let planned = if *r.start() >= next && !retired { plan(input, &mut decoded, *r.start(), *r.end()) } else { None };
         if let Some(p) = planned
         {
             next = *r.end() + 1;
@@ -416,6 +417,16 @@ unsafe extern "C" fn note(kbase: *const Value, pc: usize, event: Event) {
     }
 }
 
+/// A binding of the region with `state` that failed before [`bind`] (a `length` or method
+/// lookup).
+///
+/// # Safety
+/// `state` is the region's, which the code's record keeps.
+unsafe extern "C" fn rejected(state: *const super::super::RegionState) {
+    // SAFETY: caller contract.
+    unsafe { (*state).note_reject() };
+}
+
 /// Nonallocating, non-coercive binding. Slots and descriptors live on this activation's
 /// native stack; the JS frame roots every array. No data address is retained by the JIT.
 unsafe extern "C" fn bind(
@@ -426,10 +437,13 @@ unsafe extern "C" fn bind(
     arrays: u64,
     work: *mut u64,
     float_inputs: u64,
-    header: usize,
+    state: *const super::super::RegionState,
 ) -> u32 {
-    // SAFETY: the emitter supplies the current baseline frame and a 2*framesize word area.
+    // SAFETY: the emitter supplies the current baseline frame and a 2*framesize word area,
+    // and the state of this region, which the code's record keeps.
     unsafe {
+        let state = &*state;
+        let header = state.header() as usize;
         let vm = vm::VmThread::from_thread_ref(th);
         let code = vm::code::running_code_at(kbase);
         let Some(engine) =
@@ -441,15 +455,19 @@ unsafe extern "C" fn bind(
             return 0;
         };
         let counted = tier.shared.count_transitions;
+        if !engine.js_region_allowed(vm, code) || tier.shared.flush_pending.get() {
+            if counted {
+                note(kbase, header, Event::Policy);
+            }
+            return 0;
+        }
         let reject = |reason| {
             if counted {
                 note(kbase, header, reason);
             }
+            state.note_reject();
             0
         };
-        if !engine.js_region_allowed(vm, code) || tier.shared.flush_pending.get() {
-            return reject(Event::Policy);
-        }
         let pc = code.at(header as u32);
         if (vm::hot::COUNTERS && *code.loop_counter(header as u32) == 1)
             || code
@@ -501,6 +519,7 @@ unsafe extern "C" fn bind(
         if counted {
             note(kbase, header, Event::Enter);
         }
+        state.note_entry();
         1
     }
 }

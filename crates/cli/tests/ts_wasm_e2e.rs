@@ -1700,6 +1700,40 @@ console.log("method ok");
     assert!(log.lines().any(|l| l.contains("JS region scaled pc ") && !l.contains("entered 0,")), "{log}");
 }
 
+/// A numeric region whose bindings always fail (its array is a `Uint16Array`, not the
+/// `Int32Array` a region binds) is retired: its header stops calling the binding at every
+/// pass, and the loop keeps running correctly as an ordinary loop.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn js_numeric_region_that_never_binds_is_retired() {
+    let s = Scratch::new("js_region_retired");
+    let script = s.write("retired.js", format!("{CHECK}{}", r#"
+function sum(src, n) {
+    let i = 0, x = 0;
+    while (i < n) {
+        x = (x + src[i]) | 0;
+        i = i + 1;
+    }
+    return x;
+}
+const narrow = new Uint16Array([1, 2, 3, 4]);
+let total = 0;
+for (let k = 0; k < 5000; k++) total = (total + sum(narrow, 4)) | 0;
+check(total === 50000, "sum over the narrow view");
+console.log("retired ok");
+"#));
+    let (out, log) = run_ok(&["--jit=off", "--baseline=always", "--jit-dump=trace"], &script);
+    assert_eq!(out, "retired ok\n", "{log}");
+    let line = log.lines().find(|l| l.contains("JS region sum pc ")).unwrap_or_else(|| panic!("{log}"));
+    let rejected: u64 = line
+        .split("view ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("{line}"));
+    assert!(rejected < 1000, "a region that never binds keeps rejecting: {line}");
+}
+
 #[test]
 fn js_entry_trace_truthiness_across_varying_arguments() {
     let s = Scratch::new("truth_entry");

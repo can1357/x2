@@ -159,6 +159,57 @@ fn stress_coin(vm: &VmThread) -> bool {
     x.is_multiple_of(STRESS_ODDS)
 }
 
+/// One numeric region of compiled code (`arm64::region`): its loop header and how its
+/// bindings went. A region whose bindings keep failing ([`Self::retired`]) costs a call per
+/// pass of its header, and makes the side traces that reach the header stop there instead
+/// of linking around the loop; once retired, the header runs as an ordinary loop.
+#[cfg(target_arch = "aarch64")]
+#[derive(Debug, Default)]
+#[repr(C)]
+pub(crate) struct RegionState {
+    /// Set once the region is retired; the machine code tests this byte at the header.
+    retired: Cell<bool>,
+    /// The loop header's word.
+    header: u32,
+    /// Bindings that failed for a lasting reason (not the transient engine policy).
+    rejects: Cell<u32>,
+    /// Bindings that entered the region.
+    entered: Cell<u32>,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl RegionState {
+    /// Failed bindings before a region is judged; then it is retired while failures
+    /// outnumber entries [`Self::RETIRE_RATIO`] to one.
+    const RETIRE_REJECTS: u32 = 32;
+    const RETIRE_RATIO: u32 = 16;
+
+    pub(crate) fn new(header: u32) -> Self {
+        Self { header, ..Self::default() }
+    }
+
+    pub(crate) const fn header(&self) -> u32 {
+        self.header
+    }
+
+    /// The address of the retired flag, which the region's header tests.
+    pub(crate) fn retired_flag(&self) -> usize {
+        self.retired.as_ptr().addr()
+    }
+
+    pub(crate) fn note_entry(&self) {
+        self.entered.set(self.entered.get().saturating_add(1));
+    }
+
+    pub(crate) fn note_reject(&self) {
+        let rejects = self.rejects.get().saturating_add(1);
+        self.rejects.set(rejects);
+        if rejects >= Self::RETIRE_REJECTS && rejects / Self::RETIRE_RATIO > self.entered.get() {
+            self.retired.set(true);
+        }
+    }
+}
+
 /// The machine code of one compiled code object; `kbase[-9]` points here.
 #[repr(C)]
 #[derive(Debug)]
@@ -211,8 +262,17 @@ pub struct Record {
     /// entry trip from an interpreted caller anchors the function's entry only when the
     /// templates also pay for that caller's transitions.
     entry_verdict: Cell<(usize, usize)>,
+    /// The numeric regions of the current machine code, by header.
     #[cfg(target_arch = "aarch64")]
-    js_regions: Box<[u32]>,
+    js_regions: Box<[RegionState]>,
+    /// The regions of superseded machine code, which a recompile can leave running (a helper
+    /// call returns into the code that made it) and whose region entries read their state.
+    #[cfg(target_arch = "aarch64")]
+    superseded_regions: Vec<Box<[RegionState]>>,
+    /// The headers of regions retired before the last recompile, which compiled them as
+    /// ordinary loops.
+    #[cfg(target_arch = "aarch64")]
+    retired_regions: Vec<u32>,
     /// Only allocated for --jit-dump=trace. Indexed by canonical word and region event.
     #[cfg(target_arch = "aarch64")]
     js_region_counts: Box<[[Cell<u64>; 10]]>,
@@ -411,9 +471,10 @@ pub struct Runtime {
 /// that reach the runtime stubs.
 #[derive(Debug)]
 pub struct Assembled {
-    /// Headers with a closed numeric CFG which can take the first otherwise-recorded trip.
+    /// Headers with a closed numeric CFG which can take the first otherwise-recorded trip, in
+    /// header order. The machine code holds the address of each state.
     #[cfg(target_arch = "aarch64")]
-    js_regions: Vec<u32>,
+    js_regions: Box<[RegionState]>,
     /// The machine code, in bytes.
     pub bytes: Vec<u8>,
     /// Code offset per execution-copy word (0: none).
@@ -686,6 +747,10 @@ pub struct Input<'a> {
     pub profiled: bool,
     /// The code's loops and call returns ([`Shape`]).
     pub shape: &'a Shape,
+    /// The headers of numeric regions an earlier compilation of the code retired
+    /// ([`RegionState::retired`]): they are compiled as ordinary loops.
+    #[cfg(target_arch = "aarch64")]
+    pub retired_regions: &'a [u32],
 }
 
 impl Input<'_> {
@@ -925,8 +990,12 @@ impl Tier {
     /// (always false off arm64, which compiles none).
     pub(super) fn has_js_region(&self, code: Gc<Code>, header: u32) -> bool {
         #[cfg(target_arch = "aarch64")]
-        return self.state.borrow().records.get(&code.as_ptr().addr())
-            .is_some_and(|record| record.js_regions.binary_search(&header).is_ok());
+        return self.state.borrow().records.get(&code.as_ptr().addr()).is_some_and(|record| {
+            record
+                .js_regions
+                .binary_search_by_key(&header, |region| region.header)
+                .is_ok_and(|at| !record.js_regions[at].retired.get())
+        });
         #[cfg(not(target_arch = "aarch64"))]
         {
             let _ = (code, header);
@@ -1166,6 +1235,8 @@ impl Tier {
             step_counts: self.dump.then(|| self.step_counts.as_ptr().addr()),
             profiled: vm::cpu_profile::active(),
             shape,
+            #[cfg(target_arch = "aarch64")]
+            retired_regions: &[],
         }
     }
 
@@ -1322,7 +1393,11 @@ impl Tier {
                 (0..code.canon().len()).map(|_| Default::default()).collect()
             } else { Box::default() },
             #[cfg(target_arch = "aarch64")]
-            js_regions: assembled.js_regions.into_boxed_slice(),
+            js_regions: assembled.js_regions,
+            #[cfg(target_arch = "aarch64")]
+            superseded_regions: Vec::new(),
+            #[cfg(target_arch = "aarch64")]
+            retired_regions: Vec::new(),
             loops: loops.into_boxed_slice(),
             entry_warmup_pending: Cell::new(caller == Caller::Floor),
             previous_entries: Cell::new(0),
@@ -1570,7 +1645,21 @@ impl Tier {
             return false;
         };
         let shape = Shape::of(code.canon());
-        let input = self.input(code, (code.canon(), &shape), &exec, misses, slots);
+        #[cfg(target_arch = "aarch64")]
+        let retired = self.state.borrow().records.get(&key).map_or_else(Vec::new, |record| {
+                let retired = record.js_regions.iter().filter(|region| region.retired.get());
+                let mut headers: Vec<u32> = record.retired_regions.iter().copied()
+                    .chain(retired.map(|region| region.header)).collect();
+                headers.sort_unstable();
+                headers.dedup();
+                headers
+            });
+        #[cfg_attr(not(target_arch = "aarch64"), expect(unused_mut))]
+        let mut input = self.input(code, (code.canon(), &shape), &exec, misses, slots);
+        #[cfg(target_arch = "aarch64")]
+        {
+            input.retired_regions = &retired;
+        }
         let Some(mut assembled) = isa::assemble(&input) else {
             return false;
         };
@@ -1601,7 +1690,11 @@ impl Tier {
         #[cfg(target_arch = "aarch64")]
         {
             // Profiling can change whether a recompile contains numeric regions.
-            record.js_regions = assembled.js_regions.into_boxed_slice();
+            let old = core::mem::replace(&mut record.js_regions, assembled.js_regions);
+            record.retired_regions = retired;
+            if !old.is_empty() {
+                record.superseded_regions.push(old);
+            }
             if self.dump && !record.js_regions.is_empty() && record.js_region_counts.is_empty() {
                 record.js_region_counts = (0..code.canon().len()).map(|_| Default::default()).collect();
             }
