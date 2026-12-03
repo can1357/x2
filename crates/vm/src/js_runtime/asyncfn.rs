@@ -1972,7 +1972,16 @@ pub(crate) fn job_resumption(rt: &Rt, job: &Job) -> Option<JobResumption> {
 
 /// A scheduler driver's suspended frame, if one can be resumed without calling user code.
 fn suspended_driver(rt: &Rt, driver: Value) -> Option<AnyGen> {
-    let object = if is_js_instance(rt, driver, &JS_ASYNC_GENERATOR_TYPE) {
+    if !driver.is_obj() {
+        return None;
+    }
+    // The usual drivers are of the two exact types, told apart by pointer: no MRO walk
+    // decides that a plain promise is not a wrapper.
+    let ty = rt.type_of(driver);
+    let exact = |key| super::type_rt(rt, key).is_some_and(|known| known == ty);
+    let wrapper = exact(&JS_ASYNC_GENERATOR_TYPE)
+        || (!exact(&promise::JS_PROMISE_TYPE) && is_js_instance(rt, driver, &JS_ASYNC_GENERATOR_TYPE));
+    let object = if wrapper {
         let fields = rt.fields(driver)?;
         if fields.len() < AG_FIELDS as usize || fields.get(STATE as usize) != Value::int(EXEC).expect("small state") {
             return None;
@@ -2115,8 +2124,8 @@ pub(crate) fn handoff_yield(
 /// Finishes the microtask whose frame, the raw object `object` of `driver`, left the
 /// persistent job driver as `end` (the exception pending for [`StepEnd::Raised`]), as
 /// [`step`] does; then, given the `room` (value-stack slots above the frame's base) to go on
-/// in place, pops and returns the next microtask when the driver can run it
-/// (`host::pop_job_resumption`).
+/// in place, runs the microtasks that follow up to the next one the driver can run, which
+/// it pops and returns (`host::next_job_resumption`).
 ///
 /// # Errors
 /// As [`step`].
@@ -2135,5 +2144,8 @@ pub(crate) fn job_left(
     } else {
         finish_stepped(vm, driver, object, result, true)?;
     }
-    Ok(room.and_then(|room| host::pop_job_resumption(vm, room)))
+    match room {
+        Some(room) => host::next_job_resumption(vm, room),
+        None => Ok(None),
+    }
 }

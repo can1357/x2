@@ -1155,21 +1155,13 @@ fn drain(vm: &mut VmThread, hv: Value) -> PyResult<()> {
                 let job = h.ticks.borrow_mut().pop_front();
                 let Some(job) = job else { break };
                 in_frame(vm, hv, job.frame, job.job.stack_target(), |vm| {
-                    run_job(vm, job.job, false).or_else(|_| uncaught_pending(vm))
+                    run_job(vm, job.job).or_else(|_| uncaught_pending(vm))
                 })?;
             }
             if h.microtasks.borrow().is_empty() {
                 break;
             }
-            loop {
-                if h.exit_requested.get() {
-                    return Ok(());
-                }
-                let job = h.microtasks.borrow_mut().pop_front();
-                let Some(job) = job else { break };
-                in_frame(vm, hv, job.frame, job.job.stack_target(), |vm| run_job(vm, job.job, true))
-                    .or_else(|_| uncaught_pending(vm))?;
-            }
+            microtask_phase(vm, hv)?;
         }
         report_unhandled(vm, hv)?;
         if h.exit_requested.get() || !h.jobs_pending() {
@@ -1178,54 +1170,122 @@ fn drain(vm: &mut VmThread, hv: Value) -> PyResult<()> {
     }
 }
 
-/// Runs one job; the caller reports an escaping catchable error as uncaught.
+/// Runs one job natively; the caller reports an escaping catchable error as uncaught.
+fn run_job(vm: &mut VmThread, job: Job) -> PyResult<()> {
+    match job.kind {
+        JobKind::Reaction(..) | JobKind::ResolveThenable | JobKind::Settle(_) | JobKind::ForwardFinally(_) => {
+            promise::run_job(vm, &job)
+        }
+        JobKind::Resume => asyncfn::step(vm, job.v[0], StepInput::Send(Value::NONE)),
+        JobKind::AsyncIteratorItem => asyncfn::resume_boxed_item(vm, job.v[0], job.v[3]),
+        JobKind::Callback => call_with_args(vm, job.v[0], Value::UNDEFINED, job.v[1]),
+        JobKind::Immediate => Ok(()),
+    }
+}
+
+/// The microtask phase of [`drain`]: runs microtasks until none is left or an exit is
+/// requested, each in the context captured when it was scheduled, reporting catchable
+/// errors as uncaught.
 ///
-/// A `microtask` of the microtask phase that resumes a JS-driven frame starts the persistent
-/// job driver (`asyncfn::run_job_driver`, ADR 0196), which runs the following microtasks of
-/// that kind in the same interpreter activation ([`pop_job_resumption`]), as this loop would.
-fn run_job(vm: &mut VmThread, job: Job, microtask: bool) -> PyResult<()> {
-    let resumption = if microtask && !vm.tracing_active() {
-        asyncfn::job_resumption(&vm.rt, &job)
-    } else {
-        None
-    };
-    if let Some(resumption) = resumption {
-        asyncfn::run_job_driver(vm, resumption)
-    } else {
-        match job.kind {
-            JobKind::Reaction(..) | JobKind::ResolveThenable | JobKind::Settle(_) | JobKind::ForwardFinally(_) => {
-                promise::run_job(vm, &job)
+/// The context and logical stack of whatever started the checkpoint are saved once for the
+/// phase rather than per job ([`in_frame`]): nothing reads them between two microtasks, and
+/// they are back in place while an error is reported and when the phase ends.
+fn microtask_phase(vm: &mut VmThread, hv: Value) -> PyResult<()> {
+    let h = host_ref(&hv);
+    let prior = h.slot(S_ASYNC_FRAME);
+    let prior_target = h.slot(S_STACK_TARGET);
+    let base = vm.rt.th.base.addr();
+    let prior_base = h.job_base.replace(base);
+    let run = |vm: &mut VmThread| -> PyResult<()> {
+        loop {
+            let outcome = run_microtask_batch(vm, hv);
+            h.replace_slot(&vm.rt, hv, S_STACK_TARGET, prior_target);
+            h.replace_slot(&vm.rt, hv, S_ASYNC_FRAME, prior);
+            h.job_base.set(prior_base);
+            if outcome.is_ok() {
+                return Ok(());
             }
-            JobKind::Resume => asyncfn::step(vm, job.v[0], StepInput::Send(Value::NONE)),
-            JobKind::AsyncIteratorItem => asyncfn::resume_boxed_item(vm, job.v[0], job.v[3]),
-            JobKind::Callback => call_with_args(vm, job.v[0], Value::UNDEFINED, job.v[1]),
-            JobKind::Immediate => Ok(()),
+            uncaught_pending(vm)?;
+            h.job_base.set(base);
+        }
+    };
+    if prior.is_heap() || prior_target.is_heap() {
+        abi::rooted(vm, 2, |vm, roots| {
+            roots.set(0, prior);
+            roots.set(1, prior_target);
+            run(vm)
+        })
+    } else {
+        run(vm)
+    }
+}
+
+/// Runs microtasks, each in its own context, until none is left, an exit is requested or one
+/// fails (its context still installed: [`microtask_phase`] restores the caller's).
+///
+/// A microtask that resumes a JS-driven frame starts the persistent job driver
+/// (`asyncfn::run_job_driver`, ADR 0196), which goes on with the microtasks that follow in
+/// the same interpreter activation ([`next_job_resumption`]), as this loop would.
+fn run_microtask_batch(vm: &mut VmThread, hv: Value) -> PyResult<()> {
+    let h = host_ref(&hv);
+    loop {
+        if h.exit_requested.get() {
+            return Ok(());
+        }
+        let job = h.microtasks.borrow_mut().pop_front();
+        let Some(ScheduledJob { job, frame }) = job else {
+            return Ok(());
+        };
+        h.replace_slot(&vm.rt, hv, S_ASYNC_FRAME, frame);
+        h.replace_slot(&vm.rt, hv, S_STACK_TARGET, job.stack_target());
+        let resumption = if vm.tracing_active() { None } else { asyncfn::job_resumption(&vm.rt, &job) };
+        match resumption {
+            Some(resumption) => asyncfn::run_job_driver(vm, resumption)?,
+            None => run_job(vm, job)?,
         }
     }
 }
 
-/// Pops the next microtask when the persistent job driver can run it in place of the frame it
-/// just finished (`asyncfn::job_resumption`), its frame fitting `room` value-stack slots and
-/// the recursion limit; `None`, leaving the queue alone, otherwise or once an exit is
-/// requested. Only the job driver calls this, between two microtasks of the microtask phase
-/// of [`drain`] (whose loop would run that microtask next).
-pub(crate) fn pop_job_resumption(vm: &mut VmThread, room: usize) -> Option<asyncfn::JobResumption> {
-    let hv = existing(vm)?;
+/// What the persistent job driver runs after the frame it just finished: the microtasks
+/// that follow, in their own contexts, as [`run_microtask_batch`] would, up to the first one
+/// that resumes a JS-driven frame (`asyncfn::job_resumption`), which is popped and returned
+/// for the driver to run in place when its frame fits `room` value-stack slots and the
+/// recursion limit. `None`, the remaining microtasks left to the host's loop, when that
+/// frame does not fit, a tracing function is active, an exit is requested or none is left.
+/// Only the job driver calls this, between two microtasks of the microtask phase of
+/// [`drain`].
+///
+/// # Errors
+/// A failed microtask's error, pending, for the host's loop to report (as the job's own).
+pub(crate) fn next_job_resumption(vm: &mut VmThread, room: usize) -> PyResult<Option<asyncfn::JobResumption>> {
+    let Some(hv) = existing(vm) else {
+        return Ok(None);
+    };
     let h = host_ref(&hv);
-    if h.exit_requested.get() {
-        return None;
+    loop {
+        if h.exit_requested.get() || vm.tracing_active() {
+            return Ok(None);
+        }
+        let front = h.microtasks.borrow_mut().pop_front();
+        let Some(ScheduledJob { job, frame }) = front else {
+            return Ok(None);
+        };
+        let resumption = asyncfn::job_resumption(&vm.rt, &job);
+        if let Some(resumption) = &resumption
+            && (resumption.object.nslots() + FRAME_HEADER_SLOTS > room
+                || vm.rt.th.depth >= vm.rt.th.recursion_limit())
+        {
+            // Back where it was (the slot just vacated: no allocation), for the host's loop.
+            h.microtasks.borrow_mut().push_front(ScheduledJob { job, frame });
+            return Ok(None);
+        }
+        h.replace_slot(&vm.rt, hv, S_ASYNC_FRAME, frame);
+        h.replace_slot(&vm.rt, hv, S_STACK_TARGET, job.stack_target());
+        match resumption {
+            Some(resumption) => return Ok(Some(resumption)),
+            None => run_job(vm, job)?,
+        }
     }
-    let job = *h.microtasks.borrow().front()?;
-    let resumption = asyncfn::job_resumption(&vm.rt, &job.job)?;
-    if resumption.object.nslots() + FRAME_HEADER_SLOTS > room
-        || vm.rt.th.depth >= vm.rt.th.recursion_limit()
-    {
-        return None;
-    }
-    h.microtasks.borrow_mut().pop_front();
-    h.replace_slot(&vm.rt, hv, S_ASYNC_FRAME, job.frame);
-    h.replace_slot(&vm.rt, hv, S_STACK_TARGET, resumption.driver);
-    Some(resumption)
 }
 
 /// Calls `function` with `this` and the arguments tuple `args` (`undefined`: none).

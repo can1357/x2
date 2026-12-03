@@ -43,12 +43,15 @@ points that reach a coroutine's or async generator's `YIELD`, which has no templ
   is that object's `GEN` frame with `INFO_NATIVE_RESUMER | INFO_JOB_RESUMER` and the driver in
   one saved word below its header. Leaving the frame finishes the microtask as `step` would
   (`job_left`: an `await`/`for await` step subscribes the driver, anything else settles it)
-  and then, unless an exit is requested, a recording or a tracing function is active, or the
-  next frame does not fit, pops the next microtask when it is another such resumption and
-  pushes its frame in the same place without leaving the dispatch loop. A completion error
-  leaves the driver with `ERR` and the host reports it as that job's error, as `run_job`
-  does. Microtasks run in the same order as before: the host's loop would have popped the
-  same job next.
+  and then, unless an exit is requested or a recording or a tracing function is active,
+  goes on with the microtasks that follow (`host::next_job_resumption`): any other job runs
+  natively in its own context, as the host's loop runs it, and the next such resumption is
+  popped and its frame pushed in the same place without leaving the dispatch loop (a frame
+  that does not fit stays queued for the host's loop). A completion error, or the error of a job
+  run in between, leaves the driver with `ERR` and the host reports it as that job's error.
+  Microtasks run in the same order as before: the host's loop would have popped the same
+  job next. That loop saves the context and logical stack of the checkpoint's starter once
+  for the phase, not per job.
 - **`done` and `value` are interned once** at install for `for await` steps.
 - **Baseline anchors.** A loop header or re-entry point of a coroutine or async generator
   whose straight-line path reaches a `YIELD` within eight instructions (in JS a `SEND` counts:
@@ -57,7 +60,8 @@ points that reach a coroutine's or async generator's `YIELD`, which has no templ
 ## Consequences
 
 - An explicit `next()` pipeline of async generators runs at constant native-stack depth, and
-  a checkpoint's run of frame-resuming microtasks costs one activation instead of one each.
+  a checkpoint's microtasks from the first frame-resuming one on cost one activation instead
+  of one per resumption, however they interleave with other jobs.
 - The JIT is unchanged: a recording sees the native `next` call, and loops whose header sits
   on a `YIELD` are still given up at their first recording ("empty trace"). Inlining `await`
   in traces needs virtual promises and is not attempted.
