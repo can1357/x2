@@ -1203,7 +1203,9 @@ fn with_exit_python(
 
 /// A `this`-taking native with a probed trace body, called with at most one argument: the
 /// body is called directly under the callee's identity guard, without the helper's
-/// descriptor lookup and argument scan.
+/// descriptor lookup and argument scan. When nothing reads the call's result (its
+/// destination is dead after the instruction) and the definition has a body for that
+/// ([`objects::typeobj::JsVoid`]), that body is the one called.
 fn receiver_body(
     rec: &mut Recorder,
     insn: &Insn,
@@ -1222,8 +1224,15 @@ fn receiver_body(
     {
         return Ok(false);
     }
-    let Some(body) = def.trace.as_ref() else {
-        return Ok(false);
+    let dead = rec
+        .code
+        .live_sets()
+        .and_then(|sets| Some(!sets.contains(sets.index_of(insn.next)?, insn.a as u32)))
+        .unwrap_or(false);
+    let body = match (def.js_void, def.trace.as_ref()) {
+        (Some(void), _) if dead => &void.trace,
+        (_, Some(body)) => body,
+        _ => return Ok(false),
     };
     guard_target(rec, callee_slot, callee, def)?;
     let receiver = rec.constant(bound)?;

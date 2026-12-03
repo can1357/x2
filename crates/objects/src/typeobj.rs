@@ -623,6 +623,17 @@ pub type ForeignFn = fn(&mut Rt, &'static MethodDef, Value, &[Value], Value) -> 
 /// before any observable effect if the arguments require the interpreter.
 pub type TraceFn = fn(&mut Rt, Value, &[Value], Value) -> Option<PyResult<Value>>;
 
+/// The entries of a JavaScript method for a call whose result nothing reads (an expression
+/// statement, by the caller's register liveness): they may leave the result unbuilt, as
+/// long as nothing else could observe it, and answer anything.
+#[derive(Clone, Copy, Debug)]
+pub struct JsVoid {
+    /// The interpreter's entry, with the body's own signature; it answers every call.
+    pub call: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>,
+    /// The trace body, as [`MethodDef::trace`].
+    pub trace: TraceFn,
+}
+
 /// An immediate-value implementation of a standalone native function.
 ///
 /// Unlike a [`TraceFn`] it needs neither a runtime nor a receiver: the interpreter may use
@@ -737,6 +748,8 @@ pub struct MethodDef {
     pub trace_plan: Option<TracePlan>,
     /// The probe of [`MethodDef::trace`] ([`ProbeFn`]); without one the body is always tried.
     pub probe: Option<ProbeFn>,
+    /// The entries for a JS call whose result nothing reads ([`JsVoid`]).
+    pub js_void: Option<&'static JsVoid>,
     /// A typed entry compiled code calls directly instead of this definition's boxed body
     /// (ADR 0184, [`crate::NativeSig`]).
     pub sig: Option<&'static crate::NativeSig>,
@@ -1038,6 +1051,7 @@ impl MethodDef {
             trace: None,
             trace_plan: None,
             probe: None,
+            js_void: None,
             sig: None,
             typed_window: None,
             js_receiver: false,
@@ -1131,6 +1145,12 @@ impl MethodDef {
     /// Supplies the probe of the trace body ([`ProbeFn`]).
     pub const fn with_probe(mut self, probe: ProbeFn) -> Self {
         self.probe = Some(probe);
+        self
+    }
+
+    /// Supplies the entries for a JS call whose result nothing reads ([`JsVoid`]).
+    pub const fn with_js_void(mut self, void: &'static JsVoid) -> Self {
+        self.js_void = Some(void);
         self
     }
 

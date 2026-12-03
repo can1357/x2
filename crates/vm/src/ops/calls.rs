@@ -980,8 +980,36 @@ unsafe fn specialise_call(
             plan.aux |= AUX_PROJECTED_NEXT;
         }
     }
+    if let Some(plan) = &mut plan
+        && plan.form == Op::CALL_METHOD_NATIVE
+        && plan.perm[0] == METHOD_POSITIONAL
+        && let Some(void) = descr::native_def(callee).and_then(|def| def.js_void)
+        // SAFETY: `at` is the first word of this call in the owner's execution copy.
+        && result_dead(&owner, unsafe { owner.pc_of(at) })
+    {
+        // Nothing reads this site's result: the definition's entry for such calls has the
+        // body's signature and takes its place.
+        // SAFETY: a function pointer, converted back to this signature by the handler.
+        plan.construct = Some(unsafe { core::mem::transmute::<_, DirectConstruct>(void.call) });
+    }
     // SAFETY: caller contract.
     unsafe { install_plan(th, owner, at, site, canonical, plan) };
+}
+
+/// Whether nothing reads the result of the call instruction at word offset `pc` of `code`:
+/// its destination register is not live on entry to the next instruction. False when the
+/// code has no liveness analysis.
+fn result_dead(code: &Code, pc: u32) -> bool {
+    let words = code.canon();
+    let first = words[pc as usize];
+    let (dst, next) = if first.op_byte() == Op::WIDE as u8 {
+        (abi::Wide::new(first, words[pc as usize + 1]).a(), pc + 3)
+    } else {
+        (first.a(), pc + 2)
+    };
+    code.live_sets()
+        .and_then(|sets| Some(!sets.contains(sets.index_of(next)?, dst as u32)))
+        .unwrap_or(false)
 }
 
 /// Writes `plan` (poisoned under `--deopt-stress`) and installs its form, or records a

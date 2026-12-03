@@ -842,7 +842,7 @@ pub(super) fn enqueue_reaction(vm: &mut VmThread, job: Job, frame: Value) -> PyR
 fn enqueue_in_frame(vm: &mut VmThread, mut job: Job, frame: Option<Value>) -> PyResult<()> {
     // The unselected `then` callback and its captured values need not survive
     // settlement just because the selected callback is waiting for its FIFO turn.
-    if let JobKind::Reaction(ReactionKind::Then, to) = job.kind {
+    if let JobKind::Reaction(ReactionKind::Then | ReactionKind::Handle, to) = job.kind {
         job.v[if to == PromiseState::Fulfilled { 2 } else { 1 }] = Value::UNDEFINED;
     }
     let hv = host_value(vm)?;

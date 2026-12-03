@@ -30,7 +30,7 @@ use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
-use objects::typeobj::Type;
+use objects::typeobj::{JsVoid, Type};
 use objects::{
     ErrArg, Exc, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, Rt, TypeFlags,
     attribute, call, descr, instance, mro, repr, typeops,
@@ -172,6 +172,11 @@ pub(crate) enum ReactionKind {
     AwaitValue = 9,
     /// `a` the exact derived promise, `b` the cleanup to call for either outcome.
     Finally = 10,
+    /// `b` onFulfilled, `c` onRejected of a `then` or `catch` whose result nothing reads:
+    /// its derived promise exists only once something could tell (a rejection, or a handler
+    /// returning an object), and an outcome without a handler that settles nothing visible
+    /// gets no job.
+    Handle = 11,
 }
 
 impl ReactionKind {
@@ -187,6 +192,7 @@ impl ReactionKind {
             8 => Self::Import,
             9 => Self::AwaitValue,
             10 => Self::Finally,
+            11 => Self::Handle,
             _ => return None,
         })
     }
@@ -756,6 +762,10 @@ fn enqueue_reaction(vm: &mut VmThread, entry: [Value; 5], to: PromiseState, valu
     else {
         return Ok(());
     };
+    if kind == ReactionKind::Handle && to == PromiseState::Fulfilled && entry[2].is_undefined() {
+        // The pass-through would only fulfil a promise nobody holds.
+        return Ok(());
+    }
     host::enqueue_reaction(
         vm,
         Job {
@@ -1017,6 +1027,22 @@ fn run_reaction(
                 }
             }
         }
+        ReactionKind::Handle => {
+            let handler = if fulfilled { b } else { c };
+            if !is_callable(&vm.rt, handler) {
+                // Only a rejection gets here: the derived promise rejects with it, unhandled.
+                return settle_unheld(vm, false, value);
+            }
+            match call_this(&mut vm.rt, handler, Value::UNDEFINED, &[value]) {
+                // Fulfilling a promise nobody holds with a primitive shows nowhere.
+                Ok(outcome) if !is_object(outcome) => Ok(()),
+                Ok(outcome) => settle_unheld(vm, true, outcome),
+                Err(_) => {
+                    let reason = caught(vm)?;
+                    settle_unheld(vm, false, reason)
+                }
+            }
+        }
         ReactionKind::AwaitValue if fulfilled => asyncfn::step(vm, a, StepInput::Send(value)),
         ReactionKind::AwaitValue => {
             let exc = wrap_thrown(&mut vm.rt, value)?;
@@ -1047,6 +1073,18 @@ fn run_reaction(
         ReactionKind::Import if fulfilled => settle(vm, a, PromiseState::Fulfilled, b),
         ReactionKind::Import => settle(vm, a, PromiseState::Rejected, value),
     }
+}
+
+/// Settles the derived promise of a [`ReactionKind::Handle`] reaction, which exists from
+/// here on: resolving it with an object reads its `then`, and its rejection is tracked as
+/// unhandled, exactly as for the promise `then` would have returned.
+fn settle_unheld(vm: &mut VmThread, fulfilled: bool, value: Value) -> PyResult<()> {
+    abi::rooted(&mut vm.rt, 1, |rt, roots| {
+        roots.set(0, value);
+        let vm = vm_of(rt);
+        let derived = new_promise(vm)?;
+        settle_derived(vm, derived, fulfilled, roots[0])
+    })
 }
 
 /// `NewPromiseResolveThenableJob(p, thenable, then)`.
@@ -1293,8 +1331,15 @@ const fn proto_method(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyR
 }
 
 static PROTO_METHODS: &[MethodDef] = &js_receivers([
-    proto_method("then", proto_then).with_js_length(2).with_trace(trace_then).with_probe(probe_reaction),
-    proto_method("catch", proto_catch).with_trace(trace_catch).with_probe(probe_reaction),
+    proto_method("then", proto_then)
+        .with_js_length(2)
+        .with_trace(trace_then)
+        .with_probe(probe_reaction)
+        .with_js_void(&VOID_THEN),
+    proto_method("catch", proto_catch)
+        .with_trace(trace_catch)
+        .with_probe(probe_reaction)
+        .with_js_void(&VOID_CATCH),
     proto_method("finally", proto_finally).with_trace(trace_finally).with_probe(probe_reaction),
 ]);
 
@@ -1342,6 +1387,52 @@ fn trace_finally(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<
     let this = stores_reaction(vm, args, names)?;
     Some(finally_exact(vm, this, arg(args, 1)))
 }
+
+/// Whether the derived promise of a call whose result nothing reads stays invisible:
+/// nothing watches allocations (it would be missing from them) or traces calls.
+fn unobserved(vm: &VmThread) -> bool {
+    !vm.rt.heap().alloc_observed() && !vm.tracing_active()
+}
+
+/// `then(on_ok, on_err)` on the validated receiver `this` when nothing reads the result:
+/// the handlers alone, without the derived promise ([`ReactionKind::Handle`]).
+fn handle(vm: &mut VmThread, this: Value, on_ok: Value, on_err: Value) -> PyResult<Value> {
+    let on_ok = if is_callable(&vm.rt, on_ok) { on_ok } else { Value::UNDEFINED };
+    let on_err = if is_callable(&vm.rt, on_err) { on_err } else { Value::UNDEFINED };
+    push(vm, this, ReactionKind::Handle, Value::UNDEFINED, on_ok, on_err)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn void_then(rt: &mut Rt, bound: Value, args: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    match stores_reaction(vm, args, Value::NONE) {
+        Some(this) if unobserved(vm) => handle(vm, this, arg(args, 1), arg(args, 2)),
+        _ => proto_then(rt, bound, args),
+    }
+}
+
+fn void_catch(rt: &mut Rt, bound: Value, args: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    match stores_reaction(vm, args, Value::NONE) {
+        Some(this) if unobserved(vm) => handle(vm, this, Value::UNDEFINED, arg(args, 1)),
+        _ => proto_catch(rt, bound, args),
+    }
+}
+
+fn trace_void_then(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let vm = vm_of(rt);
+    let this = stores_reaction(vm, args, names).filter(|_| unobserved(vm))?;
+    Some(handle(vm, this, arg(args, 1), arg(args, 2)))
+}
+
+fn trace_void_catch(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let vm = vm_of(rt);
+    let this = stores_reaction(vm, args, names).filter(|_| unobserved(vm))?;
+    Some(handle(vm, this, Value::UNDEFINED, arg(args, 1)))
+}
+
+static VOID_THEN: JsVoid = JsVoid { call: void_then, trace: trace_void_then };
+static VOID_CATCH: JsVoid = JsVoid { call: void_catch, trace: trace_void_catch };
 
 /// `AggregateError.prototype`'s `constructor`, `name` and `message`: writable, configurable,
 /// not enumerable.

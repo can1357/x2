@@ -1,0 +1,13 @@
+fulfilled: a1 t:1 b1 als:fulfilled o1 a2 b2 o2 a3 b3 o3 o4 | 
+rejected: c:x b1r alsr:rejected void o1 b2 o2 b3 o3 o4 | x:true x:true
+throws: c b1r alsr:throws void o1 b2 o2 b3 o3 o4 | thrown:true y:true y:true
+returns rejected: c b1r alsr:returns rejected void o1 b2 o2 b3 o3 o4 | z:true z:true returned:true
+returns thenable: c b1r alsr:returns thenable void o1 then-call b2 o2 b3 o3 o4 | w:true w:true
+reads then: c then-read b1r alsr:reads then void o1 b2 o2 b3 o3 o4 | v:true v:true
+throwing then: c then-read b1r alsr:throwing then void o1 b2 o2 b3 o3 o4 | getter:true u:true u:true
+returns pending: c b1r alsr:returns pending void o1 b2 o2 b3 o3 o4 | s:true s:true
+late:  | late:true
+settled: settled:2 settled:r1 | r2:true
+receivers: loud own loud own loud own patched patched patched loud own caught:0 caught:4 caught:8 caught:12 caught:16 caught:20 caught:24 caught:28 caught:32 caught:36 | 
+hot:  | 99:true 199:true 299:true 399:true 499:true 599:true
+177606 2094
