@@ -1367,11 +1367,13 @@ impl Descriptor {
         if !is_js_object(descriptor) {
             return Err(type_error(rt, "Property description must be an object"));
         }
-        let names = descriptor_names(rt)?;
         let [enumerable, configurable, value, writable, getter, setter] =
-            if let Some(fields) = plain_descriptor_fields(rt, descriptor, &names) {
+            if let Some(fields) = layout_descriptor_fields(rt, descriptor) {
+                fields
+            } else if let Some(fields) = plain_descriptor_fields(rt, descriptor)? {
                 fields
             } else {
+                let names = descriptor_names(rt)?;
                 let mut fields = [None; 6];
                 // The spec's order: each read may run a getter or proxy trap seeing the last.
                 for (index, key) in names.into_iter().enumerate() {
@@ -1430,7 +1432,13 @@ static DESCRIPTOR_NAMES: StateKey = StateKey::new("js.ToPropertyDescriptor.names
 /// override, each an own data property or absent from it and from `Object.prototype`: no
 /// read can run code, so `HasProperty` and `Get` of a field are one raw probe. `None` sends
 /// any other descriptor to the general reads.
-fn plain_descriptor_fields(rt: &mut Rt, descriptor: Value, names: &[Value; 6]) -> Option<[Option<Value>; 6]> {
+fn plain_descriptor_fields(rt: &mut Rt, descriptor: Value) -> PyResult<Option<[Option<Value>; 6]>> {
+    let names = descriptor_names(rt)?;
+    Ok(plain_fields(rt, descriptor, &names))
+}
+
+/// [`plain_descriptor_fields`] with the field names.
+fn plain_fields(rt: &mut Rt, descriptor: Value, names: &[Value; 6]) -> Option<[Option<Value>; 6]> {
     let map = Gc::<Dict>::exact(descriptor)?;
     let root = Gc::<Dict>::exact(state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
     // `raw_readable` refuses accessors and a `[[Prototype]]` override, so the chain is
@@ -1444,6 +1452,7 @@ fn plain_descriptor_fields(rt: &mut Rt, descriptor: Value, names: &[Value; 6]) -
     let entries = dict::entries_end(map);
     let mut found = 0;
     if entries <= names.len() {
+        let mut layout = u64::MAX << 16;
         for index in 0..entries {
             let Some((key, value)) = dict::entry_pair(map, index as u32) else { continue };
             if let Some(field) = names.iter().position(|&name| name == key) {
@@ -1452,9 +1461,14 @@ fn plain_descriptor_fields(rt: &mut Rt, descriptor: Value, names: &[Value; 6]) -
                 }
                 fields[field] = Some(value);
                 found += 1;
+                layout &= !(NO_FIELD << (16 + 4 * field)) | (index as u64) << (16 + 4 * field);
             }
         }
         if found == dict::len(map) && descriptor_free_root(rt, root, names) {
+            // Without a hole every entry is its string slot's ordinal.
+            if found == entries {
+                remember_descriptor_layout(rt, map, layout);
+            }
             return Some(fields);
         }
     }
@@ -1466,6 +1480,71 @@ fn plain_descriptor_fields(rt: &mut Rt, descriptor: Value, names: &[Value; 6]) -
         }
     }
     Some(fields)
+}
+
+/// The string key layouts of the descriptor literals [`plain_descriptor_fields`] last read
+/// by identity, one per low bits of the shape id, each an int: the shape id in the low 16
+/// bits, then for each field of [`descriptor_names`] the 4-bit ordinal of its value word
+/// ([`NO_FIELD`]: absent). Shape ids are never reused for other keys, so nothing
+/// invalidates an entry; the sites of a program alternate between a few literals.
+static DESCRIPTOR_LAYOUTS: [StateKey; 8] = [
+    StateKey::new("js.ToPropertyDescriptor.layout0"),
+    StateKey::new("js.ToPropertyDescriptor.layout1"),
+    StateKey::new("js.ToPropertyDescriptor.layout2"),
+    StateKey::new("js.ToPropertyDescriptor.layout3"),
+    StateKey::new("js.ToPropertyDescriptor.layout4"),
+    StateKey::new("js.ToPropertyDescriptor.layout5"),
+    StateKey::new("js.ToPropertyDescriptor.layout6"),
+    StateKey::new("js.ToPropertyDescriptor.layout7"),
+];
+
+/// The ordinal [`DESCRIPTOR_LAYOUTS`] give a field the literal lacks.
+const NO_FIELD: u64 = 15;
+
+/// Remembers the layout of `map`, a descriptor every entry of which is one of the field
+/// names, when it is a compact literal without metadata: the next descriptor of that
+/// literal is read by [`layout_descriptor_fields`]. `ordinals` has each field's ordinal at
+/// its place in a [`DESCRIPTOR_LAYOUTS`] entry, above 16 clear bits.
+#[inline]
+fn remember_descriptor_layout(rt: &mut Rt, map: Gc<Dict>, ordinals: u64) {
+    let shape = map.shape.strings();
+    if shape == 0 || dict::metadata(map).is_some() {
+        return;
+    }
+    let bits = (ordinals & ((1 << 40) - 1)) | u64::from(shape);
+    let key = &DESCRIPTOR_LAYOUTS[usize::from(shape) & 7];
+    if state_rt(rt, key) != int_value(bits.cast_signed()) {
+        super::vm_of(rt).set_state(key, int_value(bits.cast_signed()));
+    }
+}
+
+/// [`plain_descriptor_fields`] for a descriptor whose layout is a remembered one
+/// ([`DESCRIPTOR_LAYOUTS`]): one shape compare, then each field's value word by its ordinal.
+/// Such a literal has no metadata (no accessor, the default `[[Prototype]]`) and a compact
+/// shape holds no lazy import; an absent field is absent from `Object.prototype` too while
+/// its keys version is the proved one ([`DESCRIPTOR_FREE_ROOT`]).
+#[inline]
+fn layout_descriptor_fields(rt: &Rt, descriptor: Value) -> Option<[Option<Value>; 6]> {
+    let map = Gc::<Dict>::exact(descriptor)?;
+    let shape = map.shape.strings();
+    let layout = state_rt(rt, &DESCRIPTOR_LAYOUTS[usize::from(shape) & 7]);
+    if shape == 0 || !layout.is_int() {
+        return None;
+    }
+    let bits = layout.as_int().cast_unsigned();
+    if bits & 0xffff != u64::from(shape) || dict::metadata(map).is_some() {
+        return None;
+    }
+    let root = Gc::<Dict>::exact(state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+    let proved = state_rt(rt, &DESCRIPTOR_FREE_ROOT);
+    if !proved.is_int() || proved.as_int() != i64::from(root.keys_version.get()) {
+        return None;
+    }
+    Some(core::array::from_fn(|field| {
+        let ordinal = (bits >> (16 + 4 * field)) & NO_FIELD;
+        // SAFETY: the shape fixes the ordinal of each live own string slot.
+        (ordinal != NO_FIELD).then(|| unsafe { dict::inline_value_at(map, ordinal as u32) })
+    }))
 }
 
 /// The keys version of `Object.prototype` at which none of the descriptor field names was
