@@ -508,6 +508,17 @@ pub struct Asm<'a, B: Backend> {
     /// Every clearing of a spill slot before a call: the slot and the call's instruction
     /// ([`Self::check_spills`]).
     pub(crate) cleared_spills: Vec<(u16, u16)>,
+    /// The spill slots a call found dead and left to the trace's first clearing call (bit
+    /// `slot`): no value takes one of them any more, so nothing writes it between that call
+    /// and the ones that deferred ([`Self::defer_clears`]).
+    deferred_clears: [u64; (MAX_SPILL as usize + 1).div_ceil(64)],
+    /// Whether calls still defer: until the pass has assembled [`Self::first_clear`].
+    deferring: bool,
+    /// The first call outside the loop body that clears dead roots (0 when none): every
+    /// other one runs after it.
+    first_clear: IrRef,
+    /// The staging slots `1..=staged` of the trace's `NEWDICT`s, written without an owner.
+    staged: u16,
     /// Registers allocations must not take (argument registers of a call still to be set).
     pub(crate) excluded: RegSet,
     /// The instruction being assembled.
@@ -642,6 +653,11 @@ const FUSE_WINDOW: u16 = 64;
 const fn side_effect(op: IrOp, t: IrType) -> bool {
     t.is_guard() || op.info().side_effect() || matches!(op, IrOp::LOOP | IrOp::PHI)
 }
+
+/// The spill slots a trace keeps free of deferred clears ([`Asm::defer_clears`]): a deferred
+/// slot is not recycled, so a trace this close to [`MAX_SPILL`] clears before each call
+/// instead.
+const DEFER_ROOM: u16 = 128;
 
 /// True when `X2_JIT_NOCLEAR` turns off clearing dead roots before collecting calls (a
 /// triage knob, read once).
@@ -1522,6 +1538,23 @@ pub fn assemble<B: Backend>(
         .max().unwrap_or(0);
     let window = pairs.checked_mul(2).filter(|&n| n <= u16::from(MAX_SPILL))
         .ok_or(AsmError::SpillOverflow)?;
+    // Calls outside the loop body leave their dead-root clears to the first of them.
+    let first_clear = ir
+        .inst_refs()
+        .take_while(|r| loopref.0 == 0 || *r < loopref)
+        .find(|&r| {
+            let ins = ir.ins(r);
+            match ins.op() {
+                IrOp::CALLG => true,
+                IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS => {
+                    input.calls.get(usize::from(ins.op2)).is_some_and(|info| {
+                        info.effects.contains(Effects::ALLOC) || info.effects.contains(Effects::PYTHON)
+                    })
+                }
+                _ => false,
+            }
+        })
+        .unwrap_or(IrRef(0));
     let first_ref = ir.nk().0;
     let nan = crate::ir::nan::Payloads::new(ir, Some(input.calls));
     let tables = Tables::take();
@@ -1548,6 +1581,10 @@ pub fn assemble<B: Backend>(
         last_use: tables.last_use,
         free_spills: tables.free_spills,
         cleared_spills: tables.cleared_spills,
+        deferred_clears: [0; (MAX_SPILL as usize + 1).div_ceil(64)],
+        deferring: true,
+        first_clear,
+        staged: window,
         excluded: RegSet::EMPTY,
         curins: orignins,
         orignins,
@@ -1703,6 +1740,7 @@ impl<B: Backend> Asm<'_, B> {
         }
         self.evict_consts();
         self.clear_parent_spills();
+        self.clear_head_spills();
         B::head(self)?;
         self.phi_fixup()?;
         self.check_spills()?;
@@ -2119,9 +2157,76 @@ impl<B: Backend> Asm<'_, B> {
     /// slot is live when a ref defined before this point owns it; the others hold values of
     /// later instructions (an earlier iteration's) or nothing of this run.
     pub fn clear_dead_roots(&mut self) {
-        let (regs, slots) = self.dead_roots();
+        let (regs, mut slots) = self.dead_roots();
+        if self.curins == self.first_clear {
+            self.end_deferring(&slots);
+        } else {
+            self.defer_clears(&mut slots);
+        }
         if !regs.is_empty() || !slots.is_empty() {
             B::clear_roots(self, regs, &slots);
+        }
+    }
+
+    /// Whether an earlier clearing covers spill slot `slot` ([`Self::defer_clears`]).
+    pub(crate) fn deferred(&self, slot: u16) -> bool {
+        self.deferred_clears[usize::from(slot) / 64] & (1 << (slot % 64)) != 0
+    }
+
+    /// Takes out of `slots`, dead before the call being assembled, the ones an earlier
+    /// clearing covers, and leaves the others to it too when the call is outside the loop
+    /// body and after the trace's first clearing call ([`Self::first_clear`]): every run
+    /// reaches such a call straight through that one, and a slot dead here is written before
+    /// it only by a value that takes it, which none may from now on (a slot stayed dead
+    /// before most of the calls in between as well, each of which cleared it again).
+    /// Calls in the loop body keep their clears (a later instruction's value of the previous
+    /// iteration), as do the staging slots and, to leave [`DEFER_ROOM`] slots for recycling,
+    /// a trace near the spill limit.
+    fn defer_clears(&mut self, slots: &mut Vec<u16>) {
+        let in_body = self.loopref.0 != 0 && self.curins > self.loopref;
+        let defer = self.deferring && !in_body && self.next_spill + DEFER_ROOM <= MAX_SPILL;
+        let staged = self.staged;
+        let mut moved = false;
+        slots.retain(|&slot| {
+            if self.deferred(slot) {
+                return false;
+            }
+            if !defer || slot <= staged {
+                return true;
+            }
+            self.deferred_clears[usize::from(slot) / 64] |= 1 << (slot % 64);
+            moved = true;
+            false
+        });
+        if moved {
+            let deferred = self.deferred_clears;
+            self.free_spills
+                .retain(|&(slot, _)| deferred[usize::from(slot) / 64] & (1 << (slot % 64)) == 0);
+        }
+    }
+
+    /// The trace's first clearing call clears `slots`, the deferred ones among them (no
+    /// value took one, so each is still dead here; its own result's slot is free only once
+    /// the call is assembled): values that die before this call may take them again, and
+    /// the calls assembled from now on run before it and clear for themselves.
+    fn end_deferring(&mut self, slots: &[u16]) {
+        let here = self.curins.0;
+        for slot in 1..self.next_spill {
+            if self.deferred(slot) {
+                debug_assert!(slots.contains(&slot), "deferred slot {slot} is not dead");
+                self.free_spills.push((slot, here));
+            }
+        }
+        self.deferred_clears = [0; (MAX_SPILL as usize + 1).div_ceil(64)];
+        self.deferring = false;
+    }
+
+    /// Clears, right after the trace head (emitted before it), the deferred slots no call
+    /// took over: [`Self::first_clear`] names a call the backend assembled without clearing.
+    fn clear_head_spills(&mut self) {
+        let slots: Vec<u16> = (1..self.next_spill).filter(|&slot| self.deferred(slot)).collect();
+        if !slots.is_empty() {
+            B::clear_roots(self, RegSet::EMPTY, &slots);
         }
     }
 

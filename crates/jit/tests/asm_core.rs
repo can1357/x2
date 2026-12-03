@@ -265,9 +265,11 @@ fn write_back(cx: &mut Asm<'_, Mock>, stores: &[(u32, IrRef)]) -> Result<(), Asm
 
 const ADD_ADDR: usize = 0x100;
 const SCALE_ADDR: usize = 0x200;
+const MAKE_ADDR: usize = 0x300;
 
-/// `add(a, b)` on raw shifted ints; `scale(x, k)` on floats.
-static CALLS: [CallInfo; 2] = [
+/// `add(a, b)` on raw shifted ints; `scale(x, k)` on floats; `make(a, b)`, `add` as a helper
+/// that may collect.
+static CALLS: [CallInfo; 3] = [
     CallInfo {
         name: "add",
         addr: ADD_ADDR,
@@ -284,11 +286,19 @@ static CALLS: [CallInfo; 2] = [
         effects: Effects::PURE,
         result: jit::ir::RetAbi::Exact,
     },
+    CallInfo {
+        name: "make",
+        addr: MAKE_ADDR,
+        args: &[ArgKind::I64, ArgKind::I64],
+        ret: IrType::INT,
+        effects: Effects::ALLOC,
+        result: jit::ir::RetAbi::Exact,
+    },
 ];
 
 fn helper(addr: usize, args: &[u64]) -> u64 {
     match addr {
-        ADD_ADDR => args[0].wrapping_add(args[1]),
+        ADD_ADDR | MAKE_ADDR => args[0].wrapping_add(args[1]),
         _ => canonical_f64((f64::from_bits(args[0]) * f64::from_bits(args[1])).to_bits()),
     }
 }
@@ -980,6 +990,58 @@ fn values_live_across_calls_survive_the_clobber() {
     let text = format!("{PRELUDE}{CALL_TRACE}");
     let (_, code) = check(&text, &[int(20), int(22), int(0)]);
     assert_eq!(count(&code, |ins| matches!(ins, M::Call(ADD_ADDR))), 1);
+}
+
+/// `calls` collecting calls in a row, each result alive to the end (more of them than
+/// registers): a result's spill slot is dead before its own call and every earlier one.
+fn collecting_calls(calls: usize) -> String {
+    let mut text = String::from(PRELUDE);
+    text.push_str("0000 ptr BASE #0 #0\n0001 ptr TH\n");
+    text.push_str("snap 0 ins 0002 pc 0 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]\n");
+    text.push_str("0002 > int SLOAD #0 #0x1\n0003 > int SLOAD #1 #0x1\n");
+    let mut results = vec![2];
+    for k in 0..calls {
+        let carg = 4 + 2 * k;
+        let _ = writeln!(text, "{carg:04} nil CARG {:04} 0003", results[k]);
+        let _ = writeln!(text, "{:04} int CALLA {carg:04} call:2", carg + 1);
+        results.push(carg + 1);
+    }
+    let mut sum = results[1];
+    let mut next = 4 + 2 * calls;
+    for result in &results[2..] {
+        let _ = writeln!(text, "{next:04} int ADD {sum:04} {result:04}");
+        sum = next;
+        next += 1;
+    }
+    let _ = writeln!(
+        text,
+        "snap 1 ins {next:04} pc 2 top 3 depth 0 flags 0 count 0 mcofs 0 [ 0:{sum:04} 1:0002 ]"
+    );
+    text
+}
+
+#[test]
+fn dead_spill_slots_are_cleared_once_before_the_first_collecting_call() {
+    let text = collecting_calls(40);
+    let (_, code) = check(&text, &[int(20), int(22), int(0)]);
+    let program: Vec<&M> = code.iter().rev().collect();
+    let first_call = program
+        .iter()
+        .position(|ins| matches!(ins, M::Call(MAKE_ADDR)))
+        .expect("the calls are assembled");
+    let clears: Vec<(usize, u16)> = program
+        .iter()
+        .enumerate()
+        .filter_map(|(at, ins)| match ins {
+            M::SpillZero(slot) => Some((at, *slot)),
+            _ => None,
+        })
+        .collect();
+    assert!(clears.len() >= 2, "the later results' slots are dead before the first call: {clears:?}");
+    assert!(clears.iter().all(|&(at, _)| at < first_call), "a later call cleared again: {clears:?}");
+    let mut slots: Vec<u16> = clears.iter().map(|&(_, slot)| slot).collect();
+    slots.dedup();
+    assert_eq!(slots.len(), clears.len(), "a slot was cleared twice: {clears:?}");
 }
 
 const CALL_LOOP: &str = "

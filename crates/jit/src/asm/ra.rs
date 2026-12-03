@@ -308,7 +308,9 @@ impl<B: Backend> Asm<'_, B> {
         if ins.op() == IrOp::SLOAD && ins.op2 & (SLOAD_PARENT | SLOAD_INHERIT) != 0 {
             return;
         }
-        if self.free_spills.iter().any(|(free, _)| *free == slot) {
+        // A call left the clearing of its own result's slot to the first clearing call:
+        // nothing may take the slot before that one frees it again (`Asm::defer_clears`).
+        if self.deferred(slot) || self.free_spills.iter().any(|(free, _)| *free == slot) {
             return;
         }
         self.free_spills.push((slot, r.0));
