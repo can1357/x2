@@ -711,6 +711,20 @@ fn settle(vm: &mut VmThread, p: Value, to: PromiseState, value: Value) -> PyResu
     if b & STATE_MASK != 0 {
         return Ok(());
     }
+    settle_pending(vm, fields, b, p, to, value)
+}
+
+/// [`settle`] for the pending promise `p` whose fields are `fields` and state word `b`, both
+/// read with nothing run since.
+#[inline(always)]
+fn settle_pending(
+    vm: &mut VmThread,
+    fields: View,
+    b: i64,
+    p: Value,
+    to: PromiseState,
+    value: Value,
+) -> PyResult<()> {
     let rt = &vm.rt;
     let kind = fields.get(P_PAYLOAD as usize);
     fields.set(rt, P_PAYLOAD as usize, value);
@@ -726,8 +740,43 @@ fn settle(vm: &mut VmThread, p: Value, to: PromiseState, value: Value) -> PyResu
     if kind.is_unbound() {
         return Ok(());
     }
+    if b & SPILLED != 0 {
+        return settle_spilled(vm, fields, kind, to, value);
+    }
+    // The one inline reaction: its job straight from the fields.
+    if let Some(kind) = kind.is_int().then(|| kind.as_int()).and_then(ReactionKind::from_int) {
+        let job = Job {
+            kind: JobKind::Reaction(kind, to),
+            v: [
+                fields.get(P_R0_A as usize),
+                fields.get(P_R0_B as usize),
+                fields.get(P_R0_C as usize),
+                value,
+            ],
+        };
+        host::enqueue_reaction(vm, job, fields.get(P_CONTEXT as usize))?;
+    }
+    for index in [P_R0_A, P_R0_B, P_R0_C, P_CONTEXT] {
+        // SAFETY: an immediate.
+        unsafe { fields.put(index as usize, Value::UNBOUND) };
+    }
+    Ok(())
+}
+
+/// The reactions of a promise that spilled past its inline one, settled as `to` with
+/// `value`: `kind` and the fields hold the first, the list in `P_CONTEXT` its context and
+/// the others.
+#[cold]
+#[inline(never)]
+fn settle_spilled(
+    vm: &mut VmThread,
+    fields: View,
+    kind: Value,
+    to: PromiseState,
+    value: Value,
+) -> PyResult<()> {
     let context = fields.get(P_CONTEXT as usize);
-    let more = if b & SPILLED != 0 { Gc::<List>::exact(context) } else { None };
+    let more = Gc::<List>::exact(context);
     let first = [
         kind,
         fields.get(P_R0_A as usize),
@@ -838,8 +887,12 @@ fn push_any(vm: &mut VmThread, p: Value, kind: ReactionKind, a: Value, b: Value,
 
 /// The spec's promise resolve functions' body, for a promise not yet settled (the lock is
 /// ignored: only the owner of the resolving functions gets here).
-fn resolve_unlocked(vm: &mut VmThread, p: Value, value: Value) -> PyResult<()> {
-    let b = bits(&vm.rt, p);
+pub(super) fn resolve_unlocked(vm: &mut VmThread, p: Value, value: Value) -> PyResult<()> {
+    let view = View::of(p);
+    let b = match view {
+        Some(fields) => state_word(fields.get(P_STATE as usize)),
+        None => bits(&vm.rt, p),
+    };
     if b & STATE_MASK != 0 {
         return Ok(());
     }
@@ -849,7 +902,11 @@ fn resolve_unlocked(vm: &mut VmThread, p: Value, value: Value) -> PyResult<()> {
         return settle(vm, p, PromiseState::Rejected, reason);
     }
     if !is_object(value) {
-        return settle(vm, p, PromiseState::Fulfilled, value);
+        // Nothing ran since the state word was read: no second decode.
+        return match view {
+            Some(fields) => settle_pending(vm, fields, b, p, PromiseState::Fulfilled, value),
+            None => settle(vm, p, PromiseState::Fulfilled, value),
+        };
     }
     if fast_then(vm, value)? {
         let then = vm.state(&JS_PROMISE_THEN_KEY);
@@ -1137,7 +1194,7 @@ fn call_named(rt: &mut Rt, obj: Value, method: &'static str, args: &[Value]) -> 
 
 /// Settles a derived promise or capability: a capability tuple `(promise, resolve, reject)`
 /// through its functions, a promise directly, `undefined` not at all.
-fn settle_derived(vm: &mut VmThread, derived: Value, fulfilled: bool, value: Value) -> PyResult<()> {
+pub(super) fn settle_derived(vm: &mut VmThread, derived: Value, fulfilled: bool, value: Value) -> PyResult<()> {
     if let Some(capability) = Gc::<Tuple>::exact(derived) {
         let function = tuple::item(capability, if fulfilled { 1 } else { 2 });
         call::call(&mut vm.rt, function, &[value], Value::NONE)?;

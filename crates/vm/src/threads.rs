@@ -448,6 +448,9 @@ pub struct VmLocal {
     /// Cross-thread stop requests installed on this thread, indexed by [`StopKind`]
     /// (`Worker.terminate`, ADR 0194; `_x2.interrupt`, ADR 0206).
     pub(crate) stop: [Option<Arc<StopSignal>>; 2],
+    /// This thread's JavaScript host, `UNBOUND` before its first use: the value of the
+    /// per-thread `js.host` state (which roots it), one load away (`js_runtime::host`).
+    pub(crate) js_host: Cell<Value>,
 }
 
 impl VmLocal {
@@ -467,6 +470,7 @@ impl VmLocal {
             trace: TraceState::new(),
             collections_suppressed: false,
             stop: [const { None }; 2],
+            js_host: Cell::new(Value::UNBOUND),
         }
     }
 

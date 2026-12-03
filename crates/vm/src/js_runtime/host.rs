@@ -3,9 +3,11 @@
 //! event loop of a TypeScript-hosted program.
 //!
 //! The host is one native object per thread (`JS_HOST_KEY`, a per-thread state), created on
-//! the first job, timer or resolving function. Every managed value it holds sits in a queue
-//! or slot its trace function reports; every store runs the owner's barrier. Jobs are popped
-//! into locals before they run, so no `RefCell` borrow is held while JS or Python code runs.
+//! the first job, timer or resolving function; the thread keeps a copy of that state's value
+//! (`VmLocal::js_host`) for the paths that run per job. Every managed value it holds sits in
+//! a queue or slot its trace function reports; every store runs the owner's barrier. Jobs
+//! are popped into locals before they run, so no `RefCell` borrow is held while JS or Python
+//! code runs.
 //!
 //! A checkpoint runs `process.nextTick` callbacks, then promise jobs and `queueMicrotask`
 //! callbacks, in FIFO order until both queues are empty, then reports the rejections still
@@ -311,6 +313,16 @@ impl JsHost {
         self.slots[index].get()
     }
 
+    /// Installs the context and logical stack of the job about to run.
+    #[inline(always)]
+    fn enter_job(&self, rt: &Rt, hv: Value, frame: Value, target: Value) {
+        let edge = (self.slots[S_ASYNC_FRAME].replace(frame) != frame && frame.is_heap())
+            | (self.slots[S_STACK_TARGET].replace(target) != target && target.is_heap());
+        if edge {
+            barrier(rt, hv);
+        }
+    }
+
     fn replace_slot(&self, rt: &Rt, hv: Value, index: usize, value: Value) {
         if self.slots[index].replace(value) != value && value.is_heap() {
             barrier(rt, hv);
@@ -385,7 +397,25 @@ fn host_ref(value: &Value) -> &JsHost {
     native::get::<JsHost>(value).expect("a JS host")
 }
 
+/// The value of this thread's `JS_HOST_KEY` (`UNBOUND` before the host exists), from the
+/// thread's own copy: [`host_value`], the key's only writer, stores both.
+#[inline(always)]
+fn bound(vm: &VmThread) -> Value {
+    debug_assert!(vm.local.js_host.get() == vm.state(&JS_HOST_KEY), "a host of another thread");
+    vm.local.js_host.get()
+}
+
+/// The payload of this thread's host, given the bound value of its key.
+#[inline(always)]
+fn bound_host(value: &Value) -> &JsHost {
+    // SAFETY: `host_value` is the only writer of the per-thread `JS_HOST_KEY` and stores the
+    // `JsHost` it allocated; every caller passes that key's bound value, so the payload needs
+    // no family or type check.
+    unsafe { native::get_unchecked::<JsHost>(value) }
+}
+
 /// Records a new heap edge in the owner host.
+#[inline]
 pub(super) fn barrier(rt: &Rt, hv: Value) {
     if let Some(object) = objects::object_of(hv) {
         rt.barrier_object(object);
@@ -399,7 +429,7 @@ fn set_slot(rt: &Rt, hv: Value, index: usize, value: Value) {
 
 /// This thread's host, if one exists.
 fn existing(vm: &VmThread) -> Option<Value> {
-    let value = vm.state(&JS_HOST_KEY);
+    let value = bound(vm);
     // host_value is the only writer to this per-thread key.
     (!value.is_unbound()).then_some(value)
 }
@@ -407,7 +437,7 @@ fn existing(vm: &VmThread) -> Option<Value> {
 /// Capturing a context before the first job or `enterWith` does not create a host.
 #[inline]
 pub(super) fn async_frame(vm: &VmThread) -> Value {
-    let hv = vm.state(&JS_HOST_KEY);
+    let hv = bound(vm);
     if hv.is_unbound() {
         return Value::UNDEFINED;
     }
@@ -428,7 +458,7 @@ pub(super) fn stack_job(vm: &VmThread) -> Option<(usize, Value)> {
 /// A fused iterator handoff replaces the running job in place without popping a
 /// queued reaction. Its saved promise must follow the new producer/consumer too.
 pub(super) fn handoff_stack_target(vm: &VmThread, driver: Value) {
-    let hv = vm.state(&JS_HOST_KEY);
+    let hv = bound(vm);
     host_ref(&hv).replace_slot(&vm.rt, hv, S_STACK_TARGET, driver);
 }
 
@@ -464,7 +494,7 @@ fn in_frame<R>(vm: &mut VmThread, hv: Value, frame: Value, target: Value, f: imp
 /// Sample at the await itself, after any user code in the running frame.
 #[inline]
 pub(super) fn can_elide_await(vm: &VmThread) -> bool {
-    let hv = vm.state(&JS_HOST_KEY);
+    let hv = bound(vm);
     let Some(host) = native::get::<JsHost>(&hv) else {
         return false;
     };
@@ -485,6 +515,7 @@ pub(crate) fn host_value(vm: &mut VmThread) -> PyResult<Value> {
     let ty = host_type(vm)?;
     let value = native::alloc(&mut vm.rt, ty, JsHost::new())?;
     vm.set_state(&JS_HOST_KEY, value);
+    vm.local.js_host.set(value);
     vm.add_thread_exit_hook(on_thread_exit);
     Ok(value)
 }
@@ -830,26 +861,50 @@ fn request_exit(hv: Value, code: i32) {
 ///
 /// # Errors
 /// Allocation failures and uncatchable exceptions of scheduling a drain.
+#[inline]
 pub(crate) fn enqueue(vm: &mut VmThread, job: Job) -> PyResult<()> {
-    enqueue_in_frame(vm, job, None)
+    let hv = bound(vm);
+    if hv.is_unbound() {
+        return enqueue_first(vm, job, None);
+    }
+    let frame = bound_host(&hv).slot(S_ASYNC_FRAME);
+    enqueue_on(vm, hv, job, frame)
 }
 
 /// Schedules a promise reaction in the context captured at registration.
+#[inline]
 pub(super) fn enqueue_reaction(vm: &mut VmThread, job: Job, frame: Value) -> PyResult<()> {
-    enqueue_in_frame(vm, job, Some(frame))
+    let hv = bound(vm);
+    if hv.is_unbound() {
+        return enqueue_first(vm, job, Some(frame));
+    }
+    enqueue_on(vm, hv, job, frame)
 }
 
-fn enqueue_in_frame(vm: &mut VmThread, mut job: Job, frame: Option<Value>) -> PyResult<()> {
+/// The thread's first microtask: creates its host (`frame` `None`: the current context).
+#[cold]
+#[inline(never)]
+fn enqueue_first(vm: &mut VmThread, job: Job, frame: Option<Value>) -> PyResult<()> {
+    let hv = host_value(vm)?;
+    let frame = frame.unwrap_or_else(|| bound_host(&hv).slot(S_ASYNC_FRAME));
+    enqueue_on(vm, hv, job, frame)
+}
+
+/// Appends `job`, to run in the context `frame`, to the microtasks of the host `hv` (the
+/// bound value of `JS_HOST_KEY`).
+#[inline(always)]
+fn enqueue_on(vm: &mut VmThread, hv: Value, mut job: Job, frame: Value) -> PyResult<()> {
     // The unselected `then` callback and its captured values need not survive
     // settlement just because the selected callback is waiting for its FIFO turn.
     if let JobKind::Reaction(ReactionKind::Then | ReactionKind::Handle, to) = job.kind {
         job.v[if to == PromiseState::Fulfilled { 2 } else { 1 }] = Value::UNDEFINED;
     }
-    let hv = host_value(vm)?;
-    let h = host_ref(&hv);
-    let frame = frame.unwrap_or_else(|| h.slot(S_ASYNC_FRAME));
+    let h = bound_host(&hv);
     h.microtasks.borrow_mut().push_back(ScheduledJob { job, frame });
     barrier(&vm.rt, hv);
+    if h.draining.get() {
+        return Ok(());
+    }
     request_drain(vm, hv, h)
 }
 
@@ -1162,7 +1217,7 @@ fn drain(vm: &mut VmThread, hv: Value) -> PyResult<()> {
                 let job = h.ticks.borrow_mut().pop_front();
                 let Some(job) = job else { break };
                 in_frame(vm, hv, job.frame, job.job.stack_target(), |vm| {
-                    run_job(vm, job.job).or_else(|_| uncaught_pending(vm))
+                    run_job(vm, &job.job).or_else(|_| uncaught_pending(vm))
                 })?;
             }
             if h.microtasks.borrow().is_empty() {
@@ -1178,10 +1233,11 @@ fn drain(vm: &mut VmThread, hv: Value) -> PyResult<()> {
 }
 
 /// Runs one job natively; the caller reports an escaping catchable error as uncaught.
-fn run_job(vm: &mut VmThread, job: Job) -> PyResult<()> {
+#[inline]
+fn run_job(vm: &mut VmThread, job: &Job) -> PyResult<()> {
     match job.kind {
         JobKind::Reaction(..) | JobKind::ResolveThenable | JobKind::Settle(_) | JobKind::ForwardFinally(_) => {
-            promise::run_job(vm, &job)
+            promise::run_job(vm, job)
         }
         JobKind::Resume => asyncfn::step(vm, job.v[0], StepInput::Send(Value::NONE)),
         JobKind::AsyncIteratorItem => asyncfn::resume_boxed_item(vm, job.v[0], job.v[3]),
@@ -1234,23 +1290,10 @@ fn microtask_phase(vm: &mut VmThread, hv: Value) -> PyResult<()> {
 /// (`asyncfn::run_job_driver`, ADR 0196), which goes on with the microtasks that follow in
 /// the same interpreter activation ([`next_job_resumption`]), as this loop would.
 fn run_microtask_batch(vm: &mut VmThread, hv: Value) -> PyResult<()> {
-    let h = host_ref(&hv);
-    loop {
-        if h.exit_requested.get() {
-            return Ok(());
-        }
-        let job = h.microtasks.borrow_mut().pop_front();
-        let Some(ScheduledJob { job, frame }) = job else {
-            return Ok(());
-        };
-        h.replace_slot(&vm.rt, hv, S_ASYNC_FRAME, frame);
-        h.replace_slot(&vm.rt, hv, S_STACK_TARGET, job.stack_target());
-        let resumption = if vm.tracing_active() { None } else { asyncfn::job_resumption(&vm.rt, &job) };
-        match resumption {
-            Some(resumption) => asyncfn::run_job_driver(vm, resumption)?,
-            None => run_job(vm, job)?,
-        }
+    while let Some(resumption) = run_plain_microtasks(vm, hv, None)? {
+        asyncfn::run_job_driver(vm, resumption)?;
     }
+    Ok(())
 }
 
 /// What the persistent job driver runs after the frame it just finished: the microtasks
@@ -1265,32 +1308,76 @@ fn run_microtask_batch(vm: &mut VmThread, hv: Value) -> PyResult<()> {
 /// # Errors
 /// A failed microtask's error, pending, for the host's loop to report (as the job's own).
 pub(crate) fn next_job_resumption(vm: &mut VmThread, room: usize) -> PyResult<Option<asyncfn::JobResumption>> {
-    let Some(hv) = existing(vm) else {
+    let hv = bound(vm);
+    if hv.is_unbound() {
         return Ok(None);
-    };
-    let h = host_ref(&hv);
+    }
+    run_plain_microtasks(vm, hv, Some(room))
+}
+
+/// The one loop over the microtasks of the host `hv` (the bound value of `JS_HOST_KEY`), the
+/// host and the popped job held in locals: runs each natively in its own context until one
+/// resumes a JS-driven frame, which is returned with its context installed for the caller to
+/// run. With `room`, the job driver's (value-stack slots above its frame's base), a
+/// resumption whose frame does not fit it or the recursion limit stays queued and ends the
+/// run, as does an active tracing function, under which the host's loop (no `room`) runs
+/// every job natively.
+///
+/// `None` once no microtask is left or an exit is requested.
+///
+/// # Errors
+/// A failed microtask's error, pending, its context still installed.
+fn run_plain_microtasks(
+    vm: &mut VmThread,
+    hv: Value,
+    room: Option<usize>,
+) -> PyResult<Option<asyncfn::JobResumption>> {
+    let h = bound_host(&hv);
     loop {
-        if h.exit_requested.get() || vm.tracing_active() {
+        if h.exit_requested.get() {
+            return Ok(None);
+        }
+        let tracing = vm.tracing_active();
+        if tracing && room.is_some() {
             return Ok(None);
         }
         let front = h.microtasks.borrow_mut().pop_front();
         let Some(ScheduledJob { job, frame }) = front else {
             return Ok(None);
         };
-        let resumption = asyncfn::job_resumption(&vm.rt, &job);
-        if let Some(resumption) = &resumption
-            && (resumption.object.nslots() + FRAME_HEADER_SLOTS > room
-                || vm.rt.th.depth >= vm.rt.th.recursion_limit())
-        {
-            // Back where it was (the slot just vacated: no allocation), for the host's loop.
-            h.microtasks.borrow_mut().push_front(ScheduledJob { job, frame });
-            return Ok(None);
+        let resumption = if tracing { None } else { asyncfn::job_resumption(&vm.rt, &job) };
+        if let Some(resumption) = resumption {
+            if let Some(room) = room
+                && (resumption.object.nslots() + FRAME_HEADER_SLOTS > room
+                    || vm.rt.th.depth >= vm.rt.th.recursion_limit())
+            {
+                // Back where it was (the slot just vacated: no allocation), for the host's
+                // loop.
+                h.microtasks.borrow_mut().push_front(ScheduledJob { job, frame });
+                return Ok(None);
+            }
+            h.enter_job(&vm.rt, hv, frame, resumption.driver);
+            return Ok(Some(resumption));
         }
-        h.replace_slot(&vm.rt, hv, S_ASYNC_FRAME, frame);
-        h.replace_slot(&vm.rt, hv, S_STACK_TARGET, job.stack_target());
-        match resumption {
-            Some(resumption) => return Ok(Some(resumption)),
-            None => run_job(vm, job)?,
+        h.enter_job(&vm.rt, hv, frame, job.stack_target());
+        match job.kind {
+            // The extra turn of a `finally`: its settlement, in the same context.
+            JobKind::ForwardFinally(ok) => {
+                enqueue_on(vm, hv, Job { kind: JobKind::Settle(ok), v: job.v }, frame)?;
+            }
+            // The common settlements, their operands straight from the job (as
+            // `promise::run_job` decodes them).
+            JobKind::Settle(true) => promise::resolve_unlocked(vm, job.v[0], job.v[1])?,
+            JobKind::Reaction(ReactionKind::Adopt, PromiseState::Fulfilled) => {
+                promise::resolve_unlocked(vm, job.v[0], job.v[3])?;
+            }
+            // A `then` without a handler for the outcome passes it on to the derived promise.
+            JobKind::Reaction(ReactionKind::Then, to)
+                if !is_callable(&vm.rt, job.v[if to == PromiseState::Fulfilled { 1 } else { 2 }]) =>
+            {
+                promise::settle_derived(vm, job.v[0], to == PromiseState::Fulfilled, job.v[3])?;
+            }
+            _ => run_job(vm, &job)?,
         }
     }
 }

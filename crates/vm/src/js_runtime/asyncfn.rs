@@ -1957,6 +1957,11 @@ fn finish_stepped(
     result: PyResult<Sent>,
     from_job: bool,
 ) -> PyResult<()> {
+    if let Ok(Sent::Returned(value)) = result {
+        // A return awaits nothing: the promise's settlement, as `settle_step` does it.
+        promise::clear_driven(&vm.rt, driver);
+        return promise::resolve(vm, driver, value);
+    }
     match after_resumption(vm, object, result, driver) {
         Ok(Stop::Awaiting(tail)) => serve_tail(vm, tail, from_job),
         Ok(Stop::Outcome(result)) => settle_step(vm, driver, result),
@@ -2006,16 +2011,17 @@ fn suspended_driver(rt: &Rt, driver: Value) -> Option<AnyGen> {
     // The usual drivers are of the two exact types, told apart by pointer: no MRO walk
     // decides that a plain promise is not a wrapper.
     let ty = rt.type_of(driver);
-    let exact = |key| super::type_rt(rt, key).is_some_and(|known| known == ty);
-    let wrapper = exact(&JS_ASYNC_GENERATOR_TYPE)
-        || (!exact(&promise::JS_PROMISE_TYPE) && is_js_instance(rt, driver, &JS_ASYNC_GENERATOR_TYPE));
+    let exact_promise = promise::is_exact(rt, driver);
+    let wrapper = !exact_promise
+        && (super::type_rt(rt, &JS_ASYNC_GENERATOR_TYPE).is_some_and(|known| known == ty)
+            || is_js_instance(rt, driver, &JS_ASYNC_GENERATOR_TYPE));
     let object = if wrapper {
         let fields = rt.fields(driver)?;
         if fields.len() < AG_FIELDS as usize || fields.get(STATE as usize) != Value::int(EXEC).expect("small state") {
             return None;
         }
         AnyGen::downcast(fields.get(AG as usize))?
-    } else if promise::is_promise(rt, driver) {
+    } else if exact_promise || promise::is_promise(rt, driver) {
         AnyGen::downcast(promise::driven(rt, driver))
             .filter(|object| object.kind() != GenKind::AsyncGenerator)?
     } else {
@@ -2164,12 +2170,17 @@ pub(crate) fn job_left(
     end: StepEnd,
     room: Option<usize>,
 ) -> PyResult<Option<JobResumption>> {
-    let result = sent_of(vm, end);
     // Only wrapper jobs resume raw async generators; a promise driver resumes a
     // coroutine or iterator (suspended_driver). No driver subtype lookup needed.
     if object.kind() == GenKind::AsyncGenerator {
+        let result = sent_of(vm, end);
         finish_resumed(vm, driver, object, result, true)?;
+    } else if let StepEnd::Returned(value) = end {
+        // The coroutine's return settles its promise (`finish_stepped`'s first arm).
+        promise::clear_driven(&vm.rt, driver);
+        promise::resolve(vm, driver, value)?;
     } else {
+        let result = sent_of(vm, end);
         finish_stepped(vm, driver, object, result, true)?;
     }
     match room {
