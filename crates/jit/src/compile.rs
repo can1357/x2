@@ -474,8 +474,15 @@ impl Compiler {
                         bodies.push(code);
                     }
                 }
-                for code in bodies {
+                for &code in &bodies {
                     tier.compile_resumed(engine, code);
+                }
+                // Their continuations, and the root's own, become roots in turn.
+                if !bodies.contains(&trace.code) {
+                    bodies.push(trace.code);
+                }
+                for code in bodies {
+                    engine.arm_resumes(code);
                 }
             }
             let _ = trace.layout.set(layout);

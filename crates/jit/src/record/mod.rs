@@ -4561,7 +4561,7 @@ impl Recorder {
             });
         }
         if !inlined && !self.fed && insn.op == Op::YIELD && self.generator().is_none() {
-            if self.side || self.stitch {
+            if (self.side || self.stitch) && !self.js_async_continuation() {
                 // A side or continuation path of a generator resumed by Python that runs to
                 // its `YIELD` is a fragment: entering and leaving it costs more than the few
                 // instructions it covers.
@@ -4819,11 +4819,22 @@ impl Recorder {
         Ok(())
     }
 
+    /// Whether this records a continuation of a JS async function (from a resume point, or
+    /// after a call a job made): the scheduler drives its frame, so it need not be a loop,
+    /// and what it covers up to the next await or call is much of a job.
+    fn js_async_continuation(&self) -> bool {
+        self.stitch && !self.side && self.start.code.has_flags(CodeFlags::JS | CodeFlags::COROUTINE)
+    }
+
     /// Ends the trace before the loop-frame instruction `call` (`LJ_TRLINK_STITCH`): its IR,
     /// the inlined frames and its slot writes are rolled back, and the final snapshot is the
     /// state before it, through which the tail exits to the interpreter.
     fn stitch(&mut self, call: Insn) -> RecResult<()> {
-        if (self.side || self.stitch) && !self.fed && self.start.code.is_resumable() {
+        if (self.side || self.stitch)
+            && !self.fed
+            && self.start.code.is_resumable()
+            && !self.js_async_continuation()
+        {
             // A side or continuation path of a generator resumed by Python that ends at a call
             // or generator step is a fragment: entering and leaving it costs more than the few
             // instructions it covers (nqueens before generator call links: 5% slower).

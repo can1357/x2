@@ -154,6 +154,10 @@ pub struct JitLocal {
     /// current driver activation started (`frame::run_nested`): more now means a trace was
     /// entered in this activation and still runs.
     pub floor_running: Cell<u32>,
+    /// Set while the job driver steps the `await` or `return` a continuation trace ended at
+    /// (`generator::run_job_traces`): the step's `leave_job` clears it and leaves the next
+    /// job to that loop.
+    pub job_step: Cell<bool>,
     /// One recorder-selected implementation for the next narrow CALL_METHOD.
     /// The function is rooted by the internal builtin registry.
     pub recorded_method: Cell<Option<(usize, Value)>>,
@@ -178,6 +182,7 @@ impl JitLocal {
             parked_trace_overflow: RefCell::new(Vec::new()),
             parked_baseline: Cell::new(0),
             floor_running: Cell::new(0),
+            job_step: Cell::new(false),
             recorded_method: Cell::new(None),
         }
     }

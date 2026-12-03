@@ -3920,6 +3920,9 @@ unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd, yielded: Option<(
     let driver = unsafe { base.sub(JOB_DRIVER_SLOT).read() };
     // SAFETY: as above.
     let vm = unsafe { VmThread::from_thread(st.th) };
+    // Whether `run_job_traces` stepped the instruction that leaves this frame: it goes on
+    // with the next job itself. The unwinder may run inside a trace's own step.
+    let looped = vm.jit_local.job_step.replace(false) || matches!(end, StepEnd::Raised);
     let room = (chain && !vm.tracing_active())
         .then(|| vm.rt.th.stack_end.addr().saturating_sub(base.addr()) / size_of::<Value>());
     let value = match end {
@@ -3979,7 +3982,98 @@ unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd, yielded: Option<(
         st.kbase = function.kbase();
         st.pc = function.entry().add(next.object.pc() as usize + usize::from(next.skip_unpack));
     }
+    #[cfg(not(target_family = "wasm"))]
+    if !looped {
+        // SAFETY: the next job's frame is complete at `st.base`, at its resume point.
+        return unsafe { run_job_traces(st) };
+    }
     Ctl::Next
+}
+
+/// Runs the jobs that follow in the job driver's frame at `st.base` (the first just
+/// activated at its resume point `st.pc`) while each has a continuation trace there that
+/// runs to the frame's own next `await` or `return`: enters the trace through its fast-entry
+/// slot, as the interpreter's anchor would, then steps that one instruction, whose
+/// [`leave_job`] finishes the microtask and activates the next job's frame. Anything else
+/// (no slot, a pending poll, an exit elsewhere, a raise) continues in the caller's driver.
+///
+/// # Safety
+/// As [`leave_job`], with the frame at `st.base` complete and `st.pc` its next instruction.
+#[cfg(not(target_family = "wasm"))]
+unsafe fn run_job_traces(st: &mut St) -> Ctl {
+    use crate::jit_api::{self, EXIT_CONTINUE, EXIT_RAISE};
+    let th = st.th;
+    let base = st.base;
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    // No trace runs from a trace's own step, nor under a dispatch state that keeps anchors
+    // from entering (recording, tracing, stepping, stress).
+    let nested = vm.jit_engine_ptr().is_none_or(|engine| {
+        // SAFETY: the installed engine lives until this VM drops or replaces it.
+        unsafe { engine.as_ref() }.running_traces() > vm.jit_local.floor_running.get()
+    });
+    if nested {
+        return Ctl::Next;
+    }
+    loop {
+        // SAFETY: `th` is the running thread; `st` is the job's frame at an instruction
+        // start; a claimed slot is live and entered at once; after the trace the published
+        // boundary is an instruction start of the published frame's code.
+        unsafe {
+            // (The microtasks the last step ran may have switched the dispatch state.)
+            if (*th).pending_poll() != 0 || !crate::dispatch::enters_traces(vm) {
+                return Ctl::Next;
+            }
+            // A trace's slot only: baseline code runs the frame's `YIELD` itself, whose
+            // `leave_job` would start this loop again below it.
+            let code = crate::code::running_code_at(st.kbase);
+            let Some(slot) = code.jit_slot(st.pc).as_ref() else {
+                return Ctl::Next;
+            };
+            if !slot.trace || !slot.try_claim(th, st.pc, base, code) {
+                return Ctl::Next;
+            }
+            let word = jit_api::run_claimed(th, slot, base, st.kbase);
+            let (pc, at) = ((*th).pc, (*th).base);
+            match word {
+                EXIT_CONTINUE => {}
+                EXIT_RAISE => {
+                    st.pc = pc.add(1);
+                    st.base = at;
+                    st.kbase = frame::kbase_of(at);
+                    st.ins = pc.read();
+                    return Ctl::Raise;
+                }
+                word => return Ctl::Exit(word),
+            }
+            st.pc = pc;
+            st.base = at;
+            st.kbase = frame::kbase_of(at);
+            let ins = pc.read();
+            let leaves = match ins.op() {
+                Some(Op::YIELD) => ins.c() as u32 == YIELD_JS_AWAIT,
+                Some(Op::RETURN | Op::RETURN_NONE) => true,
+                _ => false,
+            };
+            // An exit that started a side recording leaves every instruction to the
+            // recording table of the caller's driver.
+            if at != base || !leaves || !crate::dispatch::enters_traces(vm) {
+                return Ctl::Next;
+            }
+            vm.jit_local.job_step.set(true);
+            let word = crate::dispatch::x2_jit_step(th, pc, base);
+            let left = !vm.jit_local.job_step.replace(false);
+            if word != crate::dispatch::STEP_EXIT {
+                return Ctl::Exit(word);
+            }
+            st.pc = (*th).pc;
+            st.base = (*th).base;
+            st.kbase = frame::kbase_of(st.base);
+            if !left || st.base != base {
+                return Ctl::Next;
+            }
+        }
+    }
 }
 
 /// [`leave_job`] for the job driver's frame at `st.base` that the pending exception is

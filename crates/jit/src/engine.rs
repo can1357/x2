@@ -2821,6 +2821,27 @@ impl Engine {
         self.dump_trace(format_args!("arm stitch at pc {cont}"));
     }
 
+    /// Arms the resume point of every `await` of `code`, the body of a JS async function that
+    /// a trace runs (docs/contracts/jit.md §15 "Continuation roots"): the jobs that resume
+    /// its coroutine arrive there, and count down to a continuation recording.
+    pub(crate) fn arm_resumes(&self, code: Gc<Code>) {
+        if !code.has_flags(compiler::CodeFlags::JS | compiler::CodeFlags::COROUTINE) {
+            return;
+        }
+        let words = code.canon();
+        let mut pc = 0;
+        while let Some(len) = crate::baseline::instruction_len(words, pc) {
+            let ins = words[pc + words[pc].prefix_words()];
+            if ins.op() == Some(Op::YIELD)
+                && ins.c() as u32 == compiler::opflags::YIELD_JS_AWAIT
+                && pc + len < words.len()
+            {
+                self.arm_stitch(code, (pc + len) as u32);
+            }
+            pc += len;
+        }
+    }
+
     /// Whether a bare return link out of the frame at `base` should wait for its caller's
     /// continuation to get a trace: the caller is Python code whose resume word has none yet
     /// and can still be armed (not a `YIELD`/`SEND`/`WIDE` word, which carry no anchor, nor
@@ -5491,7 +5512,15 @@ impl Engine {
         let loop_bridge = trace.kind == AnchorKind::Entry && trace.linked_in.get()
             && trace.self_link.get() && trace.link_poll_target.get().is_some_and(|target|
                 self.trace(target).is_some_and(|target| target.kind == AnchorKind::Loop));
-        let short = if looping && !trace.code.is_resumable() {
+        // The jobs that resume a JS coroutine enter its continuation's trace straight from
+        // the job driver, which also runs the await or return it ends at: the alternative
+        // is a tier transfer per job, so only what the run itself costs counts.
+        let continuation = trace.kind == AnchorKind::Stitch
+            && trace.parent.is_none()
+            && resumes_await(trace.code, trace.anchor);
+        let short = if continuation {
+            spent > saved.saturating_mul(2).saturating_add(runs.saturating_mul(ROUND_TRIP_PICOS))
+        } else if looping && !trace.code.is_resumable() {
             average < knobs.short_nanos.unwrap_or(SHORT_RUN_NANOS)
         } else if trace.code.is_resumable() && !trace.recursive.get() {
             spent > saved
@@ -6156,6 +6185,28 @@ fn direct_entry() -> Handler {
 }
 
 /// The name of an anchor kind in dumps.
+
+/// Whether word `offset` of `code` is where a job resumes a JS coroutine: the instruction
+/// after an `await`'s `YIELD`.
+pub(crate) fn resumes_await(code: Gc<Code>, offset: u32) -> bool {
+    if !code.has_flags(compiler::CodeFlags::JS | compiler::CodeFlags::COROUTINE) {
+        return false;
+    }
+    let words = code.canon();
+    let mut pc = 0;
+    while pc < offset as usize
+        && let Some(len) = crate::baseline::instruction_len(words, pc)
+    {
+        let ins = words[pc + words[pc].prefix_words()];
+        if pc + len == offset as usize {
+            return ins.op() == Some(Op::YIELD)
+                && ins.c() as u32 == compiler::opflags::YIELD_JS_AWAIT;
+        }
+        pc += len;
+    }
+    false
+}
+
 pub(crate) const fn kind_name(kind: AnchorKind) -> &'static str {
     match kind {
         AnchorKind::Loop => "loop",

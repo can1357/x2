@@ -1,0 +1,8 @@
+47640480
+('leaf', '#leaf', 'coroutine', True, True, True, ('x',), 'work', ('coroutine', True, True))
+('resumed', 'work', 'coroutine', True, True, True, ('got', 'x'), 'run', None)
+('returning', 'work', 'coroutine', True, True, True, ('acc', 'got', 'tail', 'x'), 'run', None)
+(False, 'work', ('acc', 'got'))
+(False, True, True)
+(True, 'work', ('acc', 'got'))
+[]

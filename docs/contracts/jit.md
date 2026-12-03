@@ -3044,6 +3044,23 @@ anchor with a trace ends the recording as loop anchors do.
 anchor is reached on every return from that call, whether the call started in a trace or in
 the interpreter.
 
+**Continuation roots.** The resume point of every `YIELD JS_AWAIT` of a JS async function is
+armed as a stitch point when a trace of its code is installed (a root in it, or a trace that
+runs its body inline: `Engine::arm_resumes`), so the jobs that resume its coroutine count
+down to a recording there. The root frame is the job driver's `GEN` frame, its slots already
+copied from the image. A continuation recording of JS coroutine code is exempt from the
+`generator fragment` rule: it ends before the frame's next `YIELD` (whose resume point its
+stitch link arms in turn) or at its `RETURN`, and the interpreter's handler suspends or
+finishes the coroutine. `vm::generator::leave_job` enters such a trace straight from the job
+driver (`run_job_traces`): after it activates the next job's frame it claims the trace slot
+at the resume point as an anchor would, and when the trace leaves at the job frame's own
+`YIELD JS_AWAIT`, `RETURN` or `RETURN_NONE` it steps that instruction (`x2_jit_step`), whose
+`leave_job` activates the following job for the same loop. A pending poll, a missing or
+timed slot, baseline slots, any other exit, a recording, tracing, stepping or stress
+dispatch, and a trace still running in the activation leave the job to the caller's driver.
+Their short-run rule counts only what the run costs beyond the round trip
+(`spent > 2 * saved + runs * ROUND_TRIP_PICOS`): the alternative is a tier transfer per job.
+
 **Interim policy, until stitching lands:** a recording that would emit a nested-activation
 call into Python aborts (`call into Python`). This applies to root loop, side and entry
 recordings alike.

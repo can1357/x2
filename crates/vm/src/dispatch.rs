@@ -489,6 +489,19 @@ unsafe extern "rust-preserve-none" fn anchor<const MODE: u8>(
     }
 }
 
+/// Whether this thread's anchors enter their traces now: the plain threaded table, with no
+/// recording, tracing, stepping or stress state installed.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn enters_traces(vm: &VmThread) -> bool {
+    vm.match_key() == KEY_PLAIN
+        && matches!(vm.config().driver, Driver::Threaded)
+        // SAFETY: the thread's table has an entry for every byte.
+        && core::ptr::fn_addr_eq(
+            unsafe { (*vm.dispatch_table().add(usize::from(JSTITCH))).0 },
+            THREADED[usize::from(JSTITCH)].0,
+        )
+}
+
 /// Offer a restored non-anchor PC to its compiled baseline body. A recording or an
 /// instrumented dispatch mode must execute the original instruction instead.
 #[cfg(not(target_family = "wasm"))]
