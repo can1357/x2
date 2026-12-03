@@ -31,6 +31,44 @@ const TIERS: [&[&str]; 4] = [
     &["--jit=on", "--baseline=on", "--jit-hotloop=3"],
 ];
 
+/// A call continuation linked into the scheduler's loop must grow its own path after blacklisting.
+#[test]
+fn a_stitch_tail_grows_a_side_at_a_blacklisted_header() {
+    let source = include_str!("../../../bench/richards.py");
+    let (source, _) = source.rsplit_once("\nmain()").expect("benchmark entry");
+    let probe = r"
+import _jit as jit
+from _x2 import code_info
+
+jit.events()
+for _ in range(2):
+    scheduler = Scheduler()
+    Idle(scheduler, 10000)
+    Worker(scheduler)
+    Handler(scheduler, 2, 4)
+    Handler(scheduler, 3, 5)
+    Device(scheduler, 4)
+    Device(scheduler, 5)
+    scheduler.run()
+    assert (scheduler.queued, scheduler.holds) == (23246, 9297)
+
+header, = code_info(Scheduler.run)['loops']
+events = jit.events()
+blacklist = next(i for i, e in enumerate(events)
+                 if e['text'] == 'blacklist anchor at pc %d' % header)
+assert jit.trace_at(Scheduler.run, header) is None
+stitch = next(e for e in reversed(events[:blacklist])
+              if e['kind'] == 'install' and e['trace_kind'] == 'stitch'
+              and e['code'] is Scheduler.run.__code__)
+assert stitch['link'] == 'root', 'the stitch must originally link to the loop root'
+tail = jit.trace(stitch['trace']).exits()[-1]
+assert tail['pc'] == header and tail['kind'] == 'guard' and tail['count'] > 0, tail
+current = jit.trace_at(Scheduler.run, stitch['pc'])
+assert current is not None and any(e['side'] for e in current.exits())
+";
+    run(&["--jit=on", "-c"], &format!("{source}\n{probe}"));
+}
+
 /// The first `[jit] start …` line after the line retiring a trace for `reason`.
 fn start_after_retire<'a>(log: &'a str, reason: &str) -> Option<&'a str> {
     let mut lines = log

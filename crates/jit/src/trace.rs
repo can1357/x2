@@ -572,6 +572,8 @@ pub struct Placed {
 pub(crate) struct FastSlot {
     pub counter: Cell<u32>,
     pub tail: Cell<u64>,
+    /// Loop destination and original return jump for a fast tail linked in place.
+    pub loop_link: Cell<Option<(u32, [u8; crate::engine::ENTRY_PATCH_BYTES])>>,
     /// The block's first byte and length, for crash reports (`crate::crash`).
     pub block: Cell<(usize, usize)>,
 }
@@ -583,6 +585,8 @@ pub(crate) struct FastSlot {
 pub struct CodeLayout {
     /// The loop's first instruction (`None` without `LOOP`).
     pub loop_start: Option<usize>,
+    /// The same-frame tail link's patchable poll, from the first byte.
+    pub(crate) stop_link_poll: Option<usize>,
     /// The data after the exit stubs (a constant pool, the far exit-handler literal).
     pub data: Option<usize>,
 }
@@ -702,11 +706,12 @@ pub struct Trace {
     /// the entries still to run without timing (the trace proved itself), made by the
     /// anchor without calling the engine (docs/contracts/jit.md §10.7).
     pub slot: Option<Box<EntrySlot>>,
-    /// The tail exit of a trace without `LOOP` (its last snapshot: the trace's normal way
-    /// out, never a side-trace start), set once after installation.
+    /// The tail exit of a trace without `LOOP` (its last snapshot), set after installation.
     pub tail: Cell<Option<u32>>,
-    /// The guarded destination of a tail link that polls, set once after installation.
+    /// The guarded destination of a tail link that polls, cleared if the link is cut.
     pub link_poll_target: Cell<Option<u32>>,
+    /// The same-frame tail link now exits because its destination was blacklisted.
+    pub(crate) tail_unlinked: Cell<bool>,
     /// Distinct side variants attached to this root, including ones whose links are now unpatched.
     pub(crate) side_sites: RefCell<Vec<SideSite>>,
     /// Total side installs (including replacements), which still occupy machine-code space.
@@ -720,8 +725,7 @@ pub struct Trace {
     /// armed in the caller, docs/contracts/jit.md §14.1), set once after installation.
     pub returns: Cell<bool>,
     /// True when the trace's tail links back to its own start (up- or down-recursion) or into
-    /// another trace, so a run may make many passes or span other traces' work like a loop;
-    /// set once after installation.
+    /// another trace, so a run may span other traces' work; cleared when that link is cut.
     pub self_link: Cell<bool>,
     /// True when that link is to the trace's own start (up- or down-recursion).
     pub recursive: Cell<bool>,
@@ -812,6 +816,19 @@ impl Trace {
         returns.get(exitno as usize).copied().unwrap_or(false)
     }
 
+    /// The snapshot's exit kind, treating a cut link's poll as an ordinary guard exit.
+    pub(crate) fn exit_kind(&self, exitno: usize) -> ExitKind {
+        let kind = self.snapshots[exitno].kind;
+        if kind == ExitKind::LinkPoll
+            && self.tail_unlinked.get()
+            && self.tail.get() == Some(exitno as u32)
+        {
+            ExitKind::Guard
+        } else {
+            kind
+        }
+    }
+
     pub(crate) fn rearm_exit(&self, exitno: u32, count: u32) {
         if let Some(slot) = self.fast_slot(exitno) {
             slot.counter.set(count);
@@ -898,6 +915,7 @@ impl Trace {
             slot: None,
             tail: Cell::new(None),
             link_poll_target: Cell::new(None),
+            tail_unlinked: Cell::new(false),
             side_sites: RefCell::default(),
             side_installs: Cell::new(0),
             side_bytes: Cell::new(0),

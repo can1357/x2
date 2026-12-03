@@ -382,7 +382,7 @@ impl<L: Language> IntoReturn<L> for TraceExits {
             let exit = Object::<L>::new(rt)?;
             exit.set(rt, "exit", index)?;
             exit.set(rt, "pc", snapshot.pc)?;
-            let kind = match snapshot.kind {
+            let kind = match trace.exit_kind(index) {
                 ExitKind::Guard => "guard",
                 ExitKind::LinkPoll => "link_poll",
                 ExitKind::Sync => "sync",

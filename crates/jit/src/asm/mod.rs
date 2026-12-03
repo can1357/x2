@@ -405,6 +405,8 @@ pub struct Assembled {
     pub code_start: usize,
     /// Buffer offset of the loop's first instruction (`None` without `LOOP`).
     pub loop_start: Option<usize>,
+    /// Buffer offset of a same-frame tail link's patchable poll.
+    pub stop_link_poll: Option<usize>,
     /// The runtime snapshot of every exit, by exit number.
     pub snapshots: Vec<ExitSnapshot>,
     /// The stubs that may be reached (`None`: any), for fast exit block generation.
@@ -1521,7 +1523,7 @@ pub fn assemble<B: Backend>(
         nan,
         nan_boxed: tables.nan_boxed,
     };
-    cx.run(nsnap as u32)?;
+    let stop_link_poll = cx.run(nsnap as u32, link_poll && input.link.is_some())?;
     let start = cx.be.pos();
     let loop_start = cx.mcloop;
     for (n, pos) in cx.snappos.iter().enumerate() {
@@ -1546,6 +1548,7 @@ pub fn assemble<B: Backend>(
         start,
         code_start: start,
         loop_start,
+        stop_link_poll,
         snapshots,
         referenced_exits: None,
         roots,
@@ -1558,8 +1561,9 @@ pub fn assemble<B: Backend>(
 }
 
 impl<B: Backend> Asm<'_, B> {
-    /// The backward pass.
-    fn run(&mut self, nsnap: u32) -> Result<(), AsmError> {
+    /// The backward pass, returning the offset of a same-frame tail link's poll.
+    fn run(&mut self, nsnap: u32, stop_link: bool) -> Result<Option<usize>, AsmError> {
+        let mut stop_link_poll = None;
         B::prepare_constants(self)?;
         self.first_ref = self.ir.nk().0;
         let refs = usize::from(self.orignins.0 - self.first_ref);
@@ -1623,6 +1627,10 @@ impl<B: Backend> Asm<'_, B> {
                 IrOp::NOP | IrOp::CARG | IrOp::RENAME => {}
                 _ => B::ins(self, r)?,
             }
+            if stop_link && r.0 + 1 == self.orignins.0 {
+                // The appended POLL checks the tail snapshot before any link stores.
+                stop_link_poll = Some(self.be.pos());
+            }
             if cfg!(debug_assertions) {
                 self.check_flt_boxing(r);
             }
@@ -1649,7 +1657,7 @@ impl<B: Backend> Asm<'_, B> {
         if self.be.near_limit() {
             return Err(AsmError::McodeFull);
         }
-        Ok(())
+        Ok(stop_link_poll)
     }
 
     /// Refuses the allocation unless every spill slot holds one live value at a time: no two

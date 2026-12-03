@@ -782,6 +782,13 @@ pub const SHORT_INNER_NANOS: u64 = 60;
 /// continuation of the caller it returns to (callers differ from call to call).
 pub const RETURN_REARM: u32 = 1024;
 
+/// Arrivals at a repaired tail before recording again.
+///
+/// A linked root's profiling window can take [`LINKED_RUN_MIN_ENTRIES`] samples, one per
+/// [`SAMPLE_GAP`] intervening entries. Leave several such windows for traffic spread across
+/// callees, rather than rebuilding the tree while some of those paths still run interpreted.
+const BLACKLIST_TAIL_WARMUP: u32 = 32_768;
+
 /// Bytes the heap may allocate while a JavaScript anchor counts its trip (a loop's
 /// `--jit-hotloop` back edges, a function's entries past its baseline warm-up, a stitch's
 /// [`JS_STITCH_WARMUP`] arrivals, an exit's hot count) for the trip to start a recording;
@@ -925,6 +932,9 @@ const JS_GUARD_WARMUP: u32 = 128;
 pub const STITCH_RETRY_ARRIVALS: u16 = 512;
 
 const NO_PROGRESS: Abort = Abort("exits keep returning to the anchor");
+
+/// Retrains a stitch whose tail no longer has a root to link to.
+const TAIL_TARGET_BLACKLISTED: Abort = Abort("its tail target was blacklisted");
 
 /// Retires a bare return link that returns into more callers than its `RETURN` may link
 /// ([`MAX_RETURN_SITE_SIDES`]).
@@ -1292,6 +1302,18 @@ pub(crate) type Patch = (usize, Vec<u8>);
 /// Bytes of a root's entry that a jump written over it replaces (`jmp rel32`; one `b`): a
 /// loop whose first instruction lies within them keeps its entry.
 pub(crate) const ENTRY_PATCH_BYTES: usize = if cfg!(target_arch = "x86_64") { 5 } else { 4 };
+
+/// Encodes a direct jump for patching committed trace code.
+fn jump_patch(from: usize, target: usize) -> Result<[u8; ENTRY_PATCH_BYTES], crate::asm::AsmError> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::asm::arm64::patch_fast_tail(from as u64, target as u64).map(u32::to_le_bytes)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::asm::x64::patch_fast_tail(from as u64, target as u64)
+    }
+}
 
 /// A code object and the fast-entry slot table of its loop anchors.
 pub(crate) type LoopSlots = (Gc<Code>, Box<[Cell<*const EntrySlot>]>);
@@ -2190,6 +2212,9 @@ impl Engine {
     }
 
     fn exit_threshold(&self, trace: &Trace, exitno: u32) -> u32 {
+        if trace.tail_unlinked.get() && trace.tail.get() == Some(exitno) {
+            return self.options.hotexit().max(BLACKLIST_TAIL_WARMUP);
+        }
         // Entry guards are judged after a short window: train their primary
         // alternative before that window can retire the entry as a mismatch.
         let entry_guard = trace.parent.is_none() && trace.kind == AnchorKind::Entry && exitno == 0;
@@ -2359,37 +2384,13 @@ impl Engine {
         if restores {
             return false;
         }
-        let entry = trace.entry.addr() as u64;
-        let stub = trace.start.addr() as u64 + trace.exit_stubs as u64;
-        #[cfg(target_arch = "x86_64")]
-        let bytes = crate::asm::x64::patch_fast_tail(entry, stub).map(|bytes| bytes.to_vec());
-        #[cfg(target_arch = "aarch64")]
-        let bytes =
-            crate::asm::arm64::patch_fast_tail(entry, stub).map(|word| word.to_le_bytes().to_vec());
-        let Ok(bytes) = bytes else {
-            return false;
-        };
-        let mut state = self.state.borrow_mut();
-        let Some(area) = state.mcode.as_mut() else {
-            return false;
-        };
-        let Ok(mut guard) = area.patch() else {
-            return false;
-        };
-        guard.write(trace.entry.cast_mut(), &bytes).is_ok()
+        self.redirect_entry(trace, trace.start.wrapping_add(trace.exit_stubs))
     }
 
     /// Writes a jump to `target` over the entry of the root `trace` (`ENTRY_PATCH_BYTES`).
     /// False when the target is out of range or the code cannot be patched.
     fn redirect_entry(&self, trace: &Trace, target: *const u8) -> bool {
-        let entry = trace.entry.addr() as u64;
-        let target = target.addr() as u64;
-        #[cfg(target_arch = "x86_64")]
-        let bytes = crate::asm::x64::patch_fast_tail(entry, target).map(|bytes| bytes.to_vec());
-        #[cfg(target_arch = "aarch64")]
-        let bytes = crate::asm::arm64::patch_fast_tail(entry, target)
-            .map(|word| word.to_le_bytes().to_vec());
-        let Ok(bytes) = bytes else {
+        let Ok(bytes) = jump_patch(trace.entry.addr(), target.addr()) else {
             return false;
         };
         let mut state = self.state.borrow_mut();
@@ -2422,6 +2423,61 @@ impl Engine {
         trace.entry_cut.set(true);
         self.count(|stats| &mut stats.links_cut);
         self.dump_trace(format_args!("cut the links into trace {}", trace.id));
+    }
+
+    /// Turns same-frame tail links to these retired roots back into counted exits.
+    fn unlink_blacklisted_tails(&self, pc: usize) {
+        let superseded = self.superseded.borrow();
+        let Some(roots) = superseded.get(&pc) else { return };
+        let mut state = self.state.borrow_mut();
+        let State { traces, mcode, .. } = &mut *state;
+        let Some(area) = mcode.as_mut() else { return };
+        let Ok(mut patch) = area.patch() else { return };
+        let knobs = self.options.knobs();
+        let hotexit = self.options.hotexit().max(BLACKLIST_TAIL_WARMUP);
+        for source in traces {
+            let Some(exitno) = source.tail.get() else { continue };
+            let index = exitno as usize;
+            let target = if let Some(target) = source.link_poll_target.get()
+                && roots.contains(&target)
+                && let Some(poll) = source.layout.get().and_then(|layout| layout.stop_link_poll)
+            {
+                let from = source.start.wrapping_add(poll);
+                let stub = source.start.addr() + source.exit_stubs + index * crate::target::EXIT_STUB_BYTES;
+                // The poll takes this same exit before the tail overwrites any live values.
+                let Ok(bytes) = jump_patch(from.addr(), stub) else { continue };
+                if patch.write(from.cast_mut(), &bytes).is_err() {
+                    continue;
+                }
+                source.link_poll_target.set(None);
+                source.self_link.set(false);
+                if !knobs.nofast
+                    && knobs.fastmax.is_none_or(|max| u64::from(source.id) <= max)
+                    && crate::compile::fast_eligible(&source.snapshots[index], ExitKind::Guard)
+                {
+                    source.pending_fast.borrow_mut().insert(exitno);
+                }
+                target
+            } else if let Some(slot) = source.fast_slot(exitno)
+                && let Some((target, original)) = slot.loop_link.get()
+                && roots.contains(&target)
+            {
+                if patch.write(slot.tail.get() as *mut u8, &original).is_err() {
+                    continue;
+                }
+                slot.loop_link.set(None);
+                slot.counter.set(hotexit);
+                target
+            } else {
+                continue;
+            };
+            source.tail_unlinked.set(true);
+            source.exit_counts[index].set(0);
+            source.hot_clock[index].set(self.allocated());
+            self.dump_trace(format_args!(
+                "unlink tail {exitno} of trace {} from trace {target}", source.id
+            ));
+        }
     }
 
     /// Whether root `root` still holds its anchor (it is neither retired nor invalidated).
@@ -2481,7 +2537,7 @@ impl Engine {
                 let exitno = exitno as u32;
                 if Self::back_at_anchor(&trace, exitno)
                     && trace.fast_slot(exitno).is_none()
-                    && crate::compile::fast_eligible(snapshot)
+                    && crate::compile::fast_eligible(snapshot, snapshot.kind)
                 {
                     pending.insert(exitno);
                 }
@@ -3954,6 +4010,26 @@ impl Engine {
         Ok(true)
     }
 
+    /// Links a fast tail to another root, remembering its return jump for blacklisting.
+    fn link_loop_tail(&self, source: &Trace, exitno: u32, target: &Trace) -> bool {
+        let Some(slot) = source.fast_slot(exitno) else { return false };
+        let from = slot.tail.get() as usize;
+        let Ok(bytes) = jump_patch(from, target.entry.addr()) else { return false };
+        let mut state = self.state.borrow_mut();
+        let Some(area) = state.mcode.as_mut() else { return false };
+        let Ok(mut patch) = area.patch() else { return false };
+        let original = slot.loop_link.get().map_or_else(
+            // SAFETY: `fast_slot` names a committed block in the current generation.
+            || unsafe { (from as *const [u8; ENTRY_PATCH_BYTES]).read() },
+            |(_, original)| original,
+        );
+        if patch.write(from as *mut u8, &bytes).is_err() {
+            return false;
+        }
+        slot.loop_link.set(Some((target.id, original)));
+        true
+    }
+
     /// Makes the root loop trace `id`, installed without `LOOP` and ending at its own anchor,
     /// a loop: its tail's fast exit block, which writes the state back to the frame, enters
     /// the trace again instead of leaving, so every pass runs the trace's slot loads and
@@ -4144,10 +4220,12 @@ impl Engine {
     /// code and metadata stay until the next flush, and other traces' links still jump into
     /// it until a new root of the anchor adopts them, [`Self::adopt_links`], or its entry is
     /// cut, [`Self::cut_entry`]) and penalises the anchor, so it is re-recorded later; a
-    /// `permanent` retirement, or the [`MAX_RETIRES`]th of an anchor, blacklists it for the
-    /// run.
+    /// `permanent` retirement, or the [`MAX_RETIRES`]th of an anchor, blacklists it and turns
+    /// same-frame tail links into its retired roots back into exits for the run.
     pub(crate) fn retire(&self, trace: &Trace, reason: Abort, permanent: bool) {
         let pc = trace.code.at(trace.anchor);
+        let replacing = reason == crate::introspect::inline_ir::REPLACED
+            || reason == TAIL_TARGET_BLACKLISTED;
         let (entry, retires) = {
             let mut state = self.state.borrow_mut();
             if state
@@ -4164,7 +4242,7 @@ impl Engine {
             if trace.kind == AnchorKind::Stitch && reason == NO_PROGRESS {
                 state.stalled_stitches.insert(pc.addr());
             }
-            let retires = if reason == crate::introspect::inline_ir::REPLACED {
+            let retires = if replacing {
                 0
             } else {
                 let retires = state.retires.entry(pc.addr()).or_insert(0);
@@ -4189,7 +4267,7 @@ impl Engine {
             format_args!("retire trace {}: {}", trace.id, reason.0),
             || Event::Retire { trace: trace.id, reason: reason.0, permanent },
         );
-        if reason == crate::introspect::inline_ir::REPLACED {
+        if replacing {
             if trace.kind == AnchorKind::Stitch {
                 self.arm_stitch(trace.code, trace.anchor);
                 if let Some((left, _)) = self.state.borrow_mut().armed.get_mut(&pc.addr()) {
@@ -4208,6 +4286,7 @@ impl Engine {
             }
             self.park(trace.code, trace.kind, trace.anchor, u16::MAX);
             self.dump_trace(format_args!("blacklist anchor at pc {}", trace.anchor));
+            self.unlink_blacklisted_tails(pc.addr());
             return;
         }
         let start = TraceStart {
@@ -4445,7 +4524,7 @@ impl Engine {
         // The link's wide stores share its poll stub. If one needs to box a big int, the
         // link would have left even without a poll, so the tail exit still counts.
         let link_poll = polled
-            && snapshot.kind == ExitKind::LinkPoll
+            && trace.exit_kind(exitno as usize) == ExitKind::LinkPoll
             && snapshot
                 .entries
                 .iter()
@@ -4457,7 +4536,8 @@ impl Engine {
             && trace.kind == AnchorKind::Loop
             && snapshot.frames.is_empty()
             && snapshot.generators.is_empty()
-            && snapshot.pc == trace.anchor;
+            && snapshot.pc == trace.anchor
+            && !(trace.tail_unlinked.get() && trace.tail.get() == Some(exitno));
         if diverted || loop_poll || link_poll {
             if snapshot.kind != ExitKind::Sync {
                 let code = if trace.tail.get() == Some(exitno) {
@@ -4523,7 +4603,7 @@ impl Engine {
         let fast_zero = fast_count == Some(0);
         let counter = &trace.exit_counts[exitno as usize];
         counter.set(counter.get().saturating_add(1));
-        // The tail of a trace without `LOOP` is its normal way out, never a side exit.
+        // The final snapshot of a trace without `LOOP` has its own exit handling.
         let tail = trace.tail.get() == Some(exitno);
         let root = trace.root();
         // A cold restore that used to be handled entirely in machine code is not a
@@ -4542,7 +4622,7 @@ impl Engine {
             // The interpreter makes the call the trace stopped at: the word after it is a
             // stitch point once the tail is hot (a fast tail counted down to zero, or
             // `hotexit` slow ones; docs/contracts/jit.md §15).
-            let hot_tail = fast_zero || counter.get() >= self.options.hotexit();
+            let hot_tail = fast_zero || counter.get() >= hotexit;
             // The tail of an entry or stitch root at a loop header of its own frame (recorded
             // before that loop had a trace, so not linked to it): once the loop has a trace,
             // the tail's fast exit block, which writes the state back, jumps straight into it
@@ -4566,10 +4646,7 @@ impl Engine {
                 // makes a root cover the links it knows when it installs: its entry checks
                 // them from now on, unless links into this root already rely on its room
                 // (jit.md §14 "Room"); then only a loop that fits its floor is linked.
-                linked = trace.covers(target.link_in())
-                    && self
-                        .link_fast_tail(&trace, exitno, target.entry)
-                        .unwrap_or(false);
+                linked = trace.covers(target.link_in()) && self.link_loop_tail(&trace, exitno, &target);
                 if linked {
                     self.dump_trace(format_args!(
                         "link tail {exitno} of trace {id} to trace {}",
@@ -4583,9 +4660,10 @@ impl Engine {
             let grow_return = trace.returns.get() && !self.options.knobs().noreclink
                 // SAFETY: the exit's BASE is the returning frame, live on the value stack.
                 && !unsafe { Self::site_full(root, trace.code, (trace.code.at(snapshot.pc), snapshot.frames.len()), state.base()) };
+            let grow_tail = loop_tail || trace.tail_unlinked.get();
             let rearm = if grow_return
                 || trace.stitch.get().is_some()
-                || (loop_tail && !linked)
+                || (grow_tail && !linked)
             {
                 RETURN_REARM
             } else {
@@ -4625,8 +4703,8 @@ impl Engine {
             // through to the trace's next stop (deltablue's `inputs()`: 964 k tail exits).
             tail_side = tail_side
                 || (hot_tail
-                    && loop_tail
-                    && snapshot.kind == ExitKind::Guard
+                    && grow_tail
+                    && trace.exit_kind(exitno as usize) == ExitKind::Guard
                     && snapshot.sunk.is_empty()
                     && snapshot.generators.is_empty());
         } else if fast_zero {
@@ -5028,7 +5106,19 @@ impl Engine {
             self.start_side(vm, &trace, exitno, snapshot, resume, (true, event));
         }
         if tail_side {
-            self.start_side(vm, &trace, exitno, snapshot, resume, (false, event));
+            if trace.tail_unlinked.get()
+                && trace.parent.is_none()
+                && trace.kind == AnchorKind::Stitch
+                && !self.options.knobs().noside
+                && !self.flush_pending.get()
+                && self.holds_anchor(&trace)
+            {
+                // Its old sides were recorded to return to the retired loop too.
+                self.retire(&trace, TAIL_TARGET_BLACKLISTED, false);
+                self.cut_entry(&trace);
+            } else {
+                self.start_side(vm, &trace, exitno, snapshot, resume, (false, event));
+            }
         }
         // Tail exits and exhausted side starts keep the budgets chosen above.
         let side_given_up = !tail

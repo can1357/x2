@@ -904,6 +904,11 @@ module.
     declines and retires nothing (`Engine::exit`). A cut entry's exit 0 gets its block at the
     next link. Before, links into a retired root left through slow exits for good (72 k per
     lexer run at a retired `TextStops.textLength` loop, 81 k at an invalidated stitch).
+  - **unlinks same-frame tails** when the anchor is blacklisted (`Engine::unlink_blacklisted_tails`):
+    with no successor to adopt them, a tail that jumped to one of the retired roots exits at
+    the anchor instead. The exit counts in the linking trace and can grow a side trace there
+    after a warm-up count, letting traces on the paths beyond the anchor install first.
+    A hot stitch then records again so its earlier sides do not constrain the new tree.
   Any other retired root keeps running for the links into it until a new root adopts them:
   entered by a jump it has no entering cost, which is what most retirements charge it with.
   `Stats::links_moved` and `links_cut` count both; `--jit-dump=trace` prints `move the links

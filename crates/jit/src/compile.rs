@@ -797,8 +797,8 @@ const fn fast_wide(entry: &crate::trace::RestoreEntry) -> bool {
 /// fits), and whose generator records lie outside inlined frames and belong to no asyncio
 /// task step (ADR 0121: its exits undo the step). [`assemble`] adds where the exit resumes;
 /// the engine asks again for exits back at an anchor its tree no longer holds.
-pub(crate) fn fast_eligible(snapshot: &crate::trace::ExitSnapshot) -> bool {
-    snapshot.kind == ExitKind::Guard
+pub(crate) fn fast_eligible(snapshot: &crate::trace::ExitSnapshot, kind: ExitKind) -> bool {
+    kind == ExitKind::Guard
         && (snapshot.sunk.is_empty()
             || (snapshot.frames.is_empty()
                 && snapshot.generators.iter().all(|generator| {
@@ -910,7 +910,7 @@ fn assemble(
                 // A removed or fused guard can leave a snapshot with no incoming branch.
                 // Keep its numbered stub, not an entire unreachable restore block.
                 assembled.referenced_exits.as_ref().is_none_or(|exits| exits.contains(exitno as u32))
-                    && fast_eligible(snapshot)
+                    && fast_eligible(snapshot, snapshot.kind)
                     && anchor.is_none_or(|(anchor, kind, own_tail)| {
                         // The loop frame's resume pc: inside generator bodies, the outermost
                         // generator's consumer.
@@ -961,6 +961,7 @@ fn assemble(
     };
     let layout = CodeLayout {
         loop_start: assembled.loop_start.map(|at| at.saturating_sub(start)),
+        stop_link_poll: assembled.stop_link_poll.map(|at| at - start),
         data: assembled.data.map(|at| at.saturating_sub(start)),
     };
     let loop_at = assembled.loop_start.map(|at| at - assembled.start);
