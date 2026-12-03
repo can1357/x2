@@ -447,6 +447,11 @@ widened from binary32 (`F32UNPACK`, `CONV f32→flt`) is that value.
   `ATOMIC 0x20` requires `VOLATILE`, width 3 and type `i64`; it reads a naturally aligned
   atomic word with relaxed ordering. `XLOAD` and `XASTORE` atomic addresses are disjoint
   from ordinary IR memory.
+  `GUEST 0x40` marks a runtime switch that no IR store writes and only guest code flips (the
+  heap's allocation-observer flag, set by `tracemalloc.start`): the load is forwarded from an
+  earlier identical one across stores, allocations and helpers, up to the latest `CALLG` or
+  helper with `Effects::PYTHON` (a poll leaves the trace; a collection only queues
+  finalizers), so one elision guard covers the sites after it up to the next such call.
 
 ### 3.5 Bytecode → IR (canonical opcodes, `crates/abi/src/opcodes.rs`)
 
@@ -2902,6 +2907,7 @@ CSE matches opcode, both operands and base type above both operands and a floor:
 | loads | `*STORE NEW* CALLA CALLS CALLG` | — |
 | readonly fields | `NEW* CALLA CALLS CALLG` (not the stores) | — |
 | `XLOAD_READONLY` loads | same as readonly fields | — |
+| `XLOAD_GUEST` loads | forwarded up to `CALLG` or a `CALLS` whose helper runs Python | — |
 | `SLOAD` | `CALLG CALLS` | — |
 | `OBAR` | `NEW* CALLA CALLS CALLG LOOP` | — |
 | `CARG` | `LOOP` | — |

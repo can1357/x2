@@ -807,8 +807,11 @@ pub const XLOAD_READONLY: u16 = 0x08;
 pub const XLOAD_VALUE: u16 = 0x10;
 /// `XLOAD` flag: relaxed read of a naturally aligned atomic `i64`; requires `VOLATILE`.
 pub const XLOAD_ATOMIC: u16 = 0x20;
+/// `XLOAD` flag: a runtime switch only guest code flips (the heap's allocation-observer
+/// flag): reused until a `CALLG` or a helper with `Effects::PYTHON`, whatever is stored.
+pub const XLOAD_GUEST: u16 = 0x40;
 /// All `XLOAD` flags.
-pub const XLOAD_MASK: u16 = 0x3f;
+pub const XLOAD_MASK: u16 = 0x7f;
 
 /// `UNBOX` op2: accept a bool as an int.
 pub const UNBOX_INTS: u16 = 1;

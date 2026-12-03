@@ -42,7 +42,9 @@
 //! Python; the immutable tuple fields and items, `rangeit.step` and a typed array's other view
 //! fields (`jsta.*`, fixed once its base constructor ran) never die;
 //! the thread's fields die at every call and allocation (the trace publishes `th.pc`/`th.base`
-//! there); `th.poll`, `hdr.gc` and volatile `XLOAD`s are never forwarded. `CALLN`, `CALLL`,
+//! there); an `XLOAD_GUEST` switch dies only where guest code runs (`CALLG`, a helper with
+//! `Effects::PYTHON`) and no store writes it; `th.poll`, `hdr.gc` and volatile `XLOAD`s are
+//! never forwarded. `CALLN`, `CALLL`,
 //! `CALLA` and allocations write no memory a trace can read.
 //!
 //! A store that only may write the location does not end the search when a store that does
@@ -65,7 +67,7 @@
 use super::{MemOpt, StoreAction};
 use crate::helpers::{FEED_FLOAT_SUM, FEED_INT_SUM};
 use crate::ir::field::FieldKind;
-use crate::ir::ops::{UNBOX_INTS, XLOAD_READONLY, XLOAD_VALUE, XLOAD_VOLATILE, XLOAD_WIDTH, conv_mode};
+use crate::ir::ops::{UNBOX_INTS, XLOAD_GUEST, XLOAD_READONLY, XLOAD_VALUE, XLOAD_VOLATILE, XLOAD_WIDTH, conv_mode};
 use crate::ir::types::int_payload;
 use crate::ir::{CallInfo, Effects, Field, IrBuf, IrError, IrIns, IrOp, IrRef, IrType};
 
@@ -148,6 +150,9 @@ pub enum Life {
     Thread,
     /// Ordinary mutable memory.
     Mutable,
+    /// A runtime switch (`XLOAD_GUEST`): no IR store writes it and only guest code flips it,
+    /// so it changes at `CALLG` and at helpers with `Effects::PYTHON` alone.
+    Guest,
 }
 
 /// The location `ins` loads (`FLOAD`, `ALOAD`, `ILOAD`, `XLOAD`).
@@ -326,6 +331,8 @@ pub fn lifetime(buf: &IrBuf, ins: IrIns, loc: Loc) -> Life {
         Loc::Raw { .. } => {
             if ins.op() == IrOp::XLOAD && ins.op2 & XLOAD_VOLATILE != 0 {
                 Life::Volatile
+            } else if ins.op() == IrOp::XLOAD && ins.op2 & XLOAD_GUEST != 0 {
+                Life::Guest
             } else if ins.op() == IrOp::XLOAD && ins.op2 & XLOAD_READONLY != 0 {
                 Life::Version
             } else {
@@ -1202,6 +1209,11 @@ fn kills(calls: &[CallInfo], life: Life, ins: IrIns, spared: Effects) -> bool {
         Life::Volatile => true,
         Life::Immutable => false,
         Life::Thread => op.is_call_point(),
+        Life::Guest => match op {
+            IrOp::CALLG => true,
+            IrOp::CALLS => effects(calls, ins.op2).contains(Effects::PYTHON),
+            _ => false,
+        },
         Life::Version | Life::Mutable => match op {
             IrOp::CALLG => true,
             op if op.is_atomic() => !spared.contains(Effects::STORE_BUFFER),
@@ -1440,7 +1452,7 @@ pub fn alias_blockers(buf: &IrBuf, calls: &[CallInfo], ins: IrIns) -> Vec<(IrRef
         return pairs;
     };
     let life = lifetime(buf, ins, loc);
-    if life == Life::Volatile {
+    if matches!(life, Life::Volatile | Life::Guest) {
         return pairs;
     }
     let spared = spared_by(buf, loc);
@@ -1518,6 +1530,7 @@ impl Events {
             return events;
         }
         let stores: &[IrOp] = match loc {
+            _ if life == Life::Guest => &[],
             Loc::Field { obj, field } if field.readonly()
                 && !(matches!(field, Field::StrLength | Field::StrState) && buf.op(obj) == IrOp::NEWSTRJOIN
                     && objects::string::inline_join_variable(buf.ins(obj).op2)) => &[IrOp::XSTORE],
@@ -1529,7 +1542,7 @@ impl Events {
         let calls: &[IrOp] = match life {
             Life::Immutable | Life::Volatile => &[],
             Life::Thread => CALL_POINTS,
-            Life::Version | Life::Mutable => WRITING_CALLS,
+            Life::Version | Life::Mutable | Life::Guest => WRITING_CALLS,
         };
         let lrev: &[IrOp] = if list_item_memory(buf, loc) { &[IrOp::LREV] } else { &[] };
         let atomics = if matches!(life, Life::Version | Life::Mutable) && buffer_memory(buf, loc) {

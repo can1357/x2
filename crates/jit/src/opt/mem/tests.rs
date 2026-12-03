@@ -768,6 +768,30 @@ fn a_fresh_function_has_its_code_and_its_parents_globals() {
 }
 
 #[test]
+fn the_observer_switch_is_reused_until_guest_code_runs() {
+    // `XLOAD flag #GUEST`: stores, allocations and helpers that run no Python between two
+    // elision sites leave the switch alone, so the second site reuses the first load (and
+    // CSE drops its guard); a helper that runs Python and `CALLG` end the reuse.
+    let mut t = T::new();
+    let flag = t.buf.kptr(0x9000).expect("room");
+    let guest = crate::ir::ops::XLOAD_GUEST;
+    let first = t.emit(IrOp::XLOAD, IrType::U8, flag, guest);
+    let five = t.kint(5);
+    let unknown = t.emit(IrOp::XLOAD, IrType::PTR, flag, 3);
+    assert_eq!(t.store(IrOp::XSTORE, unknown, five), StoreAction::Emit);
+    t.emit(IrOp::NEWTUPLE, IrType::TUPLE.guarded(), IrRef(2), 0);
+    t.call(IrOp::CALLA, IrType::VAL, five, 2);
+    t.call(IrOp::CALLS, IrType::NIL, five, 0);
+    assert_eq!(t.load(IrOp::XLOAD, IrType::U8, flag, guest), Some(first));
+    t.call(IrOp::CALLS, IrType::VAL, five, 3);
+    assert_eq!(t.load(IrOp::XLOAD, IrType::U8, flag, guest), None);
+    let second = t.emit(IrOp::XLOAD, IrType::U8, flag, guest);
+    assert_eq!(t.load(IrOp::XLOAD, IrType::U8, flag, guest), Some(second));
+    t.emit(IrOp::CALLG, IrType::NIL, IrRef(0), 0);
+    assert_eq!(t.load(IrOp::XLOAD, IrType::U8, flag, guest), None);
+}
+
+#[test]
 fn dict_entries_are_their_own_alias_class() {
     // The inline probe's shape: key at `2b + 0`, value at `2b + 1` of `dict.entries`.
     let mut t = T::new();

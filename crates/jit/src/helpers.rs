@@ -4928,13 +4928,15 @@ pub fn guard_unobserved_allocs(rec: &mut Recorder) -> RecResult<()> {
     // (and thus its heap) stays at its final address for every trace compiled against it.
     let rt = unsafe { Rt::from_thread_ref(rec.st().th) };
     let address = ir_ok(rec.ir().kptr(rt.heap().alloc_observed_addr() as u64))?;
-    // A Python call or poll may install an observer inside this trace. Every elision site
-    // needs its own load, including on later trips round a compiled loop.
+    // Only guest code installs an observer (`tracemalloc.start`), and inside a trace guest
+    // code runs at `CALLG` and helpers with `Effects::PYTHON` alone (a poll leaves the trace,
+    // a collection queues finalizers for the next poll): `XLOAD_GUEST` lets the load, and so
+    // the guard, of an elision site cover the following sites up to the next such call.
     let active = rec.emit(
         IrOp::XLOAD,
         IrType::U8,
         address.0,
-        crate::ir::ops::XLOAD_VOLATILE,
+        crate::ir::ops::XLOAD_GUEST,
     )?;
     let zero = ir_ok(rec.ir().k32(IrType::U8, 0))?;
     rec.guard(IrOp::EQ, active, zero)

@@ -2996,7 +2996,7 @@ fn stable_join_reductions_sink_without_reusing_a_python_string() {
             ir.inst_refs()
                 .any(|r| ir.op(r) == IrOp::NEWSTR && jit::ir::sunk::is_sunk(ir, r))
                 && ir.inst_refs().any(|r| {
-                    ir.op(r) == IrOp::XLOAD && ir.ins(r).op2 == jit::ir::ops::XLOAD_VOLATILE
+                    ir.op(r) == IrOp::XLOAD && ir.ins(r).op2 == jit::ir::ops::XLOAD_GUEST
                 })
                 && uses_helper(jit::helpers::LIST_ITEMS_MATCH)
                 && !uses_helper(jit::helpers::STR_SPLIT_COUNT)
@@ -3578,7 +3578,7 @@ fn keyword_and_star_calls_bind_at_recording() {
     let cases: [(&str, i64, &[&str]); 5] = [
         ("kw_only_calls", 21_100, &[]),
         // The private **kwargs pack can disappear, but its volatile observer check cannot.
-        ("star_param_calls", 15_550, &["XLOAD", "#0x4"]),
+        ("star_param_calls", 15_550, &["XLOAD", "#0x40"]),
         ("bound_kw_calls", 35_350, &["method.self"]),
         ("star_calls", 16_450, &["call:list_extend"]),
         ("dict_star_calls", 16_450, &["call:dict_merge_str", "call:dict_lookup"]),
