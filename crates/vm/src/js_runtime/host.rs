@@ -267,7 +267,7 @@ pub(crate) struct JsHost {
     microtasks: RefCell<VecDeque<ScheduledJob>>,
     immediates: RefCell<VecDeque<ScheduledJob>>,
     timers: RefCell<BinaryHeap<TimerEntry>>,
-    /// Active timeouts by id (numeric `clearTimeout`).
+    /// The active timeouts kept by id for a numeric `clearTimeout` ([`BY_ID`]).
     ids: RefCell<HashMap<i64, Value, BuildHasherDefault<IdHasher>>>,
     /// Promises rejected without a handler, reported at the end of the checkpoint.
     unhandled: RefCell<VecDeque<Value>>,
@@ -1590,6 +1590,10 @@ const REFED: i64 = 1 << 1;
 const ACTIVE: i64 = 1 << 2;
 const IMMEDIATE: i64 = 1 << 3;
 const CLEARED: i64 = 1 << 4;
+/// A timeout the host keeps by id while it is active (`JsHost::ids`): its id was read as a
+/// number, or it repeats (an interval is active with no heap entry while its callback runs).
+/// Any other active timeout is found by its heap entry ([`active_by_id`]).
+const BY_ID: i64 = 1 << 5;
 
 const fn small(value: i64) -> Value {
     Value::int(value).expect("small ints are immediate")
@@ -1653,7 +1657,7 @@ fn activate(rt: &Rt, hv: Value, handle: Value) {
     if f & REFED != 0 {
         h.refs.set(h.refs.get() + 1);
     }
-    if f & IMMEDIATE == 0 {
+    if f & BY_ID != 0 {
         h.ids.borrow_mut().insert(int_field(rt, handle, H_ID), handle);
         barrier(rt, hv);
     }
@@ -1671,9 +1675,24 @@ fn deactivate(rt: &Rt, hv: Value, handle: Value) {
         h.refs.set(h.refs.get().saturating_sub(1));
     }
     if f & IMMEDIATE == 0 {
-        h.ids.borrow_mut().remove(&int_field(rt, handle, H_ID));
+        if f & BY_ID != 0 {
+            h.ids.borrow_mut().remove(&int_field(rt, handle, H_ID));
+        }
         h.stale.set(h.stale.get() + 1);
     }
+}
+
+/// The active timeout of host `h` with id `id`: one kept by id, else the one a live heap
+/// entry schedules (every active timeout without [`BY_ID`] has one).
+fn active_by_id(rt: &Rt, h: &JsHost, id: i64) -> Option<Value> {
+    if let Some(&handle) = h.ids.borrow().get(&id) {
+        return Some(handle);
+    }
+    h.timers
+        .borrow()
+        .iter()
+        .find(|entry| live(rt, entry) && int_field(rt, entry.handle, H_ID) == id)
+        .map(|entry| entry.handle)
 }
 
 /// Drops stale heap entries once they are most of the heap.
@@ -1730,7 +1749,7 @@ fn new_handle(vm: &mut VmThread, key: &'static TypeKey, callback: Value, args: &
 
 /// `setTimeout`/`setInterval`/`callLater`: a `Timeout` firing after `delay` ms.
 fn new_timer(vm: &mut VmThread, callback: Value, delay: f64, repeat: bool, args: &[Value]) -> PyResult<Value> {
-    let (hv, handle) = new_handle(vm, &JS_TIMEOUT_TYPE, callback, args, delay, if repeat { REPEAT } else { 0 })?;
+    let (hv, handle) = new_handle(vm, &JS_TIMEOUT_TYPE, callback, args, delay, if repeat { REPEAT | BY_ID } else { 0 })?;
     let deadline = Instant::now() + delay_of(&vm.rt, handle);
     schedule_timer(vm, hv, handle, deadline)?;
     Ok(handle)
@@ -2543,8 +2562,7 @@ fn clear_timer(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if let Some(id) = id
         && let Some(hv) = existing(vm)
     {
-        let handle = host_ref(&hv).ids.borrow().get(&id).copied();
-        if let Some(handle) = handle {
+        if let Some(handle) = active_by_id(&vm.rt, host_ref(&hv), id) {
             clear_handle(&vm.rt, handle);
         }
     }
@@ -2752,6 +2770,17 @@ fn handle_destroyed(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 /// `valueOf()`, and `[Symbol.toPrimitive](hint)` whatever the hint: the id.
 fn handle_value_of(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
+    // From now on the host keeps the timeout by its id, for `clearTimeout(id)`.
+    let f = flags(rt, this);
+    if f & (BY_ID | IMMEDIATE) == 0 {
+        set_flags(rt, this, f | BY_ID);
+        if f & ACTIVE != 0
+            && let Some(hv) = handle_host(rt, this)
+        {
+            host_ref(&hv).ids.borrow_mut().insert(int_field(rt, this, H_ID), this);
+            barrier(rt, hv);
+        }
+    }
     Ok(instance::field(rt, this, H_ID))
 }
 
