@@ -34,6 +34,9 @@ use crate::state::VmThread;
 
 /// The storage field of `Map`/`Set`.
 pub(super) const STORAGE: u32 = 0;
+/// The trailing fields of an exact `Map` or `Set`: the storage, then the dict of own
+/// properties that `native_expando::new_type` appends.
+const COLLECTION_FIELDS: usize = 2;
 
 /// The internal type of a `Map`/`Set`'s table.
 static TABLE_TYPE: TypeKey = TypeKey::new("js.CollectionTable");
@@ -295,7 +298,14 @@ pub fn empty_collection_plan(rt: &Rt, ctor: Value) -> Option<(Gc<Type>, Value, V
 /// # Safety
 /// `class` comes from the live `empty_collection_plan`, with its guards intact.
 pub unsafe fn trace_empty_collection(rt: &mut Rt, class: Gc<Type>) -> PyResult<Value> {
-    instance::new(rt, class)
+    new_collection(rt, class)
+}
+
+/// A new instance of the `Map` or `Set` class `class` or of a subclass: an exact class's own
+/// instance as one sized allocation.
+#[inline]
+fn new_collection(rt: &mut Rt, class: Gc<Type>) -> PyResult<Value> {
+    instance::new_fixed::<COLLECTION_FIELDS>(rt, class)
 }
 
 /// The class and whether it is `Map` when `new ctor(items)` constructs the builtin `Map` or
@@ -348,7 +358,7 @@ pub(super) fn quiet_class(rt: &Rt, ctor: Value, args: &[Value]) -> Option<(Gc<Ty
 pub(super) fn construct_quiet(rt: &mut Rt, class: Gc<Type>, map: bool, args: &[Value]) -> PyResult<Value> {
     let iterable = args.first().copied().unwrap_or(Value::UNDEFINED);
     abi::rooted(rt, 1, |rt, roots| {
-        let object = instance::new(rt, class)?;
+        let object = new_collection(rt, class)?;
         roots.set(0, object);
         match Gc::<List>::exact(iterable) {
             // The accepted array's own elements, in order: what its pristine iterator gives.
@@ -389,7 +399,7 @@ fn collection_new(rt: &mut Rt, _this: Value, args: &[Value], _kwnames: Value) ->
         .copied()
         .and_then(Gc::<Type>::downcast)
         .ok_or_else(|| type_error(rt, "expected a class as first argument to __new__"))?;
-    instance::new(rt, cls)
+    new_collection(rt, cls)
 }
 
 pub(super) static MAP_METHODS: &[MethodDef] = &[
