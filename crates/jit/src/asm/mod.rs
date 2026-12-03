@@ -17,7 +17,7 @@
 //!
 //! **Registers and slots** live in each instruction's `prev` while assembling
 //! (`IrBuf::assembled` is set first): `r` (low byte) is the register or `RID_NONE`, `s` (high
-//! byte) the spill slot (1..=255, 8 bytes each at `sp + 8*s`). Hints live beside the IR.
+//! bits) the spill slot (1..=511, 8 bytes each at `sp + 8*s`). Hints live beside the IR.
 //! `RENAME`s emitted during assembly are appended after the trace's instructions.
 //!
 //! **Exits.** The exit number of a guard is the number of the snapshot in effect at it; the
@@ -178,11 +178,11 @@ pub trait Backend: Sized {
     /// Loads the constant `k` (its register contents, `IrBuf::const_raw`) into `dst`.
     fn remat(cx: &mut Asm<'_, Self>, dst: Reg, k: IrRef);
     /// Loads spill slot `slot` into `dst`.
-    fn spill_load(cx: &mut Asm<'_, Self>, dst: Reg, slot: u8);
+    fn spill_load(cx: &mut Asm<'_, Self>, dst: Reg, slot: u16);
     /// Stores `src` into spill slot `slot`.
-    fn spill_store(cx: &mut Asm<'_, Self>, src: Reg, slot: u8);
+    fn spill_store(cx: &mut Asm<'_, Self>, src: Reg, slot: u16);
     /// Copies spill slot `from` to spill slot `to` (raw 64 bits).
-    fn spill_copy(cx: &mut Asm<'_, Self>, to: u8, from: u8);
+    fn spill_copy(cx: &mut Asm<'_, Self>, to: u16, from: u16);
     /// Calls the C function at `addr` (arguments are set up above the call by the core).
     fn call(cx: &mut Asm<'_, Self>, addr: usize) -> Result<(), AsmError>;
     /// Puts the `Value` bits of `r` (boxed by its IR type, jit-ir.md §2) into the general
@@ -223,7 +223,7 @@ pub trait Backend: Sized {
     -> Result<(), AsmError>;
     /// Sets the registers `regs` and the spill slots `slots` to zero (dead roots before a
     /// call that may collect, [`Asm::clear_dead_roots`]).
-    fn clear_roots(cx: &mut Asm<'_, Self>, regs: RegSet, slots: &[u8]);
+    fn clear_roots(cx: &mut Asm<'_, Self>, regs: RegSet, slots: &[u16]);
     /// The trace head, executed first: a side trace (`cx.parent`) stores the parent exit's
     /// values into the frame.
     fn head(cx: &mut Asm<'_, Self>) -> Result<(), AsmError>;
@@ -495,10 +495,10 @@ pub struct Asm<'a, B: Backend> {
     /// lowest instruction at or after which the slot is known to hold nothing live (the
     /// definition, lowered by every clearing before a call since). A value whose last use is
     /// below the floor may take the slot ([`Self::spill_slot`]).
-    pub(crate) free_spills: Vec<(u8, u16)>,
+    pub(crate) free_spills: Vec<(u16, u16)>,
     /// Every clearing of a spill slot before a call: the slot and the call's instruction
     /// ([`Self::check_spills`]).
-    pub(crate) cleared_spills: Vec<(u8, u16)>,
+    pub(crate) cleared_spills: Vec<(u16, u16)>,
     /// Registers allocations must not take (argument registers of a call still to be set).
     pub(crate) excluded: RegSet,
     /// The instruction being assembled.
@@ -1422,8 +1422,8 @@ struct Tables {
     snaprefs: Vec<IrRef>,
     clobbers: Vec<IrRef>,
     runtime_calls: Vec<IrRef>,
-    free_spills: Vec<(u8, u16)>,
-    cleared_spills: Vec<(u8, u16)>,
+    free_spills: Vec<(u16, u16)>,
+    cleared_spills: Vec<(u16, u16)>,
     nan_boxed: Vec<IrRef>,
 }
 
@@ -1704,7 +1704,7 @@ impl<B: Backend> Asm<'_, B> {
     fn check_spills(&self) -> Result<(), AsmError> {
         // `(slot, definition, last use)` of every spilled value. A `PHI` shares its slot
         // with its right operand, which stands for both.
-        let mut lives: Vec<(u8, u16, u16)> = self
+        let mut lives: Vec<(u16, u16, u16)> = self
             .ir
             .inst_refs()
             .filter(|r| *r < self.orignins)
@@ -2107,7 +2107,7 @@ impl<B: Backend> Asm<'_, B> {
     }
 
     /// Reserves the dead-root clears at this instruction for an out-of-line call.
-    pub(crate) fn dead_roots(&mut self) -> (RegSet, Vec<u8>) {
+    pub(crate) fn dead_roots(&mut self) -> (RegSet, Vec<u16>) {
         if no_clear() {
             return (RegSet::EMPTY, Vec::new());
         }
@@ -2121,14 +2121,13 @@ impl<B: Backend> Asm<'_, B> {
         } else {
             B::GPR.minus(B::SCRATCH).intersect(self.free)
         };
-        let mut open = [false; 256];
+        let mut open = [false; MAX_SPILL as usize + 1];
         let mut r = IrRef::FIRST;
         while r < self.curins {
             open[usize::from(self.spill(r))] = true;
             r = IrRef(r.0 + 1);
         }
-        let slots: Vec<u8> = (1..self.next_spill)
-            .filter_map(|slot| u8::try_from(slot).ok())
+        let slots: Vec<u16> = (1..self.next_spill)
             .filter(|slot| !open[usize::from(*slot)])
             .collect();
         // A free slot cleared here holds nothing live from this call on: a value that lives
@@ -2159,8 +2158,7 @@ impl<B: Backend> Asm<'_, B> {
         if no_clear() {
             return;
         }
-        let slots: Vec<u8> = (self.next_spill..parent.spill_top)
-            .filter_map(|slot| u8::try_from(slot).ok())
+        let slots: Vec<u16> = (self.next_spill..parent.spill_top)
             .collect();
         if !slots.is_empty() {
             B::clear_roots(self, RegSet::EMPTY, &slots);

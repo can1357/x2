@@ -1031,7 +1031,7 @@ impl IrBuf {
     /// Register and spill slot of `r` at exit `snapno` after assembly: `RENAME`s of `r` whose
     /// snapshot is at or below `snapno` override the register; the one with the highest
     /// snapshot number wins (LuaJIT `snap_renameref`, lj_snap.c:398-406).
-    pub fn regsp(&self, snapno: u32, r: IrRef) -> (u8, u8) {
+    pub fn regsp(&self, snapno: u32, r: IrRef) -> (u8, u16) {
         let ins = self.ins(r);
         let Some(first) = self.first_rename else {
             return (ins.r(), ins.s());

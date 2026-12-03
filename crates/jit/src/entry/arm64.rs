@@ -2,7 +2,7 @@
 //! §7.4, §7.5).
 //!
 //! Entry frame, from the caller's sp `E` down: x29/x30 and x19–x28 at `E-96..E`, d8–d15 at
-//! `E-160..E-96`, the spill area at `S = E-2208 .. E-160`. The exit stub block of a trace
+//! `E-160..E-96`, the spill area ([`super::SPILL_BYTES`]) at `S .. E-160`. The exit stub block of a trace
 //! (`common: str lr, [sp]` + call of the handler, then the words `trace_id`, `nexits`, then
 //! one `bl common` per exit) arrives with lr = the address of `trace_id` and `[S]` = the
 //! address of stub `k` plus 4, so `k = ([S] - (lr + 12)) / 4`. The handler's
@@ -37,10 +37,11 @@ pub unsafe extern "C" fn x2_jit_enter(
         "stp d10, d11, [sp, #16]",
         "stp d12, d13, [sp, #32]",
         "stp d14, d15, [sp, #48]",
-        "sub sp, sp, #2048",
+        "sub sp, sp, #{spill}",
         "mov x19, x1",
         "mov x20, x0",
         "br x2",
+        spill = const super::SPILL_BYTES,
     )
 }
 
@@ -78,7 +79,7 @@ pub unsafe extern "C" fn x2_jit_enter_direct() {
         "stp d10, d11, [sp, #16]",
         "stp d12, d13, [sp, #32]",
         "stp d14, d15, [sp, #48]",
-        "sub sp, sp, #2048",
+        "sub sp, sp, #{spill}",
         "ldr w16, [x27]",
         "add w16, w16, #1",
         "str w16, [x27]",
@@ -97,6 +98,7 @@ pub unsafe extern "C" fn x2_jit_enter_direct() {
         running = const core::mem::offset_of!(vm::jit_api::EntrySlot, running),
         mcode = const core::mem::offset_of!(vm::jit_api::EntrySlot, mcode),
         resume = sym vm::jit_api::jit_resume,
+        spill = const super::SPILL_BYTES,
     )
 }
 
@@ -149,7 +151,8 @@ pub unsafe extern "C" fn x2_jit_exit_handler() {
         "lsr x3, x3, #2",
         "bl {exit}",
         "cbnz x1, 2f",
-        "add sp, sp, #2560",
+        "add sp, sp, #512",
+        "add sp, sp, #{spill}",
         "ldp d10, d11, [sp, #16]",
         "ldp d12, d13, [sp, #32]",
         "ldp d14, d15, [sp, #48]",
@@ -168,6 +171,7 @@ pub unsafe extern "C" fn x2_jit_exit_handler() {
         "br x1",
         base = const core::mem::offset_of!(Thread, base),
         exit = sym crate::exit::x2_jit_exit,
+        spill = const super::SPILL_BYTES,
     )
 }
 
@@ -260,7 +264,8 @@ pub unsafe extern "C" fn x2_jit_unsink_handler() {
         "add sp, sp, #512",
         "ret",
         "3:",
-        "add sp, sp, #2560",
+        "add sp, sp, #512",
+        "add sp, sp, #{spill}",
         "ldp d10, d11, [sp, #16]",
         "ldp d12, d13, [sp, #32]",
         "ldp d14, d15, [sp, #48]",
@@ -273,10 +278,11 @@ pub unsafe extern "C" fn x2_jit_unsink_handler() {
         "ldp x29, x30, [sp], #96",
         "ret",
         unsink = sym crate::exit::x2_jit_unsink,
+        spill = const super::SPILL_BYTES,
     )
 }
 
 const _: () = assert!(
-    super::SPILL_BYTES == 2048,
-    "the trampoline reserves 2048 bytes"
+    super::SPILL_BYTES % 4096 == 0 && super::SPILL_BYTES <= 4095 << 12,
+    "the trampoline reserves the spill area with one shifted immediate"
 );

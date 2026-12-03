@@ -487,13 +487,13 @@ grow) flushes every trace and retries once.
 ### 10.4 Entry and exit
 
 `x2_jit_enter(th, base, mcode, kbase) -> u64` (naked, per ISA) saves the callee-saved
-registers with a frame-pointer chain, reserves 2048 bytes of spill (256 slots, slot 0 for
+registers with a frame-pointer chain, reserves 4096 bytes of spill (512 slots, slot 0 for
 the arm64 stubs), pins BASE (x19 / rbx) and TH (x20 / r12) and branches to the trace.
 `x2_jit_exit_handler` stores all registers into an `ExitState` (512 bytes, jit-ir.md §7.3)
 below the spill area, decodes `(trace_id, exit)` from the stub (§7.4), calls
 `exit::x2_jit_exit(th, &state, id, exit)`, and either resumes a poll at the guarded trace
 entry in the same native frame or finds the entry frame by sp arithmetic
-(spill base + 2048: nested entries need no saved-sp stack) and returns the exit word from
+(spill base + 4096: nested entries need no saved-sp stack) and returns the exit word from
 `x2_jit_enter`.
 
 `x2_jit_exit` restores exit `k`'s `ExitSnapshot` (Guard, LinkPoll, Raise) or nothing (Sync): each

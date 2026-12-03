@@ -74,7 +74,7 @@ const STEP_CALL: usize = 0;
 /// The call-table id of the write barrier.
 const BARRIER_CALL: usize = 1;
 /// The nonnegative slot offsets `stp` reaches (signed 7-bit offsets scaled by 8).
-const STP_SLOTS: u8 = 64;
+const STP_SLOTS: u16 = 64;
 
 /// The emitter and state of one arm64 assembly.
 pub struct Arm64<'a> {
@@ -811,7 +811,7 @@ impl Backend for Arm64<'_> {
         Ok(true)
     }
 
-    fn spill_load(cx: &mut Asm<'_, Self>, dst: Reg, slot: u8) {
+    fn spill_load(cx: &mut Asm<'_, Self>, dst: Reg, slot: u16) {
         let at = Addr::Scaled(Gpr::SP, 8 * i64::from(slot));
         if dst >= 32 {
             cx.be.emit_quietly(enc::ldst_fp(FpMem::Ldr, fpr(dst), at));
@@ -820,7 +820,7 @@ impl Backend for Arm64<'_> {
         }
     }
 
-    fn spill_store(cx: &mut Asm<'_, Self>, src: Reg, slot: u8) {
+    fn spill_store(cx: &mut Asm<'_, Self>, src: Reg, slot: u16) {
         let at = Addr::Scaled(Gpr::SP, 8 * i64::from(slot));
         if src >= 32 {
             cx.be.emit_quietly(enc::ldst_fp(FpMem::Str, fpr(src), at));
@@ -829,7 +829,7 @@ impl Backend for Arm64<'_> {
         }
     }
 
-    fn spill_copy(cx: &mut Asm<'_, Self>, to: u8, from: u8) {
+    fn spill_copy(cx: &mut Asm<'_, Self>, to: u16, from: u16) {
         let store = Addr::Scaled(Gpr::SP, 8 * i64::from(to));
         let load = Addr::Scaled(Gpr::SP, 8 * i64::from(from));
         cx.be.emit_quietly(enc::ldst(IntMem::StrX, TMP, store));
@@ -926,7 +926,7 @@ impl Backend for Arm64<'_> {
         downrec(cx, snapno, link)
     }
 
-    fn clear_roots(cx: &mut Asm<'_, Self>, regs: RegSet, slots: &[u8]) {
+    fn clear_roots(cx: &mut Asm<'_, Self>, regs: RegSet, slots: &[u16]) {
         clear_roots(&mut cx.be, regs, slots);
     }
 
@@ -4193,7 +4193,7 @@ fn c_result(cx: &mut Cx<'_, '_>, conv: RetAbi) -> Result<(), AsmError> {
 }
 
 /// Clears dead registers and native stack roots before a collecting call.
-fn clear_roots(be: &mut Arm64<'_>, regs: RegSet, slots: &[u8]) {
+fn clear_roots(be: &mut Arm64<'_>, regs: RegSet, slots: &[u16]) {
     for reg in regs.iter() {
         be.emit_quietly(enc::mov(Width::X, gpr(reg), Gpr::ZR));
     }
@@ -4201,7 +4201,7 @@ fn clear_roots(be: &mut Arm64<'_>, regs: RegSet, slots: &[u8]) {
     while let Some((&slot, tail)) = rest.split_first() {
         // Adjacent slots pair up in one `stp xzr, xzr` while its offset reaches them.
         if let Some((&next, after)) = tail.split_first()
-            && u16::from(next) == u16::from(slot) + 1
+            && next == slot + 1
             && slot < STP_SLOTS
         {
             let pair = PairAddr::Offset(Gpr::SP, 8 * i64::from(slot));
@@ -4643,7 +4643,7 @@ struct ColdFunc {
     live_at_site: RegSet,
     in_loop: bool,
     clear_regs: RegSet,
-    clear_slots: Vec<u8>,
+    clear_slots: Vec<u16>,
     pc: u64,
     helper: usize,
     /// The fast path's branches straight to the call.
@@ -4896,7 +4896,7 @@ struct ColdAlloc {
     live_at_site: RegSet,
     in_loop: bool,
     clear_regs: RegSet,
-    clear_slots: Vec<u8>,
+    clear_slots: Vec<u16>,
     pc: u64,
     helper: usize,
     args: (Option<u64>, Option<u64>),
@@ -5691,7 +5691,7 @@ fn fast_epilogue(e: &mut Emitter<'_>) -> Result<(), AsmError> {
         let pair = PairAddr::Offset(sp, offset);
         put(e, enc::ldst_pair_fp(FpMem::Ldr, fpr(n), fpr(n + 1), pair))?;
     }
-    put(e, enc::add_imm(AddSub::Add, Width::X, sp, sp, 2048, false))
+    put(e, enc::add_imm_any(AddSub::Add, Width::X, sp, sp, crate::entry::SPILL_BYTES as u64))
 }
 
 /// One fast exit block (emitted backwards): see [`fast_exit`]. `stub` is the exit's stub,

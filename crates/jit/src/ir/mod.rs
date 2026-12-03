@@ -74,6 +74,20 @@ pub const RID_SINK: u8 = 0x81;
 /// `r` value: a sunk allocation materialised by exits.
 pub const RID_SUNK: u8 = 0x82;
 
+/// The highest spill slot of a trace (slot 0 belongs to the exit stubs): what the 9 bits
+/// beside the register in an assembled instruction hold, and the entry frame's spill area
+/// (`entry::SPILL_SLOTS`).
+pub const MAX_SPILL: u16 = 511;
+/// The register's bits in an assembled instruction's `prev`.
+const REG_MASK: u16 = 0x7f;
+/// Where the spill slot starts in an assembled instruction's `prev`.
+const SPILL_SHIFT: u32 = 7;
+
+/// The 7 bits that keep the register `r` (0-63) or a `RID_*` marker (`0x80 + n`, `n` < 64).
+const fn reg_bits(r: u8) -> u16 {
+    (if r & 0x80 == 0 { r } else { 0x40 | (r & 0x3f) }) as u16
+}
+
 /// One IR instruction or constant slot: 64 bits (jit-ir.md §1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(C)]
@@ -135,18 +149,34 @@ impl IrIns {
     }
 
     /// The register assigned by the assembler (`RID_*` markers included).
+    ///
+    /// After assembly `prev` holds the register in its low 7 bits (0-63, or a marker `0x80 +
+    /// n` kept as `0x40 + n`) and the spill slot in the 9 above ([`MAX_SPILL`]).
     pub const fn r(self) -> u8 {
-        self.prev as u8
+        let raw = (self.prev & REG_MASK) as u8;
+        if raw & 0x40 == 0 { raw } else { 0x80 | (raw & 0x3f) }
     }
 
     /// The spill slot assigned by the assembler (0 = none).
-    pub const fn s(self) -> u8 {
-        (self.prev >> 8) as u8
+    pub const fn s(self) -> u16 {
+        self.prev >> SPILL_SHIFT
     }
 
     /// Stores the register and spill slot (after assembly).
-    pub const fn set_regsp(&mut self, r: u8, s: u8) {
-        self.prev = r as u16 | ((s as u16) << 8);
+    pub const fn set_regsp(&mut self, r: u8, s: u16) {
+        debug_assert!(s <= MAX_SPILL);
+        self.prev = reg_bits(r) | (s << SPILL_SHIFT);
+    }
+
+    /// Stores the register, keeping the spill slot.
+    pub const fn set_r(&mut self, r: u8) {
+        self.prev = (self.prev & !REG_MASK) | reg_bits(r);
+    }
+
+    /// Stores the spill slot, keeping the register.
+    pub const fn set_s(&mut self, s: u16) {
+        debug_assert!(s <= MAX_SPILL);
+        self.prev = (self.prev & REG_MASK) | (s << SPILL_SHIFT);
     }
 
     /// Operand 1 as a reference.

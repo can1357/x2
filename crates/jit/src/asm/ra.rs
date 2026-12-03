@@ -20,8 +20,7 @@ use crate::ir::{IrOp, IrRef, IrType, RID_NONE};
 /// 0x80 and above are the `RID_*` markers.
 pub type Reg = u8;
 
-/// The highest spill slot (slot 0 belongs to the exit stubs).
-pub const MAX_SPILL: u8 = 255;
+pub use crate::ir::MAX_SPILL;
 
 /// True when `reg` names a register rather than a `RID_*` marker.
 pub const fn has_reg(reg: Reg) -> bool {
@@ -144,7 +143,7 @@ impl<B: Backend> Asm<'_, B> {
     }
 
     /// The spill slot of `r` (0 when it has none).
-    pub fn spill(&self, r: IrRef) -> u8 {
+    pub fn spill(&self, r: IrRef) -> u16 {
         self.ir.ins(r).s()
     }
 
@@ -170,17 +169,17 @@ impl<B: Backend> Asm<'_, B> {
             self.note_use(r);
         }
         if let Some(ins) = self.ir.ins_mut(r) {
-            ins.prev = (ins.prev & 0xff00) | u16::from(reg);
+            ins.set_r(reg);
         }
     }
 
     /// Sets the spill slot of `r`.
-    pub(crate) fn set_spill(&mut self, r: IrRef, slot: u8) {
+    pub(crate) fn set_spill(&mut self, r: IrRef, slot: u16) {
         if slot != 0 {
             self.note_use(r);
         }
         if let Some(ins) = self.ir.ins_mut(r) {
-            ins.prev = (ins.prev & 0x00ff) | (u16::from(slot) << 8);
+            ins.set_s(slot);
         }
     }
 
@@ -251,7 +250,7 @@ impl<B: Backend> Asm<'_, B> {
     }
 
     /// The spill slot of `r`, allocating one if it has none (LuaJIT `ra_spill`).
-    pub fn spill_slot(&mut self, r: IrRef) -> Result<u8, AsmError> {
+    pub fn spill_slot(&mut self, r: IrRef) -> Result<u16, AsmError> {
         let slot = self.spill(r);
         if slot != 0 {
             return Ok(slot);
@@ -261,9 +260,10 @@ impl<B: Backend> Asm<'_, B> {
             self.set_spill(r, slot);
             return Ok(slot);
         }
-        let Ok(slot) = u8::try_from(self.next_spill) else {
+        let slot = self.next_spill;
+        if slot > MAX_SPILL {
             return Err(AsmError::SpillOverflow);
-        };
+        }
         self.next_spill += 1;
         self.set_spill(r, slot);
         Ok(slot)
@@ -279,7 +279,7 @@ impl<B: Backend> Asm<'_, B> {
     /// their lives are disjoint. A loop invariant used in the body lives around the whole
     /// loop, whatever its last use in the listing: it never takes a recycled slot; nor does a
     /// `PHI`, whose operands are met at the loop's end.
-    fn recycled_spill(&mut self, r: IrRef) -> Option<u8> {
+    fn recycled_spill(&mut self, r: IrRef) -> Option<u16> {
         if self.free_spills.is_empty() || r.is_const() || self.ir.op(r) == IrOp::PHI {
             return None;
         }

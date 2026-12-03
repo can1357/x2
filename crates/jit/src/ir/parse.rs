@@ -150,8 +150,13 @@ fn split_regsp<'a, 'b>(buf: &IrBuf, tokens: &'a [&'b str]) -> Res<(&'a [&'b str]
         let (r, s) = annotation
             .split_once('/')
             .ok_or_else(|| format!("bad annotation `{last}`"))?;
-        let (r, s): (u8, u8) = (number(r)?, number(s)?);
-        return Ok((rest, Some(r as u16 | ((s as u16) << 8))));
+        let (r, s): (u8, u16) = (number(r)?, number(s)?);
+        if s > crate::ir::MAX_SPILL || (r >= 64 && !(0x80..0xc0).contains(&r)) {
+            return Err(format!("bad annotation `{last}`"));
+        }
+        let mut word = IrIns::default();
+        word.set_regsp(r, s);
+        return Ok((rest, Some(word.prev)));
     }
     if buf.regsp_mode() {
         return Err("missing register annotation".to_owned());

@@ -35,7 +35,7 @@ pub use x64::{x2_jit_enter, x2_jit_enter_direct, x2_jit_exit_handler, x2_jit_uns
 compile_error!("the JIT runtime supports only aarch64 and x86-64");
 
 /// Spill slots of one trace entry (8 bytes each); slot 0 belongs to the arm64 exit stubs.
-pub const SPILL_SLOTS: usize = 256;
+pub const SPILL_SLOTS: usize = crate::ir::MAX_SPILL as usize + 1;
 /// Bytes of the spill area below the entry frame.
 pub const SPILL_BYTES: usize = SPILL_SLOTS * 8;
 

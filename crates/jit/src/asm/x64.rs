@@ -615,7 +615,7 @@ impl Backend for X64<'_> {
         Ok(true)
     }
 
-    fn spill_load(cx: &mut Asm<'_, Self>, dst: Reg, slot: u8) {
+    fn spill_load(cx: &mut Asm<'_, Self>, dst: Reg, slot: u16) {
         let at = spill_mem(slot);
         if dst >= 32 {
             cx.be.e.movsd_rm(xmm(dst), at);
@@ -624,7 +624,7 @@ impl Backend for X64<'_> {
         }
     }
 
-    fn spill_store(cx: &mut Asm<'_, Self>, src: Reg, slot: u8) {
+    fn spill_store(cx: &mut Asm<'_, Self>, src: Reg, slot: u16) {
         let at = spill_mem(slot);
         if src >= 32 {
             cx.be.e.movsd_mr(at, xmm(src));
@@ -633,7 +633,7 @@ impl Backend for X64<'_> {
         }
     }
 
-    fn spill_copy(cx: &mut Asm<'_, Self>, to: u8, from: u8) {
+    fn spill_copy(cx: &mut Asm<'_, Self>, to: u16, from: u16) {
         cx.be.e.mov_mr(Width::W64, spill_mem(to), TMP);
         cx.be.e.mov_rm(Width::W64, TMP, spill_mem(from));
     }
@@ -722,7 +722,7 @@ impl Backend for X64<'_> {
         uprec(cx, snapno, link)
     }
 
-    fn clear_roots(cx: &mut Asm<'_, Self>, regs: RegSet, slots: &[u8]) {
+    fn clear_roots(cx: &mut Asm<'_, Self>, regs: RegSet, slots: &[u16]) {
         clear_roots(&mut cx.be.e, regs, slots);
     }
 
@@ -1175,7 +1175,7 @@ fn frame_headers(
 }
 
 /// Spill slot `slot`.
-fn spill_mem(slot: u8) -> Mem {
+fn spill_mem(slot: u16) -> Mem {
     Mem::base(SP, SPILL_BYTES * i32::from(slot))
 }
 
@@ -3997,7 +3997,7 @@ fn save_restore(e: &mut Emitter<'_>, live: RegSet, save: bool) {
     }
 }
 
-fn clear_roots(e: &mut Emitter<'_>, regs: RegSet, slots: &[u8]) {
+fn clear_roots(e: &mut Emitter<'_>, regs: RegSet, slots: &[u16]) {
     // The conservative collector need not keep the dead objects in these locations.
     for reg in regs.gprs().iter() {
         let r = gpr(reg);
@@ -4064,14 +4064,14 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         let pairs = crate::ir::sunk::dict_fields(cx.ir, ins)
             .ok_or(AsmError::BadIr("invalid dictionary recipe"))?;
         for slot in 1..=2 * ins.op2 {
-            cx.be.e.mov_mi(Width::W64, spill_mem(slot as u8), 0);
+            cx.be.e.mov_mi(Width::W64, spill_mem(slot), 0);
         }
         X64::call(cx, info.addr)?;
         cx.be.e.mov_ri32(Gpr::RDX, u32::from(ins.op2));
         cx.be.e.lea(Width::W64, Gpr::RSI, spill_mem(1));
         cx.be.e.mov_rr(Width::W64, Gpr::RDI, TH);
         for (index, src) in pairs.into_iter().flat_map(|(key, value)| [key, value]).enumerate() {
-            cx.be.e.mov_mr(Width::W64, spill_mem((index + 1) as u8), TMP);
+            cx.be.e.mov_mr(Width::W64, spill_mem((index + 1) as u16), TMP);
             box_into(cx, TMP, src)?;
         }
         cx.clear_dead_roots();
@@ -4127,7 +4127,7 @@ struct ColdAlloc {
     cursor: Option<Gpr>,
     live: ColdLive,
     clear_regs: RegSet,
-    clear_slots: Vec<u8>,
+    clear_slots: Vec<u16>,
     pc: u64,
     helper: usize,
     args: (Option<u64>, Option<u64>),
@@ -4748,9 +4748,9 @@ pub fn patch_fast_tail(tail: u64, target: u64) -> Result<[u8; 5], AsmError> {
     Ok(bytes)
 }
 
-/// Bytes the entry trampoline reserves below its saved registers (`sub rsp, 2056`: the spill
-/// area and the alignment word).
-const ENTRY_FRAME_RESERVE: i32 = 2056;
+/// Bytes the entry trampoline reserves below its saved registers: the spill area and the
+/// alignment word.
+const ENTRY_FRAME_RESERVE: i32 = crate::entry::SPILL_BYTES as i32 + 8;
 
 /// Emit one detached restore block and return its offset and patchable tail address.
 pub fn fast_exit(

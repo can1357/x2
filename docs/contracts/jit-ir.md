@@ -38,7 +38,8 @@ entry bytes `JLOOP = 0xe0`, `JENTER = 0xe1`.
   `r: u8` (low byte, register or marker) and `s: u8` (high byte, spill slot): `r` is `0..=63`
   a register (§7.1), `0x80` no register (`RID_NONE`), `0x81` sunk store/allocation
   (`RID_SINK`), `0x82` sunk allocation materialised by exits (`RID_SUNK`); `s` is `0` for no
-  spill slot or `1..=255`, the slot at `sp + 8*s` (sp = the trace's spill base, §7.3) (slot 0 is the exit stubs'
+  spill slot or `1..=511` (`ir::MAX_SPILL`; in the instruction word the register takes 7 bits,
+  a marker `0x80 + n` kept as `0x40 + n`, and the slot the 9 above), the slot at `sp + 8*s` (sp = the trace's spill base, §7.3) (slot 0 is the exit stubs'
   scratch word, §7.3). Two values share a slot only when their lifetimes (definition to last
   use, a snapshot's use included) are disjoint: the backward allocator hands a value a slot
   freed at the definition of a later value only when that later definition comes after the
@@ -2589,7 +2590,7 @@ RET_GPR RET_FPR` (sets as `RegSet(pub u64)` in §7.1 numbering), the §7.3 const
 The spill base is the trace's sp at the exit (`gpr[31]` on arm64, `gpr[4]` on x86-64): spill slot
 `i` is the word at `base + 8*i`. Each target module exports `EXIT_GPR_OFFSET = 0`,
 `EXIT_FPR_OFFSET = 256`, `EXIT_STATE_SIZE = 512`, `SPILL_SLOT_BYTES = 8`, `SP_INDEX` (31 / 4).
-The IR's spill byte `s` (1..=255) names slot `s`; slot 0 belongs to the exit stubs (arm64
+The IR's spill slot `s` (1..=511) names slot `s`; slot 0 belongs to the exit stubs (arm64
 `str lr, [sp]`).
 
 ### 7.4 Exit stubs (per trace, after the trace's code)
@@ -2607,7 +2608,7 @@ The IR's spill byte `s` (1..=255) names slot `s`; slot 0 belongs to the exit stu
 - The handler (VmJit, `entry/*`) fills `ExitState`, calls `x2_jit_exit(th, &state, trace_id, k)`
   with th from the pinned TH register. `ExitResult` holds the exit word and an optional
   guarded machine-code entry. The handler returns the word from the `x2_jit_enter` frame
-  (found at spill base + 2048, §7.5) when the entry pointer is null. Otherwise it removes
+  (found at spill base + `entry::SPILL_BYTES`, §7.5) when the entry pointer is null. Otherwise it removes
   only the saved exit state and stub words and jumps to the entry in the existing native frame.
   Side-trace patching retargets the guard branch (arm64 `b.cond`/`cbz`/`tbz` if in range, else
   the stub's `bl`; x86-64 `jcc rel32`).
@@ -2616,9 +2617,9 @@ The IR's spill byte `s` (1..=255) names slot `s`; slot 0 belongs to the exit stu
 
 `x2_jit_enter(th, base, mcode, kbase) -> u64` (C ABI, VmJit): saves the callee-saved
 registers, sets BASE/TH and enters
-`mcode` with sp (rsp) 16-byte aligned pointing at slot 0 of a per-entry spill area of 256
-`u64` slots (spill slot `i` = `[sp + 8*i]`); the argument registers still hold
-`(th, base, mcode, kbase)`. The `x2_jit_enter` frame starts exactly 256 × 8 = 2048 bytes above
+`mcode` with sp (rsp) 16-byte aligned pointing at slot 0 of a per-entry spill area of 512
+`u64` slots (`entry::SPILL_SLOTS`) (spill slot `i` = `[sp + 8*i]`); the argument registers still hold
+`(th, base, mcode, kbase)`. The `x2_jit_enter` frame starts exactly 512 × 8 = 4096 bytes above
 the spill base, so the exit handler finds it by sp arithmetic (nested entries through `CALLG`
 need no saved-sp stack). The trace's sp at every exit stub equals its sp at entry; the trace
 never moves sp outside a call sequence and never returns:

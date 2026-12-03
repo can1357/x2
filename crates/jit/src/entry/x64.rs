@@ -33,10 +33,11 @@ pub unsafe extern "C" fn x2_jit_enter(
         "push r13",
         "push r14",
         "push r15",
-        "sub rsp, 2056",
+        "sub rsp, {reserve}",
         "mov rbx, rsi",
         "mov r12, rdi",
         "jmp rdx",
+        reserve = const RESERVE,
     )
 }
 
@@ -78,7 +79,7 @@ pub unsafe extern "C" fn x2_jit_enter_direct() {
         "push r11",
         "push r15",
         "push r15",
-        "sub rsp, 2056",
+        "sub rsp, {reserve}",
         "inc dword ptr [r11]",
         "mov r11, [r12 + {mcode}]",
         "mov rbx, r13",
@@ -87,6 +88,7 @@ pub unsafe extern "C" fn x2_jit_enter_direct() {
         running = const core::mem::offset_of!(vm::jit_api::EntrySlot, running),
         mcode = const core::mem::offset_of!(vm::jit_api::EntrySlot, mcode),
         resume = sym vm::jit_api::jit_resume,
+        reserve = const RESERVE,
     )
 }
 
@@ -138,7 +140,7 @@ pub unsafe extern "C" fn x2_jit_exit_handler() {
         "call {exit}",
         "test rdx, rdx",
         "jnz 2f",
-        "add rsp, 2584",
+        "add rsp, {reserve} + 528",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -153,6 +155,7 @@ pub unsafe extern "C" fn x2_jit_exit_handler() {
         "jmp rdx",
         base = const core::mem::offset_of!(Thread, base),
         exit = sym crate::exit::x2_jit_exit,
+        reserve = const RESERVE,
     )
 }
 
@@ -249,7 +252,7 @@ pub unsafe extern "C" fn x2_jit_unsink_handler() {
         "add rsp, 520",
         "ret 16",
         "2:",
-        "add rsp, 2600",
+        "add rsp, {reserve} + 544",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -258,10 +261,10 @@ pub unsafe extern "C" fn x2_jit_unsink_handler() {
         "pop rbp",
         "ret",
         unsink = sym crate::exit::x2_jit_unsink,
+        reserve = const RESERVE,
     )
 }
 
-const _: () = assert!(
-    super::SPILL_BYTES == 2048,
-    "the trampoline reserves 2048 bytes"
-);
+/// Bytes the trampolines reserve below their saved registers: the spill area and the
+/// alignment word.
+const RESERVE: usize = super::SPILL_BYTES + 8;

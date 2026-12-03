@@ -335,14 +335,14 @@ impl<B: Backend> Asm<'_, B> {
 struct Renames {
     /// `(renamed instruction, snapshot, register, spill slot)` by instruction then snapshot,
     /// equal pairs in instruction order.
-    sorted: Vec<(u16, u16, u8, u8)>,
+    sorted: Vec<(u16, u16, u8, u16)>,
 }
 
 impl Renames {
     /// [`IrBuf::regsp`]: the register and spill slot of `r` at exit `snapno`.
-    fn regsp(&self, ir: &IrBuf, snapno: u32, r: IrRef) -> (u8, u8) {
+    fn regsp(&self, ir: &IrBuf, snapno: u32, r: IrRef) -> (u8, u16) {
         let start = self.sorted.partition_point(|rename| rename.0 < r.0);
-        let mut best: Option<(u16, u8, u8)> = None;
+        let mut best: Option<(u16, u8, u16)> = None;
         for &(renamed, snap, reg, slot) in &self.sorted[start..] {
             if renamed != r.0 || u32::from(snap) > snapno {
                 break;
@@ -1047,7 +1047,7 @@ mod tests {
         for (index, value) in values.iter().enumerate() {
             buf.ins_mut(*value).expect("ins").set_regsp(
                 index as u8 + 1,
-                if index % 2 == 0 { 0 } else { 40 + index as u8 },
+                if index % 2 == 0 { 0 } else { 40 + index as u16 },
             );
         }
         // Renames out of snapshot order, one value renamed twice at the same snapshot (the
