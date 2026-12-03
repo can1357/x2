@@ -3080,7 +3080,8 @@ fn own_getter_read(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bo
     let nested = getter.code().has_flags(compiler::CodeFlags::NESTED);
     let value = getter.value(access::runtime(rec));
     if nested {
-        let function = super::calls::guard_closure_code(rec, found, getter.code())?;
+        // Each object's getter is a closure of its own, which nothing has called yet.
+        let function = super::calls::guard_linked_closure(rec, found, getter.code())?;
         rec.push_above_closure_frame(value, function, args, AboveResult::Write(insn.a))?;
     } else {
         // One function per evaluation of its module: its identity is the cheaper guard.

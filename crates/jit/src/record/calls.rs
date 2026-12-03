@@ -2290,7 +2290,10 @@ pub(super) fn guard_closure_code(rec: &mut Recorder, actual: IrRef, code: Gc<vm:
     Ok(typed)
 }
 
-fn guard_linked_closure(rec: &mut Recorder, actual: IrRef, code: Gc<vm::code::Code>) -> RecResult<IrRef> {
+/// [`guard_closure_code`], and that the function is linked: a closure made since its code
+/// was last entered may not be, and a frame of it restored at an exit would have no
+/// constants to run from.
+pub(super) fn guard_linked_closure(rec: &mut Recorder, actual: IrRef, code: Gc<vm::code::Code>) -> RecResult<IrRef> {
     // A linked function's `KBASE` is its code's: frames the trace builds for it return
     // through it. One made before the code was prepared keeps the unlinked header's until
     // the binder links it.
