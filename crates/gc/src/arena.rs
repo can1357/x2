@@ -352,20 +352,26 @@ impl Arena {
         unsafe { self.base.add(slot * self.class.bytes()) }.cast()
     }
 
-    fn cursor<'a>(&self, cursors: &'a Cursors) -> Option<&'a Cursor> {
-        cursors[self.space.rows()]
-            .iter()
-            .map(|classes| &classes[self.class.index()])
-            .find(|cursor| ptr::eq(cursor.arena, self))
+    fn cursor<'a>(&self, cursors: Cursors<'a>) -> Option<&'a Cursor> {
+        match self.space {
+            Space::Shared => cursors
+                .shared
+                .iter()
+                .map(|classes| &classes[self.class.index()])
+                .find(|cursor| ptr::eq(cursor.arena, self)),
+            Space::Functions => {
+                Some(&cursors.functions[self.class.index()]).filter(|cursor| ptr::eq(cursor.arena, self))
+            }
+        }
     }
 
-    fn pending(&self, cursors: &Cursors) -> Range<usize> {
+    fn pending(&self, cursors: Cursors<'_>) -> Range<usize> {
         self.cursor(cursors)
             .map_or(0..0, |cursor| cursor.pending(self))
     }
 
     /// The allocated object whose slot contains byte `offset` of the chunk.
-    fn object_containing(&self, offset: usize, cursors: &Cursors) -> Option<NonNull<GcHeader>> {
+    fn object_containing(&self, offset: usize, cursors: Cursors<'_>) -> Option<NonNull<GcHeader>> {
         let slot = self.slot_of(offset);
         if slot < self.slot_count
             && (self.is_allocated(slot)
@@ -807,7 +813,7 @@ impl Arenas {
     pub unsafe fn discard(
         &mut self,
         addr: usize,
-        cursors: &mut Cursors,
+        cursors: &mut SharedCursors,
         reuse: bool,
         poison: bool,
     ) -> (usize, bool, bool, bool) {
@@ -818,7 +824,8 @@ impl Arenas {
         let word = slot / 64;
         let bit = 1 << (slot % 64);
         debug_assert_eq!(entry.slot(slot).addr().get(), addr);
-        let cursor = cursors[entry.space.rows()]
+        debug_assert_eq!(entry.space, Space::Shared, "a discarded object is no function");
+        let cursor = cursors
             .iter_mut()
             .map(|classes| &mut classes[entry.class.index()])
             .find(|cursor| cursor.arena == arena);
@@ -861,7 +868,7 @@ impl Arenas {
 
     /// The allocated arena object whose slot contains `addr`, if any.
     #[inline]
-    pub fn object_containing(&self, addr: usize, cursors: &Cursors) -> Option<NonNull<GcHeader>> {
+    pub fn object_containing(&self, addr: usize, cursors: Cursors<'_>) -> Option<NonNull<GcHeader>> {
         let (arena, offset) = self.locate(addr)?;
         // SAFETY: non-null table entries are live descriptors owned by this table.
         let arena = unsafe { arena.as_ref() }?;
@@ -1245,7 +1252,7 @@ impl Arenas {
     }
 
     /// Per size class, the arenas open and the bytes of their allocated slots.
-    pub fn class_usage(&self, cursors: &Cursors) -> [(usize, usize); CLASS_COUNT] {
+    pub fn class_usage(&self, cursors: Cursors<'_>) -> [(usize, usize); CLASS_COUNT] {
         let mut usage = [(0, 0); CLASS_COUNT];
         for arena in self.arenas() {
             let words = arena.words;
@@ -1342,7 +1349,7 @@ impl Arenas {
     /// The first free slot holding bytes other than zeros (never used since its chunk was
     /// committed) or [`POISON`] (freed by a poisoning sweep), with the address of the first
     /// such byte; meaningful only while every sweep has poisoned.
-    pub fn written_free_slot(&self, cursors: &Cursors) -> Option<(usize, usize)> {
+    pub fn written_free_slot(&self, cursors: Cursors<'_>) -> Option<(usize, usize)> {
         self.arenas()
             .find_map(|arena| arena.written_free_slot(&arena.pending(cursors)))
     }
@@ -1366,10 +1373,10 @@ impl Arenas {
     /// Every allocated arena object, in address order.
     pub fn objects<'a>(
         &'a self,
-        cursors: &'a Cursors,
+        cursors: Cursors<'a>,
     ) -> impl Iterator<Item = NonNull<GcHeader>> + 'a {
         self.arenas()
-            .flat_map(|arena| arena.objects(arena.pending(cursors)))
+            .flat_map(move |arena| arena.objects(arena.pending(cursors)))
     }
 
     /// Every young arena object.
@@ -1492,12 +1499,18 @@ struct Spare {
 }
 
 /// Allocation cursors by release policy and then size class.
-pub type Cursors = [[Cursor; CLASS_COUNT]; CURSOR_ROWS];
+/// The shared arenas' cursors, by [`Release`] policy and size class.
+pub type SharedCursors = [[Cursor; CLASS_COUNT]; 2];
+/// The function space's cursors ([`Space::Functions`]), by size class.
+pub type FunctionCursors = [Cursor; CLASS_COUNT];
 
-/// Cursor rows: one per [`Release`] policy for the shared arenas, then the function space's.
-pub const CURSOR_ROWS: usize = 3;
-/// The cursor row of the function space ([`Space::Functions`]).
-pub const FUNCTION_ROW: usize = 2;
+/// Every cursor of a heap, for walks that must see the slots a cursor has handed out but
+/// not published yet.
+#[derive(Clone, Copy)]
+pub struct Cursors<'a> {
+    pub shared: &'a SharedCursors,
+    pub functions: &'a FunctionCursors,
+}
 
 /// Which arenas an object is allocated in. A space has its own free-slot lists, so its
 /// objects never share an arena with another space's objects of the same size.
@@ -1516,21 +1529,6 @@ pub enum Space {
 
 /// Number of spaces.
 const SPACES: usize = 2;
-
-impl Space {
-    /// The space of the cursors in `row`.
-    pub(crate) const fn of_row(row: usize) -> Self {
-        if row == FUNCTION_ROW { Self::Functions } else { Self::Shared }
-    }
-
-    /// The cursor rows that allocate in the space.
-    const fn rows(self) -> Range<usize> {
-        match self {
-            Self::Shared => 0..FUNCTION_ROW,
-            Self::Functions => FUNCTION_ROW..CURSOR_ROWS,
-        }
-    }
-}
 
 /// A contiguous allocation grant for one size class and release policy.
 ///
@@ -1715,6 +1713,15 @@ mod tests {
 
     use super::{ARENA_SIZE, Arena, Arenas, Cursor, Mark, POISON, Release, Scope, Space};
     use crate::size_class::{CLASS_COUNT, SizeClass};
+
+    /// `shared` with no function cursor in use.
+    fn all(shared: &super::SharedCursors) -> super::Cursors<'_> {
+        const IDLE: &super::FunctionCursors = &[Cursor::EMPTY; CLASS_COUNT];
+        super::Cursors {
+            shared,
+            functions: IDLE,
+        }
+    }
 
     #[test]
     fn the_slot_magic_divides_every_chunk_offset_exactly() {
@@ -1935,18 +1942,18 @@ mod tests {
                 assert_eq!(dead.addr().get(), addr);
             });
             assert_eq!(arenas.committed_bytes(), ARENA_SIZE);
-            let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; super::CURSOR_ROWS];
-            assert_eq!(arenas.objects(&cursors).count(), 0);
-            assert_eq!(arenas.object_containing(addr + 8, &cursors), None);
+            let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; 2];
+            assert_eq!(arenas.objects(all(&cursors)).count(), 0);
+            assert_eq!(arenas.object_containing(addr + 8, all(&cursors)), None);
 
             let cursor = &mut cursors[Release::NotNeeded.index()][larger.index()];
             arenas
                 .refill(cursor, Space::Shared, larger, 1, Release::NotNeeded)
                 .expect("reuse");
-            assert_eq!(arenas.objects(&cursors).count(), 0);
-            assert_eq!(arenas.object_containing(addr + 8, &cursors), None);
+            assert_eq!(arenas.objects(all(&cursors)).count(), 0);
+            assert_eq!(arenas.object_containing(addr + 8, all(&cursors)), None);
             if poison {
-                assert_eq!(arenas.written_free_slot(&cursors), None);
+                assert_eq!(arenas.written_free_slot(all(&cursors)), None);
             }
             let cursor = &mut cursors[Release::NotNeeded.index()][larger.index()];
             let fresh = cursor
@@ -1982,7 +1989,7 @@ mod tests {
         arenas.mark(old.addr().get(), Mark::Minor, false);
         arenas.sweep(Scope::Young, false, 0, &mut |_| {});
 
-        let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; super::CURSOR_ROWS];
+        let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; 2];
         let index = class.index();
         let policy = Release::NotNeeded.index();
         arenas
@@ -1990,21 +1997,21 @@ mod tests {
             .expect("refill");
         assert_eq!(cursors[policy][index].held(), 67);
         let tail = old.addr().get() - 3 * bytes;
-        assert_eq!(arenas.object_containing(tail + 8, &cursors), None);
-        assert_eq!(arenas.objects(&cursors).count(), 1);
+        assert_eq!(arenas.object_containing(tail + 8, all(&cursors)), None);
+        assert_eq!(arenas.objects(all(&cursors)).count(), 1);
         for _ in 0..64 {
             cursors[policy][index]
                 .take(bytes, Release::NotNeeded)
                 .expect("slot");
         }
-        assert_eq!(arenas.objects(&cursors).count(), 65);
-        assert_eq!(arenas.object_containing(tail + 8, &cursors), None);
+        assert_eq!(arenas.objects(all(&cursors)).count(), 65);
+        assert_eq!(arenas.object_containing(tail + 8, all(&cursors)), None);
         let slot = cursors[policy][index]
             .take(bytes, Release::NotNeeded)
             .expect("tail");
         assert_eq!(slot.addr().get(), tail);
         assert_eq!(
-            arenas.object_containing(tail + 8, &cursors),
+            arenas.object_containing(tail + 8, all(&cursors)),
             Some(slot.cast())
         );
         let cursor = &mut cursors[policy][index];
@@ -2042,7 +2049,7 @@ mod tests {
         }
         arenas.sweep(Scope::Young, false, 0, &mut |_| {});
 
-        let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; super::CURSOR_ROWS];
+        let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; 2];
         let cursor = &mut cursors[Release::Needed.index()][class.index()];
         arenas
             .refill(cursor, Space::Shared, class, 20, Release::Needed)
@@ -2053,9 +2060,9 @@ mod tests {
             assert_eq!(cursor.take(bytes, Release::Needed), Some(slot));
         }
         assert_eq!(cursor.take(bytes, Release::Needed), None);
-        assert_eq!(arenas.objects(&cursors).count(), 52);
+        assert_eq!(arenas.objects(all(&cursors)).count(), 52);
         assert_eq!(
-            arenas.object_containing(slots[41].addr().get(), &cursors),
+            arenas.object_containing(slots[41].addr().get(), all(&cursors)),
             None
         );
 
@@ -2070,8 +2077,8 @@ mod tests {
         let mut arenas = Arenas::reserve(2 * ARENA_SIZE).expect("reserve");
         let class = SizeClass::for_size(48).expect("small");
         let bytes = class.bytes();
-        let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; super::CURSOR_ROWS];
-        let [release, plain, _] = &mut cursors;
+        let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; 2];
+        let [release, plain] = &mut cursors;
         let release = &mut release[class.index()];
         let plain = &mut plain[class.index()];
         arenas
@@ -2085,8 +2092,8 @@ mod tests {
             plain.take(bytes, Release::NotNeeded).expect("plain slot");
         }
         let tail = plain.top.addr();
-        assert_eq!(arenas.objects(&cursors).count(), 130);
-        assert_eq!(arenas.object_containing(tail, &cursors), None);
+        assert_eq!(arenas.objects(all(&cursors)).count(), 130);
+        assert_eq!(arenas.object_containing(tail, all(&cursors)), None);
         for policy in &mut cursors {
             arenas.publish(&mut policy[class.index()]);
         }

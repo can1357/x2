@@ -74,7 +74,7 @@ impl Heap {
         };
         for object in self
             .arenas
-            .objects(&self.cursors)
+            .objects(self.all_cursors())
             .chain(self.large.objects())
         {
             self.verify_object(object, &mut tracer, &sets)?;
@@ -83,7 +83,7 @@ impl Heap {
         self.verifications.set(verification);
         if self.always_poisoned
             && (!self.config.stress || verification.is_multiple_of(FREE_SCAN_PERIOD))
-            && let Some((slot, at)) = self.arenas.written_free_slot(&self.cursors)
+            && let Some((slot, at)) = self.arenas.written_free_slot(self.all_cursors())
         {
             return Err(VerifyError::FreedSlotWritten { slot, at });
         }

@@ -41,7 +41,7 @@ pub use collect::ConservativeHit;
 use finalize::Finalizers;
 use pacing::{DEFAULT_BUDGET, DEFAULT_MAX_BUDGET, MAJOR_FLOOR, Nursery, STARTUP_QUIET_MINORS};
 
-use crate::arena::{Arenas, CURSOR_ROWS, Cursor, Cursors, FUNCTION_ROW, Release, Space};
+use crate::arena::{Arenas, Cursor, Cursors, FunctionCursors, Release, SharedCursors, Space};
 use crate::error::HeapError;
 use crate::kind::{KindOps, KindTable};
 use crate::large::{self, LargeObjects};
@@ -252,9 +252,9 @@ pub struct UnpublishedAllocation {
 /// The garbage-collected heap of one interpreter.
 pub struct Heap {
     /// One outstanding grant per size class and release policy.
-    cursors: Cursors,
+    cursors: SharedCursors,
     /// Size classes with grants to inspect or retire, by release policy.
-    grants: [u64; CURSOR_ROWS],
+    grants: [u64; 2],
     bytes_limit: u64,
     objects_limit: u64,
     /// Allocation totals include reserved but unconsumed slots; [`Self::stats`] subtracts
@@ -388,6 +388,11 @@ pub struct Heap {
     major_generation: usize,
     /// `stats.major_time` when the last major collection was logged.
     major_time_logged: Duration,
+    /// The function space's cursors ([`Space::Functions`]): out of line and declared last,
+    /// so the fields the generic allocation paths use lie as they did without the space.
+    function_cursors: Box<FunctionCursors>,
+    /// Size classes of `function_cursors` with grants to inspect or retire.
+    function_grants: u64,
 }
 
 impl Heap {
@@ -397,8 +402,8 @@ impl Heap {
         #[cfg(not(target_os = "emscripten"))]
         crate::scratch::fix_mmap_threshold();
         let mut heap = Self {
-            cursors: [[Cursor::EMPTY; CLASS_COUNT]; CURSOR_ROWS],
-            grants: [0; CURSOR_ROWS],
+            cursors: [[Cursor::EMPTY; CLASS_COUNT]; 2],
+            grants: [0; 2],
             bytes_limit: 0,
             objects_limit: 0,
             stats: HeapStats::default(),
@@ -465,7 +470,9 @@ impl Heap {
             conservative_hits: Vec::new(),
             log: CollectionLog::default(),
             major_generation: 2,
-            major_time_logged: Duration::ZERO,
+            major_time_logged: Duration::ZERO,            function_cursors: Box::new([Cursor::EMPTY; CLASS_COUNT]),
+            function_grants: 0,
+
         };
         heap.kinds.register(ObjKind::Buffer, BUFFER_OPS);
         heap.refresh_limits();
@@ -959,7 +966,7 @@ impl Heap {
     /// [`Self::cursor_addr`] of the function space's cursor ([`Space::Functions`]), for
     /// compiled code that allocates what [`Self::alloc_function_uninit`] does.
     pub const fn function_cursor_addr(&self, class: SizeClass) -> *const Cursor {
-        &raw const self.cursors[FUNCTION_ROW][class.index()]
+        &raw const self.function_cursors[class.index()]
     }
 
     /// [`Self::cursor_addr`] of the cursor whose sparse pops set no release bit, for an
@@ -1020,11 +1027,11 @@ impl Heap {
         space: Space,
     ) -> Option<NonNull<GcHeader>> {
         let class = SizeClass::for_size(size)?;
-        let row = match space {
-            Space::Shared => release.index(),
-            Space::Functions => FUNCTION_ROW,
+        let cursor = match space {
+            Space::Shared => &mut self.cursors[release.index()][class.index()],
+            Space::Functions => &mut self.function_cursors[class.index()],
         };
-        let slot = self.cursors[row][class.index()].take(class.bytes(), release)?;
+        let slot = cursor.take(class.bytes(), release)?;
         let object = Self::write_header(slot, kind, ty, class.layout());
         if matches!(payload, Payload::Zeroed) {
             zero_payload(object, size);
@@ -1299,12 +1306,8 @@ impl Heap {
         } else {
             release
         };
-        let row = match space {
-            Space::Shared => release.index(),
-            Space::Functions => FUNCTION_ROW,
-        };
         let bytes = if let Some(class) = class {
-            self.revoke_cursor(row, class);
+            self.revoke_cursor(space, release.index(), class);
             class.bytes()
         } else {
             large::mapped_size(size)?
@@ -1324,7 +1327,7 @@ impl Heap {
         let mut collected = false;
         loop {
             let reserved = if let Some(class) = class {
-                self.take_slot(row, class, release)
+                self.take_slot(space, class, release)
                     .map(|slot| (slot, class.layout()))
             } else {
                 // A large buffer reserves twice its pages of address space, so that
@@ -1391,24 +1394,42 @@ impl Heap {
         }
     }
 
-    /// Refills the class cursor of `row` and charges the grant against the allocation limits.
+    /// Every cursor, for an arena walk.
+    fn all_cursors(&self) -> Cursors<'_> {
+        Cursors {
+            shared: &self.cursors,
+            functions: &self.function_cursors,
+        }
+    }
+
+    /// Refills the class cursor of `space` and charges the grant against the allocation
+    /// limits.
     fn take_slot(
         &mut self,
-        row: usize,
+        space: Space,
         class: SizeClass,
         release: Release,
     ) -> Result<NonNull<u8>, HeapError> {
         let bytes = class.bytes();
         let allowed = self.slots_allowed(bytes);
         let committed = self.arenas.committed_bytes();
-        let cursor = &mut self.cursors[row][class.index()];
-        self.arenas.refill(cursor, Space::of_row(row), class, allowed, release)?;
+        let (cursor, grants) = match space {
+            Space::Shared => (
+                &mut self.cursors[release.index()][class.index()],
+                &mut self.grants[release.index()],
+            ),
+            Space::Functions => (
+                &mut self.function_cursors[class.index()],
+                &mut self.function_grants,
+            ),
+        };
+        self.arenas.refill(cursor, space, class, allowed, release)?;
         if self.arenas.committed_bytes() > committed {
             // New arena pages: give back cached large mappings first, so that cache never
             // adds to the peak.
             self.large.trim_mappings();
         }
-        self.grants[row] |= 1 << class.index();
+        *grants |= 1 << class.index();
         let granted = cursor.held();
         self.stats.bytes_allocated += (granted * bytes) as u64;
         self.stats.objects_allocated += granted as u64;
@@ -1443,13 +1464,22 @@ impl Heap {
     }
 
     /// Retires a grant, publishing the consumed prefix and returning its unused charge.
-    fn revoke_cursor(&mut self, policy: usize, class: SizeClass) {
+    fn revoke_cursor(&mut self, space: Space, policy: usize, class: SizeClass) {
         let bit = 1 << class.index();
-        if self.grants[policy] & bit == 0 {
+        let (cursor, grants) = match space {
+            Space::Shared => (
+                &mut self.cursors[policy][class.index()],
+                &mut self.grants[policy],
+            ),
+            Space::Functions => (
+                &mut self.function_cursors[class.index()],
+                &mut self.function_grants,
+            ),
+        };
+        if *grants & bit == 0 {
             return;
         }
-        self.grants[policy] &= !bit;
-        let cursor = &mut self.cursors[policy][class.index()];
+        *grants &= !bit;
         let unused = cursor.held();
         self.arenas.publish(cursor);
         cursor.revoke();
@@ -1462,15 +1492,20 @@ impl Heap {
         for policy in 0..self.grants.len() {
             while self.grants[policy] != 0 {
                 let index = self.grants[policy].trailing_zeros() as usize;
-                self.revoke_cursor(policy, SizeClass::from_index(index));
+                self.revoke_cursor(Space::Shared, policy, SizeClass::from_index(index));
             }
+        }
+        while self.function_grants != 0 {
+            let index = self.function_grants.trailing_zeros() as usize;
+            self.revoke_cursor(Space::Functions, 0, SizeClass::from_index(index));
         }
     }
 
     /// Empties every cursor before a sweep or promotion can change arena ownership.
     fn reset_cursors(&mut self) {
         self.release_cursor_slots();
-        self.cursors = [[Cursor::EMPTY; CLASS_COUNT]; CURSOR_ROWS];
+        self.cursors = [[Cursor::EMPTY; CLASS_COUNT]; 2];
+        *self.function_cursors = [Cursor::EMPTY; CLASS_COUNT];
     }
 
     /// Unconsumed slots charged to `stats`, by object count and bytes.
@@ -1485,6 +1520,14 @@ impl Heap {
                 bytes += (unused * SizeClass::from_index(index).bytes()) as u64;
                 objects += unused as u64;
             }
+        }
+        let mut grants = self.function_grants;
+        while grants != 0 {
+            let index = grants.trailing_zeros() as usize;
+            grants &= grants - 1;
+            let unused = self.function_cursors[index].held();
+            bytes += (unused * SizeClass::from_index(index).bytes()) as u64;
+            objects += unused as u64;
         }
         (objects, bytes)
     }
@@ -1805,7 +1848,7 @@ impl Heap {
     #[inline]
     pub fn object_containing(&self, addr: usize) -> Option<NonNull<GcHeader>> {
         self.arenas
-            .object_containing(addr, &self.cursors)
+            .object_containing(addr, self.all_cursors())
             .or_else(|| self.large.object_containing(addr))
     }
 
@@ -1842,7 +1885,7 @@ impl Heap {
     pub fn visit_objects(&self, mut visitor: impl FnMut(NonNull<GcHeader>)) {
         for object in self
             .arenas
-            .objects(&self.cursors)
+            .objects(self.all_cursors())
             .chain(self.large.objects())
         {
             visitor(object);
@@ -2029,7 +2072,7 @@ impl Heap {
     /// Where the heap's memory lies now: arenas and their used slots per size class, large
     /// objects and the bookkeeping beside them.
     pub fn usage(&self) -> HeapUsage {
-        let classes = self.arenas.class_usage(&self.cursors);
+        let classes = self.arenas.class_usage(self.all_cursors());
         HeapUsage {
             class_arenas: classes.map(|(arenas, _)| arenas),
             class_used_bytes: classes.map(|(_, used)| used),
@@ -2081,7 +2124,7 @@ impl Drop for Heap {
     fn drop(&mut self) {
         for object in self
             .arenas
-            .objects(&self.cursors)
+            .objects(self.all_cursors())
             .chain(self.large.objects())
         {
             // SAFETY: every allocated slot holds an object whose header was written at
