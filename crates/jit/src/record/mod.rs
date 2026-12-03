@@ -4931,10 +4931,13 @@ impl Recorder {
     }
 
     /// Whether this records a continuation of a JS async function (from a resume point, or
-    /// after a call a job made): the scheduler drives its frame, so it need not be a loop,
-    /// and what it covers up to the next await or call is much of a job.
+    /// after a call a job made) or a side trace of a trace in one: the scheduler drives its
+    /// frame, so it need not be a loop, and what it covers up to the next await or call is
+    /// much of a job. (A side trace is entered from its parent's exit at no cost of its own:
+    /// ending before the frame's `await` saves that exit's restore.)
     fn js_async_continuation(&self) -> bool {
-        self.stitch && !self.side && self.start.code.has_flags(CodeFlags::JS | CodeFlags::COROUTINE)
+        (self.stitch || self.side)
+            && self.start.code.has_flags(CodeFlags::JS | CodeFlags::COROUTINE)
     }
 
     /// Ends the trace before the loop-frame instruction `call` (`LJ_TRLINK_STITCH`): its IR,
