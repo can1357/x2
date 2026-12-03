@@ -1202,15 +1202,22 @@ pub(crate) struct InlineFunc {
     pub(crate) version: u64,
     /// The function-watcher hook's address.
     pub(crate) watch: u64,
-    /// `new_function`'s arguments after the thread: code, spec and parent constants, then
-    /// the window.
+    /// `new_function`'s arguments after the thread: code, spec and parent, then the window.
     pub(crate) args: [IrRef; 5],
+    /// The constant function whose namespaces the image holds: the parent, or the witness.
+    pub(crate) origin: IrRef,
+    /// With a parent that is not a constant, the boxed globals and builtins of the witness
+    /// (the second window word) the parent must hold; the guard exits otherwise.
+    pub(crate) witness: Option<[u64; 2]>,
 }
 
 /// The inline plan of the `NEWFUNC` at `r` when the runtime's allocation data `alloc` is
 /// known and the function is a closure of at most two captures without optional inputs
 /// (defaults, annotations) or a docstring, made by a constant parent whose globals are an
 /// exact dict with a cacheable keys version and `__name__`, if any, in an embedded table.
+/// A guarded `NEWFUNC` of fewer than two captures takes any parent when the recorder left a
+/// constant function in the second window word (`record::access::make_function`): the
+/// machine code checks that the parent shares that witness's globals and builtins.
 /// `None`: the helper only.
 pub(crate) fn inline_func_plan(alloc: Option<AllocFast>, ir: &IrBuf, r: IrRef) -> Option<InlineFunc> {
     use objects::dict::{self, Dict};
@@ -1223,18 +1230,23 @@ pub(crate) fn inline_func_plan(alloc: Option<AllocFast>, ir: &IrBuf, r: IrRef) -
         return None;
     }
     let args = crate::ir::sunk::format_args(ir, ins.ref1())?;
-    let [code, spec, parent, ..] = args;
-    if ir.op(parent) != IrOp::KOBJ {
-        return None;
-    }
+    let [code, spec, parent, _, w1] = args;
     let code = Gc::<vm::code::Code>::downcast(Value::from_bits(ir.const_bits(code)?))?;
     let spec = vm::code::function_spec(Value::int(ir.const_raw(spec)?.cast_signed())?);
     let cells = spec.cells as usize;
     if !spec.inputs.is_empty() || cells > 2 {
         return None;
     }
-    let parent = Gc::<Function>::exact(Value::from_bits(ir.const_bits(parent)?))?;
-    let (globals, builtins) = (parent.globals(), parent.builtins());
+    let origin = if ir.op(parent) == IrOp::KOBJ {
+        parent
+    } else if cells < 2 && ins.t.is_guard() && ir.ty(parent).base() == IrType::FUNC && ir.op(w1) == IrOp::KOBJ {
+        w1
+    } else {
+        return None;
+    };
+    let function = Gc::<Function>::exact(Value::from_bits(ir.const_bits(origin)?))?;
+    let (globals, builtins) = (function.globals(), function.builtins());
+    let witness = (origin != parent).then(|| [globals.to_bits(), builtins.to_bits()]);
     let image = vm::function::image(code, globals, builtins)?;
     let names = Gc::<Dict>::exact(globals)?;
     let version = names.keys_version.get();
@@ -1265,6 +1277,8 @@ pub(crate) fn inline_func_plan(alloc: Option<AllocFast>, ir: &IrBuf, r: IrRef) -
         version: alloc.function_version,
         watch: alloc.function_watch,
         args,
+        origin,
+        witness,
     })
 }
 

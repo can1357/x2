@@ -4428,6 +4428,15 @@ fn newfunc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, helper: usize, image: imag
         Some(slot) => take(slot, false, cx)?,
         None => None,
     };
+    // A witnessed parent stays in its register for the namespace checks.
+    let parent_reg = match plan.witness {
+        Some(_) => {
+            let reg = cx.alloc1(plan.args[2], allow)?;
+            allow = allow.without(reg);
+            Some(gpr(reg))
+        }
+        None => None,
+    };
     let window = &plan.args[3..3 + plan.cells];
     for &value in window {
         if !value.is_const() {
@@ -4564,8 +4573,19 @@ fn newfunc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, helper: usize, image: imag
     for (&value, &reg) in window.iter().zip(&boxed).rev() {
         box_into(cx, reg, value)?;
     }
-    // `(VL, I64, VL)`: the code and parent boxed, the spec raw.
-    let [code, spec, parent, ..] = plan.args;
+    // First of all: a parent with other namespaces than the witness's leaves the trace, and
+    // the interpreter makes the function.
+    if let (Some([globals, builtins]), Some(parent)) = (plan.witness, parent_reg) {
+        for (bits, offset) in [(builtins, Function::BUILTINS_OFFSET), (globals, Function::GLOBALS_OFFSET)] {
+            guard(cx, Cond::Ne)?;
+            cx.be.emit(enc::cmp(Width::X, TMP, TMP2, Shift::Lsl, 0))?;
+            cx.be.imm(TMP2, bits)?;
+            cx.be.emit(enc::ldst(IntMem::LdrX, TMP, at(parent, offset)))?;
+        }
+    }
+    // `(VL, I64, VL)`: the code and parent (or its witness) boxed, the spec raw.
+    let [code, spec, ..] = plan.args;
+    let parent = plan.origin;
     let missing = AsmError::BadIr("NEWFUNC constant");
     let constants = [
         cx.ir.const_bits(code).ok_or(missing)?,
