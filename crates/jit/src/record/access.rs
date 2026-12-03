@@ -5486,8 +5486,10 @@ fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(I
             }
             // Different tuple entries need not denote different cells (Python can
             // construct a closure with duplicate captures). Guard the observed
-            // distinction, without pinning a trace to one function or closure.
-            if !r.is_const() {
+            // distinction, without pinning a trace to one function or closure. In a loop
+            // the guards are invariant and cover every pair; elsewhere each one runs on
+            // every call, so only the pairs a read needs are guarded (below).
+            if !r.is_const() && rec.start.kind == AnchorKind::Loop {
                 // An inlined callee may have written a capture from a different
                 // closure. Neither cell need be constant: guard their actual
                 // addresses apart rather than specializing on either function.
@@ -5520,6 +5522,21 @@ fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(I
                         rec.guard(IrOp::NE, r, prior)?;
                     }
                     prior = next;
+                }
+            } else if !r.is_const() {
+                // The cells whose stores keep a read of this capture from forwarding
+                // (`opt::mem::alias_blockers`), when all of them were seen to differ.
+                rec.note_object(r, cell);
+                let read = crate::ir::IrIns::new(IrOp::FLOAD, IrType::VAL, r.0, Field::CellContents as u16);
+                let pairs = crate::opt::mem::alias_blockers(rec.ir(), crate::helpers::table(), read);
+                let other = |&(a, b): &(IrRef, IrRef)| if a == r { b } else { a };
+                let differ = pairs
+                    .iter()
+                    .all(|pair| rec.object_address(other(pair)).is_some_and(|address| address != cell.addr()));
+                if differ {
+                    for pair in &pairs {
+                        rec.guard(IrOp::NE, r, other(pair))?;
+                    }
                 }
             }
             Ok(Some((r, cell)))
