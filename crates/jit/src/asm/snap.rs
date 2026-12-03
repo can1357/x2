@@ -280,6 +280,7 @@ impl<B: Backend> Asm<'_, B> {
 
 /// The `RENAME`s of an assembled trace by renamed instruction: [`IrBuf::regsp`] without its
 /// scan of every instruction, for the lookup per snapshot entry of [`exit_snapshots`].
+#[derive(Default)]
 struct Renames {
     /// `(renamed instruction, snapshot, register, spill slot)` by instruction then snapshot,
     /// equal pairs in instruction order.
@@ -287,18 +288,6 @@ struct Renames {
 }
 
 impl Renames {
-    /// The renames of `ir`.
-    fn new(ir: &IrBuf) -> Self {
-        let mut sorted: Vec<(u16, u16, u8, u8)> = ir
-            .inst_refs()
-            .map(|r| ir.ins(r))
-            .filter(|ins| ins.op() == IrOp::RENAME)
-            .map(|ins| (ins.op1, ins.op2, ins.r(), ins.s()))
-            .collect();
-        sorted.sort_by_key(|rename| (rename.0, rename.1));
-        Self { sorted }
-    }
-
     /// [`IrBuf::regsp`]: the register and spill slot of `r` at exit `snapno`.
     fn regsp(&self, ir: &IrBuf, snapno: u32, r: IrRef) -> (u8, u8) {
         let start = self.sorted.partition_point(|rename| rename.0 < r.0);
@@ -529,32 +518,6 @@ fn place(ir: &IrBuf, renames: &Renames, snapno: u32, r: IrRef) -> Result<Loc, As
     Ok(loc)
 }
 
-/// The exit kind of each snapshot: `Sync` for `SNAP_SYNC`, `Raise` for an `ERRCHK`'s
-/// snapshot, `Guard` otherwise.
-fn exit_kinds(ir: &IrBuf) -> Vec<ExitKind> {
-    let mut kinds: Vec<ExitKind> = ir
-        .snaps()
-        .iter()
-        .map(|snap| {
-            if snap.is_sync() {
-                ExitKind::Sync
-            } else {
-                ExitKind::Guard
-            }
-        })
-        .collect();
-    for r in ir.inst_refs() {
-        if ir.op(r) == IrOp::ERRCHK
-            && let Some(n) = ir.snapshot_at(r)
-            && let Some(kind) = kinds.get_mut(n as usize)
-            && *kind == ExitKind::Guard
-        {
-            *kind = ExitKind::Raise;
-        }
-    }
-    kinds
-}
-
 /// The generator records of the snapshot entries `entries` that start at the first generator
 /// marker (jit-ir.md §5.8): per marker, the object's location, its consumer's resume pc, A and
 /// `GEN` frame flags, its image top and the image slots after it; each generator is suspended
@@ -615,38 +578,95 @@ fn generator_records(
     Ok((out, index))
 }
 
-/// Which snapshots an exit can leave through: those covering an assembled guard, and the last
-/// one of a trace without `LOOP` (its tail exit or link).
-fn exit_targets(ir: &IrBuf) -> Vec<bool> {
-    let mut out = vec![false; ir.snaps().len()];
-    let mut looped = false;
-    for r in ir.inst_refs() {
-        let ins = ir.ins(r);
-        looped |= ins.op() == IrOp::LOOP;
-        let sunk = ir.sink_tags && (ins.r() == RID_SINK || ins.r() == RID_SUNK);
-        if ins.t.is_guard()
-            && !sunk
-            && let Some(n) = ir.snapshot_at(r)
-            && let Some(taken) = out.get_mut(n as usize)
-        {
-            *taken = true;
+struct ExitUse {
+    kind: ExitKind,
+    taken: bool,
+}
+
+struct ExitIndex {
+    uses: Vec<ExitUse>,
+    renames: Renames,
+    /// Type-checked and parent-typed slot loads, in ref order. A `CALLG` can overwrite
+    /// any frame slot, so a trace containing one cannot carry these types to its exits.
+    loads: Vec<(IrRef, u32, IrType)>,
+}
+
+impl ExitIndex {
+    fn new(ir: &IrBuf) -> Self {
+        use crate::ir::ops::{SLOAD_INTS, SLOAD_PARENT, SLOAD_TYPECHECK};
+
+        let snaps = ir.snaps();
+        let mut uses: Vec<_> = snaps
+            .iter()
+            .map(|snap| ExitUse {
+                kind: if snap.is_sync() { ExitKind::Sync } else { ExitKind::Guard },
+                taken: false,
+            })
+            .collect();
+        let mut renames = Renames::default();
+        let mut loads = Some(Vec::new());
+        let mut looped = false;
+        let mut next_snap = 0;
+        for r in ir.inst_refs() {
+            let ins = ir.ins(r);
+            let op = ins.op();
+            match op {
+                IrOp::LOOP => looped = true,
+                IrOp::RENAME => renames.sorted.push((ins.op1, ins.op2, ins.r(), ins.s())),
+                IrOp::CALLG => loads = None,
+                IrOp::SLOAD => {
+                    let ty = ins.t.base();
+                    if let Some(loads) = &mut loads
+                        && ins.op2 & (SLOAD_TYPECHECK | SLOAD_PARENT) != 0
+                        && ins.op2 & SLOAD_INTS == 0
+                        && (matches!(ty, IrType::INT | IrType::FLT) || ty.is_heap())
+                    {
+                        loads.push((r, u32::from(ins.op1), ty));
+                    }
+                }
+                _ => {}
+            }
+            let guard =
+                ins.t.is_guard() && !(ir.sink_tags && matches!(ins.r(), RID_SINK | RID_SUNK));
+            if guard || op == IrOp::ERRCHK {
+                // Both streams are in ref order. When snapshots share an instruction,
+                // the last one covers its guard (as in `IrBuf::snapshot_at`).
+                while snaps.get(next_snap).is_some_and(|snap| snap.ins <= r) {
+                    next_snap += 1;
+                }
+                if next_snap != 0 {
+                    let usage = &mut uses[next_snap - 1];
+                    usage.taken |= guard;
+                    if op == IrOp::ERRCHK && usage.kind == ExitKind::Guard {
+                        usage.kind = ExitKind::Raise;
+                    }
+                }
+            }
+        }
+        // The last snapshot of a trace without a loop is its tail exit or link.
+        if !looped && let Some(last) = uses.last_mut() {
+            last.taken = true;
+        }
+        renames.sorted.sort_by_key(|rename| (rename.0, rename.1));
+        Self {
+            uses,
+            renames,
+            loads: loads.unwrap_or_default(),
         }
     }
-    if !looped && let Some(last) = out.last_mut() {
-        *last = true;
-    }
-    out
 }
 
 /// The runtime snapshots of an assembled trace, by exit number (docs/contracts/jit-ir.md
 /// §7.5): every value entry without `NORESTORE` with its location and boxing, every frame
 /// marker as a [`FrameRecord`].
 pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
-    let kinds = exit_kinds(ir);
-    let taken = exit_targets(ir);
-    let renames = &Renames::new(ir);
+    let ExitIndex {
+        uses,
+        renames,
+        loads,
+    } = ExitIndex::new(ir);
+    let renames = &renames;
     let mut out = Vec::with_capacity(ir.snaps().len());
-    let loads = checked_loads(ir);
     // Scratch buffers reused across exits: each exit's records are copied out at their exact
     // length (they live as long as the trace), so building them costs no growth or shrink.
     let mut restore: Vec<RestoreEntry> = Vec::new();
@@ -655,13 +675,12 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
     let none: Arc<[(u32, IrType)]> = Arc::from([]);
     let mut shared = Arc::clone(&none);
     let loop_at = Some(ir.chain(IrOp::LOOP)).filter(|at| at.0 != 0);
-    for (n, snap) in ir.snaps().iter().enumerate() {
+    for (n, (snap, ExitUse { kind, taken })) in ir.snaps().iter().zip(uses).enumerate() {
         let snapno = n as u32;
         // A snapshot no exit leaves through has no locations (nothing allocated it).
-        let taken = taken[n];
         let mut exit = ExitSnapshot {
             pc: snap.pc,
-            kind: kinds[n],
+            kind,
             dict_get_miss: snap.flags & crate::ir::snap::SNAP_DICT_GET_MISS != 0,
             speculated: snap.flags & crate::ir::snap::SNAP_SPECULATED != 0,
             declined: snap.flags & crate::ir::snap::SNAP_DECLINED != 0,
@@ -771,29 +790,6 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
         out.push(exit);
     }
     Ok(out)
-}
-
-/// The typed loads of frame slots (`SLOAD` of an int, a float or a heap kind, type-checked or
-/// of a parent-typed slot), by ref: none when the trace runs a `CALLG`, whose interpreter
-/// step may write any slot.
-fn checked_loads(ir: &IrBuf) -> Vec<(IrRef, u32, IrType)> {
-    use crate::ir::ops::{SLOAD_INTS, SLOAD_PARENT, SLOAD_TYPECHECK};
-    let mut out = Vec::new();
-    for r in ir.inst_refs() {
-        let ins = ir.ins(r);
-        match ins.op() {
-            IrOp::CALLG => return Vec::new(),
-            IrOp::SLOAD
-                if ins.op2 & (SLOAD_TYPECHECK | SLOAD_PARENT) != 0
-                    && ins.op2 & SLOAD_INTS == 0
-                    && (matches!(ins.t.base(), IrType::INT | IrType::FLT) || ins.t.base().is_heap()) =>
-            {
-                out.push((r, u32::from(ins.op1), ins.t.base()));
-            }
-            _ => {}
-        }
-    }
-    out
 }
 
 /// [`ExitSnapshot::typed`] of the exit `exit` whose snapshot covers refs from `ins`: its
@@ -941,6 +937,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exits_use_the_last_snapshot_at_a_guard_and_keep_the_tail() {
+        let mut buf = IrBuf::new(1, 0, 0, 0);
+        let entries = [SnapEntry::new(0, IrRef::NONE, 0)];
+        let shadowed = buf.snapshot(4, 1, 0, 0, &entries).expect("room");
+        buf.duplicate_snapshot(shadowed).expect("room");
+        buf.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0).expect("room");
+        buf.snapshot(6, 1, 0, 0, &entries).expect("room");
+        buf.assembled = true;
+
+        let exits = exit_snapshots(&buf).expect("valid snapshots");
+        assert!(exits[0].entries.is_empty());
+        assert_eq!(exits[1].entries[0].slot, 0);
+        assert_eq!(exits[2].entries[0].slot, 0);
+    }
+
+    #[test]
+    fn an_interpreter_step_invalidates_parent_types_even_for_earlier_exits() {
+        use crate::ir::ops::SLOAD_PARENT;
+
+        let mut buf = IrBuf::new(2, 0, 1, 0);
+        buf.emit(IrOp::SLOAD, IrType::INT, 0, SLOAD_PARENT).expect("room");
+        buf.snapshot(4, 1, 0, 0, &[]).expect("room");
+        buf.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0).expect("room");
+        buf.snapshot(6, 1, 0, 0, &[]).expect("room");
+        buf.assembled = true;
+
+        let exits = exit_snapshots(&buf).expect("valid snapshots");
+        assert_eq!(&*exits[0].typed, &[(0, IrType::INT)]);
+
+        let pc = buf.ki64(6).expect("room");
+        buf.emit(IrOp::CALLG, IrType::NIL, pc.0, 0).expect("room");
+        let exits = exit_snapshots(&buf).expect("valid snapshots");
+        assert!(exits[0].typed.is_empty());
+    }
+
+    #[test]
     fn the_rename_index_agrees_with_the_scan() {
         let mut buf = IrBuf::new(1, 0, 0, 0);
         let values: Vec<IrRef> = (0..6)
@@ -971,7 +1003,7 @@ mod tests {
             buf.ins_mut(rename).expect("ins").set_regsp(reg, 0);
         }
         buf.assembled = true;
-        let index = Renames::new(&buf);
+        let index = ExitIndex::new(&buf).renames;
         for value in &values {
             for snapno in 0..10 {
                 assert_eq!(
