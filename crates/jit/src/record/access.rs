@@ -5603,6 +5603,24 @@ pub(super) fn make_function(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             .ok_or(Abort("bad NEWFUNC arguments"))?;
         parent = origin;
     }
+    // A frame function read from its header (a closure made anew per instance) is not a
+    // constant, and only a constant parent lets the backend build the function inline.
+    // What MAKE_FUNCTION reads from the parent is pinned instead: its globals and builtins,
+    // by identity. The function the recording ran then stands for every parent sharing them.
+    if !parent.is_const() && rec.ir().ty(parent).base() == IrType::FUNC {
+        let recorded = frame_function_value(rec);
+        // SAFETY: every running frame's header holds an exact function.
+        let function = unsafe { frame_function(recorded) };
+        for (field, namespace) in [
+            (Field::FuncGlobals, function.globals()),
+            (Field::FuncBuiltins, function.builtins()),
+        ] {
+            let loaded = rec.emit(IrOp::FLOAD, IrType::VAL, parent.0, field as u16)?;
+            let expected = kval(rec, namespace)?;
+            rec.guard(IrOp::EQ, loaded, expected)?;
+        }
+        parent = rec.kobj(recorded)?;
+    }
     // A sinkable allocation (jit-ir.md §3, `NEWFUNC`): an inlined generator expression's
     // function that nothing but snapshots and its forwarded readonly fields use is made only
     // by an exit that needs it.
