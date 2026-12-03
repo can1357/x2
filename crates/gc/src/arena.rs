@@ -216,7 +216,7 @@ const BANDS: usize = 4;
 const SPARSE_BANDS: usize = 1;
 /// The share of the committed arena bytes (one in this many) that the free slots of
 /// listed dense arenas may add up to while cursors pass them over for empty chunks.
-const HOLE_SHARE: usize = 16;
+const HOLE_SHARE: usize = 8;
 
 /// Bitmap of allocated slots.
 const ALLOCATED: usize = 0;
@@ -1778,7 +1778,7 @@ mod tests {
         let class = SizeClass::from_index(CLASS_COUNT - 1);
         let slots = ARENA_SIZE / class.bytes();
         // Free slots of each dense arena: two such arenas pass the share, one does not.
-        let holes = slots / 8;
+        let holes = slots / 4;
         let base = arenas.span().start;
         let chunk = |slot: NonNull<u8>| (slot.addr().get() - base) / ARENA_SIZE;
         let take = |arenas: &mut Arenas, cursor: &mut Cursor, count: usize| {
