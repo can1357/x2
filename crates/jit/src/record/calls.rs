@@ -1311,6 +1311,56 @@ fn trace_call(
         rec.set(insn.a, result);
         return Ok(true);
     }
+    // Any other native whose identity fixes its trace body ([`helpers::direct_body`]): the
+    // body is called with its receiver and up to three values in registers, without the
+    // window's descriptor decode. A method descriptor's receiver is pinned by its exact
+    // type, a class-method descriptor's class by identity.
+    if id == helpers::TRACE_NATIVE && names.is_none() && helpers::plan_sink(callee, names).is_none()
+        && let first = slots.clone().next().map(|slot| rec.value(slot))
+        && let Some((def, body, kind)) = helpers::direct_body(runtime(rec), callee, first)
+    {
+        let (this, rest) = match kind {
+            helpers::DirectReceiver::Bound(bound) => (bound, slots.clone()),
+            _ => (rec.value(slots.start), slots.start + 1..slots.end),
+        };
+        let values: Vec<Value> = rest.clone().map(|slot| rec.value(slot)).collect();
+        // `trace_declines` cannot probe a class-method descriptor: its decline stays generic.
+        if def.probe.is_some_and(|probe| !probe(runtime_mut(rec), this, &values, Value::NONE)) {
+            return Ok(false);
+        }
+        let instance = match kind {
+            helpers::DirectReceiver::Instance => heap_ref(rec, slots.start)?,
+            _ => None,
+        };
+        if rest.len() <= 3 && (instance.is_some() || !matches!(kind, helpers::DirectReceiver::Instance)) {
+            guard_target(rec, callee_slot, callee, def)?;
+            let receiver = match (kind, instance) {
+                (helpers::DirectReceiver::Bound(bound), _) => rec.constant(bound)?,
+                (_, Some(object)) => {
+                    guard_type_is(rec, object, runtime(rec).type_of(this))?;
+                    object
+                }
+                _ => {
+                    let class = value_ref(rec, slots.start)?;
+                    guard_identity(rec, class, this)?
+                }
+            };
+            let mut args = [IrRef::NONE; 3];
+            for (arg, slot) in args.iter_mut().zip(rest.clone()) {
+                *arg = value_ref(rec, slot)?;
+            }
+            let result = if rest.len() == 3 {
+                let address = access::kptr(rec, core::ptr::from_ref(body).addr())?;
+                let result = helpers::call(rec, helpers::natives::JS_NATIVE_THREE, &[address, receiver, args[0], args[1], args[2]])?;
+                rec.guard_accepted(result)?;
+                result
+            } else {
+                direct_native(rec, body, receiver, &args[..rest.len()])?
+            };
+            rec.set(insn.a, result);
+            return Ok(true);
+        }
+    }
     let direct = if id == helpers::TRACE_FOREIGN {
         direct_site(rec, callee, &slots, names)
     } else {

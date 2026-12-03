@@ -2924,6 +2924,54 @@ unsafe extern "C" fn buffer_len(
         .map_or(0, |(_, _, count, _)| count as i64)
 }
 
+/// What a direct call of a native's trace body passes as its receiver ([`direct_body`]).
+#[derive(Clone, Copy)]
+pub enum DirectReceiver {
+    /// The callee's own receiver, which its identity fixes.
+    Bound(Value),
+    /// The call's first value, an object of an exact type the trace guards (a method
+    /// descriptor's instance).
+    Instance,
+    /// The call's first value, a class the trace guards by identity (a class-method
+    /// descriptor's class).
+    Class,
+}
+
+/// The definition and trace body of the native `callee` and the receiver a call whose first
+/// value is `first` gives the body, when compiled code may call the body directly under the
+/// callee's identity and definition guards ([`TRACE_NATIVE_DIRECT`],
+/// [`natives::JS_NATIVE_THREE`]) instead of through [`TRACE_NATIVE`]'s window. `None` for a
+/// callee without a trace body, one made per use, or a first value its descriptor would
+/// refuse. Pure.
+pub fn direct_body(
+    rt: &Rt,
+    callee: Value,
+    first: Option<Value>,
+) -> Option<(&'static MethodDef, &'static objects::typeobj::TraceFn, DirectReceiver)> {
+    let (def, receiver) = match descr::native_entry(callee) {
+        // A function bound to `None`, a module or a class is one object for the program's
+        // life; one bound to anything else (a promise's resolving function) is made per
+        // use, and an identity guard on it would fail at every execution.
+        Some(NativeEntry::Bound { def, bound })
+            if bound.is_none()
+                || Gc::<Type>::downcast(bound).is_some()
+                || Gc::<vm::module::Module>::downcast(bound).is_some() =>
+        {
+            (def, DirectReceiver::Bound(bound))
+        }
+        Some(NativeEntry::Bound { .. }) => return None,
+        Some(NativeEntry::Unbound { def, owner }) => {
+            let first = first.filter(|first| first.kind() == Kind::Obj)?;
+            (def, descr::receiver_fits(rt.type_of(first), owner).then_some(DirectReceiver::Instance)?)
+        }
+        None => {
+            let (def, owner) = descr::class_method_entry(callee)?;
+            (def, descr::class_fits(first?, owner).then_some(DirectReceiver::Class)?)
+        }
+    };
+    Some((def, def.trace.as_ref()?, receiver))
+}
+
 /// [`TRACE_NATIVE_DIRECT`].
 ///
 /// # Safety

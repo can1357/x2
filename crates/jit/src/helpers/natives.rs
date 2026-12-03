@@ -19,6 +19,18 @@ unsafe extern "C" fn native_four(th: *mut Thread, body: *const objects::typeobj:
     body(rt, Value::NONE, &[a, b, c, d], Value::NONE).map_or(Value::MISSING.to_bits(), to_abi)
 }
 
+/// [`JS_NATIVE_THREE`].
+///
+/// # Safety
+/// As [`native_four`]; `receiver` is what the guarded callee gives its body.
+unsafe extern "C" fn native_three(th: *mut Thread, body: *const objects::typeobj::TraceFn,
+    receiver: Value, a: Value, b: Value, c: Value) -> u64 {
+    // SAFETY: the recorder guards the exact callee, whose definition is static.
+    let (rt, body) = unsafe { (runtime(th), *body) };
+    if tool_active(rt) { return Value::MISSING.to_bits(); }
+    body(rt, receiver, &[a, b, c], Value::NONE).map_or(Value::MISSING.to_bits(), to_abi)
+}
+
 /// [`JS_ARGUMENTS`].
 ///
 /// # Safety
@@ -42,6 +54,10 @@ super::js_helpers!(natives;
     /// A guarded standalone definition's checked body, four positional values and no receiver;
     /// like `trace_native`, the body runs no guest code.
     JS_NATIVE_FOUR => ("js_native_four", native_four, &[TH, ArgKind::Ptr, VL, VL, VL, VL], IrType::VAL,
+        ALLOC_RAISE.with(Effects::STORE)),
+    /// A guarded definition's checked body with its receiver and three positional values
+    /// ([`super::direct_body`]); like `trace_native`, the body runs no guest code.
+    JS_NATIVE_THREE => ("js_native_three", native_three, &[TH, ArgKind::Ptr, VL, VL, VL, VL], IrType::VAL,
         ALLOC_RAISE.with(Effects::STORE)),
     /// Callback-free deep equality on live data; UNBOUND replays an observable comparison.
     JS_DEEP_EQUALS => ("js_deep_equals", deep_equals, &[TH, VL, VL, VL], IrType::VAL, Effects::LOAD),
