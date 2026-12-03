@@ -292,7 +292,10 @@ pub unsafe fn restore(
     }
     let wides = dedup_sorted(big);
     let sunk = snapshot.sunk.len();
-    let count = sunk + wides.len();
+    // The coroutines of inline async bodies that nothing could observe on the trace are
+    // made here, after the sunk objects (a body's function may be one) and the big ints.
+    let lazy = snapshot.frames.iter().filter(|frame| frame.eager_lazy()).count();
+    let count = sunk + wides.len() + lazy;
     let mut objects_inline = [const { MaybeUninit::uninit() }; 8];
     let mut objects_heap = None;
     let objects_at = few(&mut objects_inline, &mut objects_heap, Value::NONE, count).as_mut_ptr();
@@ -317,6 +320,37 @@ pub unsafe fn restore(
                 };
                 // SAFETY: `sunk + index` is inside `objects`; the slot is rooted.
                 unsafe { objects_at.add(sunk + index).write(value) };
+            }
+        }
+        if made && lazy != 0 {
+            // SAFETY: caller contract; nothing else borrows the interpreter state here.
+            let vm = unsafe { VmThread::from_thread(th) };
+            let mut index = sunk + wides.len();
+            for frame in snapshot.frames.iter().filter(|frame| frame.eager_lazy()) {
+                // The body's function: the frame's constant, or the value of its header entry.
+                let function = frame.function.constant().or_else(|| {
+                    let header = i64::from(frame.base_slot) + FUNC_SLOT as i64;
+                    let entry = snapshot.entries.iter().find(|entry| i64::from(entry.slot) == header)?;
+                    Some(match entry.loc {
+                        // SAFETY: a sunk index names a materialised, rooted object.
+                        Loc::Sunk(at) if usize::from(at) < sunk => unsafe {
+                            objects_at.add(usize::from(at)).read()
+                        },
+                        Loc::Sunk(_) => Value::NONE,
+                        // SAFETY: caller contract: the exit's spill area is live.
+                        loc => box_value(unsafe { state.raw(loc) }, entry.ty),
+                    })
+                });
+                let object = function
+                    .and_then(Gc::<Function>::exact)
+                    .and_then(|function| vm::jit_api::alloc_traced_eager(vm, function).ok());
+                let Some(object) = object else {
+                    made = false;
+                    break;
+                };
+                // SAFETY: `index` is inside `objects`; the slot is rooted.
+                unsafe { objects_at.add(index).write(object.value()) };
+                index += 1;
             }
         }
         made
@@ -383,6 +417,7 @@ pub unsafe fn restore(
         }
         let mut frame_count = 0;
         let mut resume = snapshot.pc;
+        let mut lazy_index = sunk + wides.len();
         for frame in &snapshot.frames {
             if running && !pushed {
                 // (No frame above a generator that is not running: the exit raises at the
@@ -405,6 +440,19 @@ pub unsafe fn restore(
             // The body of an inline JS async call is the `GEN` frame the call's in-driver
             // start pushes (`vm::generator::resume_for_js_call`).
             let eager = frame.eager();
+            let made_here = if frame.eager_lazy() {
+                let coroutine = objects_at.add(lazy_index).read();
+                lazy_index += 1;
+                if AnyGen::downcast(coroutine).is_none() {
+                    // Its allocation failed: raise at the call in its caller, as for a
+                    // frame without its function.
+                    resume = frame.ret_pc.saturating_sub(1);
+                    break;
+                }
+                Some(coroutine)
+            } else {
+                None
+            };
             let (kind, flags) = if frame.flags & FRAME_CONT != 0 {
                 (FrameKind::Cont, frame.flags & !FRAME_CONT)
             } else if eager {
@@ -415,12 +463,34 @@ pub unsafe fn restore(
             callee
                 .offset(RET_SLOT)
                 .write(FrameRet::new(caller_code.at(frame.ret_pc), kind).to_value());
+            // (A `GEN` frame has no argument count: an inline body's word says who makes
+            // its coroutine.)
+            let nargs = if eager { 0 } else { u32::from(frame.nargs) };
             callee
                 .offset(INFO_SLOT)
-                .write(FrameInfo::new(frame.ret_dst, flags, u32::from(frame.nargs)).to_value());
+                .write(FrameInfo::new(frame.ret_dst, flags, nargs).to_value());
+            if let Some(coroutine) = made_here {
+                // As `resume_for_js_call` leaves them: slot 0 and the call window's saved
+                // word (the call's core word and X word end at the resume pc, after a
+                // `WIDE` prefix when the frame's flags say so).
+                callee.write(coroutine);
+                let canon = caller_code.canon();
+                let wide = frame.flags & vm::generator::INFO_ITER_WIDE != 0;
+                let at = (frame.ret_pc as usize).saturating_sub(2 + usize::from(wide));
+                let window = match (wide, canon.get(at), canon.get(at + 1)) {
+                    (true, Some(first), Some(second)) => Some(Wide::new(*first, *second).b()),
+                    (false, Some(word), _) => Some(word.b()),
+                    _ => None,
+                };
+                if let Some(window) = window {
+                    let slot = vm::generator::task_saved_slot(window, usize::from(frame.ret_dst));
+                    caller_base.add(slot).write(coroutine);
+                }
+            }
             if eager && let Some(object) = AnyGen::downcast(callee.read()) {
-                // Slot 0 (among the entries written above) is the coroutine the trace made:
-                // running, its handled-exception entry linked above its caller's.
+                // Slot 0 is the body's coroutine (made by the trace and among the entries
+                // written above, or made here): running, its handled-exception entry
+                // linked above its caller's.
                 vm::jit_api::adopt_traced_eager(VmThread::from_thread(th), object);
             }
             caller_base = callee;

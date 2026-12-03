@@ -162,6 +162,10 @@ impl FrameCallee {
     }
 }
 
+/// `nargs` of the frame of an inline JS async call's body ([`FrameRecord::eager`], whose
+/// `GEN` frame has none) whose coroutine the exit makes ([`FrameRecord::eager_lazy`]).
+pub const EAGER_LAZY: u16 = 1;
+
 /// One inlined frame of a snapshot (docs/contracts/jit-ir.md §5.2 frame marker).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FrameRecord {
@@ -188,6 +192,12 @@ impl FrameRecord {
     pub const fn eager(&self) -> bool {
         self.flags & (crate::record::FRAME_CONT | vm::generator::INFO_JS_ASYNC_RESUMER)
             == vm::generator::INFO_JS_ASYNC_RESUMER
+    }
+
+    /// Whether the body's coroutine does not exist yet ([`EAGER_LAZY`] in `nargs`): nothing
+    /// could observe it on the trace, and the exit makes it with the frame.
+    pub const fn eager_lazy(&self) -> bool {
+        self.eager() && self.nargs == EAGER_LAZY
     }
 
     /// One past the frame's last slot, relative to the loop frame's BASE: `base_slot +

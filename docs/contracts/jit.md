@@ -1333,20 +1333,24 @@ promise and run the original await.
 
 A trace records through such a call (`Recorder::push_eager_frame`, for the reference,
 `this` method and `CALL_PY_EXACT` forms the interpreter starts in the driver; not while an
-allocation observer is armed, guarded). `JS_CORO_NEW` makes the coroutine (running, image
-empty) and the body is an inlined frame above the caller's, as `resume_for_js_call` pushes
-it: slot 0 the coroutine, the receiver and arguments bound from the window. Its first
-`YIELD JS_AWAIT` of an exact promise (type guard) or a primitive (`JS_AWAITS_QUIETLY`)
-suspends the coroutine (`access::gen_suspend` of every slot below the live top, under a
+allocation observer is armed, guarded). The body is an inlined frame above the caller's,
+as `resume_for_js_call` pushes it, the receiver and arguments bound from the window. Its
+coroutine (slot 0, and the call window's saved word) is not made at the call: nothing reads
+it while the body runs on the trace. Its first `YIELD JS_AWAIT` of an exact promise (type
+guard) or a primitive (`JS_AWAITS_QUIETLY`) makes it (`JS_CORO_NEW`: running, image empty),
+suspends it (`access::gen_suspend` of every slot below the live top, under a
 `gen.image_capacity` guard) and `JS_ASYNC_SUSPENDED` makes and subscribes the driver
 promise; its `RETURN` of a primitive or of an exact promise adopted without a `then`
 lookup gives `JS_ASYNC_RETURNED`'s promise (the helper declines anything else before any
-effect). Neither helper runs guest code. Any other await or return, and one inside a catch
-clause, ends the trace before the call. An exit inside the body rebuilds its frame as a
-`GEN` frame with `INFO_JS_ASYNC_RESUMER`, the coroutine in the call window's saved word,
-and links the coroutine's handled-exception entry (`exit::restore` only: such a snapshot
-gets no fast exit block and no link tail); a side trace starts in it as in a function
-frame. The immediately-awaited-return shortcut is not taken on a trace.
+effect) and no coroutine ever exists. Neither helper runs guest code. Any other await or
+return, and one inside a catch clause, ends the trace before the call. An exit inside the
+body rebuilds its frame as a `GEN` frame with `INFO_JS_ASYNC_RESUMER` and links the
+coroutine's handled-exception entry; a frame marker whose argument count is
+`trace::EAGER_LAZY` has the exit make the coroutine first, with the sunk objects, and
+write it to slot 0 and the saved word (`exit::restore` only: such a snapshot gets no fast
+exit block and no link tail). A side trace starts in the body as in a function frame, its
+coroutine still unmade when its parent's was. The immediately-awaited-return shortcut is
+not taken on a trace.
 
 The async driver can deliver a native generator's yielded item without creating an
 iterator-result object. The compiler emits a `YIELD JS_AWAIT_NEXT_ITEM A, B` followed

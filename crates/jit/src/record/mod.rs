@@ -652,6 +652,11 @@ struct EagerCall {
     window: usize,
     /// The `FrameInfo` flags of the `GEN` frame `resume_for_js_call` pushes for the call.
     flags: u16,
+    /// The coroutine is not made yet: nothing can observe it while the body runs on the
+    /// trace, so it is made where the body first suspends ([`Recorder::eager_yield`]) or by
+    /// the exit that rebuilds the frame (`trace::EAGER_LAZY`); a body that returns without
+    /// suspending never has one.
+    lazy: bool,
 }
 
 struct InlineFrame {
@@ -766,6 +771,16 @@ impl InlineFrame {
             vm::frame::CONT_WITH_ENTER | FRAME_CONT
         } else {
             0
+        }
+    }
+
+    /// The argument count of the frame's snapshot marker; an inline async body's `GEN` frame
+    /// has none, and the word says whether the exit makes its coroutine.
+    const fn data_nargs(&self) -> u16 {
+        match self.eager {
+            Some(eager) if eager.lazy => crate::trace::EAGER_LAZY,
+            Some(_) => 0,
+            None => self.nargs,
         }
     }
 
@@ -1440,7 +1455,7 @@ impl Recorder {
                     .checked_sub(2 + wide)
                     .and_then(|start| decode(self.code, start))
                     .ok_or(Abort("side trace in an async body without its call"))?;
-                Some(EagerCall { window: call.b, flags: frame.flags })
+                Some(EagerCall { window: call.b, flags: frame.flags, lazy: frame.eager_lazy() })
             } else {
                 None
             };
@@ -1516,7 +1531,7 @@ impl Recorder {
                 value,
                 ret_pc: frame.ret_pc,
                 ret_dst: frame.ret_dst,
-                nargs: frame.nargs,
+                nargs: if eager.is_some() { 0 } else { frame.nargs },
                 caller_code: self.code,
                 caller_live: core::mem::replace(&mut self.live, live),
                 caller_baseslot: self.baseslot,
@@ -1573,8 +1588,12 @@ impl Recorder {
                     .slots
                     .get(index)
                     .is_some_and(|&r| r != IrRef::NONE_OPERAND);
-                // (An inline async body's coroutine, its slot 0, whatever the liveness.)
-                let forced = relative == 0 && self.frames[level].eager.is_some();
+                // (An inline async body's coroutine, its slot 0, whatever the liveness;
+                // one the parent had not made is not there when this trace is entered.)
+                let forced = relative == 0 && self.frames[level].eager.is_some_and(|eager| !eager.lazy);
+                if relative == 0 && self.frames[level].eager.is_some_and(|eager| eager.lazy) {
+                    continue;
+                }
                 if known
                     || (!forced
                         && (!is_live
@@ -1589,7 +1608,7 @@ impl Recorder {
             }
             // The coroutine an inline async call keeps in its window's saved word, when the
             // caller is an inlined frame too (the loop frame's stays in memory).
-            if level > 0 && let Some(eager) = self.frames[level].eager {
+            if level > 0 && let Some(eager) = self.frames[level].eager.filter(|eager| !eager.lazy) {
                 let frame = &self.frames[level];
                 let index = frame.caller_baseslot
                     + vm::generator::task_saved_slot(eager.window, usize::from(frame.ret_dst));
@@ -3801,7 +3820,7 @@ impl Recorder {
                 } else {
                     let slot =
                         u32::try_from(frame.base_slot).map_err(|_| Abort("slot out of range"))?;
-                    let data = FrameData::new(frame.ret_pc, frame.data_flags(), frame.nargs);
+                    let data = FrameData::new(frame.ret_pc, frame.data_flags(), frame.data_nargs());
                     let marker = frame.marker;
                     entries.push(SnapEntry::frame(slot, marker, frame.ret_dst));
                     entries.push(SnapEntry(data.0));
@@ -6064,15 +6083,17 @@ impl Recorder {
     }
 
     /// Enters the body of the JS async function `function` for the call being recorded, as
-    /// the interpreter's in-driver start does (`vm::call::start_js_coroutine`): the coroutine
-    /// is made (`JS_CORO_NEW`, running, its image empty) and kept in the call window's spare
-    /// header word, and the body's frame starts above the caller's with the coroutine in slot
-    /// 0, `receiver` (or `undefined` with `implicit_this`) and `args` bound as its parameters,
-    /// missing ones `undefined`. `typed` is the guarded function, `boxed` its value.
+    /// the interpreter's in-driver start does (`vm::call::start_js_coroutine`): the body's
+    /// frame starts above the caller's with `receiver` (or `undefined` with `implicit_this`)
+    /// and `args` bound as its parameters, missing ones `undefined`. `typed` is the guarded
+    /// function. The coroutine (the frame's slot 0, kept in the call window's spare header
+    /// word too) is not made here ([`EagerCall::lazy`]): nothing reads it while the body
+    /// runs on the trace.
     ///
     /// The frame is a `GEN` frame with `INFO_JS_ASYNC_RESUMER` at exits (`exit::restore`
-    /// links its handled-exception entry); its first `await` ([`Self::eager_yield`]) or its
-    /// `RETURN` ([`Self::eager_return`]) ends the call with the driver promise in A.
+    /// makes the coroutine and links its handled-exception entry); its first `await`
+    /// ([`Self::eager_yield`]) or its `RETURN` ([`Self::eager_return`]) ends the call with the
+    /// driver promise in A.
     ///
     /// # Errors
     /// The abort when the body is not recorded (the trace then ends before the call).
@@ -6080,7 +6101,6 @@ impl Recorder {
         &mut self,
         function: Gc<Function>,
         typed: IrRef,
-        boxed: IrRef,
         receiver: Option<IrRef>,
         args: &[IrRef],
         implicit_this: bool,
@@ -6136,13 +6156,9 @@ impl Recorder {
             return Err(Abort("malformed JS function"));
         }
         let live = live_of(code)?;
-        let made = crate::helpers::call(self, crate::helpers::natives::JS_CORO_NEW, &[boxed])?;
-        let g = self.emit(IrOp::UNBOX, IrType::OBJ.guarded(), made.0, 0)?;
         let ret_dst = u16::try_from(insn.a).map_err(|_| Abort("slot out of range"))?;
         let window = self.code.framesize() + FRAME_HEADER_SLOTS;
         let base_slot = self.baseslot + window;
-        let saved = self.baseslot + vm::generator::task_saved_slot(insn.b, insn.a);
-        self.put(saved, g);
         let marker = if typed.is_const() {
             typed
         } else {
@@ -6177,13 +6193,13 @@ impl Recorder {
             eager: Some(EagerCall {
                 window: insn.b,
                 flags: vm::generator::INFO_JS_ASYNC_RESUMER | wide,
+                lazy: true,
             }),
         });
         self.code = code;
         self.baseslot = base_slot;
         self.cur_base = self.cur_base.wrapping_add(window);
         self.slots.truncate(base_slot);
-        self.put(base_slot, g);
         // As `vm::generator::AnyGen::bind_args`: the receiver first.
         let first = base_slot + code.param_base();
         if let Some(this) = this {
@@ -6219,16 +6235,42 @@ impl Recorder {
         Ok(())
     }
 
-    /// The coroutine of the inline async body being recorded, whose handled-exception entry
-    /// must be empty where the body leaves its frame (the trace runs the body with the entry
-    /// unlinked and never stores it).
-    fn eager_coroutine(&mut self) -> RecResult<IrRef> {
+    /// Where the inline async body being recorded leaves its frame, its coroutine's
+    /// handled-exception entry must be empty: the trace runs the body with the entry unlinked
+    /// and never stores it.
+    fn eager_leaves(&self) -> RecResult<EagerCall> {
+        let eager = self
+            .frames
+            .last()
+            .and_then(|frame| frame.eager)
+            .ok_or(Abort("not an async body"))?;
         let object = AnyGen::downcast(self.value(0)).ok_or(Abort("async body without its coroutine"))?;
         if !object.exc().value().is_none() {
             return Err(Abort("async body left in a catch clause"));
         }
-        // (Typed: a side trace that starts in the body loads it from the frame.)
-        access::heap_ref(self, 0)?.ok_or(Abort("async body without its coroutine"))
+        Ok(eager)
+    }
+
+    /// The coroutine of the inline async body being recorded: made now when the trace has
+    /// not made it yet (`JS_CORO_NEW`: running, its image empty), and from here on the
+    /// frame's slot 0 and the call window's saved word, which exits restore.
+    fn eager_coroutine(&mut self, eager: EagerCall) -> RecResult<IrRef> {
+        if !eager.lazy {
+            // (Typed: a side trace that starts in the body loads it from the frame.)
+            return access::heap_ref(self, 0)?.ok_or(Abort("async body without its coroutine"));
+        }
+        let function = self.frames.last().map(|frame| frame.function).ok_or(Abort("not an async body"))?;
+        let function = self.boxed(function)?;
+        let made = crate::helpers::call(self, crate::helpers::natives::JS_CORO_NEW, &[function])?;
+        let g = self.emit(IrOp::UNBOX, IrType::OBJ.guarded(), made.0, 0)?;
+        let frame = self.frames.last_mut().ok_or(Abort("not an async body"))?;
+        frame.eager = Some(EagerCall { lazy: false, ..eager });
+        let saved = frame.caller_baseslot
+            + vm::generator::task_saved_slot(eager.window, usize::from(frame.ret_dst));
+        let base = self.baseslot;
+        self.put(saved, g);
+        self.put(base, g);
+        Ok(g)
     }
 
     /// The first `await` of an inline async call's body (`YIELD … JS_AWAIT`), as the
@@ -6241,7 +6283,7 @@ impl Recorder {
         if insn.c as u32 != compiler::opflags::YIELD_JS_AWAIT {
             return Err(Abort("async body suspends in an iteration step"));
         }
-        let g = self.eager_coroutine()?;
+        let eager = self.eager_leaves()?;
         let awaited = self.value(insn.a);
         let rt = access::runtime(self);
         if !vm::jit_api::awaits_quietly(rt, awaited) {
@@ -6269,6 +6311,7 @@ impl Recorder {
                 value
             }
         };
+        let g = self.eager_coroutine(eager)?;
         let image_top = self.code.live_top(insn.pc).min(self.code.framesize());
         let top = u32::try_from(image_top).map_err(|_| Abort("slot out of range"))?;
         // The helper sized the image by what the function's suspensions needed so far
@@ -6308,10 +6351,11 @@ impl Recorder {
     /// `RETURN`/`RETURN_NONE` of an inline async call's body that never suspended, as the
     /// interpreter's `finish` and `end_js_call` do it: `JS_ASYNC_RETURNED` resolves a fresh
     /// promise with the value (declining, before any effect, a value whose resolution reads
-    /// guest state), and the call gives the promise. The coroutine is dropped as it is: the
-    /// trace made it and nothing else holds it.
+    /// guest state), and the call gives the promise. No coroutine is needed: one the trace
+    /// has not made never exists, and one a side trace found in the frame is dropped as it is
+    /// (only the frame held it).
     fn eager_return(&mut self, insn: &Insn) -> RecResult<()> {
-        self.eager_coroutine()?;
+        self.eager_leaves()?;
         let value = if insn.op == Op::RETURN {
             // SAFETY: the recording's thread; only read.
             let vm = unsafe { VmThread::from_thread(self.st.th) };

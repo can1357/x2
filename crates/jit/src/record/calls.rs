@@ -2021,13 +2021,12 @@ fn eager_call(
     } else {
         guard_linked_closure(rec, actual, code)?
     };
-    let boxed = value_ref(rec, target_slot)?;
     let receiver = match receiver {
         Some(slot) => Some(rec.get_val(slot)?),
         None => None,
     };
     let args = args.map(|slot| rec.get_val(slot)).collect::<RecResult<Vec<_>>>()?;
-    rec.push_eager_frame(function, typed, boxed, receiver, &args, implicit_this)
+    rec.push_eager_frame(function, typed, receiver, &args, implicit_this)
 }
 
 /// Whether `function` is a JS async function.
