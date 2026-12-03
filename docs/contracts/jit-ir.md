@@ -8,7 +8,7 @@ Wave 0: INT is the 47-bit payload shifted left by 17; snapshot entries are 64 bi
 rooted by a per-trace root range and freed only by a full flush (v1); entry is the C-ABI
 trampoline `x2_jit_enter(th, base, mcode, kbase) -> u64`, every exit goes through one handler
 that calls `x2_jit_exit(th, exit_state, trace, exitno) -> ExitResult`; pinned registers in traces
-arm64 BASE=x19 TH=x20, x86-64 BASE=rbx TH=r12; `CALLG` only at inline depth 0 in Phase 13;
+arm64 BASE=x19 TH=x20, x86-64 BASE=rbx TH=r12; `CALLG` at any inline depth (§5.5);
 entry bytes `JLOOP = 0xe0`, `JENTER = 0xe1`.
 
 ## 1. Instruction format (`ir::IrIns`, `ir::IrRef`)
@@ -359,7 +359,7 @@ set), **M** guard bit mandatory.
 | 72 | `CALLL` | ref | lit | L | per CallInfo | helper that only reads memory |
 | 73 | `CALLA` | ref | lit | A | per CallInfo | helper that allocates (publishes pc/base, §6) |
 | 74 | `CALLS` | ref | lit | S | per CallInfo | helper with stores or Python (Phase 13: no Python) |
-| 75 | `CALLG` | ref | — | S | nil | run one interpreter instruction (op1 `K32` word offset of its pc, depth 0); writes back the current snapshot first (§5.5) |
+| 75 | `CALLG` | ref | lit | S | nil | run one interpreter instruction (op1 `K32` word offset of its pc in the snapshot's innermost frame; op2 0 in the loop frame, inside inlined frames the distance in words to where the recorded step went on); writes back the current snapshot first (§5.5) |
 | 76 | `NEWITER` | ref | lit | A M | obj | guard: new exact iterator over list/tuple op1 at index 0 (op2: 0 list, 1 tuple), or an exhausted `range_iterator` of step 1 (op2 2, op1 the `KOBJ` of the `range_iterator` type; the stores after it set `rangeit.current` and `rangeit.remaining`, ADR 0161); sinkable, §5.6; unsunk: the `new_iter` helper (on the sequence, or on the type for kind 2) + `NE MISSING`, §6.2 |
 | 79 | `ABAR` | ref | ref | S | nil | indexed write barrier on exact list/dict op1; op2 is an `i64` physical entry index, or `CARG(index, boxed_value)` to skip immediates. Dict subclasses tagged `obj` use the whole-owner `OBAR`. |
 | 80 | `DPROBE` | ref | ref | L M | i64 | identity probe of dict entries op1; op2 chains indices, boxed key, hash, mask and layout; guards a hit (entry index or bucket) or absence (EMPTY; §3.6) |
@@ -449,8 +449,8 @@ widened from binary32 (`F32UNPACK`, `CONV f32→flt`) is that value.
 
 ### 3.5 Bytecode → IR (canonical opcodes, `crates/abi/src/opcodes.rs`)
 
-"P13" = recorded in Phase 13, "P14" = Phase 14, "G" = `CALLG` at depth 0 (abort inside an
-inlined frame in Phase 13), "abort" = the recording stops. A quickened form in place selects
+"P13" = recorded in Phase 13, "P14" = Phase 14, "G" = `CALLG` (inside inlined
+frames as §5.5 says), "abort" = the recording stops. A quickened form in place selects
 the lowering; the canonical opcode with no matching form uses its generic row.
 
 | Family | Opcodes | IR |
@@ -910,7 +910,7 @@ before returning (else the `J*` handler would re-enter at once).
 
 ### 5.5 `CALLG`
 
-`CALLG k` (k = `K32` word offset of the instruction, depth 0): the backend writes every value
+`CALLG k` (k = `K32` word offset of the instruction) in the loop frame: the backend writes every value
 entry of the current snapshot without `NORESTORE` into its slot (as an exit would), publishes
 `th.pc`/`th.base`, calls the stepping helper (`CallInfo` "step", §6), then the recorder emits:
 `FLOAD th.pc` == `KPTR(next pc)` and `FLOAD th.base` == `BASE` guards on a `SNAP_SYNC` snapshot,
@@ -919,6 +919,34 @@ the recorder pins the callee in `R[B-2]` on the instruction's snapshot (`generic
 class by identity, any other heap callee by `FLOAD hdr.type == KPTR(type)`. The callee ran no
 Python frame at recording, so a polymorphic site that later reaches a Python callee exits
 before the call, where a side trace can inline it.
+
+**Inside inlined frames** (`CALLG k #d`, `d` != 0: the distance in words from the instruction
+to the one the recorded step went on at). The frames exist only in the trace, so the step
+makes them real as an exit through the snapshot would (§5.3): the backend writes the value
+entries of every frame and, per frame marker, the four header words (`asm::Asm::step_frames`),
+then calls `vm::dispatch::x2_jit_step_frames(th, pc, innermost base, next, depth)`, which adds
+the frames to `th.depth`, raises the high-water mark, links the handled-exception entry of each
+inline async body's coroutine (slot 0 of its `GEN` frame) and steps. The recorder first boxes
+wide ints in every frame and makes the coroutine of each inline async body that has none
+(`JS_CORO_NEW`): the snapshot has no `EAGER_LAZY` marker, no generator marker, no sunk object
+and no deferred store, so machine code alone writes it. Outcomes:
+
+- The step ended at `next` in the same frame and made no frame object for an inlined frame:
+  the helper unlinks the entries, takes the frames off `th.depth` and returns `STEP_EXIT`; the
+  trace goes on. `th.depth` never counts inlined frames while trace code runs.
+- Any other boundary in the driver (a caught exception, another branch, an entered frame), or
+  a frame object made for one of the frames (it reads its frame on the stack): the frames stay
+  real, the helper returns `STEP_ELSEWHERE`, the trace leaves through its step exit and the
+  engine continues the driver at the published pair. No guard and no `SNAP_SYNC` snapshot
+  follows such a `CALLG`.
+- A driver exit word (an exception out of an `ENTRY` frame): as in the loop frame.
+
+After it the recorder forgets the loop frame's slots (they load on demand) and loads at once,
+before anything can collect, every slot of an inlined frame that is live: the callers' as the
+snapshot listed them, the innermost frame's by the liveness at `next`. Header words, saved
+words and an async body's coroutine keep their refs. Not stepped (the callee is then not
+recorded through): a frame stack with a generator body, an inlined consumer, an elided raise
+or an overridden snapshot.
 
 On arm64, `th.pc` and `th.base` are adjacent words. Calls and fast exits publish the pair
 with one `stp`; an exit from an inlined frame supplies its innermost base.

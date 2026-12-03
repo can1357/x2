@@ -25,7 +25,7 @@ use core::mem::MaybeUninit;
 use core::ptr::{NonNull, with_exposed_provenance_mut};
 
 use abi::{
-    CALLER_BASE_SLOT, CallerBase, FRAME_HEADER_SLOTS, FUNC_SLOT, FrameInfo, FrameKind, FrameRet,
+    CALLER_BASE_SLOT, CallerBase, FRAME_HEADER_SLOTS, FUNC_SLOT, FrameRet,
     INFO_SLOT, Op, RET_SLOT, Thread, Value, Wide,
 };
 use abi::{GcHeader, RootRange};
@@ -40,7 +40,6 @@ use vm::generator::AnyGen;
 
 use crate::ir::FieldKind;
 use crate::ir::sunk::SunkTarget;
-use crate::record::FRAME_CONT;
 use crate::trace::{BoxType, ExitSnapshot, GenRecord, Loc, RestoreEntry, SunkKind, SunkRecord};
 
 /// The register state at an exit, stored by the exit handler on the native stack
@@ -453,22 +452,11 @@ pub unsafe fn restore(
             } else {
                 None
             };
-            let (kind, flags) = if frame.flags & FRAME_CONT != 0 {
-                (FrameKind::Cont, frame.flags & !FRAME_CONT)
-            } else if eager {
-                (FrameKind::Gen, frame.flags)
-            } else {
-                (FrameKind::Py, frame.flags)
-            };
+            let (kind, info) = frame.header();
             callee
                 .offset(RET_SLOT)
                 .write(FrameRet::new(caller_code.at(frame.ret_pc), kind).to_value());
-            // (A `GEN` frame has no argument count: an inline body's word says who makes
-            // its coroutine.)
-            let nargs = if eager { 0 } else { u32::from(frame.nargs) };
-            callee
-                .offset(INFO_SLOT)
-                .write(FrameInfo::new(frame.ret_dst, flags, nargs).to_value());
+            callee.offset(INFO_SLOT).write(info.to_value());
             if let Some(coroutine) = made_here {
                 // As `resume_for_js_call` leaves them: slot 0 and the call window's saved
                 // word (the call's core word and X word end at the resume pc, after a

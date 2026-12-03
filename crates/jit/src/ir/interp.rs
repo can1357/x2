@@ -1958,7 +1958,7 @@ snap 2 ins 0008 pc 2 top 2 depth 0 flags 0 count 0 mcofs 0 [ 0:0007 ]
     fn callg_cannot_write_back_a_wide_int() {
         let text = LCG.replace(
             "snap 2 ins 0008 pc 2 top 2 depth 0 flags 0 count 0 mcofs 0 [ 0:0007 ]\n",
-            "k K010 u32 K32 1\nsnap 2 ins 0008 pc 1 top 2 depth 0 flags 0 count 0 mcofs 0 [ 1:0005 ]\n0008 nil CALLG K010\n",
+            "k K010 u32 K32 1\nsnap 2 ins 0008 pc 1 top 2 depth 0 flags 0 count 0 mcofs 0 [ 1:0005 ]\n0008 nil CALLG K010 #0\n",
         );
         let buf = parse(&text).expect("parses");
         let error = verify(&buf, None).expect_err("wide int in a CALLG snapshot");
@@ -2214,7 +2214,7 @@ snap 0 ins 0002 pc 9 top 2 depth 0 flags 0 count 0 mcofs 0 [ 1:K004 ]
 0004 val CALLS 0003 call:3
 snap 1 ins 0005 pc 9 top 2 depth 0 flags 0 count 0 mcofs 0 [ 1:K004 ]
 0005 > nil ERRCHK 0004
-0006 nil CALLG K006
+0006 nil CALLG K006 #0
 snap 2 ins 0007 pc 10 top 2 depth 0 flags 1 count 0 mcofs 0 [ ]
 0007 ptr FLOAD 0001 th.pc
 0008 > nil EQ 0007 0007

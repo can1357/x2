@@ -5401,9 +5401,18 @@ fn link_wide_check(cx: &mut Cx<'_, '_>, r: IrRef, exit: u64) -> Result<(), AsmEr
         .emit(enc::shift_imm(Shift::Lsl, Width::X, TMP, src, 17))
 }
 
-/// `CALLG k` (jit-ir.md §5.5): writes the snapshot back, publishes the pc, steps one
-/// instruction in the interpreter and leaves through the step exit unless the step ended at
-/// the next instruction boundary.
+/// `rd = BASE + 8 * slot` (emitted backwards).
+fn slot_ptr(cx: &mut Cx<'_, '_>, rd: Gpr, slot: u32) -> Result<(), AsmError> {
+    let offset = 8 * u64::from(slot);
+    if offset > 0xfff {
+        cx.be.emit(enc::add_imm_any(AddSub::Add, Width::X, rd, rd, offset & !0xfff))?;
+    }
+    cx.be.emit(enc::add_imm_any(AddSub::Add, Width::X, rd, BASE, offset & 0xfff))
+}
+
+/// `CALLG k` (jit-ir.md §5.5): writes the snapshot back (the headers of its inlined frames
+/// too), publishes the pc, steps one instruction in the interpreter and leaves through the
+/// step exit unless the step ended at the next instruction boundary.
 fn step(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     let info = *cx
         .input
@@ -5424,14 +5433,38 @@ fn step(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
         0,
     ))?;
     cx.be.imm(TMP, vm::jit_api::STEP_EXIT)?;
-    Arm64::call(cx, info.addr)?;
-    cx.clear_dead_roots();
-    let (x0, x1, x2) = (gpr(0), gpr(1), gpr(2));
-    cx.be.emit(enc::mov(Width::X, x2, BASE))?;
-    cx.be.emit(enc::mov(Width::X, x0, TH))?;
-    cx.be.emit(store_pc_base(x1, BASE))?;
-    cx.be.imm(x1, pc_addr)?;
     let snapno = cx.snapno;
+    let (x0, x1, x2) = (gpr(0), gpr(1), gpr(2));
+    if let Some(frames) = cx.step_frames(snapno)? {
+        // The step runs in the innermost inlined frame: `x2_jit_step_frames(th, pc, base,
+        // next, frames)` after the frames' header words are written (it publishes the pair).
+        let pc_addr = frames.code_addr.wrapping_add(4 * pc);
+        let next = pc_addr.wrapping_add(4 * u64::from(ins.op2));
+        Arm64::call(cx, vm::jit_api::x2_jit_step_frames as *const () as usize)?;
+        cx.clear_dead_roots();
+        cx.be.imm(gpr(4), u64::from(frames.depth))?;
+        cx.be.imm(gpr(3), next)?;
+        slot_ptr(cx, x2, frames.base_slot)?;
+        cx.be.emit(enc::mov(Width::X, x0, TH))?;
+        cx.be.imm(x1, pc_addr)?;
+        for &(slot, caller) in &frames.links {
+            let slot = u16::try_from(slot).map_err(|_| AsmError::Unsupported(IrOp::CALLG))?;
+            cx.be.emit(enc::ldst(IntMem::StrX, TMP, slot_addr(slot)?))?;
+            slot_ptr(cx, TMP, caller)?;
+        }
+        for &(slot, bits) in &frames.words {
+            let slot = u16::try_from(slot).map_err(|_| AsmError::Unsupported(IrOp::CALLG))?;
+            cx.be.emit(enc::ldst(IntMem::StrX, TMP, slot_addr(slot)?))?;
+            cx.be.imm(TMP, bits)?;
+        }
+    } else {
+        Arm64::call(cx, info.addr)?;
+        cx.clear_dead_roots();
+        cx.be.emit(enc::mov(Width::X, x2, BASE))?;
+        cx.be.emit(enc::mov(Width::X, x0, TH))?;
+        cx.be.emit(store_pc_base(x1, BASE))?;
+        cx.be.imm(x1, pc_addr)?;
+    }
     for (slot, value) in cx.snapshot_stores(snapno)? {
         store_slot(cx, slot, value)?;
     }

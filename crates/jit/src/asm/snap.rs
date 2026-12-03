@@ -7,7 +7,7 @@
 //! spill slot. All guards of one snapshot share its exit, so a value renamed between two of
 //! them must be spilled ([`Asm::snap_prep`]).
 
-use abi::Value;
+use abi::{CALLER_BASE_SLOT, FUNC_SLOT, FrameRet, INFO_SLOT, RET_SLOT, Value};
 use std::sync::Arc;
 
 use crate::asm::{Asm, AsmError, Backend, UseInfo, has_reg};
@@ -115,13 +115,16 @@ impl<B: Backend> Asm<'_, B> {
     }
 
     /// The value entries of snapshot `snapno` an exit would write, as `(slot, ref)`: what
-    /// `CALLG` writes back into the frame before stepping (jit-ir.md §5.5). Inlined frames are
-    /// not written back (`CALLG` runs at depth 0 only).
+    /// `CALLG` writes back before stepping (jit-ir.md §5.5), the slots of inlined frames
+    /// included (their headers are [`Self::step_frames`]).
     pub fn snapshot_stores(&self, snapno: u32) -> Result<Vec<(u32, IrRef)>, AsmError> {
         let mut out = Vec::new();
-        for entry in self.ir.snap_entries(snapno) {
+        let mut entries = self.ir.snap_entries(snapno).iter();
+        while let Some(entry) = entries.next() {
             if entry.is_frame() {
-                return Err(AsmError::BadIr("CALLG in an inlined frame"));
+                // (The marker's data word.)
+                entries.next();
+                continue;
             }
             if entry.is_sink() {
                 return Err(AsmError::BadIr(
@@ -134,6 +137,54 @@ impl<B: Backend> Asm<'_, B> {
             if !entry.is_norestore() {
                 out.push((entry.slot(), entry.value()));
             }
+        }
+        Ok(out)
+    }
+
+    /// The inlined frames of snapshot `snapno` as the `CALLG` it belongs to makes them real
+    /// before stepping in the innermost one (jit-ir.md §5.5): the header words
+    /// [`crate::exit::restore`] writes for the same markers. `None` in the loop frame.
+    pub fn step_frames(&self, snapno: u32) -> Result<Option<StepFrames>, AsmError> {
+        let entries = self.ir.snap_entries(snapno);
+        let mut out: Option<StepFrames> = None;
+        let mut caller = (0_u32, self.input.code_addr);
+        let mut index = 0;
+        while let Some(entry) = entries.get(index) {
+            if !entry.is_frame() {
+                index += 1;
+                continue;
+            }
+            if entry.is_gen() {
+                return Err(AsmError::BadIr("CALLG in an inlined generator body"));
+            }
+            let frame = frame_record(self.ir, *entry, entries.get(index + 1).copied())?;
+            index += 2;
+            let code = frame
+                .function
+                .code()
+                .filter(|_| !frame.eager_lazy())
+                .ok_or(AsmError::BadIr("CALLG in a frame an exit completes"))?;
+            let header = |slot: isize| {
+                frame
+                    .base_slot
+                    .checked_add_signed(slot as i32)
+                    .ok_or(AsmError::BadIr("malformed call window"))
+            };
+            let (kind, info) = frame.header();
+            let resume = caller.1.wrapping_add(4 * u64::from(frame.ret_pc)) as usize;
+            let ret = FrameRet::new(core::ptr::with_exposed_provenance(resume), kind);
+            let frames = out.get_or_insert_default();
+            frames.links.push((header(CALLER_BASE_SLOT)?, caller.0));
+            frames.words.push((header(RET_SLOT)?, ret.to_value().to_bits()));
+            if let Some(function) = frame.function.constant() {
+                frames.words.push((header(FUNC_SLOT)?, function.to_bits()));
+            }
+            frames.words.push((header(INFO_SLOT)?, info.to_value().to_bits()));
+            frames.depth += 1;
+            caller = (frame.base_slot, code.at(0).addr() as u64);
+        }
+        if let Some(frames) = &mut out {
+            (frames.base_slot, frames.code_addr) = caller;
         }
         Ok(out)
     }
@@ -576,6 +627,21 @@ fn generator_records(
         record.suspend = suspend;
     }
     Ok((out, index))
+}
+
+/// The inlined frames a `CALLG` makes real before its step ([`Asm::step_frames`]).
+#[derive(Default)]
+pub struct StepFrames {
+    /// Header words that are constants: `(slot, bits)`.
+    pub words: Vec<(u32, u64)>,
+    /// `CallerBase` words: the header slot and the caller's base slot.
+    pub links: Vec<(u32, u32)>,
+    /// The innermost frame's base slot.
+    pub base_slot: u32,
+    /// The address of word 0 of the innermost frame's code.
+    pub code_addr: u64,
+    /// How many frames.
+    pub depth: u32,
 }
 
 struct ExitUse {

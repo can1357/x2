@@ -4357,9 +4357,16 @@ fn publish_state(e: &mut Emitter<'_>, pc_addr: u64) {
     e.load_imm(TMP, pc_addr, true);
 }
 
-/// `CALLG k` (jit-ir.md §5.5): writes the snapshot back, publishes the pc, steps one
-/// instruction in the interpreter and leaves through the step exit unless the step ended at
-/// the next instruction boundary.
+/// The displacement of slot `slot` from BASE.
+fn slot_disp(slot: u32) -> Result<i32, AsmError> {
+    u16::try_from(slot)
+        .map(|slot| 8 * i32::from(slot))
+        .map_err(|_| AsmError::Unsupported(IrOp::CALLG))
+}
+
+/// `CALLG k` (jit-ir.md §5.5): writes the snapshot back (the headers of its inlined frames
+/// too), publishes the pc, steps one instruction in the interpreter and leaves through the
+/// step exit unless the step ended at the next instruction boundary.
 fn step(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     let info = *cx
         .input
@@ -4379,20 +4386,49 @@ fn step(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
         gpr(RAX),
         vm::jit_api::STEP_EXIT as i64 as i32,
     );
-    X64::call(cx, info.addr)?;
-    let (rdi, rsi, rdx) = (Gpr::RDI, Gpr::RSI, Gpr::RDX);
-    cx.be.e.mov_rr(Width::W64, rdx, BASE);
-    cx.be.e.mov_rr(Width::W64, rdi, TH);
-    cx.be.e.mov_mr(
-        Width::W64,
-        Mem::base(TH, Field::ThBase.offset() as i32),
-        BASE,
-    );
-    cx.be
-        .e
-        .mov_mr(Width::W64, Mem::base(TH, Field::ThPc.offset() as i32), rsi);
-    cx.be.e.load_imm(rsi, pc_addr, true);
     let snapno = cx.snapno;
+    if let Some(frames) = cx.step_frames(snapno)? {
+        // The step runs in the innermost inlined frame: `x2_jit_step_frames(th, pc, base,
+        // next, frames)` after the frames' header words are written (it publishes the pair).
+        let pc_addr = frames.code_addr.wrapping_add(4 * pc);
+        let next = pc_addr.wrapping_add(4 * u64::from(ins.op2));
+        X64::call(cx, vm::jit_api::x2_jit_step_frames as *const () as usize)?;
+        cx.be.e.load_imm(Gpr::R8, u64::from(frames.depth), true);
+        cx.be.e.load_imm(Gpr::RCX, next, true);
+        cx.be
+            .e
+            .lea(Width::W64, Gpr::RDX, Mem::base(BASE, slot_disp(frames.base_slot)?));
+        cx.be.e.mov_rr(Width::W64, Gpr::RDI, TH);
+        cx.be.e.load_imm(Gpr::RSI, pc_addr, true);
+        for &(slot, caller) in &frames.links {
+            cx.be
+                .e
+                .mov_mr(Width::W64, Mem::base(BASE, slot_disp(slot)?), TMP);
+            cx.be
+                .e
+                .lea(Width::W64, TMP, Mem::base(BASE, slot_disp(caller)?));
+        }
+        for &(slot, bits) in &frames.words {
+            cx.be
+                .e
+                .mov_mr(Width::W64, Mem::base(BASE, slot_disp(slot)?), TMP);
+            cx.be.e.load_imm(TMP, bits, true);
+        }
+    } else {
+        X64::call(cx, info.addr)?;
+        let (rdi, rsi, rdx) = (Gpr::RDI, Gpr::RSI, Gpr::RDX);
+        cx.be.e.mov_rr(Width::W64, rdx, BASE);
+        cx.be.e.mov_rr(Width::W64, rdi, TH);
+        cx.be.e.mov_mr(
+            Width::W64,
+            Mem::base(TH, Field::ThBase.offset() as i32),
+            BASE,
+        );
+        cx.be
+            .e
+            .mov_mr(Width::W64, Mem::base(TH, Field::ThPc.offset() as i32), rsi);
+        cx.be.e.load_imm(rsi, pc_addr, true);
+    }
     for (slot, value) in cx.snapshot_stores(snapno)? {
         let slot = u16::try_from(slot).map_err(|_| AsmError::Unsupported(IrOp::CALLG))?;
         store_value(cx, slot_mem(slot), value)?;

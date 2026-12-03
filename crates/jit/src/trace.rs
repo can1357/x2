@@ -200,6 +200,23 @@ impl FrameRecord {
         self.eager() && self.nargs == EAGER_LAZY
     }
 
+    /// The kind of the frame's return word and its `FrameInfo`, as [`crate::exit::restore`]
+    /// and a `CALLG` step in the frame write them: a `CONT` frame for a continuation marker
+    /// (jit-ir.md §5.7), the `GEN` frame of an inline async body (which has no argument
+    /// count: the marker's word says who makes its coroutine), else a `PY` frame.
+    pub const fn header(&self) -> (abi::FrameKind, abi::FrameInfo) {
+        let eager = self.eager();
+        let (kind, flags) = if self.flags & crate::record::FRAME_CONT != 0 {
+            (abi::FrameKind::Cont, self.flags & !crate::record::FRAME_CONT)
+        } else if eager {
+            (abi::FrameKind::Gen, self.flags)
+        } else {
+            (abi::FrameKind::Py, self.flags)
+        };
+        let nargs = if eager { 0 } else { self.nargs as u32 };
+        (kind, abi::FrameInfo::new(self.ret_dst, flags, nargs))
+    }
+
     /// One past the frame's last slot, relative to the loop frame's BASE: `base_slot +
     /// max(framesize, nargs)`, the extent a frame push raises the high-water mark to
     /// (`vm::frame::frame_top`).

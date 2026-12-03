@@ -1169,6 +1169,11 @@ impl Checker<'_> {
                     .iter()
                     .any(|entry| !entry.is_frame() && self.ty(entry.value().0) == IrType::I64);
                 ensure(!wide, || "CALLG snapshot holds an i64".to_owned())?;
+                // Inside inlined frames the step carries the distance to its recorded end.
+                let framed = self.buf.snap_entries(n).iter().any(|entry| entry.is_frame());
+                ensure(framed == (ins.op2 != 0), || {
+                    "CALLG distance does not match its snapshot's frames".to_owned()
+                })?;
                 // The step reads interpreter memory: no store may still be deferred.
                 let deferred = self
                     .buf
@@ -1984,7 +1989,7 @@ snap 1 ins 0003 pc 7 top 9 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]\n\
         // version of this rule, every one of the sampled corpus panics).
         let stepped = trace(
             "k K006 u32 K32 9\nsnap 2 ins 0004 pc 9 top 9 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]\n\
-0004 nil CALLG K006\n\
+0004 nil CALLG K006 #0\n\
 snap 3 ins 0005 pc 10 top 9 depth 0 flags 1 count 0 mcofs 0 [ ]\n\
 0005 > int SLOAD #2 #0x1\n",
         );

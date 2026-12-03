@@ -4494,7 +4494,12 @@ impl Engine {
             // an `ENTRY` frame, or a poll to service); the state is in memory and its word is in
             // the result register.
             self.count(|stats| &mut stats.step_exits);
-            return state.gpr[STEP_RESULT_INDEX];
+            // (A step in inlined frames that ended at another boundary than the recorded one
+            // left them real: the driver goes on there.)
+            return match state.gpr[STEP_RESULT_INDEX] {
+                vm::jit_api::STEP_ELSEWHERE => EXIT_CONTINUE,
+                word => word,
+            };
         }
         let Some(trace) = trace.filter(|trace| (exitno as usize) < trace.snapshots.len()) else {
             // SAFETY: caller contract; nothing else borrows the interpreter state here.

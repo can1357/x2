@@ -1,5 +1,5 @@
 //! The generic fallback (jit-ir.md §5.5): an instruction without a lowering runs in the
-//! interpreter through `CALLG`, at inline depth 0.
+//! interpreter through `CALLG`.
 //!
 //! **Protocol.** Before the instruction: the instruction's snapshot (the state before it);
 //! `CALLG K32(pc)`, whose code writes every value entry of that snapshot back to its frame
@@ -12,6 +12,29 @@
 //! needs a type. A call-family step first pins its callee (a class by identity, any other
 //! heap callee by its exact type), so a polymorphic site that reaches a Python callee exits
 //! before the call instead of stepping into a nested frame.
+//!
+//! **Inside inlined frames** ([`Recorder::open_frames`], [`Recorder::close_frames`]) the
+//! frames exist only in the trace, so the step makes them real first, exactly as an exit
+//! through the instruction's snapshot would: the snapshot's value entries of every frame, the
+//! four header words of each frame marker, the recursion depth, and for an inline async body
+//! its coroutine (made by the trace before the snapshot, never by the step) with its
+//! handled-exception entry linked. Invariants:
+//! - The memory state the interpreter steps in equals `exit::restore` of that snapshot; only
+//!   frames a marker alone rebuilds qualify (function, continuation and inline async frames;
+//!   no generator body, whose slots live in its object's image).
+//! - The step ends at the recorded next instruction of the same frame, or the trace is
+//!   left: `x2_jit_step_frames` compares the published pair itself and reports another
+//!   boundary (a caught exception, a branch, an entered frame), or a frame object the step
+//!   made for one of the frames (`sys._getframe`, `cr_frame`: it reads its frame on the
+//!   stack), through the step exit with the frames still real. So no guard follows and no `SNAP_SYNC` snapshot names inlined frames.
+//! - On the recorded outcome the frames are the trace's again (depth back, entries unlinked)
+//!   before any trace code runs: `th.depth` never counts inlined frames in trace code.
+//! - Nothing the collector could miss is read afterwards: every slot of an inlined frame
+//!   that is live after the step is loaded again right after the `CALLG`, before anything
+//!   can collect (an inlined frame's memory is not reported while the trace runs); the loop
+//!   frame's slots are forgotten and load on demand, as at depth 0. Header words, the saved
+//!   words below them and an async body's coroutine keep their refs: no instruction writes
+//!   them.
 
 use abi::{Ins, Op, Value};
 
@@ -26,11 +49,13 @@ use crate::ir::{Field, IrOp, IrRef, IrType};
 pub(super) fn callg(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     // The step may write any object the frame reaches, a virtual match array included.
     super::js::regexp_match::forget_all(rec);
-    if rec.depth() != 0 {
+    if rec.depth() != 0
+        && let Err(abort) = rec.open_frames()
+    {
         if rec.callg_ops.is_some() && matches!(insn.op, Op::CALL | Op::CALL_KW | Op::CALL_METHOD) {
             eprintln!("[jit] unsupported inline call at pc {}: {}", insn.pc, rec.describe_callee(insn));
         }
-        return Err(Abort("generic instruction in an inlined frame"));
+        return Err(abort);
     }
     // The step writes the frame back as `Value`s: no slot may hold a wide int (`i64`), so they
     // are boxed first, and a snapshot the instruction took with them is taken again.
@@ -111,9 +136,12 @@ pub(super) fn after(
         return Err(Abort(entered_python(insn.op)));
     }
     let code = rec.code();
-    // SAFETY: the recorder core checked that control is in the loop frame, so `th_pc` is
-    // an instruction start of its code's execution copy.
+    // SAFETY: the recorder core checked that control is in the frame being recorded, so
+    // `th_pc` is an instruction start of its code's execution copy.
     let next = unsafe { code.pc_of(th_pc) };
+    if rec.depth() != 0 {
+        return rec.close_frames(insn.pc, next);
+    }
     rec.sync_snap(next)?;
     let pc = rec.emit(IrOp::FLOAD, IrType::PTR, IrRef::TH.0, Field::ThPc as u16)?;
     let expected = kptr(rec, th_pc as usize)?;

@@ -2236,3 +2236,116 @@ pub unsafe extern "C" fn x2_jit_step(th: *mut Thread, pc: *const Ins, base: *mut
         }
     }
 }
+
+/// What [`x2_jit_step_frames`] returns when its step ended in the driver at another boundary
+/// than the recorded one: the frames stay real, the trace leaves through its step exit and
+/// the engine continues the driver at the published `(th.pc, th.base)`.
+#[cfg(not(target_family = "wasm"))]
+pub const STEP_ELSEWHERE: u64 = u64::MAX - 7;
+
+/// Links (`link`) or unlinks the handled-exception entries of the coroutines running in the
+/// `GEN` frames among the `frames` innermost frames from `base`: linked outermost first.
+///
+/// # Safety
+/// The `frames` innermost frames from `base` are complete; slot 0 of each `GEN` one is its
+/// coroutine.
+#[cfg(not(target_family = "wasm"))]
+unsafe fn link_inline_bodies(vm: &VmThread, base: *mut Value, frames: u64, link: bool) {
+    use crate::frame::header;
+    use abi::{CALLER_BASE_SLOT, CallerBase, FrameKind, FrameRet, RET_SLOT};
+    if frames == 0 {
+        return;
+    }
+    // SAFETY: caller contract.
+    unsafe {
+        let caller = CallerBase::from_value(header(base, CALLER_BASE_SLOT)).base();
+        let body = (FrameRet::from_value(header(base, RET_SLOT)).kind() == FrameKind::Gen)
+            .then(|| crate::generator::AnyGen::downcast(base.read()))
+            .flatten();
+        if link {
+            link_inline_bodies(vm, caller, frames - 1, link);
+            if let Some(body) = body {
+                vm.push_handled(body.exc());
+            }
+        } else {
+            if let Some(body) = body {
+                vm.pop_handled(body.exc());
+            }
+            link_inline_bodies(vm, caller, frames - 1, link);
+        }
+    }
+}
+
+/// Whether a frame object exists for one of the `frames` innermost frames from `base`
+/// (`sys._getframe`, a traceback entry, `cr_frame`): it reads its frame on the stack, so the
+/// frame must stay there.
+///
+/// # Safety
+/// As [`link_inline_bodies`].
+#[cfg(not(target_family = "wasm"))]
+unsafe fn inline_frames_observed(vm: &VmThread, mut base: *mut Value, frames: u64) -> bool {
+    use crate::frame::{INFO_FRAME_OBJECT, header};
+    use abi::{CALLER_BASE_SLOT, CallerBase, FrameInfo, FrameKind, FrameRet, INFO_SLOT, RET_SLOT};
+    for _ in 0..frames {
+        // SAFETY: caller contract.
+        let observed = unsafe {
+            let info = FrameInfo::from_value(header(base, INFO_SLOT));
+            match FrameRet::from_value(header(base, RET_SLOT)).kind() {
+                FrameKind::Py | FrameKind::Entry => info.flags() & INFO_FRAME_OBJECT != 0,
+                FrameKind::Cont => crate::traceback::has_cont_frame_objects(vm),
+                FrameKind::Gen => crate::generator::AnyGen::downcast(base.read())
+                    .is_some_and(|body| !body.frame().is_none()),
+            }
+        };
+        if observed {
+            return true;
+        }
+        // SAFETY: caller contract.
+        base = unsafe { CallerBase::from_value(header(base, CALLER_BASE_SLOT)).base() };
+    }
+    false
+}
+
+/// [`x2_jit_step`] of the instruction at `pc` in the innermost of the `frames` frames a trace
+/// inlined above its loop frame: the trace wrote their headers and live slots as its exit
+/// there would restore them (the `CALLG` of an inlined frame, jit-ir.md §5.5).
+///
+/// For the step the frames are real: the recursion depth and the high-water mark cover them
+/// and the coroutine of every inline async body has its handled-exception entry linked. When
+/// the step ends at `next` in the same frame they are the trace's again (entries unlinked, the
+/// depth back) and [`STEP_EXIT`] returns; at any other boundary in the driver, or when the
+/// step made a frame object for one of them (which reads its frame on the stack), they stay
+/// and [`STEP_ELSEWHERE`] returns; a driver exit word returns as it is.
+///
+/// # Safety
+/// As [`x2_jit_step`]; the `frames` innermost frames from `base` are complete, slot 0 of each
+/// `GEN` one is its running coroutine, and the recursion limit and the value stack have room
+/// for them (the trace's entry check).
+#[cfg(not(target_family = "wasm"))]
+pub unsafe extern "C" fn x2_jit_step_frames(
+    th: *mut Thread,
+    pc: *const Ins,
+    base: *mut Value,
+    next: *const Ins,
+    frames: u64,
+) -> u64 {
+    // SAFETY: caller contract.
+    unsafe {
+        link_inline_bodies(VmThread::from_thread(th), base, frames, true);
+        (*th).depth += frames as u32;
+        crate::frame::note_top(&mut *th, crate::frame::frame_top(base));
+        let word = x2_jit_step(th, pc, base);
+        if word != STEP_EXIT {
+            return word;
+        }
+        if (*th).pc != next
+            || (*th).base != base
+            || inline_frames_observed(VmThread::from_thread(th), base, frames)
+        {
+            return STEP_ELSEWHERE;
+        }
+        link_inline_bodies(VmThread::from_thread(th), base, frames, false);
+        (*th).depth -= frames as u32;
+        STEP_EXIT
+    }
+}

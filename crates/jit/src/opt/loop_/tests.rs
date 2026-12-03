@@ -189,7 +189,7 @@ fn callg_plain() -> String {
 0002 > int SLOAD #1 #0x1
 0003 > int ADDOV 0002 K004
 snap 1 ins 0004 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 ]
-0004 nil CALLG K006
+0004 nil CALLG K006 #0
 snap 2 ins 0005 pc 6 top 3 depth 0 flags 1 count 0 mcofs 0 [ ]
 0005 > int SLOAD #2 #0x1
 0006 > int ADDOV 0005 K004
@@ -213,7 +213,7 @@ fn callg_looped() -> String {
 0002 > int SLOAD #1 #0x1
 0003 > int ADDOV 0002 K004
 snap 1 ins 0004 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 ]
-0004 nil CALLG K006
+0004 nil CALLG K006 #0
 snap 2 ins 0005 pc 6 top 3 depth 0 flags 1 count 0 mcofs 0 [ ]
 0005 > int SLOAD #2 #0x1
 0006 > + int ADDOV 0005 K004
@@ -225,7 +225,7 @@ snap 4 ins 0009 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0006 ]
 0010 > int SLOAD #1 #0x1
 0011 > int ADDOV 0010 K004
 snap 5 ins 0012 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0011 2:0006 ]
-0012 nil CALLG K006
+0012 nil CALLG K006 #0
 snap 6 ins 0013 pc 6 top 3 depth 0 flags 1 count 0 mcofs 0 [ ]
 0013 > int SLOAD #2 #0x1
 0014 > + int ADDOV 0013 K004

@@ -166,8 +166,10 @@ macro_rules! for_each_irop {
             73 CALLA [Alloc, Ref, Lit, HELPER, GC],
             /// Helper call op2 with stores.
             74 CALLS [Store, Ref, Lit, HELPER, GC],
-            /// Runs one interpreter instruction at word offset op1 (a `K32`).
-            75 CALLG [Store, Ref, No, GC],
+            /// Runs one interpreter instruction at word offset op1 (a `K32`) of the snapshot's
+            /// innermost frame. Inside inlined frames op2 is the distance in words to the
+            /// instruction the recorded step went on at; 0 in the loop frame.
+            75 CALLG [Store, Ref, Lit, GC],
             /// A new exact iterator over list or tuple op1 (op2: 0 list, 1 tuple), at index 0,
             /// or an exhausted `range_iterator` of step 1 whose current value and remaining
             /// count the next stores set (op2 [`NEWITER_RANGE`], op1 the type's constant);

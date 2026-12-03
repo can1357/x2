@@ -367,7 +367,7 @@ snap 1 ins 0010 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]\n",
 fn values_a_callg_writes_back_never_sink() {
     let tail = "snap 1 ins 0007 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 2:0002 ]
 k K010 u32 K32 1
-0007 nil CALLG K010
+0007 nil CALLG K010 #0
 snap 2 ins 0008 pc 6 top 4 depth 0 flags 1 count 0 mcofs 0 [ ]
 0008 > nil NE 0002 K006
 snap 3 ins 0009 pc 7 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]

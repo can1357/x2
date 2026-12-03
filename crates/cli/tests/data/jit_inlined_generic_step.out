@@ -1,0 +1,7 @@
+afterStep 49712
+caughtInside 1959960
+caughtOutside 1965373 33
+nested 18009000
+async 4501500 before 0|called 0|after 0|before 1|called 1|after 1|before 2|called 2|after 2
+stack 1124250 1500
+gc 10750

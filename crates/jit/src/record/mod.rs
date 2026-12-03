@@ -3512,6 +3512,117 @@ impl Recorder {
         self.slots.clear();
     }
 
+    /// Prepares a `CALLG` step inside the inlined frames (see [`generic`]): boxes the wide
+    /// ints of the callers' slots and makes the coroutine of every inline async body that has
+    /// none yet, so that the instruction's snapshot is one the step's code writes whole.
+    ///
+    /// # Errors
+    /// The abort when a frame is one only an exit rebuilds (a generator body, a consumer's or
+    /// an elided raise's state), or as [`Self::emit`].
+    pub(super) fn open_frames(&mut self) -> RecResult<()> {
+        if self.consumer.is_some()
+            || self.deferred_gen.is_some()
+            || self.elided.is_some()
+            || self.snap_override.is_some()
+            || self.frames.iter().any(|frame| frame.generator.is_some())
+        {
+            return Err(Abort("generic instruction in an inlined frame"));
+        }
+        for index in 0..self.baseslot.min(self.slots.len()) {
+            let r = self.slots[index];
+            if r != IrRef::NONE_OPERAND && self.ir.ty(r).base() == IrType::I64 {
+                let boxed = access::box_wide(self, r)?;
+                self.put(index, boxed);
+                self.needsnap = true;
+            }
+        }
+        for level in 0..self.frames.len() {
+            if self.frames[level].eager.is_some_and(|eager| eager.lazy) {
+                self.make_coroutine(level)?;
+                // (The snapshot the helper's check took has the frame without it.)
+                self.needsnap = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the end of a `CALLG` step of the instruction at `pc` inside the inlined
+    /// frames, which went on at `next` of the innermost one (see [`generic`]): the `CALLG`
+    /// gets the distance, the loop frame's slots are forgotten, and every slot of an inlined
+    /// frame that is live now is loaded from the memory the step left (its callers' as the
+    /// step's snapshot listed them, the innermost frame's by the liveness at `next`).
+    ///
+    /// # Errors
+    /// The abort for a step that went backwards or too far, or as [`Self::emit`].
+    pub(super) fn close_frames(&mut self, pc: u32, next: u32) -> RecResult<()> {
+        let distance = next
+            .checked_sub(pc)
+            .and_then(|distance| u16::try_from(distance).ok())
+            .filter(|&distance| distance != 0 && distance < crate::ir::REF_BIAS)
+            .ok_or(Abort("generic instruction in an inlined frame went backwards"))?;
+        let callg = self.ir.chain(IrOp::CALLG);
+        let step = self.ir.ins_mut(callg).ok_or(Abort("generic step without its CALLG"))?;
+        step.op2 = distance;
+        let snapno = self.ir.snaps().len().saturating_sub(1) as u32;
+        let mut written = Vec::new();
+        let mut entries = self.ir.snap_entries(snapno).iter();
+        while let Some(entry) = entries.next() {
+            if entry.is_frame() {
+                entries.next();
+            } else {
+                written.push(entry.slot() as usize);
+            }
+        }
+        let old = core::mem::take(&mut self.slots);
+        self.parent_types.clear();
+        self.slots.resize(old.len(), IrRef::NONE_OPERAND);
+        let code = self.code;
+        let live = self.live.clone();
+        let fixed = js_local_row(self.prune_js_locals, &code, next);
+        let row = live.index_of(next);
+        for level in 0..self.frames.len() {
+            let frame = &self.frames[level];
+            let (base, eager) = (frame.base_slot, frame.eager.is_some());
+            // The header words and the saved words below them.
+            let kept = base.saturating_sub(FRAME_HEADER_SLOTS + frame.saved_slots());
+            let end = self
+                .frames
+                .get(level + 1)
+                .map(|inner| inner.base_slot.saturating_sub(FRAME_HEADER_SLOTS + inner.saved_slots()));
+            for index in kept..end.unwrap_or(old.len()).min(old.len()) {
+                let relative = index.wrapping_sub(base);
+                let load = if index < base || (eager && relative == 0) {
+                    self.slots[index] = old[index];
+                    false
+                } else if end.is_some() {
+                    written.contains(&index)
+                } else {
+                    let js_fixed = fixed.filter(|_| relative < code.nlocals());
+                    js_fixed.is_none_or(|(sets, row)| sets.needs_input(row, relative as u32))
+                        && match row {
+                            Some(row) => live.contains(row, relative as u32),
+                            None => old[index] != IrRef::NONE_OPERAND,
+                        }
+                };
+                if load {
+                    let loaded = self.emit(IrOp::SLOAD, IrType::VAL, slot_literal(index)?, 0)?;
+                    self.put(index, loaded);
+                }
+            }
+        }
+        // (Live slots the instruction wrote above the old map.)
+        if let Some(row) = row {
+            for relative in old.len().saturating_sub(self.baseslot)..code.framesize() {
+                if live.contains(row, relative as u32) {
+                    let index = self.baseslot + relative;
+                    let loaded = self.emit(IrOp::SLOAD, IrType::VAL, slot_literal(index)?, 0)?;
+                    self.put(index, loaded);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The instruction runs through `CALLG`: `after` hands it to [`generic::after`].
     pub const fn note_generic(&mut self) {
         self.generic = true;
@@ -6270,15 +6381,24 @@ impl Recorder {
             // (Typed: a side trace that starts in the body loads it from the frame.)
             return access::heap_ref(self, 0)?.ok_or(Abort("async body without its coroutine"));
         }
-        let function = self.frames.last().map(|frame| frame.function).ok_or(Abort("not an async body"))?;
+        self.make_coroutine(self.frames.len().saturating_sub(1))
+    }
+
+    /// Makes the coroutine of the inline async body in inlined frame `level`, which has none
+    /// yet (`JS_CORO_NEW`: running, its image empty): from here on the frame's slot 0 and the
+    /// call window's saved word.
+    fn make_coroutine(&mut self, level: usize) -> RecResult<IrRef> {
+        let frame = self.frames.get(level).ok_or(Abort("not an async body"))?;
+        let eager = frame.eager.ok_or(Abort("not an async body"))?;
+        let function = frame.function;
         let function = self.boxed(function)?;
         let made = crate::helpers::call(self, crate::helpers::natives::JS_CORO_NEW, &[function])?;
         let g = self.emit(IrOp::UNBOX, IrType::OBJ.guarded(), made.0, 0)?;
-        let frame = self.frames.last_mut().ok_or(Abort("not an async body"))?;
+        let frame = &mut self.frames[level];
         frame.eager = Some(EagerCall { lazy: false, ..eager });
         let saved = frame.caller_baseslot
             + vm::generator::task_saved_slot(eager.window, usize::from(frame.ret_dst));
-        let base = self.baseslot;
+        let base = frame.base_slot;
         self.put(saved, g);
         self.put(base, g);
         Ok(g)
