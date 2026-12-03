@@ -280,6 +280,9 @@ pub fn resolved(vm: &mut VmThread, value: Value) -> PyResult<Value> {
     if is_exact(&vm.rt, value) {
         return Ok(value);
     }
+    if !is_object(value) {
+        return fulfilled(vm, value);
+    }
     let p = new_promise(vm)?;
     resolve_unlocked(vm, p, value)?;
     Ok(p)
@@ -2140,11 +2143,30 @@ fn static_resolve(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Value> {
 /// Whether `Promise.resolve(x)` runs no guest code: `%Promise%` itself resolving quietly.
 fn probe_static_resolve(rt: &mut Rt, ctor: Value, args: &[Value], names: Value) -> bool {
     let vm = vm_of(rt);
-    names.is_none() && is_promise_ctor(&vm.rt, ctor) && resolves_quietly(vm, arg(args, 0))
+    let value = arg(args, 0);
+    // A primitive fulfills the new promise in place: no `then` is read and no job queued.
+    names.is_none() && is_promise_ctor(&vm.rt, ctor) && (!is_object(value) || resolves_quietly(vm, value))
 }
 
 fn trace_static_resolve(rt: &mut Rt, ctor: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
     probe_static_resolve(rt, ctor, args, names).then(|| resolved(vm_of(rt), arg(args, 0)))
+}
+
+/// A new promise fulfilled with the primitive `value`: what [`resolved`] makes of one.
+#[inline]
+fn fulfilled(vm: &mut VmThread, value: Value) -> PyResult<Value> {
+    debug_assert!(!is_object(value));
+    let p = new_promise(vm)?;
+    match View::of(p) {
+        // What resolving the fresh promise with a primitive stores: it has no reaction to
+        // run and no rejection to track, so nothing else changes.
+        Some(fields) => {
+            fields.set(&vm.rt, P_PAYLOAD as usize, value);
+            fields.set(&vm.rt, P_STATE as usize, small(PromiseState::Fulfilled as i64));
+        }
+        None => resolve_unlocked(vm, p, value)?,
+    }
+    Ok(p)
 }
 
 fn static_reject(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Value> {
