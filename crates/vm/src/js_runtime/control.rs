@@ -31,12 +31,23 @@ static DEFAULT_ITERATOR: StateKey = StateKey::new("js.defaultIterator");
 pub(super) static ARRAY_VALUES: StateKey = StateKey::new("js.Array.values builtin");
 static RETURN_NAME: StateKey = StateKey::new("js.IteratorClose.return");
 
-/// Nonzero, unique versions pin the three live prototype dictionaries and the entry
-/// index, not the value of `next`. No cached pointer survives a collection.
-#[derive(Clone, Copy, Debug, Default)]
+/// The proof that default array iteration is intact, read with loads and compares alone: no
+/// state-table lookup and no downcast. `chain` is the array iterator prototype, its parent
+/// and `Object.prototype` as [`refresh_array_binding`] walked them (`None`: unproved); the
+/// nonzero, unique `keys` versions pin their keys (none has `return`, `next` is the data
+/// entry at `next_index`), and `next` is the builtin that entry must still hold. `values`
+/// records that `Array.prototype[Symbol.iterator]` is the builtin `values`; [`store_slot`]
+/// drops the proof when that slot changes.
+///
+/// Invariant: the first and last dictionaries are state roots, and the parent is read only
+/// after the first one's raw prototype link still names it, so no pointer is followed dead.
+#[derive(Clone, Copy, Default)]
 pub(crate) struct ArrayBindingGuard {
+    chain: Option<[Gc<Dict>; 3]>,
     keys: [u32; 3],
     next_index: u32,
+    next: Option<Value>,
+    values: bool,
 }
 // The own `@@iterator` of each builtin prototype below: the only storage of that property
 // (the prototype's dict never holds the key). `UNBOUND` while absent; the value itself for
@@ -253,6 +264,10 @@ pub(super) fn store_slot(rt: &mut Rt, target: Gc<Dict>, slot: &'static StateKey,
         }
     };
     vm_of(rt).set_state(slot, held);
+    if core::ptr::eq(slot, &ARRAY_ITERATOR_PROPERTY) {
+        // The kept proof of default array iteration records this slot's value.
+        vm_of(rt).interpreter().js_array_binding.set(ArrayBindingGuard::default());
+    }
     // The slot stands for a key of the prototype: compiled code that guards the
     // prototype's keys (or depends on them) relies on the slot too.
     dict::invalidate_keys_version(rt, target);
@@ -282,7 +297,7 @@ pub(super) fn set_iterator_property(rt: &mut Rt, obj: Value, value: Option<Value
 /// original methods. Changing `@@iterator` invalidates the array prototype's keys; an
 /// ordinary overwrite of the iterator prototype's `next` need not change its keys.
 pub fn default_array_iteration(rt: &Rt) -> bool {
-    builtin_array_values(rt) && NativeKind::Array.pristine_next(rt)
+    array_iteration_intact(rt) || (builtin_array_values(rt) && NativeKind::Array.pristine_next(rt))
 }
 
 fn builtin_array_values(rt: &Rt) -> bool {
@@ -318,24 +333,47 @@ pub(super) fn array_iterator_close_absent(rt: &mut Rt) -> bool {
     array_binding_intact(rt) || refresh_array_binding(rt) || array_iterator_close_keys(rt).is_some()
 }
 
+/// Whether a fresh array iterator still steps through the builtin `next` and has no `return`
+/// to call, by the kept proof ([`ArrayBindingGuard`]): three keys versions, one raw
+/// prototype link and the live `next` value.
+#[inline]
 fn array_binding_intact(rt: &Rt) -> bool {
     // SAFETY: JS helpers execute on the thread owning this Rt.
     let guard = unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_array_binding.get();
-    if guard.keys[0] == 0 { return false }
-    let Some(proto) = Gc::<Dict>::downcast(NativeKind::Array.prototype(rt)) else { return false };
-    if proto.keys_version.get() != guard.keys[0] { return false }
+    array_chain_intact(rt, guard)
+}
+
+#[inline]
+fn array_chain_intact(rt: &Rt, guard: ArrayBindingGuard) -> bool {
+    let Some([proto, parent, root]) = guard.chain else { return false };
     // The cached layout has one mutable raw link. In the exact parent dict, changing
     // its prototype override invalidates its keys. Object.prototype always ends the walk.
-    let Some(parent) = Gc::<Dict>::exact(proto.fields().get(super::PROTO_FIELD as usize)) else { return false };
-    let Some(root) = Gc::<Dict>::exact(state_rt(rt, &JS_OBJECT_PROTO_KEY)) else { return false };
-    parent.keys_version.get() == guard.keys[1] && root.keys_version.get() == guard.keys[2]
+    let intact = proto.keys_version.get() == guard.keys[0]
+        && proto.fields().get(super::PROTO_FIELD as usize) == parent.value(rt)
+        && parent.keys_version.get() == guard.keys[1]
+        && root.keys_version.get() == guard.keys[2]
         // SAFETY: the unique nonzero keys version still identifies this dict and slot.
-        && unsafe { dict::value_at(proto, guard.next_index) } == NativeKind::Array.original_next(rt)
+        && Some(unsafe { dict::value_at(proto, guard.next_index) }) == guard.next;
+    debug_assert!(!intact || (NativeKind::Array.pristine_next(rt) && array_iterator_close_keys(rt).is_some()));
+    intact
+}
+
+/// Whether default array iteration is intact, by the kept proof: `Array.prototype`'s
+/// `@@iterator` is the builtin `values`, the array iterator prototype's `next` is the
+/// builtin, and no prototype of a fresh array iterator has `return`. `false` may only mean
+/// the proof is out of date: a caller then decides by the lookups it replaces.
+#[inline]
+pub(super) fn array_iteration_intact(rt: &Rt) -> bool {
+    // SAFETY: JS helpers execute on the thread owning this Rt.
+    let guard = unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_array_binding.get();
+    let intact = guard.values && array_chain_intact(rt, guard);
+    debug_assert!(!intact || builtin_array_values(rt));
+    intact
 }
 
 #[cold]
 fn refresh_array_binding(rt: &mut Rt) -> bool {
-    let Some((_, next_index, _)) = array_iterator_next_plan(rt) else { return false };
+    let Some((_, next_index, next)) = array_iterator_next_plan(rt) else { return false };
     let Some(chain) = array_iterator_close_keys(rt) else { return false };
     let [proto, parent, root] = chain;
     if super::is_proto_dict(rt, proto.value(rt)) && parent.value(rt).is_dict()
@@ -344,7 +382,10 @@ fn refresh_array_binding(rt: &mut Rt) -> bool {
     {
         let keys = chain.map(|dict| dict::keys_version(rt, dict));
         if !keys.contains(&0) {
-            vm_of(rt).interpreter().js_array_binding.set(ArrayBindingGuard { keys, next_index });
+            let values = builtin_array_values(rt);
+            vm_of(rt).interpreter().js_array_binding.set(ArrayBindingGuard {
+                chain: Some(chain), keys, next_index, next: Some(next), values,
+            });
         }
     }
     true
@@ -372,7 +413,7 @@ pub(crate) fn next_binding_pair(rt: &mut Rt, state: Value) -> Option<(Value, Val
 /// [`default_array_iteration`].
 pub fn binds_directly(rt: &Rt, value: Value, need: usize) -> bool {
     Gc::<List>::exact(value).is_some_and(|items| items.header().aux() == 0 && need <= list::len(items))
-        && builtin_array_values(rt) && unobserved_binding(rt) && array_binding_intact(rt)
+        && unobserved_binding(rt) && array_iteration_intact(rt)
 }
 
 /// The interpreter's answer to a call of the control helper with `args` (the operation, then
@@ -393,8 +434,9 @@ pub fn control_quick(rt: &Rt, args: &[Value]) -> Option<Value> {
                 && usize::try_from(count.as_int()).is_ok_and(|need| binds_directly(rt, value, need)))
             .then_some(value)
         }
-        (ARRAY_INTACT, 2) if !unobserved_binding(rt) || !builtin_array_values(rt) => Some(Value::FALSE),
-        (ARRAY_INTACT, 2) => array_binding_intact(rt).then_some(Value::TRUE),
+        (ARRAY_INTACT, 2) if !unobserved_binding(rt) => Some(Value::FALSE),
+        (ARRAY_INTACT, 2) if array_iteration_intact(rt) => Some(Value::TRUE),
+        (ARRAY_INTACT, 2) if !builtin_array_values(rt) => Some(Value::FALSE),
         _ => None,
     }
 }
@@ -956,14 +998,16 @@ pub(super) fn bind_start_method(
 
 /// A previously resolved method will produce a fresh array iterator with native next.
 pub(super) fn array_values_method(rt: &Rt, method: Option<Value>) -> bool {
-    method == Some(state_rt(rt, &ARRAY_VALUES)) && NativeKind::Array.pristine_next(rt)
+    method == Some(state_rt(rt, &ARRAY_VALUES)) && (array_iteration_intact(rt) || NativeKind::Array.pristine_next(rt))
 }
 
 /// Whether iterating `value` runs no code: an exact array without own properties or holes
 /// under the pristine array iterator, which [`for_each_value`] walks by index.
 pub(super) fn plain_array_iteration(rt: &Rt, value: Value) -> bool {
     Gc::<List>::exact(value).is_some_and(|items| {
-        array_values_method(rt, plain_iterator_method(rt, value)) && !list::has_holes(items)
+        // A zero header word: no holes, no own properties (so no own `@@iterator`), not locked.
+        (items.header().aux() == 0 && array_iteration_intact(rt))
+            || (array_values_method(rt, plain_iterator_method(rt, value)) && !list::has_holes(items))
     })
 }
 
@@ -979,7 +1023,7 @@ pub(super) fn python_iteration_fallback(rt: &Rt, value: Value) -> bool {
 
 fn fresh_array_binding(rt: &mut Rt, items: Gc<List>) -> PyResult<Value> {
     let it = super::protos::array_value_iterator(rt, items)?;
-    if NativeKind::Array.pristine_next(rt) {
+    if array_binding_intact(rt) || NativeKind::Array.pristine_next(rt) {
         Ok(it)
     } else {
         custom_binder(rt, it)
