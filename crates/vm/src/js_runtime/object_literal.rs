@@ -435,6 +435,11 @@ pub(super) fn define_field(rt: &mut Rt, object: Value, key: Value, value: Value)
     {
         return ops_helpers::set_prop(rt, object, key, value);
     }
+    // A symbol-keyed field of such an instance likewise: defining it through the
+    // descriptor protocol would retire the inline storage of every instance of the class.
+    if super::symbols::stores_raw(rt, object, key) && !rt.type_of(object).has_flags(TypeFlags::CUSTOM_SETATTR) {
+        return super::symbols::set(rt, object, key, value);
+    }
     let outcome = super::proxy::create_data_property(rt, object, key, value)?;
     properties::strict(rt, outcome)
 }

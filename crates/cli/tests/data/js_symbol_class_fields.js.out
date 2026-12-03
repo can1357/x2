@@ -1,0 +1,30 @@
+Symbol(a)=1[wec] Symbol(b)=false[wec] Symbol(c)=undefined[wec]
+x=4[wec] Symbol(a)=1[wec] Symbol(b)=false[wec] Symbol(c)=3[wec] Symbol(d)=4[wec]
+Symbol(a)=1[wec] Symbol(b)=false[wec] Symbol(c)=0[wec]
+Symbol(c)=own[wec] log=
+Symbol(c)=own[wec]
+Symbol(a)=again[wec] Symbol(b)=undefined[wec]
+TypeError
+TypeError
+Symbol(c)=1[wec] log=trap Symbol(c)
+1,2 [object Tagged]
+1 true x {"x":4}
+Symbol(a)=1[wec] Symbol(b)=false[wec] Symbol(c)=1[wec] Symbol(d)=0[wec] log=
+Symbol(a)=1[wec] Symbol(b)=false[wec] Symbol(c)=undefined[wec]
+x=4[wec] Symbol(a)=1[wec] Symbol(b)=false[wec] Symbol(c)=3[wec] Symbol(d)=4[wec]
+Symbol(a)=1[wec] Symbol(b)=false[wec] Symbol(c)=39[wec]
+Symbol(c)=own[wec] log=
+Symbol(c)=own[wec]
+Symbol(a)=again[wec] Symbol(b)=undefined[wec]
+TypeError
+TypeError
+Symbol(c)=1[wec] log=trap Symbol(c)
+1,2 [object Tagged]
+1 true x {"x":4}
+Symbol(a)=1[wec] Symbol(b)=false[wec] Symbol(c)=1[wec] Symbol(d)=39[wec] log=
+promise[object Promise][wec] resolve[native code] }[wec] reject[native code] }[wec] true true
+function 1 function 1 true
+promise[object Promise][wec] resolve[native code] }[wec] reject[native code] }[wec] true true
+function 1 function 1 true
+Promise settled
+Sub settled

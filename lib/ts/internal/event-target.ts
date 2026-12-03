@@ -364,7 +364,7 @@ function abort(signal: AbortSignal, reason: unknown): void {
 
 /** A cancellation signal containing a stable reason and one abort event. */
 export class AbortSignal extends EventTarget {
-    readonly [abortStateKey]: AbortState;
+    declare readonly [abortStateKey]: AbortState;
     declare onabort: ((event: Event) => void) | null;
 
     constructor(token: symbol) {

@@ -391,19 +391,27 @@ pub fn inline_symbol_slot(rt: &Rt, obj: Value, key: Value) -> Option<(u32, u32)>
 /// `key` (a descriptor there decides the store). The version pins all of these but the
 /// receiver's own pairs, which [`attrs::append_inline_symbol`] rechecks.
 pub fn inline_symbol_add(rt: &Rt, obj: Value, key: Value) -> Option<(u32, u32, u32)> {
-    if !is_symbol_value(key) || super::control::is_iterator_key(rt, key) {
-        return None;
-    }
     let (used, index) = attrs::inline_symbol_append_slot(obj, key)?;
+    let version = rt.type_of(obj).version.get();
+    (version != 0 && stores_raw(rt, obj, key)).then_some((version, used, index))
+}
+
+/// Whether [`set`] of the symbol `key` on `obj` is a raw own store, which is then also
+/// `CreateDataProperty`: an ordinary symbol, a plain JS class instance (no own descriptor
+/// table, so extensible and all its own properties plain data, and none of the exotic
+/// hooks `ops_helpers::set_symbol_prop` tries first) and no class namespace on its MRO
+/// holding `key` (a descriptor there decides an assignment). Fixed by `type(obj)` and `key`
+/// under the class version.
+pub(super) fn stores_raw(rt: &Rt, obj: Value, key: Value) -> bool {
+    if !is_symbol_value(key) || super::control::is_iterator_key(rt, key) {
+        return false;
+    }
     let ty = rt.type_of(obj);
-    let version = ty.version.get();
-    let plain = version != 0
-        && super::class_prototype::ordinary_instance(rt, obj)
+    super::class_prototype::ordinary_instance(rt, obj)
         && super::iterators::instance_proto(rt, obj).is_none()
         && super::ops_helpers::uses_python_methods(rt, obj)
         && !super::native_expando_receiver(rt, obj)
-        && mro::mro_types(ty).all(|base| dict::lookup_fast(rt, type_namespace(base), key) == Some(None));
-    plain.then_some((version, used, index))
+        && mro::mro_types(ty).all(|base| dict::lookup_fast(rt, type_namespace(base), key) == Some(None))
 }
 
 /// The nonzero class version under which `obj[key]` reads `undefined` on a plain JS class
