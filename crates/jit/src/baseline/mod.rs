@@ -1122,6 +1122,15 @@ impl Tier {
         self.compile_for(engine, code, Caller::Interpreted, true)
     }
 
+    /// Compiles `code`, the body of a JS async function a trace runs inline, unless it is
+    /// compiled or runs faster interpreted: its entry counter never trips while every call
+    /// is on a trace, yet its continuation runs each time a job resumes its coroutine.
+    pub(crate) fn compile_resumed(&self, engine: &dyn JitEngine, code: Gc<Code>) {
+        if !self.is_compiled(code) {
+            let _ = self.compile_for(engine, code, Caller::Interpreted, false);
+        }
+    }
+
     /// Entry, floor and OSR compilations, with a possible explicit cost override.
     fn compile_for(
         &self,

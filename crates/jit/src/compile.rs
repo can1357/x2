@@ -462,6 +462,22 @@ impl Compiler {
             let _ = trace.link.set(link);
             trace.own_tail.set(own_tail);
             trace.recorded_extent.set((max_top, max_frames));
+            // The bodies of the JS async calls the trace runs inline: no call enters them
+            // any more, but the jobs that resume their coroutines do.
+            if let Some(tier) = engine.baseline() {
+                let mut bodies: Vec<Gc<Code>> = Vec::new();
+                for frame in trace.snapshots.iter().flat_map(|exit| exit.frames.iter()) {
+                    if frame.eager()
+                        && let Some(code) = frame.function.code()
+                        && !bodies.contains(&code)
+                    {
+                        bodies.push(code);
+                    }
+                }
+                for code in bodies {
+                    tier.compile_resumed(engine, code);
+                }
+            }
             let _ = trace.layout.set(layout);
             trace.widen_extent(max_top, max_frames);
             // For entry/continuation trees only. A loop's header is another entry
