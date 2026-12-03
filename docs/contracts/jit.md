@@ -2425,8 +2425,11 @@ exactly like `tuple.item0`). Inlining the body of a generator `g` from its resum
 3. `FLOAD g gen.func`, `FLOAD func.code == KPTR(code)` (code identity: every evaluation of a
    generator expression makes a new function of the same code);
 4. `FLOAD g gen.pc == K32(pc)` (the resume point the inlined body starts at).
-5. `FLOAD g gen.frame == None` (no `gi_frame` object: with one, `suspend` also clears the
-   stale image slots above the live ones, which the trace's suspension does not).
+5. `FLOAD g gen.frame == None` (full inline image, no materialized frame). A JS coroutine
+   may reserve only its argument slots or the largest suspension prefix observed for its code.
+   Its raw frame marker is `MISSING`, not `None`, even if a later suspension spills into a
+   GC-managed buffer. An observed frame also fails the guard: `suspend` must clear its stale
+   slots. The recorder applies the same test before reading an inline image.
 
 The recorder then enters the generator frame: `ITER_NEXT` on an exact generator checks
 `Recorder::can_push_gen`, emits these guards and calls `Recorder::push_gen_frame`; any other

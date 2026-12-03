@@ -20,3 +20,15 @@ async function loop() {
 await loop();
 // STDOUT: queued,100,bad,adopt,17,child,103
 console.log(log.join(","));
+
+class Counter {
+    async read(value = 7) { return this.bias + value; }
+}
+const counter = new Counter();
+counter.bias = 2;
+// Defaults and the receiver are bound before the eager body; excess positional
+// arguments must not replace the first argument or shift the receiver.
+const a = counter.read();
+const b = counter.read(11, 99);
+// STDOUT: true,9,13
+console.log([a !== b, await a, await b].join(","));

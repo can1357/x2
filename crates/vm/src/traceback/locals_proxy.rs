@@ -355,8 +355,8 @@ fn raw_slot(target: &Target, index: usize) -> Option<Value> {
             // SAFETY: a fixed slot of the physical frame, not omitted by its root mask.
             Some(unsafe { base.add(index).read() })
         }
-        View::Image(object) => (index < object.nslots()).then(|| {
-            // SAFETY: the image holds `nslots` slots and fixed slots come first.
+        View::Image(object) => (index < object.image_capacity()).then(|| {
+            // SAFETY: fixed slots fit the physical image; set_frame initialized them.
             unsafe { object.slots().add(index).read() }
         }),
         View::Slots(slots) => list::item_at(slots, index),

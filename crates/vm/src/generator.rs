@@ -6,8 +6,8 @@
 //!
 //! # The object
 //!
-//! All three families share [`GenCore`] followed inline by the **slot image**: `framesize`
-//! values, the frame's slots while it is not running. Slot 0 of resumable code is the object
+//! All three families share [`GenCore`] followed inline by the **slot image**. JS coroutines
+//! start with the argument prefix or the largest suspension seen; other images cover the full frame. Slot 0 is the object
 //! itself. The core holds the state ([`GenState`]), the function (giving the code, `KBASE`
 //! and globals), `__name__`/`__qualname__`, the resume PC, the PC of the suspended `YIELD`,
 //! the slot that receives the next sent value, and the object's own handled-exception entry
@@ -242,12 +242,17 @@ pub const JS_BODY: u32 = 1 << 9;
 pub struct GenCore {
     header: GcHeader,
     state: Cell<GenState>,
+    /// Independent of the mutable generator protocol flags.
+    spilled: Cell<bool>,
     flags: Cell<u32>,
     pc: Cell<u32>,
     yield_pc: Cell<u32>,
     send_slot: Cell<u32>,
     nslots: Cell<u32>,
     image_top: Cell<u32>,
+    /// Physical image size, distinct from the running stack frame's `nslots`. Occupies
+    /// the padding before `func`; the native frame/slot offsets stay unchanged.
+    image_capacity: Cell<u32>,
     func: Cell<Value>,
     name: Cell<Value>,
     qualname: Cell<Value>,
@@ -257,8 +262,9 @@ pub struct GenCore {
     /// The two uses are disjoint by family. Both are strong edges, initially `None`.
     origin_or_js_dict: Cell<Value>,
     /// The `Feed` of the [`consume`] run feeding this object's `YIELD`s, else null. A native
-    /// stack object of that run: never traced, never dereferenced after the run.
-    feed: Cell<*mut ()>,
+    /// stack object of that run. A coroutine cannot be fed: when `spilled`, this holds
+    /// its GC-managed register buffer. Only generators may interpret a pointer as a `Feed`.
+    auxiliary: Cell<*mut ()>,
     exc: ExcEntry,
 }
 
@@ -289,7 +295,7 @@ impl GenCore {
     pub const JS_EXPANDO_OFFSET: usize = core::mem::offset_of!(Self, origin_or_js_dict);
     /// Byte offset of the slot image, which follows the core inline.
     pub const IMAGE_OFFSET: usize = size_of::<Self>();
-    /// Byte offset of the image's slot count (`u32`, the code's `framesize`), for compiled
+    /// Byte offset of the stack frame's slot count (`u32`, the code's `framesize`), for compiled
     /// code.
     pub const NSLOTS_OFFSET: usize = core::mem::offset_of!(Self, nslots);
     /// Byte offset of the object's handled-exception entry ([`ExcEntry`]), for compiled code.
@@ -346,16 +352,36 @@ impl GenCore {
         self.yield_pc.set(pc);
         self.send_slot.set(NO_SEND_SLOT);
         self.state.set(GenState::Suspended);
-        let top = image_top.min(self.nslots()) as u32;
+        let top = image_top.min(self.image_capacity()) as u32;
         if top > self.image_top.get() {
             self.image_top.set(top);
         }
     }
 
-    /// Slots in the image: the code's `framesize`.
+    /// Slots required on the stack while running: the code's `framesize`.
     #[inline]
     pub const fn nslots(&self) -> usize {
         self.nslots.get() as usize
+    }
+
+    /// Number of slots available in the active backing store.
+    #[inline]
+    pub const fn image_capacity(&self) -> usize {
+        if self.spilled.get() {
+            self.nslots()
+        } else {
+            self.image_capacity.get() as usize
+        }
+    }
+
+    /// The image stays inline until a deeper suspension or writable frame inspection grows it.
+    #[inline]
+    const fn storage(&self, inline: *mut Value) -> *mut Value {
+        if self.spilled.get() {
+            self.auxiliary.get().cast()
+        } else {
+            inline
+        }
     }
 
     /// Image slots initialised and traced (`[0, image_top)`, module docs "The image"): the
@@ -395,7 +421,15 @@ impl GenCore {
     /// access.
     #[inline]
     pub const fn frame(&self) -> Value {
-        self.frame.get()
+        let frame = self.frame.get();
+        if frame.is_missing() { Value::NONE } else { frame }
+    }
+
+    /// Whether compiled raw image access is valid: full inline storage and no observed frame.
+    /// The recorder and emitted `GenFrame == None` guard must agree, including after a spill.
+    #[inline]
+    pub const fn can_inline_image(&self) -> bool {
+        self.frame.get().is_none()
     }
 
     /// `cr_origin`: a tuple of `(filename, line, name)` for up to the origin-tracking depth
@@ -419,7 +453,7 @@ impl GenCore {
 
     /// Content size: the core plus the image.
     const fn content_size(&self) -> usize {
-        size_of::<Self>() + self.nslots() * size_of::<Value>()
+        size_of::<Self>() + self.image_capacity.get() as usize * size_of::<Value>()
     }
 
     /// The initialised prefix of the image (`[0, image_top)`), read through `self`'s own
@@ -429,7 +463,7 @@ impl GenCore {
         // are initialised (module docs, "The image").
         unsafe {
             slice::from_raw_parts(
-                ptr::from_ref(self).add(1).cast::<Value>(),
+                self.storage(ptr::from_ref(self).add(1).cast::<Value>().cast_mut()),
                 self.image_top.get() as usize,
             )
         }
@@ -448,6 +482,9 @@ impl GenCore {
     /// its image stays a strong part of any cycle. The census ignores the borrowed edges
     /// ([`Tracer::borrowed`]); liveness is unchanged.
     fn trace(&self, tracer: &mut Tracer) {
+        if self.spilled.get() {
+            tracer.buffer(self.auxiliary.get());
+        }
         tracer.values(&[
             self.func.get(),
             self.name.get(),
@@ -462,9 +499,7 @@ impl GenCore {
         if warn_only {
             tracer.values(self.image());
         } else if !self.trace_suspended_image(tracer) {
-            for &value in self.image() {
-                tracer.borrowed(value);
-            }
+            tracer.borrowed_slots(self.image());
         }
     }
 
@@ -476,8 +511,7 @@ impl GenCore {
     /// not hold it are dead too. Dead slots become `None`, as `frame::report_stack` clears a
     /// frame's, so a suspended generator does not keep the item it yielded alive (CPython's
     /// frame drops it at the yield). The work happens here, at collection time, so suspending
-    /// costs nothing extra. `false` (nothing reported) when the object is not suspended or
-    /// its code has no collector sets.
+    /// costs nothing extra. `false` when the object has no suspended frame to inspect.
     fn trace_suspended_image(&self, tracer: &mut Tracer) -> bool {
         if self.state.get() != GenState::Suspended {
             return false;
@@ -486,11 +520,18 @@ impl GenCore {
             return false;
         };
         let code = function.code();
+        let top = self.image_top();
+        let fixed = code.nlocals().min(top);
+        let (locals, temps) = self.image().split_at(fixed);
+        tracer.borrowed_slots(locals);
+        if temps.is_empty() {
+            return true;
+        }
         let at = code.at(self.yield_pc.get());
         let Some(temporaries) = code.collector_temporaries_at(at) else {
-            return false;
+            tracer.borrowed_slots(temps);
+            return true;
         };
-        let resume = code.collector_temporaries_at(code.at(self.pc.get()));
         // SAFETY: `yield_pc` is an instruction start in this code (a `YIELD`, or the
         // instruction of a synthetic suspension, `suspend_at`), possibly WIDE-prefixed, and
         // the verifier guarantees the core word follows a prefix.
@@ -509,21 +550,21 @@ impl GenCore {
             usize::MAX
         };
         let send = self.send_slot.get() as usize;
-        let fixed = code.nlocals();
         let holds = |set: &[u64], slot: usize| {
             let index = slot - fixed;
             set.get(index / 64)
                 .is_some_and(|word| word & (1 << (index % 64)) != 0)
         };
-        let image = ptr::from_ref(self)
-            .wrapping_add(1)
-            .cast::<Value>()
-            .cast_mut();
-        for slot in 0..self.image_top.get() as usize {
-            let live = slot < fixed
-                || (holds(temporaries, slot)
-                    && slot != send
-                    && (slot != item || resume.is_some_and(|set| holds(set, slot))));
+        let image = self.storage(ptr::from_ref(self).wrapping_add(1).cast::<Value>().cast_mut());
+        let dead_item = if (fixed..top).contains(&item) && item != send && holds(temporaries, item)
+            && !code.collector_temporaries_at(code.at(self.pc.get())).is_some_and(|set| holds(set, item))
+        {
+            item
+        } else {
+            usize::MAX
+        };
+        for slot in fixed..top {
+            let live = holds(temporaries, slot) && slot != send && slot != dead_item;
             if live {
                 // SAFETY: below the initialised top of the image, which follows the core
                 // inside the object's allocation.
@@ -552,7 +593,6 @@ macro_rules! gen_families {
         // size covers exactly the image allocated.
         unsafe impl HeapObject for $name {
             const KIND: ObjKind = ObjKind::$kind;
-
             fn trace(&self, tracer: &mut Tracer) {
                 self.core.trace(tracer);
             }
@@ -652,11 +692,70 @@ impl AnyGen {
         self.core.cast()
     }
 
-    /// The first image slot, with the provenance of the whole object.
+    /// The native stack pointer installed by `consume`, never a coroutine's spill buffer.
+    #[inline]
+    fn active_feed(self) -> Option<NonNull<()>> {
+        if self.kind == GenKind::Generator { NonNull::new(self.auxiliary.get()) } else { None }
+    }
+
+    /// The first image slot, with the provenance of the backing allocation.
     #[inline(always)]
     pub const fn slots(self) -> *mut Value {
-        // SAFETY: the image starts right after the core, inside the object's allocation.
-        unsafe { self.core.as_ptr().add(1).cast() }
+        // SAFETY: the unspilled image starts just after the core in this allocation.
+        unsafe { self.core.as_ref().storage(self.core.as_ptr().add(1).cast()) }
+    }
+
+    /// Expand a compact image once to the stack width for a deeper suspension,
+    /// writable frame inspection, or replacement of its function's code by Python.
+    /// No GC safepoint between copying the image and installing its new address.
+    #[cold]
+    pub(crate) fn spill_image(self, rt: &mut Rt) -> PyResult<()> {
+        let nslots = self.nslots();
+        debug_assert!(self.kind == GenKind::Coroutine && self.image_capacity() < nslots);
+        let data = rt.heap_buffer::<Value>(nslots)?.as_ptr();
+        let copied = self.image_top();
+        // SAFETY: `copied` is the initialized prefix of the inline image. The
+        // new allocation has `nslots >= copied` slots and is disjoint from it.
+        unsafe { copy_values(self.slots(), data, copied) };
+        self.auxiliary.set(data.cast());
+        self.spilled.set(true);
+        if !self.frame().is_none() {
+            self.fill_image(copied, nslots);
+        }
+        rt.barrier_object(self.header_ptr());
+        Ok(())
+    }
+
+    /// Initialize an argument window in one pass. A method's receiver goes first;
+    /// missing JS arguments read as `undefined`. No heap edge is published across a safepoint.
+    pub(crate) fn bind_args(self, rt: &Rt, base: usize, count: usize, receiver: Option<Value>, args: &[Value]) {
+        if count == 0 {
+            return;
+        }
+        let end = base.checked_add(count).filter(|&end| end <= self.image_capacity())
+            .expect("arguments fit the generator image");
+        let top = self.image_top();
+        if top < base {
+            self.fill_image(top, base);
+        }
+        // SAFETY: the window fits the image. Arguments live in the caller's stack or
+        // rooted binder scratch, never in the new callee image. No allocation or call
+        // to guest code intervenes between the writes and the single owner barrier.
+        unsafe {
+            let dest = self.slots().add(base);
+            let offset = usize::from(receiver.is_some());
+            if let Some(this) = receiver {
+                dest.write(this);
+            }
+            let copied = args.len().min(count - offset);
+            copy_values(args.as_ptr(), dest.add(offset), copied);
+            let bound = offset + copied;
+            for index in bound..count {
+                dest.add(index).write(Value::UNDEFINED);
+            }
+        }
+        self.image_top.set(end.max(top) as u32);
+        rt.barrier_object(self.header_ptr());
     }
 
     /// Stores image slot `index` behind the barrier (the binder fills the image this way).
@@ -665,7 +764,7 @@ impl AnyGen {
     /// slots in between as a fresh object's (`UNBOUND`) or a suspended one's dead slots
     /// (`None`) read.
     pub fn set_slot(self, rt: &Rt, index: usize, value: Value) {
-        assert!(index < self.nslots(), "image slot {index} out of range");
+        assert!(index < self.image_capacity(), "image slot {index} out of range");
         let top = self.image_top.get() as usize;
         if index >= top {
             self.fill_image(top, index);
@@ -730,10 +829,17 @@ impl AnyGen {
     /// kept `None` by every later suspension.
     pub fn set_frame(self, rt: &Rt, frame: Value) {
         if self.frame().is_none() {
-            self.fill_image(self.image_top.get() as usize, self.nslots());
+            self.fill_image(self.image_top.get() as usize, self.image_capacity());
         }
         rt.barrier_object(self.header_ptr());
-        self.frame.set(frame);
+        // Native inlined resumes require a full *inline* image and guard this raw
+        // field against None. A compact object must never satisfy that guard, even
+        // if its function is later given another code object.
+        self.frame.set(if frame.is_none() && self.image_capacity.get() < self.nslots.get() {
+            Value::MISSING
+        } else {
+            frame
+        });
     }
 
     /// Moves the life-cycle state (the protocol code decides when).
@@ -833,8 +939,8 @@ fn consume_hook(
 /// no finalizer. The caller binds the arguments into the image (slot 0 = the object,
 /// parameters from slot 1) with [`AnyGen::set_slot`].
 ///
-/// One allocation without a cleared payload: only the core is zeroed; the image (the
-/// code's whole frame size) stays untouched until the binder writes its prefix.
+/// One allocation without a cleared payload: only the core is zeroed; the image (possibly
+/// compact for JS coroutines) stays untouched until the binder writes its prefix.
 ///
 /// A coroutine created while origin tracking is on records its `cr_origin` first.
 pub fn alloc(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<AnyGen> {
@@ -890,7 +996,12 @@ fn alloc_object(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<
     let Ok(count) = u32::try_from(nslots) else {
         return Err(rt.raise(Exc::SystemError, "generator frame too large"));
     };
-    let size = size_of::<GenCore>() + nslots * size_of::<Value>();
+    let capacity = if kind == GenKind::Coroutine && code.has_flags(CodeFlags::JS) {
+        code.async_image_slots()
+    } else {
+        nslots
+    };
+    let size = size_of::<GenCore>() + capacity * size_of::<Value>();
     let ty = rt.ty(kind.builtin());
     // SAFETY: the core is zeroed below before anything can allocate; with `image_top` 0
     // the trace reads only the core, and the size reads `nslots`, set right after.
@@ -915,14 +1026,16 @@ fn alloc_object(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<
     };
     // Nothing below allocates: the object is complete before anything can trace it again.
     object.nslots.set(count);
+    object.image_capacity.set(capacity as u32);
     object.image_top.set(0);
     object.func.set(Value::heap(Kind::Func, function.as_ptr()));
     object.name.set(function.field(FunctionField::Name));
     object.qualname.set(function.field(FunctionField::QualName));
     object.finalizer.set(Value::NONE);
-    object.frame.set(Value::NONE);
+    object.frame.set(if capacity == nslots { Value::NONE } else { Value::MISSING });
     object.origin_or_js_dict.set(Value::NONE);
-    object.feed.set(ptr::null_mut());
+    object.auxiliary.set(ptr::null_mut());
+    object.spilled.set(false);
     object.exc.clear();
     object.exc.set_owner(object.header_ptr());
     object.send_slot.set(NO_SEND_SLOT);
@@ -930,8 +1043,9 @@ fn alloc_object(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<
     if code.has_flags(CodeFlags::JS) {
         object.flags.set(JS_BODY);
     }
-    if kind == GenKind::Coroutine {
-        // A coroutine that is never awaited warns when it dies.
+    if kind == GenKind::Coroutine && !code.has_flags(CodeFlags::JS) {
+        // An unstarted Python coroutine warns when it dies. JS async functions start
+        // eagerly and have no such warning; register only if they actually suspend.
         register_finalizer(rt, object);
     }
     Ok(object)
@@ -1200,14 +1314,14 @@ pub fn consume(
         end: None,
         parked: Value::NONE,
     };
-    object.feed.set(ptr::from_mut(&mut feed).cast());
+    object.auxiliary.set(ptr::from_mut(&mut feed).cast());
     let word = resume_native_as(
         vm,
         object,
         Resume::Send(Value::NONE),
         frame::INFO_NATIVE_RESUMER | INFO_FEED_RESUMER,
     );
-    object.feed.set(ptr::null_mut());
+    object.auxiliary.set(ptr::null_mut());
     let value = Value::from_bits(word);
     if value.is_err() {
         return Some(Err(vm.rt.raised()));
@@ -1226,7 +1340,7 @@ pub fn consume(
 fn feed_item(vm: &mut VmThread, object: AnyGen, item: Value) -> PyResult<bool> {
     // SAFETY: `consume` points `feed` at its live `Feed` for the whole run, and only the
     // `YIELD`s of this object's frame, which that run resumed, reach it.
-    let feed = unsafe { &mut *object.feed.get().cast::<Feed<'_>>() };
+    let feed = unsafe { object.active_feed().expect("fed generator").cast::<Feed<'_>>().as_mut() };
     let end = match feed.sink.accept(&mut vm.rt, item)? {
         SinkStep::Next => return Ok(true),
         SinkStep::Stop => FeedEnd::Stopped,
@@ -1245,7 +1359,7 @@ fn feed_item(vm: &mut VmThread, object: AnyGen, item: Value) -> PyResult<bool> {
 fn feed_yield(vm: &mut VmThread, object: AnyGen, item: Value) -> PyResult<bool> {
     let (parked, settled) = {
         // SAFETY: as in `feed_item`; the reference ends with this block.
-        let feed = unsafe { &mut *object.feed.get().cast::<Feed<'_>>() };
+        let feed = unsafe { object.active_feed().expect("fed generator").cast::<Feed<'_>>().as_mut() };
         (
             core::mem::replace(&mut feed.parked, Value::NONE),
             feed.end.is_some(),
@@ -1270,7 +1384,10 @@ fn feed_yield(vm: &mut VmThread, object: AnyGen, item: Value) -> PyResult<bool> 
 /// parked exception pending again and `ERR` for the resumer, or with the stopped or declined
 /// item, without a second offer.
 pub fn feed_traced(vm: &mut VmThread, object: AnyGen, item: Value) -> bool {
-    if object.feed.get().is_null() {
+    if object.kind() != GenKind::Generator {
+        return false;
+    }
+    let Some(feed) = object.active_feed() else {
         let base = vm.rt.th.base;
         // SAFETY: the trace published its fed generator's frame. The flag identifies its
         // saved slots; a plain generator never reaches this helper.
@@ -1286,14 +1403,14 @@ pub fn feed_traced(vm: &mut VmThread, object: AnyGen, item: Value) -> bool {
             base.offset(JOIN_ERROR_SLOT).write(error);
             false
         };
-    }
+    };
     if let Ok(taken) = feed_item(vm, object, item) {
         return taken;
     }
     cold_path();
     let exception = vm.rt.take_exception();
     // SAFETY: as in `feed_item`.
-    unsafe { (*object.feed.get().cast::<Feed<'_>>()).parked = exception };
+    unsafe { (*feed.cast::<Feed<'_>>().as_ptr()).parked = exception };
     false
 }
 
@@ -1340,13 +1457,10 @@ fn with_feed_sink<T>(
     object: AnyGen,
     inspect: impl FnOnce(&mut dyn GeneratorSink) -> Option<T>,
 ) -> Option<T> {
-    let feed = object.feed.get().cast::<Feed<'_>>();
-    if feed.is_null() {
-        return None;
-    }
+    let mut feed = object.active_feed()?.cast::<Feed<'_>>();
     // SAFETY: a non-null `feed` is the live `Feed` of the `consume` run resuming `object`
     // (it is reset before that run returns); no other reference to it is active here.
-    let feed = unsafe { &mut *feed };
+    let feed = unsafe { feed.as_mut() };
     if feed.end.is_some() || feed.parked != Value::NONE {
         return None;
     }
@@ -1939,6 +2053,17 @@ pub unsafe fn suspend<O: Operands>(st: &mut St, o: O, value: Value, send_slot: u
         code.yield_live_top(yield_pc)
     }
     .min(object.nslots());
+    if unlikely(live > object.image_capacity.get() as usize) {
+        code.note_async_image_slots(live);
+        if !object.spilled.get() {
+            generic!(st, o);
+            // SAFETY: only the published generic variant may report allocation failure.
+            unsafe { crate::slow::publish(st, o) };
+            if object.spill_image(&mut vm.rt).is_err() {
+                return Ctl::Raise;
+            }
+        }
+    }
     let stale = if object.frame().is_none() {
         0
     } else {
@@ -1948,7 +2073,9 @@ pub unsafe fn suspend<O: Operands>(st: &mut St, o: O, value: Value, send_slot: u
     // an async generator may have a finalizer hook: both need finalization (registered once,
     // so a registered object skips the handler-table search).
     let register = object.flags() & FINALIZER_REGISTERED == 0
-        && (object.kind() == GenKind::AsyncGenerator || code.handler_at(yield_pc).is_some());
+        && (object.kind() == GenKind::AsyncGenerator
+            || (object.kind() == GenKind::Coroutine && object.flags() & JS_BODY != 0)
+            || code.handler_at(yield_pc).is_some());
     // The steady state (short copies, no remembered-set entry, no registration) makes no
     // call, so the fast variant is a leaf; the rest runs in the generic variant (D8). Nothing
     // was written yet.
@@ -2706,7 +2833,16 @@ fn resume_at_done(vm: &mut VmThread, object: AnyGen, a: usize, result: Value) ->
     // SAFETY: the compiler emits `YIELD_DELEGATED` right after its `SEND`, whose X word is the
     // word before the `YIELD`.
     let jump = unsafe { code.at(yield_pc - 1).read() }.x_displacement();
-    object.set_slot(&vm.rt, a, result);
+    if a >= object.image_capacity() && a < object.nslots() {
+        rooted(&mut vm.rt, 1, |rt, slots| {
+            slots.set(0, result);
+            object.spill_image(rt)?;
+            object.set_slot(rt, a, slots[0]);
+            Ok(())
+        })?;
+    } else {
+        object.set_slot(&vm.rt, a, result);
+    }
     object.pc.set(yield_pc.wrapping_add_signed(jump as i32));
     object.send_slot.set(NO_SEND_SLOT);
     let word = resume_native(vm, object, Resume::Send(Value::NONE));
@@ -3490,7 +3626,7 @@ pub unsafe extern "C" fn try_job_yield<const CALL: bool>(
     // SAFETY: the job flag proves the saved driver; the caller proves the raw generator.
     let driver = unsafe { base.sub(JOB_DRIVER_SLOT).read() };
     let object = unsafe { running(base) };
-    if object.flags() & FINALIZER_REGISTERED == 0 || !object.frame().is_none()
+    if object.flags() & FINALIZER_REGISTERED == 0 || !object.can_inline_image()
         || live as usize > object.nslots()
     {
         return ptr::null();
@@ -3517,7 +3653,8 @@ pub unsafe extern "C" fn try_job_yield<const CALL: bool>(
         if primitive || CALL {
             base.add(ins.a()).write(value);
         }
-        copy_values(base, object.slots(), live as usize);
+        // The raw frame-marker guard above proves full inline storage.
+        copy_values(base, object.core.as_ptr().add(1).cast(), live as usize);
         object.image_top.set(live);
         vm.rt.barrier_object(object.header_ptr());
         object.pc.set(yield_pc + 1);

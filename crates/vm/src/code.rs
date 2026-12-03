@@ -832,6 +832,8 @@ impl PendingLazyJs {
 struct Analyses {
     /// The live-top table when the loaded unit did not supply one.
     tops: OnceCell<Option<Vec<u16>>>,
+    /// Largest live prefix observed at a JS coroutine suspension.
+    async_image_slots: Cell<usize>,
     /// The collector sets ([`Code::collector_temporaries_at`]), for the collector.
     collector: OnceCell<Option<LiveSets>>,
     /// Fixed-slot collector/snapshot mask for eligible JS functions. Don't reserve a full
@@ -859,6 +861,7 @@ impl Default for Analyses {
     fn default() -> Self {
         Self {
             tops: OnceCell::new(),
+            async_image_slots: Cell::new(0),
             collector: OnceCell::new(),
             js_locals: OnceCell::new(),
             live: OnceCell::new(),
@@ -1939,6 +1942,21 @@ impl Code {
             (*tops)[1] = (*tops)[0];
             (*tops)[0] = u64::from(pc) << 32 | top as u64;
         }
+    }
+
+    /// The binder's prefix if this JS function has never suspended; otherwise enough
+    /// for the largest suspension observed so far. A miss grows the individual image.
+    pub(crate) fn async_image_slots(&self) -> usize {
+        if self.user_created.get() || !self.is_prepared() {
+            return self.framesize();
+        }
+        self.clear_start().max(self.analyses().async_image_slots.get())
+    }
+
+    /// Avoid the same spill on subsequent calls of this function.
+    pub(crate) fn note_async_image_slots(&self, live: usize) {
+        let known = &self.analyses().async_image_slots;
+        known.set(known.get().max(live));
     }
 
     /// [`Self::live_top`] for a code pointer, or `None` when `pc` is not inside this code's

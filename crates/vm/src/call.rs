@@ -1472,24 +1472,22 @@ unsafe fn bind_generator(
     let code = function.code();
     let kind = GenKind::of(&code).expect("resumable code has a generator kind");
     let object = generator::alloc(&mut vm.rt, kind, function)?;
-    let given = nargs + usize::from(receiver.is_some());
-    // `JS_THIS` code called without a receiver needs the binder to supply `undefined`.
-    let needs_this = receiver.is_none() && takes_undefined_this(&code);
-    if kwnames.is_none() && !needs_this && takes_positionally(&code, given) {
-        // Exactly the plain positional parameters (a generator expression's iterator, a
-        // simple generator function): nothing to bind, nothing allocates, so the
-        // arguments go straight into the image without the binder's scratch slots.
-        let base = code.param_base();
-        let mut slot = base;
-        if let Some(receiver) = receiver {
-            object.set_slot(&vm.rt, slot, receiver);
-            slot += 1;
-        }
-        for index in 0..nargs {
-            // SAFETY: caller contract: `nargs` readable values at `args`.
-            let value = unsafe { args.add(index).read() };
-            object.set_slot(&vm.rt, slot + index, value);
-        }
+    let receiver = if takes_undefined_this(&code) {
+        Some(receiver.unwrap_or(Value::UNDEFINED))
+    } else {
+        receiver
+    };
+    let arity = if code.has_flags(CodeFlags::JS) {
+        code.argcount()
+    } else {
+        nargs + usize::from(receiver.is_some())
+    };
+    if kwnames.is_none() && takes_positionally(&code, arity) {
+        // No names, rest or arguments object. Python needs an exact positional
+        // match; JS pads or drops arguments. Neither needs scratch roots.
+        // SAFETY: the caller keeps the argument window live until the binding finishes.
+        let args = if nargs == 0 { &[] } else { unsafe { slice::from_raw_parts(args, nargs) } };
+        object.bind_args(&vm.rt, code.param_base(), code.argcount(), receiver, args);
     } else {
         // SAFETY: caller contract.
         unsafe {
@@ -1960,9 +1958,7 @@ const FAST_KWONLY: usize = 16;
 /// Out of line, so that the barriered stores do not crowd the frame target's binding.
 #[inline(never)]
 fn write_image(rt: &Rt, object: AnyGen, base: usize, params: &[Value]) {
-    for (index, &value) in params.iter().enumerate() {
-        object.set_slot(rt, base + index, value);
-    }
+    object.bind_args(rt, base, params.len(), None, params);
 }
 
 /// The binding rules (CPython's `initialize_locals`) from `inputs` into `params` (the

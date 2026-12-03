@@ -1546,6 +1546,11 @@ pub fn generator_frame(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
     if object.state() == GenState::Finished {
         return Ok(Value::NONE);
     }
+    // A live locals proxy outlasts this call: even replacing the function's
+    // __code__ later must leave every fixed slot of the original frame writable.
+    if object.image_capacity() < object.nslots() {
+        object.spill_image(&mut vm.rt)?;
+    }
     let cached = object.frame();
     if !cached.is_none() {
         return Ok(cached);
@@ -1827,7 +1832,7 @@ fn f_clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
             GenState::Suspended => "cannot clear a suspended frame",
             GenState::Running => "cannot clear an executing frame",
             GenState::Finished => {
-                for index in 0..object.nslots() {
+                for index in 0..object.image_capacity() {
                     // SAFETY: in range of the image; `None` is an immediate, so no barrier.
                     unsafe { object.slots().add(index).write(Value::NONE) };
                 }

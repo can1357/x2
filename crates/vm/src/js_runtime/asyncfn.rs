@@ -219,7 +219,10 @@ pub(crate) fn finish_js_resumable(vm: &mut VmThread, object: AnyGen) -> PyResult
 fn start_async_function(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
     let driver = promise::new_promise(vm)?;
     promise::set_driven(&vm.rt, driver, object.value());
-    step(vm, driver, StepInput::Send(Value::NONE))?;
+    // Unlike a queued step, the starter already knows the driver and its frame.
+    // Keep the frame observable through the promise while its body is running.
+    let first = generator::send(vm, object, Value::NONE);
+    finish_stepped(vm, driver, object, first, false)?;
     Ok(driver)
 }
 
@@ -342,8 +345,8 @@ fn after_resumption(
                     request_next(vm, value, driver, true)
                 }
                 _ => {
-                    if !super::is_primitive(value)
-                        && is_js_instance(&vm.rt, driver, &JS_ASYNC_GENERATOR_TYPE)
+                    if object.kind() == GenKind::AsyncGenerator
+                        && !super::is_primitive(value)
                         && let Some((kind, _, _)) = front(&vm.rt, driver)
                         && kind & PROJECT_ITEM != 0
                     {
@@ -2125,7 +2128,9 @@ pub(crate) fn job_left(
     room: Option<usize>,
 ) -> PyResult<Option<JobResumption>> {
     let result = sent_of(vm, end);
-    if is_js_instance(&vm.rt, driver, &JS_ASYNC_GENERATOR_TYPE) {
+    // Only wrapper jobs resume raw async generators; a promise driver resumes a
+    // coroutine or iterator (suspended_driver). No driver subtype lookup needed.
+    if object.kind() == GenKind::AsyncGenerator {
         finish_resumed(vm, driver, object, result, true)?;
     } else {
         finish_stepped(vm, driver, object, result, true)?;

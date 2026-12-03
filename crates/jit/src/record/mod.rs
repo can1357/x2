@@ -1633,7 +1633,7 @@ impl Recorder {
             if !matches!(object.kind(), GenKind::Generator | GenKind::Coroutine)
                 || object.state() != GenState::Suspended
                 || object.pc() != record.suspend
-                || !object.frame().is_none()
+                || !object.can_inline_image()
             {
                 return Err(moved);
             }
@@ -2510,6 +2510,9 @@ impl Recorder {
             self.resumed.push((g, address));
         }
         let object = AnyGen::downcast(g_value).ok_or(Abort("not a generator"))?;
+        if !object.can_inline_image() {
+            return Err(Abort("generator image is not inlineable"));
+        }
         // A fresh generator (`Created`) starts its body: `ENTER`, then `RESUME` takes `None`.
         if !matches!(
             object.kind(),

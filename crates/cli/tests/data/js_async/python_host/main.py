@@ -4,6 +4,7 @@
 # STDOUT: (42, 42, 42, [42, 1], [1, 2])
 # STDOUT: 42
 # STDOUT: True
+# STDOUT: 23 14 7
 
 import asyncio, inspect, time
 import jsmod
@@ -32,3 +33,4 @@ async def main():
 print(asyncio.run(main()))
 print(asyncio.run(jsmod.jsAsync()))
 print(inspect.iscoroutinefunction(jsmod.jsAsync))
+print(asyncio.run(jsmod.add(3)), asyncio.run(jsmod.add(b=4)), asyncio.run(jsmod.add(2, 5, 9)))

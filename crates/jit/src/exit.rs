@@ -36,7 +36,7 @@ use vm::VmThread;
 use vm::code::Code;
 use vm::frame::note_top;
 use vm::function::Function;
-use vm::generator::{AnyGen, GenCore};
+use vm::generator::AnyGen;
 
 use crate::ir::FieldKind;
 use crate::ir::sunk::SunkTarget;
@@ -520,7 +520,7 @@ unsafe fn restore_generator(
     if generator
         .slots
         .iter()
-        .any(|entry| entry.slot as usize >= core.nslots())
+        .any(|entry| entry.slot as usize >= core.image_capacity())
     {
         let _ = vm.rt.raise(
             Exc::SystemError,
@@ -532,7 +532,7 @@ unsafe fn restore_generator(
     // allocation (or a deeper suspension's stale words): the record lists every slot below its
     // top that was dead at the body's start (the recorder seeds them), so it covers the gap.
     debug_assert!(
-        (core.image_top()..(generator.image_top as usize).min(core.nslots())).all(|slot| {
+        (core.image_top()..(generator.image_top as usize).min(core.image_capacity())).all(|slot| {
             generator
                 .slots
                 .iter()
@@ -543,15 +543,10 @@ unsafe fn restore_generator(
         core.image_top(),
         generator.image_top
     );
-    // SAFETY: the image of `nslots` values follows the core inline (`GenCore::IMAGE_OFFSET`)
-    // and every slot is inside it (checked above); nothing allocates until the barrier.
+    // SAFETY: every recorded slot is inside the backing image (checked above);
+    // nothing allocates until the barrier.
     unsafe {
-        let image = core
-            .header_ptr()
-            .as_ptr()
-            .cast::<u8>()
-            .add(GenCore::IMAGE_OFFSET)
-            .cast::<Value>();
+        let image = core.slots();
         for entry in &generator.slots {
             image.add(entry.slot as usize).write(value_of(entry));
         }
@@ -570,16 +565,8 @@ unsafe fn image_slot(saved: &ExitState, generator: &GenRecord, slot: usize) -> O
     // SAFETY: caller contract.
     let raw = unsafe { saved.raw(generator.object.loc) };
     let core = AnyGen::downcast(box_value(raw, generator.object.ty))?;
-    // SAFETY: the image of `nslots` values follows the core inline
-    // (`GenCore::IMAGE_OFFSET`); `slot` is inside it.
-    (slot < core.nslots()).then(|| unsafe {
-        core.header_ptr()
-            .as_ptr()
-            .cast::<u8>()
-            .add(GenCore::IMAGE_OFFSET)
-            .cast::<Value>()
-            .add(slot)
-    })
+    // SAFETY: the capacity check keeps `slot` inside the backing image.
+    (slot < core.image_capacity()).then(|| unsafe { core.slots().add(slot) })
 }
 
 /// Pushes the generators of a running exit (ADR 0117) above the loop frame at `base` (running

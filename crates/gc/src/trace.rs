@@ -248,6 +248,18 @@ impl Tracer {
         }
     }
 
+    /// Reports a frame's initialized slots, ignoring borrowed references during the cycle census.
+    #[inline]
+    pub fn borrowed_slots(&mut self, slots: &[Value]) {
+        if self.mode != TraceMode::Census {
+            if slots.len() >= 2 * SKIP_BLOCK {
+                self.items_skipping(slots);
+            } else {
+                self.values(slots);
+            }
+        }
+    }
+
     /// Reports `value` if it is a heap value; immediates are ignored.
     #[inline]
     pub fn value(&mut self, value: Value) {
