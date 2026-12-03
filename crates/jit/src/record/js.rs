@@ -1010,8 +1010,9 @@ fn guard_type(rec: &mut Recorder, operand: Operand, t: JsType) -> RecResult<Opti
 
 /// Prepares the comparison `op` (`JS_OP_SEQ..=JS_OP_GE`) of `x` and `y` for
 /// [`guard_compare`]: numbers as `Numeric`, equal strs or objects as `Identity` (`x == y`
-/// exactly when the operands are equal), an outcome the guarded types decide as `Known`
-/// (holding the comparison's result). `None` for the coercions left to the runtime.
+/// exactly when the operands are equal; a Symbol against anything under `===`), an outcome
+/// the guarded types decide as `Known` (holding the comparison's result). `None` for the
+/// coercions left to the runtime.
 fn compare(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<Option<Scratch>> {
     let (vx, vy) = (x.value(rec), y.value(rec));
     if number(vx) && number(vy) {
@@ -1040,6 +1041,9 @@ fn compare(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<Opt
     }
     if let Some(t) = ty.filter(|t| t.nullish()) {
         return nullish_compare(rec, op, y, t, x, tx);
+    }
+    if strict && let Some(scratch) = symbol_compare(rec, op, x, y)? {
+        return Ok(Some(scratch));
     }
     let (Some(tx), Some(ty)) = (tx, ty) else {
         return Ok(None);
@@ -1090,6 +1094,52 @@ fn compare(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<Opt
             mode: Mode::Identity,
         },
         JsType::Number | JsType::Undefined | JsType::Null | JsType::BigInt => return Ok(None),
+    }))
+}
+
+/// The strict comparison `op` of a Symbol with any value. A Symbol is strictly equal to
+/// itself alone, so with one side guarded to be a Symbol the identity of the two words
+/// decides, whatever the other side holds. `None` when neither operand is a Symbol.
+fn symbol_compare(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<Option<Scratch>> {
+    let Some(class) = vm(rec).registered_type(&js_runtime::JS_SYMBOL_VALUE_TYPE) else {
+        return Ok(None);
+    };
+    let symbol = |rec: &Recorder, operand: Operand| {
+        let value = operand.value(rec);
+        value.kind() == Kind::Obj && access::runtime(rec).type_of(value) == class
+    };
+    let (symbol, other) = if symbol(rec, x) {
+        (x, y)
+    } else if symbol(rec, y) {
+        (y, x)
+    } else {
+        return Ok(None);
+    };
+    if other.wide(rec) {
+        return Ok(Some(known_compare(op, false)));
+    }
+    let rs = symbol.load(rec)?;
+    if rec.ty(rs) != IrType::OBJ {
+        return Ok(None);
+    }
+    if !rs.is_const() {
+        access::guard_type_is(rec, rs, class)?;
+    }
+    let ro = match other.constant {
+        Some(value) => rec.constant(value)?,
+        None => rec.get_val(other.slot)?,
+    };
+    if rs == ro {
+        return Ok(Some(known_compare(op, true)));
+    }
+    // A typed word that is no generic object is no Symbol.
+    if !matches!(rec.ty(ro), IrType::VAL | IrType::OBJ) {
+        return Ok(Some(known_compare(op, false)));
+    }
+    Ok(Some(Scratch {
+        x: rec.boxed(rs)?,
+        y: rec.boxed(ro)?,
+        mode: Mode::Identity,
     }))
 }
 
