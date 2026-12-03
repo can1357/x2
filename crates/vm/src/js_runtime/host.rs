@@ -2430,10 +2430,11 @@ const QUEUE_MICROTASK: MethodDef = MethodDef::method(
 );
 
 static GLOBAL_FUNCTIONS: &[MethodDef] = &[
-    function("setTimeout", set_timeout),
+    function("setTimeout", set_timeout).with_trace(trace_set_timeout),
     function("setInterval", set_interval),
-    function("clearTimeout", clear_timer),
-    function("clearInterval", clear_timer),
+    // Leaves: clearing a timer rewrites its handle's flags and the host's counters.
+    function("clearTimeout", clear_timer).as_leaf(TIMER_CLEAR),
+    function("clearInterval", clear_timer).as_leaf(TIMER_CLEAR),
     function("setImmediate", set_immediate),
     function("clearImmediate", clear_timer),
     QUEUE_MICROTASK,
@@ -2449,6 +2450,7 @@ pub(super) fn promisified_timer(def: &MethodDef) -> Option<&'static str> {
 }
 
 const ASYNC_FRAME_READ: SigEffects = SigEffects::READS.union(SigEffects::WRITES);
+const TIMER_CLEAR: SigEffects = SigEffects::READS.union(SigEffects::WRITES);
 const ASYNC_FRAME_WRITE: SigEffects = ASYNC_FRAME_READ.union(SigEffects::ALLOCATES).union(SigEffects::THROWS);
 
 static LOOP_FUNCTIONS: &[MethodDef] = &[
@@ -2603,6 +2605,18 @@ fn timer_global(rt: &mut Rt, args: &[Value], repeat: bool) -> PyResult<Value> {
 
 fn set_timeout(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     timer_global(rt, args, false)
+}
+
+/// `setTimeout(callback, delay?)` from a trace when it runs no guest code: the delay is a
+/// number (no `valueOf`), there are no extra arguments, and no asyncio loop is running
+/// (arming one calls its `call_later`).
+fn trace_set_timeout(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let delay = arg(args, 1);
+    let quiet = names.is_none()
+        && args.len() <= 2
+        && (delay.is_undefined() || delay.is_int() || delay.is_float())
+        && running_loop(vm_of(rt)).is_none();
+    quiet.then(|| set_timeout(rt, this, args))
 }
 
 fn set_interval(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
