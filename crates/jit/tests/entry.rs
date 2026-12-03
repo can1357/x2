@@ -2224,12 +2224,15 @@ fn retired_links() {
             RETIRED_LINKS,
         );
         assert_eq!(fixture.call("run", 8), 12_288, "run(8) on {driver:?}");
+        assert_eq!(fixture.call("run", 10), 65_536, "run(10) on {driver:?}");
+        // (The entry trace of `cal_hash` is retired once its recursive call has a trace to
+        // link to; since its `self.a and self.b` test is recorded inside the inlined frames
+        // that comes in the larger run.)
         let stats = fixture.engine().stats();
         assert!(
             stats.retired > 0 && stats.links_moved > 0,
             "a retired root's links moved on {driver:?}: {stats:?}"
         );
-        assert_eq!(fixture.call("run", 10), 65_536, "run(10) on {driver:?}");
         fixture
             .engine()
             .flush(fixture.interpreter.main_context_mut());
