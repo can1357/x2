@@ -507,6 +507,11 @@ impl Fields {
     }
 }
 
+/// `UNBOUND` fields for [`Rt::alloc_uninit_fields`] to copy into a new object: a copy of
+/// constant length compiles to inline loads and stores, where a fill loop (or an array
+/// store) becomes a call to the platform's pattern fill.
+static UNBOUND_FIELDS: [Value; 16] = [Value::UNBOUND; 16];
+
 /// Byte offset of the fields of an object whose content is `content_size` bytes.
 #[inline(always)]
 pub const fn fields_offset(content_size: usize) -> usize {
@@ -694,9 +699,14 @@ impl Rt {
         };
         // SAFETY: the object was just allocated with room for `FIELDS` values there.
         let start = unsafe { object.byte_add(fields_offset(size)) }.cast::<Value>();
-        for index in 0..FIELDS {
-            // SAFETY: as above.
-            unsafe { start.add(index).write(Value::UNBOUND) };
+        if FIELDS <= UNBOUND_FIELDS.len() {
+            // SAFETY: as above; the source is a static of at least `FIELDS` values.
+            unsafe { ptr::copy_nonoverlapping(UNBOUND_FIELDS.as_ptr(), start.as_ptr(), FIELDS) };
+        } else {
+            for index in 0..FIELDS {
+                // SAFETY: as above.
+                unsafe { start.add(index).write(Value::UNBOUND) };
+            }
         }
         // SAFETY: freshly allocated with family `T::KIND`.
         Ok(unsafe { Gc::from_header(object) })
