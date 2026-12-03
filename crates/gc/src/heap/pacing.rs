@@ -35,8 +35,8 @@ pub(super) struct Nursery {
     fieldless_survivors: usize,
     /// Whether recent byte-paced minors had enough fieldless survivors to age them.
     pub(super) age_leaves: bool,
-    /// Positive for consecutive high-survival samples, negative for low ones.
-    streak: i8,
+    /// Consecutive samples that freed at least an eighth of their young bytes.
+    streak: u8,
 }
 
 impl Nursery {
@@ -85,10 +85,13 @@ impl Nursery {
         }
     }
 
-    pub(super) fn after_minor(&mut self, census: &Census, costly: bool, pause: Duration) {
-        // A costly *fraction* of execution time argues for fewer scans, but not if it
-        // would make an individual pause too long. Hysteresis avoids shrinking on a
-        // near-target sample or doubling just because a pause was slightly under target.
+    /// Resizes the budget after a byte-paced minor that took `pause`.
+    ///
+    /// Growth reads byte counts only, so identical runs collect on identical schedules;
+    /// the pause can only take budget away.
+    pub(super) fn after_minor(&mut self, census: &Census, pause: Duration) {
+        // Hysteresis avoids shrinking on a near-target sample or doubling just because a
+        // pause was slightly under target.
         self.pause_ceiling = if pause > MINOR_TARGET {
             (self.bytes / 2).max(self.minimum)
         } else if pause > MINOR_TARGET / 2 {
@@ -101,27 +104,18 @@ impl Nursery {
             self.streak = 0;
             return;
         }
-        let (promoted, freed) = (census.promoted_bytes, census.freed_bytes);
-        let surviving = promoted + census.retained_bytes;
-        let young = surviving + freed;
+        let freed = census.freed_bytes;
+        let young = census.promoted_bytes + census.retained_bytes + freed;
         if young == 0 {
             return;
         }
-        let eighth = young.div_ceil(8);
-        if (promoted >= eighth || costly) && freed >= eighth {
-            // Mixed survival can mean premature promotion. Even with few survivors the
-            // root scan and sweep have a fixed cost: don't shrink a busy allocator's
-            // nursery while minor pauses are consuming its execution time. Require actual
-            // garbage in either case; delaying a scan of an almost-live heap won't help.
-            self.streak = self.streak.max(0) + 1;
+        // Every minor pays its root scan and sweep whatever survives, and mixed survival
+        // can mean premature promotion: both argue for fewer scans. Require actual
+        // garbage; delaying a scan of an almost-live heap won't help.
+        if freed >= young.div_ceil(8) {
+            self.streak += 1;
             if self.streak == 2 {
                 self.grow();
-            }
-        } else if surviving < eighth {
-            self.streak = self.streak.min(0) - 1;
-            if self.streak == -16 {
-                self.bytes = (self.bytes / 2).max(self.minimum);
-                self.streak = 0;
             }
         } else {
             self.streak = 0;
@@ -250,7 +244,7 @@ mod tests {
             retained_bytes: rescued,
             freed_bytes: freed,
             ..Census::default()
-        }, false, super::Duration::ZERO);
+        }, super::Duration::ZERO);
     }
 
     #[test]
@@ -291,33 +285,21 @@ mod tests {
     }
 
     #[test]
-    fn mixed_churn_grows_but_near_total_survival_alone_does_not() {
+    fn an_eighth_of_garbage_grows_but_near_total_survival_alone_does_not() {
         let mut nursery = adaptive();
         for _ in 0..4 {
             sample(&mut nursery, 100, 0, 0);
         }
         assert_eq!(nursery.bytes, DEFAULT_BUDGET);
-        sample(&mut nursery, 12, 0, 88);
-        sample(&mut nursery, 12, 0, 88);
-        assert_eq!(nursery.bytes, DEFAULT_BUDGET);
-        sample(&mut nursery, 13, 0, 87);
-        sample(&mut nursery, 13, 0, 87);
+        sample(&mut nursery, 88, 0, 12);
+        sample(&mut nursery, 88, 0, 12);
+        assert_eq!(nursery.bytes, DEFAULT_BUDGET, "less than an eighth died");
+        sample(&mut nursery, 87, 0, 13);
+        sample(&mut nursery, 87, 0, 13);
         assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
-    }
-
-    #[test]
-    fn costly_minor_pauses_grow_only_a_churning_nursery() {
-        let mut nursery = adaptive();
-        let mut sample = Census { promoted_bytes: 100, ..Census::default() };
-        for _ in 0..3 {
-            nursery.after_minor(&sample, true, super::Duration::ZERO);
-        }
-        assert_eq!(nursery.bytes, DEFAULT_BUDGET);
-        sample.promoted_bytes = 0;
-        sample.freed_bytes = 100;
-        nursery.after_minor(&sample, true, super::Duration::ZERO);
-        nursery.after_minor(&sample, true, super::Duration::ZERO);
-        assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
+        sample(&mut nursery, 0, 0, 100);
+        sample(&mut nursery, 0, 10, 90);
+        assert_eq!(nursery.bytes, 4 * DEFAULT_BUDGET, "few survivors still pay the scan and sweep");
     }
 
     #[test]
@@ -326,39 +308,18 @@ mod tests {
         nursery.grow();
         nursery.grow();
         let census = Census { promoted_bytes: 25, freed_bytes: 75, ..Census::default() };
-        nursery.after_minor(&census, true, super::MINOR_TARGET * 2);
+        nursery.after_minor(&census, super::MINOR_TARGET * 2);
         assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
         nursery.note_promotions(nursery.bytes);
         let promoted = nursery.bytes;
         major_sample(&mut nursery, promoted);
         assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET, "major cannot undo the pause limit");
-        nursery.after_minor(&census, true, super::MINOR_TARGET);
-        nursery.after_minor(&census, true, super::MINOR_TARGET);
+        nursery.after_minor(&census, super::MINOR_TARGET);
+        nursery.after_minor(&census, super::MINOR_TARGET);
         assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
         sample(&mut nursery, 25, 0, 75);
         sample(&mut nursery, 25, 0, 75);
         assert_eq!(nursery.bytes, 4 * DEFAULT_BUDGET);
-    }
-
-    #[test]
-    fn only_sustained_low_survival_shrinks_and_never_below_the_start() {
-        let mut nursery = adaptive();
-        for _ in 0..6 { nursery.grow(); }
-        for _ in 0..15 {
-            sample(&mut nursery, 0, 0, 80);
-        }
-        assert_eq!(nursery.bytes, DEFAULT_MAX_BUDGET);
-        sample(&mut nursery, 0, 10, 70);
-        sample(&mut nursery, 0, 0, 80);
-        assert_eq!(nursery.bytes, DEFAULT_MAX_BUDGET, "rescued bytes survived");
-        for _ in 0..15 {
-            sample(&mut nursery, 0, 0, 80);
-        }
-        assert_eq!(nursery.bytes, DEFAULT_MAX_BUDGET / 2);
-        for _ in 0..64 {
-            sample(&mut nursery, 0, 0, 80);
-        }
-        assert_eq!(nursery.bytes, DEFAULT_BUDGET);
     }
 
     #[test]

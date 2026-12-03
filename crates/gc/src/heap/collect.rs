@@ -1004,9 +1004,7 @@ impl Heap {
             }
         }
         self.trace_dirty_cards(Scope::Young, &mut tracer);
-        let marking = Instant::now();
         self.mark(&mut tracer, Mark::Minor, usize::MAX);
-        let marking = marking.elapsed();
         self.settle_ephemerons(&mut tracer, Mark::Minor, Scope::Young);
         self.sweep_weak(Scope::Young);
         self.queue_dead_finalizers(Scope::Young, &mut tracer);
@@ -1080,15 +1078,7 @@ impl Heap {
         }
         if sample {
             let before = self.nursery.bytes;
-            let previous = self.log.last_stop();
-            let interval = ts_stop.saturating_sub(previous);
-            // Compare this minor to its allocation interval, not time since an older
-            // minor across a major cycle. Idle intervals do not encourage growth. Its
-            // promotions cost about their marking once more: the old objects take fresh
-            // pages until a major frees them, and the next major traces those still live.
-            let cost = elapsed + marking;
-            let costly = previous != 0 && interval > 0 && cost.as_nanos() * 16 >= interval as u128;
-            self.nursery.after_minor(&census, costly, elapsed);
+            self.nursery.after_minor(&census, elapsed);
             if self.nursery.bytes < before {
                 self.arenas.trim_cache(self.nursery.bytes / ARENA_SIZE);
             }

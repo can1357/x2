@@ -430,19 +430,24 @@ An automatic collection step runs on the allocation slow path when a trigger is 
 budget (heap plus external bytes, as the nursery trigger counts them) contributes a sample,
 and only if heap allocations already filled at least half the budget and the pending
 allocation is smaller than the budget.
-The budget doubles after two consecutive samples freeing at least an eighth of young bytes
-if either an eighth was promoted or the minor, its ordinary marking counted twice, took at
-least one sixteenth of the time since the preceding collection finished. This accounts
-for root/sweep overhead even when most objects die young. Marking counts twice because a
-promotion costs about as much again later: the promoted objects take fresh pages until a
-major frees them, and the next major traces those still live. Without it, the cheaper minor
-root scan and sweep of Nov 25 kept JS tree builders (merkletrees) at the starting nursery,
-where each minor promoted the tree under construction: 69 → 119 minors and 300k → 372k
-promotions; with it 102 minors and 301k promotions, in 10% less total pause. A sampled pause longer than 12 ms instead halves the
+The budget doubles after two consecutive samples freeing at least an eighth of young bytes,
+whatever survives: every minor pays its root scan and sweep even when most objects die
+young, and mixed survival can mean premature promotion. Growth reads byte counts only, so
+identical runs grow the nursery at the same collections. Until Dec 3 a sample that promoted
+less than an eighth counted only when the minor took at least one sixteenth of the time
+since the preceding collection. Allocation-heavy programs sat on that threshold (deltablue:
+70 of 85 minors within 0.7–1.4× of it), so identical runs collected on different schedules:
+`bench/binary_trees.py` took three schedules and 7.1% of instruction spread over seven
+launches, one collection schedule and 0.1% since. A/B on Dec 3 (against main 5e4868d9, medians of
+seven alternating launches, the 20 kernels and 10 allocation-heavy micro programs):
+instructions −0.2% geomean and none above +0.3%, list_comprehension −3.9%, dict_churn −2.6%,
+json_encode −2.1% with about a third of the minors (550 → 185); peak footprint +2 to +4 MiB
+on twelve programs whose budget now reaches the ceiling; five runs of binary_trees in one
+process +5.0% (3667 → 3850 M instructions). A sampled pause longer than 12 ms instead halves the
 budget (never below its minimum); a sample over 6 ms disallows growth, even on old
-deaths at the next major, until a shorter sample. Near-total survival alone does not grow it. Sixteen
-consecutive inexpensive samples with less than an eighth surviving (including finalizer
-rescue) halve the budget. An automatic
+deaths at the next major, until a shorter sample. Near-total survival alone does not grow it.
+Low survival does not shrink it: only a long pause or a lower ceiling after a major takes
+budget away. An automatic
 major also doubles the budget when automatic minors promoted at least one current nursery
 since the last major and the sweep frees at least half that many bytes of old objects.
 This promotion counter includes intervals triggered partly by external allocations:
