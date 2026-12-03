@@ -925,7 +925,9 @@ before the call, where a side trace can inline it.
 to the one the recorded step went on at). The frames exist only in the trace, so the step
 makes them real as an exit through the snapshot would (§5.3): the backend writes the value
 entries of every frame and, per frame marker, the four header words (`asm::Asm::step_frames`),
-then calls `exit::x2_jit_step_frames(th, pc, innermost base, next, depth)`, which adds
+then calls `exit::x2_jit_step_frames(th, pc, innermost base, next, frames, top)`: `frames` is
+the number of frames with a bit per `GEN` frame and one for any `CONT` frame, `top` the
+innermost frame's top. It adds
 the frames to `th.depth`, raises the high-water mark, links the handled-exception entry of each
 inline async body's coroutine (slot 0 of its `GEN` frame) and steps. The recorder first boxes
 wide ints in every frame and makes the coroutine of each inline async body that has none
@@ -943,11 +945,20 @@ and no deferred store, so machine code alone writes it. Outcomes:
 - A driver exit word (an exception out of an `ENTRY` frame): as in the loop frame.
 
 After it the recorder forgets the loop frame's slots (they load on demand) and loads at once,
-before anything can collect, every slot of an inlined frame that is live: the callers' as the
-snapshot listed them, the innermost frame's by the liveness at `next`. Header words, saved
-words and an async body's coroutine keep their refs. Not stepped (the callee is then not
-recorded through): a frame stack with a generator body, an inlined consumer, an elided raise
-or an overridden snapshot.
+before anything can collect, every slot of the frame the step ran in that is live at `next`.
+The inlined frames between keep their refs, as do header words, saved words and an async
+body's coroutine: nothing writes a frame the instruction did not run in but through a frame
+object, and a step that made one leaves the trace.
+
+The step's snapshot is its own (no guard uses it). In a trace that is no loop, an entry of an
+inlined frame is `NORESTORE` in it when that frame's memory still holds the value from the
+step before: the same ref (or that slot's load after the step), that step still the trace's
+last `CALLG`, and no call point (`IrOp::is_call_point`) since, because a helper may run code
+above the loop frame and a collection clears what no frame reports. A frame's function word
+is always written.
+
+Not stepped (the callee is then not recorded through): a frame stack with a generator body,
+an inlined consumer, an elided raise or an overridden snapshot.
 
 On arm64, `th.pc` and `th.base` are adjacent words. Calls and fast exits publish the pair
 with one `stp`; an exit from an inlined frame supplies its innermost base.

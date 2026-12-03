@@ -29,12 +29,12 @@
 //!   stack), through the step exit with the frames still real. So no guard follows and no `SNAP_SYNC` snapshot names inlined frames.
 //! - On the recorded outcome the frames are the trace's again (depth back, entries unlinked)
 //!   before any trace code runs: `th.depth` never counts inlined frames in trace code.
-//! - Nothing the collector could miss is read afterwards: every slot of an inlined frame
-//!   that is live after the step is loaded again right after the `CALLG`, before anything
-//!   can collect (an inlined frame's memory is not reported while the trace runs); the loop
-//!   frame's slots are forgotten and load on demand, as at depth 0. Header words, the saved
-//!   words below them and an async body's coroutine keep their refs: no instruction writes
-//!   them.
+//! - After the step the frame it ran in is read again: every slot of it that is live at the
+//!   next instruction is loaded right after the `CALLG`, before anything can collect (an
+//!   inlined frame's memory is not reported while the trace runs). The loop frame's slots are
+//!   forgotten and load on demand, as at depth 0. The inlined frames between keep their refs,
+//!   and so do header words, saved words and an async body's coroutine: no instruction writes
+//!   a frame it does not run in but through a frame object, which ends the trace (above).
 
 use abi::{Ins, Op, Value};
 
@@ -71,7 +71,10 @@ pub(super) fn callg(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if matches!(insn.op, Op::CALL | Op::CALL_KW | Op::CALL_METHOD) {
         guard_native_callee(rec, insn)?;
     }
-    if rec.run_start().is_some() {
+    if rec.depth() != 0 {
+        // (Its own snapshot, after the guards: what it marks as held in memory no exit reads.)
+        rec.snap_step()?;
+    } else if rec.run_start().is_some() {
         // The step writes the snapshot's slots back to the frame: a pure run's snapshot is
         // the state before the run, without what the run's instructions computed, so the
         // run ends and the step takes the state as it is now.

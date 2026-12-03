@@ -1036,6 +1036,14 @@ pub struct Recorder {
     /// The instructions recorded as `CALLG` steps (opcode, and the callee for calls), kept
     /// for `--jit-dump=trace` only.
     callg_ops: Option<Vec<String>>,
+    /// What the last `CALLG` step inside inlined frames left in their memory
+    /// ([`Self::close_frames`]): the step itself and, by slot-map index, the ref whose value
+    /// each slot holds (`NONE_OPERAND`: unknown). It stands while that `CALLG` is the trace's
+    /// last and nothing after it is a call point ([`Self::frames_in_memory`]).
+    step_memory: Option<(IrRef, Vec<IrRef>)>,
+    /// The snapshot being taken is a `CALLG` step's own: entries the memory already holds
+    /// are `NORESTORE` ([`Self::snap_step`]).
+    marks_memory: bool,
     /// The callee of the call instruction being recorded as `CALLG`, described.
     callee: Option<String>,
     /// Word offset of the previous instruction of the loop frame.
@@ -1306,6 +1314,8 @@ impl Recorder {
             dict_increment: None,
             increment_missing: false,
             callg_ops: describe.then(Vec::new),
+            step_memory: None,
+            marks_memory: false,
             callee: None,
             last: None,
             profiled: vm::cpu_profile::active(),
@@ -3516,6 +3526,46 @@ impl Recorder {
         self.slots.clear();
     }
 
+    /// Whether the memory of the inlined frames is still as the last `CALLG` step in them left
+    /// it ([`Self::step_memory`]): that step is the trace's last, no call point came after it
+    /// (a helper may run code above the loop frame, a collection clears what no frame
+    /// reports), and the trace is no loop (whose body's snapshots are copied for a later pass).
+    fn frames_in_memory(&self) -> bool {
+        let Some((callg, _)) = &self.step_memory else {
+            return false;
+        };
+        !self.is_loop_root()
+            && self.ir.chain(IrOp::CALLG) == *callg
+            && (callg.0 + 1..self.ir.nins().0).all(|r| !self.ir.op(IrRef(r)).is_call_point())
+    }
+
+    /// `NORESTORE` when the snapshot being taken is a `CALLG` step's own and the memory of
+    /// slot-map index `index` holds the value of `r` already (the ref the last step left
+    /// there, or that slot's load after it), else no flag.
+    fn held_in_memory(&self, index: usize, r: IrRef) -> u8 {
+        let held = self.marks_memory
+            && r != IrRef::NONE_OPERAND
+            && self.step_memory.as_ref().is_some_and(|(_, slots)| {
+                slots.get(index).is_some_and(|&kept| {
+                    kept != IrRef::NONE_OPERAND && (kept == r || self.own_load(index, r) == Some(kept))
+                })
+            });
+        if held { SnapEntry::NORESTORE } else { 0 }
+    }
+
+    /// Takes the snapshot a `CALLG` step inside inlined frames writes back, which no guard
+    /// uses: what the frames' memory holds since the step before is not written again.
+    ///
+    /// # Errors
+    /// `trace too long` when the snapshot map is full.
+    pub(super) fn snap_step(&mut self) -> RecResult<()> {
+        self.marks_memory = self.frames_in_memory();
+        let taken = self.take_snapshot(self.pc, 0);
+        self.marks_memory = false;
+        self.needsnap = false;
+        taken.map(|_| ())
+    }
+
     /// Prepares a `CALLG` step inside the inlined frames (see [`generic`]): boxes the wide
     /// ints of the callers' slots and makes the coroutine of every inline async body that has
     /// none yet, so that the instruction's snapshot is one the step's code writes whole.
@@ -3552,9 +3602,10 @@ impl Recorder {
 
     /// Records the end of a `CALLG` step of the instruction at `pc` inside the inlined
     /// frames, which went on at `next` of the innermost one (see [`generic`]): the `CALLG`
-    /// gets the distance, the loop frame's slots are forgotten, and every slot of an inlined
-    /// frame that is live now is loaded from the memory the step left (its callers' as the
-    /// step's snapshot listed them, the innermost frame's by the liveness at `next`).
+    /// gets the distance, the loop frame's slots are forgotten, and the slots of the frame
+    /// the step ran in that are live at `next` are loaded from the memory the step left.
+    /// The frames between keep their refs: only a frame object can write a frame the
+    /// instruction did not run in, and a step that made one leaves the trace.
     ///
     /// # Errors
     /// The abort for a step that went backwards or too far, or as [`Self::emit`].
@@ -3567,63 +3618,66 @@ impl Recorder {
         let callg = self.ir.chain(IrOp::CALLG);
         let step = self.ir.ins_mut(callg).ok_or(Abort("generic step without its CALLG"))?;
         step.op2 = distance;
+        // The loop frame is real: anything may have written it.
+        self.parent_types.clear();
+        let first = self.frames.first().map_or(0, |frame| {
+            frame.base_slot.saturating_sub(FRAME_HEADER_SLOTS + frame.saved_slots())
+        });
+        for slot in self.slots.iter_mut().take(first) {
+            *slot = IrRef::NONE_OPERAND;
+        }
+        // What the step's snapshot listed is in the frames' memory now (written by this step
+        // or held since the one before); a frame's function word is always written again.
+        let mut memory = vec![IrRef::NONE_OPERAND; self.slots.len()];
         let snapno = self.ir.snaps().len().saturating_sub(1) as u32;
-        let mut written = Vec::new();
         let mut entries = self.ir.snap_entries(snapno).iter();
         while let Some(entry) = entries.next() {
             if entry.is_frame() {
                 entries.next();
-            } else {
-                written.push(entry.slot() as usize);
+                continue;
+            }
+            let index = entry.slot() as usize;
+            if index >= first && index < memory.len() {
+                memory[index] = self.slots[index];
             }
         }
-        let old = core::mem::take(&mut self.slots);
-        self.parent_types.clear();
-        self.slots.resize(old.len(), IrRef::NONE_OPERAND);
+        for frame in &self.frames {
+            if let Some(header) = frame.base_slot.checked_add_signed(FUNC_SLOT)
+                && let Some(word) = memory.get_mut(header)
+            {
+                *word = IrRef::NONE_OPERAND;
+            }
+        }
+        // The frame the step ran in: what is live now, whoever wrote it. (Slot 0 of an async
+        // body is its coroutine, which no instruction writes.)
         let code = self.code;
         let live = self.live.clone();
         let fixed = js_local_row(self.prune_js_locals, &code, next);
         let row = live.index_of(next);
-        for level in 0..self.frames.len() {
-            let frame = &self.frames[level];
-            let (base, eager) = (frame.base_slot, frame.eager.is_some());
-            // The header words and the saved words below them.
-            let kept = base.saturating_sub(FRAME_HEADER_SLOTS + frame.saved_slots());
-            let end = self
-                .frames
-                .get(level + 1)
-                .map(|inner| inner.base_slot.saturating_sub(FRAME_HEADER_SLOTS + inner.saved_slots()));
-            for index in kept..end.unwrap_or(old.len()).min(old.len()) {
-                let relative = index.wrapping_sub(base);
-                let load = if index < base || (eager && relative == 0) {
-                    self.slots[index] = old[index];
-                    false
-                } else if end.is_some() {
-                    written.contains(&index)
-                } else {
-                    let js_fixed = fixed.filter(|_| relative < code.nlocals());
-                    js_fixed.is_none_or(|(sets, row)| sets.needs_input(row, relative as u32))
-                        && match row {
-                            Some(row) => live.contains(row, relative as u32),
-                            None => old[index] != IrRef::NONE_OPERAND,
-                        }
+        let base = self.baseslot;
+        let eager = self.eager_body();
+        for relative in usize::from(eager)..code.framesize() {
+            let index = base + relative;
+            let had = self.slots.get(index).is_some_and(|&r| r != IrRef::NONE_OPERAND);
+            let js_fixed = fixed.filter(|_| relative < code.nlocals());
+            let load = js_fixed.is_none_or(|(sets, row)| sets.needs_input(row, relative as u32))
+                && match row {
+                    Some(row) => live.contains(row, relative as u32),
+                    None => had,
                 };
-                if load {
-                    let loaded = self.emit(IrOp::SLOAD, IrType::VAL, slot_literal(index)?, 0)?;
-                    self.put(index, loaded);
-                }
+            if index >= memory.len() {
+                memory.resize(index + 1, IrRef::NONE_OPERAND);
+            }
+            memory[index] = IrRef::NONE_OPERAND;
+            if load {
+                let loaded = self.emit(IrOp::SLOAD, IrType::VAL, slot_literal(index)?, 0)?;
+                self.put(index, loaded);
+                memory[index] = loaded;
+            } else if had {
+                self.slots[index] = IrRef::NONE_OPERAND;
             }
         }
-        // (Live slots the instruction wrote above the old map.)
-        if let Some(row) = row {
-            for relative in old.len().saturating_sub(self.baseslot)..code.framesize() {
-                if live.contains(row, relative as u32) {
-                    let index = self.baseslot + relative;
-                    let loaded = self.emit(IrOp::SLOAD, IrType::VAL, slot_literal(index)?, 0)?;
-                    self.put(index, loaded);
-                }
-            }
-        }
+        self.step_memory = Some((callg, memory));
         Ok(())
     }
 
@@ -3974,7 +4028,8 @@ impl Recorder {
                 // Slot 0 of an inline async body is its coroutine, which the frame's
                 // `YIELD`, `RETURN` and unwinding read whatever the liveness says.
                 if relative == 0 && outer.is_some_and(|frame| frame.eager.is_some()) {
-                    entries.push(SnapEntry::new(slot as u32, self.snapshot_value(r), 0));
+                    let held = self.held_in_memory(slot, r);
+                    entries.push(SnapEntry::new(slot as u32, self.snapshot_value(r), held));
                     highest = slot as u32 + 1;
                     continue;
                 }
@@ -4005,12 +4060,14 @@ impl Recorder {
                 if !row.is_none_or(|row| live.contains(row, relative)) && task_saved != Some(slot) {
                     continue;
                 }
-                entries.push(SnapEntry::new(slot as u32, r, 0));
+                let held = if level == 0 { 0 } else { self.held_in_memory(slot, self.slots[slot]) };
+                entries.push(SnapEntry::new(slot as u32, r, held));
                 highest = slot as u32 + 1;
             }
             for slot in end..end + saved {
                 let r = self.slots.get(slot).copied().unwrap_or(IrRef::NONE);
-                entries.push(SnapEntry::new(slot as u32, self.snapshot_value(r), 0));
+                let held = self.held_in_memory(slot, r);
+                entries.push(SnapEntry::new(slot as u32, self.snapshot_value(r), held));
                 highest = slot as u32 + 1;
             }
         }
