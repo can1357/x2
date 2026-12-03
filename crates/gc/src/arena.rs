@@ -353,7 +353,7 @@ impl Arena {
     }
 
     fn cursor<'a>(&self, cursors: &'a Cursors) -> Option<&'a Cursor> {
-        cursors
+        cursors[self.space.rows()]
             .iter()
             .map(|classes| &classes[self.class.index()])
             .find(|cursor| ptr::eq(cursor.arena, self))
@@ -818,7 +818,7 @@ impl Arenas {
         let word = slot / 64;
         let bit = 1 << (slot % 64);
         debug_assert_eq!(entry.slot(slot).addr().get(), addr);
-        let cursor = cursors
+        let cursor = cursors[entry.space.rows()]
             .iter_mut()
             .map(|classes| &mut classes[entry.class.index()])
             .find(|cursor| cursor.arena == arena);
@@ -1501,6 +1501,7 @@ pub const FUNCTION_ROW: usize = 2;
 
 /// Which arenas an object is allocated in. A space has its own free-slot lists, so its
 /// objects never share an arena with another space's objects of the same size.
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Space {
     /// Objects of every kind but functions.
@@ -1520,6 +1521,14 @@ impl Space {
     /// The space of the cursors in `row`.
     pub(crate) const fn of_row(row: usize) -> Self {
         if row == FUNCTION_ROW { Self::Functions } else { Self::Shared }
+    }
+
+    /// The cursor rows that allocate in the space.
+    const fn rows(self) -> Range<usize> {
+        match self {
+            Self::Shared => 0..FUNCTION_ROW,
+            Self::Functions => FUNCTION_ROW..CURSOR_ROWS,
+        }
     }
 }
 

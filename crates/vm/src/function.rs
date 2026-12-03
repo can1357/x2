@@ -649,13 +649,7 @@ pub fn new(
         roots.set(0, code.value(rt));
         roots.set(1, doc);
         let ty = rt.ty(BuiltinType::Function);
-        if is_compact(&code) {
-            // SAFETY: every member is written below, before anything allocates or traces
-            // it; `function` has its `__dict__` field alone and no finalizer (`init`).
-            unsafe { rt.alloc_uninit_fields::<Function, 1>(ty, size_of::<Function>()) }
-        } else {
-            alloc_full(rt, ty)
-        }
+        alloc(rt, ty, if is_compact(&code) { COMPACT_SIZE } else { FULL_SIZE })
     })?;
     // Nothing in `fill` allocates, so the half-built function is never traced in between.
     fill(vm, function, (code, globals, builtins), version);
@@ -666,15 +660,16 @@ pub fn new(
     Ok(function)
 }
 
-/// Allocates a full function with its `__dict__` field unset and nothing else written: the
-/// caller's [`fill`] writes every member, the layout first, before anything allocates or
-/// traces it.
+/// Allocates a function of `size` bytes ([`COMPACT_SIZE`] or [`FULL_SIZE`]) in the heap's
+/// function space, with its `__dict__` field unset and nothing else written: the caller's
+/// [`fill`] writes every member, the layout first, before anything allocates or traces it.
+/// `function` has that field alone and no finalizer (`init`).
 #[inline(always)]
-fn alloc_full(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Gc<Function>> {
+fn alloc(rt: &mut Rt, ty: Gc<Type>, size: usize) -> PyResult<Gc<Function>> {
+    debug_assert!(objects::instance::trailing_fields(ty.layout()) == 1);
     // SAFETY: the caller writes the content before the next allocation (above); the field
     // is written here.
-    let Ok(header) = (unsafe { rt.heap_mut().alloc_uninit(ObjKind::Function, ty.as_ptr().cast(), FULL_SIZE) })
-    else {
+    let Ok(header) = (unsafe { rt.heap_mut().alloc_function_uninit(ty.as_ptr().cast(), size) }) else {
         return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
     };
     // SAFETY: a fresh object with room for the field.
@@ -696,7 +691,7 @@ pub fn try_new(vm: &mut VmThread, code: Gc<Code>, globals: Value, builtins: Valu
     debug_assert!(objects::instance::trailing_fields(ty.layout()) == 1);
     // The members, the `__dict__` field (`init`), then a full function's tail.
     let size = if is_compact(&code) { COMPACT_SIZE } else { FULL_SIZE };
-    let header = rt.heap_mut().try_alloc_granted(ObjKind::Function, ty.as_ptr().cast(), size)?;
+    let header = rt.heap_mut().try_alloc_function_granted(ty.as_ptr().cast(), size)?;
     // SAFETY: a fresh, zeroed object with room for the field.
     unsafe { header.byte_add(DICT_OFFSET).cast::<Value>().write(Value::UNBOUND) };
     // SAFETY: freshly allocated with family `Function`.

@@ -1159,8 +1159,14 @@ impl Bump {
     fn new(heap: &gc::Heap, ty: u64, kind: abi::ObjKind, size: usize) -> Option<Self> {
         let class = gc::SizeClass::for_size(size)?;
         let ty = core::ptr::with_exposed_provenance_mut::<abi::OpaqueType>(ty as usize);
+        // The function helpers refill the function space's cursor (`vm::function::new`).
+        let cursor = if kind == abi::ObjKind::Function {
+            heap.function_cursor_addr(class)
+        } else {
+            heap.cursor_addr(class, kind)
+        };
         Some(Self {
-            cursor: heap.cursor_addr(class, kind).addr() as u64,
+            cursor: cursor.addr() as u64,
             bytes: class.bytes() as u64,
             header: gc::Heap::header_words(ty, kind, class.layout()),
             release: heap.needs_release(kind),

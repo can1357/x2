@@ -805,7 +805,7 @@ impl Heap {
         size: usize,
     ) -> Result<NonNull<GcHeader>, HeapError> {
         let release = self.kinds.release_of(kind);
-        self.allocate(kind, ty, size, Payload::Zeroed, release)
+        self.allocate(kind, ty, size, Payload::Zeroed, release, Space::Shared)
     }
 
     /// Like [`Self::alloc`], but only consumes an already charged size-class grant.
@@ -819,7 +819,7 @@ impl Heap {
         size: usize,
     ) -> Option<NonNull<GcHeader>> {
         let release = self.kinds.release_of(kind);
-        self.allocate_granted(kind, ty, size, Payload::Zeroed, release)
+        self.allocate_granted(kind, ty, size, Payload::Zeroed, release, Space::Shared)
     }
 
     /// [`Self::alloc`] for an object of a kind with a release function that this object never
@@ -837,7 +837,7 @@ impl Heap {
         ty: *mut OpaqueType,
         size: usize,
     ) -> Result<NonNull<GcHeader>, HeapError> {
-        self.allocate(kind, ty, size, Payload::Zeroed, Release::NotNeeded)
+        self.allocate(kind, ty, size, Payload::Zeroed, Release::NotNeeded, Space::Shared)
     }
 
     /// Allocates fully overwritten, unreleased storage; poisons the content for verification.
@@ -853,7 +853,7 @@ impl Heap {
         ty: *mut OpaqueType,
         size: usize,
     ) -> Result<NonNull<GcHeader>, HeapError> {
-        let object = self.allocate(kind, ty, size, Payload::Uninitialised, Release::NotNeeded)?;
+        let object = self.allocate(kind, ty, size, Payload::Uninitialised, Release::NotNeeded, Space::Shared)?;
         if cfg!(debug_assertions) || self.config.verify {
             // SAFETY: this new allocation has `size` bytes, including its initialized header.
             unsafe { object.as_ptr().cast::<u8>().add(GcHeader::SIZE).write_bytes(0xa5, size - GcHeader::SIZE) };
@@ -877,7 +877,35 @@ impl Heap {
         size: usize,
     ) -> Result<NonNull<GcHeader>, HeapError> {
         let release = self.kinds.release_of(kind);
-        self.allocate(kind, ty, size, Payload::Uninitialised, release)
+        self.allocate(kind, ty, size, Payload::Uninitialised, release, Space::Shared)
+    }
+
+    /// [`Self::alloc_uninit`] for an [`ObjKind::Function`] object, in the function space
+    /// ([`Space::Functions`]). The generic entries put a function in the shared arenas
+    /// like any other object: the space holds only functions, not every function.
+    ///
+    /// # Safety
+    /// As [`Self::alloc_uninit`].
+    #[inline(always)]
+    pub unsafe fn alloc_function_uninit(
+        &mut self,
+        ty: *mut OpaqueType,
+        size: usize,
+    ) -> Result<NonNull<GcHeader>, HeapError> {
+        let release = self.kinds.release_of(ObjKind::Function);
+        self.allocate(ObjKind::Function, ty, size, Payload::Uninitialised, release, Space::Functions)
+    }
+
+    /// [`Self::try_alloc_granted`] for an [`ObjKind::Function`] object, in the function
+    /// space ([`Self::alloc_function_uninit`]).
+    #[inline(always)]
+    pub fn try_alloc_function_granted(
+        &mut self,
+        ty: *mut OpaqueType,
+        size: usize,
+    ) -> Option<NonNull<GcHeader>> {
+        let release = self.kinds.release_of(ObjKind::Function);
+        self.allocate_granted(ObjKind::Function, ty, size, Payload::Zeroed, release, Space::Functions)
     }
 
     /// Where small `kind` objects of `size` bytes are allocated, for a caller that makes
@@ -885,7 +913,7 @@ impl Heap {
     pub fn alloc_site(&self, kind: ObjKind, size: usize) -> Option<AllocSite> {
         let class = SizeClass::for_size(size)?;
         let release = self.kinds.release_of(kind);
-        let cursor = &raw const self.cursors[cursor_row(kind, release)][class.index()];
+        let cursor = &raw const self.cursors[release.index()][class.index()];
         let offset = cursor.addr() - ptr::from_ref(self).addr();
         Some(AllocSite {
             cursor: u32::try_from(offset).ok()?,
@@ -925,7 +953,13 @@ impl Heap {
     /// Any call may change the grant; always reload the cursor through memory.
     pub const fn cursor_addr(&self, class: SizeClass, kind: ObjKind) -> *const Cursor {
         let release = self.kinds.release_of(kind);
-        &raw const self.cursors[cursor_row(kind, release)][class.index()]
+        &raw const self.cursors[release.index()][class.index()]
+    }
+
+    /// [`Self::cursor_addr`] of the function space's cursor ([`Space::Functions`]), for
+    /// compiled code that allocates what [`Self::alloc_function_uninit`] does.
+    pub const fn function_cursor_addr(&self, class: SizeClass) -> *const Cursor {
+        &raw const self.cursors[FUNCTION_ROW][class.index()]
     }
 
     /// [`Self::cursor_addr`] of the cursor whose sparse pops set no release bit, for an
@@ -967,11 +1001,12 @@ impl Heap {
         size: usize,
         payload: Payload,
         release: Release,
+        space: Space,
     ) -> Result<NonNull<GcHeader>, HeapError> {
-        if let Some(object) = self.allocate_granted(kind, ty, size, payload, release) {
+        if let Some(object) = self.allocate_granted(kind, ty, size, payload, release, space) {
             return Ok(object);
         }
-        self.alloc_slow(kind, ty, size, payload, release)
+        self.alloc_slow(kind, ty, size, payload, release, space)
     }
 
     #[inline(always)]
@@ -982,9 +1017,14 @@ impl Heap {
         size: usize,
         payload: Payload,
         release: Release,
+        space: Space,
     ) -> Option<NonNull<GcHeader>> {
         let class = SizeClass::for_size(size)?;
-        let slot = self.cursors[cursor_row(kind, release)][class.index()].take(class.bytes(), release)?;
+        let row = match space {
+            Space::Shared => release.index(),
+            Space::Functions => FUNCTION_ROW,
+        };
+        let slot = self.cursors[row][class.index()].take(class.bytes(), release)?;
         let object = Self::write_header(slot, kind, ty, class.layout());
         if matches!(payload, Payload::Zeroed) {
             zero_payload(object, size);
@@ -1001,6 +1041,7 @@ impl Heap {
         size: usize,
         payload: Payload,
         release: Release,
+        space: Space,
     ) -> Result<NonNull<GcHeader>, HeapError> {
         let mut out = MaybeUninit::<SlowAllocation>::uninit();
         // SAFETY: the heap and result slot are valid for the call; the shim writes `out`.
@@ -1013,6 +1054,7 @@ impl Heap {
                     kind,
                     payload,
                     release,
+                    space,
                 },
                 out.as_mut_ptr().cast(),
             );
@@ -1246,6 +1288,7 @@ impl Heap {
             kind,
             payload,
             release,
+            space,
         } = flags;
         let ty = roots.ty;
         assert!(!self.collecting, "allocation during a collection");
@@ -1256,8 +1299,12 @@ impl Heap {
         } else {
             release
         };
+        let row = match space {
+            Space::Shared => release.index(),
+            Space::Functions => FUNCTION_ROW,
+        };
         let bytes = if let Some(class) = class {
-            self.revoke_cursor(cursor_row(kind, release), class);
+            self.revoke_cursor(row, class);
             class.bytes()
         } else {
             large::mapped_size(size)?
@@ -1277,7 +1324,7 @@ impl Heap {
         let mut collected = false;
         loop {
             let reserved = if let Some(class) = class {
-                self.take_slot(cursor_row(kind, release), class, release)
+                self.take_slot(row, class, release)
                     .map(|slot| (slot, class.layout()))
             } else {
                 // A large buffer reserves twice its pages of address space, so that
@@ -2055,6 +2102,7 @@ struct AllocationFlags {
     kind: ObjKind,
     payload: Payload,
     release: Release,
+    space: Space,
 }
 
 /// The mutator stack snapshot and a pending allocation's type, if any.
@@ -2072,17 +2120,6 @@ enum Payload {
     Zeroed,
     /// The caller initialises the payload ([`Heap::alloc_uninit`]).
     Uninitialised,
-}
-
-/// The cursor row that allocates `kind` objects under `release`: the function space's
-/// for functions ([`Space::Functions`]), else the shared arenas' row of the policy.
-#[inline(always)]
-const fn cursor_row(kind: ObjKind, release: Release) -> usize {
-    if matches!(kind, ObjKind::Function) {
-        FUNCTION_ROW
-    } else {
-        release.index()
-    }
 }
 
 /// Clears the payload of a fresh small object: `size` bytes rounded up to 16, header
@@ -2555,30 +2592,32 @@ mod tests {
     }
 
     /// Functions next to hot objects of their size would spread those over more cache
-    /// lines: every allocation path gives them arenas of their own.
+    /// lines: the function entries give them arenas that hold nothing else.
     #[test]
-    fn functions_never_share_an_arena_with_other_kinds_of_their_size() {
+    fn the_function_space_holds_only_functions() {
         let mut heap = heap();
         heap.register_kind(ObjKind::Function, TUPLE_OPS);
         let base = heap.arenas.span().start;
         let chunk = |object: NonNull<GcHeader>| (addr(object) - base) / ARENA_SIZE;
-        let function = |heap: &mut Heap| heap.alloc(ObjKind::Function, ty(), 80).expect("allocation");
+        // SAFETY: the test never traces the objects.
+        let function = |heap: &mut Heap| unsafe { heap.alloc_function_uninit(ty(), 80) }.expect("allocation");
         let tuples: Vec<_> = (0..4).map(|_| alloc(&mut heap, 80)).collect();
         let functions: Vec<_> = (0..4).map(|_| function(&mut heap)).collect();
         let tuple = alloc(&mut heap, 80);
         assert!(tuples.iter().all(|&object| chunk(object) == chunk(tuple)));
         assert!(functions.iter().all(|&object| chunk(object) == chunk(functions[0])));
         assert_ne!(chunk(functions[0]), chunk(tuple));
-        let granted = heap
-            .try_alloc_granted(ObjKind::Function, ty(), 80)
-            .expect("a granted slot");
+        let granted = heap.try_alloc_function_granted(ty(), 80).expect("a granted slot");
         assert_eq!(chunk(granted), chunk(functions[0]));
         let class = crate::size_class::SizeClass::for_size(80).expect("small");
         assert_ne!(
+            heap.function_cursor_addr(class),
             heap.cursor_addr(class, ObjKind::Function),
-            heap.cursor_addr(class, ObjKind::Tuple),
             "compiled allocation"
         );
+        // A generic entry allocates a function like any other object.
+        let generic = heap.alloc(ObjKind::Function, ty(), 80).expect("allocation");
+        assert_eq!(chunk(generic), chunk(tuple));
     }
 
     #[test]
