@@ -1,0 +1,7 @@
+timers 600 600 4 6
+handles 3 function false true true
+collections 195654 4800 8 0
+subclass 1,2 t2 true 2 2 2
+accessors 290340 true
+after 2 fire 200 x 200|tick|fire 0 x 0|self true
+promises 600 6 603 63 129=own then 259=own then 389=own then 519=own then self TypeError iter TypeError 9=9 19=19 29=29 39=39 49=49 59=59 69=race thenable 69 139=race thenable 139 209=race thenable 209 279=race thenable 279 349=race thenable 349 419=race thenable 419 489=race thenable 489 559=race thenable 559
