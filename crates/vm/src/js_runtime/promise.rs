@@ -28,7 +28,7 @@ use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::typeobj::Type;
 use objects::{
-    ErrArg, Exc, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, Rt, TypeFlags,
+    ErrArg, Exc, Fields, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, Rt, TypeFlags,
     attribute, call, descr, instance, mro, repr, typeops,
 };
 
@@ -61,22 +61,18 @@ static PROMISE_TYPES: [&TypeKey; 1] = [&JS_PROMISE_TYPE];
 
 /// The state word: [`PromiseState`] in bits 0-1, then the flags below.
 const P_STATE: u32 = 0;
-/// The fulfillment value or rejection reason; `UNBOUND` while pending.
-const P_RESULT: u32 = 1;
-/// The first reaction, inline: its kind (`UNBOUND` when none) and its three operands.
-const P_R0_KIND: u32 = 2;
-const P_R0_A: u32 = 3;
-const P_R0_B: u32 = 4;
-const P_R0_C: u32 = 5;
-/// A reaction runs in its subscriber's context, even if a different context settles `p`.
-const P_R0_FRAME: u32 = 6;
-/// Further reactions, flattened in a list `[kind, a, b, c, frame, …]`; `UNBOUND` when none.
-const P_REACTIONS: u32 = 7;
-/// The coroutine or iterator a driver promise drives (`asyncfn`); `UNBOUND` otherwise.
-const P_CORO: u32 = 8;
+/// First reaction kind (`UNBOUND` when none) while pending; value or reason once settled.
+const P_PAYLOAD: u32 = 1;
+const P_R0_A: u32 = 2;
+const P_R0_B: u32 = 3;
+const P_R0_C: u32 = 4;
+/// The subscriber's context, or, with `SPILLED`, `[context, kind, a, b, c, frame, …]`.
+const P_CONTEXT: u32 = 5;
+/// The coroutine or iterator a driver promise drives; `UNBOUND` otherwise.
+const P_CORO: u32 = 6;
 /// `__dict__`: JS expandos and subclass fields.
-const P_DICT: u16 = 9;
-const PROMISE_FIELDS: u16 = 10;
+const P_DICT: u16 = 7;
+const PROMISE_FIELDS: u16 = 8;
 
 const STATE_MASK: i64 = 0b11;
 /// A reaction or an await was ever attached.
@@ -85,6 +81,8 @@ const HANDLED: i64 = 1 << 2;
 const UNHANDLED_LISTED: i64 = 1 << 3;
 /// Resolved with a thenable: still pending, but its outcome is the thenable's.
 const LOCKED: i64 = 1 << 4;
+/// A pending promise has additional subscribers in `P_CONTEXT`.
+const SPILLED: i64 = 1 << 5;
 
 /// The state of a promise.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -183,14 +181,8 @@ fn is_promise_ctor(rt: &Rt, ctor: Value) -> bool {
 /// Allocation failures; `SystemError` before the JS runtime is installed.
 pub fn new_promise(vm: &mut VmThread) -> PyResult<Value> {
     let ty = registered(&mut vm.rt, &JS_PROMISE_TYPE)?;
-    alloc(&mut vm.rt, ty)
-}
-
-/// A pending instance of `ty` (`Promise` or a subclass).
-fn alloc(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
-    let p = instance::new(rt, ty)?;
-    set_bits(rt, p, 0);
-    Ok(p)
+    // An UNBOUND state word represents a pending promise with no flags.
+    instance::new(&mut vm.rt, ty)
 }
 
 /// `Promise.resolve(x)` for `%Promise%`: `x` itself when it is an exact promise, else a new
@@ -214,10 +206,15 @@ pub fn state(rt: &Rt, p: Value) -> PromiseState {
 
 /// The value or reason of a settled promise; `undefined` while pending.
 pub fn result(rt: &Rt, p: Value) -> Value {
-    match instance::field(rt, p, P_RESULT) {
-        v if v.is_unbound() => Value::UNDEFINED,
-        v => v,
+    if state(rt, p) == PromiseState::Pending {
+        return Value::UNDEFINED;
     }
+    outcome_value(instance::field(rt, p, P_PAYLOAD))
+}
+
+#[inline]
+fn outcome_value(value: Value) -> Value {
+    if value.is_unbound() { Value::UNDEFINED } else { value }
 }
 
 /// Whether `p` is resolved: settled, or locked to a thenable's outcome.
@@ -340,12 +337,16 @@ pub(super) fn stack_awaiter(rt: &Rt, p: Value) -> Option<Value> {
     if !is_promise(rt, p) {
         return None;
     }
-    let (kind, driver) = match Gc::<List>::exact(instance::field(rt, p, P_REACTIONS)) {
-        Some(items) => {
-            let last = list::len(items).checked_sub(5)?;
-            (item(items, last), item(items, last + 1))
-        }
-        None => (instance::field(rt, p, P_R0_KIND), instance::field(rt, p, P_R0_A)),
+    let word = bits(rt, p);
+    if word & STATE_MASK != 0 {
+        return None;
+    }
+    let (kind, driver) = if word & SPILLED != 0 {
+        let items = Gc::<List>::exact(instance::field(rt, p, P_CONTEXT))?;
+        let last = list::len(items).checked_sub(5)?;
+        (item(items, last), item(items, last + 1))
+    } else {
+        (instance::field(rt, p, P_PAYLOAD), instance::field(rt, p, P_R0_A))
     };
     (kind == small(ReactionKind::AwaitValue as i64) || kind == small(ReactionKind::Await as i64))
         .then_some(driver)
@@ -506,8 +507,18 @@ pub(crate) fn take_unhandled(rt: &Rt, p: Value) -> bool {
 // ---------------------------------------------------------------------------------------
 
 fn bits(rt: &Rt, p: Value) -> i64 {
-    let word = instance::field(rt, p, P_STATE);
+    state_word(instance::field(rt, p, P_STATE))
+}
+
+#[inline]
+fn state_word(word: Value) -> i64 {
     if word.is_int() { word.as_int() } else { 0 }
+}
+
+#[inline]
+fn reaction_fields(rt: &mut Rt, p: Value) -> PyResult<Fields> {
+    rt.fields(p).filter(|f| f.len() >= PROMISE_FIELDS as usize)
+        .ok_or_else(|| type_error(rt, "incompatible promise receiver"))
 }
 
 fn set_bits(rt: &Rt, p: Value, word: i64) {
@@ -521,37 +532,38 @@ const fn is_object(value: Value) -> bool {
 
 /// Settles `p` (unless already settled, ignoring the lock) and enqueues its reactions.
 fn settle(vm: &mut VmThread, p: Value, to: PromiseState, value: Value) -> PyResult<()> {
-    let b = bits(&vm.rt, p);
+    let fields = reaction_fields(&mut vm.rt, p)?;
+    let b = state_word(fields.get(P_STATE as usize));
     if b & STATE_MASK != 0 {
         return Ok(());
     }
     let rt = &vm.rt;
-    instance::set_field(rt, p, P_RESULT, value);
-    let mut word = (b & !(STATE_MASK | LOCKED)) | to as i64;
+    let kind = fields.get(P_PAYLOAD as usize);
+    fields.set(rt, P_PAYLOAD as usize, value);
+    let mut word = (b & !(STATE_MASK | LOCKED | SPILLED)) | to as i64;
     let untracked = to == PromiseState::Rejected && b & HANDLED == 0;
     if untracked {
         word |= UNHANDLED_LISTED;
     }
-    set_bits(rt, p, word);
+    fields.set(rt, P_STATE as usize, small(word));
     if untracked {
         host::track_rejection(vm, p)?;
     }
-    let rt = &vm.rt;
-    let kind = instance::field(rt, p, P_R0_KIND);
     if kind.is_unbound() {
         return Ok(());
     }
+    let context = fields.get(P_CONTEXT as usize);
+    let more = if b & SPILLED != 0 { Gc::<List>::exact(context) } else { None };
     let first = [
         kind,
-        instance::field(rt, p, P_R0_A),
-        instance::field(rt, p, P_R0_B),
-        instance::field(rt, p, P_R0_C),
-        instance::field(rt, p, P_R0_FRAME),
+        fields.get(P_R0_A as usize),
+        fields.get(P_R0_B as usize),
+        fields.get(P_R0_C as usize),
+        more.map_or(context, |items| item(items, 0)),
     ];
-    let more = instance::field(rt, p, P_REACTIONS);
     enqueue_reaction(vm, first, to, value)?;
-    if let Some(items) = Gc::<List>::exact(more) {
-        let mut index = 0;
+    if let Some(items) = more {
+        let mut index = 1;
         while index + 4 < list::len(items) {
             let entry = [
                 item(items, index),
@@ -564,8 +576,8 @@ fn settle(vm: &mut VmThread, p: Value, to: PromiseState, value: Value) -> PyResu
             index += 5;
         }
     }
-    for index in [P_R0_KIND, P_R0_A, P_R0_B, P_R0_C, P_R0_FRAME, P_REACTIONS] {
-        instance::set_field(&vm.rt, p, index, Value::UNBOUND);
+    for index in [P_R0_A, P_R0_B, P_R0_C, P_CONTEXT] {
+        fields.set(&vm.rt, index as usize, Value::UNBOUND);
     }
     Ok(())
 }
@@ -588,36 +600,37 @@ fn enqueue_reaction(vm: &mut VmThread, entry: [Value; 5], to: PromiseState, valu
 
 /// Stores a reaction on a pending promise, or enqueues its job on a settled one.
 fn push(vm: &mut VmThread, p: Value, kind: ReactionKind, a: Value, b: Value, c: Value) -> PyResult<()> {
-    let word = bits(&vm.rt, p);
-    set_bits(&vm.rt, p, word | HANDLED);
-    let frame = host::async_frame(vm);
+    let fields = reaction_fields(&mut vm.rt, p)?;
+    let word = state_word(fields.get(P_STATE as usize));
+    if word & HANDLED == 0 {
+        fields.set(&vm.rt, P_STATE as usize, small(word | HANDLED));
+    }
     let to = PromiseState::of(word);
     if to != PromiseState::Pending {
-        let value = result(&vm.rt, p);
-        return enqueue_reaction(vm, [small(kind as i64), a, b, c, frame], to, value);
+        let value = outcome_value(fields.get(P_PAYLOAD as usize));
+        return host::enqueue(vm, Job { kind: JobKind::Reaction(kind, to), v: [a, b, c, value] });
     }
+    let frame = host::async_frame(vm);
     let rt = &mut vm.rt;
-    if instance::field(rt, p, P_R0_KIND).is_unbound() {
-        instance::set_field(rt, p, P_R0_A, a);
-        instance::set_field(rt, p, P_R0_B, b);
-        instance::set_field(rt, p, P_R0_C, c);
-        instance::set_field(rt, p, P_R0_FRAME, frame);
-        instance::set_field(rt, p, P_R0_KIND, small(kind as i64));
+    if fields.get(P_PAYLOAD as usize).is_unbound() {
+        fields.set(rt, P_R0_A as usize, a);
+        fields.set(rt, P_R0_B as usize, b);
+        fields.set(rt, P_R0_C as usize, c);
+        fields.set(rt, P_CONTEXT as usize, frame);
+        fields.set(rt, P_PAYLOAD as usize, small(kind as i64));
         return Ok(());
     }
-    let items = match Gc::<List>::exact(instance::field(rt, p, P_REACTIONS)) {
-        Some(items) => items,
-        None => {
-            let items = list::with_capacity(rt, 5)?;
-            let value = items.value(rt);
-            instance::set_field(rt, p, P_REACTIONS, value);
-            items
-        }
+    let context = fields.get(P_CONTEXT as usize);
+    let items = if word & SPILLED != 0 {
+        Gc::<List>::exact(context).expect("spilled reaction list")
+    } else {
+        let items = list::with_capacity(rt, 6)?;
+        list::append(rt, items, context)?;
+        fields.set(rt, P_CONTEXT as usize, items.value(rt));
+        fields.set(rt, P_STATE as usize, small(word | HANDLED | SPILLED));
+        items
     };
-    for value in [small(kind as i64), a, b, c, frame] {
-        list::append(rt, items, value)?;
-    }
-    Ok(())
+    list::extend_from_slice(rt, items, &[small(kind as i64), a, b, c, frame])
 }
 
 /// The spec's promise resolve functions' body, for a promise not yet settled (the lock is
@@ -783,6 +796,7 @@ pub(crate) fn run_job(vm: &mut VmThread, job: &Job) -> PyResult<()> {
         JobKind::ResolveThenable => resolve_thenable_job(vm, a, b, c),
         JobKind::Settle(true) => resolve_unlocked(vm, a, b),
         JobKind::Settle(false) => settle(vm, a, PromiseState::Rejected, b),
+        JobKind::ForwardFinally(ok) => host::enqueue(vm, Job { kind: JobKind::Settle(ok), v: job.v }),
         _ => Ok(()),
     }
 }
@@ -818,10 +832,7 @@ fn run_reaction(
         ReactionKind::Adopt if fulfilled => resolve_unlocked(vm, a, value),
         ReactionKind::Adopt => settle(vm, a, PromiseState::Rejected, value),
         ReactionKind::Future => complete_future(vm, a, fulfilled, value),
-        ReactionKind::Finally => match finally_step(vm, b, to, value) {
-            Ok(outcome) => resolve_unlocked(vm, a, outcome),
-            Err(_) => reject_abrupt(vm, a),
-        },
+        ReactionKind::Finally => run_finally(vm, a, b, to, value),
         ReactionKind::FinallyPass => {
             if !fulfilled {
                 return settle(vm, a, PromiseState::Rejected, value);
@@ -1196,7 +1207,7 @@ pub(crate) fn install(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
 fn promise_new(rt: &mut Rt, cls: Value, _: &[Value]) -> PyResult<Value> {
     let base = registered(rt, &JS_PROMISE_TYPE)?;
     match Gc::<Type>::downcast(cls) {
-        Some(ty) if mro::is_subtype(ty, base) => alloc(rt, ty),
+        Some(ty) if mro::is_subtype(ty, base) => instance::new(rt, ty),
         _ => Err(type_error(rt, "Promise.__new__(X): X is not a subtype of Promise")),
     }
 }
@@ -1425,10 +1436,42 @@ fn proto_finally(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     invoke_then(vm, this, on_ok, on_err)
 }
 
+/// The private native reaction: with nothing to assimilate, the pass-through and adoption
+/// jobs are adjacent, neither runs guest code, and only the latter queues a settlement.
+fn run_finally(vm: &mut VmThread, target: Value, cleanup: Value, to: PromiseState, original: Value) -> PyResult<()> {
+    let outcome = match call_this(&mut vm.rt, cleanup, Value::UNDEFINED, &[]) {
+        Ok(outcome) => outcome,
+        Err(_) => return reject_abrupt(vm, target),
+    };
+    if !is_object(outcome) && (to == PromiseState::Rejected || !is_object(original))
+        && !vm.rt.heap().alloc_observed() && !vm.tracing_active() && pristine_then(vm)
+    {
+        let word = bits(&vm.rt, target);
+        // Python can explicitly initialize the returned promise during cleanup.
+        // If it cannot adopt our result, its intermediate rejection is observable.
+        if word & (STATE_MASK | LOCKED) == 0 {
+            set_bits(&vm.rt, target, word | LOCKED);
+            let u = Value::UNDEFINED;
+            return host::enqueue(vm, Job {
+                kind: JobKind::ForwardFinally(to == PromiseState::Fulfilled),
+                v: [target, original, u, u],
+            });
+        }
+    }
+    match finally_outcome(vm, outcome, to, original) {
+        Ok(p) => resolve_unlocked(vm, target, p),
+        Err(_) => reject_abrupt(vm, target),
+    }
+}
+
 /// The body of `thenFinally`/`catchFinally`: `onFinally()`, then a promise that settles
 /// like `Promise.resolve(result)` rejects, or else with the original outcome.
 fn finally_step(vm: &mut VmThread, on_finally: Value, to: PromiseState, value: Value) -> PyResult<Value> {
     let outcome = call_this(&mut vm.rt, on_finally, Value::UNDEFINED, &[])?;
+    finally_outcome(vm, outcome, to, value)
+}
+
+fn finally_outcome(vm: &mut VmThread, outcome: Value, to: PromiseState, value: Value) -> PyResult<Value> {
     if !is_object(outcome) {
         // PromiseResolve would produce a private, already-fulfilled promise. Enqueue
         // its pass-through reaction in the same context and at the same queue position.
@@ -1437,7 +1480,7 @@ fn finally_step(vm: &mut VmThread, on_finally: Value, to: PromiseState, value: V
             kind: JobKind::Reaction(ReactionKind::FinallyPass, PromiseState::Fulfilled),
             v: [target, small(to as i64), value, outcome],
         };
-        host::enqueue_reaction(vm, job, host::async_frame(vm))?;
+        host::enqueue(vm, job)?;
         return Ok(target);
     }
     let source = resolved(vm, outcome)?;

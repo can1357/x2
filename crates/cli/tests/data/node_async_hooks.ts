@@ -5,6 +5,7 @@
 // STDOUT: disable old true
 // STDOUT: same new
 // STDOUT: hooks 2:TickObject:0:41:tick 42:tick 0 0 26
+// STDOUT: reactions early:ok:1,early:err:2,late:ok:1,late:err:2
 // STDERR: empty.out
 import hooks, { AsyncLocalStorage, AsyncResource, createHook } from "node:async_hooks";
 
@@ -69,3 +70,22 @@ const observed = storage.run("tick", () => new Promise(resolve => {
 	hook.disable().disable();
 }));
 console.log("hooks", seen.join(","), await observed, hooks.executionAsyncId(), hooks.triggerAsyncId(), hooks.asyncWrapProviders.PROMISE);
+
+// Pending and already-settled reactions choose the same branch and keep the
+// subscriber's context and chosen callback alive until their FIFO turn.
+const ok = Promise.withResolvers(), bad = Promise.withResolvers();
+const reactions = [];
+function subscribe(label) {
+	storage.run(label, () => {
+		const record = (branch, v) => reactions.push(`${read()}:${branch}:${v}`);
+		const fulfilled = v => record("ok", v), rejected = v => record("err", v);
+		ok.promise.then(fulfilled, rejected);
+		bad.promise.then(fulfilled, rejected);
+	});
+}
+subscribe("early");
+storage.run("producer", () => { ok.resolve(1); bad.reject(2); });
+subscribe("late");
+Bun.gc(true);
+await 0;
+console.log("reactions", reactions.join(","));

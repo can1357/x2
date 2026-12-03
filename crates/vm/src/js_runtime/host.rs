@@ -125,8 +125,10 @@ pub(crate) enum JobKind {
     Reaction(ReactionKind, PromiseState),
     /// `NewPromiseResolveThenableJob`: `[promise, thenable, then]` (`promise::run_job`).
     ResolveThenable,
-    /// A settlement posted by another thread: `[promise, value]`, resolve (true) or reject.
+    /// Complete `[promise, value]`: resolve (true) or reject.
     Settle(bool),
+    /// Schedule the final adoption turn of a native `finally` with a primitive cleanup result.
+    ForwardFinally(bool),
     /// Resume a driver (`asyncfn::step` with `Send(None)`): `[driver]`.
     Resume,
     /// Resume a projected async-iterator step: `[driver, undefined, undefined, item]`.
@@ -309,6 +311,12 @@ impl JsHost {
         self.slots[index].get()
     }
 
+    fn replace_slot(&self, rt: &Rt, hv: Value, index: usize, value: Value) {
+        if self.slots[index].replace(value) != value && value.is_heap() {
+            barrier(rt, hv);
+        }
+    }
+
     fn jobs_pending(&self) -> bool {
         !self.microtasks.borrow().is_empty()
             || !self.ticks.borrow().is_empty()
@@ -392,7 +400,8 @@ fn set_slot(rt: &Rt, hv: Value, index: usize, value: Value) {
 /// This thread's host, if one exists.
 fn existing(vm: &VmThread) -> Option<Value> {
     let value = vm.state(&JS_HOST_KEY);
-    native::get::<JsHost>(&value).is_some().then_some(value)
+    // host_value is the only writer to this per-thread key.
+    (!value.is_unbound()).then_some(value)
 }
 
 /// Capturing a context before the first job or `enterWith` does not create a host.
@@ -409,18 +418,11 @@ pub(super) fn stack_job(vm: &VmThread) -> Option<(usize, Value)> {
     (base != 0).then(|| (base, h.slot(S_STACK_TARGET)))
 }
 
-fn replace_slot(rt: &Rt, hv: Value, index: usize, value: Value) {
-    let slot = &host_ref(&hv).slots[index];
-    if slot.replace(value) != value && value.is_heap() {
-        barrier(rt, hv);
-    }
-}
-
 /// A fused iterator handoff replaces the running job in place without popping a
 /// queued reaction. Its saved promise must follow the new producer/consumer too.
 pub(super) fn handoff_stack_target(vm: &VmThread, driver: Value) {
     let hv = vm.state(&JS_HOST_KEY);
-    replace_slot(&vm.rt, hv, S_STACK_TARGET, driver);
+    host_ref(&hv).replace_slot(&vm.rt, hv, S_STACK_TARGET, driver);
 }
 
 /// A callback may install a different context even if it started in the current one.
@@ -432,11 +434,11 @@ fn in_frame<R>(vm: &mut VmThread, hv: Value, frame: Value, target: Value, f: imp
     let prior_target = h.slot(S_STACK_TARGET);
     let prior_base = h.job_base.replace(vm.rt.th.base.addr());
     let run = |vm: &mut VmThread| {
-        replace_slot(&vm.rt, hv, S_ASYNC_FRAME, frame);
-        replace_slot(&vm.rt, hv, S_STACK_TARGET, target);
+        h.replace_slot(&vm.rt, hv, S_ASYNC_FRAME, frame);
+        h.replace_slot(&vm.rt, hv, S_STACK_TARGET, target);
         let result = f(vm);
-        replace_slot(&vm.rt, hv, S_STACK_TARGET, prior_target);
-        replace_slot(&vm.rt, hv, S_ASYNC_FRAME, prior);
+        h.replace_slot(&vm.rt, hv, S_STACK_TARGET, prior_target);
+        h.replace_slot(&vm.rt, hv, S_ASYNC_FRAME, prior);
         h.job_base.set(prior_base);
         result
     };
@@ -822,21 +824,26 @@ fn request_exit(hv: Value, code: i32) {
 /// # Errors
 /// Allocation failures and uncatchable exceptions of scheduling a drain.
 pub(crate) fn enqueue(vm: &mut VmThread, job: Job) -> PyResult<()> {
-    let hv = host_value(vm)?;
-    let frame = host_ref(&hv).slot(S_ASYNC_FRAME);
-    enqueue_in_frame(vm, hv, job, frame)
+    enqueue_in_frame(vm, job, None)
 }
 
 /// Schedules a promise reaction in the context captured at registration.
 pub(super) fn enqueue_reaction(vm: &mut VmThread, job: Job, frame: Value) -> PyResult<()> {
-    let hv = host_value(vm)?;
-    enqueue_in_frame(vm, hv, job, frame)
+    enqueue_in_frame(vm, job, Some(frame))
 }
 
-fn enqueue_in_frame(vm: &mut VmThread, hv: Value, job: Job, frame: Value) -> PyResult<()> {
-    host_ref(&hv).microtasks.borrow_mut().push_back(ScheduledJob { job, frame });
+fn enqueue_in_frame(vm: &mut VmThread, mut job: Job, frame: Option<Value>) -> PyResult<()> {
+    // The unselected `then` callback and its captured values need not survive
+    // settlement just because the selected callback is waiting for its FIFO turn.
+    if let JobKind::Reaction(ReactionKind::Then, to) = job.kind {
+        job.v[if to == PromiseState::Fulfilled { 2 } else { 1 }] = Value::UNDEFINED;
+    }
+    let hv = host_value(vm)?;
+    let h = host_ref(&hv);
+    let frame = frame.unwrap_or_else(|| h.slot(S_ASYNC_FRAME));
+    h.microtasks.borrow_mut().push_back(ScheduledJob { job, frame });
     barrier(&vm.rt, hv);
-    request_drain(vm, hv)
+    request_drain(vm, hv, h)
 }
 
 /// `queueMicrotask(f)`: calls `f()` from the next checkpoint; its errors are uncaught.
@@ -881,7 +888,7 @@ fn enqueue_tick(vm: &mut VmThread, function: Value, args: Value) -> PyResult<()>
     let job = Job { kind: JobKind::Callback, v: [function, args, u, u] };
     h.ticks.borrow_mut().push_back(ScheduledJob { job, frame: h.slot(S_ASYNC_FRAME) });
     barrier(&vm.rt, hv);
-    request_drain(vm, hv)
+    request_drain(vm, hv, h)
 }
 
 /// Lists a promise rejected without handlers for the end-of-checkpoint report.
@@ -1186,7 +1193,7 @@ fn run_job(vm: &mut VmThread, job: Job, microtask: bool) -> PyResult<()> {
         asyncfn::run_job_driver(vm, resumption)
     } else {
         match job.kind {
-            JobKind::Reaction(..) | JobKind::ResolveThenable | JobKind::Settle(_) => {
+            JobKind::Reaction(..) | JobKind::ResolveThenable | JobKind::Settle(_) | JobKind::ForwardFinally(_) => {
                 promise::run_job(vm, &job)
             }
             JobKind::Resume => asyncfn::step(vm, job.v[0], StepInput::Send(Value::NONE)),
@@ -1216,8 +1223,8 @@ pub(crate) fn pop_job_resumption(vm: &mut VmThread, room: usize) -> Option<async
         return None;
     }
     h.microtasks.borrow_mut().pop_front();
-    replace_slot(&vm.rt, hv, S_ASYNC_FRAME, job.frame);
-    replace_slot(&vm.rt, hv, S_STACK_TARGET, resumption.driver);
+    h.replace_slot(&vm.rt, hv, S_ASYNC_FRAME, job.frame);
+    h.replace_slot(&vm.rt, hv, S_STACK_TARGET, resumption.driver);
     Some(resumption)
 }
 
@@ -1700,14 +1707,14 @@ fn host_function(vm: &mut VmThread, hv: Value, index: usize, def: &'static Metho
 }
 
 /// Schedules a checkpoint on the running loop once per batch.
-fn request_drain(vm: &mut VmThread, hv: Value) -> PyResult<()> {
-    if host_ref(&hv).draining.get() {
+fn request_drain(vm: &mut VmThread, hv: Value, h: &JsHost) -> PyResult<()> {
+    if h.draining.get() {
         return Ok(());
     }
     let Some(lp) = running_loop(vm) else {
         return Ok(());
     };
-    if host_ref(&hv).slot(S_DRAIN_LOOP) == lp {
+    if h.slot(S_DRAIN_LOOP) == lp {
         return Ok(());
     }
     schedule_drain(vm, hv, lp)
@@ -2406,7 +2413,7 @@ fn get_async_frame(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
 fn set_async_frame(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let vm = vm_of(rt);
     let hv = host_value(vm)?;
-    replace_slot(&vm.rt, hv, S_ASYNC_FRAME, arg(args, 0));
+    host_ref(&hv).replace_slot(&vm.rt, hv, S_ASYNC_FRAME, arg(args, 0));
     Ok(Value::UNDEFINED)
 }
 
