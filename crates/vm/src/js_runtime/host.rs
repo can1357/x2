@@ -1758,31 +1758,94 @@ const fn small(value: i64) -> Value {
     Value::int(value).expect("small ints are immediate")
 }
 
-fn int_field(rt: &Rt, handle: Value, field: u32) -> i64 {
-    // A handle's header caches its field count: no layout is consulted.
-    let value = match instance::cached_fields(handle) {
-        Some(fields) => fields.get(field as usize),
-        None => instance::field(rt, handle, field),
-    };
-    if value.is_int() { value.as_int() } else { 0 }
+/// The fields of a timer or immediate handle, found once per operation: its header caches
+/// their count, so no layout is consulted.
+#[derive(Clone, Copy)]
+struct Handle(objects::layout::Fields);
+
+impl Handle {
+    /// The view of `handle`; `None` for a value that has no handle's fields.
+    #[inline(always)]
+    fn of(handle: Value) -> Option<Self> {
+        instance::cached_fields(handle).filter(|fields| fields.len() >= usize::from(HANDLE_FIELDS)).map(Self)
+    }
+
+    #[inline(always)]
+    fn int(self, field: u32) -> i64 {
+        let value = self.0.get(field as usize);
+        if value.is_int() { value.as_int() } else { 0 }
+    }
+
+    #[inline(always)]
+    fn flags(self) -> i64 {
+        self.int(H_FLAGS)
+    }
+
+    #[inline(always)]
+    fn set_flags(self, rt: &Rt, value: i64) {
+        self.0.set(rt, H_FLAGS as usize, small(value));
+    }
+
+    /// Marks the handle `handle` active (counted in `refs` when referenced; a timeout by id).
+    fn activate(self, rt: &Rt, hv: Value, handle: Value) {
+        let f = self.flags();
+        if f & ACTIVE != 0 {
+            return;
+        }
+        self.set_flags(rt, f | ACTIVE);
+        let h = host_ref(&hv);
+        if f & REFED != 0 {
+            h.refs.set(h.refs.get() + 1);
+        }
+        if f & BY_ID != 0 {
+            h.ids.borrow_mut().insert(self.int(H_ID), handle);
+            barrier(rt, hv);
+        }
+    }
+
+    /// Marks the handle inactive; its heap entry (if any) goes stale.
+    fn deactivate(self, rt: &Rt, hv: Value) {
+        let f = self.flags();
+        if f & ACTIVE == 0 {
+            return;
+        }
+        self.set_flags(rt, f & !ACTIVE);
+        let h = host_ref(&hv);
+        if f & REFED != 0 {
+            h.refs.set(h.refs.get().saturating_sub(1));
+        }
+        if f & IMMEDIATE == 0 {
+            if f & BY_ID != 0 {
+                h.ids.borrow_mut().remove(&self.int(H_ID));
+            }
+            h.stale.set(h.stale.get() + 1);
+        }
+    }
 }
 
-fn flags(rt: &Rt, handle: Value) -> i64 {
-    int_field(rt, handle, H_FLAGS)
+fn int_field(handle: Value, field: u32) -> i64 {
+    Handle::of(handle).map_or(0, |view| view.int(field))
+}
+
+fn flags(handle: Value) -> i64 {
+    int_field(handle, H_FLAGS)
 }
 
 fn set_flags(rt: &Rt, handle: Value, value: i64) {
-    match instance::cached_fields(handle) {
-        Some(fields) => fields.set(rt, H_FLAGS as usize, small(value)),
-        None => instance::set_field(rt, handle, H_FLAGS, small(value)),
+    if let Some(view) = Handle::of(handle) {
+        view.set_flags(rt, value);
     }
+}
+
+/// A delay of `ms` milliseconds.
+fn delay(ms: f64) -> Duration {
+    Duration::from_secs_f64(ms / 1000.0)
 }
 
 /// The delay of a timeout handle.
 fn delay_of(rt: &Rt, handle: Value) -> Duration {
     let value = instance::field(rt, handle, H_DELAY);
-    let ms = if value.is_float() { value.as_f64() } else if value.is_int() { value.as_int() as f64 } else { 1.0 };
-    Duration::from_secs_f64(ms / 1000.0)
+    delay(if value.is_float() { value.as_f64() } else if value.is_int() { value.as_int() as f64 } else { 1.0 })
 }
 
 /// Whether `value` is a timer or immediate handle.
@@ -1791,19 +1854,20 @@ fn is_handle(rt: &Rt, value: Value) -> bool {
 }
 
 /// Whether a heap entry still stands for its handle's schedule.
-fn live(rt: &Rt, entry: &TimerEntry) -> bool {
-    flags(rt, entry.handle) & ACTIVE != 0
-        && u64::try_from(int_field(rt, entry.handle, H_SEQ)).is_ok_and(|seq| seq == entry.seq)
+fn live(entry: &TimerEntry) -> bool {
+    Handle::of(entry.handle).is_some_and(|view| {
+        view.flags() & ACTIVE != 0 && u64::try_from(view.int(H_SEQ)).is_ok_and(|seq| seq == entry.seq)
+    })
 }
 
-fn next_deadline_of(rt: &Rt, h: &JsHost) -> Option<Instant> {
+fn next_deadline_of(h: &JsHost) -> Option<Instant> {
     if !h.immediates.borrow().is_empty() {
         return Some(EPOCH.now());
     }
     let driven = loop_deadline(h);
     let mut timers = h.timers.borrow_mut();
     while let Some(entry) = timers.peek() {
-        if live(rt, entry) {
+        if live(entry) {
             return Some(driven.map_or(entry.deadline, |due| due.min(entry.deadline)));
         }
         timers.pop();
@@ -1812,61 +1876,39 @@ fn next_deadline_of(rt: &Rt, h: &JsHost) -> Option<Instant> {
     driven
 }
 
-/// Marks a handle active (counted in `refs` when referenced; a timeout by id).
+/// [`Handle::activate`] of any value's handle.
 fn activate(rt: &Rt, hv: Value, handle: Value) {
-    let f = flags(rt, handle);
-    if f & ACTIVE != 0 {
-        return;
-    }
-    set_flags(rt, handle, f | ACTIVE);
-    let h = host_ref(&hv);
-    if f & REFED != 0 {
-        h.refs.set(h.refs.get() + 1);
-    }
-    if f & BY_ID != 0 {
-        h.ids.borrow_mut().insert(int_field(rt, handle, H_ID), handle);
-        barrier(rt, hv);
+    if let Some(view) = Handle::of(handle) {
+        view.activate(rt, hv, handle);
     }
 }
 
-/// Marks a handle inactive; its heap entry (if any) goes stale.
+/// [`Handle::deactivate`] of any value's handle.
 fn deactivate(rt: &Rt, hv: Value, handle: Value) {
-    let f = flags(rt, handle);
-    if f & ACTIVE == 0 {
-        return;
-    }
-    set_flags(rt, handle, f & !ACTIVE);
-    let h = host_ref(&hv);
-    if f & REFED != 0 {
-        h.refs.set(h.refs.get().saturating_sub(1));
-    }
-    if f & IMMEDIATE == 0 {
-        if f & BY_ID != 0 {
-            h.ids.borrow_mut().remove(&int_field(rt, handle, H_ID));
-        }
-        h.stale.set(h.stale.get() + 1);
+    if let Some(view) = Handle::of(handle) {
+        view.deactivate(rt, hv);
     }
 }
 
 /// The active timeout of host `h` with id `id`: one kept by id, else the one a live heap
 /// entry schedules (every active timeout without [`BY_ID`] has one).
-fn active_by_id(rt: &Rt, h: &JsHost, id: i64) -> Option<Value> {
+fn active_by_id(h: &JsHost, id: i64) -> Option<Value> {
     if let Some(&handle) = h.ids.borrow().get(&id) {
         return Some(handle);
     }
     h.timers
         .borrow()
         .iter()
-        .find(|entry| live(rt, entry) && int_field(rt, entry.handle, H_ID) == id)
+        .find(|entry| live(entry) && int_field(entry.handle, H_ID) == id)
         .map(|entry| entry.handle)
 }
 
 /// Drops stale heap entries once they are most of the heap.
-fn compact(rt: &Rt, h: &JsHost) {
+fn compact(h: &JsHost) {
     let stale = h.stale.get();
     let mut timers = h.timers.borrow_mut();
     if stale > 64 && stale * 2 > timers.len() {
-        timers.retain(|entry| live(rt, entry));
+        timers.retain(|entry| live(entry));
         h.stale.set(0);
     }
 }
@@ -1874,14 +1916,15 @@ fn compact(rt: &Rt, h: &JsHost) {
 /// (Re)schedules a timeout handle at `deadline` and activates it.
 fn schedule_timer(vm: &mut VmThread, hv: Value, handle: Value, deadline: Instant) -> PyResult<()> {
     let h = host_ref(&hv);
-    if flags(&vm.rt, handle) & ACTIVE != 0 {
+    let view = Handle::of(handle).expect("a timeout handle");
+    if view.flags() & ACTIVE != 0 {
         h.stale.set(h.stale.get() + 1);
     }
     let seq = h.next_seq.get() + 1;
     h.next_seq.set(seq);
-    instance::set_field(&vm.rt, handle, H_SEQ, small(i64::try_from(seq).unwrap_or(i64::MAX)));
-    activate(&vm.rt, hv, handle);
-    compact(&vm.rt, h);
+    view.0.set(&vm.rt, H_SEQ as usize, small(i64::try_from(seq).unwrap_or(i64::MAX)));
+    view.activate(&vm.rt, hv, handle);
+    compact(h);
     h.timers.borrow_mut().push(TimerEntry { deadline, seq, handle });
     barrier(&vm.rt, hv);
     if bound(vm) == hv {
@@ -1899,8 +1942,8 @@ fn new_handle(vm: &mut VmThread, key: &'static TypeKey, callback: Value, args: &
     let id = h.next_id.get() + 1;
     h.next_id.set(id);
     let frame = if f & IMMEDIATE == 0 { h.slot(S_ASYNC_FRAME) } else { Value::UNBOUND };
-    // In `H_*` order. The caller's window keeps `callback` alive and the host `frame`; the
-    // fresh argument tuple needs a root across the handle's allocation.
+    // In `H_*` order. The native stack's conservative scan keeps the fresh argument tuple
+    // alive across the handle's allocation.
     let fields: [Value; HANDLE_FIELDS as usize] = [
         small(id),
         callback,
@@ -1912,17 +1955,14 @@ fn new_handle(vm: &mut VmThread, key: &'static TypeKey, callback: Value, args: &
         frame,
         Value::UNBOUND,
     ];
-    let handle = abi::rooted(&mut vm.rt, 1, |rt, roots| {
-        roots.set(0, args);
-        instance::new_with_fields(rt, ty, fields)
-    })?;
+    let handle = instance::new_with_fields(&mut vm.rt, ty, fields)?;
     Ok((hv, handle))
 }
 
 /// `setTimeout`/`setInterval`/`callLater`: a `Timeout` firing after `delay` ms.
 fn new_timer(vm: &mut VmThread, callback: Value, delay: f64, repeat: bool, args: &[Value]) -> PyResult<Value> {
     let (hv, handle) = new_handle(vm, &JS_TIMEOUT_TYPE, callback, args, delay, if repeat { REPEAT | BY_ID } else { 0 })?;
-    let deadline = EPOCH.now() + delay_of(&vm.rt, handle);
+    let deadline = EPOCH.now() + self::delay(delay);
     schedule_timer(vm, hv, handle, deadline)?;
     Ok(handle)
 }
@@ -1946,9 +1986,10 @@ fn clear_handle(rt: &Rt, handle: Value) {
     if native::get::<JsHost>(&hv).is_none() {
         return;
     }
-    let f = flags(rt, handle);
-    set_flags(rt, handle, f | CLEARED);
-    deactivate(rt, hv, handle);
+    // A value with a host in that field is a handle.
+    let Some(view) = Handle::of(handle) else { return };
+    view.set_flags(rt, view.flags() | CLEARED);
+    view.deactivate(rt, hv);
 }
 
 /// Fires the timers due now, in (deadline, creation) order, each followed by a checkpoint.
@@ -1967,7 +2008,7 @@ fn run_due_timers(vm: &mut VmThread, hv: Value) -> PyResult<()> {
             }
         };
         let Some(entry) = entry else { return Ok(()) };
-        if !live(&vm.rt, &entry) {
+        if !live(&entry) {
             h.stale.set(h.stale.get().saturating_sub(1));
             continue;
         }
@@ -1979,7 +2020,7 @@ fn run_due_timers(vm: &mut VmThread, hv: Value) -> PyResult<()> {
 /// its callback started unless the callback cleared or refreshed it.
 fn fire_timer(vm: &mut VmThread, hv: Value, handle: Value) -> PyResult<()> {
     let started = EPOCH.now();
-    let f = flags(&vm.rt, handle);
+    let f = flags(handle);
     let seq = instance::field(&vm.rt, handle, H_SEQ);
     if f & REPEAT == 0 {
         deactivate(&vm.rt, hv, handle);
@@ -1991,7 +2032,7 @@ fn fire_timer(vm: &mut VmThread, hv: Value, handle: Value) -> PyResult<()> {
         call_with_args(vm, callback, handle, args).or_else(|_| uncaught_pending(vm))
     })?;
     if f & REPEAT != 0
-        && flags(&vm.rt, handle) & ACTIVE != 0
+        && flags(handle) & ACTIVE != 0
         && instance::field(&vm.rt, handle, H_SEQ) == seq
     {
         let deadline = started + delay_of(&vm.rt, handle);
@@ -2011,7 +2052,7 @@ fn run_immediates(vm: &mut VmThread, hv: Value) -> PyResult<()> {
         let job = h.immediates.borrow_mut().pop_front();
         let Some(job) = job else { break };
         let ScheduledJob { job, frame } = job;
-        if job.kind == JobKind::Immediate && flags(&vm.rt, job.v[0]) & ACTIVE == 0 {
+        if job.kind == JobKind::Immediate && flags(job.v[0]) & ACTIVE == 0 {
             continue;
         }
         in_frame(vm, hv, frame, job.stack_target(), |vm| {
@@ -2130,7 +2171,7 @@ fn arm(vm: &mut VmThread, hv: Value, lp: Value) -> PyResult<()> {
     let poll = loop_alive(h).then(|| EPOCH.now() + Duration::from_millis(1));
     #[cfg(not(windows))]
     let poll = None;
-    let Some(deadline) = next_deadline_of(&vm.rt, h).or(poll) else {
+    let Some(deadline) = next_deadline_of(h).or(poll) else {
         return Ok(());
     };
     if h.slot(S_WAKE_LOOP) == lp && h.wake_deadline.get().is_some_and(|armed| armed <= deadline) {
@@ -2356,7 +2397,7 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
     if reactor_ready(&hv) {
         return Ok(());
     }
-    let deadline = next_deadline_of(&vm.rt, h);
+    let deadline = next_deadline_of(h);
     if deadline.is_some_and(|due| due <= EPOCH.now()) {
         return Ok(());
     }
@@ -2378,7 +2419,7 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
 
 /// Whether anything at all could still settle a promise: queued jobs, immediates or live
 /// timers (referenced or not).
-fn has_any_work(vm: &VmThread, hv: Value) -> bool {
+fn has_any_work(hv: Value) -> bool {
     if super::fs_native::has_pending(&hv) {
         return true;
     }
@@ -2388,7 +2429,7 @@ fn has_any_work(vm: &VmThread, hv: Value) -> bool {
         || h.external_work.get() > 0
         || reactor_watching(&hv)
         || loop_alive(h)
-        || next_deadline_of(&vm.rt, h).is_some()
+        || next_deadline_of(h).is_some()
 }
 
 /// Waits for `p` and returns its value or raises its reason, for a synchronous import of a
@@ -2489,7 +2530,7 @@ fn native_turns(vm: &mut VmThread, hv: Value, p: Value) -> PyResult<()> {
             return Ok(());
         }
         run_immediates(vm, hv)?;
-        if settled(&*vm) || !has_any_work(vm, hv) {
+        if settled(&*vm) || !has_any_work(hv) {
             return Ok(());
         }
         wait_for_work(vm, hv)?;
@@ -2767,7 +2808,7 @@ fn clear_timer(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if let Some(id) = id
         && let Some(hv) = existing(vm)
     {
-        if let Some(handle) = active_by_id(&vm.rt, host_ref(&hv), id) {
+        if let Some(handle) = active_by_id(host_ref(&hv), id) {
             clear_handle(&vm.rt, handle);
         }
     }
@@ -2909,7 +2950,7 @@ fn handle_host(rt: &Rt, handle: Value) -> Option<Value> {
 }
 
 fn handle_ref(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let f = flags(rt, this);
+    let f = flags(this);
     if f & REFED == 0 {
         set_flags(rt, this, f | REFED);
         if f & ACTIVE != 0
@@ -2923,7 +2964,7 @@ fn handle_ref(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn handle_unref(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let f = flags(rt, this);
+    let f = flags(this);
     if f & REFED != 0 {
         set_flags(rt, this, f & !REFED);
         if f & ACTIVE != 0
@@ -2936,13 +2977,13 @@ fn handle_unref(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(this)
 }
 
-fn handle_has_ref(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(Value::from_bool(flags(rt, this) & REFED != 0))
+fn handle_has_ref(_: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(flags(this) & REFED != 0))
 }
 
 /// `refresh()`: restarts a timeout's delay from now (re-arming a fired, uncleared one).
 fn handle_refresh(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let f = flags(rt, this);
+    let f = flags(this);
     if f & (IMMEDIATE | CLEARED) != 0 {
         return Ok(this);
     }
@@ -2964,25 +3005,25 @@ fn handle_cancel(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(Value::UNDEFINED)
 }
 
-fn handle_is_active(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(Value::from_bool(flags(rt, this) & ACTIVE != 0))
+fn handle_is_active(_: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(flags(this) & ACTIVE != 0))
 }
 
 /// Node's `_destroyed`: the handle was cleared, or has run and will not run again.
-fn handle_destroyed(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(Value::from_bool(flags(rt, this) & ACTIVE == 0))
+fn handle_destroyed(_: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(flags(this) & ACTIVE == 0))
 }
 
 /// `valueOf()`, and `[Symbol.toPrimitive](hint)` whatever the hint: the id.
 fn handle_value_of(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
     // From now on the host keeps the timeout by its id, for `clearTimeout(id)`.
-    let f = flags(rt, this);
+    let f = flags(this);
     if f & (BY_ID | IMMEDIATE) == 0 {
         set_flags(rt, this, f | BY_ID);
         if f & ACTIVE != 0
             && let Some(hv) = handle_host(rt, this)
         {
-            host_ref(&hv).ids.borrow_mut().insert(int_field(rt, this, H_ID), this);
+            host_ref(&hv).ids.borrow_mut().insert(int_field(this, H_ID), this);
             barrier(rt, hv);
         }
     }
@@ -2995,7 +3036,7 @@ fn handle_value_of(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
 fn timer_info(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = arg(args, 0);
     let kind = if is_js_instance(rt, value, &JS_TIMEOUT_TYPE) {
-        if flags(rt, value) & REPEAT != 0 { "interval" } else { "timeout" }
+        if flags(value) & REPEAT != 0 { "interval" } else { "timeout" }
     } else if is_js_instance(rt, value, &JS_IMMEDIATE_TYPE) {
         "immediate"
     } else {
@@ -3008,7 +3049,7 @@ fn timer_info(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 fn handle_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let class = rt.type_of(this).display_name().to_string();
-    let id = int_field(rt, this, H_ID);
-    let state = if flags(rt, this) & ACTIVE != 0 { "active" } else { "inactive" };
+    let id = int_field(this, H_ID);
+    let state = if flags(this) & ACTIVE != 0 { "active" } else { "inactive" };
     new_str(rt, &format!("<{class} #{id} {state}>"))
 }
