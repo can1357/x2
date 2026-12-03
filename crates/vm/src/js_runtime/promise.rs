@@ -887,25 +887,55 @@ fn enqueue_reaction(vm: &mut VmThread, entry: [Value; 5], to: PromiseState, valu
 
 /// Stores a reaction on a pending promise, or enqueues its job on a settled one.
 fn push(vm: &mut VmThread, p: Value, kind: ReactionKind, a: Value, b: Value, c: Value) -> PyResult<()> {
-    if let Some(fields) = View::of(p) {
-        let word = state_word(fields.get(P_STATE as usize));
-        // Pending with the inline reaction free, in an object whose stores need no barrier
-        // call: nothing below allocates or reaches a safepoint.
-        if word & STATE_MASK == 0 && fields.get(P_PAYLOAD as usize).is_unbound() && !fields.watched() {
-            let frame = host::async_frame(vm);
-            // SAFETY: the owner was not watched just above.
-            unsafe {
-                fields.put(P_R0_A as usize, a);
-                fields.put(P_R0_B as usize, b);
-                fields.put(P_R0_C as usize, c);
-                fields.put(P_CONTEXT as usize, frame);
-                fields.put(P_PAYLOAD as usize, small(kind as i64));
-                fields.put(P_STATE as usize, small((word | HANDLED) & WORD_MASK));
-            }
-            return Ok(());
-        }
+    if push_inline(vm, p, kind, a, b, c) {
+        return Ok(());
     }
     push_any(vm, p, kind, a, b, c)
+}
+
+/// [`push`] onto a pending promise with the inline reaction free, in an object whose stores
+/// need no barrier call: nothing allocates or reaches a safepoint. False, with nothing
+/// done, for any other promise.
+#[inline(always)]
+fn push_inline(vm: &VmThread, p: Value, kind: ReactionKind, a: Value, b: Value, c: Value) -> bool {
+    let Some(fields) = View::of(p) else {
+        return false;
+    };
+    let word = state_word(fields.get(P_STATE as usize));
+    if word & STATE_MASK != 0 || !fields.get(P_PAYLOAD as usize).is_unbound() || fields.watched() {
+        return false;
+    }
+    let frame = host::async_frame(vm);
+    // SAFETY: the owner was not watched just above.
+    unsafe {
+        fields.put(P_R0_A as usize, a);
+        fields.put(P_R0_B as usize, b);
+        fields.put(P_R0_C as usize, c);
+        fields.put(P_CONTEXT as usize, frame);
+        fields.put(P_PAYLOAD as usize, small(kind as i64));
+        fields.put(P_STATE as usize, small((word | HANDLED) & WORD_MASK));
+    }
+    true
+}
+
+/// Makes the fresh promise `driver` drive `coro` (as [`set_driven`]) and await the exact
+/// promise `p` (as [`await_exact`]) when neither takes an allocation, a safepoint or a
+/// barrier call; false, with nothing done, otherwise (and for any other `p`).
+#[inline]
+pub(super) fn drive_awaiting(vm: &VmThread, driver: Value, coro: Value, p: Value) -> bool {
+    let Some(own) = View::of(driver) else {
+        return false;
+    };
+    let u = Value::UNDEFINED;
+    if own.watched()
+        || !is_exact(&vm.rt, p)
+        || !push_inline(vm, p, ReactionKind::AwaitValue, driver, u, u)
+    {
+        return false;
+    }
+    // SAFETY: the owner was not watched just above, and nothing ran since.
+    unsafe { own.put(P_CORO as usize, coro) };
+    true
 }
 
 /// [`push`] in general: a settled promise (enqueues the job), one past its inline reaction

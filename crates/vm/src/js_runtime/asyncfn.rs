@@ -1915,21 +1915,51 @@ pub(crate) fn finish_eager_suspended(vm: &mut VmThread, object: AnyGen, value: V
         roots.set(2, object.value());
         let driver = promise::new_promise(vm)?;
         roots.set(1, driver);
-        promise::set_driven(&vm.rt, driver, object.value());
-        // A plain `await` of an exact promise only subscribes the driver: what
-        // `after_resumption` comes to for a coroutine, with no outcome or tail to serve.
-        if promise::is_exact(&vm.rt, roots[0])
-            && object.js_await_flag() == Some(compiler::opflags::YIELD_JS_AWAIT)
-        {
-            if promise::await_exact(vm, roots[0], driver).is_err() {
-                let exception = vm.rt.take_exception();
-                step(vm, driver, StepInput::Throw(exception))?;
-            }
-        } else {
-            finish_stepped(vm, driver, object, Ok(Sent::Yielded(roots[0])), false)?;
-        }
+        subscribe_eager(vm, driver, object, roots[0])?;
         Ok(driver)
     })
+}
+
+/// The promise an in-driver async call gives once its coroutine suspends, made before the
+/// suspension ([`drive_eager`], [`finish_eager_driven`]).
+pub(crate) fn eager_driver(vm: &mut VmThread) -> PyResult<Value> {
+    promise::new_promise(vm)
+}
+
+/// Makes the fresh promise `driver` drive the coroutine `object`, suspended at a plain
+/// `await` of `value`, and await it, when that takes no allocation or safepoint
+/// (`promise::drive_awaiting`); false, with nothing done, otherwise.
+#[inline]
+pub(crate) fn drive_eager(vm: &VmThread, driver: Value, object: AnyGen, value: Value) -> bool {
+    promise::drive_awaiting(vm, driver, object.value(), value)
+}
+
+/// [`finish_eager_suspended`] with the promise `driver` made beforehand.
+pub(crate) fn finish_eager_driven(vm: &mut VmThread, driver: Value, object: AnyGen, value: Value) -> PyResult<()> {
+    abi::rooted(vm, 3, |vm, roots| {
+        roots.set(0, value);
+        roots.set(1, driver);
+        roots.set(2, object.value());
+        subscribe_eager(vm, driver, object, value)
+    })
+}
+
+/// Makes `driver` drive `object` and subscribes it to `value`, which `object` suspended
+/// on; the caller roots all three.
+fn subscribe_eager(vm: &mut VmThread, driver: Value, object: AnyGen, value: Value) -> PyResult<()> {
+    promise::set_driven(&vm.rt, driver, object.value());
+    // A plain `await` of an exact promise only subscribes the driver: what
+    // `after_resumption` comes to for a coroutine, with no outcome or tail to serve.
+    if promise::is_exact(&vm.rt, value)
+        && object.js_await_flag() == Some(compiler::opflags::YIELD_JS_AWAIT)
+    {
+        if promise::await_exact(vm, value, driver).is_err() {
+            let exception = vm.rt.take_exception();
+            step(vm, driver, StepInput::Throw(exception))?;
+        }
+        return Ok(());
+    }
+    finish_stepped(vm, driver, object, Ok(Sent::Yielded(value)), false)
 }
 
 /// Complete an in-driver eager async-function entry. The call needs its own

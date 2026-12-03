@@ -2264,6 +2264,24 @@ pub unsafe fn suspend<O: Operands>(st: &mut St, o: O, value: Value, send_slot: u
     // have none.
     let register = object.flags() & (FINALIZER_REGISTERED | JS_BODY) == 0
         && (object.kind() == GenKind::AsyncGenerator || code.handler_at(yield_pc).is_some());
+    // An in-driver JS call suspending at a plain `await` gets its driver promise while the
+    // frame, which keeps the operand and the object alive, is still the published one: the
+    // subscription below then needs no rooting (`eager_awaited`).
+    let driver = if !o.fast()
+        && info.flags() & INFO_JS_ASYNC_RESUMER != 0
+        && flag == YIELD_JS_AWAIT
+        && object.kind() == GenKind::Coroutine
+        && !register
+    {
+        // SAFETY: the generic variant runs here (bailed above): D2 before the allocation.
+        unsafe { crate::slow::publish(st, o) };
+        match crate::js_runtime::asyncfn::eager_driver(vm) {
+            Ok(driver) => Some(driver),
+            Err(_) => return Ctl::Raise,
+        }
+    } else {
+        None
+    };
     // The steady state (short copies, no remembered-set entry, no registration) makes no
     // call, so the fast variant is a leaf; the rest runs in the generic variant (D8). Nothing
     // was written yet.
@@ -2325,6 +2343,9 @@ pub unsafe fn suspend<O: Operands>(st: &mut St, o: O, value: Value, send_slot: u
         // SAFETY: caller contract; the generic variant runs here (bailed above).
         unsafe {
             frame::pop_depth(&mut *st.th);
+            if let Some(driver) = driver {
+                return eager_awaited(st, object, info, value, driver);
+            }
             return end_js_call(st, object, info, StepEnd::Yielded(value));
         }
     }
@@ -3749,6 +3770,43 @@ unsafe fn end_js_call(st: &mut St, object: AnyGen, info: FrameInfo, end: StepEnd
         }
         Err(_) => Ctl::Raise,
     }
+}
+
+/// Ends the in-driver JS call of the [`INFO_JS_ASYNC_RESUMER`] frame at `st.base` (popped
+/// and uncounted) whose coroutine `object` suspended at a plain `await` of `value`: the fresh
+/// promise `driver` drives it and awaits the operand, and the call gives that promise and
+/// continues after itself. Subscribing to a pending exact promise takes no allocation, so
+/// the caller is published at its call only for the rest (as [`end_js_call`] does).
+///
+/// # Safety
+/// As [`end_js_call`]; nothing allocated since `driver` was made.
+#[inline(never)]
+unsafe fn eager_awaited(st: &mut St, object: AnyGen, info: FrameInfo, value: Value, driver: Value) -> Ctl {
+    // SAFETY: caller contract: the header is intact and the caller is live.
+    let (caller, resume) = unsafe {
+        let resume = FrameRet::from_value(frame::header(st.base, RET_SLOT)).pc();
+        let caller = CallerBase::from_value(frame::header(st.base, CALLER_BASE_SLOT)).base();
+        st.base = caller;
+        st.kbase = frame_function(caller.offset(FUNC_SLOT).read()).kbase();
+        (caller, resume)
+    };
+    // SAFETY: `st.th` is the running thread.
+    let vm = unsafe { VmThread::from_thread(st.th) };
+    if !crate::js_runtime::asyncfn::drive_eager(vm, driver, object, value) {
+        // SAFETY: as in `end_js_call`: the caller is published at its call.
+        unsafe {
+            let (start, _) = task_resumer_call(resume, info);
+            (*st.th).pc = start;
+            (*st.th).base = caller;
+        }
+        if crate::js_runtime::asyncfn::finish_eager_driven(vm, driver, object, value).is_err() {
+            return Ctl::Raise;
+        }
+    }
+    // SAFETY: `ret_dst` is the call's destination in the live caller.
+    unsafe { caller.add(info.ret_dst()).write(driver) };
+    st.pc = resume;
+    Ctl::Next
 }
 
 /// Ends the JS `next` request of an [`INFO_JS_ASYNC_RESUMER`] frame at `st.base` that the
