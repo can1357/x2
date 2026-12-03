@@ -77,7 +77,80 @@ static JS_AWAITABLE_REF_TYPE: TypeKey = TypeKey::new("js.AwaitableRef");
 /// Callable once-wrapper created by `EventEmitter.prototype.once` / `prependOnceListener`.
 
 /// A shared reference instant; each JS interpreter records its own offset at startup.
-static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+static EPOCH: LazyLock<Epoch> = LazyLock::new(Epoch::new);
+
+/// The monotonic clock of `performance.now()` and of the timers (every deadline and every
+/// reading one is compared with), read with one call: `Instant` reaches the same counter on
+/// macOS through three library layers.
+struct Epoch {
+    start: Instant,
+    /// The tick counter at `start`, and the nanoseconds per tick as a fraction.
+    #[cfg(target_vendor = "apple")]
+    ticks: u64,
+    #[cfg(target_vendor = "apple")]
+    scale: (u64, u64),
+}
+
+/// The tick counter `Instant` reads on macOS and its nanoseconds per tick (libSystem).
+#[cfg(target_vendor = "apple")]
+mod mach {
+    #[repr(C)]
+    pub(super) struct TimebaseInfo {
+        pub(super) numer: u32,
+        pub(super) denom: u32,
+    }
+
+    unsafe extern "C" {
+        pub(super) safe fn mach_absolute_time() -> u64;
+        pub(super) fn mach_timebase_info(info: *mut TimebaseInfo) -> i32;
+    }
+}
+
+impl Epoch {
+    fn new() -> Self {
+        #[cfg(target_vendor = "apple")]
+        {
+            let mut info = mach::TimebaseInfo { numer: 0, denom: 0 };
+            // SAFETY: `info` is a valid out pointer; the call cannot fail for one.
+            unsafe { mach::mach_timebase_info(&mut info) };
+            // Read before `start`: no reading of this clock is then earlier than
+            // `Instant::now()` at the same moment, so a deadline is never short of its delay.
+            let ticks = mach::mach_absolute_time();
+            Self { start: Instant::now(), ticks, scale: (u64::from(info.numer), u64::from(info.denom)) }
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        Self { start: Instant::now() }
+    }
+
+    /// Whole nanoseconds since the reference instant, on `Instant`'s clock
+    /// (`CLOCK_UPTIME_RAW` on macOS, which is this counter).
+    #[inline]
+    fn elapsed_ns(&self) -> u64 {
+        #[cfg(target_vendor = "apple")]
+        {
+            let ticks = mach::mach_absolute_time().saturating_sub(self.ticks);
+            // Ticks since the process started: the product overflows after centuries.
+            ticks * self.scale.0 / self.scale.1
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            self.start.elapsed().as_nanos() as u64
+        }
+    }
+
+    /// Now, as an `Instant` for the timers.
+    #[inline]
+    fn now(&self) -> Instant {
+        #[cfg(target_vendor = "apple")]
+        {
+            self.start + Duration::from_nanos(self.elapsed_ns())
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            Instant::now()
+        }
+    }
+}
 static JS_EPOCH: StateKey = StateKey::new("js.monotonic_epoch");
 
 /// Node's largest timer delay (`TIMEOUT_MAX`, ms).
@@ -1632,7 +1705,7 @@ fn live(rt: &Rt, entry: &TimerEntry) -> bool {
 
 fn next_deadline_of(rt: &Rt, h: &JsHost) -> Option<Instant> {
     if !h.immediates.borrow().is_empty() {
-        return Some(Instant::now());
+        return Some(EPOCH.now());
     }
     let driven = loop_deadline(h);
     let mut timers = h.timers.borrow_mut();
@@ -1750,7 +1823,7 @@ fn new_handle(vm: &mut VmThread, key: &'static TypeKey, callback: Value, args: &
 /// `setTimeout`/`setInterval`/`callLater`: a `Timeout` firing after `delay` ms.
 fn new_timer(vm: &mut VmThread, callback: Value, delay: f64, repeat: bool, args: &[Value]) -> PyResult<Value> {
     let (hv, handle) = new_handle(vm, &JS_TIMEOUT_TYPE, callback, args, delay, if repeat { REPEAT | BY_ID } else { 0 })?;
-    let deadline = Instant::now() + delay_of(&vm.rt, handle);
+    let deadline = EPOCH.now() + delay_of(&vm.rt, handle);
     schedule_timer(vm, hv, handle, deadline)?;
     Ok(handle)
 }
@@ -1781,7 +1854,7 @@ fn clear_handle(rt: &Rt, handle: Value) {
 
 /// Fires the timers due now, in (deadline, creation) order, each followed by a checkpoint.
 fn run_due_timers(vm: &mut VmThread, hv: Value) -> PyResult<()> {
-    let now = Instant::now();
+    let now = EPOCH.now();
     let h = host_ref(&hv);
     loop {
         if h.exit_requested.get() {
@@ -1806,7 +1879,7 @@ fn run_due_timers(vm: &mut VmThread, hv: Value) -> PyResult<()> {
 /// Runs one due timer: a timeout deactivates first; an interval reschedules from the time
 /// its callback started unless the callback cleared or refreshed it.
 fn fire_timer(vm: &mut VmThread, hv: Value, handle: Value) -> PyResult<()> {
-    let started = Instant::now();
+    let started = EPOCH.now();
     let f = flags(&vm.rt, handle);
     let seq = instance::field(&vm.rt, handle, H_SEQ);
     if f & REPEAT == 0 {
@@ -1955,7 +2028,7 @@ fn arm(vm: &mut VmThread, hv: Value, lp: Value) -> PyResult<()> {
     // Windows has no libuv descriptor for an asyncio loop to read (`uv_backend_fd` is -1
     // there), so a live loop's completions are polled instead of awaited.
     #[cfg(windows)]
-    let poll = loop_alive(h).then(|| Instant::now() + Duration::from_millis(1));
+    let poll = loop_alive(h).then(|| EPOCH.now() + Duration::from_millis(1));
     #[cfg(not(windows))]
     let poll = None;
     let Some(deadline) = next_deadline_of(&vm.rt, h).or(poll) else {
@@ -1969,7 +2042,7 @@ fn arm(vm: &mut VmThread, hv: Value, lp: Value) -> PyResult<()> {
         ignore_catchable(vm)?;
     }
     let wake = host_function(vm, hv, S_WAKE_FN, &WAKE_DEF)?;
-    let delay = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+    let delay = deadline.saturating_duration_since(EPOCH.now()).as_secs_f64();
     let scheduled = if delay == 0.0 {
         call_named(&mut vm.rt, lp, "call_soon", &[wake])
     } else {
@@ -2169,11 +2242,11 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
         return Ok(());
     }
     let deadline = next_deadline_of(&vm.rt, h);
-    if deadline.is_some_and(|due| due <= Instant::now()) {
+    if deadline.is_some_and(|due| due <= EPOCH.now()) {
         return Ok(());
     }
     let timeout = deadline.map_or(-1, |deadline| {
-        let delay = deadline.saturating_duration_since(Instant::now());
+        let delay = deadline.saturating_duration_since(EPOCH.now());
         let millis = delay.as_nanos().div_ceil(1_000_000);
         i32::try_from(millis).unwrap_or(i32::MAX)
     });
@@ -2432,7 +2505,7 @@ static HANDLE_METHODS: &[MethodDef] = &[
 /// # Errors
 /// Allocation and type-creation failures; `SystemError` before `Symbol` exists.
 pub(crate) fn install_globals(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
-    vm.set_state(&JS_EPOCH, Value::from_f64(EPOCH.elapsed().as_nanos() as f64));
+    vm.set_state(&JS_EPOCH, Value::from_f64(EPOCH.elapsed_ns() as f64));
     host_type(vm)?;
     for (key, type_name) in [(&JS_TIMEOUT_TYPE, "Timeout"), (&JS_IMMEDIATE_TYPE, "Immediate")] {
         let ty = super::native_expando::new_type(
@@ -2631,7 +2704,7 @@ fn now(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
 }
 
 fn elapsed_ns(rt: &mut Rt) -> f64 {
-    EPOCH.elapsed().as_nanos() as f64 - vm_of(rt).state(&JS_EPOCH).as_f64()
+    EPOCH.elapsed_ns() as f64 - vm_of(rt).state(&JS_EPOCH).as_f64()
 }
 
 fn trace_nanoseconds(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
@@ -2744,7 +2817,7 @@ fn handle_refresh(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let Some(hv) = handle_host(rt, this) else {
         return Ok(this);
     };
-    let deadline = Instant::now() + delay_of(rt, this);
+    let deadline = EPOCH.now() + delay_of(rt, this);
     schedule_timer(vm_of(rt), hv, this, deadline)?;
     Ok(this)
 }
