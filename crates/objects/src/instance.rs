@@ -28,7 +28,7 @@ use gc::Tracer;
 
 use crate::error::{Exc, PyResult};
 use crate::int;
-use crate::layout::{Gc, HeapObject, fields_offset};
+use crate::layout::{Fields, Gc, HeapObject, fields_offset};
 use crate::names::Name;
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
@@ -519,6 +519,26 @@ fn instance_field(instance: Gc<Instance>, field: u32) -> Option<*mut Value> {
     }
     // SAFETY: the instance has `trailing_fields` fields after its inline slots.
     Some(unsafe { instance.fields_ptr().add(field as usize) })
+}
+
+/// The trailing fields of `obj` read off its header alone: an `Instance` whose `aux` word
+/// caches their count (every instance this module allocates), so neither the family's size
+/// entry nor the type's layout is consulted. `None` for any other value. A native type
+/// validates its receiver once with this and then reads and writes its state through the
+/// returned view.
+#[inline(always)]
+pub fn cached_fields(obj: Value) -> Option<Fields> {
+    let instance = Gc::<Instance>::downcast(obj)?;
+    let cached = (instance.header().aux() >> FIELDS_SHIFT) as usize;
+    if cached == 0 {
+        cold_path();
+        return None;
+    }
+    // SAFETY: `fields_ptr` is inside the live instance (never null), and a nonzero cached
+    // count is one more than the trailing fields it was allocated with.
+    Some(unsafe {
+        Fields::from_parts(instance.header_ptr(), NonNull::new_unchecked(instance.fields_ptr()), cached - 1)
+    })
 }
 
 /// Trailing field `field` of `obj` (§4.4); `UNBOUND` when unset or absent. Safe on any value.

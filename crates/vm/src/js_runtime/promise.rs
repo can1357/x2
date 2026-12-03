@@ -20,8 +20,12 @@
 //! `Promise.prototype` (`then`, `catch`, `finally`), a per-interpreter proto dict looked up
 //! by [`js_lookup`].
 
-use abi::Value;
+use core::cell::Cell;
+use core::ptr::NonNull;
+
+use abi::{GcHeader, Value};
 use compiler::Intrinsic;
+use gc::Heap;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
@@ -54,8 +58,6 @@ pub static JS_AGGREGATE_ERROR_TYPE: TypeKey = TypeKey::new("js.AggregateError");
 pub static JS_PROMISE_PROTO_KEY: StateKey = StateKey::new("js.Promise.prototype");
 /// The original `Promise.prototype.then`, to tell a patched `then` from the native one.
 static JS_PROMISE_THEN_KEY: StateKey = StateKey::new("js.Promise.prototype.then");
-/// Packed keys version and entry index of the installed native `then`.
-static JS_PROMISE_THEN_ENTRY: StateKey = StateKey::new("js.Promise.prototype.then.entry");
 /// The types whose exact instances' `__await__` is native: the promise itself.
 static PROMISE_TYPES: [&TypeKey; 1] = [&JS_PROMISE_TYPE];
 
@@ -83,6 +85,46 @@ const UNHANDLED_LISTED: i64 = 1 << 3;
 const LOCKED: i64 = 1 << 4;
 /// A pending promise has additional subscribers in `P_CONTEXT`.
 const SPILLED: i64 = 1 << 5;
+
+/// Every bit a state word uses.
+const WORD_MASK: i64 = (SPILLED << 1) - 1;
+
+/// This interpreter's `Promise` as the promise operations need it, mirrored from the
+/// registries at installation so an operation compares against it instead of looking the
+/// type, the prototype and its `then` up again. Each mirrored object stays alive through
+/// its registry entry (`JS_PROMISE_TYPE`, `JS_PROMISE_PROTO_KEY`, `JS_PROMISE_THEN_KEY`),
+/// which only [`install`] writes, together with this.
+pub(crate) struct PromiseRealm {
+    /// The registered `Promise` type; `None` before the JS runtime is installed.
+    ty: Cell<Option<Gc<Type>>>,
+    /// `Promise.prototype` once [`record_then_entry`] found the native `then` in it.
+    proto: Cell<Option<Gc<Dict>>>,
+    /// The prototype's keys version at which entry `index` held the native `then`.
+    version: Cell<u32>,
+    index: Cell<u32>,
+    /// The original `Promise.prototype.then`.
+    then: Cell<Value>,
+}
+
+impl PromiseRealm {
+    /// The record of an interpreter without the JS runtime.
+    pub(crate) const fn new() -> Self {
+        Self {
+            ty: Cell::new(None),
+            proto: Cell::new(None),
+            version: Cell::new(0),
+            index: Cell::new(0),
+            then: Cell::new(Value::UNBOUND),
+        }
+    }
+}
+
+/// The promise record of the interpreter running `rt`.
+#[inline(always)]
+fn realm(rt: &Rt) -> &PromiseRealm {
+    // SAFETY: every runtime handed to the JS helpers is the `rt` of a live `VmThread`.
+    &unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_promise
+}
 
 /// The state of a promise.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -160,19 +202,25 @@ const fn small(value: i64) -> Value {
 // ---------------------------------------------------------------------------------------
 
 /// Whether `value` is a `Promise` (or an instance of a subclass).
+#[inline]
 pub fn is_promise(rt: &Rt, value: Value) -> bool {
-    is_js_instance(rt, value, &JS_PROMISE_TYPE)
+    value.is_obj()
+        && realm(rt).ty.get().is_some_and(|base| {
+            let ty = rt.type_of(value);
+            ty.as_ptr() == base.as_ptr() || mro::is_subtype(ty, base)
+        })
 }
 
 /// Whether `value` is an exact `Promise` (`constructor === Promise`).
-fn is_exact(rt: &Rt, value: Value) -> bool {
+#[inline]
+pub(super) fn is_exact(rt: &Rt, value: Value) -> bool {
     value.is_obj()
-        && type_rt(rt, &JS_PROMISE_TYPE).is_some_and(|ty| rt.type_of(value).as_ptr() == ty.as_ptr())
+        && realm(rt).ty.get().is_some_and(|ty| rt.type_of(value).as_ptr() == ty.as_ptr())
 }
 
 /// The version guarding an exact Promise's native prototype lookup at a named JS cache site.
 pub(crate) fn bare_promise_version(rt: &Rt, obj: Value) -> Option<u32> {
-    if !is_exact(rt, obj) || !instance::field(rt, obj, u32::from(P_DICT)).is_unbound() {
+    if !is_exact(rt, obj) || !field(rt, obj, P_DICT.into()).is_unbound() {
         return None;
     }
     let ty = rt.type_of(obj);
@@ -182,15 +230,19 @@ pub(crate) fn bare_promise_version(rt: &Rt, obj: Value) -> Option<u32> {
 
 /// Whether `ctor` is `%Promise%` itself.
 fn is_promise_ctor(rt: &Rt, ctor: Value) -> bool {
-    type_rt(rt, &JS_PROMISE_TYPE).is_some_and(|ty| ty.value(rt) == ctor)
+    realm(rt).ty.get().is_some_and(|ty| ty.value(rt) == ctor)
 }
 
 /// A new pending promise.
 ///
 /// # Errors
 /// Allocation failures; `SystemError` before the JS runtime is installed.
+#[inline]
 pub fn new_promise(vm: &mut VmThread) -> PyResult<Value> {
-    let ty = registered(&mut vm.rt, &JS_PROMISE_TYPE)?;
+    let ty = match realm(&vm.rt).ty.get() {
+        Some(ty) => ty,
+        None => registered(&mut vm.rt, &JS_PROMISE_TYPE)?,
+    };
     // An UNBOUND state word represents a pending promise with no flags.
     instance::new(&mut vm.rt, ty)
 }
@@ -219,7 +271,7 @@ pub fn result(rt: &Rt, p: Value) -> Value {
     if state(rt, p) == PromiseState::Pending {
         return Value::UNDEFINED;
     }
-    outcome_value(instance::field(rt, p, P_PAYLOAD))
+    outcome_value(field(rt, p, P_PAYLOAD))
 }
 
 #[inline]
@@ -294,11 +346,18 @@ pub(crate) fn resume_after(vm: &mut VmThread, p: Value, driver: Value) -> PyResu
 /// schedules one FIFO job, but doesn't need a fulfilled promise to hold it.
 pub(super) fn await_value(vm: &mut VmThread, value: Value, driver: Value) -> PyResult<()> {
     let u = Value::UNDEFINED;
-    if super::is_primitive(value) {
-        return deliver_await(vm, driver, true, value);
-    }
     if is_exact(&vm.rt, value) {
         return push(vm, value, ReactionKind::AwaitValue, driver, u, u);
+    }
+    await_other(vm, value, driver)
+}
+
+/// [`await_value`] of anything but an exact promise.
+#[inline(never)]
+fn await_other(vm: &mut VmThread, value: Value, driver: Value) -> PyResult<()> {
+    let u = Value::UNDEFINED;
+    if super::is_primitive(value) {
+        return deliver_await(vm, driver, true, value);
     }
     if !asyncfn::is_python_awaitable(vm, value)
         && (is_promise(&vm.rt, value) || coro::native_send(vm, value).is_none())
@@ -364,17 +423,17 @@ pub(super) fn stack_awaiter(rt: &Rt, p: Value) -> Option<Value> {
 
 /// Records the coroutine or iterator driver promise `p` drives (`UNBOUND` clears it).
 pub(crate) fn set_driven(rt: &Rt, p: Value, coro: Value) {
-    instance::set_field(rt, p, P_CORO, coro);
+    set_field(rt, p, P_CORO, coro);
 }
 
 /// The coroutine or iterator driver promise `p` drives; `UNBOUND` when none.
 pub(crate) fn driven(rt: &Rt, p: Value) -> Value {
-    instance::field(rt, p, P_CORO)
+    field(rt, p, P_CORO)
 }
 
 /// Forgets the coroutine driver promise `p` drove.
 pub(crate) fn clear_driven(rt: &Rt, p: Value) {
-    instance::set_field(rt, p, P_CORO, Value::UNBOUND);
+    set_field(rt, p, P_CORO, Value::UNBOUND);
 }
 
 /// The exception to raise for a rejection reason: an exception instance itself, anything
@@ -520,6 +579,92 @@ fn bits(rt: &Rt, p: Value) -> i64 {
     state_word(instance::field(rt, p, P_STATE))
 }
 
+/// The trailing fields of a promise, validated once per operation: those of an object
+/// allocated with at least a promise's fields, which every promise (exact or of a
+/// subclass) is. Two words, so it travels in registers.
+#[derive(Clone, Copy)]
+struct View {
+    owner: NonNull<GcHeader>,
+    slots: NonNull<Value>,
+}
+
+impl View {
+    /// The view of an instance whose header caches its field count, as every promise's does.
+    #[inline(always)]
+    fn of(p: Value) -> Option<Self> {
+        let fields = instance::cached_fields(p)?;
+        (fields.len() >= PROMISE_FIELDS as usize)
+            .then(|| Self { owner: fields.owner(), slots: fields.as_ptr() })
+    }
+
+    /// Field `index`, one of the `P_*` constants.
+    #[inline(always)]
+    fn get(self, index: usize) -> Value {
+        assert!(index < PROMISE_FIELDS as usize);
+        // SAFETY: the view covers `PROMISE_FIELDS` fields of a live object.
+        unsafe { self.slots.add(index).read() }
+    }
+
+    /// Stores `value` into field `index` behind the barrier.
+    #[inline(always)]
+    fn set(self, rt: &Rt, index: usize, value: Value) {
+        if value.is_heap() {
+            rt.barrier_object(self.owner);
+        }
+        // SAFETY: the barrier ran (G3).
+        unsafe { self.put(index, value) };
+    }
+
+    /// Stores `value` into field `index`.
+    ///
+    /// # Safety
+    /// `value` is an immediate, the owner's barrier ran, or [`Self::watched`] answered
+    /// false with no allocation or safepoint since.
+    #[inline(always)]
+    unsafe fn put(self, index: usize, value: Value) {
+        assert!(index < PROMISE_FIELDS as usize);
+        // SAFETY: the view covers `PROMISE_FIELDS` fields of a live object.
+        unsafe { self.slots.add(index).write(value) };
+    }
+
+    /// Whether a store of a heap value must take the barrier's slow path.
+    #[inline(always)]
+    fn watched(self) -> bool {
+        // SAFETY: the owner is a live object.
+        unsafe { Heap::needs_barrier(self.owner) }
+    }
+}
+
+/// Field `index` of promise `p`; as [`instance::field`] for any other value.
+#[inline]
+fn field(rt: &Rt, p: Value, index: u32) -> Value {
+    match View::of(p) {
+        Some(fields) => fields.get(index as usize),
+        None => foreign_field(rt, p, index),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn foreign_field(rt: &Rt, p: Value, index: u32) -> Value {
+    instance::field(rt, p, index)
+}
+
+/// Stores into field `index` of promise `p`; as [`instance::set_field`] for any other value.
+#[inline]
+fn set_field(rt: &Rt, p: Value, index: u32, value: Value) {
+    match View::of(p) {
+        Some(fields) => fields.set(rt, index as usize, value),
+        None => foreign_set_field(rt, p, index, value),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn foreign_set_field(rt: &Rt, p: Value, index: u32, value: Value) {
+    instance::set_field(rt, p, index, value);
+}
+
 #[inline]
 fn state_word(word: Value) -> i64 {
     if word.is_int() { word.as_int() } else { 0 }
@@ -610,6 +755,31 @@ fn enqueue_reaction(vm: &mut VmThread, entry: [Value; 5], to: PromiseState, valu
 
 /// Stores a reaction on a pending promise, or enqueues its job on a settled one.
 fn push(vm: &mut VmThread, p: Value, kind: ReactionKind, a: Value, b: Value, c: Value) -> PyResult<()> {
+    if let Some(fields) = View::of(p) {
+        let word = state_word(fields.get(P_STATE as usize));
+        // Pending with the inline reaction free, in an object whose stores need no barrier
+        // call: nothing below allocates or reaches a safepoint.
+        if word & STATE_MASK == 0 && fields.get(P_PAYLOAD as usize).is_unbound() && !fields.watched() {
+            let frame = host::async_frame(vm);
+            // SAFETY: the owner was not watched just above.
+            unsafe {
+                fields.put(P_R0_A as usize, a);
+                fields.put(P_R0_B as usize, b);
+                fields.put(P_R0_C as usize, c);
+                fields.put(P_CONTEXT as usize, frame);
+                fields.put(P_PAYLOAD as usize, small(kind as i64));
+                fields.put(P_STATE as usize, small((word | HANDLED) & WORD_MASK));
+            }
+            return Ok(());
+        }
+    }
+    push_any(vm, p, kind, a, b, c)
+}
+
+/// [`push`] in general: a settled promise (enqueues the job), one past its inline reaction
+/// (spills) or a remembered one.
+#[inline(never)]
+fn push_any(vm: &mut VmThread, p: Value, kind: ReactionKind, a: Value, b: Value, c: Value) -> PyResult<()> {
     let fields = reaction_fields(&mut vm.rt, p)?;
     let word = state_word(fields.get(P_STATE as usize));
     if word & HANDLED == 0 {
@@ -694,14 +864,23 @@ fn enqueue_thenable(vm: &mut VmThread, p: Value, thenable: Value, then: Value) -
 
 /// Whether `value` is an exact promise whose `then` is the native one (no own `then`, the
 /// prototype's unpatched): its adoption skips calling `then`.
+#[inline]
 fn fast_then(vm: &mut VmThread, value: Value) -> PyResult<bool> {
     if !is_exact(&vm.rt, value) {
         return Ok(false);
     }
-    let own = instance::field(&vm.rt, value, u32::from(P_DICT));
+    let own = field(&vm.rt, value, P_DICT.into());
     if own.is_unbound() && pristine_then(vm) {
         return Ok(true);
     }
+    unpatched_then(vm, own)
+}
+
+/// [`fast_then`] of an exact promise with expandos `own` or a prototype that changed since
+/// installation: the lookups decide.
+#[cold]
+#[inline(never)]
+fn unpatched_then(vm: &mut VmThread, own: Value) -> PyResult<bool> {
     let key = name(&mut vm.rt, "then")?;
     if let Some(own) = Gc::<Dict>::downcast(own)
         && dict::lookup(&mut vm.rt, own, key)?.is_some()
@@ -721,40 +900,32 @@ pub(super) fn record_then_entry(vm: &mut VmThread) -> PyResult<()> {
         .expect("installed Promise.prototype");
     let then = vm.state(&JS_PROMISE_THEN_KEY);
     let key = name(&mut vm.rt, "then")?;
-    let entry = Gc::exact(key)
-        .and_then(|key| dict::str_entry_index(proto, key))
-        .and_then(|index| {
-            let version = dict::keys_version(&mut vm.rt, proto);
-            if version == 0 {
-                return None;
-            }
-            // SAFETY: `index` was resolved against the current layout, without mutation.
-            if unsafe { dict::value_at(proto, index) } != then {
-                return None;
-            }
-            Value::int((i64::from(version) << 32) | i64::from(index))
-        })
-        .unwrap_or(Value::UNBOUND);
-    vm.set_state(&JS_PROMISE_THEN_ENTRY, entry);
+    let Some(index) = Gc::exact(key).and_then(|key| dict::str_entry_index(proto, key)) else {
+        return Ok(());
+    };
+    let version = dict::keys_version(&mut vm.rt, proto);
+    // SAFETY: `index` was resolved against the current layout, without mutation.
+    if version == 0 || unsafe { dict::value_at(proto, index) } != then {
+        return Ok(());
+    }
+    let realm = realm(&vm.rt);
+    realm.version.set(version);
+    realm.index.set(index);
+    realm.then.set(then);
+    realm.proto.set(Some(proto));
     Ok(())
 }
 
 /// Checks the original `then` entry without hashing, calling accessors, or allocating.
 #[inline]
 pub(super) fn pristine_then(vm: &VmThread) -> bool {
-    let entry = vm.state(&JS_PROMISE_THEN_ENTRY);
-    if !entry.is_int() {
-        return false;
-    }
-    let entry = entry.as_int() as u64;
-    let Some(proto) = Gc::<Dict>::exact(vm.state(&JS_PROMISE_PROTO_KEY)) else {
+    let realm = &vm.interpreter().js_promise;
+    let Some(proto) = realm.proto.get() else {
         return false;
     };
-    if proto.keys_version.get() != (entry >> 32) as u32 {
-        return false;
-    }
-    // SAFETY: the recorded version is nonzero and still matches, so the entry is live.
-    unsafe { dict::value_at(proto, entry as u32) == vm.state(&JS_PROMISE_THEN_KEY) }
+    proto.keys_version.get() == realm.version.get()
+        // SAFETY: the recorded version is nonzero and still matches, so the entry is live.
+        && unsafe { dict::value_at(proto, realm.index.get()) } == realm.then.get()
 }
 
 /// `Get(value, "then")`.
@@ -1156,6 +1327,10 @@ pub(crate) fn install(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
         &[],
     )?;
     vm.register_type(&JS_PROMISE_TYPE, ty);
+    // A repeated installation keeps the earlier type and replaces the prototype.
+    let realm = &vm.interpreter().js_promise;
+    realm.ty.set(vm.registered_type(&JS_PROMISE_TYPE));
+    realm.proto.set(None);
     let rt = &mut vm.rt;
     let proto = dict::new(rt)?;
     let storage = Gc::<Dict>::exact(proto).expect("fresh dict");
@@ -1394,7 +1569,17 @@ fn proto_then(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 /// `this` of `catch`/`finally`: promises and Python awaitables as for `then`, other objects
 /// as generic thenables.
+#[inline]
 fn generic_this(vm: &mut VmThread, this: Value, method: &str) -> PyResult<Value> {
+    if is_exact(&vm.rt, this) {
+        return Ok(this);
+    }
+    foreign_this(vm, this, method)
+}
+
+/// [`generic_this`] of anything but an exact promise.
+#[inline(never)]
+fn foreign_this(vm: &mut VmThread, this: Value, method: &str) -> PyResult<Value> {
     if !is_promise(&vm.rt, this) && !asyncfn::is_python_awaitable(vm, this) && is_object(this) {
         return Ok(this);
     }

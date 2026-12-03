@@ -84,7 +84,7 @@ mod array_intrinsics;
 mod ops_helpers;
 mod private;
 mod promise;
-pub(crate) use promise::{JS_PROMISE_PROTO_KEY, bare_promise_version};
+pub(crate) use promise::{JS_PROMISE_PROTO_KEY, PromiseRealm, bare_promise_version};
 mod properties;
 pub(crate) mod proxy;
 mod type_checks;

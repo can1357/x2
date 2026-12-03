@@ -448,6 +448,15 @@ impl Fields {
         Self { owner, start, len }
     }
 
+    /// `len` fields of `owner` starting at `start`.
+    ///
+    /// # Safety
+    /// `owner` is live and `start` addresses its `len` trailing fields.
+    #[inline(always)]
+    pub(crate) const unsafe fn from_parts(owner: NonNull<GcHeader>, start: NonNull<Value>, len: usize) -> Self {
+        Self { owner, start, len }
+    }
+
     /// Number of fields.
     #[inline(always)]
     pub const fn len(self) -> usize {
@@ -489,6 +498,12 @@ impl Fields {
     #[inline(always)]
     pub const fn owner(self) -> NonNull<GcHeader> {
         self.owner
+    }
+
+    /// Field 0; the others follow it.
+    #[inline(always)]
+    pub const fn as_ptr(self) -> NonNull<Value> {
+        self.start
     }
 }
 
