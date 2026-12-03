@@ -248,6 +248,10 @@ pub struct Binding<'p> {
     /// `switch` case), the end of that statement: closures made after it see the value.
     /// 0 otherwise.
     pub init_end: u32,
+    /// For a `let` or `const` of a declaration statement in a block or body (not a loop
+    /// head or a `switch` case), the end of its declarator while no reference precedes that
+    /// end: no code can then find the binding uninitialized. 0 otherwise.
+    pub settled_end: u32,
     /// Whether it lives in the module namespace (`LOAD_GLOBAL`/`STORE_GLOBAL`).
     pub global: bool,
     /// Extra module globals every store to it also writes (`export { a as b }`).
@@ -303,7 +307,9 @@ pub struct FuncScope {
     /// in an arrow also lists the bindings its field initializers declare, so their cells
     /// exist before the arrow captures them.
     pub body_bindings: Vec<BindingId>,
-    /// Every binding with a frame slot, in slot order starting at `base()`.
+    /// The binding naming each frame slot, in slot order starting at `base()`. Block
+    /// bindings nothing can find uninitialized share the slots after the dedicated ones
+    /// with those of disjoint blocks; such a slot lists the first binding it holds.
     pub slots: Vec<BindingId>,
     /// Fixed slots that hold cells.
     pub captured_locals: usize,
@@ -792,6 +798,11 @@ struct Analyzer<'p> {
     writes: Vec<(FuncId, Cow<'p, str>)>,
     /// Hoisting the declarations of a `switch`'s cases.
     hoisting_cases: bool,
+    /// Binding the names of a declaration: its pattern's identifiers are not references.
+    declaring: bool,
+    /// The block enclosing each block scope in the same function, `None` directly in the
+    /// function's top scope.
+    block_parents: FastMap<BlockKey, Option<BlockKey>>,
     error: Option<CompileError>,
     /// The exported member names of every block of each namespace binding: a block reads
     /// and writes the other blocks' exports as properties of the namespace object.
@@ -849,6 +860,8 @@ impl<'p> Analyzer<'p> {
             deferred_const_uses,
             writes: Vec::new(),
             hoisting_cases: false,
+            declaring: false,
+            block_parents: FastMap::default(),
             error: None,
             ns_exports: FastMap::default(),
             enum_members: FastMap::default(),
@@ -901,6 +914,20 @@ impl<'p> Analyzer<'p> {
     }
 
     fn push_frame(&mut self, key: FrameKey, export: ExportTarget) {
+        if let FrameKey::Block(block) = key {
+            let mut parent = None;
+            for frame in self.frames.iter().rev() {
+                match frame.key {
+                    FrameKey::Block(outer) if frame.func == self.func => {
+                        parent = Some(outer);
+                        break;
+                    }
+                    FrameKey::Block(_) | FrameKey::Func(_) => break,
+                    FrameKey::None => {}
+                }
+            }
+            self.block_parents.entry(block).or_insert(parent);
+        }
         self.frames.push(Frame {
             func: self.func,
             key,
@@ -1014,6 +1041,7 @@ impl<'p> Analyzer<'p> {
             lazy_cell: false,
             by_value: false,
             init_end: 0,
+            settled_end: 0,
             global: false,
             mirrors: Vec::new(),
             ns_mirror: None,
@@ -1136,8 +1164,19 @@ impl<'p> Analyzer<'p> {
         visit_pattern_names(pat, &mut |name| self.note_write(Cow::Borrowed(name)));
     }
 
+    /// Notes a reference at `start` that can run before `binding`'s declaration finishes.
+    fn note_reference(&mut self, binding: BindingId, start: u32) {
+        let entry = &mut self.t.bindings[binding];
+        if start < entry.settled_end {
+            entry.settled_end = 0;
+        }
+    }
+
     fn resolve(&mut self, name: &str, start: u32) {
         if let Some(binding) = self.lookup_reference(name) {
+            if !self.declaring {
+                self.note_reference(binding, start);
+            }
             self.t.refs.insert(start, binding);
             let entry = &self.t.bindings[binding];
             if entry.global && entry.kind.is_read_only() && entry.owner != self.func {
@@ -1428,16 +1467,21 @@ impl<'p> Analyzer<'p> {
     fn hoist_lexical_stmt(&mut self, stmt: &'p Stmt<'p>, exported: bool) {
         match stmt {
             Stmt::VarDecl { kind, decls, span } if *kind != VarKind::Var => {
+                let var_kind = *kind;
                 let kind = if kind.is_const() {
                     BindKind::Const
                 } else {
                     BindKind::Let
                 };
                 let init_end = if kind == BindKind::Const && !self.hoisting_cases { span.end } else { 0 };
+                let plain = matches!(var_kind, VarKind::Let | VarKind::Const) && !self.hoisting_cases;
                 for decl in *decls {
+                    let settled_end = if plain { decl.span.end } else { 0 };
                     visit_pattern_names(&decl.pat, &mut |name| {
                         let binding = self.declare(name, kind, exported);
-                        self.t.bindings[binding].init_end = init_end;
+                        let entry = &mut self.t.bindings[binding];
+                        entry.init_end = init_end;
+                        entry.settled_end = settled_end;
                     });
                 }
             }
@@ -2142,8 +2186,18 @@ impl<'p> Analyzer<'p> {
             if let Some(init) = &decl.init {
                 self.expr(init);
             }
+            let declaring = std::mem::replace(&mut self.declaring, true);
             self.pattern(&decl.pat);
+            self.declaring = declaring;
         }
+    }
+
+    /// An expression inside a pattern (a default or a computed key): its identifiers are
+    /// references even while the pattern declares names.
+    fn pattern_expr(&mut self, expr: &'p Expr<'p>) {
+        let declaring = std::mem::take(&mut self.declaring);
+        self.expr(expr);
+        self.declaring = declaring;
     }
 
     #[allow(
@@ -2526,7 +2580,7 @@ impl<'p> Analyzer<'p> {
                     match elem {
                         ArrayPatElem::Elem { pat, default } => {
                             if let Some(default) = default {
-                                self.expr(default);
+                                self.pattern_expr(default);
                             }
                             self.pattern(pat);
                         }
@@ -2537,10 +2591,10 @@ impl<'p> Analyzer<'p> {
             Pattern::Object { props, rest, .. } => {
                 for prop in *props {
                     if let PropKey::Computed(key) = &prop.key {
-                        self.expr(key);
+                        self.pattern_expr(key);
                     }
                     if let Some(default) = &prop.default {
-                        self.expr(default);
+                        self.pattern_expr(default);
                     }
                     self.pattern(&prop.value);
                 }
@@ -2650,6 +2704,7 @@ impl<'p> Analyzer<'p> {
             }
             Expr::Ident(name, span) => {
                 if let Some(binding) = self.lookup_reference(name) {
+                    self.note_reference(binding, span.start);
                     self.t.refs.insert(span.start, binding);
                     if self.t.module_constants.contains_key(&binding) {
                         self.deferred_const_uses.push((span.start, self.func, binding));
@@ -2873,15 +2928,8 @@ impl<'p> Analyzer<'p> {
     ///   directly in its owner that capture it, all start after its declaration and none is a
     ///   hoisted function declaration: each is made after the value is there.
     fn settle_by_value(&mut self) {
+        let dynamic = self.dynamic_funcs();
         let funcs = &self.t.funcs;
-        let mut dynamic = vec![false; funcs.len()];
-        for (id, scope) in funcs.iter().enumerate() {
-            let mut current = scope.keep_all_locals.then_some(id);
-            while let Some(func) = current.filter(|&func| !dynamic[func]) {
-                dynamic[func] = true;
-                current = funcs[func].parent;
-            }
-        }
         let eligible = |binding: &Binding<'p>| {
             binding.capture.is_some()
                 && !binding.lazy_cell
@@ -2931,6 +2979,51 @@ impl<'p> Analyzer<'p> {
         }
     }
 
+
+    /// The functions with code that inspects locals dynamically anywhere in them.
+    fn dynamic_funcs(&self) -> Vec<bool> {
+        let funcs = &self.t.funcs;
+        let mut dynamic = vec![false; funcs.len()];
+        for (id, scope) in funcs.iter().enumerate() {
+            let mut current = scope.keep_all_locals.then_some(id);
+            while let Some(func) = current.filter(|&func| !dynamic[func]) {
+                dynamic[func] = true;
+                current = funcs[func].parent;
+            }
+        }
+        dynamic
+    }
+
+    /// The block and position in it of every binding that shares its slot: a `let` or
+    /// `const` nothing can find uninitialized ([`Binding::settled_end`]) that lives in a
+    /// plain register of a function without dynamic access to its locals. With them, how
+    /// many each block holds.
+    fn shared_bindings(&self) -> (Vec<Option<(BlockKey, u32)>>, FastMap<BlockKey, u32>) {
+        let dynamic = self.dynamic_funcs();
+        let mut shared = vec![None; self.t.bindings.len()];
+        let mut counts = FastMap::default();
+        for (&key, bindings) in &self.t.blocks {
+            let mut count = 0;
+            for &id in bindings {
+                let binding = &self.t.bindings[id];
+                if binding.slot == u32::MAX
+                    && binding.settled_end != 0
+                    && !dynamic[binding.owner]
+                    && (binding.capture.is_none() || binding.by_value)
+                    && !binding.global
+                    && binding.ns_mirror.is_none()
+                    && binding.mirrors.is_empty()
+                {
+                    shared[id] = Some((key, count));
+                    count += 1;
+                }
+            }
+            if count != 0 {
+                counts.insert(key, count);
+            }
+        }
+        (shared, counts)
+    }
 
     fn finish(mut self) -> ScopeTable<'p> {
         // A cell required by an early closure stays observable through Python's
@@ -3010,8 +3103,9 @@ impl<'p> Analyzer<'p> {
                 self.t.bindings[id].slot = base + index as u32;
             }
         }
+        let (shared, counts) = self.shared_bindings();
         for (id, binding) in self.t.bindings.iter_mut().enumerate() {
-            if binding.slot != u32::MAX {
+            if binding.slot != u32::MAX || shared[id].is_some() {
                 continue;
             }
             if binding.global || binding.ns_mirror.is_some() {
@@ -3021,6 +3115,27 @@ impl<'p> Analyzer<'p> {
             let scope = &mut self.t.funcs[binding.owner];
             binding.slot = scope.base() + scope.slots.len() as u32;
             scope.slots.push(id);
+        }
+        // Shared slots follow the dedicated ones. A block starts where the blocks around it
+        // end, so only bindings of nested blocks hold slots at the same time; codegen clears
+        // a block's registers on every way out of it (`Cx::lexical_scope`).
+        let dedicated: Vec<usize> = self.t.funcs.iter().map(|scope| scope.slots.len()).collect();
+        for (id, place) in shared.into_iter().enumerate() {
+            let Some((key, position)) = place else { continue };
+            let mut start = position;
+            let mut outer = self.block_parents.get(&key).copied().flatten();
+            while let Some(block) = outer {
+                start += counts.get(&block).copied().unwrap_or(0);
+                outer = self.block_parents.get(&block).copied().flatten();
+            }
+            let binding = &mut self.t.bindings[id];
+            let scope = &mut self.t.funcs[binding.owner];
+            let index = dedicated[binding.owner] + start as usize;
+            // Enclosing blocks and earlier names of this one were declared first.
+            if scope.slots.len() <= index {
+                scope.slots.resize(index + 1, id);
+            }
+            binding.slot = scope.base() + index as u32;
         }
         for (start, head) in self.per_iter.drain(..) {
             let captured: Vec<BindingId> = head

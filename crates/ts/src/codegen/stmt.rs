@@ -1905,6 +1905,26 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_blocks_share_slots_for_settled_bindings() {
+        let root = crate::compile(
+            "function f(n) {
+                if (n) { const a = n; const b = a; n = b; }
+                else { const c = n; { const d = c; n = d; } }
+                { n = early; let early = 1; }
+                { const kept = n; return () => kept + late; let late = 2; }
+             }",
+            "shared.js",
+            Mode::Module,
+            crate::Dialect::JavaScript,
+        ).expect("blocks compile");
+        let f = find(&root, "f");
+        let names: Vec<_> = f.slot_names.iter().map(|&id| f.name(id)).collect();
+        // A name read before its declaration can raise, so its slot stays its own; a cell
+        // does too. `c` and `kept` take `a`'s slot, `d` takes `b`'s.
+        assert_eq!(names, ["n", "early", "late", "a", "b"]);
+    }
+
+    #[test]
     fn captured_slots_follow_the_resumable_call_prefix() {
         let root = crate::compile(
             "async function f(a, ...rest) {
