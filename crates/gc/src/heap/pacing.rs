@@ -32,6 +32,9 @@ const SURVIVING_TARGET: Duration = Duration::from_millis(24);
 /// How far past `max_budget_bytes` the budget may grow while minors keep most of what they
 /// examine ([`Nursery::limit`]).
 const SURVIVING_BUDGET_FACTOR: usize = 4;
+/// Promoted bytes below which a major neither confirms nor refutes premature promotion
+/// ([`Nursery::after_major`]).
+const PREMATURE_FLOOR: usize = 4 << 20;
 /// Age fieldless arena survivors only when they are common: the 256K string ring kept
 /// 46–70% of candidates alive, but the 1K ring kept less than 1%, too few to replay owners.
 const AGING_SURVIVAL_DIVISOR: usize = 8;
@@ -49,6 +52,10 @@ pub(super) struct Nursery {
     /// examined: the budget may then pass the ceiling ([`Self::limit`]).
     surviving: bool,
     promoted_since_major: usize,
+    /// Bytes the minors promoted that the next major found dead again, as the latest
+    /// majors measured them: a burst this long would have died young in a nursery that
+    /// much larger ([`Self::limit`]).
+    premature: usize,
     /// Young bytes the automatic minors since the last major examined.
     examined_since_major: usize,
     fieldless_survivors: usize,
@@ -69,6 +76,7 @@ impl Nursery {
             live: 0,
             surviving: false,
             promoted_since_major: 0,
+            premature: 0,
             examined_since_major: 0,
             fieldless_survivors: 0,
             age_leaves: false,
@@ -161,7 +169,14 @@ impl Nursery {
             // after the burst took four minors promoting 585k objects, one promoting 358k
             // with the budget held to 64 MiB, and none at the live heap's size.
             self.surviving = true;
-            self.grow();
+            if self.premature == 0 {
+                self.grow();
+            } else {
+                // Majors found such survivors dead: doubling would promote the rest of
+                // the burst piecemeal, so the budget goes to what holds it at once.
+                self.bytes = self.bytes.max(self.limit()).min(self.pause_ceiling);
+                self.streak = 0;
+            }
             return;
         }
         // Every minor pays its root scan and sweep whatever survives: fewer scans.
@@ -171,13 +186,33 @@ impl Nursery {
         }
     }
 
-    /// Train on old deaths, not deaths among allocations made during marking. Holding
-    /// onto one more nursery can prevent promotion of the objects the major just freed.
-    pub(super) fn after_major(&mut self, sample: Option<&Census>) {
+    /// Trains on the old deaths a major found, not deaths among allocations made during
+    /// marking. Holding onto one more nursery can prevent promotion of the objects the
+    /// major just freed.
+    ///
+    /// Every major, `automatic` or explicit, measures premature promotion: when at least
+    /// half of the bytes the minors promoted since the previous major are dead already
+    /// (in old bytes freed), the minors promoted garbage, and the largest such amount is
+    /// remembered; a major that finds most of them live halves it. One after fewer than
+    /// [`PREMATURE_FLOOR`] promoted bytes says nothing, and a smaller amount does not
+    /// replace a larger: a nursery that holds the burst promotes little or none of it. An explicit major also refreshes the live size (the sizes
+    /// below train on automatic cycles only: an explicit collection runs wherever the
+    /// program asks, not where the limit put it).
+    pub(super) fn after_major(&mut self, census: &Census, automatic: bool) {
         let promoted = core::mem::take(&mut self.promoted_since_major);
         self.examined_since_major = 0;
-        let Some(census) = sample else { return };
         let freed = census.freed_old_bytes;
+        if promoted >= PREMATURE_FLOOR {
+            self.premature = if freed >= promoted.div_ceil(2) {
+                self.premature.max(promoted.min(freed))
+            } else {
+                self.premature / 2
+            };
+        }
+        if !automatic {
+            self.live = census.bytes;
+            return;
+        }
         // Raise the small-heap ceiling only after the collector has exhausted it and
         // measured at least that much churn. A small nursery or a long-lived graph
         // that just died is not itself a reason to raise the limit.
@@ -207,14 +242,18 @@ impl Nursery {
 
     /// The largest budget growth may reach: the ceiling, or while minors keep most of what
     /// they examine the live heap's size (JSC's eden for a small heap is as large, and a
-    /// burst of retained objects no larger than that is then never marked young), within
+    /// burst of retained objects no larger than that is then never marked young) plus the
+    /// premature promotions the latest majors measured, less what the minors promoted
+    /// since the last major (that part of the burst is old already, so old and young
+    /// bytes together stay within twice the live size plus the measure), within
     /// [`SURVIVING_BUDGET_FACTOR`] times the maximum. Such a nursery holds mostly live
     /// objects, so it adds less garbage to the peak than a quarter of the live heap that
     /// mostly dies. Twice the live heap cost binary_trees 1.7% of its instructions.
     fn limit(&self) -> usize {
         if self.surviving {
             let reach = self.maximum.saturating_mul(SURVIVING_BUDGET_FACTOR);
-            self.ceiling.max(self.live.min(reach))
+            let burst = self.premature.saturating_sub(self.promoted_since_major);
+            self.ceiling.max(self.live.saturating_add(burst).min(reach))
         } else {
             self.ceiling
         }
@@ -274,11 +313,11 @@ mod tests {
     }
 
     fn major_sample(nursery: &mut Nursery, freed: usize) {
-        nursery.after_major(Some(&Census {
+        nursery.after_major(&Census {
             bytes: DEFAULT_MAX_BUDGET * 4,
             freed_old_bytes: freed,
             ..Census::default()
-        }));
+        }, true);
     }
 
     #[test]
@@ -291,15 +330,15 @@ mod tests {
             ..Census::default()
         };
         nursery.note_promotions(2 * cap);
-        nursery.after_major(Some(&census));
+        nursery.after_major(&census, true);
         nursery.grow();
         nursery.grow();
         nursery.grow();
         assert_eq!(nursery.bytes, cap, "a small nursery earns no credit");
         nursery.note_promotions(2 * cap);
-        nursery.after_major(Some(&census));
+        nursery.after_major(&census, true);
         assert_eq!(nursery.bytes, 2 * cap);
-        nursery.after_major(Some(&census));
+        nursery.after_major(&census, true);
         assert_eq!(nursery.bytes, cap, "old deaths alone do not justify growth");
     }
 
@@ -311,6 +350,47 @@ mod tests {
             freed_bytes: freed,
             ..Census::default()
         }, super::Duration::ZERO);
+    }
+
+    /// A burst that minors promote and the next major finds dead should have died young.
+    #[test]
+    fn majors_that_free_what_minors_promoted_let_a_surviving_nursery_hold_the_burst() {
+        const MB: usize = 1 << 20;
+        let live = 48 * MB;
+        let major = |nursery: &mut Nursery, promoted: usize, freed: usize| {
+            nursery.note_promotions(promoted);
+            nursery.after_major(&Census {
+                bytes: live,
+                freed_old_bytes: freed,
+                ..Census::default()
+            }, false);
+        };
+        // The budget after a minor that frees most, then one that keeps most.
+        let burst_budget = |nursery: &mut Nursery, promoted: usize| {
+            sample(nursery, 0, 0, 4 * MB);
+            nursery.note_promotions(promoted);
+            nursery.after_minor(&Census {
+                promoted_bytes: 3 * MB,
+                freed_bytes: MB,
+                ..Census::default()
+            }, super::Duration::ZERO);
+            nursery.bytes
+        };
+        let mut nursery = Nursery::new(DEFAULT_BUDGET, DEFAULT_MAX_BUDGET);
+        major(&mut nursery, 0, 0);
+        assert_eq!(burst_budget(&mut nursery, 3 * MB), 2 * DEFAULT_BUDGET, "doubles");
+
+        major(&mut nursery, 40 * MB, 40 * MB);
+        assert_eq!(burst_budget(&mut nursery, 10 * MB), live + 30 * MB, "the rest of the burst");
+        // The 10 MB that burst promoted died too: less than the measure, which stays.
+        major(&mut nursery, 0, 10 * MB);
+        assert_eq!(burst_budget(&mut nursery, 0), live + 40 * MB, "a held burst promotes less");
+        major(&mut nursery, MB, 0);
+        assert_eq!(burst_budget(&mut nursery, 0), live + 40 * MB, "few promotions say nothing");
+        major(&mut nursery, 40 * MB, MB);
+        assert_eq!(burst_budget(&mut nursery, 0), live + 20 * MB, "the promotions stayed live");
+        major(&mut nursery, 400 * MB, 400 * MB);
+        assert_eq!(burst_budget(&mut nursery, 0), 4 * DEFAULT_MAX_BUDGET, "within the reach");
     }
 
     #[test]
@@ -403,7 +483,7 @@ mod tests {
         major_sample(&mut nursery, DEFAULT_BUDGET);
         assert_eq!(nursery.bytes, DEFAULT_BUDGET, "too few promotions");
         nursery.note_promotions(DEFAULT_BUDGET);
-        nursery.after_major(None);
+        nursery.after_major(&Census::default(), false);
         major_sample(&mut nursery, DEFAULT_BUDGET);
         assert_eq!(
             nursery.bytes, DEFAULT_BUDGET,

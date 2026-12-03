@@ -1281,7 +1281,7 @@ impl Heap {
         remembered.clear();
         *self.remembered.get_mut() = remembered;
         let census = self.sweep(Scope::Full);
-        self.nursery.after_major(sample.then_some(&census));
+        self.nursery.after_major(&census, sample);
         let old = self.stats.live_bytes - self.rescued.1;
         let productive =
             census.freed_old_bytes != 0 && census.freed_old_bytes >= old.div_ceil(8);

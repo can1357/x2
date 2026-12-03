@@ -440,6 +440,20 @@ budget may pass the ceiling, up to the live bytes the last automatic major left 
 past four times `max_budget_bytes`): the survivors are marked once whatever the budget, the ones that die
 before a later minor are then never marked, and a nursery that mostly survives adds little
 garbage to the peak. The first sample that frees half returns the budget to the ceiling.
+Every major, automatic or explicit, measures premature promotion: when at least half of the
+bytes the minors promoted since the previous major are dead already (at least 4 MiB
+promoted), the largest such amount is remembered, and a major that finds most of them live
+halves it. While a measure stands, a sample that keeps more than half takes the budget at
+once to the live bytes plus the measure, less what the minors promoted since the last major
+(old and young bytes together stay within twice the live size plus the measure), and an
+explicit major refreshes the live size. pi's fan-out with a handler holds 57 MiB of pending
+updates on a 51 MiB heap and collects explicitly between batches: with doubling alone a
+batch that started at a 26 MiB budget promoted the burst in two minors (49 MiB) and one at
+54 MiB in one (38 MiB), both past the major limit, so a major started inside the burst
+(100 MiB marked, 0.1 MiB freed) and reset the ceiling for the next batch, and runs either
+stayed in that cycle or never entered it. With the measure the second minor falls after the
+burst: every run settles within three batches on one burst minor (16 or 26 MiB promoted)
+and no major.
 On pi's event fan-out (50k pending async calls that settle after the burst) four minors
 promoting 585k objects became one promoting about 358k with the budget held to
 `max_budget_bytes` and none past it (JSC collects nothing in that burst either: 72 MiB over
