@@ -660,6 +660,10 @@ pub fn share_accessors(rt: &mut Rt, dict: Gc<Dict>, slots: &[usize], info: Value
         }
         mask[slot / 64] |= 1 << (slot % 64);
     }
+    if mask[1..] != [0; 3] {
+        // The form's bit set covers its first 64 entries (`accessor_entry`).
+        return Ok(false);
+    }
     let key = (plain.as_ptr().addr(), mask);
     let known = rt.shared.get().literal_shapes.accessors.get(&key).map(|&(_, twin)| twin);
     let twin = if let Some(twin) = known {
@@ -919,20 +923,13 @@ fn accessor_twin(
 }
 
 /// Whether entry `index` of the accessor form `owner` is an accessor: every key its
-/// descriptors name is one.
-#[inline]
-pub(super) fn accessor_entry(owner: &Dict, index: usize) -> bool {
+/// descriptors name is one, and each is among the first 64 entries ([`share_accessors`]
+/// declines a later one), so the form's bit set answers without a probe or a call.
+#[inline(always)]
+pub(super) const fn accessor_entry(owner: &Dict, index: usize) -> bool {
     // SAFETY: an accessor form is a `FrozenDict`, which starts with its `Dict`.
     let form = unsafe { &*ptr::from_ref(owner).cast::<FrozenDict>() };
-    if index < 64 {
-        return form.accessor_entries.get() >> index & 1 != 0;
-    }
-    let key = owner.embedded().entries.get().wrapping_add(index * 2);
-    // SAFETY: a live dense entry of the template; its descriptors are exact string keyed.
-    let key = unsafe { key.read() };
-    owner.embedded().metadata.get().is_some_and(|described| {
-        Gc::<Str>::exact(key).is_some_and(|key| super::str_entry(described, key).is_some())
-    })
+    index < 64 && form.accessor_entries.get() >> index & 1 != 0
 }
 
 /// The private descriptors of `dict`, a receiver sharing its accessor form's: the form's
@@ -948,6 +945,7 @@ pub(super) fn private_descriptors(rt: &mut Rt, dict: Gc<Dict>) -> PyResult<Value
             let entry = shared.entry_unhashed(index);
             let name = Gc::<Str>::exact(entry.key).expect("described string key");
             let at = super::str_entry(dict, name).expect("a described key of the layout");
+            debug_assert!(accessor_entry(dict.key_table(), at), "a described entry without its bit");
             // SAFETY: a live entry of the receiver.
             let word = unsafe { dict.string_values().add(at).read() };
             let (getter, setter) = match Gc::<tuple::Tuple>::exact(word) {

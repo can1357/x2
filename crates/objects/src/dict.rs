@@ -725,6 +725,17 @@ impl Dict {
         self.shares_metadata() && literal::accessor_entry(self.key_table(), index)
     }
 
+    /// Whether the leaf stores ([`store_first`], [`store_first_unwatched`]) leave this dict
+    /// to the full store: watched or frozen, or a receiver sharing its template's
+    /// descriptors, which a store over an accessor entry or of a lazy import first gives a
+    /// table of its own ([`replace_value`]). Asked only of a dict with one of those mode
+    /// bits, so an ordinary one pays the single test it always did.
+    #[cold]
+    #[inline(never)]
+    fn leaf_store_declined(&self) -> bool {
+        self.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 || self.shares_metadata()
+    }
+
     /// Metadata for lookup and iteration, independent of who owns the value words.
     #[inline(always)]
     const fn key_metadata(&self) -> Option<&Table> {
@@ -927,8 +938,8 @@ impl Dict {
                 Entry {
                     hash: 0,
                     key: self.key_table().embedded().entries.get().add(index * 2).read(),
-                    value: if self.mode.get() & MODE_METADATA != 0 {
-                        shared_entry_value(Gc::from_header(NonNull::from(&self.header)), index)
+                    value: if self.mode.get() & MODE_METADATA != 0 && literal::accessor_entry(self.key_table(), index) {
+                        Value::UNDEFINED
                     } else {
                         self.string_values().add(index).read()
                     },
@@ -2280,24 +2291,22 @@ fn locate_str(dict: Gc<Dict>, key: Gc<Str>, hash: i64) -> Location {
     }
 }
 
-#[inline(always)]
+#[inline]
 fn entry_value(dict: Gc<Dict>, index: usize) -> Value {
-    if dict.shares_metadata() {
-        return shared_entry_value(dict, index);
+    if dict.inline() {
+        // Only a receiver with shared keys can share descriptors, and `value_ptr` branches
+        // on it already: a dict with a table of its own pays nothing for the test, and an
+        // inline one trades it for the projection test it cannot need. No call: the
+        // readers of entries stay leaves.
+        // SAFETY: as below; an inline receiver has one value word for each entry.
+        let value = unsafe { dict.string_values().add(index).read() };
+        if dict.mode.get() & MODE_METADATA != 0 && literal::accessor_entry(dict.key_table(), index) {
+            return Value::UNDEFINED;
+        }
+        return value;
     }
     // SAFETY: callers supply a live entry index obtained from a validated lookup/cache.
     unsafe { dict.value_ptr(index).read() }
-}
-
-/// [`entry_value`] of a receiver sharing its template's descriptors: `undefined` for an
-/// accessor entry, whose word holds its halves ([`Dict::holds_halves`]).
-#[inline(never)]
-fn shared_entry_value(dict: Gc<Dict>, index: usize) -> Value {
-    if literal::accessor_entry(dict.key_table(), index) {
-        return Value::UNDEFINED;
-    }
-    // SAFETY: a live entry of an inline receiver, which has one value word for each.
-    unsafe { dict.string_values().add(index).read() }
 }
 
 /// The value word of entry `index` as it is stored: for an accessor entry of a receiver
@@ -3175,12 +3184,7 @@ fn probe_layout_hashed(dict: Gc<Dict>, key: Value, hash: i64) -> Option<(u8, usi
 /// barrier; `false`, with nothing changed, otherwise (no insertion, no resize).
 #[inline(always)]
 pub fn store_first(rt: &Rt, dict: Gc<Dict>, key: Value, value: Value) -> bool {
-    if dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 {
-        return false;
-    }
-    if dict.shares_metadata() {
-        // A lazy import or a store over an accessor entry first gives the receiver its own
-        // table, which allocates ([`replace_value`]).
+    if dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE | MODE_METADATA) != 0 && dict.leaf_store_declined() {
         return false;
     }
     let Some(Some(index)) = first_entry::<true>(dict, key) else {
@@ -3199,13 +3203,12 @@ pub fn store_first(rt: &Rt, dict: Gc<Dict>, key: Value, value: Value) -> bool {
 /// "Barrier tests in fast handlers").
 #[inline(always)]
 pub unsafe fn store_first_unwatched(dict: Gc<Dict>, key: Value, value: Value) -> bool {
-    if dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 {
+    if dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE | MODE_METADATA) != 0 && dict.leaf_store_declined() {
         return false;
     }
     let lazy = crate::runtime::is_lazy_import(value);
-    if dict.shares_metadata() || (lazy && (dict.mode.get() & MODE_JIT != 0 || dict.shape.projected())) {
-        // The keys version change must reach the JIT, which needs the runtime, as does a
-        // receiver leaving its shared layout ([`replace_value`]).
+    if lazy && (dict.mode.get() & MODE_JIT != 0 || dict.shape.projected()) {
+        // The keys version change must reach the JIT, which needs the runtime.
         return false;
     }
     let Some(Some(index)) = first_entry::<true>(dict, key) else {
@@ -3561,7 +3564,9 @@ fn store_at(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value, hash: i64, lo
 }
 
 /// Stores `value` over the live entry `index` (looked up by `key`), telling the dict's
-/// watchers first when the value changes.
+/// Stores `value` over the live entry `index` (looked up by `key`), telling the dict's
+/// watchers first when the value changes. A dict that is not frozen, watched or described
+/// pays one test of its mode byte.
 fn replace_value(
     rt: &mut Rt,
     dict: Gc<Dict>,
@@ -3569,11 +3574,21 @@ fn replace_value(
     key: Value,
     value: Value,
 ) -> PyResult<()> {
+    if dict.mode.get() & (MODE_TEMPLATE | MODE_WATCHED | MODE_METADATA) != 0 {
+        replace_guarded(rt, dict, index, key, value)?;
+    }
+    set_entry_value(rt, dict, index, value);
+    Ok(())
+}
+
+/// What [`replace_value`] does before the store on a frozen, watched or described dict.
+#[cold]
+#[inline(never)]
+fn replace_guarded(rt: &mut Rt, dict: Gc<Dict>, index: usize, key: Value, value: Value) -> PyResult<()> {
     if dict.mode.get() & MODE_TEMPLATE != 0 {
         return Err(rt.raise(Exc::TypeError, "cannot modify a frozendict"));
     }
     if dict.mode.get() & MODE_WATCHED != 0 && entry_value(dict, index) != value {
-        cold_path();
         notify(rt, dict, DictEvent::Modified, key, value);
     }
     if dict.shares_metadata() && (crate::runtime::is_lazy_import(value) || dict.holds_halves(index)) {
@@ -3582,10 +3597,8 @@ fn replace_value(
         // and so does one whose accessor entry is stored to (a Python `d[key] = value`, a
         // redefinition as data), which moves the halves to its own descriptors and leaves
         // the entry an ordinary word. Its entries keep their indices.
-        cold_path();
         own_metadata(rt, dict)?;
     }
-    set_entry_value(rt, dict, index, value);
     Ok(())
 }
 

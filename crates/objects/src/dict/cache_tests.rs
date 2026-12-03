@@ -1045,6 +1045,20 @@ fn defined_accessors_share_one_form_per_transition() {
         assert!(define_accessor(rt, written, other, info, i(83)).unwrap());
         assert!(!super::shared_layout_inline(owner_of(written)));
         assert_eq!(word(written, other), i(83));
+        // An accessor past a form's first 64 entries is not shared: the form's bit set,
+        // which every entry read consults, covers no later entry.
+        let names: Vec<Value> = (0..70)
+            .map(|index| intern::intern_static(rt, Box::leak(format!("m{index}").into_boxed_str())).unwrap())
+            .collect();
+        let long = super::literal_template(rt, names.iter().copied()).unwrap();
+        roots.set(9, long);
+        let values = [i(0); 70];
+        let late = literal(rt, Gc::downcast(long).unwrap(), &values);
+        assert!(!super::share_accessors(rt, late, &[3, 64], info).unwrap());
+        assert!(late.shape.get() != 0 && metadata(late).is_none());
+        assert!(super::share_accessors(rt, late, &[3, 63], info).unwrap());
+        assert_eq!(super::next_item(late, &mut 63), Some((names[63], Value::UNDEFINED)));
+        assert_eq!(lookup(rt, late, names[62]).unwrap(), Some(i(0)));
         // A computed spelling of the key takes the same edge.
         let spelled = string::from_str(rt, "total").unwrap();
         roots.set(9, spelled);
