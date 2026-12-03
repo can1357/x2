@@ -119,6 +119,14 @@ pub struct Arm64<'a> {
     const_literals: Vec<(IrRef, u64)>,
     /// Out-of-BL-range helper addresses used repeatedly, with their literal addresses.
     call_literals: Vec<(u64, u64)>,
+    /// The loads of raw immediates from the pool [`Backend::finish`] places below the code:
+    /// the buffer offset of each load, its register and its value.
+    late_literals: Vec<(usize, Gpr, u64)>,
+    /// Whether [`Self::imm`] may use that pool: from [`Backend::setup`] until it is placed.
+    late_pool: bool,
+    /// The two-instruction immediates [`Self::imm`] has built once, sorted: the next load of
+    /// one shares a literal.
+    short_immediates: Vec<u64>,
     /// An encoding error of an infallible emission (a backend bug), reported at the end.
     error: Option<AsmError>,
     /// Each compare's run of compares of its operand pair ([`flags`]), by ref.
@@ -202,6 +210,9 @@ impl<'a> Arm64<'a> {
             images: Vec::new(),
             const_literals: Vec::new(),
             call_literals: Vec::new(),
+            late_literals: Vec::new(),
+            late_pool: false,
+            short_immediates: Vec::new(),
             error: None,
             flag_links: Vec::new(),
         }
@@ -268,9 +279,59 @@ impl<'a> Arm64<'a> {
             .filter(|&literal| target::bcond_reaches(self.e.addr().wrapping_sub(4), literal))
     }
 
-    /// Loads `value` into `rd`.
+    /// Loads `value` into `rd`: one load from the late pool where the immediate would take
+    /// three instructions or more (the price of an IR constant's literal, [`Backend::setup`]:
+    /// eight bytes of data plus the load), or two when an earlier load built the same value
+    /// (they share the literal: four bytes less per further load). The pool lies below the
+    /// code, at or above the buffer's start, so a load that reaches the start reaches its
+    /// literal.
     fn imm(&mut self, rd: Gpr, value: u64) -> Result<(), AsmError> {
+        if self.late_pool
+            && !matches!(rd, Gpr::SP | Gpr::ZR)
+            && target::bcond_reaches(self.e.addr(), self.e.addr_of(0))
+        {
+            let words = enc::imm_sequence(rd, value).map_err(asm_error)?.len();
+            let shared = words == 2
+                && match self.short_immediates.binary_search(&value) {
+                    Ok(_) => true,
+                    Err(at) => {
+                        self.short_immediates.insert(at, value);
+                        false
+                    }
+                };
+            if words >= 3 || shared {
+                // Patched with the literal's offset once the pool is placed.
+                self.emit(enc::ldr_literal(enc::Literal::X, rd, 0))?;
+                self.late_literals.push((self.e.pos(), rd, value));
+                return Ok(());
+            }
+        }
         self.e.load_imm(rd, value).map_err(asm_error)
+    }
+
+    /// Places the late pool below everything emitted so far and points its loads at it.
+    fn place_late_pool(&mut self) -> Result<(), AsmError> {
+        self.late_pool = false;
+        let sites = core::mem::take(&mut self.late_literals);
+        if sites.is_empty() {
+            return Ok(());
+        }
+        let mut values: Vec<u64> = sites.iter().map(|&(_, _, value)| value).collect();
+        values.sort_unstable();
+        values.dedup();
+        self.e.align(8);
+        let mut literals = Vec::with_capacity(values.len());
+        for &value in &values {
+            self.e.put_u64(value);
+            literals.push(self.e.addr());
+        }
+        for (at, rd, value) in sites {
+            let literal = values.binary_search(&value).map_or(0, |index| literals[index]);
+            let offset = literal.wrapping_sub(self.e.addr_of(at)) as i64;
+            let word = enc::ldr_literal(enc::Literal::X, rd, offset).map_err(asm_error)?;
+            self.patch(at, word);
+        }
+        Ok(())
     }
 
     /// The address of exit stub `exitno`.
@@ -470,6 +531,7 @@ impl Backend for Arm64<'_> {
         for cold in core::mem::take(&mut self.cold_list_checks) {
             cold.emit(self)?;
         }
+        self.place_late_pool()?;
         if self.e.is_full() {
             return Err(AsmError::McodeFull);
         }
@@ -498,6 +560,7 @@ impl Backend for Arm64<'_> {
     fn setup(cx: &mut Asm<'_, Self>, nexits: u32) -> Result<(), AsmError> {
         let stubs = nexits + 1;
         cx.be.step_exit = nexits;
+        cx.be.late_pool = true;
         cx.be.flag_links = flags::links(cx.ir, &cx.nan);
         for k in cx.ir.iter_consts() {
             let op = cx.ir.op(k);
