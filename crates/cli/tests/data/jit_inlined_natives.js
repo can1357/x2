@@ -124,4 +124,76 @@ const finals = [];
   finals.push(() => out("promises", ok, thenReads, thenCalls, order.length, order.slice(0, 12).join(" "), order.slice(-8).join(" ")));
 }
 
+// Small tables: the first insertions of fresh collections, spreads of plain and patched
+// collections, growth past the inline entries, queue-like deletion, compaction and `clear`.
+{
+  const key = {};
+  const setIterator = Set.prototype[Symbol.iterator];
+  let total = 0, text = "";
+  const fresh = (i) => {
+    const turns = new Map();
+    const seen = new Set();
+    const fill = () => { turns.set(key, i); turns.set(i & 3, key); seen.add(i & 1); seen.add(key); seen.add(i & 1); };
+    fill();
+    const spread = () => [...new Set([undefined, key, i & 7, undefined])].filter((v) => v !== undefined);
+    const pairs = () => [...turns].length + [...seen.values()].length + [...turns.keys()].length;
+    return spread().length * 100 + pairs() * 10 + turns.size + seen.size;
+  };
+  for (let i = 0; i < N; i++) {
+    if (i === 250) Set.prototype[Symbol.iterator] = function* () { yield "patched"; };
+    if (i === 280) Set.prototype[Symbol.iterator] = setIterator;
+    total += fresh(i);
+    if (i % 200 === 199) {
+      const own = new Set([1, 2, 3]);
+      own[Symbol.iterator] = function* () { yield* ["own", i]; };
+      text += [...own].join("/") + ";";
+    }
+  }
+  out("small", total, text);
+  const queue = new Set(), index = new Map(), items = Array.from({ length: 5000 }, (_, i) => ({ i }));
+  let checks = 0;
+  for (let round = 0; round < 3; round++) {
+    for (const item of items) { queue.add(item); index.set(item, item.i); index.set(item.i, item); }
+    for (let i = 0; i < items.length; i += 2) { queue.delete(items[i]); index.delete(i); }
+    let live = 0;
+    for (const item of queue) { live += item.i & 1; if (item.i === 2501) queue.delete(items[2503]); }
+    checks += live + queue.size + index.size + (index.get(items[4999]) ?? -1) + [...index.keys()].filter((k) => typeof k === "number").length;
+    for (let i = 1; i < items.length; i += 2) queue.delete(items[i]);
+    checks += queue.size;
+    if (round === 1) index.clear(); else for (const k of [...index.keys()]) index.delete(k);
+    checks += index.size;
+    for (let grow = 0; grow < 5; grow++) { queue.add(grow); index.set(grow, grow); }
+    checks += [...queue].join("").length + [...index].length;
+    queue.clear(); index.clear();
+    queue.add("a"); index.set("a", 1);
+    checks += queue.size + index.size + (queue.has("a") ? 1 : 0);
+    queue.clear(); index.clear();
+  }
+  out("tables", checks);
+  const growing = new Map();
+  for (let i = 0; i < 40; i++) { growing.set(i, i); if (i === 3 || i === 4 || i === 15 || i === 16) text = [...growing.keys()].join(","); }
+  for (let i = 0; i < 37; i++) growing.delete(i);
+  out("grow", growing.size, [...growing].join("|"), text.length);
+}
+
+// Promise statics called on other receivers through the same sites.
+{
+  class Sub extends Promise {}
+  const seen = [];
+  const call = (ctor, v) => { try { const p = ctor.resolve(v); return p instanceof Sub ? "sub" : p instanceof Promise ? "promise" : typeof p; } catch (e) { return e instanceof TypeError ? "TypeError" : "other"; } };
+  const fake = { resolve: Promise.resolve, race: Promise.race, withResolvers: Promise.withResolvers };
+  for (let i = 0; i < N; i++) {
+    const ctor = i % 190 === 189 ? Sub : i % 210 === 209 ? fake : Promise;
+    const kind = call(ctor, i);
+    if (kind !== "promise") seen.push(`${i}:${kind}`);
+    if (i % 230 === 229) {
+      try { fake.withResolvers(); } catch (e) { seen.push(`w:${e instanceof TypeError}`); }
+      try { fake.race([1]); } catch (e) { seen.push(`r:${e instanceof TypeError}`); }
+      try { Promise.resolve.call(undefined, 1); } catch (e) { seen.push(`u:${e instanceof TypeError}`); }
+      seen.push(Sub.withResolvers().promise instanceof Sub, Sub.race([]) instanceof Sub);
+    }
+  }
+  out("statics", seen.join(" "));
+}
+
 setTimeout(() => { for (const final of finals) final(); }, 40);
