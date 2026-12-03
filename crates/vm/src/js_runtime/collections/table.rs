@@ -23,7 +23,9 @@
 //! neither a rebuilt index nor a longer probe.
 
 use std::cell::{Cell, RefCell};
-use std::mem::{offset_of, size_of};
+use std::mem::{MaybeUninit, offset_of, size_of};
+use std::ops::{Deref, DerefMut};
+use std::ptr::NonNull;
 
 use abi::Value;
 use gc::Tracer;
@@ -362,6 +364,164 @@ pub(super) const TRACE_ENTRY_LAYOUT: [i64; 4] = [
 /// address): a step past the entry sets its cursor's sequence number to one more.
 pub(super) const TRACE_ENTRY_SEQ_OFFSET: i64 = offset_of!(Entry, seq) as i64;
 
+/// Entries a table holds inline, with the index that keeps them a quarter full: a small
+/// `Map` or `Set` never calls the system allocator.
+const INLINE_ENTRIES: usize = 4;
+const INLINE_SLOTS: usize = INLINE_ENTRIES * INDEX_SPREAD;
+type Entries = Buf<Entry, INLINE_ENTRIES>;
+type Slots = Buf<u32, INLINE_SLOTS>;
+
+/// A growable buffer of elements without drop glue whose first `N` live in the buffer
+/// itself. Reads cost what a `Vec`'s do: `ptr` is the address of element 0 wherever the
+/// elements are.
+///
+/// **Invariant.** `ptr` points into `inline` while the capacity is `N`, so a buffer with a
+/// capacity must not move. A table gets its first capacity after it was allocated on the
+/// heap, which never moves it; compiled code keeps the same addresses ([`TraceLayout`]).
+#[repr(C)]
+struct Buf<T, const N: usize> {
+    ptr: NonNull<T>,
+    len: usize,
+    cap: usize,
+    /// The allocation of a capacity above `N`, all of it as its length.
+    spilled: Vec<MaybeUninit<T>>,
+    inline: [MaybeUninit<T>; N],
+}
+
+impl<T, const N: usize> Default for Buf<T, N> {
+    fn default() -> Self {
+        const { assert!(!std::mem::needs_drop::<T>()) };
+        Self { ptr: NonNull::dangling(), len: 0, cap: 0, spilled: Vec::new(), inline: [const { MaybeUninit::uninit() }; N] }
+    }
+}
+
+impl<T, const N: usize> Deref for Buf<T, N> {
+    type Target = [T];
+
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        // SAFETY: the first `len` elements at `ptr` are initialized (a dangling `ptr` has none).
+        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl<T, const N: usize> DerefMut for Buf<T, N> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [T] {
+        // SAFETY: as in `deref`, through the unique reference.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl<T, const N: usize> Buf<T, N> {
+    const fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    /// Bytes this buffer holds outside the table.
+    fn heap_bytes(&self) -> usize {
+        self.spilled.capacity() * size_of::<T>()
+    }
+
+    /// Moves the elements to a capacity of at least `cap` and `len`: inline up to `N`, in
+    /// an allocation that grows and shrinks in place where the allocator can above it.
+    fn set_capacity(&mut self, cap: usize) {
+        let cap = cap.max(self.len).max(N);
+        if cap == self.cap {
+            return;
+        }
+        if cap == N {
+            // SAFETY: at most `N` elements move from the allocation to the inline array.
+            unsafe { core::ptr::copy_nonoverlapping(self.ptr.as_ptr(), self.inline.as_mut_ptr().cast::<T>(), self.len) };
+            self.spilled = Vec::new();
+            self.ptr = NonNull::from(&mut self.inline).cast();
+            self.cap = N;
+            return;
+        }
+        if self.cap <= N {
+            let mut spilled = Vec::<MaybeUninit<T>>::with_capacity(cap);
+            // SAFETY: uninitialized elements need no initialization, and the `len` inline
+            // elements fit the new allocation.
+            unsafe {
+                spilled.set_len(spilled.capacity());
+                core::ptr::copy_nonoverlapping(self.ptr.as_ptr(), spilled.as_mut_ptr().cast::<T>(), self.len);
+            }
+            self.spilled = spilled;
+        } else if cap > self.cap {
+            self.spilled.reserve_exact(cap - self.cap);
+            // SAFETY: as above.
+            unsafe { self.spilled.set_len(self.spilled.capacity()) };
+        } else {
+            self.spilled.truncate(cap);
+            self.spilled.shrink_to_fit();
+        }
+        // SAFETY: the allocation's address.
+        self.ptr = unsafe { NonNull::new_unchecked(self.spilled.as_mut_ptr().cast::<T>()) };
+        self.cap = self.spilled.len();
+    }
+
+    #[inline(always)]
+    fn push(&mut self, value: T) {
+        if self.len == self.cap {
+            self.set_capacity(self.cap * 2);
+        }
+        // SAFETY: `len` is inside the capacity.
+        unsafe { self.ptr.as_ptr().add(self.len).write(value) };
+        self.len += 1;
+    }
+
+    /// Drops the last element of a non-empty buffer.
+    #[inline(always)]
+    fn pop(&mut self) {
+        self.len -= 1;
+    }
+
+    /// Keeps the elements `keep` accepts, in order.
+    fn retain(&mut self, keep: impl Fn(&T) -> bool) {
+        let (base, len) = (self.ptr.as_ptr(), self.len);
+        let mut kept = 0;
+        // SAFETY: every index is below `len`; an element moves down past dropped ones only,
+        // to a different address.
+        unsafe {
+            while kept < len && keep(&*base.add(kept)) {
+                kept += 1;
+            }
+            for index in kept + 1..len {
+                if keep(&*base.add(index)) {
+                    core::ptr::copy_nonoverlapping(base.add(index), base.add(kept), 1);
+                    kept += 1;
+                }
+            }
+        }
+        self.len = kept;
+    }
+
+    /// Empties the buffer and gives its allocation back; the inline capacity stays.
+    fn reset(&mut self) {
+        self.len = 0;
+        if self.cap > N {
+            self.spilled = Vec::new();
+            self.ptr = NonNull::dangling();
+            self.cap = 0;
+        }
+    }
+}
+
+impl<T: Copy, const N: usize> Buf<T, N> {
+    /// Makes the buffer `len` copies of `value`, dropping its elements; a buffer of that
+    /// capacity keeps its allocation.
+    fn refill(&mut self, value: T, len: usize) {
+        if len.max(N) != self.cap {
+            self.reset();
+            self.set_capacity(len);
+        }
+        // SAFETY: `len` is inside the capacity, and uninitialized elements are written as such.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<MaybeUninit<T>>(), len) }
+            .fill(MaybeUninit::new(value));
+        self.len = len;
+    }
+}
+
 /// A probe result for one normalized query. A heap query need not be the stored key
 /// (and no deleted entry roots a key): its bits are comparable only in the same GC
 /// epoch, as in the compact dict's shape-index cache. Never trace or dereference them.
@@ -380,15 +540,11 @@ impl Default for Hint {
     }
 }
 
-/// The storage of one `Map` or `Set`.
+/// The storage of one `Map` or `Set`. The words compiled code reads come first, at the
+/// small offsets they had before the buffers held elements inline.
 #[derive(Default)]
+#[repr(C)]
 pub(super) struct Table {
-    /// Entries in insertion order, deleted ones as holes.
-    entries: RefCell<Vec<Entry>>,
-    /// Linear-probing index of the live entries' positions. A power of two, with at most a
-    /// quarter of its slots occupied ([`INDEX_SPREAD`]); deletion shifts the probe run back, so a slot naming no live entry
-    /// is `EMPTY`.
-    slots: RefCell<Vec<u32>>,
     /// Built when a cursor first encounters a hole, then discarded by compaction.
     live_index: RefCell<Option<LiveIndex>>,
     live: Cell<usize>,
@@ -407,6 +563,12 @@ pub(super) struct Table {
     /// that steps a cursor; kept equal to it by every change of that length.
     count: Cell<usize>,
     trace_layout: Cell<TraceLayout>,
+    /// Entries in insertion order, deleted ones as holes.
+    entries: RefCell<Entries>,
+    /// Linear-probing index of the live entries' positions. A power of two, with at most a
+    /// quarter of its slots occupied ([`INDEX_SPREAD`]); deletion shifts the probe run back, so a slot naming no live entry
+    /// is `EMPTY`.
+    slots: RefCell<Slots>,
 }
 
 // SAFETY: `trace` reports every key and value of the entries; every store of a key or value
@@ -421,8 +583,8 @@ unsafe impl NativeObject for Table {
     }
 
     fn external_bytes(&self) -> usize {
-        self.entries.borrow().capacity() * size_of::<Entry>()
-            + self.slots.borrow().capacity() * size_of::<u32>()
+        self.entries.borrow().heap_bytes()
+            + self.slots.borrow().heap_bytes()
             + self.live_index.borrow().as_ref().map_or(0, LiveIndex::bytes)
     }
 }
@@ -737,13 +899,11 @@ impl Table {
         {
             return false;
         }
-        let Some(spare) = entries.spare_capacity_mut().first_mut() else {
+        if pos == entries.capacity() {
             return false;
-        };
+        }
         let seq = self.next_seq.get();
-        spare.write(Entry { key: key.value, value: Cell::new(value), hash: key.hash, seq });
-        // SAFETY: the entry at `pos` was written just above, inside the capacity.
-        unsafe { entries.set_len(pos + 1) };
+        entries.push(Entry { key: key.value, value: Cell::new(value), hash: key.hash, seq });
         self.count.set(pos + 1);
         self.next_seq.set(seq + 1);
         // SAFETY: `peek` gave an empty slot of this index, which is not empty (`live * INDEX_SPREAD`
@@ -902,7 +1062,8 @@ impl Table {
         self.remember(rt, key.value, slot, index);
         self.live.set(live);
 
-        let mut capacity_changed = layout_changed;
+        // Inline buffers hold no external bytes to account for.
+        let mut capacity_changed = layout_changed && (entries.capacity() > INLINE_ENTRIES || slots.capacity() > INLINE_SLOTS);
         if let Some(index) = self.live_index.borrow_mut().as_mut() {
             index.insert(pos);
             capacity_changed |= pos.is_multiple_of(64);
@@ -955,7 +1116,7 @@ impl Table {
     /// entry. Returns the empty slot that now ends the removed key's probe. Slots move, so the
     /// caller replaces the hint.
     #[inline]
-    fn remove_entry(&self, entries: &mut Vec<Entry>, slot: usize, pos: usize, live: usize) -> usize {
+    fn remove_entry(&self, entries: &mut Entries, slot: usize, pos: usize, live: usize) -> usize {
         // SAFETY: Table is thread-confined; the caller holds only the entries, and nothing
         // here reenters the table, so these are the only references to the index and the
         // cursor index until this returns.
@@ -1016,9 +1177,9 @@ impl Table {
 
     /// Empties the table; cursors continue with entries added afterwards.
     pub(super) fn clear(&self, rt: &mut Rt, owner: Value) {
-        *self.entries.borrow_mut() = Vec::new();
+        self.entries.borrow_mut().reset();
         *self.live_index.borrow_mut() = None;
-        *self.slots.borrow_mut() = Vec::new();
+        self.slots.borrow_mut().reset();
         self.hint.set(Hint::default());
         self.live.set(0);
         self.head.set(0);
@@ -1158,7 +1319,7 @@ impl Table {
             // capacity before its next compaction: only a much smaller table gives memory back.
             let wanted = (live * 2).max(8);
             if entries.capacity() > wanted * 4 {
-                entries.shrink_to(wanted);
+                entries.set_capacity(wanted);
             }
             Self::reindex(&mut self.slots.borrow_mut(), &entries, live);
         }
@@ -1171,15 +1332,11 @@ impl Table {
     }
 
     /// Rebuilds the index with room for `count` live entries at most a quarter full.
-    fn reindex(slots: &mut Vec<u32>, entries: &[Entry], count: usize) {
+    fn reindex(slots: &mut Slots, entries: &[Entry], count: usize) {
         let size = (count * INDEX_SPREAD).max(8).next_power_of_two();
         let mask = size - 1;
-        // A compaction keeps the size: reuse the allocation.
-        if slots.len() == size {
-            slots.fill(EMPTY);
-        } else {
-            *slots = vec![EMPTY; size];
-        }
+        // A compaction keeps the size, and with it the allocation.
+        slots.refill(EMPTY, size);
         for (pos, entry) in entries.iter().enumerate().filter(|(_, entry)| entry.is_live()) {
             let mut slot = home(entry.hash, mask);
             while slots[slot] != EMPTY {
@@ -1550,14 +1707,40 @@ mod tests {
     }
 
     #[test]
+    fn buffer_keeps_its_elements_across_inline_and_heap_capacities() {
+        let mut buf = super::Buf::<u32, 4>::default();
+        for value in 0..4 {
+            buf.push(value);
+        }
+        assert_eq!((buf.capacity(), buf.heap_bytes()), (4, 0));
+        for value in 4..40 {
+            buf.push(value);
+        }
+        assert!(buf.capacity() >= 40 && buf.heap_bytes() >= 40 * 4);
+        assert!(buf.iter().copied().eq(0..40));
+        buf.retain(|value| value % 13 == 1);
+        assert_eq!(&*buf, [1, 14, 27]);
+        // Back inline: the allocation is given back and the elements stay.
+        buf.set_capacity(0);
+        assert_eq!((buf.capacity(), buf.heap_bytes(), &*buf), (4, 0, &[1, 14, 27][..]));
+        buf.pop();
+        buf.refill(7, 16);
+        assert_eq!(&*buf, [7; 16]);
+        buf.refill(9, 3);
+        assert_eq!((buf.capacity(), &*buf), (4, &[9; 3][..]));
+        buf.reset();
+        assert!(buf.is_empty() && buf.capacity() == 4);
+        buf.refill(5, 64);
+        buf.reset();
+        assert_eq!((buf.len(), buf.capacity(), buf.heap_bytes()), (0, 0, 0));
+    }
+
+    #[test]
     fn cursor_builds_the_index_only_when_it_encounters_a_hole() {
         let table = Table::default();
-        table.entries.borrow_mut().extend(
-            [Value::TRUE, Value::UNBOUND, Value::FALSE]
-                .into_iter()
-                .enumerate()
-                .map(|(seq, key)| Entry { key, value: Cell::new(key), hash: 0, seq: seq as u64 }),
-        );
+        for (seq, key) in [Value::TRUE, Value::UNBOUND, Value::FALSE].into_iter().enumerate() {
+            table.entries.borrow_mut().push(Entry { key, value: Cell::new(key), hash: 0, seq: seq as u64 });
+        }
         table.count.set(3);
         let mut cursor = Cursor::default();
         let mut built = false;
