@@ -478,18 +478,28 @@ pub unsafe fn shared_layout_value(dict: Gc<Dict>, index: u32) -> Value {
     }
 }
 
-/// The owner of an accessor literal that still shares its template's descriptors and has
-/// nothing else about it (no watcher, no compiled dependency): the accessor form of its
-/// template. A receiver whose mode byte is exactly [`SHARED_ACCESSOR_MODE`] and whose
-/// owner word is this value has the template's keys at the template's entry numbers, one
-/// inline value word each, and the accessors the template's descriptors name.
+/// The owner of a receiver that still shares its template's descriptors and has nothing
+/// else about it (no watcher, no compiled dependency): the accessor form of its template.
+/// A receiver whose mode byte is [`SHARED_ACCESSOR_MODE`], with or without
+/// [`MODE_BUFFERED_VALUES`], and whose owner word is this value has the template's keys at
+/// the template's entry numbers, one value word each (inline, or in its buffer with that
+/// bit), and the accessors the template's descriptors name. No word is a lazy import: a
+/// store of one gives the receiver its own table first (`replace_value`).
 #[inline]
 pub fn shared_layout_owner(dict: Gc<Dict>) -> Option<Value> {
-    (dict.mode.get() == SHARED_ACCESSOR_MODE).then(|| dict.literal_owner())
+    (dict.mode.get() & !MODE_BUFFERED_VALUES == SHARED_ACCESSOR_MODE).then(|| dict.literal_owner())
 }
 
-/// The mode byte of an accessor literal sharing its template's descriptors
-/// ([`shared_layout_owner`]).
+/// Whether every receiver of the shared layout `owner` ([`shared_layout_owner`]) keeps its
+/// value words inline (mode byte [`SHARED_ACCESSOR_MODE`] exactly): an accessor literal's
+/// layout, as against one `Object.defineProperty` led to.
+#[inline]
+pub fn shared_layout_inline(owner: Value) -> bool {
+    Gc::<FrozenDict>::downcast(owner).is_some_and(literal::inline_receivers)
+}
+
+/// The mode byte of a receiver sharing its template's descriptors ([`shared_layout_owner`])
+/// whose value words are inline; one with a buffer has [`MODE_BUFFERED_VALUES`] as well.
 pub const SHARED_ACCESSOR_MODE: u8 = MODE_INLINE | MODE_METADATA;
 
 /// Gives a receiver sharing its template's descriptor table ([`metadata_shared`]) a table
@@ -2268,6 +2278,7 @@ pub fn barrier_at(rt: &Rt, dict: Gc<Dict>, index: usize) {
 #[inline]
 fn set_entry_value(rt: &Rt, dict: Gc<Dict>, index: usize, value: Value) {
     if crate::runtime::is_lazy_import(value) {
+        debug_assert!(!dict.shares_metadata(), "a shared layout's receiver holds no lazy import");
         // A lazy-import object stored over an existing entry must not be read through a
         // cache guarded by the keys version (CPython's module dict watcher): the dict
         // becomes uncacheable until its next key change.
@@ -3104,6 +3115,10 @@ pub fn store_first(rt: &Rt, dict: Gc<Dict>, key: Value, value: Value) -> bool {
     if dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 {
         return false;
     }
+    if dict.shares_metadata() && crate::runtime::is_lazy_import(value) {
+        // The receiver leaves its shared layout first, which allocates ([`replace_value`]).
+        return false;
+    }
     let Some(Some(index)) = first_entry::<true>(dict, key) else {
         return false;
     };
@@ -3124,8 +3139,9 @@ pub unsafe fn store_first_unwatched(dict: Gc<Dict>, key: Value, value: Value) ->
         return false;
     }
     let lazy = crate::runtime::is_lazy_import(value);
-    if lazy && (dict.mode.get() & MODE_JIT != 0 || dict.shape.projected()) {
-        // The keys version change must reach the JIT, which needs the runtime.
+    if lazy && (dict.mode.get() & MODE_JIT != 0 || dict.shape.projected() || dict.shares_metadata()) {
+        // The keys version change must reach the JIT, which needs the runtime, as does a
+        // receiver leaving its shared layout ([`replace_value`]).
         return false;
     }
     let Some(Some(index)) = first_entry::<true>(dict, key) else {
@@ -3495,6 +3511,13 @@ fn replace_value(
     if dict.mode.get() & MODE_WATCHED != 0 && entry_value(dict, index) != value {
         cold_path();
         notify(rt, dict, DictEvent::Modified, key, value);
+    }
+    if dict.shares_metadata() && crate::runtime::is_lazy_import(value) {
+        // Readers find a shared layout's receiver by its mode and owner alone
+        // ([`shared_layout_owner`]): one that takes a lazy import leaves the layout first.
+        // Its entries keep their indices.
+        cold_path();
+        own_metadata(rt, dict)?;
     }
     set_entry_value(rt, dict, index, value);
     Ok(())

@@ -37,6 +37,9 @@ const GROWABLE: u8 = 1;
 const INTERNED_KEYS: u8 = 2;
 const JS_ORDER_CHECKED: u8 = 4;
 const JS_ORDERED: u8 = 8;
+/// An accessor form [`define_accessor`] made: a receiver keeps its value words inline or in
+/// a buffer. One [`share_accessors`] made has inline receivers only.
+const BUFFERED_RECEIVERS: u8 = 16;
 
 /// Per-interpreter hints for computed property names across compact objects with the
 /// same ordered keys. `index == u16::MAX` is a proven miss on that shape.
@@ -737,7 +740,7 @@ pub fn takes_defined_accessor(rt: &Rt, dict: Gc<Dict>) -> bool {
 /// # Errors
 /// Allocation errors, before anything changed.
 pub fn define_accessor(rt: &mut Rt, dict: Gc<Dict>, key: Value, info: Value, word: Value) -> PyResult<bool> {
-    if !takes_defined_accessor(rt, dict) {
+    if !takes_defined_accessor(rt, dict) || rt.is_lazy_import(word) {
         return Ok(false);
     }
     let (Some(text), Some(source)) = (Gc::<Str>::exact(key), Gc::<FrozenDict>::downcast(dict.literal_owner())) else {
@@ -891,7 +894,7 @@ fn accessor_twin(
             return Ok(None);
         }
         twin.key_filter.set(source.key_filter.get() | key_bit(string::hash(rt, name)));
-        twin.literal_flags.set(source.literal_flags.get() & INTERNED_KEYS);
+        twin.literal_flags.set(source.literal_flags.get() & INTERNED_KEYS | BUFFERED_RECEIVERS);
         table.embedded().metadata.set(Gc::<Dict>::exact(roots[0]));
         // Names every receiver's layout (`super::shared_layout_version`).
         table.keys_version.set(rt.new_type_version());
@@ -899,6 +902,11 @@ fn accessor_twin(
         rt.barrier(table);
         Ok(Some(twin))
     })
+}
+
+/// Whether every receiver of the accessor form `owner` keeps its value words inline.
+pub(super) fn inline_receivers(owner: Gc<FrozenDict>) -> bool {
+    owner.literal_flags.get() & BUFFERED_RECEIVERS == 0
 }
 
 /// A new compact literal with the keys, layout and values of the compact literal `source`.

@@ -1,0 +1,24 @@
+defined: getter 220000 data 70000
+definedPair: getter 220000 data 70000
+wide: getter 220000 data 70000
+widePair: getter 220000 data 70000
+converted: getter 220000 data 70000
+literal: getter 220000 data 70000
+literalPair: getter 220000 data 70000
+typed text: 40000
+typed ratio: 160000
+typed child: 150000
+typed list: 40000
+typed flag: 40000
+typed none: 40000
+typed nothing: 40000
+typed missing: 40000
+typed changed: 4125 16437.5 14031.25 4000 3875 3875 3875 4000
+defined: between 2309896 setter 1490000 redefine 1355909 keys 3333333333423333
+definedPair: between 2309896 setter 510256 redefine 502885 keys 3333333333423333
+wide: between 2309896 setter 1490000 redefine 1355909 keys 1010101010101010101011910101010
+widePair: between 2309896 setter 510256 redefine 475680 keys 99999999991099999
+literalPair: between 2309896 setter 510256 redefine 502885 keys 3333333333423333
+literal: between 2309896 setter 1490000 redefine 1355909 keys 3333333333423333
+mixed getters: 348750
+several layouts: 220000 220000

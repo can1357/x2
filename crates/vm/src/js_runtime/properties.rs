@@ -712,22 +712,60 @@ pub fn own_getter(rt: &Rt, object: Value, key: Value) -> Option<Value> {
     Some(tuple::item(fields, 1))
 }
 
-/// Where compiled code finds the getter of the own accessor `key` of `object` without a
-/// lookup: `object` is an object literal still sharing its template's descriptors
-/// (`dict::shared_layout_owner`, the first result) and the accessor has no setter, so the
-/// inline value word of its entry (the second result) is the getter itself.
-pub fn literal_getter_slot(rt: &Rt, object: Value, key: Value) -> Option<(Value, u32)> {
+/// What the value word of an own string key holds on an object sharing its layout's
+/// descriptors ([`shared_slot`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedWord {
+    /// A data property's value.
+    Data,
+    /// An accessor without a setter: its getter function.
+    Getter,
+    /// An accessor's `(getter, setter)` tuple.
+    Pair,
+}
+
+/// Where compiled code finds an own string key of an object without a lookup.
+#[derive(Clone, Copy, Debug)]
+pub struct SharedSlot {
+    /// The object's layout (`dict::shared_layout_owner`), which fixes the fields below.
+    pub owner: Value,
+    /// Whether every object of the layout keeps its value words inline
+    /// (`dict::shared_layout_inline`); else each has them inline or in a buffer.
+    pub inline: bool,
+    /// The key's entry, whose value word the object holds inline or in its buffer.
+    pub index: u32,
+    /// What that word is.
+    pub word: SharedWord,
+}
+
+/// The [`SharedSlot`] of the own string `key` of `object`, an exact dict other than the
+/// global object that still shares its layout's descriptors. `None` for any other object
+/// or key, or an accessor without a getter function in its word (its read is `undefined`).
+pub fn shared_slot(rt: &Rt, object: Value, key: Value) -> Option<SharedSlot> {
     let target = Gc::<Dict>::exact(object)?;
     let owner = dict::shared_layout_owner(target)?;
     let data = dict::metadata(target)?;
-    if !key.is_str() || !slot_accessor(dict::lookup_fast(rt, data, key)??) {
+    if !key.is_str() || object == state_rt(rt, &super::JS_BUILTINS_KEY) {
         return None;
     }
+    let info = dict::lookup_fast(rt, data, key)?;
     let index = u32::try_from(dict::find_fast(rt, target, key)??).ok()?;
-    // SAFETY: the probe just found this live entry.
-    let raw = unsafe { dict::value_at(target, index) };
-    Gc::<crate::function::Function>::exact(raw)?;
-    Some((owner, index))
+    let word = match info {
+        Some(info) if slot_accessor(info) => {
+            // SAFETY: the probe just found this live entry.
+            let raw = unsafe { dict::value_at(target, index) };
+            match Gc::<Tuple>::exact(raw) {
+                Some(pair) if tuple::len(pair) == 2 => SharedWord::Pair,
+                _ => {
+                    Gc::<crate::function::Function>::exact(raw)?;
+                    SharedWord::Getter
+                }
+            }
+        }
+        Some(info) if !info.is_int() => return None,
+        _ => SharedWord::Data,
+    };
+    Some(SharedSlot { owner, inline: dict::shared_layout_inline(owner), index, word })
 }
 
 /// The getter a read of `object.key` calls with `object` as `this` when a read can run it as

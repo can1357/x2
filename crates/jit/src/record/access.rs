@@ -182,33 +182,72 @@ pub(super) fn guard_dict(rec: &mut Recorder, slot: usize, dict: Gc<Dict>) -> Rec
     Ok(receiver)
 }
 
-/// The inline value word of entry `index` of the accessor literal in `slot` (the dict
-/// `map`, whose owner is `owner`: `dict::shared_layout_owner`).
+/// The address of the value word the dict in `slot` (the dict `map`) holds for the entry
+/// `shared` locates (`js_runtime::shared_slot`): a receiver sharing the descriptors of its
+/// layout, an object literal with accessors or an object given them by
+/// `Object.defineProperty`.
 ///
-/// Such a literal has neither a shape id nor a keys version to guard. Its mode byte
-/// (inline values and descriptors, nothing else) and its owner word, the accessor form of
-/// its template, identify it instead: together they fix its keys, their entry numbers,
-/// which of them are accessors and that each value is in its own inline word. Any change
-/// of those (a descriptor write, a deletion, a new key) gives the object a table of its
-/// own, which clears the inline bit this guards.
-pub(super) fn literal_accessor_word(
+/// Such a receiver has neither a shape id nor a keys version to guard. Its mode byte
+/// (value words and shared descriptors, nothing else) and its owner word, the accessor form
+/// of its template, identify it instead: together they fix its keys, their entry numbers,
+/// which of them are accessors and that each has one value word, none of them a lazy
+/// import. Any change of those (a descriptor write, a deletion, a new key) gives the object
+/// a table of its own, which clears the inline bit this guards; defining another accessor
+/// replaces the owner. A literal's layout keeps every receiver's words inline. Receivers of
+/// a layout `Object.defineProperty` led to keep them inline or in a buffer (the first
+/// literal of a site, a wide one), which the mode byte's buffer bit tells: the guard admits
+/// both and the load selects the base, so one site's objects share the trace.
+pub(super) fn shared_layout_slot(
     rec: &mut Recorder,
     slot: usize,
     map: Gc<Dict>,
-    owner: Value,
-    index: u32,
+    shared: vm::js_runtime::SharedSlot,
 ) -> RecResult<IrRef> {
     let receiver = guard_dict(rec, slot, map)?;
     let mode = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictMode as u16)?;
-    let expected = ir_ok(rec.ir().k32(IrType::U8, u32::from(dict::SHARED_ACCESSOR_MODE)))?;
-    rec.guard(IrOp::EQ, mode, expected)?;
+    let buffered_mode = if shared.inline {
+        let expected = ir_ok(rec.ir().k32(IrType::U8, u32::from(dict::SHARED_ACCESSOR_MODE)))?;
+        rec.guard(IrOp::EQ, mode, expected)?;
+        None
+    } else {
+        let mode = rec.emit(IrOp::CONV, IrType::I64, mode.0, conv_mode(IrType::U8, IrType::I64))?;
+        let buffer_bit = ki64(rec, i64::from(dict::MODE_BUFFERED_VALUES))?;
+        let buffered_mode = ki64(rec, i64::from(dict::SHARED_ACCESSOR_MODE | dict::MODE_BUFFERED_VALUES))?;
+        let either = rec.emit(IrOp::BOR, IrType::I64, mode.0, buffer_bit.0)?;
+        rec.guard(IrOp::EQ, either, buffered_mode)?;
+        Some((mode, buffered_mode))
+    };
     let loaded = rec.emit(IrOp::FLOAD, IrType::VAL, receiver.0, Field::DictLiteralOwner as u16)?;
-    let template = rec.kobj(owner)?;
+    let template = rec.kobj(shared.owner)?;
     let template = rec.boxed(template)?;
     rec.guard(IrOp::EQ, loaded, template)?;
-    let values = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::DictInlineValues as u16)?;
-    let index = ki64(rec, i64::from(index))?;
-    let at = aref(rec, values, index)?;
+    let mut values = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::DictInlineValues as u16)?;
+    if let Some((mode, buffered_mode)) = buffered_mode {
+        // Read whichever storage the receiver has: an inline one's first word is a value,
+        // not a buffer, and is selected away.
+        let buffer = rec.emit(IrOp::FLOAD, IrType::PTR, receiver.0, Field::DictExternalValues as u16)?;
+        let buffered = rec.emit(IrOp::CMPEQ, IrType::BOOL, mode.0, buffered_mode.0)?;
+        let bases = rec.emit(IrOp::CARG, IrType::NIL, buffer.0, values.0)?;
+        values = rec.emit(IrOp::SELECT, IrType::PTR, buffered.0, bases.0)?;
+    }
+    let index = ki64(rec, i64::from(shared.index))?;
+    aref(rec, values, index)
+}
+
+/// The getter an accessor's value word at `at` holds (`js_runtime::SharedWord`): the word
+/// itself, or with `pair` the first item of the `(getter, setter)` tuple it is, whose kind
+/// and length are guarded and whose items never change. The caller guards the function.
+pub(super) fn accessor_word_getter(rec: &mut Recorder, at: IrRef, pair: bool) -> RecResult<IrRef> {
+    if !pair {
+        return rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0);
+    }
+    let pair = rec.emit(IrOp::ALOAD, IrType::TUPLE.guarded(), at.0, 0)?;
+    let len = rec.emit(IrOp::FLOAD, IrType::I64, pair.0, Field::TupleLen as u16)?;
+    let two = ki64(rec, 2)?;
+    rec.guard(IrOp::EQ, len, two)?;
+    let items = rec.emit(IrOp::FREF, IrType::PTR, pair.0, Field::TupleItem0 as u16)?;
+    let first = ki64(rec, 0)?;
+    let at = aref(rec, items, first)?;
     rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)
 }
 

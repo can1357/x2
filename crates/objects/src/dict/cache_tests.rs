@@ -372,6 +372,29 @@ fn literal_shapes_do_not_bypass_watchers_or_lazy_values() {
     assert_eq!(growable.shape.get(), 0);
     assert_eq!(keys_version(rt, growable), 0);
 
+    // A receiver sharing its layout's descriptors takes a lazy import only after leaving
+    // the layout, by every store path: readers find it by its mode and owner alone.
+    for raw in [false, true] {
+        let shared = literal(rt, template, &[i(3)]);
+        assert!(super::define_accessor(rt, shared, key, i(11), i(4)).unwrap());
+        assert!(super::shared_layout_owner(shared).is_some());
+        assert!(!super::define_accessor(rt, shared, key, i(11), lazy).unwrap());
+        if raw {
+            // SAFETY: an immediate value needs no barrier.
+            assert!(unsafe { super::store_first_unwatched(shared, key, i(5)) });
+            assert!(super::shared_layout_owner(shared).is_some());
+            assert!(!super::store_first(rt, shared, key, lazy));
+            rt.barrier(shared);
+            // SAFETY: the full barrier just remembered the owner; no safepoint since.
+            assert!(!unsafe { super::store_first_unwatched(shared, key, lazy) });
+            assert!(super::shared_layout_owner(shared).is_some());
+        }
+        setitem(rt, shared, key, lazy).unwrap();
+        assert!(super::shared_layout_owner(shared).is_none() && !super::metadata_shared(shared));
+        assert_eq!(lookup(rt, shared, key).unwrap(), Some(lazy));
+        assert_eq!(lookup(rt, super::metadata(shared).unwrap(), key).unwrap(), Some(i(11)));
+    }
+
     let leaf = literal(rt, template, &[i(2)]);
     rt.barrier(leaf);
     // SAFETY: the owner is live, and the preceding full barrier remembered its new edges.
@@ -931,7 +954,7 @@ fn removals_empty_a_shared_descriptor_literal_in_place() {
 fn defined_accessors_share_one_form_per_transition() {
     use super::{define_accessor, len, metadata, metadata_shared, shared_layout_version};
     let mut runtime = TestRuntime::new();
-    abi::rooted(&mut *runtime.rt, 12, |rt, roots| {
+    abi::rooted(&mut *runtime.rt, 13, |rt, roots| {
         let names = ["base", "extra", "total", "other"].map(|name| intern::intern_static(rt, name).unwrap());
         let [base, extra, total, other] = names;
         roots.set(0, literal_template(rt, [base, extra].into_iter()).unwrap());
@@ -1000,6 +1023,16 @@ fn defined_accessors_share_one_form_per_transition() {
         assert!(define_accessor(rt, g, total, info, i(81)).unwrap());
         assert_eq!((shared_layout_version(g), g.mode.get()), (shared, super::SHARED_ACCESSOR_MODE));
         assert_eq!((lookup(rt, g, total).unwrap(), lookup(rt, g, extra).unwrap()), (Some(i(81)), Some(i(2))));
+        // A literal's accessor form has inline receivers only; a defined one's may have
+        // either storage, and says so to the readers that pick the load.
+        let owner_of = |dict| super::shared_layout_owner(dict).expect("shared layout");
+        assert!(!super::shared_layout_inline(owner_of(b)) && !super::shared_layout_inline(owner_of(g)));
+        let written = make(rt, roots, 12, true);
+        assert!(super::share_accessors(rt, written, &[1], info).unwrap());
+        assert!(super::shared_layout_inline(owner_of(written)));
+        assert!(define_accessor(rt, written, other, info, i(83)).unwrap());
+        assert!(!super::shared_layout_inline(owner_of(written)));
+        assert_eq!(lookup(rt, written, other).unwrap(), Some(i(83)));
         // A computed spelling of the key takes the same edge.
         let spelled = string::from_str(rt, "total").unwrap();
         roots.set(9, spelled);

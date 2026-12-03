@@ -77,8 +77,8 @@ fn named_own(rt: &mut Rt, map: Gc<Dict>, key: Gc<Str>) -> Option<Option<Value>> 
                 if shared != 0 && entry.index != ABSENT {
                     // SAFETY: a receiver of the layout keeps one value word, inline or in
                     // its buffer, for each entry of its template, which the version names.
-                    let value = unsafe { dict::shared_layout_value(map, entry.index) };
-                    return (!rt.is_lazy_import(value)).then_some(Some(value));
+                    // None is a lazy import (`dict::shared_layout_owner`).
+                    return Some(Some(unsafe { dict::shared_layout_value(map, entry.index) }));
                 }
                 return checked_value(rt, map, entry.index);
             }

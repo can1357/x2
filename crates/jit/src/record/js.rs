@@ -2037,8 +2037,16 @@ fn named_property(
         && dict::metadata(map).is_some()
         && js_runtime::own_data(access::runtime(rec), object, key.value(rec)).is_some()
     {
-        let receiver = rec.get(slot)?;
         let name = key.value(rec);
+        // A receiver sharing its layout's descriptors holds the value in its own word.
+        if key.constant.is_some()
+            && let Some(shared) = js_runtime::shared_slot(access::runtime(rec), object, name)
+            && shared.word == js_runtime::SharedWord::Data
+        {
+            let at = access::shared_layout_slot(rec, slot, map, shared)?;
+            return rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0).map(Some);
+        }
+        let receiver = rec.get(slot)?;
         if (key.constant.is_some() || key.load(rec)?.is_const())
             && let Some(value) = access::dict_versioned_get(rec, receiver, map, name)?
         {
@@ -2716,7 +2724,14 @@ fn polymorphic_read(rec: &mut Recorder, insn: &Insn, map: Gc<Dict>) -> RecResult
     let rt = access::runtime(rec);
     let lookup = if plain { dict::lookup_fast(rt, map, name) }
         else { js_runtime::own_data(rt, object, name).map(Some) };
-    let Some(observed) = lookup else { return generic::callg(rec, insn) };
+    let Some(observed) = lookup else {
+        // No data entry to resolve: an accessor's getter runs as a frame here as at any
+        // other read, which the generic step would enter unrecorded.
+        if insn.op == Op::JS_GET_PROP && own_getter_read(rec, insn, name)? {
+            return Ok(());
+        }
+        return generic::callg(rec, insn);
+    };
     let Some(observed) = observed else {
         // Misses at optional-field sites are often just as polymorphic as hits.
         // Never treat DICT_GET's refusal as absence: only DICT_LOOKUP distinguishes
@@ -3009,7 +3024,8 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 /// `R[A] = R[B].name` where the exact JS dict `R[B]` holds `name` as an own accessor, or
 /// inherits it from its prototype (`js_runtime::proto_holder`), and the getter is a JS
 /// function of at most `this` (`js_runtime::frame_getter`): the getter (found at every
-/// execution in the inline word of an object literal, `access::literal_accessor_word`, by
+/// execution in the value word of a receiver sharing its layout's descriptors,
+/// `access::shared_layout_slot`, by
 /// `js_dict_getter` or `js_proto_getter` at the trained entry and descriptor layout, else
 /// by `js_own_getter`) runs as an inlined frame with `R[B]` as `this`. A nested
 /// function is guarded by its code, not its identity: a literal's getter is a new closure in
@@ -3020,11 +3036,14 @@ fn own_getter_read(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bo
         return Ok(false);
     };
     let inherited = js_runtime::own_getter(access::runtime(rec), object, name).is_none();
-    // An object literal's getter is in the literal's own inline word: no helper finds it.
-    let literal = if inherited { None } else {
-        js_runtime::literal_getter_slot(access::runtime(rec), object, name).zip(Gc::<Dict>::exact(object))
+    // A receiver sharing its layout's descriptors keeps the getter in its own value word,
+    // or a `(getter, setter)` pair: no helper finds it.
+    let own_word = if inherited { None } else {
+        js_runtime::shared_slot(access::runtime(rec), object, name)
+            .filter(|shared| shared.word != js_runtime::SharedWord::Data)
+            .zip(Gc::<Dict>::exact(object))
     };
-    let bits = if literal.is_some() {
+    let bits = if own_word.is_some() {
         None
     } else if inherited {
         // No untrained form: the helper proves the receiver's miss and the holder's entry.
@@ -3035,8 +3054,11 @@ fn own_getter_read(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bo
     } else {
         vm::jit_api::js_cache::dict_getter_bits(access::runtime(rec), object, name)
     };
-    let word = match literal {
-        Some(((owner, index), map)) => Some(access::literal_accessor_word(rec, insn.b, map, owner, index)?),
+    let word = match own_word {
+        Some((shared, map)) => {
+            let at = access::shared_layout_slot(rec, insn.b, map, shared)?;
+            Some(access::accessor_word_getter(rec, at, shared.word == js_runtime::SharedWord::Pair)?)
+        }
         None => None,
     };
     let receiver = access::value_ref(rec, insn.b)?;
