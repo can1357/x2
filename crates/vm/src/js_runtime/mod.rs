@@ -1419,12 +1419,12 @@ fn default_allocation(rt: &Rt, class: Gc<Type>) -> bool {
     class.ty() == rt.ty(BuiltinType::Type)
         && match class.layout().kind {
             Some(abi::ObjKind::Instance) => {
-                mro::lookup_name(rt, class, Name::New) == rt.ty(BuiltinType::Object).slot(Slot::New)
+                mro::lookup_name_cached(rt, class, Name::New) == rt.ty(BuiltinType::Object).slot(Slot::New)
             }
             Some(abi::ObjKind::Exception) => objects::exceptions::new_allocates(rt, class),
             _ => false,
         }
-        && !mro::lookup_name(rt, class.ty(), Name::New)
+        && !mro::lookup_name_cached(rt, class.ty(), Name::New)
             .is_some_and(|new| objects::slots::is_data_descriptor(rt, new))
 }
 

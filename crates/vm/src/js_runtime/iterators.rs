@@ -476,7 +476,7 @@ fn trace_close_iterator(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> 
     }
     if instance::field(rt, iterator, super::protos::ARRAY_ITER_SOURCE).is_none()
         || (super::native_expando_storage(rt, iterator).is_none()
-            && super::control::array_iterator_close_keys(rt).is_some())
+            && super::control::array_iterator_close_absent(rt))
     {
         return Some(Ok(Value::UNDEFINED));
     }

@@ -289,6 +289,12 @@ pub fn array_iterator_close_keys(rt: &Rt) -> Option<[Gc<Dict>; 3]> {
     chain.iter().all(|&dict| dict::lookup_fast(rt, dict, key) == Some(None)).then_some(chain)
 }
 
+/// Whether a fresh array iterator has no `return` to call: the keys the binding guard
+/// last proved for [`array_iterator_close_keys`]'s chain, else the chain itself.
+pub(super) fn array_iterator_close_absent(rt: &mut Rt) -> bool {
+    array_binding_intact(rt) || refresh_array_binding(rt) || array_iterator_close_keys(rt).is_some()
+}
+
 fn array_binding_intact(rt: &Rt) -> bool {
     // SAFETY: JS helpers execute on the thread owning this Rt.
     let guard = unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_array_binding.get();
