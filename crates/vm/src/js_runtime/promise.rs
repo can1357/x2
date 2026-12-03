@@ -244,7 +244,7 @@ pub fn new_promise(vm: &mut VmThread) -> PyResult<Value> {
         None => registered(&mut vm.rt, &JS_PROMISE_TYPE)?,
     };
     // An UNBOUND state word represents a pending promise with no flags.
-    instance::new(&mut vm.rt, ty)
+    instance::new_fixed::<{ PROMISE_FIELDS as usize }>(&mut vm.rt, ty)
 }
 
 /// `Promise.resolve(x)` for `%Promise%`: `x` itself when it is an exact promise, else a new

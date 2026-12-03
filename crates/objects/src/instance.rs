@@ -810,6 +810,33 @@ pub fn new(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
     Ok(instance.value(rt))
 }
 
+/// [`new`] for a native type whose own instances have exactly `N` trailing fields, no inline
+/// attribute slots and no `__del__` (the native type itself, such as a JS `Promise`): the
+/// allocation's size class and the `UNBOUND` field stores are constants. Any other type (a
+/// subclass with more fields, inline attributes or a finalizer) goes through [`new`]. Runs no
+/// Python code.
+#[inline]
+pub fn new_fixed<const N: usize>(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
+    if trailing_fields(ty.layout()) != N
+        || ty.has_flags(TypeFlags::HAS_FINALIZER)
+        || ty.inline_capacity() != Some(0)
+    {
+        return new_outlined(rt, ty);
+    }
+    // SAFETY: as in `new`, with no inline slots; `ty` has `N` trailing fields and no
+    // finalizer, as `alloc_uninit_fields` requires.
+    let instance = unsafe { rt.alloc_uninit_fields::<Instance, N>(ty, size_of::<Instance>())? };
+    instance.init_counts(0, N as u16);
+    Ok(instance.value(rt))
+}
+
+/// [`new`] as a call, for the callers whose common case allocates otherwise.
+#[cold]
+#[inline(never)]
+fn new_outlined(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
+    new(rt, ty)
+}
+
 /// [`new`] with its first trailing fields set to `fields` (a native type's own state, such as
 /// a `datetime`'s), the others `UNBOUND`. For a type with exactly `N` trailing fields and no
 /// `__del__` (the native type itself) the allocation's size class and the field stores are
