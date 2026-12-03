@@ -1182,20 +1182,26 @@ fn js_reference_apply(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
 static JS_NEW: MethodDef = MethodDef::method(
     "_js_new",
     NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: js_new },
-).with_trace(trace_js_new);
+).with_trace(trace_js_new).with_probe(probe_js_new);
 
-/// `new ctor(...args)` from a trace when the construction runs no guest code: the `Proxy`
-/// constructor, or the builtin `Map`/`Set` over items its initializer reads natively
-/// ([`collections::trace_construct`]).
+/// Whether `new ctor(...args)` runs no guest code: the `Proxy` constructor, or the builtin
+/// `Map`/`Set` over items its initializer reads natively ([`collections::quiet_class`]).
+fn probe_js_new(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> bool {
+    args.split_first().is_some_and(|(&ctor, rest)| {
+        names.is_none() && (proxy::is_proxy_constructor(rt, ctor) || collections::quiet_class(rt, ctor, rest).is_some())
+    })
+}
+
 fn trace_js_new(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
     let (&ctor, rest) = args.split_first()?;
     if !names.is_none() {
         return None;
     }
     if proxy::is_proxy_constructor(rt, ctor) {
-        return Some(proxy::new_hook(rt, ctor, rest).map(|made| made.expect("the Proxy constructor constructs")));
+        return Some(proxy::create(rt, arg(rest, 0), arg(rest, 1)));
     }
-    collections::trace_construct(rt, ctor, rest)
+    let (class, map) = collections::quiet_class(rt, ctor, rest)?;
+    Some(collections::construct_quiet(rt, class, map, rest))
 }
 static JS_CONSTRUCTOR_RESULT: MethodDef = MethodDef::method(
     "_js_constructor_result",

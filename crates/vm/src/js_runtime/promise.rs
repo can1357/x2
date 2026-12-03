@@ -1356,11 +1356,11 @@ const R_HOST: usize = 2;
 static RESOLVE_FN: MethodDef = MethodDef::method(
     "",
     NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: resolving_resolve },
-).with_js_length(1).with_trace(trace_resolving_resolve);
+).with_js_length(1).with_trace(trace_resolving_resolve).with_probe(probe_resolving_resolve);
 static REJECT_FN: MethodDef = MethodDef::method(
     "",
     NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: resolving_reject },
-).with_js_length(1).with_trace(trace_resolving_reject);
+).with_js_length(1).with_trace(trace_resolving_reject).with_probe(probe_resolving_reject);
 
 /// `CreateResolvingFunctions(p)`: `(resolve, reject, record)`. The record remembers the
 /// owner thread's host, so a call from another thread settles `p` on its owner.
@@ -1428,12 +1428,20 @@ fn resolves_quietly(vm: &VmThread, value: Value) -> bool {
                 && pristine_then(vm)))
 }
 
+fn probe_resolving_resolve(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> bool {
+    names.is_none() && resolves_quietly(vm_of(rt), arg(args, 0))
+}
+
 fn trace_resolving_resolve(rt: &mut Rt, record: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
-    (names.is_none() && resolves_quietly(vm_of(rt), arg(args, 0))).then(|| resolving_call(rt, record, args, true))
+    probe_resolving_resolve(rt, record, args, names).then(|| resolving_call(rt, record, args, true))
+}
+
+fn probe_resolving_reject(rt: &mut Rt, _: Value, _: &[Value], names: Value) -> bool {
+    names.is_none() && queues_quietly(vm_of(rt))
 }
 
 fn trace_resolving_reject(rt: &mut Rt, record: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
-    (names.is_none() && queues_quietly(vm_of(rt))).then(|| resolving_call(rt, record, args, false))
+    probe_resolving_reject(rt, record, args, names).then(|| resolving_call(rt, record, args, false))
 }
 
 static CAPABILITY_EXECUTOR: MethodDef = MethodDef::method(
@@ -1520,13 +1528,13 @@ static PROMISE_METHODS: &[MethodDef] = &[
     MethodDef::method("throw", NativeFn::Positional { min: 1, max: 3, f: promise_throw }),
     MethodDef::method("close", NativeFn::NoArgs(promise_close)),
     MethodDef::method("__repr__", NativeFn::NoArgs(promise_repr)),
-    class_fn("resolve", static_resolve).with_trace(trace_static_resolve),
+    class_fn("resolve", static_resolve).with_trace(trace_static_resolve).with_probe(probe_static_resolve),
     class_fn("reject", static_reject),
     class_fn("all", static_all),
     class_fn("allSettled", static_all_settled),
-    class_fn("race", static_race).with_trace(trace_static_race),
+    class_fn("race", static_race).with_trace(trace_static_race).with_probe(probe_static_race),
     class_fn("any", static_any),
-    class_fn("withResolvers", static_with_resolvers).with_trace(trace_static_with_resolvers),
+    class_fn("withResolvers", static_with_resolvers).with_trace(trace_static_with_resolvers).with_probe(probe_static_with_resolvers),
     class_fn("try", static_try),
 ];
 
@@ -2080,11 +2088,14 @@ fn static_resolve(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Value> {
     resolve_with(vm_of(rt), ctor, arg(args, 0))
 }
 
-/// `Promise.resolve(x)` from a trace: `%Promise%` itself resolving quietly.
-fn trace_static_resolve(rt: &mut Rt, ctor: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+/// Whether `Promise.resolve(x)` runs no guest code: `%Promise%` itself resolving quietly.
+fn probe_static_resolve(rt: &mut Rt, ctor: Value, args: &[Value], names: Value) -> bool {
     let vm = vm_of(rt);
-    (names.is_none() && is_promise_ctor(&vm.rt, ctor) && resolves_quietly(vm, arg(args, 0)))
-        .then(|| resolved(vm, arg(args, 0)))
+    names.is_none() && is_promise_ctor(&vm.rt, ctor) && resolves_quietly(vm, arg(args, 0))
+}
+
+fn trace_static_resolve(rt: &mut Rt, ctor: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    probe_static_resolve(rt, ctor, args, names).then(|| resolved(vm_of(rt), arg(args, 0)))
 }
 
 fn static_reject(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Value> {
@@ -2109,9 +2120,14 @@ fn static_with_resolvers(rt: &mut Rt, ctor: Value, _: &[Value]) -> PyResult<Valu
     )
 }
 
-/// `Promise.withResolvers()` from a trace: `%Promise%` itself, which constructs natively.
+/// Whether `Promise.withResolvers()` runs no guest code: `%Promise%` itself, which
+/// constructs natively.
+fn probe_static_with_resolvers(rt: &mut Rt, ctor: Value, _: &[Value], names: Value) -> bool {
+    names.is_none() && is_promise_ctor(rt, ctor)
+}
+
 fn trace_static_with_resolvers(rt: &mut Rt, ctor: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
-    (names.is_none() && is_promise_ctor(rt, ctor)).then(|| static_with_resolvers(rt, ctor, args))
+    probe_static_with_resolvers(rt, ctor, args, names).then(|| static_with_resolvers(rt, ctor, args))
 }
 
 /// `Promise.try(fn, ...args)`: a promise of `fn(...args)`'s result or throw.
@@ -2328,17 +2344,37 @@ fn static_race(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Value> {
     Ok(target)
 }
 
-/// `Promise.race(items)` from a trace: `%Promise%` itself over an array the pristine array
-/// iterator walks, every item resolving quietly ([`resolves_quietly`]), so each item only
-/// stores or queues an adoption.
-fn trace_static_race(rt: &mut Rt, ctor: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+/// Whether `Promise.race(items)` runs no guest code: `%Promise%` itself over an array the
+/// pristine array iterator walks, every item resolving quietly ([`resolves_quietly`]), so
+/// each item only stores or queues an adoption.
+fn probe_static_race(rt: &mut Rt, ctor: Value, args: &[Value], names: Value) -> bool {
     let vm = vm_of(rt);
+    Gc::<List>::exact(arg(args, 0)).is_some_and(|items| {
+        names.is_none()
+            && is_promise_ctor(&vm.rt, ctor)
+            && super::control::plain_array_iteration(&vm.rt, arg(args, 0))
+            && (0..list::len(items)).all(|index| resolves_quietly(vm, item(items, index)))
+    })
+}
+
+fn trace_static_race(rt: &mut Rt, ctor: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    if !probe_static_race(rt, ctor, args, names) {
+        return None;
+    }
     let items = Gc::<List>::exact(arg(args, 0))?;
-    let quiet = names.is_none()
-        && is_promise_ctor(&vm.rt, ctor)
-        && super::control::plain_array_iteration(&vm.rt, arg(args, 0))
-        && (0..list::len(items)).all(|index| resolves_quietly(vm, item(items, index)));
-    quiet.then(|| static_race(rt, ctor, args))
+    let vm = vm_of(rt);
+    Some(new_promise(vm).and_then(|target| {
+        // What `static_race` does for each item the probe accepted, without the iterator.
+        let u = Value::UNDEFINED;
+        let outcome = (0..list::len(items)).try_for_each(|index| {
+            let next = resolved(vm, item(items, index))?;
+            push(vm, next, ReactionKind::Adopt, target, u, u)
+        });
+        if outcome.is_err() {
+            reject_abrupt(vm, target)?;
+        }
+        Ok(target)
+    }))
 }
 
 /// `new AggregateError(errors, message)`.

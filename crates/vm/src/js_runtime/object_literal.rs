@@ -33,15 +33,17 @@ pub(super) static WITH_PROTO: MethodDef = MethodDef::method(
 pub(super) static ACCESSORS: MethodDef = MethodDef::method(
     "_js_object_accessors",
     NativeFn::Positional { min: 2, max: 2, f: accessors },
-).with_trace(trace_accessors);
+).with_trace(trace_accessors).with_probe(probe_accessors);
 
-/// [`accessors`] from a trace: it only rewrites entries of the fresh literal.
+/// Whether the window is the compiler's: [`accessors`] then only rewrites entries of the
+/// fresh literal.
+fn probe_accessors(_: &mut Rt, _: Value, args: &[Value], names: Value) -> bool {
+    let &[object, slots] = args else { return false };
+    names.is_none() && Gc::<Dict>::downcast(object).is_some() && Gc::<objects::tuple::Tuple>::exact(slots).is_some()
+}
+
 fn trace_accessors(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
-    let &[object, slots] = args else { return None };
-    let literal = names.is_none()
-        && Gc::<Dict>::downcast(object).is_some()
-        && Gc::<objects::tuple::Tuple>::exact(slots).is_some();
-    literal.then(|| accessors(rt, this, args))
+    probe_accessors(rt, this, args, names).then(|| accessors(rt, this, args))
 }
 
 fn accessors(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

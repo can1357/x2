@@ -188,21 +188,28 @@ pub(super) fn is_iterator(rt: &Rt, value: Value) -> bool {
 /// The table of a `Map`/`Set` for an insertion or an iterator, created on first use.
 #[inline]
 fn storage(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    // An exact collection needs no subtype walk.
-    if let Some(existing) = exact_storage(rt, this) {
-        return Ok(existing);
+    // An exact collection needs no subtype walk, with or without its table.
+    if is_exact(rt, this) {
+        // SAFETY: as in `exact_storage`.
+        let storage = unsafe { instance::field_unchecked(this, STORAGE) };
+        return if storage.is_unbound() { new_storage(rt, this) } else { Ok(storage) };
     }
     storage_slow(rt, this)
+}
+
+/// Whether `this` is an exact `Map` or `Set`.
+#[inline]
+fn is_exact(rt: &Rt, this: Value) -> bool {
+    this.is_obj() && {
+        let ty = Some(rt.type_of(this));
+        ty == type_rt(rt, &JS_MAP_TYPE) || ty == type_rt(rt, &JS_SET_TYPE)
+    }
 }
 
 /// The existing table of an exact `Map` or `Set`.
 #[inline]
 fn exact_storage(rt: &Rt, this: Value) -> Option<Value> {
-    if !this.is_obj() {
-        return None;
-    }
-    let ty = Some(rt.type_of(this));
-    if ty != type_rt(rt, &JS_MAP_TYPE) && ty != type_rt(rt, &JS_SET_TYPE) {
+    if !is_exact(rt, this) {
         return None;
     }
     // SAFETY: the exact collection types have a trailing storage field. Only
@@ -291,11 +298,11 @@ pub unsafe fn trace_empty_collection(rt: &mut Rt, class: Gc<Type>) -> PyResult<V
     instance::new(rt, class)
 }
 
-/// `new Map(items)`/`new Set(items)` of the builtin class `ctor` from a compiled trace, when
-/// the construction runs no guest code: the class keeps its builtin `__new__` and
-/// initializer ([`empty_collection_plan`]) and `items` is absent or an array the pristine
-/// array iterator walks (of hole-free `[key, value]` arrays for a `Map`). `None` otherwise.
-pub(super) fn trace_construct(rt: &mut Rt, ctor: Value, args: &[Value]) -> Option<PyResult<Value>> {
+/// The class and whether it is `Map` when `new ctor(items)` constructs the builtin `Map` or
+/// `Set` without guest code: the class keeps its builtin `__new__` and initializer
+/// ([`empty_collection_plan`]) and `items` is absent or an array the pristine array iterator
+/// walks (of hole-free `[key, value]` arrays for a `Map`). `None` otherwise.
+pub(super) fn quiet_class(rt: &Rt, ctor: Value, args: &[Value]) -> Option<(Gc<Type>, bool)> {
     let (class, ..) = empty_collection_plan(rt, ctor)?;
     let map = type_rt(rt, &JS_MAP_TYPE) == Some(class);
     let iterable = args.first().copied().unwrap_or(Value::UNDEFINED);
@@ -312,12 +319,31 @@ pub(super) fn trace_construct(rt: &mut Rt, ctor: Value, args: &[Value]) -> Optio
             return None;
         }
     }
-    Some(abi::rooted(rt, 1, |rt, roots| {
+    Some((class, map))
+}
+
+/// `new Map(items)`/`new Set(items)` of a [`quiet_class`].
+pub(super) fn construct_quiet(rt: &mut Rt, class: Gc<Type>, map: bool, args: &[Value]) -> PyResult<Value> {
+    let iterable = args.first().copied().unwrap_or(Value::UNDEFINED);
+    abi::rooted(rt, 1, |rt, roots| {
         let object = instance::new(rt, class)?;
         roots.set(0, object);
-        if map { map_init(rt, object, iterable) } else { set_init(rt, object, iterable) }?;
+        match Gc::<List>::exact(iterable) {
+            // The accepted array's own elements, in order: what its pristine iterator gives.
+            Some(items) if !map => {
+                let target = storage(rt, object)?;
+                let table = table::of(&target);
+                let mut index = 0;
+                while let Some(item) = list::item_at(items, index) {
+                    let key = table.key(rt, item);
+                    table.set(rt, target, key, key.value())?;
+                    index += 1;
+                }
+            }
+            _ => drop(if map { map_init(rt, object, iterable) } else { set_init(rt, object, iterable) }?),
+        }
         Ok(object)
-    }))
+    })
 }
 
 /// Iterates an iterable, feeding each item to `each`.
@@ -346,7 +372,7 @@ pub(super) static MAP_METHODS: &[MethodDef] = &[
     MethodDef::static_method("__new__", NativeFn::Keywords(collection_new)),
     MethodDef::method("__init__", NativeFn::JsOneArg(map_init)),
     MethodDef::method("get", NativeFn::JsOneArg(map_get)),
-    MethodDef::method("set", NativeFn::JsTwoArgs(map_set)),
+    MethodDef::method("set", NativeFn::JsTwoArgs(map_set)).with_trace(trace_map_set),
     MethodDef::method("has", NativeFn::JsOneArg(collection_has)),
     MethodDef::method("delete", NativeFn::JsOneArg(collection_delete)),
     MethodDef::method("clear", NativeFn::JsNoArgs(collection_clear)),
@@ -546,6 +572,13 @@ fn map_set(rt: &mut Rt, this: Value, key: Value, value: Value) -> PyResult<Value
     Ok(this)
 }
 
+/// `set` from a trace where the recorder has no table to lower it on (the first insertion
+/// makes it): an insertion runs no guest code.
+fn trace_map_set(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let value = |index: usize| args.get(index).copied().unwrap_or(Value::UNDEFINED);
+    names.is_none().then(|| map_set(rt, this, value(0), value(1)))
+}
+
 fn collection_has(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let Some(target) = existing(rt, this)? else {
         return Ok(Value::FALSE);
@@ -668,7 +701,7 @@ fn size(rt: &mut Rt, this: Value) -> PyResult<Value> {
 pub(super) static SET_METHODS: &[MethodDef] = &[
     MethodDef::static_method("__new__", NativeFn::Keywords(collection_new)),
     MethodDef::method("__init__", NativeFn::JsOneArg(set_init)),
-    MethodDef::method("add", NativeFn::JsOneArg(set_add)),
+    MethodDef::method("add", NativeFn::JsOneArg(set_add)).with_trace(trace_set_add),
     MethodDef::method("has", NativeFn::JsOneArg(collection_has)),
     MethodDef::method("delete", NativeFn::JsOneArg(collection_delete)),
     MethodDef::method("clear", NativeFn::JsNoArgs(collection_clear)),
@@ -701,6 +734,11 @@ fn set_add(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let key = table.key(rt, key);
     table.set(rt, target, key, key.value())?;
     Ok(this)
+}
+
+/// `add` from a trace, as [`trace_map_set`].
+fn trace_set_add(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    names.is_none().then(|| set_add(rt, this, args.first().copied().unwrap_or(Value::UNDEFINED)))
 }
 
 fn set_for_each(rt: &mut Rt, this: Value, callback: Value, this_arg: Value) -> PyResult<Value> {

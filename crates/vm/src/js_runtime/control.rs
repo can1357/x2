@@ -54,7 +54,30 @@ static OBJECT_KEYS_VERSION: StateKey = StateKey::new("js.Object.prototype enumer
 pub(super) static CONTROL: MethodDef = MethodDef::method(
     "_js_control", NativeFn::Positional { min: 2, max: 4, f: dispatch },
 )
-.as_intrinsic(objects::Intrinsic::JsControl);
+.as_intrinsic(objects::Intrinsic::JsControl)
+.with_trace(trace_control)
+.with_probe(probe_control);
+
+/// The literal's array and whether the source is a `Map` when a control call runs no guest
+/// code where the recorder has no lowering of its own: `[...source]` of a `Map` or `Set`
+/// that its builtin iterator walks natively ([`plain_table`]).
+fn plain_spread(rt: &Rt, args: &[Value], names: Value) -> Option<(Gc<List>, bool)> {
+    let &[op, target, source] = args else { return None };
+    if !names.is_none() || !op.is_int() || op.as_int() != JsControlOp::ArraySpread as i64 {
+        return None;
+    }
+    Some((Gc::<List>::exact(target)?, plain_table(rt, source)?))
+}
+
+fn probe_control(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> bool {
+    plain_spread(rt, args, names).is_some()
+}
+
+fn trace_control(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let (target, map) = plain_spread(rt, args, names)?;
+    let drained = super::collections::drain_plain(rt, args[2], map, |rt, value| list::append(rt, target, value));
+    Some(drained.map(|()| args[1]))
+}
 static DEFAULT_ITERATOR_DEF: MethodDef = MethodDef::method(
     "[Symbol.iterator]", NativeFn::Positional { min: 1, max: 1, f: default_iterator },
 )

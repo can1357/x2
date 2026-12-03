@@ -243,7 +243,10 @@ fn types_promise_details(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
 // ---------------------------------------------------------------------------------------
 
 /// `ProxyCreate(target, handler)`.
-fn create(rt: &mut Rt, target: Value, handler: Value) -> PyResult<Value> {
+///
+/// # Errors
+/// `TypeError` unless both are objects.
+pub(super) fn create(rt: &mut Rt, target: Value, handler: Value) -> PyResult<Value> {
     if !is_js_object(target) || !is_js_object(handler) {
         return Err(type_error(rt, "Cannot create proxy with a non-object as target or handler"));
     }
