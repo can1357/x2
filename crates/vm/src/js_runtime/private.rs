@@ -21,6 +21,7 @@
 //! alone, so it never mixes the two.
 
 use core::cell::Cell;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use abi::Value;
 use compiler::opflags::JsPrivateOp;
 use gc::Tracer;
@@ -137,6 +138,39 @@ pub(super) static PRIVATE: MethodDef = MethodDef::method(
 /// Whether `def` is the `js_private` helper's definition.
 pub fn is_helper(def: &MethodDef) -> bool {
     core::ptr::eq(def, &PRIVATE)
+}
+
+/// The operations table of the brands [`call`] has made, zero before the first. The table's
+/// address is not a link-time constant every use agrees on, so the one place that makes
+/// brands records the address its objects carry.
+static BRAND_OPERATIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// The operations word of the native object `value`.
+///
+/// # Safety
+/// `value` is a live `Native`.
+#[inline(always)]
+unsafe fn operations_of(value: &Value) -> usize {
+    // SAFETY: caller contract; the word sits at this offset of every `Native`.
+    unsafe { value.as_ptr::<u8>().add(native::Native::OPERATIONS_OFFSET).cast::<usize>().read() }
+}
+
+/// The brand a private access names with `token`, by the identity of its operations table
+/// before the payload type's 128-bit id ([`native::get`]): the inline reads and writes run
+/// this once per `#member` access.
+#[inline(always)]
+fn brand_of(token: &Value) -> Option<&Brand> {
+    if Gc::<native::Native>::downcast(*token).is_some() {
+        // SAFETY: a live `Native`.
+        let operations = unsafe { operations_of(token) };
+        if operations != 0 && operations == BRAND_OPERATIONS.load(Ordering::Relaxed) {
+            // SAFETY: a published table means an initialized payload, and this one is the
+            // table of a `Brand`: a table holds its payload type's id, so no other payload
+            // type shares it.
+            return Some(unsafe { native::get_unchecked::<Brand>(token) });
+        }
+    }
+    native::get::<Brand>(token)
 }
 
 /// The field holding slot 0 of `brand`'s elements in `obj` when `obj` keeps them in fields
@@ -284,7 +318,7 @@ pub fn trace_read(selector: i64, obj: Value, token: Value) -> Option<Value> {
     if !matches!(op, JsPrivateOp::GetData | JsPrivateOp::Has) {
         return None;
     }
-    let brand = native::get::<Brand>(&token)?;
+    let brand = brand_of(&token)?;
     let value = element(brand, obj, slot);
     if op == JsPrivateOp::GetData {
         return value;
@@ -357,7 +391,7 @@ pub fn quick_write(rt: &Rt, args: &[Value]) -> Option<Value> {
     let &[selector, obj, token, value] = args else { return None };
     if !selector.is_int() { return None; }
     let (op, slot) = JsPrivateOp::decode(selector.as_int())?;
-    let brand = native::get::<Brand>(&token)?;
+    let brand = brand_of(&token)?;
     if slot >= brand.accessors.len() || !matches!(op, JsPrivateOp::SetField | JsPrivateOp::Field | JsPrivateOp::Method) {
         return None;
     }
@@ -429,7 +463,10 @@ fn dispatch(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
         let ty = registered(rt, &BRAND_TYPE)?;
         let entries = weak_collections::new_sparse_map(rt)?;
         let brand = Brand { names: obj, entries, accessors, owner: Cell::new(None), first: Cell::new(0) };
-        return native::alloc(rt, ty, brand);
+        let token = native::alloc(rt, ty, brand)?;
+        // SAFETY: the allocation just published this live `Native`.
+        BRAND_OPERATIONS.store(unsafe { operations_of(&token) }, Ordering::Relaxed);
+        return Ok(token);
     }
     let token = *args.get(2).ok_or_else(|| rt.raise(Exc::SystemError, "missing private brand"))?;
     let Some(brand) = native::get::<Brand>(&token).filter(|brand| slot < brand.accessors.len()) else {

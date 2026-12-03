@@ -124,17 +124,21 @@ fn contents(raw: Value, lazy: Option<usize>) -> Value {
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn LOAD_CELL(st: &mut St, o: impl Operands) -> Ctl {
-    // A captured value is the value: never empty, read with no further test.
-    // SAFETY: D is a verified U operand and A a verified register.
-    unsafe {
-        if let CellSource::Value(index) = running_code(st).cells().get_unchecked(o.d()).source {
-            st.w(o.a(), closure_entry(st, index));
-            return Ctl::Next;
+    // One read of the descriptor decides the whole load.
+    // SAFETY: D is a verified U operand and A a verified register; a slot or closure
+    // descriptor names a live cell, and only a lazy slot may hold a raw binding value.
+    let value = unsafe {
+        match running_code(st).cells().get_unchecked(o.d()).source {
+            // A captured value is the value: never empty, read with no further test.
+            CellSource::Value(index) => {
+                st.w(o.a(), closure_entry(st, index));
+                return Ctl::Next;
+            }
+            CellSource::Closure(index) => (&*closure_entry(st, index).as_ptr::<ClosureCell>()).get(),
+            CellSource::Slot(slot) => (&*st.r(slot as usize).as_ptr::<ClosureCell>()).get(),
+            CellSource::LazySlot(slot) => contents(st.r(slot as usize), Some(slot as usize)),
         }
-    }
-    // SAFETY: D is a verified U operand.
-    let (raw, lazy) = unsafe { resolve_cell(st, o.d()) };
-    let value = contents(raw, lazy);
+    };
     if value.is_unbound() {
         let _ = slow!(st, o, cell_error(st.th, o.d()));
         return Ctl::Raise;

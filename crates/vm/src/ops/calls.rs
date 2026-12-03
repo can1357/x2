@@ -222,9 +222,25 @@ unsafe fn enter_js_loose(st: &mut St, o: impl Operands, callee: Value) -> Option
 ///
 /// # Safety
 /// The X word is fetched. `method` tells whether B is the `receiver/NO_SELF` slot.
-#[inline]
+#[inline(always)]
 unsafe fn enter_function_adapter(st: &mut St, o: impl Operands, callee: Value, method: bool) -> Option<Ctl> {
-    if !callee.is_obj() { return None; }
+    // Every other callee, which is nearly all of them, is told apart by its definition
+    // alone, so a native call site pays neither a call nor the window decoding.
+    if !descr::native_def(callee)
+        .is_some_and(|def| matches!(def.intrinsic, Some(Intrinsic::JsFunctionCall | Intrinsic::JsFunctionApply)))
+    {
+        return None;
+    }
+    // SAFETY: forwarded caller contract.
+    unsafe { enter_adapted_function(st, o, callee, method) }
+}
+
+/// [`enter_function_adapter`] for a callee whose definition is one of the two adapters.
+///
+/// # Safety
+/// As [`enter_function_adapter`].
+#[inline(never)]
+unsafe fn enter_adapted_function(st: &mut St, o: impl Operands, callee: Value, method: bool) -> Option<Ctl> {
     // SAFETY: B is in a verified method window, or holds the first plain argument.
     let staged = if method || o.c() != 0 { unsafe { st.r(o.b()) } } else { return None; };
     let has_self = method && !staged.is_no_self();
@@ -1913,12 +1929,42 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         let index = st.fetch().bits() as usize;
         (call_site(st, index), st.r(o.b() - 2))
     };
+    // SAFETY: the code owns the record.
+    let cache = unsafe { *site };
+    // A private field, method or brand check read inline; a private getter runs as a frame.
+    // First, and not cold: every `#field` read and write of JS class code is such a call.
+    // The plan's callee is the private helper, which no adapter or other plan below takes.
+    if cache.aux == NATIVE_JS_PRIVATE && callee == cache.cached && cache.version != quicken::POISON {
+        // SAFETY: B..B+C is the verified argument window of this call; both answers only
+        // read, and the runtime borrow ends with them.
+        let args =
+            unsafe { slice::from_raw_parts(st.base.wrapping_add(o.b()).cast_const(), o.c()) };
+        let quick = js_runtime::private_quick(args).or_else(|| {
+            // SAFETY: `st.th` is the running runtime; the stores allocate nothing.
+            js_runtime::private_quick_write(unsafe { Rt::from_thread_ref(st.th) }, args)
+        });
+        if let Some(value) = quick {
+            quicken::plans::taken(Op::CALL_NATIVE, "js_private");
+            // SAFETY: A is a verified register.
+            unsafe { st.w(o.a(), value) };
+            return Ctl::Next;
+        }
+        generic!(st, o);
+        if let Some((getter, takes_receiver)) = js_runtime::private_getter(args) {
+            quicken::plans::taken(Op::CALL_NATIVE, "js_private_getter");
+            let receiver = [args[1]];
+            let inputs: &[Value] = if takes_receiver { &receiver } else { &[] };
+            // SAFETY: the getter's exact arity is `inputs.len()`; the call is one
+            // instruction whose X word was fetched.
+            return unsafe {
+                frame::enter_py_above(st, o, getter, inputs, AfterCall::Write(o.a()))
+            };
+        }
+    }
     // SAFETY: the X word is fetched and the plain argument window was verified.
     if let Some(ctl) = unsafe { enter_function_adapter(st, o, callee, false) } {
         return ctl;
     }
-    // SAFETY: the code owns the record.
-    let cache = unsafe { *site };
     // The JS plans below are tested in their own `aux` branches, cold for Python's calls.
     if matches!(cache.aux, NATIVE_JS_NEW_CLASS | NATIVE_JS_NEW_FUNCTION | NATIVE_JS_NEW_NATIVE | NATIVE_JS_NEW_BUILTIN) {
         cold_path();
@@ -1968,37 +2014,6 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             // SAFETY: A is a verified register.
             unsafe { st.w(o.a(), value) };
             return Ctl::Next;
-        }
-    }
-    // A private field, method or brand check read inline; a private getter runs as a frame.
-    // Not cold: every `#field` read and write of JS class code is such a call.
-    if cache.aux == NATIVE_JS_PRIVATE {
-        if callee == cache.cached && cache.version != quicken::POISON {
-            // SAFETY: B..B+C is the verified argument window of this call; both answers only
-            // read, and the runtime borrow ends with them.
-            let args =
-                unsafe { slice::from_raw_parts(st.base.wrapping_add(o.b()).cast_const(), o.c()) };
-            let quick = js_runtime::private_quick(args).or_else(|| {
-                // SAFETY: `st.th` is the running runtime; the stores allocate nothing.
-                js_runtime::private_quick_write(unsafe { Rt::from_thread_ref(st.th) }, args)
-            });
-            if let Some(value) = quick {
-                quicken::plans::taken(Op::CALL_NATIVE, "js_private");
-                // SAFETY: A is a verified register.
-                unsafe { st.w(o.a(), value) };
-                return Ctl::Next;
-            }
-            generic!(st, o);
-            if let Some((getter, takes_receiver)) = js_runtime::private_getter(args) {
-                quicken::plans::taken(Op::CALL_NATIVE, "js_private_getter");
-                let receiver = [args[1]];
-                let inputs: &[Value] = if takes_receiver { &receiver } else { &[] };
-                // SAFETY: the getter's exact arity is `inputs.len()`; the call is one
-                // instruction whose X word was fetched.
-                return unsafe {
-                    frame::enter_py_above(st, o, getter, inputs, AfterCall::Write(o.a()))
-                };
-            }
         }
     }
     // A JS control call answered inline (`js_runtime::control_quick`: an array destructured
@@ -2694,115 +2709,119 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             rt.type_of(receiver).version.get() == cache.version
         };
         if likely(fits) {
-            if aux & AUX_EMIT != 0 {
-                generic!(st, o);
-                // SAFETY: the X word is fetched; the receiver passed the site's type-version
-                // guard, which its `_events` slot relies on.
-                if let Some(ctl) = unsafe { crate::emit::start(st, o, Some(site)) } {
-                    quicken::plans::taken(Op::CALL_METHOD_NATIVE, "emit");
-                    return ctl;
+            // One test sends a site with none of the plans below, every plain native method
+            // call, straight to its body.
+            if aux & AUX_PLANNED != 0 {
+                if aux & AUX_EMIT != 0 {
+                    generic!(st, o);
+                    // SAFETY: the X word is fetched; the receiver passed the site's type-version
+                    // guard, which its `_events` slot relies on.
+                    if let Some(ctl) = unsafe { crate::emit::start(st, o, Some(site)) } {
+                        quicken::plans::taken(Op::CALL_METHOD_NATIVE, "emit");
+                        return ctl;
+                    }
                 }
-            }
-            if o.fast()
-                && let Some(method) = collection_method(aux)
-            {
-                // SAFETY: the call window is verified, and the receiver version pins
-                // exact Map or Set for these plans. Missing JS arguments are undefined.
-                let value = unsafe {
-                    method.run(
-                        Rt::from_thread_ref(st.th),
-                        receiver,
-                        method_arg(st, o, 1),
-                        if matches!(method, CollectionMethod::Set) {
-                            method_arg(st, o, 2)
-                        } else {
-                            Value::UNDEFINED
-                        },
-                    )
-                };
-                if let Some(value) = value {
-                    quicken::plans::taken(Op::CALL_METHOD_NATIVE, "map_leaf");
-                    // SAFETY: A is a verified register.
-                    unsafe { st.w(o.a(), value) };
-                    return Ctl::Next;
-                }
-                // A leaf decline has no visible effects. The generic variant invokes
-                // the ordinary native body, with the frame published.
-                generic!(st, o);
-            }
-            if cache.aux & AUX_GENERATOR_STEP != 0 {
-                // SAFETY: the verified method window holds the receiver and any argument.
-                if let Some((object, sent)) = unsafe { generator_step(st, o, receiver) } {
-                    quicken::plans::taken(Op::CALL_METHOD_NATIVE, "generator_step");
-                    // SAFETY: the X word was fetched; `generator_step` checked the state.
-                    return unsafe { generator::resume_from_call(st, o, object, sent, o.a()) };
-                }
-                // A running or finished generator, a fresh one sent a value, or tracing:
-                // the native body raises or reports.
-                generic!(st, o);
-            }
-            if cache.aux & AUX_LIST_APPEND != 0
-                && let Some(list) = Gc::<List>::exact(receiver)
-            {
-                // SAFETY: B+1 is the verified first argument of the method window.
-                let item = unsafe { st.r(o.b() + 1) };
-                // The append allocates nothing.
-                if !watched_store(list.header_ptr(), item)
-                    // SAFETY: the store needs no barrier (tested just before).
-                    && unsafe { list::append_unwatched(list, item) }
+                if o.fast()
+                    && let Some(method) = collection_method(aux)
                 {
-                    quicken::plans::taken(Op::CALL_METHOD_NATIVE, "list_append");
-                    // SAFETY: A is a verified register.
+                    // SAFETY: the call window is verified, and the receiver version pins
+                    // exact Map or Set for these plans. Missing JS arguments are undefined.
+                    let value = unsafe {
+                        method.run(
+                            Rt::from_thread_ref(st.th),
+                            receiver,
+                            method_arg(st, o, 1),
+                            if matches!(method, CollectionMethod::Set) {
+                                method_arg(st, o, 2)
+                            } else {
+                                Value::UNDEFINED
+                            },
+                        )
+                    };
+                    if let Some(value) = value {
+                        quicken::plans::taken(Op::CALL_METHOD_NATIVE, "map_leaf");
+                        // SAFETY: A is a verified register.
+                        unsafe { st.w(o.a(), value) };
+                        return Ctl::Next;
+                    }
+                    // A leaf decline has no visible effects. The generic variant invokes
+                    // the ordinary native body, with the frame published.
+                    generic!(st, o);
+                }
+                if cache.aux & AUX_GENERATOR_STEP != 0 {
+                    // SAFETY: the verified method window holds the receiver and any argument.
+                    if let Some((object, sent)) = unsafe { generator_step(st, o, receiver) } {
+                        quicken::plans::taken(Op::CALL_METHOD_NATIVE, "generator_step");
+                        // SAFETY: the X word was fetched; `generator_step` checked the state.
+                        return unsafe { generator::resume_from_call(st, o, object, sent, o.a()) };
+                    }
+                    // A running or finished generator, a fresh one sent a value, or tracing:
+                    // the native body raises or reports.
+                    generic!(st, o);
+                }
+                if cache.aux & AUX_LIST_APPEND != 0
+                    && let Some(list) = Gc::<List>::exact(receiver)
+                {
+                    // SAFETY: B+1 is the verified first argument of the method window.
+                    let item = unsafe { st.r(o.b() + 1) };
+                    // The append allocates nothing.
+                    if !watched_store(list.header_ptr(), item)
+                        // SAFETY: the store needs no barrier (tested just before).
+                        && unsafe { list::append_unwatched(list, item) }
+                    {
+                        quicken::plans::taken(Op::CALL_METHOD_NATIVE, "list_append");
+                        // SAFETY: A is a verified register.
+                        unsafe { st.w(o.a(), Value::NONE) };
+                        return Ctl::Next;
+                    }
+                    // Growth or a watched heap store runs in the generic variant (D8), straight through
+                    // `list::append` rather than the descriptor's entry decoding.
+                    generic!(st, o);
+                    quicken::plans::taken(Op::CALL_METHOD_NATIVE, "list_append_grow");
+                    let _ = slow!(st, o, list_append(st.th, list, item));
+                    // SAFETY: A is a verified register; a failed append never reaches it.
                     unsafe { st.w(o.a(), Value::NONE) };
                     return Ctl::Next;
                 }
-                // Growth or a watched heap store runs in the generic variant (D8), straight through
-                // `list::append` rather than the descriptor's entry decoding.
-                generic!(st, o);
-                quicken::plans::taken(Op::CALL_METHOD_NATIVE, "list_append_grow");
-                let _ = slow!(st, o, list_append(st.th, list, item));
-                // SAFETY: A is a verified register; a failed append never reaches it.
-                unsafe { st.w(o.a(), Value::NONE) };
-                return Ctl::Next;
-            }
-            if o.fast()
-                && let Some(leaf) = MethodLeaf::from_id((aux & LEAF_MASK) >> LEAF_SHIFT)
-            {
-                // SAFETY: the call window is verified; a missing JS argument is undefined.
-                let (rt, arg) = unsafe { (Rt::from_thread_ref(st.th), method_arg(st, o, 1)) };
-                if let Some(value) = leaf.run(rt, receiver, arg) {
-                    quicken::plans::taken(Op::CALL_METHOD_NATIVE, "js_leaf");
-                    // SAFETY: A is a verified register.
-                    unsafe { st.w(o.a(), value) };
-                    return Ctl::Next;
+                if o.fast()
+                    && let Some(leaf) = MethodLeaf::from_id((aux & LEAF_MASK) >> LEAF_SHIFT)
+                {
+                    // SAFETY: the call window is verified; a missing JS argument is undefined.
+                    let (rt, arg) = unsafe { (Rt::from_thread_ref(st.th), method_arg(st, o, 1)) };
+                    if let Some(value) = leaf.run(rt, receiver, arg) {
+                        quicken::plans::taken(Op::CALL_METHOD_NATIVE, "js_leaf");
+                        // SAFETY: A is a verified register.
+                        unsafe { st.w(o.a(), value) };
+                        return Ctl::Next;
+                    }
+                    // A leaf decline has no visible effects: the generic variant calls the
+                    // native body, with the frame published.
+                    generic!(st, o);
                 }
-                // A leaf decline has no visible effects: the generic variant calls the
-                // native body, with the frame published.
-                generic!(st, o);
-            }
-            if cache.aux & AUX_STR_JOIN != 0
-                // SAFETY: the verified method window and X word are as in CALL_METHOD.
-                && let Some(result) = unsafe { join_generator(st, o, callee) }
-            {
-                return result;
-            }
-            // `ag.next(v?)` on an idle JS async generator: its frame runs in this driver and
-            // the call gives the request's promise once the frame leaves (ADR 0196).
-            if aux & AUX_ASYNC_NEXT != 0 {
-                generic!(st, o);
-                // Only a compiler-marked, immediately awaited result can carry scheduling
-                // permission. Read the current frame's provenance, not host.draining:
-                // user callbacks can also run with the host draining its queue.
-                // SAFETY: `st.base` is live, and specialization verified that the word
-                // after the successor JMP is the internal YIELD of this unique call site.
-                let projected = unsafe {
-                    (aux & AUX_PROJECTED_NEXT != 0 && generator::is_scheduler_owned_async_frame(st.base))
-                        .then(|| st.pc.add(1))
-                };
-                // SAFETY: only the generic variant reaches this point; X fetched, window verified.
-                if let Some(ctl) = unsafe { js_runtime::method_next_call(st, o, projected) } {
-                    quicken::plans::taken(Op::CALL_METHOD_NATIVE, "async_next");
-                    return ctl;
+                if cache.aux & AUX_STR_JOIN != 0
+                    // SAFETY: the verified method window and X word are as in CALL_METHOD.
+                    && let Some(result) = unsafe { join_generator(st, o, callee) }
+                {
+                    return result;
+                }
+                // `ag.next(v?)` on an idle JS async generator: its frame runs in this driver and
+                // the call gives the request's promise once the frame leaves (ADR 0196).
+                if aux & AUX_ASYNC_NEXT != 0 {
+                    generic!(st, o);
+                    // Only a compiler-marked, immediately awaited result can carry scheduling
+                    // permission. Read the current frame's provenance, not host.draining:
+                    // user callbacks can also run with the host draining its queue.
+                    // SAFETY: `st.base` is live, and specialization verified that the word
+                    // after the successor JMP is the internal YIELD of this unique call site.
+                    let projected = unsafe {
+                        (aux & AUX_PROJECTED_NEXT != 0 && generator::is_scheduler_owned_async_frame(st.base))
+                            .then(|| st.pc.add(1))
+                    };
+                    // SAFETY: only the generic variant reaches this point; X fetched, window verified.
+                    if let Some(ctl) = unsafe { js_runtime::method_next_call(st, o, projected) } {
+                        quicken::plans::taken(Op::CALL_METHOD_NATIVE, "async_next");
+                        return ctl;
+                    }
                 }
             }
             if let Some(entry) = cache.construct {
@@ -2851,6 +2870,16 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     }
     call_miss!(st, o, site, miss_call_method)
 }
+
+/// The `aux` bits of every [`CALL_METHOD_NATIVE`] plan that answers or enters without the
+/// cached native body: a site with none of them set calls that body.
+const AUX_PLANNED: u32 = AUX_EMIT
+    | AUX_MAP_MASK
+    | AUX_GENERATOR_STEP
+    | AUX_LIST_APPEND
+    | LEAF_MASK
+    | AUX_STR_JOIN
+    | AUX_ASYNC_NEXT;
 
 /// Reads the Map method's argument `offset`, or uses the JS default if omitted.
 ///

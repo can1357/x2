@@ -1517,6 +1517,16 @@ pub(super) fn mirror_first_way(site: &mut AttrCache, form: Op, object: Value) {
         }
         (Op::JS_LOAD_METHOD_CACHED, Some(Plan::Method { version: v, function, shadow, .. })) => {
             (version, slot, cached) = (v, shadow_field(shadow), function);
+            // The trained receiver is an `Instance` of the plan's class that has the shadow
+            // field among its own: every receiver passing the version guard has it too.
+            if slot < INSTANCE_FIELD
+                && slot != u32::from(instance::INLINE_DICT_FIELD)
+                && let Some(receiver) = Gc::<Instance>::downcast(object)
+                && receiver.ty().version.get() == v
+                && (slot as usize) < instance::trailing_fields(receiver.ty().layout())
+            {
+                slot |= INSTANCE_FIELD;
+            }
         }
         (Op::JS_LOAD_METHOD_CACHED, Some(Plan::Dict { guard: DictGuard::Keys(keys), index, proto_type: 0 })) => {
             // Keys versions are unique: the receiver that has it is the dict trained on.
@@ -1687,6 +1697,26 @@ fn holder_method(site: &AttrCache, object: Value, keys: u32) -> Option<Value> {
 
 /// `AttrCache::index` of a mirrored method whose receivers have no `__dict__` to shadow it.
 const NO_SHADOW_FIELD: u32 = u32::MAX;
+
+/// Flag on a mirrored method's shadow field ([`mirror_first_way`]): receivers of the
+/// mirrored type version are `Instance`s holding that field, so a hit reads it with no
+/// family or bounds test. Field indices are 16 bits wide.
+const INSTANCE_FIELD: u32 = 1 << 31;
+
+/// Whether nothing shadows a method whose shadow field is `field`, on a receiver that
+/// passed the type-version guard `field` was recorded with.
+#[inline(always)]
+fn unshadowed(rt: &Rt, object: Value, field: u32) -> bool {
+    if field == NO_SHADOW_FIELD {
+        return true;
+    }
+    if field & INSTANCE_FIELD != 0 {
+        // SAFETY: the flag is set only beside the type version of an `Instance` class with
+        // more than `field` fields, which the caller's guard matched on this receiver.
+        return unsafe { instance::field_unchecked(object, field & !INSTANCE_FIELD) }.is_unbound();
+    }
+    instance::field(rt, object, field).is_unbound()
+}
 
 /// The field a method hit requires unset, as a mirrored method's `AttrCache::index`.
 #[inline(always)]
@@ -1862,9 +1892,7 @@ pub(super) fn load_method_mono(rt: &Rt, site: &AttrCache, object: Value) -> Opti
                 _ => None,
             })
         };
-        if let Some((function, field)) = way
-            && (field == NO_SHADOW_FIELD || instance::field(rt, object, field).is_unbound())
-        {
+        if let Some((function, field)) = way && unshadowed(rt, object, field) {
             return Some((function, object));
         }
     }
