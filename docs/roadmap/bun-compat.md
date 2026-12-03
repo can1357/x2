@@ -284,7 +284,7 @@ Node-API works.
 | `node:stream` + `promises` + `web` + `consumers` | 721 + 5 + 171 + 13 | 30 | 372 | 3 / 234 | — |
 | `node:zlib` | 657 | 20 | 82 | 9 / 62 | partial |
 | `node:readline` + `readline/promises` | 118 + 48 | 17 | 118 | 7 / 22 | — |
-| `node:tty` | 141 | 12 | 220 | 0 / 3 | — |
+| `node:tty` | 141 | 12 | 220 | 0 / 3 | partial (`isatty`, `ReadStream` and `WriteStream`, which `process.stdin` and `process.stdout`/`stderr` are on a terminal) |
 
 The web streams globals (`ReadableStream`, `WritableStream`, `TransformStream`, the reader,
 writer and controller classes, the queuing strategies, `CompressionStream`,

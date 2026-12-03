@@ -126,6 +126,60 @@ process.stdout.write("ready\n");
 }
 
 #[test]
+fn js_tty_streams_report_the_terminal_resize_and_read_raw_keys() {
+    let mut pty = Pty::open();
+    let mut child = Command::new(support::x2())
+        .args(["-e", r#"
+const tty = require("node:tty");
+const fs = require("node:fs");
+const output = process.stdout;
+const input = new tty.ReadStream(0);
+const fake = new tty.ReadStream(fs.openSync("/dev/null", "r"));
+fake.on("error", error => output.write(`${error.syscall} failed, raw ${fake.isRaw}\n`));
+fake.setRawMode(true);
+fake.destroy();
+console.log(tty.isatty(0), tty.isatty(1), process.stdin instanceof tty.ReadStream, output instanceof tty.WriteStream, process.stderr instanceof tty.WriteStream);
+output.write(`${output.columns}x${output.rows}\n`);
+output.on("resize", () => output.write(`resize ${output.columns}x${output.rows}\n`));
+input.setRawMode(true);
+input.setEncoding("utf8");
+input.once("data", key => {
+    output.write(`key ${key.charCodeAt(0)}\n`);
+    input.setRawMode(false);
+    input.destroy();
+});
+output.write("ready\n");
+"#])
+        .stdin(pty.stream())
+        .stdout(pty.stream())
+        .stderr(pty.stream())
+        .spawn()
+        .expect("start JS on the terminal");
+    let mut output = Vec::new();
+    assert!(pty.read_until(&mut child, &mut output, |s| s.contains("ready")).is_none(), "{output:?}");
+    let size = libc::winsize {
+        ws_row: 30,
+        ws_col: 120,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `size` is a valid winsize for the open master. The child has no controlling
+    // terminal, so it hears of the change only from the signal sent below.
+    assert_eq!(unsafe { libc::ioctl(pty.master.as_raw_fd(), libc::TIOCSWINSZ, &raw const size) }, 0);
+    // SAFETY: plain signal to the child this test started.
+    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGWINCH) }, 0);
+    assert!(pty.read_until(&mut child, &mut output, |s| s.contains("resize")).is_none(), "{output:?}");
+    pty.master.write_all(b"\x01").expect("type Ctrl+A without Enter");
+    let status = pty.read_until(&mut child, &mut output, |_| false).expect("terminal child exited");
+    assert!(status.success(), "{status}: {output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output),
+        "setRawMode failed, raw false\r\ntrue true true true true\r\n100x24\r\nready\r\n\
+         resize 120x30\r\nkey 1\r\n"
+    );
+}
+
+#[test]
 fn a_terminal_session_runs_the_highlighting_auto_indenting_repl() {
     let mut pty = Pty::open();
     let history = env::temp_dir().join(format!("x2-repl-history-{}", process::id()));

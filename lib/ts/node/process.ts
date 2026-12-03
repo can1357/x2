@@ -42,7 +42,9 @@ import {
 	validateString,
 	validateUint32,
 } from "internal:validators";
-import type { stdin } from "internal:stdin";
+import type { Input } from "internal:stdin";
+import { writeBytes } from "internal:pyutil";
+import type * as Tty from "node:tty";
 import { ArrayPrototypeJoin, ArrayPrototypePop, ArrayPrototypePush, ObjectDefineProperty, StringPrototypeEndsWith, StringPrototypeIncludes, StringPrototypeSplit, StringPrototypeStartsWith } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -122,26 +124,14 @@ function envText(value: Dynamic): string {
 	return typeof value === "string" ? value : value.decode("utf-8", "surrogateescape");
 }
 
-/** Writes the bytes of `view` to the Python text stream `stream`, after its pending text. */
-function writeBytes(stream: Dynamic, view: Dynamic): void {
-	const data = builtins.bytes(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
-	const binary = builtins.getattr(stream, "buffer", null);
-	if (binary === null) {
-		stream.write(data.decode("utf-8", "replace"));
-		return;
-	}
-	stream.flush();
-	binary.write(data);
-}
-
 /**
- * `process.stdout` / `process.stderr`: writes go to Python's `sys.stdout` / `sys.stderr`
- * and complete before `write` returns, so the `Writable` state shows nothing buffered
+ * `process.stdout` / `process.stderr` off a terminal, where they are no `tty.WriteStream`:
+ * writes go to Python's `sys.stdout` / `sys.stderr` and complete before `write` returns,
+ * so the `Writable` state shows nothing buffered
  * (`writableLength` 0, never `writableNeedDrain`) and `end()` finishes at once.
  */
 class WriteStream extends EventEmitter {
 	fd: number;
-	isTTY: boolean | undefined;
 	_name: string;
 	/** Bun's `writableHighWaterMark` for stdio. */
 	readonly writableHighWaterMark = 65536;
@@ -157,23 +147,6 @@ class WriteStream extends EventEmitter {
 		super();
 		this.fd = fd;
 		this._name = name;
-		if (posix.isatty(fd)) {
-			this.isTTY = true;
-			let columns = this.columns;
-			let rows = this.rows;
-			const resize = () => {
-				if (this.columns === columns && this.rows === rows) return;
-				columns = this.columns;
-				rows = this.rows;
-				this.emit("resize");
-			};
-			this.on("newListener", (event: unknown) => {
-				if (event === "resize" && this.listenerCount(event) === 0) process.on("SIGWINCH", resize);
-			});
-			this.on("removeListener", (event: unknown) => {
-				if (event === "resize" && this.listenerCount(event) === 0) process.removeListener("SIGWINCH", resize);
-			});
-		}
 	}
 
 	/** Writes a string (in `encoding`, default UTF-8) or the bytes of a Buffer or typed array. */
@@ -194,7 +167,6 @@ class WriteStream extends EventEmitter {
 		} else {
 			throw invalidArgType("chunk", ["string", "Buffer", "TypedArray", "DataView"], chunk);
 		}
-		if (this.isTTY) stream.flush();
 		if (typeof callback === "function") loop.nextTick(callback);
 		return true;
 	}
@@ -215,14 +187,11 @@ class WriteStream extends EventEmitter {
 	get writableFinished(): boolean {
 		return this.writableEnded;
 	}
+}
 
-	get columns(): number | undefined {
-		return this.isTTY ? posix.get_terminal_size(this.fd).columns : undefined;
-	}
-
-	get rows(): number | undefined {
-		return this.isTTY ? posix.get_terminal_size(this.fd).lines : undefined;
-	}
+/** `process.stdout` (`fd` 1) or `process.stderr` (2): a `tty.WriteStream` on a terminal. */
+function stdio(fd: number, name: string): WriteStream | Tty.WriteStream {
+	return posix.isatty(fd) ? new (natives.builtin("node:tty").WriteStream)(fd) : new WriteStream(fd, name);
 }
 
 /** `process.hrtime([previous])`: `[seconds, nanoseconds]` of a monotonic clock (the fake
@@ -309,7 +278,9 @@ function runtimeOptions(): string[] {
 
 let argvCache: string[] | undefined;
 let argvSource: Dynamic;
-let stdinCache: typeof stdin | undefined;
+let stdinCache: Input | undefined;
+let stdoutCache: WriteStream | Tty.WriteStream | undefined;
+let stderrCache: WriteStream | Tty.WriteStream | undefined;
 let envCache: Dynamic;
 let configCache: Dynamic;
 let featuresCache: Dynamic;
@@ -636,11 +607,12 @@ class Process extends EventEmitter {
 	pid: number;
 	execPath: string;
 	execArgv: string[];
-	stdout: WriteStream;
-	stderr: WriteStream;
 	nextTick: (callback: Listener, ...args: Dynamic[]) => void;
 	hrtime: Dynamic;
 	declare mainModule: Dynamic;
+	declare stdin: Input;
+	declare stdout: WriteStream | Tty.WriteStream;
+	declare stderr: WriteStream | Tty.WriteStream;
 	/** The Node version Bun reports (`v26.3.0`). */
 	version: string;
 	/** Bun's source revision (`Bun.revision`). */
@@ -673,8 +645,6 @@ class Process extends EventEmitter {
 		this.pid = posix.getpid();
 		this.execPath = sys.executable;
 		this.execArgv = standalone?.execArgv ?? runtimeOptions();
-		this.stdout = new WriteStream(1, "stdout");
-		this.stderr = new WriteStream(2, "stderr");
 		this.nextTick = loop.nextTick;
 		this.hrtime = hrtime;
 		// CommonJS entry metadata is an own property, but the module need not exist yet.
@@ -690,11 +660,23 @@ class Process extends EventEmitter {
 				natives.setMainModule(value);
 			},
 		});
-	}
-
-	/** The input stream is opened lazily, after process and the stream library are initialized. */
-	get stdin(): typeof stdin {
-		return stdinCache ??= natives.builtin("internal:stdin").stdin;
+		// Node's own getters: each stream is made on first read, after process and the
+		// stream library are initialized, and only then loads its modules.
+		ObjectDefineProperty(this, "stdin", {
+			configurable: true,
+			enumerable: true,
+			get: () => stdinCache ??= natives.builtin("internal:stdin").createStdin(),
+		});
+		ObjectDefineProperty(this, "stdout", {
+			configurable: true,
+			enumerable: true,
+			get: () => stdoutCache ??= stdio(1, "stdout"),
+		});
+		ObjectDefineProperty(this, "stderr", {
+			configurable: true,
+			enumerable: true,
+			get: () => stderrCache ??= stdio(2, "stderr"),
+		});
 	}
 
 	/** `[execPath, absolute script path, ...arguments]`, following `sys.argv`. */
@@ -1238,7 +1220,7 @@ class Process extends EventEmitter {
 	}
 
 	/** `process.stdin`, resumed. */
-	openStdin(): typeof stdin {
+	openStdin(): Input {
 		const input = this.stdin;
 		input.resume();
 		return input;
