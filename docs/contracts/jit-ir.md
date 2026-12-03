@@ -784,13 +784,13 @@ private; offsets are derived from the `#[repr(C)]` definitions cited and re-chec
 | 11 | `func.kbase` | 16 | ptr | `Function.kbase` (crates/vm/src/function.rs:82-101) |
 | 12 | `func.entry` | 24 | ptr | `Function.entry` |
 | 13 | `func.code` | 32 | ptr | `Function.code` |
-| 14 | `func.version` | 40 | u32 | `Function.version` |
-| 15 | `func.fast_arity` | 44 | u16 | `Function.fast_arity` |
-| 16 | `func.globals` | 56 | val | `Function.globals` (after `positional_arity` and `receiver_arity`, not IR fields) |
-| 17 | `func.builtins` | 64 | val | |
-| 18 | `func.defaults` | 72 | val | |
-| 19 | `func.kwdefaults` | 80 | val | |
-| 20 | `func.closure` | 88 | val | |
+| 14 | `func.version` | 12 | u32 | `Function.version` (the header's `aux` word) |
+| 15 | `func.fast_arity` | 40 | u16 | `Function.fast_arity` |
+| 16 | `func.globals` | 48 | val | `Function.globals` (after `positional_arity`, `receiver_arity` and the layout flags, not IR fields) |
+| 17 | `func.builtins` | 56 | val | |
+| 18 | `func.defaults` | 88 | val | a full function's tail (after the `__dict__` field at 72); a compact function has no such word, no trace loads it |
+| 19 | `func.kwdefaults` | 96 | val | as `func.defaults` |
+| 20 | `func.closure` | 64 | val | |
 | 21 | `cell.contents` | 16 | val | `ClosureCell.contents` (crates/vm/src/cell.rs:19-22) |
 | 22 | `rangeit.current` | 16 | val | `RangeIter.current` (crates/objects/src/range.rs:54-59) |
 | 23 | `rangeit.step` | 24 | val | `RangeIter.step` |

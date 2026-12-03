@@ -3786,7 +3786,9 @@ unsafe extern "C" fn make_function(
         ),
     ] {
         if spec.inputs.contains(flag) {
-            vm::function::init_field(&vm.rt, function, field, window[offset]);
+            if vm::function::init_input(&mut vm.rt, function, field, window[offset]).is_err() {
+                return Value::ERR.to_bits();
+            }
             offset += 1;
         }
     }

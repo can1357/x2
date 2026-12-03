@@ -1171,7 +1171,7 @@ fn getframemodulename(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
     audit(vm, "sys._getframemodulename", &[argument])?;
     let frame = vm.python_frames().nth(depth.max(0) as usize);
     Ok(frame.map_or(Value::NONE, |frame| {
-        frame.function.field(function::FunctionField::Module)
+        function::field_value(&vm.rt, frame.function, function::FunctionField::Module)
     }))
 }
 fn excepthook(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

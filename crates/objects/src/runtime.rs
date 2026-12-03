@@ -301,6 +301,8 @@ pub struct RtShared {
     pub(crate) builtin_methods: [&'static [MethodDef]; BuiltinType::COUNT],
     /// Content-size function per storage family, to locate trailing fields of any object.
     pub(crate) content_sizes: [Option<SizeFn>; 256],
+    /// Size function per storage family of the content after an object's trailing fields.
+    pub(crate) tail_sizes: [Option<SizeFn>; 256],
     /// Next type version tag; 0 once exhausted.
     pub(crate) next_type_version: u32,
     /// The C API's collector hooks and their state ([`Rt::set_capi_hooks`]); `None` until
@@ -434,6 +436,7 @@ impl RtShared {
             bytes_warning: 0,
             builtin_methods: [NO_METHODS; BuiltinType::COUNT],
             content_sizes: [None; 256],
+            tail_sizes: [None; 256],
             next_type_version: 1,
             capi: None,
             capi_releases: 0,

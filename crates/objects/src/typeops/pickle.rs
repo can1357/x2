@@ -349,7 +349,9 @@ pub fn allocation_size(rt: &Rt, value: Value) -> usize {
     // SAFETY: `size` is the registered content-size function of the object's family.
     let content = unsafe { size(object) };
     let fields = rt.fields(value).map_or(0, |fields| fields.len());
-    fields_offset(content) + fields * size_of::<Value>()
+    // SAFETY: registered with the content-size function, for the same family.
+    let tail = rt.shared.get().tail_sizes[family as usize].map_or(0, |size| unsafe { size(object) });
+    fields_offset(content) + fields * size_of::<Value>() + tail
 }
 
 /// The reduction of a native descriptor or bound method: `(getattr, (owner, name))`.

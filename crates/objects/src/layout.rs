@@ -75,6 +75,12 @@ pub unsafe trait HeapObject: Sized {
         size_of::<Self>()
     }
 
+    /// Bytes of content after the trailing fields, for a family whose objects do not all
+    /// have the same members (a `function`'s tail).
+    fn tail_size(&self) -> usize {
+        0
+    }
+
     /// Frees the out-of-line memory of a dying object and returns how many bytes that was.
     ///
     /// # Safety
@@ -562,16 +568,23 @@ unsafe fn trace_census_fields(object: NonNull<GcHeader>, content: usize, tracer:
 /// The collector's size entry for family `T`: content plus trailing fields.
 unsafe fn size_object<T: HeapObject>(object: NonNull<GcHeader>) -> usize {
     // SAFETY: the collector passes live objects of the registered family.
-    let content = unsafe { object.cast::<T>().as_ref() }.size();
+    let this = unsafe { object.cast::<T>().as_ref() };
+    let content = this.size();
     // SAFETY: as above.
     let fields = unsafe { Fields::at(object, content) }.len();
-    fields_offset(content) + fields * size_of::<Value>()
+    fields_offset(content) + fields * size_of::<Value>() + this.tail_size()
 }
 
 /// The collector's release entry for family `T`.
 unsafe fn release_object<T: HeapObject>(object: NonNull<GcHeader>) -> usize {
     // SAFETY: the collector calls this once on a dying object of family `T`.
     unsafe { object.cast::<T>().as_ref().release() }
+}
+
+/// The tail-size entry for family `T`: what follows the fields.
+unsafe fn tail_size<T: HeapObject>(object: NonNull<GcHeader>) -> usize {
+    // SAFETY: called on live objects of family `T` only.
+    unsafe { object.cast::<T>().as_ref() }.tail_size()
 }
 
 /// The content-size entry for family `T`, used to find the fields of untyped objects.
@@ -595,6 +608,7 @@ impl Rt {
         };
         self.shared.get_mut().heap.register_kind(T::KIND, ops);
         self.shared.get_mut().content_sizes[T::KIND as usize] = Some(content_size::<T>);
+        self.shared.get_mut().tail_sizes[T::KIND as usize] = Some(tail_size::<T>);
     }
 
     /// Allocates an object of family `T` and Python type `ty`: `size` bytes of zeroed content

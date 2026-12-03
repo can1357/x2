@@ -1,0 +1,47 @@
+arrow arrow arrow None None None {} 0 [] code True
+plain plain plain None None None {} 0 [] code True
+method method method None None None {} 0 [] code True
+ctor __init__ Klass.__init__ None None None {} 0 [] code True
+member get Klass.get None None None {} 0 [] code True
+static make Klass.make None None None {} 0 [] code False
+gen gen gen None None None {} 0 [] code True
+async later later None None None {} 0 [] code True
+bound builtin_function_or_method 5 bound plain|0|undefined|
+arrow n_arrow Q.n_arrow ('arrow', 1) {'k': 'arrow'} doc arrow {'a': <class 'int'>} 1 ['attr', 'other'] code True
+ js arrow|2|undefined| -> n_arrow|2|undefined|attr,other
+plain n_plain Q.n_plain ('plain', 1) {'k': 'plain'} doc plain {'a': <class 'int'>} 1 ['attr', 'other', 'prototype'] code True
+ js plain|1|object| -> n_plain|1|object|attr,other
+method n_method Q.n_method ('method', 1) {'k': 'method'} doc method {'a': <class 'int'>} 1 ['attr', 'other'] code True
+ js method|1|undefined| -> n_method|1|undefined|attr,other
+ctor n_ctor Q.n_ctor ('ctor', 1) {'k': 'ctor'} doc ctor {'a': <class 'int'>} 1 ['attr', 'other'] code True
+ js __init__|1|undefined| -> n_ctor|1|undefined|attr,other
+member n_member Q.n_member ('member', 1) {'k': 'member'} doc member {'a': <class 'int'>} 1 ['attr', 'other'] code True
+ js get|0|undefined| -> n_member|0|undefined|attr,other
+static n_static Q.n_static ('static', 1) {'k': 'static'} doc static {'a': <class 'int'>} 1 ['attr', 'other'] code False
+ js make|1|undefined| -> n_static|1|undefined|attr,other
+gen n_gen Q.n_gen ('gen', 1) {'k': 'gen'} doc gen {'a': <class 'int'>} 1 ['attr', 'other', 'prototype'] code True
+ js gen|0|object| -> n_gen|0|object|attr,other
+async n_async Q.n_async ('async', 1) {'k': 'async'} doc async {'a': <class 'int'>} 1 ['attr', 'other'] code True
+ js later|0|undefined| -> n_async|0|undefined|attr,other
+3 3 8 9 1
+['', 'one', '', ''] [0, 1, 2, 3]
+[True, True, False, True] [None, None, None, (3,)]
+moved moved
+None
+free vars: True
+call ('py', (1, 2, 3)) None
+call 5 (1,)
+arrow 5 None True
+named (1, 2) {'k': 1} 11
+pyclone 11 (10,) {'k': 0} __main__
+n_plain Q.n_plain doc plain True 3
+pyfn pyfn Python docs. True True 0
+True
+True True True
+PicklingError
+13
+True True
+pyfn pyfn pyfn (5,) {'k': 7} Python docs. {} 0 [] code True
+kwonly: True
+3 True
+done

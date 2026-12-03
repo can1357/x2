@@ -1196,8 +1196,8 @@ pub(crate) struct InlineFunc {
     pub(crate) tuple: Option<Bump>,
     /// The captures: the window's first `cells` values.
     pub(crate) cells: usize,
-    /// Where the module comes from.
-    pub(crate) module: ModuleRead,
+    /// Where the module comes from; `None` for a compact function, which stores none.
+    pub(crate) module: Option<ModuleRead>,
     /// The next function version's address.
     pub(crate) version: u64,
     /// The function-watcher hook's address.
@@ -1213,8 +1213,9 @@ pub(crate) struct InlineFunc {
 
 /// The inline plan of the `NEWFUNC` at `r` when the runtime's allocation data `alloc` is
 /// known and the function is a closure of at most two captures without optional inputs
-/// (defaults, annotations) or a docstring, made by a constant parent whose globals are an
-/// exact dict with a cacheable keys version and `__name__`, if any, in an embedded table.
+/// (defaults, annotations) or a docstring, made by a constant parent whose globals, unless
+/// the function is compact (`vm::function::is_compact`: no `__module__` word), are an exact
+/// dict with a cacheable keys version and `__name__`, if any, in an embedded table.
 /// A guarded `NEWFUNC` of fewer than two captures takes any parent when the recorder left a
 /// constant function in the second window word (`record::access::make_function`): the
 /// machine code checks that the parent shares that witness's globals and builtins.
@@ -1248,15 +1249,20 @@ pub(crate) fn inline_func_plan(alloc: Option<AllocFast>, ir: &IrBuf, r: IrRef) -
     let (globals, builtins) = (function.globals(), function.builtins());
     let witness = (origin != parent).then(|| [globals.to_bits(), builtins.to_bits()]);
     let image = vm::function::image(code, globals, builtins)?;
-    let names = Gc::<Dict>::exact(globals)?;
-    let version = names.keys_version.get();
-    if version == 0 || version == u32::MAX {
-        return None;
-    }
-    let key = Gc::<Str>::exact(Value::from_bits(alloc.dunder_name))?;
-    let slot = match dict::str_entry_index(names, key) {
-        Some(index) => Some(dict::embedded_value_slot(names, index)?.addr() as u64),
-        None => None,
+    let module = if vm::function::is_compact(&code) {
+        None
+    } else {
+        let names = Gc::<Dict>::exact(globals)?;
+        let version = names.keys_version.get();
+        if version == 0 || version == u32::MAX {
+            return None;
+        }
+        let key = Gc::<Str>::exact(Value::from_bits(alloc.dunder_name))?;
+        let slot = match dict::str_entry_index(names, key) {
+            Some(index) => Some(dict::embedded_value_slot(names, index)?.addr() as u64),
+            None => None,
+        };
+        Some(ModuleRead { dict: names.as_ptr().addr() as u64, version, slot })
     };
     // SAFETY: the runtime's heap, which lives as long as the runtime and never moves
     // (`AllocFast`); only its cursor addresses are read.
@@ -1273,7 +1279,7 @@ pub(crate) fn inline_func_plan(alloc: Option<AllocFast>, ir: &IrBuf, r: IrRef) -
         image,
         tuple,
         cells,
-        module: ModuleRead { dict: names.as_ptr().addr() as u64, version, slot },
+        module,
         version: alloc.function_version,
         watch: alloc.function_watch,
         args,
@@ -1324,7 +1330,7 @@ impl Hoisted {
                 for bump in bumps.iter().flatten() {
                     note(&mut cursors, bump.cursor, in_loop && costly(bump.cursor));
                 }
-                let module = [plan.module.dict, plan.module.slot.unwrap_or(0)];
+                let module = plan.module.map_or([0; 2], |module| [module.dict, module.slot.unwrap_or(0)]);
                 let headers = plan.tuple.map_or([0; 2], |tuple| tuple.header);
                 for word in [plan.watch, plan.version].into_iter().chain(module).chain(headers) {
                     if word != 0 && costly(word) {

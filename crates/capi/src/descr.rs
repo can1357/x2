@@ -1884,7 +1884,7 @@ pub unsafe extern "C" fn PyFunction_GetModule(op: *mut PyObject) -> *mut PyObjec
             "Objects/funcobject.c:405",
             Role::FuncModule,
             false,
-            |_, function| Ok(function.field(FunctionField::Module)),
+            |rt, function| Ok(function::field_value(rt, function, FunctionField::Module)),
         )
     }
 }
@@ -2233,7 +2233,8 @@ pub unsafe extern "C" fn PyFunction_SetVectorcall(func: *mut PyObject, vectorcal
         )
     });
     if restore {
-        function::redirect(vm, function, None);
+        // Restoring stores nothing a function has no word for: it cannot fail.
+        let _ = function::redirect(vm, function, None);
         return;
     }
     let address = vectorcall.map_or(0, |entry| entry as usize);
@@ -2245,14 +2246,14 @@ pub unsafe extern "C" fn PyFunction_SetVectorcall(func: *mut PyObject, vectorcal
         let shown = function.shown_code();
         // Restoring the Python entry later must not leave an active frame unlinked.
         vm::code::prepare(vm, shown)?;
-        vm::code::new_vectorcall_trampoline(vm, shown, callee)
+        let trampoline = vm::code::new_vectorcall_trampoline(vm, shown, callee)?;
+        function::redirect(vm, function, Some(trampoline))
     })();
-    match made {
-        Ok(trampoline) => function::redirect(vm, function, Some(trampoline)),
-        Err(_) => vm.rt.report_pending_unraisable(
+    if made.is_err() {
+        vm.rt.report_pending_unraisable(
             Value::NONE,
             "Exception ignored in PyFunction_SetVectorcall",
-        ),
+        );
     }
 }
 

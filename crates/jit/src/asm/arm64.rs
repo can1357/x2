@@ -4414,7 +4414,10 @@ fn newfunc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, helper: usize, image: imag
         Ok(Some(gpr(reg)))
     };
     let watch = take(plan.watch, false, cx)?;
-    let names = take(plan.module.dict, false, cx)?;
+    let names = match plan.module {
+        Some(module) => take(module.dict, false, cx)?,
+        None => None,
+    };
     let version = take(plan.version, false, cx)?;
     let fcur = take(plan.function.cursor, true, cx)?;
     let (tcur, header) = match plan.tuple {
@@ -4424,7 +4427,8 @@ fn newfunc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, helper: usize, image: imag
         ),
         None => (None, [None; 2]),
     };
-    let slot = match plan.module.slot {
+    let module_slot = plan.module.and_then(|module| module.slot);
+    let slot = match module_slot {
         Some(slot) => take(slot, false, cx)?,
         None => None,
     };
@@ -4479,7 +4483,7 @@ fn newfunc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, helper: usize, image: imag
     let at = |base: Gpr, offset: usize| Addr::Scaled(base, offset as i64);
     let top = gc::Cursor::TOP_OFFSET;
     // The module: `globals['__name__']` at the entry the keys check below proved.
-    if let Some(entry) = plan.module.slot {
+    if let Some(entry) = module_slot {
         cx.be.emit(enc::ldst(IntMem::StrX, TMP, at(object, Function::MODULE_OFFSET)))?;
         cx.be.emit(enc::ldst(IntMem::LdrX, TMP, at(slot.unwrap_or(TMP), 0)))?;
         if slot.is_none() {
@@ -4552,17 +4556,19 @@ fn newfunc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, helper: usize, image: imag
         cx.be.imm(Gpr::LR, plan.version)?;
     }
     // The globals' keys version the module entry was found under.
-    check(cx, enc::b_cond(Cond::Ne, 0))?;
-    let keys = u64::from(plan.module.version);
-    if keys < 4096 {
-        cx.be.emit(enc::cmp_imm(Width::W, TMP, keys as u32, false))?;
-    } else {
-        cx.be.emit(enc::cmp(Width::W, TMP, TMP2, Shift::Lsl, 0))?;
-        cx.be.imm(TMP2, keys)?;
-    }
-    cx.be.emit(enc::ldst(IntMem::LdrW, TMP, at(names.unwrap_or(TMP2), Field::DictKeysVersion.offset() as usize)))?;
-    if names.is_none() {
-        cx.be.imm(TMP2, plan.module.dict)?;
+    if let Some(module) = plan.module {
+        check(cx, enc::b_cond(Cond::Ne, 0))?;
+        let keys = u64::from(module.version);
+        if keys < 4096 {
+            cx.be.emit(enc::cmp_imm(Width::W, TMP, keys as u32, false))?;
+        } else {
+            cx.be.emit(enc::cmp(Width::W, TMP, TMP2, Shift::Lsl, 0))?;
+            cx.be.imm(TMP2, keys)?;
+        }
+        cx.be.emit(enc::ldst(IntMem::LdrW, TMP, at(names.unwrap_or(TMP2), Field::DictKeysVersion.offset() as usize)))?;
+        if names.is_none() {
+            cx.be.imm(TMP2, module.dict)?;
+        }
     }
     // No function watcher (`try_new` declines while one is registered).
     check(cx, enc::cbz(true, Width::X, TMP, 0))?;

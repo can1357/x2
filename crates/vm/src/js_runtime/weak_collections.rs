@@ -403,7 +403,7 @@ pub(super) fn trusted_len(map: Value) -> usize {
 
 /// Identity lookup in a runtime-owned weak side table, such as the table
 /// created by `js_private` for a lexical brand. No allocation, coercion or GC.
-pub(super) fn trusted_get(map: Value, key: Value) -> Option<Value> {
+pub(crate) fn trusted_get(map: Value, key: Value) -> Option<Value> {
     native::get::<WeakTable>(&map)?.get(key)
 }
 

@@ -686,7 +686,9 @@ fn enum_call(
         let vm = unsafe { vm::VmThread::from_rt(rt) };
         vm.python_frames()
             .next()
-            .map_or(Value::NONE, |frame| frame.function.field(vm::function::FunctionField::Module))
+            .map_or(Value::NONE, |frame| {
+                vm::function::field_value(&vm.rt, frame.function, vm::function::FunctionField::Module)
+            })
     } else {
         module
     };

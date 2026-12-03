@@ -1,0 +1,40 @@
+arrow arrow:001 2:001 undefined length,name 
+plain plain:001 1:001 object length,name,prototype 
+method method:001 1:001 undefined length,name 
+acc get acc:001 0:001 undefined length,name 
+comp comp1:001 0:001 undefined length,name 
+anon anon:001 0:001 undefined length,name 
+iter [Symbol.iterator]:001 0:001 undefined length,name 
+Klass Klass:001 1:001 object length,make,name,prototype,s s
+Sub Sub:001 0:001 object length,name,prototype 
+proto get:001 0:001 undefined length,name 
+stat make:001 1:001 undefined length,name 
+field f:001 0:001 undefined length,name 
+sfield s:001 0:001 undefined length,name 
+gen gen:001 0:001 object length,name,prototype 
+later later:001 0:001 undefined length,name 
+agen agen:001 0:001 object length,name,prototype 
+bound bound plain:001 0:001 undefined length,name 
+rebound bound bound plain:001 0:001 undefined length,name 
+boundKlass bound Klass:001 1:001 undefined length,name 
+fnexpr fnexpr:001 0:001 object length,name,prototype 
+named inner:001 0:001 object length,name,prototype 
+TypeError
+ 0  0 length,name
+one 0  1 length,name
+deux 0  2 length,name
+ 7  3 length,name
+ 0 extra 4 length,name,extra
+ 0  5 length
+true,true,true,true,true,false
+0 3000 31 n291 291
+1 3000 31 n291 291
+2 3000 31 n291 291
+3 3000 31 n291 291
+dyn,dyn2,dyn3,dyn4
+#priv Named 0 get
+2 n 2 s,extra
+8 true true
+true 3 3 6 3 bound plain bound bound plain 0
+true string
+9 0 false true deux
