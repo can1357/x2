@@ -89,6 +89,29 @@ pub unsafe fn CALL(st: &mut St, o: impl Operands) -> Ctl {
         if let Some(ctl) = unsafe { enter_js_reference(st, o, o.c()) } {
             return ctl;
         }
+        // SAFETY: the X word is fetched and the window verified.
+        if let Some(function) = Gc::<Function>::exact(unsafe { st.r(o.b()) })
+            && o.b() >= abi::FRAME_HEADER_SLOTS
+            && call::is_js_coroutine(&function.code())
+        {
+            generic!(st, o);
+            // As `js_runtime::call_this` binds: `this` for `JS_THIS` code, first for code
+            // that is a method only, dropped otherwise.
+            let code = function.code();
+            let (receiver, first) = if code.has_flags(CodeFlags::JS_THIS) {
+                // SAFETY: C >= 2: the receiver follows the target.
+                (Some(unsafe { st.r(o.b() + 1) }), o.b() + 2)
+            } else if code.has_flags(CodeFlags::METHOD) {
+                (None, o.b() + 1)
+            } else {
+                (None, o.b() + 2)
+            };
+            let nargs = o.b() + o.c() - first;
+            // SAFETY: a generic call with X fetched whose window holds these values.
+            if let Some(ctl) = unsafe { call::start_js_coroutine(st, o, function, receiver, first, nargs) } {
+                return ctl;
+            }
+        }
         // Keep this intrinsic recognizable even at a site with varying call targets.
         return unsafe { call::call_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE) };
     }
@@ -1645,7 +1668,7 @@ pub unsafe fn CALL_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
                     && o.b() >= abi::FRAME_HEADER_SLOTS
                 {
                     generic!(st, o);
-                    if let Some(ctl) = unsafe { call::start_js_coroutine(st, o, function) } {
+                    if let Some(ctl) = unsafe { call::start_js_coroutine(st, o, function, None, o.b(), nargs) } {
                         return ctl;
                     }
                 }

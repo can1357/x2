@@ -784,6 +784,24 @@ unsafe fn js_this_method_from_frame(
             )
         };
     }
+    // An async method starts in this driver, the receiver its `this`.
+    if kwnames.is_none()
+        && ret_dst == o.a()
+        && b == o.b()
+        && b >= FRAME_HEADER_SLOTS
+        && is_js_coroutine(&function.code())
+    {
+        if o.fast() {
+            return Ctl::Exit(crate::slow::BAIL);
+        }
+        // SAFETY: the X word is fetched; the receiver and `count` values are in the window.
+        if let Some(ctl) = unsafe {
+            let receiver = st.r(b);
+            start_js_coroutine(st, o, function, Some(receiver), b + 1, count)
+        } {
+            return ctl;
+        }
+    }
     let window = st.base.wrapping_add(b);
     let outcome = slow_opt!(st, o, js_this_method_slow(st.th, window, count, kwnames));
     // SAFETY: as for `call_from_frame`; on `MISSING` the window holds the bound frame.
@@ -1510,25 +1528,35 @@ unsafe fn bind_generator(
     Ok(object)
 }
 
+/// Whether `code` is a JS async function's: its call starts a coroutine and gives a promise.
+#[inline]
+pub(crate) fn is_js_coroutine(code: &Code) -> bool {
+    code.has_flags(CodeFlags::JS) && GenKind::of(code) == Some(GenKind::Coroutine)
+}
+
 /// Eagerly enter a JS coroutine in the current bytecode driver. Its private promise
 /// is first needed on suspension or delivery to the caller, not during its body.
+/// `receiver` and the `nargs` values at `R[first..]` bind as a native call's would
+/// ([`bind_generator`]). `None` before any effect while a tool or a recording must see the
+/// ordinary call.
 ///
 /// # Safety
-/// This is a generic positional call with X fetched, a linked JS coroutine, exact
-/// positional arity and no receiver binding. Its window has a complete call header.
+/// This is a generic call with X fetched whose window B (at least a frame header above the
+/// base) holds `nargs` values at `first`; `function` is a JS coroutine function.
 pub(crate) unsafe fn start_js_coroutine(
     st: &mut St, o: impl Operands, function: Gc<Function>,
+    receiver: Option<Value>, first: usize, nargs: usize,
 ) -> Option<Ctl> {
     let vm = unsafe { VmThread::from_thread(st.th) };
     if vm.tracing_active() || vm.rt.heap().alloc_observed() || unsafe { crate::record::recording(st) } {
         return None;
     }
     unsafe { crate::slow::publish(st, o) };
-    let args = st.base.wrapping_add(o.b());
+    let args = st.base.wrapping_add(first);
     if function::prepare(vm, function).is_err() {
         return Some(Ctl::Raise);
     }
-    let Ok(object) = (unsafe { bind_generator(vm, function, None, args, o.c(), Value::NONE) }) else {
+    let Ok(object) = (unsafe { bind_generator(vm, function, receiver, args, nargs, Value::NONE) }) else {
         return Some(Ctl::Raise);
     };
     if unsafe { generator::resume_for_js_call(st, o, object, Value::NONE, object.value(), o.b()) } {

@@ -220,6 +220,12 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         };
         if callee == reference && insn.c >= 2
             && let Some(function) = Gc::<Function>::exact(rec.value(insn.b))
+            && js_async_function(function)
+        {
+            return Err(Abort(JS_ASYNC_CALL));
+        }
+        if callee == reference && insn.c >= 2
+            && let Some(function) = Gc::<Function>::exact(rec.value(insn.b))
             && let Some((shift, _)) = function.reference_window()
         {
             let intrinsic = value_ref(rec, callee_slot)?;
@@ -1840,6 +1846,9 @@ fn new_generator(
     // A JS async function's call runs its body to the first `await` and returns a promise;
     // a JS async generator's returns its wrapper (`vm::call::finish_generator`). Neither is
     // the raw object `gen_new` makes, so the interpreter's call does it.
+    if js_async_function(function) {
+        return Err(Abort(JS_ASYNC_CALL));
+    }
     if code.has_flags(CodeFlags::JS)
         && (code.has_flags(CodeFlags::COROUTINE) || code.has_flags(CodeFlags::ASYNC_GENERATOR))
     {
@@ -1884,6 +1893,18 @@ fn new_generator(
     rec.set(insn.a, g);
     rec.note_fresh_gen(g, params);
     Ok(())
+}
+
+/// The abort of a JS async function's call. Outside a recording the interpreter starts the
+/// coroutine as a frame of the running driver (`vm::call::start_js_coroutine`), which a
+/// `CALLG` step would leave the trace for on every run: the trace ends before the call
+/// ([`Recorder::fall_back`]) and goes on at the stitch point after it.
+const JS_ASYNC_CALL: &str = "JS async call starts in the interpreter";
+
+/// Whether `function` is a JS async function.
+fn js_async_function(function: Gc<Function>) -> bool {
+    let code = function.code();
+    code.has_flags(CodeFlags::JS) && GenKind::of(&code) == Some(GenKind::Coroutine)
 }
 
 /// Most keyword values a call binds at recording.
