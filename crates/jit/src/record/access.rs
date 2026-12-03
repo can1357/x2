@@ -5608,8 +5608,25 @@ pub(super) fn make_function(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     // The function the recording ran rides in the second window word, free below two
     // captures (the helper reads no window word past them), as their witness: the inline
     // path checks the parent's globals and builtins against it (`asm::inline_func_plan`).
-    if count < 2 && !parent.is_const() && rec.ir().ty(parent).base() == IrType::FUNC {
-        window[1] = rec.kobj(frame_function_value(rec))?;
+    // With two captures no window word is free: the parent's namespaces are guarded here,
+    // once for every closure of the trace, and the function the recording ran is the parent.
+    if !parent.is_const() && rec.ir().ty(parent).base() == IrType::FUNC {
+        let recorded = frame_function_value(rec);
+        if count < 2 {
+            window[1] = rec.kobj(recorded)?;
+        } else if inputs == 0 {
+            // SAFETY: every running frame's header holds an exact function.
+            let function = unsafe { frame_function(recorded) };
+            for (field, namespace) in [
+                (Field::FuncGlobals, function.globals()),
+                (Field::FuncBuiltins, function.builtins()),
+            ] {
+                let loaded = rec.emit(IrOp::FLOAD, IrType::VAL, parent.0, field as u16)?;
+                let expected = kval(rec, namespace)?;
+                rec.guard(IrOp::EQ, loaded, expected)?;
+            }
+            parent = rec.kobj(recorded)?;
+        }
     }
     // A sinkable allocation (jit-ir.md §3, `NEWFUNC`): an inlined generator expression's
     // function that nothing but snapshots and its forwarded readonly fields use is made only
