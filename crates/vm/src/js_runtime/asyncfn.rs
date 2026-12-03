@@ -354,7 +354,7 @@ fn after_resumption(
                         let ordinary = Value::int(kind & !PROJECT_ITEM).expect("small request kind");
                         instance::set_field(&vm.rt, driver, FRONT_KIND, ordinary);
                     }
-                    promise::await_value(vm, value, driver).map(|()| None)
+                    promise::await_value(vm, value, driver, awaiting(object)).map(|()| None)
                 }
             }
         });
@@ -386,9 +386,17 @@ fn request_next(vm: &mut VmThread, iterator: Value, driver: Value, project: bool
     };
     abi::rooted(&mut vm.rt, 1, |rt, roots| {
         roots.set(0, result);
-        promise::await_value(vm_of(rt), result, driver)
+        promise::await_value(vm_of(rt), result, driver, Value::UNDEFINED)
     })?;
     Ok(None)
+}
+
+/// What an await reaction of the driver of `object` carries as its coroutine
+/// (`promise::ReactionKind::AwaitValue`): the object when a driver promise drives it (a
+/// coroutine), undefined for the raw generator of an async generator wrapper.
+#[inline(always)]
+fn awaiting(object: AnyGen) -> Value {
+    if object.kind() == GenKind::Coroutine { object.value() } else { Value::UNDEFINED }
 }
 
 /// Only a pristine wrapper can bypass lookup of a potentially shadowed iterator method.
@@ -1656,7 +1664,7 @@ fn settle_done(vm: &mut VmThread, target: Value, kind: i64, value: Value) -> PyR
 /// `value` into a [`DIRECT`] request's driver.
 fn fulfill_request(vm: &mut VmThread, target: Value, kind: i64, value: Value) -> PyResult<()> {
     if kind & DIRECT != 0 {
-        return promise::deliver_await(vm, target, true, value);
+        return promise::deliver_await(vm, target, Value::UNDEFINED, true, value);
     }
     promise::fulfill(vm, target, value)
 }
@@ -1665,7 +1673,7 @@ fn fulfill_request(vm: &mut VmThread, target: Value, kind: i64, value: Value) ->
 /// `reason` into a [`DIRECT`] request's driver.
 fn reject_request(vm: &mut VmThread, target: Value, kind: i64, reason: Value) -> PyResult<()> {
     if kind & DIRECT != 0 {
-        return promise::deliver_await(vm, target, false, reason);
+        return promise::deliver_await(vm, target, Value::UNDEFINED, false, reason);
     }
     promise::reject(vm, target, reason)
 }
@@ -1931,7 +1939,7 @@ pub(crate) fn eager_driver(vm: &mut VmThread) -> PyResult<Value> {
 /// (`promise::drive_awaiting`); false, with nothing done, otherwise.
 #[inline]
 pub(crate) fn drive_eager(vm: &VmThread, driver: Value, object: AnyGen, value: Value) -> bool {
-    promise::drive_awaiting(vm, driver, object.value(), value)
+    promise::drive_awaiting(vm, driver, object.value(), awaiting(object), value)
 }
 
 /// [`finish_eager_suspended`] with the promise `driver` made beforehand.
@@ -1953,7 +1961,7 @@ fn subscribe_eager(vm: &mut VmThread, driver: Value, object: AnyGen, value: Valu
     if promise::is_exact(&vm.rt, value)
         && object.js_await_flag() == Some(compiler::opflags::YIELD_JS_AWAIT)
     {
-        if promise::await_exact(vm, value, driver).is_err() {
+        if promise::await_exact(vm, value, driver, awaiting(object)).is_err() {
             let exception = vm.rt.take_exception();
             step(vm, driver, StepInput::Throw(exception))?;
         }
@@ -2055,6 +2063,9 @@ pub(crate) struct JobResumption {
     pub(crate) skip_unpack: bool,
 }
 
+/// A settled promise's reaction job and the context to run it in, not queued yet.
+pub(crate) type SettledJob = (Job, Value);
+
 /// What became of a job whose coroutine returned ([`job_returned`]) or suspended
 /// ([`job_suspended`]).
 pub(crate) enum JobReturned {
@@ -2076,12 +2087,13 @@ pub(crate) fn job_returned(vm: &VmThread, driver: Value, value: Value, room: usi
     host::job_returned(vm, driver, value, room)
 }
 
-/// Subscribes `driver` to the plain `await` of `value` its coroutine is suspending at, when
-/// that takes no allocation, safepoint or user code (`promise::await_inline`: a pending
-/// exact promise with its inline reaction free); false, with nothing done, otherwise.
+/// Subscribes `driver` to the plain `await` of `value` its coroutine `object` is suspending
+/// at, when that takes no allocation, safepoint or user code (`promise::await_inline`: a
+/// pending exact promise with its inline reaction free); false, with nothing done,
+/// otherwise.
 #[inline]
-pub(crate) fn job_awaits(vm: &VmThread, driver: Value, value: Value) -> bool {
-    promise::await_inline(vm, value, driver)
+pub(crate) fn job_awaits(vm: &VmThread, driver: Value, object: AnyGen, value: Value) -> bool {
+    promise::await_inline(vm, value, driver, awaiting(object))
 }
 
 /// What follows a job whose coroutine suspended with its await subscribed ([`job_awaits`]),
@@ -2098,29 +2110,52 @@ pub(crate) fn job_drains(vm: &VmThread) -> bool {
     host::job_drains(vm)
 }
 
-/// [`job_returned`] without the microtask that follows (`host::job_settled`).
+/// [`job_returned`] without the microtask that follows, the driver promise's reaction
+/// handed back unqueued (`host::job_fulfilled`).
 #[inline(always)]
-pub(crate) fn job_settled(vm: &VmThread, driver: Value, value: Value) -> bool {
-    host::job_settled(vm, driver, value)
+pub(crate) fn job_fulfilled(vm: &VmThread, driver: Value, value: Value) -> Option<Option<SettledJob>> {
+    host::job_fulfilled(vm, driver, value)
 }
 
-/// The resumption that follows a job a trace ended in place, popped with its context
-/// installed when `claim` accepts it (`host::claimed_resumption`).
+/// Queues the reaction [`job_fulfilled`] handed back (`host::job_queued`).
+#[inline(always)]
+pub(crate) fn job_queued(vm: &VmThread, settled: SettledJob) {
+    host::job_queued(vm, settled);
+}
+
+/// The resumption that follows a job a trace ended in place, `settled` queued behind what
+/// waits, with its context installed when `claim` accepts it (`host::claimed_resumption`).
 #[inline(always)]
 pub(crate) fn claimed_resumption(
     vm: &VmThread,
+    settled: Option<SettledJob>,
     room: usize,
     claim: impl FnOnce(&JobResumption) -> bool,
 ) -> Option<JobResumption> {
-    host::claimed_resumption(vm, room, claim)
+    host::claimed_resumption(vm, settled, room, claim)
 }
 
 /// The resumption the microtask `job` makes when the persistent job driver can run it: an
 /// `Await` or fulfilled `AwaitValue` reaction, or a `Resume` job, whose driver's frame is
 /// suspended (a driver promise's coroutine, or the raw generator of an async generator
 /// serving a request). Any other job runs through `promise::run_job` and [`step`].
-#[inline]
+#[inline(always)]
 pub(crate) fn job_resumption(rt: &Rt, job: &Job) -> Option<JobResumption> {
+    // An await whose subscriber stored its coroutine: only the state is left to check (a
+    // coroutine closed or resumed since is not suspended for this job).
+    if job.kind == JobKind::Reaction(ReactionKind::AwaitValue, PromiseState::Fulfilled) && !job.v[1].is_undefined() {
+        // SAFETY: only the subscribers of `promise::ReactionKind::AwaitValue` fill the slot,
+        // with a coroutine the queue or the awaited promise kept alive since.
+        let object = unsafe { AnyGen::coroutine(job.v[1]) };
+        return (object.state() == GenState::Suspended)
+            .then_some(JobResumption { driver: job.v[0], object, sent: job.v[3], skip_unpack: false });
+    }
+    looked_up_resumption(rt, job)
+}
+
+/// [`job_resumption`] for a job that names only its driver, whose frame is looked up.
+#[inline(never)]
+fn looked_up_resumption(rt: &Rt, job: &Job) -> Option<JobResumption> {
     let (driver, sent) = match job.kind {
         JobKind::Reaction(ReactionKind::Await, _) | JobKind::Resume => (job.v[0], Value::NONE),
         JobKind::Reaction(ReactionKind::AwaitValue, PromiseState::Fulfilled)

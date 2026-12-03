@@ -1013,8 +1013,9 @@ fn append(rt: &Rt, hv: Value, h: &JsHost, mut job: Job, frame: Value) {
 /// promise `driver`, returned `value`, as `asyncfn::job_left` does it when settling takes
 /// no allocation, safepoint or user code (`promise::fulfill_driver`): the promise's one
 /// reaction is queued in its context, and the microtask that follows is popped when it is a
-/// resumption whose frame fits `room` value-stack slots and the recursion limit. Only the
-/// job driver calls this, with no tracing function active.
+/// resumption whose frame fits `room` value-stack slots and the recursion limit (the
+/// reaction itself, never stored, when no microtask waits). Only the job driver calls
+/// this, with no tracing function active.
 #[inline]
 pub(super) fn job_returned(vm: &VmThread, driver: Value, value: Value, room: usize) -> asyncfn::JobReturned {
     let hv = bound(vm);
@@ -1029,9 +1030,26 @@ pub(super) fn job_returned(vm: &VmThread, driver: Value, value: Value, room: usi
         return asyncfn::JobReturned::Unsettled;
     };
     if let Some((job, frame)) = reaction {
+        // The only microtask is the front one: run from here as `next_resumption` would
+        // pop it, when it fits.
+        if h.microtasks.borrow().is_empty()
+            && let Some(next) = fitting_resumption(vm, &job, room)
+        {
+            h.enter_job(&vm.rt, hv, frame, next.driver);
+            return asyncfn::JobReturned::Next(next);
+        }
         append(&vm.rt, hv, h, job, frame);
     }
     next_resumption(vm, hv, h, room)
+}
+
+/// The resumption the microtask `job` makes (`asyncfn::job_resumption`) when its frame fits
+/// `room` value-stack slots and the recursion limit.
+#[inline(always)]
+fn fitting_resumption(vm: &VmThread, job: &Job, room: usize) -> Option<asyncfn::JobResumption> {
+    let resumption = asyncfn::job_resumption(&vm.rt, job)?;
+    (resumption.object.nslots() + FRAME_HEADER_SLOTS <= room && vm.rt.th.depth < vm.rt.th.recursion_limit())
+        .then_some(resumption)
 }
 
 /// [`enqueue`] from a job of the running checkpoint: appends `job` in the current context
@@ -1079,25 +1097,28 @@ pub(super) fn job_drains(vm: &VmThread) -> bool {
 }
 
 /// The settling half of [`job_returned`], for a job a trace ends in place
-/// (`generator::traced_job_returns`): true once `driver` is fulfilled with `value` and its
-/// one reaction queued; false, with nothing done, where [`job_returned`] is `Unsettled`.
+/// (`generator::traced_job_returns`): `driver` fulfilled with `value`, its one reaction
+/// (if any) handed back for [`claimed_resumption`] or [`job_queued`] to place last in
+/// line with nothing run in between; `None`, with nothing done, where [`job_returned`] is
+/// `Unsettled`.
 #[inline(always)]
-pub(super) fn job_settled(vm: &VmThread, driver: Value, value: Value) -> bool {
+pub(super) fn job_fulfilled(vm: &VmThread, driver: Value, value: Value) -> Option<Option<asyncfn::SettledJob>> {
     let hv = bound(vm);
     if hv.is_unbound() {
-        return false;
+        return None;
     }
     let h = bound_host(&hv);
     if !h.draining.get() || h.exit_requested.get() {
-        return false;
+        return None;
     }
-    let Some(reaction) = promise::fulfill_driver(&vm.rt, driver, value) else {
-        return false;
-    };
-    if let Some((job, frame)) = reaction {
-        append(&vm.rt, hv, h, job, frame);
-    }
-    true
+    promise::fulfill_driver(&vm.rt, driver, value)
+}
+
+/// Appends the reaction [`job_fulfilled`] handed back, in its context.
+#[inline(always)]
+pub(super) fn job_queued(vm: &VmThread, (job, frame): asyncfn::SettledJob) {
+    let hv = bound(vm);
+    append(&vm.rt, hv, bound_host(&hv), job, frame);
 }
 
 /// Pops the front microtask of the draining host `h` of `hv` when it is a resumption whose
@@ -1109,14 +1130,9 @@ fn next_resumption(vm: &VmThread, hv: Value, h: &JsHost, room: usize) -> asyncfn
     let Some(&ScheduledJob { job, frame }) = queue.front() else {
         return asyncfn::JobReturned::Settled;
     };
-    let Some(resumption) = asyncfn::job_resumption(&vm.rt, &job) else {
+    let Some(resumption) = fitting_resumption(vm, &job, room) else {
         return asyncfn::JobReturned::Settled;
     };
-    if resumption.object.nslots() + FRAME_HEADER_SLOTS > room
-        || vm.rt.th.depth >= vm.rt.th.recursion_limit()
-    {
-        return asyncfn::JobReturned::Settled;
-    }
     queue.pop_front();
     drop(queue);
     h.enter_job(&vm.rt, hv, frame, resumption.driver);
@@ -1124,30 +1140,36 @@ fn next_resumption(vm: &VmThread, hv: Value, h: &JsHost, room: usize) -> asyncfn
 }
 
 /// [`next_resumption`] for a job a trace ended in place (`generator::traced_job_awaits`,
-/// `traced_job_returns`, which found the host draining): pops the front microtask when it is
-/// a resumption that fits as there and that `claim` accepts (the trace at its resume point
-/// can be entered), its context installed. `None`, with nothing done, for anything else:
-/// the job driver finds what follows.
+/// `traced_job_returns`, which found the host draining), after `settled`, the reaction
+/// [`job_fulfilled`] handed back, took its place as the last microtask: takes the front
+/// microtask when it is a resumption that fits as there and that `claim` accepts (the trace
+/// at its resume point can be entered), its context installed. `settled` itself is that
+/// microtask when none waits, and then goes from the promise to the frame without a turn
+/// in the queue. `None`, with everything queued, for anything else: the job driver finds
+/// what follows.
 #[inline(always)]
 pub(super) fn claimed_resumption(
     vm: &VmThread,
+    settled: Option<asyncfn::SettledJob>,
     room: usize,
     claim: impl FnOnce(&asyncfn::JobResumption) -> bool,
 ) -> Option<asyncfn::JobResumption> {
     let hv = bound(vm);
-    if hv.is_unbound() {
-        return None;
-    }
     let h = bound_host(&hv);
+    if let Some((job, frame)) = settled {
+        if h.microtasks.borrow().is_empty() {
+            let Some(resumption) = fitting_resumption(vm, &job, room).filter(claim) else {
+                append(&vm.rt, hv, h, job, frame);
+                return None;
+            };
+            h.enter_job(&vm.rt, hv, frame, resumption.driver);
+            return Some(resumption);
+        }
+        append(&vm.rt, hv, h, job, frame);
+    }
     let mut queue = h.microtasks.borrow_mut();
     let &ScheduledJob { job, frame } = queue.front()?;
-    let resumption = asyncfn::job_resumption(&vm.rt, &job)?;
-    if resumption.object.nslots() + FRAME_HEADER_SLOTS > room
-        || vm.rt.th.depth >= vm.rt.th.recursion_limit()
-        || !claim(&resumption)
-    {
-        return None;
-    }
+    let resumption = fitting_resumption(vm, &job, room).filter(claim)?;
     queue.pop_front();
     drop(queue);
     h.enter_job(&vm.rt, hv, frame, resumption.driver);

@@ -685,6 +685,16 @@ impl AnyGen {
         Some(Self { core, kind })
     }
 
+    /// The coroutine object `value` is, with no look at its header.
+    ///
+    /// # Safety
+    /// `value` is what [`Self::value`] gave for a live object of [`GenKind::Coroutine`].
+    #[inline(always)]
+    pub(crate) const unsafe fn coroutine(value: Value) -> Self {
+        // SAFETY: caller contract: a heap pointer to the object's core.
+        Self { core: unsafe { NonNull::new_unchecked(value.as_ptr::<GenCore>()) }, kind: GenKind::Coroutine }
+    }
+
     /// Own-property storage is available on raw JS generator objects, never on Python
     /// generators or coroutines (whose `cr_origin` uses the same word).
     #[inline]
@@ -4274,7 +4284,7 @@ unsafe fn suspend_job(st: &mut St, pc: *const Ins, ins: Ins) -> Option<AnyGen> {
     }
     // SAFETY: the job frame keeps its driver below its header; A is a verified register.
     let (driver, value) = unsafe { (base.sub(JOB_DRIVER_SLOT).read(), base.add(ins.a()).read()) };
-    if !crate::js_runtime::asyncfn::job_awaits(vm, driver, value) {
+    if !crate::js_runtime::asyncfn::job_awaits(vm, driver, object, value) {
         return None;
     }
     // SAFETY: the frame holds `nslots >= live` slots and the image at least `live`.
@@ -4316,27 +4326,35 @@ pub enum TracedJob {
 
 /// What follows a job a trace just ended in the plain job frame at `base` (uncounted, its
 /// header intact), as [`leave_job_as`] and [`run_job_traces`] go on, in one straight path
-/// with no allocation, safepoint or user code: when no poll is pending, anchors enter
-/// traces, and the microtask at the front is a resumption that fits whose resume point has
-/// a trace slot that claims (`EntrySlot::try_claim`: room, recursion, untimed entries left;
-/// a retired or flushed trace has no slot), the microtask is popped with its context
-/// installed and its frame activated at `base`. Anything else is left to the job driver
-/// with nothing popped.
+/// with no allocation, safepoint or user code: `settled`, the reaction of the driver
+/// promise the job fulfilled, is the last microtask, and when no poll is pending, anchors
+/// enter traces, and the microtask at the front is a resumption that fits whose resume
+/// point has a trace slot that claims (`EntrySlot::try_claim`: room, recursion, untimed
+/// entries left; a retired or flushed trace has no slot), the microtask is taken with its
+/// context installed and its frame activated at `base`. Anything else is left to the job
+/// driver, queued.
 ///
 /// # Safety
 /// `vm` runs a trace `run_job_traces` entered for the job frame at `base`
 /// ([`traced_job`]), whose job is over.
 #[cfg(not(target_family = "wasm"))]
 #[inline(always)]
-unsafe fn traced_job_next(vm: &mut VmThread, base: *mut Value) -> TracedJob {
+unsafe fn traced_job_next(
+    vm: &mut VmThread,
+    base: *mut Value,
+    settled: Option<crate::js_runtime::asyncfn::SettledJob>,
+) -> TracedJob {
     let th = vm.thread_ptr();
     // SAFETY: `th` is the running thread.
     if unsafe { (*th).pending_poll() } != 0 || !crate::dispatch::enters_traces(vm) {
+        if let Some(settled) = settled {
+            crate::js_runtime::asyncfn::job_queued(vm, settled);
+        }
         return TracedJob::Ended;
     }
     let room = vm.rt.th.stack_end.addr().saturating_sub(base.addr()) / size_of::<Value>();
     let entry = Cell::new(core::ptr::null());
-    let next = crate::js_runtime::asyncfn::claimed_resumption(vm, room, |next| {
+    let next = crate::js_runtime::asyncfn::claimed_resumption(vm, settled, room, |next| {
         // SAFETY: the suspended object's resume point is an instruction of its function's
         // execution copy, whose `K[0]` names the code; a slot lives while its code does;
         // nothing between the claim and the activation below can run or collect.
@@ -4420,7 +4438,7 @@ pub unsafe fn traced_job_awaits(vm: &mut VmThread, pc: *const Ins, top: usize, v
     };
     if object.flags() & (FINALIZER_REGISTERED | JS_BODY) == 0
         || !crate::js_runtime::asyncfn::job_drains(vm)
-        || !crate::js_runtime::asyncfn::job_awaits(vm, driver, value)
+        || !crate::js_runtime::asyncfn::job_awaits(vm, driver, object, value)
     {
         return TracedJob::Declined;
     }
@@ -4428,16 +4446,16 @@ pub unsafe fn traced_job_awaits(vm: &mut VmThread, pc: *const Ins, top: usize, v
     let yield_pc = unsafe { crate::code::running_code_at(frame::kbase_of(base)).pc_of(pc) };
     job_suspended_at(vm, object, yield_pc, ins, top);
     // SAFETY: the job is over, in the frame `traced_job` accepted.
-    unsafe { traced_job_next(vm, base) }
+    unsafe { traced_job_next(vm, base, None) }
 }
 
 /// The job driver's return path ([`finish`], `asyncfn::job_returned`) from a job-ending
 /// trace tail (docs/contracts/jit.md §15.1) for the coroutine in the published frame
-/// returning `value`: the driver promise is fulfilled and its one reaction queued, the
-/// object finished and its frame uncounted, with no allocation, safepoint or user code,
-/// and the next job follows ([`traced_job_next`]). `Declined`, with nothing done, where
-/// that path would do more ([`traced_job`], an object value, a promise past its inline
-/// reaction, a host that is not draining): the trace takes its exit.
+/// returning `value`: the driver promise is fulfilled, the object finished and its frame
+/// uncounted, with no allocation, safepoint or user code, and the next job follows, the
+/// promise's one reaction last in line ([`traced_job_next`]). `Declined`, with nothing
+/// done, where that path would do more ([`traced_job`], an object value, a promise past
+/// its inline reaction, a host that is not draining): the trace takes its exit.
 ///
 /// # Safety
 /// `vm` runs a trace whose published `th.base` is a `GEN` frame at its `RETURN`.
@@ -4452,13 +4470,13 @@ pub unsafe fn traced_job_returns(vm: &mut VmThread, value: Value) -> TracedJob {
         };
         (object, base.sub(JOB_DRIVER_SLOT).read())
     };
-    if !crate::js_runtime::asyncfn::job_settled(vm, driver, value) {
+    let Some(settled) = crate::js_runtime::asyncfn::job_fulfilled(vm, driver, value) else {
         return TracedJob::Declined;
-    }
+    };
     finish_object(vm, object);
     frame::pop_depth(&mut vm.rt.th);
     // SAFETY: the job is over, in the frame `traced_job` accepted.
-    unsafe { traced_job_next(vm, base) }
+    unsafe { traced_job_next(vm, base, settled) }
 }
 
 /// [`leave_job`] for the job driver's frame at `st.base` that the pending exception is

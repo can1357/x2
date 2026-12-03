@@ -171,7 +171,9 @@ pub(crate) enum ReactionKind {
     /// module's evaluation fulfills (resolved, adopting a `then` export, for `import()`, `c`
     /// true; fulfilled for a static import), rejected with the evaluation's reason.
     Import = 8,
-    /// Direct JS await: send the fulfillment value or throw the rejection into driver `a`.
+    /// Direct JS await: send the fulfillment value or throw the rejection into driver `a`;
+    /// `b` the suspended coroutine `a` drives when the subscriber had it in hand (the
+    /// resumption needs no lookup through `a`), else undefined.
     AwaitValue = 9,
     /// `a` the exact derived promise, `b` the cleanup to call for either outcome.
     Finally = 10,
@@ -202,6 +204,7 @@ impl ReactionKind {
 }
 
 /// A small int value.
+#[inline(always)]
 const fn small(value: i64) -> Value {
     Value::int(value).expect("small ints are immediate")
 }
@@ -364,27 +367,27 @@ pub(crate) fn resume_after(vm: &mut VmThread, p: Value, driver: Value) -> PyResu
 
 /// Awaits `value` for the JS async function or async generator `driver` (a `YIELD … JS_AWAIT`
 /// suspension): its outcome is sent or thrown into the frame from a job. Even a primitive
-/// schedules one FIFO job, but doesn't need a fulfilled promise to hold it.
-pub(super) fn await_value(vm: &mut VmThread, value: Value, driver: Value) -> PyResult<()> {
+/// schedules one FIFO job, but doesn't need a fulfilled promise to hold it. `coro` is the
+/// coroutine the driver promise `driver` drives, or undefined ([`ReactionKind::AwaitValue`]).
+pub(super) fn await_value(vm: &mut VmThread, value: Value, driver: Value, coro: Value) -> PyResult<()> {
     if is_exact(&vm.rt, value) {
-        return await_exact(vm, value, driver);
+        return await_exact(vm, value, driver, coro);
     }
-    await_other(vm, value, driver)
+    await_other(vm, value, driver, coro)
 }
 
 /// [`await_value`] of the exact promise `p`.
 #[inline]
-pub(super) fn await_exact(vm: &mut VmThread, p: Value, driver: Value) -> PyResult<()> {
-    let u = Value::UNDEFINED;
-    push(vm, p, ReactionKind::AwaitValue, driver, u, u)
+pub(super) fn await_exact(vm: &mut VmThread, p: Value, driver: Value, coro: Value) -> PyResult<()> {
+    push(vm, p, ReactionKind::AwaitValue, driver, coro, Value::UNDEFINED)
 }
 
 /// [`await_value`] of anything but an exact promise.
 #[inline(never)]
-fn await_other(vm: &mut VmThread, value: Value, driver: Value) -> PyResult<()> {
+fn await_other(vm: &mut VmThread, value: Value, driver: Value, coro: Value) -> PyResult<()> {
     let u = Value::UNDEFINED;
     if super::is_primitive(value) {
-        return deliver_await(vm, driver, true, value);
+        return deliver_await(vm, driver, coro, true, value);
     }
     if !asyncfn::is_python_awaitable(vm, value)
         && (is_promise(&vm.rt, value) || coro::native_send(vm, value).is_none())
@@ -393,10 +396,10 @@ fn await_other(vm: &mut VmThread, value: Value, driver: Value) -> PyResult<()> {
         // fulfilled or rejected, whose reaction job carries the outcome by itself.
         let Ok(then) = lookup_then(vm, value) else {
             let reason = caught(vm)?;
-            return deliver_await(vm, driver, false, reason);
+            return deliver_await(vm, driver, coro, false, reason);
         };
         if !is_callable(&vm.rt, then) {
-            return deliver_await(vm, driver, true, value);
+            return deliver_await(vm, driver, coro, true, value);
         }
         return abi::rooted(&mut vm.rt, 2, |rt, roots| {
             roots.set(0, then);
@@ -404,25 +407,30 @@ fn await_other(vm: &mut VmThread, value: Value, driver: Value) -> PyResult<()> {
             let p = new_promise(vm)?;
             roots.set(1, p);
             enqueue_thenable(vm, p, value, roots[0])?;
-            push(vm, roots[1], ReactionKind::AwaitValue, driver, u, u)
+            push(vm, roots[1], ReactionKind::AwaitValue, driver, coro, u)
         });
     }
     let awaited = asyncfn::to_promise(vm, value)?;
-    push(vm, awaited, ReactionKind::AwaitValue, driver, u, u)
+    push(vm, awaited, ReactionKind::AwaitValue, driver, coro, u)
 }
 
 /// Enqueues the job that sends `value` into the JS frame `driver` awaits on (`fulfilled`), or
 /// throws it in as the rejection reason: what an `AwaitValue` reaction does once its promise
-/// settles, for an outcome that needs no promise to carry it.
+/// settles (`coro` as the reaction's), for an outcome that needs no promise to carry it.
 ///
 /// # Errors
 /// As [`host::enqueue`].
-pub(super) fn deliver_await(vm: &mut VmThread, driver: Value, fulfilled: bool, value: Value) -> PyResult<()> {
-    let u = Value::UNDEFINED;
+pub(super) fn deliver_await(
+    vm: &mut VmThread,
+    driver: Value,
+    coro: Value,
+    fulfilled: bool,
+    value: Value,
+) -> PyResult<()> {
     let to = if fulfilled { PromiseState::Fulfilled } else { PromiseState::Rejected };
     host::enqueue(vm, Job {
         kind: JobKind::Reaction(ReactionKind::AwaitValue, to),
-        v: [driver, u, u, value],
+        v: [driver, coro, Value::UNDEFINED, value],
     })
 }
 
@@ -921,17 +929,18 @@ fn push_inline(vm: &VmThread, p: Value, kind: ReactionKind, a: Value, b: Value, 
     true
 }
 
-/// [`await_exact`] for `driver` from a job of the running checkpoint when `p` is an exact
-/// promise whose subscription takes no allocation, safepoint or barrier call: pending with
+/// [`await_exact`] for `driver`, driving `coro`, from a job of the running checkpoint when
+/// `p` is an exact promise whose subscription takes no allocation, safepoint or barrier
+/// call: pending with
 /// its inline reaction free ([`push_inline`]), or settled, whose job is appended as
 /// [`push_any`] enqueues it (`host::append_job`). False, with nothing done, otherwise.
 #[inline]
-pub(super) fn await_inline(vm: &VmThread, p: Value, driver: Value) -> bool {
+pub(super) fn await_inline(vm: &VmThread, p: Value, driver: Value, coro: Value) -> bool {
     let u = Value::UNDEFINED;
     if !is_exact(&vm.rt, p) {
         return false;
     }
-    if push_inline(vm, p, ReactionKind::AwaitValue, driver, u, u) {
+    if push_inline(vm, p, ReactionKind::AwaitValue, driver, coro, u) {
         return true;
     }
     let Some(fields) = View::of(p) else {
@@ -943,7 +952,7 @@ pub(super) fn await_inline(vm: &VmThread, p: Value, driver: Value) -> bool {
         return false;
     }
     let value = outcome_value(fields.get(P_PAYLOAD as usize));
-    let job = Job { kind: JobKind::Reaction(ReactionKind::AwaitValue, to), v: [driver, u, u, value] };
+    let job = Job { kind: JobKind::Reaction(ReactionKind::AwaitValue, to), v: [driver, coro, u, value] };
     if !host::append_job(vm, job) {
         return false;
     }
@@ -955,17 +964,18 @@ pub(super) fn await_inline(vm: &VmThread, p: Value, driver: Value) -> bool {
 }
 
 /// Makes the fresh promise `driver` drive `coro` (as [`set_driven`]) and await the exact
-/// promise `p` (as [`await_exact`]) when neither takes an allocation, a safepoint or a
-/// barrier call; false, with nothing done, otherwise (and for any other `p`).
+/// promise `p` (as [`await_exact`], `awaiting` the reaction's coroutine) when neither takes
+/// an allocation, a safepoint or a barrier call; false, with nothing done, otherwise (and
+/// for any other `p`).
 #[inline]
-pub(super) fn drive_awaiting(vm: &VmThread, driver: Value, coro: Value, p: Value) -> bool {
+pub(super) fn drive_awaiting(vm: &VmThread, driver: Value, coro: Value, awaiting: Value, p: Value) -> bool {
     let Some(own) = View::of(driver) else {
         return false;
     };
     let u = Value::UNDEFINED;
     if own.watched()
         || !is_exact(&vm.rt, p)
-        || !push_inline(vm, p, ReactionKind::AwaitValue, driver, u, u)
+        || !push_inline(vm, p, ReactionKind::AwaitValue, driver, awaiting, u)
     {
         return false;
     }
