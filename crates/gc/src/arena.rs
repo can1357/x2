@@ -178,6 +178,8 @@ pub struct Arena {
     /// Index of the chunk in the reservation.
     chunk: usize,
     class: SizeClass,
+    /// The space whose objects it holds.
+    space: Space,
     /// Whole slots that fit in the chunk; any tail beyond them is never handed out.
     slot_count: usize,
     /// `ceil(2**32 / class.bytes())`: [`Self::slot_of`] divides by the slot size with one
@@ -234,13 +236,14 @@ const RELEASE: usize = 5;
 const BITMAPS: usize = 6;
 
 impl Arena {
-    fn new(base: NonNull<u8>, chunk: usize, class: SizeClass) -> Self {
+    fn new(base: NonNull<u8>, chunk: usize, class: SizeClass, space: Space) -> Self {
         let slot_count = ARENA_SIZE / class.bytes();
         let words = slot_count.div_ceil(64);
         Self {
             base,
             chunk,
             class,
+            space,
             slot_count,
             slot_magic: (1_u64 << MAGIC_SHIFT).div_ceil(class.bytes() as u64),
             young: false,
@@ -672,9 +675,9 @@ pub struct Arenas {
     /// cycle lets a same-class refill reuse both it and its bitmap allocation.
     #[expect(clippy::vec_box, reason = "recycle the descriptor allocation as well as its bitmaps")]
     cached_chunks: Vec<Box<Arena>>,
-    /// Per class and occupancy band ([`Arena::band`]), the arenas a sweep left with free
-    /// slots, not yet given to a cursor.
-    available: [[Vec<usize>; BANDS]; CLASS_COUNT],
+    /// Per space, class and occupancy band ([`Arena::band`]), the arenas a sweep left with
+    /// free slots, not yet given to a cursor.
+    available: [[[Vec<usize>; BANDS]; CLASS_COUNT]; SPACES],
     /// Bytes of the free slots in the listed arenas of the dense bands.
     dense_free: usize,
     /// Arenas that may hold young objects, from allocation or finalizer rescue.
@@ -736,7 +739,7 @@ impl Arenas {
             free_chunks: spare.free_chunks,
             spare_chunks: spare.dirty_chunks,
             cached_chunks: Vec::new(),
-            available: [const { [const { Vec::new() }; BANDS] }; CLASS_COUNT],
+            available: [const { [const { [const { Vec::new() }; BANDS] }; CLASS_COUNT] }; SPACES],
             dense_free: 0,
             young: Vec::new(),
         }
@@ -997,12 +1000,14 @@ impl Arenas {
         self.test(addr, FROZEN)
     }
 
-    /// Points an exhausted `cursor` at up to `max_slots` free slots: further slots of its
-    /// arena, then the arena [`Self::take_listed`] picks among those a sweep left with
-    /// room, then a new arena. Every arena a cursor takes joins the young list.
+    /// Points an exhausted `cursor` of `space` at up to `max_slots` free slots: further
+    /// slots of its arena, then the arena [`Self::take_listed`] picks among those of the
+    /// space a sweep left with room, then a new arena. Every arena a cursor takes joins
+    /// the young list.
     pub fn refill(
         &mut self,
         cursor: &mut Cursor,
+        space: Space,
         class: SizeClass,
         max_slots: usize,
         release: Release,
@@ -1026,9 +1031,9 @@ impl Arenas {
                     return Ok(());
                 }
             }
-            let arena = match self.take_listed(class) {
+            let arena = match self.take_listed(space, class) {
                 Some(arena) => arena,
-                None => self.open_arena(class)?.as_ptr(),
+                None => self.open_arena(space, class)?.as_ptr(),
             };
             // SAFETY: the arena is a live descriptor owned by this table; the place
             // expressions create no references.
@@ -1053,8 +1058,8 @@ impl Arenas {
     /// emptiest dense arenas of its class until they are. A cursor thus takes an empty
     /// chunk past a listed dense arena only while all the unused holes cost at most that
     /// share.
-    fn take_listed(&mut self, class: SizeClass) -> Option<*mut Arena> {
-        let lists = &self.available[class.index()];
+    fn take_listed(&mut self, space: Space, class: SizeClass) -> Option<*mut Arena> {
+        let lists = &self.available[space as usize][class.index()];
         let listed = |bands: &[Vec<usize>]| bands.iter().position(|list| !list.is_empty());
         let band = match listed(&lists[..SPARSE_BANDS]) {
             Some(band) => band,
@@ -1080,7 +1085,7 @@ impl Arenas {
         if band >= SPARSE_BANDS {
             self.dense_free -= entry.listed_free * entry.class.bytes();
         }
-        let list = &mut self.available[entry.class.index()][band];
+        let list = &mut self.available[entry.space as usize][entry.class.index()][band];
         list.swap_remove(index);
         if let Some(&moved) = list.get(index) {
             // SAFETY: the free lists contain distinct, live chunks.
@@ -1097,26 +1102,27 @@ impl Arenas {
         if band >= SPARSE_BANDS {
             self.dense_free += free * entry.class.bytes();
         }
-        let list = &mut self.available[entry.class.index()][band];
+        let list = &mut self.available[entry.space as usize][entry.class.index()][band];
         entry.available = Some(list.len());
         list.push(entry.chunk);
     }
 
     /// Reuses a committed empty chunk, or commits one, as an arena of `class`.
-    fn open_arena(&mut self, class: SizeClass) -> Result<NonNull<Arena>, HeapError> {
+    fn open_arena(&mut self, space: Space, class: SizeClass) -> Result<NonNull<Arena>, HeapError> {
         let arena = if let Some(mut arena) = self.cached_chunks.pop() {
             if arena.class == class {
                 arena.bits.fill(0);
                 arena.young = false;
                 arena.available = None;
+                arena.space = space;
             } else {
-                *arena = Arena::new(arena.base, arena.chunk, class);
+                *arena = Arena::new(arena.base, arena.chunk, class, space);
             }
             arena
         } else if let Some(chunk) = self.spare_chunks.pop() {
             // SAFETY: chunk < table.len() <= chunk_capacity, inside the reservation.
             let base = unsafe { self.region.base().add(chunk * ARENA_SIZE) };
-            Box::new(Arena::new(base, chunk, class))
+            Box::new(Arena::new(base, chunk, class, space))
         } else {
             let chunk = match self.free_chunks.pop() {
                 Some(chunk) => chunk,
@@ -1146,7 +1152,7 @@ impl Arenas {
             }
             // SAFETY: chunk < chunk_capacity, inside the reservation.
             let base = unsafe { self.region.base().add(chunk * ARENA_SIZE) };
-            Box::new(Arena::new(base, chunk, class))
+            Box::new(Arena::new(base, chunk, class, space))
         };
         let chunk = arena.chunk;
         let arena = Box::into_raw(arena);
@@ -1263,7 +1269,7 @@ impl Arenas {
             .chain(self.cached_chunks.iter().map(Box::as_ref))
             .map(|arena| size_of::<Arena>() + arena.bits.len() * size_of::<u64>())
             .sum();
-        let lists: usize = self.available.iter().flatten().map(Vec::capacity).sum::<usize>()
+        let lists: usize = self.available.iter().flatten().flatten().map(Vec::capacity).sum::<usize>()
             + self.free_chunks.capacity()
             + self.cached_chunks.capacity()
             + self.young.capacity();
@@ -1285,7 +1291,7 @@ impl Arenas {
         let mut young = mem::take(&mut self.young);
         let slots = self.table.len();
         if scope == Scope::Full {
-            for list in self.available.iter_mut().flatten() {
+            for list in self.available.iter_mut().flatten().flatten() {
                 list.clear();
             }
             self.dense_free = 0;
@@ -1486,7 +1492,36 @@ struct Spare {
 }
 
 /// Allocation cursors by release policy and then size class.
-pub type Cursors = [[Cursor; CLASS_COUNT]; 2];
+pub type Cursors = [[Cursor; CLASS_COUNT]; CURSOR_ROWS];
+
+/// Cursor rows: one per [`Release`] policy for the shared arenas, then the function space's.
+pub const CURSOR_ROWS: usize = 3;
+/// The cursor row of the function space ([`Space::Functions`]).
+pub const FUNCTION_ROW: usize = 2;
+
+/// Which arenas an object is allocated in. A space has its own free-slot lists, so its
+/// objects never share an arena with another space's objects of the same size.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Space {
+    /// Objects of every kind but functions.
+    Shared,
+    /// Function objects. A program makes them next to the short-lived objects that use
+    /// them (a promise's resolving functions, a callback's closure) but touches them far
+    /// less: in a shared arena they spread the hot objects over more cache lines (pi's
+    /// event fan-out allocates three functions among six promises per update, all of
+    /// one size class).
+    Functions,
+}
+
+/// Number of spaces.
+const SPACES: usize = 2;
+
+impl Space {
+    /// The space of the cursors in `row`.
+    pub(crate) const fn of_row(row: usize) -> Self {
+        if row == FUNCTION_ROW { Self::Functions } else { Self::Shared }
+    }
+}
 
 /// A contiguous allocation grant for one size class and release policy.
 ///
@@ -1669,14 +1704,14 @@ impl Release {
 mod tests {
     use core::ptr::NonNull;
 
-    use super::{ARENA_SIZE, Arena, Arenas, Cursor, Mark, POISON, Release, Scope};
+    use super::{ARENA_SIZE, Arena, Arenas, Cursor, Mark, POISON, Release, Scope, Space};
     use crate::size_class::{CLASS_COUNT, SizeClass};
 
     #[test]
     fn the_slot_magic_divides_every_chunk_offset_exactly() {
         for index in 0..CLASS_COUNT {
             let class = SizeClass::from_index(index);
-            let arena = Arena::new(NonNull::dangling(), 0, class);
+            let arena = Arena::new(NonNull::dangling(), 0, class, Space::Shared);
             let bytes = class.bytes();
             for offset in 0..ARENA_SIZE {
                 let slot = ((offset as u64 * arena.slot_magic) >> super::MAGIC_SHIFT) as usize;
@@ -1695,7 +1730,7 @@ mod tests {
         let class = SizeClass::for_size(48).expect("small");
         let bases: Vec<usize> = (0..40)
             .map(|_| {
-                let arena = arenas.open_arena(class).expect("open");
+                let arena = arenas.open_arena(Space::Shared, class).expect("open");
                 // SAFETY: the descriptor is live and owned by `arenas`.
                 unsafe { arena.as_ref() }.base.addr().get()
             })
@@ -1723,14 +1758,14 @@ mod tests {
         if foreign.addr().get() == end {
             let class = SizeClass::for_size(48).expect("small");
             for _ in 0..mapped {
-                arenas.open_arena(class).expect("a mapped chunk");
+                arenas.open_arena(Space::Shared, class).expect("a mapped chunk");
             }
             assert!(matches!(
-                arenas.open_arena(class),
+                arenas.open_arena(Space::Shared, class),
                 Err(crate::error::HeapError::ReservationFull { reserved }) if reserved == mapped * ARENA_SIZE
             ));
             assert_eq!(arenas.span().end, end, "the foreign mapping is not the heap's");
-            assert!(arenas.open_arena(class).is_err(), "and the capacity stays there");
+            assert!(arenas.open_arena(Space::Shared, class).is_err(), "and the capacity stays there");
         }
         // SAFETY: the foreign mapping was created above and nothing refers to it.
         unsafe { pal::memory::release(foreign, ARENA_SIZE) }.expect("release");
@@ -1743,7 +1778,7 @@ mod tests {
         let allocate = |arenas: &mut Arenas| {
             let mut cursor = Cursor::EMPTY;
             arenas
-                .refill(&mut cursor, class, 64, Release::NotNeeded)
+                .refill(&mut cursor, Space::Shared, class, 64, Release::NotNeeded)
                 .expect("refill");
             let slot = cursor
                 .take(class.bytes(), Release::NotNeeded)
@@ -1783,7 +1818,7 @@ mod tests {
         let chunk = |slot: NonNull<u8>| (slot.addr().get() - base) / ARENA_SIZE;
         let take = |arenas: &mut Arenas, cursor: &mut Cursor, count: usize| {
             arenas
-                .refill(cursor, class, count, Release::NotNeeded)
+                .refill(cursor, Space::Shared, class, count, Release::NotNeeded)
                 .expect("refill");
             let taken: Vec<_> = (0..count)
                 .map(|_| cursor.take(class.bytes(), Release::NotNeeded).expect("slot"))
@@ -1814,12 +1849,42 @@ mod tests {
     }
 
     #[test]
+    fn a_space_refills_only_from_its_own_arenas() {
+        let mut arenas = Arenas::reserve(4 * ARENA_SIZE).expect("reserve");
+        let class = SizeClass::for_size(80).expect("small");
+        let base = arenas.span().start;
+        let chunk = |slot: NonNull<u8>| (slot.addr().get() - base) / ARENA_SIZE;
+        let take = |arenas: &mut Arenas, space: Space| {
+            let mut cursor = Cursor::EMPTY;
+            arenas
+                .refill(&mut cursor, space, class, 64, Release::NotNeeded)
+                .expect("refill");
+            let slot = cursor
+                .take(class.bytes(), Release::NotNeeded)
+                .expect("slot");
+            arenas.publish(&mut cursor);
+            slot
+        };
+        let function = take(&mut arenas, Space::Functions);
+        let shared = take(&mut arenas, Space::Shared);
+        assert_ne!(chunk(function), chunk(shared));
+        for slot in [function, shared] {
+            arenas.mark(slot.addr().get(), Mark::Minor, false);
+        }
+        arenas.sweep(Scope::Young, false, 0, &mut |_| {});
+        // Both arenas are listed and nearly empty: each space takes its own.
+        assert_eq!(chunk(take(&mut arenas, Space::Shared)), chunk(shared));
+        assert_eq!(chunk(take(&mut arenas, Space::Functions)), chunk(function));
+        assert_eq!(arenas.committed_bytes(), 2 * ARENA_SIZE);
+    }
+
+    #[test]
     fn a_major_census_separates_old_deaths_from_young_deaths() {
         let mut arenas = Arenas::reserve(ARENA_SIZE).expect("reserve");
         let class = SizeClass::for_size(48).expect("small");
         let mut cursor = Cursor::EMPTY;
         arenas
-            .refill(&mut cursor, class, 64, Release::NotNeeded)
+            .refill(&mut cursor, Space::Shared, class, 64, Release::NotNeeded)
             .expect("refill");
         let old = cursor
             .take(class.bytes(), Release::NotNeeded)
@@ -1831,7 +1896,7 @@ mod tests {
 
         let mut cursor = Cursor::EMPTY;
         arenas
-            .refill(&mut cursor, class, 64, Release::NotNeeded)
+            .refill(&mut cursor, Space::Shared, class, 64, Release::NotNeeded)
             .expect("refill");
         cursor
             .take(class.bytes(), Release::NotNeeded)
@@ -1850,7 +1915,7 @@ mod tests {
             let larger = SizeClass::for_size(80).expect("small");
             let mut cursor = Cursor::EMPTY;
             arenas
-                .refill(&mut cursor, small, 1, Release::Needed)
+                .refill(&mut cursor, Space::Shared, small, 1, Release::Needed)
                 .expect("refill");
             let slot = cursor.take(small.bytes(), Release::Needed).expect("slot");
             // SAFETY: the entire slot is just allocated and no other code uses it.
@@ -1861,13 +1926,13 @@ mod tests {
                 assert_eq!(dead.addr().get(), addr);
             });
             assert_eq!(arenas.committed_bytes(), ARENA_SIZE);
-            let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; 2];
+            let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; super::CURSOR_ROWS];
             assert_eq!(arenas.objects(&cursors).count(), 0);
             assert_eq!(arenas.object_containing(addr + 8, &cursors), None);
 
             let cursor = &mut cursors[Release::NotNeeded.index()][larger.index()];
             arenas
-                .refill(cursor, larger, 1, Release::NotNeeded)
+                .refill(cursor, Space::Shared, larger, 1, Release::NotNeeded)
                 .expect("reuse");
             assert_eq!(arenas.objects(&cursors).count(), 0);
             assert_eq!(arenas.object_containing(addr + 8, &cursors), None);
@@ -1898,7 +1963,7 @@ mod tests {
         let bytes = class.bytes();
         let mut cursor = Cursor::EMPTY;
         arenas
-            .refill(&mut cursor, class, 68, Release::NotNeeded)
+            .refill(&mut cursor, Space::Shared, class, 68, Release::NotNeeded)
             .expect("refill");
         for _ in 0..67 {
             cursor.take(bytes, Release::NotNeeded).expect("slot");
@@ -1908,11 +1973,11 @@ mod tests {
         arenas.mark(old.addr().get(), Mark::Minor, false);
         arenas.sweep(Scope::Young, false, 0, &mut |_| {});
 
-        let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; 2];
+        let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; super::CURSOR_ROWS];
         let index = class.index();
         let policy = Release::NotNeeded.index();
         arenas
-            .refill(&mut cursors[policy][index], class, 128, Release::NotNeeded)
+            .refill(&mut cursors[policy][index], Space::Shared, class, 128, Release::NotNeeded)
             .expect("refill");
         assert_eq!(cursors[policy][index].held(), 67);
         let tail = old.addr().get() - 3 * bytes;
@@ -1938,7 +2003,7 @@ mod tests {
         cursor.revoke();
         assert_eq!(cursor.held(), 0);
         arenas
-            .refill(cursor, class, 1, Release::NotNeeded)
+            .refill(cursor, Space::Shared, class, 1, Release::NotNeeded)
             .expect("resume");
         assert_eq!(
             cursor
@@ -1957,7 +2022,7 @@ mod tests {
         let bytes = class.bytes();
         let mut cursor = Cursor::EMPTY;
         arenas
-            .refill(&mut cursor, class, 64, Release::NotNeeded)
+            .refill(&mut cursor, Space::Shared, class, 64, Release::NotNeeded)
             .expect("first word");
         let slots: Vec<_> = (0..64)
             .map(|_| cursor.take(bytes, Release::NotNeeded).expect("slot"))
@@ -1968,10 +2033,10 @@ mod tests {
         }
         arenas.sweep(Scope::Young, false, 0, &mut |_| {});
 
-        let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; 2];
+        let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; super::CURSOR_ROWS];
         let cursor = &mut cursors[Release::Needed.index()][class.index()];
         arenas
-            .refill(cursor, class, 20, Release::Needed)
+            .refill(cursor, Space::Shared, class, 20, Release::Needed)
             .expect("sparse word");
         assert_eq!(cursor.held(), 20);
         assert_eq!(cursor.top, cursor.limit, "not a contiguous grant");
@@ -1996,15 +2061,15 @@ mod tests {
         let mut arenas = Arenas::reserve(2 * ARENA_SIZE).expect("reserve");
         let class = SizeClass::for_size(48).expect("small");
         let bytes = class.bytes();
-        let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; 2];
-        let [release, plain] = &mut cursors;
+        let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; super::CURSOR_ROWS];
+        let [release, plain, _] = &mut cursors;
         let release = &mut release[class.index()];
         let plain = &mut plain[class.index()];
         arenas
-            .refill(release, class, 128, Release::Needed)
+            .refill(release, Space::Shared, class, 128, Release::Needed)
             .expect("release grant");
         arenas
-            .refill(plain, class, 128, Release::NotNeeded)
+            .refill(plain, Space::Shared, class, 128, Release::NotNeeded)
             .expect("plain grant");
         for _ in 0..65 {
             release.take(bytes, Release::Needed).expect("release slot");
@@ -2030,7 +2095,7 @@ mod tests {
         let mut slots = Vec::new();
         for _ in 0..10 {
             arenas
-                .refill(&mut cursor, class, 1, Release::NotNeeded)
+                .refill(&mut cursor, Space::Shared, class, 1, Release::NotNeeded)
                 .expect("refill");
             let slot = cursor
                 .take(class.bytes(), Release::NotNeeded)
@@ -2049,7 +2114,7 @@ mod tests {
         let class = SizeClass::for_size(48).expect("small");
         let mut cursor = Cursor::EMPTY;
         arenas
-            .refill(&mut cursor, class, 64, Release::NotNeeded)
+            .refill(&mut cursor, Space::Shared, class, 64, Release::NotNeeded)
             .expect("refill");
         let first = cursor
             .take(class.bytes(), Release::NotNeeded)
@@ -2058,7 +2123,7 @@ mod tests {
         cursor.revoke();
         assert_eq!(cursor.held(), 0);
         arenas
-            .refill(&mut cursor, class, 64, Release::NotNeeded)
+            .refill(&mut cursor, Space::Shared, class, 64, Release::NotNeeded)
             .expect("refill");
         let second = cursor
             .take(class.bytes(), Release::NotNeeded)

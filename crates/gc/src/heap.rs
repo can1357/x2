@@ -41,7 +41,7 @@ pub use collect::ConservativeHit;
 use finalize::Finalizers;
 use pacing::{DEFAULT_BUDGET, DEFAULT_MAX_BUDGET, MAJOR_FLOOR, Nursery, STARTUP_QUIET_MINORS};
 
-use crate::arena::{Arenas, Cursor, Cursors, Release};
+use crate::arena::{Arenas, CURSOR_ROWS, Cursor, Cursors, FUNCTION_ROW, Release, Space};
 use crate::error::HeapError;
 use crate::kind::{KindOps, KindTable};
 use crate::large::{self, LargeObjects};
@@ -254,7 +254,7 @@ pub struct Heap {
     /// One outstanding grant per size class and release policy.
     cursors: Cursors,
     /// Size classes with grants to inspect or retire, by release policy.
-    grants: [u64; 2],
+    grants: [u64; CURSOR_ROWS],
     bytes_limit: u64,
     objects_limit: u64,
     /// Allocation totals include reserved but unconsumed slots; [`Self::stats`] subtracts
@@ -397,8 +397,8 @@ impl Heap {
         #[cfg(not(target_os = "emscripten"))]
         crate::scratch::fix_mmap_threshold();
         let mut heap = Self {
-            cursors: [[Cursor::EMPTY; CLASS_COUNT]; 2],
-            grants: [0; 2],
+            cursors: [[Cursor::EMPTY; CLASS_COUNT]; CURSOR_ROWS],
+            grants: [0; CURSOR_ROWS],
             bytes_limit: 0,
             objects_limit: 0,
             stats: HeapStats::default(),
@@ -885,7 +885,7 @@ impl Heap {
     pub fn alloc_site(&self, kind: ObjKind, size: usize) -> Option<AllocSite> {
         let class = SizeClass::for_size(size)?;
         let release = self.kinds.release_of(kind);
-        let cursor = &raw const self.cursors[release.index()][class.index()];
+        let cursor = &raw const self.cursors[cursor_row(kind, release)][class.index()];
         let offset = cursor.addr() - ptr::from_ref(self).addr();
         Some(AllocSite {
             cursor: u32::try_from(offset).ok()?,
@@ -925,7 +925,7 @@ impl Heap {
     /// Any call may change the grant; always reload the cursor through memory.
     pub const fn cursor_addr(&self, class: SizeClass, kind: ObjKind) -> *const Cursor {
         let release = self.kinds.release_of(kind);
-        &raw const self.cursors[release.index()][class.index()]
+        &raw const self.cursors[cursor_row(kind, release)][class.index()]
     }
 
     /// [`Self::cursor_addr`] of the cursor whose sparse pops set no release bit, for an
@@ -984,7 +984,7 @@ impl Heap {
         release: Release,
     ) -> Option<NonNull<GcHeader>> {
         let class = SizeClass::for_size(size)?;
-        let slot = self.cursors[release.index()][class.index()].take(class.bytes(), release)?;
+        let slot = self.cursors[cursor_row(kind, release)][class.index()].take(class.bytes(), release)?;
         let object = Self::write_header(slot, kind, ty, class.layout());
         if matches!(payload, Payload::Zeroed) {
             zero_payload(object, size);
@@ -1257,7 +1257,7 @@ impl Heap {
             release
         };
         let bytes = if let Some(class) = class {
-            self.revoke_cursor(release.index(), class);
+            self.revoke_cursor(cursor_row(kind, release), class);
             class.bytes()
         } else {
             large::mapped_size(size)?
@@ -1277,7 +1277,7 @@ impl Heap {
         let mut collected = false;
         loop {
             let reserved = if let Some(class) = class {
-                self.take_slot(class, release)
+                self.take_slot(cursor_row(kind, release), class, release)
                     .map(|slot| (slot, class.layout()))
             } else {
                 // A large buffer reserves twice its pages of address space, so that
@@ -1344,19 +1344,24 @@ impl Heap {
         }
     }
 
-    /// Refills a class cursor and charges the grant against the allocation limits.
-    fn take_slot(&mut self, class: SizeClass, release: Release) -> Result<NonNull<u8>, HeapError> {
+    /// Refills the class cursor of `row` and charges the grant against the allocation limits.
+    fn take_slot(
+        &mut self,
+        row: usize,
+        class: SizeClass,
+        release: Release,
+    ) -> Result<NonNull<u8>, HeapError> {
         let bytes = class.bytes();
         let allowed = self.slots_allowed(bytes);
         let committed = self.arenas.committed_bytes();
-        let cursor = &mut self.cursors[release.index()][class.index()];
-        self.arenas.refill(cursor, class, allowed, release)?;
+        let cursor = &mut self.cursors[row][class.index()];
+        self.arenas.refill(cursor, Space::of_row(row), class, allowed, release)?;
         if self.arenas.committed_bytes() > committed {
             // New arena pages: give back cached large mappings first, so that cache never
             // adds to the peak.
             self.large.trim_mappings();
         }
-        self.grants[release.index()] |= 1 << class.index();
+        self.grants[row] |= 1 << class.index();
         let granted = cursor.held();
         self.stats.bytes_allocated += (granted * bytes) as u64;
         self.stats.objects_allocated += granted as u64;
@@ -1418,7 +1423,7 @@ impl Heap {
     /// Empties every cursor before a sweep or promotion can change arena ownership.
     fn reset_cursors(&mut self) {
         self.release_cursor_slots();
-        self.cursors = [[Cursor::EMPTY; CLASS_COUNT]; 2];
+        self.cursors = [[Cursor::EMPTY; CLASS_COUNT]; CURSOR_ROWS];
     }
 
     /// Unconsumed slots charged to `stats`, by object count and bytes.
@@ -2069,6 +2074,17 @@ enum Payload {
     Uninitialised,
 }
 
+/// The cursor row that allocates `kind` objects under `release`: the function space's
+/// for functions ([`Space::Functions`]), else the shared arenas' row of the policy.
+#[inline(always)]
+const fn cursor_row(kind: ObjKind, release: Release) -> usize {
+    if matches!(kind, ObjKind::Function) {
+        FUNCTION_ROW
+    } else {
+        release.index()
+    }
+}
+
 /// Clears the payload of a fresh small object: `size` bytes rounded up to 16, header
 /// excluded, in 16-byte stores. The stores are volatile so the loop stays inline instead of
 /// becoming a `memset` call, which costs more than the two or three stores a typical object
@@ -2535,6 +2551,33 @@ mod tests {
             heap.object_containing(addr(object) - 1),
             None,
             "one before the start"
+        );
+    }
+
+    /// Functions next to hot objects of their size would spread those over more cache
+    /// lines: every allocation path gives them arenas of their own.
+    #[test]
+    fn functions_never_share_an_arena_with_other_kinds_of_their_size() {
+        let mut heap = heap();
+        heap.register_kind(ObjKind::Function, TUPLE_OPS);
+        let base = heap.arenas.span().start;
+        let chunk = |object: NonNull<GcHeader>| (addr(object) - base) / ARENA_SIZE;
+        let function = |heap: &mut Heap| heap.alloc(ObjKind::Function, ty(), 80).expect("allocation");
+        let tuples: Vec<_> = (0..4).map(|_| alloc(&mut heap, 80)).collect();
+        let functions: Vec<_> = (0..4).map(|_| function(&mut heap)).collect();
+        let tuple = alloc(&mut heap, 80);
+        assert!(tuples.iter().all(|&object| chunk(object) == chunk(tuple)));
+        assert!(functions.iter().all(|&object| chunk(object) == chunk(functions[0])));
+        assert_ne!(chunk(functions[0]), chunk(tuple));
+        let granted = heap
+            .try_alloc_granted(ObjKind::Function, ty(), 80)
+            .expect("a granted slot");
+        assert_eq!(chunk(granted), chunk(functions[0]));
+        let class = crate::size_class::SizeClass::for_size(80).expect("small");
+        assert_ne!(
+            heap.cursor_addr(class, ObjKind::Function),
+            heap.cursor_addr(class, ObjKind::Tuple),
+            "compiled allocation"
         );
     }
 
