@@ -4,7 +4,7 @@ mod support;
 
 use abi::{Ins, Op, Value};
 use compiler::{
-    CallSite, CellDesc, CellSource, ConstIdx, Constant, ExceptionEntry, FunctionInputs,
+    CallSite, CellDesc, CellSource, CodeFlags, ConstIdx, Constant, ExceptionEntry, FunctionInputs,
     FunctionSpec, Location, NameIdx, PositionEntry,
 };
 use objects::dict::{self, Dict};
@@ -980,4 +980,33 @@ fn callable_attributes_mutation_and_cell_contents_are_python_visible() {
             .expect("empty sorts first"),
         Value::TRUE
     );
+}
+
+#[test]
+fn machine_code_images_are_the_functions_made_for_each_layout() {
+    // The JIT builds a function in place from `function::image`: word for word what
+    // `try_new` makes, 80 bytes for JavaScript code and 120 with the tail otherwise.
+    for (flags, bytes) in [(CodeFlags::empty(), 120), (CodeFlags::JS, 80)] {
+        let mut vm = start(config(MODES[0].0, MODES[0].1, false));
+        let mut unit = function_unit(
+            "made",
+            &["x"],
+            vec![Ins::ad(Op::ENTER, 0, 0), Ins::ad(Op::RETURN, 0, 0)],
+        );
+        unit.flags |= flags;
+        // The first function refills the size class's grant `try_new` takes from.
+        let code = make_function(&mut vm, &unit).code();
+        let globals = dict::new(&mut vm.rt).expect("dict");
+        let image = function::image(code, globals, globals).expect("no docstring");
+        let made = function::try_new(&mut vm, code, globals, globals).expect("a granted slot");
+        assert_eq!(function::is_compact(&code), flags == CodeFlags::JS);
+        assert_eq!(8 * (2 + image.len()), bytes);
+        assert_eq!(objects::typeops::allocation_size(&vm.rt, made.value(&vm.rt)), bytes);
+        // SAFETY: the function's allocation, after its header.
+        let words = unsafe { core::slice::from_raw_parts(made.as_ptr().cast::<u64>().add(2), image.len()) };
+        assert_eq!(words, image.as_slice());
+        // Members a compact function has no word for read as a full function's do.
+        assert!(made.defaults().is_none() && made.kwdefaults().is_none());
+        assert_eq!(function::field_value(&vm.rt, made, FunctionField::Module), Value::NONE);
+    }
 }
