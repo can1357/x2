@@ -1421,11 +1421,12 @@ fn queues_quietly(vm: &VmThread) -> bool {
 /// no `then` lookup can (a primitive, or an exact promise without own properties under the
 /// native `then`), and the jobs queue quietly ([`queues_quietly`]).
 fn resolves_quietly(vm: &VmThread, value: Value) -> bool {
-    queues_quietly(vm)
-        && (!is_object(value)
-            || (is_exact(&vm.rt, value)
-                && field(&vm.rt, value, P_DICT.into()).is_unbound()
-                && pristine_then(vm)))
+    queues_quietly(vm) && needs_no_then(vm, value, pristine_then(vm))
+}
+
+/// [`resolves_quietly`]'s condition on `value` alone, given whether `then` is the native one.
+fn needs_no_then(vm: &VmThread, value: Value, pristine: bool) -> bool {
+    !is_object(value) || (pristine && is_exact(&vm.rt, value) && field(&vm.rt, value, P_DICT.into()).is_unbound())
 }
 
 fn probe_resolving_resolve(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> bool {
@@ -2352,8 +2353,12 @@ fn probe_static_race(rt: &mut Rt, ctor: Value, args: &[Value], names: Value) -> 
     Gc::<List>::exact(arg(args, 0)).is_some_and(|items| {
         names.is_none()
             && is_promise_ctor(&vm.rt, ctor)
+            && queues_quietly(vm)
             && super::control::plain_array_iteration(&vm.rt, arg(args, 0))
-            && (0..list::len(items)).all(|index| resolves_quietly(vm, item(items, index)))
+            && {
+                let pristine = pristine_then(vm);
+                (0..list::len(items)).all(|index| needs_no_then(vm, item(items, index), pristine))
+            }
     })
 }
 
