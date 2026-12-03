@@ -3225,7 +3225,11 @@ impl Recorder {
         if !plain && (refused || active > 0 || (has_loops && !above_eager)) {
             // A link's tail writes plain frame markers, not a `CONT_CONTEXT`, `CONT_MAP` or
             // `CONT_FILTER` frame.
-            return Err(Abort("call link in a context frame"));
+            return Err(Abort(if too_deep {
+                "call too deep"
+            } else {
+                "call link in a context frame"
+            }));
         }
         // A callee with loops of its own is inlined along the path the call takes now (a
         // method returning early, before its loop, as a cache check does); only when that path
@@ -4791,7 +4795,32 @@ impl Recorder {
             let code = Gc::<Str>::downcast(self.code.qualname());
             let name = code.map_or_else(|| "?".into(), |s| s.to_string());
             let op = self.insn.map(|insn| insn.form);
-            eprintln!("[jit] fall back at pc {}: {} [{name} {op:?}]", self.pc, abort.0);
+            // The functions of the inlined frames, outermost first (the loop frame's before
+            // them), each marked when its frame is not a plain call's.
+            let named = |code: &Gc<Code>| {
+                Gc::<Str>::downcast(code.qualname()).map_or_else(|| "?".into(), |s| s.to_string())
+            };
+            let mut via = String::new();
+            for (level, frame) in self.frames.iter().enumerate() {
+                if level == 0 {
+                    via.push_str(" in ");
+                    via.push_str(&named(&frame.caller_code));
+                }
+                let code = self.frames.get(level + 1).map_or(self.code, |inner| inner.caller_code);
+                let kind = if frame.eager.is_some() {
+                    " (async)"
+                } else if frame.generator.is_some() {
+                    " (generator)"
+                } else if frame.plain_return() {
+                    ""
+                } else {
+                    " (continuation)"
+                };
+                via.push_str(" > ");
+                via.push_str(&named(&code));
+                via.push_str(kind);
+            }
+            eprintln!("[jit] fall back at pc {}: {} [{name} {op:?}]{via}", self.pc, abort.0);
         }
         if self.start.nest {
             // A loop nest is one loop or nothing (ADR 0161): no trace that ends before a call.
