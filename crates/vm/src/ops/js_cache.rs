@@ -57,6 +57,7 @@ pub(super) enum ProtoStart {
     // A compiled JS function with no expando storage, or storage proven to
     // lack the immutable site name and any custom prototype.
     Function(Option<DictGuard>),
+    Promise(u32),
     Builtin(BuiltinReceiver),
 }
 
@@ -760,6 +761,7 @@ fn probe_proto(rt: &mut Rt, start: ProtoStart, key: Value) -> Option<Plan> {
         ProtoStart::String => &JS_STRING_PROTO_KEY,
         ProtoStart::Object(_) => &JS_OBJECT_PROTO_KEY,
         ProtoStart::Function(_) => &js_runtime::JS_FUNCTION_PROTO_KEY,
+        ProtoStart::Promise(_) => &js_runtime::JS_PROMISE_PROTO_KEY,
         ProtoStart::Builtin(kind) => kind.prototype_key(),
     };
     let first = js_runtime::state_rt(rt, first_key);
@@ -896,6 +898,12 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
         });
     }
     if js_runtime::uses_instance_descriptors(rt, object) { return None; }
+    if native && matches!(op, Op::JS_GET_PROP | Op::JS_LOAD_METHOD)
+        && let Some(version) = js_runtime::bare_promise_version(rt, object)
+        && let Some(plan @ Plan::Prototype { prior: None, .. }) = probe_proto(rt, ProtoStart::Promise(version), name)
+    {
+        return Some(plan);
+    }
     if let Some(map) = Gc::<Dict>::downcast(object) {
         if op == Op::JS_GET_PROP && let Some(plan) = dict_described(rt, object, map, name) {
             return Some(plan);
@@ -1317,6 +1325,15 @@ fn native_plain_entry(
 #[inline(always)]
 fn prop_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<Value> {
     match *plan {
+        Plan::Prototype { start: ProtoStart::Promise(version), prior: None, owner } => {
+            // The version pins the exact Promise class, its native layout and prototype chain.
+            // A subsequently materialized own-property table may shadow the cached entry.
+            let ty = rt.type_of(object);
+            if ty.version.get() != version || !instance::field(rt, object, u32::from(ty.layout().dict_field)).is_unbound() {
+                return None;
+            }
+            owner.value()
+        }
         Plan::NativePlain { version, index, name } => native_plain_entry(rt, object, version, index, name, leaf)
             .map(|(_, _, value)| value),
         Plan::NativeData { version, index, name, proof } => native_data_value(rt, object, version, index, name, proof),
@@ -1411,6 +1428,7 @@ fn method_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<(Valu
         Plan::TypedMember { version, keys, prototype, parent, name, function, field: None, .. } => {
             return typed_member_hit(rt, object, version, keys, prototype, parent, name).then_some((function, object));
         }
+        Plan::Prototype { start: ProtoStart::Promise(_), .. } => prop_value(rt, plan, object, leaf)?,
         Plan::Prototype { start, prior, owner } => {
             match start {
                 ProtoStart::Array(name) => {

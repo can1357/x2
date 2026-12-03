@@ -170,6 +170,16 @@ fn is_exact(rt: &Rt, value: Value) -> bool {
         && type_rt(rt, &JS_PROMISE_TYPE).is_some_and(|ty| rt.type_of(value).as_ptr() == ty.as_ptr())
 }
 
+/// The version guarding an exact Promise's native prototype lookup at a named JS cache site.
+pub(crate) fn bare_promise_version(rt: &Rt, obj: Value) -> Option<u32> {
+    if !is_exact(rt, obj) || !instance::field(rt, obj, u32::from(P_DICT)).is_unbound() {
+        return None;
+    }
+    let ty = rt.type_of(obj);
+    let version = ty.version.get();
+    (version != 0 && !super::class_prototype::reparented(rt, ty)).then_some(version)
+}
+
 /// Whether `ctor` is `%Promise%` itself.
 fn is_promise_ctor(rt: &Rt, ctor: Value) -> bool {
     type_rt(rt, &JS_PROMISE_TYPE).is_some_and(|ty| ty.value(rt) == ctor)
@@ -434,7 +444,7 @@ pub(crate) fn js_lookup(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<
         return attribute::getattr_opt(rt, obj, key);
     }
     let proto = state_rt(rt, &JS_PROMISE_PROTO_KEY);
-    chain_lookup(rt, proto, key)
+    super::ops_helpers::lookup_chain(rt, proto, obj, key, true)
 }
 
 /// A symbol-keyed JS property of a promise (`read` false: presence only, no getter runs): an
