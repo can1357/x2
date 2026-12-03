@@ -394,6 +394,33 @@ pub fn class_static(rt: &Rt, object: Value, name: Gc<Str>) -> Option<ClassStatic
     Some(ClassStatic::Value(raw))
 }
 
+/// The accessor object of a constructor's own JS accessor property, under [`class_static`]'s
+/// proof and pinned the same way by the constructor version. Its getter is read on each
+/// use ([`accessor_getter`]).
+pub fn class_static_accessor(rt: &Rt, object: Value, name: Gc<Str>) -> Option<Value> {
+    let class = Gc::<Type>::downcast(object)?;
+    let key = name.value(rt);
+    if class.ty() != rt.ty(BuiltinType::Type)
+        || !has_view(class)
+        || class.version.get() == 0
+        || string::cached_hash(name).is_none()
+        || is_reserved(key)
+        || mro::lookup(class.ty(), name).is_some()
+    {
+        return None;
+    }
+    let flags = flags_of(dict::lookup_fast(rt, static_keys(rt, class)?, key)??)?;
+    if flags & ACCESSOR == 0 || is_constructor_key(key) && proto_keys(rt, class).is_none() {
+        return None;
+    }
+    dict::lookup_fast(rt, static_values(rt, class)?, key)?
+}
+
+/// The function `[[Get]]` calls for a class accessor object, `undefined` without a getter.
+pub fn accessor_getter(accessor: Value) -> Value {
+    halves(accessor).0
+}
+
 /// The live JS method of a Python `property` that can run as a one-argument getter frame.
 pub(crate) fn getter_function(descriptor: Value) -> Option<Gc<Function>> {
     let function = super::function_props::js_function(descr::cached_getter(descriptor)?)?;

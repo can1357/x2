@@ -1,0 +1,8 @@
+initial: mid:Mid:0 shared:Mid undefined RangeError data now | mid:Leaf:1 shared:Leaf undefined RangeError data now | base:Base calls=120 sets=40
+replaced getter: replaced:Mid shared:Mid undefined RangeError data now | replaced:Leaf shared:Leaf undefined RangeError data now | base:Base calls=240 sets=80
+no getter: undefined shared:Mid undefined RangeError data now | undefined shared:Leaf undefined RangeError data now | base:Base calls=280 sets=120
+data: data shared:Mid undefined RangeError data now | data shared:Leaf undefined RangeError data now | base:Base calls=320 sets=160
+assigned: assigned shared:Mid undefined RangeError data now | assigned shared:Leaf undefined RangeError data now | base:Base calls=360 sets=200
+deleted: base:Mid shared:Mid undefined RangeError data now | base:Leaf shared:Leaf undefined RangeError data now | base:Base calls=480 sets=240
+leaf own: base:Mid shared:Mid undefined RangeError data now | leaf:Leaf shared:Leaf undefined RangeError data now | base:Base calls=600 sets=280
+native: 340 10 10

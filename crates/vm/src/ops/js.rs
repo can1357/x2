@@ -596,6 +596,23 @@ unsafe extern "C" fn train_get_prop(
     Value::NONE.to_bits()
 }
 
+/// An interpreter cache hit on a constructor's own accessor: its getter runs with the
+/// constructor as `this`; no getter reads `undefined`.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn class_getter_load(th: *mut Thread, getter: Value, object: Value) -> u64 {
+    if getter.is_undefined() {
+        return Value::UNDEFINED.to_bits();
+    }
+    // SAFETY: slow! published the frame and its receiver.
+    let rt = unsafe { Rt::from_thread(th) };
+    // The getter can delete its own descriptor, the only other reference to it.
+    to_abi(abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, getter);
+        js_runtime::call_this(rt, getter, object, &[])
+    }))
+}
+
 /// An interpreter cache hit whose getter can allocate, re-enter, or raise.
 #[cold]
 #[inline(never)]
@@ -1461,6 +1478,12 @@ pub unsafe fn JS_GET_PROP_CACHED(st: &mut St, o: impl Operands) -> Ctl {
         // SAFETY: a version-matched property holds this one-argument getter. The instruction
         // has no extension; its return and exception continuations both point past the load.
         return unsafe { frame::enter_py_above(st, o, getter, &[object], AfterCall::Write(o.a())) };
+    }
+    if let Some(getter) = js_cache::class_getter_hit(cache, object) {
+        let value = slow!(st, o, class_getter_load(st.th, getter, object));
+        // SAFETY: verified destination, written only after a successful getter.
+        unsafe { st.w(o.a(), value) };
+        return Ctl::Next;
     }
     if let Some(descriptor) = js_cache::native_getter_hit(rt, cache, object) {
         let value = slow!(st, o, native_getter_load(st.th, descriptor, object));

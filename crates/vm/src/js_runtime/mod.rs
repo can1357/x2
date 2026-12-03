@@ -165,7 +165,7 @@ pub use wyhash::{hash_buffer_span, hash_string};
 
 pub use bigint::js_bigint_compare;
 pub use class_prototype::{
-    ClassStatic, cached_instance_target, class_static, data_prototype, ordinary_instance, reflected_instance_storage, super_method,
+    ClassStatic, accessor_getter, cached_instance_target, class_static, class_static_accessor, data_prototype, ordinary_instance, reflected_instance_storage, super_method,
 };
 pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descriptors, view_chain_member};
 pub(crate) use class_prototype::instance_lookup_misses;

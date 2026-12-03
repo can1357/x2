@@ -156,6 +156,9 @@ pub(super) enum Plan {
     // `used` inline values and lack the key. The symbol is strong.
     AddSymbol { version: u32, used: u32, index: u32, key: Value },
     ClassStatic { version: u32, member: js_runtime::ClassStatic },
+    /// A constructor's own accessor property: the accessor object is weak, pinned by the
+    /// matching live class version, and its getter is read on each hit.
+    ClassGetter { version: u32, accessor: Value },
     ClassPrototype { version: u32, prototype: Value },
     NativeGetter { address: usize, version: u32, descriptor: Value },
     Getter { version: u32, descriptor: Value },
@@ -978,6 +981,12 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
         && let Some(member) = js_runtime::class_static(rt, object, Gc::<Str>::exact(name)?)
     {
         return Some(Plan::ClassStatic { version: class.version.get(), member });
+    }
+    if op == Op::JS_GET_PROP
+        && let Some(class) = Gc::<Type>::downcast(object)
+        && let Some(accessor) = js_runtime::class_static_accessor(rt, object, Gc::<Str>::exact(name)?)
+    {
+        return Some(Plan::ClassGetter { version: class.version.get(), accessor });
     }
     if op == Op::JS_LOAD_METHOD {
         // The slow path's Python tail: any method descriptor (a native one included) the
@@ -2031,6 +2040,18 @@ pub(super) fn own_getter_hit(site: &AttrCache, object: Value) -> Option<Gc<Funct
             && let Some(getter) = dict_getter(object, index, name, proof)
         {
             return js_runtime::this_getter(getter);
+        }
+    }
+    None
+}
+
+/// The getter (`undefined` without one) of a constructor's version-matched own accessor,
+/// for the interpreter. Calling it is not a leaf operation.
+pub(super) fn class_getter_hit(site: &AttrCache, object: Value) -> Option<Value> {
+    let current = Gc::<Type>::downcast(object)?.version.get();
+    for &plan in active_attr_cache(site)?.plans() {
+        if let Plan::ClassGetter { version, accessor } = plan && current == version {
+            return Some(js_runtime::accessor_getter(accessor));
         }
     }
     None
