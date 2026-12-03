@@ -210,11 +210,12 @@ export let isEventTarget: (value: unknown) => boolean;
 
 /** A standalone target with ordered, removable listeners and abort integration. */
 export class EventTarget {
-    #subscriptions = new Map<string, Subscription[]>();
+    /** Made by the first listener: most targets (every `AbortController`'s signal) never get one. */
+    #subscriptions: Map<string, Subscription[]> | undefined = undefined;
 
     static {
         eventTargetListeners = (target, type) =>
-            (target.#subscriptions.get(String(type)) ?? []).map(entry => entry.callback);
+            (target.#subscriptions?.get(String(type)) ?? []).map(entry => entry.callback);
         isEventTarget = value => typeof value === "object" && value !== null && #subscriptions in value;
     }
 
@@ -236,10 +237,11 @@ export class EventTarget {
             throw new TypeError("The signal option must be an AbortSignal");
         }
         if (signal?.aborted) return;
-        let entries = this.#subscriptions.get(type);
+        const subscriptions = (this.#subscriptions ??= new Map());
+        let entries = subscriptions.get(type);
         if (entries === undefined) {
             entries = [];
-            this.#subscriptions.set(type, entries);
+            subscriptions.set(type, entries);
         }
         if (entries.some(entry => entry.callback === callback && entry.capture === capture)) return;
         const entry: Subscription = {
@@ -278,18 +280,18 @@ export class EventTarget {
         if (entry.removed) return;
         entry.removed = true;
         entry.disconnect?.();
-        const entries = this.#subscriptions.get(type);
+        const entries = this.#subscriptions?.get(type);
         if (entries === undefined) return;
         const index = entries.indexOf(entry);
         if (index >= 0) entries.splice(index, 1);
-        if (entries.length === 0) this.#subscriptions.delete(type);
+        if (entries.length === 0) this.#subscriptions?.delete(type);
     }
 
     /** Removes the matching listener, if registered. */
     removeEventListener(type: string, callback: Listener | null, options: ListenerOptions = false): void {
         type = String(type);
         const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
-        const entry = this.#subscriptions.get(type)?.find(
+        const entry = this.#subscriptions?.get(type)?.find(
             entry => entry.callback === callback && entry.capture === capture,
         );
         if (entry !== undefined) this.#remove(type, entry);
@@ -303,7 +305,7 @@ export class EventTarget {
         state.target = this;
         state.current = this;
         try {
-            const entries = this.#subscriptions.get(event.type)?.slice() ?? [];
+            const entries = this.#subscriptions?.get(event.type)?.slice() ?? [];
             for (const capture of [true, false]) {
                 for (const entry of entries) {
                     if (state.immediate) break;
@@ -333,7 +335,12 @@ export class EventTarget {
 type AbortState = {
     aborted: boolean;
     reason: unknown;
-    algorithms: Set<() => void>;
+    /** Run before the abort event; made by the first one (a listener's `signal` option). */
+    algorithms: Set<() => void> | undefined;
+    /** Of a signal `AbortSignal.any` made: the signals it follows, none of them such a signal. */
+    sources: AbortSignal[] | undefined;
+    /** The `AbortSignal.any` signals following this one. */
+    dependents: Set<AbortSignal> | undefined;
 };
 
 const abortStateKey = Symbol("AbortSignal.state");
@@ -346,7 +353,7 @@ function abortState(signal: AbortSignal): AbortState {
 }
 
 function subscribeAbort(signal: AbortSignal, algorithm: () => void): () => void {
-    const algorithms = abortState(signal).algorithms;
+    const algorithms = (abortState(signal).algorithms ??= new Set());
     algorithms.add(algorithm);
     return () => { algorithms.delete(algorithm); };
 }
@@ -356,9 +363,33 @@ function abort(signal: AbortSignal, reason: unknown): void {
     if (state.aborted) return;
     state.aborted = true;
     state.reason = reason === undefined ? new DOMException("This operation was aborted", "AbortError") : reason;
-    const algorithms = Array.from(state.algorithms);
-    state.algorithms.clear();
-    for (const algorithm of algorithms) algorithm();
+    // Every follower is aborted before any algorithm or listener runs, and its own steps
+    // run after this signal's (DOM "signal abort").
+    const followers: AbortSignal[] = [];
+    if (state.dependents !== undefined) {
+        for (const dependent of state.dependents) {
+            const other = abortState(dependent);
+            if (other.aborted) continue;
+            other.aborted = true;
+            other.reason = state.reason;
+            for (const source of other.sources ?? []) {
+                if (source !== signal) abortState(source).dependents?.delete(dependent);
+            }
+            other.sources = undefined;
+            followers.push(dependent);
+        }
+        state.dependents = undefined;
+    }
+    runAbortSteps(signal, state);
+    for (const follower of followers) runAbortSteps(follower, abortState(follower));
+}
+
+function runAbortSteps(signal: AbortSignal, state: AbortState): void {
+    const algorithms = state.algorithms;
+    if (algorithms !== undefined) {
+        state.algorithms = undefined;
+        for (const algorithm of Array.from(algorithms)) algorithm();
+    }
     signal.dispatchEvent(new Event("abort"));
 }
 
@@ -370,7 +401,7 @@ export class AbortSignal extends EventTarget {
     constructor(token: symbol) {
         super();
         if (token !== signalToken) throw new TypeError("Illegal constructor");
-        this[abortStateKey] = { aborted: false, reason: undefined, algorithms: new Set() };
+        this[abortStateKey] = { aborted: false, reason: undefined, algorithms: undefined, sources: undefined, dependents: undefined };
     }
 
     get aborted(): boolean { return abortState(this).aborted; }
@@ -406,13 +437,16 @@ export class AbortSignal extends EventTarget {
         const first = sources.find(source => source.aborted);
         if (first !== undefined) return AbortSignal.abort(first.reason);
         const signal = new AbortSignal(signalToken);
-        const disconnect: Array<() => void> = [];
+        const followed: AbortSignal[] = [];
         for (const source of sources) {
-            disconnect.push(subscribeAbort(source, () => {
-                for (const remove of disconnect) remove();
-                abort(signal, source.reason);
-            }));
+            // A signal `any` made stands for the signals it follows.
+            for (const root of abortState(source).sources ?? [source]) {
+                if (followed.includes(root)) continue;
+                followed.push(root);
+                (abortState(root).dependents ??= new Set()).add(signal);
+            }
         }
+        abortState(signal).sources = followed;
         return signal;
     }
 }
