@@ -1548,7 +1548,7 @@ pub(crate) unsafe fn start_js_coroutine(
     receiver: Option<Value>, first: usize, nargs: usize,
 ) -> Option<Ctl> {
     let vm = unsafe { VmThread::from_thread(st.th) };
-    if vm.tracing_active() || vm.rt.heap().alloc_observed() || unsafe { crate::record::recording(st) } {
+    if vm.tracing_active() || vm.rt.heap().alloc_observed() || vm.recording() {
         return None;
     }
     unsafe { crate::slow::publish(st, o) };
