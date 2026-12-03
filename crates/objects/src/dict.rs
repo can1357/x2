@@ -414,8 +414,9 @@ pub fn set_metadata(rt: &mut Rt, dict: Gc<Dict>, metadata: Gc<Dict>) -> PyResult
     }
     if dict.inline() {
         // Inline receivers own only their value words; keys, flags and buckets belong to
-        // the shared template, which must never carry one receiver's metadata.
-        rebuild(rt, dict, dict.slots(), EntryKind::Strings)?;
+        // the shared template, which must never carry one receiver's metadata. Its index
+        // is copied as it stands rather than hashed again.
+        clone_table(rt, dict, dict)?;
     } else if dict.private_table().is_none() {
         // An allocation-free clear dropped the table, and with it the metadata's home;
         // install an empty private table rather than leaving a null descriptor.
