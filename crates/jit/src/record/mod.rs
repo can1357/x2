@@ -324,8 +324,9 @@ pub enum Link {
     /// A job-ending tail (jit.md §15.1): the trace's last IR is a helper call that ended the
     /// job of the root frame, a JS coroutine's job frame, at its own `await` or `return`
     /// (`record::job`), guarded by the last snapshot (the helper's decline, before that
-    /// instruction). The tail writes nothing back and returns to the job driver. The word
-    /// offset is the await's resume point, a stitch point.
+    /// instruction). The tail writes nothing back and branches to the address the helper
+    /// returned: the next job's trace, its frame active at the same BASE, or the return to
+    /// the job driver. The word offset is the await's resume point, a stitch point.
     JobEnd(Option<u32>),
 }
 

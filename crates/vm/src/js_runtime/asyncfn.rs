@@ -2093,15 +2093,26 @@ pub(crate) fn job_suspended(vm: &VmThread, room: usize) -> JobReturned {
 
 /// Whether the running checkpoint goes on with the microtask that follows a job
 /// (`host::job_drains`).
-#[inline]
+#[inline(always)]
 pub(crate) fn job_drains(vm: &VmThread) -> bool {
     host::job_drains(vm)
 }
 
 /// [`job_returned`] without the microtask that follows (`host::job_settled`).
-#[inline]
+#[inline(always)]
 pub(crate) fn job_settled(vm: &VmThread, driver: Value, value: Value) -> bool {
     host::job_settled(vm, driver, value)
+}
+
+/// The resumption that follows a job a trace ended in place, popped with its context
+/// installed when `claim` accepts it (`host::claimed_resumption`).
+#[inline(always)]
+pub(crate) fn claimed_resumption(
+    vm: &VmThread,
+    room: usize,
+    claim: impl FnOnce(&JobResumption) -> bool,
+) -> Option<JobResumption> {
+    host::claimed_resumption(vm, room, claim)
 }
 
 /// The resumption the microtask `job` makes when the persistent job driver can run it: an

@@ -799,7 +799,7 @@ fn inline_job(fields: View, kind: Value, to: PromiseState, value: Value) -> Opti
 /// object (nothing to adopt) and `p` is pending with at most its inline reaction, whose job
 /// and context are returned for the caller to enqueue (`Some(None)`: nothing awaits `p`).
 /// `None`, with nothing done, for anything else.
-#[inline]
+#[inline(always)]
 pub(super) fn fulfill_driver(rt: &Rt, p: Value, value: Value) -> Option<Option<(Job, Value)>> {
     let fields = View::of(p)?;
     let b = state_word(fields.get(P_STATE as usize));

@@ -26,7 +26,8 @@ mod x64;
 
 #[cfg(target_arch = "aarch64")]
 pub use arm64::{
-    x2_jit_enter, x2_jit_enter_direct, x2_jit_exit_handler, x2_jit_unsink_handler,
+    x2_jit_enter, x2_jit_enter_direct, x2_jit_exit_handler, x2_jit_job_ended,
+    x2_jit_unsink_handler,
 };
 #[cfg(target_arch = "x86_64")]
 pub use x64::{x2_jit_enter, x2_jit_enter_direct, x2_jit_exit_handler, x2_jit_unsink_handler};

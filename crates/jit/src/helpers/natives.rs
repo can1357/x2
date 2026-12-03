@@ -326,13 +326,15 @@ super::js_helpers!(natives;
         ALLOC_RAISE.with(Effects::STORE).with(Effects::LOAD)),
     /// The end of a job at its frame's own plain `await` of the promise (jit.md §15.1,
     /// `vm::generator::traced_job_awaits`), given the `YIELD`'s word and the live top the
-    /// trace stored into the image: `None`, or `MISSING` before any effect. Neither
-    /// allocates nor raises: the effect publishes the frame it reads.
-    JS_JOB_AWAITS => ("js_job_awaits", job_awaits, &[TH, VL, ArgKind::Ptr, ArgKind::I64], IrType::VAL,
+    /// trace stored into the image: the address the tail branches to (the next job's
+    /// trace, its frame active at the same BASE, or [`crate::entry::x2_jit_job_ended`]), or
+    /// 0 before any effect. Neither allocates nor raises: the effect publishes the frame
+    /// it reads.
+    JS_JOB_AWAITS => ("js_job_awaits", job_awaits, &[TH, VL, ArgKind::Ptr, ArgKind::I64], IrType::I64,
         JOB_END),
     /// The end of a job at its frame's `return` of the value (jit.md §15.1,
-    /// `vm::generator::traced_job_returns`): `None`, or `MISSING` before any effect.
-    JS_JOB_RETURNS => ("js_job_returns", job_returns, &[TH, VL], IrType::VAL, JOB_END),
+    /// `vm::generator::traced_job_returns`): as [`JS_JOB_AWAITS`].
+    JS_JOB_RETURNS => ("js_job_returns", job_returns, &[TH, VL], IrType::I64, JOB_END),
 );
 
 /// A job-ending helper: publishes its frame (as a raising one does) and writes the
@@ -564,28 +566,52 @@ unsafe extern "C" fn async_suspended(th: *mut Thread, object: Value, value: Valu
     to_abi(vm::jit_api::traced_eager_suspended(vm, object, value))
 }
 
-/// [`JS_JOB_AWAITS`].
+/// Where a job-ending tail goes on after its helper: 0 for the decline its guard exits on.
+#[cfg(target_arch = "aarch64")]
+fn job_continuation(ended: vm::generator::TracedJob) -> u64 {
+    use vm::generator::TracedJob;
+    match ended {
+        TracedJob::Declined => 0,
+        TracedJob::Ended => crate::entry::x2_jit_job_ended as *const () as usize as u64,
+        TracedJob::Next(entry) => entry.addr() as u64,
+    }
+}
+
+/// [`JS_JOB_AWAITS`]. (No x86-64 recording calls it: that backend has no job-ending tail.)
 ///
 /// # Safety
 /// The calling trace has published its root frame, a `GEN` frame at the `YIELD` word `pc`
-/// of its code, and stored the live slots below `top` into the object's image.
+/// of its code, and stored the live slots below `top` into the object's image; nothing of
+/// it but BASE and TH is live after the call.
 unsafe extern "C" fn job_awaits(th: *mut Thread, value: Value, pc: *const abi::Ins, top: i64) -> u64 {
+    #[cfg(target_arch = "aarch64")]
     // SAFETY: the running trace owns the thread; the rest is the caller contract.
-    let ended = unsafe {
+    return job_continuation(unsafe {
         vm::generator::traced_job_awaits(vm::VmThread::from_thread(th), pc, top as usize, value)
-    };
-    if ended { Value::NONE } else { Value::MISSING }.to_bits()
+    });
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (th, value, pc, top);
+        0
+    }
 }
 
-/// [`JS_JOB_RETURNS`].
+/// [`JS_JOB_RETURNS`]. (No x86-64 recording calls it, as [`job_awaits`].)
 ///
 /// # Safety
 /// The calling trace has published its root frame, a `GEN` frame at its `RETURN`; `value`
-/// is live.
+/// is live; nothing of the trace but BASE and TH is live after the call.
 unsafe extern "C" fn job_returns(th: *mut Thread, value: Value) -> u64 {
+    #[cfg(target_arch = "aarch64")]
     // SAFETY: the running trace owns the thread; the rest is the caller contract.
-    let ended = unsafe { vm::generator::traced_job_returns(vm::VmThread::from_thread(th), value) };
-    if ended { Value::NONE } else { Value::MISSING }.to_bits()
+    return job_continuation(unsafe {
+        vm::generator::traced_job_returns(vm::VmThread::from_thread(th), value)
+    });
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (th, value);
+        0
+    }
 }
 
 /// [`JS_RECEIVER_CALL`].

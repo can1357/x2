@@ -192,7 +192,7 @@ impl Backend for Mock {
         Ok(())
     }
 
-    fn tail_job_end(cx: &mut Asm<'_, Self>) -> Result<(), AsmError> {
+    fn tail_job_end(cx: &mut Asm<'_, Self>, _next: IrRef) -> Result<(), AsmError> {
         cx.be.code.push(M::Link(vm::jit_api::EXIT_JOB_ENDED));
         Ok(())
     }

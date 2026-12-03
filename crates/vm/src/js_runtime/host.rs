@@ -1068,7 +1068,7 @@ pub(super) fn job_suspended(vm: &VmThread, room: usize) -> asyncfn::JobReturned 
 
 /// Whether a checkpoint of this thread's host is running its jobs with no exit requested:
 /// what [`job_returned`] and [`job_suspended`] need to go on with the next microtask.
-#[inline]
+#[inline(always)]
 pub(super) fn job_drains(vm: &VmThread) -> bool {
     let hv = bound(vm);
     if hv.is_unbound() {
@@ -1081,7 +1081,7 @@ pub(super) fn job_drains(vm: &VmThread) -> bool {
 /// The settling half of [`job_returned`], for a job a trace ends in place
 /// (`generator::traced_job_returns`): true once `driver` is fulfilled with `value` and its
 /// one reaction queued; false, with nothing done, where [`job_returned`] is `Unsettled`.
-#[inline]
+#[inline(always)]
 pub(super) fn job_settled(vm: &VmThread, driver: Value, value: Value) -> bool {
     let hv = bound(vm);
     if hv.is_unbound() {
@@ -1121,6 +1121,37 @@ fn next_resumption(vm: &VmThread, hv: Value, h: &JsHost, room: usize) -> asyncfn
     drop(queue);
     h.enter_job(&vm.rt, hv, frame, resumption.driver);
     asyncfn::JobReturned::Next(resumption)
+}
+
+/// [`next_resumption`] for a job a trace ended in place (`generator::traced_job_awaits`,
+/// `traced_job_returns`, which found the host draining): pops the front microtask when it is
+/// a resumption that fits as there and that `claim` accepts (the trace at its resume point
+/// can be entered), its context installed. `None`, with nothing done, for anything else:
+/// the job driver finds what follows.
+#[inline(always)]
+pub(super) fn claimed_resumption(
+    vm: &VmThread,
+    room: usize,
+    claim: impl FnOnce(&asyncfn::JobResumption) -> bool,
+) -> Option<asyncfn::JobResumption> {
+    let hv = bound(vm);
+    if hv.is_unbound() {
+        return None;
+    }
+    let h = bound_host(&hv);
+    let mut queue = h.microtasks.borrow_mut();
+    let &ScheduledJob { job, frame } = queue.front()?;
+    let resumption = asyncfn::job_resumption(&vm.rt, &job)?;
+    if resumption.object.nslots() + FRAME_HEADER_SLOTS > room
+        || vm.rt.th.depth >= vm.rt.th.recursion_limit()
+        || !claim(&resumption)
+    {
+        return None;
+    }
+    queue.pop_front();
+    drop(queue);
+    h.enter_job(&vm.rt, hv, frame, resumption.driver);
+    Some(resumption)
 }
 
 /// `queueMicrotask(f)`: calls `f()` from the next checkpoint; its errors are uncaught.

@@ -3086,17 +3086,43 @@ Each helper checks at run time what the driver checks (the frame flags, the obje
 and frame object, no recording or tracing function, a draining host with no exit requested,
 the promise's state) and that the frame is the one `run_job_traces` entered the trace for
 (`JitLocal::job_trace`; the same trace entered by an anchor or by baseline code, or run
-under another resumer, has no receiver for the tail's word). It declines with `MISSING`
-before any effect of its own; the guard's snapshot (`SNAP_DECLINED`, the trace's tail exit)
-is the state before the instruction, which the interpreter then runs as before. The image
-stores of a declined await are dead: an image's slots are not read while its object runs
-without a frame object.
+under another resumer, has no receiver for the tail). It declines with 0 before any effect
+of its own; the guard `NE result 0`, the trace's last instruction, exits through the last
+snapshot (`SNAP_DECLINED`, the trace's tail exit): the state before the instruction, which
+the interpreter then runs as before. The image stores of a declined await are dead: an
+image's slots are not read while its object runs without a frame object.
 
-Past the guard the tail writes no slot back and returns `EXIT_JOB_ENDED` from the entry
-frame. `run_job_traces` then neither steps nor ends the job: `leave_job_as` finds the
-microtask that follows. The frame's header and slot 0 are as the activation left them.
-The await's resume point is the trace's stitch point, as for a `Stitch` link. The x86-64
-backend has no such tail: its recordings keep the exit.
+**The next job.** Having ended the job, the helper goes on as `leave_job_as` and
+`run_job_traces` would (`traced_job_next`), with no allocation, safepoint or user code in
+between: when no poll is pending (`Thread::pending_poll`), anchors enter traces
+(`dispatch::enters_traces`: no recording, tracing, stepping or stress table), and the
+microtask at the front of the queue is a resumption (`asyncfn::job_resumption`) whose
+frame fits the stack and the recursion limit and whose resume point has a trace slot that
+claims (`EntrySlot::try_claim`: room, recursion with the frame counted, untimed entries
+left, no local decline; a retired or flushed trace has no slot), it pops that microtask,
+installs its async context (`JsHost::enter_job`, as every job), counts the frame, writes
+the driver below the header and activates the image at the same BASE
+(`host::claimed_resumption`). The microtask is popped only once the claim succeeded, so a
+job is never held outside the queue: it is in the queue, or its object runs in the frame.
+The helper's result is then that trace's machine-code entry; otherwise it is
+`entry::x2_jit_job_ended`, which leaves the entry frame with `EXIT_JOB_ENDED`.
+
+**The tail** is `br result`. Nothing of the trace is live across the helper call but its
+result: BASE (the same frame base), TH and sp (the spill base) are what a trace entry
+takes, and the engine's `running` count still covers the one `run_claimed` entry, whose
+return checks `flush_pending`. The entered trace assumes what an entry through its slot
+does: its frame complete in memory at BASE at its anchor, `th.pc`/`th.base` published by
+the claim, room for its extent. No slot is written back: the frame is dead, or already
+the next job's. A hand-over is counted in the slot's `entries` and uses up an untimed
+entry, so the engine still sees a timed run every so often; a pending poll (signals, GC
+requests, the periodic poll) ends the chain at the job boundary, where the driver's loop
+checks it as before.
+
+On `EXIT_JOB_ENDED`, `run_job_traces` neither steps nor ends the job: `leave_job_as`
+finds the microtask that follows. Any other word after hand-overs is that of the trace
+that ran last, in the frame then active at the same BASE. The await's resume point is the
+trace's stitch point, as for a `Stitch` link. The x86-64 backend has no such tail: its
+recordings keep the exit and its helpers decline.
 
 ## 16. Trace dependencies (`jit::deps`, ADR 0085)
 

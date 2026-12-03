@@ -914,12 +914,16 @@ impl Backend for Arm64<'_> {
         store_link_slots(cx, values, snapno)
     }
 
-    fn tail_job_end(cx: &mut Asm<'_, Self>) -> Result<(), AsmError> {
-        // Invariants here: the job-ending helper returned its acceptance (the guard before
-        // this passed), so the root frame is uncounted and its object suspended or finished;
-        // `th.base`/`th.pc` are as the helper's call published them; sp is the spill base,
-        // as at every exit. Nothing of the trace is live past this point.
-        entry_epilogue(&mut cx.be.e, vm::jit_api::EXIT_JOB_ENDED)
+    fn tail_job_end(cx: &mut Asm<'_, Self>, next: IrRef) -> Result<(), AsmError> {
+        // Invariants here: the job-ending helper returned a non-zero address (the guard
+        // before this passed), so the trace's job is over: its root frame is uncounted and
+        // its object suspended or finished, or the next job's frame is active at the same
+        // BASE with its trace claimed. Nothing of this trace is live but `next`; BASE, TH
+        // and sp (the spill base) are what a trace entry takes, and what
+        // `entry::x2_jit_job_ended` leaves the entry frame from; `th.base`/`th.pc` are as
+        // the helper left them (the claim publishes the next job's resume point).
+        let next = cx.alloc1(next, RegSet::single(target::RET_GPR))?;
+        cx.be.emit(enc::branch_reg(BranchReg::Br, gpr(next)))
     }
 
     fn tail_uprec(cx: &mut Asm<'_, Self>, snapno: u32, link: UpRecLink) -> Result<(), AsmError> {
@@ -5669,7 +5673,7 @@ pub fn fast_exit(
     let stub = input.stub.as_ptr().addr() as u64;
     let common = stub.wrapping_add_signed(offset);
     let mut e = Emitter::new(buffer, origin);
-    entry_epilogue(&mut e, vm::jit_api::EXIT_CONTINUE)?;
+    fast_epilogue(&mut e)?;
     let epilogue = e.addr();
     let unsink = (!input.snapshot.sunk.is_empty()).then_some(
         u64::from(input.id.trace) << 32 | u64::from(input.id.exit)
@@ -5679,11 +5683,11 @@ pub fn fast_exit(
     Ok((e.finish().map_err(asm_error)?, tail))
 }
 
-/// Returns the exit word `word` from the `x2_jit_enter` frame (entry/arm64.rs), with sp at
-/// the spill base (emitted backwards).
-fn entry_epilogue(e: &mut Emitter<'_>, word: u64) -> Result<(), AsmError> {
+/// Returns `EXIT_CONTINUE` from the `x2_jit_enter` frame (entry/arm64.rs).
+fn fast_epilogue(e: &mut Emitter<'_>) -> Result<(), AsmError> {
     put(e, enc::branch_reg(BranchReg::Ret, Gpr::LR))?;
-    e.load_imm(gpr(0), word).map_err(asm_error)?;
+    e.load_imm(gpr(0), vm::jit_api::EXIT_CONTINUE)
+        .map_err(asm_error)?;
     let sp = Gpr::SP;
     put(
         e,

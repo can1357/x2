@@ -102,6 +102,34 @@ pub unsafe extern "C" fn x2_jit_enter_direct() {
     )
 }
 
+/// Where a job-ending trace tail branches when its helper ended the job and left what
+/// follows to the job driver (docs/contracts/jit.md §15.1): leaves the [`x2_jit_enter`]
+/// frame with `EXIT_JOB_ENDED`, nothing written back.
+///
+/// # Safety
+/// Never called from Rust: only a job-ending tail branches here, with sp at the spill base
+/// of an entry frame `vm::generator::run_job_traces` made.
+#[unsafe(naked)]
+pub unsafe extern "C" fn x2_jit_job_ended() {
+    naked_asm!(
+        "add sp, sp, #{spill}",
+        "ldp d10, d11, [sp, #16]",
+        "ldp d12, d13, [sp, #32]",
+        "ldp d14, d15, [sp, #48]",
+        "ldp d8, d9, [sp], #64",
+        "ldp x19, x20, [sp, #16]",
+        "ldp x21, x22, [sp, #32]",
+        "ldp x23, x24, [sp, #48]",
+        "ldp x25, x26, [sp, #64]",
+        "ldp x27, x28, [sp, #80]",
+        "ldp x29, x30, [sp], #96",
+        "mov x0, #{ended}",
+        "ret",
+        spill = const super::SPILL_BYTES,
+        ended = const vm::jit_api::EXIT_JOB_ENDED,
+    )
+}
+
 /// The common exit handler every trace's exit stubs reach; see the module docs.
 ///
 /// # Safety

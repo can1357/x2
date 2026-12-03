@@ -212,9 +212,9 @@ pub trait Backend: Sized {
     /// ([`Asm::snapshot_stores`]) into their frame slots, then branches to `target`.
     fn tail_link(cx: &mut Asm<'_, Self>, snapno: u32, target: u64) -> Result<(), AsmError>;
     /// The end of a trace without `LOOP` whose last helper call ended its root frame's job
-    /// ([`Input::job_end`]): returns `EXIT_JOB_ENDED` from the entry frame. No snapshot is
-    /// written: the frame is dead.
-    fn tail_job_end(cx: &mut Asm<'_, Self>) -> Result<(), AsmError>;
+    /// ([`Input::job_end`]): branches to the address in `next`, the helper's result. No
+    /// snapshot is written: the frame is dead, or already the next job's.
+    fn tail_job_end(cx: &mut Asm<'_, Self>, next: IrRef) -> Result<(), AsmError>;
     /// The end of a trace without `LOOP` that recurses up ([`Input::uprec`], jit-ir.md §7.7):
     /// guards the room for another pass from the innermost frame of snapshot `snapno`
     /// (failure exits through it), writes its values and frame headers into memory, moves
@@ -315,9 +315,10 @@ pub struct Input<'a> {
     /// pushed, e.g. `gen_push`) right before the branch, after the last snapshot's values are
     /// written relative to the old BASE (a generator call link).
     pub rebase: bool,
-    /// The trace's last helper call ended the job of its root frame, guarded by the last
-    /// snapshot (a job-ending tail, jit.md §15.1): its end writes nothing back and returns
-    /// `EXIT_JOB_ENDED` from the entry frame.
+    /// The trace's last helper call ended the job of its root frame (a job-ending tail,
+    /// jit.md §15.1) and its last instruction is the guard `NE result 0` on that call's
+    /// decline, with the last snapshot: its end writes nothing back and branches to the
+    /// result (the next job's trace, or `entry::x2_jit_job_ended`).
     pub job_end: bool,
     /// The up-recursion link of a trace without `LOOP` whose last snapshot is a self-call's
     /// entry (jit-ir.md §7.7): its end enters the trace's own start again one frame up.
@@ -1622,8 +1623,13 @@ impl<B: Backend> Asm<'_, B> {
                 return Err(AsmError::BadIr("trace without LOOP or snapshot"));
             };
             if self.input.job_end {
-                // The last snapshot is a guard's, not the tail's: allocated with its guard.
-                B::tail_job_end(self)?;
+                // The last snapshot is a guard's, not the tail's: allocated with its guard,
+                // the trace's last instruction, whose operand is the address to go on at.
+                let guard = self.ir.ins(IrRef(self.orignins.0 - 1));
+                if guard.op() != IrOp::NE || guard.ref1().is_const() {
+                    return Err(AsmError::BadIr("job-ending tail without its guard"));
+                }
+                B::tail_job_end(self, guard.ref1())?;
             } else {
                 self.snapno = last;
                 self.mark_tail_snapshot(last);

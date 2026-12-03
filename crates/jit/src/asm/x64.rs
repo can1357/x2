@@ -697,7 +697,7 @@ impl Backend for X64<'_> {
         cx.be.e.jmp32(exit).map_err(asm_error)
     }
 
-    fn tail_job_end(_cx: &mut Asm<'_, Self>) -> Result<(), AsmError> {
+    fn tail_job_end(_cx: &mut Asm<'_, Self>, _next: IrRef) -> Result<(), AsmError> {
         // The recorder ends jobs in traces on arm64 only (`record::job`).
         Err(AsmError::BadIr("job-ending tail on x86-64"))
     }

@@ -1,0 +1,7 @@
+53280
+('first', 'after', False, False, 'stage', (('a', 1),), True, 'NoneType', True)
+('first', 'after', False, False, 'stage', (), True, 'NoneType', True)
+('first', 'before', False, False, 'stage', (('a', 1),), True, 'NoneType', True)
+('second', 'after', False, False, 'stage', (('a', 1),), True, 'NoneType', True)
+('second', 'after', False, False, True, True, True, 'NoneType', True)
+('second', 'before', False, False, True, True, True, 'NoneType', True)

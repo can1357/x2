@@ -1,7 +1,8 @@
 //! Job-ending trace tails (docs/contracts/jit.md §15.1): a trace whose root frame is a JS
 //! coroutine's plain job frame ends the job at that frame's own `await` or `return` with one
-//! helper call and leaves through [`Link::JobEnd`], instead of exiting for the job driver
-//! (`vm::generator::run_job_traces`) to end it.
+//! helper call and leaves through [`Link::JobEnd`], straight into the next job's trace
+//! when the helper could activate it, instead of exiting for the job driver
+//! (`vm::generator::run_job_traces`) to end the job and enter the next.
 
 use abi::{FrameInfo, INFO_SLOT, Op, Value};
 use compiler::opflags::YIELD_JS_AWAIT;
@@ -48,12 +49,12 @@ impl Recorder {
     /// The root frame's own plain `await` (`insn`, a narrow `YIELD … JS_AWAIT`) in a job
     /// frame, as the job driver's `suspend_job` does it: the operand is guarded an exact
     /// promise, the coroutine one without a frame object whose image holds the live slots,
-    /// the live slots are stored into the image, and `JS_JOB_AWAITS` subscribes the await
-    /// and suspends the object, or declines before any effect of its own (the guard's exit
-    /// is the `YIELD`, which the interpreter then runs: the image stores are dead, as an
-    /// image's slots are while its object runs). The trace ends there ([`Link::JobEnd`])
-    /// and the resume point is a stitch point. False, with nothing recorded, for an await
-    /// this does not cover.
+    /// the live slots are stored into the image, and `JS_JOB_AWAITS` subscribes the await,
+    /// suspends the object and finds what follows, or declines before any effect of its
+    /// own (the guard's exit is the `YIELD`, which the interpreter then runs: the image
+    /// stores are dead, as an image's slots are while its object runs). The trace ends
+    /// there ([`Link::JobEnd`]) and the resume point is a stitch point. False, with
+    /// nothing recorded, for an await this does not cover.
     pub(super) fn job_await(&mut self, insn: &Insn) -> RecResult<bool> {
         let Some(object) = self.job_coroutine() else {
             return Ok(false);
@@ -109,9 +110,9 @@ impl Recorder {
 
     /// The root frame's `RETURN`/`RETURN_NONE` (`insn`) in a job frame, as the job driver's
     /// return path does it for a value that is no object: `JS_JOB_RETURNS` fulfills the
-    /// driver promise and finishes the coroutine, or declines before any effect (the
-    /// guard's exit is the `RETURN`), and the trace ends there ([`Link::JobEnd`]). False,
-    /// with nothing recorded, for a return this does not cover.
+    /// driver promise, finishes the coroutine and finds what follows, or declines before
+    /// any effect (the guard's exit is the `RETURN`), and the trace ends there
+    /// ([`Link::JobEnd`]). False, with nothing recorded, for a return this does not cover.
     pub(super) fn job_return(&mut self, insn: &Insn) -> RecResult<bool> {
         if self.job_coroutine().is_none() {
             return Ok(false);
@@ -141,11 +142,16 @@ impl Recorder {
 
     /// Closes the trace after the job-ending helper call `ended` with [`Link::JobEnd`]: the
     /// last snapshot is the helper's decline, the state before the instruction; past its
-    /// guard the job is over and no slot is written back. `cont` is the stitch point where
-    /// the next job of the coroutine resumes.
+    /// guard the job is over, no slot is written back, and `ended` is where the tail goes
+    /// on. `cont` is the stitch point where the next job of the coroutine resumes.
     fn close_job(&mut self, ended: IrRef, cont: Option<u32>) -> RecResult<()> {
-        self.guard_accepted(ended)?;
+        // As `guard_accepted`, for a helper whose decline is 0: no side trace grows at the
+        // exit, which would record the same call. The guard is the trace's last
+        // instruction: the tail branches to the address it tested.
+        let declined = self.ki64(0)?;
+        self.take_snapshot(self.pc, crate::ir::snap::SNAP_DECLINED)?;
         self.needsnap = false;
+        self.guard(IrOp::NE, ended, declined)?;
         // SAFETY: the loop frame is live and has `framesize` slots.
         self.exit_slots = unsafe { frame_slots(self.frame_base, self.code.framesize()) };
         self.link = Link::JobEnd(cont);
