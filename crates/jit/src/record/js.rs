@@ -3009,8 +3009,9 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 /// `R[A] = R[B].name` where the exact JS dict `R[B]` holds `name` as an own accessor, or
 /// inherits it from its prototype (`js_runtime::proto_holder`), and the getter is a JS
 /// function of at most `this` (`js_runtime::frame_getter`): the getter (found at every
-/// execution by `js_dict_getter` or `js_proto_getter` at the trained entry and descriptor
-/// layout, else by `js_own_getter`) runs as an inlined frame with `R[B]` as `this`. A nested
+/// execution in the inline word of an object literal, `access::literal_accessor_word`, by
+/// `js_dict_getter` or `js_proto_getter` at the trained entry and descriptor layout, else
+/// by `js_own_getter`) runs as an inlined frame with `R[B]` as `this`. A nested
 /// function is guarded by its code, not its identity: a literal's getter is a new closure in
 /// each object. One with another getter, or none, exits.
 fn own_getter_read(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bool> {
@@ -3019,7 +3020,13 @@ fn own_getter_read(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bo
         return Ok(false);
     };
     let inherited = js_runtime::own_getter(access::runtime(rec), object, name).is_none();
-    let bits = if inherited {
+    // An object literal's getter is in the literal's own inline word: no helper finds it.
+    let literal = if inherited { None } else {
+        js_runtime::literal_getter_slot(access::runtime(rec), object, name).zip(Gc::<Dict>::exact(object))
+    };
+    let bits = if literal.is_some() {
+        None
+    } else if inherited {
         // No untrained form: the helper proves the receiver's miss and the holder's entry.
         let Some(bits) = vm::jit_api::js_cache::proto_getter_bits(access::runtime(rec), object, name) else {
             return Ok(false);
@@ -3028,16 +3035,24 @@ fn own_getter_read(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bo
     } else {
         vm::jit_api::js_cache::dict_getter_bits(access::runtime(rec), object, name)
     };
+    let word = match literal {
+        Some(((owner, index), map)) => Some(access::literal_accessor_word(rec, insn.b, map, owner, index)?),
+        None => None,
+    };
     let receiver = access::value_ref(rec, insn.b)?;
-    let key = rec.kobj(name)?;
-    let key = rec.boxed(key)?;
-    // Receivers of one key and descriptor layout share the trained entry.
-    let found = if let Some(bits) = bits {
-        let bits = rec.ki64(bits.cast_signed())?;
-        let helper = if inherited { members::JS_PROTO_GETTER } else { members::JS_DICT_GETTER };
-        helpers::call(rec, helper, &[receiver, bits, key])?
+    let found = if let Some(word) = word {
+        word
     } else {
-        helpers::call(rec, members::JS_OWN_GETTER, &[receiver, key])?
+        let key = rec.kobj(name)?;
+        let key = rec.boxed(key)?;
+        // Receivers of one key and descriptor layout share the trained entry.
+        if let Some(bits) = bits {
+            let bits = rec.ki64(bits.cast_signed())?;
+            let helper = if inherited { members::JS_PROTO_GETTER } else { members::JS_DICT_GETTER };
+            helpers::call(rec, helper, &[receiver, bits, key])?
+        } else {
+            helpers::call(rec, members::JS_OWN_GETTER, &[receiver, key])?
+        }
     };
     let args = js_runtime::getter_args(getter, &receiver);
     let nested = getter.code().has_flags(compiler::CodeFlags::NESTED);

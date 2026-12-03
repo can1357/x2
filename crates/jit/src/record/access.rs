@@ -182,6 +182,36 @@ pub(super) fn guard_dict(rec: &mut Recorder, slot: usize, dict: Gc<Dict>) -> Rec
     Ok(receiver)
 }
 
+/// The inline value word of entry `index` of the accessor literal in `slot` (the dict
+/// `map`, whose owner is `owner`: `dict::shared_layout_owner`).
+///
+/// Such a literal has neither a shape id nor a keys version to guard. Its mode byte
+/// (inline values and descriptors, nothing else) and its owner word, the accessor form of
+/// its template, identify it instead: together they fix its keys, their entry numbers,
+/// which of them are accessors and that each value is in its own inline word. Any change
+/// of those (a descriptor write, a deletion, a new key) gives the object a table of its
+/// own, which clears the inline bit this guards.
+pub(super) fn literal_accessor_word(
+    rec: &mut Recorder,
+    slot: usize,
+    map: Gc<Dict>,
+    owner: Value,
+    index: u32,
+) -> RecResult<IrRef> {
+    let receiver = guard_dict(rec, slot, map)?;
+    let mode = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictMode as u16)?;
+    let expected = ir_ok(rec.ir().k32(IrType::U8, u32::from(dict::SHARED_ACCESSOR_MODE)))?;
+    rec.guard(IrOp::EQ, mode, expected)?;
+    let loaded = rec.emit(IrOp::FLOAD, IrType::VAL, receiver.0, Field::DictLiteralOwner as u16)?;
+    let template = rec.kobj(owner)?;
+    let template = rec.boxed(template)?;
+    rec.guard(IrOp::EQ, loaded, template)?;
+    let values = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::DictInlineValues as u16)?;
+    let index = ki64(rec, i64::from(index))?;
+    let at = aref(rec, values, index)?;
+    rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)
+}
+
 /// The current frame's actual function: its inlined SSA ref, or the loop frame's function
 /// word as a `func` (`XLOAD [BASE - 16]`).
 pub(super) fn frame_function_ref(rec: &mut Recorder) -> RecResult<IrRef> {

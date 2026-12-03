@@ -711,6 +711,24 @@ pub fn own_getter(rt: &Rt, object: Value, key: Value) -> Option<Value> {
     Some(tuple::item(fields, 1))
 }
 
+/// Where compiled code finds the getter of the own accessor `key` of `object` without a
+/// lookup: `object` is an object literal still sharing its template's descriptors
+/// (`dict::shared_layout_owner`, the first result) and the accessor has no setter, so the
+/// inline value word of its entry (the second result) is the getter itself.
+pub fn literal_getter_slot(rt: &Rt, object: Value, key: Value) -> Option<(Value, u32)> {
+    let target = Gc::<Dict>::exact(object)?;
+    let owner = dict::shared_layout_owner(target)?;
+    let data = dict::metadata(target)?;
+    if !key.is_str() || !slot_accessor(dict::lookup_fast(rt, data, key)??) {
+        return None;
+    }
+    let index = u32::try_from(dict::find_fast(rt, target, key)??).ok()?;
+    // SAFETY: the probe just found this live entry.
+    let raw = unsafe { dict::value_at(target, index) };
+    Gc::<crate::function::Function>::exact(raw)?;
+    Some((owner, index))
+}
+
 /// The getter a read of `object.key` calls with `object` as `this` when a read can run it as
 /// a frame above ([`frame_getter`]): an own accessor's ([`own_getter`]), or one inherited
 /// from the object's prototype ([`proto_holder`]). The interpreter enters it there

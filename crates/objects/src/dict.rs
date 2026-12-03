@@ -456,6 +456,20 @@ pub fn shared_layout_version(dict: Gc<Dict>) -> u32 {
     unsafe { (*dict.literal_owner().as_ptr::<Dict>()).keys_version.get() }
 }
 
+/// The owner of an accessor literal that still shares its template's descriptors and has
+/// nothing else about it (no watcher, no compiled dependency): the accessor form of its
+/// template. A receiver whose mode byte is exactly [`SHARED_ACCESSOR_MODE`] and whose
+/// owner word is this value has the template's keys at the template's entry numbers, one
+/// inline value word each, and the accessors the template's descriptors name.
+#[inline]
+pub fn shared_layout_owner(dict: Gc<Dict>) -> Option<Value> {
+    (dict.mode.get() == SHARED_ACCESSOR_MODE).then(|| dict.literal_owner())
+}
+
+/// The mode byte of an accessor literal sharing its template's descriptors
+/// ([`shared_layout_owner`]).
+pub const SHARED_ACCESSOR_MODE: u8 = MODE_INLINE | MODE_METADATA;
+
 /// Gives a receiver sharing its template's descriptor table ([`metadata_shared`]) a table
 /// of its own entries and a private copy of the descriptors, which keep their layout.
 ///

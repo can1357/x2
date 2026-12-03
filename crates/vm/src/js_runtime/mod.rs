@@ -169,7 +169,7 @@ pub use class_prototype::{
 };
 pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descriptors, view_chain_member};
 pub(crate) use class_prototype::instance_lookup_misses;
-pub use properties::{DataProof, GetterProof, data_proof, getter_proof, frame_getter, getter_args, is_accessor, named_write_exception, own_getter, read_js_getter, proto_holder, own_string_storage, plain_writable, raw_readable, small_string_keys};
+pub use properties::{DataProof, GetterProof, data_proof, getter_proof, frame_getter, getter_args, is_accessor, named_write_exception, own_getter, read_js_getter, proto_holder, literal_getter_slot, own_string_storage, plain_writable, raw_readable, small_string_keys};
 
 /// `obj.name = val` ([`ops_helpers::js_set_prop_slow`]).
 ///
