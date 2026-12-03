@@ -398,8 +398,14 @@ fn obj_alias_in(buf: &IrBuf, a: IrRef, b: IrRef, at: Option<IrRef>, memo: Option
     }
     match (buf.op(a).is_sinkable(), buf.op(b).is_sinkable()) {
         (true, true) => Alias::No,
-        (true, false) => fresh_alias(buf, a, b),
-        (false, true) => fresh_alias(buf, b, a),
+        (true, false) | (false, true) => {
+            let (alloc, other) = if buf.op(a).is_sinkable() { (a, b) } else { (b, a) };
+            match (fresh_alias(buf, alloc, other), at) {
+                // An escaped allocation and a later reference a guard told apart.
+                (Alias::May, Some(at)) if guarded_distinct(buf, a, b, at) => Alias::No,
+                (alias, _) => alias,
+            }
+        }
         (false, false) => {
             let Some(at) = at else {
                 return Alias::May;
@@ -685,13 +691,41 @@ fn guarded_distinct(buf: &IrBuf, a: IrRef, b: IrRef, at: IrRef) -> bool {
 }
 
 /// An allocation against another reference: an object that existed before the allocation is
-/// a different one; a reference defined after it is the allocation only if it escaped.
+/// a different one; a reference defined after it is the allocation only if it escaped and
+/// is not a capture of an older function ([`older_capture`]).
 fn fresh_alias(buf: &IrBuf, alloc: IrRef, other: IrRef) -> Alias {
-    if other < alloc || !escaped(buf, alloc, other) {
+    if other < alloc || older_capture(buf, other, alloc) || !escaped(buf, alloc, other) {
         Alias::No
     } else {
         Alias::May
     }
+}
+
+/// Whether `r` is a capture read from the closure of a function that existed before the
+/// allocation `alloc`: `ALOAD (AREF (FREF (FLOAD f func.closure) tuple.item0) k)` with
+/// `f < alloc`. A function's closure is never replaced, its code reads only entries stored
+/// before the function was made, and no store changes what an entry holds (a shared
+/// environment's creation sites store the same cells before they create), so the capture
+/// is older than the allocation however far the allocation has escaped since.
+fn older_capture(buf: &IrBuf, r: IrRef, alloc: IrRef) -> bool {
+    if r.is_const() || buf.op(r) != IrOp::ALOAD {
+        return false;
+    }
+    let slot = buf.ins(buf.ins(r).ref1());
+    if slot.op() != IrOp::AREF {
+        return false;
+    }
+    let Some((Items::Tuple, tuple)) = items_owner(buf, slot.ref1()) else {
+        return false;
+    };
+    let closure = buf.ins(tuple);
+    if tuple.is_const() || closure.op() != IrOp::FLOAD || closure.op2 != Field::FuncClosure as u16 {
+        return false;
+    }
+    // The function is as old as the value it was unboxed from.
+    let func = closure.ref1();
+    let known = if !func.is_const() && buf.op(func) == IrOp::UNBOX { buf.ins(func).ref1() } else { func };
+    known < alloc
 }
 
 /// Whether allocation `alloc` may have become reachable from memory or the frame before

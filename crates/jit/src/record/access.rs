@@ -5497,6 +5497,9 @@ fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(I
                     if let Some(crate::opt::mem::Loc::Field { obj, field: Field::CellContents }) =
                         crate::opt::mem::store_loc(rec.ir(), ins)
                         && obj != r
+                        // Not a cell this trace made after the function: the optimiser
+                        // already knows the capture is older (`opt::mem::obj_alias`).
+                        && crate::opt::mem::obj_alias(rec.ir(), r, obj) != crate::opt::mem::Alias::No
                         && rec.object_address(obj).is_some_and(|address| address != cell.addr())
                     {
                         rec.guard(IrOp::NE, r, obj)?;

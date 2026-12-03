@@ -205,6 +205,41 @@ fn stores_to_other_fields_and_other_constants_do_not_interfere() {
     assert_eq!(t.fload(a, Field::CellContents, IrType::INT), Some(five));
 }
 
+/// The capture `index` of the function `func`: `ALOAD (AREF (FREF (FLOAD func func.closure)
+/// tuple.item0) index)`.
+fn capture(t: &mut T, func: IrRef, index: i64) -> IrRef {
+    let closure = t.emit(IrOp::FLOAD, IrType::TUPLE, func, Field::FuncClosure as u16);
+    let first = t.emit(IrOp::FREF, IrType::PTR, closure, Field::TupleItem0 as u16);
+    let index = t.ki64(index);
+    let at = t.emit(IrOp::AREF, IrType::PTR, first, index.0);
+    t.emit(IrOp::ALOAD, IrType::OBJ, at, 0)
+}
+
+#[test]
+fn a_store_to_an_escaped_cell_spares_the_capture_of_an_older_function() {
+    let mut t = T::new();
+    let older = t.slot_obj(0);
+    let class = t.kobj(IrType::OBJ, 0x3000);
+    let fresh = t.emit(IrOp::NEWCELL, IrType::OBJ.guarded(), class, 0);
+    let younger = t.slot_obj(1);
+    // The cell escapes: from here on a loaded object may be it.
+    let home = t.kobj(IrType::OBJ, 0x1000);
+    t.fstore(home, Field::CellContents, fresh);
+    let (five, six) = (t.kint(5), t.kint(6));
+    let read = capture(&mut t, older, 0);
+    let unknown = capture(&mut t, younger, 0);
+    assert_eq!(t.fload(read, Field::CellContents, IrType::VAL), None);
+    let first = t.emit(IrOp::FLOAD, IrType::VAL, read, Field::CellContents as u16);
+    t.fstore(fresh, Field::CellContents, five);
+    assert_eq!(t.fload(read, Field::CellContents, IrType::VAL), Some(first));
+    // A function loaded after the allocation may have been made over the cell.
+    assert_eq!(t.fload(unknown, Field::CellContents, IrType::VAL), None);
+    let other = t.emit(IrOp::FLOAD, IrType::VAL, unknown, Field::CellContents as u16);
+    t.fstore(fresh, Field::CellContents, six);
+    assert_eq!(t.fload(unknown, Field::CellContents, IrType::VAL), None);
+    assert_ne!(other, first);
+}
+
 #[test]
 fn a_store_through_an_unknown_object_may_alias() {
     let mut t = T::new();
