@@ -3388,6 +3388,18 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         access::guard_type_is(rec, receiver, access::runtime(rec).type_of(object))?;
         let proto = vm(rec).state(&js_runtime::JS_GENERATOR_PROTO_KEY);
         chain_property(rec, proto, None, key, true)?.filter(|found| found.is_some())
+    } else if let Some(version) = js_runtime::bare_promise_version(access::runtime(rec), object) {
+        // An exact Promise without own properties, as the interpreter's site caches it
+        // (`ProtoStart::Promise`): its class version pins the native layout and where the
+        // prototype chain starts, and the empty own-property slot leaves the lookup to it.
+        if access::guard_no_native_properties(rec, insn.b, object)? {
+            let receiver = rec.get(insn.b)?;
+            access::guard_type_version(rec, receiver, version)?;
+            let proto = vm(rec).state(&js_runtime::JS_PROMISE_PROTO_KEY);
+            chain_property(rec, proto, None, key, true)?.filter(|found| found.is_some())
+        } else {
+            None
+        }
     } else if string::narrow_units(&text) == Some(b"apply")
         && js_runtime::apply::pristine_native(access::runtime(rec), object)
         || string::narrow_units(&text) == Some(b"call")

@@ -1408,6 +1408,12 @@ pub(super) fn guard_pristine_native(rec: &mut Recorder, slot: usize, object: Val
         return Ok(true);
     }
     if vm::js_runtime::native_expando_storage(rt, object).is_some() { return Ok(false); }
+    guard_no_native_properties(rec, slot, object)
+}
+
+/// Guards that the receiver in `slot`, observed as `object` without an own-property table,
+/// still has its exact class and no table; `false` when the trace cannot read its slot.
+pub(super) fn guard_no_native_properties(rec: &mut Recorder, slot: usize, object: Value) -> RecResult<bool> {
     let Some((live, empty)) = native_slot(rec, slot, object)? else { return Ok(false) };
     let empty = rec.kval(empty)?;
     rec.guard(IrOp::EQ, live, empty)?;

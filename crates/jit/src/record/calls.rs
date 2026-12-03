@@ -537,6 +537,14 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if native_call(rec, insn, callee_slot, callee, window.clone())? {
         return Ok(());
     }
+    // A native taking `this` first with a checked trace body (`Promise.prototype.then`):
+    // that body runs no guest code and exposes no frame, unlike the receiver call below.
+    if !receiver.is_no_self()
+        && matches!(descr::native_entry(callee), Some(NativeEntry::Bound { def, .. }) if def.js_receiver && def.trace.is_some())
+        && trace_call(rec, insn, callee_slot, callee, insn.b..insn.b + 1 + insn.c, Value::NONE)?
+    {
+        return Ok(());
+    }
     if receiver_native(rec, insn, callee_slot, callee, receiver)? {
         return Ok(());
     }

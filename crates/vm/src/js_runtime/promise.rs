@@ -219,7 +219,7 @@ pub(super) fn is_exact(rt: &Rt, value: Value) -> bool {
 }
 
 /// The version guarding an exact Promise's native prototype lookup at a named JS cache site.
-pub(crate) fn bare_promise_version(rt: &Rt, obj: Value) -> Option<u32> {
+pub fn bare_promise_version(rt: &Rt, obj: Value) -> Option<u32> {
     if !is_exact(rt, obj) || !field(rt, obj, P_DICT.into()).is_unbound() {
         return None;
     }
@@ -1293,10 +1293,44 @@ const fn proto_method(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyR
 }
 
 static PROTO_METHODS: &[MethodDef] = &js_receivers([
-    proto_method("then", proto_then).with_js_length(2),
-    proto_method("catch", proto_catch),
-    proto_method("finally", proto_finally),
+    proto_method("then", proto_then).with_js_length(2).with_trace(trace_then).with_probe(probe_reaction),
+    proto_method("catch", proto_catch).with_trace(trace_catch).with_probe(probe_reaction),
+    proto_method("finally", proto_finally).with_trace(trace_finally).with_probe(probe_reaction),
 ]);
+
+/// Whether a `then`, `catch` or `finally` call with the window `args` (`this` first) only
+/// stores a reaction, so that a compiled trace may run the method's body
+/// (`MethodDef::with_trace`): `this` is an exact promise without own properties while
+/// `Promise.prototype.then` is the native one, so no `then` or `constructor` lookup can
+/// reach guest code, and it is still pending, so no job is queued (queuing one may ask a
+/// Python event loop for a drain).
+fn stores_reaction(rt: &mut Rt, args: &[Value], names: Value) -> bool {
+    let vm = vm_of(rt);
+    let Some(&this) = args.first() else { return false };
+    names.is_none()
+        && is_exact(&vm.rt, this)
+        && instance::field(&vm.rt, this, u32::from(P_DICT)).is_unbound()
+        && bits(&vm.rt, this) & STATE_MASK == 0
+        && pristine_then(vm)
+}
+
+/// The probe of the three trace bodies: a receiver settled or patched when a trace is
+/// recorded keeps the generic call.
+fn probe_reaction(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> bool {
+    stores_reaction(rt, args, names)
+}
+
+fn trace_then(rt: &mut Rt, bound: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    stores_reaction(rt, args, names).then(|| proto_then(rt, bound, args))
+}
+
+fn trace_catch(rt: &mut Rt, bound: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    stores_reaction(rt, args, names).then(|| proto_catch(rt, bound, args))
+}
+
+fn trace_finally(rt: &mut Rt, bound: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    stores_reaction(rt, args, names).then(|| proto_finally(rt, bound, args))
+}
 
 /// `AggregateError.prototype`'s `constructor`, `name` and `message`: writable, configurable,
 /// not enumerable.
