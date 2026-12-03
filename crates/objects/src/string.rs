@@ -38,7 +38,7 @@ pub use fold_eq::{CaseMap, case_eq, latin1_case_eq, slice_eq};
 pub(crate) use scalars::put_scalar;
 pub use scalars::{lone_surrogate, to_well_formed, utf8_length, utf8_lossy_into};
 pub use search::count_range;
-pub use split::{join_parts, split_units, split_word_count};
+pub use split::{join_parts, split_word_count, utf16_split};
 
 pub use utf16::{
     affix as utf16_affix, contains as utf16_contains,

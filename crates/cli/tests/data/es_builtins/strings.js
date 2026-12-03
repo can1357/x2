@@ -22,6 +22,14 @@ t("split captures and units", () => [
   "a-1-b".split(/(-)(\d)?/, 3), "x😀y".split("\ude00"), "x😀y".split("\ud83d"),
   "😀".split(/(?:)/u), "Ω".split(/-/), "".split(/(?:)/),
 ]);
+t("wide literal split", () => [
+  "|😀|hé|🚀|".split("|"),
+  "|😀|hé|🚀|".split("|", 2),
+  "😀abaaba🚀".split("aba"),
+  "😀|🚀".split("x"),
+  "😀|\ud800|🚀".split("|"),
+  "😀|🚀".split("", 2),
+]);
 t("search", () => "abc".search({ [Symbol.search]() { return 42; } }));
 t("startsWith regexp-like", () => "a".startsWith({ [Symbol.match]: true, toString() { return "a"; } }));
 t("startsWith not regexp", () => "a".startsWith(Object.assign(/a/, { [Symbol.match]: false })));

@@ -12,6 +12,7 @@ replaceAll "Zabc"
 split ["abc",3]
 split limit order [[],["limit","separator"]]
 split captures and units [["a","-","1"],["x\ud83d","y"],["x","\ude00y"],["😀"],["Ω"],[]]
+wide literal split [["","😀","hé","🚀",""],["","😀"],["😀","","🚀"],["😀|🚀"],["😀","\ud800","🚀"],["\ud83d","\ude00"]]
 search 42
 startsWith regexp-like THROW TypeError Argument to String.prototype.startsWith cannot be a RegExp
 startsWith not regexp false

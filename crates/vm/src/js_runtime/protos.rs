@@ -2065,37 +2065,7 @@ pub(super) fn string_split(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
     let separator = js_to_string(rt, separator)?;
     if limit == 0 { return list::from_slice(rt, &[]); }
     let needle = Gc::<Str>::exact(separator).expect("ToString returns a string");
-    if string::len(needle) != 0 && string::unit_width(this) <= 2 && string::unit_width(needle) <= 2 {
-        // Neither holds an astral code point, so code points are the UTF-16 units.
-        return string::split_units(rt, this, needle, limit);
-    }
-    let size = string::utf16_len(this);
-    let width = string::utf16_len(needle);
-    if width == 0 {
-        let count = size.min(limit);
-        let out = list::with_capacity(rt, count)?;
-        for at in 0..count {
-            let unit = string::utf16_char_at(rt, this, at)?.expect("in-range UTF-16 unit");
-            list::append(rt, out, unit)?;
-        }
-        return Ok(out.value(rt));
-    }
-    let Some(mut found) = string::utf16_find::<false>(this, needle, 0) else {
-        return list::from_slice(rt, &[this.value(rt)]);
-    };
-    let out = list::with_capacity(rt, 2.min(limit))?;
-    let mut start = 0;
-    loop {
-        let piece = string::utf16_substring(rt, this, start, found)?;
-        list::append(rt, out, piece)?;
-        if list::len(out) >= limit { return Ok(out.value(rt)); }
-        start = found + width;
-        let Some(next) = string::utf16_find::<false>(this, needle, start) else { break };
-        found = next;
-    }
-    let rest = string::utf16_substring(rt, this, start, size)?;
-    list::append(rt, out, rest)?;
-    Ok(out.value(rt))
+    string::utf16_split(rt, this, needle, limit)
 }
 
 /// The complete Latin-1 subset of ECMAScript WhiteSpace and LineTerminator.

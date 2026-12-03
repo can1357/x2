@@ -120,7 +120,7 @@ fn record(units: &[u32], index: &Utf16Index, back: &AtomicU32, count: usize, fir
 }
 
 /// Whether a counted four-byte string is known to store no surrogate half.
-fn is_clean(text: Gc<Str>) -> bool {
+pub(super) fn is_clean(text: Gc<Str>) -> bool {
     text.utf16().is_some_and(|(_, index)| index.astral.load(Relaxed) as u32 & CLEAN != 0)
 }
 

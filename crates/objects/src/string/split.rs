@@ -300,17 +300,48 @@ fn split_cuts(rt: &mut Rt, text: Gc<Str>, sep: Gc<Str>, remaining: usize) -> PyR
     cut_list(rt, text, sep, cuts, true)
 }
 
-/// JavaScript's `text.split(sep, limit)` for a nonempty literal `sep` and a nonzero `limit`,
-/// cutting at code points.
-///
-/// The pieces between the leftmost non-overlapping occurrences of `sep`, at most `limit` of
-/// them (the rest of `text` is dropped, unlike Python's `maxsplit`). A caller with UTF-16
-/// semantics passes strings whose code points are their UTF-16 units (width at most 2).
-///
-/// # Errors
-/// Allocation failures.
-pub fn split_units(rt: &mut Rt, text: Gc<Str>, sep: Gc<Str>, limit: usize) -> PyResult<Value> {
-    debug_assert!(len(sep) != 0 && limit != 0);
+/// JavaScript's `text.split(sep, limit)` for a converted string separator and a nonzero
+/// limit. The limit caps the number of pieces, not the number of cuts.
+pub fn utf16_split(rt: &mut Rt, text: Gc<Str>, sep: Gc<Str>, limit: usize) -> PyResult<Value> {
+    debug_assert_ne!(limit, 0);
+    if len(sep) != 0 && text.width() <= 2 && sep.width() <= 2 {
+        return split_literal(rt, text, sep, limit);
+    }
+    let size = super::utf16_len(text);
+    if len(sep) == 0 {
+        let count = size.min(limit);
+        let out = list::with_capacity(rt, count)?;
+        for at in 0..count {
+            let unit = super::utf16_char_at(rt, text, at)?.expect("in-range UTF-16 unit");
+            list::append(rt, out, unit)?;
+        }
+        return Ok(out.value(rt));
+    }
+    // A Latin-1 separator never matches a surrogate half, and a clean source
+    // has no adjacent stored halves to combine when copying each piece.
+    if sep.width() == 1 && super::utf16::is_clean(text) {
+        return split_literal(rt, text, sep, limit);
+    }
+    let Some(mut found) = super::utf16_find::<false>(text, sep, 0) else {
+        return list::from_slice(rt, &[text.value(rt)]);
+    };
+    let width = super::utf16_len(sep);
+    let out = list::with_capacity(rt, 2.min(limit))?;
+    let mut start = 0;
+    loop {
+        let piece = super::utf16_substring(rt, text, start, found)?;
+        list::append(rt, out, piece)?;
+        if list::len(out) >= limit { return Ok(out.value(rt)); }
+        start = found + width;
+        let Some(next) = super::utf16_find::<false>(text, sep, start) else { break };
+        found = next;
+    }
+    let rest = super::utf16_substring(rt, text, start, size)?;
+    list::append(rt, out, rest)?;
+    Ok(out.value(rt))
+}
+
+fn split_literal(rt: &mut Rt, text: Gc<Str>, sep: Gc<Str>, limit: usize) -> PyResult<Value> {
     let cuts = count_cuts(text, sep, limit);
     cut_list(rt, text, sep, cuts, cuts < limit)
 }
