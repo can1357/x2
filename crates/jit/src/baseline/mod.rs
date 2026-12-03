@@ -2861,8 +2861,16 @@ pub unsafe extern "C" fn make_function(th: *mut Thread, code: Value, spec: Value
     let parent = unsafe {
         vm::function::frame_function(vm::frame::header(vm.rt.thread().base, abi::FUNC_SLOT))
     };
-    let Ok(function) = vm::function::new(vm, code, parent.globals(), parent.builtins()) else {
-        return Value::ERR.to_bits();
+    let (globals, builtins) = (parent.globals(), parent.builtins());
+    // Without optional inputs, the granted object first (`vm::function::try_new`): no
+    // rooting, docstring or watcher work.
+    let granted = if spec.inputs.is_empty() { vm::function::try_new(vm, code, globals, builtins) } else { None };
+    let function = match granted {
+        Some(function) => function,
+        None => match vm::function::new(vm, code, globals, builtins) {
+            Ok(function) => function,
+            Err(_) => return Value::ERR.to_bits(),
+        },
     };
     let mut offset = spec.base as usize;
     for (flag, field) in [
