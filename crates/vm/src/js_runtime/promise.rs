@@ -1250,11 +1250,11 @@ const R_HOST: usize = 2;
 static RESOLVE_FN: MethodDef = MethodDef::method(
     "",
     NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: resolving_resolve },
-).with_js_length(1);
+).with_js_length(1).with_trace(trace_resolving_resolve);
 static REJECT_FN: MethodDef = MethodDef::method(
     "",
     NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: resolving_reject },
-).with_js_length(1);
+).with_js_length(1).with_trace(trace_resolving_reject);
 
 /// `CreateResolvingFunctions(p)`: `(resolve, reject, record)`. The record remembers the
 /// owner thread's host, so a call from another thread settles `p` on its owner.
@@ -1303,6 +1303,31 @@ fn resolving_resolve(rt: &mut Rt, record: Value, args: &[Value]) -> PyResult<Val
 
 fn resolving_reject(rt: &mut Rt, record: Value, args: &[Value]) -> PyResult<Value> {
     resolving_call(rt, record, args, false)
+}
+
+/// Whether queuing a job from a compiled trace reaches no guest code: no asyncio loop is
+/// running, which a job queued outside a drain asks for one (`call_soon`).
+fn queues_quietly(vm: &VmThread) -> bool {
+    host::running_loop(vm).is_none()
+}
+
+/// Whether resolving a promise with `value` from a compiled trace reaches no guest code:
+/// no `then` lookup can (a primitive, or an exact promise without own properties under the
+/// native `then`), and the jobs queue quietly ([`queues_quietly`]).
+fn resolves_quietly(vm: &VmThread, value: Value) -> bool {
+    queues_quietly(vm)
+        && (!is_object(value)
+            || (is_exact(&vm.rt, value)
+                && field(&vm.rt, value, P_DICT.into()).is_unbound()
+                && pristine_then(vm)))
+}
+
+fn trace_resolving_resolve(rt: &mut Rt, record: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    (names.is_none() && resolves_quietly(vm_of(rt), arg(args, 0))).then(|| resolving_call(rt, record, args, true))
+}
+
+fn trace_resolving_reject(rt: &mut Rt, record: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    (names.is_none() && queues_quietly(vm_of(rt))).then(|| resolving_call(rt, record, args, false))
 }
 
 static CAPABILITY_EXECUTOR: MethodDef = MethodDef::method(
@@ -1389,13 +1414,13 @@ static PROMISE_METHODS: &[MethodDef] = &[
     MethodDef::method("throw", NativeFn::Positional { min: 1, max: 3, f: promise_throw }),
     MethodDef::method("close", NativeFn::NoArgs(promise_close)),
     MethodDef::method("__repr__", NativeFn::NoArgs(promise_repr)),
-    class_fn("resolve", static_resolve),
+    class_fn("resolve", static_resolve).with_trace(trace_static_resolve),
     class_fn("reject", static_reject),
     class_fn("all", static_all),
     class_fn("allSettled", static_all_settled),
-    class_fn("race", static_race),
+    class_fn("race", static_race).with_trace(trace_static_race),
     class_fn("any", static_any),
-    class_fn("withResolvers", static_with_resolvers),
+    class_fn("withResolvers", static_with_resolvers).with_trace(trace_static_with_resolvers),
     class_fn("try", static_try),
 ];
 
@@ -1949,6 +1974,13 @@ fn static_resolve(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Value> {
     resolve_with(vm_of(rt), ctor, arg(args, 0))
 }
 
+/// `Promise.resolve(x)` from a trace: `%Promise%` itself resolving quietly.
+fn trace_static_resolve(rt: &mut Rt, ctor: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let vm = vm_of(rt);
+    (names.is_none() && is_promise_ctor(&vm.rt, ctor) && resolves_quietly(vm, arg(args, 0)))
+        .then(|| resolved(vm, arg(args, 0)))
+}
+
 fn static_reject(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Value> {
     let vm = vm_of(rt);
     let derived = new_derived(vm, ctor)?;
@@ -1969,6 +2001,11 @@ fn static_with_resolvers(rt: &mut Rt, ctor: Value, _: &[Value]) -> PyResult<Valu
         ["promise", "resolve", "reject"],
         [derived_promise(derived), resolve_fn, reject_fn],
     )
+}
+
+/// `Promise.withResolvers()` from a trace: `%Promise%` itself, which constructs natively.
+fn trace_static_with_resolvers(rt: &mut Rt, ctor: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    (names.is_none() && is_promise_ctor(rt, ctor)).then(|| static_with_resolvers(rt, ctor, args))
 }
 
 /// `Promise.try(fn, ...args)`: a promise of `fn(...args)`'s result or throw.
@@ -2183,6 +2220,19 @@ fn static_race(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Value> {
         reject_abrupt(vm, derived)?;
     }
     Ok(target)
+}
+
+/// `Promise.race(items)` from a trace: `%Promise%` itself over an array the pristine array
+/// iterator walks, every item resolving quietly ([`resolves_quietly`]), so each item only
+/// stores or queues an adoption.
+fn trace_static_race(rt: &mut Rt, ctor: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let vm = vm_of(rt);
+    let items = Gc::<List>::exact(arg(args, 0))?;
+    let quiet = names.is_none()
+        && is_promise_ctor(&vm.rt, ctor)
+        && super::control::plain_array_iteration(&vm.rt, arg(args, 0))
+        && (0..list::len(items)).all(|index| resolves_quietly(vm, item(items, index)));
+    quiet.then(|| static_race(rt, ctor, args))
 }
 
 /// `new AggregateError(errors, message)`.
