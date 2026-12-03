@@ -2070,7 +2070,7 @@ fn named_property(
             if js_runtime::canonical_index(key.value(rec)).is_some() {
                 return indexed_read(rec, slot, object, key);
             }
-            if !is_length(text) && !guard_no_array_properties(rec, slot, object)? {
+            if !is_length(text) && !guard_no_array_properties(rec, slot, object, key.constant.map(|_| key.value(rec)))? {
                 return Ok(None);
             }
             guard_key_name(rec, key)?;
@@ -2183,7 +2183,7 @@ fn property_in(rec: &mut Recorder, insn: &Insn, key: Operand, rhs: Operand) -> R
         // An own named property or a `[[Prototype]]` override precedes `Array.prototype`,
         // as for named reads.
         let plain = |rec: &mut Recorder| -> RecResult<bool> {
-            Ok(rhs.constant.is_none() && guard_no_array_properties(rec, rhs.slot, object)?)
+            Ok(rhs.constant.is_none() && guard_no_array_properties(rec, rhs.slot, object, None)?)
         };
         if let Some(index) = js_runtime::canonical_index(name) {
             let receiver = rhs.load(rec)?;
@@ -2627,7 +2627,7 @@ fn indexed_read(
             rec.guard(IrOp::ULE, len, index_ref)?;
         }
         // A miss goes on to the `[[Prototype]]`, which the array's JS properties may override.
-        if !guard_no_array_properties(rec, slot, object)? {
+        if !guard_no_array_properties(rec, slot, object, None)? {
             return Ok(None);
         }
         let prototype = js_runtime::array_proto(vm(rec));
@@ -3217,12 +3217,20 @@ fn array_subclass_property(rec: &mut Recorder, slot: usize, object: Value, key: 
 }
 
 /// An array's own named properties and `[[Prototype]]` override (its JS-properties slot)
-/// precede `Array.prototype`: guard that the array in `slot` has none. `true` for other
-/// receivers; `false`, emitting nothing, when the recorded array has them.
-fn guard_no_array_properties(rec: &mut Recorder, slot: usize, object: Value) -> RecResult<bool> {
+/// precede `Array.prototype`: guard that the array in `slot` has none, or, for the constant
+/// property `name`, none that shadows it (a plain properties table without `name`: the
+/// token list of a Markdown lexer, which carries its `links` table, still finds `push` on
+/// `Array.prototype`). `true` for other receivers; `false`, emitting nothing, when the recorded
+/// array has them (or `name`, or descriptor metadata).
+fn guard_no_array_properties(rec: &mut Recorder, slot: usize, object: Value, name: Option<Value>) -> RecResult<bool> {
     let Some(items) = Gc::<List>::exact(object) else { return Ok(true) };
     if list::js_properties(items).is_some() {
-        return Ok(false);
+        let Some(name) = name.filter(|name| name.is_str()) else { return Ok(false) };
+        let receiver = rec.get(slot)?;
+        if rec.ty(receiver) != IrType::LIST {
+            return Ok(false);
+        }
+        return guard_array_lacks(rec, receiver, items, name);
     }
     let receiver = rec.get(slot)?;
     let aux = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::HdrAux as u16)?;
@@ -3358,7 +3366,7 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         Some(Some((observed, value)))
     } else if let Some(proto) = primitive_proto(rec, object) {
         rec.get(insn.b)?;
-        if guard_no_array_properties(rec, insn.b, object)? {
+        if guard_no_array_properties(rec, insn.b, object, Some(name))? {
             chain_property(rec, proto, None, key, true)?
         } else {
             None

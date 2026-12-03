@@ -282,12 +282,18 @@ pub(super) fn packed(
     }
     if leaf == ArrayPush && !args.is_empty()
         && let Some(items) = Gc::<List>::exact(seen)
-        && items.header().aux() == 0
+        && items.header().aux() & !list::JS_PROPERTIES == 0
         && list::len(items) + args.len() <= list::capacity(items)
         && u32::try_from(list::capacity(items)).is_ok()
     {
+        // Named properties (a token list's `links`) live past the `cap` item words and do not
+        // change what `push` does: only holes and write restrictions keep the native.
         let items = receiver.expect("push receiver").typed(rec, IrType::LIST)?;
-        access::guard_dense_list(rec, items)?;
+        let aux = rec.emit(IrOp::FLOAD, IrType::U32, items.0, Field::HdrAux as u16)?;
+        let others = access::k32(rec, !list::JS_PROPERTIES)?;
+        let restricted = rec.emit(IrOp::BAND, IrType::U32, aux.0, others.0)?;
+        let zero = access::k32(rec, 0)?;
+        rec.guard(IrOp::EQ, restricted, zero)?;
         let capacity = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListCap as u16)?;
         let max = rec.ki64(i64::from(u32::MAX))?;
         rec.guard(IrOp::ULE, capacity, max)?;

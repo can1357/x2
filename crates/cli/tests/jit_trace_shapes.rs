@@ -1318,6 +1318,27 @@ fn replacing_a_sibling_side_keeps_room_for_another_exit() {
     );
 }
 
+/// An array with named properties (a lexer's token list carrying its `links` table) finds
+/// `push` and `at` on `Array.prototype` in the trace, its property table guarded to lack the
+/// name, instead of a generic step per method load; an own method, a getter or a replaced
+/// prototype added later is still honoured (every tier prints what node prints).
+#[test]
+fn arrays_with_named_properties_load_prototype_methods_in_the_trace() {
+    let program = data!("jit_shape_array_props_methods.js");
+    for flags in TIERS {
+        assert_eq!(run(flags, program).0, "array props methods 282501\n", "under {flags:?}");
+    }
+    for flags in [&["--jit=on", "--baseline=off", "--jit-hotloop=3"][..], &["--jit=on", "--baseline=off", "--deopt-stress"]] {
+        assert_eq!(run(flags, program).0, "array props methods 282501\n", "under {flags:?}");
+    }
+    let program = data!("jit_shape_array_props_push.js");
+    for flags in TIERS {
+        assert_eq!(run(flags, program).0, "array props push 280500\n", "under {flags:?}");
+    }
+    let listing = ir_listing(program);
+    assert!(!listing.contains(" CALLG "), "a method load steps the interpreter:\n{listing}");
+}
+
 /// A loop whose bool flag one item sets and the next iteration clears: a recording that
 /// starts right after such an item enters with the flag true, which no iteration ends with,
 /// so its loop cannot close. It is given up and recorded again from another iteration
