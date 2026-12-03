@@ -456,8 +456,11 @@ pub const CALLG_MAX_PERCENT: u64 = 50;
 /// [`CALLG_MAX_PERCENT`] share (the cost of its nested stepping run).
 pub const CALLG_WEIGHT: u64 = 4;
 
-/// Most inlined frames a trace holds (LuaJIT `LJ_MAX_JFRAME` plays this role).
-pub const MAX_INLINE_DEPTH: usize = 8;
+/// Most inlined frames a trace holds (LuaJIT `LJ_MAX_JFRAME` plays this role): room for a
+/// chain of async functions and the wrappers between them (an event's dispatch through a
+/// runner, a context scope and a timeout race is 12 deep). What bounds a trace's size is its
+/// instruction budget and the spill area, not this count.
+pub const MAX_INLINE_DEPTH: usize = 16;
 
 /// Most frames of one function active at once on the inline stack, the loop frame included
 /// (LuaJIT's `recunroll`, which is 2): deeper recursion ends the recording.
