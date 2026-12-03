@@ -617,7 +617,8 @@ impl Heap {
     ///
     /// The same holds after startup: from the second automatic major in a row that freed
     /// under an eighth of the old managed bytes, each doubles the growth (twice at most,
-    /// [`pacing::MAJOR_BACKOFF_LIMIT`]), and one that frees an eighth restores it. One such
+    /// [`pacing::MAJOR_BACKOFF_LIMIT`]), and one that frees an eighth restores it. A cycle
+    /// that an explicit collection supersedes freed nothing and counts with them. One such
     /// major is ordinary (a program still building its first structures) and changes
     /// nothing. The doubled growth applies only
     /// while the minors since the last major kept at least half the young bytes they

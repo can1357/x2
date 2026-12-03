@@ -481,6 +481,9 @@ impl Heap {
         let started = self.enter();
         if self.marking {
             self.abandon_major();
+            // Only automatic cycles are ever in progress here, and this one freed nothing.
+            self.major_backoff =
+                (self.major_backoff + 1).min(super::pacing::MAJOR_BACKOFF_LIMIT);
         }
         self.start_major();
         record_roots(self.tracer.pending());
@@ -4238,6 +4241,22 @@ mod tests {
         }
         fixture.heap.promote_all();
         assert_eq!(automatic_major(&mut fixture, 4 << 20), 150 << 20, "old garbage");
+    }
+
+    /// An automatic cycle that an explicit collection supersedes freed nothing: it counts
+    /// like one that ran to its end without freeing an eighth.
+    #[test]
+    fn a_superseded_automatic_cycle_counts_as_unproductive() {
+        let mut fixture = Fixture::small();
+        root_pair(&mut fixture, Value::NONE);
+        collect_young(&mut fixture);
+        for limit in [150, 200, 300, 300] {
+            mark_to_completion(&mut fixture);
+            collect(&mut fixture);
+            fixture.heap.size_after_major = 100 << 20;
+            fixture.heap.nursery.note_promotions(1);
+            assert_eq!(fixture.heap.major_limit(), limit << 20);
+        }
     }
 
     #[test]
