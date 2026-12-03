@@ -1615,6 +1615,10 @@ pub(crate) fn construct(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Va
 fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let ctor = args[0];
     let rest = &args[1..];
+    // The builtin `Map`/`Set` over items read natively, as a trace constructs it.
+    if let Some((class, map)) = collections::quiet_class(rt, ctor, rest) {
+        return collections::construct_quiet(rt, class, map, rest);
+    }
     if let Some(value) = proxy::new_hook(rt, ctor, rest)? {
         return Ok(value);
     }
