@@ -645,15 +645,19 @@ impl Dict {
         if mode & MODE_METADATA == 0 {
             return None;
         }
-        // This runs on every described read: a materialized literal (the usual home of
-        // descriptors) is decided by the first test, as it was before templates shared any.
-        if mode & MODE_DETACHED != 0 {
-            self.detached_table().and_then(|table| table.metadata.get())
+        // This runs on every described read. Each storage kind names its table, so a
+        // materialized literal (the usual home of descriptors) loads its own as directly
+        // as before templates shared any.
+        let table = if mode & MODE_DETACHED != 0 {
+            self.detached_table()
         } else if mode & MODE_INLINE != 0 {
-            self.key_table().embedded().metadata.get()
+            // SAFETY: an inline dict's owner is its traced template, a `FrozenDict`
+            // starting with its `Dict` and embedded table.
+            Some(unsafe { &*self.literal_owner().as_ptr::<Self>() }.embedded())
         } else {
-            self.embedded().metadata.get()
-        }
+            Some(self.embedded())
+        };
+        table.and_then(|table| table.metadata.get())
     }
 
     /// Whether the descriptor table belongs to the literal template (`literal::share_accessors`)
