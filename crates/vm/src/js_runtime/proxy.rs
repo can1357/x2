@@ -249,14 +249,9 @@ fn create(rt: &mut Rt, target: Value, handler: Value) -> PyResult<Value> {
     }
     let key = if is_callable(rt, target) { &CALLABLE_PROXY_TYPE } else { &PROXY_TYPE };
     let ty = registered(rt, key)?;
-    native::alloc(
-        rt,
-        ty,
-        ProxyData {
-            target: Cell::new(target),
-            handler: Cell::new(handler),
-        },
-    )
+    let data = ProxyData { target: Cell::new(target), handler: Cell::new(handler) };
+    // SAFETY: both edges are `Value`s held inline in `data`.
+    unsafe { native::alloc_direct(rt, ty, data) }
 }
 
 /// `Proxy(...)` without `new`.
@@ -266,7 +261,7 @@ fn constructor_call(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
 
 /// Whether [`new_hook`] constructs `new ctor(...)` (the `Proxy` constructor, a proxy or a
 /// bound function).
-pub(super) fn constructs(rt: &Rt, ctor: Value) -> bool {
+pub(crate) fn constructs(rt: &Rt, ctor: Value) -> bool {
     is_proxy(rt, ctor)
         || super::protos::bound_parts(ctor).is_some()
         || (ctor.is_obj() && super::type_rt(rt, &CONSTRUCTOR_TYPE).is_some_and(|ty| ty.value(rt) == ctor))

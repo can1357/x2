@@ -517,7 +517,9 @@ unsafe fn js_new_call(
     }
     // SAFETY: the running thread, borrowed after the construction above gave its runtime back.
     let vm = unsafe { VmThread::from_thread_ref(st.th) };
-    if !tracing {
+    // What `js_new`'s first hook constructs (the `Proxy` constructor, a proxy, a bound
+    // function) has no plan: the probes below would only look its class up to find none.
+    if !tracing && !js_runtime::proxy::constructs(&vm.rt, ctor) {
         let plan = js_runtime::js_new_plan(&vm.rt, ctor);
         // A class whose initializer is a native taking `this` (an open class's).
         let native = Gc::<Type>::downcast(ctor)
