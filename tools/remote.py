@@ -6,7 +6,7 @@
 Each call first syncs the checkout holding the current directory (git's tracked and untracked,
 unignored files, plus --with paths) to the same absolute path on the host (paths under $HOME land
 under the remote $HOME), then runs CMD there in the directory mirroring the local one, so absolute
-paths such as /work/x2/bench/fib.py mean the same file on both machines.
+paths such as <checkout>/bench/fib.py mean the same file on both machines.
 
 Only content the host has never seen crosses the network: it keeps every file it receives in a
 content-addressed store shared by all trees, so syncing a fresh ovnfs checkout costs its edits, not
@@ -26,8 +26,7 @@ Killing this process kills CMD's process group on the host.
     tools/remote.py --prune             # delete remote trees whose local checkout is gone
 
 The next sync overwrites remote edits to synced files; files only the host has (target/, results,
---with paths after their call) stay until removed there. Host: -H, else $X2_REMOTE_HOST, else
-xeon.internal.
+--with paths after their call) stay until removed there. Host: -H, else $X2_REMOTE_HOST.
 """
 
 import argparse
@@ -46,7 +45,6 @@ import sys
 import time
 import zlib
 
-DEFAULT_HOST = "xeon.internal"
 STATE = os.path.expanduser("~/.cache/x2-remote")  # host side: blobs/, trees/
 MAX_FILE = 100 << 20  # larger files are skipped with a warning
 
@@ -590,7 +588,7 @@ def main():
         return agent(sys.argv[2:])
     ap = argparse.ArgumentParser(prog="tools/remote.py", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("-H", "--host", default=os.environ.get("X2_REMOTE_HOST", DEFAULT_HOST))
+    ap.add_argument("-H", "--host", default=os.environ.get("X2_REMOTE_HOST"))
     ap.add_argument("--with", dest="extras", action="append", default=[], metavar="PATH",
                     help="also write this ignored file or directory to the host; afterwards the "
                          "host's copy is its own: later syncs neither restore nor delete it")
@@ -601,6 +599,8 @@ def main():
     ap.add_argument("-q", "--quiet", action="store_true", help="no sync summary on stderr")
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
     o = ap.parse_args()
+    if not o.host:
+        ap.error("no host: pass -H HOST or set X2_REMOTE_HOST")
     if o.cmd[:1] == ["--"]:
         o.cmd = o.cmd[1:]
     if o.prune:

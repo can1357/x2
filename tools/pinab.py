@@ -8,6 +8,7 @@ misses with `perf stat`. Prints min and median per kernel and config, and the id
 the chosen cores' siblings."""
 import os, re, statistics, subprocess, sys, tempfile, time
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 rounds = int(sys.argv[1])
 args = sys.argv[2:]
 split = args.index('--')
@@ -66,7 +67,7 @@ for round_number in range(rounds):
             loads.append(load)
             cmd = ['taskset', '-c', str(cpu), 'perf', 'stat', '-x,', '-o', stat, '-e',
                    'cycles:u,instructions:u,L1-icache-load-misses:u', binary, *flags]
-            cmd.append(f'/work/x2/bench/{kernel}.py' if not kernel.startswith('-c') else kernel)
+            cmd.append(f'{ROOT}/bench/{kernel}.py' if not kernel.startswith('-c') else kernel)
             if kernel.startswith('-c'):
                 cmd[-1:] = ['-c', kernel[3:]]
             subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=ENV,

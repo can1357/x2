@@ -23,11 +23,10 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-ORACLE = (
-    shutil.which("python3.15")
-    if platform.system() == "Linux"
-    else "/Users/can/.local/share/uv/python/cpython-3.15.2-macos-aarch64-none/bin/python3.15"
-)
+sys.path.insert(0, str(ROOT / "corpus" / "tools"))
+import oracle  # noqa: E402  (the pinned CPython of corpus/ORACLE)
+
+ORACLE = shutil.which("python3.15") if platform.system() == "Linux" else oracle.locate()
 
 
 EXTRA_ENV: dict[str, str] = {}
