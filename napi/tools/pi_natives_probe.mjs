@@ -1,7 +1,8 @@
-// Loads omp's `@oh-my-pi/pi-natives` addon (napi-rs, from /work/pi/packages/natives) the way
+// Loads omp's `@oh-my-pi/pi-natives` addon (napi-rs, oh-my-pi's packages/natives) the way
 // its loader does (`process.dlopen`) and prints the results of a few of its functions as
 // JSON, for comparing x2 with Bun:
 //
+//     export PI_NATIVES_DIR=<oh-my-pi>/packages/natives/native
 //     bun napi/tools/pi_natives_probe.mjs > bun.json
 //     target/release/x2 napi/tools/pi_natives_probe.mjs > x2.json && diff bun.json x2.json
 //
@@ -13,7 +14,11 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import process from "node:process";
 
-const natives = process.env.PI_NATIVES_DIR ?? "/work/pi/packages/natives/native";
+const natives = process.env.PI_NATIVES_DIR;
+if (!natives) {
+    console.error("set PI_NATIVES_DIR to oh-my-pi's packages/natives/native");
+    process.exit(2);
+}
 const tag = `${process.platform}-${process.arch}`;
 const addonModule = { exports: {} };
 process.dlopen(addonModule, path.join(natives, `pi_natives.${tag}.node`));

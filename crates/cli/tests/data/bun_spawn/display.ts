@@ -5,7 +5,7 @@
 
 import { stringWidth, stripANSI } from "bun";
 
-const prompt = "\x1b[38;2;66;153;225m❯\x1b[0m \x1b]8;;file:///work/pi\x1b\\/work/pi\x1b]8;;\x1b\\ 👩🏽‍💻";
+const prompt = "\x1b[38;2;66;153;225m❯\x1b[0m \x1b]8;;file:///srv/app\x1b\\/srv/app\x1b]8;;\x1b\\ 👩🏽‍💻";
 const fixtures = [prompt, "e\u0301/日本", "❤️‍🔥🇺🇸1️⃣", "👩\x1b[1m‍💻", "Ω·─\u0301", "\x9b31m红\x9b0m", "\x1bPignored\x07payload\x1b\\✓", "x\t\u00ady"];
 // C1 introducers must still be parsed in a wide string with no ESC byte.
 // ANSI between a base and a variation selector does not break the cluster.

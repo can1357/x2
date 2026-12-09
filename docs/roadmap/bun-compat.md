@@ -1,6 +1,6 @@
 # Bun compatibility roadmap
 
-Goal: run omp (`/work/pi`) and its test suite on `x2` with Bun's semantics, measured by
+Goal: run omp ([oh-my-pi](https://github.com/can1357/oh-my-pi)) and its test suite on `x2` with Bun's semantics, measured by
 Bun's own test suite. The reference is Bun 1.4.4 (tag `bun-v1.4.4`, commit `38afee6c`). The
 inventories behind every number here are in `target/bun-api/`. `surface.json` is Bun's
 runtime and declared surface: 111,263 (module, path) items across 97 modules. `used.json` is

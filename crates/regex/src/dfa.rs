@@ -1,5 +1,5 @@
 //! Byte-level Thompson NFA and Lazy DFA with JIT-compiled native scan kernels
-//! (inspired by `/work/pi/packages/utils/src/regex/dfa.ts` + `jit.ts` and V8 Irregexp).
+//! (inspired by oh-my-pi's `packages/utils/src/regex/dfa.ts` and `jit.ts`, and V8 Irregexp).
 //!
 //! For regular 1-byte patterns, the Lazy DFA guarantees $O(n)$ worst-case existence /
 //! match-end detection regardless of catastrophic backtracking structure (e.g., `(a+)+b`).

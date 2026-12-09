@@ -76,7 +76,7 @@ the recursion limit long before either fills); x2's waits use the private macOS 
   shared anchors (`jit_api.rs:166,248,292,354`, `exit.rs:463-482`).
 - The swap keeps every cast site, `capi`'s single `RT` (`lib.rs:81`), the signal bridge's `POLL`
   (`bridge.rs:14-15`) and machine-code offsets valid; a pointer-per-thread layout would rewrite them.
-- CPython 3.15.2 sources at `/work/dquickts/cpython` for the GIL, thread bootstrap, shutdown order and
+- CPython 3.15.2's sources for the GIL, thread bootstrap, shutdown order and
   messages; oracle probes for messages and signal interruption.
 
 ## Consequences

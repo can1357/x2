@@ -3,11 +3,11 @@
 //! The smoke tests compile self-contained modules spanning the `TypeScript` surface x2
 //! accepts and re-verify every resulting code unit with `compiler::verify`.
 //!
-//! The corpus tests walk a `dquickts` checkout (`/work/dquickts`, or `$DQUICKTS_DIR`):
+//! The corpus tests walk the `dquickts` checkout named by `$DQUICKTS_DIR`:
 //! every `.ts` module under `node/lib` is parsed, every module that parses is compiled
 //! and verified, the core modules must make it all the way through, and
-//! `tests/test_typescript.ts` must compile. They return early when the checkout is
-//! absent.
+//! `tests/test_typescript.ts` must compile. They return early when the variable is unset or
+//! the checkout is absent.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -715,9 +715,9 @@ const MIN_PARSE_PERCENT: usize = 90;
 /// The smallest number of `.ts` modules expected under `node/lib`.
 const MIN_CORPUS_FILES: usize = 80;
 
-/// The `dquickts` checkout: `$DQUICKTS_DIR`, else `/work/dquickts`.
-fn dquickts_dir() -> PathBuf {
-    env::var_os("DQUICKTS_DIR").map_or_else(|| PathBuf::from("/work/dquickts"), PathBuf::from)
+/// The `dquickts` checkout named by `$DQUICKTS_DIR`, if set.
+fn dquickts_dir() -> Option<PathBuf> {
+    env::var_os("DQUICKTS_DIR").map(PathBuf::from)
 }
 
 /// Every `.ts` file below `root`, sorted.
@@ -771,7 +771,11 @@ fn located(name: &str, error: &CompileError) -> String {
 
 #[test]
 fn dquickts_node_lib_corpus() {
-    let root = dquickts_dir().join("node/lib");
+    let Some(dir) = dquickts_dir() else {
+        println!("skipping: DQUICKTS_DIR is not set");
+        return;
+    };
+    let root = dir.join("node/lib");
     if !root.is_dir() {
         println!("skipping: {} does not exist", root.display());
         return;
@@ -840,7 +844,11 @@ fn dquickts_node_lib_corpus() {
 
 #[test]
 fn dquickts_typescript_test_file() {
-    let path = dquickts_dir().join("tests/test_typescript.ts");
+    let Some(dir) = dquickts_dir() else {
+        println!("skipping: DQUICKTS_DIR is not set");
+        return;
+    };
+    let path = dir.join("tests/test_typescript.ts");
     if !path.is_file() {
         println!("skipping: {} does not exist", path.display());
         return;
