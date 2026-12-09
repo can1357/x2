@@ -79,6 +79,13 @@ pub(super) fn validate_name(rt: &mut Rt, text: Gc<Str>) -> PyResult<()> {
 }
 
 fn encoding(original: &str) -> Option<Encoding> {
+    // The canonical spellings, which most calls pass, need no normalizing.
+    match original {
+        "utf-8" => return Some(Encoding::Utf8),
+        "ascii" => return Some(Encoding::Ascii),
+        "latin-1" => return Some(Encoding::Latin1),
+        _ => {}
+    }
     let mut buffer = [0; 32];
     let normalized = crate::codec_registry::normalize_name(original, &mut buffer)?;
     let result = match normalized {

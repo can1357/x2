@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use abi::Value;
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, TypeFlags, call, dict,
-    instance, int, intern, list, number, string, tuple,
+    BuiltinType, Exc, Fields, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, TypeFlags, call,
+    dict, instance, int, intern, list, number, string, tuple,
 };
 use vm::gil::Wait;
 use vm::{TypeKey, VmThread};
@@ -30,6 +30,8 @@ const ITEMS: usize = 0;
 const HEAD: usize = 1;
 /// The capacity CPython's ring buffer would have, which `__sizeof__` reports.
 const CAPACITY: usize = 2;
+/// How many threads are parked on the queue, so that a `put` nobody waits for wakes nobody.
+const WAITERS: usize = 3;
 /// CPython's `INITIAL_RING_BUF_CAPACITY`.
 const INITIAL_CAPACITY: usize = 8;
 /// `sizeof(simplequeueobject)` on 64-bit hosts.
@@ -37,43 +39,25 @@ const BASIC_SIZE: usize = 72;
 /// The consumed prefix is dropped once it is this long and at least half the list.
 const COMPACT_AFTER: usize = 64;
 
-fn field(rt: &Rt, this: Value, index: usize) -> Value {
-    rt.fields(this).expect("SimpleQueue instance").get(index)
+/// The queue's fields, found once per operation.
+fn state(rt: &Rt, this: Value) -> Fields {
+    rt.fields(this).expect("SimpleQueue instance")
 }
 
-fn set_field(rt: &Rt, this: Value, index: usize, value: Value) {
-    rt.fields(this)
-        .expect("SimpleQueue instance")
-        .set(rt, index, value);
+fn items(state: Fields) -> Gc<list::List> {
+    Gc::<list::List>::downcast(state.get(ITEMS)).expect("SimpleQueue storage")
 }
 
-fn items(rt: &Rt, this: Value) -> Gc<list::List> {
-    Gc::<list::List>::downcast(field(rt, this, ITEMS)).expect("SimpleQueue storage")
+/// The counter in field `index`.
+fn counter(state: Fields, index: usize) -> usize {
+    state.get(index).as_int() as usize
 }
 
-fn head(rt: &Rt, this: Value) -> usize {
-    field(rt, this, HEAD).as_int() as usize
-}
-
-fn capacity(rt: &Rt, this: Value) -> usize {
-    field(rt, this, CAPACITY).as_int() as usize
-}
-
-fn set_capacity(rt: &Rt, this: Value, capacity: usize) {
-    set_field(
+fn set_counter(rt: &Rt, state: Fields, index: usize, value: usize) {
+    state.set(
         rt,
-        this,
-        CAPACITY,
-        Value::int(capacity as i64).expect("queue capacity"),
-    );
-}
-
-fn set_head(rt: &Rt, this: Value, head: usize) {
-    set_field(
-        rt,
-        this,
-        HEAD,
-        Value::int(head as i64).expect("queue index"),
+        index,
+        Value::int(value as i64).expect("queue counter"),
     );
 }
 
@@ -108,24 +92,44 @@ fn simple_queue_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -
     }
     let queue = instance::new(rt, class)?;
     let storage = list::from_slice(rt, &[])?;
-    set_field(rt, queue, ITEMS, storage);
-    set_head(rt, queue, 0);
-    set_capacity(rt, queue, INITIAL_CAPACITY);
+    let state = state(rt, queue);
+    state.set(rt, ITEMS, storage);
+    set_counter(rt, state, HEAD, 0);
+    set_counter(rt, state, CAPACITY, INITIAL_CAPACITY);
+    set_counter(rt, state, WAITERS, 0);
     Ok(queue)
 }
 
 fn enqueue(rt: &mut Rt, this: Value, item: Value) -> PyResult<Value> {
-    let storage = items(rt, this);
+    let state = state(rt, this);
+    let storage = items(state);
     // A full ring buffer doubles before the item is stored.
-    let count = list::len(storage) - head(rt, this);
-    let capacity = capacity(rt, this);
-    if count == capacity {
-        set_capacity(rt, this, capacity * 2);
+    let capacity = counter(state, CAPACITY);
+    if list::len(storage) - counter(state, HEAD) == capacity {
+        set_counter(rt, state, CAPACITY, capacity * 2);
     }
     list::append(rt, storage, item)?;
-    // SAFETY: native functions run only in a VmThread, whose Rt is its first field.
-    unsafe { VmThread::from_rt(rt) }.unpark_one(this.addr());
+    if counter(state, WAITERS) != 0 {
+        // SAFETY: native functions run only in a VmThread, whose Rt is its first field.
+        unsafe { VmThread::from_rt(rt) }.unpark_one(this.addr());
+    }
     Ok(Value::NONE)
+}
+
+/// The trace bodies (`MethodDef::with_trace`) of `put(item)` and `get()`: storing an item and
+/// removing one run no Python. A `get` that finds the queue empty has to wait or to raise
+/// `Empty`, which it leaves to the interpreter.
+fn trace_put(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let &[item] = args else {
+        return None;
+    };
+    names.is_none().then(|| enqueue(rt, this, item))
+}
+fn trace_get(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    if !args.is_empty() || !names.is_none() {
+        return None;
+    }
+    dequeue(rt, this).transpose()
 }
 
 /// Whether a call passed no keyword arguments.
@@ -165,38 +169,40 @@ fn put_nowait(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyRes
 
 /// Removes the oldest item, if any.
 fn dequeue(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
-    let storage = items(rt, this);
-    let start = head(rt, this);
+    let state = state(rt, this);
+    let storage = items(state);
+    let start = counter(state, HEAD);
     let Some(item) = list::item_at(storage, start) else {
         return Ok(None);
     };
+    let length = list::len(storage);
     // A ring buffer under a quarter full halves (not below the initial size) first.
-    let count = list::len(storage) - start;
-    let capacity = capacity(rt, this);
-    if count < capacity / 4 {
-        set_capacity(rt, this, (capacity / 2).max(INITIAL_CAPACITY));
+    let capacity = counter(state, CAPACITY);
+    if capacity > INITIAL_CAPACITY && length - start < capacity / 4 {
+        set_counter(rt, state, CAPACITY, capacity / 2);
     }
     let next = start + 1;
-    let length = list::len(storage);
     if next == length && length <= COMPACT_AFTER {
         // Drained: reuse the (small) storage, so alternating `put`/`get` allocates nothing.
         list::truncate(storage, 0);
-        set_head(rt, this, 0);
+        if start != 0 {
+            set_counter(rt, state, HEAD, 0);
+        }
         return Ok(Some(item));
     }
-    let index = Value::int(start as i64).expect("queue index");
-    list::setitem(rt, storage, index, Value::NONE)?;
+    // SAFETY: `start` is below the length `item_at` read, and nothing has run since.
+    unsafe { list::set_item_unchecked(rt, storage, start, Value::NONE) };
     if next == length {
         let fresh = list::from_slice(rt, &[])?;
-        set_field(rt, this, ITEMS, fresh);
-        set_head(rt, this, 0);
+        state.set(rt, ITEMS, fresh);
+        set_counter(rt, state, HEAD, 0);
     } else if next >= COMPACT_AFTER && next * 2 >= length {
         let from = Value::int(next as i64).expect("queue index");
         let rest = list::get_slice(rt, storage, from, Value::NONE, Value::NONE)?;
-        set_field(rt, this, ITEMS, rest);
-        set_head(rt, this, 0);
+        state.set(rt, ITEMS, rest);
+        set_counter(rt, state, HEAD, 0);
     } else {
-        set_head(rt, this, next);
+        set_counter(rt, state, HEAD, next);
     }
     Ok(Some(item))
 }
@@ -249,9 +255,13 @@ fn take(rt: &mut Rt, this: Value, block: bool, timeout: Value) -> PyResult<Value
         if !block || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(empty_error(rt));
         }
+        let waiting = state(rt, this);
+        set_counter(rt, waiting, WAITERS, counter(waiting, WAITERS) + 1);
         // SAFETY: native functions run only in a VmThread, whose Rt is its first field.
         let vm = unsafe { VmThread::from_rt(rt) };
         let outcome = vm.park(Some(this.addr()), deadline);
+        let waiting = state(&vm.rt, this);
+        set_counter(&vm.rt, waiting, WAITERS, counter(waiting, WAITERS) - 1);
         #[cfg(target_os = "emscripten")]
         if outcome == Wait::Unavailable {
             return Err(vm.rt.raise(Exc::RuntimeError, "cannot block on an empty queue"));
@@ -268,18 +278,20 @@ fn take(rt: &mut Rt, this: Value, block: bool, timeout: Value) -> PyResult<Value
 }
 
 fn empty(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let storage = items(rt, this);
-    Ok(Value::from_bool(head(rt, this) >= list::len(storage)))
+    let state = state(rt, this);
+    Ok(Value::from_bool(
+        counter(state, HEAD) >= list::len(items(state)),
+    ))
 }
 
 fn qsize(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let storage = items(rt, this);
-    let size = list::len(storage) - head(rt, this);
+    let state = state(rt, this);
+    let size = list::len(items(state)) - counter(state, HEAD);
     int::from_i64(rt, size as i64)
 }
 
 fn sizeof(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let size = BASIC_SIZE + capacity(rt, this) * size_of::<usize>();
+    let size = BASIC_SIZE + counter(state(rt, this), CAPACITY) * size_of::<usize>();
     int::from_i64(rt, size as i64)
 }
 
@@ -292,13 +304,13 @@ static SIMPLE_QUEUE_METHODS: &[MethodDef] = &[
     MethodDef::method("empty", NativeFn::NoArgs(empty)).with_doc(
         "empty($self, /)\n--\n\nReturn True if the queue is empty, False otherwise (not reliable!).",
     ),
-    MethodDef::method("get", NativeFn::Keywords(get)).with_doc(
+    MethodDef::method("get", NativeFn::Keywords(get)).with_trace(trace_get).with_doc(
         "get($self, /, block=True, timeout=None)\n--\n\nRemove and return an item from the queue.\n\nIf optional args 'block' is true and 'timeout' is None (the\ndefault), block if necessary until an item is available.  If\n'timeout' is a non-negative number, it blocks at most 'timeout'\nseconds and raises the Empty exception if no item was available\nwithin that time.\nOtherwise ('block' is false), return an item if one is immediately\navailable, else raise the Empty exception ('timeout' is ignored\nin that case).",
     ),
     MethodDef::method("get_nowait", NativeFn::NoArgs(get_nowait)).with_doc(
         "get_nowait($self, /)\n--\n\nRemove and return an item from the queue without blocking.\n\nOnly get an item if one is immediately available. Otherwise\nraise the Empty exception.",
     ),
-    MethodDef::method("put", NativeFn::Keywords(put)).with_doc(
+    MethodDef::method("put", NativeFn::Keywords(put)).with_trace(trace_put).with_doc(
         "put($self, /, item, block=True, timeout=None)\n--\n\nPut the item on the queue.\n\nThe optional 'block' and 'timeout' arguments are ignored, as this\nmethod never blocks.  They are provided for compatibility with the\nQueue class.",
     ),
     MethodDef::method("put_nowait", NativeFn::Keywords(put_nowait)).with_doc(
@@ -320,7 +332,7 @@ fn install_types(vm: &mut VmThread) -> PyResult<()> {
             name: "SimpleQueue",
             module: "_queue",
             doc: Some("Simple, unbounded, reentrant FIFO queue."),
-            layout: instance::layout(3),
+            layout: instance::layout(4),
             flags: TypeFlags::BASE_TYPE.union(TypeFlags::SUPPORTS_WEAKREF),
             methods: SIMPLE_QUEUE_METHODS,
         },

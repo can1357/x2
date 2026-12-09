@@ -208,8 +208,11 @@ fn invoke(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Va
             increment(rt, this, HITS)?;
             return Ok(value);
         }
-        extract(rt, this, value);
-        append(rt, this, value);
+        // The newest link is already where a hit moves it.
+        if field(rt, value, NEXT) != this {
+            extract(rt, this, value);
+            append(rt, this, value);
+        }
         let result = field(rt, value, RESULT);
         increment(rt, this, HITS)?;
         return Ok(result);

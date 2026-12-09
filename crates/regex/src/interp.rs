@@ -709,6 +709,7 @@ fn few_members(mask: &[u64; 4]) -> Option<[u8; 3]> {
     }
 }
 
+#[inline]
 pub(crate) fn search_start(
     input: Input<'_>,
     mut start: usize,

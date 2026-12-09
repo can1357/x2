@@ -45,7 +45,7 @@ use crate::{attribute, intern, number};
 use crate::{attrs, descr};
 
 pub(crate) use builtin_docs::{attribute_doc, function_doc, type_doc};
-pub use checks::{isinstance, isinstance_quick, issubclass};
+pub use checks::{CachedCheck, isinstance, isinstance_quick, issubclass, set_cached_check};
 pub(crate) use class::{decide_inline_capacity, mangle};
 pub use class::{new_class, reserve_private_fields};
 use docs::native_type_doc;
@@ -487,8 +487,29 @@ pub fn call_type(rt: &mut Rt, ty: Gc<Type>, args: &[Value], kwnames: Value) -> P
         cold_path();
         return Err(cannot_create(rt, ty));
     };
-    let obj = call_new(rt, ty, new, args, kwnames)?;
+    let obj = match checked_new(ty, new) {
+        Some(body) => {
+            let class = ty.value(rt);
+            body(rt, class, args, kwnames)?
+        }
+        None => call_new(rt, ty, new, args, kwnames)?,
+    };
     initialize(rt, ty, new, obj, args, kwnames)
+}
+
+/// The body of the builtin `__new__` in `new`, the `__new__` slot of the instantiable class
+/// `ty`, when it takes its arguments as given and the builtin's call-time checks hold: `ty`
+/// derives from the builtin's owner, and `ty` is itself the nearest class whose `__new__` is
+/// a builtin, this one. Calling the body with `ty` is then what calling the builtin does.
+fn checked_new(ty: Gc<Type>, new: Value) -> Option<fn(&mut Rt, Value, &[Value], Value) -> PyResult<Value>> {
+    let function = Gc::<descr::NativeFunction>::downcast(new)?;
+    let MethodKind::New(NativeFn::Keywords(body)) = function.def().kind else {
+        return None;
+    };
+    function
+        .owner()
+        .is_some_and(|owner| mro::is_subtype(ty, owner))
+        .then_some(body)
 }
 
 /// The rest of `type.__call__` after `__new__` (the class attribute `new`) returned `obj`:
@@ -686,11 +707,11 @@ pub fn class_call_plan(rt: &Rt, ty: Gc<Type>) -> ClassCallPlan {
     let object = rt.ty(BuiltinType::Object);
     let applicable = class_version != 0
         && metatype_version != 0
+        && ty.slot(Slot::New).is_some()
+        && ty.slot(Slot::New) == object.slot(Slot::New)
         && uses_default_type_call(rt, ty)
         && !ty.has_flags(TypeFlags::ABSTRACT)
-        && !instantiation_disallowed(rt, ty)
-        && ty.slot(Slot::New).is_some()
-        && ty.slot(Slot::New) == object.slot(Slot::New);
+        && !instantiation_disallowed(rt, ty);
     if !applicable {
         return ClassCallPlan::Generic;
     }

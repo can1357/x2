@@ -136,9 +136,11 @@ fn install_member(
     let namespace = Gc::<dict::Dict>::exact(class.dict.get()).expect("type namespace");
     dict::setitem(rt, namespace, name, member)
 }
+#[inline]
 fn field(rt: &Rt, this: Value, index: usize) -> Value {
     rt.fields(this).expect("functools instance").get(index)
 }
+#[inline]
 fn set(rt: &Rt, this: Value, index: usize, value: Value) {
     rt.fields(this)
         .expect("functools instance")

@@ -126,6 +126,34 @@ pub fn recycle_captures(captures: Vec<usize>) {
     }
 }
 
+/// Outcome of [`CompiledRegex::exec_with_poll_in`], whose caller holds the capture registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotStop<E = core::convert::Infallible> {
+    /// Pattern matched, and the caller's registers hold its capture offsets.
+    Matched {
+        /// Most recently closed 1-based capture group (when `hir.track_lastindex` is set).
+        lastindex: Option<usize>,
+    },
+    /// Pattern definitively did not match in the searched range.
+    NoMatch,
+    /// The interpreter's step budget expired before it finished.
+    Budget,
+    /// Caller's poll hook returned an error.
+    PollError(E),
+}
+
+/// What a polled search learned before running an engine ([`CompiledRegex::polled_lead`]).
+enum Lead<E> {
+    /// The engine verifies from this start.
+    From(usize),
+    /// The prefilter proved a whole capture-free match of `width` units at `at`.
+    Exact { at: usize, width: usize },
+    /// No match exists in the searched range.
+    NoMatch,
+    /// Caller's poll hook returned an error.
+    PollError(E),
+}
+
 /// Shared tiered regex execution engine backing Rust [`Regex`], [`BytesRegex`], Python `_sre`,
 /// and JavaScript `RegExp`.
 ///
@@ -800,11 +828,149 @@ impl CompiledRegex {
                 .program
                 .exec_with_poll(input, start, end, opts, poll_interval, poll);
         }
+        let mut from = match self.polled_lead(input, start, end, opts, poll_interval, &mut poll) {
+            Lead::From(from) => from,
+            Lead::Exact { at, width } => return ExecStop::Matched(exact_match(at, width)),
+            Lead::NoMatch => return ExecStop::NoMatch,
+            Lead::PollError(error) => return ExecStop::PollError(error),
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let mut opts = opts;
+        #[cfg(not(target_family = "wasm"))]
+        let slice = MatchOptions {
+            budget: (poll_interval != 0).then_some(i64::from(poll_interval)),
+            ..opts
+        };
+        #[cfg(not(target_family = "wasm"))]
+        if let Some((status, matched, resume)) = self.jit_slice(input, from, end, slice, Vec::new(), JIT_DEFAULT_BUDGET) {
+            match status {
+                JitStatus::Matched => return ExecStop::Matched(matched.expect("JIT capture zero")),
+                JitStatus::NoMatch => return ExecStop::NoMatch,
+                JitStatus::Bail => {
+                    if poll_interval != 0
+                        && let Err(error) = poll()
+                    {
+                        return ExecStop::PollError(error);
+                    }
+                    from = resume;
+                    opts.must_advance &= from == start;
+                }
+            }
+        }
+        self.exec_portable(input, from, end, opts, poll_interval, poll)
+    }
+
+    /// [`Self::exec_with_poll`] without a hard budget, for a caller that holds the register
+    /// file: on a match `registers` (which must have at least `2 * captures_len()` slots)
+    /// hold the capture offsets, group `g` in slots `2 * g` and `2 * g + 1` with [`UNSET`]
+    /// for a group that took no part and in every slot past the groups; after any other
+    /// outcome their contents mean nothing. A search the native matcher answers allocates
+    /// nothing.
+    #[allow(clippy::too_many_arguments, reason = "exec_with_poll's context and the register file")]
+    pub fn exec_with_poll_in<E, const N: usize>(
+        &self,
+        input: Input<'_>,
+        start: usize,
+        end: usize,
+        opts: MatchOptions,
+        poll_interval: u32,
+        mut poll: impl FnMut() -> Result<(), E>,
+        registers: &mut [usize; N],
+    ) -> SlotStop<E> {
+        let slots = 2 * self.captures_len();
+        assert!(slots <= N, "register file too small");
+        *registers = [UNSET; N];
+        let opts = MatchOptions { budget: None, ..opts };
+        let end = end.min(input.len());
+        let Some(start) = interp::search_start(input, start, end, opts.anchored, self.hir.dialect)
+        else {
+            return SlotStop::NoMatch;
+        };
+        #[cfg_attr(target_family = "wasm", expect(unused_mut, reason = "only a native bailout moves the start"))]
+        let mut from = match self.polled_lead(input, start, end, opts, poll_interval, &mut poll) {
+            Lead::From(from) => from,
+            Lead::Exact { at, width } => {
+                registers[0] = at;
+                registers[1] = at + width;
+                return SlotStop::Matched { lastindex: None };
+            }
+            Lead::NoMatch => return SlotStop::NoMatch,
+            Lead::PollError(error) => return SlotStop::PollError(error),
+        };
+        #[cfg_attr(target_family = "wasm", expect(unused_mut, reason = "only a native bailout relaxes them"))]
+        let mut opts = opts;
+        #[cfg(not(target_family = "wasm"))]
+        let width = match input {
+            Input::Latin1(_) => Some(CharWidth::One),
+            Input::Ucs2(_) => Some(CharWidth::Two),
+            Input::Ucs4(_) => Some(CharWidth::Four),
+            _ => None,
+        };
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(width) = width
+            && self.warmup.ready(!opts.anchored, end.saturating_sub(from))
+            && let Some(jit) = self.jit_for_width(width)
+        {
+            let budget = if poll_interval == 0 {
+                JIT_DEFAULT_BUDGET
+            } else {
+                i64::from(poll_interval).min(JIT_DEFAULT_BUDGET)
+            };
+            // SAFETY: the input's units cover `0..end` at `width`, and `registers` is at
+            // least `2 * captures_len()` slots, each `UNSET`.
+            let (status, resume, lastindex, _) =
+                unsafe { self.execute_jit(jit, input.as_ptr(), from, end, opts, budget, registers.as_mut_ptr()) };
+            match status {
+                JitStatus::Matched => {
+                    return SlotStop::Matched {
+                        lastindex: (self.hir.track_lastindex && lastindex != 0).then_some(lastindex as usize),
+                    };
+                }
+                JitStatus::NoMatch => return SlotStop::NoMatch,
+                JitStatus::Bail => {
+                    if poll_interval != 0
+                        && let Err(error) = poll()
+                    {
+                        return SlotStop::PollError(error);
+                    }
+                    from = resume;
+                    opts.must_advance &= from == start;
+                }
+            }
+        }
+        match self.exec_portable(input, from, end, opts, poll_interval, poll) {
+            ExecStop::Matched(matched) => {
+                // A native attempt that bailed out left its partial captures behind.
+                *registers = [UNSET; N];
+                let known = matched.captures.len().min(slots);
+                registers[..known].copy_from_slice(&matched.captures[..known]);
+                recycle_captures(matched.captures);
+                SlotStop::Matched { lastindex: matched.lastindex }
+            }
+            ExecStop::NoMatch => SlotStop::NoMatch,
+            ExecStop::Budget { .. } => SlotStop::Budget,
+            ExecStop::PollError(error) => SlotStop::PollError(error),
+        }
+    }
+
+    /// The start a polled search's engine verifies from, after the tests that need no engine:
+    /// the pattern's anchor, its minimum length and first-unit set, then (for an ordinary
+    /// search of fixed-width bytes) its prefilter, polled every `poll_interval` units.
+    #[inline(always)]
+    fn polled_lead<E>(
+        &self,
+        input: Input<'_>,
+        start: usize,
+        end: usize,
+        opts: MatchOptions,
+        poll_interval: u32,
+        poll: &mut impl FnMut() -> Result<(), E>,
+    ) -> Lead<E> {
         if self.analysis.anchored_start && start != 0
             || self.analysis.min_len > end - start
             || self.rejects_start(input, start, opts.anchored)
         {
-            return ExecStop::NoMatch;
+            return Lead::NoMatch;
         }
         // Use fixed-width inputs directly. Classifying a long UTF-8 or UTF-16 subject would
         // itself be an uninterruptible pass; the polling VM decodes those incrementally.
@@ -833,44 +999,21 @@ impl CompiledRegex {
                     filter.find(bytes, from, stop.saturating_add(overlap).min(end))
                 {
                     if let Some(width) = exact {
-                        return ExecStop::Matched(exact_match(at, width));
+                        return Lead::Exact { at, width };
                     }
                     from = at;
                     break;
                 }
                 if stop == end {
-                    return ExecStop::NoMatch;
+                    return Lead::NoMatch;
                 }
                 if let Err(error) = poll() {
-                    return ExecStop::PollError(error);
+                    return Lead::PollError(error);
                 }
                 from = stop;
             }
         }
-        #[cfg(not(target_family = "wasm"))]
-        let mut opts = opts;
-        #[cfg(not(target_family = "wasm"))]
-        let slice = MatchOptions {
-            budget: (poll_interval != 0).then_some(i64::from(poll_interval)),
-            ..opts
-        };
-        #[cfg(not(target_family = "wasm"))]
-        if let Some((status, matched, resume)) = self.jit_slice(input, from, end, slice, Vec::new(), JIT_DEFAULT_BUDGET) {
-            match status {
-                JitStatus::Matched => return ExecStop::Matched(matched.expect("JIT capture zero")),
-                JitStatus::NoMatch => return ExecStop::NoMatch,
-                JitStatus::Bail => {
-                    if poll_interval != 0
-                        && let Err(error) = poll()
-                    {
-                        return ExecStop::PollError(error);
-                    }
-                    from = resume;
-                    opts.must_advance &= from == start;
-                }
-            }
-        }
-        self.exec_portable(input, from, end, opts, poll_interval, poll)
+        Lead::From(from)
     }
 
     /// Runs one bounded host JIT invocation, without fallback or polling. Returns `None` for

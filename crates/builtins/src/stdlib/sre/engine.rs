@@ -1,9 +1,9 @@
 //! Non-recursive interpreter for CPython 3.14 SRE code words.
 
 use core::cell::Cell;
-use core::mem;
 
 use objects::{Exc, PyResult, Raised};
+use regex::hir::UNSET;
 use vm::VmThread;
 
 use super::{Code, PatternData, Subject};
@@ -37,9 +37,98 @@ pub(super) struct Hit {
     /// End of group zero in subject code points or bytes.
     pub end: usize,
     /// Start/end pairs for capture groups numbered from one.
-    pub marks: Vec<Option<usize>>,
+    pub marks: Marks,
     /// Most recently closed capture group, using Python's one-based numbering.
     pub lastindex: Option<usize>,
+}
+
+impl Hit {
+    /// A hit for a search to fill in.
+    pub const EMPTY: Self = Self {
+        start: 0,
+        end: 0,
+        marks: Marks::NONE,
+        lastindex: None,
+    };
+}
+
+/// The most capture groups whose marks a [`Hit`] holds inline.
+pub(super) const INLINE_GROUPS: usize = 4;
+
+/// Start and end offsets of the capture groups numbered from one, [`UNSET`] for a group that
+/// took no part in the match. Those of up to [`INLINE_GROUPS`] groups own no heap memory.
+pub(super) enum Marks {
+    /// The first `len` of `slots`.
+    Inline {
+        len: u8,
+        slots: [usize; 2 * INLINE_GROUPS],
+    },
+    /// More marks than fit inline.
+    Spilled(Box<[usize]>),
+}
+
+impl Marks {
+    /// The marks of a pattern without groups.
+    pub const NONE: Self = Self::Inline {
+        len: 0,
+        slots: [UNSET; 2 * INLINE_GROUPS],
+    };
+
+    fn collect(len: usize, mut mark: impl FnMut(usize) -> usize) -> Self {
+        if len > 2 * INLINE_GROUPS {
+            return Self::Spilled((0..len).map(mark).collect());
+        }
+        let mut slots = [UNSET; 2 * INLINE_GROUPS];
+        for (index, slot) in slots[..len].iter_mut().enumerate() {
+            *slot = mark(index);
+        }
+        Self::Inline {
+            len: len as u8,
+            slots,
+        }
+    }
+
+    /// The marks of `groups` groups, at most [`INLINE_GROUPS`], which `slots` start with.
+    pub const fn inline(groups: usize, slots: [usize; 2 * INLINE_GROUPS]) -> Self {
+        assert!(groups <= INLINE_GROUPS);
+        Self::Inline {
+            len: (2 * groups) as u8,
+            slots,
+        }
+    }
+
+    /// The marks of `groups` groups from capture registers that start at group one; a
+    /// register past their end leaves its mark unset.
+    pub fn from_registers(registers: &[usize], groups: usize) -> Self {
+        Self::collect(2 * groups, |index| {
+            registers.get(index).copied().unwrap_or(UNSET)
+        })
+    }
+
+    fn from_options(marks: &[Option<usize>]) -> Self {
+        Self::collect(marks.len(), |index| marks[index].unwrap_or(UNSET))
+    }
+
+    /// Every mark: the start of group `g` at `2 * (g - 1)`, then its end.
+    pub fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Inline { len, slots } => &slots[..usize::from(*len)],
+            Self::Spilled(marks) => marks,
+        }
+    }
+
+    /// Whether the marks own no heap memory.
+    pub const fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline { .. })
+    }
+
+    /// Heap bytes the marks own.
+    pub fn external_bytes(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Spilled(marks) => size_of_val::<[usize]>(marks),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -469,40 +558,43 @@ fn until_byte(
     Ok(pos)
 }
 
-/// Runs a match without using the native call stack for pattern nesting or repeats.
+/// Runs a match without using the native call stack for pattern nesting or repeats: whether
+/// it matched, with the match in `hit`.
 #[expect(
     clippy::too_many_arguments,
     reason = "SRE entry state is explicit and has no heap values"
 )]
+#[inline]
 pub(super) fn run(
     vm: &mut VmThread,
     pattern: &PatternData,
     subject: &Subject,
     start: usize,
     end: usize,
-    groups: usize,
     mode: Mode,
     must_advance: bool,
-) -> PyResult<Option<Hit>> {
-    match run_match(vm, pattern, subject, start, end, groups, mode, must_advance, false) {
-        Ok(hit) => Ok(hit),
+    hit: &mut Hit,
+) -> PyResult<bool> {
+    match run_match(vm, pattern, subject, start, end, mode, must_advance, false, hit) {
+        Ok(found) => Ok(found),
         Err(MatchStop::Raised(error)) => Err(error),
         Err(MatchStop::Poll) => unreachable!("ordinary matching services its polls"),
     }
 }
 
 /// The effect-free part of matching, limited to one interpreter poll interval.
+#[inline]
 pub(super) fn trace_run(
     vm: &mut VmThread,
     pattern: &PatternData,
     subject: &Subject,
     start: usize,
     end: usize,
-    groups: usize,
     mode: Mode,
-) -> Option<PyResult<Option<Hit>>> {
-    match run_match(vm, pattern, subject, start, end, groups, mode, false, true) {
-        Ok(hit) => Some(Ok(hit)),
+    hit: &mut Hit,
+) -> Option<PyResult<bool>> {
+    match run_match(vm, pattern, subject, start, end, mode, false, true, hit) {
+        Ok(found) => Some(Ok(found)),
         Err(MatchStop::Raised(error)) => Some(Err(error)),
         Err(MatchStop::Poll) => None,
     }
@@ -512,20 +604,22 @@ pub(super) fn trace_run(
     clippy::too_many_arguments,
     reason = "SRE entry state is explicit and has no heap values"
 )]
+#[inline]
 fn run_match(
     vm: &mut VmThread,
     pattern: &PatternData,
     subject: &Subject,
     start: usize,
     end: usize,
-    groups: usize,
     mode: Mode,
     must_advance: bool,
     traced: bool,
-) -> Result<Option<Hit>, MatchStop> {
+    hit: &mut Hit,
+) -> Result<bool, MatchStop> {
     if start > end {
-        return Ok(None);
+        return Ok(false);
     }
+    let groups = pattern.groups;
     // The SRE words are the portable tier: prepare `crates/regex` only once this pattern's
     // work pays for it (`regex::tier`), or before a search long enough to pay alone.
     if pattern.warmup.ready(matches!(mode, Mode::Search), end - start) {
@@ -543,11 +637,38 @@ fn run_match(
                 mode,
                 must_advance,
                 traced,
+                hit,
             )
         {
             return result.map_err(MatchStop::from);
         }
     }
+    let Some(found) =
+        run_words(vm, pattern, subject, start, end, groups, mode, must_advance, traced)?
+    else {
+        return Ok(false);
+    };
+    *hit = found;
+    Ok(true)
+}
+
+/// [`run_match`] in the portable tier, the SRE words, with the thread's scratch storage.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SRE entry state is explicit and has no heap values"
+)]
+#[inline(never)]
+fn run_words(
+    vm: &mut VmThread,
+    pattern: &PatternData,
+    subject: &Subject,
+    start: usize,
+    end: usize,
+    groups: usize,
+    mode: Mode,
+    must_advance: bool,
+    traced: bool,
+) -> Result<Option<Hit>, MatchStop> {
     SCRATCH.with(|storage| {
         let mut scratch = storage.take().unwrap_or_default();
         let mut steps = MatchSteps { count: 0, traced };
@@ -620,7 +741,7 @@ fn run_with_scratch(
                 return Ok(Some(Hit {
                     start: found,
                     end: found + width,
-                    marks: Vec::new(),
+                    marks: Marks::NONE,
                     lastindex: None,
                 }));
             }
@@ -649,11 +770,7 @@ fn run_with_scratch(
                         return Ok(Some(Hit {
                             start: beginning,
                             end: state.pos,
-                            marks: if groups == 0 {
-                                Vec::new()
-                            } else {
-                                mem::take(&mut state.marks)
-                            },
+                            marks: Marks::from_options(&state.marks),
                             lastindex: state.lastindex,
                         }));
                     }

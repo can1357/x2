@@ -377,6 +377,54 @@ fn polling_and_budgeted_execution() {
     assert_eq!(result.lastindex, Some(1));
 }
 
+/// A search into the caller's registers agrees with the allocating one from every engine: the
+/// native matcher, a prefilter's whole match, and the interpreter after a native bailout, which
+/// leaves no trace of the abandoned attempt in a group that took no part.
+#[test]
+fn polled_search_into_registers_matches_the_allocating_one() {
+    use regex::SlotStop;
+    use regex::hir::UNSET;
+    let cases: [(&str, &[u8]); 5] = [
+        (r"(\w+)@(\w+)?\.com", b"to user@.com now"),
+        (r"[aeiou]", b"the quick brown fox"),
+        (r"(a+)(b)?\1c", b"xxaaaaaaaaaaaaaaaac"),
+        (r"(a)|(b)|(c)", b"zzc"),
+        (r"(x)(y)", b"no match here"),
+    ];
+    for (pattern, subject) in cases {
+        for warm in [false, true] {
+            let re = if warm { compile_with_dialect(pattern, Dialect::Python) } else { cold_with_dialect(pattern, Dialect::Python) };
+            let input = Input::Latin1(subject);
+            let opts = MatchOptions::default();
+            // An interval of one step makes the native attempt bail out to the interpreter.
+            for interval in [4096, 1] {
+                let want = match re.exec_with_poll(input, 0, subject.len(), opts, interval, || Ok::<(), ()>(())) {
+                    ExecStop::Matched(m) => Some((m.captures, m.lastindex)),
+                    _ => None,
+                };
+                let mut registers = [7; 12];
+                let got = match re.exec_with_poll_in(input, 0, subject.len(), opts, interval, || Ok::<(), ()>(()), &mut registers) {
+                    SlotStop::Matched { lastindex } => Some(lastindex),
+                    _ => None,
+                };
+                let what = format!("{pattern} on {subject:?}, warm {warm}, interval {interval}");
+                assert_eq!(got, want.as_ref().map(|(_, lastindex)| *lastindex), "{what}");
+                if let Some((captures, _)) = want {
+                    assert_eq!(registers[..captures.len()], captures[..], "{what}");
+                    assert!(registers[captures.len()..].iter().all(|&slot| slot == UNSET), "{what}");
+                }
+            }
+        }
+    }
+    let re = compile_with_dialect(r"^(a+)\1$", Dialect::Python);
+    let subject = [u32::from(b'a'); 128];
+    let mut registers = [0; 4];
+    assert_eq!(
+        re.exec_with_poll_in(Input::Ucs4(&subject), 0, subject.len(), MatchOptions::default(), 10, || Err("interrupt"), &mut registers),
+        SlotStop::PollError("interrupt"),
+    );
+}
+
 #[test]
 fn long_wide_atom_run_preserves_poll_and_budget_boundaries() {
     let re = compile_with_dialect("[a-z]+", Dialect::JavaScript);

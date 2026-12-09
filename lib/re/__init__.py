@@ -29,12 +29,18 @@ _standard_compile = _compiler.compile
 if _compile_source is not None:
     def _compile(pattern, flags):
         # internal: compile pattern
-        if isinstance(flags, RegexFlag):
-            flags = flags.value
+        # x2: the lookup comes first. A RegexFlag hashes and compares as its value, so it
+        # finds the entry its value would, and a hit needs no isinstance().
         try:
             return _cache2[type(pattern), pattern, flags]
         except KeyError:
             pass
+        if isinstance(flags, RegexFlag):
+            flags = flags.value
+            try:
+                return _cache2[type(pattern), pattern, flags]
+            except KeyError:
+                pass
 
         key = (type(pattern), pattern, flags)
         # Item in _cache should be moved to the end if found.

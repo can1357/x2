@@ -58,6 +58,13 @@ impl Codec {
     }
 }
 fn codec(name: &str) -> Option<Codec> {
+    // The canonical spellings, which most calls pass, need no normalizing.
+    match name {
+        "utf-8" => return Some(Codec::Utf8),
+        "ascii" => return Some(Codec::Ascii),
+        "latin-1" => return Some(Codec::Latin1),
+        _ => {}
+    }
     let mut buffer = [0; 32];
     let normalized = crate::codec_registry::normalize_name(name, &mut buffer)?;
     Some(match normalized {
@@ -237,8 +244,8 @@ pub(super) fn trace_decode(
     if !data.is_ascii() {
         return None;
     }
-    // SAFETY: ASCII is valid UTF-8.
-    let result = string::from_str(rt, unsafe { core::str::from_utf8_unchecked(data) });
+    // SAFETY: every byte of `data` was just tested to be ASCII.
+    let result = unsafe { string::from_ascii_unchecked(rt, data) };
     black_box(owner);
     Some(result)
 }

@@ -77,6 +77,9 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     let key = objects::intern::intern_static(&mut vm.rt, "ABCMeta")?;
     let holder = dict::lookup(&mut vm.rt, namespace, key)?.unwrap_or(Value::NONE);
     vm.set_state(&HOLDER, holder);
+    let instancecheck = held(&mut vm.rt, &INSTANCECHECK)?;
+    let subclasscheck = held(&mut vm.rt, &SUBCLASSCHECK)?;
+    super::abc::bind_checks(vm, namespace, instancecheck, subclasscheck);
     dict::setitem(&mut vm.rt, namespace, key, Value::NONE)?;
     let native = import(vm, "_abc")?;
     for name in FROM_ABC {

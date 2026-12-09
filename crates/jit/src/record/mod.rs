@@ -634,7 +634,8 @@ struct CallPoint {
     depth: usize,
     /// The caller's call instruction, which the interpreter executes again.
     call_pc: u32,
-    /// The first IR ref and the slot map before the call pushed the callee's frame.
+    /// The first IR ref and the slot map at the start of the call instruction, before its
+    /// binder wrote the callee's parameters over the call window ([`Recorder::call_start`]).
     point: (IrRef, Vec<IrRef>),
     /// The instruction before `point` then (as [`LoopLink::before`]).
     before: Option<IrIns>,
@@ -904,6 +905,12 @@ pub struct Recorder {
     /// Plain calls inside inlined frames without a loop-frame call, innermost last
     /// ([`CallPoint`]).
     call_points: Vec<CallPoint>,
+    /// The first IR ref, the slot map and the instruction below that ref at the start of the
+    /// call instruction being recorded in an inlined frame, for the [`CallPoint`] its callee's
+    /// frame takes. The interpreter makes the call again from there, so the state must
+    /// predate the binder: a `*args` tuple, a keyword or a bound receiver it wrote into the
+    /// call window is not an argument of the call.
+    call_start: Option<(IrRef, Vec<IrRef>, Option<IrIns>)>,
     /// Instructions recorded inside [`LoopLink`] callees so far ([`LOOP_LINK_TOTAL`]).
     loop_link_spent: u32,
     /// For seeded generator bodies ([`Self::seed_generators`]): the word offsets at which the
@@ -1263,6 +1270,7 @@ impl Recorder {
             push_point: None,
             loop_links: Vec::new(),
             call_points: Vec::new(),
+            call_start: None,
             loop_link_spent: 0,
             chain: Vec::new(),
             chain_at: 0,
@@ -3137,15 +3145,7 @@ impl Recorder {
         }
         // A plain call of an inlined frame with no loop-frame call to end before: the state
         // before the callee's frame, where a failure inside it can end the trace.
-        let call_point = (self.call_insn.is_none()
-            && !self.frames.is_empty()
-            && instance.is_none()
-            && matches!(insn.op, Op::CALL | Op::CALL_METHOD | Op::CALL_KW))
-        .then(|| {
-            let point = self.ir.nins();
-            let before = (point.0 > 0).then(|| self.ir.ins(IrRef(point.0 - 1)));
-            (point, self.slots.clone(), before)
-        });
+        let call_point = self.call_start.take().filter(|_| instance.is_none());
         // A call inside inlined generator bodies (ADR 0117): an exit inside the callee pushes
         // the bodies as the running frames their consumers' resumes push, which an async
         // generator stepped through an `asend` awaitable (its resume protocol) and a consumer's
@@ -4733,6 +4733,16 @@ impl Recorder {
             // A generator-expression consumer may start in an inlined function's frame too.
             self.track_mark(&insn, st);
         }
+        // A plain call of an inlined frame with no loop-frame call to end before: the state
+        // before it, where a failure inside its callee can end the trace ([`CallPoint`]).
+        self.call_start = (inlined
+            && self.call_insn.is_none()
+            && matches!(insn.op, Op::CALL | Op::CALL_METHOD | Op::CALL_KW))
+        .then(|| {
+            let point = self.ir.nins();
+            let before = (point.0 > 0).then(|| self.ir.ins(IrRef(point.0 - 1)));
+            (point, self.slots.clone(), before)
+        });
         if inlined {
             self.inner_group = (insn.op == Op::CALL
                 && decode(self.code, insn.next)

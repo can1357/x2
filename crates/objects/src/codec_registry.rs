@@ -23,6 +23,10 @@ use crate::runtime::Rt;
 use crate::string::Str;
 
 /// These codecs produce the same bytes and code points for ASCII input, regardless of registry.
+///
+/// ASCII input raises no codec error, so the built-in error handlers, which the fixed codecs
+/// look up only when one occurs (and [`Rt::check_codec_arguments`] accepts unseen), are as
+/// good as `strict`.
 pub(crate) fn ascii_codec_call(args: &[Value], names: Value) -> bool {
     let units = |value| {
         let text = Gc::<Str>::exact(value)?;
@@ -44,7 +48,12 @@ pub(crate) fn ascii_codec_call(args: &[Value], names: Value) -> bool {
         }
     }
     args.get(1).is_none_or(|&errors| {
-        units(errors).is_some_and(|s| crate::string::narrow_units(&s) == Some(b"strict"))
+        units(errors).is_some_and(|s| {
+            matches!(
+                crate::string::narrow_units(&s),
+                Some(b"strict" | b"surrogateescape" | b"ignore" | b"replace" | b"surrogatepass")
+            )
+        })
     })
 }
 
@@ -67,7 +76,8 @@ pub(crate) fn normalize_name<'a>(name: &str, buffer: &'a mut [u8; 32]) -> Option
             separator = true;
         }
     }
-    core::str::from_utf8(&buffer[..length]).ok()
+    // SAFETY: only ASCII alphanumerics, dots and underscores were written to the prefix.
+    Some(unsafe { core::str::from_utf8_unchecked(&buffer[..length]) })
 }
 
 /// Encodes with a registered Python codec: `(text, encoding, errors)` → an exact `bytes`.

@@ -4,12 +4,14 @@ use core::cell::{Cell, RefCell};
 
 use abi::Value;
 use objects::runtime::try_rooted;
+use objects::layout::Fields;
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, buffer, bytes,
     call, compare, dict, hashing, instance, int, intern, list, native, number, repr, seqiter,
     string, tuple,
 };
+use regex::hir::UNSET;
 use vm::{TypeKey, VmThread};
 
 mod engine;
@@ -38,10 +40,8 @@ const P_GROUPINDEX: usize = 3;
 const P_INDEXGROUP: usize = 4;
 const M_PATTERN: usize = 0;
 const M_STRING: usize = 1;
-const M_POS: usize = 2;
-const M_ENDPOS: usize = 3;
-const M_REGS: usize = 4;
-const M_LASTINDEX: usize = 5;
+/// The `regs` tuple once it was asked for; unbound until then.
+const M_REGS: usize = 2;
 const S_PATTERN: usize = 0;
 const S_STRING: usize = 1;
 const S_POS: usize = 2;
@@ -56,6 +56,10 @@ const STREAM_PATTERN: usize = 0;
 struct PatternData {
     code: Vec<u32>,
     code_hash: i64,
+    /// Capture groups, as in the `P_GROUPS` field.
+    groups: usize,
+    /// Whether the `P_PATTERN` field is a `str`; `None` for a pattern compiled without source.
+    text: Option<bool>,
     prefix: Option<prefix::Prefix>,
     /// Lazily built JIT-backed regex engine (translated from validated SRE bytecode).
     jit: std::sync::OnceLock<Option<regex::CompiledRegex>>,
@@ -114,29 +118,50 @@ fn compiled(value: &Value) -> &PatternData {
     native::get(value).expect("compiled Pattern payload")
 }
 
-// SAFETY: a Hit owns only scalar offsets and an optional-offset vector. It has no
-// Python references, and its destructor only releases its own Rust allocation.
-unsafe impl native::NativeObject for Hit {
+/// The payload of a `re.Match` whose marks are inline: its offsets and the bounds searched.
+struct Matched {
+    hit: Hit,
+    pos: usize,
+    endpos: usize,
+}
+
+/// The payload of a `re.Match` whose marks own heap memory, which the collector releases.
+struct SpilledMatch(Matched);
+
+// SAFETY: scalar offsets only, with no Python references; `make_match` gives this payload
+// only inline marks, so it owns no memory and needs no destructor.
+unsafe impl native::NativeObject for Matched {}
+
+// SAFETY: scalar offsets and a boxed slice of them. It has no Python references, and its
+// destructor only releases its own Rust allocation.
+unsafe impl native::NativeObject for SpilledMatch {
     fn external_bytes(&self) -> usize {
-        self.marks.capacity() * size_of::<Option<usize>>()
+        self.0.hit.marks.external_bytes()
     }
 }
 
-fn matched(value: &Value) -> &Hit {
-    native::get(value).expect("native Match payload")
+fn match_data(value: &Value) -> &Matched {
+    native::get::<Matched>(value)
+        .or_else(|| native::get::<SpilledMatch>(value).map(|spilled| &spilled.0))
+        .expect("native Match payload")
 }
 
-const fn group_count(hit: &Hit) -> usize {
-    hit.marks.len() / 2 + 1
+fn matched(value: &Value) -> &Hit {
+    &match_data(value).hit
+}
+
+fn group_count(hit: &Hit) -> usize {
+    hit.marks.as_slice().len() / 2 + 1
 }
 
 fn hit_span(hit: &Hit, index: usize) -> (i64, i64) {
     if index == 0 {
         return (hit.start as i64, hit.end as i64);
     }
-    match (hit.marks[(index - 1) * 2], hit.marks[(index - 1) * 2 + 1]) {
-        (Some(start), Some(end)) => (start as i64, end as i64),
-        _ => (-1, -1),
+    let marks = hit.marks.as_slice();
+    match (marks[(index - 1) * 2], marks[(index - 1) * 2 + 1]) {
+        (UNSET, _) | (_, UNSET) => (-1, -1),
+        (start, end) => (start as i64, end as i64),
     }
 }
 
@@ -256,11 +281,18 @@ fn with_subject(
     })
 }
 
+fn fields(rt: &Rt, this: Value) -> Fields {
+    // Patterns, matches and streams are native payloads: their fields need no family dispatch.
+    match Gc::<native::Native>::downcast(this) {
+        Some(object) => object.fields(),
+        None => rt.fields(this).expect("SRE instance"),
+    }
+}
 fn field(rt: &Rt, this: Value, index: usize) -> Value {
-    rt.fields(this).expect("SRE instance").get(index)
+    fields(rt, this).get(index)
 }
 fn set(rt: &Rt, this: Value, index: usize, value: Value) {
-    rt.fields(this).expect("SRE instance").set(rt, index, value);
+    fields(rt, this).set(rt, index, value);
 }
 fn integer(value: Value) -> usize {
     int::to_i64(value).expect("SRE integer field") as usize
@@ -335,12 +367,8 @@ fn bind<const N: usize>(
     Ok(result)
 }
 
-fn subject_mismatch(rt: &Rt, pattern: Value, is_bytes: bool) -> Option<&'static str> {
-    let source = field(rt, pattern, P_PATTERN);
-    if source.is_none() {
-        return None;
-    }
-    match (Gc::<string::Str>::downcast(source).is_some(), is_bytes) {
+fn subject_mismatch(pattern: &PatternData, is_bytes: bool) -> Option<&'static str> {
+    match (pattern.text?, is_bytes) {
         (true, true) => Some("cannot use a string pattern on a bytes-like object"),
         (false, false) => Some("cannot use a bytes pattern on a string-like object"),
         _ => None,
@@ -349,7 +377,7 @@ fn subject_mismatch(rt: &Rt, pattern: Value, is_bytes: bool) -> Option<&'static 
 
 fn pattern_stream(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let data = compiled(&this);
-    let groups = integer(field(rt, this, P_GROUPS));
+    let groups = data.groups;
     let stream = data
         .jit
         .get_or_init(|| jit::compile_sre(Code(&data.code), groups))
@@ -380,7 +408,7 @@ fn stream_push(rt: &mut Rt, this: Value, chunk: Value) -> PyResult<Value> {
     let pattern = field(rt, this, STREAM_PATTERN);
     // Acquisition and release can call Python (including push on this same stream).
     // Borrow the cursor only inside the native-only interval between them.
-    with_checked_subject(rt, pattern, chunk, |rt, subject| {
+    with_checked_subject(rt, compiled(&pattern), chunk, |rt, subject| {
         let data = native::get::<StreamData>(&this).expect("SRE stream");
         if field(rt, pattern, P_PATTERN).is_none() {
             let bytes = subject.is_bytes();
@@ -420,12 +448,12 @@ fn stream_matched(_rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn with_checked_subject(
     rt: &mut Rt,
-    pattern: Value,
+    pattern: &PatternData,
     value: Value,
     body: impl FnOnce(&mut Rt, &Subject) -> PyResult<Value>,
 ) -> PyResult<Value> {
     with_subject(rt, value, |rt, input| {
-        if let Some(message) = subject_mismatch(rt, pattern, input.is_bytes()) {
+        if let Some(message) = subject_mismatch(pattern, input.is_bytes()) {
             return Err(rt.raise(Exc::TypeError, message));
         }
         body(rt, input)
@@ -446,20 +474,25 @@ fn bounds(rt: &mut Rt, pos: Value, endpos: Value) -> PyResult<(usize, usize)> {
     Ok((pos.max(0) as usize, end.max(0) as usize))
 }
 
+/// Whether `pattern` matches `input` in `pos..end`, with the match in `hit`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SRE entry state is explicit and has no heap values"
+)]
+#[inline]
 fn execute(
     rt: &mut Rt,
-    pattern: Value,
+    pattern: &PatternData,
     input: &Subject,
     pos: usize,
     end: usize,
     mode: Mode,
     advance: bool,
-) -> PyResult<Option<Hit>> {
-    let data = compiled(&pattern);
-    let groups = integer(field(rt, pattern, P_GROUPS));
+    hit: &mut Hit,
+) -> PyResult<bool> {
     // SAFETY: the native caller's runtime is the prefix of its VM thread.
     let vm = unsafe { VmThread::from_rt(rt) };
-    engine::run(vm, data, input, pos, end, groups, mode, advance)
+    engine::run(vm, pattern, input, pos, end, mode, advance, hit)
 }
 
 fn make_match(
@@ -470,35 +503,25 @@ fn make_match(
     end: usize,
     hit: Hit,
 ) -> PyResult<Value> {
-    let lastindex = hit.lastindex;
     // SAFETY: this native method runs on its interpreter's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
     let ty = vm.registered_type(&MATCH_TYPE).expect("SRE initialized");
-    let result = native::alloc(&mut vm.rt, ty, hit)?;
-    let rt = &vm.rt;
-    set(rt, result, M_PATTERN, pattern);
-    set(rt, result, M_STRING, source);
-    set(
-        rt,
-        result,
-        M_POS,
-        Value::int(pos as i64).expect("position fits"),
-    );
-    set(
-        rt,
-        result,
-        M_ENDPOS,
-        Value::int(end as i64).expect("position fits"),
-    );
-    set(
-        rt,
-        result,
-        M_LASTINDEX,
-        lastindex.map_or(Value::NONE, |index| {
-            Value::int(index as i64).expect("group fits")
-        }),
-    );
-    set(rt, result, M_REGS, Value::NONE);
+    let data = Matched {
+        hit,
+        pos,
+        endpos: end,
+    };
+    let result = if data.hit.marks.is_inline() {
+        // SAFETY: the payload has no edges, and with inline marks it owns no memory, now
+        // or later (nothing mutates a match), so it needs no release.
+        unsafe { native::alloc_uninit_unreleased_direct(&mut vm.rt, ty, data) }?
+    } else {
+        // SAFETY: the payload has no edges.
+        unsafe { native::alloc_direct(&mut vm.rt, ty, SpilledMatch(data)) }?
+    };
+    let fields = fields(&vm.rt, result);
+    fields.set(&vm.rt, M_PATTERN, pattern);
+    fields.set(&vm.rt, M_STRING, source);
     Ok(result)
 }
 
@@ -518,11 +541,14 @@ fn pattern_run(
 ) -> PyResult<Value> {
     let [source, pos, end] = bind(rt, name, args, names, ["string", "pos", "endpos"], 1)?;
     let (pos, end) = bounds(rt, pos, end)?;
-    with_checked_subject(rt, this, source, |rt, input| {
+    let data = compiled(&this);
+    with_checked_subject(rt, data, source, |rt, input| {
         let (pos, end) = (pos.min(input.len()), end.min(input.len()));
-        match execute(rt, this, input, pos, end, mode, false)? {
-            Some(hit) => make_match(rt, this, source, pos, end, hit),
-            None => Ok(Value::NONE),
+        let mut hit = Hit::EMPTY;
+        if execute(rt, data, input, pos, end, mode, false, &mut hit)? {
+            make_match(rt, this, source, pos, end, hit)
+        } else {
+            Ok(Value::NONE)
         }
     })
 }
@@ -550,7 +576,8 @@ fn trace_pattern_run(
     }
     // Other buffer exporters or index operands can call Python.
     let input = direct_subject(rt, source)?;
-    if let Some(message) = subject_mismatch(rt, this, input.is_bytes()) {
+    let data = compiled(&this);
+    if let Some(message) = subject_mismatch(data, input.is_bytes()) {
         return Some(Err(rt.raise(Exc::TypeError, message)));
     }
     let bound = |index, default| {
@@ -560,15 +587,15 @@ fn trace_pattern_run(
             .min(input.len())
     };
     let (pos, end) = (bound(0, 0), bound(1, input.len()));
-    let data = compiled(&this);
-    let groups = integer(field(rt, this, P_GROUPS));
     // SAFETY: as in `execute`, the runtime is the prefix of its owning VM thread.
     let vm = unsafe { VmThread::from_rt(rt) };
+    let mut hit = Hit::EMPTY;
     Some(
-        engine::trace_run(vm, data, &input, pos, end, groups, mode)?.and_then(|hit| match hit {
-            Some(hit) => make_match(rt, this, source, pos, end, hit),
-            None => Ok(Value::NONE),
-        }),
+        match engine::trace_run(vm, data, &input, pos, end, mode, &mut hit)? {
+            Ok(true) => make_match(rt, this, source, pos, end, hit),
+            Ok(false) => Ok(Value::NONE),
+            Err(raised) => Err(raised),
+        },
     )
 }
 
@@ -606,7 +633,8 @@ fn make_scanner(
     let [source, pos, end] = bind(rt, name, args, names, ["string", "pos", "endpos"], 1)?;
     let (pos, end) = bounds(rt, pos, end)?;
     let direct = direct_subject(rt, source);
-    if let Some(message) = subject_mismatch(rt, this, direct.as_ref().is_none_or(Subject::is_bytes))
+    if let Some(message) =
+        subject_mismatch(compiled(&this), direct.as_ref().is_none_or(Subject::is_bytes))
     {
         // Probe non-string inputs before reporting the pattern mismatch, including
         // a synchronous release if the exporter was successfully acquired.
@@ -691,23 +719,20 @@ fn scan_unlocked(rt: &mut Rt, this: Value, input: &Subject, mode: Mode) -> PyRes
     let current = integer(field(rt, this, S_CURRENT));
     let end = integer(field(rt, this, S_ENDPOS)).min(input.len());
     let advance = field(rt, this, S_ADVANCE) == Value::TRUE;
-    match execute(rt, pattern, input, current, end, mode, advance)? {
-        None => {
-            set(rt, this, S_DONE, Value::TRUE);
-            Ok(Value::NONE)
-        }
-        Some(hit) => {
-            set(
-                rt,
-                this,
-                S_CURRENT,
-                Value::int(hit.end as i64).expect("position"),
-            );
-            set(rt, this, S_ADVANCE, boolean(hit.start == hit.end));
-            let pos = integer(field(rt, this, S_POS));
-            make_match(rt, pattern, source, pos, end, hit)
-        }
+    let mut hit = Hit::EMPTY;
+    if !execute(rt, compiled(&pattern), input, current, end, mode, advance, &mut hit)? {
+        set(rt, this, S_DONE, Value::TRUE);
+        return Ok(Value::NONE);
     }
+    set(
+        rt,
+        this,
+        S_CURRENT,
+        Value::int(hit.end as i64).expect("position"),
+    );
+    set(rt, this, S_ADVANCE, boolean(hit.start == hit.end));
+    let pos = integer(field(rt, this, S_POS));
+    make_match(rt, pattern, source, pos, end, hit)
 }
 fn scanner_match(rt: &mut Rt, this: Value) -> PyResult<Value> {
     scan(rt, this, Mode::Match)
@@ -746,8 +771,15 @@ impl Cursor {
         }
     }
 
-    fn next(&mut self, rt: &mut Rt, pattern: Value, input: &Subject) -> PyResult<Option<Hit>> {
-        let hit = execute(
+    /// Whether `pattern` matches again past the last match, with the match in `hit`.
+    fn next(
+        &mut self,
+        rt: &mut Rt,
+        pattern: &PatternData,
+        input: &Subject,
+        hit: &mut Hit,
+    ) -> PyResult<bool> {
+        let found = execute(
             rt,
             pattern,
             input,
@@ -755,8 +787,9 @@ impl Cursor {
             self.end,
             Mode::Search,
             self.advance,
+            hit,
         )?;
-        if let Some(hit) = &hit {
+        if found {
             // Short, frequent matches may never reach a poll within an individual
             // search. Bulk findall/split/sub still checkpoint as their cursor moves.
             if self.position / 4096 != hit.end / 4096 {
@@ -766,21 +799,23 @@ impl Cursor {
             self.position = hit.end;
             self.advance = hit.start == hit.end;
         }
-        Ok(hit)
+        Ok(found)
     }
 }
 
 fn pattern_findall(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [source, pos, end] = bind(rt, "findall", args, names, ["string", "pos", "endpos"], 1)?;
     let (pos, end) = bounds(rt, pos, end)?;
-    with_checked_subject(rt, this, source, |rt, input| {
+    let data = compiled(&this);
+    with_checked_subject(rt, data, source, |rt, input| {
         let mut cursor = Cursor::new(pos.min(input.len()), end.min(input.len()));
-        let groups = integer(field(rt, this, P_GROUPS));
+        let groups = data.groups;
         try_rooted(rt, 2, |rt, roots| {
             roots.set(0, list::from_slice(rt, &[])?);
             let target = Gc::<list::List>::exact(roots[0]).expect("list");
             let empty = input.slice(rt, 0, 0)?;
-            while let Some(hit) = cursor.next(rt, this, input)? {
+            let mut hit = Hit::EMPTY;
+            while cursor.next(rt, data, input, &mut hit)? {
                 roots.set(
                     1,
                     match groups {
@@ -803,18 +838,20 @@ fn pattern_split(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyRe
     } else {
         number::index_isize(rt, maxsplit, Some(Exc::OverflowError))?
     };
-    with_checked_subject(rt, this, source, |rt, input| {
+    let data = compiled(&this);
+    with_checked_subject(rt, data, source, |rt, input| {
         let mut cursor = Cursor::new(0, input.len());
-        let groups = integer(field(rt, this, P_GROUPS));
+        let groups = data.groups;
         try_rooted(rt, 2, |rt, roots| {
             roots.set(0, list::from_slice(rt, &[])?);
             let target = Gc::<list::List>::exact(roots[0]).expect("list");
             let mut previous = 0;
             let mut count = 0;
+            let mut hit = Hit::EMPTY;
             while maxsplit == 0 || count < maxsplit {
-                let Some(hit) = cursor.next(rt, this, input)? else {
+                if !cursor.next(rt, data, input, &mut hit)? {
                     break;
-                };
+                }
                 roots.set(1, input.slice(rt, previous, hit.start)?);
                 list::append(rt, target, roots[1])?;
                 for index in 1..=groups {
@@ -996,7 +1033,7 @@ fn replacement(rt: &mut Rt, pattern: Value, value: Value) -> PyResult<Replacemen
 // general path: Python code can change them between matches.
 fn literal_sub(
     rt: &mut Rt,
-    pattern: Value,
+    pattern: &PatternData,
     input: &Subject,
     owner: Value,
     replacement: Value,
@@ -1026,19 +1063,26 @@ fn literal_sub(
         _ => return Ok(None),
     };
     let mut cursor = Cursor::new(0, source.len());
-    let mut spans = Vec::new();
+    // The first spans stay on the native stack: most subjects have few matches.
+    let mut first = [(0, 0); 16];
+    let mut more = Vec::new();
+    let mut n = 0;
     let mut removed = 0;
-    while count == 0 || (spans.len() as isize) < count {
-        let Some(hit) = cursor.next(rt, pattern, input)? else {
+    let mut hit = Hit::EMPTY;
+    while count == 0 || (n as isize) < count {
+        if !cursor.next(rt, pattern, input, &mut hit)? {
             break;
-        };
-        spans
-            .try_reserve(1)
-            .map_err(|_| rt.raise(Exc::MemoryError, objects::ErrArg::Empty))?;
+        }
+        if let Some(span) = first.get_mut(n) {
+            *span = (hit.start, hit.end);
+        } else {
+            more.try_reserve(1)
+                .map_err(|_| rt.raise(Exc::MemoryError, objects::ErrArg::Empty))?;
+            more.push((hit.start, hit.end));
+        }
         removed += hit.end - hit.start;
-        spans.push(hit.start..hit.end);
+        n += 1;
     }
-    let n = spans.len();
     if n == 0 {
         return Ok(Some((input.slice(rt, 0, source.len())?, 0)));
     }
@@ -1062,13 +1106,13 @@ fn literal_sub(
     let fill = |out: &mut [u8]| {
         let mut previous = 0;
         let mut dest = 0;
-        for span in spans {
-            let chunk = &source[previous..span.start];
+        for &(start, end) in first[..n.min(first.len())].iter().chain(&more) {
+            let chunk = &source[previous..start];
             out[dest..dest + chunk.len()].copy_from_slice(chunk);
             dest += chunk.len();
             out[dest..dest + literal.len()].copy_from_slice(literal);
             dest += literal.len();
-            previous = span.end;
+            previous = end;
         }
         out[dest..].copy_from_slice(&source[previous..]);
     };
@@ -1104,6 +1148,7 @@ fn substitute(
         number::index_isize(rt, count, Some(Exc::OverflowError))?
     };
     let replacement = self::replacement(rt, this, replacement)?;
+    let data = compiled(&this);
     try_rooted(rt, 3, |rt, roots| {
         roots.set(
             0,
@@ -1111,9 +1156,9 @@ fn substitute(
                 Replacement::Literal(v) | Replacement::Template(v) | Replacement::Callable(v) => v,
             },
         );
-        with_checked_subject(rt, this, source, |rt, input| {
+        with_checked_subject(rt, data, source, |rt, input| {
             if let Replacement::Literal(value) = replacement
-                && let Some((result, n)) = literal_sub(rt, this, input, source, value, count)?
+                && let Some((result, n)) = literal_sub(rt, data, input, source, value, count)?
             {
                 roots.set(2, result);
                 return sub_result(rt, result, n, with_count);
@@ -1123,10 +1168,11 @@ fn substitute(
             let target = Gc::<list::List>::exact(roots[1]).expect("list");
             let mut previous = 0;
             let mut replaced = 0;
+            let mut hit = Hit::EMPTY;
             while count == 0 || replaced < count {
-                let Some(hit) = cursor.next(rt, this, input)? else {
+                if !cursor.next(rt, data, input, &mut hit)? {
                     break;
-                };
+                }
                 if previous < hit.start {
                     roots.set(2, input.slice(rt, previous, hit.start)?);
                     list::append(rt, target, roots[2])?;
@@ -1136,6 +1182,7 @@ fn substitute(
                     Replacement::Literal(value) => value,
                     Replacement::Template(template) => expand_parts(rt, template, source, &hit)?,
                     Replacement::Callable(callable) => {
+                        let hit = core::mem::replace(&mut hit, Hit::EMPTY);
                         roots.set(2, make_match(rt, this, source, 0, input.len(), hit)?);
                         call::call(rt, callable, &[roots[2]], Value::NONE)?
                     }
@@ -1342,13 +1389,11 @@ fn match_expand(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyRes
     })
 }
 fn match_lastgroup(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let index = field(rt, this, M_LASTINDEX);
-    if index.is_none() {
+    let Some(index) = matched(&this).lastindex else {
         return Ok(Value::NONE);
-    }
+    };
     let pattern = field(rt, this, M_PATTERN);
     let names = Gc::<tuple::Tuple>::downcast(field(rt, pattern, P_INDEXGROUP)).expect("indexgroup");
-    let index = integer(index);
     Ok(if index < tuple::len(names) {
         tuple::item(names, index)
     } else {
@@ -1384,15 +1429,15 @@ fn match_string(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn match_pos(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(field(rt, this, M_POS))
+    int::from_i64(rt, match_data(&this).pos as i64)
 }
 
 fn match_endpos(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(field(rt, this, M_ENDPOS))
+    int::from_i64(rt, match_data(&this).endpos as i64)
 }
 fn match_regs(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let cached = field(rt, this, M_REGS);
-    if !cached.is_none() {
+    if cached != Value::UNBOUND {
         return Ok(cached);
     }
     let hit = matched(&this);
@@ -1407,7 +1452,10 @@ fn match_regs(rt: &mut Rt, this: Value) -> PyResult<Value> {
     })
 }
 fn match_lastindex(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(field(rt, this, M_LASTINDEX))
+    match matched(&this).lastindex {
+        Some(index) => int::from_i64(rt, index as i64),
+        None => Ok(Value::NONE),
+    }
 }
 
 fn pattern_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -1675,6 +1723,9 @@ fn new_pattern(
                 prefix: prefix::Prefix::compile(Code(&words), groups),
                 code: words,
                 code_hash,
+                groups,
+                text: (!pattern.is_none())
+                    .then(|| Gc::<string::Str>::downcast(pattern).is_some()),
                 jit: std::sync::OnceLock::new(),
                 warmup: regex::tier::Warmup::new(),
             },
@@ -1939,7 +1990,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     let module = vm::module::new(&mut vm.rt, name)?.value(&vm.rt);
     for (key, name, module_name, fields, methods) in [
         (&PATTERN_TYPE, "Pattern", "re", 5, PATTERN_METHODS),
-        (&MATCH_TYPE, "Match", "re", 6, MATCH_METHODS),
+        (&MATCH_TYPE, "Match", "re", 3, MATCH_METHODS),
         (&SCANNER_TYPE, "SRE_Scanner", "_sre", 9, SCANNER_METHODS),
         (&STREAM_TYPE, "SRE_Stream", "_sre", 1, STREAM_METHODS),
         (&TEMPLATE_TYPE, "SRE_Template", "_sre", 1, TEMPLATE_METHODS),

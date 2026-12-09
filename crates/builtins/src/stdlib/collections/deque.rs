@@ -68,38 +68,74 @@ const fn small(value: usize) -> Value {
     Value::int(value as i64).expect("allocated ring indices fit immediate ints")
 }
 
+/// The ring index or count in field `index` of the deque behind `state`.
+fn counter(state: Fields, index: usize) -> usize {
+    let value = state.get(index);
+    debug_assert!(value.is_int(), "ring counters are immediate ints");
+    value.as_int() as usize
+}
+
 fn unsigned(rt: &Rt, this: Value, index: usize) -> usize {
-    int::to_i64(field(rt, this, index)).expect("ring index") as usize
+    counter(fields(rt, this), index)
 }
 
 pub(super) fn length(rt: &Rt, this: Value) -> usize {
     unsigned(rt, this, LENGTH)
 }
 
-fn storage(rt: &Rt, this: Value) -> Gc<List> {
-    Gc::<List>::exact(field(rt, this, STORAGE)).expect("deque storage")
+/// The storage of the deque behind `state`; its length is the ring's capacity.
+fn ring(state: Fields) -> Gc<List> {
+    Gc::<List>::exact(state.get(STORAGE)).expect("deque storage")
 }
 
 fn capacity(rt: &Rt, this: Value) -> usize {
-    list::len(storage(rt, this))
+    list::len(ring(fields(rt, this)))
+}
+
+/// The storage position `index` places after `head` in a ring of `capacity`.
+#[inline]
+fn position(head: usize, index: usize, capacity: usize) -> usize {
+    let position = head + index;
+    if position < capacity {
+        position
+    } else {
+        position % capacity
+    }
+}
+
+/// Item `index` of the deque behind `state`.
+fn ring_item(state: Fields, index: usize) -> Value {
+    let values = ring(state);
+    let physical = position(counter(state, HEAD), index, list::len(values));
+    list::item_at(values, physical).expect("occupied ring position")
+}
+
+/// Stores `value` as item `index` of the deque behind `state`.
+fn ring_store(rt: &Rt, state: Fields, index: usize, value: Value) {
+    let values = ring(state);
+    let physical = position(counter(state, HEAD), index, list::len(values));
+    // SAFETY: `position` is below the capacity, which is the length of the storage.
+    unsafe { list::set_item_unchecked(rt, values, physical, value) };
 }
 
 fn item(rt: &Rt, this: Value, index: usize) -> Value {
-    let physical = (unsigned(rt, this, HEAD) + index) % capacity(rt, this);
-    list::item_at(storage(rt, this), physical).expect("occupied ring position")
+    ring_item(fields(rt, this), index)
 }
 
-fn store(rt: &mut Rt, this: Value, index: usize, value: Value) -> PyResult<()> {
-    let physical = (unsigned(rt, this, HEAD) + index) % capacity(rt, this);
-    let values = storage(rt, this);
-    list::setitem(rt, values, small(physical), value)
+fn store(rt: &Rt, this: Value, index: usize, value: Value) {
+    ring_store(rt, fields(rt, this), index, value);
+}
+
+/// Invalidates the iterators of the deque behind `state`.
+fn advance_epoch(rt: &Rt, state: Fields) {
+    // Epochs are non-allocating immediates, including after an impractically long run.
+    let epoch = state.get(EPOCH).as_int();
+    let next = (epoch + 1) & ((1_i64 << 40) - 1);
+    state.set(rt, EPOCH, Value::int(next).expect("deque epoch fits an immediate"));
 }
 
 fn changed(rt: &Rt, this: Value) {
-    // Epochs are non-allocating immediates, including after an impractically long run.
-    let epoch = field(rt, this, EPOCH).as_int();
-    let next = (epoch + 1) & ((1_i64 << 40) - 1);
-    set(rt, this, EPOCH, Value::int(next).expect("deque epoch fits an immediate"));
+    advance_epoch(rt, fields(rt, this));
 }
 
 fn check_epoch(rt: &mut Rt, this: Value, epoch: Value) -> PyResult<()> {
@@ -110,9 +146,10 @@ fn check_epoch(rt: &mut Rt, this: Value, epoch: Value) -> PyResult<()> {
     }
 }
 
-fn reserve(rt: &mut Rt, this: Value) -> PyResult<()> {
-    let count = length(rt, this);
-    if count < capacity(rt, this) {
+/// Makes room for one more item in the deque behind `state`.
+fn reserve(rt: &mut Rt, state: Fields) -> PyResult<()> {
+    let count = counter(state, LENGTH);
+    if count < list::len(ring(state)) {
         return Ok(());
     }
     let cap = count.saturating_mul(2).max(16);
@@ -123,14 +160,14 @@ fn reserve(rt: &mut Rt, this: Value) -> PyResult<()> {
     let values_list = Gc::<List>::exact(values).expect("new list");
     for i in 0..cap {
         let value = if i < count {
-            item(rt, this, i)
+            ring_item(state, i)
         } else {
             Value::NONE
         };
         list::append(rt, values_list, value)?;
     }
-    set(rt, this, STORAGE, values);
-    set(rt, this, HEAD, small(0));
+    state.set(rt, STORAGE, values);
+    state.set(rt, HEAD, small(0));
     Ok(())
 }
 
@@ -225,58 +262,63 @@ enum End {
 }
 
 fn push(rt: &mut Rt, this: Value, value: Value, end: End) -> PyResult<Value> {
-    let limit = field(rt, this, MAXLEN);
-    if limit == small(0) {
-        changed(rt, this);
-        return Ok(Value::NONE);
+    let state = fields(rt, this);
+    let limit = state.get(MAXLEN);
+    if !limit.is_none() {
+        if limit == small(0) {
+            advance_epoch(rt, state);
+            return Ok(Value::NONE);
+        }
+        if counter(state, LENGTH) == int::to_i64(limit).expect("maxlen") as usize {
+            take(
+                rt,
+                this,
+                if matches!(end, End::Left) {
+                    End::Right
+                } else {
+                    End::Left
+                },
+            )?;
+        }
     }
-    if !limit.is_none() && length(rt, this) == int::to_i64(limit).expect("maxlen") as usize {
-        take(
-            rt,
-            this,
-            if matches!(end, End::Left) {
-                End::Right
-            } else {
-                End::Left
-            },
-        )?;
-    }
-    reserve(rt, this)?;
-    let count = length(rt, this);
+    reserve(rt, state)?;
+    let count = counter(state, LENGTH);
     if matches!(end, End::Left) {
-        let head = (unsigned(rt, this, HEAD) + capacity(rt, this) - 1) % capacity(rt, this);
-        set(rt, this, HEAD, small(head));
-        store(rt, this, 0, value)?;
+        let capacity = list::len(ring(state));
+        let head = position(counter(state, HEAD), capacity - 1, capacity);
+        state.set(rt, HEAD, small(head));
+        ring_store(rt, state, 0, value);
     } else {
-        store(rt, this, count, value)?;
+        ring_store(rt, state, count, value);
     }
-    set(rt, this, LENGTH, small(count + 1));
-    changed(rt, this);
+    state.set(rt, LENGTH, small(count + 1));
+    advance_epoch(rt, state);
     Ok(Value::NONE)
 }
 
 fn take(rt: &mut Rt, this: Value, end: End) -> PyResult<Value> {
-    let count = length(rt, this);
+    let state = fields(rt, this);
+    let count = counter(state, LENGTH);
     if count == 0 {
         return Err(rt.raise(Exc::IndexError, "pop from an empty deque"));
     }
+    let values = ring(state);
+    let capacity = list::len(values);
+    let head = counter(state, HEAD);
     let index = if matches!(end, End::Left) {
         0
     } else {
         count - 1
     };
-    let value = item(rt, this, index);
-    store(rt, this, index, Value::NONE)?;
+    let physical = position(head, index, capacity);
+    let value = list::item_at(values, physical).expect("occupied ring position");
+    // SAFETY: `item_at` found `physical` below the length of the storage.
+    unsafe { list::set_item_unchecked(rt, values, physical, Value::NONE) };
     if matches!(end, End::Left) {
-        set(
-            rt,
-            this,
-            HEAD,
-            small((unsigned(rt, this, HEAD) + 1) % capacity(rt, this)),
-        );
+        state.set(rt, HEAD, small(position(head, 1, capacity)));
     }
-    set(rt, this, LENGTH, small(count - 1));
-    changed(rt, this);
+    state.set(rt, LENGTH, small(count - 1));
+    advance_epoch(rt, state);
     Ok(value)
 }
 
@@ -441,7 +483,7 @@ fn getitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
 }
 fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let index = subscript(rt, this, args[0])?;
-    store(rt, this, index, args[1])?;
+    store(rt, this, index, args[1]);
     Ok(Value::NONE)
 }
 fn delete_at(rt: &mut Rt, this: Value, index: usize) -> PyResult<()> {
@@ -450,13 +492,13 @@ fn delete_at(rt: &mut Rt, this: Value, index: usize) -> PyResult<()> {
     if index < count / 2 {
         for i in (1..=index).rev() {
             let value = item(rt, this, i - 1);
-            store(rt, this, i, value)?;
+            store(rt, this, i, value);
         }
         take(rt, this, End::Left)?;
     } else {
         for i in index..count - 1 {
             let value = item(rt, this, i + 1);
-            store(rt, this, i, value)?;
+            store(rt, this, i, value);
         }
         take(rt, this, End::Right)?;
     }
@@ -483,16 +525,16 @@ fn insert(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         push(rt, this, args[1], End::Left)?;
         for i in 0..index {
             let value = item(rt, this, i + 1);
-            store(rt, this, i, value)?;
+            store(rt, this, i, value);
         }
     } else {
         push(rt, this, args[1], End::Right)?;
         for i in (index..count).rev() {
             let value = item(rt, this, i);
-            store(rt, this, i + 1, value)?;
+            store(rt, this, i + 1, value);
         }
     }
-    store(rt, this, index, args[1])?;
+    store(rt, this, index, args[1]);
     Ok(Value::NONE)
 }
 
@@ -501,8 +543,8 @@ fn reverse(rt: &mut Rt, this: Value) -> PyResult<Value> {
     for i in 0..count / 2 {
         let a = item(rt, this, i);
         let b = item(rt, this, count - 1 - i);
-        store(rt, this, i, b)?;
-        store(rt, this, count - 1 - i, a)?;
+        store(rt, this, i, b);
+        store(rt, this, count - 1 - i, a);
     }
     // CPython deliberately does not invalidate iterators for reverse or assignment.
     Ok(Value::NONE)

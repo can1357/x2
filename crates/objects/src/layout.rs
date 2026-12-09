@@ -38,6 +38,7 @@ use abi::{GcHeader, Kind, ObjKind, OpaqueType, Value};
 use gc::{Heap, KindOps, TraceMode, Tracer};
 
 use crate::error::{ErrArg, Exc, PyResult};
+use crate::instance::Instance;
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
 use crate::typeobj::{Type, TypeFlags};
@@ -1130,6 +1131,13 @@ impl crate::runtime::RtShared {
         let object = object_of(value)?;
         // SAFETY: a heap value points at a live object.
         let family = unsafe { object.as_ref() }.kind();
+        if family == ObjKind::Instance {
+            // Native library state lives in instance fields: skip the table's indirect call.
+            // SAFETY: the family tag says the live object is an `Instance`.
+            let size = unsafe { object.cast::<Instance>().as_ref() }.size();
+            // SAFETY: `size` is the instance's content size.
+            return Some(unsafe { Fields::at(object, size) });
+        }
         let size = self.content_sizes[family as usize]?;
         // SAFETY: `size` is the registered content-size function of the object's family.
         Some(unsafe { Fields::at(object, size(object)) })

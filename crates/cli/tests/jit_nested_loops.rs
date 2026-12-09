@@ -94,6 +94,29 @@ for (let r = 0; r < 4000; r++) for (const d of docs) n += lex(d);
 console.log(n);
 ";
 
+/// An operator method inlined from the loop calls a method whose `*args` take the operands, and
+/// that method makes a call the trace cannot record (`type(self)(*args)`): the trace ends
+/// before the packing call, which the interpreter makes again (pathlib's `p / 'name'`).
+const PACKED_CALL: &str = "
+class Path:
+    def __init__(self, *parts):
+        self.parts = [part for arg in parts for part in (arg.parts if isinstance(arg, Path) else [arg])]
+    def with_segments(self, *segments):
+        return type(self)(*segments)
+    def __truediv__(self, key):
+        try:
+            return self.with_segments(self, key)
+        except TypeError:
+            return NotImplemented
+def run(n):
+    root = Path('usr', 'lib')
+    total = 0
+    for i in range(n):
+        total += len((root / 'python' / 'x.py').parts)
+    return total
+print(run(4000))
+";
+
 /// A fresh directory for one test's files.
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("x2_jit_nested_loops_{name}_{}", std::process::id()));
@@ -101,10 +124,11 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// Standard output and standard error of `program` run with `args`.
-fn run(name: &str, program: &str, args: &[&str]) -> (String, String) {
-    let dir = scratch(name);
-    let script = dir.join(format!("{name}.js"));
+/// Standard output and standard error of `program`, written to the script `file`, run with
+/// `args`.
+fn run(file: &str, program: &str, args: &[&str]) -> (String, String) {
+    let dir = scratch(file);
+    let script = dir.join(file);
     std::fs::write(&script, program).expect("write the script");
     let output = Command::new(env!("CARGO_BIN_EXE_x2"))
         .args(args)
@@ -126,9 +150,9 @@ fn numbers(stdout: &str) -> Vec<i64> {
 
 #[test]
 fn a_callee_loop_that_returns_from_its_first_pass_stays_in_the_side_trace() {
-    assert_eq!(numbers(&run("blank", BLANK_SCAN, &["--jit=off"]).0), [1_320_000, 0]);
+    assert_eq!(numbers(&run("blank.js", BLANK_SCAN, &["--jit=off"]).0), [1_320_000, 0]);
     for args in [&["--jit=on", "--baseline=off"][..], &["--jit=on"]] {
-        let [total, entries] = numbers(&run("blank", BLANK_SCAN, args).0)[..] else {
+        let [total, entries] = numbers(&run("blank.js", BLANK_SCAN, args).0)[..] else {
             panic!("two numbers")
         };
         assert_eq!(total, 1_320_000, "{args:?}");
@@ -140,9 +164,9 @@ fn a_callee_loop_that_returns_from_its_first_pass_stays_in_the_side_trace() {
 
 #[test]
 fn a_side_trace_inside_inlined_frames_ends_before_a_call_it_cannot_record() {
-    let (off, _) = run("lazy", LAZY_INDEX, &["--jit=off"]);
+    let (off, _) = run("lazy.js", LAZY_INDEX, &["--jit=off"]);
     for args in [&["--jit=on", "--baseline=off", "--jit-dump=trace"][..], &["--jit=on", "--jit-dump=trace"]] {
-        let (stdout, stderr) = run("lazy", LAZY_INDEX, args);
+        let (stdout, stderr) = run("lazy.js", LAZY_INDEX, args);
         assert_eq!(stdout, off, "{args:?}");
         // Before: the side trace of the backtick path was given up (`inner loop`, 6 aborts
         // without the baseline tier).
@@ -151,5 +175,12 @@ fn a_side_trace_inside_inlined_frames_ends_before_a_call_it_cannot_record() {
             .filter(|line| line.starts_with("[jit] abort side trace") && line.contains(": inner loop ("))
             .count();
         assert_eq!(given_up, 0, "side traces aborted at a callee's loop with {args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn a_trace_ending_before_an_inlined_call_keeps_the_arguments_its_binder_packed() {
+    for args in [&["--jit=off"][..], &["--jit=on", "--baseline=off"], &["--jit=on"]] {
+        assert_eq!(numbers(&run("packed.py", PACKED_CALL, args).0), [16_000], "with {args:?}");
     }
 }

@@ -23,16 +23,19 @@ fn accumulate_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> Py
     )
 }
 
-fn accumulate_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let initial = field(rt, this, C);
+pub(super) fn accumulate_step(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
+    let fields = rt.fields(this).expect("itertools instance");
+    let initial = fields.get(C);
     if !initial.is_none() {
-        set(rt, this, B, initial);
-        set(rt, this, C, Value::NONE);
-        return Ok(initial);
+        fields.set(rt, B, initial);
+        fields.set(rt, C, Value::NONE);
+        return Ok(Some(initial));
     }
-    let item = next_raw(rt, field(rt, this, S))?;
-    let total = field(rt, this, B);
-    let function = field(rt, this, A);
+    let Some(item) = step_raw(rt, fields.get(S))? else {
+        return Ok(None);
+    };
+    let total = fields.get(B);
+    let function = fields.get(A);
     let result = if total == Value::MISSING {
         item
     } else if function.is_none() {
@@ -40,8 +43,13 @@ fn accumulate_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
     } else {
         call::call(rt, function, &[total, item], Value::NONE)?
     };
-    set(rt, this, B, result);
-    Ok(result)
+    fields.set(rt, B, result);
+    Ok(Some(result))
+}
+
+fn accumulate_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let step = accumulate_step(rt, this);
+    finish(rt, step)
 }
 
 fn batched_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -107,38 +115,44 @@ fn chain_from_iterable(rt: &mut Rt, class: Value, source: Value) -> PyResult<Val
     construct(rt, class, &[source, Value::NONE])
 }
 
-fn chain_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+pub(super) fn chain_step(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
+    let fields = rt.fields(this).expect("itertools instance");
     loop {
-        let source = field(rt, this, S);
+        let source = fields.get(S);
         if source.is_none() {
-            return Err(stop(rt));
+            return Ok(None);
         }
-        if field(rt, this, A).is_none() {
+        if fields.get(A).is_none() {
             let iterable = match container::next(rt, source) {
                 Ok(Some(value)) => value,
                 Ok(None) => {
-                    set(rt, this, S, Value::NONE);
-                    return Err(stop(rt));
+                    fields.set(rt, S, Value::NONE);
+                    return Ok(None);
                 }
                 Err(error) => {
-                    set(rt, this, S, Value::NONE);
+                    fields.set(rt, S, Value::NONE);
                     return Err(error);
                 }
             };
             let active = match container::iter(rt, iterable) {
                 Ok(value) => value,
                 Err(error) => {
-                    set(rt, this, S, Value::NONE);
+                    fields.set(rt, S, Value::NONE);
                     return Err(error);
                 }
             };
-            set(rt, this, A, active);
+            fields.set(rt, A, active);
         }
-        if let Some(item) = container::next(rt, field(rt, this, A))? {
-            return Ok(item);
+        if let Some(item) = container::next(rt, fields.get(A))? {
+            return Ok(Some(item));
         }
-        set(rt, this, A, Value::NONE);
+        fields.set(rt, A, Value::NONE);
     }
+}
+
+fn chain_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let step = chain_step(rt, this);
+    finish(rt, step)
 }
 
 fn chain_generic(rt: &mut Rt, class: Value, argument: Value) -> PyResult<Value> {
@@ -401,11 +415,11 @@ fn islice_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResu
     )
 }
 
-fn islice_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+pub(super) fn islice_step(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
     let fields = rt.fields(this).expect("itertools instance");
     let source = fields.get(S);
     if source.is_none() {
-        return Err(stop(rt));
+        return Ok(None);
     }
     let index = |value| int::to_i64(value).expect("machine-sized iterator index");
     let end = index(fields.get(B));
@@ -418,10 +432,12 @@ fn islice_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
         loop {
             let skip = count < next;
             if !skip && end != -1 && count >= end {
-                return Err(stop(rt));
+                return Ok(None);
             }
 
-            let item = next_raw(rt, source)?;
+            let Some(item) = step_raw(rt, source)? else {
+                return Ok(None);
+            };
             // Source callbacks can re-enter this islice. Publish each consumed item
             // before advancing again, and only decode a counter again if it changed.
             let fields = rt.fields(this).expect("itertools instance");
@@ -453,13 +469,18 @@ fn islice_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
             if new_next != next {
                 set_index(rt, this, A, new_next)?;
             }
-            return Ok(item);
+            return Ok(Some(item));
         }
     })();
-    if result.is_err() {
+    if !matches!(result, Ok(Some(_))) {
         set(rt, this, S, Value::NONE);
     }
     result
+}
+
+fn islice_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let step = islice_step(rt, this);
+    finish(rt, step)
 }
 
 fn pairwise_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {

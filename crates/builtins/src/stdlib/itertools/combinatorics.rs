@@ -14,10 +14,27 @@ fn get_index(values: Gc<list::List>, index: usize) -> usize {
         as usize
 }
 
-fn put_index(rt: &mut Rt, values: Gc<list::List>, index: usize, value: usize) -> PyResult<()> {
-    let key = integer(rt, index as i64)?;
-    let value = integer(rt, value as i64)?;
-    list::setitem(rt, values, key, value)
+fn put_index(values: Gc<list::List>, index: usize, value: usize) {
+    assert!(index < list::len(values), "index array");
+    let value = Value::int(value as i64).expect("a position is a small integer");
+    // SAFETY: in range (checked); an immediate needs no barrier.
+    unsafe { list::set_item_unwatched(values, index, value) };
+}
+
+/// The result tuple of `length` items picked by `item`; pairs and triples skip the rooted
+/// scratch (the items stay reachable from the pools while the tuple is allocated).
+fn selection(rt: &mut Rt, length: usize, item: impl Fn(usize) -> Value) -> PyResult<Option<Value>> {
+    match length {
+        2 => tuple::from_slice(rt, &[item(0), item(1)]),
+        3 => tuple::from_slice(rt, &[item(0), item(1), item(2)]),
+        _ => try_rooted(rt, length, |rt, values| {
+            for (index, value) in values.cells().iter().enumerate() {
+                value.set(item(index));
+            }
+            tuple::from_slice(rt, values)
+        }),
+    }
+    .map(Some)
 }
 
 enum CombinationKind {
@@ -74,15 +91,16 @@ fn cwr_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<
     combination_new(rt, class, args, names, CombinationKind::Replacement)
 }
 
-fn combination_next(rt: &mut Rt, this: Value, kind: CombinationKind) -> PyResult<Value> {
-    if field(rt, this, D) == Value::TRUE {
-        return Err(stop(rt));
+fn combination_step(rt: &mut Rt, this: Value, kind: CombinationKind) -> PyResult<Option<Value>> {
+    let fields = rt.fields(this).expect("itertools instance");
+    if fields.get(D) == Value::TRUE {
+        return Ok(None);
     }
-    let pool = as_tuple(field(rt, this, S));
-    let positions = as_list(field(rt, this, A));
-    let length = index_field(rt, this, B) as usize;
+    let pool = as_tuple(fields.get(S));
+    let positions = as_list(fields.get(A));
+    let length = int::to_i64(fields.get(B)).expect("machine-sized iterator index") as usize;
     let size = tuple::len(pool);
-    if field(rt, this, C) == Value::TRUE {
+    if fields.get(C) == Value::TRUE {
         let pivot = (0..length).rev().find(|&index| {
             let maximum = match kind {
                 CombinationKind::Distinct => index + size - length,
@@ -91,8 +109,8 @@ fn combination_next(rt: &mut Rt, this: Value, kind: CombinationKind) -> PyResult
             get_index(positions, index) != maximum
         });
         let Some(pivot) = pivot else {
-            set(rt, this, D, Value::TRUE);
-            return Err(stop(rt));
+            fields.set(rt, D, Value::TRUE);
+            return Ok(None);
         };
         let next = get_index(positions, pivot) + 1;
         for index in pivot..length {
@@ -100,24 +118,29 @@ fn combination_next(rt: &mut Rt, this: Value, kind: CombinationKind) -> PyResult
                 CombinationKind::Distinct => next + index - pivot,
                 CombinationKind::Replacement => next,
             };
-            put_index(rt, positions, index, value)?;
+            put_index(positions, index, value);
         }
     }
-    set(rt, this, C, Value::TRUE);
-    try_rooted(rt, length, |rt, values| {
-        for (index, value) in values.cells().iter().enumerate() {
-            value.set(tuple::item(pool, get_index(positions, index)));
-        }
-        tuple::from_slice(rt, values)
-    })
+    fields.set(rt, C, Value::TRUE);
+    selection(rt, length, |index| tuple::item(pool, get_index(positions, index)))
+}
+
+pub(super) fn combinations_step(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
+    combination_step(rt, this, CombinationKind::Distinct)
+}
+
+pub(super) fn cwr_step(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
+    combination_step(rt, this, CombinationKind::Replacement)
 }
 
 fn combinations_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    combination_next(rt, this, CombinationKind::Distinct)
+    let step = combinations_step(rt, this);
+    finish(rt, step)
 }
 
 fn cwr_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    combination_next(rt, this, CombinationKind::Replacement)
+    let step = cwr_step(rt, this);
+    finish(rt, step)
 }
 
 fn permutations_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -148,49 +171,50 @@ fn permutations_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> 
 }
 
 fn permutations_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    if field(rt, this, E) == Value::TRUE {
-        return Err(stop(rt));
+    let step = permutations_step(rt, this);
+    finish(rt, step)
+}
+
+pub(super) fn permutations_step(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
+    let fields = rt.fields(this).expect("itertools instance");
+    if fields.get(E) == Value::TRUE {
+        return Ok(None);
     }
-    let pool = as_tuple(field(rt, this, S));
-    let positions = as_list(field(rt, this, A));
-    let cycles = as_list(field(rt, this, B));
+    let pool = as_tuple(fields.get(S));
+    let positions = as_list(fields.get(A));
+    let cycles = as_list(fields.get(B));
     let size = tuple::len(pool);
-    let length = index_field(rt, this, C) as usize;
-    if field(rt, this, D) == Value::TRUE {
+    let length = int::to_i64(fields.get(C)).expect("machine-sized iterator index") as usize;
+    if fields.get(D) == Value::TRUE {
         let mut advanced = false;
         for index in (0..length).rev() {
             let cycle = get_index(cycles, index) - 1;
-            put_index(rt, cycles, index, cycle)?;
+            put_index(cycles, index, cycle);
             if cycle == 0 {
                 let first = get_index(positions, index);
                 for next in index..size - 1 {
                     let value = get_index(positions, next + 1);
-                    put_index(rt, positions, next, value)?;
+                    put_index(positions, next, value);
                 }
-                put_index(rt, positions, size - 1, first)?;
-                put_index(rt, cycles, index, size - index)?;
+                put_index(positions, size - 1, first);
+                put_index(cycles, index, size - index);
             } else {
                 let other = size - cycle;
                 let left = get_index(positions, index);
                 let right = get_index(positions, other);
-                put_index(rt, positions, index, right)?;
-                put_index(rt, positions, other, left)?;
+                put_index(positions, index, right);
+                put_index(positions, other, left);
                 advanced = true;
                 break;
             }
         }
         if !advanced {
-            set(rt, this, E, Value::TRUE);
-            return Err(stop(rt));
+            fields.set(rt, E, Value::TRUE);
+            return Ok(None);
         }
     }
-    set(rt, this, D, Value::TRUE);
-    try_rooted(rt, length, |rt, values| {
-        for (index, value) in values.cells().iter().enumerate() {
-            value.set(tuple::item(pool, get_index(positions, index)));
-        }
-        tuple::from_slice(rt, values)
-    })
+    fields.set(rt, D, Value::TRUE);
+    selection(rt, length, |index| tuple::item(pool, get_index(positions, index)))
 }
 
 fn product_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -227,40 +251,42 @@ fn product_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyRes
 }
 
 fn product_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    if field(rt, this, C) == Value::TRUE {
-        return Err(stop(rt));
+    let step = product_step(rt, this);
+    finish(rt, step)
+}
+
+pub(super) fn product_step(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
+    let fields = rt.fields(this).expect("itertools instance");
+    if fields.get(C) == Value::TRUE {
+        return Ok(None);
     }
-    let pools = as_tuple(field(rt, this, S));
-    let positions = as_list(field(rt, this, A));
+    let pools = as_tuple(fields.get(S));
+    let positions = as_list(fields.get(A));
     let length = tuple::len(pools);
-    if field(rt, this, B) == Value::TRUE {
+    if fields.get(B) == Value::TRUE {
         let mut advanced = false;
         for index in (0..length).rev() {
             let next = get_index(positions, index) + 1;
             let pool = as_tuple(tuple::item(pools, index));
             if next == tuple::len(pool) {
-                put_index(rt, positions, index, 0)?;
+                put_index(positions, index, 0);
             } else {
-                put_index(rt, positions, index, next)?;
+                put_index(positions, index, next);
                 advanced = true;
                 break;
             }
         }
         if !advanced {
-            set(rt, this, C, Value::TRUE);
-            return Err(stop(rt));
+            fields.set(rt, C, Value::TRUE);
+            return Ok(None);
         }
     } else if (0..length).any(|index| tuple::len(as_tuple(tuple::item(pools, index))) == 0) {
-        set(rt, this, C, Value::TRUE);
-        return Err(stop(rt));
+        fields.set(rt, C, Value::TRUE);
+        return Ok(None);
     }
-    set(rt, this, B, Value::TRUE);
-    try_rooted(rt, length, |rt, values| {
-        for (index, value) in values.cells().iter().enumerate() {
-            let pool = as_tuple(tuple::item(pools, index));
-            value.set(tuple::item(pool, get_index(positions, index)));
-        }
-        tuple::from_slice(rt, values)
+    fields.set(rt, B, Value::TRUE);
+    selection(rt, length, |index| {
+        tuple::item(as_tuple(tuple::item(pools, index)), get_index(positions, index))
     })
 }
 

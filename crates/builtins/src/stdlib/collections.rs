@@ -3,7 +3,7 @@
 
 use abi::Value;
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, attribute, call,
+    BuiltinType, Exc, Fields, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, attribute, call,
     container, dict, instance, int, intern, number, tuple,
 };
 use vm::{TypeKey, VmThread};
@@ -71,16 +71,17 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     Ok(module)
 }
 
+/// The native fields of `this`, found once by an operation that uses several.
+fn fields(rt: &Rt, this: Value) -> Fields {
+    rt.fields(this).expect("native collections fields")
+}
+
 fn field(rt: &Rt, this: Value, index: usize) -> Value {
-    rt.fields(this)
-        .expect("native collections fields")
-        .get(index)
+    fields(rt, this).get(index)
 }
 
 fn set(rt: &Rt, this: Value, index: usize, value: Value) {
-    rt.fields(this)
-        .expect("native collections fields")
-        .set(rt, index, value);
+    fields(rt, this).set(rt, index, value);
 }
 
 fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {

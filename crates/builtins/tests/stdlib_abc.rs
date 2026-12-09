@@ -194,6 +194,54 @@ except ValueError as error:
     assert str(error) == 'boom'
 else:
     raise AssertionError('__class__ errors other than AttributeError propagate')
+class Repeated(abc.ABC): pass
+class Derived(Repeated): pass
+class Registered: pass
+class Other: pass
+Repeated.register(Registered)
+for _ in range(3):
+    assert isinstance(Derived(), Repeated) and issubclass(Derived, Repeated), 'repeated positive answer'
+    assert isinstance(Registered(), Repeated) and issubclass(Registered, Repeated), 'repeated registry answer'
+    assert not isinstance(Other(), Repeated) and not issubclass(Other, Repeated), 'repeated negative answer'
+Repeated.register(Other)
+assert isinstance(Other(), Repeated) and issubclass(Other, Repeated), 'registration invalidates a repeated negative answer'
+Repeated._abc_registry_clear()
+Repeated._abc_caches_clear()
+assert not isinstance(Registered(), Repeated) and not isinstance(Other(), Repeated), 'cleared registry'
+assert isinstance(Derived(), Repeated), 'cleared caches refill'
+many = [type(f'Many{index}', (Repeated,) if index % 2 else (), {}) for index in range(40)]
+for _ in range(3):
+    assert [isinstance(cls(), Repeated) for cls in many] == [bool(index % 2) for index in range(40)], 'more classes than recent slots'
+asked = []
+class Hooked(abc.ABC): pass
+Hooked.register(Registered)
+assert isinstance(Registered(), Hooked) and isinstance(Registered(), Hooked)
+Hooked.__subclasshook__ = classmethod(lambda cls, subclass: asked.append(subclass) or False)
+assert not isinstance(Registered(), Hooked) and asked == [Registered], 'a hook added later is asked before the registry'
+del Hooked.__subclasshook__
+assert not isinstance(Registered(), Hooked), 'the negative answer of a removed hook stays cached'
+native = abc._abc_instancecheck
+abc._abc_instancecheck = lambda cls, instance: False
+try:
+    assert not isinstance(Derived(), Repeated), 'ABCMeta.__instancecheck__ calls the module global'
+finally:
+    abc._abc_instancecheck = native
+assert isinstance(Derived(), Repeated)
+checked = []
+method = abc.ABCMeta.__instancecheck__
+abc.ABCMeta.__instancecheck__ = lambda cls, instance: checked.append(cls) or method(cls, instance)
+try:
+    assert isinstance(Derived(), Repeated) and checked == [Repeated], 'a replaced __instancecheck__ runs'
+finally:
+    abc.ABCMeta.__instancecheck__ = method
+import sys
+frames = []
+sys.settrace(lambda frame, event, arg: frames.append(frame.f_code.co_name))
+try:
+    isinstance(Derived(), Repeated)
+finally:
+    sys.settrace(None)
+assert '__instancecheck__' in frames, 'a trace function sees the check frame'
 ";
 
 // Per-target budget by design: two Match interpreters, no driver/reentry matrix.

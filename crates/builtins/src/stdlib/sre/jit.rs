@@ -11,10 +11,10 @@ use objects::PyResult;
 use regex::charset::{CaseFold, CharSet, MAX_CODEPOINT};
 use regex::hir::{Assertion, Atom, Dialect, Expr, Hir, UNSET};
 use regex::input::Input;
-use regex::{CompiledRegex, ExecStop, MatchOptions, MatchResult};
+use regex::{CompiledRegex, ExecStop, MatchOptions, SlotStop};
 use vm::VmThread;
 
-use super::engine::{Hit, Mode};
+use super::engine::{Hit, INLINE_GROUPS, Marks, Mode};
 use super::{Code, Subject};
 
 /// Translates a validated SRE bytecode stream into a [`CompiledRegex`], or `None` if it
@@ -41,7 +41,8 @@ pub(super) fn compile_sre(code: Code<'_>, groups: usize) -> Option<CompiledRegex
     Some(compiled)
 }
 
-/// Executes a JIT-compiled SRE pattern with cooperative VM polling.
+/// Executes a JIT-compiled SRE pattern with cooperative VM polling: whether it matched, with
+/// the match in `hit`.
 ///
 /// Traced calls and mutable exports use a bounded attempt without callbacks. An exhausted
 /// budget returns `None` so the ordinary engine can materialize frames or reborrow the export.
@@ -59,8 +60,14 @@ pub(super) fn run_jit(
     mode: Mode,
     must_advance: bool,
     traced: bool,
-) -> Option<PyResult<Option<Hit>>> {
-    if !traced && let Err(raised) = vm.service_poll() {
+    hit: &mut Hit,
+) -> Option<PyResult<bool>> {
+    // A call checks for pending work (a signal, a hand-off of the GIL) before it matches;
+    // the match itself polls on a budget of steps.
+    if !traced
+        && vm.rt.thread().pending_poll() != 0
+        && let Err(raised) = vm.service_poll()
+    {
         return Some(Err(raised));
     }
     let opts = MatchOptions {
@@ -69,16 +76,6 @@ pub(super) fn run_jit(
         must_advance,
         budget: None,
     };
-    let bounded = |input| {
-        // The same prefilter and bounded native slice as an ordinary match. Refuse
-        // the first poll instead of running Python with trace state or an export borrowed.
-        match compiled.exec_with_poll(input, start, end, opts, 4096, || Err(())) {
-            ExecStop::Matched(res) => Some(Ok(Some(hit_from_result(res, groups)))),
-            ExecStop::NoMatch => Some(Ok(None)),
-            ExecStop::Budget { .. } | ExecStop::PollError(()) => None,
-        }
-    };
-
     // Only rooted immutable str/bytes storage can stay borrowed across VM polls.
     let input = match subject {
         Subject::Text(s) => {
@@ -91,38 +88,100 @@ pub(super) fn run_jit(
             }
         }
         Subject::Bytes(b) => Input::Latin1(objects::bytes::as_bytes(b)),
-        Subject::Export(_) => return bounded(Input::Latin1(subject.narrow(&vm.rt)?)),
+        Subject::Export(_) => {
+            let input = Input::Latin1(subject.narrow(&vm.rt)?);
+            return bounded(compiled, input, start, end, groups, opts, hit);
+        }
     };
     if traced {
-        return bounded(input);
+        return bounded(compiled, input, start, end, groups, opts, hit);
     }
-    match compiled.exec_with_poll(input, start, end, opts, 4096, || vm.service_poll()) {
-        ExecStop::Matched(res) => Some(Ok(Some(hit_from_result(res, groups)))),
-        ExecStop::NoMatch => Some(Ok(None)),
-        ExecStop::Budget { .. } => None,
-        ExecStop::PollError(err) => Some(Err(err)),
+    match search(compiled, input, start, end, groups, opts, || vm.service_poll(), hit) {
+        Search::Hit => Some(Ok(true)),
+        Search::Miss => Some(Ok(false)),
+        Search::Budget => None,
+        Search::Stopped(raised) => Some(Err(raised)),
     }
 }
 
-fn hit_from_result(res: MatchResult, groups: usize) -> Hit {
-    let mut marks = if groups == 0 {
-        Vec::new()
-    } else {
-        let mut v = Vec::with_capacity(groups * 2);
-        for g in 1..=groups {
-            let s = res.captures.get(g * 2).copied().unwrap_or(UNSET);
-            let e = res.captures.get(g * 2 + 1).copied().unwrap_or(UNSET);
-            v.push((s != UNSET).then_some(s));
-            v.push((e != UNSET).then_some(e));
+/// The same prefilter and bounded native slice as an ordinary match, refusing the first poll
+/// instead of running Python with trace state or an export borrowed.
+fn bounded(
+    compiled: &CompiledRegex,
+    input: Input<'_>,
+    start: usize,
+    end: usize,
+    groups: usize,
+    opts: MatchOptions,
+    hit: &mut Hit,
+) -> Option<PyResult<bool>> {
+    match search(compiled, input, start, end, groups, opts, || Err(()), hit) {
+        Search::Hit => Some(Ok(true)),
+        Search::Miss => Some(Ok(false)),
+        Search::Budget | Search::Stopped(()) => None,
+    }
+}
+
+/// How one polled search of the compiled tier ended.
+enum Search<E> {
+    /// It matched, and the caller's hit holds the match.
+    Hit,
+    Miss,
+    /// The interpreter's budget ran out: the caller's own tier answers.
+    Budget,
+    /// The poll refused or raised.
+    Stopped(E),
+}
+
+/// Searches with a poll every 4096 steps. The captures of up to [`INLINE_GROUPS`] groups go
+/// from registers on the native stack straight into `hit`, with no allocation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one search's whole context and its result"
+)]
+#[inline(always)]
+fn search<E>(
+    compiled: &CompiledRegex,
+    input: Input<'_>,
+    start: usize,
+    end: usize,
+    groups: usize,
+    opts: MatchOptions,
+    poll: impl FnMut() -> Result<(), E>,
+    hit: &mut Hit,
+) -> Search<E> {
+    const POLL_STEPS: u32 = 4096;
+    if groups <= INLINE_GROUPS && groups + 1 == compiled.captures_len() {
+        let mut registers = [UNSET; 2 * (INLINE_GROUPS + 1)];
+        return match compiled.exec_with_poll_in(input, start, end, opts, POLL_STEPS, poll, &mut registers) {
+            SlotStop::Matched { lastindex } => {
+                *hit = Hit {
+                    start: registers[0],
+                    end: registers[1],
+                    marks: Marks::inline(groups, core::array::from_fn(|index| registers[index + 2])),
+                    lastindex,
+                };
+                Search::Hit
+            }
+            SlotStop::NoMatch => Search::Miss,
+            SlotStop::Budget => Search::Budget,
+            SlotStop::PollError(error) => Search::Stopped(error),
+        };
+    }
+    match compiled.exec_with_poll(input, start, end, opts, POLL_STEPS, poll) {
+        ExecStop::Matched(matched) => {
+            *hit = Hit {
+                start: matched.start,
+                end: matched.end,
+                marks: Marks::from_registers(matched.captures.get(2..).unwrap_or(&[]), groups),
+                lastindex: matched.lastindex,
+            };
+            regex::recycle_captures(matched.captures);
+            Search::Hit
         }
-        v
-    };
-    marks.truncate(groups * 2);
-    Hit {
-        start: res.start,
-        end: res.end,
-        marks,
-        lastindex: res.lastindex,
+        ExecStop::NoMatch => Search::Miss,
+        ExecStop::Budget { .. } => Search::Budget,
+        ExecStop::PollError(error) => Search::Stopped(error),
     }
 }
 

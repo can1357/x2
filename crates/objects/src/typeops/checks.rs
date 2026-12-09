@@ -2,6 +2,8 @@
 //! with `__instancecheck__`/`__subclasscheck__` overrides on metaclasses and the abstract
 //! protocol (`__class__`, `__bases__`) for class-like objects that are not types.
 
+use std::sync::OnceLock;
+
 use abi::{Kind, Value};
 
 use crate::attribute;
@@ -17,6 +19,24 @@ use crate::slots;
 use crate::string::Str;
 use crate::tuple::{self, Tuple};
 use crate::typeobj::{Type, TypeFlags};
+
+/// A metaclass's remembered answers, `(rt, subclass, cls, instance)`: what
+/// `cls.__subclasscheck__(subclass)` returns (`instance` false), or what
+/// `cls.__instancecheck__` returns for an object whose type and `__class__` are both
+/// `subclass` (`instance` true), when the method is known to answer from a cache without
+/// running anything a program can observe; `None` when the method must run. Changes nothing.
+pub type CachedCheck = fn(&mut Rt, Gc<Type>, Gc<Type>, bool) -> PyResult<Option<bool>>;
+
+/// The registered [`CachedCheck`].
+static CACHED_CHECK: OnceLock<CachedCheck> = OnceLock::new();
+
+/// Registers the [`CachedCheck`] [`isinstance`] and [`issubclass`] ask before they call an
+/// overridden `__instancecheck__` or `__subclasscheck__` (`_abc` installs `ABCMeta`'s). It
+/// finds its state through the runtime it is given, so one function serves every interpreter.
+pub fn set_cached_check(check: CachedCheck) {
+    // A second registration (another interpreter's `_abc`) registers the same function.
+    let _ = CACHED_CHECK.set(check);
+}
 
 /// `isinstance(instance, cls)`; `cls` may be a class, a class-like object or a tuple of
 /// them (nested).
@@ -36,6 +56,13 @@ pub fn isinstance(rt: &mut Rt, instance: Value, cls: Value) -> PyResult<bool> {
             }
         }
         return Ok(false);
+    }
+    if let Some(check) = CACHED_CHECK.get()
+        && let Some(class) = Gc::<Type>::downcast(cls)
+        && let Some(found) = check(rt, instance_type, class, true)?
+        && (instance.kind() != Kind::Obj || plain_class_attribute(rt, instance_type))
+    {
+        return Ok(found);
     }
     if let Some(checker) = slots::lookup_special(rt, cls, Name::InstanceCheck)? {
         rt.check_native_stack(" in __instancecheck__")?;
@@ -115,6 +142,12 @@ pub fn issubclass(rt: &mut Rt, derived: Value, cls: Value) -> PyResult<bool> {
             }
         }
         return Ok(false);
+    }
+    if let Some(check) = CACHED_CHECK.get()
+        && let (Some(subclass), Some(class)) = (Gc::<Type>::downcast(derived), Gc::<Type>::downcast(cls))
+        && let Some(found) = check(rt, subclass, class, false)?
+    {
+        return Ok(found);
     }
     if let Some(checker) = slots::lookup_special(rt, cls, Name::SubclassCheck)? {
         rt.check_native_stack(" in __subclasscheck__")?;

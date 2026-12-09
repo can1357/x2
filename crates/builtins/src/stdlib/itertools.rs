@@ -8,7 +8,8 @@ use objects::runtime::try_rooted;
 use objects::tuple::{self, Tuple};
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
-    BinOp, BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, RichOp, Rt, Slot,
+    BinOp, BuiltinType, ErrArg, Exc, Gc, IterNextFn, MethodDef, NativeFn, PyResult, Raised, RichOp,
+    Rt, Slot,
     Type, TypeFlags, call, compare, container, instance, int, list, mro, number, repr, string,
 };
 use vm::{TypeKey, VmThread};
@@ -52,30 +53,33 @@ const E: usize = 5;
 /// Creates the fully populated native `itertools` module.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     let module = crate::module::new(vm, "itertools")?;
-    for (key, name, fields, methods) in [
-        (&ACCUMULATE_TYPE, "accumulate", 4, ACCUMULATE_METHODS),
-        (&BATCHED_TYPE, "batched", 3, BATCHED_METHODS),
-        (&CHAIN_TYPE, "chain", 2, CHAIN_METHODS),
-        (&COMBINATIONS_TYPE, "combinations", 5, COMBINATIONS_METHODS),
-        (&CWR_TYPE, "combinations_with_replacement", 5, CWR_METHODS),
-        (&COMPRESS_TYPE, "compress", 2, COMPRESS_METHODS),
-        (&COUNT_TYPE, "count", 3, COUNT_METHODS),
-        (&CYCLE_TYPE, "cycle", 3, CYCLE_METHODS),
-        (&DROPWHILE_TYPE, "dropwhile", 3, DROPWHILE_METHODS),
-        (&FILTERFALSE_TYPE, "filterfalse", 2, FILTERFALSE_METHODS),
-        (&GROUPBY_TYPE, "groupby", 6, GROUPBY_METHODS),
-        (&GROUPER_TYPE, "_grouper", 2, GROUPER_METHODS),
-        (&ISLICE_TYPE, "islice", 5, ISLICE_METHODS),
-        (&PAIRWISE_TYPE, "pairwise", 2, PAIRWISE_METHODS),
-        (&PERMUTATIONS_TYPE, "permutations", 6, PERMUTATIONS_METHODS),
-        (&PRODUCT_TYPE, "product", 4, PRODUCT_METHODS),
-        (&REPEAT_TYPE, "repeat", 2, REPEAT_METHODS),
-        (&STARMAP_TYPE, "starmap", 2, STARMAP_METHODS),
-        (&TAKEWHILE_TYPE, "takewhile", 3, TAKEWHILE_METHODS),
-        (&TEE_TYPE, "_tee", 2, TEE_METHODS),
-        (&TEE_DATA_TYPE, "_tee_dataobject", 4, TEE_DATA_METHODS),
-        (&ZIP_LONGEST_TYPE, "zip_longest", 3, ZIP_LONGEST_METHODS),
-    ] {
+    // The last column is the exact type's native step ([`Type::iternext`]): `for` loops and
+    // native consumers call it without a `__next__` lookup or a `StopIteration` at the end.
+    let steps: [(_, _, _, _, Option<IterNextFn>); 22] = [
+        (&ACCUMULATE_TYPE, "accumulate", 4, ACCUMULATE_METHODS, Some(accumulate_step)),
+        (&BATCHED_TYPE, "batched", 3, BATCHED_METHODS, None),
+        (&CHAIN_TYPE, "chain", 2, CHAIN_METHODS, Some(chain_step)),
+        (&COMBINATIONS_TYPE, "combinations", 5, COMBINATIONS_METHODS, Some(combinations_step)),
+        (&CWR_TYPE, "combinations_with_replacement", 5, CWR_METHODS, Some(cwr_step)),
+        (&COMPRESS_TYPE, "compress", 2, COMPRESS_METHODS, None),
+        (&COUNT_TYPE, "count", 3, COUNT_METHODS, None),
+        (&CYCLE_TYPE, "cycle", 3, CYCLE_METHODS, None),
+        (&DROPWHILE_TYPE, "dropwhile", 3, DROPWHILE_METHODS, None),
+        (&FILTERFALSE_TYPE, "filterfalse", 2, FILTERFALSE_METHODS, None),
+        (&GROUPBY_TYPE, "groupby", 6, GROUPBY_METHODS, None),
+        (&GROUPER_TYPE, "_grouper", 2, GROUPER_METHODS, None),
+        (&ISLICE_TYPE, "islice", 5, ISLICE_METHODS, Some(islice_step)),
+        (&PAIRWISE_TYPE, "pairwise", 2, PAIRWISE_METHODS, None),
+        (&PERMUTATIONS_TYPE, "permutations", 6, PERMUTATIONS_METHODS, Some(permutations_step)),
+        (&PRODUCT_TYPE, "product", 4, PRODUCT_METHODS, Some(product_step)),
+        (&REPEAT_TYPE, "repeat", 2, REPEAT_METHODS, Some(repeat_step)),
+        (&STARMAP_TYPE, "starmap", 2, STARMAP_METHODS, None),
+        (&TAKEWHILE_TYPE, "takewhile", 3, TAKEWHILE_METHODS, None),
+        (&TEE_TYPE, "_tee", 2, TEE_METHODS, None),
+        (&TEE_DATA_TYPE, "_tee_dataobject", 4, TEE_DATA_METHODS, None),
+        (&ZIP_LONGEST_TYPE, "zip_longest", 3, ZIP_LONGEST_METHODS, None),
+    ];
+    for (key, name, fields, methods, step) in steps {
         let flags = if core::ptr::eq(key, &TEE_TYPE) {
             TypeFlags::SUPPORTS_WEAKREF
         } else if core::ptr::eq(key, &TEE_DATA_TYPE) || core::ptr::eq(key, &GROUPER_TYPE) {
@@ -95,9 +99,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
             },
             &[],
         )?;
-        if core::ptr::eq(key, &REPEAT_TYPE) {
-            ty.iternext.set(Some(repeat_step));
-        }
+        ty.iternext.set(step);
         vm.register_type(key, ty);
         crate::module::add(vm, module, name, ty.value(&vm.rt))?;
     }
@@ -107,10 +109,12 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     Ok(module)
 }
 
+#[inline]
 fn field(rt: &Rt, this: Value, index: usize) -> Value {
     rt.fields(this).expect("itertools instance").get(index)
 }
 
+#[inline]
 fn set(rt: &Rt, this: Value, index: usize, value: Value) {
     rt.fields(this)
         .expect("itertools instance")
@@ -152,6 +156,20 @@ fn next_raw(rt: &mut Rt, source: Value) -> PyResult<Value> {
         .slot(Slot::Next)
         .expect("validated iterator");
     call::call_method_value(rt, method, source, &[], Value::NONE)
+}
+
+/// The next item of `source`, `Ok(None)` at its end: a builtin or native iterator's end
+/// raises nothing, any other keeps its `StopIteration` and arguments as the error.
+fn step_raw(rt: &mut Rt, source: Value) -> PyResult<Option<Value>> {
+    match container::next_builtin(rt, source) {
+        Some(result) => result,
+        None => next_raw(rt, source).map(Some),
+    }
+}
+
+/// `__next__` over a native step: its end raises a plain `StopIteration`.
+fn finish(rt: &mut Rt, step: PyResult<Option<Value>>) -> PyResult<Value> {
+    step?.ok_or_else(|| stop(rt))
 }
 
 const fn iterator_self(_rt: &mut Rt, this: Value) -> PyResult<Value> {
