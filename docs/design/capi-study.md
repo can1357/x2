@@ -790,7 +790,7 @@ numpy build helpers).
 
 | Missing | Needed for numpy path? |
 |---|---|
-| OS threads (`start_new_thread` raises) | No for build (meson on host; mesonpy/installer don't start threads) and import. numpy tests using `threading.Thread` (`run_threaded`, thread-safety tests) fail → list in `docs/numpy-status.md`. pytest/hypothesis only use `threading.local`/locks [I]. |
+| OS threads (`start_new_thread` raises) | No for build (meson on host; mesonpy/installer don't start threads) and import. numpy tests using `threading.Thread` (`run_threaded`, thread-safety tests) fail. pytest/hypothesis only use `threading.local`/locks [I]. |
 | `_ctypes` | No: numpy imports it inside `try` (`_core/_internal.py`, `ctypeslib`); ctypes tests skip. Pillow's macOS wheel tagging needed `--plat-name` because of it (dq). |
 | `_ssl` | No: downloads by host python. |
 | `_bz2`, `_lzma`, `_sqlite3` | No (`lib/_datasource` imports bz2/lzma lazily; hypothesis uses a directory database). |
@@ -938,7 +938,7 @@ datetime.
   dtype conversion incl. float64/complex128/str_/bytes_ scalars, datetime64 ↔ datetime, linalg,
   random, printing) vs CPython 3.15 + the PyPI wheel; `numpy.test()` subsets `_core`, `lib`,
   `linalg`, `random`, `fft` (dq: test_multiarray, test_umath, test_numeric, test_linalg,
-  test_random), failures listed in `docs/numpy-status.md`. Expected classes: resize refcheck,
+  test_random). Expected failure classes: resize refcheck,
   threads, ctypes, tracemalloc domain tests, `__del__` timing, identity of crossed floats.
 
 ### 5.5 Milestones and gates [I]
@@ -948,7 +948,7 @@ datetime.
 | M1 | mirror core, alloc, types (static + spec), forward/reverse slots for number/sequence/mapping/repr/hash/iter, descriptors, errors, getargs/buildvalue, module init (single, multi, PEP 793), dynload, `_sysconfigdata`, exports | `capi/tests` suite (≥ 40 cases: function of each `METH_*`, a static and a heap type with slots, subclasses both ways, exceptions, capsule, module state) identical to CPython; green under `--gc-stress`/`--gc-verify`; `nm` export check; gates 0–10 unaffected (= `cargo x gate 11`) |
 | M2 | Cython limited-mode needs (heap types from metaclass, module state, `PyCode`/traceback via Python API, vectorcall, `PyUnicode_*`), `PyCMethod`, `PyFrozenDict` | Cython hello-world + 10 Cython test modules match CPython; `numpy.random`'s `.pyx` files compile and import standalone |
 | M3 | numpy build (`tools/build_numpy.sh`), C float/complex/str/bytes subclasses, dual inheritance best-base rule, buffers, `PyTraceMalloc_Track` accounting, `_datetime` from CPython C, numpy accommodations of §1.7 | `import numpy` works; `tests/numpy/smoke.py` output identical to CPython 3.15 + PyPI wheel; no crash under `--gc-verify` on the smoke test |
-| M4 | numpy test subsets | `_core`, `lib`, `linalg`, `random`, `fft` run to completion; pass rate ≥ 99% on test_multiarray/test_umath/test_numeric/test_linalg/test_random (dq reached 99.99–100%); every failure explained in `docs/numpy-status.md` (= `cargo x gate 12`) |
+| M4 | numpy test subsets | `_core`, `lib`, `linalg`, `random`, `fft` run to completion; pass rate ≥ 99% on test_multiarray/test_umath/test_numeric/test_linalg/test_random (dq reached 99.99–100%); the `gate12.txt` subsets match CPython (`cargo x gate 12`) |
 | M5 | Tier B: stable-ABI completeness (`Misc/stable_abi.toml`), `abi3`/`abi3t` suffixes and `Py_mod_abi` check, opaque `PyObject` (`_Py_OPAQUE_PYOBJECT`) path, pip/venv with the `packaging.tags` patch | 13-wheel smoke suite (dq `tests/py/abi3/run.sh` list) identical to CPython; `_testlimitedcapi` subset |
 
 ---

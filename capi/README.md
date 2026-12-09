@@ -100,8 +100,8 @@ without Cython they are reported as skipped (`--no-cython` skips them explicitly
 ## numpy
 
 `tools/build_numpy.sh [X2 [WORKDIR]]` builds numpy from source against `include/` and compares
-`tests/numpy/smoke.py` under x2 with the host Python and the PyPI wheel; the running log of what
-builds, imports and runs is `docs/numpy-status.md`.
+`tests/numpy/smoke.py` under x2 with the host Python and the PyPI wheel. `tests/numpy/gate12.txt`
+lists the numpy test modules that must pass as under CPython (`cargo x gate 12`).
 
 ## Symbol export
 

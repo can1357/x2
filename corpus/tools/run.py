@@ -13,7 +13,7 @@ A test passes when stdout bytes, exit status and uncaught exception type all
 equal its ``.out`` file. ``# xfail:`` tests may fail; one that passes is an
 unexpected XPASS. ``--strict`` (used by gates, implied by ``--impl oracle``)
 treats xfail headers as absent. The last line printed is
-``corpus-summary <json>`` for docs/STATUS.md; the same summary, with the date,
+``corpus-summary <json>``; the same summary, with the date,
 commit and whether whole tiers ran (``whole_tiers``: only tier targets, no
 ``--features``), is appended to ``corpus/summaries.jsonl``, which ``cargo x status``
 reads (``--no-record`` skips that). Exit 1 on any unexpected result,

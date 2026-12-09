@@ -30,7 +30,7 @@ const USAGE: &str = "usage: cargo x <command> [args]
   t0 [kind ...]                   front-end dumps (tokens, ast, ast-pos, sym) against the oracle
   bless [tier|path ...]           lint, run three times under the oracle, write the .out files
   lint [tier|path ...]            lint program tests
-  status [--check]                rewrite docs/STATUS.md's pass-count table and benchmark line from
+  status                          print the pass-count table and benchmark line from
                                   corpus/summaries.jsonl and bench/history.jsonl
   vectors                         regenerate corpus/vectors/out/*.jsonl with the oracle
   import-probe [flags]            import every top-level stdlib module in x2; fails on any failure

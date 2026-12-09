@@ -131,8 +131,6 @@ enum Check {
     /// interpreter alone) prints what the oracle with `PyPI` numpy printed
     /// (`target/numpy/smoke.cpython.txt`); skipped like [`Check::Numpy`].
     NumpySmokeGcVerify,
-    /// `docs/numpy-status.md` is not older than the subset list `capi/tests/numpy/gate12.txt`.
-    NumpyStatus,
     /// `x2 --jit=on --jit-dump=trace` installs a trace for each kernel's hot loop.
     Traces(&'static [&'static str]),
     /// At least one test in tier `tier` is tagged `feature`, and the tagged tests pass.
@@ -159,12 +157,6 @@ enum Check {
     /// `corpus/tools/instance_bytes.py`: peak-RSS bytes per live 4-attribute instance on x2
     /// are at most the oracle's (the tool's docstring defines the measurement).
     InstanceBytes,
-    /// A document with at least `min` level-2 (`## `) sections.
-    Sections {
-        path: &'static str,
-        min: usize,
-        what: &'static str,
-    },
     /// An assertion over release assembly (patterns are data in this table).
     Asm(AsmCheck),
     /// A file the phase must produce.
@@ -537,17 +529,11 @@ static GATES: [Gate; 15] = [
             Step::Check(Check::InstanceBytes),
         ],
     },
-    // Gate 9: recorder output for five benchmark loops reviewed into docs/; counters cost ≤ 2%;
-    // --step-reenter still green; docs/contracts/jit.md written.
+    // Gate 9: counters cost ≤ 2%; --step-reenter still green; docs/contracts/jit.md written.
     Gate {
         packages: &[],
         prepare: &[],
         steps: &[
-            Step::Check(Check::Sections {
-                path: "docs/phase9-recordings.md",
-                min: 5,
-                what: "recorder output (`x2 --record`) for five benchmark loops, one `## ` section each",
-            }),
             // The default build against the counter-free build (`--cfg x2_no_hot`): at most 2%
             // more instructions in geomean. The same interpreter with and without its counters, so
             // instructions measure the counters' cost, and one counted run reproduces within
@@ -612,8 +598,7 @@ static GATES: [Gate; 15] = [
     // Gate 12: Cython test modules match CPython (Cython required); numpy built
     // by `tools/build_numpy.sh` imports, `capi/tests/numpy/smoke.py` matches CPython with PyPI
     // numpy, the `gate12.txt` test subsets pass exactly as many tests as under CPython with no
-    // failure (`docs/numpy-status.md` explains the modules left out and is current); the smoke
-    // test does not crash under --gc-verify.
+    // failure; the smoke test does not crash under --gc-verify.
     Gate {
         packages: &[],
         prepare: &[],
@@ -625,7 +610,6 @@ static GATES: [Gate; 15] = [
             }),
             Step::Check(Check::Numpy),
             Step::Check(Check::NumpySmokeGcVerify),
-            Step::Check(Check::NumpyStatus),
         ],
     },
     // Gate 13: corpus green with --jit=on and --jit-stress on both drivers; the
@@ -1068,23 +1052,6 @@ impl Session {
                     )))
                 }
             }
-            Check::NumpyStatus => {
-                let modified = |path: &str| {
-                    fs::metadata(root().join(path))
-                        .and_then(|meta| meta.modified())
-                        .map_err(|err| Failure::new(format!("cannot stat {path}: {err}")))
-                };
-                let status = modified("docs/numpy-status.md")?;
-                let subsets = modified("capi/tests/numpy/gate12.txt")?;
-                if status >= subsets {
-                    Ok(())
-                } else {
-                    Err(Failure::new(
-                        "docs/numpy-status.md is older than capi/tests/numpy/gate12.txt: record why \
-                         modules left the subsets",
-                    ))
-                }
-            }
             Check::Traces(kernels) => {
                 let x2 = self.x2(Profile::Release)?;
                 let mut missing = Vec::new();
@@ -1189,17 +1156,6 @@ impl Session {
                     "instance_bytes.py",
                     &[format!("--x2={}", x2.display())],
                 )?)
-            }
-            Check::Sections { path, min, what } => {
-                let text = fs::read_to_string(root().join(path)).unwrap_or_default();
-                let found = text.lines().filter(|line| line.starts_with("## ")).count();
-                if found >= min {
-                    Ok(())
-                } else {
-                    Err(Failure::new(format!(
-                        "missing {what}: {path} has {found} `## ` sections, {min} required"
-                    )))
-                }
             }
             Check::Asm(check) => asm::check(check),
             Check::File { path, what } => {

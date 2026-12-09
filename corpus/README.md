@@ -211,7 +211,7 @@ the stderr tail when the process crashed or raised the wrong exception); `TIMEOU
 (missing, malformed or stale expectation, bad header); `xfail` (an xfail test failing, expected);
 `XPASS` (an xfail test passing — remove its `# xfail:` line). Any `FAIL`, `TIMEOUT`, `ERROR` or
 `XPASS`, or an empty selection, makes the exit status 1. Per-tier counts are printed, and the last
-line is one machine-readable record for `docs/STATUS.md`:
+line is one machine-readable record (`cargo x status` reads the copies in `corpus/summaries.jsonl`):
 
 ```text
 corpus-summary {"features":[],"flags":["--driver=match","--gc-stress"],"impl":"x2","passed":20,"strict":false,"tiers":{"t1":{"passed":10,"total":10,"xfail":0,"xpass":0},…},"total":20,"unexpected":0}
