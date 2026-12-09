@@ -1,13 +1,13 @@
-# 0061 — The IR recorder core: loop closing, specialised truthiness, Phase 13 limits
+# 0061 — The IR recorder core: loop closing, specialised truthiness, numeric-loop JIT limits
 
-> **Superseded in part:** the Phase 13 limits below no longer hold: function-entry root traces, calls into Python and returns are recorded (`docs/contracts/jit.md` §14).
+> **Superseded in part:** the numeric-loop JIT limits below no longer hold: function-entry root traces, calls into Python and returns are recorded (`docs/contracts/jit.md` §14).
 
 ## Context
 
 The trace recorder (`crates/jit/src/record/`) ports the core of LuaJIT's `lj_record.c`.
 It runs at the recording dispatch state's `RecordSink::before`/`after` hooks
 (`docs/contracts/jit.md` §5) and builds the IR of `docs/contracts/jit-ir.md`. Some of
-LuaJIT's choices change on x2's interpreter, and Phase 13 leaves some parts out.
+LuaJIT's choices change on x2's interpreter, and the numeric-loop JIT leaves some parts out.
 
 ## Decision
 
@@ -31,7 +31,7 @@ LuaJIT's choices change on x2's interpreter, and Phase 13 leaves some parts out.
   `nil/false/true`. Truth tests of such values, of `int` and `float`, of exact
   `list`/`tuple`/`dict` (by length), of exact big ints and of functions are inlined. Every
   other truth test (`str`, instances) is a `CALLG`.
-- **Phase 13 limits.**
+- **Numeric-loop JIT limits.**
   - Only loop traces are recorded; function-entry anchors are refused at start.
   - A `RETURN` in the loop frame aborts the recording (`loop frame left`).
   - An instruction that leaves the loop frame aborts (`call into Python`), because a
@@ -49,4 +49,4 @@ LuaJIT's choices change on x2's interpreter, and Phase 13 leaves some parts out.
 
 - A trace whose slot types change around the loop (e.g. an `int` that becomes a `float`) is
   recorded. The loop optimiser must detect the type instability (LuaJIT `TYPEINS`).
-- Loops whose body calls Python functions are not compiled until inlined frames (Phase 14).
+- Loops whose body calls Python functions are not compiled until inlined frames exist.

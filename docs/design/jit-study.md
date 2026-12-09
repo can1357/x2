@@ -1,6 +1,6 @@
 # JIT study: LuaJIT 2.1's trace compiler, mapped onto x2
 
-Status: design study (JitStudy, 2026-11-17). Input for implementation slicing.
+Status: design study (2026-11-17).
 Conventions: **[FACT]** = read from source (file:lines cited); **[PROPOSAL]** = design for x2;
 **[INFERENCE]** = believed true, not verified by reading or running. Paths: LuaJIT files are
 under `LuaJIT-2.1/src/`, x2 paths are repository-relative. Line counts are `wc -l`.
@@ -29,7 +29,7 @@ Total trace compiler ≈ 20k lines of C plus ~500 lines of interpreter assembly.
 
 | x2 file | lines | role |
 |---|---:|---|
-| crates/vm/src/record.rs | 942 | text recorder (Phase 9) |
+| crates/vm/src/record.rs | 942 | text recorder |
 | crates/vm/src/hot.rs | 270 | hot counters, trips |
 | crates/vm/src/dispatch.rs | 1046 | drivers + 6 dispatch tables |
 | crates/vm/src/state.rs | 1378 | `VmThread`, `refresh_dispatch` |
@@ -699,7 +699,7 @@ store of the index is cheap; v2 could virtualise it into the snapshot). `ITER_NE
 *backwards* to the body (codegen.md:327), so the trace header is the body's first instruction
 and the exhaustion path is the guard's exit. `dict` iteration: `CALLA` (dict iterators check
 for mutation themselves). `enumerate/zip`: v1 helper, v2 inline + tuple sinking (key for
-nbody's `for k, d in enumerate((dx, dy, dz))`, phase9-recordings.md:31-42). Generators: abort.
+nbody's `for k, d in enumerate((dx, dy, dz))`). Generators: abort.
 
 ### 4.6 Integers
 
@@ -828,7 +828,7 @@ inlining, `CALLG` inside inlined frames, function traces (`JENTER`), module-leve
 | `opt/fold` | golden IR text in → IR text out per rule; differential: random small IR programs through `ir/interp` before/after FOLD must agree on results and on which snapshot exits |
 | `opt/mem`, `opt/loop`, `opt/sink`, `opt/dce` | same golden + differential scheme; loop opt also checks PHI count and that the body has no invariant guards |
 | `snap` | live-set filtering, merge rules, frame records vs `record::snapshot` text on recorded kernels |
-| `record/*` | run Python snippets under `--jit-dump=ir` (record only, no asm): golden IR; cross-check guards against the Phase 9 text recorder for the five kernels (phase9-recordings.md); `ir/interp` replays the recorded trace on the frame captured at recording start and must reproduce the interpreter's slot values after one iteration |
+| `record/*` | run Python snippets under `--jit-dump=ir` (record only, no asm): golden IR; cross-check guards against the text recorder (`record.rs`) for the five kernels; `ir/interp` replays the recorded trace on the frame captured at recording start and must reproduce the interpreter's slot values after one iteration |
 | `asm/*` + backend | IR → mcode → **executed natively** via `x2_jit_enter` against a synthetic frame; result compared with `ir/interp`; all guards exercised by forcing each exit; register-pressure tests (more live values than registers → spills, rematerialisation); PHI cycle tests. arm64 natively; x86-64 with `cargo test -p jit --target x86_64-apple-darwin` (Rosetta 2) plus a Linux x86-64 CI job |
 | `mcode` | allocate/write/execute/patch cycles; W^X state after every transaction; range constraint |
 | `exit` | construct frames + `ExitState`, restore, compare stack words, headers, `th.depth`, high water with what `frame::enter_py` + interpreter produce |

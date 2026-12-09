@@ -173,7 +173,7 @@ So library Python is at most 45 µs of a 200 µs request, about 20 ms of the run
 another 30 ms. Name resolution and connection set-up are the same system calls CPython makes and
 are not library code; the GIL hand-off between the 21 threads belongs to HANDOFF's T6.
 
-**Pools** (PoolsPickleGil's measurements): `from multiprocessing import Pool` and what `Pool()`
+**Pools**: `from multiprocessing import Pool` and what `Pool()`
 needs import 111 modules in about 13 ms; without `traceback`, `subprocess`, `runpy` and
 `tempfile` (which brings `shutil` and the compression modules) it is 56 modules in 6.5 ms. A
 spawned worker spends about 16 ms on imports. Under `fork`, `Pool(16)` spends about 19 ms in
@@ -311,7 +311,7 @@ class, where the cache proves no override, can be a leaf.
 
 - **CPython's own tests.** `Lib/test` of the 3.15.2 source tarball, each module in both modes
   (defaults and `--jit=off --baseline=off`) against the oracle, compared by normalized test ID.
-  `docs/cpython-tests-status.md` has the Nov 18 result for 439 invocations. Modules of this plan
+  The Nov 18 run covered 439 invocations. Modules of this plan
   with open differences there: `test_io` 28 (and a timeout in
   `CMiscIOTest.test_daemon_threads_shutdown_stderr_deadlock`), `test_asyncio` 26,
   `test_ordered_dict` 9, `test_strptime` 7, `test_functools` 5, `test_pickle` 4, `test_os` 3,
@@ -785,7 +785,7 @@ code a connection → ≤ 4 µs. After P1 item 4. Waits for T6 (`stdlib/socket*`
   `codecs.lookup` of a codec not yet loaded.
 
 **3.14 `threading`, `queue`.** Import 387 → ≤ 80 µs; `Event`/`Condition` round 845 → ≤ 300 ns.
-Waits for T6 (`stdlib/thread.rs`); owner PoolsPickleGil.
+Waits for T6 (`stdlib/thread.rs`).
 - Files: `thread.rs` (a native wait queue), new `threading.rs`, `queue.rs`.
 - Rust classes: `Thread`, `Timer`, `_MainThread`, `_DummyThread`, `Condition`, `Semaphore`,
   `BoundedSemaphore`, `Event`, `Barrier`, `BrokenBarrierError`, `ExceptHookArgs`; `Queue`,
@@ -820,7 +820,7 @@ Waits for T6 (`stdlib/thread.rs`); owner PoolsPickleGil.
   200 ns a round saves 9 µs, against that cost and the frame-visibility risk.
 
 **3.15 `concurrent.futures`.** Import 378 → ≤ 60 µs, and `logging` (1.0 ms plus `traceback`,
-`string`, …) is not loaded; `submit` + `result` ≤ CPython's. After 3.14; owner PoolsPickleGil.
+`string`, …) is not loaded; `submit` + `result` ≤ CPython's. After 3.14.
 - Files: new `concurrent/{mod.rs,base.rs,thread.rs}`.
 - Rust classes: `Future`, `Executor`, the waiters, `ThreadPoolExecutor`, `_WorkItem`,
   `WorkerContext`, the error classes; `wait`. The package's lazy attributes
@@ -831,8 +831,8 @@ Waits for T6 (`stdlib/thread.rs`); owner PoolsPickleGil.
 - Tests: `test_concurrent_futures`, `test_asyncio` (`run_in_executor`).
 - Effort M; risk medium.
 
-**3.16 `multiprocessing`: process, context, util, reduction, fork start.** Owner
-PoolsPickleGil. Import of `from multiprocessing import Pool` and what `Pool()` needs: 13 ms and
+**3.16 `multiprocessing`: process, context, util, reduction, fork start.**
+Import of `from multiprocessing import Pool` and what `Pool()` needs: 13 ms and
 111 modules → ≤ 1 ms with none of `traceback`, `subprocess`, `runpy`, `tempfile`, `shutil`,
 `logging`.
 - Modules: `multiprocessing`, `.process`, `.context`, `.util`, `.reduction`, `.popen_fork`,
@@ -852,7 +852,7 @@ PoolsPickleGil. Import of `from multiprocessing import Pool` and what `Pool()` n
 - Effort L; risk high.
 
 **3.17 `multiprocessing`: connection, queues, synchronize, pool; `concurrent.futures.process`.**
-Owner PoolsPickleGil. After 3.14–3.16.
+After 3.14–3.16.
 - Files: `multiprocessing/{connection.rs,queues.rs,synchronize.rs,pool.rs}`,
   `concurrent/process.rs`; removes `lib/multiprocessing/connection.py`.
 - Rust classes: `Connection`, `Listener`, `Client`, `Pipe`, `wait`; `Queue`, `JoinableQueue`,
@@ -958,8 +958,8 @@ Owner PoolsPickleGil. After 3.14–3.16.
 - Status: `functools`, `operator`, `keyword`, `reprlib` imports ported (`functools_.rs`,
   `operator_.rs`, `keyword_.rs`, `reprlib_.rs`: module-level statements and the native
   modules' names in Rust, the rest precompiled Python; `operator` and `keyword` run no
-  Python); `copyreg`, `weakref`, `contextlib` the same way (`_weakrefset` by
-  PoolsPickleGil); the Rust classes above are open.
+  Python); `copyreg`, `weakref`, `contextlib` the same way (`_weakrefset`
+  too); the Rust classes above are open.
 - Accept: `lru_cache` hit ≤ 20 ns (43 ns), `with suppress(...)` + `ExitStack` ≤ CPython's.
 - Effort L; risk medium.
 
@@ -999,14 +999,14 @@ Precompiled Python: `iterencode`, `iterdecode`. Files: `codecs.rs`, new `encodin
   reads). HEAD (Nov 30): `dt + td` 2,316 ns, `now()` 3,373 ns, `import _datetime` 2.8 ms
   self. Typed entries exist on the binary special methods, but the trace recorder inlines
   only Python special methods and steps native ones through `CALLG`, so the 30 ns target in
-  traces needs the recorder to call a native special method's typed entry (JIT owner).
+  traces needs the recorder to call a native special method's typed entry.
 
-**3.25 Second wave, by measured import cost.** One unit each, same template; to be detailed
-when the first wave has landed: `ssl` (1,074 µs; mostly enums, so P1 item 4 comes first) and
+**3.25 Second group, by measured import cost.** One unit each, same template; to be detailed
+when the first group has landed: `ssl` (1,074 µs; mostly enums, so P1 item 4 comes first) and
 deferring `_ssl`'s 3.7 ms of OpenSSL loading to first use; `traceback` (409) with `linecache`,
 `tokenize`, `token`, `codeop`; `inspect` (815) with `dis`, `opcode`, `ast`; `signal` (482),
 `ipaddress` (495), `pathlib` (409), `shutil` (330), `subprocess` (296), `locale` (304),
-`random` (249), `pickle` (259; owner PoolsPickleGil), `mimetypes` (205), `base64`, `fnmatch`,
+`random` (249), `pickle` (259), `mimetypes` (205), `base64`, `fnmatch`,
 `string`, `heapq`, `bisect`, `hashlib`, `struct`, `warnings`, `importlib` (420; with T1),
 `dataclasses`, `typing`, `argparse`, `compression.zstd` (1,462; its three enums).
 
@@ -1021,7 +1021,7 @@ deferring `_ssl`'s 3.7 ms of OpenSSL loading to first use; `traceback` (409) wit
 | regex-redux | P1.4, 3.3 | −2 ms |
 | json-serde | 3.22, 3.23 | −1 ms |
 
-What remains in the http-server set after these is the second wave (`ipaddress`, `tokenize`,
+What remains in the http-server set after these is the second group (`ipaddress`, `tokenize`,
 `mimetypes`, `random`, `importlib`, `pathlib`, …) wherever a program still imports it itself.
 
 ## P4 — Natives called from compiled code

@@ -167,7 +167,7 @@ pub unsafe fn LOAD_GLOBAL(st: &mut St, o: impl Operands) -> Ctl {
         })
     .filter(|&value| !import::is_lazy(value));
     let value = if let Some(value) = found {
-        // Phase 6 (caches.md §4): an inline hit may specialise to `LOAD_GLOBAL_CACHED`.
+        // caches.md §4: an inline hit may specialise to `LOAD_GLOBAL_CACHED`.
         // SAFETY: verified site; `o.start()` is this instruction.
         unsafe {
             let site = global_site(st, o.d());

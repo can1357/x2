@@ -6,8 +6,7 @@ CPython 3.15.2 changes the grammar (`Grammar/python.gram`, diffed against 3.14.6
 (`Parser/Python.asdl`: `Import`/`ImportFrom` gain `int? is_lazy`, `DictComp.value` becomes
 `expr?`), the symbol table (`Python/symtable.c`), the code generator (`Python/codegen.c`,
 `Python/compile.c`) and the pattern constant folder (`Python/ast_preprocess.c`). x2's front
-end is a single-pass recursive-descent parser that reproduces CPython's two-pass PEG errors
-(`docs/contracts/frontend.md`).
+end is a single-pass recursive-descent parser that reproduces CPython's two-pass PEG errors.
 
 ## Decision
 

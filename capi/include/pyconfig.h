@@ -22,7 +22,7 @@
 
 /* ---- the runtime --------------------------------------------------------- */
 /* Defined for every translation unit compiled against these headers, so extension and
-   vendored code can detect x2 (PLAN-2 E3: SOABI x2-315-<multiarch>). */
+   vendored code can detect x2 (SOABI x2-315-<multiarch>). */
 #define X2_CAPI 1
 #define X2_VERSION "0.1.0"
 #define X2_VERSION_HEX 0x000100F0

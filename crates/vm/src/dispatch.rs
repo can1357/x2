@@ -1,4 +1,4 @@
-//! The drivers (PLAN.md §2.7, D1, D6): every handler body in [`crate::ops`] is wrapped by
+//! The drivers: every handler body in [`crate::ops`] is wrapped by
 //! drivers generated from `abi::for_each_op!`. Wasm uses only [`run_match`], so it does not
 //! need the tail calls that chain the native handlers.
 //!

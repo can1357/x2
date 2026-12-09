@@ -1,4 +1,4 @@
-//! Finalization (Phase 7, `docs/contracts/gc.md` (d)): registering objects that need work
+//! Finalization (`docs/contracts/gc.md` (d)): registering objects that need work
 //! when they die, and running that work for objects the collector queued.
 //!
 //! **Registration.** [`Rt::alloc`] registers every object whose class has

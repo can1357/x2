@@ -17,12 +17,12 @@ companion is reachable. The collector never runs C or Python code during a colle
 - Mirrors of x2 objects are released by a safe-point service after their objects die (the
   weak sweep queues them).
 - ~~C objects with count > 0 are roots, so reference cycles through C references are never
-  collected (PLAN-2 E5).~~ Superseded (Phase 15, below).
+  collected.~~ Superseded (below).
 - Companions without a finalizer are not registered for finalization: the C API's binding
   sweep, which runs after finalizer resurrection, deallocates their blocks (only companions
   whose type has `__del__`/`tp_finalize` go through the finalizer queue).
 
-## Update (Phase 15): cycles through C objects are collected
+## Update: cycles through C objects are collected
 
 - At every major collection the C API runs CPython's trial deletion over the C objects: each
   counted object starts at its count, the references owned by tracked GC blocks
@@ -45,5 +45,5 @@ companion is reachable. The collector never runs C or Python code during a colle
 
 ## Evidence
 
-gc.md "Phase 7 design" (d) (finalizer queue order and safe points) and the weak-table rules;
+the finalisation design in docs/contracts/gc.md, item (d) (finalizer queue order and safe points), and the weak-table rules;
 dquickts defers natives to its companion the same way (`python/capi_mirror.c:1367-1421`).

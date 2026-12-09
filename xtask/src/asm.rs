@@ -1,5 +1,5 @@
 //! `cargo x asm <crate> <symbol-substring> [--target TRIPLE]`: release assembly of matching functions,
-//! and the assembly checks gates assert (PLAN.md §2.7 D4, §2.3 G3/Phase 7), written as data:
+//! and the assembly checks gates assert (D4, G3), written as data:
 //! instruction templates a gate table can tune without touching this code.
 
 use std::fs;

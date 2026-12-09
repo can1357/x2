@@ -1,21 +1,21 @@
 # The `objects` crate: shared API and type contract
 
-Covers PLAN.md §2.4 (object layouts), the object side of §2.3 (heap rules G1–G4) and §2.5
-(exceptions as status returns), and the Phase 2 work split (§4). It is the reference for the six
-type engineers of Phase 2 and for the `vm` and `builtins` engineers after them. You should not
-need to open the shared source to code against it. Where it and PLAN.md disagree, PLAN.md wins.
+Covers object layouts ([objects.md](objects.md)), the object side of the heap rules G1–G4
+([heap-gc.md](heap-gc.md)) and exceptions as status returns. It is the reference for the type
+modules of `crates/objects` and for the `vm` and `builtins` code that uses them. You should not
+need to open the shared source to code against it.
 Python behaviour is CPython 3.14.6 (`corpus/ORACLE`): probe the oracle, don't guess.
 
 Contents: §1 crate map · §2 runtime context · §3 error model · §4 object layout · §5 type
 objects and the registry · §6 rules G1–G4 · §7 reentrancy · §8 cross-type operations · §9
-per-type entry points · §10 test framework · §11 work packages · §12 gc items this crate uses.
+per-type entry points · §10 test framework · §11 per-type modules · §12 gc items this crate uses.
 
 ## 1. Crate map
 
 `crates/objects` depends on `abi` and `gc` (plus `memchr`, `num-bigint`, `ryu`,
 `unicode-ident`, `unicode-normalization` for the type modules). Every module is `pub`.
 
-| Module | Owner | Content |
+| Module | Area | Content |
 |---|---|---|
 | `runtime` | shared | `Rt`, `RtConfig`, `Hooks`, `Singletons`, roots, recursion guards |
 | `error` | shared | `PyResult`, `Raised`, `ErrArg`, `Exc`, boundary conversions |
@@ -25,12 +25,12 @@ per-type entry points · §10 test framework · §11 work packages · §12 gc it
 | `names` | shared | `Name` (interned identifiers), `Slot` (special-method slots) |
 | `call`, `hashing`, `compare`, `number`, `container`, `attribute`, `repr` | shared | cross-type operations (§8) |
 | `weakref`, `codec_registry` | shared | weak references and the weak table; codec-registry fall-through (§14) |
-| `string`, `bytes`, `intern`, `format` | WP1 strings | §11 |
-| `int`, `float`, `complex`, `numeric` | WP2 numbers | §11 |
-| `list`, `tuple`, `range`, `slice`, `seqiter` | WP3 sequences | §11 |
-| `dict`, `set` | WP4 mappings | §11 |
-| `typeops`, `mro`, `attrs`, `instance`, `descr`, `slots` | WP5 types | §11 |
-| `exceptions` | WP6 exceptions | §11 |
+| `string`, `bytes`, `intern`, `format` | strings | §11 |
+| `int`, `float`, `complex`, `numeric` | numbers | §11 |
+| `list`, `tuple`, `range`, `slice`, `seqiter` | sequences | §11 |
+| `dict`, `set` | mappings | §11 |
+| `typeops`, `mro`, `attrs`, `instance`, `descr`, `slots` | types | §11 |
+| `exceptions` | exceptions | §11 |
 
 Crate-root re-exports: `Rt RtConfig Hooks CallHook Singletons PyResult Raised ErrArg Exc to_abi
 lookup_to_abi unit_to_abi Gc HeapObject ValueCell Fields object_of family_of fields_offset
@@ -38,7 +38,7 @@ release_buffer Name Slot BuiltinType BuiltinSpec BuiltinTypes Type TypeFlags Ins
 TypeName MethodDef MethodKind NativeFn GetterFn SetterFn RichOp BinOp UnaryOp`.
 
 A type module may add private submodules under its own directory (`src/string/…`). It must not
-edit shared modules: ask the orchestrator.
+edit shared modules.
 
 ## 2. The runtime context
 
@@ -163,7 +163,7 @@ return Err(rt.raise(Exc::ZeroDivisionError, "division by zero"));
 object has no attribute 'x'`), the bare name for builtins and for classes made by
 `class`/`type()`. `__name__`, `__qualname__`, `__module__` and `repr(type)` are unaffected.
 
-**Misses are not exceptions** (PLAN §2.5). A lookup that may legitimately find nothing returns
+**Misses are not exceptions.** A lookup that may legitimately find nothing returns
 `PyResult<Option<Value>>`, where `Ok(None)` is the internal *Missing* result and no exception
 object is built. Examples: dict probes (`dict::lookup`), `attribute::getattr_opt`, and
 `container::next`, which returns `Ok(None)` when an iterator is exhausted. Raise the public
@@ -379,7 +379,7 @@ empty type: value members `UNBOUND`, slots `MISSING`, no flags. Class creation s
 | `READY` | typeops | MRO, namespace and slots complete |
 | `ABSTRACT` | typeops | non-empty `__abstractmethods__` |
 | `SEQUENCE`, `MAPPING` | spec, MRO rule, `typeops::set_collection_flag` | `match` sequence / mapping patterns; a type has at most one (see below) |
-| `HAS_GETATTR`, `CUSTOM_GETATTRIBUTE`, `CUSTOM_SETATTR`, `DESCRIPTOR`, `DATA_DESCRIPTOR`, `HAS_FINALIZER` | slots (WP5) | derived from the slot table whenever it changes |
+| `HAS_GETATTR`, `CUSTOM_GETATTRIBUTE`, `CUSTOM_SETATTR`, `DESCRIPTOR`, `DATA_DESCRIPTOR`, `HAS_FINALIZER` | slots | derived from the slot table whenever it changes |
 | `METHOD_DESCRIPTOR` | spec | instances bind by prepending `self` (function, method/wrapper descriptor) |
 | `SUPPORTS_WEAKREF` | spec, `StaticTypeSpec::flags`, inherited | instances can be weakly referenced (§14.1) |
 | `INT_ FLOAT_ STR_ BYTES_ BYTEARRAY_ LIST_ TUPLE_ DICT_ SET_ FROZENSET_ BASE_EXC_ TYPE_SUBCLASS` | spec, inherited | the type is that builtin or derives from it |
@@ -419,7 +419,7 @@ a 1024-byte slot: `mro::lookup_name_cached` finds them through the method cache,
 slot would hold, and `call::call_special` calls one as `call::call_slot` does.
 
 A slot holds **what an MRO lookup of the dunder finds**: the class attribute itself (function,
-method descriptor, staticmethod, `None`, any object), or `MISSING`. WP5 refreshes the table
+method descriptor, staticmethod, `None`, any object), or `MISSING`. `typeops` refreshes the table
 whenever a type or one of its bases changes. A full refresh walks the MRO once and collects
 present dunders from exact-string namespaces in MRO order. The canonical interned dunders
 carry their slot number in the high byte of `str.state` (one-based, zero for other strings);
@@ -479,7 +479,7 @@ An `init` that runs before `typeops::init` may only allocate directly (`rt.alloc
 constructors, `string::from_str`, `tuple::from_slice`, …). The protocols in §8 need slot tables,
 which do not exist yet.
 
-`typeops::init` (WP5) then, for every builtin type:
+`typeops::init` then, for every builtin type:
 
 - sets `name`/`qualname`, `bases`, `mro` (C3);
 - builds the namespace `dict` with `__module__ = 'builtins'`, `__doc__`, and one entry per
@@ -525,7 +525,7 @@ pub type SetterFn = fn(&mut Rt, Value, Option<Value> /*None = delete*/) -> PyRes
 
 Rules for method bodies:
 
-- **The receiver is already checked.** The descriptor (WP5) has checked that `self` is an
+- **The receiver is already checked.** The descriptor has checked that `self` is an
   instance of the owning type, so `Gc::<Family>::downcast(self)` cannot fail.
 - **Docstrings of native types come from a generated table.** `__doc__` and
   `__text_signature__` of a native definition (zero `data`) on a static type the table
@@ -534,7 +534,7 @@ Rules for method bodies:
   `typeops/builtin_docs.rs`, keyed by the owner's `tp_name` and attribute name (the owner's
   MRO for an attribute CPython inherits), or by the bound module's `__name__` and the
   function name. The table is generated by `crates/objects/tools/builtin_docs.py`
-  (`--check` reports a stale table, Gate 10) and also gives the types' own docstrings.
+  (`--check` reports a stale table) and also gives the types' own docstrings.
   `.with_doc(…)` applies only where the table has no entry: C definitions, types the table
   does not cover, x2-only methods and functions, and modules CPython lacks (`_jit`, `_x2`).
 - **Arity is already checked**, with CPython's messages, for every form except `Keywords`.
@@ -550,7 +550,7 @@ Rules for method bodies:
   `__delattr__` entries.** `attribute.rs` recognises the defaults by identity of these slot
   values.
 
-## 6. Rules G1–G4 (PLAN §2.3), do / don't
+## 6. Rules G1–G4 ([heap-gc.md](heap-gc.md)), do / don't
 
 The native stack and registers are scanned conservatively, so `Value`s and `Gc<T>`s in Rust
 locals are safe roots. Nothing else is.
@@ -572,8 +572,7 @@ let result = abi::rooted(rt, n, |rt, slots| {
 ```
 
 Rust-side caches or tables of objects (like the interned-string table) must live in `Rt` and
-be reported by `Rt::report_roots` (strong) or swept by `Rt::sweep_weak` (weak). Ask the
-orchestrator before adding one.
+be reported by `Rt::report_roots` (strong) or swept by `Rt::sweep_weak` (weak).
 
 **G2. No pointer into a resizable buffer across anything that can allocate or run Python.**
 
@@ -704,11 +703,11 @@ functions back the types' `MethodDef`s, so they must work for subclass instances
 means the function may run Python code and must obey §7. All return CPython's exceptions and
 messages.
 
-### WP1 strings (`string`, `bytes`, `intern`, `format`)
+### Strings (`string`, `bytes`, `intern`, `format`)
 
 | Entry point | Semantics |
 |---|---|
-| `string::Str` | `HeapObject` for `ObjKind::Str` (PLAN §2.4 layout). `impl fmt::Display for Str` writes the code points (lone surrogates as U+FFFD). |
+| `string::Str` | `HeapObject` for `ObjKind::Str` ([objects.md](objects.md) layout). `impl fmt::Display for Str` writes the code points (lone surrogates as U+FFFD). |
 | `string::init(rt)`, `bytes::init(rt)` | §5.3. Registers `Str`, `Bytes`, `ByteArray`; sets `consts.empty_str`, `latin1_chars`, `empty_bytes`; `single_bytes` fills on demand. |
 | `string::from_str(rt, &str) -> PyResult<Value>` | New exact `str` from UTF-8, canonical width. |
 | `unsafe string::from_ascii_unchecked(rt, &[u8]) -> PyResult<Value>` | New exact ASCII `str` without scanning the bytes; the caller guarantees ASCII (`json::Text::finish`). |
@@ -730,7 +729,7 @@ messages.
 | `intern::Interned` | The weak table: `Interned::new() -> Interned` (no heap allocation), `sweep(&mut self, &gc::Liveness)`. |
 | `intern::intern_static(rt, &'static str) -> PyResult<Value>`, `intern::intern(rt, Gc<Str>) -> PyResult<Value>` | Canonical exact `str` (sets the interned bit). `intern_static` caches its result by spelling address and length; those cached strings are strong roots, like CPython's static `_Py_ID`s. |
 
-### WP2 numbers (`int`, `float`, `complex`, `numeric`)
+### Numbers (`int`, `float`, `complex`, `numeric`)
 
 | Entry point | Semantics |
 |---|---|
@@ -768,7 +767,7 @@ The constructors implement the matching rules on top of §8:
   else raises `complex() argument must be a string or a number, not X`.
 - **`bool` cannot be subclassed**, so `bool` values only appear as `True` / `False`.
 
-### WP3 sequences (`list`, `tuple`, `range`, `slice`, `seqiter`)
+### Sequences (`list`, `tuple`, `range`, `slice`, `seqiter`)
 
 | Entry point | Semantics |
 |---|---|
@@ -792,7 +791,7 @@ The constructors implement the matching rules on top of §8:
 | `list::timsort_by(rt, keys: Gc<List>, values: Option<Gc<List>>, order: impl list::SortLess) -> PyResult<()>`, `trait list::SortLess { fn less(&self, rt, x, y) -> PyResult<bool> }` | `list.sort`'s stable, adaptive timsort (natural runs, binary insertion, powersort merges, galloping; `n - 1` comparisons on sorted or reversed input) of private, hole-free lists by any strict order that may run user code and be inconsistent (never out of bounds; an error leaves a permutation). `values` moves with `keys`. `SortLess::CLASSIC` selects the original listsort's run, minimum-run and merge policy (V8's port) over powersort. JS `Array.prototype.sort`/`toSorted` use it, classic ([ADR 0191](../adr/0191-classified-callbacks-and-shared-timsort.md)). |
 | `list::sort_numbers(list: Gc<List>, reverse: bool) -> bool` | Sorts in place, ascending or descending by numeric value, a list without JS holes whose items are all immediate ints or floats other than NaN; `false`, with the list untouched, for any other. All ints: the kernel of `list.sort` without a key (counting sort of a dense range, else an unstable sort; equal ints are indistinguishable). Items that can compare equal with different representations (a float with no fraction within the immediate-int range: `-0.0`, `0.0`, `1.0`): a stable sort, so `0` and `-0.0` keep their order. Otherwise an unstable sort by the total order, whose ties are identical bits. Runs no code, allocates nothing on the managed heap, needs no barrier (no item is a heap reference). JS `sort`/`toSorted` by `a - b` or `b - a` use it. |
 | `tuple::hash(rt, Gc<Tuple>) -> PyResult<i64>` | CPython's xxHash-based tuple hash over `hashing::hash` of items. |
-| `seqiter::new(rt, ty: Gc<Type>, seq: Value) -> PyResult<Value>` | A `SeqIter` of type `ty` at index 0 (also used by WP1). |
+| `seqiter::new(rt, ty: Gc<Type>, seq: Value) -> PyResult<Value>` | A `SeqIter` of type `ty` at index 0 (also used by `string`). |
 | `seqiter::iter_next(rt, Gc<SeqIter>) -> PyResult<Option<Value>>` | Dispatch on the iterator type; str/bytes iterators call `string::item_at` / `bytes::item_at`; `iterator` calls `__getitem__` and stops on `IndexError`/`StopIteration`. |
 | `seqiter::new_sequence_iterator(rt, seq) -> PyResult<Value>` | `iter()` over `__getitem__`. |
 | `range::iter_next(rt, Gc<RangeIter>) -> PyResult<Option<Value>>` | |
@@ -802,16 +801,16 @@ The constructors implement the matching rules on top of §8:
 | `range::try_next_small(iterator: Gc<RangeIter>) -> Option<Option<Value>>` | Inline allocation-free/Python-free advancement under that predicate: `None` means a guard miss with no mutation; `Some(None)` means exhaustion (any exact range_iterator with nothing remaining, whatever its current value); `Some(Some(value))` advances and yields the current immediate integer. |
 | `range::exact_iterator(value: Value) -> Option<Gc<RangeIter>>` | The exact range_iterator behind `value`, recognised by its type alone (one load and compare; no family check, since no other family has that type). |
 
-### WP4 mappings (`dict`, `set`)
+### Mappings (`dict`, `set`)
 
 | Entry point | Semantics |
 |---|---|
 | `dict::Dict`, `dict::DictIter`, `set::SetIter` | Families `Dict` (compact ordered, `keys_version`), `DictIter`, `SetIter`; plus `set::Set`/`set::FrozenSet` (two structs, families `Set` and `FrozenSet`). |
 | `dict::init`, `set::init` | Register `Dict`, `DictIter`, `Set`, `FrozenSet`, `SetIter`; layouts of dict views (`Instance`, 1 field) and `mappingproxy`. |
 | `set` / `frozenset` intersection | Probe the larger set with keys from the smaller set (the right operand on ties). Matching keys come from the scanned operand; the result's mutable or frozen type comes from the left operand. |
-| `dict::new(rt) -> PyResult<Value>` | Empty exact dict (needed by WP5 for namespaces). |
+| `dict::new(rt) -> PyResult<Value>` | Empty exact dict (used for class namespaces). |
 | `dict::lookup(rt, Gc<Dict>, key) -> PyResult<Option<Value>>` | §7; `None` is a miss. |
-| `dict::get_str(Gc<Dict>, key: Gc<Str>) -> Option<Value>` | Exact-str key probe that never runs Python (identity, then content); WP5's MRO lookup uses it. |
+| `dict::get_str(Gc<Dict>, key: Gc<Str>) -> Option<Value>` | Exact-str key probe that never runs Python (identity, then content); the MRO lookup uses it. |
 | `dict::len(Gc<Dict>) -> usize` | |
 | `dict::getitem(rt, Gc<Dict>, key)` | `KeyError(key)`; on a subclass, `__missing__` first. |
 | `dict::missing(rt, Gc<Dict>, key)` | The absent-key half of `dict::getitem`: a subclass's `__missing__(key)`, else `KeyError(key)`. |
@@ -821,7 +820,7 @@ The constructors implement the matching rules on top of §8:
 | `dict::eq(rt, Gc<Dict>, Gc<Dict>) -> PyResult<bool>` | Python (§7). |
 | `dict::iter_next(rt, Gc<DictIter>)`, `set::iter_next(rt, Gc<SetIter>) -> PyResult<Option<Value>>` | `RuntimeError: dictionary changed size during iteration` etc. |
 
-### WP5 types (`typeops`, `mro`, `attrs`, `instance`, `descr`, `slots`)
+### Types (`typeops`, `mro`, `attrs`, `instance`, `descr`, `slots`)
 
 | Entry point | Semantics |
 |---|---|
@@ -841,14 +840,14 @@ The constructors implement the matching rules on top of §8:
 | `typeops::allocation_size(rt: &Rt, v: Value) -> usize` | Bytes of `v`'s heap allocation (content + trailing fields), `size_of::<Value>()` for immediates: what `object.__sizeof__` returns. Types owning out-of-line buffers (`list`, `dict`, `set`, `bytearray`, …) define `__sizeof__` as this plus their buffer bytes. |
 | `descr::BoundMethod` with `function(&self) -> Value`, `receiver(&self) -> Value` | Family `BoundMethod` (`method`, `method-wrapper`). |
 
-### WP6 exceptions (`exceptions`)
+### Exceptions (`exceptions`)
 
 | Entry point | Semantics |
 |---|---|
 | `exceptions::init(rt)` | Registers `Exception`; layouts and methods of every `Exc` type; `consts.memory_error`. |
 | `exceptions::materialize(rt, class: Gc<Type>, arg: ErrArg) -> PyResult<Value>` | §3 lazy → instance. Never fails for `MemoryError` (returns the preallocated instance). For builtin classes it builds the instance directly; for others it calls the class. |
 
-### 9.1 Pickling support on `object` (WP5)
+### 9.1 Pickling support on `object`
 
 `object` defines `__getstate__`, `__reduce__`, `__reduce_ex__(protocol)` and `__sizeof__`
 with CPython 3.14's algorithms (`Objects/typeobject.c`):
@@ -899,11 +898,11 @@ support::Runtime::with_native_stack(bytes);       // for threads spawned with a 
   `SystemError` because no interpreter exists below `vm`.
 - **Hash key.** It is deterministic (`hash_seed: Some(0)`).
 - **Environment.** `X2_GC_STRESS=1` collects at every allocation **and** runs the heap
-  verifier when each runtime drops. `X2_GC_VERIFY=1` turns on the heap's verify mode (the verifier runs around every minor collection, marking slice and remark, so a missing write barrier shows up as an unrecorded old-to-young edge) and verifies at drop. Combine it with `X2_GC_STRESS=1` for a verified collection at every allocation. Gate 2 runs
+  verifier when each runtime drops. `X2_GC_VERIFY=1` turns on the heap's verify mode (the verifier runs around every minor collection, marking slice and remark, so a missing write barrier shows up as an unrecorded old-to-young edge) and verifies at drop. Combine it with `X2_GC_STRESS=1` for a verified collection at every allocation. `cargo x gate 2` runs
   `cargo test -p objects` twice: plain, then with `X2_GC_STRESS=1`.
 
-`tests/runtime.rs` holds the shared layer's own tests. Each package adds its unit tests in its
-own files `tests/<package>_*.rs` (e.g. `tests/mappings_reentrancy.rs`).
+`tests/runtime.rs` holds the shared layer's own tests. Each type area keeps its unit tests in
+its own files `tests/<area>_*.rs` (e.g. `tests/mappings_reentrancy.rs`).
 
 ### 10.2 Vector runner: `crates/objects/tests/vectors/`
 
@@ -946,53 +945,40 @@ pub fn register(registry: &mut Registry) {
 - `helpers::call_type(rt, BuiltinType, args)`;
 - `helpers::call_kw(rt, callable, args, &[("key", v)])`.
 
-`areas/core.rs` (shared, already written) registers the operator and protocol operations
+`areas/core.rs` (shared) registers the operator and protocol operations
 through §8: `add sub mul truediv floordiv mod divmod pow pow_mod lshift rshift and or xor
 percent_format eq ne lt le gt ge contains getitem invert neg abs bool hash numeric_hash_equal
 repr ascii str format len`. These pass once the §9 entry points they reach are correct.
 
-## 11. Work packages
+## 11. Per-type modules
 
-All six work packages run in parallel. Each owns the files listed; anything else goes through the
-orchestrator. Until all six have landed, the crate does not compile as a whole. To build your own
-work, put throwaway stand-ins for the other packages' §9 entry points in your private checkout.
-Never deliver them. Do not run anything against the shared modules' behaviour beyond what this
-contract states.
-
-Every package may assume the shared layer (§2–§8) works as specified, and that every other
-package's §9 entry points exist with the stated semantics. Everyone also respects:
+Every type module relies on the shared layer (§2–§8) as specified and on the other modules' §9
+entry points, and respects:
 
 - **the receiver contract** (§5.4: the descriptor has checked `self`);
 - **the error model** (§3: no panics for Python errors, CPython's messages, misses as `None`);
 - **G1–G4 and §7**, under `X2_GC_STRESS=1`.
 
-### WP1 strings and bytes
+### Strings and bytes
 
-- **Owns:** `src/string.rs` (+ `src/string/`), `src/bytes.rs`, `src/intern.rs`,
+- **Files:** `src/string.rs` (+ `src/string/`), `src/bytes.rs`, `src/intern.rs`,
   `src/format.rs`, `tests/vectors/areas/strings.rs`, `tests/strings_*.rs`.
-- **Implements:** `str`, `bytes`, `bytearray` (layouts per PLAN §2.4: hash, length in code
-  points, 1/2/4-byte canonical width, ASCII bit, interned bit); every method in the vector
-  tables; `%`-formatting (`__mod__`) and `str.format`; the format-spec mini-language shared with
-  WP2 through `format`; SipHash-1-3; the interned table; the str/bytes iterator item access;
-  `str`/`bytes` `__eq__`/`__lt__`/…, `__hash__`, `__add__`, `__mul__` (sequence semantics),
-  `__contains__`, `__getitem__`, `__len__`, `__iter__`, `__repr__`, `__str__`, `__format__`,
-  `__new__`.
-- **Entry points:** §9 WP1.
+- **Implements:** `str`, `bytes`, `bytearray` (layouts per [objects.md](objects.md): hash,
+  length in code points, 1/2/4-byte canonical width, ASCII bit, interned bit); every method in
+  the vector tables; `%`-formatting (`__mod__`) and `str.format`; the format-spec mini-language
+  shared with the numbers through `format`; SipHash-1-3; the interned table; the str/bytes
+  iterator item access; `str`/`bytes` `__eq__`/`__lt__`/…, `__hash__`, `__add__`, `__mul__`
+  (sequence semantics), `__contains__`, `__getitem__`, `__len__`, `__iter__`, `__repr__`,
+  `__str__`, `__format__`, `__new__`.
 - **Vector operations to register:** every `str.*` and `bytes.*` operation of
   `docs/contracts/vectors.md` and `str.format`, mostly via `add_method`. `str.format` is
   `a.format(*b, **dict(c))`: unpack `b` (list) and `c` (pairs) with `container::len` /
   `getitem`, then `helpers::call_kw`.
-- **Assumes:** WP2 `int::from_i64`, `number::index_isize`, `int::format`/`float::format` for
-  `%d`/`%f`/`{}`; WP3 `tuple`/`list` constructors, `seqiter::new`; WP4 `dict` for `str.format`
-  keyword lookup and `maketrans`; WP5 `descr` for methods.
-- **Unicode data:** generate tables from the oracle's `unicodedata` (Unicode 16.0) into a
-  checked-in Rust file. They cover general category (`isprintable`, `repr`), decimal, digit and
-  numeric values, full case mapping, title case, case folding and special casing. Do not rely
-  on `char`'s tables, whose Unicode version follows the Rust toolchain.
+- **Unicode data:** see §13.
 
-### WP2 numbers
+### Numbers
 
-- **Owns:** `src/int.rs` (+ dir), `src/float.rs`, `src/complex.rs`, `src/numeric.rs`,
+- **Files:** `src/int.rs` (+ dir), `src/float.rs`, `src/complex.rs`, `src/numeric.rs`,
   `tests/vectors/areas/numbers.rs`, `tests/numbers_*.rs`.
 - **Implements:** `int` (immediate ints and `BigInt`: inline `i128` with machine-word arithmetic
   (checked ops) when operands and result fit, else `num-bigint`; canonical by V3, overflow by
@@ -1021,64 +1007,55 @@ package's §9 entry points exist with the stated semantics. Everyone also respec
 
   Smaller and linear operations stay in `num-bigint`. Powers of word-sized bases square from
   the high exponent bit so the other multiplications stay scalar.
-- **Entry points:** §9 WP2.
 - **Vector operations to register:** `bit_length`, `int` (`int(a)` via `call_type`), `float`,
   `int_parse` (`int(a, b)`), `round` (`round(a)` → `call_slot(Slot::Round)` or the `round`
   logic you expose), `round_ndigits` (`round(a, b)`, `None` kept distinct from omitted).
-- **Assumes:** WP1 `string::from_str`, `Display for Str`, `format` mini-language parser; WP3
-  `tuple::from_slice` for `divmod` and `as_integer_ratio`; WP5 descriptors.
 
-### WP3 sequences
+### Sequences
 
 For an unkeyed sort of dense immediate integers, equal values are indistinguishable:
 counting occurrences preserves Python's stable-sort result in either direction. The
 histogram is bounded by the input's storage; sparse inputs and failed reservations use
 the in-place comparison sort.
 
-- **Owns:** `src/list.rs`, `src/tuple.rs`, `src/range.rs`, `src/slice.rs`, `src/seqiter.rs` (+
+- **Files:** `src/list.rs`, `src/tuple.rs`, `src/range.rs`, `src/slice.rs`, `src/seqiter.rs` (+
   dirs), `tests/vectors/areas/sequences.rs`, `tests/sequences_*.rs`.
 - **Implements:** `list` (with stable `sort(key=, reverse=)`), `tuple`, `range`, `slice`
-  (`indices`, normalisation shared with WP1 via `slice` helpers), every sequence iterator type,
-  `iterator`, `callable_iterator`, `list_reverseiterator`, `reversed()` support
+  (`indices`, normalisation shared with strings via `slice` helpers), every sequence iterator
+  type, `iterator`, `callable_iterator`, `list_reverseiterator`, `reversed()` support
   (`__reversed__`).
-- **Entry points:** §9 WP3. Also export
-  `slice::indices(rt, Gc<Slice>, length: Value) -> PyResult<(isize, isize, isize)>` and
-  `slice::adjust(start, stop, step, len) -> usize` for WP1.
+- **Entry points:** besides §9, `slice::indices(rt, Gc<Slice>, length: Value) -> PyResult<(isize,
+  isize, isize)>` and `slice::adjust(start, stop, step, len) -> usize` (§13.1).
 - **Vector operations to register:**
   - `slice`: `a[slice(b, c, d)]`; build the slice via `call_type(rt, BuiltinType::Slice, …)`.
   - `slice_indices`: `slice(a, b, c).indices(d)`.
   - `list_assign` and `list_delete`: copy, then `container::setitem` / `delitem`.
   - `sorted_pairs`: copy, then `list.sort(key=<itemgetter 0>, reverse=b)`, with the key made
     by `descr::new_native_function`.
-- **Assumes:** WP1 `string::item_at`, `bytes::item_at`; WP2 int constructors; WP5
-  `descr::new_native_function`.
 
-### WP4 mappings
+### Mappings
 
-- **Owns:** `src/dict.rs`, `src/set.rs` (+ dirs), `tests/mappings_*.rs`. No vector operations
+- **Files:** `src/dict.rs`, `src/set.rs` (+ dirs), `tests/mappings_*.rs`. No vector operations
   (there are none for dict/set). `areas/` gets no file.
 - **Implements:** `dict` (compact ordered, 1/2/4/8-byte indices, string-only variant,
   `keys_version` bumped on every key insert/delete, `__missing__`, views, iterators with
   size-change detection, `|`), `set`/`frozenset` (open addressing, cached frozenset hash),
   `mappingproxy`.
-- **Entry points:** §9 WP4.
 - **Tests:** ordering, delete/reinsert, equal numeric keys `1`/`1.0`/`True`, and §7
-  reentrancy. Reentrancy needs a user `__eq__` without `vm`: make a heap class through WP5's
-  class creation (`typeops`), with `__eq__`/`__hash__` set to native functions
+  reentrancy. Reentrancy needs a user `__eq__` without `vm`: make a heap class through
+  `typeops` class creation, with `__eq__`/`__hash__` set to native functions
   (`descr::new_native_function`) that mutate the dict.
-- **Assumes:** WP1 `string::hash`/`eq`, WP3 tuple for `items()`, WP5 descriptors and class
-  creation.
 
-### WP5 types and attributes
+### Types and attributes
 
-- **Owns:** `src/typeops.rs`, `src/mro.rs`, `src/attrs.rs`, `src/instance.rs`, `src/descr.rs`,
+- **Files:** `src/typeops.rs`, `src/mro.rs`, `src/attrs.rs`, `src/instance.rs`, `src/descr.rs`,
   `src/slots.rs` (+ dirs), `tests/types_*.rs`.
 - **Implements:**
   - `object` and `type`, including their distinct `__getattribute__`/`__setattr__`/`__delattr__`
     entries.
   - C3 MRO; class creation (`type(name, bases, ns)`, `__slots__`, layout compatibility, field
     allocation, `__init_subclass__`, `__set_name__`); `__class__` assignment rules.
-  - The attribute protocol (PLAN: all instance access behind `objects::attrs`).
+  - The attribute protocol (all instance access behind `objects::attrs`).
   - Descriptors: `method_descriptor`, `classmethod_descriptor`, `wrapper_descriptor`,
     `getset_descriptor`, `member_descriptor`, `builtin_function_or_method`, `method`,
     `method-wrapper`, `classmethod`, `staticmethod`, `property`, `super`.
@@ -1086,14 +1063,11 @@ the in-place comparison sort.
   - Slot filling and invalidation: on any type mutation, re-assign versions on the type and all
     subclasses and refresh their slot tables and derived flags.
   - `typeops::init` as specified in §5.3.
-- **Entry points:** §9 WP5.
-- **Assumes:** WP1 `str` and interning, WP3 tuples for `__mro__`/`__bases__`, WP4 dicts for
-  namespaces (`dict::new`, `dict::get_str`, `dict::setitem`), WP6 nothing beyond §3.
 - **Tests:** report 03 §6 list, under stress.
 
-### WP6 exceptions
+### Exceptions
 
-- **Owns:** `src/exceptions.rs` (+ dir), `tests/exceptions_*.rs`.
+- **Files:** `src/exceptions.rs` (+ dir), `tests/exceptions_*.rs`.
 - **Implements:**
   - the `Exception` family layout: `args`, `__traceback__`, `__cause__`, `__context__`,
     `__suppress_context__`, `__notes__`, and a dict field for subclasses;
@@ -1105,8 +1079,6 @@ the in-place comparison sort.
     construction, `split`, `subgroup`, `derive`;
   - `with_traceback`, `add_note`;
   - `materialize`.
-- **Entry points:** §9 WP6.
-- **Assumes:** WP1, WP3 (`args` tuple), WP5.
 
 ## 12. gc items this crate uses
 
@@ -1125,26 +1097,24 @@ From the `gc` crate:
   value_stack }`, `Liveness { is_live, is_object_live }`, `Tracer { value, values, object }`,
   `SizeFn`.
 
-## 13. Addendum (orchestrator): WP1 is split in three, and formatting has one owner
-
-This section overrides §9 and §11 where they differ.
+## 13. Strings, bytes and formatting
 
 **Unicode data.** The workspace crate `unicode` (tables generated from and validated against CPython 3.14.6, Unicode 16.0) is a dependency of this crate. Use it for every Unicode property: `unicode::category`, `isalpha`, `isdecimal`, `isdigit`, `isnumeric`, `isalnum`, `isspace`, `isprintable`, `islower`, `isupper`, `istitle`, `is_cased`, `is_case_ignorable`, `is_linebreak`, `is_whitespace`, `decimal`, `digit`, `numeric`, `lower`, `upper`, `title`, `casefold` (each returns a `CaseMapping` with `as_slice() -> &[u32]`), `name`, `lookup`. All take a code point as `u32`. Do not generate tables and do not use `char`'s Unicode methods.
 
-**WP1a strings** owns `src/string.rs` (+ `src/string/`), `src/intern.rs`, `tests/vectors/areas/strings.rs`, `tests/strings_*.rs`. It implements `str` and everything in §11 WP1 that is not bytes or formatting, registers every `str.*` vector operation except `str.format`, and additionally exports for the other packages:
+**Strings** (`src/string.rs` (+ `src/string/`), `src/intern.rs`, `tests/vectors/areas/strings.rs`, `tests/strings_*.rs`) implement `str` and everything in §11 strings and bytes that is not bytes or formatting, register every `str.*` vector operation except `str.format`, and also export:
 
 | Entry point | Semantics |
 |---|---|
 | `string::from_code_points(rt, &[u32]) -> PyResult<Value>` | New exact `str` from code points (lone surrogates allowed), canonical width. |
 | `string::code_point_at(Gc<Str>, index: usize) -> u32` | Code point at `index < len`. |
 | `string::code_points(Gc<Str>) -> string::CodePoints` | Iterator over the code points (`Iterator<Item = u32>`, `ExactSizeIterator`); holds the `Gc<Str>`, not a borrow. |
-| `string::is_ascii(Gc<Str>) -> bool`, `string::as_ascii(Gc<Str>) -> Option<&'static [u8]>` is NOT provided | Use `code_points`; no borrowed views of string storage cross package boundaries. |
+| `string::is_ascii(Gc<Str>) -> bool`, `string::as_ascii(Gc<Str>) -> Option<&'static [u8]>` is NOT provided | Use `code_points`; no borrowed views of string storage cross module boundaries. |
 
-`str.__mod__`, `str.format`, `str.format_map` and `str.__format__` are methods of `str` whose bodies call the WP1c functions below.
+`str.__mod__`, `str.format`, `str.format_map` and `str.__format__` are methods of `str` whose bodies call the formatting functions below.
 
-**WP1b bytes** owns `src/bytes.rs` (+ `src/bytes/`), `tests/vectors/areas/bytes.rs`, `tests/bytes_*.rs`. It implements `bytes` and `bytearray` with every method in the vector tables, registers every `bytes.*` vector operation, and provides `bytes::init`, `bytes::from_bytes`, `bytes::item_at` (§9) plus `bytes::as_vec(seq: Value) -> Option<Vec<u8>>` (a copy of the contents of a bytes or bytearray instance, `None` for anything else). `bytes.__mod__` calls `format::percent_bytes`.
+**Bytes** (`src/bytes.rs` (+ `src/bytes/`), `tests/vectors/areas/bytes.rs`, `tests/bytes_*.rs`) implements `bytes` and `bytearray` with every method in the vector tables, registers every `bytes.*` vector operation, and provides `bytes::init`, `bytes::from_bytes`, `bytes::item_at` (§9) plus `bytes::as_vec(seq: Value) -> Option<Vec<u8>>` (a copy of the contents of a bytes or bytearray instance, `None` for anything else). `bytes.__mod__` calls `format::percent_bytes`.
 
-**WP1c formatting** owns `src/format.rs` (+ `src/format/`), `tests/vectors/areas/format.rs`, `tests/format_*.rs`. It is the only implementation of the format-spec mini-language, `%`-formatting and `str.format` field parsing, and registers the `str.format` vector operation and any vector operation named for `format()` or `%` in `docs/contracts/vectors.md` that the `core` area does not already register:
+**Formatting** (`src/format.rs` (+ `src/format/`), `tests/vectors/areas/format.rs`, `tests/format_*.rs`) is the only implementation of the format-spec mini-language, `%`-formatting and `str.format` field parsing, and registers the `str.format` vector operation and any vector operation named for `format()` or `%` in `docs/contracts/vectors.md` that the `core` area does not already register:
 
 | Entry point | Semantics |
 |---|---|
@@ -1174,7 +1144,7 @@ The target must remain unpublished until filled; `maximum`/the target width must
 all copied code points. `copy_into` does not allocate or run Python. These are not public
 cross-crate APIs.
 
-**WP2 numbers** therefore implements `int::format(rt, v, spec)` and `float::format(rt, f, spec)` (§9) as one-line calls to `format::format_int` / `format::format_float`, and exports for WP1c:
+**Numbers** therefore implement `int::format(rt, v, spec)` and `float::format(rt, f, spec)` (§9) as one-line calls to `format::format_int` / `format::format_float`, and export for formatting:
 
 | Entry point | Semantics |
 |---|---|
@@ -1182,11 +1152,11 @@ cross-crate APIs.
 | `int::radix_text(Value, radix: u32) -> String` | Lower-case digits of the absolute value in radix 2, 8 or 16, no prefix, no sign. |
 | `float::repr_text(f64) -> String` | The text of `repr(f)`. |
 
-Each of WP1a, WP1b, WP1c depends on the others only through the tables in §9 and this section.
+Strings, bytes and formatting depend on each other only through the tables in §9 and this section.
 
-### 13.1 Decisions made during implementation (binding on all packages)
+### 13.1 Further entry points
 
-| Entry point | Owner | Semantics |
+| Entry point | Area | Semantics |
 |---|---|---|
 | `slice::indices(rt, s: Gc<Slice>, length: Value) -> PyResult<(isize, isize, isize)>` | sequences | Python's `slice.indices(length)`. |
 | `slice::resolve(rt, s: Gc<Slice>, len: usize) -> PyResult<(isize, isize, isize, usize)>` | sequences | For subscripting a sequence of `len` items: clamped `start`, `stop`, `step` and the number of selected items. Calls `__index__` on the slice's parts (Python); `slice step cannot be zero`. |
@@ -1221,8 +1191,6 @@ Each of WP1a, WP1b, WP1c depends on the others only through the tables in §9 an
 | `string::cached_hash(s: Gc<Str>) -> Option<i64>` | strings | The cached hash if it has been computed. Interning always computes it, so an interned string always has one. |
 | `string::encode(rt, s: Gc<Str>, encoding: Value, errors: Value) -> PyResult<Vec<u8>>` | strings | `s.encode(encoding, errors)`; either argument may be `Value::MISSING` for the default. The only encoder; `bytes(str, encoding)` calls it. |
 | `bytes::decode(rt, data: &[u8], encoding: Value, errors: Value) -> PyResult<Value>` | bytes | `data.decode(encoding, errors)` giving an exact `str`; the only decoder; `str(bytes, encoding)` calls it. |
-
-Deferred to Phase 4 for every builtin type (do not implement, leave no hook): `__class_getitem__` on builtin containers (needs `types.GenericAlias`), the buffer protocol (`__buffer__`, `__release_buffer__`, `memoryview`), pickling support (`__reduce__`, `__reduce_ex__`, `__getnewargs__`, `__getstate__`, `__setstate__`), `__sizeof__`, and a user-extensible codec registry or custom error handlers (`codecs.register*`).
 
 ## 14. Runtime services (weak references, codec registry, imports, per-type native data)
 
@@ -1296,7 +1264,7 @@ already `None`, never the referent, so nothing is resurrected.
   itself.
 - **`gc.collect()`**: call `rt.collect()`, then `rt.service_weakref_callbacks()`, so callbacks of
   objects collected by it have run when it returns. CPython runs them inside `gc.collect()`;
-  refcount-immediate callbacks at `del` are a PLAN non-goal.
+  refcount-immediate callbacks at `del` are a non-goal.
 - **Stress mode**: every allocation collects, so the queue may grow inside any allocating call.
   Queue slots are reserved, so this is safe. Callbacks still run only at polls. Under stress the
   sweep costs O(registered references) per allocation, the same as interning.
@@ -1316,7 +1284,7 @@ already `None`, never the referent, so nothing is resurrected.
 type without its own `__new__` cannot be instantiated from Python (CPython's
 DISALLOW_INSTANTIATION); native code allocates its instances directly.
 
-**`__weakref__` getter** (`attrs::weakref_get`, WP5):
+**`__weakref__` getter** (`attrs::weakref_get`):
 `Ok(weakref::head(rt, this).map_or(Value::NONE, |r| r.value(rt)))`.
 
 ### 14.2 Codec registry fall-through (`objects::codec_registry`)
@@ -1478,7 +1446,7 @@ Memoryview's reported format/shape/stride/Python-record buffer capacities are fi
 native allocation: cast and slicing create new payloads, and release retains metadata
 capacity. Its reported size therefore needs no post-allocation synchronization.
 
-**Payload identity and layout compatibility (WP5).** Native types of equal field count share
+**Payload identity and layout compatibility.** Native types of equal field count share
 `native::layout(n)` but may carry different payload types. `typeops`/`mro` identify a
 native type's payload by the native `__new__` its most derived static type holds (its own or
 inherited): `native::alloc::<T>` is called only by the `__new__` written for `T`, so a static
@@ -1595,11 +1563,8 @@ call to the native descriptor still validates that the view belongs to that expo
 releasing it. Callback exceptions are unraisable (with `object=None`) and never replace an
 already pending exception.
 
-**Phase 7 finalizer limitation:** there is currently no GC finalizer queue for Python calls.
-A memoryview that is merely collected drops its native lease but does **not** call the
-Python-level `__release_buffer__` in this phase. This is intentionally deferred with
-`__del__` to Phase 7, rather than running Python during sweep or introducing a buffer-specific
-queue. Explicit release/with/native-scoped exports perform the callback synchronously today.
+A memoryview that is merely collected calls a Python exporter's `__release_buffer__` through its
+finalizer (§14.5). Explicit release/with/native-scoped exports perform the callback synchronously.
 
 A `SIMPLE` (or `WRITABLE` without `ND`) acquisition flattens a multidimensional source into a
 one-dimensional export. Consumers must inspect the acquired `BufferView` metadata, not the
@@ -1607,9 +1572,9 @@ source memoryview's `ndim`. The export's native itemsize and byte length still d
 acquired span. `memoryview_with_flags` is the entry for retaining that exact acquisition
 across conversion callbacks or an `iter_unpack` lifetime.
 
-## 15. Instance attributes, attribute caches and the method cache (Phase 6/8, WP5)
+## 15. Instance attributes, attribute caches and the method cache
 
-Owner: types (WP5). This section is the contract the interpreter's inline caches
+This section is the contract the interpreter's inline caches
 (`docs/contracts/caches.md`) code against. Everything here is in `crates/objects`.
 
 ### 15.1 Instance layout: per-class shared keys, inline values
@@ -1637,8 +1602,8 @@ Why, with numbers:
   that diverges falls back to a real dict (below), so no per-instance order bytes are needed.
 
 **Storage.** `instance::Instance` is just the header (16 bytes); its counts live in the
-header's type-local `aux` word (bits 0–7 `capacity`, 8–15 `used`, 16–23 `limit`; objects other
-packages allocate keep `aux == 0`). The header is followed by `capacity` inline value slots,
+header's type-local `aux` word (bits 0–7 `capacity`, 8–15 `used`, 16–23 `limit`; objects allocated
+elsewhere keep `aux == 0`). The header is followed by `capacity` inline value slots,
 then the type-declared fields (§4.4) at `fields_offset(content size)`. A 4-attribute instance
 is 16 + 32 + 8 (`__dict__` field) = 56 bytes (64-byte size class), a 3-attribute one 48;
 CPython 3.14 uses about 104 and 96. `capacity` is fixed at allocation; `limit` is the number of
@@ -1646,7 +1611,7 @@ inline slots attributes may use (`capacity`, or 0 once the instance's dict is ma
 `used` is one more than the highest set slot. Slots below `used` hold a value or `UNBOUND`;
 slots at or above `used` are uninitialised (no pre-fill at allocation) and are never read or
 traced: appending at index `i >= used` writes `UNBOUND` into `[used, i)`, the value at `i`, and
-sets `used = i + 1`. Objects allocated by other packages through
+sets `used = i + 1`. Objects allocated elsewhere through
 `rt.alloc::<Instance>(ty, size_of::<Instance>())` have capacity 0 and behave exactly as before
 (`HeapObject::size` is `size_of::<Instance>() + 8 * capacity`, so fields stay addressable).
 
@@ -1821,10 +1786,10 @@ result; so a cached method or `__slots__` member never keeps a dead class alive 
 entry point (same result as `mro::lookup`); `attrs::generic_getattr`/`generic_setattr`,
 `typeops::type_getattr` and `slots::lookup_special` use it. Types with version 0 bypass it.
 
-## 16. Continuation frames and builtin fast entries: the objects side (Phase 8, WP5)
+## 16. Continuation frames and builtin fast entries: the objects side
 
-Owner of this section: types (WP5). The interpreter side (frame kind `CONT`, PLAN §2.5 F5) is
-`vm`'s and is specified in `docs/contracts/vm.md` by its owners; this section fixes what
+The interpreter side (frame kind `CONT`, rule F5 of [frames-calls.md](frames-calls.md)) is
+`vm`'s and is specified in `docs/contracts/vm.md`; this section fixes what
 `objects` provides so that hot calls that today re-enter the interpreter through the call hook
 (`vm::call_python` → `ENTRY` frame → nested driver) can instead run as ordinary frames of the
 current driver.
@@ -1890,7 +1855,7 @@ pub fn check_init_result(rt: &mut Rt, result: Value) -> PyResult<()>;
   `__init__` unwinds through the `CONT` frame like through any Python frame (the instance is
   dropped).
 - Every path is behaviourally identical to `typeops::call_type`.
-- **Frame layout (agreed with VmFoundation):** the `CONT_INIT` frame is pushed at
+- **Frame layout:** the `CONT_INIT` frame is pushed at
   `BASE = B + 2` (the `n` arguments move up two slots, `self` goes to the new `BASE + 0`), the
   kept instance lives in the caller's `R[B-3]`, and the push writes `None` to `R[B-4]`. The
   caller's scan covers `[base, B-2)`, so the instance stays rooted while `__init__` runs.
@@ -1919,7 +1884,7 @@ type_version`. Post-steps (validation of the Python result; all native, no Pytho
 | `CONT_GETITEM` | `obj[key]` | the result as is |
 | `CONT_COMPARE` / `CONT_BINARY` | `a == b`, `a + b`, `a += b`, … whose next protocol call is a Python function | `compare::compare_resume(rt, a, b, op, stage, result)`, `number::operand_resume(rt, op, form, a, b, stage, result)` (below) |
 
-WP5 provides `python_slot`, `class_call_plan`, `allocate_instance` and `check_init_result`.
+The types modules (`slots`, `typeops`) provide `python_slot`, `class_call_plan`, `allocate_instance` and `check_init_result`.
 
 **Operator protocols as steps.** Comparisons (`do_richcompare`) and binary/in-place
 operators (`binary_op1`, preceded by `__iop__`) are a short sequence of calls
@@ -1972,7 +1937,7 @@ For a class with the default `type.__call__`, `typeops::call_type` is the direct
 (`typeops::uses_default_type_call` is the guard predicate); `class_call_plan` above removes the
 remaining nested driver for Python `__init__`.
 
-### 14.5 Finalization (`objects::finalize`, Phase 7)
+### 14.5 Finalization (`objects::finalize`)
 
 | Item | Meaning |
 |---|---|
@@ -2008,9 +1973,9 @@ Differences that remain:
 - Weak references to an object whose finalizer is about to run are cleared, and their callbacks are queued.
 - A weak-reference object that is itself dead has its target cleared, because a finalizer may resurrect it (§14.1).
 
-## 17. Interpreter entry points of the object model (Phase 8 wave, WP5)
+## 17. Interpreter entry points of the object model
 
-Owner: types (WP5). Everything here is pure on the warm-up side (no Python, no allocation)
+Everything here is pure on the warm-up side (no Python, no allocation)
 and behaves exactly as the generic path it shortcuts.
 
 ### 17.1 Direct class construction (`CALL_BUILTIN_TYPE`)
@@ -2088,7 +2053,7 @@ found on a class that is not a subclass of the member's owner (`y2 = A.x` in an 
 `B`) are never planned (`LoadPlan::Generic`, `StorePlan::Generic`): access raises CPython's
 `descriptor 'x' for 'A' objects doesn't apply to a 'B' object`.
 
-### 17.5 Argument errors and descriptor kinds (wave, WP1–WP5)
+### 17.5 Argument errors and descriptor kinds
 
 - `Rt::arg_type_name(value)` names a bad argument's type as Argument Clinic does
   (`_PyArg_BadArgument`): the type name, but `None` for `None` itself (`__format__() argument
@@ -2147,7 +2112,7 @@ Consumers: `list.extend`/`list(generator)` (append), `set`/`frozenset` construct
 `sum` (exact ints, bools and floats), `min`/`max` without `key` (ints with ints, floats with
 floats), `any`/`all` (truth of `None`, bools, numbers, exact `str`/`list`/`tuple`/`dict`).
 
-### 17.7 CPython 3.15 additions (PLAN-2 Phase 10)
+### 17.7 CPython 3.15 additions
 
 ```rust
 // crates/objects/src/dict/frozen.rs (re-exported from objects::dict)

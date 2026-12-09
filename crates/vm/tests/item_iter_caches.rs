@@ -1,4 +1,4 @@
-//! Phase 6 item/iterator caches. Expectations recorded with CPython 3.14.6.
+//! Item/iterator caches. Expectations recorded with CPython 3.14.6.
 //! Only the small smoke test uses the four driver/re-entry modes; semantic tests
 //! use Match in all three quickening modes, with one separate focused GC case.
 mod support;

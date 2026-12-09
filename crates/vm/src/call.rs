@@ -1,4 +1,4 @@
-//! Calls (PLAN.md §2.5 F2, F5–F7; codegen.md §1.5.6, §1.6, §1.7): the paths every call
+//! Calls (codegen.md §1.5.6, §1.6, §1.7): the paths every call
 //! takes, the one argument binder, generator creation and the call hook.
 //!
 //! # From bytecode

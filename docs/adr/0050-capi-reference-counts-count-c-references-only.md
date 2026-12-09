@@ -2,7 +2,7 @@
 
 ## Context
 
-PLAN-2 E4/E5 give every x2 value a C-side mirror (`docs/contracts/capi.md` §4). CPython's
+The C API gives every x2 value a C-side mirror (`docs/contracts/capi.md` §4). CPython's
 `ob_refcnt` counts every reference; x2's heap is traced, so references held by x2 objects,
 frames and the value stack are not counted anywhere. numpy and Cython read the count
 (`Py_REFCNT`, `PyUnstable_Object_IsUniquelyReferenced` in `ndarray.resize`, temporary elision

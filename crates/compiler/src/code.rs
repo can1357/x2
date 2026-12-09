@@ -746,7 +746,7 @@ pub struct CodeUnit {
 impl CodeUnit {
     /// First slot of the parameters.
     ///
-    /// Resumable code reserves slot 0 for the generator object (PLAN §2.5 F8); module and class
+    /// Resumable code reserves slot 0 for the generator object (F8); module and class
     /// bodies reserve the next slot for the namespace mapping `LOAD_NAME` reads (slot 0, or
     /// slot 1 in a top-level-await module, which is a coroutine).
     pub const fn param_base(&self) -> u32 {

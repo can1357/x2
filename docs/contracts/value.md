@@ -1,10 +1,8 @@
 # Value representation
 
-Covers PLAN.md §2.2: value representation.
-
 Crates that must obey this contract: `abi`, `gc`, `objects`, `compiler`, `vm`, `builtins`, and all other crates handling `Value`.
 
-Supporting research: `reports/01-value-repr-numbers.md` §3, §4.2, §4.6–4.7; compiled seed: `blueprint/proto.rs`. PLAN.md wins wherever research disagrees.
+Supporting research: `reports/01-value-repr-numbers.md` §3, §4.2, §4.6–4.7; compiled seed: `blueprint/proto.rs`.
 
 Compiled and tested in `blueprint/proto.rs`.
 

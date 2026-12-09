@@ -2,8 +2,8 @@
 
 ## Context
 
-PLAN.md §2.7 writes each opcode once as `unsafe fn op_xxx(st: &mut St) -> Ctl` and generates the
-threaded and `match` drivers from those bodies. PLAN.md §2.6 says the `WIDE` prefix "decodes
+The dispatch design writes each opcode once as `unsafe fn op_xxx(st: &mut St) -> Ctl` and generates the
+threaded and `match` drivers from those bodies. The bytecode design says the `WIDE` prefix "decodes
 both words and runs the operation's generic implementation through a slow path; normal handlers
 never see wide operands". `abi::St` holds the core word as an `Ins`, whose fields are 8 bits
 (A, B, C) and 16 bits (D); it cannot carry the 16-bit A/B/C and 32-bit D of a `WIDE`
@@ -33,9 +33,9 @@ hot path reads the same `Ins` fields as before.
 
 - Handler engineers must never call `st.a()` and friends in a body (they ignore `WIDE`);
   `docs/contracts/vm.md` §4 makes this the first rule.
-- Phase 5 (code shape): check in `cargo x asm` that `Narrow::start` does not stay live across the
+- Code-shape audit: check in `cargo x asm` that `Narrow::start` does not stay live across the
   fast path; it is only needed by `slow!`.
-- JIT (PLAN §2.10): the recorder and a trace compiler decode instructions the same way through
+- JIT: the recorder and a trace compiler decode instructions the same way through
   `Operands`; `start()` is the snapshot PC a side exit must restore.
 
 ## Alternatives rejected

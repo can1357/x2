@@ -215,10 +215,9 @@ interpreter until a handshake installs a copy for them. Its back-edge poll is th
 Cost = expected change of single-threaded time on the benchmark kernels, in the build that
 contains the stage. Estimates are [INFERENCE] from CPython's measured free-threading overheads
 and the instruction counts of the touched paths, except where §7 measures; sizes are estimates
-for one owner working the stage end to end, tests included. Each stage is a `TODO.md` §1 item
-(FT1–FT8).
+in working days for the stage end to end, tests included.
 
-| Stage | Content | Build | Size (agent-days) | Single-threaded cost | Useful on its own |
+| Stage | Content | Build | Size (days) | Single-threaded cost | Useful on its own |
 |---|---|---|---|---|---|
 | 0 | API surface (§6.1), `abi3t` loading (§6.2), GIL hold time of blocking natives (§6.3), interpreter pools as the documented parallel path | default | done | 0 (no hot path touched, §7) | yes: landed |
 | 1 | Stable per-thread blocks, targeted poll words, shared interpreter by one load (ADR 0173, §4.1) | default | implemented | ≤ 1% target for retired instructions | no slot swap at GIL hand-offs; measure against previous build |
@@ -330,18 +329,18 @@ warmed, so interpreter start-up is excluded; x2-w38-linux, box load average ≈ 
 | `cpu` | 0.684 s / ×0.99 / ×4.00 | 0.041 s / ×1.00 / ×3.43 |
 | `objects` | 0.709 s / ×0.66 / ×2.76 | 0.581 s / ×0.63 / ×3.65 |
 
-## 8. Open, and owners
+## 8. Open
 
 - Large-object recycling (§6.3, `zlib.decompress` and every large temporary `bytes`): reuse
-  freed large mappings instead of mapping fresh pages; memory owners (`gc` crate).
+  freed large mappings instead of mapping fresh pages, in the `gc` crate.
 - Stage 1 (§4.1) is the first stage useful in the default build; it rewrites the one-pointer
   casts across `abi`, `objects`, `vm`, `jit` and `capi` and is not started (§9).
 
-## 9. Original staging rationale (before FT1)
+## 9. Original staging rationale (before stage 1)
 
 Stage 1 is safe only as a whole: every `Rt::from_thread`/`VmThread::from_thread` cast and every
 machine-code `offset_of!(VmThread, …)` load must switch to the thread block's interpreter
-pointer in one change, in files owned by most of the other agents, with both backends' machine
+pointer in one change, in files across most of the crates, with both backends' machine
 code adjusted; half of it does not compile or, worse, compiles and reads the wrong struct. Its
 benefit under a GIL is the hand-off cost, which the measurements above do not show as a
 bottleneck (CPU-bound threads scale ×0.9–1.06, the same as CPython). It is the first item of the

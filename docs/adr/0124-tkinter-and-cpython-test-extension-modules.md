@@ -2,7 +2,7 @@
 
 ## Context
 
-`TODO.md` §5 listed `_tkinter` (so `tkinter`, `turtle` and `idlelib` could not import) and the
+x2 lacked `_tkinter` (so `tkinter`, `turtle` and `idlelib` could not import) and the
 test-only `_testmultiphase` and `_testinternalcapi`. ADR 0082 builds CPython's C stdlib modules
 from vendored sources against x2's C API; ADR 0087 dropped `_testinternalcapi` from the import
 probe. Two facts shaped the decision:
@@ -38,8 +38,8 @@ probe. Two facts shaped the decision:
   while it waits in Tcl's event loop (`ENTER_TCL`/`LEAVE_TCL` over `PyEval_SaveThread`), and
   reacquires it in callbacks. A call from another thread is refused outside `mainloop`
   ("Calling Tcl from different apartment") or marshalled to the interpreter's thread inside it,
-  as on CPython. No x2 change was needed (`docs/threads-status.md`: the C API's
-  `PyEval_SaveThread` really releases the GIL since slice S3).
+  as on CPython. No x2 change was needed: the C API's
+  `PyEval_SaveThread` really releases the GIL (ADR 0088).
 - **`_testmultiphase` and `_testsinglephase` are CPython's C, unmodified**, always built (CPython
   builds them unless `--disable-test-modules`). `pycore_namespace.h` provides
   `_PyNamespace_New` over `types.SimpleNamespace`.
@@ -68,5 +68,4 @@ probe. Two facts shaped the decision:
   has the oracle's major version (Tcl 8 counts a non-BMP character as two), else they are
   reported as skips.
 - The `test_import`/`test_importlib` tests that load `_testmultiphase` and `_testsinglephase` now
-  run; their failures are x2's (`docs/cpython-tests-status.md`, TkWork section).
-- `docs/cpython-tests-status.md` and `docs/accelerators-status.md` have the measurements.
+  run; their failures are x2's.

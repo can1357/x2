@@ -19,7 +19,7 @@
   - `getdlopenflags` and `setdlopenflags` (there is no CPython C-extension ABI loader).
 - `settrace`, `setprofile`, `gettrace`, `getprofile`, `call_tracing`, `_settraceallthreads`,
   `_setprofileallthreads` and `monitoring` exist (amended by ADR 0027): they run on one event
-  layer reached through a stepping dispatch table (PLAN.md D6). The all-thread setters act on
+  layer reached through a stepping dispatch table (`docs/contracts/vm.md` D6). The all-thread setters act on
   the only mutator thread.
 - `sys.getsizeof` calls `__sizeof__` as CPython does; the builtin implementations report this
   runtime's real allocation sizes, not CPython's struct sizes.

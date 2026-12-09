@@ -303,7 +303,7 @@ impl Thread {
     /// It has waited through further collections (the VM’s `QUEUES_DUE_COLLECTIONS`). Trace
     /// code leaves for it (it is in [`Self::TRACE_POLL_BITS`]); service is `POLL_WEAKREF`'s.
     pub const POLL_QUEUES_DUE: u32 = 1 << 3;
-    /// [`Self::poll`] bit: requests the "collector queues" service (Phase 7,
+    /// [`Self::poll`] bit: requests the "collector queues" service (
     /// `docs/contracts/gc.md`): queued weak-reference callbacks run first, then finalizers.
     ///
     /// Outside [`Self::TRACE_POLL_BITS`]: JIT trace code does not leave for it, since when a

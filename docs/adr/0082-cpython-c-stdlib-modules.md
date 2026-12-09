@@ -4,7 +4,7 @@
 
 Several stdlib modules exist only in C in CPython and x2 had none of them: `_ssl` (so no
 `https`, no `urllib` over https, no `pip`), `readline`, `_curses`, the `_decimal`/`_asyncio`
-accelerators and others (`TODO.md` §5). PLAN-2 Phase 15 names the route: CPython's own
+accelerators and others. The chosen route is CPython's own
 `Modules/*.c` compiled against x2's C API instead of a Rust port per module (the route ADRs
 0048, 0049 and 0077 took). Three questions needed an answer:
 
@@ -94,4 +94,3 @@ accelerators and others (`TODO.md` §5). PLAN-2 Phase 15 names the route: CPytho
   through their methods, as the vendored `_ssl.c` does.
 - C API functions the vendored code needed and x2 lacked are added to `crates/capi`
   (`Py_fopen`, `Py_fclose` for `_ssl`).
-- `docs/ssl-status.md` has the `test_ssl`/`test_hashlib` comparison.

@@ -1,5 +1,4 @@
-//! The error model: how Rust code raises, propagates and inspects Python exceptions
-//! (PLAN.md §2.5).
+//! The error model: how Rust code raises, propagates and inspects Python exceptions.
 //!
 //! Inside this crate a fallible operation returns [`PyResult<T>`]. Its error, [`Raised`], is
 //! a zero-sized token meaning "an exception is pending on the runtime"; `?` propagates it.
@@ -18,7 +17,7 @@
 //! **Misses are not exceptions.** Lookups that may legitimately find nothing (dict probes,
 //! `getattr` with a default, builtin iterators running out) return
 //! `PyResult<Option<Value>>`: `Ok(None)` is the internal `Missing` result and no
-//! exception object is created (PLAN.md §2.5).
+//! exception object is created.
 //!
 //! **The C boundary.** `vm` slow paths return raw words: [`to_abi`], [`lookup_to_abi`] and
 //! [`unit_to_abi`] turn results into `Value::ERR` / `Value::MISSING` words, and

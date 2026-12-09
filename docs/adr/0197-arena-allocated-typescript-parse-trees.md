@@ -2,10 +2,10 @@
 
 ## Context
 
-PLAN.md §2 pre-approves a short list of external crates (a bigint crate behind our own `BigInt`,
+The project pre-approves a short list of external crates (a bigint crate behind our own `BigInt`,
 `unicode-ident`, `unicode-normalization`, `libc`, `memchr`, a shortest-round-trip float-digit crate)
 and requires an ADR for any other. `bumpalo` is outside that list, so this ADR is the sanction, and
-it amends §2 only for this crate and only for the JS/TS frontend.
+it extends that list only for this crate and only for the JS/TS frontend.
 
 The frontend row (parse + bytecode compile of the 13 PLB JavaScript programs, 29.4 KB, fresh worker
 per file, best of three, matching `corpus/tools/micro.py`) measured **x2 1.16 ms against

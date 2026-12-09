@@ -1,4 +1,4 @@
-//! [`GcHeader`]: the 16-byte header at the start of every heap object (PLAN.md §2.3).
+//! [`GcHeader`]: the 16-byte header at the start of every heap object.
 //!
 //! ```text
 //! offset 0   ty      *mut OpaqueType   the Python type (defined by the `objects` crate)

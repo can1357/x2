@@ -70,7 +70,7 @@ zero; `EXIT: 1` expects an ordinary nonzero exit. Failures show the command and 
 
 ## Program tests (T1–T7)
 
-Tiers (PLAN.md §3.1): **T1** expressions, numbers, strings, containers, control flow, functions,
+Tiers: **T1** expressions, numbers, strings, containers, control flow, functions,
 closures, comprehensions. **T2** classes, MRO, descriptors, properties, dunders, `super`,
 metaclasses, `__slots__`. **T3** exceptions, `finally`, `with`, chaining, groups. **T4**
 generators, `yield from`, coroutines, async for/with with a tiny in-test event loop. **T5**
@@ -93,7 +93,7 @@ The file opens with these lines, in this order:
 - `# tier: N` must equal the tier directory.
 - `# features:` is a comma-and-space separated list of lowercase tags (`a-z 0-9 _ . -`).
   `cargo x corpus --features=a,b` selects tests carrying any of the tags. In T6, tag a test with
-  the module it covers (`json`, `heapq`, …); Gate 4 requires such tests for its module list.
+  the module it covers (`json`, `heapq`, …); `cargo x gate 4` requires such tests for its module list.
 - `# expect: stdout` means the program has no uncaught exception (it may still `sys.exit(n)`;
   the status is recorded). `# expect: error: TypeError` means it ends with that uncaught
   exception. Use the name CPython's traceback prints (`json.decoder.JSONDecodeError` for a class
@@ -141,7 +141,7 @@ the message is the behaviour under test. Uncaught exceptions are compared by typ
 Rejected tests are reported with the reason; their `.out` file, if any, is left alone (and `run`
 then reports it as stale).
 
-Implementers may add tests but never edit or delete blessed ones (PLAN.md §5).
+Tests may be added, but blessed ones are never edited or deleted.
 
 ### Expectation file format
 
@@ -249,7 +249,7 @@ and parses every file five times and prints one line,
 and dump formatting are excluded. It runs over the compared files outside `corpus/t0/` (the stdlib
 set by default), split into batches that fit the OS argument limit; batches are combined by summing
 `bytes` and `seconds`. The figure appears in the report and as `ast_mib_per_s` in the summary;
-`--min-mibs=X` fails below X (Gate 1 uses 20), and also fails when nothing outside `corpus/t0/`
+`--min-mibs=X` fails below X (`cargo x gate 1` uses 20), and also fails when nothing outside `corpus/t0/`
 was compared. `--files PATH…` restricts the file set. The last line is `t0-summary <json>`.
 
 ## JIT differential fuzz
@@ -333,7 +333,7 @@ Every campaign keeps `target/scratch/Fuzz/verdict-<build>.txt` (`w30`, `w31-linu
 count=C`, with `<build> programs=N findings: jit J, gc-stress only G, nondeterministic D, interp
 I; errors E` and one line per signature with its count, owner (from
 `target/scratch/Fuzz/owners.json`, signature to owner; `untriaged` otherwise) and replay command.
-Blocks of other runs on the same build stay; Main reads the file before calling a build clean.
+Blocks of other runs on the same build stay; read the whole file before calling a build clean.
 
 `--remote` runs x2 and the oracle on the Linux build box through `tools/remote.py --no-sync -q`
 (`--x2` is the box binary's path relative to the checkout; the default is the newest frozen
@@ -360,11 +360,13 @@ before the package tests.
 
 ## Gates
 
-`cargo x gate N` runs the declarative table in `xtask/src/gate.rs`, transcribed from PLAN.md §4:
+`cargo x gate N` runs the declarative table in `xtask/src/gate.rs`:
 for every package in scope, `cargo build`, `cargo test`, `cargo clippy` and
 `cargo check --target x86_64-unknown-linux-gnu` with warnings denied; then the gate's corpus
 matrix (`--strict --require-tiers`, once per driver × mode), T0 kinds, vector regeneration and
 benchmark thresholds; then every earlier gate's steps. A requirement whose tool does not exist yet
 fails with a message naming what is missing. Away from x86-64 Linux, the check needs the cross C
-toolchain and bindgen sysroot PLAN.md §4 names; the sweep looks for them first. Gate 0 is
+toolchain (a GCC for `x86_64-unknown-linux-gnu` with its glibc sysroot, found on `PATH` or through
+`CC_x86_64_unknown_linux_gnu`) and that sysroot passed to bindgen's libclang through
+`BINDGEN_EXTRA_CLANG_ARGS_x86_64_unknown_linux_gnu`; the sweep looks for them first. `cargo x gate 0` is
 `cargo test -p abi`, the lint over all tiers and `corpus --impl=oracle` at 100%.

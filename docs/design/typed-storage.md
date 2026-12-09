@@ -1,6 +1,6 @@
 # Typed storage: lists of ints or floats, typed instance slots
 
-Study for the `TODO.md` item "typed storage: lists of ints or floats without boxes, instance
+Study for "typed storage: lists of ints or floats without boxes, instance
 slots holding unboxed floats, so numeric traces load and store machine values". Decision in
 ADR 0080. Measurements: release build `target/x2-1912` (arm64, M-series), 2026-11-17; raw
 data, scripts and disassembly in `target/scratch/TypedStore/`.
@@ -127,7 +127,7 @@ removable without typing (§4).
 
 ## 4. Cheaper fixes for the same instructions (no object-model change)
 
-Observed in the same dumps; reviewed with JitStudy:
+Observed in the same dumps; reviewed against the JIT study:
 
 - **Typed guarded slot loads (recorder).** A slot load emits `val ILOAD`, `NE x K(UNBOUND)`
   (snapshot at the attribute load) and `UNBOX flt x` (next snapshot). When the recorded value
@@ -182,4 +182,4 @@ Observed in the same dumps; reviewed with JitStudy:
   trace (`record::iter::float_sum_add`, a two-sum with the same error term as `sum()`'s
   Neumaier step) instead of calling the `feed` helper per item.
 - float_ops: its collector time is majors reclaiming points promoted after one minor; the
-  promotion policy is ObjCore's.
+  promotion policy belongs to the objects crate.

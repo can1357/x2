@@ -268,7 +268,8 @@ pub struct Symbol {
     pub scope: SymbolScope,
     /// Frame slot of a `Local` or `Cell` symbol of a function-like scope, or of
     /// an inlined comprehension's variable in a module or class scope; `None`
-    /// otherwise (see `docs/contracts/frontend.md` §7 for the order).
+    /// otherwise. Slots number the `varnames` first, in order, then the other
+    /// `Local`/`Cell` symbols in first-mention order.
     pub slot: Option<u32>,
 }
 

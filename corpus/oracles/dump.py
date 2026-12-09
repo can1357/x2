@@ -3,8 +3,8 @@
 Usage: python3.15 corpus/oracles/dump.py --kind tokens|ast|ast-pos|sym FILE
 
 Prints one dump on stdout and exits 0. A source the oracle rejects prints
-exactly one line, ``SyntaxError line=<n>``. The format is defined in
-docs/contracts/frontend.md; ``x2 --dump=<kind> FILE`` must print the same
+exactly one line, ``SyntaxError line=<n>``. The format is what this script
+prints; ``x2 --dump=<kind> FILE`` must print the same
 bytes for every file.
 """
 

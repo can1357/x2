@@ -1,5 +1,5 @@
 # CMake toolchain for the C that `cargo check --target x86_64-unknown-linux-gnu` builds from a
-# machine that isn't x86-64 Linux (every gate, PLAN.md §4). The cmake crate behind zydis reads
+# machine that isn't x86-64 Linux (every `cargo x gate`). The cmake crate behind zydis reads
 # CMAKE_TOOLCHAIN_FILE_x86_64_unknown_linux_gnu, which `.cargo/config.toml` sets for that target
 # only. On x86-64 Linux itself the build is native and this file changes nothing.
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "x86_64")

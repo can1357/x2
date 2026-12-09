@@ -33,4 +33,4 @@ exit service the queues directly, as before. (The gate is one test in
 
 - Running queued callbacks before each `atexit` handler: fixes only the exit case; any other
   code that disables the collector around an iteration stays exposed.
-- Making `finalize._exitfunc` robust: it is the unmodified oracle `Lib/` (PLAN §1).
+- Making `finalize._exitfunc` robust: it is the unmodified oracle `Lib/`.

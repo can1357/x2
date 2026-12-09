@@ -2,7 +2,7 @@
 
 ## Context
 
-`TODO.md` §5 refused `_zoneinfo` (ADR 0087): its `ZoneInfo` is a `PyType_FromModuleAndSpec` type
+ADR 0087 refused `_zoneinfo`: its `ZoneInfo` is a `PyType_FromModuleAndSpec` type
 whose base is the datetime C API's `TZInfoType`, which in x2 is the type object of the Python
 class `_pydatetime.tzinfo` (x2's `_datetime` re-exports `_pydatetime`). Three gaps showed:
 

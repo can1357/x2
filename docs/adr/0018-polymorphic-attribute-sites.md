@@ -2,7 +2,7 @@
 
 ## Context
 
-PLAN.md §2.6 fixes the inline caches as "Monomorphic only. A site that keeps missing reverts
+The original cache design fixed the inline caches as "Monomorphic only. A site that keeps missing reverts
 to the generic opcode." After the round-1 performance work, `--cache-stats` on richards and
 deltablue showed 39 and 47 attribute sites `disabled`: sites that specialised, missed, came back
 for another receiver type and ran out of re-specialisations (`MAX_RESPECS`). Almost all of them
@@ -81,7 +81,7 @@ namespace entry also guards the namespace's keys version.
 
 **Statistics.** `LOAD_ATTR_POLY` is an `attr` form like the others. Its executions count as
 quickened executions, its misses as misses (`hits = executions − misses`), and its installs as
-`specialised`. The Gate 6 attribute hit rate keeps its meaning: a polymorphic hit is a cache
+`specialised`. The attribute hit rate keeps its meaning: a polymorphic hit is a cache
 hit, and a polymorphic miss is a miss.
 
 ## Evidence
@@ -95,7 +95,7 @@ Profiles and counts as above (round 2). Before/after numbers for richards and de
   `PolyAttr` (136 bytes), only at sites that actually went polymorphic.
 - A polymorphic hit costs one more load and up to three more compares than a monomorphic hit.
   Monomorphic sites are untouched.
-- JIT (Phase 9): a trace through a `LOAD_ATTR_POLY` site records the entry that matched, with a
+- JIT: a trace through a `LOAD_ATTR_POLY` site records the entry that matched, with a
   type-version guard, exactly as it would for the monomorphic form of that entry.
 
 ## Alternatives rejected
@@ -104,7 +104,7 @@ Profiles and counts as above (round 2). Before/after numbers for richards and de
   lookup.
 - Polymorphic stores and methods were rejected for now. The profiles show `method_lookup` at 13
   samples in deltablue, smaller than the loads, and polymorphic stores mostly occur in
-  constructors, which ObjTypes' appending inline-value stores now serve monomorphically. They
+  constructors, which the objects crate's appending inline-value stores now serve monomorphically. They
   can follow with numbers.
 - Unbounded or larger caches (megamorphic tables) were rejected: they add a hash probe that the
   generic path already pays.

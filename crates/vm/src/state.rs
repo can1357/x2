@@ -78,7 +78,7 @@ pub enum Driver {
     Match,
 }
 
-/// Inline-cache quickening mode (Phase 6; stored now so the flags exist from the start).
+/// Inline-cache quickening mode .
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Quicken {
     /// Quicken hot sites.
@@ -2545,7 +2545,7 @@ impl VmThread {
     }
 
     /// `sys.is_finalizing()`: true once [`crate::program::run_file`] has run the exit hooks,
-    /// for the shutdown work after them (the Phase 7 finalisation of remaining objects).
+    /// for the shutdown work after them (the finalisation of remaining objects).
     /// As in CPython 3.14.6, the exit hooks themselves (`atexit` callbacks) still see
     /// `False`.
     pub const fn is_finalizing(&self) -> bool {
@@ -2691,7 +2691,7 @@ impl VmThread {
             .is_some_and(|ty| self.rt.type_of(value) == ty)
     }
 
-    /// Services the collector's queues (`POLL_WEAKREF`, gc.md "Phase 7 design" (d)): the
+    /// Services the collector's queues (`POLL_WEAKREF`, gc.md "Design" (d)): the
     /// queued weak-reference callbacks first, then every queued finalizer, in queue order:
     /// generators, coroutines and async generators through [`generator::finalize`], every
     /// other object through `objects::finalize::finalize` (`__del__`, native resources).
@@ -2833,7 +2833,7 @@ impl VmThread {
         })
     }
 
-    /// Runs the finalizers due at interpreter exit (gc.md "Phase 7 design" (d), CPython's
+    /// Runs the finalizers due at interpreter exit (gc.md "Design" (d), CPython's
     /// `_PyGC_CollectNoFail` at shutdown): a full collection if there may be observable
     /// work, followed by its queues, then every
     /// registered object not finalized yet (suspended generators inside try/with, coroutines

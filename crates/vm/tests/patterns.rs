@@ -537,7 +537,7 @@ fn interpolation_repr_preserves_container_cycle_recursion_and_identity() {
     assert_eq!(hashing::hash(&mut vm.rt, i).unwrap(), hash);
 }
 
-// Requires packages A (indexing), B (calls), and C (the Phase 4 source importer).
+// Requires indexing, calls, and the source importer.
 // The source is the exact import-time type-discovery prefix of CPython 3.14.6's
 // Lib/string/templatelib.py, isolated from the rest of the string package.
 #[test]

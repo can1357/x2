@@ -2,7 +2,7 @@
 
 ## Decision
 
-Running unmodified `cp315-cp315` wheels is a goal, reversing the **permanent** refusal in PLAN-2 E6. The refusal in ADR 0056 remains the correct **current behavior**. A wheel tag applies to every wheel with that tag, not just the four applications in the acceptance suite. A list of exported symbols, a successful `dlopen`, or even a NumPy import does not establish ABI compatibility. Do not expose an opt-in tag or accept renamed stock modules as a shortcut.
+Running unmodified `cp315-cp315` wheels is a goal, reversing the earlier **permanent** refusal of version-specific CPython binaries. The refusal in ADR 0056 remains the correct **current behavior**. A wheel tag applies to every wheel with that tag, not just the four applications in the acceptance suite. A list of exported symbols, a successful `dlopen`, or even a NumPy import does not establish ABI compatibility. Do not expose an opt-in tag or accept renamed stock modules as a shortcut.
 
 A candidate representation is a real CPython-layout C object for every value exposed to a full-ABI extension. A second, periodically refreshed copy of writable state is not that representation. A C write can be followed by a callback into Python before the outer C call returns; a C extension can keep a reference, a slot function or a pointer into a still-live object across calls. Reads and writes must already agree at those boundaries. The stable ABI and the ABI for extensions built from x2's headers remain separate contracts.
 

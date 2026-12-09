@@ -74,7 +74,7 @@ numba's tolerance. The code generator is ported over x2's AST and symbol table.
   - The numba wheel in x2's index builds, and its smoke test (`@njit` over a NumPy array,
     `@vectorize`) prints what CPython prints.
 - **Initial suite comparison (Nov 23).** Of 20 test modules, 13 gave the same results as
-  CPython, about 5,600 tests among them. Remaining work is listed in `TODO.md` §1 (numba).
+  CPython, about 5,600 tests among them.
 - Code numba builds with `exec()`/`compile()` is twinned from kept sources
   (`_x2.keep_compiled_sources()`). The command-line program (`-c` or stdin) retains its
   text from the start, so a numba import in that program need not have run at compile time.

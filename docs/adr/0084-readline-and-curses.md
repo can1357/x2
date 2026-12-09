@@ -5,7 +5,7 @@
 x2 had no `readline`, `_curses` or `_curses_panel`: `import readline, curses, curses.panel`
 failed, the basic REPL (`PYTHON_BASIC_REPL=1`, `TERM=dumb`) had no line editing, history or
 completion, `input()` on a terminal had no editing, and `site.register_readline` could not keep
-`~/.python_history` for the basic REPL (`TODO.md` §5). The default REPL is `_pyrepl`, which
+`~/.python_history` for the basic REPL. The default REPL is `_pyrepl`, which
 already worked and does its own editing.
 
 CPython's `Modules/readline.c` (1,900 lines), `_cursesmodule.c` (5,900 lines plus 4,500 of
@@ -64,7 +64,7 @@ the system libraries: `/usr/lib/libedit.3.dylib` (`readline.backend == 'editline
   `~/.python_history`. `corpus/tools/pty_sessions.py` compares terminal sessions (basic REPL
   editing, seeded history, completion, multi-line input, Ctrl-C/Ctrl-D, `TERM=dumb`, `_pyrepl`
   history, `input()`, full-screen `curses` and `curses.panel` programs) byte for byte with the
-  oracle; `docs/readline-curses-status.md` has the `test_readline`/`test_curses` numbers.
+  oracle.
 - Deviations: the modules are extension files, so they have `__file__` and are not in
   `sys.builtin_module_names` (ADR 0082); a host without readline or ncurses builds x2 without
   the module (`ModuleNotFoundError`, as a CPython configured without it). Concurrent `input()`

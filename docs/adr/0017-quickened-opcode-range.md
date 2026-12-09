@@ -2,7 +2,7 @@
 
 ## Context
 
-PLAN.md §2.6 reserves `0xd0–0xdd` for the quickened forms of Phase 6, and the abi opcode table
+The bytecode design reserves `0xd0–0xdd` for the quickened forms, and the abi opcode table
 filled it exactly: `LOAD_ATTR_SLOT` … `GET_ITEM_DICT`, 14 forms. Designing the inline caches
 (`docs/contracts/caches.md`) showed three more forms carry most of the attribute traffic of the
 benchmark suite:
@@ -26,7 +26,7 @@ rather than testing `0xd0..=0xdd`. The abi tests check the families, not the ran
 
 The free-byte census is in `crates/abi/src/opcodes.rs` (`reserved_ranges_are_empty`). The
 attribute benchmarks (attr_access 5.1×, deltablue 4.1×, raytrace 2.6× slower than the oracle
-before Phase 6) are dominated by instance stores, module attribute loads and class constants.
+before quickening) are dominated by instance stores, module attribute loads and class constants.
 
 ## Consequences
 
@@ -34,13 +34,13 @@ before Phase 6) are dominated by instance stores, module attribute loads and cla
   `Op::canonical()` are unaffected.
 - Further forms take bytes from `0xbd–0xce` downwards, recorded in the opcode table. The
   quickening rule is unchanged: only the core word's opcode byte changes, within a family.
-- JIT (Phase 9): the recorder recognises quickened forms through `Op::canonical()`, so their
+- JIT: the recorder recognises quickened forms through `Op::canonical()`, so their
   bytes do not matter.
 
 ## Alternatives rejected
 
 - Renumbering the block to keep the forms contiguous: churn in the abi table and every
   disassembler test, for no runtime benefit.
-- Taking a JIT or instrumentation byte: those ranges are reserved by PLAN.md §2.10.
-- Doing without the forms: the three cases would stay on the generic path, against Gate 6's
-  hit-rate target.
+- Taking a JIT or instrumentation byte: those ranges are reserved (`docs/contracts/jit-room.md`).
+- Doing without the forms: the three cases would stay on the generic path, against the
+  90 % hit-rate target for attribute, global and call sites.

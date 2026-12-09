@@ -2,8 +2,7 @@
 
 ## Context
 
-x2 runs one mutator per interpreter (PLAN.md §1 "Threads"; PLAN-2 T1 schedules threads for
-Phase 15): every `threading.Thread` start raises `RuntimeError: can't start new thread`. That blocks
+x2 runs one mutator per interpreter: every `threading.Thread` start raises `RuntimeError: can't start new thread`. That blocks
 `test_ssl` (105 failures), `test_hashlib`, `concurrent.futures`, `asyncio.to_thread`, `pip`, numpy's
 thread tests, PyO3 extensions that call Python from their own threads (ADR 0078), and x2 running
 its own tools (`corpus/tools/micro.py`).
@@ -20,7 +19,7 @@ The code assumes one thread in three structural ways (inventory: `docs/design/th
   live in shared code objects: a second engine would run the first one's traces and restore the wrong
   snapshots.
 
-TODO §1 asked for the choice between a GIL and free-threading. x2 has no reference counts, which
+The choice is between a GIL and free-threading. x2 has no reference counts, which
 removes CPython's largest free-threading cost, but free-threading would also need per-thread
 allocation buffers, atomic code mutation, concurrent-safe trace patching and flushing, per-object
 container locks and a free-threaded C API ABI.
@@ -48,7 +47,7 @@ container locks and a free-threaded C API ABI.
    reports every thread's value stack precisely and `[floor, stack base)` conservatively (a new
    `gc::Roots::conservative`). C code running without the GIL is never scanned: the floor is the
    innermost `CallScope`'s, and C keeps what it uses alive through owned references (reference counts
-   are roots, PLAN-2 E5), as CPython requires.
+   are roots), as CPython requires.
 5. **JIT:** one engine and one code area per tier per interpreter; the per-thread engine cells
    (decline, redirect, tracing inhibition, own-activation count, baseline exit word) are swapped at a
    switch. No recording spans a hand-off: a forced switch waits for the recording to end, and a release
@@ -73,7 +72,7 @@ the recursion limit long before either fills); x2's waits use the private macOS 
 ## Evidence
 
 - Inventory of all single-mutator assumptions with citations: `docs/design/threads.md` §2.
-- The JIT side's recommendation (TODO §1) and its inventory: one engine per interpreter is forced by
+- The JIT side's recommendation and its inventory: one engine per interpreter is forced by
   shared anchors (`jit_api.rs:166,248,292,354`, `exit.rs:463-482`).
 - The swap keeps every cast site, `capi`'s single `RT` (`lib.rs:81`), the signal bridge's `POLL`
   (`bridge.rs:14-15`) and machine-code offsets valid; a pointer-per-thread layout would rewrite them.

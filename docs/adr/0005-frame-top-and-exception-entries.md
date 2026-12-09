@@ -2,7 +2,7 @@
 
 ## Context
 
-PLAN.md §2.5 F1: the collector scans `[stack_start, top)` with
+`docs/contracts/frames-calls.md` F1: the collector scans `[stack_start, top)` with
 `top = th.base + code(th.base[-2]).framesize`, then fills `[top, high_water)` with `None`. F2
 makes calls zero-copy: the caller's argument window becomes the callee's first slots. A call may
 pass more positional arguments than the callee has slots: `def f(*args)` called with 100
@@ -11,7 +11,7 @@ packs the excess into the `*args` tuple. The binder allocates, so a collection c
 those arguments lie above `BASE + framesize`, where F1's rule would treat them as stale and clear
 them. The same holds for an `ENTRY` frame pushed by Rust with many arguments.
 
-PLAN.md §2.5 also describes exception-table entries as `{start, end, target, exc_dst, …}`
+The original frame design also described exception-table entries as `{start, end, target, exc_dst, …}`
 (24 bytes). The compiler crate's `ExceptionEntry` is `{start, end, target, exc_dst}`, four `u32`s.
 
 ## Decision
@@ -35,7 +35,7 @@ or nesting field is needed.
 ## Consequences
 
 - The scan may keep a few stale argument values alive until the frame returns; harmless.
-- Phase 7 (generations, incremental marking): the stack extent rule stays the same; the
+- Generations and incremental marking: the stack extent rule stays the same; the
   high-water clearing still bounds stale slots.
 - JIT: a trace's frame snapshot must record `nargs` along with `framesize` for frames whose
   binder has not yet run (only at call boundaries); after binding, `framesize` suffices.

@@ -4,7 +4,7 @@
 
 ## Context
 
-PLAN.md §2 leaves the import system to Phase 4. CPython's import is `importlib._bootstrap`
+CPython's import is `importlib._bootstrap`
 in Python, driven by `sys.meta_path`, `sys.path_hooks` and `sys.path_importer_cache`. Programs
 and the standard library customise all three. Running importlib's Python bootstrap for every
 import is slow, and the interpreter needs a standard library to run against.

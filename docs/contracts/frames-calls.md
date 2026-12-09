@@ -1,10 +1,10 @@
 # Frames, calls and exceptions
 
-Covers PLAN.md §2.5: frames, calls and exceptions.
+Covers frames, calls and exceptions.
 
 Crates that must obey this contract: `abi`, `compiler`, `vm`, `objects`, `gc`, `builtins`.
 
-Supporting research: `reports/06-calls-control.md` §3–4; `reports/04-gc-memory.md` §4. PLAN.md wins wherever research disagrees.
+Supporting research: `reports/06-calls-control.md` §3–4; `reports/04-gc-memory.md` §4. This contract wins wherever research disagrees.
 
 One value stack per thread: a single reserved virtual region (64 MiB, guard page) that **never moves**. `BASE` pointers stay valid for the life of a frame.
 
@@ -21,7 +21,7 @@ BASE+0… parameters, other locals, then temporaries; `Code.framesize` slots
 - **F2** Calls are zero-copy. The compiler evaluates the callee into slot `B-2` and the arguments into `B…B+n-1`, leaving `B-4, B-3, B-1` free. The call handler writes the three raw words and sets `BASE += B`. At a call, no live caller temporary sits at or above `B-4`.
 - **F3** `ENTER` is the first instruction of every code object. It checks stack space, sets non-parameter locals to Unbound, and is the hook point for tracing and (later) hot counters. Call handlers only bind arguments and write the header.
 - **F4** `RETURN` writes the result to `caller_base[ret_dst]`, restores `BASE = caller_base`, `PC = ret`, `KBASE = func(caller_base[-2]).kbase`.
-- **F5** Python→Python calls never recurse on the native stack. Rust helpers that must call Python (dunder fallbacks, `sorted(key=…)`) call `vm::call`, which pushes an ENTRY frame above `top` and runs a nested driver. The recursion and native-stack caps raise `RecursionError` for an incoming Python frame and `RangeError` for an incoming JavaScript frame. Kind `CONT` is reserved so hot dunders (`__init__`, `__eq__`, `__iter__`/`__next__`) can become continuation frames in Phase 8.
+- **F5** Python→Python calls never recurse on the native stack. Rust helpers that must call Python (dunder fallbacks, `sorted(key=…)`) call `vm::call`, which pushes an ENTRY frame above `top` and runs a nested driver. The recursion and native-stack caps raise `RecursionError` for an incoming Python frame and `RangeError` for an incoming JavaScript frame. Kind `CONT` is reserved so hot dunders (`__init__`, `__eq__`, `__iter__`/`__next__`) can become continuation frames.
 - **F6** `LOAD_METHOD A` writes the function to `R[A]` and the receiver or `NoSelf` to `R[A+2]`. `CALL_METHOD` with a receiver calls with `n+1` arguments; with `NoSelf` it builds the header one slot higher (`BASE = B+1`) instead of moving arguments. When the site has keyword names, they name only the trailing explicit arguments; the staged receiver is always positional.
 - **F7** Argument binding: `fast_arity` match takes the exact-positional path (`receiver_arity` when the call's receiver leads the values, which also admits `JavaScript` code whose slot 0 is `this`). Everything else (keywords, defaults, `*args`, `**kwargs`, keyword-only, positional-only) goes to one binder in Rust, which is the only implementation of Python's binding rules.
 - **F8** Generators and coroutines own a saved slot array. Resume copies it onto the stack above `top` as a GEN frame; yield copies it back. Generator code keeps its generator object in local slot 0. This is deliberately simple; revisit only if profiles show the copy.

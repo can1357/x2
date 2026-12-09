@@ -1,6 +1,6 @@
 //! Frames and their call and return protocols.
 //!
-//! Frames (PLAN.md §2.5, F1–F5; codegen.md §1.1): header words, frame tops, the Python call
+//! Frames (codegen.md §1.1): header words, frame tops, the Python call
 //! and return protocol, the nested-driver entry Rust uses to run Python (`ENTRY` frames), and
 //! the collector's view of the value stack.
 //!
@@ -21,7 +21,7 @@
 //!   instruction the Rust caller's frame was executing (for frame walking), never resumed.
 //! - `GEN`: a running generator; see [`crate::generator`].
 //! - `CONT`: a Python function called by an instruction without a call window (a class
-//!   call's `__init__`, a property, a special method; F5, Phase 8): pushed above the running
+//!   call's `__init__`, a property, a special method; F5): pushed above the running
 //!   frame's top by [`enter_cont`] and friends; `RETURN` runs the continuation its
 //!   `FrameInfo` flags name in the caller's context ([`return_cont`], [`crate::dunder`]).
 //!   It may keep up to [`MAX_SAVED_SLOTS`] values just below its header

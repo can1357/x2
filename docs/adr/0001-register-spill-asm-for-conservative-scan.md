@@ -2,7 +2,7 @@
 
 ## Context
 
-PLAN.md §1 limits hand-written assembly to the branch barrier of §2.7. PLAN.md §2.3 makes the native stack and registers conservative GC roots. A pointer that lives only in a callee-saved register at the moment a collection starts is invisible to a stack walk unless the registers are first written to memory. `getcontext` is unavailable on macOS, and `setjmp` cannot be called soundly from Rust.
+x2 limits hand-written assembly to the branch barrier of the dispatch loop. The collector treats the native stack and registers as conservative GC roots. A pointer that lives only in a callee-saved register at the moment a collection starts is invisible to a stack walk unless the registers are first written to memory. `getcontext` is unavailable on macOS, and `setjmp` cannot be called soundly from Rust.
 
 ## Decision
 
@@ -12,7 +12,7 @@ PLAN.md §1 limits hand-written assembly to the branch barrier of §2.7. PLAN.md
 
 The threaded interpreter keeps `pc`, `base`, `kbase`, the dispatch table, the thread pointer and the current instruction in x20–x25 on aarch64 (`blueprint/proto.rs`, verified from the generated assembly). Those registers are callee-saved under the C ABI, so a slow path may leave them in registers across the call that triggers a collection.
 
-## Follow-up: native floor (Phase 7)
+## Follow-up: native floor (generational collector)
 
 The same register-spill assembly, now a private `#[inline(always)]` helper in `crates/gc/src/native_stack.rs`, has a second caller: `gc::NativeFloor::capture()`, an `#[inline(never)]` function that stores the callee-saved registers, as its caller holds them, into a `#[repr(C)]` snapshot returned to that caller.
 

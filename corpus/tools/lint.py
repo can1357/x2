@@ -2,7 +2,7 @@
 
 Usage: lint.py [TIER|PATH ...]      (default: every tier)
 
-Checks (PLAN.md §3.2): header lines; at most 60 lines outside t7; and, on the
+Checks: header lines; at most 60 lines outside t7; and, on the
 AST, ``id()``, ``hash()`` of non-numbers whose value can be printed, ``is`` on
 numbers or strings, ``sys.getrefcount``/``sys.getsizeof``, ``__del__``,
 ``weakref``/``gc``, wall-clock time, unseeded or OS randomness, process ids,
@@ -21,9 +21,9 @@ from testfile import (HEADER_FORMS, MAX_LINES, TIERS, UNLIMITED_TIER, HeaderErro
                       is_test, parse_header, test_of_expectation, tier_dir, tier_of)
 
 BANNED_MODULES = {
-    "gc": "gc calls depend on the collector (PLAN §3.2)",
-    "weakref": "weakref timing depends on the collector (PLAN §3.2)",
-    "_weakref": "weakref timing depends on the collector (PLAN §3.2)",
+    "gc": "gc calls depend on the collector",
+    "weakref": "weakref timing depends on the collector",
+    "_weakref": "weakref timing depends on the collector",
     "secrets": "OS randomness is not reproducible",
     "tracemalloc": "allocation tracking is implementation-specific",
 }
@@ -37,7 +37,7 @@ WALL_CLOCK = {
 # These read the clock only when called without a time argument.
 WALL_CLOCK_WITHOUT_ARGS = {"time.localtime", "time.gmtime", "time.ctime", "time.asctime", "time.strftime"}
 NONDETERMINISTIC = {
-    "sys.getrefcount": "sys.getrefcount is refcount-visible behaviour (PLAN §3.2)",
+    "sys.getrefcount": "sys.getrefcount is refcount-visible behaviour",
     "sys.getsizeof": "object sizes are implementation-specific",
     "os.urandom": "OS randomness is not reproducible",
     "os.getrandom": "OS randomness is not reproducible",
@@ -196,7 +196,7 @@ class Linter(ast.NodeVisitor):
     def check_reference(self, node: ast.AST, name: str) -> None:
         """Reject a reference to a wall-clock or otherwise non-reproducible function."""
         if name in WALL_CLOCK:
-            self.report(node, f"`{name}` reads wall-clock time or depends on timing (PLAN §3.2)")
+            self.report(node, f"`{name}` reads wall-clock time or depends on timing")
         elif name in NONDETERMINISTIC:
             self.report(node, f"`{name}`: {NONDETERMINISTIC[name]}")
 
@@ -208,7 +208,7 @@ class Linter(ast.NodeVisitor):
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         if node.name == "__del__":
-            self.report(node, "`__del__`: finalizer timing depends on the collector (PLAN §3.2)")
+            self.report(node, "`__del__`: finalizer timing depends on the collector")
         self.generic_visit(node)
 
     visit_AsyncFunctionDef = visit_FunctionDef
@@ -218,7 +218,7 @@ class Linter(ast.NodeVisitor):
         for index, op in enumerate(node.ops):
             if isinstance(op, (ast.Is, ast.IsNot)) and any(
                     self.is_value_object(side) for side in operands[index:index + 2]):
-                self.report(node, "`is` on a number or string: identity of equal values differs (PLAN §2.2 V6)")
+                self.report(node, "`is` on a number or string: identity of equal values differs")
         self.generic_visit(node)
 
     def is_value_object(self, node: ast.expr) -> bool:
@@ -232,7 +232,7 @@ class Linter(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         name = self.name(node.func)
         if name == "id":
-            self.report(node, "`id()`: object ids differ between implementations (PLAN §3.2)")
+            self.report(node, "`id()`: object ids differ between implementations")
         elif name == "hash":
             self.check_hash(node)
         elif name == "print":
@@ -242,7 +242,7 @@ class Linter(ast.NodeVisitor):
         elif name in ORDERING_SINKS and any(self.is_set(arg) for arg in node.args):
             self.report(node, f"`{name}()` of a set exposes set iteration order; use sorted(...)")
         elif name in WALL_CLOCK_WITHOUT_ARGS and len(node.args) < (2 if name == "time.strftime" else 1):
-            self.report(node, f"`{name}()` without a time argument reads the wall clock (PLAN §3.2)")
+            self.report(node, f"`{name}()` without a time argument reads the wall clock")
         elif name and name.startswith("random."):
             self.check_random(node, name)
         elif isinstance(node.func, ast.Attribute):
@@ -253,16 +253,16 @@ class Linter(ast.NodeVisitor):
         """``hash(x)`` is fine for numbers, or when only compared; anything else may print a salted or address hash."""
         literal = len(node.args) == 1 and is_numeric_literal(node.args[0])
         if not literal and not isinstance(self.parents.get(node), ast.Compare):
-            self.report(node, "`hash()` of a non-number whose value can be printed (PLAN §3.2); "
+            self.report(node, "`hash()` of a non-number whose value can be printed; "
                               "compare hashes instead of printing them")
 
     def check_random(self, node: ast.Call, name: str) -> None:
         """Randomness must come from an explicitly seeded generator."""
         if name in ("random.Random", "random.seed"):
             if not node.args:
-                self.report(node, f"`{name}()` without a seed is not reproducible (PLAN §3.2)")
+                self.report(node, f"`{name}()` without a seed is not reproducible")
         elif not self.seeded:
-            self.report(node, f"`{name}()` without a `random.seed(<value>)` call is unseeded (PLAN §3.2)")
+            self.report(node, f"`{name}()` without a `random.seed(<value>)` call is unseeded")
 
     def check_method(self, node: ast.Call) -> None:
         """Set ``.pop()`` and ``str.join(set)`` expose iteration order; ``"...".format(set)`` prints a set."""
@@ -278,7 +278,7 @@ class Linter(ast.NodeVisitor):
     def check_printed(self, node: ast.AST, values: list[ast.expr]) -> None:
         """Values converted to text must not contain a set."""
         if any(self.holds_set(value) for value in values):
-            self.report(node, "printing a set/frozenset directly; print sorted(s) instead (PLAN §3.2)")
+            self.report(node, "printing a set/frozenset directly; print sorted(s) instead")
 
     def visit_FormattedValue(self, node: ast.FormattedValue) -> None:
         self.check_printed(node, [node.value])
@@ -363,7 +363,7 @@ def orphans(tests: list[Path], targets: list[str]) -> list[str]:
 def main() -> int:
     """Command-line entry point."""
     oracle.ensure()
-    parser = argparse.ArgumentParser(description="Lint corpus program tests (PLAN.md §3.2).")
+    parser = argparse.ArgumentParser(description="Lint corpus program tests.")
     parser.add_argument("targets", nargs="*", help="tiers (1-7 or t1-t7), files or directories")
     args = parser.parse_args()
     tests = discover(args.targets)

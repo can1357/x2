@@ -2,7 +2,7 @@
 
 ## Context
 
-`TODO.md` listed "typed storage: lists of ints or floats without boxes, instance slots holding
+x2's speed list had "typed storage: lists of ints or floats without boxes, instance slots holding
 unboxed floats, so numeric traces load and store machine values" as a speed item, after PyPy's
 list strategies and V8/PyPy typed fields. x2's `Value` is NaN-boxed
 (`docs/contracts/value.md`): a float is stored as its raw bits, an immediate int is tagged,

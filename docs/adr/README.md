@@ -1,6 +1,6 @@
 # Architecture decision records
 
-The orchestrator writes an ADR before a frozen contract change lands. PLAN.md §2 deviations require an ADR; PLAN.md also requires ADRs for external crates outside its approved list and for the default-driver decision at Gate 5.
+An ADR is written before a contract change lands. Deviations from the core design require an ADR, as do external crates outside the pre-approved list (a bigint crate behind x2's own `BigInt`, `unicode-ident`, `unicode-normalization`, `libc`, `memchr`, a shortest-round-trip float-digit crate) and the choice of the default interpreter driver.
 
 ## Numbering and format
 
@@ -32,7 +32,7 @@ The oracle observations, measurements or other evidence supporting it.
 | 0004 | Native functions use the objects crate's `NativeFn` signature | [0004](0004-native-function-signature.md) |
 | 0005 | Frame top is `BASE + max(framesize, nargs)`; 16-byte exception entries | [0005](0005-frame-top-and-exception-entries.md) |
 | 0006 | `Thread.depth` counts Python frames at every frame push | [0006](0006-recursion-depth-counts-python-frames.md) |
-| 0007 | Suspended generators are not closed at exit before Phase 7 | [0007](0007-generators-not-finalized-at-exit.md) |
+| 0007 | Suspended generators are not closed at exit before the finalizer queue | [0007](0007-generators-not-finalized-at-exit.md) |
 | 0008 | Native standard-library modules are lazily initialised Rust modules | [0008](0008-native-stdlib-modules-in-builtins.md) |
 | 0009 | Weak references on a tracing collector | [0009](0009-weak-references-and-deferred-finalisation.md) |
 | 0010 | One generic family for Rust-owned native objects | [0010](0010-generic-native-object-family.md) |
@@ -81,7 +81,7 @@ The oracle observations, measurements or other evidence supporting it.
 | 0058 | C API containers: unfilled list slots, frozenset filling, macro stores | [0058](0058-capi-container-deviations.md) |
 | 0059 | C API callables: message attribution, synthesized method definitions, static docs | [0059](0059-capi-callables.md) |
 | 0060 | JIT runtime: a per-thread engine object, anchor bytes with a saved byte, exits found by stack arithmetic | [0060](0060-jit-runtime-engine-anchors-exits.md) |
-| 0061 | The IR recorder core: loop closing, specialised truthiness, Phase 13 limits | [0061](0061-ir-recorder-core.md) |
+| 0061 | The IR recorder core: loop closing, specialised truthiness, numeric-loop JIT limits | [0061](0061-ir-recorder-core.md) |
 | 0062 | The loop optimiser: copy-substitution without int/float conversion | [0062](0062-loop-optimiser.md) |
 | 0063 | Inlined Python calls in the recorder: limits and checks at trace entry | [0063](0063-inlined-python-calls.md) |
 | 0070 | C API text and buffers: fresh-string mutation, capsule finalizers, deferred C releases | [0070](0070-capi-text-buffer-deviations.md) |

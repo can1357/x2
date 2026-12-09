@@ -2,7 +2,7 @@
 
 ## Context
 
-PLAN.md §2.5 F5 gives `Thread` a recursion counter for nested drivers: Rust helpers that call
+`docs/contracts/frames-calls.md` F5 gives `Thread` a recursion counter for nested drivers: Rust helpers that call
 Python run a nested driver, and "a recursion counter raises `RecursionError`". Python-to-Python
 calls never nest drivers, so under that rule `def f(): f()` recursed until the 64 MiB value stack
 ran out (hundreds of thousands of frames), while CPython raises at `sys.getrecursionlimit()`
@@ -39,7 +39,7 @@ n at the recursion depth d: the limit is too low` when `d >= n`.
   CPython's `py_recursion_remaining`.
 - Every frame-pushing path must use the vm helpers; codegen.md's `ENTER` row and §1.6 say "the
   frame push", and `abi::Thread.depth` documents the new meaning.
-- Phase 8 continuation frames (`CONT`) count like any frame.
+- Continuation frames (`CONT`) count like any frame.
 - JIT: compiled code that inlines a call keeps the depth exact at side exits (a snapshot
   materialising N inlined frames adds N), or checks the limit for the whole inlined chain at
   trace entry.
@@ -50,4 +50,4 @@ n at the recursion depth d: the limit is too low` when `d >= n`.
   and show in tracebacks.
 - Bounding Python recursion by value-stack space only: wrong depth for programs that print or
   depend on it.
-- Counting only nested drivers (PLAN.md as written): ignores Python-to-Python recursion.
+- Counting only nested drivers (the original F5 rule): ignores Python-to-Python recursion.

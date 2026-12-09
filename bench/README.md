@@ -1,6 +1,6 @@
 # Benchmarks
 
-Each `bench/<name>.py` is a kernel (PLAN.md §3.3); the same kernels also live in T7.
+Each `bench/<name>.py` is a kernel; the same kernels also live in T7.
 
 ## Kernel format
 
@@ -466,7 +466,7 @@ Run performance comparisons through `tools/remote.py`, for example
 Build and time the baseline, candidate and pinned CPython on that host; do not use a
 local arm64 time as the baseline for an x86-64 speedup.
 
-`tools/remote.py` mirrors the checkout's source to `xeon.internal` (Linux, x86-64), at the same
+`tools/remote.py` mirrors the checkout's source to a remote host (Linux, x86-64), at the same
 absolute path, and runs a command there in the directory matching the local one. Each call sends
 only content the box has not seen, cargo stays incremental there, and a new ovnfs checkout starts
 from a copy-on-write clone of the last synced tree, `target/` included. `--help` covers the rest.
@@ -563,8 +563,8 @@ Gates assert performance with these options. Each applies to every `x2` configur
 and compares against the oracle measured in the same invocation, so `oracle` must be in `--impls`.
 "Best", "speed" and "cost" below are by `--metric`. Gates that claim speed across different code
 (x2 against the oracle, the JIT against the interpreter) pass `--metric=cpu`: their thresholds
-are seconds and speedups calibrated in PLAN.md, and CPU time leaves out the scheduler's waits.
-Gate 9, which bounds what a change to the same interpreter costs, passes `--metric=instructions`:
+are seconds and speedups calibrated against the oracle, and CPU time leaves out the scheduler's waits.
+`cargo x gate 9`, which bounds what a change to the same interpreter costs, passes `--metric=instructions`:
 
 | Option | Fails when |
 |---|---|
@@ -579,7 +579,7 @@ Gate 9, which bounds what a change to the same interpreter costs, passes `--metr
 
 `--no-quicken`, `--deopt-stress`, `--deopt-seed=N`, `--gc-stress` and `--gc-verify` are passed to
 every `x2` configuration and recorded in its history `flags`. `--check-only` stops after the output
-comparison (no timing, no history); Gate 7 runs `binary_trees float_ops raytrace deltablue
+comparison (no timing, no history); `cargo x gate 7` runs `binary_trees float_ops raytrace deltablue
 --impls=oracle,match,threaded --gc-verify --check-only`, kernels whose old generation is large
 enough for real incremental marking slices. `--cache-stats` (implied by `--require-hit-rate`) adds, after the
 timed runs, one untimed run per kernel and `x2` configuration with `x2 --cache-stats`, sums the
@@ -592,15 +592,15 @@ prints one line to stderr at exit:
 total_pause_us=N pause_histogram=N,N,…` (bucket `i` counts pauses of `2**i` to `2**(i+1)` µs; the
 first also counts shorter pauses, the last longer ones). The record is printed with a compact
 histogram and stored as `gc` in that kernel's history line for the configuration. A missing or
-malformed line fails the run. Gate 7 runs `--impls=oracle,nojit --metric=cpu --tag=gate7 --gc-stats`.
+malformed line fails the run. `cargo x gate 7` runs `--impls=oracle,nojit --metric=cpu --tag=gate7 --gc-stats`.
 
-Gates 5–9 measure the interpreter alone. Gate 5 runs `--impls=oracle,nojit --metric=cpu --tag=gate5 --require-under=count_loop=0.22` (`count_loop.py`
+`cargo x gate 5` through `cargo x gate 9` measure the interpreter alone. `cargo x gate 5` runs `--impls=oracle,nojit --metric=cpu --tag=gate5 --require-under=count_loop=0.22` (`count_loop.py`
 runs 44,000,000 iterations, so 0.22 s is 5 ns/iteration) and
-`--require-faster=fib,fannkuch,spectral_norm,nqueens`. Gate 6 requires `--require-faster=all`,
+`--require-faster=fib,fannkuch,spectral_norm,nqueens`. `cargo x gate 6` requires `--require-faster=all`,
 `--require-hit-rate` 0.9 for `attr`, `global` and `call`, and reports the speedup over
-`--baseline-tag=gate5`; Gate 8 adds `--require-geomean=2.0` and `--require-rss-at-most-oracle=all`,
+`--baseline-tag=gate5`; gate 8 adds `--require-geomean=2.0` and `--require-rss-at-most-oracle=all`,
 and runs `corpus/tools/instance_bytes.py` (peak-RSS bytes per live 4-attribute instance, x2 at
-most the oracle's; its docstring defines the measurement). Gate 9 measures what the hot counters
+most the oracle's; its docstring defines the measurement). `cargo x gate 9` measures what the hot counters
 cost (docs/contracts/jit.md §2) against a binary built without them:
 
 ```sh

@@ -1,4 +1,4 @@
-//! The `cell` family: one `Value`, `UNBOUND` when empty (PLAN.md §2.4). Closures hold cells,
+//! The `cell` family: one `Value`, `UNBOUND` when empty. Closures hold cells,
 //! never pointers into frames.
 //!
 //! # Python-visible attributes (for the builtins engineers)

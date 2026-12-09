@@ -2,7 +2,7 @@
 
 ## Context
 
-PLAN.md §2.5 F8: generators own a saved slot array; a resume copies it onto the stack as a
+`docs/contracts/frames-calls.md` F8: generators own a saved slot array; a resume copies it onto the stack as a
 `GEN` frame and a yield copies it back. Native consumers that only collect the items
 (`list(g)`, `tuple(g)`, `sorted(g)`, `"".join(g)`, `list.extend(g)`, which reach `list::extend_iterator`, and `sum`/`min`/`max`/`any`/`all` and
 set/dict construction, which pull per item) paid, per item, a native-stack check, a recursion-depth push, the

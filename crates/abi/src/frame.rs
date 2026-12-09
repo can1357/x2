@@ -1,4 +1,4 @@
-//! Frame header layout on the value stack (PLAN.md §2.5, contract v1).
+//! Frame header layout on the value stack (contract v1, `docs/contracts/frames-calls.md`).
 //!
 //! ```text
 //! BASE-4  caller_base   raw *mut Value                       CallerBase
@@ -59,7 +59,7 @@ pub enum FrameKind {
     Entry = 1,
     /// A resumed generator or coroutine frame; returning copies its slots back (F8).
     Gen = 2,
-    /// Reserved for Phase 8 continuation frames (F5).
+    /// Reserved for continuation frames (F5).
     Cont = 3,
 }
 

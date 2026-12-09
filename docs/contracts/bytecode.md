@@ -1,10 +1,10 @@
 # Bytecode, code objects, caches and verification
 
-Covers PLAN.md §2.6: bytecode, code objects, caches and verification.
+Covers bytecode, code objects, caches and verification.
 
 Crates that must obey this contract: `abi`, `compiler`, `vm`, `objects`, `gc`.
 
-Supporting research: `reports/08-bytecode.md` §4; `reports/00-synthesis.md` §3.4. PLAN.md wins wherever research disagrees.
+Supporting research: `reports/08-bytecode.md` §4; `reports/00-synthesis.md` §3.4. This contract wins wherever research disagrees.
 
 **Format** (report 08 §4.1), LuaJIT's field order:
 
@@ -27,7 +27,7 @@ X     a raw u32 payload word belonging to the previous instruction
 
 **Opcode authority.** `crates/abi/src/opcodes.rs` is the single source of truth for opcode numbers and operand modes. `reports/08-bytecode.md` §4.4 is the table it was transcribed from.
 
-**Opcode set.** The normative table is report 08 §4.4. Phase 0 transcribes it into one declarative macro in `crates/abi/src/opcodes.rs` (name, number, operand modes, X count, family) that generates the enum, the mode table, the disassembler rows and both dispatch tables.
+**Opcode set.** The normative table is report 08 §4.4. It is transcribed into one declarative macro in `crates/abi/src/opcodes.rs` (name, number, operand modes, X count, family) that generates the enum, the mode table, the disassembler rows and both dispatch tables.
 
 ```text
 00       WIDE
@@ -48,7 +48,7 @@ X     a raw u32 payload word belonging to the previous instruction
 80-8c    same, VK   (R op K)          90-9c  same, KV (K op R)
 a0-ac    same, in-place VV            b0-bc  same, in-place VK
 bd       TRY_COUNT_RANGE_BIT                         (guarded comprehension count; codegen.md §2.2.8)
-d0-dd    quickened forms (Phase 6): LOAD_ATTR_SLOT/DICT, STORE_ATTR_SLOT, LOAD_GLOBAL_CACHED,
+d0-dd    quickened forms: LOAD_ATTR_SLOT/DICT, STORE_ATTR_SLOT, LOAD_GLOBAL_CACHED,
          CALL_PY_EXACT, CALL_NATIVE, CALL_METHOD_PY_EXACT, GET_ITEM_LIST_INT/TUPLE_INT/DICT,
          ITER_NEXT_LIST/TUPLE/RANGE, LOAD_METHOD_FUNC
 e0-ef    reserved for JIT entry forms         f0-f5  JS quickened forms
@@ -78,7 +78,7 @@ Changes to report 08 made here:
 
 1. `ENTER` (0x67) exists; every code object starts with it.
 2. `WIDE` executes through a slow path instead of re-dispatching.
-3. Add template-string support for 3.14 (`BUILD_TEMPLATE`, `BUILD_INTERPOLATION` in the free 0x68-0x6f range) and whatever PEP 649 needs; assign numbers in Phase 0.
+3. Add template-string support for 3.14 (`BUILD_TEMPLATE`, `BUILD_INTERPOLATION` in the free 0x68-0x6f range) and whatever PEP 649 needs.
 4. Caches may hold raw object pointers (the heap doesn't move); the owning `Code` traces them.
 
 **Hot-path shapes** (the LuaJIT lessons):
@@ -88,7 +88,7 @@ Changes to report 08 made here:
   - Int and float fast path must not switch on the id. Compute `ord` = 0 less, 1 equal, 2 greater, 3 unordered, then `taken = (MASK[id] >> ord) & 1 ^ sense` with `MASK` = EQ `0b0010`, NE `0b1101`, LT `0b0001`, LE `0b0011`, GT `0b0100`, GE `0b0110`.
   - Standalone `CMP_*` keeps the rich-comparison result object; only the branch form truth-tests. `CMP_K A,B,C + X:flags` uses `R[B] op K[C]`, or `K[C] op R[B]` with bit 4 set. Its flags cannot select a branch sense.
 - Arithmetic handlers carry inline fast paths for INT×INT ([integer overflow contract](value.md)) and float×float, then call the generic protocol helper. `x + 1` compiles to `ADDVK`; small literals load with `LOAD_SMALLINT`.
-- `for` loops: `GET_ITER`, then `ITER_NEXT W,Riter + X:J32` at the loop bottom jumping back to the body. No `range` special-casing at compile time (`range` can be rebound); Phase 6 quickens on the actual iterator type.
+- `for` loops: `GET_ITER`, then `ITER_NEXT W,Riter + X:J32` at the loop bottom jumping back to the body. No `range` special-casing at compile time (`range` can be rebound); quickening specialises on the actual iterator type.
 - `while` loops are rotated so the conditional branch is the back-edge.
 - f-strings: format each piece, then one `BUILD_STR n`.
 - `and`/`or` return an operand through value-carrying branches; never materialize a bool.
@@ -102,10 +102,10 @@ Code (GC object): argcount, kwonly, posonly, flags, nlocals, framesize, names, q
   kblock: KBASE points at K[0]; fixed negative slots hold
           kbase[-1] iter cache, [-2] item cache, [-3] call cache, [-4] global cache, [-5] attr cache, [-6] Code
   exception table, position table (line, end line, column, end column per instruction; PEP 657)
-  loops[]: loop-header PC of every loop, plus hot[]: u16 counters (reserved, unused before Phase 9)
+  loops[]: loop-header PC of every loop, plus hot[]: u16 counters (reserved for the JIT)
 ```
 
-**Inline caches** (Phase 6): five per-kind arrays (attr, global, call, item, iter) indexed by the operand. Each record keeps an immutable name/aux index and mutable guards. Guard rules are in `reports/00-synthesis.md` §3.4: attribute hit = type `version` + layout check; global hit = dict identity + `keys_version`, then reload the live value. Monomorphic only. A site that keeps missing reverts to the generic opcode.
+**Inline caches**: five per-kind arrays (attr, global, call, item, iter) indexed by the operand. Each record keeps an immutable name/aux index and mutable guards. Guard rules are in `reports/00-synthesis.md` §3.4: attribute hit = type `version` + layout check; global hit = dict identity + `keys_version`, then reload the live value. Monomorphic only. A site that keeps missing reverts to the generic opcode.
 
 **Quickening:** only the low byte of the first word changes, within a family declared in the opcode table. Guards run before any visible effect; a miss runs the canonical operation once. `--no-quicken` and `--deopt-stress` (randomly fail guards) are test modes.
 

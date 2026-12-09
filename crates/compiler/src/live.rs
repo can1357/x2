@@ -8,7 +8,7 @@
 //! edges of delegation loops. The verifier checks the table with a forward analysis over the
 //! same [`Graph`].
 //!
-//! [`live_sets`] exposes the same fixed point per instruction (PLAN Phase 9: the recorder
+//! [`live_sets`] exposes the same fixed point per instruction (the recorder
 //! and a future JIT size snapshots by it). Everything here reads code through [`LiveCode`],
 //! so the runtime's loaded code objects are analysed exactly like compiler output.
 
@@ -662,7 +662,7 @@ fn solve_graph(graph: &Graph, live: &mut TempSets) {
     }
 }
 
-/// Per-instruction live-register sets of one code object (PLAN Phase 9), from [`live_sets`].
+/// Per-instruction live-register sets of one code object, from [`live_sets`].
 ///
 /// Row `i` is the set of registers live on entry to instruction `i` (the instruction
 /// starting at <code>[LiveSets::pc](i)</code>): every fixed slot `0 .. nlocals`, plus each
@@ -808,8 +808,8 @@ impl LiveSets {
     }
 }
 
-/// The per-instruction live-register sets of `code`, with per-loop-header sets (PLAN Phase 9;
-/// codegen.md §1.3.1).
+/// The per-instruction live-register sets of `code`, with per-loop-header sets
+/// (codegen.md §1.3.1).
 ///
 /// Same analysis as [`live_tops`], kept per register instead of reduced to a top. `None` when
 /// the code does not decode or an operand, edge or loop header does not fit (the verifier

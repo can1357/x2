@@ -69,13 +69,13 @@ points at is such a field, so it stays rooted. Nothing is in the heap to barrier
 
 ## 4. Work and owners
 
-1. Link signatures and the second entry point: `compile.rs`/`engine.rs` (VmJit), both
-   backends' entry and tail code (VmCore, VmJit).
+1. Link signatures and the second entry point: `compile.rs`/`engine.rs`, both
+   backends' entry and tail code.
 2. Recorder: when closing with `Link::Stop` into a trace that accepts the shape, emit the
    tail stores to the spill area instead of marking the slot; record the consumer's entry
-   with field values instead of a typed `SLOAD` + loads (record/mod.rs, VmRec).
-3. Sink pass: the last snapshot no longer marks a virtual slot's allocation (opt/sink.rs,
-   JitStudy); delayed stores of iterator state (same pass family).
+   with field values instead of a typed `SLOAD` + loads (record/mod.rs).
+3. Sink pass: the last snapshot no longer marks a virtual slot's allocation (opt/sink.rs);
+   delayed stores of iterator state (same pass family).
 4. Exit handler: the two exit forms (exit.rs, trace.rs, asm/snap.rs).
 5. Tests: differential fuzzing over nested loops with iterators and `range`, identity tests
    (`it is it` before and after an exit), `--jit-stress`/`--gc-stress`.

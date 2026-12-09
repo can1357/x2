@@ -27,7 +27,7 @@ measured or tested something else.
   older command line keeps its meaning. `capi/tools/test.py` takes the same `--mode`.
   `corpus/tools/bench.py`: `x2` and `default` run with no flags, `nojit`, `match`, `threaded` and
   `x2-no-hot` run the interpreter alone, `jit` is `--jit=on --baseline=off`, `baseline` is
-  `--jit=off --baseline=on`. Gates 3–9 and 11 test and measure the interpreter alone
+  `--jit=off --baseline=on`. `cargo x gate` 3–9 and 11 test and measure the interpreter alone
   (`--mode=interp`, `nojit`); the JIT gates use `--mode=jit`. `target/insn.py` configurations
   must name their flags.
 
@@ -46,7 +46,7 @@ measured or tested something else.
   `tools/envscan.py` (20 kernels at 33 environment sizes) clean with the defaults and with the
   interpreter; instructions with the defaults equal `--jit=on --baseline=off` within 0.3 % on
   every kernel.
-- CPython's own test modules (all 420 of the sweep lists in `docs/cpython-tests-status.md`)
+- CPython's own test modules (all 420 in the sweep lists)
   under the defaults against `--jit=off --baseline=off` (`target/scratch/Defaults/tiersweep.py`)
   found tier bugs the corpus and the fuzzer missed: function `==` folded to its recorded outcome
   in traces (test_inspect), wrong codec stream output, doubled mailbox writes, pickle failures

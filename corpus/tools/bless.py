@@ -59,7 +59,7 @@ def bless(test: Path, timeout: float) -> tuple[str, str]:
         if default_repr:
             return "REJECT", (f"stdout contains a default object repr "
                               f"{default_repr.group().decode(errors='replace')!r}; "
-                              "addresses differ between implementations (PLAN §3.2)")
+                              "addresses differ between implementations")
     for seed, run in zip(HASH_SEEDS[1:], runs[1:]):
         if run.stdout != first.stdout:
             return "REJECT", (f"stdout differs between PYTHONHASHSEED=0 and {seed} "

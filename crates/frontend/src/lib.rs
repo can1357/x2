@@ -1,7 +1,6 @@
 //! Python 3.15 front end: source bytes → tokens → arena AST → symbol table.
 //!
-//! The pipeline and every type shared between its stages are specified in
-//! `docs/contracts/frontend.md`:
+//! The pipeline and the types shared between its stages:
 //!
 //! - [`lex::decode`] turns file bytes into the decoded source every later
 //!   stage and every span refers to; [`lex::tokenize`] produces [`token::Token`]s.

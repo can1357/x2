@@ -1,4 +1,4 @@
-//! The slow-path convention (PLAN.md §2.7, D2, D3, D5): the only way a handler body calls
+//! The slow-path convention: the only way a handler body calls
 //! anything that can allocate, raise or run Python.
 //!
 //! # Slow paths (D3)

@@ -1,4 +1,4 @@
-//! The interface between the interpreter and a JIT engine (PLAN-2 J1; docs/contracts/jit.md §10).
+//! The interface between the interpreter and a JIT engine (docs/contracts/jit.md §10).
 //!
 //! `vm` cannot depend on the `jit` crate, so the interpreter talks to it through
 //! [`JitEngine`], a trait object the interpreter owns (`VmThread::set_jit_engine`). Nothing on an

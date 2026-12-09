@@ -58,7 +58,7 @@ Most of the gap was bookkeeping around objects whose life CPython ends at once:
    trace function or monitoring tool is active, and a `TRACE_FOREIGN` call is followed by an
    exit after it when its C code turned one on (helper `TRACING_OFF`), so `c_call`/`c_return`
    and Python events match CPython's from the call on.
-6. **Direct C call sites** (Nov 18, CapiSub4): a traced call of a C method definition
+6. **Direct C call sites**: a traced call of a C method definition
    (`call_c_method` body) without keywords whose arity fits its convention records as
    `TRACE_CDIRECT(site, callee, args…)`: the C API makes a site (`objects::descr::ForeignDirect`,
    `cfunction::DirectSite`) from the callee alone — definition, convention, how `self` is found
@@ -83,7 +83,7 @@ Most of the gap was bookkeeping around objects whose life CPython ends at once:
     reused for any value (contract §4.5); `PyLong_FromLong` in a C loop no longer allocates.
 11. **Call-scope exit**: the outermost `CallScope` calls the service only when it has work
     (`gc_hooks::service_due`).
-12. **`METH_VARARGS` argument tuples** (Nov 18, CapiSub5): the tuple is made in C from the
+12. **`METH_VARARGS` argument tuples**: the tuple is made in C from the
     arguments' C objects (`tuple::from_values`, CPython's `_PyTuple_FromArray`) instead of an
     x2 tuple and its bound mirror. *Lifetime:* count 1 while the call runs (C may test
     `Py_REFCNT(args) == 1` as on CPython); the trampoline releases its reference after the
@@ -91,7 +91,7 @@ Most of the gap was bookkeeping around objects whose life CPython ends at once:
     (stored, returned, appended) is an ordinary C-primary tuple, bound at its first crossing
     into Python, so its identity is stable from then on. `PyTuple_GET_ITEM` pointers into it
     stay valid while C holds the tuple (they are its owned item references).
-13. **Bound methods `PyObject_GenericGetAttr` makes** (CapiSub5): for a `method_descriptor`
+13. **Bound methods `PyObject_GenericGetAttr` makes**: for a `method_descriptor`
     of a C definition found on the type of an extension instance that has no instance dict,
     `PyObject_GenericGetAttr` makes CPython's `method_get` result in C
     (`cfunction::bound_method`): a C-primary `PyCMethodObject` (`m_ml`, `m_self` = the
@@ -107,18 +107,18 @@ Most of the gap was bookkeeping around objects whose life CPython ends at once:
     keep the generic path. A subclass's or a late `__getattribute__` never reaches
     `PyObject_GenericGetAttr` unless it calls `object.__getattribute__`/`super()`, which takes
     the same path.
-14. **Small handed-over tuples** (CapiSub5): the copy of a C-primary tuple handed to x2
+14. **Small handed-over tuples**: the copy of a C-primary tuple handed to x2
     (`tuple::plain_items`) keeps up to eight values on the stack (rooted) instead of a heap
     vector (numpy's shapes).
-15. **`PyObject_CallMethod` names** (CapiSub5): the method name is interned, as
+15. **`PyObject_CallMethod` names**: the method name is interned, as
     `PyObject_GetAttrString` does. A fresh name per call was stored as the key of the global
     method cache (`mro::lookup_cached`), whose young names are roots of the next minor
     collection, so every call promoted its name string (numpy's `str(dtype)` and
     `dtype.__reduce__` loops: the "1–2 objects per call kept past a collection").
-16. **`tp_alloc` of class statements** (CapiSub5): the C mirror of a Python class allocates
+16. **`tp_alloc` of class statements**: the C mirror of a Python class allocates
     with `PyType_GenericAlloc` whatever its C base's `tp_alloc` is, as CPython's `type_new`
     sets it; an extension's own `tp_alloc` runs only for its own type and C subtypes.
-17. **Buffers of `memoryview`** (CapiSub5): `PyObject_GetBuffer` of an exact memoryview for
+17. **Buffers of `memoryview`**: `PyObject_GetBuffer` of an exact memoryview for
     `PyBUF_SIMPLE`/`PyBUF_WRITABLE` (at most one-dimensional, C-contiguous) fills the view from
     the memoryview's own export and counts the acquisition in the memoryview's
     `ExportCounter` (`objects::buffer::memoryview_exports`), as CPython's `memory_getbuf`
@@ -162,7 +162,7 @@ values (`_decimal`'s `Context(Emin=-9)`) are mirrors `new_ref` made, never `FRES
 
 ## Evidence
 
-Tables `target/scratch/CapiSub3/capibench_w*.txt`; `capi/tests/t_handover.c` (numbers kept by a
+`capi/tests/t_handover.c` (numbers kept by a
 list after their release, tuple items read back, bound methods made by a C `tp_getattro` and
 kept or dropped) matches CPython in plain, `--gc-stress` and `--gc-verify`, with the rest of the
 C suite, Cython and abi3 tests, corpus `t6/{interpreters,decimal_mod,zoneinfo_c,py315_ctypes}`

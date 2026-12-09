@@ -195,7 +195,7 @@ impl Construction {
 }
 
 /// Releases Python callback groups once, after their native buffer acquisitions have ended.
-/// GC payload destruction intentionally does not call this (Phase 7 finalizer work).
+/// GC payload destruction intentionally does not call this.
 pub(super) fn release(rt: &mut Rt, export: &BufferExport) {
     release_records(rt, &export.python);
 }

@@ -1,4 +1,4 @@
-//! Call windows (PLAN §2.5 F2) and iteration, as the lowering modules stage them.
+//! Call windows (F2) and iteration, as the lowering modules stage them.
 //!
 //! A call is staged in a window opened at the register watermark: the callee goes to
 //! `B-2`, arguments to `B, B+1, …` in source order, each evaluated after the previous one
@@ -23,7 +23,7 @@ pub struct Iter {
     site: Site,
 }
 
-/// A `for` loop being emitted in PLAN §2.6's rotated shape.
+/// A `for` loop being emitted in the rotated shape.
 ///
 /// ```text
 ///       GET_ITER it, iterable

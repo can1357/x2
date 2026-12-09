@@ -1,4 +1,4 @@
-# Gate 12: numpy test modules (relative to the numpy package) that must pass under x2 exactly
+# `cargo x gate 12`: numpy test modules (relative to the numpy package) that must pass under x2 exactly
 # as many tests as under CPython 3.15.2 with the PyPI wheel, with no failures or errors
 # (capi/tools/numpy_tests.py compare --require-all). Grows as docs/numpy-status.md items close.
 _core/tests/test__exceptions.py

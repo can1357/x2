@@ -1,4 +1,4 @@
-//! The unwinder (PLAN.md §2.5 "Exceptions"; codegen.md §1.2, §1.3): from a pending
+//! The unwinder (codegen.md §1.2, §1.3): from a pending
 //! exception at a published PC to the handler that takes it, or out of the driver.
 //!
 //! **Entry.** A body that returns `Ctl::Raise` has made an exception pending through a slow

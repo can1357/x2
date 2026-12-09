@@ -1,10 +1,8 @@
 # Object layouts and protocols
 
-Covers PLAN.md §2.4: object layouts and protocols.
-
 Crates that must obey this contract: `abi`, `objects`, `gc`, `vm`, `builtins`.
 
-Supporting research: `reports/01-value-repr-numbers.md` §3, §4.6–4.7; `reports/02-strings.md` §4; `reports/03-tables-dicts.md` §3–4; `reports/06-calls-control.md` §3–4; `reports/08-bytecode.md` §4; `reports/00-synthesis.md`. PLAN.md wins wherever research disagrees.
+Supporting research: `reports/01-value-repr-numbers.md` §3, §4.6–4.7; `reports/02-strings.md` §4; `reports/03-tables-dicts.md` §3–4; `reports/06-calls-control.md` §3–4; `reports/08-bytecode.md` §4; `reports/00-synthesis.md`.
 
 Each starts with `GcHeader`. Details and pitfalls are in the reports named.
 
@@ -18,7 +16,7 @@ Each starts with `GcHeader`. Details and pitfalls are in the reports named.
 | `Dict` | compact ordered: index table (1/2/4/8-byte indices) + insertion-ordered entries `{hash, key, value}`; string-only variant omits per-entry hash; `keys_version: u32` invalidated on any key insert/delete | 03 §4.1 |
 | `Set` | open addressing, `{hash, key}` | 03 §4.3 |
 | `Type` | `version: u32` (globally unique, 0 = invalid, re-assigned on any change to the type or its bases), MRO tuple, namespace dict, flags, slot table for dunders | 03 §4.5, synthesis §3.4 |
-| `Instance` | Phase 3: pointer to a per-instance `Dict`. Phase 8: shared-key inline values. Keep all access behind `objects::attrs`. | 03 §4.4 |
+| `Instance` | Shared-key inline values, or a pointer to a per-instance `Dict`. Keep all access behind `objects::attrs`. | 03 §4.4 |
 | `Function` | `kbase`, `entry_pc`, `code`, `globals`, `defaults`, `kwdefaults`, `closure`, `version: u32`, `fast_arity: u16` (0xffff when a call needs the full binder) | 06 §4.2 |
 | `Cell` | one `Value` (may be Unbound). Closures never point into frames. | 04 §4.5 |
 | `Code` | §2.6 | 08 §4.6 |

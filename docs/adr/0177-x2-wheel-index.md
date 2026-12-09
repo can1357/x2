@@ -66,7 +66,7 @@ filed.
 ## Evidence
 
 On macOS arm64, Nov 23, an installation from `cargo x dist --wheel-index
-file:///work/x2/target/wheelhouse/simple` was extracted to a temporary directory.
+file:///<repo>/target/wheelhouse/simple` was extracted to a temporary directory.
 `x2 -m venv v` copied `pip.conf`. `v/bin/python -m pip install pyyaml markupsafe pydantic
 numpy` then took these wheels from the index, with no source build:
 - `pyyaml-6.0.4-x2315-x2_315_darwin-macosx_26_0_arm64`
@@ -80,7 +80,7 @@ numpy arithmetic and a pydantic model gave the expected values. The whole instal
 First batch (Nov 23): 44 of 46 projects are published, each with a smoke test whose output
 matched the oracle's PyPI wheel. The two missing ones are greenlet (ADR 0179, in progress) and
 numba (`docs/design/numba.md`). Some projects needed changes:
-- **x2 fixes**, listed in `docs/pip-status.md`: pandas, scipy, scikit-learn, matplotlib,
+- **x2 fixes**: pandas, scipy, scikit-learn, matplotlib,
   pyarrow, lxml, asyncpg, zope.interface, contourpy, psycopg2-binary.
 - **Source patches** (`patches`, applied with `patch -p1` behind `X2_CAPI`/`cfg(X2)`, so
   CPython builds are unchanged): librt (so `pip install mypy` works), orjson, ormsgpack,

@@ -10,7 +10,7 @@ MASK64 = (1 << 64) - 1
 
 
 def float_bits(value):
-    """Return binary64 bits, canonicalizing NaN payloads according to PLAN V5."""
+    """Return binary64 bits, canonicalizing NaN payloads to the quiet NaN 0x7ff8000000000000 with the sign kept."""
     bits = struct.unpack(">Q", struct.pack(">d", value))[0]
     if bits & 0x7FF0000000000000 == 0x7FF0000000000000 and bits & 0x000FFFFFFFFFFFFF:
         bits = (bits & (1 << 63)) | 0x7FF8000000000000

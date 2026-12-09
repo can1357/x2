@@ -1,4 +1,4 @@
-//! The `code` object family (PLAN.md §2.6 "Code object") and its materialisation from a
+//! The `code` object family and its materialisation from a
 //! compiler [`CodeUnit`] (codegen.md §1.3, §1.4); [`to_unit`] goes back (`marshal`).
 //!
 //! # Layout
@@ -17,7 +17,7 @@
 //!     code object itself, `kbase[-5]` the attribute-site array, `[-4]` global sites, `[-3]`
 //!     call sites, `[-2]` item sites, `[-1]` iterator sites. A handler reaches its code and
 //!     every cache from the `kbase` register with one or two loads.
-//!   - `words`: the execution copy the drivers run. Quickening (Phase 6) rewrites only the
+//!   - `words`: the execution copy the drivers run. Quickening rewrites only the
 //!     opcode byte of a first word, within its family. Every PC the interpreter stores (frame
 //!     `ret` words, `th.pc`, generator resume points) points into this copy; [`Code::pc_of`]
 //!     turns such a pointer into the word offset the tables use. Until the code first runs,
@@ -33,7 +33,7 @@
 //!   ([`materialise`], reached through [`LAZY_ENTRY`]): most functions of an imported module
 //!   never run. Each record has an immutable part copied from the descriptors (the interned
 //!   name, the keyword names tuple, the iterator site kind) and a mutable part (`guard`,
-//!   `aux`, `cached`) for the Phase 6 guards. Records may hold object pointers in `cached`;
+//!   `aux`, `cached`) for the inline-cache guards. Records may hold object pointers in `cached`;
 //!   the code traces those not guarded by a type or class version (a version-guarded plan's
 //!   objects are reachable from its live type while the version matches, so a site never
 //!   keeps a class alive). Before the first run the site accessors are empty and the K block
@@ -157,7 +157,7 @@ pub const KBLOCK_HEADER_WORDS: usize = size_of::<KBlockHeader>() / size_of::<Val
 /// The K-block slot of the baseline tier's code record, relative to `KBASE`.
 pub const KBASE_BASELINE_SLOT: isize = -9;
 
-/// The fixed header below the K block's constants (PLAN.md §2.6).
+/// The fixed header below the K block's constants.
 ///
 /// The numbered negative slots below describe the 64-bit native JIT ABI; the interpreter
 /// accesses these fields by name and stores native pointers at the host pointer width.

@@ -5,12 +5,12 @@ Usage: python3 tools/ipython_smoke.py [--x2 X2] [--venv DIR] [--keep] [SESSION .
 The sessions are `tools/ipython/NN-name.in`: lines piped into
 `-m IPython --colors=nocolor --no-banner --simple-prompt --HistoryManager.enabled=False`, run
 in name order, each interpreter with its own working directory and `IPYTHONDIR`. IPython's
-persistent history saves through a thread, which x2 does not have (docs/ipython-status.md),
+persistent history saves through a thread, which x2 does not have,
 so both interpreters keep history in memory: within a session it works the same. IPython and
 its dependencies are installed for the oracle into `--venv` (created with uv on first use;
 network access required) and put on x2's path with `PYTHONPATH`. Outputs are compared after
 masking addresses, timings, `<ipython-input-…>` hashes and the working directories. Exit
-status 1 when a session differs. See docs/ipython-status.md.
+status 1 when a session differs.
 """
 
 import argparse

@@ -1,4 +1,4 @@
-# numpy tests deselected on every interpreter for Gate 12 (capi/tools/numpy_tests.py --deselect).
+# numpy tests deselected on every interpreter for `cargo x gate 12` (capi/tools/numpy_tests.py --deselect).
 # Format: <module relative to the numpy package>::<test id prefix>  # reason
 # Reasons:
 #   refcount          asserts exact sys.getrefcount values; x2's counts are not CPython's
@@ -9,7 +9,7 @@
 #                     (the test environment has neither on PATH)
 #   lifetime          expects an object to die at `del` with no gc.collect() before the check
 #                     (CPython's immediate reference-count destruction; x2 frees at the next
-#                     collection: PLAN.md non-goal, ADR 0009)
+#                     collection: ADR 0009)
 #   conservative-stack  expects an object to be collectable while a stale word for it may still
 #                     sit in a live native (Rust) stack frame, which the collector scans
 #                     conservatively (docs/contracts/gc.md, ADR 0009: scrubbing would double the

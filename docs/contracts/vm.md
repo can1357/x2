@@ -1,18 +1,16 @@
-# The `vm` crate: interpreter contract and work packages
+# The `vm` crate: interpreter contract
 
-Covers PLAN.md §2.5 (frames, calls, exceptions), §2.6 (code objects, caches), §2.7
-(dispatch) and §2.10 (room for a JIT) as implemented in `crates/vm`, and splits the remaining
-interpreter and builtins work into seven packages (§15). Read together with
+Covers frames, calls and exceptions, code objects and caches, dispatch and the room for a JIT
+as implemented in `crates/vm`, and the seven groups of handlers and builtins (§15). Read together with
 [abi.md](abi.md) (values, instruction words, `St`, `Ctl`, the opcode table),
 [codegen.md](codegen.md) Part 1 (what every opcode does; H1–H6), [objects-api.md](objects-api.md)
 (the runtime `Rt`, error model, protocols) and [gc.md](gc.md). You should not need to open
-`crates/vm/src` to code against this page. Where this page and PLAN.md disagree, PLAN.md wins,
-except for the decisions listed in §17, which the orchestrator accepted.
+`crates/vm/src` to code against this page. §17 lists the decisions this page makes.
 
 Contents: §1 map · §2 the thread state · §3 frames and the recursion depth · §4 writing a
 handler · §5 the slow-path guide · §6 WIDE · §7 routing and the drivers · §8 calls · §9 the
 unwinder · §10 generators · §11 runtime objects · §12 tracebacks and frame objects · §13
-rooting rules · §14 running a program · §15 work packages · §16 opcode assignment · §17
+rooting rules · §14 running a program · §15 handler groups · §16 opcodes by group · §17
 decisions.
 
 ## 1. Crate map
@@ -35,7 +33,7 @@ decisions.
 | `record` | yes | the `--record` trace recorder: `Recorder`, `before`/`after`, `FORMAT_LINE`, `MAX_INSTRUCTIONS`, `MAX_DEPTH` ([jit.md](jit.md) §5) |
 | `dispatch`, `ops`, `scratch`, `stack` | no | drivers and tables (`THREADED`, `STEPPING`, `COUNTING`, `STRESS`, `RECORDING`, `TRACING`); handler bodies; rooted scratch slots; the stack mapping |
 
-Handler packages add private modules under `src/ops/` and public modules under `src/` (§15).
+Handler groups add private modules under `src/ops/` and public modules under `src/` (§15).
 
 ## 2. The thread state
 
@@ -73,7 +71,7 @@ never both; with a `&mut VmThread` use `vm.rt` for the runtime.
 | `pub type AuditHook = fn(&mut VmThread, &str, &[Value]) -> PyResult<()>`; `vm.set_audit_hook(&mut self, hook: Option<AuditHook>)`; `vm.audit(&mut self, event: &str, args: &[Value]) -> PyResult<()>` | `PySys_Audit` from Rust; the builtins crate installs its `sys.audit` runtime (never looked up through the mutable `sys.audit` attribute). No hook → `Ok` (one load and one branch). `Err` = an audit hook raised (pending). Foundation events: `sys.excepthook` `(hook or None, type, value, traceback)` before the uncaught-exception hook (§14; an audit `RuntimeError` silences the report, other errors are reported as `Exception ignored in audit hook`); `sys.unraisablehook` `(hook, UnraisableHookArgs)` before any set unraisable hook, the default included (§12; an audit error is written with the default output under `Exception ignored in audit hook`). Other events (`import`, …) are emitted by their owners through `vm.audit`. |
 | `pub type CollectionHook = fn(&mut VmThread, &gc::HeapStats)`; `vm.set_collection_hook(&mut self, hook: Option<CollectionHook>)`; `vm.collection_baseline(&self) -> &HeapStats`; `vm.suppress_collection_notifications(&mut self, suppressed: bool)` | `gc.callbacks` for automatic collections (§5.4). The root source's `collection_finished` records a snapshot and raises `Thread::POLL_COLLECTED` (no allocation, no Python); the next poll calls the hook with the latest cumulative snapshot, no exception pending, recording suppressed during the call. Collections between two polls coalesce: the delta is `snapshot - collection_baseline()` (the baseline moves to the snapshot after the call). Installing baselines the current statistics. Suppression gates the recording only (`gc.collect()` brackets its explicit collection with it). The hook reports its own errors; leftovers are discarded. |
 | `vm.is_finalizing(&self) -> bool` | `sys.is_finalizing()` (§14). |
-| `vm.service_collector_queues(&mut self) -> PyResult<()>` | The collector's queues (`POLL_WEAKREF`, gc.md Phase 7 (d)): weak-reference callbacks, then every queued finalizer in queue order (generator family → `generator::finalize`; everything else → `objects::finalize::finalize`: `__del__`, buffers, files), draining work queued meanwhile; re-entrant calls return at once. Called by the poll service, by `gc.collect()` after collecting, and at exit. Registration: coroutines at creation; generators at their first suspension inside a try/with/finally (a handler covers the `YIELD`); async generators at their first suspension; objects registers instances of classes with `__del__` and buffer exporters. |
+| `vm.service_collector_queues(&mut self) -> PyResult<()>` | The collector's queues (`POLL_WEAKREF`, gc.md (d)): weak-reference callbacks, then every queued finalizer in queue order (generator family → `generator::finalize`; everything else → `objects::finalize::finalize`: `__del__`, buffers, files), draining work queued meanwhile; re-entrant calls return at once. Called by the poll service, by `gc.collect()` after collecting, and at exit. Registration: coroutines at creation; generators at their first suspension inside a try/with/finally (a handler covers the `YIELD`); async generators at their first suspension; objects registers instances of classes with `__del__` and buffer exporters. |
 | `vm.finalize_at_exit(&mut self)` | `collect()`, service, `queue_all_finalizers()`, service (§14). |
 | `vm.set_flush_hook(&mut self, hook: Option<ExitHook>)`, `vm.flush_std_streams(&mut self)` | The I/O layer's standard-stream flush, run last at exit (§14) and wherever CPython flushes. |
 | `vm.driver_native_sp(&self) -> *const u8` | The innermost driver's native-stack floor for explicit `gc.collect()` (§13). |
@@ -97,7 +95,7 @@ never both; with a `&mut VmThread` use `vm.rt` for the runtime.
 hot_loop: u16, hot_func: u16, record: Record, hash_seed:
 Option<u64>, recursion_limit: u32, native_stack_bytes: usize, stack_bytes: usize }`, `Default`
 (threaded driver, 1000, 6 MiB native budget, 64 MiB value stack). `Driver { Threaded, Match }`.
-`Quicken { On, Off, DeoptStress }` is recorded for Phase 6. `Record { Off, Stderr, File, Buffer }` (`--record[=FILE]`, jit.md §5); `hot`/`hot_loop`/`hot_func` are `--no-hot`, `--hot-loop=N`, `--hot-func=N` (defaults on, 1000, 3000; jit.md §2). `StartError { Stack(io::Error),
+`Quicken { On, Off, DeoptStress }` selects quickening (caches.md). `Record { Off, Stderr, File, Buffer }` (`--record[=FILE]`, jit.md §5); `hot`/`hot_loop`/`hot_func` are `--no-hot`, `--hot-loop=N`, `--hot-func=N` (defaults on, 1000, 3000; jit.md §2). `StartError { Stack(io::Error),
 Heap(HeapError), Bootstrap(String) }` (`Display`, `Error`).
 
 **Handled-exception stack** (codegen.md §1.2). `ExcEntry` (`value()`, `set(&self, rt, v)`,
@@ -177,10 +175,10 @@ safepoint and release point while several threads exist.
 
 ### 2.1 The registries (`vm::TypeKey`, `vm::StateKey`, `vm::registry`)
 
-Every type created after bootstrap — by the vm itself, by a handler package or by another
+Every type created after bootstrap — by the vm itself, by a handler group or by another
 crate — that code needs again later (to make instances, for exactness checks) is registered
 per thread under a `TypeKey`, a `static` declared next to the code that creates the type. This
-is the only mechanism for such types; no package adds its own fields to `VmThread`.
+is the only mechanism for such types; no group adds its own fields to `VmThread`.
 
 ```rust
 pub struct TypeKey { /* name, process-wide slot */ }
@@ -231,7 +229,7 @@ registration order, each at most once, a hook registered while they run runs nex
 exception a hook leaves pending is discarded (hooks report their own errors, e.g. through
 `traceback::write_unraisable_message`). `program::run_file` runs them on every exit path
 (§14). Users: the `atexit` module (its callbacks), the I/O layer (final flush; register it
-first so it runs last), the Phase 7 generator finalisation.
+first so it runs last), generator finalisation.
 
 **Teardown hooks and the thread's lifecycle.** `pub type TeardownHook = fn(&mut VmThread)`;
 `vm.at_teardown(&mut self, hook: TeardownHook)` registers native-only cleanup. Dropping a
@@ -368,7 +366,7 @@ is too low` when `th.depth >= n`, and
 | `const unsafe fn frame::caller_of(base: *mut Value) -> Option<(*mut Value, *const Ins)>` | The caller of a live frame and the instruction it is executing (the call), `None` at the bottom; the step `python_frames` takes. Safety: `base` is a live frame. |
 | `enum frame::Start { At(*const Ins), RaiseAt(*const Ins) }`, `unsafe fn frame::run_nested(vm, start: Start, base) -> u64` | Run a pushed `ENTRY`/`GEN` frame in a nested driver; `RaiseAt` unwinds the pending exception first. Restores the caller's published `pc`/`base`. |
 
-### 3.1 Continuation frames for special methods (F5, Phase 8)
+### 3.1 Continuation frames for special methods (F5)
 
 An instruction whose next protocol step is a plain Python special method (`dunder::python_method`:
 `slots::python_slot` + an exact function whose fast arity is the method's; never a generator
@@ -467,7 +465,7 @@ decodes the current instruction.
 | **H2** | Write outputs only on success (`slow!` returns `Ctl::Raise` before the write). |
 | **H3** | Operands are verified: never bounds-check registers, constants, sites, jumps. |
 | **H4** | Registers read as Python values never hold `UNBOUND`/`NO_SELF`/`MISSING`/`ERR` except where the opcode says so. |
-| **H5** | Quickened forms (Phase 6) behave exactly like their canonical opcode when guards fail. |
+| **H5** | Quickened forms behave exactly like their canonical opcode when guards fail. |
 | **H6** | `WIDE` + core is one instruction; `o` hides the difference. |
 
 After a slow call, re-read any register you still need (Python code may have rebound a local
@@ -551,10 +549,10 @@ ints (always true: V3 keeps zero out of `BIGINT`) are decided by the tag; `None`
 (`__bool__`, `__len__`) and returns `TRUE`/`FALSE`. No handler writes its own inline truth
 test.
 
-### 4.4 How the packages' bodies read
+### 4.4 How the groups' bodies read
 
 ```rust
-/// LOAD_ATTR A, B, C: R[A] = getattr(R[B], attr[C])            (package C)
+/// LOAD_ATTR A, B, C: R[A] = getattr(R[B], attr[C])            (group C)
 pub unsafe fn LOAD_ATTR(st: &mut St, o: impl Operands) -> Ctl {
     let (object, name) = unsafe { (st.r(o.b()), (*attr_site(st, o.c())).name) };
     let value = slow!(st, o, load_attr(st.th, object, name));      // attribute::getattr
@@ -562,7 +560,7 @@ pub unsafe fn LOAD_ATTR(st: &mut St, o: impl Operands) -> Ctl {
     Ctl::Next
 }
 
-/// BR_CMP_VK A, B, C + X: compare R[A] with K[B], jump by X when taken  (package A)
+/// BR_CMP_VK A, B, C + X: compare R[A] with K[B], jump by X when taken  (group A)
 pub unsafe fn BR_CMP_VK(st: &mut St, o: impl Operands) -> Ctl {
     let (x, y) = unsafe { (st.r(o.a()), st.k(o.b())) };
     let jump = unsafe { st.fetch() }.x_displacement();            // X before any jump
@@ -575,13 +573,13 @@ pub unsafe fn BR_CMP_VK(st: &mut St, o: impl Operands) -> Ctl {
     Ctl::Next
 }
 
-/// CALL A, B, C + X:I_CALL                                         (package B)
+/// CALL A, B, C + X:I_CALL                                         (group B)
 pub unsafe fn CALL(st: &mut St, o: impl Operands) -> Ctl {
     let _site = unsafe { st.fetch() };
     unsafe { call_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE) }
 }
 
-/// BUILD_LIST A, B, C                                              (package A)
+/// BUILD_LIST A, B, C                                              (group A)
 pub unsafe fn BUILD_LIST(st: &mut St, o: impl Operands) -> Ctl {
     let items = st.base.wrapping_add(o.b());                       // stack slots never move
     let list = slow!(st, o, build_list(st.th, items, o.c()));
@@ -734,7 +732,7 @@ coroutine without `OPTIMIZED`. `run_with_locals` creates the coroutine without r
 anything — image slot 0 the coroutine, slot 1 the locals mapping — and returns it; driving it
 (`send(None)`, `await`) runs the module. Callers: `eval` returns the coroutine (awaiting it
 produces the expression's value in eval mode, `None` in exec mode), `exec` drops it (CPython
-3.14.6 then warns that it was never awaited, a Phase 4 warnings item). Probed:
+3.14.6 then warns that it was never awaited). Probed:
 `eval(compile("x = 1\ny = await A()", "<s>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT), ns)`
 returns a coroutine, `'x' not in ns` until the first `send(None)`.
 
@@ -869,7 +867,7 @@ Objects: §11.5. Lifecycle per codegen.md §1.6:
 | `fn send(vm, object: AnyGen, value) -> PyResult<Sent>` | `send`/`__next__`/one await step: running → `ValueError: <noun> already executing`; finished generator/async generator → `Returned(None)`, finished coroutine → `RuntimeError: cannot reuse already awaited coroutine`; fresh + non-`None` → `TypeError: can't send non-None value to a just-started <noun>`. |
 | `fn throw_args(vm: &mut VmThread, object: AnyGen, args: &[Value]) -> PyResult<Sent>` | The only throw entry (`gen.throw`, `coro.throw`, `athrow`, `aclose`): CPython's `_gen_throw`. `args` are the caller's 1–3 **raw** arguments (arity checked by the caller). Suspended at a delegating `YIELD`: the raw arguments go unchanged to the delegate — an exact generator/coroutine recursively, anything else via its `throw` method, even invalid ones (`throw(1)` → `delegate.throw(1)`); a `GeneratorExit` class or instance closes the delegate instead (not on the async-generator path, CPython's `close_on_genexit = 0`), then is injected; a delegate's return value (or `StopIteration`) resumes at the loop's `done`; another exception from it is raised at the `YIELD`. Injection (no delegate, a delegate without `throw`, after closing) normalises with `coro::normalize_throw(vm, args)` first (its errors win), then checks the state: running → `ValueError: … already executing`; finished coroutine → `RuntimeError: cannot reuse already awaited coroutine`; finished → the exception propagates; fresh → raised at the first instruction (the object finishes); else raised at the `YIELD`. |
 | `fn close(vm, object) -> PyResult<Value>` | 3.14 semantics: fresh → finished, `None`; suspended → `GeneratorExit` at the `YIELD` (delegate closed first); returns the generator's return value; yielding → `RuntimeError: <noun> ignored GeneratorExit`. |
-| `fn finalize(vm, object)` | `_PyGen_Finalize`: for the Phase 7 finalizer queue and shutdown. Async generator with a finalizer → called with the object; never-run coroutine → left alone (CPython's `RuntimeWarning: coroutine 'Q' was never awaited` is the branch marked `WARNINGS HOOK` in `generator::finalize`, where the Phase 4 warnings system hooks in; until then nothing is printed); else `close()`; errors unraisable. |
+| `fn finalize(vm, object)` | `_PyGen_Finalize`: for the collector's finalizer queue and shutdown. Async generator with a finalizer → called with the object; never-run coroutine → left alone (CPython's `RuntimeWarning: coroutine 'Q' was never awaited` is the branch marked `WARNINGS HOOK` in `generator::finalize`, where the warnings system hooks in; until then nothing is printed); else `close()`; errors unraisable. |
 | `fn resume_native(vm, object, Resume) -> u64` | The primitive under the three above (exit word; read `object.state()`). |
 | `fn consume(vm, object, sink: &mut dyn GeneratorSink) -> Option<PyResult<Consumed>>`, `INFO_FEED_RESUMER` | The runtime's generator consume hook (`objects::container::consume`; its users: `list::extend_iterator` for `list(g)`, `tuple(g)`, `sorted(g)`, `str.join(g)`, `list.extend(g)`, and the per-item consumers `sum`, `min`/`max`, `any`/`all`, set/dict construction): runs an exact generator in **one** nested driver. Its `GEN` frame has `INFO_NATIVE_RESUMER | INFO_FEED_RESUMER`; each `YIELD` (generic variant, D2 published) offers the item to the sink (`GeneratorSink::accept`, which never runs Python) and, on `SinkStep::Next`, continues at its resume point with `None` in the send slot, without suspending (no image copy, no frame pop/push, no driver exit). `Stop`/`Decline` suspend normally at that `YIELD` (`Consumed::Stopped` / `Declined(item)`); an error from the sink suspends there and propagates. Return → `Exhausted` (value dropped). `None` (caller iterates per item) for coroutines/async generators, a running generator, and while `vm.tracing_active()`. ADR 0023. |
 | `unsafe fn resume_from_send(st, o, object, sent, ret_dst) -> Ctl` | `SEND` with an exact generator/coroutine delegate (fetch the X word first; check the state as `send` does). |
@@ -1027,7 +1025,7 @@ letters, digits or `_`; `FrozenSet` built by calling `frozenset` on the items tu
 tuple)` (`code::class_pattern`); `co_consts` exposes its keyword tuple. `KwNames` and
 `Template` are tuples; `Intrinsic` is private and is supplied by the thread's table.
 
-Python attributes (package B installs them): `co_name co_qualname co_filename co_firstlineno
+Python attributes (group B installs them): `co_name co_qualname co_filename co_firstlineno
 co_flags co_argcount co_posonlyargcount co_kwonlyargcount co_nlocals co_varnames
 co_cellvars co_freevars co_names co_consts co_stacksize co_code co_linetable co_lines()
 co_positions() replace() __repr__` with the derivations in the `code` module docs.
@@ -1096,14 +1094,14 @@ builtins) -> PyResult<Gc<Function>>` (name/qualname/doc from the code, `__module
 `globals['__name__']`, `__type_params__ = ()`, `__annotations__` UNBOUND = not computed).
 `unsafe frame_function(func: Value) -> &Function` reads a frame's function unchecked.
 `FunctionField { Globals Builtins Defaults KwDefaults Closure Name QualName Doc Module Annotate
-Annotations TypeParams }`. Python attributes (package B): the table in the `function` module
+Annotations TypeParams }`. Python attributes (group B): the table in the `function` module
 docs (`__code__` checks the free-variable count, `__defaults__` tuple or `None`, …, `__dict__`
 via `objects::typeops::SUBTYPE_DICT`, `__get__` → `descr::new_bound_method`, `__repr__`
 `<function Q at 0x…>`).
 
 **Globals** are a dict or a dict subclass (`types.FunctionType(code, DictSubclass(...))`
 works; `__module__` is read from the dict's storage). CPython 3.14.6 semantics for a dict
-subclass as globals, which package C implements: `LOAD_GLOBAL` (and the globals step of
+subclass as globals, which group C implements: `LOAD_GLOBAL` (and the globals step of
 `LOAD_NAME`/`LOAD_FROM_DICT_OR_GLOBALS`) uses the mapping protocol when globals or builtins is
 not an exact dict, so an overridden `__getitem__` runs and `__missing__` answers (a value
 found that way is final; builtins are not consulted); `STORE_GLOBAL`/`DELETE_GLOBAL` use the
@@ -1114,7 +1112,7 @@ dict storage directly (`__setitem__`/`__delitem__` overrides do not run); `LOAD_
 ### 11.3 `cell` (`cell::ClosureCell`, family `Cell`)
 
 `get() -> Value` (`UNBOUND` empty), `is_empty()`, `cell::set(rt, cell, v)`, `cell::new(rt,
-contents) -> PyResult<Gc<ClosureCell>>`. Python (package B): `cell_contents` (get/set/delete;
+contents) -> PyResult<Gc<ClosureCell>>`. Python (group B): `cell_contents` (get/set/delete;
 `ValueError: Cell is empty`), `cell(…)`, comparisons, `__repr__`.
 
 `cell::set_external(rt, cell, v)` is the store for everything outside the bytecode
@@ -1125,7 +1123,7 @@ whose traces may hold an initialized JavaScript `const` cell's contents as a con
 
 `module::new(rt, name) -> PyResult<Gc<Module>>` (namespace with `__name__`, `__doc__`,
 `__package__`, `__loader__`, `__spec__`), `module::alloc(rt, ty)`, `module::namespace(m) ->
-Gc<Dict>`. Attribute access is the generic one (finds the namespace field). Python (package C):
+Gc<Dict>`. Attribute access is the generic one (finds the namespace field). Python (group C):
 read-only `__dict__`, `__init__(name, doc=None)`, PEP 562 `__getattr__` fallback with
 `AttributeError: module 'm' has no attribute 'x'`, `__dir__`, `__repr__`.
 
@@ -1139,7 +1137,7 @@ body for the resume's sent value), `pc() yield_pc() send_slot() nslots()`, `func
 `value()`, `slots()`, `set_slot(rt, i, v)`, `set_name`, `set_qualname`, `set_finalizer`,
 `frame()`/`set_frame(rt, v)` (the cached frame object; use `traceback::generator_frame`),
 `set_state`, `delegate() -> Option<Value>`. `GenKind::{of(&Code), builtin(), noun()}`.
-Python attributes (package E): the table in the `generator` module docs.
+Python attributes (group E): the table in the `generator` module docs.
 
 ## 12. Tracebacks and frame objects (`traceback`)
 
@@ -1268,7 +1266,7 @@ exception`, or x2's `can't jump out of a 'try' or 'with' block`). Unbound locals
   objects (and everything they reach) as roots, per nested `match` driver. The threaded
   driver keeps only interpreter state in its pinned registers. This is the likely reason
   raytrace keeps more reachable under `--driver=match` (12.67 MB vs 7.87 MB after the last
-  collection); correctness is unaffected, and the default (threaded) driver is the one Gate 8
+  collection); correctness is unaffected, and the default (threaded) driver is the one `cargo x gate 8`
   measures.
 - Never leave a value you still need in a register at or above the current instruction's
   live top across anything that can collect: the collector clears it. Handlers only touch
@@ -1282,7 +1280,7 @@ exception`, or x2's `can't jump out of a 'try' or 'with' block`). Unbound locals
   derived from `VmThread::from_thread` after the slow path returned.
 - Stores into heap objects go through the barrier (G3): `ValueCell::set`, `Fields::set`,
   `AnyGen::set_slot`, `rt.barrier(owner)` after raw stores.
-- `--gc-stress` collects at every allocation; every package tests under it.
+- `--gc-stress` collects at every allocation; every handler group is tested under it.
 
 ## 14. Running a program (`program`, `x2`)
 
@@ -1332,7 +1330,7 @@ exception was:`, the original; otherwise status 1. Without a `sys` module the tr
 printed directly.
 
 **`sys.is_finalizing()`** (`vm.is_finalizing()`) becomes true after the exit hooks have run:
-CPython 3.14.6's `atexit` callbacks see `False`, objects finalised at shutdown (Phase 7) see
+CPython 3.14.6's `atexit` callbacks see `False`, objects finalised at shutdown see
 `True`.
 
 **Exit order** (CPython 3.14.6, probed): the module body ends → the standard streams are
@@ -1625,28 +1623,24 @@ the `atexit` callbacks). Every entry remembers its root main interpreter; `list`
   collector-queue service (the `<GC>` frame); `coro::adapter_target` (asend/athrow → async
   generator).
 
-## 15. Work packages
+## 15. Handler groups
 
-Every package: owns only its files; writes handler bodies per §4 and slow paths per §5;
-tests with `cargo test -p vm` (and `-p builtins`) under `X2_GC_STRESS=1`/`gc_stress: true`;
-reports the `pub use` line(s) for `src/ops.rs`, the `mod` lines for `src/lib.rs`, and any
-`install` function G must call. Acceptance is the corpus run by the integrator:
-`cargo x corpus <tiers> --strict` under `{--driver=match, --driver=threaded} × {normal,
---gc-stress, --step-reenter}`. Everything may assume the foundation (this page), objects-api,
-codegen.md Part 1, and the other packages' functions listed here with their stated semantics.
+The interpreter's handlers and the builtins fall into seven groups, A–G, each with its own
+modules. Handler bodies follow §4 and slow paths §5. Each group's `pub use` lines go in
+`src/ops.rs`, its `mod` lines in `src/lib.rs`, and its `install` function is called by G.
+Tests run with `cargo test -p vm` (and `-p builtins`) under `X2_GC_STRESS=1`/`gc_stress: true`;
+the corpus runs as `cargo x corpus <tiers> --strict` under `{--driver=match, --driver=threaded} ×
+{normal, --gc-stress, --step-reenter}`.
 
-**Types a package creates** (static types via `typeops::new_static_type`, exception classes,
-helper iterator types) are registered with a package-owned `pub static NAME: TypeKey` and
-`vm.register_type` in the package's install function, and found again with
+**Types a group creates** (static types via `typeops::new_static_type`, exception classes,
+helper iterator types) are registered with a `pub static NAME: TypeKey` and
+`vm.register_type` in the group's install function, and found again with
 `vm.registered_type`/`vm.is_registered_exact` (§2.1). Examples: E's `coroutine_wrapper`,
 `async_generator_asend`, `async_generator_athrow`, `anext_awaitable`; F's `Template`,
 `Interpolation`; G's `enumerate`, `zip`, `map`, `filter`, `reversed`, the callable iterator,
 the stdout/stderr object types, the PEP 695 typing objects.
 
-**Phase 3 (Gate 3: T1–T3):** A, B, C, D, G (core). **Phase 4 (T4–T7):** E, F, and the Phase 4
-parts of C (file-based imports) and G (native stdlib modules).
-
-### (A) Data — `src/ops/data.rs` (+ `src/ops/data/`), `src/ops/arith.rs` (taken over)
+### (A) Data — `src/ops/data.rs` (+ `src/ops/data/`), `src/ops/arith.rs`
 
 Opcodes: §16 column A. Loads (`LOAD_LOCAL`/`DELETE_LOCAL` with `UnboundLocalError: cannot access
 local variable 'x' where it is not associated with a value`, name from `code.slot_name`),
@@ -1661,7 +1655,7 @@ truth-tests the rich result; `IN`/`NOT_IN` via `container::contains`; `IS`/`IS_N
 build operations, `LIST_APPEND`, `SET_ADD`, `DICT_SET`, `LIST_EXTEND` (`TypeError: Value after *
 must be an iterable, not T`), `SET_UPDATE`, `DICT_UPDATE`, `UNPACK`, `UNPACK_EX` (CPython's
 messages, outputs written only after all items are fetched), `FORMAT_VALUE`, `BUILD_STR`,
-`COPY_RANGE`. Provides to others: nothing beyond its bodies. Acceptance: T1 (numbers, int,
+`COPY_RANGE`. Acceptance: T1 (numbers, int,
 float, str, strings, list, dict, set, tuple, slicing, unpacking, format, control, truthiness,
 bool, comprehensions with C), the operator parts of T2.
 
@@ -1700,12 +1694,12 @@ mapping), deferred-annotation loads, attributes (`attribute::getattr/setattr/del
 `LOAD_METHOD` (`_PyObject_GetMethod` per codegen.md §1.5.4; writes `R[A]` and `R[A+2]` only),
 items, `GET_ITER` (including the `YieldFrom` site rule and `Code::flags` `CO_ITERABLE_COROUTINE`),
 `ITER_NEXT` (the loop back edge: `branch!` on an item, fall through when exhausted; quickened
-iterator forms in Phase 6), `IMPORT_NAME`/`IMPORT_FROM`/`IMPORT_STAR`.
+iterator forms come from quickening), `IMPORT_NAME`/`IMPORT_FROM`/`IMPORT_STAR`.
 Provides:
 - `pub fn import::import_name(vm: &mut VmThread, name: Value, globals: Value, locals: Value, fromlist: Value, level: Value) -> PyResult<Value>`:
-  the default `__import__`. Phase 3: modules already in `vm.modules()` (G pre-registers every
-  native module); otherwise `ModuleNotFoundError: No module named 'x'`. Phase 4: relative
-  imports, packages, source files from `sys.path` and the oracle's `Lib/`.
+  the default `__import__`: modules already in `vm.modules()` (G pre-registers every
+  native module), relative imports, packages, and source files from `sys.path` and the
+  oracle's `Lib/`.
 - `pub fn modules::install(vm: &mut VmThread) -> PyResult<()>`: `module` type attributes (§11.4).
 
 Native import attempts use `vm.audit("import", &[name, None, sys.path, sys.meta_path,
@@ -1720,9 +1714,9 @@ imports have no resolved extension filename, so the second argument is `None`.
 Audit arguments remain rooted on the native stack while the hook runs.
 Assumes: G's `builtins.__import__` may be replaced by Python code: `IMPORT_NAME` calls it when
 `builtins['__import__']` is not G's original. Acceptance: T1 comprehensions, for, scoping,
-globals; T2 attributes, descriptors, properties (with objects); T6 imports (Phase 4).
+globals; T2 attributes, descriptors, properties (with objects); T6 imports.
 
-Extension modules (Phase 11, ADR 0056): the builtins crate calls
+Extension modules (ADR 0056): the builtins crate calls
 `import::set_extension_suffixes(capi::dynload::EXTENSION_SUFFIXES,
 capi::dynload::foreign_extension_suffixes())` at start-up. The default file finder (the
 pristine path hook and the fast path) then tries, as CPython's `FileFinder` does, the loadable
@@ -1744,7 +1738,7 @@ was read, because a change within the file system's timestamp granularity can le
 as it was. A finder's `invalidate_caches()` also forgets the process's listing of its
 directory.
 
-#### (C.1) Explicit lazy imports (PEP 810, Phase 10; `src/import/lazy.rs`)
+#### (C.1) Explicit lazy imports (PEP 810; `src/import/lazy.rs`)
 
 `IMPORT_NAME [ABC(W, R, FLG) + N]`: `R[A]` = import of name X, fromlist `R[B]`, level `C >> 2`,
 mode `C & 3` as CPython 3.15's oparg bits: 0 plain (lazy only in mode `'all'` or when listed in
@@ -1782,7 +1776,7 @@ Provides: `import::{is_lazy, reify, init_lazy_imports, lazy_imports_all,
 set_lazy_imports_all, lazy_imports_filter, set_lazy_imports_filter, set_lazy_attributes,
 lazy_import_builtin, LAZY_IMPORT_TYPE}`. Deviations: ADR 0041.
 
-### (D) Exceptions — `src/ops/exceptions.rs`, `src/exc.rs`, `src/traceback.rs` (taken over)
+### (D) Exceptions — `src/ops/exceptions.rs`, `src/exc.rs`, `src/traceback.rs`
 
 Opcodes: §16 column D. `RAISE` (codegen.md §1.5.9; raise with `rt.raise_value`, which chains),
 `RERAISE` (`unwind::reraise`), `EXC_ENTER`/`EXC_LEAVE` (`vm.top_handled`/`set_top_handled`),
@@ -1816,7 +1810,7 @@ Provides:
   iterator, not int`.
 - `pub fn coro::await_iterator(vm: &mut VmThread, value: Value) -> PyResult<Value>` (`_PyCoro_GetAwaitableIter`).
 - `pub fn coro::aiter(vm, value) -> PyResult<Value>`, `pub fn coro::anext(vm, iterator, default: Option<Value>) -> PyResult<Value>` for G's `aiter`/`anext`.
-Acceptance: T4 (Phase 4).
+Acceptance: T4.
 
 ### (F) Patterns and template strings — `src/ops/patterns.rs`, `src/template.rs`
 
@@ -1825,7 +1819,7 @@ Opcodes: §16 column F. `MATCH_SEQUENCE`/`MATCH_MAPPING` (type flags), `MATCH_KE
 `GET_LEN`, `BUILD_TEMPLATE`, `BUILD_INTERPOLATION`.
 Provides: `pub fn template::install(vm: &mut VmThread) -> PyResult<()>`: the `Template` and
 `Interpolation` static types (`string.templatelib`, attributes, iteration, `+`, `repr`,
-`__match_args__`). Acceptance: T5 match and t-string tests (Phase 4).
+`__match_args__`). Acceptance: T5 match and t-string tests.
 
 ### (G) Builtins — `crates/builtins/**`, one line in `crates/cli/src/main.rs`
 
@@ -1834,13 +1828,13 @@ Provides: `pub fn template::install(vm: &mut VmThread) -> PyResult<()>`: the `Te
 - builds the `builtins` module (`vm::module::new`) whose namespace is the dict given to
   `vm.set_builtins`; creates `sys` and `vm.set_modules(sys.modules)`; registers both and every
   native module in `sys.modules`;
-- exposes every builtin type (`rt.ty(BuiltinType::…)`) and function; T1–T3 first: `print abs
+- exposes every builtin type (`rt.ty(BuiltinType::…)`) and function: `print abs
   all any ascii bin bool callable chr classmethod delattr dict dir divmod enumerate filter
   float format frozenset getattr globals hasattr hash hex id int isinstance issubclass iter len
   list locals map max min next object oct ord pow property range repr reversed round set
   setattr slice sorted staticmethod str sum super tuple type vars zip __build_class__
-  __import__` and the exception classes; then the rest (`exec eval compile input open breakpoint
-  memoryview bytearray complex aiter anext help`) in Phase 4;
+  __import__`, the exception classes, and `exec eval compile input open breakpoint
+  memoryview bytearray complex aiter anext help`;
 - `print(*args, sep=' ', end='\n', file=None, flush=False)` writes `str()` of each argument to
   `sys.stdout` (`file`), whose default object writes through `std::io::stdout()` (no extra
   buffering, so nothing is lost at exit);
@@ -1850,15 +1844,15 @@ Provides: `pub fn template::install(vm: &mut VmThread) -> PyResult<()>`: the `Te
   `intern`, `getdefaultencoding`, `flags`, `float_info`, `int_info`, `hash_info`, `_getframe`
   (`traceback::live_frame` from `vm.rt.th.base`/`th.pc`), `_getframemodulename`,
   `excepthook` (D), `displayhook`, `get_asyncgen_hooks`/`set_asyncgen_hooks`
-  (`vm.asyncgen_hooks()`/`set_asyncgen_hooks`; Phase 4);
-  Phase 10/12: `getrefcount` (no reference counts: CPython 3.15's immortal count 3221225472 for
+  (`vm.asyncgen_hooks()`/`set_asyncgen_hooks`);
+  `getrefcount` (no reference counts: CPython 3.15's immortal count 3221225472 for
   the objects CPython keeps immortal, else 2) and `_is_immortal`, `getallocatedblocks` (heap
   objects allocated minus collected), `_clear_internal_caches`/`_clear_type_cache` (no-ops; the
   latter warns), `_current_frames`/`_current_exceptions` (the one thread), `_debugmallocstats`
   (prints nothing), `_dump_tracelets` (an empty graph), `sys._jit`, `getdlopenflags`/
   `setdlopenflags` (`capi::dynload`); `remote_exec`/`is_remote_debug_enabled` over the
   remote-debugging channel (ADR 0122, `vm::remote`);
-- installs the intrinsics (`PrintExpr`; Phase 4: the PEP 695 ones through a native `_typing`
+- installs the intrinsics (`PrintExpr`; the PEP 695 ones through a native `_typing`
   module) and common constants `all`, `any`; calls `class::install`, `callables::install`,
   `modules::install`, `coro::install`, `template::install`;
 - native functions are `static MethodDef`s (`NativeFn::{NoArgs, OneArg, Positional, Keywords}`)
@@ -1868,16 +1862,16 @@ Provides: `pub fn template::install(vm: &mut VmThread) -> PyResult<()>`: the `Te
 - `globals()` is the frame function's globals at `vm.rt.th.base`; `locals()`/`vars()` use
   `traceback::frame_locals`; `super` is objects' type (zero-argument support from B);
   `__build_class__` wraps `class::build_class`; `__import__` wraps `import::import_name`.
-Acceptance: T1–T3 `builtins_core` and every test using these builtins; T6 (Phase 4).
+Acceptance: T1–T3 `builtins_core` and every test using these builtins; T6.
 
-## 16. Opcode assignment
+## 16. Opcodes by group
 
-| Owner | Opcodes |
+| Group | Opcodes |
 |---|---|
-| Foundation (landed) | `WIDE NOP MOVE CLEAR LOAD_CONST LOAD_SMALLINT LOAD_NONE LOAD_BOOL JMP BR_TRUE BR_FALSE ENTER RETURN RETURN_NONE ADDVV` |
+| Foundation (this page) | `WIDE NOP MOVE CLEAR LOAD_CONST LOAD_SMALLINT LOAD_NONE LOAD_BOOL JMP BR_TRUE BR_FALSE ENTER RETURN RETURN_NONE ADDVV` |
 | A | `LOAD_LOCAL DELETE_LOCAL LOAD_CELL STORE_CELL DELETE_CELL LOAD_COMMON_CONST POS NEG INVERT NOT BOOL CMP_EQ CMP_NE CMP_LT CMP_LE CMP_GT CMP_GE CMP_IS CMP_IS_NOT CMP_IN CMP_NOT_IN BR_CMP_VV BR_CMP_VK BUILD_LIST BUILD_TUPLE BUILD_SET BUILD_DICT BUILD_STR BUILD_SLICE LIST_APPEND SET_ADD DICT_SET LIST_EXTEND SET_UPDATE DICT_UPDATE UNPACK UNPACK_EX FORMAT_VALUE COPY_RANGE`, and `SUBVV MULVV MATMULVV TRUEDIVVV FLOORDIVVV MODVV POWVV LSHIFTVV RSHIFTVV ANDVV XORVV ORVV ADDVK SUBVK MULVK MATMULVK TRUEDIVVK FLOORDIVVK MODVK POWVK LSHIFTVK RSHIFTVK ANDVK XORVK ORVK ADDKV SUBKV MULKV MATMULKV TRUEDIVKV FLOORDIVKV MODKV POWKV LSHIFTKV RSHIFTKV ANDKV XORKV ORKV IADDVV ISUBVV IMULVV IMATMULVV ITRUEDIVVV IFLOORDIVVV IMODVV IPOWVV ILSHIFTVV IRSHIFTVV IANDVV IXORVV IORVV IADDVK ISUBVK IMULVK IMATMULVK ITRUEDIVVK IFLOORDIVVK IMODVK IPOWVK ILSHIFTVK IRSHIFTVK IANDVK IXORVK IORVK` |
-| B | `CALL CALL_KW CALL_METHOD CALL_EX MAKE_FUNCTION MAKE_CELL CELL_REF LOAD_BUILD_CLASS DICT_MERGE`; Phase 6: `CALL_PY_EXACT CALL_NATIVE CALL_METHOD_PY_EXACT` |
-| C | `LOAD_GLOBAL STORE_GLOBAL DELETE_GLOBAL LOAD_NAME STORE_NAME DELETE_NAME LOAD_LOCALS LOAD_FROM_DICT_OR_GLOBALS LOAD_FROM_DICT_OR_DEREF LOAD_ATTR STORE_ATTR DELETE_ATTR LOAD_METHOD GET_ITEM SET_ITEM DEL_ITEM GET_ITEM_K SET_ITEM_K GET_ITER ITER_NEXT IMPORT_NAME IMPORT_FROM IMPORT_STAR`; Phase 6: `LOAD_ATTR_SLOT LOAD_ATTR_DICT STORE_ATTR_SLOT LOAD_GLOBAL_CACHED GET_ITEM_LIST_INT GET_ITEM_TUPLE_INT GET_ITEM_DICT ITER_NEXT_LIST ITER_NEXT_TUPLE ITER_NEXT_RANGE LOAD_METHOD_FUNC` |
+| B | `CALL CALL_KW CALL_METHOD CALL_EX MAKE_FUNCTION MAKE_CELL CELL_REF LOAD_BUILD_CLASS DICT_MERGE`; quickened: `CALL_PY_EXACT CALL_NATIVE CALL_METHOD_PY_EXACT` |
+| C | `LOAD_GLOBAL STORE_GLOBAL DELETE_GLOBAL LOAD_NAME STORE_NAME DELETE_NAME LOAD_LOCALS LOAD_FROM_DICT_OR_GLOBALS LOAD_FROM_DICT_OR_DEREF LOAD_ATTR STORE_ATTR DELETE_ATTR LOAD_METHOD GET_ITEM SET_ITEM DEL_ITEM GET_ITEM_K SET_ITEM_K GET_ITER ITER_NEXT IMPORT_NAME IMPORT_FROM IMPORT_STAR`; quickened: `LOAD_ATTR_SLOT LOAD_ATTR_DICT STORE_ATTR_SLOT LOAD_GLOBAL_CACHED GET_ITEM_LIST_INT GET_ITEM_TUPLE_INT GET_ITEM_DICT ITER_NEXT_LIST ITER_NEXT_TUPLE ITER_NEXT_RANGE LOAD_METHOD_FUNC` |
 | D | `RAISE RERAISE EXC_ENTER EXC_LEAVE EXC_MATCH EXC_GROUP_SPLIT EXC_GROUP_MERGE WITH_ENTER WITH_EXIT ASSERT_FAIL` |
 | E | `YIELD SEND RESUME GET_AWAITABLE GET_AITER AITER_NEXT ASYNC_WITH_ENTER ASYNC_WITH_EXIT` |
 | F | `MATCH_SEQUENCE MATCH_MAPPING MATCH_KEYS MATCH_CLASS GET_LEN BUILD_TEMPLATE BUILD_INTERPOLATION` |
@@ -1888,7 +1882,7 @@ The compiler never emits quickened forms; they are installed at run time (`cache
 ## 17. Decisions made here
 
 1. Handler bodies take `(st, o: impl Operands)`; `WIDE` runs the same bodies with wide operands
-   (PLAN §2.6 asks for "the operation's generic implementation").
+   (the generic implementation of the operation).
 2. Recursion depth is counted at frame pushes, checked against `sys.getrecursionlimit()`
    (CPython's behaviour); `ENTER` keeps only the stack check; `Thread.depth` is the Python frame
    count, native nesting is limited by the native stack budget.
@@ -1910,6 +1904,6 @@ The compiler never emits quickened forms; they are installed at run time (`cache
     (the receiver is prepended in the window).
 12. The value stack's bottom is a sentinel frame of four zero words (no function).
 13. Types created after bootstrap live in one per-thread registry keyed by `static TypeKey`s
-    (open key space, O(1) lookup), not in per-package fields.
+    (open key space, O(1) lookup), not in per-group fields.
 14. A generator's frame object is cached in the generator and reads its live state; a
     generator with a frame object keeps its last locals when it finishes.

@@ -92,7 +92,7 @@ built every object with `dict::with_capacity` and one `setitem` (hash and probe)
 
 ## Evidence
 
-In-process phase timings before the change (`/work/x2/target/release/x2`, best of 9):
+In-process phase timings before the change (`target/release/x2`, best of 9):
 json_roundtrip stringify 5.11 ms (node 2.86), parse 6.26 ms (node 10.40); json-serde
 stringify 4.20 ms (node 3.42), md5 3.77 ms (node 3.77); Python json_roundtrip `json.dumps`
 4.56 ms, `json.loads` 10.13 ms (CPython 33.6 and 33.7). With 28 distinct coordinates, the

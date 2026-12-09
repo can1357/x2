@@ -1,4 +1,4 @@
-//! `vm`: the x2 interpreter (PLAN.md §2.5–§2.7, §2.10). The contract for handler and builtins
+//! `vm`: the x2 interpreter. The contract for handler and builtins
 //! engineers is `docs/contracts/vm.md`.
 //!
 //! # Map

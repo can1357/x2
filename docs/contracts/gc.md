@@ -1,6 +1,6 @@
 # `gc` crate contract
 
-The heap and garbage collector of x2: what `objects`, `vm` and `builtins` code against. It implements PLAN.md §2.3 (heap and GC) and the value-stack part of §2.5 (rule F1). The rules in [heap-gc.md](heap-gc.md) apply unchanged; this file says how to obey them with this crate's API. Everything named here is exported from the crate root (`gc::…`).
+The heap and garbage collector of x2: what `objects`, `vm` and `builtins` code against. It implements the heap and GC, and the value-stack rule F1 of [frames-calls.md](frames-calls.md). The rules in [heap-gc.md](heap-gc.md) apply unchanged; this file says how to obey them with this crate's API. Everything named here is exported from the crate root (`gc::…`).
 
 ## Model in one paragraph
 
@@ -14,9 +14,9 @@ restrict the stack frames scanned, but the entry register snapshot is still read
 OOM retry keeps the original allocation entry boundary and reports its pending type
 separately, as other allocation-triggered collections do. Parked-thread scans are unchanged.
 
-## Phase 7 design: generations, write barrier, incremental marking, finalizers
+## Design: generations, write barrier, incremental marking, finalizers
 
-This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) code against it now; the API tables below list the exact signatures once they land.
+Store paths in objects, vm and builtins code against this section; the API tables below list the exact signatures.
 
 ### (a) In-place generations
 
@@ -62,8 +62,8 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
 - **Expected effect** (measurement owed by Main, I cannot run benchmarks):
   - Short-lived objects die in minors without tracing the old heap.
   - Old-heap growth drops from 2× to 1.5× live.
-  - binary_trees' 221 MiB is dominated by per-instance dicts (each `Tree` node is an instance + dict + entry buffer) and the 2× growth policy. This phase addresses the second; Phase 8's inline instance values address the first.
-- **Historical experiment: one survival for traced objects (wave after Gate 5).** Measured with the release binary (`x2 --gc-stats`, repeated on a quiet machine; `/usr/bin/time -l` for peak RSS; CPython 3.14.6 RSS for comparison):
+  - binary_trees' 221 MiB is dominated by per-instance dicts (each `Tree` node is an instance + dict + entry buffer) and the 2× growth policy. The growth change addresses the second; inline instance values address the first.
+- **Historical experiment: one survival for traced objects.** Measured with the release binary (`x2 --gc-stats`, repeated on a quiet machine; `/usr/bin/time -l` for peak RSS; CPython 3.14.6 RSS for comparison):
 
   | Kernel | minors / majors / slices | promoted objects | total pause (user time) | peak RSS x2 / CPython |
   |---|---|---|---|---|
@@ -73,16 +73,16 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
   | float_ops | 33 / 11 / 61 | 1,444,422 | 48 ms (0.30 s) | 37.7 / 48.7 MiB |
 
   Promoting at the second survival would only help objects that are alive at one minor and dead at the next one, about one nursery (4 MiB) of allocation later. On deltablue and raytrace little is promoted at all, so there is nothing to gain. On binary_trees most promotions are the stretch tree (depth 18, about 512k nodes), the long-lived tree and the depth-16 temporaries (about 8 MiB each). All of these span two minors and would be promoted anyway. The age only saves the half-built depth-14 temporaries (2 MiB each), roughly 15–30% of the promoted volume. On float_ops each round's 80,000 points stay alive about 1.3 nurseries, so most of them reach a second minor too. The cost side is fixed: every survivor is marked twice; old→young edges must stay remembered across minors, which ends the "no young object after a minor" invariant the barrier, the remembered set, the minor sweep scope (young arenas only) and the verifier rely on; and the arenas holding aged survivors join the next minor's sweep. With at most a third fewer promotions on one kernel and new invariants on every collector path, neither time nor memory improves clearly, so the one-survival policy stays. Where these kernels' collector time actually goes is marking: the majors' slices mark the live old data and the minors mark the young survivors (see "Collector cost" below), so the cost per marked object is the lever, not the promotion age.
-- **Collector cost (same wave).** The pauses quoted above came from a loaded machine: pauses are wall-clock (`Instant`), and other jobs preempted the process. Repeated runs give binary_trees `max_pause_us` about 6,000 and `total_pause_us` about 50,000 (user 0.20 s, 25%), and float_ops about 2,000–3,300 and 48,000 (user 0.30 s, 16%). Every pause above 1 ms is a marking slice, a final remark or the full collection at exit (`finalize_at_exit`); the exit collection is the 6 ms pause on binary_trees. A profile of binary_trees (1 ms samples) puts about 18% of the run in the collector: marking slices 96 samples, minors 52, final remarks 32, the full sweep about 9. The remark rescans only the roots, the marked remembered owners and the objects allocated during the cycle, and the slices do most of the marking, so the cost is per object marked. Inside the mark loop, the age test and the mark were two separate arena lookups, each with an integer division by the slot size. Every object also pushed its type, which was popped, looked up twice and found marked again, once per object of that type: every `Tree` node in binary_trees. Changes:
+- **Collector cost.** The pauses quoted above came from a loaded machine: pauses are wall-clock (`Instant`), and other jobs preempted the process. Repeated runs give binary_trees `max_pause_us` about 6,000 and `total_pause_us` about 50,000 (user 0.20 s, 25%), and float_ops about 2,000–3,300 and 48,000 (user 0.30 s, 16%). Every pause above 1 ms is a marking slice, a final remark or the full collection at exit (`finalize_at_exit`); the exit collection is the 6 ms pause on binary_trees. A profile of binary_trees (1 ms samples) puts about 18% of the run in the collector: marking slices 96 samples, minors 52, final remarks 32, the full sweep about 9. The remark rescans only the roots, the marked remembered owners and the objects allocated during the cycle, and the slices do most of the marking, so the cost is per object marked. Inside the mark loop, the age test and the mark were two separate arena lookups, each with an integer division by the slot size. Every object also pushed its type, which was popped, looked up twice and found marked again, once per object of that type: every `Tree` node in binary_trees. Changes:
   - one lookup per marked object (`mark_unless_old` on arenas and large objects);
   - slot index by multiplication: each arena keeps `ceil(2**32 / slot size)`, exact for every offset in a `2**18`-byte chunk (proof in `Arena::slot_of`, exhaustive test);
   - marking remembers the most recently reported type per storage family, so interleaved objects of the same builtin types do not repeatedly push those type edges (the first push is pending or already marked; a different subclass pointer is still reported);
   - large-object marking rejects addresses outside every mapping without a map lookup.
 
   Expected effect: about 35–45% fewer instructions per marked object, so the collector drops from about 18–25% to about 12–16% of binary_trees and from 16% to about 11% of float_ops. Pauses scale down by the same factor, and no pause above 10 ms remains (the exit collection was the largest at 6 ms). Peak memory is unchanged: neither the triggers nor the policy moved. **Major trigger kept at 1.5×.** A survival-adaptive growth (2× after a major that kept more than 80% of the old bytes) would skip about two of binary_trees' seven majors, the ones during the construction of the stretch and long-lived trees. It would also leave the limit at twice the dead stretch tree when that tree dies, which would let the old space reach about 64 MiB before the next major, against CPython's 64 MiB peak RSS. The memory target rules it out.
-- **Allocation slow path (same wave).** The slow path runs once per cursor refill (at most 64 slots of a class). It used to count the slots of all 36 cursors twice per refill: once to size the refill and once to trim afterwards. The heap now keeps an upper bound on what the cursors hold. Every refill raises it, an exact count lowers it again, and emptying the cursors zeroes it. Far from a trigger the bound settles both checks, so a refill no longer scans the cursors; near a trigger the exact count runs as before, so the triggers stay exact. Expected effect: `Heap::alloc_slow`, 1–2.5% of deltablue and fannkuch samples, drops to roughly half. The fast path is unchanged (class lookup, cursor pop, header write, two counters). Buffers cannot grow in place: a small buffer fills a fixed-size slot and its neighbours are other objects' slots. Under the current list growth (`n + n/8 + 6`, rounded to 4) the next capacity almost never fits the slack of the current slot. That slack (for example 38 values in the 320-byte class where 32 were asked for) would only help if the container sized its capacity to the slot, which is a container-side change.
+- **Allocation slow path.** The slow path runs once per cursor refill (at most 64 slots of a class). It used to count the slots of all 36 cursors twice per refill: once to size the refill and once to trim afterwards. The heap now keeps an upper bound on what the cursors hold. Every refill raises it, an exact count lowers it again, and emptying the cursors zeroes it. Far from a trigger the bound settles both checks, so a refill no longer scans the cursors; near a trigger the exact count runs as before, so the triggers stay exact. Expected effect: `Heap::alloc_slow`, 1–2.5% of deltablue and fannkuch samples, drops to roughly half. The fast path is unchanged (class lookup, cursor pop, header write, two counters). Buffers cannot grow in place: a small buffer fills a fixed-size slot and its neighbours are other objects' slots. Under the current list growth (`n + n/8 + 6`, rounded to 4) the next capacity almost never fits the slack of the current slot. That slack (for example 38 values in the 320-byte class where 32 were asked for) would only help if the container sized its capacity to the slot, which is a container-side change.
 
-- **Historical experiment: general aging measured and removed (wave 2).** A switchable mode promoted at the second minor survival (aged bitmap per arena, remembered owners kept across minors for referents that stayed young, weak tables and the C API's binding list kept entries whose objects stayed young). Measured on x2-w4, user seconds / peak RSS MiB, `--jit=off` and `--jit=on`:
+- **Historical experiment: general aging measured and removed.** A switchable mode promoted at the second minor survival (aged bitmap per arena, remembered owners kept across minors for referents that stayed young, weak tables and the C API's binding list kept entries whose objects stayed young). Measured on x2-w4, user seconds / peak RSS MiB, `--jit=off` and `--jit=on`:
 
   | Kernel | CPython | one survival (off / on) | ageing (off / on) |
   | --- | --- | --- | --- |
@@ -121,7 +121,7 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
   - value-stack slots (always rescanned);
   - weak-table clearing in `sweep_weak` (immediates only);
   - stores into Rust-heap memory registered as roots.
-- **What exists today.** About 60 `barrier` calls across `objects` (list, dict, set, tuple, layout `ValueCell`, typeobj, typeops, descr, native, registry), `vm` (cells, code constants, generator images, function, `__class__` assignment) and some `builtins` (io, itertools, intrinsics). Until now the barrier was a no-op, so a missing call cost nothing. From this phase on, a missing call is a use-after-free that `--gc-verify` reports. The per-owner list of missing call sites follows in the Phase 7 report.
+- **What exists today.** About 60 `barrier` calls across `objects` (list, dict, set, tuple, layout `ValueCell`, typeobj, typeops, descr, native, registry), `vm` (cells, code constants, generator images, function, `__class__` assignment) and some `builtins` (io, itertools, intrinsics). A missing call is a use-after-free that `--gc-verify` reports.
 
 ### (c) Incremental major marking
 
@@ -248,7 +248,7 @@ every VM/JIT/C writer; changing header or bitmap accesses alone is insufficient.
 - **Weak tables in minors.** `sweep_weak` runs after every minor and major. In a minor, `Liveness` reports old objects as live.
 - **Weak tables and resurrection.** Because finalizers resurrect after the weak sweep, a weak table must not keep any pointer to an object it judged dead, even though that object may stay allocated for one more cycle. That includes the target word of a *dropped* weakref object, which a finalizer may resurrect. Clear it to `None` too.
 
-### (e) Gate 7: verifier and statistics
+### (e) Verifier and statistics
 
 - **Verify mode.** `HeapConfig::verify` / `Heap::set_verify(bool)` (CLI `--gc-verify`) runs `verify()` at these points and panics with the first `VerifyError`:
   - before and after every minor;
@@ -327,7 +327,7 @@ Use it around work that allocates many small blocks that die soon while long-liv
 | `fn set_stress(&mut self, stress: Stress)` | Switches stress mode at run time. |
 | `const fn set_major_growth_percent(&mut self, percent: u32)` | `gc.set_threshold`'s second value: how far the old generation may grow past its size after the last major before the next major cycle starts. Takes effect at the next minor. |
 | `const fn major_growth_percent(&self) -> u32` | The current major growth policy. |
-| `const fn set_verify(&mut self, enabled: bool)` | Switches verify mode (`--gc-verify`, Gate 7): `verify` runs before and after every minor, after every marking slice and around every major's final phase, and the first error panics. |
+| `const fn set_verify(&mut self, enabled: bool)` | Switches verify mode (`--gc-verify`): `verify` runs before and after every minor, after every marking slice and around every major's final phase, and the first error panics. |
 | `const fn stress(&self) -> Stress` | Whether stress mode is on. |
 | `fn set_automatic_collection(&mut self, enabled: bool)` | `gc.enable()` / `gc.disable()`: turns normal automatic triggers (nursery, object threshold, stress mode, marking slices) on or off. See [Collection triggers](#collection-triggers). |
 | `const fn automatic_collection(&self) -> bool` | `gc.isenabled()`. |
@@ -713,7 +713,7 @@ unsafe { heap.set_root_source(Some(NonNull::new_unchecked(roots as *mut dyn gc::
 
 The source must keep a stable address and must not be borrowed elsewhere while `alloc`, `collect` or `verify` run. Weak entries (the interned-string table) are not reported as roots. `sweep_weak` drops entries whose objects are not live; those objects are still readable during the hook and are freed right after it.
 
-## Weak tables: what Phase 7 keeps and requires
+## Weak tables: what the collector keeps and requires
 
 The weak-reference table (`objects::weakref`, [objects-api.md §14.1](objects-api.md)) relies on the ordering guarantees above, and on these:
 
@@ -736,7 +736,7 @@ A weak-key table (JavaScript `WeakMap`/`WeakSet`, `objects::native::NativeObject
 
 ## Stress mode and the verifier
 
-- Start stressed with `HeapConfig { stress: true, ..Default::default() }`, or switch at any time with `heap.set_stress(Stress::On)` / `heap.set_stress(Stress::Off)`. In stress mode every `alloc` runs a collection step first (a minor, or a small marking slice while a major cycle runs; every eighth minor starts a cycle), which exposes missing roots and barriers at the allocation that loses them. The CLI's `--gc-stress` maps to this. Every gate from Phase 2 on runs with it. Stress mode is an automatic trigger, so a program that calls `gc.disable()` runs unstressed until `gc.enable()`.
+- Start stressed with `HeapConfig { stress: true, ..Default::default() }`, or switch at any time with `heap.set_stress(Stress::On)` / `heap.set_stress(Stress::Off)`. In stress mode every `alloc` runs a collection step first (a minor, or a small marking slice while a major cycle runs; every eighth minor starts a cycle), which exposes missing roots and barriers at the allocation that loses them. The CLI's `--gc-stress` maps to this. Every gate runs with it. Stress mode is an automatic trigger, so a program that calls `gc.disable()` runs unstressed until `gc.enable()`.
 - `heap.verify()` checks:
   - every precise root is the start of an allocated object;
   - every allocated object has a valid, registered kind whose `size` fits its slot;

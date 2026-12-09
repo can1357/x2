@@ -7,7 +7,7 @@
 //! [`crate::trace::SunkRecord`] of the snapshot is allocated (rooted), its stores are replayed
 //! and the write barrier runs on it; entries at [`Loc::Sunk`] then restore the object.
 //!
-//! **Restore** (the `--step-reenter` property, PLAN §2.10 item 2): for a guard or raise exit,
+//! **Restore** (the `--step-reenter` property): for a guard or raise exit,
 //! every [`RestoreEntry`] of the snapshot is boxed from its register, spill slot or constant
 //! and stored into its slot of the loop frame (BASE = the pinned BASE register at the exit);
 //! each inlined frame gets the four header words `frame::enter_py` writes; `th.depth` counts

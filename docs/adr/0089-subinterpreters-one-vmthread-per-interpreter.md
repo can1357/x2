@@ -46,9 +46,8 @@ subinterpreters until S5 (`_decimal` and `_elementtree` fall back to their Pytho
 ## Consequences
 
 `concurrent.interpreters` imports and runs on x2 without changes. Each subinterpreter costs a full
-interpreter start-up (builtin types, `site`): its RSS and time are recorded in `TODO.md` §2 against
-CPython's 2.7 MiB and 3.5 ms. Threads running different interpreters run in parallel once TODO §1
-lands, since every interpreter has its own GIL.
+interpreter start-up (builtin types, `site`): its RSS and time compare with
+CPython's 2.7 MiB and 3.5 ms. Threads running different interpreters can run in parallel, since every interpreter has its own GIL.
 
 ## Addendum (Nov 18): channels, shared buffers, memory
 

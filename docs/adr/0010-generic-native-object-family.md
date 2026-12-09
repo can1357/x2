@@ -3,7 +3,7 @@
 ## Context
 
 Each heap object family (`ObjKind`) needs a registration, a tracer, a size function and a
-release hook in the collector, and the kind space is small (abi `ObjKind`). Phase 4 added many
+release hook in the collector, and the kind space is small (abi `ObjKind`). The standard library needs many
 native types whose state is Rust data rather than Python values: `memoryview` and buffer
 exports, compiled regular expressions, hash and random states, I/O buffers. A family per type
 would exhaust the kind space and repeat the same unsafe boilerplate dozens of times.

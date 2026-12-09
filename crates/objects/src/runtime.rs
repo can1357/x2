@@ -15,7 +15,7 @@
 //! **Roots.** Everything `Rt` holds is reported to the collector by [`Rt::report_roots`] and
 //! the weak tables (interned strings, weak references) are swept by [`Rt::sweep_weak`]. The
 //! embedder's [`gc::RootSource`] calls both, and reports the value stack itself (only `vm`
-//! knows the running frame's size, PLAN.md §2.5 F1).
+//! knows the running frame's size, F1).
 
 use core::hint::cold_path;
 use core::mem::offset_of;
@@ -137,7 +137,7 @@ pub type UnraisableHook = fn(&mut Rt, Value, Value, &str);
 /// Entry points into the interpreter, which lives in a crate above this one.
 #[derive(Clone, Copy, Debug)]
 pub struct Hooks {
-    /// Runs any callable, Python functions included (`vm::call`, PLAN.md §2.5 F5). It may
+    /// Runs any callable, Python functions included (`vm::call`, F5). It may
     /// run arbitrary Python code, allocate and collect, and it enforces the recursion limit.
     pub call: CallHook,
 }

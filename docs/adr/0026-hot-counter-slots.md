@@ -2,12 +2,12 @@
 
 ## Context
 
-PLAN.md §2.6 reserves in every code object `loops[]` (loop-header PCs) and `hot[]` (`u16`
-counters), and §2.10 item 4 makes `ENTER` and backward branches the only hot-counting points.
-Phase 0 laid `hot[]` out as `hot[0]` for function entry and `hot[1 + i]` for `loops[i]`.
+Every code object reserves `loops[]` (loop-header PCs) and `hot[]` (`u16` counters), and
+`docs/contracts/jit-room.md` item 4 makes `ENTER` and backward branches the only hot-counting
+points. The original layout of `hot[]` was `hot[0]` for function entry and `hot[1 + i]` for `loops[i]`.
 
-Phase 9 has to tick a counter on every taken backward jump in the fast handlers, for ≤ 2 % on
-the benchmark suite. With the Phase 0 layout a jump must find `i` such that `loops[i]` is its
+JIT readiness requires ticking a counter on every taken backward jump in the fast handlers, for ≤ 2 % on
+the benchmark suite. With the original layout a jump must find `i` such that `loops[i]` is its
 target: a binary search on every back edge. LuaJIT avoids the search with one global table of
 64 counters hashed by PC (`hotcount[(pc >> 2) & 63]`), accepting collisions.
 

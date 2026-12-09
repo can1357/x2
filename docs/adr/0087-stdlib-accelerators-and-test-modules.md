@@ -2,7 +2,7 @@
 
 ## Context
 
-`TODO.md` §5 listed modules the oracle has and x2 did not: `_symtable` (so `symtable` failed
+The oracle has modules x2 did not: `_symtable` (so `symtable` failed
 to import), `_sysconfig`, the accelerators `_decimal`, `_elementtree`, `_zoneinfo`, `_asyncio`,
 the CPython test modules `xxsubtype`, `_testinternalcapi`, `_xxtestfuzz`, and the messages of
 the C `_datetime` (x2's `_datetime` re-exports `_pydatetime`, whose `fromisoformat` accepts and

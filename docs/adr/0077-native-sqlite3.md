@@ -131,5 +131,4 @@ API. The options were:
 - History across IPython sessions does not work. IPython 9.18 saves history through a
   `HistorySavingThread`; when the thread cannot start, it falls back to an in-memory SQLite
   database. History within one session (`%history`, `%rerun`) works over that database.
-  `docs/sqlite3-status.md` has the per-module comparison with CPython.
 - Building x2 needs libsqlite3: present on macOS, the `libsqlite3-dev` package on Linux.

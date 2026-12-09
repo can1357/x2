@@ -3,7 +3,7 @@
 // the other Python header files included by <Python.h>.
 //
 // x2: CPython 3.15.2's Include/ (public + cpython/) adapted to x2's mirror
-// model (PLAN-2 E3/E4).  Builtin object layouts other than PyObject, PyVarObject,
+// model.  Builtin object layouts other than PyObject, PyVarObject,
 // PyTypeObject, PyFloatObject, PyComplexObject and PyTupleObject are opaque
 // (private field names, CPython sizes) and the macros that read them call
 // exported functions.  Every change is recorded in capi/PATCHES; see

@@ -1,4 +1,4 @@
-//! The JIT engine of one thread (PLAN-2 phase 13; LuaJIT `lj_trace.c`).
+//! The JIT engine of one thread (LuaJIT `lj_trace.c`).
 //!
 //! It owns the trace table, the anchor side table, the penalty and blacklist state of trace
 //! starts, machine-code memory, entering traces and servicing their exits, flushing, and the
@@ -800,7 +800,7 @@ const BLACKLIST_TAIL_WARMUP: u32 = 32_768;
 ///
 /// Hot counters never decay, so in a long-running application code that runs a few dozen
 /// times per user action trips sooner or later, and its trace is recorded, compiled and
-/// installed for runs too rare to pay that back: an interactive coding agent (pi) installed
+/// installed for runs too rare to pay that back: an interactive coding assistant (pi) installed
 /// about 90 traces per turn at its eighth turn, 14 ms of each 185 ms turn, almost all of them
 /// for anchors whose second hot count spread over more than one turn's 40 MB of allocation,
 /// while the counts of what its first turn records mostly took a few MB. Allocation is the
@@ -972,7 +972,7 @@ pub const UNTIMED_ENTRIES: u32 = 4096;
 /// Slots of the engine's direct-mapped anchor cache (a power of two).
 const ANCHOR_CACHE: usize = 256;
 
-/// What turns hot anchors into traces: the recorder and assembler (PLAN-2 phases 14+).
+/// What turns hot anchors into traces: the recorder and assembler.
 pub trait TraceCompiler {
     /// A hot anchor: record and assemble a trace for it and install it through
     /// [`Engine::install_trace`] (now or later, when the recording completes), or give up.

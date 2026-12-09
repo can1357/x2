@@ -1,4 +1,4 @@
-//! `objects`: the x2 object runtime (PLAN.md §2.4, Phase 2).
+//! `objects`: the x2 object runtime.
 //!
 //! The shared layer, which every type module builds on:
 //!
@@ -35,7 +35,7 @@
 //! # Per-type entry points
 //!
 //! The functions the shared layer calls in the type modules (paths, signatures, semantics),
-//! the work packages that own them, and the test framework are specified in
+//! the modules that own them, and the test framework are specified in
 //! `docs/contracts/objects-api.md` (§9–§11).
 //!
 //! How the API reads at five typical call sites:

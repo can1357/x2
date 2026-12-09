@@ -1,4 +1,4 @@
-//! `cargo x <command>`: x2's workspace automation (PLAN.md §2.1, §3, §4).
+//! `cargo x <command>`: x2's workspace automation.
 //!
 //! Commands that run the interpreter build `x2` first, then delegate to the Python tools in
 //! `corpus/tools/`, which run under the pinned oracle named by `corpus/ORACLE`.
@@ -21,8 +21,7 @@ use crate::process::{Failure, Profile, Warnings, build_x2, run, tool};
 
 const USAGE: &str = "usage: cargo x <command> [args]
 
-  gate <N>                        phase gate N (0-14), then every earlier gate (PLAN.md section 4,
-                                  PLAN-2.md for Gates 10-14)
+  gate <N>                        gate N (0-14), then every earlier gate
   corpus [tier|path ...] [flags]  program tests against their blessed expectations; flags:
                                   --impl=x2|oracle --driver=match|threaded --gc-stress --no-quicken
                                   --deopt-stress --step-reenter --features=a,b --strict

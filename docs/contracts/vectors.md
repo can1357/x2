@@ -1,6 +1,6 @@
 # Object-runtime oracle vectors (v1)
 
-Authority: PLAN §2.2 V3–V5, §2.4 and §3.1. Expectations are CPython
+Authority: rules V3–V5 of [value.md](value.md) and [objects.md](objects.md). Expectations are CPython
 **3.14.6**, on the pinned 64-bit oracle, not hand-authored Python approximations.
 No interpreter, Python source parser, or Rust build is needed to generate them.
 
@@ -20,7 +20,7 @@ Generators themselves never create or modify `out/`. Files beginning with `_`
 are shared implementation modules, not generators. For a direct invocation:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 /Users/can/.local/share/uv/python/cpython-3.14.6-macos-aarch64-none/bin/python3.14 corpus/vectors/gen_int_arithmetic.py
+PYTHONDONTWRITEBYTECODE=1 <python3.14.6> corpus/vectors/gen_int_arithmetic.py
 ```
 
 Expectations hold for the machine that generated them: CPython's float operations use the CPU

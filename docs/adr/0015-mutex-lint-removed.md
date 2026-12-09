@@ -3,8 +3,8 @@
 ## Context
 
 The inherited workspace lint configuration (`clippy.toml`) banned `std::sync::Mutex`,
-`MutexGuard` and `Mutex::new` in favour of `parking_lot`. PLAN.md §1 restricts dependencies,
-and `parking_lot` is not among them. x2 has one mutator thread per interpreter (PLAN.md §2),
+`MutexGuard` and `Mutex::new` in favour of `parking_lot`. x2 restricts external crates to a
+pre-approved list, and `parking_lot` is not on it. x2 has one mutator thread per interpreter,
 so the runtime has no mutex at all.
 
 ## Decision
@@ -27,6 +27,6 @@ entries (channels, `anyhow`, `chrono`) are unaffected.
 
 ## Alternatives rejected
 
-- Adding `parking_lot` as a dependency for two test locks: a dependency outside PLAN.md's
+- Adding `parking_lot` as a dependency for two test locks: a dependency outside the
   approved list for no runtime benefit.
 - Keeping the rule with `#[expect]` at each use: noise that documents nothing.

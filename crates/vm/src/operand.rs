@@ -1,5 +1,5 @@
 //! Operand decoding for handler bodies: one body per opcode serves both the normal and the
-//! `WIDE`-prefixed form (PLAN.md §2.6, codegen.md H6).
+//! `WIDE`-prefixed form (codegen.md H6).
 //!
 //! Every body has the signature
 //!

@@ -6,7 +6,7 @@ ADR 0012 omitted `sys.settrace`, `sys.setprofile` and `sys.monitoring`, which br
 `doctest` (`bdb` reads `sys.monitoring.events` at import), `pdb`/`bdb`, `trace`, `profile`
 and coverage tools. CPython 3.12+ implements both legacy hooks on PEP 669 instrumentation of
 its own bytecode. x2's register bytecode has different instructions, offsets and line
-placement, and PLAN.md D6 forbids per-instruction flag checks in the normal tables.
+placement, and `docs/contracts/vm.md` D6 forbids per-instruction flag checks in the normal tables.
 
 ## Decision
 

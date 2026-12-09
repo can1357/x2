@@ -1,4 +1,4 @@
-//! Hot counters (PLAN.md §2.10 item 4, Phase 9): one `u16` per code object for function
+//! Hot counters: one `u16` per code object for function
 //! entry and one per loop header, counted down by `ENTER` and by every taken backward jump.
 //!
 //! **Layout.** The function-entry counter is a field of the K block header (`kbase[-8]`, bits
@@ -21,7 +21,7 @@
 //!
 //! **Counter-free builds.** Built with `--cfg x2_no_hot` (`RUSTFLAGS="--cfg x2_no_hot"`),
 //! [`tick_loop`] and [`tick_entry`] are constant `false`: the handlers contain no counter code,
-//! nothing trips, and `--record` is refused at start-up. Gate 9 measures the counters' cost as
+//! nothing trips, and `--record` is refused at start-up. `cargo x gate 9` measures the counters' cost as
 //! the default build against that one (docs/contracts/jit.md §2).
 //!
 //! **Trips.** A function-entry trip ([`VmConfig::hot_func`] entries) and a loop trip

@@ -7,7 +7,7 @@ use objects::{BuiltinType, MethodDef, NativeFn, PyResult, Rt};
 use crate::helpers::{call_method, call_method_kw, call_type};
 use crate::registry::Registry;
 
-/// Registers every operation assigned to the sequences work package.
+/// Registers every sequence vector operation.
 pub fn register(registry: &mut Registry) {
     registry.add("slice", 4, |rt, args| {
         let slice = call_type(rt, BuiltinType::Slice, &args[1..])?;

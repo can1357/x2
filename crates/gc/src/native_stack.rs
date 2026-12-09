@@ -1,8 +1,8 @@
 //! Conservative roots: the current thread's native stack and callee-saved registers.
 //!
-//! Rust helpers may keep `Value`s and object pointers in locals across allocations
-//! (PLAN.md §2.3). Every aligned word between the scanning frame and the thread's stack base
-//! is therefore a candidate root, as is every callee-saved register, which may hold a
+//! Rust helpers may keep `Value`s and object pointers in locals across allocations.
+//! Every aligned word between the scanning frame and the thread's stack base is
+//! therefore a candidate root, as is every callee-saved register, which may hold a
 //! caller's value that no frame has spilled yet. Spilling those registers takes a few lines
 //! of inline assembly per architecture (ADR 0001). The callee-saved set is the platform
 //! ABI's: Windows x64 adds rdi, rsi and all 128 bits of xmm6-xmm15 to the System V set.

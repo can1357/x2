@@ -9,7 +9,7 @@ the `crates/vm/src/binding.rs` module docs.
 
 Goal: a binding author writes the Rust item once. Registration, installation, language
 differences, optional arguments and trivial accessors cost nothing extra. This is the base for
-the `TODO_SHORT_TERM.md` item "make the whole JavaScript stdlib native" (189 TypeScript modules):
+the goal "make the whole JavaScript stdlib native" (189 TypeScript modules):
 every per-item cost below gets multiplied by thousands of natives.
 
 ## 1. Today
@@ -410,7 +410,7 @@ impl Arg for CodeArg {
   promise, as it already is for `ValidateArg`.
 
 **Cost.** M, as four independent S pieces; `Option<T>` first. No dependencies. It is the
-prerequisite for generating `.d.ts`/`.pyi` from signatures (`TODO_SHORT_TERM.md`): with 93%
+prerequisite for generating `.d.ts`/`.pyi` from signatures: with 93%
 `Value`, the generated types would be `any`.
 
 ### E7. Accessors declared on fields (M; prerequisite of codegen C2)

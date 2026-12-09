@@ -1,6 +1,6 @@
 # 00 — Synthesis: LuaJIT 2.1 tricks for a Rust Python interpreter
 
-> **Superseded in part by `../PLAN.md`.** After this file was written the user chose an 8-byte NaN-boxed Value, nightly Rust, PyPy-style finalization and a single mutator. PLAN.md §2 is the current design. It replaces §3.1 below (the value is 8 bytes, and exact builtin kind lives in the NaN-box tag), scans the native stack conservatively instead of using handle scopes (§3.2), and simplifies frames and generators (§3.5). The rest still applies.
+> **Superseded in part.** After this file was written x2 chose an 8-byte NaN-boxed Value, nightly Rust, PyPy-style finalization and a single mutator. The contracts in `../docs/contracts/` (`value.md` for the Value) are the current design. They replace §3.1 below (the value is 8 bytes, and exact builtin kind lives in the NaN-box tag), scans the native stack conservatively instead of using handle scopes (§3.2), and simplifies frames and generators (§3.5). The rest still applies.
 
 This file reconciles reports 01–08 into one design. The per-area reports hold the evidence: `file:line` citations into `LuaJIT-2.1/src`, CPython sources and PEPs, and the commands behind every measurement. Measurements were taken on the dev machine: Apple M4 Max, `rustc 1.102.0-nightly (2026-11-07)`, LuaJIT `2.1.1794386141` with `jit.off()` unless noted.
 

@@ -2,7 +2,7 @@
 //!
 //! [`compile_with_options`] (or [`compile`], with default [`Options`]) turns a parsed module and
 //! its symbol table into a [`CodeUnit`] tree that the
-//! runtime turns into `Code` objects (PLAN.md §2.6, §2.8). The crate depends on `abi` and
+//! runtime turns into `Code` objects. The crate depends on `abi` and
 //! `frontend` only; nothing here is a runtime `Value`.
 //!
 //! # Structure
@@ -36,16 +36,16 @@
 //! # Lowering and tools
 //!
 //! `docs/contracts/codegen.md` is the contract for everything below: opcode semantics
-//! (Part 1), the lowering of every construct (Part 2) and the work packages (Part 3) with
-//! their files and entry points:
+//! (Part 1), the lowering of every construct (Part 2) and the modules (Part 3) with their
+//! files and entry points:
 //!
-//! - `expr` (package 1): expressions.
-//! - `stmt` (package 2): simple statements and control flow.
-//! - `definition` (package 3): functions, classes, lambdas, comprehensions, type
+//! - `expr`: expressions.
+//! - `stmt`: simple statements and control flow.
+//! - `definition`: functions, classes, lambdas, comprehensions, type
 //!   parameters, annotation scopes.
-//! - `exception`, `pattern` (package 4): `try`, `with`, `raise`, `match`.
-//! - `verify` (package 5): the bytecode verifier, [`verify`].
-//! - `disasm` (package 6): the `x2 --dump=bc` disassembler, [`disassemble`] (instruction
+//! - `exception`, `pattern`: `try`, `with`, `raise`, `match`.
+//! - `verify`: the bytecode verifier, [`verify`].
+//! - `disasm`: the `x2 --dump=bc` disassembler, [`disassemble`] (instruction
 //!   lines over any [`Listing`]: [`write_listing`]), and `x2 --dump=live`, [`dump_live`].
 //!
 //! [`cpython`] is a separate back end: CPython 3.15 bytecode for code objects that foreign

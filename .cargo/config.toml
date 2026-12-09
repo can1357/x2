@@ -7,7 +7,7 @@ x = "run --quiet --package xtask --"
 [build]
 # Workspace crates compile incrementally in every profile, `--release`
 # included (release profiles default to off, and cargo ignores a profile's
-# `incremental` when `CI` is set, as agent shells do). A vm edit under
+# `incremental` when `CI` is set, as some shells do). A vm edit under
 # `--release` rebuilt in ~5 s instead of ~46 s. The price: an incremental build
 # does not inline small functions across crates unless they are `#[inline]`,
 # about 2% (interpreter) to 3% (JIT tiers) more cycles. kache, the rustc
@@ -29,8 +29,8 @@ fingerprint = "content"
 # tools/wheels/build.py sets its own. Ignored for non-Apple targets.
 MACOSX_DEPLOYMENT_TARGET = "27.0"
 
-# The x86-64 Linux check of every gate (`cargo check --target x86_64-unknown-linux-gnu`,
-# PLAN.md §4) cross-compiles zydis's C through the cmake crate, which reads this variable for
+# The x86-64 Linux check of every gate (`cargo check --target x86_64-unknown-linux-gnu`)
+# cross-compiles zydis's C through the cmake crate, which reads this variable for
 # that target only. The file selects the cross compiler and has CMake test it without linking;
 # on x86-64 Linux itself it is a no-op, so the build box builds as before.
 CMAKE_TOOLCHAIN_FILE_x86_64_unknown_linux_gnu = { value = "tools/x86_64-unknown-linux-gnu.cmake", relative = true }

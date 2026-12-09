@@ -1,4 +1,4 @@
-//! `gc`: the x2 heap and its tracing, non-moving garbage collector (PLAN.md §2.3).
+//! `gc`: the x2 heap and its tracing, non-moving garbage collector.
 //!
 //! Every object starts with an [`abi::GcHeader`], is 16-byte aligned and lives below
 //! `2**47`, so its address fits a NaN-boxed [`abi::Value`] (rule V7). Objects up to 8192

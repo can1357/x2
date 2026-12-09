@@ -1,4 +1,4 @@
-//! Comparison ids and the `C` flags operand of `BR_CMP_VV` / `BR_CMP_VK` (PLAN.md §2.6).
+//! Comparison ids and the `C` flags operand of `BR_CMP_VV` / `BR_CMP_VK`.
 //!
 //! ```text
 //! C = id | k_left << 4 | sense << 7
@@ -12,7 +12,7 @@
 
 use core::cmp::Ordering;
 
-/// A comparison id: the operation `BR_CMP_*` performs, numbered as PLAN.md §2.6 lists them.
+/// A comparison id: the operation `BR_CMP_*` performs.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum CmpOp {

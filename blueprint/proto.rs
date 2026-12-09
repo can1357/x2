@@ -1,5 +1,5 @@
 //! Verified seed for `crates/abi` and `crates/vm`: the 8-byte NaN-boxed [`Value`] and the
-//! "one handler body, two drivers" dispatch scheme from PLAN.md §2.2 and §2.7.
+//! "one handler body, two drivers" dispatch scheme.
 //!
 //! Build and run (nightly):
 //! ```text
@@ -28,7 +28,7 @@ pub const fn tag(k: u64) -> u64 {
 pub const K_INT: u64 = 1; // signed 47-bit integer
 pub const K_BOOL: u64 = 2; // payload 0 / 1
 pub const K_NONE: u64 = 3;
-pub const K_SPECIAL: u64 = 4; // internal sentinels, see PLAN.md §2.2
+pub const K_SPECIAL: u64 = 4; // internal sentinels
 pub const K_OBJ: u64 = 8; // any heap object without a dedicated kind
 pub const K_STR: u64 = 9; // exact str
 pub const K_LIST: u64 = 10; // exact list

@@ -1,4 +1,4 @@
-//! The interpreter dispatch ABI (PLAN.md §2.7): handler state, handler results, the
+//! The interpreter dispatch ABI: handler state, handler results, the
 //! native threaded-handler signature and its table slot.
 //!
 //! Each opcode body is written once as `unsafe fn(st: &mut St) -> Ctl`. The `vm` crate wraps

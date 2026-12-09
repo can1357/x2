@@ -1,4 +1,4 @@
-//! The 8-byte NaN-boxed [`Value`] (PLAN.md §2.2, rules V1–V8).
+//! The 8-byte NaN-boxed [`Value`] (rules V1–V8).
 //!
 //! ```text
 //! float   any u64 below 0xfff8_8000_0000_0000, stored raw

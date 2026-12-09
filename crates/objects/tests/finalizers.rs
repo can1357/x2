@@ -1,4 +1,4 @@
-//! Finalization with real collections (Phase 7): `__del__` registration and dispatch, CPython's
+//! Finalization with real collections: `__del__` registration and dispatch, CPython's
 //! rules for `__del__` added later and `__class__` assignment, resurrection, unraisable
 //! reports, PEP 688 buffer release, and the weak table's interaction with resurrection and
 //! minor collections. Run once normally and once with `X2_GC_STRESS=1`.

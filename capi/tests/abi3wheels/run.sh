@@ -1,5 +1,5 @@
 #!/bin/sh
-# The stable-ABI wheel smoke suite (PLAN-2 Phase 15, ADR 0078): 13 pinned `abi3` wheels from
+# The stable-ABI wheel smoke suite (ADR 0078): 13 pinned `abi3` wheels from
 # PyPI, installed with pip running on x2 into an x2 venv and on the oracle into a host venv;
 # each smoke_<pkg>.py runs under both and the outputs (with the exit status) must be identical.
 #

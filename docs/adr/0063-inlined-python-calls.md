@@ -4,7 +4,7 @@
 
 ## Context
 
-Phase 14 records Python calls into the callee (LuaJIT `lj_record_call`/`lj_record_ret`,
+The JIT records Python calls into the callee (LuaJIT `lj_record_call`/`lj_record_ret`,
 `docs/contracts/jit-ir.md` §5.7). The interpreter's call path performs per-call checks that
 LuaJIT does not have: the recursion limit (`push_depth`), the stack room for the callee frame
 (`ENTER`), and the high-water mark.

@@ -1,4 +1,4 @@
-//! The `function` family (PLAN.md §2.4 `Function`): a Python function, always tagged
+//! The `function` family: a Python function, always tagged
 //! `Kind::Func` (function cannot be subclassed, V2).
 //!
 //! A function holds what varies per function: its code, `__globals__`, `__builtins__`,

@@ -1,4 +1,4 @@
-//! Instruction words (PLAN.md §2.6, report 08 §4.1).
+//! Instruction words (report 08 §4.1).
 //!
 //! ```text
 //! ABC  op | A << 8 | C << 16 | B << 24     A, B, C: 8 bits

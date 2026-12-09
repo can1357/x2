@@ -1,8 +1,7 @@
 # Code generation and opcode semantics
 
-Covers PLAN.md §2.5–§2.8: what every opcode does at run time (Part 1), how every Python 3.14
-construct is lowered to those opcodes (Part 2), and how the remaining compiler work is split
-(Part 3).
+Covers what every opcode does at run time (Part 1), how every Python 3.14 construct is
+lowered to those opcodes (Part 2), and the compiler modules that do the lowering (Part 3).
 
 Crates that must obey this contract: `compiler` (all of Part 2 and 3), `vm` (every handler,
 the unwinder, calls, generators), `objects`/`builtins` (`__build_class__`, `super()`,
@@ -10,7 +9,7 @@ function, code, cell and generator objects).
 
 Read together with [abi.md](abi.md) (instruction words, the opcode table, roles, `CmpFlags`)
 and [frames-calls.md](frames-calls.md) (F1–F8). Where this document and `reports/` disagree,
-this document wins; where it and PLAN.md disagree, PLAN.md wins and this document is wrong.
+this document wins.
 Python behaviour is CPython 3.14.6's; every message quoted here was taken from the oracle.
 
 Notation. `R[i]` is frame slot `BASE + i`. `K[i]` is constant `i` of the running code.
@@ -126,7 +125,7 @@ Hidden class cells: a class body whose scope needs them has slot cells named `__
 
 | State | Meaning |
 |---|---|
-| `th.exc` | The pending exception while unwinding (PLAN F-exceptions). |
+| `th.exc` | The pending exception while unwinding. |
 | handled-exception stack | CPython's `exc_info` chain. The thread owns the bottom entry; every running generator, coroutine or async generator pushes its own entry while it runs and pops it when it suspends or finishes (the entry lives in the generator object between runs). `sys.exception()` is the first non-`None` value from the top down. `EXC_ENTER`/`EXC_LEAVE` change the top entry only. |
 | `th.poll` | Checked on every taken backward jump (D5): `JMP`, `BR_TRUE`, `BR_FALSE`, `BR_CMP_*`, `ITER_NEXT` with a negative displacement. |
 
@@ -152,7 +151,7 @@ with the exception (§1.6).
 |---|---|
 | `exceptions` | `{start, end, target, exc_dst}`: instructions with `start <= pc < end` are covered; the innermost region wins and regions are already flattened, so at most one entry covers a PC. `exc_dst` is a register. |
 | `positions` | Runs: entry `i` covers PCs from `pc[i]` up to the next entry's `pc`. Line 0 = no position (traceback prints no line). |
-| `loops` | Loop-header PCs: exactly the targets of backward jumps (a `loop_label` that no backward edge reaches, as in `while True: return`, is not listed). Reserved for hot counters (PLAN §2.10). |
+| `loops` | Loop-header PCs: exactly the targets of backward jumps (a `loop_label` that no backward edge reaches, as in `while True: return`, is not listed). Reserved for hot counters (jit-room.md). |
 | `sites` | `attr[i]`, `global[i]`: the name a site's instruction uses. `call[i].kwnames`: the `KwNames` constant of a `CALL_KW` or keyword-bearing `CALL_METHOD` site, `None` otherwise. `iter[i]`: `IterSite::For`, `AsyncFor` or `YieldFrom`. `item` count. |
 | `docstring` | The constant `MAKE_FUNCTION` copies into `__doc__` (`None` → `__doc__` is `None`). |
 | `live_tops` | The live-top table, below: one `u16` per code word, or empty. |
@@ -296,7 +295,7 @@ including `ret - 1`. Only 27 units have `framesize > 255`. `CodeUnit` carries `V
 the runtime `Code` stores one `u8` per word when `framesize <= 255`, else one `u16`. Nothing
 is read on any hot path: the table is consulted once per frame per collection.
 
-#### 1.3.2 Live sets: per-instruction live registers (Phase 9)
+#### 1.3.2 Live sets: per-instruction live registers
 
 `compiler::live_sets(&impl LiveCode) -> Option<LiveSets>` exposes the fixed point behind the
 live tops per instruction instead of reduced to a top. `LiveCode` is the read-only view the
@@ -459,7 +458,7 @@ whatever that code raises).
 | `BR_TRUE`, `BR_FALSE` | A R, D J | Truth of `R[A]` (`number::truthy`); jump when true / false. | yes |
 | `BR_CMP_VV`, `BR_CMP_VK` | A R, B R/K, C FLG, X J | As abi §5.5: compare with `CmpFlags` C (`IS`/`IS_NOT` by identity, `IN`/`NOT_IN` by membership, the others by rich comparison followed by its truth); jump by X when the truth is the flags' sense. `R[A]` is the left operand unless `BR_CMP_VK` sets bit 4 (`K[B] op R[A]`). | yes |
 | `GET_ITER` | A W, D R, X I_ITER | `R[A] = iter(R[D])` (`container::iter`). Site kind `YieldFrom` (§1.3): if `R[D]` is a coroutine, then if the running code has CPython's `CO_ITERABLE_COROUTINE` flag (set at run time by `types.coroutine`) `R[A] = R[D]`, else `TypeError: cannot 'yield from' a coroutine object in a non-coroutine generator`. | yes |
-| `ITER_NEXT` | A W, B R, C I_ITER, X J | **The loop's back edge (PLAN §2.6).** `v = next(R[B])` (`container::next`; a `StopIteration` raised by `__next__` means exhausted). Has an item: `R[A] = v`, jump by X (back to the loop body; polls). Exhausted: no write, fall through (to the `else` clause or past the loop). The quickened `ITER_NEXT_LIST/TUPLE/RANGE` keep this sense. | yes |
+| `ITER_NEXT` | A W, B R, C I_ITER, X J | **The loop's back edge.** `v = next(R[B])` (`container::next`; a `StopIteration` raised by `__next__` means exhausted). Has an item: `R[A] = v`, jump by X (back to the loop body; polls). Exhausted: no write, fall through (to the `else` clause or past the loop). The quickened `ITER_NEXT_LIST/TUPLE/RANGE` keep this sense. | yes |
 | `GET_AITER` | A W, D R, X I_ITER | `R[A] = type(R[D]).__aiter__(R[D])`. No `__aiter__`: `TypeError: 'async for' requires an object with __aiter__ method, got T`; result without `__anext__`: `TypeError: 'async for' received an object from __aiter__ that does not implement __anext__: T`. | yes |
 | `AITER_NEXT` | A W, B R, C I_ITER, X J | **Not an await (see §1.10).** Calls `type(R[B]).__anext__(R[B])`. If that call raises `StopAsyncIteration` (synchronously): discard it, jump by X (the loop exit). Otherwise `R[A]` = the **await iterator** of its result, as `GET_AWAITABLE` computes it, except that a non-awaitable result raises `TypeError: 'async for' received an invalid object from __anext__: T`. The compiler drives `R[A]` with the delegation loop (§1.6) and catches `StopAsyncIteration` raised while awaiting with an exception region (§2.3.13). | yes |
 
@@ -713,11 +712,11 @@ in tracebacks of correct programs.
 
 | Item | Resolution |
 |---|---|
-| `ITER_NEXT` | Bottom-of-loop back edge: jumps to the body when it has an item, falls through when exhausted (Main's decision; abi.md and `opcodes.rs` updated). |
+| `ITER_NEXT` | Bottom-of-loop back edge: jumps to the body when it has an item, falls through when exhausted (as in abi.md and `opcodes.rs`). |
 | `AITER_NEXT` | The abi row says it *awaits* `anext()`. One instruction cannot await: a frame suspends only at `YIELD` (F8). It therefore produces the await iterator and jumps only on a synchronous `StopAsyncIteration`; the awaiting is the delegation loop. Encoding and roles unchanged; the row's text must change. |
 | `ASYNC_WITH_ENTER` / `ASYNC_WITH_EXIT` | "awaitable" means the await iterator (so the `'async with'` messages come from these opcodes, not `GET_AWAITABLE`). Text change only. |
 | `EXC_ENTER` | D is read, not written: the unwinder stores the exception in the region's `exc_dst` and `EXC_ENTER` reads it. Role of D: `W` → `R` (no encoding change; the abi table now has `AD(W, R)`). |
-| `SEND`, `YIELD` C=1 | `SEND` keeps the abi table's meaning (no conflict with PLAN). The compiler only emits it in the fixed delegation shape (§1.5.10), which lets the vm find the delegate (`R[A-1]`) and the loop exit for `throw`. No encoding change. |
+| `SEND`, `YIELD` C=1 | `SEND` keeps the abi table's meaning. The compiler only emits it in the fixed delegation shape (§1.5.10), which lets the vm find the delegate (`R[A-1]`) and the loop exit for `throw`. No encoding change. |
 | `DICT_MERGE` | Callee for messages at `R[A-3]` (shape §2.2.10). |
 | `GET_ITER` for `yield from` | Distinguished by the iterator site's `IterSite::YieldFrom` instead of a flag. |
 
@@ -733,8 +732,8 @@ Examples use the disassembly format of Part 3 (P6) without headers and with one 
 inline (`K3=…`, abbreviated) where the dump prints `K3` and lists the value under `consts:`.
 Exception table entries are `[start, end) → target exc rN`; `loops:` lists loop headers.
 Register numbers and PCs follow the core's allocator and are what the core produces for these
-exact sources, but packages are tested on **shapes** (opcode sequence, operand roles, table
-structure) and on behaviour, not on register numbers.
+exact sources, but tests check **shapes** (opcode sequence, operand roles, table
+structure) and behaviour, not register numbers.
 
 Everything is emitted through the core (`crates/compiler/src/{desc,names,call,closure,driver}.rs`):
 expression descriptors (`ExprDesc`), `pin`, `materialize_reg`, `materialize_any_reg`, `discard`, `binary`,
@@ -1441,7 +1440,7 @@ is CPython's `_PyAST_ExprAsUnicode` rendering (the `ast.unparse` form) as a str 
   `LOAD_LOCALS m; BR_CMP_VK m, K='__annotations__', IN|IfTrue|KLeft -> done;
   BUILD_DICT d, d, #0; STORE_NAME d, '__annotations__'; done:`.
 - Each simple-name annotated statement (`definition::future_annotation(cx, stmt)`, called
-  by the statements package after the value, if any, is assigned) evaluates the str
+  by the statement compiler (P2) after the value, if any, is assigned) evaluates the str
   constant, then `LOAD_NAME t, __annotations__`, then stores
   `__annotations__['<mangled name>'] = '<text>'` (an item store); it does not record a
   `__conditional_annotations__` index. Non-simple targets evaluate their sub-expressions as
@@ -2282,22 +2281,20 @@ generation and returns every warning issued before the result.
 
 ---
 
-## Part 3 — Work packages
+## Part 3 — Compiler modules
 
 The core (`code`, `operand`, `pool`, `emit`, `flow`, `regs`, `desc`, `names`, `call`,
-`closure`, `scan`, `driver`, `opflags`) is written; packages call it and do not edit it
-(request changes from its owner through Main). `lib.rs` already declares every package
-module below; a package may add private submodules under `src/<module>/`. Every package
-function takes `cx: &mut Compiler<'_>` first. No package may emit `LOAD_NAME`/`STORE_NAME`
-or name opcodes directly for Python names: names go through `load_name`/`store_name`/
-`delete_name`.
+`closure`, `scan`, `driver`, `opflags`) serves the modules below, which may add private
+submodules under `src/<module>/`. Every module function takes `cx: &mut Compiler<'_>` first.
+No module emits `LOAD_NAME`/`STORE_NAME` or name opcodes directly for Python names: names go
+through `load_name`/`store_name`/`delete_name`.
 
 Common acceptance for P1–P4: `cargo test -p compiler` passes; zero warnings under the
 workspace lints; for every corpus program (`corpus/t0`–`t7`) and every module of the oracle's
 `Lib/` that `frontend` accepts, `compile` returns `Ok` (or exactly the oracle's compile-time
-`SyntaxError` and line) and `verify` accepts every unit; each Part 2 example of the package
+`SyntaxError` and line) and `verify` accepts every unit; each Part 2 example of the module
 compiles to its listed opcode sequence and exception/loop table shape (a test per example).
-Once `vm` runs, the corpus is the behavioural acceptance.
+The corpus is the behavioural acceptance.
 
 ### P1 — Expressions: `src/expr.rs`
 

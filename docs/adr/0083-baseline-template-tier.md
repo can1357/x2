@@ -54,8 +54,8 @@ area per engine (§10.3).
 - `x2_jit_step` already runs exactly one instruction and publishes the next boundary. Traces use
   it as `CALLG`, which shows that the generic step preserves interpreter semantics, quickening,
   unwinding and frame pushes included.
-- VmJit (engine) and VmCore (asm, frame roots) reviewed the interfaces. P15Vm agreed to the
-  `kbase[-9]` word and the flags.
+- The interfaces with the engine, the assembler and frame roots, and the VM crate (the
+  `kbase[-9]` word and the flags) are fixed in §15 of the design document.
 
 ## Consequences
 
@@ -64,7 +64,7 @@ area per engine (§10.3).
   back edge), and a run with templates disabled isolates the transfer machinery.
 - The trace engine keeps recording hot loops. A trace installed at a header or entry of compiled
   code is reached through a patchable hook in the baseline code. Traces whose side exits dominate
-  can be retired in favour of the baseline floor (VmJit policy).
+  can be retired in favour of the baseline floor (an engine policy).
 
 ## x86-64 port (2026-11-18, x2-w25)
 

@@ -245,7 +245,7 @@ const _: () = assert!(size_of::<Type>() <= 1024);
 pub struct Type {
     header: GcHeader,
     /// Globally unique version tag; 0 = invalid. Re-assigned whenever the type, one of its
-    /// bases or its MRO changes, so caches guard on it (PLAN.md §2.4).
+    /// bases or its MRO changes, so caches guard on it.
     pub version: Cell<u32>,
     /// Flags.
     pub flags: Cell<TypeFlags>,

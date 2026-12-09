@@ -1,4 +1,4 @@
-//! CPython 3.15 C API for x2 (PLAN-2.md phases 11-12, `docs/contracts/capi.md`).
+//! CPython 3.15 C API for x2 (`docs/contracts/capi.md`).
 //!
 //! Native extensions compiled against `capi/include` see every x2 value through a C object:
 //! a *mirror* (a `PyObject` header plus the fields of the CPython struct the headers keep,

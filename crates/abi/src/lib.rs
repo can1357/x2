@@ -2,12 +2,12 @@
 //!
 //! It defines the bit-level shapes that cross crate boundaries:
 //!
-//! - the NaN-boxed [`Value`] (PLAN.md §2.2);
-//! - the [`GcHeader`] at the start of every heap object (PLAN.md §2.3);
-//! - the frame header words [`FrameRet`], [`FrameInfo`] and [`CallerBase`] (PLAN.md §2.5);
+//! - the NaN-boxed [`Value`];
+//! - the [`GcHeader`] at the start of every heap object;
+//! - the frame header words [`FrameRet`], [`FrameInfo`] and [`CallerBase`];
 //! - the instruction words [`Ins`], the opcode table [`Op`] and the `BR_CMP_*` comparison
-//!   flags [`CmpFlags`] (PLAN.md §2.6);
-//! - the dispatch ABI [`St`], [`Ctl`] and [`Thread`] (PLAN.md §2.7).
+//!   flags [`CmpFlags`];
+//! - the dispatch ABI [`St`], [`Ctl`] and [`Thread`].
 //!
 //! Rule V8 makes this crate the only place that shifts or masks a `Value`; everything else
 //! goes through the accessors exported here.

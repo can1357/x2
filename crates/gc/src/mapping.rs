@@ -1,4 +1,4 @@
-//! Anonymous memory mappings placed entirely below `2**47` (PLAN.md rule V7).
+//! Anonymous memory mappings placed entirely below `2**47` (rule V7).
 //!
 //! A `Value` carries 47 address bits, so every heap byte must sit below `2**47`. Most
 //! systems place anonymous mappings there anyway, but arm64 Linux with 48-bit address

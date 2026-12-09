@@ -1,4 +1,4 @@
-//! The on-disk form of a [`CodeUnit`] (PLAN.md §2.6): little-endian, canonical words only,
+//! The on-disk form of a [`CodeUnit`]: little-endian, canonical words only,
 //! never quickened state, laid out so a loader reads it in place.
 //!
 //! A blob is `b"X2CO"`, the 64-bit [`magic`] (the format version and a hash of the opcode

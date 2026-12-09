@@ -1,4 +1,4 @@
-//! The opcode table (PLAN.md §2.6, report 08 §4.4): one declarative list that every crate
+//! The opcode table (report 08 §4.4): one declarative list that every crate
 //! derives its opcode knowledge from.
 //!
 //! [`for_each_op!`](crate::for_each_op) holds the list. This module feeds it to an internal
@@ -11,8 +11,8 @@
 //!
 //! ```text
 //! 00        WIDE prefix
-//! 01-67     core opcodes, 67 = ENTER (PLAN §2.6 change 1)
-//! 68-6d     t-strings and PEP 649 annotation scopes (PLAN §2.6 change 3)
+//! 01-67     core opcodes, 67 = ENTER (change 1)
+//! 68-6d     t-strings and PEP 649 annotation scopes (change 3)
 //! 6e-6f     `super().name` without a `super` object (CPython's `LOAD_SUPER_ATTR`)
 //! 70-bc     arithmetic: VV 70-7c, VK 80-8c, KV 90-9c, in-place VV a0-ac, in-place VK b0-bc;
 //!           af STORE_ATTR_POLY (a quickened form: be-df is full)
@@ -70,7 +70,7 @@ pub enum Span {
     Pairs,
     /// `UNPACK_EX`: the core count, one starred list, then the X-word count.
     UnpackEx,
-    /// A call frame (PLAN §2.5 F2): header slots `B-4..B` with the callee at `B-2`, then
+    /// A call frame (F2): header slots `B-4..B` with the callee at `B-2`, then
     /// [`Role::Count`] arguments from `B`.
     Call,
     /// `CALL_METHOD` (F6): a call frame whose first argument slot holds the receiver or
@@ -80,7 +80,7 @@ pub enum Span {
     CallEx,
 }
 
-/// Which per-code inline-cache array a site index selects (PLAN §2.6).
+/// Which per-code inline-cache array a site index selects.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum SiteKind {
     /// Attribute sites: loads, stores, deletes and method lookups share one array.

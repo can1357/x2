@@ -74,7 +74,7 @@ collect, or raise. So before the call the backend writes back every snapshot val
 without `NORESTORE` and publishes `th.pc` = the `CALL` instruction (inside inlined frames: the
 enclosing call's pc) and `th.base`; after it, every slot read re-`SLOAD`s and the recorder emits
 the `th.pc`/`th.base` guards on a `SNAP_SYNC` snapshot exactly as after `CALLG`. The published-pc
-rule (TODO.md) and jit.md §10.4 apply unchanged: nothing allocates between the write-back and
+rule and jit.md §10.4 apply unchanged: nothing allocates between the write-back and
 the call.
 
 **Collector.** The helper is a GC point (`ALLOC`): references the trace keeps across it live in

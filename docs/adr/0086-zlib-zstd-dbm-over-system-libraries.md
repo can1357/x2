@@ -60,7 +60,7 @@ Supersedes [ADR 0034](0034-native-zlib-compressed-bytes-differ.md).
 - Zstandard output is byte-identical to the oracle's when both use the same libzstd version.
   The oracle bundles 1.5.7; Homebrew's is 1.5.7 at the time of writing.
 - An x86-64 build on an arm64 Mac finds no x86-64 libzstd in Homebrew's arm64 prefix. It ships
-  without `_zstd` unless `X2_ZSTD_LIB_DIR` names one (the orchestrator's x86-64 builds use a
+  without `_zstd` unless `X2_ZSTD_LIB_DIR` names one (the project's x86-64 builds use a
   self-built static libzstd 1.5.7). Corpus tests of `_zstd` fail on a build without it.
 - `dbm.ndbm` files are interchangeable with the oracle's on macOS (same library, same `.db`
   format).

@@ -2,7 +2,7 @@
 
 ## Context
 
-PLAN-2 E3 lists `PyTupleObject` among the concrete layouts to make opaque. C code takes
+The C API design makes the concrete object layouts opaque, `PyTupleObject` among them. C code takes
 `&PyTuple_GET_ITEM(t, 0)` and `_PyTuple_ITEMS(t)` as arrays, and `METH_VARARGS` argument tuples
 are read item by item in every extension.
 

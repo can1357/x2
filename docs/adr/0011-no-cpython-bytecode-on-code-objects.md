@@ -6,7 +6,7 @@
 
 ## Context
 
-x2 executes its own register bytecode (PLAN.md §2.6). CPython code objects expose
+x2 executes its own register bytecode (`docs/contracts/bytecode.md`). CPython code objects expose
 `co_code`, `_co_code_adaptive` and `co_lnotab`, and the standard library's `dis`, `inspect` and
 some third-party code read them. Producing CPython bytecode would mean a second compiler
 back end whose output is never executed.

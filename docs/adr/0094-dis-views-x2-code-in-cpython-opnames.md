@@ -24,7 +24,7 @@ Two facts constrain the design:
   an x2 number compared with `opcode.opmap` numbers matches the wrong operations (cloudpickle
   would collect the operands of `ASSERT_FAIL`, x2's 0x5c, as globals).
 
-x2's bytecode is register-based and private (PLAN.md §2.6); producing CPython's stack bytecode
+x2's bytecode is register-based and private; producing CPython's stack bytecode
 byte for byte is a non-goal.
 
 ## Decision

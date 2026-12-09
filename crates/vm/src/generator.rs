@@ -1,6 +1,6 @@
 //! Generators, coroutines and async generators.
 //!
-//! The generator, coroutine and async-generator families (codegen.md §1.6, PLAN.md F8), and
+//! The generator, coroutine and async-generator families (codegen.md §1.6), and
 //! the frame side of their lifecycle: how a suspended object becomes a running `GEN` frame
 //! and how that frame leaves again.
 //!
@@ -233,7 +233,7 @@ pub const ASYNC_HOOKS_INITED: u32 = 1 << 1;
 /// `RuntimeError: cannot reuse already awaited coroutine`).
 pub const AWAITED: u32 = 1 << 2;
 /// [`GenCore::flags`] bit owned by finalization: the object is registered with the heap's
-/// finalizer list (gc.md "Phase 7 design" (d)).
+/// finalizer list (gc.md "Design" (d)).
 pub const FINALIZER_REGISTERED: u32 = 1 << 8;
 /// [`GenCore::flags`] bit set at allocation: the body is JavaScript code (so a resume
 /// without a sent value tests one word, not the function's code flags).
@@ -3246,7 +3246,7 @@ unsafe fn finalize_orphans(vm: &mut VmThread, from_frame: bool) -> PyResult<()> 
 
 /// Finalizes a generator.
 ///
-/// CPython's `_PyGen_Finalize`, for the collector's finalizer queue (PLAN.md §2.3, Phase 7)
+/// CPython's `_PyGen_Finalize`, for the collector's finalizer queue
 /// and interpreter shutdown: a suspended object is closed (an async generator with a
 /// finalizer hook is handed to it instead); a coroutine that never ran issues
 /// `RuntimeWarning: coroutine '<qualname>' was never awaited` through [`VmThread::warn`]

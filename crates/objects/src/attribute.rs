@@ -9,7 +9,7 @@
 //! `AttributeError` or the generic algorithm's exception-free `None`.
 //!
 //! **Misses without exceptions.** [`getattr_opt`] returns `Ok(None)` for a missing
-//! attribute; on the default path no `AttributeError` object is ever created (PLAN.md §2.5),
+//! attribute; on the default path no `AttributeError` object is ever created,
 //! which keeps `hasattr`, `getattr(o, n, d)` and `__class_getitem__` probes cheap.
 
 use core::fmt;

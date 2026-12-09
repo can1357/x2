@@ -1,16 +1,15 @@
 # The `capi` crate: the CPython 3.15 C API contract
 
-Frozen interface of `crates/capi` (PLAN-2.md Phases 11–12, decisions E2–E6, T1). Design and
-rationale: `docs/design/capi-study.md`. Authority: CPython 3.15.2 > PLAN-2.md > this file.
-Every owner of a `crates/capi` file reads §1–§8 before writing code; the per-area reading list
-is §16. Changes to this file go through the core owner (CapiStudy) and, when they change a
-frozen item, an ADR. Numbers: 0050–0053 core, 0054 memory/alloc (W2), 0055–0057
+Interface of `crates/capi`, x2's implementation of the CPython C API for hand-written
+extensions, Cython and numpy. Design and rationale: `docs/design/capi-study.md`. Authority:
+CPython 3.15.2 > this file. §1–§8 apply to every file of the crate; the per-area reading list
+is §16. Changes to a stable interface item need an ADR. Numbers: 0050–0053 core, 0054 memory/alloc (W2), 0055–0057
 headers/build (Tools), 0058 containers (W11), 0059 callables (W5), 0070 text/buffers (W12), 0071 runtime (W13), 0072 type bridge (W3);
-further C API ADRs take the next free number after 0072 and tell Main.
+further C API ADRs take the next free number after 0072.
 
 Contents
 
-1. Crate layout and ownership
+1. Crate layout
 2. Conventions for every file
 3. The C API interpreter, runtime access and call scopes
 4. Object representation: heads, flags, kinds, statics, bindings
@@ -23,19 +22,18 @@ Contents
 11. Memory
 12. Symbol export
 13. Variadic functions
-14. Threads (T1)
+14. Threads
 15. Deviations from CPython
-16. Wave-1 areas: files, symbols, required reading
-17. Follow-up hooks outside the crate
+16. Areas: files, symbols, required reading
+17. Hooks outside the crate
 18. Tests
 
 ---
 
-## 1. Crate layout and ownership
+## 1. Crate layout
 
-One owner per file. Nobody edits another owner's file; ask its owner (`write agent://<Name>`).
-Owner tags: **Core** = CapiStudy, **Tools** = headers/build owner, **W2…W13** = Wave-1
-engineers (§16).
+Area tags: **Core** = the crate's core modules, **Tools** = headers and build, **W2…W13** = the
+API areas of §16.
 
 ```
 crates/capi/src/
@@ -62,11 +60,10 @@ crates/capi/src/
   unicode.rs codecs.rs bytes.rs bytearray.rs buffer.rs memoryview.rs capsule.rs   W12
   runtime.rs context.rs eval.rs pyos.rs monitoring.rs    W13
 capi/include/**, capi/PATCHES, capi/README.md, capi/tests/**   Tools (capi/tests/layout_probe.* : Core)
-crates/capi/tests/*.rs   each owner adds `<area>.rs`; layout.rs is Core
+crates/capi/tests/*.rs   one `<area>.rs` per area; layout.rs is Core
 ```
 
-`lib.rs` declares every module; a Wave-1 owner whose file lands sends Core the `mod` line and
-its `init` call (§3.2). Each module is `pub(crate)` unless another crate needs it (only
+`lib.rs` declares every module and calls each area's `init` (§3.2). Each module is `pub(crate)` unless another crate needs it (only
 `capi::init`, `capi::ffi` and `capi::CapiState` are public outside the crate).
 
 ## 2. Conventions for every file
@@ -79,7 +76,7 @@ its `init` call (§3.2). Each module is `pub(crate)` unless another crate needs 
   CPython function and the x2 behaviour (`/// PyList_Append: appends item (borrowed); 0 or -1.`).
 - **Exported data** is `#[unsafe(no_mangle)] pub static mut PyFloat_Type: PyTypeObject = …;`
   (statics) or `pub static mut PyExc_TypeError: *mut PyObject = null_mut();` (pointers filled by
-  the owner's `init`). Never `pub static` with interior mutability wrappers: C writes them.
+  the area's `init`). Never `pub static` with interior mutability wrappers: C writes them.
 - **Lints in this crate**: C names need `#![expect(non_snake_case, non_upper_case_globals,
   reason = "CPython C API names")]` at the top of each file that defines such names (only the
   lints that fire in that file). Every `unsafe` block has `// SAFETY:`. No `#[allow]`.
@@ -124,7 +121,7 @@ binding (including `PyGILState_Ensure`). `crate::state()` returns the active bin
 `CapiState` (Core-owned struct, fields documented in `lib.rs`); `GilShared` values are per
 binding:
 
-| Field | Owner | Meaning |
+| Field | Area | Meaning |
 |---|---|---|
 | `bindings` | Core | x2 object address → its C object (§4.5) |
 | `release` | Core | mirrors/blocks whose x2 object died, released at the next service (§10) |
@@ -206,7 +203,7 @@ run by the service (W2/Core). Rules:
 
 ## 4. Object representation
 
-### 4.1 The head (ABI frozen with Tools' headers)
+### 4.1 The head (ABI fixed by the headers in `capi/include`)
 
 Every runtime-allocated C object — mirror of an x2 value, extension-instance block,
 `PyObject_Malloc` block — is preceded in the same allocation by a 32-byte head:
@@ -269,7 +266,7 @@ numpy's `float64` or `str_`, or of a type whose kind registers no operations, su
 (weak sweep → release queue → `dealloc_native`). Only kind `Native` (extension instances over
 `object`) waits for its `CObject` companion's finalizer instead.
 
-| Kind | C struct | Owner | Filled fields |
+| Kind | C struct | Area | Filled fields |
 |---|---|---|---|
 | `Raw = 0` | none (tag RAW) | W2 | `PyObject_Malloc` block before `PyObject_Init` |
 | `Object = 1` | `PyObject` | Core | header only; every x2 value without a richer kind |
@@ -829,7 +826,7 @@ pub struct ForeignTypeSpec<'a> {
     pub flags: TypeFlags,     // own flags (HEAP_TYPE, BASE_TYPE, IMMUTABLE, …); inherited ones added
     pub namespace: Gc<Dict>,  // descriptors already installed
     pub native_data: Value,   // Type::native_data (UNBOUND = none)
-    pub c_sizes: Option<[i64; 4]>, // Type::c_sizes (ObjCore; None for non-C types)
+    pub c_sizes: Option<[i64; 4]>, // Type::c_sizes (objects crate; None for non-C types)
 }
 pub fn new_foreign_type(rt: &mut Rt, spec: &ForeignTypeSpec<'_>) -> PyResult<Gc<Type>>;
 // objects::typeobj (shared bodies for C definitions):
@@ -1106,7 +1103,7 @@ companion to `CapiHooks::finalize` after running a Python `__del__` of its class
   live: remove the entry; clear BOUND; if the C object's count is 0 queue it on `release`
   (QUEUED), else mark ORPHAN (`value = UNBOUND`). Request `POLL_WEAKREF` on `th` when anything was queued. No
   allocation, no C code, no Python.
-- **Explicit `gc.collect()`** (ObjCore, builtins `gc/runtime.rs`) loops collect +
+- **Explicit `gc.collect()`** (builtins `gc/runtime.rs`) loops collect +
   `service_collector_queues` up to 16 passes while a pass queued finalizers or the C API service
   released something (`Rt::capi_releases()`), so a chain of C references held by dying blocks
   (view → base → element) is freed within one `gc.collect()` (one level per pass).
@@ -1230,7 +1227,7 @@ Reference cycles through C objects are collected at major collections, CPython's
 - Every exported function/datum is listed in `capi/exports.txt` (Tools generates it from the
   header declarations and the crate). `crates/capi/src/exports.rs` (Tools) holds a generated
   `#[used] static KEEP: [*const (); N]` referencing every symbol, so codegen and fat LTO keep
-  them; the link flags (Tools, via Main) export them from the `x2` executable
+  them; the link flags export them from the `x2` executable
   (`-Zexport-executable-symbols`, `-Wl,-exported_symbols_list` on macOS, `--dynamic-list` on
   Linux). A function missing from the list is a gate failure, not a link error at load time.
 - Adding an exported symbol = defining it in your file; Tools regenerates `exports.txt`/`exports.rs`.
@@ -1239,7 +1236,7 @@ Reference cycles through C objects are collected at major collections, CPython's
 
 `c_variadic` is stable in the pinned toolchain (`core::ffi::VaList`, stable since 1.99; the
 standard doc example defines `unsafe extern "C" fn my_func(count: u32, ap: ...)` without a
-feature gate). Syntax every owner uses:
+feature gate). Syntax every file uses:
 
 ```rust
 #[unsafe(no_mangle)]
@@ -1322,9 +1319,9 @@ GIL with; "the current thread state").
 | `ob_refcnt` counts C references only; `Py_REFCNT`/uniqueness tests cannot see x2 references | 0050 |
 | `PyUnstable_Object_IsUniquelyReferenced` is 0 for objects visible to Python, so numpy's `ndarray.resize()` with the default `refcheck=True` raises for them (use `refcheck=False`, as on PyPy) | 0073 |
 | `tp_dealloc`/`tp_finalize` of Python-visible extension objects run at a safe point after the companion becomes unreachable, not at the last reference | 0051 |
-| Reference cycles through C objects are not collected (E5) | 0051 |
+| Reference cycles through C objects are not collected | 0051 |
 | `x is y` on ints/floats that crossed into C separately may be false; C object addresses are 16-byte aligned | 0052 |
-| `PyTupleObject` keeps CPython's layout with materialized items (E3 listed it as opaque) | 0053 |
+| `PyTupleObject` keeps CPython's layout with materialized items (rather than an opaque type) | 0053 |
 | Pins keep borrowed referents alive while their owner lives (later than CPython) | 0050 |
 | Unfilled list slots (`PyList_New(n)`, `PyList_SetItem(l, i, NULL)`) hold `None` | 0058 |
 | `PySet_Add` fills any frozenset whose C reference count is 1 | 0058 |
@@ -1340,7 +1337,7 @@ GIL with; "the current thread state").
 | `PyMonitoring_EnterScope` never sets the bits of the `sys.setprofile`/`sys.settrace` adapters (tools 6, 7) and events fired from C do not reach them; `C_RETURN`/`C_RAISE` states follow `CALL` and `BRANCH` either branch direction (CPython reads past its table); event numbers past `BRANCH` raise `ValueError` | 0180 |
 | A C function's result whose C object was made during the call, and a `PyLong_From*`/`PyFloat_FromDouble` number x2 never read, are freed when C no longer counts them, though Python may still hold the value: an uncounted C pointer kept to such an object dangles (§5.2, §5.3) | 0125 |
 
-## 16. Wave-1 areas
+## 16. Areas
 
 Every area reads §1–§8 and §15. Extra sections and the `_PyX2_*` functions Tools' headers
 call are listed per area. Symbol counts are from the numpy 2.5.5 inventory
@@ -1348,45 +1345,45 @@ call are listed per area. Symbol counts are from the numpy 2.5.5 inventory
 
 | Area | Files | numpy symbols | Also read | Header helpers owned |
 |---|---|---|---|---|
-| W2 memory/alloc (**CapiW2**) | `alloc.rs`, `mem.rs`, `tracemalloc.rs` | 28 | §4, §9, §10, §11 | — |
-| W3 types (**CapiW3**) | `types/{mod,ready,spec,flags,builtin,mirror}.rs` | 18 | §4, §8, §9 | — |
-| W4 slots (**P15Vm**) | `types/{slotdefs,slots_fwd,slots_rev}.rs` | dispatch for all | §8, §3.4 | — |
-| W5 callables (**CapiW5**) | `descr.rs`, `cfunction.rs`, `call.rs` | ~12 | §3.4, §7, §8 | `PyMethod_Function`, `PyMethod_Self`, `PyInstanceMethod_Function`, `PyFunction_Get*` |
-| W6 modules/import (**P15Tools**) | `module.rs`, `import.rs`, `sys.rs` | 12 | §3.2, §4.3 (Module) | — |
-| W7 errors (**P15Corpus**) | `errors.rs`, `exceptions.rs`, `warnings.rs`, `traceback.rs` | 59 | §7 | — |
-| W8 args/format (**BuiltinsCore**) | `getargs.rs`, `buildvalue.rs`, `format.rs` | 9 + variadic calls | §5, §13 | — ; formatter interface: `pub(crate) unsafe fn format::format_v(rt, format: *const c_char, args: VaList<'_>) -> PyResult<Value>` (`PyUnicode_FromFormatV`'s engine, used by `PyErr_Format*`/`PyErr_WarnFormat` and `PySys_Format*`); `format::PyOS_vsnprintf` for `PySys_Write*` |
-| W9 object/abstract (**CapiW9**) | `object.rs`, `abstract_.rs`, `slice.rs` | 71 | §5, §6, §7 | — ; rule: decisions read `Py_TYPE(o)`'s slot suites; actions call the C slot directly when `types::is_c_defined(Py_TYPE(o))`, else the objects protocols. Shared helpers: `object::null_error`, `object::bad_internal_call`, `object::type_name(op, limit)`, `object::str_from_c`, `slice::from_indices`; `PySliceObject` is defined in `slice.rs` |
-| W10 numbers (**P15Unicode**) | `number.rs`, `long.rs`, `float.rs`, `complex.rs`, `boolobject.rs` | 69 | §4.3–4.4, §9 (float/complex subtypes) | `_PyX2_LongIsCompact`, `_PyX2_LongCompactValue` |
-| W11 containers (**VmIter**) | `tuple.rs`, `list.rs`, `dict.rs`, `set.rs`, `cell.rs` | 43 | §4.4, §5.1 | `_PyX2_TupleSetItem`, `_PyX2_ListGetItem`, `_PyX2_ListSetItem`, `_PyX2_ListItems`, `_PyX2_CellGet`, `_PyX2_CellSet`, `PyDict_Size`, `PySet_Size` |
-| W12 text/buffers (**LibNet**) | `unicode.rs`, `codecs.rs`, `bytes.rs`, `bytearray.rs`, `buffer.rs`, `memoryview.rs`, `capsule.rs` | 65 | §4.3, §11, §17 | `_PyX2_BytesData`, `_PyX2_ByteArrayData`, `_PyX2_UnicodeIsAscii`, `_PyX2_UnicodeIsCompact`, `_PyX2_UnicodeCheckInterned`, `_PyX2_UnicodeCachedHash`, `_PyX2_MemoryViewBuffer`, `PyUnicode_KIND`, `PyUnicode_DATA`, `PyUnicode_GetLength` |
-| W13 runtime (**VmMisc**) | `runtime.rs`, `context.rs`, `eval.rs`, `pyos.rs` | 31 | §14 | `_PyX2_CodeGetNumFree`, `_PyX2_CodeGetFirstFree` |
+| W2 memory/alloc | `alloc.rs`, `mem.rs`, `tracemalloc.rs` | 28 | §4, §9, §10, §11 | — |
+| W3 types | `types/{mod,ready,spec,flags,builtin,mirror}.rs` | 18 | §4, §8, §9 | — |
+| W4 slots | `types/{slotdefs,slots_fwd,slots_rev}.rs` | dispatch for all | §8, §3.4 | — |
+| W5 callables | `descr.rs`, `cfunction.rs`, `call.rs` | ~12 | §3.4, §7, §8 | `PyMethod_Function`, `PyMethod_Self`, `PyInstanceMethod_Function`, `PyFunction_Get*` |
+| W6 modules/import | `module.rs`, `import.rs`, `sys.rs` | 12 | §3.2, §4.3 (Module) | — |
+| W7 errors | `errors.rs`, `exceptions.rs`, `warnings.rs`, `traceback.rs` | 59 | §7 | — |
+| W8 args/format | `getargs.rs`, `buildvalue.rs`, `format.rs` | 9 + variadic calls | §5, §13 | — ; formatter interface: `pub(crate) unsafe fn format::format_v(rt, format: *const c_char, args: VaList<'_>) -> PyResult<Value>` (`PyUnicode_FromFormatV`'s engine, used by `PyErr_Format*`/`PyErr_WarnFormat` and `PySys_Format*`); `format::PyOS_vsnprintf` for `PySys_Write*` |
+| W9 object/abstract | `object.rs`, `abstract_.rs`, `slice.rs` | 71 | §5, §6, §7 | — ; rule: decisions read `Py_TYPE(o)`'s slot suites; actions call the C slot directly when `types::is_c_defined(Py_TYPE(o))`, else the objects protocols. Shared helpers: `object::null_error`, `object::bad_internal_call`, `object::type_name(op, limit)`, `object::str_from_c`, `slice::from_indices`; `PySliceObject` is defined in `slice.rs` |
+| W10 numbers | `number.rs`, `long.rs`, `float.rs`, `complex.rs`, `boolobject.rs` | 69 | §4.3–4.4, §9 (float/complex subtypes) | `_PyX2_LongIsCompact`, `_PyX2_LongCompactValue` |
+| W11 containers | `tuple.rs`, `list.rs`, `dict.rs`, `set.rs`, `cell.rs` | 43 | §4.4, §5.1 | `_PyX2_TupleSetItem`, `_PyX2_ListGetItem`, `_PyX2_ListSetItem`, `_PyX2_ListItems`, `_PyX2_CellGet`, `_PyX2_CellSet`, `PyDict_Size`, `PySet_Size` |
+| W12 text/buffers | `unicode.rs`, `codecs.rs`, `bytes.rs`, `bytearray.rs`, `buffer.rs`, `memoryview.rs`, `capsule.rs` | 65 | §4.3, §11, §17 | `_PyX2_BytesData`, `_PyX2_ByteArrayData`, `_PyX2_UnicodeIsAscii`, `_PyX2_UnicodeIsCompact`, `_PyX2_UnicodeCheckInterned`, `_PyX2_UnicodeCachedHash`, `_PyX2_MemoryViewBuffer`, `PyUnicode_KIND`, `PyUnicode_DATA`, `PyUnicode_GetLength` |
+| W13 runtime | `runtime.rs`, `context.rs`, `eval.rs`, `pyos.rs` | 31 | §14 | `_PyX2_CodeGetNumFree`, `_PyX2_CodeGetFirstFree` |
 
-Core (Wave 0) owns `Py_SIZE`, `Py_SET_SIZE`, `Py_TYPE`, `Py_IS_TYPE`, `Py_Is*`, `Py_IncRef`,
+Core implements `Py_SIZE`, `Py_SET_SIZE`, `Py_TYPE`, `Py_IS_TYPE`, `Py_Is*`, `Py_IncRef`,
 `Py_DecRef`, `_Py_IncRef`, `_Py_DecRef`, `Py_NewRef`, `Py_XNewRef`, `_Py_Dealloc`, `Py_REFCNT`,
 `_Py_SetRefcnt`, `PyUnstable_Object_*` refcount queries, `Py_GetConstant`,
 `Py_GetConstantBorrowed`, `_Py_NoneStruct`, `_Py_TrueStruct`, `_Py_FalseStruct`,
 `_Py_EllipsisObject`, `_Py_NotImplementedStruct`.
 
-## 17. Follow-up hooks outside the crate (assigned)
+## 17. Hooks outside the crate
 
 | Hook | Where | Needed by | Status |
 |---|---|---|---|
-| `CapiHooks`, `Rt::set_capi_hooks/capi_state/service_capi`, calls in `report_roots`/`sweep_weak` | objects `runtime.rs` | Core | Wave 0 (done) |
-| `ObjKind::CObject = 32` | abi `header.rs` | all | Wave 0 (Main, done) |
-| `objects::cobject` family + finalize dispatch | objects `cobject.rs`, `finalize.rs` | W2, Core | Wave 0 (done) |
-| `MethodDef::data`, `with_data`, `foreign_getset`, `NativeFn::Foreign(ForeignFn)`, `MethodKind::ForeignGetSet(ForeignGetterFn, ForeignSetterFn)` | objects `typeobj.rs`, `descr.rs`, `descr/native.rs`, `descr/member.rs` | W4, W5 | Wave 0 (done) |
-| `typeops::new_foreign_type(rt, &ForeignTypeSpec) -> PyResult<Gc<Type>>` | objects `typeops.rs` | W3 | Wave 0 (done) |
-| `rt.service_capi()` in `service_collector_queues` | vm `state.rs` | Core | Wave 0 (VmJit, done) |
-| raw buffer export lease (`buffer::acquire_raw/release_raw`) | objects `buffer` | W12 | follow-up, W12 asks ObjCore |
-| bytes allocation with a trailing NUL; `bytes::new_uninit_type` | objects `bytes.rs` | W12 | follow-up, W12 asks ObjCore |
-| zero-copy str accessors (payload pointer, width, ASCII flag, cached hash) | objects `string.rs` | W12 | follow-up, W12 asks ObjCore |
-| float-subclass storage getter/setter | objects `float.rs` | W10 | follow-up, W10 asks ObjCore |
+| `CapiHooks`, `Rt::set_capi_hooks/capi_state/service_capi`, calls in `report_roots`/`sweep_weak` | objects `runtime.rs` | Core | done |
+| `ObjKind::CObject = 32` | abi `header.rs` | all | done |
+| `objects::cobject` family + finalize dispatch | objects `cobject.rs`, `finalize.rs` | W2, Core | done |
+| `MethodDef::data`, `with_data`, `foreign_getset`, `NativeFn::Foreign(ForeignFn)`, `MethodKind::ForeignGetSet(ForeignGetterFn, ForeignSetterFn)` | objects `typeobj.rs`, `descr.rs`, `descr/native.rs`, `descr/member.rs` | W4, W5 | done |
+| `typeops::new_foreign_type(rt, &ForeignTypeSpec) -> PyResult<Gc<Type>>` | objects `typeops.rs` | W3 | done |
+| `rt.service_capi()` in `service_collector_queues` | vm `state.rs` | Core | done |
+| raw buffer export lease (`buffer::acquire_raw/release_raw`) | objects `buffer` | W12 | not yet |
+| bytes allocation with a trailing NUL; `bytes::new_uninit_type` | objects `bytes.rs` | W12 | not yet |
+| zero-copy str accessors (payload pointer, width, ASCII flag, cached hash) | objects `string.rs` | W12 | not yet |
+| float-subclass storage getter/setter | objects `float.rs` | W10 | not yet |
 | dict-slot accessor for CObject types with `tp_dictoffset` | objects `attrs.rs` (`CapiHooks::c_dict_get/c_dict_make/set_c_dict`, implemented in `types/mod.rs`) | W3 | done |
 | type-modified / `__class__` notifications (eager refresh) | objects `slots.rs`, `layout.rs` | W3 | later (v1 refreshes at crossing) |
-| `_imp.create_dynamic/exec_dynamic/extension_suffixes`, `sys.abi_info`, `_sysconfigdata` | builtins (Main) | Tools | Tools sends lines |
-| `capi_context_enter/exit` (contextvars), `capi_interrupt_occurred`, `capi_set_wakeup_fd` (signal), `capi_before_fork`, `capi_after_fork_parent/child` (posix); registration through `context::set_context_hooks`/`pyos::set_os_hooks` | builtins `stdlib`, cli `main.rs` | W13 | functions done (VmMisc); registration lines for Main |
-| `vm::traceback::detached_frame` | vm `traceback.rs` | W13 | done (VmMisc) |
-| `vm::monitoring::{scope_version, scope_tools, fire_from_c}` | vm `monitoring.rs`, `trace.rs` | W13 (`monitoring.rs`) | done (NumbaStage0) |
+| `_imp.create_dynamic/exec_dynamic/extension_suffixes`, `sys.abi_info`, `_sysconfigdata` | builtins | Tools | done |
+| `capi_context_enter/exit` (contextvars), `capi_interrupt_occurred`, `capi_set_wakeup_fd` (signal), `capi_before_fork`, `capi_after_fork_parent/child` (posix); registration through `context::set_context_hooks`/`pyos::set_os_hooks` | builtins `stdlib`, cli `main.rs` | W13 | done |
+| `vm::traceback::detached_frame` | vm `traceback.rs` | W13 | done |
+| `vm::monitoring::{scope_version, scope_tools, fire_from_c}` | vm `monitoring.rs`, `trace.rs` | W13 (`monitoring.rs`) | done |
 
 ## 18. Tests
 
@@ -1394,7 +1391,7 @@ Core (Wave 0) owns `Py_SIZE`, `Py_SET_SIZE`, `Py_TYPE`, `Py_IS_TYPE`, `Py_Is*`, 
   `VmThread` and calling `capi::init`; GC-relevant ones also under `X2_GC_STRESS=1`-equivalent
   (`rt.heap_mut().set_stress(gc::Stress::On)`) on small programs.
 - C test extensions (`capi/tests/*.c`, Tools' harness) compiled against `capi/include` and against
-  the oracle's headers; outputs must match byte for byte (Gate 11).
+  the oracle's headers; outputs must match byte for byte.
   `t_handover.c` covers the early frees of ADR 0119/0125 (results, fresh numbers, bound
   methods made by a C `tp_getattro`); `t_trace_foreign.c` the C calls traces make directly
   (memory the call changes, raising calls, a callback turning `sys.setprofile` on), run under

@@ -1,6 +1,6 @@
 # Shared ABI: the `abi` crate
 
-Covers the `crates/abi` interfaces implementing PLAN.md §2.2 (values), §2.3 (heap header), §2.5 (frame header words), §2.6 (instruction words and opcode table) and §2.7 (dispatch ABI and thread state).
+Covers the `crates/abi` interfaces: values, the heap header, frame header words, instruction words and the opcode table, and the dispatch ABI and thread state.
 
 Crates that must obey this contract: all of them. `abi` has no dependencies; every other crate depends on it.
 
@@ -8,7 +8,7 @@ This page lists every public item with its signature. Everything is re-exported 
 
 Crate attributes: `#![feature(explicit_tail_calls, rust_preserve_none_cc)]`. A crate that defines threaded handlers needs the same two features.
 
-## 1. `Value` (PLAN §2.2)
+## 1. `Value`
 
 ```rust
 #[derive(Clone, Copy, PartialEq, Eq)] #[repr(transparent)]
@@ -108,7 +108,7 @@ All `int_*` operations accept ints *or* bools (`bool ⊂ int`) and return an `In
 | `pub fn as_ptr<T>(self) -> *mut T` | Pointer rebuilt with `core::ptr::with_exposed_provenance_mut`. |
 | `pub const fn is_obj / is_str / is_list / is_dict / is_tuple / is_bigint / is_func(self) -> bool` | Exact-kind tests. |
 
-## 2. Heap header (PLAN §2.3)
+## 2. Heap header
 
 ```rust
 #[repr(C)] #[derive(Debug)]
@@ -182,7 +182,7 @@ pub struct GcFlags(/* private u8 */);
 
 **ObjKind versus the Value tag.** `ObjKind` describes storage; the tag describes exactness. A `Value` tagged `Str` always points at an `ObjKind::Str` object whose type is exactly `str`. An instance of `class S(str)` has `Str` storage but is tagged `Obj`, as is every family without a dedicated tag. Choose the tag at allocation: `Value::heap(if exact { family.exact_value_kind() } else { Kind::Obj }, ptr)`.
 
-## 3. Frame header words (PLAN §2.5)
+## 3. Frame header words
 
 | Item | Meaning |
 |---|---|
@@ -199,7 +199,7 @@ The three raw words keep bit 63 clear, so the stack scan reads them as floats (F
 pub enum FrameKind { Py = 0, Entry = 1, Gen = 2, Cont = 3 }
 ```
 
-`Py`: return into Python code. `Entry`: return to Rust (`vm::call`, F5). `Gen`: generator or coroutine frame (F8). `Cont`: reserved for Phase 8 continuation frames.
+`Py`: return into Python code. `Entry`: return to Rust (`vm::call`, F5). `Gen`: generator or coroutine frame (F8). `Cont`: continuation frames.
 
 | Signature | Meaning |
 |---|---|
@@ -218,7 +218,7 @@ pub enum FrameKind { Py = 0, Entry = 1, Gen = 2, Cont = 3 }
 | `pub const fn FrameInfo::nargs(self) -> usize` | Arguments passed. |
 | `pub const fn to_value(self) -> Value` / `pub const fn from_value(value: Value) -> Self` | On all three types. |
 
-## 4. Instruction words (PLAN §2.6)
+## 4. Instruction words
 
 ```rust
 #[repr(transparent)] #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -416,7 +416,7 @@ Layout column: format, roles of A,B,C or A,D, then `+ x_role` for the X word, th
 | `31` | `BR_CMP_VV` | `ABC(R, R, FLG) + J` | Compare `R[A]` with `R[B]` as `CmpFlags` C says and jump by X when taken. |
 | `32` | `BR_CMP_VK` | `ABC(R, K, FLG) + J` | Compare `R[A] op K[B]` (or `K[B] op R[A]` with `KLeft`) and jump by X when taken. |
 | `33` | `GET_ITER` | `AD(W, R) + I_ITER` | `R[A] = iter(R[D])`. |
-| `34` | `ITER_NEXT` | `ABC(W, R, I_ITER) + J` | `R[A] = next(R[B])` and jump by X (back to the loop body); falls through when the iterator is exhausted. It sits at the bottom of a `for` loop and is its back-edge (PLAN §2.6). |
+| `34` | `ITER_NEXT` | `ABC(W, R, I_ITER) + J` | `R[A] = next(R[B])` and jump by X (back to the loop body); falls through when the iterator is exhausted. It sits at the bottom of a `for` loop and is its back-edge. |
 | `35` | `GET_AITER` | `AD(W, R) + I_ITER` | `R[A] = aiter(R[D])`. |
 | `36` | `AITER_NEXT` | `ABC(W, R, I_ITER) + J` | `R[A]` = the await iterator of `anext(R[B])`; jumps by X only when `anext` raises `StopAsyncIteration` synchronously. The awaiting is the delegation loop that follows (codegen.md §1.10). |
 | `37` | `YIELD` | `ABC(R, W, FLG)` | Yields `R[A]`; on resume the sent value goes to `R[B]`. |
@@ -733,7 +733,7 @@ if taken {
 }
 ```
 
-## 6. Dispatch ABI (PLAN §2.7)
+## 6. Dispatch ABI
 
 ```rust
 pub type Handler = unsafe extern "rust-preserve-none" fn(
@@ -800,7 +800,7 @@ pub struct Thread {
 | `pub const POLL_SIGNAL: u32` | bit 1: Python signal handlers must run |
 | `pub const POLL_ASYNC_EXC: u32` | bit 2: an asynchronous exception was delivered |
 | `pub const POLL_QUEUES_DUE: u32` | bit 3: the work `POLL_WEAKREF` requested must not wait for JIT trace code to leave (it waited through further collections) |
-| `pub const POLL_WEAKREF: u32` | bit 16: requests the "collector queues" service (Phase 7, [gc.md](gc.md)): queued weak-reference callbacks run first, then finalizers. Outside `TRACE_POLL_BITS`: trace code does not leave for it ([jit.md](jit.md) §10.5 "Determinism") |
+| `pub const POLL_WEAKREF: u32` | bit 16: requests the "collector queues" service ([gc.md](gc.md)): queued weak-reference callbacks run first, then finalizers. Outside `TRACE_POLL_BITS`: trace code does not leave for it ([jit.md](jit.md) §10.5 "Determinism") |
 | `pub const POLL_COLLECTED: u32` | bit 4: a collection finished and its statistics await the collection hook |
 | `pub const POLL_GIL: u32` | bit 5: another thread has waited a switch interval for the GIL |
 | `pub const POLL_REMOTE: u32` | bit 6: `sys.remote_exec` posted a script for the main thread |

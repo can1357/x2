@@ -35,7 +35,7 @@ register writes.
 - The hit reads the receiver's type version once, scans at most four entries, then runs that
   entry's `attrs::method_hit` (version and shadow check). It writes the function to `R[A]`
   and the receiver to `R[A+2]`, the same window as `LOAD_METHOD_FUNC`, so the paired
-  `CALL_METHOD` forms need no change (VmCallFast's `CALL_METHOD_PY_EXACT` guards on an exact
+  `CALL_METHOD` forms need no change (`CALL_METHOD_PY_EXACT` in `vm/src/ops/calls.rs` guards on an exact
   Python function of the window's arity, not on one callee identity).
 
 `STORE_ATTR`, items, calls and iteration stay monomorphic.

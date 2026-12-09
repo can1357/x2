@@ -6,7 +6,7 @@
 
 Python's `gc` module assumes CPython's generational cycle collector layered over reference
 counting: three statistics entries, per-generation thresholds and counts, uncollectable
-garbage, and debug flags that print per-object diagnostics. Since Phase 7, x2's non-moving
+garbage, and debug flags that print per-object diagnostics. x2's non-moving
 tracing heap has a young generation, an old generation, incremental major marking, and a
 deferred finalizer queue. It reclaims unreachable cycles without Python running inside the
 collector.

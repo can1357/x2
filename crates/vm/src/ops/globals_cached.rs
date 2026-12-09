@@ -1,4 +1,4 @@
-//! `LOAD_GLOBAL_CACHED`: the pattern slice of Phase 6 quickening (docs/contracts/caches.md).
+//! `LOAD_GLOBAL_CACHED`: the pattern case of quickening (docs/contracts/caches.md).
 //!
 //! **Guard.** The frame function's globals are an exact dict whose `keys_version` equals the
 //! record's `globals_version`; when the name was found in builtins, the builtins are also an

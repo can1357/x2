@@ -2,11 +2,11 @@
 
 ## Context
 
-PLAN.md §2.8 asks for the AST to be dumpable "in exactly `ast.dump()` format" so the parser can be compared with CPython. Reproducing that text in Rust requires Python's shortest-float `repr` and Unicode printability tables inside the front end, which exist only to serve the test.
+The design asks for the AST to be dumpable "in exactly `ast.dump()` format" so the parser can be compared with CPython. Reproducing that text in Rust requires Python's shortest-float `repr` and Unicode printability tables inside the front end, which exist only to serve the test.
 
 ## Decision
 
-The T0 comparison uses a canonical text defined in `docs/contracts/frontend.md` §6 and produced on the CPython side by `corpus/oracles/dump.py` from the `tokenize`, `ast` and `symtable` modules. It carries every field of every node in grammar order and the exact value of every constant (float bit patterns, big ints, bytes, strings as ASCII-escaped JSON). The Rust writers in `crates/frontend/src/dump.rs` emit the same text.
+The T0 comparison uses a canonical text produced on the CPython side by `corpus/oracles/dump.py` from the `tokenize`, `ast` and `symtable` modules. It carries every field of every node in grammar order and the exact value of every constant (float bit patterns, big ints, bytes, strings as ASCII-escaped JSON). The Rust writers in `crates/frontend/src/dump.rs` emit the same text.
 
 ## Evidence
 

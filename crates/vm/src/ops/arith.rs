@@ -1,4 +1,4 @@
-//! The arithmetic families (codegen.md §1.5.4; PLAN.md §2.6 "Hot-path shapes"): `<op>VV`,
+//! The arithmetic families (codegen.md §1.5.4): `<op>VV`,
 //! `<op>VK`, `<op>KV`, `I<op>VV`, `I<op>VK` for the 13 binary operators.
 //!
 //! One generic body, [`arith`], serves all 65 opcodes: a [`Form`] says where the two operands

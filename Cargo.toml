@@ -32,7 +32,7 @@ pybi = { path = "crates/pybi" }
 ts = { path = "crates/ts" }
 wasm = { path = "crates/wasm" }
 
-# Pre-approved external crates (PLAN.md §2.1). Anything else needs an ADR.
+# Pre-approved external crates. Anything else needs an ADR.
 libc = "0.2"
 memchr = "2.8"
 # ADR 0203: demangles Rust symbols and unwinds image code by its CFI in crash reports.

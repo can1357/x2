@@ -3,7 +3,7 @@
 # expect: stdout
 # sys._is_immortal (PEP 683 immortals) and the shape of the sys._jit namespace.
 # The JIT queries return bools whose values depend on the build and flags, so only
-# their types are printed; reference counts themselves are not compared (PLAN §3.2).
+# their types are printed; reference counts themselves are not compared.
 import sys
 immortal = [None, True, False, Ellipsis, NotImplemented, 0, 1, -5, 256, (), "", b"", int, type, object]
 print([sys._is_immortal(value) for value in immortal])

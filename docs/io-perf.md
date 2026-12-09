@@ -250,8 +250,7 @@ On w48, 10 of 11 micros are at or below w29: serial 251 → 232 MB, ints_struct 
   more minor (w38 → w39; `struct.pack(*range(10**6))` peak committed 52.7 → 64.7 MB) and fell
   below w29 once that was capped at one nursery of large bytes per minor (w45). A 16 MiB pickle
   round trip still peaks at 263 MB against CPython's 81 MB: each result is alive at the
-  collection its successor triggers, is promoted and waits for a major (collector item in
-  `docs/memory-status.md`). The earlier bytes_search rise from w31 (154 → 172 MB) was the
+  collection its successor triggers, is promoted and waits for a major collection. The earlier bytes_search rise from w31 (154 → 172 MB) was the
   large-object cache counting a reused mapping by its new object's size; fixed.
 
 ## Effect on the benchmark kernels

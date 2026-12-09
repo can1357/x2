@@ -5,7 +5,7 @@
 `objects::float::with_repr` produces `repr(float)`: the shortest decimal string that reads
 back as the same binary64, in CPython's notation. Every `repr`/`str` of a float, `%r`, `{!r}`,
 f-strings without a format spec, `json.dumps`, `pickle` protocol 0 and `float.__format__('')`
-go through it. It used `ryu` (pre-approved in PLAN.md §2.1) for the digits and rewrote ryu's
+go through it. It used `ryu` (a pre-approved crate, needing no ADR) for the digits and rewrote ryu's
 notation where CPython's differs.
 
 In `json.dumps` of float-heavy data the conversion is the largest single cost: 30 % of the

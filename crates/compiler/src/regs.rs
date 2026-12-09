@@ -3,7 +3,7 @@
 //! Locals, cells and hidden slots occupy `0 .. fixed`, as the symbol table and the unit
 //! layout assign them. Temporaries are allocated at the watermark `top` and released in
 //! LIFO order; `framesize` is the high-water mark. A call window reserves its frame header
-//! at the watermark, so no live temporary can sit at or above `B - 4` (PLAN §2.5 F2).
+//! at the watermark, so no live temporary can sit at or above `B - 4` (F2).
 
 use crate::operand::Reg;
 

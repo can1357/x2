@@ -1,10 +1,10 @@
 # Architectural room for a future JIT
 
-Covers PLAN.md §2.10: architectural room for a future jit.
+Covers architectural room for a future jit.
 
 Crates that must obey this contract: `abi`, `gc`, `objects`, `compiler`, `vm`, `builtins`.
 
-Supporting research: `reports/00-synthesis.md`; `reports/05-dispatch.md` §4; `reports/08-bytecode.md` §4. PLAN.md wins wherever research disagrees.
+Supporting research: `reports/00-synthesis.md`; `reports/05-dispatch.md` §4; `reports/08-bytecode.md` §4. This contract wins wherever research disagrees.
 
 Nothing here is built now except the items marked *(now)*. Breaking any of them later is expensive.
 

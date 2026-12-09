@@ -1,4 +1,4 @@
-//! The event layer behind `sys.settrace`, `sys.setprofile` and `sys.monitoring` (PLAN.md D6).
+//! The event layer behind `sys.settrace`, `sys.setprofile` and `sys.monitoring`.
 //!
 //! # Mechanism
 //!

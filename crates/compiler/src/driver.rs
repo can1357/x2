@@ -9,7 +9,7 @@
 //! Frame layout of a unit:
 //!
 //! ```text
-//! [slot 0]           resumable code: the generator object (PLAN §2.5 F8);
+//! [slot 0]           resumable code: the generator object (F8);
 //!                      module and class bodies: the namespace mapping LOAD_NAME uses
 //! [symbol-table slots] parameters first, then other locals and cells, in symtable order
 //! [hidden slots]       class cells (__class__, __classdict__, __conditional_annotations__)

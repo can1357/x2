@@ -9,7 +9,7 @@
 Every import compiles from source (ADR 0014, 0028): measured on the release binary, `x2 -S
 -c pass` takes 5.0 ms, `x2 -c pass` 12.9 ms (the modules `site` pulls in), and `x2 -c
 'import json, re, dataclasses, typing'` 61 ms. Parsing alone is 1.3 ms of `site`'s modules
-and 10 ms of the larger set; the symbol table and code generation cost more. PLAN.md §2.6
+and 10 ms of the larger set; the symbol table and code generation cost more. The bytecode design
 anticipated a serialised form: "little-endian canonical words; never quickened state", and
 the verifier is mandatory for anything loaded from disk.
 
@@ -67,7 +67,7 @@ the verifier is mandatory for anything loaded from disk.
 - **Verification happens before writing.** A unit is written only after it passes
   `compiler::verify`; a read of a file x2 wrote accepts a blob only when its trailer matches, then decodes it
   with the same strict, bounds-checked parser (`Blob::new`, which `decode_unverified` uses) without re-running the
-  verifier. This departs from PLAN §2.6's "verifier on anything loaded from disk": the
+  verifier. This departs from the bytecode design's "verifier on anything loaded from disk": the
   bytes loaded are exactly bytes that passed the verifier of an x2 build with the same bytecode
   format (the format magic is part of the key; `FORMAT_VERSION` is bumped when code generation
   or a verifier rule changes), and the entry lives where its source lives, so it is trusted

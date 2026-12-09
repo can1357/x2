@@ -116,7 +116,7 @@ whose size is determined when the object is allocated.
  */
 #define _PyObject_MIN_ALIGNMENT 4
 
-/* x2 C API (PLAN-2 E3/E4): only 64-bit hosts and the default (GIL) layout are supported.
+/* x2 C API: only 64-bit hosts and the default (GIL) layout are supported.
    abi3t uses opaque PyObject, not a free-threaded layout or mirror helpers;
    pyabi.h can poison Py_GIL_DISABLED in that mode. */
 #if SIZEOF_VOID_P != 8

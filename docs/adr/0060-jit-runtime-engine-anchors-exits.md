@@ -2,7 +2,7 @@
 
 ## Context
 
-PLAN-2 phase 13 adds the runtime that enters compiled traces and restores their exits, before
+The JIT starts with the runtime that enters compiled traces and restores their exits, before
 any recorder or assembler exists. `vm` cannot depend on the `jit` crate; the interpreter's hot
 paths must not pay for a JIT that is off (the default); `--step-reenter`, `--deopt-stress`,
 `--cache-stats` and `sys.settrace` must keep their exact behaviour; LuaJIT's design (trace

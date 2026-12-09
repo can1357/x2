@@ -1,4 +1,4 @@
-//! Phase 6 attribute/method cache semantics, with expectations recorded on CPython 3.14.6.
+//! Attribute/method cache semantics, with expectations recorded on CPython 3.14.6.
 mod support;
 
 use abi::{Ins, Op, Value};

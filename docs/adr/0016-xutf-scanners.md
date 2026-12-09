@@ -2,7 +2,7 @@
 
 ## Context
 
-PLAN.md §2.1 requires an ADR for external dependencies outside its approved list. The interpreter scans source text and Python strings and bytes for line boundaries, delimiters, substrings and source coordinates. Python strings use canonical PEP 393-style Latin-1, UCS-2 or UCS-4 code-point storage, including lone surrogates; these are not UTF-8 or UTF-16 strings.
+External crates outside x2's pre-approved list (a bigint crate, `unicode-ident`, `unicode-normalization`, `libc`, `memchr` and a shortest-round-trip float-digit crate) require an ADR. The interpreter scans source text and Python strings and bytes for line boundaries, delimiters, substrings and source coordinates. Python strings use canonical PEP 393-style Latin-1, UCS-2 or UCS-4 code-point storage, including lone surrogates; these are not UTF-8 or UTF-16 strings.
 
 ## Decision
 

@@ -1,6 +1,6 @@
 //! Recording of calls (jit-ir.md §3.5): a whitelist of leaf builtins becomes IR or a helper
 //! call behind a callee identity guard; an exact Python function called positionally is
-//! inlined (Phase 14: guards and argument binding here, the frame in the recorder core);
+//! inlined (guards and argument binding here, the frame in the recorder core);
 //! every other call runs through `CALLG` or, for Python callees the binder must handle, ends
 //! the recording.
 //!

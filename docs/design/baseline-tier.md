@@ -437,7 +437,7 @@ baseline PC map from trace exits.
   baseline code enters it at the header hook.
 - When a trace takes side exits on a large share of its entries and links no side traces for them
   (the polymorphic case), the engine retires and blacklists it, because baseline code is the floor
-  it would otherwise fall back to. Thresholds are VmJit's, set from measurements on
+  it would otherwise fall back to. The engine (`engine.rs`) sets the thresholds from measurements on
   richards/deltablue/chaos/raytrace in step 2.
 - `--baseline=off`, `on` (the command line's default since Nov 18, ADR 0083), `always`;
   `--baseline-hotfunc=N`; `--baseline-maxmcode=MiB` (default 16); `--baseline-stress` (§13).
@@ -549,7 +549,7 @@ boundary.
   without a helper (a signal handler setting `sys.settrace`: it runs at a poll, which is a
   generic step) must be audited. The stress runs exercise it.
 - **Anchor arbitration** between baseline slots and traces at the same `ENTER` or header lives in
-  the engine (VmJit). A mistake there shows up as wrong trips or recordings. Tests: the jit corpus
+  the engine (`engine.rs`). A mistake there shows up as wrong trips or recordings. Tests: the jit corpus
   modes with `--baseline=on`.
 - **Recompile churn** on sites that flip between forms: bounded by the recompile limit (3).
 - **Code size on large programs** under `--baseline=always` (stdlib start-up): measured in step 2.
@@ -560,7 +560,7 @@ boundary.
 
 ## 15. Interfaces
 
-### VmJit (`engine.rs`, agreed by message, see ADR 0083)
+### JIT engine (`engine.rs`, see ADR 0083)
 
 - E1 `Engine` owns `Option<baseline::Tier>`. `install_with` registers an engine when
   `config.jit || config.baseline != Off`. With `--jit=off`, trips never record.
@@ -575,9 +575,9 @@ boundary.
 - E6 `report_roots` → `tier.report_roots`; `flush`/`release_pending` → `tier.flush` (deferred
   while `running > 0`).
 - E7 The tier has its own `McodeArea`.
-- E8 The retire-on-exit-ratio policy (§9.4); settled with VmJit when the measurements exist.
+- E8 The retire-on-exit-ratio policy (§9.4); settled in the engine when the measurements exist.
 
-VmJit's conditions, accepted:
+The engine's conditions:
 - `Tier` sits behind one `Option` field. `Engine::enter`'s trace path is untouched when it is
   `None`.
 - Anchor bookkeeping stays in the engine's one table (`state.anchors`, `patch_anchor`/
@@ -592,14 +592,13 @@ VmJit's conditions, accepted:
 - E5 hooks sit where `inhibited` flips and where recordings start and end (`ended_recording`).
   E6 flushes at `free_code` with the `running`/`flush_pending` pattern.
 - `--jit-stress` stays deterministic: no decision depends on an address.
-- Baseline makes these hooks itself, as small additive edits in `engine.rs`, re-reading the file
-  before each edit.
+- The baseline work makes these hooks itself, as small additive edits in `engine.rs`.
 
-### VmRec (`record/*`)
+### Recorder (`record/*`)
 
 - An anchor with a baseline slot is recorded as its saved instruction (§10.3).
 
-### P15Vm (`crates/vm/src/*`; agreed, Baseline makes these changes)
+### VM crate (`crates/vm/src/*`; the baseline work makes these changes)
 
 - `code.rs`: `kbase[-9]` header word, `Code::baseline`/`set_baseline`, `KBASE_BASELINE_SLOT`. It
   is untraced and null in replaced and stand-in copies.
@@ -608,12 +607,12 @@ VmJit's conditions, accepted:
   to the deopt coin for the tier. `hot::rearm` uses `baseline_hotfunc` for entry counters while
   baseline is on. A case in `vm/tests/program.rs`.
 
-### VmCore (asm, frame roots; confirmed by message)
+### Assembler and frame roots
 
 - None. Baseline frames are interpreter frames, so `report_stack` is unchanged. The tier uses the
   `emit::{arm64,x64}` encoders read-only and nothing from `asm/*`.
 
-### HarnessTools / corpus tools
+### Corpus tools
 
 - `run.py --baseline on|off|always`, `--baseline-stress`.
 
@@ -627,7 +626,7 @@ VmJit's conditions, accepted:
    arithmetic, back edges with counters, `ENTER`/`RETURN`, direct calls.
 3. IC templates: DICT/SLOT/CLASS, then POLY chains and methods, globals, stores with the barrier;
    misses and recompilation.
-4. OSR anchors (E3), trace hooks (§9.3), the trace retire policy with VmJit.
+4. OSR anchors (E3), trace hooks (§9.3), the trace retire policy in the engine.
 5. x86-64 backend of each template; the corpus under `arch -x86_64`.
 6. Measure against §1.2. Enable `--baseline=on` by default only when every mode passes and no
    kernel regresses.
@@ -919,8 +918,8 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   - Stores into an object with `WATCH` take the generic step only for heap values (gc.md (b):
     a proven immediate needs no barrier).
   - Everything else, every miss and every `--deopt-stress` call site take the generic step.
-- **x86-64**: `baseline/x64.rs` declines (`SUPPORTED = false`) until the port. Main starts
-  it once arm64 shows a win on a frozen build; the port mirrors `arm64.rs` with the register
+- **x86-64**: `baseline/x64.rs` declines (`SUPPORTED = false`) until the port. The port starts
+  once arm64 shows a win on a frozen build; it mirrors `arm64.rs` with the register
   map of §4.1.
 - **Diagnostics**: `--jit-dump=trace` prints one `[baseline] compile NAME: N words, B
   bytes, generic [pc:OP …]` line per compiled code object, and at the flush the activations
@@ -935,7 +934,7 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   - `recompile` publishes nothing before it compiles (no Python, no heap allocation) and
     then publishes (instruction start, frame) for the transfer.
   - `service` follows `slow::poll_after!` exactly: it publishes what the interpreter
-    publishes at a completed backward jump. When P15Vm changes that rule (publish the jump
+    publishes at a completed backward jump. When the VM changes that rule (publish the jump
     target), `service` changes with it.
   - Inline templates never allocate or poll, and never run with a stale published state
     across a call.

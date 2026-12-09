@@ -1,4 +1,4 @@
-//! `cargo x gate <N>`: the phase gates of PLAN.md §4 and PLAN-2.md as one declarative table.
+//! `cargo x gate <N>`: the gates 0-14 as one declarative table.
 //!
 //! Gate N first runs the preparation steps of gates 0..=N, then the package sweep for every package
 //! in scope by gate N (`cargo build`, `cargo test`, `cargo clippy` and `cargo check` for
@@ -15,7 +15,7 @@ use crate::asm::{self, AsmCheck, Isa, Rule};
 use crate::process::{Failure, Profile, Warnings, build_x2, cargo, python, root, run, tool};
 use crate::{capi, fuzz, vectors};
 
-/// Interpreter dispatch driver (PLAN.md §2.7 D1).
+/// Interpreter dispatch driver (D1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Driver {
     Match,
@@ -31,7 +31,7 @@ impl Driver {
     }
 }
 
-/// Test mode of the interpreter (PLAN.md §2.3, §2.6, §2.10): the options `corpus/tools/run.py`
+/// Test mode of the interpreter: the options `corpus/tools/run.py`
 /// and `capi/tools/test.py` take for it. Every mode names its tiers with `--mode` (x2's own
 /// defaults are `--jit=on --baseline=on`): `interp` runs the interpreter alone (`--jit=off
 /// --baseline=off`), `jit` the tracing JIT alone (`--jit=on --baseline=off`).
@@ -51,7 +51,7 @@ enum Mode {
     NoQuicken,
     /// The interpreter with `--deopt-stress`.
     DeoptStress,
-    /// The tracing JIT on (`--jit=on`, PLAN-2 Phase 13).
+    /// The tracing JIT on (`--jit=on`).
     Jit,
     /// The JIT on with thresholds of 2 and every guard taken once (`--jit-stress`).
     JitStress,
@@ -150,7 +150,7 @@ enum Check {
     /// `corpus/tools/bench.py` with these arguments, thresholds included, succeeds. Every list that
     /// measures kernels names its metric, whatever bench.py's default is: `--metric=cpu` where a
     /// threshold claims speed across different code (x2 against the oracle, the JIT against the
-    /// interpreter), as seconds and speedups calibrated in PLAN.md but without the scheduler's
+    /// interpreter), as seconds and speedups but without the scheduler's
     /// waits; `--metric=instructions` where it bounds the cost of a change to the same code.
     Bench(&'static [&'static str]),
     /// As [`Check::Bench`], with the counter-free `x2` (built with `--cfg x2_no_hot` into
@@ -272,7 +272,7 @@ const STORE_HANDLERS: &[&str] = &[
     "threaded::YIELD",
 ];
 
-/// G3/Phase 7: the barrier's `WATCH` test (bit 0 of the owner's `gc` byte) is inlined, and the
+/// G3: the barrier's `WATCH` test (bit 0 of the owner's `gc` byte) is inlined, and the
 /// cold `remember` path is not called before it.
 const INLINE_BARRIER_ARM64: Rule = Rule::Require {
     steps: &[&["ldrb {r}, *"], &["tbnz {r}, #0, *", "tbz {r}, #0, *"]],
@@ -303,7 +303,7 @@ const fn t6(feature: &'static str) -> Step {
     Step::Check(Check::Feature { tier: 6, feature })
 }
 
-/// Gates 0-9, transcribed from PLAN.md §4, and Gates 10-14 from PLAN-2.md (index = gate number).
+/// Gates 0-14 (index = gate number).
 static GATES: [Gate; 15] = [
     // Gate 0: abi unit tests; harness self-check, `corpus --impl=oracle` = 100%.
     Gate {
@@ -358,7 +358,7 @@ static GATES: [Gate; 15] = [
         ],
     },
     // Gate 3: T1–T3 = 100% under {match, threaded} × {normal, --gc-stress, --step-reenter}; verifier
-    // accepts everything compiled (it runs on every code object in debug builds, PLAN.md §2.6);
+    // accepts everything compiled (it runs on every code object in debug builds);
     // fuzzer runs 10k programs clean.
     Gate {
         packages: &["compiler", "vm", "builtins"],
@@ -570,7 +570,7 @@ static GATES: [Gate; 15] = [
             }),
         ],
     },
-    // Gate 10 (PLAN-2 Phase 10): Gates 0-9 green against the 3.15.2 oracle (their steps run with
+    // Gate 10: Gates 0-9 green against the 3.15.2 oracle (their steps run with
     // this gate against `corpus/ORACLE`); T0 100% on the 3.15 stdlib (t0.py dumps the pinned
     // oracle's stdlib); the stdlib import probe no worse than on 3.14 (the xfail list is the 3.14
     // baseline); at least 150 corpus tests authored against the oracle for 3.15 features.
@@ -590,7 +590,7 @@ static GATES: [Gate; 15] = [
             }),
         ],
     },
-    // Gate 11 (PLAN-2 Phase 11): the C test-extension suite (`capi/tests`) prints under x2 what
+    // Gate 11: the C test-extension suite (`capi/tests`) prints under x2 what
     // it prints under the oracle, on both drivers, normally, under --gc-stress and under
     // --gc-verify (Cython tests included when Cython is found, reported when skipped); the
     // export lists, `capi/include` and the exported symbols are current; `cargo test -p capi`
@@ -609,7 +609,7 @@ static GATES: [Gate; 15] = [
             capi_test(Driver::Threaded, Mode::GcVerify),
         ],
     },
-    // Gate 12 (PLAN-2 Phase 12): Cython test modules match CPython (Cython required); numpy built
+    // Gate 12: Cython test modules match CPython (Cython required); numpy built
     // by `tools/build_numpy.sh` imports, `capi/tests/numpy/smoke.py` matches CPython with PyPI
     // numpy, the `gate12.txt` test subsets pass exactly as many tests as under CPython with no
     // failure (`docs/numpy-status.md` explains the modules left out and is current); the smoke
@@ -628,7 +628,7 @@ static GATES: [Gate; 15] = [
             Step::Check(Check::NumpyStatus),
         ],
     },
-    // Gate 13 (PLAN-2 Phase 13): corpus green with --jit=on and --jit-stress on both drivers; the
+    // Gate 13: corpus green with --jit=on and --jit-stress on both drivers; the
     // backend unit tests pass natively and for x86-64 (under Rosetta); the numeric kernels run
     // their hot loops as traces and are each ≥ 2× faster than --jit=off; no kernel more than 2%
     // slower with --jit=on (best of 10 interleaved runs).
@@ -657,7 +657,7 @@ static GATES: [Gate; 15] = [
             ])),
         ],
     },
-    // Gate 14 (PLAN-2 Phase 14): every correctness mode with --jit=on and --jit-stress on both
+    // Gate 14: every correctness mode with --jit=on and --jit-stress on both
     // drivers; 10,000 differential fuzz programs under --jit-stress; geomean of `x2 --jit=on`
     // ≥ 5× the oracle with RSS within the Gate 8 rule on every kernel; no kernel slower than the
     // interpreter; the x86-64 build under Rosetta passes the corpus with --jit=on and --jit-stress.
@@ -862,8 +862,7 @@ fn sweep(packages: &[&'static str]) -> Result<(), Failure> {
 /// host with the GNU-prefixed compiler the `cc` crate looks for (unless its `CC_<target>` /
 /// `TARGET_CC` and `CXX_` overrides name another), and bindgen parses libuv's headers for the
 /// target, which takes a Linux sysroot in its clang arguments. Checked up front: cargo reports a
-/// missing tool only after compiling the dependency graph, without saying where it comes from
-/// (PLAN.md §4).
+/// missing tool only after compiling the dependency graph, without saying where it comes from.
 fn cross_c_toolchain() -> Result<(), Failure> {
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return Ok(());
@@ -897,7 +896,7 @@ fn cross_c_toolchain() -> Result<(), Failure> {
         }
         return Err(Failure::new(format!(
             "the x86-64 Linux check needs `{tool}` on PATH (or `{}` set) to cross-compile the C of \
-             icu, libuv and zydis: install the toolchain PLAN.md §4 names \
+             icu, libuv and zydis: install the GNU cross toolchain \
              (`brew install messense/macos-cross-toolchains/x86_64-unknown-linux-gnu`)",
             overrides[1]
         )));
@@ -910,7 +909,8 @@ fn cross_c_toolchain() -> Result<(), Failure> {
     if !is_set(&sysroot) {
         return Err(Failure::new(format!(
             "the x86-64 Linux check needs `{}` to give bindgen's libclang a Linux sysroot for \
-             libuv's headers: the `~/.cargo/config.toml` line PLAN.md §4 shows",
+             libuv's headers: set it to `--sysroot=<toolchain>/x86_64-unknown-linux-gnu/sysroot` \
+             in the `[env]` table of `~/.cargo/config.toml`",
             sysroot[1]
         )));
     }

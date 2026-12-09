@@ -1,4 +1,4 @@
-//! The value stack's reserved region (PLAN.md §2.5, F1), and the pool of free regions that
+//! The value stack's reserved region, and the pool of free regions that
 //! execution contexts reuse (ADR 0179 "Stack regions").
 //!
 //! One mapping per value stack, reserved once and never moved, so `BASE` pointers stay valid

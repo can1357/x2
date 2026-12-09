@@ -4,7 +4,7 @@
 
 ADR 0011 keeps CPython bytecode off x2 code objects (`co_code` is opaque `NOP` units;
 `_varname_from_oparg` raises `NotImplementedError`), so the unmodified stdlib `dis.dis(f)` fails, and lists an x2-native disassembler as future
-work. Users and the Phase 9 recorder work need to see x2's register bytecode, its quickened
+work. Users and trace-recorder work need to see x2's register bytecode, its quickened
 forms and its liveness from Python, without a source file at hand.
 
 ## Decision

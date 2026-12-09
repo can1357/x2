@@ -5,7 +5,7 @@
 //! instance's own storage: its `__dict__` ([`instance_dict`], the `__dict__` attribute) and
 //! its `__slots__` members ([`member_value`], [`set_member`]).
 //!
-//! All instance storage is reached through this module (PLAN.md §2.4). Instances of ordinary
+//! All instance storage is reached through this module. Instances of ordinary
 //! classes keep their attributes as inline values indexed by the class's shared keys, falling
 //! back to a real dict ("materialising" it) when `__dict__` is taken or the instance diverges
 //! from the class's key order (objects-api §15.1). This module also answers the interpreter's

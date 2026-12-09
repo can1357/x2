@@ -1,10 +1,10 @@
-# JIT readiness (Phase 9): hot counters, dispatch modes, recorder, guards, snapshots, exits
+# JIT readiness: hot counters, dispatch modes, recorder, guards, snapshots, exits
 
-Covers PLAN.md §2.10 and Phase 9. Nothing here compiles machine code. It fixes what a trace
-compiler would read and rely on, and the three runtime pieces Phase 9 builds: hot counters,
+§1–§9 compile no machine code. They fix what a trace
+compiler reads and relies on, and the three runtime pieces it needs: hot counters,
 the recording dispatch table, and the per-thread dispatch modes (step, record, trace) they
-share with `sys.settrace`. Owners: `crates/vm/src/{hot,record,dispatch,state,slow,code}.rs`,
-`crates/cli`. Background: [jit-room.md](jit-room.md) (the §2.10 properties), [vm.md](vm.md)
+share with `sys.settrace`. Code: `crates/vm/src/{hot,record,dispatch,state,slow,code}.rs`,
+`crates/cli`. Background: [jit-room.md](jit-room.md) (the properties a JIT relies on), [vm.md](vm.md)
 (D1–D8, frames), [codegen.md](codegen.md) §1.3 (`loops`, live tops, live sets),
 [caches.md](caches.md) (sites and guards).
 
@@ -12,7 +12,7 @@ share with `sys.settrace`. Owners: `crates/vm/src/{hot,record,dispatch,state,slo
 
 | Input | Where | Use |
 |---|---|---|
-| Canonical bytecode | `Code::canon()` (never quickened, PLAN §2.6) | the IR is built from canonical opcodes; the opcode table's roles (`Op::info`) give every register read and write |
+| Canonical bytecode | `Code::canon()` (never quickened) | the IR is built from canonical opcodes; the opcode table's roles (`Op::info`) give every register read and write |
 | Execution copy | `Code::words()`, `Code::at(pc)` | the quickened form in place = the type profile of the site; `J*` entries are installed here (§7) |
 | Loop headers | `Code::loops()` (codegen.md §1.3: exactly the targets of backward jumps) | trace anchors; one hot counter each (§2) |
 | Live sets | `compiler::live_sets(&impl LiveCode)` (codegen.md §1.3.2), row = live on entry; `loop_headers()` | what an exit snapshot must materialise; `vm::code::Code::live_sets()` computes them over the code's `canon()`, `exceptions()`, `loops()` and `consts()` once and keeps them with the code (every recording that starts in or inlines the code reads them: recomputing them per recording was 46 M of the 148 M instructions the JIT added to `import asyncio`) |
@@ -60,14 +60,14 @@ was recorded before; an entry trip writes `hot function NAME (FILE:LINE)` once p
 
 **Counter-free build.** With `--cfg x2_no_hot` (`RUSTFLAGS="--cfg x2_no_hot"`), `hot::tick_loop`
 and `hot::tick_entry` are constant `false`, so `poll_after!` and `count_entry!` compile to the
-handlers they were before Phase 9: no counter code, nothing trips (`hot_trips()` stays
+handlers they are without hot counters: no counter code, nothing trips (`hot_trips()` stays
 `(0, 0)`), and `VmThread::new` refuses `--record` with `StartError::NoHotCounters` (`x2:
 --record needs hot counters, but this x2 was built without them …`, exit status 1).
 `hot::COUNTERS` tells which build is running. The workspace declares the cfg
 (`unexpected_cfgs` `check-cfg = ['cfg(x2_no_hot)']`); the `hot` and `record` test targets are
 compiled out in that build.
 
-**Cost** (Gate 9: ≤ 2 % on the suite). Per taken backward jump the fast handler adds two loads
+**Cost** (≤ 2 % on the suite). Per taken backward jump the fast handler adds two loads
 from the K-block header (the cache line `kbase[-6..-1]` already lives in), one `and` with a
 shifted register, a 16-bit load, subtract and store, and a compare folded into the existing
 poll branch: about seven instructions, **no new branch, no call, no stack frame**. Per `ENTER`:
@@ -77,7 +77,7 @@ kernel whose loop iteration runs more than ~30 instructions (all but `count_loop
 iteration is three instructions and may lose a few percent); the suite geomean moves well under
 2 %.
 
-**Measuring the cost** (Gate 9, `cargo x gate 9` does this): build the counter-free binary
+**Measuring the cost** (`cargo x gate 9` does this): build the counter-free binary
 into its own target directory, then count the instructions both binaries retire on the whole
 suite, one run per kernel (a count reproduces within about 0.5 %, enough for the 20-kernel
 geomean to resolve 2 %), and require the default build's geomean to be at most 1/0.98 of the
@@ -260,7 +260,7 @@ file), `Record::Buffer` (tests: `VmThread::take_recording()`).
 
 An exit is "resume the interpreter at an instruction boundary": the complete interpreter
 state there is `(pc, BASE, frame slots, heap)` (D7), and `--step-reenter` proves on the whole
-corpus that leaving and re-entering the driver at **every** boundary is exact (§2.10 item 2).
+corpus that leaving and re-entering the driver at **every** boundary is exact (jit-room.md item 2).
 A side exit therefore:
 
 1. writes back the snapshot's registers into the frame slots (`BASE + r`), for the exiting
@@ -325,13 +325,11 @@ or function of more than 256 registers has `WIDE` loop headers).
   `sys_icache_invalidate` after writing code; the hardened runtime needs the
   `com.apple.security.cs.allow-jit` entitlement.
 
-## 9. Gate 9 commands
-
-See [../phase9-recordings.md](../phase9-recordings.md) for the five recorded benchmark loops.
+## 9. Commands
 
 ```sh
 cargo test -p vm --test hot --test record                 # counters and recorder
-cargo x corpus --step-reenter --driver=threaded           # §2.10 item 2 still green (interp mode)
+cargo x corpus --step-reenter --driver=threaded           # jit-room.md item 2 still green (interp mode)
 cargo x corpus --step-reenter --driver=match
 RUSTFLAGS="--cfg x2_no_hot" CARGO_TARGET_DIR=target/no-hot cargo build --release -p cli
 cargo x bench --impls=nojit,x2-no-hot --tag=gate9 --metric=instructions \
@@ -341,7 +339,7 @@ cargo x gate 9                                            # all of the above, pl
 
 ## 10. JIT runtime (`vm::jit_api`, `jit::{engine, entry, exit, mcode, trace}`)
 
-PLAN-2 phase 13. The IR, snapshot and register contract the runtime implements is
+The IR, snapshot and register contract the runtime implements is
 [jit-ir.md](jit-ir.md) §7; this section is the interpreter side and the runtime's own rules.
 Design record: [ADR 0060](../adr/0060-jit-runtime-engine-anchors-exits.md).
 
@@ -379,7 +377,7 @@ program whose traced objects keep dying keeps its traces. The code objects trace
 stay strong.
 
 `record::before/after` dispatch through `RecordSink`: the `--record` text recorder
-(`TextSink`) while it records, else the engine's sink. Gate 9 output is unchanged. The
+(`TextSink`) while it records, else the engine's sink. `--record` output is unchanged. The
 engine calls `VmThread::jit_recording_changed` when its sink appears or disappears.
 
 Without an engine (`--jit=off --baseline=off`; the command line's default is both on,
@@ -411,7 +409,7 @@ the code's counters were armed (`KBlockHeader::hot_armed_mib`, §2: the MiB allo
 skips the heap's exact allocation count). Code that runs a few dozen times per
 user action of a long-running application thus records late, if ever: only once its
 refused counts widened its window past the allocation of the counts it takes (an interactive
-agent installed 90 traces per turn at its eighth turn without the window). Not under `--jit-stress`, not without the
+application installed 90 traces per turn at its eighth turn without the window). Not under `--jit-stress`, not without the
 baseline tier, not for Python code. Explicit `--jit-hotloop`,
 `--baseline-hotfunc` and `--hot-func` take precedence independently. `--jit-stress` makes both
 trace thresholds 2. A `--jit-stress` run is reproducible: its coin
@@ -1241,9 +1239,9 @@ arch -x86_64 cargo test -p jit --target x86_64-apple-darwin --test entry
 Measured on fib (09:49): of the samples outside the trace, `Engine::enter`, `Engine::anchor`,
 `anchor_step`, the anchor handler and `x2_jit_exit` take about 230 of 400; the trace
 itself about 15. A function trace is entered once per call, so entering must be a handful of
-instructions. Two phases:
+instructions. Two steps:
 
-**Phase 1: no engine call on the hot entry path (VmJit).** Every root trace has a
+**Step 1: no engine call on the hot entry path.** Every root trace has a
 `vm::jit_api::EntrySlot` (`Trace::slot`, `#[repr(C)]`, boxed by the engine). It holds:
 - the anchor pc and the machine-code entry;
 - the trampoline `x2_jit_enter`;
@@ -1283,7 +1281,7 @@ run measurement. `note_run` sets `untimed` to `UNTIMED_ENTRIES` after a window o
 entries per `UNTIMED_ENTRIES`, for loop and entry anchors alike. `stats.entries` counts only
 engine entries; `Trace::all_entries` adds the slot's.
 
-**Phase 2: no trampoline call (VmJit).** The threaded anchor, after the same checks and
+**Step 2: no trampoline call.** The threaded anchor, after the same checks and
 bookkeeping as `fast_enter`, tail-calls (`become`) the shared stub `x2_jit_enter_direct`
 (`EntrySlot::direct`, per ISA in `jit::entry`) with the handler's own arguments: the slot
 pointer in place of `pc`. The `preserve_none` registers are:
@@ -1598,14 +1596,14 @@ row directly. Sources (including finite or infinite exact `itertools.repeat`) ar
 guarded before any advances. Aliased zip sources or overriding iterators replay the
 normal call; a direct `next` never writes the `ITER_NEXT` fused-unpack targets.
 
-**Per-opcode modules.** `control.rs` and `arith.rs` (VmDunder) handle these rows of
+**Per-opcode modules.** `control.rs` and `arith.rs` handle these rows of
 jit-ir.md §3.5:
 - moves and constants, checked locals, `JMP`;
 - `BR_TRUE`/`BR_FALSE`/`NOT`/`BOOL` truth tests;
 - `BR_CMP_*`;
 - arithmetic in all forms, unary operators, value comparisons and `is`.
 
-`access.rs`, `calls.rs`, `iter.rs`, `generic.rs` and `crate::helpers` (VmCallFast) handle
+`access.rs`, `calls.rs`, `iter.rs`, `generic.rs` and `crate::helpers` handle
 globals, attributes, items, cells, `UNPACK`, calls, iterators and the `CALLG` fallback. Every
 module is `fn(&mut Recorder, &Insn) -> RecResult<()>`, run in `before`.
 
@@ -1626,7 +1624,7 @@ module is `fn(&mut Recorder, &Insn) -> RecResult<()>`, run in `before`.
 | `note_generic()` | The instruction runs through `CALLG`; `after` calls `generic::after`. |
 | `push_frame(function, window, nargs)` | Enters the inlined frame of the Python call being recorded (jit-ir.md §5.7); called last by `calls`. |
 | `inlined_function()` | The `KOBJ` of the current inlined frame's function (`None` in the loop frame). |
-| `st()`, `code()`, `pc_ptr(pc)`, `depth()`, `baseslot()` | The instruction's handler state, the frame's code, word addresses, inline depth (0 in Phase 13), the frame's base slot. |
+| `st()`, `code()`, `pc_ptr(pc)`, `depth()`, `baseslot()` | The instruction's handler state, the frame's code, word addresses, inline depth (0 in the loop frame), the frame's base slot. |
 
 A module emits an instruction's guards before its slot writes. Every guard of one bytecode
 instruction shares the snapshot of the state before it (the slots the trace changed that
@@ -1766,8 +1764,8 @@ register written on the way a dying temporary; the consumer, at the expected pc,
 count and `CALLG` count, rolls the group back and records one replacement whose exits resume
 at the producer (a trace that stops earlier keeps the real producers): `len(s.split())`,
 `sep.join(s.split(old))`, `len(s.encode())`, `x.lower() == y.lower()` (`case_eq`) and
-`s[a:b] == t` / `len(s[a:b])` (`slice_use`), with the JS equivalents (jit-ir.md, "Phase 13
-lowerings"). A fused equality guards its observed outcome itself, so the comparison's own
+`s[a:b] == t` / `len(s[a:b])` (`slice_use`), with the JS equivalents (jit-ir.md, "Access, iteration
+and call lowerings"). A fused equality guards its observed outcome itself, so the comparison's own
 outcome guard, which would exit with the dropped temporaries unwritten, is left empty.
 
 **Join plan.** A root loop that joins a list (Python `sep.join(xs)`, JS `xs.join(sep)`) its
@@ -1877,7 +1875,7 @@ the full restore at the consumer's `ITER_NEXT`, stays for the exits step C refus
   consumer's `ret_dst`; new bodies may be pushed below the seeded ones (`can_push_gen`, `NE`
   guards against every seeded generator ref). The trace ends where a side trace ends (an anchor
   of the loop frame, normally the root's header, `Link::Stop`).
-- **Head (VmCore arm64, VmJit x64).** Entered by a branch from the patched parent exit with
+- **Head (arm64 and x64).** Entered by a branch from the patched parent exit with
   the parent's registers. It stores the loop and function-frame entries as §5.9 first; the
   generator records come last, each in order: raise `gen.image_top` to at least the record's
   `image_top`, then box and store each slot entry into `image[slot]`. After all records, the
@@ -1886,7 +1884,7 @@ the full restore at the consumer's `ITER_NEXT`, stays for the exits step C refus
   every value from the stack or the images), so only `BASE` and `TH` must survive the call.
   Nothing else: `gen.pc`, `gen.yield_pc`, `gen.send_slot`, `gen.state`,
   `th.pc`/`th.base`/`th.depth` stay as they are.
-- **Install (VmJit).** The exit is patched (`link_exit`; its fast exit block is bypassed);
+- **Install.** The exit is patched (`link_exit`; its fast exit block is bypassed);
   `Input::parent` is the whole snapshot, generator records included. Generator markers add no
   room and no depth to the root's entry check. Seeded side traces count toward both of the
   root's side-trace budgets.
@@ -2429,7 +2427,7 @@ the `list_extend` and `dict_merge_str` helpers. Generic and over-polymorphic att
 (`objects::attrs::probe_load`: inline values, `Instance` slot fields, class values and method
 descriptors behind their shadow checks).
 
-**Generator frames: guards and fields** (VmCallFast's half of Main's decision (c); frames,
+**Generator frames: guards and fields** (the call lowering's part; frames,
 snapshots and the alias class are the recorder core's). The generator object
 (`vm::generator::GenCore`, `#[repr(C)]`, slot image inline at byte 112) is addressed through
 the field ids `gen.state` (u8 @16), `gen.pc` (u32 @24, the resume word offset), `gen.yield_pc`
@@ -2737,9 +2735,7 @@ abort reason, `McodeFull` the engine's flush-and-retry abort. Tests: `crates/jit
 ## 14. Function-entry root traces (LuaJIT hotcall, `rec_func_setup`, link types)
 
 A hot function (its entry counter, `--hot-func`) starts a root recording at its entry; the
-trace is anchored by `JENTER` over word 0 (`ENTER`). Owners: engine, anchors, links and x64
-(VmJit); recorder (VmDunder); arm64 link forms (VmCore); argument-shape guards and the opaque
-call (VmCallFast).
+trace is anchored by `JENTER` over word 0 (`ENTER`).
 
 **Anchor and `ENTER`.** The trace starts after `ENTER`: when the `JENTER` anchor is entered,
 the engine performs `ENTER`'s work itself (`Engine::enter` for an entry anchor): the stack
@@ -2766,7 +2762,7 @@ exit grows a side trace for the other shape, as loop exits do.
 | `DownExit` | a root-frame `RETURN` into `YIELD`, `SEND` or `WIDE` | pop the frame and exit at the caller's instruction (§14.1) |
 
 The backend tails (`tail_link` for `Trace`, a new `tail_uprec(snapno, target)` for
-`UpRec`/`TailRec`) are VmCore's (core, arm64) and VmJit's (x64). Exits taken after an up-recursion
+`UpRec`/`TailRec`) cover the core, arm64 and x64. Exits taken after an up-recursion
 link restore relative to the current BASE: the outer recursion levels are already in memory.
 
 **Recorder.** `record::Finished::link` (`record::Link`) says how a trace ends:
@@ -2791,7 +2787,7 @@ opaque call.
 the anchor, penalties, blacklisting, retirement and the short-run rule apply as for loops
 (a retired or blacklisted entry anchor parks the entry counter at `u16::MAX`). The opaque call
 of a non-inlined callee enters the callee's `JENTER` trace through the interpreter's normal call
-path (no trace-to-trace calls in phase 1). `jit::compile` maps the recording's
+path (trace-to-trace calls: §14.1). `jit::compile` maps the recording's
 `Finished::link`: `Stop` sets `Input::link` to the entry of the trace anchored at the last
 snapshot's pc (if any), `UpRec` of a root trace sets `Input::uprec` from `max_top`/`max_frames`
 (a side trace leaves through the snapshot), `Return`/`Loop` need nothing.
@@ -2800,10 +2796,8 @@ snapshot's pc (if any), `UpRec` of a root trace sets `Input::uprec` from `max_to
 ### 14.1 Trace-to-trace calls and returns (cross-trace UpRec and DownRec)
 
 These keep calls and returns between traced functions in machine code, with real frames in
-memory. Owners:
-- VmDunder: recorder links;
-- VmCore: core and arm64 tails;
-- VmJit: engine, `compile.rs`, x64 tails.
+memory. They span the recorder links, the core and arm64 tails, and the engine, `compile.rs`
+and the x64 tails.
 
 `X2_JIT_NORECLINK` turns all three off: the recorder emits neither link, and the engine arms no
 return continuations.
@@ -2975,11 +2969,9 @@ A call the recorder does not inline (a Python callee it cannot inline, or a nati
 that calls back into Python) no longer runs as a nested activation from the trace. The trace
 *ends* before it, the interpreter makes the call in-driver at its normal cost, and the
 instruction after the call becomes a *stitch anchor*. There a continuation trace starts.
-Owners:
-- VmJit: engine, anchors, dispatch, x64;
-- VmDunder: recorder ends and continuation recordings;
-- VmCallFast: inline-or-stitch at each call site, and removing hot-path `call_python`;
-- VmCore: arm64 (tail exits only).
+It spans the engine, anchors, dispatch and x64; the recorder's ends and continuation
+recordings; the inline-or-stitch choice at each call site, which removes hot-path
+`call_python`; and arm64 (tail exits only).
 
 **Trace end** (`record::Link::Stitch(cont)`):
 - A call-like instruction at depth 0 (`CALL*`, or `LOAD_ATTR`/`STORE_ATTR`/operators that run
@@ -3029,7 +3021,7 @@ and returns `jit_api::RESTART`. The anchor then dispatches its own word through 
 *current* table, which is the recording table, so the recorder sees the start. An abort
 penalises the anchor like a loop anchor; a blacklist unpatches it.
 
-**Continuation recordings** (VmDunder):
+**Continuation recordings**:
 - start at `cont` in the frame at depth 0, with the call's result in its register; the first
   instruction recorded is the anchor's saved instruction;
 - guard slot types where they are first read (snapshot 0 at `cont`);

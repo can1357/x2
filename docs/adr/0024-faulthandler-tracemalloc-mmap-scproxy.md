@@ -77,7 +77,7 @@ Values of an unexpected Core Foundation type count as absent.
   blocking semaphore waits release the GIL. Where CPython frees an object the moment its last
   reference goes (a `multiprocessing.heap` block, a `Finalize`-registered semaphore made at import
   time in a child), x2 frees it at the next collection (ADR 0009), which CPython's
-  `test_multiprocessing_*` observes in four tests (`docs/cpython-tests-status.md`).
+  `test_multiprocessing_*` observes in four tests.
 - **`_uuid`** exists only on macOS, where libSystem has `uuid_generate_time` (but not
   `uuid_generate_time_safe`): `generate_time_safe()` returns the UUID with a `None` status
   and `has_uuid_generate_time_safe` is 0. Linux keeps the function in `libuuid`, which x2

@@ -7,7 +7,7 @@ GIL protocol, the release points, the collector, JIT and C API rules, signals, t
 internals, shutdown and fork, and splits the work into bisectable batches with owners. Free-threading
 stays out of scope; §15 says what this design keeps open for it.
 
-Citations are `path:line` as of Nov 17 20:20 (inventory runs `Threads.Scout{Gc,Vm,Jit,Capi,Stdlib}2`).
+Citations are `path:line` as of Nov 17 20:20.
 
 ## 1. Decision in one paragraph
 
@@ -46,7 +46,7 @@ code; **R** becomes a release point (§5); **W** per-thread wake-up / wait primi
 | `state.rs:408-412` `last_annotated`, asyncgen hooks | per thread | T |
 | `state.rs:426` `deopt_rng` | one stream | T (reproducibility per thread) |
 | `state.rs:416` `states: Vec<Value>` | one table | S except the per-thread keys below |
-| `vm/src/registry.rs` StateKeys: `contextvars.context`, `contextvars.capi_previous`, `traceback.live_frames`, `traceback.cont_frame_objects`, `import.lazy_resolving` (re-entry on the same thread is a cycle), `trace.roots` (split) | one thread | T: per-thread slots (§3.3); `import.time_depth`, `callables.rs` `HANDED_OUT` and the other keys stay per interpreter (P15Vm) |
+| `vm/src/registry.rs` StateKeys: `contextvars.context`, `contextvars.capi_previous`, `traceback.live_frames`, `traceback.cont_frame_objects`, `import.lazy_resolving` (re-entry on the same thread is a cycle), `trace.roots` (split) | one thread | T: per-thread slots (§3.3); `import.time_depth`, `callables.rs` `HANDED_OUT` and the other keys stay per interpreter |
 | `vm/src/tracemalloc.rs:80` `thread_local! STATE` | allocations happen on the thread that enabled tracing | S: move into the interpreter, tracebacks from the GIL holder |
 | `vm/src/hot.rs` trip counts, `--record` recorder | one recorder | trip counts S; a `--record` recording is aborted at a hand-off like a JIT recording (§7.3) |
 
@@ -376,7 +376,7 @@ Native modules go through `crates/builtins/src/stdlib/release.rs` rather than ca
 - `release::NativeMutex`/`NativeGuard` (§5.4) and `release::Detached` (non-`Send` interior state
   handed to the closure while the object's `NativeMutex` is held).
 
-### 5.3 Pinned buffers (ObjCore)
+### 5.3 Pinned buffers (objects crate)
 
 `objects::buffer` gains a detached view: `BufferView::detach(self) -> PinnedView` keeps the export
 count raised (so `bytearray`, `array`, `memoryview` cannot resize), holds the exporter as a `Value`
@@ -427,7 +427,7 @@ Mandatory (another thread may be what the call waits for; without a release the 
 | `fcntl` | `fcntl` (incl. `F_SETLKW`), `ioctl`, `flock`, `lockf` (`fcntl.rs`) | mutable `ioctl` buffer: pinned | done |
 | `termios` | `tcgetattr`, `tcsetattr`, `tcsendbreak`, `tcdrain`, `tcflush`, `tcflow` (`termios.rs`) | no | done |
 | `sqlite3` | `step`, `exec`, `open_v2`, `backup_step`, blob read/write (`cursor.rs`, `connection.rs`, `blob.rs`); callbacks re-take the GIL (§12.4 path) | blob write: pinned view | open (other session's module) |
-| `ctypes` | `ffi_call` (`ctypes/call.rs`) unless `FUNCFLAG_PYTHONAPI` | arguments: pinned/owned | open (P15StdlibB's module) |
+| `ctypes` | `ffi_call` (`ctypes/call.rs`) unless `FUNCFLAG_PYTHONAPI` | arguments: pinned/owned | open |
 | C extensions | `Py_BEGIN_ALLOW_THREADS` → `PyEval_SaveThread` (`_ssl`, `readline`, `_curses`, numpy) | C rules | done by S3 (`crates/capi`; `test_ssl` matches CPython on x2-w17) |
 | `PyOS_Readline` | already brackets the read (`pyos.rs`) | no | done |
 
@@ -513,7 +513,7 @@ recursion checks and publication are thread-relative; baseline also hoists the i
 pointer for shared metadata such as the Latin-1 singleton array. Heap cursor and generation
 addresses remain owned by the interpreter.
 
-### 7.2 Per-thread engine state (VmJit)
+### 7.2 Per-thread engine state (JIT engine)
 
 `JitLocal` owns `decline_once`, redirect, inhibition, baseline exit word/stress RNG and the
 block's parked activation accounting. Taking or releasing the GIL adjusts shared parked
@@ -531,7 +531,7 @@ leave. Fork-child cleanup removes only counts belonging to the vanished blocks.
   thread state is registered (`JitEngine::abort_recording(&self, vm, "GIL released")`; the same for a
   `--record` recording). `JitEngine::is_recording(&self)` is `self.recording.get().is_some()`.
   `abort_recording` ends the recording exactly like an abort from inside the recorder
-  (`Step::Stop(End::Abort)`): the compiler's abort hook (`TraceRecorder`, VmRec's), then
+  (`Step::Stop(End::Abort)`): the compiler's abort hook (`TraceRecorder`), then
   `self.abort(&start, Abort(reason))`, so the recorder state, the dispatch table and the penalty
   stay consistent.
 - Hence no recording is active at any switch: `refresh_dispatch` on another thread never sees one,
@@ -541,7 +541,7 @@ leave. Fork-child cleanup removes only counts belonging to the vanished blocks.
 - The abort runs on the recording thread (the releasing thread is the running one) from inside an
   instruction's execution (a native or helper), never from inside the recorder's own `before`/`after`
   where `TraceRecorder.active` is borrowed; `TraceRecorder::stop` drops the boxed `Recorder` and its
-  live roots, and the instruction's `after` then finds no recording (VmRec).
+  live roots, and the instruction's `after` then finds no recording.
 
 Loops that block on I/O are not traced while other threads exist; that is the price of the rule.
 
@@ -556,10 +556,10 @@ frame with saved callee-saved registers and the 2048-byte spill area, a return a
 or baseline code just after the helper call, the helper's Rust frames, and the release point's floor.
 Before a helper that may collect, call-clobbered registers are already evicted to the spill area
 (`jit-ir.md` §6.2, `clear_dead_roots`), so the conservative scan of `[park_low, stack_base)` sees
-every live trace value (the floor holds the callee-saved ones). VmCore confirmed it for arm64: every
+every live trace value (the floor holds the callee-saved ones). On arm64 every
 helper with ALLOC or PYTHON effects, `CALLG`, allocations and the slow path of the object barrier are
 preceded by `evict_set(SCRATCH)`; the barrier's armed path saves live call-clobbered registers below
-`sp` around its call, also inside the scanned range. VmJit confirmed it for x64 (`evict_set
+`sp` around its call, also inside the scanned range. The same holds on x64 (`evict_set
 (X64::SCRATCH)` before `asm_call`, `allocate`, `barrier`, `step`; live values in rbx, r12–r15 or the
 `x2_jit_enter` spill slots; the seeded generator head's barrier call runs with nothing live but
 memory). Interpreter frames of such a thread
@@ -588,7 +588,7 @@ What other threads may do while it is parked:
   mapping (traces and baseline separately) and fresh dependency cells; an activation counts in the
   generation it entered (the slot holds that generation's counter, as it holds the engine's today);
   `free_code` retires the area and its traces, cells, exit counters and links to a parked list, freed
-  when that generation's count reaches 0 (VmJit's shape). A parked thread then pins only its own old
+  when that generation's count reaches 0 (the JIT engine's shape). A parked thread then pins only its own old
   generation; new traces install at once.
   After `fork`, the child resets every generation count to the forking thread's own activations
   (`mine`).
@@ -598,7 +598,7 @@ What other threads may do while it is parked:
 ### 7.6 Code synchronisation at a hand-off
 
 Every machine-code write window bumps `Gil.code_epoch` when it closes (`mcode.rs` `finish_writing`,
-VmJit's file, calls `vm::gil::note_code_write()`). `gil::take` then executes, after acquiring and
+the JIT engine's file, calls `vm::gil::note_code_write()`). `gil::take` then executes, after acquiring and
 before running, `isb` on aarch64 (always: one instruction per take) and, on x86-64, `cpuid` when
 `code_epoch`
 differs from the value this thread last saw (Intel's cross-modifying-code rule; AMD and Rosetta do not
@@ -710,10 +710,10 @@ foreign threads (§12.2).
   not wait and gets the partially initialised module, as `_bootstrap._lock_unlock_module` accepts
   (`_DeadlockError`). The `importlib._bootstrap` Python path keeps using `_thread.RLock`/
   `allocate_lock`, now real.
-- Lazy imports (`import/lazy.rs`, P15Import's file, parked: Threads edits): `import.lazy_resolving`
+- Lazy imports (`import/lazy.rs`): `import.lazy_resolving`
   is per thread (re-entry on the same thread is a cycle, as CPython tracks it). A thread that waited
   on another thread's module lock re-checks whether the placeholder was resolved meanwhile (the
-  binding replaced) instead of resolving it again (P15Vm).
+  binding replaced) instead of resolving it again.
 
 ### 10.5 `_queue.SimpleQueue`
 
@@ -900,11 +900,11 @@ JIT validity rules and the `Py_GIL_DISABLED` C ABI. The R1–R3 blocking-closure
   Barrier, queues, thread-locals, excepthook, daemon threads at exit, `interrupt_main`, signals during
   waits, `ThreadPoolExecutor`, generators and exceptions crossing threads, JIT-hot loops in several
   threads. Outputs must be deterministic (joins, sorted results).
-- CPython 3.15.2 `Lib/test` (copy from `/work/dquickts/cpython/Lib/test`, run as the ssl and sqlite3
-  status docs do): `test_thread`, `test_threading`, `test_threading_local`, `test_threadsignals`,
+- CPython 3.15.2 `Lib/test` (copied from the source tree, run under x2 and the oracle):
+  `test_thread`, `test_threading`, `test_threading_local`, `test_threadsignals`,
   `test_queue`, `test_concurrent_futures` (`test_thread_pool`, `test_wait`, `test_as_completed`,
-  `test_future`, `test_shutdown`, `test_deadlock` thread parts), `test_ssl` (the 105 thread failures of
-  `docs/ssl-status.md`), `test_hashlib` (46 subtest errors + `TestTSAN`), `test_signal` and
+  `test_future`, `test_shutdown`, `test_deadlock` thread parts), `test_ssl` (105 thread
+  failures), `test_hashlib` (46 subtest errors + `TestTSAN`), `test_signal` and
   `test_sched` thread parts, `test_socketserver`, `test_logging` thread parts, `test_fork1`,
   `test_threadedtempfile`, `test_asyncio` `to_thread` and default-executor tests, `test_sqlite3`
   thread tests: same results as the oracle, failures listed and explained in a status document.
@@ -935,18 +935,18 @@ JIT validity rules and the `Py_GIL_DISABLED` C ABI. The R1–R3 blocking-closure
 
 `corpus/tools/run.py` adds it to `X2_FLAGS` and `SLOW_FLAGS`.
 
-## 17. Batches and owners
+## 17. Batches
 
 Each batch compiles and passes the corpus on its own; later ones depend on earlier ones only.
 
-| Batch | Content | Owner | Hooks from others |
-|---|---|---|---|
-| **A** thread-state split (one OS thread, no behaviour change) | `vm/src/threads.rs` (`ThreadState`, registry, `switch`), field moves in `state.rs` (`exc_bottom` and stack into the main `ThreadState`, `VmRoots` enumerating states), per-thread StateKeys, green-thread test; `RtLocal` + split `report_roots` (objects), `Roots::conservative` + `Heap::set_stack_base` (gc); `JitEngine::swap_thread_words` (trait default + engine impl) | Threads | ObjCore (handing objects/gc to a successor): agreed shape, Threads edits. P15Vm: agreed, Threads edits `state.rs`, `frame.rs`, `registry.rs`. VmJit: agreed, Threads edits `jit_api.rs`/`engine.rs` additively. Baseline: agreed, writes `Tier::swap_thread_words` (2 words) once Threads fixes the signature |
-| **B** GIL, `_thread`, signals, shutdown | `vm/src/gil.rs` (`Gil`, `WaitWord`, `allow_threads`, TLS, isb/cpuid), `POLL_GIL` (`abi/src/thread.rs`), `service_poll`, `ENTER` poll (`hot.rs` `count_entry!`), exit sequence, `--thread-stress`; `JitEngine::is_recording`/`abort_recording`; `_thread`, `_queue`, `time.sleep`, `_imp` lock, module and lazy import locks, signal rules | Threads | P15Vm: agreed (`hot.rs`, `import.rs`, `program.rs` by Threads; `lazy.rs` is P15Import's, parked). VmJit: agreed (additive by Threads). VmRec: abort path confirmed (`TraceRecorder::stop`), entry-trace `POLL` added by Threads in `record/mod.rs` (agreed, measured); recorder abort hook agreed with VmRec when written. VmCore: agreed (entry `POLL` lowers already; eviction confirmed). VmJit: `note_code_write` call in `mcode.rs` by Threads (agreed). Baseline: agreed (`ENTER` template poll, `Tier::swap_thread_words`). P15StdlibB: agreed (`thread.rs`, ctypes by Threads). Main: `mod gil; mod threads;` in `vm/src/lib.rs`; `queue.rs`, `time.rs`, `imp.rs`, `signal*`, `faulthandler.rs` ownership |
-| **C** blocking I/O releases the GIL | catalogue §5.5 (mandatory part), `NativeMutex`, buffered-I/O owner lock, ctypes release and callbacks; `PinnedView` (objects) | Threads | ObjCore: agreed shape (`PinnedView` released under the GIL). ModTerm: `termios`. ModSsl: nothing (C extension path) |
-| **D** C API threads | `capi` runtime, lib, cfunction/descr/dynload registries, eval pins, pyos, errors, mem; `capi/tests/threads.c`; ADR 0071 §3 superseded | Threads | none outside `capi` |
-| **E** JIT code lifetime | generations for trace and baseline areas (per-generation counts, retired areas parked until 0); no policy clock (jit.md §10.5) | VmJit (engine), VmCore (mcode, asm), Baseline (tier area) | Threads: `gil::note_code_write` (batch B) |
-| **F** introspection, fork, throughput | §13, §14, throughput releases of §5.5, `stack_size` docs, contracts (`gc.md`, `vm.md`, `capi.md` §14, `builtins.md` Fork, `jit.md` §10), ADRs 0024/0027/0035/0047/0060/0083 addenda | Threads | additive `traceback.rs`/`trace.rs` helpers (other session's files: additive only) |
+| Batch | Content | Changes elsewhere |
+|---|---|---|
+| **A** thread-state split (one OS thread, no behaviour change) | `vm/src/threads.rs` (`ThreadState`, registry, `switch`), field moves in `state.rs` (`exc_bottom` and stack into the main `ThreadState`, `VmRoots` enumerating states), per-thread StateKeys, green-thread test; `RtLocal` + split `report_roots` (objects), `Roots::conservative` + `Heap::set_stack_base` (gc); `JitEngine::swap_thread_words` (trait default + engine impl) | objects/gc: `RtLocal`, `report_roots`, `Roots::conservative`. VM core: `state.rs`, `frame.rs`, `registry.rs`. JIT engine: `jit_api.rs`/`engine.rs`, additive. Baseline tier: `Tier::swap_thread_words` (2 words) |
+| **B** GIL, `_thread`, signals, shutdown | `vm/src/gil.rs` (`Gil`, `WaitWord`, `allow_threads`, TLS, isb/cpuid), `POLL_GIL` (`abi/src/thread.rs`), `service_poll`, `ENTER` poll (`hot.rs` `count_entry!`), exit sequence, `--thread-stress`; `JitEngine::is_recording`/`abort_recording`; `_thread`, `_queue`, `time.sleep`, `_imp` lock, module and lazy import locks, signal rules | VM core: `hot.rs`, `import.rs`, `program.rs`. JIT engine: additive. Recorder: abort path through `TraceRecorder::stop`, entry-trace `POLL` in `record/mod.rs` (measured), recorder abort hook. Backends: entry `POLL` lowers already; eviction in place. `note_code_write` call in `mcode.rs`. Baseline tier: `ENTER` template poll, `Tier::swap_thread_words`. Stdlib: `thread.rs`, ctypes. `mod gil; mod threads;` in `vm/src/lib.rs`; `queue.rs`, `time.rs`, `imp.rs`, `signal*`, `faulthandler.rs` |
+| **C** blocking I/O releases the GIL | catalogue §5.5 (mandatory part), `NativeMutex`, buffered-I/O owner lock, ctypes release and callbacks; `PinnedView` (objects) | objects: `PinnedView` released under the GIL. termios module: `termios`. ssl module: nothing (C extension path) |
+| **D** C API threads | `capi` runtime, lib, cfunction/descr/dynload registries, eval pins, pyos, errors, mem; `capi/tests/threads.c`; ADR 0071 §3 superseded | none outside `capi` |
+| **E** JIT code lifetime | generations for trace and baseline areas (per-generation counts, retired areas parked until 0); no policy clock (jit.md §10.5) | JIT engine (`engine.rs`), backends (mcode, asm), baseline tier (tier area); `gil::note_code_write` (batch B) |
+| **F** introspection, fork, throughput | §13, §14, throughput releases of §5.5, `stack_size` docs, contracts (`gc.md`, `vm.md`, `capi.md` §14, `builtins.md` Fork, `jit.md` §10), ADRs 0024/0027/0035/0047/0060/0083 addenda | additive `traceback.rs`/`trace.rs` helpers |
 
 ## 18. Risks
 

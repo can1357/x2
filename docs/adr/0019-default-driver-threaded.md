@@ -2,19 +2,17 @@
 
 ## Context
 
-PLAN.md §2.5 builds two drivers from the same handler bodies:
+x2 builds two drivers from the same handler bodies:
 - **threaded**: `extern "rust-preserve-none"` handlers that `become` the next one through a
   dispatch table;
 - **match**: a `loop { match }`.
 
 `--driver=match|threaded` selects one at start-up. The prototype loop could not tell them apart,
-so PLAN leaves the choice to the Phase 5 gate, by benchmark ("Threaded driver assumed faster —
-unmeasured — Gate 5 decides").
+so the choice was left to benchmarks after the code-shape work.
 
 ## Evidence
 
-Round-2 release build, ratios oracle time / x2 time (higher is faster), from
-`docs/phase5-report.md`:
+Round-2 release build, ratios oracle time / x2 time (higher is faster):
 
 | Kernel | Threaded | Match | Threaded / match |
 |---|---|---|---|
@@ -69,11 +67,11 @@ threaded driver and their `STEP`/`COUNT`/`DEOPT` instantiations in the match dri
 
 ## Consequences
 
-- Benchmarks and the Gate 6/8 figures are reported on the threaded driver. The match column is
+- Benchmarks are reported on the threaded driver. The match column is
   kept beside them in every report.
 - Handler-shape rules (D4, D8) are checked on the threaded handlers' assembly: no frame on the
   fast path, no `csel` on the PC, ending in `br`.
-- JIT (Phase 9): trace exits re-enter through the threaded table, which is the canonical entry
+- JIT: trace exits re-enter through the threaded table, which is the canonical entry
   (`dispatch::execute`).
 
 ## Alternatives rejected

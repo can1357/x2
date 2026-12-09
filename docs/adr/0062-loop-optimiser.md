@@ -23,7 +23,7 @@ and `PHI`s. x2 differs from LuaJIT in four relevant ways:
   iteration (`instunroll`). x2 undoes it and keeps the plain trace: one iteration that exits
   to the header through the loop snapshot, with `POLL` after it. A trace for such a loop
   still runs one iteration per entry. Unrolling by recording again needs the recorder to
-  continue past the header; that belongs with Phase 14's trace linking (a side trace or
+  continue past the header; that belongs with trace linking (a side trace or
   re-entry at the header serves the same loops).
 - **`SLOAD` forwarding is explicit.** LuaJIT routes body `SLOAD`s through FOLD's `fwd_sload`,
   which reads the recorder's slot map. x2's optimiser takes the slot's value from the loop
@@ -47,7 +47,7 @@ and `PHI`s. x2 differs from LuaJIT in four relevant ways:
 
 - Loops whose slots keep their types run as pre-roll + body. FOLD/CSE removes invariant
   loads, type guards and computations from the body.
-- Type-unstable loops still get a trace, one iteration per entry, until Phase 14 can link
+- Type-unstable loops still get a trace, one iteration per entry, until trace linking can join
   them.
 - `Finished::plain` keeps the unoptimised trace for differential tests and debugging.
 

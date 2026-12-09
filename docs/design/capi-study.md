@@ -1,8 +1,9 @@
 # C API design study: CPython 3.15 C API for x2 (numpy first)
 
-Status: design study for PLAN-2 Phases 11–12 (E2–E6, T1). Marks: **[F]** fact read from a cited
-source, **[M]** measured here, **[I]** inference / proposal. "dq" = `/work/dquickts`, "x2" =
-`/work/x2`. Line ranges are `file:a-b`.
+Status: design study for the C API (core, own headers and hand-written extensions; then Cython
+and numpy). Marks: **[F]** fact read from a cited
+source, **[M]** measured here, **[I]** inference / proposal. "dq" = a dquickts checkout, "x2" =
+this repository. Line ranges are `file:a-b`.
 
 Artifacts: `target/design/scratch/numpy-imports.txt` (raw inventory, grouped),
 `scratch/all-pairs.txt` (symbol × module), `scratch/classify.py` (the grouping script),
@@ -12,7 +13,7 @@ Artifacts: `target/design/scratch/numpy-imports.txt` (raw inventory, grouped),
 
 ## 0. Summary
 
-- **Recommended object model: (A) mirrors**, as PLAN-2 E4/E5 already fix, with x2-specific
+- **Recommended object model: (A) mirrors**, with x2-specific
   choices: a 32-byte mirror head *before* every C-visible `PyObject` (Value, pins, kind, flags,
   tag), a weak address-keyed mirror table swept by `Rt::sweep_weak`, C-held references
   (`ob_refcnt > 0`) reported from `Rt::report_roots`, deferred (safe-point) release of mirrors
@@ -247,7 +248,7 @@ bytes subtype filled in place (`capi_type.c:4910`), weak-mirror revival for
 
 ## 2. Header strategy for x2
 
-PLAN-2 E3 fixes: CPython 3.15.2 `Include/` + recorded patch set; `PyObject` two-word head and
+Fixed: CPython 3.15.2 `Include/` + recorded patch set; `PyObject` two-word head and
 `PyTypeObject` field order kept; builtin concrete layouts opaque; `SOABI=x2-315-<multiarch>`.
 
 ### 2.1 Keep (public, ABI-identical to CPython 3.15 GIL build, 64-bit) [I]
@@ -394,7 +395,7 @@ traceback creation (`PyCode_NewEmpty`/`PyFrame_New`/`PyTraceBack_Here` in the wh
 
 ### 3.2 (A) Mirror model vs (B) direct model
 
-| | (A) mirrors (dq, PyPy cpyext, PLAN-2 E4) | (B) `PyObject*` = x2 object address |
+| | (A) mirrors (dq, PyPy cpyext) | (B) `PyObject*` = x2 object address |
 |---|---|---|
 | inline `Py_INCREF/DECREF/TYPE/REFCNT` | yes (`ob_refcnt`, `ob_type` real words) | impossible: offset 0 is `ty`, 8 is gc/kind/layout/aux; all become calls |
 | where refcounts live | in the mirror | side table (hash lookup per INCREF) or a header word x2 does not have |
@@ -594,10 +595,10 @@ rule (already true) [F gc.md].
 
 ### 3.8 Cycles through C objects [I]
 
-v1 (E5): mirrors/blocks with `ob_refcnt > 0` are roots, so a cycle x2 object → C field →
+v1: mirrors/blocks with `ob_refcnt > 0` are roots, so a cycle x2 object → C field →
 mirror of the same x2 object leaks (numpy: an object array containing itself; a Python
-subclass instance stored in a C attribute of itself). v2 (Phase 15 "cycle collection through
-C objects"): during a major collection, for every tracked (`Py_TPFLAGS_HAVE_GC` +
+subclass instance stored in a C attribute of itself). v2 (cycle collection through
+C objects, later): during a major collection, for every tracked (`Py_TPFLAGS_HAVE_GC` +
 `PyObject_GC_Track`) native and every bound mirror: `gc_refs = ob_refcnt − (references from
 other tracked natives found by tp_traverse) − (references from x2 objects' mirrors' pins)`;
 blocks with `gc_refs > 0` are roots; marking then follows x2 edges and `tp_traverse` edges
@@ -713,8 +714,8 @@ format engines are Rust ports of CPython's `Python/getargs.c`/`modsupport.c` (dq
 ### 3.13 Exporting ~1,500 symbols from `x2` [I]
 
 - Count: numpy needs 405; dq's headers declare 1,399 `PyAPI_FUNC/DATA` names [M] and `qpy`
-  exports 1,666 [M]. Target for Phase 11–12: the numpy + Cython + test-suite set (~700);
-  Phase 15: everything in 3.15's `Misc/stable_abi.toml` plus what dq exports.
+  exports 1,666 [M]. Target for the core C API, Cython and numpy: the numpy + Cython + test-suite set (~700);
+  later: everything in 3.15's `Misc/stable_abi.toml` plus what dq exports.
 - Problem: `[profile.release] lto = "fat", codegen-units = 1, panic = "abort"` [F
   `Cargo.toml`]. For a `bin`, rustc's exported-symbol set is just `main`; fat LTO internalizes
   and dead-strips everything else, `#[no_mangle]` included, before the linker's
@@ -794,13 +795,13 @@ numpy build helpers).
 | `_ssl` | No: downloads by host python. |
 | `_bz2`, `_lzma`, `_sqlite3` | No (`lib/_datasource` imports bz2/lzma lazily; hypothesis uses a directory database). |
 | `_datetime` / datetime C API | **Yes**: numpy's datetime64 conversions use `PyDateTime_IMPORT` (capsule `datetime.datetime_CAPI`) and `PyDateTime_GET_*` macros (struct reads). Option (a), recommended: build CPython 3.15.2 `Modules/_datetimemodule.c` (+`clinic/`) against `capi/include` as `lib-dynload/_datetime.x2-315-<ma>.so` (xtask, system cc), so `datetime.py`'s `from _datetime import *` picks it up — exact CPython semantics and layout, and a strong C API test. Option (b): call-only `datetime.h` + Rust capsule over `_pydatetime` (no C toolchain at x2 build, slower, breaks third-party struct access). |
-| `venv`/`ensurepip`/`pip` | Not needed with §4.2 (installer). Phase 15 for abi3 wheels; pip's vendored `packaging.tags` will need dq's patch for `x2` (`pylib_sync.py:86-125`). |
+| `venv`/`ensurepip`/`pip` | Not needed with §4.2 (installer). Needed later for abi3 wheels; pip's vendored `packaging.tags` will need dq's patch for `x2` (`pylib_sync.py:86-125`). |
 | `cache_tag` None | Resolved by ADR 0079 (`x2-315`); it affected setuptools only (Pillow/Cython-setuptools builds), not meson-python. |
 | `subprocess` | meson-python spawns meson/ninja: needs `_posixsubprocess` (present). |
 
 ---
 
-## 5. Slicing proposal
+## 5. Implementation layout
 
 ### 5.1 numpy symbol inventory by area [M] (`scratch/numpy-imports.txt`)
 
@@ -863,37 +864,36 @@ descriptors `PyDescr_NAME/TYPE` and `PyCFunction_GET_*` mostly from Cython CPyth
 numpy's C++ translation units (npysort, stringdtype, highway SIMD) include `Python.h` too:
 headers must stay valid C++17.
 
-### 5.2 `crates/capi` layout and owners (≈12 engineers, disjoint files) [I]
+### 5.2 `crates/capi` layout [I]
 
-Wave 0 (2 engineers, blocking, ~1 week): `docs/contracts/capi.md` (mirror API, crossing
+Foundation: `docs/contracts/capi.md` (mirror API, crossing
 functions, pin keys, error rules, naming), `crates/capi/src/ffi/` (`#[repr(C)]` mirrors of every
 kept struct, with layout tests against a C probe compiled from `capi/include`), `capi/include`
 import + `pyconfig.h` + PATCHES skeleton, objects/vm hooks (§5.3), an empty `create_dynamic`
-that loads a `PyInit_` returning a module. Then Wave 1 in parallel:
+that loads a `PyInit_` returning a module. On top of it, by area:
 
-| Owner | Files | numpy symbols | Scope |
+| Area | Files | numpy symbols | Scope |
 |---|---|---|---|
-| W1 mirror core | `mirror.rs`, `pins.rs`, `refcnt.rs`, `gc_hooks.rs`, `statics.rs` (singletons, small ints) | ~10 + every crossing | heads, table, `to_c`/`to_value`, `_Py_Dealloc`, report/sweep/service, drain list |
-| W2 memory/alloc/GC API | `alloc.rs`, `mem.rs`, `tracemalloc.rs` | 28 (memory 12 + GC/alloc 16) | `PyObject_Malloc` RAW blocks, `PyObject_Init(Var)` kind by best base, `_PyObject_New*`, `PyObject_GC_*`, `PyType_GenericAlloc/New`, external-bytes accounting |
-| W3 type objects | `types/ready.rs`, `types/spec.rs`, `types/flags.rs`, `types/builtin_statics.rs` | 18 | `PyType_Ready/FromSpec*/FromMetaclass`, static builtin and exception `PyTypeObject`s, `tp_flags`, type mirrors, `PyType_Modified` |
-| W4 slot bridges | `types/slots_fwd.rs`, `types/slots_rev.rs`, `types/slotdefs.rs` (generated) | (dispatch for all) | wrappers C slot→dunder, CPython `slot_*` ports, dedicated const-generic bridges |
-| W5 descriptors & callables | `descr.rs`, `cfunction.rs`, `call.rs` | ~12 | `PyMethodDef/GetSetDef/MemberDef` → x2 descriptors, `PyCFunction_New*`, `PyCMethod_New`, `PyMethod_New`, vectorcall both ways, `_Py_CheckFunctionResult` |
-| W6 modules/import/dynload | `module.rs`, `dynload.rs`, `import.rs`, `sys.rs`; `builtins/stdlib/imp.rs` additions | 12 + `PyCapsule_Import` path | `create_dynamic/exec_dynamic`, single/multi-phase, PEP 793, module state, suffixes, rejecting loader |
-| W7 errors | `errors.rs`, `exceptions.rs`, `warnings.rs` | 59 | indicator mapping, `PyExc_*` data, `PyErr_NewException`, traceback API |
-| W8 args & formatting | `getargs.rs`, `buildvalue.rs`, `format.rs` (`FromFormat`, `PyOS_snprintf`) | 9 + variadic `Call*` | Rust ports with `VaList` |
-| W9 object/abstract | `object.rs`, `abstract_.rs` (sequence, mapping, iter) | 49 + 22 | attribute, compare, hash, repr, `PyObject_Call*` (non-variadic), `PySequence_*`, `PyMapping_*`, `PyIter_*`, `PySlice_*` |
-| W10 numbers | `number.rs`, `long.rs`, `float.rs`, `complex.rs`, `bool.rs` | 30 + 28 + 11 = 69 | `PyNumber_*`, `PyLong_*` (int ↔ immediate/BigInt), float/complex mirrors with `ob_fval`/`cval`, C-primary float/complex subtypes |
-| W11 containers | `tuple.rs`, `list.rs`, `dict.rs` (`dict::next_item`, `lookup_known_hash` exist), `set.rs`, `frozendict.rs` | 15 + 28 = 43 | concrete APIs, `GET_ITEM`/`SET_ITEM` calls, pins, live size, C-primary tuples |
-| W12 text & buffers | `unicode.rs`, `codecs.rs`, `bytes.rs`, `bytearray.rs`, `buffer.rs`, `memoryview.rs`, `capsule.rs` | 44 + 7 + 5 + 9 = 65 | zero-copy `PyUnicode_DATA`, UTF-8 cache, bytes in place, `Py_buffer` export/import leases, capsules |
-| W13 runtime services | `runtime.rs` (tstate/GIL stubs, `PyMutex`, `PyThread_*` locks, contextvars, `PyEval_*`, code/frame stubs, recursion, `Py_Version`, `PyOS_*`, `PyUnstable_Object_*`) | 16 + 6 + 9 = 31 | T1 single-thread implementations |
-| W14 headers/build/tests | `capi/include` + PATCHES + xtask `capi-sync`, `_sysconfigdata`, `sys.abi_info`, exports list + link flags, `capi/tests/*.c` harness, `tools/build_numpy.sh`, `_datetime` build | — | §2, §4, §5.4 |
+| mirror core | `mirror.rs`, `pins.rs`, `refcnt.rs`, `gc_hooks.rs`, `statics.rs` (singletons, small ints) | ~10 + every crossing | heads, table, `to_c`/`to_value`, `_Py_Dealloc`, report/sweep/service, drain list |
+| memory/alloc/GC API | `alloc.rs`, `mem.rs`, `tracemalloc.rs` | 28 (memory 12 + GC/alloc 16) | `PyObject_Malloc` RAW blocks, `PyObject_Init(Var)` kind by best base, `_PyObject_New*`, `PyObject_GC_*`, `PyType_GenericAlloc/New`, external-bytes accounting |
+| type objects | `types/ready.rs`, `types/spec.rs`, `types/flags.rs`, `types/builtin_statics.rs` | 18 | `PyType_Ready/FromSpec*/FromMetaclass`, static builtin and exception `PyTypeObject`s, `tp_flags`, type mirrors, `PyType_Modified` |
+| slot bridges | `types/slots_fwd.rs`, `types/slots_rev.rs`, `types/slotdefs.rs` (generated) | (dispatch for all) | wrappers C slot→dunder, CPython `slot_*` ports, dedicated const-generic bridges |
+| descriptors & callables | `descr.rs`, `cfunction.rs`, `call.rs` | ~12 | `PyMethodDef/GetSetDef/MemberDef` → x2 descriptors, `PyCFunction_New*`, `PyCMethod_New`, `PyMethod_New`, vectorcall both ways, `_Py_CheckFunctionResult` |
+| modules/import/dynload | `module.rs`, `dynload.rs`, `import.rs`, `sys.rs`; `builtins/stdlib/imp.rs` additions | 12 + `PyCapsule_Import` path | `create_dynamic/exec_dynamic`, single/multi-phase, PEP 793, module state, suffixes, rejecting loader |
+| errors | `errors.rs`, `exceptions.rs`, `warnings.rs` | 59 | indicator mapping, `PyExc_*` data, `PyErr_NewException`, traceback API |
+| args & formatting | `getargs.rs`, `buildvalue.rs`, `format.rs` (`FromFormat`, `PyOS_snprintf`) | 9 + variadic `Call*` | Rust ports with `VaList` |
+| object/abstract | `object.rs`, `abstract_.rs` (sequence, mapping, iter) | 49 + 22 | attribute, compare, hash, repr, `PyObject_Call*` (non-variadic), `PySequence_*`, `PyMapping_*`, `PyIter_*`, `PySlice_*` |
+| numbers | `number.rs`, `long.rs`, `float.rs`, `complex.rs`, `bool.rs` | 30 + 28 + 11 = 69 | `PyNumber_*`, `PyLong_*` (int ↔ immediate/BigInt), float/complex mirrors with `ob_fval`/`cval`, C-primary float/complex subtypes |
+| containers | `tuple.rs`, `list.rs`, `dict.rs` (`dict::next_item`, `lookup_known_hash` exist), `set.rs`, `frozendict.rs` | 15 + 28 = 43 | concrete APIs, `GET_ITEM`/`SET_ITEM` calls, pins, live size, C-primary tuples |
+| text & buffers | `unicode.rs`, `codecs.rs`, `bytes.rs`, `bytearray.rs`, `buffer.rs`, `memoryview.rs`, `capsule.rs` | 44 + 7 + 5 + 9 = 65 | zero-copy `PyUnicode_DATA`, UTF-8 cache, bytes in place, `Py_buffer` export/import leases, capsules |
+| runtime services | `runtime.rs` (tstate/GIL stubs, `PyMutex`, `PyThread_*` locks, contextvars, `PyEval_*`, code/frame stubs, recursion, `Py_Version`, `PyOS_*`, `PyUnstable_Object_*`) | 16 + 6 + 9 = 31 | T1 single-thread implementations |
+| headers/build/tests | `capi/include` + PATCHES + xtask `capi-sync`, `_sysconfigdata`, `sys.abi_info`, exports list + link flags, `capi/tests/*.c` harness, `tools/build_numpy.sh`, `_datetime` build | — | §2, §4, §5.4 |
 
-(W1–W2 and W3–W5 may merge if only 12 people: W1+W2, W4+W5.) Every file is owned by one
-engineer; the shared contract is `docs/contracts/capi.md` (Wave 0). Phase 12 additions after
+The shared contract is `docs/contracts/capi.md`. Additions for Cython and numpy after
 M2: Cython-driven private APIs (Cython limited mode list), numpy-specific behaviours (§1.7 list),
 datetime.
 
-### 5.3 Hooks outside `crates/capi` (orchestrator-owned edits) [I]
+### 5.3 Hooks outside `crates/capi` [I]
 
 - `crates/abi`: `ObjKind::CObject = 31` (+ `ALL`); nothing else.
 - `crates/gc`: none for v1; v2 fixpoint marking callback (§3.4/§3.8).
@@ -914,7 +914,7 @@ datetime.
 
 ### 5.4 Test strategy [I]
 
-- **Oracle C extensions** `capi/tests/*.c` (W14 harness, each owner adds cases): compiled twice
+- **Oracle C extensions** `capi/tests/*.c` (one harness, cases per area): compiled twice
   by xtask with the system `cc` — against `capi/include` with `-bundle -undefined
   dynamic_lookup` → `.x2-315-<ma>.so`, and against host CPython 3.15
   (`python3.15-config --includes`) → `.cpython-315-darwin.so` — then
@@ -945,18 +945,18 @@ datetime.
 
 | M | Content | Gate (measurable) |
 |---|---|---|
-| M1 | mirror core, alloc, types (static + spec), forward/reverse slots for number/sequence/mapping/repr/hash/iter, descriptors, errors, getargs/buildvalue, module init (single, multi, PEP 793), dynload, `_sysconfigdata`, exports | `capi/tests` suite (≥ 40 cases: function of each `METH_*`, a static and a heap type with slots, subclasses both ways, exceptions, capsule, module state) identical to CPython; green under `--gc-stress`/`--gc-verify`; `nm` export check; gates 0–10 unaffected (= Gate 11) |
+| M1 | mirror core, alloc, types (static + spec), forward/reverse slots for number/sequence/mapping/repr/hash/iter, descriptors, errors, getargs/buildvalue, module init (single, multi, PEP 793), dynload, `_sysconfigdata`, exports | `capi/tests` suite (≥ 40 cases: function of each `METH_*`, a static and a heap type with slots, subclasses both ways, exceptions, capsule, module state) identical to CPython; green under `--gc-stress`/`--gc-verify`; `nm` export check; gates 0–10 unaffected (= `cargo x gate 11`) |
 | M2 | Cython limited-mode needs (heap types from metaclass, module state, `PyCode`/traceback via Python API, vectorcall, `PyUnicode_*`), `PyCMethod`, `PyFrozenDict` | Cython hello-world + 10 Cython test modules match CPython; `numpy.random`'s `.pyx` files compile and import standalone |
 | M3 | numpy build (`tools/build_numpy.sh`), C float/complex/str/bytes subclasses, dual inheritance best-base rule, buffers, `PyTraceMalloc_Track` accounting, `_datetime` from CPython C, numpy accommodations of §1.7 | `import numpy` works; `tests/numpy/smoke.py` output identical to CPython 3.15 + PyPI wheel; no crash under `--gc-verify` on the smoke test |
-| M4 | numpy test subsets | `_core`, `lib`, `linalg`, `random`, `fft` run to completion; pass rate ≥ 99% on test_multiarray/test_umath/test_numeric/test_linalg/test_random (dq reached 99.99–100%); every failure explained in `docs/numpy-status.md` (= Gate 12) |
+| M4 | numpy test subsets | `_core`, `lib`, `linalg`, `random`, `fft` run to completion; pass rate ≥ 99% on test_multiarray/test_umath/test_numeric/test_linalg/test_random (dq reached 99.99–100%); every failure explained in `docs/numpy-status.md` (= `cargo x gate 12`) |
 | M5 | Tier B: stable-ABI completeness (`Misc/stable_abi.toml`), `abi3`/`abi3t` suffixes and `Py_mod_abi` check, opaque `PyObject` (`_Py_OPAQUE_PYOBJECT`) path, pip/venv with the `packaging.tags` patch | 13-wheel smoke suite (dq `tests/py/abi3/run.sh` list) identical to CPython; `_testlimitedcapi` subset |
 
 ---
 
 ## 6. Open risks [I]
 
-- `-Zexport-executable-symbols` under fat LTO is unverified (no builds allowed): W14's first
-  task is a 10-symbol `nm` spike; cdylib fallback (§3.13).
+- `-Zexport-executable-symbols` under fat LTO is unverified: the first
+  step is a 10-symbol `nm` spike; cdylib fallback (§3.13).
 - O(mirrors) root scan per collection; per-argument hash probe Value→`PyObject*` (cache via a
   header `aux` index only after an objects decision: `Instance` uses `aux`).
 - Slotdefs + reverse bridges are the largest piece (dq: 7,234 lines); share `slotdefs.rs`.

@@ -1,4 +1,4 @@
-//! The trace recorder (PLAN-2 phase 13, `docs/contracts/jit-ir.md` §3.5, ADR 0061): the core of
+//! The trace recorder (`docs/contracts/jit-ir.md` §3.5, ADR 0061): the core of
 //! LuaJIT's `lj_record.c` on x2's interpreter.
 //!
 //! **Hooks.** A hot loop's trip hands its anchor to [`TraceRecorder`] (the engine's
@@ -14,7 +14,7 @@
 //! runtime kind ([`Recorder::get`]); values the trace only moves are loaded unguarded as `val`
 //! ([`Recorder::get_val`]) and unboxed (guarded) when a typed use appears. Slots holding `True`,
 //! `False` or `None` read as the constants after a guard on the exact value. Inlined frames
-//! (Phase 14) get a base offset into the same slot space ([`Recorder::baseslot`]).
+//! get a base offset into the same slot space ([`Recorder::baseslot`]).
 //!
 //! **Snapshots.** Every guard of one bytecode instruction shares one snapshot of the state
 //! before the instruction (taken lazily at the first guard, LuaJIT's `needsnap`): the slots the

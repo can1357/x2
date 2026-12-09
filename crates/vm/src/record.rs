@@ -1,4 +1,4 @@
-//! The trace recorder (PLAN.md §2.10 item 8, Phase 9; docs/contracts/jit.md §5).
+//! The trace recorder (docs/contracts/jit.md §5).
 //!
 //! Under `--record`, the first trip of a loop's hot counter installs the recording dispatch state
 //! for this thread (`dispatch::RECORDING`, or the `match` driver's record mode), which logs

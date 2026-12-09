@@ -2,7 +2,7 @@
 
 ## Context
 
-PLAN.md §2 describes the interpreter core but not how CPython's C extension modules
+x2's design covers the interpreter core but not how CPython's C extension modules
 (`_io`, `_sre`, `_collections`, `_weakref`, `math`, …) are provided. CPython builds them as
 extension modules, most of them multi-phase (PEP 489): each import of a fresh module
 object runs `Py_mod_exec` and, for modules with heap types, creates a new set of type objects

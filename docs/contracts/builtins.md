@@ -1,10 +1,10 @@
 # Native builtins and standard library integration
 
-Covers PLAN.md §2.9: native builtins and standard library integration.
+Covers native builtins and standard library integration.
 
 Crates that must obey this contract: `builtins`, `vm`, `objects`.
 
-Supporting research: `reports/06-calls-control.md` §3–4; `reports/03-tables-dicts.md` §3–4; `reports/00-synthesis.md`. PLAN.md wins wherever research disagrees.
+Supporting research: `reports/06-calls-control.md` §3–4; `reports/03-tables-dicts.md` §3–4; `reports/00-synthesis.md`. This contract wins wherever research disagrees.
 
 - Native functions receive `(th, args: *const Value, nargs, kwnames)` pointing into the caller's stack window and return a `Value` or `Value::ERR`.
 - Dunder dispatch goes through per-type slot tables filled at class creation and refreshed on type mutation.
@@ -478,7 +478,7 @@ The sources define Python versions of what their native modules then replace (`p
 `reduce`, `OrderedDict`, every `operator` function, ...); the ports do not make them, and
 the names keep the source's namespace positions. `tests/stdlib_functools_collections_port.rs`
 compares one report of the five modules with and without the ports.
-Ports (roadmap "Phase 3"):
+Ports (roadmap "P3 — Ports"):
 
 - `threading` (`stdlib/threading.rs`, members `stdlib/threading/members.py`): every function
   and class is the upstream source, precompiled. `Condition`, `Semaphore`, `BoundedSemaphore`
