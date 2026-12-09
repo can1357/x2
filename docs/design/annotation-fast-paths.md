@@ -19,7 +19,7 @@ If that pays, extend the same machinery to immediate `int` expressions with over
 
 ## Measured (2026-11-18, w37-linux, x86-64, instructions retired)
 
-`lerp` above called 2,000,000 times from a Python loop (`target/scratch/Baseline4/ann/`),
+`lerp` above called 2,000,000 times from a Python loop,
 against the same program with the body reduced to `return a` (`noarith`) and with the call
 removed (`nocall`):
 

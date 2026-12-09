@@ -32,4 +32,4 @@ header.
 - A loop whose type changes once and then stays (an accumulator that turned `float` in the
   recorded iteration) still records 4 extra iterations before keeping the plain trace; the
   next recording starts from the stable type.
-- Measured on `target/scratch/RecAsync/unstable.py`.
+- Measured on an `int`/`float`-alternating loop.

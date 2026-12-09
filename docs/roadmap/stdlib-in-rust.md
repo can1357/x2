@@ -353,8 +353,8 @@ class, where the cache proves no override, can be a leaf.
      `cargo x micro --fast --metric=cpu`), the `.js` counterparts for the JavaScript tables,
      `corpus/tools/micro.py` if a row needs a fresh process per run.
    - Accept: the rows reproduce the tables above within 15%.
-3. **A versioned runner for CPython's suite.** The sweep's harness lived in `target/scratch/`
-   and was lost with `target/`.
+3. **A versioned runner for CPython's suite.** The sweep's harness was never committed and was
+   lost.
    - Files: `corpus/tools/cpython_suite.py`, `xtask/src/main.rs` (`cargo x cpython-suite
      test_re test_io …`), `corpus/cpython_suite/<module>.remainder`.
    - Design: fetch `Lib/test` at the pin through `corpus_cache`; run each module under the

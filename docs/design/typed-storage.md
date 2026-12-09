@@ -2,8 +2,7 @@
 
 Study for "typed storage: lists of ints or floats without boxes, instance
 slots holding unboxed floats, so numeric traces load and store machine values". Decision in
-ADR 0080. Measurements: release build `target/x2-1912` (arm64, M-series), 2026-11-17; raw
-data, scripts and disassembly in `target/scratch/TypedStore/`.
+ADR 0080. Measurements: release build `target/x2-1912` (arm64, M-series), 2026-11-17.
 
 ## 1. What a list element and an attribute cost today
 
@@ -31,7 +30,7 @@ and the `UNBOUND` test are independent of typing.
 
 ### What the guard costs on this core
 
-`target/scratch/TypedStore/guard.c`: the same loops in C over `double` vs NaN-boxed `u64`
+The same loops in C over `double` vs NaN-boxed `u64`
 with x2's exact guard sequence, bounds check in both, no vectorisation.
 
 | loop | raw | NaN-boxed + guard |

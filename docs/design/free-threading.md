@@ -277,7 +277,7 @@ x2`. Evidence: an `abi3t` PEP 793 module built with the oracle's headers
 
 ### 6.3 GIL hold time
 
-Found by running each workload of `target/scratch/FreeThread/ftwork.py` (one task = a few
+Found by running each workload (one task = a few
 hundred ms of one kind of work) four times serially and on four threads, on CPython 3.15.2 and
 x2, and sampling the workloads that scaled on CPython but not on x2 with `perf`:
 
@@ -301,7 +301,7 @@ x2, and sampling the workloads that scaled on CPython but not on x2 with `perf`:
 ## 7. Measurements
 
 Linux x86-64 build box (Xeon w9-3495X, shared with other jobs), `x2-w37-linux` before stage 0,
-four tasks, best of 2, `target/scratch/FreeThread/scale.py`:
+four tasks, best of 2:
 
 | Workload | CPython serial / 4 threads / speed-up | x2 serial / 4 threads / speed-up |
 |---|---|---|
@@ -316,7 +316,7 @@ four tasks, best of 2, `target/scratch/FreeThread/scale.py`:
 | `regex`, `json_dumps`, `sort` | ×1.02, ×0.78, ×0.92 | ×1.30, ×0.72, ×0.95 |
 
 `→ w39` is `x2-w39-linux`, the first build with stage 0. `FileIO.readall` of a 1 MiB file
-(`target/scratch/FreeThread/io_parts.py`, 200 reads): 0.073 → 0.057 s serial, four threads
+(200 reads): 0.073 → 0.057 s serial, four threads
 ×1.0 → ×1.3; CPython 0.016 s and ×2.8, the rest being x2's fresh pages per large result (§8).
 No interpreter, call, attribute or allocation path changed, so the single-threaded kernels are
 unaffected; `os.urandom(1 MiB)` itself got 44% faster (one system call instead of 4096).

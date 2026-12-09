@@ -352,8 +352,8 @@ impl WaitWord {
 Linux: `futex(FUTEX_WAIT_PRIVATE / FUTEX_WAKE_PRIVATE)`; macOS: `__ulock_wait`/`__ulock_wake`
 (`UL_COMPARE_AND_WAIT | ULF_NO_ERRNO`, the primitive behind libc++'s `atomic::wait` and Rust's own
 fallback). Both return `EINTR` when a signal handler ran on the waiting thread, and the wake is a
-single system call, so the C signal handler may call it. Measured on this machine
-(`target/scratch/Threads/ulock.c`): `-EINTR` 0.20 s into a wait when `SIGALRM` fires on the waiter,
+single system call, so the C signal handler may call it. Measured on this machine:
+`-EINTR` 0.20 s into a wait when `SIGALRM` fires on the waiter,
 `-ETIMEDOUT` at the deadline, `0` when another thread wakes it, `0` when a signal handler running on a
 different thread wakes it; a word on a never-touched zero page gives `-EFAULT` at once, so `wait`
 treats `EFAULT` (and any other error) as a spurious wake-up and the caller's loop re-checks the word. Every blocking wait of x2's own primitives (locks, joins,
@@ -639,7 +639,7 @@ updates or per-thread execution copies (TODO §1 "Code mutation", FT).
   delivered to the main thread itself interrupts the wait with `EINTR`. The main thread then re-takes
   the GIL (asking for it after one interval), runs the handlers, and raises or retries (R4). Oracle:
   `lock.acquire()`, `join()`, `Event.wait()`, `time.sleep()` are interrupted within the signal latency,
-  also while another thread spins (`target/scratch/Threads/handover.md`).
+  also while another thread spins.
 - A non-main holder whose poll sees `POLL_SIGNAL` clears it and, when the main thread waits for the
   GIL, drops it forced; the main thread's switch-in sets `POLL_SIGNAL` again while signals are pending.
 - No lost wake (SmallFix2, Nov 18): `VmThread::park` reads its wait word before the signal checks and
@@ -878,8 +878,7 @@ ThreadHead`/`PyThreadState_Next` walk the registry.
   dumps every registered thread (`OWNER_THREADS`, newest first as CPython; "Current thread" by
   `pthread_self`, none for the watchdog; `all_threads=False` dumps the calling thread's stack).
   Corpus `t4/threading/threading_current_frames.py`. The settrace/monitoring split is not done:
-  `trace.rs`/`monitoring.rs` belong to another session; the design and the minimal diff are in
-  `target/scratch/ThreadsSig/trace-split.md`, the oracle test parked as
+  `trace.rs`/`monitoring.rs` belong to another session; the oracle test is parked as
   `corpus/pending/threads/threading_trace_all.py`.
 
 ## 15. Free-threading: what stays open

@@ -1,15 +1,15 @@
 # jitfuzz finding j-x2-w9-x64-107240468051911-gcstress: jit exc [exc:TypeError:unsupported operand type(s) for %: 'NoneType' and 'int'@siter] under x2 --gc-stress --jit=on --jit-hotloop=3
 # binary target/frozen/w9-x64/x2-w9-x64; program seed 107240468051911 (`jitfuzz.py --gen 107240468051911` prints the original); reproduced 3/3 after minimising, now [exc:TypeError:can only concatenate str (not "NoneType") to str@?]; original under x2 --gc-stress --jit=off: 0/5 differ
-# replay: env -i PATH=/usr/bin:/bin HOME=$HOME PYTHONHASHSEED=0 PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 arch -x86_64 target/frozen/w9-x64/x2-w9-x64 --gc-stress --jit=on --jit-hotloop=3 target/scratch/Fuzz/findings/j-x2-w9-x64-107240468051911-gcstress.py </dev/null >/tmp/jf.out 2>/tmp/jf.err
-# oracle: env -i PATH=/usr/bin:/bin HOME=$HOME PYTHONHASHSEED=0 PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 /opt/homebrew/opt/python@3.15/bin/python3.15 target/scratch/Fuzz/findings/j-x2-w9-x64-107240468051911-gcstress.py
+# replay: env -i PATH=/usr/bin:/bin HOME=$HOME PYTHONHASHSEED=0 PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 arch -x86_64 target/frozen/w9-x64/x2-w9-x64 --gc-stress --jit=on --jit-hotloop=3 crates/cli/tests/data/stale_pc_rows.py </dev/null >/tmp/jf.out 2>/tmp/jf.err
+# oracle: env -i PATH=/usr/bin:/bin HOME=$HOME PYTHONHASHSEED=0 PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 /opt/homebrew/opt/python@3.15/bin/python3.15 crates/cli/tests/data/stale_pc_rows.py
 # --- x2 --jit=off stdout (exit 0) ---
 # --- x2 --gc-stress --jit=on --jit-hotloop=3 stdout (exit 1) ---
 # --- its stderr (tail) ---
 #   Traceback (most recent call last):
-#     File "target/scratch/Fuzz/work/85768/final-697.py", line 66, in <module>
+#     File "final-697.py", line 66, in <module>
 #       _cp('siter4', siter4())
 #                     ~~~~~~^^
-#     File "target/scratch/Fuzz/work/85768/final-697.py", line 65, in siter4
+#     File "final-697.py", line 65, in siter4
 #       out += ch
 #   TypeError: can only concatenate str (not "NoneType") to str
 def _r(v, d=0):

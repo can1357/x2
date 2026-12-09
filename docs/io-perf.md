@@ -2,26 +2,21 @@
 
 Where x2 stands against CPython 3.15.2 on byte-oriented work (bytes, bytearray, memoryview,
 `io`, codecs, compression, hashing, zipfile, serialisation), what was fixed on Nov 18 and why
-the rest is still slower. Owner of the measurements: IoPerf (`target/scratch/IoPerf/handover.md`),
-second pass IoPerf2 (`target/scratch/IoPerf2/`, per-call tools there).
+the rest is still slower.
 
 ## How it was measured
 
-Suite: `target/scratch/IoPerf/m/*.py`, 11 micros of about 0.3–2 s each under CPython, at
-most 64 MB of data (`target/scratch/IoPerf/setup.py`). Each prints a checksum, compared with
-CPython's (no micro prints a different one), and per-section times on stderr.
-`target/scratch/IoPerf/run.py -n N -s label=BIN,flags… -- micro…` runs them on the Linux
-x86-64 build box: wall time is the best of N runs, instructions are `instructions:u`, peak
-RSS is `/usr/bin/time` `%M`.
-Two runs at once on the shared data directory corrupt each other's `fileio.bin` (one shows up
-as `WRONG`): give each run its own copy with `IOPERF_DATA=/tmp/<name>`.
+Suite: 11 micros of about 0.3–2 s each under CPython, at most 64 MB of data. Each prints a
+checksum, compared with CPython's (no micro prints a different one), and per-section times on
+stderr. They run on the Linux x86-64 build box: wall time is the best of N runs, instructions
+are `instructions:u`, peak RSS is `/usr/bin/time` `%M`.
 
 ## Second pass: every micro at or below ×1.5 in instructions (w49 → w62-linux)
 
 `--jit=off --baseline=off` unless named; instructions × CPython (`instructions:u`, the steady
 figure) and wall × CPython (best of 3, box load 70–100: ±0.3 between runs); w62-linux (frozen
 07:22, the candidate pair's Linux build); w59 (07:02) for comparison. User and kernel cycles:
-`target/scratch/IoPerf2/ukcyc.sh` (`perf stat` `cycles:u`/`cycles:k`/`page-faults`, best of 3).
+`perf stat` `cycles:u`/`cycles:k`/`page-faults`, best of 3.
 
 | micro | instructions w49 → w59 → w62 | wall w49 → w62 | defaults w62 instr / wall | user cycles × CPython, w62 | page faults CPython → x2, w62 | peak RSS MB CPython / w29 / w59 / w62 |
 |---|---|---|---|---|---|---|
@@ -37,9 +32,8 @@ figure) and wall × CPython (best of 3, box load 70–100: ±0.3 between runs); 
 | zipf | ×0.65 → 0.69 → 0.64 | ×0.96 → 0.86 | ×0.65 / ×0.88 | ×0.73 | 2.8k → 19.4k | 51 / 149 / 74 / 106 |
 | mmapf | ×1.49 → 0.74 → 0.71 | ×1.27 → 0.76 | ×0.72 / ×0.74 | ×0.68 | 1.6k → 3.9k | 27 / 66 / 41 / 64 |
 
-(w49 column: `target/scratch/IoPerf2/base49.txt`; the bytes_search, serial, compress, zipf and
-mmapf "w49" entries are w48's, from the table below; w29 RSS from the first-pass table.) Per call, instructions against CPython's
-for the same call (`percall.sh`, case minus the empty loop), w49 → w59-era builds: `f.read(16)`
+(w49 column: the bytes_search, serial, compress, zipf and mmapf "w49" entries are w48's, from the table below; w29 RSS from the first-pass table.) Per call, instructions against CPython's
+for the same call (case minus the empty loop), w49 → w59-era builds: `f.read(16)`
 1350 → 634 (CPython 501), `f.readline()` 1123 → 697 (464), `f.readinto(1 KiB)` 6338 → 576
 (393), `f.write(1 KiB)` 5973 → 613 (397), `bio.read(16)` 761 → 643 (465), `bio.readline()` 839
 → 650 (434), `struct.pack('<IHQ', …)` 1904 → 1221 (1045), `struct.unpack` 2249 → 1105 (854),

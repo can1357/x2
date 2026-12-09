@@ -47,15 +47,15 @@ measured or tested something else.
   interpreter; instructions with the defaults equal `--jit=on --baseline=off` within 0.3 % on
   every kernel.
 - CPython's own test modules (all 420 in the sweep lists)
-  under the defaults against `--jit=off --baseline=off` (`target/scratch/Defaults/tiersweep.py`)
+  under the defaults against `--jit=off --baseline=off`
   found tier bugs the corpus and the fuzzer missed: function `==` folded to its recorded outcome
   in traces (test_inspect), wrong codec stream output, doubled mailbox writes, pickle failures
-  (tier) and repeated email header text (JIT); all fixed, and w62-linux shows no real difference
-  (`target/scratch/Defaults/sweep-w62-linux.txt`). The sweep reruns on every candidate build.
+  (tier) and repeated email header text (JIT); all fixed, and w62-linux shows no real difference.
+  The sweep reruns on every candidate build.
 - Final pair: Linux w82-linux (pinned `target/frozen/keep-w82-linux`) with its same-tree twin
   w88-linux (`keep-w88-linux`), and arm64 x2-w48, after the Nov 18 JIT root fixes (call links,
   exits and side-trace heads) and the macOS scratch-allocator fix (x2-w47 is not citable). The
-  420-module sweep on w82 shows no real difference (`target/scratch/Defaults/sweep-w82-linux.txt`);
+  420-module sweep on w82 shows no real difference;
   `tools/envscan.py` has no failing run with the defaults, the interpreter,
   `--jit=on --baseline=off --gc-verify`, or the defaults with `--gc-verify` (w82, w88, x2-w48).
   Corpus: w88 2102/2104 in eleven modes and 2103/2105 with `--mode=jit --gc-verify`, no

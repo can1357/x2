@@ -70,8 +70,7 @@ already observed by C or ctypes. Qualification requires stock-capable backing at
 before the first raw-pointer exposure, including native ctypes and buffer exports, or
 a single physical layout from allocation. Construction writes, the trailing NUL, existing
 leases and JIT data loads must follow that authority. No bytes mirror change was applied.
-The Linux drivers and TUs for bytes and longs are in
-`target/scratch/compat-verification/abi-invariants`; these are isolated probes with
+The Linux drivers and TUs for bytes and longs are isolated probes with
 test-only names, not retagged wheels.
 
 ### Tuple: ownership before the hash slot
@@ -91,8 +90,7 @@ on x2. After Python hashed the tuple, the C cache matched only on CPython. The i
 publication or lifetime cases safe. A cutover must retain backing across **borrowed**
 publication and return, preserve the GC's separately known hidden struct-sequence
 extent, and update the cache only after successful hashing, without eager callbacks.
-Probe sources and drivers: `target/scratch/compat-qualification-Ky6lrj/payload-probes`
-on the box. The source-build optimization in ADR 0125 is still active.
+The source-build optimization in ADR 0125 is still active.
 
 ## Loader, pip and platforms
 

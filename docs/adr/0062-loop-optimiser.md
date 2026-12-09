@@ -59,7 +59,7 @@ and `PHI`s. x2 differs from LuaJIT in four relevant ways:
   repeat with a period of up to 5 gets one `LOOP` over the period. It stops early when an extra
   iteration ends with the same header types as the previous one (a type that changed once
   cannot converge). Side, entry and stitch traces are unchanged.
-- **Measured** (instructions retired, `X2_CODE_CACHE=0`, `target/scratch/RecAsync/`): an
+- **Measured** (instructions retired, `X2_CODE_CACHE=0`): an
   `int`/`float`-alternating loop (`unstable.py`) 448 M (w11, a one-iteration trace retired as
   "shorter than entering costs") → 221 M (w13/w14, `LOOP` over two iterations; 432 M with the
   JIT off); aborts 1 → 0. No `bench/` kernel has a type-unstable root loop; on w14 the only

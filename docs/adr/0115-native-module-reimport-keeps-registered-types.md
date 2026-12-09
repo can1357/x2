@@ -8,8 +8,8 @@ the natives recognise their objects by registered type (`_thread`'s `reentrant` 
 `is_subtype(type_of(lock), registered(RLOCK_TYPE))`; itertools, `_io`, `_collections`,
 `_functools`, … do the same). Objects made before the re-import silently changed kind: every
 `RLock` held by `logging` or `threading` became a plain lock, and `logging.shutdown` at exit
-deadlocked on its handler lock (`target/scratch/RecAsync/aio/reimp.py`, which deletes every
-module `import asyncio` added and imports it again).
+deadlocked on its handler lock (a script that deletes every module `import asyncio` added and
+imports it again).
 
 CPython's multi-phase modules give a fresh module object with fresh module state; their heap
 types are new too, and each object finds its module state through its own type, so old

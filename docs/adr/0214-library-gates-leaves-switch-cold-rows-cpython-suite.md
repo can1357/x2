@@ -7,7 +7,7 @@ docs/roadmap/stdlib-in-rust.md moves the common case of library functions into R
 starts (P0): a way to run the library without its leaves, so the reference code stays tested and
 outputs can be compared; micro rows for library operations and for cold imports, since the
 plan's numbers came from throwaway scripts; and CPython's `Lib/test` run against the oracle, whose
-previous harness lived in `target/scratch/` and was lost.
+previous harness was never committed and was lost.
 
 `cargo x micro` runs every row in a persistent worker that imports `json`, `multiprocessing`,
 `resource` and their dependencies before any program, so an `import` row measured there is

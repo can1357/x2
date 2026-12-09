@@ -9,7 +9,7 @@ state an interpreter owns in x2, how CPython 3.15's `_interpreters`, `_interpque
 runtime (full inventory, §4), the cross-interpreter data rules (§6), and the batches (§9).
 
 Citations are `path:line` as of Nov 17 22:00. Every CPython behaviour quoted was measured on the
-oracle (3.15.2, probes under `target/scratch/Interp/p*.py`) or read in CPython 3.15.2's
+oracle (3.15.2) or read in CPython 3.15.2's
 `Modules/_interpretersmodule.c`, `Modules/_interpqueuesmodule.c`, `Python/crossinterp.c`.
 
 ## 1. Decision in one paragraph

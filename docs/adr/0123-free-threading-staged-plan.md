@@ -40,7 +40,7 @@ single-threaded interpreter by default.
   `Python/critical_section.c`, `Python/initconfig.c` (`config_read_gil`),
   `Objects/moduleobject.c` (`md_requires_gil` only under `Py_GIL_DISABLED`).
 - An `abi3t` PEP 793 module compiled with the oracle's headers gives the oracle's output on
-  x2-w33 (`target/scratch/FreeThread/abi3t/`).
+  x2-w33.
 - C tests (`capi/tools/test.py`, x2-w41-linux, default/jit/gc-stress): `t_ft_locks` (a
   `PyMutex` held across a GIL release by four contending threads, the critical-section macros and
   functions, `Py_mod_gil`) and `abi3/t_stable_abi3t` give the oracle's output.

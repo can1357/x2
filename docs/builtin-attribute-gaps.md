@@ -55,8 +55,7 @@ Recorded deviation: `code._varname_from_oparg` is a getter that raises
 
 ## Attributes only in CPython (type.attr)
 
-Why each remaining entry differs (re-measure with `target/scratch/LangGaps/gaps.py` style
-`vars(type)` dumps on both interpreters):
+Why each remaining entry differs (re-measure with `vars(type)` dumps on both interpreters):
 
 - `__sizeof__` (async_generator, bytearray, code, coroutine, frame, generator, type): x2
   objects have no CPython memory layout; `object.__sizeof__` reports x2's header size.
