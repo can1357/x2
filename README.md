@@ -120,6 +120,7 @@ See [`corpus/README.md`](corpus/README.md) and [`bench/README.md`](bench/README.
 
 ## Documentation
 
+- [`TODO.md`](TODO.md): performance priorities, independent work items and acceptance checks.
 - [`docs/contracts/`](docs/contracts): each subsystem's interfaces and invariants.
 - [`docs/adr/`](docs/adr): architecture decision records.
 - [`docs/design/`](docs/design) and [`docs/roadmap/`](docs/roadmap): design notes and plans.
