@@ -1338,7 +1338,7 @@ fn hoist_min_abc_lengths(
     loopmap: &[SnapEntry],
 ) -> Result<Vec<(IrRef, AbcCoalesce)>, LoopError> {
     let pre = || (IrRef::FIRST.0..invar.0).map(IrRef);
-    let has_call = pre().any(|r| matches!(buf.op(r), IrOp::CALLG | IrOp::CALLS | IrOp::CALLN));
+    let has_call = pre().any(|r| matches!(buf.op(r), IrOp::CALLG | IrOp::CALLS | IrOp::CALLN | IrOp::CALLA));
     if has_call {
         return Ok(Vec::new());
     }
@@ -1432,11 +1432,27 @@ fn pre_roll_invariant(
         return false;
     }
     let ins = buf.ins(r);
-    match ins.op() {
-        IrOp::SLOAD => !loopmap
+    if ins.op() != IrOp::SLOAD
+        && loopmap
             .iter()
-            .any(|e| !e.is_frame() && e.slot() == u32::from(ins.op1) && e.value() != r),
-        IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => {
+            .any(|e| !e.is_frame() && !e.is_store() && e.value() == r)
+    {
+        return false;
+    }
+    match ins.op() {
+        IrOp::SLOAD => !loopmap.iter().any(|e| {
+            !e.is_frame()
+                && !e.is_store()
+                && e.slot() == u32::from(ins.op1)
+                && e.value() != r
+        }),
+        IrOp::XLOAD => {
+            let readonly = ins.op2 & crate::ir::ops::XLOAD_READONLY != 0;
+            (!has_side_alias || readonly)
+                && (readonly || !(IrRef::FIRST.0..invar.0).any(|i| buf.op(IrRef(i)) == IrOp::XSTORE))
+                && pre_roll_invariant(buf, invar, loopmap, has_side_alias, ins.ref1(), depth - 1)
+        }
+        IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD => {
             !has_side_alias
                 && pre_roll_invariant(buf, invar, loopmap, has_side_alias, ins.ref1(), depth - 1)
         }
@@ -1476,7 +1492,7 @@ fn hoist_ptr_bases(
     loopmap: &[SnapEntry],
 ) -> Result<HoistedPtrs, LoopError> {
     let pre = || (IrRef::FIRST.0..invar.0).map(IrRef);
-    let has_call = pre().any(|r| matches!(buf.op(r), IrOp::CALLG | IrOp::CALLS | IrOp::CALLN));
+    let has_call = pre().any(|r| matches!(buf.op(r), IrOp::CALLG | IrOp::CALLS | IrOp::CALLN | IrOp::CALLA));
     if has_call {
         return Ok(Vec::new());
     }
@@ -1611,6 +1627,18 @@ fn preheader_wide_counters(
     counters: &[Induction],
 ) -> Result<(), LoopError> {
     let mode = conv_mode(IrType::INT, IrType::I64);
+    let has_side_alias = (IrRef::FIRST.0..invar.0).any(|raw| {
+        matches!(
+            buf.op(IrRef(raw)),
+            IrOp::FSTORE
+                | IrOp::ASTORE
+                | IrOp::ISTORE
+                | IrOp::CALLG
+                | IrOp::CALLS
+                | IrOp::CALLN
+                | IrOp::CALLA
+        )
+    });
     let mut done: Vec<IrRef> = Vec::new();
     // Collect `(first, last, step, opt_limit)` from both `bound_counters` and any simple
     // loop-carried `int` counter in `loopmap` (`last = ADD/ADDOV(first, KINT(step))`, e.g.
@@ -1687,6 +1715,7 @@ fn preheader_wide_counters(
             && limit >= IrRef::FIRST
             && limit < invar
             && buf.ty(limit).base() == IrType::INT
+            && pre_roll_invariant(buf, invar, loopmap, has_side_alias, limit, 4)
             && !(buf.op(limit) == IrOp::CONV
                 && buf.ins(limit).op2 == conv_mode(IrType::I64, IrType::INT))
         {
