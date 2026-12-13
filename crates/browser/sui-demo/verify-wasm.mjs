@@ -119,7 +119,7 @@ const host = await createUiHost({ moduleUrl });
 const init = await host.init();
 const dom = new MockDom(init.root);
 
-for (const name of ['status_pill.sui', 'kanban.sui', 'ts_counter.sui', 'app.tsx']) {
+for (const name of ['status_pill.sui', 'kanban.sui', 'ts_kanban.sui', 'py_counter.sui', 'ts_counter.sui', 'app.tsx']) {
   const src = readFileSync(join(here, 'components', name), 'utf8');
   await host.writeFile(`/app/${name}`, src);
 }
@@ -157,11 +157,38 @@ for (let i = 0; i < 3; i++) {
 const afterText = dom.root.textContent();
 assert.ok(afterText.includes('Cursor: 3'), 'Cursor should increment to 3');
 assert.equal(Number(afterText.match(/evals:\s*(\d+)/)[1]), evalsBefore, 'visible_todo() must NOT recompute when cursor changes!');
-console.log('[3/5] Verified auto-memo skip in Python .sui inside WASM (3 cursor clicks, 0 extra filter evals)');
+console.log('[3/6] Verified auto-memo skip in Python .sui inside WASM (3 cursor clicks, 0 extra filter evals)');
 
-// 4. Switch to Tab 2 (TypeScript `<script lang="ts">` `.sui`), increment, and test Tier 1 / Tier 2 / ErrorPreserved hot reload!
+// 3b. Test Python `.sui` (`kanban.sui`) live tiered hot reload (Tier 1 StyleOnly, Tier 2 Template, Tier 3 Script, ErrorPreserved) preserving live cursor=3 & moved card!
+const kbSrc = readFileSync(join(here, 'components/kanban.sui'), 'utf8');
+const kbStyle = await host.reloadSui('/app/kanban.sui', kbSrc.replace('#a5b4fc', '#f472b6'));
+assert.equal(kbStyle.tier, 'style_only');
+dom.apply(kbStyle.ops);
+assert.ok(dom.root.textContent().includes('Cursor: 3'), 'Python .sui Tier 1 style reload preserves cursor=3');
+
+const kbTpl = await host.reloadSui('/app/kanban.sui', kbSrc.replace('#a5b4fc', '#f472b6').replace('Todo ({len(todo)})', 'Live Python Todo ({len(todo)})'));
+assert.equal(kbTpl.tier, 'template');
+dom.apply(kbTpl.ops);
+assert.ok(dom.root.textContent().includes('Live Python Todo (2)'), 'Python .sui Tier 2 template reload preserves moved card count!');
+
+const kbScript = await host.reloadSui('/app/kanban.sui', kbSrc.replace('#a5b4fc', '#f472b6').replace('Todo ({len(todo)})', 'Live Python Todo ({len(todo)})').replace('cursor += 1', 'cursor += 10').replace('@shortcut("mod+k"', '@shortcut("mod+x"'));
+assert.equal(kbScript.tier, 'script');
+dom.apply(kbScript.ops);
+const cursorBtn2 = dom.root.findAll((n) => n.kind === 'el' && n.value === 'button' && n.textContent().includes('Cursor:'))[0];
+dom.apply((await host.dispatchEvent(cursorBtn2.id, 'click')).ops);
+assert.ok(dom.root.textContent().includes('Cursor: 13'), 'Python .sui Tier 3 script reload updates bump_cursor (+= 10) while keeping live cursor=3 -> 13!');
+// Verify old shortcut mod+k is cleared and new shortcut mod+x fires!
+const cardsBeforeShortcut = dom.root.findAll((n) => n.kind === 'el' && n.value === 'article').length;
+dom.apply((await host.dispatchShortcut('mod+k')).ops);
+assert.equal(dom.root.findAll((n) => n.kind === 'el' && n.value === 'article').length, cardsBeforeShortcut, 'Old shortcut mod+k must no longer fire after reload!');
+dom.apply((await host.dispatchShortcut('mod+x')).ops);
+assert.equal(dom.root.findAll((n) => n.kind === 'el' && n.value === 'article').length, cardsBeforeShortcut + 1, 'New shortcut mod+x must fire after reload!');
+console.log('[4/6] Verified Python .sui (kanban.sui) Tier 1/2/3 lossless hot reload + @shortcut rebinding (mod+k -> mod+x)!');
+
+// 5. Switch to Tab 2 (TypeScript `<script lang="ts">` `.sui`), increment, and test HTML entity decoding + Tier 1 / Tier 2 / ErrorPreserved hot reload!
 const tab2Btn = dom.root.findAll((n) => n.kind === 'el' && n.value === 'button' && n.textContent().includes('2. TypeScript'))[0];
 dom.apply((await host.dispatchEvent(tab2Btn.id, 'click')).ops);
+assert.ok(dom.root.textContent().includes('<script lang="ts">'), 'HTML entities (&lt;/&gt;) in .sui text must be decoded!');
 assert.ok(dom.root.textContent().includes('Value: 1'), 'TS .sui counter should start at 1');
 const plusBtn = dom.root.findAll((n) => n.kind === 'el' && n.value === 'button' && n.textContent().trim() === '+1')[0];
 dom.apply((await host.dispatchEvent(plusBtn.id, 'click')).ops);
@@ -203,6 +230,52 @@ const lisAfter = dom.root.findAll((n) => n.kind === 'el' && n.value === 'li');
 assert.equal(lisAfter[lisAfter.length - 1], firstLiBefore, 'Exact same <li> node moved to end');
 
 const stats = await host.inspect();
-console.log('[5/5] Verified React .tsx hooks, Context, LIS reverse (0 creates), and nested .sui pills in WASM');
+console.log('[5/7] Verified React .tsx hooks, Context, LIS reverse (0 creates), and nested .sui pills in WASM');
+
+// 6. Test standalone TS Kanban (`ts_kanban.sui`): mount, cross-parent Move (0 creates!), Cursor auto-memo skip, Add Card, hot reload!
+const tsKbDom = new MockDom(init.root);
+const tsKbSrc = readFileSync(join(here, 'components/ts_kanban.sui'), 'utf8');
+const tsKbMount = await host.mountSui('/app/ts_kanban.sui', tsKbSrc);
+tsKbDom.apply(tsKbMount.ops);
+const tsArticles = tsKbDom.root.findAll((n) => n.kind === 'el' && n.value === 'article');
+assert.equal(tsArticles.length, 5, 'TS Kanban should start with 5 cards');
+const tsMovedCard = tsArticles[0];
+const tsMoveBtn = tsKbDom.root.findAll((n) => n.kind === 'el' && n.value === 'button' && n.textContent().includes('Move'))[0];
+const tsMoveStats = tsKbDom.apply((await host.dispatchEvent(tsMoveBtn.id, 'click')).ops);
+assert.equal(tsMoveStats.creates, 0, 'TS Kanban cross-parent move must create 0 new DOM nodes!');
+assert.ok(tsMoveStats.moves >= 1, 'TS Kanban card must move between columns');
+const tsSections = tsKbDom.root.findAll((n) => n.kind === 'el' && n.value === 'section');
+assert.ok(tsSections[1].children.includes(tsMovedCard), 'Exact same TS card node must now be in In Progress column');
+
+const tsCursorBtn = tsKbDom.root.findAll((n) => n.kind === 'el' && n.value === 'button' && n.textContent().includes('Cursor:'))[0];
+const tsEvalsBefore = Number(tsKbDom.root.textContent().match(/evals:\s*(\d+)/)[1]);
+for (let i = 0; i < 3; i++) {
+  tsKbDom.apply((await host.dispatchEvent(tsCursorBtn.id, 'click')).ops);
+}
+assert.ok(tsKbDom.root.textContent().includes('Cursor: 3'), 'TS Kanban cursor should increment to 3');
+assert.equal(Number(tsKbDom.root.textContent().match(/evals:\s*(\d+)/)[1]), tsEvalsBefore, 'TS visibleTodo() must NOT recompute on cursor clicks!');
+console.log('[6/7] Verified TS .sui Kanban (ts_kanban.sui): 0-create key-scope move + auto-memo skip!');
+
+// 7. Test standalone Python Counter (`py_counter.sui`): mount, click +1, @shortcut mod+k -> mod+x reload!
+const pyCntDom = new MockDom(init.root);
+const pyCntSrc = readFileSync(join(here, 'components/py_counter.sui'), 'utf8');
+const pyCntMount = await host.mountSui('/app/py_counter.sui', pyCntSrc);
+pyCntDom.apply(pyCntMount.ops);
+assert.ok(pyCntDom.root.textContent().includes('<script> .sui'), 'HTML entities in py_counter.sui decoded');
+assert.ok(pyCntDom.root.textContent().includes('Value: 1'), 'PY Counter starts at 1');
+const pyPlus = pyCntDom.root.findAll((n) => n.kind === 'el' && n.value === 'button' && n.textContent().trim() === '+1')[0];
+pyCntDom.apply((await host.dispatchEvent(pyPlus.id, 'click')).ops);
+assert.ok(pyCntDom.root.textContent().includes('Value: 2'), 'PY Counter increments to 2');
+pyCntDom.apply((await host.dispatchShortcut('mod+k')).ops);
+assert.ok(pyCntDom.root.textContent().includes('Value: 3'), 'PY Counter mod+k shortcut increments to 3');
+const pyCntReload = await host.reloadSui('/app/py_counter.sui', pyCntSrc.replace('mod+k', 'mod+x'));
+assert.equal(pyCntReload.tier, 'script');
+pyCntDom.apply(pyCntReload.ops);
+pyCntDom.apply((await host.dispatchShortcut('mod+k')).ops);
+assert.ok(pyCntDom.root.textContent().includes('Value: 3'), 'Old mod+k shortcut cleared on py_counter.sui');
+pyCntDom.apply((await host.dispatchShortcut('mod+x')).ops);
+assert.ok(pyCntDom.root.textContent().includes('Value: 4'), 'New mod+x shortcut works on py_counter.sui');
+console.log('[7/7] Verified PY .sui Counter (py_counter.sui) + @shortcut reload (mod+k -> mod+x)!');
+
 console.log('Telemetry:', JSON.stringify(stats));
 console.log('ALL WASM WEBSITE CHECKS PASSED!');

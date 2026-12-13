@@ -1,0 +1,54 @@
+---
+name: py-counter
+description: Python 3.15 .sui counter supporting live tiered lossless hot reload
+---
+<script>
+count = 1
+step = 1
+
+def inc():
+    global count
+    count += step
+
+def dec():
+    global count
+    count -= step
+
+def bigger_step():
+    global step
+    step = 5 if step == 1 else 1
+
+@shortcut("mod+k", "Increment Python counter")
+def shortcut_inc():
+    inc()
+</script>
+
+<style>
+.py-card {
+  padding: 20px; border-radius: 14px;
+  background: var(--panel-bg); border: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 14px;
+}
+.py-big {
+  font-size: 42px; font-weight: 800; letter-spacing: -0.03em;
+  color: #facc15;
+}
+.py-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.badge-py {
+  padding: 4px 10px; border-radius: 8px; font-size: 12px; font-weight: 700;
+  background: rgba(250, 204, 21, 0.16); color: #facc15;
+}
+</style>
+
+<div class="py-card">
+  <div class="py-row">
+    <span class="badge-py">Python 3.15 &lt;script&gt; .sui</span>
+    <span class="muted">Edit Python, CSS, or @shortcut("mod+k") on the right — live count survives!</span>
+  </div>
+  <div class="py-big">Value: {count}</div>
+  <div class="py-row">
+    <button class="btn primary" on:click={inc}>+{step}</button>
+    <button class="btn" on:click={dec}>-{step}</button>
+    <button class="btn" on:click={bigger_step}>Step = {step} (toggle 1/5)</button>
+  </div>
+</div>

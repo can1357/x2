@@ -3,35 +3,90 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>x2.ui — .sui (Python 3.15 + TS) &amp; React .tsx on WASM</title>
+  <title>x2.ui — Godbolt-style .sui (Python / TS) &amp; React .tsx WASM Explorer</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-  <div class="page">
-    <div id="app" class="app-mount">
-      <div class="boot-banner">Booting x2-browser.wasm (Python 3.15 + TypeScript + React .tsx + .sui)…</div>
-    </div>
-
-    <section class="devtools-panel">
-      <div class="devtools-head">
-        <h2>Live WASM DevTools &amp; Tiered Lossless Hot Reload</h2>
+  <div id="workspace" class="workspace">
+    <!-- Unified Top Bar: switch implementations (updates BOTH Left output & Right source) -->
+    <header class="global-bar">
+      <div class="bar-left">
+        <span class="brand-logo">x2.ui</span>
+        <nav class="impl-tabs" id="impl-tabs">
+          <button class="itab active" data-impl="kanban">
+            <span class="ftag py">PY .sui</span> Kanban
+          </button>
+          <button class="itab" data-impl="ts_kanban">
+            <span class="ftag ts">TS .sui</span> Kanban
+          </button>
+          <button class="itab" data-impl="py_counter">
+            <span class="ftag py">PY .sui</span> Counter
+          </button>
+          <button class="itab" data-impl="ts_counter">
+            <span class="ftag ts">TS .sui</span> Counter
+          </button>
+          <button class="itab" data-impl="app_tsx">
+            <span class="ftag tsx">React .tsx</span> Mixed App
+          </button>
+        </nav>
+      </div>
+      <div class="bar-right">
         <div id="telemetry" class="telemetry-pills"></div>
       </div>
+    </header>
 
-      <div class="hot-reload-box">
-        <div class="hr-head">
-          <span><strong>Live Editor:</strong> <code>/app/ts_counter.sui</code> (switch to Tab 2, increment Value, then edit CSS/markup/script here and click Hot Reload!)</span>
-          <div class="hr-actions">
-            <button id="btn-hr-style" class="btn sm">Test Tier 1 (Style Only)</button>
-            <button id="btn-hr-tpl" class="btn sm">Test Tier 2 (Template)</button>
-            <button id="btn-hr-broken" class="btn sm">Test Error Boundary</button>
-            <button id="btn-hr-apply" class="btn primary sm">Hot Reload Now</button>
+    <!-- Godbolt Split: LEFT = Live Output, RIGHT = Syntax-Highlighted Source -->
+    <div id="split" class="split">
+      <!-- LEFT: Always Output -->
+      <section class="pane output-pane" id="output-pane">
+        <div class="pane-head">
+          <div class="pane-label">
+            <span class="dot live"></span>
+            <strong>Output</strong>
+            <span id="output-subtitle" class="dim">x2-browser.wasm · DomHost</span>
+          </div>
+          <div id="last-ops-badge" class="ops-badge">ready</div>
+        </div>
+        <div id="app" class="app-mount">
+          <div class="boot-banner">Booting x2-browser.wasm (Python 3.15 + TypeScript + React .tsx + .sui)…</div>
+        </div>
+      </section>
+
+      <!-- Draggable Splitter -->
+      <div id="splitter" class="splitter" title="Drag to resize"></div>
+
+      <!-- RIGHT: Always Source -->
+      <section class="pane source-pane" id="source-pane">
+        <div class="pane-head">
+          <div class="pane-label">
+            <strong id="source-filename">/app/kanban.sui</strong>
+            <span id="source-lang-tag" class="ftag py">PY .sui</span>
+          </div>
+          <div class="editor-actions">
+            <label class="auto-toggle" title="Auto hot-reload 250ms after typing">
+              <input type="checkbox" id="chk-auto" checked />
+              <span>Auto</span>
+            </label>
+            <button id="btn-hr-style" class="btn sm" title="Toggle CSS (Tier 1 StyleOnly)">Style</button>
+            <button id="btn-hr-tpl" class="btn sm" title="Patch template (Tier 2 Template)">Template</button>
+            <button id="btn-hr-script" class="btn sm" title="Patch script preserving live state (Tier 3 Script)">Script</button>
+            <button id="btn-hr-broken" class="btn sm" title="Test error boundary">Break</button>
+            <button id="btn-hr-apply" class="btn primary sm">Reload ⌘S</button>
+            <button id="btn-fullscreen" class="btn sm" title="Toggle fullscreen source">⤢</button>
           </div>
         </div>
-        <textarea id="hr-editor" spellcheck="false"></textarea>
-        <div id="hr-status" class="hr-status">Ready.</div>
-      </div>
-    </section>
+
+        <div class="code-stage">
+          <div id="gutter" class="code-gutter" aria-hidden="true"></div>
+          <div class="code-layers">
+            <pre id="code-highlight" class="code-highlight" aria-hidden="true"></pre>
+            <textarea id="hr-editor" class="code-input" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+          </div>
+        </div>
+
+        <div id="hr-status" class="hr-status">Ready — edit source on the right to hot-reload the live output on the left.</div>
+      </section>
+    </div>
   </div>
   <script type="module" src="/boot.mjs"></script>
 </body>
