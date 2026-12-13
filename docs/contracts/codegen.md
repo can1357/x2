@@ -598,8 +598,11 @@ verifier add the implicit edge `YIELD → SEND` (writing v) for a narrow delegat
   generator's handled-exception entry, continue at the saved pc (pc 0 runs `ENTER`, the
   `MAKE_CELL`s and `RESUME` first; a `throw`/`close` into a fresh generator runs nothing,
   see Throw). A send value goes to the suspended `YIELD`'s B (or, on the first resumption,
-  `RESUME`'s A, which is `None`); re-entering a running generator: `ValueError: generator already executing`
-  (`coroutine already executing`, `anext(): asynchronous generator is already running`).
+  `RESUME`'s A, which is `None`). Re-entering a running Python generator raises
+  `ValueError: generator already executing` (`coroutine already executing`,
+  `anext(): asynchronous generator is already running`). Re-entering a running synchronous
+  JavaScript generator with `next`, `throw` or `return` raises `TypeError: Generator is executing`
+  without disturbing the active frame.
 - **Yield.** `YIELD` copies `[0, top)` back into the image (`top` = its live top, §1.3.1;
   the image slots above it become `None`), saves pc = the next instruction (pc(YIELD) − 2,
   its `SEND`, for a narrow delegated `YIELD`, §1.5.10), pops the

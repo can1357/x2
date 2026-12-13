@@ -102,7 +102,7 @@
 //!   generator that is currently running when every enclosing inlined body either stored
 //!   `Running` on entry or is guarded unequal to it. Without that, a body that advances an
 //!   enclosing generator (`next(it)` where `it` is that generator) would resume it instead of
-//!   raising `ValueError: generator already executing`.
+//!   raising the reentrancy error.
 //! - **Leaving at a `YIELD`.** The trace leaves the object exactly as [`suspend`] does: the
 //!   image slots live at the `YIELD`, `pc` (its resume point: the `SEND` two words before a
 //!   non-`WIDE` delegated `YIELD`), `yield_pc`, `image_top` = the `YIELD`'s live top, state
@@ -1475,9 +1475,9 @@ struct Feed<'a> {
 /// dropped, as a consumer catching `StopIteration` drops it), `Stopped` or `Declined(item)`
 /// when the sink stopped at or declined an item (the object is then suspended at that
 /// `YIELD`), or the error the generator or the sink raised. `None`, with nothing done, for a
-/// coroutine or async generator, a running generator (the per-item path raises
-/// `ValueError`), and while tracing or monitoring is active (it reports every resume and
-/// yield).
+/// coroutine or async generator, a running generator (the per-item path raises the
+/// reentrancy error), and while tracing or monitoring is active (it reports every
+/// resume and yield).
 pub fn consume(
     vm: &mut VmThread,
     object: AnyGen,
@@ -2844,8 +2844,11 @@ fn outcome(vm: &VmThread, object: AnyGen, word: u64) -> PyResult<Sent> {
     })
 }
 
-/// `ValueError: generator already executing` (and the coroutine/async-generator forms).
+/// Reentering a synchronous JS generator throws `TypeError`, not Python's `ValueError`.
 fn already_executing(vm: &mut VmThread, object: AnyGen) -> Raised {
+    if object.kind() == GenKind::Generator && object.flags() & JS_BODY != 0 {
+        return crate::js_runtime::type_error(&mut vm.rt, "Generator is executing");
+    }
     let noun = object.kind().noun();
     vm.rt
         .raise(Exc::ValueError, format_args!("{noun} already executing"))
@@ -2910,8 +2913,8 @@ enum OnGeneratorExit {
 /// `GeneratorExit` (class or instance) closes the delegate instead, except on the
 /// async-generator path. Only where the exception is injected into this object — no delegate,
 /// a delegate without `throw`, or after closing — are the arguments validated and normalised
-/// (`coro::normalize_throw`), and then the state is checked: running → `ValueError: … already
-/// executing`, finished coroutine → `RuntimeError: cannot reuse already awaited coroutine`,
+/// (`coro::normalize_throw`), and then the state is checked: running → reentrancy error,
+/// finished coroutine → `RuntimeError: cannot reuse already awaited coroutine`,
 /// finished otherwise → the exception propagates, else it is raised at the `YIELD` (at the
 /// first instruction of a fresh object).
 pub fn throw_args(vm: &mut VmThread, object: AnyGen, args: &[Value]) -> PyResult<Sent> {

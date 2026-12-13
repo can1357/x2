@@ -191,7 +191,7 @@ pub unsafe fn ITER_NEXT_RANGE(st: &mut St, o: impl Operands) -> Ctl {
 /// `ITER_NEXT` guarded by an exact generator: the generator's frame runs in this driver
 /// ([`generator::resume_from_iter`]); its yield delivers the item and jumps to the loop body,
 /// its return exits the loop without a `StopIteration`. A finished generator exits the loop
-/// here; a running one takes the canonical path (`ValueError: generator already executing`).
+/// here; a running one takes the canonical path for the language's reentrancy error.
 ///
 /// # Safety
 /// Handler-body contract.
