@@ -73,29 +73,33 @@ unsafe extern "C" fn python<const OP: usize>(th: *mut Thread, a: Value, b: Value
 
 /// Fresh-allocating Python binary operator: never returns `a` or `b` as an aliased
 /// `>= 3`-limb inline magnitude, guaranteeing exclusive ownership for an in-place consumer.
+/// Non-exact-int operands (`bool`, `float`, `int` subclasses, custom objects) return
+/// `UNBOUND` with no pending exception so the trace exits and replays the original bytecode.
 ///
 /// # Safety
 /// The trace published `th`; `a` and `b` are live values.
 unsafe extern "C" fn python_fresh<const OP: usize>(th: *mut Thread, a: Value, b: Value) -> u64 {
     let int = |v: Value| v.is_int() || v.is_bigint();
-    if int(a) && int(b) {
-        // SAFETY: caller contract.
-        let rt = unsafe { runtime(th) };
-        return match const { BinOp::ALL[OP] } {
-            BinOp::And => numeric::exact_int_and_fresh_abi(rt, a, b),
-            BinOp::Or => numeric::exact_int_or_fresh_abi(rt, a, b),
-            BinOp::Xor => numeric::exact_int_xor_fresh_abi(rt, a, b),
-            BinOp::LShift => numeric::exact_int_lshift_fresh_abi(rt, a, b),
-            BinOp::Add => numeric::exact_int_add_fresh_abi(rt, a, b),
-            op => to_abi(numeric::int_binary(rt, op, a, b)),
-        };
+    if !int(a) || !int(b) {
+        return Value::UNBOUND.to_bits();
     }
-    // SAFETY: caller contract; `OP` indexes `BinOp::ALL`.
-    unsafe { super::num_arith(th, a, b, OP as u32) }
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    match const { BinOp::ALL[OP] } {
+        BinOp::And => numeric::exact_int_and_fresh_abi(rt, a, b),
+        BinOp::Or => numeric::exact_int_or_fresh_abi(rt, a, b),
+        BinOp::Xor => numeric::exact_int_xor_fresh_abi(rt, a, b),
+        BinOp::LShift => numeric::exact_int_lshift_fresh_abi(rt, a, b),
+        BinOp::Add => numeric::exact_int_add_fresh_abi(rt, a, b),
+        _ => unreachable!("unsupported python_fresh op"),
+    }
 }
 
 /// In-place Python binary operator reusing `dst`'s allocated slot when `dst` is an
 /// exclusively owned inline magnitude. Falls back to fresh allocation otherwise.
+/// Non-exact-int operands return `UNBOUND` without mutating `dst` so the trace exits and
+/// replays the original bytecode (preserving operand order in errors and avoiding `bool`
+/// identity aliasing from `num_arith`).
 ///
 /// # Safety
 /// The trace published `th`, `dst` is exclusively owned by this consumer (no other live
@@ -106,22 +110,21 @@ unsafe extern "C" fn python_inplace<const OP: usize>(
     other: Value,
 ) -> u64 {
     let int = |v: Value| v.is_int() || v.is_bigint();
-    if int(dst) && int(other) {
-        // SAFETY: caller contract guarantees `th` is published and `dst` is exclusively owned.
-        let rt = unsafe { runtime(th) };
-        return unsafe {
-            match const { BinOp::ALL[OP] } {
-                BinOp::And => numeric::exact_int_and_inplace_abi(rt, dst, other),
-                BinOp::Or => numeric::exact_int_or_inplace_abi(rt, dst, other),
-                BinOp::Xor => numeric::exact_int_xor_inplace_abi(rt, dst, other),
-                BinOp::LShift => numeric::exact_int_lshift_inplace_abi(rt, dst, other),
-                BinOp::Add => numeric::exact_int_add_inplace_abi(rt, dst, other),
-                op => to_abi(numeric::int_binary(rt, op, dst, other)),
-            }
-        };
+    if !int(dst) || !int(other) {
+        return Value::UNBOUND.to_bits();
     }
-    // SAFETY: caller contract; `OP` indexes `BinOp::ALL`.
-    unsafe { super::num_arith(th, dst, other, OP as u32) }
+    // SAFETY: caller contract guarantees `th` is published and `dst` is exclusively owned.
+    let rt = unsafe { runtime(th) };
+    unsafe {
+        match const { BinOp::ALL[OP] } {
+            BinOp::And => numeric::exact_int_and_inplace_abi(rt, dst, other),
+            BinOp::Or => numeric::exact_int_or_inplace_abi(rt, dst, other),
+            BinOp::Xor => numeric::exact_int_xor_inplace_abi(rt, dst, other),
+            BinOp::LShift => numeric::exact_int_lshift_inplace_abi(rt, dst, other),
+            BinOp::Add => numeric::exact_int_add_inplace_abi(rt, dst, other),
+            _ => unreachable!("unsupported python_inplace op"),
+        }
+    }
 }
 
 /// Fused Python `a | ~b` when `~b`'s only use is this `|`: avoids allocating `~b`.

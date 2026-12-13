@@ -207,6 +207,9 @@ fn ensure_fresh_abi(rt: &mut Rt, bits: u64, a: Value, b: Value) -> u64 {
         if let Some((neg, words)) = bigint_magnitude(&val)
             && words.len() >= 3
         {
+            if rt.heap().alloc_observed() {
+                return Value::UNBOUND.to_bits();
+            }
             let result = match int::alloc_exact_magnitude::<false>(
                 rt,
                 int::Output::Python.ty(rt),
