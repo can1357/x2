@@ -213,6 +213,77 @@ fn membership_folds_only_terminal_literal_displays() {
     assert!(ops(&code).contains(&Op::BUILD_LIST));
 }
 
+/// The target and sense of the compare-and-branch at `pc`.
+fn branch_at(code: &CodeUnit, pc: u32) -> (u32, bool) {
+    let instruction = compiler::decode(&code.code)
+        .expect("code decodes")
+        .into_iter()
+        .find(|instruction| instruction.pc == pc)
+        .expect("an instruction starts at pc");
+    let (target, _) = instruction.jump().expect("a branch");
+    let flags = CmpFlags::from_u8(instruction.value(2) as u8).expect("comparison flags");
+    (target as u32, flags.sense() == abi::BranchSense::IfTrue)
+}
+
+#[test]
+fn lowered_membership_displays_record_their_regions() {
+    let source = "def f(x, a, b):\n    if x not in [a, b]:\n        return 1\n    \
+                  return x in (a, 1, b, a, b, a, b, a)\n";
+    let module = module(source);
+    let code = &module.children[0];
+    let [condition, value] = code.membership[..] else {
+        panic!("two regions: {:?}", code.membership);
+    };
+    // `not in` branches to the else arm when the needle is found; CPython: `CONTAINS_OP 1`,
+    // `POP_JUMP_IF_FALSE` to the else arm.
+    assert_eq!((condition.items, condition.negated), (2, true));
+    let last = code
+        .code
+        .iter()
+        .enumerate()
+        .take(condition.end as usize)
+        .filter(|(_, word)| word.op() == Some(Op::BR_CMP_VV))
+        .map(|(pc, _)| pc as u32)
+        .last()
+        .expect("the chain's last branch");
+    let (target, if_true) = branch_at(code, last);
+    assert!(if_true);
+    assert_eq!(
+        condition.jump,
+        Some(compiler::MembershipJump {
+            if_true: false,
+            target
+        })
+    );
+    assert_eq!((value.items, value.negated, value.jump), (8, false, None));
+    for region in [condition, value] {
+        assert!(matches!(
+            code.code[region.start as usize].op(),
+            Some(Op::BR_CMP_VV | Op::BR_CMP_VK)
+        ));
+    }
+    // Every format that carries a unit carries its regions.
+    let listing = compiler::disassemble(&module);
+    assert!(listing.contains("membership: "), "{listing}");
+    assert_eq!(compiler::disasm::parse(&listing).expect("listing parses"), module);
+    let blob = compiler::cache::encode(&module);
+    assert_eq!(compiler::cache::decode(&blob).expect("blob decodes"), module);
+    // The verifier keeps the presentation well defined.
+    for edit in [
+        |code: &mut CodeUnit| code.membership[0].start += 1,
+        |code: &mut CodeUnit| code.membership[0].end = code.membership[0].start + 1,
+        |code: &mut CodeUnit| code.membership[1].start = code.membership[0].start,
+        |code: &mut CodeUnit| code.membership[0].items = 9,
+        |code: &mut CodeUnit| code.membership[1].end = code.code.len() as u32 + 1,
+        // The first two checks, now outside the region, would jump to its hidden `True`.
+        |code: &mut CodeUnit| code.membership[1].start += 4,
+    ] {
+        let mut broken = code.clone();
+        edit(&mut broken);
+        assert!(verify(&broken).is_err(), "{:?}", broken.membership);
+    }
+}
+
 #[test]
 fn boolean_join_example_and_conditional_expression() {
     let code = function("def f(a, b): return a or b\n");

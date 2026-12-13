@@ -20,7 +20,7 @@ use std::fmt::{self, Write};
 use abi::{Ins, Op, Operands, Value, Wide, rooted};
 use compiler::{
     CellSource, CodeFlags, ExceptionEntry, FunctionSpec, IterSite, LiveCode, Text,
-    live_sets as compute_live_sets, write_listing,
+    live_sets as compute_live_sets, write_listing, write_membership,
 };
 use objects::{
     Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, attribute, call, container, dict, int,
@@ -185,6 +185,7 @@ fn write_repr_header(out: &mut String, listing: &CodeListing, consts: &[String])
         }
         out.push('\n');
     }
+    write_membership(out, code.membership())?;
     if !code.cells().is_empty() {
         out.push_str("  cells: ");
         for (i, cell) in code.cells().iter().enumerate() {

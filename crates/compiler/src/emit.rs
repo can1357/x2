@@ -29,12 +29,12 @@ use std::cell::RefCell;
 use std::mem;
 use std::num::NonZeroU32;
 
-use abi::{Access, CmpFlags, Ins, Op, Operands, Role, SiteKind, Span as Window};
+use abi::{Access, BranchSense, CmpFlags, Ins, Op, Operands, Role, SiteKind, Span as Window};
 
 use crate::code::{
     BranchHint, CallSite, CellDesc, CellIdx, CodeFlags, CodeUnit, ConstIdx, Constant,
-    ExceptionEntry, Int, IterSite, LimitError, Location, MAX_FRAMESIZE, NameIdx, PositionEntry,
-    Sites, VirtualTuple,
+    ExceptionEntry, Int, IterSite, LimitError, Location, MAX_FRAMESIZE, MembershipJump,
+    MembershipRegion, NameIdx, PositionEntry, Sites, VirtualTuple,
 };
 use crate::flow::{Flow, SlotSet, merge};
 use crate::operand::{Label, Operand, Reg, Site};
@@ -407,6 +407,17 @@ struct LabelState {
     back_edge: bool,
 }
 
+/// A lowered membership test ([`Emitter::membership`]) between instruction indices, which
+/// compaction and exit copies remap as they remap label positions.
+#[derive(Clone, Copy, Debug)]
+struct PendingMembership {
+    start: u32,
+    end: u32,
+    items: u32,
+    negated: bool,
+    condition: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Handler {
     target: Label,
@@ -532,6 +543,7 @@ pub struct Emitter {
     cells: Vec<CellDesc>,
     sites: Sites,
     js_entry_pairs: Vec<(Site, Reg, Reg, Label)>,
+    membership: Vec<PendingMembership>,
     extent: u32,
     allocated_frame: bool,
     limit: Option<LimitError>,
@@ -557,6 +569,7 @@ impl Emitter {
             cells: Vec::new(),
             sites: Sites::default(),
             js_entry_pairs: Vec::new(),
+            membership: Vec::new(),
             extent: 0,
             allocated_frame: false,
             limit: None,
@@ -585,6 +598,51 @@ impl Emitter {
         {
             inst.set_branch_hint(hint);
         }
+    }
+
+    /// Records the lowered membership test (codegen.md §2.2.3) of `items` display items
+    /// emitted from instruction index `start` ([`Emitter::position`]) to here: the compare
+    /// chain, then in a value context the result's loads. A condition region ends with the
+    /// chain's last compare-and-branch, whose final target and sense become the region's jump.
+    pub fn membership(&mut self, start: u32, items: u32, negated: bool, condition: bool) {
+        let end = self.position();
+        if start < end {
+            self.membership.push(PendingMembership {
+                start,
+                end,
+                items,
+                negated,
+                condition,
+            });
+        }
+    }
+
+    /// The recorded membership regions in PCs; a condition's jump is read from the chain's
+    /// last branch after jump optimisation.
+    fn membership_regions(&mut self, layout: &Layout) -> Vec<MembershipRegion> {
+        let pending = mem::take(&mut self.membership);
+        pending
+            .into_iter()
+            .map(|region| {
+                let jump = region.condition.then(|| {
+                    let last = &self.insts[region.end as usize - 1];
+                    let flags = CmpFlags::from_u8(last.fields[2] as u8)
+                        .expect("a membership chain ends with a compare-and-branch");
+                    let label = last.jump_label().expect("a compare-and-branch jumps");
+                    MembershipJump {
+                        if_true: (flags.sense() == BranchSense::IfTrue) != region.negated,
+                        target: self.label_pc(label, layout),
+                    }
+                });
+                MembershipRegion {
+                    start: layout.pcs[region.start as usize],
+                    end: layout.pcs[region.end as usize],
+                    items: region.items,
+                    negated: region.negated,
+                    jump,
+                }
+            })
+            .collect()
     }
 
     /// Constant `index`.
@@ -1228,6 +1286,7 @@ impl Emitter {
             self.propagate_locations(scratch);
         }
         let (code, exceptions, positions) = self.encode(&mut scratch.layout);
+        let membership = self.membership_regions(&scratch.layout);
         let mut loops: Vec<u32> = self
             .labels
             .iter()
@@ -1302,6 +1361,7 @@ impl Emitter {
             names,
             slot_names: meta.slot_names,
             virtual_tuples: meta.virtual_tuples,
+            membership,
             cells: mem::take(&mut self.cells),
             sites: mem::take(&mut self.sites),
             exceptions,
@@ -1541,6 +1601,10 @@ impl Emitter {
                 *at = moved[*at as usize];
             }
         }
+        for region in &mut self.membership {
+            region.start = moved[region.start as usize];
+            region.end = moved[region.end as usize];
+        }
         for i in &mut self.jumps {
             *i = moved[*i] as usize;
         }
@@ -1656,6 +1720,10 @@ impl Emitter {
             if let Some(at) = label.at.as_mut() {
                 *at = kept_before[*at as usize];
             }
+        }
+        for region in &mut self.membership {
+            region.start = kept_before[region.start as usize];
+            region.end = kept_before[region.end as usize];
         }
         let mut index = 0;
         self.insts.retain(|_| {

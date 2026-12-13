@@ -366,6 +366,7 @@ mod tests {
             names: vec!["a".into(), "b".into()],
             slot_names: Vec::new(),
             virtual_tuples: Vec::new(),
+            membership: Vec::new(),
             cells: Vec::new(),
             sites: Sites::default(),
             exceptions: Vec::new(),

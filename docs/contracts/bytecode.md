@@ -91,7 +91,10 @@ Changes to report 08 made here:
   and at least one nonconstant item uses no container builder. The compiler stages the
   needle and every item left to right, then branches on identity or on the truth of
   `item == needle` in item order. Conditions branch directly; value contexts select `True`
-  or `False`. All-constant displays still use a constant operand.
+  or `False`. All-constant displays still use a constant operand. The code object's
+  `membership` table records each such region; `dis` presents it as `BUILD_TUPLE n`,
+  `CONTAINS_OP` and, in a condition, the conditional jump
+  ([ADR 0230](../adr/0230-dis-presents-lowered-membership.md)).
 - Arithmetic handlers carry inline fast paths for INT×INT ([integer overflow contract](value.md)) and float×float, then call the generic protocol helper. `x + 1` compiles to `ADDVK`; small literals load with `LOAD_SMALLINT`.
 - `for` loops: `GET_ITER`, then `ITER_NEXT W,Riter + X:J32` at the loop bottom jumping back to the body. No `range` special-casing at compile time (`range` can be rebound); quickening specialises on the actual iterator type.
 - `while` loops are rotated so the conditional branch is the back-edge.
@@ -109,6 +112,7 @@ Code (GC object): argcount, kwonly, posonly, flags, nlocals, framesize, names, q
   exception table, position table (line, end line, column, end column per instruction; PEP 657)
   slots[]: name of each fixed frame slot
   virtual_tuples[]: (named slot, first hidden component slot, arity), in named slot order
+  membership[]: (start PC, end PC, jump target PC, items | not-in | condition | jump-if-true bits), ascending
   loops[]: loop-header PC of every loop, plus hot[]: u16 counters (reserved for the JIT)
 ```
 
@@ -117,6 +121,16 @@ slot; its one to eight components occupy consecutive hidden fixed slots. The byt
 and writes these components with `MOVE`. Canonical listings include the `virtual_tuples:`
 section when the table is nonempty, and assembly, the code cache, `co_code` and `code.replace`
 preserve it.
+
+The `membership:` listing section lists each lowered membership test in a small display
+(codegen.md §2.2.3) as `START..END ITEMS in|not_in`, a condition's followed by
+`if_true TARGET` or `if_false TARGET`. Execution, the JIT, tracing, `f_lasti` and line events
+never read the table; `dis` presents each region as CPython's instructions
+([ADR 0230](../adr/0230-dis-presents-lowered-membership.md)). The verifier requires each
+region to start with a compare-and-branch, span at least three words, end on an instruction
+start, follow the previous region and jump to an instruction start, and no jump from outside
+and no exception-table boundary to land inside it. Assembly, the code cache, `co_code` and
+`code.replace` preserve the table.
 
 **Inline caches**: five per-kind arrays (attr, global, call, item, iter) indexed by the operand. Each record keeps an immutable name/aux index and mutable guards. Guard rules are in `reports/00-synthesis.md` §3.4: attribute hit = type `version` + layout check; global hit = dict identity + `keys_version`, then reload the live value. Monomorphic only. A site that keeps missing reverts to the generic opcode.
 

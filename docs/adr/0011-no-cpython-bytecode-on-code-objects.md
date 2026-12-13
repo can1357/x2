@@ -28,7 +28,9 @@ After removing the NOP opcode bytes, the payload is, in order (integers are litt
 `u32` unless noted, and tables have a `u32` entry count before the entries):
 
 1. `b"x2w\x02"`, `compiler::cache::magic()` (`u64`), then the table of canonical `Ins`
-   words, never quickened. `dis.findlabels` reads this prefix.
+   words, never quickened, then (since `x2w\x05`) the membership regions of
+   [ADR 0230](0230-dis-presents-lowered-membership.md), four words each. `dis.findlabels`
+   reads this prefix.
 2. Positional, positional-only and keyword-only argument counts, execution-layout flags,
    internal fixed-slot count, frame size, docstring K index, parameter base and namespace
    slot (`0xffffffff` for an absent docstring or namespace).

@@ -1010,6 +1010,14 @@ match ends the search. In condition context the chain jumps directly; in value c
 selects `True` or `False`. `not in` reverses the outcomes. Constant displays still fold,
 and a display used as a middle operand must retain its value for the next comparison.
 
+The code unit records each lowered test in its `membership` table: the PCs `[start, end)`
+from the chain's first compare-and-branch to the end of the chain (condition) or of the
+result's loads (value), the item count, `in` or `not in`, and for a condition the
+`POP_JUMP_IF_TRUE`/`FALSE` sense and target CPython would compile after `CONTAINS_OP`. The
+emitter remaps the region through jump optimisation and exit copies and reads the
+condition's sense and target from the chain's last branch after them. Only `dis` reads the
+table ([ADR 0230](../adr/0230-dis-presents-lowered-membership.md)).
+
 #### 2.2.4 Boolean operators and conditional expressions
 
 Never materialise a bool; the result is an operand. Value context (`begin_join`):

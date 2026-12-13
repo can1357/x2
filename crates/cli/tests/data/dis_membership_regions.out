@@ -1,0 +1,45 @@
+'x in (a, b)' [('BUILD_TUPLE', 2), ('CONTAINS_OP', 0)] True
+'x in [a, b]' [('BUILD_TUPLE', 2), ('CONTAINS_OP', 0)] True
+'x not in (a, b)' [('BUILD_TUPLE', 2), ('CONTAINS_OP', 1)] True
+'x not in [a, b]' [('BUILD_TUPLE', 2), ('CONTAINS_OP', 1)] True
+'x in [a]' [('BUILD_TUPLE', 1), ('CONTAINS_OP', 0)] True
+'x not in (a,)' [('BUILD_TUPLE', 1), ('CONTAINS_OP', 1)] True
+'x in [a, b, c, d, e, f, g, h]' [('BUILD_TUPLE', 8), ('CONTAINS_OP', 0)] True
+"x in (a, 1, 'two', None, b)" [('BUILD_TUPLE', 5), ('CONTAINS_OP', 0)] True
+'1 in [a, b]' [('BUILD_TUPLE', 2), ('CONTAINS_OP', 0)] True
+'x in [a, b, c, d, e, f, g, h, i]' [('BUILD_TUPLE', 9), ('CONTAINS_OP', 0)] True
+'x in [a, *b]' [('BUILD_LIST', 1), ('CONTAINS_OP', 0)] True
+'y = x in [a, b]\nz = x not in (a, 2)' [('BUILD_TUPLE', 2), ('CONTAINS_OP', 0), ('BUILD_TUPLE', 2), ('CONTAINS_OP', 1)] True
+'if x in [a, b]:\n    f()' [('BUILD_TUPLE', 2), ('CONTAINS_OP', 0), 'POP_JUMP_IF_FALSE'] True
+'if x not in (a, b):\n    f()\nelse:\n    g()' [('BUILD_TUPLE', 2), ('CONTAINS_OP', 1), 'POP_JUMP_IF_FALSE'] True
+'if x in [a]:\n    pass\nelse:\n    g()' [('BUILD_TUPLE', 1), ('CONTAINS_OP', 0), 'POP_JUMP_IF_FALSE'] True
+'while x in [a, b]:\n    f()' [('BUILD_TUPLE', 2), ('CONTAINS_OP', 0)] True
+'y = [z for z in w if z in (a, b)]' [('BUILD_LIST', 0), ('BUILD_TUPLE', 2), ('CONTAINS_OP', 0)] True
+'y = [z not in [a, 3] for z in w]' [('BUILD_LIST', 0), ('BUILD_TUPLE', 2), ('CONTAINS_OP', 1)] True
+'def f():\n    def g(y):\n        return y in [x, a]\n    return g' [[[('BUILD_TUPLE', 2), ('CONTAINS_OP', 0)]]] True
+'h = lambda v: v not in [a, b]' [[('BUILD_TUPLE', 2), ('CONTAINS_OP', 1)]] True
+'y = (x in [a, b]) + (x in [c])' [('BUILD_TUPLE', 2), ('CONTAINS_OP', 0), ('BUILD_TUPLE', 1), ('CONTAINS_OP', 0)] True
+'y = p < x in [a, b]' [('COMPARE_OP', '<'), ('BUILD_TUPLE', 2), ('CONTAINS_OP', 0)] True
+'assert x in (a, b)' [('BUILD_TUPLE', 2), ('CONTAINS_OP', 0), 'POP_JUMP_IF_TRUE'] True
+nested - True
+  replace True True
+  replace co_code True True
+  marshal True True
+  CodeType True True
+loops [('BUILD_LIST', 0), ('BUILD_TUPLE', 2), ('CONTAINS_OP', 0), 'POP_JUMP_IF_FALSE', ('BUILD_TUPLE', 3), ('CONTAINS_OP', 1), 'POP_JUMP_IF_FALSE', ('COMPARE_OP', '>')] True
+  replace True True
+  replace co_code True True
+  marshal True True
+  CodeType True True
+inner [('BUILD_TUPLE', 2), ('CONTAINS_OP', 0), ('BUILD_TUPLE', 1), ('CONTAINS_OP', 1)] True
+  replace True True
+  replace co_code True True
+  marshal True True
+  CodeType True True
+<lambda> [('BUILD_TUPLE', 3), ('CONTAINS_OP', 0)] True
+  replace True True
+  replace co_code True True
+  marshal True True
+  CodeType True True
+[True, True, False, True] [True, True, True, False]
+[0, 3, None]

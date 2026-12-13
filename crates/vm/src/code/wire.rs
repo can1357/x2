@@ -9,7 +9,7 @@ use compiler::cpython::linetable::location_runs;
 use compiler::{
     CallSite, CellDesc, CellSource, ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant,
     ExceptionEntry, FunctionInputs, FunctionSpec, Intrinsic, IterSite, Location, NameIdx,
-    PositionEntry, Sites, VirtualTuple, decode, live_tops, verify,
+    MembershipRegion, PositionEntry, Sites, VirtualTuple, decode, live_tops, verify,
 };
 use frontend::ast::PyString;
 use objects::bytes::{self, Bytes};
@@ -29,7 +29,7 @@ use crate::state::VmThread;
 /// CPython 3.15's NOP, used for every opcode byte of the carrier.
 const NOP: u8 = 25;
 /// Format and version of the unwrapped payload.
-const TAG: [u8; 4] = *b"x2w\x04";
+const TAG: [u8; 4] = *b"x2w\x05";
 /// No entry in the referenced table (or `__build_class__` in the global sites table).
 const NONE: u32 = u32::MAX;
 /// An unused global cache site, as distinct from a `LOAD_BUILD_CLASS` site.
@@ -152,6 +152,12 @@ pub fn encode(code: Gc<Code>) -> Vec<u8> {
     out.bytes(TAG);
     out.bytes(magic().to_le_bytes());
     out.indices(words.iter().map(|word| word.bits()));
+    out.len(code.membership().len());
+    for region in code.membership() {
+        for word in region.to_words() {
+            out.u32(word);
+        }
+    }
     for scalar in [
         code.argcount() as u32,
         code.posonly() as u32,
@@ -362,6 +368,14 @@ impl Reader<'_> {
         self.vector(4, |input| Some(Ins::from_bits(input.u32()?)))
     }
 
+    /// Reads the membership regions, immediately after the words.
+    fn membership(&mut self) -> Option<Vec<MembershipRegion>> {
+        self.vector(16, |input| {
+            let words = [input.u32()?, input.u32()?, input.u32()?, input.u32()?];
+            Some(MembershipRegion::from_words(words))
+        })
+    }
+
     /// Reads one K layout entry and its descriptor, if any.
     fn constant(&mut self) -> Option<WireConst> {
         Some(match self.byte()? {
@@ -405,13 +419,13 @@ impl Reader<'_> {
     }
 }
 
-/// Word extraction for `dis.findlabels`; no other table is read or allocated.
-pub fn opaque_words(bytes: &[u8]) -> Option<Vec<Ins>> {
+/// The words and membership regions for `dis.findlabels`; no other table is read or allocated.
+pub fn opaque_code(bytes: &[u8]) -> Option<(Vec<Ins>, Vec<MembershipRegion>)> {
     let mut input = Reader(bytes);
     if input.bytes::<4>()? != TAG || u64::from_le_bytes(input.bytes()?) != magic() {
         return None;
     }
-    input.words()
+    Some((input.words()?, input.membership()?))
 }
 
 /// Decoded K recipe, in canonical K order. Public positions are implicit in this order.
@@ -510,6 +524,7 @@ pub fn rebuild(
 /// Parses checked numeric fields and binds names by position without calling Python code.
 fn read_body(input: &mut Reader<'_>, fields: &[Value; 18], ints: [i64; 18]) -> Option<Body> {
     let code = input.words()?;
+    let membership = input.membership()?;
     let [argcount, posonly, kwonly, _, stacksize, field_flags, ..] = ints;
     let [argcount, posonly, kwonly] = [argcount as u32, posonly as u32, kwonly as u32];
     let flags = CodeFlags::from_bits_retain(field_flags as u32);
@@ -796,6 +811,7 @@ fn read_body(input: &mut Reader<'_>, fields: &[Value; 18], ints: [i64; 18]) -> O
         names: verifier_names,
         slot_names,
         virtual_tuples,
+        membership,
         cells,
         sites: Sites {
             attr,
@@ -929,6 +945,7 @@ fn child_skeleton(closure: u32) -> CodeUnit {
         names: vec![Box::default()],
         slot_names: Vec::new(),
         virtual_tuples: Vec::new(),
+        membership: Vec::new(),
         cells: (0..closure)
             .map(|index| CellDesc {
                 name: NameIdx::new(0),
@@ -1035,6 +1052,7 @@ fn load(vm: &mut VmThread, body: Body, fields: &[Value; 18]) -> PyResult<Value> 
             canon: Part::Slice(&unit.code),
             slot_names: Part::Slice(&unit.slot_names),
             virtual_tuples: Part::Slice(&unit.virtual_tuples),
+            membership: Part::Slice(&unit.membership),
             cells: Part::Slice(&unit.cells),
             exceptions: Part::Slice(&unit.exceptions),
             positions: BlockPositions::Wide(Part::Slice(&unit.positions)),

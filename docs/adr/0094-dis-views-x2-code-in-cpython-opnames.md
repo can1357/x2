@@ -84,6 +84,7 @@ view reads the canonical words):
 | `CMP_EQ` … `CMP_GE`, `CMP_IS`/`CMP_IS_NOT`, `CMP_IN`/`CMP_NOT_IN` | `COMPARE_OP`, `IS_OP`, `CONTAINS_OP` |
 | `BR_TRUE`, `BR_FALSE`, `JMP` | `POP_JUMP_IF_TRUE`, `POP_JUMP_IF_FALSE`, `JUMP_FORWARD`/`JUMP_BACKWARD` |
 | `BR_CMP_VV`, `BR_CMP_VK` | the comparison, then the conditional jump; `is None`/`is not None` against the constant `None` is one `POP_JUMP_IF_NONE`/`NOT_NONE` |
+| a lowered membership region (codegen.md §2.2.3) | `BUILD_TUPLE n`, `CONTAINS_OP`, and in a condition the conditional jump, over the region's first words ([ADR 0230](0230-dis-presents-lowered-membership.md)) |
 | `ITER_NEXT`, `AITER_NEXT` | `FOR_ITER`, `GET_ANEXT` |
 | `YIELD`, `RETURN`, `RETURN_NONE` | `YIELD_VALUE` (arg 1 when delegating), `RETURN_VALUE` |
 | `RAISE`, `ASSERT_FAIL` | `RAISE_VARARGS` |

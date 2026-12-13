@@ -702,6 +702,82 @@ pub struct VirtualTuple {
     pub len: u32,
 }
 
+/// A membership test in a small display lowered to a compare chain (codegen.md §2.2.3).
+///
+/// The items are staged before `start`; `[start, end)` holds the identity and equality
+/// checks and, in a value context, the loads of the result. `dis` presents the region as the
+/// `BUILD_TUPLE` and `CONTAINS_OP` (and, in a condition, the conditional jump) CPython compiles
+/// the test to (ADR 0230); execution never reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MembershipRegion {
+    /// PC of the chain's first instruction.
+    pub start: u32,
+    /// PC after the region.
+    pub end: u32,
+    /// Display items, one to eight.
+    pub items: u32,
+    /// `not in` (`CONTAINS_OP 1`) rather than `in`.
+    pub negated: bool,
+    /// The conditional jump of a test compiled as a condition; `None` in a value context.
+    pub jump: Option<MembershipJump>,
+}
+
+/// The jump CPython compiles after `CONTAINS_OP` when the test is a condition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MembershipJump {
+    /// `POP_JUMP_IF_TRUE` rather than `POP_JUMP_IF_FALSE`: taken when `CONTAINS_OP` is true.
+    pub if_true: bool,
+    /// PC the jump goes to.
+    pub target: u32,
+}
+
+impl MembershipRegion {
+    /// Most display items a region has.
+    pub const MAX_ITEMS: u32 = 8;
+    const NEGATED: u32 = 1 << 8;
+    const CONDITION: u32 = 1 << 9;
+    const IF_TRUE: u32 = 1 << 10;
+    const ITEMS: u32 = 0xff;
+
+    /// The four words both wire formats store: start, end, jump target (0 without a jump),
+    /// and the item count with the `not in`, condition and jump-sense bits.
+    pub const fn to_words(self) -> [u32; 4] {
+        let mut shape = self.items & Self::ITEMS;
+        if self.negated {
+            shape |= Self::NEGATED;
+        }
+        let target = match self.jump {
+            Some(jump) => {
+                shape |= Self::CONDITION;
+                if jump.if_true {
+                    shape |= Self::IF_TRUE;
+                }
+                jump.target
+            }
+            None => 0,
+        };
+        [self.start, self.end, target, shape]
+    }
+
+    /// Inverse of [`Self::to_words`]; bits it does not write are ignored.
+    pub const fn from_words([start, end, target, shape]: [u32; 4]) -> Self {
+        Self {
+            start,
+            end,
+            items: shape & Self::ITEMS,
+            negated: shape & Self::NEGATED != 0,
+            jump: if shape & Self::CONDITION != 0 {
+                Some(MembershipJump {
+                    if_true: shape & Self::IF_TRUE != 0,
+                    target,
+                })
+            } else {
+                None
+            },
+        }
+    }
+}
+
 /// Everything the runtime needs to build one `Code` object.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CodeUnit {
@@ -739,6 +815,8 @@ pub struct CodeUnit {
     pub slot_names: Vec<NameIdx>,
     /// Tuple locals reconstructed from hidden components, in named slot order.
     pub virtual_tuples: Vec<VirtualTuple>,
+    /// Lowered membership tests in small displays, ascending by PC (codegen.md §2.2.3).
+    pub membership: Vec<MembershipRegion>,
     /// Cell and free-variable descriptors.
     ///
     /// `Slot` cells first, then `Closure` cells in closure order.

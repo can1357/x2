@@ -84,7 +84,7 @@ use compiler::cache::{Blob, CachedStr, ConstView, NarrowPosition, Record, Record
 use compiler::{
     CallSite, CellDesc, CellSource, CodeFlags, CodeUnit, ConstIdx, Constant, ExceptionEntry,
     FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, LiveCode, LiveSets, Location, NameIdx,
-    PositionEntry, VirtualTuple,
+    MembershipRegion, PositionEntry, VirtualTuple,
 };
 use gc::Tracer;
 use objects::dict::Dict;
@@ -104,7 +104,7 @@ pub(crate) mod wire;
 
 pub use twin::{Retained, cpython_code, keep_sources, keeps_sources, retain};
 pub use unit::to_unit;
-pub use wire::opaque_words;
+pub use wire::opaque_code;
 
 use crate::hot;
 use crate::jit_api::EntrySlot;
@@ -652,6 +652,7 @@ struct BlockTables {
     iter_kinds: Table<IterSite>,
     slot_names: Table<NameIdx>,
     virtual_tuples: Table<VirtualTuple>,
+    membership: Table<MembershipRegion>,
     exceptions: Table<ExceptionEntry>,
     /// The live tops: one byte per word when `framesize` fits a byte, else two
     /// ([`Self::live_tops_wide`] views the same table).
@@ -671,6 +672,7 @@ impl BlockTables {
         iter_kinds: Table::EMPTY,
         slot_names: Table::EMPTY,
         virtual_tuples: Table::EMPTY,
+        membership: Table::EMPTY,
         exceptions: Table::EMPTY,
         live_tops_narrow: Table::EMPTY,
         positions: Table::EMPTY,
@@ -2045,6 +2047,11 @@ impl Code {
         self.block_table(&self.block_tables().virtual_tuples)
     }
 
+    /// Lowered membership tests in small displays, ascending by PC (codegen.md §2.2.3).
+    pub const fn membership(&self) -> &[MembershipRegion] {
+        self.block_table(&self.block_tables().membership)
+    }
+
     /// The virtual tuple for a named fixed slot, if any.
     pub fn virtual_tuple(&self, slot: usize) -> Option<VirtualTuple> {
         let tuples = self.virtual_tuples();
@@ -3126,6 +3133,7 @@ fn prepare_unit(
             canon: Part::Slice(&unit.code),
             slot_names: Part::Slice(&unit.slot_names),
             virtual_tuples: Part::Slice(&unit.virtual_tuples),
+            membership: Part::Slice(&unit.membership),
             cells: Part::Slice(&unit.cells),
             exceptions: Part::Slice(&unit.exceptions),
             tops: if u8::try_from(unit.framesize).is_ok() {
@@ -3575,6 +3583,7 @@ fn prepare_block(
         canon: Part::Blob(unit.code()),
         slot_names: Part::Blob(unit.slot_names()),
         virtual_tuples: Part::Blob(unit.virtual_tuples()),
+        membership: Part::Blob(unit.membership()),
         cells: Part::Blob(unit.cells()),
         exceptions: Part::Blob(unit.exceptions()),
         tops: if u8::try_from(unit.framesize()).is_ok() {
@@ -3848,6 +3857,8 @@ struct BlockParts<'a> {
     slot_names: Part<'a, NameIdx, 4>,
     /// Virtual tuple descriptors.
     virtual_tuples: Part<'a, VirtualTuple, 12>,
+    /// Lowered membership regions.
+    membership: Part<'a, MembershipRegion, 16>,
     /// Cell descriptors.
     cells: Part<'a, CellDesc, 9>,
     /// Exception table.
@@ -3914,6 +3925,7 @@ fn build_block(
         parts.canon.len(),
         parts.slot_names.len(),
         parts.virtual_tuples.len(),
+        parts.membership.len(),
         parts.cells.len(),
         parts.exceptions.len(),
         tops_len,
@@ -3963,6 +3975,7 @@ fn build_block(
     let cells = plan.reserve::<CellDesc>(parts.cells.len());
     let slot_names = plan.reserve::<NameIdx>(parts.slot_names.len());
     let virtual_tuples = plan.reserve::<VirtualTuple>(parts.virtual_tuples.len());
+    let membership = plan.reserve::<MembershipRegion>(parts.membership.len());
     let loops = plan.reserve::<u32>(parts.loops.len());
     let attr_names = plan.reserve::<NameIdx>(parts.attr_names.len());
     let global_names = plan.reserve::<NameIdx>(parts.global_names.len());
@@ -4092,6 +4105,9 @@ fn build_block(
             .place(base, slot_names, slot_names_len, parts.slot_names.iter());
         tables.virtual_tuples.place(
             base, virtual_tuples, parts.virtual_tuples.len(), parts.virtual_tuples.iter(),
+        );
+        tables.membership.place(
+            base, membership, parts.membership.len(), parts.membership.iter(),
         );
         tables.loops
             .place(base, loops, parts.loops.len(), parts.loops.iter());
@@ -4680,6 +4696,7 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
                 .unwrap_or_else(|| code.slot_names()),
         ),
         virtual_tuples: Part::Slice(code.virtual_tuples()),
+        membership: Part::Slice(code.membership()),
         cells: Part::Slice(changes.cells.as_deref().unwrap_or_else(|| code.cells())),
         exceptions: Part::Slice(code.exceptions()),
         // `build_block` fills exactly one of the two live-top tables.

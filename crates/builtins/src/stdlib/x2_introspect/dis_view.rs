@@ -13,13 +13,13 @@ use compiler::opflags::{
     FORMAT_HAS_SPEC, IMPORT_LEVEL_SHIFT, IMPORT_MODE_MASK, RAISE_CAUSE, RAISE_EXC, SUPER_TWO_ARGS,
     YIELD_DELEGATED,
 };
-use compiler::{CellSource, IterSite};
+use compiler::{CellSource, IterSite, MembershipRegion};
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::tuple::{self, Tuple};
 use objects::{Exc, Gc, PyResult, Rt, attribute, container, int, intern, number};
 use vm::callables::{LocalPlus, locals_plus, name_indices, visible_consts};
-use vm::code::{Code, class_pattern, opaque_words};
+use vm::code::{Code, class_pattern, opaque_code};
 use vm::{StateKey, VmThread};
 
 /// Per-interpreter dict: the `dis` module the view is installed in (under `"module"`) and the
@@ -372,7 +372,11 @@ impl Row {
 
     /// The second instruction presenting `ins`, at its X word.
     const fn second(ins: &Decoded, opname: &'static str, arg: Option<i64>) -> Self {
-        let word = ins.next - 1;
+        Self::at(ins.next - 1, opname, arg)
+    }
+
+    /// An instruction at `word` that owns no x2 instruction.
+    const fn at(word: usize, opname: &'static str, arg: Option<i64>) -> Self {
         Self {
             opname,
             arg,
@@ -462,10 +466,40 @@ fn rows(code: Gc<Code>) -> Vec<Row> {
     let decoded = decode(code.canon());
     let mut rows = Vec::with_capacity(decoded.len());
     let covered = prologue(&tables, &decoded, &mut rows);
+    let mut regions = code.membership().iter().peekable();
+    let mut skip_to = 0;
     for ins in &decoded[covered..] {
+        if ins.start < skip_to {
+            continue;
+        }
+        if let Some(region) = regions.next_if(|region| region.start as usize == ins.start) {
+            present_membership(region, &mut rows);
+            skip_to = region.end as usize;
+            continue;
+        }
         project(&tables, ins, &mut rows);
     }
     rows
+}
+
+/// Presents a lowered membership region (codegen.md §2.2.3, ADR 0230) as CPython compiles
+/// the test once its items are loaded: `BUILD_TUPLE n`, `CONTAINS_OP 0|1` and, in a
+/// condition, `POP_JUMP_IF_TRUE`/`FALSE`, on the region's first words. `CONTAINS_OP` owns
+/// the whole region: an equality check that raises is CPython's `CONTAINS_OP` raising.
+fn present_membership(region: &MembershipRegion, rows: &mut Vec<Row>) {
+    let start = region.start as usize;
+    rows.push(Row::at(start, "BUILD_TUPLE", Some(i64::from(region.items))));
+    let mut contains = Row::at(start + 1, "CONTAINS_OP", Some(i64::from(region.negated)));
+    contains.owner = Some((2 * start, 2 * region.end as usize));
+    rows.push(contains);
+    if let Some(jump) = region.jump {
+        let opname = if jump.if_true {
+            "POP_JUMP_IF_TRUE"
+        } else {
+            "POP_JUMP_IF_FALSE"
+        };
+        rows.push(Row::at(start + 2, opname, None).jumping(Some(jump.target as usize)));
+    }
 }
 
 /// Presents the prologue (`ENTER`, the `MAKE_CELL`s after it and a resumable code object's
@@ -1127,15 +1161,28 @@ pub(super) fn bytecode_dis(rt: &mut Rt, _: Value, this: Value) -> PyResult<Value
 /// `dis.findlabels(code)`: for x2's opaque `co_code`, the offsets of the view's jump
 /// targets in order of first use.
 pub(super) fn findlabels(rt: &mut Rt, _: Value, code: Value) -> PyResult<Value> {
-    let words = Gc::<objects::bytes::Bytes>::downcast(code)
-        .and_then(|bytes| opaque_words(objects::bytes::as_bytes(&bytes)));
-    let Some(words) = words else {
+    let opaque = Gc::<objects::bytes::Bytes>::downcast(code)
+        .and_then(|bytes| opaque_code(objects::bytes::as_bytes(&bytes)));
+    let Some((words, regions)) = opaque else {
         let original = state_item(rt, "findlabels")?;
         return rt.call(original, &[code]);
     };
     let mut labels: Vec<usize> = Vec::new();
+    let mut regions = regions.iter().peekable();
+    let mut skip_to = 0;
     for ins in decode(&words) {
-        if let Some(target) = ins.view_jump().map(|target| 2 * target)
+        if ins.start < skip_to {
+            continue;
+        }
+        let target = if let Some(region) =
+            regions.next_if(|region| region.start as usize == ins.start)
+        {
+            skip_to = region.end as usize;
+            region.jump.map(|jump| 2 * jump.target as usize)
+        } else {
+            ins.view_jump().map(|target| 2 * target)
+        };
+        if let Some(target) = target
             && !labels.contains(&target)
         {
             labels.push(target);

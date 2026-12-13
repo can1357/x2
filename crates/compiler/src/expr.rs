@@ -514,14 +514,16 @@ fn terminal_operands<'a>(
 }
 
 /// Tests a staged display in order, as sequence containment does: identity
-/// first, then the truth of `item == needle` with the item on the left.
+/// first, then the truth of `item == needle` with the item on the left. Returns
+/// the instruction index of the chain, which the caller records as a membership
+/// region once its result is placed.
 fn branch_membership_display(
     cx: &mut Compiler<'_>,
     needle: ExprDesc,
     items: &[ExprId],
     sense: BranchSense,
     target: Label,
-) {
+) -> u32 {
     // All values must survive later element evaluation and any earlier equality
     // callbacks, which can rebind their source locals through frame.f_locals.
     let needle = keep_middle(cx, needle);
@@ -536,6 +538,7 @@ fn branch_membership_display(
     } else {
         cx.label()
     };
+    let chain = cx.emit().position();
     for index in 0..items.len() {
         let item = ExprDesc::Slot(start.offset(index as u32));
         cx.branch_compare(
@@ -558,6 +561,7 @@ fn branch_membership_display(
 
     cx.regs().release_to(start);
     cx.release(needle);
+    chain
 }
 
 fn terminal_comparison(
@@ -579,12 +583,14 @@ fn terminal_comparison(
         }
         ComparisonRight::MembershipDisplay(items) => {
             let matched = cx.label();
-            branch_membership_display(cx, left, items, BranchSense::IfTrue, matched);
+            let chain = branch_membership_display(cx, left, items, BranchSense::IfTrue, matched);
             let join = join.unwrap_or_else(|| cx.begin_join());
             let negated = op == CmpOp::NotIn;
             cx.join_exit(&join, ExprDesc::Bool(negated), None);
             cx.bind(matched);
-            cx.end_join(join, ExprDesc::Bool(!negated))
+            let result = cx.end_join(join, ExprDesc::Bool(!negated));
+            cx.emit().membership(chain, items.len() as u32, negated, false);
+            result
         }
     }
 }
@@ -650,7 +656,9 @@ fn branch_comparison(
                     } else {
                         sense
                     };
-                    branch_membership_display(cx, left, items, sense, target);
+                    let chain = branch_membership_display(cx, left, items, sense, target);
+                    cx.emit()
+                        .membership(chain, items.len() as u32, op == CmpOp::NotIn, true);
                 }
             }
         } else {

@@ -11,7 +11,9 @@ use std::fmt::{self, Write};
 use abi::{CmpFlags, CommonConst, Ins, Op, Operands, Role, SiteKind, Wide};
 use fast_hash::FastSet;
 
-use crate::code::{CellSource, CodeFlags, CodeUnit, Constant, IterSite, NameIdx, PositionEntry};
+use crate::code::{
+    CellSource, CodeFlags, CodeUnit, Constant, IterSite, MembershipRegion, NameIdx, PositionEntry,
+};
 use crate::live::{LiveSets, live_sets};
 use crate::opflags::{
     FORMAT_HAS_SPEC, IMPORT_EAGER, IMPORT_LAZY, IMPORT_LEVEL_SHIFT, IMPORT_MODE_MASK,
@@ -228,6 +230,7 @@ pub fn write_block<L: Listing + ?Sized>(
         }
         out.push('\n');
     }
+    write_membership(out, &code.membership)?;
     if !code.cells.is_empty() {
         out.push_str("  cells: ");
         for (i, cell) in code.cells.iter().enumerate() {
@@ -448,6 +451,27 @@ pub fn write_temporaries(
         flush(out, last)?;
     }
     out.push('}');
+    Ok(())
+}
+
+/// The `membership:` header line of a listing, when `regions` has any: each region as
+/// `START..END ITEMS in|not_in`, a condition's followed by `if_true TARGET` or
+/// `if_false TARGET` (codegen.md §2.2.3).
+pub fn write_membership(out: &mut String, regions: &[MembershipRegion]) -> fmt::Result {
+    if regions.is_empty() {
+        return Ok(());
+    }
+    out.push_str("  membership: ");
+    for (i, region) in regions.iter().enumerate() {
+        separator(out, i);
+        let test = if region.negated { "not_in" } else { "in" };
+        write!(out, "{}..{} {} {test}", region.start, region.end, region.items)?;
+        if let Some(jump) = region.jump {
+            let sense = if jump.if_true { "if_true" } else { "if_false" };
+            write!(out, " {sense} {}", jump.target)?;
+        }
+    }
+    out.push('\n');
     Ok(())
 }
 

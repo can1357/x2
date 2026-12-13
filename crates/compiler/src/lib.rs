@@ -91,12 +91,13 @@ pub mod build {
 pub use code::{
     BranchHint, CallSite, CellDesc, CellIdx, CellSource, ClassPattern, CodeFlags, CodeUnit,
     ConstIdx, Constant, EnvSpec, ExceptionEntry, FunctionInputs, FunctionSpec, Int, Intrinsic,
-    IterSite, LimitError, Location, MAX_FRAMESIZE, MAX_PARAMETERS, NameIdx, PositionEntry, Sites,
-    VirtualTuple, lookup_branch_hint,
+    IterSite, LimitError, Location, MAX_FRAMESIZE, MAX_PARAMETERS, MembershipJump,
+    MembershipRegion, NameIdx, PositionEntry, Sites, VirtualTuple, lookup_branch_hint,
 };
 pub use decode::{DecodeError, Instruction, StepSites, decode, step_sites};
 pub use disasm::{
-    Listing, Text, disassemble, dump_live, write_instruction, write_listing, write_temporaries,
+    Listing, Text, disassemble, dump_live, write_instruction, write_listing, write_membership,
+    write_temporaries,
 };
 pub use driver::{Options, compile, compile_source, compile_with_options, compile_with_warnings};
 pub use live::{

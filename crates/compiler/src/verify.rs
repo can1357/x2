@@ -8,6 +8,7 @@ use abi::{CmpFlags, CommonConst, Op, Role, SiteKind, Span};
 
 use crate::code::{
     CellSource, CodeFlags, CodeUnit, Constant, IterSite, MAX_FRAMESIZE, MAX_PARAMETERS,
+    MembershipRegion,
 };
 use crate::decode::{Instruction, decode, projected_call, projected_resume};
 use crate::live::{Graph, TempSets};
@@ -982,6 +983,69 @@ fn verify_site_names(code: &CodeUnit) -> Result<(), VerifyError> {
     Ok(())
 }
 
+/// Membership regions (codegen.md §2.2.3) only drive `dis`'s presentation, which places up
+/// to three CPython instructions on the region's words and hides the rest: each region
+/// starts with a compare-and-branch, spans at least three words, ends at an instruction start
+/// and follows the previous one; a condition's jump goes to an instruction start; and no
+/// jump from outside the region and no exception-table boundary lands inside it.
+fn verify_membership(code: &CodeUnit, instructions: &[Instruction]) -> Result<(), VerifyError> {
+    if code.membership.is_empty() {
+        return Ok(());
+    }
+    let length = code.code.len() as u32;
+    let mut previous_end = 0;
+    for region in &code.membership {
+        let starts_chain = instructions
+            .binary_search_by_key(&region.start, |ins| ins.pc)
+            .is_ok_and(|index| matches!(instructions[index].op, Op::BR_CMP_VV | Op::BR_CMP_VK));
+        if region.start < previous_end
+            || !starts_chain
+            || region.end.saturating_sub(region.start) < 3
+            || !(region.end == length || boundary(instructions, region.end))
+            || !(1..=MembershipRegion::MAX_ITEMS).contains(&region.items)
+            || region
+                .jump
+                .is_some_and(|jump| !boundary(instructions, jump.target))
+        {
+            return Err(error(
+                code,
+                Some(region.start),
+                "membership",
+                "invalid membership region",
+            ));
+        }
+        previous_end = region.end;
+    }
+    // The region holding `pc`, if any.
+    let region = |pc: u32| {
+        let index = code.membership.partition_point(|region| region.start <= pc);
+        index
+            .checked_sub(1)
+            .map(|index| code.membership[index])
+            .filter(|region| pc < region.end)
+    };
+    let interior = |pc: u32| region(pc).is_some_and(|region| pc != region.start);
+    let entered = instructions.iter().any(|ins| {
+        region(ins.pc).is_none()
+            && ins
+                .jump()
+                .is_some_and(|(target, _)| u32::try_from(target).is_ok_and(interior))
+    });
+    let split = code
+        .exceptions
+        .iter()
+        .any(|entry| interior(entry.start) || interior(entry.end) || interior(entry.target));
+    if entered || split {
+        return Err(error(
+            code,
+            None,
+            "membership",
+            "a jump or exception boundary lands inside a membership region",
+        ));
+    }
+    Ok(())
+}
+
 fn verify_tables(
     code: &CodeUnit,
     instructions: &[Instruction],
@@ -1008,6 +1072,7 @@ fn verify_tables(
         }
         previous_end = entry.end;
     }
+    verify_membership(code, instructions)?;
     if code.positions.first().is_none_or(|entry| entry.pc != 0) {
         return Err(error(
             code,

@@ -1031,9 +1031,10 @@ co_cellvars co_freevars co_names co_consts co_stacksize co_code co_linetable co_
 co_positions() replace() __repr__` with the derivations in the `code` module docs.
 
 **Bytecode attributes.** CPython bytecode is unavailable for ordinary x2 code objects (ADR 0011): `co_code` and
-`_co_code_adaptive` are x2's opaque bytecode (CPython `NOP` units carrying `x2w\x04`, a build
+`_co_code_adaptive` are x2's opaque bytecode (CPython `NOP` units carrying `x2w\x05`, a build
 magic, canonical words and position-based execution tables, including the virtual tuple
-descriptors of [ADR 0229](../adr/0229-virtual-tuple-locals.md)). `co_linetable` encodes the same
+descriptors of [ADR 0229](../adr/0229-virtual-tuple-locals.md) and the membership regions of
+[ADR 0230](../adr/0230-dis-presents-lowered-membership.md)). `co_linetable` encodes the same
 locations as `co_positions()` in CPython's location format, one code unit per x2 word, not per
 opaque `NOP`. `co_exceptiontable` is `b""` and `co_lnotab` is gone. `replace()` accepts opaque
 bytecode and the code object's own location table. `types.CodeType(...)` decodes the payload
@@ -1051,8 +1052,8 @@ opcode if its location table exceeds 64 KiB. One code word is one two-byte code 
 fast-locals-plus order (`callables::locals_plus`: `co_varnames`, the non-parameter cells, `co_freevars`); stand-ins raise
 `NotImplementedError('CPython bytecode is not available for x2 code objects')`. The stdlib `dis` presents x2 code in
 CPython's instruction vocabulary (ADR 0094, `_x2`'s `dis_view`); `callables::{visible_consts,
-name_indices}` give it the `co_consts`/`co_names` positions, and `code::opaque_words` reads
-just the canonical words from the wire prefix.
+name_indices}` give it the `co_consts`/`co_names` positions, and `code::opaque_code` reads
+just the canonical words and membership regions (ADR 0230) from the wire prefix.
 
 `replace(vm, code: Gc<Code>, changes: &CodeReplace) -> PyResult<Gc<Code>>` builds a runnable copy
 (`code.replace`, `code.__replace__`, ADR 0036): canonical words copied, a fresh execution copy,

@@ -13,7 +13,7 @@ use super::CODE_FLAGS;
 use crate::code::{
     CallSite, CellDesc, CellSource, ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant,
     EnvSpec, ExceptionEntry, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, Location, NameIdx,
-    PositionEntry, Sites, VirtualTuple,
+    MembershipJump, MembershipRegion, PositionEntry, Sites, VirtualTuple,
 };
 use crate::opflags::*;
 
@@ -191,13 +191,14 @@ fn parse_block<'a>(header: Line<'a>, body: &[Line<'a>]) -> Result<Block<'a>> {
         filename: filename.into_owned().into_boxed_str(),
         first_line, flags, argcount, posonly, kwonly, nlocals, framesize,
         code: Vec::new(), consts: Vec::new(), children: Vec::new(), names: Vec::new(),
-        slot_names: Vec::new(), virtual_tuples: Vec::new(), cells: Vec::new(), sites: Sites::default(),
+        slot_names: Vec::new(), virtual_tuples: Vec::new(), membership: Vec::new(), cells: Vec::new(), sites: Sites::default(),
         exceptions: Vec::new(),
         positions: Vec::new(), loops: Vec::new(), docstring: None, live_tops: Vec::new(),
     };
     let mut child_count = None;
     let mut slots = None;
     let mut virtual_tuples = None;
+    let mut membership = None;
     let mut cells = None;
     let mut sites = None;
     let mut consts = None;
@@ -227,6 +228,7 @@ fn parse_block<'a>(header: Line<'a>, body: &[Line<'a>]) -> Result<Block<'a>> {
                 let field = match key {
                     "slots" => &mut slots,
                     "virtual_tuples" => &mut virtual_tuples,
+                    "membership" => &mut membership,
                     "cells" => &mut cells,
                     "sites" => &mut sites,
                     "names" => &mut names,
@@ -262,6 +264,37 @@ fn parse_block<'a>(header: Line<'a>, body: &[Line<'a>]) -> Result<Block<'a>> {
                 slot: line.index(slot, "r")?,
                 first: line.index(first, "r")?,
                 len: line.number(len)?,
+            });
+        }
+    }
+    if let Some((line, text)) = membership {
+        for entry in list(text) {
+            let (range, rest) = word(entry);
+            let (start, end) = line.split(range, "..")?;
+            let (items, rest) = word(rest);
+            let (test, rest) = word(rest);
+            let negated = match test {
+                "in" => false,
+                "not_in" => true,
+                _ => return Err(line.error(format!("invalid membership test {test:?}"))),
+            };
+            let jump = if rest.is_empty() {
+                None
+            } else {
+                let (sense, target) = word(rest);
+                let if_true = match sense {
+                    "if_true" => true,
+                    "if_false" => false,
+                    _ => return Err(line.error(format!("invalid membership jump {sense:?}"))),
+                };
+                Some(MembershipJump { if_true, target: line.number(target)? })
+            };
+            unit.membership.push(MembershipRegion {
+                start: line.number(start)?,
+                end: line.number(end)?,
+                items: line.number(items)?,
+                negated,
+                jump,
             });
         }
     }

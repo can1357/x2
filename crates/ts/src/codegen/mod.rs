@@ -1325,6 +1325,7 @@ impl<'a> Cx<'a> {
             names: Vec::new(),
             slot_names: Vec::new(),
             virtual_tuples: Vec::new(),
+            membership: Vec::new(),
             cells: Vec::new(),
             sites: Sites::default(),
             exceptions: Vec::new(),
