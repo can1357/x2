@@ -34,10 +34,10 @@ use crate::{attrs, tuple};
 /// A function pointer or static reference as a word, 0 for `None` (heap images record
 /// such words as offsets of the executable).
 pub fn static_word<T: Copy>(value: Option<T>) -> u64 {
-    const { assert!(size_of::<T>() == size_of::<u64>()) };
+    const { assert!(size_of::<T>() == size_of::<usize>()) };
     // SAFETY: `T` is a pointer-sized function pointer or reference (checked above), whose
     // bits are its address.
-    value.map_or(0, |value| unsafe { transmute_copy::<T, u64>(&value) })
+    value.map_or(0, |value| unsafe { transmute_copy::<T, usize>(&value) as u64 })
 }
 
 /// The function pointer or static reference [`static_word`] made, moved by `slide`; `None`
@@ -47,10 +47,10 @@ pub fn static_word<T: Copy>(value: Option<T>) -> u64 {
 /// `word` is 0 or a `T` of this executable's build captured by [`static_word`] in a process
 /// whose executable lay `slide` bytes away (wrapping).
 pub unsafe fn word_static<T: Copy>(word: u64, slide: usize) -> Option<T> {
-    const { assert!(size_of::<T>() == size_of::<u64>()) };
-    let moved = word.wrapping_add(slide as u64);
+    const { assert!(size_of::<T>() == size_of::<usize>()) };
+    let moved = (word as usize).wrapping_add(slide);
     // SAFETY: the caller guarantees the moved word is the address of a `T`.
-    (word != 0).then(|| unsafe { transmute_copy::<u64, T>(&moved) })
+    (word != 0).then(|| unsafe { transmute_copy::<usize, T>(&moved) })
 }
 
 /// What [`Classifier`] knows of the object kinds defined above this crate (the vm's
@@ -195,7 +195,7 @@ const TYPE_DATA: [Range<usize>; 6] = [
 ];
 
 const _: () = assert!(
-    size_of::<Option<&'static crate::typeobj::BufferOps>>() == 16,
+    size_of::<Option<&'static crate::typeobj::BufferOps>>() == 2 * size_of::<usize>(),
     "a type's buffer table is a two-word trait object reference"
 );
 

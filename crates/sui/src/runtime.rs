@@ -1796,7 +1796,7 @@ impl SuiRuntime {
                     }
                     self.sync_pub_mask_for(vm, instance);
                     let eq = values_structurally_equal(local_val, global_val);
-                    return Ok(Value::bool(if equal { eq } else { !eq }));
+                    return Ok(Value::from_bool(if equal { eq } else { !eq }));
                 }
             }
 
@@ -3700,7 +3700,7 @@ fn eval_fast_atom(
 ) -> Option<Value> {
     match atom {
         FastAtom::Int(n) => Value::int(*n),
-        FastAtom::Bool(b) => Some(Value::bool(*b)),
+        FastAtom::Bool(b) => Some(Value::from_bool(*b)),
         FastAtom::Str(s) => intern::intern_str(&mut vm.rt, s).ok(),
         FastAtom::Ident(name) => {
             if let Some((_, v)) = locals.iter().rev().find(|(n, _)| *n == name.as_str()) {
@@ -3739,7 +3739,7 @@ fn eval_fast_expr(
             let lv = eval_fast_atom(vm, globals, locals, lhs)?;
             let rv = eval_fast_atom(vm, globals, locals, rhs)?;
             let eq = values_structurally_equal(lv, rv);
-            Some(Value::bool(if *equal { eq } else { !eq }))
+            Some(Value::from_bool(if *equal { eq } else { !eq }))
         }
     }
 }
