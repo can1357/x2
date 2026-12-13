@@ -184,3 +184,24 @@ fn a_trace_ending_before_an_inlined_call_keeps_the_arguments_its_binder_packed()
         assert_eq!(numbers(&run("packed.py", PACKED_CALL, args).0), [16_000], "with {args:?}");
     }
 }
+
+#[test]
+fn a_varying_inner_js_loop_retires_its_unrolled_nest_and_traces_independently() {
+    let fixture = include_str!("data/jit_nest_varying_inner.js");
+    let (off, _) = run("nest_varying.js", fixture, &["--jit=off", "--baseline=off"]);
+    for args in [
+        &["--jit=on", "--baseline=off", "--jit-hotloop=3", "--jit-dump=trace"][..],
+        &["--jit=on", "--baseline=on", "--jit-dump=trace"],
+    ] {
+        let (stdout, stderr) = run("nest_varying.js", fixture, args);
+        assert_eq!(stdout, off, "{args:?}");
+        assert!(
+            !stderr.contains("side trace starts at a compiled loop"),
+            "inner loop side trace aborted at compiled loop with {args:?}:\n{stderr}"
+        );
+        assert!(
+            stderr.lines().any(|line| line.contains("Loop at blockedMix pc ") && !line.contains("(retired)")),
+            "expected a live loop trace in blockedMix with {args:?}:\n{stderr}"
+        );
+    }
+}

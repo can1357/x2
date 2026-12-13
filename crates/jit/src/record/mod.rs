@@ -269,6 +269,9 @@ pub struct Finished {
     pub body_snap: Option<u32>,
     /// How the trace ends.
     pub link: Link,
+    /// Inner loops unrolled into a root loop trace (`(code, header)`), so a hot exit inside
+    /// one retires the flattened nest even when the inner loop never handed its trip over.
+    pub unrolled_inners: Vec<(Gc<Code>, u32)>,
 }
 
 /// How a finished trace ends (jit.md §14; LuaJIT's link types).
@@ -924,6 +927,9 @@ pub struct Recorder {
     /// Back edges followed through loops without a trace, per loop header (its address in
     /// the execution copy): each unrolled loop gets [`LOOP_UNROLL`] of them.
     unrolled: Vec<(usize, u32)>,
+    /// Inner loops unrolled into a root loop recording (`(code, header)`), excluding the
+    /// root's own strip-unrolled header and `BOUNDED_LOOPS` code.
+    unrolled_inners: Vec<(Gc<Code>, u32)>,
     /// The path of the root loop iteration being recorded (a hash of the instruction
     /// addresses it went through), and those of the iterations already recorded: the strip
     /// unroll keeps the group a whole number of periods of the paths ([`strip_admits`]).
@@ -1276,6 +1282,7 @@ impl Recorder {
             chain_at: 0,
             passed_start: false,
             unrolled: Vec::new(),
+            unrolled_inners: Vec::new(),
             strip_path: STRIP_PATH_SEED,
             strip_paths: Vec::new(),
             call_insn: None,
@@ -4635,6 +4642,19 @@ impl Recorder {
         let abort = if self.side && (anchor || region) && self.count == 0 {
             Some("side trace starts at a compiled loop")
         } else if (anchor && !strip) || (backward && !unrolls && !instunroll) {
+            if !inlined && self.is_loop_root() && backward && !anchor && !unrolls && !instunroll {
+                // An inner straight-line JS numeric region hides its loop counter from the
+                // tracing engine, so an outer loop keeps aborting here instead of letting
+                // the inner loop trace and link the outer loop back via a side trace.
+                // SAFETY: the recording's thread has its engine registered for its life.
+                if unsafe { Engine::of(vm) }
+                    .and_then(Engine::baseline)
+                    .is_some_and(|tier| tier.retire_js_region(self.code, offset, true))
+                {
+                    // SAFETY: `offset` is a live loop header of `self.code`.
+                    unsafe { *self.code.loop_counter(offset) = 1 };
+                }
+            }
             Some("inner loop")
         } else if unrolls && self.unrolled_at(offset) >= LOOP_UNROLL {
             Some("loop unroll limit")
@@ -4790,6 +4810,17 @@ impl Recorder {
             match self.unrolled.iter_mut().find(|(at, _)| *at == key) {
                 Some((_, count)) => *count += 1,
                 None => self.unrolled.push((key, 1)),
+            }
+            if self.is_loop_root()
+                && !inlined
+                && offset != self.header
+                && !self.code.jit_policy().contains(vm::code::JitPolicy::BOUNDED_LOOPS)
+                && !self
+                    .unrolled_inners
+                    .iter()
+                    .any(|(code, at)| code.as_ptr() == self.code.as_ptr() && *at == offset)
+            {
+                self.unrolled_inners.push((self.code, offset));
             }
         }
         self.st = *st;
@@ -8262,6 +8293,7 @@ impl TraceRecorder {
             max_frames,
             body_snap,
             link,
+            unrolled_inners,
             ..
         } = recorder;
         if verify && let Err(error) = verify::verify(&ir, Some(crate::helpers::table())) {
@@ -8293,6 +8325,7 @@ impl TraceRecorder {
             max_frames,
             body_snap,
             link,
+            unrolled_inners,
         };
         if let Some(backend) = self.backend.get() {
             let code = trace.start.code;

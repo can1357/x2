@@ -71,6 +71,7 @@ impl record::Backend for Compiler {
             max_top,
             max_frames,
             link,
+            unrolled_inners,
             ..
         } = trace;
         let extent = (max_top, max_frames);
@@ -91,6 +92,14 @@ impl record::Backend for Compiler {
         if installed.is_err() && engine.options().dump() & vm::state::JIT_DUMP_IR != 0 {
             let text = crate::ir::dump::dump(&ir);
             crate::listing::write_stdout(&format!("[jit] uninstalled ir\n{text}"));
+        }
+        if installed.is_ok()
+            && !unrolled_inners.is_empty()
+            && start.kind == AnchorKind::Loop
+            && start.parent.is_none()
+            && (link == Link::Loop || used_plain)
+        {
+            engine.note_unrolled_inners(start.pc.addr(), &unrolled_inners);
         }
         if let Ok(id) = installed
             && engine.options().retain() & vm::state::JIT_DUMP_IR != 0

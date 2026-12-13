@@ -5626,6 +5626,29 @@ impl Engine {
         }
     }
 
+    /// Records inner loops unrolled into an installed root loop trace (`outer`), so a hot
+    /// exit inside one retires the flattened nest and lets the inner loop trace on its own
+    /// even when the outer loop tripped before the inner loop handed its trip over.
+    pub(crate) fn note_unrolled_inners(&self, outer: usize, inners: &[(Gc<Code>, u32)]) {
+        let mut state = self.state.borrow_mut();
+        if state.no_nest.contains(&outer) {
+            return;
+        }
+        state.nests.insert(outer);
+        for &(code, anchor) in inners {
+            state.deferred.insert(code.at(anchor).addr());
+        }
+        let handed = state.handed.entry(outer).or_default();
+        for &(code, anchor) in inners {
+            if !handed
+                .iter()
+                .any(|(existing, at)| existing.as_ptr() == code.as_ptr() && *at == anchor)
+            {
+                handed.push((code, anchor));
+            }
+        }
+    }
+
     /// The nest of the loop header at address `outer` cannot be one trace (its recording
     /// aborted, or a guard inside its trace turned hot): the loops that handed it their trips
     /// are recorded as nests of their own at their next back edge, innermost traces last, so
@@ -5643,7 +5666,7 @@ impl Engine {
             {
                 let mut state = self.state.borrow_mut();
                 if state.blacklist.contains(&pc)
-                    || state.anchors.contains_key(&pc)
+                    || state.anchors.get(&pc).is_some_and(|a| a.trace != BASELINE_ANCHOR)
                     || state.no_nest.contains(&pc)
                 {
                     continue;
@@ -5656,6 +5679,9 @@ impl Engine {
                 } else {
                     state.prompt.insert(pc);
                 }
+            }
+            if let Some(tier) = &self.baseline {
+                tier.retire_js_region(code, anchor, false);
             }
             // SAFETY: the counter lives in the code's K block; `handed` rooted the code.
             unsafe { *code.loop_counter(anchor) = 1 };

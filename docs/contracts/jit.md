@@ -843,11 +843,17 @@ module.
   exit of an installed nest root inside a loop that handed its trip on (`Engine::nest_left`:
   the exit's pc, or the return pc of one of its frames, lies in such a loop's extent, the
   root's own loop apart) retires the root (`loop nest at pc A left at exit E`, then `loop
-  nest left its path`). Either failure calls `Engine::nest_failed`: the header moves from
-  `nests` to `no_nest`, and every loop that handed it a trip gets its counter set to 1 and
-  enters `nests` when loops handed trips to it in turn, else `prompt` (an ordinary recording,
-  put off like a nest's while its iterator has no item left). A flush clears all of it. An
-  engine without a backend (nothing installs) never hands a trip over.
+  nest left its path`). An installed root loop trace that unrolled inner loops registers them in `nests`, `deferred`
+  and `handed` the same way, even when the outer loop tripped first (for example while an inner
+  JavaScript loop ran inside a baseline numeric region). Either failure calls
+  `Engine::nest_failed`: the header moves from `nests` to `no_nest`, and every inner loop gets
+  any active baseline numeric region retired, its counter set to 1 and enters `nests` when loops
+  handed trips to it in turn, else `prompt` (an ordinary recording, put off like a nest's while
+  its iterator has no item left). Likewise, an outer root loop recording that aborts with
+  `inner loop` at a straight-line (non-branchy) baseline numeric region retires that region and
+  arms its counter to 1 so the inner loop can trace and link the outer loop back via a side
+  trace. A flush clears all of it. An engine without a backend (nothing installs) never hands a
+  trip over.
 - **Short inner loops.** `Engine::unroll_inner(header)` (blacklisted, retired for short runs, or
   last given up as "left the loop") and `Engine::short_inner_trace(header)` (a live loop trace
   whose measured runs, at least 64, average at most `SHORT_INNER_NANOS` = 60 ns modelled plus two passes over its work) let a root

@@ -189,6 +189,8 @@ pub(crate) struct RegionState {
     rejects: Cell<u32>,
     /// Bindings that entered the region.
     entered: Cell<u32>,
+    /// Whether the region contains an internal multi-block CFG branch.
+    branchy: bool,
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -198,8 +200,8 @@ impl RegionState {
     const RETIRE_REJECTS: u32 = 32;
     const RETIRE_RATIO: u32 = 16;
 
-    pub(crate) fn new(header: u32) -> Self {
-        Self { header, ..Self::default() }
+    pub(crate) fn new(header: u32, branchy: bool) -> Self {
+        Self { header, branchy, ..Self::default() }
     }
 
     pub(crate) const fn header(&self) -> u32 {
@@ -1013,6 +1015,34 @@ impl Tier {
         #[cfg(not(target_arch = "aarch64"))]
         {
             let _ = (code, header);
+            false
+        }
+    }
+
+    /// Retires the baseline numeric region at `header` of `code` so the tracing JIT can own
+    /// the loop (and link outer-loop side traces around it). With `only_linear`, multi-block
+    /// numeric CFGs are kept. Returns whether an active region was retired.
+    pub(crate) fn retire_js_region(&self, code: Gc<Code>, header: u32, only_linear: bool) -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let state = self.state.borrow();
+            let Some(record) = state.records.get(&code.as_ptr().addr()) else {
+                return false;
+            };
+            let Ok(at) = record.js_regions.binary_search_by_key(&header, |region| region.header)
+            else {
+                return false;
+            };
+            let region = &record.js_regions[at];
+            if region.retired.get() || (only_linear && region.branchy) {
+                return false;
+            }
+            region.retired.set(true);
+            true
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = (code, header, only_linear);
             false
         }
     }

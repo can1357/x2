@@ -2190,8 +2190,10 @@ fn assemble_with(input: &Input<'_>, long_tests: bool) -> Result<Assembled, Unfin
     compiler.asm.b(Target::Far(Far::ExitWord));
     let plans = region::plans(input);
     // Each region's state has its final address before its code names it.
-    let js_regions: Box<[super::RegionState]> =
-        plans.iter().map(|plan| super::RegionState::new(plan.header() as u32)).collect();
+    let js_regions: Box<[super::RegionState]> = plans
+        .iter()
+        .map(|plan| super::RegionState::new(plan.header() as u32, plan.is_branchy()))
+        .collect();
     let mut regions = plans.into_iter().zip(js_regions.iter()).peekable();
     let mut starts = Vec::with_capacity(words);
     let mut pc = 0;

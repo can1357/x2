@@ -91,6 +91,28 @@ impl Plan {
     pub(super) fn header(&self) -> usize {
         self.ops[0].pc
     }
+
+    /// Whether the planned loop contains an internal conditional branch whose arms both
+    /// stay inside the region (a multi-block numeric CFG rather than a straight path with
+    /// guard exits).
+    pub(super) fn is_branchy(&self) -> bool {
+        let Some(first) = self.ops.first().map(|at| at.pc) else {
+            return false;
+        };
+        let last = self.ops.last().map_or(first, |at| at.pc);
+        let in_region = |target: usize| {
+            (first..=last).contains(&target)
+                && self
+                    .ops
+                    .binary_search_by_key(&target, |at| at.pc)
+                    .is_ok_and(|i| !matches!(self.ops[i].ins, Inst::Exit))
+        };
+        self.ops.iter().any(|at| {
+            matches!(at.ins, Inst::Branch(..))
+                && at.pc != last
+                && at.ins.successors(at.next).into_iter().flatten().all(in_region)
+        })
+    }
 }
 fn bits(mut set: u64) -> impl Iterator<Item = usize> {
     core::iter::from_fn(move || {
