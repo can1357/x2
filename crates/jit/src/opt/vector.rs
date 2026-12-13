@@ -585,7 +585,7 @@ fn spans_apart_structural(ir: &IrBuf, a: IrRef, b: IrRef, lp: IrRef) -> bool {
         let r = IrRef(raw);
         let ins = ir.ins(r);
         match ins.op() {
-            IrOp::CALLS | IrOp::CALLG => apart = false,
+            op if op.is_call_point() => apart = false,
             IrOp::GE if ins.t.is_guard() => {
                 if pair(ins.ref1(), IrOp::MAX, Field::JsTaByteOffset)
                     && pair(ins.ref2(), IrOp::MIN, Field::JsTaByteEnd)

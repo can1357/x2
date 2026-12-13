@@ -81,8 +81,6 @@ pub(crate) enum SlpOutput {
         first: IrRef,
         ptr0: IrRef,
         root: u8,
-        /// Original scalar store order as lane indices (for exact scalar fallback ordering).
-        store_order: [u8; 4],
     },
     /// Four scalar output definitions extracted before their first consumer/guard.
     Scalar {
@@ -109,6 +107,10 @@ pub(crate) struct SlpPacket {
     /// Subset of `suppressed` that are `Scalar` output refs (need `release_spill` when skipped).
     pub scalar_out_suppressed: [IrRef; 8],
     pub scalar_out_suppressed_count: u8,
+    /// Unified program-order store schedule across all `Store` outputs as `(out_idx, lane)`,
+    /// preserving exact cross-output interleaving on scalar fallback.
+    pub store_schedule: [(u8, u8); 4 * MAX_SLP_STORE_OUTPUTS],
+    pub store_schedule_len: u8,
     /// Runtime 16-byte disjointness flags for store output pairs `[(0, 1), (0, 2), (1, 2)]`.
     pub need_w_disjoint: [bool; 3],
     /// Number of ALU/shift vector nodes (`Un`/`Bin`/`ShiftImm`).
@@ -266,7 +268,10 @@ fn decompose_i64_index(ir: &IrBuf, r: IrRef, terms: &mut Vec<IrRef>, c: &mut i64
             && ir.ty(r).base() == IrType::I64
             && let Some(raw) = ir.const_raw(r)
         {
-            *c = c.wrapping_add(raw as i64);
+            let Some(next) = c.checked_add(raw as i64) else {
+                return false;
+            };
+            *c = next;
             return true;
         }
         return false;
@@ -433,8 +438,6 @@ struct StoreSeed {
     ptr0: IrRef,
     stores: [IrRef; 4],
     vals: [IrRef; 4],
-    /// Order of original stores as lane indices (`0..4`).
-    store_order: [u8; 4],
 }
 
 /// Seeds up to 2 contiguous 4-lane 32-bit `XSTORE` groups in a guard-free region.
@@ -487,17 +490,13 @@ fn seed_stores(ir: &IrBuf, lp: IrRef, region: Region) -> Vec<StoreSeed> {
         group.sort_by_key(|&j| raw_stores[j].addr.const_off);
         for win in group.windows(4) {
             let c0 = raw_stores[win[0]].addr.const_off;
-            if raw_stores[win[1]].addr.const_off == c0 + 1
-                && raw_stores[win[2]].addr.const_off == c0 + 2
-                && raw_stores[win[3]].addr.const_off == c0 + 3
+            if c0.checked_add(1) == Some(raw_stores[win[1]].addr.const_off)
+                && c0.checked_add(2) == Some(raw_stores[win[2]].addr.const_off)
+                && c0.checked_add(3) == Some(raw_stores[win[3]].addr.const_off)
             {
-                let mut by_prog = [(0_u8, raw_stores[win[0]].r); 4];
                 for lane in 0..4 {
                     used[win[lane]] = true;
-                    by_prog[lane] = (lane as u8, raw_stores[win[lane]].r);
                 }
-                by_prog.sort_by_key(|&(_, r)| r);
-                let store_order = [by_prog[0].0, by_prog[1].0, by_prog[2].0, by_prog[3].0];
                 seeds.push(StoreSeed {
                     addr0: raw_stores[win[0]].addr,
                     ptr0: raw_stores[win[0]].ptr,
@@ -513,7 +512,6 @@ fn seed_stores(ir: &IrBuf, lp: IrRef, region: Region) -> Vec<StoreSeed> {
                         raw_stores[win[2]].val,
                         raw_stores[win[3]].val,
                     ],
-                    store_order,
                 });
                 break;
             }
@@ -551,7 +549,87 @@ fn phi_low32_ext(
     if demand.is_u32(ir, rref) {
         return Some(ScalarExt::Unsigned);
     }
-    // Check all exiting snapshots referencing lref or rref: must be tagged `SnapEntry::I32`.
+    // Transitive low-32 demand proof across all consumers and exiting snapshots:
+    // every value transitively fed by `lref`/`rref` must either be narrowed via an unguarded
+    // `i64 -> i32|u32` `CONV` or stay within low-32-only operations and `SnapEntry::I32` exits.
+    let mut visited: Vec<IrRef> = Vec::with_capacity(16);
+    let mut worklist: Vec<IrRef> = Vec::with_capacity(16);
+    for seed in [lref, rref] {
+        if !seed.is_const() && !visited.contains(&seed) {
+            visited.push(seed);
+            worklist.push(seed);
+        }
+    }
+    while let Some(cur) = worklist.pop() {
+        for raw in (lp.0 + 1)..ir.nins().0 {
+            let r = IrRef(raw);
+            let ins = ir.ins(r);
+            let op = ins.op();
+            if op == IrOp::NOP {
+                continue;
+            }
+            let info = op.info();
+            let r1 = info.op1 == Operand::Ref && ins.ref1() == cur;
+            let r2 = info.op2 == Operand::Ref && ins.ref2() == cur;
+            if !r1 && !r2 {
+                continue;
+            }
+            if op == IrOp::PHI {
+                if ins.t.base() != IrType::I64 {
+                    return None;
+                }
+                for peer in [ins.ref1(), ins.ref2()] {
+                    if !peer.is_const() && !visited.contains(&peer) {
+                        if visited.len() >= 128 {
+                            return None;
+                        }
+                        visited.push(peer);
+                        worklist.push(peer);
+                    }
+                }
+                continue;
+            }
+            if ins.t.is_guard() {
+                return None;
+            }
+            match op {
+                IrOp::CONV => {
+                    if conv_src(ins.op2).base() == IrType::I64
+                        && matches!(conv_dst(ins.op2).base(), IrType::I32 | IrType::U32)
+                    {
+                        // Narrowing to 32 bits terminates the low-32 demand chain.
+                        continue;
+                    }
+                    return None;
+                }
+                IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::BAND | IrOp::BOR | IrOp::BXOR
+                | IrOp::BNOT | IrOp::NEG => {
+                    if ins.t.base() != IrType::I64 {
+                        return None;
+                    }
+                }
+                IrOp::BSHL => {
+                    if ins.t.base() != IrType::I64
+                        || r2
+                        || decode_shift_ki64(ir, ins.ref2()).is_none()
+                    {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            // If `WordDemand` already proved this intermediate node is low-32-only, no need to
+            // trace past it; otherwise continue tracing all of its consumers.
+            if !demand.is_i32(ir, r) && !demand.is_u32(ir, r) && !visited.contains(&r) {
+                if visited.len() >= 128 {
+                    return None;
+                }
+                visited.push(r);
+                worklist.push(r);
+            }
+        }
+    }
+    // Every exiting snapshot referencing any visited ref must be tagged `SnapEntry::I32`.
     for (sid, &can_exit) in exiting.iter().enumerate() {
         if !can_exit {
             continue;
@@ -561,45 +639,9 @@ fn phi_low32_ext(
                 continue;
             }
             let v = entry.value();
-            if (v == lref || v == rref) && (!entry.is_i32() || entry.is_store()) {
+            if visited.contains(&v) && (!entry.is_i32() || entry.is_store()) {
                 return None;
             }
-        }
-    }
-    // Check every body instruction reading lref or rref only depends on low 32 bits.
-    for raw in (lp.0 + 1)..ir.nins().0 {
-        let r = IrRef(raw);
-        let ins = ir.ins(r);
-        let op = ins.op();
-        if op == IrOp::NOP || op == IrOp::PHI {
-            continue;
-        }
-        let info = op.info();
-        let reads = (info.op1 == Operand::Ref && (ins.ref1() == lref || ins.ref1() == rref))
-            || (info.op2 == Operand::Ref && (ins.ref2() == lref || ins.ref2() == rref));
-        if !reads {
-            continue;
-        }
-        if ins.t.is_guard() {
-            return None;
-        }
-        let ok = match op {
-            IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::BAND | IrOp::BOR | IrOp::BXOR
-            | IrOp::BNOT | IrOp::NEG => ins.t.base() == IrType::I64,
-            IrOp::BSHL => {
-                ins.t.base() == IrType::I64
-                    && ins.ref2() != lref
-                    && ins.ref2() != rref
-                    && decode_shift_ki64(ir, ins.ref2()).is_some()
-            }
-            IrOp::CONV => {
-                conv_src(ins.op2).base() == IrType::I64
-                    && matches!(conv_dst(ins.op2).base(), IrType::I32 | IrType::U32)
-            }
-            _ => false,
-        };
-        if !ok {
-            return None;
         }
     }
     Some(ScalarExt::Signed)
@@ -870,9 +912,9 @@ impl<'a> Grower<'a> {
                     && a0.key() == a1.key()
                     && a0.key() == a2.key()
                     && a0.key() == a3.key()
-                    && a1.const_off == a0.const_off + 1
-                    && a2.const_off == a0.const_off + 2
-                    && a3.const_off == a0.const_off + 3
+                    && a0.const_off.checked_add(1) == Some(a1.const_off)
+                    && a0.const_off.checked_add(2) == Some(a2.const_off)
+                    && a0.const_off.checked_add(3) == Some(a3.const_off)
                     && (self.load_mode == LoadMode::All
                         || self.write_views[..self.write_view_count].contains(&a0.view))
                 {
@@ -1300,6 +1342,13 @@ fn schedule(
         check_slp_preheader(ir, earliest, lp, &write_firsts[..store_seeds.len()])?;
     }
 
+    // Ensure distinct external inputs fit in `SlpPacket::extra_uses`'s 48-entry table.
+    ext_inputs.sort_unstable();
+    ext_inputs.dedup();
+    if ext_inputs.len() > 48 {
+        return Err(Reject::Shape);
+    }
+
     // 5. Build final nodes & outputs with exact aliasing flags.
     let mut nodes = grower.nodes;
     let mut need_w_disjoint = [false; 3];
@@ -1310,11 +1359,16 @@ fn schedule(
         }
         let a0 = store_seeds[i].addr0;
         let a1 = store_seeds[j].addr0;
-        if a0.key() == a1.key() && (a0.const_off - a1.const_off).abs() < 4 {
-            return Err(Reject::Dependence);
+        let mut static_disjoint = spans_apart_structural(ir, a0.view, a1.view, lp);
+        if a0.key() == a1.key() {
+            let Some(diff) = a0.const_off.checked_sub(a1.const_off).and_then(i64::checked_abs) else {
+                return Err(Reject::Dependence);
+            };
+            if diff < 4 {
+                return Err(Reject::Dependence);
+            }
+            static_disjoint = true;
         }
-        let static_disjoint = (a0.key() == a1.key() && (a0.const_off - a1.const_off).abs() >= 4)
-            || spans_apart_structural(ir, a0.view, a1.view, lp);
         need_w_disjoint[pi] = !static_disjoint;
     }
 
@@ -1334,7 +1388,9 @@ fn schedule(
             for (oi, ws) in store_seeds.iter().enumerate() {
                 let wa = ws.addr0;
                 if ra.key() == wa.key() {
-                    let diff = (ra.const_off - wa.const_off).abs();
+                    let Some(diff) = ra.const_off.checked_sub(wa.const_off).and_then(i64::checked_abs) else {
+                        return Err(Reject::Dependence);
+                    };
                     if diff == 0 || diff >= 4 {
                         // Identical mapping (reads precede writes) or statically disjoint.
                         span_check[oi] = false;
@@ -1357,16 +1413,26 @@ fn schedule(
         root: 0,
     }; MAX_SLP_OUTPUTS];
     let mut output_count = 0_usize;
+    let mut raw_sched: Vec<(IrRef, u8, u8)> = Vec::with_capacity(store_seeds.len() * 4);
     for (i, s) in store_seeds.iter().enumerate() {
         outputs[output_count] = SlpOutput::Store {
             view: s.addr0.view,
             first: s.addr0.first,
             ptr0: s.ptr0,
             root: root_nodes[i],
-            store_order: s.store_order,
         };
+        for lane in 0..4_u8 {
+            raw_sched.push((s.stores[usize::from(lane)], output_count as u8, lane));
+        }
         output_count += 1;
     }
+    raw_sched.sort_by_key(|&(r, _, _)| r);
+    let mut store_schedule = [(0_u8, 0_u8); 4 * MAX_SLP_STORE_OUTPUTS];
+    for (idx, &(_, oi, lane)) in raw_sched.iter().enumerate() {
+        store_schedule[idx] = (oi, lane);
+    }
+    let store_schedule_len = raw_sched.len() as u8;
+
     let store_n = store_seeds.len();
     for (i, s) in scalar_seeds.iter().enumerate() {
         outputs[output_count] = SlpOutput::Scalar {
@@ -1409,6 +1475,8 @@ fn schedule(
         suppressed_count: suppressed_count as u8,
         scalar_out_suppressed,
         scalar_out_suppressed_count: scalar_out_suppressed_count as u8,
+        store_schedule,
+        store_schedule_len,
         need_w_disjoint,
         alu_ops,
         emitted: false,
@@ -1666,7 +1734,19 @@ pub(crate) fn plan_slp(ir: &IrBuf, lp: IrRef, target: VectorTarget) -> Result<Sl
                 if ok {
                     for s in p_seeds {
                         match grower.grow(s.refs) {
-                            Ok(id) => roots.push(id),
+                            Ok(id)
+                                if !matches!(
+                                    grower.nodes[usize::from(id)],
+                                    SlpNode::Pack(_) | SlpNode::Splat(_)
+                                ) && s.refs.iter().all(|r| grower.members.contains(r)) =>
+                            {
+                                roots.push(id)
+                            }
+                            Ok(_) => {
+                                *last_reject = Reject::Shape;
+                                ok = false;
+                                break;
+                            }
                             Err(e) => {
                                 *last_reject = e;
                                 ok = false;
@@ -1725,7 +1805,7 @@ pub(crate) fn plan_slp(ir: &IrBuf, lp: IrRef, target: VectorTarget) -> Result<Sl
 mod tests {
     use isa::arm64::decode;
 
-    use super::{MAX_SLP_OUTPUTS, SlpOutput, SlpPlan, VectorTarget};
+    use super::{MAX_SLP_OUTPUTS, SlpPlan, VectorTarget};
     use crate::asm::arm64::Arm64;
     use crate::asm::{Input, VectorStatus, assemble};
     use crate::ir::parse::parse;
@@ -1932,14 +2012,11 @@ mod tests {
             let pkt = &plan.packets[0];
             assert_eq!(pkt.output_count, 2);
             assert_eq!(pkt.need_w_disjoint, [false; 3], "same view +0 vs +4 is statically disjoint");
-            for o in 0..2 {
-                match pkt.outputs[o] {
-                    SlpOutput::Store { store_order, .. } => {
-                        assert_eq!(store_order, [perm[0] as u8, perm[1] as u8, perm[2] as u8, perm[3] as u8]);
-                    }
-                    _ => panic!("expected Store output"),
-                }
-            }
+            assert_eq!(pkt.store_schedule_len, 8);
+            let expected: Vec<(u8, u8)> = (0..2_u8)
+                .flat_map(|o| perm.into_iter().map(move |l| (o, l as u8)))
+                .collect();
+            assert_eq!(&pkt.store_schedule[..8], expected.as_slice());
 
             let mut buf = vec![0_u8; 1 << 14];
             let origin = buf.as_ptr() as u64;
@@ -2319,5 +2396,137 @@ snap 3 ins 0037 pc 4 top 10 depth 0 flags 0 count 0 mcofs 0 [ 0:0035 2:0031 3:00
             }
         }
         assert!(matches!(plan_slp(&side_use, find_loop(&side_use)), Err(Reject::Snapshot)));
+    }
+
+    #[test]
+    fn slp_records_exact_interleaved_cross_output_store_schedule_and_hardening_rejects() {
+        // 1. Interleaved 2-output stores: a[0], b[0], b[1], a[1], a[2], b[2], a[3], b[3].
+        let mut text = build_soa_2out([0, 1, 2, 3], false, false);
+        // Replace the 8 non-interleaved XSTOREs at the end of build_soa_2out with interleaved ones.
+        let store_lines: Vec<String> = text
+            .lines()
+            .filter(|l| l.contains(" XSTORE "))
+            .map(String::from)
+            .collect();
+        assert_eq!(store_lines.len(), 8);
+        let interleaved_idx = [0usize, 4, 5, 1, 2, 6, 3, 7];
+        let mut new_text = String::new();
+        let mut st_seen = 0_usize;
+        for line in text.lines() {
+            if line.contains(" XSTORE ") {
+                let src = &store_lines[interleaved_idx[st_seen]];
+                let num = &line[..4];
+                let rest = &src[4..];
+                new_text.push_str(num);
+                new_text.push_str(rest);
+                new_text.push('\n');
+                st_seen += 1;
+            } else {
+                new_text.push_str(line);
+                new_text.push('\n');
+            }
+        }
+        text = new_text;
+        let ir = parse(&text).unwrap_or_else(|e| panic!("parse interleaved: {e}\n{text}"));
+        let plan = plan_slp(&ir, find_loop(&ir)).expect("interleaved 2-out accepted");
+        assert_eq!(plan.packets.len(), 1);
+        let pkt = &plan.packets[0];
+        assert_eq!(pkt.store_schedule_len, 8);
+        assert_eq!(
+            &pkt.store_schedule[..8],
+            &[(0, 0), (1, 0), (1, 1), (0, 1), (0, 2), (1, 2), (0, 3), (1, 3)]
+        );
+
+        // 2. Transitive >32-bit observer on a PHI-fed ADD must reject phi_low32_ext (no silent truncation).
+        let transitive_leak = "\
+trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 i64 KI64 1
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 10 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x21
+0003 + i64 CONV 0002 int.i64
+0004 > int SLOAD #1 #0x21
+0005 i64 CONV 0004 int.i64
+0006 > int SLOAD #2 #0x21
+0007 + i64 CONV 0006 int.i64
+0008 > int SLOAD #3 #0x21
+0009 + i64 CONV 0008 int.i64
+0010 > int SLOAD #4 #0x21
+0011 + i64 CONV 0010 int.i64
+0012 > int SLOAD #5 #0x21
+0013 + i64 CONV 0012 int.i64
+snap 1 ins 0014 pc 4 top 10 depth 0 flags 0 count 0 mcofs 0 [ 0:0003 ]
+0014 > nil LOOP
+0015 i64 BXOR 0007 K004
+0016 i64 BXOR 0009 K004
+0017 i64 BXOR 0011 K004
+0018 i64 BXOR 0013 K004
+0019 + i64 ADD 0015 0007
+0020 + i64 ADD 0016 0009
+0021 + i64 ADD 0017 0011
+0022 + i64 ADD 0018 0013
+0023 i64 ADD 0019 K004
+0024 + i64 ADD 0003 K004
+snap 2 ins 0025 pc 16 top 10 depth 0 flags 16 count 0 mcofs 0 [ 0:0024 7:0023 ]
+0025 > nil LT 0024 0005
+snap 3 ins 0026 pc 4 top 10 depth 0 flags 0 count 0 mcofs 0 [ 0:0024 2:0019 3:0020 4:0021 5:0022 ]
+0026 > nil POLL
+0027 i64 PHI 0003 0024
+0028 i64 PHI 0007 0019
+0029 i64 PHI 0009 0020
+0030 i64 PHI 0011 0021
+0031 i64 PHI 0013 0022
+";
+        let mut ir_leak = parse(transitive_leak).expect("transitive_leak parses");
+        let poll_snap = ir_leak.snaps().len() as u32 - 1;
+        for entry in ir_leak.snap_entries_mut(poll_snap) {
+            if entry.slot() >= 2 && entry.slot() <= 5 {
+                *entry = entry.with_flags(SnapEntry::I32);
+            }
+        }
+        // Snapshot 2 observes `0023 = ADD(0019, 1)` WITHOUT `SnapEntry::I32` -> must reject.
+        assert!(plan_slp(&ir_leak, find_loop(&ir_leak)).is_err());
+
+        // 3. Extreme KI64 offset near i64::MAX must not panic in checked const_off arithmetic.
+        let extreme_ki64 = "\
+trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 i64 KI64 9223372036854775806
+k K006 i64 KI64 2
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 5 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > obj SLOAD #0 #0x21
+0003 > int SLOAD #1 #0x21
+0004 i64 CONV 0003 int.i64
+0005 > int SLOAD #2 #0x21
+0006 + i64 CONV 0005 int.i64
+0007 ptr FLOAD 0002 jsta.cell
+0008 i64 FLOAD 0002 jsta.byte_offset
+0009 ptr FLOAD 0007 backing.data
+0010 ptr ADD 0009 0008
+snap 1 ins 0011 pc 4 top 5 depth 0 flags 0 count 0 mcofs 0 [ 2:0006 ]
+0011 > nil LOOP
+0012 i64 ADD 0006 K004
+0013 i64 ADD 0012 K006
+0014 i64 BSHL 0013 K006
+0015 ptr ADD 0010 0014
+0016 i32 XLOAD 0015 #0x2
+0017 nil XSTORE 0015 0016
+0018 + i64 ADD 0006 K006
+snap 2 ins 0019 pc 16 top 5 depth 0 flags 16 count 0 mcofs 0 [ 2:0018 ]
+0019 > nil LT 0018 0004
+snap 3 ins 0020 pc 4 top 5 depth 0 flags 0 count 0 mcofs 0 [ 2:0018 ]
+0020 > nil POLL
+0021 i64 PHI 0006 0018
+";
+        let ir_ext = parse(extreme_ki64).expect("extreme_ki64 parses");
+        assert!(plan_slp(&ir_ext, find_loop(&ir_ext)).is_err());
     }
 }

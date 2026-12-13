@@ -18,18 +18,33 @@ pub(super) fn emit_packet(cx: &mut Cx<'_, '_>, p: &SlpPacket) -> Result<bool, As
     let Some(sched) = schedule_slp_dag(p) else { return Ok(false) };
     let mut inputs = Inputs::default();
     // Constants that are only splatted need not occupy a GPR across the
-    // packet (notably the two carry masks in a three-output word DAG).
+    // packet (notably the two carry masks in a three-output word DAG),
+    // but constant views/bases (e.g. module-level `KGC` typed arrays) and
+    // packed constants still need GPRs.
+    let nodes = &p.nodes[..usize::from(p.node_count)];
+    let outs = &p.outputs[..usize::from(p.output_count)];
     p.extra_uses(p.anchor, |r| {
-        if !r.is_const() || p.nodes[..usize::from(p.node_count)].iter()
-            .any(|n| matches!(n, SlpNode::Pack(lanes) if lanes.contains(&r)))
-        {
+        let needs_gpr = !r.is_const()
+            || nodes.iter().any(|n| match *n {
+                SlpNode::Pack(lanes) => lanes.contains(&r),
+                SlpNode::LoadContig { view, first, ptr0, .. } => {
+                    view == r || first == r || ptr0 == r
+                }
+                _ => false,
+            })
+            || outs.iter().any(|o| match *o {
+                SlpOutput::Store { view, first, ptr0, .. } => {
+                    view == r || first == r || ptr0 == r
+                }
+                SlpOutput::Scalar { .. } => false,
+            });
+        if needs_gpr {
             inputs.add(cx, r);
         }
     });
     let mut free_x = FPRS.intersect(cx.free).minus(cx.excluded).minus(cx.phiset);
     let allow = GPRS.minus(cx.excluded).minus(cx.phiset);
     let mut new_dsts = 0;
-    let outs = &p.outputs[..usize::from(p.output_count)];
     for &out in outs {
         if let SlpOutput::Scalar { refs, .. } = out {
             for r in refs {
@@ -41,7 +56,8 @@ pub(super) fn emit_packet(cx: &mut Cx<'_, '_>, p: &SlpPacket) -> Result<bool, As
     // extracts. Scalar RA may restore unrelated GPRs *after* the packet;
     // never evict a PHI or allocate a spill home for a 128-bit value.
     let needed = inputs.len + usize::from(p.has_memory());
-    if needed > allow.union(inputs.held).len() as usize
+    if inputs.len > inputs.refs.len()
+        || needed > allow.union(inputs.held).len() as usize
         || new_dsts > allow.intersect(cx.free).len()
         || free_x.len() < u32::from(sched.peak_q)
     {
@@ -132,13 +148,18 @@ impl Packet<'_> {
                 }
             }
         }
-        for &out in outs.iter().rev() {
-            if let SlpOutput::Store { root, ptr0, store_order, .. } = out {
-                if scalar {
-                    for &lane in store_order.iter().rev() {
-                        self.extract(e, RegMem::Mem(mem(ptr0, lane)), reg(root), lane);
-                    }
-                } else {
+        if scalar {
+            for &(oi, lane) in self.plan.store_schedule[..usize::from(self.plan.store_schedule_len)]
+                .iter()
+                .rev()
+            {
+                if let SlpOutput::Store { root, ptr0, .. } = outs[usize::from(oi)] {
+                    self.extract(e, RegMem::Mem(mem(ptr0, lane)), reg(root), lane);
+                }
+            }
+        } else {
+            for &out in outs.iter().rev() {
+                if let SlpOutput::Store { root, ptr0, .. } = out {
                     forms::movdqu_xmmm128_xmm(e, RegMem::Mem(mem(ptr0, 0)), reg(root));
                 }
             }

@@ -45,7 +45,7 @@ pub(super) fn emit(cx: &mut Cx<'_, '_>, r: IrRef) -> Result<bool, AsmError> {
 /// before the first allocation, including ones whose last use is here.
 #[derive(Default)]
 struct Inputs {
-    refs: [(IrRef, Reg); 12],
+    refs: [(IrRef, Reg); 16],
     len: usize,
     held: RegSet,
 }

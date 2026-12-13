@@ -928,26 +928,22 @@ pub(super) fn emit_packet(cx: &mut Cx<'_, '_>, anchor: IrRef) -> Result<bool, As
         // ── Memory-bearing packet (StoreOut, optionally + ScalarOut): checks -> fast -> b done | fallback
         let done = cx.be.e.addr();
 
-        // Fallback block (executes scalar loads -> NEON -> exact-order scalar stores -> scalar extracts):
+        // Fallback block (executes scalar loads -> NEON -> exact cross-output program-order
+        // scalar stores -> scalar extracts):
         emit_scalar_extracts(cx)?;
-        for oi in (0..n_outs).rev() {
-            if let SlpOutput::Store {
-                ptr0,
-                root,
-                store_order,
-                ..
-            } = pkt.outputs[oi]
-            {
+        for &(oi, lane) in pkt.store_schedule[..usize::from(pkt.store_schedule_len)]
+            .iter()
+            .rev()
+        {
+            if let SlpOutput::Store { ptr0, root, .. } = pkt.outputs[usize::from(oi)] {
                 let p = gpr(reg_of(ptr0));
                 let rq = node_q[usize::from(root)];
-                for &lane in store_order.iter().rev() {
-                    cx.be.emit(enc::ldst(
-                        IntMem::StrW,
-                        TMP,
-                        Addr::Scaled(p, (u32::from(lane) * 4) as i64),
-                    ))?;
-                    cx.be.emit(enc::umov(VecElem::S, TMP, rq, u32::from(lane)))?;
-                }
+                cx.be.emit(enc::ldst(
+                    IntMem::StrW,
+                    TMP,
+                    Addr::Scaled(p, (u32::from(lane) * 4) as i64),
+                ))?;
+                cx.be.emit(enc::umov(VecElem::S, TMP, rq, u32::from(lane)))?;
             }
         }
         for i in (0..n_nodes).rev() {

@@ -1913,6 +1913,59 @@ fn javascript_vector_slp_hits_and_handles_aliasing_and_fallback() {
             ("soaFlat1", "outputs=2"),
             ("soaStack", "outputs=3"),
             ("soaPermOverlap", "outputs=2"),
+            ("slp2Interleaved", "outputs=2"),
+            ("slpSingleViewDyn", "outputs=2"),
+            ("slp3Interleaved", "outputs=3"),
+            ("slpConstView", "outputs=1"),
+        ] {
+            let on = trace_listing_for(&asm_on, name)
+                .unwrap_or_else(|| panic!("missing vec=1 trace for {name}"));
+            let off = trace_listing_for(&asm_off, name)
+                .unwrap_or_else(|| panic!("missing vec=0 trace for {name}"));
+            assert_packed(name, on, off, ";; vector: slp4 ");
+            assert!(on.contains(expected_outs), "{name}: expected {expected_outs}:\n{on}");
+        }
+    }
+}
+
+/// Regression & differential fuzzing for SLP interleaved cross-output fallback stores
+/// (2-out/3-out subarrays, single-view dynamic offsets) and module-level const `KGC` views.
+#[test]
+fn javascript_vector_slp_interleaved_and_const_view_differential_fuzz() {
+    let program = data!("jit_shape_js_vector_slp_fuzz.js");
+
+    let (interp_out, _) = run_env(&["--jit=off", "--baseline=off"], &[("X2_JIT_VEC", "0")], program);
+    let (scalar_out, _) = run_env(&["--jit=on", "--baseline=off"], &[("X2_JIT_VEC", "0")], program);
+    let (vec_out, _) = run_env(&["--jit=on", "--baseline=off"], &[("X2_JIT_VEC", "1")], program);
+    assert!(interp_out.contains("SLP_FUZZ="), "missing SLP_FUZZ:\n{interp_out}");
+    assert_eq!(scalar_out, interp_out, "scalar JIT vs interpreter");
+    assert_eq!(vec_out, scalar_out, "SLP vector JIT vs scalar JIT");
+
+    for flags in [
+        &["--jit=on", "--baseline=on"][..],
+        &["--jit=on", "--baseline=on", "--jit-hotloop=3"][..],
+        &["--jit=on", "--baseline=off", "--deopt-stress"][..],
+    ] {
+        let (out, _) = run_env(flags, &[("X2_JIT_VEC", "1")], program);
+        assert_eq!(out, interp_out, "SLP fuzz mismatch under {flags:?}");
+    }
+
+    {
+        let (asm_on, _) = run_env(
+            &["--jit=on", "--baseline=off", "--jit-dump=asm"],
+            &[("X2_JIT_VEC", "1")],
+            program,
+        );
+        let (asm_off, _) = run_env(
+            &["--jit=on", "--baseline=off", "--jit-dump=asm"],
+            &[("X2_JIT_VEC", "0")],
+            program,
+        );
+        for (name, expected_outs) in [
+            ("k2_inter", "outputs=2"),
+            ("k3_inter", "outputs=3"),
+            ("k2_single_dyn", "outputs=2"),
+            ("k2_const_views", "outputs=2"),
         ] {
             let on = trace_listing_for(&asm_on, name)
                 .unwrap_or_else(|| panic!("missing vec=1 trace for {name}"));
