@@ -36,16 +36,17 @@ export class Crypto {
 		if (token !== kConstruct) throw codedError("ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor", TypeError);
 	}
 
-	getRandomValues<T>(...args: [T]): T {
+	getRandomValues<T>(array: T): T {
 		if (!(this instanceof Crypto)) throw invalidThis("Crypto");
-		if (args.length < 1) {
+		// Only a call without an argument can lack one: no `arguments` object otherwise.
+		if (array === undefined && arguments.length < 1) {
 			throw codedError(
 				"ERR_MISSING_ARGS",
 				"Failed to execute 'getRandomValues' on 'Crypto': 1 argument required, but only 0 present.",
 				TypeError,
 			);
 		}
-		return random.getRandomValues(args[0]);
+		return random.getRandomValues(array);
 	}
 
 	randomUUID(): string {

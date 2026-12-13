@@ -254,6 +254,9 @@ pub fn native_expando_own_key(rt: &Rt, object: Value, key: Value) -> bool {
 
 pub use objects::dict::learn_plain_table;
 pub use lazy_globals::{own_data, probe_own_data};
+pub use function_props::{function_metadata_keys, function_own_data, function_own_slot};
+pub use modules::{local_export, local_export_slot};
+pub(crate) use function_props::function_storage;
 pub use named_read::{named_own_data, named_property};
 pub use symbols::{
     inline_symbol_add, inline_symbol_miss, inline_symbol_slot, instance_symbol_dict, instance_symbol_store,
@@ -874,7 +877,14 @@ pub(crate) fn rust_text(text: Gc<Str>) -> String {
 }
 
 /// Whether `text` is exactly the ASCII literal `lit`.
+#[inline]
 pub(crate) fn str_is(text: Gc<Str>, lit: &str) -> bool {
+    if let Some(units) = string::narrow_units(&text)
+        && lit.is_ascii()
+    {
+        // One comparison of the one-byte units (an ASCII literal's bytes are its code points).
+        return units == lit.as_bytes();
+    }
     string::len(text) == lit.len() && string::code_points(text).zip(lit.bytes()).all(|(a, b)| a == u32::from(b))
 }
 

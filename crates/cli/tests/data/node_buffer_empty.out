@@ -1,0 +1,267 @@
+concat([]) length 0
+concat([]).toString(undefined) ""
+concat([]).toString(utf8) ""
+concat([]).toString(utf-8) ""
+concat([]).toString(UTF8) ""
+concat([]).toString(hex) ""
+concat([]).toString(base64) ""
+concat([]).toString(base64url) ""
+concat([]).toString(latin1) ""
+concat([]).toString(binary) ""
+concat([]).toString(ascii) ""
+concat([]).toString(ucs2) ""
+concat([]).toString(utf16le) ""
+concat([]).toString(utf8, 0, 0) ""
+concat([]).toString(utf8, 1) ""
+concat([]).toJSON() {"type":"Buffer","data":[]}
+concat([]).equals(empty) true
+concat([]).compare(ab) -1
+concat([]).indexOf(a) -1
+concat([]).includes('') true
+concat([]).fill(1) 0
+concat([]).write(x) 0
+concat([]).readUInt8() throws RangeError ERR_BUFFER_OUT_OF_BOUNDS Attempt to access memory outside buffer bounds
+concat([]).swap16() 0
+String(concat([])) ""
+concat([]) + '' ""
+concat([empty, empty]) length 0
+concat([empty, empty]).toString(undefined) ""
+concat([empty, empty]).toString(utf8) ""
+concat([empty, empty]).toString(utf-8) ""
+concat([empty, empty]).toString(UTF8) ""
+concat([empty, empty]).toString(hex) ""
+concat([empty, empty]).toString(base64) ""
+concat([empty, empty]).toString(base64url) ""
+concat([empty, empty]).toString(latin1) ""
+concat([empty, empty]).toString(binary) ""
+concat([empty, empty]).toString(ascii) ""
+concat([empty, empty]).toString(ucs2) ""
+concat([empty, empty]).toString(utf16le) ""
+concat([empty, empty]).toString(utf8, 0, 0) ""
+concat([empty, empty]).toString(utf8, 1) ""
+concat([empty, empty]).toJSON() {"type":"Buffer","data":[]}
+concat([empty, empty]).equals(empty) true
+concat([empty, empty]).compare(ab) -1
+concat([empty, empty]).indexOf(a) -1
+concat([empty, empty]).includes('') true
+concat([empty, empty]).fill(1) 0
+concat([empty, empty]).write(x) 0
+concat([empty, empty]).readUInt8() throws RangeError ERR_BUFFER_OUT_OF_BOUNDS Attempt to access memory outside buffer bounds
+concat([empty, empty]).swap16() 0
+String(concat([empty, empty])) ""
+concat([empty, empty]) + '' ""
+concat([], 0) length 0
+concat([], 0).toString(undefined) ""
+concat([], 0).toString(utf8) ""
+concat([], 0).toString(utf-8) ""
+concat([], 0).toString(UTF8) ""
+concat([], 0).toString(hex) ""
+concat([], 0).toString(base64) ""
+concat([], 0).toString(base64url) ""
+concat([], 0).toString(latin1) ""
+concat([], 0).toString(binary) ""
+concat([], 0).toString(ascii) ""
+concat([], 0).toString(ucs2) ""
+concat([], 0).toString(utf16le) ""
+concat([], 0).toString(utf8, 0, 0) ""
+concat([], 0).toString(utf8, 1) ""
+concat([], 0).toJSON() {"type":"Buffer","data":[]}
+concat([], 0).equals(empty) true
+concat([], 0).compare(ab) -1
+concat([], 0).indexOf(a) -1
+concat([], 0).includes('') true
+concat([], 0).fill(1) 0
+concat([], 0).write(x) 0
+concat([], 0).readUInt8() throws RangeError ERR_BUFFER_OUT_OF_BOUNDS Attempt to access memory outside buffer bounds
+concat([], 0).swap16() 0
+String(concat([], 0)) ""
+concat([], 0) + '' ""
+concat([ab], 0) length 0
+concat([ab], 0).toString(undefined) ""
+concat([ab], 0).toString(utf8) ""
+concat([ab], 0).toString(utf-8) ""
+concat([ab], 0).toString(UTF8) ""
+concat([ab], 0).toString(hex) ""
+concat([ab], 0).toString(base64) ""
+concat([ab], 0).toString(base64url) ""
+concat([ab], 0).toString(latin1) ""
+concat([ab], 0).toString(binary) ""
+concat([ab], 0).toString(ascii) ""
+concat([ab], 0).toString(ucs2) ""
+concat([ab], 0).toString(utf16le) ""
+concat([ab], 0).toString(utf8, 0, 0) ""
+concat([ab], 0).toString(utf8, 1) ""
+concat([ab], 0).toJSON() {"type":"Buffer","data":[]}
+concat([ab], 0).equals(empty) true
+concat([ab], 0).compare(ab) -1
+concat([ab], 0).indexOf(a) -1
+concat([ab], 0).includes('') true
+concat([ab], 0).fill(1) 0
+concat([ab], 0).write(x) 0
+concat([ab], 0).readUInt8() throws RangeError ERR_BUFFER_OUT_OF_BOUNDS Attempt to access memory outside buffer bounds
+concat([ab], 0).swap16() 0
+String(concat([ab], 0)) ""
+concat([ab], 0) + '' ""
+alloc(0) length 0
+alloc(0).toString(undefined) ""
+alloc(0).toString(utf8) ""
+alloc(0).toString(utf-8) ""
+alloc(0).toString(UTF8) ""
+alloc(0).toString(hex) ""
+alloc(0).toString(base64) ""
+alloc(0).toString(base64url) ""
+alloc(0).toString(latin1) ""
+alloc(0).toString(binary) ""
+alloc(0).toString(ascii) ""
+alloc(0).toString(ucs2) ""
+alloc(0).toString(utf16le) ""
+alloc(0).toString(utf8, 0, 0) ""
+alloc(0).toString(utf8, 1) ""
+alloc(0).toJSON() {"type":"Buffer","data":[]}
+alloc(0).equals(empty) true
+alloc(0).compare(ab) -1
+alloc(0).indexOf(a) -1
+alloc(0).includes('') true
+alloc(0).fill(1) 0
+alloc(0).write(x) 0
+alloc(0).readUInt8() throws RangeError ERR_BUFFER_OUT_OF_BOUNDS Attempt to access memory outside buffer bounds
+alloc(0).swap16() 0
+String(alloc(0)) ""
+alloc(0) + '' ""
+allocUnsafe(0) length 0
+allocUnsafe(0).toString(undefined) ""
+allocUnsafe(0).toString(utf8) ""
+allocUnsafe(0).toString(utf-8) ""
+allocUnsafe(0).toString(UTF8) ""
+allocUnsafe(0).toString(hex) ""
+allocUnsafe(0).toString(base64) ""
+allocUnsafe(0).toString(base64url) ""
+allocUnsafe(0).toString(latin1) ""
+allocUnsafe(0).toString(binary) ""
+allocUnsafe(0).toString(ascii) ""
+allocUnsafe(0).toString(ucs2) ""
+allocUnsafe(0).toString(utf16le) ""
+allocUnsafe(0).toString(utf8, 0, 0) ""
+allocUnsafe(0).toString(utf8, 1) ""
+allocUnsafe(0).toJSON() {"type":"Buffer","data":[]}
+allocUnsafe(0).equals(empty) true
+allocUnsafe(0).compare(ab) -1
+allocUnsafe(0).indexOf(a) -1
+allocUnsafe(0).includes('') true
+allocUnsafe(0).fill(1) 0
+allocUnsafe(0).write(x) 0
+allocUnsafe(0).readUInt8() throws RangeError ERR_BUFFER_OUT_OF_BOUNDS Attempt to access memory outside buffer bounds
+allocUnsafe(0).swap16() 0
+String(allocUnsafe(0)) ""
+allocUnsafe(0) + '' ""
+from('') length 0
+from('').toString(undefined) ""
+from('').toString(utf8) ""
+from('').toString(utf-8) ""
+from('').toString(UTF8) ""
+from('').toString(hex) ""
+from('').toString(base64) ""
+from('').toString(base64url) ""
+from('').toString(latin1) ""
+from('').toString(binary) ""
+from('').toString(ascii) ""
+from('').toString(ucs2) ""
+from('').toString(utf16le) ""
+from('').toString(utf8, 0, 0) ""
+from('').toString(utf8, 1) ""
+from('').toJSON() {"type":"Buffer","data":[]}
+from('').equals(empty) true
+from('').compare(ab) -1
+from('').indexOf(a) -1
+from('').includes('') true
+from('').fill(1) 0
+from('').write(x) 0
+from('').readUInt8() throws RangeError ERR_BUFFER_OUT_OF_BOUNDS Attempt to access memory outside buffer bounds
+from('').swap16() 0
+String(from('')) ""
+from('') + '' ""
+from([]) length 0
+from([]).toString(undefined) ""
+from([]).toString(utf8) ""
+from([]).toString(utf-8) ""
+from([]).toString(UTF8) ""
+from([]).toString(hex) ""
+from([]).toString(base64) ""
+from([]).toString(base64url) ""
+from([]).toString(latin1) ""
+from([]).toString(binary) ""
+from([]).toString(ascii) ""
+from([]).toString(ucs2) ""
+from([]).toString(utf16le) ""
+from([]).toString(utf8, 0, 0) ""
+from([]).toString(utf8, 1) ""
+from([]).toJSON() {"type":"Buffer","data":[]}
+from([]).equals(empty) true
+from([]).compare(ab) -1
+from([]).indexOf(a) -1
+from([]).includes('') true
+from([]).fill(1) 0
+from([]).write(x) 0
+from([]).readUInt8() throws RangeError ERR_BUFFER_OUT_OF_BOUNDS Attempt to access memory outside buffer bounds
+from([]).swap16() 0
+String(from([])) ""
+from([]) + '' ""
+subarray(1, 1) length 0
+subarray(1, 1).toString(undefined) ""
+subarray(1, 1).toString(utf8) ""
+subarray(1, 1).toString(utf-8) ""
+subarray(1, 1).toString(UTF8) ""
+subarray(1, 1).toString(hex) ""
+subarray(1, 1).toString(base64) ""
+subarray(1, 1).toString(base64url) ""
+subarray(1, 1).toString(latin1) ""
+subarray(1, 1).toString(binary) ""
+subarray(1, 1).toString(ascii) ""
+subarray(1, 1).toString(ucs2) ""
+subarray(1, 1).toString(utf16le) ""
+subarray(1, 1).toString(utf8, 0, 0) ""
+subarray(1, 1).toString(utf8, 1) ""
+subarray(1, 1).toJSON() {"type":"Buffer","data":[]}
+subarray(1, 1).equals(empty) true
+subarray(1, 1).compare(ab) -1
+subarray(1, 1).indexOf(a) -1
+subarray(1, 1).includes('') true
+subarray(1, 1).fill(1) 0
+subarray(1, 1).write(x) 0
+subarray(1, 1).readUInt8() throws RangeError ERR_BUFFER_OUT_OF_BOUNDS Attempt to access memory outside buffer bounds
+subarray(1, 1).swap16() 0
+String(subarray(1, 1)) ""
+subarray(1, 1) + '' ""
+toString.call(ab) "ab"
+toString.call(Uint8Array) "4142"
+toString.apply(ab) "YWI="
+readUInt8.call(ab, 1) 98
+readUint16LE.call(ab) 25185
+equals.call(ab, ab) true
+write.call(empty) 2
+bound toString "7879"
+hot loop 2333
+StringDecoder(utf8).end() ""
+StringDecoder(utf8).write(empty) ""
+StringDecoder(utf8).end(empty) ""
+StringDecoder(utf16le).end() ""
+StringDecoder(utf16le).write(empty) ""
+StringDecoder(utf16le).end(empty) ""
+StringDecoder(base64).end() ""
+StringDecoder(base64).write(empty) ""
+StringDecoder(base64).end(empty) ""
+StringDecoder(hex).end() ""
+StringDecoder(hex).write(empty) ""
+StringDecoder(hex).end(empty) ""
+StringDecoder(latin1).end() ""
+StringDecoder(latin1).write(empty) ""
+StringDecoder(latin1).end(empty) ""
+split write ""
+split end "�"
+TextEncoder encode() []
+TextEncoder encode('') []
+TextEncoder encode('ab') [97,98]
+TextDecoder decode(empty) ""
+spawnSync empty [0,"",""]
+spawnSync output [0,"hi","oops"]
+spawnSync buffer [true,0]

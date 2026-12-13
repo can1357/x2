@@ -3034,6 +3034,14 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return Ok(());
     }
     if disabled_named_site(rec, insn) && shared_named_read(rec, insn, name)? { return Ok(()); }
+    if let Some((_, value)) = namespace_local_entry(rec, insn.b, object, name)? {
+        rec.set(insn.a, value);
+        return Ok(());
+    }
+    if let Some((_, value)) = function_own_entry(rec, insn.b, object, name)? {
+        rec.set(insn.a, value);
+        return Ok(());
+    }
     if access::js_class_static(rec, insn, text, false)? { return Ok(()); }
     if class_getter_read(rec, insn, text)? { return Ok(()); }
     if access::regexp_last_index(rec, insn, name)? { return Ok(()); }
@@ -3461,6 +3469,154 @@ fn guard_no_own_function_state(
     Ok(true)
 }
 
+/// The own native method `name` of the exact dict `object` (slot `slot`) when the dict has
+/// an embedded table, descriptor metadata and no string shape: a namespace such as `Math`,
+/// whose `Symbol.toStringTag` and non-enumerable methods give it metadata. Its keys version
+/// pins the entry, its attributes and the metadata (as `chain_property` pins a metadata-free
+/// dict's), so the load is that guard and the entry's value, as before the tag. `None`,
+/// emitting nothing, for anything else (JS methods keep the layout-generic `named_site_property`).
+fn versioned_own_method(rec: &mut Recorder, slot: usize, object: Value, name: Value) -> RecResult<Option<(Value, IrRef)>> {
+    let Some(map) = Gc::<Dict>::exact(object) else { return Ok(None) };
+    if dict::metadata(map).is_none() || !map.has_embedded_table() || map.shape.get() != 0 {
+        return Ok(None);
+    }
+    let Some(observed) = js_runtime::own_data(access::runtime(rec), object, name) else { return Ok(None) };
+    if !is_native_function(observed) {
+        return Ok(None);
+    }
+    let receiver = access::guard_dict(rec, slot, map)?;
+    Ok(access::dict_versioned_get(rec, receiver, map, name)?.map(|value| (observed, value)))
+}
+
+/// Guards that a method lookup on the generator object `generator` (whose own table
+/// `guard_pristine_native` excluded) starts at `%GeneratorPrototype%`: its function has
+/// no property table, so a JS generator function's `prototype` was never made (the object
+/// it would be has nothing of its own). `false` for an async generator, whose lookup starts
+/// elsewhere, and for a function with a table (its `prototype` may be a changed object).
+fn guard_generator_default_start(rec: &mut Recorder, receiver: IrRef, generator: AnyGen) -> RecResult<bool> {
+    if generator.kind() == vm::generator::GenKind::AsyncGenerator {
+        return Ok(false);
+    }
+    let rt = access::runtime(rec);
+    let function = generator.func().value(rt);
+    let Some(fields) = rt.fields(function) else { return Ok(false) };
+    if fields.is_empty() {
+        return Ok(false);
+    }
+    let observed = fields.get(0);
+    if observed.is_heap() {
+        return Ok(false);
+    }
+    let offset = objects::layout::fields_offset(rt.type_of(function).layout().basic_size as usize);
+    let Ok(word) = u16::try_from((offset - abi::GcHeader::SIZE) / 8) else { return Ok(false) };
+    let func = rec.emit(IrOp::FLOAD, IrType::FUNC, receiver.0, Field::GenFunc as u16)?;
+    let at = rec.emit(IrOp::IREF, IrType::PTR, func.0, word)?;
+    let loaded = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+    let expected = rec.kval(observed)?;
+    rec.guard(IrOp::EQ, loaded, expected)?;
+    Ok(true)
+}
+
+/// Guards that none of the function kinds' prototypes (`%GeneratorFunction.prototype%` and
+/// its siblings) has the property `name`: a generator or async function at a site recorded
+/// with an ordinary function (both pass the function type's guard) then finds the same
+/// `Function.prototype` member. `false` when one has it or its keys cannot be guarded.
+fn guard_function_kinds_lack(rec: &mut Recorder, name: Value) -> RecResult<bool> {
+    let function_proto = js_runtime::function_proto(vm(rec));
+    for proto in js_runtime::function_kind_protos(vm(rec)) {
+        if proto.is_unbound() {
+            continue;
+        }
+        let rt = access::runtime(rec);
+        // Each is a prototype-linked dict (`JsProtoDict`) whose link is `Function.prototype`.
+        let Some(map) = Gc::<Dict>::downcast(proto).filter(|_| proto.is_obj()) else { return Ok(false) };
+        if map.fields().get(js_runtime::PROTO_FIELD as usize) != function_proto
+            || dict::lookup_fast(rt, map, name).is_none_or(|found| found.is_some())
+        {
+            return Ok(false);
+        }
+        let receiver = rec.kobj(proto)?;
+        if !access::guard_dict_keys(rec, receiver, map)? {
+            return Ok(false);
+        }
+        let link = rec.emit(IrOp::FLOAD, IrType::VAL, receiver.0, Field::DictPrototype as u16)?;
+        let expected = rec.constant(function_proto)?;
+        guard_identity(rec, link, expected)?;
+    }
+    Ok(true)
+}
+
+/// A compiled JS function's own data property `name` (a static such as `Buffer.from`) for a
+/// property or method load on the function in `slot` (`object`): the function fixed by identity,
+/// the property storage it holds loaded and compared, the storage's keys version guarded, then
+/// the live entry. The value seen and the entry's ref; `None`, emitting nothing, when
+/// `js_runtime::function_own_slot` declines.
+fn function_own_entry(
+    rec: &mut Recorder,
+    slot: usize,
+    object: Value,
+    name: Value,
+) -> RecResult<Option<(Value, IrRef)>> {
+    let rt = access::runtime(rec);
+    let Some((map, index, observed)) = js_runtime::function_own_slot(rt, object, name) else {
+        return Ok(None);
+    };
+    let Some(fields) = rt.fields(object) else { return Ok(None) };
+    if fields.is_empty() || Gc::<Dict>::exact(fields.get(0)) != Some(map) {
+        return Ok(None);
+    }
+    let offset = objects::layout::fields_offset(rt.type_of(object).layout().basic_size as usize);
+    let Ok(word) = u16::try_from((offset - abi::GcHeader::SIZE) / 8) else { return Ok(None) };
+    let version = dict::keys_version(access::runtime_mut(rec), map);
+    if version == 0 {
+        // A storage no keys version covers (one holding an accessor): the entry at its
+        // trained index, checked on the live receiver.
+        let metadata_keys = js_runtime::function_metadata_keys(access::runtime_mut(rec), object);
+        let receiver = rec.get(slot)?;
+        let receiver = rec.boxed(receiver)?;
+        let index = rec.ki64(((u64::from(metadata_keys) << 32) | u64::from(index)).cast_signed())?;
+        let key = rec.kobj(name)?;
+        let key = rec.boxed(key)?;
+        let value = helpers::call(rec, members::JS_FUNCTION_DATA, &[receiver, index, key])?;
+        let missing = rec.kval(Value::MISSING)?;
+        rec.guard(IrOp::NE, value, missing)?;
+        return Ok(Some((observed, value)));
+    }
+    let receiver = rec.get(slot)?;
+    let expected = rec.kobj(object)?;
+    guard_identity(rec, receiver, expected)?;
+    let at = rec.emit(IrOp::IREF, IrType::PTR, receiver.0, word)?;
+    let loaded = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+    let storage = rec.kval(map.value(access::runtime(rec)))?;
+    rec.guard(IrOp::EQ, loaded, storage)?;
+    let live = access::versioned_entry(rec, map, version, index)?;
+    Ok(Some((observed, live)))
+}
+
+/// The local export `name` of the module namespace in `slot` (`object`; `ns.f` of
+/// `import * as ns`), read at every execution by `js_namespace_local` at the trained keys
+/// versions and entry: the value seen and the entry's ref. `None`, emitting nothing, for any
+/// other receiver or export (`js_runtime::local_export_slot`).
+fn namespace_local_entry(
+    rec: &mut Recorder,
+    slot: usize,
+    object: Value,
+    name: Value,
+) -> RecResult<Option<(Value, IrRef)>> {
+    let Some((exports, env, index)) = js_runtime::local_export_slot(access::runtime_mut(rec), object, name) else {
+        return Ok(None);
+    };
+    let Some(observed) = js_runtime::local_export(object, exports, env, index) else { return Ok(None) };
+    let receiver = rec.get(slot)?;
+    let receiver = rec.boxed(receiver)?;
+    let keys = rec.ki64(((u64::from(env) << 32) | u64::from(exports)).cast_signed())?;
+    let index = rec.ki64(i64::from(index))?;
+    let value = helpers::call(rec, members::JS_NAMESPACE_LOCAL, &[receiver, keys, index])?;
+    let missing = rec.kval(Value::MISSING)?;
+    rec.guard(IrOp::NE, value, missing)?;
+    Ok(Some((observed, value)))
+}
+
 /// The own `String.prototype` property `name` a method load on a string finds first, read
 /// without guards (`None` when that dict needs a slower lookup).
 pub(super) fn str_proto_method(rec: &Recorder, name: Value) -> Option<Value> {
@@ -3501,6 +3657,13 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         // take the fast prototype path below.
         return generic::callg(rec, insn);
     }
+    if let Some((observed, callee)) = namespace_local_entry(rec, insn.b, object, name)? {
+        let expected = guard_method_callee(rec, callee, observed)?;
+        let second = if js_runtime::binds_receiver(observed) { rec.get(insn.b)? } else { rec.kval(Value::NO_SELF)? };
+        rec.set(insn.a, expected);
+        rec.set(insn.a + 2, second);
+        return Ok(());
+    }
     let rt = access::runtime(rec);
     if js_runtime::native_expando_receiver(rt, object) && !js_runtime::native_expando_cacheable_key(rt, object, name)
         || !access::guard_pristine_native(rec, insn.b, object)?
@@ -3526,6 +3689,10 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         access::guard_type_is(rec, receiver, access::runtime(rec).type_of(object))?;
         let live = access::versioned_entry(rec, map, version, index)?;
         Some(Some((next, live)))
+    } else if let Some(found) = versioned_own_method(rec, insn.b, object, name)? {
+        Some(Some(found))
+    } else if let Some(found) = function_own_entry(rec, insn.b, object, name)? {
+        Some(Some(found))
     } else if object.is_dict()
         && let Some(observed) = js_runtime::own_data(access::runtime(rec), object, name)
         && Gc::<Function>::exact(observed).is_some()

@@ -567,9 +567,13 @@ pub fn member_plan(rt: &mut Rt, receiver: Value, key: Value, method: bool) -> Op
         }
     }
     if let Some(owner) = owner {
-        // A subclass prototype member: JS finds it before the kind prototype.
+        // A subclass prototype member: JS finds it before the kind prototype. A JS function,
+        // or a native prototype method taking `this` (`Buffer`'s natives), whose value the
+        // class version pins.
         let function = dict::lookup_fast(rt, super::type_namespace(owner), key)??;
-        return (method && super::class_prototype::is_js_class(owner) && Gc::<crate::function::Function>::exact(function).is_some())
+        let callable = Gc::<crate::function::Function>::exact(function).is_some()
+            || matches!(native_entry(function), Some(NativeEntry::Bound { def, .. }) if def.js_receiver);
+        return (method && super::class_prototype::is_js_class(owner) && callable)
             .then_some(MemberPlan { version, kind_prototype: None, member: Member::Method(function) });
     }
     // Past the subclasses (whose statics may share the key) the kind's lookup decides.

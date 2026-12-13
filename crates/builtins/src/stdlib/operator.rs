@@ -7,7 +7,7 @@
 use abi::Value;
 use objects::{
     BinOp, Exc, Gc, LeafArg, MethodDef, NativeFn, PyResult, RichOp, Rt, SigEffects, UnaryOp,
-    buffer, compare, container, int, number, string, tuple,
+    buffer, bytes, compare, container, int, number, string, tuple,
 };
 use vm::VmThread;
 
@@ -320,8 +320,27 @@ fn digest_buffer(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
 }
 fn compare_digest(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     arguments(rt, "_compare_digest", args, names, 2, 2)?;
-    let a = args[0];
-    let b = args[1];
+    Ok(boolean(digests_equal(rt, args[0], args[1])?))
+}
+
+/// The exact `bytes` object `value`, whose storage the comparison can read in place.
+fn exact_bytes(rt: &Rt, value: Value) -> Option<Gc<bytes::Bytes>> {
+    (bytes::exact_type(rt, value) == Some(objects::BuiltinType::Bytes))
+        .then(|| Gc::<bytes::Bytes>::downcast(value))
+        .flatten()
+}
+
+/// CPython's `_operator._compare_digest` and `_hashlib.compare_digest`: two ASCII strings or
+/// two bytes-like objects compared in time that depends only on the second one's length.
+/// Exact `bytes` and one-byte strings are read in place.
+///
+/// # Errors
+/// `TypeError` for non-ASCII strings or operands without the buffer protocol,
+/// `BufferError` for a multi-dimensional buffer.
+pub(crate) fn digests_equal(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
+    if let (Some(left), Some(right)) = (exact_bytes(rt, a), exact_bytes(rt, b)) {
+        return Ok(digest_equal(bytes::as_bytes(&left), bytes::as_bytes(&right)));
+    }
     if let (Some(a), Some(b)) = (
         Gc::<string::Str>::downcast(a),
         Gc::<string::Str>::downcast(b),
@@ -332,8 +351,10 @@ fn compare_digest(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResu
                 "comparing strings with non-ASCII characters is not supported",
             ));
         }
-        // ASCII strings have one-byte inline storage; code point iteration avoids
-        // exporting internal string pointers or allocating temporary byte arrays.
+        if let (Some(left), Some(right)) = (string::narrow_units(&a), string::narrow_units(&b)) {
+            return Ok(digest_equal(left, right));
+        }
+        // A wider backing still holds only ASCII: compare code points without allocating.
         let (left, mut difference) = if string::len(a) == string::len(b) {
             (a, 0_u8)
         } else {
@@ -347,9 +368,7 @@ fn compare_digest(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResu
             }
         }
         // SAFETY: difference remains initialized and live.
-        return Ok(boolean(unsafe {
-            core::ptr::read_volatile(&raw const difference) == 0
-        }));
+        return Ok(unsafe { core::ptr::read_volatile(&raw const difference) == 0 });
     }
     if rt.type_of(a).buffer_ops().is_none() && rt.type_of(b).buffer_ops().is_none() {
         return Err(rt.raise(
@@ -371,7 +390,7 @@ fn compare_digest(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResu
     }
     let a = digest_buffer(rt, a)?;
     let b = digest_buffer(rt, b)?;
-    Ok(boolean(digest_equal(&a, &b)))
+    Ok(digest_equal(&a, &b))
 }
 
 /// Creates `_operator` and registers its three immutable callable types.

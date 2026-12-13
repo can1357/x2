@@ -31,7 +31,9 @@ impl<T: Copy, const N: usize> Engine<T, N> {
         }
     }
 
-    fn update(&mut self, mut input: &[u8], compress: impl Fn(&mut [T; 8], &[u8; N])) {
+    /// Absorbs `input`; `compress` runs over a run of whole blocks at once, so the CPU
+    /// feature dispatch and the state's registers are paid once per run.
+    fn update(&mut self, mut input: &[u8], compress: impl Fn(&mut [T; 8], &[[u8; N]])) {
         self.bytes = self.bytes.wrapping_add(input.len() as u128);
         if self.used != 0 {
             let take = (N - self.used).min(input.len());
@@ -41,18 +43,18 @@ impl<T: Copy, const N: usize> Engine<T, N> {
             if self.used != N {
                 return;
             }
-            compress(&mut self.words, &self.buffer);
+            compress(&mut self.words, core::slice::from_ref(&self.buffer));
             self.used = 0;
         }
         let (blocks, tail) = input.as_chunks::<N>();
-        for block in blocks {
-            compress(&mut self.words, block);
+        if !blocks.is_empty() {
+            compress(&mut self.words, blocks);
         }
         self.buffer[..tail.len()].copy_from_slice(tail);
         self.used = tail.len();
     }
 
-    fn finalized(&self, compress: impl Fn(&mut [T; 8], &[u8; N])) -> Self {
+    fn finalized(&self, compress: impl Fn(&mut [T; 8], &[[u8; N]])) -> Self {
         let mut result = self.clone();
         let length = self.bytes.wrapping_mul(8).to_be_bytes();
         let length_bytes = if N == 64 { 8 } else { 16 };
@@ -161,30 +163,42 @@ const K32: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-/// One SHA-256 block: with the CPU's SHA extensions when it has them.
-fn compress32(state: &mut [u32; 8], block: &[u8; 64]) {
+/// SHA-256 blocks: with the CPU's SHA extensions when it has them.
+fn compress32(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("sha")
         && std::arch::is_x86_feature_detected!("ssse3")
         && std::arch::is_x86_feature_detected!("sse4.1")
     {
         // SAFETY: the CPU supports every feature the function enables.
-        unsafe { compress32_sha_ni(state, block) };
+        unsafe { compress32_sha_ni_blocks(state, blocks) };
         return;
     }
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("sha2") {
         // SAFETY: the CPU supports every feature the function enables.
-        unsafe { compress32_armv8(state, block) };
+        unsafe { compress32_armv8(state, blocks) };
         return;
     }
-    compress32_portable(state, block);
+    for block in blocks {
+        compress32_portable(state, block);
+    }
 }
 
-/// [`compress32`] with the x86 SHA extensions (the round and message-schedule
+/// [`compress32_sha_ni`] over a run of blocks.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3,sse4.1")]
+fn compress32_sha_ni_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+    for block in blocks {
+        compress32_sha_ni(state, block);
+    }
+}
+
+/// One SHA-256 block with the x86 SHA extensions (the round and message-schedule
 /// instructions work on the state as the lane pairs ABEF and CDGH).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sha,ssse3,sse4.1")]
+#[inline]
 fn compress32_sha_ni(state: &mut [u32; 8], block: &[u8; 64]) {
     use core::arch::x86_64::{
         __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_blend_epi16, _mm_set_epi32,
@@ -240,45 +254,46 @@ fn compress32_sha_ni(state: &mut [u32; 8], block: &[u8; 64]) {
     state[4..].copy_from_slice(&high);
 }
 
-/// [`compress32`] with the Armv8 SHA-256 instructions.
+/// [`compress32`] with the Armv8 SHA-256 instructions, the state in registers across the
+/// whole run of blocks.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "sha2")]
-fn compress32_armv8(state: &mut [u32; 8], block: &[u8; 64]) {
+fn compress32_armv8(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
     use core::arch::aarch64::{
         vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
         vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
     };
-    // SAFETY: every load reads 16 bytes inside `state` or `block`.
-    let (mut abcd, mut efgh, mut message) = unsafe {
-        (
-            vld1q_u32(state.as_ptr()),
-            vld1q_u32(state.as_ptr().add(4)),
+    // SAFETY: both loads read 16 bytes inside `state`.
+    let (mut abcd, mut efgh) = unsafe { (vld1q_u32(state.as_ptr()), vld1q_u32(state.as_ptr().add(4))) };
+    for block in blocks {
+        // SAFETY: every load reads 16 bytes inside `block`.
+        let mut message = unsafe {
             [
                 vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr()))),
                 vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16)))),
                 vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(32)))),
                 vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(48)))),
-            ],
-        )
-    };
-    let (abcd_start, efgh_start) = (abcd, efgh);
-    for group in 0..16 {
-        if group >= 4 {
-            message[group % 4] = vsha256su1q_u32(
-                vsha256su0q_u32(message[group % 4], message[(group + 1) % 4]),
-                message[(group + 2) % 4],
-                message[(group + 3) % 4],
-            );
+            ]
+        };
+        let (abcd_start, efgh_start) = (abcd, efgh);
+        for group in 0..16 {
+            if group >= 4 {
+                message[group % 4] = vsha256su1q_u32(
+                    vsha256su0q_u32(message[group % 4], message[(group + 1) % 4]),
+                    message[(group + 2) % 4],
+                    message[(group + 3) % 4],
+                );
+            }
+            // SAFETY: the load reads four of the 64 round constants.
+            let constants = unsafe { vld1q_u32(K32.as_ptr().add(4 * group)) };
+            let input = vaddq_u32(message[group % 4], constants);
+            let previous = abcd;
+            abcd = vsha256hq_u32(previous, efgh, input);
+            efgh = vsha256h2q_u32(efgh, previous, input);
         }
-        // SAFETY: the load reads four of the 64 round constants.
-        let constants = unsafe { vld1q_u32(K32.as_ptr().add(4 * group)) };
-        let input = vaddq_u32(message[group % 4], constants);
-        let previous = abcd;
-        abcd = vsha256hq_u32(previous, efgh, input);
-        efgh = vsha256h2q_u32(efgh, previous, input);
+        abcd = vaddq_u32(abcd, abcd_start);
+        efgh = vaddq_u32(efgh, efgh_start);
     }
-    abcd = vaddq_u32(abcd, abcd_start);
-    efgh = vaddq_u32(efgh, efgh_start);
     // SAFETY: both stores write 16 bytes inside `state`.
     unsafe {
         vst1q_u32(state.as_mut_ptr(), abcd);
@@ -411,7 +426,14 @@ const K64: [u64; 80] = [
     0x6c44198c4a475817,
 ];
 
-fn compress64(state: &mut [u64; 8], block: &[u8; 128]) {
+/// SHA-512 blocks.
+fn compress64(state: &mut [u64; 8], blocks: &[[u8; 128]]) {
+    for block in blocks {
+        compress64_block(state, block);
+    }
+}
+
+fn compress64_block(state: &mut [u64; 8], block: &[u8; 128]) {
     let mut schedule = [0u64; 80];
     for (word, bytes) in schedule.iter_mut().zip(block.as_chunks::<8>().0) {
         *word = u64::from_be_bytes(*bytes);

@@ -612,6 +612,16 @@ fn call_def_impl<const FROM_FRAME: bool>(
     })
 }
 
+/// The owner of a builtin `classmethod_descriptor` (`bytes.fromhex`), for planning
+/// `cls.name(…)` calls that pass the class unbound
+/// ([`crate::attrs::ClassCall::ClassDescriptor`]); `None` for anything else.
+pub fn class_method_owner(rt: &Rt, descriptor: Value) -> Option<Gc<Type>> {
+    if !rt.is_exact(descriptor, BuiltinType::ClassMethodDescriptor) {
+        return None;
+    }
+    Gc::<NativeFunction>::downcast(descriptor)?.owner()
+}
+
 /// The owner of a `getset_descriptor` with a getter, for planning cached reads of it
 /// ([`crate::attrs::LoadPlan::NativeGetter`]); `None` for anything else.
 pub fn getset_owner(descriptor: Value) -> Option<Gc<Type>> {

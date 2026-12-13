@@ -101,7 +101,7 @@ export function openWatch(path: string, options: Dynamic, sink: WatchSink): Path
 		let filename: string | Buffer | null;
 		try {
 			const bytes = event[1];
-			filename = bytes === null ? null : buffer ? new Buffer(bytes) : utf8 ? bytes.decode("utf-8", "replace") : new Buffer(bytes).toString(encoding);
+			filename = bytes === null ? null : buffer ? Buffer.from(bytes) : utf8 ? bytes.decode("utf-8", "replace") : Buffer.from(bytes).toString(encoding);
 		} catch (err) {
 			fail(err);
 			return;

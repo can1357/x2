@@ -1,0 +1,909 @@
+readUInt8 undefined 1
+readUInt8 0 1
+readUInt8 1 130
+readUInt8 4 128
+readUInt8 1 130
+readUInt8 11 68
+readUInt8 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 11. Received 12
+readUInt8 -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 11. Received -1
+readUInt8 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readUInt8 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readUInt8 NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readUInt8 null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readUInt16LE undefined 33281
+readUInt16LE 0 33281
+readUInt16LE 1 65410
+readUInt16LE 4 128
+readUInt16LE 1 65410
+readUInt16LE 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 10. Received 11
+readUInt16LE 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 10. Received 12
+readUInt16LE -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 10. Received -1
+readUInt16LE 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readUInt16LE 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readUInt16LE NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readUInt16LE null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readUInt16BE undefined 386
+readUInt16BE 0 386
+readUInt16BE 1 33535
+readUInt16BE 4 32768
+readUInt16BE 1 33535
+readUInt16BE 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 10. Received 11
+readUInt16BE 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 10. Received 12
+readUInt16BE -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 10. Received -1
+readUInt16BE 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readUInt16BE 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readUInt16BE NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readUInt16BE null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readUInt32LE undefined 2147451393
+readUInt32LE 0 2147451393
+readUInt32LE 1 2155872130
+readUInt32LE 4 4262461568
+readUInt32LE 1 2155872130
+readUInt32LE 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received 11
+readUInt32LE 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received 12
+readUInt32LE -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received -1
+readUInt32LE 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readUInt32LE 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readUInt32LE NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readUInt32LE null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readUInt32BE undefined 25362303
+readUInt32BE 0 25362303
+readUInt32BE 1 2197782400
+readUInt32BE 4 2147487998
+readUInt32BE 1 2197782400
+readUInt32BE 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received 11
+readUInt32BE 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received 12
+readUInt32BE -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received -1
+readUInt32BE 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readUInt32BE 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readUInt32BE NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readUInt32BE null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readInt8 undefined 1
+readInt8 0 1
+readInt8 1 -126
+readInt8 4 -128
+readInt8 1 -126
+readInt8 11 68
+readInt8 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 11. Received 12
+readInt8 -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 11. Received -1
+readInt8 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readInt8 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readInt8 NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readInt8 null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readInt16LE undefined -32255
+readInt16LE 0 -32255
+readInt16LE 1 -126
+readInt16LE 4 128
+readInt16LE 1 -126
+readInt16LE 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 10. Received 11
+readInt16LE 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 10. Received 12
+readInt16LE -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 10. Received -1
+readInt16LE 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readInt16LE 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readInt16LE NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readInt16LE null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readInt16BE undefined 386
+readInt16BE 0 386
+readInt16BE 1 -32001
+readInt16BE 4 -32768
+readInt16BE 1 -32001
+readInt16BE 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 10. Received 11
+readInt16BE 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 10. Received 12
+readInt16BE -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 10. Received -1
+readInt16BE 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readInt16BE 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readInt16BE NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readInt16BE null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readInt32LE undefined 2147451393
+readInt32LE 0 2147451393
+readInt32LE 1 -2139095166
+readInt32LE 4 -32505728
+readInt32LE 1 -2139095166
+readInt32LE 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received 11
+readInt32LE 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received 12
+readInt32LE -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received -1
+readInt32LE 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readInt32LE 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readInt32LE NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readInt32LE null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readInt32BE undefined 25362303
+readInt32BE 0 25362303
+readInt32BE 1 -2097184896
+readInt32BE 4 -2147479298
+readInt32BE 1 -2097184896
+readInt32BE 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received 11
+readInt32BE 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received 12
+readInt32BE -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received -1
+readInt32BE 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readInt32BE 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readInt32BE NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readInt32BE null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readFloatLE undefined null
+readFloatLE 0 null
+readFloatLE 1 -1.175476694461637e-38
+readFloatLE 4 -4.785285688536429e+37
+readFloatLE 1 -1.175476694461637e-38
+readFloatLE 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received 11
+readFloatLE 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received 12
+readFloatLE -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received -1
+readFloatLE 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readFloatLE 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readFloatLE NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readFloatLE null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readFloatBE undefined 4.81210769167798e-38
+readFloatBE 0 4.81210769167798e-38
+readFloatBE 1 -3.7542063843461314e-37
+readFloatBE 4 -6.095648319812954e-42
+readFloatBE 1 -3.7542063843461314e-37
+readFloatBE 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received 11
+readFloatBE 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received 12
+readFloatBE -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received -1
+readFloatBE 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readFloatBE 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readFloatBE NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readFloatBE null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readDoubleLE undefined -1.674437371100372e+299
+readDoubleLE 0 -1.674437371100372e+299
+readDoubleLE 1 1.723707992738947e+106
+readDoubleLE 4 362762133104630960000
+readDoubleLE 1 1.723707992738947e+106
+readDoubleLE 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received 11
+readDoubleLE 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received 12
+readDoubleLE -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received -1
+readDoubleLE 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readDoubleLE 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readDoubleLE NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readDoubleLE null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readDoubleBE undefined 2.216272356354293e-301
+readDoubleBE 0 2.216272356354293e-301
+readDoubleBE 1 -3.0823920389103613e-294
+readDoubleBE 4 -9.2313917705427e-311
+readDoubleBE 1 -3.0823920389103613e-294
+readDoubleBE 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received 11
+readDoubleBE 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received 12
+readDoubleBE -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received -1
+readDoubleBE 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readDoubleBE 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readDoubleBE NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readDoubleBE null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readBigUInt64LE undefined 18307133037164331521n
+readBigUInt64LE 0 18307133037164331521n
+readBigUInt64LE 1 6196407731650297730n
+readBigUInt64LE 4 4914458904702746752n
+readBigUInt64LE 1 6196407731650297730n
+readBigUInt64LE 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received 11
+readBigUInt64LE 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received 12
+readBigUInt64LE -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received -1
+readBigUInt64LE 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readBigUInt64LE 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readBigUInt64LE NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readBigUInt64LE null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readBigUInt64BE undefined 108930264083730686n
+readBigUInt64BE 0 108930264083730686n
+readBigUInt64BE 1 9439403531725504085n
+readBigUInt64BE 4 9223390721399731012n
+readBigUInt64BE 1 9439403531725504085n
+readBigUInt64BE 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received 11
+readBigUInt64BE 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received 12
+readBigUInt64BE -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received -1
+readBigUInt64BE 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readBigUInt64BE 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readBigUInt64BE NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readBigUInt64BE null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readBigInt64LE undefined -139611036545220095n
+readBigInt64LE 0 -139611036545220095n
+readBigInt64LE 1 6196407731650297730n
+readBigInt64LE 4 4914458904702746752n
+readBigInt64LE 1 6196407731650297730n
+readBigInt64LE 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received 11
+readBigInt64LE 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received 12
+readBigInt64LE -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received -1
+readBigInt64LE 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readBigInt64LE 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readBigInt64LE NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readBigInt64LE null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readBigInt64BE undefined 108930264083730686n
+readBigInt64BE 0 108930264083730686n
+readBigInt64BE 1 -9007340541984047531n
+readBigInt64BE 4 -9223353352309820604n
+readBigInt64BE 1 -9007340541984047531n
+readBigInt64BE 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received 11
+readBigInt64BE 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received 12
+readBigInt64BE -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received -1
+readBigInt64BE 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readBigInt64BE 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readBigInt64BE NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readBigInt64BE null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readUint8 undefined 1
+readUint8 0 1
+readUint8 1 130
+readUint8 4 128
+readUint8 1 130
+readUint8 11 68
+readUint8 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 11. Received 12
+readUint8 -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 11. Received -1
+readUint8 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readUint8 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readUint8 NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readUint8 null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readUint32BE undefined 25362303
+readUint32BE 0 25362303
+readUint32BE 1 2197782400
+readUint32BE 4 2147487998
+readUint32BE 1 2197782400
+readUint32BE 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received 11
+readUint32BE 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received 12
+readUint32BE -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received -1
+readUint32BE 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+readUint32BE 1 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1')
+readUint32BE NaN throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+readUint32BE null throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+readUIntLE 0 1 1
+readUIntLE 1 3 8388482
+readUIntLE 2 6 279344681353215
+readUIntLE 7 5 292924577278
+readUIntLE 0 7 throws RangeError ERR_OUT_OF_RANGE The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received 7
+readUIntLE 0 0 throws RangeError ERR_OUT_OF_RANGE The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received 0
+readUIntLE undefined 2 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received undefined
+readUIntLE 0 2 throws TypeError ERR_INVALID_ARG_TYPE The "byteLength" argument must be of type number. Received type string ('2')
+readUIntLE 0 2.5 throws RangeError ERR_OUT_OF_RANGE The value of "byteLength" is out of range. It must be an integer. Received 2.5
+readUIntBE 0 1 1
+readUIntBE 1 3 8585087
+readUIntBE 2 6 280923073417470
+readUIntBE 7 5 1092358910788
+readUIntBE 0 7 throws RangeError ERR_OUT_OF_RANGE The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received 7
+readUIntBE 0 0 throws RangeError ERR_OUT_OF_RANGE The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received 0
+readUIntBE undefined 2 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received undefined
+readUIntBE 0 2 throws TypeError ERR_INVALID_ARG_TYPE The "byteLength" argument must be of type number. Received type string ('2')
+readUIntBE 0 2.5 throws RangeError ERR_OUT_OF_RANGE The value of "byteLength" is out of range. It must be an integer. Received 2.5
+readIntLE 0 1 1
+readIntLE 1 3 8388482
+readIntLE 2 6 -2130295357441
+readIntLE 7 5 292924577278
+readIntLE 0 7 throws RangeError ERR_OUT_OF_RANGE The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received 7
+readIntLE 0 0 throws RangeError ERR_OUT_OF_RANGE The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received 0
+readIntLE undefined 2 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received undefined
+readIntLE 0 2 throws TypeError ERR_INVALID_ARG_TYPE The "byteLength" argument must be of type number. Received type string ('2')
+readIntLE 0 2.5 throws RangeError ERR_OUT_OF_RANGE The value of "byteLength" is out of range. It must be an integer. Received 2.5
+readIntBE 0 1 1
+readIntBE 1 3 -8192129
+readIntBE 2 6 -551903293186
+readIntBE 7 5 -7152716988
+readIntBE 0 7 throws RangeError ERR_OUT_OF_RANGE The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received 7
+readIntBE 0 0 throws RangeError ERR_OUT_OF_RANGE The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received 0
+readIntBE undefined 2 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received undefined
+readIntBE 0 2 throws TypeError ERR_INVALID_ARG_TYPE The "byteLength" argument must be of type number. Received type string ('2')
+readIntBE 0 2.5 throws RangeError ERR_OUT_OF_RANGE The value of "byteLength" is out of range. It must be an integer. Received 2.5
+writeUInt8 255 [1,"ff0000000000000000000000"]
+writeUInt8 256 throws RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= 0 and <= 255. Received 256
+writeUInt8 -1 throws RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= 0 and <= 255. Received -1
+writeUInt8 1.9 [1,"010000000000000000000000"]
+writeUInt8 7 [1,"070000000000000000000000"]
+writeUInt8 3 11 [12,"000000000000000000000003"]
+writeUInt8 3 12 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 11. Received 12
+writeUInt8 3 -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 11. Received -1
+writeInt8 -128 [1,"800000000000000000000000"]
+writeInt8 127 [1,"7f0000000000000000000000"]
+writeInt8 128 throws RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= -128 and <= 127. Received 128
+writeInt8 -1.5 [1,"ff0000000000000000000000"]
+writeUInt16LE 65535 1 [3,"00ffff000000000000000000"]
+writeUInt16LE 65536 0 throws RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= 0 and <= 65535. Received 65536
+writeUInt16LE 4660 10 [12,"000000000000000000003412"]
+writeUInt16LE 4660 11 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 10. Received 11
+writeUInt16BE 4660 3 [5,"000000123400000000000000"]
+writeInt16LE -32768 2 [4,"000000800000000000000000"]
+writeInt16LE -32769 2 throws RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= -32768 and <= 32767. Received -32769
+writeInt16BE -2 4 [6,"00000000fffe000000000000"]
+writeUInt32LE 3735928559 0 [4,"efbeadde0000000000000000"]
+writeUInt32LE 4294967296 0 throws RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= 0 and <= 4294967295. Received 4294967296
+writeUInt32LE 1 8 [12,"000000000000000001000000"]
+writeUInt32LE 1 9 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 8. Received 9
+writeUInt32BE 3735928559 4 [8,"00000000deadbeef00000000"]
+writeInt32LE -1 0 [4,"ffffffff0000000000000000"]
+writeInt32LE 2147483648 0 throws RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= -2147483648 and <= 2147483647. Received 2147483648
+writeInt32BE -123456 4 [8,"00000000fffe1dc000000000"]
+writeFloatLE 1.5 0 [4,"0000c03f0000000000000000"]
+writeFloatLE NaN 4 [8,"000000000000c07f00000000"]
+writeFloatLE 1e+40 0 [4,"0000807f0000000000000000"]
+writeFloatLE 2 0 [4,"000000400000000000000000"]
+writeFloatLE Infinity 8 [12,"00000000000000000000807f"]
+writeFloatBE -0.1 4 [8,"00000000bdcccccd00000000"]
+writeDoubleLE 3.141592653589793 0 [8,"182d4454fb21094000000000"]
+writeDoubleLE 3.141592653589793 5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received 5
+writeDoubleBE 0 4 [12,"000000008000000000000000"]
+writeDoubleBE 1 4.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 4.5
+writeBigUInt64LE 18446744073709551615 0 [8,"ffffffffffffffff00000000"]
+writeBigUInt64LE 18446744073709551616 0 throws RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= 0n and < 2n ** 64n. Received 18_446_744_073_709_551_616n
+writeBigUInt64LE -1 0 throws RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= 0n and < 2n ** 64n. Received -1n
+writeBigUInt64LE 5 0 throws TypeError undefined Cannot mix BigInt and other types, use explicit conversions
+writeBigUInt64BE 72623859790382856 4 [12,"000000000102030405060708"]
+writeBigInt64LE -9223372036854775808 0 [8,"000000000000008000000000"]
+writeBigInt64LE 9223372036854775808 0 throws RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= -(2n ** 63n) and < 2n ** 63n. Received 9_223_372_036_854_775_808n
+writeBigInt64BE -2 4 [12,"00000000fffffffffffffffe"]
+writeUIntLE 1193046 0 3 [3,"563412000000000000000000"]
+writeUIntLE 281474976710655 6 6 [12,"000000000000ffffffffffff"]
+writeUIntLE 281474976710656 6 6 throws RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= 0 and < 2 ** 48. Received 281_474_976_710_656
+writeUIntLE 1 undefined 2 throws TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received undefined
+writeUIntLE 1 0 7 throws RangeError ERR_OUT_OF_RANGE The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received 7
+writeUIntBE 1193046 2 3 [5,"000012345600000000000000"]
+writeIntLE -1193046 0 3 [3,"aacbed000000000000000000"]
+writeIntLE -140737488355328 6 6 [12,"000000000000000000000080"]
+writeIntLE 140737488355328 6 6 throws RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= -(2 ** 47) and < 2 ** 47. Received 140_737_488_355_328
+writeIntLE -4294967296.5 0 6 [6,"00000000feff000000000000"]
+writeIntLE -1.5 0 5 [5,"ffffffffff00000000000000"]
+writeIntLE -1.5 0 3 [3,"ffffff000000000000000000"]
+writeIntBE -5 1 2 [3,"00fffb000000000000000000"]
+writeUint16LE 7 0 [2,"070000000000000000000000"]
+indexOf c  2
+lastIndexOf c  5
+includes c  true
+indexOf c 2 2
+lastIndexOf c 2 2
+includes c 2 true
+indexOf c -3 -1
+lastIndexOf c -3 5
+includes c -3 false
+indexOf c 100 -1
+lastIndexOf c 100 5
+includes c 100 false
+indexOf c -100 2
+lastIndexOf c -100 -1
+includes c -100 true
+indexOf c NaN 2
+lastIndexOf c NaN 5
+includes c NaN true
+indexOf c latin1 2
+lastIndexOf c latin1 5
+includes c latin1 true
+indexOf c 0 utf8 2
+lastIndexOf c 0 utf8 -1
+includes c 0 utf8 true
+indexOf c 0 4 2
+lastIndexOf c 0 4 -1
+includes c 0 4 true
+indexOf c 3 7 5
+lastIndexOf c 3 7 2
+includes c 3 7 true
+indexOf c 0 -1 -1
+lastIndexOf c 0 -1 -1
+includes c 0 -1 false
+indexOf c 0 ucs2 -1
+lastIndexOf c 0 ucs2 -1
+includes c 0 ucs2 false
+indexOf ab  0
+lastIndexOf ab  6
+includes ab  true
+indexOf ab 2 3
+lastIndexOf ab 2 0
+includes ab 2 true
+indexOf ab -3 -1
+lastIndexOf ab -3 6
+includes ab -3 false
+indexOf ab 100 -1
+lastIndexOf ab 100 6
+includes ab 100 false
+indexOf ab -100 0
+lastIndexOf ab -100 -1
+includes ab -100 true
+indexOf ab NaN 0
+lastIndexOf ab NaN 6
+includes ab NaN true
+indexOf ab latin1 0
+lastIndexOf ab latin1 6
+includes ab latin1 true
+indexOf ab 0 utf8 0
+lastIndexOf ab 0 utf8 0
+includes ab 0 utf8 true
+indexOf ab 0 4 0
+lastIndexOf ab 0 4 0
+includes ab 0 4 true
+indexOf ab 3 7 3
+lastIndexOf ab 3 7 3
+includes ab 3 7 true
+indexOf ab 0 -1 -1
+lastIndexOf ab 0 -1 -1
+includes ab 0 -1 false
+indexOf ab 0 ucs2 -1
+lastIndexOf ab 0 ucs2 -1
+includes ab 0 ucs2 false
+indexOf   0
+lastIndexOf   12
+includes   true
+indexOf  2 2
+lastIndexOf  2 2
+includes  2 true
+indexOf  -3 9
+lastIndexOf  -3 9
+includes  -3 true
+indexOf  100 12
+lastIndexOf  100 12
+includes  100 true
+indexOf  -100 0
+lastIndexOf  -100 0
+includes  -100 true
+indexOf  NaN 0
+lastIndexOf  NaN 12
+includes  NaN true
+indexOf  latin1 0
+lastIndexOf  latin1 12
+includes  latin1 true
+indexOf  0 utf8 0
+lastIndexOf  0 utf8 0
+includes  0 utf8 true
+indexOf  0 4 0
+lastIndexOf  0 4 0
+includes  0 4 true
+indexOf  3 7 3
+lastIndexOf  3 7 3
+includes  3 7 true
+indexOf  0 -1 0
+lastIndexOf  0 -1 0
+includes  0 -1 true
+indexOf  0 ucs2 0
+lastIndexOf  0 ucs2 0
+includes  0 ucs2 true
+indexOf é  8
+lastIndexOf é  10
+includes é  true
+indexOf é 2 8
+lastIndexOf é 2 -1
+includes é 2 true
+indexOf é -3 10
+lastIndexOf é -3 8
+includes é -3 true
+indexOf é 100 -1
+lastIndexOf é 100 10
+includes é 100 false
+indexOf é -100 8
+lastIndexOf é -100 -1
+includes é -100 true
+indexOf é NaN 8
+lastIndexOf é NaN 10
+includes é NaN true
+indexOf é latin1 -1
+lastIndexOf é latin1 -1
+includes é latin1 false
+indexOf é 0 utf8 8
+lastIndexOf é 0 utf8 -1
+includes é 0 utf8 true
+indexOf é 0 4 -1
+lastIndexOf é 0 4 -1
+includes é 0 4 false
+indexOf é 3 7 -1
+lastIndexOf é 3 7 -1
+includes é 3 7 false
+indexOf é 0 -1 -1
+lastIndexOf é 0 -1 -1
+includes é 0 -1 false
+indexOf é 0 ucs2 -1
+lastIndexOf é 0 ucs2 -1
+includes é 0 ucs2 false
+indexOf zz  -1
+lastIndexOf zz  -1
+includes zz  false
+indexOf zz 2 -1
+lastIndexOf zz 2 -1
+includes zz 2 false
+indexOf zz -3 -1
+lastIndexOf zz -3 -1
+includes zz -3 false
+indexOf zz 100 -1
+lastIndexOf zz 100 -1
+includes zz 100 false
+indexOf zz -100 -1
+lastIndexOf zz -100 -1
+includes zz -100 false
+indexOf zz NaN -1
+lastIndexOf zz NaN -1
+includes zz NaN false
+indexOf zz latin1 -1
+lastIndexOf zz latin1 -1
+includes zz latin1 false
+indexOf zz 0 utf8 -1
+lastIndexOf zz 0 utf8 -1
+includes zz 0 utf8 false
+indexOf zz 0 4 -1
+lastIndexOf zz 0 4 -1
+includes zz 0 4 false
+indexOf zz 3 7 -1
+lastIndexOf zz 3 7 -1
+includes zz 3 7 false
+indexOf zz 0 -1 -1
+lastIndexOf zz 0 -1 -1
+includes zz 0 -1 false
+indexOf zz 0 ucs2 -1
+lastIndexOf zz 0 ucs2 -1
+includes zz 0 ucs2 false
+indexOf 99  2
+lastIndexOf 99  5
+includes 99  true
+indexOf 99 2 2
+lastIndexOf 99 2 2
+includes 99 2 true
+indexOf 99 -3 -1
+lastIndexOf 99 -3 5
+includes 99 -3 false
+indexOf 99 100 -1
+lastIndexOf 99 100 5
+includes 99 100 false
+indexOf 99 -100 2
+lastIndexOf 99 -100 -1
+includes 99 -100 true
+indexOf 99 NaN 2
+lastIndexOf 99 NaN 5
+includes 99 NaN true
+indexOf 99 latin1 2
+lastIndexOf 99 latin1 5
+includes 99 latin1 true
+indexOf 99 0 utf8 2
+lastIndexOf 99 0 utf8 -1
+includes 99 0 utf8 true
+indexOf 99 0 4 2
+lastIndexOf 99 0 4 -1
+includes 99 0 4 true
+indexOf 99 3 7 5
+lastIndexOf 99 3 7 2
+includes 99 3 7 true
+indexOf 99 0 -1 -1
+lastIndexOf 99 0 -1 -1
+includes 99 0 -1 false
+indexOf 99 0 ucs2 2
+lastIndexOf 99 0 ucs2 -1
+includes 99 0 ucs2 true
+indexOf 99.5  2
+lastIndexOf 99.5  5
+includes 99.5  true
+indexOf 99.5 2 2
+lastIndexOf 99.5 2 2
+includes 99.5 2 true
+indexOf 99.5 -3 -1
+lastIndexOf 99.5 -3 5
+includes 99.5 -3 false
+indexOf 99.5 100 -1
+lastIndexOf 99.5 100 5
+includes 99.5 100 false
+indexOf 99.5 -100 2
+lastIndexOf 99.5 -100 -1
+includes 99.5 -100 true
+indexOf 99.5 NaN 2
+lastIndexOf 99.5 NaN 5
+includes 99.5 NaN true
+indexOf 99.5 latin1 2
+lastIndexOf 99.5 latin1 5
+includes 99.5 latin1 true
+indexOf 99.5 0 utf8 2
+lastIndexOf 99.5 0 utf8 -1
+includes 99.5 0 utf8 true
+indexOf 99.5 0 4 2
+lastIndexOf 99.5 0 4 -1
+includes 99.5 0 4 true
+indexOf 99.5 3 7 5
+lastIndexOf 99.5 3 7 2
+includes 99.5 3 7 true
+indexOf 99.5 0 -1 -1
+lastIndexOf 99.5 0 -1 -1
+includes 99.5 0 -1 false
+indexOf 99.5 0 ucs2 2
+lastIndexOf 99.5 0 ucs2 -1
+includes 99.5 0 ucs2 true
+indexOf 355  2
+lastIndexOf 355  5
+includes 355  true
+indexOf 355 2 2
+lastIndexOf 355 2 2
+includes 355 2 true
+indexOf 355 -3 -1
+lastIndexOf 355 -3 5
+includes 355 -3 false
+indexOf 355 100 -1
+lastIndexOf 355 100 5
+includes 355 100 false
+indexOf 355 -100 2
+lastIndexOf 355 -100 -1
+includes 355 -100 true
+indexOf 355 NaN 2
+lastIndexOf 355 NaN 5
+includes 355 NaN true
+indexOf 355 latin1 2
+lastIndexOf 355 latin1 5
+includes 355 latin1 true
+indexOf 355 0 utf8 2
+lastIndexOf 355 0 utf8 -1
+includes 355 0 utf8 true
+indexOf 355 0 4 2
+lastIndexOf 355 0 4 -1
+includes 355 0 4 true
+indexOf 355 3 7 5
+lastIndexOf 355 3 7 2
+includes 355 3 7 true
+indexOf 355 0 -1 -1
+lastIndexOf 355 0 -1 -1
+includes 355 0 -1 false
+indexOf 355 0 ucs2 2
+lastIndexOf 355 0 ucs2 -1
+includes 355 0 ucs2 true
+indexOf -157  2
+lastIndexOf -157  5
+includes -157  true
+indexOf -157 2 2
+lastIndexOf -157 2 2
+includes -157 2 true
+indexOf -157 -3 -1
+lastIndexOf -157 -3 5
+includes -157 -3 false
+indexOf -157 100 -1
+lastIndexOf -157 100 5
+includes -157 100 false
+indexOf -157 -100 2
+lastIndexOf -157 -100 -1
+includes -157 -100 true
+indexOf -157 NaN 2
+lastIndexOf -157 NaN 5
+includes -157 NaN true
+indexOf -157 latin1 2
+lastIndexOf -157 latin1 5
+includes -157 latin1 true
+indexOf -157 0 utf8 2
+lastIndexOf -157 0 utf8 -1
+includes -157 0 utf8 true
+indexOf -157 0 4 2
+lastIndexOf -157 0 4 -1
+includes -157 0 4 true
+indexOf -157 3 7 5
+lastIndexOf -157 3 7 2
+includes -157 3 7 true
+indexOf -157 0 -1 -1
+lastIndexOf -157 0 -1 -1
+includes -157 0 -1 false
+indexOf -157 0 ucs2 2
+lastIndexOf -157 0 ucs2 -1
+includes -157 0 ucs2 true
+indexOf <99,97>  2
+lastIndexOf <99,97>  5
+includes <99,97>  true
+indexOf <99,97> 2 2
+lastIndexOf <99,97> 2 2
+includes <99,97> 2 true
+indexOf <99,97> -3 -1
+lastIndexOf <99,97> -3 5
+includes <99,97> -3 false
+indexOf <99,97> 100 -1
+lastIndexOf <99,97> 100 5
+includes <99,97> 100 false
+indexOf <99,97> -100 2
+lastIndexOf <99,97> -100 -1
+includes <99,97> -100 true
+indexOf <99,97> NaN 2
+lastIndexOf <99,97> NaN 5
+includes <99,97> NaN true
+indexOf <99,97> latin1 2
+lastIndexOf <99,97> latin1 5
+includes <99,97> latin1 true
+indexOf <99,97> 0 utf8 2
+lastIndexOf <99,97> 0 utf8 -1
+includes <99,97> 0 utf8 true
+indexOf <99,97> 0 4 2
+lastIndexOf <99,97> 0 4 -1
+includes <99,97> 0 4 true
+indexOf <99,97> 3 7 5
+lastIndexOf <99,97> 3 7 2
+includes <99,97> 3 7 true
+indexOf <99,97> 0 -1 -1
+lastIndexOf <99,97> 0 -1 -1
+includes <99,97> 0 -1 false
+indexOf <99,97> 0 ucs2 2
+lastIndexOf <99,97> 0 ucs2 -1
+includes <99,97> 0 ucs2 true
+indexOf <98>  1
+lastIndexOf <98>  7
+includes <98>  true
+indexOf <98> 2 4
+lastIndexOf <98> 2 1
+includes <98> 2 true
+indexOf <98> -3 -1
+lastIndexOf <98> -3 7
+includes <98> -3 false
+indexOf <98> 100 -1
+lastIndexOf <98> 100 7
+includes <98> 100 false
+indexOf <98> -100 1
+lastIndexOf <98> -100 -1
+includes <98> -100 true
+indexOf <98> NaN 1
+lastIndexOf <98> NaN 7
+includes <98> NaN true
+indexOf <98> latin1 1
+lastIndexOf <98> latin1 7
+includes <98> latin1 true
+indexOf <98> 0 utf8 1
+lastIndexOf <98> 0 utf8 -1
+includes <98> 0 utf8 true
+indexOf <98> 0 4 1
+lastIndexOf <98> 0 4 -1
+includes <98> 0 4 true
+indexOf <98> 3 7 4
+lastIndexOf <98> 3 7 1
+includes <98> 3 7 true
+indexOf <98> 0 -1 -1
+lastIndexOf <98> 0 -1 -1
+includes <98> 0 -1 false
+indexOf <98> 0 ucs2 -1
+lastIndexOf <98> 0 ucs2 -1
+includes <98> 0 ucs2 false
+indexOf <>  0
+lastIndexOf <>  12
+includes <>  true
+indexOf <> 2 2
+lastIndexOf <> 2 2
+includes <> 2 true
+indexOf <> -3 9
+lastIndexOf <> -3 9
+includes <> -3 true
+indexOf <> 100 12
+lastIndexOf <> 100 12
+includes <> 100 true
+indexOf <> -100 0
+lastIndexOf <> -100 0
+includes <> -100 true
+indexOf <> NaN 0
+lastIndexOf <> NaN 12
+includes <> NaN true
+indexOf <> latin1 0
+lastIndexOf <> latin1 12
+includes <> latin1 true
+indexOf <> 0 utf8 0
+lastIndexOf <> 0 utf8 0
+includes <> 0 utf8 true
+indexOf <> 0 4 0
+lastIndexOf <> 0 4 0
+includes <> 0 4 true
+indexOf <> 3 7 3
+lastIndexOf <> 3 7 3
+includes <> 3 7 true
+indexOf <> 0 -1 0
+lastIndexOf <> 0 -1 0
+includes <> 0 -1 true
+indexOf <> 0 ucs2 0
+lastIndexOf <> 0 ucs2 0
+includes <> 0 ucs2 true
+ucs2 "a" 0 [2,-1]
+ucs2 "a" 1 [2,-1]
+ucs2 "a" 3 [8,2]
+ucs2 "b" 7 [10,6]
+ucs2 "a\u0000x" 0 [2,-1]
+ucs2 "\u0000a" 0 [-1,-1]
+ucs2 "é" -1 [-1,12]
+indexOf object throws TypeError ERR_INVALID_ARG_TYPE The "value" argument must be one of type number or string or an instance of Buffer or Uint8Array. Received an instance of Object
+indexOf unknown throws TypeError ERR_UNKNOWN_ENCODING Unknown encoding: bogus
+compare abcd abce [-1,1,-1,false]
+compare abce abcd [1,-1,1,false]
+compare abcd abc [1,-1,1,false]
+compare abc abcd [-1,1,-1,false]
+compare abcd abcd [0,0,0,true]
+compare abcd abcd [0,0,0,true]
+compare  abcd [-1,1,-1,false]
+compare ranges [1,0,-1,1,1]
+compare bad target throws TypeError ERR_INVALID_ARG_TYPE The "target" argument must be an instance of Buffer or Uint8Array. Received type string ('abcd')
+compare bad start throws RangeError ERR_OUT_OF_RANGE The value of "targetStart" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+compare bad end throws RangeError ERR_OUT_OF_RANGE The value of "targetEnd" is out of range. It must be >= 0 && <= 4. Received 5
+compare float throws RangeError ERR_OUT_OF_RANGE The value of "targetStart" is out of range. It must be an integer. Received 0.5
+equals bad throws TypeError ERR_INVALID_ARG_TYPE The "otherBuffer" argument must be an instance of Buffer or Uint8Array. Received type string ('abcd')
+Buffer.compare bad throws TypeError ERR_INVALID_ARG_TYPE The "buf2" argument must be an instance of Buffer or Uint8Array. Received an instance of Array
+equals uint8 true
+fill 7 [true,"07070707070707070707"]
+fill 300 [true,"2c2c2c2c2c2c2c2c2c2c"]
+fill -1 [true,"ffffffffffffffffffff"]
+fill 1.7 [true,"01010101010101010101"]
+fill NaN [true,"00000000000000000000"]
+fill ab [true,"61626162616261626162"]
+fill é [true,"c3a9c3a9c3a9c3a9c3a9"]
+fill  [true,"00000000000000000000"]
+fill a 2 [true,"00006161616161616161"]
+fill a 2 5 [true,"00006161610000000000"]
+fill 9 3 5 [true,"00000009090000000000"]
+fill 9 5 3 [true,"00000000000000000000"]
+fill ab latin1 [true,"61626162616261626162"]
+fill abc 1 hex [true,"00ababababababababab"]
+fill 6162 hex [true,"61626162616261626162"]
+fill zz hex throws TypeError ERR_INVALID_ARG_VALUE The argument 'value' is invalid. Received 'zz'
+fill xy [true,"78797879787978797879"]
+fill  throws TypeError ERR_INVALID_ARG_VALUE The argument 'value' is invalid. Received <Buffer >
+fill true [true,"01010101010101010101"]
+fill 5 -1 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+fill 5 0 11 throws RangeError ERR_OUT_OF_RANGE The value of "end" is out of range. It must be >= 0 && <= 10. Received 11
+fill 5 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+fill a bogus throws TypeError ERR_UNKNOWN_ENCODING Unknown encoding: bogus
+fill a 0 10 5 throws TypeError ERR_INVALID_ARG_TYPE The "encoding" argument must be of type string. Received type number (5)
+fill 16706 [true,"42414241424142414241"]
+fill 😀 [true,"f09f9880f09f9880f09f"]
+fill 5 undefined 3 [true,"05050505050505050505"]
+fill ab undefined 3 hex [true,"61626162616261626162"]
+fill � [true,"efbfbdefbfbdefbfbdef"]
+copy  [6,"616263646566"]
+copy 2 [4,"000061626364"]
+copy 2 3 [4,"000064656667"]
+copy 2 3 5 [2,"000064650000"]
+copy 0 6 [2,"676800000000"]
+copy 9 [0,"000000000000"]
+copy 0 0 20 [6,"616263646566"]
+copy 1.5 [5,"006162636465"]
+copy -1 throws RangeError ERR_OUT_OF_RANGE The value of "targetStart" is out of range. It must be >= 0. Received -1
+copy 0 9 throws RangeError ERR_OUT_OF_RANGE The value of "sourceStart" is out of range. It must be >= 0 && <= 8. Received 9
+copy 0 -1 throws RangeError ERR_OUT_OF_RANGE The value of "sourceStart" is out of range. It must be >= 0 && <= 8. Received -1
+copy 0 2 1 [0,"000000000000"]
+copy 0 0 -1 throws RangeError ERR_OUT_OF_RANGE The value of "sourceEnd" is out of range. It must be >= 0. Received -1
+copy 0 2 [6,"636465666768"]
+copy 0 0 NaN [0,"000000000000"]
+copy 9000000000000000 [0,"000000000000"]
+copy self [4,"ababcd"]
+copy bad throws TypeError ERR_INVALID_ARG_TYPE The "target" argument must be an instance of Buffer or Uint8Array. Received an instance of Array
+copy into uint16 [4,[25185,25699]]
+write hello [5,"68656c6c6f000000"]
+write héllo w [8,"68c3a96c6c6f2077"]
+write abc 6 [2,"0000000000006162"]
+write abc 7 [1,"0000000000000061"]
+write abc 2 1 [1,"0000610000000000"]
+write abc 2 10 throws RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be >= 0 && <= 8. Received 10
+write abc latin1 [3,"6162630000000000"]
+write abc 1 hex [1,"00ab000000000000"]
+write 6162zz 0 hex [2,"6162000000000000"]
+write aGVsbG8= 1 base64 [5,"0068656c6c6f0000"]
+write 😀x 0 3 ucs2 [2,"3dd8000000000000"]
+write ééé 0 5 [4,"c3a9c3a900000000"]
+write ééé 0 5 utf8 [4,"c3a9c3a900000000"]
+write abc 0 3 bogus throws TypeError ERR_UNKNOWN_ENCODING Unknown encoding: bogus
+write 5 throws TypeError ERR_INVALID_ARG_TYPE argument must be a string
+write a 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5
+write abc ascii [3,"6162630000000000"]
+write 😀 0 3 [0,"0000000000000000"]
+write �z 0 [4,"efbfbd7a00000000"]
+write abc undefined undefined latin1 [3,"6162630000000000"]
+write abc 0 undefined UTF8 [3,"6162630000000000"]
+swap16 0 ""
+swap16 8 "0100030205040706"
+swap16 16 "010003020504070609080b0a0d0c0f0e"
+swap16 6 "010003020504"
+swap32 0 ""
+swap32 8 "0302010007060504"
+swap32 16 "03020100070605040b0a09080f0e0d0c"
+swap32 6 throws RangeError ERR_INVALID_BUFFER_SIZE Buffer size must be a multiple of 32-bits
+swap64 0 ""
+swap64 8 "0706050403020100"
+swap64 16 "07060504030201000f0e0d0c0b0a0908"
+swap64 6 throws RangeError ERR_INVALID_BUFFER_SIZE Buffer size must be a multiple of 64-bits
+toJSON {"type":"Buffer","data":[104,105,33]}
+toJSON empty {"type":"Buffer","data":[]}
+JSON "{\"b\":{\"type\":\"Buffer\",\"data\":[1,2]}}"
+concat "abc"
+concat length "abc"
+concat longer "61620000"
+concat empty 0
+concat bad list throws TypeError ERR_INVALID_ARG_TYPE The "list" argument must be an instance of Array. Received type string ('ab')
+concat bad item throws TypeError ERR_INVALID_ARG_TYPE The "list[1]" argument must be an instance of Buffer or Uint8Array. Received type string ('b')
+concat bad length throws RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+concat is buffer true
+byteLength "héllo" undefined 6
+byteLength "héllo" latin1 5
+byteLength "😀" ucs2 4
+byteLength "abcd" hex 2
+byteLength "abc" hex 1
+byteLength "aGVsbG8=" base64 5
+byteLength "aGVsbG8" base64 5
+byteLength "aGVsbG8=junk" base64 9
+byteLength "==" base64 0
+byteLength "a" base64url 0
+byteLength "abc" bogus 3
+byteLength "abc" 5 3
+byteLength "abc" null 3
+byteLength "" hex 0
+byteLength "\ud800" utf8 3
+byteLength "abc" ASCII 3
+byteLength buffer 3
+byteLength uint16 8
+byteLength arraybuffer 5
+byteLength dataview 5
+byteLength number throws TypeError ERR_INVALID_ARG_TYPE The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received type number (5)
+byteLength object throws TypeError ERR_INVALID_ARG_TYPE The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received an instance of Object
+aliases [true,"function"]
+generic receiver 258
+hot 2114284

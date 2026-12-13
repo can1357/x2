@@ -311,10 +311,14 @@ pub struct AttrCache {
     /// Guard: the receiver's type version (0 never matches).
     pub type_version: u32,
     /// Inline-value index, field index, `NoDict` field (`u32::MAX`: none), module entry
-    /// index, or on a JS method site with a holder guard the holder's kind, by form.
+    /// index, a class receiver's version (a `LOAD_METHOD_FUNC` class-receiver plan), or on a
+    /// JS method site with a holder guard the holder's kind, by form.
     pub index: u32,
     /// A second version: a user descriptor class's, a class's (`LOAD_ATTR_CLASS`), or a
     /// module namespace's `keys_version`.
+    /// `LOAD_METHOD_FUNC`: 0 for a method, 1 / 2 for a `staticmethod` / `classmethod` found
+    /// on an instance's type, or bit 31 set for a class receiver (`cls.name(…)`), its low
+    /// bits saying how the call takes the cached value.
     /// Field plans (`LOAD_ATTR_SLOT`, `STORE_ATTR_SLOT`):
     /// 1 for an `Instance`-family receiver (unchecked field access), 0 otherwise.
     /// On a JS named-load site, zero or the first way's string-slot/PLAIN_TABLE guard; on a

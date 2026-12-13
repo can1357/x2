@@ -297,6 +297,8 @@ export const nodeHashNames: readonly string[] = [
  * exist only in OpenSSL's unloaded legacy provider, or `undefined` when unknown.
  */
 export function resolveDigest(name: string): string | undefined {
+	// Names usually come lowercase already: no new string for them.
+	if (Object.hasOwn(digestNames, name)) return digestNames[name];
 	const lower = name.toLowerCase();
 	if (Object.hasOwn(digestNames, lower)) return digestNames[lower];
 	return Object.hasOwn(legacyDigestNames, lower) ? "legacy" : undefined;

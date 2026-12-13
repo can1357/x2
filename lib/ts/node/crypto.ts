@@ -32,6 +32,7 @@
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 import * as hashlibNative from "py:_hashlib";
+import * as cryptoNative from "internal:crypto/native";
 import { Buffer } from "node:buffer";
 import { codedError, invalidArgType, outOfRange } from "internal:errors";
 import { nextTick } from "internal:loop";
@@ -305,6 +306,8 @@ export function hkdf(digest: unknown, key: unknown, salt: unknown, info: unknown
 
 /** Constant-time comparison of two equally long byte sources. */
 export function timingSafeEqual(buf1: unknown, buf2: unknown): boolean {
+	const equal = cryptoNative.timingSafeEqual(buf1, buf2);
+	if (equal !== undefined) return equal;
 	for (const [name, value] of [
 		["buf1", buf1],
 		["buf2", buf2],

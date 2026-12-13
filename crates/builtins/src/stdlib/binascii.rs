@@ -61,16 +61,24 @@ const POW85: [u32; 5] = [1, 85, 7225, 614_125, 52_200_625];
 
 /// A decoding table: the index of each byte in `alphabet` (the last occurrence wins),
 /// `alphabet.len()` for the padding character, 255 elsewhere (`get_reverse_table`).
-fn reverse_table(alphabet: &[u8], pad: Option<u8>) -> [u8; 256] {
+const fn reverse_table(alphabet: &[u8], pad: Option<u8>) -> [u8; 256] {
     let mut table = [u8::MAX; 256];
-    for (index, &byte) in alphabet.iter().enumerate() {
-        table[usize::from(byte)] = index as u8;
+    let mut index = 0;
+    while index < alphabet.len() {
+        table[alphabet[index] as usize] = index as u8;
+        index += 1;
     }
     if let Some(pad) = pad {
-        table[usize::from(pad)] = alphabet.len() as u8;
+        table[pad as usize] = alphabet.len() as u8;
     }
     table
 }
+
+/// The decoding tables of the default alphabets, built at compile time.
+static BASE64_TABLE: [u8; 256] = reverse_table(BASE64, Some(PAD));
+static BASE32_TABLE: [u8; 256] = reverse_table(BASE32, Some(PAD));
+static BASE85_TABLE: [u8; 256] = reverse_table(BASE85, None);
+static ASCII85_TABLE: [u8; 256] = reverse_table(ASCII85, None);
 
 fn error(rt: &mut Rt, message: impl Into<String>) -> Raised {
     // SAFETY: native functions run on the runtime embedded in a `VmThread`.
@@ -81,22 +89,22 @@ fn error(rt: &mut Rt, message: impl Into<String>) -> Raised {
     vm.rt.raise_class(class, message.into())
 }
 
-/// Data for the `a2b_*` functions: an ASCII-only `str` or any bytes-like object.
-fn ascii_data(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
+/// Data for the `a2b_*` functions: an ASCII-only `str` or any bytes-like object; an exact
+/// `bytes` and a one-byte `str` are read in place.
+fn ascii_data(rt: &mut Rt, value: Value) -> PyResult<ByteData> {
     if let Some(text) = Gc::<Str>::downcast(value) {
-        let mut data = Vec::with_capacity(string::len(text));
-        for point in string::code_points(text) {
-            if point > 0x7f {
-                return Err(rt.raise(
-                    Exc::ValueError,
-                    "string argument should contain only ASCII characters",
-                ));
-            }
-            data.push(point as u8);
+        if !string::is_ascii(text) {
+            return Err(rt.raise(
+                Exc::ValueError,
+                "string argument should contain only ASCII characters",
+            ));
         }
-        return Ok(data);
+        if string::narrow_units(&text).is_some() {
+            return Ok(ByteData::Text(text));
+        }
+        return Ok(ByteData::Copied(string::code_points(text).map(|point| point as u8).collect()));
     }
-    match simple_bytes(rt, value) {
+    match ByteData::new(rt, value, simple_bytes) {
         Ok(data) => Ok(data),
         Err(raised) => {
             if !rt.catch(Exc::TypeError) && !rt.catch(Exc::BufferError) {
@@ -258,6 +266,39 @@ fn decode_base64(data: &[u8], options: &Base64Decode<'_>) -> Result<Vec<u8>, Str
     Ok(out)
 }
 
+/// The length of the base64 of `len` bytes: whole groups when `padded`, else without `=`.
+const fn base64_length(len: usize, padded: bool) -> usize {
+    if padded { len.div_ceil(3) * 4 } else { (len * 4).div_ceil(3) }
+}
+
+/// The base64 of `data` into `out`, which holds exactly [`base64_length`] bytes.
+fn encode_base64_into(data: &[u8], table: &[u8], padded: bool, out: &mut [u8]) {
+    let symbol = |value: u32| table[(value & 0x3f) as usize];
+    let (chunks, rest) = data.as_chunks::<3>();
+    let (groups, tail) = out.split_at_mut(chunks.len() * 4);
+    for (&[a, b, c], slot) in chunks.iter().zip(groups.as_chunks_mut::<4>().0) {
+        let combined = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
+        *slot = [symbol(combined >> 18), symbol(combined >> 12), symbol(combined >> 6), symbol(combined)];
+    }
+    match *rest {
+        [a] => {
+            let value = u32::from(a);
+            tail[..2].copy_from_slice(&[symbol(value >> 2), symbol(value << 4)]);
+            if padded {
+                tail[2..4].copy_from_slice(&[PAD, PAD]);
+            }
+        }
+        [a, b] => {
+            let value = (u32::from(a) << 8) | u32::from(b);
+            tail[..3].copy_from_slice(&[symbol(value >> 10), symbol(value >> 4), symbol(value << 2)]);
+            if padded {
+                tail[3] = PAD;
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Base64 encoding (`binascii_b2a_base64_impl`), wrapped every `wrapcol` columns (rounded
 /// to whole groups) and newline-terminated when `newline`.
 fn encode_base64(
@@ -267,34 +308,8 @@ fn encode_base64(
     wrapcol: usize,
     newline: bool,
 ) -> Vec<u8> {
-    let symbol = |value: u32| table[(value & 0x3f) as usize];
-    let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4 + 1);
-    let (chunks, rest) = data.as_chunks::<3>();
-    for &[a, b, c] in chunks {
-        let combined = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
-        out.extend_from_slice(&[
-            symbol(combined >> 18),
-            symbol(combined >> 12),
-            symbol(combined >> 6),
-            symbol(combined),
-        ]);
-    }
-    let pads = match *rest {
-        [a] => {
-            let value = u32::from(a);
-            out.extend_from_slice(&[symbol(value >> 2), symbol(value << 4)]);
-            2
-        }
-        [a, b] => {
-            let value = (u32::from(a) << 8) | u32::from(b);
-            out.extend_from_slice(&[symbol(value >> 10), symbol(value >> 4), symbol(value << 2)]);
-            1
-        }
-        _ => 0,
-    };
-    if padded {
-        out.extend(core::iter::repeat_n(PAD, pads));
-    }
+    let mut out = vec![0; base64_length(data.len(), padded)];
+    encode_base64_into(data, table, padded, &mut out);
     if wrapcol != 0 && !out.is_empty() {
         out = wrap_lines(out, if wrapcol < 4 { 4 } else { wrapcol / 4 * 4 });
     }
@@ -469,7 +484,7 @@ fn decode_ascii85(
             data = rest;
         }
     }
-    let table = reverse_table(ASCII85, None);
+    let table = &ASCII85_TABLE;
     let mut out = Vec::with_capacity(data.len().div_ceil(5) * 4);
     let mut value = 0_u32;
     let mut group = 0_usize;
@@ -983,11 +998,13 @@ fn size_t(rt: &mut Rt, value: Value, default: usize) -> PyResult<usize> {
         .ok_or_else(|| rt.raise(Exc::OverflowError, "Python int too large for C size_t"))
 }
 
-/// A decoding table for an optional custom alphabet of `size` bytes.
+/// The decoding table of an optional custom alphabet of `default.len()` bytes, else the
+/// default alphabet's `default_table`.
 fn decoding_table(
     rt: &mut Rt,
     alphabet: Option<&[u8]>,
     default: &[u8],
+    default_table: &[u8; 256],
     pad: Option<u8>,
 ) -> PyResult<[u8; 256]> {
     match alphabet {
@@ -996,7 +1013,7 @@ fn decoding_table(
             format!("alphabet must have length {}", default.len()),
         )),
         Some(alphabet) => Ok(reverse_table(alphabet, pad)),
-        None => Ok(reverse_table(default, pad)),
+        None => Ok(*default_table),
     }
 }
 
@@ -1050,7 +1067,7 @@ fn a2b_base64(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<V
     let ignore = ignorechars
         .as_deref()
         .filter(|set| strict && !set.is_empty());
-    let table = decoding_table(rt, alphabet.as_deref(), BASE64, Some(PAD))?;
+    let table = decoding_table(rt, alphabet.as_deref(), BASE64, &BASE64_TABLE, Some(PAD))?;
     let options = Base64Decode {
         strict,
         padded,
@@ -1078,6 +1095,16 @@ fn b2a_base64(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<V
     let newline = clinic::flag(rt, newline, true)?;
     let alphabet = optional_buffer(rt, alphabet)?;
     let table = encoding_table(rt, alphabet.as_deref(), BASE64)?;
+    if wrapcol == 0 {
+        // Unwrapped output has a known length: encode straight into the result.
+        let encoded = base64_length(data.len(), padded);
+        return bytes::from_fn(rt, encoded + usize::from(newline), |out| {
+            encode_base64_into(&data, table, padded, &mut out[..encoded]);
+            if newline {
+                out[encoded] = b'\n';
+            }
+        });
+    }
     bytes::from_bytes(rt, &encode_base64(&data, table, padded, wrapcol, newline))
 }
 
@@ -1098,7 +1125,7 @@ fn a2b_base32(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<V
     let alphabet = alphabet_bytes(rt, "a2b_base32", alphabet)?;
     let ignorechars = optional_buffer(rt, ignorechars)?.unwrap_or_default();
     let canonical = clinic::flag(rt, canonical, false)?;
-    let table = decoding_table(rt, alphabet.as_deref(), BASE32, Some(PAD))?;
+    let table = decoding_table(rt, alphabet.as_deref(), BASE32, &BASE32_TABLE, Some(PAD))?;
     let ignore = Some(&*ignorechars).filter(|set| !set.is_empty());
     to_bytes(rt, decode_base32(&data, padded, &table, ignore, canonical))
 }
@@ -1179,7 +1206,7 @@ fn a2b_base85(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<V
     let alphabet = alphabet_bytes(rt, "a2b_base85", alphabet)?;
     let ignorechars = optional_buffer(rt, ignorechars)?.unwrap_or_default();
     let canonical = clinic::flag(rt, canonical, false)?;
-    let table = decoding_table(rt, alphabet.as_deref(), BASE85, None)?;
+    let table = decoding_table(rt, alphabet.as_deref(), BASE85, &BASE85_TABLE, None)?;
     to_bytes(rt, decode_base85(&data, &table, &ignorechars, canonical))
 }
 

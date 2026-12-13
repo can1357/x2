@@ -129,8 +129,68 @@ fn has_prototype(function: Gc<Function>) -> bool {
         || code.has_flags(CodeFlags::ASYNC_GENERATOR)
 }
 
-fn storage(rt: &Rt, function: Gc<Function>) -> Option<Gc<Dict>> {
-    attrs::existing_dict(rt, function.value(rt))
+/// Whether `function` has an own property table ([`storage`]).
+#[inline]
+pub(super) fn has_own_table(function: Gc<Function>) -> bool {
+    storage(function).is_some()
+}
+
+/// The function's `__dict__`, if made: its one trailing field (`function::DICT_FIELD`; the
+/// function type has no subclasses, so the field is at a fixed place).
+#[inline]
+fn storage(function: Gc<Function>) -> Option<Gc<Dict>> {
+    Gc::<Dict>::downcast(function.fields().get(usize::from(crate::function::DICT_FIELD)))
+}
+
+/// The own data entry `name` of a compiled JS function's property storage (a static such as
+/// `Buffer.from` or `Foo.create`): the storage, the entry's index and its value, for method
+/// and property caches that guard the storage's keys version (which every descriptor
+/// change re-versions). `None` for another receiver, a virtual name (`length`, `name`, a
+/// constructor's `prototype`), a name with descriptor metadata (non-default attributes, an
+/// accessor) or an absent name.
+pub fn function_own_slot(rt: &Rt, object: Value, name: Value) -> Option<(Gc<Dict>, u32, Value)> {
+    let function = js_function(object)?;
+    if builtin(function, name).is_some() {
+        return None;
+    }
+    let map = storage(function)?;
+    if let Some(data) = dict::metadata(map)
+        && dict::lookup_fast(rt, data, name) != Some(None)
+    {
+        return None;
+    }
+    let (index, _, value) = dict::str_entry_slot(rt, map, Gc::<Str>::exact(name)?)?;
+    Some((map, index, value))
+}
+
+/// The property storage of `object` when it is a compiled JS function that has one.
+pub(crate) fn function_storage(object: Value) -> Option<Gc<Dict>> {
+    storage(js_function(object)?)
+}
+
+/// The keys version of the descriptor metadata of `object`'s property storage (0 for none,
+/// or one without a version), which [`function_own_data`] compares to skip its per-key
+/// metadata probe: a name gaining metadata adds a key to that table.
+pub fn function_metadata_keys(rt: &mut Rt, object: Value) -> u32 {
+    function_storage(object)
+        .and_then(dict::metadata)
+        .map_or(0, |data| dict::keys_version(rt, data))
+}
+
+/// The own data property `name` that entry `index` of the property storage of the compiled
+/// JS function `object` holds (as [`function_own_slot`] found it), checked without a keys
+/// version (a storage holding an accessor has none): the entry still holds the very `name`,
+/// which has no descriptor metadata, known without a probe while the metadata's keys version
+/// is still `metadata_keys` ([`function_metadata_keys`], 0 when unknown). `None` otherwise.
+/// Calls nothing.
+pub fn function_own_data(rt: &Rt, object: Value, index: u32, name: Value, metadata_keys: u32) -> Option<Value> {
+    let map = function_storage(object)?;
+    let value = dict::identical_entry(map, index, name)?;
+    match dict::metadata(map) {
+        Some(data) if metadata_keys != 0 && data.keys_version.get() == metadata_keys => Some(value),
+        Some(data) if dict::lookup_fast(rt, data, name) != Some(None) => None,
+        _ => Some(value),
+    }
 }
 
 fn storage_or_new(rt: &mut Rt, function: Gc<Function>) -> PyResult<Gc<Dict>> {

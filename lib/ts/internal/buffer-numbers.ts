@@ -101,8 +101,14 @@ function writeInteger(buf: Bytes, value: unknown, offset: unknown, width: number
 	// Node's 8-bit writers check the offset's type before the value's range.
 	if (width === 1) validateNumber(offset, "offset");
 	const start = fitting(buf, number, offset, width, min, max);
+	// Node stores the low 32 bits of the truncated value and, for wider fields, the bits
+	// above them as `Math.floor(value * 2 ** -32)`.
 	const integer = Math.trunc(number);
-	for (let i = 0; i < width; i++) buf[little ? start + i : start + width - 1 - i] = Math.floor(integer / 2 ** (8 * i));
+	const high = Math.floor(number * 2 ** -32);
+	for (let i = 0; i < width; i++) {
+		const byte = i < 4 ? Math.floor(integer / 2 ** (8 * i)) : Math.floor(high / 2 ** (8 * (i - 4)));
+		buf[little ? start + i : start + width - 1 - i] = byte;
+	}
 	return start + width;
 }
 
@@ -123,6 +129,8 @@ function readBig(buf: Bytes, offset: unknown, little: boolean): bigint {
 /** Writes the bigint `value` (in `[min, max]`) as 8 bytes; returns the end. */
 function writeBig(buf: Bytes, value: bigint, offset: unknown, little: boolean, min: bigint, max: bigint): number {
 	const start = fitting(buf, value, offset, 8, min, max);
+	// Node masks the value (`value & 0xffffffffn`): a Number raises V8's mixing TypeError.
+	if (typeof value !== "bigint") throw new TypeError("Cannot mix BigInt and other types, use explicit conversions");
 	const bits = BigInt.asUintN(64, value);
 	for (let i = 0; i < 8; i++) buf[little ? start + i : start + 7 - i] = Number((bits >> BigInt(8 * i)) & 0xffn);
 	return start + 8;

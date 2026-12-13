@@ -500,30 +500,38 @@ fn byteorder(rt: &mut Rt, method: &str, value: Value) -> PyResult<bool> {
     }
 }
 
-/// The bytes of `value` (an int of at most 64 bits) as `length` bytes, or `None` when
-/// they do not fit; `signed` selects two's complement.
-fn small_to_bytes(value: i64, length: usize, signed: bool, little: bool) -> Option<[u8; 16]> {
-    if length > 16 || (!signed && value < 0) {
+/// Writes `±digits` (little-endian limbs) into `out` as `out.len()` bytes, two's complement
+/// when `negative`; the caller checked that the value fits.
+fn write_limbs(negative: bool, digits: &[u64], little: bool, out: &mut [u8]) {
+    let length = out.len();
+    let mut carry = negative;
+    for index in 0..length {
+        let digit = digits.get(index / 8).copied().unwrap_or(0);
+        let mut byte = (digit >> ((index % 8) * 8)) as u8;
+        if negative {
+            let sum = u16::from(!byte) + u16::from(carry);
+            byte = sum as u8;
+            carry = sum > 255;
+        }
+        out[if little { index } else { length - 1 - index }] = byte;
+    }
+}
+
+/// The bits `int.to_bytes` needs for `±digits`: the magnitude's, one more for a sign bit when
+/// `signed` (none for a negative power of two), and `None` for a negative unsigned value.
+fn needed_bits(negative: bool, digits: &[u64], signed: bool) -> Option<u64> {
+    let bits = digits.last().map_or(0, |&top| (digits.len() as u64 - 1) * 64 + u64::from(top.bit_width()));
+    if negative && !signed {
         return None;
     }
-    let bits = length as u32 * 8;
-    let fits = if bits >= 64 {
-        true
-    } else if signed {
-        // Two's complement in `bits`: the bits from the sign bit up are all equal.
-        (bits != 0 && matches!(value >> (bits - 1), 0 | -1)) || value == 0
+    Some(if !signed || bits == 0 {
+        bits
+    } else if negative {
+        let power_of_two = digits.iter().map(|digit| digit.count_ones()).sum::<u32>() == 1;
+        bits + u64::from(!power_of_two)
     } else {
-        value >> bits == 0
-    };
-    if !fits {
-        return None;
-    }
-    let word = i128::from(value).to_le_bytes();
-    let mut data = [0_u8; 16];
-    for (index, byte) in data[..length].iter_mut().enumerate() {
-        *byte = word[if little { index } else { length - 1 - index }];
-    }
-    Some(data)
+        bits + 1
+    })
 }
 
 fn to_bytes(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
@@ -554,10 +562,17 @@ fn to_bytes(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyResul
     }
     let little = byteorder(rt, "to_bytes", bound[1])?;
     let signed = !bound[2].is_missing() && number::truthy(rt, bound[2])?;
-    if this.is_int_or_bool()
-        && let Some(data) = small_to_bytes(this.as_int(), length as usize, signed, little)
-    {
-        return bytes::from_bytes(rt, &data[..length as usize]);
+    // Values without an external digit buffer: straight from their limbs into the result.
+    let mut scratch = [0; 2];
+    if let Some((negative, digits)) = super::limbs(&this, &mut scratch) {
+        let Some(needed) = needed_bits(negative, digits, signed) else {
+            return Err(rt.raise(Exc::OverflowError, "can't convert negative int to unsigned"));
+        };
+        if needed > (length as u64).saturating_mul(8) {
+            return Err(rt.raise(Exc::OverflowError, "int too big to convert"));
+        }
+        // `this` (the rooted receiver) keeps a borrowed magnitude alive across the allocation.
+        return bytes::from_fn(rt, length as usize, |out| write_limbs(negative, digits, little, out));
     }
     super::with_big(this, |value| {
         let negative = value.sign() == Sign::Minus;
@@ -624,6 +639,28 @@ fn from_bytes(rt: &mut Rt, cls: Value, args: &[Value], kwnames: Value) -> PyResu
         let data = bytes::as_bytes(&data);
         if data.len() < 16 || (signed && data.len() == 16) {
             return from_i128(rt, small_from_bytes(data, little, signed));
+        }
+        if data.len() <= 8 * super::MEDIUM_LIMBS {
+            // Limbs straight from the bytes, the magnitude of a negative two's complement.
+            let mut words = [0_u64; super::MEDIUM_LIMBS];
+            let words = &mut words[..data.len().div_ceil(8)];
+            for (index, &byte) in data.iter().enumerate() {
+                let position = if little { index } else { data.len() - 1 - index };
+                words[position / 8] |= u64::from(byte) << ((position % 8) * 8);
+            }
+            let negative = signed && data[if little { data.len() - 1 } else { 0 }] & 0x80 != 0;
+            if negative {
+                let bits = data.len() * 8;
+                let mut carry = true;
+                for (index, word) in words.iter_mut().enumerate() {
+                    let live = (bits - index * 64).min(64);
+                    let mask = if live == 64 { u64::MAX } else { (1 << live) - 1 };
+                    let (sum, overflow) = (!*word & mask).overflowing_add(u64::from(carry));
+                    *word = sum & mask;
+                    carry = overflow || (live < 64 && sum >> live != 0);
+                }
+            }
+            return super::from_limbs::<false>(rt, rt.ty(BuiltinType::Int), negative, words);
         }
     }
     let data = if let Some(data) = bytes::as_vec(source) {

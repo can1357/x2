@@ -53,8 +53,11 @@ pub(super) const STR_HI: u64 = TAG_BASE + Kind::Str as u64;
 pub(super) const BIGINT_HI: u64 = TAG_BASE + Kind::BigInt as u64;
 /// `NoSelf`, the method window's empty receiver (F6).
 pub(super) const NO_SELF: u64 = Value::NO_SELF.to_bits();
-/// `AttrCache::index` of a plan without a `NoDict` shadow check.
-pub(super) const NO_DICT_FIELD: u32 = u32::MAX;
+/// `AttrCache::aux_version` of a `LOAD_METHOD_FUNC` plan for a class receiver whose cached
+/// value is a builtin `classmethod_descriptor` (the interpreter's `ON_CLASS |
+/// CLASS_DESCRIPTOR`): `index` holds the class's version, and the call takes the class (the
+/// receiver) first.
+const CLASS_DESCRIPTOR_ON_CLASS: u32 = (1 << 31) | 3;
 
 /// Field offsets the code reads.
 pub(super) const TH_PC: i64 = offset_of!(Thread, pc) as i64;
@@ -267,9 +270,11 @@ pub(super) fn plans(input: &Input<'_>, op: Op, site: usize) -> Option<Vec<(u32, 
                 let hit = Hit::OfClass(record.cached.to_bits(), record.aux_version);
                 vec![(record.type_version, hit)]
             }),
-        Op::LOAD_ATTR_CLASS | Op::LOAD_METHOD_FUNC => {
-            (versioned(record.type_version) && record.aux_version == 0).then(|| {
-                let hit = Hit::constant(record.cached.to_bits(), record.index);
+        // The other class-receiver method plans stage `NO_SELF` or a wrapper's callable: the
+        // generic step.
+        Op::LOAD_METHOD_FUNC if record.aux_version == CLASS_DESCRIPTOR_ON_CLASS => {
+            (versioned(record.type_version) && versioned(record.index)).then(|| {
+                let hit = Hit::OfClass(record.cached.to_bits(), record.index);
                 vec![(record.type_version, hit)]
             })
         }

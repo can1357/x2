@@ -15,7 +15,8 @@ use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, call, nativ
 
 use super::element::{relative_index, to_index};
 use super::{
-    BUFFER_FOREIGN, BUFFER_PENDING, BUFFER_READONLY, BUFFER_REBINDABLE, BUFFER_RESIZABLE, BUFFER_SHARED, BackingCell,
+    BUFFER_FOREIGN, BUFFER_PENDING, BUFFER_READONLY, BUFFER_REBINDABLE, BUFFER_RESIZABLE, BUFFER_SHARED,
+    BUFFER_UNTRANSFERABLE, BackingCell,
     CellLease, JS_ARRAY_BUFFER_TYPE, JS_SHARED_ARRAY_BUFFER_TYPE, JsArrayBuffer, alloc_zeroed,
     array_buffer, array_buffer_from_python, data_view, new_array_buffer, new_cell, owned_buffer,
     realloc_storage, typed_array,
@@ -429,6 +430,10 @@ fn transfer_buffer(rt: &mut Rt, this: Value, length: Value, mode: Transfer, meth
     }
     if buffer.has(BUFFER_FOREIGN) {
         return Err(type_error(rt, "Cannot transfer an ArrayBuffer whose memory is owned by its host"));
+    }
+    if buffer.has(BUFFER_UNTRANSFERABLE) {
+        // V8's message for a buffer node marked untransferable.
+        return Err(type_error(rt, "ArrayBuffer is not detachable and could not be cloned."));
     }
     let old_length = cell.byte_len();
     let new_length = requested.unwrap_or(old_length);

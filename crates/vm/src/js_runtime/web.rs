@@ -337,9 +337,45 @@ pub fn btoa_string(rt: &mut Rt, text: Gc<Str>) -> PyResult<Value> {
 fn atob(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = js_to_string(rt, arg(args, 0))?;
     let text = Gc::<Str>::exact(text).expect("ToString returns a str");
-    try_atob_string(rt, text)?.ok_or_else(|| invalid_character(
-        rt, "The string to be decoded is not correctly encoded.",
-    ))
+    match try_atob_string(rt, text)? {
+        Some(decoded) => Ok(decoded),
+        None => Err(invalid_character(rt, atob_error(text))),
+    }
+}
+
+/// Node's message for an input `atob` rejects: `Invalid character` for a character outside
+/// the alphabet or a misplaced `=`, else (one digit too many) that it is not correctly
+/// encoded.
+fn atob_error(text: Gc<Str>) -> &'static str {
+    const INVALID: &str = "Invalid character";
+    let (mut digits, mut equals) = (0_usize, 0_usize);
+    for point in string::code_points(text) {
+        match point {
+            0x09 | 0x0A | 0x0C | 0x0D | 0x20 => {}
+            0x3D => {
+                digits += 1;
+                equals += 1;
+                if equals > 2 {
+                    return INVALID;
+                }
+            }
+            _ if char::from_u32(point).is_some_and(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/') => {
+                if equals != 0 {
+                    return INVALID;
+                }
+                digits += 1;
+            }
+            _ => return INVALID,
+        }
+    }
+    let remainder = if digits % 4 == 0 {
+        (digits - equals) % 4
+    } else if equals != 0 {
+        return INVALID;
+    } else {
+        digits % 4
+    };
+    if remainder == 1 { "The string to be decoded is not correctly encoded." } else { INVALID }
 }
 
 /// `atob` after ToString, decoding validated digits directly into a Latin-1 string.

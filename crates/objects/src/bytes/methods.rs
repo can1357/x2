@@ -416,8 +416,34 @@ fn case(rt: &mut Rt, this: Value, mode: Case) -> PyResult<Value> {
         })
     }
 }
+/// `upper` (`UPPER`) or `lower`: each byte maps alone, so the scan for the first change and
+/// the copy are branch-free loops over the whole buffer.
+fn simple_case<const UPPER: bool>(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let view = receiver(this);
+    let data = view.data();
+    let changes = |b: &u8| if UPPER { b.is_ascii_lowercase() } else { b.is_ascii_uppercase() };
+    let Some(first) = data.iter().position(changes) else {
+        return result_like(rt, this, data);
+    };
+    // SAFETY: the unchanged prefix and the mapped rest write all `data.len()` bytes.
+    unsafe {
+        build_uninit(rt, this, data.len(), |out| {
+            let (head, tail) = out.split_at_mut(first);
+            head.write_copy_of_slice(&data[..first]);
+            for (slot, &b) in tail.iter_mut().zip(&data[first..]) {
+                slot.write(if UPPER { b.to_ascii_uppercase() } else { b.to_ascii_lowercase() });
+            }
+        })
+    }
+}
+pub(super) fn upper(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    simple_case::<true>(rt, this)
+}
+pub(super) fn lower(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    simple_case::<false>(rt, this)
+}
 macro_rules! case_methods { ($($f:ident => $c:ident),*) => { $(pub(super) fn $f(rt: &mut Rt, this: Value) -> PyResult<Value> { case(rt, this, Case::$c) })* }; }
-case_methods!(upper => Upper, lower => Lower, title => Title, capitalize => Capitalize, swapcase => Swap);
+case_methods!(title => Title, capitalize => Capitalize, swapcase => Swap);
 macro_rules! predicates { ($($f:ident => $pred:expr),*) => { $(
 pub(super) fn $f(_rt: &mut Rt, this: Value) -> PyResult<Value> {
     let view = receiver(this); let data = view.data(); Ok(Value::from_bool(!data.is_empty() && data.iter().copied().all($pred)))
@@ -1177,6 +1203,24 @@ impl HexInput {
         }
     }
 }
+/// Hex digit values by byte, 0xff for anything else: no branch on the digit's case.
+const HEX_VALUES: [u8; 256] = {
+    let mut table = [0xff_u8; 256];
+    let mut byte: u8 = 0;
+    loop {
+        table[byte as usize] = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'A'..=b'F' => byte - b'A' + 10,
+            b'a'..=b'f' => byte - b'a' + 10,
+            _ => 0xff,
+        };
+        if byte == u8::MAX {
+            break;
+        }
+        byte += 1;
+    }
+    table
+};
 pub(super) fn fromhex(rt: &mut Rt, class: Value, source: Value) -> PyResult<Value> {
     let data = if let Some(text) = Gc::<Str>::downcast(source) {
         HexInput::Text(text)
@@ -1197,12 +1241,34 @@ pub(super) fn fromhex(rt: &mut Rt, class: Value, source: Value) -> PyResult<Valu
         97..=102 => Some((cp - 87) as u8),
         _ => None,
     };
-    let mut out = byte_vec(rt, data.len() / 2)?;
     // Latin-1 text and binary input are read as bytes, without a width dispatch per digit.
     let units = match &data {
         HexInput::Text(text) => string::narrow_units(text),
         HexInput::Binary(buffer) => Some(buffer.data()),
     };
+    // A short run of digit pairs without whitespace into an exact `bytes`, the common call:
+    // decoded on the stack, with no buffer of its own.
+    const SHORT: usize = 256;
+    if let Some(units) = units
+        && units.len() % 2 == 0
+        && units.len() <= 2 * SHORT
+        && Gc::<Type>::downcast(class) == Some(rt.ty(BuiltinType::Bytes))
+    {
+        let mut scratch = [0_u8; SHORT];
+        let mut whole = true;
+        for (slot, pair) in scratch.iter_mut().zip(units.as_chunks::<2>().0) {
+            let (high, low) = (HEX_VALUES[usize::from(pair[0])], HEX_VALUES[usize::from(pair[1])]);
+            if (high | low) > 15 {
+                whole = false;
+                break;
+            }
+            *slot = (high << 4) | low;
+        }
+        if whole {
+            return from_bytes(rt, &scratch[..units.len() / 2]);
+        }
+    }
+    let mut out = byte_vec(rt, data.len() / 2)?;
     let at = |index: usize| match units {
         Some(units) => u32::from(units[index]),
         None => data.at(index),
@@ -1211,26 +1277,8 @@ pub(super) fn fromhex(rt: &mut Rt, class: Value, source: Value) -> PyResult<Valu
     // Pairs of hex digits without whitespace, the common case, in a tight loop; anything
     // else continues below one code point at a time.
     if let Some(units) = units {
-        // Digit values by table, 0xff for anything else: no branch on the digit's case.
-        const VALUES: [u8; 256] = {
-            let mut table = [0xff_u8; 256];
-            let mut byte: u8 = 0;
-            loop {
-                table[byte as usize] = match byte {
-                    b'0'..=b'9' => byte - b'0',
-                    b'A'..=b'F' => byte - b'A' + 10,
-                    b'a'..=b'f' => byte - b'a' + 10,
-                    _ => 0xff,
-                };
-                if byte == u8::MAX {
-                    break;
-                }
-                byte += 1;
-            }
-            table
-        };
         while let [high, low, ..] = units[i..] {
-            let (high, low) = (VALUES[usize::from(high)], VALUES[usize::from(low)]);
+            let (high, low) = (HEX_VALUES[usize::from(high)], HEX_VALUES[usize::from(low)]);
             if (high | low) > 15 {
                 break;
             }

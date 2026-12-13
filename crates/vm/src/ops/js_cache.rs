@@ -189,6 +189,19 @@ pub(super) enum Plan {
     // Both class and prototype are realm roots. The version pins only the
     // prototype slot; its current value is read at every hit.
     IteratorNext { class: usize, proto: Value, keys: u32, index: u32 },
+    // An own data entry of a compiled JS function's property storage (`Foo.create`,
+    // `Buffer.from`), read at every hit: the storage's unique keys version pins the storage,
+    // so its function, the entry and the absence of descriptor metadata.
+    FunctionOwn { keys: u32, index: u32 },
+    // As `FunctionOwn` for a storage no keys version covers (one holding an accessor, such
+    // as `Buffer[Symbol.species]`): the entry at `index` must hold the site's very name,
+    // without descriptor metadata of its own, which an unchanged `metadata_keys` proves
+    // (`js_runtime::function_own_data`).
+    FunctionData { index: u32, name: Value, metadata_keys: u32 },
+    // `ns.name` of a module namespace whose export `name` is a local binding of its own
+    // module (`js_runtime::local_export_slot`): the export table's keys version
+    // pins the namespace and its name map, the environment's the binding's entry `index`.
+    NamespaceLocal { exports: u32, env: u32, index: u32 },
     // A typed array's named read or method load past its own properties, on an exact
     // instance or a subclass instance (`typed_array::member_plan` states the guards): the
     // class version pins its MRO, namespaces and prototype views; the receiver must lack
@@ -365,6 +378,9 @@ impl JsCache {
             if let Plan::IteratorNext { proto, .. } = *plan {
                 tracer.value(proto);
             }
+            if let Plan::FunctionData { name, .. } = *plan {
+                tracer.value(name);
+            }
             // A view member is weak: the matching live class version pins it.
             if let Plan::ArrayMember { found: ArrayFound::Chain { prior, owner }, .. } = *plan {
                 tracer.value(owner.owner);
@@ -438,7 +454,7 @@ pub(super) unsafe fn install(
                 plan,
                 Plan::Prototype { .. } | Plan::AddDict { .. } | Plan::NativeSymbolMiss { .. }
                     | Plan::DictSymbol { .. } | Plan::AddSymbol { .. } | Plan::IteratorNext { .. }
-                    | Plan::TypedMember { .. } | Plan::ArrayMember { .. }
+                    | Plan::FunctionData { .. } | Plan::TypedMember { .. } | Plan::ArrayMember { .. }
             ) {
                 rt.barrier(owner);
             }
@@ -996,6 +1012,12 @@ fn receiver_method(plan: LoadPlan) -> Option<(u32, Value, ShadowCheck)> {
 }
 
 pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Option<Plan> {
+    if matches!(op, Op::JS_GET_PROP | Op::JS_LOAD_METHOD)
+        && js_runtime::modules::is_namespace(object)
+        && let Some((exports, env, index)) = js_runtime::local_export_slot(rt, object, name)
+    {
+        return Some(Plan::NamespaceLocal { exports, env, index });
+    }
     if typed_array::is_buffer_family(object) {
         return typed_member(rt, op, object, name);
     }
@@ -1019,6 +1041,16 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
         return (keys != 0).then(|| Plan::IteratorNext {
             class: rt.type_of(object).as_ptr().addr(), proto: proto.value(rt), keys, index,
         });
+    }
+    if matches!(op, Op::JS_GET_PROP | Op::JS_LOAD_METHOD)
+        && let Some((map, index, _)) = js_runtime::function_own_slot(rt, object, name)
+    {
+        let keys = dict::keys_version(rt, map);
+        if keys != 0 {
+            return Some(Plan::FunctionOwn { keys, index });
+        }
+        let metadata_keys = js_runtime::function_metadata_keys(rt, object);
+        return Some(Plan::FunctionData { index, name, metadata_keys });
     }
     if js_runtime::uses_instance_descriptors(rt, object) { return None; }
     if native && matches!(op, Op::JS_GET_PROP | Op::JS_LOAD_METHOD)
@@ -1527,6 +1559,15 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<Value> 
             // SAFETY: this guard pins the live entry for the site's immutable name.
             Some(unsafe { guard.value_at(dict_plan(object, guard, proto_type)?, index) })
         }
+        Plan::FunctionOwn { keys, index } => {
+            let map = js_runtime::function_storage(object)?;
+            // SAFETY: the unique keys version pins this storage and its entry `index`.
+            (map.keys_version.get() == keys).then(|| unsafe { dict::value_at(map, index) })
+        }
+        Plan::FunctionData { index, name, metadata_keys } => {
+            js_runtime::function_own_data(rt, object, index, name, metadata_keys)
+        }
+        Plan::NamespaceLocal { exports, env, index } => js_runtime::local_export(object, exports, env, index),
         Plan::IteratorNext { class, proto, keys, index }
             if rt.type_of(object).as_ptr().addr() == class && js_runtime::native_expando_storage(rt, object).is_none() => {
                 let map = Gc::<Dict>::downcast(proto)?;

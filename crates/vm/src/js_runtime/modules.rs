@@ -677,6 +677,38 @@ fn read(rt: &mut Rt, resolution: Resolution, export: Value) -> PyResult<Value> {
     }
 }
 
+/// Where the export `name` of the module namespace `namespace` lives when it is a local
+/// binding of the namespace's own module (`ns.f` of `import * as ns`), for caches: the keys
+/// versions of the namespace's export table (which pins the namespace and its name →
+/// binding map) and of the module's environment (which pins the binding's entry), and the
+/// entry's index there. `None` for any other export (a re-export, a Python module's
+/// attribute, an uninitialized binding) or a table without a keys version.
+pub fn local_export_slot(rt: &mut Rt, namespace: Value, name: Value) -> Option<(u32, u32, u32)> {
+    let data = namespace_data(&namespace)?;
+    let exports = Gc::<Dict>::exact(data.exports.get())?;
+    let env = Gc::<Dict>::downcast(data.env.get())?;
+    let binding = dict::lookup_fast(rt, exports, name)??;
+    let key = Gc::<Str>::exact(binding)?;
+    let (index, _, _) = dict::str_entry_slot(rt, env, key)?;
+    let exports_keys = dict::keys_version(rt, exports);
+    let env_keys = dict::keys_version(rt, env);
+    (exports_keys != 0 && env_keys != 0).then_some((exports_keys, env_keys, index))
+}
+
+/// The value of a local export [`local_export_slot`] located, while both keys versions
+/// still hold for `namespace`; `None` otherwise. Calls nothing.
+pub fn local_export(namespace: Value, exports_keys: u32, env_keys: u32, index: u32) -> Option<Value> {
+    let data = namespace_data(&namespace)?;
+    let exports = Gc::<Dict>::exact(data.exports.get())?;
+    let env = Gc::<Dict>::downcast(data.env.get())?;
+    if exports.keys_version.get() != exports_keys || env.keys_version.get() != env_keys {
+        return None;
+    }
+    // SAFETY: the env's unique keys version pins the binding's live entry at `index`.
+    let value = unsafe { dict::value_at(env, index) };
+    (!objects::runtime::is_lazy_import(value)).then_some(value)
+}
+
 /// `lazyExport(meta, name, compute)` (`internal:modules`): the local export `name` of the
 /// module whose `import.meta` is `meta` gets its value from `compute()` on its first read
 /// (through the namespace, an import binding or a re-export), the way JSC reifies a builtin's

@@ -40,6 +40,8 @@ mod atomics;
 mod codecs;
 mod data_view;
 mod element;
+mod node_buffer;
+mod node_pool;
 mod shared;
 #[cfg(test)]
 mod tests;
@@ -57,9 +59,11 @@ use core::ptr::{self, NonNull};
 use std::rc::Rc;
 use std::sync::Arc;
 
-pub use codecs::{owned_byte_source, uint8_from_vec, with_stable_byte_source};
+pub use codecs::{
+    NodeEncoding, node_buffer_from_vec, owned_byte_source, uint8_from_vec, with_byte_sources,
+    with_stable_byte_source, with_target,
+};
 pub(crate) use codecs::with_source;
-pub(crate) use codecs::with_target;
 
 use abi::Value;
 use gc::Tracer;
@@ -87,8 +91,14 @@ pub(crate) use typed_array::install_symbols as install_typed_array_symbols;
 pub(in crate::js_runtime) use typed_array::{METHODS as TYPED_ARRAY_METHODS, pure_typed, pure_typed_accepts};
 use crate::registry::TypeKey;
 
-/// The exact embedded `node:buffer` forwarding subclass, not its user subclasses.
-pub(super) static NODE_BUFFER: TypeKey = TypeKey::new("node:buffer.Buffer");
+/// The embedded `node:buffer`'s `FastBuffer`: the forwarding `Uint8Array` subclass whose
+/// prototype is `Buffer.prototype`, which the VM constructs natively (not its subclasses).
+pub(super) static NODE_BUFFER: TypeKey = TypeKey::new("node:buffer.FastBuffer");
+
+/// The embedded `node:buffer`'s `FastBuffer` class, once `node:buffer` is loaded.
+pub fn fast_buffer_class(rt: &Rt) -> Option<Gc<Type>> {
+    type_rt(rt, &NODE_BUFFER)
+}
 
 /// `ArrayBuffer`.
 pub static JS_ARRAY_BUFFER_TYPE: TypeKey = TypeKey::new("ArrayBuffer");
@@ -570,6 +580,9 @@ const BUFFER_PENDING: u8 = 8;
 const BUFFER_SHARED: u8 = 16;
 /// The buffer was created pending, so a reentrant initializer may still replace its cell.
 const BUFFER_REBINDABLE: u8 = 32;
+/// `JsArrayBuffer` flag: marked untransferable (node's `markAsUntransferable`, as the
+/// `Buffer` pool is): `transfer` and structured-clone transfer lists refuse it.
+const BUFFER_UNTRANSFERABLE: u8 = 64;
 
 /// The payload of a JS `ArrayBuffer`.
 #[repr(C)]
@@ -648,6 +661,11 @@ impl JsArrayBuffer {
     fn has(&self, flag: u8) -> bool {
         self.flags.get() & flag != 0
     }
+
+    /// Marks the buffer untransferable ([`BUFFER_UNTRANSFERABLE`]).
+    fn mark_untransferable(&self) {
+        self.flags.set(self.flags.get() | BUFFER_UNTRANSFERABLE);
+    }
 }
 
 /// The `ArrayBuffer` payload of `value`, if it is one (a `SharedArrayBuffer` included).
@@ -689,8 +707,19 @@ fn owned_array_buffer(rt: &mut Rt, len: usize, max: Option<usize>) -> PyResult<(
 /// A fresh zeroed owned `ArrayBuffer`, or `SharedArrayBuffer` when `shared`, of `len` bytes
 /// (resizable or growable up to `max` when given).
 fn owned_buffer(rt: &mut Rt, shared: bool, len: usize, max: Option<usize>) -> PyResult<(Value, Rc<BackingCell>)> {
-    let cell = new_cell(shared, len, max).ok_or_else(|| super::range_error(rt, "Array buffer allocation failed"))?;
-    publish_owned_buffer(rt, cell, shared, max.is_some())
+    try_owned_buffer(rt, shared, len, max)?
+        .ok_or_else(|| super::range_error(rt, "Array buffer allocation failed"))
+}
+
+/// [`owned_buffer`], returning `Ok(None)` when the allocator refuses the bytes.
+fn try_owned_buffer(
+    rt: &mut Rt,
+    shared: bool,
+    len: usize,
+    max: Option<usize>,
+) -> PyResult<Option<(Value, Rc<BackingCell>)>> {
+    let Some(cell) = new_cell(shared, len, max) else { return Ok(None) };
+    publish_owned_buffer(rt, cell, shared, max.is_some()).map(Some)
 }
 
 /// Publishes a JS buffer over initialized, owned storage.
@@ -1142,6 +1171,65 @@ pub fn inline_typed_array_layout(spec: u16) -> Option<InlineTypedArrayLayout> {
     Some(InlineTypedArrayLayout { words, cell, data })
 }
 
+/// Allocates a typed array of `class` for a resolved plan.
+#[inline]
+fn alloc_typed_array(rt: &mut Rt, class: Gc<Type>, kind: ElemKind, plan: ViewPlan) -> PyResult<Value> {
+    if array_buffer(&plan.buffer).is_some_and(|buffer| !buffer.has(BUFFER_REBINDABLE)) {
+        // SAFETY: this initialized buffer permanently owns the backing cell.
+        let core = unsafe { ViewCore::borrowed(kind as u8, kind.shift(), &plan) };
+        // SAFETY: the view traces its buffer and never acquires any Rust resource.
+        return unsafe { native::alloc_unreleased_direct(rt, class, JsTypedArray::with_core(core)) };
+    }
+    let array = JsTypedArray::with_core(ViewCore::new(kind as u8, kind.shift(), plan));
+    // SAFETY: `core.buffer` and `expandos` are inline Values.
+    unsafe { native::alloc_direct(rt, class, array) }
+}
+
+/// Allocates a `Uint8Array` (or `FastBuffer`) of `length` bytes, which `fill` writes:
+/// inline in the GC object when `length <= INLINE_BYTES`, else in its own unzeroed heap
+/// allocation with a lazily published `.buffer`. `None` when the allocator refuses.
+#[inline]
+pub(super) fn alloc_u8_filled(
+    rt: &mut Rt,
+    class: Gc<Type>,
+    length: usize,
+    fill: impl FnOnce(&mut [u8]),
+) -> PyResult<Option<Value>> {
+    if length <= INLINE_BYTES {
+        let mut words = [0u64; 4];
+        // SAFETY: `words` is `INLINE_BYTES` initialized bytes and `length <= INLINE_BYTES`.
+        fill(unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), length) });
+        return JsInlineTypedArray::alloc(rt, class, ElemKind::U8, length, words).map(Some);
+    }
+    let Ok(layout) = Layout::array::<u8>(length) else { return Ok(None) };
+    // SAFETY: `length > INLINE_BYTES > 0`.
+    let bytes = unsafe { std::alloc::alloc(layout) };
+    if bytes.is_null() {
+        return Ok(None);
+    }
+    let cell = BackingCell::owning(ptr::slice_from_raw_parts_mut(bytes, length), length);
+    // SAFETY: `cell` owns the `length`-byte allocation and frees it if anything unwinds.
+    fill(unsafe { core::slice::from_raw_parts_mut(bytes, length) });
+    let plan = ViewPlan { buffer: Value::UNDEFINED, cell, byte_offset: 0, length: Some(length), readonly: false };
+    alloc_typed_array(rt, class, ElemKind::U8, plan).map(Some)
+}
+
+/// Allocates a `Uint8Array` (or `FastBuffer`) holding `bytes`: inline when at most
+/// `INLINE_BYTES`, else taking over the `Vec`'s allocation with a lazily published `.buffer`.
+#[inline]
+pub(super) fn alloc_u8_vec(rt: &mut Rt, class: Gc<Type>, bytes: Vec<u8>) -> PyResult<Value> {
+    let length = bytes.len();
+    if length <= INLINE_BYTES {
+        let mut words = [0u64; 4];
+        // SAFETY: `length <= INLINE_BYTES == size_of::<[u64; 4]>()`.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), length) };
+        return JsInlineTypedArray::alloc(rt, class, ElemKind::U8, length, words);
+    }
+    let cell = BackingCell::owning(Box::into_raw(bytes.into_boxed_slice()), length);
+    let plan = ViewPlan { buffer: Value::UNDEFINED, cell, byte_offset: 0, length: Some(length), readonly: false };
+    alloc_typed_array(rt, class, ElemKind::U8, plan)
+}
+
 /// Allocates a zeroed GC-inline view for a refill or exit.
 ///
 /// # Safety
@@ -1413,7 +1501,7 @@ impl JsTypedArray {
 
     /// The first element's address and the element count while in bounds.
     #[inline(always)]
-    fn span(&self) -> Option<(*mut u8, usize)> {
+    pub(super) fn span(&self) -> Option<(*mut u8, usize)> {
         self.core.bounds(self.kind().shift())
     }
 
@@ -1787,6 +1875,8 @@ pub(crate) fn transfer_refusal(_rt: &Rt, value: &Value) -> Option<&'static str> 
         Some("the ArrayBuffer is detached")
     } else if buffer.has(BUFFER_FOREIGN) {
         Some("the ArrayBuffer's memory is owned by its host")
+    } else if buffer.has(BUFFER_UNTRANSFERABLE) {
+        Some("the ArrayBuffer is marked untransferable")
     } else if cell.exports.active() > 0 {
         Some("the ArrayBuffer is exported to Python")
     } else {

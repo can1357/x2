@@ -99,7 +99,7 @@ export const toArrayBuffer = natives.toArrayBuffer;
 export function toBuffer(pointer: Dynamic, ...rest: Dynamic[]): Buffer {
 	// The native counts its arguments ("Missing argument", which finalizer is which).
 	const buffer = arguments.length === 0 ? natives.toArrayBuffer() : natives.toArrayBuffer(pointer, ...rest);
-	return new Buffer(buffer);
+	return Buffer.from(buffer);
 }
 
 /** `CString(ptr, byteOffset?, byteLength?)`: the bytes at `ptr` as a string primitive. */

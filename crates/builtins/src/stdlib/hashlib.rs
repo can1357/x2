@@ -403,13 +403,9 @@ fn hash_state(rt: &mut Rt, this: Value) -> PyResult<(Algorithm, Digest)> {
     Ok((hash.algorithm, hash.state.borrow().clone()))
 }
 
-fn hex(data: &[u8]) -> String {
-    use core::fmt::Write as _;
-    let mut text = String::with_capacity(2 * data.len());
-    for byte in data {
-        let _ = write!(text, "{byte:02x}");
-    }
-    text
+/// The lowercase hex digits of `data`, written straight into a new string.
+fn hex(rt: &mut Rt, data: &[u8]) -> PyResult<Value> {
+    string::from_ascii_fn(rt, data.len() * 2, |out| objects::hex::encode_lower(data, out))
 }
 
 fn hash_update(rt: &mut Rt, this: Value, data: Value) -> PyResult<Value> {
@@ -437,7 +433,7 @@ fn hash_digest(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn hash_hexdigest(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let (algorithm, state) = hash_state(rt, this)?;
-    string::from_str(rt, &hex(&state.finish(algorithm.digest_size())))
+    hex(rt, &state.finish(algorithm.digest_size()))
 }
 
 fn xof_length(rt: &mut Rt, args: &[Value], names: Value, function: &str) -> PyResult<usize> {
@@ -461,7 +457,7 @@ fn xof_digest(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
 fn xof_hexdigest(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let length = xof_length(rt, args, names, "hexdigest")?;
     let (_, state) = hash_state(rt, this)?;
-    string::from_str(rt, &hex(&state.finish(length)))
+    hex(rt, &state.finish(length))
 }
 
 fn hash_copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -662,7 +658,7 @@ fn mac_digest(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn mac_hexdigest(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let state = mac_state(rt, this)?;
-    string::from_str(rt, &hex(&state.finish()))
+    hex(rt, &state.finish())
 }
 
 fn mac_copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -1004,58 +1000,7 @@ fn scrypt(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
 
 /// Constant-time comparison of two ASCII strings or two bytes-like objects.
 pub(crate) fn compare_digest(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let (a, b) = (args[0], args[1]);
-    let (left, right) = match (
-        Gc::<string::Str>::downcast(a),
-        Gc::<string::Str>::downcast(b),
-    ) {
-        (Some(left), Some(right)) => {
-            if !string::is_ascii(left) || !string::is_ascii(right) {
-                return Err(rt.raise(
-                    Exc::TypeError,
-                    "comparing strings with non-ASCII characters is not supported",
-                ));
-            }
-            (
-                left.to_string().into_bytes(),
-                right.to_string().into_bytes(),
-            )
-        }
-        (None, None) if bytes_like(rt, a) && bytes_like(rt, b) => {
-            (buffer_bytes(rt, a)?, buffer_bytes(rt, b)?)
-        }
-        (None, None) => {
-            return Err(rt.raise(
-                Exc::TypeError,
-                format!(
-                    "unsupported operand types(s) or combination of types: '{}' and '{}'",
-                    rt.type_name(a),
-                    rt.type_name(b)
-                ),
-            ));
-        }
-        (Some(_), None) => {
-            return Err(rt.raise(
-                Exc::TypeError,
-                format!("a bytes-like object is required, not '{}'", rt.type_name(a)),
-            ));
-        }
-        (None, Some(_)) => {
-            return Err(rt.raise(
-                Exc::TypeError,
-                format!("a bytes-like object is required, not '{}'", rt.type_name(b)),
-            ));
-        }
-    };
-    let mut difference = u8::from(left.len() != right.len());
-    for (index, byte) in right.iter().enumerate() {
-        difference |= byte ^ left.get(index).copied().unwrap_or(!byte);
-    }
-    Ok(Value::from_bool(difference == 0))
-}
-
-fn bytes_like(rt: &Rt, value: Value) -> bool {
-    rt.type_of(value).buffer_ops().is_some() || bytes::len(value).is_some()
+    Ok(Value::from_bool(super::operator::digests_equal(rt, args[0], args[1])?))
 }
 
 const fn get_fips_mode(_: &mut Rt, _: Value) -> PyResult<Value> {

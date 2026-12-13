@@ -15,6 +15,8 @@ pub enum ByteData {
     Exact(Gc<Bytes>),
     /// A copy of another exporter's bytes.
     Copied(Vec<u8>),
+    /// An ASCII `str` with one-byte storage, read in place (the `a2b_*` functions).
+    Text(Gc<Str>),
 }
 
 impl ByteData {
@@ -48,6 +50,7 @@ impl core::ops::Deref for ByteData {
         match self {
             Self::Exact(data) => bytes::as_bytes(data),
             Self::Copied(data) => data,
+            Self::Text(text) => string::narrow_units(text).expect("a one-byte str"),
         }
     }
 }

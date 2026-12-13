@@ -1076,14 +1076,13 @@ fn on_read(rt: &mut Rt, hv: Value, handle: &Handle, bytes: Vec<u8>) -> PyResult<
         set_state(rt, &POOL_OFFSET, int_value(i64::try_from((offset + count + 7) & !7).unwrap_or(0)));
         handle.bytes_read.set(handle.bytes_read.get() + count as f64);
         unref_timer(rt, socket)?;
-        let buffer = state(rt, &BUFFER);
         let args = [pool, int_value(offset as i64), int_value(count as i64)];
-        let chunk = if let Some(class) = Gc::<Type>::downcast(buffer)
-            && let Some(view) = buffers::construct_builtin(rt, class, &args)?
-        {
-            view
-        } else {
-            construct(rt, buffer, &args)?
+        // `new FastBuffer(pool, offset, count)`: node:buffer is loaded with this module.
+        let class = buffers::fast_buffer_class(rt)
+            .ok_or_else(|| rt.raise(objects::Exc::SystemError, "node:buffer is not loaded"))?;
+        let chunk = match buffers::construct_builtin(rt, class, &args)? {
+            Some(view) => view,
+            None => construct(rt, class.value(rt), &args)?,
         };
         deliver(rt, socket, hv, handle, chunk)?;
         rest = &rest[count..];

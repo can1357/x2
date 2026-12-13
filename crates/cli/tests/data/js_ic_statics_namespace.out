@@ -1,0 +1,21 @@
+static call 1 | 2 | 3
+static rebind 2 | -1
+static delete "function" | "undefined"
+static to accessor "data" | "getter"
+accessor storage "species storage" | "rebound"
+own over inherited "own" | "function"
+static this true
+namespace call 1 | 2
+namespace live true
+namespace alias 0 | 2
+namespace reexport -1 | 0
+namespace const 1
+namespace missing "undefined"
+final counter 300
+pooled true 40 z
+pool shared true true
+pool aligned true
+concat 80 true yyzz
+large 40000 0
+small xxxxxxxxxxxxxxxxxxxx 20
+slices independent y a

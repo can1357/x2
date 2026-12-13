@@ -36,7 +36,7 @@ export function normalizeEncoding(enc: unknown): string | undefined {
 
 function bytesOf(buf: unknown): Buffer {
 	if (buf instanceof Buffer) return buf;
-	if (ArrayBuffer.isView(buf)) return new Buffer(buf.buffer, buf.byteOffset, buf.byteLength);
+	if (ArrayBuffer.isView(buf)) return Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
 	throw invalidArgType("buf", ["Buffer", "TypedArray", "DataView"], buf);
 }
 

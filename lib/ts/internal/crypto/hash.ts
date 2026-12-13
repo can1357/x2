@@ -1,6 +1,8 @@
-// internal:crypto/hash — node:crypto's Hash and Hmac objects, the one-shot `hash()`
-// and `getHashes()`, over Python's `_hashlib` (falling back to `hashlib` / `hmac` for
-// digests only the Python builtin modules provide).
+// internal:crypto/hash — node:crypto's Hash and Hmac objects and the one-shot `hash()`
+// over the native digest states of `internal:crypto/native` (the engines `_hashlib`
+// uses), plus `getHashes()` and the Python `_hashlib` helpers node:crypto's key
+// derivations use (falling back to `hashlib` / `hmac` for digests only the Python
+// builtin modules provide).
 //
 // Ported from Node.js lib/internal/crypto/hash.js; the C++ behaviours it relies on
 // (digest encodings, XOF length checks, error texts) follow src/crypto/crypto_hash.cc
@@ -30,11 +32,11 @@
 import * as hashlibNative from "py:_hashlib";
 import * as builtins from "py:builtins";
 import { Buffer } from "node:buffer";
+import * as native from "internal:crypto/native";
 import { codedError, invalidArgType, invalidArgValue } from "internal:errors";
 import { lazyModule } from "internal:pyutil";
 import { validateObject, validateString, validateUint32 } from "internal:validators";
 import {
-	bytesOf,
 	encodeDigest,
 	getStringOption,
 	isArrayBufferView,
@@ -119,77 +121,95 @@ function validateEncoding(data: string, encoding: unknown): void {
 	}
 }
 
-/** Feeds `update(data, encoding)` input to a Python hash or HMAC object. */
-function updateHandle(handle: Dynamic, data: unknown, encoding: unknown): void {
-	if (typeof data === "string") {
-		validateEncoding(data, encoding);
-		handle.update(Buffer.from(data, normalizeEncoding(encoding) ?? "utf8"));
-	} else if (isArrayBufferView(data)) {
-		handle.update(bytesOf(data));
-	} else {
-		throw invalidArgType("data", ["string", "Buffer", "TypedArray", "DataView"], data);
-	}
+/** Feeds `update(data, encoding)` input to a native hash or HMAC state: a view or a UTF-8
+ * string in one native call, any other string encoding through a `Buffer`. */
+function updateState(state: Dynamic, data: unknown, encoding: unknown): void {
+	if (native.hashUpdate(state, data, encoding)) return;
+	if (typeof data !== "string") throw invalidArgType("data", ["string", "Buffer", "TypedArray", "DataView"], data);
+	validateEncoding(data, encoding);
+	native.hashUpdate(state, Buffer.from(data, normalizeEncoding(encoding) ?? "utf8"), undefined);
 }
 
-/** The live Python hash state a `Hash.copy()` starts from. */
+/** A digest the native state answered with a `Buffer` for an encoding it does not name
+ * (`buffer`, or any other value), encoded as Node's C++ `digest(encoding)` does. */
+function digestResult(out: Buffer | string, outputEncoding: unknown): Buffer | string {
+	return typeof out === "string" || !outputEncoding ? out : encodeDigest(out, `${outputEncoding}`);
+}
+
+/** The native hash state a `Hash.copy()` starts from. */
 class HashState {
 	constructor(
-		readonly handle: Dynamic,
+		readonly state: Dynamic,
 		readonly pythonName: string,
 	) {}
 }
 
+// The slots of a `Hash` or `Hmac`, symbol-keyed as Node's own `kHandle` and `kState` are.
+/** The native hash or HMAC state. */
+const kHandle = Symbol("kHandle");
+/** The hash's Python (`hashlib`) name. */
+const kPythonName = Symbol("kPythonName");
+/** An XOF's output length, else `undefined`. */
+const kOutputLength = Symbol("kOutputLength");
+/** Whether `digest` ran. */
+const kFinalized = Symbol("kFinalized");
+
 export class Hash {
-	#handle: Dynamic;
-	#pythonName: string;
-	#outputLength: number | undefined;
-	#finalized = false;
+	declare [kHandle]: Dynamic;
+	declare [kPythonName]: string;
+	declare [kOutputLength]: number | undefined;
+	declare [kFinalized]: boolean;
 
 	constructor(algorithm: unknown, options?: Dynamic) {
 		const copyOf = algorithm instanceof HashState ? algorithm : undefined;
 		if (copyOf === undefined) validateString(algorithm, "algorithm");
 		const xofLen = typeof options === "object" && options !== null ? options.outputLength : undefined;
 		if (xofLen !== undefined) validateUint32(xofLen, "options.outputLength");
+		let state: Dynamic;
+		let pythonName: string;
 		if (copyOf !== undefined) {
-			this.#handle = copyOf.handle.copy();
-			this.#pythonName = copyOf.pythonName;
+			state = native.hashCopy(copyOf.state);
+			pythonName = copyOf.pythonName;
 		} else {
-			const pythonName = resolveDigest(algorithm as string);
-			if (pythonName === "legacy") throw opensslUnsupported();
-			const handle = pythonName === undefined ? undefined : newPythonHash(pythonName);
-			if (handle === undefined) throw new Error("Digest method not supported");
-			this.#handle = handle;
-			this.#pythonName = pythonName as string;
+			const name = resolveDigest(algorithm as string);
+			if (name === "legacy") throw opensslUnsupported();
+			state = name === undefined ? undefined : native.hashNew(name);
+			if (state === undefined) throw new Error("Digest method not supported");
+			pythonName = name as string;
 		}
-		if (isXof(this.#pythonName)) {
-			this.#outputLength = xofLen ?? defaultXofLength(this.#pythonName);
-		} else if (xofLen !== undefined && xofLen !== this.#handle.digest_size) {
+		let outputLength: number | undefined;
+		if (isXof(pythonName)) {
+			outputLength = xofLen ?? defaultXofLength(pythonName);
+		} else if (xofLen !== undefined && xofLen !== native.digestSize(pythonName)) {
 			throw notXofOrInvalidLength();
 		}
+		this[kHandle] = state;
+		this[kPythonName] = pythonName;
+		this[kOutputLength] = outputLength;
+		this[kFinalized] = false;
 	}
 
 	copy(options?: Dynamic): Hash {
-		if (this.#finalized) throw hashFinalized();
-		return new Hash(new HashState(this.#handle, this.#pythonName), options);
+		if (this[kFinalized]) throw hashFinalized();
+		return new Hash(new HashState(this[kHandle], this[kPythonName]), options);
 	}
 
 	update(data: unknown, encoding?: unknown): this {
-		if (this.#finalized) throw hashFinalized();
-		updateHandle(this.#handle, data, encoding);
+		if (this[kFinalized]) throw hashFinalized();
+		updateState(this[kHandle], data, encoding);
 		return this;
 	}
 
 	digest(outputEncoding?: unknown): Buffer | string {
-		if (this.#finalized) throw hashFinalized();
-		const raw = this.#outputLength === undefined ? this.#handle.digest() : this.#handle.digest(this.#outputLength);
-		this.#finalized = true;
-		return encodeDigest(Buffer.from(raw), outputEncoding && `${outputEncoding}`);
+		if (this[kFinalized]) throw hashFinalized();
+		this[kFinalized] = true;
+		return digestResult(native.hashDigest(this[kHandle], outputEncoding, this[kOutputLength]), outputEncoding);
 	}
 }
 
 export class Hmac {
-	#handle: Dynamic;
-	#finalized = false;
+	declare [kHandle]: Dynamic;
+	declare [kFinalized]: boolean;
 
 	constructor(hmac: unknown, key: unknown, options?: unknown) {
 		validateString(hmac, "hmac");
@@ -199,27 +219,27 @@ export class Hmac {
 		if (pythonName === "legacy") throw opensslUnsupported();
 		// OpenSSL's HMAC rejects XOFs without queuing an error, which Node reports as the empty error.
 		if (pythonName !== undefined && isXof(pythonName)) throw new Error("error:00000000:lib(0)::reason(0)");
-		const handle = pythonName === undefined ? undefined : newPythonHmac(keyBytes, pythonName);
-		if (handle === undefined) throw codedError("ERR_CRYPTO_INVALID_DIGEST", `Invalid digest: ${hmac}`, TypeError);
-		this.#handle = handle;
+		const state = pythonName === undefined ? undefined : native.hmacNew(pythonName, keyBytes);
+		if (state === undefined) throw codedError("ERR_CRYPTO_INVALID_DIGEST", `Invalid digest: ${hmac}`, TypeError);
+		this[kHandle] = state;
+		this[kFinalized] = false;
 	}
 
 	update(data: unknown, encoding?: unknown): this {
-		if (this.#finalized) throw hashFinalized();
-		updateHandle(this.#handle, data, encoding);
+		if (this[kFinalized]) throw hashFinalized();
+		updateState(this[kHandle], data, encoding);
 		return this;
 	}
 
 	/** After the first call Node returns an empty digest instead of throwing. */
 	digest(outputEncoding?: unknown): Buffer | string {
-		if (this.#finalized) {
+		if (this[kFinalized]) {
 			const empty = Buffer.alloc(0);
 			if (outputEncoding && outputEncoding !== "buffer") return empty.toString(outputEncoding as string);
 			return empty;
 		}
-		const raw = this.#handle.digest();
-		this.#finalized = true;
-		return encodeDigest(Buffer.from(raw), outputEncoding && `${outputEncoding}`);
+		this[kFinalized] = true;
+		return digestResult(native.hashDigest(this[kHandle], outputEncoding, undefined), outputEncoding);
 	}
 }
 
@@ -260,20 +280,16 @@ export function hash(algorithm: unknown, input: unknown, options?: Dynamic): Buf
 
 	const pythonName = resolveDigest(algorithm);
 	if (pythonName === "legacy") throw opensslUnsupported();
-	const handle = pythonName === undefined ? undefined : newPythonHash(pythonName);
-	if (handle === undefined) throw new Error(`Digest method ${algorithm} is not supported`);
-	handle.update(typeof input === "string" ? Buffer.from(input) : bytesOf(input as ArrayBufferView));
-	let raw: Dynamic;
+	const state = pythonName === undefined ? undefined : native.hashNew(pythonName);
+	if (state === undefined) throw new Error(`Digest method ${algorithm} is not supported`);
+	native.hashUpdate(state, input, undefined);
+	let length: number | undefined;
 	if (isXof(pythonName as string)) {
-		raw = handle.digest(outputLength ?? defaultXofLength(pythonName as string));
-	} else {
-		if (outputLength !== undefined && outputLength !== handle.digest_size) {
-			throw new Error(`Output length ${outputLength} is invalid for ${algorithm}, which does not support XOF`);
-		}
-		raw = handle.digest();
+		length = outputLength ?? defaultXofLength(pythonName as string);
+	} else if (outputLength !== undefined && outputLength !== native.digestSize(pythonName as string)) {
+		throw new Error(`Output length ${outputLength} is invalid for ${algorithm}, which does not support XOF`);
 	}
-	const bytes = Buffer.from(raw);
-	return normalized === "buffer" ? bytes : bytes.toString(normalized);
+	return native.hashDigest(state, normalized === "buffer" ? undefined : normalized, length);
 }
 
 /** Node's digest names whose Python digest this build provides, sorted like Node's list. */

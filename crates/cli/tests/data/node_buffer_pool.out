@@ -1,0 +1,70 @@
+first pool 65536 65600 true
+allocUnsafe(1)                 1 pool +520 
+allocUnsafe(0)                 0 own 0 @0 
+allocUnsafe(504)               504 pool +520 
+allocUnsafe(505)               505 new pool 
+allocUnsafe(512)               512 own 512 @0 
+alloc(5)                       5 own 5 @0 0000000000
+alloc(5, 1)                    5 own 5 @0 0101010101
+allocUnsafeSlow(5)             5 own 5 @0 
+of(1, 2)                       2 own 2 @0 0102
+Buffer(3)                      3 own 3 @0 000000
+from('')                       0 own 0 @0 
+from('abc')                    3 pool +520 616263
+from('abc', 'latin1')          3 pool +520 616263
+from('6162', 'hex')            2 pool +520 6162
+from('zz', 'hex')              0 pool +520 
+from('YWI=', 'base64')         2 pool +520 6162
+from('ab', 'utf16le')          4 pool +520 61006200
+from('é' x 100)                200 pool +520 c3a9c3a9c3a9c3a9
+from('a' x 125)                125 pool +520 6161616161616161
+from('a' x 126)                126 pool +520 6161616161616161
+from('a' x 128)                128 pool +520 6161616161616161
+from('a' x 511)                511 new pool 6161616161616161
+from('a' x 512)                512 own 512 @0 6161616161616161
+from('é' x 300)                600 own 600 @0 c3a9c3a9c3a9c3a9
+from(hex x 600)                299 own 300 @0 abababababababab
+from([1, 2, 3])                3 pool +520 010203
+from([])                       0 own 0 @0 
+from(Uint16Array)              2 pool +520 0102
+from(Buffer)                   3 pool +528 78797a
+from(array-like)               2 pool +520 0708
+from(length NaN)               0 own 0 @0 
+from(length '2')               0 own 0 @0 
+from(toJSON)                   2 pool +520 090a
+from(String object)            2 pool +520 7879
+from(toPrimitive)              2 pool +520 7071
+from(ArrayBuffer)              4 own 4 @0 00000000
+from(ArrayBuffer, 1, 2)        2 own 4 @1 0000
+from(ArrayBuffer, 5)           throws RangeError ERR_BUFFER_OUT_OF_BOUNDS
+from(Uint8Array(600))          600 own 600 @0 0000000000000000
+from(Set)                      throws TypeError ERR_INVALID_ARG_TYPE
+from(7)                        throws TypeError ERR_INVALID_ARG_TYPE
+concat 2                       4 pool +536 61626364
+concat []                      0 own 0 @0 
+concat total 0                 0 own 0 @0 
+concat total 10                10 pool +528 6162000000000000
+concat 600                     600 own 600 @0 0101010101010101
+copyBytesFrom                  2 pool +520 0200
+copyBytesFrom empty            0 own 0 @0 
+copyBytesFrom DataView         throws TypeError ERR_INVALID_ARG_TYPE
+a                              3 pool +520 
+b                              5 pool +528 6465666768
+c                              1 pool +536 01
+from('a' x 124) after 8        124 pool +528 6161616161616161
+from('a' x 125) after 8        125 new pool 6161616161616161
+allocUnsafe(8, 64)             8 pool +576 
+allocUnsafe(8, 8)              8 pool +520 
+allocUnsafe(8, 128) 8 136 true
+allocUnsafeSlow(8, 16) 8 24 true
+allocUnsafeSlow(0, 16) 0
+alignment 3 TypeError ERR_INVALID_ARG_VALUE
+alignment 0 RangeError ERR_OUT_OF_RANGE
+alignment 2147483648 RangeError ERR_OUT_OF_RANGE
+alignment 1.5 RangeError ERR_OUT_OF_RANGE
+alignment 8 TypeError ERR_INVALID_ARG_TYPE
+after poolSize 2048 false 2112
+after poolSize 1024 700
+transfer TypeError
+clone transfer DataCloneError
+kept keep 4

@@ -1,5 +1,5 @@
 // internal:crypto/random — node:crypto's random APIs (randomBytes, randomFill[Sync],
-// randomInt, randomUUID, getRandomValues) over Python's `posix.urandom`.
+// randomInt, randomUUID, getRandomValues) over the random pool of `internal:crypto/native`.
 //
 // Ported from Node.js lib/internal/crypto/random.js. Callback forms run the draw
 // synchronously and deliver the result with `process.nextTick` semantics.
@@ -25,14 +25,13 @@
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-import * as posix from "py:posix";
+import * as native from "internal:crypto/native";
 import { Buffer } from "node:buffer";
 import { codedError, invalidArgType, outOfRange } from "internal:errors";
 import { newPythonHash } from "internal:crypto/hash";
 import { nextTick } from "internal:loop";
 import { validateBoolean, validateFunction, validateNumber, validateObject } from "internal:validators";
 import { isAnyArrayBuffer, isArrayBufferView } from "internal:crypto/util";
-import { ArrayFrom, StringPrototypePadStart } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -46,10 +45,7 @@ const kMaxPossibleLength = kMaxInt32;
 
 /** Overwrites `length` bytes of `buffer` (an ArrayBuffer or view) from byte `offset` of its storage. */
 function fillRandom(buffer: ArrayBuffer | ArrayBufferView, offset: number, length: number): void {
-	const target = isAnyArrayBuffer(buffer)
-		? new Uint8Array(buffer, offset, length)
-		: new Uint8Array(buffer.buffer, buffer.byteOffset + offset, length);
-	target.set(new Uint8Array(posix.urandom(length)));
+	native.randomFill(buffer, offset, length);
 }
 
 function assertOffset(offset: unknown, elementSize: number, length: number): number {
@@ -77,7 +73,7 @@ function validateRandomTarget(buf: unknown): asserts buf is ArrayBuffer | ArrayB
 export function randomBytes(size: unknown, callback?: Callback): Buffer | undefined {
 	const length = assertSize(size, 1, 0, Infinity);
 	if (callback !== undefined) validateFunction(callback, "callback");
-	const buf = Buffer.from(posix.urandom(length));
+	const buf: Buffer = native.randomBytes(length);
 	if (callback === undefined) return buf;
 	nextTick(callback, null, buf);
 	return undefined;
@@ -162,49 +158,15 @@ export function randomInt(min: unknown, max?: unknown, callback?: unknown): numb
 	}
 }
 
-const kHexBytes: string[] = ArrayFrom({ length: 256 }, (_, i) => StringPrototypePadStart(i.toString(16), 2, "0"));
-
-function serializeUUID(buf: Uint8Array, offset: number): string {
-	const h = kHexBytes;
-	return (
-		h[buf[offset]] +
-		h[buf[offset + 1]] +
-		h[buf[offset + 2]] +
-		h[buf[offset + 3]] +
-		"-" +
-		h[buf[offset + 4]] +
-		h[buf[offset + 5]] +
-		"-" +
-		h[(buf[offset + 6] & 0x0f) | 0x40] +
-		h[buf[offset + 7]] +
-		"-" +
-		h[(buf[offset + 8] & 0x3f) | 0x80] +
-		h[buf[offset + 9]] +
-		"-" +
-		h[buf[offset + 10]] +
-		h[buf[offset + 11]] +
-		h[buf[offset + 12]] +
-		h[buf[offset + 13]] +
-		h[buf[offset + 14]] +
-		h[buf[offset + 15]]
-	);
-}
-
-// Version 4 UUIDs are cut from batches of kBatchSize * 16 random bytes.
-const kBatchSize = 128;
-let uuidData: Uint8Array | undefined;
-let uuidBatch = 0;
-
-/** An RFC 4122 version 4 UUID string. */
+/** An RFC 4122 version 4 UUID string. Node's entropy cache and `disableEntropyCache`
+ * differ only in how often the kernel is asked; the native pool serves both. */
 export function randomUUID(options?: unknown): string {
-	if (options !== undefined) validateObject(options, "options");
-	const { disableEntropyCache = false } = (options ?? {}) as Dynamic;
-	validateBoolean(disableEntropyCache, "options.disableEntropyCache");
-	if (disableEntropyCache) return serializeUUID(new Uint8Array(posix.urandom(16)), 0);
-	uuidData ??= new Uint8Array(16 * kBatchSize);
-	if (uuidBatch === 0) fillRandom(uuidData, 0, uuidData.length);
-	uuidBatch = (uuidBatch + 1) % kBatchSize;
-	return serializeUUID(uuidData, uuidBatch * 16);
+	if (options !== undefined) {
+		validateObject(options, "options");
+		const { disableEntropyCache = false } = options as Dynamic;
+		validateBoolean(disableEntropyCache, "options.disableEntropyCache");
+	}
+	return native.randomUuid();
 }
 
 let lastTimestamp = -1;
@@ -290,8 +252,16 @@ function encodeUUID(bytes: Buffer, encoding: string): string | Buffer {
 
 /** Web Crypto `getRandomValues`: integer typed arrays of at most 65536 bytes, filled in place. */
 export function getRandomValues<T>(data: T): T {
+	const filled = native.getRandomValues(data);
+	if (filled !== undefined) return filled;
+	if (!isArrayBufferView(data)) {
+		throw codedError(
+			"ERR_INVALID_ARG_TYPE",
+			"Failed to execute 'getRandomValues' on 'Crypto': 1st argument is not an ArrayBufferView.",
+			TypeError,
+		);
+	}
 	if (
-		!isArrayBufferView(data) ||
 		data instanceof DataView ||
 		data instanceof Float16Array ||
 		data instanceof Float32Array ||

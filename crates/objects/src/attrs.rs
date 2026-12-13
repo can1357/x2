@@ -954,8 +954,36 @@ pub enum MethodPlan {
         /// The instance-dict check.
         shadow: ShadowCheck,
     },
+    /// `obj` is a class and `obj.name(…)` calls `value` as `call` says, without the object
+    /// `obj.name` would make (a bound class method); hit check: the two versions.
+    OnClass {
+        /// Guard: the metaclass version, `type(obj).version`.
+        type_version: u32,
+        /// Guard: `obj.version` (unique: it also fixes `obj`).
+        class_version: u32,
+        /// The attribute found in `obj`'s MRO.
+        value: Value,
+        /// How the call takes it.
+        call: ClassCall,
+    },
     /// Do not specialise.
     Generic,
+}
+
+/// How `cls.name(…)` calls the attribute of a [`MethodPlan::OnClass`] plan.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClassCall {
+    /// `value(…)`: a plain value, a Python function or a native method descriptor, which
+    /// class access returns as found.
+    Unbound,
+    /// `value(cls, …)`: a builtin `classmethod_descriptor` (`bytes.fromhex`, `dict.fromkeys`)
+    /// whose owner `cls` derives from.
+    ClassDescriptor,
+    /// `callable(…)` of an exact `staticmethod` (`value`), read at each use: `__init__` can
+    /// replace it.
+    StaticWrapper,
+    /// `callable(cls, …)` of an exact `classmethod` (`value`), read at each use.
+    ClassWrapper,
 }
 
 /// The hit check of a [`MethodPlan::Method`] or method/class-value [`LoadPlan`]: the version
@@ -1217,6 +1245,54 @@ fn type_attribute_plan(
     }
 }
 
+/// The plan of `cls.name(…)` for the class `cls` (`obj`): under `type.__getattribute__`, with
+/// no data descriptor or unstable value under the name on the metaclass (which would come
+/// first), the attribute found in the class's MRO when calling it needs no bound object
+/// ([`ClassCall`]). A `classmethod_descriptor` is taken only for a class deriving from its
+/// owner, so a misplaced one still raises at the load. No Python, no allocation.
+fn class_method_plan(rt: &Rt, obj: Value, class: Gc<Type>, name: Value) -> MethodPlan {
+    let Some((metatype, key, type_version)) = probe_subject(rt, obj, name) else {
+        return MethodPlan::Generic;
+    };
+    let class_version = class.version.get();
+    let default = rt.ty(BuiltinType::Type).slot(Slot::GetAttribute);
+    if class_version == 0 || metatype.slot(Slot::GetAttribute) != default {
+        return MethodPlan::Generic;
+    }
+    if mro::lookup_cached(rt, metatype, key)
+        .is_some_and(|meta| slots::is_data_descriptor(rt, meta) || !stable_kind(rt, meta))
+    {
+        return MethodPlan::Generic;
+    }
+    let Some(value) = mro::lookup_cached(rt, class, key) else {
+        return MethodPlan::Generic;
+    };
+    let call = if rt.is_exact(value, BuiltinType::ClassMethod) {
+        ClassCall::ClassWrapper
+    } else if rt.is_exact(value, BuiltinType::StaticMethod) {
+        ClassCall::StaticWrapper
+    } else if let Some(owner) = descr::class_method_owner(rt, value) {
+        if !mro::is_subtype(class, owner) {
+            return MethodPlan::Generic;
+        }
+        ClassCall::ClassDescriptor
+    } else if stable_kind(rt, value)
+        && (!slots::is_descriptor(rt, value)
+            || rt.is_exact(value, BuiltinType::Function)
+            || matches!(descr::native_entry(value), Some(descr::NativeEntry::Unbound { .. })))
+    {
+        ClassCall::Unbound
+    } else {
+        return MethodPlan::Generic;
+    };
+    MethodPlan::OnClass {
+        type_version,
+        class_version,
+        value,
+        call,
+    }
+}
+
 /// Describes how `obj.name = value` would store, without running Python (§15.3).
 pub fn probe_store(rt: &mut Rt, obj: Value, name: Value) -> PyResult<StorePlan> {
     if rt.type_of(obj).has_flags(TypeFlags::CUSTOM_SETATTR) {
@@ -1342,6 +1418,9 @@ pub fn set_dict_value(rt: &Rt, obj: Value, guards: (u32, u32), index: u32, value
 
 /// Describes what `obj.name(…)` calls, without running Python (§15.3).
 pub fn probe_method(rt: &mut Rt, obj: Value, name: Value) -> PyResult<MethodPlan> {
+    if let Some(class) = Gc::<Type>::downcast(obj) {
+        return Ok(class_method_plan(rt, obj, class, name));
+    }
     Ok(match probe_load(rt, obj, name)? {
         LoadPlan::Method {
             type_version,

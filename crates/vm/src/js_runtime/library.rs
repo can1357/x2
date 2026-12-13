@@ -131,8 +131,12 @@ fn instantiate(
             return Err(raised);
         }
         if embedded_buffer {
+            // `Buffer` is Node's function; the class it shares its prototype with is
+            // `FastBuffer`, the one the VM constructs natively.
             let buffer = super::modules::export_of(&mut vm.rt, value, "Buffer")?;
-            if let Some(class) = Gc::<objects::typeobj::Type>::downcast(buffer)
+            let key = super::name(&mut vm.rt, "prototype")?;
+            let prototype = super::ops_helpers::get_prop(&mut vm.rt, buffer, key)?;
+            if let Some(class) = super::class_prototype::class_of_prototype(&mut vm.rt, prototype)?
                 && class.base.get() == super::type_rt(&vm.rt, &super::buffers::JS_TYPED_ARRAY_KINDS[super::buffers::ElemKind::U8 as usize])
                 && class.base.get().is_some()
             {

@@ -17,6 +17,7 @@ pub mod ast;
 pub mod asyncio;
 pub mod asyncio_;
 pub mod atexit;
+pub mod base64_;
 pub mod binascii;
 pub mod abc_;
 pub mod bisect;
@@ -164,6 +165,7 @@ pub mod zlib;
 pub mod zstd;
 
 mod bun_compression;
+mod node_crypto;
 
 /// Registers every native standard-library module for lazy import.
 ///
@@ -172,6 +174,7 @@ mod bun_compression;
 /// accelerators ([`register_leaf`]) are left out.
 pub fn register(vm: &mut VmThread, leaves_off: bool) {
     vm::import::register_port(vm, &abc_::PORT);
+    vm::import::register_port(vm, &base64_::PORT);
     vm::import::register_port(vm, &collections_::PORT);
     vm::import::register_port(vm, &collections_abc::PORT);
     vm::import::register_port(vm, &encodings_aliases::PORT);
@@ -299,6 +302,7 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     register_native(vm, "_x2", x2_introspect::init);
     vm::js_runtime::register_internal(vm, "internal:x2", x2_introspect::js_module);
     vm::js_runtime::register_internal(vm, "internal:bun-compression", bun_compression::module);
+    vm::js_runtime::register_internal(vm, "internal:crypto/native", node_crypto::module);
     register_leaf(vm, leaves_off, "_x2_re", sre::init_leaf);
     register_native(vm, "_collections", collections::init);
     register_native(vm, "_contextvars", contextvars::init);

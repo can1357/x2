@@ -1,0 +1,145 @@
+encode undefined []
+encode  []
+encode abc [97,98,99]
+encode héllo ✓ [104,195,169,108,108,111,32,226,156,147]
+encode 😀 [240,159,152,128]
+encode �x [239,191,189,120]
+encode 12.5 [49,50,46,53]
+encode null [110,117,108,108]
+encode true [116,114,117,101]
+encode obj [111,98,106]
+encode no argument []
+encode symbol "TypeError"
+encode descriptor ["function",true,true,true]
+encodeInto "abc" 8 [["read","written"],{"read":3,"written":3},[97,98,99,0,0,0,0,0]]
+encodeInto "héllo" 3 [["read","written"],{"read":2,"written":3},[104,195,169]]
+encodeInto "😀z" 3 [["read","written"],{"read":0,"written":0},[0,0,0]]
+encodeInto "😀z" 4 [["read","written"],{"read":2,"written":4},[240,159,152,128]]
+encodeInto "\ud800" 3 [["read","written"],{"read":1,"written":3},[239,191,189]]
+encodeInto "" 2 [["read","written"],{"read":0,"written":0},[0,0]]
+encodeInto subclass {"read":2,"written":2}
+decode utf-16le {} plain [2,["68","69"]]
+decode utf-16le {} bom [1,["68"]]
+decode utf-16le {} bomTwice [2,["feff","68"]]
+decode utf-16le {} lone [3,["68","fffd","69"]]
+decode utf-16le {} loneLow [1,["fffd"]]
+decode utf-16le {} pair [2,["1f600"]]
+decode utf-16le {} odd [2,["68","fffd"]]
+decode utf-16le {} wide [2,["4e2d","6587"]]
+decode utf-16le {} empty [0,[]]
+decode utf-16le {"fatal":true} plain [2,["68","69"]]
+decode utf-16le {"fatal":true} bom [1,["68"]]
+decode utf-16le {"fatal":true} bomTwice [2,["feff","68"]]
+decode utf-16le {"fatal":true} lone throws TypeError ERR_ENCODING_INVALID_ENCODED_DATA The encoded data was not valid for encoding utf-16le
+decode utf-16le {"fatal":true} loneLow throws TypeError ERR_ENCODING_INVALID_ENCODED_DATA The encoded data was not valid for encoding utf-16le
+decode utf-16le {"fatal":true} pair [2,["1f600"]]
+decode utf-16le {"fatal":true} odd throws TypeError ERR_ENCODING_INVALID_ENCODED_DATA The encoded data was not valid for encoding utf-16le
+decode utf-16le {"fatal":true} wide [2,["4e2d","6587"]]
+decode utf-16le {"fatal":true} empty [0,[]]
+decode utf-16le {"ignoreBOM":true} plain [2,["68","69"]]
+decode utf-16le {"ignoreBOM":true} bom [2,["feff","68"]]
+decode utf-16le {"ignoreBOM":true} bomTwice [3,["feff","feff","68"]]
+decode utf-16le {"ignoreBOM":true} lone [3,["68","fffd","69"]]
+decode utf-16le {"ignoreBOM":true} loneLow [1,["fffd"]]
+decode utf-16le {"ignoreBOM":true} pair [2,["1f600"]]
+decode utf-16le {"ignoreBOM":true} odd [2,["68","fffd"]]
+decode utf-16le {"ignoreBOM":true} wide [2,["4e2d","6587"]]
+decode utf-16le {"ignoreBOM":true} empty [0,[]]
+decode utf-16be {} plain [2,["68","69"]]
+decode utf-16be {} bom [1,["68"]]
+decode utf-16be {} bomTwice [2,["feff","68"]]
+decode utf-16be {} lone [3,["68","fffd","69"]]
+decode utf-16be {} loneLow [1,["fffd"]]
+decode utf-16be {} pair [2,["1f600"]]
+decode utf-16be {} odd [2,["68","fffd"]]
+decode utf-16be {} wide [2,["4e2d","6587"]]
+decode utf-16be {} empty [0,[]]
+decode utf-16be {"fatal":true} plain [2,["68","69"]]
+decode utf-16be {"fatal":true} bom [1,["68"]]
+decode utf-16be {"fatal":true} bomTwice [2,["feff","68"]]
+decode utf-16be {"fatal":true} lone throws TypeError ERR_ENCODING_INVALID_ENCODED_DATA The encoded data was not valid for encoding utf-16be
+decode utf-16be {"fatal":true} loneLow throws TypeError ERR_ENCODING_INVALID_ENCODED_DATA The encoded data was not valid for encoding utf-16be
+decode utf-16be {"fatal":true} pair [2,["1f600"]]
+decode utf-16be {"fatal":true} odd throws TypeError ERR_ENCODING_INVALID_ENCODED_DATA The encoded data was not valid for encoding utf-16be
+decode utf-16be {"fatal":true} wide [2,["4e2d","6587"]]
+decode utf-16be {"fatal":true} empty [0,[]]
+decode utf-16be {"ignoreBOM":true} plain [2,["68","69"]]
+decode utf-16be {"ignoreBOM":true} bom [2,["feff","68"]]
+decode utf-16be {"ignoreBOM":true} bomTwice [3,["feff","feff","68"]]
+decode utf-16be {"ignoreBOM":true} lone [3,["68","fffd","69"]]
+decode utf-16be {"ignoreBOM":true} loneLow [1,["fffd"]]
+decode utf-16be {"ignoreBOM":true} pair [2,["1f600"]]
+decode utf-16be {"ignoreBOM":true} odd [2,["68","fffd"]]
+decode utf-16be {"ignoreBOM":true} wide [2,["4e2d","6587"]]
+decode utf-16be {"ignoreBOM":true} empty [0,[]]
+decode utf-16le arraybuffer "AB"
+decode utf-16le dataview "BC"
+decode latin1 "hé€Ÿ"
+decode utf-8 fatal throws TypeError ERR_ENCODING_INVALID_ENCODED_DATA The encoded data was not valid for encoding utf-8
+decode utf-8 bom "A"
+atob "" []
+atob "YQ==" [97]
+atob "YQ" [97]
+atob "YQ=" throws InvalidCharacterError 5 Invalid character
+atob "YR==" [97]
+atob "Y Q = =" [97]
+atob " \tYW\nJj\fZA\r" [97,98,99,100]
+atob "YWJjZA==" [97,98,99,100]
+atob "YWJjZA=" throws InvalidCharacterError 5 Invalid character
+atob "a===" throws InvalidCharacterError 5 Invalid character
+atob "Y" throws InvalidCharacterError 5 The string to be decoded is not correctly encoded.
+atob "Yé" throws InvalidCharacterError 5 Invalid character
+atob "aGVsbG8gd29ybGQ" [104,101,108,108,111,32,119,111,114,108,100]
+atob "////" [255,255,255]
+atob "-_-_" throws InvalidCharacterError 5 Invalid character
+atob "YQ==YQ==" throws InvalidCharacterError 5 Invalid character
+atob "=YQ" throws InvalidCharacterError 5 Invalid character
+atob long 1000
+atob number "×mø"
+uuid true true
+uuid cache option 36
+uuid bad option throws TypeError ERR_INVALID_ARG_TYPE The "options.disableEntropyCache" property must be of type boolean. Received type number (1)
+uuids distinct 300
+randomBytes 0 true 0
+randomBytes 1 true 1
+randomBytes 16 true 16
+randomBytes 1023 true 1023
+randomBytes 1024 true 1024
+randomBytes 5000 true 5000
+randomBytes negative throws RangeError ERR_OUT_OF_RANGE The value of "size" is out of range. It must be >= 0 && <= 2147483647. Received -1
+randomFillSync untouched true true
+randomFillSync view true true
+randomFillSync arraybuffer 8
+getRandomValues Uint8Array 16 true
+getRandomValues Int32Array 4 true
+getRandomValues BigUint64Array 2 true
+getRandomValues Uint8ClampedArray 3 true
+getRandomValues Bytes 5 true
+getRandomValues Uint8Array 0 true
+getRandomValues Float32Array 2 throws TypeMismatchError 17 The data argument must be an integer-type TypedArray
+getRandomValues DataView 4 throws TypeMismatchError 17 The data argument must be an integer-type TypedArray
+getRandomValues Uint8Array 65537 throws QuotaExceededError 22 The requested length exceeds 65,536 bytes
+getRandomValues Uint8Array 65536 true
+getRandomValues Array 2 throws TypeError ERR_INVALID_ARG_TYPE Failed to execute 'getRandomValues' on 'Crypto': 1st argument is not an ArrayBufferView.
+getRandomValues no argument throws TypeError ERR_MISSING_ARGS Failed to execute 'getRandomValues' on 'Crypto': 1 argument required, but only 0 present.
+getRandomValues length 1
+getRandomValues detached 0
+timingSafeEqual same true
+timingSafeEqual differ false
+timingSafeEqual arraybuffer true
+timingSafeEqual dataview true
+timingSafeEqual empty true
+timingSafeEqual lengths throws RangeError ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH Input buffers must have the same byte length
+timingSafeEqual string throws TypeError ERR_INVALID_ARG_TYPE The "buf1" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.
+timingSafeEqual second throws TypeError ERR_INVALID_ARG_TYPE The "buf2" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.
+clone true true [ 5, 6, 7 ]
+clone resizable true 8 2
+clone detached throws DataCloneError 25 An ArrayBuffer is detached and could not be cloned.
+clone null options 3
+clone shared true
+sha1 da39a3ee5e6b4b0d bf8b4530d8d246dd 41775dec7b6dd951 cb7a34a3b94751be 348c7e1b3a95083b ce332fd2ccaecf31 826b7e7a7af8a529 4f257e0dac3c6917 5cca49043d9ed532 e3ffb05274c894fa a1e0970e6c1b6393 a5eaa13769506fdb 90708a055b3bfa25 454027d64e3b8557 22f9e077a3cebd09
+sha256 e3b0c44298fc1c14 4bf5122f344554c5 f9e3ac6e56363ff6 16d5189ddf169a23 7a0886d9e7c19104 0baca70e52ced8be 836203944f4c0280 8b0213ab6545582a b7effd43ee501602 940dd7e79da6a45a 2ea09528f3fb346b 8a6ae4065ac8004a 1bfd7725367b654c 9bc1b2a288b26af7 203d1e5cedd2d18f
+sha512 cf83e1357eefb8bd 7b54b66836c1fbdd bd2625b45778b672 6ed058447c344152 614af2c6116c6fd9 5cc958a316a449b9 71fafe41e31c7dbc ceedda20f74fafc0 ecc2d5ba61c22a7f 5b0681ee4496fdf2 5467932c2f13e27b 08dce1992e44a5aa d4b218928b75673f f083039442f4a8ce 36f44b125a8a9063
+md5 d41d8cd98f00b204 55a54008ad1ba589 9f3005012df60864 b4d44cd07f982d86 3332c1ace70180e8 ad70cf4b2435f302 162b6d6eb17cd9da 2d9d7eafa9448d3c 50ad48c18b129602 379ed8c06d6533b0 3c0be7fd28c6cb79 d5bb1e1a893638e7 cc4b009dda2c2353 7202826a7791073f d006bc60c92ff6e5
+sha1 abc a9993e364706816aba3e25717850c26c9cd0d89d
+sha-256 ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=

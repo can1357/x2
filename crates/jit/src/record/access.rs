@@ -35,8 +35,13 @@ use crate::ir::ops::{
 };
 use crate::ir::{Field, IrBuf, IrOp, IrRef, IrType, Operand, RangeBound};
 
-/// `AttrCache::index` of a plan without a `NoDict` shadow check.
-const NO_DICT_FIELD: u32 = u32::MAX;
+/// The `aux_version` flag of a class-receiver `LOAD_METHOD_FUNC` plan (the interpreter's
+/// `ON_CLASS`): `index` holds the class's version, the low bits the call's form.
+const METHOD_ON_CLASS: u32 = 1 << 31;
+/// The low bits of a [`METHOD_ON_CLASS`] plan whose cached value is a builtin
+/// `classmethod_descriptor`, called with the class first (the interpreter's
+/// `CLASS_DESCRIPTOR`).
+const CLASS_DESCRIPTOR: u32 = 3;
 /// The `used` count of an instance's `hdr.aux` word, in place (bits 8..16).
 const USED_MASK: u32 = 0xff00;
 /// Bit position of `used` in `hdr.aux`.
@@ -593,6 +598,14 @@ enum Load {
         /// The attribute.
         value: Value,
     },
+    /// A builtin `classmethod_descriptor` of the class receiver, guarded by the class's
+    /// version: a method load calls it with the class first (`bytes.fromhex(…)`).
+    ClassMethod {
+        /// The class's own version.
+        class_version: u32,
+        /// The descriptor.
+        value: Value,
+    },
     /// Entry `index` of a module's namespace at keys version `keys`.
     Module {
         /// The module object.
@@ -693,6 +706,23 @@ fn load_plan(rt: &Rt, object: Value, plan: PlanWords) -> Option<Load> {
         // SAFETY: the version matched one recorded for an inline-values plan: an Instance.
         unsafe { instance::inline_value_unchecked(object, plan.index) }?;
         Some(Load::Inline(plan.index))
+    } else if plan.form == Op::LOAD_METHOD_FUNC as u8 && plan.aux & METHOD_ON_CLASS != 0 {
+        let class = Gc::<Type>::downcast(object)?;
+        if class.version.get() != plan.index {
+            return None;
+        }
+        // A `staticmethod`/`classmethod` plan: only `wrapper_plan` lowers it.
+        match plan.aux & !METHOD_ON_CLASS {
+            0 => Some(Load::ClassConstant {
+                class_version: plan.index,
+                value: plan.cached,
+            }),
+            CLASS_DESCRIPTOR => Some(Load::ClassMethod {
+                class_version: plan.index,
+                value: plan.cached,
+            }),
+            _ => None,
+        }
     } else if plan.form == Op::LOAD_ATTR_CLASS as u8 || plan.form == Op::LOAD_METHOD_FUNC as u8 {
         if plan.form == Op::LOAD_METHOD_FUNC as u8 || plan.aux == 0 {
             // A `staticmethod`/`classmethod` staged as `LOAD_METHOD_FUNC` (the wrapper cached)
@@ -885,6 +915,10 @@ fn emit_load(
             rec.constant(value)
         }
         Load::ClassConstant {
+            class_version,
+            value,
+        }
+        | Load::ClassMethod {
             class_version,
             value,
         } => {
@@ -2129,21 +2163,37 @@ pub(super) fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
-/// The plan of `LOAD_METHOD` on a class whose attribute class access returns as found
-/// (`objects::attrs::LoadPlan::TypeAttribute`: a plain value, or a native method descriptor
-/// such as `object.__setattr__`): the class's version behind its metatype's, then the value,
-/// called unbound (`NO_SELF`) as the interpreter's generic lookup leaves it.
+/// The plan of `LOAD_METHOD` on a class (`objects::attrs::MethodPlan::OnClass`), the class's
+/// version behind its metatype's: an attribute class access returns as found (a plain value,
+/// a Python function or a native method descriptor such as `object.__setattr__`) called
+/// unbound (`NO_SELF`), or a builtin `classmethod_descriptor` called with the class first, as
+/// calling what the interpreter's generic lookup returns does. (`wrapper_plan` lowers a
+/// `staticmethod`/`classmethod`.)
 fn class_attribute(rec: &Recorder, insn: &Insn, object: Value) -> Option<(u32, Load)> {
+    use objects::attrs::{ClassCall, MethodPlan};
     let name = rec.code().attr_sites().get(insn.c)?.name;
     let rt = runtime_mut(rec);
-    match objects::attrs::probe_load(rt, object, name) {
-        Ok(objects::attrs::LoadPlan::TypeAttribute {
+    match objects::attrs::probe_method(rt, object, name) {
+        Ok(MethodPlan::OnClass {
             type_version,
             class_version,
             value,
+            call: ClassCall::Unbound,
         }) => Some((
             type_version,
             Load::ClassConstant {
+                class_version,
+                value,
+            },
+        )),
+        Ok(MethodPlan::OnClass {
+            type_version,
+            class_version,
+            value,
+            call: ClassCall::ClassDescriptor,
+        }) => Some((
+            type_version,
+            Load::ClassMethod {
                 class_version,
                 value,
             },

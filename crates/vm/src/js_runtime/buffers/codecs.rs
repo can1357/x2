@@ -36,17 +36,18 @@ use core::slice;
 use abi::Value;
 use objects::dict::{self, Dict};
 use objects::string::{self, Str};
-use objects::{ErrArg, Exc, Gc, Intrinsic, MethodDef, NativeFn, PyResult, Rt, buffer, list, native};
+use objects::{ErrArg, Exc, Gc, Intrinsic, MethodDef, NativeFn, PyResult, Rt, buffer, list};
 
 use super::element::{ElemKind, to_index, to_integer_or_infinity};
 use super::{
-    BackingCell, JsTypedArray, ViewCore, ViewPlan, array_buffer_from_vec, js_bytes, kind_class,
-    typed_array,
+    BackingCell, BytePin, JsTypedArray, ViewPlan, alloc_typed_array, alloc_u8_filled, alloc_u8_vec,
+    array_buffer_from_vec, js_bytes, kind_class, typed_array,
 };
 use crate::js_runtime::js_error::invalid_arguments;
-use crate::js_runtime::ops_helpers::{get_prop, is_primitive, js_truthy};
+use crate::js_runtime::ops_helpers::{get_prop, is_primitive, js_to_string, js_truthy};
 use crate::js_runtime::{
-    add_natives, arg, from_utf16, int_value, name, put, rust_text, syntax_error, type_error,
+    add_natives, arg, from_utf16, int_value, js_receivers, name, rust_text, syntax_error,
+    type_error,
 };
 
 /// A native codec function (receiver `None`).
@@ -58,6 +59,7 @@ static FUNCTIONS: &[MethodDef] = &[
     function("encodeUtf8", encode_utf8).as_intrinsic(Intrinsic::ByteEncodeUtf8),
     function("encodeUtf8Buffer", encode_utf8_buffer).as_intrinsic(Intrinsic::ByteEncodeUtf8Buffer),
     function("encodeUtf8Into", encode_utf8_into).as_intrinsic(Intrinsic::ByteEncodeInto),
+    function("encodeInto", encode_into_obj),
     function("decodeUtf8", decode_utf8).as_intrinsic(Intrinsic::ByteDecodeUtf8),
     function("utf8CompleteLength", utf8_complete_length).as_intrinsic(Intrinsic::ByteUtf8CompleteLength),
     function("utf8ByteLength", utf8_byte_length).as_intrinsic(Intrinsic::ByteUtf8Length),
@@ -73,6 +75,10 @@ static FUNCTIONS: &[MethodDef] = &[
     function("decodeBase64Strict", decode_base64_strict),
     function("encodeHex", encode_hex).as_intrinsic(Intrinsic::ByteEncodeHex),
     function("decodeHex", decode_hex).as_intrinsic(Intrinsic::ByteDecodeHex),
+    function("bufferToString", buffer_to_string),
+    function("bufferFromString", buffer_from_string),
+    function("bufferFromExport", buffer_from_export),
+    function("decodeWhole", decode_whole),
     function("compare", compare).as_intrinsic(Intrinsic::ByteCompare),
     function("indexOf", index_of).as_intrinsic(Intrinsic::ByteIndexOf),
     function("lastIndexOf", last_index_of).as_intrinsic(Intrinsic::ByteLastIndexOf),
@@ -81,11 +87,17 @@ static FUNCTIONS: &[MethodDef] = &[
     function("copyBytes", copy_bytes).as_intrinsic(Intrinsic::ByteCopy),
 ];
 
+/// Codec natives installed as methods (they take `this`).
+static METHODS: &[MethodDef] = &js_receivers([function("textEncode", text_encode)]);
+
 /// A fresh dict of the codec functions.
 pub(super) fn natives(rt: &mut Rt) -> PyResult<Value> {
     let value = dict::new(rt)?;
     let target = Gc::<Dict>::exact(value).expect("fresh dict");
     add_natives(rt, target, FUNCTIONS)?;
+    add_natives(rt, target, METHODS)?;
+    add_natives(rt, target, super::node_buffer::FUNCTIONS)?;
+    add_natives(rt, target, super::node_pool::FUNCTIONS)?;
     Ok(value)
 }
 
@@ -208,12 +220,13 @@ fn target_or_detached(rt: &mut Rt, value: Value) -> PyResult<Option<WritableSpan
     }
 }
 
-/// The live, writable bytes of a JS buffer object, lent to `body`, which runs no guest code
-/// and does not allocate (a system call reading into it).
+/// The live, writable bytes of a JS buffer object (an `ArrayBuffer`, `SharedArrayBuffer`,
+/// typed array or `DataView`), lent to `body`, which runs no guest code and does not
+/// allocate (a system call reading into it).
 ///
 /// # Errors
 /// A `TypeError` for read-only, detached or non-buffer values.
-pub(crate) fn with_target<R>(rt: &mut Rt, value: Value, body: impl FnOnce(&mut [u8]) -> R) -> PyResult<R> {
+pub fn with_target<R>(rt: &mut Rt, value: Value, body: impl FnOnce(&mut [u8]) -> R) -> PyResult<R> {
     let (cell, data, length) = target(rt, value)?;
     // SAFETY: the span is live and writable; `cell` keeps the storage alive and nothing else
     // touches it while `body`, which runs no guest code, holds it.
@@ -222,17 +235,30 @@ pub(crate) fn with_target<R>(rt: &mut Rt, value: Value, body: impl FnOnce(&mut [
     Ok(result)
 }
 
-/// A `Uint8Array` that takes over `bytes`' allocation.
+/// Lends the live bytes of two JS byte sources (an `ArrayBuffer`, `SharedArrayBuffer`, typed
+/// array or `DataView`; a detached one is empty) to `body`, which runs no guest code and
+/// writes no buffer storage; `None` when either value is not a byte source.
+pub fn with_byte_sources<R>(left: Value, right: Value, body: impl FnOnce(&[u8], &[u8]) -> R) -> Option<R> {
+    fn span(bytes: &Option<(BytePin, *mut u8, usize, bool)>) -> &[u8] {
+        match bytes {
+            // SAFETY: the span is live while its pin, held with it, is; the caller's body
+            // runs no guest code and writes no buffer storage.
+            Some((_, data, length, _)) => unsafe { slice::from_raw_parts(*data, *length) },
+            None => &[],
+        }
+    }
+    let (left, right) = (js_bytes(&left)?, js_bytes(&right)?);
+    Some(body(span(&left), span(&right)))
+}
+
+/// A `Uint8Array` holding `bytes`: inline when short, else taking over the allocation.
 pub fn uint8_from_vec(rt: &mut Rt, bytes: Vec<u8>) -> PyResult<Value> {
     let class = kind_class(rt, ElemKind::U8)?;
     uint8_of_class(rt, class, bytes)
 }
 
 fn uint8_of_class(rt: &mut Rt, class: Gc<objects::typeobj::Type>, bytes: Vec<u8>) -> PyResult<Value> {
-    let length = bytes.len();
-    let (buffer, cell) = array_buffer_from_vec(rt, bytes)?;
-    let plan = ViewPlan { buffer, cell, byte_offset: 0, length: Some(length), readonly: false };
-    native::alloc(rt, class, JsTypedArray::with_core(ViewCore::new(ElemKind::U8 as u8, 0, plan)))
+    alloc_u8_vec(rt, class, bytes)
 }
 
 /// A string argument.
@@ -275,7 +301,7 @@ fn offset(rt: &mut Rt, value: Value, default: i64) -> PyResult<i64> {
 
 /// The scalars of a JS string with their UTF-16 lengths: surrogate code points stored as a
 /// pair join into one scalar, lone surrogates become U+FFFD (WHATWG UTF-8 encode).
-fn scalars(text: Gc<Str>) -> impl Iterator<Item = (char, usize)> {
+pub(super) fn scalars(text: Gc<Str>) -> impl Iterator<Item = (char, usize)> {
     let mut points = string::code_points(text).peekable();
     core::iter::from_fn(move || {
         let point = points.next()?;
@@ -309,6 +335,22 @@ pub(in crate::js_runtime) fn utf8_of(rt: &mut Rt, text: Gc<Str>) -> PyResult<Vec
 
 fn encode_utf8(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = text_arg(rt, args, 0)?;
+    encode_bytes(rt, text, ByteEncode::Utf8)
+}
+
+/// `TextEncoder.prototype.encode(input = "")`: the UTF-8 of `ToString(input)` (lone
+/// surrogates as U+FFFD) in a new `Uint8Array`.
+fn text_encode(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    // `args[0]` is `this` (a `js_receiver` method), which the encoding never reads.
+    let input = arg(args, 1);
+    let text = if input.is_undefined() {
+        string::from_latin1(rt, b"")?
+    } else if Gc::<Str>::exact(input).is_some() {
+        input
+    } else {
+        js_to_string(rt, input)?
+    };
+    let text = Gc::<Str>::exact(text).expect("ToString returns a str");
     encode_bytes(rt, text, ByteEncode::Utf8)
 }
 
@@ -362,21 +404,48 @@ fn encode_utf8_into(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     result
 }
 
-/// Writes complete UTF-8 scalars into the destination, returning the UTF-16 and byte counts.
-///
-/// # Safety
-/// `data` is writable for `length` bytes and remains live through the result allocation.
-#[inline]
-pub unsafe fn encode_into(rt: &mut Rt, text: Gc<Str>, data: *mut u8, length: usize, offset: usize) -> PyResult<Value> {
-    let start = offset.min(length);
-    if let Some(ascii) = string::narrow_units(&text).filter(|_| string::is_ascii(text)) {
-        let count = ascii.len().min(length - start);
-        // SAFETY: the destination's remaining capacity bounds the copy; the string is disjoint.
-        unsafe { ptr::copy_nonoverlapping(ascii.as_ptr(), data.add(start), count) };
-        return encode_counts(rt, count, count);
+/// `encodeInto(text, dest)`: `TextEncoder.encodeInto`'s `{ read, written }` for a string
+/// and a `Uint8Array` (any class); `undefined` for other arguments.
+fn encode_into_obj(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (text, destination) = (arg(args, 0), arg(args, 1));
+    let Some(text) = Gc::<Str>::exact(text) else { return Ok(Value::UNDEFINED) };
+    if typed_array(&destination).is_none_or(|array| array.kind() != ElemKind::U8) {
+        return Ok(Value::UNDEFINED);
     }
-    let (mut written, mut read) = (start, 0);
-    for (scalar, units) in scalars(text) {
+    let (read, written) = match js_bytes(&destination) {
+        Some(Some((cell, data, length, true))) => {
+            let counts = utf8_into(text, data, length, 0);
+            drop(cell);
+            counts
+        }
+        Some(Some(_)) => return Ok(Value::UNDEFINED),
+        _ => (0, 0),
+    };
+    read_written(rt, read, written)
+}
+
+/// Writes the UTF-8 of `text` into `data[start..length]`, whole characters only (a lone
+/// surrogate as U+FFFD); the UTF-16 units read and the bytes written.
+fn utf8_into(text: Gc<Str>, data: *mut u8, length: usize, start: usize) -> (usize, usize) {
+    let (mut written, mut read) = (start, 0_usize);
+    // An ASCII prefix is its own UTF-8: one copy of as much of it as fits.
+    if let Some(units) = string::narrow_units(&text) {
+        let ascii = if string::is_ascii(text) {
+            units.len()
+        } else {
+            units.iter().position(|&unit| unit >= 0x80).unwrap_or(units.len())
+        };
+        let count = ascii.min(length - start);
+        // SAFETY: `start + count <= length` inside the live, writable span; the string's
+        // storage is not the buffer's.
+        unsafe { ptr::copy_nonoverlapping(units.as_ptr(), data.add(start), count) };
+        written += count;
+        read += count;
+        if count < ascii || ascii == units.len() {
+            return (read, written - start);
+        }
+    }
+    for (scalar, units) in scalars(text).skip(read) {
         let mut scratch = [0; 4];
         let encoded = scalar.encode_utf8(&mut scratch).as_bytes();
         if encoded.len() > length - written {
@@ -387,7 +456,17 @@ pub unsafe fn encode_into(rt: &mut Rt, text: Gc<Str>, data: *mut u8, length: usi
         written += encoded.len();
         read += units;
     }
-    encode_counts(rt, read, written - start)
+    (read, written - start)
+}
+
+/// Writes complete UTF-8 scalars into the destination, returning the UTF-16 and byte counts.
+///
+/// # Safety
+/// `data` is writable for `length` bytes and remains live through the result allocation.
+#[inline]
+pub unsafe fn encode_into(rt: &mut Rt, text: Gc<Str>, data: *mut u8, length: usize, offset: usize) -> PyResult<Value> {
+    let (read, written) = utf8_into(text, data, length, offset.min(length));
+    encode_counts(rt, read, written)
 }
 
 #[inline]
@@ -654,13 +733,24 @@ fn forgiving_base64_decode(text: Gc<Str>) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Decode directly into exact-sized Latin-1 VM storage. Validate before allocating:
-/// an invalid input has no result allocation, even under allocation observation.
+/// Decode into Latin-1 VM storage. Validate before allocating: an invalid input has no
+/// result allocation, even under allocation observation. A one-byte string decodes with
+/// SIMD into scratch memory (on the stack when short), then becomes the string.
 pub(in crate::js_runtime) fn forgiving_base64_text(rt: &mut Rt, text: Gc<Str>) -> PyResult<Option<Value>> {
-    if let Some(input) = string::narrow_units(&text) {
-        decode_text(rt, || input.iter().copied().map(u32::from))
+    let Some(input) = string::narrow_units(&text) else {
+        return decode_text(rt, || string::code_points(text));
+    };
+    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+    let mut heap = Vec::new();
+    let scratch = if input.len() <= stack.len() {
+        &mut stack[..input.len()]
     } else {
-        decode_text(rt, || string::code_points(text))
+        heap.reserve_exact(input.len());
+        &mut heap.spare_capacity_mut()[..input.len()]
+    };
+    match base64_simd::forgiving_decode(input, base64_simd::Out::from_uninit_slice(scratch)) {
+        Ok(decoded) => string::from_latin1(rt, decoded).map(Some),
+        Err(_) => Ok(None),
     }
 }
 
@@ -771,64 +861,576 @@ pub enum ByteDecode {
 /// Converts a guarded string to a fresh `Uint8Array` without running a user constructor.
 #[inline]
 pub fn encode_bytes(rt: &mut Rt, text: Gc<Str>, format: ByteEncode) -> PyResult<Value> {
+    if matches!(format, ByteEncode::Utf8)
+        && let Some(units) = string::narrow_units(&text).filter(|_| string::is_ascii(text))
+    {
+        let class = kind_class(rt, ElemKind::U8)?;
+        if let Some(made) = alloc_u8_filled(rt, class, units.len(), |out| out.copy_from_slice(units))? {
+            return Ok(made);
+        }
+    }
     let bytes = match format {
         ByteEncode::Utf8 => utf8_of(rt, text)?,
-        ByteEncode::Latin1 => {
-            if let Some(units) = string::narrow_units(&text) {
-                units.to_vec()
-            } else {
-                let mut out = Vec::with_capacity(string::utf16_len(text));
-                for point in string::code_points(text) {
-                    if point > 0xFFFF {
-                        let point = point - 0x1_0000;
-                        out.extend_from_slice(&[(point >> 10) as u8, point as u8]);
-                    } else {
-                        out.push(point as u8);
-                    }
-                }
-                out
+        ByteEncode::Latin1 => latin1_bytes(text),
+        ByteEncode::Utf16 => utf16le_bytes(text),
+        ByteEncode::Base64 => base64_bytes(text),
+        ByteEncode::Hex => hex_bytes(text),
+    };
+    uint8_from_vec(rt, bytes)
+}
+
+/// The UTF-16 code units of a JS string.
+pub(super) fn utf16_units(text: Gc<Str>) -> impl Iterator<Item = u16> {
+    string::code_points(text).flat_map(|point| {
+        if point > 0xFFFF {
+            let offset = point - 0x1_0000;
+            [Some((0xD800 + (offset >> 10)) as u16), Some((0xDC00 + (offset & 0x3FF)) as u16)]
+        } else {
+            [Some(point as u16), None]
+        }
+    }).flatten()
+}
+
+/// Node's `latin1` (and `ascii`) encoding: the low byte of each UTF-16 unit.
+fn latin1_bytes(text: Gc<Str>) -> Vec<u8> {
+    match string::narrow_units(&text) {
+        Some(units) => units.to_vec(),
+        None => utf16_units(text).map(|unit| unit as u8).collect(),
+    }
+}
+
+/// The UTF-16LE bytes of a JS string (lone surrogates kept).
+fn utf16le_bytes(text: Gc<Str>) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(string::utf16_len(text) * 2);
+    for unit in utf16_units(text) {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+/// Node's `ucs2` decoding: little-endian units, an odd trailing byte ignored, lone
+/// surrogates kept.
+fn utf16le_text(rt: &mut Rt, bytes: &[u8]) -> PyResult<Value> {
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+    from_utf16(rt, &units)
+}
+
+/// The UTF-16 code units of `bytes` (a trailing odd byte left out).
+fn utf16_units_of(bytes: &[u8], little: bool) -> Vec<u16> {
+    bytes
+        .chunks_exact(2)
+        .map(|pair| if little { u16::from_le_bytes([pair[0], pair[1]]) } else { u16::from_be_bytes([pair[0], pair[1]]) })
+        .collect()
+}
+
+/// Replaces every unpaired surrogate of `units` with U+FFFD; whether there was one.
+fn replace_lone_surrogates(units: &mut [u16]) -> bool {
+    let mut replaced = false;
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        if (0xD800..0xDC00).contains(&unit) && units.get(index + 1).is_some_and(|low| (0xDC00..0xE000).contains(low)) {
+            index += 2;
+            continue;
+        }
+        if (0xD800..0xE000).contains(&unit) {
+            units[index] = 0xFFFD;
+            replaced = true;
+        }
+        index += 1;
+    }
+    replaced
+}
+
+/// The string of windows-1252 `bytes`.
+fn windows1252_text(rt: &mut Rt, bytes: &[u8]) -> PyResult<Value> {
+    if !bytes.iter().any(|byte| (0x80..=0x9F).contains(byte)) {
+        return string::from_latin1(rt, bytes);
+    }
+    let points: Vec<u32> = bytes
+        .iter()
+        .map(|&byte| if (0x80..=0x9F).contains(&byte) { WINDOWS_1252[usize::from(byte - 0x80)] } else { u32::from(byte) })
+        .collect();
+    string::from_code_points(rt, &points)
+}
+
+/// The 6-bit value of each Latin-1 unit in either base64 alphabet; 64 for `=`, 255 for
+/// every other unit.
+const SEXTETS: [u8; 256] = {
+    let mut table = [255_u8; 256];
+    let mut index = 0;
+    while index < 64 {
+        table[b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[index] as usize] = index as u8;
+        index += 1;
+    }
+    table[b'-' as usize] = 62;
+    table[b'_' as usize] = 63;
+    table[b'=' as usize] = 64;
+    table
+};
+
+/// [`decode_base64`]'s bytes: whole groups of four digits decode at once, anything else
+/// (a skipped character, the end) goes through the digit-by-digit packer.
+pub(super) fn base64_bytes(text: Gc<Str>) -> Vec<u8> {
+    let Some(units) = string::narrow_units(&text) else {
+        let mut out = Vec::with_capacity(string::len(text) / 4 * 3 + 3);
+        let mut sextets = Sextets::default();
+        for point in string::code_points(text) {
+            if point == u32::from(b'=') {
+                break;
+            }
+            if let Some(byte) = sextet(point, true).and_then(|value| sextets.push(value)) {
+                out.push(byte);
             }
         }
-        ByteEncode::Utf16 => {
-            let mut out = Vec::with_capacity(string::utf16_len(text) * 2);
-            for point in string::code_points(text) {
-                if point > 0xFFFF {
-                    let offset = point - 0x1_0000;
-                    out.extend_from_slice(&((0xD800 + (offset >> 10)) as u16).to_le_bytes());
-                    out.extend_from_slice(&((0xDC00 + (offset & 0x3FF)) as u16).to_le_bytes());
-                } else {
-                    out.extend_from_slice(&(point as u16).to_le_bytes());
-                }
-            }
-            out
+        return out;
+    };
+    let mut out = Vec::with_capacity(units.len() / 4 * 3 + 3);
+    let mut at = 0;
+    while let Some(group) = units.get(at..at + 4) {
+        let [a, b, c, d] = [0, 1, 2, 3].map(|index| SEXTETS[usize::from(group[index])]);
+        if (a | b | c | d) >= 64 {
+            break;
         }
-        ByteEncode::Base64 => {
-            let mut out = Vec::with_capacity(string::len(text) / 4 * 3 + 3);
-            let mut sextets = Sextets::default();
-            for point in string::code_points(text) {
-                if point == u32::from(b'=') {
-                    break;
-                }
-                if let Some(byte) = sextet(point, true).and_then(|value| sextets.push(value)) {
+        let word = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
+        out.extend_from_slice(&word.to_be_bytes()[1..]);
+        at += 4;
+    }
+    let mut sextets = Sextets::default();
+    for &unit in &units[at..] {
+        match SEXTETS[usize::from(unit)] {
+            64 => break,
+            255 => {}
+            value => {
+                if let Some(byte) = sextets.push(u32::from(value)) {
                     out.push(byte);
                 }
             }
-            out
         }
-        ByteEncode::Hex => {
-            let digit = |point: u32| char::from_u32(point).and_then(|c| c.to_digit(16));
-            let mut out = Vec::with_capacity(string::len(text) / 2);
-            let mut points = string::code_points(text);
-            while let (Some(high), Some(low)) = (points.next(), points.next()) {
-                let (Some(high), Some(low)) = (digit(high), digit(low)) else {
-                    break;
-                };
-                out.push(((high << 4) | low) as u8);
+    }
+    out
+}
+
+/// [`decode_hex`]'s bytes.
+pub(super) fn hex_bytes(text: Gc<Str>) -> Vec<u8> {
+    let digit = |point: u32| char::from_u32(point).and_then(|c| c.to_digit(16));
+    let mut out = Vec::with_capacity(string::len(text) / 2);
+    if let Some(units) = string::narrow_units(&text) {
+        for pair in units.chunks_exact(2) {
+            let (Some(high), Some(low)) = (digit(u32::from(pair[0])), digit(u32::from(pair[1]))) else { break };
+            out.push(((high << 4) | low) as u8);
+        }
+        return out;
+    }
+    let mut points = string::code_points(text);
+    while let (Some(high), Some(low)) = (points.next(), points.next()) {
+        let (Some(high), Some(low)) = (digit(high), digit(low)) else {
+            break;
+        };
+        out.push(((high << 4) | low) as u8);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------
+// Node `Buffer` and `TextDecoder` fast paths: one call for a whole operation in the common
+// case; `undefined` asks the TypeScript caller to take its general path (another argument
+// type, an unknown encoding, an error to raise).
+// ---------------------------------------------------------------------------------------
+
+/// A Node `Buffer` encoding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NodeEncoding {
+    /// `utf8`, `utf-8`.
+    Utf8,
+    /// `ucs2`, `ucs-2`, `utf16le`, `utf-16le`.
+    Utf16le,
+    /// `latin1`, `binary`.
+    Latin1,
+    /// `ascii`.
+    Ascii,
+    /// `hex`.
+    Hex,
+    /// `base64`.
+    Base64,
+    /// `base64url`.
+    Base64url,
+}
+
+impl NodeEncoding {
+    /// Node's `normalizeEncoding` of a string, case-insensitively; `None` when unknown
+    /// (the empty string included).
+    pub fn of(text: Gc<Str>) -> Option<Self> {
+        let units = string::narrow_units(&text)?;
+        // The names as programs usually spell them, without a lowered copy.
+        match units {
+            b"utf8" => return Some(Self::Utf8),
+            b"base64" => return Some(Self::Base64),
+            b"hex" => return Some(Self::Hex),
+            b"latin1" => return Some(Self::Latin1),
+            _ => {}
+        }
+        let mut lower = [0_u8; 9];
+        lower.get_mut(..units.len())?.iter_mut().zip(units).for_each(|(out, unit)| *out = unit.to_ascii_lowercase());
+        Some(match &lower[..units.len()] {
+            b"utf8" | b"utf-8" => Self::Utf8,
+            b"ucs2" | b"ucs-2" | b"utf16le" | b"utf-16le" => Self::Utf16le,
+            b"latin1" | b"binary" => Self::Latin1,
+            b"ascii" => Self::Ascii,
+            b"hex" => Self::Hex,
+            b"base64" => Self::Base64,
+            b"base64url" => Self::Base64url,
+            _ => return None,
+        })
+    }
+
+    /// Node's `byteLength` of `text` in this encoding (`encodingOps[encoding].byteLength`,
+    /// `Buffer.byteLength`): exact for UTF-8, UTF-16 and the one-byte encodings; for `hex`
+    /// and the base64 alphabets the bound node's decoders write at most.
+    pub fn byte_length(self, text: Gc<Str>) -> usize {
+        let units = string::utf16_len(text);
+        match self {
+            Self::Utf8 => string::utf8_length(text),
+            Self::Utf16le => units * 2,
+            Self::Latin1 | Self::Ascii => units,
+            Self::Hex => units >> 1,
+            Self::Base64 | Self::Base64url => {
+                let mut tail = utf16_units(text).skip(units.saturating_sub(2));
+                let (first, second) = (tail.next(), tail.next());
+                let (before_last, last) = if units >= 2 { (first, second) } else { (None, first) };
+                base64_length(units, last, before_last)
             }
-            out
+        }
+    }
+
+    /// The byte length of `text` in this encoding when it is known without encoding: UTF-8
+    /// of an ASCII string, `latin1`/`ascii` and UTF-16. `None` for the others.
+    fn fixed_length(self, text: Gc<Str>) -> Option<usize> {
+        match self {
+            Self::Utf8 if string::is_ascii(text) => Some(string::len(text)),
+            Self::Latin1 | Self::Ascii => Some(string::utf16_len(text)),
+            Self::Utf16le => string::utf16_len(text).checked_mul(2),
+            _ => None,
+        }
+    }
+
+    /// Writes the bytes of `text` in this encoding into `out`, as long as
+    /// [`Self::fixed_length`] says.
+    fn encode_fixed(self, text: Gc<Str>, out: &mut [u8]) {
+        let narrow = string::narrow_units(&text);
+        if self != Self::Utf16le {
+            // UTF-8 of ASCII, `latin1`, `ascii`: the low byte of each UTF-16 unit.
+            match narrow {
+                Some(units) => out.copy_from_slice(units),
+                None => {
+                    for (slot, unit) in out.iter_mut().zip(utf16_units(text)) {
+                        *slot = unit as u8;
+                    }
+                }
+            }
+            return;
+        }
+        let pairs = out.as_chunks_mut::<2>().0;
+        if let Some(units) = narrow {
+            for (pair, &unit) in pairs.iter_mut().zip(units) {
+                *pair = [unit, 0];
+            }
+        } else if let Some(units) = string::ucs2_units(&text) {
+            for (pair, &unit) in pairs.iter_mut().zip(units) {
+                *pair = unit.to_le_bytes();
+            }
+        } else {
+            for (pair, unit) in pairs.iter_mut().zip(utf16_units(text)) {
+                *pair = unit.to_le_bytes();
+            }
+        }
+    }
+
+    /// The bytes of `text` in this encoding (Node's `Buffer.from(text, encoding)`).
+    fn encode(self, rt: &mut Rt, text: Gc<Str>) -> PyResult<Vec<u8>> {
+        Ok(match self {
+            Self::Utf8 => utf8_of(rt, text)?,
+            Self::Utf16le => utf16le_bytes(text),
+            Self::Latin1 | Self::Ascii => latin1_bytes(text),
+            Self::Hex => hex_bytes(text),
+            Self::Base64 | Self::Base64url => base64_bytes(text),
+        })
+    }
+
+    /// The string `bytes` decode to (Node's `buf.toString(encoding)`).
+    ///
+    /// # Errors
+    /// Allocation failures.
+    pub fn decode(self, rt: &mut Rt, bytes: &[u8]) -> PyResult<Value> {
+        match self {
+            Self::Utf8 => utf8_text(rt, bytes, false),
+            Self::Utf16le => utf16le_text(rt, bytes),
+            Self::Latin1 => string::from_latin1(rt, bytes),
+            Self::Ascii if bytes.is_ascii() => string::from_latin1(rt, bytes),
+            Self::Ascii => {
+                let masked: Vec<u8> = bytes.iter().map(|&byte| byte & 0x7F).collect();
+                string::from_latin1(rt, &masked)
+            }
+            Self::Hex => lower_hex(rt, bytes),
+            Self::Base64 => base64_string(rt, bytes, false, true),
+            Self::Base64url => base64_string(rt, bytes, true, false),
+        }
+    }
+}
+
+/// Node's `base64ByteLength` of UTF-16 `units` units ending in `last` and `before_last`.
+fn base64_length(mut units: usize, last: Option<u16>, before_last: Option<u16>) -> usize {
+    if last == Some(u16::from(b'=')) {
+        units -= 1;
+        if units > 1 && before_last == Some(u16::from(b'=')) {
+            units -= 1;
+        }
+    }
+    (units * 3) >> 2
+}
+
+/// `node:buffer`'s `FastBuffer` class (every `Buffer`'s), or `None` before it is defined.
+pub(super) fn fast_buffer_class(rt: &mut Rt) -> Option<Gc<objects::typeobj::Type>> {
+    super::type_rt(rt, &super::NODE_BUFFER)
+        .filter(|class| class.base.get() == super::type_rt(rt, &super::JS_TYPED_ARRAY_KINDS[ElemKind::U8 as usize]))
+}
+
+/// An exact `Buffer` holding `bytes` in storage of its own (inline when short), as node's
+/// native code makes one (a digest, random bytes; never from the pool), or `None` before
+/// `node:buffer` defined the class.
+///
+/// # Errors
+/// Allocation failures.
+pub fn node_buffer_from_vec(rt: &mut Rt, bytes: Vec<u8>) -> PyResult<Option<Value>> {
+    let Some(class) = fast_buffer_class(rt) else { return Ok(None) };
+    uint8_of_class(rt, class, bytes).map(Some)
+}
+
+/// A Number argument, or `None` when absent (`undefined`); the outer `None` for any other
+/// value, which only the general path converts.
+fn number_or_absent(value: Value) -> Option<Option<f64>> {
+    if value.is_undefined() {
+        Some(None)
+    } else if value.is_int() {
+        Some(Some(value.as_int() as f64))
+    } else if value.is_float() {
+        Some(Some(value.as_f64()))
+    } else {
+        None
+    }
+}
+
+/// `bufferToString(buf, encoding, start, end)`: Node's `Buffer.prototype.toString` for a
+/// `Uint8Array` receiver, `undefined` or a known encoding name and Number (or absent)
+/// bounds; `undefined` otherwise. Bounds follow Node: `start <= 0` is 0, `start >= length`
+/// is empty, else truncated (NaN 0); `end` absent or past the length is the length.
+pub(super) fn buffer_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let source = arg(args, 0);
+    let encoding = match Gc::<Str>::exact(arg(args, 1)) {
+        Some(name) => NodeEncoding::of(name),
+        None => arg(args, 1).is_undefined().then_some(NodeEncoding::Utf8),
+    };
+    let (Some(encoding), Some(start), Some(end)) =
+        (encoding, number_or_absent(arg(args, 2)), number_or_absent(arg(args, 3)))
+    else {
+        return Ok(Value::UNDEFINED);
+    };
+    let Some(array) = typed_array(&source).filter(|array| array.kind() == ElemKind::U8) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let length = array.length() as f64;
+    let truncated = |number: f64| if number.is_nan() { 0.0 } else { number.trunc() };
+    let start = match start {
+        Some(start) if start <= 0.0 => 0.0,
+        Some(start) if start >= length => return string::from_latin1(rt, b""),
+        Some(start) => truncated(start),
+        None => 0.0,
+    };
+    let end = match end {
+        Some(end) if end > length => length,
+        Some(end) => truncated(end),
+        None => length,
+    };
+    if end <= start {
+        return string::from_latin1(rt, b"");
+    }
+    with_source(rt, source, |rt, bytes| {
+        let end = (end as usize).min(bytes.len());
+        encoding.decode(rt, &bytes[(start as usize).min(end)..end])
+    })
+}
+
+/// `bufferFromString(text, encoding)`: Node's `Buffer.from(text, encoding)`, an exact
+/// `Buffer`; an `encoding` that is no string or is empty means UTF-8. `undefined` for an
+/// unknown encoding or before the class exists.
+pub(super) fn buffer_from_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let text = text_arg(rt, args, 0)?;
+    let encoding = match Gc::<Str>::exact(arg(args, 1)).filter(|name| string::len(*name) != 0) {
+        Some(name) => match NodeEncoding::of(name) {
+            Some(encoding) => encoding,
+            None => return Ok(Value::UNDEFINED),
+        },
+        None => NodeEncoding::Utf8,
+    };
+    let units = string::utf16_len(text);
+    if units == 0 {
+        // Node's `new FastBuffer()`, of its own.
+        return Ok(node_buffer_filled(rt, 0, None, |_| {})?.unwrap_or(Value::UNDEFINED));
+    }
+    let Some(threshold) = super::node_pool::threshold(rt)? else { return Ok(Value::UNDEFINED) };
+    // Node's `fromStringFast`: pooled while both the string's length and the room it reserves
+    // stay under the threshold. The room is 4 bytes a unit, or the encoding's `byteLength`
+    // (which bounds what is written) once that estimate reaches the threshold.
+    let reserve = if units < threshold {
+        let estimate = units.saturating_mul(4);
+        Some(if estimate < threshold { estimate } else { encoding.byte_length(text) }).filter(|&room| room < threshold)
+    } else {
+        None
+    };
+    if let Some(length) = encoding.fixed_length(text) {
+        // Written straight into the buffer's storage.
+        let made = node_buffer_filled(rt, length, reserve, |out| encoding.encode_fixed(text, out))?;
+        return Ok(made.unwrap_or(Value::UNDEFINED));
+    }
+    let bytes = encoding.encode(rt, text)?;
+    let made = match reserve {
+        Some(room) => {
+            let length = bytes.len().min(room);
+            node_buffer_filled(rt, length, Some(room), |out| out.copy_from_slice(&bytes[..length]))?
+        }
+        // Node's `createFromString`: a buffer of the encoding's `byteLength`, viewed over the
+        // bytes actually written when they are fewer.
+        None => node_buffer_sized(rt, encoding.byte_length(text), &bytes)?,
+    };
+    Ok(made.unwrap_or(Value::UNDEFINED))
+}
+
+/// `bufferFromExport(value)`: a `Buffer` copying the bytes of a C-contiguous Python buffer
+/// exporter (`bytes`, `bytearray`, a `memoryview`), which `Buffer.from` takes as the byte
+/// sequence it is; from the pool when short, as node's `fromArrayLike` copies. `undefined`
+/// for JS values and other Python objects.
+///
+/// # Errors
+/// A `BufferError` for a non-contiguous export; what reading `Buffer.poolSize` throws.
+fn buffer_from_export(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = arg(args, 0);
+    if js_bytes(&value).is_some() || rt.type_of(value).buffer_ops().is_none() {
+        return Ok(Value::UNDEFINED);
+    }
+    let bytes = with_source(rt, value, |_, bytes| Ok(bytes.to_vec()))?;
+    let length = bytes.len();
+    let pool = match super::node_pool::threshold(rt)? {
+        Some(threshold) if length != 0 && length < threshold => Some(length),
+        _ => None,
+    };
+    Ok(node_buffer_filled(rt, length, pool, |out| out.copy_from_slice(&bytes))?.unwrap_or(Value::UNDEFINED))
+}
+
+/// A `node:buffer` `Buffer` (a `FastBuffer`) of `length` bytes, which `fill` writes: sliced
+/// from the pool with room for `pool` bytes when given ([`super::node_pool::pooled_plan`]),
+/// else in storage of its own (inline when short). `None` before `node:buffer` is loaded or
+/// when the allocator refuses the bytes (the general path reports that).
+///
+/// # Errors
+/// What reading `Buffer.poolSize` throws; allocation failures of the view.
+pub(super) fn node_buffer_filled(
+    rt: &mut Rt,
+    length: usize,
+    pool: Option<usize>,
+    fill: impl FnOnce(&mut [u8]),
+) -> PyResult<Option<Value>> {
+    let Some(class) = fast_buffer_class(rt) else { return Ok(None) };
+    let mut fill = Some(fill);
+    if let Some(room) = pool
+        && let Some(plan) =
+            super::node_pool::pooled_plan(rt, length, room, 1, |out| (fill.take().expect("one fill"))(out))?
+    {
+        return alloc_typed_array(rt, class, ElemKind::U8, plan).map(Some);
+    }
+    let fill = fill.expect("an unused fill");
+    alloc_u8_filled(rt, class, length, fill)
+}
+
+/// A `node:buffer` `Buffer` over the first `capacity` (or fewer) of `bytes`, in an
+/// `ArrayBuffer` of its own of `capacity` bytes: node's `createFromString`, whose buffer has
+/// the encoding's `byteLength` even where decoding wrote fewer bytes. `None` before
+/// `node:buffer` is loaded or when the allocator refuses the bytes.
+///
+/// # Errors
+/// Allocation failures of the view.
+fn node_buffer_sized(rt: &mut Rt, capacity: usize, bytes: &[u8]) -> PyResult<Option<Value>> {
+    let length = bytes.len().min(capacity);
+    if length == capacity {
+        return node_buffer_filled(rt, length, None, |out| out.copy_from_slice(&bytes[..length]));
+    }
+    let Some(class) = fast_buffer_class(rt) else { return Ok(None) };
+    let Some((buffer, cell)) = super::try_owned_buffer(rt, false, capacity, None)? else { return Ok(None) };
+    // SAFETY: the fresh buffer's cell holds `capacity >= length` writable bytes no view lends.
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), cell.data(), length) };
+    let plan = ViewPlan {
+        buffer,
+        cell,
+        byte_offset: 0,
+        length: Some(length),
+        readonly: false,
+    };
+    alloc_typed_array(rt, class, ElemKind::U8, plan).map(Some)
+}
+
+/// `TextDecoder` modes for [`decode_whole`]: the encoding in the low two bits, then flags.
+const DECODE_UTF8: i64 = 0;
+const DECODE_UTF16LE: i64 = 1;
+const DECODE_WINDOWS_1252: i64 = 3;
+const DECODE_FATAL: i64 = 4;
+const DECODE_IGNORE_BOM: i64 = 8;
+
+/// `decodeWhole(input, mode)`: a whole, non-streaming `TextDecoder.decode` of an
+/// `ArrayBuffer`, `SharedArrayBuffer` or view in any `mode`, with a leading BOM stripped
+/// unless the mode ignores it (windows-1252 has none). Malformed input decodes to U+FFFD;
+/// under `fatal` it answers `undefined`, as for other inputs, and the caller raises.
+fn decode_whole(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let input = arg(args, 0);
+    let mode = arg(args, 1);
+    if !mode.is_int() {
+        return Ok(Value::UNDEFINED);
+    }
+    let mode = mode.as_int();
+    let encoding = mode & 3;
+    let Some(span) = js_bytes(&input) else { return Ok(Value::UNDEFINED) };
+    let Some((cell, data, length, _)) = span else { return string::from_latin1(rt, b"") };
+    // SAFETY: the span is live; `input` (a rooted argument) and `cell` keep it alive, and
+    // nothing below runs guest code or writes buffer storage.
+    let mut bytes = unsafe { slice::from_raw_parts(data, length) };
+    let result = if encoding == DECODE_WINDOWS_1252 {
+        windows1252_text(rt, bytes)
+    } else if encoding != DECODE_UTF8 {
+        let mut units = utf16_units_of(bytes, encoding == DECODE_UTF16LE);
+        let odd = bytes.len() % 2 == 1;
+        if (replace_lone_surrogates(&mut units) || odd) && mode & DECODE_FATAL != 0 {
+            return Ok(Value::UNDEFINED);
+        }
+        if odd {
+            units.push(0xFFFD);
+        }
+        let start = usize::from(mode & DECODE_IGNORE_BOM == 0 && units.first() == Some(&0xFEFF));
+        from_utf16(rt, &units[start..])
+    } else {
+        if mode & DECODE_IGNORE_BOM == 0 && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            bytes = &bytes[3..];
+        }
+        if bytes.is_ascii() {
+            // SAFETY: all bytes are ASCII.
+            unsafe { string::from_ascii_unchecked(rt, bytes) }
+        } else {
+            match string::decode_utf8(rt, bytes, false)? {
+                Some((text, _)) => Ok(text),
+                None if mode & DECODE_FATAL != 0 => Ok(Value::UNDEFINED),
+                None => string::from_str(rt, &String::from_utf8_lossy(bytes)),
+            }
         }
     };
-    uint8_from_vec(rt, bytes)
+    drop(cell);
+    result
 }
 
 fn decode_source(rt: &mut Rt, args: &[Value], format: ByteDecode, flags: i64) -> PyResult<Value> {
@@ -1292,12 +1894,26 @@ fn hex_decode(input: &[u32], max: usize) -> Decoded {
 
 /// `{ read, written }`.
 fn read_written(rt: &mut Rt, read: usize, written: usize) -> PyResult<Value> {
-    let result = dict::new(rt)?;
-    let target = Gc::<Dict>::exact(result).expect("fresh dict");
-    put(rt, target, "read", int_value(read as i64))?;
-    put(rt, target, "written", int_value(written as i64))?;
-    Ok(result)
+    let values = [int_value(read as i64), int_value(written as i64)];
+    // The common result: the template exists and the heap grants the object without
+    // collecting (the values are numbers), so nothing needs rooting.
+    if let Some(template) = Gc::<dict::FrozenDict>::downcast(crate::js_runtime::state_rt(rt, &READ_WRITTEN_TEMPLATE))
+        && let Some(result) = dict::try_literal_pair(rt, template, values)
+    {
+        return Ok(result);
+    }
+    let mut template = crate::js_runtime::state_rt(rt, &READ_WRITTEN_TEMPLATE);
+    if template.is_unbound() {
+        let keys = [name(rt, "read")?, name(rt, "written")?];
+        template = dict::literal_template(rt, keys.into_iter())?;
+        crate::js_runtime::vm_of(rt).set_state(&READ_WRITTEN_TEMPLATE, template);
+    }
+    let template = Gc::<dict::FrozenDict>::downcast(template).expect("read/written template");
+    dict::from_literal_template(rt, template, &values)
 }
+
+/// The frozen keys of every native `{ read, written }` result in this interpreter.
+static READ_WRITTEN_TEMPLATE: crate::registry::StateKey = crate::registry::StateKey::new("js.encodeInto.template");
 
 /// Writes decoded bytes into the receiver's live span (refusing a detached one), then raises
 /// the `SyntaxError` of a failed decode or returns `{ read, written }`.

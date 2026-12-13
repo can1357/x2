@@ -19,7 +19,7 @@
 use core::hint::{cold_path, likely};
 
 use abi::{Ctl, Ins, Kind, Op, St, Thread, Value};
-use objects::attrs::{LoadPlan, MethodPlan, ShadowCheck, StorePlan};
+use objects::attrs::{ClassCall, LoadPlan, MethodPlan, ShadowCheck, StorePlan};
 use objects::dict;
 use objects::instance::Instance;
 use objects::string::Str;
@@ -43,6 +43,15 @@ const WRAPPED_STATIC: u32 = 1;
 /// `aux_version` of a `LOAD_METHOD_FUNC` plan whose cached value is an exact `classmethod`:
 /// its callable with the receiver's type as the first argument.
 const WRAPPED_CLASS: u32 = 2;
+/// `aux_version` flag of a `LOAD_METHOD_FUNC` plan whose receiver is a class (`cls.name(…)`,
+/// [`attrs::MethodPlan::OnClass`]): `type_version` guards the metaclass, `index` holds the
+/// class's own version, and the low bits say how the call takes the cached value: 0 as is
+/// with `NO_SELF`, [`WRAPPED_STATIC`] / [`WRAPPED_CLASS`] the wrapper's callable with
+/// `NO_SELF` / the class, [`CLASS_DESCRIPTOR`] the value with the class.
+const ON_CLASS: u32 = 1 << 31;
+/// The low bits of an [`ON_CLASS`] plan whose cached value is a builtin
+/// `classmethod_descriptor`, called with the class first.
+const CLASS_DESCRIPTOR: u32 = 3;
 
 /// `aux_version` of a field plan (`LOAD_ATTR_SLOT`, `STORE_ATTR_SLOT`, their polymorphic
 /// entries) whose receivers have the `Instance` storage family: the type-version guard then
@@ -469,6 +478,12 @@ unsafe fn store_namespace(
 pub unsafe fn LOAD_METHOD_FUNC(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: verified source/site; no output precedes the complete guard.
     let (object, site) = unsafe { (st.r(o.b()), attr_site(st, o.c())) };
+    // SAFETY: live record, read by value.
+    let wrapped = unsafe { (*site).aux_version };
+    if wrapped & ON_CLASS != 0 {
+        // SAFETY: as above.
+        return unsafe { load_method_on_class(st, o, object, site, wrapped & !ON_CLASS) };
+    }
     // SAFETY: the live record belongs to the running code and the thread is linked.
     let (version, shadow) = unsafe { ((*site).type_version, shadow((*site).index)) };
     let th = st.th;
@@ -484,8 +499,6 @@ pub unsafe fn LOAD_METHOD_FUNC(st: &mut St, o: impl Operands) -> Ctl {
     if let Some(ty) = receiver_type
         && method_shadow_leaf(runtime, object, shadow, o.fast()) == Some(true)
     {
-        // SAFETY: live record, read by value.
-        let wrapped = unsafe { (*site).aux_version };
         if wrapped == 0 {
             // SAFETY: the function is traced by the code, and A/A+2 are verified outputs.
             unsafe {
@@ -536,6 +549,58 @@ pub unsafe fn LOAD_METHOD_FUNC(st: &mut St, o: impl Operands) -> Ctl {
         }
         return Ctl::Next;
     }
+    // SAFETY: same verified instruction and record; canonical fallback keeps H1/H2/F6.
+    unsafe {
+        quicken::miss(st.th, o.start(), &raw mut (*site).state);
+        LOAD_METHOD(st, o)
+    }
+}
+
+/// The [`ON_CLASS`] form of `LOAD_METHOD_FUNC` (`cls.name(…)`), with the plan's low bits
+/// `call`: the metaclass and class version guards, then the callable and `NO_SELF` or the
+/// class, as calling what `cls.name` would return does, without making it (a bound class
+/// method for a builtin `classmethod_descriptor` or a `classmethod`).
+/// # Safety
+/// Handler-body contract, including the three-slot F6 window (A+1 remains untouched); `site`
+/// is the instruction's live record.
+#[inline(always)]
+unsafe fn load_method_on_class(
+    st: &mut St,
+    o: impl Operands,
+    object: Value,
+    site: *mut AttrCache,
+    call: u32,
+) -> Ctl {
+    // SAFETY: live record, read by value.
+    let (version, class_version, cached) =
+        unsafe { ((*site).type_version, (*site).index, (*site).cached) };
+    // SAFETY: the running thread owns the object and its type.
+    let hit = unsafe { Rt::type_of_thread(st.th, object) }.version.get() == version
+        && Gc::<Type>::downcast(object).is_some_and(|class| class.version.get() == class_version);
+    let staged = if !hit {
+        None
+    } else if call == 0 {
+        Some((cached, Value::NO_SELF))
+    } else if call == CLASS_DESCRIPTOR {
+        Some((cached, object))
+    } else {
+        // SAFETY: the guarded plan holds an exact staticmethod/classmethod instance and both
+        // builtin wrapper layouts have the callable field.
+        let callable = unsafe { instance::field_unchecked(cached, descr::WRAPPED_CALLABLE_FIELD) };
+        // An uninitialised wrapper raises at the load: the generic lookup.
+        (!callable.is_unbound())
+            .then_some((callable, if call == WRAPPED_CLASS { object } else { Value::NO_SELF }))
+    };
+    if let Some((callable, receiver)) = staged {
+        // SAFETY: A and A+2 are verified outputs, written after every guard; the cached value
+        // is traced by the code and a wrapper's callable by the wrapper.
+        unsafe {
+            st.w(o.a(), callable);
+            st.w(o.a() + 2, receiver);
+        }
+        return Ctl::Next;
+    }
+    generic!(st, o);
     // SAFETY: same verified instruction and record; canonical fallback keeps H1/H2/F6.
     unsafe {
         quicken::miss(st.th, o.start(), &raw mut (*site).state);
@@ -914,6 +979,24 @@ fn method_plan(rt: &mut Rt, object: Value, name: Value) -> objects::PyResult<Opt
                 value: function,
             })
         }
+        MethodPlan::OnClass {
+            type_version,
+            class_version,
+            value,
+            call,
+        } => versioned(class_version).then(|| Plan {
+            form: Op::LOAD_METHOD_FUNC,
+            version: type_version,
+            index: class_version,
+            auxiliary: ON_CLASS
+                | match call {
+                    ClassCall::Unbound => 0,
+                    ClassCall::StaticWrapper => WRAPPED_STATIC,
+                    ClassCall::ClassWrapper => WRAPPED_CLASS,
+                    ClassCall::ClassDescriptor => CLASS_DESCRIPTOR,
+                },
+            value,
+        }),
         MethodPlan::Method { .. } | MethodPlan::Generic => {
             attrs::probe_wrapped_method(rt, object, name)
                 .filter(|wrapped| {

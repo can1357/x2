@@ -8,7 +8,7 @@
 
 import * as codec from "internal:buffer";
 import { codedError, invalidArgType } from "internal:errors";
-import { ObjectHasOwn, StringPrototypeReplace, StringPrototypeToLowerCase } from "internal:primordials";
+import { ObjectDefineProperty, ObjectHasOwn, StringPrototypeReplace, StringPrototypeToLowerCase } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -78,22 +78,29 @@ export class TextEncoder {
 		return "utf-8";
 	}
 
-	encode(input?: unknown): Uint8Array {
-		const text = typeof input === "string" ? input : input === undefined ? "" : `${input}`;
-		return codec.encodeUtf8(text);
-	}
+	/** `encode(input = "")`: the native `textEncode`, installed below. */
+	declare encode: (input?: unknown) => Uint8Array;
 
 	encodeInto(source: string, destination: Uint8Array): { read: number; written: number } {
+		const counts = codec.encodeInto(source, destination);
+		if (counts !== undefined) return counts;
 		const text = typeof source === "string" ? source : `${source}`;
 		if (!ArrayBuffer.isView(destination)) throw new TypeError("Expected Uint8Array");
-		const counts = codec.encodeUtf8Into(text, destination, 0);
-		return { read: counts[0], written: counts[1] };
+		const pair = codec.encodeUtf8Into(text, destination, 0);
+		return { read: pair[0], written: pair[1] };
 	}
 
 	get [Symbol.toStringTag](): string {
 		return "TextEncoder";
 	}
 }
+
+ObjectDefineProperty(TextEncoder.prototype, "encode", {
+	value: codec.textEncode,
+	writable: true,
+	enumerable: true,
+	configurable: true,
+});
 
 export class TextDecoder {
 	#encoding: Encoding;
@@ -103,6 +110,9 @@ export class TextDecoder {
 	#pending: Uint8Array | null = null;
 	/** Whether output was produced since the stream started (the BOM is only stripped before). */
 	#started = false;
+	/** The `decodeWhole` mode: encoding (0 UTF-8, 1 UTF-16LE, 2 UTF-16BE, 3 windows-1252),
+	 * then 4 for `fatal` and 8 for `ignoreBOM`. */
+	#mode: number;
 
 	constructor(label: unknown = "utf-8", options: { fatal?: boolean; ignoreBOM?: boolean } = {}) {
 		const name = StringPrototypeToLowerCase(StringPrototypeReplace(String(label), /^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, ""));
@@ -113,6 +123,8 @@ export class TextDecoder {
 		this.#encoding = encoding;
 		this.#fatal = Boolean(options?.fatal);
 		this.#ignoreBOM = Boolean(options?.ignoreBOM);
+		const kind = encoding === "utf-8" ? 0 : encoding === "utf-16le" ? 1 : encoding === "utf-16be" ? 2 : 3;
+		this.#mode = kind | (this.#fatal ? 4 : 0) | (this.#ignoreBOM ? 8 : 0);
 	}
 
 	get encoding(): string {
@@ -128,6 +140,12 @@ export class TextDecoder {
 	}
 
 	decode(input: unknown = undefined, options?: { stream?: boolean }): string {
+		// A whole decode outside a stream, in one native call when the input is a buffer
+		// source and nothing needs raising.
+		if (options === undefined && this.#pending === null && !this.#started) {
+			const whole = codec.decodeWhole(input, this.#mode);
+			if (whole !== undefined) return whole;
+		}
 		const source = ArrayBuffer.isView(input) || input instanceof ArrayBuffer || input instanceof SharedArrayBuffer;
 		if (input !== undefined && !source) {
 			throw invalidArgType("input", ["an instance of ArrayBuffer", "an instance of ArrayBufferView"], input);
