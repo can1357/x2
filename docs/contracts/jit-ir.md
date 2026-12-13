@@ -1720,7 +1720,7 @@ to directly follow the paired operation it names.
 
 ### 5.13 Late typed-array map & bounded SLP vectorization (`opt::vector`)
 
-Opt-in (`X2_JIT_VEC`, default off) on AArch64 and x86-64 root loop traces (`AnchorKind::Loop`, no parent,
+Enabled by default (`X2_JIT_VEC`, disable with `X2_JIT_VEC=0` or `-vec`) on AArch64 and x86-64 root loop traces (`AnchorKind::Loop`, no parent,
 `Link::Loop`, not a replacement). No new IR opcode or snapshot format is added: `opt::vector::plan_map`
 inspects the final scalar IR read-only at `asm::assemble` before register allocation.
 
@@ -1768,9 +1768,9 @@ When `plan_map` declines a root loop trace, `opt::vector::slp::plan_slp` attempt
 4-lane 32-bit Superword-Level Parallelism (`slp4`) over maximal guard-free, call-free,
 barrier-free regions inside `(LOOP .. POLL)`:
 - Seeding collects up to 3 contiguous 4-lane 32-bit `XSTORE` bundles (`StoreOut`) sharing a
-  normalized `(view, first, base)` address key with offsets `c, c+1, c+2, c+3` (preserving exact
-  original `store_order` for fallback), and/or up to 2 four-lane `PHI`-carried word-op bundles
-  (`ScalarOut`).
+  normalized `(view, first, base)` address key with offsets `c, c+1, c+2, c+3` (recording a
+  unified cross-output program-order `store_schedule` for fallback), and/or up to 2 four-lane
+  `PHI`-carried word-op bundles (`ScalarOut`).
 - Recursive DAG growth (`<= 48` nodes, `<= 112` scalar ALU ops per packet) matches isomorphic
   4-lane 32-bit word ops (`ADD/SUB/MUL/BAND/BOR/BXOR/BNOT/NEG`, immediate `BSHL`, `BSAR` under
   `WordDemand::is_i32`, `BSHR` under `WordDemand::is_u32`) with commutative operand alignment,
@@ -1786,7 +1786,7 @@ barrier-free regions inside `(LOOP .. POLL)`:
   grouped per-view private-backing + shared `(len - 4)` + per-stream 16-byte range checks
   and runtime 16-byte store-pair disjointness / read-vs-write disjoint-or-identical span checks;
   any violation branches before any store to an inline fallback executing scalar loads, SIMD ALU,
-  and exact original `store_order` scalar stores before rejoining `done`.
+  and exact cross-output program-order `store_schedule` scalar stores before rejoining `done`.
 
 ## 6. Helper calls (`ir::CallInfo`)
 

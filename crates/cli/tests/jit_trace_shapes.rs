@@ -20,6 +20,7 @@ fn run_env(flags: &[&str], envs: &[(&str, &str)], program: &str) -> (String, Str
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_x2"));
     cmd.args(flags)
         .arg(program)
+        .env_remove("X2_JIT_VEC")
         .env("PYTHONHASHSEED", "0")
         .env("X2_JIT_VERIFY", "1");
     for &(k, v) in envs {
@@ -1702,17 +1703,13 @@ fn javascript_vector_map_emits_simd_and_matches_scalar_across_tiers() {
         }
     }
 
-    // Inspect assembly listings with knob off (negative control) vs knob on (positive hit).
+    // Inspect assembly listings with knob explicitly off (negative control) vs default on.
     let (asm_off, _) = run_env(
         &["--jit=on", "--baseline=off", "--jit-dump=asm"],
         &[("X2_JIT_VEC", "0")],
         program,
     );
-    let (asm_on, _) = run_env(
-        &["--jit=on", "--baseline=off", "--jit-dump=asm"],
-        &[("X2_JIT_VEC", "1")],
-        program,
-    );
+    let (asm_on, _) = run(&["--jit=on", "--baseline=off", "--jit-dump=asm"], program);
 
     for name in ["square", "affine", "affineLen", "scale", "chain4"] {
         let off = trace_listing_for(&asm_off, name)

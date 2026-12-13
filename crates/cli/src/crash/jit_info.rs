@@ -76,7 +76,7 @@ fn options(options: &Options, w: &mut Writer) {
         (knobs.noinline, "X2_JIT_NOINLINE"),
         (knobs.nosink, "X2_JIT_NOSINK"),
         (knobs.nopair, "X2_JIT_NOPAIR"),
-        (knobs.vec, "X2_JIT_VEC"),
+        (!knobs.vec, "X2_JIT_VEC=0"),
         (knobs.noelide, "X2_JIT_NOELIDE"),
         (knobs.nostitch, "X2_JIT_NOSTITCH"),
         (knobs.nodirect, "X2_JIT_NODIRECT"),

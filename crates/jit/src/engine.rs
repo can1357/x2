@@ -192,8 +192,9 @@ impl Options {
 }
 
 /// Triage switches that turn pieces of the JIT off, read once from the environment when the
-/// engine starts (set to anything but empty or `0`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+/// engine starts (set to anything but empty or `0`; `X2_JIT_VEC` defaults on and turns off on `0`
+/// or empty).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Knobs {
     /// `X2_JIT_NOSIDE`: no side traces.
     pub noside: bool,
@@ -213,7 +214,8 @@ pub struct Knobs {
     pub nosink: bool,
     /// `X2_JIT_NOPAIR`: square roots and divisions are not packed in pairs.
     pub nopair: bool,
-    /// `X2_JIT_VEC`: opt-in AArch64 NEON loop vectorization for private Float64Array maps.
+    /// `X2_JIT_VEC`: AArch64 NEON / x86-64 SSE2 loop and bounded SLP vectorization
+    /// (default on; set `X2_JIT_VEC=0` or `-vec` to disable).
     pub vec: bool,
     /// `X2_JIT_NOELIDE`: the recorder elides no raises (exceptions caught in the trace).
     pub noelide: bool,
@@ -257,11 +259,46 @@ pub struct Knobs {
     pub verify: bool,
 }
 
+impl Default for Knobs {
+    fn default() -> Self {
+        Self {
+            noside: false,
+            noentry: false,
+            nofast: false,
+            noframeside: false,
+            nosunkside: false,
+            nonest: false,
+            noinline: false,
+            nosink: false,
+            nopair: false,
+            vec: true,
+            noelide: false,
+            nostitch: false,
+            nodirect: false,
+            noreclink: false,
+            nodeps: false,
+            tracemax: None,
+            skiptrace: None,
+            sidemax: None,
+            fastmax: None,
+            ir_picos: None,
+            callgmax: None,
+            short_nanos: None,
+            stress_seed: None,
+            trip_window: None,
+            verify: false,
+        }
+    }
+}
+
 impl Knobs {
     /// The switches the environment sets.
     pub fn from_env() -> Self {
         let on = |name: &str| {
             std::env::var_os(name).is_some_and(|value| !value.is_empty() && value != "0")
+        };
+        let default_on = |name: &str| {
+            std::env::var_os(name).is_none_or(|value| !value.is_empty() && value != "0")
         };
         let number = |name: &str| {
             std::env::var(name)
@@ -278,7 +315,7 @@ impl Knobs {
             noinline: on("X2_JIT_NOINLINE"),
             nosink: on("X2_JIT_NOSINK"),
             nopair: on("X2_JIT_NOPAIR"),
-            vec: on("X2_JIT_VEC"),
+            vec: default_on("X2_JIT_VEC"),
             noelide: on("X2_JIT_NOELIDE"),
             nostitch: on("X2_JIT_NOSTITCH"),
             nodirect: on("X2_JIT_NODIRECT"),
