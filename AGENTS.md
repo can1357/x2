@@ -150,7 +150,7 @@ for a repeating machine-code lap, which can span several source-level iterations
 builds with `--x2`. For sampled hot instructions instead, use the samply report's `native` section.
 
 Kinds combine: `--jit-dump=asm,bc,ir,trace`. The trace stream stays on stderr because
-`corpus/tools/jitfuzz.py`, `xtask` gates and the `jit_*` CLI tests parse it; never move it.
+`cargo x jitfuzz --coverage`, `xtask` gates and the `jit_*` CLI tests parse it; never move it.
 
 ```sh
 target/release/x2 --jit=on --jit-dump=asm,bc bench/str_concat.py > listing.txt

@@ -1,7 +1,7 @@
 //! `cargo x <command>`: x2's workspace automation.
 //!
-//! Commands that run the interpreter build `x2` first, then delegate to the Python tools in
-//! `corpus/tools/`, which run under the pinned oracle named by `corpus/ORACLE`.
+//! Commands that run the interpreter build `x2` first. The Python tools in `corpus/tools/`
+//! run under the pinned oracle named by `corpus/ORACLE`.
 
 mod asm;
 #[path = "../../crates/vm/bootstrap_digest.rs"]
@@ -10,6 +10,7 @@ mod capi;
 mod dist;
 mod fuzz;
 mod gate;
+mod jitfuzz;
 mod pgo;
 mod process;
 mod vectors;
@@ -46,6 +47,7 @@ const USAGE: &str = "usage: cargo x <command> [args]
   capi-test [name ...] [flags]    C API test extensions: x2 vs oracle (--mode=M --gc-stress --gc-verify --driver D --keep-going)
   capi-sync [--check|--record|--force]  rebuild/check capi/include from the oracle + capi/PATCHES, regenerate C API export lists
   fuzz [flags]                    differential random programs; --count N --seed S --level 1-6
+  jitfuzz [flags]                 Python and TypeScript miscompile search; --list --family NAME --exhaustive --coverage
   bench [kernel ...] [flags]      check and measure bench/ kernels (instructions by default); appends to bench/history.jsonl
   micro [name|path ...] [flags]   live table of x2 against the oracle on bench/micro/ snippets (or any
                                   programs) by instructions retired (or --metric=cpu|wall); records nothing
@@ -87,6 +89,7 @@ fn dispatch(args: &[String]) -> Result<(), Failure> {
     match command.as_str() {
         "gate" => gate::run_command(rest),
         "fuzz" => fuzz::run_command(rest),
+        "jitfuzz" => jitfuzz::run_command(rest),
         "corpus" => interpreter_tool("run.py", rest),
         "t0" => interpreter_tool("t0.py", rest),
         "bench" => interpreter_tool("bench.py", rest),

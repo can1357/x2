@@ -78,8 +78,8 @@ API are described in [`docs/contracts/jit.md`](docs/contracts/jit.md) and
 
 ## Testing and benchmarks
 
-Everything is judged against CPython 3.15.2; expected outputs come from it and are never edited
-by hand. `cargo x` runs the tooling:
+Python corpus expectations come from CPython 3.15.2 and are never edited by hand.
+`cargo x` runs the tooling:
 
 | Command | What it does |
 |---|---|
@@ -89,7 +89,8 @@ by hand. `cargo x` runs the tooling:
 | `cargo x bun-compat` | Bun's and Node's tests per namespace |
 | `cargo x capi-test` | C API test extensions against the oracle |
 | `cargo x bench`, `cargo x micro` | kernels and micro benchmarks against the oracle |
-| `cargo x fuzz` | differential random programs |
+| `cargo x fuzz` | differential random Python programs |
+| `cargo x jitfuzz` | batched Python and TypeScript miscompile search; `--exhaustive` checks every family and loop form for native entry |
 | `cargo x status` | the latest pass counts and benchmark line |
 
 See [`corpus/README.md`](corpus/README.md) and [`bench/README.md`](bench/README.md).

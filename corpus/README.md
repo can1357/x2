@@ -252,103 +252,74 @@ set by default), split into batches that fit the OS argument limit; batches are 
 `--min-mibs=X` fails below X (`cargo x gate 1` uses 20), and also fails when nothing outside `corpus/t0/`
 was compared. `--files PATH…` restricts the file set. The last line is `t0-summary <json>`.
 
-## JIT differential fuzz
+## Batched miscompile search
 
 ```sh
-python3 corpus/tools/jitfuzz.py --count 10000 --seed 1           # newest target/x2-wN
-python3 corpus/tools/jitfuzz.py --count 3000 --seed 2 --x64      # newest x2-wN-x64, Rosetta
-python3 corpus/tools/jitfuzz.py --remote --count 3000 --seed 3
-                                                                 # the Linux build box (native x86-64 JIT)
-python3 corpus/tools/jitfuzz.py --gen 1234                       # print the program of one seed
-python3 corpus/tools/jitfuzz.py --triage <id>                    # bisect builds and JIT knobs
-python3 corpus/tools/jitfuzz.py --retest --x2 target/x2-w7     # which saved findings are fixed
+cargo x jitfuzz --x2 target/release/x2 --seed 0 --count 1024
+cargo x jitfuzz --list
+cargo x jitfuzz --x2 target/release/x2 --exhaustive
+cargo x jitfuzz --exhaustive --mode oracle
+cargo x jitfuzz --family generators --mode jit --coverage --count 120
+cargo x jitfuzz --family async --mode stress --count 12
+cargo x jitfuzz --mode oracle --count 256
+cargo x jitfuzz --lang py --family delegate --gen 42
 ```
 
-`tools/jitfuzz.py` generates small deterministic programs (under 0.3 s on the oracle, typically
-15 ms) aimed at the tracing JIT. Each is a few shapes: arithmetic crossing 2**46, 2**63 and big
-ints; nested loops; containers; str iteration and its exhaustion; f-strings with format specs;
-polymorphic call sites over 2–4 receiver classes (`__slots__`, properties, dunders, `super`); calls
-with keywords, defaults and stars; closures; recursion; generator pipelines, `yield from`, `send`,
-`throw` and early `break`; exceptions raised through frames, with `finally` and re-raise; globals,
-builtins, classes and dicts mutated inside a loop; type-unstable variables; deletion; `match`;
-recursion through `yield from` and generator expressions consumed by builtins; coroutines, async
-generators, `async for`/`async with` driven by a hand-written `send` loop; sums crossing 2**46
-and 2**63; two to four threads running hot loops, each writing only its own result slot;
-`with` blocks that suppress exceptions; instances whose attribute sets change in a loop;
-allocations that escape only on some exits; hot loops calling methods that run their own loops
-over linked objects (deltablue's shape); range and attribute-store loops that are left early, by a
-raise, or resumed after an exception, with the loop variable, iterator and attributes read
-afterwards (deferred stores); `warnings.warn` under filters switched mid-loop; `ast.NodeVisitor`
-walks over real stdlib sources and a self-contained visitor clone (a generator created and run
-inline per node); recursion close to the recursion limit followed by a hot loop; async generators
-(`asend`, `athrow`, `aclose`, `anext` with a default, async comprehensions) and awaits of completed,
-failed and cancelled futures in hot loops, under a real event loop and without one; `sorted`,
-`min`, `max`, `sum`, `any`, `all`, `set`, `dict`, `tuple`, `next` over generator expressions and
-nested `join(<genexpr>)`; float `**`, `pow` and `math.pow` with constant exponents over negative
-bases, NaN, infinities, overflow and `0 ** -1`, and `range` iteration, indexing and `len` with
-huge or negative steps; two names bound to distinct objects that become the same object after the
-loop is compiled, with stores through both, and row-aliased nested lists; instantiation while
-`__init__`/`__new__` are replaced or deleted and builtins are shadowed (module globals and the
-`builtins` module) mid-loop; native and Python modules deleted from `sys.modules` and imported
-again, or reloaded, mid-loop while the old and the new module are both called.
-Shapes behind recent JIT bugs are weighted up (`WEIGHTS` in the tool). Every program prints
-checkpoints and a checksum of its globals.
+`cargo x jitfuzz` generates paired Python and TypeScript programs. Consecutive seeds cycle
+through the primary families listed by `--list`. Each primary alternates between running alone
+and feeding a second operation. Its partners rotate through every family in every other group
+before repeating, in both orders over a campaign. Families in a group share local names, so they
+never appear together. `--family NAME` isolates one family or cycles through one group.
 
-Each program runs under the oracle and twelve x2 modes, each naming both tiers (the defaults
-are `--jit=on --baseline=on`): `--jit=off --baseline=off` (the reference), `--jit=on
---jit-hotloop=3 --baseline=off`, `--jit=on --baseline=off` with 0–199 extra environment
-variables (`onenvN`, N from the program seed: `os.environ`'s allocations move every later
-collection point, which the fixed environment of the other modes never varies),
-`--baseline=always`, `--baseline=on --baseline-hotfunc=2` and
-`--baseline=on` (each with `--jit=off`), `--baseline=on --jit=on --jit-hotloop=3`, `--gc-stress
---jit=on --jit-hotloop=3 --baseline=off`, `--jit=on --jit-hotloop=3 --baseline=off
---thread-stress=N` and `--jit-stress --baseline=off` with three `X2_JIT_STRESS_SEED`s; the
-determinism runs use `--jit=on --jit-hotloop=3 --baseline=off --jit-dump=trace`. `--retest`
-adds `--baseline=off` to findings saved before the flip that do not name the tier. The environment is always the same: `env -i` with `PATH`, `HOME`,
-`PYTHONHASHSEED=0` (`--hash-seed`), `PYTHONUTF8`, `PYTHONDONTWRITEBYTECODE` and
-`PYTHONNOUSERSITE`. The `os.environ` strings move `--gc-stress` collection points, so a finding
-replays only with the environment printed in its replay line. Instead of varying the environment,
-every program starts with `_PAD`, garbage of random volume. `--jit=off` differing from the oracle
-is an interpreter finding; another mode differing from `--jit=off` is a JIT finding, counted
-separately when only `--gc-stress` shows it. Two runs with `--jit=on --jit-hotloop=3
---jit-dump=trace` must log the same `[jit]` lines (machine-code sizes masked: they follow ASLR;
-both run with address-space randomisation disabled (`target/scratch/Fuzz/noaslr`, built from
-the tool's C source with `cc` on first use, on macOS; `setarch $(uname -m) -R` on the box),
-because programs and the stdlib they import iterate sets of objects hashed by address and
-finalise abandoned async generators in address order, which legitimately changes what the JIT
-sees between runs; programs with threads are exempt, the OS orders GIL hand-overs); a difference is a `nondet` finding (`--no-determinism` skips
-the check). Findings are classified
-(panic location or signal, timeout, exception type and message, or the shape that printed the
-first wrong line). Then they are minimised by AST delta debugging: deleting statement chunks,
-unwrapping blocks and shrinking integer constants. Each is saved to
-`target/scratch/Fuzz/findings/<id>.py`, whose comment header holds the replay command and both
-outputs (in `<id>.txt` instead when the comments stop a `--gc-stress` finding from reproducing),
-together with `<id>.json` and `<id>.orig.py`. Options: `--seed`, `--count`, `--x2`,
-`--jobs` (default 4), `--x64`, `--keep` (save every failing original), `--stress-seeds`, `--also
-FLAGS` (an extra mode), `--no-baseline`, `--no-gc-stress`, `--no-thread-stress`,
-`--no-determinism`, `--weight SHAPE=W` (focus a campaign), `--per-signature`, `--timeout`.
+`--exhaustive` replaces `--count` with a finite sweep: every selected family in a `for` loop,
+a `while` loop, an iterator consumer and a suspended generator (an async generator for async
+families). Each runs alone. In tracing modes, every kernel must have a recorded native entry
+for **each** requested language and mode. Missing entries fail the sweep and print the family,
+form and seed. Use `--exhaustive --gen SEED` with the original `--seed` and `--family` and
+one `--lang` to reproduce a cell. To vary operands and branches without changing the matrix,
+change `--seed`. `--mode oracle` runs the same matrix without requiring traces.
 
-Every campaign keeps `target/scratch/Fuzz/verdict-<build>.txt` (`w30`, `w31-linux`) current: after
-300 programs, every 500 and at the end it rewrites its own block, headed `## jitfuzz seed=S
-count=C`, with `<build> programs=N findings: jit J, gc-stress only G, nondeterministic D, interp
-I; errors E` and one line per signature with its count, owner (from
-`target/scratch/Fuzz/owners.json`, signature to owner; `untriaged` otherwise) and replay command.
-Blocks of other runs on the same build stay; read the whole file before calling a build clean.
+- `generators`: stateful sequences of next, send, throw, close and restart (`--family protocol`),
+  interleaved `send`/`next(value)`, recursive `yield from`/`yield*` and return
+  values, injected exceptions, yielding in `finally`, early close, partially consumed pipelines,
+  mutations of yielded objects, reentrant operations and cleanup that itself suspends.
+- `async`: suspension and rejection, async generator sends, early closure and async iteration.
+  Includes async disposal and competing continuations. Python drives `__await__` with
+  `send`; TypeScript awaits each kernel before starting the next. Neither uses timers.
+- `calls`, `heap`, `flow`: argument binding, callbacks and user-defined conversions, method
+  replacement, aliasing and escape, sparse and typed arrays, iterators, exception suppression,
+  destructuring and Unicode iteration.
+- `strings`, `consumers`: UTF-16 slicing, case expansion, regex cursors and callbacks,
+  mutation during iteration, shared iterator exhaustion, short circuits and nested sorting.
+- `numbers`, `core`: signed division, wide integers, NaN, signed zero, rounding and precision
+  boundaries, float32 and subnormal values, multi-limb arithmetic and simpler hot loops.
 
-`--remote` runs x2 and the oracle on the Linux build box through `tools/remote.py --no-sync -q`
-(`--x2` is the box binary's path relative to the checkout; the default is the newest frozen
-`target/frozen/wN-linux/x2` there; the x86-64 baseline tier exists from w26-linux on, so
-`--no-baseline` is for older box builds).
-Programs are generated and validated here; `--batch` programs (default 16) go to the box in one
-call, sent with a small driver on stdin. The driver runs at most 4 processes at once, each under
-`timeout -s KILL` in its own session without core dumps, killed above 2 GB resident (it reads as
-signal 9), and the box's own `python3.15` is the reference. Minimisation and `--retest` (which
-retests only findings saved with `--remote`) go through the same driver. Such a finding's replay
-line sends the saved file on stdin to `tools/remote.py`, which recreates the box path layout
-(`/tmp/jf.XXXXXXXX/0000/p.py`) so `--gc-stress` collection points match. The
-last line reads `jitfuzz summary: N programs in S s (R programs/s), … findings: jit J, gc-stress
-only G, nondeterministic jit log D, interp I; signatures: …`. The exit status is 1 when there is
-any finding.
+A Rust evaluator predicts two digests (observed effects and register history) and the final
+registers. Only feedback and observations are narrowed to 31 bits. `--mode oracle` checks both
+emitters and the evaluator against pinned CPython and Bun on `PATH` without running x2.
+The normal search needs neither external interpreter.
+
+By default, the search checks both languages against the evaluator in the interpreter, forced
+baseline, tracing JIT and combined tiers. `--mode interp|baseline|jit|tiers` selects one.
+`--mode stress` runs seeded JIT entry, baseline and deoptimization stress separately.
+`--mode gc` collects at every allocation; use small batches and a longer timeout.
+`--coverage` reads x2's trace summaries in tracing modes. It distinguishes kernels with
+installed traces from those with a slow or fast entry, and lists primary families for which
+no kernel entry was observed. A helper trace alone does not count. This measures entry into
+kernel code, not whether every operation in that kernel compiled. Both `--coverage` and
+`--exhaustive` treat an IR verifier rejection as a finding even when execution falls back
+to the interpreter and all output matches.
+`--count` is per language; seeds start at `--seed` and increase by one regardless of `--jobs`
+or `--batch`. Each child runs one batch (64 kernels by default) under one mode, with a
+`--timeout` in seconds. Use `--batch 1` for a fresh VM per kernel. Without `--x2` the command
+builds the release binary.
+
+Wrong output, a verifier finding, an abnormal exit or a timeout saves the original source,
+expected output, stdout, stderr and `replay.txt` under `target/jitfuzz/*.finding/original/`.
+For non-timeouts the search also tries each half in fresh processes and saves a reproducing
+smaller batch under `reduced/` when possible. Use `--gen SEED` with `--lang py` or `--lang ts`
+and the original family and sweep options to print an individual kernel. Keep the saved batch
+and replay command for failures that depend on earlier kernels or the stress seed.
 
 ## Vectors
 
