@@ -508,6 +508,14 @@ fn unroll(
     for &(a, b) in apart {
         mem::views_apart(buf, a, b)?;
     }
+    // Pre-hoist `ptr ADD(inv_ptr, BSHL(inv_off, k))` for body `ptr ADD(inv_ptr, BSHL(ADD(var, inv_off), k))`
+    // addressing (`a[row_base + i]`). Wrapping 64-bit arithmetic makes `(p + ((v + c) << k))`
+    // bit-exact with `((p + (c << k)) + (v << k))`.
+    let hoisted_ptrs = hoist_ptr_bases(buf, invar, loopmap)?;
+    // Emit preheader `i64` initial values (and limits) for counted `int` induction variables
+    // that already convert to `i64` in the pre-roll, so `opt::narrow` can widen the counter
+    // `PHI` to `i64` and drop the per-iteration `CONV int.i64` shift.
+    preheader_wide_counters(buf, invar, loopmap, &counters)?;
     if buf.nins() != invar {
         // The preheader guards and the loop body restore the same guest slots, but not
         // from the same machine locations: LOOP shuffles the loop-carried registers.
@@ -630,6 +638,12 @@ fn unroll(
                 && let Some(wide) = widen(buf, opt, &mut state, lp, IrRef(op1), 4)?
             {
                 wide
+            } else if op == IrOp::ADD
+                && t.base() == IrType::PTR
+                && let Some(rebased) =
+                    rebase_ptr_add(buf, opt, &mut state, &hoisted_ptrs, IrRef(op1), IrRef(op2))?
+            {
+                rebased
             } else if matches!(op, IrOp::MIN | IrOp::MAX)
                 && matches!(t.base(), IrType::INT | IrType::I64)
                 && let Some(bound) = reassociate(buf, opt, &mut state, &mut late, (op, t), IrRef(op1), IrRef(op2))?
@@ -1228,6 +1242,274 @@ fn widen(
         emit(buf, opt, state, plain, IrType::I64, x, y.0)?
     };
     Ok(Some(wide))
+}
+
+/// Pre-hoisted base pointer: `(base_ptr, inv_off_i64, shift_k) -> shifted_ptr`.
+type HoistedPtrs = Vec<(IrRef, IrRef, IrRef, IrRef)>;
+
+/// Whether pre-roll instruction `r` is provably loop-invariant across `loopmap` when the
+/// pre-roll contains no calls or field/array stores that could alias loads.
+fn pre_roll_invariant(
+    buf: &IrBuf,
+    invar: IrRef,
+    loopmap: &[SnapEntry],
+    has_side_alias: bool,
+    r: IrRef,
+    depth: u8,
+) -> bool {
+    if r.is_const() {
+        return true;
+    }
+    if depth == 0 || r < IrRef::FIRST || r >= invar {
+        return false;
+    }
+    let ins = buf.ins(r);
+    match ins.op() {
+        IrOp::SLOAD => !loopmap
+            .iter()
+            .any(|e| !e.is_frame() && e.slot() == u32::from(ins.op1) && e.value() != r),
+        IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => {
+            !has_side_alias
+                && pre_roll_invariant(buf, invar, loopmap, has_side_alias, ins.ref1(), depth - 1)
+        }
+        op => {
+            let info = op.info();
+            if !matches!(info.class, OpClass::Pure | OpClass::Addr) {
+                return false;
+            }
+            let ok1 = info.op1 != Operand::Ref
+                || pre_roll_invariant(buf, invar, loopmap, has_side_alias, ins.ref1(), depth - 1);
+            let ok2 = info.op2 != Operand::Ref
+                || pre_roll_invariant(buf, invar, loopmap, has_side_alias, ins.ref2(), depth - 1);
+            ok1 && ok2
+        }
+    }
+}
+
+/// Finds an existing `CONV src int.i64` in `IrRef::FIRST..end` (or emits one).
+fn ensure_i64_conv(buf: &mut IrBuf, src: IrRef) -> Result<IrRef, LoopError> {
+    let mode = conv_mode(IrType::INT, IrType::I64);
+    for raw in IrRef::FIRST.0..buf.nins().0 {
+        let r = IrRef(raw);
+        let ins = buf.ins(r);
+        if ins.op() == IrOp::CONV && ins.op1 == src.0 && ins.op2 == mode {
+            return Ok(r);
+        }
+    }
+    Ok(buf.emit(IrOp::CONV, IrType::I64, src.0, mode)?)
+}
+
+/// Hoists `ptr ADD(base_ptr, BSHL(inv_off, k))` into the preheader for pre-roll address
+/// expressions `ptr ADD(base_ptr, BSHL(var + inv_off, k))` so the loop body only computes
+/// `ptr ADD(shifted_ptr, BSHL(var, k))`.
+fn hoist_ptr_bases(
+    buf: &mut IrBuf,
+    invar: IrRef,
+    loopmap: &[SnapEntry],
+) -> Result<HoistedPtrs, LoopError> {
+    let pre = || (IrRef::FIRST.0..invar.0).map(IrRef);
+    let has_call = pre().any(|r| matches!(buf.op(r), IrOp::CALLG | IrOp::CALLS | IrOp::CALLN));
+    if has_call {
+        return Ok(Vec::new());
+    }
+    let has_fstore = pre().any(|r| matches!(buf.op(r), IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE));
+    let mut hoisted = Vec::new();
+    for r in IrRef::FIRST.0..invar.0 {
+        let ins = buf.ins(IrRef(r));
+        if ins.op() != IrOp::ADD || ins.t.base() != IrType::PTR {
+            continue;
+        }
+        let (base_ptr, shift_ref) = (ins.ref1(), ins.ref2());
+        if base_ptr.is_const()
+            || shift_ref.is_const()
+            || shift_ref < IrRef::FIRST
+            || shift_ref >= invar
+            || !pre_roll_invariant(buf, invar, loopmap, has_fstore, base_ptr, 4)
+        {
+            continue;
+        }
+        let shift = buf.ins(shift_ref);
+        if shift.op() != IrOp::BSHL || shift.t.base() != IrType::I64 {
+            continue;
+        }
+        let k_ref = shift.ref2();
+        let Some(k) = buf.const_raw(k_ref).filter(|&k| k <= 3) else {
+            continue;
+        };
+        let _ = k;
+        let idx = shift.ref1();
+        if idx.is_const() || idx < IrRef::FIRST || idx >= invar {
+            continue;
+        }
+        let idx_ins = buf.ins(idx);
+        let (a, b, is_int) = if idx_ins.op() == IrOp::ADD && idx_ins.t.base() == IrType::I64 {
+            (idx_ins.ref1(), idx_ins.ref2(), false)
+        } else if idx_ins.op() == IrOp::CONV
+            && idx_ins.op2 == conv_mode(IrType::INT, IrType::I64)
+            && !idx_ins.ref1().is_const()
+            && idx_ins.ref1() >= IrRef::FIRST
+            && idx_ins.ref1() < invar
+        {
+            let inner = buf.ins(idx_ins.ref1());
+            if matches!(inner.op(), IrOp::ADD | IrOp::ADDOV) && inner.t.base() == IrType::INT {
+                (inner.ref1(), inner.ref2(), true)
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        let a_inv = !a.is_const() && pre_roll_invariant(buf, invar, loopmap, has_fstore, a, 4);
+        let b_inv = !b.is_const() && pre_roll_invariant(buf, invar, loopmap, has_fstore, b, 4);
+        let inv_raw = match (a_inv, b_inv) {
+            (true, false) => a,
+            (false, true) => b,
+            _ => continue,
+        };
+        let inv_i64 = if is_int {
+            ensure_i64_conv(buf, inv_raw)?
+        } else {
+            inv_raw
+        };
+        if hoisted
+            .iter()
+            .any(|&(bp, io, kr, _)| bp == base_ptr && io == inv_i64 && kr == k_ref)
+        {
+            continue;
+        }
+        let inv_shift = buf.emit(IrOp::BSHL, IrType::I64, inv_i64.0, k_ref.0)?;
+        let shifted = buf.emit(IrOp::ADD, IrType::PTR, base_ptr.0, inv_shift.0)?;
+        hoisted.push((base_ptr, inv_i64, k_ref, shifted));
+    }
+    Ok(hoisted)
+}
+
+/// Rewrites a body `ptr ADD(base_ptr, BSHL(ADD(var, inv_i64), k))` using a pre-hoisted
+/// `shifted_ptr = base_ptr + (inv_i64 << k)`.
+fn rebase_ptr_add(
+    buf: &mut IrBuf,
+    opt: &mut Opt,
+    state: &mut Unroll,
+    hoisted: &HoistedPtrs,
+    base_ptr: IrRef,
+    shift_ref: IrRef,
+) -> Result<Option<IrRef>, LoopError> {
+    if hoisted.is_empty() || base_ptr.is_const() || shift_ref.is_const() || shift_ref < IrRef::FIRST
+    {
+        return Ok(None);
+    }
+    let shift = buf.ins(shift_ref);
+    if shift.op() != IrOp::BSHL || shift.t.base() != IrType::I64 {
+        return Ok(None);
+    }
+    let (sum_ref, k_ref) = (shift.ref1(), shift.ref2());
+    if sum_ref.is_const() || sum_ref < IrRef::FIRST {
+        return Ok(None);
+    }
+    let sum = buf.ins(sum_ref);
+    if sum.op() != IrOp::ADD || sum.t.base() != IrType::I64 {
+        return Ok(None);
+    }
+    let (a, b) = (sum.ref1(), sum.ref2());
+    let matched = hoisted.iter().find_map(|&(bp, io, kr, shifted)| {
+        if bp != base_ptr || kr != k_ref {
+            return None;
+        }
+        if a == io {
+            Some((shifted, b))
+        } else if b == io {
+            Some((shifted, a))
+        } else {
+            None
+        }
+    });
+    let Some((shifted, var)) = matched else {
+        return Ok(None);
+    };
+    let var_shift = emit_copy(buf, opt, state, (IrOp::BSHL, IrType::I64), var, k_ref.0)?;
+    let addr = emit_copy(buf, opt, state, (IrOp::ADD, IrType::PTR), shifted, var_shift.0)?;
+    Ok(Some(addr))
+}
+
+/// Emits preheader `i64` initial values (`ADD(CONV first int.i64, step)`) and limits for
+/// counted induction variables whose pre-roll already converts the counter to `i64`, so
+/// `opt::narrow` can widen the counter `PHI` to `i64`. Using `ADD(first_i64, step)` rather
+/// than `CONV last int.i64` guarantees body CSE never merges a loop-varying `CONV last
+/// int.i64` onto the preheader constant-iteration value.
+fn preheader_wide_counters(
+    buf: &mut IrBuf,
+    invar: IrRef,
+    loopmap: &[SnapEntry],
+    counters: &[Induction],
+) -> Result<(), LoopError> {
+    let mode = conv_mode(IrType::INT, IrType::I64);
+    let mut done: Vec<IrRef> = Vec::new();
+    // Collect `(first, last, step, opt_limit)` from both `bound_counters` and any simple
+    // loop-carried `int` counter in `loopmap` (`last = ADD/ADDOV(first, KINT(step))`, e.g.
+    // `for (let j = 0; j < s.length; j++)` where `s.length` is a computed `CONV i64.int`).
+    let mut candidates: Vec<(IrRef, IrRef, i64, Option<IrRef>)> = counters
+        .iter()
+        .map(|ind| (ind.counter.first, ind.counter.last, ind.counter.step, Some(ind.limit)))
+        .collect();
+    for entry in loopmap {
+        if entry.is_frame() {
+            continue;
+        }
+        let last = entry.value();
+        if last.is_const() || last < IrRef::FIRST || last >= invar || buf.ty(last).base() != IrType::INT {
+            continue;
+        }
+        let ins = buf.ins(last);
+        if !matches!(ins.op(), IrOp::ADD | IrOp::ADDOV) {
+            continue;
+        }
+        let (first, step) = if let Some(k) = narrow::integer_constant(buf, ins.ref2())
+            .filter(|_| buf.op(ins.ref2()) == IrOp::KINT)
+        {
+            (ins.ref1(), k)
+        } else if let Some(k) = narrow::integer_constant(buf, ins.ref1())
+            .filter(|_| buf.op(ins.ref1()) == IrOp::KINT)
+        {
+            (ins.ref2(), k)
+        } else {
+            continue;
+        };
+        if step != 0 && !first.is_const() && first >= IrRef::FIRST && first < last {
+            candidates.push((first, last, step, None));
+        }
+    }
+    for (first, last, step, limit) in candidates {
+        if done.contains(&last) || last.is_const() || last < IrRef::FIRST || last >= invar {
+            continue;
+        }
+        let last_ins = buf.ins(last);
+        if !matches!(last_ins.op(), IrOp::ADD | IrOp::ADDOV)
+            || (last_ins.ref1() != first && last_ins.ref2() != first)
+        {
+            continue;
+        }
+        let first_i64 = (IrRef::FIRST.0..invar.0).map(IrRef).find(|&r| {
+            let ins = buf.ins(r);
+            ins.op() == IrOp::CONV && ins.op1 == first.0 && ins.op2 == mode
+        });
+        let Some(first_i64) = first_i64 else {
+            continue;
+        };
+        done.push(last);
+        let step_ref = buf.ki64(step)?;
+        buf.emit(IrOp::ADD, IrType::I64, first_i64.0, step_ref.0)?;
+        if let Some(limit) = limit
+            && !limit.is_const()
+            && limit >= IrRef::FIRST
+            && limit < invar
+            && buf.ty(limit).base() == IrType::INT
+            && !(buf.op(limit) == IrOp::CONV
+                && buf.ins(limit).op2 == conv_mode(IrType::I64, IrType::INT))
+        {
+            ensure_i64_conv(buf, limit)?;
+        }
+    }
+    Ok(())
 }
 
 /// True for the loads the memory optimiser forwards (`FLOAD`, `ALOAD`, `ILOAD`, `XLOAD`).

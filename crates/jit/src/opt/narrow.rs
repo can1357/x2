@@ -1125,7 +1125,7 @@ pub fn narrow(buf: &mut IrBuf) -> usize {
     let widths = widths(buf, &refs, &phis);
     let count = narrow_arithmetic(buf, &refs, &bounds, &phis, loop_ref, &widths);
     let mut changed = count != 0;
-    let count = count + narrow_conv_guards(buf, &refs, &phis, &widths, &mut changed);
+    let count = count + narrow_conv_guards(buf, &refs, &phis, loop_ref, &widths, &mut changed);
     if changed {
         if let Some(lp) = loop_ref {
             buf.drop_exitless_body_snaps(lp);
@@ -1353,14 +1353,162 @@ fn widths(buf: &IrBuf, refs: &[IrRef], phis: &[(IrRef, IrRef)]) -> Vec<Width> {
 
 /// Eliminates redundant range guards and sign/zero-extension chains whose input already
 /// satisfies the required width across the loop.
+/// Computes which instructions are live (reachable from snapshots or side-effecting
+/// instructions) so analyses run before `dce` do not treat dead conversions as observers.
+fn live_mask(buf: &IrBuf, refs: &[IrRef]) -> Vec<bool> {
+    let n = usize::from(buf.nins().0.saturating_sub(crate::ir::REF_BIAS));
+    let mut live = vec![false; n];
+    let mark = |live: &mut [bool], r: IrRef| {
+        if !r.is_const() && r >= IrRef::FIRST {
+            let idx = usize::from(r.ins_number());
+            if idx < live.len() {
+                live[idx] = true;
+            }
+        }
+    };
+    for s in 0..buf.snaps().len() as u32 {
+        for entry in buf.snap_entries(s) {
+            if !entry.is_frame() {
+                mark(&mut live, entry.value());
+            }
+            if entry.is_store() {
+                mark(&mut live, entry.store_object());
+            }
+        }
+    }
+    for &r in refs.iter().rev() {
+        let idx = usize::from(r.ins_number());
+        let ins = buf.ins(r);
+        let op = ins.op();
+        if op == IrOp::NOP {
+            continue;
+        }
+        if crate::opt::dce::has_side_effect(ins) {
+            live[idx] = true;
+        }
+        if !live[idx] {
+            continue;
+        }
+        let info = op.info();
+        if info.op1 == crate::ir::Operand::Ref {
+            mark(&mut live, ins.ref1());
+        }
+        if info.op2 == crate::ir::Operand::Ref {
+            mark(&mut live, ins.ref2());
+        }
+    }
+    live
+}
+
+/// Computes which `i64` instructions have no live observer (instruction or snapshot) that can
+/// read bits 32..63. When `low32_only[r]` is true, a truncating/extending round-trip
+/// `CONV i32.i64(CONV i64.i32(x))` (or `u32`) at `r` does not change any observable result.
+fn demanded_low32(buf: &IrBuf, refs: &[IrRef], live: &[bool]) -> Vec<bool> {
+    let n = usize::from(buf.nins().0.saturating_sub(crate::ir::REF_BIAS));
+    let mut low32_only = vec![true; n];
+    let mark_full = |low32: &mut [bool], r: IrRef| {
+        if !r.is_const() && r >= IrRef::FIRST {
+            let idx = usize::from(r.ins_number());
+            if idx < low32.len() {
+                low32[idx] = false;
+            }
+        }
+    };
+    let nsnaps = buf.snaps().len();
+    for s in 0..nsnaps {
+        let snap = buf.snaps()[s];
+        let next_ins = buf.snaps().get(s + 1).map_or(buf.nins(), |sn| sn.ins);
+        let can_exit = snap.flags != 0
+            || (snap.ins.0..next_ins.0).any(|raw| {
+                let i = buf.ins(IrRef(raw));
+                i.t.is_guard()
+                    || matches!(
+                        i.op(),
+                        IrOp::CALLG | IrOp::CALLS | IrOp::CALLN | IrOp::POLL | IrOp::LOOP
+                    )
+            });
+        if !can_exit {
+            continue;
+        }
+        for entry in buf.snap_entries(s as u32) {
+            if !entry.is_frame() {
+                mark_full(&mut low32_only, entry.value());
+            }
+        }
+    }
+    for &r in refs {
+        if buf.ty(r).is_phi() {
+            mark_full(&mut low32_only, r);
+        }
+    }
+    for &r in refs.iter().rev() {
+        let idx = usize::from(r.ins_number());
+        if !live[idx] {
+            continue;
+        }
+        let ins = buf.ins(r);
+        let op = ins.op();
+        if op == IrOp::NOP {
+            continue;
+        }
+        // A narrowing conversion from `i64` to a 32/16/8-bit integer never observes bits 32..63.
+        if op == IrOp::CONV
+            && !ins.t.is_guard()
+            && conv_src(ins.op2).base() == IrType::I64
+            && matches!(
+                conv_dst(ins.op2).base(),
+                IrType::I32 | IrType::U32 | IrType::U16 | IrType::U8
+            )
+        {
+            continue;
+        }
+        let r_low32 = low32_only[usize::from(r.ins_number())];
+        if r_low32 && !ins.t.is_guard() {
+            let t = ins.t.base();
+            let preserves_both = t == IrType::I64
+                && matches!(
+                    op,
+                    IrOp::BOR | IrOp::BAND | IrOp::BXOR | IrOp::ADD | IrOp::SUB | IrOp::MUL
+                );
+            let preserves_first = (t == IrType::I64 && matches!(op, IrOp::BNOT | IrOp::NEG))
+                || (t == IrType::I64
+                    && op == IrOp::BSHL
+                    && buf.const_raw(ins.ref2()).is_some_and(|k| k < 32))
+                || (op == IrOp::CONV
+                    && (ins.op2 == conv_mode(IrType::I32, IrType::I64)
+                        || ins.op2 == conv_mode(IrType::U32, IrType::I64)));
+            if preserves_both {
+                continue;
+            }
+            if preserves_first {
+                if op.info().op2 == crate::ir::Operand::Ref {
+                    mark_full(&mut low32_only, ins.ref2());
+                }
+                continue;
+            }
+        }
+        let info = op.info();
+        if info.op1 == crate::ir::Operand::Ref {
+            mark_full(&mut low32_only, ins.ref1());
+        }
+        if info.op2 == crate::ir::Operand::Ref {
+            mark_full(&mut low32_only, ins.ref2());
+        }
+    }
+    low32_only
+}
+
 fn narrow_conv_guards(
     buf: &mut IrBuf,
     refs: &[IrRef],
     phis: &[(IrRef, IrRef)],
+    loop_ref: Option<IrRef>,
     widths: &[Width],
     changed: &mut bool,
 ) -> usize {
     let mut count = 0;
+    // Stage 1: width-preserving guard removal and exact `i32`/`u32` conversion elision
+    // (never relaxes `widths`).
     for &r in refs {
         let ins = buf.ins(r);
         if ins.op() != IrOp::CONV {
@@ -1377,9 +1525,6 @@ fn narrow_conv_guards(
             }
             continue;
         }
-        // If `r = CONV i32.i64 (CONV i64.i32 x)` (or `u32`), and `x` already has `I32` (or
-        // `U32`) width across all iterations (including through `PHI`s), rewrite every non-PHI
-        // use of `r` to `x`.
         let want_i32 = mode == conv_mode(IrType::I32, IrType::I64);
         let want_u32 = mode == conv_mode(IrType::U32, IrType::I64);
         if (want_i32 || want_u32) && !ins.t.is_phi() {
@@ -1401,20 +1546,59 @@ fn narrow_conv_guards(
             let xw = width_of(buf, widths, x);
             let redundant = if want_i32 { xw.is_i32() } else { xw.is_u32() };
             if redundant && !x.is_const() {
-                // Only replace uses in the same section if `x` is a PHI operand (in the body,
-                // a pre-roll PHI operand refers to the previous iteration's value; `r` itself
-                // is already in the body if it depends on `x` after `LOOP`).
                 replace_uses(buf, r, x);
                 *changed = true;
                 count += 1;
             }
         }
     }
-    // If a `PHI int` is only carried for snapshots (no body instruction reads it) and its two
-    // operands are unguarded `CONV i64.int` of a parallel `PHI i64`, point those snapshots at
-    // the `i64` PHI operands instead and drop the redundant `int` PHI (exits box `i64`
-    // directly as `BoxType::Wide`, and every value fits `int`).
-    count += elide_snapshot_only_int_phis(buf, refs, phis, changed);
+    // Stage 2: drop or widen `PHI int`s (both snapshot-only/`CONV int.i64`-only PHIs and
+    // counted induction PHIs) while `widths` is still exact, plus fold `CMP(CONV i64.int, KINT)`
+    // and body-snapshot-only `int` conversions.
+    crate::opt::dce::unbox_snapshot_entries(buf);
+    let live = live_mask(buf, refs);
+    count += elide_snapshot_only_int_phis(buf, refs, phis, loop_ref, widths, &live, changed);
+    count += widen_counted_int_phis(buf, refs, loop_ref, changed);
+    count += narrow_int_cmp_and_body_snaps(buf, refs, loop_ref, changed);
+    // Stage 3: demanded-low-32-bit elision runs last, after all `PHI` and snapshot rewrites
+    // are final, so upper 32 bits are never relaxed on a value that became a `PHI` or snapshot.
+    let live = live_mask(buf, refs);
+    let low32_only = demanded_low32(buf, refs, &live);
+    for &r in refs {
+        if !live[usize::from(r.ins_number())] {
+            continue;
+        }
+        let ins = buf.ins(r);
+        if ins.op() != IrOp::CONV || ins.t.is_phi() || !low32_only[usize::from(r.ins_number())] {
+            continue;
+        }
+        let mode = ins.op2;
+        let want_i32 = mode == conv_mode(IrType::I32, IrType::I64);
+        let want_u32 = mode == conv_mode(IrType::U32, IrType::I64);
+        if !want_i32 && !want_u32 {
+            continue;
+        }
+        let mid = ins.ref1();
+        if mid.is_const() || mid < IrRef::FIRST || buf.ty(mid).is_phi() {
+            continue;
+        }
+        let mid_ins = buf.ins(mid);
+        let matches_trunc = mid_ins.op() == IrOp::CONV
+            && mid_ins.op2
+                == conv_mode(
+                    IrType::I64,
+                    if want_i32 { IrType::I32 } else { IrType::U32 },
+                );
+        if !matches_trunc {
+            continue;
+        }
+        let x = mid_ins.ref1();
+        if !x.is_const() && !buf.ty(x).is_phi() {
+            replace_uses(buf, r, x);
+            *changed = true;
+            count += 1;
+        }
+    }
     count
 }
 
@@ -1454,12 +1638,88 @@ fn unguarded_int_source_i64(buf: &IrBuf, r: IrRef) -> Option<IrRef> {
 /// parallel `PHI i64` when no instruction (other than the `PHI` itself) uses either `int`
 /// operand, rewriting snapshot entries to the `i64` operands. That frees the loop body from
 /// computing a `<< 17` shift and holding a second PHI register solely for cold exits.
+/// Checks that every non-PHI instruction reading `target` is an unguarded, non-PHI
+/// `CONV int.i64`, collecting those conversions, and (when `limit` is `Some(bound)`) that no
+/// use of a body conversion extends past `bound`.
+fn only_conv_to_i64_uses(
+    buf: &IrBuf,
+    refs: &[IrRef],
+    live: &[bool],
+    phi_ref: IrRef,
+    target: IrRef,
+    lp: Option<IrRef>,
+    limit: Option<IrRef>,
+) -> Option<Vec<IrRef>> {
+    let mut convs = Vec::new();
+    let mode = conv_mode(IrType::INT, IrType::I64);
+    for &r in refs {
+        if r == phi_ref || !live[usize::from(r.ins_number())] {
+            continue;
+        }
+        let u = buf.ins(r);
+        let info = u.op().info();
+        let uses_op1 = info.op1 == crate::ir::Operand::Ref && u.op1 == target.0;
+        let uses_op2 = info.op2 == crate::ir::Operand::Ref && u.op2 == target.0;
+        if !uses_op1 && !uses_op2 {
+            continue;
+        }
+        if u.op() == IrOp::CONV && uses_op1 && !uses_op2 && u.op2 == mode && !u.t.is_phi() {
+            if let Some(bound) = limit
+                && lp.is_some_and(|l| r > l)
+            {
+                // Every use of `r` must precede `bound` so replacing `r` with a left-side
+                // PHI operand does not read across the PHI's right-side redefinition.
+                let past_bound = refs.iter().any(|&v| {
+                    if v <= r || !live[usize::from(v.ins_number())] {
+                        return false;
+                    }
+                    let vi = buf.ins(v);
+                    let vinfo = vi.op().info();
+                    let reads = (vinfo.op1 == crate::ir::Operand::Ref && vi.op1 == r.0)
+                        || (vinfo.op2 == crate::ir::Operand::Ref && vi.op2 == r.0);
+                    reads && (vi.op() == IrOp::PHI || v > bound)
+                }) || (0..buf.snaps().len() as u32).any(|n| {
+                    let snap_ins = buf.snaps()[n as usize].ins;
+                    snap_ins > bound
+                        && buf
+                            .snap_entries(n)
+                            .iter()
+                            .any(|e| !e.is_frame() && e.value() == r)
+                });
+                if past_bound {
+                    return None;
+                }
+            }
+            convs.push(r);
+        } else {
+            return None;
+        }
+    }
+    Some(convs)
+}
+
 fn elide_snapshot_only_int_phis(
     buf: &mut IrBuf,
     refs: &[IrRef],
     phis: &[(IrRef, IrRef)],
+    loop_ref: Option<IrRef>,
+    widths: &[Width],
+    live: &[bool],
     changed: &mut bool,
 ) -> usize {
+    // Only rewrite snapshots when the loop has no `CALLG`, no deferred stores, and no body
+    // `FSTORE`/`ISTORE`/`ASTORE` that `opt::defer` could otherwise defer (a wide `i64`
+    // snapshot entry makes an exit allocating, blocking store deferral).
+    let has_deferred_or_callg = refs.iter().any(|&r| buf.op(r) == IrOp::CALLG)
+        || loop_ref.is_some_and(|lp| {
+            refs.iter()
+                .any(|&r| r > lp && matches!(buf.op(r), IrOp::FSTORE | IrOp::ISTORE | IrOp::ASTORE))
+        })
+        || (0..buf.snaps().len() as u32)
+            .any(|n| buf.snap_entries(n).iter().any(|e| e.is_store()));
+    if has_deferred_or_callg {
+        return 0;
+    }
     let mut dropped = 0;
     for &phi_ref in refs {
         let ins = buf.ins(phi_ref);
@@ -1467,86 +1727,715 @@ fn elide_snapshot_only_int_phis(
             continue;
         }
         let (left, right) = (ins.ref1(), ins.ref2());
-        let (Some(raw_left), Some(raw_right)) = (
+        // Path 1: a matching `PHI i64` already carries `raw_left`/`raw_right`.
+        if let (Some(raw_left), Some(raw_right)) = (
             unguarded_int_source_i64(buf, left),
             unguarded_int_source_i64(buf, right),
-        ) else {
+        ) && phis.contains(&(raw_left, raw_right))
+            && let Some(left_convs) =
+                only_conv_to_i64_uses(buf, refs, live, phi_ref, left, loop_ref, Some(raw_right))
+            && let Some(right_convs) =
+                only_conv_to_i64_uses(buf, refs, live, phi_ref, right, loop_ref, None)
+        {
+            let valid_snaps = (0..buf.snaps().len() as u32).all(|n| {
+                let snap_ins = buf.snaps()[n as usize].ins;
+                buf.snap_entries(n).iter().all(|e| {
+                    if e.is_frame() {
+                        return true;
+                    }
+                    if e.value() == left {
+                        raw_left < snap_ins && snap_ins <= raw_right
+                    } else if e.value() == right {
+                        raw_right < snap_ins
+                    } else {
+                        true
+                    }
+                })
+            });
+            if valid_snaps {
+                for u in left_convs {
+                    replace_uses(buf, u, raw_left);
+                    if let Some(slot) = buf.ins_mut(u) {
+                        *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+                    }
+                }
+                for u in right_convs {
+                    replace_uses(buf, u, raw_right);
+                    if let Some(slot) = buf.ins_mut(u) {
+                        *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+                    }
+                }
+                for n in 0..buf.snaps().len() as u32 {
+                    for entry in buf.snap_entries_mut(n) {
+                        if entry.is_frame() {
+                            continue;
+                        }
+                        if entry.value() == left {
+                            *entry = entry.with_value(raw_left);
+                        } else if entry.value() == right {
+                            *entry = entry.with_value(raw_right);
+                        }
+                    }
+                }
+                if let Some(slot) = buf.ins_mut(left) {
+                    slot.t = slot.t.without(IrType::PHI);
+                }
+                if let Some(slot) = buf.ins_mut(right) {
+                    slot.t = slot.t.without(IrType::PHI);
+                }
+                if let Some(slot) = buf.ins_mut(phi_ref) {
+                    *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+                }
+                *changed = true;
+                dropped += 1;
+                continue;
+            }
+        }
+        // Path 2: standalone `PHI int` whose operands are unguarded narrow->int conversions
+        // (`i32`/`u32`/`u16`/`u8`) and whose only body users convert it straight back to `i64`.
+        // Widen both operands and the `PHI` in-place to `i64` so neither `<< 17` nor `>> 17`
+        // runs in the loop.
+        let Some(lp) = loop_ref else {
             continue;
         };
-        // Must have a matching `PHI i64` carrying `raw_left`/`raw_right`.
-        if !phis.contains(&(raw_left, raw_right)) {
+        if left.is_const() || right.is_const() || left < IrRef::FIRST || right <= lp {
             continue;
         }
-        // Only if the raw value provably fits immediate `int` (already guaranteed by
-        // `unguarded_int_source_i64`, since `left` and `right` are unguarded `CONV -> int`).
-        // Check that no non-PHI instruction in the trace reads `left` or `right`.
-        let used_by_ins = refs.iter().any(|&r| {
-            if r == phi_ref {
-                return false;
+        let (li, ri) = (buf.ins(left), buf.ins(right));
+        if li.op() != IrOp::CONV
+            || ri.op() != IrOp::CONV
+            || li.t.is_guard()
+            || ri.t.is_guard()
+            || conv_dst(li.op2).base() != IrType::INT
+            || conv_dst(ri.op2).base() != IrType::INT
+        {
+            continue;
+        }
+        let (lt, rt) = (conv_src(li.op2).base(), conv_src(ri.op2).base());
+        let narrow = |t: IrType| matches!(t, IrType::I32 | IrType::U32 | IrType::U16 | IrType::U8);
+        if !narrow(lt) || !narrow(rt) {
+            continue;
+        }
+        let Some(left_convs) =
+            only_conv_to_i64_uses(buf, refs, live, phi_ref, left, loop_ref, Some(right))
+        else {
+            continue;
+        };
+        if !left_convs.iter().any(|&u| u > lp) {
+            continue;
+        }
+        let Some(right_convs) =
+            only_conv_to_i64_uses(buf, refs, live, phi_ref, right, loop_ref, None)
+        else {
+            continue;
+        };
+        // If `right` converts from a redundant `CONV i64.i32(x)` (or `u32`) whose `x` already
+        // satisfies that width across the loop, bypass the narrowing conversion too.
+        let direct_right = {
+            let mid = ri.ref1();
+            if !mid.is_const() && mid > lp && !buf.ty(mid).is_phi() {
+                let mi = buf.ins(mid);
+                let ok = mi.op() == IrOp::CONV
+                    && ((lt == IrType::I32
+                        && rt == IrType::I32
+                        && mi.op2 == conv_mode(IrType::I64, IrType::I32)
+                        && width_of(buf, widths, mi.ref1()).is_i32())
+                        || (rt == IrType::U32
+                            && mi.op2 == conv_mode(IrType::I64, IrType::U32)
+                            && width_of(buf, widths, mi.ref1()).is_u32()));
+                if ok && !mi.ref1().is_const() && mi.ref1() > lp && !buf.ty(mi.ref1()).is_phi() {
+                    let x = mi.ref1();
+                    let snaps_ok = (0..buf.snaps().len() as u32).all(|n| {
+                        let snap_ins = buf.snaps()[n as usize].ins;
+                        buf.snap_entries(n)
+                            .iter()
+                            .all(|e| e.is_frame() || e.value() != right || x < snap_ins)
+                    });
+                    snaps_ok.then_some(x)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        // Clear any dead instructions so no dead reader observes the widened type before DCE.
+        for &r in refs {
+            if !live[usize::from(r.ins_number())] && buf.op(r) != IrOp::NOP {
+                if let Some(slot) = buf.ins_mut(r) {
+                    *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+                }
+            }
+        }
+        if let Some(slot) = buf.ins_mut(left) {
+            slot.t = IrType::I64.with(IrType::PHI);
+            slot.op2 = conv_mode(lt, IrType::I64);
+        }
+        let final_right = if let Some(x) = direct_right {
+            if let Some(slot) = buf.ins_mut(right) {
+                slot.t = slot.t.without(IrType::PHI);
+            }
+            if let Some(slot) = buf.ins_mut(x) {
+                slot.t = slot.t.with(IrType::PHI);
+            }
+            for n in 0..buf.snaps().len() as u32 {
+                for entry in buf.snap_entries_mut(n) {
+                    if !entry.is_frame() && entry.value() == right {
+                        *entry = entry.with_value(x);
+                    }
+                }
+            }
+            x
+        } else {
+            if let Some(slot) = buf.ins_mut(right) {
+                slot.t = IrType::I64.with(IrType::PHI);
+                slot.op2 = conv_mode(rt, IrType::I64);
+            }
+            right
+        };
+        if let Some(slot) = buf.ins_mut(phi_ref) {
+            slot.t = IrType::I64;
+            slot.op2 = final_right.0;
+        }
+        for u in left_convs {
+            replace_uses(buf, u, left);
+            if let Some(slot) = buf.ins_mut(u) {
+                *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+            }
+        }
+        for u in right_convs {
+            replace_uses(buf, u, final_right);
+            if let Some(slot) = buf.ins_mut(u) {
+                *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+            }
+        }
+        *changed = true;
+        dropped += 1;
+    }
+    dropped
+}
+
+/// Finds an invariant `i64` representation of `limit` (a pre-loop `int` or `KINT`) defined
+/// before `lp`.
+fn pre_loop_i64(buf: &mut IrBuf, lp: IrRef, limit: IrRef) -> Option<IrRef> {
+    if limit.is_const() {
+        let k = kint(buf, limit)?;
+        return buf.ki64(k).ok();
+    }
+    if limit < IrRef::FIRST || limit >= lp || buf.ty(limit).is_phi() {
+        return None;
+    }
+    let ins = buf.ins(limit);
+    if ins.op() == IrOp::CONV
+        && ins.op2 == conv_mode(IrType::I64, IrType::INT)
+        && !ins.ref1().is_const()
+        && ins.ref1() >= IrRef::FIRST
+        && ins.ref1() < lp
+        && !buf.ty(ins.ref1()).is_phi()
+    {
+        return Some(ins.ref1());
+    }
+    let mode = conv_mode(IrType::INT, IrType::I64);
+    for raw in IrRef::FIRST.0..lp.0 {
+        let r = IrRef(raw);
+        let c = buf.ins(r);
+        if c.op() == IrOp::CONV && c.op1 == limit.0 && c.op2 == mode && !c.t.is_phi() {
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// Widens a counted `PHI int (left, right)` whose body update is an unguarded `ADD left, KINT`
+/// and whose body uses are only `CONV int.i64`, invariant comparisons, and snapshots into a
+/// `PHI i64 (init_i64, right)`, eliminating the per-iteration `asr #17` conversion.
+fn widen_counted_int_phis(
+    buf: &mut IrBuf,
+    refs: &[IrRef],
+    loop_ref: Option<IrRef>,
+    changed: &mut bool,
+) -> usize {
+    let Some(lp) = loop_ref else {
+        return 0;
+    };
+    let has_deferred_or_callg = refs.iter().any(|&r| buf.op(r) == IrOp::CALLG)
+        || refs
+            .iter()
+            .any(|&r| r > lp && matches!(buf.op(r), IrOp::FSTORE | IrOp::ISTORE | IrOp::ASTORE))
+        || (0..buf.snaps().len() as u32)
+            .any(|n| buf.snap_entries(n).iter().any(|e| e.is_store()));
+    if has_deferred_or_callg {
+        return 0;
+    }
+    let live = live_mask(buf, refs);
+    let mode_to_i64 = conv_mode(IrType::INT, IrType::I64);
+    let mut widened = 0;
+    for &phi_ref in refs {
+        let ins = buf.ins(phi_ref);
+        if ins.op() != IrOp::PHI || ins.t.base() != IrType::INT {
+            continue;
+        }
+        let (left, right) = (ins.ref1(), ins.ref2());
+        if left.is_const() || right.is_const() || left < IrRef::FIRST || left >= lp || right <= lp {
+            continue;
+        }
+        let right_ins = buf.ins(right);
+        if right_ins.op() != IrOp::ADD || right_ins.t.is_guard() {
+            continue;
+        }
+        let step_ref = if right_ins.ref1() == left {
+            right_ins.ref2()
+        } else if right_ins.ref2() == left {
+            right_ins.ref1()
+        } else {
+            continue;
+        };
+        let Some(step) = kint(buf, step_ref) else {
+            continue;
+        };
+        // Need an existing preheader `i64` initial value equal to `left` before `lp`:
+        // `ADD(CONV first int.i64, step)` when `left` is `ADDOV/ADD(first, step)`.
+        let left_ins = buf.ins(left);
+        let init_i64 = if matches!(left_ins.op(), IrOp::ADD | IrOp::ADDOV) {
+            let (first, left_step) = if let Some(k) = kint(buf, left_ins.ref2()) {
+                (left_ins.ref1(), Some(k))
+            } else if let Some(k) = kint(buf, left_ins.ref1()) {
+                (left_ins.ref2(), Some(k))
+            } else {
+                (IrRef::NONE_OPERAND, None)
+            };
+            if let Some(k) = left_step
+                && !first.is_const()
+                && first >= IrRef::FIRST
+                && first < left
+            {
+                let first_i64 = (IrRef::FIRST.0..lp.0).map(IrRef).find(|&r| {
+                    let c = buf.ins(r);
+                    c.op() == IrOp::CONV && c.op1 == first.0 && c.op2 == mode_to_i64 && !c.t.is_phi()
+                });
+                first_i64.and_then(|fi| {
+                    (fi.0 + 1..lp.0).map(IrRef).find(|&r| {
+                        let c = buf.ins(r);
+                        c.op() == IrOp::ADD
+                            && c.t.base() == IrType::I64
+                            && !c.t.is_phi()
+                            && ((c.ref1() == fi && buf.const_raw(c.ref2()) == Some(k as u64))
+                                || (c.ref2() == fi && buf.const_raw(c.ref1()) == Some(k as u64)))
+                    })
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some(init_i64) = init_i64 else {
+            continue;
+        };
+        // Ensure no snapshot in `init_i64 < snap < lp` is left inconsistent: every body
+        // snapshot (`snap_ins >= lp`) will use `init_i64`, while pre-roll snapshots (`< lp`)
+        // keep `left`. Make sure there is a snapshot at `lp` (header) or no body snapshot
+        // precedes `init_i64` (guaranteed since `init_i64 < lp`).
+        let mut convs_left = Vec::new();
+        let mut convs_right = Vec::new();
+        let mut cmps: Vec<(IrRef, bool, bool, IrRef)> = Vec::new();
+        let mut ok = true;
+        for &r in refs {
+            if r == phi_ref || r == right || r == init_i64 || !live[usize::from(r.ins_number())] {
+                continue;
             }
             let u = buf.ins(r);
             let info = u.op().info();
-            (info.op1 == crate::ir::Operand::Ref && (u.op1 == left.0 || u.op1 == right.0))
-                || (info.op2 == crate::ir::Operand::Ref && (u.op2 == left.0 || u.op2 == right.0))
-        });
-        if used_by_ins {
-            continue;
-        }
-        // Only rewrite snapshots that do not contain deferred stores (`check_deferred_stores`
-        // forbids `i64` entries alongside deferred field/inline stores) or `CALLG`.
-        let has_deferred_or_callg = refs.iter().any(|&r| buf.op(r) == IrOp::CALLG)
-            || (0..buf.snaps().len() as u32)
-                .any(|n| buf.snap_entries(n).iter().any(|e| e.is_store()));
-        if has_deferred_or_callg {
-            continue;
-        }
-        // Verify that `raw_left` and `raw_right` are defined before every snapshot that names
-        // `left` / `right`.
-        let valid_snaps = (0..buf.snaps().len() as u32).all(|n| {
-            let snap_ins = buf.snaps()[n as usize].ins;
-            buf.snap_entries(n).iter().all(|e| {
-                if e.is_frame() {
-                    return true;
-                }
-                if e.value() == left {
-                    raw_left < snap_ins
-                } else if e.value() == right {
-                    raw_right < snap_ins
+            let u1 = info.op1 == crate::ir::Operand::Ref && (u.op1 == left.0 || u.op1 == right.0);
+            let u2 = info.op2 == crate::ir::Operand::Ref && (u.op2 == left.0 || u.op2 == right.0);
+            if !u1 && !u2 {
+                continue;
+            }
+            // Pre-roll users of `left` (before `lp`) stay on `left`, which remains `IrType::INT`.
+            if r < lp && u.op1 != right.0 && u.op2 != right.0 {
+                continue;
+            }
+            if u.op() == IrOp::CONV && u.op2 == mode_to_i64 && !u.t.is_phi() && !u2 {
+                if u.op1 == left.0 {
+                    // Check no use of `r` extends past `right`.
+                    let past = refs.iter().any(|&v| {
+                        if v <= r || !live[usize::from(v.ins_number())] {
+                            return false;
+                        }
+                        let vi = buf.ins(v);
+                        let vinfo = vi.op().info();
+                        let reads = (vinfo.op1 == crate::ir::Operand::Ref && vi.op1 == r.0)
+                            || (vinfo.op2 == crate::ir::Operand::Ref && vi.op2 == r.0);
+                        reads && (vi.op() == IrOp::PHI || v > right)
+                    }) || (0..buf.snaps().len() as u32).any(|n| {
+                        buf.snaps()[n as usize].ins > right
+                            && buf
+                                .snap_entries(n)
+                                .iter()
+                                .any(|e| !e.is_frame() && e.value() == r)
+                    });
+                    if past {
+                        ok = false;
+                        break;
+                    }
+                    convs_left.push(r);
                 } else {
-                    true
+                    convs_right.push(r);
                 }
-            })
-        });
-        if !valid_snaps {
+            } else if matches!(
+                u.op(),
+                IrOp::LT | IrOp::LE | IrOp::GT | IrOp::GE | IrOp::EQ | IrOp::NE
+            ) && u1 != u2
+            {
+                let (is_left_op, other) = if u1 {
+                    (u.op1 == left.0, u.ref2())
+                } else {
+                    (u.op2 == left.0, u.ref1())
+                };
+                if is_left_op && r > right {
+                    ok = false;
+                    break;
+                }
+                let Some(other_i64) = pre_loop_i64(buf, lp, other) else {
+                    ok = false;
+                    break;
+                };
+                cmps.push((r, u1, is_left_op, other_i64));
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || convs_left.is_empty() {
             continue;
         }
-        // Rewrite snapshot entries from `left`/`right` to `raw_left`/`raw_right`, clear the
-        // `PHI` flag on `left`/`right`, and NOP the `PHI` instruction.
-        for n in 0..buf.snaps().len() as u32 {
-            for entry in buf.snap_entries_mut(n) {
-                if entry.is_frame() {
-                    continue;
-                }
-                if entry.value() == left {
-                    *entry = entry.with_value(raw_left);
-                } else if entry.value() == right {
-                    *entry = entry.with_value(raw_right);
+        // Check no body snapshot reads `left` after `right`.
+        let bad_snap = (0..buf.snaps().len() as u32).any(|n| {
+            let snap_ins = buf.snaps()[n as usize].ins;
+            snap_ins > right
+                && buf
+                    .snap_entries(n)
+                    .iter()
+                    .any(|e| !e.is_frame() && e.value() == left)
+        });
+        if bad_snap {
+            continue;
+        }
+        let Ok(step_i64) = buf.ki64(step) else {
+            continue;
+        };
+        // Clear dead body instructions that might still read `right` as `int` before DCE.
+        for &r in refs {
+            if r > lp && !live[usize::from(r.ins_number())] && buf.op(r) != IrOp::NOP {
+                if let Some(slot) = buf.ins_mut(r) {
+                    *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
                 }
             }
         }
         if let Some(slot) = buf.ins_mut(left) {
             slot.t = slot.t.without(IrType::PHI);
         }
+        if let Some(slot) = buf.ins_mut(init_i64) {
+            slot.t = slot.t.with(IrType::PHI);
+        }
         if let Some(slot) = buf.ins_mut(right) {
-            slot.t = slot.t.without(IrType::PHI);
+            slot.t = IrType::I64.with(IrType::PHI);
+            slot.op1 = init_i64.0;
+            slot.op2 = step_i64.0;
         }
         if let Some(slot) = buf.ins_mut(phi_ref) {
-            *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+            slot.t = IrType::I64;
+            slot.op1 = init_i64.0;
+            slot.op2 = right.0;
+        }
+        for u in convs_left {
+            replace_uses(buf, u, init_i64);
+            if let Some(slot) = buf.ins_mut(u) {
+                *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+            }
+        }
+        for u in convs_right {
+            replace_uses(buf, u, right);
+            if let Some(slot) = buf.ins_mut(u) {
+                *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+            }
+        }
+        for (cmp_ref, in_op1, is_left_op, other_i64) in cmps {
+            let target = if is_left_op { init_i64 } else { right };
+            if let Some(slot) = buf.ins_mut(cmp_ref) {
+                if in_op1 {
+                    slot.op1 = target.0;
+                    slot.op2 = other_i64.0;
+                } else {
+                    slot.op1 = other_i64.0;
+                    slot.op2 = target.0;
+                }
+            }
+        }
+        for n in 0..buf.snaps().len() as u32 {
+            if buf.snaps()[n as usize].ins < lp {
+                continue;
+            }
+            for entry in buf.snap_entries_mut(n) {
+                if !entry.is_frame() && entry.value() == left {
+                    *entry = entry.with_value(init_i64);
+                }
+            }
         }
         *changed = true;
-        dropped += 1;
+        widened += 1;
     }
-    dropped
+    widened
+}
+
+/// Folds comparisons `CMP(unguarded CONV i64.int(x), KINT(k))` into `CMP(x, KI64(k))` and
+/// redirects body-only snapshot entries away from redundant `int` conversions/duplicates onto
+/// the existing `i64` value (`BoxType::Wide`), eliminating dead `lsl #17` / duplicate `ADD`s
+/// kept alive solely for cold exits.
+fn narrow_int_cmp_and_body_snaps(
+    buf: &mut IrBuf,
+    refs: &[IrRef],
+    loop_ref: Option<IrRef>,
+    changed: &mut bool,
+) -> usize {
+    let mut count = 0;
+    let conv_i64_int = conv_mode(IrType::I64, IrType::INT);
+    // 1. Fold `CMP(unguarded CONV i64.int(x), KINT(k))` -> `CMP(x, KI64(k))`.
+    for &r in refs {
+        let ins = buf.ins(r);
+        if !matches!(
+            ins.op(),
+            IrOp::LT | IrOp::LE | IrOp::GT | IrOp::GE | IrOp::EQ | IrOp::NE
+        ) {
+            continue;
+        }
+        let (a, b) = (ins.ref1(), ins.ref2());
+        let try_side = |val: IrRef, kref: IrRef| -> Option<(IrRef, i64)> {
+            let k = kint(buf, kref)?;
+            if val.is_const() || val < IrRef::FIRST || buf.ty(val).is_phi() {
+                return None;
+            }
+            let vi = buf.ins(val);
+            if vi.op() == IrOp::CONV
+                && !vi.t.is_guard()
+                && vi.op2 == conv_i64_int
+                && !vi.ref1().is_const()
+                && !buf.ty(vi.ref1()).is_phi()
+            {
+                Some((vi.ref1(), k))
+            } else {
+                None
+            }
+        };
+        if let Some((x, k)) = try_side(a, b) {
+            if let Ok(ki) = buf.ki64(k)
+                && let Some(slot) = buf.ins_mut(r)
+            {
+                slot.op1 = x.0;
+                slot.op2 = ki.0;
+                *changed = true;
+                count += 1;
+            }
+        } else if let Some((x, k)) = try_side(b, a) {
+            if let Ok(ki) = buf.ki64(k)
+                && let Some(slot) = buf.ins_mut(r)
+            {
+                slot.op1 = ki.0;
+                slot.op2 = x.0;
+                *changed = true;
+                count += 1;
+            }
+        }
+    }
+    let Some(lp) = loop_ref else {
+        return count;
+    };
+    let has_deferred_or_callg = refs.iter().any(|&r| buf.op(r) == IrOp::CALLG)
+        || refs
+            .iter()
+            .any(|&r| r > lp && matches!(buf.op(r), IrOp::FSTORE | IrOp::ISTORE | IrOp::ASTORE))
+        || (0..buf.snaps().len() as u32)
+            .any(|n| buf.snap_entries(n).iter().any(|e| e.is_store()));
+    if has_deferred_or_callg {
+        return count;
+    }
+    // 2. For body snapshots (`snap.ins > lp`), redirect plain entries holding:
+    //    - an unguarded `CONV i64.int(x)` -> `x` (when `x` is not a PHI)
+    //    - an unguarded `int ADD(a, b)` when a matching `i64 ADD(a_i64, b_i64)` already
+    //      exists before the snapshot (like `2 * c` and `2 * c + 1` in `twoBlocks`)
+    //    - an unguarded snapshot-only `CONV narrow.int(x)` -> rewrite `r` in-place to
+    //      `CONV narrow.i64(x)` (zero-cost on arm64).
+    let int_to_i64_equiv = |buf: &IrBuf, r: IrRef| -> Option<IrRef> {
+        if r.is_const() || r < IrRef::FIRST || buf.ty(r).is_phi() {
+            return None;
+        }
+        let ins = buf.ins(r);
+        if ins.op() == IrOp::CONV
+            && !ins.t.is_guard()
+            && ins.op2 == conv_i64_int
+            && !ins.ref1().is_const()
+            && !buf.ty(ins.ref1()).is_phi()
+        {
+            return Some(ins.ref1());
+        }
+        None
+    };
+    // Map `int ADD` in the body to its already-computed `i64 ADD` equivalent when present.
+    let mut add_i64: Vec<(IrRef, IrRef)> = Vec::new();
+    for &r in refs {
+        if r <= lp || buf.ty(r).is_phi() {
+            continue;
+        }
+        let ins = buf.ins(r);
+        if ins.op() != IrOp::ADD || ins.t.base() != IrType::INT || ins.t.is_guard() {
+            continue;
+        }
+        let equiv = |x: IrRef| -> Option<IrRef> {
+            int_to_i64_equiv(buf, x)
+                .or_else(|| add_i64.iter().find(|&&(k, _)| k == x).map(|&(_, v)| v))
+        };
+        let (a, b) = (ins.ref1(), ins.ref2());
+        let (a_i64, b_i64) = if let (Some(ai), Some(bi)) = (equiv(a), equiv(b)) {
+            (ai, bi)
+        } else if let (Some(ai), Some(kb)) = (equiv(a), kint(buf, b)) {
+            let Ok(ki) = buf.ki64(kb) else { continue };
+            (ai, ki)
+        } else if let (Some(ka), Some(bi)) = (kint(buf, a), equiv(b)) {
+            let Ok(ki) = buf.ki64(ka) else { continue };
+            (ki, bi)
+        } else {
+            continue;
+        };
+        // Find an already-emitted `i64 ADD(a_i64, b_i64)` in the body.
+        let found = ((lp.0 + 1)..buf.nins().0).map(IrRef).find(|&cand| {
+            let ci = buf.ins(cand);
+            ci.op() == IrOp::ADD
+                && ci.t.base() == IrType::I64
+                && !ci.t.is_phi()
+                && ((ci.ref1() == a_i64 && ci.ref2() == b_i64)
+                    || (ci.ref1() == b_i64 && ci.ref2() == a_i64))
+        });
+        if let Some(wide) = found {
+            add_i64.push((r, wide));
+        }
+    }
+    for n in 0..buf.snaps().len() as u32 {
+        let snap_ins = buf.snaps()[n as usize].ins;
+        if snap_ins <= lp {
+            continue;
+        }
+        for idx in 0..buf.snap_entries(n).len() {
+            let entry = buf.snap_entries(n)[idx];
+            if entry.flags() != 0 {
+                continue;
+            }
+            let r = entry.value();
+            if r.is_const() || r <= lp || buf.ty(r).is_phi() {
+                continue;
+            }
+            if let Some(x) = int_to_i64_equiv(buf, r)
+                && x < snap_ins
+            {
+                buf.snap_entries_mut(n)[idx] = entry.with_value(x);
+                *changed = true;
+                count += 1;
+            } else if let Some(&(_, wide)) = add_i64.iter().find(|&&(k, _)| k == r) {
+                let next_snap_ins = buf
+                    .snaps()
+                    .get(n as usize + 1)
+                    .map_or(buf.nins(), |sn| sn.ins);
+                if wide < snap_ins {
+                    buf.snap_entries_mut(n)[idx] = entry.with_value(wide);
+                    *changed = true;
+                    count += 1;
+                } else if wide == snap_ins
+                    && IrRef(wide.0 + 1) <= next_snap_ins
+                    && !crate::opt::dce::has_side_effect(buf.ins(wide))
+                {
+                    if let Some(snap_mut) = buf.snap_mut(n) {
+                        snap_mut.ins = IrRef(wide.0 + 1);
+                    }
+                    buf.snap_entries_mut(n)[idx] = entry.with_value(wide);
+                    *changed = true;
+                    count += 1;
+                }
+            }
+        }
+    }
+    // 3. Rewrite body-only snapshot-only `CONV narrow.int` -> `CONV narrow.i64` in place.
+    let live = live_mask(buf, refs);
+    for &r in refs {
+        if r <= lp || !live[usize::from(r.ins_number())] {
+            continue;
+        }
+        let ins = buf.ins(r);
+        if ins.op() != IrOp::CONV
+            || ins.t.is_guard()
+            || ins.t.is_phi()
+            || conv_dst(ins.op2).base() != IrType::INT
+        {
+            continue;
+        }
+        let src_ty = conv_src(ins.op2).base();
+        if !matches!(src_ty, IrType::I32 | IrType::U32 | IrType::U16 | IrType::U8) {
+            continue;
+        }
+        // Only if NO live instruction reads `r` (only snapshots do).
+        let used_by_live = refs.iter().any(|&u| {
+            if u <= r || !live[usize::from(u.ins_number())] {
+                return false;
+            }
+            let ui = buf.ins(u);
+            let info = ui.op().info();
+            (info.op1 == crate::ir::Operand::Ref && ui.op1 == r.0)
+                || (info.op2 == crate::ir::Operand::Ref && ui.op2 == r.0)
+        });
+        if used_by_live {
+            continue;
+        }
+        // Clear any dead readers of `r` so no dead instruction sees the widened type.
+        for &u in refs {
+            if u > r && !live[usize::from(u.ins_number())] && buf.op(u) != IrOp::NOP {
+                let ui = buf.ins(u);
+                let info = ui.op().info();
+                if (info.op1 == crate::ir::Operand::Ref && ui.op1 == r.0)
+                    || (info.op2 == crate::ir::Operand::Ref && ui.op2 == r.0)
+                {
+                    if let Some(slot) = buf.ins_mut(u) {
+                        *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+                    }
+                }
+            }
+        }
+        let src_ref = ins.ref1();
+        let new_mode = conv_mode(src_ty, IrType::I64);
+        if let Some(slot) = buf.ins_mut(r) {
+            slot.t = IrType::I64;
+            slot.op2 = new_mode;
+            *changed = true;
+            count += 1;
+        }
+        // Deduplicate any later identical `CONV src_ref src_ty.i64` in the body so RA keeps
+        // both in one register instead of emitting a `mov` between identical copies.
+        for &u in refs {
+            if u <= r {
+                continue;
+            }
+            let ui = buf.ins(u);
+            if ui.op() == IrOp::CONV
+                && ui.ref1() == src_ref
+                && ui.op2 == new_mode
+                && !ui.t.is_phi()
+                && !ui.t.is_guard()
+            {
+                replace_uses(buf, u, r);
+                if let Some(slot) = buf.ins_mut(u) {
+                    *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+                }
+            }
+        }
+    }
+    count
 }
 
 /// Replaces all non-PHI uses of `old` (defined after `new`) with `new`, including snapshot

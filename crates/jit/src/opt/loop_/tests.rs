@@ -313,10 +313,11 @@ snap 3 ins 0011 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 2:0008 ]
 }
 
 /// [`wide_plain`] after the loop optimisation: the load, `unbox_wide` and its guard stay in
-/// the pre-roll; the body adds on the `i64` `PHI`.
+/// the pre-roll; the body adds on the `i64` `PHI`, and the preheader prepares the wide counter
+/// and limit for `opt::narrow`.
 fn wide_looped() -> String {
     trace(
-        WIDE_CONSTS,
+        &format!("{WIDE_CONSTS}k K008 i64 KI64 1\n"),
         "snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
 0002 val SLOAD #1 #0x0
 0003 i64 CALLN 0002 call:74
@@ -330,17 +331,20 @@ snap 2 ins 0009 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 2:0008 ]
 0009 > int SLOAD #0 #0x1
 0010 > nil GT 0009 0008
 snap 3 ins 0011 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 2:0008 ]
-0011 > nil LOOP
-0012 i64 CONV 0008 int.i64
-0013 > + i64 ADDOV 0012 0007
-snap 4 ins 0014 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0013 2:0008 ]
-0014 > + int ADDOV 0008 K004
-snap 5 ins 0015 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0013 2:0014 ]
-0015 > nil LT 0014 0009
-snap 6 ins 0016 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0013 2:0014 ]
-0016 > nil POLL
-0017 i64 PHI 0007 0013
-0018 int PHI 0008 0014
+0011 i64 ADD 0006 K008
+0012 i64 CONV 0009 int.i64
+snap 4 ins 0013 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 2:0008 ]
+0013 > nil LOOP
+0014 i64 CONV 0008 int.i64
+0015 > + i64 ADDOV 0014 0007
+snap 5 ins 0016 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0015 2:0008 ]
+0016 > + int ADDOV 0008 K004
+snap 6 ins 0017 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0015 2:0016 ]
+0017 > nil LT 0016 0009
+snap 7 ins 0018 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0015 2:0016 ]
+0018 > nil POLL
+0019 i64 PHI 0007 0015
+0020 int PHI 0008 0016
 ",
     )
 }

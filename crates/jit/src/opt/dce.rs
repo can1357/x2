@@ -79,10 +79,28 @@ pub fn dce(buf: &mut IrBuf) -> usize {
 
 /// Points plain snapshot entries holding `BOX x` of a directly boxable `x` at `x`: an
 /// exit boxes typed entries itself, so a box computed (and kept in a register) only for
-/// snapshots becomes dead. Values carrying the `PHI` flag are left alone (in a loop body they
-/// are the previous iteration's).
-fn unbox_snapshot_entries(buf: &mut IrBuf) {
+/// snapshots becomes dead. A `PHI` operand `x` is also unboxed when `BOX x` and the snapshot
+/// lie on the same side of `LOOP` and the snapshot precedes the `PHI`'s right-side update.
+pub(crate) fn unbox_snapshot_entries(buf: &mut IrBuf) {
+    let loop_ref = {
+        let lp = buf.chain(IrOp::LOOP);
+        (!lp.is_const() && lp >= IrRef::FIRST).then_some(lp)
+    };
+    let phi_right = |buf: &IrBuf, x: IrRef| -> Option<IrRef> {
+        let mut at = buf.chain(IrOp::PHI);
+        let mut earliest: Option<IrRef> = None;
+        while !at.is_const() && at >= IrRef::FIRST {
+            let p = buf.ins(at);
+            if p.ref1() == x {
+                let right = p.ref2();
+                earliest = Some(earliest.map_or(right, |prev| prev.min(right)));
+            }
+            at = IrRef(p.prev);
+        }
+        earliest
+    };
     for n in 0..buf.snaps().len() as u32 {
+        let snap_ins = buf.snaps()[n as usize].ins;
         for index in 0..buf.snap_entries(n).len() {
             let entry = buf.snap_entries(n)[index];
             let r = entry.value();
@@ -94,14 +112,28 @@ fn unbox_snapshot_entries(buf: &mut IrBuf) {
                 continue;
             }
             let x = ins.ref1();
-            let t = buf.ty(x);
-            if !x.is_const()
-                && !t.is_phi()
-                && (matches!(t.base(), IrType::INT | IrType::FLT | IrType::BOOL)
-                    || (t.base().is_heap() && !buf.op(x).is_sinkable()))
-            {
-                buf.snap_entries_mut(n)[index] = entry.with_value(x);
+            if x.is_const() {
+                continue;
             }
+            let t = buf.ty(x);
+            if !(matches!(t.base(), IrType::INT | IrType::FLT | IrType::BOOL)
+                || (t.base().is_heap() && !buf.op(x).is_sinkable()))
+            {
+                continue;
+            }
+            if t.is_phi() {
+                let Some(lp) = loop_ref else {
+                    continue;
+                };
+                if x < lp {
+                    if (r <= lp && snap_ins > lp)
+                        || phi_right(buf, x).is_none_or(|right| snap_ins > right)
+                    {
+                        continue;
+                    }
+                }
+            }
+            buf.snap_entries_mut(n)[index] = entry.with_value(x);
         }
     }
 }
