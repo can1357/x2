@@ -40,6 +40,7 @@
 mod arena;
 mod error;
 mod heap;
+mod image;
 mod kind;
 mod large;
 mod mapping;
@@ -63,6 +64,10 @@ pub use heap::{
     HeapStats,
     HeapUsage, Liveness, PAUSE_BUCKETS, RootSource, Roots, Stress, UnpublishedAllocation,
     ValueStack,
+};
+pub use image::{
+    ArenaChunkImage, ChunkImage, GtChunkImage, HeapImage, ImageClassifier, ImageReader,
+    ImageRefusal, ImageWriter, LargeImage, Relocation, SpanImage, U32Words, U64Words,
 };
 pub use kind::{KindOps, ReleaseFn, SizeFn, TraceFn};
 pub use large::OWN_MAPPING_ABOVE;

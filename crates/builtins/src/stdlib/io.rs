@@ -180,7 +180,8 @@ pub(crate) fn install_builtins_open(vm: &mut VmThread, builtins: Value) -> PyRes
     open::install_builtin(vm, builtins)
 }
 
-fn install_stream_types(vm: &mut VmThread) -> PyResult<()> {
+/// Creates the `_io` stream classes once per interpreter (idempotent).
+pub(crate) fn install_stream_types(vm: &mut VmThread) -> PyResult<()> {
     base::install(vm)?;
     file::install(vm)?;
     buffered::install(vm)?;

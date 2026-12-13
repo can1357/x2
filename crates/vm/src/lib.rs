@@ -88,6 +88,7 @@ pub mod generator;
 pub mod gil;
 pub mod heap_profile;
 pub mod hot;
+pub mod image;
 pub mod import;
 pub mod interpreters;
 pub mod jit_api;

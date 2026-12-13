@@ -49,6 +49,23 @@ impl Subclasses {
         self.added = true;
     }
 
+    /// The live rows as `(base, subclasses in creation order)`, for a heap image (ADR 0213).
+    pub(crate) fn image_rows(&self) -> Vec<(NonNull<GcHeader>, Vec<NonNull<GcHeader>>)> {
+        self.rows
+            .iter()
+            .map(|(&base, row)| (base, row.iter().flatten().copied().collect()))
+            .collect()
+    }
+
+    /// Restores the rows [`Self::image_rows`] captured, at their new addresses.
+    pub(crate) fn image_restore(&mut self, rows: Vec<(NonNull<GcHeader>, Vec<NonNull<GcHeader>>)>) {
+        self.rows = rows
+            .into_iter()
+            .map(|(base, row)| (base, row.into_iter().map(Some).collect()))
+            .collect();
+        self.added = true;
+    }
+
     /// Forgets `subclass` as a direct subclass of `base` (a `__bases__` assignment).
     pub fn remove(&mut self, base: Gc<Type>, subclass: Gc<Type>) {
         if let Some(row) = self.rows.get_mut(&header(base))

@@ -260,6 +260,16 @@ impl BuiltinTypes {
     /// The table before bootstrap: no type allocated.
     pub(crate) const EMPTY: Self = Self([None; BuiltinType::COUNT]);
 
+    /// The table by [`BuiltinType`] index, for a heap image (ADR 0213).
+    pub(crate) const fn slots(&self) -> &[Option<Gc<Type>>; BuiltinType::COUNT] {
+        &self.0
+    }
+
+    /// [`Self::slots`], to restore.
+    pub(crate) const fn image_slots(&mut self) -> &mut [Option<Gc<Type>>; BuiltinType::COUNT] {
+        &mut self.0
+    }
+
     /// Every allocated builtin type object; the GC roots this table holds.
     pub(crate) fn iter(&self) -> impl Iterator<Item = Gc<Type>> + '_ {
         self.0.iter().flatten().copied()

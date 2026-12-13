@@ -8,6 +8,7 @@ use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, dict, instance,
     int, intern, list, number, repr, string, tuple, typeops,
 };
+use vm::image::Profile;
 use vm::{StateKey, TypeKey, VmThread, function, traceback};
 
 /// Registry identity of the read-only interpreter version record.
@@ -205,14 +206,7 @@ pub(crate) fn get(rt: &mut Rt, name: &'static str) -> PyResult<Option<Value>> {
 }
 
 pub(crate) fn install(vm: &mut VmThread, options: &InstallOptions) -> PyResult<()> {
-    // The file finder tries the C API's extension suffixes (x2's own and the stable ABI's)
-    // before `.py`, and CPython's version-specific and free-threaded stable-ABI binaries after
-    // it (to refuse them by name; ADRs 0056, 0078).
-    #[cfg(not(target_os = "emscripten"))]
-    vm::import::set_extension_suffixes(
-        capi::dynload::EXTENSION_SUFFIXES,
-        capi::dynload::foreign_extension_suffixes(),
-    );
+    install_extension_suffixes();
     let sys = modules::new(vm, "sys")?;
     vm.set_sys_module(sys);
     let hooks = list::from_slice(&mut vm.rt, &[])?;
@@ -222,49 +216,8 @@ pub(crate) fn install(vm: &mut VmThread, options: &InstallOptions) -> PyResult<(
         Value::int(5000).expect("default interval"),
     );
     modules::add(vm, sys, "modules", vm.modules())?;
-    let argv = list::from_slice(&mut vm.rt, &[])?;
-    let argv_list = Gc::<list::List>::exact(argv).expect("list");
-    if options.argv.is_empty() {
-        let empty = vm.rt.shared().consts.empty_str;
-        list::append(&mut vm.rt, argv_list, empty)?;
-    } else {
-        for arg in &options.argv {
-            let text = string::from_str(&mut vm.rt, arg)?;
-            list::append(&mut vm.rt, argv_list, text)?;
-        }
-    }
-    modules::add(vm, sys, "argv", argv)?;
-    let defaults;
-    let paths = if let Some(paths) = &options.path {
-        paths
-    } else {
-        let directory = options.argv.first().map_or_else(String::new, |script| {
-            let main_path = vm::program::main_path(script);
-            let absolute = std::path::PathBuf::from(main_path);
-            let resolved = absolute.canonicalize().unwrap_or(absolute);
-            resolved.parent().map_or_else(String::new, |directory| {
-                directory
-                    .canonicalize()
-                    .unwrap_or_else(|_| directory.to_path_buf())
-                    .to_string_lossy()
-                    .into_owned()
-            })
-        });
-        defaults = vec![
-            directory,
-            vm::import::default_stdlib_path()
-                .to_string_lossy()
-                .into_owned(),
-        ];
-        &defaults
-    };
-    let path = list::from_slice(&mut vm.rt, &[])?;
-    let path_list = Gc::<list::List>::exact(path).expect("list");
-    for entry in paths {
-        let text = string::from_str(&mut vm.rt, entry)?;
-        list::append(&mut vm.rt, path_list, text)?;
-    }
-    modules::add(vm, sys, "path", path)?;
+    install_argv(vm, sys, options)?;
+    install_path(vm, sys, options)?;
     for def in METHODS.iter().chain(vm::trace::SYS_METHODS) {
         modules::native(&mut vm.rt, sys, def)?;
     }
@@ -340,6 +293,96 @@ pub(crate) fn install(vm: &mut VmThread, options: &InstallOptions) -> PyResult<(
         modules::add(vm, sys, backup, value)?;
     }
     Ok(())
+}
+
+/// `sys.path`: the invocation's, or the script's directory and the standard library.
+fn install_path(vm: &mut VmThread, sys: Value, options: &InstallOptions) -> PyResult<()> {
+    let defaults;
+    let paths = if let Some(paths) = &options.path {
+        paths
+    } else {
+        let directory = options.argv.first().map_or_else(String::new, |script| {
+            let main_path = vm::program::main_path(script);
+            let absolute = std::path::PathBuf::from(main_path);
+            let resolved = absolute.canonicalize().unwrap_or(absolute);
+            resolved.parent().map_or_else(String::new, |directory| {
+                directory
+                    .canonicalize()
+                    .unwrap_or_else(|_| directory.to_path_buf())
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        });
+        defaults = vec![
+            directory,
+            vm::import::default_stdlib_path()
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        &defaults
+    };
+    let path = list::from_slice(&mut vm.rt, &[])?;
+    let path_list = Gc::<list::List>::exact(path).expect("list");
+    for entry in paths {
+        let text = string::from_str(&mut vm.rt, entry)?;
+        list::append(&mut vm.rt, path_list, text)?;
+    }
+    modules::add(vm, sys, "path", path)
+}
+
+/// The process-bound part of [`install`]: what a heap image (ADR 0213) of `profile` does
+/// not hold, run again on an interpreter restored from one (and after a capture): the
+/// extension suffixes (process-wide), `sys.argv`, `sys.orig_argv`, and for the `Base`
+/// profile `sys.path` (since `Base` does not key `PYTHONPATH`). The installation location
+/// (`sys.prefix`, `sys.executable`, etc.) is already in both images, keyed by executable and
+/// stdlib stamps.
+///
+/// # Errors
+/// Allocation failures.
+pub(crate) fn install_process_state(
+    vm: &mut VmThread,
+    options: &InstallOptions,
+    profile: Profile,
+) -> PyResult<()> {
+    install_extension_suffixes();
+    let sys = vm.sys_module();
+    install_argv(vm, sys, options)?;
+    if profile == Profile::Base {
+        install_path(vm, sys, options)?;
+    }
+    install_orig_argv(vm, sys)
+}
+
+/// The file finder tries the C API's extension suffixes (x2's own and the stable ABI's)
+/// before `.py`, and CPython's version-specific and free-threaded stable-ABI binaries after
+/// it (to refuse them by name; ADRs 0056, 0078).
+fn install_extension_suffixes() {
+    #[cfg(not(target_os = "emscripten"))]
+    vm::import::set_extension_suffixes(
+        capi::dynload::EXTENSION_SUFFIXES,
+        capi::dynload::foreign_extension_suffixes(),
+    );
+}
+
+/// `sys.argv`: the script and its arguments, or `['']`.
+fn install_argv(vm: &mut VmThread, sys: Value, options: &InstallOptions) -> PyResult<()> {
+    let argv = list::from_slice(&mut vm.rt, &[])?;
+    let argv_list = Gc::<list::List>::exact(argv).expect("list");
+    // A start-up built for a heap image holds no arguments: `install_process_state` fills
+    // `sys.argv` after the capture or restore.
+    if vm::image::capturing() {
+        return modules::add(vm, sys, "argv", argv);
+    }
+    if options.argv.is_empty() {
+        let empty = vm.rt.shared().consts.empty_str;
+        list::append(&mut vm.rt, argv_list, empty)?;
+    } else {
+        for arg in &options.argv {
+            let text = string::from_str(&mut vm.rt, arg)?;
+            list::append(&mut vm.rt, argv_list, text)?;
+        }
+    }
+    modules::add(vm, sys, "argv", argv)
 }
 
 /// `sys.get_coroutine_origin_tracking_depth()`: this thread's `cr_origin` depth.
@@ -1567,6 +1610,26 @@ fn install_environment(vm: &mut VmThread, sys: Value) -> PyResult<()> {
         "copyright",
         "Copyright (c) 2001 Python Software Foundation.\nAll Rights Reserved.\n\nCopyright (c) 2000 BeOpen.com.\nAll Rights Reserved.\n\nCopyright (c) 1995-2001 Corporation for National Research Initiatives.\nAll Rights Reserved.\n\nCopyright (c) 1991-1995 Stichting Mathematisch Centrum, Amsterdam.\nAll Rights Reserved.",
     )?;
+    install_location(vm, sys)?;
+    let implementation = intern::intern_static(&mut vm.rt, "x2")?;
+    let empty = vm.rt.shared().consts.empty_str;
+    let git = tuple::from_slice(&mut vm.rt, &[implementation, empty, empty])?;
+    modules::add(vm, sys, "_git", git)?;
+    let names = list::from_slice(&mut vm.rt, &[])?;
+    let name_list = Gc::<list::List>::exact(names).expect("stdlib names");
+    for name in STDLIB_MODULE_NAMES.split_ascii_whitespace() {
+        let name = intern::intern_static(&mut vm.rt, name)?;
+        list::append(&mut vm.rt, name_list, name)?;
+    }
+    let frozen = vm.rt.ty(BuiltinType::FrozenSet).value(&vm.rt);
+    let names = objects::call::call(&mut vm.rt, frozen, &[names], Value::NONE)?;
+    modules::add(vm, sys, "stdlib_module_names", names)
+}
+
+/// The installation's location: `sys.prefix`, `exec_prefix`, `base_prefix`,
+/// `base_exec_prefix`, `platlibdir` and `_stdlib_dir` from the standard library's directory,
+/// `sys.executable` and `_base_executable`, and `sys.orig_argv`.
+fn install_location(vm: &mut VmThread, sys: Value) -> PyResult<()> {
     let stdlib = vm::import::default_stdlib_path();
     let stdlib = stdlib
         .canonicalize()
@@ -1597,26 +1660,21 @@ fn install_environment(vm: &mut VmThread, sys: Value) -> PyResult<()> {
     };
     modules::add(vm, sys, "executable", executable)?;
     modules::add(vm, sys, "_base_executable", executable)?;
+    install_orig_argv(vm, sys)
+}
+
+/// `sys.orig_argv`: the process's arguments.
+fn install_orig_argv(vm: &mut VmThread, sys: Value) -> PyResult<()> {
     let arguments = list::from_slice(&mut vm.rt, &[])?;
     let argument_list = Gc::<list::List>::exact(arguments).expect("argument list");
-    for argument in std::env::args_os() {
-        let text = os_string(&mut vm.rt, &argument)?;
-        list::append(&mut vm.rt, argument_list, text)?;
+    // A start-up built for a heap image holds no arguments (as `sys.argv`).
+    if !vm::image::capturing() {
+        for argument in std::env::args_os() {
+            let text = os_string(&mut vm.rt, &argument)?;
+            list::append(&mut vm.rt, argument_list, text)?;
+        }
     }
-    modules::add(vm, sys, "orig_argv", arguments)?;
-    let implementation = intern::intern_static(&mut vm.rt, "x2")?;
-    let empty = vm.rt.shared().consts.empty_str;
-    let git = tuple::from_slice(&mut vm.rt, &[implementation, empty, empty])?;
-    modules::add(vm, sys, "_git", git)?;
-    let names = list::from_slice(&mut vm.rt, &[])?;
-    let name_list = Gc::<list::List>::exact(names).expect("stdlib names");
-    for name in STDLIB_MODULE_NAMES.split_ascii_whitespace() {
-        let name = intern::intern_static(&mut vm.rt, name)?;
-        list::append(&mut vm.rt, name_list, name)?;
-    }
-    let frozen = vm.rt.ty(BuiltinType::FrozenSet).value(&vm.rt);
-    let names = objects::call::call(&mut vm.rt, frozen, &[names], Value::NONE)?;
-    modules::add(vm, sys, "stdlib_module_names", names)
+    modules::add(vm, sys, "orig_argv", arguments)
 }
 
 fn namespace_new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {

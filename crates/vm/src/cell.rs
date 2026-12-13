@@ -62,6 +62,8 @@ pub fn set_external(rt: &Rt, cell: Gc<ClosureCell>, value: Value) {
 /// Registers the `Cell` family and the `cell` type's layout.
 pub fn init(rt: &mut Rt) {
     rt.register_kind::<ClosureCell>();
+    // A cell holds one value: heap images take it as it is.
+    rt.admit_image_kind(ObjKind::Cell, 0..0);
     rt.set_builtin_layout(
         BuiltinType::Cell,
         InstanceLayout {

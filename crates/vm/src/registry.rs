@@ -25,6 +25,7 @@
 //! declare keys without the vm knowing them. Both tables are GC roots.
 
 use core::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// The next type slot number to hand out, plus one (0 marks an unassigned key).
 static NEXT_TYPE_SLOT: AtomicU32 = AtomicU32::new(1);
@@ -32,6 +33,53 @@ static NEXT_TYPE_SLOT: AtomicU32 = AtomicU32::new(1);
 static NEXT_STATE_SLOT: AtomicU32 = AtomicU32::new(1);
 /// The next per-thread state slot number to hand out, plus one.
 static NEXT_THREAD_SLOT: AtomicU32 = AtomicU32::new(1);
+
+/// The keys holding the type slots handed out, by slot: their [`KeySlot`]'s address (a
+/// static), for heap images (ADR 0213), which record values by key, not by slot number.
+static TYPE_KEYS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// [`TYPE_KEYS`] for state slots.
+static STATE_KEYS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// [`TYPE_KEYS`] for per-thread state slots.
+static THREAD_KEYS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// The three slot spaces of the registry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SlotSpace {
+    /// [`TypeKey`]s.
+    Types,
+    /// Per-interpreter [`StateKey`]s.
+    States,
+    /// Per-thread [`StateKey`]s.
+    Threads,
+}
+
+impl SlotSpace {
+    fn tables(self) -> (&'static AtomicU32, &'static Mutex<Vec<usize>>) {
+        match self {
+            Self::Types => (&NEXT_TYPE_SLOT, &TYPE_KEYS),
+            Self::States => (&NEXT_STATE_SLOT, &STATE_KEYS),
+            Self::Threads => (&NEXT_THREAD_SLOT, &THREAD_KEYS),
+        }
+    }
+
+    /// The address of the key slot that owns `slot`, if one was handed out.
+    pub(crate) fn key_of(self, slot: usize) -> Option<usize> {
+        let keys = self.tables().1.lock().unwrap_or_else(PoisonError::into_inner);
+        keys.get(slot).copied().filter(|&address| address != 0)
+    }
+
+    /// The slot of the key slot at `address`, assigning one on first use: how a restored heap
+    /// image places a value recorded under a key.
+    ///
+    /// # Safety
+    /// `address` is the address of a key's [`KeySlot`] in this space, a `static` of this
+    /// process.
+    pub(crate) unsafe fn slot_of(self, address: usize) -> usize {
+        // SAFETY: the caller guarantees a live static key slot of this space.
+        let slot = unsafe { &*core::ptr::with_exposed_provenance::<KeySlot>(address) };
+        slot.assign(self)
+    }
+}
 
 /// The state keys whose values belong to each thread rather than to the interpreter
 /// (docs/design/threads.md §3.3): the current `contextvars` context and the C API's saved
@@ -101,18 +149,27 @@ impl KeySlot {
         }
     }
 
-    /// The slot, taking the next number from `next` on first use (a lost race wastes a
-    /// number, harmlessly).
-    fn assign(&self, next: &AtomicU32) -> usize {
+    /// The slot, taking the next number of `space` on first use (a lost race wastes a
+    /// number, harmlessly) and recording which key owns it.
+    fn assign(&self, space: SlotSpace) -> usize {
         if let Some(slot) = self.get() {
             return slot;
         }
+        let (next, keys) = space.tables();
         let fresh = next.fetch_add(1, Ordering::Relaxed);
         match self
             .0
             .compare_exchange(0, fresh, Ordering::AcqRel, Ordering::Acquire)
         {
-            Ok(_) => fresh as usize - 1,
+            Ok(_) => {
+                let slot = fresh as usize - 1;
+                let mut keys = keys.lock().unwrap_or_else(PoisonError::into_inner);
+                if keys.len() <= slot {
+                    keys.resize(slot + 1, 0);
+                }
+                keys[slot] = core::ptr::from_ref(self).expose_provenance();
+                slot
+            }
             Err(assigned) => assigned as usize - 1,
         }
     }
@@ -150,7 +207,7 @@ impl TypeKey {
 
     /// The key's slot, assigning the next free one on first use.
     pub(crate) fn assign_slot(&self) -> usize {
-        self.slot.assign(&NEXT_TYPE_SLOT)
+        self.slot.assign(SlotSpace::Types)
     }
 }
 
@@ -200,9 +257,9 @@ impl StateKey {
     /// The key's slot, assigning the next free one on first use.
     pub(crate) fn assign_slot(&self) -> usize {
         if self.per_thread {
-            self.slot.assign(&NEXT_THREAD_SLOT)
+            self.slot.assign(SlotSpace::Threads)
         } else {
-            self.slot.assign(&NEXT_STATE_SLOT)
+            self.slot.assign(SlotSpace::States)
         }
     }
 }

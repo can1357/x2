@@ -100,6 +100,24 @@ struct NamedProjection {
     indices: Box<[Cell<u8>]>,
 }
 
+/// The part of [`ShapeIds`] a heap image holds ([`ShapeIds::image_contents`]).
+pub(crate) struct ShapeImage {
+    /// Each ordered layout of spelling IDs and its shape ID.
+    pub(crate) ids: Vec<(Box<[u32]>, u16)>,
+    /// Each spelling (code points) and its ID.
+    pub(crate) spellings: Vec<(Box<[u32]>, u32)>,
+    /// The words the spellings and layouts retain.
+    pub(crate) words: usize,
+    /// Add transitions: (source shape, address of the interned added key) to template.
+    pub(crate) transitions: Vec<((u16, usize), Gc<FrozenDict>)>,
+    /// Delete transitions: (source shape, deleted entry) to template.
+    pub(crate) deletions: Vec<((u16, u8), Gc<FrozenDict>)>,
+    /// The empty-literal template.
+    pub(crate) empty: Option<Gc<FrozenDict>>,
+    /// The JS symbol type.
+    pub(crate) symbol_type: Option<Gc<Type>>,
+}
+
 #[derive(Default)]
 pub struct ShapeIds {
     ids: FastMap<Box<[u32]>, u16>,
@@ -139,6 +157,83 @@ pub struct ShapeIds {
 }
 
 impl ShapeIds {
+    /// What a heap image (ADR 0213) keeps of the table: the shape IDs and spellings (keyed by
+    /// text, so they hold in any process), the Python add and delete transitions, the
+    /// empty-literal template and the symbol type; `None` while plain layouts, JS templates,
+    /// spreads or accessor tables exist (keyed by this runtime's hashes or addresses). The
+    /// per-site, per-name and fingerprint caches are dropped: they rebuild on use.
+    pub(crate) fn image_contents(&self) -> Option<ShapeImage> {
+        let Self {
+            ids,
+            spellings,
+            words,
+            scratch: _,
+            spelling: _,
+            slots: _,
+            plain,
+            named: _,
+            transitions,
+            deletions,
+            js_templates,
+            exemplars: _,
+            spreads,
+            accessors,
+            accessor_edges,
+            additions: _,
+            empty,
+            symbol_type,
+        } = self;
+        if !plain.borrow().is_empty()
+            || !js_templates.is_empty()
+            || !spreads.is_empty()
+            || !accessors.is_empty()
+            || !accessor_edges.is_empty()
+        {
+            return None;
+        }
+        let mut ids: Vec<(Box<[u32]>, u16)> =
+            ids.iter().map(|(layout, &id)| (layout.clone(), id)).collect();
+        ids.sort_unstable_by_key(|&(_, id)| id);
+        let mut spellings: Vec<(Box<[u32]>, u32)> =
+            spellings.iter().map(|(text, &id)| (text.clone(), id)).collect();
+        spellings.sort_unstable_by_key(|&(_, id)| id);
+        let mut transitions: Vec<((u16, usize), Gc<FrozenDict>)> =
+            transitions.iter().map(|(&edge, &template)| (edge, template)).collect();
+        transitions.sort_unstable_by_key(|&(edge, _)| edge);
+        let mut deletions: Vec<((u16, u8), Gc<FrozenDict>)> =
+            deletions.iter().map(|(&edge, &template)| (edge, template)).collect();
+        deletions.sort_unstable_by_key(|&(edge, _)| edge);
+        Some(ShapeImage {
+            ids,
+            spellings,
+            words: *words,
+            transitions,
+            deletions,
+            empty: *empty,
+            symbol_type: *symbol_type,
+        })
+    }
+
+    /// Fills a fresh table with what [`Self::image_contents`] kept, moved to the restored heap.
+    pub(crate) fn image_restore(&mut self, image: ShapeImage) {
+        let ShapeImage {
+            ids,
+            spellings,
+            words,
+            transitions,
+            deletions,
+            empty,
+            symbol_type,
+        } = image;
+        self.ids = ids.into_iter().collect();
+        self.spellings = spellings.into_iter().collect();
+        self.words = words;
+        self.transitions = transitions.into_iter().collect();
+        self.deletions = deletions.into_iter().collect();
+        self.empty = empty;
+        self.symbol_type = symbol_type;
+    }
+
     pub(crate) fn report(&self, roots: &mut gc::Roots<'_>) {
         self.plain.borrow().report(roots);
         if let Some(ty) = self.symbol_type {
@@ -302,6 +397,14 @@ pub fn shape_excludes(dict: Gc<Dict>, key: Gc<Str>) -> bool {
 
 const fn key_bit(hash: i64) -> u16 {
     1u16.wrapping_shl(hash as u32)
+}
+
+/// The key filter of a sealed literal template (`make_template`), under the runtime's hash
+/// key: a heap image recomputes it after a restore (ADR 0213).
+pub(super) fn template_filter(rt: &Rt, table: Gc<Dict>) -> u16 {
+    (0..table.used())
+        .filter_map(|index| Gc::<Str>::exact(table.entry_unhashed(index).key))
+        .fold(0, |filter, text| filter | key_bit(string::hash(rt, text)))
 }
 
 /// Builds an exact frozen template from already rooted, ordered, distinct string keys.

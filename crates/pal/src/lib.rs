@@ -2,6 +2,7 @@
 
 pub mod clock;
 pub mod counters;
+pub mod executable;
 #[cfg_attr(target_os = "emscripten", path = "memory/emscripten.rs")]
 pub mod memory;
 #[cfg(all(unix, not(target_os = "emscripten")))]

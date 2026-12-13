@@ -36,6 +36,12 @@ struct Projection {
 }
 
 impl Layouts {
+    /// Whether no layout was registered and no projection made (a heap image, ADR 0213,
+    /// carries none: their keys are fingerprints and hashes of this runtime).
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_fingerprint.is_empty() && self.projections.is_empty()
+    }
+
     pub(super) fn report(&self, roots: &mut gc::Roots<'_>) {
         for layout in self.by_fingerprint.values() {
             roots.values(&layout.keys);

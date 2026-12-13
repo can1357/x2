@@ -39,6 +39,10 @@ use crate::typeobj::{MethodDef, Type, TypeFlags};
 use crate::warnings::WarningHook;
 use crate::weakref::WeakTable;
 
+mod image;
+
+pub use image::PendingRuntime;
+
 /// True when `value` is a lazy-import object: its type carries [`TypeFlags::LAZY_IMPORT`]
 /// (needs no runtime, for interpreter leaf paths).
 #[inline(always)]
@@ -322,6 +326,8 @@ pub struct RtShared {
     pub js_random_state: [u64; 2],
     /// The last seed supplied to this realm's `Math.random` generator.
     pub js_random_seed: u32,
+    /// The kinds defined above this crate that heap images admit ([`Rt::admit_image_kind`]).
+    pub(crate) image_kinds: crate::image::AdmittedKinds,
 }
 
 /// The runtime context. See the module docs.
@@ -405,15 +411,21 @@ impl RtShared {
 
     /// Initializes the shared state with an empty heap and no registered types yet.
     pub fn new(config: RtConfig, hooks: Hooks) -> Result<Self, HeapError> {
-        let secret = hash_secret(config.hash_seed);
-        Ok(Self {
+        Ok(Self::with_heap(config.hash_seed, hooks, Heap::new(config.heap)?))
+    }
+
+    /// The shared state over `heap`, with no registered types yet, its hash key from
+    /// `hash_seed` (`PYTHONHASHSEED`; `None` picks a random key).
+    fn with_heap(hash_seed: Option<u64>, hooks: Hooks, heap: Heap) -> Self {
+        let secret = hash_secret(hash_seed);
+        Self {
             consts: Singletons::EMPTY,
             interned: Interned::new(),
             hash_key: [secret[0], secret[1]],
             hash_salt: secret[2],
             int_max_str_digits: Rt::DEFAULT_INT_MAX_STR_DIGITS,
             cpu_count: -1,
-            heap: Heap::new(config.heap)?,
+            heap,
             hooks,
             types: BuiltinTypes::EMPTY,
             traceback_type: None,
@@ -449,7 +461,8 @@ impl RtShared {
             literal_shapes: crate::dict::ShapeIds::default(),
             js_random_state: [0; 2],
             js_random_seed: 0,
-        })
+            image_kinds: crate::image::AdmittedKinds::default(),
+        }
     }
     /// Reports the interpreter-wide object-runtime roots, without any thread-local roots.
     ///

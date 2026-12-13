@@ -331,6 +331,32 @@ fn report_callback_error(rt: &mut Rt, callback: Value) {
     rt.report_unraisable(exception, Value::NONE, &message);
 }
 
+/// A weak table as a heap image holds it ([`WeakTable::image_entries`]).
+pub(crate) struct WeakImage {
+    /// The entries, oldest first.
+    pub(crate) entries: Vec<WeakEntry>,
+    /// Registered references.
+    pub(crate) references: usize,
+    /// Registered references with a callback.
+    pub(crate) with_callback: usize,
+    /// The `seq` of the next entry.
+    pub(crate) next_seq: u64,
+}
+
+/// One referent of a [`WeakImage`] and its references.
+pub(crate) struct WeakEntry {
+    /// The referent.
+    pub(crate) referent: NonNull<GcHeader>,
+    /// When the entry was made.
+    pub(crate) seq: u64,
+    /// Its basic `weakref.ref`, if any.
+    pub(crate) basic_ref: Option<Gc<WeakRef>>,
+    /// Its basic proxy, if any.
+    pub(crate) basic_proxy: Option<Gc<WeakRef>>,
+    /// Every other reference, oldest first.
+    pub(crate) others: Vec<Gc<WeakRef>>,
+}
+
 /// The references to one referent, in the pieces CPython's order is built from.
 #[derive(Default)]
 struct Referent {
@@ -429,6 +455,71 @@ impl WeakTable {
             probes: Cell::new(0),
             swept: 0,
         }
+    }
+
+    /// The table for a heap image (ADR 0213): its entries in the order they were made, and its
+    /// counters; `None` while callbacks are queued or being run.
+    pub(crate) fn image_entries(&self) -> Option<WeakImage> {
+        if !self.queue.is_empty() || self.servicing {
+            return None;
+        }
+        let mut entries: Vec<WeakEntry> = self
+            .referents
+            .iter()
+            .map(|(&referent, entry)| WeakEntry {
+                referent,
+                seq: entry.seq,
+                basic_ref: entry.basic_ref,
+                basic_proxy: entry.basic_proxy,
+                others: entry.others.clone(),
+            })
+            .collect();
+        entries.sort_unstable_by_key(|entry| entry.seq);
+        Some(WeakImage {
+            entries,
+            references: self.references,
+            with_callback: self.with_callback,
+            next_seq: self.next_seq,
+        })
+    }
+
+    /// Fills an empty table with what [`Self::image_entries`] captured, moved to the restored
+    /// heap. No entry is young: the capture followed a full collection.
+    pub(crate) fn image_restore(&mut self, image: WeakImage) {
+        let WeakImage {
+            entries,
+            references,
+            with_callback,
+            next_seq,
+        } = image;
+        self.referents.reserve(entries.len());
+        self.order.reserve(entries.len());
+        for entry in entries {
+            self.order.push((entry.referent, entry.seq));
+            self.referents.insert(
+                entry.referent,
+                Referent {
+                    basic_ref: entry.basic_ref,
+                    basic_proxy: entry.basic_proxy,
+                    others: entry.others,
+                    young: false,
+                    seq: entry.seq,
+                },
+            );
+        }
+        self.references = references;
+        self.with_callback = with_callback;
+        self.next_seq = next_seq;
+    }
+
+    /// The callback hook, for a heap image.
+    pub(crate) const fn hook(&self) -> Option<WeakrefCallbackHook> {
+        self.hook
+    }
+
+    /// Restores the callback hook of a heap image.
+    pub(crate) const fn set_hook(&mut self, hook: Option<WeakrefCallbackHook>) {
+        self.hook = hook;
     }
 
     /// The entry of `target`, if it has references.

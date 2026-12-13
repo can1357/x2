@@ -68,6 +68,22 @@ impl FrozenDict {
     }
 }
 
+/// Rebuilds a restored frozendict's index under the runtime's hash key, forgets its cached
+/// hash and, for a sealed literal template, recomputes its key filter (ADR 0213).
+///
+/// # Errors
+/// The exception of a hash, which a captured image never raises.
+pub(crate) fn image_rehash(rt: &mut Rt, frozen: Gc<FrozenDict>) -> PyResult<()> {
+    frozen.hashed.set(false);
+    super::image_rehash(rt, FrozenDict::table(frozen))?;
+    if frozen.literal_shape.get() != 0 {
+        frozen
+            .key_filter
+            .set(super::literal::template_filter(rt, FrozenDict::table(frozen)));
+    }
+    Ok(())
+}
+
 /// The dict table behind `value`: a dict, a frozendict, or an instance of a subclass of
 /// either; `None` for anything else.
 #[inline]

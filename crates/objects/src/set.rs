@@ -97,6 +97,11 @@ pub struct FrozenSet {
     hashed: Cell<bool>,
 }
 
+impl FrozenSet {
+    /// Byte offset of `hashed`, cleared at heap-image capture (ADR 0213).
+    pub(crate) const HASHED_OFFSET: usize = core::mem::offset_of!(Self, hashed);
+}
+
 // SAFETY: C layout, zero-valid cells, traced table and its heap buffer.
 unsafe impl HeapObject for FrozenSet {
     const KIND: ObjKind = ObjKind::FrozenSet;
@@ -363,8 +368,64 @@ const unsafe fn place(entries: *mut Entry, cap: usize, entry: Entry) {
     }
 }
 
-/// The largest table [`compact`] rebuilds in place, through a stack copy of its entries.
-pub const COMPACT_MAX: usize = 64;
+/// Recomputes the stored hash of every element of the set or frozenset `object` under the
+/// runtime's hash key and reinserts the elements, dropping dummies, for a heap image
+/// restored in another process (ADR 0213); a frozenset's cached hash is forgotten.
+///
+/// # Errors
+/// The exception of an element's `__hash__` (an image holds only elements hashed natively).
+///
+/// # Safety
+/// `object` is a live set or frozenset.
+pub(crate) unsafe fn image_rehash(rt: &mut Rt, object: NonNull<GcHeader>) -> PyResult<()> {
+    // SAFETY: the caller guarantees a live set or frozenset.
+    let set = unsafe {
+        if object.as_ref().kind() == ObjKind::FrozenSet {
+            let frozen = Gc::<FrozenSet>::from_header(object);
+            frozen.hashed.set(false);
+            SetRef::Frozen(frozen)
+        } else {
+            SetRef::Mutable(Gc::<Set>::from_header(object))
+        }
+    };
+    let cap = set.table().cap.get();
+    if cap == 0 {
+        return Ok(());
+    }
+    // The elements stay in the table, reachable, while their hashes are computed.
+    let mut live = Vec::with_capacity(set.table().used.get());
+    for index in 0..cap {
+        let entry = set.table().entry(index);
+        if !entry.key.is_unbound() && !entry.key.is_missing() {
+            live.push(Entry {
+                hash: crate::hashing::hash(rt, entry.key)?,
+                key: entry.key,
+            });
+        }
+    }
+    let table = set.table();
+    let entries = table.entries.get();
+    for index in 0..cap {
+        // SAFETY: `index < cap`; every live element is kept in `live` until placed below,
+        // with no allocation in between.
+        unsafe {
+            entries.add(index).write(Entry {
+                hash: 0,
+                key: Value::UNBOUND,
+            });
+        }
+    }
+    for entry in live {
+        // SAFETY: `cap` empty buckets for the `used < cap` elements.
+        unsafe { place(entries, cap, entry) };
+    }
+    table.filled.set(table.used.get());
+    set.barrier(rt);
+    Ok(())
+}
+
+/// The largest table [`compact`] rebuilds in place through a stack copy of its entries.
+pub const COMPACT_MAX: usize = 256;
 /// Rebuild small tables when the number of dummies times this factor exceeds capacity.
 pub const COMPACT_FACTOR: usize = 8;
 /// Grow after an insertion into an empty slot if `filled * FILLED_FACTOR >= (cap - 1) * CAP_FACTOR`.

@@ -1848,8 +1848,50 @@ fn decode_flags(encoded: i64) -> Flags {
 /// be created; `RuntimeError` when a default `multiprocessing` start method is asked for
 /// (ADR 0169) and x2's own modules, which honour it, cannot be imported.
 pub fn configure(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
+    configure_process(vm, invocation)?;
     import::set_native_stdlib(vm, &invocation.native_stdlib)?;
-    if let Some(path) = &invocation.record_file {
+    vm.set_state(
+        &FLAGS,
+        Value::int(encode_flags(invocation.flags)).expect("flags fit an immediate int"),
+    );
+    if invocation.flags.dev_mode {
+        vm.rt.set_codec_dev_mode();
+    }
+    let options = dict::new(&mut vm.rt)?;
+    vm.set_state(&XOPTIONS, options);
+    let table = Gc::<Dict>::downcast(options).expect("dict::new returns a dict");
+    for (name, value) in &invocation.xoptions {
+        let key = string::from_str(&mut vm.rt, name)?;
+        let value = match value {
+            Some(text) => string::from_str(&mut vm.rt, text)?,
+            None => Value::TRUE,
+        };
+        dict::setitem(&mut vm.rt, table, key, value)?;
+    }
+    if let Some(limit) = invocation.int_max_str_digits {
+        vm.rt.shared_mut().int_max_str_digits = limit;
+    }
+    vm.rt.shared_mut().cpu_count = invocation.cpu_count;
+    Ok(())
+}
+
+/// The part of [`configure`] that depends on the process rather than on the invocation's
+/// flags and options: the record file, the `multiprocessing` start-method check, the
+/// installation's location (`sys.executable` and the venv prefix, from `argv[0]`, the
+/// working directory and `PATH`), `sys.path[0]`, the script's `MAIN_PATH`, the process-wide
+/// JS switches and the interpreter registry's start-up record. An interpreter restored from
+/// a heap image (ADR 0213) runs only this part: the rest is in the image, which is keyed by
+/// the flags and options.
+///
+/// # Errors
+/// As [`configure`].
+pub fn configure_process(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
+    // A start-up built for a heap image leaves the process's records out: this runs again
+    // after the capture or restore.
+    let capturing = crate::image::capturing();
+    if let Some(path) = &invocation.record_file
+        && !capturing
+    {
         vm.set_record_file(path)?;
     }
     let origin = if xoption(&invocation.xoptions, MP_START_METHOD_OPTION).is_some() {
@@ -1882,9 +1924,11 @@ pub fn configure(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
         Some(prefix) => string::from_str(&mut vm.rt, prefix)?,
         None => Value::NONE,
     };
+    // `sys.path[0]` names the target's directory: a start-up built for a heap image leaves it
+    // out (`configure_process` runs again after the capture or restore).
     let path0 = match &invocation.path0 {
-        Some(entry) => string::from_str(&mut vm.rt, entry)?,
-        None => Value::NONE,
+        Some(entry) if !capturing => string::from_str(&mut vm.rt, entry)?,
+        _ => Value::NONE,
     };
     let tracemalloc = Value::int(i64::from(invocation.tracemalloc)).expect("small frame count");
     let plan = objects::tuple::from_slice(
@@ -1892,40 +1936,22 @@ pub fn configure(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
         &[executable, base_executable, venv_prefix, path0, tracemalloc],
     )?;
     vm.set_state(&STARTUP, plan);
-    if let Target::Script(script) = &invocation.target {
+    if !capturing
+        && let Target::Script(script) = &invocation.target
+    {
         let path = main_path_in(script, invocation.cwd.as_deref());
         let path = string::from_str(&mut vm.rt, &path)?;
         vm.set_state(&MAIN_PATH, path);
     }
-    vm.set_state(
-        &FLAGS,
-        Value::int(encode_flags(invocation.flags)).expect("flags fit an immediate int"),
-    );
-    if invocation.flags.dev_mode {
-        vm.rt.set_codec_dev_mode();
-    }
-    let options = dict::new(&mut vm.rt)?;
-    vm.set_state(&XOPTIONS, options);
-    let table = Gc::<Dict>::downcast(options).expect("dict::new returns a dict");
-    for (name, value) in &invocation.xoptions {
-        let key = string::from_str(&mut vm.rt, name)?;
-        let value = match value {
-            Some(text) => string::from_str(&mut vm.rt, text)?,
-            None => Value::TRUE,
-        };
-        dict::setitem(&mut vm.rt, table, key, value)?;
-    }
-    if let Some(limit) = invocation.int_max_str_digits {
-        vm.rt.shared_mut().int_max_str_digits = limit;
-    }
-    vm.rt.shared_mut().cpu_count = invocation.cpu_count;
     if invocation.experimental_stream_iter {
         crate::js_runtime::enable_stream_iter();
     }
     if invocation.no_addons {
         crate::js_runtime::set_addons_disabled(vm);
     }
-    crate::interpreters::record_startup(vm, invocation);
+    if !capturing {
+        crate::interpreters::record_startup(vm, invocation);
+    }
     Ok(())
 }
 
@@ -2287,6 +2313,46 @@ fn environment_flag(flags: &Flags, name: &str) -> bool {
 /// The exit status when faulthandler or `site` fails (the error is printed; CPython stops
 /// with a fatal error).
 fn startup(vm: &mut VmThread, defer_site: bool) -> Result<(), u8> {
+    let plan = vm.state(&STARTUP);
+    let plan = Gc::<objects::tuple::Tuple>::downcast(plan).expect("configure stored the plan");
+    if vm.state(&THROUGH_SITE) != Value::TRUE {
+        startup_head(vm, plan)?;
+        if defer_site && !flags(vm).no_site && !vm.sys_module().is_none() {
+            vm.set_state(&SITE_PENDING, Value::TRUE);
+            return Ok(());
+        }
+        import_site(vm)?;
+    }
+    insert_path0(vm, plan)
+}
+
+/// Whether [`startup_through_site`] ran: an interpreter restored from a heap image of the
+/// `Site` profile (ADR 0213) has it set, and its [`startup`] continues with `sys.path[0]`.
+static THROUGH_SITE: StateKey = StateKey::new("program.through_site");
+
+/// The start-up of [`startup`] up to and including `import site`, for a Python main: the
+/// bytecode policy, faulthandler and tracemalloc when asked for, the installation's
+/// `sys.executable` and friends, and `site` unless `-S`. A heap image of the `Site` profile
+/// (ADR 0213) is captured right after it.
+///
+/// # Errors
+/// As [`startup`].
+pub fn startup_through_site(vm: &mut VmThread) -> Result<(), u8> {
+    let plan = vm.state(&STARTUP);
+    let plan = Gc::<objects::tuple::Tuple>::downcast(plan).expect("configure stored the plan");
+    startup_head(vm, plan)?;
+    import_site(vm)?;
+    vm.set_state(&THROUGH_SITE, Value::TRUE);
+    Ok(())
+}
+
+/// The start of [`startup`]: the bytecode policy, faulthandler and tracemalloc when asked
+/// for, and the installation's `sys.executable`, `sys._base_executable` and venv prefixes
+/// from `plan`.
+///
+/// # Errors
+/// As [`startup`].
+fn startup_head(vm: &mut VmThread, plan: Gc<objects::tuple::Tuple>) -> Result<(), u8> {
     let flags = flags(vm);
     set_bytecode_policy(vm, &flags);
     if flags.fault_handler {
@@ -2303,8 +2369,6 @@ fn startup(vm: &mut VmThread, defer_site: bool) -> Result<(), u8> {
             return Err(uncaught(vm));
         }
     }
-    let plan = vm.state(&STARTUP);
-    let plan = Gc::<objects::tuple::Tuple>::downcast(plan).expect("configure stored the plan");
     let frames = objects::tuple::item(plan, 4);
     if frames.as_int() > 0 {
         let started = (|| {
@@ -2340,11 +2404,7 @@ fn startup(vm: &mut VmThread, defer_site: bool) -> Result<(), u8> {
             set_sys_attribute(vm, sys, name, value);
         }
     }
-    if defer_site && !flags.no_site && !sys.is_none() {
-        vm.set_state(&SITE_PENDING, Value::TRUE);
-        return Ok(());
-    }
-    import_site_and_path0(vm, plan)
+    Ok(())
 }
 
 /// The end of [`startup`]: `import site` unless `-S`, then the `plan`'s `sys.path[0]` entry.
@@ -2352,22 +2412,39 @@ fn startup(vm: &mut VmThread, defer_site: bool) -> Result<(), u8> {
 /// # Errors
 /// The exit status when either fails (the error is printed).
 fn import_site_and_path0(vm: &mut VmThread, plan: Gc<objects::tuple::Tuple>) -> Result<(), u8> {
-    let flags = flags(vm);
-    let sys = vm.sys_module();
-    if !flags.no_site {
-        let imported = (|| {
-            let name = intern::intern_static(&mut vm.rt, "site")?;
-            let level = Value::int(0).expect("zero");
-            import::import_name(vm, name, Value::NONE, Value::NONE, Value::NONE, level)
-        })();
-        if imported.is_err() {
-            let exception = vm.rt.take_exception();
-            eprintln!("Fatal Python error: init_import_site: Failed to import the site module");
-            eprintln!("Python runtime state: initialized");
-            eprint!("{}", traceback::format_exception(vm, exception));
-            return Err(1);
-        }
+    import_site(vm)?;
+    insert_path0(vm, plan)
+}
+
+/// `import site` unless `-S`.
+///
+/// # Errors
+/// The exit status when the import fails (the error is printed).
+fn import_site(vm: &mut VmThread) -> Result<(), u8> {
+    if flags(vm).no_site {
+        return Ok(());
     }
+    let imported = (|| {
+        let name = intern::intern_static(&mut vm.rt, "site")?;
+        let level = Value::int(0).expect("zero");
+        import::import_name(vm, name, Value::NONE, Value::NONE, Value::NONE, level)
+    })();
+    if imported.is_err() {
+        let exception = vm.rt.take_exception();
+        eprintln!("Fatal Python error: init_import_site: Failed to import the site module");
+        eprintln!("Python runtime state: initialized");
+        eprint!("{}", traceback::format_exception(vm, exception));
+        return Err(1);
+    }
+    Ok(())
+}
+
+/// The `plan`'s `sys.path[0]` entry, if any.
+///
+/// # Errors
+/// The exit status when the insertion fails (the error is printed).
+fn insert_path0(vm: &mut VmThread, plan: Gc<objects::tuple::Tuple>) -> Result<(), u8> {
+    let sys = vm.sys_module();
     let path0 = objects::tuple::item(plan, 3);
     if !path0.is_none() && !sys.is_none() {
         let inserted = (|| {
@@ -3367,7 +3444,7 @@ fn is_pyc_file(path: &str, raw: &[u8]) -> bool {
 /// Whether `path` names a `TypeScript` or `JavaScript` file (`.ts`, `.mts`, `.cts`, `.tsx`,
 /// `.js`, `.mjs`, `.cjs`, `.jsx`, in any ASCII case), which runs through the `TypeScript`
 /// compiler.
-fn is_ts_or_js_file(path: &Path) -> bool {
+pub(crate) fn is_ts_or_js_file(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {

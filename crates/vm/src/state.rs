@@ -66,6 +66,8 @@ use crate::threads::{
 };
 use crate::{cell, function, generator, import, module, traceback};
 
+mod image;
+
 /// Which driver runs bytecode (D1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Driver {
@@ -335,6 +337,11 @@ pub enum StartError {
     Bootstrap(String),
     /// `--record` was asked of a binary built without hot counters (`--cfg x2_no_hot`).
     NoHotCounters,
+    /// A heap image could not be restored (ADR 0213): it is corrupt or does not fit; why.
+    Image(String),
+    /// A heap image no longer stands for this start-up (ADR 0213): another build or start-up
+    /// wrote it, or a file the start-up read changed since; why.
+    ImageStale(String),
 }
 
 impl fmt::Display for StartError {
@@ -343,6 +350,8 @@ impl fmt::Display for StartError {
             Self::Stack(error) => write!(f, "cannot map the value stack: {error}"),
             Self::Heap(error) => write!(f, "cannot create the heap: {error}"),
             Self::Bootstrap(exception) => write!(f, "bootstrap raised {exception}"),
+            Self::Image(reason) => write!(f, "cannot restore the heap image: {reason}"),
+            Self::ImageStale(reason) => write!(f, "the heap image is stale: {reason}"),
             Self::NoHotCounters => f.write_str(
                 "--record needs hot counters, but this x2 was built without them \
                  (--cfg x2_no_hot); use a default build",
@@ -728,7 +737,20 @@ impl Interpreter {
         if config.gc_verify {
             crate::frame::poison_dead_temporaries();
         }
-        let rt_config = RtConfig {
+        let rt = RtShared::new(Self::rt_config(&config), Self::hooks()).map_err(StartError::Heap)?;
+        let mut interpreter = Self::assemble(config, rt)?;
+        let vm = interpreter.main_context_mut();
+        vm.rt
+            .bootstrap()
+            .map_err(|_| StartError::Bootstrap(pending_name(&vm.rt)))?;
+        vm.init_runtime_types()
+            .map_err(|_| StartError::Bootstrap(pending_name(&vm.rt)))?;
+        Ok(interpreter)
+    }
+
+    /// The object-runtime settings of `config`.
+    pub(crate) fn rt_config(config: &VmConfig) -> RtConfig {
+        RtConfig {
             heap: HeapConfig {
                 stress: config.gc_stress,
                 collect_at: config.gc_at,
@@ -738,8 +760,19 @@ impl Interpreter {
             },
             native_stack_bytes: config.native_stack_bytes,
             hash_seed: config.hash_seed,
-        };
-        let rt = RtShared::new(rt_config, Hooks { call: call_hook }).map_err(StartError::Heap)?;
+        }
+    }
+
+    /// The interpreter's entry points into this crate, for the object runtime.
+    pub(crate) const fn hooks() -> Hooks {
+        Hooks { call: call_hook }
+    }
+
+    /// Boxes an interpreter over the shared object state `rt`, registers its main thread on
+    /// the calling OS thread and makes it current with its GIL held, and installs its roots;
+    /// nothing is allocated in its heap. [`Self::new`] then bootstraps the runtime; a restore
+    /// from a heap image ([`crate::image`]) loads it instead.
+    pub(crate) fn assemble(config: VmConfig, rt: RtShared) -> Result<Box<Self>, StartError> {
         let mut interpreter = Box::new(Self {
             rt: UnsafeCell::new(rt),
             recursion_limit: config.recursion_limit,
@@ -844,11 +877,6 @@ impl Interpreter {
             vm.rt.heap_mut().set_stack_base((*main.as_ptr()).stack_base);
             let source: NonNull<dyn RootSource> = NonNull::from(&mut interpreter.roots);
             vm.rt.heap_mut().set_root_source(Some(source));
-            vm.rt
-                .bootstrap()
-                .map_err(|_| StartError::Bootstrap(pending_name(&vm.rt)))?;
-            vm.init_runtime_types()
-                .map_err(|_| StartError::Bootstrap(pending_name(&vm.rt)))?;
         }
         Ok(interpreter)
     }

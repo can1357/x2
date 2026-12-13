@@ -452,6 +452,21 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
     vm.install_methods(BuiltinType::Super, SUPER_METHODS)
 }
 
+/// Saves the bootstrapped `super.__init__` definition for [`install`]'s replacement in a
+/// process whose interpreter came from a heap image (ADR 0213): the image holds the
+/// replacement, and this process-wide record is not in it.
+pub fn restore_process_state(vm: &VmThread) {
+    if ORIGINAL_SUPER_INIT.get().is_none()
+        && let Some(original) = vm
+            .rt
+            .builtin_methods(BuiltinType::Super)
+            .iter()
+            .find(|def| def.name == "__init__")
+    {
+        let _ = ORIGINAL_SUPER_INIT.set(original);
+    }
+}
+
 /// Fill zero-argument `super` from the published Python caller, then use native supercheck.
 fn super_init(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
     let original = ORIGINAL_SUPER_INIT

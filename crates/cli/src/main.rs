@@ -54,6 +54,7 @@ use frontend::ast::Mode;
 use frontend::dump::{DumpKind, dump};
 use frontend::token::Span;
 use frontend::{SyntaxError, SyntaxErrorKind, lex, parse, symtable};
+use vm::image::file as image;
 use vm::{Interpreter, program};
 
 const USAGE: &str = "usage: x2 --dump=tokens|ast|ast-pos|sym|bc|live FILE.py\n       x2 --parse-throughput FILE.py...";
@@ -340,6 +341,112 @@ fn clear_main_thread_name() {
     unsafe { pthread_setname_np(c"".as_ptr()) };
 }
 
+/// The heap image writer (`X2_HEAP_IMAGE=write`, ADR 0213): builds the start-up of
+/// `invocation`'s profile as for a capture, writes the image (or records why it cannot) and
+/// returns. Its only caller returns this status before looking at the target, so the writer
+/// never runs the program, whatever its target is.
+fn write_image(invocation: &program::Invocation) -> ExitCode {
+    let Some(mut plan) = image::Plan::of(invocation) else {
+        return ExitCode::SUCCESS;
+    };
+    vm::js_runtime::event_loop::set_program_thread();
+    let Ok(mut interp) = Interpreter::new(invocation.config) else {
+        return ExitCode::FAILURE;
+    };
+    let vm = interp.main_context_mut();
+    let options = install_options(invocation);
+    let captured = build_for_capture(vm, invocation, &options, plan.profile).and_then(|probes| {
+        plan.add_probes(&probes);
+        vm::image::capture(vm, &plan.key, &probes).map_err(|refusal| refusal.to_string())
+    });
+    // The detached writer's standard error is null; run by hand, it says why it wrote nothing.
+    if let Err(reason) = plan.store(captured) {
+        eprintln!("x2: heap image {}: not written ({reason})", plan.profile.name());
+    }
+    ExitCode::SUCCESS
+}
+
+/// Builds `invocation`'s start-up up to `profile`'s capture point as for a heap image
+/// (ADR 0213): `program::configure` and `builtins::install_with_options` while
+/// `vm::image::capturing`, then for the `Site` profile `program::startup_through_site`;
+/// then takes the process's environment out (`builtins::detach_process_state`). Returns the
+/// files the capture records beyond the key's.
+///
+/// # Errors
+/// Why the start-up cannot be captured.
+fn build_for_capture(
+    vm: &mut vm::VmThread,
+    invocation: &program::Invocation,
+    options: &builtins::InstallOptions,
+    profile: vm::image::Profile,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    vm::image::set_capturing(true);
+    let installed =
+        program::configure(vm, invocation).is_ok() && builtins::install_with_options(vm, options).is_ok();
+    vm::image::set_capturing(false);
+    if !installed {
+        vm.rt.clear_exception();
+        return Err("the start-up failed".to_owned());
+    }
+    let probes = match profile {
+        vm::image::Profile::Base => Vec::new(),
+        vm::image::Profile::Site => {
+            program::startup_through_site(vm).map_err(|_| "importing site failed".to_owned())?;
+            image::site_probes(vm)?
+        }
+    };
+    if builtins::detach_process_state(vm).is_err() {
+        vm.rt.clear_exception();
+        return Err("the environment cannot be detached".to_owned());
+    }
+    Ok(probes)
+}
+
+/// The options `builtins::install_with_options` gets for `invocation`.
+fn install_options(invocation: &program::Invocation) -> builtins::InstallOptions {
+    builtins::InstallOptions {
+        argv: invocation.argv.clone(),
+        path: Some(invocation.path.clone()),
+        bytes_warning: invocation.bytes_warning,
+        warnoptions: invocation.warnoptions.clone(),
+        leaves_off: invocation.leaves_off,
+    }
+}
+
+/// The interpreter restored from `plan`'s heap image (ADR 0213), or `None`: no image yet
+/// (the writer is started), a stale image (removed, and the writer started), the writer
+/// refused, or the restore failed (the image is removed and the failure recorded, so the
+/// writer is not started again until the key changes).
+/// `X2_HEAP_IMAGE=info` says which on standard error.
+fn restore_image(plan: &image::Plan, mode: image::Mode, config: vm::VmConfig) -> Option<Box<Interpreter>> {
+    let (restored, outcome) = match plan.read() {
+        Some(bytes) => match vm::image::restore(config, &bytes, &plan.key) {
+            Ok(interp) => (Some(interp), "hit".to_owned()),
+            Err(vm::StartError::ImageStale(reason)) => {
+                plan.discard();
+                plan.spawn_writer();
+                (None, format!("stale ({reason})"))
+            }
+            Err(error) => {
+                plan.discard();
+                plan.refuse(&format!("restoring failed: {error}"));
+                (None, format!("failed ({error})"))
+            }
+        },
+        None => match plan.refusal() {
+            Some(reason) => (None, format!("refused ({reason})")),
+            None => {
+                plan.spawn_writer();
+                (None, "miss".to_owned())
+            }
+        },
+    };
+    if mode == image::Mode::Info {
+        eprintln!("x2: heap image {}: {outcome}", plan.profile.name());
+    }
+    restored
+}
+
 /// The run mode: parses the command line (`args`, the text of the OS arguments `raw`),
 /// starts an interpreter and runs the target.
 fn run_program(command: Result<program::Command, program::CliError>, raw: &[OsString]) -> ExitCode {
@@ -372,6 +479,12 @@ fn run_program(command: Result<program::Command, program::CliError>, raw: &[OsSt
             return ExitCode::FAILURE;
         }
     };
+    // The heap image writer (ADR 0213) builds the start-up, writes the image and exits here,
+    // before anything looks at the target: it never runs the program.
+    let mode = image::Mode::from_env();
+    if mode == image::Mode::Write {
+        return write_image(&invocation);
+    }
     let trailing = program::trailing_argv(&invocation);
     let os_tail = &raw[raw.len() - trailing..];
     // A script path that is not UTF-8: the file is opened, and `__file__` made, from its bytes.
@@ -399,24 +512,62 @@ fn run_program(command: Result<program::Command, program::CliError>, raw: &[OsSt
     // all I/O there, and an addon's `uv_default_loop()` is that loop, as in Node. The loop is
     // made when the host first needs one.
     vm::js_runtime::event_loop::set_program_thread();
-    let mut interp = match Interpreter::new(invocation.config) {
-        Ok(interp) => interp,
-        Err(error) => {
-            eprintln!("x2: {error}");
-            return ExitCode::FAILURE;
-        }
+    // Heap images (ADR 0213): the start-up's state restored from an image when one is valid;
+    // a cold start-up otherwise, which starts the writer of the image it lacked.
+    let plan = match mode {
+        image::Mode::Off | image::Mode::Roundtrip => None,
+        _ => image::Plan::of(&invocation),
+    };
+    let restored = plan
+        .as_ref()
+        .filter(|_| mode.restores())
+        .and_then(|plan| restore_image(plan, mode, invocation.config));
+    let from_image = restored.is_some();
+    let mut interp = match restored {
+        Some(interp) => interp,
+        None => match Interpreter::new(invocation.config) {
+            Ok(interp) => interp,
+            Err(error) => {
+                eprintln!("x2: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
     };
     let vm = interp.main_context_mut();
     capi::pyos::publish_hash_secret(&vm.rt);
-    let options = builtins::InstallOptions {
-        argv: invocation.argv.clone(),
-        path: Some(invocation.path.clone()),
-        bytes_warning: invocation.bytes_warning,
-        warnoptions: invocation.warnoptions.clone(),
-        leaves_off: invocation.leaves_off,
+    let options = install_options(&invocation);
+    let profile = plan.as_ref().map_or_else(
+        || if invocation.flags.no_site { vm::image::Profile::Base } else { vm::image::Profile::Site },
+        |plan| plan.profile,
+    );
+    let installed = if from_image {
+        program::configure_process(vm, &invocation).is_ok()
+            && builtins::install_process_state(vm, &options, profile).is_ok()
+    } else if mode == image::Mode::Roundtrip || (mode == image::Mode::Verify && plan.is_some()) {
+        // `roundtrip` and `verify` build the start-up as for a capture, compare a restored
+        // copy with it (a difference exits with status 70), install its process-bound part
+        // and run the program on it.
+        let compared = build_for_capture(vm, &invocation, &options, profile).and_then(|_| match &plan {
+            Some(plan) if mode == image::Mode::Verify => match plan.read() {
+                Some(bytes) => vm::image::verify(vm, bytes.to_vec(), &plan.key)
+                    .map(|paired| eprintln!("x2: heap image {} verified: {paired} objects", profile.name())),
+                None => {
+                    eprintln!("x2: heap image {}: none to verify", profile.name());
+                    Ok(())
+                }
+            },
+            _ => vm::image::roundtrip(vm).map(drop),
+        });
+        if let Err(difference) = compared {
+            eprintln!("x2: heap image: {difference}");
+            return ExitCode::from(70);
+        }
+        program::configure_process(vm, &invocation).is_ok()
+            && builtins::install_process_state(vm, &options, profile).is_ok()
+    } else {
+        program::configure(vm, &invocation).is_ok() && builtins::install_with_options(vm, &options).is_ok()
     };
-    if program::configure(vm, &invocation).is_err()
-        || builtins::install_with_options(vm, &options).is_err()
+    if !installed
         || (os_tail.iter().any(|arg| arg.to_str().is_none())
             && program::decode_os_argv(vm, os_tail).is_err())
     {

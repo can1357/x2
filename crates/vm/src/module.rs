@@ -39,6 +39,8 @@ unsafe impl HeapObject for Module {
 /// Registers the `Module` family and the `module` type's layout (one `__dict__` field).
 pub fn init(rt: &mut Rt) {
     rt.register_kind::<Module>();
+    // A module holds only its header and trailing fields: heap images take it as it is.
+    rt.admit_image_kind(ObjKind::Module, 0..0);
     rt.set_builtin_layout(
         BuiltinType::Module,
         InstanceLayout {

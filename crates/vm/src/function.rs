@@ -543,6 +543,24 @@ impl Function {
         }
     }
 
+    /// Points `kbase` at this function's code again, in a heap restored from an image
+    /// (ADR 0213), where the code got a new load block.
+    pub(crate) fn image_link(&self) {
+        if let Some(code) = self.code.get()
+            && code.is_prepared()
+            && !code.kbase().is_null()
+        {
+            self.kbase.set(code.kbase());
+        } else {
+            self.kbase.set(code::unlinked_kbase());
+        }
+    }
+
+    /// Points `kbase` at [`code::unlinked_kbase`] for an unlinked function in a restored heap.
+    pub(crate) fn image_unlink(&self) {
+        self.kbase.set(code::unlinked_kbase());
+    }
+
     /// Runs `code` from the next call on, linked when it is prepared: `KBASE` is the code's,
     /// with its entry word and arities in the header before it. No allocation; the caller
     /// runs the barrier on a function something can reach.
@@ -597,6 +615,13 @@ fn prepare_cold(vm: &mut VmThread, function: Gc<Function>) -> PyResult<()> {
 /// after the members every function has).
 pub fn init(rt: &mut Rt) {
     rt.register_kind::<Function>();
+    // `kbase` points into the code's load block or `code::unlinked_kbase`: heap images leave
+    // it zero and link or unlink the function again (`code::image`).
+    rt.admit_image_kind(
+        ObjKind::Function,
+        core::mem::offset_of!(Function, kbase)
+            ..core::mem::offset_of!(Function, kbase) + size_of::<*const Value>(),
+    );
     rt.set_builtin_layout(
         BuiltinType::Function,
         InstanceLayout {

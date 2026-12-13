@@ -34,6 +34,9 @@ pub enum HeapError {
         /// The requested size in bytes.
         bytes: usize,
     },
+    /// A heap image ([`Heap::restore_image`](crate::Heap::restore_image)) does not fit this
+    /// heap: a chunk the reservation cannot hold, or a reference to no captured object.
+    Image,
 }
 
 impl fmt::Display for HeapError {
@@ -49,6 +52,7 @@ impl fmt::Display for HeapError {
                 write!(f, "the {reserved}-byte arena reservation is exhausted")
             }
             Self::TooLarge { bytes } => write!(f, "an object of {bytes} bytes cannot be mapped"),
+            Self::Image => f.write_str("the heap image does not fit this heap"),
         }
     }
 }

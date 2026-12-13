@@ -46,6 +46,20 @@ pub unsafe trait NativeObject: 'static {
     fn external_bytes(&self) -> usize {
         0
     }
+
+    /// How a payload of this type enters a heap image (ADR 0213); by default it does not,
+    /// and an image of a heap holding one is refused.
+    const IMAGE: NativeImage = NativeImage::Refuse;
+}
+
+/// How the payload of a native object enters a heap image (ADR 0213).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NativeImage {
+    /// It cannot: it owns Rust or system resources (memory, descriptors, threads).
+    Refuse,
+    /// Its bytes are its whole state: `Value`s it traces, immediates and plain numbers, no
+    /// pointer to memory outside the heap and none into the executable.
+    Plain,
 }
 
 struct Operations {
@@ -57,6 +71,8 @@ struct Operations {
     release: unsafe fn(NonNull<GcHeader>),
     /// The collector's weak-key operations of a [`NativeObject::WEAK_KEYS`] payload.
     weak_keys: Option<&'static EphemeronOps>,
+    /// [`NativeObject::IMAGE`].
+    image: NativeImage,
 }
 
 struct For<T>(PhantomData<T>);
@@ -74,6 +90,7 @@ impl<T: NativeObject> For<T> {
         trace: trace_payload::<T>,
         release: release_payload::<T>,
         weak_keys: if T::WEAK_KEYS { Some(&Self::EPHEMERONS) } else { None },
+        image: T::IMAGE,
     };
 }
 
@@ -141,6 +158,22 @@ impl Native {
     /// Identity of this allocation's static operation table; zero before publication.
     pub fn operations_address(&self) -> usize {
         self.operations.get().addr()
+    }
+
+    /// How the payload enters a heap image; `None` before its operations were published.
+    pub fn image(&self) -> Option<NativeImage> {
+        // SAFETY: a non-null operations pointer names the initialized payload's static table.
+        unsafe { self.operations.get().as_ref() }.map(|ops| ops.image)
+    }
+
+    /// Borrows this object's inline payload when its published type is `T`.
+    #[inline]
+    pub fn downcast_ref<T: NativeObject>(&self) -> Option<&T> {
+        if self.payload_type() != Some(TypeId::of::<T>()) {
+            return None;
+        }
+        // SAFETY: `payload_type()` matched `T`, so an initialized `T` lies at `payload_at`.
+        Some(unsafe { &*payload_at(ptr::from_ref(self).cast_mut(), align_of::<T>()).cast::<T>() })
     }
 
     /// The Rust payload's identity, or `None` before its operations were published.

@@ -98,6 +98,7 @@ use objects::{
 pub mod listing;
 mod js_entry_pair;
 pub(crate) use js_entry_pair::plan as js_entry_pair_plan;
+pub(crate) mod image;
 mod twin;
 mod unit;
 pub(crate) mod wire;
@@ -544,6 +545,14 @@ pub struct Table<T> {
     offset: Cell<u32>,
     len: Cell<u32>,
     element: PhantomData<T>,
+}
+
+impl<T> Table<T> {
+    /// Empties the table (its block is gone).
+    fn clear(&self) {
+        self.offset.set(0);
+        self.len.set(0);
+    }
 }
 
 impl<T: Copy> Table<T> {
@@ -1023,6 +1032,28 @@ unsafe impl HeapObject for Code {
     unsafe fn release(&self) -> usize {
         self.release_pending();
         self.release_source_blob();
+        // SAFETY: released once, here, before the block the counted check reads.
+        let sites = unsafe { self.release_sites() };
+        let analyses = self.analyses.replace(null_mut());
+        if !analyses.is_null() {
+            // SAFETY: made by `Box::into_raw` in `analyses` and released once, here.
+            drop(unsafe { Box::from_raw(analyses) });
+        }
+        // SAFETY: the block is released once, here; every table is a view into it.
+        let block = unsafe { release_block(&Cell::new(self.block()), &self.block_words) };
+        sites + block
+    }
+}
+
+impl Code {
+    /// Frees the cache block and the buffers its sites own; returns the bytes that were
+    /// counted for them (a block made only for the canonical words of code that never ran
+    /// is not counted, `Code::make_sites_block`). Leaves `sites` dangling: the caller
+    /// releases the code or resets the cache tables.
+    ///
+    /// # Safety
+    /// Runs once per cache block, while the load block is live.
+    unsafe fn release_sites(&self) -> usize {
         let poly: usize = self
             .sites_table(&self.attr)
             .iter()
@@ -1039,19 +1070,10 @@ unsafe impl HeapObject for Code {
             // SAFETY: one allocation per active site, released only here.
             .map(|plans| unsafe { release_buffer(plans, 1) })
             .sum();
-        let analyses = self.analyses.replace(null_mut());
-        if !analyses.is_null() {
-            // SAFETY: made by `Box::into_raw` in `analyses` and released once, here.
-            drop(unsafe { Box::from_raw(analyses) });
-        }
-        // A cache block made for the canonical words of code that never ran was not counted
-        // (`Code::make_sites_block`).
         let counted = self.is_materialised();
-        // SAFETY: each block is released once, here; every table is a view into one of them.
+        // SAFETY: the cache block is released once, here (caller contract).
         let sites = unsafe { release_block(&self.sites, &self.sites_words) };
-        // SAFETY: as above.
-        let block = unsafe { release_block(&Cell::new(self.block()), &self.block_words) };
-        poly + js + block + if counted { sites } else { 0 }
+        poly + js + if counted { sites } else { 0 }
     }
 }
 
@@ -2972,6 +2994,9 @@ pub const unsafe fn iter_site(st: &St, site: usize) -> *mut IterCache {
 /// Registers the `Code` family and the `code` type's layout.
 pub fn init(rt: &mut Rt) {
     rt.register_kind::<Code>();
+    // The pointers from `kbase` on own memory outside the heap, which heap images carry in
+    // the code table (`image`).
+    rt.admit_image_kind(ObjKind::Code, image::OWNED);
     rt.set_builtin_layout(
         BuiltinType::Code,
         InstanceLayout {

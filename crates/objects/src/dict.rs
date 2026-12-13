@@ -32,8 +32,9 @@ mod views;
 mod cache_tests;
 
 pub use frozen::{FrozenDict, frozen_from_dict, frozen_storage, storage};
+pub(crate) use frozen::image_rehash as frozen_image_rehash;
 use index::width as index_width;
-pub(crate) use literal::ShapeIds;
+pub(crate) use literal::{ShapeIds, ShapeImage};
 pub use plain::{NAMED_ABSENT, layout as plain_layout, named_indices};
 pub use literal::{
     LiteralPlan, MAX_INLINE_VALUES, MAX_JS_SHAPE_KEYS, apply_transition, blank_literal, compact_named_indices, from_literal_template,
@@ -1292,6 +1293,75 @@ fn clone_entries(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> PyResult<()
     }, keys.general(), collisions);
     rt.barrier(target);
     target.changed(rt);
+    Ok(())
+}
+
+/// Rebuilds the index of `dict`'s own key table, and the stored hashes of a general table,
+/// under the runtime's hash key: the table of a heap image restored in another process
+/// (ADR 0213) holds the capturing process's hashes. Entry order, the keys version and the
+/// shape are kept; deleted entries leave no tombstones in the new index. An inline receiver
+/// shares its template's index and is left alone.
+///
+/// # Errors
+/// The exception of a key's `__hash__` (an image holds only keys hashed natively).
+pub(crate) fn image_rehash(rt: &mut Rt, dict: Gc<Dict>) -> PyResult<()> {
+    if dict.inline() {
+        return Ok(());
+    }
+    let Some(table) = dict.key_metadata() else {
+        return Ok(());
+    };
+    let slots = table.slots.get();
+    if slots == 0 {
+        return Ok(());
+    }
+    let (first, end) = (table.first.get(), table.entries_len.get());
+    let indices = table.indices.get();
+    let view = TableView::of(&dict);
+    if view.general {
+        for index in first..end {
+            let key = view.key(index);
+            if key.is_missing() {
+                continue;
+            }
+            let hash = hashing::hash(rt, key)?;
+            // SAFETY: a general entry starts with its hash word; `index` is initialised.
+            unsafe {
+                view.entries
+                    .add(index * view.words)
+                    .cast::<i64>()
+                    .cast_mut()
+                    .write(hash);
+            }
+        }
+    }
+    // SAFETY: the index holds `slots` buckets of `view.width` bytes after `slots` flag bytes.
+    unsafe { indices.write_bytes(0xff, slots * view.width) };
+    dict.mode.set(dict.mode.get() & !MODE_COLLISIONS);
+    let flags = indices.wrapping_sub(slots);
+    let mut collisions = false;
+    for index in first..end {
+        let key = view.key(index);
+        if key.is_missing() {
+            continue;
+        }
+        let mut probe = Probe::new(view.stored_hash(rt, index, key), slots);
+        while view.bucket(probe.slot) != EMPTY {
+            if !collisions {
+                // SAFETY: the flag bytes precede the index.
+                unsafe { flags.write_bytes(EMPTY as u8, slots) };
+                collisions = true;
+            }
+            // SAFETY: the probe stays below `slots`, inside the flag bytes.
+            unsafe { index::mark_probed(flags, probe.slot) };
+            probe.advance();
+        }
+        // SAFETY: the probe found an empty bucket of this exclusively owned index.
+        unsafe { index::store(indices, probe.slot, view.width, index) };
+    }
+    if collisions {
+        dict.mode.set(dict.mode.get() | MODE_COLLISIONS);
+    }
     Ok(())
 }
 

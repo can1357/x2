@@ -15,6 +15,7 @@ mod cards;
 mod collect;
 mod cycles;
 mod finalize;
+mod image;
 mod log;
 mod pacing;
 mod verify;

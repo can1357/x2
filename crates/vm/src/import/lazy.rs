@@ -71,6 +71,8 @@ struct LazyImport {
 
 // SAFETY: `trace` reports the four Value edges; dropping frees nothing.
 unsafe impl NativeObject for LazyImport {
+    /// Values, a number and a flag: heap images take it as it is.
+    const IMAGE: objects::native::NativeImage = objects::native::NativeImage::Plain;
     fn trace(&self, tracer: &mut gc::Tracer) {
         tracer.value(self.builtins);
         tracer.value(self.from);

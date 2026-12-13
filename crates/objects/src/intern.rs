@@ -127,6 +127,23 @@ impl Interned {
         }
     }
 
+    /// The canonical strings, and the cached static spellings as `(spelling address, length,
+    /// string)`, for a heap image (ADR 0213).
+    pub(crate) fn image_contents(&self) -> (Vec<Value>, Vec<(usize, usize, Value)>) {
+        let strings = self
+            .buckets
+            .values()
+            .copied()
+            .chain(self.collisions.values().flatten().copied())
+            .collect();
+        let statics = self
+            .statics
+            .iter()
+            .map(|(&address, &(length, value))| (address, length, value))
+            .collect();
+        (strings, statics)
+    }
+
     /// Count canonical strings, including all entries in collision buckets.
     pub(crate) fn count(&self) -> usize {
         self.buckets.len() + self.collisions.values().map(Vec::len).sum::<usize>()
@@ -210,6 +227,32 @@ impl Interned {
         self.young_statics.clear();
         self.young_statics.shrink_to(YOUNG_RETAINED);
     }
+}
+
+/// Rebuilds the table of a restored heap image (ADR 0213): enters each canonical string of
+/// `strings` (whose cached hashes were reset) under the runtime's hash key, and records the
+/// cached static spellings `statics` (`(spelling address in this process, length, string)`).
+///
+/// # Errors
+/// `MemoryError` when the table cannot grow.
+pub(crate) fn image_restore(
+    rt: &mut Rt,
+    strings: &[Value],
+    statics: &[(usize, usize, Value)],
+) -> PyResult<()> {
+    for &value in strings {
+        let text = Gc::<Str>::downcast(value).expect("an interned string");
+        let hash = string::hash(rt, text);
+        insert(rt, text, hash)?;
+    }
+    let table = &mut rt.shared_mut().interned;
+    if table.statics.try_reserve(statics.len()).is_err() {
+        return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
+    }
+    for &(address, length, value) in statics {
+        table.statics.insert(address, (length, value));
+    }
+    Ok(())
 }
 
 /// Looks up a previously interned static spelling without allocating or raising.

@@ -478,6 +478,22 @@ const fn bloom_bit(hash: i64) -> u64 {
     1 << (hash as u64 % 64)
 }
 
+/// Recomputes `ty`'s shared-key filter from its shared keys under the runtime's hash key,
+/// for a heap image restored in another process (ADR 0213).
+pub(crate) fn image_rebloom(rt: &Rt, ty: Gc<Type>) {
+    let Some(keys) = shared_keys(ty) else {
+        return;
+    };
+    let mut bloom = 0;
+    let mut cursor = 0;
+    while let Some((key, _)) = dict::next_item(keys, &mut cursor) {
+        if let Some(name) = Gc::<Str>::exact(key) {
+            bloom |= bloom_bit(string::hash(rt, name));
+        }
+    }
+    ty.shared_key_bloom.set(bloom);
+}
+
 /// The first unassigned index. Each bit in the symbol mask represents two slots, neither
 /// of which has an entry in the shared string keys.
 fn next_inline_index(ty: Gc<Type>, keys: Option<Gc<Dict>>) -> usize {

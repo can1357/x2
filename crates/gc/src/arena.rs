@@ -24,6 +24,8 @@ use core::ptr::{self, NonNull};
 use core::slice;
 use std::sync::{Mutex, PoisonError};
 
+mod image;
+
 use abi::{GcFlags, GcHeader};
 
 use crate::error::HeapError;
@@ -2518,6 +2520,18 @@ pub enum Space {
     /// type is a permanent runtime root. Major marking sets `seen | scanned` in the compact
     /// side bitmap and never touches the object's cache line or enqueues the span.
     Noscan = 2,
+}
+
+impl Space {
+    /// Decodes a space discriminant (for heap images, ADR 0213).
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Shared),
+            1 => Some(Self::Functions),
+            2 => Some(Self::Noscan),
+            _ => None,
+        }
+    }
 }
 
 /// Number of spaces.

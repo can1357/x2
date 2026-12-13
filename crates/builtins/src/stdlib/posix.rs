@@ -497,6 +497,52 @@ fn environment(rt: &mut Rt) -> PyResult<Value> {
     Ok(mapping.value(rt))
 }
 
+/// The `environ` dict of the `posix` module in `sys.modules`, if it was imported.
+fn loaded_environ(vm: &mut VmThread) -> PyResult<Option<Gc<dict::Dict>>> {
+    let Some(modules) = Gc::<dict::Dict>::downcast(vm.modules()) else {
+        return Ok(None);
+    };
+    let name = intern::intern_static(&mut vm.rt, "posix")?;
+    let Some(module) = dict::lookup(&mut vm.rt, modules, name)? else {
+        return Ok(None);
+    };
+    let name = intern::intern_static(&mut vm.rt, "environ")?;
+    let environ = objects::attribute::getattr(&mut vm.rt, module, name)?;
+    Ok(Gc::<dict::Dict>::exact(environ))
+}
+
+/// Empties `posix.environ` in place before a heap image is captured (ADR 0213): the
+/// process's environment is never part of an image. `os.environ` and `os.environb` share
+/// the dict, so they empty with it.
+///
+/// # Errors
+/// An allocation failure.
+pub(crate) fn detach_environ(vm: &mut VmThread) -> PyResult<()> {
+    if let Some(environ) = loaded_environ(vm)? {
+        dict::clear(&mut vm.rt, environ);
+    }
+    Ok(())
+}
+
+/// Fills `posix.environ` in place from the process's environment, as its import does, in
+/// an interpreter restored from a heap image or captured into one (ADR 0213).
+///
+/// # Errors
+/// An allocation failure.
+pub(crate) fn refill_environ(vm: &mut VmThread) -> PyResult<()> {
+    let Some(environ) = loaded_environ(vm)? else {
+        return Ok(());
+    };
+    let fresh = environment(&mut vm.rt)?;
+    let fresh = Gc::<dict::Dict>::exact(fresh).expect("environment makes a dict");
+    dict::clear(&mut vm.rt, environ);
+    let mut cursor = 0;
+    while let Some((key, value)) = dict::next_item(fresh, &mut cursor) {
+        dict::setitem(&mut vm.rt, environ, key, value)?;
+    }
+    Ok(())
+}
+
 fn create_environ(rt: &mut Rt, _: Value) -> PyResult<Value> {
     environment(rt)
 }

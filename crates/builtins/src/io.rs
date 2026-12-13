@@ -23,13 +23,9 @@ pub fn register_stdio_flush(vm: &mut VmThread) {
     crate::stdlib::io::register_stdio_flush(vm);
 }
 
-/// Installs the hook that sets `LC_CTYPE` from the environment on first need
-/// (`vm::program::CTYPE_LOCALE`), the interactive loop's line editor hook, the real `_io`
-/// process streams and the print/input/open builtins.
+/// Installs the print/input/open builtins and, unless a heap image is being captured,
+/// [`install_process_state`] (while capturing, only the `_io` stream classes).
 pub fn install(vm: &mut VmThread, builtins: Value) -> PyResult<()> {
-    let _ = vm::program::CTYPE_LOCALE.set(crate::stdlib::locale::startup_locale);
-    #[cfg(not(target_os = "emscripten"))]
-    let _ = vm::program::LINE_EDITOR.set(interactive_line);
     let file_keyword = intern::intern_static(&mut vm.rt, "file")?;
     vm.rt.shared_mut().consts.print_file_keyword = file_keyword;
     let write_name = intern::intern_static(&mut vm.rt, "write")?;
@@ -37,6 +33,24 @@ pub fn install(vm: &mut VmThread, builtins: Value) -> PyResult<()> {
     module::native(&mut vm.rt, builtins, &PRINT)?;
     module::native(&mut vm.rt, builtins, &INPUT)?;
     crate::stdlib::io::install_builtins_open(vm, builtins)?;
+    if vm::image::capturing() {
+        // The `_io` classes belong in the image; the stream objects come after it.
+        return crate::stdlib::io::install_stream_types(vm);
+    }
+    install_process_state(vm)
+}
+
+/// The process-bound part of [`install`], which a heap image (ADR 0213) cannot hold:
+/// installs the hook that sets `LC_CTYPE` from the environment on first need
+/// (`vm::program::CTYPE_LOCALE`), the direct standard stream write JavaScript's console uses
+/// (`vm::program::STDIO_WRITE`), the interactive loop's line editor hook and the real `_io`
+/// process streams (their descriptors, terminal modes and encodings belong to this process).
+pub fn install_process_state(vm: &mut VmThread) -> PyResult<()> {
+    let _ = vm::program::CTYPE_LOCALE.set(crate::stdlib::locale::startup_locale);
+    #[cfg(unix)]
+    let _ = vm::program::STDIO_WRITE.set(crate::stdlib::io::write_direct);
+    #[cfg(not(target_os = "emscripten"))]
+    let _ = vm::program::LINE_EDITOR.set(interactive_line);
     crate::stdlib::io::install_standard_streams(vm)
 }
 

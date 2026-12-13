@@ -87,6 +87,7 @@ pub mod container;
 pub mod error;
 pub mod finalize;
 pub mod hashing;
+pub mod image;
 pub mod layout;
 pub mod names;
 pub mod native;

@@ -70,6 +70,16 @@ static NEXT_HINT: AtomicUsize = AtomicUsize::new(HINTS[0]);
 #[cfg(all(unix, not(target_os = "emscripten")))]
 static CLAIMS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
+/// Makes `address` the first place the next mapping is tried: a heap restored from an image
+/// asks for the arena base it was captured at (ADR 0213), so its objects keep their
+/// addresses. Only a hint; nothing depends on it being honoured.
+pub(crate) fn prefer_next(address: usize) {
+    #[cfg(all(unix, not(target_os = "emscripten")))]
+    NEXT_HINT.store(address, Ordering::Relaxed);
+    #[cfg(not(all(unix, not(target_os = "emscripten"))))]
+    let _ = address;
+}
+
 /// Initial protection of a new mapping.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Access {

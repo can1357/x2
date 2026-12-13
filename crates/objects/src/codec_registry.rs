@@ -129,6 +129,50 @@ pub(crate) struct CodecState {
     dev_mode: bool,
 }
 
+impl CodecState {
+    /// The state as words for a heap image (ADR 0213): the three codec hooks and the lookup
+    /// hook as executable addresses (0 for none), then the overridden-handler bits and the
+    /// development-mode flag.
+    pub(crate) fn image_words(&self) -> [u64; 6] {
+        let hooks = self.hooks;
+        [
+            crate::image::static_word(hooks.map(|hooks| hooks.encode)),
+            crate::image::static_word(hooks.map(|hooks| hooks.decode)),
+            crate::image::static_word(hooks.map(|hooks| hooks.error)),
+            crate::image::static_word(self.lookup),
+            u64::from(self.overridden),
+            u64::from(self.dev_mode),
+        ]
+    }
+
+    /// The state [`Self::image_words`] described, with executable addresses moved by `slide`.
+    ///
+    /// # Safety
+    /// The addresses are this executable's codec functions of the matching types, captured
+    /// by [`Self::image_words`] in a process running the same build.
+    pub(crate) unsafe fn from_image_words(words: [u64; 6], slide: usize) -> Self {
+        // SAFETY: the caller's contract; each word is 0 or a function of its type.
+        unsafe {
+            let encode = crate::image::word_static::<TextEncodeHook>(words[0], slide);
+            let decode = crate::image::word_static::<TextDecodeHook>(words[1], slide);
+            let error = crate::image::word_static::<CodecErrorHook>(words[2], slide);
+            Self {
+                hooks: match (encode, decode, error) {
+                    (Some(encode), Some(decode), Some(error)) => Some(CodecHooks {
+                        encode,
+                        decode,
+                        error,
+                    }),
+                    _ => None,
+                },
+                lookup: crate::image::word_static::<CodecLookupHook>(words[3], slide),
+                overridden: words[4] as u8,
+                dev_mode: words[5] != 0,
+            }
+        }
+    }
+}
+
 /// The built-in error handlers, which the fixed codecs implement natively.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]

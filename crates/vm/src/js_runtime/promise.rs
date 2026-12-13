@@ -120,6 +120,47 @@ impl PromiseRealm {
             record: Cell::new(None),
         }
     }
+
+    /// Saves the realm's cached promise references for a heap image (ADR 0213).
+    pub(crate) fn image_save(&self, out: &mut gc::ImageWriter) {
+        out.usize(self.ty.get().map_or(0, |ty| ty.as_ptr().addr()));
+        out.usize(self.proto.get().map_or(0, |proto| proto.as_ptr().addr()));
+        out.u32(self.version.get());
+        out.u32(self.index.get());
+        out.u64(self.then.get().to_bits());
+        out.usize(self.record.get().map_or(0, |record| record.as_ptr().addr()));
+    }
+
+    /// Restores what [`Self::image_save`] wrote, relocating heap addresses.
+    pub(crate) fn image_load(
+        &self,
+        input: &mut gc::ImageReader<'_>,
+        relocation: &gc::Relocation,
+    ) -> Option<()> {
+        let addr = |raw: usize| -> Option<Option<core::ptr::NonNull<abi::GcHeader>>> {
+            if raw == 0 {
+                return Some(None);
+            }
+            let moved = relocation.address(raw)?;
+            Some(core::ptr::NonNull::new(core::ptr::with_exposed_provenance_mut(moved)))
+        };
+        let ty = addr(input.usize()?)?;
+        let proto = addr(input.usize()?)?;
+        let version = input.u32()?;
+        let index = input.u32()?;
+        let then = relocation.value(Value::from_bits(input.u64()?))?;
+        let record = addr(input.usize()?)?;
+        // SAFETY: addresses came from `image_save` and were relocated into the restored heap.
+        unsafe {
+            self.ty.set(ty.map(|p| Gc::<Type>::from_header(p)));
+            self.proto.set(proto.map(|p| Gc::<Dict>::from_header(p)));
+            self.version.set(version);
+            self.index.set(index);
+            self.then.set(then);
+            self.record.set(record.map(|p| Gc::<Type>::from_header(p)));
+        }
+        Some(())
+    }
 }
 
 /// The promise record of the interpreter running `rt`.

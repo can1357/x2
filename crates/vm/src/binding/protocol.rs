@@ -111,6 +111,9 @@ struct NameCell {
 // SAFETY: the name is the only strong edge; the values plans hold are pinned by their type's
 // version, as in the shared table.
 unsafe impl NativeObject for NameCell {
+    /// After [`clear_caches_for_image`] resets `load` and `store` to `Entry::EMPTY`, the cell
+    /// holds only its interned key `Value` and zero cache fields.
+    const IMAGE: native::NativeImage = native::NativeImage::Plain;
     fn trace(&self, tracer: &mut gc::Tracer) {
         tracer.value(self.key);
     }
@@ -698,6 +701,9 @@ impl GlobalCell {
 
 // SAFETY: the three values are fixed at construction and reported.
 unsafe impl NativeObject for GlobalCell {
+    /// After [`clear_caches_for_image`] clears the cached owner type, the cell holds only its
+    /// three `Value`s and plain integers.
+    const IMAGE: native::NativeImage = native::NativeImage::Plain;
     fn trace(&self, tracer: &mut gc::Tracer) {
         tracer.value(self.module);
         tracer.value(self.dict);
@@ -897,10 +903,39 @@ struct DefiningModule {
 
 // SAFETY: both values are fixed at construction and reported.
 unsafe impl NativeObject for DefiningModule {
+    /// Two `Value`s only: heap images take it as it is.
+    const IMAGE: native::NativeImage = native::NativeImage::Plain;
     fn trace(&self, tracer: &mut gc::Tracer) {
         tracer.value(self.module);
         tracer.value(self.namespace);
     }
+}
+
+/// Drops the shared property-cache [`Table`] and resets every [`NameCell`] and [`GlobalCell`]
+/// cache before a heap image capture (ADR 0213), so no Rust-heap table or cached native plan
+/// pointer enters the image.
+pub(crate) fn clear_caches_for_image(vm: &mut VmThread) {
+    vm.set_state(&TABLE, Value::UNBOUND);
+    vm.rt.heap().visit_objects(|object| {
+        // SAFETY: the heap visits allocated objects; Native payloads are inspected by TypeId.
+        unsafe {
+            if object.as_ref().kind() != abi::ObjKind::Native {
+                return;
+            }
+            let obj = Gc::<native::Native>::from_header(object);
+            if let Some(cell) = obj.downcast_ref::<NameCell>() {
+                // Zero the full `Entry` storage before writing `Entry::EMPTY` so no stale
+                // pointer from a larger `Plan` variant lingers in unused enum payload bytes.
+                core::ptr::write_bytes(cell.load.as_ptr().cast::<u8>(), 0, size_of::<Entry>());
+                cell.load.set(Entry::EMPTY);
+                core::ptr::write_bytes(cell.store.as_ptr().cast::<u8>(), 0, size_of::<Entry>());
+                cell.store.set(Entry::EMPTY);
+            } else if let Some(cell) = obj.downcast_ref::<GlobalCell>() {
+                cell.owner_type.set(0);
+                cell.owner_version.set(0);
+            }
+        }
+    });
 }
 
 static DEFINING_TYPE: TypeKey = TypeKey::new("binding.DefiningModule");

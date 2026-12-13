@@ -17,6 +17,7 @@ use crate::arena::{Census, Mark, POISON, Scope};
 use crate::error::HeapError;
 use crate::mapping::{Access, Mapping, page_size};
 
+mod image;
 mod pool;
 
 use pool::{POOL_LIMIT, Pool};

@@ -118,6 +118,28 @@ impl List {
 }
 
 impl WeakLists {
+    /// The link fields `(next, prev)` of every list, for a heap image (ADR 0213); `None` when
+    /// a list has members (their links are addresses, which an image cannot move).
+    pub(crate) fn image_lists(&self) -> Option<Vec<(usize, usize)>> {
+        self.lists
+            .iter()
+            .map(|list| list.head.is_none().then_some((list.next, list.prev)))
+            .collect()
+    }
+
+    /// Recreates the empty lists [`Self::image_lists`] captured, under the same ids.
+    pub(crate) fn image_restore(&mut self, lists: &[(usize, usize)]) {
+        self.lists = lists
+            .iter()
+            .map(|&(next, prev)| List {
+                head: Value::NONE,
+                young: 0,
+                next,
+                prev,
+            })
+            .collect();
+    }
+
     /// Unlinks the members that die in this collection (see the module docs).
     pub(crate) fn sweep(&mut self, liveness: &Liveness<'_>) {
         for list in &mut self.lists {

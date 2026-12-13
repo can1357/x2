@@ -82,6 +82,13 @@ impl KindTable {
         }
     }
 
+    /// Whether `kind` is opted into parallel worker-thread scanning.
+    #[inline(always)]
+    pub const fn is_parallel_safe(&self, kind: ObjKind) -> bool {
+        let index = kind as usize;
+        (self.parallel[index >> 6] & (1_u64 << (index & 63))) != 0
+    }
+
     /// Returns `kind`'s trace function if it is opted into parallel worker-thread scanning.
     #[inline(always)]
     pub const fn parallel_trace(&self, kind: ObjKind) -> Option<TraceFn> {
