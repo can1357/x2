@@ -14,6 +14,7 @@ libc.workspace = true
 memchr.workspace = true
 num-bigint.workspace = true
 objects.workspace = true
+pal.workspace = true
 regex.workspace = true
 unicode.workspace = true
 vm.workspace = true
@@ -21,7 +22,6 @@ xutf.workspace = true
 
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
 capi.workspace = true
-pal.workspace = true
 wasm.workspace = true
 
 [target.'cfg(not(target_os = "emscripten"))'.dev-dependencies]

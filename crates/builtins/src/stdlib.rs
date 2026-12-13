@@ -98,6 +98,7 @@ pub mod posixshmem;
 #[cfg(not(target_os = "emscripten"))]
 pub mod posixpath_;
 pub mod reprlib_;
+#[cfg(not(target_os = "emscripten"))]
 pub mod posixsubprocess;
 #[cfg(not(target_os = "emscripten"))]
 pub mod pwd;
@@ -140,6 +141,7 @@ pub mod syslog;
 pub mod system_library;
 #[cfg(not(target_os = "emscripten"))]
 pub mod tempfile_;
+#[cfg(not(target_os = "emscripten"))]
 pub mod termios;
 pub mod thread;
 pub mod threading;
@@ -185,6 +187,7 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     vm::import::register_port(vm, &keyword_::PORT);
     vm::import::register_port(vm, &operator_::PORT);
     vm::import::register_port(vm, &os_::PORT);
+    #[cfg(not(target_os = "emscripten"))]
     vm::import::register_port(vm, &posixpath_::PORT);
     vm::import::register_port(vm, &reprlib_::PORT);
     vm::import::register_port(vm, &selectors_::PORT);
@@ -193,6 +196,7 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     vm::import::register_port(vm, &site_::PORT);
     vm::import::register_port(vm, &stat_::PORT);
     vm::import::register_port(vm, &subprocess_::PORT);
+    #[cfg(not(target_os = "emscripten"))]
     vm::import::register_port(vm, &tempfile_::PORT);
     vm::import::register_port(vm, &types_::PORT);
     vm::import::register_port(vm, &urllib_request::PORT);
@@ -239,9 +243,12 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     vm::import::register_port(vm, &asyncio_::runners::PORT);
     vm::import::register_port(vm, &asyncio_::selector_events::PORT);
     vm::import::register_port(vm, &asyncio_::unix_events::PORT);
-    vm::import::register_port(vm, &multiprocessing::pool::PORT);
-    vm::import::register_port(vm, &multiprocessing::popen_fork::PORT);
-    vm::import::register_port(vm, &multiprocessing::util::PORT);
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        vm::import::register_port(vm, &multiprocessing::pool::PORT);
+        vm::import::register_port(vm, &multiprocessing::popen_fork::PORT);
+        vm::import::register_port(vm, &multiprocessing::util::PORT);
+    }
     register_native(vm, "zlib", zlib::init);
     register_native(vm, "unicodedata", unicodedata::init);
     register_native(vm, "_tracemalloc", tracemalloc::init);
