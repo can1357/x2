@@ -371,6 +371,8 @@ impl Backend for X64<'_> {
     const RET: Reg = 0;
     const FPRET: Reg = 32;
     const ARG_GPR: &'static [Reg] = &[7, 6, 2, 1, 8, 9];
+    // SysV arguments seven and eight go via rax/r10; r11 remains available for far calls.
+    const STACK_ARG_GPR: &'static [Reg] = &[RAX, 10];
     const ARG_FPR: &'static [Reg] = &[32, 33, 34, 35, 36, 37, 38, 39];
     const HOIST_ALLOC_CONSTS: bool = true;
 

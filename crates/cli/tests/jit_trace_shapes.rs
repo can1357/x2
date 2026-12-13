@@ -262,6 +262,17 @@ fn retrained_root(log: &str, name: &str) -> bool {
         })
 }
 
+/// Pairing across guards can make several exits replay at the same instruction. The
+/// per-site cap then refuses a third side, without blacklisting the loop's anchor.
+fn check_item_anchors(log: &str) {
+    for line in log.lines().filter(|line| line.contains("blacklist")) {
+        assert!(line.starts_with("[jit] abort side trace ")
+            && line.ends_with(": side trace site budget (blacklisted)"), "an anchor was given up:\n{log}");
+    }
+    assert!(log.lines().any(|line| line.starts_with("[jit] summary trace ")
+        && line.contains(" Loop at flipping pc ")), "no live flipping root:\n{log}");
+}
+
 /// Loops whose items (an array's or list's, unpacked from `enumerate`, fed to `sum` by a
 /// generator) or invariant factor are ints in their first runs and floats from then on are
 /// retrained once each and end on a live root recorded on floats, instead of running every
@@ -280,7 +291,7 @@ fn a_loop_whose_items_changed_type_is_retrained_once() {
     for name in ["fed.<locals>.<genexpr>", "plain", "weighted.<locals>.<genexpr>", "counted"] {
         assert!(retrained_root(&log, name), "`{name}` was not retrained:\n{log}");
     }
-    assert!(!log.contains("blacklist"), "an anchor was given up:\n{log}");
+    check_item_anchors(&log);
 
     let program = data!("jit_shape_item_retyped.js");
     let (out, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
@@ -290,7 +301,7 @@ fn a_loop_whose_items_changed_type_is_retrained_once() {
     for name in ["total", "scaled"] {
         assert!(retrained_root(&log, name), "`{name}` was not retrained:\n{log}");
     }
-    assert!(!log.contains("blacklist"), "an anchor was given up:\n{log}");
+    check_item_anchors(&log);
 }
 
 /// Predicating immediate products must not turn JS multiplication into integer multiplication
@@ -360,6 +371,9 @@ fn javascript_native_leaves_trace() {
         && block.contains("str.utf16_back") && block.contains("u16 XLOAD")
         && !block.contains("call:js_utf16_unit") && !block.contains("call:js_utf16_len")),
         "missing layout-polymorphic length and unit load in the range loop");
+    assert!(listing.split("=== trace ").any(|block| block.contains(" at keepIterator ")
+        && block.contains(" obj NEWOBJ ") && block.contains("call:js_table_iter_next ")),
+        "missing native iterator creation and step");
     for helper in [
         "js_leaf",
         "js_numeric_leaf",
@@ -372,10 +386,8 @@ fn javascript_native_leaves_trace() {
         "js_table_read",
         "js_table_store",
         "js_table_delete",
-        "js_table_iter",
-        "js_table_iter_next",
     ] {
-        assert!(listing.contains(&format!("call:{helper}")), "missing {helper}");
+        assert!(listing.contains(&format!("call:{helper} ")), "missing {helper}");
     }
 }
 
@@ -754,6 +766,19 @@ fn python_bigint_chains_fuse_into_one_limb_loop() {
         assert!(!listing.contains(helper), "{helper} left:\n{listing}");
     }
     assert_eq!(donating_sites(&listing), 1, "the body copy donates:\n{listing}");
+}
+
+/// A six-input region takes eight integer-class arguments including the thread and site.
+/// An uninstalled IR dump would also contain the calls, but not execute them.
+#[test]
+fn six_input_bigint_region_installs_and_keeps_its_operands() {
+    let (listing, log) = run(
+        &["--jit=on", "--baseline=off", "--jit-dump=ir,trace"],
+        data!("jit_shape_bigint_six_inputs.py"),
+    );
+    assert!(listing.lines().any(|line| line == "687942 212 600223 175988 417064 511525"));
+    assert_eq!(listing.matches("call:int_fused6").count(), 2, "{listing}");
+    assert!(log.contains(" Loop at mix pc "), "six-input trace did not install:\n{log}");
 }
 
 /// Fused regions whose body copy reuses its outputs' storage: their site constant is tagged.

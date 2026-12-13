@@ -2,8 +2,8 @@
 //! drop the overflow and sign checks their bounds prove (docs/contracts/jit-ir.md §11.6) and
 //! pair independent divisions across the copies of a strip-unrolled body (§5.12), and every
 //! tier still prints the interpreter's bits, NaN, -0, infinities and integer overflow included.
-//! The running sum stays in its loop-carried register through every unrolled copy: the loop
-//! body moves no float register into another.
+//! The running sum needs no register-to-register copies in the loop. Packing the divisors
+//! for x86-64 `divpd` uses a separate scratch register, never a loop-carried value.
 
 use std::process::Command;
 
@@ -87,7 +87,15 @@ fn a_float_sum_keeps_its_register_around_the_loop() {
             let Some((_, body)) = trace.split_once(" nil LOOP") else { continue };
             let Some((body, _)) = body.split_once("; -> loop") else { continue };
             bodies += 1;
-            let moves: Vec<&str> = body.lines().filter(|line| float_move(line)).collect();
+            // SSE2 `unpcklpd` is destructive. FDIV2 copies the low divisor into the
+            // reserved scratch xmm15 before packing it, not to shuffle a carried sum.
+            let mut packing = false;
+            let moves: Vec<&str> = body.lines().filter(|line| {
+                if line.starts_with(";; ") {
+                    packing = line.contains(" flt FDIV2 ");
+                }
+                float_move(line) && !(packing && line.contains(" movaps xmm15, "))
+            }).collect();
             assert!(moves.is_empty(), "{program}: float moves in the loop body {moves:?}\n{body}");
         }
         assert!(bodies > 0, "{program}: no loop trace\n{listing}");

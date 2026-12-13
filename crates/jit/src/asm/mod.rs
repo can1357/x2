@@ -157,6 +157,9 @@ pub trait Backend: Sized {
     const FPRET: Reg;
     /// Integer argument registers, in order.
     const ARG_GPR: &'static [Reg];
+    /// Additional caller-saved registers for staging integer arguments passed on the
+    /// stack, starting at spill slot zero. Disjoint from the ABI argument registers.
+    const STACK_ARG_GPR: &'static [Reg] = &[];
     /// Floating-point argument registers, in order.
     const ARG_FPR: &'static [Reg];
 
@@ -529,7 +532,7 @@ pub struct Asm<'a, B: Backend> {
     /// The first call outside the loop body that clears dead roots (0 when none): every
     /// other one runs after it.
     first_clear: IrRef,
-    /// The staging slots `1..=staged` of the trace's `NEWDICT`s, written without an owner.
+    /// Slots `1..=staged` reserved for dictionary fields and outgoing stack arguments.
     staged: u16,
     /// Registers allocations must not take (argument registers of a call still to be set).
     pub(crate) excluded: RegSet,
@@ -1539,6 +1542,16 @@ impl Tables {
     }
 }
 
+/// The integer arguments beyond the ABI registers. Float arguments have their own
+/// register sequence; the pinned thread counts as an integer argument.
+fn stack_args<B: Backend>(kinds: &[crate::ir::ArgKind]) -> usize {
+    if B::STACK_ARG_GPR.is_empty() || kinds.len() <= B::ARG_GPR.len() {
+        return 0;
+    }
+    let ints = kinds.iter().filter(|kind| !kind.is_fp()).count();
+    ints.saturating_sub(B::ARG_GPR.len())
+}
+
 /// Assembles `ir` with backend `be`; returns the result and the backend (its emitter holds
 /// the code).
 pub fn assemble<B: Backend>(
@@ -1564,14 +1577,25 @@ pub fn assemble<B: Backend>(
     }
     let orignins = ir.nins();
     let nsnap = ir.snaps().len();
-    // A real NEWDICT stages its boxed pairs in the conservative spill area. The window
-    // is shared by all constructors; sunk recipes need no stack slots.
-    let pairs = ir.inst_refs()
-        .filter(|&r| ir.op(r) == IrOp::NEWDICT && !crate::ir::sunk::is_sunk(ir, r))
-        .map(|r| ir.ins(r).op2)
-        .max().unwrap_or(0);
-    let window = pairs.checked_mul(2).filter(|&n| n <= u16::from(MAX_SPILL))
-        .ok_or(AsmError::SpillOverflow)?;
+    // Constructors stage pairs from slot 1; outgoing stack arguments start at the
+    // otherwise unused slot 0. Neither needs its window across another call.
+    let mut window = 0;
+    for r in ir.inst_refs() {
+        let ins = ir.ins(r);
+        let slots = match ins.op() {
+            IrOp::NEWDICT if !crate::ir::sunk::is_sunk(ir, r) => 2 * usize::from(ins.op2),
+            IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS if !B::STACK_ARG_GPR.is_empty() => {
+                let info = input.calls.get(usize::from(ins.op2)).ok_or(AsmError::BadIr("unknown call id"))?;
+                stack_args::<B>(info.args).saturating_sub(1)
+            }
+            _ => continue,
+        };
+        window = window.max(slots);
+    }
+    if window > usize::from(MAX_SPILL) {
+        return Err(AsmError::SpillOverflow);
+    }
+    let window = window as u16;
     // Calls outside the loop body leave their dead-root clears to the first of them.
     let first_clear = ir
         .inst_refs()
@@ -2227,8 +2251,17 @@ impl<B: Backend> Asm<'_, B> {
             // Emitted after the call, so it runs before the result moves to its register.
             B::c_result(self, info.result)?;
         }
+        let stack = B::STACK_ARG_GPR.get(..stack_args::<B>(info.args))
+            .ok_or(AsmError::BadIr("too many arguments"))?;
+        // Backwards: don't retain boxed arguments after the call. Store them just
+        // before it, after any dead-root clears of the shared staging window.
+        for slot in 0..stack.len() {
+            B::clear_roots(self, RegSet::EMPTY, &[slot as u16]);
+        }
         B::call(self, info.addr)?;
-        // Emitted after the call, so it runs before it.
+        for (slot, &reg) in stack.iter().enumerate() {
+            B::spill_store(self, reg, slot as u16);
+        }
         if info.effects.contains(Effects::ALLOC) || info.effects.contains(Effects::PYTHON) {
             self.clear_dead_roots();
         }
@@ -2407,15 +2440,10 @@ impl<B: Backend> Asm<'_, B> {
         // Each argument's value must not live in the register of an argument set up before
         // it in program order (placed after it here): those registers are excluded.
         let mut targets = Vec::with_capacity(kinds.len());
-        let (mut gpr, mut fpr) = (0, 0);
+        let mut gprs = B::ARG_GPR.iter().chain(B::STACK_ARG_GPR);
+        let mut fprs = B::ARG_FPR.iter();
         for kind in kinds {
-            let reg = if kind.is_fp() {
-                fpr += 1;
-                B::ARG_FPR.get(fpr - 1)
-            } else {
-                gpr += 1;
-                B::ARG_GPR.get(gpr - 1)
-            };
+            let reg = if kind.is_fp() { fprs.next() } else { gprs.next() };
             targets.push(*reg.ok_or(AsmError::BadIr("too many arguments"))?);
         }
         let result = self.place_arguments(args, kinds, &targets);

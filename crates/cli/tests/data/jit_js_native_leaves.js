@@ -1,4 +1,7 @@
 // RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off --jit-hotloop=3 %s
+// RUN: --jit=on --baseline=off --jit-hotloop=3 --deopt-stress %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
 // STDOUT: native leaves ok
 
 function check(ok, what) { if (!ok) throw new Error(what); }
@@ -24,6 +27,14 @@ function clz32Sum(n) {
     return sum;
 }
 check(clz32Sum(512) === 12287, "varying clz32 feeds integer arithmetic");
+
+// Unlike sqrt, sin and cos, fractional Math.round takes the numeric leaf.
+function roundedSum(n) {
+    let sum = 0;
+    for (let i = 0; i < n; ++i) sum += Math.round(i - 0.5);
+    return sum;
+}
+check(roundedSum(100) === 4950, "halfway cases round towards positive infinity");
 
 function extrema(n, a, b) {
     let total = 0;

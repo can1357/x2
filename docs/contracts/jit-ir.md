@@ -245,8 +245,9 @@ place to the small heap form, so nothing after the first write into a donated sl
 (and ask for a replay that would read it). The kernels may hand an operand back (`x & x`),
 so the site records which outputs of its last run it made for itself, with their slot sizes
 (`fused::State`), and only those may be donated. The limb loop is one call of the kernel
-generated for the region's shape (`jit::bigfuse`), whatever the operands' widths: an operand
-shorter than the loop switches to its sign extension inside the kernel.
+generated for the region's shape on AArch64 (`jit::bigfuse`), or of the portable executor
+on x86-64 and when no kernel is available. An operand shorter than the loop switches to
+its sign extension inside that call.
 
 *Virtual outputs.* A Python region's output load (`XLOAD (ADD call 8o)`, `opt::bigfuse::
 output_load`) that nothing but snapshots and its own `PHI` reads sinks like an allocation
@@ -1849,7 +1850,10 @@ pub struct Effects(u16); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE
 - Calls follow the platform C ABI (AAPCS64; SysV x86-64): integer-class arguments in
   x0–x7 / rdi rsi rdx rcx r8 r9 in order, `F64` and `F32` in d0–d7 / xmm0–7 (an `F32`
   argument is a `flt` ref the backend rounds to single precision there), results in x0/rax
-  (d0/xmm0 for `flt`). `Thread` is the pinned TH. All slow paths are already this shape (D3).
+  (d0/xmm0 for `flt`). `Thread` is the pinned TH. On x86-64, a helper's seventh and eighth
+  integer-class arguments (including `Thread` in the count) go in `[rsp]` and `[rsp+8]`.
+  Those slots are reserved against spills and cleared after the call. Typed native entries
+  still require register-only signatures (§6.3). All slow paths are already this shape (D3).
 - Op by effects: none → `CALLN`; only `LOAD` → `CALLL`; `ALLOC` (no `STORE`/`PYTHON`) →
   `CALLA`; `STORE` or `PYTHON` → `CALLS`. `RAISE` → the next instruction is `ERRCHK` on the
   result (ret `val`). `ALLOC`/`RAISE`/`PYTHON`/`PUBLISH` calls publish `th.pc` (the instruction's
