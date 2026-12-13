@@ -21,7 +21,7 @@ use crate::ir::{IrBuf, IrOp, IrRef, IrType, Operand, RID_SINK, RID_SUNK};
 use crate::opt::narrow::WordDemand;
 
 use super::{
-    Reject, VecBinOp, VecShiftOp, VecUnOp, check_view_graph, decode_shift_ki64, is_invariant,
+    Reject, VecBinOp, VecShiftOp, VecUnOp, VectorTarget, check_view_graph, decode_shift_ki64, is_invariant,
     spans_apart_structural,
 };
 
@@ -1475,15 +1475,43 @@ fn check_slp_preheader(
 
 /// Prices an SLP packet honestly against the scalar instructions it replaces.
 /// Requires saving at least 4 instructions AND at least 20%.
-pub(crate) fn cost_packet(packet: &SlpPacket) -> Result<(), Reject> {
+fn cost_packet(packet: &SlpPacket, target: VectorTarget) -> Result<(), Reject> {
     let mut scalar_insns = 0_u32;
     let mut vec_insns = 0_u32;
 
     let mut distinct_views: Vec<IrRef> = Vec::new();
     let mut distinct_streams: Vec<(IrRef, IrRef)> = Vec::new();
     let mut span_checks = 0_u32;
+    let x64 = target != VectorTarget::Neon;
+    let schedule = if x64 {
+        Some(super::schedule::schedule_slp_dag(packet).ok_or(Reject::Pressure)?)
+    } else {
+        None
+    };
 
-    for node in &packet.nodes[..usize::from(packet.node_count)] {
+    for (i, node) in packet.nodes[..usize::from(packet.node_count)].iter().enumerate() {
+        if let Some(s) = &schedule {
+            let reg = |a: u8| s.slot[usize::from(a)];
+            let dst = s.slot[i];
+            // Scalar x64 shifts and bitwise ALU operations are destructive
+            // too. When both sources survive, each scalar lane needs its own
+            // copy. Do not charge adds (LEA) or subtracts with an immediate.
+            match *node {
+                SlpNode::Bin { op: VecBinOp::Band | VecBinOp::Bor | VecBinOp::Bxor, a, b }
+                    if dst != reg(a) && dst != reg(b) => scalar_insns += 4,
+                SlpNode::ShiftImm { a, .. } | SlpNode::Un { a, .. }
+                    if dst != reg(a) => scalar_insns += 4,
+                _ => {}
+            }
+            vec_insns += match *node {
+                SlpNode::Bin { op, a, b } => op.copies(dst, reg(a), reg(b), target)?,
+                SlpNode::Un { op, a } => 1 + u32::from(op == VecUnOp::Neg && dst == reg(a)),
+                SlpNode::ShiftImm { a, .. } => u32::from(dst != reg(a)),
+                SlpNode::Pack(_) if target == VectorTarget::Sse2 => 6,
+                SlpNode::Splat(_) => 1,
+                _ => 0,
+            };
+        }
         match *node {
             SlpNode::LoadContig {
                 view,
@@ -1531,23 +1559,28 @@ pub(crate) fn cost_packet(packet: &SlpPacket) -> Result<(), Reject> {
                 }
             }
             SlpOutput::Scalar { .. } => {
-                // Charge cross-domain NEON->GPR (`smov` + loop-carried `dup`/`mov`) latency
-                // honestly on ARM64 so register-carried GPR-PHI ping-pong loops don't regress IPC.
+                // Cross-domain lane extracts plus loop-carried repacking.
                 vec_insns += 12;
             }
         }
     }
 
     if packet.has_memory() {
-        // Grouped per-view private-backing + shared `(len - 4)` check (14 insns per distinct
-        // view) + 4 insns per distinct stream bounds check + 5 insns per span check + 4 insns
-        // per store-pair disjoint check + 1 `b done`.
+        // x64 folds AREF and constant offsets, but not a word address
+        // ADD.ptr(first, BSHL(index, 2)). Only lane zero's pointer survives
+        // packing; count one saved address op per other lane, once per
+        // stream even when the load and store share all four addresses.
+        if x64 {
+            scalar_insns += 3 * distinct_streams.len() as u32;
+        }
+        // Grouped per-view privacy and (len - 4), per-stream bounds,
+        // disjointness and the jump around the scalar memory fallback.
         vec_insns += 14 * distinct_views.len() as u32;
-        vec_insns += 4 * distinct_streams.len() as u32;
-        vec_insns += 5 * span_checks;
+        vec_insns += (if x64 { 5 } else { 4 }) * distinct_streams.len() as u32;
+        vec_insns += (if x64 { 6 } else { 5 }) * span_checks;
         for &need in &packet.need_w_disjoint {
             if need {
-                vec_insns += 4;
+                vec_insns += if x64 { 5 } else { 4 };
             }
         }
         vec_insns += 1;
@@ -1564,7 +1597,7 @@ pub(crate) fn cost_packet(packet: &SlpPacket) -> Result<(), Reject> {
 }
 
 /// Attempts to build a bounded SLP plan for a loop trace `ir` with `LOOP` at `lp`.
-pub(crate) fn plan_slp(ir: &IrBuf, lp: IrRef) -> Result<SlpPlan, Reject> {
+pub(crate) fn plan_slp(ir: &IrBuf, lp: IrRef, target: VectorTarget) -> Result<SlpPlan, Reject> {
     if ir.assembled || lp < IrRef::FIRST || lp >= ir.nins() || ir.op(lp) != IrOp::LOOP {
         return Err(Reject::Shape);
     }
@@ -1646,7 +1679,7 @@ pub(crate) fn plan_slp(ir: &IrBuf, lp: IrRef) -> Result<SlpPlan, Reject> {
                     continue;
                 }
                 match schedule(ir, lp, region, &exiting, &grower, s_seeds, p_seeds, &roots) {
-                    Ok(pkt) => match cost_packet(&pkt) {
+                    Ok(pkt) => match cost_packet(&pkt, target) {
                         Ok(()) => return Some(pkt),
                         Err(e) => *last_reject = e,
                     },
@@ -1692,13 +1725,17 @@ pub(crate) fn plan_slp(ir: &IrBuf, lp: IrRef) -> Result<SlpPlan, Reject> {
 mod tests {
     use isa::arm64::decode;
 
-    use super::{MAX_SLP_OUTPUTS, SlpOutput, plan_slp};
+    use super::{MAX_SLP_OUTPUTS, SlpOutput, SlpPlan, VectorTarget};
     use crate::asm::arm64::Arm64;
     use crate::asm::{Input, VectorStatus, assemble};
     use crate::ir::parse::parse;
     use crate::ir::snap::SnapEntry;
     use crate::ir::{IrBuf, IrOp, IrRef};
     use crate::opt::vector::Reject;
+
+    fn plan_slp(ir: &IrBuf, lp: IrRef) -> Result<SlpPlan, Reject> {
+        super::plan_slp(ir, lp, VectorTarget::Neon)
+    }
 
     fn find_loop(buf: &IrBuf) -> IrRef {
         buf.inst_refs()
@@ -1904,11 +1941,9 @@ mod tests {
                 }
             }
 
-            // Assemble on AArch64 and verify Q loads/stores, NEON .4s/.16b, and zero undecoded words.
             let mut buf = vec![0_u8; 1 << 14];
             let origin = buf.as_ptr() as u64;
-            let be = Arm64::new(&mut buf, origin, 1, origin, isa::arm64::CpuFeatures::BASELINE);
-            let input = Input {
+            let input = || Input {
                 calls: &[],
                 code_addr: 0x1000,
                 parent: None,
@@ -1923,7 +1958,31 @@ mod tests {
                 samples: 0,
                 vector_header: Some(4),
             };
-            let (assembled, _) = assemble(&mut ir, be, input).expect("assembles");
+            // Exercise the SSE2-only fallback lane operations even on a
+            // machine whose CPUID would enable direct inserts/extracts.
+            let be = crate::asm::x64::X64::new(
+                &mut buf, origin, 1, origin, isa::x64::CpuFeatures::BASELINE,
+            );
+            let (assembled, _) = assemble(&mut ir.clone(), be, input()).unwrap();
+            let marks = assembled.marks.unwrap();
+            assert!(matches!(marks.vector, Some((_, VectorStatus::SlpEmitted {
+                packets: 1, outputs: 2, ..
+            }))), "{:?}", marks.vector);
+            let mut pos = assembled.start;
+            let (mut load, mut store, mut packed) = (false, false, false);
+            while pos < marks.tail {
+                let dec = isa::x64::decode(&buf[pos..marks.tail], origin + pos as u64);
+                assert!(!dec.text.starts_with(".byte"), "undecoded byte at {pos}");
+                assert!(!dec.text.starts_with("pinsrd") && !dec.text.starts_with("pextrd"));
+                load |= dec.text.starts_with("movdqu xmm") && dec.text.contains(", xmmword ptr");
+                store |= dec.text.starts_with("movdqu xmmword ptr");
+                packed |= dec.text.starts_with("paddd ");
+                pos += dec.len;
+            }
+            assert!(load && store && packed);
+
+            let be = Arm64::new(&mut buf, origin, 1, origin, isa::arm64::CpuFeatures::BASELINE);
+            let (assembled, _) = assemble(&mut ir, be, input()).expect("assembles");
             let marks = assembled.marks.expect("marks");
             let (_, status) = marks.vector.expect("vector status");
             assert!(matches!(status, VectorStatus::SlpEmitted { packets: 1, outputs: 2, .. }));

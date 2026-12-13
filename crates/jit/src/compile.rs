@@ -355,7 +355,7 @@ impl Compiler {
                 engine.note_head_extent(written);
             }
         }
-        let vector_header = (cfg!(target_arch = "aarch64")
+        let vector_header = (cfg!(any(target_arch = "aarch64", target_arch = "x86_64"))
             && engine.options().knobs().vec
             && !replacement
             && start.kind == AnchorKind::Loop

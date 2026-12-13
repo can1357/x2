@@ -15,9 +15,10 @@ use vm::js_runtime::buffers::BackingCell;
 use super::{Cx, FPRS, GPRS, TH, TH_POLL, TMP, TMP2, asm_error, fpr, gpr};
 use crate::asm::{AsmError, Reg, RegSet, has_reg};
 use crate::ir::{Field, IrRef};
-use crate::opt::vector::slp::{MAX_SLP_NODES, MAX_SLP_OUTPUTS, ScalarExt, SlpNode, SlpOutput, SlpPacket};
+use crate::opt::vector::schedule::{MAX_TEMP_SLOTS, VSlot, schedule_dag, schedule_slp_dag};
+use crate::opt::vector::slp::{MAX_SLP_NODES, MAX_SLP_OUTPUTS, ScalarExt, SlpNode, SlpOutput};
 use crate::opt::vector::{
-    Alias, ElemMode, MAX_NODES, MAX_READS, MAX_UNIFORMS, MapPlan, Node, Reject, VecBinOp,
+    Alias, ElemMode, MAX_READS, MAX_UNIFORMS, Node, Reject, VecBinOp,
     VecShiftOp, VecUnOp, VectorPlan, VectorStatus,
 };
 
@@ -30,98 +31,6 @@ const _: () = assert!(Field::BackingByteLen.offset() % 8 == 0);
 
 /// Conservative minimum buffer room before emitting a multi-stream vector macro.
 const MIN_BUFFER_BYTES: usize = 560;
-const MAX_TEMP_SLOTS: usize = 8;
-
-/// Virtual register assignment for each DAG node.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum VSlot {
-    Temp(u8),
-    Uniform(u8),
-    Ramp,
-}
-
-/// Precomputed register schedule over `plan.nodes[..plan.node_count]`.
-struct DagSchedule {
-    slot: [VSlot; MAX_NODES],
-    peak_temps: u8,
-}
-
-fn schedule_dag(plan: &MapPlan) -> Option<DagSchedule> {
-    let n = usize::from(plan.node_count);
-    let mut last_use = [0_usize; MAX_NODES];
-    for (i, node) in plan.nodes[..n].iter().enumerate() {
-        match *node {
-            Node::Un { a, .. } | Node::ShiftImm { a, .. } => {
-                last_use[usize::from(a)] = i;
-            }
-            Node::Bin { a, b, .. } => {
-                last_use[usize::from(a)] = i;
-                last_use[usize::from(b)] = i;
-            }
-            Node::Load(_) | Node::Uniform(_) | Node::Ramp => {}
-        }
-    }
-    if n > 0 {
-        last_use[n - 1] = n; // root is consumed by the store after node n-1
-    }
-
-    let mut slot = [VSlot::Ramp; MAX_NODES];
-    let mut in_use = 0_u16;
-    let mut peak = 0_u8;
-    let max_temps = match plan.mode {
-        ElemMode::F64 => 5,
-        ElemMode::W32 => MAX_TEMP_SLOTS,
-    };
-
-    for i in 0..n {
-        match plan.nodes[i] {
-            Node::Uniform(u) => {
-                slot[i] = VSlot::Uniform(u);
-                continue;
-            }
-            Node::Ramp => {
-                slot[i] = VSlot::Ramp;
-                continue;
-            }
-            Node::Un { a, .. } | Node::ShiftImm { a, .. } => {
-                let ai = usize::from(a);
-                if last_use[ai] == i
-                    && let VSlot::Temp(t) = slot[ai]
-                {
-                    in_use &= !(1_u16 << t);
-                }
-            }
-            Node::Bin { a, b, .. } => {
-                for op in [a, b] {
-                    let oi = usize::from(op);
-                    if last_use[oi] == i
-                        && let VSlot::Temp(t) = slot[oi]
-                    {
-                        in_use &= !(1_u16 << t);
-                    }
-                }
-            }
-            Node::Load(_) => {}
-        }
-        // Pick lowest free temporary slot.
-        let mut chosen = None;
-        for t in 0..max_temps {
-            if (in_use & (1_u16 << t)) == 0 {
-                chosen = Some(t as u8);
-                break;
-            }
-        }
-        let t = chosen?;
-        in_use |= 1_u16 << t;
-        peak = peak.max(t + 1);
-        slot[i] = VSlot::Temp(t);
-    }
-
-    Some(DagSchedule {
-        slot,
-        peak_temps: peak,
-    })
-}
 
 /// Attempts to emit the NEON map macro for `advance` (`r`).
 ///
@@ -693,71 +602,6 @@ fn emit_view_check(
     ))
 }
 
-/// Q-register schedule for one [`SlpPacket`] (`nodes[..node_count]`).
-struct SlpSchedule {
-    slot: [u8; MAX_SLP_NODES],
-    peak_q: u8,
-}
-
-fn schedule_slp_dag(pkt: &SlpPacket) -> Option<SlpSchedule> {
-    let n = usize::from(pkt.node_count);
-    let mut last_use = [0_usize; MAX_SLP_NODES];
-    for (i, node) in pkt.nodes[..n].iter().enumerate() {
-        match *node {
-            SlpNode::Un { a, .. } | SlpNode::ShiftImm { a, .. } => {
-                last_use[usize::from(a)] = i;
-            }
-            SlpNode::Bin { a, b, .. } => {
-                last_use[usize::from(a)] = i;
-                last_use[usize::from(b)] = i;
-            }
-            SlpNode::LoadContig { .. } | SlpNode::Pack(_) | SlpNode::Splat(_) => {}
-        }
-    }
-    for out in &pkt.outputs[..usize::from(pkt.output_count)] {
-        let root = match *out {
-            SlpOutput::Store { root, .. } | SlpOutput::Scalar { root, .. } => root,
-        };
-        last_use[usize::from(root)] = n;
-    }
-
-    let mut slot = [0_u8; MAX_SLP_NODES];
-    let mut in_use = 0_u32;
-    let mut peak = 0_u8;
-    const MAX_SLP_Q: usize = 12;
-
-    for i in 0..n {
-        match pkt.nodes[i] {
-            SlpNode::Un { a, .. } | SlpNode::ShiftImm { a, .. } => {
-                let ai = usize::from(a);
-                if last_use[ai] == i {
-                    in_use &= !(1_u32 << slot[ai]);
-                }
-            }
-            SlpNode::Bin { a, b, .. } => {
-                for op in [a, b] {
-                    let oi = usize::from(op);
-                    if last_use[oi] == i {
-                        in_use &= !(1_u32 << slot[oi]);
-                    }
-                }
-            }
-            SlpNode::LoadContig { .. } | SlpNode::Pack(_) | SlpNode::Splat(_) => {}
-        }
-        let mut chosen = None;
-        for t in 0..MAX_SLP_Q {
-            if (in_use & (1_u32 << t)) == 0 {
-                chosen = Some(t as u8);
-                break;
-            }
-        }
-        let t = chosen?;
-        in_use |= 1_u32 << t;
-        peak = peak.max(t + 1);
-        slot[i] = t;
-    }
-    Some(SlpSchedule { slot, peak_q: peak })
-}
 
 /// Emits one SLP DAG node (NEON `.4s`/`.16b`, `dup`, `ins`, or `ldr q`/`ldr w` load) backwards.
 fn emit_slp_node(

@@ -4,12 +4,16 @@ use abi::Value;
 use vm::js_runtime::buffers::BackingCell;
 
 use super::{
-    Alias, ElemMode, MapPlan, Node, Reject, VecBinOp, VecShiftOp, VecUnOp, plan_map, price_map,
+    Alias, ElemMode, MapPlan, Node, Reject, VecBinOp, VecShiftOp, VecUnOp, VectorTarget, price_map,
 };
 use crate::ir::interp::{self, Config, Env, Outcome, Width};
 use crate::ir::parse::parse;
 use crate::ir::snap::SnapEntry;
 use crate::ir::{CallId, Field, IrBuf, IrOp, IrRef, RID_SINK};
+
+fn plan_map(ir: &IrBuf, lp: IrRef, header: u32) -> Result<MapPlan, Reject> {
+    super::plan_map(ir, lp, header, VectorTarget::Neon)
+}
 
 #[derive(Default)]
 struct Memory {
@@ -1180,6 +1184,17 @@ snap 3 ins 0029 pc {HEADER_PC} top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0027 ]
             ..
         }
     )));
+
+    // A word multiply is the one map instruction outside baseline SSE2.
+    let mul = parse(&w32_dag.replace("ADD 0018 0019", "MUL 0018 0019")).unwrap();
+    let lp = find_loop(&mul);
+    assert!(matches!(
+        super::plan_map(&mul, lp, HEADER_PC, VectorTarget::Sse2),
+        Err(Reject::Cost)
+    ));
+    let plan = super::plan_map(&mul, lp, HEADER_PC, VectorTarget::Sse41).unwrap();
+    assert!(plan.nodes[..usize::from(plan.node_count)].iter()
+        .any(|n| matches!(n, Node::Bin { op: VecBinOp::Mul, .. })));
 
     // 3. W32 materialized ramp (`r[i] = i`).
     let ramp = format!(

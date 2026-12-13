@@ -1,4 +1,4 @@
-//! Read-only late planner for counted typed-array maps on AArch64.
+//! Read-only late planner for counted typed-array maps on AArch64 and x86-64.
 //!
 //! Runs at [`crate::asm::assemble`] on the final scalar IR (before register fields are
 //! written), matching up to two read streams and one write stream over private same-width
@@ -12,7 +12,19 @@ use crate::ir::snap::{SNAP_BRANCH, SnapEntry};
 use crate::ir::{Field, IrBuf, IrOp, IrRef, IrType, Operand, RID_SINK, RID_SUNK};
 use crate::opt::narrow::WordDemand;
 
+pub(crate) mod schedule;
 pub(crate) mod slp;
+
+/// Target of the assembler, not necessarily the host running it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum VectorTarget {
+    /// AArch64 Advanced SIMD.
+    Neon,
+    /// Baseline x86-64.
+    Sse2,
+    /// x86-64 with packed low-word multiply and direct lane inserts.
+    Sse41,
+}
 
 /// Maximum non-`NOP` instructions scanned in a loop body.
 const MAX_BODY_INS: usize = 160;
@@ -63,7 +75,7 @@ impl Reject {
     }
 }
 
-/// Element width and NEON vectorization factor for a planned map.
+/// Element width and vectorization factor for a planned map.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ElemMode {
     /// 64-bit IEEE-754 float (`Float64Array`): VF=2, IC=2 (4 elements / 32 bytes per chunk).
@@ -219,7 +231,7 @@ pub enum Node {
     ShiftImm { op: VecShiftOp, a: u8, amount: u8 },
 }
 
-/// Immutable plan for expanding `advance = ADD(prev, delta)` into a bounded NEON map loop.
+/// Immutable plan for expanding `advance = ADD(prev, delta)` into a bounded packed map loop.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MapPlan {
     /// Element mode (`F64` or `W32`).
@@ -589,7 +601,7 @@ fn spans_apart_structural(ir: &IrBuf, a: IrRef, b: IrRef, lp: IrRef) -> bool {
 
 /// Attempts to build a read-only vectorization plan for the counted typed-array map in `ir`
 /// whose `LOOP` sits at `lp` and whose loop header bytecode PC is `header`.
-pub(crate) fn plan_map(ir: &IrBuf, lp: IrRef, header: u32) -> Result<MapPlan, Reject> {
+pub(crate) fn plan_map(ir: &IrBuf, lp: IrRef, header: u32, target: VectorTarget) -> Result<MapPlan, Reject> {
     if ir.assembled || lp < IrRef::FIRST || lp >= ir.nins() || ir.op(lp) != IrOp::LOOP {
         return Err(Reject::Shape);
     }
@@ -1558,21 +1570,7 @@ pub(crate) fn plan_map(ir: &IrBuf, lp: IrRef, header: u32) -> Result<MapPlan, Re
     let last_read_is_write = read_count > 0 && reads[read_count - 1].first == write.first;
     let addr_insns = (read_count as u32) + u32::from(!last_read_is_write);
 
-    let threshold = price_map_ext(
-        mode,
-        scalar_strip,
-        read_count as u8,
-        alu_ops,
-        index_adds,
-        num_guards as u32,
-        distinct_views,
-        num_span_checks,
-        uniform_count as u32,
-        uses_ramp,
-        addr_insns,
-    )?;
-
-    Ok(MapPlan {
+    let mut plan = MapPlan {
         mode,
         advance,
         prev,
@@ -1590,8 +1588,19 @@ pub(crate) fn plan_map(ir: &IrBuf, lp: IrRef, header: u32) -> Result<MapPlan, Re
         node_count,
         alu_ops,
         uses_ramp,
-        threshold,
-    })
+        threshold: 0,
+    };
+    let body_extra = if target == VectorTarget::Neon {
+        addr_insns
+    } else {
+        // Scaled indexed loads/stores include the address calculation.
+        schedule::map_copies(&plan, target)?
+    };
+    plan.threshold = price_map_ext(
+        mode, scalar_strip, read_count as u8, alu_ops, index_adds, num_guards as u32,
+        distinct_views, num_span_checks, uniform_count as u32, uses_ramp, body_extra, target,
+    )?;
+    Ok(plan)
 }
 
 /// Resolves a `W32` operand into `(copy_index, node_id)` if it is a lane value or current-copy
@@ -2036,7 +2045,8 @@ pub(crate) fn price_map_ext(
     num_span_checks: u32,
     uniform_count: u32,
     uses_ramp: bool,
-    addr_insns: u32,
+    body_extra: u32,
+    target: VectorTarget,
 ) -> Result<u32, Reject> {
     let per_elem = u32::from(read_count) + 1 + u32::from(alu_ops);
     let strip_overhead = index_adds + 2 * body_guards + 2;
@@ -2045,7 +2055,7 @@ pub(crate) fn price_map_ext(
         ElemMode::F64 => 2,
         ElemMode::W32 => 1,
     };
-    let vec_4 = ic * per_elem + addr_insns + u32::from(uses_ramp) + 6;
+    let vec_4 = ic * per_elem + body_extra + u32::from(uses_ramp) + 6;
     if scalar_4 <= vec_4 {
         return Err(Reject::Cost);
     }
@@ -2053,25 +2063,35 @@ pub(crate) fn price_map_ext(
     if gain * 5 < scalar_4 {
         return Err(Reject::Cost);
     }
-    let view_setup = if distinct_views == 1 {
+    let x64 = target != VectorTarget::Neon;
+    let view_setup = if x64 {
+        10 + 12 * distinct_views
+    } else if distinct_views == 1 {
         24
     } else {
         8 + 15 * distinct_views
     };
     let span_setup = if num_span_checks > 0 {
-        1 + 5 * num_span_checks
+        if x64 { 3 + 7 * num_span_checks } else { 1 + 5 * num_span_checks }
     } else {
         0
     };
-    let ramp_setup = if uses_ramp { 9 } else { 0 };
-    let c_setup = view_setup + span_setup + uniform_count + ramp_setup;
+    let ramp_setup = if !uses_ramp { 0 } else if x64 { 11 } else { 9 };
+    let broadcasts = uniform_count * if x64 && mode == ElemMode::W32 { 2 } else { 1 };
+    let c_setup = view_setup + span_setup + broadcasts + ramp_setup;
     let chunks = c_setup.div_ceil(gain);
     let threshold = (4 * chunks).max(8);
-    if threshold > 4095 {
+    if !x64 && threshold > 4095 {
         return Err(Reject::Cost);
     }
-    let extra_insns = (8 + 15 * distinct_views) + span_setup + uniform_count + ramp_setup + vec_4;
-    if extra_insns * 4 > MAX_EXTRA_BYTES {
+    // NEON instructions are fixed-width. Estimate five bytes per instruction
+    // for the mixture of legacy SSE, indexed memory and local branches.
+    let extra_bytes = if x64 {
+        (c_setup + vec_4) * 5
+    } else {
+        (8 + 15 * distinct_views + span_setup + broadcasts + ramp_setup + vec_4) * 4
+    };
+    if extra_bytes > MAX_EXTRA_BYTES {
         return Err(Reject::Cost);
     }
     Ok(threshold)
@@ -2098,6 +2118,7 @@ pub(crate) fn price_map(
         u32::from(has_uniform),
         false,
         1,
+        VectorTarget::Neon,
     )
 }
 

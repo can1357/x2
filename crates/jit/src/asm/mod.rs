@@ -41,7 +41,7 @@ use crate::ir::{
 use crate::trace::{ExitKind, ExitSet, ExitSnapshot};
 
 pub use ra::{MAX_SPILL, Reg, RegSet, has_reg};
-pub use crate::opt::vector::{Reject as VectorReject, VectorStatus};
+pub use crate::opt::vector::{Reject as VectorReject, VectorStatus, VectorTarget};
 
 /// An immediate-int sum with a term reduced by the same positive modulus. One subtraction
 /// often suffices, especially when a loop carries residues. This is a profitability hint,
@@ -159,6 +159,9 @@ pub trait Backend: Sized {
     const ARG_GPR: &'static [Reg];
     /// Floating-point argument registers, in order.
     const ARG_FPR: &'static [Reg];
+
+    /// Cost and feature profile for explicitly enabled vector planning.
+    fn vector_target(&self) -> VectorTarget { VectorTarget::Neon }
 
     /// The exit stubs the emitted code references (`None`: any may be).
     fn referenced_exits(&self) -> Option<ExitSet> { None }
@@ -1587,9 +1590,10 @@ pub fn assemble<B: Backend>(
     let (vector_plan, vector_status) = if let Some(header) = input.vector_header
         && loopref.0 != 0
     {
-        match crate::opt::vector::plan_map(ir, loopref, header) {
+        let target = be.vector_target();
+        match crate::opt::vector::plan_map(ir, loopref, header, target) {
             Ok(plan) => (Some(crate::opt::vector::VectorPlan::Map(plan)), None),
-            Err(map_reject) => match crate::opt::vector::slp::plan_slp(ir, loopref) {
+            Err(map_reject) => match crate::opt::vector::slp::plan_slp(ir, loopref, target) {
                 Ok(slp) => (Some(crate::opt::vector::VectorPlan::Slp(slp)), None),
                 Err(slp_reject) => {
                     let reason = if slp_reject != crate::opt::vector::Reject::Shape {

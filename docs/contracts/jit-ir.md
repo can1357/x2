@@ -1718,9 +1718,9 @@ use the normal immediate sequence; no rounding or reassociation is introduced.
 **The verifier** requires `FSQRT2` on two `flt`, `FDIV2` on two `CARG`s of `flt`, and `FHI`
 to directly follow the paired operation it names.
 
-### 5.13 Late AArch64 typed-array map & bounded SLP vectorization (`opt::vector`, `asm::arm64::vector`)
+### 5.13 Late typed-array map & bounded SLP vectorization (`opt::vector`)
 
-Opt-in (`X2_JIT_VEC`, default off) on AArch64 root loop traces (`AnchorKind::Loop`, no parent,
+Opt-in (`X2_JIT_VEC`, default off) on AArch64 and x86-64 root loop traces (`AnchorKind::Loop`, no parent,
 `Link::Loop`, not a replacement). No new IR opcode or snapshot format is added: `opt::vector::plan_map`
 inspects the final scalar IR read-only at `asm::assemble` before register allocation.
 
@@ -1741,17 +1741,25 @@ with clean `POLL` (`pc == header`, `depth == 0`, `flags == 0`, restoreable `adva
 remainder) and optional final post-test snapshots, and at least 20% estimated instruction
 savings including multi-view checks, span checks, broadcasts and ramp setup.
 
-At codegen (`asm::arm64::vector::emit_map`), `advance = ADD(prev, delta)` is expanded in place
-(with `flag_links` disabled and preflight free-register checks covering all distinct GPR inputs
-and scheduled Q temporaries/uniforms/ramp; shortage declines to ordinary scalar `int_arith`
-before mutating RA). After computing `j = prev + delta`, local branches to `done` (placed after
+The two targets use the same 128-bit lanes and interleave counts. AArch64 uses NEON;
+x86-64 uses SSE2 with unaligned `movupd`/`movdqu` and no contraction or operand swapping
+for floating arithmetic (two NaNs can expose which operand came first). The assembler's
+runtime SSE4.1 capability enables `pmulld` and direct `pinsrd`/`pextrd` lane transfers.
+Without it, word multiply plans decline and lane transfers use SSE2 shifts/shuffles.
+The x86-64 cost model counts two-address copies, synthesized unary operations and
+broadcasts, folded address calculations, and target-specific check costs.
+
+At codegen `advance = ADD(prev, delta)` is expanded in place (with AArch64 `flag_links`
+disabled). Preflight checks cover GPR inputs and scheduled Q/XMM temporaries, uniforms
+and ramp; shortage declines to ordinary scalar `int_arith` before mutating RA.
+After computing `j = prev + delta`, local branches to `done` (immediately **before**
 `advance`'s spill store, if any) verify `j != 0`, `j <u n`, `(n >> 31) == 0`, `n - j >= threshold`,
 every distinct view's liveness and privacy (`v.jsta.flags == 0`, `n <=u v.jsta.length`,
 `cell.state == PRIVATE_STATE`, `cell.exports == 0`, `v.jsta.byte_end <=u cell.backing.byte_len`),
 and for each distinct read stream not already proved disjoint by a pre-`LOOP` `views_apart`
 guard, that either `first_r == first_w` (identical byte mapping with reads preceding write) or
 `|first_r - first_w| >=u ((n - j) << shift)` (disjoint byte spans; any partial overlap bypasses).
-A bounded NEON loop processes 4 elements per step while checking the low halfword `th.poll`
+A bounded SIMD loop processes 4 elements per step while checking the scalar `th.poll` bits
 before each chunk; any bypass, pending poll, or remainder `< 4` lands at `done` with the exact
 scalar index `j`, handing control to the unchanged scalar terminal compare, `POLL`, and `PHI`.
 No new exit stubs are created.
@@ -1770,14 +1778,14 @@ barrier-free regions inside `(LOOP .. POLL)`:
   rejecting cross-lane cycles, external uses of internal members, guard-reachable snapshot uses,
   non-member stores or post-`min_store` loads, and statically known partial overlaps (`1..3`).
 - Cost modeling requires `>= 4` instructions saved and `>= 20%` savings after charging grouped
-  per-view checks (`14` insns/view), per-stream bounds checks (`4` insns/stream), disjointness
-  and span checks, and ARM64 cross-domain `ScalarOut` latency.
-- At codegen (`asm::arm64::vector::emit_packet`), each packet lowers in place at its last member
+  per-view checks, per-stream bounds checks, disjointness and span checks, and cross-domain
+  `ScalarOut` latency.
+- At codegen each packet lowers in place at its last member
   instruction (`anchor`) and suppresses its earlier absorbed scalar members (no IR mutation, no
   new exits; register pressure declines cleanly before mutating RA). Memory-bearing packets emit
-  grouped per-view private-backing + shared `(len - 4)` + 4-insn per-stream 16-byte range checks
+  grouped per-view private-backing + shared `(len - 4)` + per-stream 16-byte range checks
   and runtime 16-byte store-pair disjointness / read-vs-write disjoint-or-identical span checks;
-  any violation branches before any store to an inline fallback executing scalar loads, NEON ALU,
+  any violation branches before any store to an inline fallback executing scalar loads, SIMD ALU,
   and exact original `store_order` scalar stores before rejoining `done`.
 
 ## 6. Helper calls (`ir::CallInfo`)

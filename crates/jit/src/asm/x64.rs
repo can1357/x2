@@ -68,6 +68,8 @@ use crate::trace::ExitSet;
 use crate::target::x64 as target;
 use isa::x64::{Avx, Bmi1, Bmi2, CpuFeatures, Fma, Lzcnt, Popcnt, RegMem, Sse41, forms};
 
+mod vector;
+
 use super::arm64::{
     fusable_f32_load, fusable_i32_source, fusable_rotate, fusable_u32_source, fusable_value,
     implied_by_next_abc, is_rounded,
@@ -372,6 +374,14 @@ impl Backend for X64<'_> {
     const ARG_FPR: &'static [Reg] = &[32, 33, 34, 35, 36, 37, 38, 39];
     const HOIST_ALLOC_CONSTS: bool = true;
 
+    fn vector_target(&self) -> super::VectorTarget {
+        if self.sse41.is_some() {
+            super::VectorTarget::Sse41
+        } else {
+            super::VectorTarget::Sse2
+        }
+    }
+
     fn pick_register(allow: RegSet) -> Option<Reg> {
         target::preferred_reg(target::RegSet(allow.0))
     }
@@ -462,6 +472,9 @@ impl Backend for X64<'_> {
     }
 
     fn ins(cx: &mut Asm<'_, Self>, r: IrRef) -> Result<(), AsmError> {
+        if cx.vector_plan.is_some() && vector::emit(cx, r)? {
+            return Ok(());
+        }
         let ins = cx.ir.ins(r);
         let op = ins.op();
         match op {
@@ -1804,7 +1817,9 @@ fn fp_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         _ => SseOp::Div,
     };
     let (mut a, mut b) = (ins.ref1(), ins.ref2());
-    if matches!(op, SseOp::Add | SseOp::Mul) && swap_ops(cx, a, b) {
+    // Raw typed-array values can expose which of two NaNs won. Keep IR order
+    // independent of register assignment, just as in the packed operation.
+    if matches!(op, SseOp::Add | SseOp::Mul) && !cx.nan_payload(r) && swap_ops(cx, a, b) {
         core::mem::swap(&mut a, &mut b);
     }
     let dst = cx.dest(r, FPRS)?;
@@ -3138,7 +3153,10 @@ fn compare(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     }
     if k == Some(0) {
         let producer = cx.ir.ins(a);
-        let adjacent_alu = !a.is_const() && !producer.t.is_phi() && !producer.t.is_guard()
+        // A vector packet can replace or move the scalar producer. Never
+        // consume its flags or fold a test through a packet boundary.
+        let adjacent_alu = cx.vector_plan.is_none()
+            && !a.is_const() && !producer.t.is_phi() && !producer.t.is_guard()
             && (a.0 + 1..r.0).all(|at| {
                 let at = IrRef(at);
                 let ins = cx.ir.ins(at);
