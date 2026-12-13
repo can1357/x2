@@ -43,13 +43,47 @@ class MockDom {
     this.nodes = new Map([[rootId, new MockNode(rootId, 'el', 'root')]]);
     this.root = this.nodes.get(rootId);
     this.sheets = new Map();
+    this.templates = new Map();
   }
   apply(ops) {
     let creates = 0;
     let moves = 0;
     for (const op of ops ?? []) {
-      const [kind, a, b, c] = op;
-      if (kind === 'el' || kind === 'txt' || kind === 'icon') {
+      const [kind, a, b, c, d] = op;
+      if (kind === 'tpl') {
+        this.templates.set(a, { nodesSpec: b, rootsSpec: c });
+      } else if (kind === 'clone') {
+        const tpl = this.templates.get(a);
+        const p = this.nodes.get(c);
+        const anchor = d !== undefined ? this.nodes.get(d) : null;
+        if (tpl && p) {
+          const built = tpl.nodesSpec.map(([k, val, classes, attrs, part], i) => {
+            const nodeKind = k === 0 ? 'el' : k === 1 ? 'txt' : 'icon';
+            const n = new MockNode(b + i, nodeKind, val);
+            for (const cls of classes ?? []) n.classes.add(cls);
+            for (const [ak, av] of attrs ?? []) n.attrs.set(ak, av);
+            if (part !== null && part !== undefined) n.attrs.set('part', part);
+            this.nodes.set(b + i, n);
+            creates++;
+            return n;
+          });
+          for (let i = 0; i < tpl.nodesSpec.length; i++) {
+            const parentNode = built[i];
+            for (const cid of tpl.nodesSpec[i][5] ?? []) {
+              const ch = built[cid];
+              ch.parent = parentNode;
+              parentNode.children.push(ch);
+            }
+          }
+          for (const rid of tpl.rootsSpec) {
+            const ch = built[rid];
+            ch.parent = p;
+            const idx = anchor ? p.children.indexOf(anchor) : -1;
+            if (idx >= 0) p.children.splice(idx, 0, ch);
+            else p.children.push(ch);
+          }
+        }
+      } else if (kind === 'el' || kind === 'txt' || kind === 'icon') {
         this.nodes.set(a, new MockNode(a, kind, b));
         creates++;
       } else if (kind === 'append') {

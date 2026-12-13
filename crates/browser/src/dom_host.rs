@@ -4,8 +4,10 @@
 //! while recording every DOM mutation into a compact JSON op buffer drained synchronously by
 //! `x2-ui-host.mjs` after each mount, event dispatch, or hot reload.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use sui::template::{BlueprintKind, CompiledTemplate, NodeRef};
 use sui::{
     DragSpec, DrawCmd, DropSpec, ErrorDiagnostic, EventModifiers, EventSpec, ExitSpec, FlipSpec,
     HandlerId, HostNode, HostValue, InputSync, LayerSpec, LayoutCbId, PatchCounters,
@@ -16,6 +18,8 @@ use sui::{
 pub struct DomHost {
     mirror: TestHost,
     ops: Vec<String>,
+    templates: HashMap<u64, u32>,
+    next_tpl_id: u32,
 }
 
 impl Default for DomHost {
@@ -31,6 +35,8 @@ impl DomHost {
         Self {
             mirror: TestHost::new(),
             ops: Vec::new(),
+            templates: HashMap::new(),
+            next_tpl_id: 1,
         }
     }
 
@@ -137,6 +143,139 @@ impl UiHost for DomHost {
     fn remove(&mut self, node: HostNode) {
         self.mirror.remove(node);
         self.ops.push(format!("[\"rm\",{}]", node.0));
+    }
+
+    fn clone_blueprint(
+        &mut self,
+        template_hash: u64,
+        template: &CompiledTemplate,
+        parent: HostNode,
+        before: Option<HostNode>,
+    ) -> Option<Vec<HostNode>> {
+        let n = template.nodes.len();
+        if n == 0 {
+            return Some(Vec::new());
+        }
+
+        let tpl_id = if let Some(&id) = self.templates.get(&template_hash) {
+            id
+        } else {
+            let id = self.next_tpl_id;
+            self.next_tpl_id += 1;
+            self.templates.insert(template_hash, id);
+
+            // Emit compact one-time blueprint registration:
+            // ["tpl", tplId, [[kind, tagOrText, classes, attrs, part, children], ...], [rootIdx, ...]]
+            let mut spec = String::with_capacity(256);
+            let _ = write!(spec, "[\"tpl\",{id},[");
+            for (i, bp) in template.nodes.iter().enumerate() {
+                if i > 0 {
+                    spec.push(',');
+                }
+                let (k, text) = match &bp.kind {
+                    BlueprintKind::Element(t) => (0u8, t.as_str()),
+                    BlueprintKind::Text(t) => (1u8, t.as_str()),
+                    BlueprintKind::Icon(name) => (2u8, name.as_str()),
+                };
+                let _ = write!(spec, "[{k},{},[", json_str(text));
+                for (ci, cls) in bp.static_classes.iter().enumerate() {
+                    if ci > 0 {
+                        spec.push(',');
+                    }
+                    spec.push_str(&json_str(cls));
+                }
+                spec.push_str("],[");
+                for (ai, (ak, av)) in bp.static_attrs.iter().enumerate() {
+                    if ai > 0 {
+                        spec.push(',');
+                    }
+                    let _ = write!(spec, "[{},{}]", json_str(ak), json_str(av));
+                }
+                spec.push_str("],");
+                match &bp.part {
+                    Some(p) => spec.push_str(&json_str(p)),
+                    None => spec.push_str("null"),
+                }
+                spec.push_str(",[");
+                let mut first_ch = true;
+                for &ch in &bp.children {
+                    if let NodeRef::Blueprint(cid) = ch {
+                        if !first_ch {
+                            spec.push(',');
+                        }
+                        first_ch = false;
+                        let _ = write!(spec, "{cid}");
+                    }
+                }
+                spec.push_str("]]");
+            }
+            spec.push_str("],[");
+            let mut first_r = true;
+            for &r in &template.roots {
+                if let NodeRef::Blueprint(nid) = r {
+                    if !first_r {
+                        spec.push(',');
+                    }
+                    first_r = false;
+                    let _ = write!(spec, "{nid}");
+                }
+            }
+            spec.push_str("]]");
+            self.ops.push(spec);
+            id
+        };
+
+        // Populate `self.mirror` with the exact same static tree (IDs are strictly contiguous).
+        let mut nodes = Vec::with_capacity(n);
+        for bp in &template.nodes {
+            let hn = match &bp.kind {
+                BlueprintKind::Element(tag) => self.mirror.create_element(tag),
+                BlueprintKind::Text(txt) => self.mirror.create_text(txt),
+                BlueprintKind::Icon(name) => self.mirror.create_icon(name),
+            };
+            for cls in &bp.static_classes {
+                self.mirror.toggle_class(hn, cls, true);
+            }
+            for (k, v) in &bp.static_attrs {
+                self.mirror.set_attr(hn, k, Some(v));
+            }
+            if let Some(part) = &bp.part {
+                self.mirror.set_attr(hn, "part", Some(part));
+            }
+            if bp.retain != RetentionMode::None {
+                self.mirror.set_retention(hn, bp.retain);
+            }
+            nodes.push(hn);
+        }
+        for (i, bp) in template.nodes.iter().enumerate() {
+            let p = nodes[i];
+            for &ch in &bp.children {
+                if let NodeRef::Blueprint(cid) = ch {
+                    self.mirror.append(p, nodes[cid as usize]);
+                }
+            }
+        }
+        for &r in &template.roots {
+            if let NodeRef::Blueprint(nid) = r {
+                if let Some(b) = before {
+                    self.mirror.insert_before(parent, nodes[nid as usize], b);
+                } else {
+                    self.mirror.append(parent, nodes[nid as usize]);
+                }
+            }
+        }
+
+        let base_id = nodes[0].0;
+        if let Some(b) = before {
+            self.ops.push(format!(
+                "[\"clone\",{tpl_id},{base_id},{},{}]",
+                parent.0, b.0
+            ));
+        } else {
+            self.ops
+                .push(format!("[\"clone\",{tpl_id},{base_id},{}]", parent.0));
+        }
+        Some(nodes)
     }
 
     fn set_text(&mut self, node: HostNode, text: &str) {

@@ -28,7 +28,7 @@ use crate::host::{
 };
 use crate::memo::{MemoStats, MemoStore, values_structurally_equal};
 use crate::reactive::{
-    PubSubStats, ScriptDepInfo, SubscriberId, Topic, UiPubSub, extract_expr_dep_vars,
+    EqKey, PubSubStats, ScriptDepInfo, SubscriberId, Topic, UiPubSub, extract_expr_dep_vars,
     instrument_python_script, instrument_ts_script,
 };
 use crate::reconcile::{KeyScopePool, KeyedItem, compute_vlist_window, reconcile_keyed};
@@ -169,6 +169,28 @@ pub(crate) enum SlotCache {
     OptStr(Option<String>),
 }
 
+/// Pre-parsed simple expression atom evaluated directly in Rust without entering a VM frame.
+#[derive(Clone, Debug)]
+enum FastAtom {
+    Ident(String),
+    Field { base: String, key: String },
+    Int(i64),
+    Bool(bool),
+    Str(String),
+}
+
+/// Pre-parsed simple expression evaluated directly in Rust (0 VM frame overhead) with automatic
+/// O(1) `Topic::VarEq` selector indexing for `local_expr == global_var` comparisons.
+#[derive(Clone, Debug)]
+enum FastExpr {
+    Atom(FastAtom),
+    Cmp {
+        lhs: FastAtom,
+        rhs: FastAtom,
+        equal: bool,
+    },
+}
+
 /// A live mounted instantiation of a [`CompiledTemplate`].
 #[derive(Debug)]
 pub(crate) struct Fragment {
@@ -258,6 +280,8 @@ pub struct SuiRuntime {
     expr_fn_cache: HashMap<u32, HashMap<String, Vec<(Vec<String>, usize)>>>,
     /// Cached static dependency variable names: `instance_id -> expr_src -> dep_vars`.
     expr_dep_vars_cache: HashMap<u32, HashMap<String, Vec<String>>>,
+    /// Cached fast-path AST for simple template expressions (identifiers, field/dict lookups, `==`/`!=`).
+    expr_fast_cache: HashMap<String, Option<FastExpr>>,
     flush_count: u64,
 }
 
@@ -286,6 +310,7 @@ impl SuiRuntime {
             free_roots: Vec::new(),
             expr_fn_cache: HashMap::new(),
             expr_dep_vars_cache: HashMap::new(),
+            expr_fast_cache: HashMap::new(),
             flush_count: 0,
         }
     }
@@ -1010,49 +1035,88 @@ impl SuiRuntime {
         owned_roots: Vec<usize>,
         inherited_key_scope: Option<String>,
     ) -> usize {
+        let tpl_id = if template.nodes.len() >= 2 {
+            Some(template.blueprint_hash())
+        } else {
+            None
+        };
+        self.mount_fragment_with_id(
+            vm,
+            instance,
+            template,
+            tpl_id,
+            host,
+            parent,
+            after_anchor,
+            locals,
+            owned_roots,
+            inherited_key_scope,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mount_fragment_with_id(
+        &mut self,
+        vm: &mut VmThread,
+        instance: InstanceId,
+        template: CompiledTemplate,
+        tpl_id: Option<u64>,
+        host: &mut dyn UiHost,
+        parent: HostNode,
+        after_anchor: Option<HostNode>,
+        locals: Vec<(String, usize)>,
+        owned_roots: Vec<usize>,
+        inherited_key_scope: Option<String>,
+    ) -> usize {
         let frag_id = self.fragments.len();
         let node_count = template.nodes.len();
-        let mut nodes = vec![HostNode(0); node_count];
+        let nodes = if let Some(tid) = tpl_id
+            && let Some(cloned) = host.clone_blueprint(tid, &template, parent, after_anchor)
+        {
+            cloned
+        } else {
+            let mut nodes = vec![HostNode(0); node_count];
+            for (i, bp) in template.nodes.iter().enumerate() {
+                let hn = match &bp.kind {
+                    BlueprintKind::Element(tag) => host.create_element(tag),
+                    BlueprintKind::Text(txt) => host.create_text(txt),
+                    BlueprintKind::Icon(name) => host.create_icon(name),
+                };
+                for cls in &bp.static_classes {
+                    host.toggle_class(hn, cls, true);
+                }
+                for (k, v) in &bp.static_attrs {
+                    host.set_attr(hn, k, Some(v));
+                }
+                if let Some(part) = &bp.part {
+                    host.set_attr(hn, "part", Some(part));
+                }
+                if bp.retain != crate::host::RetentionMode::None {
+                    host.set_retention(hn, bp.retain);
+                }
+                nodes[i] = hn;
+            }
 
-        for (i, bp) in template.nodes.iter().enumerate() {
-            let hn = match &bp.kind {
-                BlueprintKind::Element(tag) => host.create_element(tag),
-                BlueprintKind::Text(txt) => host.create_text(txt),
-                BlueprintKind::Icon(name) => host.create_icon(name),
-            };
-            for cls in &bp.static_classes {
-                host.toggle_class(hn, cls, true);
-            }
-            for (k, v) in &bp.static_attrs {
-                host.set_attr(hn, k, Some(v));
-            }
-            if let Some(part) = &bp.part {
-                host.set_attr(hn, "part", Some(part));
-            }
-            if bp.retain != crate::host::RetentionMode::None {
-                host.set_retention(hn, bp.retain);
-            }
-            nodes[i] = hn;
-        }
-
-        for (i, bp) in template.nodes.iter().enumerate() {
-            let p = nodes[i];
-            for &child_ref in &bp.children {
-                if let NodeRef::Blueprint(cid) = child_ref {
-                    host.append(p, nodes[cid as usize]);
+            for (i, bp) in template.nodes.iter().enumerate() {
+                let p = nodes[i];
+                for &child_ref in &bp.children {
+                    if let NodeRef::Blueprint(cid) = child_ref {
+                        host.append(p, nodes[cid as usize]);
+                    }
                 }
             }
-        }
 
-        for &root_ref in &template.roots {
-            if let NodeRef::Blueprint(nid) = root_ref {
-                if let Some(before) = after_anchor {
-                    host.insert_before(parent, nodes[nid as usize], before);
-                } else {
-                    host.append(parent, nodes[nid as usize]);
+            for &root_ref in &template.roots {
+                if let NodeRef::Blueprint(nid) = root_ref {
+                    if let Some(before) = after_anchor {
+                        host.insert_before(parent, nodes[nid as usize], before);
+                    } else {
+                        host.append(parent, nodes[nid as usize]);
+                    }
                 }
             }
-        }
+            nodes
+        };
 
         let slot_subs: Vec<SubscriberId> = (0..template.slots.len())
             .map(|slot_index| {
@@ -1084,7 +1148,37 @@ impl SuiRuntime {
             })
             .collect();
 
-        let slot_cache = vec![SlotCache::Empty; template.slots.len()];
+        // Seed `slot_cache` from each target blueprint node's initial static state so
+        // no-op initial patches (e.g. `class:danger={False}` on 1,000 rows) emit 0 host ops.
+        let slot_cache: Vec<SlotCache> = template
+            .slots
+            .iter()
+            .map(|slot| {
+                let bp = template.nodes.get(slot.target_node as usize);
+                match &slot.kind {
+                    PatchKind::Text { .. } => match bp.map(|n| &n.kind) {
+                        Some(BlueprintKind::Text(s)) => SlotCache::Text(s.clone()),
+                        _ => SlotCache::Empty,
+                    },
+                    PatchKind::ClassToggle(cls) => {
+                        let initially_on = bp
+                            .is_some_and(|n| n.static_classes.iter().any(|c| c == cls));
+                        SlotCache::Bool(initially_on)
+                    }
+                    PatchKind::Attr(name) => {
+                        let initial = bp.and_then(|n| {
+                            n.static_attrs
+                                .iter()
+                                .find(|(k, _)| k == name)
+                                .map(|(_, v)| v.clone())
+                        });
+                        SlotCache::OptStr(initial)
+                    }
+                    PatchKind::StyleProp(_) => SlotCache::OptStr(None),
+                    PatchKind::BindValue { .. } | PatchKind::IconName => SlotCache::Empty,
+                }
+            })
+            .collect();
         self.fragments.push(Some(Fragment {
             instance,
             template: template.clone(),
@@ -1609,7 +1703,7 @@ impl SuiRuntime {
             }
             topics.push(Topic::Var(instance.0, var.clone()));
             if let Some(gd) = globals_dict
-                && let Ok(k) = string::from_str(&mut vm.rt, &var)
+                && let Ok(k) = intern::intern_str(&mut vm.rt, &var)
                 && let Ok(Some(v)) = dict::lookup(&mut vm.rt, gd, k)
                 && v.is_heap()
             {
@@ -1617,6 +1711,15 @@ impl SuiRuntime {
             }
         }
         topics
+    }
+
+    fn get_fast_expr(&mut self, src: &str) -> Option<FastExpr> {
+        if let Some(cached) = self.expr_fast_cache.get(src) {
+            return cached.clone();
+        }
+        let parsed = parse_fast_expr(src);
+        self.expr_fast_cache.insert(src.to_owned(), parsed.clone());
+        parsed
     }
 
     fn eval_subscribed_expr(
@@ -1627,11 +1730,84 @@ impl SuiRuntime {
         sub: SubscriberId,
         expr: &CompiledExpr,
     ) -> Result<Value, String> {
-        let has_locals = self
+        let frag_locals: Vec<(String, usize)> = self
             .fragments
             .get(frag_id)
             .and_then(Option::as_ref)
-            .is_some_and(|f| !f.locals.is_empty());
+            .map(|f| f.locals.clone())
+            .unwrap_or_default();
+        let has_locals = !frag_locals.is_empty();
+
+        // Fast-path for simple expressions (identifiers, field/dict lookups, `==`/`!=`),
+        // avoiding VM frame overhead and automatically using O(1) `Topic::VarEq` selector
+        // subscriptions for `local_expr == global_var` (like SolidJS `createSelector`).
+        if !expr.has_call
+            && let Some(fast) = self.get_fast_expr(&expr.source)
+        {
+            let globals = self
+                .instances
+                .get(&instance)
+                .map_or(Value::NONE, |i| Self::get_root(vm, i.globals_root));
+            let local_vals: Vec<(&str, Value)> = frag_locals
+                .iter()
+                .map(|(n, slot)| (n.as_str(), Self::get_root(vm, *slot)))
+                .collect();
+
+            if let FastExpr::Cmp {
+                ref lhs,
+                ref rhs,
+                equal,
+            } = fast
+            {
+                // Detect `local_atom == global_ident` or `global_ident == local_atom`.
+                let selector = match (
+                    atom_is_local_only(lhs, &local_vals),
+                    atom_global_ident(rhs, &local_vals),
+                ) {
+                    (true, Some(gvar)) => Some((lhs, gvar)),
+                    _ => match (
+                        atom_is_local_only(rhs, &local_vals),
+                        atom_global_ident(lhs, &local_vals),
+                    ) {
+                        (true, Some(gvar)) => Some((rhs, gvar)),
+                        _ => None,
+                    },
+                };
+                if let Some((local_atom, gvar)) = selector
+                    && let Some(local_val) = eval_fast_atom(vm, globals, &local_vals, local_atom)
+                    && let Some(local_key) = EqKey::from_value(local_val)
+                    && let Some(global_val) =
+                        eval_fast_atom(vm, globals, &local_vals, &FastAtom::Ident(gvar.to_owned()))
+                {
+                    let mut topics = Vec::with_capacity(2);
+                    topics.push(Topic::VarEq(instance.0, gvar.to_owned(), local_key));
+                    if let Some(base_name) = atom_root_ident(local_atom)
+                        && let Some((_, bv)) = local_vals.iter().rev().find(|(n, _)| *n == base_name)
+                        && bv.is_heap()
+                    {
+                        topics.push(Topic::Obj(bv.addr()));
+                    }
+                    {
+                        let mut bus = self.bus.borrow_mut();
+                        if let Some(gkey) = EqKey::from_value(global_val) {
+                            bus.seed_var_eq(instance.0, gvar, gkey);
+                        }
+                        bus.set_topics(sub, topics);
+                    }
+                    self.sync_pub_mask_for(vm, instance);
+                    let eq = values_structurally_equal(local_val, global_val);
+                    return Ok(Value::bool(if equal { eq } else { !eq }));
+                }
+            }
+
+            if let Some(val) = eval_fast_expr(vm, globals, &local_vals, &fast) {
+                let topics = self.topics_for_expr(vm, instance, frag_id, &expr.source);
+                self.bus.borrow_mut().set_topics(sub, topics);
+                self.sync_pub_mask_for(vm, instance);
+                return Ok(val);
+            }
+        }
+
         let topics = self.topics_for_expr(vm, instance, frag_id, &expr.source);
 
         // Automatic MemoNode caching for component-scoped call expressions!
@@ -2248,29 +2424,70 @@ impl SuiRuntime {
                 }
                 let mut key_param_vals: Vec<Value> = Vec::with_capacity(key_param_names.len());
 
+                let key_fast = key_expr.as_ref().and_then(|ke| self.get_fast_expr(&ke.source));
+                let globals_for_keys = self
+                    .instances
+                    .get(&instance)
+                    .map_or(Value::NONE, |i| Self::get_root(vm, i.globals_root));
+                let mut key_locals_scratch: Vec<(&str, Value)> =
+                    Vec::with_capacity(key_param_names.len());
+
                 let mut keys = Vec::with_capacity(elem_count);
                 for idx in 0..elem_count {
                     let item_val = Gc::<List>::exact(Self::get_root(vm, elems_root))
                         .and_then(|l| list::item_at(l, idx))
                         .unwrap_or(Value::NONE);
                     let key_str = if let Some(ke) = &key_expr {
-                        key_param_vals.clear();
-                        for (_, slot) in &parent_locals {
-                            key_param_vals.push(Self::get_root(vm, *slot));
+                        if let Some(ref fast) = key_fast {
+                            key_locals_scratch.clear();
+                            for (n, slot) in &parent_locals {
+                                key_locals_scratch.push((n.as_str(), Self::get_root(vm, *slot)));
+                            }
+                            key_locals_scratch.push((item_var.as_str(), item_val));
+                            if let Some(ivar) = &index_var {
+                                key_locals_scratch.push((
+                                    ivar.as_str(),
+                                    Value::int(idx as i64).unwrap_or(Value::NONE),
+                                ));
+                            }
+                            if let Some(v) =
+                                eval_fast_expr(vm, globals_for_keys, &key_locals_scratch, fast)
+                            {
+                                value_to_plain_string(vm, v)
+                            } else {
+                                key_param_vals.clear();
+                                for (_, v) in &key_locals_scratch {
+                                    key_param_vals.push(*v);
+                                }
+                                self.eval_expr_with_locals(
+                                    vm,
+                                    instance,
+                                    &ke.source,
+                                    &key_param_names,
+                                    &key_param_vals,
+                                )
+                                .map(|v| value_to_plain_string(vm, v))
+                                .unwrap_or_else(|_| idx.to_string())
+                            }
+                        } else {
+                            key_param_vals.clear();
+                            for (_, slot) in &parent_locals {
+                                key_param_vals.push(Self::get_root(vm, *slot));
+                            }
+                            key_param_vals.push(item_val);
+                            if index_var.is_some() {
+                                key_param_vals.push(Value::int(idx as i64).unwrap_or(Value::NONE));
+                            }
+                            self.eval_expr_with_locals(
+                                vm,
+                                instance,
+                                &ke.source,
+                                &key_param_names,
+                                &key_param_vals,
+                            )
+                            .map(|v| value_to_plain_string(vm, v))
+                            .unwrap_or_else(|_| idx.to_string())
                         }
-                        key_param_vals.push(item_val);
-                        if index_var.is_some() {
-                            key_param_vals.push(Value::int(idx as i64).unwrap_or(Value::NONE));
-                        }
-                        self.eval_expr_with_locals(
-                            vm,
-                            instance,
-                            &ke.source,
-                            &key_param_names,
-                            &key_param_vals,
-                        )
-                        .map(|v| value_to_plain_string(vm, v))
-                        .unwrap_or_else(|_| idx.to_string())
                     } else {
                         idx.to_string()
                     };
@@ -2319,6 +2536,11 @@ impl SuiRuntime {
                     if let Some(ef) = empty_frag.take() {
                         self.unmount_fragment(vm, ef, host);
                     }
+                    let body_tpl_id = if body.nodes.len() >= 2 {
+                        Some(body.blueprint_hash())
+                    } else {
+                        None
+                    };
                     let mut scope_pool = core::mem::take(&mut self.key_scopes);
                     let mut removed_frags = Vec::new();
                     let mut to_update_frags: Vec<(usize, usize)> = Vec::new();
@@ -2347,10 +2569,11 @@ impl SuiRuntime {
                                 row_locals.push((ivar.clone(), idx_slot));
                                 owned.push(idx_slot);
                             }
-                            let cf = self.mount_fragment(
+                            let cf = self.mount_fragment_with_id(
                                 vm,
                                 instance,
                                 body.clone(),
+                                body_tpl_id,
                                 h,
                                 parent,
                                 after,
@@ -3300,6 +3523,225 @@ fn collect_iterable(vm: &mut VmThread, val: Value) -> Vec<Value> {
         out.push(item);
     }
     out
+}
+
+fn is_valid_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+        return false;
+    }
+    !matches!(
+        s,
+        "True"
+            | "False"
+            | "None"
+            | "true"
+            | "false"
+            | "null"
+            | "undefined"
+            | "not"
+            | "and"
+            | "or"
+            | "in"
+            | "is"
+    )
+}
+
+fn parse_simple_str_lit(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let q = bytes[0];
+    if (q != b'"' && q != b'\'') || bytes[bytes.len() - 1] != q {
+        return None;
+    }
+    let inner = &s[1..s.len() - 1];
+    if inner.contains('\\') || inner.contains(q as char) {
+        return None;
+    }
+    Some(inner.to_owned())
+}
+
+fn parse_fast_atom(src: &str) -> Option<FastAtom> {
+    let s = src.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s == "True" || s == "true" {
+        return Some(FastAtom::Bool(true));
+    }
+    if s == "False" || s == "false" {
+        return Some(FastAtom::Bool(false));
+    }
+    if let Some(lit) = parse_simple_str_lit(s) {
+        return Some(FastAtom::Str(lit));
+    }
+    if let Ok(n) = s.parse::<i64>() {
+        return Some(FastAtom::Int(n));
+    }
+    if is_valid_ident(s) {
+        return Some(FastAtom::Ident(s.to_owned()));
+    }
+    // `base["key"]` or `base['key']`
+    if let Some(open) = s.find('[')
+        && s.ends_with(']')
+    {
+        let base = s[..open].trim();
+        let inner = s[open + 1..s.len() - 1].trim();
+        if is_valid_ident(base)
+            && let Some(key) = parse_simple_str_lit(inner)
+        {
+            return Some(FastAtom::Field {
+                base: base.to_owned(),
+                key,
+            });
+        }
+    }
+    // `base.key`
+    if let Some(dot) = s.find('.')
+        && !s[dot + 1..].contains('.')
+    {
+        let base = s[..dot].trim();
+        let key = s[dot + 1..].trim();
+        if is_valid_ident(base) && is_valid_ident(key) {
+            return Some(FastAtom::Field {
+                base: base.to_owned(),
+                key: key.to_owned(),
+            });
+        }
+    }
+    None
+}
+
+fn find_top_level_cmp(s: &str) -> Option<(usize, usize, bool)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut depth = 0i32;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if depth == 0 && bytes.get(i + 1) == Some(&b'=') => {
+                let len = if bytes.get(i + 2) == Some(&b'=') { 3 } else { 2 };
+                return Some((i, len, true));
+            }
+            b'!' if depth == 0 && bytes.get(i + 1) == Some(&b'=') => {
+                let len = if bytes.get(i + 2) == Some(&b'=') { 3 } else { 2 };
+                return Some((i, len, false));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_fast_expr(src: &str) -> Option<FastExpr> {
+    let s = src.trim();
+    if let Some((pos, len, equal)) = find_top_level_cmp(s) {
+        let lhs = parse_fast_atom(&s[..pos])?;
+        let rhs = parse_fast_atom(&s[pos + len..])?;
+        return Some(FastExpr::Cmp { lhs, rhs, equal });
+    }
+    parse_fast_atom(s).map(FastExpr::Atom)
+}
+
+fn atom_root_ident(atom: &FastAtom) -> Option<&str> {
+    match atom {
+        FastAtom::Ident(name) | FastAtom::Field { base: name, .. } => Some(name.as_str()),
+        FastAtom::Int(_) | FastAtom::Bool(_) | FastAtom::Str(_) => None,
+    }
+}
+
+fn atom_is_local_only(atom: &FastAtom, locals: &[(&str, Value)]) -> bool {
+    match atom {
+        FastAtom::Ident(name) | FastAtom::Field { base: name, .. } => {
+            locals.iter().any(|(n, _)| *n == name.as_str())
+        }
+        FastAtom::Int(_) | FastAtom::Bool(_) | FastAtom::Str(_) => false,
+    }
+}
+
+fn atom_global_ident<'a>(atom: &'a FastAtom, locals: &[(&str, Value)]) -> Option<&'a str> {
+    match atom {
+        FastAtom::Ident(name) if !locals.iter().any(|(n, _)| *n == name.as_str()) => {
+            Some(name.as_str())
+        }
+        _ => None,
+    }
+}
+
+fn eval_fast_atom(
+    vm: &mut VmThread,
+    globals: Value,
+    locals: &[(&str, Value)],
+    atom: &FastAtom,
+) -> Option<Value> {
+    match atom {
+        FastAtom::Int(n) => Value::int(*n),
+        FastAtom::Bool(b) => Some(Value::bool(*b)),
+        FastAtom::Str(s) => intern::intern_str(&mut vm.rt, s).ok(),
+        FastAtom::Ident(name) => {
+            if let Some((_, v)) = locals.iter().rev().find(|(n, _)| *n == name.as_str()) {
+                return Some(*v);
+            }
+            let gd = Gc::<Dict>::exact(globals)?;
+            let k = intern::intern_str(&mut vm.rt, name).ok()?;
+            dict::lookup(&mut vm.rt, gd, k).ok().flatten()
+        }
+        FastAtom::Field { base, key } => {
+            let base_val = if let Some((_, v)) = locals.iter().rev().find(|(n, _)| *n == base.as_str())
+            {
+                *v
+            } else {
+                let gd = Gc::<Dict>::exact(globals)?;
+                let bk = intern::intern_str(&mut vm.rt, base).ok()?;
+                dict::lookup(&mut vm.rt, gd, bk).ok().flatten()?
+            };
+            let prop_dict = vm::js_runtime::exact_property_dict(&vm.rt, base_val)
+                .or_else(|| Gc::<Dict>::exact(base_val))?;
+            let k = intern::intern_str(&mut vm.rt, key).ok()?;
+            dict::lookup(&mut vm.rt, prop_dict, k).ok().flatten()
+        }
+    }
+}
+
+fn eval_fast_expr(
+    vm: &mut VmThread,
+    globals: Value,
+    locals: &[(&str, Value)],
+    expr: &FastExpr,
+) -> Option<Value> {
+    match expr {
+        FastExpr::Atom(a) => eval_fast_atom(vm, globals, locals, a),
+        FastExpr::Cmp { lhs, rhs, equal } => {
+            let lv = eval_fast_atom(vm, globals, locals, lhs)?;
+            let rv = eval_fast_atom(vm, globals, locals, rhs)?;
+            let eq = values_structurally_equal(lv, rv);
+            Some(Value::bool(if *equal { eq } else { !eq }))
+        }
+    }
 }
 
 pub(crate) fn take_vm_error(vm: &mut VmThread) -> String {

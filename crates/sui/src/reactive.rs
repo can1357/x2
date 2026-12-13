@@ -19,6 +19,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use abi::Value;
 use compiler::ui_pubsub::{PUB_OBJ_BIT, pub_var_mask};
 use frontend::ast::{Ast, Expr, ExprId, Mod, Mode, Stmt, StmtId};
+use objects::Gc;
+use objects::string::Str;
 
 pub use compiler::ui_pubsub::{PUB_HELPER_NAME, PUB_MASK_NAME};
 
@@ -26,11 +28,37 @@ pub use compiler::ui_pubsub::{PUB_HELPER_NAME, PUB_MASK_NAME};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct SubscriberId(pub u32);
 
+/// Scalar key for automatic O(1) selector subscriptions (`row["id"] == selected`).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum EqKey {
+    /// Immediate integer value.
+    Int(i64),
+    /// String value.
+    Str(String),
+}
+
+impl EqKey {
+    /// Extracts a scalar selector key from a VM [`Value`], if it is an immediate int or `Str`.
+    #[must_use]
+    pub fn from_value(val: Value) -> Option<Self> {
+        if val.is_int() {
+            Some(Self::Int(val.as_int()))
+        } else if let Some(s) = Gc::<Str>::exact(val) {
+            Some(Self::Str(s.to_string()))
+        } else {
+            None
+        }
+    }
+}
+
 /// Coarse-grained pub/sub topic.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Topic {
     /// Component-scoped root variable `(instance_id, name)`.
     Var(u32, String),
+    /// Automatic O(1) selector index `(instance_id, var_name, expected_key)`: notified only
+    /// when `var_name` transitions into or out of `expected_key` (like SolidJS `createSelector`).
+    VarEq(u32, String, EqKey),
     /// Shared heap object address (notifies all readers of `x` across components and hosts).
     Obj(usize),
 }
@@ -97,6 +125,8 @@ pub struct UiPubSub {
     instance_bucket_counts: HashMap<(u32, u8), u32>,
     /// Total active `(Topic::Obj(_), subscriber)` subscription edges.
     obj_sub_count: usize,
+    /// Last observed scalar key for `(instance_id, var_name)` to drive O(1) `Topic::VarEq` transitions.
+    last_var_eq: HashMap<(u32, String), EqKey>,
     dirty_queue: Vec<SubscriberId>,
     dirty_set: DirtyBitSet,
     publish_count: u64,
@@ -111,9 +141,16 @@ impl UiPubSub {
         Self::default()
     }
 
+    /// Seeds the last known scalar key for `(instance_id, name)` if not yet tracked.
+    pub fn seed_var_eq(&mut self, instance_id: u32, name: &str, key: EqKey) {
+        self.last_var_eq
+            .entry((instance_id, name.to_owned()))
+            .or_insert(key);
+    }
+
     fn note_topic_added(&mut self, topic: &Topic) {
         match topic {
-            Topic::Var(instance_id, name) => {
+            Topic::Var(instance_id, name) | Topic::VarEq(instance_id, name, _) => {
                 let bit = pub_var_mask(name);
                 let bucket = bit.trailing_zeros() as u8;
                 let count = self
@@ -133,7 +170,7 @@ impl UiPubSub {
 
     fn note_topic_removed(&mut self, topic: &Topic) {
         match topic {
-            Topic::Var(instance_id, name) => {
+            Topic::Var(instance_id, name) | Topic::VarEq(instance_id, name, _) => {
                 let bit = pub_var_mask(name);
                 let bucket = bit.trailing_zeros() as u8;
                 let zeroed = if let Some(count) =
@@ -210,10 +247,8 @@ impl UiPubSub {
         for topic in &unique {
             self.subscribe_count += 1;
             let list = self.by_topic.entry(topic.clone()).or_default();
-            if !list.contains(&sub) {
-                list.push(sub);
-                self.note_topic_added(topic);
-            }
+            list.push(sub);
+            self.note_topic_added(topic);
         }
         self.by_sub.insert(sub, unique);
     }
@@ -270,10 +305,29 @@ impl UiPubSub {
         hit
     }
 
-    /// Publishes an update to variable `(instance_id, name)` and (when `val` is a heap object)
-    /// to `Topic::Obj(addr)` so every reader of `x` is notified.
+    /// Publishes an update to variable `(instance_id, name)`, to any O(1) `Topic::VarEq`
+    /// selector subscribers whose key matches the old or new value, and (when `val` is a heap
+    /// object) to `Topic::Obj(addr)`.
     pub fn publish_var(&mut self, instance_id: u32, name: &str, val: Option<Value>) -> bool {
         let mut hit = self.publish(&Topic::Var(instance_id, name.to_owned()));
+        let new_eq = val.and_then(EqKey::from_value);
+        let var_key = (instance_id, name.to_owned());
+        match new_eq {
+            Some(next_key) => {
+                let prev_key = self.last_var_eq.insert(var_key, next_key.clone());
+                if let Some(old_key) = prev_key
+                    && old_key != next_key
+                {
+                    hit |= self.publish(&Topic::VarEq(instance_id, name.to_owned(), old_key));
+                }
+                hit |= self.publish(&Topic::VarEq(instance_id, name.to_owned(), next_key));
+            }
+            None => {
+                if let Some(old_key) = self.last_var_eq.remove(&var_key) {
+                    hit |= self.publish(&Topic::VarEq(instance_id, name.to_owned(), old_key));
+                }
+            }
+        }
         if let Some(v) = val
             && v.is_heap()
         {

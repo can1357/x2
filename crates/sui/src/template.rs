@@ -302,6 +302,49 @@ pub struct CompiledTemplate {
     pub directives: Vec<DirectiveSpec>,
 }
 
+impl CompiledTemplate {
+    /// Deterministic structural hash of this template's static blueprint nodes & roots,
+    /// used by hosts that support [`crate::UiHost::clone_blueprint`] (e.g. `<template>.cloneNode`).
+    #[must_use]
+    pub fn blueprint_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.nodes.len().hash(&mut h);
+        for bp in &self.nodes {
+            match &bp.kind {
+                BlueprintKind::Element(t) => {
+                    0u8.hash(&mut h);
+                    t.hash(&mut h);
+                }
+                BlueprintKind::Text(t) => {
+                    1u8.hash(&mut h);
+                    t.hash(&mut h);
+                }
+                BlueprintKind::Icon(n) => {
+                    2u8.hash(&mut h);
+                    n.hash(&mut h);
+                }
+            }
+            bp.static_classes.hash(&mut h);
+            bp.static_attrs.hash(&mut h);
+            bp.part.hash(&mut h);
+            bp.children.len().hash(&mut h);
+            for child in &bp.children {
+                if let NodeRef::Blueprint(cid) = child {
+                    cid.hash(&mut h);
+                }
+            }
+        }
+        self.roots.len().hash(&mut h);
+        for r in &self.roots {
+            if let NodeRef::Blueprint(nid) = r {
+                nid.hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+}
+
 /// Compiled scoped stylesheet metadata handed verbatim to [`crate::UiHost::mount_sheet`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StyleAsset {

@@ -120,10 +120,59 @@ export async function createUiHost({
 
   // Browser DOM node map (`HostNode -> Element | Text`), stylesheets, FLIP durations, events.
   const nodes = new Map();
+  const templates = new Map(); // tplId -> { proto, count, roots, edges }
   const sheets = new Map();
   const flipMs = new Map();
   const boundEvents = new Map(); // `${id}:${event}` -> { stop, prevent, selfOnly, notInField }
   const shortcuts = new Set();
+
+  function buildBlueprintTemplate(nodesSpec, rootsSpec) {
+    const count = nodesSpec.length;
+    const built = new Array(count);
+    for (let i = 0; i < count; i++) {
+      const [kind, val, classes, attrs, part] = nodesSpec[i];
+      let node;
+      if (kind === 0) {
+        node = val === 'svg' || val === 'path' || val === 'circle'
+          ? document.createElementNS('http://www.w3.org/2000/svg', val)
+          : document.createElement(val);
+        if (classes && classes.length > 0) {
+          if (node.classList) node.classList.add(...classes);
+        }
+        if (attrs) {
+          for (const [k, v] of attrs) node.setAttribute(k, v);
+        }
+        if (part !== null && part !== undefined) node.setAttribute('part', part);
+      } else if (kind === 1) {
+        node = document.createTextNode(val);
+      } else {
+        node = makeSvgIcon(val);
+      }
+      built[i] = node;
+    }
+    const edges = [];
+    const queue = [...rootsSpec];
+    while (queue.length > 0) {
+      const i = queue.shift();
+      const children = nodesSpec[i][5];
+      if (!children || children.length === 0) continue;
+      const parent = built[i];
+      for (let pos = 0; pos < children.length; pos++) {
+        const cid = children[pos];
+        parent.appendChild(built[cid]);
+        edges.push([i, pos, cid]);
+        queue.push(cid);
+      }
+    }
+    const proto = document.createDocumentFragment();
+    const roots = [];
+    for (let pos = 0; pos < rootsSpec.length; pos++) {
+      const rid = rootsSpec[pos];
+      proto.appendChild(built[rid]);
+      roots.push([rid, pos]);
+    }
+    return { proto, count, roots, edges };
+  }
 
   function captureFlipRects(ops) {
     if (typeof document === 'undefined' || flipMs.size === 0) return null;
@@ -165,6 +214,39 @@ export async function createUiHost({
     for (const op of ops) {
       const kind = op[0];
       switch (kind) {
+        case 'tpl': {
+          const [, tplId, nodesSpec, rootsSpec] = op;
+          templates.set(tplId, buildBlueprintTemplate(nodesSpec, rootsSpec));
+          break;
+        }
+        case 'clone': {
+          const [, tplId, baseId, parentId, anchorId] = op;
+          const tpl = templates.get(tplId);
+          const parent = nodes.get(parentId);
+          if (!tpl || !parent) break;
+          const frag = tpl.proto.cloneNode(true);
+          const cloned = new Array(tpl.count);
+          const fragChildren = frag.childNodes;
+          for (let i = 0; i < tpl.roots.length; i++) {
+            const [rid, pos] = tpl.roots[i];
+            const n = fragChildren[pos];
+            cloned[rid] = n;
+            nodes.set(baseId + rid, n);
+          }
+          for (let i = 0; i < tpl.edges.length; i++) {
+            const [pid, pos, cid] = tpl.edges[i];
+            const n = cloned[pid].childNodes[pos];
+            cloned[cid] = n;
+            nodes.set(baseId + cid, n);
+          }
+          if (anchorId !== undefined) {
+            const anchor = nodes.get(anchorId);
+            parent.insertBefore(frag, anchor ?? null);
+          } else {
+            parent.appendChild(frag);
+          }
+          break;
+        }
         case 'el': {
           const [, id, tag] = op;
           const el = tag === 'svg' || tag === 'path' || tag === 'circle'
@@ -259,6 +341,7 @@ export async function createUiHost({
           const [, id, event, stop, prevent, selfOnly, notInField] = op;
           const el = nodes.get(id);
           if (!el || !el.addEventListener) break;
+          if (el.dataset) el.dataset.x2Node = String(id);
           const key = `${id}:${event}`;
           const spec = { stop, prevent, selfOnly, notInField };
           const already = boundEvents.has(key);

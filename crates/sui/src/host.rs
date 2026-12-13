@@ -353,6 +353,22 @@ pub trait UiHost {
     /// Detaches and removes `node` from its parent.
     fn remove(&mut self, node: HostNode);
 
+    /// Optional bulk-clone fast path: instantiates all static blueprint nodes of `template`,
+    /// wires parent-child links, and mounts the template's blueprint roots into `parent`
+    /// (before `before`, if any), returning one [`HostNode`] per `template.nodes[i]`.
+    ///
+    /// Hosts that return `None` (the default) automatically fall back to per-node
+    /// `create_element`/`create_text`/`append` calls.
+    fn clone_blueprint(
+        &mut self,
+        _template_id: u64,
+        _template: &crate::template::CompiledTemplate,
+        _parent: HostNode,
+        _before: Option<HostNode>,
+    ) -> Option<Vec<HostNode>> {
+        None
+    }
+
     // ── 2. Fine-grained leaf patches ─────────────────────────────────────────────────
 
     /// Replaces the text contents of a text node.
