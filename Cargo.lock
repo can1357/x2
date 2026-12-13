@@ -183,6 +183,7 @@ dependencies = [
  "objects",
  "pal",
  "rustc-demangle",
+ "sui",
  "ts",
  "vm",
  "wasm",
@@ -1019,6 +1020,21 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+
+[[package]]
+name = "sui"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "builtins",
+ "compiler",
+ "fast-hash",
+ "frontend",
+ "gc",
+ "objects",
+ "ts",
+ "vm",
+]
 
 [[package]]
 name = "syn"

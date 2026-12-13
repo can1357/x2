@@ -76,7 +76,16 @@ pub(super) fn call(
     } else {
         expr_to(cx, func, call.callee());
     }
-    arguments(cx, call, args, None, keywords)
+    let result = arguments(cx, call, args, None, keywords);
+    if cx.ui_pubsub()
+        && let Expr::Attribute { value, attr, .. } = ast[func]
+        && crate::ui_pubsub::is_mutating_method(&ast[attr])
+    {
+        let result = cx.pin(result);
+        cx.emit_ui_pub_expr_mutation(value);
+        return result;
+    }
+    result
 }
 
 /// Stages remaining arguments and emits the matching call instruction.

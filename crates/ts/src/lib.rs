@@ -368,6 +368,44 @@ pub fn compile_module(
     compile_module_with_dialect(source, filename, Dialect::of_filename(filename), parses_jsx(filename).then_some(jsx))
 }
 
+/// Compiles a source file read from `filename` as a script ([`Mode::Script`]).
+///
+/// The dialect follows [`Dialect::of_filename`], top-level declarations are stored as
+/// globals, and any trailing expression statement is returned as the completion value.
+/// JSX in a file [`parses_jsx`] admits compiles as `jsx` says (after the file's pragmas).
+///
+/// # Errors
+/// A rejected program.
+pub fn compile_script(
+    source: &str,
+    filename: &str,
+    jsx: &JsxOptions,
+) -> Result<compiler::CodeUnit, CompileError> {
+    compile_script_with_dialect(
+        source,
+        filename,
+        Dialect::of_filename(filename),
+        parses_jsx(filename).then_some(jsx),
+    )
+}
+
+/// [`compile_script`] with explicit dialect and JSX options.
+///
+/// # Errors
+/// A rejected program.
+pub fn compile_script_with_dialect(
+    source: &str,
+    filename: &str,
+    dialect: Dialect,
+    jsx: Option<&JsxOptions>,
+) -> Result<compiler::CodeUnit, CompileError> {
+    let mode = Mode::Script;
+    let arena = ParseScratch::new(source.len());
+    let program = parser::parse_source(source, &arena, mode, dialect, jsx, None)?;
+    let table = scope::analyze(&program, mode)?;
+    verified(codegen::compile_script_analyzed(&program, &table, source, filename)?)
+}
+
 /// One outer closure binding captured by a [`LazyJsUnit`], in closure order.
 #[derive(Clone, Debug)]
 pub struct LazyCapture {

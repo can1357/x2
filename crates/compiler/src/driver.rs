@@ -59,6 +59,9 @@ pub struct Options {
     pub future_annotations: bool,
     /// `PyCF_ALLOW_TOP_LEVEL_AWAIT`: a module body that awaits compiles to a coroutine.
     pub top_level_await: bool,
+    /// Emit Svelte-style `__sui_pub__(name_or_none, target)` notifications after reactive
+    /// mutations (opt-in for `.sui` UI scripts; `false` by default for zero non-UI overhead).
+    pub ui_pubsub: bool,
 }
 
 /// Compiles a module with default [`Options`]; see [`compile_with_options`].
@@ -400,6 +403,11 @@ impl<'a> Compiler<'a> {
     /// The optimization level ([`Options::optimize`]).
     pub const fn optimize(&self) -> u8 {
         self.options.optimize
+    }
+
+    /// Whether Svelte-style UI pub/sub bytecode emission is enabled ([`Options::ui_pubsub`]).
+    pub const fn ui_pubsub(&self) -> bool {
+        self.options.ui_pubsub
     }
 
     /// The docstring of `body` (see [`docstring`]), or `None` at optimization level 2, which

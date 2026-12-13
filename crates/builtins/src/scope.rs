@@ -338,6 +338,7 @@ fn compiler_options(
         optimize,
         future_annotations: (flags as u32 | inherited) & 0x1000000 != 0,
         top_level_await: flags & 0x2000 != 0,
+        ui_pubsub: false,
     }
 }
 /// Whether the original `compile(source, filename, "exec")` call can use bundled bytecode.

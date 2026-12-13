@@ -511,6 +511,7 @@ fn decode_jsx_entities(text: &str, out: &mut StrBuilder) -> Result<(), String> {
         rest = &rest[c.len_utf8()..];
         if c == '&'
             && let Some(length) = rest.find(';')
+            && !rest[..length].contains('&')
             && let Some(code_point) = entity_value(&rest[..length])?
         {
             out.push_code_point(code_point);
@@ -1266,13 +1267,13 @@ impl<'a> Lexer<'a> {
         let Some(mut last) = previous.next() else { return true };
         // Postfix TS assertions do not change whether the expression can be divided.
         // A newline before `!` instead makes it a prefix operator in a new statement.
-        let after_bang = matches!(last.kind, TokenKind::Bang);
         while matches!(last.kind, TokenKind::Bang) && !last.has_newline_before {
             let Some(before) = previous.next() else { return true };
             last = before;
         }
-        if after_bang && matches!(last.kind, TokenKind::RParen) {
-            // At the end of a control head, `!` starts the body (`if (x) !/re/.test(y)`).
+        if matches!(last.kind, TokenKind::RParen) {
+            // At the end of a control head, the body starts a new statement
+            // (`if (x) <div />`, `if (x) /re/.test(y)`, `if (x) !/re/.test(y)`).
             let mut depth = 1;
             let mut head = previous.clone();
             while let Some(token) = head.next() {
@@ -1281,7 +1282,13 @@ impl<'a> Lexer<'a> {
                     TokenKind::LParen => {
                         depth -= 1;
                         if depth == 0 {
-                            if head.next().is_some_and(|t| matches!(t.kind, TokenKind::If | TokenKind::While | TokenKind::For | TokenKind::With)) {
+                            if head
+                                .next()
+                                .is_some_and(|t| matches!(t.kind, TokenKind::If | TokenKind::While | TokenKind::For | TokenKind::With))
+                                && !head
+                                    .next()
+                                    .is_some_and(|t| matches!(t.kind, TokenKind::Dot | TokenKind::QuestionDot))
+                            {
                                 return true;
                             }
                             break;
@@ -2063,6 +2070,9 @@ impl<'a> Lexer<'a> {
             let Some(&byte) = self.src.as_bytes().get(self.pos) else {
                 return Err(self.error(UNEXPECTED_END, start));
             };
+            if byte == b'}' && self.brace_scopes.last() == Some(&BraceScope::JsxContainer(0)) {
+                return Err(self.jsx_expected("\">\""));
+            }
             match self.scan_token(byte, start)? {
                 TokenKind::Lt => depth += 1,
                 TokenKind::Shl => depth += 2,

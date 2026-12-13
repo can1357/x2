@@ -1125,7 +1125,7 @@ impl<'p> Analyzer<'p> {
                 FrameKey::Block(key) => self.t.blocks.entry(key).or_default().push(binding),
                 FrameKey::None => {}
             }
-            if key == FrameKey::Func(MODULE) && self.script {
+            if key == FrameKey::Func(MODULE) && self.script && kind != BindKind::Import {
                 self.t.bindings[binding].global = true;
             }
             binding

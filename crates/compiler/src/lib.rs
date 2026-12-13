@@ -75,6 +75,7 @@ mod pool;
 mod regs;
 mod scan;
 mod stmt;
+pub mod ui_pubsub;
 mod verify;
 mod warnings;
 

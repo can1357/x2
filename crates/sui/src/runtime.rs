@@ -1,0 +1,2936 @@
+//! Host-agnostic `.sui` & `.tsx` runtime: mounts compiled templates onto any [`UiHost`],
+//! manages GC-rooted component state, drives Svelte-style compile-time pub/sub reactivity
+//! ([`UiPubSub`]) and automatic `MemoNode` memoization, runs surgical O(dirty) updates,
+//! dispatches events/inputs/shortcuts, and isolates errors behind non-fatal boundaries.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+
+use abi::Value;
+use frontend::ast::Mode;
+use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::native::{self, NativeObject};
+use objects::string::{self, Str};
+use objects::{
+    BuiltinType, Gc, MethodDef, Name, NativeFn, PyResult, Rt, TypeFlags, container, descr,
+    format as obj_format, intern, number, repr, typeops,
+};
+use vm::{StateKey, TypeKey, VmThread, call, function, source};
+
+use crate::ast::ScriptLang;
+use crate::compile::{CompileError, compile_sui};
+use crate::host::{
+    DragSpec, DrawCmd, DropSpec, ErrorDiagnostic, EventModifiers, EventSpec, ExitSpec, FlipSpec,
+    HandlerId, HostNode, HostValue, InputSync, LayerDismiss, LayerFocus, LayerKind, LayerSpec,
+    SheetId, ShortcutClaim, SwipeSpec, UiHost, VListSpec,
+};
+use crate::memo::{MemoStats, MemoStore, values_structurally_equal};
+use crate::reactive::{
+    PubSubStats, ScriptDepInfo, SubscriberId, Topic, UiPubSub, extract_expr_dep_vars,
+    instrument_python_script, instrument_ts_script,
+};
+use crate::reconcile::{KeyScopePool, KeyedItem, compute_vlist_window, reconcile_keyed};
+use crate::template::{
+    BlueprintKind, CompiledExpr, CompiledSui, CompiledTemplate, ControlBlock, DirectiveKind,
+    NodeRef, PatchKind, PropSpec,
+};
+
+/// Interpreter-wide GC-traced list holding all `SuiRuntime` rooted values (module dicts,
+/// memo caches, event handler closures, React `HookStore` state, ref handles).
+static SUI_ROOTS_KEY: StateKey = StateKey::new("sui.roots");
+/// Native object type holding a `(Rc<RefCell<UiPubSub>>, InstanceId)` binding for `__sui_pub__`.
+static PUB_HANDLE_TYPE: TypeKey = TypeKey::new("sui.PubHandle");
+
+/// Handle to a mounted `.sui` or `.tsx` component instance inside [`SuiRuntime`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct InstanceId(pub u32);
+
+/// DevTools introspection snapshot returned by [`SuiRuntime::inspect`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InspectSnapshot {
+    /// Underlying Svelte-style [`UiPubSub`] statistics.
+    pub pubsub_stats: PubSubStats,
+    /// Automatic `MemoNode` cache hit/skip statistics.
+    pub memo_stats: MemoStats,
+    /// Number of currently mounted component instances.
+    pub mounted_instances: usize,
+    /// Number of live reactive leaf `PatchSlot`s.
+    pub active_slots: usize,
+    /// Number of live reactive `ControlBlock`s.
+    pub active_blocks: usize,
+    /// Cumulative `flush_dirty` cycles executed.
+    pub flush_count: u64,
+}
+
+/// Identifies what a [`SubscriberId`] updates during `flush_dirty`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SubTarget {
+    /// A [`PatchSlot`] inside a live [`Fragment`].
+    Slot {
+        instance: InstanceId,
+        fragment: usize,
+        slot_index: usize,
+    },
+    /// A [`ControlBlock`] inside a live [`Fragment`].
+    Block {
+        instance: InstanceId,
+        fragment: usize,
+        block_index: usize,
+    },
+    /// A mounted React `.tsx` function component instance.
+    ReactComponent { instance: InstanceId },
+}
+
+/// Registered event / input / shortcut callback entry.
+#[derive(Clone, Debug)]
+pub(crate) enum HandlerKind {
+    /// Invokes a Python/JS callable (or evaluates an inline handler expression).
+    ScriptExpr {
+        instance: InstanceId,
+        fragment: usize,
+        expr: CompiledExpr,
+        lang: ScriptLang,
+    },
+    /// Two-way `bind:value` write-back into the component scope.
+    BindValue {
+        instance: InstanceId,
+        fragment: usize,
+        target: String,
+        lang: ScriptLang,
+    },
+    /// Direct GC-rooted callable `Value` (used by `@shortcut` and React `onClick={fn}`).
+    Callable {
+        instance: InstanceId,
+        root_slot: usize,
+    },
+}
+
+/// Live mounted state of one [`ControlBlock`].
+#[derive(Debug)]
+pub(crate) enum LiveBlock {
+    If {
+        active_branch: Option<usize>, // usize::MAX = else branch
+        child_fragment: Option<usize>,
+    },
+    Match {
+        active_case: Option<usize>,
+        child_fragment: Option<usize>,
+    },
+    Each {
+        items: Vec<KeyedItem<usize>>, // payload = child fragment id
+        empty_fragment: Option<usize>,
+    },
+    Memo {
+        last_key_root: usize,
+        has_key: bool,
+        child_fragment: usize,
+    },
+    VList {
+        container: HostNode,
+        items: Vec<KeyedItem<usize>>,
+        scroll_top: f64,
+        viewport_height: f64,
+    },
+    Layer {
+        container: HostNode,
+        child_fragment: usize,
+    },
+    Split {
+        container: HostNode,
+        child_fragment: usize,
+    },
+    Canvas {
+        container: HostNode,
+    },
+    Embed {
+        node: HostNode,
+    },
+    HostComponent {
+        node: HostNode,
+        name: String,
+    },
+    ChildComponent {
+        child_instance: InstanceId,
+    },
+    Slot {
+        child_fragment: Option<usize>,
+    },
+}
+
+/// A live mounted instantiation of a [`CompiledTemplate`].
+#[derive(Debug)]
+pub(crate) struct Fragment {
+    pub instance: InstanceId,
+    pub template: CompiledTemplate,
+    pub parent_node: HostNode,
+    pub after_anchor: Option<HostNode>,
+    pub key_scope: Option<String>,
+    pub nodes: Vec<HostNode>,
+    pub slot_subs: Vec<SubscriberId>,
+    pub block_subs: Vec<SubscriberId>,
+    pub blocks: Vec<LiveBlock>,
+    pub locals_root: Option<usize>,
+    pub handlers: Vec<HandlerId>,
+}
+
+/// Mounted `.sui` or `.tsx` component instance.
+#[derive(Debug)]
+pub(crate) struct SuiInstance {
+    pub id: InstanceId,
+    pub path: String,
+    pub compiled: Option<CompiledSui>,
+    pub lang: ScriptLang,
+    pub dep_info: ScriptDepInfo,
+    pub parent: HostNode,
+    pub globals_root: usize,
+    pub sheet_id: Option<SheetId>,
+    pub root_fragment: Option<usize>,
+    pub slot_template: Option<(CompiledTemplate, usize, ScriptLang)>,
+    pub shortcuts: Vec<HandlerId>,
+    pub react_state: Option<crate::react::ReactInstanceState>,
+}
+
+struct PubHandleData {
+    bus: Rc<RefCell<UiPubSub>>,
+    instance_id: u32,
+}
+
+// SAFETY: `PubHandleData` holds no GC `Value` references.
+unsafe impl NativeObject for PubHandleData {
+    fn trace(&self, _tracer: &mut gc::Tracer) {}
+}
+
+fn sui_pub_native(rt: &mut Rt, self_: Value, args: &[Value], _names: Value) -> PyResult<Value> {
+    let Some(handle) = native::get::<PubHandleData>(&self_) else {
+        return Ok(Value::NONE);
+    };
+    let name = args.first().copied().unwrap_or(Value::NONE);
+    let val = args.get(1).copied();
+    if let Some(s) = Gc::<Str>::exact(name) {
+        handle
+            .bus
+            .borrow_mut()
+            .publish_var(handle.instance_id, &s.to_string(), val);
+    } else if let Some(v) = val
+        && v.is_heap()
+    {
+        handle.bus.borrow_mut().publish_object(v.addr());
+    }
+    Ok(Value::NONE)
+}
+
+static SUI_PUB_DEF: MethodDef =
+    MethodDef::method("__sui_pub__", NativeFn::Keywords(sui_pub_native));
+
+/// Host-agnostic UI runtime driving `.sui` and `.tsx` components on any [`UiHost`].
+pub struct SuiRuntime {
+    next_instance_id: u32,
+    next_sub_id: u32,
+    next_handler_id: u64,
+    pub(crate) bus: Rc<RefCell<UiPubSub>>,
+    pub(crate) instances: HashMap<InstanceId, SuiInstance>,
+    pub(crate) fragments: Vec<Option<Fragment>>,
+    pub(crate) subscribers: HashMap<SubscriberId, SubTarget>,
+    pub(crate) handlers: HashMap<HandlerId, HandlerKind>,
+    pub(crate) memos: MemoStore,
+    pub(crate) key_scopes: KeyScopePool<usize>,
+    pub(crate) compiled_by_path: HashMap<String, CompiledSui>,
+    flush_count: u64,
+}
+
+impl Default for SuiRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SuiRuntime {
+    /// Creates a new empty [`SuiRuntime`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next_instance_id: 1,
+            next_sub_id: 1,
+            next_handler_id: 1,
+            bus: Rc::new(RefCell::new(UiPubSub::new())),
+            instances: HashMap::new(),
+            fragments: Vec::new(),
+            subscribers: HashMap::new(),
+            handlers: HashMap::new(),
+            memos: MemoStore::new(),
+            key_scopes: KeyScopePool::new(),
+            compiled_by_path: HashMap::new(),
+            flush_count: 0,
+        }
+    }
+
+    /// Returns a shared handle to the runtime's [`UiPubSub`] bus (e.g. so external Rust
+    /// `OpaqueType` host objects can call `bus.borrow_mut().publish_object(ptr)`).
+    #[must_use]
+    pub fn bus(&self) -> Rc<RefCell<UiPubSub>> {
+        Rc::clone(&self.bus)
+    }
+
+    /// Publishes an update to component variable `(instance, name)` (and its current value if
+    /// it is a heap object), marking all readers dirty.
+    pub fn publish_var(&self, vm: &VmThread, instance: InstanceId, name: &str) -> bool {
+        let val = self.instance_globals(vm, instance).and_then(|g| {
+            let d = Gc::<Dict>::exact(g)?;
+            let mut cursor = 0;
+            while let Some((k, v)) = dict::next_item(d, &mut cursor) {
+                if let Some(ks) = Gc::<Str>::exact(k)
+                    && ks.to_string() == name
+                {
+                    return Some(v);
+                }
+            }
+            None
+        });
+        self.bus.borrow_mut().publish_var(instance.0, name, val)
+    }
+
+    /// Publishes an update to a shared heap object (notifying all readers of that object across
+    /// every `.sui` and `.tsx` component).
+    pub fn publish_object(&self, obj: Value) -> bool {
+        if obj.is_heap() {
+            self.bus.borrow_mut().publish_object(obj.addr())
+        } else {
+            false
+        }
+    }
+
+    /// Allocates a new unique [`SubscriberId`].
+    pub(crate) fn alloc_sub(&mut self) -> SubscriberId {
+        let id = SubscriberId(self.next_sub_id);
+        self.next_sub_id += 1;
+        id
+    }
+
+    /// Allocates a new unique [`HandlerId`].
+    pub(crate) fn alloc_handler_id(&mut self) -> HandlerId {
+        let id = HandlerId(self.next_handler_id);
+        self.next_handler_id += 1;
+        id
+    }
+
+    /// Allocates a new unique [`InstanceId`].
+    pub(crate) fn alloc_instance_id(&mut self) -> InstanceId {
+        let id = InstanceId(self.next_instance_id);
+        self.next_instance_id += 1;
+        id
+    }
+
+    /// Ensures the GC-traced root list exists on `vm` and returns it.
+    pub(crate) fn ensure_root_list(vm: &mut VmThread) -> Gc<List> {
+        let existing = vm.state(&SUI_ROOTS_KEY);
+        if let Some(list) = Gc::<List>::exact(existing) {
+            return list;
+        }
+        let val = list::from_slice(&mut vm.rt, &[]).expect("alloc sui root list");
+        vm.set_state(&SUI_ROOTS_KEY, val);
+        Gc::<List>::exact(val).expect("exact list")
+    }
+
+    /// Allocates a GC-rooted slot initialized to `value`, returning its slot index.
+    pub(crate) fn alloc_root(vm: &mut VmThread, value: Value) -> usize {
+        let roots = Self::ensure_root_list(vm);
+        let idx = list::len(roots);
+        list::append(&mut vm.rt, roots, value).expect("append sui root");
+        idx
+    }
+
+    /// Reads GC-rooted slot `idx`.
+    pub(crate) fn get_root(vm: &VmThread, idx: usize) -> Value {
+        let existing = vm.state(&SUI_ROOTS_KEY);
+        let Some(roots) = Gc::<List>::exact(existing) else {
+            return Value::NONE;
+        };
+        list::item_at(roots, idx).unwrap_or(Value::NONE)
+    }
+
+    /// Overwrites GC-rooted slot `idx` with `value` (running the GC write barrier).
+    pub(crate) fn set_root(vm: &mut VmThread, idx: usize, value: Value) {
+        let roots = Self::ensure_root_list(vm);
+        if idx < list::len(roots) {
+            // SAFETY: `idx < list::len(roots)` verified just above; `set_item_unchecked` runs GC barrier.
+            unsafe { list::set_item_unchecked(&vm.rt, roots, idx, value) };
+        }
+    }
+
+    /// Parses, compiles, and mounts a `.sui` source string onto `host` under `parent`.
+    pub fn mount_source(
+        &mut self,
+        vm: &mut VmThread,
+        path: &str,
+        source_text: &str,
+        host: &mut dyn UiHost,
+        parent: HostNode,
+        props: &BTreeMap<String, Value>,
+    ) -> Result<InstanceId, CompileError> {
+        let compiled = compile_sui(path, source_text)?;
+        self.compiled_by_path
+            .insert(path.to_owned(), compiled.clone());
+        self.mount_compiled(vm, compiled, host, parent, props)
+            .map_err(|msg| CompileError {
+                file: path.to_owned(),
+                line: 1,
+                col: 1,
+                message: msg,
+            })
+    }
+
+    /// Mounts a precompiled [`CompiledSui`] onto `host` under `parent`.
+    pub fn mount_compiled(
+        &mut self,
+        vm: &mut VmThread,
+        compiled: CompiledSui,
+        host: &mut dyn UiHost,
+        parent: HostNode,
+        props: &BTreeMap<String, Value>,
+    ) -> Result<InstanceId, String> {
+        let id = self.alloc_instance_id();
+        let lang = compiled
+            .script
+            .as_ref()
+            .map_or(ScriptLang::Python, |s| s.lang);
+
+        let globals = dict::new(&mut vm.rt).map_err(|_| take_vm_error(vm))?;
+        let globals_root = Self::alloc_root(vm, globals);
+        let gdict = Gc::<Dict>::exact(globals).expect("dict");
+
+        let dunder_name = vm.rt.name(Name::DunderName);
+        let mod_name =
+            string::from_str(&mut vm.rt, &compiled.scope).map_err(|_| take_vm_error(vm))?;
+        dict::setitem(&mut vm.rt, gdict, dunder_name, mod_name).map_err(|_| take_vm_error(vm))?;
+
+        let dunder_file = vm.rt.name(Name::File);
+        let file_str =
+            string::from_str(&mut vm.rt, &compiled.path).map_err(|_| take_vm_error(vm))?;
+        dict::setitem(&mut vm.rt, gdict, dunder_file, file_str).map_err(|_| take_vm_error(vm))?;
+
+        // Install `__sui_pub__`, `@shortcut`, `@effect`, and `props` into component scope.
+        let shortcuts_list = list::from_slice(&mut vm.rt, &[]).map_err(|_| take_vm_error(vm))?;
+        self.install_pub_helper(vm, gdict, id)
+            .map_err(|_| take_vm_error(vm))?;
+        install_sui_script_helpers(vm, gdict, shortcuts_list, props)
+            .map_err(|_| take_vm_error(vm))?;
+
+        // Instrument & execute `<script>` block (Python or TypeScript).
+        let mut dep_info = ScriptDepInfo::default();
+        if let Some(script) = &compiled.script {
+            let (instrumented, info) = match script.lang {
+                ScriptLang::Python => instrument_python_script(&script.source),
+                ScriptLang::TypeScript => instrument_ts_script(&script.source),
+            };
+            dep_info = info;
+            if let Err(msg) =
+                exec_component_script(vm, &compiled.path, script.lang, &instrumented, globals)
+            {
+                host.report_error(
+                    parent,
+                    &ErrorDiagnostic {
+                        file: compiled.path.clone(),
+                        line: Some(script.start_line),
+                        col: Some(1),
+                        message: msg.clone(),
+                    },
+                );
+                return Err(msg);
+            }
+        }
+
+        // Mount optional `<style>` sheet.
+        let sheet_id = if let Some(style) = &compiled.style {
+            match host.mount_sheet(&style.scope, &style.css) {
+                Ok(sid) => Some(sid),
+                Err(err) => {
+                    host.report_error(
+                        parent,
+                        &ErrorDiagnostic {
+                            file: compiled.path.clone(),
+                            line: None,
+                            col: None,
+                            message: format!("stylesheet error: {err}"),
+                        },
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // Bind any `@shortcut(...)` claims collected during `<script>` execution.
+        let mut shortcut_handlers = Vec::new();
+        if let Some(list_gc) = Gc::<List>::exact(shortcuts_list) {
+            let n = list::len(list_gc);
+            for i in 0..n {
+                if let Some(entry) = list::item_at(list_gc, i)
+                    && let Some(tup) = objects::tuple::Tuple::exact_slice(entry)
+                    && tup.len() == 5
+                {
+                    let claim = ShortcutClaim {
+                        chord: value_to_plain_string(vm, tup[0]),
+                        label: value_to_plain_string(vm, tup[1]),
+                        category: value_to_plain_string(vm, tup[2]),
+                        when: if tup[3].is_none() {
+                            None
+                        } else {
+                            Some(value_to_plain_string(vm, tup[3]))
+                        },
+                    };
+                    let fn_root = Self::alloc_root(vm, tup[4]);
+                    let hid = self.alloc_handler_id();
+                    self.handlers.insert(
+                        hid,
+                        HandlerKind::Callable {
+                            instance: id,
+                            root_slot: fn_root,
+                        },
+                    );
+                    host.bind_shortcut(parent, claim, hid);
+                    shortcut_handlers.push(hid);
+                }
+            }
+        }
+
+        let template = compiled.template.clone();
+        self.instances.insert(
+            id,
+            SuiInstance {
+                id,
+                path: compiled.path.clone(),
+                compiled: Some(compiled),
+                lang,
+                dep_info,
+                parent,
+                globals_root,
+                sheet_id,
+                root_fragment: None,
+                slot_template: None,
+                shortcuts: shortcut_handlers,
+                react_state: None,
+            },
+        );
+
+        let root_frag = self.mount_fragment(vm, id, template, host, parent, None, None, None);
+        if let Some(inst) = self.instances.get_mut(&id) {
+            inst.root_fragment = Some(root_frag);
+        }
+        self.sync_all_pub_masks(vm);
+        Ok(id)
+    }
+
+    /// Refreshes `__sui_mask__` on every mounted component's globals dict so the JIT fast-path
+    /// `(__sui_mask__ & PRECOMPUTED_BIT) != 0` stays in sync with active `UiPubSub` topics.
+    pub(crate) fn sync_all_pub_masks(&self, vm: &mut VmThread) {
+        let Ok(mask_key) = intern::intern_static(&mut vm.rt, crate::reactive::PUB_MASK_NAME) else {
+            return;
+        };
+        let bus = self.bus.borrow();
+        for (&inst_id, inst) in &self.instances {
+            let globals = Self::get_root(vm, inst.globals_root);
+            if let Some(gdict) = Gc::<Dict>::exact(globals) {
+                let mask = bus.active_mask_for(inst_id.0);
+                let val = Value::int(mask).unwrap_or(Value::ZERO);
+                let _ = dict::setitem(&mut vm.rt, gdict, mask_key, val);
+            }
+        }
+    }
+
+    pub(crate) fn install_pub_helper(
+        &self,
+        vm: &mut VmThread,
+        gdict: Gc<Dict>,
+        id: InstanceId,
+    ) -> PyResult<()> {
+        let ty = match vm.registered_type(&PUB_HANDLE_TYPE) {
+            Some(ty) => ty,
+            None => {
+                let base = vm.rt.ty(BuiltinType::Object);
+                let ty = typeops::new_static_type(
+                    &mut vm.rt,
+                    &typeops::StaticTypeSpec {
+                        name: "PubHandle",
+                        module: "sui",
+                        doc: None,
+                        layout: native::layout(0),
+                        flags: TypeFlags::NONE,
+                        methods: &[],
+                    },
+                    &[base],
+                )?;
+                vm.register_type(&PUB_HANDLE_TYPE, ty);
+                ty
+            }
+        };
+        let handle = native::alloc(
+            &mut vm.rt,
+            ty,
+            PubHandleData {
+                bus: Rc::clone(&self.bus),
+                instance_id: id.0,
+            },
+        )?;
+        let pub_fn = descr::new_native_function(&mut vm.rt, &SUI_PUB_DEF, handle)?;
+        let key = intern::intern_static(&mut vm.rt, crate::reactive::PUB_HELPER_NAME)?;
+        dict::setitem(&mut vm.rt, gdict, key, pub_fn)?;
+        let mask_key = intern::intern_static(&mut vm.rt, crate::reactive::PUB_MASK_NAME)?;
+        let init_mask = self.bus.borrow().active_mask_for(id.0);
+        dict::setitem(
+            &mut vm.rt,
+            gdict,
+            mask_key,
+            Value::int(init_mask).unwrap_or(Value::ZERO),
+        )?;
+        Ok(())
+    }
+
+    /// Unmounts component `id`, removing its host nodes and unsubscribing all pub/sub edges.
+    pub fn unmount(&mut self, vm: &mut VmThread, id: InstanceId, host: &mut dyn UiHost) {
+        let Some(inst) = self.instances.remove(&id) else {
+            return;
+        };
+        if let Some(frag_id) = inst.root_fragment {
+            self.unmount_fragment(vm, frag_id, host);
+        }
+        if let Some(react_state) = inst.react_state {
+            self.unmount_react_state(vm, id, react_state, host);
+        }
+        for hid in inst.shortcuts {
+            self.handlers.remove(&hid);
+        }
+        let mut bus = self.bus.borrow_mut();
+        self.memos.remove_instance(&mut bus, id.0);
+        drop(bus);
+        self.sync_all_pub_masks(vm);
+    }
+
+    /// Returns the GC-rooted module globals dict `Value` of component `id`, if mounted.
+    #[must_use]
+    pub fn instance_globals(&self, vm: &VmThread, id: InstanceId) -> Option<Value> {
+        let inst = self.instances.get(&id)?;
+        Some(Self::get_root(vm, inst.globals_root))
+    }
+
+    /// Returns the mounted stylesheet handle of component `id`, if any.
+    #[must_use]
+    pub fn instance_sheet(&self, id: InstanceId) -> Option<SheetId> {
+        self.instances.get(&id).and_then(|i| i.sheet_id)
+    }
+
+    /// Returns the top-level [`HostNode`]s currently owned by component `id`.
+    #[must_use]
+    pub fn instance_root_nodes(&self, id: InstanceId) -> Vec<HostNode> {
+        let Some(inst) = self.instances.get(&id) else {
+            return Vec::new();
+        };
+        if let Some(frag_id) = inst.root_fragment {
+            return self.fragment_root_nodes(frag_id);
+        }
+        if let Some(rs) = &inst.react_state {
+            return rs.root_nodes();
+        }
+        Vec::new()
+    }
+
+    /// Flushes all dirty reactive subscribers (`MemoNode`s, `PatchSlot`s, `ControlBlock`s,
+    /// React components) in O(dirty). Returns the number of subscribers updated.
+    pub fn flush_dirty(&mut self, vm: &mut VmThread, host: &mut dyn UiHost) -> usize {
+        self.flush_count += 1;
+        let mut updated = 0usize;
+
+        for _round in 0..32 {
+            let dirty = self.bus.borrow_mut().drain_dirty();
+            if dirty.is_empty() {
+                break;
+            }
+            for sub in dirty {
+                if let Some(memo_idx) = self.memos.lookup_subscriber(sub) {
+                    self.memos.mark_dirty(memo_idx);
+                    if let Some(dependents) = self.memos.get(memo_idx).map(|m| m.dependents.clone())
+                    {
+                        let mut bus = self.bus.borrow_mut();
+                        for dep in dependents {
+                            bus.mark_dirty(dep);
+                        }
+                    }
+                    updated += 1;
+                    continue;
+                }
+
+                let Some(&target) = self.subscribers.get(&sub) else {
+                    continue;
+                };
+                updated += 1;
+                match target {
+                    SubTarget::Slot {
+                        instance,
+                        fragment,
+                        slot_index,
+                    } => {
+                        self.update_slot(vm, instance, fragment, slot_index, host);
+                    }
+                    SubTarget::Block {
+                        instance,
+                        fragment,
+                        block_index,
+                    } => {
+                        self.update_block(vm, instance, fragment, block_index, host);
+                    }
+                    SubTarget::ReactComponent { instance } => {
+                        self.update_react_instance(vm, instance, host);
+                    }
+                }
+            }
+        }
+
+        let unclaimed = self.key_scopes.drain_unclaimed(host);
+        for item in unclaimed {
+            self.unmount_fragment(vm, item.payload, host);
+        }
+
+        updated
+    }
+
+    /// Dispatches a registered handler ID directly, catching errors via `host.report_error`.
+    pub fn dispatch_handler(
+        &mut self,
+        vm: &mut VmThread,
+        host: &mut dyn UiHost,
+        handler_id: HandlerId,
+        payload: Option<Value>,
+    ) -> bool {
+        let Some(kind) = self.handlers.get(&handler_id).cloned() else {
+            return false;
+        };
+        match kind {
+            HandlerKind::Callable {
+                instance,
+                root_slot,
+            } => {
+                let func = Self::get_root(vm, root_slot);
+                let args: Vec<Value> = payload.into_iter().collect();
+                if let Err(msg) = invoke_callable_flex(vm, func, &args) {
+                    self.report_instance_error(instance, host, None, msg);
+                }
+                true
+            }
+            HandlerKind::ScriptExpr {
+                instance,
+                fragment,
+                expr,
+                lang,
+            } => {
+                let scope = self.eval_scope_for(vm, instance, fragment);
+                match eval_expression(vm, lang, &expr.source, scope) {
+                    Ok(val) => {
+                        if is_callable(vm, val) {
+                            let args: Vec<Value> = payload.into_iter().collect();
+                            if let Err(msg) = invoke_callable_flex(vm, val, &args) {
+                                self.report_instance_error(
+                                    instance,
+                                    host,
+                                    Some(expr.line),
+                                    msg,
+                                );
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        self.report_instance_error(instance, host, Some(expr.line), msg);
+                    }
+                }
+                true
+            }
+            HandlerKind::BindValue {
+                instance,
+                fragment,
+                target,
+                lang,
+            } => {
+                let new_val = payload.unwrap_or(Value::NONE);
+                let scope = self.eval_scope_for(vm, instance, fragment);
+                if let Err(msg) = assign_bind_target(vm, lang, &target, new_val, scope) {
+                    self.report_instance_error(instance, host, None, msg);
+                } else {
+                    let root_name = target
+                        .trim()
+                        .split(['.', '['])
+                        .next()
+                        .unwrap_or(target.trim());
+                    self.publish_var(vm, instance, root_name);
+                }
+                true
+            }
+        }
+    }
+
+    /// Dispatches a simulated input text change on `node` and flushes dirty subscribers.
+    pub fn dispatch_input(
+        &mut self,
+        vm: &mut VmThread,
+        host: &mut crate::hosts::memory::TestHost,
+        node: HostNode,
+        text: &str,
+    ) -> usize {
+        host.sync_input_value(node, text, InputSync::default());
+        let val = string::from_str(&mut vm.rt, text).unwrap_or(Value::NONE);
+        let dispatched = host.collect_handlers(node, "input");
+        for hid in dispatched.handlers {
+            self.dispatch_handler(vm, host, hid, Some(val));
+        }
+        self.flush_dirty(vm, host)
+    }
+
+    /// Dispatches an event on `TestHost` (honoring synchronous modifiers) and flushes dirty updates.
+    pub fn dispatch_event(
+        &mut self,
+        vm: &mut VmThread,
+        host: &mut crate::hosts::memory::TestHost,
+        target: HostNode,
+        event: &str,
+        payload: Option<Value>,
+    ) -> usize {
+        let dispatched = host.collect_handlers(target, event);
+        for hid in dispatched.handlers {
+            self.dispatch_handler(vm, host, hid, payload);
+        }
+        self.flush_dirty(vm, host)
+    }
+
+    /// Dispatches a keyboard shortcut chord on `TestHost` and flushes dirty updates.
+    pub fn dispatch_shortcut(
+        &mut self,
+        vm: &mut VmThread,
+        host: &mut crate::hosts::memory::TestHost,
+        chord: &str,
+    ) -> usize {
+        let handlers = host.collect_shortcuts(chord);
+        for hid in handlers {
+            self.dispatch_handler(vm, host, hid, None);
+        }
+        self.flush_dirty(vm, host)
+    }
+
+    /// Updates the simulated viewport of any `<#vlist>` blocks inside `instance_id` and
+    /// reconciles their visible row window immediately.
+    pub fn set_vlist_viewport(
+        &mut self,
+        vm: &mut VmThread,
+        host: &mut dyn UiHost,
+        instance_id: InstanceId,
+        scroll_top: f64,
+        viewport_height: f64,
+    ) {
+        let mut to_update = Vec::new();
+        for (frag_id, slot) in self.fragments.iter_mut().enumerate() {
+            let Some(frag) = slot.as_mut() else {
+                continue;
+            };
+            if frag.instance != instance_id {
+                continue;
+            }
+            for (bidx, block) in frag.blocks.iter_mut().enumerate() {
+                if let LiveBlock::VList {
+                    scroll_top: st,
+                    viewport_height: vh,
+                    ..
+                } = block
+                {
+                    *st = scroll_top;
+                    *vh = viewport_height;
+                    to_update.push((frag_id, bidx));
+                }
+            }
+        }
+        for (frag_id, bidx) in to_update {
+            self.update_block(vm, instance_id, frag_id, bidx, host);
+        }
+    }
+
+    /// Returns a diagnostic snapshot of live subscriptions, memo hits/skips, and mounted components.
+    #[must_use]
+    pub fn inspect(&self) -> InspectSnapshot {
+        let mut active_slots = 0;
+        let mut active_blocks = 0;
+        for target in self.subscribers.values() {
+            match target {
+                SubTarget::Slot { .. } => active_slots += 1,
+                SubTarget::Block { .. } => active_blocks += 1,
+                SubTarget::ReactComponent { .. } => {}
+            }
+        }
+        InspectSnapshot {
+            pubsub_stats: self.bus.borrow().stats(),
+            memo_stats: self.memos.stats(),
+            mounted_instances: self.instances.len(),
+            active_slots,
+            active_blocks,
+            flush_count: self.flush_count,
+        }
+    }
+
+    // ── Fragment mounting & updating ─────────────────────────────────────────────────
+
+    pub(crate) fn mount_fragment(
+        &mut self,
+        vm: &mut VmThread,
+        instance: InstanceId,
+        template: CompiledTemplate,
+        host: &mut dyn UiHost,
+        parent: HostNode,
+        after_anchor: Option<HostNode>,
+        locals_root: Option<usize>,
+        inherited_key_scope: Option<String>,
+    ) -> usize {
+        let frag_id = self.fragments.len();
+        let node_count = template.nodes.len();
+        let mut nodes = vec![HostNode(0); node_count];
+
+        for (i, bp) in template.nodes.iter().enumerate() {
+            let hn = match &bp.kind {
+                BlueprintKind::Element(tag) => host.create_element(tag),
+                BlueprintKind::Text(txt) => host.create_text(txt),
+                BlueprintKind::Icon(name) => host.create_icon(name),
+            };
+            for cls in &bp.static_classes {
+                host.toggle_class(hn, cls, true);
+            }
+            for (k, v) in &bp.static_attrs {
+                host.set_attr(hn, k, Some(v));
+            }
+            if let Some(part) = &bp.part {
+                host.set_attr(hn, "part", Some(part));
+            }
+            if bp.retain != crate::host::RetentionMode::None {
+                host.set_retention(hn, bp.retain);
+            }
+            nodes[i] = hn;
+        }
+
+        for (i, bp) in template.nodes.iter().enumerate() {
+            let p = nodes[i];
+            for &child_ref in &bp.children {
+                if let NodeRef::Blueprint(cid) = child_ref {
+                    host.append(p, nodes[cid as usize]);
+                }
+            }
+        }
+
+        for &root_ref in &template.roots {
+            if let NodeRef::Blueprint(nid) = root_ref {
+                if let Some(before) = after_anchor {
+                    host.insert_before(parent, nodes[nid as usize], before);
+                } else {
+                    host.append(parent, nodes[nid as usize]);
+                }
+            }
+        }
+
+        let slot_subs: Vec<SubscriberId> = (0..template.slots.len())
+            .map(|slot_index| {
+                let sub = self.alloc_sub();
+                self.subscribers.insert(
+                    sub,
+                    SubTarget::Slot {
+                        instance,
+                        fragment: frag_id,
+                        slot_index,
+                    },
+                );
+                sub
+            })
+            .collect();
+
+        let block_subs: Vec<SubscriberId> = (0..template.blocks.len())
+            .map(|block_index| {
+                let sub = self.alloc_sub();
+                self.subscribers.insert(
+                    sub,
+                    SubTarget::Block {
+                        instance,
+                        fragment: frag_id,
+                        block_index,
+                    },
+                );
+                sub
+            })
+            .collect();
+
+        self.fragments.push(Some(Fragment {
+            instance,
+            template: template.clone(),
+            parent_node: parent,
+            after_anchor,
+            key_scope: inherited_key_scope,
+            nodes: nodes.clone(),
+            slot_subs,
+            block_subs,
+            blocks: Vec::new(),
+            locals_root,
+            handlers: Vec::new(),
+        }));
+
+        let lang = self
+            .instances
+            .get(&instance)
+            .map_or(ScriptLang::Python, |i| i.lang);
+        let mut bound_handlers = Vec::new();
+        for dir in &template.directives {
+            let target_node = nodes[dir.target_node as usize];
+            match &dir.kind {
+                DirectiveKind::Event {
+                    event,
+                    modifiers,
+                    handler,
+                } => {
+                    let hid = self.alloc_handler_id();
+                    self.handlers.insert(
+                        hid,
+                        HandlerKind::ScriptExpr {
+                            instance,
+                            fragment: frag_id,
+                            expr: handler.clone(),
+                            lang,
+                        },
+                    );
+                    host.bind_event(
+                        target_node,
+                        EventSpec {
+                            event: event.clone(),
+                            modifiers: *modifiers,
+                        },
+                        hid,
+                    );
+                    bound_handlers.push(hid);
+                }
+                DirectiveKind::BindValueWrite { target, .. } => {
+                    let hid = self.alloc_handler_id();
+                    self.handlers.insert(
+                        hid,
+                        HandlerKind::BindValue {
+                            instance,
+                            fragment: frag_id,
+                            target: target.clone(),
+                            lang,
+                        },
+                    );
+                    host.bind_event(
+                        target_node,
+                        EventSpec {
+                            event: "input".to_owned(),
+                            modifiers: EventModifiers::EMPTY,
+                        },
+                        hid,
+                    );
+                    bound_handlers.push(hid);
+                }
+                DirectiveKind::Ref { target } => {
+                    let scope = self.eval_scope_for(vm, instance, frag_id);
+                    let handle_val = Value::int(target_node.0 as i64).unwrap_or(Value::NONE);
+                    let _ = assign_bind_target(vm, lang, target, handle_val, scope);
+                }
+                DirectiveKind::Flip(expr) => {
+                    let scope = self.eval_scope_for(vm, instance, frag_id);
+                    let duration_ms = eval_expression(vm, lang, &expr.source, scope)
+                        .ok()
+                        .and_then(|v| extract_dict_number(vm, v, "ms"))
+                        .unwrap_or(200.0);
+                    host.set_flip(
+                        target_node,
+                        Some(FlipSpec {
+                            duration_ms,
+                            easing: None,
+                        }),
+                    );
+                }
+                DirectiveKind::Glide(expr) => {
+                    let scope = self.eval_scope_for(vm, instance, frag_id);
+                    if let Ok(val) = eval_expression(vm, lang, &expr.source, scope) {
+                        let key = value_to_plain_string(vm, val);
+                        host.set_glide(target_node, Some(&key));
+                    }
+                }
+                DirectiveKind::Exit {
+                    is_class,
+                    value,
+                    is_expr,
+                } => {
+                    let kind = if *is_expr {
+                        let scope = self.eval_scope_for(vm, instance, frag_id);
+                        eval_expression(vm, lang, value, scope)
+                            .map(|v| value_to_plain_string(vm, v))
+                            .unwrap_or_else(|_| "fade".to_owned())
+                    } else {
+                        value.clone()
+                    };
+                    host.set_exit(
+                        target_node,
+                        Some(ExitSpec {
+                            kind,
+                            is_class: *is_class,
+                            duration_ms: 150,
+                        }),
+                    );
+                }
+                DirectiveKind::Drag(opt_expr) => {
+                    let data = opt_expr
+                        .as_ref()
+                        .and_then(|e| {
+                            let scope = self.eval_scope_for(vm, instance, frag_id);
+                            eval_expression(vm, lang, &e.source, scope).ok()
+                        })
+                        .map_or(HostValue::Null, |v| value_to_host_value(vm, v));
+                    host.set_drag(target_node, Some(DragSpec { data }));
+                }
+                DirectiveKind::Drop(opt_expr) => {
+                    let options = opt_expr
+                        .as_ref()
+                        .and_then(|e| {
+                            let scope = self.eval_scope_for(vm, instance, frag_id);
+                            eval_expression(vm, lang, &e.source, scope).ok()
+                        })
+                        .map_or(HostValue::Null, |v| value_to_host_value(vm, v));
+                    host.set_drop(target_node, Some(DropSpec { options }));
+                }
+                DirectiveKind::Swipe(opt_expr) => {
+                    let options = opt_expr
+                        .as_ref()
+                        .and_then(|e| {
+                            let scope = self.eval_scope_for(vm, instance, frag_id);
+                            eval_expression(vm, lang, &e.source, scope).ok()
+                        })
+                        .map_or(HostValue::Null, |v| value_to_host_value(vm, v));
+                    host.set_swipe(target_node, Some(SwipeSpec { options }));
+                }
+                DirectiveKind::Follow(opt_expr) => {
+                    let on = opt_expr
+                        .as_ref()
+                        .and_then(|e| {
+                            let scope = self.eval_scope_for(vm, instance, frag_id);
+                            eval_expression(vm, lang, &e.source, scope).ok()
+                        })
+                        .map_or(true, |v| is_truthy(vm, v));
+                    host.set_follow(target_node, on);
+                }
+                DirectiveKind::PreserveFocus => {
+                    host.set_attr(target_node, "data-preserve-focus", Some("true"));
+                }
+            }
+        }
+        if let Some(Some(f)) = self.fragments.get_mut(frag_id) {
+            f.handlers = bound_handlers;
+        }
+
+        for slot_index in 0..template.slots.len() {
+            self.update_slot(vm, instance, frag_id, slot_index, host);
+        }
+
+        let mut live_blocks = Vec::with_capacity(template.blocks.len());
+        for block_index in 0..template.blocks.len() {
+            let init = self.init_block(vm, instance, frag_id, block_index, host);
+            live_blocks.push(init);
+        }
+        if let Some(Some(f)) = self.fragments.get_mut(frag_id) {
+            f.blocks = live_blocks;
+        }
+        for block_index in 0..template.blocks.len() {
+            self.update_block(vm, instance, frag_id, block_index, host);
+        }
+
+        frag_id
+    }
+
+    pub(crate) fn unmount_fragment(
+        &mut self,
+        vm: &mut VmThread,
+        frag_id: usize,
+        host: &mut dyn UiHost,
+    ) {
+        let Some(frag) = self.fragments.get_mut(frag_id).and_then(Option::take) else {
+            return;
+        };
+        {
+            let mut bus = self.bus.borrow_mut();
+            for sub in frag.slot_subs.iter().chain(frag.block_subs.iter()) {
+                self.subscribers.remove(sub);
+                bus.unsubscribe(*sub);
+            }
+        }
+        for hid in frag.handlers {
+            self.handlers.remove(&hid);
+        }
+        for block in frag.blocks {
+            match block {
+                LiveBlock::If { child_fragment, .. }
+                | LiveBlock::Match { child_fragment, .. }
+                | LiveBlock::Slot { child_fragment } => {
+                    if let Some(cf) = child_fragment {
+                        self.unmount_fragment(vm, cf, host);
+                    }
+                }
+                LiveBlock::Each {
+                    items,
+                    empty_fragment,
+                } => {
+                    for item in items {
+                        self.unmount_fragment(vm, item.payload, host);
+                    }
+                    if let Some(ef) = empty_fragment {
+                        self.unmount_fragment(vm, ef, host);
+                    }
+                }
+                LiveBlock::Memo { child_fragment, .. } => {
+                    self.unmount_fragment(vm, child_fragment, host);
+                }
+                LiveBlock::VList {
+                    container, items, ..
+                } => {
+                    for item in items {
+                        self.unmount_fragment(vm, item.payload, host);
+                    }
+                    host.remove(container);
+                }
+                LiveBlock::Layer {
+                    container,
+                    child_fragment,
+                } => {
+                    self.unmount_fragment(vm, child_fragment, host);
+                    host.hide_layer(container);
+                    host.remove(container);
+                }
+                LiveBlock::Split {
+                    container,
+                    child_fragment,
+                } => {
+                    self.unmount_fragment(vm, child_fragment, host);
+                    host.remove(container);
+                }
+                LiveBlock::Canvas { container } => host.remove(container),
+                LiveBlock::Embed { node } | LiveBlock::HostComponent { node, .. } => {
+                    host.remove(node);
+                }
+                LiveBlock::ChildComponent { child_instance } => {
+                    self.unmount(vm, child_instance, host);
+                }
+            }
+        }
+        for root_ref in &frag.template.roots {
+            if let NodeRef::Blueprint(nid) = *root_ref {
+                host.remove(frag.nodes[nid as usize]);
+            }
+        }
+    }
+
+    pub(crate) fn fragment_root_nodes(&self, frag_id: usize) -> Vec<HostNode> {
+        let Some(Some(frag)) = self.fragments.get(frag_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for &r in &frag.template.roots {
+            match r {
+                NodeRef::Blueprint(nid) => out.push(frag.nodes[nid as usize]),
+                NodeRef::Block(bid) => {
+                    if let Some(b) = frag.blocks.get(bid as usize) {
+                        self.collect_block_nodes(b, &mut out);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn collect_block_nodes(&self, block: &LiveBlock, out: &mut Vec<HostNode>) {
+        match block {
+            LiveBlock::If { child_fragment, .. }
+            | LiveBlock::Match { child_fragment, .. }
+            | LiveBlock::Slot { child_fragment } => {
+                if let Some(cf) = child_fragment {
+                    out.extend(self.fragment_root_nodes(*cf));
+                }
+            }
+            LiveBlock::Each {
+                items,
+                empty_fragment,
+            } => {
+                for item in items {
+                    out.extend_from_slice(&item.nodes);
+                }
+                if let Some(ef) = empty_fragment {
+                    out.extend(self.fragment_root_nodes(*ef));
+                }
+            }
+            LiveBlock::Memo { child_fragment, .. } => {
+                out.extend(self.fragment_root_nodes(*child_fragment));
+            }
+            LiveBlock::VList { container, .. }
+            | LiveBlock::Layer { container, .. }
+            | LiveBlock::Split { container, .. }
+            | LiveBlock::Canvas { container } => out.push(*container),
+            LiveBlock::Embed { node } | LiveBlock::HostComponent { node, .. } => out.push(*node),
+            LiveBlock::ChildComponent { child_instance } => {
+                out.extend(self.instance_root_nodes(*child_instance));
+            }
+        }
+    }
+
+    fn block_mount_point(
+        &self,
+        frag_id: usize,
+        block_index: usize,
+    ) -> (HostNode, Option<HostNode>, Option<String>) {
+        let Some(Some(frag)) = self.fragments.get(frag_id) else {
+            return (HostNode(0), None, None);
+        };
+        let target = NodeRef::Block(block_index as u32);
+        if let Some(pos) = frag.template.roots.iter().position(|&r| r == target) {
+            let next_bp = frag.template.roots[pos + 1..]
+                .iter()
+                .find_map(|&r| match r {
+                    NodeRef::Blueprint(nid) => Some(frag.nodes[nid as usize]),
+                    NodeRef::Block(_) => None,
+                });
+            return (
+                frag.parent_node,
+                next_bp.or(frag.after_anchor),
+                frag.key_scope.clone(),
+            );
+        }
+        for (nid, bp) in frag.template.nodes.iter().enumerate() {
+            if let Some(pos) = bp.children.iter().position(|&r| r == target) {
+                let next_bp = bp.children[pos + 1..].iter().find_map(|&r| match r {
+                    NodeRef::Blueprint(cid) => Some(frag.nodes[cid as usize]),
+                    NodeRef::Block(_) => None,
+                });
+                let scope = bp
+                    .key_scope
+                    .clone()
+                    .or_else(|| self.find_ancestor_key_scope(frag, nid))
+                    .or_else(|| frag.key_scope.clone());
+                return (frag.nodes[nid], next_bp, scope);
+            }
+        }
+        (frag.parent_node, frag.after_anchor, frag.key_scope.clone())
+    }
+
+    fn find_ancestor_key_scope(&self, frag: &Fragment, mut node_idx: usize) -> Option<String> {
+        loop {
+            let mut parent_idx = None;
+            for (i, bp) in frag.template.nodes.iter().enumerate() {
+                if bp.children.contains(&NodeRef::Blueprint(node_idx as u32)) {
+                    parent_idx = Some(i);
+                    break;
+                }
+            }
+            let pid = parent_idx?;
+            if let Some(ks) = &frag.template.nodes[pid].key_scope {
+                return Some(ks.clone());
+            }
+            node_idx = pid;
+        }
+    }
+
+    fn eval_scope_for(&self, vm: &mut VmThread, instance: InstanceId, frag_id: usize) -> Value {
+        let globals = self
+            .instances
+            .get(&instance)
+            .map_or(Value::NONE, |i| Self::get_root(vm, i.globals_root));
+        if let Some(Some(frag)) = self.fragments.get(frag_id)
+            && let Some(locals_root) = frag.locals_root
+        {
+            return Self::get_root(vm, locals_root);
+        }
+        globals
+    }
+
+    /// Computes Svelte-style pub/sub topics for `expr_src`:
+    /// - Every static root variable (expanded transitively through `dep_info.fn_reads`) -> `Topic::Var(instance, name)`
+    /// - Any current heap object bound to those roots -> `Topic::Obj(addr)` (so `x.y = z` or
+    ///   `x[k] = z` anywhere publishes to all readers of `x`!).
+    fn topics_for_expr(
+        &self,
+        vm: &mut VmThread,
+        instance: InstanceId,
+        scope: Value,
+        expr_src: &str,
+    ) -> Vec<Topic> {
+        let dep_info = self
+            .instances
+            .get(&instance)
+            .map(|i| &i.dep_info)
+            .cloned()
+            .unwrap_or_default();
+        let vars = extract_expr_dep_vars(expr_src, &dep_info);
+        let mut topics = Vec::with_capacity(vars.len() * 2);
+        let scope_dict = Gc::<Dict>::exact(scope);
+        for var in vars {
+            topics.push(Topic::Var(instance.0, var.clone()));
+            if let Some(sd) = scope_dict
+                && let Ok(k) = string::from_str(&mut vm.rt, &var)
+                && let Ok(Some(v)) = dict::lookup(&mut vm.rt, sd, k)
+                && v.is_heap()
+            {
+                topics.push(Topic::Obj(v.addr()));
+            }
+        }
+        topics
+    }
+
+    fn eval_subscribed_expr(
+        &mut self,
+        vm: &mut VmThread,
+        instance: InstanceId,
+        frag_id: usize,
+        sub: SubscriberId,
+        expr: &CompiledExpr,
+    ) -> Result<Value, String> {
+        let lang = self
+            .instances
+            .get(&instance)
+            .map_or(ScriptLang::Python, |i| i.lang);
+        let has_locals = self
+            .fragments
+            .get(frag_id)
+            .and_then(Option::as_ref)
+            .is_some_and(|f| f.locals_root.is_some());
+        let scope = self.eval_scope_for(vm, instance, frag_id);
+        let topics = self.topics_for_expr(vm, instance, scope, &expr.source);
+
+        // Automatic MemoNode caching for component-scoped call expressions!
+        if expr.has_call && !has_locals {
+            let next_sub = self.next_sub_id;
+            let mut allocated_sub = false;
+            let memo_idx = self.memos.get_or_create(
+                instance.0,
+                &expr.source,
+                || {
+                    allocated_sub = true;
+                    SubscriberId(next_sub)
+                },
+                || Self::alloc_root(vm, Value::NONE),
+            );
+            if allocated_sub {
+                self.next_sub_id += 1;
+            }
+            self.memos.add_dependent(memo_idx, sub);
+
+            let root_slot = self.memos.get(memo_idx).expect("memo").root_slot;
+            let prev_val = Self::get_root(vm, root_slot);
+            let mut bus = self.bus.borrow_mut();
+            let (val, _changed) = self.memos.eval_or_cached(
+                vm,
+                &mut bus,
+                memo_idx,
+                prev_val,
+                topics,
+                |vm| eval_expression(vm, lang, &expr.source, scope),
+            )?;
+            drop(bus);
+            Self::set_root(vm, root_slot, val);
+            self.sync_all_pub_masks(vm);
+            return Ok(val);
+        }
+
+        self.bus.borrow_mut().set_topics(sub, topics);
+        self.sync_all_pub_masks(vm);
+        eval_expression(vm, lang, &expr.source, scope)
+    }
+
+    pub(crate) fn update_slot(
+        &mut self,
+        vm: &mut VmThread,
+        instance: InstanceId,
+        frag_id: usize,
+        slot_index: usize,
+        host: &mut dyn UiHost,
+    ) {
+        let (slot, target_node, sub) = {
+            let Some(Some(frag)) = self.fragments.get(frag_id) else {
+                return;
+            };
+            let Some(slot) = frag.template.slots.get(slot_index).cloned() else {
+                return;
+            };
+            let target_node = frag.nodes[slot.target_node as usize];
+            let sub = frag.slot_subs[slot_index];
+            (slot, target_node, sub)
+        };
+
+        let val = match self.eval_subscribed_expr(vm, instance, frag_id, sub, &slot.expr) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.report_instance_error(instance, host, Some(slot.expr.line), msg);
+                return;
+            }
+        };
+
+        match &slot.kind {
+            PatchKind::Text { format_spec } => {
+                let text = format_display_value(vm, val, format_spec.as_deref());
+                host.set_text(target_node, &text);
+            }
+            PatchKind::Attr(name) => {
+                if val.is_none() || val.is_undefined() || (val.is_bool() && !val.as_bool()) {
+                    host.set_attr(target_node, name, None);
+                } else if val.is_bool() && val.as_bool() {
+                    host.set_attr(target_node, name, Some("true"));
+                } else {
+                    let s = value_to_plain_string(vm, val);
+                    host.set_attr(target_node, name, Some(&s));
+                }
+            }
+            PatchKind::ClassToggle(cls) => {
+                let on = is_truthy(vm, val);
+                host.toggle_class(target_node, cls, on);
+            }
+            PatchKind::StyleProp(prop) => {
+                if val.is_none() || val.is_undefined() {
+                    host.set_style(target_node, prop, None);
+                } else {
+                    let s = value_to_plain_string(vm, val);
+                    host.set_style(target_node, prop, Some(&s));
+                }
+            }
+            PatchKind::BindValue { debounce_ms } => {
+                let s = if val.is_none() || val.is_undefined() {
+                    String::new()
+                } else {
+                    value_to_plain_string(vm, val)
+                };
+                host.sync_input_value(
+                    target_node,
+                    &s,
+                    InputSync {
+                        debounce_ms: *debounce_ms,
+                        preserve_caret: true,
+                    },
+                );
+            }
+            PatchKind::IconName => {
+                let s = value_to_plain_string(vm, val);
+                host.set_text(target_node, &s);
+            }
+        }
+    }
+
+    fn init_block(
+        &mut self,
+        vm: &mut VmThread,
+        instance: InstanceId,
+        frag_id: usize,
+        block_index: usize,
+        host: &mut dyn UiHost,
+    ) -> LiveBlock {
+        let block = {
+            let Some(Some(frag)) = self.fragments.get(frag_id) else {
+                return LiveBlock::If {
+                    active_branch: None,
+                    child_fragment: None,
+                };
+            };
+            frag.template.blocks[block_index].clone()
+        };
+        let (parent, after, key_scope) = self.block_mount_point(frag_id, block_index);
+        let locals_root = self.fragments[frag_id].as_ref().and_then(|f| f.locals_root);
+
+        match block {
+            ControlBlock::If { .. } => LiveBlock::If {
+                active_branch: None,
+                child_fragment: None,
+            },
+            ControlBlock::Match { .. } => LiveBlock::Match {
+                active_case: None,
+                child_fragment: None,
+            },
+            ControlBlock::Each { .. } => LiveBlock::Each {
+                items: Vec::new(),
+                empty_fragment: None,
+            },
+            ControlBlock::Memo { body, .. } => {
+                let last_key_root = Self::alloc_root(vm, Value::NONE);
+                let child_fragment = self.mount_fragment(
+                    vm,
+                    instance,
+                    body,
+                    host,
+                    parent,
+                    after,
+                    locals_root,
+                    key_scope,
+                );
+                LiveBlock::Memo {
+                    last_key_root,
+                    has_key: false,
+                    child_fragment,
+                }
+            }
+            ControlBlock::VList { is_grid, .. } => {
+                let container = host.create_element(if is_grid { "x-vgrid" } else { "x-vlist" });
+                if let Some(before) = after {
+                    host.insert_before(parent, container, before);
+                } else {
+                    host.append(parent, container);
+                }
+                LiveBlock::VList {
+                    container,
+                    items: Vec::new(),
+                    scroll_top: 0.0,
+                    viewport_height: 400.0,
+                }
+            }
+            ControlBlock::Layer { body, .. } => {
+                let container = host.create_element("x-layer");
+                if let Some(before) = after {
+                    host.insert_before(parent, container, before);
+                } else {
+                    host.append(parent, container);
+                }
+                let child_fragment = self.mount_fragment(
+                    vm,
+                    instance,
+                    body,
+                    host,
+                    container,
+                    None,
+                    locals_root,
+                    key_scope,
+                );
+                LiveBlock::Layer {
+                    container,
+                    child_fragment,
+                }
+            }
+            ControlBlock::Split { body, .. } => {
+                let container = host.create_element("x-split");
+                if let Some(before) = after {
+                    host.insert_before(parent, container, before);
+                } else {
+                    host.append(parent, container);
+                }
+                let child_fragment = self.mount_fragment(
+                    vm,
+                    instance,
+                    body,
+                    host,
+                    container,
+                    None,
+                    locals_root,
+                    key_scope,
+                );
+                LiveBlock::Split {
+                    container,
+                    child_fragment,
+                }
+            }
+            ControlBlock::Canvas { .. } => {
+                let container = host.create_element("canvas");
+                if let Some(before) = after {
+                    host.insert_before(parent, container, before);
+                } else {
+                    host.append(parent, container);
+                }
+                LiveBlock::Canvas { container }
+            }
+            ControlBlock::Embed { kind, .. } => {
+                let node = host.create_element("x-embed");
+                host.set_attr(node, "kind", Some(&kind));
+                if let Some(before) = after {
+                    host.insert_before(parent, node, before);
+                } else {
+                    host.append(parent, node);
+                }
+                LiveBlock::Embed { node }
+            }
+            ControlBlock::Component {
+                name,
+                props,
+                children,
+            } => self.init_component_block(vm, instance, frag_id, parent, &name, &props, children, host),
+            ControlBlock::Slot { fallback, .. } => {
+                let slot_tpl = self
+                    .instances
+                    .get(&instance)
+                    .and_then(|i| i.slot_template.clone());
+                let child_fragment = if let Some((tpl, _parent_globals, _lang)) = slot_tpl {
+                    Some(self.mount_fragment(
+                        vm,
+                        instance,
+                        tpl,
+                        host,
+                        parent,
+                        after,
+                        locals_root,
+                        key_scope,
+                    ))
+                } else if let Some(fb) = fallback {
+                    Some(self.mount_fragment(
+                        vm,
+                        instance,
+                        fb,
+                        host,
+                        parent,
+                        after,
+                        locals_root,
+                        key_scope,
+                    ))
+                } else {
+                    None
+                };
+                LiveBlock::Slot { child_fragment }
+            }
+        }
+    }
+
+    fn init_component_block(
+        &mut self,
+        vm: &mut VmThread,
+        instance: InstanceId,
+        frag_id: usize,
+        parent: HostNode,
+        name: &str,
+        props: &[PropSpec],
+        children: Option<CompiledTemplate>,
+        host: &mut dyn UiHost,
+    ) -> LiveBlock {
+        let lang = self
+            .instances
+            .get(&instance)
+            .map_or(ScriptLang::Python, |i| i.lang);
+        let scope = self.eval_scope_for(vm, instance, frag_id);
+
+        let mut val_props = BTreeMap::new();
+        let mut host_props = Vec::new();
+        for p in props {
+            match p {
+                PropSpec::Static { name: k, value: v } => {
+                    if let Ok(sv) = string::from_str(&mut vm.rt, v) {
+                        val_props.insert(k.clone(), sv);
+                    }
+                    host_props.push((k.clone(), HostValue::Str(v.clone())));
+                }
+                PropSpec::Dynamic { name: k, expr } => {
+                    if let Ok(v) = eval_expression(vm, lang, &expr.source, scope) {
+                        val_props.insert(k.clone(), v);
+                        host_props.push((k.clone(), value_to_host_value(vm, v)));
+                    }
+                }
+                PropSpec::Event { event, handler } => {
+                    if let Ok(v) = eval_expression(vm, lang, &handler.source, scope) {
+                        val_props.insert(format!("on_{event}"), v);
+                    }
+                }
+            }
+        }
+
+        if let Ok(comp_val) = eval_expression(vm, lang, name, scope)
+            && !comp_val.is_none()
+            && !comp_val.is_undefined()
+        {
+            if let Some(compiled) = crate::py_module::extract_compiled_sui(comp_val)
+                && let Ok(child_id) = self.mount_compiled(vm, compiled, host, parent, &val_props)
+            {
+                if let Some(child_tpl) = children
+                    && let Some(inst) = self.instances.get_mut(&child_id)
+                {
+                    let parent_globals = self.instances[&instance].globals_root;
+                    inst.slot_template = Some((child_tpl, parent_globals, lang));
+                }
+                return LiveBlock::ChildComponent {
+                    child_instance: child_id,
+                };
+            }
+            if is_callable(vm, comp_val)
+                && let Ok(child_id) =
+                    self.mount_react_component(vm, comp_val, &val_props, host, parent)
+            {
+                return LiveBlock::ChildComponent {
+                    child_instance: child_id,
+                };
+            }
+        }
+
+        let prop_refs: Vec<(&str, HostValue)> = host_props
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        let node = host
+            .mount_host_component(parent, name, &prop_refs)
+            .unwrap_or_else(|| {
+                let fallback = host.create_element("x-component");
+                host.set_attr(fallback, "data-component", Some(name));
+                host.append(parent, fallback);
+                fallback
+            });
+        LiveBlock::HostComponent {
+            node,
+            name: name.to_owned(),
+        }
+    }
+
+    pub(crate) fn update_block(
+        &mut self,
+        vm: &mut VmThread,
+        instance: InstanceId,
+        frag_id: usize,
+        block_index: usize,
+        host: &mut dyn UiHost,
+    ) {
+        let (block_def, sub) = {
+            let Some(Some(frag)) = self.fragments.get(frag_id) else {
+                return;
+            };
+            let Some(b) = frag.template.blocks.get(block_index).cloned() else {
+                return;
+            };
+            (b, frag.block_subs[block_index])
+        };
+        let (parent, after, key_scope) = self.block_mount_point(frag_id, block_index);
+        let locals_root = self.fragments[frag_id].as_ref().and_then(|f| f.locals_root);
+
+        match block_def {
+            ControlBlock::If {
+                branches,
+                else_template,
+            } => {
+                let mut chosen: Option<usize> = None;
+                let lang = self.instances[&instance].lang;
+                let scope = self.eval_scope_for(vm, instance, frag_id);
+                let mut topics = Vec::new();
+                for (cond, _) in &branches {
+                    topics.extend(self.topics_for_expr(vm, instance, scope, &cond.source));
+                }
+                self.bus.borrow_mut().set_topics(sub, topics);
+
+                for (i, (cond, _)) in branches.iter().enumerate() {
+                    match eval_expression(vm, lang, &cond.source, scope) {
+                        Ok(v) => {
+                            if is_truthy(vm, v) {
+                                chosen = Some(i);
+                                break;
+                            }
+                        }
+                        Err(msg) => {
+                            self.report_instance_error(instance, host, Some(cond.line), msg);
+                            return;
+                        }
+                    }
+                }
+                if chosen.is_none() && else_template.is_some() {
+                    chosen = Some(usize::MAX);
+                }
+
+                let prev_state =
+                    match &self.fragments[frag_id].as_ref().unwrap().blocks[block_index] {
+                        LiveBlock::If {
+                            active_branch,
+                            child_fragment,
+                        } => (*active_branch, *child_fragment),
+                        _ => return,
+                    };
+                if prev_state.0 == chosen {
+                    return;
+                }
+                if let Some(old_cf) = prev_state.1 {
+                    self.unmount_fragment(vm, old_cf, host);
+                }
+                let new_cf = match chosen {
+                    Some(usize::MAX) => else_template.map(|tpl| {
+                        self.mount_fragment(
+                            vm,
+                            instance,
+                            tpl,
+                            host,
+                            parent,
+                            after,
+                            locals_root,
+                            key_scope,
+                        )
+                    }),
+                    Some(idx) => Some(self.mount_fragment(
+                        vm,
+                        instance,
+                        branches[idx].1.clone(),
+                        host,
+                        parent,
+                        after,
+                        locals_root,
+                        key_scope,
+                    )),
+                    None => None,
+                };
+                if let Some(Some(f)) = self.fragments.get_mut(frag_id) {
+                    f.blocks[block_index] = LiveBlock::If {
+                        active_branch: chosen,
+                        child_fragment: new_cf,
+                    };
+                }
+            }
+
+            ControlBlock::Match { subject, cases } => {
+                let subj_val =
+                    match self.eval_subscribed_expr(vm, instance, frag_id, sub, &subject) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            self.report_instance_error(instance, host, Some(subject.line), msg);
+                            return;
+                        }
+                    };
+                let lang = self.instances[&instance].lang;
+                let scope = self.eval_scope_for(vm, instance, frag_id);
+                let mut chosen = None;
+                for (i, (pat, _)) in cases.iter().enumerate() {
+                    match pat {
+                        None => {
+                            chosen = Some(i);
+                            break;
+                        }
+                        Some(pexpr) => {
+                            if let Ok(pv) = eval_expression(vm, lang, &pexpr.source, scope)
+                                && values_structurally_equal(subj_val, pv)
+                            {
+                                chosen = Some(i);
+                                break;
+                            }
+                        }
+                    }
+                }
+                let prev_state =
+                    match &self.fragments[frag_id].as_ref().unwrap().blocks[block_index] {
+                        LiveBlock::Match {
+                            active_case,
+                            child_fragment,
+                        } => (*active_case, *child_fragment),
+                        _ => return,
+                    };
+                if prev_state.0 == chosen {
+                    return;
+                }
+                if let Some(old_cf) = prev_state.1 {
+                    self.unmount_fragment(vm, old_cf, host);
+                }
+                let new_cf = chosen.map(|idx| {
+                    self.mount_fragment(
+                        vm,
+                        instance,
+                        cases[idx].1.clone(),
+                        host,
+                        parent,
+                        after,
+                        locals_root,
+                        key_scope,
+                    )
+                });
+                if let Some(Some(f)) = self.fragments.get_mut(frag_id) {
+                    f.blocks[block_index] = LiveBlock::Match {
+                        active_case: chosen,
+                        child_fragment: new_cf,
+                    };
+                }
+            }
+
+            ControlBlock::Each {
+                iterable,
+                item_var,
+                index_var,
+                key_expr,
+                body,
+                empty,
+            } => {
+                let iter_val =
+                    match self.eval_subscribed_expr(vm, instance, frag_id, sub, &iterable) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            self.report_instance_error(instance, host, Some(iterable.line), msg);
+                            return;
+                        }
+                    };
+                let elements = collect_iterable(vm, iter_val);
+                let lang = self.instances[&instance].lang;
+                let base_scope = self.eval_scope_for(vm, instance, frag_id);
+
+                let mut keys = Vec::with_capacity(elements.len());
+                let mut item_scopes = Vec::with_capacity(elements.len());
+                for (idx, &item_val) in elements.iter().enumerate() {
+                    let row_scope = make_row_scope(
+                        vm,
+                        base_scope,
+                        &item_var,
+                        item_val,
+                        index_var.as_deref(),
+                        idx,
+                    );
+                    let key_str = if let Some(ke) = &key_expr {
+                        eval_expression(vm, lang, &ke.source, row_scope)
+                            .map(|v| value_to_plain_string(vm, v))
+                            .unwrap_or_else(|_| idx.to_string())
+                    } else {
+                        idx.to_string()
+                    };
+                    keys.push(key_str);
+                    item_scopes.push(row_scope);
+                }
+
+                let (mut old_items, mut empty_frag) = match &mut self.fragments[frag_id]
+                    .as_mut()
+                    .unwrap()
+                    .blocks[block_index]
+                {
+                    LiveBlock::Each {
+                        items,
+                        empty_fragment,
+                    } => (core::mem::take(items), empty_fragment.take()),
+                    _ => return,
+                };
+
+                if elements.is_empty() {
+                    for item in old_items.drain(..) {
+                        if let Some(ks) = &key_scope {
+                            self.key_scopes.park(ks, item);
+                        } else {
+                            self.unmount_fragment(vm, item.payload, host);
+                        }
+                    }
+                    if empty_frag.is_none()
+                        && let Some(empty_tpl) = empty
+                    {
+                        empty_frag = Some(self.mount_fragment(
+                            vm,
+                            instance,
+                            empty_tpl,
+                            host,
+                            parent,
+                            after,
+                            locals_root,
+                            key_scope.clone(),
+                        ));
+                    }
+                } else {
+                    if let Some(ef) = empty_frag.take() {
+                        self.unmount_fragment(vm, ef, host);
+                    }
+                    let mut scope_pool = core::mem::take(&mut self.key_scopes);
+                    let mut removed_frags = Vec::new();
+                    let mut to_update_frags: Vec<(usize, Value)> = Vec::new();
+                    reconcile_keyed(
+                        host,
+                        parent,
+                        after,
+                        key_scope.as_deref(),
+                        &mut scope_pool,
+                        &mut old_items,
+                        &keys,
+                        |h, new_idx, k| {
+                            let row_root = Self::alloc_root(vm, item_scopes[new_idx]);
+                            let cf = self.mount_fragment(
+                                vm,
+                                instance,
+                                body.clone(),
+                                h,
+                                parent,
+                                after,
+                                Some(row_root),
+                                key_scope.clone(),
+                            );
+                            let rnodes = self.fragment_root_nodes(cf);
+                            let anchor = rnodes.first().copied().unwrap_or(parent);
+                            KeyedItem {
+                                key: k.to_owned(),
+                                anchor,
+                                nodes: rnodes,
+                                payload: cf,
+                            }
+                        },
+                        |_h, new_idx, existing| {
+                            to_update_frags.push((existing.payload, item_scopes[new_idx]));
+                        },
+                        |_h, removed| {
+                            removed_frags.push(removed.payload);
+                        },
+                    );
+                    self.key_scopes = scope_pool;
+                    for cf in removed_frags {
+                        self.unmount_fragment(vm, cf, host);
+                    }
+                    for (cf, new_row_scope) in to_update_frags {
+                        if let Some(Some(f)) = self.fragments.get(cf)
+                            && let Some(lr) = f.locals_root
+                        {
+                            Self::set_root(vm, lr, new_row_scope);
+                        }
+                        self.refresh_fragment(vm, cf, host);
+                    }
+                }
+
+                if let Some(Some(f)) = self.fragments.get_mut(frag_id) {
+                    f.blocks[block_index] = LiveBlock::Each {
+                        items: old_items,
+                        empty_fragment: empty_frag,
+                    };
+                }
+            }
+
+            ControlBlock::Memo { key_expr, .. } => {
+                let new_key =
+                    match self.eval_subscribed_expr(vm, instance, frag_id, sub, &key_expr) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            self.report_instance_error(instance, host, Some(key_expr.line), msg);
+                            return;
+                        }
+                    };
+                let (root_slot, had_key, child_frag) =
+                    match &self.fragments[frag_id].as_ref().unwrap().blocks[block_index] {
+                        LiveBlock::Memo {
+                            last_key_root,
+                            has_key,
+                            child_fragment,
+                        } => (*last_key_root, *has_key, *child_fragment),
+                        _ => return,
+                    };
+                let prev_key = Self::get_root(vm, root_slot);
+                if had_key && values_structurally_equal(prev_key, new_key) {
+                    return;
+                }
+                Self::set_root(vm, root_slot, new_key);
+                if let Some(Some(f)) = self.fragments.get_mut(frag_id)
+                    && let LiveBlock::Memo { has_key, .. } = &mut f.blocks[block_index]
+                {
+                    *has_key = true;
+                }
+                if had_key {
+                    self.refresh_fragment(vm, child_frag, host);
+                }
+            }
+
+            ControlBlock::VList {
+                source: src_expr,
+                stride: stride_expr,
+                overscan: overscan_expr,
+                pin: pin_expr,
+                item_var,
+                index_var,
+                key_expr,
+                body,
+                ..
+            } => {
+                let src_val =
+                    match self.eval_subscribed_expr(vm, instance, frag_id, sub, &src_expr) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            self.report_instance_error(instance, host, Some(src_expr.line), msg);
+                            return;
+                        }
+                    };
+                let elements = collect_iterable(vm, src_val);
+                let lang = self.instances[&instance].lang;
+                let base_scope = self.eval_scope_for(vm, instance, frag_id);
+                let stride = stride_expr
+                    .as_ref()
+                    .and_then(|e| eval_expression(vm, lang, &e.source, base_scope).ok())
+                    .and_then(value_to_f64)
+                    .unwrap_or(25.0);
+                let overscan = overscan_expr
+                    .as_ref()
+                    .and_then(|e| eval_expression(vm, lang, &e.source, base_scope).ok())
+                    .and_then(value_to_usize)
+                    .unwrap_or(8);
+                let pin = pin_expr
+                    .as_ref()
+                    .and_then(|e| eval_expression(vm, lang, &e.source, base_scope).ok())
+                    .and_then(value_to_usize);
+
+                let (container, mut old_items, scroll_top, viewport_height) =
+                    match &mut self.fragments[frag_id].as_mut().unwrap().blocks[block_index] {
+                        LiveBlock::VList {
+                            container,
+                            items,
+                            scroll_top,
+                            viewport_height,
+                        } => (*container, core::mem::take(items), *scroll_top, *viewport_height),
+                        _ => return,
+                    };
+
+                host.set_vlist(
+                    container,
+                    VListSpec {
+                        total_count: elements.len(),
+                        stride,
+                        overscan,
+                        pin,
+                    },
+                );
+
+                let window = compute_vlist_window(
+                    elements.len(),
+                    scroll_top,
+                    viewport_height,
+                    stride,
+                    overscan,
+                    pin,
+                );
+                let mut keys = Vec::with_capacity(window.len());
+                let mut row_scopes = Vec::with_capacity(window.len());
+                for &idx in &window {
+                    let row_scope = make_row_scope(
+                        vm,
+                        base_scope,
+                        &item_var,
+                        elements[idx],
+                        index_var.as_deref(),
+                        idx,
+                    );
+                    let key_str = if let Some(ke) = &key_expr {
+                        eval_expression(vm, lang, &ke.source, row_scope)
+                            .map(|v| value_to_plain_string(vm, v))
+                            .unwrap_or_else(|_| idx.to_string())
+                    } else {
+                        idx.to_string()
+                    };
+                    keys.push(key_str);
+                    row_scopes.push(row_scope);
+                }
+
+                let mut scope_pool = core::mem::take(&mut self.key_scopes);
+                let mut removed = Vec::new();
+                let mut to_update = Vec::new();
+                reconcile_keyed(
+                    host,
+                    container,
+                    None,
+                    None,
+                    &mut scope_pool,
+                    &mut old_items,
+                    &keys,
+                    |h, new_pos, k| {
+                        let row_root = Self::alloc_root(vm, row_scopes[new_pos]);
+                        let cf = self.mount_fragment(
+                            vm,
+                            instance,
+                            body.clone(),
+                            h,
+                            container,
+                            None,
+                            Some(row_root),
+                            None,
+                        );
+                        let rnodes = self.fragment_root_nodes(cf);
+                        let anchor = rnodes.first().copied().unwrap_or(container);
+                        KeyedItem {
+                            key: k.to_owned(),
+                            anchor,
+                            nodes: rnodes,
+                            payload: cf,
+                        }
+                    },
+                    |_h, new_pos, existing| {
+                        to_update.push((existing.payload, row_scopes[new_pos]));
+                    },
+                    |_h, item| removed.push(item.payload),
+                );
+                self.key_scopes = scope_pool;
+                for cf in removed {
+                    self.unmount_fragment(vm, cf, host);
+                }
+                for (cf, row_scope) in to_update {
+                    if let Some(Some(f)) = self.fragments.get(cf)
+                        && let Some(lr) = f.locals_root
+                    {
+                        Self::set_root(vm, lr, row_scope);
+                    }
+                    self.refresh_fragment(vm, cf, host);
+                }
+
+                if let Some(Some(f)) = self.fragments.get_mut(frag_id) {
+                    f.blocks[block_index] = LiveBlock::VList {
+                        container,
+                        items: old_items,
+                        scroll_top,
+                        viewport_height,
+                    };
+                }
+            }
+
+            ControlBlock::Layer { props, .. } => {
+                let container =
+                    match &self.fragments[frag_id].as_ref().unwrap().blocks[block_index] {
+                        LiveBlock::Layer { container, .. } => *container,
+                        _ => return,
+                    };
+                let lang = self.instances[&instance].lang;
+                let scope = self.eval_scope_for(vm, instance, frag_id);
+                let mut spec = LayerSpec {
+                    kind: LayerKind::Popover,
+                    anchor: None,
+                    side: None,
+                    dismiss: LayerDismiss::Light,
+                    trap: None,
+                    focus: LayerFocus::Restore,
+                };
+                for p in &props {
+                    match p {
+                        PropSpec::Static { name, value } => match name.as_str() {
+                            "popover" => spec.kind = LayerKind::Popover,
+                            "modal" => spec.kind = LayerKind::Modal,
+                            "sheet" => spec.kind = LayerKind::Sheet,
+                            "tooltip" => spec.kind = LayerKind::Tooltip,
+                            "menu" => spec.kind = LayerKind::Menu,
+                            "side" => spec.side = Some(value.clone()),
+                            "dismiss" => {
+                                spec.dismiss = match value.as_str() {
+                                    "modal" => LayerDismiss::Modal,
+                                    "none" => LayerDismiss::None,
+                                    _ => LayerDismiss::Light,
+                                };
+                            }
+                            "trap" => spec.trap = Some(value.clone()),
+                            "focus" => {
+                                spec.focus = match value.as_str() {
+                                    "move" => LayerFocus::Move,
+                                    "keep" => LayerFocus::Keep,
+                                    _ => LayerFocus::Restore,
+                                };
+                            }
+                            _ => {}
+                        },
+                        PropSpec::Dynamic { name, expr } if name == "anchor" => {
+                            if let Ok(v) = eval_expression(vm, lang, &expr.source, scope)
+                                && v.is_int()
+                            {
+                                spec.anchor = Some(HostNode(v.as_int() as u64));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                host.show_layer(container, spec);
+            }
+
+            ControlBlock::Canvas { body, .. } => {
+                let container =
+                    match &self.fragments[frag_id].as_ref().unwrap().blocks[block_index] {
+                        LiveBlock::Canvas { container } => *container,
+                        _ => return,
+                    };
+                let mut cmds = Vec::new();
+                for bp in &body.nodes {
+                    if let BlueprintKind::Element(tag) = &bp.kind {
+                        let attr_f64 = |name: &str| -> f64 {
+                            bp.static_attrs
+                                .iter()
+                                .find(|(k, _)| k == name)
+                                .and_then(|(_, v)| v.parse::<f64>().ok())
+                                .unwrap_or(0.0)
+                        };
+                        let attr_str = |name: &str| -> Option<String> {
+                            bp.static_attrs
+                                .iter()
+                                .find(|(k, _)| k == name)
+                                .map(|(_, v)| v.clone())
+                        };
+                        match tag.as_str() {
+                            "rect" => cmds.push(DrawCmd::Rect {
+                                x: attr_f64("x"),
+                                y: attr_f64("y"),
+                                w: attr_f64("width"),
+                                h: attr_f64("height"),
+                                fill: attr_str("fill"),
+                                stroke: attr_str("stroke"),
+                            }),
+                            "path" => cmds.push(DrawCmd::Path {
+                                d: attr_str("d").unwrap_or_default(),
+                                fill: attr_str("fill"),
+                                stroke: attr_str("stroke"),
+                            }),
+                            "text" => cmds.push(DrawCmd::Text {
+                                x: attr_f64("x"),
+                                y: attr_f64("y"),
+                                text: attr_str("text").unwrap_or_default(),
+                                fill: attr_str("fill"),
+                            }),
+                            "hit" => cmds.push(DrawCmd::Hit {
+                                id: attr_str("id").unwrap_or_default(),
+                                x: attr_f64("x"),
+                                y: attr_f64("y"),
+                                w: attr_f64("width"),
+                                h: attr_f64("height"),
+                            }),
+                            _ => {}
+                        }
+                    }
+                }
+                host.set_canvas(container, &cmds);
+            }
+
+            ControlBlock::Embed { kind, props } => {
+                let node = match &self.fragments[frag_id].as_ref().unwrap().blocks[block_index] {
+                    LiveBlock::Embed { node } => *node,
+                    _ => return,
+                };
+                let lang = self.instances[&instance].lang;
+                let scope = self.eval_scope_for(vm, instance, frag_id);
+                let mut evaluated = Vec::new();
+                for p in &props {
+                    match p {
+                        PropSpec::Static { name, value } => {
+                            evaluated.push((name.clone(), HostValue::Str(value.clone())));
+                        }
+                        PropSpec::Dynamic { name, expr } => {
+                            if let Ok(v) = eval_expression(vm, lang, &expr.source, scope) {
+                                evaluated.push((name.clone(), value_to_host_value(vm, v)));
+                            }
+                        }
+                        PropSpec::Event { .. } => {}
+                    }
+                }
+                let refs: Vec<(&str, HostValue)> =
+                    evaluated.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+                host.mount_embed(node, &kind, &refs);
+            }
+
+            ControlBlock::Component { props, .. } => {
+                let live = match &self.fragments[frag_id].as_ref().unwrap().blocks[block_index] {
+                    LiveBlock::HostComponent { node, name } => Some((*node, name.clone(), None)),
+                    LiveBlock::ChildComponent { child_instance } => {
+                        Some((HostNode(0), String::new(), Some(*child_instance)))
+                    }
+                    _ => None,
+                };
+                let Some((node, name, child_inst)) = live else {
+                    return;
+                };
+                let lang = self.instances[&instance].lang;
+                let scope = self.eval_scope_for(vm, instance, frag_id);
+                let mut topics = Vec::new();
+                let mut val_props = BTreeMap::new();
+                let mut host_props = Vec::new();
+                for p in &props {
+                    match p {
+                        PropSpec::Static { name: k, value: v } => {
+                            if let Ok(sv) = string::from_str(&mut vm.rt, v) {
+                                val_props.insert(k.clone(), sv);
+                            }
+                            host_props.push((k.clone(), HostValue::Str(v.clone())));
+                        }
+                        PropSpec::Dynamic { name: k, expr } => {
+                            topics.extend(self.topics_for_expr(vm, instance, scope, &expr.source));
+                            if let Ok(v) = eval_expression(vm, lang, &expr.source, scope) {
+                                val_props.insert(k.clone(), v);
+                                host_props.push((k.clone(), value_to_host_value(vm, v)));
+                            }
+                        }
+                        PropSpec::Event { event, handler } => {
+                            if let Ok(v) = eval_expression(vm, lang, &handler.source, scope) {
+                                val_props.insert(format!("on_{event}"), v);
+                            }
+                        }
+                    }
+                }
+                self.bus.borrow_mut().set_topics(sub, topics);
+                if let Some(child_id) = child_inst {
+                    self.patch_child_component_props(vm, child_id, &val_props, host);
+                } else {
+                    let refs: Vec<(&str, HostValue)> =
+                        host_props.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+                    host.patch_host_component(node, &name, &refs);
+                }
+            }
+
+            ControlBlock::Split { .. } | ControlBlock::Slot { .. } => {}
+        }
+    }
+
+    pub(crate) fn refresh_fragment(
+        &mut self,
+        vm: &mut VmThread,
+        frag_id: usize,
+        host: &mut dyn UiHost,
+    ) {
+        let Some((instance, nslots, nblocks)) = self.fragments.get(frag_id).and_then(|opt| {
+            opt.as_ref()
+                .map(|f| (f.instance, f.template.slots.len(), f.template.blocks.len()))
+        }) else {
+            return;
+        };
+        for s in 0..nslots {
+            self.update_slot(vm, instance, frag_id, s, host);
+        }
+        for b in 0..nblocks {
+            self.update_block(vm, instance, frag_id, b, host);
+        }
+    }
+
+    fn patch_child_component_props(
+        &mut self,
+        vm: &mut VmThread,
+        child_id: InstanceId,
+        props: &BTreeMap<String, Value>,
+        host: &mut dyn UiHost,
+    ) {
+        let Some(inst) = self.instances.get(&child_id) else {
+            return;
+        };
+        if inst.react_state.is_some() {
+            self.update_react_props(vm, child_id, props, host);
+            return;
+        }
+        let globals = Self::get_root(vm, inst.globals_root);
+        let mut changed_names = Vec::new();
+        if let Some(gdict) = Gc::<Dict>::exact(globals) {
+            for (k, &v) in props {
+                if let Ok(key) = string::from_str(&mut vm.rt, k) {
+                    let _ = dict::setitem(&mut vm.rt, gdict, key, v);
+                    changed_names.push((k.clone(), v));
+                }
+            }
+        }
+        let mut bus = self.bus.borrow_mut();
+        for (name, val) in changed_names {
+            bus.publish_var(child_id.0, &name, Some(val));
+        }
+    }
+
+    pub(crate) fn report_instance_error(
+        &self,
+        instance: InstanceId,
+        host: &mut dyn UiHost,
+        line: Option<u32>,
+        message: String,
+    ) {
+        let (file, parent) = self.instances.get(&instance).map_or_else(
+            || ("<unknown>".to_owned(), HostNode(0)),
+            |i| (i.path.clone(), i.parent),
+        );
+        host.report_error(
+            parent,
+            &ErrorDiagnostic {
+                file,
+                line,
+                col: None,
+                message,
+            },
+        );
+    }
+}
+
+// ── Script execution & expression helpers ────────────────────────────────────────
+
+static SHORTCUT_DECORATOR_DEF: MethodDef =
+    MethodDef::method("shortcut", NativeFn::Keywords(shortcut_decorator_factory));
+static EFFECT_DECORATOR_DEF: MethodDef =
+    MethodDef::method("effect", NativeFn::Keywords(effect_decorator));
+
+fn shortcut_decorator_factory(
+    rt: &mut Rt,
+    shortcuts_list: Value,
+    args: &[Value],
+    names: Value,
+) -> PyResult<Value> {
+    let chord = args.first().copied().unwrap_or(Value::NONE);
+    let label = args.get(1).copied().unwrap_or(Value::NONE);
+    let category = args.get(2).copied().unwrap_or(Value::NONE);
+    let mut when = Value::NONE;
+    if let Some(knames) = objects::tuple::Tuple::exact_slice(names) {
+        let pos_count = args.len().saturating_sub(knames.len());
+        for (i, &kname) in knames.iter().enumerate() {
+            if let Some(s) = Gc::<Str>::exact(kname)
+                && s.to_string() == "when"
+            {
+                when = args[pos_count + i];
+            }
+        }
+    }
+    let state = objects::tuple::from_slice(rt, &[shortcuts_list, chord, label, category, when])?;
+    descr::new_native_function(rt, &SHORTCUT_APPLY_DEF, state)
+}
+
+static SHORTCUT_APPLY_DEF: MethodDef =
+    MethodDef::method("_shortcut_apply", NativeFn::Keywords(shortcut_apply));
+
+fn shortcut_apply(rt: &mut Rt, state: Value, args: &[Value], _names: Value) -> PyResult<Value> {
+    let func = args.first().copied().unwrap_or(Value::NONE);
+    if let Some(parts) = objects::tuple::Tuple::exact_slice(state)
+        && parts.len() == 5
+        && let Some(list_gc) = Gc::<List>::exact(parts[0])
+    {
+        let entry =
+            objects::tuple::from_slice(rt, &[parts[1], parts[2], parts[3], parts[4], func])?;
+        list::append(rt, list_gc, entry)?;
+    }
+    Ok(func)
+}
+
+fn effect_decorator(_rt: &mut Rt, _self: Value, args: &[Value], _names: Value) -> PyResult<Value> {
+    Ok(args.first().copied().unwrap_or(Value::NONE))
+}
+
+fn install_sui_script_helpers(
+    vm: &mut VmThread,
+    gdict: Gc<Dict>,
+    shortcuts_list: Value,
+    props: &BTreeMap<String, Value>,
+) -> PyResult<()> {
+    let shortcut_fn =
+        descr::new_native_function(&mut vm.rt, &SHORTCUT_DECORATOR_DEF, shortcuts_list)?;
+    let k = intern::intern_static(&mut vm.rt, "shortcut")?;
+    dict::setitem(&mut vm.rt, gdict, k, shortcut_fn)?;
+
+    let effect_fn = descr::new_native_function(&mut vm.rt, &EFFECT_DECORATOR_DEF, Value::NONE)?;
+    let ek = intern::intern_static(&mut vm.rt, "effect")?;
+    dict::setitem(&mut vm.rt, gdict, ek, effect_fn)?;
+
+    let props_dict = dict::new(&mut vm.rt)?;
+    let pd = Gc::<Dict>::exact(props_dict).expect("dict");
+    for (name, &val) in props {
+        let key = string::from_str(&mut vm.rt, name)?;
+        dict::setitem(&mut vm.rt, pd, key, val)?;
+        dict::setitem(&mut vm.rt, gdict, key, val)?;
+    }
+    let pk = intern::intern_static(&mut vm.rt, "props")?;
+    dict::setitem(&mut vm.rt, gdict, pk, props_dict)?;
+    Ok(())
+}
+
+pub(crate) fn exec_component_script(
+    vm: &mut VmThread,
+    path: &str,
+    lang: ScriptLang,
+    script_source: &str,
+    globals: Value,
+) -> Result<(), String> {
+    match lang {
+        ScriptLang::Python => {
+            let unit = source::compile_text_mode(
+                vm,
+                script_source,
+                path,
+                &compiler::Options {
+                    ui_pubsub: true,
+                    ..compiler::Options::default()
+                },
+                Mode::Module,
+            )
+            .map_err(|_| take_vm_error(vm))?;
+            let code = vm.load_code(&unit).map_err(|_| take_vm_error(vm))?;
+            let builtins = vm.builtins();
+            let func = function::new(vm, code, globals, builtins).map_err(|_| take_vm_error(vm))?;
+            call::run_with_locals(vm, func, globals).map_err(|_| take_vm_error(vm))?;
+            Ok(())
+        }
+        ScriptLang::TypeScript => {
+            vm::js_runtime::ensure_installed(vm).map_err(|_| take_vm_error(vm))?;
+            let jsx = ts::JsxOptions::default();
+            let unit = ts::compile_script(script_source, path, &jsx)
+                .map_err(|e| format!("{path}: TypeScript compile error: {}", e.message))?;
+            let code = vm.load_code(&unit).map_err(|_| take_vm_error(vm))?;
+            let builtins = vm::js_runtime::builtins_dict(vm).map_err(|_| take_vm_error(vm))?;
+            let func = function::new(vm, code, globals, builtins).map_err(|_| take_vm_error(vm))?;
+            call::run_with_locals(vm, func, globals).map_err(|_| take_vm_error(vm))?;
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn eval_expression(
+    vm: &mut VmThread,
+    lang: ScriptLang,
+    expr: &str,
+    globals: Value,
+) -> Result<Value, String> {
+    match lang {
+        ScriptLang::Python => {
+            let unit = source::compile_text_mode(
+                vm,
+                expr,
+                "<sui-expr>",
+                &compiler::Options::default(),
+                Mode::Expression,
+            )
+            .map_err(|_| take_vm_error(vm))?;
+            let code = vm.load_code(&unit).map_err(|_| take_vm_error(vm))?;
+            let builtins = vm.builtins();
+            let func = function::new(vm, code, globals, builtins).map_err(|_| take_vm_error(vm))?;
+            call::run_with_locals(vm, func, globals).map_err(|_| take_vm_error(vm))
+        }
+        ScriptLang::TypeScript => {
+            vm::js_runtime::ensure_installed(vm).map_err(|_| take_vm_error(vm))?;
+            let wrapped = format!("({expr})");
+            let jsx = ts::JsxOptions::default();
+            let unit = ts::compile_script(&wrapped, "<sui-ts-expr>", &jsx)
+                .map_err(|e| format!("TS expr error: {}", e.message))?;
+            let code = vm.load_code(&unit).map_err(|_| take_vm_error(vm))?;
+            let builtins = vm::js_runtime::builtins_dict(vm).map_err(|_| take_vm_error(vm))?;
+            let func = function::new(vm, code, globals, builtins).map_err(|_| take_vm_error(vm))?;
+            call::run_with_locals(vm, func, globals).map_err(|_| take_vm_error(vm))
+        }
+    }
+}
+
+fn assign_bind_target(
+    vm: &mut VmThread,
+    lang: ScriptLang,
+    target: &str,
+    val: Value,
+    scope: Value,
+) -> Result<(), String> {
+    let trimmed = target.trim();
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && let Some(gdict) = Gc::<Dict>::exact(scope)
+    {
+        let key = string::from_str(&mut vm.rt, trimmed).map_err(|_| take_vm_error(vm))?;
+        dict::setitem(&mut vm.rt, gdict, key, val).map_err(|_| take_vm_error(vm))?;
+        return Ok(());
+    }
+    if let Some(gdict) = Gc::<Dict>::exact(scope) {
+        let tmp = intern::intern_static(&mut vm.rt, "__sui_bind_val__")
+            .map_err(|_| take_vm_error(vm))?;
+        dict::setitem(&mut vm.rt, gdict, tmp, val).map_err(|_| take_vm_error(vm))?;
+        let stmt = format!("{trimmed} = __sui_bind_val__");
+        exec_component_script(vm, "<bind>", lang, &stmt, scope)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn invoke_callable(
+    vm: &mut VmThread,
+    func: Value,
+    args: &[Value],
+) -> Result<Value, String> {
+    objects::call::call(&mut vm.rt, func, args, Value::NONE).map_err(|_| take_vm_error(vm))
+}
+
+pub(crate) fn invoke_callable_flex(
+    vm: &mut VmThread,
+    func: Value,
+    args: &[Value],
+) -> Result<Value, String> {
+    if !args.is_empty() {
+        match objects::call::call(&mut vm.rt, func, args, Value::NONE) {
+            Ok(v) => return Ok(v),
+            Err(_) if vm.rt.catch(objects::Exc::TypeError) => {
+                return objects::call::call(&mut vm.rt, func, &[], Value::NONE)
+                    .map_err(|_| take_vm_error(vm));
+            }
+            Err(_) => return Err(take_vm_error(vm)),
+        }
+    }
+    objects::call::call(&mut vm.rt, func, &[], Value::NONE).map_err(|_| take_vm_error(vm))
+}
+
+pub(crate) fn is_callable(vm: &VmThread, val: Value) -> bool {
+    if val.is_func() {
+        return true;
+    }
+    if val.is_none()
+        || val.is_undefined()
+        || val.is_int()
+        || val.is_float()
+        || val.is_bool()
+        || val.is_str()
+    {
+        return false;
+    }
+    vm.rt.type_of(val).slot(objects::Slot::Call).is_some()
+}
+
+pub(crate) fn is_truthy(vm: &mut VmThread, val: Value) -> bool {
+    if val.is_bool() {
+        return val.as_bool();
+    }
+    if val.is_none() || val.is_undefined() {
+        return false;
+    }
+    if val.is_int() {
+        return val.as_int() != 0;
+    }
+    number::truthy(&mut vm.rt, val).unwrap_or(false)
+}
+
+pub(crate) fn value_to_plain_string(vm: &mut VmThread, val: Value) -> String {
+    if let Some(s) = Gc::<Str>::exact(val) {
+        return s.to_string();
+    }
+    if val.is_int() {
+        return val.as_int().to_string();
+    }
+    if val.is_bool() {
+        return if val.as_bool() { "True" } else { "False" }.to_owned();
+    }
+    if val.is_none() {
+        return "None".to_owned();
+    }
+    if val.is_undefined() {
+        return String::new();
+    }
+    if let Ok(s) = repr::str_value(&mut vm.rt, val)
+        && let Some(str_gc) = Gc::<Str>::exact(s)
+    {
+        return str_gc.to_string();
+    }
+    format!("{val:?}")
+}
+
+fn format_display_value(vm: &mut VmThread, val: Value, spec: Option<&str>) -> String {
+    if let Some(spec_str) = spec
+        && let Ok(spec_val) = string::from_str(&mut vm.rt, spec_str)
+        && let Ok(formatted) = obj_format::format(&mut vm.rt, val, spec_val)
+        && let Some(s) = Gc::<Str>::exact(formatted)
+    {
+        return s.to_string();
+    }
+    value_to_plain_string(vm, val)
+}
+
+pub(crate) fn value_to_host_value(vm: &mut VmThread, val: Value) -> HostValue {
+    if val.is_none() || val.is_undefined() {
+        return HostValue::Null;
+    }
+    if val.is_bool() {
+        return HostValue::Bool(val.as_bool());
+    }
+    if val.is_int() {
+        return HostValue::Int(val.as_int());
+    }
+    if val.is_float() {
+        return HostValue::Float(val.as_f64());
+    }
+    if let Some(s) = Gc::<Str>::exact(val) {
+        return HostValue::Str(s.to_string());
+    }
+    if let Some(list_gc) = Gc::<List>::exact(val) {
+        let mut items = Vec::with_capacity(list::len(list_gc));
+        for i in 0..list::len(list_gc) {
+            if let Some(item) = list::item_at(list_gc, i) {
+                items.push(value_to_host_value(vm, item));
+            }
+        }
+        return HostValue::List(items);
+    }
+    if let Some(dict_gc) = Gc::<Dict>::exact(val) {
+        let mut map = BTreeMap::new();
+        let mut cursor = 0;
+        while let Some((k, v)) = dict::next_item(dict_gc, &mut cursor) {
+            map.insert(value_to_plain_string(vm, k), value_to_host_value(vm, v));
+        }
+        return HostValue::Map(map);
+    }
+    HostValue::Str(value_to_plain_string(vm, val))
+}
+
+pub(crate) fn host_value_to_value(vm: &mut VmThread, hv: &HostValue) -> Value {
+    match hv {
+        HostValue::Null => Value::NONE,
+        HostValue::Bool(b) => Value::from_bool(*b),
+        HostValue::Int(n) => Value::int(*n).unwrap_or(Value::NONE),
+        HostValue::Float(f) => Value::from_f64(*f),
+        HostValue::Str(s) => string::from_str(&mut vm.rt, s).unwrap_or(Value::NONE),
+        HostValue::Node(n) => Value::int(n.0 as i64).unwrap_or(Value::NONE),
+        HostValue::Handler(h) => Value::int(h.0 as i64).unwrap_or(Value::NONE),
+        HostValue::List(items) => {
+            let vals: Vec<Value> = items.iter().map(|i| host_value_to_value(vm, i)).collect();
+            list::from_slice(&mut vm.rt, &vals).unwrap_or(Value::NONE)
+        }
+        HostValue::Map(map) => {
+            let d = dict::new(&mut vm.rt).unwrap_or(Value::NONE);
+            if let Some(dg) = Gc::<Dict>::exact(d) {
+                for (k, v) in map {
+                    if let Ok(ks) = string::from_str(&mut vm.rt, k) {
+                        let vv = host_value_to_value(vm, v);
+                        let _ = dict::setitem(&mut vm.rt, dg, ks, vv);
+                    }
+                }
+            }
+            d
+        }
+    }
+}
+
+fn value_to_f64(val: Value) -> Option<f64> {
+    if val.is_int() {
+        Some(val.as_int() as f64)
+    } else if val.is_float() {
+        Some(val.as_f64())
+    } else {
+        None
+    }
+}
+
+fn value_to_usize(val: Value) -> Option<usize> {
+    if val.is_int() && val.as_int() >= 0 {
+        Some(val.as_int() as usize)
+    } else {
+        None
+    }
+}
+
+fn extract_dict_number(vm: &mut VmThread, val: Value, key_name: &str) -> Option<f64> {
+    let d = Gc::<Dict>::exact(val)?;
+    let k = string::from_str(&mut vm.rt, key_name).ok()?;
+    let v = dict::lookup(&mut vm.rt, d, k).ok()??;
+    value_to_f64(v)
+}
+
+fn collect_iterable(vm: &mut VmThread, val: Value) -> Vec<Value> {
+    if let Some(list_gc) = Gc::<List>::exact(val) {
+        let len = list::len(list_gc);
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            if let Some(item) = list::item_at(list_gc, i) {
+                out.push(item);
+            }
+        }
+        return out;
+    }
+    if let Some(slice) = objects::tuple::Tuple::exact_slice(val) {
+        return slice.to_vec();
+    }
+    let Ok(iter) = container::iter(&mut vm.rt, val) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    while let Ok(Some(item)) = container::next(&mut vm.rt, iter) {
+        out.push(item);
+    }
+    out
+}
+
+fn make_row_scope(
+    vm: &mut VmThread,
+    base_globals: Value,
+    item_var: &str,
+    item_val: Value,
+    index_var: Option<&str>,
+    idx: usize,
+) -> Value {
+    let row = dict::new(&mut vm.rt).expect("row dict");
+    let rdict = Gc::<Dict>::exact(row).expect("dict");
+    if let Some(base) = Gc::<Dict>::exact(base_globals) {
+        let mut cursor = 0;
+        while let Some((k, v)) = dict::next_item(base, &mut cursor) {
+            let _ = dict::setitem(&mut vm.rt, rdict, k, v);
+        }
+    }
+    if let Ok(k) = string::from_str(&mut vm.rt, item_var) {
+        let _ = dict::setitem(&mut vm.rt, rdict, k, item_val);
+    }
+    if let Some(ivar) = index_var
+        && let Ok(k) = string::from_str(&mut vm.rt, ivar)
+    {
+        let _ = dict::setitem(
+            &mut vm.rt,
+            rdict,
+            k,
+            Value::int(idx as i64).unwrap_or(Value::NONE),
+        );
+    }
+    row
+}
+
+pub(crate) fn take_vm_error(vm: &mut VmThread) -> String {
+    let exc = vm.rt.take_exception();
+    vm::traceback::format_exception(vm, exc)
+}

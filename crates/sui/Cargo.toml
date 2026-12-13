@@ -1,0 +1,22 @@
+[package]
+name = "sui"
+description = "Host-agnostic .sui single-file component compiler, native reconciler, UiHost trait, and built-in React .tsx runtime over x2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+abi.workspace = true
+compiler.workspace = true
+fast-hash.workspace = true
+frontend.workspace = true
+gc.workspace = true
+objects.workspace = true
+ts.workspace = true
+vm.workspace = true
+
+[dev-dependencies]
+builtins.workspace = true
+
+[lints]
+workspace = true

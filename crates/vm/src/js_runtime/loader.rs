@@ -55,18 +55,27 @@ pub(crate) fn import(vm: &mut VmThread, specifier: &str, from: &str, with_type: 
         Ok(Target::Standard(resolved)) => resolved,
         Ok(Target::Loaded(value)) => return Ok(value),
         Ok(Target::Id(_)) => unreachable!("not a resolution-only request"),
-        Err(failure @ Failure::PackageNotFound(_)) if is_python_name(specifier) => {
-            return import_python_fallback(vm, specifier, from, &failure);
+        Err(failure @ Failure::PackageNotFound(_)) => {
+            if let Some(ns) = super::load_registered_module(vm, specifier)? {
+                return Ok(ns);
+            }
+            if is_python_name(specifier) {
+                return import_python_fallback(vm, specifier, from, &failure);
+            }
+            return Err(resolve_error(vm, specifier, from, ErrorKind::Import, &failure));
         }
         Err(failure) => return Err(resolve_error(vm, specifier, from, ErrorKind::Import, &failure)),
     };
     match resolved {
         Resolved::Builtin(builtin) => {
-            let Some(library_name) = resolve::library_specifier(builtin) else {
-                return Err(resolve_error(vm, specifier, from, ErrorKind::Import, &Failure::UnknownBuiltin));
-            };
-            let module = library::load(vm, library_name)?;
-            modules::exported(&mut vm.rt, module)
+            if let Some(library_name) = resolve::library_specifier(builtin) {
+                let module = library::load(vm, library_name)?;
+                return modules::exported(&mut vm.rt, module);
+            }
+            if let Some(ns) = super::load_registered_module(vm, builtin)? {
+                return Ok(ns);
+            }
+            Err(resolve_error(vm, specifier, from, ErrorKind::Import, &Failure::UnknownBuiltin))
         }
         Resolved::Internal(internal) => {
             let module = library::load(vm, &internal)?;
@@ -221,6 +230,19 @@ fn load_file(vm: &mut VmThread, path: &str, with_type: Option<&str>) -> PyResult
             let module = load_path(vm, Path::new(path))?;
             modules::exported(&mut vm.rt, module)
         }
+        Loader::Sui => {
+            let Some(hook) = super::sui_loader() else {
+                return Err(super::type_error(&mut vm.rt, format_args!("No .sui loader registered for \"{path}\"")));
+            };
+            let env_val = hook(vm, Path::new(path))?;
+            let env = Gc::<Dict>::exact(env_val).expect("sui loader dict");
+            let mut keys = Vec::new();
+            let mut cursor = 0;
+            while let Some((k, _)) = dict::next_item(env, &mut cursor) {
+                keys.push(k);
+            }
+            modules::synthetic(&mut vm.rt, env, path, &keys)
+        }
         // Bun refuses this; x2 loads the addon through `require` and makes its exports the
         // default export.
         Loader::Napi => {
@@ -263,6 +285,8 @@ pub(crate) enum Loader {
     File,
     /// `napi`: a Node-API addon.
     Napi,
+    /// `.sui`: an x2 Single-File UI Component.
+    Sui,
 }
 
 impl Loader {
@@ -277,6 +301,7 @@ impl Loader {
             "file" => Self::File,
             "napi" => Self::Napi,
             "python" => Self::Python,
+            "sui" => Self::Sui,
             _ => return None,
         })
     }
@@ -297,6 +322,7 @@ impl Loader {
             ".txt" => Self::Text,
             ".node" => Self::Napi,
             ".py" => Self::Python,
+            ".sui" => Self::Sui,
             _ => return None,
         })
     }
@@ -312,6 +338,7 @@ impl Loader {
             Self::Text => "text",
             Self::File => "file",
             Self::Napi => "napi",
+            Self::Sui => "sui",
         }
     }
 }
@@ -472,7 +499,7 @@ pub(crate) fn data_value(vm: &mut VmThread, path: &str, loader: Loader) -> PyRes
             let source = new_str(&mut vm.rt, text)?;
             objects::call::call(&mut vm.rt, loads, &[source], Value::NONE)
         }
-        Loader::Code | Loader::Python | Loader::Napi | Loader::File => unreachable!("not a data loader"),
+        Loader::Code | Loader::Python | Loader::Napi | Loader::File | Loader::Sui => unreachable!("not a data loader"),
     }
 }
 
@@ -656,7 +683,7 @@ pub(super) fn native_load_data(rt: &mut Rt, _: Value, args: &[Value]) -> PyResul
             }
         }
         Loader::Text | Loader::File => data_module(vm, &filename, loader),
-        Loader::Code | Loader::Python | Loader::Napi => Err(super::type_error(&mut vm.rt, "loadData() needs a data loader")),
+        Loader::Code | Loader::Python | Loader::Napi | Loader::Sui => Err(super::type_error(&mut vm.rt, "loadData() needs a data loader")),
     }
 }
 

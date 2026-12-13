@@ -211,7 +211,53 @@ fn main() -> ExitCode {
     if args.first().is_some_and(|first| is_wasm_file(first)) {
         return run_wasm(&args);
     }
+    if let Some(ui_path) = detect_ui_ssr_target(&args) {
+        return run_ui_ssr(&ui_path);
+    }
     run_program(program::parse_command_line(&args, &|name| env::var(name).ok()), &raw)
+}
+
+/// Detects `x2 FILE.sui [--ssr]`, `x2 --ssr FILE.sui`, `x2 FILE.tsx --ssr`, or `x2 --ssr FILE.tsx`.
+fn detect_ui_ssr_target(args: &[String]) -> Option<String> {
+    let has_ssr = args.iter().any(|a| a == "--ssr");
+    let file = args.iter().find(|a| !a.starts_with('-'))?;
+    let ext = Path::new(file)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    if ext == "sui" || (has_ssr && matches!(ext.as_str(), "tsx" | "jsx")) {
+        Some(file.clone())
+    } else {
+        None
+    }
+}
+
+/// Renders a `.sui`, `.tsx`, or `.jsx` component to HTML via `HtmlHost` (`--ssr`).
+fn run_ui_ssr(path: &str) -> ExitCode {
+    let mut interp = match Interpreter::new(vm::Config::default()) {
+        Ok(interp) => interp,
+        Err(error) => {
+            eprintln!("x2: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let vm = interp.main_context_mut();
+    let options = builtins::InstallOptions::default();
+    if builtins::install_with_options(vm, &options).is_err() || sui::install(vm).is_err() {
+        let exc = vm.rt.take_exception();
+        eprint!("{}", vm::traceback::format_exception(vm, exc));
+        return ExitCode::FAILURE;
+    }
+    match sui::render_file_ssr(vm, Path::new(path)) {
+        Ok(html) => {
+            println!("{html}");
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("x2: {message}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Whether the command-line argument `arg` names a WebAssembly module (`FILE.wasm`).
@@ -382,6 +428,11 @@ fn run_program(command: Result<program::Command, program::CliError>, raw: &[OsSt
     capi::pyos::set_os_hooks(&CAPI_OS_HOOKS);
     napi::install();
     jit::install(vm);
+    if sui::install(vm).is_err() {
+        let exception = vm.rt.take_exception();
+        eprint!("{}", vm::traceback::format_exception(vm, exception));
+        return ExitCode::FAILURE;
+    }
     if builtins::sys::refresh_builtin_module_names(vm).is_err() {
         let exception = vm.rt.take_exception();
         eprint!("{}", vm::traceback::format_exception(vm, exception));
@@ -389,6 +440,7 @@ fn run_program(command: Result<program::Command, program::CliError>, raw: &[OsSt
     }
     vm::interpreters::set_new_interpreter_hook(|vm| {
         jit::install(vm);
+        let _ = sui::install(vm);
     });
     // The remote-debugging channel (ADR 0122): `sys.remote_exec` and `_remote_debugging`.
     builtins::stdlib::remote_debugging::start_listener(vm);

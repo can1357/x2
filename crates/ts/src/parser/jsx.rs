@@ -168,6 +168,17 @@ impl<'a> JsxState<'a> {
             ObjectProp::KeyValue { value, .. } => Some(value),
             _ => None,
         });
+        if key.is_some() {
+            props.retain(|prop| {
+                !matches!(
+                    prop,
+                    ObjectProp::KeyValue {
+                        key: PropKey::Str("key"),
+                        ..
+                    }
+                )
+            });
+        }
         // `{...{a: 1}}` alone passes the literal's properties.
         while matches!(props.as_slice(), [ObjectProp::Spread(Expr::Object(..), _)]) {
             if let Some(ObjectProp::Spread(Expr::Object(inner, _), _)) = props.pop() {
@@ -466,6 +477,9 @@ impl<'a> Parser<'a> {
             if member.contains('-') {
                 return Err(CompileError::at("Unexpected \"-\"", member_span));
             }
+            if member.contains(':') {
+                return Err(CompileError::at("Unexpected \":\"", member_span));
+            }
             name.push('.');
             name.push_str(member);
             tag = Expr::Member {
@@ -528,6 +542,15 @@ impl<'a> Parser<'a> {
                         element.props.push(ObjectProp::Spread(value, span));
                     } else {
                         let prop = self.parse_jsx_shorthand_prop()?;
+                        if matches!(
+                            prop,
+                            ObjectProp::KeyValue {
+                                key: PropKey::Str("key"),
+                                ..
+                            }
+                        ) {
+                            element.key = Some(element.props.len());
+                        }
                         element.props.push(prop);
                     }
                     self.expect(&TokenKind::RBrace)?;
@@ -853,6 +876,7 @@ mod tests {
         assert_eq!(js("<p>&#;</p>"), "Invalid JSX entity escape: #");
         assert_eq!(js("<p>&#1114112;</p>"), "JSX entity escape is too big: #1114112");
         assert_eq!(js("<a.b-c/>"), "Unexpected \"-\"");
+        assert_eq!(js("<a.b:c/>"), "Unexpected \":\"");
         assert_eq!(js("<a b=<c/> />"), "Expected \"{\" but found \"<\"");
         assert_eq!(js("const a = <p>\n"), "Unexpected end of file");
         assert_eq!(
@@ -860,5 +884,86 @@ mod tests {
             "Invalid JSX escape - use XML entity codes quotes or pass a JavaScript string instead"
         );
         assert!(js("<p a={}></p>").contains('}'));
+        assert_eq!(
+            js("<div x2: />"),
+            "Expected identifier after \"x2:\" in namespaced JSX name"
+        );
+        assert!(error("<div>{<Foo<Bar}</div>", Dialect::TypeScript).contains('>'));
+    }
+
+    #[test]
+    fn x2_namespaced_attrs_and_elements() {
+        assert_eq!(
+            prod(r#"<div x2:flip={{ms: 200}} x2:exit="fade" x2:drag x2:retain="alive" x2:preserve-focus />"#),
+            r#".jsx("div", {"x2:flip": {"ms": 200}, "x2:exit": "fade", "x2:drag": true, "x2:retain": "alive", "x2:preserve-focus": true})"#
+        );
+        assert_eq!(
+            dev(r#"<div x2:flip={{ms: 200}} x2:exit="fade" x2:drag x2:retain="alive" />"#),
+            r#".jsxDEV("div", {"x2:flip": {"ms": 200}, "x2:exit": "fade", "x2:drag": true, "x2:retain": "alive"}, undefined, false, undefined, this)"#
+        );
+        let classic = JsxOptions {
+            runtime: JsxRuntime::Classic,
+            ..JsxOptions::default()
+        };
+        assert_eq!(
+            lower_in(
+                r#"<div x2:flip={{ms: 200}} x2:exit="fade" x2:drag x2:retain="alive" />"#,
+                Dialect::TypeScript,
+                &classic,
+            )
+            .1,
+            r#"React.createElement("div", {"x2:flip": {"ms": 200}, "x2:exit": "fade", "x2:drag": true, "x2:retain": "alive"})"#
+        );
+        assert_eq!(
+            prod(r#"<svg:svg><svg:path d="M0 0" /></svg:svg>"#),
+            r#".jsx("svg:svg", {"children": .jsx("svg:path", {"d": "M0 0"})})"#
+        );
+        assert_eq!(
+            prod("<Ctx.Provider value={1}><kit.Button disabled /></Ctx.Provider>"),
+            r#".jsx(Ctx.Provider, {"value": 1, "children": .jsx(kit.Button, {"disabled": true})})"#
+        );
+    }
+
+    #[test]
+    fn key_edge_cases_and_entities() {
+        assert_eq!(
+            prod(r#"<div key="a" key="b" id="x" />"#),
+            r#".jsx("div", {"id": "x"}, "b")"#
+        );
+        assert_eq!(
+            prod(r#"<div {key} id="x" />"#),
+            r#".jsx("div", {"id": "x"}, key)"#
+        );
+        assert_eq!(
+            prod("<div {...p} {key} />"),
+            r#".createElement("div", {...p, "key": key})"#
+        );
+        assert_eq!(
+            prod("<p>&#123 &amp; &mdash; &#x1F600;</p>"),
+            ".jsx(\"p\", {\"children\": \"&#123 & \u{2014} \u{1f600}\"})"
+        );
+    }
+
+    #[test]
+    fn control_heads_and_tsx_disambiguation() {
+        let arena = ParseArena::new();
+        let tsx = |source: &str| {
+            let _ = parse_with_jsx(source, &arena, Mode::Module, Dialect::TypeScript, Some(&JsxOptions::default()))
+                .unwrap_or_else(|err| panic!("{source:?}: {err}"));
+        };
+        tsx("if (cond) <div />;");
+        tsx("while (cond) <div />;");
+        tsx("for (const x of xs) <div key={x} />;");
+        tsx("const a = <T,>(x: T) => <div />;");
+        tsx("const b = <T extends Foo>(x: T) => <div />;");
+        tsx("const c = <const T extends readonly string[]>(xs: T) => <span>{xs.length}</span>;");
+        tsx("const d = async <T,>(x: T): Promise<T> => x;");
+        tsx("const e = <T = number>(x: T) => <div />;");
+        tsx("const f = <List<{ id: number }> items={xs} />;");
+        tsx("const g = <Ctx.Provider<string> value=\"ok\" />;");
+        tsx("const h = <div /> as JSX.Element;");
+        tsx("const i = useState<number>(0); const j = useRef<HTMLDivElement | null>(null);");
+        // Member calls named like keywords still divide after `)`.
+        tsx("const k = obj.if(1) / 2;");
     }
 }

@@ -332,7 +332,11 @@ const BUN_ALIASES: &[Alias] = &[
 ];
 
 /// x2's own public builtins, separate from Bun's compatibility lists.
-const X2_ALIASES: &[Alias] = &[alias("x2:jit", "x2:jit"), alias("x2:code", "x2:code")];
+const X2_ALIASES: &[Alias] = &[
+    alias("x2:jit", "x2:jit"),
+    alias("x2:code", "x2:code"),
+    alias("x2:ui", "x2:ui"),
+];
 
 /// `bun test`'s additions (`BUN_TEST_EXTRA_ALIAS_KVS`), active while the runner says so
 /// ([`super::bun_test_native::bun_test_aliases`]).

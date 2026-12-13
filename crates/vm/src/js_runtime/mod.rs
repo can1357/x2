@@ -420,6 +420,43 @@ pub fn register_ts_loader(hook: TsLoaderHook) {
     let _ = TS_LOADER.set(hook);
 }
 
+/// Loads a `.sui` Single-File Component for JS/TS `import` statements, returning a dict of
+/// exports (`default`, `Component`, `path`).
+pub type SuiLoaderHook = fn(&mut VmThread, &Path) -> PyResult<Value>;
+
+/// The registered `.sui` JS module loader ([`register_sui_loader`]).
+static SUI_LOADER: OnceLock<SuiLoaderHook> = OnceLock::new();
+
+/// Connects the `sui` crate's `.sui` file loader to JS/TS `import`. The first registration wins.
+pub fn register_sui_loader(hook: SuiLoaderHook) {
+    let _ = SUI_LOADER.set(hook);
+}
+
+/// Returns the registered `.sui` JS module loader, if any.
+pub(crate) fn sui_loader() -> Option<SuiLoaderHook> {
+    SUI_LOADER.get().copied()
+}
+
+/// Loads a native module registered via [`register_internal`] and wraps its dict in a synthetic
+/// ES module namespace (cached per interpreter). Returns `Ok(None)` if `specifier` is not registered.
+pub(crate) fn load_registered_module(vm: &mut VmThread, specifier: &str) -> PyResult<Option<Value>> {
+    let Some(init) = vm.interpreter().js_internal_modules.get(specifier).copied() else {
+        return Ok(None);
+    };
+    let key = new_str(&mut vm.rt, specifier)?;
+    let env_val = load_registered_internal(vm, key, init)?;
+    let Some(env) = Gc::<Dict>::exact(env_val) else {
+        return Ok(Some(env_val));
+    };
+    let mut keys = Vec::new();
+    let mut cursor = 0;
+    while let Some((k, _)) = dict::next_item(env, &mut cursor) {
+        keys.push(k);
+    }
+    let ns = modules::synthetic(&mut vm.rt, env, specifier, &keys)?;
+    Ok(Some(ns))
+}
+
 /// The namespaces built by registered `internal:` initializers in this interpreter.
 static INTERNAL_NAMESPACES: StateKey = StateKey::new("js.internal_namespaces");
 

@@ -37,7 +37,12 @@ pub fn store(cx: &mut Compiler<'_>, target: ExprId, value: ExprDesc) {
     let ast = cx.ast;
     let location = cx.set_location(ast.span(target));
     match ast[target] {
-        Expr::Name { id, .. } => cx.store_name(id, value),
+        Expr::Name { id, .. } => {
+            cx.store_name(id, value);
+            if cx.ui_pubsub() {
+                cx.emit_ui_pub_name_write(id);
+            }
+        }
         Expr::Attribute {
             value: object,
             attr,
@@ -47,17 +52,23 @@ pub fn store(cx: &mut Compiler<'_>, target: ExprId, value: ExprDesc) {
             let object_value = expr::expr(cx, object);
             cx.store_attr(object_value, attr, value);
             cx.note_attribute_store(object, attr);
+            if cx.ui_pubsub() {
+                cx.emit_ui_pub_expr_mutation(object);
+            }
         }
         Expr::Subscript {
-            value: object,
+            value: object_expr,
             slice,
             ..
         } => {
             let value = cx.pin(value);
-            let object = expr::expr(cx, object);
+            let object = expr::expr(cx, object_expr);
             let object = cx.pin(object);
             let key = expr::expr(cx, slice);
             cx.store_item(object, key, value);
+            if cx.ui_pubsub() {
+                cx.emit_ui_pub_expr_mutation(object_expr);
+            }
         }
         Expr::Tuple { elts, .. } | Expr::List { elts, .. } => unpack_store(cx, target, elts, value),
         Expr::Starred { .. } => {
@@ -491,13 +502,16 @@ fn augmented(cx: &mut Compiler<'_>, target: ExprId, op: Operator, rhs: ExprId) {
             let right = expr::expr(cx, rhs);
             let value = cx.inplace(op, left, right);
             cx.store_name(id, value);
+            if cx.ui_pubsub() {
+                cx.emit_ui_pub_name_write(id);
+            }
         }
         Expr::Attribute {
-            value: object,
+            value: object_expr,
             attr,
             ..
         } => {
-            let object = expr::expr(cx, object);
+            let object = expr::expr(cx, object_expr);
             let object = cx.pin(object);
             let object = cx.materialize_any_reg(object);
             let location = cx.set_location(ast.span(target));
@@ -511,13 +525,16 @@ fn augmented(cx: &mut Compiler<'_>, target: ExprId, op: Operator, rhs: ExprId) {
             cx.store_attr(ExprDesc::Slot(object.reg()), attr, value);
             cx.restore_location(location);
             cx.release(object);
+            if cx.ui_pubsub() {
+                cx.emit_ui_pub_expr_mutation(object_expr);
+            }
         }
         Expr::Subscript {
-            value: object,
+            value: object_expr,
             slice,
             ..
         } => {
-            let object = expr::expr(cx, object);
+            let object = expr::expr(cx, object_expr);
             let object = cx.pin(object);
             let object = cx.materialize_any_reg(object);
             let key = expr::expr(cx, slice);
@@ -533,6 +550,9 @@ fn augmented(cx: &mut Compiler<'_>, target: ExprId, op: Operator, rhs: ExprId) {
             cx.store_item(ExprDesc::Slot(object.reg()), borrowed(key), value);
             cx.restore_location(location);
             cx.release_all(&[object, key]);
+            if cx.ui_pubsub() {
+                cx.emit_ui_pub_expr_mutation(object_expr);
+            }
         }
         _ => cx.fail(
             ast.span(target),
@@ -632,16 +652,27 @@ fn delete(cx: &mut Compiler<'_>, target: ExprId) {
     let ast = cx.ast;
     let location = cx.set_location(ast.span(target));
     match ast[target] {
-        Expr::Name { id, .. } => cx.delete_name(id),
+        Expr::Name { id, .. } => {
+            cx.delete_name(id);
+            if cx.ui_pubsub() {
+                cx.emit_ui_pub_name_delete(id);
+            }
+        }
         Expr::Attribute { value, attr, .. } => {
             let object = expr::expr(cx, value);
             cx.delete_attr(object, attr);
+            if cx.ui_pubsub() {
+                cx.emit_ui_pub_expr_mutation(value);
+            }
         }
         Expr::Subscript { value, slice, .. } => {
             let object = expr::expr(cx, value);
             let object = cx.pin(object);
             let key = expr::expr(cx, slice);
             cx.delete_item(object, key);
+            if cx.ui_pubsub() {
+                cx.emit_ui_pub_expr_mutation(value);
+            }
         }
         Expr::Tuple { elts, .. } | Expr::List { elts, .. } => {
             for &elt in &ast[elts] {

@@ -70,6 +70,44 @@ pub fn compile_analyzed(
     compile_with(program, table, source, filename, commonjs, !commonjs)
 }
 
+/// Compiles a [`Mode::Script`] `program`, analyzed into `table` and read from `filename`,
+/// returning the value of a trailing expression statement when present.
+pub fn compile_script_analyzed(
+    program: &Program,
+    table: &ScopeTable,
+    source: &str,
+    filename: &str,
+) -> Result<CodeUnit, CompileError> {
+    let mut cx = Cx {
+        t: table,
+        source,
+        filename,
+        lowered_source_prefix: program.lower_callable_source.then(String::new),
+        commonjs: false,
+        esm: false,
+        base_strict: false,
+        active: None,
+        cells: vec![(FuncId::MAX, CellIdx::new(0)); table.capture_count as usize],
+        outer_cells: Vec::new(),
+        scratch: ScratchStack::default(),
+        error: None,
+        classes: Vec::new(),
+        lazy: None,
+        root_nested: false,
+        root_qualname: None,
+    };
+    let unit = cx.compile_unit(
+        scope::MODULE,
+        "<module>",
+        Body::Script(program.body),
+        Span::new(0, 0, 1, 1),
+    );
+    match cx.error {
+        Some(error) => Err(error),
+        None => Ok(unit),
+    }
+}
+
 /// Minimum source byte length for an inner plain-JS function to be compiled lazily.
 const LAZY_MIN_BYTES: u32 = 128;
 
@@ -269,6 +307,8 @@ pub(crate) enum FunctionHead<'a> {
 pub(crate) enum Body<'a> {
     /// A module body.
     Module(&'a [Stmt<'a>]),
+    /// A script body, returning the value of a trailing expression statement when present.
+    Script(&'a [Stmt<'a>]),
     /// A function with a statement body.
     Function {
         head: FunctionHead<'a>,
@@ -482,6 +522,7 @@ fn js_length(body: Body<'_>) -> u32 {
         } => params,
         Body::Ctor { explicit: None, .. }
         | Body::Module(_)
+        | Body::Script(_)
         | Body::Class(_)
         | Body::StaticInit(_)
         | Body::Namespace(_) => return 0,
@@ -518,7 +559,9 @@ pub(crate) fn has_use_strict(source: &str, body: &[Stmt<'_>]) -> bool {
 /// bodies and expression-bodied arrows have none.
 fn body_has_use_strict(source: &str, body: Body<'_>) -> bool {
     match body {
-        Body::Module(stmts) | Body::Function { body: stmts, .. } => has_use_strict(source, stmts),
+        Body::Module(stmts) | Body::Script(stmts) | Body::Function { body: stmts, .. } => {
+            has_use_strict(source, stmts)
+        }
         Body::Ctor {
             explicit: Some((_, stmts)),
             ..
@@ -1399,7 +1442,7 @@ impl<'a> Cx<'a> {
             env_stored: Vec::new(),
             env_mark: 0,
         });
-        self.prologue(func, first_line, matches!(body, Body::Module(_)));
+        self.prologue(func, first_line, matches!(body, Body::Module(_) | Body::Script(_)));
         self.body(func, body);
         if self.is_reachable() {
             self.epilogue(func);
@@ -1442,7 +1485,11 @@ impl<'a> Cx<'a> {
         let span = match body {
             Body::Function { .. } | Body::Arrow { .. } => span,
             Body::Ctor { class, .. } => class.span,
-            Body::Module(_) | Body::Class(_) | Body::StaticInit(_) | Body::Namespace(_) => {
+            Body::Module(_)
+            | Body::Script(_)
+            | Body::Class(_)
+            | Body::StaticInit(_)
+            | Body::Namespace(_) => {
                 return None;
             }
         };
@@ -1511,7 +1558,7 @@ impl<'a> Cx<'a> {
                     let bound = self.alloc();
                     self.import_module("internal:commonjs", bound);
                     self.free_reg(bound);
-                } else if self.esm {
+                } else if self.esm || !requests.is_empty() {
                     self.module_prologue(stmts, &requests);
                 }
                 // Function declarations exist before any import runs, so a module in an
@@ -1519,6 +1566,26 @@ impl<'a> Cx<'a> {
                 self.hoist_functions(stmts);
                 self.module_imports(requests);
                 self.stmts(stmts);
+            }
+            Body::Script(stmts) => {
+                self.function_entry(func, &[]);
+                let requests = self.module_requests(stmts);
+                if !requests.is_empty() {
+                    self.module_prologue(stmts, &requests);
+                }
+                self.hoist_functions(stmts);
+                self.module_imports(requests);
+                if let Some((Stmt::Expr(expr, span), init)) = stmts.split_last() {
+                    self.stmts(init);
+                    if self.is_reachable() {
+                        self.set_loc(*span);
+                        let value = self.expr(expr);
+                        self.e().ad(Op::RETURN, value.reg, ());
+                        self.free(value);
+                    }
+                } else {
+                    self.stmts(stmts);
+                }
             }
             Body::Function { params, body, .. } => {
                 self.bind_new_target(func);
