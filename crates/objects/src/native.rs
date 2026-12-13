@@ -156,6 +156,7 @@ impl Native {
 unsafe impl HeapObject for Native {
     const KIND: ObjKind = ObjKind::Native;
     const OWNS_EXTERNAL: bool = true;
+    const PARALLEL_TRACE: bool = false;
 
     fn trace(&self, tracer: &mut Tracer) {
         let operations = self.operations.get();

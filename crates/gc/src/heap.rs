@@ -41,12 +41,15 @@ pub use collect::ConservativeHit;
 use finalize::Finalizers;
 use pacing::{DEFAULT_BUDGET, DEFAULT_MAX_BUDGET, MAJOR_FLOOR, Nursery, STARTUP_QUIET_MINORS};
 
-use crate::arena::{Arenas, Cursor, Cursors, FunctionCursors, Release, SharedCursors, Space};
+use crate::arena::{
+    Arenas, Cursor, Cursors, FunctionCursors, NoscanCursors, Release, SharedCursors, Space,
+};
 use crate::error::HeapError;
 use crate::kind::{KindOps, KindTable};
 use crate::large::{self, LargeObjects};
 use crate::native_stack::{NativeFloor, StackBase};
-use crate::size_class::{CLASS_COUNT, LARGE_LAYOUT, SizeClass};
+use crate::size_class::{CLASS_COUNT, GT_CLASS_COUNT, LARGE_LAYOUT, SizeClass};
+use crate::span::SpanQueue;
 use crate::trace::Tracer;
 
 /// Sizing and debugging knobs fixed at heap creation.
@@ -268,6 +271,10 @@ pub struct Heap {
     /// The mark stack. Gray objects stay on it between the slices of a major cycle; the
     /// buffer is reused between collections.
     tracer: Tracer,
+    /// Green Tea FIFO queue of `8 KiB` spans containing gray (`seen & !scanned`) slots.
+    span_queue: SpanQueue,
+    /// Unmarked medium-arena (`> 512 B`) and large-object worklist (Green Tea fallback).
+    medium_work: Vec<NonNull<GcHeader>>,
     /// Old objects stored into since the last collection: every object with `REMEMBERED`.
     /// The barrier's slow path appends through a shared reference.
     remembered: RefCell<Vec<NonNull<GcHeader>>>,
@@ -415,6 +422,10 @@ pub struct Heap {
     function_cursors: Box<FunctionCursors>,
     /// Size classes of `function_cursors` with grants to inspect or retire.
     function_grants: u64,
+    /// The `noscan` leaf space's cursors ([`Space::Noscan`]), for Green Tea classes (`<= 512 B`).
+    noscan_cursors: Box<NoscanCursors>,
+    /// Size classes of `noscan_cursors` with grants to inspect or retire.
+    noscan_grants: u64,
 }
 
 impl Heap {
@@ -438,6 +449,8 @@ impl Heap {
             kinds: KindTable::EMPTY,
             roots: None,
             tracer: Tracer::new(),
+            span_queue: SpanQueue::new(),
+            medium_work: Vec::new(),
             remembered: RefCell::new(Vec::new()),
             cards: RefCell::default(),
             card_cache_base: Cell::new(core::ptr::null()),
@@ -503,9 +516,11 @@ impl Heap {
             turn_kept: false,
             turn_start: 0,
             turn_bytes: 0,
-            at_turn: false,            function_cursors: Box::new([Cursor::EMPTY; CLASS_COUNT]),
+            at_turn: false,
+            function_cursors: Box::new([Cursor::EMPTY; CLASS_COUNT]),
             function_grants: 0,
-
+            noscan_cursors: Box::new([Cursor::EMPTY; GT_CLASS_COUNT]),
+            noscan_grants: 0,
         };
         heap.kinds.register(ObjKind::Buffer, BUFFER_OPS);
         heap.refresh_limits();
@@ -822,6 +837,12 @@ impl Heap {
         self.kinds.register(kind, ops);
     }
 
+    /// Marks `kind`'s registered trace function as safe for concurrent read-only execution on
+    /// stop-the-world parallel marking worker threads (`docs/contracts/gc.md`).
+    pub const fn set_kind_parallel_safe(&mut self, kind: ObjKind, safe: bool) {
+        self.kinds.set_parallel_safe(kind, safe);
+    }
+
     /// Installs (or with `None` removes) the source of precise roots and weak-table hooks
     /// that every collection consults.
     ///
@@ -940,6 +961,65 @@ impl Heap {
         self.allocate(ObjKind::Function, ty, size, Payload::Uninitialised, release, Space::Functions)
     }
 
+    /// [`Self::alloc_uninit`] for an immutable, exact-builtin, fieldless leaf object
+    /// (`NO_FIELDS`, no `ReleaseFn`, permanent rooted `ty`), routed to [`Space::Noscan`] for
+    /// Green Tea classes (`<= 512 B`). Major marking marks old `noscan` leaves black in the
+    /// side bitmap without loading their cache line or enqueuing their span.
+    ///
+    /// # Safety
+    /// As [`Self::alloc_uninit`]; additionally, the object must hold no outgoing heap fields
+    /// (certified `GcFlags::NO_FIELDS`), own no out-of-line memory requiring a release
+    /// callback, and carry a type pointer `ty` that is permanently kept alive by roots.
+    #[inline(always)]
+    pub unsafe fn alloc_noscan_uninit(
+        &mut self,
+        kind: ObjKind,
+        ty: *mut OpaqueType,
+        size: usize,
+    ) -> Result<NonNull<GcHeader>, HeapError> {
+        let object = if size <= 512 {
+            // SAFETY: `size <= 512` always maps to a Green Tea class (`0..GT_CLASS_COUNT`).
+            let class = unsafe { SizeClass::for_size(size).unwrap_unchecked() };
+            if let Some(slot) =
+                self.noscan_cursors[class.index()].take(class.bytes(), Release::NotNeeded)
+            {
+                Self::write_header(slot, kind, ty, class.layout())
+            } else {
+                self.allocate_miss(
+                    kind,
+                    ty,
+                    size,
+                    Payload::Uninitialised,
+                    Release::NotNeeded,
+                    Space::Noscan,
+                )?
+            }
+        } else {
+            self.alloc_noscan_over_512(kind, ty, size)?
+        };
+        // SAFETY: freshly allocated unpublished leaf; collector flags are exclusive here.
+        unsafe { (*object.as_ptr()).set_flags(GcFlags::NO_FIELDS) };
+        Ok(object)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_noscan_over_512(
+        &mut self,
+        kind: ObjKind,
+        ty: *mut OpaqueType,
+        size: usize,
+    ) -> Result<NonNull<GcHeader>, HeapError> {
+        self.allocate(
+            kind,
+            ty,
+            size,
+            Payload::Uninitialised,
+            Release::NotNeeded,
+            Space::Shared,
+        )
+    }
+
     /// [`Self::try_alloc_granted`] for an [`ObjKind::Function`] object, in the function
     /// space ([`Self::alloc_function_uninit`]).
     #[inline(always)]
@@ -1006,6 +1086,12 @@ impl Heap {
         &raw const self.function_cursors[class.index()]
     }
 
+    /// [`Self::cursor_addr`] of the `noscan` leaf space's cursor ([`Space::Noscan`]), for
+    /// compiled code allocating immutable `NO_FIELDS` builtin leaves (`<= 512 B`).
+    pub const fn noscan_cursor_addr(&self, class: SizeClass) -> *const Cursor {
+        &raw const self.noscan_cursors[class.index()]
+    }
+
     /// [`Self::cursor_addr`] of the cursor whose sparse pops set no release bit, for an
     /// object of any kind that owns nothing outside the heap (as [`Self::alloc_unreleased`]
     /// allocates it).
@@ -1050,7 +1136,62 @@ impl Heap {
         if let Some(object) = self.allocate_granted(kind, ty, size, payload, release, space) {
             return Ok(object);
         }
+        self.allocate_miss(kind, ty, size, payload, release, space)
+    }
+
+    /// Cold cursor-miss handler: tries a fast non-collecting refill first (skipping the
+    /// callee-saved register-spill trampoline on ~99.6% of refills) and only enters
+    /// [`Self::alloc_slow`] when a collection, observer, large allocation, or OOM requires it.
+    #[cold]
+    #[inline(never)]
+    fn allocate_miss(
+        &mut self,
+        kind: ObjKind,
+        ty: *mut OpaqueType,
+        size: usize,
+        payload: Payload,
+        release: Release,
+        space: Space,
+    ) -> Result<NonNull<GcHeader>, HeapError> {
+        if let Some(object) = self.refill_no_collect(kind, ty, size, payload, release, space) {
+            return Ok(object);
+        }
         self.alloc_slow(kind, ty, size, payload, release, space)
+    }
+
+    /// Refills an exhausted small-object cursor without the callee-saved register-spill
+    /// trampoline whenever no collection can possibly trigger (~99.6% of refills).
+    /// Returns `None` if a collection is due, an observer/stress/`collect_at` hook is active,
+    /// the object is large, or refilling hits OOM (caller then enters `alloc_slow`).
+    #[inline(always)]
+    fn refill_no_collect(
+        &mut self,
+        kind: ObjKind,
+        ty: *mut OpaqueType,
+        size: usize,
+        payload: Payload,
+        release: Release,
+        space: Space,
+    ) -> Option<NonNull<GcHeader>> {
+        if self.observer.is_some() || self.config.collect_at.is_some() || self.collecting {
+            return None;
+        }
+        let class = SizeClass::for_size(size)?;
+        let bytes = class.bytes();
+        // Fast upper-bound check: if even including outstanding grants we are strictly below
+        // both limits, `collection_due(bytes)` is guaranteed false.
+        if self.stats.bytes_allocated.saturating_add(bytes as u64) > self.bytes_limit
+            || self.stats.objects_allocated >= self.objects_limit
+        {
+            return None;
+        }
+        self.revoke_cursor(space, release.index(), class);
+        let slot = self.take_slot(space, class, release).ok()?;
+        let object = Self::write_header(slot, kind, ty, class.layout());
+        if matches!(payload, Payload::Zeroed) {
+            zero_payload(object, size);
+        }
+        Some(object)
     }
 
     #[inline(always)]
@@ -1067,6 +1208,7 @@ impl Heap {
         let cursor = match space {
             Space::Shared => &mut self.cursors[release.index()][class.index()],
             Space::Functions => &mut self.function_cursors[class.index()],
+            Space::Noscan => &mut self.noscan_cursors[class.index()],
         };
         let slot = cursor.take(class.bytes(), release)?;
         let object = Self::write_header(slot, kind, ty, class.layout());
@@ -1436,6 +1578,7 @@ impl Heap {
         Cursors {
             shared: &self.cursors,
             functions: &self.function_cursors,
+            noscan: &self.noscan_cursors,
         }
     }
 
@@ -1459,6 +1602,10 @@ impl Heap {
                 &mut self.function_cursors[class.index()],
                 &mut self.function_grants,
             ),
+            Space::Noscan => (
+                &mut self.noscan_cursors[class.index()],
+                &mut self.noscan_grants,
+            ),
         };
         self.arenas.refill(cursor, space, class, allowed, release)?;
         if self.arenas.committed_bytes() > committed {
@@ -1476,17 +1623,19 @@ impl Heap {
     }
 
     /// Maximum additional grant within both limits, always allowing the pending object.
+    #[inline]
     fn slots_allowed(&self, slot_bytes: usize) -> usize {
         if self.observer.is_some() {
             cold_path();
             return 1;
         }
-        let by_bytes =
-            self.bytes_limit.saturating_sub(self.stats.bytes_allocated) / slot_bytes as u64;
-        let by_objects = self
-            .objects_limit
-            .saturating_sub(self.stats.objects_allocated);
-        by_bytes.min(by_objects).clamp(1, MAX_RUN_SLOTS as u64) as usize
+        let rem_bytes = self.bytes_limit.saturating_sub(self.stats.bytes_allocated);
+        let rem_objects = self.objects_limit.saturating_sub(self.stats.objects_allocated);
+        if rem_bytes >= (MAX_RUN_SLOTS * slot_bytes) as u64 && rem_objects >= MAX_RUN_SLOTS as u64 {
+            return MAX_RUN_SLOTS;
+        }
+        let by_bytes = rem_bytes / slot_bytes as u64;
+        by_bytes.min(rem_objects).clamp(1, MAX_RUN_SLOTS as u64) as usize
     }
 
     /// A large allocation, external bytes or a one-slot grant may exceed the amount still
@@ -1512,6 +1661,10 @@ impl Heap {
                 &mut self.function_cursors[class.index()],
                 &mut self.function_grants,
             ),
+            Space::Noscan => (
+                &mut self.noscan_cursors[class.index()],
+                &mut self.noscan_grants,
+            ),
         };
         if *grants & bit == 0 {
             return;
@@ -1536,6 +1689,10 @@ impl Heap {
             let index = self.function_grants.trailing_zeros() as usize;
             self.revoke_cursor(Space::Functions, 0, SizeClass::from_index(index));
         }
+        while self.noscan_grants != 0 {
+            let index = self.noscan_grants.trailing_zeros() as usize;
+            self.revoke_cursor(Space::Noscan, 0, SizeClass::from_index(index));
+        }
     }
 
     /// Empties every cursor before a sweep or promotion can change arena ownership.
@@ -1543,6 +1700,7 @@ impl Heap {
         self.release_cursor_slots();
         self.cursors = [[Cursor::EMPTY; CLASS_COUNT]; 2];
         *self.function_cursors = [Cursor::EMPTY; CLASS_COUNT];
+        *self.noscan_cursors = [Cursor::EMPTY; GT_CLASS_COUNT];
     }
 
     /// Unconsumed slots charged to `stats`, by object count and bytes.
@@ -1563,6 +1721,14 @@ impl Heap {
             let index = grants.trailing_zeros() as usize;
             grants &= grants - 1;
             let unused = self.function_cursors[index].held();
+            bytes += (unused * SizeClass::from_index(index).bytes()) as u64;
+            objects += unused as u64;
+        }
+        let mut grants = self.noscan_grants;
+        while grants != 0 {
+            let index = grants.trailing_zeros() as usize;
+            grants &= grants - 1;
+            let unused = self.noscan_cursors[index].held();
             bytes += (unused * SizeClass::from_index(index).bytes()) as u64;
             objects += unused as u64;
         }
@@ -1616,6 +1782,7 @@ impl Heap {
             // A collection during the fill can have pushed it as a root. Remove all
             // entries before its address is reusable.
             self.tracer.remove_pending(object);
+            self.medium_work.retain(|&pending| pending != object);
         }
         if let Some(observer) = self.observer {
             (observer.freed)(object);
@@ -1632,7 +1799,10 @@ impl Heap {
             let reuse = !self.config.stress && self.observer.is_none();
             let poison = cfg!(debug_assertions) || self.config.verify;
             // SAFETY: the header of a live arena object names its cursor.
-            unsafe { self.arenas.discard(addr, &mut self.cursors, reuse, poison) }
+            unsafe {
+                self.arenas
+                    .discard(addr, &mut self.cursors, &mut self.noscan_cursors, reuse, poison)
+            }
         };
         self.stats.objects_collected += 1;
         self.stats.bytes_collected += bytes as u64;
@@ -2118,6 +2288,8 @@ impl Heap {
             large_cached_bytes: self.large.cached_bytes(),
             side_bytes: self.arenas.side_bytes(),
             collector_bytes: self.tracer.reserved_bytes()
+                + self.span_queue.reserved_bytes()
+                + self.medium_work.capacity() * size_of::<NonNull<GcHeader>>()
                 + self.remembered.borrow().capacity() * size_of::<NonNull<GcHeader>>(),
         }
     }
@@ -2310,7 +2482,7 @@ mod tests {
             .expect("first class");
         payload(old, 48).fill(0x5a);
         heap.reset_cursors();
-        let census = heap.arenas.sweep(Scope::Full, true, 1, &mut |_| {});
+        let census = heap.arenas.sweep(Scope::Full, true, 1, false, &mut |_| {});
         assert_eq!(census.freed_objects, 1);
         heap.visit_objects(|_| panic!("a cached chunk has no published objects"));
         heap.verify().expect("the cached chunk is not an arena");
@@ -2611,16 +2783,34 @@ mod tests {
     #[test]
     fn lookup_rejects_arena_tails_and_foreign_addresses() {
         let mut heap = heap();
-        // 320-byte slots leave a 64-byte tail in each arena; the first object of a fresh
-        // heap's class sits at the start of its arena.
-        let first = alloc(&mut heap, 300);
-        let slots = ARENA_SIZE / 320;
-        for _ in 1..slots {
+        // 320-byte slots live in 8 KiB Green Tea spans (8192 / 320 = 25 slots, 192-byte tail).
+        let first_gt = alloc(&mut heap, 300);
+        let gt_slots = crate::span::SPAN_SIZE / 320;
+        for _ in 1..gt_slots {
             alloc(&mut heap, 300);
         }
-        let last_slot = addr(first) + (slots - 1) * 320;
-        assert!(heap.object_containing(last_slot + 319).is_some());
-        assert_eq!(heap.object_containing(last_slot + 320), None, "arena tail");
+        let last_gt_slot = addr(first_gt) + (gt_slots - 1) * 320;
+        assert!(heap.object_containing(last_gt_slot + 319).is_some());
+        assert_eq!(
+            heap.object_containing(last_gt_slot + 320),
+            None,
+            "Green Tea span tail"
+        );
+        let span_end = addr(first_gt) + crate::span::SPAN_SIZE;
+        assert_eq!(
+            heap.object_containing(span_end - 1),
+            None,
+            "last byte of the Green Tea span"
+        );
+        // 640-byte slots live in 256 KiB medium arenas and leave a 384-byte tail.
+        let first = alloc(&mut heap, 600);
+        let slots = ARENA_SIZE / 640;
+        for _ in 1..slots {
+            alloc(&mut heap, 600);
+        }
+        let last_slot = addr(first) + (slots - 1) * 640;
+        assert!(heap.object_containing(last_slot + 639).is_some());
+        assert_eq!(heap.object_containing(last_slot + 640), None, "arena tail");
         let arena_end = addr(first) + ARENA_SIZE;
         assert_eq!(
             heap.object_containing(arena_end - 1),
@@ -2678,17 +2868,17 @@ mod tests {
         let mut heap = heap();
         heap.register_kind(ObjKind::Function, TUPLE_OPS);
         let base = heap.arenas.span().start;
-        let chunk = |object: NonNull<GcHeader>| (addr(object) - base) / ARENA_SIZE;
+        let span = |object: NonNull<GcHeader>| (addr(object) - base) / crate::span::SPAN_SIZE;
         // SAFETY: the test never traces the objects.
         let function = |heap: &mut Heap| unsafe { heap.alloc_function_uninit(ty(), 80) }.expect("allocation");
         let tuples: Vec<_> = (0..4).map(|_| alloc(&mut heap, 80)).collect();
         let functions: Vec<_> = (0..4).map(|_| function(&mut heap)).collect();
         let tuple = alloc(&mut heap, 80);
-        assert!(tuples.iter().all(|&object| chunk(object) == chunk(tuple)));
-        assert!(functions.iter().all(|&object| chunk(object) == chunk(functions[0])));
-        assert_ne!(chunk(functions[0]), chunk(tuple));
+        assert!(tuples.iter().all(|&object| span(object) == span(tuple)));
+        assert!(functions.iter().all(|&object| span(object) == span(functions[0])));
+        assert_ne!(span(functions[0]), span(tuple));
         let granted = heap.try_alloc_function_granted(ty(), 80).expect("a granted slot");
-        assert_eq!(chunk(granted), chunk(functions[0]));
+        assert_eq!(span(granted), span(functions[0]));
         let class = crate::size_class::SizeClass::for_size(80).expect("small");
         assert_ne!(
             heap.function_cursor_addr(class),
@@ -2697,7 +2887,7 @@ mod tests {
         );
         // A generic entry allocates a function like any other object.
         let generic = heap.alloc(ObjKind::Function, ty(), 80).expect("allocation");
-        assert_eq!(chunk(generic), chunk(tuple));
+        assert_eq!(span(generic), span(tuple));
     }
 
     #[test]

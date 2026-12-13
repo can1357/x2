@@ -56,7 +56,13 @@ impl Heap {
         let remembered: HashSet<NonNull<GcHeader>> =
             self.remembered.borrow().iter().copied().collect();
         let gray: HashSet<NonNull<GcHeader>> = if self.marking {
-            self.tracer.pending().iter().copied().collect()
+            self.tracer
+                .pending()
+                .iter()
+                .copied()
+                .chain(self.medium_work.iter().copied())
+                .chain(self.arenas.gray_gt_objects())
+                .collect()
         } else {
             HashSet::new()
         };
@@ -174,11 +180,11 @@ impl Heap {
     ) -> Result<(), VerifyError> {
         let addr = object.addr().get();
         let old = self.is_old(addr);
-        let marked = self.is_marked(addr);
+        let black = self.is_black(addr);
         let flagged_old = flags.contains(GcFlags::OLD);
         let remembered = flags.contains(GcFlags::REMEMBERED);
-        // During a major cycle, objects become `OLD` when marked and old at the sweep.
-        let age_agrees = flagged_old == old || (self.marking && flagged_old && marked);
+        // During a major cycle, objects become `OLD` when scanned (black) and old at the sweep.
+        let age_agrees = flagged_old == old || (self.marking && flagged_old && black);
         let watch_agrees = flags.contains(GcFlags::WATCH) == (flagged_old && !remembered);
         if !age_agrees
             || !watch_agrees
@@ -214,7 +220,7 @@ impl Heap {
                 });
             }
             let reachable = self.is_marked(target_addr) || sets.gray.contains(&target);
-            if self.marking && marked && !reachable && !covered.contains(&target) {
+            if self.marking && black && !reachable && !covered.contains(&target) {
                 return Err(VerifyError::LostEdge {
                     object: addr,
                     target: target_addr,

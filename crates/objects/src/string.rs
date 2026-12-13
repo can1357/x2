@@ -584,9 +584,9 @@ pub(crate) fn fresh_ascii(
 fn unfilled_with_width(rt: &mut Rt, length: usize, width: usize, ascii: bool) -> PyResult<Gc<Str>> {
     let size = storage_size(rt, length, width)?;
     let ty = rt.ty(BuiltinType::Str);
-    // SAFETY: the collector reads only `length` and `state`, written below before anything
-    // can allocate; the payload is written by the caller before the string is published.
-    let text = unsafe { rt.alloc_uninit_fields::<Str, 0>(ty, size)? };
+    // SAFETY: exact builtin `str` with inline units, zero fields, no release callback;
+    // `length` and `state` are written below before anything can allocate.
+    let text = unsafe { rt.alloc_uninit_noscan::<Str>(ty, size)? };
     init_inline_fields(text, length, width, ascii);
     clear_utf16_index(text);
     // SAFETY: the terminator unit lies within the allocation sized above, aligned for its

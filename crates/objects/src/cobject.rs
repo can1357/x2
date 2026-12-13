@@ -50,6 +50,7 @@ pub fn set_trace_hook(hook: Option<TraceBlock>) {
 // live heap values; `size` is `size_of::<Self>()`, the size every allocation uses.
 unsafe impl HeapObject for CObject {
     const KIND: ObjKind = ObjKind::CObject;
+    const PARALLEL_TRACE: bool = false;
 
     fn trace(&self, tracer: &mut Tracer) {
         let block = self.block.get();

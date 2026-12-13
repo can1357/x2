@@ -59,6 +59,10 @@ pub unsafe trait HeapObject: Sized {
     /// True if the object owns memory outside the heap, freed by [`HeapObject::release`].
     const OWNS_EXTERNAL: bool = false;
 
+    /// True if [`Self::trace`] is pure read-only and safe to run concurrently on stop-the-world
+    /// parallel marking worker threads (no TLS, no C API hooks, no mutable side state).
+    const PARALLEL_TRACE: bool = true;
+
     /// Reports every outgoing reference held by the content (not the header's type, not
     /// the trailing fields). Must not allocate, write, or run Python code.
     fn trace(&self, _tracer: &mut Tracer) {}
@@ -608,6 +612,10 @@ impl Rt {
             },
         };
         self.shared.get_mut().heap.register_kind(T::KIND, ops);
+        self.shared
+            .get_mut()
+            .heap
+            .set_kind_parallel_safe(T::KIND, T::PARALLEL_TRACE);
         self.shared.get_mut().content_sizes[T::KIND as usize] = Some(content_size::<T>);
         self.shared.get_mut().tail_sizes[T::KIND as usize] = Some(tail_size::<T>);
     }
@@ -723,6 +731,40 @@ impl Rt {
                 unsafe { start.add(index).write(Value::UNBOUND) };
             }
         }
+        // SAFETY: freshly allocated with family `T::KIND`.
+        Ok(unsafe { Gc::from_header(object) })
+    }
+
+    /// Allocates an exact-builtin, immutable, fieldless leaf object (`NO_FIELDS`, no release
+    /// function, permanent rooted `ty`) in `Space::Noscan`.
+    ///
+    /// # Safety
+    /// As [`Self::alloc_uninit`]; additionally `ty` must be a permanently rooted exact builtin
+    /// type with zero trailing fields and no finalizer, and the object must never acquire
+    /// outgoing heap edges or external memory requiring a release callback.
+    #[inline(always)]
+    pub unsafe fn alloc_uninit_noscan<T: HeapObject>(
+        &mut self,
+        ty: Gc<Type>,
+        size: usize,
+    ) -> PyResult<Gc<T>> {
+        debug_assert!(
+            crate::instance::trailing_fields(ty.layout()) == 0
+                && !ty.has_flags(TypeFlags::HAS_FINALIZER)
+                && ty.layout().kind == Some(T::KIND)
+                && !T::OWNS_EXTERNAL,
+            "not a fieldless exact builtin noscan leaf"
+        );
+        // SAFETY: forwarded caller contract.
+        let object = unsafe {
+            self.shared
+                .get_mut()
+                .heap
+                .alloc_noscan_uninit(T::KIND, ty.as_ptr().cast(), size)
+        };
+        let Ok(object) = object else {
+            return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
+        };
         // SAFETY: freshly allocated with family `T::KIND`.
         Ok(unsafe { Gc::from_header(object) })
     }

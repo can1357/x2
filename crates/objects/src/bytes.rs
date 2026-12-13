@@ -421,8 +421,12 @@ fn alloc_bytes(rt: &mut Rt, ty: Gc<Type>, data: &[u8]) -> PyResult<Value> {
     let len = data.len();
     let size = bytes_size(rt, len)?;
     // SAFETY: len and hash, the payload and its NUL are initialized before publication
-    // or any further allocation. No references live in the payload.
-    let obj = unsafe { rt.alloc_uninit::<Bytes>(ty, size)? };
+    // or any further allocation. Exact builtin `bytes` has no fields or release callback.
+    let obj = if ty == rt.ty(BuiltinType::Bytes) {
+        unsafe { rt.alloc_uninit_noscan::<Bytes>(ty, size)? }
+    } else {
+        unsafe { rt.alloc_uninit::<Bytes>(ty, size)? }
+    };
     obj.len.set(len);
     obj.hash.set(-1);
     let dest = data_ptr(obj);
@@ -486,9 +490,9 @@ pub fn from_filled<E>(
     fill: impl FnOnce(&mut Rt, &mut [MaybeUninit<u8>]) -> PyResult<Result<usize, E>>,
 ) -> PyResult<Result<Value, E>> {
     let size = bytes_size(rt, capacity)?;
-    // SAFETY: `len` and `hash` are written below before anything can allocate; the payload
-    // holds no references, so the collector never reads it.
-    let obj = unsafe { rt.alloc_uninit::<Bytes>(rt.ty(BuiltinType::Bytes), size)? };
+    // SAFETY: exact builtin `bytes` with inline payload, zero fields, no release callback;
+    // `len` and `hash` are written below before anything can allocate.
+    let obj = unsafe { rt.alloc_uninit_noscan::<Bytes>(rt.ty(BuiltinType::Bytes), size)? };
     obj.len.set(capacity);
     obj.hash.set(-1);
     let data = data_ptr(obj);
@@ -582,9 +586,8 @@ unsafe fn from_fn_uninit(
         .and_then(|size| size.checked_add(1))
         .filter(|size| isize::try_from(*size).is_ok())
         .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
-    // SAFETY: len and hash are set before anything can allocate and the payload is written
-    // below before publication; it holds no references, so the collector never reads it.
-    let obj = unsafe { rt.alloc_uninit::<Bytes>(rt.ty(BuiltinType::Bytes), size)? };
+    // SAFETY: exact builtin `bytes` with inline payload, zero fields, no release callback.
+    let obj = unsafe { rt.alloc_uninit_noscan::<Bytes>(rt.ty(BuiltinType::Bytes), size)? };
     obj.len.set(len);
     obj.hash.set(-1);
     let data = data_ptr(obj);

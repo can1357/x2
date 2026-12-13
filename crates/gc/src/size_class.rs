@@ -14,6 +14,25 @@ const CLASS_SIZES: [u16; CLASS_COUNT] = [
 /// Number of small-object size classes.
 pub const CLASS_COUNT: usize = 36;
 
+/// Number of size classes served by 8 KiB Green Tea spans (`16..=512` bytes, indices `0..20`).
+pub const GT_CLASS_COUNT: usize = 20;
+
+/// Fixed-point shift for Green Tea span reciprocal slot division (`offset < 8192`).
+pub const GT_MAGIC_SHIFT: u32 = 40;
+
+/// Precomputed reciprocal multipliers `ceil(2**40 / class_size)` for every Green Tea class.
+pub const GT_SLOT_MAGIC: [u64; GT_CLASS_COUNT] = gt_slot_magic();
+
+const fn gt_slot_magic() -> [u64; GT_CLASS_COUNT] {
+    let mut table = [0; GT_CLASS_COUNT];
+    let mut i = 0;
+    while i < GT_CLASS_COUNT {
+        table[i] = (1_u64 << GT_MAGIC_SHIFT).div_ceil(CLASS_SIZES[i] as u64);
+        i += 1;
+    }
+    table
+}
+
 /// Largest object size served by the size classes; anything bigger is a large object.
 pub const MAX_SMALL_SIZE: usize = CLASS_SIZES[CLASS_COUNT - 1] as usize;
 
@@ -82,6 +101,12 @@ impl SizeClass {
     #[inline(always)]
     pub const fn layout(self) -> u16 {
         self.0 as u16
+    }
+
+    /// Whether objects of this class live in 8 KiB Green Tea spans (`<= 512` bytes).
+    #[inline(always)]
+    pub const fn is_green_tea(self) -> bool {
+        (self.0 as usize) < GT_CLASS_COUNT
     }
 }
 

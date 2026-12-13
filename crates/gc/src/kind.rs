@@ -46,11 +46,17 @@ pub struct KindOps {
 /// The registration table: [`KindOps`] per kind discriminant.
 pub struct KindTable {
     ops: [Option<KindOps>; 256],
+    /// 256-bit bitmap of kinds opted into worker-thread stop-the-world parallel tracing
+    /// (`docs/contracts/gc.md`).
+    parallel: [u64; 4],
 }
 
 impl KindTable {
     /// A table with no kind registered.
-    pub const EMPTY: Self = Self { ops: [None; 256] };
+    pub const EMPTY: Self = Self {
+        ops: [None; 256],
+        parallel: [0; 4],
+    };
 
     /// Registers the behaviour of `kind`.
     ///
@@ -60,6 +66,40 @@ impl KindTable {
         let entry = &mut self.ops[kind as usize];
         assert!(entry.is_none(), "{kind:?} is registered twice");
         *entry = Some(ops);
+    }
+
+    /// Marks `kind`'s registered trace function as safe for concurrent read-only execution on
+    /// stop-the-world parallel marking worker threads (no TLS, no C API hooks, no mutable side
+    /// state).
+    pub const fn set_parallel_safe(&mut self, kind: ObjKind, safe: bool) {
+        let index = kind as usize;
+        let word = index >> 6;
+        let bit = 1_u64 << (index & 63);
+        if safe {
+            self.parallel[word] |= bit;
+        } else {
+            self.parallel[word] &= !bit;
+        }
+    }
+
+    /// Returns `kind`'s trace function if it is opted into parallel worker-thread scanning.
+    #[inline(always)]
+    pub const fn parallel_trace(&self, kind: ObjKind) -> Option<TraceFn> {
+        let index = kind as usize;
+        if (self.parallel[index >> 6] & (1_u64 << (index & 63))) != 0 {
+            match &self.ops[index] {
+                Some(ops) => ops.trace,
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Whether `kind` has a registered trace function at all (false for `trace: None`).
+    #[inline(always)]
+    pub const fn has_trace(&self, kind: ObjKind) -> bool {
+        matches!(&self.ops[kind as usize], Some(KindOps { trace: Some(_), .. }))
     }
 
     /// The behaviour registered for `kind`, if any.

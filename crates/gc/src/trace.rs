@@ -439,6 +439,29 @@ impl Tracer {
         }
     }
 
+    /// Whether no ephemeron entries are currently waiting on unmarked keys.
+    #[inline(always)]
+    pub(crate) fn has_no_waiting(&self) -> bool {
+        self.waiting.is_empty()
+    }
+
+    /// Whether this tracer is recording buffer extents for a major cycle.
+    #[inline(always)]
+    pub(crate) const fn is_recording_extents(&self) -> bool {
+        self.record_extents
+    }
+
+    /// Merges ephemeron tables and buffer extents collected by a parallel worker's local
+    /// tracer into `self`.
+    pub(crate) fn merge_from_worker(&mut self, mut worker: Self) {
+        if !worker.ephemerons.is_empty() {
+            self.ephemerons.append(&mut worker.ephemerons);
+        }
+        if !worker.extents.is_empty() {
+            self.extents.append(&mut worker.extents);
+        }
+    }
+
     #[inline(never)]
     fn wake_waiting(&mut self, object: NonNull<GcHeader>) {
         match self.waiting.remove(&object.addr().get()) {
@@ -486,6 +509,12 @@ impl Tracer {
     /// Takes the most recently reported reference that has not been taken yet.
     pub fn pop(&mut self) -> Option<NonNull<GcHeader>> {
         self.pending.pop()
+    }
+
+    /// Mutable access to the raw pending edge buffer (for parallel oblet chunking).
+    #[inline(always)]
+    pub(crate) const fn pending_mut(&mut self) -> &mut Vec<NonNull<GcHeader>> {
+        &mut self.pending
     }
 
     /// Whether every reported reference has been taken.

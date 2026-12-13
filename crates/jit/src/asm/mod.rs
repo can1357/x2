@@ -1152,7 +1152,16 @@ pub(crate) fn inline_alloc_plan(
     }
 
     // Inline integers, strings and privately backed views own nothing outside the heap.
-    let (cursor, release) = if matches!(ins.op(), IrOp::NEWBIGINT | IrOp::NEWTYPED | IrOp::NEWSTRJOIN) {
+    // Exact builtin `str` joins (`NEWSTRJOIN` with `BuiltinType::Str`) also have zero GC
+    // pointers, so small classes allocate directly from `Space::Noscan`.
+    let (cursor, release) = if ins.op() == IrOp::NEWSTRJOIN
+        && class.is_green_tea()
+        && ir.const_bits(ins.ref1()).and_then(|bits| {
+            objects::Gc::<objects::Type>::downcast(Value::from_bits(bits))
+        }).is_some_and(|c| c.builtin.get() == Some(objects::BuiltinType::Str))
+    {
+        (heap.noscan_cursor_addr(class), false)
+    } else if matches!(ins.op(), IrOp::NEWBIGINT | IrOp::NEWTYPED | IrOp::NEWSTRJOIN) {
         (heap.unreleased_cursor_addr(class), false)
     } else {
         (heap.cursor_addr(class, kind), heap.needs_release(kind))

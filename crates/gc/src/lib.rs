@@ -45,9 +45,11 @@ mod large;
 mod mapping;
 #[cfg_attr(target_os = "emscripten", path = "wasm_stack.rs")]
 mod native_stack;
+mod parallel;
 #[cfg(not(target_os = "emscripten"))]
 mod scratch;
 mod size_class;
+mod span;
 #[cfg(test)]
 mod test_fixture;
 mod trace;

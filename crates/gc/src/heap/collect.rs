@@ -31,8 +31,9 @@ use abi::{GcFlags, GcHeader, Value};
 
 use super::log::{Collection, perf_counter_ns};
 use super::{Heap, HeapStats, PAUSE_BUCKETS, update_flags};
-use crate::arena::{ARENA_SIZE, Census, Mark, Scope, fresh_leaf};
+use crate::arena::{ARENA_SIZE, Census, GtMajorEdge, Mark, MinorEdge, Scope, fresh_leaf};
 use crate::native_stack;
+use crate::parallel::{self, PARALLEL_EDGE_THRESHOLD, PARALLEL_SPAN_THRESHOLD};
 use crate::trace::{EphemeronOps, Tracer};
 
 /// Objects a stress-mode marking slice traces.
@@ -533,6 +534,8 @@ impl Heap {
         });
         self.marking = false;
         self.tracer.clear();
+        self.span_queue.clear();
+        self.medium_work.clear();
         self.arenas.clear_marks();
         self.large.clear_marks();
     }
@@ -1455,6 +1458,10 @@ impl Heap {
         let extents = tracer.take_buffer_extents();
         self.trim_buffers(extents);
         tracer.trim(MARK_STACK_KEPT);
+        self.span_queue.trim(MARK_STACK_KEPT);
+        if self.medium_work.is_empty() {
+            self.medium_work.shrink_to(MARK_STACK_KEPT);
+        }
         self.tracer = tracer;
         for &owner in &remembered {
             if self.is_marked(owner.addr().get()) {
@@ -1736,24 +1743,22 @@ impl Heap {
     /// The earlier edge is pending or marked until the walk drains.
     fn mark(&mut self, tracer: &mut Tracer, walk: Mark, budget: usize) -> bool {
         if walk == Mark::Major {
-            self.mark_walk::<true, false>(tracer, walk, budget)
+            self.mark_major_greentea(tracer, budget)
         } else if walk == Mark::Minor && self.ages_arena_leaves() {
-            self.mark_walk::<false, true>(tracer, walk, budget)
+            self.mark_minor_walk::<true>(tracer, walk, budget)
         } else {
-            self.mark_walk::<false, false>(tracer, walk, budget)
+            self.mark_minor_walk::<false>(tracer, walk, budget)
         }
     }
 
-    /// Major walks can read age from the header and bypass the per-kind cache for leaves.
-    /// An aging minor leaves only certified leaves young; old owners that can still
-    /// reach them are retained once, so the mutator resumes with no unrecorded edges.
-    fn mark_walk<const MAJOR: bool, const ARENA_AGING: bool>(
+    /// Direct single-pass DFS marking for `Mark::Minor` / `Mark::Rescue` over compact
+    /// `GtChunk` side bitmaps (avoids FIFO `SpanQueue` overhead on small L2-resident nurseries).
+    fn mark_minor_walk<const ARENA_AGING: bool>(
         &mut self,
         tracer: &mut Tracer,
         walk: Mark,
         budget: usize,
     ) -> bool {
-        let walk = if MAJOR { Mark::Major } else { walk };
         let mut marked = 0;
         let mut last_types = [ptr::null_mut(); 32];
         let mut last_leaf_type = ptr::null_mut();
@@ -1766,78 +1771,461 @@ impl Heap {
                 break;
             };
             let addr = object.addr().get();
-            let arena_mark = self.arenas.mark(addr, walk, ARENA_AGING);
-            let (old, fresh) = arena_mark
-                .or_else(|| self.large.mark(addr, walk))
-                .unwrap_or((false, false));
-            if !fresh {
-                continue;
-            }
+            let (old, in_arena) = match self.arenas.mark_direct_minor(addr, walk, ARENA_AGING) {
+                MinorEdge::Skip => continue,
+                MinorEdge::NoscanPromoted => {
+                    marked += 1;
+                    tracer.wake(object);
+                    // SAFETY: freshly promoted immutable leaf; collector owns its flags.
+                    unsafe { update_flags(object, promoted) };
+                    fieldless_survivors += 1;
+                    continue;
+                }
+                MinorEdge::Fresh { aged } => (aged, true),
+                MinorEdge::Outside => {
+                    let Some((old, true)) = self.large.mark(addr, walk) else {
+                        continue;
+                    };
+                    (old, false)
+                }
+            };
             marked += 1;
             tracer.wake(object);
-            if !old && walk != Mark::Rescue {
-                // SAFETY: the newly marked object is allocated and the collector owns its flags.
-                unsafe {
-                    if MAJOR {
-                        let byte = super::gc_byte(object);
-                        let flags = GcFlags::from_bits(byte.read());
-                        if !flags.contains(GcFlags::OLD) {
-                            byte.write(promoted(flags).bits());
-                        }
-                    } else {
-                        update_flags(object, promoted);
-                    }
-                }
-            }
-            // SAFETY: allocated objects start with a header written at allocation.
-            let header = unsafe { object.as_ref() };
-            let ty = header.ty();
-            let fieldless = header.flags().contains(GcFlags::NO_FIELDS);
-            if !MAJOR && fieldless && arena_mark.is_some() && walk == Mark::Minor {
-                fieldless_survivors += 1;
-            }
-            if aging {
-                // A kept object must be promotable if rescanning all affected owners
-                // exceeds the limit. Remember promoted owners even if their current
-                // fields go old together: a store can elide its barrier across this minor.
-                if old {
-                    self.kept.push(object);
-                } else if fieldless {
-                    // No mutable field can acquire a reference; an old type remains old
-                    // throughout a minor, and changing a published type uses its own barrier.
-                    if ty != old_leaf_type {
-                        if self.is_old(ty.addr()) {
-                            old_leaf_type = ty;
-                        } else {
-                            self.carried.push(object);
-                        }
-                    }
-                } else {
-                    self.carried.push(object);
-                }
-            }
-            if MAJOR && fieldless {
-                if ty != last_leaf_type {
-                    tracer.object(ty);
-                    last_leaf_type = ty;
-                }
-                continue;
-            }
-            let slot = header.kind() as usize & (last_types.len() - 1);
-            let last = &mut last_types[slot];
-            if ty != *last {
-                tracer.object(ty);
-                *last = ty;
-            }
-            if !fieldless {
-                self.trace_fields(object, tracer);
-            }
+            self.scan_marked_object::<false>(
+                object,
+                old,
+                in_arena,
+                walk,
+                aging,
+                tracer,
+                &mut last_types,
+                &mut last_leaf_type,
+                &mut old_leaf_type,
+                &mut fieldless_survivors,
+            );
         }
-        if !MAJOR && walk == Mark::Minor {
+        if walk == Mark::Minor {
             self.nursery.note_fieldless(fieldless_survivors);
         }
         tracer.end_shared_owner_dedup();
         tracer.is_empty()
+    }
+
+    /// Green Tea span-based marking walk for `Mark::Major`:
+    ///
+    /// - Uses compact per-chunk `GtChunk` side bitmaps (`seen` / `scanned`) for low TLB
+    ///   footprint and `Space::Noscan` zero-object-touch marking of old immutable leaves.
+    /// - Hands off to [`parallel::mark_parallel`] once `span_queue` exceeds
+    ///   [`PARALLEL_SPAN_THRESHOLD`] spans (when not in stress mode or ephemeron settling).
+    /// - Falls back to serial FIFO span scanning with intra-span L1 drain and single-object
+    ///   representative optimization for small heaps / incremental slices.
+    fn mark_major_greentea(&mut self, tracer: &mut Tracer, budget: usize) -> bool {
+        let mut marked = 0;
+        let mut last_types = [ptr::null_mut(); 32];
+        let mut last_leaf_type = ptr::null_mut();
+        let mut old_leaf_type = ptr::null_mut();
+        let mut fieldless_survivors = 0;
+        let mut tried_parallel = false;
+        tracer.begin_shared_owner_dedup();
+
+        while marked < budget {
+            // Phase 0: If `tracer.pending` already holds a massive edge batch (e.g. from a
+            // 500k-element List/Dict or large root set), hand it directly to parallel oblet
+            // marking instead of draining it serially on thread 0.
+            if !self.config.stress
+                && tracer.has_no_waiting()
+                && tracer.pending().len() >= PARALLEL_EDGE_THRESHOLD
+                && budget.saturating_sub(marked) >= 4096
+            {
+                let mut initial = self.span_queue.take_all();
+                let rem_budget = if budget == usize::MAX {
+                    usize::MAX
+                } else {
+                    budget - marked
+                };
+                let record_extents = tracer.is_recording_extents();
+                if let Some(outcome) = parallel::mark_parallel(
+                    self.arenas.parallel_view(),
+                    &self.kinds,
+                    &mut initial,
+                    tracer.pending_mut(),
+                    record_extents,
+                    rem_budget,
+                ) {
+                    marked += outcome.marked;
+                    for object in outcome.young_to_promote {
+                        // SAFETY: workers joined; collector owns header flags serially.
+                        unsafe {
+                            let byte = super::gc_byte(object);
+                            let flags = GcFlags::from_bits(byte.read());
+                            if !flags.contains(GcFlags::OLD) {
+                                byte.write(promoted(flags).bits());
+                            }
+                        }
+                    }
+                    for worker_tracer in outcome.tracers {
+                        tracer.merge_from_worker(worker_tracer);
+                    }
+                    self.medium_work.extend(outcome.medium_defer);
+                    self.span_queue.extend_from(outcome.leftover_spans);
+                    tracer.pending_mut().extend(outcome.leftover_edges);
+                    for object in outcome.serial_defer {
+                        self.trace_fields(object, tracer);
+                    }
+                    tried_parallel = true;
+                    continue;
+                }
+                self.span_queue.extend_from(initial);
+            }
+
+            // Phase 1: Drain newly emitted edges into compact `GtChunk` bitmaps (`SpanQueue`)
+            // and the non-Green-Tea object worklist.
+            while let Some(object) = tracer.pop() {
+                let addr = object.addr().get();
+                match self.arenas.mark_gt_major(addr, None) {
+                    GtMajorEdge::Skip => {}
+                    GtMajorEdge::NoscanOld => {
+                        marked += 1;
+                        tracer.wake(object);
+                    }
+                    GtMajorEdge::NoscanYoung => {
+                        marked += 1;
+                        tracer.wake(object);
+                        // SAFETY: newly marked young leaf; collector owns its flags.
+                        unsafe {
+                            let byte = super::gc_byte(object);
+                            let flags = GcFlags::from_bits(byte.read());
+                            if !flags.contains(GcFlags::OLD) {
+                                byte.write(promoted(flags).bits());
+                            }
+                        }
+                    }
+                    GtMajorEdge::GtMarked | GtMajorEdge::GtSelfHit => {
+                        tracer.wake(object);
+                    }
+                    GtMajorEdge::GtEnqueue(span) => {
+                        tracer.wake(object);
+                        self.span_queue.push_back(span);
+                    }
+                    GtMajorEdge::NonGt => {
+                        self.medium_work.push(object);
+                    }
+                }
+            }
+
+            // Phase 1b: Hand off to parallel STW Green Tea marking once enough spans are queued.
+            if !self.config.stress
+                && tracer.has_no_waiting()
+                && self.span_queue.len() >= PARALLEL_SPAN_THRESHOLD
+                && budget.saturating_sub(marked) >= 4096
+                && (!tried_parallel || self.span_queue.len() >= PARALLEL_SPAN_THRESHOLD * 2)
+            {
+                let mut initial = self.span_queue.take_all();
+                let rem_budget = if budget == usize::MAX {
+                    usize::MAX
+                } else {
+                    budget - marked
+                };
+                let record_extents = tracer.is_recording_extents();
+                if let Some(outcome) = parallel::mark_parallel(
+                    self.arenas.parallel_view(),
+                    &self.kinds,
+                    &mut initial,
+                    tracer.pending_mut(),
+                    record_extents,
+                    rem_budget,
+                ) {
+                    marked += outcome.marked;
+                    for object in outcome.young_to_promote {
+                        // SAFETY: workers joined; collector owns header flags serially.
+                        unsafe {
+                            let byte = super::gc_byte(object);
+                            let flags = GcFlags::from_bits(byte.read());
+                            if !flags.contains(GcFlags::OLD) {
+                                byte.write(promoted(flags).bits());
+                            }
+                        }
+                    }
+                    for worker_tracer in outcome.tracers {
+                        tracer.merge_from_worker(worker_tracer);
+                    }
+                    self.medium_work.extend(outcome.medium_defer);
+                    self.span_queue.extend_from(outcome.leftover_spans);
+                    tracer.pending_mut().extend(outcome.leftover_edges);
+                    for object in outcome.serial_defer {
+                        self.trace_fields(object, tracer);
+                    }
+                    tried_parallel = true;
+                    continue;
+                }
+                self.span_queue.extend_from(initial);
+                tried_parallel = true;
+            }
+
+            // Phase 2: Drain one non-Green-Tea object (`> 512 B` medium arena or large object).
+            if let Some(object) = self.medium_work.pop() {
+                let addr = object.addr().get();
+                let arena_mark = self.arenas.mark_medium(addr, Mark::Major, false);
+                let (old, fresh) = arena_mark
+                    .or_else(|| self.large.mark(addr, Mark::Major))
+                    .unwrap_or((false, false));
+                if !fresh {
+                    continue;
+                }
+                marked += 1;
+                tracer.wake(object);
+                self.scan_marked_object::<true>(
+                    object,
+                    old,
+                    arena_mark.is_some(),
+                    Mark::Major,
+                    false,
+                    tracer,
+                    &mut last_types,
+                    &mut last_leaf_type,
+                    &mut old_leaf_type,
+                    &mut fieldless_survivors,
+                );
+                continue;
+            }
+
+            // Phase 3: Pop the oldest (ripest) `8 KiB` Green Tea span from the FIFO queue.
+            let Some(mut span_ptr) = self.span_queue.pop_front() else {
+                break;
+            };
+            let (mut is_hit, rep, words, sub, base, slot_size, chunk_ptr) = {
+                // SAFETY: `span_ptr` is an active `GtSpan` inside a live `GtChunk`.
+                let span = unsafe { span_ptr.as_mut() };
+                span.set_queued(false);
+                (
+                    span.is_hit(),
+                    span.representative(),
+                    span.word_count(),
+                    span.sub_index(),
+                    span.base(),
+                    span.slot_size(),
+                    span.chunk_ptr(),
+                )
+            };
+
+            // Intra-span L1 drain loop.
+            loop {
+                let mut unfinished = false;
+                if is_hit {
+                    for word in 0..words {
+                        let mut delta = {
+                            // SAFETY: exclusive serial access to `GtChunk` bitmaps.
+                            let gt = unsafe { &mut *chunk_ptr };
+                            *gt.seen[sub][word].get_mut() & !*gt.scanned[sub][word].get_mut()
+                        };
+                        while delta != 0 {
+                            if marked >= budget {
+                                unfinished = true;
+                                break;
+                            }
+                            let tz = delta.trailing_zeros() as usize;
+                            let bit = 1_u64 << tz;
+                            delta &= delta - 1;
+                            // SAFETY: exclusive serial access to `GtChunk` bitmaps.
+                            unsafe { *(*chunk_ptr).scanned[sub][word].get_mut() |= bit };
+                            let slot = word * 64 + tz;
+                            // SAFETY: `slot < slot_count`.
+                            let object = unsafe { base.add(slot * slot_size) }.cast();
+                            marked += 1;
+                            self.scan_marked_object::<true>(
+                                object,
+                                false,
+                                true,
+                                Mark::Major,
+                                false,
+                                tracer,
+                                &mut last_types,
+                                &mut last_leaf_type,
+                                &mut old_leaf_type,
+                                &mut fieldless_survivors,
+                            );
+                        }
+                        if unfinished {
+                            break;
+                        }
+                    }
+                } else {
+                    let word = rep >> 6;
+                    let bit = 1_u64 << (rep & 63);
+                    let claimed = {
+                        // SAFETY: exclusive serial access to `GtChunk` bitmaps.
+                        let gt = unsafe { &mut *chunk_ptr };
+                        let seen = *gt.seen[sub][word].get_mut();
+                        let scanned = gt.scanned[sub][word].get_mut();
+                        if (seen & !*scanned & bit) != 0 {
+                            *scanned |= bit;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if claimed {
+                        // SAFETY: `rep < slot_count`.
+                        let object = unsafe { base.add(rep * slot_size) }.cast();
+                        marked += 1;
+                        self.scan_marked_object::<true>(
+                            object,
+                            false,
+                            true,
+                            Mark::Major,
+                            false,
+                            tracer,
+                            &mut last_types,
+                            &mut last_leaf_type,
+                            &mut old_leaf_type,
+                            &mut fieldless_survivors,
+                        );
+                    }
+                }
+
+                if unfinished {
+                    // SAFETY: active `GtSpan`.
+                    let span = unsafe { span_ptr.as_mut() };
+                    if span.is_queued() {
+                        span.set_hit(true);
+                    } else {
+                        span.set_queued(true);
+                        span.set_hit(true);
+                        self.span_queue.push_front(span_ptr);
+                    }
+                    break;
+                }
+
+                let mut self_hit = false;
+                while let Some(object) = tracer.pop() {
+                    let addr = object.addr().get();
+                    match self.arenas.mark_gt_major(addr, Some(span_ptr)) {
+                        GtMajorEdge::Skip => {}
+                        GtMajorEdge::NoscanOld => {
+                            marked += 1;
+                            tracer.wake(object);
+                        }
+                        GtMajorEdge::NoscanYoung => {
+                            marked += 1;
+                            tracer.wake(object);
+                            // SAFETY: newly marked young leaf; collector owns its flags.
+                            unsafe {
+                                let byte = super::gc_byte(object);
+                                let flags = GcFlags::from_bits(byte.read());
+                                if !flags.contains(GcFlags::OLD) {
+                                    byte.write(promoted(flags).bits());
+                                }
+                            }
+                        }
+                        GtMajorEdge::GtMarked => {
+                            tracer.wake(object);
+                        }
+                        GtMajorEdge::GtSelfHit => {
+                            tracer.wake(object);
+                            self_hit = true;
+                        }
+                        GtMajorEdge::GtEnqueue(span) => {
+                            tracer.wake(object);
+                            self.span_queue.push_back(span);
+                        }
+                        GtMajorEdge::NonGt => {
+                            self.medium_work.push(object);
+                        }
+                    }
+                }
+
+                if !self_hit {
+                    break;
+                }
+                if marked >= budget {
+                    // SAFETY: active `GtSpan` with newly-marked intra-span slots.
+                    let span = unsafe { span_ptr.as_mut() };
+                    if span.is_queued() {
+                        span.set_hit(true);
+                    } else {
+                        span.set_queued(true);
+                        span.set_hit(true);
+                        self.span_queue.push_front(span_ptr);
+                    }
+                    break;
+                }
+                is_hit = true;
+            }
+        }
+
+        tracer.end_shared_owner_dedup();
+        tracer.is_empty() && self.medium_work.is_empty() && self.span_queue.is_empty()
+    }
+
+    /// Promotes header flags as needed and traces `object`'s type and outgoing fields into
+    /// `tracer`.
+    #[inline(always)]
+    #[expect(clippy::too_many_arguments, reason = "hot mark-loop state passed in registers")]
+    fn scan_marked_object<const MAJOR: bool>(
+        &mut self,
+        object: NonNull<GcHeader>,
+        old: bool,
+        in_arena: bool,
+        walk: Mark,
+        aging: bool,
+        tracer: &mut Tracer,
+        last_types: &mut [*mut abi::OpaqueType; 32],
+        last_leaf_type: &mut *mut abi::OpaqueType,
+        old_leaf_type: &mut *mut abi::OpaqueType,
+        fieldless_survivors: &mut usize,
+    ) {
+        if !old && walk != Mark::Rescue {
+            // SAFETY: the newly scanned object is allocated and the collector owns its flags.
+            unsafe {
+                if MAJOR {
+                    let byte = super::gc_byte(object);
+                    let flags = GcFlags::from_bits(byte.read());
+                    if !flags.contains(GcFlags::OLD) {
+                        byte.write(promoted(flags).bits());
+                    }
+                } else {
+                    update_flags(object, promoted);
+                }
+            }
+        }
+        // SAFETY: allocated objects start with a header written at allocation.
+        let header = unsafe { object.as_ref() };
+        let ty = header.ty();
+        let fieldless = header.flags().contains(GcFlags::NO_FIELDS);
+        if !MAJOR && fieldless && in_arena && walk == Mark::Minor {
+            *fieldless_survivors += 1;
+        }
+        if aging {
+            if old {
+                self.kept.push(object);
+            } else if fieldless {
+                if ty != *old_leaf_type {
+                    if self.is_old(ty.addr()) {
+                        *old_leaf_type = ty;
+                    } else {
+                        self.carried.push(object);
+                    }
+                }
+            } else {
+                self.carried.push(object);
+            }
+        }
+        if MAJOR && fieldless {
+            if ty != *last_leaf_type {
+                tracer.object(ty);
+                *last_leaf_type = ty;
+            }
+            return;
+        }
+        let slot = header.kind() as usize & (last_types.len() - 1);
+        let last = &mut last_types[slot];
+        if ty != *last {
+            tracer.object(ty);
+            *last = ty;
+        }
+        if !fieldless {
+            self.trace_fields(object, tracer);
+        }
     }
 
     /// Whether this minor may age fieldless arena objects, after any measurement override.
@@ -1940,11 +2328,20 @@ impl Heap {
         }
     }
 
-    /// Whether the object starting at `addr` is marked; addresses outside the heap count as
-    /// marked because they are never collected.
+    /// Whether the object starting at `addr` is marked (`seen`); addresses outside the heap
+    /// count as marked because they are never collected.
     pub(super) fn is_marked(&self, addr: usize) -> bool {
         self.arenas
             .is_marked(addr)
+            .or_else(|| self.large.is_marked(addr))
+            .unwrap_or(true)
+    }
+
+    /// Whether the object starting at `addr` is fully scanned (black: `scanned` in Green Tea
+    /// spans, `MARKS` in medium arenas and large objects).
+    pub(super) fn is_black(&self, addr: usize) -> bool {
+        self.arenas
+            .is_black(addr)
             .or_else(|| self.large.is_marked(addr))
             .unwrap_or(true)
     }
@@ -1978,7 +2375,10 @@ impl Heap {
         } else {
             self.nursery.bytes / ARENA_SIZE
         };
-        let small = self.arenas.sweep(scope, poison, cache_chunks, &mut release);
+        let allow_parallel = !self.config.stress && self.observer.is_none();
+        let small = self
+            .arenas
+            .sweep(scope, poison, cache_chunks, allow_parallel, &mut release);
         let large = self.large.sweep(scope, poison, &mut release);
         if scope == Scope::Full {
             // Every survivor is old now, and objects the list held may have died.
