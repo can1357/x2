@@ -595,7 +595,7 @@ impl<'a> Parser<'a> {
         if text.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(TemplateNode::Text(text.to_owned())))
+            Ok(Some(TemplateNode::Text(decode_html_entities(text))))
         }
     }
 
@@ -2281,6 +2281,63 @@ fn is_valid_format_spec(spec: &str) -> bool {
         i += 1;
     }
     i == chars.len()
+}
+
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let candidate = &after[..semi];
+            if !candidate.contains('&')
+                && let Some(decoded) = decode_entity(candidate)
+            {
+                out.push_str(&decoded);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_entity(name: &str) -> Option<String> {
+    let named = match name {
+        "lt" => "<",
+        "gt" => ">",
+        "amp" => "&",
+        "quot" => "\"",
+        "apos" => "'",
+        "nbsp" => "\u{00a0}",
+        "middot" => "\u{00b7}",
+        "rarr" => "\u{2192}",
+        "larr" => "\u{2190}",
+        "mdash" => "\u{2014}",
+        "ndash" => "\u{2013}",
+        "hellip" => "\u{2026}",
+        "copy" => "\u{00a9}",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return Some(named.to_owned());
+    }
+    if let Some(num) = name.strip_prefix('#') {
+        let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            num.parse::<u32>().ok()?
+        };
+        return char::from_u32(code).map(|c| c.to_string());
+    }
+    None
 }
 
 fn trim_boundary_whitespace(nodes: &mut Vec<TemplateNode>) {
