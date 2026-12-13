@@ -1658,6 +1658,9 @@ pub fn js_square(rt: &mut Rt, a: crate::Gc<int::BigInt>) -> PyResult<Value> {
 pub fn js_magnitude_arithmetic(
     rt: &mut Rt, op: BinOp, left: crate::Gc<int::BigInt>, right: crate::Gc<int::BigInt>,
 ) -> Option<PyResult<Value>> {
+    if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) {
+        return js_bitwise_magnitudes(rt, op, left, right);
+    }
     if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod) {
         return None;
     }
@@ -1677,6 +1680,43 @@ pub fn js_magnitude_arithmetic(
         return Some(result);
     }
     Some(magnitude_arithmetic::<true>(rt, out, op, lhs, (rhs, neg_b, b)))
+}
+
+/// `&`, `|` or `^` of two non-negative inline magnitudes straight into the result's limbs, as
+/// the exact Python kernels do it; `None` for a negative operand (two's complement).
+fn js_bitwise_magnitudes(
+    rt: &mut Rt, op: BinOp, left: crate::Gc<int::BigInt>, right: crate::Gc<int::BigInt>,
+) -> Option<PyResult<Value>> {
+    let (false, a) = left.magnitude()? else { return None };
+    let (false, b) = right.magnitude()? else { return None };
+    let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+    let (m, n) = (b.len(), a.len());
+    let out = int::Output::Js(left.ty());
+    let result = match op {
+        BinOp::And => {
+            let mut len = m;
+            while len > 0 && a[len - 1] & b[len - 1] == 0 {
+                len -= 1;
+            }
+            out.fill(rt, false, len, |dest| {
+                int::magnitude::and_words(dest, &a[..len], &b[..len]);
+                len
+            })
+        }
+        _ => out.fill(rt, false, n, |dest| {
+            let (low, high) = dest.split_at_mut(m);
+            if op == BinOp::Or {
+                int::magnitude::or_words(low, &a[..m], b);
+            } else {
+                int::magnitude::xor_words(low, &a[..m], b);
+            }
+            int::magnitude::copy_words(high, &a[m..]);
+            n
+        }),
+    };
+    // The objects own the borrowed magnitudes across the result's allocation.
+    black_box((left, right));
+    Some(result)
 }
 
 /// Whether two observed integer operands fit the temporary product of [`js_product_remainder`].

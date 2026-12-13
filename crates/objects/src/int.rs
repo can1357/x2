@@ -22,6 +22,7 @@ pub(crate) mod magnitude;
 mod methods;
 mod ntt;
 mod product;
+mod radix;
 
 pub use methods::parse_new;
 pub(crate) use methods::{bind, keyword_len};
@@ -357,6 +358,26 @@ impl Output {
         } else {
             allocate_limbs(rt, ty, false, &[n as u64, (n >> 64) as u64])
         }
+    }
+
+    /// The int of `text`: one or more unsigned digits of the power-of-two `radix` (2 to 32,
+    /// letters in either case), without a prefix. `None` when `text` is anything else.
+    ///
+    /// # Panics
+    /// When `radix` is not a power of two from 2 to 32.
+    pub fn from_pow2_digits(self, rt: &mut Rt, text: &[u8], radix: u32) -> Option<PyResult<Value>> {
+        let bits = radix::digit_bits(radix).expect("power-of-two radix");
+        if text.is_empty() {
+            return None;
+        }
+        let capacity = radix::parse_capacity(text.len(), bits);
+        let mut valid = false;
+        // An invalid digit is found in the same pass; its unpublished result is dropped.
+        let result = self.fill(rt, false, capacity, |out| {
+            valid = radix::parse(text, bits, out);
+            capacity
+        });
+        (valid || result.is_err()).then_some(result)
     }
 
     #[inline]
@@ -1195,17 +1216,49 @@ pub fn multiply(x: &Integer, y: &Integer) -> Integer {
 
 /// Lower-case, unsigned magnitude digits in radix 2, 8 or 16, without a prefix.
 pub fn radix_text(value: Value, radix: u32) -> String {
-    if let Some(small) = small(value) {
-        let magnitude = small.unsigned_abs();
-        match radix {
-            2 => format!("{magnitude:b}"),
-            8 => format!("{magnitude:o}"),
-            16 => format!("{magnitude:x}"),
-            _ => unreachable!("formatting radix"),
-        }
-    } else {
-        with_big(value, |number| number.magnitude().to_str_radix(radix))
+    let bits = match radix {
+        2 | 8 | 16 => radix.trailing_zeros(),
+        _ => unreachable!("formatting radix"),
+    };
+    let text = with_pow2_digits(value, bits, |words, len| {
+        let mut text = vec![0; len];
+        radix::write(words, bits, &mut text);
+        text
+    });
+    String::from_utf8(text).expect("ASCII digits")
+}
+
+/// `value`'s text in `radix` (2 to 36): lowercase digits after a `-` when negative, `0` for
+/// zero, as JavaScript's `BigInt.prototype.toString` and Python's unprefixed formats write
+/// it. Power-of-two radixes print the limbs directly.
+pub fn radix_string(rt: &mut Rt, value: Value, radix: u32) -> PyResult<Value> {
+    let Some(bits) = radix::digit_bits(radix) else {
+        let text = if radix == 10 { decimal_text(value) } else { with_big(value, |n| n.to_str_radix(radix)) };
+        return string::from_str(rt, &text);
+    };
+    let sign = usize::from(is_negative(value));
+    with_pow2_digits(value, bits, |words, len| {
+        string::from_ascii_fn(rt, sign + len, |out| {
+            out[..sign].fill(b'-');
+            radix::write(words, bits, &mut out[sign..]);
+        })
+    })
+}
+
+/// Calls `f` with `value`'s magnitude limbs (least significant first, normalized) and the
+/// number of digits of `bits` bits each that print them.
+fn with_pow2_digits<T>(value: Value, bits: u32, f: impl FnOnce(&[u64], usize) -> T) -> T {
+    let mut scratch = [0; 2];
+    if let Some((_, words)) = limbs(&value, &mut scratch) {
+        let result = f(words, radix::digit_count(words, bits));
+        // `words` may borrow the payload; keep its owner live across `f`.
+        black_box(value);
+        return result;
     }
+    with_big(value, |number| {
+        let words = number.magnitude().to_u64_digits();
+        f(&words, radix::digit_count(&words, bits))
+    })
 }
 
 /// Python decimal representation with the runtime's integer-string digit limit.

@@ -12,7 +12,8 @@ use objects::dict::{self, Dict};
 use objects::number::{BinOp, UnaryOp};
 use objects::string::Str;
 use objects::{
-    BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, int, numeric, typeops,
+    BuiltinType, Gc, LeafArg, MethodDef, NativeFn, PyResult, Rt, SigEffects, Type, TypeFlags, int,
+    numeric, typeops,
 };
 
 use super::ops_helpers::{is_js_space, js_to_number, to_primitive};
@@ -164,10 +165,33 @@ fn parse(text: &str) -> Option<BigInt> {
     BigInt::parse_bytes(digits.as_bytes(), radix)
 }
 
-fn parse_string(rt: &mut Rt, value: Gc<Str>) -> PyResult<Option<Value>> {
-    parse(&rust_text(value))
-        .map(|value| int::from_big(rt, value))
-        .transpose()
+/// `StringToBigInt`: the integer-kernel operand (see [`integer`]) of `value`, made in `out`'s
+/// representation when it is `0x`, `0o` or `0b` digits, or `None` for no BigInt literal.
+/// Latin-1 text is read in place; the radix prefixes pack their digits straight into limbs.
+fn parse_string(rt: &mut Rt, value: Gc<Str>, out: int::Output) -> PyResult<Option<Value>> {
+    let Some(units) = objects::string::narrow_units(&value) else {
+        return parse(&rust_text(value)).map(|value| int::from_big(rt, value)).transpose();
+    };
+    let space = |c: &u8| is_js_space(char::from(*c));
+    let start = units.iter().position(|c| !space(c)).unwrap_or(units.len());
+    let end = units.iter().rposition(|c| !space(c)).map_or(start, |last| last + 1);
+    let text = &units[start..end];
+    let radix = match text {
+        [b'0', b'x' | b'X', ..] => 16,
+        [b'0', b'o' | b'O', ..] => 8,
+        [b'0', b'b' | b'B', ..] => 2,
+        // Decimal digits and signs are ASCII: other Latin-1 text is no literal.
+        _ if text.is_ascii() => {
+            let text = core::str::from_utf8(text).expect("ASCII");
+            return parse(text).map(|value| int::from_big(rt, value)).transpose();
+        }
+        _ => return Ok(None),
+    };
+    let Some(n) = out.from_pow2_digits(rt, &text[2..], radix) else {
+        return Ok(None);
+    };
+    let n = n?;
+    Ok(Some(integer(n).unwrap_or(n)))
 }
 
 fn convert(rt: &mut Rt, value: Value, allow_number: bool) -> PyResult<Value> {
@@ -179,7 +203,8 @@ fn convert(rt: &mut Rt, value: Value, allow_number: bool) -> PyResult<Value> {
         return Ok(int_value(i64::from(value.as_bool())));
     }
     if let Some(text) = Gc::<Str>::exact(value) {
-        return parse_string(rt, text)?.ok_or_else(|| syntax_error(rt, TO_BIGINT_SYNTAX));
+        let out = output(rt)?;
+        return parse_string(rt, text, out)?.ok_or_else(|| syntax_error(rt, TO_BIGINT_SYNTAX));
     }
     if allow_number {
         if value.is_int() || value.is_bigint() {
@@ -255,12 +280,7 @@ fn to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             radix as u32
         }
     };
-    let text = if radix == 10 {
-        int::decimal_text(n)
-    } else {
-        int::with_big(n, |n| n.to_str_radix(radix))
-    };
-    new_str(rt, &text)
+    int::radix_string(rt, n, radix)
 }
 
 /// `BigInt.prototype.toLocaleString(locales, options)`: JSC's `bigIntProtoFuncToLocaleString`,
@@ -341,7 +361,7 @@ pub(super) fn compare(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<O
 
 fn compare_operand(rt: &mut Rt, value: Value) -> PyResult<Option<Value>> {
     if let Some(text) = Gc::<Str>::exact(value) {
-        return parse_string(rt, text);
+        return parse_string(rt, text, int::Output::Python);
     }
     if value.is_int() || value.is_bigint() || value.is_bool() {
         return Ok(Some(value));
@@ -644,7 +664,11 @@ const fn proto_method(
 }
 
 static PROTO_METHODS: &[MethodDef] = &js_receivers([
-    proto_method("toString", to_string).with_js_length(0),
+    // `thisBigIntValue` reads a BigInt or its wrapper's payload; a number radix converts
+    // without guest code.
+    proto_method("toString", to_string)
+        .with_js_length(0)
+        .as_leaf_when(SigEffects::ALLOCATES.union(SigEffects::THROWS), &[LeafArg::Any, LeafArg::Number]),
     proto_method("toLocaleString", to_locale_string).with_js_length(0),
     proto_method("valueOf", value_of).with_js_length(0),
 ]);
