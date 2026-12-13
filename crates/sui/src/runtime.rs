@@ -522,6 +522,9 @@ impl SuiRuntime {
             inst.root_fragment = Some(root_frag);
         }
         self.sync_all_pub_masks(vm);
+        if self.bus.borrow().stats().pending_dirty > 0 {
+            self.flush_dirty(vm, host);
+        }
         Ok(id)
     }
 
@@ -1421,16 +1424,14 @@ impl SuiRuntime {
 
             let root_slot = self.memos.get(memo_idx).expect("memo").root_slot;
             let prev_val = Self::get_root(vm, root_slot);
-            let mut bus = self.bus.borrow_mut();
             let (val, _changed) = self.memos.eval_or_cached(
                 vm,
-                &mut bus,
+                &self.bus,
                 memo_idx,
                 prev_val,
                 topics,
                 |vm| eval_expression(vm, lang, &expr.source, scope),
             )?;
-            drop(bus);
             Self::set_root(vm, root_slot, val);
             self.sync_all_pub_masks(vm);
             return Ok(val);

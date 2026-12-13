@@ -9,6 +9,7 @@
 //! - If the recomputed `Value` equals the previous cached `Value` (structural/value equality),
 //!   downstream DOM slots are skipped completely!
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use abi::Value;
@@ -134,10 +135,13 @@ impl MemoStore {
 
     /// Evaluates memo `idx` if dirty (subscribing its topics in `bus`), returning
     /// `(value, changed)` where `changed` is `false` on cache hit or equal recompute!
+    ///
+    /// Takes `bus: &RefCell<UiPubSub>` rather than `&mut UiPubSub` so the borrow is NOT held
+    /// while `eval_fn` executes guest Python/JS code (which may itself publish mutations).
     pub fn eval_or_cached<E>(
         &mut self,
         vm: &mut VmThread,
-        bus: &mut UiPubSub,
+        bus: &RefCell<UiPubSub>,
         idx: usize,
         prev_val: Value,
         topics: Vec<Topic>,
@@ -156,7 +160,11 @@ impl MemoStore {
         }
 
         let new_val = eval_fn(vm)?;
-        bus.set_topics(sub, topics);
+        {
+            let mut b = bus.borrow_mut();
+            b.set_topics(sub, topics);
+            b.clear_dirty(sub);
+        }
 
         let unchanged = had_prev && values_structurally_equal(prev_val, new_val);
         if let Some(node) = self.get_mut(idx) {

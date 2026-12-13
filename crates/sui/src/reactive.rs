@@ -303,6 +303,13 @@ impl UiPubSub {
         out
     }
 
+    /// Clears `sub` from the pending dirty set/queue (preventing a subscriber or memo from
+    /// self-retriggering on mutations performed during its own evaluation).
+    pub fn clear_dirty(&mut self, sub: SubscriberId) {
+        self.dirty_set.remove(sub.0);
+        self.dirty_queue.retain(|&s| s != sub);
+    }
+
     /// Whether any subscriber is currently dirty.
     #[must_use]
     pub fn has_dirty(&self) -> bool {
