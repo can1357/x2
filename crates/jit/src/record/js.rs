@@ -7,9 +7,8 @@
 //!   results convert to `flt` for the JS Number representation; rounded products and mixed
 //!   arithmetic use binary64. Integer `%` uses sign-normalized `MOD` with JS signed zero;
 //!   floating `%` and `**` use pure native helpers. `str + str` reuses `str_concat`.
-//! - The 32-bit bitwise operators widen to `i64` (`CONV int.i64`, or the pure `js_to_int32`
-//!   helper of a float), operate on `i64` and truncate through `i32`/`u32`: no call, no
-//!   overflow exit.
+//! - The 32-bit bitwise operators widen to `i64` (`CONV int.i64`, or the inline `FTOI32` of a
+//!   float), operate on `i64` and truncate through `i32`/`u32`: no call, no overflow exit.
 //! - Numeric comparisons produce booleans as values; branches guard the observed outcome,
 //!   except that a branch heading a small numeric diamond, or a small numeric tail of an
 //!   inlined function, records both successors and merges them with `SELECT` ([`diamond`]).
@@ -249,10 +248,11 @@ fn i64_to_int(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
 }
 
 /// The number `r` (`int` or `flt`) as an `i64` whose low 32 bits are its `ToInt32`: the
-/// widened `int`, or the `js_to_int32` helper of a float.
+/// widened `int`, or the inline `FTOI32` of a float (its `ToUint32`, the same low bits).
 pub(super) fn int32_input(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
     if rec.ty(r) == IrType::FLT {
-        helpers::call(rec, helpers::JS_TO_INT32, &[r])
+        let low = rec.emit(IrOp::FTOI32, IrType::U32, r.0, 0)?;
+        conv(rec, low, IrType::U32, IrType::I64)
     } else {
         conv(rec, r, IrType::INT, IrType::I64)
     }
@@ -3532,6 +3532,14 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         && let Some(value) = named_site_property(rec, insn, name, text)?
     {
         Some(Some((observed, value)))
+    } else if primitive_obj(rec, object, &BIGINT_OBJ)
+        && let Some(ty) = vm(rec).registered_type(&js_runtime::JS_BIGINT_TYPE)
+    {
+        // A BigInt has no own properties: the lookup starts at `BigInt.prototype` for every
+        // value of the exact BigInt type (`Object(1n)` wrappers have their own type).
+        let receiver = rec.get(insn.b)?;
+        access::guard_type_is(rec, receiver, ty)?;
+        chain_property(rec, js_runtime::bigint_proto(vm(rec)), None, key, true)?
     } else if let Some(proto) = primitive_proto(rec, object) {
         rec.get(insn.b)?;
         if guard_no_array_properties(rec, insn.b, object, Some(name))? {

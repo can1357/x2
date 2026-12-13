@@ -2254,8 +2254,27 @@ impl Recorder {
         }
     }
 
+    /// True when the JavaScript `insn`, which keeps a pure run going ([`Self::continues_run`]),
+    /// starts one ([`Self::begin_run`]): int arithmetic (index computations), a cell read or a
+    /// pure string method's load. Guards up to the run's end then exit to the state before it
+    /// and the interpreter computes its registers again, so no snapshot holds the intermediate
+    /// values (indices, character codes), which compiled code then neither boxes nor keeps.
+    /// Float arithmetic starts none: its exits keep their own resume points, so the side
+    /// traces of a value changing type count against separate sites.
+    fn starts_run(&self, insn: &Insn) -> bool {
+        let int = |value: Value| value.is_int();
+        self.code.has_flags(CodeFlags::JS)
+            && match insn.op {
+                Op::JS_BINOP => int(self.value(insn.b)) && int(self.value(insn.c)),
+                Op::JS_BINOP_K => int(self.value(insn.b)) && self.code.consts().get(insn.c).copied().is_some_and(int),
+                Op::LOAD_CELL | Op::JS_LOAD_METHOD => true,
+                _ => false,
+            }
+    }
+
     /// True when `insn` keeps a pure run going: it writes only registers, from constants or
     /// exact builtin values (ints, floats, bools, `None`, strs), and jumps only forward.
+    /// JavaScript also reads cells, number elements of typed arrays and a string's code units.
     fn continues_run(&self, insn: &Insn) -> bool {
         let primitive = vm::js_runtime::js_leaf_primitive;
         let js = self.code.has_flags(CodeFlags::JS);
@@ -2283,16 +2302,30 @@ impl Recorder {
             Op::LOAD_GLOBAL if js => self.code.global_sites().get(insn.d as usize)
                 .is_some_and(|site| name_is(site.name, b"String")),
             Op::JS_LOAD_METHOD => self.value(insn.b).is_str()
-                && self.code.attr_sites().get(insn.c)
-                    .is_some_and(|site| name_is(site.name, b"padStart") || name_is(site.name, b"padEnd")),
+                && self.code.attr_sites().get(insn.c).is_some_and(|site| {
+                    [b"padStart".as_slice(), b"padEnd", b"charCodeAt", b"codePointAt"]
+                        .iter()
+                        .any(|name| name_is(site.name, name))
+                }),
+            Op::LOAD_CELL => js,
+            Op::JS_GET_ELEM if js => {
+                self.value(insn.c).is_int()
+                    && vm::js_runtime::buffers::typed_array(&self.value(insn.b))
+                        .is_some_and(|array| !array.kind().is_bigint())
+            }
             Op::CALL if js => insn.c == 1 && insn.b.checked_sub(2)
                 .is_some_and(|callee| calls::string_conversion(self, self.value(callee), insn.b).is_some()),
             Op::CALL_METHOD if js => self.value(insn.b).is_str()
                 && insn.b.checked_sub(2).is_some_and(|callee| {
-                    matches!(
-                        vm::js_runtime::JsLeaf::of(self.value(callee)),
-                        Some(vm::js_runtime::JsLeaf::StringPadStart | vm::js_runtime::JsLeaf::StringPadEnd)
-                    )
+                    use vm::js_runtime::JsLeaf::{StringCharCodeAt, StringCodePointAt, StringPadEnd, StringPadStart};
+                    match vm::js_runtime::JsLeaf::of(self.value(callee)) {
+                        Some(StringPadStart | StringPadEnd) => true,
+                        // An index converts without a callback.
+                        Some(StringCharCodeAt | StringCodePointAt) => {
+                            insn.c <= 1 && (insn.c == 0 || primitive(self.value(insn.b + 1)))
+                        }
+                        _ => false,
+                    }
                 }),
             Op::ADDVV
             | Op::SUBVV
@@ -4593,10 +4626,14 @@ impl Recorder {
         if crossing {
             self.strip_paths.push(std::mem::replace(&mut self.strip_path, STRIP_PATH_SEED));
         }
+        // Not a body of big-int operations: their limb loops dwarf what a group saves, and
+        // a body with one copy of each fused region reuses that region's dead results'
+        // storage (`opt::bigfuse::donate`).
         let strip = crossing
             && (self.unrolled_at(offset) as usize) < STRIP_GROUP - 1
             && strip_admits(&self.strip_paths, self.count)
-            && self.trip_distance(offset).is_some_and(|distance| distance >= 4);
+            && self.trip_distance(offset).is_some_and(|distance| distance >= 4)
+            && !crate::opt::bigfuse::records_fusable(&self.ir);
         // A side trace that reaches the header of a loop outside its root's loop (any loop,
         // under an entry or stitch root) stops there as an entry trace does: that loop gets
         // its own root trace. Unrolling it would record its iterations until the trace grew
@@ -4873,10 +4910,11 @@ impl Recorder {
         self.scratch = Scratch::EMPTY;
         self.insn = Some(insn);
         self.nested = 0;
-        if !inlined && self.continues_run(&insn) {
+        let starts = !inlined && self.continues_run(&insn) && {
             self.run = run;
-        }
-        let recorded = self.record(&insn).and_then(|()| {
+            self.run.is_none() && self.starts_run(&insn)
+        };
+        let recorded = (if starts { self.begin_run() } else { Ok(()) }).and_then(|()| self.record(&insn)).and_then(|()| {
             // An elided raise's handler runs only register work (jit.md §11): a step through
             // the interpreter or a call could observe the exception.
             if self.elided.is_some() && (self.generic || !self.frames.is_empty()) {

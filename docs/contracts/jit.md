@@ -1715,7 +1715,10 @@ up.
 
 **Strip groups.** A root loop recording at its own header with a counted latch at least four
 trips from its bound (`Recorder::trip_distance`) records up to `STRIP_GROUP` = 4 iterations
-before closing; the loop optimisation then copies the whole group as the body. The group holds
+before closing; the loop optimisation then copies the whole group as the body. A recording
+holding an exact-int operation a fused region could take (`opt::bigfuse::records_fusable`)
+closes after one iteration: limb loops dwarf what a group saves, and a body with one copy of
+each region is what lets that copy write into its dead earlier results (jit-ir.md §2.1). The group holds
 a whole number of periods of the recorded iterations' paths (`strip_admits`: an FNV hash of
 the instruction addresses after the header, per iteration; the period is the shortest one the
 paths repeat with). A body with a branch on `i & 1` records two iterations, or four, never
@@ -2023,6 +2026,17 @@ constants or exact builtin values (`Recorder::continues_run`: constant loads, `M
 and nothing steps through the interpreter; `BUILD_STR` ends it. There, a part that is the
 result of a `format_spec` call of the run used by nothing else is dropped with its call and
 formatted in place by `str_plan`, so `f"{i}:{i * 2:>8}|{s}"` is one allocation.
+
+**Pure runs (JavaScript arithmetic).** In JavaScript code a loop-frame instruction that keeps
+a run going also starts one (`Recorder::starts_run`) when it is a `JS_BINOP`/`JS_BINOP_K` of
+ints, a `LOAD_CELL` or a `JS_LOAD_METHOD` the run admits (float arithmetic starts none: its
+exits keep their resume points, whose side traces the site budget counts apart). JavaScript runs also admit
+`LOAD_CELL`, a `JS_GET_ELEM` of an int key from a Number typed array, and a string's
+`charCodeAt`/`codePointAt` (its `JS_LOAD_METHOD` and its `CALL_METHOD` with no argument or a
+primitive one) besides `padStart`/`padEnd`; a store, a call or a backward branch ends it. So
+`total += table[s.charCodeAt(last - k) * 6 + 5]` keeps one snapshot from the subtraction
+on: an exit there computes the expression again, and the tagged temporaries (`last - k`,
+the scaled code) that only snapshots held are dead.
 
 When the only computation on the formatted string is builtin `len`, supported exact fields
 can contribute code-point lengths instead of rendered text. A named local still denotes the

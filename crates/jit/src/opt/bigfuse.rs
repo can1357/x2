@@ -99,6 +99,11 @@ fn pair(buf: &IrBuf, args: IrRef) -> Option<(IrRef, IrRef)> {
     (a.is_const() || buf.op(a) != IrOp::CARG).then_some((a, b))
 }
 
+/// Whether the recording so far holds an exact-int operation a region could fuse.
+pub(crate) fn records_fusable(buf: &IrBuf) -> bool {
+    buf.inst_refs().any(|r| recorded(buf, r).is_some())
+}
+
 /// The operation recorded with its call at `call`.
 fn recorded(buf: &IrBuf, call: IrRef) -> Option<Recorded> {
     if call.0 + 1 >= buf.nins().0 {

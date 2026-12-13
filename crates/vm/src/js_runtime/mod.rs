@@ -725,6 +725,12 @@ pub fn number_proto(vm: &VmThread) -> Value {
     vm.state(&JS_NUMBER_PROTO_KEY)
 }
 
+/// `BigInt.prototype`, where a property lookup on a BigInt starts (`UNBOUND` before
+/// installation).
+pub fn bigint_proto(vm: &VmThread) -> Value {
+    vm.state(&bigint::JS_BIGINT_PROTO_KEY)
+}
+
 /// `Boolean.prototype` (`UNBOUND` before installation).
 pub fn boolean_proto(vm: &VmThread) -> Value {
     vm.state(&globals::JS_BOOLEAN_PROTO_KEY)

@@ -760,7 +760,8 @@ fn donating_sites(listing: &str) -> usize {
 }
 
 /// The same chain on JS BigInts fuses too, and its body copy donates although the loop
-/// re-checks its carried BigInts' types first.
+/// re-checks its carried BigInts' types first. The counted loop records one iteration (no
+/// strip group of big-int operations), so the body holds the one copy that donates.
 #[test]
 fn javascript_bigint_chains_fuse_and_reuse_storage() {
     let program = data!("jit_shape_bigint_fused.js");
@@ -768,9 +769,9 @@ fn javascript_bigint_chains_fuse_and_reuse_storage() {
         assert_eq!(run(tier, program).0, "4000 1009 246912n 138498n\n", "under {tier:?}");
     }
     let listing = ir_listing(program);
-    assert!(listing.contains("call:int_fused5"), "{listing}");
+    assert_eq!(listing.matches("call:int_fused5").count(), 2, "{listing}");
     assert!(!listing.contains("call:js_bigint_binary"), "an operator left:\n{listing}");
-    assert!(donating_sites(&listing) >= 1, "no body copy donates:\n{listing}");
+    assert_eq!(donating_sites(&listing), 1, "the body copy donates:\n{listing}");
 }
 
 #[test]
