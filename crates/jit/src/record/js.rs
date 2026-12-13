@@ -54,6 +54,7 @@ use crate::ir::ops::conv_mode;
 use crate::ir::{IrBuf, IrOp, IrRef, IrType};
 use crate::record::{Abort, AboveResult, Insn, Mode, Pending, RecResult, Recorder, Scratch, access, arith};
 use crate::record::{generic, join};
+use diamond::Prepared;
 
 pub(super) mod control;
 pub(super) mod bigint;
@@ -291,7 +292,9 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         Op::JS_BINOP | Op::JS_BINOP_K => binop(rec, insn),
         Op::JS_UNARY => unary(rec, insn),
         Op::JS_BR_TRUTHY => match truth(rec, insn.a)? {
-            Some(Scratch { mode: Mode::Test | Mode::FloatTruth, x, .. }) if !x.is_const() && diamond::branch(rec, insn)? => {
+            Some(Scratch { mode: Mode::Test | Mode::FloatTruth, x, .. })
+                if !x.is_const() && diamond::branch(rec, insn, Prepared::Nothing)? =>
+            {
                 Ok(())
             }
             Some(scratch) => {
@@ -321,7 +324,10 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             }
             bigint::sign_adjust(rec, insn, op, x, y);
             match compare(rec, op, x, y)? {
-                Some(Scratch { mode: Mode::Numeric { .. }, .. }) if diamond::branch(rec, insn)? => Ok(()),
+                Some(Scratch { mode: Mode::Numeric { .. }, .. }) if diamond::branch(rec, insn, Prepared::Nothing)? => Ok(()),
+                Some(Scratch { x, y, mode: Mode::Identity }) if diamond::branch(rec, insn, Prepared::StrEqual(x, y))? => {
+                    Ok(())
+                }
                 Some(scratch) => {
                     rec.scratch = scratch;
                     rec.pending = Pending::Js;
@@ -2702,7 +2708,7 @@ fn indexed_read(
     if string::unit_width(text) == 1 {
         let source = join::contents(rec, receiver);
         let len = rec.emit(IrOp::FLOAD, IrType::I64, source.0, Field::StrLength as u16)?;
-        return access::latin1_item_at(rec, source, len, index_ref, text.has_inline_units()).map(Some);
+        return access::latin1_item_at(rec, source, len, index_ref).map(Some);
     }
     guard_index(rec, index_ref)?;
     let item = helpers::call(rec, members::JS_UTF16_ITEM, &[receiver, index_ref])?;

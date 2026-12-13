@@ -247,33 +247,76 @@ fn branch_snapshot(rec: &mut Recorder, insn: &Insn, taken: bool) -> RecResult<()
     Ok(())
 }
 
-/// `BR_*; LOAD_CONST dst, a; JMP join; LOAD_CONST dst, b; join:`. Keep the
-/// outcome guard until the interpreter actually reaches the join: a trace can
-/// end at an anchor in either arm and must still represent just that path.
+/// `BR_*; LOAD dst, a; JMP join; LOAD dst, b; join:`, each `LOAD` a `LOAD_CONST` or
+/// `LOAD_SMALLINT` (`x = a if test else b`). Keep the outcome guard until the interpreter
+/// actually reaches the join: a trace can end at an anchor in either arm and must still
+/// represent just that path. At the join the guard becomes the condition of a `SELECT`
+/// of the two constants, so the other arm no longer exits.
 pub(super) struct ConstDiamond {
     guard: IrRef,
-    condition: IrRef,
+    /// The guard's compare: it holds on the arm the interpreter took.
+    test: (IrOp, IrRef, IrRef),
     slot: usize,
-    ty: IrType,
-    false_k: u32,
-    true_k: u32,
+    taken: Arm,
+    other: Arm,
     expected: u32,
     jump: u32,
     join: u32,
 }
 
+/// The constant an arm of a [`ConstDiamond`] loads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arm {
+    Const(u32),
+    Small(i64),
+}
+
+impl Arm {
+    fn of(insn: &Insn) -> Option<Self> {
+        match insn.op {
+            Op::LOAD_CONST => Some(Self::Const(insn.d)),
+            Op::LOAD_SMALLINT => Some(Self::Small(insn.sd)),
+            _ => None,
+        }
+    }
+
+    fn ty(self, rec: &Recorder) -> Option<IrType> {
+        match self {
+            Self::Const(k) => Some(super::value_type(*rec.code().consts().get(k as usize)?)),
+            Self::Small(_) => Some(IrType::INT),
+        }
+    }
+
+    /// The constant as [`Op::LOAD_CONST`] or [`Op::LOAD_SMALLINT`] records it.
+    fn load(self, rec: &mut Recorder) -> RecResult<IrRef> {
+        match self {
+            Self::Const(k) => {
+                let value = rec.code().consts().get(k as usize).copied();
+                rec.constant(value.ok_or(Abort("constant out of range"))?)
+            }
+            Self::Small(n) => rec.kint(n),
+        }
+    }
+}
+
 impl ConstDiamond {
     fn recognize(rec: &Recorder, insn: &Insn, next: u32, guard: IrRef) -> Option<Self> {
-        let condition = rec.scratch.x;
-        // Only use the rooted loop frame's immutable constant pool and an exact
-        // immediate int's `!= 0` test. User truth and untaken expressions never run.
+        // Only the rooted loop frame, and a guard on two integers: user truth and untaken
+        // expressions never run.
         if !rec.frames.is_empty()
             || rec.elided.is_some()
-            || rec.ty(condition) != IrType::INT
-            || condition.is_const()
             || insn.target() <= insn.next
             || rec.ir.nins().0.checked_sub(1) != Some(guard.0)
             || !rec.ir.ins(guard).t.is_guard()
+        {
+            return None;
+        }
+        let ins = rec.ir.ins(guard);
+        let (x, y) = (ins.ref1(), ins.ref2());
+        if !matches!(ins.op(), IrOp::EQ | IrOp::NE | IrOp::LT | IrOp::LE | IrOp::GT | IrOp::GE)
+            || !matches!(rec.ty(x).base(), IrType::INT | IrType::I64)
+            || rec.ty(x).base() != rec.ty(y).base()
+            || (x.is_const() && y.is_const())
         {
             return None;
         }
@@ -281,31 +324,20 @@ impl ConstDiamond {
         let left = super::decode(code, insn.next)?;
         let right = super::decode(code, insn.target())?;
         let jump = super::decode(code, left.next)?;
-        if left.op != Op::LOAD_CONST
-            || right.op != Op::LOAD_CONST
-            || left.a != right.a
-            || jump.op != Op::JMP
-            || jump.next != right.pc
-            || jump.target() != right.next
-        {
+        let (fall, target) = (Arm::of(&left)?, Arm::of(&right)?);
+        if left.a != right.a || jump.op != Op::JMP || jump.next != right.pc || jump.target() != right.next {
             return None;
         }
-        let (false_k, true_k) = if insn.op == Op::BR_TRUE {
-            (left.d, right.d)
-        } else {
-            (right.d, left.d)
-        };
-        let ty = super::value_type(*code.consts().get(false_k as usize)?);
-        if ty != super::value_type(*code.consts().get(true_k as usize)?) {
+        if fall.ty(rec)? != target.ty(rec)? {
             return None;
         }
+        let (taken, other) = if next == insn.target() { (target, fall) } else { (fall, target) };
         Some(Self {
             guard,
-            condition,
+            test: (ins.op(), x, y),
             slot: left.a,
-            ty,
-            false_k,
-            true_k,
+            taken,
+            other,
             expected: next,
             jump: jump.pc,
             join: right.next,
@@ -316,44 +348,37 @@ impl ConstDiamond {
         if insn.pc != self.expected || rec.generic || rec.ir.nins().0 != self.guard.0 + 1 {
             return Ok(()); // Not the effect-free arm we expected; retain its guard.
         }
-        if next == self.jump && insn.op == Op::LOAD_CONST {
+        let load = matches!(insn.op, Op::LOAD_CONST | Op::LOAD_SMALLINT);
+        if next == self.jump && load {
             self.expected = next;
             rec.diamond = Some(self);
             return Ok(());
         }
-        if next != self.join || !matches!(insn.op, Op::JMP | Op::LOAD_CONST) {
+        if next != self.join || !(load || insn.op == Op::JMP) {
             return Ok(());
         }
 
-        // No IR or snapshots come from a LOAD_CONST or JMP. Drop just the outcome
+        // No IR or snapshots come from the loads or the JMP. Drop just the outcome
         // guard and its snapshot, not the type guard(s) that proved the condition.
         rec.ir.rollback(self.guard);
-        if self.false_k == self.true_k {
-            // The observed LOAD_CONST already put the common value in the slot.
+        if self.taken == self.other {
+            // The observed load already put the common value in the slot.
             return Ok(());
         }
-        let one = rec.kint(1)?;
-        let producer = rec.ir.ins(self.condition);
-        let bit = producer.op() == IrOp::BAND && (producer.op1 == one.0 || producer.op2 == one.0);
-        let mut index = access::widen(rec, self.condition)?;
-        if !bit {
-            // The input is an immediate int; its absolute value fits in i64.
-            let abs = rec.emit(IrOp::ABS, IrType::I64, index.0, 0)?;
-            let one = rec.ki64(1)?;
-            index = rec.emit(IrOp::MIN, IrType::I64, abs.0, one.0)?;
-        }
-        // Index 0 or 1 selects exactly K[false_k] or K[true_k]. The K block is
-        // stable for the lifetime of the trace's code. Loading the original word
-        // (not rebuilding a Python object) preserves identity.
-        let base = rec.code().kbase().wrapping_add(self.false_k as usize);
-        let base = access::kptr(rec, base.addr())?;
-        let stride = i64::from(self.true_k) - i64::from(self.false_k);
-        if stride != 1 {
-            let stride = rec.ki64(stride)?;
-            index = rec.emit(IrOp::MUL, IrType::I64, index.0, stride.0)?;
-        }
-        let at = access::aref(rec, base, index)?;
-        let value = rec.emit(IrOp::ALOAD, self.ty, at.0, 0)?;
+        let (op, x, y) = self.test;
+        let (cmp, x, y) = match op {
+            IrOp::EQ => (IrOp::CMPEQ, x, y),
+            IrOp::NE => (IrOp::CMPNE, x, y),
+            IrOp::LT => (IrOp::CMPLT, x, y),
+            IrOp::LE => (IrOp::CMPLE, x, y),
+            IrOp::GT => (IrOp::CMPLT, y, x),
+            _ => (IrOp::CMPLE, y, x),
+        };
+        let cond = rec.emit(cmp, IrType::BOOL, x.0, y.0)?;
+        let taken = self.taken.load(rec)?;
+        let other = self.other.load(rec)?;
+        let pair = rec.emit(IrOp::CARG, IrType::NIL, taken.0, other.0)?;
+        let value = rec.emit(IrOp::SELECT, rec.ty(taken).base(), cond.0, pair.0)?;
         rec.set(self.slot, value);
         Ok(())
     }
@@ -657,7 +682,10 @@ pub(super) fn after(rec: &mut Recorder, insn: &Insn, next: u32) -> RecResult<()>
                 _ => return Err(Abort("comparison without operands")),
             };
             branch_snapshot(rec, insn, taken)?;
-            rec.guard(guard, x, y)
+            let at = rec.ir.nins();
+            rec.guard(guard, x, y)?;
+            rec.diamond = ConstDiamond::recognize(rec, insn, next, at);
+            Ok(())
         }
         _ => Ok(()),
     }

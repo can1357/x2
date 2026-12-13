@@ -1,7 +1,7 @@
-//! If-conversion of small numeric diamonds and tails (`JS_BR_CMP` on two Numbers,
-//! `JS_BR_TRUTHY`): both successors of a branch are recorded as straight-line IR and their
-//! results merged with `SELECT`, instead of a guard on the observed outcome whose other side
-//! exits.
+//! If-conversion of small numeric diamonds and tails (`JS_BR_CMP` on two Numbers or an
+//! equality of two strings the lowering reduced to integers, `JS_BR_TRUTHY`): both
+//! successors of a branch are recorded as straight-line IR and their results merged with
+//! `SELECT`, instead of a guard on the observed outcome whose other side exits.
 //!
 //! - A diamond, forward in the current frame: `BR -> T; arm1; JMP J; T: arm2; J:` or
 //!   `BR -> J; arm1; J:`. An arm holds at most [`ARM_MAX`] of `MOVE`, `LOAD_SMALLINT`, a
@@ -41,11 +41,12 @@ use compiler::opflags::{
 };
 use objects::Gc;
 use objects::descr::{self, NativeEntry};
+use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use vm::function::frame_function;
 use vm::js_runtime::JsLeaf;
 
-use super::{Operand, binop_op, branch_cmp_op, cmp_op, flags, int_arithmetic, number, typed};
+use super::{Operand, binop_op, branch_cmp_op, cmp_op, flags, int_arithmetic, negated, number, typed};
 use crate::ir::ops::{FPM_SQRT, conv_mode};
 use crate::ir::{IrOp, IrRef, IrType};
 use crate::record::{
@@ -166,6 +167,16 @@ fn constant(rec: &mut Recorder, value: Value) -> RecResult<Option<(IrRef, Num)>>
     })
 }
 
+/// What the ordinary lowering of a branch prepared for its test.
+#[derive(Clone, Copy)]
+pub(super) enum Prepared {
+    /// Nothing: the test reads Numbers or a bool from the region's values.
+    Nothing,
+    /// Two `int`s or `i64`s equal exactly when the strings a `JS_BR_CMP` `===`, `!==`, `==`
+    /// or `!=` compares are ([`access::str_equal`]: the units of one-character strings, …).
+    StrEqual(IrRef, IrRef),
+}
+
 /// The test of a branch: its `bool` condition, the guards that it holds or not, its concrete
 /// outcome now, and the outcome the branch jumps on.
 struct Test {
@@ -177,9 +188,9 @@ struct Test {
     sense: bool,
 }
 
-/// The test of the branch `insn` on the region's values; `None` for a test of anything but
-/// Numbers (or a bool's truth).
-fn test(rec: &mut Recorder, state: &State, insn: &Insn) -> RecResult<Option<Test>> {
+/// The test of the branch `insn` on the region's values or what its lowering `prepared`;
+/// `None` for a test of anything else.
+fn test(rec: &mut Recorder, state: &State, insn: &Insn, prepared: Prepared) -> RecResult<Option<Test>> {
     if insn.op == Op::JS_BR_TRUTHY {
         let sense = flags(insn.b) == JS_BR_IF_TRUE;
         let Some((x, n)) = state.read(rec, insn.a)? else {
@@ -214,6 +225,9 @@ fn test(rec: &mut Recorder, state: &State, insn: &Insn) -> RecResult<Option<Test
     let x = Operand::reg(insn.a);
     let y = if f & JS_BR_CMP_CONST != 0 { Operand::konst(rec, insn.b)? } else { Operand::reg(insn.b) };
     let (x, y) = if f & JS_BR_CMP_CONST_LEFT != 0 { (y, x) } else { (x, y) };
+    if let Prepared::StrEqual(a, b) = prepared {
+        return str_test(rec, (x, y), (a, b), f);
+    }
     let (Some((rx, nx)), Some((ry, ny))) = (state.number(rec, x)?, state.number(rec, y)?) else {
         return Ok(None);
     };
@@ -228,6 +242,31 @@ fn test(rec: &mut Recorder, state: &State, insn: &Insn) -> RecResult<Option<Test
         holds: (arith::compare_guard(op, flt, true), rx, ry),
         fails: (arith::compare_guard(op, flt, false), rx, ry),
         now,
+        sense: f & JS_BR_CMP_SENSE_BIT != 0,
+    }))
+}
+
+/// The test of a string (in)equality `JS_BR_CMP` with flags `f` on the operands `x` and `y`,
+/// whose lowering reduced it to the equality of the integers `a` and `b`.
+fn str_test(rec: &mut Recorder, (x, y): (Operand, Operand), (a, b): (IrRef, IrRef), f: u32) -> RecResult<Option<Test>> {
+    let t = rec.ty(a).base();
+    let (Some(sx), Some(sy)) = (Gc::<Str>::exact(x.value(rec)), Gc::<Str>::exact(y.value(rec))) else {
+        return Ok(None);
+    };
+    if !matches!(t, IrType::INT | IrType::I64) || rec.ty(b).base() != t || (a.is_const() && b.is_const()) {
+        return Ok(None);
+    }
+    let negated = negated(branch_cmp_op(f));
+    let (on, off, cmp) = if negated {
+        (IrOp::NE, IrOp::EQ, IrOp::CMPNE)
+    } else {
+        (IrOp::EQ, IrOp::NE, IrOp::CMPEQ)
+    };
+    Ok(Some(Test {
+        cond: rec.emit(cmp, IrType::BOOL, a.0, b.0)?,
+        holds: (on, a, b),
+        fails: (off, a, b),
+        now: string::eq(sx, sy) != negated,
         sense: f & JS_BR_CMP_SENSE_BIT != 0,
     }))
 }
@@ -358,10 +397,10 @@ fn plain_inlined(rec: &Recorder) -> bool {
 
 // ── entry ───────────────────────────────────────────────────────────────────────────
 
-/// If-converts the branch `insn` (a `JS_BR_CMP` of Numbers or a `JS_BR_TRUTHY` the ordinary
-/// lowering prepared) when it heads a diamond or a tail: true when recorded so, false
-/// (nothing emitted) to guard the outcome.
-pub(super) fn branch(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
+/// If-converts the branch `insn` (a `JS_BR_CMP` or `JS_BR_TRUTHY` the ordinary lowering
+/// `prepared`) when it heads a diamond or a tail: true when recorded so, false (nothing
+/// emitted) to guard the outcome.
+pub(super) fn branch(rec: &mut Recorder, insn: &Insn, prepared: Prepared) -> RecResult<bool> {
     if rec.js_skip.is_some()
         || rec.elided.is_some()
         || rec.snap_override.is_some()
@@ -376,7 +415,7 @@ pub(super) fn branch(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
     // Every guard of the region takes the branch's own snapshot, the state before it (taken at
     // the first guard unless taken already): the slot map changes only after the last guard.
     let snaps = rec.ir.snaps().len() + usize::from(needsnap);
-    let converted = convert(rec, insn);
+    let converted = convert(rec, insn, prepared);
     if let Ok(Some(skip)) = converted
         && rec.ir.snaps().len() <= snaps
         && !rec.generic
@@ -393,9 +432,9 @@ pub(super) fn branch(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
 }
 
 /// Records the diamond or tail of `insn`; `None` when it has neither or it cannot convert.
-fn convert(rec: &mut Recorder, insn: &Insn) -> RecResult<Option<Skip>> {
+fn convert(rec: &mut Recorder, insn: &Insn, prepared: Prepared) -> RecResult<Option<Skip>> {
     let mut state = State::default();
-    let Some(test) = test(rec, &state, insn)? else {
+    let Some(test) = test(rec, &state, insn, prepared)? else {
         return Ok(None);
     };
     if test.cond.is_const() || rec.ty(test.cond) != IrType::BOOL {
@@ -667,7 +706,8 @@ fn tail(rec: &mut Recorder, budget: &mut usize, mut state: State, mut pc: u32) -
                 continue;
             }
             Op::JS_BR_CMP | Op::JS_BR_TRUTHY if insn.target() > insn.next => {
-                let Some(test) = test(rec, &state, &insn)?.filter(|test| rec.ty(test.cond) == IrType::BOOL)
+                let Some(test) =
+                    test(rec, &state, &insn, Prepared::Nothing)?.filter(|test| rec.ty(test.cond) == IrType::BOOL)
                 else {
                     return Ok(None);
                 };
