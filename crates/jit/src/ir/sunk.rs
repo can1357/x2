@@ -195,8 +195,13 @@ pub fn store_target(buf: &IrBuf, store: IrIns) -> Option<(IrRef, SunkTarget)> {
 pub fn sunk_object(buf: &IrBuf, alloc: IrRef, limit: IrRef) -> Option<SunkObject> {
     let ins = buf.get(alloc)?;
     let op = ins.op();
-    if !buf.sink_tags || !op.is_sinkable() || ins.r() != RID_SINK {
+    if !buf.sink_tags || ins.r() != RID_SINK {
         return None;
+    }
+    if !op.is_sinkable() {
+        // A fused region's output (jit-ir.md §2.1): made again from the region's inputs.
+        crate::opt::bigfuse::output_load(buf, alloc)?;
+        return Some(SunkObject { alloc, op, ty: ins.t.base(), class: IrRef::NONE_OPERAND, count: 0, stores: Vec::new() });
     }
     let (class, count) = match op {
         IrOp::NEWOBJ | IrOp::NEWITER | IrOp::NEWSTR | IrOp::NEWCOMPACTDICT => (ins.ref1(), ins.op2),
@@ -304,7 +309,11 @@ pub fn is_sunk(buf: &IrBuf, r: IrRef) -> bool {
         && !r.is_const()
         && buf
             .get(r)
-            .is_some_and(|ins| ins.op().is_sinkable() && ins.r() == RID_SINK)
+            .is_some_and(|ins| {
+                ins.r() == RID_SINK
+                    && (ins.op().is_sinkable()
+                        || (ins.op() == IrOp::XLOAD && crate::opt::bigfuse::output_load(buf, r).is_some()))
+            })
 }
 
 /// The objects an exit through snapshot `snapno` materialises, once each.

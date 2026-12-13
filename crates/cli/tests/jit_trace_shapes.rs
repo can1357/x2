@@ -734,7 +734,7 @@ fn str_counter_hits_probe_inline() {
 
 /// The seventeen big-int operations of a Myers step become one fused region in the pre-roll
 /// and one in the loop body, whose copy names its site with the donation bit set (its
-/// outputs reuse the previous iteration's storage); no per-operator helper stays.
+/// outputs reuse the storage of earlier iterations' values); no per-operator helper stays.
 #[test]
 fn python_bigint_chains_fuse_into_one_limb_loop() {
     let program = data!("jit_shape_bigint_fused.py");
@@ -754,8 +754,8 @@ fn donating_sites(listing: &str) -> usize {
     listing
         .lines()
         .filter(|l| l.contains(" KPTR 0x"))
-        .filter_map(|l| l.rsplit(" 0x").next())
-        .filter(|hex| u64::from_str_radix(hex.trim(), 16).is_ok_and(|a| a & 1 == 1))
+        .filter_map(|l| l.rsplit(" 0x").next()?.split_whitespace().next())
+        .filter(|hex| u64::from_str_radix(hex, 16).is_ok_and(|a| a & 1 == 1))
         .count()
 }
 

@@ -216,7 +216,8 @@ Everything between them must have no effect (guards, loads, address and pure ari
 guard may carry flags, and an instruction there may not read an operation's result. A run
 takes at most 6 operands (`~x` is `x ^ -1`; Python immediate constants ride in the region),
 32 operations and 8 outputs; longer runs split. The outputs are the results that code or a
-snapshot after the run reads; the others are never materialised. A trace that closes as a
+snapshot after the run reads; the others are never materialised. A Python output that only
+snapshots read may then sink (virtual outputs, below). A trace that closes as a
 loop fuses any such run; any other trace (a side trace, a stop or return tail) runs it once
 per entry with fresh outputs, so one of its operations must have seen a value of at least
 1024 bits while recording (`Recorder::int_widths`).
@@ -243,20 +244,57 @@ so the site records which outputs of its last run it made for itself, with their
 generated for the region's shape (`jit::bigfuse`), whatever the operands' widths: an operand
 shorter than the loop switches to its sign extension inside the kernel.
 
+*Virtual outputs.* A Python region's output load (`XLOAD (ADD call 8o)`, `opt::bigfuse::
+output_load`) that nothing but snapshots and its own `PHI` reads sinks like an allocation
+without stores (`opt::sink`, §5.6): typically a named local that the next iteration overwrites
+before reading it, whose value only an exit can show. The exit computes it again from the
+region's operands: the sink pass keeps those real, the assembler gives them locations at
+every exit that restores the output (`asm::snap`), and the exit runs a site handing back the
+region's sunk outputs (`FusedSite::exit`, never run by the trace; `SunkKind::FusedInt`,
+`exit::materialise_fused`, the interpreter's kernels node by node if it declines), once per
+exit for all the outputs of one run. An exit before the body's copy of the region restores
+the previous iteration's outputs from the previous iteration's operands: the loop
+optimisation carries the operands of every output load of the loop snapshot that no code
+reads (pre-roll or body) as loop-carried values (`opt::bigfuse::carried_inputs`), and the
+sink pass sinks the pre-roll and body loads of a `PHI` only together, when they load the same
+output of the same site and each pair of operands is equal or joined by a `PHI`
+(`outputs_correspond`); otherwise both stay real. Only values code reads are written: after
+sinking, `opt::bigfuse::drop_sunk_outputs` replaces each site with a sunk load by one
+handing back only the outputs some load still reads (at least one; the remaining loads are
+renumbered, a sunk one keeps its planned offset, which `FusedSite::planned` maps to its
+node). Every exit, frame introspection after it (`f_locals`, `locals()`, tracebacks,
+generator frames, a tracer turned on mid-loop) and every side trace started there see exactly
+the interpreter's values; a frame that a `CALLG` or a running generator image makes real
+never holds a sunk value (§5.6).
+
 The limb loop reads every input limb `j` before it writes any output limb `j`, so an output
-may overwrite an operand in place. After the loop optimisation and pairing, `opt::bigfuse::
-donate` lets the loop body's copy `F'` of a region write output `o` into the storage of the
-value the region handed back as output `o` the iteration before (`fused::State::out`), by tagging
-its site constant: for the pre-roll copy's output `p` and the body copy's `b` joined by `PHI p
-b`, `b` is read by nothing but that `PHI`, and `p` by nothing but that `PHI`, the `CARG`s of
-`F'`'s own argument chain (each feeding only the next), for JavaScript also the chains of the
-body's regions before `F'` (a JavaScript run never hands an operand back), and inspections
-before `F'` that keep nothing (guards, loads, address and pure operations whose users are
-the same: a JavaScript loop's `UNBOX` and type guard on its carried BigInts). Any other use,
-such as a store helper's argument (`dict_set`, `set.add`, `list.insert`), is an escape. No
-guard after `F'`'s guard has a snapshot that restores `p`. The trace need not hold `p` until
-`F'`: every trace (retired ones too) reports its sites' held outputs to the collector at
-every collection (`Trace::report_fused`). The trace must hold exactly one copy of the region on each side of
+may overwrite an operand in place. After the loop optimisation, pairing and sinking,
+`opt::bigfuse::donate` lets the loop body's copy `F'` of a region write output `o` into the
+storage of a previous value of that output, by tagging its site constant and setting a bit of
+`FusedSite::donate` or `donate2`. Take the pre-roll copy's output `p` and the body copy's `b`
+joined by `PHI p b`; `b` is read by nothing but that `PHI`. An exit *reads* a value when its
+snapshot restores it or computes a sunk output from it (directly or inside another sunk
+object).
+- `donate` (the value the region handed back as output `o` the iteration before,
+  `fused::State::out`): `p` is read by nothing but that `PHI`, the `CARG`s of `F'`'s own argument
+  chain (each feeding only the next), for JavaScript also the chains of the body's regions
+  before `F'` (a JavaScript run never hands an operand back), and inspections before `F'`
+  that keep nothing (guards, loads, address and pure operations whose users are the same: a
+  JavaScript loop's `UNBOX` and type guard on its carried BigInts). Any other use, such as a
+  store helper's argument (`dict_set`, `set.add`, `list.insert`) or another `PHI`, is an
+  escape. No exit through a guard after `F'`'s guard reads `p`.
+- `donate2` (the value handed back two iterations before, `fused::State::prev_out`): when the
+  previous iteration's virtual outputs need `p` as `F'`'s operand `k` until `F'` succeeds,
+  the loop carries `F`'s operand `k`, `q`, as `PHI q p`, so in iteration `i >= 2` `q` holds the
+  value the run before last handed back as output `o`. `p` is read by nothing but the two
+  `PHI`s, `F'`'s chain and such inspections; `q` by nothing but its `PHI`, `F`'s chain and
+  inspections before `LOOP`; no exit through a guard after `F'`'s guard reads `q`. The site
+  forgets that generation on every untagged (pre-roll) run, so the first body run, where `q`
+  is `F`'s own operand (a frame value), never takes it, and `fused::run` also refuses a value
+  that is one of the operands or of the last run's results.
+The trace need not hold the donated value until `F'`: every trace (retired ones too) reports
+its sites' held outputs of both generations to the collector at every collection
+(`Trace::report_fused`). The trace must hold exactly one copy of the region on each side of
 `LOOP` and no instruction that runs guest code (`CALLG`, a helper with `Effects::PYTHON`), so
 nothing else runs the region between iterations; side traces and entries reach the body only
 through the pre-roll, which never donates. A region declining (null) writes nothing.
@@ -1050,6 +1088,14 @@ sunk `enumerate`, sinks with them. A `NEWITER`'s sinkable stores are `FSTORE seq
 `FSTORE seqit.sequence`; `opt::mem` forwards a fresh iterator's sequence and index (0). A range
 iterator's (kind 2) are `FSTORE rangeit.current` and `FSTORE rangeit.remaining`; `opt::mem`
 forwards its step (1, never stored).
+
+**Fused region outputs.** A Python fused region's output load (`XLOAD` of the call's result
+block, §2.1 "Virtual outputs") counts as an allocation without stores: it sinks when nothing
+but snapshots and its `PHI` reads it, a `PHI` pair only when both load the same output of the
+same site with corresponding operands (equal or joined by a `PHI`). The exit's object is the
+value computed again from the call's operands (`SunkKind::FusedInt`), which the assembler
+allocates at each exit like a recipe's arguments; the sunk `XLOAD` keeps `RID_SINK` and emits
+no code.
 
 A private `NEWCELL` and its `cell.contents` stores can sink. A guard exit makes one
 empty cell per allocation, then restores the stores before resuming, so aliases share
@@ -1857,7 +1903,7 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | `bigint::INT_LSHIFT_OR` | `int_lshift_or` | `(th, x, k, y)` | val | ALLOC | Fused Python `(x << k) | y` when `x << k` has no other consumer (`opt::bigint::fuse`): shifts and merges `y` in one allocation when both are non-negative inline magnitudes or `0 <= y < 2^k`. `UNBOUND` (nothing pending) replays at `x << k`. |
 | `bigint::INT_*_FRESH` | `int_add_fresh`, `int_and_fresh`, … | `(th, a, b)` / `(th, x, k, y)` | val | ALLOC / ALLOC RAISE | Exact-int specialization of `INT_*` / `INT_ORN` / `INT_ANDN` / `INT_LSHIFT_OR` that never returns an input pointer as a `>= 3`-limb inline magnitude (`opt::bigint` chain heads); returns `UNBOUND` (nothing pending) for non-exact-int operands (`bool`, `float`, `int` subclasses, custom objects) so the trace exits and replays the original bytecode. |
 | `bigint::INT_*_INPLACE` | `int_add_inplace`, `int_and_inplace`, … | `(th, dst, b)` / `(th, dst, k, y)` | val | ALLOC / ALLOC RAISE | Reuses `dst`'s allocated slot in place when both operands are exact ints, `dst` is a dead exclusively owned inline magnitude, and the result fits its size class (`opt::bigint`); returns `UNBOUND` (nothing pending) without mutating `dst` for non-exact-int operands (preserving operand order on replay), and falls back to fresh allocation without mutating `dst` otherwise. |
-| `bigint::INT_FUSED{1..6}` | `int_fused1` … `int_fused6` | `(th, v0 … vn-1, site: ptr)` | ptr | ALLOC | One fused big-int region (§2.1 "Fused big-int regions") on its `n` operands: the address of its outputs (`Value`s the trace reads with volatile `XLOAD`s), or null (nothing pending) to replay the region from its first operation. `site` is the trace-owned `FusedSite`; bit 0 set marks the loop body's copy, which may write outputs into the previous iteration's values. |
+| `bigint::INT_FUSED{1..6}` | `int_fused1` … `int_fused6` | `(th, v0 … vn-1, site: ptr)` | ptr | ALLOC | One fused big-int region (§2.1 "Fused big-int regions") on its `n` operands: the address of its outputs (`Value`s the trace reads with volatile `XLOAD`s), or null (nothing pending) to replay the region from its first operation. `site` is the trace-owned `FusedSite`; bit 0 set marks the loop body's copy, which may write outputs into the storage of values earlier iterations handed back (`donate`, `donate2`). |
 | `bigint::INT_MULMOD` | `int_mulmod` | `(th, a, b, m)` | val | ALLOC | Python's `(a*b)%m` for a product whose only use is the remainder (`arith::product_candidate`): four-limb operands by `2^256 - c` without allocating the product (unless allocations are observed), other ints through both operators. `MISSING` (an operand that is not an exact int or bool, `ZeroDivisionError`, `MemoryError`) replays at the product. |
 | `bigint::ADD_IF_NEGATIVE` | `js_bigint_add_if_negative` | `(th, r, b)` | val | ALLOC | Return `r` unchanged unless it is negative, then add `b+r`. Both inputs are class-guarded BigInts; MISSING replays at the conditional on allocation failure. |
 | 143 `JS_BIGINT_MULMOD` | `js_bigint_mulmod` | `(th, a, b, m)` | val | ALLOC | Truncating `(a*b)%m` for three guarded BigInts without allocating a product; `MISSING` retries at the producer. |

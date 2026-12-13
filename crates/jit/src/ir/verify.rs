@@ -1692,7 +1692,7 @@ impl Checker<'_> {
             })?;
         }
         if entry.is_sink() {
-            ensure(self.buf.op(value).is_sinkable(), || {
+            ensure(self.buf.op(value).is_sinkable() || crate::opt::bigfuse::output_load(self.buf, value).is_some(), || {
                 "SINK entry is not an allocation".to_owned()
             })?;
         }

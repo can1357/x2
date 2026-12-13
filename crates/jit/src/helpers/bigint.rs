@@ -91,6 +91,12 @@ pub struct FusedSite {
     state: UnsafeCell<State>,
     pub(crate) donate: Cell<u8>,
     pub(crate) donate2: Cell<u8>,
+    /// When `opt::bigfuse::drop_sunk_outputs` made this site in place of the planned one: the
+    /// node of each planned output (a sunk output load keeps the planned output's offset)
+    /// and the site that hands back the sunk outputs, which an exit runs to compute them
+    /// again ([`run_exit`]) and the trace itself never runs.
+    pub(crate) planned: Vec<u8>,
+    pub(crate) exit: Option<std::rc::Rc<FusedSite>>,
 }
 
 impl FusedSite {
@@ -106,8 +112,21 @@ impl FusedSite {
     }
 
     pub(crate) fn new(compiled: Compiled) -> Self {
+        Self::with_exit(compiled, Vec::new(), None)
+    }
+
+    /// A site standing for a planned one (see [`Self::planned`]).
+    pub(crate) fn with_exit(compiled: Compiled, planned: Vec<u8>, exit: Option<std::rc::Rc<FusedSite>>) -> Self {
         let kernel = crate::bigfuse::kernel(&compiled.shape);
-        Self { compiled, kernel, state: UnsafeCell::new(State::new()), donate: Cell::new(0), donate2: Cell::new(0) }
+        Self {
+            compiled,
+            kernel,
+            state: UnsafeCell::new(State::new()),
+            donate: Cell::new(0),
+            donate2: Cell::new(0),
+            planned,
+            exit,
+        }
     }
 }
 
@@ -135,6 +154,20 @@ unsafe fn fused(th: *mut Thread, site: usize, args: &[Value]) -> *const Value {
     } else {
         core::ptr::null()
     }
+}
+
+/// Runs the exit site `site` ([`FusedSite::exit`], never run by trace code, so never a donor)
+/// once on `args` for an exit: its outputs, or `None` when the region declines (the caller
+/// computes the values another way).
+///
+/// # Safety
+/// `th` is the running thread at an exit; the values are live exact ints, rooted by the
+/// caller; `site` is an exit site.
+pub(crate) unsafe fn run_exit(th: *mut Thread, site: &FusedSite, args: &[Value]) -> Option<[Value; fused::MAX_OUTPUTS]> {
+    // SAFETY: caller contract; untagged: nothing donated.
+    let out = unsafe { fused(th, core::ptr::from_ref(site) as usize, args) };
+    // SAFETY: a non-null result is the site's output block.
+    (!out.is_null()).then(|| unsafe { *out.cast::<[Value; fused::MAX_OUTPUTS]>() })
 }
 
 macro_rules! fused_arity {

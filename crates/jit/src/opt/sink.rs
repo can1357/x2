@@ -70,6 +70,9 @@ fn mark_operands(marked: &mut [bool], ins: IrIns) {
 /// sequence, or over two joined by a `PHI` of `phis`).
 fn same_shape(buf: &IrBuf, a: IrRef, b: IrRef, phis: &[(IrRef, IrRef)]) -> bool {
     let (x, y) = (buf.ins(a), buf.ins(b));
+    if is_output_load(buf, a) || is_output_load(buf, b) {
+        return crate::opt::bigfuse::outputs_correspond(buf, a, b, phis);
+    }
     !a.is_const()
         && !b.is_const()
         && x.op().is_sinkable()
@@ -136,7 +139,13 @@ fn unboxed(buf: &IrBuf, r: IrRef) -> IrRef {
 
 /// True when `r` is an allocation (not a constant).
 fn is_alloc_ref(buf: &IrBuf, r: IrRef) -> bool {
-    !r.is_const() && r >= IrRef::FIRST && buf.op(r).is_sinkable()
+    !r.is_const() && r >= IrRef::FIRST && (buf.op(r).is_sinkable() || is_output_load(buf, r))
+}
+
+/// True for the load of a Python fused region's output: it sinks like an allocation without
+/// stores, an exit computing the value again from the region's inputs (jit-ir.md §2.1).
+fn is_output_load(buf: &IrBuf, r: IrRef) -> bool {
+    !r.is_const() && buf.op(r) == IrOp::XLOAD && crate::opt::bigfuse::output_load(buf, r).is_some()
 }
 
 /// Marks `r` and, for a box of an allocation, the allocation; true when that marked
@@ -412,7 +421,7 @@ pub fn sink(buf: &mut IrBuf) -> usize {
         return 0;
     }
     let refs: Vec<IrRef> = buf.inst_refs().collect();
-    if !refs.iter().any(|r| buf.op(*r).is_sinkable()) {
+    if !refs.iter().any(|&r| is_alloc_ref(buf, r)) {
         return 0;
     }
     let count = refs.len();
@@ -590,6 +599,7 @@ pub fn sink(buf: &mut IrBuf) -> usize {
             let ins = buf.ins(r);
             let sunk = match ins.op() {
                 op if op.is_sinkable() => sunk_alloc(r),
+                IrOp::XLOAD => sunk_alloc(r),
                 IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE => {
                     kept.iter().any(|c| c.first == r || c.second == r)
                         || store_target(buf, ins).is_some_and(|(owner, _)| sunk_alloc(owner))
@@ -607,7 +617,7 @@ pub fn sink(buf: &mut IrBuf) -> usize {
     let sunk_refs: Vec<IrRef> = refs
         .iter()
         .zip(&tags)
-        .filter(|(r, tag)| **tag == RID_SINK && buf.op(**r).is_sinkable())
+        .filter(|(r, tag)| **tag == RID_SINK && is_alloc_ref(buf, **r))
         .map(|(r, _)| *r)
         .collect();
     if sunk_refs.is_empty() {
@@ -667,6 +677,7 @@ pub fn sink(buf: &mut IrBuf) -> usize {
         }
     }
     buf.sink_tags = true;
+    crate::opt::bigfuse::drop_sunk_outputs(buf);
     sunk_refs.len()
 }
 

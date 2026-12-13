@@ -979,6 +979,67 @@ unsafe fn publish_loop_frame(
     }
 }
 
+/// Makes the sunk fused output of record `index` (`SunkKind::FusedInt`) and every later one of
+/// the same region with the same operands, by running the exit site once on them (the
+/// interpreter's kernels node by node when it declines); writes each into `objects`.
+///
+/// # Safety
+/// As for [`materialise`].
+#[expect(clippy::too_many_arguments, reason = "one record's fields and the exit's state")]
+unsafe fn materialise_fused(
+    th: *mut Thread,
+    rt: &mut Rt,
+    state: &ExitState,
+    records: &[SunkRecord],
+    objects: *mut Value,
+    index: usize,
+    site: usize,
+    output: u8,
+    node: u8,
+) -> bool {
+    // The region's call succeeded on these operands (the record's stores, in order): exact
+    // ints, rooted by the saved state and the conservative scan across the allocations.
+    let args = &records[index].stores;
+    let mut values = [Value::NONE; objects::int::fused::MAX_VALUES];
+    for (slot, arg) in values.iter_mut().zip(args) {
+        // SAFETY: caller contract; only value locations, never other sunk objects.
+        *slot = box_value(unsafe { state.raw(arg.loc) }, arg.ty.unwrap_or(BoxType::Value));
+    }
+    // SAFETY: the exiting trace owns the exit site through its own (`Trace::fused`).
+    let exit_site = unsafe { &*(site as *const crate::helpers::bigint::FusedSite) };
+    let count = usize::from(exit_site.compiled.shape.values);
+    let operands = &values[..count.min(values.len())];
+    // SAFETY: caller contract; an exit site is no trace's own.
+    if let Some(outputs) = unsafe { crate::helpers::bigint::run_exit(th, exit_site, operands) }
+        && outputs.get(usize::from(output)).is_some_and(|&value| value != objects::int::fused::EMPTY)
+    {
+        // Every record of the same region and operands, before anything else allocates.
+        for (at, record) in records.iter().enumerate().skip(index) {
+            if let SunkKind::FusedInt { site: s, output: o, .. } = record.kind
+                && s == site
+                && record.stores == *args
+                && let Some(&value) = outputs.get(usize::from(o))
+                && value != objects::int::fused::EMPTY
+            {
+                // SAFETY: `at` is below the records' count (caller contract).
+                unsafe { objects.add(at).write(value) };
+            }
+        }
+        return true;
+    }
+    let bits = crate::fused_exit::node_value(rt, &exit_site.compiled.shape, operands, node);
+    if bits == Value::ERR.to_bits() {
+        return false;
+    }
+    if bits == Value::UNBOUND.to_bits() {
+        let _ = rt.raise(Exc::SystemError, "x2: invalid virtual fused int on exit");
+        return false;
+    }
+    // SAFETY: `index` is below the records' count (caller contract).
+    unsafe { objects.add(index).write(Value::from_bits(bits)) };
+    true
+}
+
 /// Materialises the sunk objects `records` into `objects` (jit-ir.md §5.6 steps 1-3):
 /// allocates every object (iterators last, over their sequence), replays its stores (values
 /// boxed like restored slots, raw fields raw, another sunk object as itself, so references
@@ -1027,6 +1088,18 @@ unsafe fn materialise(
                     return false;
                 };
                 result
+            }
+            SunkKind::FusedInt { site, output, node } => {
+                // Made already with another output of its region (no int is `None`).
+                // SAFETY: `index` is below the records' count (caller contract).
+                if unsafe { objects.add(index).read() } != Value::NONE {
+                    continue;
+                }
+                // SAFETY: caller contract (as for `state`, `records` and `objects`).
+                if !unsafe { materialise_fused(th, rt, state, records, objects, index, site, output, node) } {
+                    return false;
+                }
+                continue;
             }
             SunkKind::Method(function) => {
                 objects::descr::new_bound_method(rt, function, Value::NONE)
@@ -1177,7 +1250,9 @@ unsafe fn materialise(
             }
         }
     }
-    for (index, record) in records.iter().enumerate().filter(|(_, r)| !is_dict(r)) {
+    // (A fused output's "stores" are its operands, read when it was made.)
+    let replays = |record: &SunkRecord| !is_dict(record) && !matches!(record.kind, SunkKind::FusedInt { .. });
+    for (index, record) in records.iter().enumerate().filter(|(_, r)| replays(r)) {
         // SAFETY: written above.
         let object = unsafe { objects.add(index).read() };
         // The record lists the stores in replay order (`asm::snap::sunk_record`): inline
@@ -1198,9 +1273,12 @@ unsafe fn materialise(
         }
     }
     for index in 0..records.len() {
-        // SAFETY: written above; a heap object's address is not null.
+        // SAFETY: written above; a heap object's address is not null. (A fused output may be
+        // an immediate int.)
         let object = unsafe { objects.add(index).read() };
-        if let Some(header) = NonNull::new(object.as_ptr::<GcHeader>()) {
+        if object.is_heap()
+            && let Some(header) = NonNull::new(object.as_ptr::<GcHeader>())
+        {
             rt.barrier_object(header);
         }
     }

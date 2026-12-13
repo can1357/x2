@@ -520,6 +520,9 @@ impl Machine<'_> {
             done.push((alloc, bits));
             return Ok(bits);
         }
+        if object.op == IrOp::XLOAD {
+            return Err(error(alloc, "sunk fused-region outputs are not interpreted"));
+        }
         if object.op == IrOp::VSTR {
             let args = self.args(self.buf.ins(alloc).ref1())?;
             let bits = self.env.call(crate::helpers::STR_PLAN, &args);

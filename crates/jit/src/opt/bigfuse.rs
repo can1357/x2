@@ -10,9 +10,15 @@
 //! allocation error) or guard inside the run resumes the interpreter before it, with nothing
 //! done.
 //!
-//! [`donate`] runs after the loop optimisation: when the loop body's copy of a region hands
-//! back a value whose previous iteration's value is dead from the copy on, the copy may
-//! write the new value into the old one's storage.
+//! A Python output that only snapshots read may sink ([`output_load`], `opt::sink`): exits
+//! compute it again from the region's operands, which the loop optimisation carries for the
+//! previous iteration ([`carried_inputs`]); [`drop_sunk_outputs`] then stops the limb loop
+//! writing it.
+//!
+//! [`donate`] runs after the loop optimisation and sinking: when the loop body's copy of a
+//! region hands back a value whose previous value (or the one before, while sunk outputs
+//! still need the previous one) is dead from the copy on, the copy may write the new value
+//! into the old one's storage.
 
 use std::rc::Rc;
 
@@ -596,7 +602,10 @@ fn fused_call(buf: &IrBuf, call: IrRef) -> Option<Call> {
         if base != call || offset % 8 != 0 || offset / 8 >= MAX_OUTPUTS {
             break;
         }
-        outputs[offset / 8] = Some(at);
+        // A sunk load keeps the offset it was planned with (`drop_sunk_outputs`).
+        if !(buf.sink_tags && buf.ins(at).r() == crate::ir::RID_SINK) {
+            outputs[offset / 8] = Some(at);
+        }
         at = IrRef(at.0 + 1);
     }
     Some(Call { call, root, site, cargs, guard, outputs })
@@ -621,21 +630,47 @@ fn inspects(buf: &IrBuf, uses: &Uses, readers: &[IrRef], before: IrRef, u: IrRef
             .all(|&v| inspects(buf, uses, readers, before, v, depth - 1))
 }
 
-/// Lets the loop body's copy of each fused region write an output into the storage of the
-/// same output's previous value when that value is dead from the copy on (see
-/// [`FusedSite`]). Runs after the loop optimisation and pairing, before sinking.
+/// The values an exit through snapshot `n` reads: its entries' values and, for a sunk
+/// output of a fused region (directly or inside another sunk object), the region's inputs.
+fn exit_reads(buf: &IrBuf, n: u32) -> Vec<IrRef> {
+    let mut reads: Vec<IrRef> = buf.snap_values(n).map(|e| e.value()).collect();
+    if buf.snap_values(n).any(|e| e.is_sink()) {
+        for object in crate::ir::sunk::sunk_objects(buf, n) {
+            if let Some(output) = output_load(buf, object.alloc) {
+                reads.extend(chain_values(buf, output.call).unwrap_or_default());
+            }
+        }
+    }
+    reads
+}
+
+/// Lets the loop body's copy of each fused region write an output into the storage of a
+/// previous value of the same output when that value is dead from the copy on (see
+/// [`FusedSite`]). Runs after the loop optimisation, pairing and sinking (an exit that
+/// computes a sunk output again reads the region's inputs, [`drop_sunk_outputs`]).
 ///
 /// For output `o` of a region whose pre-roll copy `F` hands back `p` and whose body copy
 /// `F'` hands back `b`, joined by `PHI p b`: `b` is read by nothing but that `PHI`; `p` by
 /// nothing but that `PHI`, `F'`'s own argument chain, for JavaScript the chains of the
 /// body's regions before `F'`, and inspections before `F'` that keep nothing
 /// ([`inspects`]); every other use (a store helper's argument, another `PHI`) is an escape.
-/// No exit after `F'`'s guard restores `p`. The site reports `p` to the collector, so it
-/// stays allocated though the trace may hold it no longer. Then each body iteration's
-/// `p` is the value the region's previous run handed back, which nothing can reach any
-/// more once `F'` starts. That needs the region to run once per iteration and nothing but
-/// the trace to run it between iterations: one copy on each side of `LOOP`, and no
-/// instruction that runs guest code (another thread or a re-entry could run the trace).
+/// No exit after `F'`'s guard reads `p` (restores it, or computes a sunk output from it).
+/// The site reports `p` to the collector, so it stays allocated though the trace may hold it
+/// no longer. Then each body iteration's `p` is the value the region's previous run handed
+/// back, which nothing can reach any more once `F'` starts (`donate`).
+///
+/// When `F'` reads `p` as its input `k` and the previous iteration's sunk outputs need it
+/// until `F'` succeeds, the loop carries `F`'s input `k`, `q`, as `PHI q p`: in iteration
+/// `i >= 2` `q` holds the value the run before last handed back as output `o`. With `p` read
+/// by nothing but the two `PHI`s, `F'`'s chain and such inspections, `q` by nothing but its
+/// `PHI`, `F`'s chain and inspections before `LOOP`, and no exit after `F'`'s guard reading
+/// `q`, `F'` may write output `o` into that value's storage instead (`donate2`; the site
+/// forgets it on every pre-roll run, so iteration 1, where `q` is `F`'s own input, never
+/// does).
+///
+/// Either needs the region to run once per iteration and nothing but the trace to run it
+/// between iterations: one copy on each side of `LOOP`, and no instruction that runs guest
+/// code (another thread or a re-entry could run the trace).
 pub(crate) fn donate(buf: &mut IrBuf) {
     if buf.fused_sites.is_empty() {
         return;
@@ -671,11 +706,9 @@ pub(crate) fn donate(buf: &mut IrBuf) {
             users(carg).iter().all(|&u| u == next)
         })
     };
-    let js = |site: u64| {
-        buf.fused_sites
-            .iter()
-            .any(|s| std::rc::Rc::as_ptr(&s.0) as u64 == site && s.0.compiled.js)
-    };
+    let js = |site: u64| site_of(buf, site).is_some_and(|s| s.compiled.js);
+    let snaps = buf.snaps();
+    let reads: Vec<Vec<IrRef>> = (0..snaps.len() as u32).map(|n| exit_reads(buf, n)).collect();
     let mut changes = Vec::new();
     for f2 in &body {
         let same: Vec<&Call> = pre.iter().filter(|c| c.site == f2.site).collect();
@@ -683,13 +716,13 @@ pub(crate) fn donate(buf: &mut IrBuf) {
             continue;
         }
         let f1 = same[0];
-        if !private_chain(f2) {
+        if !private_chain(f2) || !private_chain(f1) {
             continue;
         }
         // The pairs that may read `p`: the copy's own chain and, for JavaScript, the chains
-        // of the body's other regions that run before it. A JavaScript run never hands an
-        // operand back (no per-operation fallback; the i128 path never sees a slot-sized
-        // value), so nothing they produce can be `p`; a Python run's kernels may (`x & x`).
+        // of the body's regions before it. A JavaScript run never hands an operand back
+        // (no per-operation fallback; the i128 path never sees a slot-sized value), so
+        // nothing they produce can be `p`; a Python run's kernels may (`x & x`).
         let mut readers: Vec<IrRef> = f2.cargs.clone();
         if js(f2.site) {
             for c in &body {
@@ -701,47 +734,262 @@ pub(crate) fn donate(buf: &mut IrBuf) {
         // ... or an inspection that runs before the copy and keeps nothing: a guard, load,
         // address or pure operation (a JavaScript loop re-checks its carried BigInts'
         // types) whose results only such readers use.
-        let reads = |u: IrRef| inspects(buf, &uses, &readers, f2.call, u, 4);
-        let snaps = buf.snaps();
-        let mut mask = 0_u8;
+        let inspected = |u: IrRef| inspects(buf, &uses, &readers, f2.call, u, 4);
+        let (Some(v1), Some(v2)) = (chain_values(buf, f1.call), chain_values(buf, f2.call)) else {
+            continue;
+        };
+        // Whether an exit through a guard after `F'`'s reads `r`.
+        let read_after = |r: IrRef| {
+            (0..snaps.len()).filter(|&n| reads[n].contains(&r)).any(|n| {
+                let from = snaps[n].ins.max(IrRef(f2.guard.0 + 1));
+                let to = snaps.get(n + 1).map_or(buf.nins(), |s| s.ins);
+                (from.0..to.0).any(|r| buf.ins(IrRef(r)).t.is_guard())
+            })
+        };
+        let (mut last, mut before) = (0_u8, 0_u8);
         for o in 0..MAX_OUTPUTS {
             let (Some(p), Some(b)) = (f1.outputs[o], f2.outputs[o]) else { continue };
             // Whitelist: `PHI(p, b)` and the copy's own argument chain read `p` and `b`;
             // anything else (a store helper's argument, another PHI, any instruction) is an
             // escape.
             let own_phi = |u: IrRef| buf.op(u) == IrOp::PHI && buf.ins(u).ref1() == p && buf.ins(u).ref2() == b;
-            if !users(b).iter().any(|&u| own_phi(u))
-                || !users(b).iter().all(|&u| own_phi(u))
-                || !users(p).iter().all(|&u| own_phi(u) || reads(u))
+            if !users(b).iter().any(|&u| own_phi(u)) || !users(b).iter().all(|&u| own_phi(u)) {
+                continue;
+            }
+            if users(p).iter().all(|&u| own_phi(u) || inspected(u)) {
+                if !read_after(p) {
+                    last |= 1 << o;
+                }
+                continue;
+            }
+            // `PHI q p`: `q` is `F`'s input where `F'` reads `p`.
+            let carried = |u: IrRef| {
+                let ins = buf.ins(u);
+                ins.op() == IrOp::PHI
+                    && ins.ref2() == p
+                    && v1.iter().zip(&v2).any(|(&a, &c)| a == ins.ref1() && c == p)
+            };
+            let phis: Vec<IrRef> = users(p).iter().copied().filter(|&u| carried(u)).collect();
+            let [phi2] = phis[..] else { continue };
+            let q = buf.ins(phi2).ref1();
+            let pre_readers: Vec<IrRef> = f1.cargs.clone();
+            if q.is_const()
+                || q >= lp
+                || !users(p).iter().all(|&u| own_phi(u) || u == phi2 || inspected(u))
+                || !users(q).iter().all(|&u| u == phi2 || inspects(buf, &uses, &pre_readers, lp, u, 4))
+                || read_after(q)
             {
                 continue;
             }
-            // No exit after the guard restores `p`.
-            let restores = |n: usize| buf.snap_values(n as u32).any(|e| e.value() == p);
-            let exits_after = (0..snaps.len()).filter(|&n| restores(n)).any(|n| {
-                let from = snaps[n].ins.max(IrRef(f2.guard.0 + 1));
-                let to = snaps.get(n + 1).map_or(buf.nins(), |s| s.ins);
-                (from.0..to.0).any(|r| buf.ins(IrRef(r)).t.is_guard())
-            });
-            // (`p` stays allocated without the trace holding it: the site reports it to the
-            // collector, `FusedSite::report`.)
-            if exits_after {
-                continue;
-            }
-            mask |= 1 << o;
+            before |= 1 << o;
         }
-        if mask != 0 {
-            changes.push((f2.root, f2.site, mask));
+        if last | before != 0 {
+            changes.push((f2.root, f2.site, last, before));
         }
     }
-    for (root, site, mask) in changes {
-        let Some(entry) = buf.fused_sites.iter().find(|s| std::rc::Rc::as_ptr(&s.0) as u64 == site) else {
-            continue;
-        };
-        entry.0.donate.set(mask);
+    for (root, site, last, before) in changes {
+        let Some(entry) = site_of(buf, site) else { continue };
+        entry.donate.set(last);
+        entry.donate2.set(before);
         let Ok(tagged) = buf.kptr(site | 1) else { continue };
         if let Some(carg) = buf.ins_mut(root) {
             carg.op2 = tagged.0;
+        }
+    }
+}
+
+/// The site at (untagged) address `site`, if the buffer holds it.
+fn site_of(buf: &IrBuf, site: u64) -> Option<&Rc<FusedSite>> {
+    buf.fused_sites.iter().map(|s| &s.0).find(|s| Rc::as_ptr(s) as u64 == site & !1)
+}
+
+/// A load of a Python fused region's output (`XLOAD call` or `XLOAD (ADD call 8*index)`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OutputLoad {
+    /// The region's call.
+    pub call: IrRef,
+    /// Its site's address (untagged).
+    pub site: u64,
+    /// The output's index in the call's result block.
+    pub index: usize,
+}
+
+/// `r` as a load of a Python fused region's output (jit-ir.md §2.1): a value only snapshots
+/// read may sink ([`crate::opt::sink`]), the exit computing it again from the region's
+/// inputs.
+pub(crate) fn output_load(buf: &IrBuf, r: IrRef) -> Option<OutputLoad> {
+    if r.is_const() || r < IrRef::FIRST || r >= buf.nins() {
+        return None;
+    }
+    let ins = buf.ins(r);
+    if ins.op() != IrOp::XLOAD || ins.op2 != XLOAD_VALUE | XLOAD_VOLATILE | 3 {
+        return None;
+    }
+    let mut base = ins.ref1();
+    let mut offset = 0;
+    if !base.is_const() && buf.op(base) == IrOp::ADD {
+        let add = buf.ins(base);
+        offset = buf.const_raw(add.ref2())?;
+        base = add.ref1();
+    }
+    if base.is_const() || offset % 8 != 0 || offset / 8 >= MAX_OUTPUTS as u64 {
+        return None;
+    }
+    let call = buf.ins(base);
+    if call.op() != IrOp::CALLA || !bigint::is_int_fused(call.op2) {
+        return None;
+    }
+    let root = call.ref1();
+    if root.is_const() || buf.op(root) != IrOp::CARG {
+        return None;
+    }
+    let site = buf.const_raw(buf.ins(root).ref2())? & !1;
+    let entry = site_of(buf, site)?;
+    (!entry.compiled.js).then_some(OutputLoad { call: base, site, index: (offset / 8) as usize })
+}
+
+/// The value operands of the fused call `call`, in order (its chain without the site).
+pub(crate) fn chain_values(buf: &IrBuf, call: IrRef) -> Option<Vec<IrRef>> {
+    let root = buf.ins(call).ref1();
+    if root.is_const() || buf.op(root) != IrOp::CARG {
+        return None;
+    }
+    let mut values = Vec::new();
+    let mut link = buf.ins(root).ref1();
+    while !link.is_const() && buf.op(link) == IrOp::CARG {
+        values.push(buf.ins(link).ref2());
+        link = buf.ins(link).ref1();
+    }
+    values.push(link);
+    values.reverse();
+    Some(values)
+}
+
+/// For an exit computing the sunk output `load` again: the exit site to run (see
+/// [`FusedSite::exit`]), the output's index in it and its node.
+pub(crate) fn output_node(buf: &IrBuf, load: &OutputLoad) -> Option<(*const FusedSite, u8, u8)> {
+    let site = site_of(buf, load.site)?;
+    let exit = site.exit.as_ref()?;
+    let node = *site.planned.get(load.index)?;
+    let at = exit.compiled.shape.outputs.iter().position(|&n| n == node)?;
+    Some((Rc::as_ptr(exit), at as u8, node))
+}
+
+fn has_code_users(buf: &IrBuf, r: IrRef) -> bool {
+    buf.inst_refs().any(|u| operands(buf.ins(u)).any(|o| o == r))
+}
+
+/// For the loop optimisation: the inputs to carry for the pre-roll output load `output`
+/// named by the loop snapshot (`copy` is its body copy), when no code reads either: the
+/// sink pass may then leave both to exits, and one before the body's copy of the region
+/// computes the previous iteration's value from the previous iteration's inputs.
+pub(crate) fn carried_inputs(buf: &IrBuf, output: IrRef, copy: IrRef) -> Option<Vec<IrRef>> {
+    let load = output_load(buf, output)?;
+    if has_code_users(buf, output) || (copy != output && has_code_users(buf, copy)) {
+        return None;
+    }
+    chain_values(buf, load.call)
+}
+
+/// For the sink pass: whether the output loads `left` (pre-roll) and `right` (body) joined by
+/// a `PHI` load the same output of the same region with inputs that are equal or joined by a
+/// `PHI` of `phis`, so that an exit in the body computes the previous iteration's value from
+/// the pre-roll's inputs.
+pub(crate) fn outputs_correspond(buf: &IrBuf, left: IrRef, right: IrRef, phis: &[(IrRef, IrRef)]) -> bool {
+    let (Some(a), Some(b)) = (output_load(buf, left), output_load(buf, right)) else {
+        return false;
+    };
+    if a.site != b.site || a.index != b.index {
+        return false;
+    }
+    let (Some(x), Some(y)) = (chain_values(buf, a.call), chain_values(buf, b.call)) else {
+        return false;
+    };
+    x.len() == y.len() && x.iter().zip(&y).all(|(&u, &v)| u == v || phis.contains(&(u, v)))
+}
+
+/// After sinking: makes each Python site with a sunk output load again in place of the
+/// planned one, without the outputs no copy of its region loads any more (every load sank,
+/// or none was left), so the limb loop writes only the values code reads; the remaining
+/// loads are renumbered. A sunk load keeps the planned offset; an exit runs a site handing
+/// back the sunk outputs to compute it ([`FusedSite::exit`]). A region keeps at least one
+/// output.
+pub(crate) fn drop_sunk_outputs(buf: &mut IrBuf) {
+    let sites: Vec<Rc<FusedSite>> = buf.fused_sites.iter().map(|s| s.0.clone()).collect();
+    for old in sites {
+        if old.compiled.js || old.exit.is_some() {
+            continue;
+        }
+        let address = Rc::as_ptr(&old) as u64;
+        let mut loads: Vec<(IrRef, usize)> = Vec::new();
+        let mut sunk = 0_u8;
+        for at in buf.inst_refs() {
+            if let Some(load) = output_load(buf, at)
+                && load.site == address
+            {
+                if buf.ins(at).r() == crate::ir::RID_SINK {
+                    sunk |= 1 << load.index;
+                } else {
+                    loads.push((at, load.index));
+                }
+            }
+        }
+        if sunk == 0 {
+            continue;
+        }
+        let outputs = old.compiled.shape.outputs.len();
+        let planned = old.compiled.shape.outputs.clone();
+        let mut exit_shape = old.compiled.shape.clone();
+        exit_shape.outputs = (0..outputs).filter(|&o| sunk & (1 << o) != 0).map(|o| planned[o]).collect();
+        let Some(exit) = fused::Compiled::new(exit_shape, false) else { continue };
+        let mut live: Vec<usize> = (0..outputs).filter(|&o| loads.iter().any(|&(_, i)| i == o)).collect();
+        if live.is_empty() {
+            live = (0..outputs).collect();
+        }
+        let mut shape = old.compiled.shape.clone();
+        shape.outputs = live.iter().map(|&o| old.compiled.shape.outputs[o]).collect();
+        let Some(compiled) = fused::Compiled::new(shape, false) else { continue };
+        let new = Rc::new(FusedSite::with_exit(compiled, planned, Some(Rc::new(FusedSite::new(exit)))));
+        let Ok(constant) = buf.kptr(Rc::as_ptr(&new) as u64) else { continue };
+        // Every call naming the site, including any whose loads all sank.
+        let roots: Vec<IrRef> = buf
+            .inst_refs()
+            .filter(|&at| {
+                let ins = buf.ins(at);
+                ins.op() == IrOp::CALLA
+                    && bigint::is_int_fused(ins.op2)
+                    && !ins.ref1().is_const()
+                    && buf.op(ins.ref1()) == IrOp::CARG
+                    && buf.const_raw(buf.ins(ins.ref1()).ref2()).map(|k| k & !1) == Some(address)
+            })
+            .map(|at| buf.ins(at).ref1())
+            .collect();
+        if roots.iter().any(|&root| buf.const_raw(buf.ins(root).ref2()) != Some(address)) {
+            // Already tagged for donation: too late to change the site.
+            continue;
+        }
+        let mut offsets = Vec::new();
+        for &(load, o) in &loads {
+            let Some(j) = live.iter().position(|&l| l == o) else { continue };
+            if j != o {
+                let Ok(k) = buf.ki64(8 * j as i64) else { return };
+                offsets.push((buf.ins(load).ref1(), k));
+            }
+        }
+        for (add, k) in offsets {
+            if let Some(ins) = buf.ins_mut(add) {
+                ins.op2 = k.0;
+            }
+        }
+        for root in roots {
+            if let Some(ins) = buf.ins_mut(root) {
+                ins.op2 = constant.0;
+            }
+        }
+        for entry in &mut buf.fused_sites {
+            if Rc::ptr_eq(&entry.0, &old) {
+                entry.0 = new.clone();
+            }
         }
     }
 }

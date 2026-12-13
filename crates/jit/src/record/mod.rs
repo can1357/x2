@@ -7753,9 +7753,6 @@ impl Recorder {
         }
         dce::dce(&mut self.ir);
         self.pair_operations();
-        if self.link == Link::Loop && !self.knobs.nosink {
-            crate::opt::bigfuse::donate(&mut self.ir);
-        }
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);
             if virtual_strings
@@ -7770,6 +7767,11 @@ impl Recorder {
                 self.body_snap = None;
                 self.link = Link::Stop;
             }
+        }
+        // After sinking: an exit computing a sunk fused output again reads the region's
+        // inputs (`opt::bigfuse::donate`).
+        if self.link == Link::Loop && !self.knobs.nosink {
+            crate::opt::bigfuse::donate(&mut self.ir);
         }
         // Stores the loop body repeats move to its exits (jit-ir.md §5.10; nothing without a
         // `LOOP`).

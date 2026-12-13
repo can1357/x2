@@ -2580,6 +2580,33 @@ fn emit_phis(
             }
         }
     }
+    // Likewise a fused region's output that only snapshots read (`opt::bigfuse`, jit-ir.md
+    // §2.1): the sink pass may leave it to exits, which compute it again from the region's
+    // inputs, so an exit before the body's copy of the region needs the previous
+    // iteration's inputs.
+    for entry in loopmap {
+        let output = entry.value();
+        if output.is_const() || output >= invar {
+            continue;
+        }
+        let copy = IrRef(state.sub(output.0));
+        let Some(args) = crate::opt::bigfuse::carried_inputs(buf, output, copy) else {
+            continue;
+        };
+        for mut arg in args {
+            while !arg.is_const() && state.sub(arg.0) != arg.0 {
+                flag(buf, arg, 0, mark);
+                if has(buf, arg, phi) || is_pri(buf.ty(arg)) {
+                    break;
+                }
+                state.candidate(buf, arg)?;
+                arg = IrRef(state.sub(arg.0));
+                if arg > invar {
+                    break;
+                }
+            }
+        }
+    }
     // The objects a generator image slot carries and their contents ([`image_carried`]): an
     // exit may rebuild the previous iteration's, like a loop snapshot slot.
     // A guard before replacement must rebuild the previous iteration's bound receiver

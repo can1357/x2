@@ -18,6 +18,7 @@ pub mod deps;
 pub mod engine;
 pub mod entry;
 pub mod exit;
+pub(crate) mod fused_exit;
 pub mod helpers;
 pub(crate) mod introspect;
 pub mod ir;

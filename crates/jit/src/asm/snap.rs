@@ -297,6 +297,16 @@ impl<B: Backend> Asm<'_, B> {
                     self.snap_alloc1(arg)?;
                 }
             }
+            if self.ir.op(r) == IrOp::XLOAD
+                && let Some(load) = crate::opt::bigfuse::output_load(self.ir, r)
+            {
+                // A fused region's output is computed again from the region's inputs.
+                let args = crate::opt::bigfuse::chain_values(self.ir, load.call)
+                    .ok_or(AsmError::BadIr("invalid fused region call"))?;
+                for arg in args {
+                    self.snap_alloc1(arg)?;
+                }
+            }
             if self.ir.op(r) == IrOp::NEWMATCH {
                 // A match array is made again from its subject and starting `lastIndex`.
                 let [_, subject, last_index] = crate::ir::sunk::match_args(self.ir, self.ir.ins(r).ref1())
@@ -403,6 +413,29 @@ fn sunk_record(
         Ok(SunkValue { ty, loc })
     };
     let kind = match object.op {
+        IrOp::XLOAD => {
+            let load = crate::opt::bigfuse::output_load(ir, object.alloc)
+                .ok_or(AsmError::BadIr("sunk XLOAD is not a fused output"))?;
+            let (site, output, node) = crate::opt::bigfuse::output_node(ir, &load)
+                .ok_or(AsmError::BadIr("fused output without a site"))?;
+            let values = crate::opt::bigfuse::chain_values(ir, load.call)
+                .ok_or(AsmError::BadIr("invalid fused region call"))?;
+            // The operands, in input order, as the record's "stores" (`Item(k)`).
+            let mut stores = Vec::with_capacity(values.len());
+            for (k, &value) in values.iter().enumerate() {
+                let value = value_of(value)?;
+                // The sink pass keeps code operands real: the exit reads them as values.
+                if matches!(value.loc, Loc::Sunk(_)) {
+                    return Err(AsmError::BadIr("a sunk fused region input"));
+                }
+                stores.push(SunkWrite {
+                    target: crate::ir::sunk::SunkTarget::Item(k as i64),
+                    ty: Some(value.ty),
+                    loc: value.loc,
+                });
+            }
+            return Ok(SunkRecord { kind: SunkKind::FusedInt { site: site as usize, output, node }, stores });
+        }
         IrOp::VSTR => {
             let [plan, a, b, c, d] = crate::ir::sunk::format_args(ir, ir.ins(object.alloc).ref1())
                 .ok_or(AsmError::BadIr("invalid virtual string"))?;

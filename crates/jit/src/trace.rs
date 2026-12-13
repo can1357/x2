@@ -487,6 +487,18 @@ pub enum SunkKind {
         /// Input locations in plan order (unused tail entries are constants).
         args: [SunkValue; 4],
     },
+    /// A fused big-int region's output (jit-ir.md §2.1): output `output` (node `node`) of
+    /// the exit site at `site` (`helpers::bigint::FusedSite::exit`, owned by the trace's
+    /// site) computed again from the region's operands, which the record's stores list in
+    /// input order (`SunkTarget::Item(k)`; nothing is stored into the int).
+    FusedInt {
+        /// The exit site's address.
+        site: usize,
+        /// The output of the exit site.
+        output: u8,
+        /// Its node in the site's shape.
+        node: u8,
+    },
     /// A Python method of this trace-rooted function. Store replay restores `__self__`.
     Method(Value),
     /// `NEWFUNC`: a new function object, `make_function` of these arguments.
