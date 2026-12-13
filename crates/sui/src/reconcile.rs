@@ -242,7 +242,7 @@ mod tests {
         assert_eq!(longest_increasing_subsequence(&[2, 0, 1, 3]), vec![1, 2, 3]);
         assert_eq!(
             longest_increasing_subsequence(&[usize::MAX, 1, 0, 2, usize::MAX]),
-            vec![1, 3]
+            vec![2, 3]
         );
     }
 

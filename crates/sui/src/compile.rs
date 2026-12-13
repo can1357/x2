@@ -597,7 +597,9 @@ fn lower_element(
             key_expr,
         } => {
             let is_grid = matches!(el.kind, ElementKind::VGrid { .. });
-            let source = match find_attr_expr(ctx, &el.attrs, "source", el.span)? {
+            let source = match find_attr_expr(ctx, &el.attrs, "source", el.span)?
+                .or(find_attr_expr(ctx, &el.attrs, "items", el.span)?)
+            {
                 Some(s) => s,
                 None => CompiledExpr {
                     source: "[]".to_owned(),
@@ -605,7 +607,8 @@ fn lower_element(
                     has_call: false,
                 },
             };
-            let stride = find_attr_expr(ctx, &el.attrs, "stride", el.span)?;
+            let stride = find_attr_expr(ctx, &el.attrs, "stride", el.span)?
+                .or(find_attr_expr(ctx, &el.attrs, "item-height", el.span)?);
             let overscan = find_attr_expr(ctx, &el.attrs, "overscan", el.span)?;
             let pin = find_attr_expr(ctx, &el.attrs, "pin", el.span)?;
             let compiled_key = match key_expr.as_deref() {

@@ -18,7 +18,7 @@ use objects::{
 use vm::{TypeKey, VmThread, import, module};
 
 use crate::compile::compile_sui;
-use crate::host::{HostNode, UiHost};
+use crate::host::HostNode;
 use crate::hosts::memory::TestHost;
 use crate::hosts::script::ScriptHost;
 use crate::hot_reload::ReloadTier;
@@ -159,19 +159,22 @@ fn props_dict_to_map(vm: &mut VmThread, val: Value) -> BTreeMap<String, Value> {
     map
 }
 
+fn int_val(n: i64) -> Value {
+    Value::int(n).unwrap_or(Value::NONE)
+}
+
 fn kwarg_or_pos(args: &[Value], names: Value, pos: usize, kw: &str) -> Option<Value> {
-    let kw_count = objects::tuple::Tuple::exact_slice(names).map_or(0, <[Value]>::len);
-    let pos_count = args.len().saturating_sub(kw_count);
+    let t = Gc::<objects::tuple::Tuple>::exact(names);
+    let knames: &[Value] = t.as_ref().map_or(&[], objects::tuple::as_slice);
+    let pos_count = args.len().saturating_sub(knames.len());
     if pos < pos_count {
         return Some(args[pos]);
     }
-    if let Some(knames) = objects::tuple::Tuple::exact_slice(names) {
-        for (i, &kname) in knames.iter().enumerate() {
-            if let Some(s) = Gc::<Str>::exact(kname)
-                && s.to_string() == kw
-            {
-                return Some(args[pos_count + i]);
-            }
+    for (i, &kname) in knames.iter().enumerate() {
+        if let Some(s) = Gc::<Str>::exact(kname)
+            && s.to_string() == kw
+        {
+            return Some(args[pos_count + i]);
         }
     }
     None
@@ -208,10 +211,10 @@ fn comp_render_to_html(rt: &mut Rt, self_: Value, args: &[Value], names: Value) 
 
 fn comp_to_bytes(rt: &mut Rt, self_: Value, _args: &[Value], _names: Value) -> PyResult<Value> {
     let Some(data) = native::get::<SuiComponentData>(&self_) else {
-        return objects::bytes::from_slice(rt, &[]);
+        return objects::bytes::from_bytes(rt, &[]);
     };
     let bytes = data.compiled.to_bytes();
-    objects::bytes::from_slice(rt, &bytes)
+    objects::bytes::from_bytes(rt, &bytes)
 }
 
 fn comp_mount(rt: &mut Rt, self_: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -241,9 +244,9 @@ fn py_th_to_html(rt: &mut Rt, self_: Value, _args: &[Value], _names: Value) -> P
 
 fn py_th_root(_rt: &mut Rt, self_: Value, _args: &[Value], _names: Value) -> PyResult<Value> {
     let Some(data) = native::get::<PyTestHostData>(&self_) else {
-        return Ok(Value::ZERO);
+        return Ok(int_val(0));
     };
-    Ok(Value::int(i64::from(data.host.borrow().root().0)).unwrap_or(Value::ZERO))
+    Ok(int_val(data.host.borrow().root().0 as i64))
 }
 
 fn py_th_find_by_tag(rt: &mut Rt, self_: Value, args: &[Value], _names: Value) -> PyResult<Value> {
@@ -256,10 +259,10 @@ fn py_th_find_by_tag(rt: &mut Rt, self_: Value, args: &[Value], _names: Value) -
         .first()
         .map(|&v| value_to_plain_string(vm, v))
         .unwrap_or_default();
-    let nodes = data.host.borrow().find_by_tag(&tag);
+    let nodes = data.host.borrow().find_all_by_tag(&tag);
     let vals: Vec<Value> = nodes
         .into_iter()
-        .map(|n| Value::int(i64::from(n.0)).unwrap_or(Value::ZERO))
+        .map(|n| int_val(n.0 as i64))
         .collect();
     list::from_slice(&mut vm.rt, &vals)
 }
@@ -273,11 +276,11 @@ fn py_th_dispatch_event(
     // SAFETY: Native method invoked by active VM thread.
     let vm = unsafe { VmThread::from_rt(rt) };
     let Some(data) = native::get::<PyTestHostData>(&self_) else {
-        return Ok(Value::ZERO);
+        return Ok(int_val(0));
     };
     let target = args
         .first()
-        .and_then(|v| if v.is_int() { Some(HostNode(v.as_int() as u32)) } else { None })
+        .and_then(|v| if v.is_int() { Some(HostNode(v.as_int() as u64)) } else { None })
         .unwrap_or_else(|| data.host.borrow().root());
     let event = args
         .get(1)
@@ -287,7 +290,7 @@ fn py_th_dispatch_event(
     let mut host = data.host.borrow_mut();
     let mut runtime = data.runtime.borrow_mut();
     let count = runtime.dispatch_event(vm, &mut host, target, &event, payload);
-    Ok(Value::int(count as i64).unwrap_or(Value::ZERO))
+    Ok(int_val(count as i64))
 }
 
 fn py_th_dispatch_input(
@@ -299,11 +302,11 @@ fn py_th_dispatch_input(
     // SAFETY: Native method invoked by active VM thread.
     let vm = unsafe { VmThread::from_rt(rt) };
     let Some(data) = native::get::<PyTestHostData>(&self_) else {
-        return Ok(Value::ZERO);
+        return Ok(int_val(0));
     };
     let target = args
         .first()
-        .and_then(|v| if v.is_int() { Some(HostNode(v.as_int() as u32)) } else { None })
+        .and_then(|v| if v.is_int() { Some(HostNode(v.as_int() as u64)) } else { None })
         .unwrap_or_else(|| data.host.borrow().root());
     let text = args
         .get(1)
@@ -312,7 +315,7 @@ fn py_th_dispatch_input(
     let mut host = data.host.borrow_mut();
     let mut runtime = data.runtime.borrow_mut();
     let count = runtime.dispatch_input(vm, &mut host, target, &text);
-    Ok(Value::int(count as i64).unwrap_or(Value::ZERO))
+    Ok(int_val(count as i64))
 }
 
 fn py_th_dispatch_shortcut(
@@ -324,7 +327,7 @@ fn py_th_dispatch_shortcut(
     // SAFETY: Native method invoked by active VM thread.
     let vm = unsafe { VmThread::from_rt(rt) };
     let Some(data) = native::get::<PyTestHostData>(&self_) else {
-        return Ok(Value::ZERO);
+        return Ok(int_val(0));
     };
     let chord = args
         .first()
@@ -333,30 +336,29 @@ fn py_th_dispatch_shortcut(
     let mut host = data.host.borrow_mut();
     let mut runtime = data.runtime.borrow_mut();
     let count = runtime.dispatch_shortcut(vm, &mut host, &chord);
-    Ok(Value::int(count as i64).unwrap_or(Value::ZERO))
+    Ok(int_val(count as i64))
 }
 
 fn py_th_counters(rt: &mut Rt, self_: Value, _args: &[Value], _names: Value) -> PyResult<Value> {
     let d_val = dict::new(rt)?;
     let d = Gc::<Dict>::exact(d_val).expect("dict");
     if let Some(data) = native::get::<PyTestHostData>(&self_) {
-        let c = data.host.borrow().counters;
+        let c = data.host.borrow().counters();
         let fields = [
-            ("create_element", c.create_element),
-            ("create_text", c.create_text),
+            ("creates", c.creates),
+            ("removes", c.removes),
+            ("moves", c.moves),
             ("set_text", c.set_text),
             ("set_attr", c.set_attr),
             ("toggle_class", c.toggle_class),
             ("set_style", c.set_style),
-            ("append", c.append),
-            ("insert_before", c.insert_before),
-            ("remove", c.remove),
-            ("mount_sheet", c.mount_sheet),
-            ("update_sheet", c.update_sheet),
+            ("sync_input", c.sync_input),
+            ("sheet_mounts", c.sheet_mounts),
+            ("sheet_replaces", c.sheet_replaces),
         ];
         for (name, val) in fields {
             let k = intern::intern_static(rt, name)?;
-            dict::setitem(rt, d, k, Value::int(val as i64).unwrap_or(Value::ZERO))?;
+            dict::setitem(rt, d, k, int_val(val as i64))?;
         }
     }
     Ok(d_val)
@@ -381,9 +383,9 @@ fn py_th_errors(rt: &mut Rt, self_: Value, _args: &[Value], _names: Value) -> Py
     let errs: Vec<String> = data
         .host
         .borrow()
-        .errors
+        .errors()
         .iter()
-        .map(|e| e.message.clone())
+        .map(|(_, e)| e.message.clone())
         .collect();
     let mut vals = Vec::with_capacity(errs.len());
     for msg in errs {
@@ -410,7 +412,7 @@ fn py_inst_flush(rt: &mut Rt, self_: Value, _args: &[Value], _names: Value) -> P
     // SAFETY: Native method invoked by active VM thread.
     let vm = unsafe { VmThread::from_rt(rt) };
     let Some(data) = native::get::<PyInstanceData>(&self_) else {
-        return Ok(Value::ZERO);
+        return Ok(int_val(0));
     };
     let mut runtime = data.runtime.borrow_mut();
     let count = match &data.host {
@@ -421,11 +423,11 @@ fn py_inst_flush(rt: &mut Rt, self_: Value, _args: &[Value], _names: Value) -> P
         HostBinding::Script(h, target) => {
             let mut host = h.borrow_mut();
             let c = runtime.flush_dirty(vm, &mut *host);
-            host.flush_to_script(vm, *target)?;
+            host.drain_to_script(vm, *target)?;
             c
         }
     };
-    Ok(Value::int(count as i64).unwrap_or(Value::ZERO))
+    Ok(int_val(count as i64))
 }
 
 fn py_inst_unmount(rt: &mut Rt, self_: Value, _args: &[Value], _names: Value) -> PyResult<Value> {
@@ -443,7 +445,7 @@ fn py_inst_unmount(rt: &mut Rt, self_: Value, _args: &[Value], _names: Value) ->
         HostBinding::Script(h, target) => {
             let mut host = h.borrow_mut();
             runtime.unmount(vm, data.id, &mut *host);
-            host.flush_to_script(vm, *target)?;
+            host.drain_to_script(vm, *target)?;
         }
     }
     Ok(Value::NONE)
@@ -473,16 +475,16 @@ fn py_inst_reload(rt: &mut Rt, self_: Value, args: &[Value], _names: Value) -> P
         HostBinding::Script(h, target) => {
             let mut host = h.borrow_mut();
             let t = runtime.reload(vm, &path, &new_src, &mut *host);
-            host.flush_to_script(vm, *target)?;
+            host.drain_to_script(vm, *target)?;
             t
         }
     };
-    string::from_str(&mut vm.rt, tier_name(tier))
+    string::from_str(&mut vm.rt, tier_name(tier.tier))
 }
 
 fn py_inst_id(_rt: &mut Rt, self_: Value, _args: &[Value], _names: Value) -> PyResult<Value> {
     let id = native::get::<PyInstanceData>(&self_).map_or(0, |d| i64::from(d.id.0));
-    Ok(Value::int(id).unwrap_or(Value::ZERO))
+    Ok(int_val(id))
 }
 
 static PY_INSTANCE_METHODS: &[MethodDef] = &[
@@ -561,7 +563,7 @@ fn mount_impl(
         let id = r
             .mount_compiled(vm, compiled, &mut *h, root, &props)
             .map_err(|msg| vm.rt.raise(Exc::RuntimeError, format_args!("{msg}")))?;
-        h.flush_to_script(vm, host_val)?;
+        h.drain_to_script(vm, host_val)?;
         id
     };
     native::alloc(
@@ -623,14 +625,14 @@ fn py_ui_flush(rt: &mut Rt, _self: Value, args: &[Value], _names: Value) -> PyRe
             let mut h = th.host.borrow_mut();
             let mut r = th.runtime.borrow_mut();
             let c = r.flush_dirty(vm, &mut *h);
-            return Ok(Value::int(c as i64).unwrap_or(Value::ZERO));
+            return Ok(int_val(c as i64));
         }
     }
     let (host, runtime) = default_py_env();
     let mut h = host.borrow_mut();
     let mut r = runtime.borrow_mut();
     let c = r.flush_dirty(vm, &mut *h);
-    Ok(Value::int(c as i64).unwrap_or(Value::ZERO))
+    Ok(int_val(c as i64))
 }
 
 fn py_ui_hot_reload(rt: &mut Rt, _self: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -652,7 +654,7 @@ fn py_ui_hot_reload(rt: &mut Rt, _self: Value, args: &[Value], names: Value) -> 
     let mut h = host.borrow_mut();
     let mut r = runtime.borrow_mut();
     let tier = r.reload(vm, &path, &new_src, &mut *h);
-    string::from_str(&mut vm.rt, tier_name(tier))
+    string::from_str(&mut vm.rt, tier_name(tier.tier))
 }
 
 fn py_ui_render_to_string(
@@ -729,15 +731,16 @@ fn py_ui_inspect(rt: &mut Rt, _self: Value, args: &[Value], _names: Value) -> Py
         ("active_slots", snap.active_slots as i64),
         ("active_blocks", snap.active_blocks as i64),
         ("flush_count", snap.flush_count as i64),
-        ("memo_skips", snap.memo_stats.skips as i64),
-        ("memo_recomputes", snap.memo_stats.recomputes as i64),
+        ("memo_hits", snap.memo_stats.hits as i64),
+        ("memo_skips", snap.memo_stats.unchanged_skips as i64),
+        ("memo_evaluations", snap.memo_stats.evaluations as i64),
         ("pubsub_topics", snap.pubsub_stats.topics as i64),
-        ("pubsub_subscriptions", snap.pubsub_stats.subscriptions as i64),
-        ("pubsub_publishes", snap.pubsub_stats.publishes as i64),
+        ("pubsub_subscriptions", snap.pubsub_stats.total_subscriptions as i64),
+        ("pubsub_publishes", snap.pubsub_stats.publish_count as i64),
     ];
     for (name, val) in entries {
         let k = intern::intern_static(rt, name)?;
-        dict::setitem(rt, d, k, Value::int(val).unwrap_or(Value::ZERO))?;
+        dict::setitem(rt, d, k, int_val(val))?;
     }
     Ok(d_val)
 }
@@ -771,8 +774,9 @@ pub fn python_ui_module(vm: &mut VmThread) -> PyResult<Value> {
     }
 
     let comp_ty = ensure_type(vm, &SUI_COMPONENT_TYPE, "SuiComponent", SUI_COMPONENT_METHODS)?;
+    let comp_ty_val = comp_ty.value(&vm.rt);
     let ck = intern::intern_static(&mut vm.rt, "SuiComponent")?;
-    dict::setitem(&mut vm.rt, ns, ck, comp_ty.value(&vm.rt))?;
+    dict::setitem(&mut vm.rt, ns, ck, comp_ty_val)?;
 
     Ok(val)
 }
@@ -798,9 +802,9 @@ pub fn python_x2_package(vm: &mut VmThread) -> PyResult<Value> {
 
     // Also register `x2.ui` directly in `sys.modules`.
     let sys_name = intern::intern_static(&mut vm.rt, "sys")?;
+    let mods_key = intern::intern_static(&mut vm.rt, "modules")?;
     if let Ok(sys_mod) = import::import_module(vm, sys_name)
-        && let Ok(modules_val) =
-            objects::attribute::getattr(&mut vm.rt, sys_mod, intern::intern_static(&mut vm.rt, "modules")?)
+        && let Ok(modules_val) = objects::attribute::getattr(&mut vm.rt, sys_mod, mods_key)
         && let Some(mods) = Gc::<Dict>::exact(modules_val)
     {
         let full_key = string::from_str(&mut vm.rt, "x2.ui")?;
@@ -834,12 +838,9 @@ fn finder_find_spec(rt: &mut Rt, self_: Value, args: &[Value], _names: Value) ->
     } else {
         // Fallback to `sys.path`.
         let sys_name = intern::intern_static(&mut vm.rt, "sys")?;
+        let path_attr = intern::intern_static(&mut vm.rt, "path")?;
         if let Ok(sys_mod) = import::import_module(vm, sys_name)
-            && let Ok(sp) = objects::attribute::getattr(
-                &mut vm.rt,
-                sys_mod,
-                intern::intern_static(&mut vm.rt, "path")?,
-            )
+            && let Ok(sp) = objects::attribute::getattr(&mut vm.rt, sys_mod, path_attr)
             && let Some(plist) = Gc::<List>::exact(sp)
         {
             for i in 0..list::len(plist) {
@@ -855,32 +856,36 @@ fn finder_find_spec(rt: &mut Rt, self_: Value, args: &[Value], _names: Value) ->
         let candidate = Path::new(base).join(&filename);
         if candidate.is_file() {
             let origin = candidate.to_string_lossy().into_owned();
-            // Build an `importlib.machinery.ModuleSpec(fullname, self, origin=origin)`-like object
-            // or use `types.SimpleNamespace` / `importlib.machinery.ModuleSpec`.
-            let spec_code = "import importlib.machinery as _m\n_spec = _m.ModuleSpec(_name, _loader, origin=_origin)";
-            let g = dict::new(&mut vm.rt)?;
-            let gd = Gc::<Dict>::exact(g).expect("dict");
-            let nk = string::from_str(&mut vm.rt, "_name")?;
-            let lk = string::from_str(&mut vm.rt, "_loader")?;
-            let ok = string::from_str(&mut vm.rt, "_origin")?;
-            let nv = string::from_str(&mut vm.rt, &fullname)?;
-            let ov = string::from_str(&mut vm.rt, &origin)?;
-            dict::setitem(&mut vm.rt, gd, nk, nv)?;
-            dict::setitem(&mut vm.rt, gd, lk, self_)?;
-            dict::setitem(&mut vm.rt, gd, ok, ov)?;
-            if crate::runtime::exec_component_script(
-                vm,
-                "<sui-spec>",
-                crate::ast::ScriptLang::Python,
-                spec_code,
-                g,
-            )
-            .is_ok()
-                && let Ok(sk) = string::from_str(&mut vm.rt, "_spec")
-                && let Ok(Some(spec)) = dict::lookup(&mut vm.rt, gd, sk)
-            {
-                return Ok(spec);
-            }
+            // Build a lightweight ModuleSpec-compatible object with zero stdlib dependency
+            // (works even in minimal / wasm32 interpreters without `importlib` on disk).
+            let spec_name = intern::intern_static(&mut vm.rt, "_sui_spec")?;
+            let spec_mod = module::new(&mut vm.rt, spec_name)?;
+            let ns = module::namespace(spec_mod);
+            let name_k = intern::intern_static(&mut vm.rt, "name")?;
+            let loader_k = intern::intern_static(&mut vm.rt, "loader")?;
+            let origin_k = intern::intern_static(&mut vm.rt, "origin")?;
+            let has_loc_k = intern::intern_static(&mut vm.rt, "has_location")?;
+            let submod_k = intern::intern_static(&mut vm.rt, "submodule_search_locations")?;
+            let cached_k = intern::intern_static(&mut vm.rt, "cached")?;
+            let parent_k = intern::intern_static(&mut vm.rt, "parent")?;
+            let state_k = intern::intern_static(&mut vm.rt, "loader_state")?;
+
+            let name_v = string::from_str(&mut vm.rt, &fullname)?;
+            let origin_v = string::from_str(&mut vm.rt, &origin)?;
+            let parent_str = fullname
+                .rsplit_once('.')
+                .map_or("", |(p, _)| p);
+            let parent_v = string::from_str(&mut vm.rt, parent_str)?;
+
+            dict::setitem(&mut vm.rt, ns, name_k, name_v)?;
+            dict::setitem(&mut vm.rt, ns, loader_k, self_)?;
+            dict::setitem(&mut vm.rt, ns, origin_k, origin_v)?;
+            dict::setitem(&mut vm.rt, ns, has_loc_k, Value::TRUE)?;
+            dict::setitem(&mut vm.rt, ns, submod_k, Value::NONE)?;
+            dict::setitem(&mut vm.rt, ns, cached_k, Value::NONE)?;
+            dict::setitem(&mut vm.rt, ns, parent_k, parent_v)?;
+            dict::setitem(&mut vm.rt, ns, state_k, Value::NONE)?;
+            return Ok(spec_mod.value(&vm.rt));
         }
     }
     Ok(Value::NONE)

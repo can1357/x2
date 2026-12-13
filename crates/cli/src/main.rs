@@ -234,7 +234,7 @@ fn detect_ui_ssr_target(args: &[String]) -> Option<String> {
 
 /// Renders a `.sui`, `.tsx`, or `.jsx` component to HTML via `HtmlHost` (`--ssr`).
 fn run_ui_ssr(path: &str) -> ExitCode {
-    let mut interp = match Interpreter::new(vm::Config::default()) {
+    let mut interp = match Interpreter::new(vm::VmConfig::default()) {
         Ok(interp) => interp,
         Err(error) => {
             eprintln!("x2: {error}");

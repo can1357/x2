@@ -12,13 +12,11 @@
 use std::collections::BTreeMap;
 
 use objects::string;
-use sui::{
-    CompiledSui, HtmlHost, ReloadTier, SuiRuntime, TestHost, UiHost, compile_sui,
-};
-use vm::{Config, Interpreter};
+use sui::{CompiledSui, HtmlHost, ReloadTier, SuiRuntime, TestHost, compile_sui};
+use vm::{Interpreter, VmConfig};
 
-fn make_vm() -> Interpreter {
-    let mut interp = Interpreter::new(Config::default()).expect("interpreter");
+fn make_vm() -> Box<Interpreter> {
+    let mut interp = Interpreter::new(VmConfig::default()).expect("interpreter");
     let vm = interp.main_context_mut();
     builtins::install(vm).expect("builtins");
     sui::install(vm).expect("sui install");
@@ -51,13 +49,13 @@ def inc():
         .expect("mount counter");
     assert!(host.to_html().contains("Count: 0"), "html={}", host.to_html());
 
-    let btn = host.find_by_tag("button")[0];
+    let btn = host.find_all_by_tag("button")[0];
     host.reset_counters();
 
     runtime.dispatch_event(vm, &mut host, btn, "click", None);
     assert!(host.to_html().contains("Count: 1"), "html={}", host.to_html());
-    assert_eq!(host.counters.create_element, 0, "surgical update must not recreate elements");
-    assert_eq!(host.counters.set_text, 1, "only the count text node should be patched");
+    assert_eq!(host.counters().creates, 0, "surgical update must not recreate elements");
+    assert_eq!(host.counters().set_text, 1, "only the count text node should be patched");
 
     runtime.dispatch_event(vm, &mut host, btn, "click", None);
     assert!(host.to_html().contains("Count: 2"), "html={}", host.to_html());
@@ -102,20 +100,20 @@ def move_first():
         .mount_source(vm, "kanban.sui", src, &mut host, root, &BTreeMap::new())
         .expect("mount kanban");
 
-    let initial_articles = host.find_by_tag("article");
+    let initial_articles = host.find_all_by_tag("article");
     assert_eq!(initial_articles.len(), 2);
     let moved_card_node = initial_articles[0];
 
-    let btn = host.find_by_tag("button")[0];
+    let btn = host.find_all_by_tag("button")[0];
     host.reset_counters();
     runtime.dispatch_event(vm, &mut host, btn, "click", None);
 
     // Card 1 moved from `todo` to `done` while preserving the EXACT same HostNode identity!
     assert_eq!(
-        host.counters.create_element, 0,
+        host.counters().creates, 0,
         "cross-parent key-scope move must reuse the existing HostNode without creating elements"
     );
-    let sections = host.find_by_tag("section");
+    let sections = host.find_all_by_tag("section");
     let done_children = host.children_of(sections[1]);
     assert!(
         done_children.contains(&moved_card_node),
@@ -147,7 +145,7 @@ rows = [f"Row {i}" for i in range(1000)]
         .expect("mount vlist");
 
     // Default viewport is 600px -> 30 visible + 2 overscan = ~32 rows (far fewer than 1000!).
-    let initial_rows = host.find_by_tag("div");
+    let initial_rows = host.find_all_by_tag("div");
     assert!(
         initial_rows.len() < 80 && initial_rows.len() >= 10,
         "expected windowed row count, got {}",
@@ -210,7 +208,7 @@ def move_cursor():
     let initial_calls = get_calls(vm);
     assert_eq!(initial_calls, 1);
 
-    let btn = host.find_by_tag("button")[0];
+    let btn = host.find_all_by_tag("button")[0];
     for _ in 0..5 {
         runtime.dispatch_event(vm, &mut host, btn, "click", None);
     }
@@ -252,48 +250,48 @@ def inc():
         .expect("mount v1");
 
     // Increment live state to count = 3.
-    let btn = host.find_by_tag("button")[0];
+    let btn = host.find_all_by_tag("button")[0];
     for _ in 0..3 {
         runtime.dispatch_event(vm, &mut host, btn, "click", None);
     }
     assert!(host.to_html().contains("v1: 3"));
-    let orig_div = host.find_by_tag("div")[0];
+    let orig_div = host.find_all_by_tag("div")[0];
 
     // Tier 1: StyleOnly reload -> 0 DOM ops, state preserved.
     let v2_style = v1.replace("color: red;", "color: blue;");
     host.reset_counters();
-    let tier = runtime.reload(vm, "app.sui", &v2_style, &mut host);
+    let tier = runtime.reload(vm, "app.sui", &v2_style, &mut host).tier;
     assert_eq!(tier, ReloadTier::StyleOnly);
-    assert_eq!(host.counters.create_element, 0);
-    assert_eq!(host.counters.update_sheet, 1);
+    assert_eq!(host.counters().creates, 0);
+    assert_eq!(host.counters().sheet_replaces, 1);
     assert!(host.to_html().contains("v1: 3"));
 
     // Tier 2: Template-only reload -> preserves existing HostNode & live count = 3!
     let v3_tpl = v2_style.replace("v1: {count}", "v2: {count}");
-    let tier = runtime.reload(vm, "app.sui", &v3_tpl, &mut host);
+    let tier = runtime.reload(vm, "app.sui", &v3_tpl, &mut host).tier;
     assert_eq!(tier, ReloadTier::Template);
-    assert_eq!(host.find_by_tag("div")[0], orig_div, "root div node preserved in-place");
+    assert_eq!(host.find_all_by_tag("div")[0], orig_div, "root div node preserved in-place");
     assert!(host.to_html().contains("v2: 3"), "html={}", host.to_html());
 
     // Tier 3: Script reload -> updates `inc` to += 10 while preserving live `count = 3`!
     let v4_script = v3_tpl.replace("count += 1", "count += 10");
-    let tier = runtime.reload(vm, "app.sui", &v4_script, &mut host);
+    let tier = runtime.reload(vm, "app.sui", &v4_script, &mut host).tier;
     assert_eq!(tier, ReloadTier::Script);
     assert!(host.to_html().contains("v2: 3"), "count preserved across script reload");
-    let btn2 = host.find_by_tag("button")[0];
+    let btn2 = host.find_all_by_tag("button")[0];
     runtime.dispatch_event(vm, &mut host, btn2, "click", None);
     assert!(host.to_html().contains("v2: 13"), "html={}", host.to_html());
 
     // Tier 4: Broken edit -> ErrorPreserved keeps last good DOM & state alive!
     let v5_broken = "<script>\ndef broken(:\n</script><div>bad</div>";
-    let tier = runtime.reload(vm, "app.sui", v5_broken, &mut host);
+    let tier = runtime.reload(vm, "app.sui", v5_broken, &mut host).tier;
     assert_eq!(tier, ReloadTier::ErrorPreserved);
-    assert!(!host.errors.is_empty());
+    assert!(!host.errors().is_empty());
     assert!(host.to_html().contains("v2: 13"), "state preserved across broken edit");
 
     // Recovery after fixing the syntax error.
     let v6_fixed = v4_script.replace("v2: {count}", "recovered: {count}");
-    let tier = runtime.reload(vm, "app.sui", &v6_fixed, &mut host);
+    let tier = runtime.reload(vm, "app.sui", &v6_fixed, &mut host).tier;
     assert_eq!(tier, ReloadTier::Template);
     assert!(host.to_html().contains("recovered: 13"));
 }
@@ -345,10 +343,17 @@ assert "<span>10</span>" in html, html
 class LogHost:
     def __init__(self):
         self.ops = []
-    def create_element(self, node, tag):
+        self._next = 1
+    def create_element(self, tag):
         self.ops.append(("el", tag))
-    def create_text(self, node, text):
+        nid = self._next
+        self._next += 1
+        return nid
+    def create_text(self, text):
         self.ops.append(("text", text))
+        nid = self._next
+        self._next += 1
+        return nid
     def append(self, parent, child):
         self.ops.append(("append", parent, child))
 

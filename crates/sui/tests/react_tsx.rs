@@ -10,11 +10,11 @@
 
 use std::collections::BTreeMap;
 
-use sui::{SuiRuntime, TestHost, UiHost, render_file_ssr};
-use vm::{Config, Interpreter, js_runtime};
+use sui::{SuiRuntime, TestHost, render_file_ssr};
+use vm::{Interpreter, VmConfig, js_runtime};
 
-fn make_vm() -> Interpreter {
-    let mut interp = Interpreter::new(Config::default()).expect("interpreter");
+fn make_vm() -> Box<Interpreter> {
+    let mut interp = Interpreter::new(VmConfig::default()).expect("interpreter");
     let vm = interp.main_context_mut();
     builtins::install(vm).expect("builtins");
     sui::install(vm).expect("sui install");
@@ -34,7 +34,8 @@ fn load_tsx_default(vm: &mut vm::VmThread, name: &str, src: &str) -> abi::Value 
             vm::traceback::format_exception(vm, exc)
         );
     });
-    let ns = vm::module::namespace(module);
+    let mod_gc = objects::Gc::<vm::module::Module>::downcast(module).expect("module");
+    let ns = vm::module::namespace(mod_gc);
     let key = objects::intern::intern_static(&mut vm.rt, "default").unwrap();
     objects::dict::lookup(&mut vm.rt, ns, key)
         .unwrap()
@@ -67,7 +68,7 @@ function bump(): void {
         .expect("mount ts sui");
     assert!(host.to_html().contains("TS: 1"), "html={}", host.to_html());
 
-    let btn = host.find_by_tag("button")[0];
+    let btn = host.find_all_by_tag("button")[0];
     runtime.dispatch_event(vm, &mut host, btn, "click", None);
     assert!(host.to_html().contains("TS: 3"), "html={}", host.to_html());
 }
@@ -80,7 +81,7 @@ fn react_tsx_hooks_props_and_events() {
     let root = host.root();
     let mut runtime = SuiRuntime::new();
 
-    let tsx = r#"
+    let tsx = r##"
 import React, {
   useState,
   useReducer,
@@ -135,7 +136,7 @@ export default function App() {
     </ThemeCtx.Provider>
   );
 }
-"#;
+"##;
 
     let app = load_tsx_default(vm, "app_hooks.tsx", tsx);
     let inst = runtime
@@ -145,10 +146,11 @@ export default function App() {
     let html1 = host.to_html();
     assert!(html1.contains("c=0 d=0 s=5"), "html1={html1}");
     assert!(html1.contains("class=\"badge dark\""), "html1={html1}");
-    assert!(html1.contains("font-size: 16px"), "html1={html1}");
-    assert!(html1.contains("opacity: 0.9"), "html1={html1}");
+    assert!(html1.contains("font-size:16px"), "html1={html1}");
+    assert!(html1.contains("opacity:0.9"), "html1={html1}");
+    assert!(html1.contains("--accent:#fff"), "html1={html1}");
 
-    let btn = host.find_by_tag("button")[0];
+    let btn = host.find_all_by_tag("button")[0];
     runtime.dispatch_event(vm, &mut host, btn, "click", None);
     let html2 = host.to_html();
     assert!(html2.contains("c=1 d=2 s=15"), "html2={html2}");
@@ -194,7 +196,7 @@ export default function Counter() {
     let inst = runtime
         .mount_react_component(vm, comp1, &BTreeMap::new(), &mut host, root)
         .expect("mount v1");
-    let btn = host.find_by_tag("button")[0];
+    let btn = host.find_all_by_tag("button")[0];
     runtime.dispatch_event(vm, &mut host, btn, "click", None);
     runtime.dispatch_event(vm, &mut host, btn, "click", None);
     assert!(host.to_html().contains("v1:2"), "html={}", host.to_html());
@@ -204,7 +206,7 @@ export default function Counter() {
     assert!(runtime.reload_react_component(vm, inst, comp2, &mut host));
     assert!(host.to_html().contains("v2:2"), "html={}", host.to_html());
 
-    let btn2 = host.find_by_tag("button")[0];
+    let btn2 = host.find_all_by_tag("button")[0];
     runtime.dispatch_event(vm, &mut host, btn2, "click", None);
     assert!(host.to_html().contains("v2:12"), "html={}", host.to_html());
 }

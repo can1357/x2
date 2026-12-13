@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 use abi::Value;
-use objects::{attribute, call as object_call, intern, string};
+use objects::{attribute, call as object_call, string};
 use vm::VmThread;
 
 use crate::host::{
@@ -218,7 +218,7 @@ fn call_host_method(
     args: &[Value],
 ) -> objects::PyResult<Option<Value>> {
     // Try Python snake_case attribute, then JS camelCase attribute / dict property.
-    let py_key = intern::intern_static(&mut vm.rt, py_name)?;
+    let py_key = string::from_str(&mut vm.rt, py_name)?;
     if let Some(method) = attribute::getattr_opt(&mut vm.rt, target, py_key)?
         && !method.is_none()
         && !method.is_undefined()
@@ -226,7 +226,7 @@ fn call_host_method(
         return object_call::call(&mut vm.rt, method, args, Value::NONE).map(Some);
     }
     if py_name != js_name {
-        let js_key = intern::intern_static(&mut vm.rt, js_name)?;
+        let js_key = string::from_str(&mut vm.rt, js_name)?;
         if let Some(method) = attribute::getattr_opt(&mut vm.rt, target, js_key)?
             && !method.is_none()
             && !method.is_undefined()

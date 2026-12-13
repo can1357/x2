@@ -41,7 +41,7 @@ use crate::host::{
 use crate::hosts::memory::TestHost;
 use crate::memo::values_structurally_equal;
 use crate::reactive::{ScriptDepInfo, SubscriberId, Topic, UiPubSub};
-use crate::reconcile::{KeyedItem, reconcile_keyed};
+use crate::reconcile::{KeyedItem, longest_increasing_subsequence};
 use crate::runtime::{
     HandlerKind, InstanceId, SubTarget, SuiInstance, SuiRuntime, host_value_to_value,
     invoke_callable, is_callable, is_truthy, take_vm_error, value_to_host_value,
@@ -395,6 +395,10 @@ fn ensure_type(vm: &mut VmThread, key: &'static TypeKey, name: &'static str) -> 
     )?;
     vm.register_type(key, ty);
     Ok(ty)
+}
+
+fn int_val(n: i64) -> Value {
+    Value::int(n).unwrap_or(Value::NONE)
 }
 
 fn ensure_js_object(vm: &mut VmThread) -> PyResult<Value> {
@@ -1047,7 +1051,7 @@ impl SuiRuntime {
                     let child_vals = extract_children_vec(vm, props);
                     let container_id = prop_dict(&vm.rt, props)
                         .and_then(|d| dict_get_str(vm, d, "container"))
-                        .and_then(|v| if v.is_int() { Some(HostNode(v.as_int() as u32)) } else { None })
+                        .and_then(|v| if v.is_int() { Some(HostNode(v.as_int() as u64)) } else { None })
                         .unwrap_or(parent);
                     let same_container = matches!(
                         slot,
@@ -1280,9 +1284,8 @@ impl SuiRuntime {
         prev_handlers: &mut Vec<(String, HandlerId)>,
         host: &mut dyn UiHost,
     ) {
-        // Unbind old handlers before rebinding (React handlers often close over latest state).
-        for (ev, hid) in prev_handlers.drain(..) {
-            host.unbind_event(node, &ev, hid);
+        // Drop old handlers from runtime dispatch table before rebinding.
+        for (_ev, hid) in prev_handlers.drain(..) {
             self.handlers.remove(&hid);
         }
 
@@ -1350,7 +1353,6 @@ impl SuiRuntime {
                 }
                 if key == "checked" && is_input {
                     let b = is_truthy(vm, v);
-                    host.set_prop(node, "checked", HostValue::Bool(b));
                     if b {
                         next_attrs.insert("checked".to_owned(), "true".to_owned());
                     }
@@ -1484,23 +1486,20 @@ impl SuiRuntime {
             .map(|(idx, &v)| extract_element_key(vm, v).unwrap_or_else(|| format!("__idx_{idx}")))
             .collect();
 
-        let prev = std::mem::take(old_children);
-        let plan = reconcile_keyed(prev, &keys);
-
-        for removed in plan.removed {
-            self.unmount_vnode(vm, removed.payload, host);
+        let mut old_by_key: HashMap<String, (usize, Option<KeyedItem<LiveVNode>>)> =
+            HashMap::with_capacity(old_children.len());
+        for (idx, item) in old_children.drain(..).enumerate() {
+            old_by_key.insert(item.key.clone(), (idx, Some(item)));
         }
 
         let mut new_list: Vec<KeyedItem<LiveVNode>> = Vec::with_capacity(next_vals.len());
-        let mut reused_map: HashMap<usize, KeyedItem<LiveVNode>> = plan
-            .reused
-            .into_iter()
-            .map(|(new_idx, item, _)| (new_idx, item))
-            .collect();
-        let moved_set: std::collections::HashSet<usize> = plan.moved.into_iter().collect();
+        let mut old_indices: Vec<usize> = Vec::with_capacity(next_vals.len());
+        let mut inserted_flags: Vec<bool> = Vec::with_capacity(next_vals.len());
 
         for (i, key) in keys.into_iter().enumerate() {
-            if let Some(mut item) = reused_map.remove(&i) {
+            if let Some((old_idx, slot)) = old_by_key.get_mut(&key)
+                && let Some(mut item) = slot.take()
+            {
                 self.reconcile_vnode(
                     vm,
                     instance,
@@ -1511,7 +1510,13 @@ impl SuiRuntime {
                     after_anchor,
                     ctx_vals,
                 );
+                let mut nodes = Vec::new();
+                collect_vnode_nodes_with_rt(&item.payload, self, &mut nodes);
+                item.anchor = nodes.first().copied().unwrap_or(HostNode(0));
+                item.nodes = nodes;
                 new_list.push(item);
+                old_indices.push(*old_idx);
+                inserted_flags.push(false);
             } else {
                 let mut fresh = LiveVNode::Empty;
                 self.reconcile_vnode(
@@ -1524,18 +1529,42 @@ impl SuiRuntime {
                     after_anchor,
                     ctx_vals,
                 );
+                let mut nodes = Vec::new();
+                collect_vnode_nodes_with_rt(&fresh, self, &mut nodes);
+                let anchor = nodes.first().copied().unwrap_or(HostNode(0));
                 new_list.push(KeyedItem {
                     key,
+                    anchor,
+                    nodes,
                     payload: fresh,
                 });
+                old_indices.push(usize::MAX);
+                inserted_flags.push(true);
             }
         }
 
-        // Reorder any moved or newly inserted nodes in reverse order so `insert_before`
-        // anchors are already positioned.
+        // Unmount removed old children.
+        for (_, (_, slot)) in old_by_key {
+            if let Some(removed) = slot {
+                self.unmount_vnode(vm, removed.payload, host);
+            }
+        }
+
+        // Compute LIS over reused indices to minimize host DOM moves.
+        let reused_seq: Vec<usize> = old_indices
+            .iter()
+            .copied()
+            .filter(|&x| x != usize::MAX)
+            .collect();
+        let lis = longest_increasing_subsequence(&reused_seq);
+        let mut lis_set = std::collections::HashSet::with_capacity(lis.len());
+        for pos in lis {
+            lis_set.insert(reused_seq[pos]);
+        }
+
         let mut next_anchor = after_anchor;
         for i in (0..new_list.len()).rev() {
-            let needs_place = moved_set.contains(&i) || plan.inserted.contains(&i);
+            let needs_place = inserted_flags[i] || !lis_set.contains(&old_indices[i]);
             if needs_place {
                 let mut nodes = Vec::new();
                 collect_vnode_nodes_with_rt(&new_list[i].payload, self, &mut nodes);
@@ -1561,8 +1590,7 @@ impl SuiRuntime {
                 children,
                 ..
             } => {
-                for (ev, hid) in handlers {
-                    host.unbind_event(node, &ev, hid);
+                for (_ev, hid) in handlers {
                     self.handlers.remove(&hid);
                 }
                 for child in children {
@@ -1697,7 +1725,7 @@ fn shallow_props_equal(vm: &mut VmThread, a: Value, b: Value) -> bool {
         let Ok(Some(vb)) = dict::lookup(&mut vm.rt, db, k) else {
             return false;
         };
-        if !values_structurally_equal(vm, va, vb) {
+        if !values_structurally_equal(va, vb) {
             return false;
         }
     }
@@ -1852,8 +1880,8 @@ fn apply_x2_directive(
         }
         "retain" => {
             let mode = match value_to_plain_string(vm, val).as_str() {
-                "alive" => RetentionMode::Alive,
-                "scroll" => RetentionMode::Scroll,
+                "alive" | "fragment" => RetentionMode::Fragment,
+                "scroll" | "windowed" => RetentionMode::Windowed,
                 _ => RetentionMode::None,
             };
             host.set_retention(node, mode);
@@ -1867,7 +1895,7 @@ fn apply_x2_directive(
 
 // ── React Hooks Native Functions ──────────────────────────────────────────────────────────
 
-fn deps_changed(vm: &mut VmThread, prev_deps: Value, next_deps: Value) -> bool {
+fn deps_changed(prev_deps: Value, next_deps: Value) -> bool {
     // Missing/undefined/None deps array means "run every render".
     if next_deps.is_none() || next_deps.is_undefined() {
         return true;
@@ -1876,7 +1904,7 @@ fn deps_changed(vm: &mut VmThread, prev_deps: Value, next_deps: Value) -> bool {
         return true;
     }
     let (Some(pa), Some(na)) = (Gc::<List>::exact(prev_deps), Gc::<List>::exact(next_deps)) else {
-        return !values_structurally_equal(vm, prev_deps, next_deps);
+        return !values_structurally_equal(prev_deps, next_deps);
     };
     if list::len(pa) != list::len(na) {
         return true;
@@ -1884,7 +1912,7 @@ fn deps_changed(vm: &mut VmThread, prev_deps: Value, next_deps: Value) -> bool {
     for i in 0..list::len(pa) {
         let a = list::item_at(pa, i).unwrap_or(Value::UNDEFINED);
         let b = list::item_at(na, i).unwrap_or(Value::UNDEFINED);
-        if !values_structurally_equal(vm, a, b) {
+        if !values_structurally_equal(a, b) {
             return true;
         }
     }
@@ -1952,7 +1980,7 @@ fn set_state_invoke(rt: &mut Rt, self_: Value, args: &[Value], _names: Value) ->
         arg
     };
 
-    if !values_structurally_equal(vm, prev, next) && idx < list::len(hlist) {
+    if !values_structurally_equal(prev, next) && idx < list::len(hlist) {
         // SAFETY: `idx < list::len(hlist)` checked above.
         unsafe { list::set_item_unchecked(&vm.rt, hlist, idx, next) };
         bus.borrow_mut().publish_var(inst_id, "__react_state__", None);
@@ -2096,7 +2124,7 @@ fn react_use_memo(rt: &mut Rt, _self: Value, args: &[Value], _names: Value) -> P
         && let Some(elist) = Gc::<List>::exact(entry)
     {
         let prev_deps = list::item_at(elist, 0).unwrap_or(Value::UNDEFINED);
-        if !deps_changed(vm, prev_deps, deps) {
+        if !deps_changed(prev_deps, deps) {
             return Ok(list::item_at(elist, 1).unwrap_or(Value::UNDEFINED));
         }
     }
@@ -2128,7 +2156,7 @@ fn react_use_callback(rt: &mut Rt, _self: Value, args: &[Value], _names: Value) 
         && let Some(elist) = Gc::<List>::exact(entry)
     {
         let prev_deps = list::item_at(elist, 0).unwrap_or(Value::UNDEFINED);
-        if !deps_changed(vm, prev_deps, deps) {
+        if !deps_changed(prev_deps, deps) {
             return Ok(list::item_at(elist, 1).unwrap_or(func));
         }
     }
@@ -2167,7 +2195,7 @@ fn register_effect(rt: &mut Rt, args: &[Value], is_layout: bool) -> PyResult<Val
     {
         let prev_deps = list::item_at(elist, 0).unwrap_or(Value::UNDEFINED);
         prev_cleanup = list::item_at(elist, 2).unwrap_or(Value::NONE);
-        should_run = deps_changed(vm, prev_deps, deps);
+        should_run = deps_changed(prev_deps, deps);
     }
 
     let entry = list::from_slice(&mut vm.rt, &[deps, setup, prev_cleanup])?;
@@ -2310,7 +2338,7 @@ fn react_use_id(rt: &mut Rt, _self: Value, _args: &[Value], _names: Value) -> Py
 }
 
 fn external_store_notify(
-    rt: &mut Rt,
+    _rt: &mut Rt,
     self_: Value,
     _args: &[Value],
     _names: Value,
@@ -2548,7 +2576,7 @@ fn children_count(_rt: &mut Rt, _self: Value, args: &[Value], _names: Value) -> 
     if let Some(&c) = args.first() {
         flatten_children(c, &mut out);
     }
-    Ok(Value::int(out.len() as i64).unwrap_or(Value::ZERO))
+    Ok(int_val(out.len() as i64))
 }
 
 fn children_map(rt: &mut Rt, _self: Value, args: &[Value], _names: Value) -> PyResult<Value> {
@@ -2561,7 +2589,7 @@ fn children_map(rt: &mut Rt, _self: Value, args: &[Value], _names: Value) -> PyR
     let func = args.get(1).copied().unwrap_or(Value::NONE);
     let mut mapped = Vec::with_capacity(items.len());
     for (i, item) in items.into_iter().enumerate() {
-        let idx = Value::int(i as i64).unwrap_or(Value::ZERO);
+        let idx = int_val(i as i64);
         if is_callable(vm, func)
             && let Ok(res) = invoke_callable(vm, func, &[item, idx])
             && !res.is_none()
@@ -2582,7 +2610,7 @@ fn children_for_each(rt: &mut Rt, _self: Value, args: &[Value], _names: Value) -
     }
     let func = args.get(1).copied().unwrap_or(Value::NONE);
     for (i, item) in items.into_iter().enumerate() {
-        let idx = Value::int(i as i64).unwrap_or(Value::ZERO);
+        let idx = int_val(i as i64);
         if is_callable(vm, func) {
             let _ = invoke_callable(vm, func, &[item, idx]);
         }
@@ -2609,7 +2637,7 @@ fn react_dom_create_portal(
     // SAFETY: Native function invoked by active VM thread.
     let vm = unsafe { VmThread::from_rt(rt) };
     let children = args.first().copied().unwrap_or(Value::NONE);
-    let container = args.get(1).copied().unwrap_or(Value::ZERO);
+    let container = args.get(1).copied().unwrap_or_else(|| int_val(0));
     let key = args.get(2).copied().unwrap_or(Value::NONE);
 
     let portal = alloc_sentinel(vm, SentinelKind::Portal)?;
@@ -2693,7 +2721,7 @@ fn react_dom_create_root(
         .first()
         .and_then(|v| {
             if v.is_int() {
-                Some(HostNode(v.as_int() as u32))
+                Some(HostNode(v.as_int() as u64))
             } else {
                 None
             }
@@ -2734,10 +2762,10 @@ fn js_testhost_to_html(rt: &mut Rt, self_: Value, _args: &[Value], _names: Value
 
 fn js_testhost_root(_rt: &mut Rt, self_: Value, _args: &[Value], _names: Value) -> PyResult<Value> {
     let Some(data) = native::get::<JsTestHostData>(&self_) else {
-        return Ok(Value::ZERO);
+        return Ok(int_val(0));
     };
     let r = data.host.borrow().root();
-    Ok(Value::int(r.0 as i64).unwrap_or(Value::ZERO))
+    Ok(int_val(r.0 as i64))
 }
 
 fn js_testhost_dispatch(
@@ -2749,11 +2777,11 @@ fn js_testhost_dispatch(
     // SAFETY: Native function invoked by active VM thread.
     let vm = unsafe { VmThread::from_rt(rt) };
     let Some(data) = native::get::<JsTestHostData>(&self_) else {
-        return Ok(Value::ZERO);
+        return Ok(int_val(0));
     };
     let node_id = args
         .first()
-        .and_then(|v| if v.is_int() { Some(HostNode(v.as_int() as u32)) } else { None })
+        .and_then(|v| if v.is_int() { Some(HostNode(v.as_int() as u64)) } else { None })
         .unwrap_or_else(|| data.host.borrow().root());
     let event = args
         .get(1)
@@ -2763,7 +2791,7 @@ fn js_testhost_dispatch(
     let mut host = data.host.borrow_mut();
     let mut runtime = data.runtime.borrow_mut();
     let count = runtime.dispatch_event(vm, &mut host, node_id, &event, payload);
-    Ok(Value::int(count as i64).unwrap_or(Value::ZERO))
+    Ok(int_val(count as i64))
 }
 
 static JS_TH_TO_HTML_DEF: MethodDef =
@@ -2883,7 +2911,7 @@ fn x2_ui_mount(rt: &mut Rt, _self: Value, args: &[Value], _names: Value) -> PyRe
         None
     };
 
-    Ok(Value::int(id.map_or(0, |i| i64::from(i.0))).unwrap_or(Value::ZERO))
+    Ok(int_val(id.map_or(0, |i| i64::from(i.0))))
 }
 
 fn x2_ui_flush(rt: &mut Rt, _self: Value, args: &[Value], _names: Value) -> PyResult<Value> {
@@ -2901,7 +2929,7 @@ fn x2_ui_flush(rt: &mut Rt, _self: Value, args: &[Value], _names: Value) -> PyRe
     let mut h = host.borrow_mut();
     let mut r = runtime.borrow_mut();
     let count = r.flush_dirty(vm, &mut *h);
-    Ok(Value::int(count as i64).unwrap_or(Value::ZERO))
+    Ok(int_val(count as i64))
 }
 
 fn x2_ui_publish(_rt: &mut Rt, _self: Value, args: &[Value], _names: Value) -> PyResult<Value> {
@@ -2918,42 +2946,13 @@ fn x2_ui_inspect(rt: &mut Rt, _self: Value, _args: &[Value], _names: Value) -> P
     let snap = runtime.borrow().inspect();
     let obj = ensure_js_object(vm)?;
     if let Some(d) = prop_dict(&vm.rt, obj) {
-        dict_set_str(
-            vm,
-            d,
-            "mountedInstances",
-            Value::int(snap.mounted_instances as i64).unwrap_or(Value::ZERO),
-        )?;
-        dict_set_str(
-            vm,
-            d,
-            "activeSlots",
-            Value::int(snap.active_slots as i64).unwrap_or(Value::ZERO),
-        )?;
-        dict_set_str(
-            vm,
-            d,
-            "activeBlocks",
-            Value::int(snap.active_blocks as i64).unwrap_or(Value::ZERO),
-        )?;
-        dict_set_str(
-            vm,
-            d,
-            "flushCount",
-            Value::int(snap.flush_count as i64).unwrap_or(Value::ZERO),
-        )?;
-        dict_set_str(
-            vm,
-            d,
-            "memoSkips",
-            Value::int(snap.memo_stats.skips as i64).unwrap_or(Value::ZERO),
-        )?;
-        dict_set_str(
-            vm,
-            d,
-            "memoRecomputes",
-            Value::int(snap.memo_stats.recomputes as i64).unwrap_or(Value::ZERO),
-        )?;
+        dict_set_str(vm, d, "mountedInstances", int_val(snap.mounted_instances as i64))?;
+        dict_set_str(vm, d, "activeSlots", int_val(snap.active_slots as i64))?;
+        dict_set_str(vm, d, "activeBlocks", int_val(snap.active_blocks as i64))?;
+        dict_set_str(vm, d, "flushCount", int_val(snap.flush_count as i64))?;
+        dict_set_str(vm, d, "memoHits", int_val(snap.memo_stats.hits as i64))?;
+        dict_set_str(vm, d, "memoSkips", int_val(snap.memo_stats.unchanged_skips as i64))?;
+        dict_set_str(vm, d, "memoEvaluations", int_val(snap.memo_stats.evaluations as i64))?;
     }
     Ok(obj)
 }

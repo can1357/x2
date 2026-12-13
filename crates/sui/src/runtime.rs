@@ -15,7 +15,7 @@ use objects::native::{self, NativeObject};
 use objects::string::{self, Str};
 use objects::{
     BuiltinType, Gc, MethodDef, Name, NativeFn, PyResult, Rt, TypeFlags, container, descr,
-    format as obj_format, intern, number, repr, typeops,
+    intern, number, repr, typeops,
 };
 use vm::{StateKey, TypeKey, VmThread, call, function, source};
 
@@ -202,7 +202,7 @@ unsafe impl NativeObject for PubHandleData {
     fn trace(&self, _tracer: &mut gc::Tracer) {}
 }
 
-fn sui_pub_native(rt: &mut Rt, self_: Value, args: &[Value], _names: Value) -> PyResult<Value> {
+fn sui_pub_native(_rt: &mut Rt, self_: Value, args: &[Value], _names: Value) -> PyResult<Value> {
     let Some(handle) = native::get::<PubHandleData>(&self_) else {
         return Ok(Value::NONE);
     };
@@ -468,30 +468,32 @@ impl SuiRuntime {
             let n = list::len(list_gc);
             for i in 0..n {
                 if let Some(entry) = list::item_at(list_gc, i)
-                    && let Some(tup) = objects::tuple::Tuple::exact_slice(entry)
-                    && tup.len() == 5
+                    && let Some(tup_gc) = Gc::<objects::tuple::Tuple>::exact(entry)
                 {
-                    let claim = ShortcutClaim {
-                        chord: value_to_plain_string(vm, tup[0]),
-                        label: value_to_plain_string(vm, tup[1]),
-                        category: value_to_plain_string(vm, tup[2]),
-                        when: if tup[3].is_none() {
-                            None
-                        } else {
-                            Some(value_to_plain_string(vm, tup[3]))
-                        },
-                    };
-                    let fn_root = Self::alloc_root(vm, tup[4]);
-                    let hid = self.alloc_handler_id();
-                    self.handlers.insert(
-                        hid,
-                        HandlerKind::Callable {
-                            instance: id,
-                            root_slot: fn_root,
-                        },
-                    );
-                    host.bind_shortcut(parent, claim, hid);
-                    shortcut_handlers.push(hid);
+                    let tup = objects::tuple::as_slice(&tup_gc);
+                    if tup.len() == 5 {
+                        let claim = ShortcutClaim {
+                            chord: value_to_plain_string(vm, tup[0]),
+                            label: value_to_plain_string(vm, tup[1]),
+                            category: value_to_plain_string(vm, tup[2]),
+                            when: if tup[3].is_none() {
+                                None
+                            } else {
+                                Some(value_to_plain_string(vm, tup[3]))
+                            },
+                        };
+                        let fn_root = Self::alloc_root(vm, tup[4]);
+                        let hid = self.alloc_handler_id();
+                        self.handlers.insert(
+                            hid,
+                            HandlerKind::Callable {
+                                instance: id,
+                                root_slot: fn_root,
+                            },
+                        );
+                        host.bind_shortcut(parent, claim, hid);
+                        shortcut_handlers.push(hid);
+                    }
                 }
             }
         }
@@ -534,7 +536,7 @@ impl SuiRuntime {
             let globals = Self::get_root(vm, inst.globals_root);
             if let Some(gdict) = Gc::<Dict>::exact(globals) {
                 let mask = bus.active_mask_for(inst_id.0);
-                let val = Value::int(mask).unwrap_or(Value::ZERO);
+                let val = Value::int(mask).unwrap_or(Value::NONE);
                 let _ = dict::setitem(&mut vm.rt, gdict, mask_key, val);
             }
         }
@@ -583,7 +585,7 @@ impl SuiRuntime {
             &mut vm.rt,
             gdict,
             mask_key,
-            Value::int(init_mask).unwrap_or(Value::ZERO),
+            Value::int(init_mask).unwrap_or(Value::NONE),
         )?;
         Ok(())
     }
@@ -1732,11 +1734,11 @@ impl SuiRuntime {
             if let Some(compiled) = crate::py_module::extract_compiled_sui(comp_val)
                 && let Ok(child_id) = self.mount_compiled(vm, compiled, host, parent, &val_props)
             {
-                if let Some(child_tpl) = children
-                    && let Some(inst) = self.instances.get_mut(&child_id)
-                {
+                if let Some(child_tpl) = children {
                     let parent_globals = self.instances[&instance].globals_root;
-                    inst.slot_template = Some((child_tpl, parent_globals, lang));
+                    if let Some(inst) = self.instances.get_mut(&child_id) {
+                        inst.slot_template = Some((child_tpl, parent_globals, lang));
+                    }
                 }
                 return LiveBlock::ChildComponent {
                     child_instance: child_id,
@@ -2532,7 +2534,8 @@ fn shortcut_decorator_factory(
     let label = args.get(1).copied().unwrap_or(Value::NONE);
     let category = args.get(2).copied().unwrap_or(Value::NONE);
     let mut when = Value::NONE;
-    if let Some(knames) = objects::tuple::Tuple::exact_slice(names) {
+    if let Some(t) = Gc::<objects::tuple::Tuple>::exact(names) {
+        let knames = objects::tuple::as_slice(&t);
         let pos_count = args.len().saturating_sub(knames.len());
         for (i, &kname) in knames.iter().enumerate() {
             if let Some(s) = Gc::<Str>::exact(kname)
@@ -2551,13 +2554,15 @@ static SHORTCUT_APPLY_DEF: MethodDef =
 
 fn shortcut_apply(rt: &mut Rt, state: Value, args: &[Value], _names: Value) -> PyResult<Value> {
     let func = args.first().copied().unwrap_or(Value::NONE);
-    if let Some(parts) = objects::tuple::Tuple::exact_slice(state)
-        && parts.len() == 5
-        && let Some(list_gc) = Gc::<List>::exact(parts[0])
-    {
-        let entry =
-            objects::tuple::from_slice(rt, &[parts[1], parts[2], parts[3], parts[4], func])?;
-        list::append(rt, list_gc, entry)?;
+    if let Some(t) = Gc::<objects::tuple::Tuple>::exact(state) {
+        let parts = objects::tuple::as_slice(&t);
+        if parts.len() == 5
+            && let Some(list_gc) = Gc::<List>::exact(parts[0])
+        {
+            let entry =
+                objects::tuple::from_slice(rt, &[parts[1], parts[2], parts[3], parts[4], func])?;
+            list::append(rt, list_gc, entry)?;
+        }
     }
     Ok(func)
 }
@@ -2766,7 +2771,7 @@ pub(crate) fn value_to_plain_string(vm: &mut VmThread, val: Value) -> String {
     if val.is_undefined() {
         return String::new();
     }
-    if let Ok(s) = repr::str_value(&mut vm.rt, val)
+    if let Ok(s) = repr::to_str(&mut vm.rt, val)
         && let Some(str_gc) = Gc::<Str>::exact(s)
     {
         return str_gc.to_string();
@@ -2777,7 +2782,7 @@ pub(crate) fn value_to_plain_string(vm: &mut VmThread, val: Value) -> String {
 fn format_display_value(vm: &mut VmThread, val: Value, spec: Option<&str>) -> String {
     if let Some(spec_str) = spec
         && let Ok(spec_val) = string::from_str(&mut vm.rt, spec_str)
-        && let Ok(formatted) = obj_format::format(&mut vm.rt, val, spec_val)
+        && let Ok(formatted) = repr::format(&mut vm.rt, val, spec_val)
         && let Some(s) = Gc::<Str>::exact(formatted)
     {
         return s.to_string();
@@ -2885,8 +2890,8 @@ fn collect_iterable(vm: &mut VmThread, val: Value) -> Vec<Value> {
         }
         return out;
     }
-    if let Some(slice) = objects::tuple::Tuple::exact_slice(val) {
-        return slice.to_vec();
+    if let Some(t) = Gc::<objects::tuple::Tuple>::exact(val) {
+        return objects::tuple::as_slice(&t).to_vec();
     }
     let Ok(iter) = container::iter(&mut vm.rt, val) else {
         return Vec::new();
