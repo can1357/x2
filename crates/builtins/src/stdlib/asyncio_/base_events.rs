@@ -395,6 +395,9 @@ impl BaseEventLoop {
         let this = this.value();
         let futures = FUTURES.get_for(rt, this)?;
         let class = get(rt, futures, &FUTURE)?;
+        if crate::stdlib::asyncio::is_native_future_class(rt, class) {
+            return crate::stdlib::asyncio::new_native_future(rt, this);
+        }
         let names = kwnames(rt, &[&LOOP_KEYWORD])?;
         calls::call(rt, class, &[this], names)
     }
@@ -1039,7 +1042,7 @@ impl BaseEventLoop {
     }
 
     /// `BaseEventLoop.create_task`.
-    fn new_task(rt: &mut Rt, this: Value, coro: Value, kwargs: Value) -> PyResult<Value> {
+    pub(super) fn new_task(rt: &mut Rt, this: Value, coro: Value, kwargs: Value) -> PyResult<Value> {
         Self::check_closed_through(rt, this)?;
         let factory = get(rt, this, &TASK_FACTORY)?;
         if !factory.is_none() {
@@ -1050,12 +1053,21 @@ impl BaseEventLoop {
         // tasks.Task(coro, loop=self, **kwargs)
         let given = Gc::<objects::dict::Dict>::downcast(kwargs).map_or(0, objects::dict::len);
         if given == 0 {
+            if crate::stdlib::asyncio::is_native_task_class(rt, class) {
+                return crate::stdlib::asyncio::new_native_task(rt, coro, this);
+            }
             let names = kwnames(rt, &[&LOOP_KEYWORD])?;
             return calls::call(rt, class, &[coro, this], names);
         }
         let loop_key = LOOP_KEYWORD.get(rt)?;
         let kwargs = with_keyword(rt, kwargs, loop_key, this)?;
         call_with_kwargs(rt, class, &[coro], kwargs)
+    }
+
+    /// `BaseEventLoop.get_debug()` as a truth value, for `_asyncio` when `get_debug` is unoverridden.
+    pub(crate) fn debug_value(rt: &mut Rt, this: Value) -> PyResult<bool> {
+        let debug = get(rt, this, &DEBUG)?;
+        truthy(rt, debug)
     }
 
     /// `BaseEventLoop.time`.

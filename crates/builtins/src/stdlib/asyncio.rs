@@ -1035,6 +1035,20 @@ fn call_soon_stock(
     Ok(true)
 }
 
+/// `get_debug`, for the protocol lookup of a loop's method.
+static GET_DEBUG_NAME: vm::binding::Name = vm::binding::Name::new("get_debug");
+
+/// `event_loop.get_debug()` as a truth value, without allocating a bound method when the
+/// loop uses the ported `BaseEventLoop.get_debug`.
+fn loop_get_debug(rt: &mut Rt, event_loop: Value) -> PyResult<bool> {
+    let found = vm::binding::protocol::method(rt, event_loop, &GET_DEBUG_NAME)?;
+    if found.is(super::asyncio_::base_events::BaseEventLoop::PY_GET_DEBUG) {
+        return super::asyncio_::base_events::BaseEventLoop::debug_value(rt, event_loop);
+    }
+    let debug = found.call(rt, &[], Value::NONE)?;
+    number::truthy(rt, debug)
+}
+
 /// `call_soon`, for the protocol lookup of a loop's method.
 static CALL_SOON_NAME: vm::binding::Name = vm::binding::Name::new("call_soon");
 
@@ -1162,8 +1176,8 @@ fn future_init(rt: &mut Rt, fut: Value, event_loop: Value) -> PyResult<()> {
         event_loop
     };
     put(rt, fut, F_LOOP, event_loop);
-    let debug = call_attr(rt, event_loop, N_GET_DEBUG, &[], Value::NONE)?;
-    if number::truthy(rt, debug)? {
+    let debug = loop_get_debug(rt, event_loop)?;
+    if debug {
         let extract = helper(rt, H_EXTRACT_STACK);
         let stack = call::call(rt, extract, &[], Value::NONE)?;
         put(rt, fut, F_SOURCE_TB, stack);
@@ -3173,4 +3187,219 @@ pub(crate) fn remote_awaited_by(rt: &objects::RtShared, future: Value) -> (Optio
 fn remote_flag(fields: objects::layout::Fields, bit: i64) -> bool {
     let flags = fields.get(F_FLAGS);
     flags.is_int() && flags.as_int() & bit != 0
+}
+
+// ---- fast-path helpers for the `asyncio_*` ports ------------------------------------------
+
+/// Whether `value` is a native `_asyncio.Future` or subclass (`Task` included); false if
+/// `_asyncio` has not been initialized yet.
+pub(crate) fn is_native_future(rt: &mut Rt, value: Value) -> bool {
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let Some(class) = unsafe { VmThread::from_rt(rt) }.registered_type(&FUTURE_TYPE) else {
+        return false;
+    };
+    mro::is_subtype(rt.type_of(value), class)
+}
+
+/// Whether `value` is an exact `_asyncio.Future` or exact `_asyncio.Task` (no Python
+/// subclass overrides).
+pub(crate) fn is_native_future_exact(rt: &mut Rt, value: Value) -> bool {
+    native_exact(rt, value)
+}
+
+/// Whether `value` is an exact `_asyncio.Task`.
+pub(crate) fn is_native_task_exact(rt: &mut Rt, value: Value) -> bool {
+    is_exact(rt, value, &TASK_TYPE)
+}
+
+/// Whether `class` is the exact `_asyncio.Future` type.
+pub(crate) fn is_native_future_class(rt: &mut Rt, class: Value) -> bool {
+    let Some(ty) = Gc::<Type>::downcast(class) else {
+        return false;
+    };
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
+        .registered_type(&FUTURE_TYPE)
+        .is_some_and(|registered_ty| ty == registered_ty)
+}
+
+/// Whether `class` is the exact `_asyncio.Task` type.
+pub(crate) fn is_native_task_class(rt: &mut Rt, class: Value) -> bool {
+    let Some(ty) = Gc::<Type>::downcast(class) else {
+        return false;
+    };
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
+        .registered_type(&TASK_TYPE)
+        .is_some_and(|registered_ty| ty == registered_ty)
+}
+
+/// Allocates and initializes a native `_asyncio.Future(loop=event_loop)` directly.
+pub(crate) fn new_native_future(rt: &mut Rt, event_loop: Value) -> PyResult<Value> {
+    let class = registered(rt, &FUTURE_TYPE);
+    let fut = instance::new(rt, class)?;
+    future_init(rt, fut, event_loop)?;
+    Ok(fut)
+}
+
+/// Allocates and initializes a native `_asyncio.Task(coro, loop=event_loop)` directly
+/// (default `name=None`, `context=None`, `eager_start=False`).
+pub(crate) fn new_native_task(rt: &mut Rt, coro: Value, event_loop: Value) -> PyResult<Value> {
+    let class = registered(rt, &TASK_TYPE);
+    let this = instance::new(rt, class)?;
+    future_init(rt, this, event_loop)?;
+    set_flag(rt, this, IS_TASK, true);
+    if !is_coroutine(rt, coro)? {
+        set_flag(rt, this, LOG_DESTROY_PENDING, false);
+        refresh_finalizer(rt, this);
+        let text = repr_text(rt, coro)?;
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("a coroutine was expected, got {text}"),
+        ));
+    }
+    let context = contextvars::copy_current(rt)?;
+    put(rt, this, T_CONTEXT, context);
+    put(rt, this, T_FUT_WAITER, Value::UNBOUND);
+    set_flag(rt, this, MUST_CANCEL, false);
+    set_flag(rt, this, LOG_DESTROY_PENDING, true);
+    put(rt, this, T_NUM_CANCELS, small(0));
+    put(rt, this, T_CORO, coro);
+    let name_id = next_counter(rt, &NAME_COUNTER);
+    put(rt, this, T_NAME, small(name_id));
+    call_step_soon(rt, this, None)?;
+    register_task(rt, this);
+    Ok(this)
+}
+
+/// `fut.done()` for an exact native `_asyncio.Future` / `_asyncio.Task`.
+pub(crate) fn native_future_done(rt: &Rt, fut: Value) -> bool {
+    alive(rt, fut) && fut_state(rt, fut) != PENDING
+}
+
+/// `fut.cancelled()` for an exact native `_asyncio.Future` / `_asyncio.Task`.
+pub(crate) fn native_future_cancelled(rt: &Rt, fut: Value) -> bool {
+    alive(rt, fut) && fut_state(rt, fut) == CANCELLED
+}
+
+/// `fut.get_loop()` for an exact native `_asyncio.Future` / `_asyncio.Task`.
+pub(crate) fn native_future_loop(rt: &mut Rt, fut: Value) -> PyResult<Value> {
+    future_get_loop(rt, fut)
+}
+
+/// `fut.exception()` for an exact native `_asyncio.Future` / `_asyncio.Task`.
+pub(crate) fn native_future_exception(rt: &mut Rt, fut: Value) -> PyResult<Value> {
+    future_exception(rt, fut)
+}
+
+/// `fut.result()` for an exact native `_asyncio.Future` / `_asyncio.Task`.
+pub(crate) fn native_future_result(rt: &mut Rt, fut: Value) -> PyResult<Value> {
+    future_result(rt, fut)
+}
+
+/// `fut._cancel_message` for an exact native `_asyncio.Future` / `_asyncio.Task`.
+pub(crate) fn native_future_cancel_message(rt: &Rt, fut: Value) -> Value {
+    or_none(rt, fut, F_CANCEL_MSG)
+}
+
+/// `fut._make_cancelled_error()` for an exact native `_asyncio.Future` / `_asyncio.Task`.
+pub(crate) fn native_future_make_cancelled_error(rt: &mut Rt, fut: Value) -> PyResult<Value> {
+    create_cancelled_error(rt, fut)
+}
+
+/// `fut.add_done_callback(cb)` (capturing the current context) for an exact native Future/Task.
+pub(crate) fn native_future_add_done_callback(
+    rt: &mut Rt,
+    fut: Value,
+    callback: Value,
+) -> PyResult<()> {
+    let ctx = contextvars::copy_current(rt)?;
+    add_done_callback(rt, fut, callback, ctx).map(drop)
+}
+
+/// `fut.set_result(result)` for an exact native `_asyncio.Future`.
+pub(crate) fn native_future_set_result(rt: &mut Rt, fut: Value, result: Value) -> PyResult<()> {
+    future_set_result(rt, fut, result).map(drop)
+}
+
+/// `fut._log_destroy_pending = False` for an exact native `_asyncio.Task`.
+pub(crate) fn native_task_disable_log_destroy_pending(rt: &mut Rt, task: Value) {
+    set_flag(rt, task, LOG_DESTROY_PENDING, false);
+    refresh_finalizer(rt, task);
+}
+
+/// `future_add_to_awaited_by(fut, waiter)` for native futures/tasks.
+pub(crate) fn native_awaited_by_add(rt: &mut Rt, fut: Value, waiter: Value) -> PyResult<()> {
+    if is_native_future(rt, fut) && is_native_future(rt, waiter) {
+        awaited_by_add(rt, fut, waiter)?;
+    }
+    Ok(())
+}
+
+/// `future_discard_from_awaited_by(fut, waiter)` for native futures/tasks.
+pub(crate) fn native_awaited_by_discard(rt: &mut Rt, fut: Value, waiter: Value) -> PyResult<()> {
+    if is_native_future(rt, fut) && is_native_future(rt, waiter) {
+        awaited_by_discard(rt, fut, waiter)?;
+    }
+    Ok(())
+}
+
+/// `_asyncio._get_running_loop()` directly (`Value::NONE` if none).
+pub(crate) fn native_get_running_loop(rt: &mut Rt) -> Value {
+    running_loop(rt).unwrap_or(Value::NONE)
+}
+
+/// `_asyncio.get_running_loop()` directly.
+pub(crate) fn native_require_running_loop(rt: &mut Rt) -> PyResult<Value> {
+    require_running_loop(rt)
+}
+
+/// `_asyncio.get_event_loop()` directly.
+pub(crate) fn native_get_event_loop(rt: &mut Rt) -> PyResult<Value> {
+    event_loop(rt)
+}
+
+/// `_asyncio.current_task(loop)` directly (`event_loop` must not be `None`).
+pub(crate) fn native_current_task(rt: &mut Rt, event_loop: Value) -> Value {
+    if is_running_loop(rt, event_loop) {
+        return running_task(rt).unwrap_or(Value::NONE);
+    }
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let task = unsafe { VmThread::from_rt(rt) }.thread_state_where(
+        &ASYNCIO_RUNNING_LOOP,
+        event_loop,
+        &ASYNCIO_RUNNING_TASK,
+    );
+    task.filter(|task| !task.is_unbound()).unwrap_or(Value::NONE)
+}
+
+/// Whether `value` is the `_asyncio` module function at `index` in [`MODULE_FUNCTIONS`].
+fn is_module_def(value: Value, index: usize, name: &str) -> bool {
+    debug_assert_eq!(MODULE_FUNCTIONS[index].name, name);
+    Gc::<descr::NativeFunction>::downcast(value)
+        .is_some_and(|func| core::ptr::eq(func.def(), &MODULE_FUNCTIONS[index]))
+}
+
+pub(crate) fn is_current_task_fn(value: Value) -> bool {
+    is_module_def(value, 0, "current_task")
+}
+
+pub(crate) fn is_get_event_loop_fn(value: Value) -> bool {
+    is_module_def(value, 1, "get_event_loop")
+}
+
+pub(crate) fn is_get_running_loop_fn(value: Value) -> bool {
+    is_module_def(value, 2, "get_running_loop")
+}
+
+pub(crate) fn is_get_running_loop_private_fn(value: Value) -> bool {
+    is_module_def(value, 3, "_get_running_loop")
+}
+
+pub(crate) fn is_future_add_to_awaited_by_fn(value: Value) -> bool {
+    is_module_def(value, 13, "future_add_to_awaited_by")
+}
+
+pub(crate) fn is_future_discard_from_awaited_by_fn(value: Value) -> bool {
+    is_module_def(value, 14, "future_discard_from_awaited_by")
 }

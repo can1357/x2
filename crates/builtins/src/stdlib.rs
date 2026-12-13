@@ -275,6 +275,19 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     vm::import::register_port(vm, &asyncio_::runners::PORT);
     vm::import::register_port(vm, &asyncio_::selector_events::PORT);
     vm::import::register_port(vm, &asyncio_::unix_events::PORT);
+    vm::import::register_port(vm, &asyncio_::mixins::PORT);
+    vm::import::register_port(vm, &asyncio_::locks::PORT);
+    vm::import::register_port(vm, &asyncio_::queues::PORT);
+    vm::import::register_port(vm, &asyncio_::timeouts::PORT);
+    vm::import::register_port(vm, &asyncio_::taskgroups::PORT);
+    vm::import::register_port(vm, &asyncio_::log::PORT);
+    vm::import::register_port(vm, &asyncio_::constants::PORT);
+    vm::import::register_port(vm, &asyncio_::exceptions::PORT);
+    vm::import::register_port(vm, &asyncio_::base_futures::PORT);
+    vm::import::register_port(vm, &asyncio_::coroutines::PORT);
+    vm::import::register_port(vm, &asyncio_::futures::PORT);
+    vm::import::register_port(vm, &asyncio_::tasks::PORT);
+    vm::import::register_port(vm, &asyncio_::package::PORT);
     #[cfg(not(target_os = "emscripten"))]
     {
         vm::import::register_port(vm, &multiprocessing::pool::PORT);

@@ -4,8 +4,21 @@
 //! futures and tasks.
 
 pub(crate) mod base_events;
+pub(crate) mod base_futures;
+pub(crate) mod constants;
+pub(crate) mod coroutines;
 pub(crate) mod events;
+pub(crate) mod exceptions;
+pub(crate) mod futures;
+pub(crate) mod locks;
+pub(crate) mod log;
+pub(crate) mod mixins;
+pub(crate) mod package;
+pub(crate) mod queues;
 pub(crate) mod runners;
 pub(crate) mod selector_events;
+pub(crate) mod taskgroups;
+pub(crate) mod tasks;
+pub(crate) mod timeouts;
 pub(crate) mod unix_events;
 mod support;

@@ -1,7 +1,9 @@
-//! The `asyncio.events`, `asyncio.base_events`, `asyncio.runners`, `asyncio.selector_events`
-//! and `asyncio.unix_events` ports against their sources.
+//! The `asyncio` package and submodule ports against their sources (`events`, `base_events`,
+//! `runners`, `selector_events`, `unix_events`, `mixins`, `locks`, `queues`, `timeouts`,
+//! `taskgroups`, `log`, `constants`, `exceptions`, `base_futures`, `coroutines`, `futures`,
+//! `tasks`, and `asyncio` itself).
 //!
-//! One program records the five modules' surfaces (every name in namespace order with its
+//! One program records the ported modules' surfaces (every name in namespace order with its
 //! kind, the classes with their bases, namespaces, docstrings and coroutine methods,
 //! `__all__`), handles (`repr`, ordering, hashing, cancelling, `_ThreadSafeHandle`), a loop's
 //! scheduling (`call_soon` order, `call_later`/`call_at` timers, cancelled timers and the
@@ -10,7 +12,10 @@
 //! and the slow-callback warning), task factories, a subclass overriding `call_soon` and
 //! `_run_once`, `AbstractEventLoop`'s abstract methods, the policies, `asyncio.run`,
 //! `Runner`, selector registration and the self-pipe (readers, writers, socket coroutines,
-//! signal handlers, read pipes, a loopback stream echo), loop subclasses, the
+//! signal handlers, read pipes, a loopback stream echo), loop subclasses, locks, events,
+//! conditions, semaphores, barriers, queues (and a storage subclass), task groups, timeouts,
+//! futures, coroutines, tasks (`gather`, `ensure_future`, `create_task`, `isfuture`,
+//! `iscoroutine`, `asyncio.__getattr__`), the
 //! async-generator hooks with `shutdown_asyncgens`, and a fresh `asyncio`
 //! imported next to the cached one. It runs once with the ports and once with
 //! `-X native_stdlib=off`; the records must be equal.
@@ -26,6 +31,11 @@ import builtins, sys, inspect, logging, warnings
 import asyncio
 import asyncio.events as events, asyncio.base_events as base_events, asyncio.runners as runners
 import asyncio.selector_events as selector_events, asyncio.unix_events as unix_events
+import asyncio.locks as locks, asyncio.mixins as mixins, asyncio.queues as queues
+import asyncio.taskgroups as taskgroups, asyncio.timeouts as timeouts
+import asyncio.log as log, asyncio.constants as constants, asyncio.exceptions as exceptions
+import asyncio.base_futures as base_futures, asyncio.coroutines as coroutines
+import asyncio.futures as futures, asyncio.tasks as tasks
 import os, signal, socket
 
 out = []
@@ -67,7 +77,8 @@ def surface(module):
                  getattr(value, '__firstlineno__', None), getattr(value, '__static_attributes__', None),
                  getattr(value, '__slots__', None))
 
-for module in (events, base_events, runners, selector_events, unix_events):
+for module in (events, base_events, runners, selector_events, unix_events, mixins, locks, queues, timeouts, taskgroups,
+               log, constants, exceptions, base_futures, coroutines, futures, tasks, asyncio):
     surface(module)
 note('package', asyncio.BaseEventLoop is base_events.BaseEventLoop, asyncio.Handle is events.Handle,
      asyncio.run is runners.run, asyncio.get_event_loop is events.get_event_loop,
@@ -278,6 +289,160 @@ note('sub', sub.run_until_complete(double(2)), Sub.seen > 0, isinstance(sub, uni
 sub.close()
 note('aliases', asyncio.SelectorEventLoop is unix_events._UnixSelectorEventLoop, asyncio.EventLoop is asyncio.SelectorEventLoop,
      unix_events._DefaultEventLoopPolicy._loop_factory is unix_events._UnixSelectorEventLoop)
+
+# Locks, queues, task groups and timeouts.
+async def sync_primitives():
+    lock = asyncio.Lock()
+    note('lock', repr(lock).split(' at ')[0], lock.locked(), await lock.acquire(), lock.locked(), repr(lock).split(']')[0][-6:])
+    order = []
+    async def holder(name):
+        async with lock:
+            order.append(name)
+            await asyncio.sleep(0)
+    lock.release()
+    await asyncio.gather(holder('a'), holder('b'), holder('c'))
+    attempt('lock release', lambda: lock.release())
+    event = asyncio.Event()
+    waiter = asyncio.ensure_future(event.wait())
+    await asyncio.sleep(0)
+    note('event', event.is_set(), repr(event).split('[')[1], event.set(), await waiter, event.is_set(), event.clear(), event.is_set())
+    cond = asyncio.Condition()
+    seen = []
+    async def consumer():
+        async with cond:
+            await cond.wait_for(lambda: seen)
+            return list(seen)
+    task = asyncio.ensure_future(consumer())
+    await asyncio.sleep(0)
+    attempt('notify unlocked', lambda: cond.notify())
+    async with cond:
+        seen.append(1)
+        cond.notify_all()
+    note('condition', await task, cond.locked(), repr(cond).split('[')[1])
+    sem = asyncio.Semaphore(2)
+    attempt('semaphore negative', lambda: asyncio.Semaphore(-1))
+    note('semaphore', sem.locked(), await sem.acquire(), await sem.acquire(), sem.locked(), repr(sem).split('[')[1], sem.release(), sem.locked())
+    bounded = asyncio.BoundedSemaphore(1)
+    attempt('bounded', lambda: bounded.release())
+    barrier = asyncio.Barrier(2)
+    note('barrier', sorted(await asyncio.gather(barrier.wait(), barrier.wait())), barrier.n_waiting, barrier.broken)
+    note('lock order', order)
+    queue = asyncio.Queue(maxsize=2)
+    note('queue', str(queue), queue.maxsize, queue.empty(), queue.full(), queue.qsize())
+    queue.put_nowait(1)
+    await queue.put(2)
+    attempt('queue full', lambda: queue.put_nowait(3))
+    note('queue items', str(queue), queue.full(), await queue.get(), queue.get_nowait(), queue.empty())
+    attempt('queue empty', lambda: queue.get_nowait())
+    queue.task_done(); queue.task_done()
+    attempt('task_done', lambda: queue.task_done())
+    await queue.join()
+    getter = asyncio.ensure_future(queue.get())
+    await asyncio.sleep(0)
+    note('queue waiting', str(queue))
+    queue.shutdown()
+    try:
+        await getter
+    except asyncio.QueueShutDown:
+        note('shutdown', 'getter raised', str(queue))
+    prio = asyncio.PriorityQueue()
+    for item in (3, 1, 2):
+        prio.put_nowait(item)
+    lifo = asyncio.LifoQueue()
+    for item in (3, 1, 2):
+        lifo.put_nowait(item)
+    note('prio lifo', [prio.get_nowait() for _ in range(3)], [lifo.get_nowait() for _ in range(3)],
+         asyncio.Queue[int], str(inspect.signature(queues.PriorityQueue._put)).split('=')[0])
+    class Storage(asyncio.Queue):
+        def _init(self, maxsize):
+            self._queue = []
+        def _put(self, item):
+            self._queue.insert(0, item)
+        def _get(self):
+            return self._queue.pop(0)
+    custom = Storage()
+    custom.put_nowait('x'); custom.put_nowait('y')
+    note('queue subclass', custom.get_nowait(), custom.qsize())
+    async def ok(value):
+        await asyncio.sleep(0)
+        return value
+    async def boom():
+        await asyncio.sleep(0)
+        raise ValueError('tg')
+    async with asyncio.TaskGroup() as group:
+        first = group.create_task(ok(1))
+        second = group.create_task(ok(2), name='second')
+        note('group', repr(group), second.get_name())
+    note('group done', first.result(), second.result(), repr(group))
+    try:
+        async with asyncio.TaskGroup() as group:
+            group.create_task(boom())
+            group.create_task(asyncio.sleep(1))
+    except* ValueError as group_error:
+        note('group error', [str(e) for e in group_error.exceptions])
+    attempt('group closed', lambda: group.create_task(ok(3)).close())
+    fresh = asyncio.TaskGroup()
+    fresh.cancel()
+    async with fresh:
+        pass
+    note('group cancel', repr(fresh))
+    try:
+        async with asyncio.timeout(0.001) as cm:
+            await asyncio.sleep(1)
+    except TimeoutError:
+        note('timeout', cm.expired(), repr(cm))
+    async with asyncio.timeout(None) as cm:
+        note('timeout none', cm.when(), repr(cm))
+    note('timeout sig', str(inspect.signature(asyncio.timeout)), str(inspect.signature(asyncio.timeout_at)))
+    bound = asyncio.Lock()
+    await bound.acquire()
+    bound.release()
+    note('bound loop', bound._loop is asyncio.get_running_loop())
+
+    # Tasks, futures, coroutines, gather and ensure_future.
+    loop_now = asyncio.get_running_loop()
+    note('gather empty', await asyncio.gather())
+    f_dup = loop_now.create_future()
+    f_dup.set_result(99)
+    note('gather dup', await asyncio.gather(f_dup, ok(10), f_dup))
+    res_exc = await asyncio.gather(ok(1), boom(), return_exceptions=True)
+    note('gather return_exc', res_exc[0], type(res_exc[1]).__name__, str(res_exc[1]))
+    try:
+        await asyncio.gather(ok(1), boom())
+    except ValueError as err:
+        note('gather raise', str(err))
+    g_cancel = asyncio.gather(asyncio.sleep(10), asyncio.sleep(10), return_exceptions=True)
+    await asyncio.sleep(0)
+    g_cancel.cancel('stop-gather')
+    try:
+        await g_cancel
+    except asyncio.CancelledError as err:
+        note('gather cancelled', type(err).__name__, err.args)
+    class CustomAwaitable:
+        def __await__(self):
+            return ok(42).__await__()
+    note('ensure awaitable', await asyncio.ensure_future(CustomAwaitable()))
+    attempt('ensure bad', lambda: asyncio.ensure_future(123))
+    class DuckFut:
+        _asyncio_future_blocking = False
+    class NonFut:
+        _asyncio_future_blocking = None
+    note('isfuture', asyncio.isfuture(f_dup), asyncio.isfuture(DuckFut()), asyncio.isfuture(NonFut()), asyncio.isfuture(1))
+    c_probe = ok(1)
+    note('iscoroutine', asyncio.iscoroutine(c_probe), asyncio.iscoroutine(1))
+    c_probe.close()
+    t_named = asyncio.create_task(ok(7), name='ct')
+    note('create_task', t_named.get_name(), await t_named)
+    note('tasks sigs', str(inspect.signature(asyncio.gather)), str(inspect.signature(asyncio.ensure_future)),
+         str(inspect.signature(asyncio.create_task)))
+asyncio.run(sync_primitives())
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter('always')
+    note('pkg getattr', asyncio.AbstractEventLoopPolicy is events._AbstractEventLoopPolicy,
+         asyncio.DefaultEventLoopPolicy is unix_events._DefaultEventLoopPolicy,
+         [w.category.__name__ for w in caught])
+attempt('pkg getattr bad', lambda: getattr(asyncio, 'NoSuchAttrXYZ'))
 
 # Policies.
 policy = events._get_event_loop_policy()

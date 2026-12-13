@@ -543,7 +543,23 @@ Ports (roadmap "P3 — Ports"):
   `_handle_signal`, `_check_signal`), pipe transport factories and
   `_child_watcher_callback`, and `_UnixDefaultEventLoopPolicy` are Rust;
   `add_signal_handler`, `remove_signal_handler`, the coroutines, `_stop_serving`, the module
-  functions and the transport and child-watcher classes are precompiled. Every
+  functions and the transport and child-watcher classes are precompiled. `asyncio.mixins`:
+  `_LoopBoundMixin` is Rust. `asyncio.locks`: `Lock`, `Event`, `Condition`, `Semaphore` and
+  `BoundedSemaphore` are Rust but their coroutine methods (`acquire`, `wait`, `wait_for`);
+  `_ContextManagerMixin`, `_BarrierState` and `Barrier` are precompiled. `asyncio.queues`:
+  `Queue`, `PriorityQueue` and `LifoQueue` are Rust, `_init`, `_get`, `_put`, `full`, `empty`
+  and `qsize` called through the protocol; `put`, `get`, `join`, `PriorityQueue._put`/`_get`
+  (defaults capture `heapq`'s functions) and the exceptions are precompiled.
+  `asyncio.taskgroups`: `TaskGroup` is Rust but `__aenter__`, `__aexit__`, `_aexit` and the
+  annotated `_is_base_error`. `asyncio.timeouts` runs its body in Rust; `_State`, `Timeout`,
+  `timeout` and `timeout_at` (annotated signatures) are precompiled. `asyncio.log`,
+  `asyncio.constants`, `asyncio.exceptions`, `asyncio.base_futures` (`isfuture`),
+  `asyncio.coroutines` (`iscoroutine`), `asyncio.futures` (`_get_loop`,
+  `_set_result_unless_cancelled`), `asyncio.tasks` (`create_task`, `_release_waiter`,
+  `ensure_future`, `_discard_awaited_by`, `gather` with a native `_GatherCallback` callable)
+  and the `asyncio` package `__init__` (`__getattr__` precompiled) run their module bodies in
+  Rust, with direct fast paths into `_asyncio` for exact native `Future`/`Task` instances and
+  unoverridden `BaseEventLoop.create_task`/`create_future`/`get_debug`. Every
   `self.method()` and module global of the source goes through the protocol, so subclasses,
   patched globals and a fresh `asyncio` next to the cached one behave as the source; a
   handle's debug
