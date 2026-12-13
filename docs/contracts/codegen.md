@@ -1000,7 +1000,15 @@ def f(a, b, c): return a < b < c
 5  RETURN r3
 ```
 
-Condition context: one `BR_CMP_* …IfFalse → else` per link.
+Condition context: each link branches to `else` when false.
+
+For a terminal `in` or `not in` with a list or tuple display of one to eight unstarred
+items, a nonconstant display needs no container. The needle and all items are staged in
+evaluation order before the first comparison. For each item, `BR_CMP_* IS` checks identity
+before `BR_CMP_* EQ` truth-tests `item == needle`, with the item on the left. The first
+match ends the search. In condition context the chain jumps directly; in value context it
+selects `True` or `False`. `not in` reverses the outcomes. Constant displays still fold,
+and a display used as a middle operand must retain its value for the next comparison.
 
 #### 2.2.4 Boolean operators and conditional expressions
 

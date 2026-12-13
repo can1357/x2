@@ -12,7 +12,7 @@ use abi::{BranchSense, Op};
 use frontend::ast::{BoolOp, CmpOp, Expr, ExprId, Keyword, List, Name, UnaryOp};
 
 use crate::code::{Constant, IterSite, Location};
-use crate::desc::ExprDesc;
+use crate::desc::{ExprDesc, JoinBuilder};
 use crate::driver::{Compiler, UnitKind};
 use crate::names::Access;
 use crate::operand::{Count, Flags, Label, Reg};
@@ -126,13 +126,13 @@ fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
                 cx.warn(ast.span(value), &message);
             }
             let object = expr(cx, value);
-            let (object, key) = operands(cx, object, slice, None);
+            let (object, key) = operands(cx, object, slice, false);
             cx.get_item(object, key)
         }
         Expr::Slice { lower, upper, step } => slice(cx, lower, upper, step),
         Expr::BinOp { left, op, right } => {
             let left = expr(cx, left);
-            let (left, right) = operands(cx, left, right, None);
+            let (left, right) = operands(cx, left, right, false);
             cx.binary(op, left, right)
         }
         Expr::UnaryOp { op, operand } => {
@@ -145,8 +145,7 @@ fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
                 compare_warning(cx, operand);
                 let location = cx.set_location(ast.span(operand));
                 let left = expr(cx, left);
-                let (left, right) = operands(cx, left, right, Some(inverse));
-                let result = cx.compare(inverse, left, right);
+                let result = terminal_comparison(cx, inverse, left, right, None);
                 cx.restore_location(location);
                 return result;
             }
@@ -198,7 +197,7 @@ fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
             let otherwise = cx.label();
             branch(cx, test, BranchSense::IfFalse, otherwise);
             let value = expr(cx, body);
-            cx.join_exit(&join, value);
+            cx.join_exit(&join, value, Some(Location::NONE));
             cx.bind(otherwise);
             let value = expr(cx, orelse);
             cx.end_join(join, value)
@@ -457,16 +456,129 @@ fn operands(
     cx: &mut Compiler<'_>,
     left: ExprDesc,
     id: ExprId,
-    terminal: Option<CmpOp>,
+    membership: bool,
 ) -> (ExprDesc, ExprDesc) {
-    let mut left = match left {
-        slot @ ExprDesc::Slot(_) => slot,
-        other => cx.pin(other),
-    };
+    let mut left = pin_operand(cx, left);
     let earlier = matches!(left, ExprDesc::Slot(_)).then_some(&mut left);
-    let membership = matches!(terminal, Some(CmpOp::In | CmpOp::NotIn));
     let right = operand(cx, id, earlier, membership);
     (left, right)
+}
+
+fn pin_operand(cx: &mut Compiler<'_>, value: ExprDesc) -> ExprDesc {
+    match value {
+        slot @ ExprDesc::Slot(_) => slot,
+        other => cx.pin(other),
+    }
+}
+
+enum ComparisonRight<'a> {
+    Value(ExprDesc),
+    MembershipDisplay(&'a [ExprId]),
+}
+
+/// Only the last comparator can disappear: a middle comparator is also the
+/// left operand of the next link and that link can observe the container.
+fn terminal_operands<'a>(
+    cx: &mut Compiler<'a>,
+    op: CmpOp,
+    left: ExprDesc,
+    id: ExprId,
+) -> (ExprDesc, ComparisonRight<'a>) {
+    let membership = matches!(op, CmpOp::In | CmpOp::NotIn);
+    let ast = cx.ast;
+    if membership
+        && let Expr::Tuple { elts, .. } | Expr::List { elts, .. } = ast[id]
+        && (1..=8).contains(&ast[elts].len())
+        && !ast[elts]
+            .iter()
+            .any(|&item| matches!(ast[item], Expr::Starred { .. }))
+    {
+        let left = pin_operand(cx, left);
+        let right = if let Some(items) = fold::items(cx, elts) {
+            ComparisonRight::Value(cx.constant(Constant::Tuple(items)))
+        } else {
+            ComparisonRight::MembershipDisplay(&ast[elts])
+        };
+        return (left, right);
+    }
+    let (left, right) = operands(cx, left, id, membership);
+    (left, ComparisonRight::Value(right))
+}
+
+/// Tests a staged display in order, as sequence containment does: identity
+/// first, then the truth of `item == needle` with the item on the left.
+fn branch_membership_display(
+    cx: &mut Compiler<'_>,
+    needle: ExprDesc,
+    items: &[ExprId],
+    sense: BranchSense,
+    target: Label,
+) {
+    // All values must survive later element evaluation and any earlier equality
+    // callbacks, which can rebind their source locals through frame.f_locals.
+    let needle = keep_middle(cx, needle);
+    let start = cx.regs().top();
+    for &item in items {
+        let dst = cx.regs().alloc();
+        expr_to(cx, item, dst);
+    }
+
+    let matched = if sense == BranchSense::IfTrue {
+        target
+    } else {
+        cx.label()
+    };
+    for index in 0..items.len() {
+        let item = ExprDesc::Slot(start.offset(index as u32));
+        cx.branch_compare(
+            CmpOp::Is,
+            item,
+            borrowed(needle),
+            BranchSense::IfTrue,
+            matched,
+        );
+        let (sense, target) = if index + 1 == items.len() {
+            (sense, target)
+        } else {
+            (BranchSense::IfTrue, matched)
+        };
+        cx.branch_compare(CmpOp::Eq, item, borrowed(needle), sense, target);
+    }
+    if sense == BranchSense::IfFalse {
+        cx.bind(matched);
+    }
+
+    cx.regs().release_to(start);
+    cx.release(needle);
+}
+
+fn terminal_comparison(
+    cx: &mut Compiler<'_>,
+    op: CmpOp,
+    left: ExprDesc,
+    id: ExprId,
+    join: Option<JoinBuilder>,
+) -> ExprDesc {
+    let (left, right) = terminal_operands(cx, op, left, id);
+    match right {
+        ComparisonRight::Value(right) => {
+            let result = cx.compare(op, left, right);
+            if let Some(join) = join {
+                cx.end_join(join, result)
+            } else {
+                result
+            }
+        }
+        ComparisonRight::MembershipDisplay(items) => {
+            let matched = cx.label();
+            branch_membership_display(cx, left, items, BranchSense::IfTrue, matched);
+            let join = join.unwrap_or_else(|| cx.begin_join());
+            let negated = op == CmpOp::NotIn;
+            cx.join_exit(&join, ExprDesc::Bool(negated), None);
+            cx.bind(matched);
+            cx.end_join(join, ExprDesc::Bool(!negated))
+        }
+    }
 }
 
 /// A middle operand survives both a potentially effectful comparison/truth test and
@@ -488,19 +600,17 @@ fn comparison(
     let ast = cx.ast;
     if ast[ops].len() == 1 {
         let left = expr(cx, left);
-        let (left, right) = operands(cx, left, ast[comparators][0], Some(ast[ops][0]));
-        return cx.compare(ast[ops][0], left, right);
+        return terminal_comparison(cx, ast[ops][0], left, ast[comparators][0], None);
     }
     let join = cx.begin_join();
     let mut left = expr(cx, left);
     let last = ast[ops].len() - 1;
     for (index, (&op, &id)) in ast[ops].iter().zip(&ast[comparators]).enumerate() {
-        let (pinned, right) = operands(cx, left, id, (index == last).then_some(op));
-        left = pinned;
         if index == last {
-            let result = cx.compare(op, left, right);
-            return cx.end_join(join, result);
+            return terminal_comparison(cx, op, left, id, Some(join));
         }
+        let (pinned, right) = operands(cx, left, id, false);
+        left = pinned;
         let right = keep_middle(cx, right);
         let result = cx.compare(op, borrowed(left), borrowed(right));
         cx.join_if(&join, result, BranchSense::IfFalse);
@@ -522,11 +632,22 @@ fn branch_comparison(
     let failed = (sense == BranchSense::IfTrue && last != 0).then(|| cx.label());
     let mut left = expr(cx, left);
     for (index, (&op, &id)) in ast[ops].iter().zip(&ast[comparators]).enumerate() {
-        let (pinned, right) = operands(cx, left, id, (index == last).then_some(op));
-        left = pinned;
         if index == last {
-            cx.branch_compare(op, left, right, sense, target);
+            let (left, right) = terminal_operands(cx, op, left, id);
+            match right {
+                ComparisonRight::Value(right) => cx.branch_compare(op, left, right, sense, target),
+                ComparisonRight::MembershipDisplay(items) => {
+                    let sense = if op == CmpOp::NotIn {
+                        flipped(sense)
+                    } else {
+                        sense
+                    };
+                    branch_membership_display(cx, left, items, sense, target);
+                }
+            }
         } else {
+            let (pinned, right) = operands(cx, left, id, false);
+            left = pinned;
             let right = keep_middle(cx, right);
             cx.branch_compare(
                 op,

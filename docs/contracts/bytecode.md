@@ -87,6 +87,11 @@ Changes to report 08 made here:
 - Compare-and-branch is one instruction, `BR_CMP_VV/VK A,B,C + X:J32`. `C` = comparison id (EQ, NE, LT, LE, GT, GE, IS, IS_NOT, IN, NOT_IN) with bit 7 = branch-if-false. On `BR_CMP_VK`, bit 4 selects `K[B] op R[A]`.
   - Int and float fast path must not switch on the id. Compute `ord` = 0 less, 1 equal, 2 greater, 3 unordered, then `taken = (MASK[id] >> ord) & 1 ^ sense` with `MASK` = EQ `0b0010`, NE `0b1101`, LT `0b0001`, LE `0b0011`, GT `0b0100`, GE `0b0110`.
   - Standalone `CMP_*` keeps the rich-comparison result object; only the branch form truth-tests. `CMP_K A,B,C + X:flags` uses `R[B] op K[C]`, or `K[C] op R[B]` with bit 4 set. Its flags cannot select a branch sense.
+- Terminal `in`/`not in` against a list or tuple display with one to eight unstarred items
+  and at least one nonconstant item uses no container builder. The compiler stages the
+  needle and every item left to right, then branches on identity or on the truth of
+  `item == needle` in item order. Conditions branch directly; value contexts select `True`
+  or `False`. All-constant displays still use a constant operand.
 - Arithmetic handlers carry inline fast paths for INT×INT ([integer overflow contract](value.md)) and float×float, then call the generic protocol helper. `x + 1` compiles to `ADDVK`; small literals load with `LOAD_SMALLINT`.
 - `for` loops: `GET_ITER`, then `ITER_NEXT W,Riter + X:J32` at the loop bottom jumping back to the body. No `range` special-casing at compile time (`range` can be rebound); quickening specialises on the actual iterator type.
 - `while` loops are rotated so the conditional branch is the back-edge.

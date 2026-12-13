@@ -718,13 +718,14 @@ impl Compiler<'_> {
         self.branch_truth(ExprDesc::Slot(join.reg), sense, join.exit);
     }
 
-    /// Places operand `e` and leaves with it unconditionally (the first arm of `x if c else y`).
-    pub fn join_exit(&mut self, join: &JoinBuilder, e: ExprDesc) {
+    /// Places operand `e` and leaves with it unconditionally, optionally overriding the jump's location.
+    pub fn join_exit(&mut self, join: &JoinBuilder, e: ExprDesc, jump_location: Option<Location>) {
         self.materialize_reg(e, join.reg);
-        // CPython's jump over the `else` arm has no position (`NO_LOCATION`).
-        let location = self.emit().set_location(Location::NONE);
+        let location = jump_location.map(|location| self.emit().set_location(location));
         self.jump(join.exit);
-        self.emit().set_location(location);
+        if let Some(location) = location {
+            self.emit().set_location(location);
+        }
     }
 
     /// Places the last operand; the result is a `Join` the consumer discharges.
