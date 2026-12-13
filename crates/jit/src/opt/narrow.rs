@@ -1619,7 +1619,7 @@ fn narrow_conv_guards(
             let xw = width_of(buf, widths, x);
             let redundant = if want_i32 { xw.is_i32() } else { xw.is_u32() };
             if redundant && !x.is_const() {
-                replace_uses(buf, r, x);
+                replace_uses_with_proven_lifetime(buf, r, x);
                 *changed = true;
                 count += 1;
             }
@@ -1853,13 +1853,13 @@ fn elide_snapshot_only_int_phis(
             });
             if valid_snaps {
                 for u in left_convs {
-                    replace_uses(buf, u, raw_left);
+                    replace_uses_with_proven_lifetime(buf, u, raw_left);
                     if let Some(slot) = buf.ins_mut(u) {
                         *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
                     }
                 }
                 for u in right_convs {
-                    replace_uses(buf, u, raw_right);
+                    replace_uses_with_proven_lifetime(buf, u, raw_right);
                     if let Some(slot) = buf.ins_mut(u) {
                         *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
                     }
@@ -2000,13 +2000,13 @@ fn elide_snapshot_only_int_phis(
             slot.op2 = final_right.0;
         }
         for u in left_convs {
-            replace_uses(buf, u, left);
+            replace_uses_with_proven_lifetime(buf, u, left);
             if let Some(slot) = buf.ins_mut(u) {
                 *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
             }
         }
         for u in right_convs {
-            replace_uses(buf, u, final_right);
+            replace_uses_with_proven_lifetime(buf, u, final_right);
             if let Some(slot) = buf.ins_mut(u) {
                 *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
             }
@@ -2318,7 +2318,6 @@ fn widen_counted_int_phis(
                     if let Some(k) = off
                         && let Some(cm) = strip_intermediate(&chain, r, k)
                     {
-                        debug_assert!(!buf.ty(cm).is_phi());
                         replace_uses(buf, r, cm);
                         if let Some(slot) = buf.ins_mut(r) {
                             *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
@@ -2327,7 +2326,7 @@ fn widen_counted_int_phis(
                 }
             }
             let target = if node == left { init_i64 } else { node };
-            replace_uses(buf, u, target);
+            replace_uses_with_proven_lifetime(buf, u, target);
             if let Some(slot) = buf.ins_mut(u) {
                 *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
             }
@@ -2804,6 +2803,16 @@ fn fold_swar_popcnt(buf: &mut IrBuf, refs: &[IrRef], changed: &mut bool) -> usiz
 /// Replaces all non-PHI uses of `old` (defined after `new`) with `new`, including snapshot
 /// entries. Only called when neither `old` nor `new` carries the `PHI` flag.
 fn replace_uses(buf: &mut IrBuf, old: IrRef, new: IrRef) {
+    debug_assert!(new < old && !buf.ty(new).is_phi());
+    replace_uses_with_proven_lifetime(buf, old, new);
+}
+
+/// Like [`replace_uses`], but `new` may be a PHI operand. `old` must not be one.
+/// The caller must prove that `new` dominates every rewritten use and snapshot. For
+/// a carried left operand, its value for this iteration must still be available at
+/// each of those points, not already overwritten by the right operand.
+fn replace_uses_with_proven_lifetime(buf: &mut IrBuf, old: IrRef, new: IrRef) {
+    debug_assert!(!buf.ty(old).is_phi());
     let end = buf.nins().0;
     for raw in (old.0 + 1)..end {
         let r = IrRef(raw);
@@ -2813,11 +2822,13 @@ fn replace_uses(buf: &mut IrBuf, old: IrRef, new: IrRef) {
         }
         let info = ins.op().info();
         if info.op1 == crate::ir::Operand::Ref && ins.op1 == old.0 {
+            debug_assert!(new < r);
             if let Some(slot) = buf.ins_mut(r) {
                 slot.op1 = new.0;
             }
         }
         if info.op2 == crate::ir::Operand::Ref && ins.op2 == old.0 {
+            debug_assert!(new < r);
             if let Some(slot) = buf.ins_mut(r) {
                 slot.op2 = new.0;
             }
@@ -2830,6 +2841,7 @@ fn replace_uses(buf: &mut IrBuf, old: IrRef, new: IrRef) {
         }
         for entry in buf.snap_values_mut(n) {
             if entry.value() == old {
+                debug_assert!(new < snap.ins);
                 *entry = entry.with_value(new);
             }
         }
