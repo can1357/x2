@@ -787,7 +787,7 @@ pub const SLOAD_TYPECHECK: u16 = 0x01;
 pub const SLOAD_READONLY: u16 = 0x02;
 /// `SLOAD` flag: inherited from the parent trace's exit.
 pub const SLOAD_PARENT: u16 = 0x04;
-/// `SLOAD` flag: inherited by exits and side traces.
+/// `SLOAD` flag with `PARENT`: side-head scratch for a sunk object, not a frame binding.
 pub const SLOAD_INHERIT: u16 = 0x08;
 /// `SLOAD` flag: a bool is accepted as an int.
 pub const SLOAD_INTS: u16 = 0x10;

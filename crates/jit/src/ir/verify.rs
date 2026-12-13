@@ -6,7 +6,8 @@ use core::hint::cold_path;
 
 use crate::ir::field::FieldKind;
 use crate::ir::ops::{
-    SLOAD_INTS, SLOAD_MASK, SLOAD_TYPECHECK, UNBOX_INTS, XLOAD_ATOMIC, XLOAD_MASK, XLOAD_VALUE, XLOAD_VOLATILE, XLOAD_WIDTH,
+    SLOAD_INHERIT, SLOAD_INTS, SLOAD_MASK, SLOAD_PARENT, SLOAD_TYPECHECK, UNBOX_INTS,
+    XLOAD_ATOMIC, XLOAD_MASK, XLOAD_VALUE, XLOAD_VOLATILE, XLOAD_WIDTH,
     conv_dst, conv_guard, conv_src,
 };
 use crate::ir::{
@@ -666,6 +667,9 @@ impl Checker<'_> {
                 r < snap.ins
                     && slot >= base
                     && slot < u32::from(snap.topslot)
+                    // Inherit slots must be loaded before GC too, but the side head wrote
+                    // them for object replay, not for a frame pushed later at this address.
+                    && self.buf.ins(r).op2 & SLOAD_INHERIT == 0
                     && !values.iter().any(|entry| entry.slot() == slot)
             });
             if let Some(&(r, slot)) = missing {
@@ -952,7 +956,7 @@ impl Checker<'_> {
                 t == IrType::PTR && matches!(a, IrType::OBJ | IrType::PTR | IrType::FUNC),
                 || "IREF needs an obj".to_owned(),
             ),
-            IrOp::SLOAD => Self::check_sload(ins),
+            IrOp::SLOAD => self.check_sload(r, ins),
             IrOp::FLOAD => self.check_fload(ins),
             IrOp::LPRESENT => ensure(
                 t == IrType::NIL && a == IrType::LIST && b == IrType::I64,
@@ -1295,9 +1299,16 @@ impl Checker<'_> {
     }
 
     /// `SLOAD` flags against the type.
-    fn check_sload(ins: IrIns) -> Res {
+    fn check_sload(&self, r: IrRef, ins: IrIns) -> Res {
         let t = ins.t;
         ensure(ins.op2 & !SLOAD_MASK == 0, || "bad SLOAD flags".to_owned())?;
+        if ins.op2 & SLOAD_INHERIT != 0 {
+            ensure(
+                ins.op2 == SLOAD_PARENT | SLOAD_INHERIT
+                    && self.buf.snaps().first().is_some_and(|snap| r < snap.ins),
+                || "inherit scratch load must be an unchecked parent load before snapshot 0".to_owned(),
+            )?;
+        }
         Self::check_value_load(t)?;
         let typecheck = ins.op2 & SLOAD_TYPECHECK != 0;
         ensure(typecheck == t.is_guard(), || {
@@ -1935,6 +1946,18 @@ snap 2 ins 0004 pc 5 top 9 depth 1 flags 0 count 0 mcofs 0 [ {marker} {entries} 
             "trace: snap 2: frame slot 5 (SLOAD 0002) left to memory after the GC point 0003"
         );
         assert_eq!(check(&early("5:0002")), "ok");
+        // The side head can reuse a future frame's slot to pass a sunk object's input.
+        // A genuine seeded argument at that index still needs a snapshot entry.
+        let inherited = |flags: u16| {
+            format!(
+                "{head}0002 int SLOAD #5 #{flags:#x}\n\
+snap 0 ins 0003 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
+0003 > tuple NEWTUPLE #1\n\
+snap 1 ins 0004 pc 5 top 9 depth 1 flags 0 count 0 mcofs 0 [ {marker} 6:0002 ]\n"
+            )
+        };
+        assert_eq!(check(&inherited(SLOAD_PARENT | SLOAD_INHERIT)), "ok");
+        assert!(check(&inherited(SLOAD_PARENT)).contains("frame slot 5"));
         // Loop-frame slots below every frame's base are not concerned.
         let below = late
             .replace("SLOAD #5", "SLOAD #2")

@@ -13,7 +13,7 @@
 
 use abi::{Kind, Value};
 
-use crate::ir::ops::SLOAD_PARENT;
+use crate::ir::ops::{SLOAD_INHERIT, SLOAD_PARENT};
 use crate::ir::sunk::SunkTarget;
 use crate::ir::{Field, FieldKind, IrBuf, IrError, IrOp, IrRef, IrType, SnapEntry, StoreTarget};
 use crate::opt::Opt;
@@ -432,8 +432,8 @@ impl Plan {
         })
     }
 
-    /// The inherit slots' loads: unchecked `SLOAD`s flagged parent, emitted before anything
-    /// that may collect (a collection refills the stack above the loop frame's top).
+    /// Unchecked loads of the side head's scratch slots, before anything can collect.
+    /// A later virtual frame can reuse their indices for unrelated bindings.
     ///
     /// # Errors
     /// The buffer is full.
@@ -442,7 +442,7 @@ impl Plan {
             .iter()
             .map(|load| {
                 let slot = u16::try_from(load.entry.slot).unwrap_or(u16::MAX);
-                emit(opt, buf, IrOp::SLOAD, load.ty, slot, SLOAD_PARENT)
+                emit(opt, buf, IrOp::SLOAD, load.ty, slot, SLOAD_PARENT | SLOAD_INHERIT)
             })
             .collect()
     }

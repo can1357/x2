@@ -436,7 +436,8 @@ widened from binary32 (`F32UNPACK`, `CONV f32→flt`) is that value.
 
 - `SLOAD` op2: `TYPECHECK 0x01` (with GUARD: tag check + unbox to the instruction's type),
   `READONLY 0x02` (never written by the trace: snapshots mark it `NORESTORE`), `PARENT 0x04`
-  (side trace: value inherited from the parent exit), `INHERIT 0x08`, `INTS 0x10` (accept bool
+  (side trace: value inherited from the parent exit), `INHERIT 0x08` (with `PARENT`, a
+  scratch slot used to reconstruct a sunk object, §5.11), `INTS 0x10` (accept bool
   as int), `GC_LOCAL 0x20` (collector-clearable JS fixed slot; never folded past an
   allocation), `I32 0x40` (inherited `INT` value proved to fit signed 32-bit `i32`, giving
   `Width::I32` / `[i32::MIN, i32::MAX]` in `opt::narrow`).
@@ -1504,14 +1505,16 @@ generator boxed as an `obj`) into inherit slots `top`, `top + 1`, … above the 
 Raw field values are constants of the record and need no slot.
 
 The side trace's IR, before anything that may collect:
-1. Unchecked `SLOAD`s (flag `PARENT`) of the inherit slots: `val` for items and `Value`
+1. Unchecked `SLOAD`s (flags `PARENT | INHERIT`) of the inherit slots: `val` for items and `Value`
    fields, `tuple`/`list` for an iterator's sequence, `obj` for a generator, the exit's object
    type (else `val`) for a closure's parent and window values. A collection or
    call refills the stack above the loop frame's top (§6.2), so these loads come first. The
    head writes the inherit slots without raising `th.high_water`; each collection clears
    the margin above the mark that covers them (`ExitSnapshot::head_extent`,
    `JitEngine::stack_margin`, gc.md "G1 and the high-water mark"); debug builds check the
-   loads' order (`ir::verify::verify_inherit_loads`).
+   loads' order (`ir::verify::verify_inherit_loads`). These scratch slots are not frame
+   bindings. A later inlined frame may reuse the same indices without having to restore
+   the scratch values in its snapshots.
 2. The **first copy**: each object allocated after the objects it stores or iterates, its
    stores right after it. The slot map names it in the slots whose exit entry was the object.
    These instructions publish snapshot 0's root pc (`ir::snap::published_pc`): the side trace
