@@ -5,15 +5,17 @@
 //!
 //! A members file starts with the line `# port: <module>`, the dotted name of the upstream
 //! module. Its top-level statements are `def`, `async def` and `class` statements (with their
-//! decorators), `import` and `from ... import` statements (lazy ones included: a lazy
-//! import's placeholder must come from the module's own frame) and `if` statements whose
-//! branches hold only such statements (upstream's conditional definitions, with upstream's
-//! conditions and indentation); nothing else. The unconditional definitions' names are
+//! decorators), `type` statements, `name = lambda ...` and `name.attribute = lambda ...`
+//! assignments (definitions by expression), `import` and
+//! `from ... import` statements (lazy ones included: a lazy import's placeholder must come
+//! from the module's own frame) and `if` statements whose branches hold only such statements
+//! (upstream's conditional definitions, with upstream's conditions and indentation); nothing
+//! else. The unconditional definitions' names are
 //! distinct. A line `# line N` puts the line after it at line `N` of the
 //! compiled text, so code objects carry the upstream file's line numbers and tracebacks and
 //! `inspect.getsource` show the upstream lines; the directives must go forward.
 
-use frontend::ast::{Ast, Mod, Mode, Stmt, StmtId};
+use frontend::ast::{Ast, Expr, ExprId, Mod, Mode, Stmt, StmtId};
 
 /// A members file ready to load.
 pub struct Prepared {
@@ -83,6 +85,12 @@ pub fn prepare(source: &str) -> Result<Prepared, String> {
             Stmt::FunctionDef { name, .. }
             | Stmt::AsyncFunctionDef { name, .. }
             | Stmt::ClassDef { name, .. } => &ast[name],
+            Stmt::TypeAlias { name, .. } => alias_name(&ast, name).ok_or_else(|| not_a_member(&ast, statement))?,
+            Stmt::Assign { targets, value } => match lambda_target(&ast, &ast[targets], value) {
+                Some(LambdaTarget::Name(name)) => name,
+                Some(LambdaTarget::Attribute) => continue,
+                None => return Err(not_a_member(&ast, statement)),
+            },
             Stmt::If { body, orelse, .. } => {
                 conditional(&ast, &ast[body])?;
                 conditional(&ast, &ast[orelse])?;
@@ -109,6 +117,8 @@ fn conditional(ast: &Ast, branch: &[StmtId]) -> Result<(), String> {
             | Stmt::ClassDef { .. }
             | Stmt::Import { .. }
             | Stmt::ImportFrom { .. } => {}
+            Stmt::Assign { targets, value } if lambda_target(ast, &ast[targets], value).is_some() => {}
+            Stmt::TypeAlias { name, .. } if alias_name(ast, name).is_some() => {}
             Stmt::If { body, orelse, .. } => {
                 conditional(ast, &ast[body])?;
                 conditional(ast, &ast[orelse])?;
@@ -119,10 +129,42 @@ fn conditional(ast: &Ast, branch: &[StmtId]) -> Result<(), String> {
     Ok(())
 }
 
+/// What a lambda assignment of a members file binds.
+enum LambdaTarget<'a> {
+    /// `name = lambda ...`: a definition by expression.
+    Name(&'a str),
+    /// `Name.attribute = lambda ...` (`TypedDict.__mro_entries__`): a lambda stored on a
+    /// member, which binds no module name.
+    Attribute,
+}
+
+/// The target of `target = lambda ...` with one plain name target, or one attribute of a
+/// plain name; `None` for any other assignment.
+fn lambda_target<'a>(ast: &'a Ast, targets: &[ExprId], value: ExprId) -> Option<LambdaTarget<'a>> {
+    let [target] = targets else { return None };
+    if !matches!(ast[value], Expr::Lambda { .. }) {
+        return None;
+    }
+    match ast[*target] {
+        Expr::Name { id, .. } => Some(LambdaTarget::Name(&ast[id])),
+        Expr::Attribute { value: object, .. } if matches!(ast[object], Expr::Name { .. }) => Some(LambdaTarget::Attribute),
+        _ => None,
+    }
+}
+
+/// The name a `type name = value` statement binds (its value is evaluated lazily, as upstream
+/// evaluates it).
+fn alias_name(ast: &Ast, name: ExprId) -> Option<&str> {
+    match ast[name] {
+        Expr::Name { id, .. } => Some(&ast[id]),
+        _ => None,
+    }
+}
+
 /// The error for `statement`, which a members file may not hold.
 fn not_a_member(ast: &Ast, statement: StmtId) -> String {
     let line = ast.line(ast.span(statement).lo);
-    format!("line {line}: a members file holds only def, class, import and if statements")
+    format!("line {line}: a members file holds only def, class, type, lambda assignment, import and if statements")
 }
 
 /// Compiles module source `text` at the default optimization level, naming its code objects

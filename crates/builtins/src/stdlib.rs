@@ -164,6 +164,21 @@ pub mod zlib;
 #[cfg(x2_zstd)]
 pub mod zstd;
 
+pub mod annotationlib_;
+pub mod ast_;
+pub mod dataclasses_;
+pub mod dis_;
+pub mod inspect_;
+pub mod logging_;
+pub mod opcode_;
+pub mod opcode_metadata;
+pub mod py_warnings_;
+pub mod signal_;
+pub mod token_;
+pub mod tokenize_;
+pub mod typing_;
+pub mod warnings_;
+
 mod bun_compression;
 mod node_crypto;
 
@@ -204,6 +219,20 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     vm::import::register_port(vm, &types_::PORT);
     vm::import::register_port(vm, &urllib_request::PORT);
     vm::import::register_port(vm, &weakref_::PORT);
+    vm::import::register_port(vm, &annotationlib_::PORT);
+    vm::import::register_port(vm, &ast_::PORT);
+    vm::import::register_port(vm, &dataclasses_::PORT);
+    vm::import::register_port(vm, &dis_::PORT);
+    vm::import::register_port(vm, &inspect_::PORT);
+    vm::import::register_port(vm, &logging_::PORT);
+    vm::import::register_port(vm, &opcode_::PORT);
+    vm::import::register_port(vm, &opcode_metadata::PORT);
+    vm::import::register_port(vm, &py_warnings_::PORT);
+    vm::import::register_port(vm, &signal_::PORT);
+    vm::import::register_port(vm, &token_::PORT);
+    vm::import::register_port(vm, &tokenize_::PORT);
+    vm::import::register_port(vm, &typing_::PORT);
+    vm::import::register_port(vm, &warnings_::PORT);
     register_native(vm, "_abc", abc::init);
     register_native(vm, "_bisect", bisect::init);
     register_native(vm, "_blake2", blake2::init);

@@ -238,6 +238,40 @@ pub fn call(vm: &mut VmThread, callable: Value, args: &[Value]) -> PyResult<Valu
     objects::call::call(&mut vm.rt, callable, args, Value::NONE)
 }
 
+/// `callable(*args, **keywords)` with the keyword arguments `keywords` (names and values).
+///
+/// # Errors
+/// What the call raises.
+pub fn call_kw(
+    vm: &mut VmThread,
+    callable: Value,
+    args: &[Value],
+    keywords: &[(&'static str, Value)],
+) -> PyResult<Value> {
+    let count = args.len() + keywords.len();
+    abi::rooted(vm, count + keywords.len(), |vm, held| {
+        held.copy_from_slice(0, args);
+        for (index, (_, value)) in keywords.iter().enumerate() {
+            held.set(args.len() + index, *value);
+        }
+        for (index, (name, _)) in keywords.iter().enumerate() {
+            let name = intern::intern_static(&mut vm.rt, name)?;
+            held.set(count + index, name);
+        }
+        let names = objects::tuple::from_slice(&mut vm.rt, &held[count..])?;
+        objects::call::call(&mut vm.rt, callable, &held[..count], names)
+    })
+}
+
+/// `module.__name__` of the module being built (`target`), as the source's code reads
+/// `__name__`: the name a namedtuple or class made by a port is created under.
+///
+/// # Errors
+/// `NameError` when the namespace has no `__name__`.
+pub fn module_name(vm: &mut VmThread, namespace: Gc<Dict>) -> PyResult<Value> {
+    lookup(vm, namespace, "__name__")?.ok_or_else(|| vm.rt.raise(Exc::NameError, "name '__name__' is not defined"))
+}
+
 /// A new list of the strings `names`, as a list display of string literals makes.
 ///
 /// # Errors
@@ -334,7 +368,7 @@ pub fn build(vm: &mut VmThread, data: &Data) -> PyResult<Value> {
 ///
 /// # Errors
 /// As [`build`].
-pub fn bind_data(vm: &mut VmThread, namespace: Gc<Dict>, values: &[(&'static str, Data)]) -> PyResult<()> {
+pub fn bind_data(vm: &mut VmThread, namespace: Gc<Dict>, values: &[(&'static str, &'static Data)]) -> PyResult<()> {
     for (name, data) in values {
         let value = build(vm, data)?;
         bind(vm, namespace, name, value)?;

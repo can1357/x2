@@ -12,7 +12,9 @@ use vm::{call, function};
 use crate::support;
 
 /// The records of `program` run as module `port_report` in a fresh interpreter whose ports
-/// follow `setting`.
+/// follow `setting`. The module is in `sys.modules` under its name and, as a program's module
+/// is, under `__main__`, so what the program defines pickles by reference and
+/// `inspect.getmodule` finds a main module.
 pub fn report(program: &str, setting: &NativeStdlib) -> Vec<String> {
     let mut interp = support::start(support::config(vm::Driver::Match, false, false));
     let vm = interp.main_context_mut();
@@ -22,11 +24,15 @@ pub fn report(program: &str, setting: &NativeStdlib) -> Vec<String> {
     let code = vm
         .load_code(&unit)
         .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
-    let globals = dict::new(&mut vm.rt).expect("globals");
-    let namespace = Gc::<dict::Dict>::exact(globals).expect("dict");
-    let key = intern::intern_static(&mut vm.rt, "__name__").expect("key");
     let name = string::from_str(&mut vm.rt, "port_report").expect("name");
-    dict::setitem(&mut vm.rt, namespace, key, name).expect("__name__");
+    let module = vm::module::new(&mut vm.rt, name).expect("module");
+    let globals = vm::module::namespace(module).value(&vm.rt);
+    let modules = Gc::<dict::Dict>::exact(vm.modules()).expect("sys.modules installed");
+    let main = intern::intern_static(&mut vm.rt, "__main__").expect("key");
+    let module = module.value(&vm.rt);
+    for key in [name, main] {
+        dict::setitem(&mut vm.rt, modules, key, module).expect("sys.modules entry");
+    }
     let builtins = vm.builtins();
     let function = function::new(vm, code, globals, builtins).expect("function");
     call::run_with_locals(vm, function, globals)
