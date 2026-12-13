@@ -866,10 +866,7 @@ module.
   calls), `X2_JIT_NOSINK` (no allocation sinking); the recorder reads the last two from
   `Options::knobs`. `X2_JIT_NOSUNKSIDE` starts no side trace from an exit with sunk objects.
   `X2_JIT_NONEST` hands no short loop's first trip to the loop around it. `X2_JIT_NOPAIR`
-  packs no square roots or divisions in pairs (jit-ir.md §5.12).   `X2_JIT_VEC` (default off)
-  enables AArch64 NEON loop vectorization for counted private `Float64Array` (`f64x2x2`) and
-  `Int32Array`/`Uint32Array` (`w32x4`) typed-array maps with up to two read streams and one
-  write stream (jit-ir.md §5.13).
+  packs no square roots or divisions in pairs (jit-ir.md §5.12).   `X2_JIT_VEC` (default off) enables AArch64 NEON loop vectorization for counted private `Float64Array` (`f64x2x2`) and `Int32Array`/`Uint32Array` (`w32x4`) typed-array maps and bounded 4-lane 32-bit SLP (`slp4`) packets (jit-ir.md §5.13).
   `X2_JIT_NOFUSEDKERNEL` runs fused big-int regions (jit-ir.md §2.1) on the portable
   executor instead of their generated AArch64 limb loops (`jit::bigfuse`, one per distinct
   region shape, shared by all traces, at most 256, kept for the process's life);

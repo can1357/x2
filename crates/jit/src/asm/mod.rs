@@ -529,7 +529,7 @@ pub struct Asm<'a, B: Backend> {
     /// Registers allocations must not take (argument registers of a call still to be set).
     pub(crate) excluded: RegSet,
     /// Read-only vectorization plan computed before register allocation, when eligible.
-    pub(crate) vector_plan: Option<crate::opt::vector::MapPlan>,
+    pub(crate) vector_plan: Option<crate::opt::vector::VectorPlan>,
     /// Outcome of vectorization planning/emission for optional listing diagnostics.
     pub(crate) vector_status: Option<crate::opt::vector::VectorStatus>,
     /// The instruction being assembled.
@@ -758,7 +758,7 @@ fn each_use(
     ir: &IrBuf,
     r: IrRef,
     sink: bool,
-    plan: Option<&crate::opt::vector::MapPlan>,
+    plan: Option<&crate::opt::vector::VectorPlan>,
     f: &mut impl FnMut(IrRef),
 ) {
     fn operands(ir: &IrBuf, r: IrRef, depth: u8, f: &mut impl FnMut(IrRef)) {
@@ -1588,8 +1588,18 @@ pub fn assemble<B: Backend>(
         && loopref.0 != 0
     {
         match crate::opt::vector::plan_map(ir, loopref, header) {
-            Ok(plan) => (Some(plan), None),
-            Err(reject) => (None, Some(crate::opt::vector::VectorStatus::Rejected(reject))),
+            Ok(plan) => (Some(crate::opt::vector::VectorPlan::Map(plan)), None),
+            Err(map_reject) => match crate::opt::vector::slp::plan_slp(ir, loopref) {
+                Ok(slp) => (Some(crate::opt::vector::VectorPlan::Slp(slp)), None),
+                Err(slp_reject) => {
+                    let reason = if slp_reject != crate::opt::vector::Reject::Shape {
+                        slp_reject
+                    } else {
+                        map_reject
+                    };
+                    (None, Some(crate::opt::vector::VectorStatus::Rejected(reason)))
+                }
+            },
         }
     } else {
         (None, None)
@@ -1668,7 +1678,10 @@ pub fn assemble<B: Backend>(
     let roots = snap::roots(cx.ir);
     let mut marks = cx.marks.take();
     if let (Some(marks), Some(status)) = (&mut marks, cx.vector_status) {
-        let anchor = cx.vector_plan.map_or(cx.loopref, |plan| plan.advance);
+        let anchor = cx
+            .vector_plan
+            .as_ref()
+            .map_or(cx.loopref, |plan| plan.diagnostic_anchor(cx.loopref));
         marks.vector = Some((anchor, status));
     }
     let mut assembled = Assembled {
@@ -1739,6 +1752,14 @@ impl<B: Backend> Asm<'_, B> {
             r = IrRef(r.0 - 1);
             self.curins = r;
             self.snap_prev();
+            if let Some(crate::opt::vector::VectorPlan::Slp(slp)) = &self.vector_plan
+                && slp.is_suppressed(r)
+            {
+                if slp.is_scalar_out_suppressed(r) {
+                    self.release_spill(r);
+                }
+                continue;
+            }
             let ins = self.ir.ins(r);
             let op = ins.op();
             if !self.used(r) && !side_effect(op, ins.t) {
@@ -1869,7 +1890,7 @@ impl<B: Backend> Asm<'_, B> {
         let mut start = core::mem::take(&mut self.use_start);
         start.clear();
         start.resize(refs + 1, 0);
-        let plan = self.vector_plan;
+        let plan = self.vector_plan.take();
         for r in IrRef::FIRST.0..orignins.0 {
             each_use(self.ir, IrRef(r), sink, plan.as_ref(), &mut |arg| {
                 if arg.0 >= first_ref && arg < orignins {
@@ -1893,6 +1914,7 @@ impl<B: Backend> Asm<'_, B> {
                 }
             });
         }
+        self.vector_plan = plan;
         // `start[i + 1]` now holds ref `i`'s first position; shift back down.
         start.remove(0);
         start.push(at.len() as u32);
@@ -1945,13 +1967,14 @@ impl<B: Backend> Asm<'_, B> {
                     uses.weight = uses.weight.saturating_add(weight);
                 }
             }
-            if let Some(plan) = self.vector_plan {
+            if let Some(plan) = self.vector_plan.take() {
                 plan.extra_uses(r, |arg| {
                     if arg.0 >= self.first_ref && arg < self.orignins {
                         let uses = self.use_info_mut(arg);
                         uses.weight = uses.weight.saturating_add(weight);
                     }
                 });
+                self.vector_plan = Some(plan);
             }
         }
         self.index_uses(sink);
@@ -1980,12 +2003,13 @@ impl<B: Backend> Asm<'_, B> {
                     self.use_info_mut(arg).flags |= UseInfo::CROSSES_CALL;
                 }
             }
-            if let Some(plan) = self.vector_plan {
+            if let Some(plan) = self.vector_plan.take() {
                 plan.extra_uses(r, |arg| {
                     if arg >= IrRef::FIRST && arg < last_clobber {
                         self.use_info_mut(arg).flags |= UseInfo::CROSSES_CALL;
                     }
                 });
+                self.vector_plan = Some(plan);
             }
             if op.may_collect() {
                 self.runtime_calls.push(r);

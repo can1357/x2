@@ -222,6 +222,13 @@ impl Listing {
                         "vector: {} strip={scalar_strip} ops={op_count} threshold={threshold}",
                         mode.label()
                     ),
+                    crate::opt::vector::VectorStatus::SlpEmitted {
+                        packets,
+                        outputs,
+                        ops,
+                    } => format!(
+                        "vector: slp4 packets={packets} outputs={outputs} ops={ops}"
+                    ),
                     crate::opt::vector::VectorStatus::Rejected(reason) => {
                         format!("vector: rejected ({})", reason.name())
                     }

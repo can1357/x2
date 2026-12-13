@@ -1718,7 +1718,7 @@ use the normal immediate sequence; no rounding or reassociation is introduced.
 **The verifier** requires `FSQRT2` on two `flt`, `FDIV2` on two `CARG`s of `flt`, and `FHI`
 to directly follow the paired operation it names.
 
-### 5.13 Late AArch64 typed-array map vectorization (`opt::vector`, `asm::arm64::vector`)
+### 5.13 Late AArch64 typed-array map & bounded SLP vectorization (`opt::vector`, `asm::arm64::vector`)
 
 Opt-in (`X2_JIT_VEC`, default off) on AArch64 root loop traces (`AnchorKind::Loop`, no parent,
 `Link::Loop`, not a replacement). No new IR opcode or snapshot format is added: `opt::vector::plan_map`
@@ -1755,6 +1755,30 @@ A bounded NEON loop processes 4 elements per step while checking the low halfwor
 before each chunk; any bypass, pending poll, or remainder `< 4` lands at `done` with the exact
 scalar index `j`, handing control to the unchanged scalar terminal compare, `POLL`, and `PHI`.
 No new exit stubs are created.
+
+When `plan_map` declines a root loop trace, `opt::vector::slp::plan_slp` attempts bounded
+4-lane 32-bit Superword-Level Parallelism (`slp4`) over maximal guard-free, call-free,
+barrier-free regions inside `(LOOP .. POLL)`:
+- Seeding collects up to 3 contiguous 4-lane 32-bit `XSTORE` bundles (`StoreOut`) sharing a
+  normalized `(view, first, base)` address key with offsets `c, c+1, c+2, c+3` (preserving exact
+  original `store_order` for fallback), and/or up to 2 four-lane `PHI`-carried word-op bundles
+  (`ScalarOut`).
+- Recursive DAG growth (`<= 48` nodes, `<= 112` scalar ALU ops per packet) matches isomorphic
+  4-lane 32-bit word ops (`ADD/SUB/MUL/BAND/BOR/BXOR/BNOT/NEG`, immediate `BSHL`, `BSAR` under
+  `WordDemand::is_i32`, `BSHR` under `WordDemand::is_u32`) with commutative operand alignment,
+  memoized CSE reuse, contiguous 16-byte `XLOAD` (`LoadContig`), `Splat`, and `Pack` leaves,
+  rejecting cross-lane cycles, external uses of internal members, guard-reachable snapshot uses,
+  non-member stores or post-`min_store` loads, and statically known partial overlaps (`1..3`).
+- Cost modeling requires `>= 4` instructions saved and `>= 20%` savings after charging grouped
+  per-view checks (`14` insns/view), per-stream bounds checks (`4` insns/stream), disjointness
+  and span checks, and ARM64 cross-domain `ScalarOut` latency.
+- At codegen (`asm::arm64::vector::emit_packet`), each packet lowers in place at its last member
+  instruction (`anchor`) and suppresses its earlier absorbed scalar members (no IR mutation, no
+  new exits; register pressure declines cleanly before mutating RA). Memory-bearing packets emit
+  grouped per-view private-backing + shared `(len - 4)` + 4-insn per-stream 16-byte range checks
+  and runtime 16-byte store-pair disjointness / read-vs-write disjoint-or-identical span checks;
+  any violation branches before any store to an inline fallback executing scalar loads, NEON ALU,
+  and exact original `store_order` scalar stores before rejoining `done`.
 
 ## 6. Helper calls (`ir::CallInfo`)
 

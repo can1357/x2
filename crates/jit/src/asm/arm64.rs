@@ -705,6 +705,11 @@ impl Backend for Arm64<'_> {
         {
             return Ok(());
         }
+        if matches!(&cx.vector_plan, Some(crate::opt::vector::VectorPlan::Slp(slp)) if slp.packet_at(r).is_some())
+            && vector::emit_packet(cx, r)?
+        {
+            return Ok(());
+        }
         match op {
             IrOp::LT
             | IrOp::GE
@@ -732,7 +737,10 @@ impl Backend for Arm64<'_> {
             IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::DIV if ins.t.is_fp() => fp_arith(cx, r, ins),
             IrOp::ADD
                 if !ins.t.is_guard()
-                    && cx.vector_plan.is_some_and(|plan| plan.advance == r) =>
+                    && matches!(
+                        &cx.vector_plan,
+                        Some(crate::opt::vector::VectorPlan::Map(plan)) if plan.advance == r
+                    ) =>
             {
                 if vector::emit_map(cx, r)? {
                     return Ok(());

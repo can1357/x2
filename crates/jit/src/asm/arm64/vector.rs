@@ -13,11 +13,12 @@ use isa::arm64::{
 use vm::js_runtime::buffers::BackingCell;
 
 use super::{Cx, FPRS, GPRS, TH, TH_POLL, TMP, TMP2, asm_error, fpr, gpr};
-use crate::asm::{AsmError, Reg, has_reg};
+use crate::asm::{AsmError, Reg, RegSet, has_reg};
 use crate::ir::{Field, IrRef};
+use crate::opt::vector::slp::{MAX_SLP_NODES, MAX_SLP_OUTPUTS, ScalarExt, SlpNode, SlpOutput, SlpPacket};
 use crate::opt::vector::{
     Alias, ElemMode, MAX_NODES, MAX_READS, MAX_UNIFORMS, MapPlan, Node, Reject, VecBinOp,
-    VecShiftOp, VecUnOp, VectorStatus,
+    VecShiftOp, VecUnOp, VectorPlan, VectorStatus,
 };
 
 // Verify scaled load/store alignment rules.
@@ -128,7 +129,7 @@ fn schedule_dag(plan: &MapPlan) -> Option<DagSchedule> {
 /// (without mutating register allocation or emitting code), or `Err` on a real assembler
 /// error.
 pub(super) fn emit_map(cx: &mut Cx<'_, '_>, r: IrRef) -> Result<bool, AsmError> {
-    let Some(plan) = cx.vector_plan else {
+    let Some(VectorPlan::Map(plan)) = cx.vector_plan else {
         return Ok(false);
     };
     if plan.advance != r {
@@ -692,6 +693,569 @@ fn emit_view_check(
     ))
 }
 
+/// Q-register schedule for one [`SlpPacket`] (`nodes[..node_count]`).
+struct SlpSchedule {
+    slot: [u8; MAX_SLP_NODES],
+    peak_q: u8,
+}
+
+fn schedule_slp_dag(pkt: &SlpPacket) -> Option<SlpSchedule> {
+    let n = usize::from(pkt.node_count);
+    let mut last_use = [0_usize; MAX_SLP_NODES];
+    for (i, node) in pkt.nodes[..n].iter().enumerate() {
+        match *node {
+            SlpNode::Un { a, .. } | SlpNode::ShiftImm { a, .. } => {
+                last_use[usize::from(a)] = i;
+            }
+            SlpNode::Bin { a, b, .. } => {
+                last_use[usize::from(a)] = i;
+                last_use[usize::from(b)] = i;
+            }
+            SlpNode::LoadContig { .. } | SlpNode::Pack(_) | SlpNode::Splat(_) => {}
+        }
+    }
+    for out in &pkt.outputs[..usize::from(pkt.output_count)] {
+        let root = match *out {
+            SlpOutput::Store { root, .. } | SlpOutput::Scalar { root, .. } => root,
+        };
+        last_use[usize::from(root)] = n;
+    }
+
+    let mut slot = [0_u8; MAX_SLP_NODES];
+    let mut in_use = 0_u32;
+    let mut peak = 0_u8;
+    const MAX_SLP_Q: usize = 12;
+
+    for i in 0..n {
+        match pkt.nodes[i] {
+            SlpNode::Un { a, .. } | SlpNode::ShiftImm { a, .. } => {
+                let ai = usize::from(a);
+                if last_use[ai] == i {
+                    in_use &= !(1_u32 << slot[ai]);
+                }
+            }
+            SlpNode::Bin { a, b, .. } => {
+                for op in [a, b] {
+                    let oi = usize::from(op);
+                    if last_use[oi] == i {
+                        in_use &= !(1_u32 << slot[oi]);
+                    }
+                }
+            }
+            SlpNode::LoadContig { .. } | SlpNode::Pack(_) | SlpNode::Splat(_) => {}
+        }
+        let mut chosen = None;
+        for t in 0..MAX_SLP_Q {
+            if (in_use & (1_u32 << t)) == 0 {
+                chosen = Some(t as u8);
+                break;
+            }
+        }
+        let t = chosen?;
+        in_use |= 1_u32 << t;
+        peak = peak.max(t + 1);
+        slot[i] = t;
+    }
+    Some(SlpSchedule { slot, peak_q: peak })
+}
+
+/// Emits one SLP DAG node (NEON `.4s`/`.16b`, `dup`, `ins`, or `ldr q`/`ldr w` load) backwards.
+fn emit_slp_node(
+    cx: &mut Cx<'_, '_>,
+    node: SlpNode,
+    dst_q: Fpr,
+    sched_q: &[Fpr],
+    reg_of: &dyn Fn(IrRef) -> Reg,
+    scalar_mem_fallback: bool,
+) -> Result<(), AsmError> {
+    match node {
+        SlpNode::LoadContig { ptr0, .. } => {
+            let p = gpr(reg_of(ptr0));
+            if scalar_mem_fallback {
+                for lane in (1..=3_u32).rev() {
+                    cx.be.emit(enc::ins_gpr(VecElem::S, dst_q, lane, TMP))?;
+                    cx.be.emit(enc::ldst(
+                        IntMem::LdrW,
+                        TMP,
+                        Addr::Scaled(p, (lane * 4) as i64),
+                    ))?;
+                }
+                cx.be.emit(enc::dup_gpr(VecElem::S, dst_q, TMP))?;
+                cx.be.emit(enc::ldst(IntMem::LdrW, TMP, Addr::Scaled(p, 0)))
+            } else {
+                cx.be.emit(enc::ldst_q(FpMem::Ldr, dst_q, Addr::Scaled(p, 0)))
+            }
+        }
+        SlpNode::Pack(lanes) => {
+            for lane in (1..=3_u32).rev() {
+                cx.be
+                    .emit(enc::ins_gpr(VecElem::S, dst_q, lane, gpr(reg_of(lanes[lane as usize]))))?;
+            }
+            cx.be
+                .emit(enc::dup_gpr(VecElem::S, dst_q, gpr(reg_of(lanes[0]))))
+        }
+        SlpNode::Splat(s) => cx.be.emit(enc::dup_gpr(VecElem::S, dst_q, gpr(reg_of(s)))),
+        SlpNode::Un { op, a } => {
+            let rn = sched_q[usize::from(a)];
+            let (uop, elem) = match op {
+                VecUnOp::Bnot => (VecUn::Not, VecElem::B),
+                VecUnOp::Neg => (VecUn::Neg, VecElem::S),
+            };
+            cx.be.emit(Ok(enc::vec_un(uop, elem, true, dst_q, rn)))
+        }
+        SlpNode::ShiftImm { op, a, amount } => {
+            let rn = sched_q[usize::from(a)];
+            let sop = match op {
+                VecShiftOp::Shl => VecShiftImm::Shl,
+                VecShiftOp::Sshr => VecShiftImm::Sshr,
+                VecShiftOp::Ushr => VecShiftImm::Ushr,
+            };
+            cx.be
+                .emit(enc::vec_shift_imm(sop, VecElem::S, true, dst_q, rn, u32::from(amount)))
+        }
+        SlpNode::Bin { op, a, b } => {
+            let rn = sched_q[usize::from(a)];
+            let rm = sched_q[usize::from(b)];
+            let (vop, elem) = match op {
+                VecBinOp::Add => (VecBin::Add, VecElem::S),
+                VecBinOp::Sub => (VecBin::Sub, VecElem::S),
+                VecBinOp::Mul => (VecBin::Mul, VecElem::S),
+                VecBinOp::Band => (VecBin::And, VecElem::B),
+                VecBinOp::Bor => (VecBin::Orr, VecElem::B),
+                VecBinOp::Bxor => (VecBin::Eor, VecElem::B),
+                _ => return Err(AsmError::BadIr("non-w32 op in slp packet")),
+            };
+            cx.be.emit(Ok(enc::vec_bin(vop, elem, true, dst_q, rn, rm)))
+        }
+    }
+}
+
+/// Emits a grouped private-backing + shared `(len - 4)` check for one SLP view and all of
+/// its streams (`(first, ptr0)` pairs), branching to `fallback` on any violation.
+///
+/// Forward order:
+/// 1. `v.JsTaFlags == 0`, `cell.state == PRIVATE_STATE`, `cell.exports == 0`,
+///    `v.JsTaByteEnd <=u cell.BackingByteLen` (11 insns, once per view).
+/// 2. `TMP2 = v.JsTaLength - 4` (if `< 4`: goto fallback) (3 insns, once per view).
+/// 3. For each `(first, ptr0)` on this view:
+///    `TMP = ptr0 - first` (if borrow: goto fallback); `TMP <=u (TMP2 << 2)` (4 insns/stream).
+fn emit_slp_view_and_streams_check(
+    cx: &mut Cx<'_, '_>,
+    view_g: Gpr,
+    streams: &[(Gpr, Gpr)],
+    fallback: u64,
+) -> Result<(), AsmError> {
+    const _: () = assert!(BackingCell::PRIVATE_STATE == 0);
+    // 3. Per-stream 4-instruction range checks (using `TMP2 = len - 4` left live by step 2).
+    for &(first_g, ptr0_g) in streams.iter().rev() {
+        cx.be.e.b_cond(Cond::Hi, fallback).map_err(asm_error)?;
+        cx.be
+            .emit(enc::cmp(Width::X, TMP, TMP2, Shift::Lsl, 2))?;
+        cx.be.e.b_cond(Cond::Lo, fallback).map_err(asm_error)?;
+        cx.be.emit(enc::add_shifted(
+            AddSub::Subs,
+            Width::X,
+            TMP,
+            ptr0_g,
+            first_g,
+            Shift::Lsl,
+            0,
+        ))?;
+    }
+    // 2. Shared `TMP2 = v.JsTaLength - 4` check (`b.lo fallback` if `len < 4`).
+    cx.be.e.b_cond(Cond::Lo, fallback).map_err(asm_error)?;
+    cx.be
+        .emit(enc::add_imm(AddSub::Subs, Width::X, TMP2, TMP2, 4, false))?;
+    cx.be.emit(enc::ldst(
+        IntMem::LdrX,
+        TMP2,
+        Addr::Scaled(view_g, Field::JsTaLength.offset() as i64),
+    ))?;
+    // 1. Private-backing check (once per distinct view).
+    // if v.JsTaByteEnd >u cell.BackingByteLen: goto fallback
+    cx.be.e.b_cond(Cond::Hi, fallback).map_err(asm_error)?;
+    cx.be
+        .emit(enc::cmp(Width::X, TMP, TMP2, Shift::Lsl, 0))?;
+    cx.be.emit(enc::ldst(
+        IntMem::LdrX,
+        TMP2,
+        Addr::Scaled(TMP2, Field::BackingByteLen.offset() as i64),
+    ))?;
+    cx.be.emit(enc::ldst(
+        IntMem::LdrX,
+        TMP,
+        Addr::Scaled(view_g, Field::JsTaByteEnd.offset() as i64),
+    ))?;
+    // if u64(cell.exports) != 0: goto fallback
+    cx.be
+        .e
+        .cbz(true, Width::X, TMP, fallback)
+        .map_err(asm_error)?;
+    cx.be.emit(enc::ldst(
+        IntMem::LdrX,
+        TMP,
+        Addr::Scaled(TMP2, BackingCell::EXPORT_COUNT_OFFSET as i64),
+    ))?;
+    // if u8(cell.state) != PRIVATE_STATE (0): goto fallback
+    cx.be
+        .e
+        .cbz(true, Width::W, TMP, fallback)
+        .map_err(asm_error)?;
+    cx.be.emit(enc::ldst(
+        IntMem::Ldrb,
+        TMP,
+        Addr::Scaled(TMP2, BackingCell::STATE_OFFSET as i64),
+    ))?;
+    // cell = v.JsTaCell
+    cx.be.emit(enc::ldst(
+        IntMem::LdrX,
+        TMP2,
+        Addr::Scaled(view_g, Field::JsTaCell.offset() as i64),
+    ))?;
+    // if u8(v.JsTaFlags) != 0: goto fallback
+    cx.be
+        .e
+        .cbz(true, Width::W, TMP, fallback)
+        .map_err(asm_error)?;
+    cx.be.emit(enc::ldst(
+        IntMem::Ldrb,
+        TMP,
+        Addr::Scaled(view_g, Field::JsTaFlags.offset() as i64),
+    ))
+}
+
+/// Attempts to emit the bounded 4-lane SLP packet anchored at `anchor`.
+///
+/// Returns `Ok(true)` when emitted, `Ok(false)` when declined due to register pressure
+/// (without mutating RA or emitting code, leaving original scalar instructions intact),
+/// or `Err` on a real assembler error.
+pub(super) fn emit_packet(cx: &mut Cx<'_, '_>, anchor: IrRef) -> Result<bool, AsmError> {
+    let pkt_idx = match &cx.vector_plan {
+        Some(VectorPlan::Slp(slp)) => match slp.packet_at(anchor) {
+            Some(i) => i,
+            None => return Ok(false),
+        },
+        _ => return Ok(false),
+    };
+    let pkt = match &cx.vector_plan {
+        Some(VectorPlan::Slp(slp)) => slp.packets[pkt_idx].clone(),
+        _ => unreachable!(),
+    };
+    let mark_declined = |cx: &mut Cx<'_, '_>| {
+        if let Some(VectorPlan::Slp(slp)) = &mut cx.vector_plan {
+            slp.packets[pkt_idx].declined = true;
+        }
+        if cx.vector_status.is_none() {
+            cx.vector_status = Some(VectorStatus::Rejected(Reject::Pressure));
+        }
+    };
+
+    let Some(sched) = schedule_slp_dag(&pkt) else {
+        mark_declined(cx);
+        return Ok(false);
+    };
+
+    // Collect distinct external GPR input refs read by this packet.
+    let mut input_refs: Vec<IrRef> = Vec::with_capacity(24);
+    pkt.extra_uses(anchor, |arg| input_refs.push(arg));
+
+    // Count new GPR allocations needed and live scalar outputs that dest() will release.
+    let mut need_new_gprs = 0_u32;
+    let mut freed_by_dest = 0_u32;
+    let mut scalar_dst_count = 0_u32;
+    for out in &pkt.outputs[..usize::from(pkt.output_count)] {
+        if let SlpOutput::Scalar { refs, .. } = *out {
+            for r in refs {
+                if cx.used(r) {
+                    scalar_dst_count += 1;
+                    if has_reg(cx.reg(r)) {
+                        freed_by_dest += 1;
+                    } else {
+                        need_new_gprs += 1;
+                    }
+                }
+            }
+        }
+    }
+    for &inp in &input_refs {
+        if !has_reg(cx.reg(inp)) {
+            need_new_gprs += 1;
+        }
+    }
+
+    let free_gprs = GPRS.intersect(cx.free).minus(cx.excluded);
+    let free_fprs = FPRS.intersect(cx.free).minus(cx.excluded).minus(cx.phiset);
+    let need_fprs = u32::from(sched.peak_q).max(4);
+    // Conservatively require enough free GPRs (counting released non-PHI dsts only when
+    // scalar_dst_count > 0) so no `alloc1` evicts mid-packet.
+    let avail_gprs = free_gprs.len() + if scalar_dst_count > 0 { freed_by_dest } else { 0 };
+    if avail_gprs < need_new_gprs + 1 || free_fprs.len() < need_fprs {
+        mark_declined(cx);
+        return Ok(false);
+    }
+    let min_room = if pkt.has_memory() { 1536 } else { 512 };
+    if cx.be.e.pos() < min_room {
+        return Err(AsmError::McodeFull);
+    }
+
+    // 1. Allocate ScalarOut destinations FIRST (emits any spill stores right after `done`).
+    let mut scalar_dsts = [[None::<Reg>; 4]; MAX_SLP_OUTPUTS];
+    let mut used_dsts = RegSet::EMPTY;
+    for (oi, out) in pkt.outputs[..usize::from(pkt.output_count)]
+        .iter()
+        .enumerate()
+    {
+        if let SlpOutput::Scalar { refs, .. } = *out {
+            for l in 0..4 {
+                let r = refs[l];
+                if cx.used(r) {
+                    let reg = cx.dest(r, GPRS.minus(used_dsts))?;
+                    if used_dsts.contains(reg) {
+                        return Err(AsmError::BadAllocation);
+                    }
+                    used_dsts = used_dsts.with(reg);
+                    scalar_dsts[oi][l] = Some(reg);
+                }
+            }
+        }
+    }
+
+    // 2. Allocate all distinct external GPR inputs (note: for pure ScalarOut packets, inputs
+    // are all packed into Q regs BEFORE any output `smov`/`umov` runs, so an input may safely
+    // reuse a released PHI output register!).
+    let mut input_regs: Vec<(IrRef, Reg)> = Vec::with_capacity(input_refs.len());
+    let mut used_inps = RegSet::EMPTY;
+    for &inp in &input_refs {
+        let reg = cx.alloc1(inp, GPRS.minus(used_inps))?;
+        used_inps = used_inps.with(reg);
+        input_regs.push((inp, reg));
+    }
+    let reg_of = |rf: IrRef| -> Reg {
+        input_regs
+            .iter()
+            .find_map(|&(k, r)| (k == rf).then_some(r))
+            .expect("slp input allocated")
+    };
+
+    // 3. Allocate `peak_q` distinct scratch Q registers.
+    let mut allow_fpr = FPRS.minus(cx.phiset);
+    let mut q_regs = [fpr(32); 12];
+    for t in 0..usize::from(sched.peak_q) {
+        let r = cx.scratch(allow_fpr)?;
+        allow_fpr = allow_fpr.without(r);
+        q_regs[t] = fpr(r);
+    }
+    let mut node_q = [fpr(32); MAX_SLP_NODES];
+    for i in 0..usize::from(pkt.node_count) {
+        node_q[i] = q_regs[usize::from(sched.slot[i])];
+    }
+
+    let n_nodes = usize::from(pkt.node_count);
+    let n_outs = usize::from(pkt.output_count);
+
+    let emit_scalar_extracts = |cx: &mut Cx<'_, '_>| -> Result<(), AsmError> {
+        for oi in (0..n_outs).rev() {
+            if let SlpOutput::Scalar { ext, root, .. } = pkt.outputs[oi] {
+                let rq = node_q[usize::from(root)];
+                for l in (0..4_u32).rev() {
+                    if let Some(dst) = scalar_dsts[oi][l as usize] {
+                        match ext[l as usize] {
+                            ScalarExt::Signed => {
+                                cx.be.emit(enc::smov(VecElem::S, Width::X, gpr(dst), rq, l))?;
+                            }
+                            ScalarExt::Unsigned => {
+                                cx.be.emit(enc::umov(VecElem::S, gpr(dst), rq, l))?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    if !pkt.has_memory() {
+        // ── Pure-arithmetic ScalarOut packet: zero runtime checks, zero fallback ───────
+        emit_scalar_extracts(cx)?;
+        for i in (0..n_nodes).rev() {
+            emit_slp_node(cx, pkt.nodes[i], node_q[i], &node_q, &reg_of, false)?;
+        }
+    } else {
+        // ── Memory-bearing packet (StoreOut, optionally + ScalarOut): checks -> fast -> b done | fallback
+        let done = cx.be.e.addr();
+
+        // Fallback block (executes scalar loads -> NEON -> exact-order scalar stores -> scalar extracts):
+        emit_scalar_extracts(cx)?;
+        for oi in (0..n_outs).rev() {
+            if let SlpOutput::Store {
+                ptr0,
+                root,
+                store_order,
+                ..
+            } = pkt.outputs[oi]
+            {
+                let p = gpr(reg_of(ptr0));
+                let rq = node_q[usize::from(root)];
+                for &lane in store_order.iter().rev() {
+                    cx.be.emit(enc::ldst(
+                        IntMem::StrW,
+                        TMP,
+                        Addr::Scaled(p, (u32::from(lane) * 4) as i64),
+                    ))?;
+                    cx.be.emit(enc::umov(VecElem::S, TMP, rq, u32::from(lane)))?;
+                }
+            }
+        }
+        for i in (0..n_nodes).rev() {
+            emit_slp_node(cx, pkt.nodes[i], node_q[i], &node_q, &reg_of, true)?;
+        }
+        let fallback = cx.be.e.addr();
+
+        // Fast NEON path (jumps over fallback to `done`):
+        cx.be.e.b(done).map_err(asm_error)?;
+        emit_scalar_extracts(cx)?;
+        for oi in (0..n_outs).rev() {
+            if let SlpOutput::Store { ptr0, root, .. } = pkt.outputs[oi] {
+                let p = gpr(reg_of(ptr0));
+                let rq = node_q[usize::from(root)];
+                cx.be.emit(enc::ldst_q(FpMem::Str, rq, Addr::Scaled(p, 0)))?;
+            }
+        }
+        for i in (0..n_nodes).rev() {
+            emit_slp_node(cx, pkt.nodes[i], node_q[i], &node_q, &reg_of, false)?;
+        }
+
+        // Runtime checks (emitted backwards, all branching to `fallback` before any store):
+        // 1. Pairwise store-output 16-byte disjointness checks `[(0, 1), (0, 2), (1, 2)]`.
+        const W_PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
+        for (pi, &(i, j)) in W_PAIRS.iter().enumerate().rev() {
+            if !pkt.need_w_disjoint[pi] || j >= n_outs {
+                continue;
+            }
+            if let (
+                SlpOutput::Store { ptr0: p0, .. },
+                SlpOutput::Store { ptr0: p1, .. },
+            ) = (pkt.outputs[i], pkt.outputs[j])
+            {
+                cx.be.e.b_cond(Cond::Lo, fallback).map_err(asm_error)?;
+                cx.be.emit(enc::cmp_imm(Width::X, TMP, 16, false))?;
+                cx.be.emit(enc::cond_select(
+                    CondSel::Csneg,
+                    Width::X,
+                    TMP,
+                    TMP,
+                    TMP,
+                    Cond::Hs,
+                ))?;
+                cx.be.emit(enc::add_shifted(
+                    AddSub::Subs,
+                    Width::X,
+                    TMP,
+                    gpr(reg_of(p0)),
+                    gpr(reg_of(p1)),
+                    Shift::Lsl,
+                    0,
+                ))?;
+            }
+        }
+
+        // 2. Read vs Write 16-byte disjoint-or-identical span checks.
+        for i in (0..n_nodes).rev() {
+            if let SlpNode::LoadContig {
+                ptr0: pr,
+                span_check,
+                ..
+            } = pkt.nodes[i]
+            {
+                for oi in (0..n_outs).rev() {
+                    if !span_check[oi] {
+                        continue;
+                    }
+                    if let SlpOutput::Store { ptr0: pw, .. } = pkt.outputs[oi] {
+                        let skip = cx.be.e.addr();
+                        cx.be.e.b_cond(Cond::Lo, fallback).map_err(asm_error)?;
+                        cx.be.emit(enc::cmp_imm(Width::X, TMP, 16, false))?;
+                        cx.be.emit(enc::cond_select(
+                            CondSel::Csneg,
+                            Width::X,
+                            TMP,
+                            TMP,
+                            TMP,
+                            Cond::Hs,
+                        ))?;
+                        cx.be.e.cbz(false, Width::X, TMP, skip).map_err(asm_error)?;
+                        cx.be.emit(enc::add_shifted(
+                            AddSub::Subs,
+                            Width::X,
+                            TMP,
+                            gpr(reg_of(pr)),
+                            gpr(reg_of(pw)),
+                            Shift::Lsl,
+                            0,
+                        ))?;
+                    }
+                }
+            }
+        }
+
+        // 3. Grouped per-view private-backing + shared `(len - 4)` + per-stream 4-insn range checks.
+        let mut streams: Vec<(IrRef, IrRef, IrRef)> = Vec::new();
+        for out in &pkt.outputs[..n_outs] {
+            if let SlpOutput::Store {
+                view, first, ptr0, ..
+            } = *out
+                && !streams.contains(&(view, first, ptr0))
+            {
+                streams.push((view, first, ptr0));
+            }
+        }
+        for node in &pkt.nodes[..n_nodes] {
+            if let SlpNode::LoadContig {
+                view, first, ptr0, ..
+            } = *node
+                && !streams.contains(&(view, first, ptr0))
+            {
+                streams.push((view, first, ptr0));
+            }
+        }
+        let mut views: Vec<IrRef> = Vec::new();
+        for &(view, _, _) in &streams {
+            if !views.contains(&view) {
+                views.push(view);
+            }
+        }
+        for &view in views.iter().rev() {
+            let v_streams: Vec<(Gpr, Gpr)> = streams
+                .iter()
+                .filter(|&&(v, _, _)| v == view)
+                .map(|&(_, f, p)| (gpr(reg_of(f)), gpr(reg_of(p))))
+                .collect();
+            emit_slp_view_and_streams_check(cx, gpr(reg_of(view)), &v_streams, fallback)?;
+        }
+    }
+
+    // Mark packet emitted and accumulate listing diagnostic counters.
+    if let Some(VectorPlan::Slp(slp)) = &mut cx.vector_plan {
+        slp.packets[pkt_idx].emitted = true;
+    }
+    cx.vector_status = Some(match cx.vector_status {
+        Some(VectorStatus::SlpEmitted {
+            packets,
+            outputs,
+            ops,
+        }) => VectorStatus::SlpEmitted {
+            packets: packets.saturating_add(1),
+            outputs: outputs.saturating_add(pkt.output_count),
+            ops: ops.saturating_add(pkt.alu_ops),
+        },
+        _ => VectorStatus::SlpEmitted {
+            packets: 1,
+            outputs: pkt.output_count,
+            ops: pkt.alu_ops,
+        },
+    });
+    Ok(true)
+}
 #[cfg(test)]
 mod tests {
     use isa::arm64::decode;

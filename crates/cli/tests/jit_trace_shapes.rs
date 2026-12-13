@@ -1849,3 +1849,75 @@ fn javascript_vector_w32_and_streams_differential_fuzz() {
         }
     }
 }
+
+/// Increment 3: bounded 4-lane SLP for independent Myers SoA pattern lanes (2-output & 3-output),
+/// permuted store orders, overlapping subarrays, shared/resizable/detached backings, boundary
+/// lengths 31/32/33 and 63/64/65, ties, and Unicode fallback against exact DP reference.
+#[test]
+fn javascript_vector_slp_hits_and_handles_aliasing_and_fallback() {
+    let program = data!("jit_shape_js_vector_slp.js");
+
+    let (interp_out, _) = run_env(&["--jit=off", "--baseline=off"], &[("X2_JIT_VEC", "0")], program);
+    let (scalar_out, _) = run_env(&["--jit=on", "--baseline=off"], &[("X2_JIT_VEC", "0")], program);
+    let (vec_out, _) = run_env(&["--jit=on", "--baseline=off"], &[("X2_JIT_VEC", "1")], program);
+    assert!(interp_out.contains("SLP_RESULT="), "missing SLP_RESULT:\n{interp_out}");
+    assert_eq!(scalar_out, interp_out, "scalar JIT vs interpreter");
+    assert_eq!(vec_out, scalar_out, "SLP vector JIT vs scalar JIT");
+
+    for flags in [
+        &["--jit=on", "--baseline=on"][..],
+        &["--jit=on", "--baseline=on", "--jit-hotloop=3"][..],
+        &["--jit=on", "--baseline=off", "--deopt-stress"][..],
+    ] {
+        let (out, _) = run_env(flags, &[("X2_JIT_VEC", "1")], program);
+        assert_eq!(out, interp_out, "SLP mismatch under {flags:?}");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let (asm_on, _) = run_env(
+            &["--jit=on", "--baseline=off", "--jit-dump=asm"],
+            &[("X2_JIT_VEC", "1")],
+            program,
+        );
+        let (asm_off, _) = run_env(
+            &["--jit=on", "--baseline=off", "--jit-dump=asm"],
+            &[("X2_JIT_VEC", "0")],
+            program,
+        );
+        for (name, expected_outs) in [
+            ("soaFlat1", "outputs=2"),
+            ("soaStack", "outputs=3"),
+            ("soaPermOverlap", "outputs=2"),
+        ] {
+            let on = trace_listing_for(&asm_on, name)
+                .unwrap_or_else(|| panic!("missing vec=1 trace for {name}"));
+            let off = trace_listing_for(&asm_off, name)
+                .unwrap_or_else(|| panic!("missing vec=0 trace for {name}"));
+            assert!(on.contains(";; vector: slp4 "), "{name}: missing slp4 note:\n{on}");
+            assert!(on.contains(expected_outs), "{name}: expected {expected_outs}:\n{on}");
+            assert!(on.contains("ldr q"), "{name}: missing 128-bit Q load:\n{on}");
+            assert!(on.contains("str q"), "{name}: missing 128-bit Q store:\n{on}");
+            assert!(
+                on.contains(".16b") || on.contains(".4s"),
+                "{name}: missing .16b/.4s NEON ops:\n{on}"
+            );
+            let body = on.split("-- tail").next().unwrap_or(&on);
+            let bad_insns: Vec<&str> = body
+                .lines()
+                .filter(|l| {
+                    l.starts_with("  ")
+                        && (l.contains(".word") || l.contains(".byte"))
+                })
+                .collect();
+            assert!(bad_insns.is_empty(), "{name}: undecoded words in body:\n{bad_insns:?}");
+            assert_eq!(
+                exit_pcs(&on),
+                exit_pcs(&off),
+                "{name}: SLP must not introduce new exits"
+            );
+            assert!(!off.contains(";; vector:"), "{name}: vec=0 must not emit vector note:\n{off}");
+            assert!(!off.contains("ldr q"), "{name}: vec=0 must not emit Q load:\n{off}");
+        }
+    }
+}

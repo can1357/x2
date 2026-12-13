@@ -12,6 +12,8 @@ use crate::ir::snap::{SNAP_BRANCH, SnapEntry};
 use crate::ir::{Field, IrBuf, IrOp, IrRef, IrType, Operand, RID_SINK, RID_SUNK};
 use crate::opt::narrow::WordDemand;
 
+pub(crate) mod slp;
+
 /// Maximum non-`NOP` instructions scanned in a loop body.
 const MAX_BODY_INS: usize = 160;
 /// Maximum snapshot map entries examined across body snapshots.
@@ -102,8 +104,43 @@ pub enum VectorStatus {
         /// Minimum remaining elements required to enter the vector loop.
         threshold: u32,
     },
+    /// Bounded 4-lane SLP packet(s) emitted inside the loop body.
+    SlpEmitted {
+        /// Number of emitted SLP packets in the loop body.
+        packets: u8,
+        /// Total 4-lane outputs across emitted packets.
+        outputs: u8,
+        /// Total vector ALU/shift operations across emitted packets.
+        ops: u8,
+    },
     /// Rejected during planning or preflight register-pressure check.
     Rejected(Reject),
+}
+
+/// Active read-only vectorization plan for one trace assembly.
+#[derive(Clone, Debug)]
+pub(crate) enum VectorPlan {
+    /// Counted loop map expansion at `advance` (Increments 1 & 2).
+    Map(MapPlan),
+    /// Bounded 4-lane SLP packet(s) inside guard-free loop regions (Increment 3).
+    Slp(slp::SlpPlan),
+}
+
+impl VectorPlan {
+    #[inline]
+    pub fn extra_uses(&self, r: IrRef, f: impl FnMut(IrRef)) {
+        match self {
+            Self::Map(plan) => plan.extra_uses(r, f),
+            Self::Slp(plan) => plan.extra_uses(r, f),
+        }
+    }
+
+    pub fn diagnostic_anchor(&self, fallback: IrRef) -> IrRef {
+        match self {
+            Self::Map(plan) => plan.advance,
+            Self::Slp(plan) => plan.packets.first().map_or(fallback, |p| p.anchor),
+        }
+    }
 }
 
 /// One typed-array stream (`view` object and its invariant `first` element pointer).
