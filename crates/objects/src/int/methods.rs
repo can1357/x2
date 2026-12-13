@@ -419,14 +419,18 @@ fn bit_length(rt: &mut Rt, this: Value) -> PyResult<Value> {
     from_i64(rt, bits as i64)
 }
 fn bit_count(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let count = match super::small(this) {
-        Some(small) => u64::from(small.unsigned_abs().count_ones()),
-        None => super::with_big(this, |number| {
+    let mut scratch = [0; 2];
+    let count = if let Some((_, words)) = super::limbs(&this, &mut scratch) {
+        let sum: u64 = words.iter().map(|v| u64::from(v.count_ones())).sum();
+        core::hint::black_box(this);
+        sum
+    } else {
+        super::with_big(this, |number| {
             number
                 .iter_u64_digits()
                 .map(|v| u64::from(v.count_ones()))
                 .sum()
-        }),
+        })
     };
     from_i64(rt, count as i64)
 }

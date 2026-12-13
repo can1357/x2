@@ -16,7 +16,7 @@ pub fn order(a: &[u64], b: &[u64]) -> Ordering {
 }
 
 /// Adds two magnitudes into caller-provided scratch of more limbs than either.
-#[inline]
+#[inline(always)]
 pub fn add(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
     let (m, n) = (b.len(), a.len());
@@ -67,7 +67,7 @@ pub fn sub_from(b: &[u64], out: &mut [u64], len: usize) -> usize {
     b.len()
 }
 
-/// A bitwise operator on two's-complement integers ([`bitwise`]).
+/// A bitwise operator on two's-complement integers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Bitwise {
     And,
@@ -75,90 +75,604 @@ pub enum Bitwise {
     Xor,
 }
 
-impl Bitwise {
-    #[inline]
-    const fn apply(self, x: u64, y: u64) -> u64 {
-        match self {
-            Self::And => x & y,
-            Self::Or => x | y,
-            Self::Xor => x ^ y,
-        }
-    }
 
-    /// Whether `x op y` is negative when `x` and `y` have these signs.
-    #[inline]
-    pub const fn negative(self, x: bool, y: bool) -> bool {
-        match self {
-            Self::And => x && y,
-            Self::Or => x || y,
-            Self::Xor => x != y,
-        }
+/// `dst[i] = a[i] & b[i]` across equal-length slices without per-element bounds checks.
+#[inline(always)]
+pub(crate) fn and_words(dst: &mut [u64], a: &[u64], b: &[u64]) {
+    let n = dst.len();
+    let (dst, a, b) = (&mut dst[..n], &a[..n], &b[..n]);
+    for i in 0..n {
+        dst[i] = a[i] & b[i];
     }
 }
 
-/// Limb `index` of the two's complement of `-magnitude` (`carry`: the carry out of the limbs
-/// below, initially set), or of `magnitude` itself when not `negative`; past the magnitude's
-/// end, the sign word.
-#[inline]
-fn twos_limb(negative: bool, magnitude: &[u64], index: usize, carry: &mut bool) -> u64 {
-    let limb = magnitude.get(index).copied().unwrap_or(0);
-    if !negative {
-        return limb;
+/// `dst[i] = a[i] | b[i]` across equal-length slices without per-element bounds checks.
+#[inline(always)]
+pub(crate) fn or_words(dst: &mut [u64], a: &[u64], b: &[u64]) {
+    let n = dst.len();
+    let (dst, a, b) = (&mut dst[..n], &a[..n], &b[..n]);
+    for i in 0..n {
+        dst[i] = a[i] | b[i];
     }
-    let (value, overflow) = (!limb).overflowing_add(u64::from(*carry));
-    *carry = overflow;
-    value
 }
 
-/// `±a op ±b` on the two's complements of normalized magnitudes (nonzero when negative)
-/// into `out`, which holds `max(a.len(), b.len()) + 1` limbs: the magnitude of the result,
-/// whose sign is [`Bitwise::negative`] of the operands'. Returns its limb count, high zero
-/// limbs allowed.
-pub fn bitwise(op: Bitwise, (negative_a, a): (bool, &[u64]), (negative_b, b): (bool, &[u64]), out: &mut [u64]) -> usize {
-    let len = a.len().max(b.len());
-    let (mut carry_a, mut carry_b) = (true, true);
-    for (index, digit) in out[..len].iter_mut().enumerate() {
-        let x = twos_limb(negative_a, a, index, &mut carry_a);
-        let y = twos_limb(negative_b, b, index, &mut carry_b);
-        *digit = op.apply(x, y);
+/// `dst[i] = a[i] ^ b[i]` across equal-length slices without per-element bounds checks.
+#[inline(always)]
+pub(crate) fn xor_words(dst: &mut [u64], a: &[u64], b: &[u64]) {
+    let n = dst.len();
+    let (dst, a, b) = (&mut dst[..n], &a[..n], &b[..n]);
+    for i in 0..n {
+        dst[i] = a[i] ^ b[i];
     }
-    if !op.negative(negative_a, negative_b) {
-        return len;
+}
+
+/// `dst[i] = keep[i] & !clear[i]` across equal-length slices without per-element bounds checks.
+#[inline(always)]
+pub(crate) fn andnot_words(dst: &mut [u64], keep: &[u64], clear: &[u64]) {
+    let n = dst.len();
+    let (dst, keep, clear) = (&mut dst[..n], &keep[..n], &clear[..n]);
+    for i in 0..n {
+        dst[i] = keep[i] & !clear[i];
     }
-    // A negative result's magnitude is the two's complement of its limbs: one limb wider
-    // when they are all zero (`-2**(64 * len)`).
+}
+
+/// Copies `src` into `dst` (same length) in 4-word chunks, avoiding a dynamic library call
+/// (`_platform_memmove`) on short inline magnitudes.
+#[inline(always)]
+pub(crate) fn copy_words(dst: &mut [u64], src: &[u64]) {
+    debug_assert_eq!(dst.len(), src.len());
+    let mut rem = src.len();
+    let mut s = src.as_ptr();
+    let mut d = dst.as_mut_ptr();
+    while rem >= 4 {
+        // SAFETY: `rem <= src.len() == dst.len()` and slices do not overlap.
+        unsafe {
+            d.cast::<[u64; 4]>().write(s.cast::<[u64; 4]>().read());
+            s = s.add(4);
+            d = d.add(4);
+        }
+        rem -= 4;
+    }
+    while rem > 0 {
+        // SAFETY: `rem >= 1` within both slices.
+        unsafe {
+            d.write(s.read());
+            s = s.add(1);
+            d = d.add(1);
+        }
+        rem -= 1;
+    }
+}
+
+/// `a + 1` for a normalized magnitude `a` into `out` (at least `add_one_capacity(a)` limbs).
+#[inline(always)]
+pub fn add_one(a: &[u64], out: &mut [u64]) -> usize {
+    let n = a.len();
+    if n == 0 {
+        out[0] = 1;
+        return 1;
+    }
+    if a[0] != u64::MAX {
+        out[0] = a[0] + 1;
+        copy_words(&mut out[1..n], &a[1..n]);
+        return n;
+    }
+    let mut i = 0;
+    while i < n && a[i] == u64::MAX {
+        out[i] = 0;
+        i += 1;
+    }
+    if i < n {
+        out[i] = a[i] + 1;
+        copy_words(&mut out[i + 1..n], &a[i + 1..n]);
+        n
+    } else {
+        out[n] = 1;
+        n + 1
+    }
+}
+
+/// Upper bound on limb count of `a + 1` for normalized `a`.
+#[inline(always)]
+pub const fn add_one_capacity(a: &[u64]) -> usize {
+    match a.last() {
+        None => 1,
+        Some(&top) => a.len() + (top == u64::MAX) as usize,
+    }
+}
+
+/// `a - 1` for a normalized nonzero magnitude `a` into `out[..a.len()]`.
+#[inline(always)]
+pub fn sub_one(a: &[u64], out: &mut [u64]) -> usize {
+    let n = a.len();
+    debug_assert!(n > 0);
+    if a[0] != 0 {
+        out[0] = a[0] - 1;
+        copy_words(&mut out[1..n], &a[1..n]);
+        return n;
+    }
+    let mut i = 0;
+    while a[i] == 0 {
+        out[i] = u64::MAX;
+        i += 1;
+    }
+    out[i] = a[i] - 1;
+    copy_words(&mut out[i + 1..n], &a[i + 1..n]);
+    n
+}
+
+/// Upper bound on limb count of `a + b` for normalized magnitudes.
+#[inline(always)]
+pub const fn add_capacity(a: &[u64], b: &[u64]) -> usize {
+    let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+    let n = a.len();
+    if n == 0 {
+        return 0;
+    }
+    let can_carry = if b.len() == n {
+        a[n - 1] >= u64::MAX - b[n - 1]
+    } else {
+        a[n - 1] == u64::MAX
+    };
+    n + can_carry as usize
+}
+
+
+/// `(-a) & (-b) = -(((a - 1) | (b - 1)) + 1)` for normalized `a >= 1`, `b >= 1`.
+#[cold]
+pub(crate) fn bitwise_and_neg_neg(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+    let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+    let (m, n) = (b.len(), a.len());
+    let (mut borrow_a, mut borrow_b, mut carry) = (true, true, true);
+    let mut i = 0;
+    while i < m && (borrow_a || borrow_b || carry) {
+        let (x, ba) = a[i].overflowing_sub(u64::from(borrow_a));
+        let (y, bb) = b[i].overflowing_sub(u64::from(borrow_b));
+        borrow_a = ba;
+        borrow_b = bb;
+        (out[i], carry) = (x | y).overflowing_add(u64::from(carry));
+        i += 1;
+    }
+    if i < m {
+        for j in i..m {
+            out[j] = a[j] | b[j];
+        }
+        copy_words(&mut out[m..n], &a[m..n]);
+        return n;
+    }
+    debug_assert!(!borrow_b);
+    while i < n && (borrow_a || carry) {
+        let (x, ba) = a[i].overflowing_sub(u64::from(borrow_a));
+        borrow_a = ba;
+        (out[i], carry) = x.overflowing_add(u64::from(carry));
+        i += 1;
+    }
+    if i < n {
+        copy_words(&mut out[i..n], &a[i..n]);
+        return n;
+    }
+    debug_assert!(!borrow_a);
+    if carry {
+        out[n] = 1;
+        n + 1
+    } else {
+        n
+    }
+}
+
+/// `a | (-b) = -(((b - 1) & !a) + 1)` for normalized `a >= 0`, `b >= 1`, with `k` the first
+/// nonzero limb of `b`, into `out[..n]` where `n <= b.len()` and `n > k` unless caller handles
+/// trimming.
+#[inline(always)]
+pub(crate) fn bitwise_or_pos_neg_n(a: &[u64], b: &[u64], k: usize, n: usize, out: &mut [u64]) -> usize {
     let mut carry = true;
-    for digit in &mut out[..len] {
-        (*digit, carry) = (!*digit).overflowing_add(u64::from(carry));
+    for i in 0..k {
+        let ai = a.get(i).copied().unwrap_or(0);
+        (out[i], carry) = (!ai).overflowing_add(u64::from(carry));
     }
-    out[len] = u64::from(carry);
-    len + 1
+    let ak = a.get(k).copied().unwrap_or(0);
+    // `b[k] >= 1`, so `(b[k] - 1) & !ak <= u64::MAX - 1`; adding `carry` cannot overflow.
+    out[k] = ((b[k] - 1) & !ak) + u64::from(carry);
+    let m = a.len().min(n);
+    if m > k + 1 {
+        andnot_words(&mut out[k + 1..m], &b[k + 1..m], &a[k + 1..m]);
+    }
+    let tail = m.max(k + 1);
+    if n > tail {
+        copy_words(&mut out[tail..n], &b[tail..n]);
+    }
+    n
 }
 
-/// `a << count` into the `a.len() + count / 64 + 1` limbs of `out`; returns that length.
+/// `(-a) | (-b) = -(((a - 1) & (b - 1)) + 1)` for normalized `a >= 1`, `b >= 1`.
+#[cold]
+pub(crate) fn bitwise_or_neg_neg(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+    let n = a.len().min(b.len());
+    let (mut borrow_a, mut borrow_b, mut carry) = (true, true, true);
+    let mut i = 0;
+    while i < n && (borrow_a || borrow_b || carry) {
+        let (x, ba) = a[i].overflowing_sub(u64::from(borrow_a));
+        let (y, bb) = b[i].overflowing_sub(u64::from(borrow_b));
+        borrow_a = ba;
+        borrow_b = bb;
+        (out[i], carry) = (x & y).overflowing_add(u64::from(carry));
+        i += 1;
+    }
+    debug_assert!(!carry);
+    for j in i..n {
+        out[j] = a[j] & b[j];
+    }
+    n
+}
+
+/// `a ^ (-b) = -((a ^ (b - 1)) + 1)` for normalized `a >= 0`, `b >= 1`.
+#[inline(always)]
+pub(crate) fn bitwise_xor_pos_neg(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+    if b == [1] {
+        return add_one(a, out);
+    }
+    let m = a.len().min(b.len());
+    let n = a.len().max(b.len());
+    let (mut borrow_b, mut carry) = (true, true);
+    let mut i = 0;
+    while i < m && (borrow_b || carry) {
+        let (y, bb) = b[i].overflowing_sub(u64::from(borrow_b));
+        borrow_b = bb;
+        (out[i], carry) = (a[i] ^ y).overflowing_add(u64::from(carry));
+        i += 1;
+    }
+    if i < m {
+        for j in i..m {
+            out[j] = a[j] ^ b[j];
+        }
+        i = m;
+    }
+    if a.len() > m {
+        debug_assert!(!borrow_b);
+        while i < n && carry {
+            (out[i], carry) = a[i].overflowing_add(1);
+            i += 1;
+        }
+        if i < n {
+            copy_words(&mut out[i..n], &a[i..n]);
+            return n;
+        }
+    } else if b.len() > m {
+        while i < n && (borrow_b || carry) {
+            let (y, bb) = b[i].overflowing_sub(u64::from(borrow_b));
+            borrow_b = bb;
+            (out[i], carry) = y.overflowing_add(u64::from(carry));
+            i += 1;
+        }
+        if i < n {
+            copy_words(&mut out[i..n], &b[i..n]);
+            return n;
+        }
+    }
+    if carry {
+        out[n] = 1;
+        n + 1
+    } else {
+        n
+    }
+}
+
+/// `(-a) ^ (-b) = (a - 1) ^ (b - 1)` for normalized `a >= 1`, `b >= 1`.
+#[inline(always)]
+pub(crate) fn bitwise_xor_neg_neg(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+    let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+    if b == [1] {
+        return sub_one(a, out);
+    }
+    let (m, n) = (b.len(), a.len());
+    let (mut borrow_a, mut borrow_b) = (true, true);
+    let mut i = 0;
+    while i < m && (borrow_a || borrow_b) {
+        let (x, ba) = a[i].overflowing_sub(u64::from(borrow_a));
+        let (y, bb) = b[i].overflowing_sub(u64::from(borrow_b));
+        borrow_a = ba;
+        borrow_b = bb;
+        out[i] = x ^ y;
+        i += 1;
+    }
+    if i < m {
+        for j in i..m {
+            out[j] = a[j] ^ b[j];
+        }
+        copy_words(&mut out[m..n], &a[m..n]);
+        return n;
+    }
+    debug_assert!(!borrow_b);
+    while i < n && borrow_a {
+        let (x, ba) = a[i].overflowing_sub(1);
+        borrow_a = ba;
+        out[i] = x;
+        i += 1;
+    }
+    if i < n {
+        copy_words(&mut out[i..n], &a[i..n]);
+    }
+    n
+}
+
+/// `((b & !a) + 1)` for normalized `a >= 0, b >= 1`, writing `out[..n]` (and `out[n] = 1` if
+/// carry overflows `n`), where `n <= b.len()`. Returns the limb count written.
+#[inline(always)]
+pub(crate) fn bitwise_orn_pos_pos_n(a: &[u64], b: &[u64], n: usize, out: &mut [u64]) -> usize {
+    let m = a.len().min(n);
+    let mut carry = true;
+    let mut i = 0;
+    while i < m && carry {
+        (out[i], carry) = (b[i] & !a[i]).overflowing_add(1);
+        i += 1;
+    }
+    if i < m {
+        andnot_words(&mut out[i..m], &b[i..m], &a[i..m]);
+        if n > m {
+            copy_words(&mut out[m..n], &b[m..n]);
+        }
+        return n;
+    }
+    while i < n && carry {
+        (out[i], carry) = b[i].overflowing_add(1);
+        i += 1;
+    }
+    if i < n {
+        copy_words(&mut out[i..n], &b[i..n]);
+        return n;
+    }
+    if carry {
+        out[n] = 1;
+        n + 1
+    } else {
+        n
+    }
+}
+
+/// `a | (b - 1)` for normalized `a >= 0, b >= 1`, with `k` the first nonzero limb of `b`,
+/// into `out[..max(a.len(), b.len())]`.
+#[inline(always)]
+pub(crate) fn bitwise_orn_pos_neg(a: &[u64], b: &[u64], k: usize, out: &mut [u64]) -> usize {
+    let n = a.len().max(b.len());
+    if k > 0 {
+        out[..k].fill(u64::MAX);
+    }
+    let ak = a.get(k).copied().unwrap_or(0);
+    out[k] = ak | (b[k] - 1);
+    let m = a.len().min(b.len());
+    if m > k + 1 {
+        or_words(&mut out[k + 1..m], &a[k + 1..m], &b[k + 1..m]);
+    }
+    let tail = m.max(k + 1);
+    if a.len() > tail {
+        copy_words(&mut out[tail..a.len()], &a[tail..]);
+    } else if b.len() > tail {
+        copy_words(&mut out[tail..b.len()], &b[tail..]);
+    }
+    n
+}
+
+/// `(((a - 1) & b) + 1)` for normalized `a >= 1, b >= 1`, into `out[..(b.len() + 1).min(a.len())]`.
+#[cold]
+pub(crate) fn bitwise_orn_neg_pos(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+    let m = a.len().min(b.len());
+    let (mut borrow_a, mut carry) = (true, true);
+    let mut i = 0;
+    while i < m && (borrow_a || carry) {
+        let (x, ba) = a[i].overflowing_sub(u64::from(borrow_a));
+        borrow_a = ba;
+        (out[i], carry) = (x & b[i]).overflowing_add(u64::from(carry));
+        i += 1;
+    }
+    for j in i..m {
+        out[j] = a[j] & b[j];
+    }
+    if carry {
+        out[m] = 1;
+        m + 1
+    } else {
+        m
+    }
+}
+
+/// `(((a - 1) & !(b - 1)) + 1)` for normalized `a >= 1, b >= 1`, into `out[..a.len()]`.
+#[cold]
+pub(crate) fn bitwise_orn_neg_neg(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+    let n = a.len();
+    let m = b.len().min(n);
+    let (mut borrow_a, mut borrow_b, mut carry) = (true, true, true);
+    let mut i = 0;
+    while i < m && (borrow_a || borrow_b || carry) {
+        let (x, ba) = a[i].overflowing_sub(u64::from(borrow_a));
+        let (y, bb) = b[i].overflowing_sub(u64::from(borrow_b));
+        borrow_a = ba;
+        borrow_b = bb;
+        (out[i], carry) = (x & !y).overflowing_add(u64::from(carry));
+        i += 1;
+    }
+    if i < m {
+        for j in i..m {
+            out[j] = a[j] & !b[j];
+        }
+        i = m;
+    }
+    while i < n && (borrow_a || carry) {
+        let (x, ba) = a[i].overflowing_sub(u64::from(borrow_a));
+        borrow_a = ba;
+        (out[i], carry) = x.overflowing_add(u64::from(carry));
+        i += 1;
+    }
+    debug_assert!(!carry);
+    if i < n {
+        copy_words(&mut out[i..n], &a[i..n]);
+    }
+    n
+}
+
+/// `a & (b - 1)` for normalized `a >= 0, b >= 1`, into `out[..min(a.len(), b.len())]`.
+#[inline]
+pub(crate) fn bitwise_andn_pos_neg(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+    let m = a.len().min(b.len());
+    let mut borrow = true;
+    let mut i = 0;
+    while i < m && borrow {
+        let (y, bb) = b[i].overflowing_sub(1);
+        borrow = bb;
+        out[i] = a[i] & y;
+        i += 1;
+    }
+    for j in i..m {
+        out[j] = a[j] & b[j];
+    }
+    m
+}
+
+/// `(((a - 1) | b) + 1)` for normalized `a >= 1, b >= 0`, into `out[..max(a.len(), b.len()) + 1]`.
+#[cold]
+pub(crate) fn bitwise_andn_neg_pos(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+    let m = a.len().min(b.len());
+    let n = a.len().max(b.len());
+    let (mut borrow_a, mut carry) = (true, true);
+    let mut i = 0;
+    while i < m && (borrow_a || carry) {
+        let (x, ba) = a[i].overflowing_sub(u64::from(borrow_a));
+        borrow_a = ba;
+        (out[i], carry) = (x | b[i]).overflowing_add(u64::from(carry));
+        i += 1;
+    }
+    if i < m {
+        for j in i..m {
+            out[j] = a[j] | b[j];
+        }
+        i = m;
+    }
+    if a.len() > m {
+        while i < n && (borrow_a || carry) {
+            let (x, ba) = a[i].overflowing_sub(u64::from(borrow_a));
+            borrow_a = ba;
+            (out[i], carry) = x.overflowing_add(u64::from(carry));
+            i += 1;
+        }
+        if i < n {
+            copy_words(&mut out[i..n], &a[i..n]);
+            return n;
+        }
+    } else if b.len() > m {
+        debug_assert!(!borrow_a);
+        while i < n && carry {
+            (out[i], carry) = b[i].overflowing_add(1);
+            i += 1;
+        }
+        if i < n {
+            copy_words(&mut out[i..n], &b[i..n]);
+            return n;
+        }
+    }
+    if carry {
+        out[n] = 1;
+        n + 1
+    } else {
+        n
+    }
+}
+
+/// `(b - 1) & !(a - 1)` for normalized `a >= 1, b >= 1`, into `out[..b.len()]`.
+#[cold]
+pub(crate) fn bitwise_andn_neg_neg(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+    let n = b.len();
+    let m = a.len().min(n);
+    let (mut borrow_a, mut borrow_b) = (true, true);
+    let mut i = 0;
+    while i < m && (borrow_a || borrow_b) {
+        let (x, ba) = a[i].overflowing_sub(u64::from(borrow_a));
+        let (y, bb) = b[i].overflowing_sub(u64::from(borrow_b));
+        borrow_a = ba;
+        borrow_b = bb;
+        out[i] = y & !x;
+        i += 1;
+    }
+    if i < m {
+        for j in i..m {
+            out[j] = b[j] & !a[j];
+        }
+        i = m;
+    }
+    while i < n && borrow_b {
+        let (y, bb) = b[i].overflowing_sub(1);
+        borrow_b = bb;
+        out[i] = y;
+        i += 1;
+    }
+    if i < n {
+        copy_words(&mut out[i..n], &b[i..n]);
+    }
+    n
+}
+
+/// `(a << count) - word` for normalized nonzero `a`, `count >= 1`, `1 <= word < 2^count`,
+/// into `out` (same capacity as `shift_left(a, count)`). Returns limbs written.
+#[inline]
+pub(crate) fn shift_left_sub_word(a: &[u64], count: usize, word: u64, out: &mut [u64]) -> usize {
+    let len = shift_left(a, count, out);
+    let mut borrow;
+    (out[0], borrow) = out[0].overflowing_sub(word);
+    let mut i = 1;
+    while borrow {
+        (out[i], borrow) = out[i].overflowing_sub(1);
+        i += 1;
+    }
+    len
+}
+
+/// `a << count` into `out` (at least `a.len() + count / 64 + usize::from(top_carry)` limbs);
+/// returns the exact limb count written.
+#[inline]
 pub fn shift_left(a: &[u64], count: usize, out: &mut [u64]) -> usize {
     let (words, bits) = (count / 64, (count % 64) as u32);
-    out[..words].fill(0);
-    let mut carry = 0;
-    for (digit, &limb) in out[words..].iter_mut().zip(a) {
-        *digit = (limb << bits) | carry;
-        carry = limb.unbounded_shr(64 - bits);
+    if words > 0 {
+        out[..words].fill(0);
     }
-    out[words + a.len()] = carry;
-    words + a.len() + 1
+    let n = a.len();
+    if bits == 0 {
+        copy_words(&mut out[words..words + n], a);
+        return words + n;
+    }
+    let inv = 64 - bits;
+    let dst = &mut out[words..words + n];
+    let mut carry = 0;
+    for i in 0..n {
+        let limb = a[i];
+        dst[i] = (limb << bits) | carry;
+        carry = limb >> inv;
+    }
+    if carry != 0 {
+        out[words + n] = carry;
+        words + n + 1
+    } else {
+        words + n
+    }
 }
 
 /// `a >> count` (`count` below `64 * a.len()`), rounded toward zero, into the
 /// `a.len() - count / 64` limbs of `out`; returns that length and whether a set bit was
 /// shifted out.
+#[inline]
 pub fn shift_right(a: &[u64], count: usize, out: &mut [u64]) -> (usize, bool) {
     let (words, bits) = (count / 64, (count % 64) as u32);
     let len = a.len() - words;
-    let lost = a[..words].iter().any(|&limb| limb != 0) || a[words] & ((1 << bits) - 1) != 0;
-    for (index, digit) in out[..len].iter_mut().enumerate() {
-        let next = a.get(words + index + 1).copied().unwrap_or(0);
-        *digit = (a[words + index] >> bits) | next.unbounded_shl(64 - bits);
+    let low_lost = a[..words].iter().any(|&limb| limb != 0);
+    if bits == 0 {
+        copy_words(&mut out[..len], &a[words..]);
+        return (len, low_lost);
     }
+    let lost = low_lost || (a[words] & ((1 << bits) - 1)) != 0;
+    let inv = 64 - bits;
+    let src = &a[words..];
+    let dst = &mut out[..len];
+    for i in 0..len - 1 {
+        dst[i] = (src[i] >> bits) | (src[i + 1] << inv);
+    }
+    dst[len - 1] = src[len - 1] >> bits;
     (len, lost)
 }
 

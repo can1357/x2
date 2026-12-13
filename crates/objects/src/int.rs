@@ -106,7 +106,7 @@ impl BigInt {
 
     /// Digits of a known heap integer, borrowing a magnitude directly or
     /// expanding its i128 into the caller's two scratch words.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn limbs<'a>(&'a self, scratch: &'a mut [u64; 2]) -> Option<(bool, &'a [u64])> {
         if let Some(n) = self.inline() {
             Some(small_limbs(n, scratch))
@@ -115,6 +115,7 @@ impl BigInt {
         }
     }
 
+    #[inline(always)]
     pub(crate) const fn magnitude(&self) -> Option<(bool, &[u64])> {
         let aux = self.header.aux();
         let len = (aux & !NEGATIVE) as usize;
@@ -311,6 +312,7 @@ impl Output {
 
     /// Preserves an operand already in the desired representation. Conversion across the
     /// language boundary copies the immutable magnitude, never another object's GC header.
+    #[inline(always)]
     pub fn convert(self, rt: &mut Rt, value: Value) -> PyResult<Value> {
         if matches!(self, Self::Python) && (value.is_int() || value.is_bigint())
             || matches!(self, Self::Js(ty) if js_object(value).is_some() || rt.type_of(value) == ty)
@@ -365,8 +367,10 @@ pub fn step_heap_int(rt: &mut Rt, value: Value, increment: bool) -> PyResult<Val
 fn plain_digits(rt: &mut Rt, ty: Gc<Type>, size: usize) -> PyResult<Gc<BigInt>> {
     debug_assert_eq!(crate::instance::trailing_fields(ty.layout()), 0);
     debug_assert!(!ty.has_flags(TypeFlags::HAS_FINALIZER));
-    // SAFETY: these objects keep only inline digits for their entire lifetime.
-    let allocated = unsafe { rt.heap_mut().alloc_unreleased(ObjKind::BigInt, ty.as_ptr().cast(), size) };
+    // SAFETY: these objects keep only inline digits for their entire lifetime, and every
+    // caller writes all published payload limbs before the next allocation or safepoint.
+    let allocated =
+        unsafe { rt.heap_mut().alloc_uninit_unreleased(ObjKind::BigInt, ty.as_ptr().cast(), size) };
     let header = allocated.map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
     // SAFETY: the allocation above wrote the BigInt family header.
     Ok(unsafe { Gc::from_header(header) })
@@ -493,6 +497,18 @@ pub(crate) fn limbs<'a>(value: &'a Value, scratch: &'a mut [u64; 2]) -> Option<(
     }
 }
 
+/// [`limbs`] for a value already known to be an exact Python `int` (immediate or `BigInt` tag).
+#[inline(always)]
+pub(crate) fn exact_limbs<'a>(value: &'a Value, scratch: &'a mut [u64; 2]) -> Option<(bool, &'a [u64])> {
+    if value.is_int() {
+        Some(small_limbs(i128::from(value.as_int()), scratch))
+    } else {
+        let object = Gc::<BigInt>::exact(*value)?;
+        // SAFETY: `value` roots the immutable, non-moving payload.
+        unsafe { &*object.as_ptr() }.limbs(scratch)
+    }
+}
+
 #[inline]
 fn small_limbs(small: i128, scratch: &mut [u64; 2]) -> (bool, &[u64]) {
     let magnitude = small.unsigned_abs();
@@ -580,12 +596,14 @@ fn allocate_subclass_digits(rt: &mut Rt, ty: Gc<Type>, size: usize) -> PyResult<
 /// # Safety
 /// `object` came from `allocate_magnitude(.., capacity)` and is not yet published; the
 /// slice is not used past the next allocation.
+#[inline(always)]
 const unsafe fn tail<'a>(object: Gc<BigInt>, capacity: usize) -> &'a mut [u64] {
-    // SAFETY: the zeroed tail holds at least `capacity` aligned words nothing else refers to.
+    // SAFETY: the allocated tail holds at least `capacity` aligned words nothing else refers to.
     unsafe { core::slice::from_raw_parts_mut(object.as_ptr().add(1).cast::<u64>(), capacity) }
 }
 
 /// Tags a fresh inline-magnitude object with its limb count and sign.
+#[inline(always)]
 fn set_magnitude(object: Gc<BigInt>, negative: bool, len: usize) {
     let aux = len as u32 | if negative { NEGATIVE } else { 0 };
     // SAFETY: the object is fresh and unpublished; no reference to its header exists.
@@ -687,9 +705,85 @@ fn product_result(rt: &mut Rt, ty: Gc<Type>, negative: bool, capacity: usize,
     Ok(object.value(rt))
 }
 
-/// The exact int `±m`, where `fill` writes the magnitude `m` into `capacity` zeroed limbs
-/// (least significant first) and returns how many of them it covers, high zero limbs
-/// allowed. Within [`MEDIUM_LIMBS`] limbs `fill` computes straight into the new object,
+/// Allocates a tagged inline magnitude of `len` limbs (`3..=MEDIUM_LIMBS`) and returns the
+/// boxed value alongside its uninitialized limb slice. The caller must write all `len` words
+/// (with `words[len - 1] != 0`) before any allocation or safepoint.
+#[inline(always)]
+pub(crate) fn alloc_exact_magnitude<'a, const JS: bool>(
+    rt: &'a mut Rt,
+    ty: Gc<Type>,
+    negative: bool,
+    len: usize,
+) -> PyResult<(Value, &'a mut [u64])> {
+    debug_assert!((3..=MEDIUM_LIMBS).contains(&len));
+    let object = if JS {
+        allocate_magnitude(rt, ty, len)?
+    } else {
+        plain_digits(rt, ty, size_of::<BigInt>() + len * size_of::<u64>())?
+    };
+    set_magnitude(object, negative, len);
+    let boxed = if JS {
+        object.value(rt)
+    } else {
+        Value::heap(Kind::BigInt, object.as_ptr())
+    };
+    // SAFETY: just allocated with `len` limbs; `words` dies before the next allocation.
+    let words = unsafe { tail(object, len) };
+    Ok((boxed, words))
+}
+
+/// Packs a signed two-limb normalized magnitude (`hi != 0`) into an exact `int` or JS `BigInt`.
+#[inline(always)]
+pub(crate) fn from_two_unsigned<const JS: bool>(
+    rt: &mut Rt,
+    out: Output,
+    negative: bool,
+    lo: u64,
+    hi: u64,
+) -> PyResult<Value> {
+    debug_assert_ne!(hi, 0);
+    if hi >> 63 == 0 {
+        let magnitude = (u128::from(hi) << 64 | u128::from(lo)) as i128;
+        return out.word(rt, if negative { -magnitude } else { magnitude });
+    }
+    if negative && hi == (1 << 63) && lo == 0 {
+        return out.word(rt, i128::MIN);
+    }
+    let ty = out.ty(rt);
+    let object = if JS {
+        allocate_digits(rt, ty, INLINE_SIZE)?
+    } else {
+        plain_digits(rt, ty, INLINE_SIZE)?
+    };
+    // SAFETY: `object` has two aligned payload words and is unpublished.
+    unsafe { write_inline(object, (u128::from(hi) << 64 | u128::from(lo)) as i128) };
+    set_magnitude(object, negative, 2);
+    Ok(if JS {
+        object.value(rt)
+    } else {
+        Value::heap(Kind::BigInt, object.as_ptr())
+    })
+}
+
+/// Out-of-line spill buffer for [`from_fill`] when `capacity` exceeds [`MEDIUM_LIMBS`],
+/// keeping the 256-byte scratch array out of medium-path stack frames.
+#[cold]
+#[inline(never)]
+fn from_fill_wide<const JS: bool>(
+    rt: &mut Rt,
+    ty: Gc<Type>,
+    negative: bool,
+    capacity: usize,
+    fill: impl FnOnce(&mut [u64]) -> usize,
+) -> PyResult<Value> {
+    let mut words = [0; 2 * MEDIUM_LIMBS];
+    let len = fill(&mut words[..capacity]);
+    from_limbs::<JS>(rt, ty, negative, &words[..len])
+}
+
+/// The exact int `±m`, where `fill` writes the magnitude `m` into `capacity` limbs (least
+/// significant first, initializing every limb up to its returned length; high zero limbs
+/// allowed). Within [`MEDIUM_LIMBS`] limbs `fill` computes straight into the new object,
 /// which is then trimmed, or reused in the `i128` form; it must not allocate.
 #[inline(always)]
 pub(crate) fn from_fill<const JS: bool>(
@@ -705,9 +799,7 @@ pub(crate) fn from_fill<const JS: bool>(
         return from_limbs::<JS>(rt, ty, negative, &words[..len]);
     }
     if capacity > MEDIUM_LIMBS {
-        let mut words = [0; 2 * MEDIUM_LIMBS];
-        let len = fill(&mut words[..capacity]);
-        return from_limbs::<JS>(rt, ty, negative, &words[..len]);
+        return from_fill_wide::<JS>(rt, ty, negative, capacity, fill);
     }
     let object = if JS {
         allocate_magnitude(rt, ty, capacity)?

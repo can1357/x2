@@ -26,6 +26,9 @@ super::js_helpers!(bigint;
     INT_AND => ("int_and", python::<{ BinOp::And as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
     INT_XOR => ("int_xor", python::<{ BinOp::Xor as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
     INT_OR => ("int_or", python::<{ BinOp::Or as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_ORN => ("int_orn", python_orn, &[TH, VL, VL], IrType::VAL, Effects::ALLOC),
+    INT_ANDN => ("int_andn", python_andn, &[TH, VL, VL], IrType::VAL, Effects::ALLOC),
+    INT_LSHIFT_OR => ("int_lshift_or", python_lshift_or, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
     INT_MULMOD => ("int_mulmod", python_product_remainder, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
 );
 
@@ -38,15 +41,77 @@ unsafe extern "C" fn python<const OP: usize>(th: *mut Thread, a: Value, b: Value
     let int = |v: Value| v.is_int() || v.is_bigint();
     if int(a) && int(b) {
         // SAFETY: caller contract.
-        return to_abi(numeric::int_binary(
-            unsafe { runtime(th) },
-            BinOp::ALL[OP],
-            a,
-            b,
-        ));
+        let rt = unsafe { runtime(th) };
+        return match const { BinOp::ALL[OP] } {
+            BinOp::And => numeric::exact_int_and_abi(rt, a, b),
+            BinOp::Or => numeric::exact_int_or_abi(rt, a, b),
+            BinOp::Xor => numeric::exact_int_xor_abi(rt, a, b),
+            BinOp::LShift => numeric::exact_int_lshift_abi(rt, a, b),
+            BinOp::RShift => numeric::exact_int_rshift_abi(rt, a, b),
+            BinOp::Add => numeric::exact_int_add_abi(rt, a, b),
+            BinOp::Sub => numeric::exact_int_sub_abi(rt, a, b),
+            op => to_abi(numeric::int_binary(rt, op, a, b)),
+        };
     }
     // SAFETY: caller contract; `OP` indexes `BinOp::ALL`.
     unsafe { super::num_arith(th, a, b, OP as u32) }
+}
+
+/// Fused Python `a | ~b` when `~b`'s only use is this `|`: avoids allocating `~b`.
+/// Returns `UNBOUND` (with no pending exception) to replay from `~b` on non-exact operands,
+/// allocation observers, or allocation errors.
+///
+/// # Safety
+/// The trace published `th`; `a` and `b` are live values.
+unsafe extern "C" fn python_orn(th: *mut Thread, a: Value, b: Value) -> u64 {
+    let int = |v: Value| v.is_int() || v.is_bigint();
+    if !int(a) || !int(b) {
+        return Value::UNBOUND.to_bits();
+    }
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    if rt.heap().alloc_observed() {
+        return Value::UNBOUND.to_bits();
+    }
+    numeric::exact_int_orn_abi(rt, a, b)
+}
+
+/// Fused Python `a & ~b` when `~b`'s only use is this `&`: avoids allocating `~b`.
+/// Returns `UNBOUND` (with no pending exception) to replay from `~b` on non-exact operands,
+/// allocation observers, or allocation errors.
+///
+/// # Safety
+/// The trace published `th`; `a` and `b` are live values.
+unsafe extern "C" fn python_andn(th: *mut Thread, a: Value, b: Value) -> u64 {
+    let int = |v: Value| v.is_int() || v.is_bigint();
+    if !int(a) || !int(b) {
+        return Value::UNBOUND.to_bits();
+    }
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    if rt.heap().alloc_observed() {
+        return Value::UNBOUND.to_bits();
+    }
+    numeric::exact_int_andn_abi(rt, a, b)
+}
+
+/// Fused Python `(x << k) | y` when `x << k`'s only use is this `|`: avoids allocating the
+/// intermediate shifted integer. Returns `UNBOUND` (with no pending exception) to replay
+/// from `x << k` on non-exact operands, negative shift counts, allocation observers, or errors.
+///
+/// # Safety
+/// The trace published `th`; `x`, `k`, and `y` are live values.
+unsafe extern "C" fn python_lshift_or(th: *mut Thread, x: Value, k: Value, y: Value) -> u64 {
+    let int = |v: Value| v.is_int() || v.is_bigint();
+    if !int(x) || !int(k) || !int(y) {
+        return Value::UNBOUND.to_bits();
+    }
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    if rt.heap().alloc_observed() {
+        return Value::UNBOUND.to_bits();
+    }
+    numeric::exact_int_lshift_or_abi(rt, x, k, y)
 }
 
 /// Python's `(a * b) % m` (or `a ** 2 % m` with `b` = `a`) for a product whose only use is the

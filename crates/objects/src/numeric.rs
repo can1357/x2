@@ -136,7 +136,908 @@ pub fn int_binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value>
     {
         return result;
     }
-    integer_fallback::<false>(rt, int::Output::Python, op, a, b)
+    match op {
+        BinOp::And => int_bitwise_fallback::<{ Bitwise::And as u8 }>(rt, a, b),
+        BinOp::Or => int_bitwise_fallback::<{ Bitwise::Or as u8 }>(rt, a, b),
+        BinOp::Xor => int_bitwise_fallback::<{ Bitwise::Xor as u8 }>(rt, a, b),
+        BinOp::LShift => int_shift_fallback::<true>(rt, a, b),
+        BinOp::RShift => int_shift_fallback::<false>(rt, a, b),
+        BinOp::Add => int_add_sub_fallback::<false>(rt, a, b),
+        BinOp::Sub => int_add_sub_fallback::<true>(rt, a, b),
+        _ => integer_fallback::<false>(rt, int::Output::Python, op, a, b),
+    }
+}
+
+#[inline(always)]
+const fn bitwise_from_u8(op: u8) -> Bitwise {
+    match op {
+        0 => Bitwise::And,
+        1 => Bitwise::Or,
+        _ => Bitwise::Xor,
+    }
+}
+
+#[inline(always)]
+const fn binop_from_bitwise(op: u8) -> BinOp {
+    match op {
+        0 => BinOp::And,
+        1 => BinOp::Or,
+        _ => BinOp::Xor,
+    }
+}
+
+const IMM_ZERO: Value = match Value::int(0) {
+    Some(v) => v,
+    None => unreachable!(),
+};
+
+#[inline(always)]
+fn unpack_exact_small(v: Value) -> Option<i128> {
+    if v.is_int() {
+        Some(i128::from(v.as_int()))
+    } else {
+        crate::Gc::<int::BigInt>::exact(v)?.inline()
+    }
+}
+
+#[inline(always)]
+fn bigint_magnitude(v: &Value) -> Option<(bool, &[u64])> {
+    let object = crate::Gc::<int::BigInt>::exact(*v)?;
+    // SAFETY: `v` roots the immutable, non-moving payload for the borrow's lifetime.
+    unsafe { &*object.as_ptr() }.magnitude()
+}
+
+#[inline(always)]
+fn to_replay_abi(rt: &mut Rt, result: PyResult<Value>) -> u64 {
+    match result {
+        Ok(value) => value.to_bits(),
+        Err(_) => {
+            rt.clear_exception();
+            Value::UNBOUND.to_bits()
+        }
+    }
+}
+
+/// Exact Python `a & b` (`a`, `b` already verified exact immediate `int` or `BigInt`),
+/// with a direct inline-magnitude fast path (no stack scratch or closures).
+pub fn exact_int_and_abi(rt: &mut Rt, left: Value, right: Value) -> u64 {
+    if left == right {
+        return left.to_bits();
+    }
+    if left == IMM_ZERO || right == IMM_ZERO {
+        return IMM_ZERO.to_bits();
+    }
+    if let Some((neg_a, a)) = bigint_magnitude(&left)
+        && let Some((neg_b, b)) = bigint_magnitude(&right)
+    {
+        let out = int::Output::Python;
+        let result = match (neg_a, neg_b) {
+            (false, false) => {
+                let mut n = a.len().min(b.len());
+                while n > 0 && (a[n - 1] & b[n - 1]) == 0 {
+                    n -= 1;
+                }
+                match n {
+                    0 => Ok(IMM_ZERO),
+                    1 => int::from_i128(rt, i128::from(a[0] & b[0])),
+                    2 => int::from_two_unsigned::<false>(rt, out, false, a[0] & b[0], a[1] & b[1]),
+                    _ => match int::alloc_exact_magnitude::<false>(rt, out.ty(rt), false, n) {
+                        Ok((boxed, dest)) => {
+                            int::magnitude::and_words(dest, &a[..n], &b[..n]);
+                            Ok(boxed)
+                        }
+                        Err(e) => Err(e),
+                    },
+                }
+            }
+            (false, true) | (true, false) => {
+                let (a, b) = if !neg_a { (a, b) } else { (b, a) };
+                exact_and_pos_neg(rt, a, b)
+            }
+            (true, true) => exact_and_neg_neg(rt, a, b),
+        };
+        black_box((left, right));
+        return crate::to_abi(result);
+    }
+    exact_and_other_abi(rt, left, right)
+}
+
+#[inline(always)]
+fn exact_and_pos_neg(rt: &mut Rt, a: &[u64], b: &[u64]) -> PyResult<Value> {
+    let out = int::Output::Python;
+    let k = if b[0] != 0 {
+        0
+    } else {
+        b.iter().position(|&w| w != 0).expect("nonzero negative")
+    };
+    let mut n = a.len();
+    if k >= n {
+        return Ok(IMM_ZERO);
+    }
+    if n <= b.len() {
+        while n > k + 1 && (a[n - 1] & !b[n - 1]) == 0 {
+            n -= 1;
+        }
+        if n == k + 1 && (a[k] & !(b[k] - 1)) == 0 {
+            return Ok(IMM_ZERO);
+        }
+    }
+    match n {
+        1 => int::from_i128(rt, i128::from(a[0] & !(b[0] - 1))),
+        2 => {
+            let lo = if k == 0 { a[0] & !(b[0] - 1) } else { 0 };
+            let hi = if b.len() == 1 {
+                a[1]
+            } else if k == 0 {
+                a[1] & !b[1]
+            } else {
+                a[1] & !(b[1] - 1)
+            };
+            int::from_two_unsigned::<false>(rt, out, false, lo, hi)
+        }
+        _ => {
+            let (boxed, dest) = int::alloc_exact_magnitude::<false>(rt, out.ty(rt), false, n)?;
+            if k > 0 {
+                dest[..k].fill(0);
+            }
+            dest[k] = a[k] & !(b[k] - 1);
+            let m = b.len().min(n);
+            if m > k + 1 {
+                int::magnitude::andnot_words(&mut dest[k + 1..m], &a[k + 1..m], &b[k + 1..m]);
+            }
+            if n > m {
+                int::magnitude::copy_words(&mut dest[m..n], &a[m..n]);
+            }
+            Ok(boxed)
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn exact_and_neg_neg(rt: &mut Rt, a: &[u64], b: &[u64]) -> PyResult<Value> {
+    let out = int::Output::Python;
+    int::from_fill::<false>(rt, out.ty(rt), true, a.len().max(b.len()) + 1, |dest| {
+        int::magnitude::bitwise_and_neg_neg(a, b, dest)
+    })
+}
+
+#[inline(never)]
+fn exact_and_other_abi(rt: &mut Rt, a: Value, b: Value) -> u64 {
+    if let Some(x) = unpack_exact_small(a)
+        && let Some(y) = unpack_exact_small(b)
+    {
+        return crate::to_abi(int::from_i128(rt, x & y));
+    }
+    crate::to_abi(int_bitwise_exact::<{ Bitwise::And as u8 }>(rt, a, b))
+}
+
+/// Exact Python `a | b` for verified exact `int`/`BigInt` operands.
+pub fn exact_int_or_abi(rt: &mut Rt, left: Value, right: Value) -> u64 {
+    if left == right || right == IMM_ZERO {
+        return left.to_bits();
+    }
+    if left == IMM_ZERO {
+        return right.to_bits();
+    }
+    if let Some((neg_a, a)) = bigint_magnitude(&left)
+        && let Some((neg_b, b)) = bigint_magnitude(&right)
+    {
+        let out = int::Output::Python;
+        let result = match (neg_a, neg_b) {
+            (false, false) => {
+                let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+                let (m, n) = (b.len(), a.len());
+                if n >= 3 {
+                    match int::alloc_exact_magnitude::<false>(rt, out.ty(rt), false, n) {
+                        Ok((boxed, dest)) => {
+                            let (dest_lo, dest_hi) = dest.split_at_mut(m);
+                            let (a_lo, a_hi) = a.split_at(m);
+                            int::magnitude::or_words(dest_lo, a_lo, b);
+                            int::magnitude::copy_words(dest_hi, a_hi);
+                            Ok(boxed)
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    int::from_two_unsigned::<false>(rt, out, false, a[0] | b[0], a[1] | b[1])
+                }
+            }
+            (false, true) | (true, false) => {
+                let (a, b) = if !neg_a { (a, b) } else { (b, a) };
+                exact_or_pos_neg(rt, a, b)
+            }
+            (true, true) => exact_or_neg_neg(rt, a, b),
+        };
+        black_box((left, right));
+        return crate::to_abi(result);
+    }
+    exact_or_other_abi(rt, left, right)
+}
+
+#[inline(always)]
+fn exact_or_pos_neg(rt: &mut Rt, a: &[u64], b: &[u64]) -> PyResult<Value> {
+    let out = int::Output::Python;
+    let k = if b[0] != 0 {
+        0
+    } else {
+        b.iter().position(|&w| w != 0).expect("nonzero negative")
+    };
+    let mut n = b.len();
+    while n > k + 1 && (b[n - 1] & !a.get(n - 1).copied().unwrap_or(0)) == 0 {
+        n -= 1;
+    }
+    if n >= 3 && n > k + 1 {
+        let (boxed, dest) = int::alloc_exact_magnitude::<false>(rt, out.ty(rt), true, n)?;
+        int::magnitude::bitwise_or_pos_neg_n(a, b, k, n, dest);
+        Ok(boxed)
+    } else {
+        exact_or_pos_neg_fill(rt, a, b, k, n)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn exact_or_pos_neg_fill(rt: &mut Rt, a: &[u64], b: &[u64], k: usize, n: usize) -> PyResult<Value> {
+    let out = int::Output::Python;
+    int::from_fill::<false>(rt, out.ty(rt), true, n, |dest| {
+        int::magnitude::bitwise_or_pos_neg_n(a, b, k, n, dest)
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn exact_or_neg_neg(rt: &mut Rt, a: &[u64], b: &[u64]) -> PyResult<Value> {
+    let out = int::Output::Python;
+    int::from_fill::<false>(rt, out.ty(rt), true, a.len().min(b.len()), |dest| {
+        int::magnitude::bitwise_or_neg_neg(a, b, dest)
+    })
+}
+
+#[inline(never)]
+fn exact_or_other_abi(rt: &mut Rt, a: Value, b: Value) -> u64 {
+    if let Some(x) = unpack_exact_small(a)
+        && let Some(y) = unpack_exact_small(b)
+    {
+        return crate::to_abi(int::from_i128(rt, x | y));
+    }
+    crate::to_abi(int_bitwise_exact::<{ Bitwise::Or as u8 }>(rt, a, b))
+}
+
+/// Exact Python `a ^ b` for verified exact `int`/`BigInt` operands.
+pub fn exact_int_xor_abi(rt: &mut Rt, left: Value, right: Value) -> u64 {
+    if left == right {
+        return IMM_ZERO.to_bits();
+    }
+    if right == IMM_ZERO {
+        return left.to_bits();
+    }
+    if left == IMM_ZERO {
+        return right.to_bits();
+    }
+    if let Some((false, a)) = bigint_magnitude(&left)
+        && let Some((false, b)) = bigint_magnitude(&right)
+    {
+        let out = int::Output::Python;
+        let result = if a.len() == b.len() {
+            let mut n = a.len();
+            while n > 0 && (a[n - 1] ^ b[n - 1]) == 0 {
+                n -= 1;
+            }
+            match n {
+                0 => Ok(IMM_ZERO),
+                1 => int::from_i128(rt, i128::from(a[0] ^ b[0])),
+                2 => int::from_two_unsigned::<false>(rt, out, false, a[0] ^ b[0], a[1] ^ b[1]),
+                _ => match int::alloc_exact_magnitude::<false>(rt, out.ty(rt), false, n) {
+                    Ok((boxed, dest)) => {
+                        int::magnitude::xor_words(dest, &a[..n], &b[..n]);
+                        Ok(boxed)
+                    }
+                    Err(e) => Err(e),
+                },
+            }
+        } else {
+            let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+            let (m, n) = (b.len(), a.len());
+            match int::alloc_exact_magnitude::<false>(rt, out.ty(rt), false, n) {
+                Ok((boxed, dest)) => {
+                    let (dest_lo, dest_hi) = dest.split_at_mut(m);
+                    let (a_lo, a_hi) = a.split_at(m);
+                    int::magnitude::xor_words(dest_lo, a_lo, b);
+                    int::magnitude::copy_words(dest_hi, a_hi);
+                    Ok(boxed)
+                }
+                Err(e) => Err(e),
+            }
+        };
+        black_box((left, right));
+        return crate::to_abi(result);
+    }
+    exact_xor_other_abi(rt, left, right)
+}
+
+#[inline(never)]
+fn exact_xor_other_abi(rt: &mut Rt, a: Value, b: Value) -> u64 {
+    if let Some(x) = unpack_exact_small(a)
+        && let Some(y) = unpack_exact_small(b)
+    {
+        return crate::to_abi(int::from_i128(rt, x ^ y));
+    }
+    crate::to_abi(int_bitwise_exact::<{ Bitwise::Xor as u8 }>(rt, a, b))
+}
+
+/// Exact Python `a << b` for verified exact `int`/`BigInt` operands.
+pub fn exact_int_lshift_abi(rt: &mut Rt, left: Value, right: Value) -> u64 {
+    if right == IMM_ZERO {
+        return left.to_bits();
+    }
+    if right.is_int() {
+        let count = right.as_int();
+        if count > 0 && count < 64 && let Some((negative, a)) = bigint_magnitude(&left) {
+            let bits = count as u32;
+            let top_carry = usize::from(a[a.len() - 1] >> (64 - bits) != 0);
+            let capacity = a.len() + top_carry;
+            if (3..=int::MEDIUM_LIMBS).contains(&capacity) {
+                let ty = int::Output::Python.ty(rt);
+                let result = match int::alloc_exact_magnitude::<false>(rt, ty, negative, capacity) {
+                    Ok((boxed, dest)) => {
+                        let inv = 64 - bits;
+                        let n = a.len();
+                        let mut carry = 0;
+                        for i in 0..n {
+                            let limb = a[i];
+                            dest[i] = (limb << bits) | carry;
+                            carry = limb >> inv;
+                        }
+                        if carry != 0 {
+                            dest[n] = carry;
+                        }
+                        Ok(boxed)
+                    }
+                    Err(e) => Err(e),
+                };
+                black_box(left);
+                return crate::to_abi(result);
+            }
+        }
+    }
+    exact_lshift_other_abi(rt, left, right)
+}
+
+#[inline(never)]
+fn exact_lshift_other_abi(rt: &mut Rt, a: Value, b: Value) -> u64 {
+    if let Some(x) = unpack_exact_small(a)
+        && let Some(y) = unpack_exact_small(b)
+        && let Some(result) = small_binary(rt, BinOp::LShift, x, y)
+    {
+        return crate::to_abi(result);
+    }
+    crate::to_abi(int_shift_fallback::<true>(rt, a, b))
+}
+
+/// Exact Python `a >> b` for verified exact `int`/`BigInt` operands.
+pub fn exact_int_rshift_abi(rt: &mut Rt, a: Value, b: Value) -> u64 {
+    if let Some(x) = unpack_exact_small(a)
+        && let Some(y) = unpack_exact_small(b)
+        && let Some(result) = small_binary(rt, BinOp::RShift, x, y)
+    {
+        return crate::to_abi(result);
+    }
+    exact_shift_abi::<false>(rt, a, b)
+}
+
+/// Exact Python `a + b` for verified exact `int`/`BigInt` operands.
+pub fn exact_int_add_abi(rt: &mut Rt, left: Value, right: Value) -> u64 {
+    if right == IMM_ZERO {
+        return left.to_bits();
+    }
+    if left == IMM_ZERO {
+        return right.to_bits();
+    }
+    if let Some((neg_a, a)) = bigint_magnitude(&left)
+        && let Some((neg_b, b)) = bigint_magnitude(&right)
+        && neg_a == neg_b
+    {
+        let ty = int::Output::Python.ty(rt);
+        if let (Some(a4), Some(b4)) = (a.as_array::<4>(), b.as_array::<4>()) {
+            let result = int::sum4::<false>(rt, ty, neg_a, a4, b4);
+            black_box((left, right));
+            return crate::to_abi(result);
+        }
+        let max_len = a.len().max(b.len());
+        if max_len >= 3 && int::magnitude::add_capacity(a, b) == max_len {
+            let result = match int::alloc_exact_magnitude::<false>(rt, ty, neg_a, max_len) {
+                Ok((boxed, dest)) => {
+                    let len = int::magnitude::add(a, b, dest);
+                    debug_assert_eq!(len, max_len);
+                    Ok(boxed)
+                }
+                Err(e) => Err(e),
+            };
+            black_box((left, right));
+            return crate::to_abi(result);
+        }
+    }
+    exact_add_other_abi(rt, left, right)
+}
+
+#[inline(never)]
+fn exact_add_other_abi(rt: &mut Rt, a: Value, b: Value) -> u64 {
+    if let Some(x) = unpack_exact_small(a)
+        && let Some(y) = unpack_exact_small(b)
+        && let Some(sum) = x.checked_add(y)
+    {
+        return crate::to_abi(int::from_i128(rt, sum));
+    }
+    crate::to_abi(int_add_sub_fallback::<false>(rt, a, b))
+}
+
+/// Exact Python `a - b` for verified exact `int`/`BigInt` operands.
+pub fn exact_int_sub_abi(rt: &mut Rt, a: Value, b: Value) -> u64 {
+    if let Some(x) = unpack_exact_small(a)
+        && let Some(y) = unpack_exact_small(b)
+        && let Some(diff) = x.checked_sub(y)
+    {
+        return crate::to_abi(int::from_i128(rt, diff));
+    }
+    exact_add_sub_abi::<true>(rt, a, b)
+}
+
+/// Exact Python `a | ~b` for verified exact `int`/`BigInt` operands without allocating `~b`.
+/// On allocation error clears the exception and returns `UNBOUND` to replay from `~b`.
+pub fn exact_int_orn_abi(rt: &mut Rt, left: Value, right: Value) -> u64 {
+    if let Some((neg_b, b)) = bigint_magnitude(&right) {
+        if let Some((false, a)) = bigint_magnitude(&left) {
+            let result = if !neg_b {
+                exact_orn_pos_pos(rt, a, b)
+            } else {
+                exact_orn_pos_neg(rt, a, b)
+            };
+            black_box((left, right));
+            return to_replay_abi(rt, result);
+        }
+        if left.is_int() {
+            let v = left.as_int();
+            if v >= 0 {
+                let word = [v as u64];
+                let a = if v == 0 { &[][..] } else { &word[..] };
+                let result = if !neg_b {
+                    exact_orn_pos_pos(rt, a, b)
+                } else {
+                    exact_orn_pos_neg(rt, a, b)
+                };
+                black_box(right);
+                return to_replay_abi(rt, result);
+            }
+        }
+    }
+    exact_orn_other_abi(rt, left, right)
+}
+
+#[inline(always)]
+fn exact_orn_pos_pos(rt: &mut Rt, a: &[u64], b: &[u64]) -> PyResult<Value> {
+    let out = int::Output::Python;
+    let mut n = b.len();
+    while n > 0 && (b[n - 1] & !a.get(n - 1).copied().unwrap_or(0)) == 0 {
+        n -= 1;
+    }
+    if n == 0 {
+        return out.word(rt, -1);
+    }
+    let top = b[n - 1] & !a.get(n - 1).copied().unwrap_or(0);
+    if top != u64::MAX {
+        match n {
+            1 => out.word(rt, -i128::from(top + 1)),
+            2 => {
+                let r0 = b[0] & !a.first().copied().unwrap_or(0);
+                let (lo, c) = r0.overflowing_add(1);
+                let hi = top + u64::from(c);
+                int::from_two_unsigned::<false>(rt, out, true, lo, hi)
+            }
+            _ => {
+                let (boxed, dest) = int::alloc_exact_magnitude::<false>(rt, out.ty(rt), true, n)?;
+                let len = int::magnitude::bitwise_orn_pos_pos_n(a, b, n, dest);
+                debug_assert_eq!(len, n);
+                Ok(boxed)
+            }
+        }
+    } else {
+        exact_orn_pos_pos_fill(rt, a, b, n)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn exact_orn_pos_pos_fill(rt: &mut Rt, a: &[u64], b: &[u64], n: usize) -> PyResult<Value> {
+    int::from_fill::<false>(rt, int::Output::Python.ty(rt), true, n + 1, |dest| {
+        int::magnitude::bitwise_orn_pos_pos_n(a, b, n, dest)
+    })
+}
+
+#[inline(always)]
+fn exact_orn_pos_neg(rt: &mut Rt, a: &[u64], b: &[u64]) -> PyResult<Value> {
+    let out = int::Output::Python;
+    let k = if b[0] != 0 {
+        0
+    } else {
+        b.iter().position(|&w| w != 0).expect("nonzero negative")
+    };
+    let n = a.len().max(b.len());
+    if n >= 3 && (a.len() == n || b[n - 1] > 1 || k < n - 1) {
+        let (boxed, dest) = int::alloc_exact_magnitude::<false>(rt, out.ty(rt), false, n)?;
+        let len = int::magnitude::bitwise_orn_pos_neg(a, b, k, dest);
+        debug_assert_eq!(len, n);
+        Ok(boxed)
+    } else {
+        exact_orn_pos_neg_fill(rt, a, b, k, n)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn exact_orn_pos_neg_fill(rt: &mut Rt, a: &[u64], b: &[u64], k: usize, n: usize) -> PyResult<Value> {
+    int::from_fill::<false>(rt, int::Output::Python.ty(rt), false, n, |dest| {
+        int::magnitude::bitwise_orn_pos_neg(a, b, k, dest)
+    })
+}
+
+#[inline(never)]
+fn exact_orn_other_abi(rt: &mut Rt, left: Value, right: Value) -> u64 {
+    let result = exact_int_orn_general(rt, left, right);
+    to_replay_abi(rt, result)
+}
+
+fn exact_int_orn_general(rt: &mut Rt, left: Value, right: Value) -> PyResult<Value> {
+    if let Some(x) = unpack_exact_small(left)
+        && let Some(y) = unpack_exact_small(right)
+    {
+        return int::from_i128(rt, x | !y);
+    }
+    let out = int::Output::Python;
+    let (mut low_a, mut low_b) = ([0; 2], [0; 2]);
+    let Some((neg_a, a)) = int::exact_limbs(&left, &mut low_a) else {
+        let inv = unary_as(rt, out, UnaryOp::Invert, right)?;
+        return int_binary(rt, BinOp::Or, left, inv);
+    };
+    let Some((neg_b, b)) = int::exact_limbs(&right, &mut low_b) else {
+        let inv = unary_as(rt, out, UnaryOp::Invert, right)?;
+        return int_binary(rt, BinOp::Or, left, inv);
+    };
+    let result = match (neg_a, neg_b) {
+        (false, false) => exact_orn_pos_pos(rt, a, b),
+        (false, true) => {
+            if b == [1] {
+                out.convert(rt, left)
+            } else {
+                exact_orn_pos_neg(rt, a, b)
+            }
+        }
+        (true, false) => {
+            if b.is_empty() || a == [1] {
+                out.word(rt, -1)
+            } else {
+                let capacity = (b.len() + 1).min(a.len());
+                int::from_fill::<false>(rt, out.ty(rt), true, capacity, |dest| {
+                    int::magnitude::bitwise_orn_neg_pos(a, b, dest)
+                })
+            }
+        }
+        (true, true) => {
+            if a == [1] {
+                out.word(rt, -1)
+            } else if b == [1] {
+                out.convert(rt, left)
+            } else {
+                int::from_fill::<false>(rt, out.ty(rt), true, a.len(), |dest| {
+                    int::magnitude::bitwise_orn_neg_neg(a, b, dest)
+                })
+            }
+        }
+    };
+    black_box((left, right));
+    result
+}
+
+/// Exact Python `a & ~b` for verified exact `int`/`BigInt` operands without allocating `~b`.
+/// On allocation error clears the exception and returns `UNBOUND` to replay from `~b`.
+pub fn exact_int_andn_abi(rt: &mut Rt, left: Value, right: Value) -> u64 {
+    let result = exact_int_andn(rt, left, right);
+    to_replay_abi(rt, result)
+}
+
+fn exact_int_andn(rt: &mut Rt, left: Value, right: Value) -> PyResult<Value> {
+    if let Some(x) = unpack_exact_small(left)
+        && let Some(y) = unpack_exact_small(right)
+    {
+        return int::from_i128(rt, x & !y);
+    }
+    let out = int::Output::Python;
+    let (mut low_a, mut low_b) = ([0; 2], [0; 2]);
+    let Some((neg_a, a)) = int::exact_limbs(&left, &mut low_a) else {
+        let inv = unary_as(rt, out, UnaryOp::Invert, right)?;
+        return int_binary(rt, BinOp::And, left, inv);
+    };
+    let Some((neg_b, b)) = int::exact_limbs(&right, &mut low_b) else {
+        let inv = unary_as(rt, out, UnaryOp::Invert, right)?;
+        return int_binary(rt, BinOp::And, left, inv);
+    };
+    let result = exact_andn_limbs(rt, out, left, (neg_a, a), (neg_b, b));
+    black_box((left, right));
+    result
+}
+
+#[inline(always)]
+fn exact_andn_limbs(
+    rt: &mut Rt,
+    out: int::Output,
+    left: Value,
+    (neg_a, a): (bool, &[u64]),
+    (neg_b, b): (bool, &[u64]),
+) -> PyResult<Value> {
+    use int::magnitude::{
+        bitwise_andn_neg_neg, bitwise_andn_neg_pos, bitwise_andn_pos_neg, copy_words,
+    };
+
+    match (neg_a, neg_b) {
+        (false, false) => {
+            let mut n = a.len();
+            while n > 0 && (a[n - 1] & !b.get(n - 1).copied().unwrap_or(0)) == 0 {
+                n -= 1;
+            }
+            match n {
+                0 => out.word(rt, 0),
+                1 => out.word(rt, i128::from(a[0] & !b.first().copied().unwrap_or(0))),
+                2 => {
+                    let lo = a[0] & !b.first().copied().unwrap_or(0);
+                    let hi = a[1] & !b.get(1).copied().unwrap_or(0);
+                    int::from_two_unsigned::<false>(rt, out, false, lo, hi)
+                }
+                _ => {
+                    let (boxed, dest) = int::alloc_exact_magnitude::<false>(rt, out.ty(rt), false, n)?;
+                    let m = b.len().min(n);
+                    for i in 0..m {
+                        dest[i] = a[i] & !b[i];
+                    }
+                    if n > m {
+                        copy_words(&mut dest[m..n], &a[m..n]);
+                    }
+                    Ok(boxed)
+                }
+            }
+        }
+        (false, true) => {
+            let m = a.len().min(b.len());
+            if m == 0 || b == [1] {
+                return out.word(rt, 0);
+            }
+            int::from_fill::<false>(rt, out.ty(rt), false, m, |dest| {
+                bitwise_andn_pos_neg(a, b, dest)
+            })
+        }
+        (true, false) => {
+            if b.is_empty() {
+                return out.convert(rt, left);
+            }
+            let capacity = a.len().max(b.len()) + 1;
+            int::from_fill::<false>(rt, out.ty(rt), true, capacity, |dest| {
+                bitwise_andn_neg_pos(a, b, dest)
+            })
+        }
+        (true, true) => {
+            if b == [1] {
+                return out.word(rt, 0);
+            }
+            int::from_fill::<false>(rt, out.ty(rt), false, b.len(), |dest| {
+                bitwise_andn_neg_neg(a, b, dest)
+            })
+        }
+    }
+}
+
+/// Exact Python `(x << k) | y` for verified exact `int`/`BigInt` operands without
+/// allocating the intermediate shifted integer when `k >= 0` and `0 <= y < 2^k`.
+/// On error clears the exception and returns `UNBOUND` to replay from `x << k`.
+pub fn exact_int_lshift_or_abi(rt: &mut Rt, x: Value, k: Value, y: Value) -> u64 {
+    if k.is_int() && y.is_int() {
+        let count = k.as_int();
+        let yv = y.as_int();
+        if count > 0
+            && count < 64
+            && yv >= 0
+            && (yv as u64) < (1_u64 << count as u32)
+            && let Some((negative, a)) = bigint_magnitude(&x)
+        {
+            let bits = count as u32;
+            let yw = yv as u64;
+            let top_carry = usize::from(a[a.len() - 1] >> (64 - bits) != 0);
+            let capacity = a.len() + top_carry;
+            if (3..=int::MEDIUM_LIMBS).contains(&capacity) && (!negative || yw == 0 || (a[0] << bits) != 0) {
+                let ty = int::Output::Python.ty(rt);
+                let result = match int::alloc_exact_magnitude::<false>(rt, ty, negative, capacity) {
+                    Ok((boxed, dest)) => {
+                        let inv = 64 - bits;
+                        let n = a.len();
+                        let lo = a[0] << bits;
+                        dest[0] = if !negative { lo | yw } else { lo - yw };
+                        let mut carry = a[0] >> inv;
+                        for i in 1..n {
+                            let limb = a[i];
+                            dest[i] = (limb << bits) | carry;
+                            carry = limb >> inv;
+                        }
+                        if carry != 0 {
+                            dest[n] = carry;
+                        }
+                        Ok(boxed)
+                    }
+                    Err(e) => Err(e),
+                };
+                black_box(x);
+                return to_replay_abi(rt, result);
+            }
+        }
+    }
+    exact_lshift_or_other_abi(rt, x, k, y)
+}
+
+#[inline(never)]
+fn exact_lshift_or_other_abi(rt: &mut Rt, x: Value, k: Value, y: Value) -> u64 {
+    let result = exact_int_lshift_or_general(rt, x, k, y);
+    to_replay_abi(rt, result)
+}
+
+fn exact_int_lshift_or_general(rt: &mut Rt, x: Value, k: Value, y: Value) -> PyResult<Value> {
+    let out = int::Output::Python;
+    let Some(count) = k.is_int().then(|| k.as_int()).and_then(|v| usize::try_from(v).ok()) else {
+        let shifted = int_binary(rt, BinOp::LShift, x, k)?;
+        return int_binary(rt, BinOp::Or, shifted, y);
+    };
+    if count == 0 {
+        return int_binary(rt, BinOp::Or, x, y);
+    }
+    if let Some(xv) = unpack_exact_small(x)
+        && let Some(yv) = unpack_exact_small(y)
+        && count < 128
+    {
+        let shifted = xv.wrapping_shl(count as u32);
+        if shifted >> count == xv {
+            return int::from_i128(rt, shifted | yv);
+        }
+    }
+    let y_word = if y.is_int() {
+        u64::try_from(y.as_int()).ok()
+    } else if let Some(yv) = crate::Gc::<int::BigInt>::exact(y).and_then(|o| o.inline()) {
+        u64::try_from(yv).ok()
+    } else {
+        None
+    };
+    if let Some(yw) = y_word
+        && (count >= 64 || yw < (1_u64 << count))
+    {
+        let mut low = [0; 2];
+        if let Some((negative, a)) = int::exact_limbs(&x, &mut low) {
+            let Some(&top) = a.last() else {
+                return out.word(rt, i128::from(yw));
+            };
+            let bits = (count % 64) as u32;
+            let top_carry = usize::from(bits != 0 && top >> (64 - bits) != 0);
+            if let Some(capacity) = a
+                .len()
+                .checked_add(count / 64 + top_carry)
+                .filter(|&n| n <= 2 * int::MEDIUM_LIMBS)
+            {
+                let result = if !negative {
+                    int::from_fill::<false>(rt, out.ty(rt), false, capacity, |dest| {
+                        let len = int::magnitude::shift_left(a, count, dest);
+                        dest[0] |= yw;
+                        len
+                    })
+                } else if yw == 0 {
+                    int::from_fill::<false>(rt, out.ty(rt), true, capacity, |dest| {
+                        int::magnitude::shift_left(a, count, dest)
+                    })
+                } else {
+                    int::from_fill::<false>(rt, out.ty(rt), true, capacity, |dest| {
+                        int::magnitude::shift_left_sub_word(a, count, yw, dest)
+                    })
+                };
+                black_box(x);
+                return result;
+            }
+        }
+    }
+    let shifted = int_binary(rt, BinOp::LShift, x, k)?;
+    int_binary(rt, BinOp::Or, shifted, y)
+}
+
+#[inline(never)]
+fn exact_shift_abi<const LEFT_SHIFT: bool>(rt: &mut Rt, a: Value, b: Value) -> u64 {
+    crate::to_abi(int_shift_fallback::<LEFT_SHIFT>(rt, a, b))
+}
+
+#[inline(never)]
+fn exact_add_sub_abi<const SUB: bool>(rt: &mut Rt, a: Value, b: Value) -> u64 {
+    crate::to_abi(int_add_sub_fallback::<SUB>(rt, a, b))
+}
+
+#[inline(always)]
+fn int_bitwise_exact<const OP: u8>(rt: &mut Rt, a: Value, b: Value) -> PyResult<Value> {
+    let (mut low_a, mut low_b) = ([0; 2], [0; 2]);
+    let Some((neg_a, wa)) = int::exact_limbs(&a, &mut low_a) else {
+        return wide_binary::<false>(rt, int::Output::Python, const { binop_from_bitwise(OP) }, a, b);
+    };
+    let Some((neg_b, wb)) = int::exact_limbs(&b, &mut low_b) else {
+        return wide_binary::<false>(rt, int::Output::Python, const { binop_from_bitwise(OP) }, a, b);
+    };
+    let result = medium_bitwise_limbs::<false, OP>(rt, int::Output::Python, a, (neg_a, wa), b, (neg_b, wb));
+    black_box((a, b));
+    result
+}
+
+#[inline(never)]
+fn int_bitwise_fallback<const OP: u8>(rt: &mut Rt, a: Value, b: Value) -> PyResult<Value> {
+    if let Some(result) = medium_bitwise_op::<false, OP>(rt, int::Output::Python, a, b) {
+        return result;
+    }
+    wide_binary::<false>(rt, int::Output::Python, binop_from_bitwise(OP), a, b)
+}
+
+#[inline(never)]
+fn int_shift_fallback<const LEFT_SHIFT: bool>(rt: &mut Rt, a: Value, b: Value) -> PyResult<Value> {
+    if let Some(result) = medium_shift::<false, LEFT_SHIFT>(rt, int::Output::Python, a, b) {
+        return result;
+    }
+    wide_binary::<false>(
+        rt,
+        int::Output::Python,
+        if LEFT_SHIFT { BinOp::LShift } else { BinOp::RShift },
+        a,
+        b,
+    )
+}
+
+#[inline(never)]
+fn int_add_sub_fallback<const SUB: bool>(rt: &mut Rt, left: Value, right: Value) -> PyResult<Value> {
+    let out = int::Output::Python;
+    let (mut low_a, mut low_b) = ([0; 2], [0; 2]);
+    let Some((neg_a, a)) = int::limbs(&left, &mut low_a) else {
+        return wide_binary::<false>(rt, out, if SUB { BinOp::Sub } else { BinOp::Add }, left, right);
+    };
+    let Some((neg_b, b)) = int::limbs(&right, &mut low_b) else {
+        return wide_binary::<false>(rt, out, if SUB { BinOp::Sub } else { BinOp::Add }, left, right);
+    };
+    if SUB && left == right {
+        return out.word(rt, 0);
+    }
+    if b.is_empty() {
+        return out.convert(rt, left);
+    }
+    if a.is_empty() {
+        return if SUB {
+            unary_as(rt, out, UnaryOp::Neg, right)
+        } else {
+            out.convert(rt, right)
+        };
+    }
+    let neg_b = neg_b ^ SUB;
+    let ty = out.ty(rt);
+    let result = if let (Some(a4), Some(b4)) = (a.as_array::<4>(), b.as_array::<4>()) {
+        if neg_a == neg_b {
+            int::sum4::<false>(rt, ty, neg_a, a4, b4)
+        } else {
+            let (words, borrow) = int::magnitude::sub4(a4, b4);
+            let (words, negative) = if borrow {
+                (int::magnitude::sub4(b4, a4).0, neg_b)
+            } else {
+                (words, neg_a)
+            };
+            int::four_words::<false>(rt, ty, negative, words)
+        }
+    } else {
+        sum_words::<false>(rt, ty, neg_a, a, neg_b, b)
+    };
+    black_box((left, right));
+    result
 }
 
 /// Exact integer operation returning a boxed primitive, with division truncated toward
@@ -226,10 +1127,11 @@ fn medium_binary<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp,
         return Some(scale_words::<TRUNCATE>(rt, out, other, neg, words, scalar));
     }
     let (op, square) = match op {
-        BinOp::And => return medium_bitwise::<TRUNCATE>(rt, out, Bitwise::And, left, right),
-        BinOp::Or => return medium_bitwise::<TRUNCATE>(rt, out, Bitwise::Or, left, right),
-        BinOp::Xor => return medium_bitwise::<TRUNCATE>(rt, out, Bitwise::Xor, left, right),
-        BinOp::LShift | BinOp::RShift => return medium_shift::<TRUNCATE>(rt, out, op == BinOp::LShift, left, right),
+        BinOp::And => return medium_bitwise_op::<TRUNCATE, { Bitwise::And as u8 }>(rt, out, left, right),
+        BinOp::Or => return medium_bitwise_op::<TRUNCATE, { Bitwise::Or as u8 }>(rt, out, left, right),
+        BinOp::Xor => return medium_bitwise_op::<TRUNCATE, { Bitwise::Xor as u8 }>(rt, out, left, right),
+        BinOp::LShift => return medium_shift::<TRUNCATE, true>(rt, out, left, right),
+        BinOp::RShift => return medium_shift::<TRUNCATE, false>(rt, out, left, right),
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod => (op, false),
         BinOp::Pow if right == Value::int(2)? => (BinOp::Mul, true),
         _ => return None,
@@ -536,18 +1438,23 @@ fn magnitude_arithmetic<const TRUNCATE: bool>(
             if order(a, b).is_lt() {
                 return out.word(rt, -i128::from(!TRUNCATE && negative && !a.is_empty()));
             }
-            let capacity = a.len() - b.len() + 1 + usize::from(!TRUNCATE && negative);
+            let qlen = a.len() - b.len() + 1;
+            let capacity = qlen + usize::from(!TRUNCATE && negative);
             int::from_fill::<TRUNCATE>(rt, ty, negative, capacity, |dest| {
-                if quotient(a, b, dest) && !TRUNCATE && negative {
-                    for digit in &mut *dest {
-                        let carry;
+                if quotient(a, b, &mut dest[..qlen]) && !TRUNCATE && negative {
+                    let mut carry = true;
+                    for digit in &mut dest[..qlen] {
                         (*digit, carry) = digit.overflowing_add(1);
                         if !carry {
                             break;
                         }
                     }
+                    if carry {
+                        dest[qlen] = 1;
+                        return qlen + 1;
+                    }
                 }
-                dest.len()
+                qlen
             })
         }
         BinOp::Mod => match order(a, b) {
@@ -579,79 +1486,364 @@ fn magnitude_arithmetic<const TRUNCATE: bool>(
 fn sum_words<const JS: bool>(
     rt: &mut Rt, ty: crate::Gc<crate::Type>, neg_a: bool, a: &[u64], neg_b: bool, b: &[u64],
 ) -> PyResult<Value> {
-    use int::magnitude::{add, order, sub};
+    use int::magnitude::{add, add_capacity, order, sub};
     if neg_a == neg_b {
-        int::from_fill::<JS>(rt, ty, neg_a, a.len().max(b.len()) + 1, |dest| add(a, b, dest))
+        let cap = add_capacity(a, b);
+        let max_len = a.len().max(b.len());
+        if cap == max_len && (3..=int::MEDIUM_LIMBS).contains(&max_len) {
+            let (boxed, dest) = int::alloc_exact_magnitude::<JS>(rt, ty, neg_a, max_len)?;
+            let len = add(a, b, dest);
+            debug_assert_eq!(len, max_len);
+            return Ok(boxed);
+        }
+        int::from_fill::<JS>(rt, ty, neg_a, cap, |dest| add(a, b, dest))
     } else {
         let (big, small, neg) = if order(a, b).is_lt() { (b, a, neg_b) } else { (a, b, neg_a) };
         int::from_fill::<JS>(rt, ty, neg, big.len(), |dest| sub(big, small, dest))
     }
 }
 
-/// `&`, `|` or `^` of exact ints whose digits are inline, on their two's complements (as
-/// Python and JS define them for negative operands); `None` for wide operands.
-fn medium_bitwise<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: Bitwise, left: Value, right: Value) -> Option<PyResult<Value>> {
+/// `&`, `|` or `^` of exact ints whose digits are inline, specialized on `OP` at compile
+/// time; `None` for wide operands.
+#[inline(always)]
+fn medium_bitwise_op<const TRUNCATE: bool, const OP: u8>(
+    rt: &mut Rt, out: int::Output, left: Value, right: Value,
+) -> Option<PyResult<Value>> {
     let (mut low_a, mut low_b) = ([0; 2], [0; 2]);
     let (neg_a, a) = int::limbs(&left, &mut low_a)?;
     let (neg_b, b) = int::limbs(&right, &mut low_b)?;
-    // AND with a nonnegative machine word needs only the other operand's low word,
-    // even when that operand is negative (two's complement) or hundreds of bits long.
-    if op == Bitwise::And {
-        let masked = if !neg_b && b.len() <= 1 {
-            Some((a, neg_a, b))
-        } else if !neg_a && a.len() <= 1 {
-            Some((b, neg_b, a))
-        } else {
-            None
-        };
-        if let Some((words, negative, mask)) = masked {
-            let lo = words.first().copied().unwrap_or(0);
-            let lo = if negative { lo.wrapping_neg() } else { lo };
-            return Some(out.word(rt, i128::from(lo & mask.first().copied().unwrap_or(0))));
-        }
-    }
-    let capacity = a.len().max(b.len()) + 1;
-    let negative = op.negative(neg_a, neg_b);
-    let result = int::from_fill::<TRUNCATE>(rt, out.ty(rt), negative, capacity, |dest| {
-        int::magnitude::bitwise(op, (neg_a, a), (neg_b, b), dest)
-    });
+    let result = medium_bitwise_limbs::<TRUNCATE, OP>(rt, out, left, (neg_a, a), right, (neg_b, b));
     // `a` and `b` may borrow the operands' payloads, which only these values keep alive.
     black_box((left, right));
     Some(result)
 }
 
-/// `left << count` (`left_shift`) or the flooring `left >> count` of an exact int whose
+/// Bitwise kernel on unpacked inline magnitudes with exact-length pre-scans before
+/// allocation so sparse results skip oversized heap objects and trailing-zero trim loops.
+#[inline(always)]
+fn medium_bitwise_limbs<const TRUNCATE: bool, const OP: u8>(
+    rt: &mut Rt,
+    out: int::Output,
+    left: Value,
+    (neg_a, a): (bool, &[u64]),
+    right: Value,
+    (neg_b, b): (bool, &[u64]),
+) -> PyResult<Value> {
+    use int::magnitude::{
+        add_one, add_one_capacity, bitwise_and_neg_neg, bitwise_or_neg_neg, bitwise_or_pos_neg_n,
+        bitwise_xor_neg_neg, bitwise_xor_pos_neg, copy_words, sub_one,
+    };
+
+    match const { bitwise_from_u8(OP) } {
+        Bitwise::And => {
+            if left == right {
+                return out.convert(rt, left);
+            }
+            match (neg_a, neg_b) {
+                (false, false) => {
+                    let mut n = a.len().min(b.len());
+                    while n > 0 && (a[n - 1] & b[n - 1]) == 0 {
+                        n -= 1;
+                    }
+                    match n {
+                        0 => out.word(rt, 0),
+                        1 => out.word(rt, i128::from(a[0] & b[0])),
+                        2 => int::from_two_unsigned::<TRUNCATE>(rt, out, false, a[0] & b[0], a[1] & b[1]),
+                        _ => {
+                            let (boxed, dest) = int::alloc_exact_magnitude::<TRUNCATE>(rt, out.ty(rt), false, n)?;
+                            let (a, b) = (&a[..n], &b[..n]);
+                            for i in 0..n {
+                                dest[i] = a[i] & b[i];
+                            }
+                            Ok(boxed)
+                        }
+                    }
+                }
+                (false, true) | (true, false) => {
+                    let (pos_val, a, b) = if !neg_a { (left, a, b) } else { (right, b, a) };
+                    if a.is_empty() {
+                        return out.word(rt, 0);
+                    }
+                    if b == [1] {
+                        return out.convert(rt, pos_val);
+                    }
+                    let k = if b[0] != 0 {
+                        0
+                    } else {
+                        b.iter().position(|&w| w != 0).expect("nonzero negative")
+                    };
+                    let mut n = a.len();
+                    if k >= n {
+                        return out.word(rt, 0);
+                    }
+                    if n <= b.len() {
+                        while n > k + 1 && (a[n - 1] & !b[n - 1]) == 0 {
+                            n -= 1;
+                        }
+                        if n == k + 1 && (a[k] & !(b[k] - 1)) == 0 {
+                            return out.word(rt, 0);
+                        }
+                    }
+                    match n {
+                        1 => out.word(rt, i128::from(a[0] & !(b[0] - 1))),
+                        2 => {
+                            let lo = if k == 0 { a[0] & !(b[0] - 1) } else { 0 };
+                            let hi = if b.len() == 1 {
+                                a[1]
+                            } else if k == 0 {
+                                a[1] & !b[1]
+                            } else {
+                                a[1] & !(b[1] - 1)
+                            };
+                            int::from_two_unsigned::<TRUNCATE>(rt, out, false, lo, hi)
+                        }
+                        _ => {
+                            let (boxed, dest) = int::alloc_exact_magnitude::<TRUNCATE>(rt, out.ty(rt), false, n)?;
+                            if k > 0 {
+                                dest[..k].fill(0);
+                            }
+                            dest[k] = a[k] & !(b[k] - 1);
+                            let m = b.len().min(n);
+                            for i in k + 1..m {
+                                dest[i] = a[i] & !b[i];
+                            }
+                            if n > m {
+                                copy_words(&mut dest[m..n], &a[m..n]);
+                            }
+                            Ok(boxed)
+                        }
+                    }
+                }
+                (true, true) => {
+                    if a == [1] {
+                        return out.convert(rt, right);
+                    }
+                    if b == [1] {
+                        return out.convert(rt, left);
+                    }
+                    let capacity = a.len().max(b.len()) + 1;
+                    int::from_fill::<TRUNCATE>(rt, out.ty(rt), true, capacity, |dest| {
+                        bitwise_and_neg_neg(a, b, dest)
+                    })
+                }
+            }
+        }
+        Bitwise::Or => {
+            if left == right || b.is_empty() {
+                return out.convert(rt, left);
+            }
+            if a.is_empty() {
+                return out.convert(rt, right);
+            }
+            match (neg_a, neg_b) {
+                (false, false) => {
+                    let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+                    let (m, n) = (b.len(), a.len());
+                    if n >= 3 {
+                        let (boxed, dest) = int::alloc_exact_magnitude::<TRUNCATE>(rt, out.ty(rt), false, n)?;
+                        let (dest_lo, dest_hi) = dest.split_at_mut(m);
+                        let (a_lo, a_hi) = a.split_at(m);
+                        for i in 0..m {
+                            dest_lo[i] = a_lo[i] | b[i];
+                        }
+                        copy_words(dest_hi, a_hi);
+                        Ok(boxed)
+                    } else {
+                        let lo = a[0] | b[0];
+                        let hi = a.get(1).copied().unwrap_or(0) | b.get(1).copied().unwrap_or(0);
+                        if hi == 0 {
+                            out.word(rt, i128::from(lo))
+                        } else {
+                            int::from_two_unsigned::<TRUNCATE>(rt, out, false, lo, hi)
+                        }
+                    }
+                }
+                (false, true) | (true, false) => {
+                    let (a, b) = if !neg_a { (a, b) } else { (b, a) };
+                    if b == [1] {
+                        return out.word(rt, -1);
+                    }
+                    let k = if b[0] != 0 {
+                        0
+                    } else {
+                        b.iter().position(|&w| w != 0).expect("nonzero negative")
+                    };
+                    let mut n = b.len();
+                    while n > k + 1 && (b[n - 1] & !a.get(n - 1).copied().unwrap_or(0)) == 0 {
+                        n -= 1;
+                    }
+                    if n >= 3 && n > k + 1 {
+                        let (boxed, dest) = int::alloc_exact_magnitude::<TRUNCATE>(rt, out.ty(rt), true, n)?;
+                        bitwise_or_pos_neg_n(a, b, k, n, dest);
+                        Ok(boxed)
+                    } else {
+                        int::from_fill::<TRUNCATE>(rt, out.ty(rt), true, n, |dest| {
+                            bitwise_or_pos_neg_n(a, b, k, n, dest)
+                        })
+                    }
+                }
+                (true, true) => {
+                    if a == [1] || b == [1] {
+                        return out.word(rt, -1);
+                    }
+                    let capacity = a.len().min(b.len());
+                    int::from_fill::<TRUNCATE>(rt, out.ty(rt), true, capacity, |dest| {
+                        bitwise_or_neg_neg(a, b, dest)
+                    })
+                }
+            }
+        }
+        Bitwise::Xor => {
+            if left == right {
+                return out.word(rt, 0);
+            }
+            if b.is_empty() {
+                return out.convert(rt, left);
+            }
+            if a.is_empty() {
+                return out.convert(rt, right);
+            }
+            match (neg_a, neg_b) {
+                (false, false) => {
+                    if a.len() == b.len() {
+                        let mut n = a.len();
+                        while n > 0 && (a[n - 1] ^ b[n - 1]) == 0 {
+                            n -= 1;
+                        }
+                        match n {
+                            0 => out.word(rt, 0),
+                            1 => out.word(rt, i128::from(a[0] ^ b[0])),
+                            2 => int::from_two_unsigned::<TRUNCATE>(rt, out, false, a[0] ^ b[0], a[1] ^ b[1]),
+                            _ => {
+                                let (boxed, dest) = int::alloc_exact_magnitude::<TRUNCATE>(rt, out.ty(rt), false, n)?;
+                                let (a, b) = (&a[..n], &b[..n]);
+                                for i in 0..n {
+                                    dest[i] = a[i] ^ b[i];
+                                }
+                                Ok(boxed)
+                            }
+                        }
+                    } else {
+                        let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+                        let (m, n) = (b.len(), a.len());
+                        if n >= 3 {
+                            let (boxed, dest) = int::alloc_exact_magnitude::<TRUNCATE>(rt, out.ty(rt), false, n)?;
+                            let (dest_lo, dest_hi) = dest.split_at_mut(m);
+                            let (a_lo, a_hi) = a.split_at(m);
+                            for i in 0..m {
+                                dest_lo[i] = a_lo[i] ^ b[i];
+                            }
+                            copy_words(dest_hi, a_hi);
+                            Ok(boxed)
+                        } else {
+                            let lo = a[0] ^ b[0];
+                            let hi = a[1];
+                            int::from_two_unsigned::<TRUNCATE>(rt, out, false, lo, hi)
+                        }
+                    }
+                }
+                (false, true) | (true, false) => {
+                    let (a, b) = if !neg_a { (a, b) } else { (b, a) };
+                    if b == [1] {
+                        let cap = add_one_capacity(a);
+                        if cap == a.len() && (3..=int::MEDIUM_LIMBS).contains(&cap) {
+                            let (boxed, dest) = int::alloc_exact_magnitude::<TRUNCATE>(rt, out.ty(rt), true, cap)?;
+                            let len = add_one(a, dest);
+                            debug_assert_eq!(len, cap);
+                            return Ok(boxed);
+                        }
+                        return int::from_fill::<TRUNCATE>(rt, out.ty(rt), true, cap, |dest| add_one(a, dest));
+                    }
+                    let capacity = a.len().max(b.len()) + 1;
+                    int::from_fill::<TRUNCATE>(rt, out.ty(rt), true, capacity, |dest| {
+                        bitwise_xor_pos_neg(a, b, dest)
+                    })
+                }
+                (true, true) => {
+                    let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+                    if b == [1] && a.len() >= 3 && (a[0] != 0 || a[a.len() - 1] > 1) {
+                        let (boxed, dest) = int::alloc_exact_magnitude::<TRUNCATE>(rt, out.ty(rt), false, a.len())?;
+                        sub_one(a, dest);
+                        return Ok(boxed);
+                    }
+                    let capacity = a.len();
+                    int::from_fill::<TRUNCATE>(rt, out.ty(rt), false, capacity, |dest| {
+                        bitwise_xor_neg_neg(a, b, dest)
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// `left << count` (`LEFT_SHIFT`) or the flooring `left >> count` of an exact int whose
 /// digits are inline, by an immediate nonnegative `count`; `None` for any other count, a wide
 /// operand, or a result wider than the inline scratch (the general path decides those).
-fn medium_shift<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, left_shift: bool, left: Value, count: Value) -> Option<PyResult<Value>> {
+#[inline(always)]
+fn medium_shift<const TRUNCATE: bool, const LEFT_SHIFT: bool>(
+    rt: &mut Rt, out: int::Output, left: Value, count: Value,
+) -> Option<PyResult<Value>> {
     let count = usize::try_from(count.is_int_or_bool().then(|| count.as_int())?).ok()?;
     let mut low = [0; 2];
     let (negative, a) = int::limbs(&left, &mut low)?;
     let Some(&top) = a.last() else {
         return Some(out.word(rt, 0));
     };
-    let result = if left_shift {
-        let capacity = a.len().checked_add(count / 64 + 1).filter(|&n| n <= 2 * int::MEDIUM_LIMBS)?;
-        int::from_fill::<TRUNCATE>(rt, out.ty(rt), negative, capacity, |dest| int::magnitude::shift_left(a, count, dest))
+    if count == 0 {
+        return Some(out.convert(rt, left));
+    }
+    let result = if LEFT_SHIFT {
+        let bits = (count % 64) as u32;
+        let top_carry = usize::from(bits != 0 && top >> (64 - bits) != 0);
+        let capacity = a
+            .len()
+            .checked_add(count / 64 + top_carry)
+            .filter(|&n| n <= 2 * int::MEDIUM_LIMBS)?;
+        if (3..=int::MEDIUM_LIMBS).contains(&capacity) {
+            match int::alloc_exact_magnitude::<TRUNCATE>(rt, out.ty(rt), negative, capacity) {
+                Ok((boxed, dest)) => {
+                    let len = int::magnitude::shift_left(a, count, dest);
+                    debug_assert_eq!(len, capacity);
+                    Ok(boxed)
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            int::from_fill::<TRUNCATE>(rt, out.ty(rt), negative, capacity, |dest| {
+                int::magnitude::shift_left(a, count, dest)
+            })
+        }
     } else {
         if count >= 64 * (a.len() - 1) + top.bit_width() as usize {
             return Some(out.word(rt, -i128::from(negative)));
         }
         // Flooring a negative quotient adds one to its magnitude when a set bit was lost.
-        int::from_fill::<TRUNCATE>(rt, out.ty(rt), negative, a.len() - count / 64 + 1, |dest| {
-            let (len, lost) = int::magnitude::shift_right(a, count, dest);
-            if !(negative && lost) {
-                return len;
-            }
-            for digit in &mut dest[..=len] {
-                let carry;
-                (*digit, carry) = digit.overflowing_add(1);
-                if !carry {
-                    break;
+        let rlen = a.len() - count / 64;
+        int::from_fill::<TRUNCATE>(
+            rt,
+            out.ty(rt),
+            negative,
+            rlen + usize::from(negative),
+            |dest| {
+                let (len, lost) = int::magnitude::shift_right(a, count, dest);
+                if !(negative && lost) {
+                    return len;
                 }
-            }
-            len + 1
-        })
+                let mut carry = true;
+                for digit in &mut dest[..len] {
+                    (*digit, carry) = digit.overflowing_add(1);
+                    if !carry {
+                        break;
+                    }
+                }
+                if carry {
+                    dest[len] = 1;
+                    len + 1
+                } else {
+                    len
+                }
+            },
+        )
     };
     // `a` may borrow the operand's payload, which only `left` keeps alive.
     black_box(left);
@@ -897,6 +2089,31 @@ pub fn unary_as(rt: &mut Rt, out: int::Output, op: UnaryOp, a: Value) -> PyResul
         if let Some(value) = value {
             return out.word(rt, value);
         }
+    }
+    let mut low = [0; 2];
+    if let Some((negative, words)) = int::limbs(&a, &mut low) {
+        let result = match op {
+            UnaryOp::Neg => out.fill(rt, !negative, words.len(), |dest| {
+                dest[..words.len()].copy_from_slice(words);
+                words.len()
+            }),
+            UnaryOp::Abs if negative => out.fill(rt, false, words.len(), |dest| {
+                dest[..words.len()].copy_from_slice(words);
+                words.len()
+            }),
+            UnaryOp::Abs => out.convert(rt, a),
+            UnaryOp::Invert => {
+                if negative {
+                    out.fill(rt, false, words.len(), |dest| int::magnitude::sub_one(words, dest))
+                } else {
+                    let capacity = int::magnitude::add_one_capacity(words);
+                    out.fill(rt, true, capacity, |dest| int::magnitude::add_one(words, dest))
+                }
+            }
+            UnaryOp::Pos => unreachable!("handled above"),
+        };
+        black_box(a);
+        return result;
     }
     int::with_big(a, |x| match op {
         UnaryOp::Neg => out.big(rt, -x),
