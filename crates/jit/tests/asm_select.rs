@@ -212,6 +212,7 @@ impl Machine {
                 snapshots: assembled.snapshots,
                 roots: assembled.roots,
                 samples: Box::default(),
+                fused: Box::default(),
             })
         })?;
         self.assembled = assembled_ir;

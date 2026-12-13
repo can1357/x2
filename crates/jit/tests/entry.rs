@@ -240,6 +240,7 @@ impl Fixture {
                     snapshots: snapshots.clone(),
                     roots: Vec::new(),
                     samples: Box::default(),
+                    fused: Box::default(),
                 })
             })
             .unwrap_or_else(|abort| panic!("install: {}", abort.0))
@@ -299,6 +300,7 @@ impl Fixture {
                     snapshots: snapshots.clone(),
                     roots: Vec::new(),
                     samples: Box::default(),
+                    fused: Box::default(),
                 })
             })
             .unwrap_or_else(|abort| panic!("install: {}", abort.0))
