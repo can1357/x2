@@ -222,12 +222,22 @@ impl Compiler {
             _ => None,
         };
         let target = target.or(gen_call);
-        // A side trace of an exit inside inlined generator bodies is entered after the full
-        // restore, with everything in memory: its head stores nothing. A seeded one (§11 step
-        // C) is linked to the exit: its head writes the generator images too.
+        let parent_trace = start.parent.and_then(|parent| engine.trace(parent.trace));
+        let parent_plain_loop_tail = start.parent.is_some_and(|parent| {
+            parent_trace
+                .as_ref()
+                .is_some_and(|trace| trace.is_plain_loop_tail(parent.exit))
+        });
+        // A side trace of an exit inside inlined generator bodies, or of a plain-loop
+        // root's tail, is entered after the full restore (fast exit block), with everything
+        // in memory: its head stores nothing. A seeded generator side (§11 step C) is linked
+        // to the exit: its head writes the generator images too.
         let head_parent = parent_exit
             .as_ref()
-            .filter(|snapshot| snapshot.generators.is_empty() || start.seed_generators)
+            .filter(|snapshot| {
+                !parent_plain_loop_tail
+                    && (snapshot.generators.is_empty() || start.seed_generators)
+            })
             .zip(start.parent);
         // An inheriting side trace loads the inherit slots its parent's head writes.
         if ir.inherits && head_parent.is_none() {
@@ -240,7 +250,6 @@ impl Compiler {
         // reach it (jit.md §14 "Room").
         let linked = target_room.unwrap_or((0, 0));
         let need = (max_top.max(linked.0), max_frames.max(linked.1));
-        let parent_trace = start.parent.and_then(|parent| engine.trace(parent.trace));
         // (A side trace entered after its parent exit's full restore, without a head, checks
         // it at its start too: a failure leaves through its own first exit.)
         let mut room_check = parent_trace
@@ -409,6 +418,7 @@ impl Compiler {
                             trace_id,
                             code: start.code,
                             tail_code,
+                            root: false,
                             title: &title,
                         },
                     )?;
@@ -438,6 +448,7 @@ impl Compiler {
                         trace_id,
                         code: start.code,
                         tail_code,
+                        root: true,
                         title: &title,
                     },
                 )?;
@@ -556,6 +567,12 @@ impl Compiler {
             }
             // Links into the retired roots of this anchor continue here.
             engine.adopt_links(&trace);
+            // If this looping root unrolled an already-installed inner loop whose side trace
+            // bypassed this outer anchor and looped back into the inner root, unlink that
+            // stale side so execution transitions into this enclosing loop.
+            if !replacement && start.parent.is_none() && start.kind == AnchorKind::Loop && loops {
+                engine.unlink_bypassing_sides(&trace);
+            }
         }
         Ok(id)
     }
@@ -878,6 +895,7 @@ struct Identity<'a> {
     trace_id: u32,
     code: Gc<Code>,
     tail_code: Option<Gc<Code>>,
+    root: bool,
     title: &'a dyn Fn(u32) -> String,
 }
 
@@ -903,6 +921,7 @@ fn assemble(
         trace_id,
         code,
         tail_code,
+        root,
         title,
     }: Identity<'_>,
 ) -> Result<(Placed, Option<usize>, Option<Listing>, CodeLayout), Abort> {
@@ -946,8 +965,21 @@ fn assemble(
                             .first()
                             .map_or(snapshot.pc, |generator| generator.resume);
                         // A tail that returns to different code cannot be at this anchor.
-                        // An `own_tail` has made progress by running the entire trace.
-                        let tail = (own_tail || tail_addr.is_some())
+                        // An `own_tail` or a plain-loop root's tail has made progress by
+                        // running the entire trace; the latter's fast exit checks polls
+                        // before jumping into a side trace grown at its tail.
+                        let plain_loop_tail = root
+                            && assembled.loop_start.is_none()
+                            && input.link.is_none()
+                            && input.uprec.is_none()
+                            && input.downrec.is_none()
+                            && !input.job_end
+                            && kind == AnchorKind::Loop
+                            && !own_tail
+                            && snapshot.sunk.is_empty()
+                            && snapshot.frames.is_empty()
+                            && snapshot.generators.is_empty();
+                        let tail = (own_tail || plain_loop_tail || tail_addr.is_some())
                             && exitno + 1 == assembled.snapshots.len();
                         tail || !(snapshot.frames.is_empty() && resume == anchor
                             || kind == AnchorKind::Entry && exitno == 0)

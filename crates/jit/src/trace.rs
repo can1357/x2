@@ -854,6 +854,17 @@ impl Trace {
         self.fast_slots.get()?.get(exitno as usize).filter(|slot| slot.tail.get() != 0)
     }
 
+    /// Whether `exitno` is the tail of a root loop trace compiled without `LOOP` (and not
+    /// `own_tail`): its side trace runs after its fast exit block restores the frame and
+    /// checks polls, so the side trace has no head and links through `link_fast_tail`.
+    pub(crate) fn is_plain_loop_tail(&self, exitno: u32) -> bool {
+        self.parent.is_none()
+            && self.kind == AnchorKind::Loop
+            && !self.own_tail.get()
+            && self.tail_code.get().is_none()
+            && self.tail.get() == Some(exitno)
+    }
+
     /// Whether exit `exitno` resumes at a `RETURN` or `RETURN_NONE` of the trace's code, with
     /// no inlined frames.
     pub(crate) fn resumes_at_return(&self, exitno: u32) -> bool {
