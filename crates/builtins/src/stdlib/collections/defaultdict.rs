@@ -104,23 +104,32 @@ fn trace_missing(
     Some(construct(rt, class, &[]).and_then(|value| dict::setdefault(rt, storage, key, value)))
 }
 
+#[inline(always)]
+fn has_int_factory(rt: &Rt, dict: Gc<dict::Dict>) -> bool {
+    // SAFETY: a defaultdict instance exists only after bootstrap installed every builtin type.
+    let int_type = unsafe { rt.ty_unchecked(BuiltinType::Int) }.value(rt);
+    dict.fields().get(FACTORY) == int_type
+}
+
 fn accepts_increment(rt: &Rt, this: Value) -> bool {
-    field(rt, this, FACTORY) == rt.ty(BuiltinType::Int).value(rt)
+    Gc::<dict::Dict>::downcast(this).is_some_and(|dict| has_int_factory(rt, dict))
 }
 
 fn trace_increment(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
     let &[key] = args else { return None };
-    if !names.is_none() || !accepts_increment(rt, this) {
+    let dict = Gc::<dict::Dict>::downcast(this)?;
+    if !names.is_none() || !has_int_factory(rt, dict) {
         return None;
     }
-    dict::increment_counter(rt, Gc::<dict::Dict>::downcast(this)?, key)
+    dict::increment_counter(rt, dict, key)
 }
 fn trace_insert_one(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
     let &[key] = args else { return None };
-    if !names.is_none() || !accepts_increment(rt, this) {
+    let dict = Gc::<dict::Dict>::downcast(this)?;
+    if !names.is_none() || !has_int_factory(rt, dict) {
         return None;
     }
-    dict::insert_counter_one(rt, Gc::<dict::Dict>::downcast(this)?, key)
+    dict::insert_counter_one(rt, dict, key)
 }
 /// The factory's direct constructor when it is a class the interpreter's `CALL_BUILTIN_TYPE`
 /// step constructs without the generic call protocol (`typeops::direct_construct`).

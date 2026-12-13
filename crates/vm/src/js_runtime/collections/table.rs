@@ -40,7 +40,10 @@ use super::super::{bigint, ops_helpers, symbols};
 /// An index slot holding no entry.
 pub(super) const EMPTY: u32 = u32::MAX;
 pub(super) const HASH_MULTIPLIER: i64 = 0x9e37_79b9_7f4a_7c15_u64 as i64;
-pub(super) const HASH_SHIFT: i64 = 29;
+/// Right shift folding high product bits into the low index bits. 43 brings the active
+/// exponent/mantissa bits of IEEE-754 floats (whose low 40+ bits are often zero) and aligned
+/// heap pointers down to bit 0 while keeping 21 folded bits for large power-of-two tables.
+pub(super) const HASH_SHIFT: i64 = 43;
 /// XORed into a `BigInt` key's unmixed hash: small n and n BigInt are never the same key,
 /// so their hashes stay apart even when their integer payloads coincide.
 pub(super) const BIGINT_HASH_DOMAIN: u64 = Value::TAGGED_MIN;
@@ -211,13 +214,14 @@ fn same_leaf_key(stored: Value, query: Value) -> Option<bool> {
     Some(int::js_object(query).is_some() && same_key(stored, query))
 }
 
-/// SameValueZero on normalized keys.
-fn same_key(a: Value, b: Value) -> bool {
-    if a.to_bits() == b.to_bits() {
-        return true;
-    }
+/// SameValueZero on distinct normalized heap keys whose hashes already matched.
+fn same_heap_key(a: Value, b: Value) -> bool {
     if let (Some(x), Some(y)) = (Gc::<Str>::exact(a), Gc::<Str>::exact(b)) {
-        return string::eq(x, y);
+        return match (string::narrow_units(&x), string::narrow_units(&y)) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => string::eq(x, y),
+            _ => false,
+        };
     }
     let (Some(x), Some(y)) = (int::js_object(a), int::js_object(b)) else {
         return false;
@@ -231,6 +235,12 @@ fn same_key(a: Value, b: Value) -> bool {
         },
         _ => false,
     }
+}
+
+/// SameValueZero on normalized keys.
+#[inline]
+fn same_key(a: Value, b: Value) -> bool {
+    a.to_bits() == b.to_bits() || (b.is_heap() && same_heap_key(a, b))
 }
 
 struct Entry {
@@ -843,7 +853,11 @@ impl Table {
                 return Err(slot);
             }
             let entry = unsafe { entries.get_unchecked(pos as usize) };
-            if entry.hash == key.hash && same_key(entry.key, key.value) {
+            if entry.key.to_bits() == key.value.to_bits()
+                || (entry.hash == key.hash
+                    && key.value.is_heap()
+                    && same_heap_key(entry.key, key.value))
+            {
                 self.remember(rt, key.value, slot, pos);
                 return Ok((slot, pos as usize, entry));
             }
@@ -1300,21 +1314,27 @@ impl Table {
     /// its home without passing an empty bucket, and every bucket from the removed key's home
     /// to the returned one, which is left empty, stays occupied: it ends that key's probe.
     fn unindex(slots: &mut [u32], entries: &[Entry], mut gap: usize) -> usize {
+        debug_assert!(slots.len().is_power_of_two() && gap < slots.len());
         let mask = slots.len() - 1;
         let mut slot = gap;
         loop {
             slot = (slot + 1) & mask;
-            let pos = slots[slot];
+            // SAFETY: `mask` is `slots.len() - 1` for a power-of-two `slots`; every
+            // non-EMPTY slot names a live entry in `entries`.
+            let pos = unsafe { *slots.get_unchecked(slot) };
             if pos == EMPTY {
                 break;
             }
-            let home = home(entries[pos as usize].hash, mask);
+            // SAFETY: every non-EMPTY slot names a live entry in `entries`.
+            let home = home(unsafe { entries.get_unchecked(pos as usize) }.hash, mask);
             if slot.wrapping_sub(home) & mask >= slot.wrapping_sub(gap) & mask {
-                slots[gap] = pos;
+                // SAFETY: `gap` is masked below `slots.len()`.
+                unsafe { *slots.get_unchecked_mut(gap) = pos };
                 gap = slot;
             }
         }
-        slots[gap] = EMPTY;
+        // SAFETY: `gap` is masked below `slots.len()`.
+        unsafe { *slots.get_unchecked_mut(gap) = EMPTY };
         gap
     }
 
@@ -1480,12 +1500,17 @@ impl Table {
         let mask = size - 1;
         // A compaction keeps the size, and with it the allocation.
         slots.refill(EMPTY, size);
+        debug_assert_eq!(slots.len(), size);
         for (pos, entry) in entries.iter().enumerate().filter(|(_, entry)| entry.is_live()) {
             let mut slot = home(entry.hash, mask);
-            while slots[slot] != EMPTY {
-                slot = (slot + 1) & mask;
+            // SAFETY: `mask` is `size - 1` (power of two) and `slots.len() == size`; at
+            // least three quarters of the slots are EMPTY, so the loop terminates.
+            unsafe {
+                while *slots.get_unchecked(slot) != EMPTY {
+                    slot = (slot + 1) & mask;
+                }
+                *slots.get_unchecked_mut(slot) = pos as u32;
             }
-            slots[slot] = pos as u32;
         }
     }
 }

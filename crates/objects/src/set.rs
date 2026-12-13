@@ -372,16 +372,62 @@ pub const FILLED_FACTOR: usize = 5;
 /// The capacity's factor in the growth test.
 pub const CAP_FACTOR: usize = 3;
 
-/// Rebuilds a small table in place once deleted slots exceed an eighth of it. Add/remove
-/// churn (backtracking search) otherwise leaves dummies that every miss walks past until
-/// the next resize; with this, lookups stay near one probe. Allocates nothing and runs no
-/// Python (hashes are stored).
+/// Rebuilds a table in place once deleted slots dominate it: above an eighth of capacity for
+/// small tables (through a stack copy, zero allocation) and at least half of capacity for
+/// larger tables. Add/remove churn otherwise leaves dummies that every miss walks past until
+/// the next resize; with this, lookups stay near one probe without running Python or
+/// allocating on the GC heap (hashes are stored).
 #[inline]
 fn compact(rt: &Rt, set: SetRef) {
     let table = set.table();
     let cap = table.cap.get();
-    if cap <= COMPACT_MAX && (table.filled.get() - table.used.get()) * COMPACT_FACTOR > cap {
-        rebuild_in_place(rt, set);
+    let dummies = table.filled.get() - table.used.get();
+    if cap <= COMPACT_MAX {
+        if dummies * COMPACT_FACTOR > cap {
+            rebuild_in_place(rt, set);
+        }
+    } else if dummies * 2 >= cap {
+        rebuild_in_place_large(rt, set);
+    }
+}
+
+/// [`compact`]'s rebuild of a table larger than [`COMPACT_MAX`] buckets whose dummies fill
+/// at least half of the table.
+#[cold]
+#[inline(never)]
+fn rebuild_in_place_large(rt: &Rt, set: SetRef) {
+    let table = set.table();
+    let cap = table.cap.get();
+    let used = table.used.get();
+    let mut live = Vec::<Entry>::new();
+    if live.try_reserve_exact(used).is_err() {
+        return;
+    }
+    let empty = Entry {
+        hash: 0,
+        key: Value::UNBOUND,
+    };
+    let mut has_heap_keys = false;
+    let entries = table.entries.get();
+    for index in 0..cap {
+        // SAFETY: `index < cap` lies within the initialized bucket array.
+        let entry = unsafe { entries.add(index).read() };
+        if !entry.key.is_unbound() && !entry.key.is_missing() {
+            live.push(entry);
+            has_heap_keys |= entry.key.is_heap();
+        }
+        // SAFETY: `index < cap`; no GC allocation or safepoint runs before `live` is placed back.
+        unsafe { entries.add(index).write(empty) };
+    }
+    let count = live.len();
+    for entry in live {
+        // SAFETY: `entries` now has `cap` empty buckets for at most `cap - 1` entries.
+        unsafe { place(entries, cap, entry) };
+    }
+    table.filled.set(count);
+    if has_heap_keys {
+        // A live key may no longer occupy the card its insertion dirtied.
+        set.barrier(rt);
     }
 }
 
@@ -441,13 +487,16 @@ fn add_hash(rt: &mut Rt, set: SetRef, key: Value, hash: i64) -> PyResult<()> {
 #[inline(always)]
 fn locate_fast(_rt: &Rt, set: SetRef, key: Value, hash: i64) -> Option<Location> {
     let table = set.table();
-    if table.cap.get() == 0 {
+    let cap = table.cap.get();
+    if cap == 0 {
         return Some(Location::Empty);
     }
-    let mut probe = Probe::new(hash, table.cap.get());
+    let entries = table.entries.get();
+    let mut probe = Probe::new(hash, cap);
     let mut vacant = None;
     loop {
-        let entry = table.entry(probe.slot);
+        // SAFETY: `probe.slot < cap` within this unchanged table's initialized buckets.
+        let entry = unsafe { entries.add(probe.slot).read() };
         if entry.key.is_unbound() {
             return Some(Location::Vacant(vacant.unwrap_or(probe.slot)));
         }
@@ -799,12 +848,15 @@ fn contains(rt: &mut Rt, set: SetRef, key: Value) -> PyResult<bool> {
 fn contains_fast(rt: &Rt, set: SetRef, key: Value) -> Option<bool> {
     let hash = dict::fast_key_hash(rt, key)?;
     let table = set.table();
-    if table.cap.get() == 0 {
+    let cap = table.cap.get();
+    if cap == 0 {
         return Some(false);
     }
-    let mut probe = Probe::new(hash, table.cap.get());
+    let entries = table.entries.get();
+    let mut probe = Probe::new(hash, cap);
     loop {
-        let entry = table.entry(probe.slot);
+        // SAFETY: `probe.slot < cap` within this unchanged table's initialized buckets.
+        let entry = unsafe { entries.add(probe.slot).read() };
         if entry.key.is_unbound() {
             return Some(false);
         }
@@ -1033,9 +1085,12 @@ fn contains_int(table: &Table, key: Value) -> Option<bool> {
 /// The whole probe sequence of [`contains_int`] (`table` allocated, `hash` the key's).
 #[inline(never)]
 fn contains_int_probe(table: &Table, key: Value, hash: i64) -> Option<bool> {
-    let mut probe = Probe::new(hash, table.cap.get());
+    let cap = table.cap.get();
+    let entries = table.entries.get();
+    let mut probe = Probe::new(hash, cap);
     loop {
-        let entry = table.entry(probe.slot);
+        // SAFETY: `probe.slot < cap` within this unchanged table's initialized buckets.
+        let entry = unsafe { entries.add(probe.slot).read() };
         if entry.key == key {
             return Some(true);
         }

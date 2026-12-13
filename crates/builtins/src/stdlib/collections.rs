@@ -170,6 +170,10 @@ fn count_elements(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if let Some(mapping) = Gc::<dict::Dict>::downcast(mapping).filter(|_| native_get && native_set)
     {
         while let Some(key) = container::next(rt, iterator)? {
+            if let Some(done) = dict::increment_counter(rt, mapping, key) {
+                done?;
+                continue;
+            }
             let hash = objects::hashing::hash(rt, key)?;
             let count = match dict::lookup_known_hash(rt, mapping, key, hash)? {
                 None => one,

@@ -1,24 +1,34 @@
 use super::{DUMMY, EMPTY, Probe, TableView};
 use crate::Rt;
 
-/// One bucket of an index table of a given width; its maximum value is the EMPTY sentinel.
-pub(super) trait Unit: Copy + Eq {
+/// One bucket of an index table of a given width; its top two values are the EMPTY and DUMMY sentinels.
+pub(super) trait Unit: Copy + Eq + Ord {
     /// The EMPTY bucket.
     const EMPTY: Self;
+    /// The DUMMY (tombstone) bucket.
+    const DUMMY: Self;
     /// An entry index known to be below the DUMMY sentinel.
     fn of(index: usize) -> Self;
+    /// Widens a live entry index (below `DUMMY`) to `usize`.
+    fn to_usize(self) -> usize;
 }
 
 macro_rules! units {
     ($($unit:ty),*) => {$(
         impl Unit for $unit {
             const EMPTY: Self = <$unit>::MAX;
+            const DUMMY: Self = <$unit>::MAX - 1;
 
             /// Truncating is exact: a table of this width holds fewer entries than its
             /// sentinels.
             #[inline(always)]
             fn of(index: usize) -> Self {
                 index as Self
+            }
+
+            #[inline(always)]
+            fn to_usize(self) -> usize {
+                self as usize
             }
         }
     )*};
@@ -113,6 +123,36 @@ const fn maximum(width: usize) -> u64 {
         2 => u16::MAX as u64,
         4 => u32::MAX as u64,
         _ => u64::MAX,
+    }
+}
+
+/// Reads one bucket of known unit width `U` without width dispatch or sentinel biasing.
+///
+/// # Safety
+/// `indices` covers `slot` at width `size_of::<U>()`.
+#[inline(always)]
+pub(super) unsafe fn load_unit<U: Unit>(indices: *const u8, slot: usize) -> U {
+    // SAFETY: forwarded buffer bounds; compact buckets need not be aligned.
+    unsafe { indices.cast::<U>().add(slot).read_unaligned() }
+}
+
+/// Encodes one bucket index using `slots` directly, avoiding a `slot * width` multiply.
+///
+/// # Safety
+/// `indices` exclusively owns `slot` within a `slots`-bucket table.
+#[inline(always)]
+pub(super) unsafe fn store_for_slots(indices: *mut u8, slots: usize, slot: usize, index: usize) {
+    // SAFETY: forwarded buffer bounds; `slots` determines the exact bucket width.
+    unsafe {
+        if slots <= 256 {
+            indices.add(slot).write(index as u8);
+        } else if slots <= 65_536 {
+            indices.cast::<u16>().add(slot).write_unaligned(index as u16);
+        } else if slots as u64 <= 1_u64 << 32 {
+            indices.cast::<u32>().add(slot).write_unaligned(index as u32);
+        } else {
+            indices.cast::<u64>().add(slot).write_unaligned(index as u64);
+        }
     }
 }
 

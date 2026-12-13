@@ -1160,3 +1160,72 @@ fn plain_int_stores_and_counters_match_the_general_table() {
         assert_eq!(lookup(rt, dict, i(-6)).unwrap(), Some(roots[1]));
     });
 }
+
+/// String keys stored and counted through the plain string-only path (`store_string`,
+/// `increment_counter`, `insert_counter_one`) preserve fresh non-identical equal keys,
+/// deletions, growth across index widths, wide Unicode keys, version invalidation, and
+/// non-int/overflow refusals.
+#[test]
+fn plain_str_stores_and_counters_match_the_general_table() {
+    use super::{increment_counter, insert_counter_one, len, set_fast};
+    let mut runtime = TestRuntime::new();
+    abi::rooted(&mut *runtime.rt, 4, |rt, roots| {
+        roots.set(0, new(rt).unwrap());
+        let dict = Gc::<Dict>::exact(roots[0]).unwrap();
+        // Grow past the 1-byte index boundary (256 buckets -> 512 buckets, u16 index).
+        for n in 0..300 {
+            let label = format!("kmer_{n:04}_tail");
+            roots.set(1, string::from_str(rt, &label).unwrap());
+            assert_eq!(insert_counter_one(rt, dict, roots[1]).unwrap().unwrap(), i(1));
+        }
+        assert_eq!(len(dict), 300);
+        // Distinct equal strings hit existing entries without duplicating keys.
+        for n in (0..300).step_by(3) {
+            let label = format!("kmer_{n:04}_tail");
+            roots.set(1, string::from_str(rt, &label).unwrap());
+            assert_eq!(insert_counter_one(rt, dict, roots[1]).unwrap().unwrap(), Value::UNBOUND);
+            assert_eq!(increment_counter(rt, dict, roots[1]).unwrap().unwrap(), i(2));
+        }
+        // Delete a subset and re-count them with fresh equal strings.
+        for n in (0..300).step_by(5) {
+            let label = format!("kmer_{n:04}_tail");
+            roots.set(1, string::from_str(rt, &label).unwrap());
+            delitem(rt, dict, roots[1]).unwrap();
+        }
+        for n in (0..300).step_by(5) {
+            let label = format!("kmer_{n:04}_tail");
+            roots.set(1, string::from_str(rt, &label).unwrap());
+            assert_eq!(increment_counter(rt, dict, roots[1]).unwrap().unwrap(), i(1));
+        }
+        assert_eq!(len(dict), 300);
+        // Wide Unicode (UCS-2 / UCS-4) strings work through both store and counter paths.
+        roots.set(1, string::from_str(rt, "αβγ_中文_🚀").unwrap());
+        roots.set(2, string::from_str(rt, "αβγ_中文_🚀").unwrap());
+        assert_eq!(increment_counter(rt, dict, roots[1]).unwrap().unwrap(), i(1));
+        assert_eq!(increment_counter(rt, dict, roots[2]).unwrap().unwrap(), i(2));
+        assert_eq!(lookup(rt, dict, roots[2]).unwrap(), Some(i(2)));
+        // Version invalidation on append.
+        let version = keys_version(rt, dict);
+        roots.set(1, string::from_str(rt, "brand_new_key").unwrap());
+        set_fast(rt, dict, roots[1], i(9)).unwrap().unwrap();
+        assert_eq!(dict.keys_version.get(), 0);
+        assert_ne!(keys_version(rt, dict), version);
+        // Refusal on bool/non-int/overflow without mutating the entry.
+        roots.set(1, string::from_str(rt, "bool_val").unwrap());
+        set_fast(rt, dict, roots[1], Value::TRUE).unwrap().unwrap();
+        assert!(increment_counter(rt, dict, roots[1]).is_none());
+        assert_eq!(lookup(rt, dict, roots[1]).unwrap(), Some(Value::TRUE));
+        let top = (1..63)
+            .rev()
+            .find_map(|bits| Value::int((1_i64 << bits) - 1))
+            .expect("an immediate range");
+        roots.set(1, string::from_str(rt, "max_val").unwrap());
+        setitem(rt, dict, roots[1], top).unwrap();
+        assert!(increment_counter(rt, dict, roots[1]).is_none());
+        assert_eq!(lookup(rt, dict, roots[1]).unwrap(), Some(top));
+        // Widening to a mixed table still counts strings and ints accurately.
+        set_fast(rt, dict, i(42), i(10)).unwrap().unwrap();
+        assert_eq!(increment_counter(rt, dict, i(42)).unwrap().unwrap(), i(11));
+        assert_eq!(increment_counter(rt, dict, roots[2]).unwrap().unwrap(), i(3));
+    });
+}

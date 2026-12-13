@@ -2260,6 +2260,27 @@ fn str_entry_hashed(dict: Gc<Dict>, key: Gc<Str>, hash: i64) -> Option<usize> {
     }
 }
 
+/// Dispatches a probe body on the compact index unit width for `slots`, hoisting width
+/// selection and sentinel decoding out of the probe loop.
+macro_rules! with_index_unit {
+    ($slots:expr, |$U:ident| $body:expr) => {{
+        let slots = $slots;
+        if slots <= 256 {
+            type $U = u8;
+            $body
+        } else if slots <= 65_536 {
+            type $U = u16;
+            $body
+        } else if slots as u64 <= 1_u64 << 32 {
+            type $U = u32;
+            $body
+        } else {
+            type $U = u64;
+            $body
+        }
+    }};
+}
+
 /// Probe a string without general hash/equality dispatch. The entry and the
 /// first reusable bucket both come from this walk. In lookup-only callers the
 /// vacant bucket is dead. In a mixed table this is only a spelling lookup;
@@ -2270,22 +2291,55 @@ fn locate_str(dict: Gc<Dict>, key: Gc<Str>, hash: i64) -> Location {
     if slots == 0 {
         return Location::Empty;
     }
-    let table = TableView::of(&dict);
+    let table = dict.key_metadata().expect("nonempty dict key table");
+    let indices = table.indices.get();
+    let entries = table.entries.get();
+    if !dict.general() {
+        with_index_unit!(slots, |U| locate_str_unit::<U, false>(indices, entries, slots, key, hash))
+    } else {
+        with_index_unit!(slots, |U| locate_str_unit::<U, true>(indices, entries, slots, key, hash))
+    }
+}
+
+#[inline(always)]
+fn locate_str_unit<U: index::Unit, const GENERAL: bool>(
+    indices: *const u8,
+    entries: *const Value,
+    slots: usize,
+    key: Gc<Str>,
+    hash: i64,
+) -> Location {
     let mut probe = Probe::new(hash, slots);
     let mut vacancy = None;
     loop {
-        let index = table.bucket(probe.slot);
-        if index == EMPTY {
+        // SAFETY: probes supply slots within this table's index allocation.
+        let raw = unsafe { index::load_unit::<U>(indices, probe.slot) };
+        if raw < U::DUMMY {
+            let index = raw.to_usize();
+            // SAFETY: `index` names an initialized live entry of this table.
+            let stored = unsafe {
+                if GENERAL {
+                    entries.add(index * 3 + 1).read()
+                } else {
+                    entries.add(index * 2).read()
+                }
+            };
+            let candidate = if GENERAL {
+                Gc::<Str>::downcast(stored)
+            } else {
+                Gc::<Str>::exact(stored)
+            };
+            if let Some(candidate) = candidate
+                && (candidate == key
+                    || (string::cached_hash(candidate).is_none_or(|cached| cached == hash)
+                        && eq_distinct_str(candidate, key)))
+            {
+                return Location::Found { slot: probe.slot, entry: index };
+            }
+        } else if raw == U::EMPTY {
             return Location::Vacant(vacancy.unwrap_or(probe.slot));
-        }
-        if index == DUMMY {
+        } else {
             vacancy.get_or_insert(probe.slot);
-        } else if let Some(candidate) = Gc::<Str>::downcast(table.key(index))
-            && (candidate == key
-                || (string::cached_hash(candidate).is_none_or(|cached| cached == hash)
-                    && string::eq(candidate, key)))
-        {
-            return Location::Found { slot: probe.slot, entry: index };
         }
         probe.advance();
     }
@@ -2761,7 +2815,21 @@ pub(crate) const fn is_fast_key(key: Value) -> bool {
     key.is_int_or_bool() || key.is_float() || key.is_str() || key.is_bigint()
 }
 
-/// Native equality against an [`is_fast_key`] key, or `None` if the full protocol is needed.
+/// Compares two distinct exact strings whose hashes already matched (or where the
+/// candidate's hash is uncached), avoiding `string::eq`'s redundant identity and hash checks.
+#[inline(always)]
+fn eq_distinct_str(candidate: Gc<Str>, key: Gc<Str>) -> bool {
+    if let Some(b) = key.narrow() {
+        return candidate.narrow().is_some_and(|a| {
+            // SAFETY: both slices are readable for their length.
+            a.len() == b.len() && unsafe { crate::layout::equal_bytes(a.as_ptr(), b.as_ptr(), a.len()) }
+        });
+    }
+    string::eq(candidate, key)
+}
+
+/// Native equality against an [`is_fast_key`] key whose hash already matched, or `None` if
+/// the full protocol is needed.
 #[inline]
 pub(crate) fn fast_key_eq(candidate: Value, key: Value) -> Option<bool> {
     if candidate.is_int_or_bool() {
@@ -2782,7 +2850,7 @@ pub(crate) fn fast_key_eq(candidate: Value, key: Value) -> Option<bool> {
         return Some(key.is_int_or_bool() && candidate.as_f64() == key.as_int() as f64);
     }
     if let Some(candidate) = Gc::<Str>::exact(candidate) {
-        return Some(Gc::<Str>::exact(key).is_some_and(|key| string::eq(candidate, key)));
+        return Some(Gc::<Str>::exact(key).is_some_and(|key| eq_distinct_str(candidate, key)));
     }
     if candidate.is_bigint() {
         if key.is_bigint() {
@@ -2817,12 +2885,19 @@ pub fn lookup_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>>
 /// outer `None` means the receiver has no shared layout.
 #[inline]
 pub fn shared_string_index(rt: &Rt, dict: Gc<Dict>, key: Gc<Str>) -> Option<Option<usize>> {
-    let mut shape = dict.shape.strings();
-    if shape == 0 {
-        let layout = plain_layout(dict);
-        if layout == 0 { return None; }
-        shape = DictShape::PLAIN_TABLE | u16::from(layout);
+    let bits = dict.shape.0.get();
+    if bits == 0 {
+        return None;
     }
+    let shape = if bits == DictShape::PLAIN_TABLE {
+        let layout = dict.watchers.get();
+        if layout == 0 {
+            return None;
+        }
+        DictShape::PLAIN_TABLE | u16::from(layout)
+    } else {
+        bits & !DictShape::SYMBOL_SUFFIX
+    };
     Some(literal::shape_index(rt, dict, shape, key))
 }
 
@@ -2848,22 +2923,54 @@ pub fn find_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
     if slots == 0 {
         return Some(None);
     }
-    let table = TableView::of(&dict);
+    let table = dict.key_metadata().expect("nonempty dict key table");
+    let indices = table.indices.get();
+    let entries = table.entries.get();
+    if dict.general() {
+        with_index_unit!(slots, |U| find_fast_unit::<U, true>(rt, indices, entries, slots, key, hash))
+    } else {
+        with_index_unit!(slots, |U| find_fast_unit::<U, false>(rt, indices, entries, slots, key, hash))
+    }
+}
+
+#[inline(always)]
+fn find_fast_unit<U: index::Unit, const GENERAL: bool>(
+    rt: &Rt,
+    indices: *const u8,
+    entries: *const Value,
+    slots: usize,
+    key: Value,
+    hash: i64,
+) -> Option<Option<usize>> {
     let mut probe = Probe::new(hash, slots);
     loop {
-        let index = table.bucket(probe.slot);
-        if index == EMPTY {
-            return Some(None);
-        }
-        if index != DUMMY {
-            // Identity first; the stored hash (read or, for a string table, cached in the
-            // key) only when identity fails.
-            let stored = table.key(index);
-            if stored == key
-                || (table.stored_hash(rt, index, stored) == hash && probe_key_eq(stored, key)?)
-            {
+        // SAFETY: probes supply slots within this table's index allocation.
+        let raw = unsafe { index::load_unit::<U>(indices, probe.slot) };
+        if raw < U::DUMMY {
+            let index = raw.to_usize();
+            // SAFETY: `index` names an initialized live entry of this table.
+            let (stored_hash, stored) = unsafe {
+                if GENERAL {
+                    let entry = entries.add(index * 3);
+                    (entry.cast::<i64>().read(), entry.add(1).read())
+                } else {
+                    let stored = entries.add(index * 2).read();
+                    (0, stored)
+                }
+            };
+            if stored == key {
                 return Some(Some(index));
             }
+            let cand_hash = if GENERAL {
+                stored_hash
+            } else {
+                string::hash(rt, Gc::<Str>::downcast(stored).expect("string-only table"))
+            };
+            if cand_hash == hash && probe_key_eq(stored, key)? {
+                return Some(Some(index));
+            }
+        } else if raw == U::EMPTY {
+            return Some(None);
         }
         probe.advance();
     }
@@ -2878,7 +2985,7 @@ pub fn find_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
 struct PlainTable<'a> {
     table: &'a Table,
     indices: *mut u8,
-    width: usize,
+    slots: usize,
     entries: *mut Value,
 }
 
@@ -2886,7 +2993,7 @@ impl<'a> PlainTable<'a> {
     /// `dict`'s table, when it is plain and allocated.
     #[inline(always)]
     fn of(dict: &'a Dict) -> Option<Self> {
-        if dict.mode.get() & !MODE_COLLISIONS != MODE_GENERAL || dict.shape.get() != 0 {
+        if dict.mode.get() & !MODE_COLLISIONS != MODE_GENERAL || dict.shape.0.get() != 0 {
             return None;
         }
         let table = dict.embedded();
@@ -2894,7 +3001,7 @@ impl<'a> PlainTable<'a> {
         (slots != 0).then(|| Self {
             table,
             indices: table.indices.get(),
-            width: index_width(slots),
+            slots,
             entries: table.entries.get(),
         })
     }
@@ -2903,25 +3010,30 @@ impl<'a> PlainTable<'a> {
     /// [`locate_fast`] finds them; `None` when a probed key needs the general equality.
     #[inline(always)]
     fn find(self, key: Value, hash: i64) -> Option<Result<usize, usize>> {
-        let mut probe = Probe::new(hash, self.table.slots.get());
+        with_index_unit!(self.slots, |U| self.find_unit::<U>(key, hash))
+    }
+
+    #[inline(always)]
+    fn find_unit<U: index::Unit>(self, key: Value, hash: i64) -> Option<Result<usize, usize>> {
+        let mut probe = Probe::new(hash, self.slots);
         let mut vacancy = None;
         loop {
             // SAFETY: probes supply slots within this table's index allocation.
-            match unsafe { index::load(self.indices, probe.slot, self.width) } {
-                EMPTY => return Some(Err(vacancy.unwrap_or(probe.slot))),
-                DUMMY => {
-                    vacancy.get_or_insert(probe.slot);
+            let raw = unsafe { index::load_unit::<U>(self.indices, probe.slot) };
+            if raw < U::DUMMY {
+                let index = raw.to_usize();
+                // SAFETY: a live general entry is its hash, key and value words.
+                let (stored_hash, stored) = unsafe {
+                    let entry = self.entries.add(index * 3);
+                    (entry.cast::<i64>().read(), entry.add(1).read())
+                };
+                if stored == key || (stored_hash == hash && probe_key_eq(stored, key)?) {
+                    return Some(Ok(index));
                 }
-                index => {
-                    // SAFETY: a live general entry is its hash, key and value words.
-                    let (stored_hash, stored) = unsafe {
-                        let entry = self.entries.add(index * 3);
-                        (entry.cast::<i64>().read(), entry.add(1).read())
-                    };
-                    if stored == key || (stored_hash == hash && probe_key_eq(stored, key)?) {
-                        return Some(Ok(index));
-                    }
-                }
+            } else if raw == U::EMPTY {
+                return Some(Err(vacancy.unwrap_or(probe.slot)));
+            } else {
+                vacancy.get_or_insert(probe.slot);
             }
             probe.advance();
         }
@@ -2942,7 +3054,7 @@ impl<'a> PlainTable<'a> {
         if usable == 0 {
             return false;
         }
-        let probe = Probe::new(entry.hash, table.slots.get());
+        let probe = Probe::new(entry.hash, self.slots);
         if probe.slot != slot {
             dict.mark_insert_path(probe, slot);
         }
@@ -2953,7 +3065,7 @@ impl<'a> PlainTable<'a> {
             words.cast::<i64>().write(entry.hash);
             words.add(1).write(entry.key);
             words.add(2).write(entry.value);
-            index::store(self.indices, slot, self.width, index);
+            index::store_for_slots(self.indices, self.slots, slot, index);
         }
         table.entries_len.set(index + 1);
         table.used.set(table.used.get() + 1);
@@ -2961,6 +3073,108 @@ impl<'a> PlainTable<'a> {
         if entry.key.is_heap() || entry.value.is_heap() {
             barrier_at(rt, dict, index);
         }
+        // `Dict::changed` of a plain table: no watcher, metadata or JIT mark to report to.
+        table.mutations.set(table.mutations.get().wrapping_add(1));
+        dict.keys_version.set(KEYS_UNVERSIONED);
+        true
+    }
+}
+
+/// An ordinary private table of exact-string entries, for the string-key stores of
+/// [`store_string`], [`increment_counter`] and [`insert_counter_one`]: no `MODE_GENERAL`,
+/// watcher, JIT mark, sealed template, JS metadata, inline or detached storage, and no
+/// literal shape. Every live entry is two words (`[key, value]`) whose key is an exact `Str`.
+#[derive(Clone, Copy)]
+struct PlainStrTable<'a> {
+    table: &'a Table,
+    indices: *mut u8,
+    slots: usize,
+    entries: *mut Value,
+}
+
+impl<'a> PlainStrTable<'a> {
+    /// `dict`'s table, when it is a plain allocated string-only table.
+    #[inline(always)]
+    fn of(dict: &'a Dict) -> Option<Self> {
+        if dict.mode.get() & !MODE_COLLISIONS != 0 || dict.shape.0.get() != 0 {
+            return None;
+        }
+        let table = dict.embedded();
+        let slots = table.slots.get();
+        (slots != 0).then(|| Self {
+            table,
+            indices: table.indices.get(),
+            slots,
+            entries: table.entries.get(),
+        })
+    }
+
+    /// The live entry of `text` (`Ok`), or the bucket an insertion takes (`Err`).
+    #[inline(always)]
+    fn find(self, key: Value, text: Gc<Str>, hash: i64) -> Result<usize, usize> {
+        with_index_unit!(self.slots, |U| self.find_unit::<U>(key, text, hash))
+    }
+
+    #[inline(always)]
+    fn find_unit<U: index::Unit>(self, key: Value, text: Gc<Str>, hash: i64) -> Result<usize, usize> {
+        let mut probe = Probe::new(hash, self.slots);
+        let mut vacancy = None;
+        loop {
+            // SAFETY: probes supply slots within this table's index allocation.
+            let raw = unsafe { index::load_unit::<U>(self.indices, probe.slot) };
+            if raw < U::DUMMY {
+                let index = raw.to_usize();
+                // SAFETY: a live string-only entry is its key and value words.
+                let stored = unsafe { self.entries.add(index * 2).read() };
+                if stored == key {
+                    return Ok(index);
+                }
+                if let Some(candidate) = Gc::<Str>::exact(stored)
+                    && string::cached_hash(candidate).is_none_or(|cached| cached == hash)
+                    && eq_distinct_str(candidate, text)
+                {
+                    return Ok(index);
+                }
+            } else if raw == U::EMPTY {
+                return Err(vacancy.unwrap_or(probe.slot));
+            } else {
+                vacancy.get_or_insert(probe.slot);
+            }
+            probe.advance();
+        }
+    }
+
+    /// The value word of live entry `index`.
+    #[inline(always)]
+    const fn value(self, index: usize) -> *mut Value {
+        self.entries.wrapping_add(index * 2 + 1)
+    }
+
+    /// Appends `key: value` at the vacant bucket `slot`, returning `false` when full.
+    #[inline(always)]
+    fn append(self, rt: &Rt, dict: Gc<Dict>, slot: usize, key: Value, value: Value, hash: i64) -> bool {
+        let table = self.table;
+        let usable = table.usable.get();
+        if usable == 0 {
+            return false;
+        }
+        let probe = Probe::new(hash, self.slots);
+        if probe.slot != slot {
+            dict.mark_insert_path(probe, slot);
+        }
+        let index = table.entries_len.get();
+        // SAFETY: an appended entry and `slot` lie within this exclusively owned table.
+        unsafe {
+            let words = self.entries.add(index * 2);
+            words.write(key);
+            words.add(1).write(value);
+            index::store_for_slots(self.indices, self.slots, slot, index);
+        }
+        table.entries_len.set(index + 1);
+        table.used.set(table.used.get() + 1);
+        table.usable.set(usable - 1);
+        // `key` is always a heap `Str`, so the appended entry always adds a heap edge.
+        barrier_at(rt, dict, index);
         // `Dict::changed` of a plain table: no watcher, metadata or JIT mark to report to.
         table.mutations.set(table.mutations.get().wrapping_add(1));
         dict.keys_version.set(KEYS_UNVERSIONED);
@@ -3299,6 +3513,29 @@ fn store_string<const JS: bool>(
     rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value,
 ) -> Option<PyResult<()>> {
     let text = Gc::<Str>::exact(key)?;
+    if let Some(plain) = PlainStrTable::of(&dict) {
+        let hash = string::hash(rt, text);
+        return Some(match plain.find(key, text, hash) {
+            Ok(index) => {
+                if !JS && crate::runtime::is_lazy_import(value) {
+                    set_entry_value(rt, dict, index, value);
+                } else {
+                    let slot = plain.value(index);
+                    // SAFETY: this initialized value slot belongs to the live entry.
+                    if unsafe { slot.read() } != value {
+                        // SAFETY: exclusively owned slot; no buffer reference escapes.
+                        unsafe { slot.write(value) };
+                        if value.is_heap() {
+                            barrier_at(rt, dict, index);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Err(slot) if plain.append(rt, dict, slot, key, value, hash) => Ok(()),
+            Err(slot) => insert_absent_slow(rt, dict, key, value, hash, false, Location::Vacant(slot)),
+        });
+    }
     let shape = dict.shape.strings();
     if shape != 0 {
         if let Some(index) = literal::shape_index(rt, dict, shape, text) {
@@ -3365,31 +3602,142 @@ fn setdefault_at(
 /// is not an immediate int or whose successor is not, or a dict whose changes report to a
 /// watcher, a sealed literal template, or a literal shape.
 pub fn increment_counter(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> Option<PyResult<Value>> {
-    let one = Value::int(1).expect("one fits");
-    if key.is_int_or_bool()
-        && let Some(plain) = PlainTable::of(&dict)
-    {
-        let hash = hashing::reserve(key.as_int());
-        return Some(match plain.find(key, hash)? {
-            Ok(index) => {
-                let at = plain.value(index);
-                // SAFETY: the value word of a live entry of this private table.
-                let count = unsafe { at.read() };
-                if !count.is_int() {
-                    return None;
-                }
-                let next = Value::int(count.as_int() + 1)?;
-                // SAFETY: as above; an immediate needs no barrier.
-                unsafe { at.write(next) };
-                Ok(next)
-            }
-            Err(slot) if plain.append(rt, dict, slot, Entry { hash, key, value: one }) => Ok(one),
-            Err(slot) => insert_absent(rt, dict, key, one, hash, Location::Vacant(slot)).map(|()| one),
-        });
+    let mode = dict.mode.get();
+    if dict.shape.0.get() == 0 {
+        if key.is_int_or_bool() && mode & !MODE_COLLISIONS == MODE_GENERAL {
+            return increment_counter_int(rt, dict, key);
+        }
+        if let Some(text) = Gc::<Str>::exact(key) && mode & !MODE_COLLISIONS == 0 {
+            return increment_counter_str(rt, dict, key, text);
+        }
     }
+    increment_counter_slow(rt, dict, key)
+}
+
+/// Fast counter step for an immediate int/bool key on a plain general table: kept separate
+/// from the string and slow paths so hot hits shrink-wrap with no callee-saved register spills.
+#[inline(never)]
+fn increment_counter_int(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> Option<PyResult<Value>> {
+    let table = dict.embedded();
+    let slots = table.slots.get();
+    if slots == 0 {
+        return increment_counter_slow(rt, dict, key);
+    }
+    let plain = PlainTable {
+        table,
+        indices: table.indices.get(),
+        slots,
+        entries: table.entries.get(),
+    };
+    let hash = hashing::reserve(key.as_int());
+    match plain.find(key, hash)? {
+        Ok(index) => {
+            let at = plain.value(index);
+            // SAFETY: the value word of a live entry of this private table.
+            let count = unsafe { at.read() };
+            if !count.is_int() {
+                return None;
+            }
+            let next = Value::int(count.as_int() + 1)?;
+            // SAFETY: as above; an immediate needs no barrier.
+            unsafe { at.write(next) };
+            Some(Ok(next))
+        }
+        Err(slot) => Some(increment_counter_int_miss(rt, dict, slot, hash, key)),
+    }
+}
+
+/// Fast counter step for an exact `Str` key on a plain string-only table.
+#[inline(never)]
+fn increment_counter_str(
+    rt: &mut Rt,
+    dict: Gc<Dict>,
+    key: Value,
+    text: Gc<Str>,
+) -> Option<PyResult<Value>> {
+    let table = dict.embedded();
+    let slots = table.slots.get();
+    if slots == 0 {
+        return increment_counter_slow(rt, dict, key);
+    }
+    let plain = PlainStrTable {
+        table,
+        indices: table.indices.get(),
+        slots,
+        entries: table.entries.get(),
+    };
+    let hash = string::hash(rt, text);
+    match plain.find(key, text, hash) {
+        Ok(index) => {
+            let at = plain.value(index);
+            // SAFETY: the value word of a live entry of this private table.
+            let count = unsafe { at.read() };
+            if !count.is_int() {
+                return None;
+            }
+            let next = Value::int(count.as_int() + 1)?;
+            // SAFETY: as above; an immediate needs no barrier.
+            unsafe { at.write(next) };
+            Some(Ok(next))
+        }
+        Err(slot) => Some(increment_counter_str_miss(rt, dict, slot, hash, key)),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn increment_counter_int_miss(
+    rt: &mut Rt,
+    dict: Gc<Dict>,
+    slot: usize,
+    hash: i64,
+    key: Value,
+) -> PyResult<Value> {
+    let one = Value::int(1).expect("one fits");
+    let table = dict.embedded();
+    let plain = PlainTable {
+        table,
+        indices: table.indices.get(),
+        slots: table.slots.get(),
+        entries: table.entries.get(),
+    };
+    if plain.append(rt, dict, slot, Entry { hash, key, value: one }) {
+        Ok(one)
+    } else {
+        insert_absent_slow(rt, dict, key, one, hash, true, Location::Vacant(slot)).map(|()| one)
+    }
+}
+
+#[inline(never)]
+fn increment_counter_str_miss(
+    rt: &mut Rt,
+    dict: Gc<Dict>,
+    slot: usize,
+    hash: i64,
+    key: Value,
+) -> PyResult<Value> {
+    let one = Value::int(1).expect("one fits");
+    let table = dict.embedded();
+    let plain = PlainStrTable {
+        table,
+        indices: table.indices.get(),
+        slots: table.slots.get(),
+        entries: table.entries.get(),
+    };
+    if plain.append(rt, dict, slot, key, one, hash) {
+        Ok(one)
+    } else {
+        insert_absent_slow(rt, dict, key, one, hash, false, Location::Vacant(slot)).map(|()| one)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn increment_counter_slow(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> Option<PyResult<Value>> {
     if dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 || dict.shape.get() != 0 {
         return None;
     }
+    let one = Value::int(1).expect("one fits");
     let hash = fast_key_hash(rt, key)?;
     Some(match locate_fast(rt, dict, key, hash)? {
         Location::Found { entry, .. } => {
@@ -3410,20 +3758,70 @@ pub fn increment_counter(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> Option<PyRe
 /// recorded a miss leaves before the subscription on a hit and can be recorded again with
 /// the hit inlined. `None` with nothing changed where [`increment_counter`] declines.
 pub fn insert_counter_one(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> Option<PyResult<Value>> {
-    let one = Value::int(1).expect("one fits");
-    if key.is_int_or_bool()
-        && let Some(plain) = PlainTable::of(&dict)
-    {
-        let hash = hashing::reserve(key.as_int());
-        return Some(match plain.find(key, hash)? {
-            Ok(_) => Ok(Value::UNBOUND),
-            Err(slot) if plain.append(rt, dict, slot, Entry { hash, key, value: one }) => Ok(one),
-            Err(slot) => insert_absent(rt, dict, key, one, hash, Location::Vacant(slot)).map(|()| one),
-        });
+    let mode = dict.mode.get();
+    if dict.shape.0.get() == 0 {
+        if key.is_int_or_bool() && mode & !MODE_COLLISIONS == MODE_GENERAL {
+            return insert_counter_one_int(rt, dict, key);
+        }
+        if let Some(text) = Gc::<Str>::exact(key) && mode & !MODE_COLLISIONS == 0 {
+            return insert_counter_one_str(rt, dict, key, text);
+        }
     }
+    insert_counter_one_slow(rt, dict, key)
+}
+
+#[inline(never)]
+fn insert_counter_one_int(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> Option<PyResult<Value>> {
+    let table = dict.embedded();
+    let slots = table.slots.get();
+    if slots == 0 {
+        return insert_counter_one_slow(rt, dict, key);
+    }
+    let plain = PlainTable {
+        table,
+        indices: table.indices.get(),
+        slots,
+        entries: table.entries.get(),
+    };
+    let hash = hashing::reserve(key.as_int());
+    match plain.find(key, hash)? {
+        Ok(_) => Some(Ok(Value::UNBOUND)),
+        Err(slot) => Some(increment_counter_int_miss(rt, dict, slot, hash, key)),
+    }
+}
+
+#[inline(never)]
+fn insert_counter_one_str(
+    rt: &mut Rt,
+    dict: Gc<Dict>,
+    key: Value,
+    text: Gc<Str>,
+) -> Option<PyResult<Value>> {
+    let table = dict.embedded();
+    let slots = table.slots.get();
+    if slots == 0 {
+        return insert_counter_one_slow(rt, dict, key);
+    }
+    let plain = PlainStrTable {
+        table,
+        indices: table.indices.get(),
+        slots,
+        entries: table.entries.get(),
+    };
+    let hash = string::hash(rt, text);
+    match plain.find(key, text, hash) {
+        Ok(_) => Some(Ok(Value::UNBOUND)),
+        Err(slot) => Some(increment_counter_str_miss(rt, dict, slot, hash, key)),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn insert_counter_one_slow(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> Option<PyResult<Value>> {
     if dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 || dict.shape.get() != 0 {
         return None;
     }
+    let one = Value::int(1).expect("one fits");
     let hash = fast_key_hash(rt, key)?;
     Some(match locate_fast(rt, dict, key, hash)? {
         Location::Found { .. } => Ok(Value::UNBOUND),
@@ -3473,24 +3871,57 @@ fn locate_fast(rt: &Rt, dict: Gc<Dict>, key: Value, hash: i64) -> Option<Locatio
     if slots == 0 {
         return Some(Location::Empty);
     }
-    let table = TableView::of(&dict);
+    let table = dict.key_metadata().expect("nonempty dict key table");
+    let indices = table.indices.get();
+    let entries = table.entries.get();
+    if dict.general() {
+        with_index_unit!(slots, |U| locate_fast_unit::<U, true>(rt, indices, entries, slots, key, hash))
+    } else {
+        with_index_unit!(slots, |U| locate_fast_unit::<U, false>(rt, indices, entries, slots, key, hash))
+    }
+}
+
+#[inline(always)]
+fn locate_fast_unit<U: index::Unit, const GENERAL: bool>(
+    rt: &Rt,
+    indices: *const u8,
+    entries: *const Value,
+    slots: usize,
+    key: Value,
+    hash: i64,
+) -> Option<Location> {
     let mut probe = Probe::new(hash, slots);
     let mut vacancy = None;
     loop {
         let slot = probe.slot;
-        match table.bucket(slot) {
-            EMPTY => return Some(Location::Vacant(vacancy.unwrap_or(slot))),
-            DUMMY => {
-                vacancy.get_or_insert(slot);
-            }
-            index => {
-                let stored = table.key(index);
-                if stored == key
-                    || (table.stored_hash(rt, index, stored) == hash && probe_key_eq(stored, key)?)
-                {
-                    return Some(Location::Found { slot, entry: index });
+        // SAFETY: probes supply slots within this table's index allocation.
+        let raw = unsafe { index::load_unit::<U>(indices, slot) };
+        if raw < U::DUMMY {
+            let index = raw.to_usize();
+            // SAFETY: `index` names an initialized live entry of this table.
+            let (stored_hash, stored) = unsafe {
+                if GENERAL {
+                    let entry = entries.add(index * 3);
+                    (entry.cast::<i64>().read(), entry.add(1).read())
+                } else {
+                    (0, entries.add(index * 2).read())
                 }
+            };
+            if stored == key {
+                return Some(Location::Found { slot, entry: index });
             }
+            let cand_hash = if GENERAL {
+                stored_hash
+            } else {
+                string::hash(rt, Gc::<Str>::downcast(stored).expect("string-only table"))
+            };
+            if cand_hash == hash && probe_key_eq(stored, key)? {
+                return Some(Location::Found { slot, entry: index });
+            }
+        } else if raw == U::EMPTY {
+            return Some(Location::Vacant(vacancy.unwrap_or(slot)));
+        } else {
+            vacancy.get_or_insert(slot);
         }
         probe.advance();
     }
