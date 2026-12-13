@@ -32,8 +32,9 @@ use std::num::NonZeroU32;
 use abi::{Access, CmpFlags, Ins, Op, Operands, Role, SiteKind, Span as Window};
 
 use crate::code::{
-    CallSite, CellDesc, CellIdx, CodeFlags, CodeUnit, ConstIdx, Constant, ExceptionEntry, Int, IterSite,
-    LimitError, Location, MAX_FRAMESIZE, NameIdx, PositionEntry, Sites, VirtualTuple,
+    BranchHint, CallSite, CellDesc, CellIdx, CodeFlags, CodeUnit, ConstIdx, Constant,
+    ExceptionEntry, Int, IterSite, LimitError, Location, MAX_FRAMESIZE, NameIdx, PositionEntry,
+    Sites, VirtualTuple,
 };
 use crate::flow::{Flow, SlotSet, merge};
 use crate::operand::{Label, Operand, Reg, Site};
@@ -123,9 +124,32 @@ impl Inst {
     const HIDDEN: u8 = 1 << 2;
     /// The JS async driver may skip this jump and resume at the following instruction.
     const RESUME_SKIP: u8 = 1 << 3;
+    /// Static hint: this branch is likely taken.
+    const BRANCH_LIKELY: u8 = 1 << 4;
+    /// Static hint: this branch is unlikely taken.
+    const BRANCH_UNLIKELY: u8 = 1 << 5;
 
     const fn has_flag(&self, flag: u8) -> bool {
         self.flags & flag != 0
+    }
+
+    const fn branch_hint(&self) -> BranchHint {
+        if self.has_flag(Self::BRANCH_LIKELY) {
+            BranchHint::Likely
+        } else if self.has_flag(Self::BRANCH_UNLIKELY) {
+            BranchHint::Unlikely
+        } else {
+            BranchHint::Neutral
+        }
+    }
+
+    fn set_branch_hint(&mut self, hint: BranchHint) {
+        self.flags &= !(Self::BRANCH_LIKELY | Self::BRANCH_UNLIKELY);
+        match hint {
+            BranchHint::Neutral => {}
+            BranchHint::Likely => self.flags |= Self::BRANCH_LIKELY,
+            BranchHint::Unlikely => self.flags |= Self::BRANCH_UNLIKELY,
+        }
     }
 
     /// Whether control can continue to the next instruction.
@@ -204,6 +228,7 @@ impl Inst {
                 self.fields[2] = u32::from(flags.inverted().to_u8());
             }
         }
+        self.set_branch_hint(self.branch_hint().inverted());
     }
 
     /// The target of a jump held in D, whose width layout decides.
@@ -548,6 +573,18 @@ impl Emitter {
     /// Adds a nested code unit to the pool.
     pub fn code(&mut self, code: CodeUnit) -> ConstIdx {
         self.consts.add_code(code)
+    }
+
+    /// Attaches a static [`BranchHint`] to a previously emitted conditional branch.
+    pub fn set_branch_hint(&mut self, id: InsId, hint: BranchHint) {
+        if hint == BranchHint::Neutral || id == InsId::DEAD {
+            return;
+        }
+        if let Some(inst) = self.insts.get_mut(id.0 as usize)
+            && inst.is_conditional_branch()
+        {
+            inst.set_branch_hint(hint);
+        }
     }
 
     /// Constant `index`.
@@ -1205,8 +1242,17 @@ impl Emitter {
         let (mut consts, children) = self.consts.take_parts();
         let names = self.names.take_names();
         let mut flags = meta.flags;
+        let mut branch_hint_bytes = Vec::new();
+        for (idx, inst) in self.insts.iter().enumerate() {
+            let hint = inst.branch_hint();
+            if hint != BranchHint::Neutral && inst.is_conditional_branch() {
+                branch_hint_bytes.extend_from_slice(&scratch.layout.pcs[idx].to_le_bytes());
+                branch_hint_bytes.push(hint as u8);
+            }
+        }
+        let has_branch_hints = !branch_hint_bytes.is_empty();
         if flags.contains(CodeFlags::JS) {
-            consts.reserve(3);
+            consts.reserve(3 + usize::from(has_branch_hints));
             let length = ConstIdx::new(u32::try_from(consts.len()).expect("constant index"));
             consts.push(Constant::Int(Int::Small(i64::from(meta.js_length))));
             let source = ConstIdx::new(u32::try_from(consts.len()).expect("constant index"));
@@ -1229,8 +1275,15 @@ impl Emitter {
                 consts.push(Constant::Bytes(bytes.into()));
                 Box::new([length, source, pairs])
             };
+            if has_branch_hints {
+                consts.push(Constant::Bytes(branch_hint_bytes.into()));
+                flags.insert(CodeFlags::BRANCH_HINTS);
+            }
             consts.push(Constant::Tuple(metadata));
             flags.insert(CodeFlags::JS_FUNCTION_METADATA);
+        } else if has_branch_hints {
+            consts.push(Constant::Bytes(branch_hint_bytes.into()));
+            flags.insert(CodeFlags::BRANCH_HINTS);
         }
         let unit = CodeUnit {
             name: meta.name,

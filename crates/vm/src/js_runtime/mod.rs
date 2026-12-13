@@ -2171,7 +2171,7 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
 }
 
 /// Loads (or finds in `sys.modules`) the module at `path`, keyed by its path text.
-fn load_path(vm: &mut VmThread, path: &Path) -> PyResult<Value> {
+pub fn load_path(vm: &mut VmThread, path: &Path) -> PyResult<Value> {
     let key_text = path.to_string_lossy();
     let key = new_str(&mut vm.rt, &key_text)?;
     if let Some(modules) = Gc::<Dict>::downcast(vm.modules())

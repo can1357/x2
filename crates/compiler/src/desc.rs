@@ -28,7 +28,7 @@
 use abi::{BranchSense, CmpFlags, CmpOp as Comparison, Op};
 use frontend::ast::{CmpOp, ConstId, Constant as Literal, Operator, PyString, UnaryOp};
 
-use crate::code::{ConstIdx, Constant, Int, Location};
+use crate::code::{BranchHint, ConstIdx, Constant, Int, Location};
 use crate::driver::Compiler;
 use crate::emit::InsId;
 use crate::folding;
@@ -662,13 +662,26 @@ impl Compiler<'_> {
         sense: BranchSense,
         target: Label,
     ) {
+        self.branch_compare_hint(op, left, right, sense, target, BranchHint::Neutral);
+    }
+
+    /// Like [`Self::branch_compare`], attaching a static [`BranchHint`] to the emitted branch.
+    pub fn branch_compare_hint(
+        &mut self,
+        op: CmpOp,
+        left: ExprDesc,
+        right: ExprDesc,
+        sense: BranchSense,
+        target: Label,
+        hint: BranchHint,
+    ) {
         let flags = CmpFlags::new(comparison(op), sense);
         let right = self.discharge(right);
-        if let Some((operand, k, flags)) = self.comparison_constant(left, right, flags) {
+        let ins = if let Some((operand, k, flags)) = self.comparison_constant(left, right, flags) {
             let value = self.materialize_any_reg(operand);
             self.release(value);
             self.emit()
-                .abcx(Op::BR_CMP_VK, value.reg(), k, flags, target);
+                .abcx(Op::BR_CMP_VK, value.reg(), k, flags, target)
         } else {
             let (left, right) = self.both_in_regs(left, right);
             self.release_all(&[left, right]);
@@ -678,7 +691,10 @@ impl Compiler<'_> {
                 right.reg(),
                 Flags(flags.to_u8().into()),
                 target,
-            );
+            )
+        };
+        if hint != BranchHint::Neutral {
+            self.emit().set_branch_hint(ins, hint);
         }
     }
 
@@ -686,6 +702,18 @@ impl Compiler<'_> {
     ///
     /// A literal's truth is known, so it becomes a `JMP` or nothing.
     pub fn branch_truth(&mut self, e: ExprDesc, sense: BranchSense, target: Label) {
+        self.branch_truth_hint(e, sense, target, BranchHint::Neutral);
+    }
+
+    /// Like [`Self::branch_truth`], attaching a static [`BranchHint`] (`Likely`/`Unlikely`)
+    /// to the emitted `BR_TRUE`/`BR_FALSE` instruction.
+    pub fn branch_truth_hint(
+        &mut self,
+        e: ExprDesc,
+        sense: BranchSense,
+        target: Label,
+        hint: BranchHint,
+    ) {
         if let Some(truth) = self.truth(e) {
             if truth == (sense == BranchSense::IfTrue) {
                 self.jump(target);
@@ -698,7 +726,10 @@ impl Compiler<'_> {
             BranchSense::IfTrue => Op::BR_TRUE,
             BranchSense::IfFalse => Op::BR_FALSE,
         };
-        self.emit().ad(opcode, value.reg(), target);
+        let ins = self.emit().ad(opcode, value.reg(), target);
+        if hint != BranchHint::Neutral {
+            self.emit().set_branch_hint(ins, hint);
+        }
     }
 
     // ── value-carrying branches ──────────────────────────────────────────────────

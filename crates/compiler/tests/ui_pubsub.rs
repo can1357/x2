@@ -176,6 +176,11 @@ fn module_level_writes_and_mutations_emit_mask_guarded_pub_with_var_name() {
         assert!(mask_idx < pub_idx, "mask check must precede __sui_pub__:\n{listing}");
         assert_eq!(decoded[mask_idx + 1].op, Op::ANDVK, "mask check uses ANDVK:\n{listing}");
         assert_eq!(decoded[mask_idx + 2].op, Op::BR_FALSE, "mask check branches with BR_FALSE:\n{listing}");
+        assert_eq!(
+            unit.branch_hint_at(decoded[mask_idx + 2].pc),
+            compiler::BranchHint::Likely,
+            "mask precheck BR_FALSE should carry BranchHint::Likely:\n{listing}"
+        );
         let (target_pc, _) = decoded[mask_idx + 2].jump().expect("branch target");
         let call_pc = decoded[pub_idx..]
             .iter()

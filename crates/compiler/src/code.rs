@@ -145,6 +145,9 @@ bit_flags! {
         JS_LIVE_LOCALS = 0x0001_0000,
         /// JS formal length and original source occupy the final internal constant record.
         JS_FUNCTION_METADATA = 0x0080_0000,
+        /// Packed `(pc: u32, hint: u8)` branch-likelihood table occupies the internal constant
+        /// slot immediately before [`Self::JS_FUNCTION_METADATA`] (or the final slot when absent).
+        BRANCH_HINTS = 0x0040_0000,
         /// Compiled under `from __future__ import annotations`.
         FUTURE_ANNOTATIONS = 0x0100_0000,
         /// The body starts with a docstring.
@@ -756,6 +759,67 @@ pub struct CodeUnit {
     pub live_tops: Vec<u16>,
 }
 
+/// Static branch likelihood hint attached to a conditional branch instruction.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[repr(u8)]
+pub enum BranchHint {
+    /// No static bias.
+    #[default]
+    Neutral = 0,
+    /// The branch to its jump target is expected to be taken on the hot path.
+    Likely = 1,
+    /// The branch to its jump target is expected to be skipped (fall-through is hot).
+    Unlikely = 2,
+}
+
+impl BranchHint {
+    /// Flips `Likely` <-> `Unlikely` when a branch's sense is inverted.
+    #[inline]
+    pub const fn inverted(self) -> Self {
+        match self {
+            Self::Neutral => Self::Neutral,
+            Self::Likely => Self::Unlikely,
+            Self::Unlikely => Self::Likely,
+        }
+    }
+
+    /// Decodes a packed hint byte (`1` = `Likely`, `2` = `Unlikely`, else `Neutral`).
+    #[inline]
+    pub const fn from_u8(byte: u8) -> Self {
+        match byte {
+            1 => Self::Likely,
+            2 => Self::Unlikely,
+            _ => Self::Neutral,
+        }
+    }
+}
+
+/// Looks up `pc` inside a packed `BRANCH_HINTS` byte table (5-byte `(le_u32, u8)` entries,
+/// sorted by `pc`).
+pub fn lookup_branch_hint(table: &[u8], pc: u32) -> BranchHint {
+    let entries = table.len() / 5;
+    let mut lo = 0usize;
+    let mut hi = entries;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let off = mid * 5;
+        let entry_pc = u32::from_le_bytes([
+            table[off],
+            table[off + 1],
+            table[off + 2],
+            table[off + 3],
+        ]);
+        if entry_pc < pc {
+            lo = mid + 1;
+        } else if entry_pc > pc {
+            hi = mid;
+        } else {
+            return BranchHint::from_u8(table[off + 4]);
+        }
+    }
+    BranchHint::Neutral
+}
+
 impl CodeUnit {
     /// First slot of the parameters.
     ///
@@ -782,6 +846,21 @@ impl CodeUnit {
             .iter()
             .filter(|cell| cell.source.closure_entry().is_some())
             .map(|cell| self.name(cell.name))
+    }
+
+    /// Returns the static [`BranchHint`] recorded for the branch at word offset `pc`, if any.
+    pub fn branch_hint_at(&self, pc: u32) -> BranchHint {
+        if !self.flags.contains(CodeFlags::BRANCH_HINTS) {
+            return BranchHint::Neutral;
+        }
+        let offset = 1 + usize::from(self.flags.contains(CodeFlags::JS_FUNCTION_METADATA));
+        let Some(index) = self.consts.len().checked_sub(offset) else {
+            return BranchHint::Neutral;
+        };
+        let Constant::Bytes(table) = &self.consts[index] else {
+            return BranchHint::Neutral;
+        };
+        lookup_branch_hint(table, pc)
     }
 }
 

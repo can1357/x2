@@ -2547,6 +2547,23 @@ impl Code {
         self.block_table(&self.block_tables().loops)
     }
 
+    /// Returns the static [`compiler::BranchHint`] recorded for the branch at word offset `pc`.
+    pub fn branch_hint_at(&self, pc: u32) -> compiler::BranchHint {
+        let flags = CodeFlags::from_bits_retain(self.flags.get());
+        if !flags.contains(CodeFlags::BRANCH_HINTS) {
+            return compiler::BranchHint::Neutral;
+        }
+        let offset = 1 + usize::from(flags.contains(CodeFlags::JS_FUNCTION_METADATA));
+        let consts = self.consts();
+        let Some(&entry) = consts.len().checked_sub(offset).and_then(|i| consts.get(i)) else {
+            return compiler::BranchHint::Neutral;
+        };
+        let Some(bytes) = Gc::<objects::bytes::Bytes>::downcast(entry) else {
+            return compiler::BranchHint::Neutral;
+        };
+        compiler::lookup_branch_hint(objects::bytes::as_bytes(&bytes), pc)
+    }
+
     /// The hot counters' loop slots ([`Self::loop_counter`]).
     #[inline]
     pub const fn hot(&self) -> *mut u16 {

@@ -21,7 +21,7 @@
 use abi::{BranchSense, Op};
 use frontend::ast::{Ast, Expr, ExprId, Name, Operator, PyStr};
 
-use crate::code::{Constant, Int};
+use crate::code::{BranchHint, Constant, Int};
 use crate::desc::ExprDesc;
 use crate::driver::{Compiler, UnitKind};
 use crate::names::Access;
@@ -168,7 +168,7 @@ impl Compiler<'_> {
         let mask_const = self.int(Int::Small(mask_val));
         let masked = self.binary(Operator::BitAnd, active, mask_const);
         let skip = self.label();
-        self.branch_truth(masked, BranchSense::IfFalse, skip);
+        self.branch_truth_hint(masked, BranchSense::IfFalse, skip, BranchHint::Likely);
 
         let mut call = self.open_call();
         let site = self.emit().global_site(PUB_HELPER_NAME);
