@@ -567,68 +567,65 @@ pub const TRACING_OFF: CallId = CallId(115);
 /// monitoring tool is active (as [`TRACE_FOREIGN`]); otherwise the C function runs and the
 /// result is its result or `Value::ERR` with the exception pending. Every effect.
 pub const TRACE_CDIRECT: CallId = CallId(116);
-/// `JavaScript` `ToInt32` of a float (`vm::js_runtime::js_to_int32_f64`): the `i32` result
-/// sign-extended to `i64` (`NaN` and infinities are 0). Pure.
-pub const JS_TO_INT32: CallId = CallId(117);
 /// `JavaScript` `%` on floats: the truncated (C `fmod`) remainder, `NaN` canonical. Pure.
-pub const JS_FMOD: CallId = CallId(118);
+pub const JS_FMOD: CallId = CallId(117);
 /// `JavaScript` `**` on floats (`Math.pow`: `x ** NaN` is `NaN`, `x ** 0` is 1, `(±1) ** ±∞`
 /// is `NaN`), `NaN` canonical. Pure.
-pub const JS_POW: CallId = CallId(119);
+pub const JS_POW: CallId = CallId(118);
 /// `JavaScript` `ToString` of a primitive (`vm::js_runtime::js_to_string`).
 ///
 /// Returns an exact `str`, or `Value::ERR` with the exception pending. Allocates and may
 /// raise; the recorder calls it only for numbers, `BigInt`s, bools, `null` and `undefined`,
 /// whose conversion runs no user code.
-pub const JS_TO_STRING: CallId = CallId(120);
+pub const JS_TO_STRING: CallId = CallId(119);
 /// Allocate an exact Python bound method, or return `MISSING` to retry `LOAD_ATTR`.
-pub const NEW_METHOD: CallId = CallId(121);
+pub const NEW_METHOD: CallId = CallId(120);
 /// Sum of a unary integer map over an exact list or tuple, or `MISSING` before any effect.
-pub const MAP_SUM: CallId = CallId(122);
+pub const MAP_SUM: CallId = CallId(121);
 /// Construct an exact dict from a native-stack window of ordered exact-str keys and values.
-pub const ALLOC_DICT_FIELDS: CallId = CallId(123);
+pub const ALLOC_DICT_FIELDS: CallId = CallId(122);
 /// Callback-free list/tuple `index(item[, start[, stop]])`, or `MISSING` to retry. The
 /// receiver may be an exact sequence or the bound `index` callable whose receiver to use.
-pub const SEQ_INDEX: CallId = CallId(124);
+pub const SEQ_INDEX: CallId = CallId(123);
 /// An exact bytes slice followed by exact bytes concatenation, or `MISSING` to retry.
-pub const BYTES_SLICE_ADD: CallId = CallId(125);
+pub const BYTES_SLICE_ADD: CallId = CallId(124);
 /// Fill an exact list slice with an immediate value, or return `MISSING` before effects.
-pub const LIST_FILL_SLICE: CallId = CallId(126);
+pub const LIST_FILL_SLICE: CallId = CallId(125);
 /// Repeat an exact list by a small integer, or return `MISSING` to retry.
-pub const LIST_REPEAT: CallId = CallId(127);
+pub const LIST_REPEAT: CallId = CallId(126);
 /// Consume a compact string plan in a guarded builtin's direct sink.
-pub const STR_PLAN_WRITE: CallId = CallId(128);
+pub const STR_PLAN_WRITE: CallId = CallId(127);
 /// `Value::ERR` when the thread has an exception pending (`th.exc` is not `None`), else
 /// `None`: after a typed native call that may run callbacks ([`typed`]), the `ERRCHK` that
 /// raises out of the call an exception a callback left pending.
-pub const EXC_PENDING: CallId = CallId(129);
+pub const EXC_PENDING: CallId = CallId(128);
 /// Exact JS BigInt arithmetic or bitwise operation on two guarded BigInts.
-pub const JS_BIGINT_BINARY: CallId = CallId(130);
+pub const JS_BIGINT_BINARY: CallId = CallId(129);
 /// Unsunk `NEWBIGINT`: a heap integer of type `class` (an address) holding 0 inline, whose
 /// payload the trace stores next; `MISSING` (exception cleared) on failure.
-pub const ALLOC_BIGINT: CallId = CallId(131);
+pub const ALLOC_BIGINT: CallId = CallId(130);
 /// `op a` (`op` a `JS_UNARY_*` selector: `-`, `~`, `++`, `--`) of a guarded JS BigInt: the
 /// result, or `ERR` with the exception pending.
-pub const JS_BIGINT_UNARY: CallId = CallId(132);
+pub const JS_BIGINT_UNARY: CallId = CallId(131);
 /// `a op b` (`op` is a JS comparison selector) of a BigInt and another BigInt, Number or boolean. Pure.
-pub const JS_BIGINT_COMPARE: CallId = CallId(133);
+pub const JS_BIGINT_COMPARE: CallId = CallId(132);
 /// Python's `str` ordering (`string::compare`, code-point order) of two exact strs: -1, 0 or
 /// 1 as an `i64`, for the recorder to compare with 0. Pure.
-pub const STR_COMPARE: CallId = CallId(134);
+pub const STR_COMPARE: CallId = CallId(133);
 /// `JavaScript` `a op b` (`op` one of `JS_OP_LT`, `JS_OP_LE`, `JS_OP_GT`, `JS_OP_GE`) of two
 /// exact strs through the runtime's own `IsLessThan` (`js_compare_lt`, UTF-16 code-unit
 /// order): `True` or `False`. Pure.
-pub const JS_STR_COMPARE: CallId = CallId(135);
+pub const JS_STR_COMPARE: CallId = CallId(134);
 /// `convert(a) == convert(b)` ([`STR_FOLD_BOTH`]) or `convert(a) == b` of two exact strs for
 /// the [`STR_FOLD_UPPER`]/[`STR_FOLD_CASEFOLD`] conversion (`lower` without either), Python's
 /// or, with [`STR_FOLD_JS`], `JavaScript`'s: `True`, `False`, `UNBOUND` (not two exact strs)
 /// or `ERR`. Latin-1 operands compare unit by unit; others build the converted strs.
-pub const STR_EQ_FOLD: CallId = CallId(136);
+pub const STR_EQ_FOLD: CallId = CallId(135);
 /// `text[start:stop] == other` of two exact strs without building the slice, the bounds
 /// clamped by [`STR_SLICE_PY`] (ints or `None`), [`STR_SLICE_JS`] or [`STR_SUBSTRING_JS`]
 /// (ints or `undefined`, a text of at most two-byte units): `True`, `False`, or `UNBOUND`
 /// for other operands. Pure.
-pub const STR_EQ_SLICE: CallId = CallId(137);
+pub const STR_EQ_SLICE: CallId = CallId(136);
 
 /// [`STR_EQ_FOLD`]'s flag for `upper`.
 pub const STR_FOLD_UPPER: i64 = 1;
@@ -648,28 +645,28 @@ pub const STR_SUBSTRING_JS: i64 = 2;
 /// (`[TH, replace, text, old, new, units]`): the result, or `MISSING` with nothing pending when
 /// an operand is not an exact str, `old` is empty, `units` is set and an operand is wider than
 /// Latin-1 (JavaScript's UTF-16 units), or the replace fails.
-pub const STR_SPLIT_JOIN: CallId = CallId(138);
+pub const STR_SPLIT_JOIN: CallId = CallId(137);
 /// The UTF-8 encoded length of an exact str, or -1 when it holds a surrogate (or is not an
 /// exact str). Reads only the immutable string.
-pub const STR_UTF8_LEN: CallId = CallId(139);
+pub const STR_UTF8_LEN: CallId = CallId(138);
 /// A fresh empty closure cell, or `MISSING` to retry the bytecode on failure.
-pub const ALLOC_CELL: CallId = CallId(140);
+pub const ALLOC_CELL: CallId = CallId(139);
 /// Creates a function with the supplied closure tuple in its parent's environment.
-pub const CAPTURE_FUNCTION: CallId = CallId(141);
+pub const CAPTURE_FUNCTION: CallId = CallId(140);
 /// A guarded native definition's checked trace body, with a known receiver and positional
 /// arity (at most two). Like `TRACE_NATIVE`, may decline before any visible effect.
-pub const TRACE_NATIVE_DIRECT: CallId = CallId(142);
+pub const TRACE_NATIVE_DIRECT: CallId = CallId(141);
 /// Fused truncating `(a*b)%m` on guarded JS BigInts, or `MISSING` to replay at `*`.
-pub const JS_BIGINT_MULMOD: CallId = CallId(143);
+pub const JS_BIGINT_MULMOD: CallId = CallId(142);
 /// The platform C math library's fused multiply-add. The recorder checks for a finite result.
-pub const FMA: CallId = CallId(144);
+pub const FMA: CallId = CallId(143);
 /// Address of a supported native-endian word of the requested format (`[TH, receiver,
 /// index, format, provider]`, the receiver class's [`buffer_provider`]), or null. Valid
 /// only while the receiver is live and no call can invalidate the span.
-pub const BUFFER_AT: CallId = CallId(145);
+pub const BUFFER_AT: CallId = CallId(144);
 /// Live element count of a matching word buffer (`[TH, receiver, format, provider]`), or
 /// zero when no index is valid.
-pub const BUFFER_LEN: CallId = CallId(146);
+pub const BUFFER_LEN: CallId = CallId(145);
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -751,11 +748,6 @@ unsafe extern "C" {
 /// [`HALF_POW`].
 extern "C" fn half_pow(x: f64, y: f64) -> f64 {
     float::positive_power(x, y)
-}
-
-/// [`JS_TO_INT32`].
-extern "C" fn js_to_int32(f: f64) -> i64 {
-    i64::from(vm::js_runtime::js_to_int32_f64(f))
 }
 
 /// [`JS_FMOD`].
@@ -1773,13 +1765,6 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             &[TH, ArgKind::Ptr, VL, VL, VL, VL],
             IrType::VAL,
             ANYTHING,
-        ),
-        entry(
-            "js_to_int32",
-            js_to_int32 as *const () as usize,
-            &[FP],
-            IrType::I64,
-            Effects::PURE,
         ),
         entry(
             "js_fmod",
@@ -5154,7 +5139,6 @@ mod tests {
             (TRACE_FOREIGN, "trace_foreign"),
             (TRACING_OFF, "tracing_off"),
             (TRACE_CDIRECT, "trace_cdirect"),
-            (JS_TO_INT32, "js_to_int32"),
             (JS_FMOD, "js_fmod"),
             (JS_POW, "js_pow"),
             (JS_TO_STRING, "js_to_string"),
@@ -5211,7 +5195,6 @@ mod tests {
         assert_eq!(info(GETATTR).effects.call_op(), IrOp::CALLS, "runs Python");
         assert_eq!(info(SIN).ir_args(), 1, "no thread");
         assert_eq!(info(CALL).ir_args(), 4, "thread not counted");
-        assert_eq!(info(JS_TO_INT32).effects.call_op(), IrOp::CALLN, "pure");
         assert_eq!(info(JS_FMOD).effects.call_op(), IrOp::CALLN, "pure");
         assert_eq!(info(JS_POW).effects.call_op(), IrOp::CALLN, "pure");
         assert_eq!(info(JS_TO_STRING).effects.call_op(), IrOp::CALLA, "allocates");
@@ -5219,10 +5202,6 @@ mod tests {
 
     #[test]
     fn js_number_helpers_follow_ecmascript() {
-        assert_eq!(js_to_int32(4_294_967_296.0 + 5.0), 5, "wraps modulo 2**32");
-        assert_eq!(js_to_int32(2_147_483_648.0), -2_147_483_648, "sign-extends");
-        assert_eq!(js_to_int32(f64::NAN), 0, "NaN is 0");
-        assert_eq!(js_to_int32(-1.9), -1, "truncates");
         assert_eq!(js_fmod(-7.0, 3.0).to_bits(), (-1.0_f64).to_bits(), "dividend's sign");
         assert!(js_fmod(1.0, 0.0).is_nan(), "x % 0 is NaN");
         assert!(js_pow(1.0, f64::INFINITY).is_nan(), "1 ** Infinity is NaN");
