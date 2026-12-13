@@ -512,10 +512,9 @@ fn unroll(
     // addressing (`a[row_base + i]`). Wrapping 64-bit arithmetic makes `(p + ((v + c) << k))`
     // bit-exact with `((p + (c << k)) + (v << k))`.
     let hoisted_ptrs = hoist_ptr_bases(buf, invar, loopmap)?;
-    // Coalesce multiple `ABC(inv_len_k, idx)` guards on the same index `idx` with no
-    // intervening stores/calls into a single `ABC(MIN(inv_len_0..k), idx)` computed once in
-    // the preheader, freeing both the extra checks and the extra live length registers.
-    let coalesced_abcs = hoist_min_abc_lengths(buf, invar, loopmap)?;
+    // Share a preheader minimum across same-index guards, without choosing which
+    // guard will survive the individual range proofs in the body.
+    let abc_lengths = hoist_min_abc_lengths(buf, invar, loopmap)?;
     // Emit preheader `i64` initial values (and limits) for counted `int` induction variables
     // that already convert to `i64` in the pre-roll, so `opt::narrow` can widen the counter
     // `PHI` to `i64` and drop the per-iteration `CONV int.i64` shift.
@@ -599,21 +598,6 @@ fn unroll(
             // A pre-roll endpoint guard, or a check of a later item it covers.
             continue;
         }
-        if let Some(&action) = coalesced_abcs.iter().find(|&&(at, _)| at == IrRef(ins)).map(|(_, a)| a) {
-            match action {
-                AbcCoalesce::Drop => continue,
-                AbcCoalesce::UseLen(min_len) => {
-                    let op2 = state.sub(ir.op2);
-                    let r = match opt.emit(buf, IrOp::ABC, t, min_len.0, op2)? {
-                        Folded::Ref(r) => r,
-                        Folded::Drop => IrRef::NONE_OPERAND,
-                        Folded::Fail(_) => return Err(LoopError::GuardFails),
-                    };
-                    state.subst[usize::from(ins - REF_BIAS)] = r;
-                    continue;
-                }
-            }
-        }
         if op == IrOp::NE && elided.contains(&ir.op1) {
             // The refusal guard of an elided `unbox_wide`: the carried `i64` needs no check
             // (it may be -2**63 after an `i64` `ADDOV`).
@@ -641,7 +625,15 @@ fn unroll(
             if op == IrOp::CALLG {
                 after_callg = true;
             }
-            if let Some(alloc) = carried_unbox(buf, invar, (op, t), op1, op2) {
+            if op == IrOp::ABC
+                && op1 == ir.op1
+                && let Some(&(_, len)) = abc_lengths.iter().find(|&&(at, _)| at == IrRef(ins))
+            {
+                // Every unproved member requests the same guard. Only an actual earlier
+                // check can cover it: the synthetic minimum was never checked in the
+                // pre-roll, even if substitution made the index invariant (abc_invar).
+                buf.cse(op, t, len.0, op2)?
+            } else if let Some(alloc) = carried_unbox(buf, invar, (op, t), op1, op2) {
                 carried.push((IrRef(op1), alloc));
                 alloc
             } else if let Some(raw) = carried_int_i64(buf, invar, (op, t), op1, op2) {
@@ -1295,15 +1287,6 @@ fn widen(
     Ok(Some(wide))
 }
 
-/// How a body `ABC` guard participates in same-index invariant-length coalescing.
-#[derive(Clone, Copy)]
-enum AbcCoalesce {
-    /// Emit the first guard against the preheader minimum of all coalesced lengths.
-    UseLen(IrRef),
-    /// Covered by the earlier coalesced guard on the same index.
-    Drop,
-}
-
 /// Whether `r` is a provably non-negative `i64` length load (or non-negative constant), so
 /// signed `MIN` equals unsigned `min` for `ABC` bounds checks.
 fn nonneg_length(buf: &IrBuf, r: IrRef) -> bool {
@@ -1331,12 +1314,12 @@ fn nonneg_length(buf: &IrBuf, r: IrRef) -> bool {
 
 /// Coalesces groups of `ABC(inv_len_k, idx)` guards in `IrRef::FIRST..invar` that check the
 /// same `idx` against 2+ distinct invariant non-negative lengths with no intervening stores or
-/// calls, computing `MIN(len_0, ...)` once in the preheader.
+/// calls. Returns `(guard, preheader minimum)` for every member of each group.
 fn hoist_min_abc_lengths(
     buf: &mut IrBuf,
     invar: IrRef,
     loopmap: &[SnapEntry],
-) -> Result<Vec<(IrRef, AbcCoalesce)>, LoopError> {
+) -> Result<Vec<(IrRef, IrRef)>, LoopError> {
     let pre = || (IrRef::FIRST.0..invar.0).map(IrRef);
     let has_call = pre().any(|r| matches!(buf.op(r), IrOp::CALLG | IrOp::CALLS | IrOp::CALLN | IrOp::CALLA));
     if has_call {
@@ -1344,13 +1327,13 @@ fn hoist_min_abc_lengths(
     }
     let has_fstore = pre().any(|r| matches!(buf.op(r), IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE));
     // Group `ABC` guards within each effect-free segment (broken by any store or call).
-    let mut actions: Vec<(IrRef, AbcCoalesce)> = Vec::new();
+    let mut lengths = Vec::new();
     let mut mins: Vec<(IrRef, IrRef, IrRef)> = Vec::new();
     let mut segment: Vec<(IrRef, Vec<(IrRef, IrRef)>)> = Vec::new();
     let flush_segment = |buf: &mut IrBuf,
                              segment: &mut Vec<(IrRef, Vec<(IrRef, IrRef)>)>,
                              mins: &mut Vec<(IrRef, IrRef, IrRef)>,
-                             actions: &mut Vec<(IrRef, AbcCoalesce)>|
+                             lengths: &mut Vec<(IrRef, IrRef)>|
      -> Result<(), LoopError> {
         for (_, guards) in segment.drain(..) {
             if guards.len() < 2 {
@@ -1376,10 +1359,7 @@ fn hoist_min_abc_lengths(
                     m
                 };
             }
-            actions.push((guards[0].0, AbcCoalesce::UseLen(acc)));
-            for &(abc_ref, _) in &guards[1..] {
-                actions.push((abc_ref, AbcCoalesce::Drop));
-            }
+            lengths.extend(guards.into_iter().map(|(guard, _)| (guard, acc)));
         }
         Ok(())
     };
@@ -1390,7 +1370,7 @@ fn hoist_min_abc_lengths(
         if op.info().class == OpClass::Store
             || matches!(op, IrOp::CALLG | IrOp::CALLS | IrOp::CALLN)
         {
-            flush_segment(buf, &mut segment, &mut mins, &mut actions)?;
+            flush_segment(buf, &mut segment, &mut mins, &mut lengths)?;
             continue;
         }
         if op != IrOp::ABC {
@@ -1408,8 +1388,8 @@ fn hoist_min_abc_lengths(
             None => segment.push((idx, vec![(r, len)])),
         }
     }
-    flush_segment(buf, &mut segment, &mut mins, &mut actions)?;
-    Ok(actions)
+    flush_segment(buf, &mut segment, &mut mins, &mut lengths)?;
+    Ok(lengths)
 }
 
 /// Pre-hoisted base pointer: `(base_ptr, inv_off_i64, shift_k) -> shifted_ptr`.
