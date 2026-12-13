@@ -106,7 +106,7 @@ pub(super) enum Event {
 /// Owner-thread notifications, in the order libuv delivered them.
 enum Report {
     Socket { id: u64, event: Event },
-    Lookup { id: u64, result: LookupResult },
+    Lookup { id: u64, result: LookupResult, direct: bool },
 }
 
 /// A listening socket `internal:net`'s `listen`/`listenUnix` bound, held until the server
@@ -851,6 +851,67 @@ unsafe extern "C" fn on_connection(server: *mut uv::uv_stream_t, status: c_int) 
         return;
     }
     push_event(sock, Event::Accepted { client, status: 0 });
+    #[cfg(unix)]
+    if kind == Kind::Tcp {
+        accept_extra_tcp(sock, event_loop);
+    }
+}
+
+/// Drains additional already-queued TCP connections on `sock` in the same poll turn
+/// (libuv's `uv__server_io` calls `accept` once per turn).
+#[cfg(unix)]
+fn accept_extra_tcp(sock: *mut Socket, event_loop: *mut uv::uv_loop_t) {
+    const MAX_BATCH_ACCEPTS: usize = 64;
+    let listen_fd = fileno(sock);
+    if listen_fd < 0 {
+        return;
+    }
+    for _ in 1..MAX_BATCH_ACCEPTS {
+        #[cfg(target_os = "linux")]
+        // SAFETY: `listen_fd` is a live non-blocking listening socket.
+        let peer_fd = unsafe {
+            libc::accept4(
+                listen_fd,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        // SAFETY: `listen_fd` is a live non-blocking listening socket.
+        let peer_fd = unsafe { libc::accept(listen_fd, core::ptr::null_mut(), core::ptr::null_mut()) };
+        if peer_fd < 0 {
+            if errno() == libc::EINTR {
+                continue;
+            }
+            break;
+        }
+        #[cfg(not(target_os = "linux"))]
+        // SAFETY: `peer_fd` is a freshly accepted descriptor.
+        if unsafe { libc::fcntl(peer_fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            unsafe { libc::close(peer_fd) };
+            break;
+        }
+        let Ok(extra) = new_socket(event_loop, Kind::Tcp) else {
+            // SAFETY: `peer_fd` is owned here and not yet adopted by libuv.
+            unsafe { libc::close(peer_fd) };
+            break;
+        };
+        // SAFETY: `extra` is a fresh TCP handle on `event_loop` and `peer_fd` is a live TCP socket;
+        // `uv_tcp_open` sets non-blocking mode (and `SO_NOSIGPIPE` on Darwin).
+        let status = unsafe {
+            uv::uv_tcp_open((&raw mut (*extra).handle).cast::<uv::uv_tcp_t>(), peer_fd as uv::uv_os_sock_t)
+        };
+        if status < 0 {
+            // SAFETY: libuv did not take `peer_fd`; close it and free the unused handle.
+            unsafe {
+                libc::close(peer_fd);
+                uv::uv_close(handle(extra), Some(free_record::<Socket>));
+            }
+            break;
+        }
+        push_event(sock, Event::Accepted { client: extra, status: 0 });
+    }
 }
 
 /// Queues `event` for the JS handle of `sock`.
@@ -991,7 +1052,7 @@ pub(super) fn dispatch(vm: &mut VmThread) -> PyResult<()> {
     for _ in 0..count {
         match SINK.with_borrow_mut(VecDeque::pop_front) {
             Some(Report::Socket { id, event }) => super::node::net::deliver_event(vm, id, event)?,
-            Some(Report::Lookup { id, result }) => {
+            Some(Report::Lookup { id, result, direct }) => {
                 let hv = super::host::host_value(vm)?;
                 let Some((callback, frame)) = super::host::lookup_callbacks(&hv).borrow_mut().remove(&id) else {
                     continue; // A previous host on this thread was torn down.
@@ -999,7 +1060,11 @@ pub(super) fn dispatch(vm: &mut VmThread) -> PyResult<()> {
                 abi::rooted(vm, 3, |vm, roots| {
                     roots.set(0, callback);
                     roots.set(1, frame);
-                    let arg = lookup_value(&mut vm.rt, result)?;
+                    let arg = if direct {
+                        super::node::net::wrap_lookup(&mut vm.rt, result)?
+                    } else {
+                        lookup_value(&mut vm.rt, result)?
+                    };
                     roots.set(2, arg);
                     super::host::run_io_callback(vm, hv, frame, callback, arg)
                 })?;
@@ -1017,8 +1082,8 @@ pub(super) fn dispatch(vm: &mut VmThread) -> PyResult<()> {
 const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 const DNS_CACHE_MAX_ENTRIES: usize = 64;
 
-type Addresses = Arc<Vec<(String, u8)>>;
-type LookupResult = Result<Addresses, c_int>;
+pub(super) type Addresses = Arc<Vec<(String, u8)>>;
+pub(super) type LookupResult = Result<Addresses, c_int>;
 
 #[derive(Clone, Eq, PartialEq)]
 struct LookupKey {
@@ -1159,6 +1224,7 @@ struct LookupRequest {
     req: uv::uv_getaddrinfo_t,
     id: u64,
     key: LookupKey,
+    direct: bool,
 }
 
 static DNS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
@@ -1168,7 +1234,7 @@ struct InFlight {
     event_loop: *mut uv::uv_loop_t,
     key: LookupKey,
     id: u64,
-    waiters: Vec<u64>,
+    waiters: Vec<(u64, bool)>,
 }
 
 /// Whether an outstanding DNS request could block a libuv pool join at shutdown.
@@ -1178,7 +1244,7 @@ pub(super) fn lookup_in_flight() -> bool {
 
 unsafe extern "C" fn on_lookup(req: *mut uv::uv_getaddrinfo_t, status: c_int, found: *mut uv::addrinfo) {
     // SAFETY: libuv returns the first field of the boxed record once, on the owner loop.
-    let LookupRequest { key, id, .. } = *unsafe { Box::from_raw(req.cast::<LookupRequest>()) };
+    let LookupRequest { key, id, direct, .. } = *unsafe { Box::from_raw(req.cast::<LookupRequest>()) };
     DNS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
     let result = finish_lookup(key, status, found);
     let waiters = IN_FLIGHT.with_borrow_mut(|pending| {
@@ -1186,39 +1252,40 @@ unsafe extern "C" fn on_lookup(req: *mut uv::uv_getaddrinfo_t, status: c_int, fo
         Some(pending.swap_remove(at).waiters)
     });
     SINK.with_borrow_mut(|sink| {
-        sink.push_back(Report::Lookup { id, result: result.clone() });
-        for waiter in waiters.into_iter().flatten() {
-            sink.push_back(Report::Lookup { id: waiter, result: result.clone() });
+        sink.push_back(Report::Lookup { id, result: result.clone(), direct });
+        for (waiter, waiter_direct) in waiters.into_iter().flatten() {
+            sink.push_back(Report::Lookup { id: waiter, result: result.clone(), direct: waiter_direct });
         }
     });
 }
 
-fn lookup(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let key = LookupKey::parse(rt, args)?;
-    let callback = arg(args, 3);
-    let vm = vm_of(rt);
-    let immediate = if let Some(addresses) = key.cached() {
-        lookup_value(&mut vm.rt, Ok(addresses))?
-    } else {
+/// Resolves `key` directly on libuv's pool or joins an identical in-flight lookup; returns
+/// `Some(result)` on a cache hit or synchronous submission failure without invoking `callback`.
+fn submit_lookup(vm: &mut VmThread, key: LookupKey, callback: Value, direct: bool) -> PyResult<Option<LookupResult>> {
+    if let Some(addresses) = key.cached() {
+        return Ok(Some(Ok(addresses)));
+    }
+    abi::rooted(vm, 1, |vm, roots| {
+        roots.set(0, callback);
         let hv = super::host::host_value(vm)?;
         let event_loop = super::host::io_loop(vm)?;
         let id = next_token();
         let joined = IN_FLIGHT.with_borrow_mut(|pending| {
             let request = pending.iter_mut().find(|request| request.event_loop == event_loop.as_ptr() && request.key == key)?;
-            request.waiters.push(id);
+            request.waiters.push((id, direct));
             Some(())
         });
         if joined.is_some() {
             // The request in flight keeps the loop alive and reports this id with its own.
-            super::host::lookup_callbacks(&hv).borrow_mut().insert(id, (callback, super::host::async_frame(vm)));
+            super::host::lookup_callbacks(&hv).borrow_mut().insert(id, (roots[0], super::host::async_frame(vm)));
             super::host::barrier(&vm.rt, hv);
-            return Ok(Value::UNDEFINED);
+            return Ok(None);
         }
         let hints = key.hints();
         let pending_key = key.clone();
         let req = Box::into_raw(Box::new(LookupRequest {
             // SAFETY: the empty request before uv_getaddrinfo initializes it.
-            req: unsafe { mem::zeroed() }, id, key,
+            req: unsafe { mem::zeroed() }, id, key, direct,
         }));
         DNS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
         // SAFETY: the loop and boxed record live through on_lookup; libuv copies the hints
@@ -1230,20 +1297,42 @@ fn lookup(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             IN_FLIGHT.with_borrow_mut(|pending| {
                 pending.push(InFlight { event_loop: event_loop.as_ptr(), key: pending_key, id, waiters: Vec::new() });
             });
-            super::host::lookup_callbacks(&hv).borrow_mut().insert(id, (callback, super::host::async_frame(vm)));
+            super::host::lookup_callbacks(&hv).borrow_mut().insert(id, (roots[0], super::host::async_frame(vm)));
             super::host::barrier(&vm.rt, hv);
             // A Windows asyncio host arms polling only when the loop is already alive.
             if let Err(raised) = super::host::attach_running(vm) {
                 super::host::lookup_callbacks(&hv).borrow_mut().remove(&id);
                 return Err(raised);
             }
-            return Ok(Value::UNDEFINED);
+            return Ok(None);
         }
         DNS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
         // SAFETY: submission failed: no callback owns the box.
         drop(unsafe { Box::from_raw(req) });
-        int_value(i64::from(status))
+        Ok(Some(Err(status)))
+    })
+}
+
+/// Direct lookup for `node:net`: delivers a wrapped [`LookupResult`] to `callback` on async
+/// completion, or returns `Some(result)` immediately on a cache hit / submission error.
+pub(super) fn lookup_direct(
+    vm: &mut VmThread,
+    host: CString,
+    family: c_int,
+    flags: c_int,
+    callback: Value,
+) -> PyResult<Option<LookupResult>> {
+    submit_lookup(vm, LookupKey { host, family, flags }, callback, true)
+}
+
+fn lookup(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let key = LookupKey::parse(rt, args)?;
+    let callback = arg(args, 3);
+    let vm = vm_of(rt);
+    let Some(result) = submit_lookup(vm, key, callback, false)? else {
+        return Ok(Value::UNDEFINED);
     };
+    let immediate = lookup_value(&mut vm.rt, result)?;
     // Hits and submission errors have no active libuv request. A referenced immediate
     // captures the context and guarantees asynchronous delivery even if it is the last work.
     abi::rooted(vm, 1, |vm, roots| {

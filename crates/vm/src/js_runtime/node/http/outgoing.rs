@@ -1283,6 +1283,48 @@ pub(super) fn end(rt: &mut Rt, this: Value, chunk: Value, encoding: Value, callb
         (chunk, encoding, callback)
     };
     let socket = prop(rt, this, &SOCKET_KEY)?;
+    if js_truthy(chunk)
+        && chunk.is_str()
+        && joins_header(encoding)
+        && !truthy(rt, this, &FINISHED)?
+        && !truthy(rt, this, &DESTROYED)?
+        && !truthy(rt, this, &STRICT_CONTENT_LENGTH)?
+        && truthy(rt, this, &HEADER)?
+        && !truthy(rt, this, &HEADER_SENT)?
+        && truthy(rt, this, &HAS_BODY)?
+        && truthy(rt, this, &CHUNKED_ENCODING)?
+        && super::super::str_is(prop(rt, this, &TRAILER)?, "")
+        && super::super::number_is(prop(rt, this, &CORKED)?, 0)
+        && {
+            let buffer = prop(rt, this, &CHUNKED_BUFFER)?;
+            len(rt, buffer)? == 0
+        }
+        && (!js_truthy(socket) || !truthy(rt, socket, &WRITABLE_CORKED)?)
+    {
+        let header = prop(rt, this, &HEADER)?;
+        let ascii_head = Gc::<Str>::exact(header).is_some_and(string::is_ascii);
+        if ascii_head || super::super::str_is(encoding, "latin1") {
+            if is_callable(rt, callback) {
+                super::listen(rt, this, &super::ONCE, &super::FINISH, callback)?;
+            }
+            let size = byte_length(rt, chunk, encoding)?;
+            let head_line = new_str(rt, &format!("{:x}\r\n", size as u64))?;
+            let framed = super::concat(rt, head_line, chunk)?;
+            let tail = new_str(rt, "\r\n0\r\n\r\n")?;
+            let framed = super::concat(rt, framed, tail)?;
+            let finish = bound(rt, Closure::Finish, this, Value::UNDEFINED, Value::UNDEFINED)?;
+            send(rt, this, framed, encoding, finish, Value::UNDEFINED)?;
+            put(rt, this, &FINISHED, Value::TRUE)?;
+            let output = prop(rt, this, &OUTPUT_DATA)?;
+            if len(rt, output)? == 0 {
+                let socket = prop(rt, this, &SOCKET_KEY)?;
+                if js_truthy(socket) && prop(rt, socket, &HTTP_MESSAGE)? == this {
+                    invoke(rt, this, &FINISH_METHOD, &[])?;
+                }
+            }
+            return Ok(());
+        }
+    }
     if js_truthy(chunk) {
         if truthy(rt, this, &FINISHED)? {
             let error = super::http_error(rt, "ERR_STREAM_WRITE_AFTER_END", &[])?;

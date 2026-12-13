@@ -1499,7 +1499,8 @@ pub(crate) struct Socket;
     fields = [
         "connecting", "_hadError", "_parent", "_host", "_closeAfterHandlingError", "_pendingData",
         "_pendingEncoding", "server", "_server", "_sockname", "_peername", "timeout",
-        "autoSelectFamilyAttemptedAddresses", "[kHandle]", "[timeout]", "[kSetNoDelay]",
+        "autoSelectFamilyAttemptedAddresses", "_httpMessage", "parser", "setEncoding", "_paused",
+        "[kHandle]", "[timeout]", "[kSetNoDelay]",
         "[kSetKeepAlive]", "[kSetKeepAliveInitialDelay]", "[kSetTOS]", "[kBytesRead]", "[kBytesWritten]",
     ]
 )]
@@ -2732,6 +2733,27 @@ fn lookup_and_connect(rt: &mut Rt, socket: Value, options: Value) -> PyResult<()
     let family = dns_family(field(rt, options, &FAMILY)?);
     let hints = field(rt, options, &HINTS)?;
     let mut hints = if js_truthy(hints) { hints } else { int_value(0) };
+    if !js_truthy(lookup)
+        && crate::js_runtime::library::loaded(vm_of(rt), "node:dns")?.is_none()
+        && let Some((family_i32, hints_i32)) = direct_lookup_params(family, hints)
+        && let Some(host_str) = Gc::<Str>::exact(host)
+        && let Ok(host_cstr) = std::ffi::CString::new(rust_text(host_str))
+    {
+        assign(rt, socket, &HOST, host)?;
+        let all = family_i32 != 4 && family_i32 != 6 && !js_truthy(local_address) && auto_select;
+        let captured = env(rt, &[socket, host, port, local_address, local_port, number(timeout), Value::from_bool(all)])?;
+        let callback = bound(rt, &DIRECT_LOOKED_UP, captured)?;
+        if let Some(immediate) = net_native::lookup_direct(vm_of(rt), host_cstr, family_i32, hints_i32, callback)? {
+            abi::rooted(rt, 2, |rt, roots| {
+                roots.set(0, callback);
+                let wrapped = wrap_lookup(rt, immediate)?;
+                roots.set(1, wrapped);
+                crate::js_runtime::host::new_immediate(vm_of(rt), roots[0], &[roots[1]])?;
+                Ok(())
+            })?;
+        }
+        return Ok(());
+    }
     if !is_inet_family(family) && super::number_is(hints, 0) {
         hints = export_of(vm_of(rt), "node:dns", "ADDRCONFIG")?;
     }
@@ -2749,6 +2771,211 @@ fn lookup_and_connect(rt: &mut Rt, socket: Value, options: Value) -> PyResult<()
     let captured = env(rt, &[socket, host, port, local_address, local_port, options])?;
     let callback = bound(rt, &LOOKED_UP, captured)?;
     call_this(rt, lookup, Value::UNDEFINED, &[host, dns_options, callback]).map(drop)
+}
+
+/// Validates `(family, hints)` for the direct `net_native` lookup path; returns `None` when
+/// JS `dns.lookup` should validate and report the error.
+fn direct_lookup_params(family: Value, hints: Value) -> Option<(c_int, c_int)> {
+    let family_i32 = if is_nullish(family) || super::number_is(family, 0) {
+        0
+    } else if super::number_is(family, 4) {
+        4
+    } else if super::number_is(family, 6) {
+        6
+    } else {
+        return None;
+    };
+    let valid_mask = (libc::AI_ADDRCONFIG | libc::AI_V4MAPPED | libc::AI_ALL) as u32;
+    let mut hints_u32 = if is_nullish(hints) {
+        0u32
+    } else if hints.is_int() {
+        u32::try_from(hints.as_int()).ok()?
+    } else {
+        return None;
+    };
+    if hints_u32 & !valid_mask != 0 {
+        return None;
+    }
+    if family_i32 != 4 && family_i32 != 6 && hints_u32 == 0 {
+        hints_u32 = libc::AI_ADDRCONFIG as u32;
+    }
+    Some((family_i32, hints_u32 as c_int))
+}
+
+/// A resolved `internal:net` lookup handed directly to `node:net`.
+struct DirectLookup {
+    result: net_native::LookupResult,
+}
+
+// SAFETY: `LookupResult` holds only `Arc<Vec<(String, u8)>>` or `c_int`, no GC values.
+unsafe impl objects::native::NativeObject for DirectLookup {}
+
+static DIRECT_LOOKUP_TYPE: TypeKey = TypeKey::new("js.node.net.DirectLookup");
+
+/// Wraps a `net_native` lookup result for direct delivery to `node:net`.
+pub(in crate::js_runtime) fn wrap_lookup(rt: &mut Rt, result: net_native::LookupResult) -> PyResult<Value> {
+    let ty = match crate::js_runtime::type_rt(rt, &DIRECT_LOOKUP_TYPE) {
+        Some(ty) => ty,
+        None => {
+            let ty = objects::typeops::new_static_type(
+                rt,
+                &objects::typeops::StaticTypeSpec {
+                    name: "DirectLookup",
+                    module: "net",
+                    doc: None,
+                    layout: objects::native::layout(0),
+                    flags: objects::TypeFlags::NONE,
+                    methods: &[],
+                },
+                &[],
+            )?;
+            vm_of(rt).register_type(&DIRECT_LOOKUP_TYPE, ty);
+            ty
+        }
+    };
+    objects::native::alloc(rt, ty, DirectLookup { result })
+}
+
+/// Builds Node's `getaddrinfo` error for a negative libuv status.
+fn dns_error(rt: &mut Rt, status: c_int, host: Value) -> PyResult<Value> {
+    let status_val = int_value(i64::from(status));
+    let code = super::call_export(rt, "internal:errors", "lookupErrorCode", &[status_val])?;
+    let code_str = to_text(rt, code)?;
+    let host_str = to_text(rt, host)?;
+    let message = if host_str.is_empty() {
+        format!("getaddrinfo {code_str}")
+    } else {
+        format!("getaddrinfo {code_str} {host_str}")
+    };
+    let error = new_error(rt, &JS_ERROR_TYPE, &message)?;
+    set_named(rt, error, "errno", status_val)?;
+    set_named(rt, error, "code", code)?;
+    let syscall = text(rt, "getaddrinfo")?;
+    set_named(rt, error, "syscall", syscall)?;
+    if !host_str.is_empty() {
+        set_named(rt, error, "hostname", host)?;
+    }
+    Ok(error)
+}
+
+/// Direct `net_native::lookup_direct` callback for `lookup_and_connect`.
+static DIRECT_LOOKED_UP: MethodDef = closure("emitLookup", direct_looked_up);
+
+fn direct_looked_up(rt: &mut Rt, captured: Value, args: &[Value]) -> PyResult<Value> {
+    let [socket, host, port, local_address, local_port, timeout, all] =
+        [0, 1, 2, 3, 4, 5, 6].map(|index| env_item(captured, index));
+    let wrapped = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let Some(result) = objects::native::get::<DirectLookup>(&wrapped).map(|d| d.result.clone()) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let all = js_truthy(all);
+    if !all {
+        match result {
+            Err(status) => {
+                let error = dns_error(rt, status, host)?;
+                emit(rt, socket, &EV_LOOKUP, &[error, Value::UNDEFINED, Value::UNDEFINED, host])?;
+                if js_truthy(field(rt, socket, &CONNECTING)?) {
+                    tick(rt, &DESTROY_TICK, &[socket, error])?;
+                }
+            }
+            Ok(addresses) => {
+                let Some((ip_str, fam)) = addresses.first() else {
+                    let error = dns_error(rt, -3008, host)?;
+                    emit(rt, socket, &EV_LOOKUP, &[error, Value::UNDEFINED, Value::UNDEFINED, host])?;
+                    if js_truthy(field(rt, socket, &CONNECTING)?) {
+                        tick(rt, &DESTROY_TICK, &[socket, error])?;
+                    }
+                    return Ok(Value::UNDEFINED);
+                };
+                let ip = text(rt, ip_str)?;
+                let fam = *fam;
+                emit(rt, socket, &EV_LOOKUP, &[Value::NONE, ip, int_value(i64::from(fam)), host])?;
+                if !js_truthy(field(rt, socket, &CONNECTING)?) {
+                    return Ok(Value::UNDEFINED);
+                }
+                invoke(rt, socket, &UNREF_TIMER, &[])?;
+                internal_connect(rt, socket, ip, port, fam, local_address, local_port)?;
+            }
+        }
+        return Ok(Value::UNDEFINED);
+    }
+    if !js_truthy(field(rt, socket, &CONNECTING)?) {
+        return Ok(Value::UNDEFINED);
+    }
+    let addresses = match result {
+        Err(status) => {
+            let error = dns_error(rt, status, host)?;
+            emit(rt, socket, &EV_LOOKUP, &[error, Value::UNDEFINED, Value::UNDEFINED, host])?;
+            tick(rt, &DESTROY_TICK, &[socket, error])?;
+            return Ok(Value::UNDEFINED);
+        }
+        Ok(addresses) => addresses,
+    };
+    if addresses.is_empty() {
+        let shown = to_text(rt, host)?;
+        let error = new_error(rt, &JS_ERROR_TYPE, &format!("getaddrinfo ENOTFOUND {shown}"))?;
+        let code = text(rt, "ENOTFOUND")?;
+        set_named(rt, error, "code", code)?;
+        let syscall = text(rt, "getaddrinfo")?;
+        set_named(rt, error, "syscall", syscall)?;
+        set_named(rt, error, "hostname", host)?;
+        tick(rt, &DESTROY_TICK, &[socket, error])?;
+        return Ok(Value::UNDEFINED);
+    }
+    let mut first_ip = Value::UNDEFINED;
+    for (index, (ip_str, fam)) in addresses.iter().enumerate() {
+        let ip = text(rt, ip_str)?;
+        if index == 0 {
+            first_ip = ip;
+        }
+        emit(rt, socket, &EV_LOOKUP, &[Value::NONE, ip, int_value(i64::from(*fam)), host])?;
+        if !js_truthy(field(rt, socket, &CONNECTING)?) {
+            return Ok(Value::UNDEFINED);
+        }
+    }
+    if addresses.len() == 1 {
+        invoke(rt, socket, &UNREF_TIMER, &[])?;
+        internal_connect(rt, socket, first_ip, port, addresses[0].1, local_address, local_port)?;
+        return Ok(Value::UNDEFINED);
+    }
+    let preferred = addresses[0].1;
+    let mut g0 = Vec::with_capacity(addresses.len());
+    let mut g1 = Vec::with_capacity(addresses.len());
+    for (ip, fam) in addresses.iter() {
+        if *fam == preferred {
+            g0.push((ip.clone(), *fam));
+        } else {
+            g1.push((ip.clone(), *fam));
+        }
+    }
+    let mut ordered = Vec::with_capacity(g0.len() + g1.len());
+    for index in 0..g0.len().max(g1.len()) {
+        if let Some(entry) = g0.get(index) {
+            ordered.push(entry.clone());
+        }
+        if let Some(entry) = g1.get(index) {
+            ordered.push(entry.clone());
+        }
+    }
+    let ordered = wrap_lookup(rt, Ok(std::sync::Arc::new(ordered)))?;
+    let attempted = list::from_slice(rt, &[])?;
+    assign(rt, socket, &ATTEMPTED, attempted)?;
+    let errors = list::from_slice(rt, &[])?;
+    let class = Attempts::JS.install(vm_of(rt))?;
+    let attempts = Attempts {
+        socket,
+        addresses: ordered,
+        current: Cell::new(0),
+        port,
+        local_port,
+        timeout: number_of(timeout),
+        timer: Slot::new(Value::NONE),
+        errors,
+    };
+    let context = crate::binding::class_alloc(rt, class, attempts)?;
+    invoke(rt, socket, &UNREF_TIMER, &[])?;
+    internal_connect_multiple(rt, context, false)?;
+    Ok(Value::UNDEFINED)
 }
 
 /// `internalConnect` on the next tick for a literal address, unless the connect was given up.
@@ -3089,7 +3316,16 @@ fn internal_connect_multiple(rt: &mut Rt, context: Value, canceled: bool) -> PyR
     if js_truthy(field(rt, socket, &ABORTED)?) {
         return Ok(());
     }
-    let count = length_of(rt, attempts.addresses)?;
+    let direct_entry = objects::native::get::<DirectLookup>(&attempts.addresses).map(|direct| {
+        match &direct.result {
+            Ok(list) => (list.len(), list.get(attempts.current.get()).cloned()),
+            Err(_) => (0, None),
+        }
+    });
+    let count = match &direct_entry {
+        Some((count, _)) => *count,
+        None => length_of(rt, attempts.addresses)?,
+    };
     if canceled || attempts.current.get() >= count {
         let errors = Gc::<List>::exact(attempts.errors).expect("errors are an array");
         let error = if list::len(errors) == 0 {
@@ -3110,10 +3346,16 @@ fn internal_connect_multiple(rt: &mut Rt, context: Value, canceled: bool) -> PyR
         assign(rt, socket, &K_HANDLE, fresh)?;
         init_socket_handle(rt, socket)?;
     }
-    let entry = item(rt, attempts.addresses, current)?;
-    let address = field(rt, entry, &ADDRESS)?;
-    let family = field(rt, entry, &FAMILY)?;
-    let address_type = if super::number_is(family, 6) { 6 } else { 4 };
+    let (address, address_type) = match direct_entry {
+        Some((_, Some((ip_str, fam)))) => (text(rt, &ip_str)?, fam),
+        _ => {
+            let entry = item(rt, attempts.addresses, current)?;
+            let address = field(rt, entry, &ADDRESS)?;
+            let family = field(rt, entry, &FAMILY)?;
+            let address_type = if super::number_is(family, 6) { 6 } else { 4 };
+            (address, address_type)
+        }
+    };
     let (port, local_port) = (attempts.port, attempts.local_port);
     let local = if js_truthy(local_port) { local_binding(rt, Value::UNDEFINED, local_port, address_type)? } else { None };
     let request = new_request(rt, address, port, address_type, local, context, current)?;
@@ -3724,12 +3966,81 @@ fn close_server(rt: &mut Rt, server: Value, _: &[Value]) -> PyResult<Value> {
 /// Node's `lookupAndListen`: resolves `host`, then listens on its first usable address.
 fn lookup_and_listen(rt: &mut Rt, server: Value, port: i32, host: Value, backlog: Value, flags: Value) -> PyResult<()> {
     let id = field(rt, server, &LISTENING_ID)?;
+    if host.is_str() && crate::js_runtime::library::loaded(vm_of(rt), "node:dns")?.is_none() {
+        let literal = family_of_value(rt, host)?;
+        if literal != 0 {
+            return tick(
+                rt,
+                &LISTEN_LITERAL,
+                &[server, host, int_value(i64::from(port)), int_value(i64::from(literal)), backlog, flags, id],
+            );
+        }
+        if let Some(host_str) = Gc::<Str>::exact(host)
+            && let Ok(host_cstr) = std::ffi::CString::new(rust_text(host_str))
+        {
+            let captured = env(rt, &[server, host, int_value(i64::from(port)), backlog, flags, id])?;
+            let callback = bound(rt, &DIRECT_LISTEN_LOOKED_UP, captured)?;
+            if let Some(immediate) = net_native::lookup_direct(vm_of(rt), host_cstr, 0, 0, callback)? {
+                abi::rooted(rt, 2, |rt, roots| {
+                    roots.set(0, callback);
+                    let wrapped = wrap_lookup(rt, immediate)?;
+                    roots.set(1, wrapped);
+                    crate::js_runtime::host::new_immediate(vm_of(rt), roots[0], &[roots[1]])?;
+                    Ok(())
+                })?;
+            }
+            return Ok(());
+        }
+    }
     let options = new_object(rt)?;
     assign(rt, options, &ALL, Value::TRUE)?;
     let captured = env(rt, &[server, int_value(i64::from(port)), backlog, flags, id])?;
     let callback = bound(rt, &LISTEN_LOOKED_UP, captured)?;
     let lookup = export_of(vm_of(rt), "node:dns", "lookup")?;
     call_this(rt, lookup, Value::UNDEFINED, &[host, options, callback]).map(drop)
+}
+
+/// `nextTick` callback for `lookup_and_listen` on a literal IP address.
+static LISTEN_LITERAL: MethodDef = closure("lookupAndListen", listen_literal);
+
+fn listen_literal(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let [server, address, port, family, backlog, flags, id] =
+        [0, 1, 2, 3, 4, 5, 6].map(|index| args.get(index).copied().unwrap_or(Value::UNDEFINED));
+    if field(rt, server, &LISTENING_ID)? != id {
+        return Ok(Value::UNDEFINED);
+    }
+    invoke(rt, server, &LISTEN2, &[address, port, family, backlog, Value::UNDEFINED, flags])
+}
+
+/// Direct `net_native::lookup_direct` callback for `lookup_and_listen`.
+static DIRECT_LISTEN_LOOKED_UP: MethodDef = closure("lookupAndListen", direct_listen_looked_up);
+
+fn direct_listen_looked_up(rt: &mut Rt, captured: Value, args: &[Value]) -> PyResult<Value> {
+    let [server, host, port, backlog, flags, id] =
+        [0, 1, 2, 3, 4, 5].map(|index| env_item(captured, index));
+    if field(rt, server, &LISTENING_ID)? != id {
+        return Ok(Value::UNDEFINED);
+    }
+    let wrapped = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let Some(result) = objects::native::get::<DirectLookup>(&wrapped).map(|d| d.result.clone()) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let addresses = match result {
+        Err(status) => {
+            let error = dns_error(rt, status, host)?;
+            return emit(rt, server, &EV_ERROR, &[error]);
+        }
+        Ok(addresses) => addresses,
+    };
+    let chosen = addresses
+        .iter()
+        .find(|(ip, _)| !is_link_local(ip))
+        .or_else(|| addresses.first());
+    let (address, family) = match chosen {
+        Some((ip, fam)) => (text(rt, ip)?, int_value(i64::from(if *fam != 0 { *fam } else { 4 }))),
+        None => (Value::UNDEFINED, int_value(4)),
+    };
+    invoke(rt, server, &LISTEN2, &[address, port, family, backlog, Value::UNDEFINED, flags])
 }
 
 /// The `dns.lookup` callback of `lookupAndListen`.

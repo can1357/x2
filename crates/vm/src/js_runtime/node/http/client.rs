@@ -1035,9 +1035,11 @@ pub(super) fn on_incoming(rt: &mut Rt, parser: Value, res: Value, keep_alive: bo
     }
     super::stop_perf(rt, req, &super::CLIENT_STATISTICS, "responsePerfDetail", &[res])?;
     put(rt, req, &RES, res)?;
-    put(rt, res, &REQ, req)?;
     let on_end = RESPONSE_ON_END.get(rt)?;
+    // Attach the first listener (setting `_eventsCount`) before `req`, matching
+    // server `IncomingMessage`'s property insertion order so `res` stays inline.
     listen(rt, res, &super::ON, &END, on_end)?;
+    put(rt, res, &REQ, req)?;
     let on_finish = REQUEST_ON_FINISH.get(rt)?;
     listen(rt, req, &super::ON, &FINISH, on_finish)?;
     let on_timeout = RESPONSE_ON_TIMEOUT.get(rt)?;

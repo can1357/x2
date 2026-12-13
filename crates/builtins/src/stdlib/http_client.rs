@@ -126,16 +126,26 @@ const LATE: [&str; 36] = [
 ];
 
 // The module globals the natives read at call time.
+static G_BAD_STATUS_LINE: ops::ModuleGlobal =
+    ops::ModuleGlobal::new("http.client", "BadStatusLine");
 static G_CANNOT_SEND_HEADER: ops::ModuleGlobal =
     ops::ModuleGlobal::new("http.client", "CannotSendHeader");
 static G_CANNOT_SEND_REQUEST: ops::ModuleGlobal =
     ops::ModuleGlobal::new("http.client", "CannotSendRequest");
+static G_CONTINUE: ops::ModuleGlobal = ops::ModuleGlobal::new("http.client", "CONTINUE");
 static G_HTTP_EXCEPTION: ops::ModuleGlobal = ops::ModuleGlobal::new("http.client", "HTTPException");
 static G_INVALID_URL: ops::ModuleGlobal = ops::ModuleGlobal::new("http.client", "InvalidURL");
 static G_LINE_TOO_LONG: ops::ModuleGlobal = ops::ModuleGlobal::new("http.client", "LineTooLong");
 static G_METHOD_PATTERN: ops::ModuleGlobal =
     ops::ModuleGlobal::new("http.client", "_contains_disallowed_method_pchar_re");
+static G_NO_CONTENT: ops::ModuleGlobal = ops::ModuleGlobal::new("http.client", "NO_CONTENT");
 static G_NOT_CONNECTED: ops::ModuleGlobal = ops::ModuleGlobal::new("http.client", "NotConnected");
+static G_NOT_MODIFIED: ops::ModuleGlobal = ops::ModuleGlobal::new("http.client", "NOT_MODIFIED");
+static G_PARSE_HEADERS: ops::ModuleGlobal = ops::ModuleGlobal::new("http.client", "parse_headers");
+static G_REMOTE_DISCONNECTED: ops::ModuleGlobal =
+    ops::ModuleGlobal::new("http.client", "RemoteDisconnected");
+static G_UNKNOWN_PROTOCOL: ops::ModuleGlobal =
+    ops::ModuleGlobal::new("http.client", "UnknownProtocol");
 static G_URL_PATTERN: ops::ModuleGlobal =
     ops::ModuleGlobal::new("http.client", "_contains_disallowed_url_pchar_re");
 static G_VALUE_ERROR: ops::ModuleGlobal = ops::ModuleGlobal::new("http.client", "ValueError");
@@ -150,6 +160,8 @@ static G_IS_ILLEGAL_HEADER_VALUE: ops::ModuleGlobal =
 static G_IS_LEGAL_HEADER_NAME: ops::ModuleGlobal =
     ops::ModuleGlobal::new("http.client", "_is_legal_header_name");
 static G_MAXHEADERS: ops::ModuleGlobal = ops::ModuleGlobal::new("http.client", "_MAXHEADERS");
+static G_MAXINTERIM: ops::ModuleGlobal =
+    ops::ModuleGlobal::new("http.client", "_MAXINTERIMRESPONSES");
 static G_MAXLINE: ops::ModuleGlobal = ops::ModuleGlobal::new("http.client", "_MAXLINE");
 static G_PARSE_HEADER_LINES: ops::ModuleGlobal =
     ops::ModuleGlobal::new("http.client", "_parse_header_lines");
@@ -179,7 +191,27 @@ enum Original {
     UrlPattern,
     MethodPattern,
     Parser,
+    ParseHeadersNative,
+    MessageGet,
+    Compat32,
+    Continue,
+    NoContent,
+    NotModified,
 }
+
+/// The replaced functions of `HTTPResponse`.
+static RESPONSE: StateKey = StateKey::new("http.client.HTTPResponse");
+
+/// `HTTPResponse`'s natives (ADR 0228).
+const RESPONSE_METHODS: [(&str, &MethodDef); 3] = [
+    ("_read_status", Response::PY__READ_STATUS),
+    ("begin", Response::PY_BEGIN),
+    ("_check_close", Response::PY__CHECK_CLOSE),
+];
+
+const READ_STATUS_INDEX: usize = 0;
+const BEGIN_INDEX: usize = 1;
+const CHECK_CLOSE_INDEX: usize = 2;
 
 /// The replaced functions of `HTTPConnection`.
 static CONNECTION: StateKey = StateKey::new("http.client.HTTPConnection");
@@ -340,7 +372,7 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     let exception = lookup(vm, namespace, "HTTPException")?.expect("a member");
     bind(vm, namespace, "error", exception)?;
 
-    let mut originals = Vec::with_capacity(9);
+    let mut originals = Vec::with_capacity(15);
     for name in [
         "parse_headers",
         "_read_headers",
@@ -349,16 +381,26 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     ] {
         originals.push(lookup(vm, namespace, name)?.expect("a member"));
     }
+    let http_message = originals[Original::HttpMessage as usize];
     originals.extend(validators);
     let email = lookup(vm, namespace, "email")?.expect("imported");
     let parser = attr(vm, email, "parser")?;
     originals.push(attr(vm, parser, "Parser")?);
+    let function =
+        descr::new_native_function(&mut vm.rt, Functions::PY_PARSE_HEADERS, target.module)?;
+    originals.push(function);
+    originals.push(attr(vm, http_message, "get")?);
+    let policybase = attr(vm, email, "_policybase")?;
+    originals.push(attr(vm, policybase, "compat32")?);
+    for name in ["CONTINUE", "NO_CONTENT", "NOT_MODIFIED"] {
+        originals.push(lookup(vm, namespace, name)?.expect("bound from HTTPStatus"));
+    }
     let kept = tuple::from_slice(&mut vm.rt, &originals)?;
     vm.set_state(&ORIGINALS, kept);
 
-    let function =
-        descr::new_native_function(&mut vm.rt, Functions::PY_PARSE_HEADERS, target.module)?;
     bind(vm, namespace, "parse_headers", function)?;
+    let response = lookup(vm, namespace, "HTTPResponse")?.expect("a member");
+    methods::install(vm, target, response, &RESPONSE_METHODS, &RESPONSE)?;
     let connection = lookup(vm, namespace, "HTTPConnection")?.expect("a member");
     methods::install(vm, target, connection, &CONNECTION_METHODS, &CONNECTION)
 }
@@ -476,6 +518,37 @@ static VALIDATE_PATH: Name = Name::new("_validate_path");
 static ENCODE_CHUNKED: Name = Name::new("encode_chunked");
 static CLASS_KEYWORD: Name = Name::new("_class");
 static MAX_HEADERS_KEYWORD: Name = Name::new("_max_headers");
+static FP: Name = Name::new("fp");
+static HEADERS_ATTR: Name = Name::new("headers");
+static MSG_ATTR: Name = Name::new("msg");
+static CODE_ATTR: Name = Name::new("code");
+static STATUS_ATTR: Name = Name::new("status");
+static REASON_ATTR: Name = Name::new("reason");
+static VERSION_ATTR: Name = Name::new("version");
+static CHUNKED_ATTR: Name = Name::new("chunked");
+static CHUNK_LEFT_ATTR: Name = Name::new("chunk_left");
+static WILL_CLOSE_ATTR: Name = Name::new("will_close");
+static LENGTH_ATTR: Name = Name::new("length");
+static MAX_HEADERS_ATTR: Name = Name::new("_max_headers");
+static CLOSE_CONN: Name = Name::new("_close_conn");
+static READ_STATUS_NAME: Name = Name::new("_read_status");
+static CHECK_CLOSE_NAME: Name = Name::new("_check_close");
+static GET: Name = Name::new("get");
+static POLICY: Name = Name::new("policy");
+static SPLIT: Name = Name::new("split");
+static STRIP: Name = Name::new("strip");
+static S_STATUS_LINE: Name = Name::new("status line");
+static S_REMOTE_CLOSED: Name =
+    Name::new("Remote end closed connection without response");
+static S_HTTP_PREFIX: Name = Name::new("HTTP/");
+static S_HTTP_10: Name = Name::new("HTTP/1.0");
+static S_HTTP_09: Name = Name::new("HTTP/0.9");
+static S_HTTP_1_DOT: Name = Name::new("HTTP/1.");
+static S_HEAD: Name = Name::new("HEAD");
+static S_TRANSFER_ENCODING: Name = Name::new("transfer-encoding");
+static S_CONTENT_LENGTH: Name = Name::new("content-length");
+static S_CHUNKED: Name = Name::new("chunked");
+static S_INTERIM_SUFFIX: Name = Name::new(" interim responses");
 
 static S_BAD_METHOD: Name = Name::new("method can't contain control characters. ");
 static S_BAD_URL: Name = Name::new("URL can't contain control characters. ");
@@ -884,6 +957,537 @@ fn join_bytes(rt: &mut Rt, separator: &[u8], parts: Value) -> PyResult<Value> {
     static JOIN: Name = Name::new("join");
     let separator = objects::bytes::from_bytes(rt, separator)?;
     call(rt, separator, &JOIN, &[parts])
+}
+
+/// The natives of `HTTPResponse` (ADR 0228).
+struct Response;
+
+#[native(py, open, module = "http.client", name = "HTTPResponse")]
+impl Response {
+    /// Reads and parses the HTTP status line.
+    #[native(signature = "(self)", doc = "")]
+    fn _read_status(this: This, rt: &mut Rt) -> PyResult<Value> {
+        let response = this.value();
+        if debugging(rt, response)? {
+            return call_original(rt, &RESPONSE, READ_STATUS_INDEX, response, &[]);
+        }
+        let (version, status, reason) = read_status_parts(rt, response)?;
+        tuple::from_slice(rt, &[version, status, reason])
+    }
+
+    /// Reads the status line and headers, then sets response framing attributes.
+    #[native(signature = "(self, *, _max_headers=None)", doc = "")]
+    fn begin(this: This, rt: &mut Rt, max_headers: Option<Value>) -> PyResult<()> {
+        let response = this.value();
+        let max_headers = max_headers.unwrap_or(Value::NONE);
+        if !get(rt, response, &HEADERS_ATTR)?.is_none() {
+            return Ok(());
+        }
+        let fast = !debugging(rt, response)?
+            && unpatched(
+                rt,
+                response,
+                &G_PARSE_HEADERS,
+                Original::ParseHeadersNative,
+            )?
+            && unpatched(rt, response, &G_CONTINUE, Original::Continue)?
+            && unpatched(rt, response, &G_NO_CONTENT, Original::NoContent)?
+            && unpatched(rt, response, &G_NOT_MODIFIED, Original::NotModified)?
+            && protocol::method(rt, response, &READ_STATUS_NAME)?.is(Self::PY__READ_STATUS)
+            && limit(rt, response, &G_MAXLINE)?.is_some()
+            && limit(rt, response, &G_MAXINTERIM)?.is_some_and(|n| n >= 1);
+        if !fast {
+            let function = methods::original(rt, &RESPONSE, BEGIN_INDEX)?;
+            return ops::call_keywords(
+                rt,
+                function,
+                &[response, max_headers],
+                &[&MAX_HEADERS_KEYWORD],
+            )
+            .map(drop);
+        }
+        set(rt, response, &MAX_HEADERS_ATTR, max_headers)?;
+        let max_interim = limit(rt, response, &G_MAXINTERIM)?.expect("checked above");
+        let mut parsed = None;
+        for _ in 0..max_interim {
+            let (version, status, reason) = read_status_parts(rt, response)?;
+            if status.is_int() && status.as_int() == 100 {
+                let fp = get(rt, response, &FP)?;
+                let read_fn = ops::global(rt, response, &G_READ_HEADERS)?;
+                objects::call::call(rt, read_fn, &[fp, max_headers], Value::NONE)?;
+                continue;
+            }
+            parsed = Some((version, status, reason));
+            break;
+        }
+        let Some((version, status, reason)) = parsed else {
+            let head = text(rt, &S_GOT_MORE)?;
+            let limit_val = ops::global(rt, response, &G_MAXINTERIM)?;
+            let tail = text(rt, &S_INTERIM_SUFFIX)?;
+            let message = ops::fstring(rt, &[head, limit_val, tail])?;
+            return Err(raise_global(rt, response, &G_HTTP_EXCEPTION, &[message]));
+        };
+        set(rt, response, &CODE_ATTR, status)?;
+        set(rt, response, &STATUS_ATTR, status)?;
+        let stripped = strip_reason(rt, reason)?;
+        set(rt, response, &REASON_ATTR, stripped)?;
+        let version_num = parse_version_code(rt, version)?;
+        let Some(version_num) = version_num else {
+            return Err(raise_global(rt, response, &G_UNKNOWN_PROTOCOL, &[version]));
+        };
+        set(
+            rt,
+            response,
+            &VERSION_ATTR,
+            Value::int(version_num).expect("10 or 11"),
+        )?;
+        let fp = get(rt, response, &FP)?;
+        let headers = Functions::parse_headers(rt, fp, None, Some(max_headers))?;
+        set(rt, response, &HEADERS_ATTR, headers)?;
+        set(rt, response, &MSG_ATTR, headers)?;
+
+        let scanned = fast_scan_http_message(rt, headers)?;
+        let tr_enc = match &scanned {
+            Some(s) => s.transfer_encoding.unwrap_or(Value::NONE),
+            None => {
+                let key = text(rt, &S_TRANSFER_ENCODING)?;
+                call(rt, headers, &GET, &[key])?
+            }
+        };
+        let chunked = is_chunked_header(rt, tr_enc)?;
+        set(rt, response, &CHUNKED_ATTR, Value::from_bool(chunked))?;
+        if chunked {
+            set(rt, response, &CHUNK_LEFT_ATTR, Value::NONE)?;
+        }
+
+        let check_close = protocol::method(rt, response, &CHECK_CLOSE_NAME)?;
+        let will_close = if check_close.is(Self::PY__CHECK_CLOSE) {
+            if let Some(s) = &scanned {
+                check_close_scanned(version_num, s)
+            } else {
+                let value = Self::_check_close(this, rt)?;
+                truthy(rt, value)?
+            }
+        } else {
+            let value = check_close.call(rt, &[], Value::NONE)?;
+            truthy(rt, value)?
+        };
+        set(rt, response, &WILL_CLOSE_ATTR, Value::from_bool(will_close))?;
+
+        let raw_length = match &scanned {
+            Some(s) => s.content_length.unwrap_or(Value::NONE),
+            None => {
+                let key = text(rt, &S_CONTENT_LENGTH)?;
+                call(rt, headers, &GET, &[key])?
+            }
+        };
+        let mut length = if !chunked && truthy(rt, raw_length)? {
+            parse_content_length(rt, raw_length)?
+        } else {
+            Value::NONE
+        };
+        let status_i64 = if status.is_int() { status.as_int() } else { -1 };
+        let no_body_status =
+            status_i64 == 204 || status_i64 == 304 || (100..200).contains(&status_i64);
+        let is_head = if no_body_status {
+            false
+        } else {
+            let method = get(rt, response, &METHOD)?;
+            Gc::<Str>::exact(method).is_some_and(|s| string::narrow_units(&s) == Some(b"HEAD"))
+                || (!method.is_none()
+                    && !method.is_str()
+                    && ops::compare_text(rt, method, RichOp::Eq, &S_HEAD)?)
+        };
+        if no_body_status || is_head {
+            length = Value::int(0).expect("zero");
+        }
+        set(rt, response, &LENGTH_ATTR, length)?;
+        if !will_close && !chunked && length.is_none() {
+            set(rt, response, &WILL_CLOSE_ATTR, Value::TRUE)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the connection will close at the end of this response.
+    #[native(signature = "(self)", doc = "")]
+    fn _check_close(this: This, rt: &mut Rt) -> PyResult<Value> {
+        let response = this.value();
+        let headers = get(rt, response, &HEADERS_ATTR)?;
+        if let Some(scanned) = fast_scan_http_message(rt, headers)? {
+            let version = get(rt, response, &VERSION_ATTR)?;
+            let version_num = if version.is_int() {
+                if version.as_int() == 11 { 11 } else { 0 }
+            } else if objects::compare::compare_bool(
+                rt,
+                version,
+                Value::int(11).expect("11"),
+                RichOp::Eq,
+            )? {
+                11
+            } else {
+                0
+            };
+            return Ok(Value::from_bool(check_close_scanned(version_num, &scanned)));
+        }
+        call_original(rt, &RESPONSE, CHECK_CLOSE_INDEX, response, &[])
+    }
+}
+
+const fn is_ascii_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+const fn is_latin1_extra_ws(b: u8) -> bool {
+    matches!(b, 0x1c..=0x1f | 0x85 | 0xa0)
+}
+
+/// Fast ASCII status-line split matching `str.split(None, 2)` for standard `HTTP/x.y NNN ...` lines.
+fn parse_plain_status(bytes: &[u8]) -> Option<(&[u8], i64, &[u8])> {
+    if !bytes.starts_with(b"HTTP/") {
+        return None;
+    }
+    let ver_end = bytes
+        .iter()
+        .position(|&b| is_ascii_ws(b) || is_latin1_extra_ws(b))?;
+    if is_latin1_extra_ws(bytes[ver_end]) || !bytes[..ver_end].is_ascii() {
+        return None;
+    }
+    let version = &bytes[..ver_end];
+    let mut i = ver_end;
+    while i < bytes.len() && is_ascii_ws(bytes[i]) {
+        i += 1;
+    }
+    if i + 3 > bytes.len() {
+        return None;
+    }
+    let (d0, d1, d2) = (bytes[i], bytes[i + 1], bytes[i + 2]);
+    if !(b'1'..=b'9').contains(&d0) || !d1.is_ascii_digit() || !d2.is_ascii_digit() {
+        return None;
+    }
+    let after_status = i + 3;
+    if after_status < bytes.len() && !is_ascii_ws(bytes[after_status]) {
+        return None;
+    }
+    let status = i64::from(d0 - b'0') * 100 + i64::from(d1 - b'0') * 10 + i64::from(d2 - b'0');
+    let mut j = after_status;
+    while j < bytes.len() && is_ascii_ws(bytes[j]) {
+        j += 1;
+    }
+    if j < bytes.len() && is_latin1_extra_ws(bytes[j]) {
+        return None;
+    }
+    Some((version, status, &bytes[j..]))
+}
+
+/// Reads one status line from `response.fp` and returns `(version, status, reason)`.
+fn read_status_parts(rt: &mut Rt, response: Value) -> PyResult<(Value, Value, Value)> {
+    let maxline_val = ops::global(rt, response, &G_MAXLINE)?;
+    let one = Value::int(1).expect("one");
+    let size = add(rt, maxline_val, one)?;
+    let fp = get(rt, response, &FP)?;
+    let raw = call(rt, fp, &READLINE, &[size])?;
+    if let Some(data) = ops::exact_bytes(rt, raw)
+        && let Some(maxline) = maxline_val
+            .is_int()
+            .then(|| usize::try_from(maxline_val.as_int()).ok())
+            .flatten()
+    {
+        let bytes = objects::bytes::as_bytes(&data);
+        if bytes.len() > maxline {
+            let what = text(rt, &S_STATUS_LINE)?;
+            return Err(raise_global(rt, response, &G_LINE_TOO_LONG, &[what]));
+        }
+        if bytes.is_empty() {
+            let msg = text(rt, &S_REMOTE_CLOSED)?;
+            return Err(raise_global(rt, response, &G_REMOTE_DISCONNECTED, &[msg]));
+        }
+        if let Some((ver_bytes, status, reason_bytes)) = parse_plain_status(bytes) {
+            // SAFETY: `parse_plain_status` checked that `ver_bytes` is ASCII.
+            let version = unsafe { string::from_ascii_unchecked(rt, ver_bytes)? };
+            let reason = if reason_bytes.is_empty() {
+                text(rt, &S_EMPTY)?
+            } else {
+                string::from_latin1(rt, reason_bytes)?
+            };
+            return Ok((version, Value::int(status).expect("100..=999"), reason));
+        }
+        let line = string::from_latin1(rt, bytes)?;
+        return finish_read_status(rt, response, line);
+    }
+    let encoding = text(rt, &S_LATIN_1)?;
+    let str_class = rt.ty(BuiltinType::Str).value(rt);
+    let line = objects::call::call(rt, str_class, &[raw, encoding], Value::NONE)?;
+    let len = Value::int(i64::try_from(container::len(rt, line)?).unwrap_or(i64::MAX))
+        .unwrap_or(Value::NONE);
+    let maxline_val = ops::global(rt, response, &G_MAXLINE)?;
+    if objects::compare::compare_bool(rt, len, maxline_val, RichOp::Gt)? {
+        let what = text(rt, &S_STATUS_LINE)?;
+        return Err(raise_global(rt, response, &G_LINE_TOO_LONG, &[what]));
+    }
+    if !truthy(rt, line)? {
+        let msg = text(rt, &S_REMOTE_CLOSED)?;
+        return Err(raise_global(rt, response, &G_REMOTE_DISCONNECTED, &[msg]));
+    }
+    finish_read_status(rt, response, line)
+}
+
+/// Reference fallback for unusual or invalid status lines already read into `line`.
+fn finish_read_status(rt: &mut Rt, response: Value, line: Value) -> PyResult<(Value, Value, Value)> {
+    let two = Value::int(2).expect("two");
+    let parts = call(rt, line, &SPLIT, &[Value::NONE, two])?;
+    let count = container::len(rt, parts)?;
+    let (version, status_str, reason) = if count == 3 {
+        let [v, s, r] = ops::unpack::<3>(rt, parts)?;
+        (v, s, r)
+    } else if count == 2 {
+        let [v, s] = ops::unpack::<2>(rt, parts)?;
+        (v, s, text(rt, &S_EMPTY)?)
+    } else {
+        (text(rt, &S_EMPTY)?, Value::NONE, text(rt, &S_EMPTY)?)
+    };
+    if !starts_with(rt, version, &S_HTTP_PREFIX)? {
+        call(rt, response, &CLOSE_CONN, &[])?;
+        return Err(raise_global(rt, response, &G_BAD_STATUS_LINE, &[line]));
+    }
+    let int_class = rt.ty(BuiltinType::Int).value(rt);
+    let status = match objects::call::call(rt, int_class, &[status_str], Value::NONE) {
+        Ok(value) => value,
+        Err(_) if rt.pending_matches(objects::Exc::ValueError) => {
+            let err = rt.take_exception();
+            return ops::with_handled(rt, err, |rt| {
+                let class = ops::global(rt, response, &G_BAD_STATUS_LINE)?;
+                Err(ops::raise_in_handler(rt, err, class, &[line]))
+            });
+        }
+        Err(raised) => return Err(raised),
+    };
+    let low = Value::int(100).expect("100");
+    let high = Value::int(999).expect("999");
+    if objects::compare::compare_bool(rt, status, low, RichOp::Lt)?
+        || objects::compare::compare_bool(rt, status, high, RichOp::Gt)?
+    {
+        return Err(raise_global(rt, response, &G_BAD_STATUS_LINE, &[line]));
+    }
+    Ok((version, status, reason))
+}
+
+/// `reason.strip()`, avoiding a Python call for narrow strings without extra Latin-1 whitespace.
+fn strip_reason(rt: &mut Rt, reason: Value) -> PyResult<Value> {
+    if let Some(s) = Gc::<Str>::exact(reason)
+        && let Some(bytes) = string::narrow_units(&s)
+    {
+        let mut start = 0;
+        let mut end = bytes.len();
+        while start < end && is_ascii_ws(bytes[start]) {
+            start += 1;
+        }
+        while end > start && is_ascii_ws(bytes[end - 1]) {
+            end -= 1;
+        }
+        if start == end {
+            return text(rt, &S_EMPTY);
+        }
+        if !is_latin1_extra_ws(bytes[start]) && !is_latin1_extra_ws(bytes[end - 1]) {
+            if start == 0 && end == bytes.len() {
+                return Ok(reason);
+            }
+            return string::from_latin1(rt, &bytes[start..end]);
+        }
+    }
+    call(rt, reason, &STRIP, &[])
+}
+
+/// Maps `"HTTP/1.0"`/`"HTTP/0.9"` -> `10`, `"HTTP/1.*"` -> `11`, anything else -> `None`.
+fn parse_version_code(rt: &mut Rt, version: Value) -> PyResult<Option<i64>> {
+    if let Some(s) = Gc::<Str>::exact(version)
+        && let Some(bytes) = string::narrow_units(&s)
+    {
+        return Ok(match bytes {
+            b"HTTP/1.0" | b"HTTP/0.9" => Some(10),
+            b if b.starts_with(b"HTTP/1.") => Some(11),
+            _ => None,
+        });
+    }
+    if ops::compare_text(rt, version, RichOp::Eq, &S_HTTP_10)?
+        || ops::compare_text(rt, version, RichOp::Eq, &S_HTTP_09)?
+    {
+        Ok(Some(10))
+    } else if starts_with(rt, version, &S_HTTP_1_DOT)? {
+        Ok(Some(11))
+    } else {
+        Ok(None)
+    }
+}
+
+/// First values of the five headers `HTTPResponse.begin` / `_check_close` inspect.
+#[derive(Default)]
+struct ScannedHeaders {
+    transfer_encoding: Option<Value>,
+    connection: Option<Value>,
+    keep_alive: Option<Value>,
+    proxy_connection: Option<Value>,
+    content_length: Option<Value>,
+}
+
+/// Scans an exact, unpatched `HTTPMessage`'s `_headers` list in one pass when all entries are
+/// narrow `(str, str)` pairs under `compat32`.
+fn fast_scan_http_message(rt: &mut Rt, headers: Value) -> PyResult<Option<ScannedHeaders>> {
+    if rt.type_of(headers).value(rt) != original(rt, Original::HttpMessage)? {
+        return Ok(None);
+    }
+    let found = protocol::method(rt, headers, &GET)?;
+    if found.receiver() != headers || found.callable() != original(rt, Original::MessageGet)? {
+        return Ok(None);
+    }
+    if get(rt, headers, &POLICY)? != original(rt, Original::Compat32)? {
+        return Ok(None);
+    }
+    let raw = get(rt, headers, &RAW_HEADERS)?;
+    let Some(items) = Gc::<List>::exact(raw) else {
+        return Ok(None);
+    };
+    let mut out = ScannedHeaders::default();
+    for index in 0..list::len(items) {
+        let Some(entry) = list::item_at(items, index) else {
+            return Ok(None);
+        };
+        let Some(pair) = Gc::<tuple::Tuple>::exact(entry) else {
+            return Ok(None);
+        };
+        if tuple::len(pair) != 2 {
+            return Ok(None);
+        }
+        let key = tuple::item(pair, 0);
+        let val = tuple::item(pair, 1);
+        let (Some(key_str), Some(val_str)) = (Gc::<Str>::exact(key), Gc::<Str>::exact(val)) else {
+            return Ok(None);
+        };
+        let (Some(name), Some(_)) = (string::narrow_units(&key_str), string::narrow_units(&val_str))
+        else {
+            return Ok(None);
+        };
+        match name.len() {
+            10 if out.connection.is_none() && name.eq_ignore_ascii_case(b"connection") => {
+                out.connection = Some(val);
+            }
+            10 if out.keep_alive.is_none() && name.eq_ignore_ascii_case(b"keep-alive") => {
+                out.keep_alive = Some(val);
+            }
+            14 if out.content_length.is_none() && name.eq_ignore_ascii_case(b"content-length") => {
+                out.content_length = Some(val);
+            }
+            16 if out.proxy_connection.is_none()
+                && name.eq_ignore_ascii_case(b"proxy-connection") =>
+            {
+                out.proxy_connection = Some(val);
+            }
+            17 if out.transfer_encoding.is_none()
+                && name.eq_ignore_ascii_case(b"transfer-encoding") =>
+            {
+                out.transfer_encoding = Some(val);
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(out))
+}
+
+fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn value_contains_ci(value: Option<Value>, needle: &[u8]) -> bool {
+    value
+        .and_then(Gc::<Str>::exact)
+        .and_then(|s| string::narrow_units(&s).map(|b| contains_ignore_ascii_case(b, needle)))
+        .unwrap_or(false)
+}
+
+fn value_nonempty(value: Option<Value>) -> bool {
+    value
+        .and_then(Gc::<Str>::exact)
+        .is_some_and(|s| string::len(s) > 0)
+}
+
+/// `HTTPResponse._check_close` on [`ScannedHeaders`].
+fn check_close_scanned(version: i64, scanned: &ScannedHeaders) -> bool {
+    if version == 11 {
+        return value_contains_ci(scanned.connection, b"close");
+    }
+    if value_nonempty(scanned.keep_alive) {
+        return false;
+    }
+    if value_contains_ci(scanned.connection, b"keep-alive") {
+        return false;
+    }
+    if value_contains_ci(scanned.proxy_connection, b"keep-alive") {
+        return false;
+    }
+    true
+}
+
+/// `bool(tr_enc and tr_enc.lower() == "chunked")`.
+fn is_chunked_header(rt: &mut Rt, tr_enc: Value) -> PyResult<bool> {
+    if tr_enc.is_none() {
+        return Ok(false);
+    }
+    if let Some(s) = Gc::<Str>::exact(tr_enc)
+        && let Some(bytes) = string::narrow_units(&s)
+    {
+        return Ok(bytes.eq_ignore_ascii_case(b"chunked"));
+    }
+    if !truthy(rt, tr_enc)? {
+        return Ok(false);
+    }
+    ops::lower_equals(rt, tr_enc, &S_CHUNKED)
+}
+
+/// Parses a non-negative `Content-Length` header value, returning `None` on `ValueError` or `< 0`.
+fn parse_content_length(rt: &mut Rt, raw: Value) -> PyResult<Value> {
+    if let Some(s) = Gc::<Str>::exact(raw)
+        && let Some(bytes) = string::narrow_units(&s)
+    {
+        let mut start = 0;
+        let mut end = bytes.len();
+        while start < end && is_ascii_ws(bytes[start]) {
+            start += 1;
+        }
+        while end > start && is_ascii_ws(bytes[end - 1]) {
+            end -= 1;
+        }
+        let trimmed = &bytes[start..end];
+        if !trimmed.is_empty() && trimmed.len() <= 13 && trimmed.iter().all(u8::is_ascii_digit) {
+            let mut n = 0i64;
+            for &b in trimmed {
+                n = n * 10 + i64::from(b - b'0');
+            }
+            return Ok(Value::int(n).expect("<= 13 digits fits small int"));
+        }
+        if trimmed.len() >= 2
+            && trimmed[0] == b'-'
+            && trimmed[1..].iter().all(u8::is_ascii_digit)
+        {
+            return Ok(Value::NONE);
+        }
+    }
+    let int_class = rt.ty(BuiltinType::Int).value(rt);
+    match objects::call::call(rt, int_class, &[raw], Value::NONE) {
+        Ok(value) => {
+            let zero = Value::int(0).expect("zero");
+            if objects::compare::compare_bool(rt, value, zero, RichOp::Lt)? {
+                Ok(Value::NONE)
+            } else {
+                Ok(value)
+            }
+        }
+        Err(_) if rt.pending_matches(objects::Exc::ValueError) => {
+            rt.clear_exception();
+            Ok(Value::NONE)
+        }
+        Err(raised) => Err(raised),
+    }
 }
 
 /// The natives of `HTTPConnection` (ADR 0228).

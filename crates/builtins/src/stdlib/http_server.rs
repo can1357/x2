@@ -12,6 +12,8 @@
 //! request lines of the form `METHOD SP PATH SP HTTP/1.x` in Rust and runs the source's
 //! function for every other line.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use objects::compare::RichOp;
 use objects::list::{self, List};
 use objects::string::{self, Str};
@@ -22,7 +24,7 @@ use vm::{StateKey, VmThread};
 
 use super::port::methods::{self, call_original};
 use super::port::ops::{self, add, call, get, set, text, truthy};
-use super::port::{bind, lookup, members, reserve, str_list};
+use super::port::{attr, bind, lookup, members, reserve, str_list};
 
 /// The `http.server` port.
 pub static PORT: LibraryPort = LibraryPort {
@@ -99,6 +101,11 @@ static G_TIMEOUT_ERROR: ops::ModuleGlobal = ops::ModuleGlobal::new("http.server"
 
 /// The functions of the members' `BaseHTTPRequestHandler` the natives replaced.
 static ORIGINALS: StateKey = StateKey::new("http.server.BaseHTTPRequestHandler");
+/// `(time, time.time, email.utils.formatdate)` captured at module exec for `date_time_string`.
+static DATE_ORIGINALS: StateKey = StateKey::new("http.server.dateOriginals");
+/// Cached second and formatted RFC 2822 GMT date string for `date_time_string`.
+static DATE_SECOND: StateKey = StateKey::new("http.server.dateSecond");
+static DATE_VALUE: StateKey = StateKey::new("http.server.dateValue");
 
 /// `parse_request`'s index in [`METHODS`] (its source runs for unusual request lines).
 const PARSE_REQUEST: usize = 0;
@@ -134,6 +141,13 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     bind(vm, namespace, "DEFAULT_ERROR_CONTENT_TYPE", content_type)?;
     bind(vm, namespace, "nobody", Value::NONE)?;
     members::instantiate(vm, target, &members::HTTP_SERVER)?;
+    let time_mod = lookup(vm, namespace, "time")?.expect("imported");
+    let time_fn = attr(vm, time_mod, "time")?;
+    let email_mod = lookup(vm, namespace, "email")?.expect("imported");
+    let utils_mod = attr(vm, email_mod, "utils")?;
+    let formatdate = attr(vm, utils_mod, "formatdate")?;
+    let date_kept = tuple::from_slice(&mut vm.rt, &[time_mod, time_fn, formatdate])?;
+    vm.set_state(&DATE_ORIGINALS, date_kept);
     let class = lookup(vm, namespace, "BaseHTTPRequestHandler")?.expect("a member");
     methods::install(vm, target, class, &METHODS, &ORIGINALS)
 }
@@ -887,15 +901,52 @@ impl Handler {
         doc = "Return the current date and time formatted for a message header."
     )]
     fn date_time_string(this: This, rt: &mut Rt, timestamp: Option<Value>) -> PyResult<Value> {
+        const MAX_GMT_SECONDS: u64 = 253_402_300_799; // 9999-12-31 23:59:59 UTC
         let handler = this.value();
+        let orig = date_originals(rt);
         let mut timestamp = timestamp.unwrap_or(Value::NONE);
         if timestamp.is_none() {
-            let time = ops::global(rt, handler, &G_TIME)?;
-            timestamp = call(rt, time, &TIME, &[])?;
+            let time_mod = ops::global(rt, handler, &G_TIME)?;
+            if let Some(kept) = orig
+                && time_mod == tuple::item(kept, 0)
+                && get(rt, time_mod, &TIME)? == tuple::item(kept, 1)
+            {
+                let email = ops::global(rt, handler, &G_EMAIL)?;
+                let utils = get(rt, email, &UTILS)?;
+                let formatdate = get(rt, utils, &FORMATDATE)?;
+                if formatdate == tuple::item(kept, 2)
+                    && let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH)
+                    && dur.as_secs() <= MAX_GMT_SECONDS
+                {
+                    return format_http_date(rt, dur.as_secs());
+                }
+                let now = call(rt, time_mod, &TIME, &[])?;
+                return ops::call_keywords(rt, formatdate, &[now, Value::TRUE], &[&USEGMT]);
+            }
+            timestamp = call(rt, time_mod, &TIME, &[])?;
         }
         let email = ops::global(rt, handler, &G_EMAIL)?;
         let utils = get(rt, email, &UTILS)?;
         let formatdate = get(rt, utils, &FORMATDATE)?;
+        if let Some(kept) = orig
+            && formatdate == tuple::item(kept, 2)
+        {
+            let secs = if timestamp.is_int() && !timestamp.is_bool() {
+                u64::try_from(timestamp.as_int()).ok()
+            } else if timestamp.is_float() {
+                let f = timestamp.as_f64();
+                if f.is_finite() && f >= 0.0 && f <= MAX_GMT_SECONDS as f64 {
+                    Some(f as u64)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(secs) = secs.filter(|&s| s <= MAX_GMT_SECONDS) {
+                return format_http_date(rt, secs);
+            }
+        }
         ops::call_keywords(rt, formatdate, &[timestamp, Value::TRUE], &[&USEGMT])
     }
 
@@ -922,6 +973,71 @@ impl Handler {
         let address = get(rt, this.value(), &CLIENT_ADDRESS)?;
         container::getitem(rt, address, Value::int(0).expect("zero"))
     }
+}
+
+/// The `(time, time.time, email.utils.formatdate)` tuple saved during module exec.
+fn date_originals(rt: &mut Rt) -> Option<Gc<tuple::Tuple>> {
+    // SAFETY: natives run in the VmThread whose runtime they receive.
+    let kept = unsafe { VmThread::from_rt(rt) }.state(&DATE_ORIGINALS);
+    Gc::<tuple::Tuple>::exact(kept)
+}
+
+/// Formats `seconds` since the Unix epoch as RFC 2822 GMT (`"Thu, 01 Jan 1970 00:00:00 GMT"`),
+/// caching the most recent second per interpreter.
+fn format_http_date(rt: &mut Rt, seconds: u64) -> PyResult<Value> {
+    let key = Value::int(seconds as i64);
+    if let Some(key) = key {
+        // SAFETY: natives run in the VmThread whose runtime they receive.
+        let vm = unsafe { VmThread::from_rt(rt) };
+        if vm.state(&DATE_SECOND) == key {
+            let cached = vm.state(&DATE_VALUE);
+            if !cached.is_unbound() {
+                return Ok(cached);
+            }
+        }
+    }
+    const DAYS: [&[u8; 3]; 7] = [b"Thu", b"Fri", b"Sat", b"Sun", b"Mon", b"Tue", b"Wed"];
+    const MONTHS: [&[u8; 3]; 12] = [
+        b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun",
+        b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec",
+    ];
+    let days = seconds / 86_400;
+    let rest = (seconds % 86_400) as u32;
+    // Howard Hinnant's civil_from_days.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as usize;
+    let year = (yoe as i64 + era * 400 + i64::from(month <= 2)) as u32;
+    let hh = rest / 3600;
+    let mm = (rest % 3600) / 60;
+    let ss = rest % 60;
+    let wd = DAYS[(days % 7) as usize];
+    let mon = MONTHS[month - 1];
+    let d = |n: u32| b'0' + (n % 10) as u8;
+    let buf: [u8; 29] = [
+        wd[0], wd[1], wd[2], b',', b' ',
+        d(day / 10), d(day), b' ',
+        mon[0], mon[1], mon[2], b' ',
+        d(year / 1000), d(year / 100), d(year / 10), d(year), b' ',
+        d(hh / 10), d(hh), b':',
+        d(mm / 10), d(mm), b':',
+        d(ss / 10), d(ss), b' ',
+        b'G', b'M', b'T',
+    ];
+    // SAFETY: every byte of `buf` is printable ASCII.
+    let formatted = unsafe { string::from_ascii_unchecked(rt, &buf)? };
+    if let Some(key) = key {
+        // SAFETY: natives run in the VmThread whose runtime they receive.
+        let vm = unsafe { VmThread::from_rt(rt) };
+        vm.set_state(&DATE_SECOND, key);
+        vm.set_state(&DATE_VALUE, formatted);
+    }
+    Ok(formatted)
 }
 
 /// Calls the `send_header` a lookup found: the native's body when it is the port's own.
