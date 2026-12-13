@@ -170,13 +170,16 @@ pub fn percent(rt: &mut Rt, template: &'static Name, values: &[Value]) -> PyResu
 /// # Errors
 /// What a part's `__format__` raises.
 pub fn fstring(rt: &mut Rt, parts: &[Value]) -> PyResult<Value> {
-    let mut texts = Vec::with_capacity(parts.len());
-    for &part in parts {
-        texts.push(objects::format::format_value(rt, part, Value::UNBOUND, 0)?);
-    }
-    let empty = string::from_str(rt, "")?;
-    let empty = Gc::<Str>::exact(empty).expect("a new string");
-    string::join_utf16(rt, empty, &texts)
+    // The texts stay rooted while later parts format and the join allocates, either of which
+    // can collect (docs/contracts/gc.md, rule G1).
+    objects::runtime::try_rooted(rt, parts.len(), |rt, texts| {
+        for (index, &part) in parts.iter().enumerate() {
+            texts.set(index, objects::format::format_value(rt, part, Value::UNBOUND, 0)?);
+        }
+        let empty = string::from_str(rt, "")?;
+        let empty = Gc::<Str>::exact(empty).expect("a new string");
+        string::join_utf16(rt, empty, texts)
+    })
 }
 
 /// The `bytes` object `value` when its type is exactly `bytes`.

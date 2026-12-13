@@ -11,8 +11,7 @@ use super::support::{
     GENERATE_NEXT_VALUE_PRIVATE, IGNORE, INIT, ITEMS, KEYS, LAST_VALUES, MEMBER_NAMES_PRIVATE,
     SETITEM, VALUE, append, call, call_method, contains, eq, get, global, is_a, is_descriptor,
     is_dunder, is_internal_class, is_private, is_sunder, isinstance, iter, key_text, len, new_dict,
-    new_list, new_str, next, repr_text, set, setitem, small, split_names, to_list, tuple,
-    tuple_items, unpack,
+    new_list, new_str, next, repr_text, set, setitem, small, split_names, to_list, tuple, unpack,
 };
 
 /// The sunder names a class body may define.
@@ -220,9 +219,10 @@ fn new_member(rt: &mut Rt, this: Value, key: Value, mut value: Value) -> PyResul
         value = tuple(rt, &[value])?;
     }
     if is_a(rt, value, BuiltinType::Tuple) {
-        let items = tuple_items(value).expect("a tuple");
+        let items = objects::Gc::<objects::tuple::Tuple>::downcast(value).expect("a tuple");
+        let items = objects::tuple::as_slice(&items);
         let mut any_auto = false;
-        for &item in &items {
+        for &item in items {
             if is_auto(rt, this, item)? {
                 any_auto = true;
                 break;
@@ -233,7 +233,7 @@ fn new_member(rt: &mut Rt, this: Value, key: Value, mut value: Value) -> PyResul
             // top-level auto() usage (not contained in any other data structure)
             let auto_valued = new_list(rt)?;
             let kind = super::support::type_of(rt, value);
-            for item in items {
+            for &item in items {
                 let mut item = item;
                 if is_auto(rt, this, item)? {
                     non_auto_store = false;

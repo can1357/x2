@@ -35,8 +35,11 @@ pub fn install(
 ) -> PyResult<()> {
     let ty = Gc::<Type>::downcast(class).expect("members make classes");
     vm::binding::protocol::record_defining_module(&mut vm.rt, ty, target.module, target.namespace)?;
+    // Every function is kept before the first is replaced: one taken out of the class is held
+    // only by `kept`, and swapping a method can collect (docs/contracts/gc.md, rule G1). Until
+    // then the class holds the functions `replaced` lists.
     let mut replaced = Vec::with_capacity(methods.len());
-    for &(name, def) in methods {
+    for &(name, _) in methods {
         let key = intern::intern_static(&mut vm.rt, name)?;
         let text = Gc::<objects::string::Str>::exact(key).expect("names are exact strings");
         let Some(function) = mro::own_attribute(ty, text) else {
@@ -45,12 +48,15 @@ pub fn install(
                 .raise(Exc::SystemError, format!("the members' class lacks {name}")));
         };
         replaced.push(function);
+    }
+    let kept = tuple::from_slice(&mut vm.rt, &replaced)?;
+    vm.set_state(originals, kept);
+    for &(name, def) in methods {
+        let key = intern::intern_static(&mut vm.rt, name)?;
         let method = descr::new_open_method(&mut vm.rt, def)?;
         descr::set_method_owner(&vm.rt, method, ty);
         objects::attribute::setattr(&mut vm.rt, class, key, method)?;
     }
-    let kept = tuple::from_slice(&mut vm.rt, &replaced)?;
-    vm.set_state(originals, kept);
     Ok(())
 }
 

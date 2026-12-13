@@ -617,9 +617,11 @@ fn message(rt: &mut Rt, class: Value, fields: Value) -> PyResult<Value> {
     Ok(message)
 }
 
-/// `_read_headers(fp, max_headers)` as the source runs it, with the lines it read.
-fn read_headers(rt: &mut Rt, owner: Value, fp: Value, max_headers: Value) -> PyResult<Vec<Value>> {
-    let mut headers = Vec::new();
+/// `_read_headers(fp, max_headers)` as the source runs it: the list of the lines it read, which
+/// keeps each one rooted while `readline` reads the next (docs/contracts/gc.md, rule G1).
+fn read_headers(rt: &mut Rt, owner: Value, fp: Value, max_headers: Value) -> PyResult<Value> {
+    let headers = list::from_slice(rt, &[])?;
+    let lines = Gc::<List>::exact(headers).expect("a new list");
     let max_headers = if max_headers.is_none() {
         ops::global(rt, owner, &G_MAXHEADERS)?
     } else {
@@ -655,9 +657,9 @@ fn read_headers(rt: &mut Rt, owner: Value, fp: Value, max_headers: Value) -> PyR
         if blank {
             return Ok(headers);
         }
-        headers.push(line);
+        list::append(rt, lines, line)?;
         let count =
-            Value::int(i64::try_from(headers.len()).unwrap_or(i64::MAX)).unwrap_or(Value::NONE);
+            Value::int(i64::try_from(list::len(lines)).unwrap_or(i64::MAX)).unwrap_or(Value::NONE);
         if objects::compare::compare_bool(rt, count, max_headers, RichOp::Gt)? {
             let head = text(rt, &S_GOT_MORE)?;
             let tail = text(rt, &S_HEADERS_SUFFIX)?;
@@ -724,10 +726,11 @@ impl Functions {
                 return message(rt, class, fields);
             }
         }
+        // `lines` stays live past `fields_of`, which borrows its items.
         let lines = read_headers(rt, Value::NONE, fp, max_headers)?;
-        let exact: Option<Vec<Gc<objects::bytes::Bytes>>> = lines
-            .iter()
-            .map(|&line| ops::exact_bytes(rt, line))
+        let items = Gc::<List>::exact(lines).expect("read_headers makes a list");
+        let exact: Option<Vec<Gc<objects::bytes::Bytes>>> = (0..list::len(items))
+            .map(|index| list::item_at(items, index).and_then(|line| ops::exact_bytes(rt, line)))
             .collect();
         if let Some(exact) = exact {
             let spans = exact.iter().map(objects::bytes::as_bytes);
@@ -736,7 +739,6 @@ impl Functions {
             }
         }
         let parse = ops::global(rt, Value::NONE, &G_PARSE_HEADER_LINES)?;
-        let lines = list::from_slice(rt, &lines)?;
         objects::call::call(rt, parse, &[lines, class], Value::NONE)
     }
 }
@@ -1142,45 +1144,48 @@ impl Connection {
             return Err(ops::raise_new(rt, class, &[message]));
         }
         let int = rt.ty(BuiltinType::Int).value(rt);
-        let mut encoded = Vec::with_capacity(values.len());
-        for &one in values {
-            let one = if has_encode(rt, one)? {
-                encode(rt, connection, one, &S_LATIN_1, None)?
-            } else if ops::isinstance(rt, one, int)? {
-                let digits = ops::to_str(rt, one)?;
-                encode(rt, connection, digits, &S_ASCII, None)?
-            } else {
-                one
-            };
-            if illegal_header_value(rt, connection, one)? {
-                let message = ops::percent(rt, &S_INVALID_VALUE, &[one])?;
-                let class = rt.ty(BuiltinType::ValueError).value(rt);
-                return Err(ops::raise_new(rt, class, &[message]));
+        // The encoded values stay rooted while the next one encodes and while they are joined,
+        // either of which can collect (docs/contracts/gc.md, rule G1).
+        let line = objects::runtime::try_rooted(rt, values.len(), |rt, encoded| {
+            for (index, &one) in values.iter().enumerate() {
+                let one = if has_encode(rt, one)? {
+                    encode(rt, connection, one, &S_LATIN_1, None)?
+                } else if ops::isinstance(rt, one, int)? {
+                    let digits = ops::to_str(rt, one)?;
+                    encode(rt, connection, digits, &S_ASCII, None)?
+                } else {
+                    one
+                };
+                if illegal_header_value(rt, connection, one)? {
+                    let message = ops::percent(rt, &S_INVALID_VALUE, &[one])?;
+                    let class = rt.ty(BuiltinType::ValueError).value(rt);
+                    return Err(ops::raise_new(rt, class, &[message]));
+                }
+                encoded.set(index, one);
             }
-            encoded.push(one);
-        }
-        // header + b': ' + b'\r\n\t'.join(values), in one copy when every part is an exact
-        // `bytes` (the join of one exact `bytes` is that `bytes`).
-        let exact = ops::exact_bytes(rt, header).zip(match encoded[..] {
-            [one] => ops::exact_bytes(rt, one),
-            _ => None,
-        });
-        let line = if let Some((name, value)) = exact {
-            objects::bytes::from_parts(
-                rt,
-                &[
-                    objects::bytes::as_bytes(&name),
-                    b": ",
-                    objects::bytes::as_bytes(&value),
-                ],
-            )?
-        } else {
-            let joined = list::from_slice(rt, &encoded)?;
-            let value = join_bytes(rt, b"\r\n\t", joined)?;
-            let separator = objects::bytes::from_bytes(rt, b": ")?;
-            let head = concat_bytes(rt, header, separator)?;
-            concat_bytes(rt, head, value)?
-        };
+            // header + b': ' + b'\r\n\t'.join(values), in one copy when every part is an exact
+            // `bytes` (the join of one exact `bytes` is that `bytes`).
+            let exact = ops::exact_bytes(rt, header).zip(match encoded[..] {
+                [one] => ops::exact_bytes(rt, one),
+                _ => None,
+            });
+            if let Some((name, value)) = exact {
+                objects::bytes::from_parts(
+                    rt,
+                    &[
+                        objects::bytes::as_bytes(&name),
+                        b": ",
+                        objects::bytes::as_bytes(&value),
+                    ],
+                )
+            } else {
+                let joined = list::from_slice(rt, encoded)?;
+                let value = join_bytes(rt, b"\r\n\t", joined)?;
+                let separator = objects::bytes::from_bytes(rt, b": ")?;
+                let head = concat_bytes(rt, header, separator)?;
+                concat_bytes(rt, head, value)
+            }
+        })?;
         ops::invoke(rt, connection, &OUTPUT, Self::PY__OUTPUT, &[line], |rt| {
             Self::_output(this, rt, line).map(|()| Value::NONE)
         })

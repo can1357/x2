@@ -13,7 +13,7 @@ use super::support::{
     UNHASHABLE_VALUES_MAP, USE_ARGS, VALUE, VALUE_, VALUE2MEMBER_MAP, ADD_MEMBER, append,
     binary, bit_length, builtin, call, call_method, chain, contains, eq, exception, get, global,
     has, is_a, is_single_bit, isinstance, issubclass, iter, lookup, new_list, next, ones,
-    percent_r, repr_text, set, setdefault, tuple, tuple_items, unpack,
+    percent_r, repr_text, set, setdefault, tuple, unpack,
 };
 
 /// `enum.nonmember`.
@@ -258,7 +258,11 @@ fn set_name(rt: &mut Rt, this: Value, enum_class: Value, member_name: Value) -> 
     if member_type == builtin(rt, BuiltinType::Tuple) {
         args = tuple(rt, &[args])?;
     }
-    let arguments = tuple_items(args).expect("a tuple");
+    // The arguments are borrowed from `args`, which the borrow keeps alive: `args` may be a tuple
+    // made here, which a copy of its items in a Rust `Vec` would not keep across the calls below
+    // (docs/contracts/gc.md, rule G1).
+    let args = objects::Gc::<objects::tuple::Tuple>::downcast(args).expect("a tuple");
+    let arguments = objects::tuple::as_slice(&args);
     let use_args = get(rt, enum_class, &USE_ARGS)?;
     let new_member = get(rt, enum_class, &NEW_MEMBER)?;
     let enum_member = if !super::support::truthy(rt, use_args)? {
@@ -266,7 +270,7 @@ fn set_name(rt: &mut Rt, this: Value, enum_class: Value, member_name: Value) -> 
     } else {
         let mut call_args = Vec::with_capacity(arguments.len() + 1);
         call_args.push(enum_class);
-        call_args.extend_from_slice(&arguments);
+        call_args.extend_from_slice(arguments);
         call(rt, new_member, &call_args)?
     };
     if !has(rt, enum_member, &VALUE_)? {
@@ -274,7 +278,7 @@ fn set_name(rt: &mut Rt, this: Value, enum_class: Value, member_name: Value) -> 
         if member_type == builtin(rt, BuiltinType::Object) {
             set(rt, enum_member, &VALUE_, value)?;
         } else {
-            match call(rt, member_type, &arguments) {
+            match call(rt, member_type, arguments) {
                 Ok(made) => set(rt, enum_member, &VALUE_, made)?,
                 Err(_) if rt.pending_matches(Exc::Exception) => {
                     let cause = rt.take_exception();
@@ -290,7 +294,7 @@ fn set_name(rt: &mut Rt, this: Value, enum_class: Value, member_name: Value) -> 
     let value = get(rt, enum_member, &VALUE_)?;
     set(rt, enum_member, &NAME_, member_name)?;
     set(rt, enum_member, &OBJCLASS, enum_class)?;
-    call_method(rt, enum_member, &INIT, &arguments)?;
+    call_method(rt, enum_member, &INIT, arguments)?;
     let names = get(rt, enum_class, &MEMBER_NAMES)?;
     let count = super::support::len(rt, names)?;
     set(rt, enum_member, &SORT_ORDER, super::support::small(count as i64))?;

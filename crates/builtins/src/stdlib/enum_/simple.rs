@@ -17,7 +17,7 @@ use super::support::{
     call_kw, call_method, collect, contains, eq, get, get_opt, global, in_pair, is_a,
     is_descriptor, is_dunder, is_private, is_single_bit, is_sunder, isinstance, issubclass, item,
     iter, len, lookup, ne, new_dict, new_list, new_str, next, ones, set, set_named, setdefault,
-    setitem, small, sorted, text, tuple, tuple_items, unpack,
+    setitem, small, sorted, text, tuple, unpack,
 };
 
 /// `enum._simple_enum`.
@@ -323,10 +323,11 @@ impl Members {
             if !is_a(rt, value, BuiltinType::Tuple) {
                 value = tuple(rt, &[value])?;
             }
-            let items = tuple_items(value).expect("a tuple");
+            let items = Gc::<objects::tuple::Tuple>::downcast(value).expect("a tuple");
+            let items = objects::tuple::as_slice(&items);
             let mut args = Vec::with_capacity(items.len() + 1);
             args.push(self.enum_class);
-            args.extend_from_slice(&items);
+            args.extend_from_slice(items);
             let member = call(rt, self.new_member, &args)?;
             value = super::support::getitem(rt, value, small(0))?;
             member

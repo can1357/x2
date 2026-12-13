@@ -269,3 +269,63 @@ builtins.PORT_REPORT = out
 fn http_ports_match_their_sources() {
     port_report::assert_ports_match_sources(REPORT);
 }
+
+/// Runs `program` with the ports in an interpreter whose heap verifies around every collection
+/// and fills what it frees with poison, so a value read after a collection freed it fails.
+fn run_poisoning(program: &str) {
+    let mut config = support::config(vm::Driver::Match, false, false);
+    config.gc_verify = true;
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    let unit = support::compile(vm, program, "<http gc>");
+    let code = vm
+        .load_code(&unit)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    let globals = objects::dict::new(&mut vm.rt).expect("globals");
+    let builtins = vm.builtins();
+    let function = vm::function::new(vm, code, globals, builtins).expect("function");
+    vm::call::run_with_locals(vm, function, globals)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+}
+
+/// `parse_headers` keeps the lines it read rooted while it reads the next: `readline`
+/// collecting may not free the lines before it.
+#[test]
+fn parse_headers_keeps_the_lines_it_read() {
+    run_poisoning(
+        r"
+import gc, http.client
+class Lines:
+    def __init__(self, lines):
+        self.lines = list(lines)
+    def readline(self, size=-1):
+        gc.collect()
+        return bytes(bytearray(self.lines.pop(0)))
+lines = [b'Name%d: value%d\r\n' % (i, i) for i in range(6)] + [b'\r\n']
+message = http.client.parse_headers(Lines(lines))
+assert message.items() == [('Name%d' % i, 'value%d' % i) for i in range(6)], message.items()
+",
+    );
+}
+
+/// `putheader` keeps the values it encoded rooted while it encodes the next and joins them:
+/// an `encode` collecting may not free the values before it.
+#[test]
+fn putheader_keeps_the_values_it_encoded() {
+    run_poisoning(
+        r"
+import gc, http.client
+class Encoded(str):
+    def encode(self, encoding='utf-8', errors='strict'):
+        gc.collect()
+        return bytes(bytearray(str.encode(self, encoding, errors)))
+connection = http.client.HTTPConnection('example.invalid')
+connection.putrequest('GET', '/')
+values = [Encoded('v%d-%s' % (i, 'x' * i)) for i in range(5)]
+connection.putheader('X-Many', *values)
+expected = b'X-Many: ' + b'\r\n\t'.join(str.encode(value) for value in values)
+assert connection._buffer[-1] == expected, connection._buffer[-1]
+",
+    );
+}

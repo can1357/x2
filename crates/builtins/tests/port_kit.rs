@@ -227,8 +227,8 @@ fn interpreter(port: &'static LibraryPort) -> Box<vm::Interpreter> {
     interp
 }
 
-/// Runs `source` as a `__main__` program.
-fn run(vm: &mut VmThread, source: &str) {
+/// Runs `source` as a `__main__` program and returns its globals.
+fn run(vm: &mut VmThread, source: &str) -> Gc<dict::Dict> {
     let unit = support::compile(vm, source, "<port kit>");
     let code = vm
         .load_code(&unit)
@@ -242,6 +242,24 @@ fn run(vm: &mut VmThread, source: &str) {
     let function = function::new(vm, code, globals, builtins).expect("function");
     call::run_with_locals(vm, function, globals)
         .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    namespace
+}
+
+/// An interpreter with builtins whose heap verifies around every collection and fills what it
+/// frees with poison, so a value read after a collection freed it fails at once.
+fn poisoning_interpreter() -> Box<vm::Interpreter> {
+    let mut config = support::config(vm::Driver::Match, false, false);
+    config.gc_verify = true;
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
+}
+
+/// The global `name` of `namespace`.
+fn global(vm: &mut VmThread, namespace: Gc<dict::Dict>, name: &'static str) -> Value {
+    let key = intern::intern_static(&mut vm.rt, name).expect("name");
+    dict::lookup(&mut vm.rt, namespace, key).expect("lookup").expect("bound")
 }
 
 /// Imports the source module with the ports off and keeps it as `builtins.source`.
@@ -494,5 +512,93 @@ fn reordered_globals_survive_a_collection_while_they_move() {
         assert_eq!(key, intern::intern_static(&mut vm.rt, name).expect("name"));
         let value = Gc::<objects::list::List>::exact(value).expect("the bound list");
         assert_eq!(list::item_at(value, 0), Value::int(i64::from(item)));
+    }
+}
+
+/// `port::ops::fstring` keeps the text of each part it formatted rooted while it formats the
+/// next and joins them: a later part's `__format__` collecting may not free an earlier text.
+#[test]
+fn fstring_texts_survive_a_collection_while_later_parts_format() {
+    let mut interp = poisoning_interpreter();
+    let vm = interp.main_context_mut();
+    let namespace = run(
+        vm,
+        r"
+import gc
+class Fresh:
+    def __init__(self, n):
+        self.n = n
+    def __format__(self, spec):
+        gc.collect()
+        return 'part%d-%s' % (self.n, 'x' * self.n)
+parts = (Fresh(1), ' ', Fresh(2), ' ', Fresh(3), ' ', Fresh(4))
+",
+    );
+    let parts = global(vm, namespace, "parts");
+    let parts = Gc::<objects::tuple::Tuple>::exact(parts).expect("a tuple");
+    let parts = objects::tuple::as_slice(&parts).to_vec();
+    let text = builtins::stdlib::port::ops::fstring(&mut vm.rt, &parts)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    assert_eq!(support::text(text), "part1-x part2-xx part3-xxx part4-xxxx");
+}
+
+/// Members of the class [`methods_install_keeps_every_replaced_function`] replaces.
+static INSTALLED: [MethodDef; 3] = [
+    MethodDef::method("a", NativeFn::Positional { min: 0, max: 0, f: installed }).with_any_receiver(),
+    MethodDef::method("b", NativeFn::Positional { min: 0, max: 0, f: installed }).with_any_receiver(),
+    MethodDef::method("c", NativeFn::Positional { min: 0, max: 0, f: installed }).with_any_receiver(),
+];
+
+/// The replaced functions of [`methods_install_keeps_every_replaced_function`].
+static INSTALLED_ORIGINALS: vm::StateKey = vm::StateKey::new("port_kit.installed_originals");
+
+/// The native that takes the replaced methods' places.
+#[expect(clippy::unnecessary_wraps, reason = "the signature of a positional native")]
+const fn installed(_rt: &mut Rt, _this: Value, _args: &[Value]) -> PyResult<Value> {
+    Ok(Value::NONE)
+}
+
+/// `port::methods::install` keeps every Python function it replaces: a collection while it
+/// swaps the methods (here the metaclass's `__setattr__`) may not free the ones already taken
+/// out of the class before it keeps them.
+#[test]
+fn methods_install_keeps_every_replaced_function() {
+    let mut interp = poisoning_interpreter();
+    let vm = interp.main_context_mut();
+    let namespace = run(
+        vm,
+        r"
+import gc, types
+class Collecting(type):
+    def __setattr__(cls, name, value):
+        super().__setattr__(name, value)
+        gc.collect()
+class Members(metaclass=Collecting):
+    def a(self): return 'a'
+    def b(self): return 'b'
+    def c(self): return 'c'
+module = types.ModuleType('members')
+module_namespace = vars(module)
+",
+    );
+    let class = global(vm, namespace, "Members");
+    let module = global(vm, namespace, "module");
+    let module_namespace = global(vm, namespace, "module_namespace");
+    let target = PortModule {
+        module,
+        namespace: Gc::<dict::Dict>::exact(module_namespace).expect("a dict"),
+        filename: "<port kit>",
+    };
+    let methods = [("a", &INSTALLED[0]), ("b", &INSTALLED[1]), ("c", &INSTALLED[2])];
+    builtins::stdlib::port::methods::install(vm, &target, class, &methods, &INSTALLED_ORIGINALS)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    vm.rt.heap().verify().expect("every kept function is a live object");
+    for (index, (name, _)) in methods.into_iter().enumerate() {
+        let original = builtins::stdlib::port::methods::original(&mut vm.rt, &INSTALLED_ORIGINALS, index)
+            .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+        let key = intern::intern_static(&mut vm.rt, "__name__").expect("name");
+        let named = objects::attribute::getattr(&mut vm.rt, original, key)
+            .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+        assert_eq!(support::text(named), name);
     }
 }

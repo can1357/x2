@@ -399,12 +399,6 @@ pub(super) fn tuple(rt: &mut Rt, items: &[Value]) -> PyResult<Value> {
     tuple::from_slice(rt, items)
 }
 
-/// The items of a tuple (or a tuple subclass instance).
-pub(super) fn tuple_items(value: Value) -> Option<Vec<Value>> {
-    let items = Gc::<Tuple>::downcast(value)?;
-    Some((0..tuple::len(items)).map(|index| tuple::item(items, index)).collect())
-}
-
 /// The values `iterable` yields, in a new list (the list keeps them alive).
 pub(super) fn collect(rt: &mut Rt, iterable: Value) -> PyResult<Gc<List>> {
     let items = to_list(rt, iterable)?;
@@ -458,8 +452,8 @@ pub(super) fn str_text(rt: &mut Rt, value: Value) -> PyResult<String> {
 /// `format % value` for a format with one `%r`, where `value` is not wrapped in a tuple:
 /// a tuple is the argument list, as `%` takes it.
 pub(super) fn percent_r(rt: &mut Rt, value: Value) -> PyResult<String> {
-    if let Some(items) = tuple_items(value) {
-        return match items.as_slice() {
+    if let Some(items) = Gc::<Tuple>::downcast(value) {
+        return match tuple::as_slice(&items) {
             [single] => repr_text(rt, *single),
             [] => Err(rt.raise(Exc::TypeError, "not enough arguments for format string")),
             _ => Err(rt.raise(Exc::TypeError, "not all arguments converted during string formatting")),
@@ -470,8 +464,8 @@ pub(super) fn percent_r(rt: &mut Rt, value: Value) -> PyResult<String> {
 
 /// `format % value` for a format with one `%s`, as [`percent_r`].
 pub(super) fn percent_s(rt: &mut Rt, value: Value) -> PyResult<String> {
-    if let Some(items) = tuple_items(value) {
-        return match items.as_slice() {
+    if let Some(items) = Gc::<Tuple>::downcast(value) {
+        return match tuple::as_slice(&items) {
             [single] => str_text(rt, *single),
             [] => Err(rt.raise(Exc::TypeError, "not enough arguments for format string")),
             _ => Err(rt.raise(Exc::TypeError, "not all arguments converted during string formatting")),
