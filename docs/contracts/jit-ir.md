@@ -3334,16 +3334,18 @@ only it held die.
 
 **Late-last bounds (`loop_::reassociate`).** A body `MIN`/`MAX` of `int`s or `i64`s is copied
 with the tree of the same op under it (up to eight leaves) regrouped so that its *late*
-leaves come last: direct loop-carried `MIN`/`MAX` recurrences named by `loopmap` (tier 2), or
-otherwise values loaded from an array the loop also stores into (tier 1, an `XSTORE` or
-`ASTORE` of the pre-roll with the same element base, offsets taken off), or computed from one;
+leaves come last: direct loop-carried `MIN`/`MAX` recurrences named by `loopmap` (directly or
+through `SELECT`/arithmetic, tier 2), or otherwise values loaded from an array the loop also
+stores into at a different address (tier 1, an `XSTORE` or `ASTORE` of the pre-roll with the
+same element base, excluding same-address read-modify-write loads), or computed from one;
 a load's address does not make a value late. Common constant offsets factor (`min(a + k, b + k)
-==> min(a, b) + k`), and a constant offset `+ k` distributes across an inner `MIN`/`MAX` when
-its arms have distinct tiers and both shifted arms are provably overflow-free. A recurrence
-such as `min(up + 1, left + 1, diag + cost)` or `min(min(up, left) + 1, v)` then passes one
-comparison per iteration instead of one per level. Integer minimum and maximum are associative
-and commutative, so the result is the same; a tree whose leaves share one tier or none is late
-is copied as recorded.
+==> min(a, b) + k`), and
+a constant offset `+ k` distributes across an inner `MIN`/`MAX` when its arms have distinct
+tiers and both shifted arms are provably overflow-free. A recurrence such as
+`min(up + 1, left + 1, diag + cost)` or `min(min(up, left) + 1, v)` then passes one comparison
+per iteration instead of one per level. Integer minimum and maximum are associative and
+commutative, so the result is the same; a tree whose leaves share one tier or none is late is
+copied as recorded.
 
 Tests: `opt::loop_` (`a_dp_row_proves_scaled_indices_and_forwards_the_invariant_element`,
 `dp_rows_leave_like_the_plain_trace`, `dp_rows_keep_checks_the_proofs_do_not_cover`,

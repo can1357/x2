@@ -831,16 +831,40 @@ fn kept_minmax_select(buf: &IrBuf, kept_int: &[bool], src: IrRef) -> bool {
         && matches!(buf.op(src), IrOp::MIN | IrOp::MAX | IrOp::SELECT)
 }
 
+/// True when pre-roll instruction `r` is a `MIN`/`MAX` or computes one through a small chain
+/// of `SELECT`/`ADD`/`ADDOV`/`SUB`/`SUBOV` (e.g. `l0 = d0 if ca == cb0 else min(l0, v) + 1`).
+fn feeds_minmax(buf: &IrBuf, invar: IrRef, r: IrRef, depth: u8) -> bool {
+    if r.is_const() || r < IrRef::FIRST || r >= invar {
+        return false;
+    }
+    let ins = buf.ins(r);
+    match ins.op() {
+        IrOp::MIN | IrOp::MAX => true,
+        _ if depth == 0 => false,
+        IrOp::SELECT if !ins.ref2().is_const() && buf.op(ins.ref2()) == IrOp::CARG => {
+            let pair = buf.ins(ins.ref2());
+            feeds_minmax(buf, invar, pair.ref1(), depth - 1)
+                || feeds_minmax(buf, invar, pair.ref2(), depth - 1)
+        }
+        IrOp::ADD | IrOp::ADDOV | IrOp::SUB | IrOp::SUBOV => {
+            feeds_minmax(buf, invar, ins.ref1(), depth - 1)
+                || feeds_minmax(buf, invar, ins.ref2(), depth - 1)
+        }
+        _ => false,
+    }
+}
+
 /// Body values that depend on what an earlier iteration computed ([`reassociate`]):
-/// - Tier 2: a loop-carried `MIN`/`MAX` recurrence named by `loopmap` (or its `int.i64`
-///   conversion), or any value computed from one;
-/// - Tier 1: a load from an array the loop also stores into (a typed array's or a list's
-///   elements, by the base [`element_base`] names), or a value computed from one.
+/// - Tier 2: a loop-carried `MIN`/`MAX` recurrence named by `loopmap` (directly or wrapped in
+///   `SELECT`/arithmetic, or its `int.i64` conversion), or any value computed from one;
+/// - Tier 1: a load from an array the loop also stores into at a different address (a typed
+///   array's or a list's elements, by the base [`element_base`] names, excluding same-address
+///   read-modify-write `row[i]` loads), or a value computed from one.
 /// A load's address does not make it late. Tiers are filled in ref order as the body grows.
 struct Late {
-    /// The element bases of the pre-roll's `XSTORE`s and `ASTORE`s.
-    stored: Vec<IrRef>,
-    /// Pre-roll `MIN`/`MAX` values carried around the loop by `loopmap` (and their `i64` conversions).
+    /// `(element_base, store_addr)` of each pre-roll `XSTORE` and `ASTORE`.
+    stored: Vec<(IrRef, IrRef)>,
+    /// Pre-roll `MIN`/`MAX` recurrences carried around the loop by `loopmap` (and their `i64` conversions).
     recur: Vec<IrRef>,
     /// The first body ref (after `LOOP`).
     first: IrRef,
@@ -853,13 +877,16 @@ impl Late {
         let stored = (IrRef::FIRST.0..lp.0)
             .map(IrRef)
             .filter(|&r| matches!(buf.op(r), IrOp::XSTORE | IrOp::ASTORE))
-            .map(|r| element_base(buf, buf.ins(r).ref1()))
+            .map(|r| {
+                let addr = buf.ins(r).ref1();
+                (element_base(buf, addr), addr)
+            })
             .collect();
         let mut recur: Vec<IrRef> = loopmap
             .iter()
             .filter(|e| !e.is_frame() && !e.is_store())
             .map(|e| e.value())
-            .filter(|&r| !r.is_const() && r >= IrRef::FIRST && r < invar && matches!(buf.op(r), IrOp::MIN | IrOp::MAX))
+            .filter(|&r| feeds_minmax(buf, invar, r, 3))
             .collect();
         // Also seed `CONV r int.i64` of a carried `MIN`/`MAX` for widened trees.
         let wide_conv = conv_mode(IrType::INT, IrType::I64);
@@ -884,8 +911,13 @@ impl Late {
             let at = IrRef(self.first.0 + self.tiers.len() as u16);
             let ins = buf.ins(at);
             let tier = if matches!(ins.op(), IrOp::XLOAD | IrOp::ALOAD) {
-                let base = element_base(buf, ins.ref1());
-                u8::from(self.stored.iter().any(|&s| base == s || base.0 == state.sub(s.0)))
+                let load_addr = ins.ref1();
+                let base = element_base(buf, load_addr);
+                u8::from(self.stored.iter().any(|&(sb, sa)| {
+                    (base == sb || base.0 == state.sub(sb.0))
+                        && load_addr != sa
+                        && load_addr.0 != state.sub(sa.0)
+                }))
             } else {
                 let info = ins.op().info();
                 let of = |x: u16| {
@@ -1150,7 +1182,7 @@ fn reassociate(
     let Some((&first, rest)) = early.split_first() else {
         return Ok(None);
     };
-    if behind.is_empty() {
+    if behind.is_empty() || (!distributed && rest.is_empty() && behind.len() == 1 && first == a && behind[0] == b) {
         return Ok(None);
     }
     let mut bound = first;

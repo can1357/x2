@@ -2158,4 +2158,45 @@ fn capped_loops_exit_like_the_plain_trace() {
     }
 }
 
+#[test]
+fn reassociate_preserves_pinned_rmw_select_recurrence() {
+    // Same-address `row[j]` load/store with a snapshot-pinned `v = min(d, u)` and a
+    // SELECT-wrapped loop recurrence `l = d if cond else min(v, l) + 1`: `reassociate` must
+    // neither misclassify `row[j]` as later than `l` nor duplicate the pinned `min(d, u)`.
+    let text = trace(
+        "k K004 int KINT 1\n",
+        "snap 0 ins 0002 pc 4 top 7 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > list SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 > int SLOAD #2 #0x1
+0005 > int SLOAD #3 #0x1
+0006 > int SLOAD #4 #0x1
+0007 > int SLOAD #5 #0x1
+0008 i64 FLOAD 0002 list.len
+0009 i64 CONV 0003 int.i64
+0010 > nil ABC 0008 0009
+0011 ptr FLOAD 0002 list.items
+0012 ptr AREF 0011 0009
+0013 val ALOAD 0012
+0014 > int UNBOX 0013 #0
+0015 int MIN 0004 0014
+0016 int MIN 0015 0005
+snap 1 ins 0017 pc 5 top 7 depth 0 flags 0 count 0 mcofs 0 [ 6:0015 ]
+0017 > int ADDOV 0016 K004
+0018 bool CMPEQ 0003 0006
+0019 nil CARG 0004 0017
+0020 int SELECT 0018 0019
+0021 nil ASTORE 0012 0020
+0022 > int ADDOV 0003 K004
+snap 2 ins 0023 pc 6 top 7 depth 0 flags 0 count 0 mcofs 0 [ 1:0022 2:0014 3:0020 ]
+0023 > nil LT 0022 0007
+snap 3 ins 0024 pc 4 top 7 depth 0 flags 0 count 0 mcofs 0 [ 1:0022 2:0014 3:0020 ]
+",
+    );
+    let mut buf = load(&text);
+    optimize(&mut buf, &mut Opt::new()).expect("optimises");
+    verify(&buf, None).expect("verifies");
+    assert_eq!(body_count(&buf, IrOp::MIN), 2, "\n{}", dump(&buf));
+}
+
 
