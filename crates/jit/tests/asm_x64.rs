@@ -28,6 +28,9 @@ use vm::function::Function;
 use vm::jit_api::{AnchorKind, EXIT_CONTINUE, JitEngine};
 use vm::{Interpreter, VmConfig, VmThread, call, coro, function};
 
+#[path = "common/vector.rs"]
+mod vector;
+
 /// A function with one loop (header at word 4); its code object anchors every test trace.
 const SOURCE: &str = "\
 def f(n):
@@ -207,6 +210,7 @@ impl Machine {
                 snapshots: assembled.snapshots,
                 roots: assembled.roots,
                 samples: Box::default(),
+                fused: Box::default(),
             })
         })
     }

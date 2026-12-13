@@ -1588,11 +1588,76 @@ fn exit_pcs(listing: &str) -> Vec<String> {
         .collect()
 }
 
-/// Increment 1 (F5): private in-place Float64Array maps vectorize on AArch64 when `X2_JIT_VEC=1`,
+fn assert_scalar_memory(name: &str, listing: &str) {
+    for op in ["ldr q", "str q", ".2d", "movupd ", "movdqu "] {
+        assert!(!listing.contains(op), "{name}: unexpected {op}:\n{listing}");
+    }
+}
+
+fn assert_packed(name: &str, on: &str, off: &str, tag: &str) {
+    assert_scalar_memory(name, off);
+    assert!(!off.contains(";; vector:"), "{name}: note with vec=0:\n{off}");
+    assert!(on.contains(tag), "{name}: missing {tag}:\n{on}");
+    let fp = tag.contains("f64x2x2");
+    let slp = tag.contains("slp4");
+    let require = |op: &str| assert!(on.contains(op), "{name}: missing {op}:\n{on}");
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        require("str q");
+        if name != "i32_ramp" { require("ldr q"); }
+        if slp {
+            assert!(on.contains(".16b") || on.contains(".4s"), "{name}: missing word ops:\n{on}");
+        } else {
+            require(if fp { ".2d" } else { ".4s" });
+            require("b.hs #-");
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mov = if fp { "movupd" } else { "movdqu" };
+        require(&format!("{mov} xmmword ptr ["));
+        if name != "i32_ramp" {
+            assert!(on.lines().any(|l| l.contains(mov) && l.contains(", xmmword ptr [")),
+                "{name}: missing packed load:\n{on}");
+        }
+        if !slp { require("jae -"); }
+        match name {
+            "f64_add" => require("addpd "),
+            "i32_add" | "i32_ramp" => require("paddd "),
+            "i32_xor_mix" => require("pxor "),
+            "u32_imul_xor" => require("pmulld "),
+            "u32_shifts_all" => {
+                require("pslld ");
+                require("psrad ");
+                require("psrld ");
+            }
+            _ if slp => {
+                require("pxor ");
+                require("paddd ");
+            }
+            _ => require("mulpd "),
+        }
+    }
+    let body = on.split("-- tail").next().unwrap_or(on);
+    for line in body.lines().filter(|l| l.starts_with("  ")) {
+        assert!(!line.contains(".word") && !line.contains(".byte"), "{name}: undecoded: {line}");
+    }
+    assert_eq!(exit_pcs(on), exit_pcs(off), "{name}: exit PCs changed");
+}
+
+fn supports_word_mul() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::is_x86_feature_detected!("sse4.1");
+    #[cfg(not(target_arch = "x86_64"))]
+    true
+}
+
+/// Increment 1 (F5): private in-place Float64Array maps vectorize when `X2_JIT_VEC=1`,
 /// stay scalar when `X2_JIT_VEC=0`, preserve original exit PCs, and match scalar JIT bit-for-bit
 /// and the interpreter across all tiers and `--deopt-stress`.
 #[test]
-fn javascript_vector_map_emits_neon_and_matches_scalar_across_tiers() {
+fn javascript_vector_map_emits_simd_and_matches_scalar_across_tiers() {
     let program = data!("jit_shape_js_vector_map.js");
 
     let (interp_out, _) = run_env(&["--jit=off", "--baseline=off"], &[("X2_JIT_VEC", "0")], program);
@@ -1649,40 +1714,13 @@ fn javascript_vector_map_emits_neon_and_matches_scalar_across_tiers() {
         program,
     );
 
-    #[cfg(target_arch = "aarch64")]
     for name in ["square", "affine", "affineLen", "scale", "chain4"] {
         let off = trace_listing_for(&asm_off, name)
             .unwrap_or_else(|| panic!("missing scalar trace for {name}"));
         let on = trace_listing_for(&asm_on, name)
             .unwrap_or_else(|| panic!("missing vector trace for {name}"));
 
-        // Negative control: no Q loads/stores or .2d lane FP when knob is off.
-        assert!(!off.contains("ldr q"), "{name}: unexpected ldr q with X2_JIT_VEC=0:\n{off}");
-        assert!(!off.contains("str q"), "{name}: unexpected str q with X2_JIT_VEC=0:\n{off}");
-        assert!(!off.contains(".2d"), "{name}: unexpected .2d with X2_JIT_VEC=0:\n{off}");
-
-        // Positive hit: Q loads/stores, lane FP, internal bounded backedge, and no undecoded words.
-        assert!(on.contains(";; vector: f64x2x2 "), "{name}: missing vector note:\n{on}");
-        assert!(on.contains("ldr q"), "{name}: missing Q load:\n{on}");
-        assert!(on.contains("str q"), "{name}: missing Q store:\n{on}");
-        assert!(on.contains(".2d"), "{name}: missing .2d lane FP:\n{on}");
-        assert!(on.contains("b.hs #-"), "{name}: missing internal bounded backedge:\n{on}");
-        let body = on.split("-- tail").next().unwrap_or(on);
-        let bad_insns: Vec<&str> = body
-            .lines()
-            .filter(|line| line.starts_with("  ") && (line.contains(".word") || line.contains(".byte")))
-            .collect();
-        assert!(
-            bad_insns.is_empty(),
-            "{name}: undecoded instructions in body listing: {bad_insns:?}"
-        );
-
-        // Original exit PCs are preserved identically (no new exits).
-        assert_eq!(
-            exit_pcs(on),
-            exit_pcs(off),
-            "{name}: exit PCs changed when vectorization enabled"
-        );
+        assert_packed(name, on, off, ";; vector: f64x2x2 ");
     }
 }
 
@@ -1699,24 +1737,18 @@ fn javascript_vector_map_differential_fuzz_matches_scalar_jit_and_interpreter() 
         .find(|l| l.starts_with("FUZZ_LANG="))
         .expect("interp FUZZ_LANG");
 
-    let (scalar_out, _) = run_env(&["--jit=on", "--baseline=off"], &[("X2_JIT_VEC", "0")], program);
-    let (vec_out, _) = run_env(&["--jit=on", "--baseline=off"], &[("X2_JIT_VEC", "1")], program);
-
-    // Exact raw bit-for-bit match against vector-disabled scalar JIT (including NaN payloads,
-    // signed zeros, subnormals, tag-like patterns, and canary words).
-    assert_eq!(
-        vec_out, scalar_out,
-        "differential fuzz mismatch between X2_JIT_VEC=1 and X2_JIT_VEC=0"
-    );
-
-    // Language-level match against interpreter across baseline and deopt-stress configurations.
+    // Compare every raw bit against the scalar JIT in the same tier. The
+    // interpreter boxes NaNs, so FUZZ_LANG normalizes only NaNs across tiers.
     for flags in [
-        &["--jit=on", "--baseline=off"][..],
-        &["--jit=on", "--baseline=on"][..],
-        &["--jit=on", "--baseline=on", "--jit-hotloop=3"][..],
+        TIERS[1],
+        TIERS[2],
+        TIERS[3],
         &["--jit=on", "--baseline=off", "--deopt-stress"][..],
+        &["--jit=on", "--baseline=on", "--deopt-stress"][..],
     ] {
+        let (scalar, _) = run_env(flags, &[("X2_JIT_VEC", "0")], program);
         let (out, _) = run_env(flags, &[("X2_JIT_VEC", "1")], program);
+        assert_eq!(out, scalar, "raw FUZZ mismatch under {flags:?}");
         let lang = out
             .lines()
             .find(|l| l.starts_with("FUZZ_LANG="))
@@ -1726,7 +1758,7 @@ fn javascript_vector_map_differential_fuzz_matches_scalar_jit_and_interpreter() 
 }
 
 /// Increment 2: bounded affine streams (up to 2 reads, 1 write) and 4x32 integer maps hit on
-/// AArch64 (`f64_add`, `f64_axpy`, `f64_axpy3`, `i32_add`, `i32_xor_mix`, `u32_imul_xor`,
+/// both targets (`f64_add`, `f64_axpy`, `f64_axpy3`, `i32_add`, `i32_xor_mix`, `u32_imul_xor`,
 /// `u32_shifts_all`, `i32_ramp`), reject mixed widths, preserve original exit PCs, and match
 /// scalar JIT + interpreter across all Step 2 risk cases (overlaps at +/-1 & +/-VF, distinct
 /// views over identical bytes, detached/shrunk/short views, high-bit shifts 0/31/32/63, tails).
@@ -1761,46 +1793,33 @@ fn javascript_vector_streams_and_w32_maps_hit_and_handle_risks() {
         program,
     );
 
-    #[cfg(target_arch = "aarch64")]
     {
-        for (name, mode_tag, lane_marker) in [
-            ("f64_add", ";; vector: f64x2x2 ", ".2d"),
-            ("f64_axpy", ";; vector: f64x2x2 ", ".2d"),
-            ("f64_axpy3", ";; vector: f64x2x2 ", ".2d"),
-            ("i32_add", ";; vector: w32x4 ", ".4s"),
-            ("i32_xor_mix", ";; vector: w32x4 ", ".4s"),
-            ("u32_imul_xor", ";; vector: w32x4 ", ".4s"),
-            ("u32_shifts_all", ";; vector: w32x4 ", ".4s"),
-            ("i32_ramp", ";; vector: w32x4 ", ".4s"),
+        for (name, mode_tag) in [
+            ("f64_add", ";; vector: f64x2x2 "),
+            ("f64_axpy", ";; vector: f64x2x2 "),
+            ("f64_axpy3", ";; vector: f64x2x2 "),
+            ("i32_add", ";; vector: w32x4 "),
+            ("i32_xor_mix", ";; vector: w32x4 "),
+            ("u32_imul_xor", ";; vector: w32x4 "),
+            ("u32_shifts_all", ";; vector: w32x4 "),
+            ("i32_ramp", ";; vector: w32x4 "),
         ] {
             let off = trace_listing_for(&asm_off, name)
                 .unwrap_or_else(|| panic!("missing scalar trace for {name}"));
             let on = trace_listing_for(&asm_on, name)
                 .unwrap_or_else(|| panic!("missing vector trace for {name}"));
 
-            assert!(!off.contains("ldr q"), "{name}: unexpected ldr q with X2_JIT_VEC=0");
-            assert!(!off.contains("str q"), "{name}: unexpected str q with X2_JIT_VEC=0");
-            assert!(on.contains(mode_tag), "{name}: missing {mode_tag} in:\n{on}");
-            assert!(on.contains("str q"), "{name}: missing Q store in:\n{on}");
-            if name != "i32_ramp" {
-                assert!(on.contains("ldr q"), "{name}: missing Q load in:\n{on}");
+            if name == "u32_imul_xor" && !supports_word_mul() {
+                assert_scalar_memory(name, on);
+            } else {
+                assert_packed(name, on, off, mode_tag);
             }
-            assert!(on.contains(lane_marker), "{name}: missing {lane_marker} in:\n{on}");
-            assert!(on.contains("b.hs #-"), "{name}: missing internal bounded backedge in:\n{on}");
-            let body = on.split("-- tail").next().unwrap_or(on);
-            let bad: Vec<&str> = body
-                .lines()
-                .filter(|l| l.starts_with("  ") && (l.contains(".word") || l.contains(".byte")))
-                .collect();
-            assert!(bad.is_empty(), "{name}: undecoded instructions: {bad:?}");
-            assert_eq!(exit_pcs(on), exit_pcs(off), "{name}: exit PCs changed");
         }
 
         // Mixed-width negative control must remain scalar.
         let mixed = trace_listing_for(&asm_on, "mixed_width_copy")
             .expect("missing trace for mixed_width_copy");
-        assert!(!mixed.contains("ldr q"), "mixed_width_copy must not emit Q loads:\n{mixed}");
-        assert!(!mixed.contains("str q"), "mixed_width_copy must not emit Q stores:\n{mixed}");
+        assert_scalar_memory("mixed_width_copy", mixed);
         assert!(mixed.contains(";; vector: rejected"), "expected rejection note:\n{mixed}");
     }
 }
@@ -1818,15 +1837,17 @@ fn javascript_vector_w32_and_streams_differential_fuzz() {
     assert_eq!(vec_out, scalar_out, "vector JIT vs scalar JIT");
 
     for flags in [
-        &["--jit=on", "--baseline=on"][..],
-        &["--jit=on", "--baseline=on", "--jit-hotloop=3"][..],
+        TIERS[2],
+        TIERS[3],
         &["--jit=on", "--baseline=off", "--deopt-stress"][..],
+        &["--jit=on", "--baseline=on", "--deopt-stress"][..],
     ] {
+        let (scalar, _) = run_env(flags, &[("X2_JIT_VEC", "0")], program);
         let (out, _) = run_env(flags, &[("X2_JIT_VEC", "1")], program);
+        assert_eq!(out, scalar, "scalar mismatch under {flags:?}");
         assert_eq!(out, interp_out, "mismatch under {flags:?}");
     }
 
-    #[cfg(target_arch = "aarch64")]
     {
         let (asm_on, _) = run_env(
             &["--jit=on", "--baseline=off", "--jit-dump=asm"],
@@ -1842,6 +1863,10 @@ fn javascript_vector_w32_and_streams_differential_fuzz() {
         ] {
             let listing = trace_listing_for(&asm_on, name)
                 .unwrap_or_else(|| panic!("missing trace for fuzz kernel {name}"));
+            if matches!(name, "w_dag2" | "w_dag3_u32") && !supports_word_mul() {
+                assert_scalar_memory(name, listing);
+                continue;
+            }
             assert!(
                 listing.contains(tag),
                 "fuzz kernel {name} did not vectorize ({tag}):\n{listing}"
@@ -1873,7 +1898,6 @@ fn javascript_vector_slp_hits_and_handles_aliasing_and_fallback() {
         assert_eq!(out, interp_out, "SLP mismatch under {flags:?}");
     }
 
-    #[cfg(target_arch = "aarch64")]
     {
         let (asm_on, _) = run_env(
             &["--jit=on", "--baseline=off", "--jit-dump=asm"],
@@ -1894,30 +1918,8 @@ fn javascript_vector_slp_hits_and_handles_aliasing_and_fallback() {
                 .unwrap_or_else(|| panic!("missing vec=1 trace for {name}"));
             let off = trace_listing_for(&asm_off, name)
                 .unwrap_or_else(|| panic!("missing vec=0 trace for {name}"));
-            assert!(on.contains(";; vector: slp4 "), "{name}: missing slp4 note:\n{on}");
+            assert_packed(name, on, off, ";; vector: slp4 ");
             assert!(on.contains(expected_outs), "{name}: expected {expected_outs}:\n{on}");
-            assert!(on.contains("ldr q"), "{name}: missing 128-bit Q load:\n{on}");
-            assert!(on.contains("str q"), "{name}: missing 128-bit Q store:\n{on}");
-            assert!(
-                on.contains(".16b") || on.contains(".4s"),
-                "{name}: missing .16b/.4s NEON ops:\n{on}"
-            );
-            let body = on.split("-- tail").next().unwrap_or(&on);
-            let bad_insns: Vec<&str> = body
-                .lines()
-                .filter(|l| {
-                    l.starts_with("  ")
-                        && (l.contains(".word") || l.contains(".byte"))
-                })
-                .collect();
-            assert!(bad_insns.is_empty(), "{name}: undecoded words in body:\n{bad_insns:?}");
-            assert_eq!(
-                exit_pcs(&on),
-                exit_pcs(&off),
-                "{name}: SLP must not introduce new exits"
-            );
-            assert!(!off.contains(";; vector:"), "{name}: vec=0 must not emit vector note:\n{off}");
-            assert!(!off.contains("ldr q"), "{name}: vec=0 must not emit Q load:\n{off}");
         }
     }
 }
