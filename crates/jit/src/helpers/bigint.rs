@@ -26,9 +26,23 @@ super::js_helpers!(bigint;
     INT_AND => ("int_and", python::<{ BinOp::And as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
     INT_XOR => ("int_xor", python::<{ BinOp::Xor as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
     INT_OR => ("int_or", python::<{ BinOp::Or as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
-    INT_ORN => ("int_orn", python_orn, &[TH, VL, VL], IrType::VAL, Effects::ALLOC),
-    INT_ANDN => ("int_andn", python_andn, &[TH, VL, VL], IrType::VAL, Effects::ALLOC),
-    INT_LSHIFT_OR => ("int_lshift_or", python_lshift_or, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
+    INT_ORN => ("int_orn", python_orn::<false>, &[TH, VL, VL], IrType::VAL, Effects::ALLOC),
+    INT_ANDN => ("int_andn", python_andn::<false>, &[TH, VL, VL], IrType::VAL, Effects::ALLOC),
+    INT_LSHIFT_OR => ("int_lshift_or", python_lshift_or::<false>, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
+    INT_ADD_FRESH => ("int_add_fresh", python_fresh::<{ BinOp::Add as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_LSHIFT_FRESH => ("int_lshift_fresh", python_fresh::<{ BinOp::LShift as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_AND_FRESH => ("int_and_fresh", python_fresh::<{ BinOp::And as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_XOR_FRESH => ("int_xor_fresh", python_fresh::<{ BinOp::Xor as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_OR_FRESH => ("int_or_fresh", python_fresh::<{ BinOp::Or as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_ORN_FRESH => ("int_orn_fresh", python_orn::<true>, &[TH, VL, VL], IrType::VAL, Effects::ALLOC),
+    INT_ANDN_FRESH => ("int_andn_fresh", python_andn::<true>, &[TH, VL, VL], IrType::VAL, Effects::ALLOC),
+    INT_LSHIFT_OR_FRESH => ("int_lshift_or_fresh", python_lshift_or::<true>, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
+    INT_ADD_INPLACE => ("int_add_inplace", python_inplace::<{ BinOp::Add as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_LSHIFT_INPLACE => ("int_lshift_inplace", python_inplace::<{ BinOp::LShift as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_AND_INPLACE => ("int_and_inplace", python_inplace::<{ BinOp::And as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_XOR_INPLACE => ("int_xor_inplace", python_inplace::<{ BinOp::Xor as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_OR_INPLACE => ("int_or_inplace", python_inplace::<{ BinOp::Or as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_LSHIFT_OR_INPLACE => ("int_lshift_or_inplace", python_lshift_or_inplace, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
     INT_MULMOD => ("int_mulmod", python_product_remainder, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
 );
 
@@ -57,13 +71,66 @@ unsafe extern "C" fn python<const OP: usize>(th: *mut Thread, a: Value, b: Value
     unsafe { super::num_arith(th, a, b, OP as u32) }
 }
 
+/// Fresh-allocating Python binary operator: never returns `a` or `b` as an aliased
+/// `>= 3`-limb inline magnitude, guaranteeing exclusive ownership for an in-place consumer.
+///
+/// # Safety
+/// The trace published `th`; `a` and `b` are live values.
+unsafe extern "C" fn python_fresh<const OP: usize>(th: *mut Thread, a: Value, b: Value) -> u64 {
+    let int = |v: Value| v.is_int() || v.is_bigint();
+    if int(a) && int(b) {
+        // SAFETY: caller contract.
+        let rt = unsafe { runtime(th) };
+        return match const { BinOp::ALL[OP] } {
+            BinOp::And => numeric::exact_int_and_fresh_abi(rt, a, b),
+            BinOp::Or => numeric::exact_int_or_fresh_abi(rt, a, b),
+            BinOp::Xor => numeric::exact_int_xor_fresh_abi(rt, a, b),
+            BinOp::LShift => numeric::exact_int_lshift_fresh_abi(rt, a, b),
+            BinOp::Add => numeric::exact_int_add_fresh_abi(rt, a, b),
+            op => to_abi(numeric::int_binary(rt, op, a, b)),
+        };
+    }
+    // SAFETY: caller contract; `OP` indexes `BinOp::ALL`.
+    unsafe { super::num_arith(th, a, b, OP as u32) }
+}
+
+/// In-place Python binary operator reusing `dst`'s allocated slot when `dst` is an
+/// exclusively owned inline magnitude. Falls back to fresh allocation otherwise.
+///
+/// # Safety
+/// The trace published `th`, `dst` is exclusively owned by this consumer (no other live
+/// reference or post-call snapshot), and `other` is live.
+unsafe extern "C" fn python_inplace<const OP: usize>(
+    th: *mut Thread,
+    dst: Value,
+    other: Value,
+) -> u64 {
+    let int = |v: Value| v.is_int() || v.is_bigint();
+    if int(dst) && int(other) {
+        // SAFETY: caller contract guarantees `th` is published and `dst` is exclusively owned.
+        let rt = unsafe { runtime(th) };
+        return unsafe {
+            match const { BinOp::ALL[OP] } {
+                BinOp::And => numeric::exact_int_and_inplace_abi(rt, dst, other),
+                BinOp::Or => numeric::exact_int_or_inplace_abi(rt, dst, other),
+                BinOp::Xor => numeric::exact_int_xor_inplace_abi(rt, dst, other),
+                BinOp::LShift => numeric::exact_int_lshift_inplace_abi(rt, dst, other),
+                BinOp::Add => numeric::exact_int_add_inplace_abi(rt, dst, other),
+                op => to_abi(numeric::int_binary(rt, op, dst, other)),
+            }
+        };
+    }
+    // SAFETY: caller contract; `OP` indexes `BinOp::ALL`.
+    unsafe { super::num_arith(th, dst, other, OP as u32) }
+}
+
 /// Fused Python `a | ~b` when `~b`'s only use is this `|`: avoids allocating `~b`.
 /// Returns `UNBOUND` (with no pending exception) to replay from `~b` on non-exact operands,
 /// allocation observers, or allocation errors.
 ///
 /// # Safety
 /// The trace published `th`; `a` and `b` are live values.
-unsafe extern "C" fn python_orn(th: *mut Thread, a: Value, b: Value) -> u64 {
+unsafe extern "C" fn python_orn<const FRESH: bool>(th: *mut Thread, a: Value, b: Value) -> u64 {
     let int = |v: Value| v.is_int() || v.is_bigint();
     if !int(a) || !int(b) {
         return Value::UNBOUND.to_bits();
@@ -73,7 +140,11 @@ unsafe extern "C" fn python_orn(th: *mut Thread, a: Value, b: Value) -> u64 {
     if rt.heap().alloc_observed() {
         return Value::UNBOUND.to_bits();
     }
-    numeric::exact_int_orn_abi(rt, a, b)
+    if FRESH {
+        numeric::exact_int_orn_fresh_abi(rt, a, b)
+    } else {
+        numeric::exact_int_orn_abi(rt, a, b)
+    }
 }
 
 /// Fused Python `a & ~b` when `~b`'s only use is this `&`: avoids allocating `~b`.
@@ -82,7 +153,7 @@ unsafe extern "C" fn python_orn(th: *mut Thread, a: Value, b: Value) -> u64 {
 ///
 /// # Safety
 /// The trace published `th`; `a` and `b` are live values.
-unsafe extern "C" fn python_andn(th: *mut Thread, a: Value, b: Value) -> u64 {
+unsafe extern "C" fn python_andn<const FRESH: bool>(th: *mut Thread, a: Value, b: Value) -> u64 {
     let int = |v: Value| v.is_int() || v.is_bigint();
     if !int(a) || !int(b) {
         return Value::UNBOUND.to_bits();
@@ -92,7 +163,11 @@ unsafe extern "C" fn python_andn(th: *mut Thread, a: Value, b: Value) -> u64 {
     if rt.heap().alloc_observed() {
         return Value::UNBOUND.to_bits();
     }
-    numeric::exact_int_andn_abi(rt, a, b)
+    if FRESH {
+        numeric::exact_int_andn_fresh_abi(rt, a, b)
+    } else {
+        numeric::exact_int_andn_abi(rt, a, b)
+    }
 }
 
 /// Fused Python `(x << k) | y` when `x << k`'s only use is this `|`: avoids allocating the
@@ -101,7 +176,12 @@ unsafe extern "C" fn python_andn(th: *mut Thread, a: Value, b: Value) -> u64 {
 ///
 /// # Safety
 /// The trace published `th`; `x`, `k`, and `y` are live values.
-unsafe extern "C" fn python_lshift_or(th: *mut Thread, x: Value, k: Value, y: Value) -> u64 {
+unsafe extern "C" fn python_lshift_or<const FRESH: bool>(
+    th: *mut Thread,
+    x: Value,
+    k: Value,
+    y: Value,
+) -> u64 {
     let int = |v: Value| v.is_int() || v.is_bigint();
     if !int(x) || !int(k) || !int(y) {
         return Value::UNBOUND.to_bits();
@@ -111,7 +191,33 @@ unsafe extern "C" fn python_lshift_or(th: *mut Thread, x: Value, k: Value, y: Va
     if rt.heap().alloc_observed() {
         return Value::UNBOUND.to_bits();
     }
-    numeric::exact_int_lshift_or_abi(rt, x, k, y)
+    if FRESH {
+        numeric::exact_int_lshift_or_fresh_abi(rt, x, k, y)
+    } else {
+        numeric::exact_int_lshift_or_abi(rt, x, k, y)
+    }
+}
+
+/// In-place fused Python `(dst << k) | y` reusing `dst`'s allocated slot when exclusively owned.
+///
+/// # Safety
+/// The trace published `th`, `dst` is exclusively owned by this consumer, and `k`, `y` are live.
+unsafe extern "C" fn python_lshift_or_inplace(
+    th: *mut Thread,
+    dst: Value,
+    k: Value,
+    y: Value,
+) -> u64 {
+    let int = |v: Value| v.is_int() || v.is_bigint();
+    if !int(dst) || !int(k) || !int(y) {
+        return Value::UNBOUND.to_bits();
+    }
+    // SAFETY: caller contract guarantees `th` is published and `dst` is exclusively owned.
+    let rt = unsafe { runtime(th) };
+    if rt.heap().alloc_observed() {
+        return Value::UNBOUND.to_bits();
+    }
+    unsafe { numeric::exact_int_lshift_or_inplace_abi(rt, dst, k, y) }
 }
 
 /// Python's `(a * b) % m` (or `a ** 2 % m` with `b` = `a`) for a product whose only use is the

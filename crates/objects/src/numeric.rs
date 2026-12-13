@@ -198,6 +198,359 @@ fn to_replay_abi(rt: &mut Rt, result: PyResult<Value>) -> u64 {
     }
 }
 
+/// Ensures an ABI result returned by a `FRESH` producer does not alias either input as an
+/// inline magnitude (`>= 3` limbs), so a downstream in-place consumer owns it exclusively.
+#[inline(always)]
+fn ensure_fresh_abi(rt: &mut Rt, bits: u64, a: Value, b: Value) -> u64 {
+    if bits == a.to_bits() || bits == b.to_bits() {
+        let val = Value::from_bits(bits);
+        if let Some((neg, words)) = bigint_magnitude(&val)
+            && words.len() >= 3
+        {
+            let result = match int::alloc_exact_magnitude::<false>(
+                rt,
+                int::Output::Python.ty(rt),
+                neg,
+                words.len(),
+            ) {
+                Ok((boxed, dest)) => {
+                    int::magnitude::copy_words(dest, words);
+                    Ok(boxed)
+                }
+                Err(e) => Err(e),
+            };
+            black_box(val);
+            return crate::to_abi(result);
+        }
+    }
+    bits
+}
+
+/// Ensures an ABI result returned by a `FRESH` replayable producer does not alias its inputs.
+#[inline(always)]
+fn ensure_fresh_replay_abi(rt: &mut Rt, bits: u64, a: Value, b: Value) -> u64 {
+    if bits == a.to_bits() || bits == b.to_bits() {
+        let val = Value::from_bits(bits);
+        if let Some((neg, words)) = bigint_magnitude(&val)
+            && words.len() >= 3
+        {
+            let result = match int::alloc_exact_magnitude::<false>(
+                rt,
+                int::Output::Python.ty(rt),
+                neg,
+                words.len(),
+            ) {
+                Ok((boxed, dest)) => {
+                    int::magnitude::copy_words(dest, words);
+                    Ok(boxed)
+                }
+                Err(e) => Err(e),
+            };
+            black_box(val);
+            return to_replay_abi(rt, result);
+        }
+    }
+    bits
+}
+
+/// Fresh-allocating `a & b`: never returns `a` or `b` as an aliased `>= 3`-limb magnitude.
+pub fn exact_int_and_fresh_abi(rt: &mut Rt, left: Value, right: Value) -> u64 {
+    let bits = exact_int_and_abi(rt, left, right);
+    ensure_fresh_abi(rt, bits, left, right)
+}
+
+/// Fresh-allocating `a | b`: never returns `a` or `b` as an aliased `>= 3`-limb magnitude.
+pub fn exact_int_or_fresh_abi(rt: &mut Rt, left: Value, right: Value) -> u64 {
+    let bits = exact_int_or_abi(rt, left, right);
+    ensure_fresh_abi(rt, bits, left, right)
+}
+
+/// Fresh-allocating `a ^ b`: never returns `a` or `b` as an aliased `>= 3`-limb magnitude.
+pub fn exact_int_xor_fresh_abi(rt: &mut Rt, left: Value, right: Value) -> u64 {
+    let bits = exact_int_xor_abi(rt, left, right);
+    ensure_fresh_abi(rt, bits, left, right)
+}
+
+/// Fresh-allocating `a + b`: never returns `a` or `b` as an aliased `>= 3`-limb magnitude.
+pub fn exact_int_add_fresh_abi(rt: &mut Rt, left: Value, right: Value) -> u64 {
+    let bits = exact_int_add_abi(rt, left, right);
+    ensure_fresh_abi(rt, bits, left, right)
+}
+
+/// Fresh-allocating `a << b`: never returns `a` as an aliased `>= 3`-limb magnitude.
+pub fn exact_int_lshift_fresh_abi(rt: &mut Rt, left: Value, right: Value) -> u64 {
+    let bits = exact_int_lshift_abi(rt, left, right);
+    ensure_fresh_abi(rt, bits, left, right)
+}
+
+/// Fresh-allocating `a | ~b`: never returns `a` or `b` as an aliased `>= 3`-limb magnitude.
+pub fn exact_int_orn_fresh_abi(rt: &mut Rt, left: Value, right: Value) -> u64 {
+    let bits = exact_int_orn_abi(rt, left, right);
+    ensure_fresh_replay_abi(rt, bits, left, right)
+}
+
+/// Fresh-allocating `a & ~b`: never returns `a` or `b` as an aliased `>= 3`-limb magnitude.
+pub fn exact_int_andn_fresh_abi(rt: &mut Rt, left: Value, right: Value) -> u64 {
+    let bits = exact_int_andn_abi(rt, left, right);
+    ensure_fresh_replay_abi(rt, bits, left, right)
+}
+
+/// Fresh-allocating `(x << k) | y`: never returns `x` or `y` as an aliased `>= 3`-limb magnitude.
+pub fn exact_int_lshift_or_fresh_abi(rt: &mut Rt, x: Value, k: Value, y: Value) -> u64 {
+    let bits = exact_int_lshift_or_abi(rt, x, k, y);
+    ensure_fresh_replay_abi(rt, bits, x, y)
+}
+
+/// In-place `dst & other`, reusing `dst`'s slot when `dst` is an exclusively owned
+/// non-negative inline magnitude and the result stays `>= 3` limbs.
+///
+/// # Safety
+/// `dst` must be exclusively owned by the caller (no other live reference or post-call snapshot).
+pub unsafe fn exact_int_and_inplace_abi(rt: &mut Rt, dst: Value, other: Value) -> u64 {
+    if !rt.heap().alloc_observed()
+        && dst != other
+        && let Some(dst_obj) = crate::Gc::<int::BigInt>::exact(dst)
+        && let Some((false, b)) = bigint_magnitude(&other)
+        // SAFETY: caller guarantees exclusive ownership of `dst_obj`.
+        && let Some((false, a_len, _)) = unsafe { int::BigInt::owned_magnitude_meta(dst_obj) }
+    {
+        // SAFETY: exclusive ownership, `a_len <= slot_limbs`, and `dst != other`.
+        let words = unsafe { int::BigInt::owned_words_mut(dst_obj, a_len) };
+        let mut n = a_len.min(b.len());
+        while n > 0 && (words[n - 1] & b[n - 1]) == 0 {
+            n -= 1;
+        }
+        if n >= 3 {
+            int::magnitude::and_words_inplace(&mut words[..n], &b[..n]);
+            // SAFETY: exclusive ownership, `3 <= n <= a_len <= slot_limbs`.
+            unsafe { int::BigInt::set_owned_magnitude(dst_obj, false, n) };
+            black_box(other);
+            return dst.to_bits();
+        }
+        let (w0, w1) = (words[0], words[1]);
+        let out = int::Output::Python;
+        let result = match n {
+            0 => Ok(IMM_ZERO),
+            1 => int::from_i128(rt, i128::from(w0 & b[0])),
+            _ => int::from_two_unsigned::<false>(rt, out, false, w0 & b[0], w1 & b[1]),
+        };
+        black_box((dst, other));
+        return crate::to_abi(result);
+    }
+    exact_int_and_fresh_abi(rt, dst, other)
+}
+
+/// In-place `dst | other`, reusing `dst`'s slot when both are non-negative inline magnitudes
+/// and the result fits `dst`'s allocated size class.
+///
+/// # Safety
+/// `dst` must be exclusively owned by the caller.
+pub unsafe fn exact_int_or_inplace_abi(rt: &mut Rt, dst: Value, other: Value) -> u64 {
+    if other == IMM_ZERO {
+        return dst.to_bits();
+    }
+    if !rt.heap().alloc_observed()
+        && dst != other
+        && let Some(dst_obj) = crate::Gc::<int::BigInt>::exact(dst)
+        && let Some((false, b)) = bigint_magnitude(&other)
+        // SAFETY: caller guarantees exclusive ownership of `dst_obj`.
+        && let Some((false, a_len, slot_limbs)) = unsafe { int::BigInt::owned_magnitude_meta(dst_obj) }
+    {
+        let b_len = b.len();
+        let n = a_len.max(b_len);
+        if n <= slot_limbs {
+            let m = a_len.min(b_len);
+            // SAFETY: exclusive ownership, `n <= slot_limbs`, `dst != other`.
+            let words = unsafe { int::BigInt::owned_words_mut(dst_obj, n) };
+            int::magnitude::or_words_inplace(&mut words[..m], &b[..m]);
+            if b_len > a_len {
+                int::magnitude::copy_words(&mut words[a_len..b_len], &b[a_len..b_len]);
+            }
+            // SAFETY: exclusive ownership, `3 <= n <= slot_limbs`.
+            unsafe { int::BigInt::set_owned_magnitude(dst_obj, false, n) };
+            black_box(other);
+            return dst.to_bits();
+        }
+    }
+    exact_int_or_fresh_abi(rt, dst, other)
+}
+
+/// In-place `dst ^ other`, reusing `dst`'s slot when both are non-negative inline magnitudes
+/// and the result fits `dst`'s allocated size class.
+///
+/// # Safety
+/// `dst` must be exclusively owned by the caller.
+pub unsafe fn exact_int_xor_inplace_abi(rt: &mut Rt, dst: Value, other: Value) -> u64 {
+    if other == IMM_ZERO {
+        return dst.to_bits();
+    }
+    if !rt.heap().alloc_observed()
+        && dst != other
+        && let Some(dst_obj) = crate::Gc::<int::BigInt>::exact(dst)
+        && let Some((false, b)) = bigint_magnitude(&other)
+        // SAFETY: caller guarantees exclusive ownership of `dst_obj`.
+        && let Some((false, a_len, slot_limbs)) = unsafe { int::BigInt::owned_magnitude_meta(dst_obj) }
+    {
+        let b_len = b.len();
+        let max_len = a_len.max(b_len);
+        if max_len <= slot_limbs {
+            // SAFETY: exclusive ownership, `max_len <= slot_limbs`, `dst != other`.
+            let words = unsafe { int::BigInt::owned_words_mut(dst_obj, max_len) };
+            let n = if a_len == b_len {
+                let mut n = a_len;
+                while n > 0 && (words[n - 1] ^ b[n - 1]) == 0 {
+                    n -= 1;
+                }
+                n
+            } else {
+                max_len
+            };
+            if n >= 3 {
+                let m = a_len.min(b_len).min(n);
+                int::magnitude::xor_words_inplace(&mut words[..m], &b[..m]);
+                if b_len > a_len {
+                    int::magnitude::copy_words(&mut words[a_len..b_len], &b[a_len..b_len]);
+                }
+                // SAFETY: exclusive ownership, `3 <= n <= slot_limbs`.
+                unsafe { int::BigInt::set_owned_magnitude(dst_obj, false, n) };
+                black_box(other);
+                return dst.to_bits();
+            }
+        }
+    }
+    exact_int_xor_fresh_abi(rt, dst, other)
+}
+
+/// In-place `dst + other`, reusing `dst`'s slot when both have the same sign and the sum
+/// fits `dst`'s allocated size class.
+///
+/// # Safety
+/// `dst` must be exclusively owned by the caller.
+pub unsafe fn exact_int_add_inplace_abi(rt: &mut Rt, dst: Value, other: Value) -> u64 {
+    if other == IMM_ZERO {
+        return dst.to_bits();
+    }
+    if !rt.heap().alloc_observed()
+        && dst != other
+        && let Some(dst_obj) = crate::Gc::<int::BigInt>::exact(dst)
+        && let Some((neg_b, b)) = bigint_magnitude(&other)
+        // SAFETY: caller guarantees exclusive ownership of `dst_obj`.
+        && let Some((neg_a, a_len, slot_limbs)) = unsafe { int::BigInt::owned_magnitude_meta(dst_obj) }
+        && neg_a == neg_b
+    {
+        // SAFETY: exclusive ownership, `a_len <= slot_limbs`, `dst != other`.
+        let words = unsafe { int::BigInt::owned_words_mut(dst_obj, slot_limbs) };
+        let cap = int::magnitude::add_capacity(&words[..a_len], b);
+        if cap >= 3 && cap <= slot_limbs {
+            let len = int::magnitude::add_inplace(&mut words[..cap], a_len, b);
+            // SAFETY: exclusive ownership, `3 <= len <= slot_limbs`.
+            unsafe { int::BigInt::set_owned_magnitude(dst_obj, neg_a, len) };
+            black_box(other);
+            return dst.to_bits();
+        }
+    }
+    exact_int_add_fresh_abi(rt, dst, other)
+}
+
+/// In-place `dst << k`, reusing `dst`'s slot when `1 <= k < 64` and the shifted magnitude
+/// fits `dst`'s allocated size class.
+///
+/// # Safety
+/// `dst` must be exclusively owned by the caller.
+pub unsafe fn exact_int_lshift_inplace_abi(rt: &mut Rt, dst: Value, k: Value) -> u64 {
+    if k == IMM_ZERO {
+        return dst.to_bits();
+    }
+    if !rt.heap().alloc_observed()
+        && k.is_int()
+        && let Some(dst_obj) = crate::Gc::<int::BigInt>::exact(dst)
+    {
+        let count = k.as_int();
+        if count > 0
+            && count < 64
+            // SAFETY: caller guarantees exclusive ownership of `dst_obj`.
+            && let Some((negative, a_len, slot_limbs)) = unsafe { int::BigInt::owned_magnitude_meta(dst_obj) }
+        {
+            let bits = count as u32;
+            // SAFETY: exclusive ownership, `a_len <= slot_limbs`.
+            let words = unsafe { int::BigInt::owned_words_mut(dst_obj, slot_limbs) };
+            let top_carry = usize::from(words[a_len - 1] >> (64 - bits) != 0);
+            let cap = a_len + top_carry;
+            if cap <= slot_limbs {
+                let len = int::magnitude::shift_left_bits_inplace(&mut words[..cap], a_len, bits);
+                // SAFETY: exclusive ownership, `3 <= len <= slot_limbs`.
+                unsafe { int::BigInt::set_owned_magnitude(dst_obj, negative, len) };
+                return dst.to_bits();
+            }
+        }
+    }
+    exact_int_lshift_fresh_abi(rt, dst, k)
+}
+
+/// In-place `(dst << k) | y`, reusing `dst`'s slot when `1 <= k < 64` and the result fits
+/// `dst`'s allocated size class. Never mutates `dst` if it must decline/replay (`UNBOUND`).
+///
+/// # Safety
+/// `dst` must be exclusively owned by the caller.
+pub unsafe fn exact_int_lshift_or_inplace_abi(rt: &mut Rt, dst: Value, k: Value, y: Value) -> u64 {
+    if !rt.heap().alloc_observed()
+        && k.is_int()
+        && dst != y
+        && let Some(dst_obj) = crate::Gc::<int::BigInt>::exact(dst)
+    {
+        let count = k.as_int();
+        if count > 0
+            && count < 64
+            // SAFETY: caller guarantees exclusive ownership of `dst_obj`.
+            && let Some((negative, a_len, slot_limbs)) = unsafe { int::BigInt::owned_magnitude_meta(dst_obj) }
+        {
+            let bits = count as u32;
+            // SAFETY: exclusive ownership, `a_len <= slot_limbs`, `dst != y`.
+            let words = unsafe { int::BigInt::owned_words_mut(dst_obj, slot_limbs) };
+            let top_carry = usize::from(words[a_len - 1] >> (64 - bits) != 0);
+            let shifted_len = a_len + top_carry;
+            if !negative && let Some((false, b)) = bigint_magnitude(&y) {
+                let cap = shifted_len.max(b.len());
+                if cap <= slot_limbs {
+                    let len = int::magnitude::shift_left_bits_or_pos_inplace(
+                        &mut words[..cap],
+                        a_len,
+                        bits,
+                        b,
+                    );
+                    // SAFETY: exclusive ownership, `3 <= len <= slot_limbs`.
+                    unsafe { int::BigInt::set_owned_magnitude(dst_obj, false, len) };
+                    black_box(y);
+                    return dst.to_bits();
+                }
+            } else if y.is_int() {
+                let yv = y.as_int();
+                if yv >= 0
+                    && (yv as u64) < (1_u64 << bits)
+                    && shifted_len <= slot_limbs
+                    && (!negative || yv == 0 || (words[0] << bits) != 0)
+                {
+                    let yw = yv as u64;
+                    let len = int::magnitude::shift_left_bits_inplace(
+                        &mut words[..shifted_len],
+                        a_len,
+                        bits,
+                    );
+                    if !negative {
+                        words[0] |= yw;
+                    } else {
+                        words[0] -= yw;
+                    }
+                    // SAFETY: exclusive ownership, `3 <= len <= slot_limbs`.
+                    unsafe { int::BigInt::set_owned_magnitude(dst_obj, negative, len) };
+                    return dst.to_bits();
+                }
+            }
+        }
+    }
+    exact_int_lshift_or_fresh_abi(rt, dst, k, y)
+}
+
 /// Exact Python `a & b` (`a`, `b` already verified exact immediate `int` or `BigInt`),
 /// with a direct inline-magnitude fast path (no stack scratch or closures).
 pub fn exact_int_and_abi(rt: &mut Rt, left: Value, right: Value) -> u64 {
@@ -477,21 +830,12 @@ pub fn exact_int_lshift_abi(rt: &mut Rt, left: Value, right: Value) -> u64 {
             let bits = count as u32;
             let top_carry = usize::from(a[a.len() - 1] >> (64 - bits) != 0);
             let capacity = a.len() + top_carry;
-            if (3..=int::MEDIUM_LIMBS).contains(&capacity) {
+            if (3..=int::INLINE_LIMBS).contains(&capacity) {
                 let ty = int::Output::Python.ty(rt);
                 let result = match int::alloc_exact_magnitude::<false>(rt, ty, negative, capacity) {
                     Ok((boxed, dest)) => {
-                        let inv = 64 - bits;
-                        let n = a.len();
-                        let mut carry = 0;
-                        for i in 0..n {
-                            let limb = a[i];
-                            dest[i] = (limb << bits) | carry;
-                            carry = limb >> inv;
-                        }
-                        if carry != 0 {
-                            dest[n] = carry;
-                        }
+                        let len = int::magnitude::shift_left(a, count as usize, dest);
+                        debug_assert_eq!(len, capacity);
                         Ok(boxed)
                     }
                     Err(e) => Err(e),
@@ -835,45 +1179,68 @@ fn exact_andn_limbs(
 }
 
 /// Exact Python `(x << k) | y` for verified exact `int`/`BigInt` operands without
-/// allocating the intermediate shifted integer when `k >= 0` and `0 <= y < 2^k`.
+/// allocating the intermediate shifted integer when `k >= 0` and either both operands are
+/// non-negative inline magnitudes or `0 <= y < 2^k`.
 /// On error clears the exception and returns `UNBOUND` to replay from `x << k`.
 pub fn exact_int_lshift_or_abi(rt: &mut Rt, x: Value, k: Value, y: Value) -> u64 {
-    if k.is_int() && y.is_int() {
+    if k.is_int() {
         let count = k.as_int();
-        let yv = y.as_int();
-        if count > 0
-            && count < 64
-            && yv >= 0
-            && (yv as u64) < (1_u64 << count as u32)
-            && let Some((negative, a)) = bigint_magnitude(&x)
-        {
-            let bits = count as u32;
-            let yw = yv as u64;
-            let top_carry = usize::from(a[a.len() - 1] >> (64 - bits) != 0);
-            let capacity = a.len() + top_carry;
-            if (3..=int::MEDIUM_LIMBS).contains(&capacity) && (!negative || yw == 0 || (a[0] << bits) != 0) {
-                let ty = int::Output::Python.ty(rt);
-                let result = match int::alloc_exact_magnitude::<false>(rt, ty, negative, capacity) {
-                    Ok((boxed, dest)) => {
-                        let inv = 64 - bits;
-                        let n = a.len();
-                        let lo = a[0] << bits;
-                        dest[0] = if !negative { lo | yw } else { lo - yw };
-                        let mut carry = a[0] >> inv;
-                        for i in 1..n {
-                            let limb = a[i];
-                            dest[i] = (limb << bits) | carry;
-                            carry = limb >> inv;
+        if count > 0 {
+            let count = count as usize;
+            if let Some((negative, a)) = bigint_magnitude(&x) {
+                if !negative && let Some((false, b)) = bigint_magnitude(&y) {
+                    let bits = (count % 64) as u32;
+                    let top_carry = usize::from(bits != 0 && a[a.len() - 1] >> (64 - bits) != 0);
+                    if let Some(shifted_len) = a.len().checked_add(count / 64 + top_carry) {
+                        let capacity = shifted_len.max(b.len());
+                        if (3..=int::INLINE_LIMBS).contains(&capacity) {
+                            let ty = int::Output::Python.ty(rt);
+                            let result = match int::alloc_exact_magnitude::<false>(rt, ty, false, capacity) {
+                                Ok((boxed, dest)) => {
+                                    int::magnitude::shift_left_or_pos(a, count, b, dest);
+                                    Ok(boxed)
+                                }
+                                Err(e) => Err(e),
+                            };
+                            black_box((x, y));
+                            return to_replay_abi(rt, result);
                         }
-                        if carry != 0 {
-                            dest[n] = carry;
-                        }
-                        Ok(boxed)
                     }
-                    Err(e) => Err(e),
-                };
-                black_box(x);
-                return to_replay_abi(rt, result);
+                } else if y.is_int() && count < 64 {
+                    let yv = y.as_int();
+                    let bits = count as u32;
+                    if yv >= 0 && (yv as u64) < (1_u64 << bits) {
+                        let yw = yv as u64;
+                        let top_carry = usize::from(a[a.len() - 1] >> (64 - bits) != 0);
+                        let capacity = a.len() + top_carry;
+                        if (3..=int::INLINE_LIMBS).contains(&capacity)
+                            && (!negative || yw == 0 || (a[0] << bits) != 0)
+                        {
+                            let ty = int::Output::Python.ty(rt);
+                            let result = match int::alloc_exact_magnitude::<false>(rt, ty, negative, capacity) {
+                                Ok((boxed, dest)) => {
+                                    let inv = 64 - bits;
+                                    let n = a.len();
+                                    let lo = a[0] << bits;
+                                    dest[0] = if !negative { lo | yw } else { lo - yw };
+                                    let mut carry = a[0] >> inv;
+                                    for i in 1..n {
+                                        let limb = a[i];
+                                        dest[i] = (limb << bits) | carry;
+                                        carry = limb >> inv;
+                                    }
+                                    if carry != 0 {
+                                        dest[n] = carry;
+                                    }
+                                    Ok(boxed)
+                                }
+                                Err(e) => Err(e),
+                            };
+                            black_box(x);
+                            return to_replay_abi(rt, result);
+                        }
+                    }
+                }
             }
         }
     }
@@ -924,7 +1291,7 @@ fn exact_int_lshift_or_general(rt: &mut Rt, x: Value, k: Value, y: Value) -> PyR
             if let Some(capacity) = a
                 .len()
                 .checked_add(count / 64 + top_carry)
-                .filter(|&n| n <= 2 * int::MEDIUM_LIMBS)
+                .filter(|&n| n <= int::INLINE_LIMBS)
             {
                 let result = if !negative {
                     int::from_fill::<false>(rt, out.ty(rt), false, capacity, |dest| {
@@ -1139,6 +1506,11 @@ fn medium_binary<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp,
     let (mut low_a, mut low_b) = ([0; 2], [0; 2]);
     let (neg_a, a) = int::limbs(&left, &mut low_a)?;
     let (neg_b, b) = int::limbs(if square { &left } else { &right }, &mut low_b)?;
+    if matches!(op, BinOp::Mul | BinOp::FloorDiv | BinOp::Mod)
+        && (a.len() > int::MEDIUM_LIMBS || b.len() > int::MEDIUM_LIMBS)
+    {
+        return None;
+    }
     let rhs = if square { left } else { right };
     if let Some(b4) = b.as_array::<4>()
         && let Some(result) = four_limb::<TRUNCATE>(rt, out, op, (left, neg_a, a), (rhs, neg_b, b4))
@@ -1288,6 +1660,11 @@ pub fn js_magnitude_arithmetic(
     }
     let (neg_a, a) = left.magnitude()?;
     let (neg_b, b) = right.magnitude()?;
+    if matches!(op, BinOp::Mul | BinOp::FloorDiv | BinOp::Mod)
+        && (a.len() > int::MEDIUM_LIMBS || b.len() > int::MEDIUM_LIMBS)
+    {
+        return None;
+    }
     let out = int::Output::Js(left.ty());
     let lhs = (left.value(rt), neg_a, a);
     let rhs = right.value(rt);
@@ -1490,7 +1867,7 @@ fn sum_words<const JS: bool>(
     if neg_a == neg_b {
         let cap = add_capacity(a, b);
         let max_len = a.len().max(b.len());
-        if cap == max_len && (3..=int::MEDIUM_LIMBS).contains(&max_len) {
+        if cap == max_len && (3..=int::INLINE_LIMBS).contains(&max_len) {
             let (boxed, dest) = int::alloc_exact_magnitude::<JS>(rt, ty, neg_a, max_len)?;
             let len = add(a, b, dest);
             debug_assert_eq!(len, max_len);
@@ -1746,7 +2123,7 @@ fn medium_bitwise_limbs<const TRUNCATE: bool, const OP: u8>(
                     let (a, b) = if !neg_a { (a, b) } else { (b, a) };
                     if b == [1] {
                         let cap = add_one_capacity(a);
-                        if cap == a.len() && (3..=int::MEDIUM_LIMBS).contains(&cap) {
+                        if cap == a.len() && (3..=int::INLINE_LIMBS).contains(&cap) {
                             let (boxed, dest) = int::alloc_exact_magnitude::<TRUNCATE>(rt, out.ty(rt), true, cap)?;
                             let len = add_one(a, dest);
                             debug_assert_eq!(len, cap);
@@ -1798,8 +2175,8 @@ fn medium_shift<const TRUNCATE: bool, const LEFT_SHIFT: bool>(
         let capacity = a
             .len()
             .checked_add(count / 64 + top_carry)
-            .filter(|&n| n <= 2 * int::MEDIUM_LIMBS)?;
-        if (3..=int::MEDIUM_LIMBS).contains(&capacity) {
+            .filter(|&n| n <= int::INLINE_LIMBS)?;
+        if (3..=int::INLINE_LIMBS).contains(&capacity) {
             match int::alloc_exact_magnitude::<TRUNCATE>(rt, out.ty(rt), negative, capacity) {
                 Ok((boxed, dest)) => {
                     let len = int::magnitude::shift_left(a, count, dest);

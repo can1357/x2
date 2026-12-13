@@ -5,6 +5,7 @@
 # STDOUT: 0x2dc85cec7bd54637a3cebeb4a645a9e40ccc304284d3f7c942256c1bdd951937
 # STDOUT: 14223
 # STDOUT: 0x249000000000000000000000000000000249249249249249249249249249249000000000000000000002492492492492492492492492492490000000000000000000024924924924b22d0d5a7a3e73b64fd60094b9ff6b44b1fca36a254a
+# STDOUT: [(4045, 42, 4096, 18446744073678094335), (16333, 42, 16384, 18446744073678094335), (19949, 42, 20000, 18446744073678094335)]
 # STDOUT: ([-3, 'TypeError', 'TypeError'], [1, 'TypeError', 'TypeError'], [4074071952668972172536891376818756322102936787331872501272280898708762599526673412366819443, 'ValueError', 'ValueError', 'TypeError'])
 
 def make_edges():
@@ -79,6 +80,36 @@ def exercise_hot_medium():
     return acc
 
 
+def exercise_hot_wide():
+    # Exercises inline wide magnitudes (>1024 bits, up to 20000 bits), single-pass
+    # (x << k) | wide_mask, and in-place reuse of dead intermediates without aliasing inputs.
+    results = []
+    for width in (4096, 16384, 20000):
+        valid_mask = ((1 << width) - 1) ^ (1 << (width // 2))
+        row0_mask = 1 | (1 << (width // 2 + 1))
+        vm_copy = int(hex(valid_mask), 16)
+        r0_copy = int(hex(row0_mask), 16)
+        tbl = [0] * 8
+        for idx in range(1, 8):
+            v = ((1 << (width - 13 * idx)) - 1) ^ (0x5555_5555_5555_5555 << (64 * idx))
+            tbl[idx] = v & valid_mask
+        tbl_copies = [int(hex(x), 16) for x in tbl]
+        pv = valid_mask
+        mv = 0
+        for step in range(25):
+            eq = tbl[step & 7]
+            xv = eq | mv
+            xh = (((eq & pv) + pv) ^ pv) | eq
+            ph = ((mv | ((xh | pv) ^ valid_mask)) << 1) | row0_mask
+            mh = (pv & xh) << 1
+            pv = (mh | ((xv | ph) ^ valid_mask)) & valid_mask
+            mv = ph & xv
+        assert valid_mask == vm_copy and row0_mask == r0_copy
+        assert all(a == b for a, b in zip(tbl, tbl_copies))
+        results.append((pv.bit_count(), mv.bit_count(), pv.bit_length(), (pv ^ mv) & ((1 << 64) - 1)))
+    return results
+
+
 def exercise_replay():
     big = (1 << 300) + 12345
     orn_res = []
@@ -107,4 +138,5 @@ print(hex(exercise_bitwise(vals)))
 print(hex(exercise_shift_or(vals)))
 print(exercise_unary_and_bit_count(vals))
 print(hex(exercise_hot_medium()))
+print(exercise_hot_wide())
 print(exercise_replay())

@@ -333,6 +333,174 @@ fn fuse_python_bitwise(buf: &mut IrBuf, consumers: &[IrRef]) {
     buf.rebuild_chains();
 }
 
+fn fresh_variant(id: u16) -> Option<u16> {
+    if id == bigint::INT_ADD.0 {
+        Some(bigint::INT_ADD_FRESH.0)
+    } else if id == bigint::INT_LSHIFT.0 {
+        Some(bigint::INT_LSHIFT_FRESH.0)
+    } else if id == bigint::INT_AND.0 {
+        Some(bigint::INT_AND_FRESH.0)
+    } else if id == bigint::INT_XOR.0 {
+        Some(bigint::INT_XOR_FRESH.0)
+    } else if id == bigint::INT_OR.0 {
+        Some(bigint::INT_OR_FRESH.0)
+    } else if id == bigint::INT_ORN.0 {
+        Some(bigint::INT_ORN_FRESH.0)
+    } else if id == bigint::INT_ANDN.0 {
+        Some(bigint::INT_ANDN_FRESH.0)
+    } else if id == bigint::INT_LSHIFT_OR.0 {
+        Some(bigint::INT_LSHIFT_OR_FRESH.0)
+    } else if id == bigint::INT_ADD_FRESH.0
+        || id == bigint::INT_LSHIFT_FRESH.0
+        || id == bigint::INT_AND_FRESH.0
+        || id == bigint::INT_XOR_FRESH.0
+        || id == bigint::INT_OR_FRESH.0
+        || id == bigint::INT_ORN_FRESH.0
+        || id == bigint::INT_ANDN_FRESH.0
+        || id == bigint::INT_LSHIFT_OR_FRESH.0
+        || id == bigint::INT_ADD_INPLACE.0
+        || id == bigint::INT_LSHIFT_INPLACE.0
+        || id == bigint::INT_AND_INPLACE.0
+        || id == bigint::INT_XOR_INPLACE.0
+        || id == bigint::INT_OR_INPLACE.0
+        || id == bigint::INT_LSHIFT_OR_INPLACE.0
+    {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn inplace_variant(id: u16) -> Option<(u16, bool)> {
+    if id == bigint::INT_AND.0 {
+        Some((bigint::INT_AND_INPLACE.0, true))
+    } else if id == bigint::INT_OR.0 {
+        Some((bigint::INT_OR_INPLACE.0, true))
+    } else if id == bigint::INT_XOR.0 {
+        Some((bigint::INT_XOR_INPLACE.0, true))
+    } else if id == bigint::INT_ADD.0 {
+        Some((bigint::INT_ADD_INPLACE.0, true))
+    } else if id == bigint::INT_LSHIFT.0 {
+        Some((bigint::INT_LSHIFT_INPLACE.0, false))
+    } else if id == bigint::INT_LSHIFT_OR.0 {
+        Some((bigint::INT_LSHIFT_OR_INPLACE.0, false))
+    } else {
+        None
+    }
+}
+
+/// Finds the `NE(call_ref, UNBOUND)` guard following `call_ref` (skipping `NOP`s and an
+/// optional `ERRCHK(call_ref)`), returning `(guard_ref, guard_use_count)`.
+fn find_call_guard(buf: &IrBuf, call_ref: IrRef) -> Option<(IrRef, u8)> {
+    let mut cur = next(call_ref);
+    let end = buf.nins();
+    let mut guard_uses = 0_u8;
+    while cur < end && buf.op(cur) == IrOp::NOP {
+        cur = next(cur);
+    }
+    if cur < end && buf.op(cur) == IrOp::ERRCHK && buf.ins(cur).ref1() == call_ref {
+        guard_uses += 1;
+        cur = next(cur);
+        while cur < end && buf.op(cur) == IrOp::NOP {
+            cur = next(cur);
+        }
+    }
+    if cur < end && is_unbound_guard(buf, cur, call_ref) {
+        guard_uses += 1;
+        Some((cur, guard_uses))
+    } else {
+        None
+    }
+}
+
+/// Rewrites single-use dead Python bigint intermediates to be mutated in place by their sole
+/// consumer. The chain head is upgraded to its `_FRESH` variant (never returning an input
+/// pointer as a `>= 3`-limb magnitude), and each downstream consumer whose operand dies at
+/// that instruction (no later code use or snapshot) is upgraded to `_INPLACE`.
+fn reuse_dead_python_bigints(buf: &mut IrBuf) {
+    let uses = collect_uses(buf);
+    let use_of = |r: IrRef| uses.get(usize::from(r.0.checked_sub(REF_BIAS)?)).copied();
+
+    let mut calls = Vec::new();
+    let mut cursor = buf.chain(IrOp::CALLA);
+    while cursor >= IrRef::FIRST {
+        let ins = buf.ins(cursor);
+        if inplace_variant(ins.op2).is_some() {
+            calls.push(cursor);
+        }
+        cursor = IrRef(ins.prev);
+    }
+    if calls.is_empty() {
+        return;
+    }
+
+    let mut changed = false;
+    for consumer in calls.into_iter().rev() {
+        let cons_id = buf.ins(consumer).op2;
+        let Some((inplace_id, commutative)) = inplace_variant(cons_id) else {
+            continue;
+        };
+        let Some((guard_op, _)) = find_call_guard(buf, consumer) else {
+            continue;
+        };
+        let Some(guard_snap) = buf.snapshot_at(guard_op) else {
+            continue;
+        };
+        let op_args = buf.ins(consumer).ref1();
+        if use_of(op_args).is_none_or(|u| u.code != 1) {
+            continue;
+        }
+        let Some([arg1, arg2]) = pair(buf, op_args) else {
+            continue;
+        };
+        let is_lshift_or = cons_id == bigint::INT_LSHIFT_OR.0;
+        let candidates: [(IrRef, IrRef, bool); 2] = if is_lshift_or {
+            let Some([x, k]) = pair(buf, arg1) else { continue };
+            if x == k || x == arg2 {
+                continue;
+            }
+            [(x, arg2, false), (IrRef(0), IrRef(0), false)]
+        } else if commutative {
+            [(arg1, arg2, false), (arg2, arg1, true)]
+        } else {
+            [(arg1, arg2, false), (IrRef(0), IrRef(0), false)]
+        };
+
+        for (cand, other, swap) in candidates {
+            if cand < IrRef::FIRST || cand == other {
+                continue;
+            }
+            let prod_ins = buf.ins(cand);
+            if prod_ins.op() != IrOp::CALLA {
+                continue;
+            }
+            let Some(fresh_id) = fresh_variant(prod_ins.op2) else {
+                continue;
+            };
+            let Some((_, prod_guard_uses)) = find_call_guard(buf, cand) else {
+                continue;
+            };
+            let Some(cand_uses) = use_of(cand) else {
+                continue;
+            };
+            if cand_uses.code != prod_guard_uses + 1 || cand_uses.last_snapshot > guard_snap {
+                continue;
+            }
+            buf.ins_mut(cand).unwrap().op2 = fresh_id;
+            if swap {
+                *buf.ins_mut(op_args).unwrap() =
+                    IrIns::new(IrOp::CARG, IrType::NIL, cand.0, other.0);
+            }
+            buf.ins_mut(consumer).unwrap().op2 = inplace_id;
+            changed = true;
+            break;
+        }
+    }
+    if changed {
+        buf.rebuild_chains();
+    }
+}
+
 /// Called on a complete recording, before loop optimization, DCE and sinking.
 /// The result and all following snapshots retain their original SSA references.
 pub(crate) fn fuse(buf: &mut IrBuf) {
@@ -341,6 +509,7 @@ pub(crate) fn fuse(buf: &mut IrBuf) {
     let mut has_product = false;
     let mut py_consumers = Vec::new();
     let mut has_py_producer = false;
+    let mut has_py_bigint = false;
     while cursor >= IrRef::FIRST {
         let ins = buf.ins(cursor);
         if ins.op2 == bigint::ADD_IF_NEGATIVE.0 {
@@ -349,13 +518,23 @@ pub(crate) fn fuse(buf: &mut IrBuf) {
             has_product = true;
         } else if ins.op2 == bigint::INT_OR.0 || ins.op2 == bigint::INT_AND.0 {
             py_consumers.push(cursor);
-        } else if ins.op2 == bigint::INT_XOR.0 || ins.op2 == bigint::INT_LSHIFT.0 {
-            has_py_producer = true;
+            has_py_bigint = true;
+        } else if ins.op2 == bigint::INT_XOR.0
+            || ins.op2 == bigint::INT_LSHIFT.0
+            || ins.op2 == bigint::INT_ADD.0
+        {
+            if ins.op2 != bigint::INT_ADD.0 {
+                has_py_producer = true;
+            }
+            has_py_bigint = true;
         }
         cursor = IrRef(ins.prev);
     }
     if has_py_producer && !py_consumers.is_empty() {
         fuse_python_bitwise(buf, &py_consumers);
+    }
+    if has_py_bigint {
+        reuse_dead_python_bigints(buf);
     }
     if !has_product || adjusts.is_empty() { return; }
     let uses = collect_uses(buf);

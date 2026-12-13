@@ -15,7 +15,7 @@ pub fn order(a: &[u64], b: &[u64]) -> Ordering {
         .then_with(|| a.iter().rev().cmp(b.iter().rev()))
 }
 
-/// Adds two magnitudes into caller-provided scratch of more limbs than either.
+/// Adds two magnitudes into caller-provided scratch of at least `add_capacity(a, b)` limbs.
 #[inline(always)]
 pub fn add(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
@@ -23,17 +23,77 @@ pub fn add(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     let (low, high) = out[..n].split_at_mut(m);
     let (a_low, a_high) = a.split_at(m);
     let mut carry = false;
-    // Indexed loops: zip adapters can resolve to an upstream crate's non-inlined instances.
-    for i in 0..m {
-        (low[i], carry) = a_low[i].carrying_add(b[i], carry);
+    let (low_chunks, low_rem) = low.as_chunks_mut::<4>();
+    let (a_chunks, a_rem) = a_low.as_chunks::<4>();
+    let (b_chunks, b_rem) = b.as_chunks::<4>();
+    for i in 0..low_chunks.len() {
+        let ac = a_chunks[i];
+        let bc = b_chunks[i];
+        let (s0, c) = ac[0].carrying_add(bc[0], carry);
+        let (s1, c) = ac[1].carrying_add(bc[1], c);
+        let (s2, c) = ac[2].carrying_add(bc[2], c);
+        let (s3, c) = ac[3].carrying_add(bc[3], c);
+        low_chunks[i] = [s0, s1, s2, s3];
+        carry = c;
     }
-    for i in 0..n - m {
-        (high[i], carry) = a_high[i].overflowing_add(u64::from(carry));
+    for i in 0..low_rem.len() {
+        (low_rem[i], carry) = a_rem[i].carrying_add(b_rem[i], carry);
+    }
+    let mut j = 0;
+    while j < n - m && carry {
+        (high[j], carry) = a_high[j].overflowing_add(1);
+        j += 1;
+    }
+    if j < n - m {
+        copy_words(&mut high[j..], &a_high[j..]);
     }
     if carry {
-        out[a.len()] = 1;
+        out[n] = 1;
     }
-    a.len() + usize::from(carry)
+    n + usize::from(carry)
+}
+
+/// Adds `b` into `dst[..a_len]` in place (`dst.len() >= add_capacity(&dst[..a_len], b)`).
+#[inline(always)]
+pub(crate) fn add_inplace(dst: &mut [u64], a_len: usize, b: &[u64]) -> usize {
+    let b_len = b.len();
+    let m = a_len.min(b_len);
+    let n = a_len.max(b_len);
+    let mut carry = false;
+    let (d_chunks, d_rem) = dst[..m].as_chunks_mut::<4>();
+    let (b_chunks, b_rem) = b[..m].as_chunks::<4>();
+    for i in 0..d_chunks.len() {
+        let dc = d_chunks[i];
+        let bc = b_chunks[i];
+        let (s0, c) = dc[0].carrying_add(bc[0], carry);
+        let (s1, c) = dc[1].carrying_add(bc[1], c);
+        let (s2, c) = dc[2].carrying_add(bc[2], c);
+        let (s3, c) = dc[3].carrying_add(bc[3], c);
+        d_chunks[i] = [s0, s1, s2, s3];
+        carry = c;
+    }
+    for i in 0..d_rem.len() {
+        (d_rem[i], carry) = d_rem[i].carrying_add(b_rem[i], carry);
+    }
+    let mut i = m;
+    if a_len >= b_len {
+        while i < n && carry {
+            (dst[i], carry) = dst[i].overflowing_add(1);
+            i += 1;
+        }
+    } else {
+        while i < n && carry {
+            (dst[i], carry) = b[i].overflowing_add(1);
+            i += 1;
+        }
+        if i < n {
+            copy_words(&mut dst[i..n], &b[i..n]);
+        }
+    }
+    if carry {
+        dst[n] = 1;
+    }
+    n + usize::from(carry)
 }
 
 /// Subtracts normalized `b` from `a` (which must be at least as large, so no longer) into
@@ -113,6 +173,36 @@ pub(crate) fn andnot_words(dst: &mut [u64], keep: &[u64], clear: &[u64]) {
     let (dst, keep, clear) = (&mut dst[..n], &keep[..n], &clear[..n]);
     for i in 0..n {
         dst[i] = keep[i] & !clear[i];
+    }
+}
+
+/// `dst[i] &= other[i]` across equal-length slices without per-element bounds checks.
+#[inline(always)]
+pub(crate) fn and_words_inplace(dst: &mut [u64], other: &[u64]) {
+    let n = dst.len();
+    let (dst, other) = (&mut dst[..n], &other[..n]);
+    for i in 0..n {
+        dst[i] &= other[i];
+    }
+}
+
+/// `dst[i] |= other[i]` across equal-length slices without per-element bounds checks.
+#[inline(always)]
+pub(crate) fn or_words_inplace(dst: &mut [u64], other: &[u64]) {
+    let n = dst.len();
+    let (dst, other) = (&mut dst[..n], &other[..n]);
+    for i in 0..n {
+        dst[i] |= other[i];
+    }
+}
+
+/// `dst[i] ^= other[i]` across equal-length slices without per-element bounds checks.
+#[inline(always)]
+pub(crate) fn xor_words_inplace(dst: &mut [u64], other: &[u64]) {
+    let n = dst.len();
+    let (dst, other) = (&mut dst[..n], &other[..n]);
+    for i in 0..n {
+        dst[i] ^= other[i];
     }
 }
 
@@ -624,9 +714,195 @@ pub(crate) fn shift_left_sub_word(a: &[u64], count: usize, word: u64, out: &mut 
     len
 }
 
+/// `(a << count) | b` for normalized non-empty non-negative magnitudes `a` and `b`,
+/// `count >= 1`, into `out` of exact length `max(shifted_len(a, count), b.len())`.
+/// Uses dependency-free `(a[i] << bits) | (a[i - 1] >> inv)` loops so LLVM vectorizes with SIMD.
+#[inline(always)]
+pub(crate) fn shift_left_or_pos(a: &[u64], count: usize, b: &[u64], out: &mut [u64]) {
+    let (words, bits) = (count / 64, (count % 64) as u32);
+    let na = a.len();
+    let nb = b.len();
+    if words == 0 {
+        let inv = 64 - bits;
+        let m = na.min(nb);
+        out[0] = (a[0] << bits) | b[0];
+        if m > 1 {
+            let dst = &mut out[1..m];
+            let cur = &a[1..m];
+            let prev = &a[..m - 1];
+            let bv = &b[1..m];
+            for i in 0..m - 1 {
+                dst[i] = (cur[i] << bits) | (prev[i] >> inv) | bv[i];
+            }
+        }
+        if na > m {
+            let dst = &mut out[m..na];
+            let cur = &a[m..na];
+            let prev = &a[m - 1..na - 1];
+            for i in 0..na - m {
+                dst[i] = (cur[i] << bits) | (prev[i] >> inv);
+            }
+            let top = a[na - 1] >> inv;
+            if top != 0 {
+                out[na] = top;
+            }
+        } else {
+            let top = a[na - 1] >> inv;
+            if top != 0 {
+                if na < nb {
+                    out[na] = top | b[na];
+                    if na + 1 < nb {
+                        copy_words(&mut out[na + 1..nb], &b[na + 1..nb]);
+                    }
+                } else {
+                    out[na] = top;
+                }
+            } else if na < nb {
+                copy_words(&mut out[na..nb], &b[na..nb]);
+            }
+        }
+        return;
+    }
+    let low_b = words.min(nb);
+    if low_b > 0 {
+        copy_words(&mut out[..low_b], &b[..low_b]);
+    }
+    if words > low_b {
+        out[low_b..words].fill(0);
+    }
+    let mut carry = 0_u64;
+    if bits == 0 {
+        for i in 0..na {
+            let idx = words + i;
+            let bv = if idx < nb { b[idx] } else { 0 };
+            out[idx] = a[i] | bv;
+        }
+    } else {
+        let inv = 64 - bits;
+        for i in 0..na {
+            let limb = a[i];
+            let idx = words + i;
+            let bv = if idx < nb { b[idx] } else { 0 };
+            out[idx] = ((limb << bits) | carry) | bv;
+            carry = limb >> inv;
+        }
+    }
+    let mut end = words + na;
+    if carry != 0 {
+        let bv = if end < nb { b[end] } else { 0 };
+        out[end] = carry | bv;
+        end += 1;
+    }
+    if end < nb {
+        copy_words(&mut out[end..nb], &b[end..nb]);
+    }
+}
+
+/// Shifts `dst[..n]` left in place by `bits` (`1..=63`), writing `dst[n]` if the top limb carries.
+/// Returns the new limb count (`n` or `n + 1`).
+#[inline(always)]
+pub(crate) fn shift_left_bits_inplace(dst: &mut [u64], n: usize, bits: u32) -> usize {
+    debug_assert!((1..64).contains(&bits) && n >= 1);
+    let inv = 64 - bits;
+    let top = dst[n - 1] >> inv;
+    if top != 0 {
+        dst[n] = top;
+    }
+    let mut i = n;
+    while i >= 5 {
+        let w4 = dst[i - 1];
+        let w3 = dst[i - 2];
+        let w2 = dst[i - 3];
+        let w1 = dst[i - 4];
+        let w0 = dst[i - 5];
+        dst[i - 1] = (w4 << bits) | (w3 >> inv);
+        dst[i - 2] = (w3 << bits) | (w2 >> inv);
+        dst[i - 3] = (w2 << bits) | (w1 >> inv);
+        dst[i - 4] = (w1 << bits) | (w0 >> inv);
+        i -= 4;
+    }
+    while i >= 2 {
+        dst[i - 1] = (dst[i - 1] << bits) | (dst[i - 2] >> inv);
+        i -= 1;
+    }
+    dst[0] <<= bits;
+    n + usize::from(top != 0)
+}
+
+/// Computes `(dst[..na] << bits) | b` in place into `dst[..out_len]` for `1 <= bits < 64`,
+/// where `out_len = (na + top_carry).max(b.len()) <= dst.len()`.
+#[inline(always)]
+pub(crate) fn shift_left_bits_or_pos_inplace(
+    dst: &mut [u64],
+    na: usize,
+    bits: u32,
+    b: &[u64],
+) -> usize {
+    debug_assert!((1..64).contains(&bits) && na >= 1);
+    let inv = 64 - bits;
+    let nb = b.len();
+    let top = dst[na - 1] >> inv;
+    let shifted_len = na + usize::from(top != 0);
+    let out_len = shifted_len.max(nb);
+    if nb > shifted_len {
+        copy_words(&mut dst[shifted_len..nb], &b[shifted_len..nb]);
+    }
+    if top != 0 {
+        dst[na] = if na < nb { top | b[na] } else { top };
+    }
+    let mut i = na;
+    if nb >= na {
+        while i >= 5 {
+            let w4 = dst[i - 1];
+            let w3 = dst[i - 2];
+            let w2 = dst[i - 3];
+            let w1 = dst[i - 4];
+            let w0 = dst[i - 5];
+            dst[i - 1] = (w4 << bits) | (w3 >> inv) | b[i - 1];
+            dst[i - 2] = (w3 << bits) | (w2 >> inv) | b[i - 2];
+            dst[i - 3] = (w2 << bits) | (w1 >> inv) | b[i - 3];
+            dst[i - 4] = (w1 << bits) | (w0 >> inv) | b[i - 4];
+            i -= 4;
+        }
+        while i >= 2 {
+            dst[i - 1] = (dst[i - 1] << bits) | (dst[i - 2] >> inv) | b[i - 1];
+            i -= 1;
+        }
+        dst[0] = (dst[0] << bits) | b[0];
+    } else {
+        while i > nb && i >= 2 {
+            dst[i - 1] = (dst[i - 1] << bits) | (dst[i - 2] >> inv);
+            i -= 1;
+        }
+        while i >= 5 {
+            let w4 = dst[i - 1];
+            let w3 = dst[i - 2];
+            let w2 = dst[i - 3];
+            let w1 = dst[i - 4];
+            let w0 = dst[i - 5];
+            dst[i - 1] = (w4 << bits) | (w3 >> inv) | b[i - 1];
+            dst[i - 2] = (w3 << bits) | (w2 >> inv) | b[i - 2];
+            dst[i - 3] = (w2 << bits) | (w1 >> inv) | b[i - 3];
+            dst[i - 4] = (w1 << bits) | (w0 >> inv) | b[i - 4];
+            i -= 4;
+        }
+        while i >= 2 {
+            dst[i - 1] = (dst[i - 1] << bits) | (dst[i - 2] >> inv) | b[i - 1];
+            i -= 1;
+        }
+        dst[0] = (dst[0] << bits) | b[0];
+    }
+    out_len
+}
+
+/// Squares a slice of `u64` limbs via the recursive/NTT multiplier (used past `MEDIUM_LIMBS`).
+pub(crate) fn square_limbs(a: &[u64]) -> Vec<u64> {
+    product::square(a)
+}
+
 /// `a << count` into `out` (at least `a.len() + count / 64 + usize::from(top_carry)` limbs);
 /// returns the exact limb count written.
-#[inline]
+#[inline(always)]
 pub fn shift_left(a: &[u64], count: usize, out: &mut [u64]) -> usize {
     let (words, bits) = (count / 64, (count % 64) as u32);
     if words > 0 {
@@ -639,12 +915,16 @@ pub fn shift_left(a: &[u64], count: usize, out: &mut [u64]) -> usize {
     }
     let inv = 64 - bits;
     let dst = &mut out[words..words + n];
-    let mut carry = 0;
-    for i in 0..n {
-        let limb = a[i];
-        dst[i] = (limb << bits) | carry;
-        carry = limb >> inv;
+    dst[0] = a[0] << bits;
+    if n > 1 {
+        let d = &mut dst[1..n];
+        let cur = &a[1..n];
+        let prev = &a[..n - 1];
+        for i in 0..n - 1 {
+            d[i] = (cur[i] << bits) | (prev[i] >> inv);
+        }
     }
+    let carry = a[n - 1] >> inv;
     if carry != 0 {
         out[words + n] = carry;
         words + n + 1

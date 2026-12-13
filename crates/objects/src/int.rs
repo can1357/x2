@@ -43,7 +43,7 @@ const NEGATIVE: u32 = 1 << 31;
 /// Heap integer storage; exact immediate integers never use this family.
 ///
 /// The header is
-/// followed by two words for `i128`, an inline magnitude of up to [`MEDIUM_LIMBS`] limbs, or
+/// followed by two words for `i128`, an inline magnitude of up to [`INLINE_LIMBS`] limbs, or
 /// an owned [`Integer`] with a separate digit allocation.
 #[repr(C)]
 pub struct BigInt {
@@ -125,6 +125,54 @@ impl BigInt {
         // SAFETY: `allocate_limbs` initialized all `len` words before publishing this tag.
         let words = unsafe { core::slice::from_raw_parts(self.payload().cast::<u64>(), len) };
         Some((aux & NEGATIVE != 0, words))
+    }
+
+    /// Inspects an exclusively owned `BigInt` through its raw pointer (without creating a
+    /// shared `&BigInt` that would alias later in-place writes), returning
+    /// `(negative, len, slot_limbs)` for an inline magnitude of `>= 3` limbs.
+    ///
+    /// # Safety
+    /// `object` must be a live, exclusively owned `BigInt`.
+    #[inline(always)]
+    pub(crate) unsafe fn owned_magnitude_meta(object: Gc<Self>) -> Option<(bool, usize, usize)> {
+        // SAFETY: `object` is live and exclusively owned.
+        let header = unsafe { &*object.header_ptr().as_ptr() };
+        let aux = header.aux();
+        let len = (aux & !NEGATIVE) as usize;
+        if len < 3 {
+            return None;
+        }
+        let layout = header.layout();
+        if layout == u16::MAX {
+            return None;
+        }
+        let slot_limbs =
+            (gc::SizeClass::from_index(layout as usize).bytes() - size_of::<Self>()) / size_of::<u64>();
+        Some((aux & NEGATIVE != 0, len, slot_limbs))
+    }
+
+    /// Mutable access to `capacity` payload words of an exclusively owned `BigInt` via raw pointer.
+    ///
+    /// # Safety
+    /// `object` must be exclusively owned, `capacity <= slot_limbs`, and no other slice into
+    /// `object`'s payload may be live.
+    #[inline(always)]
+    pub(crate) unsafe fn owned_words_mut<'a>(object: Gc<Self>, capacity: usize) -> &'a mut [u64] {
+        // SAFETY: caller guarantees exclusive ownership and `capacity` fits inside the slot.
+        unsafe { core::slice::from_raw_parts_mut(object.as_ptr().add(1).cast::<u64>(), capacity) }
+    }
+
+    /// Updates the limb count and sign of an exclusively owned inline-magnitude `BigInt` in place.
+    ///
+    /// # Safety
+    /// `object` must be exclusively owned, `3 <= len <= slot_limbs`, and all `len` payload words
+    /// have been initialized with `words[len - 1] != 0`.
+    #[inline(always)]
+    pub(crate) unsafe fn set_owned_magnitude(object: Gc<Self>, negative: bool, len: usize) {
+        debug_assert!((3..=INLINE_LIMBS).contains(&len));
+        let aux = len as u32 | if negative { NEGATIVE } else { 0 };
+        // SAFETY: caller holds exclusive ownership of `object`.
+        unsafe { (*object.header_ptr().as_ptr()).set_aux(aux) };
     }
 
     /// The low two's-complement word, without materializing an arbitrary-precision temporary.
@@ -297,7 +345,7 @@ impl Output {
     /// in place (also from unaligned cache records), without a text round trip.
     pub fn from_digits(self, rt: &mut Rt, negative: bool, mut digits: impl ExactSizeIterator<Item = u32>) -> PyResult<Value> {
         let words = digits.len().div_ceil(2);
-        if words <= MEDIUM_LIMBS {
+        if words <= INLINE_LIMBS {
             return self.fill(rt, negative, words, |out| {
                 for word in &mut *out {
                     *word = u64::from(digits.next().expect("digit pair"))
@@ -406,12 +454,15 @@ fn allocate_inline(rt: &mut Rt, ty: Gc<Type>, value: i128) -> PyResult<Value> {
 fn allocate_wide(rt: &mut Rt, ty: Gc<Type>, value: Integer) -> PyResult<Value> {
     let digits = value.iter_u64_digits();
     let len = digits.len();
-    if len <= MEDIUM_LIMBS {
-        let mut words = [0; MEDIUM_LIMBS];
+    if len <= INLINE_LIMBS {
+        let object = allocate_magnitude(rt, ty, len)?;
+        // SAFETY: just allocated with `len` limbs; nothing allocates below.
+        let words = unsafe { tail(object, len) };
         for (slot, word) in words.iter_mut().zip(digits) {
             *slot = word;
         }
-        return allocate_limbs(rt, ty, value.sign() == Sign::Minus, &words[..len]);
+        set_magnitude(object, value.sign() == Sign::Minus, len);
+        return Ok(object.value(rt));
     }
     debug_assert!(
         i128::try_from(&value).is_err(),
@@ -479,10 +530,13 @@ pub fn operand_small(value: Value) -> Option<i128> {
     }
 }
 
-/// Most 64-bit limbs stored in an inline magnitude; an int of more owns a `num-bigint` value.
-/// The products of two and of three 256-bit values, and of two 512-bit ones, fit: reducing
-/// them (`x * y % m`, `x * y * z % m`) stays within the word kernels of [`magnitude`] and
-/// never builds an external digit buffer.
+/// Most 64-bit limbs stored inline inside a small-object `BigInt` (fitting GC's 8192-byte
+/// arena size classes without external allocations or release callbacks); larger ints own a
+/// `num-bigint` value (`WIDE`).
+pub(crate) const INLINE_LIMBS: usize = (8192 - size_of::<BigInt>()) / size_of::<u64>();
+const _: () = assert!(INLINE_LIMBS == 1022);
+
+/// Limb limit for fixed-stack schoolbook multiply, square, and Knuth division scratch buffers.
 pub(crate) const MEDIUM_LIMBS: usize = 16;
 
 /// The sign and normalized little-endian limbs of an int or bool whose digits need no
@@ -653,6 +707,10 @@ pub(crate) fn js_square_words(rt: &mut Rt, ty: Gc<Type>, a: &[u64]) -> PyResult<
 // Keep the variable-width scratch frame off the four-word path.
 #[inline(never)]
 fn variable_square_words(rt: &mut Rt, ty: Gc<Type>, a: &[u64]) -> PyResult<Value> {
+    if a.len() > MEDIUM_LIMBS {
+        let product = magnitude::square_limbs(a);
+        return from_limbs::<true>(rt, ty, false, &product);
+    }
     let capacity = a.len() * 2;
     if capacity <= MEDIUM_LIMBS {
         return product_result(rt, ty, false, capacity, |dest| { magnitude::variable_square(a, dest); });
@@ -705,7 +763,7 @@ fn product_result(rt: &mut Rt, ty: Gc<Type>, negative: bool, capacity: usize,
     Ok(object.value(rt))
 }
 
-/// Allocates a tagged inline magnitude of `len` limbs (`3..=MEDIUM_LIMBS`) and returns the
+/// Allocates a tagged inline magnitude of `len` limbs (`3..=INLINE_LIMBS`) and returns the
 /// boxed value alongside its uninitialized limb slice. The caller must write all `len` words
 /// (with `words[len - 1] != 0`) before any allocation or safepoint.
 #[inline(always)]
@@ -715,7 +773,7 @@ pub(crate) fn alloc_exact_magnitude<'a, const JS: bool>(
     negative: bool,
     len: usize,
 ) -> PyResult<(Value, &'a mut [u64])> {
-    debug_assert!((3..=MEDIUM_LIMBS).contains(&len));
+    debug_assert!((3..=INLINE_LIMBS).contains(&len));
     let object = if JS {
         allocate_magnitude(rt, ty, len)?
     } else {
@@ -765,8 +823,7 @@ pub(crate) fn from_two_unsigned<const JS: bool>(
     })
 }
 
-/// Out-of-line spill buffer for [`from_fill`] when `capacity` exceeds [`MEDIUM_LIMBS`],
-/// keeping the 256-byte scratch array out of medium-path stack frames.
+/// Out-of-line spill buffer for [`from_fill`] when `capacity` exceeds [`INLINE_LIMBS`].
 #[cold]
 #[inline(never)]
 fn from_fill_wide<const JS: bool>(
@@ -776,14 +833,14 @@ fn from_fill_wide<const JS: bool>(
     capacity: usize,
     fill: impl FnOnce(&mut [u64]) -> usize,
 ) -> PyResult<Value> {
-    let mut words = [0; 2 * MEDIUM_LIMBS];
+    let mut words = vec![0_u64; capacity];
     let len = fill(&mut words[..capacity]);
     from_limbs::<JS>(rt, ty, negative, &words[..len])
 }
 
 /// The exact int `±m`, where `fill` writes the magnitude `m` into `capacity` limbs (least
 /// significant first, initializing every limb up to its returned length; high zero limbs
-/// allowed). Within [`MEDIUM_LIMBS`] limbs `fill` computes straight into the new object,
+/// allowed). Within [`INLINE_LIMBS`] limbs `fill` computes straight into the new object,
 /// which is then trimmed, or reused in the `i128` form; it must not allocate.
 #[inline(always)]
 pub(crate) fn from_fill<const JS: bool>(
@@ -798,7 +855,7 @@ pub(crate) fn from_fill<const JS: bool>(
         let len = fill(&mut words[..capacity]);
         return from_limbs::<JS>(rt, ty, negative, &words[..len]);
     }
-    if capacity > MEDIUM_LIMBS {
+    if capacity > INLINE_LIMBS {
         return from_fill_wide::<JS>(rt, ty, negative, capacity, fill);
     }
     let object = if JS {
@@ -862,21 +919,29 @@ fn from_limbs<const JS: bool>(rt: &mut Rt, ty: Gc<Type>, negative: bool, digits:
             return allocate_inline(rt, ty, i128::MIN);
         }
     }
-    if len <= MEDIUM_LIMBS {
+    if len <= INLINE_LIMBS {
         return allocate_limbs(rt, ty, negative, digits);
     }
     allocate_wide(rt, ty, integer_from_limbs(negative, digits))
 }
 
 fn integer_from_limbs(negative: bool, digits: &[u64]) -> Integer {
-    let mut halves = [0_u32; 4 * MEDIUM_LIMBS];
-    let halves = &mut halves[..2 * digits.len()];
-    for (pair, &digit) in halves.as_chunks_mut::<2>().0.iter_mut().zip(digits) {
-        pair[0] = digit as u32;
-        pair[1] = (digit >> 32) as u32;
-    }
     let sign = if negative { Sign::Minus } else { Sign::Plus };
-    Integer::from_slice(sign, halves)
+    if digits.len() <= 2 * MEDIUM_LIMBS {
+        let mut halves = [0_u32; 4 * MEDIUM_LIMBS];
+        let halves = &mut halves[..2 * digits.len()];
+        for (pair, &digit) in halves.as_chunks_mut::<2>().0.iter_mut().zip(digits) {
+            pair[0] = digit as u32;
+            pair[1] = (digit >> 32) as u32;
+        }
+        return Integer::from_slice(sign, halves);
+    }
+    let mut halves = Vec::with_capacity(2 * digits.len());
+    for &digit in digits {
+        halves.push(digit as u32);
+        halves.push((digit >> 32) as u32);
+    }
+    Integer::from_slice(sign, &halves)
 }
 
 /// Constructs an int or subtype from validated, normalized, least-significant-first 30-bit digits.
@@ -907,7 +972,7 @@ pub fn from_30bit_digits(
     }
 
     let capacity = (digits.len() * 30).div_ceil(64);
-    if capacity <= MEDIUM_LIMBS {
+    if capacity <= INLINE_LIMBS {
         let object = allocate_magnitude(rt, ty, capacity)?;
         // SAFETY: this fresh allocation has room for `capacity` words and isn't published.
         let out = unsafe { tail(object, capacity) };
