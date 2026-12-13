@@ -302,8 +302,27 @@ pub unsafe extern "C" fn PyContextVar_Get(
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
     let result = (|| {
-        // SAFETY: valid object (caller contract); the static's address.
-        let var = unsafe { checked(&mut vm.rt, var, &raw mut PyContextVar_Type, "ContextVar") }?;
+        // Fast path for exact `ContextVar` mirrors: avoids `type_of_c` and `rt.type_of`.
+        let var = if !var.is_null()
+            // SAFETY: valid object (caller contract).
+            && unsafe { (*var).ob_type } == &raw mut PyContextVar_Type
+            // SAFETY: as above.
+            && unsafe { mirror::has_head(var) }
+        {
+            // SAFETY: headed object.
+            let head = unsafe { mirror::head(var) };
+            // SAFETY: head is valid.
+            let (tag, flags, current) = unsafe { ((*head).tag, (*head).flags, (*head).value) };
+            if tag == mirror::HEAD_TAG_OBJECT && flags & mirror::MirrorFlags::BOUND != 0 {
+                current
+            } else {
+                // SAFETY: valid object (caller contract); the static's address.
+                unsafe { checked(&mut vm.rt, var, &raw mut PyContextVar_Type, "ContextVar") }?
+            }
+        } else {
+            // SAFETY: valid object (caller contract); the static's address.
+            unsafe { checked(&mut vm.rt, var, &raw mut PyContextVar_Type, "ContextVar") }?
+        };
         let default = if default_value.is_null() {
             Value::MISSING
         } else {
@@ -324,19 +343,33 @@ pub unsafe extern "C" fn PyContextVar_Get(
             Err(raised) => Err(raised),
         }
     })();
-    let stored = match result {
-        // SAFETY: exported-function contract.
-        Ok(Some(found)) => unsafe { mirror::new_ref(&mut vm.rt, found) },
-        Ok(None) => null_mut(),
+    match result {
+        Ok(Some(found)) => {
+            // SAFETY: exported-function contract.
+            match unsafe { mirror::try_new_ref(&mut vm.rt, found) } {
+                Ok(op) => {
+                    // SAFETY: writable output (caller contract).
+                    unsafe { *value = op };
+                    0
+                }
+                Err(_) => {
+                    // SAFETY: writable output (caller contract).
+                    unsafe { *value = null_mut() };
+                    -1
+                }
+            }
+        }
+        Ok(None) => {
+            // SAFETY: writable output (caller contract).
+            unsafe { *value = null_mut() };
+            0
+        }
         Err(_) => {
             // SAFETY: writable output (caller contract).
             unsafe { *value = null_mut() };
-            return -1;
+            -1
         }
-    };
-    // SAFETY: writable output (caller contract).
-    unsafe { *value = stored };
-    if vm.rt.is_pending() { -1 } else { 0 }
+    }
 }
 
 /// `PyContextVar_Set`: sets the variable in the current context; the reset token (new

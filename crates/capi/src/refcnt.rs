@@ -82,6 +82,12 @@ pub unsafe fn decref(op: *mut PyObject) {
         }
         set_count(op, current - 1);
         if current == 1 {
+            if mirror::has_head(op) {
+                let head = mirror::head(op);
+                if (*head).tag == HEAD_TAG_OBJECT && (*head).flags & MirrorFlags::BOUND != 0 {
+                    return;
+                }
+            }
             _Py_Dealloc(op);
         }
     }
@@ -155,7 +161,7 @@ pub unsafe extern "C" fn _Py_Dealloc(op: *mut PyObject) {
         if flags & MirrorFlags::IMMEDIATE != 0 {
             if flags & MirrorFlags::FRESH != 0 {
                 // Only the C caller ever held it (CPython frees it here too).
-                mirror::retire_immediate(crate::rt(), op);
+                mirror::retire_immediate_fresh(op);
             } else {
                 crate::gc_hooks::defer_drain(op);
             }

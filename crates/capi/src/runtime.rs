@@ -940,6 +940,7 @@ pub unsafe extern "C" fn PyThreadState_Delete(tstate: *mut PyThreadState) {
             if crate::transfer_thread_work(vm.threads().active(), vm_state.as_ptr()) {
                 vm.rt.thread().request_poll(Thread::POLL_WEAKREF);
             }
+            crate::forget_cached_thread(vm_state.as_ptr());
             drop(vm.unregister_thread(vm_state));
         }
     }

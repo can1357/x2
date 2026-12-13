@@ -155,7 +155,9 @@ pub(crate) unsafe extern "C" fn obj_free(_ctx: *mut c_void, ptr: *mut c_void) {
                     crate::fatal("PyObject_Free: the object is queued for release");
                 }
                 detach(op);
-                pins::clear(op);
+                if !(*head).pins.is_null() {
+                    pins::clear(op);
+                }
                 mirror::free_object(crate::rt(), op);
             }
             HEAD_TAG_FREED => crate::fatal("PyObject_Free: the block was already freed"),
@@ -509,6 +511,50 @@ pub unsafe extern "C" fn PyObject_InitVar(
     op
 }
 
+/// Fast path for `_PyObject_New` and `_PyObject_GC_New` when the default OBJ malloc is
+/// active: allocates the head block and initializes its final kind/flags in one step.
+///
+/// # Safety
+/// `tp` is a valid type object; on the interpreter thread after init.
+#[inline]
+unsafe fn fast_new_object(rt: &mut Rt, tp: *mut PyTypeObject) -> *mut PyObject {
+    // SAFETY: a valid type (caller contract).
+    let size = unsafe { (*tp).tp_basicsize as usize };
+    if size > isize::MAX as usize - HEAD_SIZE - 15 {
+        return no_memory(rt);
+    }
+    // SAFETY: a valid type (caller contract).
+    let (kind, native) = unsafe { c_primary_shape(rt, tp) };
+    // SAFETY: after init; the block cache counts the external bytes itself.
+    let (block, class) = unsafe { mirror::block_alloc(rt, size.max(1) + HEAD_SIZE, false) };
+    if block.is_null() {
+        return no_memory(rt);
+    }
+    let head = block.cast::<MirrorHead>();
+    let op = mirror::object(head);
+    let value = if kind == MirrorKind::Long {
+        Value::from_bits(size as u64)
+    } else {
+        Value::UNBOUND
+    };
+    // SAFETY: the block is 16-byte aligned and holds the head and object.
+    unsafe {
+        head.write(MirrorHead {
+            value,
+            pins: null_mut(),
+            link: u32::MAX,
+            track: u32::MAX,
+            kind,
+            reserved: class,
+            flags: if native { MirrorFlags::NATIVE } else { 0 },
+            tag: HEAD_TAG_OBJECT,
+        });
+        (*op).ob_refcnt = 1;
+        set_new_type(op, tp);
+    }
+    op
+}
+
 /// `_PyObject_New`: a `PyObject_Malloc` block of `tp_basicsize` initialised as `tp`
 /// (`MemoryError` on failure).
 ///
@@ -516,6 +562,10 @@ pub unsafe extern "C" fn PyObject_InitVar(
 /// `tp` is a valid type.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _PyObject_New(tp: *mut PyTypeObject) -> *mut PyObject {
+    if mem::uses_default_object_malloc() {
+        // SAFETY: exported-function contract and valid type (caller contract).
+        return unsafe { fast_new_object(crate::rt(), tp) };
+    }
     // SAFETY: a valid type; the OBJ domain on the interpreter thread.
     unsafe {
         let op = mem::PyObject_Malloc((*tp).tp_basicsize as usize).cast::<PyObject>();
@@ -624,6 +674,10 @@ unsafe fn gc_alloc(rt: &mut Rt, size: usize) -> *mut PyObject {
 pub unsafe extern "C" fn _PyObject_GC_New(tp: *mut PyTypeObject) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
+    if mem::uses_default_object_malloc() {
+        // SAFETY: a valid type (caller contract).
+        return unsafe { fast_new_object(rt, tp) };
+    }
     // SAFETY: a valid type.
     let op = unsafe { gc_alloc(rt, (*tp).tp_basicsize as usize) };
     if !op.is_null() {
@@ -804,6 +858,11 @@ pub unsafe extern "C" fn PyObject_GC_UnTrack(op: *mut c_void) {
 /// `op` is an object allocated by the OBJ domain whose last reference is gone.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyObject_GC_Del(op: *mut c_void) {
+    if mem::uses_default_object_free() {
+        // SAFETY: `obj_free` -> `free_object` untracks when `TRACKED` is set.
+        unsafe { obj_free(null_mut(), op) };
+        return;
+    }
     // SAFETY: forwarded caller contract.
     unsafe {
         PyObject_GC_UnTrack(op);

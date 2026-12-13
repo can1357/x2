@@ -110,12 +110,13 @@ impl MirrorFlags {
 ///
 /// # Safety
 /// `op` is a valid object.
+#[inline]
 pub unsafe fn c_count(op: *mut PyObject) -> u32 {
     // SAFETY: valid object (caller contract).
     unsafe {
         let count = refcnt::count(op);
-        if has_head(op) && (*head(op)).flags & MirrorFlags::X2_REF != 0 {
-            count.saturating_sub(1)
+        if count != 0 && has_head(op) && (*head(op)).flags & MirrorFlags::X2_REF != 0 {
+            count - 1
         } else {
             count
         }
@@ -438,11 +439,22 @@ pub unsafe fn kind_ops(kind: MirrorKind) -> Option<&'static KindOps> {
     unsafe { crate::state() }.kind_ops[kind as usize]
 }
 
+/// Bitmask of mirror kinds that may register a [`KindOps::refresh`] callback.
+const REFRESH_KINDS: u32 = (1 << MirrorKind::Type as u32)
+    | (1 << MirrorKind::List as u32)
+    | (1 << MirrorKind::Str as u32)
+    | (1 << MirrorKind::ByteArray as u32)
+    | (1 << MirrorKind::CFunction as u32);
+
 /// Registers the operations of `kind` (each area's `init`).
 ///
 /// # Safety
 /// After [`crate::init`], on the interpreter thread.
 pub unsafe fn register_kind(kind: MirrorKind, ops: &'static KindOps) {
+    debug_assert!(
+        ops.refresh.is_none() || (REFRESH_KINDS & (1 << kind as u32)) != 0,
+        "MirrorKind::{kind:?} registers refresh; add it to REFRESH_KINDS"
+    );
     // SAFETY: forwarded caller contract.
     unsafe { crate::state() }.kind_ops[kind as usize] = Some(ops);
 }
@@ -534,18 +546,30 @@ pub unsafe fn block_size(head: *mut MirrorHead) -> usize {
 /// After [`crate::init`]; `head` starts a block nothing refers to any more.
 pub unsafe fn block_free(rt: &mut Rt, head: *mut MirrorHead) {
     // SAFETY: caller contract.
-    let size = unsafe { block_size(head) };
+    let class = unsafe { (*head).reserved };
+    let size = if class != 0 {
+        usize::from(class) * 16
+    } else {
+        usable_size(head.cast())
+    };
     rt.heap_mut().note_external_free(size);
     if !POISON.load(core::sync::atomic::Ordering::Relaxed) {
         // SAFETY: forwarded caller contract.
-        unsafe { block_release(head, size) };
+        unsafe { block_release_class(head, class, size) };
         return;
     }
     // SAFETY: the block is `size` bytes, head included, and nothing uses it any more.
     if let Some(oldest) = unsafe { quarantine(head, size) } {
         let oldest = oldest.as_ptr();
         // SAFETY: a quarantined block, unused; its head still holds its size class.
-        unsafe { block_release(oldest, block_size(oldest)) };
+        let old_class = unsafe { (*oldest).reserved };
+        let old_size = if old_class != 0 {
+            usize::from(old_class) * 16
+        } else {
+            usable_size(oldest.cast())
+        };
+        // SAFETY: as above.
+        unsafe { block_release_class(oldest, old_class, old_size) };
     }
 }
 
@@ -577,6 +601,8 @@ pub fn enable_poison() {
 ///
 /// # Safety
 /// After [`crate::init`]; `head` starts a block of `size` bytes nothing uses any more.
+#[cold]
+#[inline(never)]
 unsafe fn quarantine(head: *mut MirrorHead, size: usize) -> Option<NonNull<MirrorHead>> {
     // SAFETY: caller contract: the object part follows the head inside the block.
     unsafe {
@@ -600,14 +626,15 @@ unsafe fn quarantine(head: *mut MirrorHead, size: usize) -> Option<NonNull<Mirro
     }
 }
 
-/// Returns the block starting at `head` (`size` bytes) to its size-class cache, or to the
-/// system allocator.
+/// Returns the block starting at `head` (`size` bytes, size class `class`) to its
+/// size-class cache, or to the system allocator.
 ///
 /// # Safety
 /// After [`crate::init`]; `head` starts a block nothing refers to any more.
-unsafe fn block_release(head: *mut MirrorHead, size: usize) {
-    let class = size / 16;
-    if size.is_multiple_of(16) && (1..=BLOCK_CLASSES).contains(&class) {
+#[inline]
+unsafe fn block_release_class(head: *mut MirrorHead, class: u8, size: usize) {
+    let class = usize::from(class);
+    if class != 0 && class <= BLOCK_CLASSES {
         // SAFETY: forwarded caller contract.
         let state = unsafe { crate::state() };
         if state.free_bytes + size <= BLOCK_CACHE_BYTES {
@@ -689,7 +716,9 @@ pub unsafe fn free_object(rt: &mut Rt, op: *mut PyObject) {
     // SAFETY: the head is valid until freed here; the block came from `block_alloc` or the
     // system allocator (W2's), both of which `block_free` takes.
     unsafe {
-        crate::cycles::untrack(op);
+        if (*head).flags & MirrorFlags::TRACKED != 0 {
+            crate::cycles::untrack(op);
+        }
         (*head).tag = HEAD_TAG_FREED;
         block_free(rt, head);
     }
@@ -916,10 +945,10 @@ pub unsafe fn try_new_ref(rt: &mut Rt, value: Value) -> PyResult<*mut PyObject> 
 /// After init; `value` has no C companion.
 #[inline(never)]
 unsafe fn new_ref_without_companion(rt: &mut Rt, value: Value) -> PyResult<*mut PyObject> {
-    if let Some(op) = statics::static_for(value) {
-        return Ok(op);
-    }
     if !value.is_heap() {
+        if let Some(op) = statics::static_for(value) {
+            return Ok(op);
+        }
         if value.is_float() || value.is_int() {
             // SAFETY: forwarded caller contract.
             if let Some(op) = unsafe { reuse_immediate(value) } {
@@ -1116,21 +1145,19 @@ unsafe fn reuse_spare(rt: &mut Rt, value: Value) -> PyResult<Option<*mut PyObjec
     Ok(Some(op))
 }
 
-/// Ends an immediate mirror whose count is 0: kept for the next crossing of its value when
-/// its cache entry is free, else as a spare for any value of its kind while there is room,
-/// else freed (always when poisoning is on, so a dangling pointer is still caught).
+/// Tries to cache an unreferenced immediate mirror without touching `rt`; `false` when it
+/// must be freed instead.
 ///
 /// # Safety
 /// After [`crate::init`]; `op` is a headed IMMEDIATE mirror with count 0 that nothing lists.
-pub(crate) unsafe fn retire_immediate(rt: &mut Rt, op: *mut PyObject) {
+#[inline]
+unsafe fn try_retire_immediate(op: *mut PyObject) -> bool {
     // SAFETY: caller contract.
     let head = unsafe { head(op) };
     // SAFETY: the head is valid.
     let pinned = unsafe { !(*head).pins.is_null() };
     if POISON.load(core::sync::atomic::Ordering::Relaxed) || pinned {
-        // SAFETY: caller contract.
-        unsafe { free_mirror(rt, op) };
-        return;
+        return false;
     }
     // SAFETY: as above.
     let bits = unsafe {
@@ -1138,24 +1165,50 @@ pub(crate) unsafe fn retire_immediate(rt: &mut Rt, op: *mut PyObject) {
         (*head).value.to_bits()
     };
     // SAFETY: after init (caller contract).
-    let slot = &mut unsafe { crate::state() }.immediates[immediate_slot(bits)];
+    let state = unsafe { crate::state() };
+    let slot = &mut state.immediates[immediate_slot(bits)];
     // The entry keeps the value it holds (a loop over many values passes through).
     if slot.1.is_null() {
         *slot = (bits, op);
-        return;
+        return true;
     }
     // SAFETY: as above.
     let kind = unsafe { (*head).kind };
-    // SAFETY: after init (caller contract).
-    let state = unsafe { crate::state() };
     if let Some(list) = spare_list(kind)
         && state.spare_immediates[list].len() < SPARE_IMMEDIATES
         && let Some(op) = NonNull::new(op)
     {
         state.spare_immediates[list].push(op);
-    } else {
+        return true;
+    }
+    false
+}
+
+/// Ends an immediate mirror whose count is 0: kept for the next crossing of its value when
+/// its cache entry is free, else as a spare for any value of its kind while there is room,
+/// else freed (always when poisoning is on, so a dangling pointer is still caught).
+///
+/// # Safety
+/// After [`crate::init`]; `op` is a headed IMMEDIATE mirror with count 0 that nothing lists.
+pub(crate) unsafe fn retire_immediate(rt: &mut Rt, op: *mut PyObject) {
+    // SAFETY: forwarded caller contract.
+    if !unsafe { try_retire_immediate(op) } {
         // SAFETY: caller contract.
         unsafe { free_mirror(rt, op) };
+    }
+}
+
+/// [`retire_immediate`] for a `FRESH` immediate mirror in `_Py_Dealloc`, looking up `rt`
+/// only when the mirror must actually be freed.
+///
+/// # Safety
+/// After [`crate::init`], on the interpreter thread; `op` is a headed IMMEDIATE mirror with
+/// count 0 that nothing lists.
+pub(crate) unsafe fn retire_immediate_fresh(op: *mut PyObject) {
+    // SAFETY: forwarded caller contract.
+    if !unsafe { try_retire_immediate(op) } {
+        // SAFETY: exported-function contract and caller contract.
+        unsafe { free_mirror(crate::rt(), op) };
     }
 }
 
@@ -1191,7 +1244,8 @@ unsafe fn refresh(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()> 
             refresh(rt, tp.cast());
         }
         let kind = (*head(op)).kind;
-        if let Some(ops) = kind_ops(kind)
+        if (REFRESH_KINDS & (1 << kind as u32)) != 0
+            && let Some(ops) = kind_ops(kind)
             && let Some(refresh) = ops.refresh
         {
             refresh(rt, op);
@@ -1239,16 +1293,13 @@ pub const LOOKUP_CACHE: usize = 256;
 
 /// The `lookup_cache` entry an address maps to.
 const fn cache_slot(address: usize) -> usize {
-    (address >> 4) % LOOKUP_CACHE
+    ((address >> 4) ^ (address >> 12)) & (LOOKUP_CACHE - 1)
 }
 
 /// Binds the heap object at `address` to `op` in `bindings` (and its cache entry).
 pub(crate) fn bindings_insert(state: &mut CapiState, address: usize, op: NonNull<PyObject>) {
     state.bindings.insert(address, op);
-    let entry = &mut state.lookup_cache[cache_slot(address)];
-    if entry.0 == address {
-        entry.1 = op.as_ptr();
-    }
+    state.lookup_cache[cache_slot(address)] = (address, op.as_ptr());
 }
 
 /// Removes the binding of the heap object at `address` from `bindings` (and its cache entry).
@@ -1427,12 +1478,24 @@ unsafe fn static_value(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
 unsafe fn bind_native(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
     // SAFETY: valid object (caller contract).
     let ob_type = unsafe { (*op).ob_type };
-    // SAFETY: valid type object.
-    let ty = unsafe { crate::types::ensure_ready(rt, ob_type) }?;
+    // SAFETY: valid type object; fast path when the type is already ready.
+    let ty = match unsafe { type_of_c(ob_type) } {
+        Some(ty) => ty,
+        // SAFETY: valid type object (caller contract).
+        None => unsafe { crate::types::ensure_ready(rt, ob_type) }?,
+    };
     let companion = cobject::alloc(rt, ty, op.addr())?;
     let companion_value = companion.value(rt);
-    // SAFETY: the block has no value and the fresh companion no C object.
-    unsafe { bind(rt, op, companion_value) };
+    // SAFETY: `op` is a headed, unbound extension block and `companion` is a fresh heap CObject.
+    unsafe {
+        let head = head(op);
+        (*head).value = companion_value;
+        (*head).flags = ((*head).flags & !MirrorFlags::ORPHAN) | MirrorFlags::BOUND;
+        list_push(&mut crate::state().young, op);
+    }
+    if ty.has_flags(TypeFlags::HEAP_TYPE) {
+        rt.register_finalizer(companion_value);
+    }
     Ok(companion_value)
 }
 
@@ -1712,6 +1775,44 @@ pub unsafe fn ret_fresh(rt: &mut Rt, result: PyResult<Value>) -> *mut PyObject {
     op
 }
 
+/// Fast path of [`fresh_immediate`] for cached and spare immediate int/float mirrors without
+/// looking up `rt`; `None` when a new mirror must be allocated.
+///
+/// # Safety
+/// After [`crate::init`], on the interpreter thread; `value` is an immediate int or float.
+#[inline]
+pub(crate) unsafe fn fresh_immediate_cached(value: Value) -> Option<*mut PyObject> {
+    if let Some(op) = statics::static_for(value) {
+        return Some(op);
+    }
+    // SAFETY: forwarded caller contract.
+    if let Some(op) = unsafe { reuse_immediate(value) } {
+        // SAFETY: a reused immediate mirror with count 1, on no list.
+        unsafe { (*head(op)).flags |= MirrorFlags::FRESH };
+        return Some(op);
+    }
+    let list = usize::from(value.is_float());
+    // SAFETY: forwarded caller contract.
+    let op = unsafe { crate::state() }.spare_immediates[list].pop()?.as_ptr();
+    // SAFETY: spare mirrors stay allocated while listed; an immediate int or float's payload
+    // writes only into the mirror's own fixed storage.
+    unsafe {
+        if refcnt::count(op) != 0 {
+            return None;
+        }
+        let head = head(op);
+        (*head).value = value;
+        (*head).flags |= MirrorFlags::FRESH;
+        refcnt::set_count(op, 1);
+        if value.is_float() {
+            (*op.cast::<PyFloatObject>()).ob_fval = value.as_f64();
+        } else {
+            crate::long::write_payload(op, value);
+        }
+    }
+    Some(op)
+}
+
 /// [`ret_fresh`] of an immediate int or float, without the generic hand-out: a static, a
 /// cached or spare mirror of the value, or a new one, flagged [`MirrorFlags::FRESH`] unless
 /// static; null with an exception on failure.
@@ -1862,6 +1963,7 @@ pub unsafe extern "C" fn builtin_dealloc(op: *mut PyObject) {
 ///
 /// # Safety
 /// `op` is a valid object.
+#[inline]
 pub unsafe fn is_type_object(op: *mut PyObject) -> bool {
     // SAFETY: valid object and type.
     unsafe {

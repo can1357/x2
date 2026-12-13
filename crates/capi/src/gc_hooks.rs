@@ -79,11 +79,17 @@ unsafe fn report_roots(state: *mut (), roots: &mut Roots<'_>) {
 }
 
 /// Reports the value of the bound C object `op` when C references it.
+#[inline]
 unsafe fn report_held(roots: &mut Roots<'_>, op: *mut PyObject) {
     // SAFETY: a valid bound object (caller contract); statics have no head.
     unsafe {
-        if mirror::has_head(op) && mirror::c_count(op) > 0 {
-            roots.value((*mirror::head(op)).value);
+        let count = refcnt::count(op);
+        if count == 0 || !mirror::has_head(op) {
+            return;
+        }
+        let head = mirror::head(op);
+        if (*head).flags & MirrorFlags::X2_REF == 0 || count > 1 {
+            roots.value((*head).value);
         }
     }
 }
@@ -116,16 +122,16 @@ unsafe fn sweep_weak(state: *mut (), liveness: &Liveness<'_>, th: &Thread) {
                 let op = op.as_ptr();
                 // SAFETY: listed objects are bound headed objects; the entry is unlisted here
                 // unless it is kept below.
-                let (head, address) = unsafe {
+                let (head, value) = unsafe {
                     let head = mirror::head(op);
                     (*head).link = u32::MAX;
-                    (head, (*head).value.addr())
+                    (head, (*head).value)
                 };
+                let address = value.addr();
                 let Some(object) = NonNull::new(address as *mut GcHeader) else {
                     return false;
                 };
-                // SAFETY: as above.
-                let native = unsafe { is_native_binding(op) };
+                let native = Gc::<CObject>::downcast(value).is_some();
                 if liveness.is_object_live(object) {
                     // SAFETY: a live object is allocated; its header is initialised. Marking
                     // made every survivor old except those the finalizer rescue reached only.
@@ -290,7 +296,7 @@ pub unsafe fn defer_drain(op: *mut PyObject) {
 ///
 /// Returns whether it freed any mirror.
 pub fn drain(rt: &mut Rt) -> bool {
-    let thread = crate::running_thread();
+    let thread = crate::active_thread(rt);
     // SAFETY: this block is running under its GIL; only short accesses to its companion.
     let Some(data) = (unsafe { crate::existing_thread_data(thread) }) else {
         return false;
@@ -318,10 +324,11 @@ pub fn drain(rt: &mut Rt) -> bool {
 /// has anything to do: the C exit of every C call checks this before calling it.
 #[inline]
 pub(crate) fn service_due(state: &crate::CapiState) -> bool {
-    !state.release.is_empty()
-        || !state.buffer_releases.is_empty()
-        || crate::cycles::has_work(state)
-        || crate::runtime::has_pending_calls()
+    !state.servicing
+        && (!state.release.is_empty()
+            || !state.buffer_releases.is_empty()
+            || crate::cycles::has_work(state)
+            || crate::runtime::has_pending_calls())
 }
 
 /// Releases the C objects queued by the weak sweep, then (when no C call is in progress) the
@@ -335,7 +342,7 @@ pub fn service(rt: &mut Rt) -> bool {
     if state.servicing || rt.is_pending() {
         return false;
     }
-    let thread = crate::running_thread();
+    let thread = crate::active_thread(rt);
     // SAFETY: this is the running block, and no companion reference is live.
     let drain_due = unsafe { crate::existing_thread_data(thread) }
         .is_some_and(|data| data.depth == 0 && !(data.drain.is_empty() && data.trash.is_empty()));
@@ -355,14 +362,16 @@ pub fn service(rt: &mut Rt) -> bool {
     released |= crate::cycles::clear_garbage(rt);
     loop {
         // SAFETY: as above; the state reference does not outlive this statement.
-        released |= !unsafe { crate::state() }.buffer_releases.is_empty();
-        // SAFETY: on the interpreter thread with nothing pending; may run C release code.
-        unsafe { crate::buffer::drain_releases(rt) };
-        if rt.is_pending() {
-            rt.report_pending_unraisable(
-                Value::NONE,
-                "Exception ignored while releasing a C buffer",
-            );
+        if !unsafe { crate::state() }.buffer_releases.is_empty() {
+            released = true;
+            // SAFETY: on the interpreter thread with nothing pending; may run C release code.
+            unsafe { crate::buffer::drain_releases(rt) };
+            if rt.is_pending() {
+                rt.report_pending_unraisable(
+                    Value::NONE,
+                    "Exception ignored while releasing a C buffer",
+                );
+            }
         }
         // SAFETY: as above; the state reference does not outlive this statement.
         let next = unsafe { crate::state() }.release.pop();

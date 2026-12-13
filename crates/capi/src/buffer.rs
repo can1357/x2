@@ -560,6 +560,30 @@ pub unsafe extern "C" fn PyObject_GetBuffer(
     view: *mut Py_buffer,
     flags: c_int,
 ) -> c_int {
+    // Fast path for exact bound `bytes` mirrors: no `rt()`, no `c_exporter`, no hold.
+    if !obj.is_null()
+        // SAFETY: valid object (C contract).
+        && unsafe { (*obj).ob_type } == crate::types::builtin::static_type(BuiltinType::Bytes)
+        // SAFETY: as above.
+        && unsafe { mirror::has_head(obj) }
+    {
+        // SAFETY: headed object.
+        let head = unsafe { mirror::head(obj) };
+        // SAFETY: head is valid.
+        let (tag, kind, flags_head, value) =
+            unsafe { ((*head).tag, (*head).kind, (*head).flags, (*head).value) };
+        if tag == mirror::HEAD_TAG_OBJECT
+            && kind == mirror::MirrorKind::Bytes
+            && flags_head & mirror::MirrorFlags::BOUND != 0
+            && let Some(data) = Gc::<Bytes>::downcast(value)
+        {
+            let len = bytes::as_bytes(&data).len() as Py_ssize_t;
+            // SAFETY: valid view and object (C contract); the data lives as long as `value`.
+            return unsafe {
+                PyBuffer_FillInfo(view, obj, bytes::data_ptr(data).cast(), len, 1, flags)
+            };
+        }
+    }
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: valid object (C contract).
@@ -697,6 +721,19 @@ pub unsafe extern "C" fn PyBuffer_Release(view: *mut Py_buffer) {
     // SAFETY: valid view (C contract).
     let obj = unsafe { (*view).obj };
     if obj.is_null() {
+        return;
+    }
+    // Exact `bytes` exports hold no counter and no `Hold` (`internal` is null): release directly.
+    // SAFETY: valid view and object (C contract).
+    if unsafe {
+        (*view).internal.is_null()
+            && (*obj).ob_type == crate::types::builtin::static_type(BuiltinType::Bytes)
+    } {
+        // SAFETY: the view's reference.
+        unsafe {
+            (*view).obj = null_mut();
+            refcnt::decref(obj);
+        }
         return;
     }
     // SAFETY: exported-function contract.
@@ -1045,9 +1082,9 @@ pub unsafe extern "C" fn PyBuffer_FillInfo(
     readonly: c_int,
     flags: c_int,
 ) -> c_int {
-    // SAFETY: exported-function contract.
-    let rt = unsafe { crate::rt() };
     if view.is_null() {
+        // SAFETY: exported-function contract.
+        let rt = unsafe { crate::rt() };
         let _ = rt.raise(
             Exc::BufferError,
             "PyBuffer_FillInfo: view==NULL argument is obsolete",
@@ -1055,10 +1092,14 @@ pub unsafe extern "C" fn PyBuffer_FillInfo(
         return -1;
     }
     if flags == PyBUF_READ || flags == PyBUF_WRITE {
+        // SAFETY: exported-function contract.
+        let rt = unsafe { crate::rt() };
         let _ = crate::unicode::bad_internal(rt, "Objects/abstract.c", 785);
         return -1;
     }
     if flags & PyBUF_WRITABLE == PyBUF_WRITABLE && readonly == 1 {
+        // SAFETY: exported-function contract.
+        let rt = unsafe { crate::rt() };
         let _ = rt.raise(Exc::BufferError, "Object is not writable.");
         return -1;
     }

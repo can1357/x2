@@ -742,6 +742,17 @@ pub unsafe extern "C" fn PyModule_GetFilename(m: *mut PyObject) -> *const c_char
 /// `PyModule_GetDef`: the module's definition, or NULL (no error) when it has none.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyModule_GetDef(m: *mut PyObject) -> *mut PyModuleDef {
+    // SAFETY: `m` is null or a valid object; a module mirror carries its definition token directly.
+    if let Some(object) = unsafe { module_object(m) } {
+        // SAFETY: `object` is a live `PyModuleObject`.
+        return unsafe {
+            if (*object).md_token_is_def {
+                (*object).md_token.cast()
+            } else {
+                null_mut()
+            }
+        };
+    }
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: `m` is null or a valid object.
@@ -756,6 +767,11 @@ pub unsafe extern "C" fn PyModule_GetDef(m: *mut PyObject) -> *mut PyModuleDef {
 /// `PyModule_GetState`: the module's state, or NULL (no error) when it has none.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyModule_GetState(m: *mut PyObject) -> *mut c_void {
+    // SAFETY: `m` is null or a valid object; a module mirror carries `md_state` directly.
+    if let Some(object) = unsafe { module_object(m) } {
+        // SAFETY: `object` is a live `PyModuleObject`.
+        return unsafe { (*object).md_state };
+    }
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: `m` is null or a valid object.
@@ -779,6 +795,12 @@ pub unsafe extern "C" fn PyModule_GetState_DuringGC(m: *mut PyObject) -> *mut c_
 /// for a non-module.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyModule_GetStateSize(m: *mut PyObject, result: *mut Py_ssize_t) -> c_int {
+    // SAFETY: `m` is null or a valid object; `result` is writable.
+    if let Some(object) = unsafe { module_object(m) } {
+        // SAFETY: `object` is a live `PyModuleObject` and `result` is writable.
+        unsafe { *result = (*object).md_state_size };
+        return 0;
+    }
     // SAFETY: exported-function contract; `result` is writable.
     let rt = unsafe { crate::rt() };
     // SAFETY: as above.

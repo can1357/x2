@@ -19,7 +19,7 @@ use objects::{
 
 use crate::ffi::{PyFloatObject, PyObject};
 use crate::long::{bad_internal, kind_size, raise_class_for_c, raise_for_c, sys_attribute};
-use crate::mirror::{self, KindOps, MirrorKind};
+use crate::mirror::{self, KindOps, MirrorFlags, MirrorKind};
 
 // -------------------------------------------------------------------------------------------
 // The Float mirror kind.
@@ -82,10 +82,13 @@ pub(crate) fn init() {
 /// C callers pass valid object pointers (null only where CPython accepts it) and call on the interpreter thread after the C API is initialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyFloat_FromDouble(value: f64) -> *mut PyObject {
-    // SAFETY: exported-function contract (interpreter thread, after init).
-    let rt = unsafe { crate::rt() };
+    let v = Value::from_f64(value);
+    // SAFETY: exported-function contract (interpreter thread, after init); an immediate float.
+    if let Some(op) = unsafe { mirror::fresh_immediate_cached(v) } {
+        return op;
+    }
     // SAFETY: as above.
-    unsafe { mirror::ret_fresh(rt, Ok(Value::from_f64(value))) }
+    unsafe { mirror::fresh_immediate(crate::rt(), v) }
 }
 
 /// `PyFloat_AsDouble`: the value of a float (subclass storage included), else `__float__`,
@@ -95,6 +98,23 @@ pub unsafe extern "C" fn PyFloat_FromDouble(value: f64) -> *mut PyObject {
 /// C callers pass valid object pointers (null only where CPython accepts it) and call on the interpreter thread after the C API is initialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyFloat_AsDouble(op: *mut PyObject) -> f64 {
+    // Fast path for bound or immediate float mirrors (`ob_fval` is authoritative and immutable).
+    if !op.is_null()
+        // SAFETY: valid object (caller contract).
+        && unsafe { mirror::has_head(op) }
+    {
+        // SAFETY: headed object.
+        let head = unsafe { mirror::head(op) };
+        // SAFETY: head is valid.
+        let (tag, kind, flags) = unsafe { ((*head).tag, (*head).kind, (*head).flags) };
+        if tag == mirror::HEAD_TAG_OBJECT
+            && kind == MirrorKind::Float
+            && flags & (MirrorFlags::BOUND | MirrorFlags::IMMEDIATE) != 0
+        {
+            // SAFETY: a bound or immediate Float mirror is at least a `PyFloatObject`.
+            return unsafe { (*op.cast::<PyFloatObject>()).ob_fval };
+        }
+    }
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if op.is_null() {

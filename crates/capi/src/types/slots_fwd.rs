@@ -633,6 +633,22 @@ unsafe fn cast<F: Copy>(func: *const c_void) -> F {
 /// Formats a broken C slot result only on its error path.
 #[inline]
 fn wrapper_result(rt: &mut Rt, raw: Raw, def: &'static MethodDef, self_: Value) -> PyResult<Value> {
+    if let Ok(value) = raw
+        && !rt.is_pending()
+    {
+        return Ok(value);
+    }
+    wrapper_result_slow(rt, raw, def, self_)
+}
+
+#[cold]
+#[inline(never)]
+fn wrapper_result_slow(
+    rt: &mut Rt,
+    raw: Raw,
+    def: &'static MethodDef,
+    self_: Value,
+) -> PyResult<Value> {
     check_result(rt, raw, &|rt| {
         let class = defining_class(rt, self_, def);
         let tp_name = c_type_name(rt, class);

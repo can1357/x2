@@ -123,6 +123,7 @@ pub(crate) struct TypeRecord {
 /// # Safety
 /// `tp` is a valid type object; the reference is not kept across calls that may replace or
 /// drop the record.
+#[inline]
 pub(crate) unsafe fn record<'a>(tp: *mut PyTypeObject) -> Option<&'a mut TypeRecord> {
     // SAFETY: valid type object (caller contract).
     let raw = unsafe { (*tp).tp_subclasses }.cast::<TypeRecord>();
@@ -966,6 +967,22 @@ pub unsafe extern "C" fn PyType_GetBaseByToken(
     token: *mut c_void,
     result: *mut *mut PyTypeObject,
 ) -> c_int {
+    if !token.is_null()
+        && !tp.is_null()
+        // SAFETY: valid object (caller contract).
+        && unsafe { crate::mirror::is_type_object(tp.cast()) }
+        // SAFETY: valid type object; heap types are `PyHeapTypeObject`.
+        && unsafe { heap_token(tp) } == token
+    {
+        if !result.is_null() {
+            // SAFETY: a valid type object and writable output (caller contract).
+            unsafe {
+                refcnt::incref(tp.cast());
+                *result = tp;
+            }
+        }
+        return 1;
+    }
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if !result.is_null() {
@@ -1023,6 +1040,19 @@ pub unsafe extern "C" fn PyType_GetBaseByToken_DuringGC(
     token: *mut c_void,
     result: *mut *mut PyTypeObject,
 ) -> c_int {
+    if !token.is_null()
+        && !tp.is_null()
+        // SAFETY: valid object (caller contract).
+        && unsafe { crate::mirror::is_type_object(tp.cast()) }
+        // SAFETY: valid type object; heap types are `PyHeapTypeObject`.
+        && unsafe { heap_token(tp) } == token
+    {
+        if !result.is_null() {
+            // SAFETY: writable output (caller contract).
+            unsafe { *result = tp };
+        }
+        return 1;
+    }
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if !result.is_null() {

@@ -28,8 +28,115 @@ use gc::{Roots, TraceMode, Tracer};
 use objects::{CObject, Gc, Rt};
 
 use crate::ffi::{Py_TPFLAGS_HAVE_GC, PyObject};
-use crate::mirror::{self, AddrMap, MirrorFlags, MirrorKind};
+use crate::mirror::{self, MirrorFlags, MirrorKind};
 use crate::{CallScope, CapiState, pins, refcnt};
+
+/// Flat open-addressing map from non-zero `PyObject` addresses to trial-deletion reference
+/// counts, reused across major collections.
+#[derive(Default)]
+struct RefMap {
+    /// `(address, count)` slots; `address == 0` marks an empty slot. Length is 0 or a power of 2.
+    slots: Vec<(usize, i64)>,
+    /// Occupied slots.
+    len: usize,
+    /// `usize::BITS - log2(slots.len())`: Fibonacci hash shift.
+    shift: u32,
+}
+
+impl RefMap {
+    /// Empties the table and sizes it for at least `expected` entries at <= 50% load.
+    fn reset(&mut self, expected: usize) {
+        self.len = 0;
+        let needed = expected.saturating_mul(2).max(16).next_power_of_two();
+        if self.slots.len() < needed {
+            self.slots.clear();
+            self.slots.resize(needed, (0, 0));
+            self.shift = usize::BITS - needed.trailing_zeros();
+        } else if self.slots.len() > needed.saturating_mul(4) && self.slots.len() > 1024 {
+            self.slots.truncate(needed);
+            self.slots.shrink_to_fit();
+            self.slots.fill((0, 0));
+            self.shift = usize::BITS - needed.trailing_zeros();
+        } else {
+            self.slots.fill((0, 0));
+        }
+    }
+
+    #[inline]
+    const fn hash_slot(&self, address: usize) -> usize {
+        #[cfg(target_pointer_width = "64")]
+        const MULT: usize = 0x9E37_79B9_7F4A_7C15;
+        #[cfg(target_pointer_width = "32")]
+        const MULT: usize = 0x9E37_79B9;
+        address.wrapping_mul(MULT) >> self.shift
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(16);
+        let old = core::mem::replace(&mut self.slots, vec![(0, 0); new_cap]);
+        self.shift = usize::BITS - new_cap.trailing_zeros();
+        let mask = new_cap - 1;
+        for (addr, count) in old {
+            if addr != 0 {
+                let mut idx = self.hash_slot(addr);
+                while self.slots[idx].0 != 0 {
+                    idx = (idx + 1) & mask;
+                }
+                self.slots[idx] = (addr, count);
+            }
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, address: usize, count: i64) {
+        debug_assert!(address != 0);
+        if self.slots.is_empty() || (self.len + 1) * 4 > self.slots.len() * 3 {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = self.hash_slot(address);
+        loop {
+            let entry = &mut self.slots[idx];
+            if entry.0 == 0 {
+                *entry = (address, count);
+                self.len += 1;
+                return;
+            }
+            if entry.0 == address {
+                entry.1 = count;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, address: usize, delta: i64) {
+        if self.len == 0 {
+            return;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = self.hash_slot(address);
+        loop {
+            let entry = &mut self.slots[idx];
+            if entry.0 == address {
+                entry.1 += delta;
+                return;
+            }
+            if entry.0 == 0 {
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = (usize, i64)> + '_ {
+        self.slots.iter().copied().filter(|&(addr, _)| addr != 0)
+    }
+}
 
 /// The collector's view of the C objects (`CapiState::cycles`).
 #[derive(Default)]
@@ -44,7 +151,7 @@ pub struct CycleState {
     /// C-only blocks among that garbage (they have no x2 object for the census to count).
     found: usize,
     /// Scratch: remaining references of each counted object during trial deletion.
-    refs: AddrMap<i64>,
+    refs: RefMap,
     /// Scratch: blocks still to traverse.
     stack: Vec<*mut PyObject>,
 }
@@ -123,12 +230,16 @@ pub unsafe fn moved(op: *mut PyObject) {
 ///
 /// # Safety
 /// After init; `op` is a valid headed object; `f` does not run C or Python code.
-unsafe fn traverse(op: *mut PyObject, mut f: &mut dyn FnMut(*mut PyObject)) {
-    /// The `visitproc` handed to `tp_traverse`: forwards to the closure behind `arg`.
-    unsafe extern "C" fn visit(object: *mut PyObject, arg: *mut c_void) -> c_int {
+#[inline]
+unsafe fn traverse<F: FnMut(*mut PyObject)>(op: *mut PyObject, f: &mut F) {
+    /// The `visitproc` handed to `tp_traverse`: forwards directly to `F`.
+    unsafe extern "C" fn visit<F: FnMut(*mut PyObject)>(
+        object: *mut PyObject,
+        arg: *mut c_void,
+    ) -> c_int {
         if !object.is_null() {
-            // SAFETY: `arg` is the `&mut dyn FnMut` passed below, alive during the traversal.
-            unsafe { (*arg.cast::<&mut dyn FnMut(*mut PyObject)>())(object) };
+            // SAFETY: `arg` is `&mut F` passed below, alive during the traversal.
+            unsafe { (*arg.cast::<F>())(object) };
         }
         0
     }
@@ -143,7 +254,7 @@ unsafe fn traverse(op: *mut PyObject, mut f: &mut dyn FnMut(*mut PyObject)) {
             return;
         }
         if let Some(tp_traverse) = (*tp).tp_traverse {
-            tp_traverse(op, Some(visit), (&raw mut f).cast());
+            tp_traverse(op, Some(visit::<F>), core::ptr::from_mut(f).cast());
         }
     }
 }
@@ -154,13 +265,19 @@ unsafe fn traverse(op: *mut PyObject, mut f: &mut dyn FnMut(*mut PyObject)) {
 ///
 /// # Safety
 /// As for [`traverse`].
-unsafe fn owned(op: *mut PyObject, f: &mut dyn FnMut(*mut PyObject)) {
+#[inline]
+unsafe fn owned<F: FnMut(*mut PyObject)>(op: *mut PyObject, f: &mut F) {
     // SAFETY: caller contract.
     unsafe {
-        traverse(op, &mut *f);
-        pins::visit(op, &mut *f);
         let head = mirror::head(op);
-        if (*head).flags & MirrorFlags::BOUND == 0 {
+        let flags = (*head).flags;
+        if flags & MirrorFlags::TRACKED != 0 {
+            traverse(op, f);
+        }
+        if !(*head).pins.is_null() {
+            pins::visit(op, &mut *f);
+        }
+        if flags & MirrorFlags::BOUND == 0 {
             return;
         }
         let mut visit = |item: *mut PyObject| {
@@ -230,20 +347,15 @@ unsafe fn referent(op: *mut PyObject) -> Referent {
     }
 }
 
-/// Marks the C-only block `op` `REACHED` and traverses everything reachable from it through
-/// C-only blocks, passing every bound referent's value to `report`.
+/// Drains `stack` of tracked C-only blocks already marked `REACHED`, traversing everything
+/// reachable from them and passing every bound referent's value to `report`.
 ///
 /// # Safety
-/// After init; `op` is a tracked C-only block; `report` only reports to the collector.
-unsafe fn reach(stack: &mut Vec<*mut PyObject>, op: *mut PyObject, report: &mut dyn FnMut(Value)) {
+/// After init; every entry on `stack` is a tracked C-only block; `report` only reports.
+#[inline]
+unsafe fn drain_reach<F: FnMut(Value)>(stack: &mut Vec<*mut PyObject>, report: &mut F) {
     // SAFETY: caller contract; every pushed object was classified as a tracked block.
     unsafe {
-        let head = mirror::head(op);
-        if (*head).flags & MirrorFlags::REACHED != 0 {
-            return;
-        }
-        (*head).flags |= MirrorFlags::REACHED;
-        stack.push(op);
         while let Some(block) = stack.pop() {
             traverse(block, &mut |child| match referent(child) {
                 Referent::Value(value) => report(value),
@@ -260,23 +372,48 @@ unsafe fn reach(stack: &mut Vec<*mut PyObject>, op: *mut PyObject, report: &mut 
     }
 }
 
+/// Marks the C-only block `op` `REACHED` and traverses everything reachable from it through
+/// C-only blocks, passing every bound referent's value to `report`.
+///
+/// # Safety
+/// After init; `op` is a tracked C-only block; `report` only reports to the collector.
+unsafe fn reach<F: FnMut(Value)>(stack: &mut Vec<*mut PyObject>, op: *mut PyObject, report: &mut F) {
+    // SAFETY: caller contract.
+    unsafe {
+        let head = mirror::head(op);
+        if (*head).flags & MirrorFlags::REACHED != 0 {
+            return;
+        }
+        (*head).flags |= MirrorFlags::REACHED;
+        stack.push(op);
+        drain_reach(stack, report);
+    }
+}
+
 /// Traverses the already live block `op` (re-traversal at the final phase): its bound
 /// referents are reported, its C-only referents reached.
 ///
 /// # Safety
 /// As for [`reach`], for a live tracked block.
-unsafe fn rescan(stack: &mut Vec<*mut PyObject>, op: *mut PyObject, report: &mut dyn FnMut(Value)) {
-    let mut children = Vec::new();
+unsafe fn rescan<F: FnMut(Value)>(
+    stack: &mut Vec<*mut PyObject>,
+    op: *mut PyObject,
+    report: &mut F,
+) {
     // SAFETY: caller contract.
     unsafe {
         traverse(op, &mut |child| match referent(child) {
             Referent::Value(value) => report(value),
-            Referent::Block => children.push(child),
+            Referent::Block => {
+                let head = mirror::head(child);
+                if (*head).flags & MirrorFlags::REACHED == 0 {
+                    (*head).flags |= MirrorFlags::REACHED;
+                    stack.push(child);
+                }
+            }
             Referent::Other => {}
         });
-        for child in children {
-            reach(stack, child, report);
-        }
+        drain_reach(stack, report);
     }
 }
 
@@ -326,25 +463,42 @@ pub unsafe fn report_major(state: &mut CapiState, roots: &mut Roots<'_>) {
         stack,
         ..
     } = cycles;
-    refs.clear();
+    refs.reset(bindings.len() + natives.len() + young.len() + tracked.len());
     // SAFETY: bound and tracked objects are valid; nothing runs C or Python code here except
     // `tp_traverse`, which only reports references.
     unsafe {
         let c_only = |op: *mut PyObject| (*mirror::head(op)).flags & MirrorFlags::BOUND == 0;
+        let mut report = |value: Value| roots.value(value);
         for_each_bound(bindings, natives, young, |op| {
-            if mirror::has_head(op) && mirror::c_count(op) > 0 {
-                refs.insert(op.addr(), i64::from(mirror::c_count(op)));
+            if mirror::has_head(op) {
+                if refcnt::is_immortal(op) {
+                    // An immortal object's count cannot drop to zero; root it directly and
+                    // keep it out of `refs`.
+                    report((*mirror::head(op)).value);
+                } else {
+                    let count = mirror::c_count(op);
+                    if count > 0 {
+                        refs.insert(op.addr(), i64::from(count));
+                    }
+                }
             }
         });
         for &op in tracked.iter() {
             let op = op.as_ptr();
-            if c_only(op) && refcnt::count(op) > 0 {
-                refs.insert(op.addr(), i64::from(refcnt::count(op)));
+            if c_only(op) {
+                if refcnt::is_immortal(op) {
+                    reach(stack, op, &mut report);
+                } else {
+                    let count = refcnt::count(op);
+                    if count > 0 {
+                        refs.insert(op.addr(), i64::from(count));
+                    }
+                }
             }
         }
         let mut subtract = |referent: *mut PyObject| {
-            if let Some(remaining) = refs.get_mut(&referent.addr()) {
-                *remaining -= 1;
+            if mirror::has_head(referent) && !refcnt::is_immortal(referent) {
+                refs.add(referent.addr(), -1);
             }
         };
         for_each_bound(bindings, natives, young, |op| {
@@ -353,8 +507,9 @@ pub unsafe fn report_major(state: &mut CapiState, roots: &mut Roots<'_>) {
             }
         });
         for &op in tracked.iter() {
-            if c_only(op.as_ptr()) {
-                owned(op.as_ptr(), &mut subtract);
+            let op = op.as_ptr();
+            if c_only(op) {
+                owned(op, &mut subtract);
             }
         }
         // A C-only block's reference to its Python class (`subtype_traverse` reports it) stays
@@ -366,15 +521,14 @@ pub unsafe fn report_major(state: &mut CapiState, roots: &mut Roots<'_>) {
                 let tp = (*op).ob_type.cast::<PyObject>();
                 if !tp.is_null()
                     && mirror::has_head(tp)
+                    && !refcnt::is_immortal(tp)
                     && (*mirror::head(tp)).kind == MirrorKind::Type
-                    && let Some(remaining) = refs.get_mut(&tp.addr())
                 {
-                    *remaining += 1;
+                    refs.add(tp.addr(), 1);
                 }
             }
         }
-        let mut report = |value: Value| roots.value(value);
-        for (&address, &remaining) in refs.iter() {
+        for (address, remaining) in refs.iter() {
             if remaining <= 0 {
                 continue;
             }
@@ -386,22 +540,19 @@ pub unsafe fn report_major(state: &mut CapiState, roots: &mut Roots<'_>) {
             }
         }
         if final_phase {
-            let live: Vec<*mut PyObject> = tracked
-                .iter()
-                .map(|op| op.as_ptr())
-                .filter(|&op| {
-                    let head = mirror::head(op);
-                    let flags = (*head).flags;
-                    if flags & MirrorFlags::BOUND != 0 {
-                        roots.is_live((*head).value)
-                    } else {
-                        flags & MirrorFlags::REACHED != 0
-                    }
-                })
-                .collect();
-            let mut report = |value: Value| roots.value(value);
-            for op in live {
-                rescan(stack, op, &mut report);
+            for &op in tracked.iter() {
+                let op = op.as_ptr();
+                let head = mirror::head(op);
+                let flags = (*head).flags;
+                let is_live = if flags & MirrorFlags::BOUND != 0 {
+                    roots.is_live((*head).value)
+                } else {
+                    flags & MirrorFlags::REACHED != 0
+                };
+                if is_live {
+                    let mut report = |value: Value| roots.value(value);
+                    rescan(stack, op, &mut report);
+                }
             }
         }
     }
@@ -428,14 +579,19 @@ pub unsafe fn trace_block(block: usize, tracer: &mut Tracer) {
                 let marking = cycles.marking;
                 let stack = &mut cycles.stack;
                 let mut report = |value: Value| tracer.value(value);
-                let mut children = Vec::new();
                 traverse(op, &mut |child| match referent(child) {
                     Referent::Value(value) => report(value),
-                    Referent::Block if marking => children.push(child),
+                    Referent::Block if marking => {
+                        let head = mirror::head(child);
+                        if (*head).flags & MirrorFlags::REACHED == 0 {
+                            (*head).flags |= MirrorFlags::REACHED;
+                            stack.push(child);
+                        }
+                    }
                     Referent::Block | Referent::Other => {}
                 });
-                for child in children {
-                    reach(stack, child, &mut report);
+                if marking {
+                    drain_reach(stack, &mut report);
                 }
             }
             TraceMode::Census | TraceMode::Snapshot => {

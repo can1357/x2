@@ -17,7 +17,7 @@ use objects::{
 };
 
 use crate::ffi::{PyObject, PyTypeObject};
-use crate::mirror::{self, KindOps, MirrorKind};
+use crate::mirror::{self, KindOps, MirrorFlags, MirrorKind};
 use crate::statics::StaticLong;
 
 /// Bits per exported digit.
@@ -268,7 +268,7 @@ unsafe fn long_init(_rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<(
 }
 
 #[inline]
-unsafe fn write_payload(op: *mut PyObject, value: Value) {
+pub(crate) unsafe fn write_payload(op: *mut PyObject, value: Value) {
     let (tag, digit) = match compact_value(value) {
         Some(0) => (1, 0),
         Some(n) if n > 0 => (1 << TAG_SHIFT, n as u32),
@@ -432,6 +432,25 @@ pub(crate) fn init() {
 // -------------------------------------------------------------------------------------------
 // From C integers.
 
+/// Fast path for constructing a C int from a signed 64-bit value: uses statics and cached
+/// or spare immediate mirrors without looking up `rt`.
+///
+/// # Safety
+/// Exported-function contract (interpreter thread, after init).
+#[inline]
+unsafe fn new_int_i64(value: i64) -> *mut PyObject {
+    if let Some(small) = Value::int(value) {
+        // SAFETY: exported-function contract; an immediate int.
+        if let Some(op) = unsafe { mirror::fresh_immediate_cached(small) } {
+            return op;
+        }
+        // SAFETY: exported-function contract; an immediate int.
+        return unsafe { mirror::fresh_immediate(crate::rt(), small) };
+    }
+    // SAFETY: exported-function contract.
+    unsafe { new_int(crate::rt(), i128::from(value)) }
+}
+
 /// `PyLong_FromLong`: new int.
 ///
 /// # Safety
@@ -439,9 +458,7 @@ pub(crate) fn init() {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyLong_FromLong(value: c_long) -> *mut PyObject {
     // SAFETY: exported-function contract (interpreter thread, after init).
-    let rt = unsafe { crate::rt() };
-    // SAFETY: as above.
-    unsafe { new_int(rt, i128::from(value)) }
+    unsafe { new_int_i64(value) }
 }
 
 /// `PyLong_FromUnsignedLong`: new int.
@@ -475,9 +492,7 @@ pub unsafe extern "C" fn PyLong_FromSize_t(value: usize) -> *mut PyObject {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyLong_FromSsize_t(value: isize) -> *mut PyObject {
     // SAFETY: exported-function contract.
-    let rt = unsafe { crate::rt() };
-    // SAFETY: as above.
-    unsafe { new_int(rt, value as i128) }
+    unsafe { new_int_i64(value as i64) }
 }
 
 /// `PyLong_FromLongLong`: new int.
@@ -487,9 +502,7 @@ pub unsafe extern "C" fn PyLong_FromSsize_t(value: isize) -> *mut PyObject {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyLong_FromLongLong(value: c_longlong) -> *mut PyObject {
     // SAFETY: exported-function contract.
-    let rt = unsafe { crate::rt() };
-    // SAFETY: as above.
-    unsafe { new_int(rt, i128::from(value)) }
+    unsafe { new_int_i64(value) }
 }
 
 /// `PyLong_FromUnsignedLongLong`: new int.
@@ -672,12 +685,49 @@ unsafe fn as_long_checked(
     }
 }
 
+/// Extracts an immediate `int` or static `int`/`bool` without looking up `rt`.
+///
+/// # Safety
+/// `op` is null or a valid object.
+#[inline]
+unsafe fn fast_immediate_int(op: *mut PyObject) -> Option<i64> {
+    if op.is_null() {
+        return None;
+    }
+    // SAFETY: valid object (caller contract).
+    if unsafe { mirror::has_head(op) } {
+        // SAFETY: headed object.
+        let head = unsafe { mirror::head(op) };
+        // SAFETY: head is valid.
+        let (tag, flags, value) = unsafe { ((*head).tag, (*head).flags, (*head).value) };
+        if tag == mirror::HEAD_TAG_OBJECT
+            && flags & (MirrorFlags::BOUND | MirrorFlags::IMMEDIATE) != 0
+            && value.is_int()
+        {
+            return Some(value.as_int());
+        }
+        return None;
+    }
+    let value = crate::statics::value_of_static(op)?;
+    if value.is_int() {
+        Some(value.as_int())
+    } else if value.is_bool() {
+        Some(i64::from(value.as_bool()))
+    } else {
+        None
+    }
+}
+
 /// `PyLong_AsLong`: the value, or -1 with `OverflowError`/`TypeError`.
 ///
 /// # Safety
 /// C callers pass valid object pointers (null only where CPython accepts it) and call on the interpreter thread after the C API is initialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyLong_AsLong(op: *mut PyObject) -> c_long {
+    // SAFETY: `op` is null or valid (caller contract).
+    if let Some(v) = unsafe { fast_immediate_int(op) } {
+        return v;
+    }
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: as above.
@@ -697,6 +747,10 @@ pub unsafe extern "C" fn PyLong_AsLong(op: *mut PyObject) -> c_long {
 /// C callers pass valid object pointers (null only where CPython accepts it) and call on the interpreter thread after the C API is initialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyLong_AsLongLong(op: *mut PyObject) -> c_longlong {
+    // SAFETY: `op` is null or valid (caller contract).
+    if let Some(v) = unsafe { fast_immediate_int(op) } {
+        return v;
+    }
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: as above.
@@ -757,6 +811,10 @@ unsafe fn strict_int(rt: &mut Rt, op: *mut PyObject, site: &str) -> Option<Value
 /// C callers pass valid object pointers (null only where CPython accepts it) and call on the interpreter thread after the C API is initialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyLong_AsSsize_t(op: *mut PyObject) -> isize {
+    // SAFETY: `op` is null or valid (caller contract).
+    if let Some(v) = unsafe { fast_immediate_int(op) } {
+        return v as isize;
+    }
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: as above.

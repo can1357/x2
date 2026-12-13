@@ -1474,6 +1474,15 @@ pub unsafe extern "C" fn PyType_GetModuleByToken_DuringGC(
     tp: *mut PyTypeObject,
     token: *const c_void,
 ) -> *mut PyObject {
+    // SAFETY: valid type object (caller contract).
+    if !tp.is_null() && unsafe { (*tp).tp_flags & Py_TPFLAGS_HEAPTYPE != 0 } {
+        // SAFETY: a heap type object (checked above).
+        let module = unsafe { heap_module(tp) };
+        // SAFETY: `module` is null or a valid module object.
+        if !module.is_null() && unsafe { module_token(module).cast_const() } == token {
+            return module;
+        }
+    }
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let had_exception = rt.is_pending();

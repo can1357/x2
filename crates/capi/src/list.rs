@@ -393,6 +393,42 @@ pub unsafe extern "C" fn PyList_GetItemRef(op: *mut PyObject, index: Py_ssize_t)
 /// Exported-function contract; `op` is a list.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _PyX2_ListGetItem(op: *mut PyObject, index: Py_ssize_t) -> *mut PyObject {
+    // Fast path for bound list mirrors: statics and existing pins need no `rt()` lookup.
+    if !op.is_null()
+        // SAFETY: valid object (caller contract).
+        && unsafe { mirror::has_head(op) }
+    {
+        // SAFETY: headed object.
+        let head = unsafe { mirror::head(op) };
+        // SAFETY: head is valid.
+        let (tag, kind, flags, value) =
+            unsafe { ((*head).tag, (*head).kind, (*head).flags, (*head).value) };
+        if tag == mirror::HEAD_TAG_OBJECT
+            && kind == MirrorKind::List
+            && flags & MirrorFlags::BOUND != 0
+            && let Some(list) = Gc::<List>::downcast(value)
+        {
+            let Some(item) = usize::try_from(index)
+                .ok()
+                .and_then(|i| list::item_at(list, i))
+            else {
+                return null_mut();
+            };
+            if let Some(fixed) = crate::statics::static_for(item) {
+                return fixed;
+            }
+            // SAFETY: `op` is a valid headed owner.
+            if let Some(existing) =
+                unsafe { pins::find_same(op, PinKey::Index(index as usize), item) }
+            {
+                return existing;
+            }
+            // SAFETY: called by C on the interpreter thread after init.
+            let rt = unsafe { crate::rt() };
+            // SAFETY: `op` is the list's mirror.
+            return unsafe { borrow_item(rt, op, index as usize, item) };
+        }
+    }
     // SAFETY: called by C on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded caller contract.

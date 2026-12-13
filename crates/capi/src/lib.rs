@@ -71,7 +71,6 @@ pub mod sysconfig;
 pub mod tracemalloc;
 pub mod tuple;
 
-use core::cell::Cell;
 use core::ptr::{self, null_mut};
 use core::sync::atomic::{AtomicPtr, Ordering};
 use std::io::{self, Write};
@@ -90,35 +89,6 @@ static STATE: AtomicPtr<CapiState> = AtomicPtr::new(null_mut());
 /// The interpreter of the active binding (identity only).
 static BOUND: AtomicPtr<Interpreter> = AtomicPtr::new(null_mut());
 
-/// A native call's reborrow, usable only in the attachment that entered the call.
-///
-/// It also carries that attachment's companion, so the C API functions the call makes
-/// (`_Py_Dealloc`, deferred drains, young-mirror checks) find it with one thread-local
-/// read and a check that the attachment still runs, instead of repeating the GIL and
-/// binding checks [`running_thread`] made on entry.
-#[derive(Clone, Copy)]
-struct Reborrow {
-    rt: *mut Rt,
-    thread: *mut ThreadState,
-    data: *mut ThreadData,
-}
-
-thread_local! {
-    static REBORROW: Cell<Reborrow> = const { Cell::new(Reborrow {
-        rt: null_mut(),
-        thread: null_mut(),
-        data: null_mut(),
-    }) };
-}
-
-/// The innermost call scope's reborrow when the attachment that entered it is still the
-/// one this OS thread runs (a `PyThreadState_Swap` inside the call makes it stale).
-#[inline]
-fn live_reborrow() -> Option<Reborrow> {
-    let scope = REBORROW.with(Cell::get);
-    (!scope.rt.is_null() && scope.thread == gil::current_thread_state()).then_some(scope)
-}
-
 /// The young-list position and both epochs at entry to the innermost call scope.
 #[derive(Clone, Copy)]
 struct CallMark {
@@ -129,6 +99,8 @@ struct CallMark {
 /// C state of one registered thread block, allocated on its first C use.
 pub(crate) struct ThreadData {
     record: *mut runtime::Record,
+    /// The innermost active [`CallScope`]'s runtime reborrow for this attachment, or null.
+    rt: *mut Rt,
     drain: Vec<ptr::NonNull<ffi::PyObject>>,
     dealloc_depth: u32,
     trash: Vec<ptr::NonNull<ffi::PyObject>>,
@@ -140,6 +112,7 @@ impl ThreadData {
     const fn new() -> Self {
         Self {
             record: null_mut(),
+            rt: null_mut(),
             drain: Vec::new(),
             dealloc_depth: 0,
             trash: Vec::new(),
@@ -178,10 +151,41 @@ unsafe fn thread_data_for<'a>(thread: *const ThreadState) -> &'a mut ThreadData 
     }
 }
 
+/// Installs/fetches `thread`'s companion and caches it in `state`.
+///
+/// # Safety
+/// `thread` is live and registered in `state`'s binding under the GIL; no other reference to its
+/// companion is live.
+#[cold]
+#[inline(never)]
+unsafe fn cache_thread_data<'a>(
+    state: &mut CapiState,
+    thread: *mut ThreadState,
+) -> &'a mut ThreadData {
+    // SAFETY: caller contract.
+    let data = unsafe { thread_data_for(thread) };
+    state.cached_thread = thread;
+    state.cached_data = ptr::from_mut(data);
+    data
+}
+
 /// Drops the companion's Rust storage, without touching C objects or calling Python.
 unsafe fn drop_thread_data(data: *mut ()) {
     // SAFETY: installed by `thread_data_for`; the thread block drops it once.
     drop(unsafe { Box::from_raw(data.cast::<ThreadData>()) });
+}
+
+/// Clears `state`'s cached companion pointer when `thread` exits or is unregistered.
+pub(crate) fn forget_cached_thread(thread: *mut ThreadState) {
+    let state = STATE.load(Ordering::Relaxed);
+    if !state.is_null() {
+        // SAFETY: called under the GIL while the binding is active.
+        let state = unsafe { &mut *state };
+        if state.cached_thread == thread {
+            state.cached_thread = null_mut();
+            state.cached_data = null_mut();
+        }
+    }
 }
 
 /// The running block's companion for a short access under the GIL.
@@ -189,12 +193,27 @@ unsafe fn drop_thread_data(data: *mut ()) {
 /// # Safety
 /// The caller does not hold another reference to the companion or keep this one across calls
 /// into C or Python.
+#[inline]
 unsafe fn thread_data<'a>() -> &'a mut ThreadData {
-    if let Some(scope) = live_reborrow() {
-        debug_assert!(gil::holds_gil(), "C API use without the GIL");
-        // SAFETY: the companion of the attachment that entered the live scope (it stays
-        // installed while the thread block runs); the caller excludes other references.
-        return unsafe { &mut *scope.data };
+    let bound = BOUND.load(Ordering::Acquire);
+    if !bound.is_null() {
+        // SAFETY: `bound` is the active binding's live interpreter.
+        let threads = unsafe { (*bound).threads() };
+        if !threads.several() {
+            let active = threads.active();
+            if !active.is_null() {
+                debug_assert!(gil::holds_gil(), "C API use without the GIL");
+                debug_assert_eq!(gil::current_thread_state(), active);
+                // SAFETY: active binding's state and sole running thread under its GIL.
+                let state = unsafe { state() };
+                if state.cached_thread == active {
+                    // SAFETY: `cached_data` belongs to the live `active` block.
+                    return unsafe { &mut *state.cached_data };
+                }
+                // SAFETY: as above.
+                return unsafe { cache_thread_data(state, active) };
+            }
+        }
     }
     // SAFETY: `running_thread` checks the attachment and GIL, caller excludes other references.
     unsafe { thread_data_for(running_thread()) }
@@ -280,6 +299,10 @@ pub struct CapiState {
     pub(crate) tuple_fill: crate::tuple::Fill,
     /// Module registry and C audit hooks of the modules area (W6).
     pub(crate) modules: crate::module::ModuleState,
+    /// Last-seen registered thread block of this binding and its `ThreadData` companion,
+    /// avoiding TLS and cross-crate lookups on every C call (`forget_cached_thread` clears it).
+    pub(crate) cached_thread: *mut ThreadState,
+    pub(crate) cached_data: *mut ThreadData,
 }
 
 impl CapiState {
@@ -313,6 +336,8 @@ impl CapiState {
             modules: crate::module::ModuleState::new(),
             types: crate::types::TypesState::new(),
             slot_wrappers: crate::types::slots_fwd::WrapperRegistry::default(),
+            cached_thread: null_mut(),
+            cached_data: null_mut(),
         }
     }
 }
@@ -455,6 +480,8 @@ pub fn before_fork_threads_reset(vm: &VmThread) {
     }
     // SAFETY: this binding is ours; a GIL replacement may restart its switch epoch.
     let state = unsafe { state() };
+    state.cached_thread = null_mut();
+    state.cached_data = null_mut();
     state.epoch = state.epoch.wrapping_add(1);
 }
 
@@ -662,6 +689,18 @@ fn running_thread() -> *mut ThreadState {
     thread
 }
 
+/// The active attachment of `rt` under the GIL, falling back to [`running_thread`] if unset.
+#[inline]
+pub(crate) fn active_thread(rt: &Rt) -> *mut ThreadState {
+    // SAFETY: the C API runtime is a `VmThread`'s.
+    let thread = unsafe { VmThread::from_rt_ref(rt) }.threads().active();
+    if thread.is_null() {
+        running_thread()
+    } else {
+        thread
+    }
+}
+
 /// The binding's runtime pointer, preferring the calling attachment's scoped reborrow.
 #[inline]
 unsafe fn runtime_ptr() -> *mut Rt {
@@ -676,14 +715,50 @@ unsafe fn runtime_ptr() -> *mut Rt {
         fatal("the C API was called by a thread that does not hold the GIL");
     }
 
+    // SAFETY: `bound` is the active binding's live interpreter.
+    let threads = unsafe { (*bound).threads() };
+    if !threads.several() {
+        let active = threads.active();
+        if !active.is_null() {
+            let state = STATE.load(Ordering::Relaxed);
+            if !state.is_null() {
+                // SAFETY: `STATE` was published before `BOUND`; single registered thread in
+                // this binding, so `cached_data` stays live while `active` matches.
+                unsafe {
+                    if (*state).cached_thread == active {
+                        let scoped = (*(*state).cached_data).rt;
+                        if !scoped.is_null() {
+                            return scoped;
+                        }
+                    }
+                }
+            }
+            // SAFETY: `active` is registered and live.
+            return unsafe { (*(*active).thread()).runtime().cast() };
+        }
+    }
+
+    // SAFETY: forwarded caller contract.
+    unsafe { runtime_ptr_slow(bound) }
+}
+
+/// Multi-threaded and legacy-detached path of [`runtime_ptr`].
+#[cold]
+#[inline(never)]
+unsafe fn runtime_ptr_slow(bound: *mut Interpreter) -> *mut Rt {
     let thread = gil::current_thread_state();
     if !thread.is_null() {
         // SAFETY: this pthread's TLS block stays registered while it runs or is parked.
         let abi_thread = unsafe { &*(*thread).thread() };
         if abi_thread.interpreter() == bound.cast() {
-            let scope = REBORROW.with(Cell::get);
-            if scope.thread == thread {
-                return scope.rt;
+            // SAFETY: this thread's companion is immutable from other threads while registered.
+            let data = unsafe { (*thread).capi_thread_data().cast::<ThreadData>() };
+            if !data.is_null() {
+                // SAFETY: `data` is live while `thread` is registered.
+                let scoped = unsafe { (*data).rt };
+                if !scoped.is_null() {
+                    return scoped;
+                }
             }
             return abi_thread.runtime().cast();
         }
@@ -777,7 +852,30 @@ fn thread_exit(vm: &mut VmThread) {
         return;
     }
     gc_hooks::drain(&mut vm.rt);
+    forget_cached_thread(vm.threads().active());
     runtime::thread_exit(vm);
+}
+
+#[cold]
+#[inline(never)]
+fn enter_not_bound() -> ! {
+    if !is_initialized() {
+        fatal("the C API is not initialized");
+    }
+    fatal("the C API was called by a thread that does not hold the binding's GIL");
+}
+
+#[cold]
+#[inline(never)]
+fn drain_scope_buffers(rt: &mut Rt) {
+    // SAFETY: on the interpreter thread with nothing pending; may run C release code.
+    unsafe { crate::buffer::drain_releases(rt) };
+    if rt.is_pending() {
+        rt.report_pending_unraisable(
+            Value::NONE,
+            "Exception ignored while releasing a C buffer",
+        );
+    }
 }
 
 /// An x2-to-C transition in progress (`docs/contracts/capi.md` §3.4).
@@ -786,74 +884,104 @@ fn thread_exit(vm: &mut VmThread) {
 /// outermost exit drains immediate mirrors and services pending C releases.
 #[must_use = "a scope covers the C call made while it is alive"]
 pub struct CallScope {
-    previous: Reborrow,
+    rt: *mut Rt,
+    thread: *mut ThreadState,
+    data: *mut ThreadData,
+    previous_rt: *mut Rt,
     mark: CallMark,
 }
 
 impl CallScope {
     /// Enters a scope for a C call made by the holder of `rt`.
+    #[inline]
     pub fn enter(rt: &mut Rt) -> Self {
-        let thread = running_thread();
+        let bound = BOUND.load(Ordering::Acquire);
+        if bound.is_null() || rt.interpreter_ptr() != bound.cast() {
+            enter_not_bound();
+        }
+        // SAFETY: scopes are entered by the VM-backed runtime holding the GIL.
+        let vm = unsafe { VmThread::from_rt_ref(rt) };
+        let active = vm.threads().active();
+        let thread = if active.is_null() {
+            running_thread()
+        } else {
+            active
+        };
+        debug_assert!(
+            gil::holds_gil(),
+            "the C API was called by a thread that does not hold the binding's GIL"
+        );
+        debug_assert_eq!(
+            gil::current_thread_state(),
+            thread,
+            "CallScope::enter on non-active thread"
+        );
         // Released buffer exports run before the next C call. The queue is taken before
         // entering their own scope, so this does not recurse.
         // SAFETY: this thread holds the binding's GIL.
         if !unsafe { state() }.buffer_releases.is_empty() && !rt.is_pending() {
-            // SAFETY: on the interpreter thread with nothing pending; may run C release code.
-            unsafe { crate::buffer::drain_releases(rt) };
-            if rt.is_pending() {
-                rt.report_pending_unraisable(
-                    Value::NONE,
-                    "Exception ignored while releasing a C buffer",
-                );
-            }
+            drain_scope_buffers(rt);
         }
         // SAFETY: the active state and its companion are disjoint and accessed under the GIL.
-        let (state, data) = unsafe { (state(), thread_data_for(thread)) };
+        let state = unsafe { state() };
+        let data = if state.cached_thread == thread {
+            // SAFETY: `cached_data` belongs to the live `thread` block.
+            unsafe { &mut *state.cached_data }
+        } else {
+            // SAFETY: `thread` is live and registered in this binding.
+            unsafe { cache_thread_data(state, thread) }
+        };
         let companion = ptr::from_mut(&mut *data);
+        let previous_rt = data.rt;
         let mark = data.mark;
+        data.rt = ptr::from_mut(rt);
         data.depth += 1;
         data.mark = CallMark {
             young: (u64::from(state.epoch) << 32) | state.young.len() as u64,
             // SAFETY: scopes are entered by the VM-backed runtime holding the GIL.
             switches: unsafe { VmThread::from_rt_ref(rt) }.thread_switch_epoch(),
         };
-        let previous = REBORROW.with(|scope| {
-            scope.replace(Reborrow {
-                rt: ptr::from_mut(rt),
-                thread,
-                data: companion,
-            })
-        });
-        Self { previous, mark }
+        Self {
+            rt: ptr::from_mut(rt),
+            thread,
+            data: companion,
+            previous_rt,
+            mark,
+        }
     }
 }
 
 impl Drop for CallScope {
+    #[inline]
     fn drop(&mut self) {
-        let scope = REBORROW.with(Cell::get);
-        assert_eq!(
+        let bound = BOUND.load(Ordering::Acquire);
+        // SAFETY: a non-null `bound` is the active binding's live interpreter.
+        let same_attachment = !bound.is_null() && unsafe { (*bound).threads().active() } == self.thread;
+        assert!(same_attachment, "C call returned to a different attachment");
+        debug_assert!(gil::holds_gil(), "C call returned without the GIL");
+        debug_assert_eq!(
             gil::current_thread_state(),
-            scope.thread,
+            self.thread,
             "C call returned to a different attachment"
         );
-        debug_assert!(gil::holds_gil(), "C call returned without the GIL");
-        // SAFETY: the scope holds this attachment's exclusive runtime reborrow.
-        let rt = unsafe { &mut *scope.rt };
         // SAFETY: the companion `enter` stored; no other companion access is live.
-        let data = unsafe { &mut *scope.data };
+        let data = unsafe { &mut *self.data };
         if data.depth == 1 {
-            if !data.drain.is_empty() || !data.trash.is_empty() {
-                gc_hooks::drain(rt);
+            let needs_drain = !data.drain.is_empty() || !data.trash.is_empty();
+            if needs_drain {
+                // SAFETY: the scope holds this attachment's exclusive runtime reborrow.
+                gc_hooks::drain(unsafe { &mut *self.rt });
             }
             // SAFETY: the state lives under this binding's GIL.
             if gc_hooks::service_due(unsafe { state() }) {
-                gc_hooks::service(rt);
+                // SAFETY: as above.
+                gc_hooks::service(unsafe { &mut *self.rt });
             }
         }
         // SAFETY: as above; callbacks have exited their own scopes.
-        let data = unsafe { &mut *scope.data };
+        let data = unsafe { &mut *self.data };
         data.depth -= 1;
         data.mark = self.mark;
-        REBORROW.with(|scope| scope.set(self.previous));
+        data.rt = self.previous_rt;
     }
 }

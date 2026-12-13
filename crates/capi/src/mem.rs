@@ -114,6 +114,20 @@ fn table(index: usize) -> PyMemAllocatorEx {
     unsafe { DOMAINS[index] }
 }
 
+/// Whether an uninitialized OBJ block can be allocated directly instead of going through the
+/// raw-block callback. Hooks (including the debug allocator) must still see the allocation.
+#[inline]
+pub(crate) fn uses_default_object_malloc() -> bool {
+    let allocator = table(2);
+    allocator.ctx.is_null()
+        && allocator.malloc.is_some_and(|malloc| {
+            core::ptr::fn_addr_eq(
+                malloc,
+                alloc::obj_malloc as unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void,
+            )
+        })
+}
+
 /// Whether a zeroed OBJ block can be initialized directly instead of going through the
 /// raw-block callback. Hooks (including the debug allocator) must still see the allocation.
 #[inline]
@@ -124,6 +138,19 @@ pub(crate) fn uses_default_object_calloc() -> bool {
             core::ptr::fn_addr_eq(
                 calloc,
                 alloc::obj_calloc as unsafe extern "C" fn(*mut c_void, usize, usize) -> *mut c_void,
+            )
+        })
+}
+
+/// Whether an OBJ block can be freed directly through `alloc::obj_free`.
+#[inline]
+pub(crate) fn uses_default_object_free() -> bool {
+    let allocator = table(2);
+    allocator.ctx.is_null()
+        && allocator.free.is_some_and(|free| {
+            core::ptr::fn_addr_eq(
+                free,
+                alloc::obj_free as unsafe extern "C" fn(*mut c_void, *mut c_void),
             )
         })
 }

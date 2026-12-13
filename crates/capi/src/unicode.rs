@@ -160,9 +160,12 @@ unsafe fn mark_fresh(op: *mut PyObject) {
 unsafe fn str_refresh(_rt: &mut Rt, op: *mut PyObject) {
     // SAFETY: a bound `str` mirror (KindOps contract).
     unsafe {
+        let m = op.cast::<UnicodeMirror>();
+        if (*m).hash != -1 {
+            return;
+        }
         if let Some(text) = Gc::<Str>::downcast((*mirror::head(op)).value) {
-            (*op.cast::<UnicodeMirror>()).hash =
-                string::cached_hash(text).map_or(-1, |hash| hash as Py_hash_t);
+            (*m).hash = string::cached_hash(text).map_or(-1, |hash| hash as Py_hash_t);
         }
     }
 }
@@ -1006,6 +1009,39 @@ pub unsafe extern "C" fn PyUnicode_AsUTF8AndSize(
     unicode: *mut PyObject,
     size: *mut Py_ssize_t,
 ) -> *const c_char {
+    // Fast path for bound `str` mirrors that are ASCII or already carry cached UTF-8.
+    if !unicode.is_null()
+        // SAFETY: valid object (C contract).
+        && unsafe { mirror::has_head(unicode) }
+    {
+        // SAFETY: headed object.
+        let head = unsafe { mirror::head(unicode) };
+        // SAFETY: head is valid.
+        let (tag, kind, flags) = unsafe { ((*head).tag, (*head).kind, (*head).flags) };
+        if tag == mirror::HEAD_TAG_OBJECT
+            && kind == MirrorKind::Str
+            && flags & mirror::MirrorFlags::BOUND != 0
+        {
+            let m = unicode.cast::<UnicodeMirror>();
+            // SAFETY: a live `UnicodeMirror` whose ASCII `data` or cached `utf8` is NUL-terminated.
+            let (data, length) = unsafe {
+                if (*m).state & (1 << 6) != 0 && !(*m).data.is_null() {
+                    ((*m).data.cast_const().cast::<c_char>(), (*m).length)
+                } else if !(*m).utf8.is_null() {
+                    ((*m).utf8.cast_const(), (*m).utf8_length)
+                } else {
+                    (ptr::null(), 0)
+                }
+            };
+            if !data.is_null() {
+                if !size.is_null() {
+                    // SAFETY: valid out-pointer (C contract).
+                    unsafe { *size = length };
+                }
+                return data;
+            }
+        }
+    }
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: `unicode` is null or valid (C contract).
@@ -1844,6 +1880,43 @@ pub unsafe extern "C" fn PyUnicode_CompareWithASCIIString(
     uni: *mut PyObject,
     s: *const c_char,
 ) -> c_int {
+    // Fast path for bound width-1 `str` mirrors: compare bytes directly without `rt()`.
+    if !uni.is_null()
+        // SAFETY: valid object (C contract).
+        && unsafe { mirror::has_head(uni) }
+    {
+        // SAFETY: headed object.
+        let head = unsafe { mirror::head(uni) };
+        // SAFETY: head is valid.
+        let (tag, kind, flags) = unsafe { ((*head).tag, (*head).kind, (*head).flags) };
+        if tag == mirror::HEAD_TAG_OBJECT
+            && kind == MirrorKind::Str
+            && flags & mirror::MirrorFlags::BOUND != 0
+        {
+            let m = uni.cast::<UnicodeMirror>();
+            // SAFETY: live `UnicodeMirror`; width-1 units are bytes.
+            let (state, data, length) = unsafe { ((*m).state, (*m).data, (*m).length) };
+            if ((state >> 2) & 7) == 1 && !data.is_null() && length >= 0 {
+                // SAFETY: `data` holds `length` narrow units; `s` is NUL-terminated (C contract).
+                let units = unsafe { slice::from_raw_parts(data.cast::<u8>(), length as usize) };
+                let mut cursor = s.cast::<u8>();
+                for &unit in units {
+                    // SAFETY: a NUL-terminated C string (C contract), read up to its NUL.
+                    let byte = unsafe { cursor.read() };
+                    if byte == 0 {
+                        return 1;
+                    }
+                    if unit != byte {
+                        return three_way(unit.cmp(&byte));
+                    }
+                    // SAFETY: `byte` was not NUL, so the next byte is in the string.
+                    cursor = unsafe { cursor.add(1) };
+                }
+                // SAFETY: as above.
+                return if unsafe { cursor.read() } == 0 { 0 } else { -1 };
+            }
+        }
+    }
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: null or valid object (C contract).
