@@ -950,8 +950,8 @@ pub struct Recorder {
     /// The pure run being recorded ([`Self::begin_run`]): until it ends every snapshot is the
     /// one taken at its start, so its exits run the whole run again.
     run: Option<Run>,
-    /// A guarded constant diamond waiting for its observed arm to reach the join.
-    diamond: Option<control::ConstDiamond>,
+    /// A guarded diamond waiting for its observed arm to reach the join.
+    diamond: Option<control::Diamond>,
     /// What the recorder skips after a `JavaScript` branch recorded as straight-line IR
     /// (`js::diamond`), while the interpreter runs the successor it took.
     js_skip: Option<js::diamond::Skip>,

@@ -25,7 +25,7 @@ use crate::record::arith::{
     IdentityEquality, big_numbers, compare_guard, guard_identity_equality, identity, numeric, unify,
 };
 use crate::record::{
-    Abort, Insn, Mode, Pending, RecResult, Recorder, Scratch, access, calls, generic,
+    Abort, Insn, Mode, Pending, RecResult, Recorder, Scratch, access, calls, generic, is_kpri,
 };
 
 /// The truth test of slot `slot` of the current frame, or `None` when it needs a call
@@ -247,12 +247,14 @@ fn branch_snapshot(rec: &mut Recorder, insn: &Insn, taken: bool) -> RecResult<()
     Ok(())
 }
 
-/// `BR_*; LOAD dst, a; JMP join; LOAD dst, b; join:`, each `LOAD` a `LOAD_CONST` or
-/// `LOAD_SMALLINT` (`x = a if test else b`). Keep the outcome guard until the interpreter
-/// actually reaches the join: a trace can end at an anchor in either arm and must still
-/// represent just that path. At the join the guard becomes the condition of a `SELECT`
-/// of the two constants, so the other arm no longer exits.
-pub(super) struct ConstDiamond {
+/// A branch whose arms only set one slot, from a constant or another slot, in the rooted
+/// frame: `BR_*; SET dst; JMP join; SET dst; join:` (`x = a if test else b`) or
+/// `BR_* -> join; SET dst; join:` (`if test: x = a`), each `SET` a `LOAD_CONST`,
+/// `LOAD_SMALLINT` or `MOVE`. Keep the outcome guard until the interpreter actually reaches
+/// the join: a trace can end at an anchor in an arm and must still represent just that
+/// path. At the join the guard becomes the condition of a `SELECT` of the two values, so
+/// the other arm no longer exits.
+pub(super) struct Diamond {
     guard: IrRef,
     /// The guard's compare: it holds on the arm the interpreter took.
     test: (IrOp, IrRef, IrRef),
@@ -260,34 +262,44 @@ pub(super) struct ConstDiamond {
     taken: Arm,
     other: Arm,
     expected: u32,
+    /// The arm's `JMP` (`u32::MAX` for the one-armed shape).
     jump: u32,
     join: u32,
 }
 
-/// The constant an arm of a [`ConstDiamond`] loads.
+/// The value an arm of a [`Diamond`] leaves in its slot.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Arm {
     Const(u32),
     Small(i64),
+    /// A slot's ref at the branch: a `MOVE`'s source, or the slot itself in the empty arm.
+    Value(IrRef),
 }
 
 impl Arm {
-    fn of(insn: &Insn) -> Option<Self> {
+    /// The arm `insn` sets its slot with, its source's ref read without loading anything
+    /// (a `MOVE` of a slot the trace has not read emits a load: no arm).
+    fn of(rec: &Recorder, insn: &Insn) -> Option<Self> {
         match insn.op {
             Op::LOAD_CONST => Some(Self::Const(insn.d)),
             Op::LOAD_SMALLINT => Some(Self::Small(insn.sd)),
+            Op::MOVE => rec.peek(insn.d as usize).map(Self::Value),
             _ => None,
         }
     }
 
+    /// The IR type the arm's value has: one a `SELECT` merges, not a wide int or a
+    /// primitive constant's own type.
     fn ty(self, rec: &Recorder) -> Option<IrType> {
-        match self {
-            Self::Const(k) => Some(super::value_type(*rec.code().consts().get(k as usize)?)),
-            Self::Small(_) => Some(IrType::INT),
-        }
+        let t = match self {
+            Self::Const(k) => super::value_type(*rec.code().consts().get(k as usize)?),
+            Self::Small(_) => IrType::INT,
+            Self::Value(r) => rec.ty(r).base(),
+        };
+        (!matches!(t, IrType::I64 | IrType::NIL) && !is_kpri(t)).then_some(t)
     }
 
-    /// The constant as [`Op::LOAD_CONST`] or [`Op::LOAD_SMALLINT`] records it.
+    /// The value as [`Op::LOAD_CONST`], [`Op::LOAD_SMALLINT`] or [`Op::MOVE`] records it.
     fn load(self, rec: &mut Recorder) -> RecResult<IrRef> {
         match self {
             Self::Const(k) => {
@@ -295,11 +307,12 @@ impl Arm {
                 rec.constant(value.ok_or(Abort("constant out of range"))?)
             }
             Self::Small(n) => rec.kint(n),
+            Self::Value(r) => Ok(r),
         }
     }
 }
 
-impl ConstDiamond {
+impl Diamond {
     fn recognize(rec: &Recorder, insn: &Insn, next: u32, guard: IrRef) -> Option<Self> {
         // Only the rooted loop frame, and a guard on two integers: user truth and untaken
         // expressions never run.
@@ -322,47 +335,60 @@ impl ConstDiamond {
         }
         let code = rec.code();
         let left = super::decode(code, insn.next)?;
-        let right = super::decode(code, insn.target())?;
-        let jump = super::decode(code, left.next)?;
-        let (fall, target) = (Arm::of(&left)?, Arm::of(&right)?);
-        if left.a != right.a || jump.op != Op::JMP || jump.next != right.pc || jump.target() != right.next {
-            return None;
-        }
+        let fall = Arm::of(rec, &left)?;
+        let (target, jump, join) = if left.next == insn.target() {
+            // One-armed: the branch skips the arm, leaving the slot as it was.
+            (Arm::Value(rec.peek(left.a)?), u32::MAX, insn.target())
+        } else {
+            let right = super::decode(code, insn.target())?;
+            let jump = super::decode(code, left.next)?;
+            if left.a != right.a || jump.op != Op::JMP || jump.next != right.pc || jump.target() != right.next {
+                return None;
+            }
+            (Arm::of(rec, &right)?, jump.pc, right.next)
+        };
         if fall.ty(rec)? != target.ty(rec)? {
             return None;
         }
         let (taken, other) = if next == insn.target() { (target, fall) } else { (fall, target) };
-        Some(Self {
-            guard,
-            test: (ins.op(), x, y),
-            slot: left.a,
-            taken,
-            other,
-            expected: next,
-            jump: jump.pc,
-            join: right.next,
-        })
+        Some(Self { guard, test: (ins.op(), x, y), slot: left.a, taken, other, expected: next, jump, join })
+    }
+
+    /// Records the guard's diamond, if `insn` heads one: at once when the interpreter
+    /// jumped straight to the join, else once its arm gets there ([`Self::advance`]).
+    fn start(rec: &mut Recorder, insn: &Insn, next: u32, guard: IrRef) -> RecResult<()> {
+        match Self::recognize(rec, insn, next, guard) {
+            Some(diamond) if next == diamond.join => diamond.select(rec),
+            diamond => {
+                rec.diamond = diamond;
+                Ok(())
+            }
+        }
     }
 
     pub(super) fn advance(mut self, rec: &mut Recorder, insn: &Insn, next: u32) -> RecResult<()> {
         if insn.pc != self.expected || rec.generic || rec.ir.nins().0 != self.guard.0 + 1 {
             return Ok(()); // Not the effect-free arm we expected; retain its guard.
         }
-        let load = matches!(insn.op, Op::LOAD_CONST | Op::LOAD_SMALLINT);
-        if next == self.jump && load {
+        let set = matches!(insn.op, Op::LOAD_CONST | Op::LOAD_SMALLINT | Op::MOVE);
+        if next == self.jump && set {
             self.expected = next;
             rec.diamond = Some(self);
             return Ok(());
         }
-        if next != self.join || !(load || insn.op == Op::JMP) {
+        if next != self.join || !(set || insn.op == Op::JMP) {
             return Ok(());
         }
+        self.select(rec)
+    }
 
-        // No IR or snapshots come from the loads or the JMP. Drop just the outcome
+    /// Replaces the outcome guard with a `SELECT` of the arms' values into the slot.
+    fn select(self, rec: &mut Recorder) -> RecResult<()> {
+        // No IR or snapshots come from the arm or the JMP. Drop just the outcome
         // guard and its snapshot, not the type guard(s) that proved the condition.
         rec.ir.rollback(self.guard);
         if self.taken == self.other {
-            // The observed load already put the common value in the slot.
+            // The observed arm already put the common value in the slot.
             return Ok(());
         }
         let (op, x, y) = self.test;
@@ -647,8 +673,7 @@ pub(super) fn after(rec: &mut Recorder, insn: &Insn, next: u32) -> RecResult<()>
                 branch_snapshot(rec, insn, taken)?;
                 let guard = rec.ir.nins();
                 guard_truth(rec, taken ^ (insn.op == Op::BR_FALSE))?;
-                rec.diamond = ConstDiamond::recognize(rec, insn, next, guard);
-                Ok(())
+                Diamond::start(rec, insn, next, guard)
             } else {
                 guard_truth(rec, taken ^ (insn.op == Op::BR_FALSE))
             }
@@ -684,8 +709,7 @@ pub(super) fn after(rec: &mut Recorder, insn: &Insn, next: u32) -> RecResult<()>
             branch_snapshot(rec, insn, taken)?;
             let at = rec.ir.nins();
             rec.guard(guard, x, y)?;
-            rec.diamond = ConstDiamond::recognize(rec, insn, next, at);
-            Ok(())
+            Diamond::start(rec, insn, next, at)
         }
         _ => Ok(()),
     }

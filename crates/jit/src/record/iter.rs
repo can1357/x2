@@ -677,8 +677,9 @@ fn narrow_source(iterator: Value) -> bool {
 /// or out of line alike (an append-buffer prefix or a shared slice). The unit (`XLOAD u8` at
 /// its units + index) indexes the runtime's table of shared one-character strs (filled by
 /// `string::init`, never changed), and the index advances. Every guard precedes the store,
-/// so an exit leaves the iterator for the interpreter's step. The item typed `str`.
-fn str_step(rec: &mut Recorder, it: IrRef) -> RecResult<IrRef> {
+/// so an exit leaves the iterator for the interpreter's step: the advanced index goes to
+/// `stores`. The item typed `str`.
+fn str_step(rec: &mut Recorder, it: IrRef, stores: &mut Vec<Store>) -> RecResult<IrRef> {
     let field = Field::SeqItSequence as u16;
     let source = rec.emit(IrOp::FLOAD, IrType::STR.guarded(), it.0, field)?;
     let index = rec.emit(IrOp::FLOAD, IrType::I64, it.0, Field::SeqItIndex as u16)?;
@@ -686,7 +687,7 @@ fn str_step(rec: &mut Recorder, it: IrRef) -> RecResult<IrRef> {
     let item = latin1_item_at(rec, source, len, index)?;
     let one = ki64(rec, 1)?;
     let next = rec.emit(IrOp::ADD, IrType::I64, index.0, one.0)?;
-    store(rec, it, Field::SeqItIndex, next)?;
+    stores.push(Store::Field { object: it, field: Field::SeqItIndex, value: next });
     Ok(item)
 }
 
@@ -704,7 +705,9 @@ fn str_next(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult<()> {
     let ty = runtime(rec).type_of(iterator);
     guard_type_is(rec, it, ty)?;
     if !str_exhausted(iterator) && narrow_source(iterator) {
-        let item = str_step(rec, it)?;
+        let mut stores = Vec::with_capacity(1);
+        let item = str_step(rec, it, &mut stores)?;
+        flush(rec, &stores)?;
         rec.set(insn.a, item);
         return Ok(());
     }
@@ -819,6 +822,9 @@ enum Leaf {
     Repeat(Gc<Type>, bool),
     /// An exact list or tuple iterator (of that exact type) over an exact list or tuple.
     Seq(BuiltinType, Seq),
+    /// An exact str iterator (of that exact type) over a one-byte str, an item left
+    /// ([`str_step`]).
+    Str(BuiltinType),
 }
 
 /// The [`Leaf`] kind of `iterator`, if it is one now.
@@ -836,6 +842,10 @@ fn leaf_of(rt: &Rt, iterator: Value) -> Option<Leaf> {
             return Some(Leaf::Repeat(rt.type_of(iterator), count.as_int() == -1));
         }
         return None;
+    }
+    if is_str_iterator(rt, iterator) && narrow_source(iterator) && !str_exhausted(iterator) {
+        let ascii = rt.is_exact(iterator, BuiltinType::StrAsciiIterator);
+        return Some(Leaf::Str(if ascii { BuiltinType::StrAsciiIterator } else { BuiltinType::StrIterator }));
     }
     let sequences = [
         (BuiltinType::ListIterator, Kind::List, Seq::List),
@@ -1104,6 +1114,11 @@ fn leaf_step(
     stores: &mut Vec<Store>,
 ) -> RecResult<IrRef> {
     match leaf {
+        Leaf::Str(ty) => {
+            let ty = runtime(rec).ty(ty);
+            guard_iterator_type(rec, it, ty)?;
+            str_step(rec, it, stores)
+        }
         Leaf::Repeat(ty, infinite) => {
             guard_type_is(rec, it, ty)?;
             guard_trailing_fields(rec, it)?;

@@ -7,11 +7,14 @@
 # STDOUT: truth 2200 even odd
 # STDOUT: chars 29 89
 # STDOUT: recur -6557 -47335
-# STDOUT: py const diamonds ok
+# STDOUT: moves -50 50 65788
+# STDOUT: enum 4536 612
+# STDOUT: py diamonds ok
 
-# `x = a if test else b` with constant arms becomes a SELECT on the test's compare once the
-# observed arm reaches the join; string units load from inline and out-of-line storage alike;
-# a min/max recurrence combines the element stored the iteration before last.
+# `x = a if test else b` and `if test: x = a` with constant or register arms become a SELECT
+# on the test's compare once the observed path reaches the join; string units load from
+# inline and out-of-line storage alike, also under enumerate and zip; a min/max recurrence
+# combines the element stored the iteration before last.
 
 
 def lev(a, b):
@@ -112,4 +115,52 @@ def recur(vals):
 big = [2**46 - 40 + (k % 7) for k in range(120)]
 small = [(k * 37) % 23 - 11 for k in range(300)]
 print("recur", recur(big), recur(small))
-print("py const diamonds ok")
+
+
+def moves(xs):
+    lo = hi = xs[0]
+    s = 0
+    for k in range(1, len(xs)):
+        x = xs[k]
+        if x < lo:
+            lo = x
+        if x > hi:
+            hi = x
+        m = x if x < k - 200 else k
+        n = lo if x % 3 == 0 else hi
+        s += m * 3 + n
+    return lo, hi, s
+
+
+print("moves", *moves(xs))
+
+
+def lev_enum(a, b):
+    if len(b) < len(a):
+        a, b = b, a
+    row = list(range(len(a) + 1))
+    for i, cb in enumerate(b, 1):
+        diag = row[0]
+        left = i
+        row[0] = i
+        for j, ca in enumerate(a, 1):
+            up = row[j]
+            v = diag if ca == cb else diag + 1
+            m = (up if up < left else left) + 1
+            if m < v:
+                v = m
+            row[j] = v
+            diag = up
+            left = v
+    return row[-1]
+
+
+def same(a, b):
+    n = 0
+    for p, q in zip(a, b):
+        n += 1 if p == q else 0
+    return n
+
+
+print("enum", sum(lev_enum(x, y) for x in words for y in words), sum(same(x, y) for x in words for y in words))
+print("py diamonds ok")
