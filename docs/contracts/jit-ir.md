@@ -233,19 +233,20 @@ two's complement over enough limbs for the widest value plus a sign bit (negativ
 copied negated; results are converted back), and an arbitrary-precision operand or a result
 beyond `INLINE_LIMBS` falls back to the interpreter's kernels one operation at a time (Python;
 JavaScript replays). Operands that all fit an i128, with every value of the region within it,
-are computed on i128s; a Python region with too little work for the limb loop's setup also
-takes the interpreter's exact-int kernels one operation at a time. A limb-loop output is a
+are computed on i128s. A limb-loop output is a
 fresh (or donated) inline magnitude, never one of the operands; a value that ends up within
 two limbs is an immediate or, once the loop has written its slot, that slot rewritten in
 place to the small heap form, so nothing after the first write into a donated slot can fail
 (and ask for a replay that would read it). The kernels may hand an operand back (`x & x`),
-so the site records which outputs of its last run it made for itself (`FusedSite::owned`)
-and only those may be donated.
+so the site records which outputs of its last run it made for itself, with their slot sizes
+(`fused::State`), and only those may be donated. The limb loop is one call of the kernel
+generated for the region's shape (`jit::bigfuse`), whatever the operands' widths: an operand
+shorter than the loop switches to its sign extension inside the kernel.
 
 The limb loop reads every input limb `j` before it writes any output limb `j`, so an output
 may overwrite an operand in place. After the loop optimisation and pairing, `opt::bigfuse::
 donate` lets the loop body's copy `F'` of a region write output `o` into the storage of the
-value the region handed back as output `o` the iteration before (`FusedSite::out`), by tagging
+value the region handed back as output `o` the iteration before (`fused::State::out`), by tagging
 its site constant: for the pre-roll copy's output `p` and the body copy's `b` joined by `PHI p
 b`, `b` is read by nothing but that `PHI`, and `p` by nothing but that `PHI`, the `CARG`s of
 `F'`'s own argument chain (each feeding only the next), for JavaScript also the chains of the

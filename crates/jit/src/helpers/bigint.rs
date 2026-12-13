@@ -5,7 +5,7 @@
 use core::cell::{Cell, UnsafeCell};
 
 use abi::{Thread, Value};
-use objects::int::fused::{self, Compiled, Kernel, Lanes, MAX_OUTPUTS};
+use objects::int::fused::{self, Compiled, Donors, Kernel, State};
 use objects::{BinOp, int, numeric, to_abi};
 use vm::js_runtime;
 
@@ -77,51 +77,37 @@ pub(crate) fn is_int_fused(id: u16) -> bool {
 }
 
 /// One fused big-int region of a trace (`opt::bigfuse`, jit-ir.md §2.1): its shape, the
-/// limb loop generated for it, and the values its last run handed back. The trace owns it;
-/// both copies of the region (pre-roll and loop body) name it. The body copy names it with
-/// address bit 0 set: it may then write output `o` into the storage of the value the last
-/// run handed back as output `o` when bit `o` of `donate` is set (the optimizer proved that
-/// value dead and unshared at the body copy and nothing else runs the region in between).
+/// limb loop generated for it, and what its last run handed back. The trace owns it; both
+/// copies of the region (pre-roll and loop body) name it. The body copy names it with address
+/// bit 0 set: it may then write output `o` into the storage of the value the last run handed
+/// back as output `o` when bit `o` of `donate` is set (the optimizer proved that value dead
+/// and unshared at the body copy and nothing else runs the region in between), or of the
+/// value the run before the last handed back when bit `o` of `donate2` is set (dead from the
+/// body copy on), and that run made the value for itself (`fused::run`).
 #[derive(Debug)]
 pub struct FusedSite {
     pub(crate) compiled: Compiled,
-    kernel: Cell<Option<Option<Kernel>>>,
-    out: UnsafeCell<[Value; MAX_OUTPUTS]>,
-    /// The outputs of `out` this site's last run created (or donated) for itself alone.
-    owned: Cell<u8>,
-    /// The limb loop's state, reused by every run.
-    lanes: UnsafeCell<Lanes>,
+    kernel: Option<Kernel>,
+    state: UnsafeCell<State>,
     pub(crate) donate: Cell<u8>,
+    pub(crate) donate2: Cell<u8>,
 }
 
 impl FusedSite {
-    /// Reports the values the site's last run handed back: the loop body's next run may
+    /// Reports the values the site's last two runs handed back: the loop body's next run may
     /// take their storage (see [`fused`]), so the collector must not reclaim them before,
     /// whatever the trace still holds.
     pub(crate) fn report(&self, roots: &mut gc::Roots<'_>) {
-        // SAFETY: collections run at safepoints; a run in progress writes `out` only after
+        // SAFETY: collections run at safepoints; a run in progress writes the state only after
         // its last allocation.
-        roots.values(unsafe { &*self.out.get() });
+        let state = unsafe { &*self.state.get() };
+        roots.values(&state.out);
+        roots.values(&state.prev_out);
     }
 
     pub(crate) fn new(compiled: Compiled) -> Self {
-        Self {
-            compiled,
-            kernel: Cell::new(None),
-            out: UnsafeCell::new([fused::EMPTY; MAX_OUTPUTS]),
-            owned: Cell::new(0),
-            lanes: UnsafeCell::new(Lanes::new()),
-            donate: Cell::new(0),
-        }
-    }
-
-    fn kernel(&self) -> Option<Kernel> {
-        if let Some(kernel) = self.kernel.get() {
-            return kernel;
-        }
-        let kernel = crate::bigfuse::kernel(&self.compiled.shape);
-        self.kernel.set(Some(kernel));
-        kernel
+        let kernel = crate::bigfuse::kernel(&compiled.shape);
+        Self { compiled, kernel, state: UnsafeCell::new(State::new()), donate: Cell::new(0), donate2: Cell::new(0) }
     }
 }
 
@@ -134,31 +120,20 @@ impl FusedSite {
 unsafe fn fused(th: *mut Thread, site: usize, args: &[Value]) -> *const Value {
     // SAFETY: caller contract.
     let site_ref = unsafe { &*((site & !1) as *const FusedSite) };
-    let mut donors = [fused::EMPTY; MAX_OUTPUTS];
-    // SAFETY: only this helper touches `out`, never re-entrantly.
-    let out = unsafe { &mut *site_ref.out.get() };
-    if site & 1 != 0 {
-        // Only values the last run made for itself: an operand handed back (an identity of
-        // the interpreter's kernels) is not this region's to overwrite.
-        let mask = site_ref.donate.get() & site_ref.owned.get();
-        for (o, donor) in donors.iter_mut().enumerate() {
-            if mask & (1 << o) != 0 {
-                *donor = out[o];
-            }
-        }
-    }
+    let donors = if site & 1 != 0 {
+        Donors { tagged: true, last: site_ref.donate.get(), before: site_ref.donate2.get() }
+    } else {
+        Donors::default()
+    };
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
-    let kernel = site_ref.kernel();
-    // SAFETY: the donors are dead (caller contract).
-    // SAFETY: as for `out`.
-    let lanes = unsafe { &mut *site_ref.lanes.get() };
-    match unsafe { fused::run(rt, &site_ref.compiled, kernel, lanes, args, &donors, out) } {
-        Some(owned) => {
-            site_ref.owned.set(owned);
-            out.as_ptr()
-        }
-        None => core::ptr::null(),
+    // SAFETY: only this helper touches the state, never re-entrantly.
+    let state = unsafe { &mut *site_ref.state.get() };
+    // SAFETY: the site roots `state.out`; the donated values are dead (caller contract).
+    if unsafe { fused::run(rt, &site_ref.compiled, site_ref.kernel, state, donors, args) } {
+        state.out.as_ptr()
+    } else {
+        core::ptr::null()
     }
 }
 

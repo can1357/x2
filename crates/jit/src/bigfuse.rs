@@ -85,9 +85,10 @@ pub(crate) mod arm64 {
 
     use objects::int::fused::{Lanes, Op, Shape, Src};
 
+    /// The [`Lanes`] on entry, then the next segment's [`objects::int::fused::Event`].
     const LANES: u8 = 0;
     const COUNT: u8 = 1;
-    /// Scratch for the prologue and epilogue.
+    /// Scratch for the prologue and epilogue, and the input a segment switches.
     const SCRATCH: u8 = 17;
 
     fn rrr(base: u32, d: u8, n: u8, m: u8) -> u32 {
@@ -114,7 +115,6 @@ pub(crate) mod arm64 {
     /// `ldp dt, dt2, [sp], #16`
     fn pop_d(t: u8, t2: u8) -> u32 { rrr(0x6CC0_0000 | 2 << 15, t, 31, 0) | u32::from(t2) << 10 }
     fn ldr_off(t: u8, n: u8, offset: usize) -> u32 { rrr(0xF940_0000 | ((offset / 8) as u32) << 10, t, n, 0) }
-    fn str_off(t: u8, n: u8, offset: usize) -> u32 { rrr(0xF900_0000 | ((offset / 8) as u32) << 10, t, n, 0) }
     /// `cmp n, #1`: C = (n != 0) for a carry of 0 or 1.
     fn cmp1(n: u8) -> u32 { 0xF100_041F | u32::from(n) << 5 }
     /// `cset d, cs`
@@ -126,6 +126,22 @@ pub(crate) mod arm64 {
     fn cbz(t: u8, words: i32) -> u32 { 0xB400_0000 | ((words as u32) & 0x7ffff) << 5 | u32::from(t) }
     /// `tbz t, #0`
     fn tbz0(t: u8, words: i32) -> u32 { 0x3600_0000 | ((words as u32) & 0x3fff) << 5 | u32::from(t) }
+    /// `tbnz t, #7`
+    fn tbnz7(t: u8, words: i32) -> u32 { 0x3738_0000 | ((words as u32) & 0x3fff) << 5 | u32::from(t) }
+    fn b(words: i32) -> u32 { 0x1400_0000 | (words as u32) & 0x03ff_ffff }
+    fn br(n: u8) -> u32 { 0xD61F_0000 | u32::from(n) << 5 }
+    /// `adr d, #bytes`
+    fn adr(d: u8, bytes: u32) -> u32 { 0x1000_0000 | (bytes & 3) << 29 | (bytes >> 2 & 0x7ffff) << 5 | u32::from(d) }
+    /// `add d, n, m, lsl #3`
+    fn add_lsl3(d: u8, n: u8, m: u8) -> u32 { rrr(0x8B00_0000 | 3 << 10, d, n, m) }
+    /// `add d, n, #imm` (`imm < 4096`).
+    fn add_imm(d: u8, n: u8, imm: usize) -> u32 { rrr(0x9100_0000 | (imm as u32) << 10, d, n, 0) }
+    /// `movz d, #imm`
+    fn movz(d: u8, imm: u16) -> u32 { 0xD280_0000 | u32::from(imm) << 5 | u32::from(d) }
+    /// `ldp t, t2, [n], #24`: one [`objects::int::fused::Event`]'s first two words.
+    fn ldp_post24(t: u8, t2: u8, n: u8) -> u32 { rrr(0xA8C0_0000 | 3 << 15, t, n, 0) | u32::from(t2) << 10 }
+    /// `ldur t, [n, #-8]`
+    fn ldur_back(t: u8, n: u8) -> u32 { rrr(0xF840_0000 | 0x1f8 << 12, t, n, 0) }
 
     // NEON: `q` selects both 64-bit lanes (else the low one).
     fn q(base: u32, wide: bool) -> u32 { base | u32::from(wide) << 30 }
@@ -563,8 +579,6 @@ pub(crate) mod arm64 {
 
         let in_off = offset_of!(Lanes, inputs);
         let out_off = offset_of!(Lanes, outputs);
-        let carry_off = offset_of!(Lanes, carry);
-        let prev_off = offset_of!(Lanes, prev);
         let mut code = Vec::new();
         for pair in saved.chunks(2) {
             code.push(push(pair[0], pair[1]));
@@ -578,66 +592,57 @@ pub(crate) mod arm64 {
         for (o, &r) in fixed.outputs.iter().enumerate() {
             code.push(ldr_off(r, LANES, out_off + 8 * o));
         }
+        // Fresh state: no previous limb, carry 0 (`+`) or no borrow (`-`, C set).
         for (n, r) in fixed.prev.iter().enumerate() {
             if let Some(r) = *r {
-                if dom[n] == Dom::S {
-                    code.push(ldr_off(r, LANES, prev_off + 8 * n));
-                } else {
-                    code.push(ldr_off(SCRATCH, LANES, prev_off + 8 * n));
-                    code.push(ins_gpr1(r, SCRATCH));
-                }
+                code.push(if dom[n] == Dom::S { mov(r, 31) } else { fmov_to_v(r, 31) });
             }
         }
+        let init = |n: usize| u16::from(shape.nodes[n].op == Op::Sub);
         for (n, r) in fixed.carry.iter().enumerate() {
             if let Some(r) = r {
-                code.push(ldr_off(*r, LANES, carry_off + 8 * n));
+                code.push(movz(*r, init(n)));
             }
         }
         if let Some(n) = fixed.flag_carry {
-            code.push(ldr_off(SCRATCH, LANES, carry_off + 8 * n));
+            code.push(movz(SCRATCH, init(n)));
             code.push(cmp1(SCRATCH));
         }
-        let mut done_fixups = Vec::new();
-        if let Some((double, _)) = &double {
+        code.push(add_imm(LANES, LANES, offset_of!(Lanes, events)));
+        // Each segment: its limbs, then the input it switches (nothing in between sets flags).
+        let next = code.len();
+        code.push(ldp_post24(COUNT, SCRATCH, LANES));
+        let mut after_fixups = Vec::new();
+        let body = if let Some((double, _)) = &double {
             // An odd count starts with one limb.
             code.push(tbz0(COUNT, 1 + single.len() as i32));
             code.extend_from_slice(&single);
             code.push(lsr1(COUNT));
-            done_fixups.push(code.len());
-            code.push(0);
-            let top = code.len();
-            code.extend_from_slice(double);
-            code.push(sub1(COUNT));
-            code.push(cbnz(COUNT, top as i32 - code.len() as i32));
+            double
         } else {
-            let top = code.len();
-            code.extend_from_slice(&single);
-            code.push(sub1(COUNT));
-            code.push(cbnz(COUNT, top as i32 - code.len() as i32));
+            &single
+        };
+        after_fixups.push(code.len());
+        code.push(0);
+        let top = code.len();
+        code.extend_from_slice(body);
+        code.push(sub1(COUNT));
+        code.push(cbnz(COUNT, top as i32 - code.len() as i32));
+        let after = code.len();
+        for at in after_fixups {
+            code[at] = cbz(COUNT, after as i32 - at as i32);
         }
-        let done = code.len();
-        for at in done_fixups {
-            code[at] = cbz(COUNT, done as i32 - at as i32);
+        // `END` (bit 7 set) leaves; input `k` jumps to its stub: `ldur`, `b next`.
+        let done_fixup = code.len();
+        code.push(0);
+        code.push(adr(COUNT, 12));
+        code.push(add_lsl3(COUNT, COUNT, SCRATCH));
+        code.push(br(COUNT));
+        for &r in &fixed.inputs {
+            code.push(ldur_back(r, LANES));
+            code.push(b(next as i32 - code.len() as i32));
         }
-        for (n, r) in fixed.prev.iter().enumerate() {
-            if let Some(r) = *r {
-                if dom[n] == Dom::S {
-                    code.push(str_off(r, LANES, prev_off + 8 * n));
-                } else {
-                    code.push(umov1(SCRATCH, r));
-                    code.push(str_off(SCRATCH, LANES, prev_off + 8 * n));
-                }
-            }
-        }
-        for (n, r) in fixed.carry.iter().enumerate() {
-            if let Some(r) = r {
-                code.push(str_off(*r, LANES, carry_off + 8 * n));
-            }
-        }
-        if let Some(n) = fixed.flag_carry {
-            code.push(cset_cs(SCRATCH));
-            code.push(str_off(SCRATCH, LANES, carry_off + 8 * n));
-        }
+        code[done_fixup] = tbnz7(SCRATCH, code.len() as i32 - done_fixup as i32);
         for pair in vsaved.chunks(2).rev() {
             code.push(pop_d(pair[0], pair[1]));
         }
@@ -651,7 +656,7 @@ pub(crate) mod arm64 {
 
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
-    use objects::int::fused::{Lanes, MAX_INPUTS, MAX_NODES, MAX_OUTPUTS, Node, Op, Shape, Src, portable};
+    use objects::int::fused::{END, Event, Lanes, MAX_INPUTS, MAX_NODES, MAX_OUTPUTS, Node, Op, Shape, Src, portable};
 
     struct Rng(u64);
 
@@ -697,34 +702,38 @@ mod tests {
     }
 
     /// Generated kernels (general registers only, and with NEON) against the portable
-    /// executor, over random shapes, limb counts and carry/shift states, including outputs
-    /// that overwrite their own inputs.
+    /// executor, over random shapes and segments (inputs of any length switching to their
+    /// padding, segments without limbs), including outputs that overwrite their own inputs.
     #[test]
     fn kernels_match_the_portable_executor() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let mut checked = 0;
         for round in 0..3000 {
             let shape = shape(&mut rng);
+            let inputs = shape.inputs();
             for vector in [false, true] {
                 let Some(words) = super::arm64::kernel(&shape, vector) else { continue };
                 let address = super::publish(&words).expect("code");
                 // SAFETY: a kernel for `shape` was just published there.
                 let kernel = unsafe { core::mem::transmute::<usize, objects::int::fused::Kernel>(address) };
-                let count = 1 + rng.below(37);
-                let data: Vec<Vec<u64>> = (0..MAX_INPUTS)
-                    .map(|_| (0..count).map(|_| rng.next() >> rng.below(2) * rng.below(64)).collect())
-                    .collect();
-                let carry: Vec<u64> = (0..MAX_NODES).map(|_| rng.next() & 1).collect();
-                let prev: Vec<u64> = (0..MAX_NODES).map(|_| rng.next()).collect();
+                let count = rng.below(38);
+                let limb = |rng: &mut Rng| rng.next() >> rng.below(2) * rng.below(64);
+                let data: Vec<Vec<u64>> = (0..MAX_INPUTS).map(|_| (0..count).map(|_| limb(&mut rng)).collect()).collect();
+                let pads: Vec<Vec<u64>> = (0..MAX_INPUTS).map(|_| (0..count).map(|_| limb(&mut rng)).collect()).collect();
+                // Input `k` switches to its padding after `len[k]` limbs (`count`: never).
+                let len: Vec<usize> =
+                    (0..inputs).map(|_| if rng.below(2) == 0 { count } else { rng.below(count + 1) }).collect();
+                let mut order: Vec<usize> = (0..inputs).filter(|&k| len[k] < count).collect();
+                order.sort_by_key(|&k| len[k]);
                 let aliased = round % 3 == 0;
                 let run = |native: bool| {
                     let mut ins = data.clone();
                     let mut outs = vec![vec![0_u64; count]; MAX_OUTPUTS];
+                    let end = Event { limbs: 0, input: END, pad: core::ptr::null() };
                     let mut lanes = Lanes {
                         inputs: [core::ptr::null(); MAX_INPUTS],
                         outputs: [core::ptr::null_mut(); MAX_OUTPUTS],
-                        carry: carry.clone().try_into().unwrap(),
-                        prev: prev.clone().try_into().unwrap(),
+                        events: [end; MAX_INPUTS + 1],
                     };
                     for (k, v) in ins.iter().enumerate() {
                         lanes.inputs[k] = v.as_ptr();
@@ -736,26 +745,28 @@ mod tests {
                         // Output 0 overwrites input 0 in place.
                         lanes.outputs[0] = ins[0].as_mut_ptr();
                     }
-                    // SAFETY: `count` limbs at every pointer.
+                    let mut done = 0;
+                    for (s, &k) in order.iter().enumerate() {
+                        // The padding continues where the input's own limbs end.
+                        let pad = pads[k][len[k]..].as_ptr();
+                        lanes.events[s] = Event { limbs: (len[k] - done) as u64, input: k as u64, pad };
+                        done = len[k];
+                    }
+                    lanes.events[order.len()] = Event { limbs: (count - done) as u64, input: END, pad: core::ptr::null() };
+                    // SAFETY: every input reads `count` limbs (its own, then its padding's) and
+                    // every output writes as many.
                     unsafe {
-                        if native { kernel(&mut lanes, count) } else { portable(&shape, &mut lanes, count) }
+                        if native { kernel(&lanes) } else { portable(&shape, &lanes) }
                     }
                     if aliased {
                         outs[0] = ins[0].clone();
                     }
-                    (outs, lanes.carry, lanes.prev)
+                    outs
                 };
-                let (want, want_carry, want_prev) = run(false);
-                let (got, got_carry, got_prev) = run(true);
+                let want = run(false);
+                let got = run(true);
                 for o in 0..shape.outputs.len() {
-                    assert_eq!(got[o], want[o], "output {o} of {shape:?} (vector {vector}, {count} limbs)");
-                }
-                for (at, node) in shape.nodes.iter().enumerate() {
-                    match node.op {
-                        Op::Add | Op::Sub => assert_eq!(got_carry[at], want_carry[at], "carry {at} of {shape:?}"),
-                        Op::Shl => assert_eq!(got_prev[at], want_prev[at], "prev {at} of {shape:?}"),
-                        _ => {}
-                    }
+                    assert_eq!(got[o], want[o], "output {o} of {shape:?} (vector {vector}, {count} limbs, lengths {len:?})");
                 }
                 checked += 1;
             }
