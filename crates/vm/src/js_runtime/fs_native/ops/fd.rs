@@ -9,7 +9,7 @@ use libc::c_int;
 use libuv_sys2 as uv;
 use objects::{Gc, PyResult, Rt, buffer, list};
 
-use super::{Output, arg, bytes_arg, int32_arg, integer, type_error, uv_call};
+use super::{Output, arg, bytes_arg, int32_arg, integer, type_error, utf8_lossy, uv_call};
 
 pub(in crate::js_runtime::fs_native) struct Operation {
     fd: c_int,
@@ -43,7 +43,25 @@ pub(super) fn parse(rt: &mut Rt, op: &str, fd: c_int, args: &[Value]) -> PyResul
     };
     let kind = match op {
         "fdRead" => Kind::Read { length: length(rt, 2)?, position: int(rt, 3)? },
-        "fdWrite" => Kind::Write { bytes: bytes_arg(rt, at(2))?, position: int(rt, 3)? },
+        "fdWrite" => {
+            // A string is written as UTF-8; a view's optional `offset` and `length` (arguments
+            // 4 and 5) select its bytes.
+            let bytes = if let Some(text) = Gc::<objects::string::Str>::downcast(at(2)) {
+                utf8_lossy(text)
+            } else if at(4).is_undefined() {
+                bytes_arg(rt, at(2))?
+            } else {
+                let offset = usize::try_from(int(rt, 4)?).map_err(|_| type_error(rt, "internal:fs: invalid offset"))?;
+                let count = usize::try_from(int(rt, 5)?).map_err(|_| type_error(rt, "internal:fs: invalid length"))?;
+                buffer::with_contiguous_export(rt, at(2), |rt, span| {
+                    // SAFETY: the export pins the readable span for this closure.
+                    let slice = unsafe { &*span };
+                    let end = offset.checked_add(count).filter(|end| *end <= slice.len());
+                    end.map(|end| slice[offset..end].to_vec()).ok_or_else(|| type_error(rt, "internal:fs: range outside the buffer"))
+                })?
+            };
+            Kind::Write { bytes, position: int(rt, 3)? }
+        }
         "fdWritev" => {
             // Gather directly into one owned buffer during the mandatory VM-to-worker copy.
             // This also keeps writev a single transfer on Windows, including append mode.
@@ -72,7 +90,42 @@ pub(super) fn parse(rt: &mut Rt, op: &str, fd: c_int, args: &[Value]) -> PyResul
     Ok(Operation { fd, kind })
 }
 
+/// One `read(2)` (`pread` at a `position` of at least 0) into `target`, on the calling
+/// thread: the count.
+pub(in crate::js_runtime::fs_native) fn read_now(fd: c_int, target: &mut [u8], position: i64) -> io::Result<usize> {
+    // SAFETY: `target` is writable for the call; the null loop makes the request synchronous.
+    unsafe {
+        let buf = uv::uv_buf_init(target.as_mut_ptr().cast(), target.len().min(u32::MAX as usize) as u32);
+        uv_call(|req| uv::uv_fs_read(ptr::null_mut(), req, fd, &raw const buf, 1, position, None))
+    }
+}
+
+/// One `write(2)` (`pwrite` at a `position` of at least 0) of `data`, on the calling thread:
+/// the count.
+pub(in crate::js_runtime::fs_native) fn write_now(fd: c_int, data: &[u8], position: i64) -> io::Result<usize> {
+    // SAFETY: libuv only reads `data` for the call; the null loop makes it synchronous.
+    unsafe {
+        let buf = uv::uv_buf_init(data.as_ptr().cast_mut().cast(), data.len().min(u32::MAX as usize) as u32);
+        uv_call(|req| uv::uv_fs_write(ptr::null_mut(), req, fd, &raw const buf, 1, position, None))
+    }
+}
+
 impl Operation {
+    /// `fsync(fd)`.
+    pub(super) const fn fsync(fd: c_int) -> Self {
+        Self { fd, kind: Kind::Sync { data_only: false } }
+    }
+
+    /// One read of up to `length` bytes at `position` (-1: the current position), as `fdRead`.
+    pub(super) const fn read(fd: c_int, length: usize, position: i64) -> Self {
+        Self { fd, kind: Kind::Read { length, position } }
+    }
+
+    /// One write of `bytes` at `position` (-1: the current position), as `fdWrite`.
+    pub(super) const fn write(fd: c_int, bytes: Vec<u8>, position: i64) -> Self {
+        Self { fd, kind: Kind::Write { bytes, position } }
+    }
+
     pub(super) fn execute(self) -> io::Result<Output> {
         let fd = self.fd;
         let lp = ptr::null_mut();

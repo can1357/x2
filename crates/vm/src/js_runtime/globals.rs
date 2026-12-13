@@ -36,9 +36,14 @@ use crate::state::VmThread;
 
 /// Interned `stdout`, `stderr` and `write`, in that order.
 static CONSOLE_NAMES: super::StateKey = super::StateKey::new("js.console.names");
+/// Whether the console colors standard output and standard error ([`console_colors`]).
+static CONSOLE_COLORS: [super::StateKey; 2] = [
+    super::StateKey::new("js.console.colors.stdout"),
+    super::StateKey::new("js.console.colors.stderr"),
+];
 
 /// `Object` (the constructor class).
-static JS_OBJECT_CTOR: TypeKey = TypeKey::new("js.Object");
+pub(super) static JS_OBJECT_CTOR: TypeKey = TypeKey::new("js.Object");
 /// `Array` (the constructor class).
 static JS_ARRAY_CTOR: TypeKey = TypeKey::new("js.Array");
 /// `String` (the constructor class).
@@ -525,8 +530,10 @@ fn unshadowed_method(rt: &Rt, target: Value, key: Value) -> Option<Value> {
     }
 }
 
-/// Writes `text` to `sys.<stream>`.
-fn write_stream(rt: &mut Rt, fd: i64, text: impl FnOnce(&mut Rt) -> PyResult<Value>) -> PyResult<()> {
+/// Writes `line` to `sys.<stream>`: straight to the underlying descriptor when
+/// [`crate::program::STDIO_WRITE`] accepts the stream (flushing what the stream holds first),
+/// else through `stream.write`.
+fn write_stream(rt: &mut Rt, fd: i64, line: &str) -> PyResult<()> {
     let sys = super::vm_of(rt).interpreter().sys_module();
     let names = Gc::<Tuple>::exact(state_rt(rt, &CONSOLE_NAMES)).expect("console names installed");
     let key = tuple::item(names, usize::from(fd == STDERR));
@@ -536,6 +543,11 @@ fn write_stream(rt: &mut Rt, fd: i64, text: impl FnOnce(&mut Rt) -> PyResult<Val
     if target.is_none() {
         return Ok(());
     }
+    if let Some(direct) = crate::program::STDIO_WRITE.get()
+        && let Some(written) = direct(rt, target, line.as_bytes())
+    {
+        return written;
+    }
     let write_key = tuple::item(names, 2);
     abi::rooted(rt, 2, |rt, roots| {
         roots.set(0, target);
@@ -544,7 +556,7 @@ fn write_stream(rt: &mut Rt, fd: i64, text: impl FnOnce(&mut Rt) -> PyResult<Val
             None => (attribute::getattr(rt, target, write_key)?, false),
         };
         roots.set(1, write);
-        let text = text(rt)?;
+        let text = if line.is_ascii() { string::from_latin1(rt, line.as_bytes())? } else { new_str(rt, line)? };
         if has_receiver {
             call::call_method_value(rt, write, target, &[text], Value::NONE)?;
         } else {
@@ -554,9 +566,79 @@ fn write_stream(rt: &mut Rt, fd: i64, text: impl FnOnce(&mut Rt) -> PyResult<Val
     })
 }
 
+/// `writeStdio(stream, chunk)` (`internal:modules`): writes the string (as UTF-8, a lone
+/// surrogate as U+FFFD) or the bytes of the `ArrayBufferView` `chunk` straight to the
+/// descriptor under the Python text stream `stream` ([`crate::program::STDIO_WRITE`]) for
+/// `process.stdout.write`/`process.stderr.write`: `true` once written, `false` when `stream`
+/// declines or `chunk` is neither, for the caller to write through `stream`.
+pub(super) fn write_stdio(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (stream, chunk) = (arg(args, 0), arg(args, 1));
+    let Some(direct) = crate::program::STDIO_WRITE.get() else {
+        return Ok(Value::FALSE);
+    };
+    // A copy: writing out what `stream` holds first may run Python, which may collect.
+    let data = if let Some(text) = Gc::<Str>::exact(chunk) {
+        match string::narrow_units(&text).filter(|_| string::is_ascii(text)) {
+            Some(bytes) => bytes.to_vec(),
+            None => rust_text(text).into_bytes(),
+        }
+    } else if let Some((start, length)) = super::buffers::view_bytes(&chunk) {
+        // SAFETY: `view_bytes` gives the live view's window, read before anything runs.
+        unsafe { core::slice::from_raw_parts(start, length) }.to_vec()
+    } else {
+        return Ok(Value::FALSE);
+    };
+    match direct(rt, stream, &data) {
+        Some(written) => written.map(|()| Value::TRUE),
+        None => Ok(Value::FALSE),
+    }
+}
+
 /// The file descriptors of the console's streams, which decide its colors.
 const STDOUT: i64 = 1;
 const STDERR: i64 = 2;
+
+/// Whether the console colors what it writes to `fd` (1 or 2), decided on first need and kept
+/// for the process: Bun's `Output::enable_ansi_colors_*` over `process.env`, `FORCE_COLOR`
+/// (set, and neither `"0"` nor `"false"`) first, then `NO_COLOR`, then whether `fd` is a
+/// terminal.
+fn console_colors(rt: &mut Rt, fd: i64) -> PyResult<bool> {
+    let key = &CONSOLE_COLORS[usize::from(fd == STDERR)];
+    let cached = state_rt(rt, key);
+    if !cached.is_unbound() {
+        return Ok(cached.as_bool());
+    }
+    let globals = super::builtins_dict(super::vm_of(rt))?;
+    let colors = abi::rooted(rt, 1, |rt, roots| {
+        let key = name(rt, "process")?;
+        let process = get_prop(rt, globals, key)?;
+        roots.set(0, process);
+        let key = name(rt, "env")?;
+        let env = get_prop(rt, process, key)?;
+        roots.set(0, env);
+        let flag = |rt: &mut Rt, variable: &'static str| -> PyResult<bool> {
+            let key = name(rt, variable)?;
+            let value = get_prop(rt, env, key)?;
+            Ok(!value.is_undefined()
+                && !Gc::<Str>::exact(value)
+                    .is_some_and(|text| super::str_is(text, "0") || super::str_is(text, "false")))
+        };
+        if flag(rt, "FORCE_COLOR")? {
+            return Ok(true);
+        }
+        if flag(rt, "NO_COLOR")? {
+            return Ok(false);
+        }
+        use std::io::IsTerminal as _;
+        Ok(if fd == STDERR {
+            std::io::stderr().is_terminal()
+        } else {
+            std::io::stdout().is_terminal()
+        })
+    })?;
+    super::vm_of(rt).set_state(key, Value::from_bool(colors));
+    Ok(colors)
+}
 
 /// Calls the `internal:bun/inspect` export `export` (Bun's console formatter) and returns
 /// the text it formats.
@@ -568,50 +650,243 @@ fn console_formatter(rt: &mut Rt, export: &'static str, args: &[Value]) -> PyRes
     Ok(Gc::<Str>::exact(text).map_or_else(String::new, rust_text))
 }
 
-/// The console line of `args` when each prints as its `ToString` (strings, numbers, booleans,
-/// `null`, `undefined`) and no string is a format string, including its final newline.
-/// `None` otherwise, when Bun's formatter is needed.
-fn plain_line(rt: &mut Rt, args: &[Value]) -> PyResult<Option<String>> {
-    if let [value] = args
-        && let Some(text) = Gc::<Str>::exact(*value)
+/// Appends the text of an exact string; `None` for a lone surrogate, which Rust text cannot
+/// hold (Bun's formatter writes it).
+fn push_text(line: &mut String, text: Gc<Str>) -> Option<()> {
+    if string::is_ascii(text)
+        && let Some(units) = string::narrow_units(&text)
     {
-        let text = super::borrowed_rust_text(&text);
-        let mut line = String::with_capacity(text.len() + 1);
-        line.push_str(&text);
-        line.push('\n');
-        return Ok(Some(line));
+        // SAFETY: the immutable string has the ASCII flag set.
+        line.push_str(unsafe { core::str::from_utf8_unchecked(units) });
+        return Some(());
     }
-    let mut line = String::new();
-    for (index, &value) in args.iter().enumerate() {
-        if index > 0 {
-            line.push(' ');
+    line.reserve(string::len(text));
+    for point in string::code_points(text) {
+        line.push(char::from_u32(point)?);
+    }
+    Some(())
+}
+
+/// Whether `value` prints at the top level of the console as [`push_console_value`] spells
+/// it: a number, a boolean, `null` or `undefined`.
+fn is_console_primitive(value: Value) -> bool {
+    value.is_int() || value.is_float() || value.is_bool() || value.is_none() || value.is_undefined()
+}
+
+/// Appends what Bun's formatter prints for a [`is_console_primitive`] value without colors
+/// (`-0` keeps its sign).
+fn push_console_value(line: &mut String, value: Value) {
+    if value.is_float() && value.as_f64() == 0.0 && value.as_f64().is_sign_negative() {
+        line.push_str("-0");
+    } else {
+        push_to_string(line, value);
+    }
+}
+
+/// Appends `ToString(value)` of a [`is_console_primitive`] value.
+fn push_to_string(line: &mut String, value: Value) {
+    if value.is_int() {
+        let _ = write!(line, "{}", value.as_int());
+    } else if value.is_float() {
+        line.push_str(super::ops_helpers::number_text(value.as_f64(), &mut [0; 64]));
+    } else if value.is_bool() {
+        line.push_str(if value.as_bool() { "true" } else { "false" });
+    } else if value.is_none() {
+        line.push_str("null");
+    } else {
+        line.push_str("undefined");
+    }
+}
+
+/// `Number(value)` of a [`is_console_primitive`] value (`%d`, `%i`, `%f`); `None` for any
+/// other value, whose conversion may run code or throw.
+fn console_number(value: Value) -> Option<f64> {
+    if value.is_int() {
+        Some(value.as_int() as f64)
+    } else if value.is_float() {
+        Some(value.as_f64())
+    } else if value.is_bool() {
+        Some(f64::from(u8::from(value.as_bool())))
+    } else if value.is_none() {
+        Some(0.0)
+    } else if value.is_undefined() {
+        Some(f64::NAN)
+    } else {
+        None
+    }
+}
+
+/// Appends `String(Number.parseInt(String(number), 10))`: the integer prefix of the number's
+/// text (`NaN` without one; a zero prefix is `0`, its sign dropped).
+fn push_integer_prefix(line: &mut String, number: f64) {
+    let mut storage = [0; 64];
+    let text = super::ops_helpers::number_text(number, &mut storage);
+    let (negative, rest) = text.strip_prefix('-').map_or((false, text), |rest| (true, rest));
+    let digits = &rest[..rest.bytes().take_while(u8::is_ascii_digit).count()];
+    if digits.is_empty() {
+        line.push_str("NaN");
+    } else if digits.bytes().all(|digit| digit == b'0') {
+        line.push('0');
+    } else {
+        if negative {
+            line.push('-');
         }
-        if let Some(text) = Gc::<Str>::exact(value) {
-            let text = rust_text(text);
-            if index + 1 < args.len() && text.contains('%') {
-                return Ok(None);
-            }
-            line.push_str(&text);
-        } else if value.is_float() && value.as_f64() == 0.0 && value.as_f64().is_sign_negative() {
-            line.push_str("-0");
-        } else if value.is_int() || value.is_float() || value.is_bool() || value.is_none() || value.is_undefined() {
-            line.push_str(&to_text(rt, value)?);
-        } else {
+        line.push_str(digits);
+    }
+}
+
+/// Appends `JSON.stringify(value) ?? ""` of a [`is_console_primitive`] value.
+fn push_json(line: &mut String, value: Value) {
+    if value.is_undefined() {
+        return;
+    }
+    if value.is_float() && !value.as_f64().is_finite() {
+        line.push_str("null");
+    } else {
+        push_to_string(line, value);
+    }
+}
+
+/// Whether the console prints non-string values to `fd` without colors, deciding it once
+/// per call ([`console_colors`]).
+fn uncolored(rt: &mut Rt, fd: i64, colors: &mut Option<bool>) -> PyResult<bool> {
+    if colors.is_none() {
+        *colors = Some(console_colors(rt, fd)?);
+    }
+    Ok(*colors == Some(false))
+}
+
+/// Bun's `printf` substitution of the format string `format` from `args[start..]` (as
+/// `internal:bun/inspect`'s `substitute` does it), appended to `line`: the index of the first
+/// argument left, or `None` when a directive meets an argument only the formatter prints.
+fn substitute(
+    rt: &mut Rt,
+    fd: i64,
+    colors: &mut Option<bool>,
+    line: &mut String,
+    format: Gc<Str>,
+    args: &[Value],
+    start: usize,
+) -> PyResult<Option<usize>> {
+    let mut storage = String::new();
+    let text: &str = if string::is_ascii(format)
+        && let Some(units) = string::narrow_units(&format)
+    {
+        // SAFETY: the immutable string has the ASCII flag set.
+        unsafe { core::str::from_utf8_unchecked(units) }
+    } else {
+        if push_text(&mut storage, format).is_none() {
             return Ok(None);
         }
+        &storage
+    };
+    let mut next = start;
+    let mut at = 0;
+    while at < text.len() {
+        let percent = if next < args.len() { text[at..].find('%').map(|offset| at + offset) } else { None };
+        let Some(percent) = percent.filter(|&percent| percent != text.len() - 1) else {
+            line.push_str(&text[at..]);
+            break;
+        };
+        line.push_str(&text[at..percent]);
+        let spec = text[percent + 1..].chars().next().expect("a character follows the '%'");
+        match spec {
+            's' | 'd' | 'i' | 'f' | 'o' | 'O' | 'j' => {
+                let value = args[next];
+                next += 1;
+                if spec == 's' && let Some(text) = Gc::<Str>::exact(value) {
+                    if push_text(line, text).is_none() {
+                        return Ok(None);
+                    }
+                } else if !is_console_primitive(value) {
+                    return Ok(None);
+                } else {
+                    match spec {
+                        's' => push_to_string(line, value),
+                        'd' | 'i' => push_integer_prefix(line, console_number(value).expect("a primitive")),
+                        'f' => line.push_str(super::ops_helpers::number_text(
+                            console_number(value).expect("a primitive"),
+                            &mut [0; 64],
+                        )),
+                        'j' => push_json(line, value),
+                        _ => {
+                            if !uncolored(rt, fd, colors)? {
+                                return Ok(None);
+                            }
+                            push_console_value(line, value);
+                        }
+                    }
+                }
+            }
+            'c' => next += 1,
+            '%' => line.push('%'),
+            other => {
+                line.push('%');
+                line.push(other);
+            }
+        }
+        at = percent + 1 + spec.len_utf8();
     }
-    line.push('\n');
+    Ok(Some(next))
+}
+
+/// Whether `text` holds a `%`.
+fn has_percent(text: Gc<Str>) -> bool {
+    match string::narrow_units(&text) {
+        Some(units) => units.contains(&b'%'),
+        None => string::code_points(text).any(|point| point == u32::from(b'%')),
+    }
+}
+
+/// The line `console.log(...args)` writes to `fd` (without its newline) when every argument
+/// is a string, number, boolean, `null`, `undefined`, or plain uncolored object/array, as Bun's
+/// formatter (`formatLog`) prints it. `None` when the TS formatter must print the line.
+fn native_line(rt: &mut Rt, args: &[Value], fd: i64) -> PyResult<Option<String>> {
+    let mut colors = None;
+    let mut line = String::new();
+    let mut index = 0;
+    while index < args.len() {
+        if index != 0 {
+            line.push(' ');
+        }
+        let value = args[index];
+        if let Some(text) = Gc::<Str>::exact(value) {
+            if index + 1 < args.len() && has_percent(text) {
+                match substitute(rt, fd, &mut colors, &mut line, text, args, index + 1)? {
+                    Some(next) => index = next,
+                    None => return Ok(None),
+                }
+            } else {
+                if push_text(&mut line, text).is_none() {
+                    return Ok(None);
+                }
+                index += 1;
+            }
+            continue;
+        }
+        if !uncolored(rt, fd, &mut colors)? {
+            return Ok(None);
+        }
+        if is_console_primitive(value) {
+            push_console_value(&mut line, value);
+        } else if !super::node::util::format_bun_plain(rt, &mut line, value)? {
+            return Ok(None);
+        }
+        index += 1;
+    }
     Ok(Some(line))
 }
 
-/// The line `console.log(...args)` writes to `fd`, with its newline: [`plain_line`], else
+/// The line `console.log(...args)` writes to `fd`, with its newline: [`native_line`], else
 /// Bun's formatter (`formatLog`).
 fn format_line(rt: &mut Rt, args: &[Value], fd: i64) -> PyResult<String> {
-    if let Some(line) = plain_line(rt, args)? {
+    if let Some(mut line) = native_line(rt, args, fd)? {
+        line.push('\n');
         return Ok(line);
     }
+    let colors = Value::from_bool(console_colors(rt, fd)?);
     let values = list::from_slice(rt, args)?;
-    let mut line = console_formatter(rt, "formatLog", &[values, int_value(fd)])?;
+    let mut line = console_formatter(rt, "formatLog", &[values, colors])?;
     line.push('\n');
     Ok(line)
 }
@@ -622,15 +897,14 @@ fn console_print(rt: &mut Rt, args: &[Value], fd: i64) -> PyResult<Value> {
         && string::is_ascii(text)
         && let Some(bytes) = string::narrow_units(&text)
     {
-        write_stream(rt, fd, |rt| {
-            string::from_ascii_fn(rt, bytes.len() + 1, |out| {
-                out[..bytes.len()].copy_from_slice(bytes);
-                out[bytes.len()] = b'\n';
-            })
-        })?;
+        let mut line = String::with_capacity(bytes.len() + 1);
+        // SAFETY: the bytes of an ASCII string are UTF-8.
+        line.push_str(unsafe { core::str::from_utf8_unchecked(bytes) });
+        line.push('\n');
+        write_stream(rt, fd, &line)?;
     } else {
         let line = format_line(rt, args, fd)?;
-        write_stream(rt, fd, |rt| new_str(rt, &line))?;
+        write_stream(rt, fd, &line)?;
     }
     Ok(Value::UNDEFINED)
 }
@@ -655,22 +929,24 @@ fn console_assert(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     } else {
         line.push('\n');
     }
-    write_stream(rt, STDERR, |rt| new_str(rt, &line))?;
+    write_stream(rt, STDERR, &line)?;
     Ok(Value::UNDEFINED)
 }
 
 /// `console.dir(value, options)`: the value at `options.depth`.
 fn console_dir(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let mut line = console_formatter(rt, "formatDir", &[arg(args, 0), arg(args, 1), int_value(STDOUT)])?;
+    let colors = Value::from_bool(console_colors(rt, STDOUT)?);
+    let mut line = console_formatter(rt, "formatDir", &[arg(args, 0), arg(args, 1), colors])?;
     line.push('\n');
-    write_stream(rt, STDOUT, |rt| new_str(rt, &line))?;
+    write_stream(rt, STDOUT, &line)?;
     Ok(Value::UNDEFINED)
 }
 
 /// `console.table(data, properties)`.
 fn console_table(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let text = console_formatter(rt, "consoleTable", &[arg(args, 0), arg(args, 1), int_value(STDOUT)])?;
-    write_stream(rt, STDOUT, |rt| new_str(rt, &text))?;
+    let colors = Value::from_bool(console_colors(rt, STDOUT)?);
+    let text = console_formatter(rt, "consoleTable", &[arg(args, 0), arg(args, 1), colors])?;
+    write_stream(rt, STDOUT, &text)?;
     Ok(Value::UNDEFINED)
 }
 

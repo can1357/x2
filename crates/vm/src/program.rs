@@ -3172,6 +3172,17 @@ pub static LINE_EDITOR: std::sync::OnceLock<LineEditor> = std::sync::OnceLock::n
 /// `ctypes`, Node-API addons, `bun:ffi`).
 pub static CTYPE_LOCALE: std::sync::OnceLock<fn(&mut VmThread)> = std::sync::OnceLock::new();
 
+/// Writes UTF-8 bytes straight to the descriptor under a Python text stream (`sys.stdout` or
+/// `sys.stderr`), after whatever the stream holds, so JavaScript's console and
+/// `process.stdout`/`process.stderr` reach the descriptor before they return, as Node's do,
+/// in one `write(2)` per call. `None` declines a stream it cannot bypass (a replaced or
+/// subclassed stream, another encoding, newline translation), which the caller then writes
+/// through. The builtins crate, which owns `_io`, installs it.
+pub type StdioWrite = fn(&mut objects::Rt, abi::Value, &[u8]) -> Option<objects::PyResult<()>>;
+
+/// The installed [`StdioWrite`].
+pub static STDIO_WRITE: std::sync::OnceLock<StdioWrite> = std::sync::OnceLock::new();
+
 /// Sets `LC_CTYPE` from the environment for `vm`'s interpreter unless that was done
 /// ([`CTYPE_LOCALE`]).
 pub fn ensure_ctype_locale(vm: &mut VmThread) {

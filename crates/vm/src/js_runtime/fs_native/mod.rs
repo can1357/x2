@@ -9,6 +9,8 @@ mod ops;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten"))]
 pub(super) use ops::Descriptor;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+pub(in crate::js_runtime) use ops::Stat;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
 mod watch;
 
 use abi::Value;
@@ -31,11 +33,9 @@ static MODULE: StateKey = StateKey::new("js.library.fs");
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
 static METHODS: &[MethodDef] = &[
     MethodDef::method("submit", NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: submit }),
+    MethodDef::method("runSync", NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: run_sync }),
     MethodDef::method("readdirSync", NativeFn::Positional { min: 1, max: 1, f: readdir_sync }),
-    MethodDef::method("realpathSync", NativeFn::Positional { min: 1, max: 1, f: realpath_sync }),
-    MethodDef::method("statSync", NativeFn::Positional { min: 2, max: 2, f: stat_sync }),
     MethodDef::method("fileFd", NativeFn::Positional { min: 1, max: 1, f: handle::fd }),
-    MethodDef::method("closeFileSync", NativeFn::Positional { min: 1, max: 1, f: handle::close_sync }),
     MethodDef::method("startWatch", NativeFn::Positional { min: 4, max: 4, f: watch::start }),
     MethodDef::method("stopWatch", NativeFn::Positional { min: 1, max: 1, f: watch::stop }),
 ];
@@ -65,20 +65,115 @@ fn readdir_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     ops::materialize(rt, out)
 }
 
+/// `runSync(op, ...args)`: `submit`'s operation performed now, on the calling thread. Its
+/// value, or the `OSError` (the errno's subclass) `submit`'s promise would reject with.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
-fn realpath_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let path = ops::path_arg(rt, args[0])?;
-    let out = ops::Request::Realpath(path).execute().map_err(|e| ops::failure(rt, e))?;
+fn run_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (request, lease) = ops::parse(rt, args)?;
+    let result = request.execute();
+    drop(lease);
+    let out = result.map_err(|e| ops::failure(rt, e))?;
     ops::materialize(rt, out)
 }
 
-/// Synchronous `stat`/`lstat`/`fstat`; the target is a path, or a descriptor when an integer.
+/// `runSync`'s operation for natives that build Node's error themselves: the value, or the
+/// failed system call's error.
+///
+/// # Errors
+/// Argument conversion (an unknown operation, a wrong type, a path with a NUL).
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
-fn stat_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let target = ops::stat_target(rt, args[0])?;
-    let follow = ops::bool_arg(rt, args[1], "follow")?;
-    let out = ops::Request::Stat { target, follow }.execute().map_err(|e| ops::failure(rt, e))?;
-    ops::materialize(rt, out)
+pub(in crate::js_runtime) fn perform(rt: &mut Rt, args: &[Value]) -> PyResult<std::io::Result<Value>> {
+    let (request, lease) = ops::parse(rt, args)?;
+    let result = request.execute();
+    drop(lease);
+    match result {
+        Ok(out) => ops::materialize(rt, out).map(Ok),
+        Err(error) => Ok(Err(error)),
+    }
+}
+
+/// What [`stat_now`] inspects.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+pub(in crate::js_runtime) enum StatOf {
+    /// A path string (encoded as `posix` encodes paths) or Python bytes: `stat`, or `lstat`
+    /// when `follow` is false.
+    Path { path: Value, follow: bool },
+    /// A descriptor: `fstat`.
+    Fd(libc::c_int),
+}
+
+/// `stat`, `lstat` or `fstat`, performed now: the fields, or the system error.
+///
+/// # Errors
+/// Path conversion: an embedded NUL (`ValueError`), unencodable text, a value that is not a
+/// path.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+pub(in crate::js_runtime) fn stat_now(rt: &mut Rt, of: StatOf) -> PyResult<std::io::Result<Stat>> {
+    #[cfg(unix)]
+    if let StatOf::Path { path, follow } = of
+        && let Some(result) = ops::stat_ascii_now(path, follow)
+    {
+        return Ok(result);
+    }
+    let request = match of {
+        StatOf::Path { path, follow } => ops::Request::Stat { target: ops::StatTarget::Path(ops::path_arg(rt, path)?), follow },
+        StatOf::Fd(fd) => ops::Request::Stat { target: ops::StatTarget::Fd(fd), follow: true },
+    };
+    Ok(request.execute().map(|out| match out {
+        ops::Output::Stat(st) => st,
+        _ => unreachable!("a stat request yields its fields"),
+    }))
+}
+
+/// Whether `access(path, F_OK)` succeeds, as Node's `fs.existsSync` asks; a path that cannot
+/// be converted (an embedded NUL, unencodable text) does not exist.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+pub(in crate::js_runtime) fn exists_now(rt: &mut Rt, path: Value) -> bool {
+    #[cfg(unix)]
+    if let Some(exists) = ops::exists_ascii_now(path) {
+        return exists;
+    }
+    let Ok(path) = ops::path_arg(rt, path) else {
+        rt.clear_exception();
+        return false;
+    };
+    ops::Request::Access { path, mode: 0 }.execute().is_ok()
+}
+
+/// One read into `target` at `position` (-1: the current position) on the calling thread, as
+/// `fs.readSync` makes it: the count.
+///
+/// # Errors
+/// The system call's error.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+pub(in crate::js_runtime) fn read_now(fd: libc::c_int, target: &mut [u8], position: i64) -> std::io::Result<usize> {
+    ops::read_now(fd, target, position)
+}
+
+/// One write of `data` at `position` (-1: the current position) on the calling thread, as
+/// `fs.writeSync` makes it: the count.
+///
+/// # Errors
+/// The system call's error.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+pub(in crate::js_runtime) fn write_now(fd: libc::c_int, data: &[u8], position: i64) -> std::io::Result<usize> {
+    ops::write_now(fd, data, position)
+}
+
+/// A file name's bytes as text, decoded as `posix` decodes the names it returns.
+///
+/// # Errors
+/// Allocation failures.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+pub(in crate::js_runtime) fn path_text(rt: &mut Rt, name: &[u8]) -> PyResult<Value> {
+    ops::decode_path(rt, name)
+}
+
+/// The `OSError` (the errno's subclass) `posix` raises for `error`, as a value.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+pub(in crate::js_runtime) fn os_error(rt: &mut Rt, error: std::io::Error) -> Value {
+    let _raised = ops::failure(rt, error);
+    rt.take_exception()
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
@@ -143,12 +238,123 @@ pub fn enqueue_blocking<T: Send + 'static>(
 }
 
 fn enqueue(rt: &mut Rt, request: Job, subscription: Option<watch::Subscription>) -> PyResult<Value> {
+    let promise = super::promise::new_promise(vm_of(rt))?;
+    enqueue_settled(rt, request, subscription, Settle::Promise(promise))?;
+    Ok(promise)
+}
+
+/// How a Node-style submission ([`submit_node`]) finishes: the syscall and paths its error
+/// names, and what its result becomes. The values are traced while the request is pending.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+pub(in crate::js_runtime) struct NodeFinish {
+    /// The syscall `uvException` names.
+    pub(in crate::js_runtime) syscall: &'static str,
+    /// The path the error names, or `undefined`.
+    pub(in crate::js_runtime) path: Value,
+    /// The destination the error names, or `undefined`.
+    pub(in crate::js_runtime) dest: Value,
+    /// What the result becomes.
+    pub(in crate::js_runtime) shape: crate::js_runtime::node::fs::Shape,
+    /// The `FileHandle` whose reference the request holds (Node's `fsCall`), released as it
+    /// settles; `undefined` for none.
+    pub(in crate::js_runtime) handle: Value,
+}
+
+/// What a pending request settles.
+enum Settle {
+    /// A promise, fulfilled with the result or rejected with the `OSError`.
+    Promise(Value),
+    /// Node's form ([`submit_node`]): a promise, or a callback called from a later tick with
+    /// `(error)` or `(null, result)`.
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+    Node { target: Value, callback: bool, finish: NodeFinish },
+}
+
+impl Settle {
+    /// The values the request keeps alive.
+    fn values(&self) -> [Value; 6] {
+        match self {
+            Self::Promise(promise) => [*promise, Value::UNDEFINED, Value::UNDEFINED, Value::UNDEFINED, Value::UNDEFINED, Value::UNDEFINED],
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+            Self::Node { target, finish, .. } => {
+                let [shape, more] = finish.shape.values();
+                [*target, finish.path, finish.dest, finish.handle, shape, more]
+            }
+        }
+    }
+}
+
+/// Submits the `internal:fs` operation in `args` (`args[0]` is its name) the way Node's
+/// callback and promise functions run it: a failure becomes Node's error for
+/// `finish.syscall` (`uvException`), a success the value `finish.shape` makes. With a
+/// `callback` (a function), it is called from a later tick and the result is `undefined`;
+/// otherwise the result is a promise.
+///
+/// # Errors
+/// Argument conversion; failure to allocate the promise or submit the job.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+pub(in crate::js_runtime) fn submit_node(rt: &mut Rt, args: &[Value], finish: NodeFinish, callback: Value) -> PyResult<Value> {
+    abi::rooted(rt, 8, |rt, roots| {
+        let [shape, more] = finish.shape.values();
+        for (index, value) in [finish.path, finish.dest, finish.handle, shape, more, callback].into_iter().enumerate() {
+            roots.set(index, value);
+        }
+        let (request, lease) = ops::parse(rt, args)?;
+        let job = Job::File(request, lease);
+        if !callback.is_undefined() {
+            enqueue_settled(rt, job, None, Settle::Node { target: callback, callback: true, finish })?;
+            return Ok(Value::UNDEFINED);
+        }
+        let promise = super::promise::new_promise(vm_of(rt))?;
+        roots.set(6, promise);
+        enqueue_settled(rt, job, None, Settle::Node { target: promise, callback: false, finish })?;
+        Ok(promise)
+    })
+}
+
+/// [`submit_node`]'s operation performed now, on the calling thread: the value `finish.shape`
+/// makes of its result, or Node's error for `finish.syscall`, thrown.
+///
+/// # Errors
+/// Argument conversion; Node's error for the failed call; what shaping the result throws.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+pub(in crate::js_runtime) fn perform_node(rt: &mut Rt, args: &[Value], finish: &NodeFinish) -> PyResult<Value> {
+    let (request, lease) = ops::parse(rt, args)?;
+    let result = request.execute();
+    drop(lease);
+    match result {
+        Ok(output) => shape_output(rt, output, finish),
+        Err(error) => crate::js_runtime::node::fs::settle_error(rt, error, finish),
+    }
+}
+
+/// The value a finished Node-style request settles with: shapes that consume the raw output
+/// (bytes to copy into a caller's view or to wrap as a `Buffer`, directory entries) take it
+/// as it is; the others shape its materialized value ([`ops::materialize`]).
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+fn shape_output(rt: &mut Rt, output: ops::Output, finish: &NodeFinish) -> PyResult<Value> {
+    use crate::js_runtime::node::fs::{self as node_fs, Shape};
+    match (&finish.shape, output) {
+        (Shape::Contents(encoding), ops::Output::Bytes(data) | ops::Output::Chunk(data)) => node_fs::contents(rt, data, *encoding),
+        (Shape::ReadInto { buffer, offset }, ops::Output::Chunk(data)) => node_fs::read_into(rt, &data, *buffer, *offset),
+        (Shape::ReadVector { buffers, views }, ops::Output::Chunk(data)) => node_fs::read_vector(rt, &data, *buffers, *views),
+        (Shape::Entries { .. }, ops::Output::Entries(entries)) => node_fs::entries(rt, vec![(Vec::new(), entries)], finish),
+        (Shape::Entries { .. }, ops::Output::Tree(tree)) => node_fs::entries(rt, tree, finish),
+        (_, ops::Output::IsDirectory) => Err(node_fs::is_directory_error(rt, finish.path)),
+        (_, output) => {
+            let value = ops::materialize(rt, output)?;
+            node_fs::shape_result(rt, value, finish)
+        }
+    }
+}
+
+fn enqueue_settled(rt: &mut Rt, request: Job, subscription: Option<watch::Subscription>, settle: Settle) -> PyResult<()> {
     let vm = vm_of(rt);
     let (event_loop, waker) = (super::host::io_loop(vm)?, super::host::waker(vm)?);
     let host = super::host::host_value(vm)?;
-    let promise = super::promise::new_promise(vm)?;
-    abi::rooted(vm, 1, |vm, roots| {
-        roots.set(0, promise);
+    let held = settle.values();
+    abi::rooted(vm, held.len(), |vm, roots| {
+        roots.copy_from_slice(0, &held);
         let queue = super::host::fs_completions(&host);
         if queue.borrow().is_none() {
             *queue.borrow_mut() = Some(CompletionSource::new(waker));
@@ -158,7 +364,7 @@ fn enqueue(rt: &mut Rt, request: Job, subscription: Option<watch::Subscription>)
             let source = queue.as_mut().expect("filesystem source");
             source.next = source.next.checked_add(1).expect("filesystem request ids");
             let id = source.next;
-            source.pending.insert(id, promise);
+            source.pending.insert(id, settle);
             if let Some(subscription) = subscription {
                 source.add_watch(id, subscription);
             }
@@ -176,14 +382,14 @@ fn enqueue(rt: &mut Rt, request: Job, subscription: Option<watch::Subscription>)
             queue.borrow_mut().as_mut().expect("filesystem source").discard(id);
             return Err(ops::failure(&mut vm.rt, completion_error(error)));
         }
-        Ok(promise)
+        Ok(())
     })
 }
 
 use std::convert::identity as completion_error;
 
 use completion::{FinishedWork, Work, execute_work, post_work};
-pub(super) use completion::{drain, has_pending, is_referenced};
+pub(super) use completion::{drain, has_pending, has_ready, has_requests, is_referenced};
 
 mod completion {
     use std::collections::{HashMap, VecDeque};
@@ -197,7 +403,7 @@ mod completion {
     use crate::VmThread;
 
     use super::ops::{self, Output};
-    use super::{BlockingWork, Job, watch};
+    use super::{BlockingWork, Job, Settle, watch};
     use crate::js_runtime::event_loop::Waker;
     use crate::js_runtime::{host, promise};
 
@@ -255,7 +461,7 @@ mod completion {
     /// Owner-loop state holding promises separately from their Send-only requests.
     pub(in crate::js_runtime) struct CompletionSource {
         pub(super) sender: Arc<Sender>,
-        pub(super) pending: HashMap<u64, Value>,
+        pub(super) pending: HashMap<u64, Settle>,
         pub(super) watches: HashMap<u64, watch::Subscription>,
         referenced_watches: usize,
         pub(super) next: u64,
@@ -304,8 +510,10 @@ mod completion {
                 tracer.value(subscription.callback);
                 tracer.value(subscription.frame);
             }
-            for &promise in self.pending.values() {
-                tracer.value(promise);
+            for settle in self.pending.values() {
+                for value in settle.values() {
+                    tracer.value(value);
+                }
             }
         }
     }
@@ -359,17 +567,28 @@ mod completion {
         FinishedWork { completion: Completed::Work(id, result), sender }
     }
 
+    /// Queues a finished request's result, on the owner thread, in the libuv turn of
+    /// `run_io`, whose checkpoint drains it: no wake-up is needed.
     pub(super) fn post_work(work: FinishedWork) {
-        {
-            let mut ready = work.sender.ready.lock().expect("filesystem completion mutex");
-            if work.sender.abandoned.load(Ordering::Acquire) {
-                // Work may own a watcher whose Drop joins its notification thread.
-                drop(ready);
-                return;
-            }
-            ready.push_back(work.completion);
+        let mut ready = work.sender.ready.lock().expect("filesystem completion mutex");
+        if work.sender.abandoned.load(Ordering::Acquire) {
+            // Work may own a watcher whose Drop joins its notification thread.
+            drop(ready);
+            return;
         }
-        work.sender.notify();
+        ready.push_back(work.completion);
+    }
+
+    /// Whether results wait for the next [`drain`]: the host must not block before it.
+    pub(in crate::js_runtime) fn has_ready(host_value: &Value) -> bool {
+        host::fs_completions(host_value).borrow().as_ref().is_some_and(|source| {
+            !source.sender.ready.lock().expect("filesystem completion mutex").is_empty()
+        })
+    }
+
+    /// Whether the host has requests on the pool, as opposed to watches only.
+    pub(in crate::js_runtime) fn has_requests(host_value: &Value) -> bool {
+        host::fs_completions(host_value).borrow().as_ref().is_some_and(|source| !source.pending.is_empty())
     }
 
     /// Whether the host must wait for filesystem results.
@@ -423,10 +642,36 @@ mod completion {
                     continue;
                 }
             };
-            abi::rooted(vm, 1, |vm, roots| {
-                let promise = queue.borrow_mut().as_mut().expect("filesystem source").pending.remove(&id)
-                    .expect("completion for a live filesystem request");
-                roots.set(0, promise);
+            let settle = queue.borrow_mut().as_mut().expect("filesystem source").pending.remove(&id)
+                .expect("completion for a live filesystem request");
+            let held = settle.values();
+            abi::rooted(vm, held.len(), |vm, roots| {
+                roots.copy_from_slice(0, &held);
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+                if let Settle::Node { target, callback, finish } = settle {
+                    let result = match result {
+                        Ok(ResultValue::File(output)) => super::shape_output(&mut vm.rt, output, &finish),
+                        Err(error) => crate::js_runtime::node::fs::settle_error(&mut vm.rt, error, &finish),
+                        Ok(_) => unreachable!("Node-style requests are file jobs"),
+                    };
+                    let result = match result {
+                        Ok(value) => Ok(value),
+                        Err(_) => Err(crate::js_runtime::node::caught(&mut vm.rt)?),
+                    };
+                    if finish.handle.is_undefined() {
+                        return settle_node(vm, target, callback, result);
+                    }
+                    // Node's `fsCall` releases its reference in `finally`, before the caller
+                    // sees the outcome.
+                    return abi::rooted(vm, 1, |vm, kept| {
+                        kept.set(0, result.unwrap_or_else(|error| error));
+                        crate::js_runtime::node::fs::release_handle(&mut vm.rt, finish.handle)?;
+                        settle_node(vm, target, callback, result)
+                    });
+                }
+                let Settle::Promise(promise) = settle else {
+                    unreachable!("Node-style requests settle above");
+                };
                 let result = match result {
                     Ok(ResultValue::File(output)) => ops::materialize(&mut vm.rt, output),
                     Ok(ResultValue::Blocking(work)) => work.finish(&mut vm.rt),
@@ -460,12 +705,38 @@ mod completion {
                 }
             })?;
         }
+        // Results beyond the batch wait for another turn, which a loop that sleeps on its
+        // descriptor (asyncio's) only takes when woken.
         let source = queue.borrow();
         let source = source.as_ref().expect("filesystem source");
         if !source.sender.ready.lock().expect("filesystem completion mutex").is_empty() {
             source.sender.notify();
         }
         Ok(())
+    }
+
+    /// Settles a Node-style request with its value (`Ok`) or the error it throws (`Err`):
+    /// fulfills or rejects its promise, or calls its callback from a later tick with
+    /// `(error)`, `(null)` for `undefined`, or `(null, result)`.
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+    fn settle_node(vm: &mut VmThread, target: Value, callback: bool, result: Result<Value, Value>) -> PyResult<()> {
+        abi::rooted(vm, 1, |vm, roots| {
+            match result {
+                Ok(value) if callback && value.is_undefined() => {
+                    crate::js_runtime::node::next_tick(&mut vm.rt, target, &[Value::NONE])
+                }
+                Ok(value) if callback => {
+                    roots.set(0, value);
+                    crate::js_runtime::node::next_tick(&mut vm.rt, target, &[Value::NONE, roots[0]])
+                }
+                Ok(value) => promise::fulfill(vm, target, value),
+                Err(error) if callback => {
+                    roots.set(0, error);
+                    crate::js_runtime::node::next_tick(&mut vm.rt, target, &[roots[0]])
+                }
+                Err(error) => promise::reject(vm, target, error),
+            }
+        })
     }
 }
 

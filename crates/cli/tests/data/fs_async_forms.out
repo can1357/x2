@@ -1,0 +1,56 @@
+cb stat [true,false,"number",true]
+cb stat bigint "bigint"
+cb stat missing throws Error ENOENT stat -2 ENOENT: no such file or directory, stat 'nope' nope 
+cb stat quiet undefined
+cb stat no callback sync throws TypeError ERR_INVALID_ARG_TYPE 
+cb lstat [true,false,"number",true]
+p stat [true,false,"number",true]
+p stat missing throws Error ENOENT stat -2 ENOENT: no such file or directory, stat 'nope' nope 
+p stat bad path throws TypeError ERR_INVALID_ARG_TYPE 
+p lstat [true,false,"number",true]
+cb fstat [true,false,"number",true]
+cb fstat bad sync throws RangeError ERR_OUT_OF_RANGE 
+cb access undefined
+cb access missing throws Error ENOENT access -2 ENOENT: no such file or directory, access 'nope' nope 
+p access undefined
+p access bad mode throws RangeError ERR_OUT_OF_RANGE 
+cb open/close "number"
+cb open missing throws Error ENOENT open -2 ENOENT: no such file or directory, open 'nope' nope 
+cb open flags sync throws TypeError ERR_INVALID_ARG_VALUE 
+cb close bad throws Error EBADF close -9 EBADF: bad file descriptor, close  
+cb mkdir undefined
+cb mkdir again throws Error EEXIST mkdir -17 EEXIST: file already exists, mkdir 'm' m 
+cb mkdir recursive "r"
+cb mkdir recursive exists undefined
+p mkdir recursive "p"
+p mkdir over file throws Error ENOTDIR mkdir -20 ENOTDIR: not a directory, mkdir 'a.txt/x' a.txt/x 
+cb mkdtemp true
+p mkdtemp missing throws Error ENOENT mkdtemp
+cb realpath "<dir>/r/s"
+cb realpath native "<dir>/r/real"
+p realpath "<dir>/r/real"
+cb realpath missing throws Error ENOENT lstat -2 ENOENT: no such file or directory, lstat '<dir>/nope' <dir>/nope 
+cb readlink "<dir>/r/real"
+p readlink buffer Buffer <dir>/r/real
+p readlink not link throws Error EINVAL readlink -22 EINVAL: invalid argument, readlink 'a.txt' a.txt 
+cb symlink exists throws Error EEXIST symlink -17 EEXIST: file already exists, symlink 'x' -> 'r/link' x r/link
+cb symlink bad type sync throws TypeError ERR_INVALID_ARG_VALUE 
+cb link undefined
+p link exists throws Error EEXIST link -17 EEXIST: file already exists, link 'a.txt' -> 'hard.txt' a.txt hard.txt
+cb rename undefined
+p rename missing throws Error ENOENT rename -2 ENOENT: no such file or directory, rename 'nope' -> 'other' nope other
+cb copyFile undefined
+p copyFile excl throws Error EEXIST copyfile -17 EEXIST: file already exists, copyfile 'a.txt' -> 'copy.txt' a.txt copy.txt
+cb chmod "640"
+p chmod bad throws TypeError ERR_INVALID_ARG_VALUE 
+cb chown undefined
+p lchown undefined
+cb truncate "he"
+p truncate missing throws Error ENOENT open -2 ENOENT: no such file or directory, open 'nope' nope 
+cb utimes 2000000
+p lutimes 4000000
+p utimes bad throws TypeError ERR_INVALID_ARG_TYPE 
+cb unlink undefined
+p unlink missing throws Error ENOENT unlink -2 ENOENT: no such file or directory, unlink 'moved.txt' moved.txt 
+order true true
+total 1000

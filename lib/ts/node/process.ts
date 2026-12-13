@@ -126,11 +126,18 @@ function envText(value: Dynamic): string {
 	return typeof value === "string" ? value : value.decode("utf-8", "surrogateescape");
 }
 
+/** Writes the bytes of `view`: straight to the descriptor under `stream`, else through it. */
+function writeView(stream: Dynamic, view: Dynamic): void {
+	if (natives.writeStdio(stream, view)) return;
+	writeBytes(stream, view);
+}
+
 /**
  * `process.stdout` / `process.stderr` off a terminal, where they are no `tty.WriteStream`:
- * writes go to Python's `sys.stdout` / `sys.stderr` and complete before `write` returns,
- * so the `Writable` state shows nothing buffered
- * (`writableLength` 0, never `writableNeedDrain`) and `end()` finishes at once.
+ * writes reach the descriptor under Python's `sys.stdout` / `sys.stderr` (after what that
+ * stream holds; through the stream itself when it was replaced) and complete before `write`
+ * returns, so the `Writable` state shows nothing buffered (`writableLength` 0, never
+ * `writableNeedDrain`) and `end()` finishes at once.
  */
 class WriteStream extends EventEmitter {
 	fd: number;
@@ -161,11 +168,14 @@ class WriteStream extends EventEmitter {
 		// dynamic module lookup per write.
 		const stream = this._name === "stdout" ? sys.stdout : sys.stderr;
 		if (typeof chunk === "string") {
-			if (encoding === undefined || encoding === null || encoding === "utf8" || encoding === "utf-8") stream.write(chunk);
+			if (encoding === undefined || encoding === null || encoding === "utf8" || encoding === "utf-8") {
+				// Straight to the descriptor, as Node writes, unless `stream` was replaced.
+				if (!natives.writeStdio(stream, chunk)) stream.write(chunk);
+			}
 			// `node:buffer` loads only when a string is written in another encoding.
-			else writeBytes(stream, natives.builtin("node:buffer").Buffer.from(chunk, encoding));
+			else writeView(stream, natives.builtin("node:buffer").Buffer.from(chunk, encoding));
 		} else if (ArrayBuffer.isView(chunk)) {
-			writeBytes(stream, chunk);
+			writeView(stream, chunk);
 		} else {
 			throw invalidArgType("chunk", ["string", "Buffer", "TypedArray", "DataView"], chunk);
 		}
@@ -720,7 +730,7 @@ class Process extends EventEmitter {
 	disconnect: Dynamic;
 	/** The IPC channel's handle; `undefined` without one (`setupChannel`). */
 	channel: Dynamic;
-	/** Node's list of loaded internal modules: always empty. */
+	/** Node's list of loaded internal modules. */
 	moduleLoadList: string[];
 
 	constructor() {
@@ -732,7 +742,7 @@ class Process extends EventEmitter {
 		this.send = undefined;
 		this.disconnect = undefined;
 		this.channel = undefined;
-		this.moduleLoadList = [];
+		this.moduleLoadList = natives.moduleLoadList();
 		this.platform = platformName();
 		this.arch = archName();
 		this.pid = posix.getpid();

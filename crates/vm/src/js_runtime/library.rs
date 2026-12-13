@@ -21,6 +21,8 @@ static LOADED: StateKey = StateKey::new("js.library");
 // same name. In particular, mocks, X2_TS_LIB and namespace edits cannot replace it.
 static INTRINSIC: StateKey = StateKey::new("js.intrinsic_library");
 static BUFFER_CODECS: StateKey = StateKey::new("js.library.buffer_codecs");
+/// `process.moduleLoadList` once something read it: a list the loads append to.
+static LOAD_LIST: StateKey = StateKey::new("js.library.load_list");
 static OVERRIDE: LazyLock<Option<PathBuf>> =
     LazyLock::new(|| std::env::var_os("X2_TS_LIB").map(PathBuf::from));
 
@@ -72,7 +74,56 @@ fn load_in(vm: &mut VmThread, specifier: &str, registry: &'static StateKey, over
         return Ok(value);
     }
 
-    instantiate(vm, specifier, index, key, Some(cache), overrides).map(|(module, _)| module)
+    let module = instantiate(vm, specifier, index, key, Some(cache), overrides)?.0;
+    if core::ptr::eq(registry, &LOADED)
+        && let Some(list) = Gc::<objects::list::List>::exact(vm.state(&LOAD_LIST))
+    {
+        abi::rooted(vm, 1, |vm, roots| {
+            roots.set(0, module);
+            let entry = load_entry(&mut vm.rt, specifier)?;
+            objects::list::append(&mut vm.rt, list, entry)
+        })?;
+    }
+    Ok(module)
+}
+
+/// Node's name for a loaded library module in `process.moduleLoadList`: `NativeModule fs`
+/// for `node:fs`, `NativeModule internal/fs/file-stream` for `internal:fs/file-stream`.
+fn load_entry(rt: &mut objects::Rt, specifier: &str) -> PyResult<Value> {
+    let shown = match specifier.split_once(':') {
+        Some(("node", rest)) => rest.to_owned(),
+        Some(("internal", rest)) => format!("internal/{rest}"),
+        _ => specifier.to_owned(),
+    };
+    new_str(rt, &format!("NativeModule {shown}"))
+}
+
+/// `process.moduleLoadList`: one entry per library module loaded ([`load_entry`]), those
+/// loaded so far in the order they were first requested, then every later load as it
+/// finishes. The same list each time.
+///
+/// # Errors
+/// Allocation failures.
+pub(super) fn load_list(vm: &mut VmThread) -> PyResult<Value> {
+    let cached = vm.state(&LOAD_LIST);
+    if !cached.is_unbound() {
+        return Ok(cached);
+    }
+    let list = objects::list::with_capacity(&mut vm.rt, 0)?;
+    let value = list.value(&vm.rt);
+    abi::rooted(vm, 1, |vm, roots| {
+        roots.set(0, value);
+        if let Some(cache) = Gc::<Dict>::exact(vm.state(&LOADED)) {
+            let mut cursor = 0;
+            while let Some((key, _)) = dict::next_item(cache, &mut cursor) {
+                let Some(text) = Gc::<objects::string::Str>::exact(key) else { continue };
+                let entry = load_entry(&mut vm.rt, &super::rust_text(text))?;
+                objects::list::append(&mut vm.rt, list, entry)?;
+            }
+        }
+        vm.set_state(&LOAD_LIST, roots[0]);
+        Ok(roots[0])
+    })
 }
 
 /// Separate private code for **all** functions of a kernel with helper loops

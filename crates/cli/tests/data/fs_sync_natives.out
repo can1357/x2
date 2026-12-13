@@ -1,0 +1,32 @@
+exists true
+exists true
+exists false
+exists true
+exists true
+exists false
+exists false
+exists false
+exists false
+dev,mode,nlink,uid,gid,rdev,blksize,ino,size,blocks,atimeMs,mtimeMs,ctimeMs,birthtimeMs
+true number 6 true false false false false false false
+true true true
+true true true
+dev,mode,nlink,uid,gid,rdev,blksize,ino,size,blocks,atimeMs,mtimeMs,ctimeMs,birthtimeMs,atimeNs,mtimeNs,ctimeNs,birthtimeNs
+bigint 6n bigint true true false
+missing throws Error ENOENT stat -2 ENOENT: no such file or directory, stat '<dir>/missing'
+quiet undefined
+lquiet undefined
+notdir throws Error ENOTDIR stat -20 ENOTDIR: not a directory, stat '<dir>/file.txt/x'
+badpath throws TypeError ERR_INVALID_ARG_TYPE undefined undefined 
+nul throws TypeError ERR_INVALID_ARG_VALUE undefined undefined 
+6 bigint
+fstat closed throws Error EBADF fstat -9 EBADF: bad file descriptor, fstat
+fstat bad throws RangeError ERR_OUT_OF_RANGE undefined undefined 
+fstat str throws TypeError ERR_INVALID_ARG_TYPE undefined undefined 
+dev,mode,nlink,uid,gid,rdev,blksize,ino,size,blocks,atimeMs,mtimeMs,ctimeMs,birthtimeMs true 2000 6
+true false
+file.txt true false false true true
+link false false true true true
+sub false true false true true
+n /p true false
+2100

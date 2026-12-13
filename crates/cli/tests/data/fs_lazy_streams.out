@@ -1,0 +1,15 @@
+loaded at require false
+ReadStream function get ReadStream 0 function set ReadStream 1 true true false
+WriteStream function get WriteStream 0 function set WriteStream 1 true true false
+FileReadStream function get FileReadStream 0 function set FileReadStream 1 true true false
+FileWriteStream function get FileWriteStream 0 function set FileWriteStream 1 true true false
+promises function get 0 undefined   true true false
+keys true true true true true
+loaded after descriptors false
+loaded after access true function ReadStream true WriteStream true
+still accessors function get ReadStream 0 function set ReadStream 1 true true false
+legacy set true true
+createReadStream uses the set class true
+promises true function true
+esm true true true true true true
+esm keys true true true true true

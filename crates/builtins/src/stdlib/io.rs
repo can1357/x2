@@ -121,6 +121,8 @@ pub(crate) use text::{
     exact_pair_fits, exact_print_fits, exact_write, exact_write_pair, exact_write_plan,
     exact_write_print,
 };
+#[cfg(unix)]
+pub(crate) use text::write_direct;
 
 /// CPython 3.14's default binary buffer size, in bytes.
 pub const DEFAULT_BUFFER_SIZE: usize = 131_072;

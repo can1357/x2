@@ -1,0 +1,402 @@
+0
+0 0
+[0] [0] [0] [0] [0] [0] [0] [] [%%] [%x]
+0 0
+-0
+-0 -0
+[0] [0] [0] [0] [0] [-0] [-0] [] [%%] [%x]
+0 0
+7
+7 7
+[7] [7] [7] [7] [7] [7] [7] [] [%%] [%x]
+7 7
+-12
+-12 -12
+[-12] [-12] [-12] [-12] [-12] [-12] [-12] [] [%%] [%x]
+-12 -12
+1099511627776
+1099511627776 1099511627776
+[1099511627776] [1099511627776] [1099511627776] [1099511627776] [1099511627776] [1099511627776] [1099511627776] [] [%%] [%x]
+1099511627776 1099511627776
+1.5
+1.5 1.5
+[1.5] [1] [1] [1.5] [1.5] [1.5] [1.5] [] [%%] [%x]
+1.5 1
+-2.25
+-2.25 -2.25
+[-2.25] [-2] [-2] [-2.25] [-2.25] [-2.25] [-2.25] [] [%%] [%x]
+-2.25 -2
+1e+21
+1e+21 1e+21
+[1e+21] [1] [1] [1e+21] [1e+21] [1e+21] [1e+21] [] [%%] [%x]
+1e+21 1
+1e-7
+1e-7 1e-7
+[1e-7] [1] [1] [1e-7] [1e-7] [1e-7] [1e-7] [] [%%] [%x]
+1e-7 1
+0.30000000000000004
+0.30000000000000004 0.30000000000000004
+[0.30000000000000004] [0] [0] [0.30000000000000004] [0.30000000000000004] [0.30000000000000004] [0.30000000000000004] [] [%%] [%x]
+0.30000000000000004 0
+NaN
+NaN NaN
+[NaN] [NaN] [NaN] [NaN] [null] [NaN] [NaN] [] [%%] [%x]
+NaN NaN
+Infinity
+Infinity Infinity
+[Infinity] [NaN] [NaN] [Infinity] [null] [Infinity] [Infinity] [] [%%] [%x]
+Infinity NaN
+-Infinity
+-Infinity -Infinity
+[-Infinity] [NaN] [NaN] [-Infinity] [null] [-Infinity] [-Infinity] [] [%%] [%x]
+-Infinity NaN
+true
+true true
+[true] [1] [1] [1] [true] [true] [true] [] [%%] [%x]
+true 1
+false
+false false
+[false] [0] [0] [0] [false] [false] [false] [] [%%] [%x]
+false 0
+null
+null null
+[null] [0] [0] [0] [null] [null] [null] [] [%%] [%x]
+null 0
+undefined
+undefined undefined
+[undefined] [NaN] [NaN] [NaN] [] [undefined] [undefined] [] [%%] [%x]
+undefined NaN
+
+ 
+[] [0] [0] [0] [""] [] [] [] [%%] [%x]
+ 0
+text
+text text
+[text] [NaN] [NaN] [NaN] ["text"] [text] [text] [] [%%] [%x]
+text NaN
+a%b
+a%b a%b
+[a%b] [NaN] [NaN] [NaN] ["a%b"] [a%b] [a%b] [] [%%] [%x]
+a%b NaN
+café
+café café
+[café] [NaN] [NaN] [NaN] ["café"] [café] [café] [] [%%] [%x]
+café NaN
+€😀
+€😀 €😀
+[€😀] [NaN] [NaN] [NaN] ["€😀"] [€😀] [€😀] [] [%%] [%x]
+€😀 NaN
+only one %s
+%s
+100% 5
+% 5
+% 3
+NaN 3
+[object Object]|"q\"s"
+1 {
+  a: 1,
+} [ 2 ] x
+boxed 1
+€ é 😀 4
+info:3
+
+row 0 of loop: 0 true null
+row 1 of loop: 0.5 false null
+row 2 of loop: 1 true null
+row 3 of loop: 1.5 false null
+row 4 of loop: 2 true null
+row 5 of loop: 2.5 false null
+row 6 of loop: 3 true null
+row 7 of loop: 3.5 false null
+row 8 of loop: 4 true null
+row 9 of loop: 4.5 false null
+row 10 of loop: 5 true null
+row 11 of loop: 5.5 false null
+row 12 of loop: 6 true null
+row 13 of loop: 6.5 false null
+row 14 of loop: 7 true null
+row 15 of loop: 7.5 false null
+row 16 of loop: 8 true null
+row 17 of loop: 8.5 false null
+row 18 of loop: 9 true null
+row 19 of loop: 9.5 false null
+row 20 of loop: 10 true null
+row 21 of loop: 10.5 false null
+row 22 of loop: 11 true null
+row 23 of loop: 11.5 false null
+row 24 of loop: 12 true null
+row 25 of loop: 12.5 false null
+row 26 of loop: 13 true null
+row 27 of loop: 13.5 false null
+row 28 of loop: 14 true null
+row 29 of loop: 14.5 false null
+row 30 of loop: 15 true null
+row 31 of loop: 15.5 false null
+row 32 of loop: 16 true null
+row 33 of loop: 16.5 false null
+row 34 of loop: 17 true null
+row 35 of loop: 17.5 false null
+row 36 of loop: 18 true null
+row 37 of loop: 18.5 false null
+row 38 of loop: 19 true null
+row 39 of loop: 19.5 false null
+row 40 of loop: 20 true null
+row 41 of loop: 20.5 false null
+row 42 of loop: 21 true null
+row 43 of loop: 21.5 false null
+row 44 of loop: 22 true null
+row 45 of loop: 22.5 false null
+row 46 of loop: 23 true null
+row 47 of loop: 23.5 false null
+row 48 of loop: 24 true null
+row 49 of loop: 24.5 false null
+row 50 of loop: 25 true null
+row 51 of loop: 25.5 false null
+row 52 of loop: 26 true null
+row 53 of loop: 26.5 false null
+row 54 of loop: 27 true null
+row 55 of loop: 27.5 false null
+row 56 of loop: 28 true null
+row 57 of loop: 28.5 false null
+row 58 of loop: 29 true null
+row 59 of loop: 29.5 false null
+row 60 of loop: 30 true null
+row 61 of loop: 30.5 false null
+row 62 of loop: 31 true null
+row 63 of loop: 31.5 false null
+row 64 of loop: 32 true null
+row 65 of loop: 32.5 false null
+row 66 of loop: 33 true null
+row 67 of loop: 33.5 false null
+row 68 of loop: 34 true null
+row 69 of loop: 34.5 false null
+row 70 of loop: 35 true null
+row 71 of loop: 35.5 false null
+row 72 of loop: 36 true null
+row 73 of loop: 36.5 false null
+row 74 of loop: 37 true null
+row 75 of loop: 37.5 false null
+row 76 of loop: 38 true null
+row 77 of loop: 38.5 false null
+row 78 of loop: 39 true null
+row 79 of loop: 39.5 false null
+row 80 of loop: 40 true null
+row 81 of loop: 40.5 false null
+row 82 of loop: 41 true null
+row 83 of loop: 41.5 false null
+row 84 of loop: 42 true null
+row 85 of loop: 42.5 false null
+row 86 of loop: 43 true null
+row 87 of loop: 43.5 false null
+row 88 of loop: 44 true null
+row 89 of loop: 44.5 false null
+row 90 of loop: 45 true null
+row 91 of loop: 45.5 false null
+row 92 of loop: 46 true null
+row 93 of loop: 46.5 false null
+row 94 of loop: 47 true null
+row 95 of loop: 47.5 false null
+row 96 of loop: 48 true null
+row 97 of loop: 48.5 false null
+row 98 of loop: 49 true null
+row 99 of loop: 49.5 false null
+row 100 of loop: 50 true null
+row 101 of loop: 50.5 false null
+row 102 of loop: 51 true null
+row 103 of loop: 51.5 false null
+row 104 of loop: 52 true null
+row 105 of loop: 52.5 false null
+row 106 of loop: 53 true null
+row 107 of loop: 53.5 false null
+row 108 of loop: 54 true null
+row 109 of loop: 54.5 false null
+row 110 of loop: 55 true null
+row 111 of loop: 55.5 false null
+row 112 of loop: 56 true null
+row 113 of loop: 56.5 false null
+row 114 of loop: 57 true null
+row 115 of loop: 57.5 false null
+row 116 of loop: 58 true null
+row 117 of loop: 58.5 false null
+row 118 of loop: 59 true null
+row 119 of loop: 59.5 false null
+row 120 of loop: 60 true null
+row 121 of loop: 60.5 false null
+row 122 of loop: 61 true null
+row 123 of loop: 61.5 false null
+row 124 of loop: 62 true null
+row 125 of loop: 62.5 false null
+row 126 of loop: 63 true null
+row 127 of loop: 63.5 false null
+row 128 of loop: 64 true null
+row 129 of loop: 64.5 false null
+row 130 of loop: 65 true null
+row 131 of loop: 65.5 false null
+row 132 of loop: 66 true null
+row 133 of loop: 66.5 false null
+row 134 of loop: 67 true null
+row 135 of loop: 67.5 false null
+row 136 of loop: 68 true null
+row 137 of loop: 68.5 false null
+row 138 of loop: 69 true null
+row 139 of loop: 69.5 false null
+row 140 of loop: 70 true null
+row 141 of loop: 70.5 false null
+row 142 of loop: 71 true null
+row 143 of loop: 71.5 false null
+row 144 of loop: 72 true null
+row 145 of loop: 72.5 false null
+row 146 of loop: 73 true null
+row 147 of loop: 73.5 false null
+row 148 of loop: 74 true null
+row 149 of loop: 74.5 false null
+row 150 of loop: 75 true null
+row 151 of loop: 75.5 false null
+row 152 of loop: 76 true null
+row 153 of loop: 76.5 false null
+row 154 of loop: 77 true null
+row 155 of loop: 77.5 false null
+row 156 of loop: 78 true null
+row 157 of loop: 78.5 false null
+row 158 of loop: 79 true null
+row 159 of loop: 79.5 false null
+row 160 of loop: 80 true null
+row 161 of loop: 80.5 false null
+row 162 of loop: 81 true null
+row 163 of loop: 81.5 false null
+row 164 of loop: 82 true null
+row 165 of loop: 82.5 false null
+row 166 of loop: 83 true null
+row 167 of loop: 83.5 false null
+row 168 of loop: 84 true null
+row 169 of loop: 84.5 false null
+row 170 of loop: 85 true null
+row 171 of loop: 85.5 false null
+row 172 of loop: 86 true null
+row 173 of loop: 86.5 false null
+row 174 of loop: 87 true null
+row 175 of loop: 87.5 false null
+row 176 of loop: 88 true null
+row 177 of loop: 88.5 false null
+row 178 of loop: 89 true null
+row 179 of loop: 89.5 false null
+row 180 of loop: 90 true null
+row 181 of loop: 90.5 false null
+row 182 of loop: 91 true null
+row 183 of loop: 91.5 false null
+row 184 of loop: 92 true null
+row 185 of loop: 92.5 false null
+row 186 of loop: 93 true null
+row 187 of loop: 93.5 false null
+row 188 of loop: 94 true null
+row 189 of loop: 94.5 false null
+row 190 of loop: 95 true null
+row 191 of loop: 95.5 false null
+row 192 of loop: 96 true null
+row 193 of loop: 96.5 false null
+row 194 of loop: 97 true null
+row 195 of loop: 97.5 false null
+row 196 of loop: 98 true null
+row 197 of loop: 98.5 false null
+row 198 of loop: 99 true null
+row 199 of loop: 99.5 false null
+row 200 of loop: 100 true null
+row 201 of loop: 100.5 false null
+row 202 of loop: 101 true null
+row 203 of loop: 101.5 false null
+row 204 of loop: 102 true null
+row 205 of loop: 102.5 false null
+row 206 of loop: 103 true null
+row 207 of loop: 103.5 false null
+row 208 of loop: 104 true null
+row 209 of loop: 104.5 false null
+row 210 of loop: 105 true null
+row 211 of loop: 105.5 false null
+row 212 of loop: 106 true null
+row 213 of loop: 106.5 false null
+row 214 of loop: 107 true null
+row 215 of loop: 107.5 false null
+row 216 of loop: 108 true null
+row 217 of loop: 108.5 false null
+row 218 of loop: 109 true null
+row 219 of loop: 109.5 false null
+row 220 of loop: 110 true null
+row 221 of loop: 110.5 false null
+row 222 of loop: 111 true null
+row 223 of loop: 111.5 false null
+row 224 of loop: 112 true null
+row 225 of loop: 112.5 false null
+row 226 of loop: 113 true null
+row 227 of loop: 113.5 false null
+row 228 of loop: 114 true null
+row 229 of loop: 114.5 false null
+row 230 of loop: 115 true null
+row 231 of loop: 115.5 false null
+row 232 of loop: 116 true null
+row 233 of loop: 116.5 false null
+row 234 of loop: 117 true null
+row 235 of loop: 117.5 false null
+row 236 of loop: 118 true null
+row 237 of loop: 118.5 false null
+row 238 of loop: 119 true null
+row 239 of loop: 119.5 false null
+row 240 of loop: 120 true null
+row 241 of loop: 120.5 false null
+row 242 of loop: 121 true null
+row 243 of loop: 121.5 false null
+row 244 of loop: 122 true null
+row 245 of loop: 122.5 false null
+row 246 of loop: 123 true null
+row 247 of loop: 123.5 false null
+row 248 of loop: 124 true null
+row 249 of loop: 124.5 false null
+row 250 of loop: 125 true null
+row 251 of loop: 125.5 false null
+row 252 of loop: 126 true null
+row 253 of loop: 126.5 false null
+row 254 of loop: 127 true null
+row 255 of loop: 127.5 false null
+row 256 of loop: 128 true null
+row 257 of loop: 128.5 false null
+row 258 of loop: 129 true null
+row 259 of loop: 129.5 false null
+row 260 of loop: 130 true null
+row 261 of loop: 130.5 false null
+row 262 of loop: 131 true null
+row 263 of loop: 131.5 false null
+row 264 of loop: 132 true null
+row 265 of loop: 132.5 false null
+row 266 of loop: 133 true null
+row 267 of loop: 133.5 false null
+row 268 of loop: 134 true null
+row 269 of loop: 134.5 false null
+row 270 of loop: 135 true null
+row 271 of loop: 135.5 false null
+row 272 of loop: 136 true null
+row 273 of loop: 136.5 false null
+row 274 of loop: 137 true null
+row 275 of loop: 137.5 false null
+row 276 of loop: 138 true null
+row 277 of loop: 138.5 false null
+row 278 of loop: 139 true null
+row 279 of loop: 139.5 false null
+row 280 of loop: 140 true null
+row 281 of loop: 140.5 false null
+row 282 of loop: 141 true null
+row 283 of loop: 141.5 false null
+row 284 of loop: 142 true null
+row 285 of loop: 142.5 false null
+row 286 of loop: 143 true null
+row 287 of loop: 143.5 false null
+row 288 of loop: 144 true null
+row 289 of loop: 144.5 false null
+row 290 of loop: 145 true null
+row 291 of loop: 145.5 false null
+row 292 of loop: 146 true null
+row 293 of loop: 146.5 false null
+row 294 of loop: 147 true null
+row 295 of loop: 147.5 false null
+row 296 of loop: 148 true null
+row 297 of loop: 148.5 false null
+row 298 of loop: 149 true null
+row 299 of loop: 149.5 false null

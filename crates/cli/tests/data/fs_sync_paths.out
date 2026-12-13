@@ -1,0 +1,85 @@
+access undefined
+access R undefined
+access missing throws Error ENOENT access -2 ENOENT: no such file or directory, access 'nope' nope undefined
+access bad mode throws RangeError ERR_OUT_OF_RANGE undefined undefined - undefined undefined
+open fd "number"
+close undefined
+close again throws Error EBADF close -9 EBADF: bad file descriptor, close undefined undefined
+close bad throws RangeError ERR_OUT_OF_RANGE undefined undefined - undefined undefined
+open missing throws Error ENOENT open -2 ENOENT: no such file or directory, open 'nope' nope undefined
+open flags throws TypeError ERR_INVALID_ARG_VALUE undefined undefined - undefined undefined
+open wx throws Error EEXIST open -17 EEXIST: file already exists, open '<dir>/a.txt' <dir>/a.txt undefined
+open numeric "600"
+mkdir undefined
+mkdir again throws Error EEXIST mkdir -17 EEXIST: file already exists, mkdir 'm' m undefined
+mkdir mode "700"
+mkdir mode string "750"
+mkdir recursive "r"
+mkdir recursive abs "<dir>/r2"
+mkdir recursive exists undefined
+mkdir recursive file throws Error ENOTDIR mkdir -20 ENOTDIR: not a directory, mkdir 'a.txt/x' a.txt/x undefined
+mkdir recursive over file throws Error EEXIST mkdir -17 EEXIST: file already exists, mkdir 'a.txt' a.txt undefined
+mkdir bad recursive throws TypeError ERR_INVALID_ARG_TYPE undefined undefined - undefined undefined
+mkdir bad options undefined
+mkdtemp true
+mkdtemp buffer true
+mkdtemp missing throws Error ENOENT mkdtemp -2 ENOENT: no such file or directory, mkdtemp '<dir>/no/t-XXXXXX' <dir>/no/t-XXXXXX undefined
+mkdtemp bad encoding throws TypeError ERR_INVALID_ARG_VALUE undefined undefined - undefined undefined
+realpath "<dir>/r/s"
+realpath native "<dir>/r/real"
+realpath buffer Buffer <dir>/r
+realpath missing throws Error ENOENT lstat -2 ENOENT: no such file or directory, lstat '<dir>/nope' <dir>/nope undefined
+realpath native missing throws Error ENOENT realpath -2 ENOENT: no such file or directory, realpath 'nope' nope undefined
+readlink "<dir>/r/real"
+readlink buffer Buffer <dir>/r/real
+readlink not link throws Error EINVAL readlink -22 EINVAL: invalid argument, readlink 'a.txt' a.txt undefined
+symlink exists throws Error EEXIST symlink -17 EEXIST: file already exists, symlink 'x' -> 'r/link' x r/link
+symlink bad type throws TypeError ERR_INVALID_ARG_VALUE undefined undefined - undefined undefined
+link 2
+link exists throws Error EEXIST link -17 EEXIST: file already exists, link 'a.txt' -> 'hard.txt' a.txt hard.txt
+rename true
+rename missing throws Error ENOENT rename -2 ENOENT: no such file or directory, rename 'nope' -> 'other' nope other
+copyFile "hello"
+copyFile excl throws Error EEXIST copyfile -17 EEXIST: file already exists, copyfile 'a.txt' -> 'copy.txt' a.txt copy.txt
+copyFile bad mode throws RangeError ERR_OUT_OF_RANGE undefined undefined - undefined undefined
+chmod "640"
+chmod string "600"
+chmod missing throws Error ENOENT chmod -2 ENOENT: no such file or directory, chmod 'nope' nope undefined
+chmod bad throws TypeError ERR_INVALID_ARG_VALUE undefined undefined - undefined undefined
+chown undefined
+lchown undefined
+chown bad throws TypeError ERR_INVALID_ARG_TYPE undefined undefined - undefined undefined
+truncate "he"
+truncate default 0
+truncate missing throws Error ENOENT open -2 ENOENT: no such file or directory, open 'nope' nope undefined
+utimes [1000000,2000000]
+utimes string 4000000
+utimes bad throws TypeError ERR_INVALID_ARG_TYPE undefined undefined - undefined undefined
+lutimes 6000000
+futimes 8000000
+utimes missing throws Error ENOENT utime -2 ENOENT: no such file or directory, utime 'nope' nope undefined
+readdir ["link","real","s"]
+readdir buffer ["link","real","s"]
+readdir types [["link",false,true,"r"],["real",true,false,"r"],["s",true,false,"r"]]
+readdir recursive ["link","real","s","s/t"]
+readdir recursive types [["link","r"],["real","r"],["s","r"],["t","r/s"]]
+readdir missing throws Error ENOENT scandir -2 ENOENT: no such file or directory, scandir 'nope' nope undefined
+readdir file throws Error ENOTDIR scandir -20 ENOTDIR: not a directory, scandir 'a.txt' a.txt undefined
+readdir bad options throws TypeError ERR_INVALID_ARG_TYPE undefined undefined - undefined undefined
+unlink undefined
+unlink missing throws Error ENOENT unlink -2 ENOENT: no such file or directory, unlink 'moved.txt' moved.txt undefined
+unlink dir throws Error EPERM unlink -1 EPERM: operation not permitted, unlink 'm' m undefined
+rmdir undefined
+rmdir missing throws Error ENOENT rmdir -2 ENOENT: no such file or directory, rmdir 'm' m undefined
+rmdir not empty throws Error ENOTEMPTY rmdir -66 ENOTEMPTY: directory not empty, rmdir 'r' r undefined
+rm file undefined
+rm missing throws Error ENOENT lstat -2 ENOENT: no such file or directory, lstat 'copy.txt' copy.txt undefined
+rm missing force undefined
+rm dir throws SystemError ERR_FS_EISDIR rm 21 Path is a directory: rm returned EISDIR (is a directory) r r undefined
+rm bad option throws TypeError ERR_INVALID_ARG_TYPE undefined undefined - undefined undefined
+rm recursive false
+rm link false
+rm buffer path undefined
+bad path throws TypeError ERR_INVALID_ARG_TYPE undefined undefined - undefined undefined
+nul path throws TypeError ERR_INVALID_ARG_VALUE undefined undefined - undefined undefined
+loop 200

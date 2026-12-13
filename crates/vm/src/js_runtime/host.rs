@@ -2488,6 +2488,11 @@ fn fire_idle(vm: &mut VmThread, hv: Value) -> PyResult<bool> {
     Ok(!exit_requested(vm) && !is_idle(vm))
 }
 
+/// How long [`wait_for_work`] watches the loop before sleeping while the host has filesystem
+/// requests in flight ([`super::event_loop::spin`]).
+#[cfg(unix)]
+const FS_SPIN: std::time::Duration = std::time::Duration::from_micros(50);
+
 /// Blocks, with the GIL released, until the next deadline (a JS timer, or the libuv loop's
 /// own: its next timer, or now when it has callbacks to run or registrations to flush) or
 /// until the loop has events: a foreign-thread settlement or posted task, a filesystem
@@ -2503,7 +2508,7 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
     if h.jobs_pending() {
         return Ok(());
     }
-    if reactor_ready(&hv) {
+    if reactor_ready(&hv) || super::fs_native::has_ready(&hv) {
         return Ok(());
     }
     let deadline = next_deadline_of(h);
@@ -2516,8 +2521,17 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
         i32::try_from(millis).unwrap_or(i32::MAX)
     });
     let backend = event_loop.backend();
+    #[cfg(unix)]
+    let spin = super::fs_native::has_requests(&hv);
     crate::stack_sampler::enter_idle(vm);
-    let result = vm.allow_threads(move || super::event_loop::wait(backend, timeout));
+    let result = vm.allow_threads(move || {
+        // A filesystem request usually completes within microseconds.
+        #[cfg(unix)]
+        if spin && super::event_loop::spin(backend, FS_SPIN) {
+            return Ok(());
+        }
+        super::event_loop::wait(backend, timeout)
+    });
     crate::stack_sampler::leave_idle(vm);
     match result {
         Ok(()) => Ok(()),

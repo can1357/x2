@@ -526,6 +526,42 @@ pub(crate) fn synthetic(rt: &mut Rt, env: Gc<Dict>, file: &str, keys: &[Value]) 
     })
 }
 
+/// `defineLazyExports(import.meta, holder, names)` (`internal:py`): makes each of `names` an
+/// export of the module `meta` belongs to whose binding is `holder[name]`, so a builtin module
+/// can export what an accessor of its CommonJS object makes on first use (`node:fs`'s
+/// `ReadStream`, as Node's `lazyLoadStreams` defines it). Every read of the export — through
+/// the namespace, an `import { name }` binding or a re-export — reads the property, running
+/// the accessor and staying live if the property is replaced.
+///
+/// # Errors
+/// `TypeError` for invalid arguments; allocation failures.
+pub(super) fn define_lazy_exports(rt: &mut Rt, meta: Value, holder: Value, names: Value) -> PyResult<()> {
+    let Some(meta) = native::get::<ImportMetaData>(&meta) else {
+        return Err(type_error(rt, "defineLazyExports needs import.meta"));
+    };
+    let namespace = meta.namespace.get();
+    let data = namespace_data(&namespace).expect("import.meta belongs to a namespace");
+    let Some(names) = Gc::<List>::exact(names) else {
+        return Err(type_error(rt, "defineLazyExports needs an array of export names"));
+    };
+    let exports = Gc::<Dict>::exact(data.exports.get()).expect("export table");
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, holder);
+        for index in 0..list::len(names) {
+            let export = list::item_at(names, index).expect("in range");
+            if !export.is_str() {
+                return Err(type_error(rt, "export names must be strings"));
+            }
+            let binding = list::from_slice(rt, &[roots[0], export])?;
+            roots.set(1, binding);
+            dict::setitem(rt, exports, export, roots[1])?;
+        }
+        // Names enumerated before (an import cycle) must include these.
+        set(rt, namespace, &data.names, Value::NONE);
+        Ok(())
+    })
+}
+
 /// Marks a namespace as reached through `require()`.
 pub(crate) fn mark_required(namespace: Value) {
     if let Some(data) = namespace_data(&namespace) {
@@ -562,6 +598,12 @@ fn resolve_export(rt: &mut Rt, namespace: Value, export: Value, seen: &mut Vec<(
     seen.push((namespace, export));
     let exports = Gc::<Dict>::exact(data.exports.get()).expect("export table");
     if let Some(binding) = dict::lookup(rt, exports, export)? {
+        if let Some(lazy) = Gc::<List>::exact(binding) {
+            // An accessor-backed export ([`define_lazy_exports`]).
+            let holder = list::item_at(lazy, 0).unwrap_or(Value::UNDEFINED);
+            let key = list::item_at(lazy, 1).unwrap_or(export);
+            return Ok(Resolution::Attribute(holder, key));
+        }
         if binding.is_str() {
             let env = Gc::<Dict>::downcast(data.env.get()).expect("module env");
             return Ok(Resolution::Local(env, binding));

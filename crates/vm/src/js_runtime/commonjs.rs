@@ -79,6 +79,9 @@ static NATIVE_FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("loadData", NativeFn::Positional { min: 2, max: 2, f: loader::native_load_data }),
     // ToString may call an object's JavaScript conversion hooks.
     MethodDef::method("parseJSONC", NativeFn::JsOneArg(parse_jsonc)),
+    MethodDef::method("moduleLoadList", NativeFn::Positional { min: 0, max: 0, f: module_load_list }),
+    // No `NativeSig`: may flush a Python stream, which runs Python.
+    MethodDef::method("writeStdio", NativeFn::Positional { min: 2, max: 2, f: super::globals::write_stdio }),
     // No `NativeSig`: calls `list`, `__getitem__`, `decode` and property setters.
     MethodDef::method("environment", NativeFn::Positional { min: 2, max: 2, f: environment }),
     // No `NativeSig`: builds a fresh array (called once per process).
@@ -177,6 +180,11 @@ fn canonical_path(rt: &mut Rt, _: Value, filename: Value) -> PyResult<Value> {
         return Ok(filename);
     }
     super::new_str(rt, resolved)
+}
+
+/// `moduleLoadList()`: the list behind `process.moduleLoadList` ([`library::load_list`]).
+fn module_load_list(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    library::load_list(vm_of(rt))
 }
 
 /// `Bun.JSONC.parse(input)` uses the config reader, including its loose number grammar.

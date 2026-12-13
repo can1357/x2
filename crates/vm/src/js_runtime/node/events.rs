@@ -250,7 +250,7 @@ pub(super) fn export(vm: &mut VmThread, module: Value) -> PyResult<()> {
 }
 
 /// Node's `EventEmitter.init(opts)` on `this`.
-fn init(rt: &mut Rt, this: Value, opts: Value) -> PyResult<()> {
+pub(in crate::js_runtime::node) fn init(rt: &mut Rt, this: Value, opts: Value) -> PyResult<()> {
     let events = EVENTS.get(rt, this)?;
     let fresh = events.is_undefined() || {
         let prototype = proxy::get_prototype_of(rt, this)?;

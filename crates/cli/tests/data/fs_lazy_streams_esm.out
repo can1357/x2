@@ -1,0 +1,5 @@
+function ReadStream true true
+function WriteStream true true
+true function
+true true
+read "lazy\n"

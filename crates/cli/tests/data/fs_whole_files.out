@@ -1,0 +1,24 @@
+read utf8 "café\n"
+read buffer [99,97,102,195,169,10]
+appended "cafÃ©\nmore\n"
+flag a "café\nmore\nx"
+excl throws Error | EEXIST | open | -17 | EEXIST: file already exists, open '<dir>/a.txt' | <dir>/a.txt
+mode 600
+missing throws Error | ENOENT | open | -2 | ENOENT: no such file or directory, open '<dir>/nope' | <dir>/nope
+dir read throws Error | EISDIR | read | -21 | EISDIR: illegal operation on a directory, read | -
+dir write throws Error | EISDIR | open | -21 | EISDIR: illegal operation on a directory, open '<dir>' | <dir>
+missing parent throws Error | ENOENT | open | -2 | ENOENT: no such file or directory, open '<dir>/no/f' | <dir>/no/f
+empty ""
+big true
+cb write undefined
+cb read "cb\n"
+cb append undefined "cb\n+"
+cb missing error Error | ENOENT | open | -2 | ENOENT: no such file or directory, open '<dir>/nope' | <dir>/nope
+cb dir error Error | EISDIR | read | -21 | EISDIR: illegal operation on a directory, read '<dir>' | <dir>
+cb dir write error Error | EISDIR | open | -21 | EISDIR: illegal operation on a directory, open '<dir>' | <dir>
+p read promise
+p missing Error | ENOENT | open | -2 | ENOENT: no such file or directory, open '<dir>/nope' | <dir>/nope
+p excl Error | EEXIST | open | -17 | EEXIST: file already exists, open '<dir>/a.txt' | <dir>/a.txt
+p dir Error | EISDIR | read | -21 | EISDIR: illegal operation on a directory, read '<dir>' | <dir>
+aborted AbortError ABORT_ERR
+total 20100

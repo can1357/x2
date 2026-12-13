@@ -2193,6 +2193,28 @@ pub(super) fn plain_writer_closed(
     exact_writer_closed(rt, value, raw)
 }
 
+/// For an exact, live `BufferedWriter` over an exact `FileIO` that a caller may bypass (no
+/// lock held, no pending poll): the raw stream and whether the writer holds no unwritten
+/// bytes ([`super::text::write_direct`]). `None` for any other buffer.
+#[cfg(unix)]
+pub(super) fn direct_raw(rt: &Rt, writer: Value) -> Option<(Value, bool)> {
+    // SAFETY: built-in I/O runs on an Rt in a live VmThread.
+    if !unsafe { VmThread::from_rt_ref(rt) }.is_registered_exact(writer, &BUFFERED_WRITER) {
+        return None;
+    }
+    let s = native::get::<Buffered>(&writer)?;
+    if !s.initialized.get()
+        || s.detached.get()
+        || !s.live.get()
+        || !s.raw_file.get()
+        || !s.lock.is_free()
+        || rt.thread().pending_poll() != 0
+    {
+        return None;
+    }
+    Some((s.raw.get(), s.write_end.get().is_none()))
+}
+
 /// [`plain_writer_closed`] of an exact `BufferedWriter` over an exact `BytesIO` or `FileIO`.
 #[inline(never)]
 fn exact_writer_closed(rt: &mut Rt, value: Value, raw: Value) -> Option<PyResult<bool>> {

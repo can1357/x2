@@ -1112,6 +1112,82 @@ pub fn exact_write(rt: &mut Rt, this: Value, input: Value) -> Option<PyResult<Va
     Some(result)
 }
 
+/// Writes the UTF-8 `data` straight to the descriptor under `this` (`vm::program::STDIO_WRITE`,
+/// for JavaScript's console and `process.stdout`/`process.stderr`), after whatever its text
+/// and buffer layers hold, when `this` is an exact UTF-8 `TextIOWrapper` that translates no
+/// newlines over an exact `BufferedWriter` over an exact `FileIO`, or over the `FileIO`
+/// itself (how `sys.stdout` and `sys.stderr` start, buffered or not). One `write(2)` unless
+/// the descriptor takes part of it; a non-blocking descriptor that is full is waited on, so
+/// everything is written when this returns, as Node writes to files, terminals and pipes.
+/// `None` declines any other stream.
+#[cfg(unix)]
+pub fn write_direct(rt: &mut Rt, this: Value, data: &[u8]) -> Option<PyResult<()>> {
+    let stream = native::get::<Text>(&this)?;
+    if !stream.exact
+        || !stream.initialized.get()
+        || stream.detached.get()
+        || !stream.writable.get()
+        || stream.write_newline.get() != b"\n"
+        || !stream.decoder.get().is_none()
+        || !stream.lock.is_free()
+        || !is_utf8(stream.encoding.get())
+        || write_shadowed(rt, this, stream)
+    {
+        return None;
+    }
+    // Unbuffered streams (`-u`, `PYTHONUNBUFFERED`) wrap the `FileIO` itself.
+    let buffer = stream.buffer.get();
+    let (raw, idle) = super::super::buffered::direct_raw(rt, buffer).unwrap_or((buffer, true));
+    let descriptor = super::super::file::direct_descriptor(rt, raw)?;
+    if !idle || !stream.pending.borrow().is_empty() {
+        let flushed = abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, this);
+            flush(rt, roots[0])
+        });
+        if let Err(error) = flushed {
+            return Some(Err(error));
+        }
+    }
+    Some(write_all(rt, descriptor, data))
+}
+
+/// Whether `encoding` names UTF-8 (`utf-8`, `UTF8`, `utf_8`): the bytes a direct write
+/// sends are what the stream's encoder would make, whichever encoder object it holds.
+#[cfg(unix)]
+fn is_utf8(encoding: Value) -> bool {
+    Gc::<string::Str>::exact(encoding).is_some_and(|name| {
+        string::narrow_units(&name).is_some_and(|name| {
+            name.iter()
+                .filter(|&&byte| byte != b'-' && byte != b'_')
+                .map(u8::to_ascii_lowercase)
+                .eq(b"utf8".iter().copied())
+        })
+    })
+}
+
+/// `write(2)` until all of `data` is written, waiting while a non-blocking `descriptor` is full.
+#[cfg(unix)]
+fn write_all(rt: &mut Rt, descriptor: i32, mut data: &[u8]) -> PyResult<()> {
+    use crate::stdlib::{posix::fd, release};
+    while !data.is_empty() {
+        match fd::write(rt, descriptor, data)? {
+            Ok(written) => data = &data[written..],
+            Err(errno) if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK => {
+                let waited = release::syscall(rt, || {
+                    let mut ready = libc::pollfd { fd: descriptor, events: libc::POLLOUT, revents: 0 };
+                    // SAFETY: one live pollfd, no timeout.
+                    release::check_size(unsafe { libc::poll(&raw mut ready, 1, -1) } as isize)
+                })?;
+                if let Err(errno) = waited {
+                    return Err(fd::raise_errno(rt, errno, Value::NONE));
+                }
+            }
+            Err(errno) => return Err(fd::raise_errno(rt, errno, Value::NONE)),
+        }
+    }
+    Ok(())
+}
+
 fn exact_sink(rt: &mut Rt, this: Value) -> bool {
     native::get::<Text>(&this)
         .is_some_and(|stream| stream.exact && !write_shadowed(rt, this, stream))

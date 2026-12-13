@@ -20,6 +20,8 @@ pub(in crate::js_runtime::fs_native) enum PathOp {
     Link { target: CString, name: CString },
     Symlink { target: CString, name: CString, flags: i32 },
     Readlink(CString),
+    /// `mkdtemp(template)`: the template ends in `XXXXXX`, which libuv replaces (as Node).
+    Mkdtemp(CString),
     Truncate { path: CString, len: i64 },
     Times { path: CString, atime: f64, mtime: f64, follow: bool },
     StatFs { path: CString, bigint: bool },
@@ -51,6 +53,7 @@ pub(super) fn parse(rt: &mut Rt, op: &str, args: &[Value]) -> PyResult<PathOp> {
         "link" => PathOp::Link { target: path, name: path_arg(rt, arg(args, 2))? },
         "symlink" => PathOp::Symlink { target: path, name: path_arg(rt, arg(args, 2))?, flags: int32_arg(rt, arg(args, 3), "flags")? },
         "readlink" => PathOp::Readlink(path),
+        "mkdtemp" => PathOp::Mkdtemp(path),
         "truncate" => PathOp::Truncate {
             path,
             len: integer(arg(args, 2)).filter(|n| *n >= 0).ok_or_else(|| type_error(rt, "internal:fs: invalid length"))?,
@@ -133,6 +136,12 @@ impl PathOp {
                 uv_call(|req| unsafe { uv::uv_fs_symlink(none, req, target.as_ptr(), name.as_ptr(), flags.max(0), None) })?
             }
             Self::Readlink(path) => return readlink(&path).map(Output::Bytes),
+            Self::Mkdtemp(template) => return uv_request(
+                |req| unsafe { uv::uv_fs_mkdtemp(none, req, template.as_ptr(), None) },
+                // SAFETY: a successful mkdtemp leaves the created path, NUL-terminated, in the
+                // request until cleanup.
+                |req| Output::Path(unsafe { CStr::from_ptr(uv::uv_fs_get_path(req)) }.to_bytes().to_vec()),
+            ),
             Self::Truncate { path, len } => return truncate(&path, len).map(|()| Output::Unit),
             Self::Times { path, atime, mtime, follow } => {
                 let call = if follow { uv::uv_fs_utime } else { uv::uv_fs_lutime };

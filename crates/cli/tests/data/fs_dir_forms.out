@@ -1,0 +1,50 @@
+names a b link sub
+typed a:<root>/d:true:false:false b:<root>/d:true:false:false link:<root>/d:false:false:true sub:<root>/d:false:true:false
+recursive a b link sub link/z sub/deep sub/x sub/deep/y
+recursive typed a:<root>/d/:true:false:false b:<root>/d/:true:false:false link:<root>/d/:false:false:true sub:<root>/d/:false:true:false z:<root>/d/link:true:false:false deep:<root>/d/sub:false:true:false x:<root>/d/sub:true:false:false y:<root>/d/sub/deep:true:false:false
+buffer <61> <62> <6c696e6b> <737562>
+buffer recursive <61> <62> <6c696e6b> <737562> <6c696e6b2f7a> <7375622f64656570> <7375622f78> <7375622f646565702f79>
+hex 64656570 78
+missing throws Error | ENOENT | scandir | ENOENT: no such file or directory, scandir '<root>/nope'
+  callback error Error | ENOENT | scandir | ENOENT: no such file or directory, scandir '<root>/nope'
+  promise rejects Error | ENOENT | scandir | ENOENT: no such file or directory, scandir '<root>/nope'
+not dir throws Error | ENOTDIR | scandir | ENOTDIR: not a directory, scandir '<root>/d/a'
+  callback error Error | ENOTDIR | scandir | ENOTDIR: not a directory, scandir '<root>/d/a'
+  promise rejects Error | ENOTDIR | scandir | ENOTDIR: not a directory, scandir '<root>/d/a'
+bad recursive throws TypeError | ERR_INVALID_ARG_TYPE |  | The "options.recursive" property must be of type boolean. Received type number (1)
+  promise a b link sub link/z sub/deep sub/x sub/deep/y
+bad encoding throws TypeError | ERR_INVALID_ARG_VALUE |  | The argument 'encoding' is invalid encoding. Received 'nope'
+  promise rejects TypeError | ERR_INVALID_ARG_VALUE |  | The argument 'encoding' is invalid encoding. Received 'nope'
+bad options throws TypeError | ERR_INVALID_ARG_TYPE |  | The "options" argument must be one of type string or object. Received type number (5)
+  promise rejects TypeError | ERR_INVALID_ARG_TYPE |  | The "options" argument must be one of type string or object. Received type number (5)
+buffer path a b link sub
+empty 
+rmdir recursive throws TypeError | ERR_INVALID_ARG_VALUE |  | The property 'options.recursive' is no longer supported. Received true / throws TypeError | ERR_INVALID_ARG_VALUE |  | The property 'options.recursive' is no longer supported. Received false / rejects TypeError | ERR_INVALID_ARG_VALUE |  | The property 'options.recursive' is no longer supported. Received true
+rmdir not empty throws Error | ENOTEMPTY | rmdir | ENOTEMPTY: directory not empty, rmdir '<root>/d' / error Error | ENOTEMPTY | rmdir | ENOTEMPTY: directory not empty, rmdir '<root>/d' / rejects Error | ENOTEMPTY | rmdir | ENOTEMPTY: directory not empty, rmdir '<root>/d'
+rmdir missing throws Error | ENOENT | rmdir | ENOENT: no such file or directory, rmdir '<root>/emptyx' / error Error | ENOENT | rmdir | ENOENT: no such file or directory, rmdir '<root>/emptyx' / rejects Error | ENOENT | rmdir | ENOENT: no such file or directory, rmdir '<root>/emptyx'
+rmdir bad options throws TypeError | ERR_INVALID_ARG_TYPE |  | The "options" argument must be of type object. Received type number (5) / throws TypeError | ERR_INVALID_ARG_TYPE |  | The "options" argument must be of type object. Received type number (5) / rejects TypeError | ERR_INVALID_ARG_TYPE |  | The "options" argument must be of type object. Received type number (5)
+rmdir false
+rm dir throws SystemError | ERR_FS_EISDIR | rm | Path is a directory: rm returned EISDIR (is a directory) <root>/d / error SystemError | ERR_FS_EISDIR | rm | Path is a directory: rm returned EISDIR (is a directory) <root>/d / rejects SystemError | ERR_FS_EISDIR | rm | Path is a directory: rm returned EISDIR (is a directory) <root>/d
+rm missing throws Error | ENOENT | lstat | ENOENT: no such file or directory, lstat '<root>/nope' / error Error | ENOENT | lstat | ENOENT: no such file or directory, lstat '<root>/nope' / rejects Error | ENOENT | lstat | ENOENT: no such file or directory, lstat '<root>/nope'
+rm force ok / ok / ok
+rm bad options throws TypeError | ERR_INVALID_ARG_TYPE |  | The "options" argument must be of type object. Received type number (5) / throws TypeError | ERR_INVALID_ARG_TYPE |  | The "options" argument must be of type object. Received type number (5) / rejects TypeError | ERR_INVALID_ARG_TYPE |  | The "options" argument must be of type object. Received type number (5)
+rm bad recursive throws TypeError | ERR_INVALID_ARG_TYPE |  | The "options.recursive" property must be of type boolean. Received type number (1) / throws TypeError | ERR_INVALID_ARG_TYPE |  | The "options.recursive" property must be of type boolean. Received type number (1) / rejects TypeError | ERR_INVALID_ARG_TYPE |  | The "options.recursive" property must be of type boolean. Received type number (1)
+rm bad delay throws RangeError | ERR_OUT_OF_RANGE |  | The value of "options.retryDelay" is out of range. It must be >= 0 && <= 2147483647. Received -1 / throws RangeError | ERR_OUT_OF_RANGE |  | The value of "options.retryDelay" is out of range. It must be >= 0 && <= 2147483647. Received -1 / rejects RangeError | ERR_OUT_OF_RANGE |  | The value of "options.retryDelay" is out of range. It must be >= 0 && <= 2147483647. Received -1
+rm bad retries throws RangeError | ERR_OUT_OF_RANGE |  | The value of "options.maxRetries" is out of range. It must be an integer. Received 1.5 / throws RangeError | ERR_OUT_OF_RANGE |  | The value of "options.maxRetries" is out of range. It must be an integer. Received 1.5 / rejects RangeError | ERR_OUT_OF_RANGE |  | The value of "options.maxRetries" is out of range. It must be an integer. Received 1.5
+rm bad path throws TypeError | ERR_INVALID_ARG_TYPE |  | The "path" argument must be of type string or an instance of Buffer or URL. Received type number (42) / throws TypeError | ERR_INVALID_ARG_TYPE |  | The "path" argument must be of type string or an instance of Buffer or URL. Received type number (42) / rejects TypeError | ERR_INVALID_ARG_TYPE |  | The "path" argument must be of type string or an instance of Buffer or URL. Received type number (42)
+rm file ok / ok / ok
+files left 0
+rm tree ok / ok / ok
+trees left 0 link target kept true
+futimesSync 100000 200000
+futimes null 300000 400000
+futimes bad fd throws RangeError | ERR_OUT_OF_RANGE |  | The value of "fd" is out of range. It must be >= 0 && <= 2147483647. Received -1 / throws RangeError | ERR_OUT_OF_RANGE |  | The value of "fd" is out of range. It must be >= 0 && <= 2147483647. Received -1 / ok
+futimes bad time throws TypeError | ERR_INVALID_ARG_TYPE |  | The "atime" argument must be an instance of Date or an Time in seconds. Received type string ('x') / throws TypeError | ERR_INVALID_ARG_TYPE |  | The "atime" argument must be an instance of Date or an Time in seconds. Received type string ('x') / ok
+futimes closed throws Error | EBADF | futime | EBADF: bad file descriptor, futime / error Error | EBADF | futime | EBADF: bad file descriptor, futime / ok
+statfsSync StatFs type,bsize,frsize,blocks,bfree,bavail,files,ffree number true
+statfsSync bigint StatFs type,bsize,frsize,blocks,bfree,bavail,files,ffree bigint true
+statfs StatFs type,bsize,frsize,blocks,bfree,bavail,files,ffree number true
+statfs bigint StatFs type,bsize,frsize,blocks,bfree,bavail,files,ffree bigint true
+promises statfs StatFs type,bsize,frsize,blocks,bfree,bavail,files,ffree number true StatFs type,bsize,frsize,blocks,bfree,bavail,files,ffree bigint true
+statfs missing throws Error | ENOENT | statfs | ENOENT: no such file or directory, statfs '<root>/nope' / error Error | ENOENT | statfs | ENOENT: no such file or directory, statfs '<root>/nope' / rejects Error | ENOENT | statfs | ENOENT: no such file or directory, statfs '<root>/nope'
+cleaned false

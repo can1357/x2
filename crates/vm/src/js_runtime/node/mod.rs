@@ -14,6 +14,8 @@
 //! and add the helpers built from promises and async generators.
 
 pub(crate) mod events;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+pub(crate) mod fs;
 pub(crate) mod http;
 mod ic;
 pub(crate) mod net;
@@ -45,6 +47,8 @@ use crate::state::VmThread;
 /// Allocation failures and errors raised while the classes are built.
 pub(super) fn module(vm: &mut VmThread, name: &str) -> Option<PyResult<Value>> {
     static EVENTS: StateKey = StateKey::new("js.node.events.module");
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+    static FS: StateKey = StateKey::new("js.node.fs.module");
     static STREAM: StateKey = StateKey::new("js.node.stream.module");
     static NET: StateKey = StateKey::new("js.node.net.module");
     static HTTP: StateKey = StateKey::new("js.node.http.module");
@@ -57,6 +61,8 @@ pub(super) fn module(vm: &mut VmThread, name: &str) -> Option<PyResult<Value>> {
     static WARNING: StateKey = StateKey::new("js.node.warning.module");
     let (key, export): (&'static StateKey, fn(&mut VmThread, Value) -> PyResult<()>) = match name {
         "events" => (&EVENTS, events::export),
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+        "fs" => (&FS, fs::export),
         "stream" => (&STREAM, stream::export),
         "net" => (&NET, net::export),
         "http" => (&HTTP, http::export),

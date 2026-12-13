@@ -2,7 +2,8 @@
 // numeric descriptors are borrowed, never closed, and read/write at their current position.
 import * as errno from "py:errno";
 import * as sys from "py:sys";
-import { closeSync, constants, fstatSync, openSync, promises as fs, statSync, Stats } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, promises as fs, statSync, type Stats } from "node:fs";
+import { statsOf } from "internal:node/fs";
 import * as io from "internal:spawn";
 import { FileSink } from "internal:bun/file-sink";
 import { embedded, standalone } from "internal:bun/embedded";
@@ -89,7 +90,7 @@ class DiskStore implements BlobStore {
 	async stat(): Promise<Stats> {
 		const target = this.target;
 		if (typeof target === "string") return fs.stat(target);
-		return new Stats(await submit("stat", target, true).catch((e: unknown) => uvException(e, "fstat")));
+		return statsOf(await submit("stat", target, true).catch((e: unknown) => uvException(e, "fstat")), false);
 	}
 
 	readSync(): null { return null; }

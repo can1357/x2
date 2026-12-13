@@ -3,7 +3,8 @@
 // closing, including an explicit destroy during a read or a partial write.
 import { Readable, Writable } from "node:stream";
 import { Buffer } from "node:buffer";
-import { codedError, invalidArgType } from "internal:errors";
+import { codedError, invalidArgType, uvException } from "internal:errors";
+import { submit } from "internal:fs";
 import { nextTick } from "internal:loop";
 import { validateBoolean, validateFunction, validateInteger, validateInt32, validateObject } from "internal:validators";
 import { FileHandle, type FileOwner, borrowFile, reserveStream, releaseStream, writeFully, writeVectorFully } from "internal:fs/file-handle";
@@ -14,8 +15,12 @@ type Dynamic = any;
 interface Files {
 	path(input: Dynamic): string;
 	open(path: string, flags: Dynamic, mode: number): Promise<number>;
+	/** Open and the first read as one job: the descriptor, and the bytes or the read's `OSError`. */
+	openRead(path: string, flags: Dynamic, mode: number, length: number, position: number): Promise<[number, Dynamic]>;
 	close(fd: number): Promise<void>;
 }
+/** A first read made with the open: its bytes, or the `OSError` the read failed with. */
+type Prefetched = { bytes: Uint8Array } | { error: unknown };
 function options(input: Dynamic): Dynamic {
 	if (typeof input === "string") return {encoding: input};
 	if (input == null) return {};
@@ -30,6 +35,9 @@ class StreamFile {
 	readonly #onClose: () => void;
 	readonly #flush: boolean;
 	#pending?: Promise<Dynamic>;
+	#prefetched?: Prefetched;
+	/** Set when a read or write job closed the descriptor as the destroy would have; its close error, or null. */
+	#closed?: unknown;
 
 	constructor(stream: Dynamic, files: Files, path: Dynamic, opts: Dynamic, write: boolean) {
 		this.#ops = files; this.#stream = stream; this.#custom = opts.fs;
@@ -66,13 +74,29 @@ class StreamFile {
 		this.#custom[name](...args, (err: unknown, result: Dynamic) => err ? gate.reject(err) : gate.resolve(result));
 		return gate.promise;
 	}
-	async construct(done: Dynamic): Promise<void> {
+	/**
+	 * Opens the path. With `first` (a read stream's first `_read`: its length and position), the
+	 * open job also makes that read, which `read` then hands out instead of a round trip.
+	 */
+	async construct(done: Dynamic, first?: { length: number; position: number }): Promise<void> {
 		const stream = this.#stream;
 		if (stream.fd !== null) { done(); return; }
 		try {
-			stream.fd = this.#custom ? await this.#customCall("open", stream.path, stream.flags, stream.mode) : await this.#ops.open(stream.path, stream.flags, stream.mode);
+			if (this.#custom) {
+				stream.fd = await this.#customCall("open", stream.path, stream.flags, stream.mode);
+			} else if (first) {
+				const [fd, read] = await this.#ops.openRead(stream.path, stream.flags, stream.mode, first.length, first.position);
+				stream.fd = fd;
+				this.#prefetched = read instanceof Uint8Array ? { bytes: read } : { error: read };
+			} else {
+				stream.fd = await this.#ops.open(stream.path, stream.flags, stream.mode);
+			}
 		} catch (e) { done(e); return; }
 		done(); stream.emit("open", stream.fd); stream.emit("ready");
+	}
+	/** Whether a job may close the descriptor itself when it is done with it: what `destroy` closes next. */
+	#mayCloseEarly(autoDestroy: boolean): boolean {
+		return autoDestroy && !this.#custom && !this.#handle && !this.#flush && !this.#stream.destroyed;
 	}
 	async #use<T>(op: string, fn: (fd: number | FileOwner, ...args: Dynamic[]) => Promise<T>, ...args: Dynamic[]): Promise<T> {
 		const pending = this.#handle ? borrowFile(this.#handle, op, fn, ...args) : fn(this.#stream.fd, ...args);
@@ -80,12 +104,38 @@ class StreamFile {
 		try { return await pending; } finally { this.#pending = undefined; }
 	}
 	async read(n: number, pos: number): Promise<Uint8Array> {
+		const prefetched = this.#prefetched;
+		if (prefetched) {
+			this.#prefetched = undefined;
+			if ("error" in prefetched) return uvException(prefetched.error, "read");
+			const { bytes } = prefetched;
+			if (bytes.byteLength <= n) return bytes;
+			this.#prefetched = { bytes: bytes.subarray(n) };
+			return bytes.subarray(0, n);
+		}
+		if (this.#mayCloseEarly(this.#stream._readableState.autoDestroy)) {
+			// The read that finds the end also closes the descriptor, as the destroy after
+			// `end` would: one round trip instead of two.
+			return this.#use("read", async (fd) => {
+				const [bytes, closed] = await submit("readClose", fd, n, pos).catch((error: unknown) => uvException(error, "read"));
+				if (closed !== undefined) this.#closed = closed;
+				return bytes;
+			});
+		}
 		if (!this.#custom) return this.#use("read", io.chunk, n, pos);
 		const buf = Buffer.allocUnsafe(n);
 		const count = await this.#use("read", (fd) => this.#customCall("read", fd, buf, 0, n, pos < 0 ? null : pos));
 		return count === n ? buf : buf.subarray(0, count);
 	}
-	async write(buffers: Uint8Array[], pos: number): Promise<void> {
+	async write(buffers: Uint8Array[], pos: number, last: boolean): Promise<void> {
+		if (last && this.#mayCloseEarly(this.#stream._writableState.autoDestroy)) {
+			// The stream's last write also closes the descriptor, as the destroy after
+			// `finish` would.
+			const bytes = buffers.length === 1 ? buffers[0] : Buffer.concat(buffers);
+			return this.#use("write", async (fd) => {
+				this.#closed = await submit("writeClose", fd, bytes, pos).catch((error: unknown) => uvException(error, "write"));
+			});
+		}
 		if (!this.#custom) {
 			if (buffers.length === 1) return this.#use("write", writeFully, buffers[0], pos);
 			return this.#use("writev", writeVectorFully, buffers, pos);
@@ -114,7 +164,14 @@ class StreamFile {
 		if (handle) handle.off("close", this.#onClose);
 		if (this.#pending) await this.#pending.catch(() => undefined);
 		this.#stream.fd = null;
-		if (handle || fd != null) {
+		if (this.#closed !== undefined) {
+			// A job already closed the descriptor; report its close error as the close would.
+			const closed = this.#closed;
+			this.#closed = undefined;
+			if (closed !== null) {
+				try { uvException(closed, "close"); } catch (e) { error ??= e; }
+			}
+		} else if (handle || fd != null) {
 			if (this.#flush && (!handle || handle.fd >= 0)) {
 				try { await (this.#custom ? this.#customCall("fsync", fd) : handle ? handle.sync() : io.fsync(fd)); } catch (e) { error ??= e; }
 			}
@@ -142,7 +199,11 @@ export function streamClasses(files: Files) {
 		get pending(): boolean { return this.fd === null; }
 		get autoClose(): boolean { return this._readableState.autoDestroy; }
 		set autoClose(value: boolean) { this._readableState.autoDestroy = value; }
-		_construct(done: Dynamic): void { void this.#file.construct(done); }
+		_construct(done: Dynamic): void {
+			// The first `_read` asks for the high-water mark, bounded by `end`.
+			const length = Math.min(this.readableHighWaterMark, this.end - (this.pos ?? 0) + 1);
+			void this.#file.construct(done, length > 0 ? { length, position: this.pos ?? -1 } : undefined);
+		}
 		_destroy(err: unknown, done: Dynamic): void { void this.#file.destroy(err, done); }
 		_read(size: number): void {
 			const n = Math.min(Math.max(1, size), this.end - (this.pos ?? this.bytesRead) + 1);
@@ -175,8 +236,11 @@ export function streamClasses(files: Files) {
 		_write(chunk: Dynamic, encoding: string, done: Dynamic): void { this.#write([typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk], done); }
 		_writev(chunks: Dynamic[], done: Dynamic): void { this.#write(chunks.map((entry) => entry.chunk), done); }
 		#write(buffers: Uint8Array[], done: Dynamic): void {
-			this.#file.write(buffers, this.pos ?? -1).then(() => {
-				let count = 0; for (const buf of buffers) count += buf.byteLength;
+			let count = 0; for (const buf of buffers) count += buf.byteLength;
+			// After `end()`, the write of everything still buffered is the stream's last.
+			const state = this._writableState;
+			const last = state.ending && state.length === count;
+			this.#file.write(buffers, this.pos ?? -1, last).then(() => {
 				this.bytesWritten += count;
 				if (this.pos !== undefined) this.pos += count;
 				done();

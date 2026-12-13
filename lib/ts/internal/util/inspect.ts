@@ -42,6 +42,7 @@
 
 import * as builtins from "py:builtins";
 import * as icu from "internal:icu";
+import { format, formatWithOptions, inspectPlain } from "internal:node/util";
 import {
 	boxedPrimitiveValue, isDate, isForeignPython, isModuleNamespaceObject, isNativeError as isError, isPlainObject,
 	isTypedArray, isWeakMap, isWeakSet, previewEntries, promiseDetails,
@@ -366,9 +367,16 @@ function getUserOptions(ctx: Context): Dynamic {
 
 /**
  * Returns a string representation of `value` (Node's `util.inspect`).
- * Legacy form `inspect(value, showHidden, depth, colors)` is accepted.
+ * Legacy form `inspect(value, showHidden, depth, colors)` is accepted: as in Node, a defined
+ * `depth` or `colors` applies first, then `opts` (`showHidden` when a boolean, else the
+ * options' own keys). The defaulted parameters keep `inspect.length` at 2.
  */
-export function inspect(value: unknown, opts?: Dynamic, ...legacy: Dynamic[]): string {
+export function inspect(value: unknown, opts?: Dynamic, depth: Dynamic = undefined, colors: Dynamic = undefined): string {
+	// Plain data formats natively under the options the native formatter implements.
+	if (depth === undefined && colors === undefined && typeof opts !== "boolean") {
+		const text = inspectPlain(value, opts, inspectDefaultOptions, customInspectSymbol);
+		if (text !== undefined) return text;
+	}
 	const ctx: Context = {
 		showHidden: inspectDefaultOptions.showHidden as boolean,
 		depth: inspectDefaultOptions.depth as number,
@@ -390,13 +398,15 @@ export function inspect(value: unknown, opts?: Dynamic, ...legacy: Dynamic[]): s
 		userOptions: undefined,
 		stylize: stylizeNoColor,
 	};
-	if (legacy.length > 0 || typeof opts === "boolean") {
-		if (opts !== undefined) ctx.showHidden = opts;
-		if (legacy.length >= 1 && legacy[0] !== undefined) ctx.depth = legacy[0];
-		if (legacy.length >= 2 && legacy[1] !== undefined) ctx.colors = legacy[1];
+	if (depth !== undefined) ctx.depth = depth;
+	if (colors !== undefined) ctx.colors = colors;
+	if (typeof opts === "boolean") {
+		ctx.showHidden = opts;
 	} else if (opts !== undefined && opts !== null && typeof opts === "object") {
 		ctx.userOptions = opts;
 		for (const key in opts) {
+			// Node reads the options' own keys only.
+			if (!Object.hasOwn(opts, key)) continue;
 			const v = opts[key];
 			if (key === "showHidden") ctx.showHidden = v;
 			else if (key === "depth") ctx.depth = v;
@@ -1275,17 +1285,16 @@ function tryStringify(arg: unknown): string {
 	}
 }
 
-/** `util.format`: printf-like `%s %d %i %f %j %o %O %c %%`, remaining arguments inspected. */
-export function format(...args: unknown[]): string {
-	return formatWithOptionsInternal(undefined, args);
-}
+/**
+ * `util.format(...args)` (printf-like `%s %d %i %f %j %o %O %c %%`, remaining arguments
+ * inspected) and `util.formatWithOptions(inspectOptions, ...args)` are natives
+ * (internal:node/util) that format plain data themselves and call
+ * {@link formatWithOptionsInternal} for the rest.
+ */
+export { format, formatWithOptions };
 
-/** `util.formatWithOptions`. */
-export function formatWithOptions(inspectOptions: Dynamic, ...args: unknown[]): string {
-	return formatWithOptionsInternal(inspectOptions, args);
-}
-
-function formatWithOptionsInternal(inspectOptions: Dynamic, args: Dynamic[]): string {
+/** Node's `formatWithOptionsInternal`: `util.formatWithOptions(inspectOptions, ...args)`. */
+export function formatWithOptionsInternal(inspectOptions: Dynamic, args: Dynamic[]): string {
 	const first = args[0];
 	const numericSeparator = inspectOptions?.numericSeparator ?? inspectDefaultOptions.numericSeparator;
 	let a = 0;

@@ -1,0 +1,66 @@
+read all 6 "abcdef"
+read eof 4
+read at 3 "gcdeef"
+read options 2 "gcijef"
+read options null 0 next
+read bigint position 2 "efijef"
+read length undefined 0
+read zero 0
+read u32 4 1684234849
+read dataview 4 103
+read not buffer throws TypeError | ERR_INVALID_ARG_TYPE |  | The "buffer" argument must be an instance of Buffer, TypedArray, or DataView. Received type string ('x')
+read bad options throws TypeError | ERR_INVALID_ARG_TYPE |  | The "options" argument must be of type object. Received type number (5)
+read bad offset throws RangeError | ERR_OUT_OF_RANGE |  | The value of "offset" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+read bad length throws RangeError | ERR_OUT_OF_RANGE |  | The value of "length" is out of range. It must be <= 6. Received 7
+read bad position throws TypeError | ERR_INVALID_ARG_TYPE |  | The "position" argument must be of type bigint or integer. Received type string ('1')
+read empty throws TypeError | ERR_INVALID_ARG_VALUE |  | The argument 'buffer' is empty and cannot be written. Received <Buffer >
+read bad fd throws RangeError | ERR_OUT_OF_RANGE |  | The value of "fd" is out of range. It must be >= 0 && <= 2147483647. Received -1
+read closed fd throws Error | EBADF | read | EBADF: bad file descriptor, read
+write buffer 2
+write options 2
+write string 5
+write latin1 2
+write hex 2
+write empty 0
+write u16 2
+write odd hex throws TypeError | ERR_INVALID_ARG_VALUE |  | The argument 'encoding' is invalid for data of length 3. Received 'hex'
+write bad throws TypeError | ERR_INVALID_ARG_TYPE |  | The "buffer" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (42)
+write bad offset throws RangeError | ERR_OUT_OF_RANGE |  | The value of "offset" is out of range. It must be <= 2. Received 3
+write bad length throws RangeError | ERR_OUT_OF_RANGE |  | The value of "length" is out of range. It must be <= 2. Received 3
+write closed fd throws Error | EBADF | write | EBADF: bad file descriptor, write
+contents "YZcdRScafÃ©é!ABCD"
+console 1
+direct 1
+stream 1
+direct 2
+console 2
+direct 3
+whole 1
+console 3
+whole 2
+stream 2
+readSync of a pipe end function
+readFileSync buffer "0123456789"
+readFileSync buffer fn "0123456789"
+readFileSync small buffer throws TypeError | ERR_INVALID_ARG_VALUE |  | The property 'options.buffer.byteLength' is smaller than the file size of 10 bytes. Received 4
+readFileSync bad buffer throws TypeError | ERR_INVALID_ARG_TYPE |  | The "options.buffer" property must be of type function or an instance of Buffer, TypedArray, or DataView. Received type number (5)
+readFileSync fd "0123456789"
+writeFileSync bad data throws TypeError | ERR_INVALID_ARG_TYPE |  | The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (42)
+writeFileSync bad flag throws TypeError | ERR_INVALID_ARG_VALUE |  | The argument 'flags' is invalid. Received 'nope'
+writeFileSync bad flush throws TypeError | ERR_INVALID_ARG_TYPE |  | The "options.flush" property must be of type boolean. Received type number (1)
+writeFileSync bad encoding throws TypeError | ERR_INVALID_ARG_VALUE |  | The argument 'encoding' is invalid encoding. Received 'nope'
+writeFileSync base64 "hello"
+appendFileSync fd "!ello"
+aborted callback error AbortError | ABORT_ERR |  | The operation was aborted false
+aborted write callback error AbortError | ABORT_ERR |  | The operation was aborted
+aborted read rejects AbortError | ABORT_ERR |  | The operation was aborted
+aborted write rejects AbortError | ABORT_ERR |  | The operation was aborted
+live signal read "!ello"
+buffer read "!ello"
+iterable write "abc"
+iterable append "abcde"
+bad data rejects TypeError | ERR_INVALID_ARG_TYPE |  | The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (42)
+fd path rejects TypeError | ERR_INVALID_ARG_TYPE |  | The "path" argument must be of type string or an instance of Buffer or URL. Received type number (0)
+callback buffer "\"abcde\""
+callback fd "\"abcde\""
+callback append fd "\"abcdef\""

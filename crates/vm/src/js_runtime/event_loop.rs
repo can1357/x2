@@ -168,6 +168,28 @@ pub(in crate::js_runtime) fn wait(backend: Backend, timeout_ms: i32) -> io::Resu
     Ok(())
 }
 
+/// Watches the loop for events for up to `limit` without sleeping: true when it has them.
+/// Waiting briefly this way for a result due within microseconds (a pool thread's system
+/// call) saves the scheduler's wake-up of a sleeping thread, which costs more.
+///
+/// Called with the GIL released, like [`wait`], which follows when this returns false.
+#[cfg(unix)]
+pub(in crate::js_runtime) fn spin(backend: Backend, limit: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        let mut descriptor = libc::pollfd { fd: backend.0, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one live record; the loop owning the descriptor outlives the call.
+        if unsafe { libc::poll(&raw mut descriptor, 1, 0) } != 0 {
+            // Readable, or an error the following wait reports.
+            return true;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        std::hint::spin_loop();
+    }
+}
+
 /// [`wait`] on Windows: a completion port has no descriptor to select on, so take one
 /// completion packet (everything libuv waits for arrives there, `uv_async_send` included) with
 /// the loop's own port and put it straight back, leaving the loop as the wait found it.

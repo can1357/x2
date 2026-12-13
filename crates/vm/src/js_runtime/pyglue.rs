@@ -15,6 +15,8 @@ static MODULE: StateKey = StateKey::new("js.library.py");
 static METHODS: &[MethodDef] = &[
     MethodDef::static_method("callKw", NativeFn::Positional { min: 3, max: 3, f: call_kw }),
     MethodDef::static_method("importModule", NativeFn::OneArg(import_module)),
+    MethodDef::static_method("importLibrary", NativeFn::OneArg(import_library)),
+    MethodDef::static_method("defineLazyExports", NativeFn::Positional { min: 3, max: 3, f: define_lazy_exports }),
 ];
 
 /// Returns the interpreter-local Python interop helpers without modifying `sys.modules`.
@@ -38,6 +40,22 @@ fn import_module(rt: &mut Rt, _: Value, name: Value) -> PyResult<Value> {
         return Err(type_error(rt, "Python module name must be a string"));
     }
     import::import_module(vm_of(rt), name)
+}
+
+/// Loads a built-in library module (`internal:…`, `node:…`) on first use and returns its
+/// export namespace.
+fn import_library(rt: &mut Rt, _: Value, specifier: Value) -> PyResult<Value> {
+    let Some(specifier) = Gc::<Str>::exact(specifier) else {
+        return Err(type_error(rt, "Library specifier must be a string"));
+    };
+    let module = super::library::load(vm_of(rt), &super::rust_text(specifier))?;
+    super::modules::exported(rt, module)
+}
+
+/// `defineLazyExports(import.meta, holder, names)`: accessor-backed exports of the calling
+/// library module ([`super::modules::define_lazy_exports`]).
+fn define_lazy_exports(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    super::modules::define_lazy_exports(rt, args[0], args[1], args[2]).map(|()| Value::UNDEFINED)
 }
 
 fn call_kw(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

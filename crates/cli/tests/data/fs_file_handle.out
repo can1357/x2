@@ -1,0 +1,78 @@
+class FileHandle true number true
+keys _events,_eventsCount,_maxListeners,close _events,_eventsCount,_maxListeners,close,Symbol(shapeMode),Symbol(kCapture),Symbol(kHandle),Symbol(kFd),Symbol(kRefs),Symbol(kClosePromise)
+proto true 0 false function function
+close own function close 0 true
+async id number true
+read 4 "0123" true bytesRead,buffer
+read at 3 "\u0000\u0000abc\u0000"
+read options 4 "4567"
+read params 3 "123"
+read default 2 16384 "ef"
+read none 0
+read u16 4 12592,13106
+read bad offset throws RangeError | ERR_OUT_OF_RANGE |  | The value of "offset" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+read bad length throws RangeError | ERR_OUT_OF_RANGE |  | The value of "length" is out of range. It must be <= 4. Received 9
+read bad position throws TypeError | ERR_INVALID_ARG_TYPE |  | The "position" argument must be of type bigint or integer. Received type string ('x')
+read empty buffer throws TypeError | ERR_INVALID_ARG_VALUE |  | The argument 'buffer' is empty and cannot be written. Received <Buffer >
+read not buffer throws TypeError | ERR_INVALID_ARG_TYPE |  | The "options" argument must be of type object. Received type number (42)
+write 2 "WXYZ" true bytesWritten,buffer
+write options 2
+write string 2 hi
+write hex 2
+write empty 0
+write odd hex throws TypeError | ERR_INVALID_ARG_VALUE |  | The argument 'encoding' is invalid for data of length 3. Received 'hex'
+write bad throws TypeError | ERR_INVALID_ARG_TYPE |  | The "buffer" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (42)
+write bad offset throws RangeError | ERR_OUT_OF_RANGE |  | The value of "offset" is out of range. It must be <= 2. Received 5
+after writes "XY23QRhiÊþabcdef"
+readv 5 "XY2" "3Q" true
+writev 4 2
+writev empty 0
+readv bad throws TypeError | ERR_INVALID_ARG_TYPE |  | The "buffers" argument must be an ArrayBufferView[]. Received an instance of Array
+stat Stats 16 true
+stat bigint bigint
+truncate 5
+truncate 0 0
+truncate bad throws TypeError | ERR_INVALID_ARG_TYPE |  | The "len" argument must be of type number. Received type string ('x')
+sync undefined undefined
+chmod 640
+chmod bad throws TypeError | ERR_INVALID_ARG_VALUE |  | The argument 'mode' must be a 32-bit unsigned integer or an octal string. Received 'abc'
+chown ok
+utimes 1000000 2000000
+file "first line\nsecond line\nthird line\n"
+readFile at end 0
+readFile utf8 "first line\nsecond line\nthird line\n"
+readFile latin1 "first line\nsecond line\nthird line\n"
+readFile bad encoding throws TypeError | ERR_INVALID_ARG_VALUE |  | The argument 'encoding' is invalid encoding. Received 'nope'
+iterable "first line\nsecond line\nthird line\ngen chunks"
+readLines one,two,three -1
+createReadStream "two\nthree\n" -1
+createWriteStream "streamed\n" -1
+closing true -1 1
+closed undefined 1
+close again undefined 1
+closed read throws Error | EBADF | read | file closed
+closed write throws Error | EBADF | write | file closed
+closed readv throws Error | EBADF | readv | file closed
+closed writev throws Error | EBADF | writev | file closed
+closed stat throws Error | EBADF | fstat | file closed
+closed truncate throws Error | EBADF | ftruncate | file closed
+closed sync throws Error | EBADF | fsync | file closed
+closed datasync throws Error | EBADF | fdatasync | file closed
+closed chmod throws Error | EBADF | fchmod | file closed
+closed chown throws Error | EBADF | fchown | file closed
+closed utimes throws Error | EBADF | futimes | file closed
+closed readFile throws Error | EBADF | readFile | file closed
+closed writeFile throws Error | EBADF | writeFile | file closed
+closed appendFile throws Error | EBADF | writeFile | file closed
+web stream closed Error | ERR_INVALID_STATE |  | Invalid state: The FileHandle is closed
+promises readFile closed throws RangeError | ERR_OUT_OF_RANGE |  | The value of "fd" is out of range. It must be >= 0 && <= 2147483647. Received -1
+close pending true true
+pending read 3 "one" 2 undefined -1
+using function 14
+disposed -1
+promises on handle "via promises!"
+open missing throws Error | ENOENT | open | ENOENT: no such file or directory, open '<dir>/nope'
+open bad flags throws TypeError | ERR_INVALID_ARG_VALUE |  | The argument 'flags' is invalid. Received 'z'
+web stream "one\ntwo\nthree\n"
+web stream locked Error | ERR_INVALID_STATE |  | Invalid state: The FileHandle is locked
+web closed -1

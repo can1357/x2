@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
-import { Stats, closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { type Stats, closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { statsOf } from "internal:node/fs";
 import { ENODEV } from "py:errno";
 import { blobBytes, blobBytesSync, blobInternal, createBlob, type Blob, type BlobInternal } from "internal:blob";
 import { describeReceived, invalidArguments, invalidArgValue, systemError } from "internal:bun/errors";
@@ -103,7 +104,7 @@ async function readPath(path: string, start: number, length: number): Promise<Ui
 	const fd: number = await submit("open", path, READ_FLAGS, 0).catch((err: unknown) => uvException(err, "open", path));
 	try {
 		const stat = await submit("stat", fd, true).catch((err: unknown) => uvException(err, "fstat", path));
-		const count = fileLength(new Stats(stat), path, start, length);
+		const count = fileLength(statsOf(stat, false), path, start, length);
 		return new Uint8Array(await submit("readRange", fd, start, count).catch((err: unknown) => uvException(err, "read", path)));
 	} finally { await submit("close", fd); }
 }

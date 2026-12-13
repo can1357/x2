@@ -2600,18 +2600,6 @@ export function colorsFor(fd: number, env: Record<string, string | undefined>): 
     return posix.isatty(fd);
 }
 
-/** Whether the console colors what it writes to `fd` (1 or 2), decided once per stream. */
-const streamColors = new Map<number, boolean>();
-
-function consoleColors(fd: number): boolean {
-    let colors = streamColors.get(fd);
-    if (colors === undefined) {
-        colors = colorsFor(fd, process.env);
-        streamColors.set(fd, colors);
-    }
-    return colors;
-}
-
 /** One console argument that is not a string: Bun's formatter at the console depth. */
 function consoleValue(value: unknown, colors: boolean): string {
     return inspect(value, { colors, depth: CONSOLE_DEPTH });
@@ -2680,8 +2668,7 @@ function substitute(text: string, args: readonly unknown[], start: number, color
  * formatter at the console depth, separated by spaces; a string with `%` followed by more
  * arguments is a format string taking them.
  */
-export function formatLog(args: readonly unknown[], fd: number): string {
-    const colors = consoleColors(fd);
+export function formatLog(args: readonly unknown[], colors: boolean): string {
     if (args.length === 1) return formatLogValue(args[0], colors);
     const parts: string[] = [];
     let index = 0;
@@ -2706,10 +2693,10 @@ export function formatLog(args: readonly unknown[], fd: number): string {
 }
 
 /** `console.dir(value, options)`: the value at `options.depth` (the console depth by default). */
-export function formatDir(value: unknown, options: unknown, fd: number): string {
+export function formatDir(value: unknown, options: unknown, colors: boolean): string {
     const depth = options !== null && typeof options === "object" ? (options as Dynamic).depth : undefined;
     return inspect(value, {
-        colors: consoleColors(fd),
+        colors,
         depth: typeof depth === "number" ? depth : depth === null ? Number.POSITIVE_INFINITY : CONSOLE_DEPTH,
     });
 }
@@ -2816,9 +2803,9 @@ function formatLogValue(value: unknown, colors: boolean): string {
     return typeof value === "string" ? value : consoleValue(value, colors);
 }
 
-/** `console.table(data, properties)` written to `fd`. */
-export function consoleTable(data: unknown, properties: unknown, fd: number): string {
-    return formatTable(data, properties, consoleColors(fd));
+/** `console.table(data, properties)`. */
+export function consoleTable(data: unknown, properties: unknown, colors: boolean): string {
+    return formatTable(data, properties, colors);
 }
 
 /** `Bun.inspect.table(data, properties?, options?)`: `properties` may be the options. */

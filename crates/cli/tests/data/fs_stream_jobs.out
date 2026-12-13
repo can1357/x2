@@ -1,0 +1,17 @@
+whole open, ready, data "abcdefghij", end, close
+range open, ready, data "cdef", end, close
+small hwm open, ready, data "abcd", data "efgh", data "ij", end, close
+missing error ENOENT open, close
+directory open, ready, error EISDIR read, close
+appended open, ready, data "one", data "two", end, close
+bytesRead 6
+autoClose false fd open 6
+write open, ready, finish, close
+written xyz
+write buffered open, ready, finish, close
+written 290
+write start open, ready, finish, close
+written 0,__2,
+write flush open, ready, finish, close
+write bad dir error ENOENT open, close
+total 1800 299

@@ -206,6 +206,26 @@ pub(super) fn exact_raw_write(rt: &mut Rt, raw: Value, data: &[u8]) -> Option<Py
     })
 }
 
+/// The open, writable descriptor of an exact `FileIO` whose instance dictionary does not
+/// shadow `write`, for a caller that writes to it directly (the JavaScript console, through
+/// [`super::text::write_direct`]); `None` for any other raw stream.
+#[cfg(unix)]
+pub(super) fn direct_descriptor(rt: &mut Rt, raw: Value) -> Option<i32> {
+    // SAFETY: built-in I/O runs on the runtime embedded in a live VmThread.
+    if !unsafe { VmThread::from_rt(rt) }.is_registered_exact(raw, &FILE_IO) {
+        return None;
+    }
+    if let Some(attributes) = objects::attrs::existing_dict(rt, raw) {
+        let key = intern::intern_static(rt, "write").ok()?;
+        if dict::lookup_fast(rt, attributes, key) != Some(None) {
+            return None;
+        }
+    }
+    let file = state(&raw);
+    let descriptor = file.descriptor.get();
+    (descriptor >= 0 && file.writable.get()).then_some(descriptor)
+}
+
 /// Whether an exact `FileIO` is closed, read from its descriptor as CPython's
 /// `_PyFileIO_closed` does for a buffered stream's `fast_closed_checks`. The caller already
 /// knows `raw` is an exact `FileIO` (`FileIO` is immutable: an instance's class never changes;

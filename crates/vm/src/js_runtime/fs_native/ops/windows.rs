@@ -207,6 +207,7 @@ pub(super) fn execute(request: Request) -> io::Result<Output> {
         }
         Request::Realpath(path) => realpath(&wide(&path)).map(|path| Output::Path(narrow(&path))),
         Request::Access { path, mode } => access(&wide(&path), mode).map(unit),
+        Request::Whole(_) => unreachable!("`Request::execute` runs whole jobs"),
     }
 }
 

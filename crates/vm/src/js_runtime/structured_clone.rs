@@ -58,9 +58,6 @@ static HOST_CLONERS: StateKey = StateKey::new("js.structuredClone.hostCloners");
 /// Private brand check and batch ownership mover registered by the MessagePort module.
 static PORT_BRAND: StateKey = StateKey::new("js.structuredClone.portBrand");
 static MOVE_PORTS: StateKey = StateKey::new("js.structuredClone.movePorts");
-/// The FileHandle module alone can inspect its private state and construct a new wrapper.
-static FILE_OWNER: StateKey = StateKey::new("js.structuredClone.fileOwner");
-static RESTORE_FILE: StateKey = StateKey::new("js.structuredClone.restoreFile");
 /// The `internal:clone` module.
 static CLONE_MODULE: StateKey = StateKey::new("js.library.clone");
 
@@ -82,7 +79,6 @@ static CLONE_FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("registerHostCloner", NativeFn::Positional { min: 1, max: 1, f: register_host_cloner })
         .with_sig(&REGISTER_HOST_CLONER),
     MethodDef::method("registerMessagePortTransfer", NativeFn::Positional { min: 2, max: 2, f: register_port_transfer }),
-    MethodDef::method("registerFileHandleTransfer", NativeFn::Positional { min: 2, max: 2, f: register_file_transfer }),
     MethodDef::method("isFileHandle", NativeFn::Positional { min: 1, max: 1, f: file_brand }),
 ];
 
@@ -142,34 +138,26 @@ pub(super) fn is_message_port(rt: &mut Rt, value: Value) -> PyResult<bool> {
     Ok(!brand.is_unbound() && call::call(rt, brand, &[value], Value::NONE)? == Value::TRUE)
 }
 
-fn register_file_transfer(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let owner = args[0];
-    let restore = args[1];
-    if !vm_of(rt).state(&FILE_OWNER).is_unbound() || !is_callable(rt, owner) || !is_callable(rt, restore) {
-        return Err(type_error(rt, "Invalid FileHandle transfer registration"));
-    }
-    let vm = vm_of(rt);
-    vm.set_state(&FILE_OWNER, owner);
-    vm.set_state(&RESTORE_FILE, restore);
-    Ok(Value::UNDEFINED)
+/// Undefined for other objects, false for a busy FileHandle when validating, else its
+/// descriptor's owner (`node::fs`'s private state, never user properties).
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
+pub(super) fn file_owner(rt: &mut Rt, value: Value, validate: bool) -> PyResult<Value> {
+    super::node::fs::transfer_owner(rt, value, validate)
 }
 
-/// Undefined for other objects, false for a busy FileHandle when validating, else its
-/// private descriptor cell. The hook reads private slots only, never user properties.
-pub(super) fn file_owner(rt: &mut Rt, value: Value, validate: bool) -> PyResult<Value> {
-    let hook = vm_of(rt).state(&FILE_OWNER);
-    if hook.is_unbound() { return Ok(Value::UNDEFINED); }
-    call::call(rt, hook, &[value, Value::from_bool(validate)], Value::NONE)
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows)))]
+pub(super) fn file_owner(_: &mut Rt, _: Value, _: bool) -> PyResult<Value> {
+    Ok(Value::UNDEFINED)
 }
 
 fn file_brand(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::from_bool(!file_owner(rt, args[0], false)?.is_undefined()))
 }
 
+/// A `FileHandle` over a received descriptor owner.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten"))]
 pub(super) fn restore_file(rt: &mut Rt, owner: Value) -> PyResult<Value> {
-    let restore = vm_of(rt).state(&RESTORE_FILE);
-    call::call(rt, restore, &[owner], Value::NONE)
+    super::node::fs::from_owner(rt, owner)
 }
 
 /// The clone a registered host cloner makes of the class instance `value`, if any.

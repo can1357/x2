@@ -397,6 +397,8 @@ fn packed(rt: &mut Rt, args: &[Value], source: Value) -> PyResult<Packed> {
         msg.ports.extend((0..list::len(ports)).map(|i| take_port(ports, i)));
         for i in 0..nfiles {
             msg.files.push(native::get::<FileOwner>(&owners[i]).expect("validated FileHandle").take().expect("live descriptor"));
+            let file = list::item_at(files.expect("files to move"), i).expect("validated FileHandle");
+            super::node::fs::transferred(rt, file)?;
         }
         Ok(msg)
     })
@@ -593,9 +595,6 @@ fn receive(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             list::append(rt, ports, fresh)?;
         }
         if !msg.files.is_empty() {
-            // A worker need not have imported fs itself. Install its FileHandle methods in
-            // this interpreter before handing it any descriptors; on failure the packet drops.
-            library::load(vm_of(rt), "node:fs")?;
             let files = list::with_capacity(rt, msg.files.len())?;
             let list = files.value(rt);
             list::append(rt, entry, list)?;

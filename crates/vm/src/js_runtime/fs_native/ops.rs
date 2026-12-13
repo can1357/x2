@@ -27,7 +27,7 @@
 //! Python errno (`errno` module numbering of the platform) as its raw OS error; Windows codes
 //! are mapped at that boundary.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io;
 use std::sync::Arc;
 
@@ -43,6 +43,7 @@ mod paths;
 use paths::uv_call;
 
 mod fd;
+pub(super) use fd::{read_now, write_now};
 
 /// One parsed `submit` call: owned values only, no VM references.
 pub(super) enum Request {
@@ -78,6 +79,50 @@ pub(super) enum Request {
     Realpath(CString),
     /// `access(path, mode)`.
     Access { path: CString, mode: c_int },
+    /// Several system calls in one job ([`Whole`]).
+    Whole(Whole),
+}
+
+/// The operations `fs.readFile` and `fs.writeFile` make of a path, run as one job: one trip
+/// to the thread pool and one completion instead of one per system call. A failed call ends
+/// the job with Node's error for it ([`Output::Failed`]); a descriptor the job opened is
+/// closed on every path.
+pub(super) enum Whole {
+    /// `readFile(path, flags, named)`: open, read to the end, close. With `named` (Node's
+    /// asynchronous `ReadFileJob`) a failed read names the path too.
+    ReadFile { path: CString, flags: c_int, named: bool },
+    /// `writeFile(path, flags, mode, data, flush)`: open, write all of `data`, `fsync` when
+    /// `flush`, close.
+    WriteFile { path: CString, flags: c_int, mode: c_int, data: Vec<u8>, flush: bool },
+    /// `openRead(path, flags, mode, length, position)`: a `ReadStream`'s open and its first
+    /// read. The descriptor is the caller's even when the read fails.
+    OpenRead { path: CString, flags: c_int, mode: c_int, length: usize, position: i64 },
+    /// `readClose(fd, length, position)`: a `ReadStream`'s read that closes the borrowed
+    /// descriptor when it finds the end (0 bytes), as the stream's destroy would next.
+    ReadClose { fd: c_int, length: usize, position: i64 },
+    /// `writeClose(fd, data, position)`: a `WriteStream`'s last write, then the close its
+    /// destroy would make.
+    WriteClose { fd: c_int, data: Vec<u8>, position: i64 },
+    /// `mkdirp(path, mode)`: `mkdir` with `recursive`. A missing parent is made before its
+    /// child is tried again; an existing directory counts as made, but not by this call. The
+    /// first directory it made, or `undefined`.
+    MakeTree { path: CString, mode: c_int },
+    /// `readFd(fd)`: a borrowed descriptor read from its position to the end, as Node's
+    /// `readFile` of a descriptor: an `fstat` for the size, then reads.
+    ReadFd(c_int),
+    /// `writeFd(fd, data, flush)`: all of `data` written to a borrowed descriptor, then
+    /// `fsync` when `flush`.
+    WriteFd { fd: c_int, data: Vec<u8>, flush: bool },
+    /// `readTree(path)`: `readdir` with `recursive`, breadth first as Node's
+    /// `readdirRecursive`: each directory's sorted entries, then those of the directories
+    /// (and links to directories) among them, in order.
+    ReadTree(CString),
+    /// `remove(path, recursive, force, maxRetries, retryDelay)`: `rm` as Node's
+    /// `validateRmOptions` and `rimraf` run it: an `lstat`, then `unlink` or, for a
+    /// directory with `recursive`, `rmtree`, retried after `EBUSY`, `EMFILE`, `ENFILE`,
+    /// `ENOTEMPTY` and `EPERM` up to `maxRetries` times, `retryDelay` ms more each time.
+    /// `force` ignores a missing path.
+    Remove { path: CString, recursive: bool, force: bool, retries: u32, delay: u32 },
 }
 
 /// What `stat` inspects.
@@ -108,6 +153,21 @@ pub(super) enum Output {
     Entries(Vec<(Vec<u8>, u32)>),
     /// `realpath`'s path.
     Path(Vec<u8>),
+    /// A [`Whole`] job's failed system call: `uvException`'s syscall name, the path Node's
+    /// message names (only for `open`), and the error.
+    Failed { syscall: &'static str, path: Option<Vec<u8>>, error: io::Error },
+    /// `openRead`'s descriptor and its read: `[fd, chunk or OSError]`.
+    Opened { fd: Descriptor, read: io::Result<Vec<u8>> },
+    /// `readClose`'s chunk and, when it was the end, the close: `[chunk, undefined]`,
+    /// `[chunk, null]` (closed) or `[chunk, OSError]` (the close failed).
+    ReadClosed { chunk: Vec<u8>, closed: Option<io::Result<()>> },
+    /// `writeClose`'s close: `null`, or the close's `OSError`.
+    WriteClosed(io::Result<()>),
+    /// `readTree`'s directories: each one's path relative to the root (empty for the root)
+    /// and its entries as [`Output::Entries`] has them.
+    Tree(Vec<(Vec<u8>, Vec<(Vec<u8>, u32)>)>),
+    /// `remove` of a directory without `recursive` (Node's `ERR_FS_EISDIR`).
+    IsDirectory,
 }
 
 /// An owned descriptor number (POSIX, or a CRT descriptor on Windows), closed on drop.
@@ -129,24 +189,24 @@ impl Drop for Descriptor {
     }
 }
 
-/// The `os.stat_result` fields the TypeScript `Stats` reads. Times are `(seconds,
-/// nanoseconds)` since the Unix epoch; `birth` is `st_birthtime` (Darwin and Windows).
+/// The `os.stat_result` fields a `Stats` holds. Times are `(seconds, nanoseconds)` since the
+/// Unix epoch; `birth` is `st_birthtime` (Darwin and Windows).
 #[derive(Default)]
-pub(super) struct Stat {
-    pub(super) mode: u32,
-    pub(super) ino: u128,
-    pub(super) dev: i128,
-    pub(super) nlink: u64,
-    pub(super) uid: u32,
-    pub(super) gid: u32,
-    pub(super) size: i64,
-    pub(super) blksize: i64,
-    pub(super) blocks: i64,
-    pub(super) rdev: i128,
-    pub(super) atime: (i64, i64),
-    pub(super) mtime: (i64, i64),
-    pub(super) ctime: (i64, i64),
-    pub(super) birth: Option<(i64, i64)>,
+pub(in crate::js_runtime) struct Stat {
+    pub(in crate::js_runtime) mode: u32,
+    pub(in crate::js_runtime) ino: u128,
+    pub(in crate::js_runtime) dev: i128,
+    pub(in crate::js_runtime) nlink: u64,
+    pub(in crate::js_runtime) uid: u32,
+    pub(in crate::js_runtime) gid: u32,
+    pub(in crate::js_runtime) size: i64,
+    pub(in crate::js_runtime) blksize: i64,
+    pub(in crate::js_runtime) blocks: i64,
+    pub(in crate::js_runtime) rdev: i128,
+    pub(in crate::js_runtime) atime: (i64, i64),
+    pub(in crate::js_runtime) mtime: (i64, i64),
+    pub(in crate::js_runtime) ctime: (i64, i64),
+    pub(in crate::js_runtime) birth: Option<(i64, i64)>,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -212,7 +272,7 @@ pub(super) fn parse(rt: &mut Rt, args: &[Value]) -> PyResult<(Request, Option<Ar
             target: stat_target(rt, at(1))?,
             follow: bool_arg(rt, at(2), "follow")?,
         },
-        "copyFile" | "chmod" | "lchmod" | "chown" | "lchown" | "link" | "symlink" | "readlink" | "truncate" | "utimes"
+        "copyFile" | "chmod" | "lchmod" | "chown" | "lchown" | "link" | "symlink" | "readlink" | "mkdtemp" | "truncate" | "utimes"
         | "lutimes" | "statfs" => Request::PathOp(paths::parse(rt, &op, args)?),
         "readdir" => Request::Readdir(path_arg(rt, at(1))?),
         "mkdir" => Request::Mkdir {
@@ -227,10 +287,66 @@ pub(super) fn parse(rt: &mut Rt, args: &[Value]) -> PyResult<(Request, Option<Ar
             to: path_arg(rt, at(2))?,
         },
         "realpath" => Request::Realpath(path_arg(rt, at(1))?),
+        // `fs.realpath` (not `.native`): `..` folds before links are followed, as
+        // `path.resolve` does.
+        "realpathResolved" => Request::Realpath(lexical_absolute(&path_arg(rt, at(1))?)),
         "access" => Request::Access {
             path: path_arg(rt, at(1))?,
             mode: int32_arg(rt, at(2), "mode")?,
         },
+        "readFile" => Request::Whole(Whole::ReadFile {
+            path: path_arg(rt, at(1))?,
+            flags: int32_arg(rt, at(2), "flags")?,
+            named: at(3) == Value::TRUE,
+        }),
+        "writeFile" => Request::Whole(Whole::WriteFile {
+            path: path_arg(rt, at(1))?,
+            flags: int32_arg(rt, at(2), "flags")?,
+            mode: int32_arg(rt, at(3), "mode")?,
+            data: match Gc::<Str>::downcast(at(4)) {
+                Some(text) => utf8_lossy(text),
+                None => bytes_arg(rt, at(4))?,
+            },
+            flush: bool_arg(rt, at(5), "flush")?,
+        }),
+        "openRead" => Request::Whole(Whole::OpenRead {
+            path: path_arg(rt, at(1))?,
+            flags: int32_arg(rt, at(2), "flags")?,
+            mode: int32_arg(rt, at(3), "mode")?,
+            length: length_arg(rt, at(4))?,
+            position: position_arg(rt, at(5))?,
+        }),
+        "mkdirp" => Request::Whole(Whole::MakeTree {
+            path: path_arg(rt, at(1))?,
+            mode: int32_arg(rt, at(2), "mode")?,
+        }),
+        "readTree" => Request::Whole(Whole::ReadTree(path_arg(rt, at(1))?)),
+        "readFd" => Request::Whole(Whole::ReadFd(int32_arg(rt, at(1), "fd")?)),
+        "writeFd" => Request::Whole(Whole::WriteFd {
+            fd: int32_arg(rt, at(1), "fd")?,
+            data: match Gc::<Str>::downcast(at(2)) {
+                Some(text) => utf8_lossy(text),
+                None => bytes_arg(rt, at(2))?,
+            },
+            flush: bool_arg(rt, at(3), "flush")?,
+        }),
+        "remove" => Request::Whole(Whole::Remove {
+            path: path_arg(rt, at(1))?,
+            recursive: bool_arg(rt, at(2), "recursive")?,
+            force: bool_arg(rt, at(3), "force")?,
+            retries: u32::try_from(integer(at(4)).unwrap_or(-1)).map_err(|_| type_error(rt, "internal:fs: invalid retry count"))?,
+            delay: u32::try_from(integer(at(5)).unwrap_or(-1)).map_err(|_| type_error(rt, "internal:fs: invalid retry delay"))?,
+        }),
+        "readClose" => Request::Whole(Whole::ReadClose {
+            fd: int32_arg(rt, at(1), "fd")?,
+            length: length_arg(rt, at(2))?,
+            position: position_arg(rt, at(3))?,
+        }),
+        "writeClose" => Request::Whole(Whole::WriteClose {
+            fd: int32_arg(rt, at(1), "fd")?,
+            data: bytes_arg(rt, at(2))?,
+            position: position_arg(rt, at(3))?,
+        }),
         _ => return Err(type_error(rt, format_args!("unknown internal:fs operation '{op}'"))),
     };
     Ok((request, lease))
@@ -278,6 +394,79 @@ pub(super) fn materialize(rt: &mut Rt, out: Output) -> PyResult<Value> {
             Ok(items.value(rt))
         }
         Output::Path(path) => decode_path(rt, &path),
+        Output::Failed { syscall, path, error } => Err(node_failure(rt, syscall, path.as_deref(), error)),
+        Output::Opened { fd, read } => {
+            let fd = Value::int(i64::from(fd.into_raw())).expect("a descriptor is a small int");
+            abi::rooted(rt, 1, |rt, roots| {
+                let read = match read {
+                    Ok(bytes) => crate::js_runtime::buffers::uint8_from_vec(rt, bytes)?,
+                    Err(error) => os_error_value(rt, error),
+                };
+                roots.set(0, read);
+                list::from_slice(rt, &[fd, roots[0]])
+            })
+        }
+        Output::ReadClosed { chunk, closed } => abi::rooted(rt, 2, |rt, roots| {
+            let chunk = crate::js_runtime::buffers::uint8_from_vec(rt, chunk)?;
+            roots.set(0, chunk);
+            let closed = match closed {
+                None => Value::UNDEFINED,
+                Some(Ok(())) => Value::NONE,
+                Some(Err(error)) => os_error_value(rt, error),
+            };
+            roots.set(1, closed);
+            list::from_slice(rt, &[roots[0], roots[1]])
+        }),
+        Output::WriteClosed(closed) => Ok(match closed {
+            Ok(()) => Value::NONE,
+            Err(error) => os_error_value(rt, error),
+        }),
+        // `node:fs` shapes these itself (`fs_native::shape_output`).
+        Output::Tree(_) | Output::IsDirectory => Err(type_error(rt, "internal:fs: this operation's result is node:fs's to shape")),
+    }
+}
+
+/// The `OSError` [`failure`] raises for `error`, as a value to hand back instead of throwing.
+fn os_error_value(rt: &mut Rt, error: io::Error) -> Value {
+    let _raised = failure(rt, error);
+    rt.take_exception()
+}
+
+/// A nonnegative byte count argument.
+fn length_arg(rt: &mut Rt, value: Value) -> PyResult<usize> {
+    integer(value)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| type_error(rt, "internal:fs: invalid length"))
+}
+
+/// A file position argument: an integer of at least -1 (the current position).
+fn position_arg(rt: &mut Rt, value: Value) -> PyResult<i64> {
+    integer(value).filter(|n| *n >= -1).ok_or_else(|| type_error(rt, "internal:fs: invalid position"))
+}
+
+/// Throws Node's error for a failed system call of a [`Whole`] job: `internal:errors`'
+/// `uvException(error, syscall, path)` (`ENOENT: no such file or directory, open 'x'`).
+fn node_failure(rt: &mut Rt, syscall: &'static str, path: Option<&[u8]>, error: io::Error) -> Raised {
+    let _raised = failure(rt, error);
+    let exception = rt.take_exception();
+    let thrown = abi::rooted(rt, 3, |rt, roots| {
+        roots.set(0, exception);
+        let name = intern::intern_static(rt, syscall)?;
+        roots.set(1, name);
+        let count = match path {
+            Some(path) => {
+                let path = decode_path(rt, path)?;
+                roots.set(2, path);
+                3
+            }
+            None => 2,
+        };
+        let args = [roots[0], roots[1], roots[2]];
+        crate::js_runtime::node::call_export(rt, "internal:errors", "uvException", &args[..count])
+    });
+    match thrown {
+        Err(raised) => raised,
+        Ok(_) => type_error(rt, "uvException returned instead of throwing"),
     }
 }
 
@@ -358,10 +547,48 @@ pub(super) fn stat_target(rt: &mut Rt, value: Value) -> PyResult<StatTarget> {
 }
 
 /// A path argument (a string, encoded with [`FS_ERRORS`], or Python bytes) as a C string.
+/// Calls `f` with a stack-allocated NUL-terminated view of a short ASCII string path
+/// without allocating a `CString` or looking up the filesystem encoding; `None` falls back.
+#[cfg(unix)]
+fn with_ascii_path<R>(value: Value, f: impl FnOnce(&CStr) -> R) -> Option<R> {
+    let text = Gc::<Str>::exact(value)?;
+    if !string::is_ascii(text) {
+        return None;
+    }
+    let units = string::narrow_units(&text)?;
+    if units.len() >= 512 || units.contains(&0) {
+        return None;
+    }
+    let mut buf = [0u8; 512];
+    buf[..units.len()].copy_from_slice(units);
+    // SAFETY: `units` has no NUL byte and `buf[units.len()]` is 0.
+    let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&buf[..=units.len()]) };
+    Some(f(cstr))
+}
+
+/// Fast synchronous `stat`/`lstat` for a short ASCII string path; `None` falls back to `path_arg`.
+#[cfg(unix)]
+pub(super) fn stat_ascii_now(path: Value, follow: bool) -> Option<io::Result<Stat>> {
+    with_ascii_path(path, |cstr| unix::stat_cstr(cstr, follow))
+}
+
+/// Fast synchronous `access(path, F_OK)` for a short ASCII string path; `None` falls back.
+#[cfg(unix)]
+pub(super) fn exists_ascii_now(path: Value) -> Option<bool> {
+    with_ascii_path(path, unix::exists_cstr)
+}
+
 pub(super) fn path_arg(rt: &mut Rt, value: Value) -> PyResult<CString> {
     let (data, text) = if let Some(text) = Gc::<Str>::downcast(value) {
-        let errors = intern::intern_static(rt, FS_ERRORS)?;
-        (string::encode(rt, text, Value::MISSING, errors)?, true)
+        if string::is_ascii(text)
+            && let Some(units) = string::narrow_units(&text)
+        {
+            // ASCII is its own UTF-8 encoding, under either error handler.
+            (units.to_vec(), true)
+        } else {
+            let errors = intern::intern_static(rt, FS_ERRORS)?;
+            (string::encode(rt, text, Value::MISSING, errors)?, true)
+        }
     } else if let Some(data) = bytes::as_vec(value) {
         (data, false)
     } else {
@@ -384,7 +611,115 @@ fn bytes_arg(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
     })
 }
 
-fn decode_path(rt: &mut Rt, data: &[u8]) -> PyResult<Value> {
+/// Node's `path.dirname` of a path's bytes: everything before its last separator (trailing
+/// separators ignored), `/` (or `//`) for the root, `.` without a separator.
+#[cfg(unix)]
+fn dirname(path: &[u8]) -> Vec<u8> {
+    let Some(&lead) = path.first() else {
+        return b".".to_vec();
+    };
+    let rooted = lead == b'/';
+    let mut end = None;
+    let mut trailing = true;
+    for index in (1..path.len()).rev() {
+        if path[index] == b'/' {
+            if !trailing {
+                end = Some(index);
+                break;
+            }
+        } else {
+            trailing = false;
+        }
+    }
+    match end {
+        None if rooted => b"/".to_vec(),
+        None => b".".to_vec(),
+        Some(1) if rooted => b"//".to_vec(),
+        Some(end) => path[..end].to_vec(),
+    }
+}
+
+/// `path.dirname` of a path's (UTF-8) bytes on Windows: the parent the platform's path
+/// grammar gives (drive and UNC roots are their own parent), `.` for a bare name.
+#[cfg(windows)]
+fn dirname(path: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(path).into_owned();
+    match std::path::Path::new(&text).parent() {
+        Some(parent) if parent.as_os_str().is_empty() => b".".to_vec(),
+        Some(parent) => parent.to_string_lossy().into_owned().into_bytes(),
+        None => path.to_vec(),
+    }
+}
+
+/// `path` made absolute against the working directory and normalized without the file system
+/// (`os.path.abspath`): `.` and empty components drop, `..` removes the one before it.
+#[cfg(unix)]
+fn lexical_absolute(path: &std::ffi::CStr) -> CString {
+    use std::os::unix::ffi::OsStrExt;
+    let path = path.to_bytes();
+    let mut full = Vec::with_capacity(path.len() + 64);
+    if !path.starts_with(b"/") {
+        // A working directory that cannot be read leaves the path relative, as a failed
+        // `getcwd` makes `os.path.abspath` raise before the call; the call then reports it.
+        if let Ok(cwd) = std::env::current_dir() {
+            full.extend_from_slice(cwd.as_os_str().as_bytes());
+            full.push(b'/');
+        }
+    }
+    full.extend_from_slice(path);
+    let leading = full.iter().take_while(|&&byte| byte == b'/').count();
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for part in full.split(|&byte| byte == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." if parts.last().is_some_and(|last| *last != b"..") => {
+                parts.pop();
+            }
+            b".." if leading > 0 => {}
+            part => parts.push(part),
+        }
+    }
+    let mut out: Vec<u8> = match leading {
+        0 => Vec::new(),
+        2 => b"//".to_vec(),
+        _ => b"/".to_vec(),
+    };
+    out.extend_from_slice(&parts.join(&b'/'));
+    if out.is_empty() {
+        out.push(b'.');
+    }
+    CString::new(out).expect("joined from NUL-free parts")
+}
+
+/// `path` made absolute against the working directory and normalized lexically.
+#[cfg(windows)]
+fn lexical_absolute(path: &std::ffi::CStr) -> CString {
+    let text = String::from_utf8_lossy(path.to_bytes()).into_owned();
+    match std::path::absolute(&text) {
+        Ok(absolute) => CString::new(absolute.to_string_lossy().into_owned()).expect("NUL-free path"),
+        Err(_) => path.to_owned(),
+    }
+}
+
+/// The UTF-8 bytes of a JS string as `Buffer.from(text, "utf8")` makes them: a lone surrogate
+/// becomes U+FFFD.
+pub(super) fn utf8_lossy(text: Gc<Str>) -> Vec<u8> {
+    if let Some(units) = string::narrow_units(&text).filter(|_| string::is_ascii(text)) {
+        return units.to_vec();
+    }
+    let mut out = Vec::with_capacity(string::len(text));
+    for point in string::code_points(text) {
+        let ch = char::from_u32(point).unwrap_or(char::REPLACEMENT_CHARACTER);
+        out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+    out
+}
+
+pub(super) fn decode_path(rt: &mut Rt, data: &[u8]) -> PyResult<Value> {
+    // Valid UTF-8 decodes the same under either error handler, without the codec lookup.
+    if let Some((text, _)) = string::decode_utf8(rt, data, false)? {
+        return Ok(text);
+    }
     let errors = intern::intern_static(rt, FS_ERRORS)?;
     bytes::decode(rt, data, Value::MISSING, errors)
 }
@@ -439,7 +774,10 @@ impl Request {
     /// The failing system call's error (see [`failure`] for errors without an errno).
     #[cfg(unix)]
     pub(super) fn execute(self) -> io::Result<Output> {
-        unix::execute(self)
+        match self {
+            Self::Whole(whole) => whole.execute(),
+            request => unix::execute(request),
+        }
     }
 
     /// Performs the operation. Runs on any thread; touches no VM state.
@@ -449,7 +787,231 @@ impl Request {
     /// one).
     #[cfg(windows)]
     pub(super) fn execute(self) -> io::Result<Output> {
-        windows::execute(self)
+        match self {
+            Self::Whole(whole) => whole.execute(),
+            request => windows::execute(request),
+        }
+    }
+}
+
+impl Whole {
+    /// Runs the system calls in order, as the separate requests do. `readFile` and
+    /// `writeFile` end at their first failure (after closing what they opened) as
+    /// [`Output::Failed`]; the stream jobs fail as the call they replace would, and report
+    /// the close they add in their output.
+    fn execute(self) -> io::Result<Output> {
+        let open = |path: CString, flags, mode| {
+            let shown = path.as_bytes().to_vec();
+            match (Request::Open { path, flags, mode, handle: false }).execute() {
+                Ok(Output::Fd { fd, .. }) => Ok(fd),
+                Ok(_) => unreachable!("open yields a descriptor"),
+                Err(error) => Err(Output::Failed { syscall: "open", path: Some(shown), error }),
+            }
+        };
+        let close = |fd: Descriptor| match (Request::Close(fd)).execute() {
+            Ok(_) => None,
+            Err(error) => Some(Output::Failed { syscall: "close", path: None, error }),
+        };
+        let close_borrowed = |fd: c_int| (Request::Close(Descriptor(fd))).execute().map(drop);
+        Ok(match self {
+            Self::MakeTree { path, mode } => {
+                let shown = path.as_bytes().to_vec();
+                let failed = |error| Output::Failed { syscall: "mkdir", path: Some(shown.clone()), error };
+                let mut pending = vec![path.into_bytes()];
+                let mut first: Option<Vec<u8>> = None;
+                while let Some(target) = pending.pop() {
+                    let name = CString::new(target.clone()).expect("parts of a NUL-free path");
+                    match (Request::Mkdir { path: name.clone(), mode }).execute() {
+                        Ok(_) => {
+                            first.get_or_insert(target);
+                        }
+                        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {
+                            let parent = dirname(&target);
+                            if target.is_empty() || parent == target {
+                                return Ok(failed(error));
+                            }
+                            pending.push(target);
+                            pending.push(parent);
+                        }
+                        Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
+                            match (Request::Stat { target: StatTarget::Path(name), follow: true }).execute() {
+                                Ok(Output::Stat(st)) if st.mode & 0o170_000 == 0o040_000 => {}
+                                _ => return Ok(failed(error)),
+                            }
+                        }
+                        Err(error) => return Ok(failed(error)),
+                    }
+                }
+                first.map_or(Output::Unit, Output::Path)
+            }
+            Self::OpenRead { path, flags, mode, length, position } => {
+                let fd = match (Request::Open { path, flags, mode, handle: false }).execute()? {
+                    Output::Fd { fd, .. } => fd,
+                    _ => unreachable!("open yields a descriptor"),
+                };
+                let read = fd::Operation::read(fd.0, length, position).execute().map(|output| match output {
+                    Output::Chunk(bytes) => bytes,
+                    _ => unreachable!("a read yields its bytes"),
+                });
+                Output::Opened { fd, read }
+            }
+            Self::ReadClose { fd, length, position } => {
+                let chunk = match fd::Operation::read(fd, length, position).execute()? {
+                    Output::Chunk(bytes) => bytes,
+                    _ => unreachable!("a read yields its bytes"),
+                };
+                let closed = chunk.is_empty().then(|| close_borrowed(fd));
+                Output::ReadClosed { chunk, closed }
+            }
+            Self::WriteClose { fd, data, position } if position < 0 => {
+                (Request::WriteAll { fd, data }).execute()?;
+                Output::WriteClosed(close_borrowed(fd))
+            }
+            Self::WriteClose { fd, data, mut position } => {
+                // Positioned writes: a short write is followed by one for the rest.
+                let mut written = 0;
+                while written < data.len() {
+                    let rest = data[written..].to_vec();
+                    let count = match fd::Operation::write(fd, rest, position).execute()? {
+                        Output::Count(count) => count,
+                        _ => unreachable!("a write yields its count"),
+                    };
+                    if count == 0 {
+                        return Err(io::Error::from_raw_os_error(libc::EIO));
+                    }
+                    written += count;
+                    position += count as i64;
+                }
+                Output::WriteClosed(close_borrowed(fd))
+            }
+            Self::ReadFd(fd) => {
+                if let Err(error) = (Request::Stat { target: StatTarget::Fd(fd), follow: true }).execute() {
+                    return Ok(Output::Failed { syscall: "fstat", path: None, error });
+                }
+                match (Request::Read { fd, offset: 0, limit: usize::MAX, once: false }).execute() {
+                    Ok(output) => output,
+                    Err(error) => Output::Failed { syscall: "read", path: None, error },
+                }
+            }
+            Self::WriteFd { fd, data, flush } => {
+                if let Err(error) = (Request::WriteAll { fd, data }).execute() {
+                    return Ok(Output::Failed { syscall: "write", path: None, error });
+                }
+                if flush && let Err(error) = fd::Operation::fsync(fd).execute() {
+                    return Ok(Output::Failed { syscall: "fsync", path: None, error });
+                }
+                Output::Unit
+            }
+            Self::ReadTree(root) => {
+                let failed = |dir: &[u8], error| Output::Failed { syscall: "scandir", path: Some(dir.to_vec()), error };
+                let mut tree: Vec<(Vec<u8>, Vec<(Vec<u8>, u32)>)> = Vec::new();
+                let mut pending = std::collections::VecDeque::from([Vec::new()]);
+                let separator = if cfg!(windows) { b'\\' } else { b'/' };
+                let join = |base: &[u8], name: &[u8]| {
+                    let mut joined = Vec::with_capacity(base.len() + name.len() + 1);
+                    joined.extend_from_slice(base);
+                    if !base.is_empty() && !base.ends_with(&[separator]) && !(cfg!(windows) && base.ends_with(b"/")) {
+                        joined.push(separator);
+                    }
+                    joined.extend_from_slice(name);
+                    joined
+                };
+                while let Some(relative) = pending.pop_front() {
+                    let dir = if relative.is_empty() { root.as_bytes().to_vec() } else { join(root.as_bytes(), &relative) };
+                    let name = CString::new(dir.clone()).expect("joined from NUL-free parts");
+                    let entries = match (Request::Readdir(name)).execute() {
+                        Ok(Output::Entries(entries)) => entries,
+                        Ok(_) => unreachable!("readdir yields entries"),
+                        Err(error) => return Ok(failed(&dir, error)),
+                    };
+                    for (entry, bits) in &entries {
+                        // A link (or an entry of unknown type) to a directory is walked too
+                        // (nodejs/node#52663).
+                        let directory = *bits == 0o040_000
+                            || ((*bits == 0o120_000 || *bits == 0)
+                                && matches!(
+                                    (Request::Stat { target: StatTarget::Path(CString::new(join(&dir, entry)).expect("NUL-free")), follow: true }).execute(),
+                                    Ok(Output::Stat(st)) if st.mode & 0o170_000 == 0o040_000
+                                ));
+                        if directory {
+                            pending.push_back(join(&relative, entry));
+                        }
+                    }
+                    tree.push((relative, entries));
+                }
+                Output::Tree(tree)
+            }
+            Self::Remove { path, recursive, force, retries, delay } => {
+                let shown = path.as_bytes().to_vec();
+                let missing = |error: &io::Error| error.raw_os_error() == Some(libc::ENOENT);
+                let st = match (Request::Stat { target: StatTarget::Path(path.clone()), follow: false }).execute() {
+                    Ok(Output::Stat(st)) => st,
+                    Ok(_) => unreachable!("stat yields its fields"),
+                    Err(error) if force && missing(&error) => return Ok(Output::Unit),
+                    Err(error) => return Ok(Output::Failed { syscall: "lstat", path: Some(shown), error }),
+                };
+                let directory = st.mode & 0o170_000 == 0o040_000;
+                if directory && !recursive {
+                    return Ok(Output::IsDirectory);
+                }
+                let mut attempt = 0;
+                loop {
+                    let (removed, syscall) = if directory {
+                        ((Request::Rmtree(path.clone())).execute(), "rm")
+                    } else {
+                        ((Request::Unlink(path.clone())).execute(), "unlink")
+                    };
+                    let error = match removed {
+                        Ok(_) => return Ok(Output::Unit),
+                        Err(error) if missing(&error) => return Ok(Output::Unit),
+                        Err(error) => error,
+                    };
+                    let retryable = matches!(
+                        error.raw_os_error(),
+                        Some(libc::EBUSY | libc::EMFILE | libc::ENFILE | libc::ENOTEMPTY | libc::EPERM)
+                    );
+                    if attempt >= retries || !retryable {
+                        return Ok(Output::Failed { syscall, path: Some(shown), error });
+                    }
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(delay) * u64::from(attempt)));
+                }
+            }
+            Self::ReadFile { path, flags, named } => {
+                let shown = named.then(|| path.as_bytes().to_vec());
+                let fd = match open(path, flags, 0o666) {
+                    Ok(fd) => fd,
+                    Err(failed) => return Ok(failed),
+                };
+                let read = (Request::Read { fd: fd.0, offset: 0, limit: usize::MAX, once: false }).execute();
+                let closed = close(fd);
+                match read {
+                    Ok(output) => closed.unwrap_or(output),
+                    Err(error) => Output::Failed { syscall: "read", path: shown, error },
+                }
+            }
+            Self::WriteFile { path, flags, mode, data, flush } => {
+                let fd = match open(path, flags, mode) {
+                    Ok(fd) => fd,
+                    Err(failed) => return Ok(failed),
+                };
+                let written = (Request::WriteAll { fd: fd.0, data })
+                    .execute()
+                    .map_err(|error| ("write", error))
+                    .and_then(|_| {
+                        if flush {
+                            fd::Operation::fsync(fd.0).execute().map(drop).map_err(|error| ("fsync", error))
+                        } else {
+                            Ok(())
+                        }
+                    });
+                let closed = close(fd);
+                match written {
+                    Ok(()) => closed.unwrap_or(Output::Unit),
+                    Err((syscall, error)) => Output::Failed { syscall, path: None, error },
+                }
+            }
+        })
     }
 }
 
@@ -602,7 +1164,30 @@ mod unix {
                 // SAFETY: `path` is a valid NUL-terminated string.
                 check(unsafe { libc::access(path.as_ptr(), mode) }).map(unit)
             }
+            Request::Whole(_) => unreachable!("`Request::execute` runs whole jobs"),
         }
+    }
+
+    /// `stat`/`lstat` of a NUL-terminated path without heap allocation.
+    pub(super) fn stat_cstr(path: &CStr, follow: bool) -> io::Result<Stat> {
+        let mut st = MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `path` is NUL-terminated; `st` is writable storage for one `stat`.
+        let status = unsafe {
+            if follow {
+                libc::stat(path.as_ptr(), st.as_mut_ptr())
+            } else {
+                libc::lstat(path.as_ptr(), st.as_mut_ptr())
+            }
+        };
+        check(status)?;
+        // SAFETY: the call succeeded and filled `st`.
+        Ok(fields(&unsafe { st.assume_init() }))
+    }
+
+    /// `access(path, F_OK)` of a NUL-terminated path without heap allocation.
+    pub(super) fn exists_cstr(path: &CStr) -> bool {
+        // SAFETY: `path` is NUL-terminated.
+        unsafe { libc::access(path.as_ptr(), libc::F_OK) == 0 }
     }
 
     /// The portable fields of a `stat`.
