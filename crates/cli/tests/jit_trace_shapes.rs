@@ -142,6 +142,24 @@ fn js_constructor_barrier_accepts_a_dict_subclass() {
     assert!(log.lines().any(|line| line.contains("Entry at Thing pc 0")), "{log}");
 }
 
+/// `hot` creates closures on every iteration over an environment already in the
+/// frame. An allocation exit must be able to replay the whole MAKE_FUNCTION.
+#[test]
+fn shared_closures_reuse_the_environment_in_native_code() {
+    for baseline in ["--baseline=off", "--baseline=on"] {
+        let (out, log) = run(
+            &["--jit=on", baseline, "--jit-hotloop=3", "--jit-dump=trace"],
+            data!("js_shared_environment_jit.js"),
+        );
+        assert_eq!(out, include_str!("data/js_shared_environment_jit.out"));
+        assert!(!log.contains("invalid IR:"), "{log}");
+        assert!(log.lines().any(|line| {
+            line.starts_with("[jit] summary trace ") && line.contains(" at hot pc ")
+                && (summary_count(line, " slow entries") > 0 || summary_count(line, " fast entries") > 0)
+        }), "no native entry for hot under {baseline}:\n{log}");
+    }
+}
+
 /// The first generic step of the copied iteration inherits a wide backedge value.
 #[test]
 fn callg_inherits_a_boxed_wide_loop_slot() {
