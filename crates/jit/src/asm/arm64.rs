@@ -1578,12 +1578,187 @@ fn fusable_fixed_point(cx: &Cx<'_, '_>, value: IrRef, factor: IrRef) -> Option<(
     Some((conv.ref1(), 1023 - exponent))
 }
 
+/// Decomposes an `i64` index chain of `ADD`/`SUB` with `KI64` constants into `(root, offset)`.
+fn i64_offset(ir: &IrBuf, mut r: IrRef) -> (IrRef, i64) {
+    let mut off = 0_i64;
+    for _ in 0..8 {
+        if r < IrRef::FIRST {
+            break;
+        }
+        let ins = ir.ins(r);
+        if ins.t.base() != IrType::I64 || ins.t.is_phi() || ins.t.is_guard() {
+            break;
+        }
+        match ins.op() {
+            IrOp::ADD => {
+                if let Some(k) = konst(ir, ins.ref2())
+                    && let Some(next) = off.checked_add(k as i64)
+                {
+                    off = next;
+                    r = ins.ref1();
+                    continue;
+                }
+                if let Some(k) = konst(ir, ins.ref1())
+                    && let Some(next) = off.checked_add(k as i64)
+                {
+                    off = next;
+                    r = ins.ref2();
+                    continue;
+                }
+            }
+            IrOp::SUB => {
+                if let Some(k) = konst(ir, ins.ref2())
+                    && let Some(next) = off.checked_sub(k as i64)
+                {
+                    off = next;
+                    r = ins.ref1();
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        break;
+    }
+    (r, off)
+}
+
+/// Decomposes a `ptr` chain of constant-offset `ADD`/`SUB` or constant-index `AREF` into
+/// `(base, byte_offset)`.
+fn ptr_byte_offset(ir: &IrBuf, mut r: IrRef) -> (IrRef, i64) {
+    let mut off = 0_i64;
+    for _ in 0..8 {
+        if r < IrRef::FIRST {
+            break;
+        }
+        let ins = ir.ins(r);
+        if ins.t.base() != IrType::PTR || ins.t.is_phi() || ins.t.is_guard() {
+            break;
+        }
+        match ins.op() {
+            IrOp::ADD => {
+                if let Some(k) = konst(ir, ins.ref2())
+                    && let Some(next) = off.checked_add(k as i64)
+                {
+                    off = next;
+                    r = ins.ref1();
+                    continue;
+                }
+            }
+            IrOp::SUB => {
+                if let Some(k) = konst(ir, ins.ref2())
+                    && let Some(next) = off.checked_sub(k as i64)
+                {
+                    off = next;
+                    r = ins.ref1();
+                    continue;
+                }
+            }
+            IrOp::AREF => {
+                if let Some(k) = konst(ir, ins.ref2())
+                    && let Some(bytes) = (k as i64).checked_mul(8)
+                    && let Some(next) = off.checked_add(bytes)
+                {
+                    off = next;
+                    r = ins.ref1();
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        break;
+    }
+    (r, off)
+}
+
+/// Whether pointer `b` is statically proven to be `a + 8` bytes.
+fn adjacent_f64_addrs(ir: &IrBuf, a: IrRef, b: IrRef) -> bool {
+    if a == b {
+        return false;
+    }
+    if let (Some(ka), Some(kb)) = (konst(ir, a), konst(ir, b)) {
+        return kb == ka.wrapping_add(8);
+    }
+    let (ba, oa) = ptr_byte_offset(ir, a);
+    let (bb, ob) = ptr_byte_offset(ir, b);
+    if ba == bb && ob.checked_sub(oa) == Some(8) {
+        return true;
+    }
+    if a >= IrRef::FIRST && b >= IrRef::FIRST {
+        let (ia, ib) = (ir.ins(a), ir.ins(b));
+        if ia.op() == IrOp::AREF && ib.op() == IrOp::AREF && ia.ref1() == ib.ref1() {
+            let (ra, off_a) = i64_offset(ir, ia.ref2());
+            let (rb, off_b) = i64_offset(ir, ib.ref2());
+            return ra == rb && off_b.checked_sub(off_a) == Some(1);
+        }
+    }
+    false
+}
+
+/// When `low` and `high` are two distinct, fusable, unguarded 8-byte `flt` `XLOAD`s from
+/// adjacent addresses (`addr(high) == addr(low) + 8`), returns `low`'s address ref so the
+/// pair emitter can load both lanes with one 128-bit vector load.
+pub(super) fn fusable_f64_pair<B: Backend>(
+    cx: &Asm<'_, B>,
+    low: IrRef,
+    high: IrRef,
+) -> Option<IrRef> {
+    if low == high {
+        return None;
+    }
+    let a = fusable_value(cx, low)?;
+    let b = fusable_value(cx, high)?;
+    let plain_f64 = |ins: IrIns| {
+        ins.op() == IrOp::XLOAD
+            && ins.t.base() == IrType::FLT
+            && ins.op2 & XLOAD_VOLATILE == 0
+            && ins.op2 & XLOAD_WIDTH == 3
+    };
+    (plain_f64(a)
+        && plain_f64(b)
+        && cx.no_conflict(low)
+        && cx.no_conflict(high)
+        && adjacent_f64_addrs(cx.ir, a.ref1(), b.ref1()))
+    .then_some(a.ref1())
+}
+
+/// Loads two contiguous `f64` values from `at` into `dst` (`ldr q` / `ldur q`). For a
+/// runtime-indexed `AREF` (8-byte scaled), computes `TMP = base + index * 8` first because
+/// `ldr q [base, idx, lsl #4]` scales by 16.
+fn emit_load_f64x2(cx: &mut Cx<'_, '_>, dst: Reg, at: IrRef) -> Result<(), AsmError> {
+    let ins = cx.ir.ins(at);
+    if cx.can_fold_address(at)
+        && ins.op() == IrOp::AREF
+        && !ins.ref2().is_const()
+        && at > cx.fuseref
+    {
+        let base = cx.alloc1(ins.ref1(), GPRS)?;
+        let index = cx.alloc1(ins.ref2(), GPRS.without(base))?;
+        cx.be.emit(enc::ldst_q(FpMem::Ldr, fpr(dst), Addr::Scaled(TMP, 0)))?;
+        return cx.be.emit(enc::add_shifted(
+            AddSub::Add,
+            Width::X,
+            TMP,
+            gpr(base),
+            gpr(index),
+            Shift::Lsl,
+            3,
+        ));
+    }
+    let addr = mem_operand(cx, at, 16)?;
+    cx.be.emit(enc::ldst_q(FpMem::Ldr, fpr(dst), addr))
+}
+
 /// `FSQRT2 a b`: both values into the lanes of the destination, then the two-lane `fsqrt`.
 /// The low lane is the result; the high lane stays in the register for the `FHI` that
 /// follows.
 fn sqrt_pair(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let (a, b) = (ins.ref1(), ins.ref2());
+    let pair_addr = fusable_f64_pair(cx, a, b);
     let dst = cx.dest(r, FPRS)?;
+    if let Some(addr) = pair_addr {
+        cx.be.emit(Ok(enc::fsqrt_2d(fpr(dst), fpr(dst))))?;
+        return emit_load_f64x2(cx, dst, addr);
+    }
     let high = if b == a {
         None
     } else {
@@ -1591,6 +1766,10 @@ fn sqrt_pair(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> 
     };
     // (Emitted backwards: the low lane is moved in first.)
     cx.be.emit(Ok(enc::fsqrt_2d(fpr(dst), fpr(dst))))?;
+    let low = cx.reg(a);
+    if high.is_none() && has_reg(low) {
+        return cx.be.emit(Ok(enc::dup_low_2d(fpr(dst), fpr(low))));
+    }
     cx.be
         .emit(Ok(enc::ins_high(fpr(dst), fpr(high.unwrap_or(dst)))))?;
     cx.left(dst, a)
@@ -1603,37 +1782,53 @@ fn div_pair(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let (dividends, divisors) = (cx.ir.ins(ins.ref1()), cx.ir.ins(ins.ref2()));
     let (n1, n2) = (dividends.ref1(), dividends.ref2());
     let (d1, d2) = (divisors.ref1(), divisors.ref2());
+    let disjoint = n1 != d1 && n1 != d2 && n2 != d1 && n2 != d2;
+    let n_addr = disjoint.then(|| fusable_f64_pair(cx, n1, n2)).flatten();
+    let d_addr = disjoint.then(|| fusable_f64_pair(cx, d1, d2)).flatten();
     let dst = cx.dest(r, FPRS)?;
     let tmp = cx.scratch(FPRS.without(dst))?;
     // Each operand's register is kept from the allocations after it: one of those could
     // evict it (a constant first of all), and its reload would come after this code.
     let mut allow = FPRS.without(dst).without(tmp);
-    let n2 = if n2 == n1 {
+    let n2_reg = if n_addr.is_some() || n2 == n1 {
         None
     } else {
         let reg = cx.alloc1(n2, allow)?;
         allow = allow.without(reg);
         Some(reg)
     };
-    let d1 = cx.alloc1(d1, allow)?;
-    let d2 = if d2 == divisors.ref1() {
-        d1
+    let d_regs = if d_addr.is_some() {
+        None
     } else {
-        cx.alloc1(d2, allow.without(d1))?
+        let r1 = cx.alloc1(d1, allow)?;
+        let r2 = if d2 == d1 {
+            r1
+        } else {
+            cx.alloc1(d2, allow.without(r1))?
+        };
+        Some((r1, r2))
     };
     // (Emitted backwards: the low dividend is moved in first.)
     cx.be.emit(Ok(enc::fdiv_2d(fpr(dst), fpr(dst), fpr(tmp))))?;
-    if d1 == d2 {
-        cx.be.emit(Ok(enc::dup_low_2d(fpr(tmp), fpr(d1))))?;
-    } else {
-        cx.be.emit(Ok(enc::ins_high(fpr(tmp), fpr(d2))))?;
-        cx.be.emit(Ok(enc::fp1(Fp1::Fmov, fpr(tmp), fpr(d1))))?;
+    if let Some(addr) = d_addr {
+        emit_load_f64x2(cx, tmp, addr)?;
+    } else if let Some((r1, r2)) = d_regs {
+        if r1 == r2 {
+            cx.be.emit(Ok(enc::dup_low_2d(fpr(tmp), fpr(r1))))?;
+        } else {
+            cx.be.emit(Ok(enc::ins_high(fpr(tmp), fpr(r2))))?;
+            cx.be.emit(Ok(enc::fp1(Fp1::Fmov, fpr(tmp), fpr(r1))))?;
+        }
+    }
+    if let Some(addr) = n_addr {
+        return emit_load_f64x2(cx, dst, addr);
     }
     let low = cx.reg(n1);
-    if n2.is_none() && has_reg(low) {
+    if n2_reg.is_none() && has_reg(low) {
         return cx.be.emit(Ok(enc::dup_low_2d(fpr(dst), fpr(low))));
     }
-    cx.be.emit(Ok(enc::ins_high(fpr(dst), fpr(n2.unwrap_or(dst)))))?;
+    cx.be
+        .emit(Ok(enc::ins_high(fpr(dst), fpr(n2_reg.unwrap_or(dst)))))?;
     cx.left(dst, n1)
 }
 

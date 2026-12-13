@@ -593,3 +593,316 @@ fn a_store_a_dependence_or_a_flagged_exit_keeps_the_copies_apart() {
         assert_eq!((pairs, count(&out, IrOp::FDIV2)), (0, 0), "{why}\n{}", dump(&out));
     }
 }
+
+#[test]
+fn integer_and_conversion_chains_move_up_to_pair() {
+    // Two divisions whose divisors are computed by pure wrapping integer arithmetic and a
+    // total `int -> flt` conversion behind the first division's guard.
+    let text = "trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 flt KFLT 0x3ff0000000000000
+k K006 int KINT 1
+k K008 int KINT 2
+k K010 int KINT 0
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 6 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 int ADD 0002 K006
+0004 flt CONV 0003 int.flt
+snap 1 ins 0005 pc 1 top 6 depth 0 flags 0 count 0 mcofs 0 [ ]
+0005 > nil NE 0003 K010
+0006 flt DIV K004 0004
+0007 int ADD 0002 K008
+0008 flt CONV 0007 int.flt
+snap 2 ins 0009 pc 2 top 6 depth 0 flags 0 count 0 mcofs 0 [ 2:0006 ]
+0009 > nil NE 0007 K010
+0010 flt DIV K004 0008
+0011 flt ADD 0006 0010
+snap 3 ins 0012 pc 3 top 6 depth 0 flags 0 count 0 mcofs 0 [ 2:0006 3:0010 4:0011 ]
+";
+    let plain = load(text);
+    let (out, pairs) = paired(&plain);
+    assert_eq!((pairs, count(&out, IrOp::FDIV2), count(&out, IrOp::DIV)), (1, 1, 0), "{}", dump(&out));
+    assert_eq!(guards(&out), guards(&plain), "{}", dump(&out));
+    for k in [-2_i64, -1, 0, 1, 2, 100, -100, (1_i64 << 46) - 3] {
+        let mut mem_p = Memory::default();
+        let mut mem_o = Memory::default();
+        let bits = abi::Value::int(k).expect("immediate").to_bits();
+        mem_p.store(CONFIG.base, Width::W64, bits);
+        mem_o.store(CONFIG.base, Width::W64, bits);
+        let exp = interp::run(&plain, &mut mem_p, &CONFIG).expect("plain");
+        let got = interp::run(&out, &mut mem_o, &CONFIG).expect("paired");
+        assert_eq!(format!("{got:?}"), format!("{exp:?}"), "k={k}\n{}", dump(&out));
+    }
+}
+
+/// Strip-unrolled `for j in range(n): t += u[j] / (j + 1.0)` with `rangeit` field stores
+/// between the two copies (slots: 0 = list `u`, 1 = `rangeit`, 2 = `j`, 3 = `t`).
+fn strip_range_stores() -> &'static str {
+    "trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 flt KFLT 0x3ff0000000000000
+k K006 int KINT 0
+k K008 int KINT 1
+k K010 int KINT -1
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > list SLOAD #0 #0x1
+0003 > obj SLOAD #1 #0x1
+0004 > int SLOAD #2 #0x1
+0005 > flt SLOAD #3 #0x1
+0006 ptr FLOAD 0002 list.items
+0007 > int FLOAD 0003 rangeit.current
+0008 > int FLOAD 0003 rangeit.remaining
+0009 i64 CONV 0004 int.i64
+0010 ptr AREF 0006 0009
+0011 val ALOAD 0010
+0012 > flt UNBOX 0011 #0
+0013 flt CONV 0004 int.flt
+0014 flt ADD 0013 K004
+0015 flt DIV 0012 0014
+0016 flt ADD 0005 0015
+snap 1 ins 0017 pc 8 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0004 3:0016 ]
+0017 > nil GT 0008 K006
+0018 int ADD 0007 K008
+0019 int ADD 0008 K010
+0020 ptr FREF 0003 rangeit.current
+0021 nil FSTORE 0020 0018
+0022 ptr FREF 0003 rangeit.remaining
+0023 nil FSTORE 0022 0019
+snap 2 ins 0024 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0007 3:0016 ]
+0024 i64 CONV 0007 int.i64
+0025 ptr AREF 0006 0024
+0026 val ALOAD 0025
+0027 > flt UNBOX 0026 #0
+0028 flt CONV 0007 int.flt
+0029 flt ADD 0028 K004
+0030 flt DIV 0027 0029
+0031 flt ADD 0016 0030
+snap 3 ins 0032 pc 8 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0007 3:0031 ]
+0032 > nil GT 0019 K006
+0033 int ADD 0018 K008
+0034 int ADD 0019 K010
+0035 nil FSTORE 0020 0033
+0036 nil FSTORE 0022 0034
+snap 4 ins 0037 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0018 3:0031 ]
+"
+}
+
+#[test]
+fn strip_copies_pair_across_non_aliasing_field_stores() {
+    use crate::ir::Field;
+    use abi::Value;
+
+    let mut plain = load(strip_range_stores());
+    let mut opt = crate::opt::Opt::new();
+    opt.set_mem(Box::new(crate::opt::mem::Mem::new(crate::helpers::table())));
+    crate::opt::loop_::optimize(&mut plain, &mut opt).expect("loops");
+    verify(&plain, None).unwrap_or_else(|e| panic!("{e:?}\n{}", dump(&plain)));
+
+    let (out, pairs) = paired_across(&plain, true);
+    assert_eq!(
+        (pairs, count(&out, IrOp::FDIV2), count(&out, IrOp::DIV)),
+        (2, 2, 0),
+        "{}",
+        dump(&out)
+    );
+    // Store deferral still defers both iterator fields after pairing.
+    let mut deferred = out.clone();
+    assert_eq!(crate::opt::defer::defer_stores(&mut deferred), 2, "{}", dump(&deferred));
+    verify(&deferred, None).unwrap_or_else(|e| panic!("{e:?}\n{}", dump(&deferred)));
+
+    // Differential runs over odd/even/short lengths and special floats: finish from the exit
+    // using the iterator's state in memory and compare final `t`, `current`, `remaining`.
+    const LIST: u64 = 0x2_0000;
+    const ITEMS: u64 = 0x3_0000;
+    const ITER: u64 = 0x4_0000;
+    let int_bits = |v: i64| Value::int(v).expect("immediate").to_bits();
+    let run_range = |buf: &IrBuf, n: i64, t0: f64, u: &[f64]| -> (u64, i64, i64) {
+        let mut memory = Memory::default();
+        let boxed_list = crate::ir::types::box_bits(IrType::LIST, LIST).expect("list");
+        let boxed_iter = crate::ir::types::box_bits(IrType::OBJ, ITER).expect("obj");
+        for (slot, bits) in [boxed_list, boxed_iter, int_bits(0), canonical_f64(t0.to_bits())]
+            .into_iter()
+            .enumerate()
+        {
+            memory.store(CONFIG.base + 8 * slot as u64, Width::W64, bits);
+        }
+        memory.store(LIST + u64::from(Field::ListItems.offset()), Width::W64, ITEMS);
+        memory.store(ITER + u64::from(Field::RangeItCurrent.offset()), Width::W64, int_bits(1));
+        memory.store(ITER + u64::from(Field::RangeItRemaining.offset()), Width::W64, int_bits(n - 1));
+        for (k, &x) in u.iter().enumerate() {
+            memory.store(ITEMS + 8 * k as u64, Width::W64, canonical_f64(x.to_bits()));
+        }
+        let Outcome::Exit(exit) = interp::run(buf, &mut memory, &CONFIG).expect("runs") else {
+            panic!("no exit\n{}", dump(buf));
+        };
+        let slot = |s: u32, d: u64| exit.slots.iter().find(|v| v.slot == s).map_or(d, |v| v.bits);
+        let mut j = Value::from_bits(slot(2, int_bits(0))).as_int();
+        let mut t = f64::from_bits(slot(3, canonical_f64(t0.to_bits())));
+        let mut cur = Value::from_bits(memory.load(ITER + u64::from(Field::RangeItCurrent.offset()), Width::W64)).as_int();
+        let mut rem = Value::from_bits(memory.load(ITER + u64::from(Field::RangeItRemaining.offset()), Width::W64)).as_int();
+        if exit.pc == 4 {
+            t = t + u[j as usize] / (j as f64 + 1.0);
+        }
+        while rem > 0 {
+            j = cur;
+            cur += 1;
+            rem -= 1;
+            t = t + u[j as usize] / (j as f64 + 1.0);
+        }
+        (canonical_f64(t.to_bits()), cur, rem)
+    };
+    let u: Vec<f64> = SPECIAL.iter().chain(SPECIAL.iter()).copied().collect();
+    for t0 in [0.0, -0.0, 1.0, f64::INFINITY, f64::NAN] {
+        for n in 1..10 {
+            let expected = run_range(&plain, n, t0, &u);
+            assert_eq!(run_range(&out, n, t0, &u), expected, "paired n={n} t0={t0}\n{}", dump(&out));
+            assert_eq!(
+                run_range(&deferred, n, t0, &u),
+                expected,
+                "deferred n={n} t0={t0}\n{}",
+                dump(&deferred)
+            );
+        }
+    }
+}
+
+#[test]
+fn aliasing_field_store_or_post_pair_guard_blocks_across_store_move() {
+    // 1. An aliasing FLOAD of `rangeit.current` between the FSTORE and the second DIV.
+    let aliasing_ir = "trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 flt KFLT 0x3ff0000000000000
+k K006 int KINT 1
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > obj SLOAD #0 #0x1
+0003 > flt SLOAD #1 #0x1
+0004 > flt SLOAD #2 #0x1
+0005 > int SLOAD #3 #0x1
+0006 flt DIV 0003 K004
+0007 flt ADD 0004 0006
+0008 ptr FREF 0002 rangeit.current
+0009 nil FSTORE 0008 0005
+snap 1 ins 0010 pc 5 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0007 ]
+0010 > int FLOAD 0002 rangeit.current
+0011 flt CONV 0010 int.flt
+0012 flt DIV 0011 K004
+0013 flt ADD 0007 0012
+snap 2 ins 0014 pc 6 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0013 ]
+";
+    let plain = load(aliasing_ir);
+    assert_eq!(paired_across(&plain, true).1, 0, "aliasing load after FSTORE");
+
+    // 2. A guard between the second DIV and the next snapshot would exit to `first` after the
+    // moved FSTORE has already run.
+    let post_guard_ir = "trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 flt KFLT 0x3ff0000000000000
+k K006 int KINT 1
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > obj SLOAD #0 #0x1
+0003 > flt SLOAD #1 #0x1
+0004 > flt SLOAD #2 #0x1
+0005 > int SLOAD #3 #0x1
+0006 flt DIV 0003 K004
+0007 flt ADD 0004 0006
+0008 ptr FREF 0002 rangeit.current
+0009 nil FSTORE 0008 0005
+snap 1 ins 0010 pc 5 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0007 ]
+0010 > flt SLOAD #1 #0x1
+0011 flt DIV 0010 K004
+0012 > nil EQ 0011 0011
+0013 flt ADD 0007 0011
+snap 2 ins 0014 pc 6 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0013 ]
+";
+    let plain = load(post_guard_ir);
+    assert_eq!(paired_across(&plain, true).1, 0, "guard after second DIV under same snapshot");
+}
+
+#[test]
+fn guard_free_xloads_move_up_to_pair() {
+    // Two divisions reading contiguous raw `f64` elements with no guards or stores in between
+    // pair even with `across = false`.
+    let text = "trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 ptr KPTR 0x8000
+k K006 ptr KPTR 0x9000
+k K008 i64 KI64 1
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > flt SLOAD #1 #0x1
+0004 i64 CONV 0002 int.i64
+0005 ptr AREF K004 0004
+0006 flt XLOAD 0005 #0x3
+0007 ptr AREF K006 0004
+0008 flt XLOAD 0007 #0x3
+0009 flt DIV 0006 0008
+0010 flt ADD 0003 0009
+0011 i64 ADD 0004 K008
+0012 ptr AREF K004 0011
+0013 flt XLOAD 0012 #0x3
+0014 ptr AREF K006 0011
+0015 flt XLOAD 0014 #0x3
+0016 flt DIV 0013 0015
+0017 flt ADD 0010 0016
+snap 1 ins 0018 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0017 ]
+";
+    let plain = load(text);
+    let (out, pairs) = paired_across(&plain, false);
+    assert_eq!((pairs, count(&out, IrOp::FDIV2), count(&out, IrOp::DIV)), (1, 1, 0), "{}", dump(&out));
+
+    // An intervening guard or store between the first DIV and the second XLOAD prevents moving
+    // the load up when `across = false`.
+    let guarded = "trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 ptr KPTR 0x8000
+k K006 ptr KPTR 0x9000
+k K008 i64 KI64 1
+k K010 i64 KI64 10
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > flt SLOAD #1 #0x1
+0004 i64 CONV 0002 int.i64
+0005 ptr AREF K004 0004
+0006 flt XLOAD 0005 #0x3
+0007 ptr AREF K006 0004
+0008 flt XLOAD 0007 #0x3
+0009 flt DIV 0006 0008
+0010 flt ADD 0003 0009
+0011 i64 ADD 0004 K008
+snap 1 ins 0012 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0010 ]
+0012 > nil ABC K010 0011
+0013 ptr AREF K004 0011
+0014 flt XLOAD 0013 #0x3
+0015 ptr AREF K006 0011
+0016 flt XLOAD 0015 #0x3
+0017 flt DIV 0014 0016
+0018 flt ADD 0010 0017
+snap 2 ins 0019 pc 2 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0018 ]
+";
+    let guarded_plain = load(guarded);
+    assert_eq!(paired_across(&guarded_plain, false).1, 0, "load must not move above ABC guard");
+}

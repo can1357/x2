@@ -30,8 +30,8 @@
 
 mod across;
 
-use crate::ir::ops::FPM_SQRT;
-use crate::ir::{IrBuf, IrIns, IrOp, IrRef, IrType, Operand, REF_BIAS};
+use crate::ir::ops::{FPM_SQRT, XLOAD_VOLATILE, conv_guard};
+use crate::ir::{Field, IrBuf, IrIns, IrOp, IrRef, IrType, Operand, REF_BIAS};
 
 /// Whether pairs may also form across guards ([`across`]). Apple's cores divide a scalar
 /// `f64` per cycle, so there packing two quotients only adds lane moves to a loop that the
@@ -68,8 +68,8 @@ fn kind(ins: IrIns) -> Option<Kind> {
     }
 }
 
-/// Whether `ins` may move up in the trace: a float operation without a guard, whose only
-/// effect is its value.
+/// Whether `ins` may move down behind a pair ([`across`]): a float operation without a guard,
+/// whose only effect is its value.
 fn movable(ins: IrIns) -> bool {
     ins.t.base() == IrType::FLT
         && !ins.t.is_guard()
@@ -86,6 +86,82 @@ fn movable(ins: IrIns) -> bool {
                 | IrOp::FPMATH
                 | IrOp::MULERR
         )
+}
+
+/// Whether `ins` may move up in front of an earlier operation: a pure, unguarded float
+/// operation, total unguarded conversion, or pure wrapping integer operation whose only
+/// effect is its value.
+fn movable_up(ins: IrIns) -> bool {
+    if ins.t.is_guard() {
+        return false;
+    }
+    if movable(ins) {
+        return true;
+    }
+    if ins.op() == IrOp::CONV {
+        return conv_guard(ins.op2) == Some(false);
+    }
+    match ins.t.base() {
+        IrType::INT => matches!(
+            ins.op(),
+            IrOp::ADD
+                | IrOp::SUB
+                | IrOp::MUL
+                | IrOp::BAND
+                | IrOp::BOR
+                | IrOp::BXOR
+                | IrOp::BNOT
+                | IrOp::BSHL
+                | IrOp::BSHR
+                | IrOp::BSAR
+                | IrOp::MIN
+                | IrOp::MAX
+        ),
+        IrType::I64 | IrType::I32 | IrType::U32 | IrType::U16 | IrType::U8 => matches!(
+            ins.op(),
+            IrOp::ADD
+                | IrOp::SUB
+                | IrOp::MUL
+                | IrOp::NEG
+                | IrOp::BAND
+                | IrOp::BOR
+                | IrOp::BXOR
+                | IrOp::BNOT
+                | IrOp::BSHL
+                | IrOp::BSHR
+                | IrOp::BSAR
+                | IrOp::MIN
+                | IrOp::MAX
+        ),
+        IrType::PTR => matches!(
+            ins.op(),
+            IrOp::AREF | IrOp::FREF | IrOp::IREF | IrOp::ADD | IrOp::SUB
+        ),
+        _ => false,
+    }
+}
+
+/// Whether an unguarded, non-volatile memory load at `r` may move up to `at`: nothing in
+/// `at..r` is a guard, a side effect, or a call point, so every check protecting `r` already
+/// holds at `at` and memory is unchanged in between.
+fn movable_load_up(buf: &IrBuf, at: IrRef, r: IrRef) -> bool {
+    let ins = buf.ins(r);
+    if ins.t.is_guard() || ins.t.is_phi() {
+        return false;
+    }
+    let ok = match ins.op() {
+        IrOp::XLOAD => ins.op2 & XLOAD_VOLATILE == 0,
+        IrOp::ALOAD | IrOp::ILOAD => true,
+        IrOp::FLOAD => !matches!(
+            Field::from_u16(ins.op2),
+            None | Some(Field::ThPoll | Field::HdrGc)
+        ),
+        _ => false,
+    };
+    ok && (at.0..r.0).all(|k| {
+        let mid = buf.ins(IrRef(k));
+        !mid.t.is_guard() && !mid.op().info().side_effect() && !mid.op().is_call_point()
+    })
 }
 
 /// The instructions at or after `floor` that the operations `roots` are computed by, in
@@ -140,7 +216,7 @@ fn chain(
                     continue;
                 }
             }
-            if !movable(dep) {
+            if !movable_up(dep) && !movable_load_up(buf, at, operand) {
                 if !after_sqrt || operand >= roots[0] {
                     return None;
                 }

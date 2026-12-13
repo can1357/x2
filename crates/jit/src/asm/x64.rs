@@ -71,8 +71,8 @@ use isa::x64::{Avx, Bmi1, Bmi2, CpuFeatures, Fma, Lzcnt, Popcnt, RegMem, Sse41, 
 mod vector;
 
 use super::arm64::{
-    fusable_f32_load, fusable_i32_source, fusable_rotate, fusable_u32_source, fusable_value,
-    implied_by_next_abc, is_rounded,
+    fusable_f32_load, fusable_f64_pair, fusable_i32_source, fusable_rotate, fusable_u32_source,
+    fusable_value, implied_by_next_abc, is_rounded,
 };
 
 /// The scratch GPR.
@@ -1863,7 +1863,14 @@ fn fp_binary(cx: &mut Cx<'_, '_>, op: SseOp, dst: Reg, a: IrRef, b: IrRef) -> Re
 /// is the result; the high lane stays in the register for the `FHI` that follows.
 fn sqrt_pair(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let (a, b) = (ins.ref1(), ins.ref2());
+    let pair_addr = fusable_f64_pair(cx, a, b);
     let dst = cx.dest(r, FPRS)?;
+    if let Some(addr) = pair_addr {
+        cx.be.e.pd_rr(PdOp::Sqrt, xmm(dst), xmm(dst));
+        let mem = mem_operand(cx, addr, GPRS)?;
+        forms::movupd_xmm_xmmm128(&mut cx.be.e, xmm(dst), RegMem::Mem(mem));
+        return Ok(());
+    }
     let high = if b == a {
         None
     } else {
@@ -1871,6 +1878,11 @@ fn sqrt_pair(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> 
     };
     // (Emitted backwards: the low lane is moved in first.)
     cx.be.e.pd_rr(PdOp::Sqrt, xmm(dst), xmm(dst));
+    let low = cx.reg(a);
+    if high.is_none() && has_reg(low) {
+        cx.be.e.pshufd_rr(xmm(dst), xmm(low), 0x44);
+        return Ok(());
+    }
     cx.be
         .e
         .pd_rr(PdOp::Unpckl, xmm(dst), xmm(high.unwrap_or(dst)));
@@ -1884,30 +1896,57 @@ fn div_pair(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let (dividends, divisors) = (cx.ir.ins(ins.ref1()), cx.ir.ins(ins.ref2()));
     let (n1, n2) = (dividends.ref1(), dividends.ref2());
     let (d1, d2) = (divisors.ref1(), divisors.ref2());
+    let disjoint = n1 != d1 && n1 != d2 && n2 != d1 && n2 != d2;
+    let n_addr = disjoint.then(|| fusable_f64_pair(cx, n1, n2)).flatten();
+    let d_addr = disjoint.then(|| fusable_f64_pair(cx, d1, d2)).flatten();
     let dst = cx.dest(r, FPRS)?;
     // Each operand's register is kept from the allocations after it: one of those could
     // evict it (a constant first of all), and its reload would come after this code.
     let mut allow = FPRS.without(dst);
-    let n2 = if n2 == n1 {
+    let n2_reg = if n_addr.is_some() || n2 == n1 {
         None
     } else {
         let reg = cx.alloc1(n2, allow)?;
         allow = allow.without(reg);
         Some(reg)
     };
-    let d1 = cx.alloc1(d1, allow)?;
-    let d2 = if d2 == divisors.ref1() {
-        d1
+    let d_regs = if d_addr.is_some() {
+        None
     } else {
-        cx.alloc1(d2, allow.without(d1))?
+        let r1 = cx.alloc1(d1, allow)?;
+        let r2 = if d2 == d1 {
+            r1
+        } else {
+            cx.alloc1(d2, allow.without(r1))?
+        };
+        Some((r1, r2))
     };
     // (Emitted backwards: the low dividend is moved in first.)
     cx.be.e.pd_rr(PdOp::Div, xmm(dst), FTMP);
-    cx.be.e.pd_rr(PdOp::Unpckl, FTMP, xmm(d2));
-    cx.be.e.movaps_rr(FTMP, xmm(d1));
+    if let Some(addr) = d_addr {
+        let mem = mem_operand(cx, addr, GPRS)?;
+        forms::movupd_xmm_xmmm128(&mut cx.be.e, FTMP, RegMem::Mem(mem));
+    } else if let Some((r1, r2)) = d_regs {
+        if r1 == r2 {
+            cx.be.e.pshufd_rr(FTMP, xmm(r1), 0x44);
+        } else {
+            cx.be.e.pd_rr(PdOp::Unpckl, FTMP, xmm(r2));
+            cx.be.e.movaps_rr(FTMP, xmm(r1));
+        }
+    }
+    if let Some(addr) = n_addr {
+        let mem = mem_operand(cx, addr, GPRS)?;
+        forms::movupd_xmm_xmmm128(&mut cx.be.e, xmm(dst), RegMem::Mem(mem));
+        return Ok(());
+    }
+    let low = cx.reg(n1);
+    if n2_reg.is_none() && has_reg(low) {
+        cx.be.e.pshufd_rr(xmm(dst), xmm(low), 0x44);
+        return Ok(());
+    }
     cx.be
         .e
-        .pd_rr(PdOp::Unpckl, xmm(dst), xmm(n2.unwrap_or(dst)));
+        .pd_rr(PdOp::Unpckl, xmm(dst), xmm(n2_reg.unwrap_or(dst)));
     cx.left(dst, n1)
 }
 

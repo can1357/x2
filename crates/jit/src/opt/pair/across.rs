@@ -21,7 +21,8 @@
 
 use super::{Kind, MAX_CHAIN, MAX_SPAN, movable};
 use crate::ir::snap::SNAP_BRANCH;
-use crate::ir::{IrBuf, IrIns, IrOp, IrRef, OpClass, Operand, REF_BIAS};
+use crate::ir::{Field, IrBuf, IrIns, IrOp, IrRef, IrType, OpClass, Operand, REF_BIAS};
+use crate::opt::mem::{Alias, Loc, alias, load_loc, store_loc};
 
 /// A pairing of `A` with a later operation `b` that moves `A` down.
 pub(super) struct Plan {
@@ -64,6 +65,42 @@ fn names(buf: &IrBuf, n: u32, values: &[IrRef]) -> bool {
     false
 }
 
+/// Whether a store at `s` (strictly between `a` and `b`) may move behind `b` in trace order:
+/// a non-guarded field, inline or item store of a non-pointer scalar value whose location is
+/// disjoint from every load between `s` and `b` (for example a `range` iterator's `current`
+/// and `remaining` updates between strip-unrolled copies).
+fn movable_store(buf: &IrBuf, s: IrRef, b: IrRef) -> bool {
+    let ins = buf.ins(s);
+    if ins.t.is_guard() || !matches!(ins.op(), IrOp::FSTORE | IrOp::ISTORE | IrOp::ASTORE) {
+        return false;
+    }
+    let val_ty = buf.ty(ins.ref2()).base();
+    if val_ty.is_heap() || matches!(val_ty, IrType::VAL | IrType::PTR) {
+        return false;
+    }
+    let Some(loc) = store_loc(buf, ins) else {
+        return false;
+    };
+    if matches!(
+        loc,
+        Loc::Raw { .. }
+            | Loc::Field {
+                field: Field::GenImageTop | Field::GenState | Field::GenPc,
+                ..
+            }
+    ) {
+        return false;
+    }
+    // Uses chain-free `opt::mem::alias` because `Batch` defers chain rebuilds across pairs.
+    (s.0 + 1..b.0).map(IrRef).all(|r| {
+        let other = buf.ins(r);
+        if other.op().info().class != OpClass::Load || other.op() == IrOp::SLOAD {
+            return true;
+        }
+        load_loc(buf, other).is_some_and(|other_loc| alias(buf, loc, other_loc) == Alias::No)
+    })
+}
+
 /// Plans the pairing of the operation `a` (of kind `kind`) with the nearest later one before
 /// `until` that does not read it, moving `a` down (module docs). `None` when an instruction
 /// reading `a` cannot move, or a snapshot that must be redirected cannot be.
@@ -79,13 +116,40 @@ pub(super) fn plan(buf: &IrBuf, kind: Kind, a: IrRef, until: IrRef) -> Option<Pl
         }
         !reads && super::kind(ins) == Some(kind)
     })?;
-    let moved = tainted.split_off(1);
-    if moved.len() > MAX_CHAIN || !moved.iter().all(|&r| movable(buf.ins(r))) {
+    let mut moved = tainted.split_off(1);
+    if !moved
+        .iter()
+        .all(|&r| movable(buf.ins(r)) || movable_store(buf, r, b))
+    {
         return None;
     }
+    let mut has_store = moved.iter().any(|&r| buf.ins(r).op().is_memory_store());
+    let mut extra_stores = Vec::new();
+    for r in (a.0 + 1..b.0).map(IrRef) {
+        if buf.ins(r).op().is_memory_store() && moved.binary_search(&r).is_err() {
+            if !movable_store(buf, r, b) {
+                return None;
+            }
+            extra_stores.push(r);
+            has_store = true;
+        }
+    }
+    if moved.len() + extra_stores.len() > MAX_CHAIN {
+        return None;
+    }
+    if !extra_stores.is_empty() {
+        moved.extend(extra_stores);
+        moved.sort_unstable();
+    }
     tainted.extend_from_slice(&moved);
+    tainted.sort_unstable();
     let first = buf.snapshot_at(a)?;
-    let last = (first..=buf.snapshot_at(b)?).rev().find(|&n| names(buf, n, &tainted));
+    let snap_b = buf.snapshot_at(b)?;
+    let last = if has_store {
+        Some(snap_b)
+    } else {
+        (first..=snap_b).rev().find(|&n| names(buf, n, &tainted))
+    };
     if let Some(last) = last {
         let snaps = buf.snaps();
         if snaps[first as usize..=last as usize].iter().any(|s| s.flags & !SNAP_BRANCH != 0) {
@@ -95,10 +159,15 @@ pub(super) fn plan(buf: &IrBuf, kind: Kind, a: IrRef, until: IrRef) -> Option<Pl
         // A body's first guards exit through the loop snapshot, which starts at `LOOP`: the
         // state at the header of the iteration under way.
         let start = snaps[first as usize].ins;
-        if !(start.0..stop.0)
-            .map(IrRef)
-            .all(|r| replayable(buf.ins(r)) || (r == start && buf.op(r) == IrOp::LOOP))
-        {
+        if !(start.0..stop.0).map(IrRef).all(|r| {
+            let ins = buf.ins(r);
+            if has_store && r > b && ins.t.is_guard() {
+                return false;
+            }
+            replayable(ins)
+                || (r == start && ins.op() == IrOp::LOOP)
+                || (has_store && r > a && r < b && moved.binary_search(&r).is_ok())
+        }) {
             return None;
         }
     }
