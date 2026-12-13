@@ -530,6 +530,7 @@ pub struct Emitter {
     last_target: u32,
     has_line_markers: bool,
     has_none_loc: bool,
+    has_branch_hints: bool,
     /// Emitted register destinations still awaiting placement.
     pending_dests: usize,
     /// In instruction order. Compaction remaps these; jump rewrites may leave a
@@ -560,6 +561,7 @@ impl Emitter {
             last_target: 0,
             has_line_markers: false,
             has_none_loc: false,
+            has_branch_hints: false,
             pending_dests: 0,
             jumps: Vec::new(),
             extra_words: 0,
@@ -597,6 +599,7 @@ impl Emitter {
             && inst.is_conditional_branch()
         {
             inst.set_branch_hint(hint);
+            self.has_branch_hints = true;
         }
     }
 
@@ -1302,11 +1305,14 @@ impl Emitter {
         let names = self.names.take_names();
         let mut flags = meta.flags;
         let mut branch_hint_bytes = Vec::new();
-        for (idx, inst) in self.insts.iter().enumerate() {
-            let hint = inst.branch_hint();
-            if hint != BranchHint::Neutral && inst.is_conditional_branch() {
-                branch_hint_bytes.extend_from_slice(&scratch.layout.pcs[idx].to_le_bytes());
-                branch_hint_bytes.push(hint as u8);
+        if self.has_branch_hints {
+            for &idx in &self.jumps {
+                let inst = &self.insts[idx];
+                let hint = inst.branch_hint();
+                if hint != BranchHint::Neutral && inst.is_conditional_branch() {
+                    branch_hint_bytes.extend_from_slice(&scratch.layout.pcs[idx].to_le_bytes());
+                    branch_hint_bytes.push(hint as u8);
+                }
             }
         }
         let has_branch_hints = !branch_hint_bytes.is_empty();
@@ -1379,6 +1385,7 @@ impl Emitter {
         self.last_target = 0;
         self.has_line_markers = false;
         self.has_none_loc = false;
+        self.has_branch_hints = false;
         self.allocated_frame = false;
         self.extent = 0;
         self.limit = None;

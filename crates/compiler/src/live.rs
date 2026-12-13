@@ -416,6 +416,14 @@ impl TempSets {
         &mut self.bits[row * self.words..][..self.words]
     }
 
+    /// Row `from` mutably and row `to` immutably, for a forward edge (`from < to`).
+    fn forward_rows(&mut self, from: usize, to: usize) -> (&mut [u64], &[u64]) {
+        debug_assert!(from < to);
+        let words = self.words;
+        let (head, tail) = self.bits.split_at_mut(to * words);
+        (&mut head[from * words..][..words], &tail[..words])
+    }
+
     /// Adds the temporaries of `start .. end` to `set` (those beyond the set are dropped).
     pub fn insert(&self, set: &mut [u64], start: u32, end: u32) {
         Self::fill_range(self.base, set, start, end, true);
@@ -464,9 +472,9 @@ impl TempSets {
         })
     }
 
-    /// The bits of word `word` of a set that stand for registers in `ranges`.
-    fn mask(&self, ranges: &Ranges, word: usize) -> u64 {
-        let low = self.base + word as u32 * 64;
+    /// The bits of word `word` of a set starting at `base` that stand for registers in `ranges`.
+    fn mask_word(base: u32, ranges: &Ranges, word: usize) -> u64 {
+        let low = base + word as u32 * 64;
         let high = low + 64;
         ranges.iter().fold(0, |mask, (start, end)| {
             let start = start.max(low);
@@ -482,6 +490,11 @@ impl TempSets {
             };
             mask | (bits << (start - low))
         })
+    }
+
+    /// The bits of word `word` of a set that stand for registers in `ranges`.
+    fn mask(&self, ranges: &Ranges, word: usize) -> u64 {
+        Self::mask_word(self.base, ranges, word)
     }
 
     /// The bits of word `word` of a set that stand for registers at or above `from`.
@@ -622,24 +635,85 @@ fn span(live: &TempSets, ranges: &Ranges) -> core::ops::Range<usize> {
 /// A row is the union of its successors' rows less what each edge writes, plus what the
 /// instruction reads; only the few words an edge writes or the instruction reads need a
 /// mask, the others are a plain union.
+///
+/// One backward sweep writes each row directly from its already-solved forward successors
+/// (straight-line code and forward branches). Code without a back edge is then done. A small
+/// active prefix sweeps again until nothing changes; a large one keeps a bounded worklist
+/// from there, so a loop revisits only the rows behind its back edges instead of the whole
+/// code once per pass.
 fn solve_graph(graph: &Graph, live: &mut TempSets) {
+    /// Active-prefix rows up to which repeated sweeps are cheaper than building predecessor lists.
+    const SWEEP_ROWS: usize = 512;
+    let base = live.base;
     let words = live.words;
-    if words == 0 {
+    let rows = graph.effects.len();
+    if words == 0 || rows == 0 {
         return;
     }
+    debug_assert!(live.bits.iter().all(|&word| word == 0));
+    let mut last_back_edge: Option<usize> = None;
+    for index in (0..rows).rev() {
+        let mut initialized = false;
+        for &edge in graph.edges(index) {
+            if edge.to <= index {
+                // Backward targets are still all-zero during the first sweep.
+                last_back_edge.get_or_insert(index);
+                continue;
+            }
+            let written = graph.written(index, edge);
+            let killed = span(live, &written);
+            let (row, successor) = live.forward_rows(index, edge.to);
+            if !initialized {
+                row.copy_from_slice(successor);
+                for word in killed {
+                    row[word] &= !TempSets::mask_word(base, &written, word);
+                }
+                initialized = true;
+            } else {
+                // An edge's writes kill only its own successor's bits.
+                for word in killed.clone() {
+                    row[word] |= successor[word] & !TempSets::mask_word(base, &written, word);
+                }
+                let (start, end) = (killed.start, killed.end);
+                for (dst, &src) in row[..start].iter_mut().zip(&successor[..start]) {
+                    *dst |= src;
+                }
+                for (dst, &src) in row[end..].iter_mut().zip(&successor[end..]) {
+                    *dst |= src;
+                }
+            }
+        }
+        let reads = &graph.effects[index].reads;
+        let read_span = span(live, reads);
+        if !read_span.is_empty() {
+            let row = live.row_mut(index);
+            for word in read_span {
+                row[word] |= TempSets::mask_word(base, reads, word);
+            }
+        }
+    }
+    let Some(last_back) = last_back_edge else {
+        return;
+    };
+    // Rows above `last_back` have only forward edges into settled rows and never change again.
+    let active = last_back + 1;
     let mut bits = vec![0_u64; words];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for index in (0..graph.effects.len()).rev() {
-            bits.fill(0);
-            for &edge in graph.edges(index) {
+    let mut solve_row = |index: usize, live: &mut TempSets| -> bool {
+        let edges = graph.edges(index);
+        if let Some((&first, rest)) = edges.split_first() {
+            let written = graph.written(index, first);
+            let killed = span(live, &written);
+            bits.copy_from_slice(live.row(first.to));
+            for word in killed {
+                bits[word] &= !TempSets::mask_word(base, &written, word);
+            }
+            for &edge in rest {
                 let written = graph.written(index, edge);
                 let killed = span(live, &written);
                 let successor = live.row(edge.to);
                 // An edge's writes kill only its own successor's bits.
                 for word in killed.clone() {
-                    bits[word] |= successor[word] & !live.mask(&written, word);
+                    bits[word] |= successor[word] & !TempSets::mask_word(base, &written, word);
                 }
                 let (start, end) = (killed.start, killed.end);
                 for (bits, &successor) in bits[..start].iter_mut().zip(&successor[..start]) {
@@ -649,16 +723,79 @@ fn solve_graph(graph: &Graph, live: &mut TempSets) {
                     *bits |= successor;
                 }
             }
-            let reads = &graph.effects[index].reads;
-            for word in span(live, reads) {
-                bits[word] |= live.mask(reads, word);
-            }
-            let row = live.row_mut(index);
-            if *row != *bits {
-                row.copy_from_slice(&bits);
-                changed = true;
+        } else {
+            bits.fill(0);
+        }
+        let reads = &graph.effects[index].reads;
+        for word in span(live, reads) {
+            bits[word] |= TempSets::mask_word(base, reads, word);
+        }
+        let row = live.row_mut(index);
+        if *row == *bits {
+            return false;
+        }
+        row.copy_from_slice(&bits);
+        true
+    };
+    if active <= SWEEP_ROWS {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for index in (0..active).rev() {
+                changed |= solve_row(index, live);
             }
         }
+        return;
+    }
+    // Predecessors within `0..active`, back to back: whom a changed row puts back on the
+    // worklist. No row at or above `active` has an edge into `0..active`.
+    let mut preds_at = vec![0_u32; active + 1];
+    let mut edge_count = 0_usize;
+    for from in 0..active {
+        for edge in graph.edges(from) {
+            if edge.to < active {
+                preds_at[edge.to + 1] += 1;
+                edge_count += 1;
+            }
+        }
+    }
+    let mut total = 0;
+    for at in &mut preds_at {
+        total += *at;
+        *at = total;
+    }
+    let mut next = preds_at.clone();
+    let mut preds = vec![0_u32; edge_count];
+    for from in 0..active {
+        for edge in graph.edges(from) {
+            if edge.to < active {
+                preds[next[edge.to] as usize] = from as u32;
+                next[edge.to] += 1;
+            }
+        }
+    }
+    // After the sweep, only a row that read a later-solved successor (a back edge) can be
+    // stale.
+    let mut dirty: Vec<bool> = (0..active)
+        .map(|index| graph.edges(index).iter().any(|edge| edge.to <= index))
+        .collect();
+    let mut end = active;
+    while end > 0 {
+        let mut next_end = 0;
+        for index in (0..end).rev() {
+            if !core::mem::take(&mut dirty[index]) || !solve_row(index, live) {
+                continue;
+            }
+            for &pred in &preds[preds_at[index] as usize..preds_at[index + 1] as usize] {
+                let pred = pred as usize;
+                dirty[pred] = true;
+                // A predecessor at or after this row was already passed in this sweep.
+                if pred >= index {
+                    next_end = next_end.max(pred + 1);
+                }
+            }
+        }
+        end = next_end;
     }
 }
 
@@ -1616,5 +1753,135 @@ mod tests {
             }
         }
         assert!(wide_rows, "some unit has rows of more than one word");
+    }
+
+    #[test]
+    fn hybrid_solver_matches_path_search_across_crossover_sparse_loops_and_handlers() {
+        let assert_oracle = |label: &str, code: &CodeUnit| {
+            let instructions = crate::decode::decode(&code.code).expect("decodes");
+            let graph = super::Graph::new(code, &instructions).expect("a graph");
+            let sets = live_sets(code).expect("valid code");
+            for (index, ins) in instructions.iter().enumerate() {
+                for reg in code.nlocals..code.framesize {
+                    assert_eq!(
+                        sets.contains(index, reg),
+                        read_ahead(&graph, index, reg),
+                        "{label}: r{reg} at pc {}",
+                        ins.pc
+                    );
+                }
+            }
+        };
+        let jump_to = |op: Op, reg: u8, from: usize, to: usize| {
+            let disp = i16::try_from(to as isize - (from as isize + 1)).expect("short jump");
+            Ins::aj(op, reg, disp)
+        };
+
+        // 1. Acyclic wide graph (> 512 rows, 4 bitset words, forward branches and handler).
+        {
+            let mut words = vec![
+                Ins::ad(Op::ENTER, 0, 0),
+                Ins::ad(Op::LOAD_NONE, 1, 0),
+                Ins::ad(Op::LOAD_NONE, 66, 0),
+                Ins::ad(Op::LOAD_NONE, 131, 0),
+                Ins::ad(Op::LOAD_NONE, 196, 0),
+            ];
+            let branch_at = words.len();
+            words.push(Ins::ad(Op::NOP, 0, 0)); // patched to forward BR_FALSE
+            for i in 0..540_u32 {
+                let reg = (10 + (i % 180)) as u8;
+                words.push(Ins::ad(Op::LOAD_NONE, reg, 0));
+            }
+            let merge = words.len();
+            words[branch_at] = jump_to(Op::BR_FALSE, 0, branch_at, merge);
+            words.push(Ins::ad(Op::MOVE, 0, 1));
+            words.push(Ins::ad(Op::MOVE, 0, 66));
+            words.push(Ins::ad(Op::MOVE, 0, 131));
+            words.push(Ins::ad(Op::MOVE, 0, 196));
+            words.push(Ins::ad(Op::RETURN_NONE, 0, 0));
+            let handler = words.len() as u32;
+            words.push(Ins::ad(Op::EXC_ENTER, 197, 198));
+            words.push(Ins::ad(Op::MOVE, 0, 131));
+            words.push(Ins::ad(Op::RERAISE, 198, 0));
+            let mut code = unit(1, 200, words);
+            code.exceptions.push(ExceptionEntry {
+                start: 10,
+                end: 500,
+                target: handler,
+                exc_dst: 198,
+            });
+            assert_oracle("acyclic_wide", &code);
+        }
+
+        // 2. Both sides of SWEEP_ROWS (512): active == 512 (sweep) and active == 513 & 650 (worklist),
+        // with sparse loops, a self-loop, trailing acyclic code, and both forward & backward handlers.
+        for &(back_at, label) in &[
+            (511_usize, "at_crossover_512"),
+            (512_usize, "above_crossover_513"),
+            (649_usize, "worklist_sparse_650"),
+        ] {
+            let mut words = vec![
+                Ins::ad(Op::ENTER, 0, 0),
+                Ins::ad(Op::LOAD_NONE, 1, 0),
+                Ins::ad(Op::LOAD_NONE, 66, 0),
+                Ins::ad(Op::LOAD_NONE, 131, 0),
+                Ins::ad(Op::LOAD_NONE, 195, 0),
+                // Skip over an early backward exception handler so it is reachable only via exc edge.
+                jump_to(Op::JMP, 0, 5, 9),
+            ];
+            let early_handler = words.len() as u32; // pc 6
+            words.push(Ins::ad(Op::EXC_ENTER, 197, 198));
+            words.push(Ins::ad(Op::MOVE, 0, 66));
+            words.push(Ins::ad(Op::RERAISE, 198, 0));
+            // Small early loop (pc 9..=12) reading r1 and rewriting r2.
+            let loop1 = words.len();
+            words.push(Ins::ad(Op::MOVE, 0, 1));
+            words.push(Ins::ad(Op::LOAD_NONE, 2, 0));
+            words.push(Ins::ad(Op::MOVE, 0, 2));
+            let j1 = words.len();
+            words.push(jump_to(Op::BR_FALSE, 0, j1, loop1));
+            // 1-instruction self-loop.
+            let self_loop = words.len();
+            words.push(jump_to(Op::BR_FALSE, 0, self_loop, self_loop));
+            // Straight filler up to the trailing sparse loop ending at `back_at`.
+            while words.len() + 4 < back_at {
+                let reg = (20 + (words.len() % 150)) as u8;
+                words.push(Ins::ad(Op::LOAD_NONE, reg, 0));
+            }
+            let loop2 = words.len();
+            words.push(Ins::ad(Op::MOVE, 0, 131));
+            words.push(Ins::ad(Op::LOAD_NONE, 131, 0));
+            words.push(Ins::ad(Op::MOVE, 0, 195));
+            while words.len() < back_at {
+                words.push(Ins::ad(Op::NOP, 0, 0));
+            }
+            let j2 = words.len();
+            debug_assert_eq!(j2, back_at);
+            words.push(jump_to(Op::BR_FALSE, 0, j2, loop2));
+            // Trailing acyclic rows past `last_back` reading r195.
+            words.push(Ins::ad(Op::MOVE, 0, 195));
+            words.push(Ins::ad(Op::LOAD_NONE, 196, 0));
+            words.push(Ins::ad(Op::MOVE, 0, 196));
+            words.push(Ins::ad(Op::RETURN_NONE, 0, 0));
+            let late_handler = words.len() as u32;
+            words.push(Ins::ad(Op::EXC_ENTER, 197, 199));
+            words.push(Ins::ad(Op::MOVE, 0, 1));
+            words.push(Ins::ad(Op::RERAISE, 199, 0));
+            let mut code = unit(1, 200, words);
+            // Backward exception edge (from mid-function back to pc 6) and forward exception edge.
+            code.exceptions.push(ExceptionEntry {
+                start: 30,
+                end: 60,
+                target: early_handler,
+                exc_dst: 198,
+            });
+            code.exceptions.push(ExceptionEntry {
+                start: loop2 as u32,
+                end: (j2 + 1) as u32,
+                target: late_handler,
+                exc_dst: 199,
+            });
+            assert_oracle(label, &code);
+        }
     }
 }

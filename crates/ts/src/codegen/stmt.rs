@@ -15,6 +15,7 @@ use compiler::opflags::{
     RAISE_EXC, RAISE_JS,
 };
 use compiler::{Constant, Int, Intrinsic, IterSite, Location};
+use fast_hash::FastMap;
 
 use super::{Block, BlockKind, Callee, ClassRef, Cx, Storage, Val, number_constant};
 use crate::ast::{
@@ -519,12 +520,27 @@ impl<'a> Cx<'a> {
     ///   `eval` ([`scope::ScopeTable::names_require`]), which Bun gives an ES module.
     pub(super) fn module_prologue(&mut self, stmts: &'a [Stmt<'a>], requests: &[ModuleRequest<'a>]) {
         let t = self.t;
-        let module_binding = |name: &str| {
-            t.funcs[scope::MODULE]
-                .body_bindings
-                .iter()
-                .copied()
-                .find(|&binding| *t.bindings[binding].name == *name && t.bindings[binding].owner == scope::MODULE)
+        let body_bindings = &t.funcs[scope::MODULE].body_bindings;
+        let mut binding_map: Option<FastMap<&'a str, scope::BindingId>> = None;
+        let mut module_binding = |name: &str| {
+            if body_bindings.len() > 16 {
+                let map = binding_map.get_or_insert_with(|| {
+                    let mut map = FastMap::with_capacity_and_hasher(body_bindings.len(), Default::default());
+                    for &binding in body_bindings {
+                        let entry = &t.bindings[binding];
+                        if entry.owner == scope::MODULE {
+                            map.entry(&*entry.name).or_insert(binding);
+                        }
+                    }
+                    map
+                });
+                map.get(name).copied()
+            } else {
+                body_bindings
+                    .iter()
+                    .copied()
+                    .find(|&binding| *t.bindings[binding].name == *name && t.bindings[binding].owner == scope::MODULE)
+            }
         };
         // Local names imported, with their request and imported name (`None`: namespace).
         let mut imported: Vec<(&'a str, usize, Option<&'a str>)> = Vec::new();
@@ -538,9 +554,11 @@ impl<'a> Cx<'a> {
                 }
             }
         }
+        let mut imported_map: Option<FastMap<&'a str, (usize, Option<&'a str>)>> = None;
         let mut local: Vec<&'a str> = Vec::new();
         let mut indirect: Vec<(&'a str, usize, Option<&'a str>)> = Vec::new();
         let mut stars: Vec<usize> = Vec::new();
+        let mut names = Vec::new();
         // Exactly the `export … from` declarations below have requests, in statement order.
         let mut reexport_requests = requests.iter().enumerate()
             .filter_map(|(index, entry)| matches!(entry.stmt, Stmt::Export(..)).then_some(index));
@@ -548,9 +566,9 @@ impl<'a> Cx<'a> {
             let Stmt::Export(decl, _) = stmt else { continue };
             match decl {
                 ExportDecl::Named { decl: Some(decl), .. } => {
-                    let mut names = Vec::new();
+                    names.clear();
                     scope::declared_names(decl, &mut names);
-                    for name in names {
+                    for &name in &names {
                         if module_binding(name).is_some_and(|binding| t.bindings[binding].global) {
                             local.push(name);
                         }
@@ -558,9 +576,22 @@ impl<'a> Cx<'a> {
                 }
                 ExportDecl::Named { decl: None, specifiers, source: None, .. } => {
                     for specifier in *specifiers {
-                        if let Some(&(_, request, name)) =
-                            imported.iter().find(|(name, _, _)| *name == &*specifier.local)
-                        {
+                        let found_import = if imported.len() > 16 {
+                            let map = imported_map.get_or_insert_with(|| {
+                                let mut map = FastMap::with_capacity_and_hasher(imported.len(), Default::default());
+                                for &(local, request, name) in &imported {
+                                    map.entry(local).or_insert((request, name));
+                                }
+                                map
+                            });
+                            map.get(specifier.local).copied()
+                        } else {
+                            imported
+                                .iter()
+                                .find(|(name, _, _)| *name == &*specifier.local)
+                                .map(|&(_, request, name)| (request, name))
+                        };
+                        if let Some((request, name)) = found_import {
                             indirect.push((specifier.exported, request, name));
                         } else if module_binding(specifier.local).is_some() {
                             local.push(specifier.exported);
