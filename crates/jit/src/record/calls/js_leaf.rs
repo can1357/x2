@@ -139,6 +139,14 @@ pub(super) fn record(
         NativeEntry::Bound { def, .. } | NativeEntry::Unbound { def, .. } => def,
     };
     guard_target(rec, callee_slot, callee, def)?;
+    // `map.set(k, (map.get(k) ?? 0) + 1)` and its spellings: one counter step.
+    if matches!(leaf, JsLeaf::MapGet | JsLeaf::MapHas)
+        && args.len() == 1
+        && let Some(slot) = recv_slot
+        && crate::record::js::counter::map_counter(rec, insn, leaf, (slot, receiver), args.start)?
+    {
+        return Ok(true);
+    }
     if positional_next {
         iter_first::observe_step(rec, insn, receiver, callee, def);
     }

@@ -1508,6 +1508,31 @@ pub(super) unsafe fn guarded_store(
     Some(table.set(rt, storage, key, value))
 }
 
+/// One counter step of a guarded table at `key` ([`table::Table::increment`]): the new
+/// count; `None`, with nothing changed, for a key [`table::Table::key_fast`] cannot take,
+/// a present value that is not an int or a count past the int range.
+///
+/// # Safety
+/// As [`guarded`].
+#[inline(never)]
+pub(super) unsafe fn guarded_increment(rt: &mut Rt, storage: Value, key: Value) -> Option<PyResult<Value>> {
+    // SAFETY: caller contract.
+    let table = unsafe { guarded(&storage) };
+    let key = table.key_fast(rt, key)?;
+    table.increment(rt, storage, key)
+}
+
+/// Deletes the oldest entry of a guarded table ([`table::Table::delete_front`]): what
+/// `delete` of the key a fresh iterator's first step yields does, for a trace that read that
+/// key and changed nothing since. `false` for an empty table.
+///
+/// # Safety
+/// `storage` is a guarded collection table.
+pub unsafe fn trace_table_delete_front(rt: &mut Rt, storage: Value) -> bool {
+    // SAFETY: caller contract.
+    unsafe { guarded(&storage) }.delete_front(rt, storage)
+}
+
 /// Append a normalized key after a trace's SameValueZero miss, without probing again.
 ///
 /// # Safety

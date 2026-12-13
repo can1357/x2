@@ -263,10 +263,11 @@ pub struct RangeBound {
     pub shift: i64,
     /// Whether the step is positive (later items are larger).
     pub ascending: bool,
-    /// Iterator endpoint calculations (for rollback), then the low and high guards at
-    /// positions 6 and 7. Only the guards may be omitted: a computation can be shared with
-    /// ordinary code or another proof. Counter proofs use the first entries for their
-    /// preheader guards. `NONE` for an absent or folded instruction.
+    /// Iterator endpoint calculations (for rollback), the guard bounding the remaining count
+    /// at position 1, and the low and high guards at positions 6 and 7. Only the guards may be
+    /// omitted: a computation can be shared with ordinary code or another proof. Counter proofs
+    /// use the first entries for their preheader guards. `NONE` for an absent or folded
+    /// instruction.
     pub members: [IrRef; 8],
 }
 

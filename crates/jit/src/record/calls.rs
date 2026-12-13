@@ -4093,7 +4093,7 @@ fn leaf_call(rec: &mut Recorder, insn: &Insn, callee_slot: usize, callee: Value,
 }
 
 /// Guard a native callable and its replaceable definition word, shared by inline and typed calls.
-fn guard_target(rec: &mut Recorder, slot: usize, callee: Value, def: &objects::MethodDef) -> RecResult<()> {
+pub(super) fn guard_target(rec: &mut Recorder, slot: usize, callee: Value, def: &objects::MethodDef) -> RecResult<()> {
     let target = value_ref(rec, slot)?;
     let function = guard_identity(rec, target, callee)?;
     guard_definition(rec, function, def)

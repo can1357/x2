@@ -324,6 +324,8 @@ pub struct Fold<'a> {
     buf: &'a mut IrBuf,
     /// The passes that run.
     flags: OptFlags,
+    /// The end of the recorded iteration while the loop optimisation copies it ([`fold`]).
+    recorded: u16,
     /// The instruction (`prev` is 0); rules rewrite it before returning [`Fx::Retry`].
     ins: IrIns,
     /// The first error a rule met while interning a constant or expanding an instruction.
@@ -430,7 +432,7 @@ impl Fold<'_> {
 
     /// Emits a primitive of a pure expansion through the same FOLD and CSE passes.
     fn emit_pure(&mut self, op: IrOp, t: IrType, a: IrRef, b: u16) -> Result<IrRef, IrError> {
-        match fold(self.buf, self.flags, None, IrIns::new(op, t, a.0, b))? {
+        match fold(self.buf, self.flags, None, self.recorded, IrIns::new(op, t, a.0, b))? {
             Folded::Ref(r) => Ok(r),
             _ => unreachable!("unguarded arithmetic must yield a value"),
         }
@@ -472,6 +474,8 @@ impl Fold<'_> {
 }
 
 /// Folds `ins` into `buf` with the passes `flags`, then CSEs or appends what remains.
+/// `recorded` is the end of the recorded iteration while the loop optimisation copies it
+/// after `LOOP`, else 0 ([`super::Opt`]'s `recorded`, [`carried_target`]).
 ///
 /// # Errors
 /// The buffer is full.
@@ -479,11 +483,13 @@ pub fn fold(
     buf: &mut IrBuf,
     flags: OptFlags,
     mem: Option<&mut (dyn MemOpt + 'static)>,
+    recorded: u16,
     ins: IrIns,
 ) -> Result<Folded, IrError> {
     let mut cx = Fold {
         buf,
         flags,
+        recorded,
         ins: IrIns { prev: 0, ..ins },
         error: None,
     };
@@ -509,7 +515,7 @@ pub fn fold(
             }
         }
     }
-    finish(cx.buf, flags, mem, cx.ins)
+    finish(cx.buf, flags, mem, recorded, cx.ins)
 }
 
 /// Appends `ins` without CSE.
@@ -522,6 +528,7 @@ fn finish(
     buf: &mut IrBuf,
     flags: OptFlags,
     mut mem: Option<&mut (dyn MemOpt + 'static)>,
+    recorded: u16,
     ins: IrIns,
 ) -> Result<Folded, IrError> {
     let op = ins.op();
@@ -573,7 +580,9 @@ fn finish(
     ) || op == IrOp::OBAR;
     if cse_able
         && flags.contains(OptFlags::CSE)
-        && let Some(r) = cse_find(buf, ins, cse_floor(buf, ins))
+        && let Some(r) = cse_find(buf, ins, by_kind_floor(buf, ins), |r| {
+            !carries(buf, ins) || carried_target(buf, recorded, r)
+        })
     {
         // An earlier identical barrier or guard covers this one; every other instruction
         // (`CARG` included, nil-typed but referenced by its call) yields the earlier ref.
@@ -646,6 +655,39 @@ fn buffer_layout_query(ins: IrIns) -> bool {
 
 /// The lowest ref an earlier copy of nonvolatile `ins` may have to replace it (module docs).
 fn cse_floor(buf: &IrBuf, ins: IrIns) -> u16 {
+    by_kind_floor(buf, ins).max(carried_floor(buf, ins))
+}
+
+/// In the loop body, `LOOP` when an operand of `ins` is a loop-carried value (a `PHI`
+/// candidate), else 0: the floor above every pre-`LOOP` instruction, whose copies of `ins`
+/// may not all stand in for it ([`carried_target`]).
+fn carried_floor(buf: &IrBuf, ins: IrIns) -> u16 {
+    if carries(buf, ins) { buf.chain(IrOp::LOOP).0 } else { 0 }
+}
+
+/// Whether an operand of `ins` is a loop-carried value (a `PHI` candidate): in the body it is
+/// the value of the current iteration, while a pre-`LOOP` instruction over it read the first.
+fn carries(buf: &IrBuf, ins: IrIns) -> bool {
+    let info = ins.op().info();
+    let carried =
+        |mode: Operand, r: u16| mode == Operand::Ref && r >= REF_BIAS && buf.ty(IrRef(r)).is_phi();
+    carried(info.op1, ins.op1) || carried(info.op2, ins.op2)
+}
+
+/// Whether `r`, an earlier copy of an instruction over a loop-carried value, computes what the
+/// body's copy does. One in the body does. A pre-`LOOP` one does only when it is carried as
+/// well: an instruction of the recorded iteration (below `recorded`, during the loop
+/// optimisation's copy, which then gives it a `PHI` of its own body copy, LuaJIT's way to find
+/// loop-carried values), or one already flagged as a `PHI`. The loop-entry proofs between the
+/// recorded iteration and `LOOP` run once: a proof's `CONV` of a range iterator's first
+/// `current` once stood in for the body's conversion of the item, which then indexed the
+/// first item on every pass.
+fn carried_target(buf: &IrBuf, recorded: u16, r: u16) -> bool {
+    r > buf.chain(IrOp::LOOP).0 || r < recorded || buf.ty(IrRef(r)).is_phi()
+}
+
+/// [`cse_floor`] by the kind of access `ins` makes.
+fn by_kind_floor(buf: &IrBuf, ins: IrIns) -> u16 {
     let readonly_field = || Field::from_u16(ins.op2).is_some_and(Field::readonly);
     match ins.op() {
         IrOp::SLOAD => last_of(buf, &[IrOp::CALLG, IrOp::CALLS]),
@@ -671,8 +713,8 @@ fn cse_floor(buf: &IrBuf, ins: IrIns) -> u16 {
 }
 
 /// An earlier instruction identical to `ins` (opcode, operands, base type) above both
-/// operands and `floor`.
-fn cse_find(buf: &IrBuf, ins: IrIns, floor: u16) -> Option<IrRef> {
+/// operands and `floor` whose ref `admits`.
+fn cse_find(buf: &IrBuf, ins: IrIns, floor: u16, admits: impl Fn(u16) -> bool) -> Option<IrRef> {
     let limit = ins.op1.max(ins.op2).max(floor);
     let layout = buffer_layout_query(ins);
     let mut r = buf.chain(ins.op()).0;
@@ -682,7 +724,7 @@ fn cse_find(buf: &IrBuf, ins: IrIns, floor: u16) -> Option<IrRef> {
             // Another provider can borrow the storage. Reacquire the transient pointer.
             return None;
         }
-        if old.op1 == ins.op1 && old.op2 == ins.op2 && old.t.base() == ins.t.base() {
+        if old.op1 == ins.op1 && old.op2 == ins.op2 && old.t.base() == ins.t.base() && admits(r) {
             return Some(IrRef(r));
         }
         r = old.prev;
@@ -1881,7 +1923,13 @@ fn sub_offset(cx: &mut Fold<'_>) -> Fx {
     }
     let Some(k) = cx.raw(right.ref2()) else { return Fx::Next };
     let probe = IrIns::new(IrOp::SUB, IrType::I64, cx.ins.op1, right.op1);
-    let Some(difference) = cse_find(cx.buf, probe, 0) else { return Fx::Next };
+    let buf: &IrBuf = cx.buf;
+    let recorded = cx.recorded;
+    let Some(difference) = cse_find(buf, probe, 0, |r| {
+        !carries(buf, probe) || carried_target(buf, recorded, r)
+    }) else {
+        return Fx::Next;
+    };
     match cx.ki64((k as i64).wrapping_neg()) {
         Some(negated) => cx.set(IrOp::ADD, difference.0, negated.0),
         None => Fx::Next,

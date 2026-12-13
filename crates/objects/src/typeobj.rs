@@ -744,6 +744,10 @@ pub struct MethodDef {
     pub trace: Option<TraceFn>,
     /// A typed fast path for the dict increment idiom, not for direct native calls.
     pub dict_increment: Option<DictIncrement>,
+    /// True for a dict subclass's native `__setitem__` that, for a key already present, does
+    /// exactly what `dict.__setitem__` does and nothing else (`OrderedDict`'s): compiled code
+    /// may overwrite that entry in place.
+    pub dict_overwrite: bool,
     /// A trace body that consumes a compact string plan without materializing it.
     pub trace_plan: Option<TracePlan>,
     /// The probe of [`MethodDef::trace`] ([`ProbeFn`]); without one the body is always tried.
@@ -1048,6 +1052,7 @@ impl MethodDef {
             member: false,
             intrinsic: None,
             dict_increment: None,
+            dict_overwrite: false,
             trace: None,
             trace_plan: None,
             probe: None,
@@ -1139,6 +1144,13 @@ impl MethodDef {
     /// Offers a fused increment for `__missing__` with a builtin zero default.
     pub const fn with_dict_increment(mut self, increment: DictIncrement) -> Self {
         self.dict_increment = Some(increment);
+        self
+    }
+
+    /// Marks a dict subclass's `__setitem__` whose overwrite of a present key is dict's
+    /// ([`MethodDef::dict_overwrite`]).
+    pub const fn with_dict_overwrite(mut self) -> Self {
+        self.dict_overwrite = true;
         self
     }
 

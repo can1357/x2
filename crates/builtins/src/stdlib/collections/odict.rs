@@ -828,7 +828,9 @@ static METHODS: &[MethodDef] = &[
             f: setitem,
         },
     )
-    .with_trace(trace_setitem),
+    .with_trace(trace_setitem)
+    // Only an insertion bumps the order state (`finish_set`); an overwrite is dict's.
+    .with_dict_overwrite(),
     MethodDef::method("__delitem__", NativeFn::OneArg(delitem)),
     MethodDef::method("__iter__", NativeFn::NoArgs(iterate)),
     MethodDef::method("__repr__", NativeFn::NoArgs(represent)),

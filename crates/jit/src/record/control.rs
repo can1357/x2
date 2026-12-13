@@ -18,6 +18,7 @@ use abi::{BranchSense, CmpFlags, CmpOp, Kind, Op, Value};
 use objects::compare::RichOp;
 use objects::{BuiltinType, Gc, Type, mro};
 
+use crate::helpers::ir_ok;
 use crate::ir::field::Field;
 use crate::ir::ops::conv_mode;
 use crate::ir::{IrBuf, IrOp, IrRef, IrType};
@@ -89,6 +90,12 @@ fn truth(rec: &mut Recorder, slot: usize) -> RecResult<Option<Scratch>> {
         IrType::BIGINT | IrType::FUNC => known(true),
         IrType::INT => test(r, rec.kint(0)?),
         IrType::FLT => test(r, rec.kflt(0.0)?),
+        IrType::BOOL if let Some(operand) = nonzero_operand(rec, r)? => {
+            // The bool is `operand != 0` (a compact bool list's item): its truth is tested on
+            // the operand, and the comparison dies where only this branch read it (the
+            // branch's exit resumes past it).
+            operand
+        }
         IrType::BOOL => {
             let int = rec.emit(
                 IrOp::CONV,
@@ -118,6 +125,30 @@ fn truth(rec: &mut Recorder, slot: usize) -> RecResult<Option<Scratch>> {
         }
         _ => return Ok(None),
     }))
+}
+
+/// The truth test of the bool `r` when it is `CMPNE x 0` of an int `x`: a test of `x` against
+/// zero, or of the byte `x` converts (`CONV u8.int`, a compact bool list's item) against a zero
+/// byte, which the backends compare directly.
+fn nonzero_operand(rec: &mut Recorder, r: IrRef) -> RecResult<Option<Scratch>> {
+    if r.is_const() || rec.ir().op(r) != IrOp::CMPNE {
+        return Ok(None);
+    }
+    let compare = rec.ir().ins(r);
+    let (x, zero) = (compare.ref1(), compare.ref2());
+    if rec.ty(x) != IrType::INT || zero != rec.kint(0)? {
+        return Ok(None);
+    }
+    let test = |x, y| Scratch { x, y, mode: Mode::Test };
+    if !x.is_const()
+        && rec.ir().op(x) == IrOp::CONV
+        && rec.ir().ins(x).op2 == conv_mode(IrType::U8, IrType::INT)
+    {
+        let byte = rec.ir().ins(x).ref1();
+        let zero = ir_ok(rec.ir().k32(IrType::U8, 0))?;
+        return Ok(Some(test(byte, zero)));
+    }
+    Ok(Some(test(x, zero)))
 }
 
 /// The truth test of the heap object `value` in slot `slot`: always true when its type has

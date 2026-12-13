@@ -56,6 +56,7 @@ use crate::record::{generic, join};
 use diamond::Prepared;
 
 pub(super) mod control;
+pub(super) mod counter;
 pub(super) mod bigint;
 pub(super) mod diamond;
 pub(super) mod regexp_match;
@@ -3636,6 +3637,10 @@ fn get_elem(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if regexp_match::get_elem(rec, insn)? { return Ok(()); }
     if access::native_own_entry(rec, insn, seen, true)? { return Ok(()); }
     if !js_runtime::native_expando_receiver(access::runtime(rec), object) && seen.is_obj() && access::js_symbol(rec, insn)? {
+        return Ok(());
+    }
+    // `o[k] = (o[k] || 0) + 1` and `?? 0`: one counter step.
+    if counter::object_counter(rec, insn)? {
         return Ok(());
     }
     let result = if number(seen) && typed::number_array(&object).is_some() {

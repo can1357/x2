@@ -273,7 +273,9 @@ fn optimize_with(
     let mut asked = false;
     let mut round = 0;
     loop {
+        opt.set_recorded(Some(invar));
         let copy = unroll(buf, opt, invar, nsnap, &loopmap, &unforwarded, &apart, watch, fixed);
+        opt.set_recorded(None);
         let state = match copy {
             Ok(state) => state,
             Err(_) if !apart.is_empty() => {
@@ -502,7 +504,8 @@ fn unroll(
     // Counter guards run under the loop snapshot, outside the copied iteration.
     let counters = narrow::bound_counters(buf, invar, loopmap)?;
     let induction = induction_range_bounds(buf, invar, loopmap, &counters)?;
-    let narrowed = narrow::bound_affine(buf, invar, loopmap, &counters)?;
+    let mut narrowed = narrow::bound_affine(buf, invar, loopmap, &counters)?;
+    narrowed.extend(range_advances(buf, invar, loopmap)?);
     for &(a, b) in apart {
         mem::views_apart(buf, a, b)?;
     }
@@ -1955,6 +1958,63 @@ fn range_items(buf: &IrBuf, invar: IrRef, iterator: IrRef) -> Option<Vec<(IrRef,
     (!advancing && !yielded.is_empty()).then_some(yielded)
 }
 
+/// The pre-roll's `current + step` advances of the range iterators the loop steps in place (the
+/// same iterator object every iteration, a chain [`range_items`] accepts), whose body copies
+/// cannot overflow: proved by one guard per iterator, under the loop snapshot and before
+/// `LOOP`, that the end the chain runs to, `current + remaining * step` of its first loads
+/// (in `i64`, which a fast `range_iterator` keeps it in), is an immediate int. Every advance
+/// yields a value between the first `current` and that end (the remaining count only goes
+/// down, by one per advance, behind its `remaining > 0` guard), so the body advances as plain
+/// `ADD`s, without an overflow branch per item.
+///
+/// # Errors
+/// The buffer is full.
+fn range_advances(buf: &mut IrBuf, invar: IrRef, loopmap: &[SnapEntry]) -> Result<Vec<IrRef>, IrError> {
+    let mut advances = Vec::new();
+    let mut seen: Vec<IrRef> = Vec::new();
+    for r in (IrRef::FIRST.0..invar.0).map(IrRef) {
+        let ins = buf.ins(r);
+        let iterator = ins.ref1();
+        if ins.op() != IrOp::FLOAD
+            || ins.op2 != Field::RangeItCurrent as u16
+            || ins.t.base() != IrType::INT
+            || seen.contains(&iterator)
+        {
+            continue;
+        }
+        seen.push(iterator);
+        if !narrow::fixed_slot(buf, loopmap, iterator) {
+            continue;
+        }
+        let Some(items) = range_items(buf, invar, iterator) else { continue };
+        // The entry values: the first loads, before any of the chain's stores.
+        let first = |field: Field| {
+            (IrRef::FIRST.0..invar.0).map(IrRef).find(|&at| {
+                let load = buf.ins(at);
+                load.op() == IrOp::FLOAD
+                    && load.ref1() == iterator
+                    && load.op2 == field as u16
+                    && load.t.base() == IrType::INT
+            })
+        };
+        let (Some(step), Some(remaining)) = (first(Field::RangeItStep), first(Field::RangeItRemaining)) else {
+            continue;
+        };
+        let wide = conv_mode(IrType::INT, IrType::I64);
+        let current = buf.cse(IrOp::CONV, IrType::I64, r.0, wide)?;
+        let step = buf.cse(IrOp::CONV, IrType::I64, step.0, wide)?;
+        let remaining = buf.cse(IrOp::CONV, IrType::I64, remaining.0, wide)?;
+        let span = buf.cse(IrOp::MUL, IrType::I64, remaining.0, step.0)?;
+        let end = buf.cse(IrOp::ADD, IrType::I64, current.0, span.0)?;
+        let max = buf.ki64(abi::Value::INT_MAX)?;
+        buf.emit(IrOp::LE, IrType::NIL.guarded(), end.0, max.0)?;
+        let min = buf.ki64(abi::Value::INT_MIN)?;
+        buf.emit(IrOp::GE, IrType::NIL.guarded(), end.0, min.0)?;
+        advances.extend(items.iter().map(|&(_, store)| buf.ins(store).ref2()));
+    }
+    Ok(advances)
+}
+
 /// A rotated header slot must carry a consumed item, not just an affine expression
 /// over a range state load. All accepted bounds belong to this one invariant iterator.
 fn closed_range_bounds(
@@ -2001,6 +2061,24 @@ fn int_index(buf: &IrBuf, index: IrRef) -> Option<IrRef> {
     let ins = buf.ins(index);
     (ins.op() == IrOp::CONV && ins.op2 == conv_mode(IrType::INT, IrType::I64))
         .then(|| ins.ref1())
+}
+
+/// The `(length, index)` an unsigned index check `r` compares: `ABC len i`, or `ULT i K` against
+/// a constant `K` (a JavaScript array index below `2^32 - 1`), which is `ABC K i`.
+fn index_check(buf: &IrBuf, r: IrRef) -> Option<(IrRef, IrRef)> {
+    let ins = buf.ins(r);
+    match ins.op() {
+        IrOp::ABC => Some((ins.ref1(), ins.ref2())),
+        IrOp::ULT
+            if ins.t.is_guard()
+                && ins.ref2().is_const()
+                && buf.ty(ins.ref2()).base() == IrType::I64
+                && buf.ty(ins.ref1()).base() == IrType::I64 =>
+        {
+            Some((ins.ref2(), ins.ref1()))
+        }
+        _ => None,
+    }
 }
 
 /// A scalar index proof may only be used after the guard admitting its phase of a strip. It
@@ -2059,13 +2137,13 @@ fn induction_range_bounds(
         return Ok(covered);
     }
     for r in (IrRef::FIRST.0..invar.0).map(IrRef) {
-        let ins = buf.ins(r);
-        if ins.op() != IrOp::ABC {
+        let Some((len, index)) = index_check(buf, r) else {
             continue;
-        }
-        let (len, index) = (ins.ref1(), ins.ref2());
+        };
         let Some(key) = int_index(buf, index) else {
-            if let Some(after) = descending_index(buf, invar, loopmap, phases, r, &mut descending)? {
+            if buf.ins(r).op() == IrOp::ABC
+                && let Some(after) = descending_index(buf, invar, loopmap, phases, r, &mut descending)?
+            {
                 covered.push(InductionIndex { index, len, after });
             }
             continue;
@@ -2338,15 +2416,23 @@ fn range_bounded(
     r: IrRef,
 ) -> bool {
     let ins = buf.ins(r);
-    let index = match ins.op() {
-        IrOp::ABC => ins.ref2(),
-        IrOp::GE => ins.ref1(),
-        _ => return false,
+    // A range bound's guard on the remaining count (its position 1) checks the entry state its
+    // endpoints are computed from; the count only goes down after it.
+    if ins.op() == IrOp::LE
+        && ins.t.is_guard()
+        && bounds.iter().any(|bound| bound.members[1] == r && state.sub(bound.len.0) == bound.len.0)
+    {
+        return true;
+    }
+    let index = match index_check(buf, r) {
+        Some((_, index)) => index,
+        None if ins.op() == IrOp::GE => ins.ref1(),
+        None => return false,
     };
     let key = int_index(buf, index);
-    let checks = |len| match ins.op() {
-        IrOp::ABC => ins.ref1() == len,
-        _ => narrow::integer_constant(buf, ins.ref2()) == Some(0),
+    let checks = |len| match index_check(buf, r) {
+        Some((checked, _)) => checked == len,
+        None => narrow::integer_constant(buf, ins.ref2()) == Some(0),
     };
     if induction.iter().any(|i| {
         i.index == index && r > i.after && checks(i.len) && state.sub(i.len.0) == i.len.0

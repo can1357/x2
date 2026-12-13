@@ -386,6 +386,78 @@ pub(super) fn prototype(rt: &Rt, target: Gc<Dict>) -> Option<Value> {
     })
 }
 
+/// The storage of `object` and the entry index and value of its own `key` (`None` when absent)
+/// when `object[key] = (object[key] ?? 0) + 1` (or `|| 0`) is one counter step on it: an exact
+/// JS object (a plain dict, or a `JsProtoDict` such as a null-prototype object) without
+/// watchers, an exact string key that is no lazy global, a present `key` that is writable
+/// data holding an int one less than an int, an absent `key` found nowhere on the prototype
+/// chain (every link an exact JS object) of an extensible object. `None` otherwise.
+#[inline]
+fn counter_plan(rt: &mut Rt, object: Value, key: Value) -> Option<(Gc<Dict>, Option<(usize, Value)>)> {
+    let storage = super::exact_js_dict(rt, object)?;
+    Gc::<Str>::exact(key)?;
+    if dict::watchers(storage) != 0 {
+        return None;
+    }
+    if dict::metadata(storage).is_some() {
+        descriptor_table(rt, storage, Some(key))?;
+    }
+    match dict::find_fast(rt, storage, key)? {
+        Some(index) => {
+            // SAFETY: `find_fast` just resolved this live entry.
+            let value = unsafe { dict::value_at(storage, index as u32) };
+            (value.is_int() && Value::int(value.as_int() + 1).is_some()).then_some((storage, Some((index, value))))
+        }
+        None => {
+            // A global the builtins load lazily is absent until first read.
+            if !extensible(rt, storage) || super::lazy_globals::pending(rt, object, key) {
+                return None;
+            }
+            let mut link = prototype_or_default(rt, storage);
+            for _ in 0..MAX_CHAIN {
+                if link.is_none() {
+                    return Some((storage, None));
+                }
+                let map = super::exact_js_dict(rt, link)?;
+                if dict::lookup_fast(rt, map, key)?.is_some() {
+                    return None;
+                }
+                link = prototype_or_default(rt, map);
+            }
+            None
+        }
+    }
+}
+
+/// Whether [`data_increment`] takes a step on `object` at `key` now.
+pub fn data_increment_accepts(rt: &mut Rt, object: Value, key: Value) -> bool {
+    counter_plan(rt, object, key).is_some()
+}
+
+/// One counter step of `object[key] = (object[key] ?? 0) + 1` (or `|| 0`): an own int value
+/// plus one, or a new own data property of 1 for a key the object and its prototypes lack,
+/// as the read, the addition and the store leave the object; the new count. `None`, with
+/// nothing changed, where the idiom could do anything else ([`counter_plan`]).
+///
+/// # Errors
+/// Allocation failure of an added property.
+pub fn data_increment(rt: &mut Rt, object: Value, key: Value) -> Option<PyResult<Value>> {
+    let (storage, present) = counter_plan(rt, object, key)?;
+    match present {
+        Some((index, value)) => {
+            let count = Value::int(value.as_int() + 1)?;
+            // SAFETY: `counter_plan` resolved this live entry of the unwatched dict just now,
+            // and nothing ran since; the count is an immediate int.
+            unsafe { dict::set_value_at_unwatched(storage, index as u32, count) };
+            Some(Ok(count))
+        }
+        None => {
+            let one = Value::int(1).expect("small int");
+            Some(dict::set_js_fast(rt, storage, key, one)?.map(|()| one))
+        }
+    }
+}
+
 /// The next object examined during ordinary dictionary property lookup.
 pub(super) fn prototype_or_default(rt: &Rt, target: Gc<Dict>) -> Value {
     let default = state_rt(rt, &JS_OBJECT_PROTO_KEY);

@@ -484,6 +484,18 @@ fn javascript_long_loop_callee_path_links() {
 /// the trace (an `OrderedDict` too), and `next(iter(d))` steps the fresh dict iterator
 /// without the generic call; the fixture checks order, equal keys of other types, leading
 /// holes and size changes itself.
+/// Overwriting a present key of an `OrderedDict` (whose `__setitem__` is dict's for an
+/// overwrite) stores into its entry in the trace, without the native setter's call.
+#[test]
+fn python_odict_overwrite_stores_inline() {
+    let program = data!("jit_odict_overwrite.py");
+    let (listing, _) = run(&["--jit=on", "--baseline=off", "--jit-dump=asm"], program);
+    assert!(listing.lines().any(|line| line == "odict overwrite ok"), "{listing}");
+    assert!(listing.split("=== trace ").any(|block| block.contains(" loop at overwrite ")
+        && block.contains(" DPROBE ") && !block.contains("call:trace_native")),
+        "an OrderedDict overwrite still calls its setter:\n{listing}");
+}
+
 #[test]
 fn python_dict_lru_probes_inline() {
     let program = data!("jit_dict_lru.py");
@@ -824,6 +836,15 @@ fn javascript_array_destructuring_traces() {
     assert!(!listing.contains("CALLG"), "a generic step:\n{listing}");
 }
 
+/// LRU caches on a Map and a Set: an eviction of the key just read at the table's head
+/// deletes it without a probe.
+#[test]
+fn javascript_lru_evictions_delete_the_front() {
+    let listing = ir_listing(data!("jit_shape_js_lru.js"));
+    assert!(listing.lines().any(|line| line == "lru ok"), "{listing}");
+    assert!(listing.contains("call:js_table_delete_front"), "no front eviction:\n{listing}");
+}
+
 /// `for … of` over Map/Set iterators steps the table in IR: no generic interpreter step and
 /// no call steps an iterator.
 #[test]
@@ -832,6 +853,39 @@ fn javascript_map_set_loops_step_in_ir() {
     assert!(listing.lines().any(|line| line == "2970000 1980000"), "{listing}");
     for call in ["CALLG", "call:js_table_iter"] {
         assert!(!listing.contains(call), "{call} in a Map/Set loop:\n{listing}");
+    }
+}
+
+/// JS counter idioms on a Map (`?? 0`, `|| 0`, `has ? get + 1 : 1`) and on plain and
+/// null-prototype objects, whose keys miss, then hit, then miss again: one step for hit and
+/// miss alike, so no trace of theirs is retired and their loops leave a trace only to end.
+#[test]
+fn javascript_mixed_counters_stay_in_their_traces() {
+    let program = data!("jit_shape_js_counters.js");
+    let (stdout, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
+    assert_eq!(stdout, "counters ok\n");
+    for function in ["mapNullish", "mapOr", "mapHas", "objectOr", "objectNullish"] {
+        let at = format!(" at {function} pc ");
+        let traces: Vec<&str> = log
+            .lines()
+            .filter(|line| line.starts_with("[jit] summary trace ") && line.contains(&at))
+            .collect();
+        assert!(!traces.is_empty(), "no trace of {function}:\n{log}");
+        // The fixture replaces `Map.prototype.set` at its end, which invalidates every trace
+        // depending on it; a retirement for its exits would be logged as `retire trace N`.
+        for line in &traces {
+            let id = line.trim_start_matches("[jit] summary trace ").split(' ').next().expect("trace id");
+            let retire = format!("[jit] retire trace {id}:");
+            assert!(!log.lines().any(|event| event.starts_with(&retire)), "trace {id} of {function} was retired:\n{log}");
+        }
+        let exits: u64 = traces
+            .iter()
+            .map(|line| {
+                let head = line.split(" counted exits").next().expect("summary line");
+                head.rsplit(' ').next().and_then(|count| count.parse::<u64>().ok()).expect("exit count")
+            })
+            .sum();
+        assert!(exits <= 8, "{function} left its traces {exits} times:\n{log}");
     }
 }
 

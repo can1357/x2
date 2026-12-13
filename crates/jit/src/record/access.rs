@@ -2915,10 +2915,14 @@ fn range_bound(rec: &mut Recorder, key: IrRef, len: IrRef, len_now: usize) -> Re
     // The bound costs about as much as the checks of two items: a loop with only a few items
     // left at recording (an inner `range(3)`, entered once per outer iteration) runs better
     // without it.
-    // Immediate counters use signed 47-bit payloads. Bounding |step| at run time
-    // leaves room in i64 for (remaining - 1) * step, current, and an index shift.
-    const MAX_BOUND_STEP: i64 = 1 << 16;
+    // Immediate counters use signed 47-bit payloads. Bounding |step| and the remaining count
+    // at run time leaves room in i64 for (remaining - 1) * step (below 2^62), current, and an
+    // index shift. A bound on the step alone would have to be small (2^16), and a loop with a
+    // larger stride (a sieve marking the multiples of a prime) would fail it at every entry.
+    const MAX_BOUND_STEP: i64 = 1 << 31;
+    const MAX_BOUND_ITEMS: i64 = 1 << 31;
     if remaining < RANGE_BOUND_ITEMS
+        || remaining > MAX_BOUND_ITEMS
         || step.unsigned_abs() > MAX_BOUND_STEP as u64
         || !low_now.checked_add(shift.min(0)).is_some_and(in_range)
         || !high_now.checked_add(shift.max(0)).is_some_and(in_range)
@@ -2935,6 +2939,8 @@ fn range_bound(rec: &mut Recorder, key: IrRef, len: IrRef, len_now: usize) -> Re
     rec.guard(if ascending { IrOp::GT } else { IrOp::LT }, step_ref, zero)?;
     let step_limit = ir_ok(rec.ir().kint(if ascending { MAX_BOUND_STEP } else { -MAX_BOUND_STEP }))?;
     rec.guard(if ascending { IrOp::LE } else { IrOp::GE }, step_ref, step_limit)?;
+    let items_limit = ir_ok(rec.ir().kint(MAX_BOUND_ITEMS))?;
+    let items_guard = rec.emit(IrOp::LE, IrType::NIL.guarded(), remaining_ref.0, items_limit.0)?;
     let mode = conv_mode(IrType::INT, IrType::I64);
     let first64 = rec.emit(IrOp::CONV, IrType::I64, current_ref.0, mode)?;
     let step64 = rec.emit(IrOp::CONV, IrType::I64, step_ref.0, mode)?;
@@ -2969,7 +2975,7 @@ fn range_bound(rec: &mut Recorder, key: IrRef, len: IrRef, len_now: usize) -> Re
         ascending,
         members: [
             step64,
-            remaining64,
+            items_guard,
             before_last,
             offset,
             last_ref,
@@ -3862,6 +3868,18 @@ pub(super) fn guard_absent(rec: &mut Recorder, found: IrRef) -> RecResult<()> {
     guard_get_miss(rec, IrOp::EQ, found, missing)
 }
 
+/// Guards the hit or miss a collection probe recorded (`found` `op` `missing`). Its snapshot,
+/// flagged `SNAP_BRANCH`, resumes before the probing call: the program branches on the
+/// outcome, so the side traces of these exits are its other paths, which the per-site side
+/// cap does not count.
+fn guard_outcome(rec: &mut Recorder, op: IrOp, found: IrRef, missing: IrRef) -> RecResult<()> {
+    rec.take_snapshot(rec.pc, crate::ir::snap::SNAP_BRANCH)?;
+    rec.needsnap = false;
+    rec.guard(op, found, missing)?;
+    rec.needsnap = true;
+    Ok(())
+}
+
 fn guard_get_miss(rec: &mut Recorder, op: IrOp, found: IrRef, missing: IrRef) -> RecResult<()> {
     if rec.side || rec.entry || rec.stitch {
         return rec.guard(op, found, missing);
@@ -3942,8 +3960,10 @@ fn probe_value_entry(rec: &mut Recorder, probe: Option<DictProbe>) -> RecResult<
 /// Probe a JS table for an int (also a float the int converts to), a nonintegral float, a
 /// cached-hash string, an identity-only object tag or a word-sized `BigInt`, whose probe the
 /// hash decides and whose found key is then checked by value ([`guard_bigint_entry`]).
-/// Ambiguous comparisons or a changed outcome resume before the native call. A
-/// mutation that needs table bookkeeping hands its proved bucket to the runtime.
+/// Ambiguous comparisons or a changed outcome resume before the native call; the outcome
+/// guards take branch snapshots ([`guard_outcome`]). `has` of a key the probe decides exactly
+/// is the hit as a `bool`, with no outcome guard. A mutation that needs table bookkeeping
+/// hands its proved bucket to the runtime.
 pub(super) fn js_collection_probe(
     rec: &mut Recorder,
     leaf: JsLeaf,
@@ -3970,6 +3990,10 @@ pub(super) fn js_collection_probe(
     let Some(probe) = leaf.collection_probe(runtime(rec), receiver.1, key_now) else {
         return js_hinted_text(rec, leaf, receiver, key_slot);
     };
+    // A counter step inlines only a hit (its caller speculates on hits staying hits).
+    if leaf == JsLeaf::MapIncrement && !probe.hit {
+        return Ok(None);
+    }
     let delete = matches!(leaf, JsLeaf::MapDelete | JsLeaf::SetDelete);
     let append = matches!(leaf, JsLeaf::MapSet | JsLeaf::SetAdd) && !probe.hit;
     let [stride, key_offset, value_offset, hash_offset] = probe.entry_layout;
@@ -4000,6 +4024,13 @@ pub(super) fn js_collection_probe(
         })
     } else { None };
     let storage = js_table(rec, leaf, receiver)?;
+    // `map.delete(map.keys().next().value)`: the key this trace read at the head, nothing
+    // having touched the table since, is the oldest entry; it goes without a probe.
+    // The key is the stored one itself, so a hash-decided `BigInt` needs no check either.
+    if delete && probe.hit && front_key_is(rec, storage, key_slot)? {
+        helpers::call(rec, helpers::natives::JS_TABLE_DELETE_FRONT, &[storage])?;
+        return Ok(Some(IrBuf::kbool(true)));
+    }
     let header = rec.emit(IrOp::FREF, IrType::PTR, storage.0, Field::HdrType as u16)?;
     let [mask, slots, entries] = probe.table_layout;
     let mask = js_probe_load(rec, header, mask, IrType::I64)?;
@@ -4083,7 +4114,7 @@ pub(super) fn js_collection_probe(
         rec.emit(IrOp::ADD, IrType::PTR, entries.0, offset.0)
     };
     if delete {
-        rec.guard(if probe.hit { IrOp::GE } else { IrOp::LT }, pos, zero)?;
+        guard_outcome(rec, if probe.hit { IrOp::GE } else { IrOp::LT }, pos, zero)?;
         if probe.hit {
             if let Some(word) = word {
                 // The bucket's entry position, a `u32`.
@@ -4109,8 +4140,30 @@ pub(super) fn js_collection_probe(
         return Ok(Some(object));
     }
     let missing = ki64(rec, -1)?;
+    if leaf == JsLeaf::MapIncrement {
+        // The count one more than the int at the entry the hit found, stored there: the
+        // outcome guard's snapshot is speculated (a miss refuses the site, which then takes
+        // the native step for hit and miss alike); the others exit before the store.
+        super::divisor::speculated_guard(rec, IrOp::NE, pos, missing)?;
+        let entry = entry_of(rec, pos)?;
+        if let Some(word) = word {
+            guard_bigint_entry(rec, entry, key_offset, word)?;
+        }
+        let at = js_probe_address(rec, entry, value_offset)?;
+        let old = rec.emit(IrOp::XLOAD, IrType::VAL, at.0, XLOAD_VALUE | XLOAD_WORD)?;
+        let old = rec.emit(IrOp::UNBOX, IrType::INT.guarded(), old.0, 0)?;
+        let one = rec.kint(1)?;
+        let count = rec.emit(IrOp::ADDOV, IrType::INT.guarded(), old.0, one.0)?;
+        rec.emit(IrOp::XSTORE, IrType::NIL, at.0, count.0)?;
+        return Ok(Some(count));
+    }
+    if matches!(leaf, JsLeaf::MapHas | JsLeaf::SetHas) && word.is_none() {
+        // An exact probe's position is the answer: hit and miss alike stay in the trace, and
+        // a branch on it exits as a branch does.
+        return rec.emit(IrOp::CMPNE, IrType::BOOL, pos.0, missing.0).map(Some);
+    }
     if probe.hit {
-        rec.guard(IrOp::NE, pos, missing)?;
+        guard_outcome(rec, IrOp::NE, pos, missing)?;
         if let Some(word) = word {
             let entry = entry_of(rec, pos)?;
             guard_bigint_entry(rec, entry, key_offset, word)?;
@@ -4121,7 +4174,7 @@ pub(super) fn js_collection_probe(
         guard_get_miss(rec, IrOp::EQ, pos, missing)?;
         return rec.kval(Value::UNDEFINED).map(Some);
     } else {
-        rec.guard(IrOp::EQ, pos, missing)?;
+        guard_outcome(rec, IrOp::EQ, pos, missing)?;
     }
     if matches!(leaf, JsLeaf::MapHas | JsLeaf::SetHas) {
         return rec.constant(Value::from_bool(probe.hit)).map(Some);
@@ -4263,6 +4316,52 @@ pub(super) fn js_table_first(rec: &mut Recorder, table: IrRef, values: bool, emp
     let entry = rec.emit(IrOp::ADD, IrType::PTR, entries.0, offset.0)?;
     let at = js_probe_address(rec, entry, if values { value_offset } else { key_offset })?;
     rec.emit(IrOp::XLOAD, IrType::VAL, at.0, XLOAD_VALUE | XLOAD_WORD)
+}
+
+/// Whether slot `slot` holds the key [`js_table_first`] read at the head of `table` (that
+/// load, or an unboxing of it) with no call that may write a table (`CALLS`, `CALLA`, `CALLG`)
+/// since: the oldest live key now.
+fn front_key_is(rec: &mut Recorder, table: IrRef, slot: usize) -> RecResult<bool> {
+    let mut key = rec.get(slot)?;
+    let ir = rec.ir();
+    if !key.is_const() && ir.op(key) == IrOp::UNBOX {
+        key = IrRef(ir.ins(key).op1);
+    }
+    if key.is_const() || ir.op(key) != IrOp::XLOAD || ir.ty(key).base() != IrType::VAL {
+        return Ok(false);
+    }
+    if ir.inst_refs().skip_while(|&r| r <= key).any(|r| matches!(ir.op(r), IrOp::CALLS | IrOp::CALLA | IrOp::CALLG)) {
+        return Ok(false);
+    }
+    let ins = |r: u16| ir.ins(IrRef(r));
+    let op = |r: u16| if IrRef(r).is_const() { IrOp::KINT } else { ir.op(IrRef(r)) };
+    let constant = |r: u16| ir.const_raw(IrRef(r)).map(|bits| bits as i64);
+    // `address + offset` with a constant offset, or the address itself for offset 0 (folded).
+    let offset_from = |address: u16, offset: i64| -> Option<u16> {
+        if op(address) == IrOp::ADD && constant(ins(address).op2) == Some(offset) {
+            Some(ins(address).op1)
+        } else {
+            (offset == 0).then_some(address)
+        }
+    };
+    // A word of the table's header at `field`: `XLOAD (ADD (FREF table) field)`.
+    let table_word = |load: u16, field: i64| {
+        op(load) == IrOp::XLOAD
+            && offset_from(ins(load).op1, field).is_some_and(|base| op(base) == IrOp::FREF && ins(base).op1 == table.0)
+    };
+    let [stride, key_offset, _, _] = JsLeaf::ITERATOR_ENTRY_LAYOUT;
+    let Some(entry) = offset_from(ins(key.0).op1, key_offset) else { return Ok(false) };
+    if op(entry) != IrOp::ADD {
+        return Ok(false);
+    }
+    let (entries, scaled) = (ins(entry).op1, ins(entry).op2);
+    // `head * stride`, or the shift a power-of-two stride folds to.
+    let head = match op(scaled) {
+        IrOp::MUL if constant(ins(scaled).op2) == Some(stride) => ins(scaled).op1,
+        IrOp::BSHL if constant(ins(scaled).op2) == Some(i64::from(stride.trailing_zeros())) => ins(scaled).op1,
+        _ => return Ok(false),
+    };
+    Ok(table_word(entries, JsLeaf::TABLE_ENTRIES_OFFSET) && table_word(head, JsLeaf::TABLE_HEAD_OFFSET))
 }
 
 /// `size` of an exact Map/Set's guarded table. Entry indices are u32, so its
@@ -4643,6 +4742,19 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return rec.push_above_frame(setter, &[receiver, key, value], AboveResult::Discard);
     }
     let rt = runtime(rec);
+    if let Some(dict) = overwrite_slot(rt, object, key)
+        && (key.is_int() || key.is_str())
+    {
+        // A native `__setitem__` whose overwrite is dict's (an `OrderedDict`'s), on a key
+        // present now: the class version pins the setter, the probe guards the hit.
+        let receiver = guard_dict(rec, insn.b, dict)?;
+        let value = value_ref(rec, insn.a)?;
+        if !matches!(rec.ir().ty(value).base(), IrType::VAL | IrType::OBJ)
+            && let Some(found) = item_entry(rec, dict, receiver, key, (!constant).then_some(insn.c), true)?
+        {
+            return store_entry(rec, receiver, found, value);
+        }
+    }
     let Some(dict) = dict_slot(rt, object, Slot::SetItem)
         .filter(|&dict| dict::lookup_fast(rt, dict, key).is_some())
     else {
@@ -4688,6 +4800,16 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let result = helpers::call(rec, helpers::DICT_SET, &[receiver, key, value])?;
     let missing = kval(rec, Value::MISSING)?;
     rec.guard(IrOp::NE, result, missing)
+}
+
+/// The storage of the dict subclass instance `object` whose type's `__setitem__` is a native
+/// marked [`objects::MethodDef::dict_overwrite`] (not dict's own), when `key` is present now
+/// and the type has a version.
+fn overwrite_slot(rt: &Rt, object: Value, key: Value) -> Option<Gc<Dict>> {
+    let dict = Gc::<Dict>::downcast(object).filter(|dict| !object.is_kind(Kind::Dict) && dict.ty().version.get() != 0)?;
+    let setter = dict.ty().slot(Slot::SetItem)?;
+    let objects::descr::NativeEntry::Unbound { def, .. } = objects::descr::native_entry(setter)? else { return None };
+    (def.dict_overwrite && dict::lookup_fast(rt, dict, key)?.is_some() && dict::watchers(dict) == 0).then_some(dict)
 }
 
 /// A Python constant subscript or JS named write to an existing string-key entry.
@@ -7737,9 +7859,19 @@ pub(super) fn versioned_entry(
     versioned_slot(rec, mapping, dict, index)
 }
 
-/// Loads a guarded entry index without interpreting external metadata as object fields.
+/// Loads a guarded entry index without interpreting external metadata as object fields: in
+/// place for an embedded table, inline values or a detached table's entry buffer
+/// ([`dict::detached_value_word`]), else through `dict_entry_at`.
 fn versioned_slot(rec: &mut Recorder, mapping: Gc<Dict>, object: IrRef, index: u32) -> RecResult<IrRef> {
     if !mapping.has_embedded_table() && dict::inline_key_owner(mapping).is_none() {
+        // SAFETY: the keys version just matched the one `index` was taken at.
+        let slot = unsafe { dict::value_slot(mapping, index) };
+        if let Some(word) = dict::detached_value_word(mapping, slot) {
+            let table = rec.emit(IrOp::FLOAD, IrType::PTR, object.0, Field::DictTable as u16)?;
+            let word = ki64(rec, i64::try_from(word).map_err(|_| Abort("entry index"))?)?;
+            let at = aref(rec, table, word)?;
+            return rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0);
+        }
         let index = ki64(rec, i64::from(index))?;
         return helpers::call(rec, helpers::shapes::DICT_ENTRY_AT, &[object, index]);
     }

@@ -47,6 +47,9 @@ pub enum JsLeaf {
     MapSet,
     MapHas,
     MapDelete,
+    /// A counter step on a `Map`'s table, which no method is: `map.set(key, (map.get(key) ??
+    /// 0) + 1)` and its spellings, fused by the recorder. Its result is the new count.
+    MapIncrement,
     MapKeys,
     MapValues,
     MapEntries,
@@ -262,7 +265,7 @@ impl JsLeaf {
 
     const fn map(self) -> bool {
         use JsLeaf::*;
-        matches!(self, MapGet | MapSet | MapHas | MapDelete | MapKeys | MapValues | MapEntries | MapSize)
+        matches!(self, MapGet | MapSet | MapHas | MapDelete | MapIncrement | MapKeys | MapValues | MapEntries | MapSize)
     }
 
     /// The builtin's ordinary positional receiver (unlike bound collection descriptors).
@@ -323,7 +326,7 @@ impl JsLeaf {
         key: Value,
     ) -> Option<collections::CollectionProbe> {
         if !matches!(self, Self::MapGet | Self::MapHas | Self::MapSet | Self::SetHas
-            | Self::SetAdd | Self::MapDelete | Self::SetDelete) {
+            | Self::SetAdd | Self::MapDelete | Self::SetDelete | Self::MapIncrement) {
             return None;
         }
         collections::trace_collection_probe(rt, receiver, self.map(), key)
@@ -408,6 +411,13 @@ impl JsLeaf {
                 collections::trace_storage(rt, receiver, self.map()).is_some()
                     || self.absent_table(rt, receiver).is_some()
             }
+            // A counter step needs an int count below the int range's end, or none.
+            MapIncrement => collections::trace_key_supported(a0)
+                && collections::trace_storage(rt, receiver, true).is_some_and(|storage| {
+                    collections::trace_probe(rt, storage, a0).is_some_and(|found| {
+                        found.is_none_or(|count| count.is_int() && Value::int(count.as_int() + 1).is_some())
+                    })
+                }),
             MapGet | MapHas | MapDelete | SetHas | SetDelete => {
                 collections::trace_key_supported(a0)
                     && collections::trace_storage(rt, receiver, self.map()).is_some()
@@ -616,8 +626,9 @@ impl JsLeaf {
 
     /// Runs the collection leaf on `storage`, the table of its receiver: the value, `undefined`
     /// or a bool as the method returns it, `None` after a set or add (the method returns its
-    /// receiver, which the trace holds), a fresh iterator, or `UNBOUND` before any effect for a
-    /// key the table declines (a Python int beyond `i128`).
+    /// receiver, which the trace holds), a fresh iterator, the new count of
+    /// [`Self::MapIncrement`], or `UNBOUND` before any effect for a key the table declines (a
+    /// Python int beyond `i128`) or a count [`Self::MapIncrement`] declines.
     ///
     /// # Safety
     /// `storage` is the [`Self::TABLE_FIELD`] of a receiver of the exact class
@@ -644,6 +655,10 @@ impl JsLeaf {
             }
             MapDelete | SetDelete => unsafe { collections::guarded_delete(rt, storage, key) }
                 .map_or(Value::UNBOUND, Value::from_bool),
+            MapIncrement => match unsafe { collections::guarded_increment(rt, storage, key) } {
+                Some(count) => count?,
+                None => Value::UNBOUND,
+            },
             WeakMapGet => unsafe { weak_collections::trace_get(storage, key) }.unwrap_or(Value::UNDEFINED),
             WeakMapHas | WeakSetHas => Value::from_bool(unsafe { weak_collections::trace_get(storage, key) }.is_some()),
             WeakMapSet | WeakSetAdd => {

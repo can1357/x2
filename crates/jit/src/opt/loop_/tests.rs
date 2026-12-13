@@ -779,6 +779,54 @@ fn differential(plain: &str, frame: impl Fn(&mut Rng) -> Vec<u64>) {
     }
 }
 
+/// `while 2 * i < n: d = 2 * i; i += 1` recorded from the header, where the next header's
+/// `2 * i` is already computed at the end of the iteration: r0 `n`, r1 `i`, r2 `d`. The body's
+/// copy of `d` is the pre-roll's `e` of the iteration before, a loop-carried value.
+fn doubled_plain() -> String {
+    trace(
+        "k K004 int KINT 1
+",
+        "snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #1 #0x1
+0003 > int ADDOV 0002 0002
+snap 1 ins 0004 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0003 ]
+0004 > int ADDOV 0002 K004
+snap 2 ins 0005 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0003 ]
+0005 > int ADDOV 0004 0004
+snap 3 ins 0006 pc 7 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0003 ]
+0006 > int SLOAD #0 #0x1
+0007 > nil GT 0006 0005
+snap 4 ins 0008 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0003 ]
+",
+    )
+}
+
+/// A body copy over a loop-carried value finds the recorded iteration's instruction that
+/// computed it for the next iteration (LuaJIT's way to find loop-carried values): the body
+/// doubles `i` once, and that pre-roll instruction becomes a `PHI`.
+#[test]
+fn a_body_copy_over_a_carried_value_reuses_the_recorded_next_value() {
+    let out = looped(&doubled_plain());
+    let text = dump(&out);
+    let lp = out.chain(IrOp::LOOP);
+    let doubles = out
+        .inst_refs()
+        .filter(|&r| r > lp && out.op(r) == IrOp::ADDOV && out.ins(r).op1 == out.ins(r).op2)
+        .count();
+    assert_eq!(doubles, 1, "the body doubles `i` once:\n{text}");
+    assert!(
+        out.inst_refs().any(|r| out.op(r) == IrOp::PHI && out.ins(r).op1 == 5 + crate::ir::REF_BIAS),
+        "the pre-roll's next `2 * i` is carried:\n{text}"
+    );
+}
+
+#[test]
+fn a_carried_double_exits_like_the_plain_trace() {
+    differential(&doubled_plain(), |rng| {
+        vec![rng.value(), rng.value(), rng.value()]
+    });
+}
+
 #[test]
 fn count_loop_exits_like_the_plain_trace() {
     differential(&count_plain(), |rng| {
@@ -2347,6 +2395,116 @@ snap 3 ins 0024 pc 4 top 7 depth 0 flags 0 count 0 mcofs 0 [ 1:0022 2:0014 3:002
     optimize(&mut buf, &mut Opt::new()).expect("optimises");
     verify(&buf, None).expect("verifies");
     assert_eq!(body_count(&buf, IrOp::MIN), 2, "\n{}", dump(&buf));
+}
+
+/// Whether the pre-roll guards that the end of an iterator's chain, an `i64`, is at most
+/// `INT_MAX` and at least `INT_MIN` ([`super::range_advances`]).
+fn guards_range_end(buf: &IrBuf) -> bool {
+    let lp = buf.chain(IrOp::LOOP);
+    let bound = |op: IrOp, limit: i64| {
+        buf.inst_refs().any(|r| {
+            let ins = buf.ins(r);
+            r < lp
+                && ins.op() == op
+                && ins.t.is_guard()
+                && ins.ref2().is_const()
+                && buf.op(ins.ref2()) == IrOp::KI64
+                && buf.payload(ins.ref2()) as i64 == limit
+        })
+    };
+    bound(IrOp::LE, Value::INT_MAX) && bound(IrOp::GE, Value::INT_MIN)
+}
+
+#[test]
+fn range_advances_are_unchecked_in_the_body() {
+    for ascending in [true, false] {
+        let mut buf = range_loaded(ascending, "");
+        optimize(&mut buf, &mut range_opt()).expect("optimises");
+        verify(&buf, None).expect("loop verifies");
+        // The sum keeps its overflow check; `current + step` is a plain `ADD`.
+        assert_eq!(body_count(&buf, IrOp::ADDOV), 1, "\n{}", dump(&buf));
+        assert!(guards_range_end(&buf), "\n{}", dump(&buf));
+    }
+}
+
+#[test]
+fn a_range_count_that_does_not_go_down_keeps_checked_advances() {
+    // No chain `range_items` accepts: the end it would guard bounds nothing.
+    let text = range_plain(true, "").replace("0030 int SUB 0010 K006", "0030 int ADD 0010 K006");
+    let mut buf = load(&text);
+    buf.add_range_bound(range_bound(true, 5));
+    optimize(&mut buf, &mut range_opt()).expect("optimises");
+    assert_eq!(body_count(&buf, IrOp::ADDOV), 2, "\n{}", dump(&buf));
+    assert!(!guards_range_end(&buf), "\n{}", dump(&buf));
+}
+
+#[test]
+fn a_constant_index_limit_is_hoisted_like_a_length() {
+    // A JavaScript array index check, `ULT i (2^32 - 1)`, in place of the `ABC`.
+    let text = counted_index_plain(true, true)
+        .replace("k K008 i64 KI64 1\n", "k K008 i64 KI64 1\nk K010 i64 KI64 4294967295\n")
+        .replace("0007 > nil ABC 0004 0005", "0007 > nil ULT 0005 K010");
+    let mut buf = load(&text);
+    optimize(&mut buf, &mut range_opt()).expect("optimises");
+    verify(&buf, None).expect("loop verifies");
+    assert_eq!(body_count(&buf, IrOp::ULT), 0, "\n{}", dump(&buf));
+    let lp = buf.chain(IrOp::LOOP);
+    let hoisted = buf.inst_refs().any(|r| {
+        let ins = buf.ins(r);
+        r < lp && ins.op() == IrOp::ULE && buf.op(ins.ref2()) == IrOp::KI64
+            && buf.payload(ins.ref2()) == 4_294_967_295
+    });
+    assert!(hoisted, "\n{}", dump(&buf));
+}
+
+/// One rotated iteration of `while i < n: item = v[i]; i += s` with a loop-invariant `s`
+/// (slot 4): r0 `n`, r1 `v`, r2 `i`, r3 `item`.
+fn variable_step_plain() -> String {
+    trace(
+        "k K004 int KINT 2
+k K006 i64 KI64 0
+k K008 i64 KI64 1
+",
+        "snap 0 ins 0002 pc 4 top 5 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #2 #0x1
+0003 > list SLOAD #1 #0x1
+0004 i64 FLOAD 0003 list.len
+0005 i64 CONV 0002 int.i64
+0006 > nil GE 0005 K006
+0007 > nil ABC 0004 0005
+0008 ptr FLOAD 0003 list.items
+0009 ptr AREF 0008 0005
+0010 val ALOAD 0009
+0011 > int UNBOX 0010 #0
+snap 1 ins 0012 pc 5 top 5 depth 0 flags 0 count 0 mcofs 0 [ 3:0011 ]
+0012 > int SLOAD #4 #0x1
+0013 > int ADDOV 0002 0012
+snap 2 ins 0014 pc 6 top 5 depth 0 flags 0 count 0 mcofs 0 [ 2:0013 3:0011 ]
+0014 > int SLOAD #0 #0x1
+0015 > nil LT 0013 0014
+snap 3 ins 0016 pc 4 top 5 depth 0 flags 0 count 0 mcofs 0 [ 2:0013 3:0011 ]
+",
+    )
+}
+
+#[test]
+fn a_loop_invariant_step_is_a_counted_phase() {
+    let mut buf = load(&variable_step_plain());
+    optimize(&mut buf, &mut range_opt()).expect("optimises");
+    verify(&buf, None).expect("loop verifies");
+    // The index check and its sign check are hoisted, as for a constant step.
+    assert_eq!(body_count(&buf, IrOp::ABC), 0, "\n{}", dump(&buf));
+    assert_eq!(body_count(&buf, IrOp::GE), 0, "\n{}", dump(&buf));
+    // The direction the limit assumed: `s > 0`, guarded once before `LOOP`.
+    let lp = buf.chain(IrOp::LOOP);
+    let step = crate::ir::IrRef(0x8000 + 12);
+    let signed = buf.inst_refs().any(|r| {
+        let ins = buf.ins(r);
+        r < lp && ins.op() == IrOp::GT && ins.ref1() == step && ins.t.is_guard()
+    });
+    assert!(signed, "\n{}", dump(&buf));
+    // `i + s` is unchecked in the body (`n + s - 1 <= INT_MAX` before `LOOP`).
+    assert_eq!(body_count(&buf, IrOp::ADDOV), 0, "\n{}", dump(&buf));
 }
 
 

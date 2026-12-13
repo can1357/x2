@@ -171,6 +171,11 @@ pub struct Opt {
     mem: Option<Box<dyn MemOpt>>,
     /// The first guard found to always fail.
     failed: Option<IrRef>,
+    /// While the loop optimisation copies the recorded iteration after `LOOP`, the end of that
+    /// iteration (`opt::loop_`'s `invar`): pre-roll instructions below it get body copies, so a
+    /// body instruction over loop-carried refs may CSE onto one (it becomes a `PHI`), but not
+    /// onto the loop-entry proofs between it and `LOOP`, which run once. 0 otherwise.
+    recorded: u16,
 }
 
 impl core::fmt::Debug for Opt {
@@ -179,6 +184,7 @@ impl core::fmt::Debug for Opt {
             .field("flags", &self.flags)
             .field("mem", &self.mem.is_some())
             .field("failed", &self.failed)
+            .field("recorded", &self.recorded)
             .finish()
     }
 }
@@ -201,6 +207,7 @@ impl Opt {
             flags,
             mem: None,
             failed: None,
+            recorded: 0,
         }
     }
 
@@ -224,6 +231,15 @@ impl Opt {
         self.failed
     }
 
+    /// Marks the copy of the recorded iteration `FIRST..end` after `LOOP` as running (`Some`)
+    /// or over (`None`) for the CSE of loop-carried operands ([`Opt`]'s `recorded`).
+    pub(crate) const fn set_recorded(&mut self, end: Option<IrRef>) {
+        self.recorded = match end {
+            Some(end) => end.0,
+            None => 0,
+        };
+    }
+
     /// Emits `op t op1 op2` through FOLD, CSE and the memory hook.
     ///
     /// # Errors
@@ -244,7 +260,7 @@ impl Opt {
     /// # Errors
     /// The buffer is full.
     pub fn emit_ins(&mut self, buf: &mut IrBuf, ins: IrIns) -> Result<Folded, IrError> {
-        let folded = fold::fold(buf, self.flags, self.mem.as_deref_mut(), ins)?;
+        let folded = fold::fold(buf, self.flags, self.mem.as_deref_mut(), self.recorded, ins)?;
         if let Folded::Fail(r) = folded
             && self.failed.is_none()
         {

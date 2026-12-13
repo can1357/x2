@@ -2111,7 +2111,9 @@ function's call runs through `CALLG`. Container bytecodes: `LIST_APPEND` (helper
 `CMP_IN`/`CMP_NOT_IN` and `BR_CMP` membership (an exact set or frozenset: its type guarded,
 inline probe or `set_contains`; an exact dict, or a dict subclass such as `OrderedDict` whose
 `__contains__` is dict's under a type-version guard, with an int, str or inline heap int key:
-the `DPROBE` of a subscript; else `contains`; guarded to the outcome),
+the `DPROBE` of a subscript; else `contains`; guarded to the outcome), `SET_ITEM` of a present
+int or str key on a dict subclass whose native `__setitem__` overwrites as dict's does
+(`MethodDef::dict_overwrite`, `OrderedDict`; type version guarded): the entry stored in place,
 `next(it)` of one exact forward dict key or value iterator with an entry ahead (the
 iterator's type guarded, `dict_iter_next` guarded to an entry: exhaustion and a size change
 exit to the call, which raises), `FORMAT_VALUE` (an exact str as itself, else `format`),
@@ -2471,6 +2473,30 @@ trace guards its identity and definition and the receiver's exact iterator class
 calling `JS_TABLE_ITER_NEXT`. The Map and Set prototype methods require their respective
 brands; a borrowed method on the other brand must throw. Any other receiver of a collection method (a subclass
 instance, a collection without its table) takes the generic call.
+
+An inline probe's outcome guards (a `get` hit, a `delete` hit or miss) take `SNAP_BRANCH`
+snapshots: the program branches on the outcome, so their side traces are its other paths,
+outside the per-site side cap. `has` of a key the probe decides exactly (anything but a
+word-sized `BigInt`, whose hash-decided hit is checked by value) is the probe's hit as a
+`bool`, with no guard. `delete` of the key `js_table_first` read at the head of the same table,
+with no `CALLS`/`CALLA`/`CALLG` since (`map.delete(map.keys().next().value)`, an LRU eviction),
+is `JS_TABLE_DELETE_FRONT` (STORE STORE_TABLE): the oldest entry goes without a probe.
+
+JS counter idioms are one step for hit and miss alike (`record::js::counter`). On an exact
+`Map`, `map.set(k, (map.get(k) ?? 0) + 1)`, `|| 0` and `map.has(k) ? map.get(k) + 1 : 1`
+(the set's callee guarded as the builtin, the `has` variant's `get` by the class version and
+no own properties) become, while the key hits and the site is not refused, an inline hit (the
+`TPROBE`, its hit guarded under a `SNAP_SPECULATED` snapshot, the entry's int `ADDOV` 1 stored
+back), else `JS_TABLE_INCREMENT` (`JsLeaf::MapIncrement`, ALLOC RAISE STORE STORE_TABLE): an
+int value plus one, or a new last entry of 1. On an exact JS object with a
+string key, `o[k] = (o[k] || 0) + 1` and `?? 0` become `JS_OBJECT_INCREMENT` (ALLOC RAISE STORE
+STORE_DICT, `js_runtime::data_increment`), which itself checks the object (no watchers, a
+present key writable data, an absent one on no prototype, the object extensible). Both return
+the new count, unboxed under a guard: `UNBOUND` (nothing changed: a value that is not an int,
+a count past the int range, a receiver or key the step does not take) exits before the first
+instruction of the idiom. The recorder records that instruction as the step and the read's
+and the sum's registers as the count less one and the count, then skips the idiom's other
+instructions while the interpreter runs them.
 
 ### 6.2 Allocations in traces and the GC
 
@@ -3336,11 +3362,13 @@ in range once. At the first `seq[j]` in a root loop trace whose `j` is the loop'
 after `GE (CONV j) 0`, when at least 16 items are left and all of them are in range at
 recording (fewer items do not repay the bound: it runs once per entry), it emits the iterator's
 `hdr.type` guard and state loads `C = current`, `S = step`, `R = remaining`, `GT S 0` (`LT`),
+`LE S 2^31` (`GE S -2^31`) and `LE R 2^31`, which keep `(R - 1) * S` below `2^62` (bounding
+the step alone would need a small bound, which a sieve's large strides fail at every entry),
 `last = C + (R - 1) * S` in `i64`, and two guards: ascending `GE C 0`, `ABC len last`;
 descending `GE last 0`, `ABC len (C - S)` (`C - S` is the item just yielded, `>= C`). It
-records a `RangeBound { iterator, len, current: j, ascending, members }` naming the step and
-remaining conversions, `R - 1`, the product, `last`, `C - S` and the two guards. The normal
-`ABC len (CONV j)` follows.
+records a `RangeBound { iterator, len, current: j, ascending, members }` naming the step
+conversion, the `LE R 2^31` guard, `R - 1`, the product, `last`, `C - S` and the two guards.
+The normal `ABC len (CONV j)` follows.
 
 `opt::loop_` uses a bound whose members only one another read (no other pre-roll instruction
 and no snapshot names them), whose `j` comes back as the iterator's item (a step's item itself,
@@ -3492,6 +3520,17 @@ guard may be strict (`<`, `>`) or inclusive (`<=`, `>=`); an inclusive phase bec
 after a later guard `NE base limit` (either order), whose body copy compares the same values.
 Only strict limits bound other counters (above).
 
+A counter may also advance by a loop-invariant int `s` (`i += s`: every update of its strip a
+checked `ADDOV` of the counter and the same `s`, a load of an unchanged header slot or int
+arithmetic of such). Its direction is its first limit's (`i < n` ascending, `i > n`
+descending; limits the other way are ignored), which a guard on the sign of `s`, `GT s 0`
+(`LT s 0`), checks under the loop snapshot before `LOOP`; its phases are then those of a
+constant step of that sign. Such a counter bounds no other counter. *Proof:* with the sign
+guarded, every update moves the counter strictly in its direction, which is all the phases
+and the index proofs below use of a step (`narrow::terms` bounds the update itself, `i + s`,
+as an `ADDOV` of an invariant). A loop entered with `s` of the other sign or zero (one that
+would never reach its limit) leaves at the guard every time and runs its checked iteration.
+
 **Terms (`narrow::terms`).** For an ascending counter an index or update is one or two
 *terms*: `k * base + c` (`k >= 1`) through checked `ADDOV`/`SUBOV` of constants, `MULOV` by
 positive constants and at most one `ADDOV` of a loop-invariant value `inv` (a constant, a load
@@ -3544,6 +3583,17 @@ of a single arm exceeds the pre-roll instruction's checked result (no underflow)
 least `c > INT_MIN`; the base is at most `limit - 1 + inclusive`, where the guard keeps the
 term at most `INT_MAX`. A base's `+ 1` under a strict back-edge or bound guard is left to
 `narrow`.
+
+**Range advances (`loop_::range_advances`).** A range iterator the loop steps in place (its
+object in a header slot the loop does not change, a chain `range_items` accepts: each
+`current + step` an `ADDOV` behind `GT remaining 0`, each followed by `remaining - 1`) has its
+pre-roll advances copied into the body as plain `ADD`s under two guards after the pre-roll,
+`LE end INT_MAX` and `GE end INT_MIN`, where `end = CONV current + CONV remaining * CONV step` of the
+chain's first loads (in `i64`; a fast `range_iterator`'s past-the-end value fits it). *Proof:*
+each advance runs with `remaining >= 1` and leaves `remaining - 1 >= 0` items, so its result is
+`end - (remaining - 1) * step`, between the first `current` (an immediate int, its load
+guarded) and `end` (guarded), both in the int range, which is an interval. Every `for` loop
+over `range(...)` thus advances without an overflow branch per item.
 
 **Widened conversions (`loop_::widen`, `loop_::widen_cmp`).** A body `CONV int.i64` of exact int
 arithmetic (a checked `ADDOV`/`SUBOV`/`MULOV`, exact where the trace goes on; a plain

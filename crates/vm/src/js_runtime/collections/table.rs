@@ -1079,6 +1079,26 @@ impl Table {
         }
     }
 
+    /// One counter step at `key`: an int value plus one, or a new last entry of 1 for an
+    /// absent key, as `map.set(key, (map.get(key) ?? 0) + 1)` leaves the table; the new count.
+    /// `None`, with the table unchanged, for a present value that is not an int or a sum
+    /// past the int range.
+    pub(super) fn increment(&self, rt: &mut Rt, owner: Value, key: Key) -> Option<PyResult<Value>> {
+        match self.probe(rt, key) {
+            Ok((_, _, entry)) => {
+                let value = entry.value.get();
+                let count = if value.is_int() { Value::int(value.as_int() + 1)? } else { return None };
+                // An immediate: no barrier.
+                entry.value.set(count);
+                Some(Ok(count))
+            }
+            Err(vacant) => {
+                let one = Value::int(1).expect("small int");
+                Some(self.append(rt, owner, key, one, vacant).map(|()| one))
+            }
+        }
+    }
+
     /// Updates an existing value without allocating; a miss leaves the table unchanged.
     #[inline]
     pub(super) fn set_existing(&self, rt: &Rt, owner: Value, key: Key, value: Value) -> bool {
@@ -1196,6 +1216,37 @@ impl Table {
         let vacancy = self.remove_entry(&mut entries, slot, pos, live);
         self.hint.set(Hint { slot: vacancy, pos: EMPTY, ..hint });
         Ok(true)
+    }
+
+    /// Removes the oldest live entry, the one at the head, as [`Self::delete`] of its key does
+    /// (an LRU eviction, `map.delete(map.keys().next().value)`), finding its bucket by its
+    /// hash and position without comparing keys. `false` for an empty table.
+    pub(super) fn delete_front(&self, rt: &mut Rt, owner: Value) -> bool {
+        let head = self.head.get();
+        let slot = {
+            let entries = self.entries.borrow();
+            let Some(entry) = entries.get(head).filter(|entry| entry.is_live()) else {
+                return false;
+            };
+            let slots = self.slots.borrow();
+            let mask = slots.len() - 1;
+            // The live entry's bucket lies on its probe run from its home.
+            let mut slot = home(entry.hash, mask);
+            while slots[slot] as usize != head {
+                slot = (slot + 1) & mask;
+            }
+            slot
+        };
+        let live = self.live.get() - 1;
+        let mut entries = self.entries.borrow_mut();
+        if Self::needs_compaction(entries.len(), live) {
+            drop(entries);
+            self.delete_compacting(rt, owner, head);
+        } else {
+            self.remove_entry(&mut entries, slot, head, live);
+            self.hint.set(Hint::default());
+        }
+        true
     }
 
     const fn needs_compaction(len: usize, live: usize) -> bool {
@@ -1578,6 +1629,88 @@ mod tests {
                 }
             }
             assert_index_live(table);
+        });
+    }
+
+    /// A counter step adds one to an int count, starts an absent key at 1 as a new last
+    /// entry, and leaves the table alone for a value that is not an int or a count at the end
+    /// of the int range.
+    #[test]
+    fn increment_counts_ints_and_declines_the_rest() {
+        let mut vm = crate::Interpreter::new(Default::default()).expect("interpreter");
+        let rt = &mut vm.main_context_mut().rt;
+        let ty = super::super::private_type(rt, &super::super::TABLE_TYPE).expect("table type");
+        abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, super::native::alloc(rt, ty, Table::default()).expect("table"));
+            let owner = roots[0];
+            let table = super::of(&owner);
+            let key = |n: i64| Key { value: Value::int(n).unwrap(), hash: n as u64 * 0x9e37_79b9 };
+            table.set(rt, owner, key(1), Value::int(41).unwrap()).unwrap();
+            table.set(rt, owner, key(2), Value::TRUE).unwrap();
+            table.set(rt, owner, key(3), Value::int(Value::INT_MAX).unwrap()).unwrap();
+            let step = |rt: &mut super::Rt, n| table.increment(rt, owner, key(n)).map(|count| count.unwrap());
+            assert_eq!(step(rt, 1), Value::int(42));
+            assert_eq!(step(rt, 4), Value::int(1));
+            assert_eq!(step(rt, 4), Value::int(2));
+            assert_eq!(step(rt, 2), None);
+            assert_eq!(step(rt, 3), None);
+            assert_eq!(table.get(rt, key(2)), Some(Value::TRUE));
+            assert_eq!(table.get(rt, key(3)), Value::int(Value::INT_MAX));
+            let mut cursor = table.start();
+            let mut order = Vec::new();
+            while let Some((k, _)) = table.next(rt, owner, &mut cursor) {
+                order.push(k.as_int());
+            }
+            assert_eq!(order, [1, 2, 3, 4]);
+            assert_index_live(table);
+        });
+    }
+
+    /// An LRU cache's churn (evicting the oldest entry by `delete_front` or by `delete` of its
+    /// key, touching a key by delete and re-insert) keeps every key reachable and the order,
+    /// through compactions.
+    #[test]
+    fn evictions_keep_keys_and_order_through_compactions() {
+        let mut vm = crate::Interpreter::new(Default::default()).expect("interpreter");
+        let rt = &mut vm.main_context_mut().rt;
+        let ty = super::super::private_type(rt, &super::super::TABLE_TYPE).expect("table type");
+        abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, super::native::alloc(rt, ty, Table::default()).expect("table"));
+            let owner = roots[0];
+            let table = super::of(&owner);
+            let key = |n: i64| Key { value: Value::int(n).unwrap(), hash: (n as u64 % 7) * 0x9e37_79b9 };
+            let mut model: Vec<i64> = Vec::new();
+            let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+            for round in 0..5000 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let n = (seed % 300) as i64;
+                if let Some(at) = model.iter().position(|&m| m == n) {
+                    // A touch: delete and re-insert moves the key to the end.
+                    assert!(table.delete(rt, owner, key(n)));
+                    model.remove(at);
+                } else if model.len() >= 40 {
+                    let oldest = model.remove(0);
+                    if round % 2 == 0 {
+                        assert!(table.delete_front(rt, owner));
+                    } else {
+                        assert!(table.delete(rt, owner, key(oldest)));
+                    }
+                }
+                table.set(rt, owner, key(n), Value::int(n).unwrap()).unwrap();
+                model.push(n);
+                assert_index_live(table);
+            }
+            for &n in &model {
+                assert_eq!(table.get(rt, key(n)), Value::int(n));
+            }
+            let mut cursor = table.start();
+            let mut order = Vec::new();
+            while let Some((k, _)) = table.next(rt, owner, &mut cursor) {
+                order.push(k.as_int());
+            }
+            assert_eq!(order, model);
         });
     }
 

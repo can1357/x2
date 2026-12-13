@@ -173,10 +173,52 @@ pub(super) struct Counter {
     pub(super) first: IrRef,
     /// Its value at the end of the pre-roll.
     pub(super) last: IrRef,
-    /// The net nonzero signed change per strip; every update has the same sign.
+    /// The net nonzero signed change per strip; every update has the same sign. For a counter
+    /// advanced by [`Self::inv`], only its sign: the direction its limit and a sign guard on
+    /// the step fix.
     pub(super) step: i64,
     /// Whether every update itself prevents wrapping.
     checked: bool,
+    /// The loop-invariant amount every update adds (`i += s`: a checked `ADDOV` of the counter
+    /// and `s`), or `None` for constant updates.
+    inv: Option<IrRef>,
+}
+
+/// The counter value `update` adds to, for a counter whose updates add the loop-invariant
+/// `inv` (a checked `ADDOV` of the counter and `inv`), or a constant when `inv` is `None`.
+fn update_base(buf: &IrBuf, inv: Option<IrRef>, update: IrRef) -> Option<IrRef> {
+    let Some(inv) = inv else {
+        return int_delta(buf, update).map(|(base, _)| base);
+    };
+    if update.is_const() {
+        return None;
+    }
+    let ins = buf.ins(update);
+    if ins.op() != IrOp::ADDOV || !ins.t.is_guard() || ins.t.base() != IrType::INT {
+        return None;
+    }
+    match (ins.ref1(), ins.ref2()) {
+        (base, step) | (step, base) if step == inv && base != inv => Some(base),
+        _ => None,
+    }
+}
+
+/// The header value and the loop-invariant step of a counter whose every update in the strip
+/// adds the same loop-invariant int `inv` (`i += s`), from its value `last` at the end of the
+/// pre-roll.
+fn invariant_steps(buf: &IrBuf, loopmap: &[SnapEntry], last: IrRef) -> Option<(IrRef, IrRef)> {
+    let ins = buf.ins(last);
+    if ins.op() != IrOp::ADDOV || !ins.t.is_guard() || ins.t.base() != IrType::INT {
+        return None;
+    }
+    let inv = [ins.ref1(), ins.ref2()].into_iter().find(|&r| {
+        !r.is_const() && buf.ty(r).base() == IrType::INT && invariant_value(buf, loopmap, r)
+    })?;
+    let mut first = last;
+    while let Some(base) = update_base(buf, Some(inv), first) {
+        first = base;
+    }
+    (first != last).then_some((first, inv))
 }
 
 /// A phase of a monotone counter strip. `base` satisfies `limit` after `guard`: strictly
@@ -248,7 +290,13 @@ pub(super) fn bound_counters(
             first = base;
         }
         if step != 0 && header_slot(buf, first) == Some(entry.slot()) {
-            counters.push(Counter { first, last, step, checked });
+            counters.push(Counter { first, last, step, checked, inv: None });
+        } else if step == 0
+            && let Some((first, inv)) = invariant_steps(buf, loopmap, last)
+            && header_slot(buf, first) == Some(entry.slot())
+        {
+            // Its direction comes from its limit: `step` is set when one is found.
+            counters.push(Counter { first, last, step: 0, checked: true, inv: Some(inv) });
         }
     }
     if counters.is_empty() {
@@ -258,7 +306,14 @@ pub(super) fn bound_counters(
         .filter_map(|r| bounds_of(buf, r))
         .flatten()
         .filter_map(|b| {
-            let counter = counters.iter().find(|c| c.last == b.x && (c.step > 0) == b.upper)?;
+            let counter = counters
+                .iter()
+                .find(|c| c.last == b.x && (c.inv.is_some() || (c.step > 0) == b.upper))?;
+            // A variable step goes the limit's way, as a guard on its sign checks.
+            let counter = Counter {
+                step: if counter.inv.is_some() { if b.upper { 1 } else { -1 } } else { counter.step },
+                ..*counter
+            };
             if !fixed_slot(buf, loopmap, b.n)
                 && !exact_wide(buf, b.n).is_some_and(|len| {
                     let load = buf.ins(len);
@@ -286,15 +341,36 @@ pub(super) fn bound_counters(
                 }
                 update = base;
             }
-            Some((*counter, b.n, b.strict))
+            Some((counter, b.n, b.strict))
         })
         .collect();
+    // A variable step takes the direction of its counter's first limit; limits the other way
+    // are dropped, and a guard on the step's sign under the loop snapshot checks the direction.
+    let mut directions: Vec<(IrRef, IrRef, i64)> = Vec::new();
+    let limits: Vec<_> = limits
+        .into_iter()
+        .filter(|(counter, _, _)| {
+            let Some(inv) = counter.inv else { return true };
+            match directions.iter().find(|&&(last, _, _)| last == counter.last) {
+                Some(&(_, _, step)) => step == counter.step,
+                None => {
+                    directions.push((counter.last, inv, counter.step));
+                    true
+                }
+            }
+        })
+        .collect();
+    for &(_, inv, step) in &directions {
+        let zero = buf.kint(0)?;
+        let op = if step > 0 { IrOp::GT } else { IrOp::LT };
+        buf.emit(op, IrType::NIL.guarded(), inv.0, zero.0)?;
+    }
     let guarded: Vec<_> = limits
         .iter()
-        .filter(|&&(_, _, strict)| strict)
+        .filter(|&&(counter, _, strict)| strict && counter.inv.is_none())
         .map(|&(counter, n, _)| (counter, n))
         .collect();
-    for s in counters.iter().filter(|s| s.checked) {
+    for s in counters.iter().filter(|s| s.checked && s.inv.is_none()) {
         let Some(&(i, n)) = guarded
             .iter()
             .find(|(i, _)| i.last != s.last && i.step == s.step)
@@ -339,7 +415,7 @@ pub(super) fn bound_counters(
         // step (`while (i < n && a[i] === b[i]) i++`) indexes with the value it just tested.
         guarded_phases(&mut phases, counter, counter.last, limit);
         let mut update = counter.last;
-        while let Some((base, _)) = int_delta(buf, update) {
+        while let Some(base) = update_base(buf, counter.inv, update) {
             if base == counter.first {
                 let inclusive = !strict;
                 phases.push(Induction { counter, base, guard: IrRef::NONE_OPERAND, limit, inclusive });

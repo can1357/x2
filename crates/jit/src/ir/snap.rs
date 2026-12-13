@@ -40,7 +40,9 @@ pub const SNAP_DECLINED: u8 = 0x08;
 pub const SNAP_GEN_RUNNING: u8 = 0x04;
 
 /// The snapshot of a branch's outcome guard: the exit resumes at the successor the trace did
-/// not take (`record::control`, `record::js`).
+/// not take (`record::control`, `record::js`). A guard on the hit or miss of a JS collection
+/// probe, which the program branches on, takes it too, resuming before the probing call
+/// (`record::access`).
 ///
 /// Side traces of these exits are the other paths through the loop body, bounded by the tree's
 /// side budget, not more variants of one access: the per-site side cap

@@ -153,6 +153,15 @@ super::js_helpers!(natives;
     /// Map.set, Set.add, WeakMap.set and WeakSet.add on a guarded receiver table.
     JS_TABLE_STORE => ("js_table_store", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL,
         ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_TABLE)),
+    /// A counter step (`JsLeaf::MapIncrement`) on a guarded Map table: the new count, or
+    /// `UNBOUND` with nothing changed when the step declines.
+    JS_TABLE_INCREMENT => ("js_table_increment", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL,
+        ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_TABLE)),
+    /// `object[key] = (object[key] ?? 0) + 1` on an exact JS object
+    /// (`js_runtime::data_increment`, which checks the object, key and prototypes itself):
+    /// the new count, or `UNBOUND` with nothing changed when the step declines.
+    JS_OBJECT_INCREMENT => ("js_object_increment", object_increment, &[TH, VL, VL], IrType::VAL,
+        ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_DICT)),
     /// Map, Set, WeakMap and WeakSet delete on a guarded receiver table.
     JS_TABLE_DELETE => ("js_table_delete", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL,
         Effects::STORE.with(Effects::STORE_TABLE)),
@@ -161,6 +170,10 @@ super::js_helpers!(natives;
         IrType::VAL, ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_TABLE)),
     /// Delete a live TPROBE bucket, including iterator maintenance and compaction.
     JS_TABLE_REMOVE => ("js_table_remove", table_remove, &[TH, VL, ArgKind::I64], IrType::NIL,
+        Effects::STORE.with(Effects::STORE_TABLE)),
+    /// Delete the oldest entry of a guarded table whose key the trace read at its head and
+    /// nothing changed since (an LRU eviction): no probe, no key comparison.
+    JS_TABLE_DELETE_FRONT => ("js_table_delete_front", table_delete_front, &[TH, VL], IrType::NIL,
         Effects::STORE.with(Effects::STORE_TABLE)),
     /// Map/Set keys, values and entries: a fresh iterator over a guarded receiver table.
     JS_TABLE_ITER => ("js_table_iter", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
@@ -801,6 +814,29 @@ unsafe extern "C" fn table_append(th: *mut Thread, table: Value, key: Value, val
 unsafe extern "C" fn table_remove(th: *mut Thread, table: Value, slot: usize) {
     // SAFETY: caller contract; the running trace owns the thread.
     unsafe { vm::js_runtime::trace_table_delete(runtime(th), table, slot) }
+}
+
+/// [`JS_TABLE_DELETE_FRONT`].
+///
+/// # Safety
+/// The trace guarded the table and read its head entry's key; nothing mutated it since.
+unsafe extern "C" fn table_delete_front(th: *mut Thread, table: Value) {
+    // SAFETY: caller contract; the running trace owns the thread.
+    let deleted = unsafe { vm::js_runtime::trace_table_delete_front(runtime(th), table) };
+    debug_assert!(deleted, "the head the trace read is live");
+}
+
+/// [`JS_OBJECT_INCREMENT`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published.
+unsafe extern "C" fn object_increment(th: *mut Thread, object: Value, key: Value) -> u64 {
+    // SAFETY: the running trace owns `th`.
+    let rt = unsafe { runtime(th) };
+    match vm::js_runtime::data_increment(rt, object, key) {
+        Some(count) => to_abi(count),
+        None => Value::UNBOUND.to_bits(),
+    }
 }
 
 /// A collection leaf on its receiver's table.

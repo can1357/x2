@@ -29,7 +29,7 @@ pub(crate) mod call_errors;
 pub mod buffers;
 mod callback;
 mod collections;
-pub use collections::{empty_collection_plan, trace_empty_collection, trace_table_append, trace_table_delete};
+pub use collections::{empty_collection_plan, trace_empty_collection, trace_table_append, trace_table_delete, trace_table_delete_front};
 pub use collections::{Cursor as CollectionCursor, is_map, next_entry as next_collection_entry, quick_size as collection_size};
 pub use collections::{TableStep, table_iterator_left, table_iterator_steps};
 pub(crate) mod commonjs;
