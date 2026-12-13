@@ -286,6 +286,10 @@ export async function createUiHost({
           shortcuts.add(chord.toLowerCase());
           break;
         }
+        case 'clearShortcuts': {
+          shortcuts.clear();
+          break;
+        }
         case 'sheet': {
           const [, sheetId, scope, css] = op;
           const styleEl = document.createElement('style');
@@ -393,6 +397,7 @@ export async function createUiHost({
 
   if (typeof window !== 'undefined') {
     window.addEventListener('keydown', (ev) => {
+      if (ev.target && ev.target.closest && ev.target.closest('.source-pane')) return;
       const chord = formatChord(ev);
       if (shortcuts.has(chord)) {
         ev.preventDefault();

@@ -204,6 +204,11 @@ impl UiHost for DomHost {
         ));
     }
 
+    fn clear_shortcuts(&mut self, scope_root: HostNode) {
+        self.mirror.clear_shortcuts(scope_root);
+        self.ops.push("[\"clearShortcuts\"]".to_owned());
+    }
+
     fn mount_sheet(&mut self, scope: &str, css: &str) -> Result<SheetId, String> {
         let id = self.mirror.mount_sheet(scope, css)?;
         self.ops.push(format!(
