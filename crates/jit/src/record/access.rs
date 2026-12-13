@@ -2975,8 +2975,8 @@ fn key_operand(rec: &mut Recorder, insn: &Insn, key: Value, constant: bool) -> R
     }
 }
 
-/// Load the cached one-character string for an in-range index into an inline Latin-1 str.
-pub(super) fn latin1_str_item(rec: &mut Recorder, receiver: IrRef, key: Key, inline: bool) -> RecResult<IrRef> {
+/// Load the cached one-character string for an in-range index into a Latin-1 str.
+pub(super) fn latin1_str_item(rec: &mut Recorder, receiver: IrRef, key: Key) -> RecResult<IrRef> {
     let len = rec.emit(
         IrOp::FLOAD,
         IrType::I64,
@@ -3001,7 +3001,7 @@ pub(super) fn latin1_str_item(rec: &mut Recorder, receiver: IrRef, key: Key, inl
         // An index that changes sign fails the unsigned bounds guard in `latin1_item_at`.
         raw
     };
-    latin1_item_at(rec, receiver, len, index, inline)
+    latin1_item_at(rec, receiver, len, index)
 }
 
 /// The address of the canonical units of the str `source`, whose storage kind a guard on
@@ -3018,33 +3018,49 @@ pub(in crate::record) fn str_units(rec: &mut Recorder, source: IrRef, inline: bo
     rec.emit(IrOp::XLOAD, IrType::PTR, slot.0, 3 | XLOAD_READONLY)
 }
 
+/// A readable word that [`any_str_units`] addresses instead of an inline str's descriptor,
+/// so that the load it selects away never reads past the str.
+static NO_DESCRIPTOR: usize = 0;
+
+/// The address of the canonical units of the str `source` of either storage kind, from its
+/// state word `state` (`i64`): [`Str::PREFIX_FLAG`] selects the pointer in the descriptor at
+/// `StrData` (an out-of-line str) over `StrData` itself (an inline one). Loop-invariant for
+/// a loop-invariant str, so a loop over strs of both kinds needs no side trace for either.
+fn any_str_units(rec: &mut Recorder, source: IrRef, state: IrRef) -> RecResult<IrRef> {
+    let data = rec.emit(IrOp::FREF, IrType::PTR, source.0, Field::StrData as u16)?;
+    let flag = ki64(rec, i64::from(Str::PREFIX_FLAG))?;
+    let flag = rec.emit(IrOp::BAND, IrType::I64, state.0, flag.0)?;
+    let zero = ki64(rec, 0)?;
+    let indirect = rec.emit(IrOp::CMPNE, IrType::BOOL, flag.0, zero.0)?;
+    let offset = ki64(rec, Str::PREFIX_UNITS_OFFSET as i64)?;
+    let descriptor = rec.emit(IrOp::ADD, IrType::PTR, data.0, offset.0)?;
+    let nothing = kptr(rec, (&raw const NO_DESCRIPTOR).addr())?;
+    let pair = rec.emit(IrOp::CARG, IrType::NIL, descriptor.0, nothing.0)?;
+    let slot = rec.emit(IrOp::SELECT, IrType::PTR, indirect.0, pair.0)?;
+    let units = rec.emit(IrOp::XLOAD, IrType::PTR, slot.0, 3 | XLOAD_READONLY)?;
+    let pair = rec.emit(IrOp::CARG, IrType::NIL, units.0, data.0)?;
+    rec.emit(IrOp::SELECT, IrType::PTR, indirect.0, pair.0)
+}
+
 /// The value the [`Str::PREFIX_FLAG`] bit of a guarded state word must have for an
 /// observed storage kind, `inline` or out of line ([`str_units`]).
 pub(in crate::record) const fn storage_bits(inline: bool) -> i64 {
     if inline { 0 } else { Str::PREFIX_FLAG as i64 }
 }
 
-/// A Latin-1 character at a physical (non-Python) index, of a str whose storage kind is
-/// the observed one (`inline`, guarded).
-pub(super) fn latin1_item_at(
-    rec: &mut Recorder,
-    receiver: IrRef,
-    len: IrRef,
-    index: IrRef,
-    inline: bool,
-) -> RecResult<IrRef> {
-    let unit = latin1_unit_at(rec, receiver, len, index, inline)?;
+/// A Latin-1 character at a physical (non-Python) index of a str of either storage kind.
+pub(super) fn latin1_item_at(rec: &mut Recorder, receiver: IrRef, len: IrRef, index: IrRef) -> RecResult<IrRef> {
+    let unit = latin1_unit_at(rec, receiver, len, index)?;
     cached_latin1_char(rec, unit)
 }
 
-/// The Latin-1 unit (`i64`) at a physical index of a str whose storage kind is the observed
-/// one (`inline`): the index guarded below `len`, the str guarded one byte wide and stored so.
+/// The Latin-1 unit (`i64`) at a physical index of a str of either storage kind
+/// ([`any_str_units`]): the index guarded below `len`, the str guarded one byte wide.
 pub(in crate::record) fn latin1_unit_at(
     rec: &mut Recorder,
     receiver: IrRef,
     len: IrRef,
     index: IrRef,
-    inline: bool,
 ) -> RecResult<IrRef> {
     rec.guard(IrOp::ABC, len, index)?;
     let state = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::StrState as u16)?;
@@ -3054,11 +3070,11 @@ pub(in crate::record) fn latin1_unit_at(
         state.0,
         conv_mode(IrType::U32, IrType::I64),
     )?;
-    let mask = ki64(rec, i64::from(6 | Str::PREFIX_FLAG))?;
-    let indirect_or_wide = rec.emit(IrOp::BAND, IrType::I64, state.0, mask.0)?;
-    let expected = ki64(rec, storage_bits(inline))?;
-    rec.guard(IrOp::EQ, indirect_or_wide, expected)?;
-    let data = str_units(rec, receiver, inline)?;
+    let mask = ki64(rec, 6)?;
+    let wide = rec.emit(IrOp::BAND, IrType::I64, state.0, mask.0)?;
+    let zero = ki64(rec, 0)?;
+    rec.guard(IrOp::EQ, wide, zero)?;
+    let data = any_str_units(rec, receiver, state)?;
     let at = rec.emit(IrOp::ADD, IrType::PTR, data.0, index.0)?;
     let unit = rec.emit(IrOp::XLOAD, IrType::U8, at.0, XLOAD_READONLY)?;
     rec.emit(
@@ -3125,7 +3141,7 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         if objects::string::unit_width(text) == 1 && position(key.as_int(), len).is_some() {
             let receiver = rec.get(insn.b)?;
             let key = int_key(rec, insn, key, constant)?;
-            let value = latin1_str_item(rec, receiver, key, text.has_inline_units())?;
+            let value = latin1_str_item(rec, receiver, key)?;
             rec.set(insn.a, value);
             return Ok(());
         }

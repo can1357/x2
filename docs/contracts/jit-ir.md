@@ -476,7 +476,7 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | | `SET_ITEM_LIST_INT` | as above + `ASTORE` + `ABAR list index` when the value may be a heap reference |
 | | `GET_ITEM`, `SET_ITEM` (including constant keys), exact native word `array` | `buffer_at` checks the live format, borrow and signed index behind receiver-class and slot-definition guards, through the class's direct provider passed as a constant. A varying immediate index uses the live `buffer_len`, bounds and a scaled offset from element zero; resizing invalidates both layout queries. CSE reuses them across stores and allocations (hoisting them out of loops whose only collecting instructions are allocations), never across a call that can run code; each access `USE`s the receiver, which roots the storage. `XLOAD` / `XSTORE` access the actual bytes, including exported aliases: four bytes for `f` (round before forwarding) and `i` (guard int32 range), eight for `q` and eight-byte `l` (signed i64). |
 | | `GET_ITEM_DICT SET_ITEM_DICT` | P14: helper calls (`CALLL`/`CALLS`/`CALLA` + `ERRCHK`); P13: G |
-| | `GET_ITEM_STR_INT` | Exact width-1 str (inline or out of line, the recorded kind guarded): normalize the index, guard bounds and storage, `XLOAD u8` from `str.data`, then load the shared Latin-1 str by code unit; otherwise `str_item` with a `MISSING` exit |
+| | `GET_ITEM_STR_INT` | Exact width-1 str (inline or out of line alike): normalize the index, guard bounds and the one-byte width, `XLOAD u8` from the units selected as for `ITER_NEXT_STR`, then load the shared Latin-1 str by code unit; otherwise `str_item` with a `MISSING` exit |
 | | `GET_ITEM_K SET_ITEM_K` on a shaped dict | For a present exact string, guard `dict.shape & 0x7fff` against its nonzero string layout and address the fixed word in `dict.inline_values` on the current receiver. JS named reads and writes use the same guard, including when only symbols have data descriptors. Plain stores retain the indexed barrier. Other layouts can use `DPROBE` or the runtime protocol. |
 | | `GET_ITEM SET_ITEM DEL_ITEM` (canonical) | Exact sequence and mapping paths when supported; otherwise G. |
 | unary | `POS NEG INVERT NOT BOOL` | int/flt: `NEG` (int `M`), `BNOT`; `NOT`/`BOOL` of known kinds fold to the branch-specialised constant after a truth guard; else G (P13) |
@@ -2972,7 +2972,9 @@ owner (`FREF tuple.item0`, `FLOAD list.items`, `FREF gen.image`, `FLOAD dict.ent
 - *Buffer bytes*: `FLOAD c backing.data` (or a `BUFFER_AT` slot) through `ADD`s and `AREF`s at
   any offsets: an `ArrayBuffer`'s bytes, outside the collected heap. Views of one buffer, and
   external cells over another's bytes, may overlap one another; raw memory of unknown region
-  may overlap them.
+  may overlap them, except a raw address inside a named heap object (`FREF` of a heap
+  object's field, at any offset: a compact dict's literal storage, say). No `Item` lies in
+  them, whatever its base: items are `Value`s, which buffer bytes never hold.
 
 - *Native payloads*: `FREF k hdr.type` of a constant native object `k` (a brand table's slot
   count and slot pointer), at any offset: inside an object that holds no inline value and no

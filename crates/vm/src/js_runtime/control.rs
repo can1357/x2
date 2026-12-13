@@ -770,11 +770,7 @@ pub const BINDING_DONE: i64 = DONE;
 /// Recorded state of the native string binding's next step.
 pub enum TextStep {
     /// Return an in-bounds Latin-1 character.
-    Item {
-        /// Whether the source's units are inline, not out of line
-        /// ([`objects::string::Str::PREFIX_FLAG`]).
-        inline: bool,
-    },
+    Item,
     /// Mark the binding exhausted without returning a character.
     End,
     /// Already exhausted.
@@ -909,7 +905,7 @@ pub fn text_binding(rt: &Rt, value: Value) -> Option<(Gc<Type>, TextStep)> {
     let step = if index.as_int() as usize >= string::len(text) {
         TextStep::End
     } else {
-        TextStep::Item { inline: text.has_inline_units() }
+        TextStep::Item
     };
     Some((class, step))
 }

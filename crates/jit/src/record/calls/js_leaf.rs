@@ -821,7 +821,7 @@ fn regexp_start_miss(
     }
     let from = if reject.sticky { start } else { rec.ki64(0)? };
     let len = rec.emit(IrOp::FLOAD, IrType::I64, text.0, Field::StrLength as u16)?;
-    let unit = access::latin1_unit_at(rec, text, len, from, subject.has_inline_units())?;
+    let unit = access::latin1_unit_at(rec, text, len, from)?;
     // Bit `unit & 63` of mask word `unit >> 6`.
     let six = rec.ki64(6)?;
     let word = rec.emit(IrOp::BSHR, IrType::I64, unit.0, six.0)?;
@@ -1217,7 +1217,7 @@ fn char_at(
     let source = join::contents(rec, source);
     if hit {
         let key = access::Key::Slot { key: index, negative };
-        return access::latin1_str_item(rec, source, key, text.has_inline_units()).map(Some);
+        return access::latin1_str_item(rec, source, key).map(Some);
     }
     let state = rec.emit(IrOp::FLOAD, IrType::U32, source.0, Field::StrState as u16)?;
     let state = rec.emit(IrOp::CONV, IrType::I64, state.0, conv_mode(IrType::U32, IrType::I64))?;

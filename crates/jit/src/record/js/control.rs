@@ -398,8 +398,7 @@ pub(in crate::record) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult
                 store_field(rec, it, js_runtime::BINDING_KIND, done)?;
                 rec.pending = Pending::IterEnd;
             } else {
-                let inline = matches!(step, js_runtime::TextStep::Item { inline: true });
-                let item = access::latin1_item_at(rec, text, len, i, inline)?;
+                let item = access::latin1_item_at(rec, text, len, i)?;
                 let one = rec.kint(1)?;
                 let next = rec.emit(IrOp::ADDOV, IrType::INT.guarded(), index.0, one.0)?;
                 store_field(rec, it, js_runtime::BINDING_INDEX, next)?;

@@ -49,7 +49,7 @@ pub(super) fn lower(
             }
             let source = join::contents(rec, receiver);
             let key = access::Key::Slot { key, negative: index.as_int() < 0 };
-            access::latin1_str_item(rec, source, key, text.has_inline_units()).map(Some)
+            access::latin1_str_item(rec, source, key).map(Some)
         }
         _ => Ok(None),
     }
