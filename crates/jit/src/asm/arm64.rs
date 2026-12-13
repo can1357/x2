@@ -447,7 +447,14 @@ fn guard_tbz(cx: &mut Cx<'_, '_>, nonzero: bool, rt: Gpr, bit: u32) -> Result<()
 /// The register of `r`, allocated with `hint` as its hint unless it has one (LuaJIT
 /// `ra_hintalloc`).
 fn hint_alloc(cx: &mut Cx<'_, '_>, r: IrRef, hint: Reg, allow: RegSet) -> Result<Reg, AsmError> {
-    if !has_reg(cx.reg(r)) && cx.hint(r).is_none() && r >= cx.sectref {
+    // Arm64 is three-address, so propagating a PHI register hint into a non-PHI temporary
+    // saves no move and risks keeping that PHI register busy across the PHI's left operand,
+    // forcing a shuffle cycle at `LOOP`.
+    if !has_reg(cx.reg(r))
+        && cx.hint(r).is_none()
+        && r >= cx.sectref
+        && (!cx.phiset.contains(hint) || cx.ir.ty(r).is_phi())
+    {
         cx.set_hint(r, hint);
     }
     cx.alloc1(r, allow)
@@ -1799,6 +1806,13 @@ fn fusable_arm64_shift(cx: &Cx<'_, '_>, r: IrRef) -> Option<(IrRef, Shift, u32)>
     if base.is_const() {
         return None;
     }
+    // A masked 32-bit unsigned right shift (`CONV u32.i64(CONV i64.u32(x)) >> k`) lowers to
+    // a single `lsr wD, wX, #k` on its own. Fusing it as a 64-bit shifted operand forces
+    // `CONV i64.u32` to emit a `mov wX, wX` zero-extension and steals the shifted-operand
+    // slot from a sibling `BSHL` (`(ph << 1) | (prev_ph >>> 31)`).
+    if shift == Shift::Lsr && fusable_u32_source(cx, base).is_some() {
+        return None;
+    }
     Some((base, shift, amount))
 }
 
@@ -1913,13 +1927,13 @@ fn fusable_arm64_shift32(
         if amount >= 32 {
             return None;
         }
+        // Note: `BSHR` is deliberately excluded here. For a zero-extended `u32`/`u16`/`u8`
+        // source, 64-bit `fusable_arm64_shift` emits a single `op xD, xA, xB, lsr #k` without
+        // `sxtw`; for a masked 32-bit `u32` right shift (`ph >>> 31`), `lsr wT` + `op x` is at
+        // least as short as `op w + sxtw`, avoids recomputing shared/snapshot shifts, and frees
+        // `base` immediately instead of extending its live range.
         match ins.op() {
             IrOp::BSHL if !ins.ref1().is_const() => Some((ins.ref1(), Shift::Lsl, amount)),
-            IrOp::BSHR if !ins.ref1().is_const() => {
-                let base = fusable_u32_source(cx, ins.ref1())
-                    .or_else(|| known_u32_i64(cx.ir, ins.ref1()).then_some(ins.ref1()))?;
-                Some((base, Shift::Lsr, amount))
-            }
             IrOp::BSAR if !ins.ref1().is_const() => {
                 let base = fusable_i32_source(cx, ins.ref1())
                     .or_else(|| known_i32_i64(cx.ir, ins.ref1(), 4).then_some(ins.ref1()))?;
@@ -2027,12 +2041,13 @@ fn bitop(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
                 ));
             }
         }
-        let fused = if let Some(s) = fusable_arm64_shift(cx, b) {
-            Some((a, s))
-        } else if let Some(s) = fusable_arm64_shift(cx, a) {
-            Some((b, s))
-        } else {
-            None
+        let sa = fusable_arm64_shift(cx, a);
+        let sb = fusable_arm64_shift(cx, b);
+        let fused = match (sa, sb) {
+            (Some(s), Some(_)) if s.1 == Shift::Lsl => Some((b, s)),
+            (_, Some(s)) => Some((a, s)),
+            (Some(s), None) => Some((b, s)),
+            (None, None) => None,
         };
         if let Some((other, (base, shift, amount))) = fused {
             let left = hint_alloc(cx, other, dst, GPRS)?;
@@ -5599,6 +5614,18 @@ fn parent_store(cx: &mut Cx<'_, '_>, entry: &crate::trace::RestoreEntry) -> Resu
             cx.be.emit(enc::extr(Width::X, TMP, TMP2, src, 17))?;
             cx.be.imm(TMP2, !14)?;
         }
+        BoxType::I32 => {
+            cx.be.emit(enc::extr(Width::X, TMP, TMP2, TMP, 17))?;
+            cx.be.imm(TMP2, !14)?;
+            cx.be.emit(enc::bitfield_alias(
+                enc::BitfieldAlias::Sbfiz,
+                Width::X,
+                TMP,
+                src,
+                17,
+                32,
+            ))?;
+        }
         BoxType::Bool => box_tag(&mut cx.be.e, TMP, src, tag_of(IrType::BOOL).unwrap_or(0))?,
         BoxType::Ptr(kind) => {
             let tag = IrType::of_heap_kind(kind).and_then(tag_of).unwrap_or(0);
@@ -6327,6 +6354,14 @@ fn fast_restore(
         BoxType::Int => {
             put(e, enc::extr(Width::X, TMP, TMP2, src, 17))?;
             e.load_imm(TMP2, !14).map_err(asm_error)?;
+        }
+        BoxType::I32 => {
+            put(e, enc::extr(Width::X, TMP, TMP2, TMP, 17))?;
+            e.load_imm(TMP2, !14).map_err(asm_error)?;
+            put(
+                e,
+                enc::bitfield_alias(enc::BitfieldAlias::Sbfiz, Width::X, TMP, src, 17, 32),
+            )?;
         }
         BoxType::Wide => {
             // An immediate int (the caller's `fast_wide_check` passed): the int boxing of

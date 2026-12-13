@@ -7,7 +7,7 @@ use vm::VmThread;
 use super::{Abort, RecResult, Recorder, full};
 use crate::engine::Engine;
 use crate::ir::{IrOp, IrRef, IrType};
-use crate::ir::ops::SLOAD_PARENT;
+use crate::ir::ops::{SLOAD_I32, SLOAD_PARENT};
 use crate::trace::{BoxType, ExitSnapshot, Loc};
 use crate::ir::inherit::Plan;
 use crate::opt::sink;
@@ -41,11 +41,12 @@ impl Recorder {
             let r = if let Loc::Const(raw) = entry.loc {
                 self.constant(crate::exit::box_value(raw, entry.ty))?
             } else {
-                let t = match entry.ty {
-                    BoxType::Int => IrType::INT,
-                    BoxType::Float => IrType::FLT,
-                    BoxType::Ptr(kind) => IrType::of_heap_kind(kind).unwrap_or(IrType::VAL),
-                    _ => IrType::VAL,
+                let (t, flags) = match entry.ty {
+                    BoxType::Int => (IrType::INT, SLOAD_PARENT),
+                    BoxType::I32 => (IrType::INT, SLOAD_PARENT | SLOAD_I32),
+                    BoxType::Float => (IrType::FLT, SLOAD_PARENT),
+                    BoxType::Ptr(kind) => (IrType::of_heap_kind(kind).unwrap_or(IrType::VAL), SLOAD_PARENT),
+                    _ => (IrType::VAL, SLOAD_PARENT),
                 };
                 let cached = match entry.loc {
                     Loc::Gpr(reg) => regs.get_mut(usize::from(reg)),
@@ -54,7 +55,7 @@ impl Recorder {
                 if let Some((_, r)) = cached.as_deref().copied().flatten().filter(|(ty, _)| *ty == entry.ty) {
                     r
                 } else {
-                    let r = self.emit(IrOp::SLOAD, t, super::slot_literal(slot)?, SLOAD_PARENT)?;
+                    let r = self.emit(IrOp::SLOAD, t, super::slot_literal(slot)?, flags)?;
                     if let Some(cached) = cached {
                         *cached = Some((entry.ty, r));
                     }

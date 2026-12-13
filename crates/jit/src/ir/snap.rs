@@ -96,6 +96,10 @@ impl SnapEntry {
     /// Flag: a deferred store (jit-ir.md §5.10): the exit writes the value into a field or
     /// inline slot of the object in `aux`; the slot bits hold the [`StoreTarget`] code.
     pub const STORE: u8 = 0x10;
+    /// Flag: the `i64` ref carries a signed 32-bit integer in its low 32 bits (upper 32 bits
+    /// are unspecified); exits sign-extend the low 32 bits and box as an immediate int without
+    /// allocating.
+    pub const I32: u8 = 0x20;
     /// Highest slot number an entry can hold.
     pub const SLOT_MAX: u32 = (1 << 24) - 1;
 
@@ -158,6 +162,11 @@ impl SnapEntry {
     /// True for a deferred store.
     pub const fn is_store(self) -> bool {
         self.flags() & Self::STORE != 0
+    }
+
+    /// True when the `i64` ref holds a signed 32-bit integer in its low 32 bits.
+    pub const fn is_i32(self) -> bool {
+        self.flags() & Self::I32 != 0
     }
 
     /// The object of a deferred store.

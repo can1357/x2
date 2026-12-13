@@ -512,6 +512,10 @@ fn unroll(
     // addressing (`a[row_base + i]`). Wrapping 64-bit arithmetic makes `(p + ((v + c) << k))`
     // bit-exact with `((p + (c << k)) + (v << k))`.
     let hoisted_ptrs = hoist_ptr_bases(buf, invar, loopmap)?;
+    // Coalesce multiple `ABC(inv_len_k, idx)` guards on the same index `idx` with no
+    // intervening stores/calls into a single `ABC(MIN(inv_len_0..k), idx)` computed once in
+    // the preheader, freeing both the extra checks and the extra live length registers.
+    let coalesced_abcs = hoist_min_abc_lengths(buf, invar, loopmap)?;
     // Emit preheader `i64` initial values (and limits) for counted `int` induction variables
     // that already convert to `i64` in the pre-roll, so `opt::narrow` can widen the counter
     // `PHI` to `i64` and drop the per-iteration `CONV int.i64` shift.
@@ -594,6 +598,21 @@ fn unroll(
         if range_bounded(buf, &bounds, &items, &induction, &state, IrRef(ins)) {
             // A pre-roll endpoint guard, or a check of a later item it covers.
             continue;
+        }
+        if let Some(&action) = coalesced_abcs.iter().find(|&&(at, _)| at == IrRef(ins)).map(|(_, a)| a) {
+            match action {
+                AbcCoalesce::Drop => continue,
+                AbcCoalesce::UseLen(min_len) => {
+                    let op2 = state.sub(ir.op2);
+                    let r = match opt.emit(buf, IrOp::ABC, t, min_len.0, op2)? {
+                        Folded::Ref(r) => r,
+                        Folded::Drop => IrRef::NONE_OPERAND,
+                        Folded::Fail(_) => return Err(LoopError::GuardFails),
+                    };
+                    state.subst[usize::from(ins - REF_BIAS)] = r;
+                    continue;
+                }
+            }
         }
         if op == IrOp::NE && elided.contains(&ir.op1) {
             // The refusal guard of an elided `unbox_wide`: the carried `i64` needs no check
@@ -1276,6 +1295,123 @@ fn widen(
     Ok(Some(wide))
 }
 
+/// How a body `ABC` guard participates in same-index invariant-length coalescing.
+#[derive(Clone, Copy)]
+enum AbcCoalesce {
+    /// Emit the first guard against the preheader minimum of all coalesced lengths.
+    UseLen(IrRef),
+    /// Covered by the earlier coalesced guard on the same index.
+    Drop,
+}
+
+/// Whether `r` is a provably non-negative `i64` length load (or non-negative constant), so
+/// signed `MIN` equals unsigned `min` for `ABC` bounds checks.
+fn nonneg_length(buf: &IrBuf, r: IrRef) -> bool {
+    if let Some(k) = buf.const_raw(r) {
+        return (k as i64) >= 0;
+    }
+    if r < IrRef::FIRST {
+        return false;
+    }
+    let ins = buf.ins(r);
+    ins.op() == IrOp::FLOAD
+        && ins.t.base() == IrType::I64
+        && matches!(
+            Field::from_u16(ins.op2),
+            Some(
+                Field::JsTaLength
+                    | Field::ListLen
+                    | Field::TupleLen
+                    | Field::StrLength
+                    | Field::BytesLen
+                    | Field::ByteArrayLen
+            )
+        )
+}
+
+/// Coalesces groups of `ABC(inv_len_k, idx)` guards in `IrRef::FIRST..invar` that check the
+/// same `idx` against 2+ distinct invariant non-negative lengths with no intervening stores or
+/// calls, computing `MIN(len_0, ...)` once in the preheader.
+fn hoist_min_abc_lengths(
+    buf: &mut IrBuf,
+    invar: IrRef,
+    loopmap: &[SnapEntry],
+) -> Result<Vec<(IrRef, AbcCoalesce)>, LoopError> {
+    let pre = || (IrRef::FIRST.0..invar.0).map(IrRef);
+    let has_call = pre().any(|r| matches!(buf.op(r), IrOp::CALLG | IrOp::CALLS | IrOp::CALLN));
+    if has_call {
+        return Ok(Vec::new());
+    }
+    let has_fstore = pre().any(|r| matches!(buf.op(r), IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE));
+    // Group `ABC` guards within each effect-free segment (broken by any store or call).
+    let mut actions: Vec<(IrRef, AbcCoalesce)> = Vec::new();
+    let mut mins: Vec<(IrRef, IrRef, IrRef)> = Vec::new();
+    let mut segment: Vec<(IrRef, Vec<(IrRef, IrRef)>)> = Vec::new();
+    let flush_segment = |buf: &mut IrBuf,
+                             segment: &mut Vec<(IrRef, Vec<(IrRef, IrRef)>)>,
+                             mins: &mut Vec<(IrRef, IrRef, IrRef)>,
+                             actions: &mut Vec<(IrRef, AbcCoalesce)>|
+     -> Result<(), LoopError> {
+        for (_, guards) in segment.drain(..) {
+            if guards.len() < 2 {
+                continue;
+            }
+            let mut uniq_lens: Vec<IrRef> = Vec::new();
+            for &(_, len) in &guards {
+                if !uniq_lens.contains(&len) {
+                    uniq_lens.push(len);
+                }
+            }
+            if uniq_lens.len() < 2 {
+                continue;
+            }
+            let mut acc = uniq_lens[0];
+            for &len in &uniq_lens[1..] {
+                let (a, b) = if acc.0 <= len.0 { (acc, len) } else { (len, acc) };
+                acc = if let Some(&(_, _, existing)) = mins.iter().find(|&&(x, y, _)| x == a && y == b) {
+                    existing
+                } else {
+                    let m = buf.emit(IrOp::MIN, IrType::I64, a.0, b.0)?;
+                    mins.push((a, b, m));
+                    m
+                };
+            }
+            actions.push((guards[0].0, AbcCoalesce::UseLen(acc)));
+            for &(abc_ref, _) in &guards[1..] {
+                actions.push((abc_ref, AbcCoalesce::Drop));
+            }
+        }
+        Ok(())
+    };
+    for raw in IrRef::FIRST.0..invar.0 {
+        let r = IrRef(raw);
+        let ins = buf.ins(r);
+        let op = ins.op();
+        if op.info().class == OpClass::Store
+            || matches!(op, IrOp::CALLG | IrOp::CALLS | IrOp::CALLN)
+        {
+            flush_segment(buf, &mut segment, &mut mins, &mut actions)?;
+            continue;
+        }
+        if op != IrOp::ABC {
+            continue;
+        }
+        let (len, idx) = (ins.ref1(), ins.ref2());
+        if idx.is_const()
+            || !nonneg_length(buf, len)
+            || !pre_roll_invariant(buf, invar, loopmap, has_fstore, len, 4)
+        {
+            continue;
+        }
+        match segment.iter_mut().find(|(k, _)| *k == idx) {
+            Some((_, list)) => list.push((r, len)),
+            None => segment.push((idx, vec![(r, len)])),
+        }
+    }
+    flush_segment(buf, &mut segment, &mut mins, &mut actions)?;
+    Ok(actions)
+}
+
 /// Pre-hoisted base pointer: `(base_ptr, inv_off_i64, shift_k) -> shifted_ptr`.
 type HoistedPtrs = Vec<(IrRef, IrRef, IrRef, IrRef)>;
 
@@ -1507,7 +1643,23 @@ fn preheader_wide_counters(
             continue;
         };
         if step != 0 && !first.is_const() && first >= IrRef::FIRST && first < last {
-            candidates.push((first, last, step, None));
+            // Find an invariant comparison limit against `last` (e.g. `GT limit, last` or
+            // `LT last, limit`) so `opt::narrow` has a preheader `i64` limit for widening.
+            let limit = (last.0 + 1..invar.0).map(IrRef).find_map(|r| {
+                let c = buf.ins(r);
+                if matches!(c.op(), IrOp::LT | IrOp::LE | IrOp::GT | IrOp::GE) {
+                    if c.ref1() == last {
+                        Some(c.ref2())
+                    } else if c.ref2() == last {
+                        Some(c.ref1())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            });
+            candidates.push((first, last, step, limit));
         }
     }
     for (first, last, step, limit) in candidates {

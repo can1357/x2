@@ -469,6 +469,14 @@ impl Machine<'_> {
             } else {
                 let (bits, big) = if entry.is_sink() {
                     (self.materialise(entry.value(), snap.ins, &mut sunk)?, false)
+                } else if entry.is_i32() {
+                    let v = i64::from(self.val(entry.value())? as i32);
+                    let raw = int_raw(v).ok_or_else(|| error(entry.value(), "i32 that does not box"))?;
+                    (
+                        box_bits(IrType::INT, raw)
+                            .ok_or_else(|| error(entry.value(), "i32 that does not box"))?,
+                        false,
+                    )
                 } else {
                     self.exit_bits(entry.value())?
                 };

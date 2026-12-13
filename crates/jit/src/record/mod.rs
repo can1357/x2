@@ -88,7 +88,7 @@ use vm::quicken::core_word;
 use vm::state::{JIT_DUMP_IR, JIT_DUMP_TRACE};
 
 use crate::engine::{Engine, Knobs, TraceCompiler, TraceStart};
-use crate::ir::ops::{SLOAD_PARENT, SLOAD_TYPECHECK, XLOAD_VALUE, XLOAD_WIDTH};
+use crate::ir::ops::{SLOAD_I32, SLOAD_PARENT, SLOAD_TYPECHECK, XLOAD_VALUE, XLOAD_WIDTH};
 use crate::ir::{
     Field, FrameData, IrBuf, IrIns, IrOp, IrRef, IrType, REF_BIAS, SNAP_SYNC, SnapEntry, dump,
     verify,
@@ -2407,9 +2407,16 @@ impl Recorder {
             self.put(index, loaded);
             return self.unbox(index, loaded, value);
         }
-        let parent = self.parent_types.iter().any(|&(slot, ty)| slot == index && ty == t);
-        let loaded = if parent {
-            self.emit(IrOp::SLOAD, t, lit, SLOAD_PARENT)?
+        let parent = self.parent_types.iter().find(|&&(slot, ty)| {
+            slot == index && (ty == t || (ty == IrType::I32 && t == IrType::INT))
+        });
+        let loaded = if let Some(&(_, ty)) = parent {
+            let flags = if ty == IrType::I32 {
+                SLOAD_PARENT | SLOAD_I32
+            } else {
+                SLOAD_PARENT
+            };
+            self.emit(IrOp::SLOAD, t, lit, flags)?
         } else {
             self.emit(IrOp::SLOAD, t.guarded(), lit, SLOAD_TYPECHECK)?
         };
@@ -2431,6 +2438,14 @@ impl Recorder {
         }
         let loaded = if let Some(g) = self.generator() {
             self.image_load(g, slot)?
+        } else if let Some(&(_, ty)) = self.parent_types.iter().find(|&&(s, _)| s == index) {
+            let lit = self.load_literal(index)?;
+            let (t, flags) = if ty == IrType::I32 {
+                (IrType::INT, SLOAD_PARENT | SLOAD_I32)
+            } else {
+                (ty, SLOAD_PARENT)
+            };
+            self.emit(IrOp::SLOAD, t, lit, flags)?
         } else {
             let lit = self.load_literal(index)?;
             self.emit(IrOp::SLOAD, IrType::VAL, lit, 0)?
@@ -7172,6 +7187,8 @@ impl Recorder {
         self.take_snapshot(pc, 0)?;
         self.needsnap = false;
         self.finish_arithmetic();
+        narrow::narrow(&mut self.ir);
+        dce::dce(&mut self.ir);
         self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);
@@ -7285,6 +7302,8 @@ impl Recorder {
         self.needsnap = false;
         self.link = caller.link;
         self.finish_arithmetic();
+        narrow::narrow(&mut self.ir);
+        dce::dce(&mut self.ir);
         self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);

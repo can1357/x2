@@ -497,7 +497,8 @@ entry in the same native frame or finds the entry frame by sp arithmetic
 
 `x2_jit_exit` restores exit `k`'s `ExitSnapshot` (Guard, LinkPoll, Raise) or nothing (Sync): each
 `RestoreEntry` boxes the raw word of its register, spill slot or constant (`BoxType`: Value,
-Int `payload << 17`, Float with NaN canonicalisation, Bool, Ptr(kind)) into its slot relative
+Int `payload << 17`, I32 sign-extended low 32 bits boxed as immediate Int without allocating,
+Float with NaN canonicalisation, Bool, Ptr(kind)) into its slot relative
 to the loop BASE (the pinned BASE register at the exit); each inlined `FrameRecord`
 (outermost first) gets the four header words `frame::enter_py` writes; `th.depth` grows by
 the frames; the high-water mark covers `top`, which `asm::snap::exit_snapshots` raises to

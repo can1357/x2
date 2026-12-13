@@ -111,6 +111,9 @@ pub enum BoxType {
     Value,
     /// An immediate int as its 47-bit payload shifted left by 17.
     Int,
+    /// A signed 32-bit integer in the low 32 bits of a 64-bit word (upper 32 bits
+    /// unspecified); exits sign-extend and box as an immediate int without allocating.
+    I32,
     /// An `f64` (NaNs canonicalised).
     Float,
     /// A bool as 0 or 1.

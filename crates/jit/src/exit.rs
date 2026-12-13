@@ -117,6 +117,7 @@ pub fn box_value(raw: u64, ty: BoxType) -> Value {
         BoxType::Value => Value::from_bits(raw),
         // Every 64-bit word shifted right by 17 is in the immediate range.
         BoxType::Int => Value::int((raw as i64) >> 17).unwrap_or(Value::NONE),
+        BoxType::I32 => Value::int(i64::from(raw as i32)).unwrap_or(Value::NONE),
         BoxType::Float => Value::from_f64(f64::from_bits(raw)),
         BoxType::Bool => Value::from_bool(raw != 0),
         BoxType::Ptr(kind) => Value::heap(kind, with_exposed_provenance_mut::<u8>(raw as usize)),

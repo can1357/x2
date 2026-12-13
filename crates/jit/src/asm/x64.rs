@@ -4672,6 +4672,12 @@ fn parent_store(cx: &mut Cx<'_, '_>, entry: &crate::trace::RestoreEntry) -> Resu
             cx.be.e.shift_ri(Shift::Ror, Width::W64, TMP, 17);
             cx.be.e.alu_ri(Alu::Or, Width::W64, TMP, TAG17_INT);
         }
+        BoxType::I32 => {
+            cx.be.e.shift_ri(Shift::Ror, Width::W64, TMP, 17);
+            cx.be.e.alu_ri(Alu::Or, Width::W64, TMP, TAG17_INT);
+            cx.be.e.shift_ri(Shift::Shl, Width::W64, TMP, 17);
+            cx.be.e.movsxd_rr(TMP, TMP);
+        }
         BoxType::Bool => {
             cx.be.e.shift_ri(Shift::Ror, Width::W64, TMP, 17);
             cx.be
@@ -5140,6 +5146,12 @@ fn fast_restore_at(
             e.shift_ri(Shift::Ror, Width::W64, TMP, 17);
             e.alu_ri(Alu::Or, Width::W64, TMP, tag);
             e.shift_ri(Shift::Shl, Width::W64, TMP, 17);
+        }
+        BoxType::I32 => {
+            e.shift_ri(Shift::Ror, Width::W64, TMP, 17);
+            e.alu_ri(Alu::Or, Width::W64, TMP, TAG17_INT);
+            e.shift_ri(Shift::Shl, Width::W64, TMP, 17);
+            e.movsxd_rr(TMP, TMP);
         }
         BoxType::Wide => {
             // In the immediate range (`fast_wide_check`): shifted to an int's raw word, then

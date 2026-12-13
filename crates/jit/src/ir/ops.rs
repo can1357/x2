@@ -794,8 +794,10 @@ pub const SLOAD_INTS: u16 = 0x10;
 /// `SLOAD` flag: the collector can clear this JS fixed slot. Keep the load before any
 /// collecting allocation; a backend must not fold it into a later memory operand.
 pub const SLOAD_GC_LOCAL: u16 = 0x20;
+/// `SLOAD` flag: inherited `INT` value is proved to fit in a signed 32-bit integer (`BoxType::I32`).
+pub const SLOAD_I32: u16 = 0x40;
 /// All `SLOAD` flags.
-pub const SLOAD_MASK: u16 = 0x3f;
+pub const SLOAD_MASK: u16 = 0x7f;
 
 /// `XLOAD` width mask: `0` u8, `1` u16, `2` u32, `3` u64.
 pub const XLOAD_WIDTH: u16 = 0x03;

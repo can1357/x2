@@ -436,7 +436,9 @@ widened from binary32 (`F32UNPACK`, `CONV f32→flt`) is that value.
 - `SLOAD` op2: `TYPECHECK 0x01` (with GUARD: tag check + unbox to the instruction's type),
   `READONLY 0x02` (never written by the trace: snapshots mark it `NORESTORE`), `PARENT 0x04`
   (side trace: value inherited from the parent exit), `INHERIT 0x08`, `INTS 0x10` (accept bool
-  as int).
+  as int), `GC_LOCAL 0x20` (collector-clearable JS fixed slot; never folded past an
+  allocation), `I32 0x40` (inherited `INT` value proved to fit signed 32-bit `i32`, giving
+  `Width::I32` / `[i32::MIN, i32::MAX]` in `opt::narrow`).
 - `XLOAD` op2: bits 0–1 width (`0` u8, `1` u16, `2` u32, `3` u64), `VOLATILE 0x04` (never CSE or
   forward), `READONLY 0x08`, `VALUE 0x10` (the 64-bit word is a `Value`: typed+guarded like
   SLOAD). Without `VALUE`, width 3 and type `flt` load IEEE binary64, not a tagged word;
@@ -869,7 +871,7 @@ number of its snapshot.
 
 ```text
 bits  0-15  ref    IR ref of the value (constant refs restore without registers)
-bits 16-23  flags  NORESTORE 0x01, FRAME 0x02, SINK 0x04
+bits 16-23  flags  NORESTORE 0x01, FRAME 0x02, SINK 0x04, GEN 0x08, STORE 0x10, I32 0x20
 bits 24-47  slot   slot index relative to the loop frame's BASE (unsigned)
 bits 48-63  aux    FRAME: the callee frame's ret_dst; otherwise 0
 ```
@@ -879,7 +881,10 @@ bits 48-63  aux    FRAME: the callee frame's ret_dst; otherwise 0
   slot within a frame. `NORESTORE`: the slot already holds this value (unmodified `SLOAD` of
   that slot, or `READONLY`). `SINK`: the ref is a sunk allocation (`NEWTUPLE/NEWLIST/NEWOBJ`
   with `r == RID_SINK`): the exit allocates it and replays its sunk stores; entries with the same
-  sunk ref share one object.
+  sunk ref share one object. `I32`: the `i64` ref carries a signed 32-bit integer in its low 32
+  bits (bits 32–63 are unspecified); exits (`BoxType::I32`, `exit::restore`, fast exit blocks,
+  side-trace heads, and the reference interpreter) sign-extend the low 32 bits and box directly
+  as an immediate 47-bit `INT` without allocating or triggering `ExitSnapshot::unsinks`.
 - **Frame marker** (one per inlined frame, outermost first, placed before that frame's value
   entries) = two words. Word 1: `FRAME`, `slot` = the callee's BASE relative to the loop BASE
   (the caller's call window `B`, F2), `ref` = the callee function (`KOBJ func`), `aux` =
@@ -1319,11 +1324,13 @@ frame's) stays the side trace's `BASE`, so slot numbers mean the same thing in b
     not use this rule. The head still writes the boxed values and snapshots still
     reconstruct the virtual frames; an interpreter observation is never proof.
   - The recorder's `max_top`/`max_frames` include the seeded frames.
-  - The parent's exit also lists the loop-frame slots whose type its own checked loads
-    fixed (`ExitSnapshot::typed`; none when the parent calls Python). The child's first loads
-    of those slots are unchecked `SLOAD_PARENT` of that type, until its first `CALLG` or
-    collecting publication, which may change the frame under it: the side trace does not pay
-    again for a type check its parent already made.
+  - The parent's exit also lists the loop-frame slots whose type its own checked loads or
+    restore entries fixed (`ExitSnapshot::typed`; none when the parent calls Python). A
+    `BoxType::I32` entry (or inherited `SLOAD_I32` load) records `IrType::I32`, so the child's
+    first loads of that slot (including `get_val` moves/call arguments and `seed_parent_values`)
+    emit unchecked `SLOAD_PARENT | SLOAD_I32` of type `INT`, until its first `CALLG` or
+    collecting publication, which may change the frame under it: the side trace skips both the
+    type check and 47-bit overflow guards that `i32` bounds already rule out.
 - **Room.** A patched side trace is entered by a branch from its parent's exit, so no entry
   check of its own runs. Installing it must widen the room check of its root trace, and so of
   every entry into the tree, to cover the side trace's `max_top` and `max_frames`. The engine
@@ -2927,8 +2934,8 @@ Stores, allocations, `CALLA`/`CALLS`/`CALLG` and structural instructions are alw
 | FOLD/CSE | `opt::Opt::emit` | on every emitted instruction; calls the `MemOpt` hook for loads and stores |
 | memory (`opt::mem`, LuaJIT `lj_opt_mem.c`) | `Mem::new(calls)` installed with `Opt::set_mem`; `forward_load`, `eliminate_store`, `alias`, `obj_alias`, `barrier_needed` | store-to-load forwarding and redundant-load elimination (a stored `BOX x` read through the typed view is `x`, a stored `UNBOX y` read boxed is `y`, unless the stored value carries the `PHI` flag; otherwise it appends a `BOX`/`UNBOX` between the views; in loop optimisation the pre-roll `x` then becomes a typed loop-carried `PHI`), dead-store elimination; stateless (each call scans the IR backwards), never rewrites a store below `LOOP`; off in register mode. A store that only may write the loaded location does not end the search when the store found before it does write the location and both wrote the same value (two generators of one function suspended at the same `YIELD`). A store of the value an earlier store wrote is dropped across a `CALLS` of a `STORE_DICT` helper when its memory is no dict memory (a generator's resume state across `dict_set`). Kill rules: aliasing stores (two objects a guard `NE a b` before the access proved different never alias, `alias_at`, §11.1; raw memory of a known region, a frame slot at `BASE` plus a constant or a summing sink's native state, never aliases a field, an inline value, an item of a known heap array or the other region, §11.1; a dict's storage buffer, a raw address derived from `FLOAD d dict.entries` or `dict.indices` by `AREF` or `ADD` at any offset as the inline `del d[k]` writes its tombstone and hash word, is such a region too, except that the items of dict entries live in it, and it counts as dict memory for `STORE_DICT`); `CALLS`/`CALLG` kill mutable memory and version fields; `CALLN`/`CALLL`/`CALLA`/allocations kill only the thread's fields; immutable tuple fields and items, `rangeit.step`, `method.func`/`method.self` and `gen.func` live forever; tuple items, list items, generator image slots and dict entries never alias each other; `th.poll`, `hdr.gc`, volatile `XLOAD`s are never forwarded. Barrier elimination: FOLD drops an `OBAR obj` when `barrier_needed` is false, i.e. no store since the last collection point (allocation, `CALLA`/`CALLS`/`CALLG`, `LOOP`) or the last `OBAR obj` may write a heap reference into `obj` (stored values of type `none`/bool/`int`/`flt`/raw scalar, or an immediate `KVAL`, never need one); barriers follow their stores. Indexed `ABAR` writes cover only their physical entries; they do not subsume whole-owner barriers. Neither the generational nor the incremental collector needs the overwritten value: logging the destination of a new heap edge suffices (gc.md §(b)–(c)) |
 | DCE (`opt::dce`, LuaJIT `lj_opt_dce.c`) | `dce(&mut buf) -> usize` | first points plain snapshot entries holding `BOX x` of an `int`/`flt`/`bool` `x` (no `PHI` flag on either) at `x` (exits box typed entries; a box kept only for snapshots dies); marks snapshot values and operands of kept instructions; keeps guards, stores, calls with effects, `LOOP`/`PHI`; unused instructions become `NOP`, chains are rebuilt; run when the recorder closes a loop, before loop optimisation |
-| loop optimisation | `opt::loop_` | after DCE; preheader guards after the pre-roll prove counted index checks and counter arithmetic (§11.5) and typed-array views apart (§11.1) |
-| narrowing (`opt::narrow`, after LuaJIT's induction-variable narrowing) | `narrow(&mut buf) -> usize` | after loop optimisation: `ADDOV`/`SUBOV`/`MULOV` on shifted `int` lose their overflow guard when result endpoints fit the payload range. A literal has an exact bound, and `BAND x, k` with a nonnegative literal has bounds `[0, k]`; a loop-carried ref does not inherit the bounds of its pre-roll definition. Constant-delta `ADDOV`/`SUBOV` also use earlier compare guards and induction bounds (§11.5). The loop body's affine arithmetic of a counter is already plain when `opt::loop_` copied it under a limit guard (`bound_affine`, §11.5). A counted loop's remaining checked arithmetic, `NEG` and product sign guards are versioned on pre-header endpoint checks (§11.6). Off in register mode |
+| loop optimisation | `opt::loop_` | after DCE; preheader guards after the pre-roll prove counted index checks and counter arithmetic (§11.5), typed-array views apart (§11.1), hoist invariant pointer base+offset additions, emit preheader `i64` initial counters for counted loops, and coalesce same-index `ABC` guards over distinct invariant lengths within an effect-free segment via a preheader `MIN` (one `ABC(min_len, idx)` check replaces the redundant ones) |
+| narrowing (`opt::narrow`, after LuaJIT's induction-variable narrowing) | `narrow(&mut buf) -> usize` | after loop optimisation (and on side/return traces before pairing): `ADDOV`/`SUBOV`/`MULOV` on shifted `int` lose their overflow guard when result endpoints fit the payload range (`BAND`, nonnegative `BSHR`, `SLOAD_I32`, compare guards and induction bounds, §11.5). Counts and widens 1..=8-step counted `PHI int` chains (plain and strip-unrolled) to `PHI i64`, elides snapshot-only `PHI int`s, runs preheader endpoint predication (§11.6), folds the exact 4-step 32-bit SWAR Hamming-weight sequence (`x -= (x >>> 1) & 0x55555555; x = (x & 0x33333333) + ((x >>> 2) & 0x33333333); x = (x + (x >>> 4)) & 0x0f0f0f0f; imul(x, 0x01010101) >>> 24`) to `POPCNT(u32(x), 64)` when `target::popcnt()` holds, and runs fixed-point demanded-low-32-bit elision across `i64` PHIs and plain `Width::I32` snapshots (tagging affected snapshot entries `SnapEntry::I32` before replacing truncating/extending `CONV` pairs). Off in register mode |
 | pairing (`opt::pair`) | `pair(&mut buf) -> usize` | after narrowing, before sinking (chain mode): two `FPMATH sqrt` or two `flt` `DIV` become one packed operation, across guards by replaying their snapshots where `ACROSS_GUARDS` (§5.12); rebuilds the buffer through `IrBuf::reorder` |
 | sinking (`opt::sink`, LuaJIT `lj_opt_sink.c`) | `sink(&mut buf) -> usize` | after pairing, before assembly, when `opt::sink::ENABLED` (§5.6) |
 | store deferral (`opt::defer`) | `defer_stores(&mut buf) -> usize` | after sinking, before assembly (§5.10) |

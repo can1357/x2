@@ -627,7 +627,10 @@ fn generator_records(
         if entry.is_norestore() {
             continue;
         }
-        let (loc, ty) = location(ir, renames, snapno, entry.value())?;
+        let (loc, mut ty) = location(ir, renames, snapno, entry.value())?;
+        if entry.is_i32() {
+            ty = BoxType::I32;
+        }
         let record = out
             .last_mut()
             .ok_or(AsmError::BadIr("generator image entry before its marker"))?;
@@ -677,7 +680,7 @@ struct ExitIndex {
 
 impl ExitIndex {
     fn new(ir: &IrBuf) -> Self {
-        use crate::ir::ops::{SLOAD_INTS, SLOAD_PARENT, SLOAD_TYPECHECK};
+        use crate::ir::ops::{SLOAD_I32, SLOAD_INTS, SLOAD_PARENT, SLOAD_TYPECHECK};
 
         let snaps = ir.snaps();
         let mut uses: Vec<_> = snaps
@@ -705,7 +708,12 @@ impl ExitIndex {
                         && ins.op2 & SLOAD_INTS == 0
                         && (matches!(ty, IrType::INT | IrType::FLT) || ty.is_heap())
                     {
-                        loads.push((r, u32::from(ins.op1), ty));
+                        let typed_ty = if ty == IrType::INT && ins.op2 & SLOAD_I32 != 0 {
+                            IrType::I32
+                        } else {
+                            ty
+                        };
+                        loads.push((r, u32::from(ins.op1), typed_ty));
                     }
                 }
                 _ => {}
@@ -841,7 +849,10 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
                 });
                 continue;
             }
-            let (loc, ty) = location(ir, renames, snapno, entry.value())?;
+            let (loc, mut ty) = location(ir, renames, snapno, entry.value())?;
+            if entry.is_i32() {
+                ty = BoxType::I32;
+            }
             restore.push(RestoreEntry {
                 slot: entry.slot(),
                 ty,
@@ -894,6 +905,7 @@ fn typed_slots(
             .filter_map(|entry| {
                 let t = match entry.ty {
                     BoxType::Int => IrType::INT,
+                    BoxType::I32 => IrType::I32,
                     BoxType::Float => IrType::FLT,
                     BoxType::Ptr(kind) => IrType::of_heap_kind(kind)?,
                     _ => return None,

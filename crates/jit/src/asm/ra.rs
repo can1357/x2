@@ -470,8 +470,18 @@ impl<B: Backend> Asm<'_, B> {
                 }
                 None => {
                     let prefer = if crosses_call { pick.minus(B::SCRATCH) } else { pick.intersect(B::SCRATCH) };
-                    B::pick_register(if prefer.is_empty() { pick } else { prefer })
-                        .ok_or(AsmError::BadAllocation)?
+                    let avoid_prefer = prefer.minus(self.phiset);
+                    let avoid_all = pick.minus(self.phiset);
+                    let chosen = if !avoid_prefer.is_empty() {
+                        avoid_prefer
+                    } else if !avoid_all.is_empty() {
+                        avoid_all
+                    } else if !prefer.is_empty() {
+                        prefer
+                    } else {
+                        pick
+                    };
+                    B::pick_register(chosen).ok_or(AsmError::BadAllocation)?
                 }
             }
         };
