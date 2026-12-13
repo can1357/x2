@@ -33,15 +33,14 @@
 //! 5. Loop-carried values get `PHI`s below the body: candidates are collected while copying,
 //!    redundant ones (invariants, values whose next-iteration copy is never used) are
 //!    eliminated in LuaJIT's five passes (`loop_emit_phi`).
-//! 6. A loop may carry only as many values of a register class as the backend has registers
-//!    for ([`Carried`]): its assembler gives a `PHI` a register while two are free and
-//!    shuffles no spill slots (`asm::phi`, LuaJIT `LJ_TRERR_NYIPHI`). When the `PHI`s left
-//!    exceed that, the loads whose forwarding to the previous iteration's store made the most
+//! 6. Aim to fit the carried values in registers ([`Carried`]): the assembler gives a
+//!    `PHI` a register while two are free, then copies independent values between spill
+//!    slots on the back edge (`asm::phi`). If the remaining `PHI`s exceed that target,
+//!    the loads whose forwarding to the previous iteration's store made the most
 //!    of them (the value and what is derived from it: its unboxed view, addresses into it,
 //!    fields loaded through it) are copied as loads instead, reading the memory the store
 //!    wrote, and the body is copied again; at most [`CAP_ROUNDS`] times. Floats none of
-//!    which is carried into another are exempt: beyond the registers each lives in a spill
-//!    slot of its own, which needs no shuffling.
+//!    which is carried into another are exempt: their spill copies need no shuffling.
 //!
 //! A loop-carried value whose type changes around the loop (a slot loaded as `int` that holds
 //! a `float` at the back edge, a bool that flips) is a type instability (LuaJIT
@@ -395,9 +394,8 @@ fn over_the_cap(buf: &IrBuf, state: &Unroll, carried: Carried) -> Vec<u16> {
         (lefts.len() - floats).saturating_sub(carried.gpr),
         floats.saturating_sub(carried.fpr),
     ];
-    // Float values none of which is carried into another need no shuffling: the assembler
-    // keeps those beyond its registers in spill slots, each `PHI` sharing one slot between
-    // its operands (`asm::phi`), which costs less than the load and its type guard.
+    // Independent float PHIs need no shuffling: copying between their spill slots
+    // (`asm::phi`) costs less than the load and its type guard.
     let apart = phis
         .iter()
         .filter(|&&(left, _)| float(left))

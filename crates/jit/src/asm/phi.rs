@@ -55,6 +55,7 @@ impl<B: Backend> Asm<'_, B> {
             self.spill_slot(lref)?;
             let slot = self.spill_slot(r)?;
             self.set_spill(rref, slot);
+            self.first_stack_phi = r;
         }
         Ok(())
     }
@@ -153,15 +154,12 @@ impl<B: Backend> Asm<'_, B> {
     /// Transfers stack PHIs on the back edge, before the common header shuffle.
     /// The pre-roll already established the left values in these same locations.
     fn phi_copyspill(&mut self) {
-        let mut r = self.orignins;
-        while r.0 > self.loopref.0 + 1 {
-            r = IrRef(r.0 - 1);
+        // The backward pass recorded the earliest stack PHI. Narrowing can leave
+        // NOPs between PHIs, so the first non-PHI does not end the scan.
+        for r in (self.first_stack_phi.0..self.orignins.0).rev().map(IrRef) {
             let ins = self.ir.ins(r);
-            if ins.op() != IrOp::PHI {
-                break;
-            }
-            let next = self.spill(r);
-            if next == 0 {
+            let next = ins.s();
+            if ins.op() != IrOp::PHI || next == 0 {
                 continue;
             }
             let left = ins.ref1();

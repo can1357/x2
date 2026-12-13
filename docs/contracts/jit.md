@@ -2679,10 +2679,11 @@ follows the last instruction.
   `PHI lref rref` below the `POLL`; both operands carry the `PHI` flag (pre-roll `lref`, and
   body `rref` when it is above `LOOP`). There are at most `MAX_PHI` = 64.
 - **The cap on carried values** (`loop_::Carried`, `optimize_within`). The assembler gives a
-  `PHI` a register while two of its class are free and shuffles no spill slots (`asm::phi`,
-  LuaJIT `NYIPHI`), so a loop keeps at most one value less than the backend's allocatable
-  registers of a class in `PHI`s (`Carried::HOST`: 11 general and 14 float on x86-64, 23 and
-  31 on arm64). When the `PHI`s left after the five passes exceed that, the forwarded loads
+  `PHI` a register while two of its class are free, then uses spill slots for independent
+  values (`asm::phi`, jit-ir.md §7.6). To avoid these copies the optimiser targets one fewer
+  `PHI` than the backend's allocatable registers per class (`Carried::HOST`: 11 general and
+  14 float on x86-64, 23 and 31 on arm64). When the `PHI`s left after the five passes
+  exceed that, the forwarded loads
   that made the most of them are found: each `PHI` is traced through its defining
   instruction's operands to the body load whose forwarding to the previous iteration's
   store made its candidate (a carried object costs its boxed value, its unboxed view, the
@@ -2691,9 +2692,8 @@ follows the last instruction.
   stored), at most `CAP_ROUNDS` = 3 times. Carried values no load made (slots, arithmetic)
   cannot be given up this way and stay. Float values are exempt when none is carried into
   another (no `PHI`'s right operand is a `PHI`'s left one, and no operand is shared by two
-  `PHI`s): those beyond the registers each live in a spill slot of their own (`asm::phi`
-  shares it between the two operands, or copies it once per iteration), which needs no
-  shuffling and costs less than a load with its type guard (n-body's thirty velocity and
+  `PHI`s): copying between their spill slots once per iteration needs no shuffling and
+  costs less than a load with its type guard (n-body's thirty velocity and
   position components).
 - **A loop the assembler gives up** (`jit::compile`, `AsmError::PhiTooComplex` on a `Link::Loop`
   trace) is installed as the recorded iteration without `LOOP` (`Finished::plain`, ending at

@@ -2898,6 +2898,12 @@ pub trait Backend: Sized {
 }
 ```
 
+A stack `PHI` uses separate spill slots for the current (left) and next (right) values:
+a body exit can still need the current value after the next has been computed. On the back
+edge, before the register shuffle, every stack `PHI` copies its next value to the current
+slot and refreshes the current register if one is live. This includes `PHI`s separated by
+`NOP`s left by narrowing. The pre-roll establishes the current values and skips these copies.
+
 A value on a loop-carried chain (computed in the body from a `PHI`'s left value and feeding
 the same `PHI`'s right value, such as `t1 = q1 + t0`, `t2 = q2 + t1` of a strip-unrolled sum;
 `Asm::carried`) takes the destination register of the operation that reads it when the other

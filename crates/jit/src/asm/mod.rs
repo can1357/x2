@@ -503,6 +503,8 @@ pub struct Asm<'a, B: Backend> {
     runtime_calls: Vec<IrRef>,
     /// The left (pre-roll) PHI operand of each PHI register.
     pub(crate) phireg: [IrRef; 64],
+    /// First PHI assigned to the stack in IR order, or `orignins` if none.
+    first_stack_phi: IrRef,
     /// Register hints by ref minus `first_ref`.
     pub(crate) hints: Vec<Reg>,
     /// The next unused spill slot.
@@ -1629,6 +1631,7 @@ pub fn assemble<B: Backend>(
         clobbers: tables.clobbers,
         runtime_calls: tables.runtime_calls,
         phireg: [IrRef(0); 64],
+        first_stack_phi: orignins,
         hints: tables.hints,
         next_spill: 1 + window,
         last_use: tables.last_use,
