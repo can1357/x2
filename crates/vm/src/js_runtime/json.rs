@@ -600,12 +600,15 @@ impl Writer {
             if wrote { out.byte(b','); }
             self.newline(out);
             let (key, value) = if array {
-                let item = if let Some(items) = Gc::<List>::downcast(holder) {
+                let key = int_value(index as i64);
+                let item = if let Some(items) = super::arguments::array_items(rt, holder) {
                     lookup_array_index(rt, items, index)?.unwrap_or(Value::UNDEFINED)
+                } else if let Some(tuple) = Gc::<Tuple>::downcast(holder) {
+                    tuple::item(tuple, index)
                 } else {
-                    tuple::item(Gc::<Tuple>::downcast(holder).expect("tuple container"), index)
+                    get_prop(rt, holder, key)?
                 };
-                (int_value(index as i64), item)
+                (key, item)
             } else {
                 let keys = Gc::<List>::exact(keys).expect("object keys");
                 let key = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
@@ -700,7 +703,7 @@ impl Writer {
         self.path.extend([value, Value::NONE]);
         // SAFETY: `write` keeps `range` live. The path has no intervening safepoints.
         unsafe { (*range).set(self.path.as_ptr(), self.path.len()) };
-        let (array, len) = if let Some(list) = Gc::<List>::downcast(value) {
+        let (array, len) = if let Some(list) = super::arguments::array_items(rt, value) {
             (true, list::len(list))
         } else if let Some(tuple) = Gc::<Tuple>::downcast(value) {
             (true, tuple::len(tuple))
@@ -802,6 +805,39 @@ fn raw_json(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     })
 }
 
+/// `LengthOfArrayLike(value)`: `ToLength(Get(value, "length"))`.
+fn array_like_len(rt: &mut Rt, value: Value) -> PyResult<usize> {
+    let key = name(rt, "length")?;
+    let raw = get_prop(rt, value, key)?;
+    let n = js_to_number(rt, raw)?;
+    if n.is_nan() || n <= 0.0 {
+        return Ok(0);
+    }
+    let max_safe = 9_007_199_254_740_991.0_f64.min(usize::MAX as f64);
+    Ok(n.trunc().min(max_safe) as usize)
+}
+
+/// Appends `value` to `allow` if it is a string/number (or boxed String/Number) replacer
+/// key not yet seen.
+fn push_replacer_key(
+    rt: &mut Rt,
+    allow: Gc<List>,
+    seen: Gc<Dict>,
+    index: usize,
+    value: Value,
+) -> PyResult<()> {
+    let wrapper = super::globals::string_object_data(rt, value).is_some()
+        || super::globals::number_object_data(rt, value).is_some();
+    if value.is_str() || value.is_int() || value.is_bigint() || value.is_float() || wrapper {
+        let key = js_to_string(rt, value)?;
+        let first = int_value(index as i64);
+        if dict::setdefault(rt, seen, key, first)? == first {
+            list::append(rt, allow, key)?;
+        }
+    }
+    Ok(())
+}
+
 /// Keeps the first occurrence of each replacer key, in input order.
 fn replacer_keys(rt: &mut Rt, items: Gc<List>) -> PyResult<Gc<List>> {
     let count = list::len(items);
@@ -812,15 +848,25 @@ fn replacer_keys(rt: &mut Rt, items: Gc<List>) -> PyResult<Gc<List>> {
         roots.set(1, seen.value(rt));
         for index in 0..count {
             let Some(value) = lookup_array_index(rt, items, index)? else { continue };
-            let wrapper = super::globals::string_object_data(rt, value).is_some()
-                || super::globals::number_object_data(rt, value).is_some();
-            if value.is_str() || value.is_int() || value.is_bigint() || value.is_float() || wrapper {
-                let key = js_to_string(rt, value)?;
-                let first = int_value(index as i64);
-                if dict::setdefault(rt, seen, key, first)? == first {
-                    list::append(rt, allow, key)?;
-                }
-            }
+            push_replacer_key(rt, allow, seen, index, value)?;
+        }
+        Ok(allow)
+    })
+}
+
+/// [`replacer_keys`] for a proxied array replacer (`LengthOfArrayLike` + `Get` per index).
+fn replacer_keys_proxy(rt: &mut Rt, items: Value) -> PyResult<Gc<List>> {
+    let count = array_like_len(rt, items)?;
+    abi::rooted(rt, 3, |rt, roots| {
+        roots.set(2, items);
+        let initial = count.min(64);
+        let allow = list::with_capacity(rt, initial)?;
+        roots.set(0, allow.value(rt));
+        let seen = dict::with_capacity(rt, initial)?;
+        roots.set(1, seen.value(rt));
+        for index in 0..count {
+            let value = get_prop(rt, items, int_value(index as i64))?;
+            push_replacer_key(rt, allow, seen, index, value)?;
         }
         Ok(allow)
     })
@@ -837,8 +883,12 @@ fn stringify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     abi::rooted(rt, 2, |rt, roots| {
         let (replacer, allow) = if is_callable(rt, replacer_arg) && Gc::<Dict>::downcast(replacer_arg).is_none() {
             (replacer_arg, None)
-        } else if let Some(items) = Gc::<List>::downcast(replacer_arg) {
+        } else if let Some(items) = super::arguments::array_items(rt, replacer_arg) {
             let allow = replacer_keys(rt, items)?;
+            roots.set(1, allow.value(rt));
+            (Value::UNDEFINED, Some(allow))
+        } else if super::proxy::is_array(rt, replacer_arg)? {
+            let allow = replacer_keys_proxy(rt, replacer_arg)?;
             roots.set(1, allow.value(rt));
             (Value::UNDEFINED, Some(allow))
         } else {
@@ -1418,6 +1468,23 @@ fn revive_value(rt: &mut Rt, reviver: Value, holder: Value, key: Value, value: V
                 set_index(rt, items, index, revived)?;
             }
         }
+    } else if super::proxy::is_array(rt, value)? {
+        let len = array_like_len(rt, value)?;
+        for index in 0..len {
+            let at = int_value(i64::try_from(index).unwrap_or(0));
+            let revived = revive(rt, reviver, value, at)?;
+            abi::rooted(rt, 2, |rt, roots| -> PyResult<()> {
+                roots.set(0, revived);
+                let prop = js_to_string(rt, at)?;
+                roots.set(1, prop);
+                if revived.is_undefined() {
+                    let _ = super::proxy::delete(rt, value, prop)?;
+                } else {
+                    let _ = super::proxy::create_data_property(rt, value, prop, revived)?;
+                }
+                Ok(())
+            })?;
+        }
     } else if let Some(storage) = Gc::<Dict>::downcast(value) {
         let keys = own_keys(rt, value)?;
         abi::rooted(rt, 1, |rt, roots| -> PyResult<()> {
@@ -1431,6 +1498,22 @@ fn revive_value(rt: &mut Rt, reviver: Value, holder: Value, key: Value, value: V
                     }
                 } else {
                     dict::setitem(rt, storage, child, revived)?;
+                }
+            }
+            Ok(())
+        })?;
+    } else if super::proxy::is_proxy(rt, value) {
+        let keys = own_keys(rt, value)?;
+        abi::rooted(rt, 2, |rt, roots| -> PyResult<()> {
+            roots.set(0, keys.value(rt));
+            for index in 0..list::len(keys) {
+                let child = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
+                let revived = revive(rt, reviver, value, child)?;
+                roots.set(1, revived);
+                if revived.is_undefined() {
+                    let _ = super::proxy::delete(rt, value, child)?;
+                } else {
+                    let _ = super::proxy::create_data_property(rt, value, child, revived)?;
                 }
             }
             Ok(())

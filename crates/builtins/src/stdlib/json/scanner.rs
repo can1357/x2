@@ -7,7 +7,6 @@
 //! one pass ([`number`]).
 
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::ops::Range;
 
 use abi::Value;
@@ -21,8 +20,8 @@ use objects::{
 use vm::VmThread;
 
 use objects::json::{
-    Blanks, KEY_CACHED, KEY_SLOTS, is_whitespace, key_slot, number, plain_body, same_bytes,
-    skip_whitespace_run, with_blanks,
+    KEY_CACHED, KEY_SLOTS, is_whitespace, key_slot, number, plain_body, same_bytes,
+    skip_whitespace_run,
 };
 use super::{Bound, decode_error, decode_error_instance, missing, not_a_string, stop_iteration};
 
@@ -51,8 +50,12 @@ const KEYS: usize = 7;
 const LAYOUTS: usize = 16;
 /// The most members of an object built from a cached layout.
 const LAYOUT_KEYS: usize = 8;
+/// After the key slots and layout windows: per nesting depth, the layout window last used
+/// there ([`Scan::hint`]).
+const HINTS: usize = KEY_SLOTS + LAYOUTS * (LAYOUT_KEYS + 2);
+const HINT_DEPTHS: usize = 8;
 /// The length of the key cache list.
-const KEY_CACHE: usize = KEY_SLOTS + LAYOUTS * (LAYOUT_KEYS + 2);
+const KEY_CACHE: usize = HINTS + HINT_DEPTHS;
 /// The field of the scratch list the last call left for the next: `None` during a call, and
 /// after one that grew the list past [`STACK_KEPT`] items.
 const STACK: usize = 8;
@@ -119,10 +122,16 @@ trait Units<'a>: Copy {
     fn plain_body(self, start: usize, strict: bool) -> Option<&'a [u8]>;
 }
 
-/// A one-byte string's code points (ASCII or Latin-1), and the map of its whitespace when the
-/// document is long enough to gain from one.
+/// Out-of-line SIMD scan for multi-byte whitespace runs so container loops stay compact
+/// and keep their registers free.
+#[inline(never)]
+fn skip_whitespace_narrow(bytes: &[u8], index: usize) -> usize {
+    skip_whitespace_run(bytes, index)
+}
+
+/// A one-byte string's code points (ASCII or Latin-1).
 #[derive(Clone, Copy)]
-struct Narrow<'a>(&'a [u8], Blanks<'a>);
+struct Narrow<'a>(&'a [u8]);
 
 impl<'a> Units<'a> for Narrow<'a> {
     #[inline(always)]
@@ -138,13 +147,12 @@ impl<'a> Units<'a> for Narrow<'a> {
     #[inline(always)]
     fn skip_whitespace(self, index: usize) -> usize {
         match self.0.get(index) {
-            Some(&byte) if is_whitespace(u32::from(byte)) => {
-                if self.1.is_empty() {
-                    skip_whitespace_run(self.0, index + 1)
-                } else {
-                    self.1.skip(index + 1)
+            Some(&byte) if is_whitespace(u32::from(byte)) => match self.0.get(index + 1) {
+                Some(&next) if is_whitespace(u32::from(next)) => {
+                    skip_whitespace_narrow(self.0, index + 2)
                 }
-            }
+                _ => index + 1,
+            },
             _ => index,
         }
     }
@@ -363,7 +371,7 @@ pub(super) fn scanstring(
     strict: bool,
 ) -> PyResult<(Value, usize)> {
     match string::narrow_units(&object) {
-        Some(bytes) => scan_string(rt, Narrow(bytes, Blanks::default()), object, text, end, strict),
+        Some(bytes) => scan_string(rt, Narrow(bytes), object, text, end, strict),
         None => scan_string(rt, Wide(object), object, text, end, strict),
     }
 }
@@ -387,17 +395,26 @@ struct Config {
     keys: Gc<list::List>,
 }
 
-/// One `scan_once` call's input and state.
+/// One `scan_once` call's input and state. Keeping `index` here lets every decoding method
+/// return `PyResult<Value>` in registers instead of a 24-byte `(Value, usize)` through sret.
 struct Scan<'a, U: Units<'a>> {
     units: U,
+    /// The current code-point offset into `units`.
+    index: usize,
     /// The string object `units` are the code points of.
     object: Gc<string::Str>,
+    /// Whether `object` is pure ASCII (every narrow byte is `< 0x80`).
+    ascii: bool,
     text: Value,
     config: Config,
+    /// Current container nesting depth (0 at document root), used for layout hints.
+    depth: usize,
+    /// Set whenever a `parse_constant` callback ran (could re-entrantly mutate `config.keys`).
+    callback_ran: bool,
     /// `CPython`'s memo, made when first needed: equal keys of one document are one object.
     /// It holds the keys that did not come from the key cache, and the ones evicted from it
     /// during this call.
-    memo: Cell<Option<Gc<dict::Dict>>>,
+    memo: Option<Gc<dict::Dict>>,
     marker: core::marker::PhantomData<&'a ()>,
 }
 
@@ -407,113 +424,188 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
         self.units.get(index) == Some(u32::from(expected))
     }
 
-    /// `scan_once_unicode`: one JSON term at `index`. Strings, numbers and the three words
-    /// are read in line; containers and the rest out of line.
+    /// `scan_once_unicode`: one JSON term at `self.index`. Short integers and the three
+    /// words are decoded inline in registers; strings, floats/big ints, containers and the
+    /// rest go to out-of-line helpers so container loops stay small and spill-free.
     #[inline(always)]
-    fn scan_once(&self, rt: &mut Rt, index: usize) -> PyResult<(Value, usize)> {
+    fn scan_once(&mut self, rt: &mut Rt) -> PyResult<Value> {
         let units = self.units;
+        let index = self.index;
         match units.get(index) {
-            Some(0x22) => self.string(rt, index + 1),
-            Some(first) if first.wrapping_sub(u32::from(b'0')) < 10 => self.number(rt, index),
-            Some(0x2d) if !self.at(index + 1, b'I') => self.number(rt, index),
-            Some(0x7b) => self.object_at(rt, index + 1),
-            Some(0x5b) => self.array_at(rt, index + 1),
-            Some(0x6e) if units.starts_with(index, b"null") => Ok((Value::NONE, index + 4)),
-            Some(0x74) if units.starts_with(index, b"true") => Ok((Value::TRUE, index + 4)),
-            Some(0x66) if units.starts_with(index, b"false") => Ok((Value::FALSE, index + 5)),
-            _ => self.rare(rt, index),
+            Some(0x22) => self.string(rt),
+            Some(0x2d) if self.at(index + 1, b'I') => self.rare(rt),
+            Some(first) if first.wrapping_sub(u32::from(b'0')) < 10 || first == 0x2d => {
+                if self.config.parse_int.is_none()
+                    && let Some(value) = self.short_int()
+                {
+                    return Ok(value);
+                }
+                self.number(rt)
+            }
+            Some(0x7b) => {
+                self.index = index + 1;
+                self.object_at(rt)
+            }
+            Some(0x5b) => {
+                self.index = index + 1;
+                self.array_at(rt)
+            }
+            Some(0x6e) if units.starts_with(index, b"null") => {
+                self.index = index + 4;
+                Ok(Value::NONE)
+            }
+            Some(0x74) if units.starts_with(index, b"true") => {
+                self.index = index + 4;
+                Ok(Value::TRUE)
+            }
+            Some(0x66) if units.starts_with(index, b"false") => {
+                self.index = index + 5;
+                Ok(Value::FALSE)
+            }
+            _ => self.rare(rt),
         }
+    }
+
+    /// Consumes a short integer token (at most 14 digits, magnitude `< 2^46`) directly into
+    /// an immediate `Value::int`; returns `None` with `self.index` unchanged for floats,
+    /// larger integers, wide inputs or malformed tokens.
+    #[inline(always)]
+    fn short_int(&mut self) -> Option<Value> {
+        let bytes = self.units.narrow_text(self.index)?;
+        let negative = bytes.first() == Some(&b'-');
+        let start = usize::from(negative);
+        let first = *bytes.get(start)?;
+        if !first.is_ascii_digit() {
+            return None;
+        }
+        let mut end = start + 1;
+        let mut n = u64::from(first - b'0');
+        if first != b'0' {
+            while let Some(&c) = bytes.get(end)
+                && c.is_ascii_digit()
+            {
+                if end - start == 14 {
+                    return None;
+                }
+                n = n * 10 + u64::from(c - b'0');
+                end += 1;
+            }
+        }
+        if matches!(bytes.get(end), Some(b'.' | b'e' | b'E')) || n >= (1 << 46) {
+            return None;
+        }
+        let value = Value::int(if negative { -(n as i64) } else { n as i64 })?;
+        self.index += end;
+        Some(value)
     }
 
     /// [`Self::scan_once`] of the end of input, the `parse_constant` names and anything else
     /// (which [`Self::number`] rejects).
     #[cold]
     #[inline(never)]
-    fn rare(&self, rt: &mut Rt, index: usize) -> PyResult<(Value, usize)> {
+    fn rare(&mut self, rt: &mut Rt) -> PyResult<Value> {
         let units = self.units;
+        let index = self.index;
         match units.get(index) {
             None => Err(stop_iteration(rt, index as isize)),
-            Some(0x4e) if units.starts_with(index, b"NaN") => self.constant(rt, "NaN", index),
-            Some(0x49) if units.starts_with(index, b"Infinity") => {
-                self.constant(rt, "Infinity", index)
-            }
-            Some(0x2d) if units.starts_with(index, b"-Infinity") => {
-                self.constant(rt, "-Infinity", index)
-            }
-            Some(_) => self.number(rt, index),
+            Some(0x4e) if units.starts_with(index, b"NaN") => self.constant(rt, "NaN"),
+            Some(0x49) if units.starts_with(index, b"Infinity") => self.constant(rt, "Infinity"),
+            Some(0x2d) if units.starts_with(index, b"-Infinity") => self.constant(rt, "-Infinity"),
+            Some(_) => self.number(rt),
         }
     }
 
-    /// The string whose body starts at `start`: a body without escapes is a substring.
-    #[inline(always)]
-    fn string(&self, rt: &mut Rt, start: usize) -> PyResult<(Value, usize)> {
+    /// The string whose opening quote is at `self.index`: an unescaped narrow body is copied
+    /// directly without entering [`scan_string`].
+    #[inline(never)]
+    fn string(&mut self, rt: &mut Rt) -> PyResult<Value> {
+        let start = self.index + 1;
         let strict = self.config.strict;
         if let Some(body) = self.units.plain_body(start, strict) {
-            let end = start + body.len();
-            return Ok((string::substring(rt, self.object, start, end)?, end + 1));
+            self.index = start + body.len() + 1;
+            if self.ascii {
+                // SAFETY: `self.object` is pure ASCII and stays rooted for this call.
+                return unsafe { string::from_ascii_unchecked(rt, body) };
+            }
+            return string::from_latin1(rt, body);
         }
-        scan_string(rt, self.units, self.object, self.text, start as isize, strict)
+        let (value, next) =
+            scan_string(rt, self.units, self.object, self.text, start as isize, strict)?;
+        self.index = next;
+        Ok(value)
     }
 
-    /// The object whose members start at `index`, after the native stack check.
+    /// The object whose members start at `self.index`, after the native stack check.
     #[inline(never)]
-    fn object_at(&self, rt: &mut Rt, index: usize) -> PyResult<(Value, usize)> {
+    fn object_at(&mut self, rt: &mut Rt) -> PyResult<Value> {
         rt.check_native_stack(" while decoding a JSON object from a unicode string")?;
-        self.parse_object(rt, index)
+        let depth = self.depth;
+        self.depth = depth + 1;
+        let result = self.parse_object(rt, depth);
+        self.depth = depth;
+        result
     }
 
-    /// The array whose items start at `index`, after the native stack check.
+    /// The array whose items start at `self.index`, after the native stack check.
     #[inline(never)]
-    fn array_at(&self, rt: &mut Rt, index: usize) -> PyResult<(Value, usize)> {
+    fn array_at(&mut self, rt: &mut Rt) -> PyResult<Value> {
         rt.check_native_stack(" while decoding a JSON array from a unicode string")?;
-        self.parse_array(rt, index)
+        let depth = self.depth;
+        self.depth = depth + 1;
+        let result = self.parse_array(rt);
+        self.depth = depth;
+        result
     }
 
     /// `_parse_constant`: `parse_constant(name)`.
-    fn constant(&self, rt: &mut Rt, name: &'static str, index: usize) -> PyResult<(Value, usize)> {
+    fn constant(&mut self, rt: &mut Rt, name: &'static str) -> PyResult<Value> {
         if super::traced_decode() {
             // `parse_constant` may be Python code: the trace body declines.
             return Err(rt.raise(Exc::ValueError, objects::ErrArg::Empty));
         }
+        self.callback_ran = true;
         let name_value = intern::intern_static(rt, name)?;
         let value = rt.call(self.config.parse_constant, &[name_value])?;
-        Ok((value, index + name.len()))
+        self.index += name.len();
+        Ok(value)
     }
 
-    /// `_match_number_unicode`: the number at `start` (`start < len`). A float, or an int
-    /// that is an immediate, without a custom parser is read in line; the rest out of line.
-    #[inline(always)]
-    fn number(&self, rt: &mut Rt, start: usize) -> PyResult<(Value, usize)> {
-        if let Some(bytes) = self.units.narrow_text(start)
+    /// `_match_number_unicode`: the number at `self.index` (`self.index < len`). Kept out of
+    /// line so `number::scan`'s SWAR constants stay in registers without bloating containers.
+    #[inline(never)]
+    fn number(&mut self, rt: &mut Rt) -> PyResult<Value> {
+        if let Some(bytes) = self.units.narrow_text(self.index)
             && let Some(token) = number::scan(bytes, 0)
         {
-            let index = start + token.end;
             if token.is_float {
                 if self.config.parse_float.is_none()
                     && let Some(value) = token.short_float()
                 {
-                    return Ok((Value::from_f64(value), index));
+                    self.index += token.end;
+                    return Ok(Value::from_f64(value));
                 }
             } else if self.config.parse_int.is_none()
                 && let Some(value) = token.small_int().and_then(Value::int)
             {
-                return Ok((value, index));
+                self.index += token.end;
+                return Ok(value);
             }
         }
-        self.number_slow(rt, start)
+        self.number_slow(rt)
     }
 
-    /// [`Self::number`] of a token it does not read in line, or of none.
+    /// [`Self::number`] of a token it does not read directly, or of none.
     #[cold]
     #[inline(never)]
-    fn number_slow(&self, rt: &mut Rt, start: usize) -> PyResult<(Value, usize)> {
+    fn number_slow(&mut self, rt: &mut Rt) -> PyResult<Value> {
+        let start = self.index;
         let bytes = self.units.number_text(start);
         let Some(token) = number::scan(&bytes, 0) else {
             return Err(stop_iteration(rt, start as isize));
         };
         // SAFETY: the number grammar matches ASCII signs, digits, points and exponent marks.
         let text = unsafe { core::str::from_utf8_unchecked(&bytes[..token.end]) };
-        let index = start + token.end;
+        let next = start + token.end;
         let custom = if token.is_float {
             self.config.parse_float
         } else {
@@ -525,7 +617,8 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
             let argument =
                 string::from_ascii_fn(rt, text.len(), |dst| dst.copy_from_slice(text.as_bytes()))?;
             let value = rt.call(function, &[argument])?;
-            return Ok((value, index));
+            self.index = next;
+            return Ok(value);
         }
         let value = if token.is_float {
             Value::from_f64(token.float(text))
@@ -537,61 +630,141 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
         } else {
             int::from_str_radix(rt, text, 10)?
         };
-        Ok((value, index))
+        self.index = next;
+        Ok(value)
     }
 
-    /// `_parse_object_unicode`: the members after `{` at `index`.
+    /// The layout window last used at `depth`, or 0.
     #[inline(always)]
-    fn parse_object(&self, rt: &mut Rt, mut index: usize) -> PyResult<(Value, usize)> {
+    fn hint(&self, depth: usize) -> usize {
+        let slot = list::item_at(self.config.keys, HINTS + depth.min(HINT_DEPTHS - 1))
+            .expect("a hint slot");
+        if slot.is_int() {
+            slot.as_int() as usize
+        } else {
+            0
+        }
+    }
+
+    /// The key at `self.index` (pointing at its opening `"`) when its bytes match the
+    /// `member`th key of the layout at `window`, then consumed; otherwise `None` with
+    /// `self.index` unmoved. Every key in an active hint window is resident in `KEY_SLOTS`.
+    #[inline]
+    fn hinted_key(&mut self, window: usize, member: usize) -> Option<Value> {
+        if member >= LAYOUT_KEYS {
+            return None;
+        }
+        let bytes = self.units.narrow_text(self.index + 1)?;
+        let key = list::item_at(self.config.keys, window + member)?;
+        let text = Gc::<string::Str>::exact(key).filter(|&t| string::json_plain(t))?;
+        let units = string::narrow_units(&text)?;
+        if bytes.get(units.len()) != Some(&b'"') || !same_bytes(&bytes[..units.len()], units) {
+            return None;
+        }
+        self.index += 1 + units.len() + 1;
+        Some(key)
+    }
+
+    /// Flushes staged immediate object members onto `self.config.stack` when a hinted object
+    /// encounters a non-immediate value, a hint mismatch, or a shorter prefix.
+    #[cold]
+    #[inline(never)]
+    fn spill_staged_object(&self, rt: &mut Rt, window: usize, values: &[Value]) -> PyResult<()> {
+        let stack = self.config.stack;
+        let cache = self.config.keys;
+        for (member, &value) in values.iter().enumerate() {
+            let key = list::item_at(cache, window + member).expect("hinted key");
+            list::append(rt, stack, key)?;
+            list::append(rt, stack, value)?;
+        }
+        Ok(())
+    }
+
+    /// `_parse_object_unicode`: the members after `{` at `self.index`.
+    #[inline(always)]
+    fn parse_object(&mut self, rt: &mut Rt, depth: usize) -> PyResult<Value> {
         let units = self.units;
         let pairs = !self.config.object_pairs_hook.is_none();
+        let hookless = self.config.object_hook.is_none()
+            && !pairs
+            && self.config.array_hook.is_none()
+            && self.config.parse_float.is_none()
+            && self.config.parse_int.is_none();
         let stack = self.config.stack;
         let base = list::len(stack);
-        index = units.skip_whitespace(index);
-        if !self.at(index, b'}') {
+        let hint = if !pairs { self.hint(depth) } else { 0 };
+        let mut hinted = hint != 0;
+        let mut staged_vals = [Value::NONE; LAYOUT_KEYS];
+        let mut staged = hinted && hookless;
+        let saved_callback = self.callback_ran;
+        let mut count = 0usize;
+        self.index = units.skip_whitespace(self.index);
+        if !self.at(self.index, b'}') {
             loop {
-                if !self.at(index, b'"') {
+                if !self.at(self.index, b'"') {
                     return Err(decode_error(
                         rt,
                         "Expecting property name enclosed in double quotes",
                         self.text,
-                        index as isize,
+                        self.index as isize,
                     ));
                 }
-                let (key, next) = self.member_key(rt, index + 1)?;
-                index = units.skip_whitespace(next);
-                if !self.at(index, b':') {
+                let key = if hinted
+                    && let Some(key) = self.hinted_key(hint, count)
+                {
+                    key
+                } else {
+                    hinted = false;
+                    if staged {
+                        staged = false;
+                        self.spill_staged_object(rt, hint, &staged_vals[..count])?;
+                    }
+                    self.member_key(rt)?
+                };
+                self.index = units.skip_whitespace(self.index);
+                if !self.at(self.index, b':') {
                     return Err(decode_error(
                         rt,
                         "Expecting ':' delimiter",
                         self.text,
-                        index as isize,
+                        self.index as isize,
                     ));
                 }
-                index = units.skip_whitespace(index + 1);
-                let (value, next) = self.scan_once(rt, index)?;
+                self.index = units.skip_whitespace(self.index + 1);
+                let value = self.scan_once(rt)?;
                 if pairs {
                     let item = tuple::from_slice(rt, &[key, value])?;
                     list::append(rt, stack, item)?;
+                } else if staged
+                    && count < LAYOUT_KEYS
+                    && !value.is_heap()
+                    && self.callback_ran == saved_callback
+                {
+                    staged_vals[count] = value;
                 } else {
+                    if staged {
+                        staged = false;
+                        self.spill_staged_object(rt, hint, &staged_vals[..count])?;
+                    }
                     list::append(rt, stack, key)?;
                     list::append(rt, stack, value)?;
                 }
-                index = units.skip_whitespace(next);
-                if self.at(index, b'}') {
+                count += 1;
+                self.index = units.skip_whitespace(self.index);
+                if self.at(self.index, b'}') {
                     break;
                 }
-                if !self.at(index, b',') {
+                if !self.at(self.index, b',') {
                     return Err(decode_error(
                         rt,
                         "Expecting ',' delimiter",
                         self.text,
-                        index as isize,
+                        self.index as isize,
                     ));
                 }
-                let comma = index;
-                index = units.skip_whitespace(index + 1);
-                if self.at(index, b'}') {
+                let comma = self.index;
+                self.index = units.skip_whitespace(self.index + 1);
+                if self.at(self.index, b'}') {
                     return Err(decode_error(
                         rt,
                         "Illegal trailing comma before end of object",
@@ -601,15 +774,30 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
                 }
             }
         }
-        let next = index + 1;
+        self.index += 1;
         if pairs {
             let result = self.pop_list(rt, base)?;
-            return Ok((rt.call(self.config.object_pairs_hook, &[result])?, next));
+            return rt.call(self.config.object_pairs_hook, &[result]);
+        }
+        if staged {
+            if count == 0 {
+                return dict::new(rt);
+            }
+            let cache = self.config.keys;
+            if list::item_at(cache, hint + LAYOUT_KEYS + 1) == Value::int(count as i64) {
+                let template = Gc::<dict::FrozenDict>::downcast(
+                    list::item_at(cache, hint + LAYOUT_KEYS).expect("layout template"),
+                )
+                .expect("frozen dict template");
+                return dict::from_literal_template(rt, template, &staged_vals[..count]);
+            }
+            self.spill_staged_object(rt, hint, &staged_vals[..count])?;
         }
         // The members in document order, so a repeated key keeps its first position and
         // its last value.
-        let count = (list::len(stack) - base) / 2;
-        let result = if let Some(template) = self.layout(rt, base, count)? {
+        let result = if let Some(template) =
+            self.layout(rt, base, count, depth, hinted.then_some(hint))?
+        {
             let mut values = [Value::NONE; LAYOUT_KEYS];
             for (member, value) in values[..count].iter_mut().enumerate() {
                 *value = list::item_at(stack, base + 2 * member + 1).expect("member value");
@@ -627,49 +815,81 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
         };
         list::truncate(stack, base);
         if !self.config.object_hook.is_none() {
-            return Ok((rt.call(self.config.object_hook, &[result])?, next));
+            return rt.call(self.config.object_hook, &[result]);
         }
-        Ok((result, next))
+        Ok(result)
     }
 
-    /// `_parse_array_unicode`: the items after `[` at `index`.
+    /// Moves `stack[base..]` plus `next` into a dedicated result list and roots it at
+    /// `stack[base]`, so large arrays neither grow the shared scratch stack nor copy at `]`.
+    #[cold]
+    #[inline(never)]
+    fn promote_array(&self, rt: &mut Rt, base: usize, next: Value) -> PyResult<Gc<list::List>> {
+        let stack = self.config.stack;
+        list::append(rt, stack, next)?;
+        let count = list::len(stack) - base;
+        let out = list::with_capacity(rt, count * 2)?;
+        for offset in 0..count {
+            let item = list::item_at(stack, base + offset).expect("stacked array item");
+            list::append(rt, out, item)?;
+        }
+        list::truncate(stack, base);
+        list::append(rt, stack, out.value(rt))?;
+        Ok(out)
+    }
+
+    /// `_parse_array_unicode`: the items after `[` at `self.index`.
     #[inline(always)]
-    fn parse_array(&self, rt: &mut Rt, mut index: usize) -> PyResult<(Value, usize)> {
+    fn parse_array(&mut self, rt: &mut Rt) -> PyResult<Value> {
+        const DIRECT_THRESHOLD: usize = 16;
+
         let units = self.units;
         let stack = self.config.stack;
         let base = list::len(stack);
         // Short numeric arrays can be materialized directly. Only immediates
         // stay here across scanner calls; all heap references use the traced stack.
         let mut prefix = [Value::NONE; 4];
-        let mut staged = Some(0);
-        index = units.skip_whitespace(index);
-        if !self.at(index, b']') {
+        let mut staged = Some(0usize);
+        let mut direct: Option<Gc<list::List>> = None;
+        self.index = units.skip_whitespace(self.index);
+        if !self.at(self.index, b']') {
             loop {
-                let (value, next) = self.scan_once(rt, index)?;
-                if let Some(n) = staged && n < prefix.len() && !value.is_heap() {
+                let value = self.scan_once(rt)?;
+                if let Some(out) = direct {
+                    list::append(rt, out, value)?;
+                } else if let Some(n) = staged
+                    && n < prefix.len()
+                    && !value.is_heap()
+                {
                     prefix[n] = value;
                     staged = Some(n + 1);
                 } else {
-                    if let Some(n) = staged.take() && n != 0 {
+                    if let Some(n) = staged.take()
+                        && n != 0
+                    {
                         list::extend_from_slice(rt, stack, &prefix[..n])?;
                     }
-                    list::append(rt, stack, value)?;
+                    if list::len(stack) - base == DIRECT_THRESHOLD {
+                        direct = Some(self.promote_array(rt, base, value)?);
+                    } else {
+                        list::append(rt, stack, value)?;
+                    }
                 }
-                index = units.skip_whitespace(next);
-                if self.at(index, b']') {
+                self.index = units.skip_whitespace(self.index);
+                if self.at(self.index, b']') {
                     break;
                 }
-                if !self.at(index, b',') {
+                if !self.at(self.index, b',') {
                     return Err(decode_error(
                         rt,
                         "Expecting ',' delimiter",
                         self.text,
-                        index as isize,
+                        self.index as isize,
                     ));
                 }
-                let comma = index;
-                index = units.skip_whitespace(index + 1);
-                if self.at(index, b']') {
+                let comma = self.index;
+                self.index = units.skip_whitespace(self.index + 1);
+                if self.at(self.index, b']') {
                     return Err(decode_error(
                         rt,
                         "Illegal trailing comma before end of array",
@@ -679,15 +899,19 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
                 }
             }
         }
-        let result = if let Some(n) = staged {
+        self.index += 1;
+        let result = if let Some(out) = direct {
+            list::truncate(stack, base);
+            out.value(rt)
+        } else if let Some(n) = staged {
             list::from_slice(rt, &prefix[..n])?
         } else {
             self.pop_list(rt, base)?
         };
         if !self.config.array_hook.is_none() {
-            return Ok((rt.call(self.config.array_hook, &[result])?, index + 1));
+            return rt.call(self.config.array_hook, &[result]);
         }
-        Ok((result, index + 1))
+        Ok(result)
     }
 
     /// The literal template of the object whose `count` members are on the stack from
@@ -696,7 +920,14 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
     /// it, the newest layout first. `None` (an ordinary dict) for an empty or larger
     /// object, a repeated key (it keeps its first position and its last value), or a key
     /// the key cache does not hold, whose identity changes from document to document.
-    fn layout(&self, rt: &mut Rt, base: usize, count: usize) -> PyResult<Option<Gc<dict::FrozenDict>>> {
+    fn layout(
+        &self,
+        rt: &mut Rt,
+        base: usize,
+        count: usize,
+        depth: usize,
+        hinted: Option<usize>,
+    ) -> PyResult<Option<Gc<dict::FrozenDict>>> {
         if count == 0 || count > LAYOUT_KEYS {
             return Ok(None);
         }
@@ -709,18 +940,20 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
         let keys = &keys[..count];
         let held = |at: usize| list::item_at(cache, at).expect("a key cache slot");
         let tally = Value::int(count as i64).expect("a small count");
+        let matches_window = |slot: usize| {
+            held(slot + LAYOUT_KEYS + 1) == tally
+                && keys.iter().enumerate().all(|(i, &key)| held(slot + i) == key)
+        };
+        if let Some(slot) = hinted
+            && matches_window(slot)
+        {
+            return Ok(Gc::<dict::FrozenDict>::downcast(held(slot + LAYOUT_KEYS)));
+        }
         let window = |layout: usize| KEY_SLOTS + layout * (LAYOUT_KEYS + 2);
         let hash = keys.iter().fold(count as u64, |hash, key| {
             (hash ^ key.addr() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
         });
         let pair = (hash >> (64 - LAYOUTS.trailing_zeros())) as usize & !1;
-        for slot in [window(pair), window(pair | 1)] {
-            if held(slot + LAYOUT_KEYS + 1) == tally
-                && keys.iter().enumerate().all(|(i, &key)| held(slot + i) == key)
-            {
-                return Ok(Gc::<dict::FrozenDict>::downcast(held(slot + LAYOUT_KEYS)));
-            }
-        }
         let text = |key: Value| Gc::<string::Str>::exact(key).expect("a str key");
         let resident = |key: Value| {
             string::narrow_units(&text(key)).is_some_and(|body| {
@@ -728,33 +961,50 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
                 body.len() <= KEY_CACHED && (held(slot) == key || held(slot ^ 1) == key)
             })
         };
-        if !keys.iter().all(|&key| resident(key))
-            || keys.iter().enumerate().any(|(i, &key)| {
-                keys[..i].iter().any(|&prior| prior == key || string::eq(text(prior), text(key)))
-            })
+        let slot = if let Some(slot) = [window(pair), window(pair | 1)]
+            .into_iter()
+            .find(|&slot| matches_window(slot))
         {
-            return Ok(None);
-        }
-        let template = dict::literal_template(rt, keys.iter().copied())?;
-        let (slot, older) = (window(pair), window(pair | 1));
-        let store = |rt: &mut Rt, at: usize, value: Value| {
-            list::setitem(rt, cache, Value::int(at as i64).expect("a small index"), value)
+            slot
+        } else {
+            if !keys.iter().all(|&key| resident(key))
+                || keys.iter().enumerate().any(|(i, &key)| {
+                    keys[..i]
+                        .iter()
+                        .any(|&prior| prior == key || string::eq(text(prior), text(key)))
+                })
+            {
+                return Ok(None);
+            }
+            let template = dict::literal_template(rt, keys.iter().copied())?;
+            let (slot, older) = (window(pair), window(pair | 1));
+            // SAFETY: `cache` is private and permanently `KEY_CACHE` long.
+            unsafe {
+                for i in 0..LAYOUT_KEYS + 2 {
+                    list::set_item_unchecked(rt, cache, older + i, held(slot + i));
+                }
+                for (i, &key) in keys.iter().enumerate() {
+                    list::set_item_unchecked(rt, cache, slot + i, key);
+                }
+                list::set_item_unchecked(rt, cache, slot + LAYOUT_KEYS, template);
+                list::set_item_unchecked(rt, cache, slot + LAYOUT_KEYS + 1, tally);
+            }
+            slot
         };
-        for i in 0..LAYOUT_KEYS + 2 {
-            store(rt, older + i, held(slot + i))?;
+        let hint_slot = HINTS + depth.min(HINT_DEPTHS - 1);
+        let slot_val = Value::int(slot as i64).expect("a small slot");
+        if held(hint_slot) != slot_val && keys.iter().all(|&key| resident(key)) {
+            // SAFETY: `cache` is private and permanently `KEY_CACHE` long.
+            unsafe { list::set_item_unchecked(rt, cache, hint_slot, slot_val) };
         }
-        for (i, &key) in keys.iter().enumerate() {
-            store(rt, slot + i, key)?;
-        }
-        store(rt, slot + LAYOUT_KEYS, template)?;
-        store(rt, slot + LAYOUT_KEYS + 1, tally)?;
-        Ok(Gc::<dict::FrozenDict>::downcast(template))
+        Ok(Gc::<dict::FrozenDict>::downcast(held(slot + LAYOUT_KEYS)))
     }
 
-    /// The key whose body starts at `start`, and the index after its closing quote: from the
-    /// key cache when it holds the key, else decoded, memoized and cached.
+    /// The key whose opening quote is at `self.index`: from the key cache when it holds the
+    /// key, else decoded, memoized and cached.
     #[inline]
-    fn member_key(&self, rt: &mut Rt, start: usize) -> PyResult<(Value, usize)> {
+    fn member_key(&mut self, rt: &mut Rt) -> PyResult<Value> {
+        let start = self.index + 1;
         let Some(body) = self
             .units
             .plain_body(start, self.config.strict)
@@ -766,20 +1016,26 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
         let slot = key_slot(body);
         let held = |slot: usize| list::item_at(keys, slot).expect("a key cache slot");
         let is_key = |cached: Value| {
-            Gc::<string::Str>::downcast(cached).is_some_and(|text| {
+            Gc::<string::Str>::exact(cached).is_some_and(|text| {
                 string::narrow_units(&text).is_some_and(|units| same_bytes(units, body))
             })
         };
         for slot in [slot, slot ^ 1] {
             let cached = held(slot);
             if is_key(cached) {
-                return Ok((cached, start + body.len() + 1));
+                self.index = start + body.len() + 1;
+                return Ok(cached);
             }
         }
         let end = start + body.len();
-        let key = string::substring(rt, self.object, start, end)?;
+        let key = if self.ascii {
+            // SAFETY: `self.object` is pure ASCII and stays rooted for this call.
+            unsafe { string::from_ascii_unchecked(rt, body)? }
+        } else {
+            string::substring(rt, self.object, start, end)?
+        };
         let key = self.memoize(rt, key)?;
-        let next = end + 1;
+        self.index = end + 1;
         // Into the free slot of the pair, else over the first one.
         let slot = if held(slot).is_none() || !held(slot ^ 1).is_none() {
             slot
@@ -790,14 +1046,21 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
         if !evicted.is_none() {
             // The evicted key may be in this document: a later occurrence must find it.
             self.memoize(rt, evicted)?;
+            // Invalidate layout hints so `hinted_key` only ever returns keys resident in `KEY_SLOTS`.
+            for h in HINTS..KEY_CACHE {
+                // SAFETY: `keys` is private and permanently `KEY_CACHE` long.
+                unsafe { list::set_item_unchecked(rt, keys, h, Value::NONE) };
+            }
         }
-        let slot = Value::int(slot as i64).expect("a small index");
-        list::setitem(rt, keys, slot, key)?;
-        Ok((key, next))
+        // SAFETY: `keys` is private and permanently `KEY_CACHE` long; `slot < KEY_SLOTS`.
+        unsafe { list::set_item_unchecked(rt, keys, slot, key) };
+        Ok(key)
     }
 
     /// The key whose body starts at `start`, through the memo.
-    fn memo_key(&self, rt: &mut Rt, start: usize) -> PyResult<(Value, usize)> {
+    #[cold]
+    #[inline(never)]
+    fn memo_key(&mut self, rt: &mut Rt, start: usize) -> PyResult<Value> {
         let strict = self.config.strict;
         let (key, next) = scan_string(
             rt,
@@ -807,17 +1070,19 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
             start as isize,
             strict,
         )?;
-        Ok((self.memoize(rt, key)?, next))
+        let key = self.memoize(rt, key)?;
+        self.index = next;
+        Ok(key)
     }
 
     /// `memo.setdefault(key, key)`: equal keys of one document are one object, as in
     /// `CPython`.
-    fn memoize(&self, rt: &mut Rt, key: Value) -> PyResult<Value> {
-        let memo = if let Some(memo) = self.memo.get() {
+    fn memoize(&mut self, rt: &mut Rt, key: Value) -> PyResult<Value> {
+        let memo = if let Some(memo) = self.memo {
             memo
         } else {
             let memo = Gc::<dict::Dict>::downcast(dict::new(rt)?).expect("new dict");
-            self.memo.set(Some(memo));
+            self.memo = Some(memo);
             memo
         };
         if let Some(existing) = dict::lookup(rt, memo, key)? {
@@ -867,22 +1132,19 @@ fn scanner_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
     if index < 0 {
         return Err(rt.raise(Exc::ValueError, "idx cannot be negative"));
     }
-    let (value, next) = scan_at(rt, this, text, string_object, index as usize, false)?;
+    let (value, next) = scan_at(rt, this, text, string_object, index as usize)?;
     let next = int::from_i64(rt, next as i64)?;
     tuple::from_slice(rt, &[value, next])
 }
 
 /// One `scan_once(text, index)` of the scanner `this`: the term at `index` of `string_object`
-/// (the string `text`) and the index after it. With `whole`, the term is the whole document
-/// (`decode`), so mapping its whitespace up front pays; a `scan_once` call may read one
-/// small term of a long string.
+/// (the string `text`) and the index after it.
 fn scan_at(
     rt: &mut Rt,
     this: Value,
     text: Value,
     string_object: Gc<string::Str>,
     index: usize,
-    whole: bool,
 ) -> PyResult<(Value, usize)> {
     let keys = if let Some(keys) = Gc::<list::List>::downcast(field(rt, this, KEYS)) {
         keys
@@ -914,14 +1176,10 @@ fn scan_at(
         stack,
         keys,
     };
+    let ascii = string::is_ascii(string_object);
     let result = match string::narrow_units(&string_object) {
-        Some(bytes) if whole => with_blanks(bytes, |blanks| {
-            scan_units(rt, Narrow(bytes, blanks), string_object, text, config, index)
-        }),
-        Some(bytes) => {
-            scan_units(rt, Narrow(bytes, Blanks::default()), string_object, text, config, index)
-        }
-        None => scan_units(rt, Wide(string_object), string_object, text, config, index),
+        Some(bytes) => scan_units(rt, Narrow(bytes), string_object, ascii, text, config, index),
+        None => scan_units(rt, Wide(string_object), string_object, false, text, config, index),
     };
     // An error leaves the members read so far behind.
     list::truncate(stack, 0);
@@ -936,19 +1194,25 @@ fn scan_units<'a, U: Units<'a>>(
     rt: &mut Rt,
     units: U,
     object: Gc<string::Str>,
+    ascii: bool,
     text: Value,
     config: Config,
     index: usize,
 ) -> PyResult<(Value, usize)> {
-    let scan = Scan {
+    let mut scan = Scan {
         units,
+        index,
         object,
+        ascii,
         text,
         config,
-        memo: Cell::new(None),
+        depth: 0,
+        callback_ran: false,
+        memo: None,
         marker: core::marker::PhantomData,
     };
-    scan.scan_once(rt, index)
+    let value = scan.scan_once(rt)?;
+    Ok((value, scan.index))
 }
 
 /// The native scanner of `decoder` when its `decode` needs no call back into Python: its
@@ -990,7 +1254,7 @@ fn expecting_value(rt: &mut Rt, text: Value, stop: Value) -> PyResult<Value> {
 /// whitespace.
 fn skip_whitespace(text: Gc<string::Str>, index: usize) -> usize {
     match string::narrow_units(&text) {
-        Some(bytes) => Narrow(bytes, Blanks::default()).skip_whitespace(index),
+        Some(bytes) => Narrow(bytes).skip_whitespace(index),
         None => Wide(text).skip_whitespace(index),
     }
 }
@@ -1060,7 +1324,7 @@ fn decode_document(
     string_object: Gc<string::Str>,
 ) -> PyResult<Value> {
     let start = skip_whitespace(string_object, 0);
-    let (value, next) = match scan_at(rt, scanner, text, string_object, start, true) {
+    let (value, next) = match scan_at(rt, scanner, text, string_object, start) {
         Ok(found) => found,
         Err(_) if !super::traced_decode() && rt.pending_matches(Exc::StopIteration) => {
             let stop = rt.take_exception();

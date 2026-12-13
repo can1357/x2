@@ -289,6 +289,13 @@ fn search_side<const RIGHT: bool>(rt: &Rt, items: &[Value], item: Value) -> Opti
         {
             return Some(index);
         }
+        // An immediate int (47 bits) converts losslessly to f64, so mixed int/float tables
+        // stay on the scalar path without declining to the generic rich-comparison loop.
+        if item.is_int()
+            && let Some(index) = float::bisect_numbers(items, item.as_int() as f64, RIGHT)
+        {
+            return Some(index);
+        }
         return float::bisect_by(items, |element| {
             (element.is_int() || element.is_bigint()).then(|| {
                 if RIGHT {
