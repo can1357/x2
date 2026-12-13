@@ -1555,6 +1555,19 @@ def wide_float_peer(n):
         total += x - 9007199254740992.0
     return total
 
+def wide_float_to_int(n):
+    base = 1 << 53
+    total = 0
+    for i in range(n):
+        if i == 64:
+            base = 1 << 64
+        exact = base + (i & 3)
+        x = float(exact)
+        rounded = int(x)
+        total += (rounded - exact) + (rounded == exact) + int(i + 0.5)
+        assert math.trunc(x) == rounded
+    return total
+
 def wide_truth(n):
     hits = 0
     for i in range(n):
@@ -3365,6 +3378,9 @@ fn python_wide_arithmetic_truth_and_value_equality() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("wide_float_peer", 100, Value::from_f64(4950.0));
     assert_lowered("mixed float arithmetic", &traces, &["i64.flt"]);
+    // Offsets 0..3 at 2**53 round to 0,0,2,4, then all to 0 at 2**64.
+    let traces = fixture.traces("wide_float_to_int", 128, int(8080));
+    assert_lowered("wide and immediate float conversions", &traces, &["flt.int"]);
     let traces = fixture.traces("wide_truth", 100, int(99));
     assert!(
         traces.iter().any(|text| text.contains("MULOV")
@@ -3383,6 +3399,7 @@ fn python_wide_arithmetic_truth_and_value_equality() {
 
     let mut compiled = Fixture::start(true);
     assert_eq!(compiled.call("wide_float_peer", 100), Value::from_f64(4950.0));
+    assert_eq!(compiled.call("wide_float_to_int", 128), int(8080));
     assert_eq!(compiled.call("wide_truth", 100), int(99));
     assert_eq!(compiled.call("wide_edges", 150), int(150));
     assert_eq!(compiled.call("string_value_eq", 101), int(102));

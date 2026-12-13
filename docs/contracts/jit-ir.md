@@ -402,7 +402,8 @@ ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UG
 
 `op2 = src | dst << 5` with IR type numbers. Allowed pairs: `int→flt` (exact), `bool→int`,
 `flt→int` (GUARD mandatory: fails unless the value is integral and in the int range; the
-recorder truncates first with `FPMATH trunc` when Python truncates), `int→i64` (payload,
+recorder truncates first with `FPMATH trunc` when Python truncates; a rounded result already
+outside the immediate range at record time takes the boxed helper path), `int→i64` (payload,
 `x >> 17`), `i64→int` (guard fails outside the int range; unguarded when proven in range),
 `i64→flt`, `u8/u16/u32→i64` (zero-extend), `i32→i64` (sign-extend), `i64→i32/u32/u16/u8`
 (truncate), `val→i64` (reinterpret the boxed bits unchanged; not a numeric conversion),

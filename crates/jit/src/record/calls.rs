@@ -3671,14 +3671,14 @@ fn new_builtin(
     let callee_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, callee_ref, callee)?;
     let count = args.len();
-    let sequence = matches!(rec.value(args.start).kind(), Kind::List | Kind::Tuple);
+    let first = rec.value(args.start);
+    let sequence = matches!(first.kind(), Kind::List | Kind::Tuple);
     let mut refs = [IrRef::NONE; 2];
     for (index, slot) in args.enumerate() {
         refs[index] = rec.get(slot)?;
     }
-    // `int(x)` of an int or float: the int itself, or the float truncated, converted under
-    // a guard that exits for NaN, infinities and values outside the int range (where the
-    // interpreter raises or makes a big int).
+    // A recorded big integer must keep its box: later operations may load its payload.
+    // Only specialize `int(float)` to a guarded immediate when the observed result fits.
     if count == 1 && callee == runtime(rec).ty(BuiltinType::Int).value(runtime(rec)) {
         match rec.ir().ty(refs[0]).base() {
             IrType::INT | IrType::BOOL | IrType::TRUE | IrType::FALSE => {
@@ -3686,10 +3686,8 @@ fn new_builtin(
                 rec.set(insn.a, int);
                 return Ok(());
             }
-            IrType::FLT => {
-                let whole = rec.emit(IrOp::FPMATH, IrType::FLT, refs[0].0, FPM_TRUNC)?;
-                let mode = conv_mode(IrType::FLT, IrType::INT);
-                let result = rec.emit(IrOp::CONV, IrType::INT.guarded(), whole.0, mode)?;
+            IrType::FLT if immediate_rounding(first, f64::trunc) => {
+                let result = rounded_int(rec, refs[0], FPM_TRUNC)?;
                 rec.set(insn.a, result);
                 return Ok(());
             }
@@ -4218,6 +4216,25 @@ const fn is_number(value: Value) -> bool {
     value.is_kind(Kind::Int) || value.is_kind(Kind::Float)
 }
 
+/// Whether the observed argument rounds to an immediate Python int. Check the rounded
+/// value: a fraction just outside either endpoint may still truncate into range.
+fn immediate_rounding(value: Value, round: impl FnOnce(f64) -> f64) -> bool {
+    value.is_int()
+        || (value.is_float()
+            && (Value::INT_MIN as f64..=Value::INT_MAX as f64).contains(&round(value.as_f64())))
+}
+
+/// Guard the same range on subsequent executions, including rejection of NaN and infinity.
+fn rounded_int(rec: &mut Recorder, x: IrRef, operation: u16) -> RecResult<IrRef> {
+    let rounded = rec.emit(IrOp::FPMATH, IrType::FLT, x.0, operation)?;
+    rec.emit(
+        IrOp::CONV,
+        IrType::INT.guarded(),
+        rounded.0,
+        conv_mode(IrType::FLT, IrType::INT),
+    )
+}
+
 /// True for an exact `set` or `frozenset`, whose element count is a field.
 fn exact_set(rt: &Rt, value: Value) -> bool {
     rt.is_exact(value, BuiltinType::Set) || rt.is_exact(value, BuiltinType::FrozenSet)
@@ -4243,7 +4260,10 @@ fn accepts(rec: &Recorder, leaf: Leaf, args: &[Value], slots: Range<usize>) -> b
         (Leaf::Ord, [x]) => Gc::<Str>::exact(*x)
             .and_then(string::single_code_point)
             .is_some(),
-        (Leaf::Abs | Leaf::Fabs | Leaf::Floor | Leaf::Ceil | Leaf::Trunc, [x]) => is_number(*x),
+        (Leaf::Abs | Leaf::Fabs, [x]) => is_number(*x),
+        (Leaf::Floor, [x]) => immediate_rounding(*x, f64::floor),
+        (Leaf::Ceil, [x]) => immediate_rounding(*x, f64::ceil),
+        (Leaf::Trunc, [x]) => immediate_rounding(*x, f64::trunc),
         (Leaf::Min | Leaf::Max, [first, _, ..]) => {
             is_number(*first) && slots.skip(1).all(|slot| rec.value(slot).kind() == first.kind())
         }
@@ -4798,13 +4818,7 @@ fn emit_leaf(
                 Leaf::Trunc => FPM_TRUNC,
                 _ => FPM_FLOOR,
             };
-            let rounded = rec.emit(IrOp::FPMATH, IrType::FLT, x.0, operation)?;
-            rec.emit(
-                IrOp::CONV,
-                IrType::INT.guarded(),
-                rounded.0,
-                conv_mode(IrType::FLT, IrType::INT),
-            )
+            rounded_int(rec, x, operation)
         }
         Leaf::Range => {
             let mut parts = [IrRef::NONE_OPERAND; 3];
