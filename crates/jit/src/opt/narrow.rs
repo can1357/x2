@@ -226,10 +226,9 @@ pub(super) fn bound_counters(
         return Ok(Vec::new());
     }
     let mut counters = Vec::new();
-    for entry in loopmap {
+    for entry in crate::ir::snap::values(loopmap) {
         let last = entry.value();
-        if entry.is_frame()
-            || entry.is_store()
+        if entry.is_store()
             || last.is_const()
             || last >= invar
             || buf.ty(last).base() != IrType::INT
@@ -698,7 +697,7 @@ pub(super) fn bound_affine(
 pub(super) fn fixed_slot(buf: &IrBuf, loopmap: &[SnapEntry], r: IrRef) -> bool {
     r.is_const()
         || header_slot(buf, r).is_some_and(|slot| {
-            !loopmap.iter().any(|e| !e.is_frame() && !e.is_store() && e.slot() == slot)
+            !crate::ir::snap::values(loopmap).any(|e| !e.is_store() && e.slot() == slot)
         })
 }
 
@@ -1390,10 +1389,8 @@ fn live_mask(buf: &IrBuf, refs: &[IrRef]) -> Vec<bool> {
         }
     };
     for s in 0..buf.snaps().len() as u32 {
-        for entry in buf.snap_entries(s) {
-            if !entry.is_frame() {
-                mark(&mut live, entry.value());
-            }
+        for (_, entry) in crate::ir::snap::records(buf.snap_entries(s)) {
+            mark(&mut live, entry.value());
             if entry.is_store() {
                 mark(&mut live, entry.store_object());
             }
@@ -1429,7 +1426,13 @@ fn live_mask(buf: &IrBuf, refs: &[IrRef]) -> Vec<bool> {
 /// are allowed to stay low-32-only: exits restore such entries with `SnapEntry::I32`, which
 /// sign-extends the low 32 bits when boxing. When `low32_only[r]` is true, a round-trip
 /// `CONV i32.i64(CONV i64.i32(x))` (or `u32`) at `r` does not change any observable result.
-fn demanded_low32(buf: &IrBuf, refs: &[IrRef], live: &[bool], widths: &[Width]) -> Vec<bool> {
+fn demanded_low32(
+    buf: &IrBuf,
+    refs: &[IrRef],
+    live: &[bool],
+    widths: &[Width],
+    loop_ref: Option<IrRef>,
+) -> Vec<bool> {
     let n = usize::from(buf.nins().0.saturating_sub(crate::ir::REF_BIAS));
     let mut low32_only = vec![true; n];
     let mark_full = |low32: &mut [bool], r: IrRef| -> bool {
@@ -1452,7 +1455,11 @@ fn demanded_low32(buf: &IrBuf, refs: &[IrRef], live: &[bool], widths: &[Width]) 
     for s in 0..nsnaps {
         let snap = buf.snaps()[s];
         let next_ins = buf.snaps().get(s + 1).map_or(buf.nins(), |sn| sn.ins);
-        let can_exit = snap.flags != 0
+        // A non-loop trace exits or links through its tail even with no guard
+        // in the last interval (as in asm::snap::ExitIndex).
+        let tail = loop_ref.is_none() && s + 1 == nsnaps;
+        let can_exit = tail
+            || snap.flags != 0
             || (snap.ins.0..next_ins.0).any(|raw| {
                 let i = buf.ins(IrRef(raw));
                 i.t.is_guard()
@@ -1464,14 +1471,12 @@ fn demanded_low32(buf: &IrBuf, refs: &[IrRef], live: &[bool], widths: &[Width]) 
         if !can_exit {
             continue;
         }
-        for entry in buf.snap_entries(s as u32) {
-            if entry.is_frame() {
-                continue;
-            }
+        for entry in buf.snap_values(s as u32) {
             let v = entry.value();
             // Plain `i64` snapshot entries already proven `Width::I32` can be tagged
             // `SnapEntry::I32` on exit instead of forcing bits 32..63 inside the loop.
-            if entry.flags() != 0 || !i32_snap_ok(v) {
+            // A linked tail stores the raw ref directly, without the exit's I32 boxing.
+            if tail || entry.flags() != 0 || !i32_snap_ok(v) {
                 mark_full(&mut low32_only, v);
             }
         }
@@ -1637,7 +1642,7 @@ fn narrow_conv_guards(
     }
     let final_widths = self::widths(buf, refs, phis);
     let live = live_mask(buf, refs);
-    let low32_only = demanded_low32(buf, refs, &live, &final_widths);
+    let low32_only = demanded_low32(buf, refs, &live, &final_widths, loop_ref);
     let mut to_elide: Vec<(IrRef, IrRef)> = Vec::new();
     for &r in refs {
         if !live[usize::from(r.ins_number())] {
@@ -1677,8 +1682,8 @@ fn narrow_conv_guards(
     // `Width::I32`) with `x` (whose upper 32 bits may be unspecified) preserves `SnapEntry::I32`.
     if !to_elide.is_empty() {
         for s in 0..buf.snaps().len() as u32 {
-            for idx in 0..buf.snap_entries(s).len() {
-                let entry = buf.snap_entries(s)[idx];
+            let mut cursor = crate::ir::snap::Cursor::default();
+            while let Some((idx, &entry)) = cursor.next(buf.snap_entries(s)) {
                 if entry.flags() != 0 {
                     continue;
                 }
@@ -1689,8 +1694,7 @@ fn narrow_conv_guards(
                     && low32_only[usize::from(v.ins_number())]
                     && width_of(buf, &final_widths, v).is_i32()
                 {
-                    buf.snap_entries_mut(s)[idx] =
-                        crate::ir::SnapEntry(entry.0 | ((crate::ir::SnapEntry::I32 as u64) << 16));
+                    buf.snap_entries_mut(s)[idx] = entry.with_flags(SnapEntry::I32);
                 }
             }
         }
@@ -1782,10 +1786,7 @@ fn only_conv_to_i64_uses(
                 }) || (0..buf.snaps().len() as u32).any(|n| {
                     let snap_ins = buf.snaps()[n as usize].ins;
                     snap_ins > bound
-                        && buf
-                            .snap_entries(n)
-                            .iter()
-                            .any(|e| !e.is_frame() && e.value() == r)
+                        && buf.snap_values(n).any(|e| e.value() == r)
                 });
                 if past_bound {
                     return None;
@@ -1817,7 +1818,7 @@ fn elide_snapshot_only_int_phis(
                 .any(|&r| r > lp && matches!(buf.op(r), IrOp::FSTORE | IrOp::ISTORE | IrOp::ASTORE))
         })
         || (0..buf.snaps().len() as u32)
-            .any(|n| buf.snap_entries(n).iter().any(|e| e.is_store()));
+            .any(|n| buf.snap_values(n).any(|e| e.is_store()));
     if has_deferred_or_callg {
         return 0;
     }
@@ -1840,10 +1841,7 @@ fn elide_snapshot_only_int_phis(
         {
             let valid_snaps = (0..buf.snaps().len() as u32).all(|n| {
                 let snap_ins = buf.snaps()[n as usize].ins;
-                buf.snap_entries(n).iter().all(|e| {
-                    if e.is_frame() {
-                        return true;
-                    }
+                buf.snap_values(n).all(|e| {
                     if e.value() == left {
                         raw_left < snap_ins && snap_ins <= raw_right
                     } else if e.value() == right {
@@ -1867,10 +1865,7 @@ fn elide_snapshot_only_int_phis(
                     }
                 }
                 for n in 0..buf.snaps().len() as u32 {
-                    for entry in buf.snap_entries_mut(n) {
-                        if entry.is_frame() {
-                            continue;
-                        }
+                    for entry in buf.snap_values_mut(n) {
                         if entry.value() == left {
                             *entry = entry.with_value(raw_left);
                         } else if entry.value() == right {
@@ -1948,9 +1943,8 @@ fn elide_snapshot_only_int_phis(
                     let x = mi.ref1();
                     let snaps_ok = (0..buf.snaps().len() as u32).all(|n| {
                         let snap_ins = buf.snaps()[n as usize].ins;
-                        buf.snap_entries(n)
-                            .iter()
-                            .all(|e| e.is_frame() || e.value() != right || x < snap_ins)
+                        buf.snap_values(n)
+                            .all(|e| e.value() != right || x < snap_ins)
                     });
                     snaps_ok.then_some(x)
                 } else {
@@ -1987,8 +1981,8 @@ fn elide_snapshot_only_int_phis(
                 slot.t = slot.t.with(IrType::PHI);
             }
             for n in 0..buf.snaps().len() as u32 {
-                for entry in buf.snap_entries_mut(n) {
-                    if !entry.is_frame() && entry.value() == right {
+                for entry in buf.snap_values_mut(n) {
+                    if entry.value() == right {
                         *entry = entry.with_value(x);
                     }
                 }
@@ -2088,7 +2082,7 @@ fn widen_counted_int_phis(
             .iter()
             .any(|&r| r > lp && matches!(buf.op(r), IrOp::FSTORE | IrOp::ISTORE | IrOp::ASTORE))
         || (0..buf.snaps().len() as u32)
-            .any(|n| buf.snap_entries(n).iter().any(|e| e.is_store()));
+            .any(|n| buf.snap_values(n).any(|e| e.is_store()));
     if has_deferred_or_callg {
         return 0;
     }
@@ -2216,10 +2210,7 @@ fn widen_counted_int_phis(
                         reads && (vi.op() == IrOp::PHI || v > right)
                     }) || (0..buf.snaps().len() as u32).any(|n| {
                         buf.snaps()[n as usize].ins > right
-                            && buf
-                                .snap_entries(n)
-                                .iter()
-                                .any(|e| !e.is_frame() && e.value() == r)
+                            && buf.snap_values(n).any(|e| e.value() == r)
                     });
                     if past {
                         ok = false;
@@ -2258,10 +2249,7 @@ fn widen_counted_int_phis(
         let bad_snap = (0..buf.snaps().len() as u32).any(|n| {
             let snap_ins = buf.snaps()[n as usize].ins;
             snap_ins > right
-                && buf
-                    .snap_entries(n)
-                    .iter()
-                    .any(|e| !e.is_frame() && e.value() == left)
+                && buf.snap_values(n).any(|e| e.value() == left)
         });
         if bad_snap {
             continue;
@@ -2360,8 +2348,8 @@ fn widen_counted_int_phis(
             if buf.snaps()[n as usize].ins < lp {
                 continue;
             }
-            for entry in buf.snap_entries_mut(n) {
-                if !entry.is_frame() && entry.value() == left {
+            for entry in buf.snap_values_mut(n) {
+                if entry.value() == left {
                     *entry = entry.with_value(init_i64);
                 }
             }
@@ -2439,7 +2427,7 @@ fn narrow_int_cmp_and_body_snaps(
             .iter()
             .any(|&r| r > lp && matches!(buf.op(r), IrOp::FSTORE | IrOp::ISTORE | IrOp::ASTORE))
         || (0..buf.snaps().len() as u32)
-            .any(|n| buf.snap_entries(n).iter().any(|e| e.is_store()));
+            .any(|n| buf.snap_values(n).any(|e| e.is_store()));
     if has_deferred_or_callg {
         return count;
     }
@@ -2508,8 +2496,8 @@ fn narrow_int_cmp_and_body_snaps(
         if snap_ins <= lp {
             continue;
         }
-        for idx in 0..buf.snap_entries(n).len() {
-            let entry = buf.snap_entries(n)[idx];
+        let mut cursor = crate::ir::snap::Cursor::default();
+        while let Some((idx, &entry)) = cursor.next(buf.snap_entries(n)) {
             if entry.flags() != 0 {
                 continue;
             }
@@ -2840,10 +2828,7 @@ fn replace_uses(buf: &mut IrBuf, old: IrRef, new: IrRef) {
         if snap.ins <= old {
             continue;
         }
-        for entry in buf.snap_entries_mut(n) {
-            if entry.is_frame() {
-                continue;
-            }
+        for entry in buf.snap_values_mut(n) {
             if entry.value() == old {
                 *entry = entry.with_value(new);
             }
@@ -3473,7 +3458,7 @@ snap 2 ins 0018 pc 8 top 6 depth 0 flags 0 count 0 mcofs 0 [ 1:0016 2:0017 4:001
             (ins.op() == IrOp::PHI && ins.t.base() == IrType::I64).then(|| ins.ref2())
         }).expect("widened index");
         let snap = narrowed.snapshot_at(narrowed.chain(IrOp::LT)).unwrap();
-        let mid = narrowed.snap_entries(snap).iter().find(|e| e.slot() == 5).unwrap().value();
+        let mid = narrowed.snap_values(snap).find(|e| e.slot() == 5).unwrap().value();
         assert_eq!(mid, narrowed.ins(back).ref1());
         assert!(!narrowed.ty(mid).is_phi());
         for values in [[9, 1, 7, 5], [12, 0, 191, -13]] {
@@ -3483,6 +3468,27 @@ snap 2 ins 0018 pc 8 top 6 depth 0 flags 0 count 0 mcofs 0 [ 1:0016 2:0017 4:001
         let (pc, slots, iterations) = exit_of(&narrowed, &[10, 1, 0, 1 << 43]);
         assert_eq!((pc, iterations), (4, 0));
         assert_eq!(slots.iter().find(|s| s.slot == 2).unwrap().bits, Value::int(2).unwrap().to_bits());
+    }
+
+    #[test]
+    fn unguarded_tail_restores_zero_extended_integers() {
+        let mut buf = parsed("trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 i64 CONV 0002 int.i64
+0004 u32 CONV 0003 i64.u32
+0005 i64 CONV 0004 u32.i64
+snap 1 ins 0006 pc 1 top 1 depth 0 flags 0 count 0 mcofs 0 [ 0:0005 ]
+");
+        narrow(&mut buf);
+        verify(&buf, None).expect("narrowed verifies");
+        let (_, slots, _) = exit_of(&buf, &[-1]);
+        assert_eq!(slots[0].bits, Value::int(i64::from(u32::MAX)).unwrap().to_bits());
     }
 
     #[test]

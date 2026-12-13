@@ -35,11 +35,10 @@ fn intern(out: &mut IrBuf, input: &IrBuf, r: IrRef) -> IrRef {
 /// Pushes snapshot `n` of `input` into `out` with its value refs mapped.
 fn push_snapshot(out: &mut IrBuf, input: &IrBuf, n: usize, map: &HashMap<u16, u16>) {
     let snap = input.snaps()[n];
-    let entries: Vec<SnapEntry> = input
-        .snap_entries(n as u32)
-        .iter()
-        .map(|entry| entry.with_value(IrRef(map[&entry.value().0])))
-        .collect();
+    let mut entries = input.snap_entries(n as u32).to_vec();
+    for entry in crate::ir::snap::records_mut(&mut entries) {
+        *entry = entry.with_value(IrRef(map[&entry.value().0]));
+    }
     out.snapshot(snap.pc, snap.topslot, snap.depth, snap.flags, &entries)
         .expect("room for snapshots");
 }

@@ -6680,7 +6680,7 @@ fn js_field_private(
                 || (info.op2 == Operand::Ref && dropped.contains(&i.ref2()))
         })
         && !(0..ir.snaps().len() as u32).any(|n| {
-            ir.snap_entries(n).iter().any(|entry| dropped.contains(&entry.value()))
+            ir.snap_values(n).any(|entry| dropped.contains(&entry.value()))
         })
 }
 

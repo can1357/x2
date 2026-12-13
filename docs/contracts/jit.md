@@ -534,7 +534,8 @@ constant beyond the immediates gets no block. A seeded step-C head's unsink call
 the wide generator image slots (an immediate, or a big int written into the image above its
 top, which the head raises next with nothing allocating in between); the head writes the other
 slots. A `Stop` link stores a wide int of its last snapshot as an immediate after the same range
-check and leaves through that snapshot otherwise (`store_link_values`/`store_link_slots`). Every
+check and leaves through that snapshot otherwise (`store_link_values`/`store_link_slots`).
+The link consumes full-width values, even when the last snapshot covers no guard. Every
 range check of a link runs before its first store: the stores reload spilled values into
 registers whose value is already in its slot, so an exit taken between two stores would read
 another value's word from the register the snapshot names. So do

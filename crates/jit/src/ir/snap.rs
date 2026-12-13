@@ -205,6 +205,45 @@ impl SnapEntry {
     }
 }
 
+/// A word offset into a snapshot map. Does not borrow the map between steps, so
+/// a pass can inspect the IR and then replace the entry it just visited.
+#[derive(Default)]
+pub(crate) struct Cursor(usize);
+
+impl Cursor {
+    /// The next record's word offset and first word. A frame's second word is
+    /// opaque data even when its resume pc looks like a ref or another marker.
+    pub(crate) fn next<'a>(&mut self, map: &'a [SnapEntry]) -> Option<(usize, &'a SnapEntry)> {
+        let index = self.0;
+        let entry = map.get(index)?;
+        self.0 += if entry.is_frame() { 2 } else { 1 };
+        Some((index, entry))
+    }
+}
+
+/// Snapshot records with their word offsets, including markers but not their data words.
+pub fn records(map: &[SnapEntry]) -> impl Iterator<Item = (usize, &SnapEntry)> {
+    let mut cursor = Cursor::default();
+    core::iter::from_fn(move || cursor.next(map))
+}
+
+/// Mutable record heads, including frame and generator markers.
+pub fn records_mut(map: &mut [SnapEntry]) -> impl Iterator<Item = &mut SnapEntry> {
+    let mut words = map.iter_mut();
+    core::iter::from_fn(move || {
+        let entry = words.next()?;
+        if entry.is_frame() {
+            words.next();
+        }
+        Some(entry)
+    })
+}
+
+/// Value and deferred-store entries, skipping markers and their data words.
+pub(crate) fn values(map: &[SnapEntry]) -> impl Iterator<Item = &SnapEntry> {
+    records(map).filter_map(|(_, entry)| (!entry.is_frame()).then_some(entry))
+}
+
 /// Where a deferred store writes into its object (jit-ir.md §5.10).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum StoreTarget {

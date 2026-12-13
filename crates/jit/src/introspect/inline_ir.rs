@@ -289,11 +289,9 @@ fn validate(ir: &IrBuf, original: &IrBuf, old: &crate::trace::Trace, link: Link)
 }
 
 fn markers(entries: &[crate::ir::SnapEntry]) -> impl Iterator<Item = (crate::ir::SnapEntry, crate::ir::SnapEntry)> + '_ {
-    let mut entries = entries.iter().copied();
-    core::iter::from_fn(move || {
-        let marker = entries.find(|entry| entry.is_frame())?;
-        Some((marker, entries.next()?))
-    })
+    crate::ir::snap::records(entries)
+        .filter(|(_, marker)| marker.is_frame())
+        .filter_map(|(index, marker)| Some((*marker, *entries.get(index + 1)?)))
 }
 
 /// Python natives exported by this module.

@@ -570,8 +570,8 @@ fn assert_sunk_closed(buf: &IrBuf) {
         }
     }
     for n in 0..buf.snaps().len() as u32 {
-        for entry in buf.snap_entries(n) {
-            if !entry.is_frame() && entry.is_sink() {
+        for entry in buf.snap_values(n) {
+            if entry.is_sink() {
                 assert!(
                     sunk(entry.value()),
                     "snapshot {n}: SINK entry without a sunk allocation"

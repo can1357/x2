@@ -89,9 +89,7 @@ pub(crate) fn collect(ir: &IrBuf, exits: &[ExitSnapshot], fixed: usize) -> Box<[
                 usize::from(slot) < below && !exit.entries.iter().any(|e| e.slot == u32::from(slot))
             }));
         }
-        let mut entries = ir.snap_entries(number as u32).iter();
-        while let Some(entry) = entries.next() {
-            if entry.is_frame() { entries.next(); continue; }
+        for entry in ir.snap_values(number as u32) {
             if !entry.is_norestore() && !entry.is_store() && !entry.is_sink()
                 && entry.slot() >= first.base_slot && ir.ty(entry.value()).base() == IrType::OBJ
                 && let Ok(slot) = u16::try_from(entry.slot())

@@ -657,14 +657,7 @@ impl IrBuf {
             let index = usize::from(snap.ins.0.saturating_sub(REF_BIAS)).min(map.len());
             snap.ins = IrRef(after[index]);
         }
-        let mut data = false;
-        for entry in &mut self.snapmap {
-            if data {
-                // The `FrameData` word of the marker before it.
-                data = false;
-                continue;
-            }
-            data = entry.is_frame();
+        for entry in crate::ir::snap::records_mut(&mut self.snapmap) {
             let mut word = entry.with_value(remap(entry.value()));
             if entry.is_store() {
                 word = SnapEntry(
@@ -1020,6 +1013,16 @@ impl IrBuf {
     /// Snapshot `n`, mutably (exit counters, `mcofs`).
     pub fn snap_mut(&mut self, n: u32) -> Option<&mut SnapShot> {
         self.snaps.get_mut(n as usize)
+    }
+
+    /// Value and deferred-store entries of snapshot `n`, excluding frame records.
+    pub(crate) fn snap_values(&self, n: u32) -> impl Iterator<Item = &SnapEntry> {
+        crate::ir::snap::values(self.snap_entries(n))
+    }
+
+    /// Mutable value and deferred-store entries of snapshot `n`, excluding frame records.
+    pub(crate) fn snap_values_mut(&mut self, n: u32) -> impl Iterator<Item = &mut SnapEntry> {
+        crate::ir::snap::records_mut(self.snap_entries_mut(n)).filter(|entry| !entry.is_frame())
     }
 
     /// The map words of snapshot `n`.

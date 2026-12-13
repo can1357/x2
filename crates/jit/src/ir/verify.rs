@@ -246,20 +246,14 @@ fn frame_slots(entries: &[SnapEntry]) -> (Option<u32>, Vec<SnapEntry>) {
     let mut base: Option<u32> = None;
     let mut values = Vec::new();
     let mut image = false;
-    let mut index = 0;
-    while let Some(entry) = entries.get(index) {
+    for (_, entry) in crate::ir::snap::records(entries) {
         if entry.is_gen() {
             image = true;
-            index += 2;
         } else if entry.is_frame() {
             image = false;
             base = Some(base.map_or_else(|| entry.slot(), |b| b.min(entry.slot())));
-            index += 2;
-        } else {
-            if !entry.is_store() && !image {
-                values.push(*entry);
-            }
-            index += 1;
+        } else if !entry.is_store() && !image {
+            values.push(*entry);
         }
     }
     (base, values)
@@ -390,20 +384,18 @@ impl Checker<'_> {
         let mut set_field = false;
         for (n, snap) in buf.snaps().iter().enumerate() {
             let entries = buf.snap_entries(n as u32);
-            set_field |= entries.iter().any(|entry| {
+            set_field |= crate::ir::snap::values(entries).any(|entry| {
                 entry.is_store()
                     && matches!(entry.store_target(), crate::ir::StoreTarget::Field(id)
                         if Field::from_u16(id).is_some_and(|f| f.name().starts_with("set.")))
             });
-            if entries
-                .iter()
-                .any(|entry| entry.is_store() && !image(entry))
+            if crate::ir::snap::values(entries).any(|entry| entry.is_store() && !image(entry))
             {
                 ensure(!crate::ir::sunk::exit_allocates(buf, entries), || {
                     format!("snap {n}: deferred stores with an exit that allocates")
                 })?;
             }
-            for entry in entries.iter().filter(|entry| entry.is_store()) {
+            for entry in crate::ir::snap::values(entries).filter(|entry| entry.is_store()) {
                 if location(entry).is_none() && self.image_made_later(*entry, snap.ins) {
                     // Pending only until that store (an inheriting side trace's snapshot 0).
                     continue;
@@ -1165,9 +1157,8 @@ impl Checker<'_> {
                 // first (jit-ir.md §2.1).
                 let wide = self
                     .buf
-                    .snap_entries(n)
-                    .iter()
-                    .any(|entry| !entry.is_frame() && self.ty(entry.value().0) == IrType::I64);
+                    .snap_values(n)
+                    .any(|entry| self.ty(entry.value().0) == IrType::I64);
                 ensure(!wide, || "CALLG snapshot holds an i64".to_owned())?;
                 // Inside inlined frames the step carries the distance to its recorded end.
                 let framed = self.buf.snap_entries(n).iter().any(|entry| entry.is_frame());
@@ -1175,11 +1166,7 @@ impl Checker<'_> {
                     "CALLG distance does not match its snapshot's frames".to_owned()
                 })?;
                 // The step reads interpreter memory: no store may still be deferred.
-                let deferred = self
-                    .buf
-                    .snap_entries(n)
-                    .iter()
-                    .any(|entry| entry.is_store());
+                let deferred = self.buf.snap_values(n).any(|entry| entry.is_store());
                 ensure(!deferred, || {
                     "CALLG snapshot holds a deferred store".to_owned()
                 })
@@ -1510,9 +1497,8 @@ impl Checker<'_> {
         // generator markers, where entries are value-stack slots again.
         let mut above = false;
         let running = snap.flags & crate::ir::snap::SNAP_GEN_RUNNING != 0;
-        let mut index = 0;
         let mut stores: Vec<(IrRef, u32)> = Vec::new();
-        while let Some(entry) = entries.get(index) {
+        for (index, entry) in crate::ir::snap::records(entries) {
             let value = entry.value();
             if entry.is_store() {
                 // Deferred stores come first (jit-ir.md §5.10), once per location.
@@ -1528,7 +1514,6 @@ impl Checker<'_> {
                 })?;
                 stores.push(place);
                 self.check_deferred_store(*entry, snap.ins)?;
-                index += 1;
                 continue;
             }
             if entry.is_frame() {
@@ -1567,14 +1552,12 @@ impl Checker<'_> {
                     ensure(self.buf.op(value) == IrOp::KOBJ && (self.ty(value.0) == IrType::FUNC || dynamic),
                         || "frame marker needs a function or a fresh function's code and header slot".to_owned())?;
                 }
-                index += 2;
                 continue;
             }
             // Entries after a generator marker are image slots, which `topslot` does not bound
             // (up to a running snapshot's first function frame marker).
             let topslot = (!in_gen || above).then_some(snap.topslot);
             self.check_snap_value(*entry, snap.ins, topslot)?;
-            index += 1;
         }
         if running {
             // Function frames above the innermost body are optional: without them the exit

@@ -47,9 +47,9 @@ pub fn snapshot_only(buf: &IrBuf) -> Vec<(IrRef, IrRef)> {
     let mut out: Vec<(IrRef, IrRef)> = Vec::new();
     for n in 0..buf.snaps().len() {
         let snap = buf.snaps()[n];
-        for entry in buf.snap_entries(n as u32) {
+        for entry in buf.snap_values(n as u32) {
             let r = entry.value();
-            if r.is_const() || r.0 < REF_BIAS || r >= buf.nins() || entry.is_frame() {
+            if r.is_const() || r.0 < REF_BIAS || r >= buf.nins() {
                 continue;
             }
             let until = last[usize::from(r.0 - REF_BIAS)];

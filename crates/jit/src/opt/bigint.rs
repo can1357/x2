@@ -70,7 +70,7 @@ fn plan(buf: &IrBuf, adjust: IrRef, uses: &[Uses]) -> Option<Group> {
     // assigned. It is also the replay point if the speculative helper declines.
     let first = buf.snapshot_at(next(product))?;
     if buf.snaps()[first as usize].ins != next(product)
-        || buf.snap_entries(first).iter().any(|e| e.value() == product)
+        || buf.snap_values(first).any(|e| e.value() == product)
     {
         return None;
     }
@@ -194,7 +194,7 @@ fn plan_python(buf: &IrBuf, consumer: IrRef, uses: &[Uses]) -> Option<PyGroup> {
     let (prod, prod_args, kind) = matched?;
     let first = buf.snapshot_at(next(prod))?;
     if buf.snaps()[first as usize].ins != next(prod)
-        || buf.snap_entries(first).iter().any(|e| e.value() == prod)
+        || buf.snap_values(first).any(|e| e.value() == prod)
     {
         return None;
     }
@@ -264,13 +264,9 @@ fn collect_uses(buf: &IrBuf) -> Vec<Uses> {
         }
     }
     for n in 0..buf.snaps().len() as u32 {
-        let mut entries = buf.snap_entries(n).iter();
-        while let Some(e) = entries.next() {
+        for (_, e) in crate::ir::snap::records(buf.snap_entries(n)) {
             if let Some(i) = e.value().0.checked_sub(REF_BIAS) {
                 uses[usize::from(i)].last_snapshot = n;
-            }
-            if e.is_frame() {
-                let _ = entries.next();
             }
         }
     }

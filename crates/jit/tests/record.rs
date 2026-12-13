@@ -1261,7 +1261,7 @@ fn a_generator_body_is_recorded_into_its_consumer() {
     let traces = fixture.recorder().take_finished();
     let inlined = traces.iter().find(|trace| {
         let ir = &trace.ir;
-        (0..ir.snaps().len()).any(|n| ir.snap_entries(n as u32).iter().any(|e| e.is_gen()))
+        (0..ir.snaps().len()).any(|n| jit::ir::snap::records(ir.snap_entries(n as u32)).any(|(_, e)| e.is_gen()))
     });
     let inlined = inlined.unwrap_or_else(|| {
         panic!(
@@ -1547,10 +1547,7 @@ fn a_bound_generator_next_is_recorded_into_its_consumer() {
     let inlined = traces.iter().find(|trace| {
         let ir = &trace.ir;
         (0..ir.snaps().len()).any(|n| {
-            ir.snap_entries(n as u32)
-                .iter()
-                .copied()
-                .any(jit::ir::SnapEntry::is_gen)
+            jit::ir::snap::records(ir.snap_entries(n as u32)).any(|(_, entry)| entry.is_gen())
         })
     });
     let inlined = inlined.unwrap_or_else(|| {
@@ -1778,9 +1775,11 @@ fn fresh_positional_lambda_frames_sink_and_restore_the_current_activation() {
         let matched = traces.iter().any(|trace| {
             let ir = &trace.ir;
             trace.link == Link::Loop && (0..ir.snaps().len()).any(|n| {
-                ir.snap_entries(n as u32).windows(3).any(|words| {
-                    let (marker, header) = (words[0], words[2]);
-                    marker.is_frame() && ir.get(marker.value()).is_some_and(|ins| ins.op() == IrOp::KOBJ)
+                let entries = ir.snap_entries(n as u32);
+                jit::ir::snap::records(entries).any(|(index, marker)| {
+                    if !marker.is_frame() { return false; }
+                    let Some(header) = entries.get(index + 2) else { return false };
+                    ir.get(marker.value()).is_some_and(|ins| ins.op() == IrOp::KOBJ)
                         && ir.ty(marker.value()).base() == jit::ir::IrType::OBJ
                         && header.is_sink() && ir.op(header.value()) == IrOp::NEWFUNC
                         && marker.slot().checked_add_signed(abi::FUNC_SLOT as i32) == Some(header.slot())

@@ -248,12 +248,7 @@ pub fn sunk_object(buf: &IrBuf, alloc: IrRef, limit: IrRef) -> Option<SunkObject
 /// object to materialise or a wide int (`i64`) slot entry to box (frame and generator data
 /// words and deferred stores skipped).
 pub fn exit_allocates(buf: &IrBuf, entries: &[SnapEntry]) -> bool {
-    let mut index = 0;
-    while let Some(entry) = entries.get(index) {
-        if entry.is_frame() {
-            index += 2;
-            continue;
-        }
+    for entry in crate::ir::snap::values(entries) {
         // A deferred store writes its value raw or as stored (never boxed wide: §5.10); one of
         // a sunk value (a generator image store, §11.4) materialises it.
         if entry.is_sink()
@@ -261,7 +256,6 @@ pub fn exit_allocates(buf: &IrBuf, entries: &[SnapEntry]) -> bool {
         {
             return true;
         }
-        index += 1;
     }
     false
 }
@@ -324,19 +318,11 @@ pub fn sunk_objects(buf: &IrBuf, snapno: u32) -> Vec<SunkObject> {
         return Vec::new();
     };
     let mut out: Vec<SunkObject> = Vec::new();
-    let entries = buf.snap_entries(snapno);
     let mut queue = std::collections::VecDeque::new();
-    let mut index = 0;
-    while let Some(entry) = entries.get(index) {
-        // A frame or generator marker's second word is its `FrameData`, not an entry.
-        if entry.is_frame() {
-            index += 2;
-            continue;
-        }
+    for entry in buf.snap_values(snapno) {
         if entry.is_sink() {
             queue.push_back(entry.value());
         }
-        index += 1;
     }
     while let Some(alloc) = queue.pop_front() {
         if out.iter().any(|object| object.alloc == alloc) {

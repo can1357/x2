@@ -90,17 +90,15 @@ impl<B: Backend> Asm<'_, B> {
             return Ok(());
         }
         // Entries are read one at a time (each a copy): allocating values borrows `self`.
-        let mut index = 0;
-        while let Some(&entry) = self.ir.snap_entries(snapno).get(index) {
+        let mut cursor = crate::ir::snap::Cursor::default();
+        while let Some((_, &entry)) = cursor.next(self.ir.snap_entries(snapno)) {
             if entry.is_frame() {
                 // A generator marker's object is restored too (jit-ir.md §5.8).
                 if entry.is_gen() && !entry.value().is_const() {
                     self.snap_alloc1(entry.value())?;
                 }
-                index += 2;
                 continue;
             }
-            index += 1;
             if entry.is_store() {
                 // A deferred store (jit-ir.md §5.10): the exit writes the value into the object.
                 self.snap_alloc1(entry.store_object())?;
@@ -119,13 +117,7 @@ impl<B: Backend> Asm<'_, B> {
     /// included (their headers are [`Self::step_frames`]).
     pub fn snapshot_stores(&self, snapno: u32) -> Result<Vec<(u32, IrRef)>, AsmError> {
         let mut out = Vec::new();
-        let mut entries = self.ir.snap_entries(snapno).iter();
-        while let Some(entry) = entries.next() {
-            if entry.is_frame() {
-                // (The marker's data word.)
-                entries.next();
-                continue;
-            }
+        for entry in self.ir.snap_values(snapno) {
             if entry.is_sink() {
                 return Err(AsmError::BadIr(
                     "CALLG with a sunk allocation in its snapshot",
@@ -149,17 +141,14 @@ impl<B: Backend> Asm<'_, B> {
         let mut out: Option<StepFrames> = None;
         let mut kinds = Vec::new();
         let mut caller = (0_u32, self.input.code_addr);
-        let mut index = 0;
-        while let Some(entry) = entries.get(index) {
+        for (index, entry) in crate::ir::snap::records(entries) {
             if !entry.is_frame() {
-                index += 1;
                 continue;
             }
             if entry.is_gen() {
                 return Err(AsmError::BadIr("CALLG in an inlined generator body"));
             }
             let frame = frame_record(self.ir, *entry, entries.get(index + 1).copied())?;
-            index += 2;
             let code = frame
                 .function
                 .code()
@@ -218,8 +207,7 @@ impl<B: Backend> Asm<'_, B> {
     pub fn snapshot_frames(&self, snapno: u32) -> Result<(SlotValues, Vec<FrameRecord>), AsmError> {
         let entries = self.ir.snap_entries(snapno);
         let (mut values, mut frames) = (Vec::new(), Vec::new());
-        let mut index = 0;
-        while let Some(entry) = entries.get(index) {
+        for (index, entry) in crate::ir::snap::records(entries) {
             if entry.is_gen() {
                 return Err(AsmError::BadIr("link inside an inlined generator frame"));
             }
@@ -229,10 +217,8 @@ impl<B: Backend> Asm<'_, B> {
                     *entry,
                     entries.get(index + 1).copied(),
                 )?);
-                index += 2;
                 continue;
             }
-            index += 1;
             if entry.is_sink() {
                 return Err(AsmError::BadIr(
                     "link with a sunk allocation in its snapshot",
@@ -251,10 +237,8 @@ impl<B: Backend> Asm<'_, B> {
     /// Linked tails can emit without `snap_alloc`, but their final exit still needs
     /// locations for its values. Mark SLOADs before tail emission can evict them.
     pub(crate) fn mark_tail_snapshot(&mut self, snapno: u32) {
-        let count = self.ir.snap_entries(snapno).len();
-        let mut index = 0;
-        while index < count {
-            let entry = self.ir.snap_entries(snapno)[index];
+        let mut cursor = crate::ir::snap::Cursor::default();
+        while let Some((_, &entry)) = cursor.next(self.ir.snap_entries(snapno)) {
             let frame = entry.is_frame();
             let r = entry.value();
             if (!entry.is_norestore() || frame) && self.ir.op(r) == IrOp::SLOAD {
@@ -266,7 +250,6 @@ impl<B: Backend> Asm<'_, B> {
                     self.use_info_mut(object).flags |= UseInfo::SNAPSHOT;
                 }
             }
-            index += if frame { 2 } else { 1 };
         }
     }
 
@@ -599,8 +582,8 @@ fn generator_records(
     running: bool,
 ) -> Result<(Vec<GenRecord>, usize), AsmError> {
     let mut out: Vec<GenRecord> = Vec::new();
-    let mut index = 0;
-    while let Some(entry) = entries.get(index) {
+    let mut used = entries.len();
+    for (index, entry) in crate::ir::snap::records(entries) {
         if entry.is_gen() {
             let data = FrameData(entries.get(index + 1).map_or(0, |word| word.0));
             let (loc, ty) = location(ir, renames, snapno, entry.value())?;
@@ -614,13 +597,12 @@ fn generator_records(
                 flags: data.flags(),
                 running,
             });
-            index += 2;
             continue;
         }
         if running && entry.is_frame() {
+            used = index;
             break;
         }
-        index += 1;
         if entry.is_frame() || entry.is_sink() {
             return Err(AsmError::BadIr("generator image entry is no value"));
         }
@@ -644,7 +626,7 @@ fn generator_records(
     for (record, suspend) in out.iter_mut().zip(resumes.into_iter().chain([pc])) {
         record.suspend = suspend;
     }
-    Ok((out, index))
+    Ok((out, used))
 }
 
 /// The inlined frames a `CALLG` makes real before its step ([`Asm::step_frames`]).
@@ -799,9 +781,9 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
             exit.sunk
                 .push(sunk_record(ir, renames, snapno, object, &sunk_refs)?);
         }
-        let entries = ir.snap_entries(snapno);
-        let mut index = 0;
-        while let Some(entry) = entries.get(index) {
+        let mut entries = ir.snap_entries(snapno);
+        let mut cursor = crate::ir::snap::Cursor::default();
+        while let Some((index, entry)) = cursor.next(entries) {
             if entry.is_gen() && !taken {
                 break;
             }
@@ -816,16 +798,15 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
                 if !running {
                     break;
                 }
-                index += used;
+                entries = &entries[index + used..];
+                cursor = crate::ir::snap::Cursor::default();
                 continue;
             }
             if entry.is_frame() {
                 exit.frames
                     .push(frame_record(ir, *entry, entries.get(index + 1).copied())?);
-                index += 2;
                 continue;
             }
-            index += 1;
             if entry.is_norestore() || snap.is_sync() || !taken {
                 continue;
             }

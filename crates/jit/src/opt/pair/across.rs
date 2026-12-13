@@ -54,16 +54,11 @@ fn replayable(ins: IrIns) -> bool {
 
 /// Whether snapshot `n` restores one of `values` (sorted).
 fn names(buf: &IrBuf, n: u32, values: &[IrRef]) -> bool {
-    let mut entries = buf.snap_entries(n).iter();
-    while let Some(entry) = entries.next() {
+    for (_, entry) in crate::ir::snap::records(buf.snap_entries(n)) {
         if values.binary_search(&entry.value()).is_ok()
             || (entry.is_store() && values.binary_search(&entry.store_object()).is_ok())
         {
             return true;
-        }
-        if entry.is_frame() {
-            // The marker's data word is not a ref.
-            let _ = entries.next();
         }
     }
     false

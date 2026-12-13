@@ -89,13 +89,7 @@ impl Recorder {
             return Vec::new();
         };
         let mut types = Vec::new();
-        let mut entries = self.ir.snap_entries(last).iter();
-        while let Some(entry) = entries.next() {
-            if entry.is_frame() {
-                // The marker's second word is its `FrameData`, no value.
-                entries.next();
-                continue;
-            }
+        for entry in self.ir.snap_values(last) {
             types.push((entry.slot(), self.ir.ty(entry.value())));
         }
         types

@@ -2760,6 +2760,8 @@ object's address.
 ### 7.7 Trace ends and links (LuaJIT `LJ_TRLINK_*`)
 
 A trace without `LOOP` ends as its `Input` says; the last snapshot is the state at the end.
+It is observable even when no instruction follows it. Narrowing preserves the full width of
+its values: a link writes the refs directly, without going through exit boxing.
 Without `link`/`uprec` it is the tail exit through that snapshot (LuaJIT
 `LJ_TRLINK_INTERP`/`RETURN`); fast exits (`fast_exits`) apply when its resume pc is not the
 trace's own anchor, which covers the `RETURN` of an entry trace. The backends emit (program

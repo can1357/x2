@@ -426,16 +426,14 @@ impl Machine<'_> {
         if exit.sync {
             return Ok(exit);
         }
-        let entries: Vec<SnapEntry> = self.buf.snap_entries(snapno).to_vec();
+        let entries = self.buf.snap_entries(snapno);
         let mut sunk = Vec::new();
         // Past a function frame marker after the generator markers (a running snapshot, ADR
         // 0117): the entries restore value-stack slots again.
         let mut above = false;
-        let mut index = 0;
-        while let Some(entry) = entries.get(index) {
+        for (index, entry) in crate::ir::snap::records(entries) {
             if entry.is_store() {
                 self.deferred_store(*entry, snap.ins, &mut sunk)?;
-                index += 1;
                 continue;
             }
             if entry.is_gen() {
@@ -446,7 +444,6 @@ impl Machine<'_> {
                     image_top: data.nargs(),
                     slots: Vec::new(),
                 });
-                index += 2;
             } else if entry.is_frame() {
                 above |= !exit.generators.is_empty();
                 let data = FrameData(entries.get(index + 1).map_or(0, |word| word.0));
@@ -465,7 +462,6 @@ impl Machine<'_> {
                     flags: data.flags(),
                     nargs: data.nargs(),
                 });
-                index += 2;
             } else {
                 let (bits, big) = if entry.is_sink() {
                     (self.materialise(entry.value(), snap.ins, &mut sunk)?, false)
@@ -490,7 +486,6 @@ impl Machine<'_> {
                     Some(generator) if !above => generator.slots.push(value),
                     _ => exit.slots.push(value),
                 }
-                index += 1;
             }
         }
         Ok(exit)
@@ -737,9 +732,9 @@ impl Machine<'_> {
             .snapshot_at(at)
             .ok_or_else(|| error(at, "CALLG without a snapshot"))?;
         let limit = self.buf.snaps()[snapno as usize].ins;
-        let entries: Vec<SnapEntry> = self.buf.snap_entries(snapno).to_vec();
+        let entries = self.buf.snap_entries(snapno);
         let mut sunk = Vec::new();
-        for entry in entries {
+        for (_, entry) in crate::ir::snap::records(entries) {
             if entry.is_frame() {
                 return Err(error(at, "CALLG with inlined frames"));
             }

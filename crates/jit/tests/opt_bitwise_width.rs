@@ -102,11 +102,10 @@ fn replay(input: &IrBuf) -> IrBuf {
         while let Some(snap) = snaps.get(next)
             && snap.ins <= r
         {
-            let entries: Vec<SnapEntry> = input
-                .snap_entries(next as u32)
-                .iter()
-                .map(|e| e.with_value(IrRef(map[&e.value().0])))
-                .collect();
+            let mut entries = input.snap_entries(next as u32).to_vec();
+            for e in jit::ir::snap::records_mut(&mut entries) {
+                *e = e.with_value(IrRef(map[&e.value().0]));
+            }
             out.snapshot(snap.pc, snap.topslot, snap.depth, snap.flags, &entries)
                 .expect("snap");
             next += 1;
@@ -128,11 +127,10 @@ fn replay(input: &IrBuf) -> IrBuf {
     }
     while next < snaps.len() {
         let snap = snaps[next];
-        let entries: Vec<SnapEntry> = input
-            .snap_entries(next as u32)
-            .iter()
-            .map(|e| e.with_value(IrRef(map[&e.value().0])))
-            .collect();
+        let mut entries = input.snap_entries(next as u32).to_vec();
+        for e in jit::ir::snap::records_mut(&mut entries) {
+            *e = e.with_value(IrRef(map[&e.value().0]));
+        }
         out.snapshot(snap.pc, snap.topslot, snap.depth, snap.flags, &entries)
             .expect("snap");
         next += 1;

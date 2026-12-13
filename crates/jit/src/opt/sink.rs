@@ -122,25 +122,6 @@ fn stores_correspond(
             .all(|((ta, va), (tb, vb))| ta == tb && (va == vb || phis.contains(&(*va, *vb))))
 }
 
-/// The value entries of a snapshot map, skipping frame and generator markers and their data
-/// words; each with whether it is an image slot (after a generator marker).
-fn value_entries(entries: &[SnapEntry]) -> impl Iterator<Item = (bool, SnapEntry)> + '_ {
-    let mut index = 0;
-    let mut image = false;
-    core::iter::from_fn(move || {
-        while let Some(entry) = entries.get(index) {
-            if entry.is_frame() {
-                image |= entry.is_gen();
-                index += 2;
-            } else {
-                index += 1;
-                return Some((image, *entry));
-            }
-        }
-        None
-    })
-}
-
 /// The allocation `r` is, or boxes (`BOX a` of an allocation `a`: the allocation as a
 /// `Value`); otherwise `r`.
 fn unboxed(buf: &IrBuf, r: IrRef) -> IrRef {
@@ -224,22 +205,19 @@ impl Carrier {
 /// it before writing it, `Code::live_top`), or one that lists the slot (an exit writes the
 /// marker's entries after its deferred stores, a head likewise).
 fn image_covered(entries: &[SnapEntry], generator: IrRef, slot: u16) -> bool {
-    let mut index = 0;
     let mut inside = false;
-    while let Some(entry) = entries.get(index) {
+    for (index, entry) in crate::ir::snap::records(entries) {
         if entry.is_frame() {
             inside = entry.is_gen() && entry.value() == generator;
             let data = entries.get(index + 1).map_or(0, |word| word.0);
             if inside && crate::ir::FrameData(data).nargs() <= slot {
                 return true;
             }
-            index += 2;
             continue;
         }
         if inside && !entry.is_store() && entry.slot() == u32::from(slot) {
             return true;
         }
-        index += 1;
     }
     false
 }
@@ -384,8 +362,8 @@ impl Reach<'_> {
         let buf = self.buf;
         self.body_exits().any(|n| {
             let limit = buf.snaps()[n].ins;
-            let mut queue: Vec<IrRef> = value_entries(buf.snap_entries(n as u32))
-                .map(|(_, entry)| unboxed(buf, entry.value()))
+            let mut queue: Vec<IrRef> = buf.snap_values(n as u32)
+                .map(|entry| unboxed(buf, entry.value()))
                 .chain(self.carriers.iter().filter_map(|c| c.entry(buf, n)))
                 .filter(|r| is_alloc_ref(buf, *r))
                 .collect();
@@ -443,7 +421,7 @@ pub fn sink(buf: &mut IrBuf) -> usize {
     let loop_ref = refs.iter().copied().find(|r| buf.op(*r) == IrOp::LOOP);
     let last = loop_ref.is_none().then(|| nsnap.checked_sub(1)).flatten();
     if let Some(last) = last {
-        for (_, entry) in value_entries(buf.snap_entries(last as u32)) {
+        for entry in buf.snap_values(last as u32) {
             mark_value(buf, &mut marked, entry.value());
         }
     }
@@ -451,7 +429,7 @@ pub fn sink(buf: &mut IrBuf) -> usize {
         if buf.op(r) == IrOp::CALLG
             && let Some(n) = buf.snapshot_at(r)
         {
-            for (_, entry) in value_entries(buf.snap_entries(n)) {
+            for entry in buf.snap_values(n) {
                 mark_value(buf, &mut marked, entry.value());
             }
         }
@@ -541,8 +519,11 @@ pub fn sink(buf: &mut IrBuf) -> usize {
         // Image slots after a generator marker are written into the generator by the exit,
         // which does not materialise sunk objects there: a taken snapshot's never sink.
         for n in (0..nsnap).filter(|&n| taken[n]) {
-            for (image, entry) in value_entries(buf.snap_entries(n as u32)) {
-                if image {
+            let mut image = false;
+            for (_, entry) in crate::ir::snap::records(buf.snap_entries(n as u32)) {
+                if entry.is_frame() {
+                    image |= entry.is_gen();
+                } else if image {
                     changed |= mark_value(buf, &mut marked, entry.value());
                 }
             }
@@ -672,13 +653,7 @@ pub fn sink(buf: &mut IrBuf) -> usize {
         .filter(|(_, inner)| sunk_refs.contains(inner))
         .collect();
     for n in 0..nsnap as u32 {
-        let entries = buf.snap_entries_mut(n);
-        let mut i = 0;
-        while let Some(entry) = entries.get_mut(i) {
-            if entry.is_frame() {
-                i += 2;
-                continue;
-            }
+        for entry in buf.snap_values_mut(n) {
             if !entry.is_store() {
                 let value = entry.value();
                 let value = unbox
@@ -689,7 +664,6 @@ pub fn sink(buf: &mut IrBuf) -> usize {
                     *entry = entry.with_value(value).with_flags(SnapEntry::SINK);
                 }
             }
-            i += 1;
         }
     }
     buf.sink_tags = true;

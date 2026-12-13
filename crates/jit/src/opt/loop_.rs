@@ -2374,8 +2374,7 @@ fn subst_snap(
     nmap.clear();
     let mut ln = 0;
     let mut in_loop_frame = true;
-    let mut index = 0;
-    while let Some(&entry) = omap.get(index) {
+    for (index, &entry) in crate::ir::snap::records(omap) {
         if entry.is_frame() {
             if in_loop_frame {
                 // The rest of the loop map up to the callee's header belongs to the loop
@@ -2404,7 +2403,6 @@ fn subst_snap(
             if let Some(&data) = omap.get(index + 1) {
                 nmap.push(data);
             }
-            index += 2;
             continue;
         }
         if in_loop_frame {
@@ -2419,7 +2417,6 @@ fn subst_snap(
             }
         }
         nmap.push(entry.with_value(IrRef(state.sub(entry.value().0))));
-        index += 1;
     }
     if row.is_some() {
         for &entry in &loopmap[ln..] {
@@ -2428,8 +2425,10 @@ fn subst_snap(
     } else {
         nmap.extend_from_slice(&loopmap[ln..]);
     }
-    let highest = value_entries(nmap)
-        .map(|e| e.slot() + 1)
+    let highest = crate::ir::snap::records(nmap)
+        .take_while(|(_, entry)| !entry.is_gen())
+        .filter(|(_, entry)| !entry.is_frame())
+        .map(|(_, entry)| entry.slot() + 1)
         .max()
         .unwrap_or(0);
     let top = u16::try_from(highest)
@@ -2439,43 +2438,11 @@ fn subst_snap(
     Ok(())
 }
 
-/// The value entries of a snapshot map that restore value-stack slots (frame markers and
-/// their data words skipped; a generator marker's image entries are not stack slots).
-fn value_entries(map: &[SnapEntry]) -> impl Iterator<Item = SnapEntry> + '_ {
-    let mut index = 0;
-    core::iter::from_fn(move || {
-        while let Some(&entry) = map.get(index) {
-            if entry.is_gen() {
-                return None;
-            }
-            if entry.is_frame() {
-                index += 2;
-                continue;
-            }
-            index += 1;
-            return Some(entry);
-        }
-        None
-    })
-}
-
 /// Every ref a snapshot map uses: value entries, image entries and generator objects.
 fn snapshot_refs(map: &[SnapEntry]) -> impl Iterator<Item = IrRef> + '_ {
-    let mut index = 0;
-    core::iter::from_fn(move || {
-        while let Some(&entry) = map.get(index) {
-            if entry.is_frame() {
-                index += 2;
-                if entry.is_gen() {
-                    return Some(entry.value());
-                }
-                continue;
-            }
-            index += 1;
-            return Some(entry.value());
-        }
-        None
-    })
+    crate::ir::snap::records(map)
+        .filter(|(_, entry)| !entry.is_frame() || entry.is_gen())
+        .map(|(_, entry)| entry.value())
 }
 
 /// Emits or eliminates the collected `PHI`s (LuaJIT `loop_emit_phi`).

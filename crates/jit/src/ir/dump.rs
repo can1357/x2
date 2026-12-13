@@ -164,8 +164,7 @@ pub fn dump_ins(out: &mut String, buf: &IrBuf, r: IrRef) {
 /// The text of the map words of a snapshot.
 pub fn entries_text(entries: &[SnapEntry]) -> String {
     let mut out = String::new();
-    let mut index = 0;
-    while let Some(entry) = entries.get(index) {
+    for (index, entry) in crate::ir::snap::records(entries) {
         if !out.is_empty() {
             out.push(' ');
         }
@@ -197,7 +196,6 @@ pub fn entries_text(entries: &[SnapEntry]) -> String {
             if entry.is_sink() {
                 out.push('~');
             }
-            index += 1;
             continue;
         }
         if entry.is_gen() {
@@ -214,7 +212,6 @@ pub fn entries_text(entries: &[SnapEntry]) -> String {
                 // The consumer's A and the `GEN` frame's flags (ADR 0117).
                 let _ = write!(out, "/{}/{}", entry.aux(), data.flags());
             }
-            index += 2;
         } else if entry.is_frame() {
             let data = entries.get(index + 1).map_or(0, |word| word.0);
             let data = crate::ir::FrameData(data);
@@ -228,7 +225,6 @@ pub fn entries_text(entries: &[SnapEntry]) -> String {
                 data.flags(),
                 data.nargs()
             );
-            index += 2;
         } else {
             let _ = write!(out, "{}:{}", entry.slot(), ref_text(entry.value()));
             if entry.is_norestore() {
@@ -237,7 +233,6 @@ pub fn entries_text(entries: &[SnapEntry]) -> String {
             if entry.is_sink() {
                 out.push('~');
             }
-            index += 1;
         }
     }
     out

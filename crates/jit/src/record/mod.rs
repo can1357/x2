@@ -3663,12 +3663,7 @@ impl Recorder {
         // or held since the one before); a frame's function word is always written again.
         let mut memory = vec![IrRef::NONE_OPERAND; self.slots.len()];
         let snapno = self.ir.snaps().len().saturating_sub(1) as u32;
-        let mut entries = self.ir.snap_entries(snapno).iter();
-        while let Some(entry) = entries.next() {
-            if entry.is_frame() {
-                entries.next();
-                continue;
-            }
+        for entry in self.ir.snap_values(snapno) {
             let index = entry.slot() as usize;
             if index >= first && index < memory.len() {
                 memory[index] = self.slots[index];

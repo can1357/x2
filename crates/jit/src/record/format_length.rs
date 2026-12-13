@@ -316,16 +316,12 @@ fn candidate(ir: &IrBuf, text: IrRef, sink_use: Option<IrRef>) -> Option<Candida
         }
     }
     let snaps = ir.snaps().len() as u32;
-    if (0..snaps).any(|n| ir.snap_entries(n).iter().any(|e| e.value() == call)) {
+    if (0..snaps).any(|n| ir.snap_values(n).any(|e| e.value() == call)) {
         return None;
     }
     // An input in the next iteration would be a real use not yet visible in this
     // iteration's IR. Do not turn that carried value into a virtual string.
-    for e in ir
-        .snap_entries(snaps - 1)
-        .iter()
-        .filter(|e| e.value() == text)
-    {
+    for e in ir.snap_values(snaps - 1).filter(|e| e.value() == text) {
         if ir
             .inst_refs()
             .any(|r| ir.op(r) == IrOp::SLOAD && u32::from(ir.ins(r).op1) == e.slot())
@@ -406,7 +402,7 @@ impl Candidate {
             }
         }
         for n in 0..ir.snaps().len() as u32 {
-            for e in ir.snap_entries_mut(n) {
+            for e in ir.snap_values_mut(n) {
                 if lengths.contains(&e.value()) {
                     *e = e.with_value(call);
                 }

@@ -37,14 +37,11 @@ pub struct Compiler;
 /// frames.
 fn link_frames(ir: &IrBuf) -> Option<(u32, u32)> {
     let last = u32::try_from(ir.snaps().len().checked_sub(1)?).ok()?;
-    let mut entries = ir.snap_entries(last).iter();
     let (mut innermost, mut depth) = (None, 0_u32);
-    while let Some(entry) = entries.next() {
+    for (_, entry) in crate::ir::snap::records(ir.snap_entries(last)) {
         if entry.is_frame() {
             innermost = Some(entry.slot());
             depth += 1;
-            // The marker's second word is its `FrameData`.
-            entries.next();
         }
     }
     innermost.map(|base| (base, depth))
@@ -179,27 +176,15 @@ impl Compiler {
         // A generator call link is not installed: its `gen_push` committed the generator's
         // frame earlier in the trace, which the snapshot does not describe.
         let wide_tail = ir.snaps().len().checked_sub(1).is_some_and(|last| {
-            let mut entries = ir.snap_entries(last as u32).iter();
-            let mut wide = false;
-            while let Some(entry) = entries.next() {
-                if entry.is_frame() {
-                    // The marker's second word is its `FrameData`, no value.
-                    entries.next();
-                } else if !entry.value().is_const() && ir.ty(entry.value()).base() == IrType::I64 {
-                    wide = true;
-                }
-            }
-            wide
+            ir.snap_values(last as u32)
+                .any(|entry| !entry.value().is_const() && ir.ty(entry.value()).base() == IrType::I64)
         });
         // A call or up-recursion link whose last snapshot has generator markers (a call made
         // inside inlined generator bodies, ADR 0117) leaves through that snapshot: its tail
         // writes function frames only, and the exit pushes the bodies as running frames; the
         // interpreter then enters the callee, whose traces take over.
         let gen_tail = ir.snaps().len().checked_sub(1).is_some_and(|last| {
-            ir.snap_entries(last as u32)
-                .iter()
-                .copied()
-                .any(SnapEntry::is_gen)
+            crate::ir::snap::records(ir.snap_entries(last as u32)).any(|(_, entry)| entry.is_gen())
         });
         // A trace that stops at an instruction of its root frame (a side trace at an anchor,
         // an entry trace at a loop header) links to the trace anchored there, if any: it
@@ -715,13 +700,12 @@ fn item_slots(
         if ir.snaps()[exit].depth != 0 {
             continue;
         }
-        let entries = ir.snap_entries(exit as u32);
-        // (A generator marker's value is a generator, never a checked value; a marker that
-        // shares the slot only makes the load's slot look written.)
+        // Generator image slots are not slots in the root frame.
         let data = || {
-            entries
-                .iter()
-                .filter(|entry| !entry.is_store() && !entry.is_frame() && !entry.is_norestore())
+            crate::ir::snap::records(ir.snap_entries(exit as u32))
+                .take_while(|(_, entry)| !entry.is_frame())
+                .map(|(_, entry)| entry)
+                .filter(|entry| !entry.is_store() && !entry.is_norestore())
         };
         // A frame slot that holds the value when the guard fails: one the snapshot writes it
         // to, else the slot it was loaded from while the snapshot leaves that slot alone.

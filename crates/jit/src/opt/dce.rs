@@ -42,7 +42,7 @@ pub fn dce(buf: &mut IrBuf) -> usize {
     let count = (buf.nins().0 - REF_BIAS) as usize;
     let mut marked = vec![false; count];
     for n in 0..buf.snaps().len() as u32 {
-        for entry in buf.snap_entries(n) {
+        for (_, entry) in crate::ir::snap::records(buf.snap_entries(n)) {
             mark(&mut marked, entry.value().0);
             if entry.is_store() {
                 mark(&mut marked, entry.store_object().0);
@@ -101,8 +101,8 @@ pub(crate) fn unbox_snapshot_entries(buf: &mut IrBuf) {
     };
     for n in 0..buf.snaps().len() as u32 {
         let snap_ins = buf.snaps()[n as usize].ins;
-        for index in 0..buf.snap_entries(n).len() {
-            let entry = buf.snap_entries(n)[index];
+        let mut cursor = crate::ir::snap::Cursor::default();
+        while let Some((index, &entry)) = cursor.next(buf.snap_entries(n)) {
             let r = entry.value();
             if entry.flags() != 0 || r.is_const() || r.0 < REF_BIAS {
                 continue;
