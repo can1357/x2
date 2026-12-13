@@ -2,11 +2,17 @@
 //! operator constant through the native entry avoids repeatedly dispatching on it in the
 //! scalar and limb paths.
 
+use core::cell::{Cell, UnsafeCell};
+
 use abi::{Thread, Value};
+use objects::int::fused::{self, Compiled, Kernel, MAX_OUTPUTS};
 use objects::{BinOp, int, numeric, to_abi};
 use vm::js_runtime;
 
 use super::{ALLOC_RAISE, Effects, IrType, TH, VL, allocated, runtime};
+use crate::ir::ArgKind;
+
+const PT: ArgKind = ArgKind::Ptr;
 
 super::js_helpers!(bigint;
     ADD => ("js_bigint_add", binary::<{ BinOp::Add as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
@@ -44,7 +50,116 @@ super::js_helpers!(bigint;
     INT_OR_INPLACE => ("int_or_inplace", python_inplace::<{ BinOp::Or as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
     INT_LSHIFT_OR_INPLACE => ("int_lshift_or_inplace", python_lshift_or_inplace, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
     INT_MULMOD => ("int_mulmod", python_product_remainder, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
+    INT_FUSED1 => ("int_fused1", fused1, &[TH, VL, PT], IrType::PTR, Effects::ALLOC),
+    INT_FUSED2 => ("int_fused2", fused2, &[TH, VL, VL, PT], IrType::PTR, Effects::ALLOC),
+    INT_FUSED3 => ("int_fused3", fused3, &[TH, VL, VL, VL, PT], IrType::PTR, Effects::ALLOC),
+    INT_FUSED4 => ("int_fused4", fused4, &[TH, VL, VL, VL, VL, PT], IrType::PTR, Effects::ALLOC),
+    INT_FUSED5 => ("int_fused5", fused5, &[TH, VL, VL, VL, VL, VL, PT], IrType::PTR, Effects::ALLOC),
+    INT_FUSED6 => ("int_fused6", fused6, &[TH, VL, VL, VL, VL, VL, VL, PT], IrType::PTR, Effects::ALLOC),
 );
+
+/// The fused-region helper taking `n` operands.
+pub(crate) const fn int_fused(n: usize) -> Option<crate::ir::CallId> {
+    Some(match n {
+        1 => INT_FUSED1,
+        2 => INT_FUSED2,
+        3 => INT_FUSED3,
+        4 => INT_FUSED4,
+        5 => INT_FUSED5,
+        6 => INT_FUSED6,
+        _ => return None,
+    })
+}
+
+/// Whether `id` is one of the fused-region helpers.
+pub(crate) fn is_int_fused(id: u16) -> bool {
+    (INT_FUSED1.0..=INT_FUSED6.0).contains(&id)
+}
+
+/// One fused big-int region of a trace (`opt::bigfuse`, jit-ir.md §2.1): its shape, the
+/// limb loop generated for it, and the values its last run handed back. The trace owns it;
+/// both copies of the region (pre-roll and loop body) name it. The body copy names it with
+/// address bit 0 set: it may then write output `o` into the storage of the value the last
+/// run handed back as output `o` when bit `o` of `donate` is set (the optimizer proved that
+/// value dead and unshared at the body copy and nothing else runs the region in between).
+#[derive(Debug)]
+pub struct FusedSite {
+    pub(crate) compiled: Compiled,
+    kernel: Cell<Option<Option<Kernel>>>,
+    out: UnsafeCell<[Value; MAX_OUTPUTS]>,
+    pub(crate) donate: Cell<u8>,
+}
+
+impl FusedSite {
+    pub(crate) fn new(compiled: Compiled) -> Self {
+        Self {
+            compiled,
+            kernel: Cell::new(None),
+            out: UnsafeCell::new([fused::EMPTY; MAX_OUTPUTS]),
+            donate: Cell::new(0),
+        }
+    }
+
+    fn kernel(&self) -> Option<Kernel> {
+        if let Some(kernel) = self.kernel.get() {
+            return kernel;
+        }
+        let kernel = crate::bigfuse::kernel(&self.compiled.shape);
+        self.kernel.set(Some(kernel));
+        kernel
+    }
+}
+
+/// A fused region's result: the address of its outputs, or null (nothing pending) to replay
+/// the original operations at the region's first one.
+///
+/// # Safety
+/// The trace published `th`; `site` is a live [`FusedSite`] address (bit 0: the body copy);
+/// the values are live and rooted; a donated value is dead (see [`FusedSite`]).
+unsafe fn fused(th: *mut Thread, site: usize, args: &[Value]) -> *const Value {
+    // SAFETY: caller contract.
+    let site_ref = unsafe { &*((site & !1) as *const FusedSite) };
+    let mut donors = [fused::EMPTY; MAX_OUTPUTS];
+    // SAFETY: only this helper touches `out`, never re-entrantly.
+    let out = unsafe { &mut *site_ref.out.get() };
+    if site & 1 != 0 {
+        let mask = site_ref.donate.get();
+        for (o, donor) in donors.iter_mut().enumerate() {
+            if mask & (1 << o) != 0 {
+                *donor = out[o];
+            }
+        }
+    }
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let kernel = site_ref.kernel();
+    // SAFETY: the donors are dead (caller contract).
+    if unsafe { fused::run(rt, &site_ref.compiled, kernel, args, &donors, out) } {
+        out.as_ptr()
+    } else {
+        core::ptr::null()
+    }
+}
+
+macro_rules! fused_arity {
+    ($($name:ident($($arg:ident),+);)+) => {$(
+        /// # Safety
+        /// See [`fused`].
+        unsafe extern "C" fn $name(th: *mut Thread, $($arg: Value,)+ site: usize) -> *const Value {
+            // SAFETY: caller contract.
+            unsafe { fused(th, site, &[$($arg),+]) }
+        }
+    )+};
+}
+
+fused_arity! {
+    fused1(a);
+    fused2(a, b);
+    fused3(a, b, c);
+    fused4(a, b, c, d);
+    fused5(a, b, c, d, e);
+    fused6(a, b, c, d, e, f);
+}
 
 /// The Python operator for one integer kernel (`NUM_ARITH`'s contract, operator fixed):
 /// two ints straight to the kernel, other operands through `num_arith`.

@@ -7727,6 +7727,9 @@ impl Recorder {
         }
         dce::dce(&mut self.ir);
         self.pair_operations();
+        if self.link == Link::Loop && !self.knobs.nosink {
+            crate::opt::bigfuse::donate(&mut self.ir);
+        }
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);
             if virtual_strings

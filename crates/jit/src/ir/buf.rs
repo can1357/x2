@@ -74,9 +74,25 @@ pub struct IrBuf {
     allocation_shapes: Vec<(IrRef, u32)>,
     /// The sites `PROF` op1 names (`--cpu-prof`); the installed trace keeps them.
     pub sample_sites: Vec<SampleSite>,
+    /// The fused big-int regions `INT_FUSEDn` calls name (`opt::bigfuse`); the installed
+    /// trace keeps them.
+    pub fused_sites: Vec<FusedSiteRef>,
     /// The hash index of the constants [`Self::find_const`] interns through.
     kindex: ConstIndex,
 }
+
+/// A fused big-int region a trace's `INT_FUSEDn` calls name by address; buffers compare it
+/// by identity.
+#[derive(Clone, Debug)]
+pub struct FusedSiteRef(pub std::rc::Rc<crate::helpers::bigint::FusedSite>);
+
+impl PartialEq for FusedSiteRef {
+    fn eq(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for FusedSiteRef {}
 
 /// A hash index of an [`IrBuf`]'s constant slots: a cache brought up to date on use (a
 /// rollback rebuilds it) whose hits [`IrBuf::find_const`] checks against the slots, so it
@@ -222,6 +238,7 @@ impl Clone for IrBuf {
             char_table: self.char_table,
             allocation_shapes: self.allocation_shapes.clone(),
             sample_sites: self.sample_sites.clone(),
+            fused_sites: self.fused_sites.clone(),
             // The copy indexes its constants when it first interns one.
             kindex: ConstIndex { table: kindex, low: REF_BIAS },
         }
@@ -297,6 +314,7 @@ impl IrBuf {
             char_table: 0,
             allocation_shapes: Vec::new(),
             sample_sites: Vec::new(),
+            fused_sites: Vec::new(),
             kindex: ConstIndex { table: kindex, low: REF_BIAS },
         };
         for t in [IrType::NONE, IrType::FALSE, IrType::TRUE] {
@@ -332,6 +350,7 @@ impl IrBuf {
             char_table: 0,
             allocation_shapes: Vec::new(),
             sample_sites: Vec::new(),
+            fused_sites: Vec::new(),
             kindex: ConstIndex::new(),
         }
     }

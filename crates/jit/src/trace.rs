@@ -603,6 +603,8 @@ pub struct Placed {
     /// The sites the code's `PROF` instructions name, by number; the code holds their
     /// addresses.
     pub samples: Box<[SampleSite]>,
+    /// The fused big-int regions the code's `INT_FUSEDn` calls name by address.
+    pub fused: Box<[crate::ir::FusedSiteRef]>,
 }
 
 /// Writable metadata for a detached restore block. Its counter's address is embedded in
@@ -659,6 +661,9 @@ pub struct Trace {
     pub exit_counts: Vec<Cell<u32>>,
     /// Heap values the machine code embeds (rooted).
     roots: Box<[Value]>,
+    /// The fused big-int regions the code names by address (`opt::bigfuse`).
+    #[expect(dead_code, reason = "owned for the machine code, which holds the addresses")]
+    fused: Box<[crate::ir::FusedSiteRef]>,
     /// A minor has reported the immutable constants: every heap value in `roots` is old.
     constants_promoted: Cell<bool>,
     /// The sites its `PROF` instructions sample (`--cpu-prof`); the code holds their addresses.
@@ -933,6 +938,7 @@ impl Trace {
             roots: placed.roots.into_boxed_slice(),
             constants_promoted: Cell::new(false),
             samples: placed.samples,
+            fused: placed.fused,
             max_top: Cell::new(max_top),
             max_frames: Cell::new(max_frames),
             floor: Cell::new((0, 0)),

@@ -11,6 +11,7 @@
 
 pub mod asm;
 pub mod baseline;
+pub(crate) mod bigfuse;
 pub mod compile;
 pub mod crash;
 pub mod deps;

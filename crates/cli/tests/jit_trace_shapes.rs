@@ -732,6 +732,29 @@ fn str_counter_hits_probe_inline() {
     assert!(!listing.contains("call:trace_native_direct"), "a counter call:\n{listing}");
 }
 
+/// The seventeen big-int operations of a Myers step become one fused region in the pre-roll
+/// and one in the loop body, whose copy names its site with the donation bit set (its
+/// outputs reuse the previous iteration's storage); no per-operator helper stays.
+#[test]
+fn python_bigint_chains_fuse_into_one_limb_loop() {
+    let program = data!("jit_shape_bigint_fused.py");
+    for tier in TIERS {
+        assert_eq!(run(tier, program).0, "4000 1009 246912 138498\n", "under {tier:?}");
+    }
+    let listing = ir_listing(program);
+    assert_eq!(listing.matches("call:int_fused5").count(), 2, "{listing}");
+    for helper in ["call:int_and", "call:int_or", "call:int_xor", "call:int_add", "call:int_lshift"] {
+        assert!(!listing.contains(helper), "{helper} left:\n{listing}");
+    }
+    let donating = listing
+        .lines()
+        .filter(|l| l.contains(" KPTR 0x"))
+        .filter_map(|l| l.rsplit(" 0x").next())
+        .filter(|hex| u64::from_str_radix(hex.trim(), 16).is_ok_and(|a| a & 1 == 1))
+        .count();
+    assert_eq!(donating, 1, "the body copy donates:\n{listing}");
+}
+
 #[test]
 fn javascript_bigint_products_cross_pure_calls_without_boxes() {
     let program = data!("jit_shape_bigint_product_call.js");

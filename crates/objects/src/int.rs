@@ -16,6 +16,7 @@ use crate::string::{self, Str};
 use crate::typeobj::{InstanceLayout, Type, TypeFlags};
 
 mod decimal;
+pub mod fused;
 mod division;
 pub(crate) mod magnitude;
 mod methods;

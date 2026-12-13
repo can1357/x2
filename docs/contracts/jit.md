@@ -867,6 +867,10 @@ module.
   `Options::knobs`. `X2_JIT_NOSUNKSIDE` starts no side trace from an exit with sunk objects.
   `X2_JIT_NONEST` hands no short loop's first trip to the loop around it. `X2_JIT_NOPAIR`
   packs no square roots or divisions in pairs (jit-ir.md §5.12).
+  `X2_JIT_NOFUSEDKERNEL` runs fused big-int regions (jit-ir.md §2.1) on the portable
+  executor instead of their generated AArch64 limb loops (`jit::bigfuse`, one per distinct
+  region shape, shared by all traces, at most 256, kept for the process's life);
+  `X2_JIT_FUSEDSCALAR` keeps those loops on general registers (no NEON).
   `X2_JIT_NOTYPED` makes no typed native calls in either tier (jit-ir.md §6.3; natives with
   a sig take their other paths; read by `helpers::typed::disabled`).
   `X2_JIT_NOSTITCH` arms no stitch points; `X2_JIT_NODIRECT` makes fast entries call the

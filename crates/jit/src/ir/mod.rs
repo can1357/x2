@@ -17,7 +17,7 @@ pub mod verify;
 
 use core::hint::cold_path;
 
-pub use buf::{CounterBound, IrBuf, IrError, RangeBound};
+pub use buf::{CounterBound, FusedSiteRef, IrBuf, IrError, RangeBound};
 pub use call::{ArgKind, CallId, CallInfo, Effects, RetAbi};
 pub use field::{Field, FieldKind};
 pub use ops::{IrOp, OpClass, OpInfo, Operand};

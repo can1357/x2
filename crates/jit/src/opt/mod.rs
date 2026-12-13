@@ -34,6 +34,7 @@ macro_rules! opcodes_where {
     }};
 }
 
+pub(crate) mod bigfuse;
 pub(crate) mod bigint;
 pub mod dce;
 pub mod defer;

@@ -205,6 +205,45 @@ low word of either representation (`aux & !2 == 0`); it cannot read a negative m
 or an owned external integer this way. Exits restore the exact producer, including the high
 word and representation, even when only the low word matters to the trace.
 
+**Fused big-int regions** (`opt::bigfuse`, `objects::int::fused`, `jit::bigfuse`). On a
+complete recording, before the pairwise big-int fusions below, DCE and the loop optimisation,
+runs of two or more exact-int operations are replaced by one call that walks the limbs once:
+Python `bigint::INT_{AND,OR,XOR,ADD,SUB}` and `INT_LSHIFT` by a constant `1..=63` (each a
+call, its `ERRCHK` and its `UNBOUND` guard), and JavaScript `bigint::{ADD,SUB}` and
+`JS_BIGINT_BINARY` `&`, `|`, `^`, and `<<` by a constant `1n..=63n` (a call and its `ERRCHK`).
+Everything between them must have no effect (guards, loads, address and pure arithmetic,
+`CARG`, `NOP`), no snapshot from the one covering the first call to the one covering the last
+guard may carry flags, and an instruction there may not read an operation's result. A run
+takes at most 6 operands (`~x` is `x ^ -1`; Python immediate constants ride in the region),
+32 operations and 8 outputs; longer runs split. The outputs are the results that code or a
+snapshot after the run reads; the others are never materialised.
+
+The call `INT_FUSEDn(v0 … vn-1, site)` sits at the last guard's place, then `NE call, null`,
+then one volatile `XLOAD VALUE` per output of the result block. Every snapshot of the run is
+redirected to the first one (`IrBuf::replay_snapshot_ranges`), so the call's guard, and any
+guard inside the run, resumes the interpreter before the first operation with nothing done.
+The call returns null for an operand that is not an exact int (bool, subclass, float, any
+other object: the interpreter's operators then decide, with CPython's results, exceptions and
+messages), while allocation observers are on (`Heap::alloc_observed`), and on an allocation
+error. Operands of either sign and any width are taken: the limb loop computes every node in
+two's complement over enough limbs for the widest value plus a sign bit (negative operands are
+copied negated; results are converted back), and an arbitrary-precision operand or a result
+beyond `INLINE_LIMBS` falls back to the interpreter's kernels one operation at a time (Python;
+JavaScript replays). Each output is a fresh inline magnitude, an immediate or i128 when small,
+never one of the operands.
+
+The limb loop reads every input limb `j` before it writes any output limb `j`, so an output
+may overwrite an operand in place. After the loop optimisation and pairing, `opt::bigfuse::
+donate` lets the loop body's copy `F'` of a region write output `o` into the storage of the
+value the region handed back as output `o` the iteration before (`FusedSite::out`), by tagging
+its site constant: for the pre-roll copy's output `p` and the body copy's `b` joined by `PHI p
+b`, `b` is read by nothing but the `PHI`, `p` by nothing but `PHI`s and `F'`'s arguments, no
+guard after `F'`'s guard has a snapshot that restores `p`, and `F'` roots `p` (an argument, or
+its guard's snapshot). The trace must hold exactly one copy of the region on each side of
+`LOOP` and no instruction that runs guest code (`CALLG`, a helper with `Effects::PYTHON`), so
+nothing else runs the region between iterations; side traces and entries reach the body only
+through the pre-roll, which never donates. A region declining (null) writes nothing.
+
 Exact integer powers and true division of wide integers also use `num_arith`. In particular,
 true division rounds the exact ratio, not the quotient of two independently rounded operands.
 
@@ -1801,6 +1840,7 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | `bigint::INT_LSHIFT_OR` | `int_lshift_or` | `(th, x, k, y)` | val | ALLOC | Fused Python `(x << k) | y` when `x << k` has no other consumer (`opt::bigint::fuse`): shifts and merges `y` in one allocation when both are non-negative inline magnitudes or `0 <= y < 2^k`. `UNBOUND` (nothing pending) replays at `x << k`. |
 | `bigint::INT_*_FRESH` | `int_add_fresh`, `int_and_fresh`, … | `(th, a, b)` / `(th, x, k, y)` | val | ALLOC / ALLOC RAISE | Exact-int specialization of `INT_*` / `INT_ORN` / `INT_ANDN` / `INT_LSHIFT_OR` that never returns an input pointer as a `>= 3`-limb inline magnitude (`opt::bigint` chain heads); returns `UNBOUND` (nothing pending) for non-exact-int operands (`bool`, `float`, `int` subclasses, custom objects) so the trace exits and replays the original bytecode. |
 | `bigint::INT_*_INPLACE` | `int_add_inplace`, `int_and_inplace`, … | `(th, dst, b)` / `(th, dst, k, y)` | val | ALLOC / ALLOC RAISE | Reuses `dst`'s allocated slot in place when both operands are exact ints, `dst` is a dead exclusively owned inline magnitude, and the result fits its size class (`opt::bigint`); returns `UNBOUND` (nothing pending) without mutating `dst` for non-exact-int operands (preserving operand order on replay), and falls back to fresh allocation without mutating `dst` otherwise. |
+| `bigint::INT_FUSED{1..6}` | `int_fused1` … `int_fused6` | `(th, v0 … vn-1, site: ptr)` | ptr | ALLOC | One fused big-int region (§2.1 "Fused big-int regions") on its `n` operands: the address of its outputs (`Value`s the trace reads with volatile `XLOAD`s), or null (nothing pending) to replay the region from its first operation. `site` is the trace-owned `FusedSite`; bit 0 set marks the loop body's copy, which may write outputs into the previous iteration's values. |
 | `bigint::INT_MULMOD` | `int_mulmod` | `(th, a, b, m)` | val | ALLOC | Python's `(a*b)%m` for a product whose only use is the remainder (`arith::product_candidate`): four-limb operands by `2^256 - c` without allocating the product (unless allocations are observed), other ints through both operators. `MISSING` (an operand that is not an exact int or bool, `ZeroDivisionError`, `MemoryError`) replays at the product. |
 | `bigint::ADD_IF_NEGATIVE` | `js_bigint_add_if_negative` | `(th, r, b)` | val | ALLOC | Return `r` unchanged unless it is negative, then add `b+r`. Both inputs are class-guarded BigInts; MISSING replays at the conditional on allocation failure. |
 | 143 `JS_BIGINT_MULMOD` | `js_bigint_mulmod` | `(th, a, b, m)` | val | ALLOC | Truncating `(a*b)%m` for three guarded BigInts without allocating a product; `MISSING` retries at the producer. |

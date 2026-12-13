@@ -977,6 +977,7 @@ fn assemble(
         snapshots: assembled.snapshots,
         roots: all_roots,
         samples,
+        fused: ir.fused_sites.clone().into_boxed_slice(),
     };
     let layout = CodeLayout {
         loop_start: assembled.loop_start.map(|at| at.saturating_sub(start)),

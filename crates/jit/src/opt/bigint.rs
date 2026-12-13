@@ -500,6 +500,7 @@ fn reuse_dead_python_bigints(buf: &mut IrBuf) {
 /// Called on a complete recording, before loop optimization, DCE and sinking.
 /// The result and all following snapshots retain their original SSA references.
 pub(crate) fn fuse(buf: &mut IrBuf) {
+    super::bigfuse::fuse(buf);
     let mut cursor = buf.chain(IrOp::CALLA);
     let mut adjusts = Vec::new();
     let mut has_product = false;
