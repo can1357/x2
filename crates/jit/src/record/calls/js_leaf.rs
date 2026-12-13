@@ -26,12 +26,15 @@ pub(super) fn record(
     callee_slot: usize,
     callee: Value,
     mut args: Range<usize>,
+    fuse: bool,
 ) -> RecResult<bool> {
     if !rec.code().has_flags(CodeFlags::JS) {
         return Ok(false);
     }
     let Some(entry) = descr::native_entry(callee) else { return Ok(false) };
-    let positional_next = matches!(entry, NativeEntry::Bound { def, bound }
+    // The fusions with neighbouring bytecode read the call's own window (`insn.b` the
+    // receiver), which a target unpacked from `Function.prototype.call` does not have.
+    let positional_next = fuse && matches!(entry, NativeEntry::Bound { def, bound }
         if bound.is_none() && def.js_receiver && def.name == "next" && !args.is_empty()
             && vm::js_runtime::collection_next_def(runtime(rec), rec.value(args.start), def));
     let leaf = if positional_next { JsLeaf::IteratorNext }
@@ -157,7 +160,7 @@ pub(super) fn record(
         rec.set(insn.a, result);
         return Ok(true);
     }
-    if leaf == JsLeaf::StringSplit && args.len() == 1
+    if fuse && leaf == JsLeaf::StringSplit && args.len() == 1
         // A following .length or .join has its own allocation-free fusion.
         && crate::record::decode(rec.code(), insn.next).is_some_and(|next| {
             next.b != insn.a || !matches!(next.op, abi::Op::JS_GET_PROP | abi::Op::JS_LOAD_METHOD)
@@ -191,7 +194,7 @@ pub(super) fn record(
     let result = if leaf == JsLeaf::ReflectGet {
         let Some(result) = crate::record::js::reflect_get(rec, args.start, args.start + 1)? else { return Ok(false); };
         result
-    } else if let Some(result) = string_range_leaf(rec, insn, leaf, recv_slot, args.clone())? {
+    } else if let Some(result) = string_range_leaf(rec, insn, leaf, recv_slot, args.clone(), fuse)? {
         result
     } else if let Some(result) = inline_math(rec, leaf, args.clone())? {
         result
@@ -442,7 +445,7 @@ fn fresh_regexp(rec: &mut Recorder, text_slot: usize, args: Range<usize>, replac
 /// check in the helper. Guard *before* the allocation/search; object coercions
 /// and noninteger positions keep the ordinary call.
 fn string_range_leaf(
-    rec: &mut Recorder, insn: &Insn, leaf: JsLeaf, recv_slot: Option<usize>, args: Range<usize>,
+    rec: &mut Recorder, insn: &Insn, leaf: JsLeaf, recv_slot: Option<usize>, args: Range<usize>, fuse: bool,
 ) -> RecResult<Option<IrRef>> {
     if !matches!(leaf, JsLeaf::StringSlice | JsLeaf::StringIncludes) { return Ok(None); }
     let Some(slot) = recv_slot else { return Ok(None) };
@@ -454,7 +457,7 @@ fn string_range_leaf(
     }
     let source = rec.get(slot)?;
     let [first, second] = operands(rec, args.clone())?;
-    if !includes {
+    if !includes && fuse {
         crate::record::slice_use::js_producer(rec, insn, leaf, source, [first, second]);
     }
     let source = access::slice_typed(rec, source, IrType::STR)?;

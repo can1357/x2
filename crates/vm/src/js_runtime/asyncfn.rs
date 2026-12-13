@@ -371,7 +371,9 @@ fn after_resumption(
 /// promise, the same job), and serving it is the returned tail call. Any other async
 /// iterator is stepped by [`async_next`] and the result awaited.
 fn request_next(vm: &mut VmThread, iterator: Value, driver: Value, project: bool) -> PyResult<Tail> {
-    if let Some(fields) = plain_generator_fields(&vm.rt, iterator) {
+    if let Some(fields) = plain_generator_fields(&vm.rt, iterator)
+        && super::iterators::async_generator_default_start(&vm.rt, iterator)
+    {
         let mut kind = NEXT | DIRECT;
         if project && idle_raw_fields(fields).is_some() {
             kind |= PROJECT_ITEM;
@@ -397,6 +399,24 @@ fn request_next(vm: &mut VmThread, iterator: Value, driver: Value, project: bool
 #[inline(always)]
 fn awaiting(object: AnyGen) -> Value {
     if object.kind() == GenKind::Coroutine { object.value() } else { Value::UNDEFINED }
+}
+
+/// The raw async generator of the JS async generator object `value` when it has no own
+/// property table (so no `[[Prototype]]` override either).
+#[inline]
+pub(super) fn plain_raw_generator(rt: &Rt, value: Value) -> Option<AnyGen> {
+    AnyGen::downcast(plain_generator_fields(rt, value)?.get(AG as usize))
+}
+
+/// [`plain_raw_generator`] of `value`, an object of the JS async generator type (which a
+/// caller's type guard proved).
+#[inline]
+pub(super) fn plain_raw_generator_of(value: Value) -> Option<AnyGen> {
+    let fields = Gc::<instance::Instance>::downcast(value)?.fields();
+    if !fields.get(usize::from(AG_FIELDS)).is_unbound() {
+        return None;
+    }
+    AnyGen::downcast(fields.get(AG as usize))
 }
 
 /// Only a pristine wrapper can bypass lookup of a potentially shadowed iterator method.
@@ -1219,13 +1239,34 @@ fn import_options_type(vm: &mut VmThread, options: Value) -> PyResult<Value> {
 // Async generators.
 // ---------------------------------------------------------------------------------------
 
-/// Wraps the fresh raw async generator `object` of a JS `async function*` call.
+/// Wraps the fresh raw async generator `object` of a JS `async function*` call, which
+/// inherits from its function's `prototype`.
 fn wrap_async_generator(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
     let ty = registered(&mut vm.rt, &JS_ASYNC_GENERATOR_TYPE)?;
     let wrapper = instance::new(&mut vm.rt, ty)?;
     instance::set_field(&vm.rt, wrapper, AG, object.value());
     set_state(&vm.rt, wrapper, START);
-    Ok(wrapper)
+    abi::rooted(&mut vm.rt, 1, |rt, roots| {
+        roots.set(0, wrapper);
+        super::iterators::adopt_async_generator_prototype(rt, object, wrapper)?;
+        Ok(roots[0])
+    })
+}
+
+/// Whether `value` is a JS async generator object (the wrapper type is never subclassed).
+pub fn is_async_generator(rt: &Rt, value: Value) -> bool {
+    value.is_obj() && super::type_rt(rt, &JS_ASYNC_GENERATOR_TYPE).is_some_and(|ty| rt.type_of(value).as_ptr() == ty.as_ptr())
+}
+
+/// The field of a JS async generator object holding its raw async generator.
+pub const RAW_GENERATOR_FIELD: u32 = AG;
+
+/// The raw async generator a JS async generator object wraps.
+pub fn raw_async_generator(rt: &Rt, value: Value) -> Option<AnyGen> {
+    if !is_async_generator(rt, value) {
+        return None;
+    }
+    AnyGen::downcast(instance::field(rt, value, AG))
 }
 
 /// The typed entry of an argumentless JS request (`g.next()`, `g.return()`, `g.throw()`):

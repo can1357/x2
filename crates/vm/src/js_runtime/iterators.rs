@@ -61,7 +61,7 @@ use compiler::Intrinsic;
 pub(super) static JS_ITERATOR_RECORD_TYPE: TypeKey = TypeKey::new("js.IteratorRecord");
 static JS_ITERATOR_TYPE: TypeKey = TypeKey::new("js.Iterator");
 static ITERATOR_PROTO: StateKey = StateKey::new("js.Iterator.prototype");
-static ASYNC_GENERATOR_PROTO: StateKey = StateKey::new("js.AsyncGenerator.prototype");
+pub static ASYNC_GENERATOR_PROTO: StateKey = StateKey::new("js.AsyncGenerator.prototype");
 
 /// Record field: the iterator object.
 const ITERATOR: u32 = 0;
@@ -127,6 +127,7 @@ fn install_prototypes(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
         let tag = super::new_str(&mut vm.rt, tag)?;
         super::properties::install_data(&mut vm.rt, storage, tag_key, tag, TAG)?;
     }
+    install_iterator_tag(&mut vm.rt, sync, tag_key)?;
     let base = vm.rt.ty(BuiltinType::Object);
     let ctor = typeops::new_static_type(
         &mut vm.rt,
@@ -147,6 +148,58 @@ fn install_prototypes(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
     let storage = Gc::<Dict>::exact(sync).expect("new prototype");
     super::properties::install_data(&mut vm.rt, storage, constructor, class, BUILTIN)?;
     super::put(&mut vm.rt, globals, "Iterator", class)
+}
+
+/// `Iterator.prototype[Symbol.toStringTag]`: an accessor whose getter answers `"Iterator"`
+/// and whose setter defines the property on a receiver other than `Iterator.prototype`
+/// (ES2025 `SetterThatIgnoresPrototypeProperties`), configurable only.
+fn install_iterator_tag(rt: &mut Rt, prototype: Value, key: Value) -> PyResult<()> {
+    if key.is_unbound() {
+        return Ok(());
+    }
+    abi::rooted(rt, 3, |rt, roots| {
+        roots.set(0, prototype);
+        let getter = descr::new_native_function(rt, &ITERATOR_TAG_GET, Value::NONE)?;
+        roots.set(1, getter);
+        let setter = descr::new_native_function(rt, &ITERATOR_TAG_SET, Value::NONE)?;
+        roots.set(2, setter);
+        let storage = Gc::<Dict>::exact(roots[0]).expect("Iterator.prototype is a dict");
+        let attributes = super::properties::Attributes { writable: false, enumerable: false, configurable: true };
+        // An intrinsic accessor: it leaves the prototype's keys version cacheable, which the
+        // iteration proofs over `%IteratorPrototype%` (its `@@iterator`) guard.
+        super::properties::install_intrinsic_accessor(rt, storage, key, roots[1], roots[2], attributes)
+    })
+}
+
+static ITERATOR_TAG_GET: MethodDef =
+    MethodDef::method("get [Symbol.toStringTag]", NativeFn::Positional { min: 1, max: 1, f: iterator_tag_get })
+        .with_js_receiver();
+static ITERATOR_TAG_SET: MethodDef =
+    MethodDef::method("set [Symbol.toStringTag]", NativeFn::Positional { min: 2, max: 2, f: iterator_tag_set })
+        .with_js_receiver();
+
+fn iterator_tag_get(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    super::new_str(rt, "Iterator")
+}
+
+fn iterator_tag_set(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (this, value) = (args[0], args[1]);
+    if !is_js_object(this) || this.is_none() {
+        return Err(type_error(rt, "Iterator.prototype[Symbol.toStringTag] setter called on non-object"));
+    }
+    if this == super::state_rt(rt, &ITERATOR_PROTO) {
+        return Err(type_error(rt, "Cannot assign to read only property 'Symbol(Symbol.toStringTag)' of object"));
+    }
+    let key = symbols::to_string_tag(rt);
+    let done = if super::properties::reflect_own(rt, this, key)?.is_none() {
+        super::properties::define_own(rt, this, key, &super::properties::Descriptor::plain(value))?.is_ok()
+    } else {
+        super::proxy::set(rt, this, key, value, this)?
+    };
+    if !done {
+        return Err(type_error(rt, "Cannot assign to read only property 'Symbol(Symbol.toStringTag)' of object"));
+    }
+    Ok(Value::UNDEFINED)
 }
 
 /// Builtin prototype members: writable and configurable, but not enumerable.
@@ -213,6 +266,12 @@ fn iterator_self(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(args[0])
 }
 
+/// Whether `value` is the unmodified `%IteratorPrototype%[Symbol.iterator]` native.
+#[inline]
+pub(super) fn is_iterator_self(value: Value) -> bool {
+    descr::native_def(value).is_some_and(|def| core::ptr::eq(def, &ITERATOR_SELF))
+}
+
 fn dispose_iterator(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     call_return(rt, args[0])?;
     Ok(Value::UNDEFINED)
@@ -269,10 +328,139 @@ pub(super) fn generator_proto(rt: &Rt, asynchronous: bool) -> Value {
     )
 }
 
+/// The function that made the JS generator object `value` (a raw generator, or the object
+/// wrapping a JS async generator), and whether it is an async generator.
+fn js_generator(rt: &Rt, value: Value) -> Option<(Gc<crate::function::Function>, bool)> {
+    let (generator, asynchronous) = match AnyGen::downcast(value) {
+        Some(generator) if generator.kind() == GenKind::Generator => (generator, false),
+        Some(_) => return None,
+        None => (super::asyncfn::raw_async_generator(rt, value)?, true),
+    };
+    let function = generator.func();
+    function.code().has_flags(compiler::CodeFlags::JS).then_some((function, asynchronous))
+}
+
+/// `value` when it is an object (not `null`).
+fn object_or(value: Value, fallback: Value) -> Value {
+    if is_js_object(value) && !value.is_none() { value } else { fallback }
+}
+
+/// Where a lookup on the JS generator object `value` without an own property table continues
+/// (`OrdinaryCreateFromConstructor` gave it its function's `prototype`): that object, or
+/// `%GeneratorPrototype%` (`%AsyncGeneratorPrototype%`) while the function's `prototype`
+/// was never made, which then has no properties of its own. `None` for anything else.
+/// Never allocates.
+pub(super) fn generator_lookup_start(rt: &Rt, value: Value) -> Option<Value> {
+    let (function, asynchronous) = js_generator(rt, value)?;
+    let fallback = generator_proto(rt, asynchronous);
+    Some(super::function_props::generator_lookup_start(rt, function).map_or(fallback, |start| object_or(start, fallback)))
+}
+
+/// Where `[[Get]]`, `HasProperty` and method loads on `value` go on past its own properties,
+/// ahead of its Python attributes: for a raw generator object its function's `prototype`
+/// ([`generator_lookup_start`]) or `Generator.prototype`; for a JS async generator object its
+/// function's `prototype` or `AsyncGenerator.prototype`. `None` for anything else.
+pub(super) fn generator_member_start(rt: &Rt, value: Value) -> Option<Value> {
+    if AnyGen::downcast(value).is_some() {
+        return Some(generator_lookup_start(rt, value).unwrap_or_else(|| generator_proto(rt, false)));
+    }
+    super::asyncfn::is_async_generator(rt, value)
+        .then(|| generator_lookup_start(rt, value).unwrap_or_else(|| generator_proto(rt, true)))
+}
+
+/// The `[[Prototype]]` of the JS generator object `value` without an own override, making its
+/// function's `prototype` if nobody did yet; `None` for anything else.
+pub(super) fn generator_prototype(rt: &mut Rt, value: Value) -> PyResult<Option<Value>> {
+    let Some((function, asynchronous)) = js_generator(rt, value) else { return Ok(None) };
+    let fallback = generator_proto(rt, asynchronous);
+    let proto = super::function_props::generator_prototype(rt, function)?;
+    Ok(Some(object_or(proto, fallback)))
+}
+
+/// Gives the new JS generator object `object` its own `[[Prototype]]` when its function's
+/// `prototype` changed since the function's first generator objects were made.
+pub(crate) fn adopt_generator_prototype(rt: &mut Rt, object: AnyGen) -> PyResult<()> {
+    let Some((function, false)) = js_generator(rt, object.value()) else { return Ok(()) };
+    let fallback = generator_proto(rt, false);
+    super::function_props::adopt_generator_prototype(rt, function, object.value(), fallback)
+}
+
+/// [`adopt_generator_prototype`] for the object `wrapper` of the JS async generator `raw`.
+pub(super) fn adopt_async_generator_prototype(rt: &mut Rt, raw: AnyGen, wrapper: Value) -> PyResult<()> {
+    let function = raw.func();
+    if !function.code().has_flags(compiler::CodeFlags::JS) {
+        return Ok(());
+    }
+    let fallback = generator_proto(rt, true);
+    super::function_props::adopt_generator_prototype(rt, function, wrapper, fallback)
+}
+
+/// Whether a method lookup on the generator object `value` (with no own property table)
+/// starts at `%GeneratorPrototype%` itself: a Python generator, or a JS generator whose
+/// function's `prototype` was never made or is still the untouched object made for it (no
+/// own properties, `%GeneratorPrototype%` its `[[Prototype]]`). A JS async generator object
+/// without own property table answers the same of its function (for
+/// `%AsyncGeneratorPrototype%`), a raw async generator `false`. What the method caches of
+/// `gen.next()` guard per hit; never allocates.
+#[inline]
+pub fn generator_default_start(rt: &Rt, value: Value) -> bool {
+    match AnyGen::downcast(value) {
+        Some(generator) if generator.kind() == GenKind::Generator => {
+            if !super::function_props::generator_tables(false) {
+                return true;
+            }
+            let function = generator.func();
+            !function.code().has_flags(compiler::CodeFlags::JS) || function_default_start(rt, function, false)
+        }
+        Some(_) => false,
+        // A JS async generator object: no own property table (so no `[[Prototype]]`
+        // override) either.
+        None => super::asyncfn::plain_raw_generator(rt, value)
+            .is_some_and(|raw| function_default_start(rt, raw.func(), true)),
+    }
+}
+
+/// [`generator_default_start`] of `value`, an object of the JS async generator type (which
+/// a caller's type guard proved): what a cached method of that type checks per hit.
+#[inline]
+pub fn async_generator_default_start(rt: &Rt, value: Value) -> bool {
+    super::asyncfn::plain_raw_generator_of(value).is_some_and(|raw| function_default_start(rt, raw.func(), true))
+}
+
+/// Whether the objects of the JS generator function `function` (async ones when
+/// `asynchronous`) start their lookups at `%GeneratorPrototype%` (or its async sibling):
+/// its `prototype` was never made, or is still the untouched object made for it.
+#[inline(always)]
+fn function_default_start(rt: &Rt, function: Gc<crate::function::Function>, asynchronous: bool) -> bool {
+    // Almost every generator function never had its `prototype` (or any own property) made.
+    if !super::function_props::generator_tables(asynchronous) || !super::function_props::has_own_table(function) {
+        return true;
+    }
+    let Some(start) = super::function_props::generator_lookup_start(rt, function) else { return true };
+    let instances = generator_proto(rt, asynchronous);
+    Gc::<Dict>::downcast(start).is_some_and(|map| {
+        dict::len(map) == 0
+            && dict::metadata(map).is_none()
+            && super::is_proto_dict(rt, start)
+            && super::proto_dict_proto(rt, start) == instances
+    })
+}
+
+/// Whether `value` is a JS async generator object whose member lookups cannot take its
+/// Python type's methods (`next`, `return`, `throw`, which `AsyncGenerator.prototype`
+/// mirrors): it has own properties or a `[[Prototype]]` override, or its function's
+/// `prototype` is not the untouched default. What the method caches guard per hit.
+pub fn async_generator_customized(rt: &Rt, value: Value) -> bool {
+    super::asyncfn::is_async_generator(rt, value) && !generator_default_start(rt, value)
+}
+
 /// The JS prototype of a generator instance; Python generator APIs remain untouched.
 pub(super) fn instance_proto(rt: &Rt, value: Value) -> Option<Value> {
     if let Some(kind) = native_kind(rt, value) {
         return Some(native_proto::prototype_for(rt, kind, value));
+    }
+    if let Some(start) = generator_lookup_start(rt, value) {
+        return Some(start);
     }
     if is_js_instance(rt, value, &JS_ASYNC_GENERATOR_TYPE) {
         return Some(generator_proto(rt, true));

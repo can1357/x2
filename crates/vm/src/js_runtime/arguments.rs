@@ -11,7 +11,7 @@ use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, att
 
 use super::ops_helpers::{canonical_index, integer_to_string, lookup_chain};
 use super::properties::{self, Property};
-use super::{JS_OBJECT_PROTO_KEY, StateKey, int_value, name, state_rt, str_is, type_error, type_rt, vm_of};
+use super::{StateKey, int_value, name, state_rt, str_is, type_error, type_rt, vm_of};
 use crate::TypeKey;
 
 static TYPE: TypeKey = TypeKey::new("js.Arguments");
@@ -178,7 +178,8 @@ pub(super) fn lookup(rt: &mut Rt, items: Gc<List>, key: Value, read: bool) -> Py
         if let Some(property) = own {
             return if read { property.read(rt, obj).map(Some) } else { Ok(Some(Value::TRUE)) };
         }
-        let proto = state_rt(rt, &JS_OBJECT_PROTO_KEY);
+        // `Object.prototype`, or what `Object.setPrototypeOf` put in its property table.
+        let proto = properties::object_prototype(rt, obj)?;
         lookup_chain(rt, proto, obj, key, read)
     })
 }

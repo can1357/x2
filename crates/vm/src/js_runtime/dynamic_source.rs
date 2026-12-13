@@ -24,7 +24,7 @@ use objects::dict::{self, Dict};
 use objects::list;
 use objects::string::Str;
 use objects::tuple::{self, Tuple};
-use objects::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, call, typeops};
+use objects::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, call, typeops};
 
 use super::ops_helpers::to_text;
 use super::properties::{self, Attributes};
@@ -41,6 +41,57 @@ use crate::state::VmThread;
 static JS_EVAL_KEY: StateKey = StateKey::new("js.eval");
 /// `Function` (the constructor class).
 static JS_FUNCTION_CTOR: TypeKey = TypeKey::new("js.Function");
+/// `%GeneratorFunction%`, `%AsyncFunction%` and `%AsyncGeneratorFunction%`: constructors
+/// reachable only as their prototypes' `constructor`.
+static JS_GENERATOR_FUNCTION_CTOR: TypeKey = TypeKey::new("js.GeneratorFunction");
+static JS_ASYNC_FUNCTION_CTOR: TypeKey = TypeKey::new("js.AsyncFunction");
+static JS_ASYNC_GENERATOR_FUNCTION_CTOR: TypeKey = TypeKey::new("js.AsyncGeneratorFunction");
+
+/// A function kind with a constructor of its own: its name, the keyword its source
+/// starts with, the constructor's key, its prototype's key, and whether its functions
+/// have a `prototype` (generators: inheriting from this prototype's `prototype`).
+struct FunctionKind {
+    name: &'static str,
+    keyword: &'static str,
+    ctor: &'static TypeKey,
+    proto: &'static StateKey,
+    methods: &'static [MethodDef],
+    generator: Option<bool>,
+}
+
+static FUNCTION_KINDS: [FunctionKind; 3] = [
+    FunctionKind {
+        name: "GeneratorFunction",
+        keyword: "function*",
+        ctor: &JS_GENERATOR_FUNCTION_CTOR,
+        proto: &super::JS_GENERATOR_FUNCTION_PROTO_KEY,
+        methods: GENERATOR_FUNCTION_METHODS,
+        generator: Some(false),
+    },
+    FunctionKind {
+        name: "AsyncFunction",
+        keyword: "async function",
+        ctor: &JS_ASYNC_FUNCTION_CTOR,
+        proto: &super::JS_ASYNC_FUNCTION_PROTO_KEY,
+        methods: ASYNC_FUNCTION_METHODS,
+        generator: None,
+    },
+    FunctionKind {
+        name: "AsyncGeneratorFunction",
+        keyword: "async function*",
+        ctor: &JS_ASYNC_GENERATOR_FUNCTION_CTOR,
+        proto: &super::JS_ASYNC_GENERATOR_FUNCTION_PROTO_KEY,
+        methods: ASYNC_GENERATOR_FUNCTION_METHODS,
+        generator: Some(true),
+    },
+];
+
+static GENERATOR_FUNCTION_METHODS: &[MethodDef] =
+    &[MethodDef::new(NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: generator_function_new })];
+static ASYNC_FUNCTION_METHODS: &[MethodDef] =
+    &[MethodDef::new(NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: async_function_new })];
+static ASYNC_GENERATOR_FUNCTION_METHODS: &[MethodDef] =
+    &[MethodDef::new(NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: async_generator_function_new })];
 
 /// `Intrinsic::JsDirectEval`: `js_direct_eval(callee, env, *args)`.
 pub(super) static DIRECT_EVAL: MethodDef = MethodDef::method(
@@ -108,7 +159,89 @@ pub(super) fn install(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
             },
         )?;
     }
-    put(rt, globals, "Function", class)
+    put(rt, globals, "Function", class)?;
+    install_function_kinds(rt, ty)
+}
+
+/// The function kinds' constructors (subclasses of `Function`, so `Function` is their
+/// `[[Prototype]]`) and prototypes (inheriting from `Function.prototype`, own `prototype` for
+/// the generator kinds, `constructor` and `Symbol.toStringTag`, all configurable only), and
+/// the generator prototypes' `constructor`, first among their keys.
+fn install_function_kinds(rt: &mut Rt, function: Gc<Type>) -> PyResult<()> {
+    let fixed = Attributes { writable: false, enumerable: false, configurable: true };
+    let tag_key = super::symbols::to_string_tag(rt);
+    for kind in &FUNCTION_KINDS {
+        let ty = typeops::new_static_type(
+            rt,
+            &typeops::StaticTypeSpec {
+                name: kind.name,
+                module: "js",
+                doc: None,
+                layout: function.layout(),
+                flags: TypeFlags::NONE,
+                methods: kind.methods,
+            },
+            &[function],
+        )?;
+        vm_of(rt).register_type(kind.ctor, ty);
+        let function_proto = state_rt(rt, &JS_FUNCTION_PROTO_KEY);
+        let proto = properties::create(rt, function_proto)?;
+        vm_of(rt).set_state(kind.proto, proto);
+        put(rt, type_namespace(ty), "prototype", proto)?;
+        let storage = Gc::<Dict>::downcast(proto).expect("a fresh prototype dict");
+        if let Some(asynchronous) = kind.generator {
+            let instances = super::iterators::generator_proto(rt, asynchronous);
+            let key = name(rt, "prototype")?;
+            properties::install_data(rt, storage, key, instances, fixed)?;
+            if let Some(instances) = Gc::<Dict>::downcast(instances) {
+                prepend_constructor(rt, instances, proto, fixed)?;
+            }
+        }
+        let key = name(rt, "constructor")?;
+        properties::install_data(rt, storage, key, ty.value(rt), fixed)?;
+        if !tag_key.is_unbound() {
+            let tag = super::new_str(rt, kind.name)?;
+            properties::install_data(rt, storage, tag_key, tag, fixed)?;
+        }
+    }
+    Ok(())
+}
+
+/// Gives the prototype dict `storage` the data property `constructor` = `value` with
+/// `attributes`, first among its own keys (`Object.getOwnPropertyNames` order).
+fn prepend_constructor(rt: &mut Rt, storage: Gc<Dict>, value: Value, attributes: Attributes) -> PyResult<()> {
+    let mut entries = Vec::new();
+    let mut cursor = 0;
+    while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
+        // Symbols follow every string key anyway (and `@@iterator` may live in a slot).
+        if key.is_str() {
+            entries.push(key);
+        }
+    }
+    let key = name(rt, "constructor")?;
+    let mut moved = Vec::with_capacity(entries.len());
+    for &entry in &entries {
+        // A builtin prototype's own entries are data (its methods and tag); an accessor
+        // stays where it is.
+        match properties::own(rt, storage, entry)? {
+            Some(property) if !property.accessor() => {
+                dict::delitem(rt, storage, entry)?;
+                moved.push((entry, property));
+            }
+            _ => {}
+        }
+    }
+    properties::install_data(rt, storage, key, value, attributes)?;
+    for (entry, property) in moved {
+        dict::setitem(rt, storage, entry, property.value())?;
+        properties::save(rt, storage, entry, property)?;
+    }
+    Ok(())
+}
+
+/// The constructor and prototype of the function kind named `name`, for the layouts.
+pub(super) fn function_kinds(rt: &Rt) -> impl Iterator<Item = (Gc<Type>, &'static str)> + '_ {
+    FUNCTION_KINDS.iter().filter_map(|kind| type_rt(rt, kind.ctor).map(|ty| (ty, kind.name)))
 }
 
 /// Whether `ctor` is the JS `Function` constructor (every callable is an instance).
@@ -333,6 +466,27 @@ fn execute_script(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 /// `Function(p1, …, pn, body)`, with or without `new` (the class is the receiver).
 fn function_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    dynamic_function(rt, "function", args)
+}
+
+/// `GeneratorFunction(p1, …, pn, body)`.
+fn generator_function_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    dynamic_function(rt, FUNCTION_KINDS[0].keyword, args)
+}
+
+/// `AsyncFunction(p1, …, pn, body)`.
+fn async_function_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    dynamic_function(rt, FUNCTION_KINDS[1].keyword, args)
+}
+
+/// `AsyncGeneratorFunction(p1, …, pn, body)`.
+fn async_generator_function_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    dynamic_function(rt, FUNCTION_KINDS[2].keyword, args)
+}
+
+/// `CreateDynamicFunction`: `keyword anonymous(p1,…,pn\n) {\nbody\n}` compiled in the global
+/// environment.
+fn dynamic_function(rt: &mut Rt, keyword: &str, args: &[Value]) -> PyResult<Value> {
     let (body, params) = match args.split_last() {
         Some((&body, params)) => (to_text(rt, body)?, params),
         None => (String::new(), args),
@@ -344,7 +498,7 @@ fn function_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         }
         joined.push_str(&to_text(rt, param)?);
     }
-    let code =
-        ts::dynamic::compile_function(&joined, &body).map_err(|error| compile_error(rt, &error))?;
+    let code = ts::dynamic::compile_function_kind(keyword, &joined, &body)
+        .map_err(|error| compile_error(rt, &error))?;
     run_global(rt, code)
 }

@@ -114,6 +114,31 @@ unsafe extern "C" fn super_attr(
             return value.to_bits();
         }
     }
+    // `super(…)` in a JS derived constructor whose class `Object.setPrototypeOf` gave another
+    // parent calls that parent. Never remembered: the answer is not the MRO's.
+    let redirected = match Gc::<Type>::downcast(operands[1]) {
+        Some(class)
+            if python
+                && js_runtime::constructor_reparented(rt, class)
+                && Gc::<Str>::downcast(name)
+                    .is_some_and(|text| objects::string::narrow_units(&text) == Some(b"__init__".as_slice())) =>
+        {
+            js_runtime::reparented_super_constructor(rt, class, operands[2], method).transpose()
+        }
+        _ => None,
+    };
+    if let Some(found) = redirected {
+        return match found {
+            Ok((value, self_value)) => {
+                if method {
+                    // SAFETY: caller contract: the verified F6 receiver slot.
+                    unsafe { receiver.write(self_value) };
+                }
+                value.to_bits()
+            }
+            Err(_) => Value::ERR.to_bits(),
+        };
+    }
     let found = match Gc::<Type>::downcast(operands[1]) {
         Some(class) if !python => js_lookup(rt, class, operands[2], name, method),
         _ => lookup(rt, operands, name, flags & SUPER_TWO_ARGS != 0, warm, method),

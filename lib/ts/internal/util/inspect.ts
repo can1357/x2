@@ -256,8 +256,9 @@ function pyRepr(value: unknown, max: number): string {
 	return text;
 }
 
+/** A class a program made; builtin constructors (`Map`, `Function`) inspect as functions. */
 function isClass(value: unknown): boolean {
-	return builtins.isinstance(value, PyType);
+	return builtins.isinstance(value, PyType) && Function.prototype.toString.call(value).startsWith("class");
 }
 
 /** `[Python <type>: <repr>]` for an {@link isForeignPython} value, the repr cut at `maxLength`. */

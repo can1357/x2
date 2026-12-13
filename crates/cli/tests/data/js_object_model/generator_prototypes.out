@@ -1,0 +1,21 @@
+identity [true,true,true,true,true,false]
+identity before the prototype is read [true,[],true]
+each function has its own prototype [false,false,true]
+additions to the function's prototype [3,3,true,"undefined"]
+own next shadows Generator.prototype.next ["mine",1,false]
+own Symbol.iterator drives for-of ["a","b"]
+reassigned prototype [true,true,"fresh",null,"undefined","function",1]
+non-object prototype [true,2]
+null prototype true
+prototype changed twice [false,true,true,false]
+prototype descriptor [true,false,false,false]
+setPrototypeOf on a generator object [{"value":9,"done":true},{"value":1,"done":false},true]
+generator methods [true,true,true,[2]]
+hot next across functions and changes 7268
+hot next after the prototype is read 144850
+hot for-of over generators 9500
+async generator identity [true,true,"function",true]
+async generator additions ["label","function"]
+async generators [1,2,1,"replaced",2]
+async generators made early [119900,true,true,true,1000]
+async generator setPrototypeOf ["set",0]

@@ -136,6 +136,12 @@ pub unsafe fn CALL(st: &mut St, o: impl Operands) -> Ctl {
     {
         return ctl;
     }
+    if owner.has_flags(CodeFlags::JS)
+        // SAFETY: the X word is fetched and the window verified.
+        && let Some(ctl) = unsafe { enter_bound_js(st, o, callee) }
+    {
+        return ctl;
+    }
     // SAFETY: the verified window contains the callee and positional arguments.
     let result = unsafe { call::call_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE) };
     // Specialisation does not allocate or run Python. It uses the saved caller code
@@ -182,6 +188,39 @@ unsafe fn enter_js_reference(st: &mut St, o: impl Operands, count: usize) -> Opt
         }
     }
     Some(ctl)
+}
+
+/// A plain call of a function `bind` made whose target is a simple JS function: the window
+/// becomes a reference call's, `[target, this, *bound_args, *args]` (the arguments moved up
+/// past the bound state), and the target is entered there ([`enter_js_reference`]), with no
+/// nested native driver. `None` before any effect.
+///
+/// # Safety
+/// Handler-body contract; the X word is fetched and the call window verified.
+#[inline]
+unsafe fn enter_bound_js(st: &mut St, o: impl Operands, callee: Value) -> Option<Ctl> {
+    let state = js_runtime::bound_parts(callee)?;
+    let saved = objects::tuple::as_slice(&state);
+    let (shift, params) = Gc::<Function>::exact(saved[0])?.reference_window()?;
+    let bound = saved.len() - 2;
+    let count = 2 + bound + o.c();
+    // The conditions `enter_js_reference` checks, before the window changes.
+    if unsafe { VmThread::from_thread_ref(st.th) }.tracing_active()
+        || st.base.wrapping_add(o.b() + count.max(shift.min(count) + params)) > unsafe { (*st.th).stack_end }
+    {
+        return None;
+    }
+    // SAFETY: the stack has room for the widened window (checked above); the slots past the
+    // call's arguments are the callee frame's to be.
+    unsafe {
+        for index in (0..o.c()).rev() {
+            st.w(o.b() + 2 + bound + index, st.r(o.b() + index));
+        }
+        for (index, &value) in saved.iter().enumerate() {
+            st.w(o.b() + index, value);
+        }
+        enter_js_reference(st, o, count)
+    }
 }
 
 /// A plain call from JS code, `f(a, b, c)`, of a JS function with simple parameters and no

@@ -1039,6 +1039,12 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
             None => class_prototype::install_builtin(rt, class, global, length, statics, prototype)?,
         }
     }
+    // `%GeneratorFunction%` and its siblings: `length` 1, `name`, a frozen `prototype` (their
+    // prototype dict).
+    let kinds: Vec<_> = super::dynamic_source::function_kinds(rt).collect();
+    for (class, global) in kinds {
+        class_prototype::install_builtin(rt, class, global, 1, FUNCTION_STATICS, &[])?;
+    }
     install_symbol(rt, globals)?;
     install_typed_array(rt)?;
     super::control::record_prototype_versions(rt);
@@ -1202,6 +1208,19 @@ fn install_missing_members(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
         {
             let shown = new_str(rt, "BigInt")?;
             dict::setitem(rt, storage, tag, shown)?;
+        }
+    }
+    // The namespace objects' own tags: non-writable, non-enumerable, configurable.
+    if !tag.is_unbound() {
+        for global in ["JSON", "Math", "Atomics", "Reflect"] {
+            let key = name(rt, global)?;
+            let Some(namespace) = dict::lookup(rt, globals, key)?.and_then(Gc::<Dict>::downcast) else { continue };
+            let shown = new_str(rt, global)?;
+            let attributes = properties::Attributes { writable: false, enumerable: false, configurable: true };
+            rooted(rt, 1, |rt, roots| {
+                roots.set(0, shown);
+                properties::install_data(rt, namespace, tag, roots[0], attributes)
+            })?;
         }
     }
     for global in ["ArrayBuffer", "SharedArrayBuffer", "DataView"] {

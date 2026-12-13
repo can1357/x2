@@ -16,7 +16,6 @@ use objects::tuple::{self, Tuple};
 use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt, mro};
 use xutf::{Utf16, Utf32, transcoded_len, unit_offset};
 
-use super::collections::{is_map, is_set};
 use super::ops_helpers::{get_prop, lookup_array_index, set_index};
 use super::{
     JS_SYNTAX_ERROR_TYPE, add_natives, arg, int_value, is_callable, js_to_number, js_to_string, name,
@@ -38,8 +37,13 @@ static RAW_JSON: StateKey = StateKey::new("js.JSON raw objects");
 /// The `JSON` namespace dict.
 pub fn install(rt: &mut Rt) -> PyResult<Value> {
     let json = dict::new(rt)?;
-    add_natives(rt, Gc::<Dict>::exact(json).expect("fresh dict"), JSON_FUNCTIONS)?;
-    Ok(json)
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, json);
+        let storage = Gc::<Dict>::exact(json).expect("fresh dict");
+        add_natives(rt, storage, JSON_FUNCTIONS)?;
+        super::properties::hide_entries(rt, storage)?;
+        Ok(roots[0])
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -707,8 +711,8 @@ impl Writer {
             (true, list::len(list))
         } else if let Some(tuple) = Gc::<Tuple>::downcast(value) {
             (true, tuple::len(tuple))
-        } else if is_map(rt, value) || is_set(rt, value) {
-            (false, 0)
+        } else if super::proxy::is_array(rt, value)? {
+            (true, array_like_len(rt, value)?)
         } else {
             let keys = match self.allow {
                 Some(allow) => allow,

@@ -57,7 +57,7 @@ pub(super) fn boxed_property(rt: &mut Rt, object: Value, key: Value) -> PyResult
 
 /// The JS `length` of a native function's definition: its explicit
 /// [`MethodDef::js_length`], else the arity its body declares.
-fn default_length(def: &MethodDef) -> i64 {
+pub(super) fn default_length(def: &MethodDef) -> i64 {
     if let Some(length) = def.js_length {
         return i64::from(length);
     }
@@ -115,10 +115,12 @@ pub(super) fn materialize(rt: &mut Rt, value: Value) -> PyResult<Option<Gc<Dict>
     if let Some(target) = super::proxy::bound_target(value) {
         return bound_storage(rt, value, target).map(Some);
     }
-    let length = int_value(default_length(def));
-    let function_name = rooted(rt, 1, |rt, roots| {
+    let (function_name, length) = rooted(rt, 1, |rt, roots| {
         roots.set(0, value);
-        new_str(rt, def.name)
+        if let Some(defaults) = super::protos::bound_name_length(rt, roots[0])? {
+            return Ok(defaults);
+        }
+        Ok((new_str(rt, def.name)?, int_value(default_length(def))))
     })?;
     let storage = install(rt, value, function_name, length)?;
     if let Some(export) = super::host::promisified_timer(def) {
@@ -226,12 +228,16 @@ pub(super) fn intrinsic_own(rt: &mut Rt, value: Value, key: Value) -> PyResult<O
         let storage = bound_storage(rt, value, target)?;
         properties::own(rt, storage, key)?
     } else if let Some(text) = Gc::<Str>::exact(key) {
-        if str_is(text, "length") {
-            Some(Property::data(int_value(default_length(def)), false, false, true))
-        } else if str_is(text, "name") {
-            Some(Property::data(new_str(rt, def.name)?, false, false, true))
-        } else {
+        let length = str_is(text, "length");
+        if !length && !str_is(text, "name") {
             None
+        } else if let Some((function_name, bound_length)) = super::protos::bound_name_length(rt, value)? {
+            // A function `bind` made, its own derived from its target's when first read.
+            Some(Property::data(if length { bound_length } else { function_name }, false, false, true))
+        } else if length {
+            Some(Property::data(int_value(default_length(def)), false, false, true))
+        } else {
+            Some(Property::data(new_str(rt, def.name)?, false, false, true))
         }
     } else {
         None
@@ -264,6 +270,13 @@ pub(super) fn set(rt: &mut Rt, function: Value, key: Value, value: Value) -> PyR
     }
     if descr::native_def(function).is_none() {
         return set_regexp(rt, function, key, value);
+    }
+    if super::native_expando::prototype_override(rt, function).is_some() {
+        // OrdinarySet along the replaced `[[Prototype]]`.
+        if !super::proxy::set(rt, function, key, value, function)? {
+            return Err(super::type_error(rt, "Attempted to assign to a readonly or non-extensible object"));
+        }
+        return Ok(true);
     }
     let outcome = rooted(rt, 3, |rt, roots| {
         roots.set(0, function);
@@ -409,53 +422,67 @@ pub(super) fn remove(rt: &mut Rt, object: Value, key: Value) -> PyResult<Option<
     })
 }
 
+/// Appends the own string keys of `object`, a receiver keeping its ordinary own properties in
+/// the dict `storage` beside a native payload (a native expando, an instance of a class
+/// extending a builtin), to `out` in JS order: a `String` object's indices, then the
+/// storage's integer keys ascending, its other strings in insertion order (an error's stack
+/// slot standing for its stack properties) and the `String` object's `length` after the
+/// integer keys (non-enumerable ones only when `enumerable_only` is false).
+pub(super) fn append_storage_keys(
+    rt: &mut Rt, object: Value, storage: Option<Gc<Dict>>, out: Gc<List>, enumerable_only: bool,
+) -> PyResult<()> {
+    let boxed = super::globals::string_object_data(rt, object);
+    let units = boxed.map_or(0, objects::string::utf16_len);
+    for index in 0..units {
+        let key = super::ops_helpers::integer_to_string(rt, index as i64)?;
+        list::append(rt, out, key)?;
+    }
+    // Numeric expandos sort before the string wrapper's virtual `length`.
+    let mut length_pending = boxed.is_some() && !enumerable_only;
+    if let Some(storage) = storage {
+        object_literal::visit_native_keys(rt, storage, |rt, original, key| {
+            if !key.is_str() {
+                if !enumerable_only && super::globals::is_stack_slot_primary(rt, original)
+                    && let Some(names) = super::globals::virtual_stack_keys(rt, storage)?
+                {
+                    for name in names { list::append(rt, out, name)?; }
+                }
+                return Ok(());
+            }
+            if boxed.is_some() {
+                let index = super::ops_helpers::canonical_index(key);
+                if index.is_some_and(|i| i < units) || Gc::<Str>::exact(key).is_some_and(|s| str_is(s, "length")) {
+                    return Ok(());
+                }
+                if length_pending && index.is_none_or(|i| i >= u32::MAX as usize) {
+                    let length = name(rt, "length")?;
+                    list::append(rt, out, length)?;
+                    length_pending = false;
+                }
+            }
+            if !enumerable_only || properties::own(rt, storage, original)?.is_some_and(Property::enumerable) {
+                list::append(rt, out, key)?;
+            }
+            Ok(())
+        })?;
+    }
+    if length_pending {
+        let length = name(rt, "length")?;
+        list::append(rt, out, length)?;
+    }
+    Ok(())
+}
+
 /// Appends the native function's or `RegExp`'s own string keys to `out` (non-enumerable
 /// ones only when `enumerable_only` is false).
 pub(super) fn append_own_keys(rt: &mut Rt, function: Value, out: Gc<List>, enumerable_only: bool) -> PyResult<()> {
     if super::native_expando::accepts(rt, function) {
-        let boxed = super::globals::string_object_data(rt, function);
-        let units = boxed.map_or(0, objects::string::utf16_len);
-        for index in 0..units {
-            let key = super::ops_helpers::integer_to_string(rt, index as i64)?;
-            list::append(rt, out, key)?;
-        }
-        // Numeric expandos sort before the string wrapper's virtual `length`.
-        let mut length_pending = boxed.is_some() && !enumerable_only;
-        if let Some(storage) = super::native_expando::storage(rt, function) {
-            object_literal::visit_native_keys(rt, storage, |rt, original, key| {
-                if !key.is_str() {
-                    if !enumerable_only && super::globals::is_stack_slot_primary(rt, original)
-                        && let Some(names) = super::globals::virtual_stack_keys(rt, storage)?
-                    {
-                        for name in names { list::append(rt, out, name)?; }
-                    }
-                    return Ok(());
-                }
-                if boxed.is_some() {
-                    let index = super::ops_helpers::canonical_index(key);
-                    if index.is_some_and(|i| i < units) || Gc::<Str>::exact(key).is_some_and(|s| str_is(s, "length")) {
-                        return Ok(());
-                    }
-                    if length_pending && index.is_none_or(|i| i >= u32::MAX as usize) {
-                        let length = name(rt, "length")?;
-                        list::append(rt, out, length)?;
-                        length_pending = false;
-                    }
-                }
-                if !enumerable_only || properties::own(rt, storage, original)?.is_some_and(Property::enumerable) {
-                    list::append(rt, out, key)?;
-                }
-                Ok(())
-            })?;
-        } else if super::node::events::once_listener(function).is_some() {
+        let storage = super::native_expando::storage(rt, function);
+        if storage.is_none() && super::node::events::once_listener(function).is_some() {
             let listener = name(rt, "listener")?;
-            list::append(rt, out, listener)?;
+            return list::append(rt, out, listener);
         }
-        if length_pending {
-            let length = name(rt, "length")?;
-            list::append(rt, out, length)?;
-        }
-        return Ok(());
+        return append_storage_keys(rt, function, storage, out, enumerable_only);
     }
     if let Some(storage) = storage(rt, function) {
         object_literal::visit_dict_keys(rt, storage, false, |rt, original, key| {

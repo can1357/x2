@@ -169,7 +169,12 @@ pub use class_prototype::{
 };
 pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descriptors, view_chain_member};
 pub(crate) use class_prototype::instance_lookup_misses;
-pub use properties::{DataProof, GetterProof, data_proof, getter_proof, frame_getter, getter_args, is_accessor, named_write_exception, own_getter, read_js_getter, proto_holder, shared_slot, SharedSlot, SharedWord, own_string_storage, plain_writable, raw_readable, small_string_keys};
+pub use class_prototype::{constructor_reparented, reparented, reparented_super_constructor};
+pub use function_props::ordinary_kind as ordinary_function_kind;
+pub use iterators::{async_generator_customized, async_generator_default_start, generator_default_start};
+pub use asyncfn::{RAW_GENERATOR_FIELD as ASYNC_GENERATOR_RAW_FIELD, is_async_generator, raw_async_generator};
+pub(crate) use iterators::adopt_generator_prototype;
+pub use properties::{DataProof, GetterProof, data_increment, data_increment_accepts, data_proof, getter_proof, frame_getter, getter_args, is_accessor, named_write_exception, own_getter, read_js_getter, proto_holder, shared_slot, SharedSlot, SharedWord, own_string_storage, plain_writable, raw_readable, small_string_keys};
 
 /// `obj.name = val` ([`ops_helpers::js_set_prop_slow`]).
 ///
@@ -282,6 +287,7 @@ pub use regexp::{
     StartReject as RegExpStartReject, start_reject as regexp_start_reject,
 };
 pub use protos::string_split_prototypes;
+pub use protos::{bind_intrinsic, bound_parts, intrinsic_name_length, is_function_bind};
 pub use deep_equals::try_deep_equals;
 pub use iterators::{collection_next_def, collection_next_slot, has_native_iterator_prototype};
 pub use private::{
@@ -365,6 +371,12 @@ pub static JS_NUMBER_PROTO_KEY: StateKey = StateKey::new("js.Number.prototype");
 pub static JS_FUNCTION_PROTO_KEY: StateKey = StateKey::new("js.Function.prototype");
 /// `Generator.prototype`: `next`, `return`, `throw` returning `{ value, done }`.
 pub static JS_GENERATOR_PROTO_KEY: StateKey = StateKey::new("js.Generator.prototype");
+/// `%GeneratorFunction.prototype%`: the `[[Prototype]]` of generator functions.
+pub static JS_GENERATOR_FUNCTION_PROTO_KEY: StateKey = StateKey::new("js.GeneratorFunction.prototype");
+/// `%AsyncFunction.prototype%`: the `[[Prototype]]` of async functions.
+pub static JS_ASYNC_FUNCTION_PROTO_KEY: StateKey = StateKey::new("js.AsyncFunction.prototype");
+/// `%AsyncGeneratorFunction.prototype%`: the `[[Prototype]]` of async generator functions.
+pub static JS_ASYNC_GENERATOR_FUNCTION_PROTO_KEY: StateKey = StateKey::new("js.AsyncGeneratorFunction.prototype");
 
 /// `JsThrownValue`: an `Exception` carrying a thrown non-exception JS value in field 0.
 pub static JS_THROWN_VALUE_TYPE: TypeKey = TypeKey::new("JsThrownValue");
@@ -778,6 +790,13 @@ pub fn function_proto(vm: &VmThread) -> Value {
     vm.state(&JS_FUNCTION_PROTO_KEY)
 }
 
+/// `%GeneratorFunction.prototype%`, `%AsyncFunction.prototype%` and
+/// `%AsyncGeneratorFunction.prototype%` (`UNBOUND` before the runtime installed them).
+pub fn function_kind_protos(vm: &VmThread) -> [Value; 3] {
+    [&JS_GENERATOR_FUNCTION_PROTO_KEY, &JS_ASYNC_FUNCTION_PROTO_KEY, &JS_ASYNC_GENERATOR_FUNCTION_PROTO_KEY]
+        .map(|key| vm.state(key))
+}
+
 // ---------------------------------------------------------------------------------------
 // Shared helpers for the runtime's submodules.
 // ---------------------------------------------------------------------------------------
@@ -938,7 +957,16 @@ pub(crate) fn call_this(rt: &mut Rt, func: Value, this: Value, args: &[Value]) -
         }
         return call::call(rt, func, args, Value::NONE);
     }
-    if native_takes_this(func) || matches!(descr::native_entry(func), Some(descr::NativeEntry::Unbound { .. })) {
+    if let Some(descr::NativeEntry::Unbound { owner, def }) = descr::native_entry(func) {
+        if !mro::is_subtype(rt.type_of(this), owner) {
+            return Err(type_error(
+                rt,
+                format_args!("Method {}.prototype.{} called on incompatible receiver", owner.display_name(), def.name),
+            ));
+        }
+        return call::call_with_self(rt, func, this, args, Value::NONE);
+    }
+    if native_takes_this(func) {
         return call::call_with_self(rt, func, this, args, Value::NONE);
     }
     if let Some(init) = es5_initializer(rt, func) {
@@ -1099,6 +1127,12 @@ fn string_keys(rt: &mut Rt, obj: Value, enumerable_only: bool) -> PyResult<Gc<Li
             }
         } else if native_props::applies(rt, obj) {
             native_props::append_own_keys(rt, obj, out, enumerable_only)?;
+        } else if obj.is_obj() && class_prototype::has_view(rt.type_of(obj)) {
+            // An instance of a JS class (one extending `Map`, `Date`, `String` … included):
+            // its instance dict, read without Python's `__dict__` (a builtin base has none),
+            // its inline values moved there first.
+            let storage = objects::attrs::state_dict(rt, obj)?;
+            native_props::append_storage_keys(rt, obj, storage, out, enumerable_only)?;
         } else if is_js_object(obj) {
             let dunder = name(rt, "__dict__")?;
             if let Some(namespace) = attribute::getattr_opt(rt, obj, dunder)?

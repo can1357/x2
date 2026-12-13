@@ -1,0 +1,30 @@
+kind prototypes [false,false,false,true,true,true,false,false]
+every way to write each kind [true,true,true,true,true,true,true,true,true,true]
+constructors [["GeneratorFunction",1,true],["AsyncFunction",1,true],["AsyncGeneratorFunction",1,true],true,true,true,"function",false,"function GeneratorFunction() { [native code] }","function Function() { [native code] }",["object",false,false,false],["object",false,false,false]]
+prototype properties [["prototype","constructor"],["constructor"],["prototype","constructor"],["object",false,false,true],["function",false,false,true],["string",false,false,true],["function",false,false,true],["string",false,false,true],["object",false,false,true],true,true,true,true,["constructor","next","return","throw"],["constructor","next","return","throw"],["object",false,false,true],[],true,false,false]
+tags ["[object GeneratorFunction]","[object AsyncFunction]","[object AsyncGeneratorFunction]","[object AsyncFunction]","[object Function]","[object GeneratorFunction]","GeneratorFunction",null]
+instanceof [true,true,false,true,false,true,false,false,true,true]
+new GeneratorFunction [[1,2,3],true,"anonymous",2,"object","function* anonymous(a,b\n) {\nyield a; yield b; yield a + b\n}"]
+GeneratorFunction called [1,2]
+GeneratorFunction without arguments []
+GeneratorFunction syntax error throws SyntaxError
+AsyncFunction [true,"anonymous",1,"async function anonymous(x\n) {\nreturn await x\n}",true,false]
+AsyncFunction syntax error throws SyntaxError
+AsyncGeneratorFunction [true,"anonymous","async function* anonymous(\n) {\nyield 1\n}","function",true]
+Function is unchanged [8,true,"function anonymous(a\n) {\nreturn a * 2\n}","Function",1]
+methods of every kind [1,"function","function",3,0,false,true,true,true,true,true]
+hot method loads across kinds 8600
+a kind prototype's own method shadows Function.prototype [["none","none","none","gen:gen"],"undefined"]
+Function.prototype additions reach every kind ["extra:g","extra:a","extra:ag"]
+setPrototypeOf on a generator function [["hi","undefined",false],"function",true,"undefined"]
+inspect ["[AsyncFunction: foo]","[GeneratorFunction: g]","[AsyncGeneratorFunction: ag]","[Function: GeneratorFunction]"]
+super calls the new parent class ["NewBase",7,1,2,true,true,false,true]
+default derived constructor ["NewBase",3]
+constructor function parent ["OldStyle",5,true]
+null parent throws TypeError
+non-constructor parent throws TypeError
+back to the original parent ["NewBase","Base"]
+hot construction across the change ["Base","NewBase"]
+a grandchild constructs through the reparented class ["NewBase",true,true,true]
+async generator {"value":4,"done":false}
+async function 42

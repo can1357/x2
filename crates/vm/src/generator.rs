@@ -1032,7 +1032,17 @@ pub fn alloc(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<Any
             return alloc_with_origin(vm, function, depth);
         }
     }
-    alloc_object(rt, kind, function)
+    let object = alloc_object(rt, kind, function)?;
+    if kind == GenKind::Generator && function.code().has_flags(CodeFlags::JS) {
+        // A JS generator inherits from its function's `prototype` (unless that changed,
+        // nothing to do here: `js_runtime` reads it from the function). A JS async
+        // generator's object is the `js_runtime` wrapper, which does the same.
+        rooted(rt, 1, |rt, slots| {
+            slots.set(0, object.value());
+            crate::js_runtime::adopt_generator_prototype(rt, object)
+        })?;
+    }
+    Ok(object)
 }
 
 /// [`alloc`] of a coroutine while origin tracking is on.

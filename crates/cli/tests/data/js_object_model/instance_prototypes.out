@@ -1,0 +1,120 @@
+plain: reads follow the new prototype [true,"p.m:1",3,10,1,null,true,true,false,false,false,true,true,"[object PP]",[1,"p"],"{\"json\":1}",true,false]
+plain: stores follow the new prototype [4,5,["a","_w","fresh"]]
+plain: a getter without setter refuses throws TypeError
+plain: an inherited read-only refuses throws TypeError
+plain: for-in sees the new chain ["a","x","y"]
+plain: a method of the old class still runs its super ["p.hi","O>Base.hi"]
+plain: null prototype [null,"undefined","undefined",true,1,["a"]]
+plain: __proto__ store [true,"p.m:1",["a"]]
+plain: another class's prototype ["K.k:1","undefined",true,false,true]
+plain: back to its own class ["O.m","O.g","O>Base.hi",true,true,["a"]]
+plain: the same prototype twice ["p.m:1","p.m:2",true]
+plain: many distinct prototypes [0,1,2,3,4,5,6,7,8,9,10,11]
+plain: an instance as prototype [1,2,3,6,true]
+plain: cycle through instances refused throws TypeError
+plain: cycle through a plain object refused throws TypeError
+plain: itself refused throws TypeError
+plain: non-extensible refused [false,true]
+plain: frozen keeps its descriptors [7,["a"],true,false]
+plain: hot method loads see the new prototype 300
+plain: hot sites mixing siblings 2200
+reparented class prototype: hot loads miss [3300,6600,4,["ww"],false]
+privates: to a class without them ["Plain.plain",true,1,"P1#m",false,true]
+privates: from a class without them, brand check [false,"function",true]
+privates: from a class without them, read throws TypeError
+privates: between classes with them [true,false,1,"function"]
+privates: the other class's read throws TypeError
+privates: null and plain prototypes, then back [[true,1,"P1#m"],true,1,"P1#m",true,true]
+privates: hot reads across the change 600
+plain class: setPrototypeOf [true,3,"p.m:1",true,"mine","[object PP]",true,false,null]
+plain class: __proto__ store [true,4,false]
+plain class: null prototype [null,"undefined",false]
+plain class: cycle refused throws TypeError
+plain class: non-extensible refused throws TypeError
+plain class: same prototype accepted "ok"
+plain class: back to its class [true,"O",null]
+plain class: own keys [["2","5","a","zz","b"],["2","5","a","zz","b"],1,["2","5","a","zz","b"],5,true,true]
+plain class: own keys after setPrototypeOf [["7","a","zz"],["7","a","zz","inherited"]]
+Map subclass: setPrototypeOf [true,3,"p.m:undefined",true,"mine","[object PP]",true,false,2]
+Map subclass: __proto__ store [true,4,false]
+Map subclass: null prototype [null,"undefined",false]
+Map subclass: cycle refused throws TypeError
+Map subclass: non-extensible refused throws TypeError
+Map subclass: same prototype accepted "ok"
+Map subclass: back to its class [true,"M",2]
+Map subclass: own keys [["2","5","zz","b"],["2","5","zz","b"],1,["2","5","zz","b"],4,true,true]
+Map subclass: own keys after setPrototypeOf [["7","zz"],["7","zz","inherited"]]
+Set subclass: setPrototypeOf [true,3,"p.m:undefined",true,"mine","[object PP]",true,false,true]
+Set subclass: __proto__ store [true,4,false]
+Set subclass: null prototype [null,"undefined",false]
+Set subclass: cycle refused throws TypeError
+Set subclass: non-extensible refused throws TypeError
+Set subclass: same prototype accepted "ok"
+Set subclass: back to its class [true,"S",true]
+Set subclass: own keys [["2","5","zz","b"],["2","5","zz","b"],1,["2","5","zz","b"],4,true,true]
+Set subclass: own keys after setPrototypeOf [["7","zz"],["7","zz","inherited"]]
+Date subclass: setPrototypeOf [true,3,"p.m:undefined",true,"mine","[object PP]",true,false,0]
+Date subclass: __proto__ store [true,4,false]
+Date subclass: null prototype [null,"undefined",false]
+Date subclass: cycle refused throws TypeError
+Date subclass: non-extensible refused throws TypeError
+Date subclass: same prototype accepted "ok"
+Date subclass: back to its class [true,"D",0]
+Date subclass: own keys [["2","5","zz","b"],["2","5","zz","b"],1,["2","5","zz","b"],4,true,true]
+Date subclass: own keys after setPrototypeOf [["7","zz"],["7","zz","inherited"]]
+Promise subclass: setPrototypeOf [true,3,"p.m:undefined",true,"mine","[object PP]",true,false,"object"]
+Promise subclass: __proto__ store [true,4,false]
+Promise subclass: null prototype [null,"undefined",false]
+Promise subclass: cycle refused throws TypeError
+Promise subclass: non-extensible refused throws TypeError
+Promise subclass: same prototype accepted "ok"
+Promise subclass: back to its class [true,"Pr","object"]
+Promise subclass: own keys [["2","5","zz","b"],["2","5","zz","b"],1,["2","5","zz","b"],4,true,true]
+Promise subclass: own keys after setPrototypeOf [["7","zz"],["7","zz","inherited"]]
+RegExp subclass: setPrototypeOf [true,3,"p.m:undefined",true,"mine","[object PP]",true,false,true]
+RegExp subclass: __proto__ store [true,4,false]
+RegExp subclass: null prototype [null,"undefined",false]
+RegExp subclass: cycle refused throws TypeError
+RegExp subclass: non-extensible refused throws TypeError
+RegExp subclass: same prototype accepted "ok"
+RegExp subclass: back to its class [true,"R",true]
+RegExp subclass: own keys [["2","5","zz","b"],["2","5","lastIndex","zz","b"],1,["2","5","zz","b"],4,true,true]
+RegExp subclass: own keys after setPrototypeOf [["7","zz"],["7","zz","inherited"]]
+WeakMap subclass: setPrototypeOf [true,3,"p.m:undefined",true,"mine","[object PP]",true,false,false]
+WeakMap subclass: __proto__ store [true,4,false]
+WeakMap subclass: null prototype [null,"undefined",false]
+WeakMap subclass: cycle refused throws TypeError
+WeakMap subclass: non-extensible refused throws TypeError
+WeakMap subclass: same prototype accepted "ok"
+WeakMap subclass: back to its class [true,"W",false]
+WeakMap subclass: own keys [["2","5","zz","b"],["2","5","zz","b"],1,["2","5","zz","b"],4,true,true]
+WeakMap subclass: own keys after setPrototypeOf [["7","zz"],["7","zz","inherited"]]
+String subclass: setPrototypeOf [true,3,"p.m:undefined",true,"mine","[object PP]",true,false,"ab"]
+String subclass: __proto__ store [true,4,false]
+String subclass: null prototype [null,"undefined",false]
+String subclass: cycle refused throws TypeError
+String subclass: non-extensible refused throws TypeError
+String subclass: same prototype accepted "ok"
+String subclass: back to its class [true,"St","ab"]
+String subclass: own keys [["0","1","2","5","zz","b"],["0","1","2","5","length","zz","b"],1,["0","1","2","5","zz","b"],6,true,true]
+String subclass: own keys after setPrototypeOf [["0","1","7","zz"],["0","1","7","zz","inherited"]]
+Error subclass: setPrototypeOf [true,3,"p.m:undefined",true,"mine","[object PP]",true,false,"boom"]
+Error subclass: __proto__ store [true,4,false]
+Error subclass: null prototype [null,"undefined",false]
+Error subclass: cycle refused throws TypeError
+Error subclass: non-extensible refused throws TypeError
+Error subclass: same prototype accepted "ok"
+Error subclass: back to its class [true,"E","boom"]
+Error subclass: own keys [["2","5","zz","b"],["2","5","zz","b"],1,["2","5","zz","b"],4,true,true]
+Error subclass: own keys after setPrototypeOf [["7","zz"],["7","zz","inherited"]]
+spread and JSON of a Map subclass [{"2":1,"zz":5},"{\"2\":1,\"zz\":5}"]
+class: setPrototypeOf to another class [true,"SB.s:C","sg:C",true,"SB.s:D2","C",false]
+class: super in a static method "C.t>SB.s:C"
+class: plain object and null [["p.s","undefined",1],null,"undefined","undefined",false,1,"C"]
+class: inherited static setter [6,true,false]
+class: hot static loads see the new parent 450
+class: cycle refused throws TypeError
+class: non-extensible refused [false,true]
+class: __proto__ store ["SB.s:C",true]
+function: setPrototypeOf ["function","undefined","undefined",null]
+key order of a plain instance [["1","2","a","b","c"],["1","2","a","b","c","Symbol(s)"],"{\"1\":0,\"2\":1,\"a\":1,\"b\":1,\"c\":2}"]

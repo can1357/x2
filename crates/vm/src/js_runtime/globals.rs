@@ -123,8 +123,11 @@ pub fn install(vm: &mut VmThread) -> PyResult<Value> {
         .map_or(0x7F4A_7C15, |d| d.subsec_nanos() ^ (d.as_secs() as u32));
     set_random_seed(rt, seed);
     let math = dict::new(rt)?;
+    put(rt, globals, "Math", math)?;
     let math_dict = Gc::<Dict>::exact(math).expect("fresh dict");
     add_natives(rt, math_dict, MATH_FUNCTIONS)?;
+    properties::hide_entries(rt, math_dict)?;
+    let constant = properties::Attributes { writable: false, enumerable: false, configurable: false };
     for (key, value) in [
         ("PI", core::f64::consts::PI),
         ("E", core::f64::consts::E),
@@ -135,9 +138,9 @@ pub fn install(vm: &mut VmThread) -> PyResult<Value> {
         ("SQRT2", core::f64::consts::SQRT_2),
         ("SQRT1_2", core::f64::consts::FRAC_1_SQRT_2),
     ] {
-        put(rt, math_dict, key, Value::from_f64(value))?;
+        let key = name(rt, key)?;
+        properties::install_data(rt, math_dict, key, Value::from_f64(value), constant)?;
     }
-    put(rt, globals, "Math", math)?;
 
     let json = super::json::install(rt)?;
     put(rt, globals, "JSON", json)?;
@@ -1672,21 +1675,6 @@ fn array_from_async(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 /// Whether `value` is an instance of a JS class extending `Array` (a `list` of that class).
 pub(super) fn is_array_subclass_instance(rt: &Rt, value: Value) -> bool {
     value.is_obj() && type_rt(rt, &JS_ARRAY_CTOR).is_some_and(|ty| mro::is_subtype(rt.type_of(value), ty))
-}
-
-/// Whether the string `key` is an instance attribute of `obj` (an instance of a class
-/// extending `Array`) or a member of one of the JS classes between it and `Array`.
-pub(super) fn array_subclass_declares(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
-    let Some(text) = Gc::<Str>::exact(key) else { return Ok(false) };
-    let array = registered(rt, &JS_ARRAY_CTOR)?;
-    if let Some(storage) = objects::attrs::existing_dict(rt, obj)
-        && dict::lookup(rt, storage, key)?.is_some()
-    {
-        return Ok(true);
-    }
-    Ok(mro::mro_types(rt.type_of(obj))
-        .take_while(|&base| base != array)
-        .any(|base| mro::own_attribute(base, text).is_some()))
 }
 
 /// `super(...args)` of a class extending `Array`: fills the instance as `Array(...args)`.

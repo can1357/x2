@@ -68,7 +68,10 @@ const STATE: u32 = 4;
 /// The prototype's `[[Prototype]]` that `Object.setPrototypeOf` gave it (`None` for
 /// `null`); meaningful under [`PROTO_REPARENTED`].
 const PARENT: u32 = 5;
-const FIELDS: u16 = 6;
+/// The constructor's `[[Prototype]]` that `Object.setPrototypeOf` gave it (`None` for
+/// `null`); meaningful under [`CTOR_REPARENTED`].
+const CTOR_PARENT: u32 = 6;
+const FIELDS: u16 = 7;
 
 /// [`STATE`] bit: the prototype is not extensible.
 const PROTO_SEALED: i64 = 1;
@@ -84,6 +87,9 @@ const INSTANCE_DESCRIPTORS: i64 = 8;
 /// member, its prototype view has no own property (not even `constructor`) and is never
 /// exposed: `[[GetPrototypeOf]]` of its instances answers [`PARENT`].
 const INSTANCE_PROTO: i64 = 16;
+/// [`STATE`] bit: the constructor's `[[Prototype]]` is [`CTOR_PARENT`] rather than its
+/// base class.
+const CTOR_REPARENTED: i64 = 32;
 
 /// The classes [`set_instance_prototype`] made, as `(base, prototype, class)` triples in a
 /// flat list, most recent last, so that instances given the same prototype share one.
@@ -112,6 +118,15 @@ pub fn reflected_instance_storage(rt: &Rt, object: Value) -> Option<Gc<Dict>> {
     }
     let getter = mro::lookup_name(rt, class, Name::Dict).and_then(descr::native_def)?;
     core::ptr::eq(getter, &objects::typeops::SUBTYPE_DICT).then_some(map)
+}
+
+/// Whether `obj` is an instance of a JS class extending a builtin with a native payload
+/// (`Map`, `Date`, `String` …), whose own properties live in the instance storage that
+/// builtin lays out, with no Python `__dict__` attribute (and a `String` object's indices
+/// beside it): their own keys come from the JS internal methods.
+pub(super) fn extends_builtin(rt: &Rt, obj: Value) -> bool {
+    ordinary_instance(rt, obj)
+        && !mro::mro_types(rt.type_of(obj)).all(|base| is_js_class(base) || base == rt.ty(BuiltinType::Object))
 }
 
 /// These receivers cannot use a type-only Python attribute cache: an own JS getter
@@ -1439,7 +1454,7 @@ fn parent_override(rt: &Rt, class: Gc<Type>) -> Option<Value> {
 /// protocol and subtype checks then no longer describe it; every such change bumps the
 /// versions of the class and its subclasses.
 #[inline]
-pub(crate) fn reparented(rt: &Rt, class: Gc<Type>) -> bool {
+pub fn reparented(rt: &Rt, class: Gc<Type>) -> bool {
     let version = class.version.get();
     if version != 0 && class.js_ordinary_mro_version.get() == version {
         return false;
@@ -1458,36 +1473,111 @@ fn reparented_walk(rt: &Rt, class: Gc<Type>, version: u32) -> bool {
     false
 }
 
-/// `[[SetPrototypeOf]]` of a prototype view: any object or `null`, unless that makes a
-/// cycle or the view is not extensible. `None` for other values.
+/// `[[SetPrototypeOf]]` of a prototype view or a class: any object or `null`, unless that
+/// makes a cycle or the view or class is not extensible. `None` for other values.
 pub(super) fn set_prototype(rt: &mut Rt, obj: Value, proto: Value) -> PyResult<Option<Outcome>> {
-    let Some(class) = owner(obj) else { return Ok(None) };
-    if chain_parent(rt, Side::Proto, class)? == proto {
+    let Some((side, class)) = resolve(rt, obj) else { return Ok(None) };
+    if chain_parent(rt, side, class)? == proto {
         return Ok(Some(Ok(())));
     }
-    if !extensible(rt, Side::Proto, class) {
+    if !extensible(rt, side, class) {
         return Ok(Some(Err("Attempted to assign to readonly property.")));
     }
     rooted(rt, 2, |rt, roots| {
         roots.set(0, obj);
         roots.set(1, proto);
-        let mut next = proto;
-        for _ in 0..ops_helpers::MAX_CHAIN {
-            if next == obj {
-                return Ok(Some(Err("Cyclic __proto__ value")));
-            }
-            if next.is_none() || !is_js_object(next) {
-                break;
-            }
-            next = properties::object_prototype(rt, next)?;
+        if !properties::ordinary_chain_accepts(rt, obj, proto)? {
+            return Ok(Some(Err("Cyclic __proto__ value")));
         }
-        instance::set_field(rt, obj, PARENT, proto);
-        set_state_bit(rt, class, PROTO_REPARENTED)?;
+        let view = view_object(rt, class)?;
+        let (field, bit) = match side {
+            Side::Proto => (PARENT, PROTO_REPARENTED),
+            Side::Static => (CTOR_PARENT, CTOR_REPARENTED),
+        };
+        instance::set_field(rt, view, field, roots[1]);
+        set_state_bit(rt, class, bit)?;
         // Member loads, method caches, `instanceof` answers and traces that resolved
-        // through the Python bases miss from now on.
+        // through the Python bases miss from now on; a class's subclasses inherit its
+        // statics through it.
         slots::type_modified(rt, class, Change::Attribute)?;
         Ok(Some(Ok(())))
     })
+}
+
+/// Whether `Object.setPrototypeOf(class, parent)` replaced the `[[Prototype]]` of the class
+/// `class`, so `super(…)` in its constructor calls that parent rather than its Python base's
+/// `__init__` ([`reparented_super_constructor`]). Pinned by the class version.
+pub fn constructor_reparented(rt: &Rt, class: Gc<Type>) -> bool {
+    has_view(class) && state_bits(rt, class) & CTOR_REPARENTED != 0
+}
+
+/// `super(…)` in the derived constructor of `class`, whose constructor's `[[Prototype]]`
+/// `Object.setPrototypeOf` replaced: the callable that initializes `this` as that parent
+/// constructs, as `LOAD_SUPER_METHOD` stages it (`method`: the callable and its receiver,
+/// else a callable bound to `this` and `NO_SELF`). A class gives its `__init__`, a
+/// constructor function itself with `this` bound; anything else is a `TypeError`, as
+/// `super(…)` reports a parent that is not a constructor. `None` for a class whose parent
+/// was not replaced (Python's MRO answers).
+pub fn reparented_super_constructor(
+    rt: &mut Rt,
+    class: Gc<Type>,
+    this: Value,
+    method: bool,
+) -> PyResult<Option<(Value, Value)>> {
+    if !constructor_reparented(rt, class) {
+        return Ok(None);
+    }
+    let parent = constructor_parent(rt, class);
+    rooted(rt, 3, |rt, roots| {
+        roots.set(0, parent);
+        roots.set(1, this);
+        if let Some(base) = Gc::<Type>::downcast(parent) {
+            let Some(init) = mro::lookup_name(rt, base, Name::Init) else {
+                return Err(type_error(rt, "Super constructor has no initializer"));
+            };
+            roots.set(2, init);
+            if method && rt.has_type_flags(init, TypeFlags::METHOD_DESCRIPTOR) {
+                return Ok(Some((roots[2], roots[1])));
+            }
+            let bound = if slots::is_descriptor(rt, init) {
+                slots::descr_get(rt, init, Some(roots[1]), roots[0])?
+            } else {
+                init
+            };
+            return Ok(Some((bound, Value::NO_SELF)));
+        }
+        if is_js_object(parent) && !parent.is_none() && super::proxy::is_constructor(rt, parent)? {
+            if method {
+                let receiver = if binds_receiver(parent) { roots[1] } else { Value::NO_SELF };
+                return Ok(Some((roots[0], receiver)));
+            }
+            let bound = super::protos::bind_this(rt, roots[0], roots[1])?;
+            return Ok(Some((bound, Value::NO_SELF)));
+        }
+        let shown = if parent.is_none() { "null".to_owned() } else { ops_helpers::to_text(rt, parent)? };
+        Err(type_error(rt, format_args!("Super constructor {shown} of anonymous class is not a constructor")))
+    })
+}
+
+/// Whether `obj` is an instance whose `[[Prototype]]` `Object.setPrototypeOf` replaced
+/// ([`INSTANCE_PROTO`]): its own properties, then the chain from that prototype, answer
+/// every lookup.
+#[inline]
+pub(super) fn has_instance_proto(rt: &Rt, obj: Value) -> bool {
+    obj.is_obj() && {
+        let class = rt.type_of(obj);
+        has_view(class) && state_bits(rt, class) & INSTANCE_PROTO != 0
+    }
+}
+
+/// Whether a store to the ordinary instance `obj` is the ordinary `[[Set]]` along its JS
+/// chain: its class or a prototype on its chain was reparented, so Python's attribute
+/// protocol no longer describes the setters and read-only members it would meet.
+pub(super) fn follows_js_chain(rt: &Rt, obj: Value) -> bool {
+    ordinary_instance(rt, obj) && {
+        let class = rt.type_of(obj);
+        reparented(rt, class) && attribute::uses_generic_getattribute(rt, class)
+    }
 }
 
 /// `[[Get]]`/`HasProperty` of an instance of a [`reparented`] class: its own properties
@@ -1536,6 +1626,9 @@ fn function_of_base(rt: &Rt, base: Gc<Type>) -> Option<Value> {
 /// for), or `Function.prototype` past the JS classes and Python classes (`object`, builtin
 /// bases such as `Exception`).
 fn constructor_parent(rt: &Rt, class: Gc<Type>) -> Value {
+    if state_bits(rt, class) & CTOR_REPARENTED != 0 {
+        return instance::field(rt, class.js_prototype.get(), CTOR_PARENT);
+    }
     match first_base(class) {
         Some(base) if let Some(function) = function_of_base(rt, base) => function,
         Some(base)
@@ -1639,16 +1732,22 @@ fn static_lookup(rt: &mut Rt, class: Gc<Type>, receiver: Value, key: Value, read
                 }
                 break;
             }
-            // A JS function the class extends: its own properties and prototype chain.
+            // A `null` `[[Prototype]]` (`Object.setPrototypeOf(C, null)`) ends the chain.
+            None if next.is_none() => {
+                return Ok(if is_python_name(key) { None } else { Some(None) });
+            }
+            // A JS function the class extends, or any object `Object.setPrototypeOf` gave
+            // it: its own properties and prototype chain, getters run against `receiver`.
             None if next != state_rt(rt, &JS_FUNCTION_PROTO_KEY) => {
-                return rooted(rt, 2, |rt, roots| {
+                return rooted(rt, 3, |rt, roots| {
                     roots.set(0, key);
                     roots.set(1, receiver);
+                    roots.set(2, next);
                     if read {
-                        let value = ops_helpers::get_prop(rt, next, key)?;
+                        let value = super::proxy::get(rt, next, key, receiver)?;
                         Ok(Some(Some(value)))
                     } else {
-                        let found = ops_helpers::has_property(rt, next, key)?;
+                        let found = super::proxy::has(rt, next, key)?;
                         Ok(Some(found.then_some(Value::TRUE)))
                     }
                 });
@@ -1888,16 +1987,21 @@ pub(super) fn property(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyRes
     }
 }
 
-/// Lookup when a class prototype occurs inside another object's prototype chain.
+/// Lookup when a class prototype, or a class (`Object.setPrototypeOf(f, C)`, a class
+/// extending a class), occurs inside another object's prototype chain: getters run against
+/// `receiver`.
 pub(super) fn lookup_chain(rt: &mut Rt, proto: Value, receiver: Value, key: Value, read: bool) -> PyResult<Option<Option<Value>>> {
-    let Some(class) = owner(proto) else { return Ok(None) };
+    let Some((side, class)) = resolve(rt, proto) else { return Ok(None) };
     if !is_key(rt, key) {
         return Ok(Some(None));
     }
     if let Some(text) = Gc::<Str>::exact(key) {
         string::hash(rt, text);
     }
-    proto_lookup(rt, class, receiver, key, read).map(Some)
+    match side {
+        Side::Proto => proto_lookup(rt, class, receiver, key, read).map(Some),
+        Side::Static => static_lookup(rt, class, receiver, key, read),
+    }
 }
 
 /// `super[key]` in a method of the JS class `class` running with `this` = `receiver`:
@@ -2350,35 +2454,33 @@ pub(super) fn set_instance_prototype(rt: &mut Rt, obj: Value, proto: Value) -> P
     if !properties::object_extensible(rt, obj) {
         return Ok(Some(Err(properties::REFUSED_NOT_EXTENSIBLE)));
     }
-    rooted(rt, 2, |rt, roots| {
+    rooted(rt, 3, |rt, roots| {
         roots.set(0, obj);
         roots.set(1, proto);
-        let mut next = proto;
-        for _ in 0..ops_helpers::MAX_CHAIN {
-            if next == obj {
-                return Ok(Some(Err("Cyclic __proto__ value")));
-            }
-            if next.is_none() || !is_js_object(next) {
-                break;
-            }
-            next = properties::object_prototype(rt, next)?;
+        if !properties::ordinary_chain_accepts(rt, obj, proto)? {
+            return Ok(Some(Err("Cyclic __proto__ value")));
         }
-        let key = super::name(rt, "__class__")?;
-        if let Some(target) = class_of_prototype(rt, proto)? {
-            let target = target.value(rt);
-            match attribute::setattr(rt, obj, key, target) {
-                Ok(()) => return Ok(Some(Ok(()))),
-                Err(_) if rt.catch(objects::Exc::TypeError) => {}
-                Err(raised) => return Err(raised),
-            }
-        }
+        // Own descriptor attributes stay readable under the new class.
+        let described = descriptor_storage(rt, obj).is_some();
         let base = if state_bits(rt, class) & INSTANCE_PROTO != 0 {
             first_base(class).expect("an instance-prototype class has its base")
         } else {
             class
         };
-        let target = instance_proto_class(rt, base, proto)?.value(rt);
-        attribute::setattr(rt, obj, key, target)?;
+        let key = super::name(rt, "__class__")?;
+        // Returning to the instance's own root class switches directly back; any other
+        // prototype moves to an `INSTANCE_PROTO` subclass of `base` so the instance keeps
+        // its root class's private-field ownership and native internal slots.
+        let target_class = match class_of_prototype(rt, proto)? {
+            Some(target) if target == base => target,
+            _ => instance_proto_class(rt, base, proto)?,
+        };
+        roots.set(2, target_class.value(rt));
+        attribute::setattr(rt, roots[0], key, roots[2])?;
+        if described && state_bits(rt, target_class) & INSTANCE_DESCRIPTORS == 0 {
+            set_state_bit(rt, target_class, INSTANCE_DESCRIPTORS)?;
+            slots::type_modified(rt, target_class, Change::Attribute)?;
+        }
         Ok(Some(Ok(())))
     })
 }

@@ -70,8 +70,10 @@ pub(super) enum BuiltinReceiver {
     Generator,
     /// An immediate int, a float or a big int: `Number.prototype`.
     Number,
-    /// Unexpanded native `hasOwnProperty` for a `.call` site (never its virtual name/length).
-    HasOwnProperty,
+    /// A native function without JS own properties (so without a `[[Prototype]]`
+    /// override): `Function.prototype` (`call`, `apply`, `bind`), never for its virtual
+    /// `length` and `name`.
+    NativeFunction,
 }
 
 impl BuiltinReceiver {
@@ -82,10 +84,8 @@ impl BuiltinReceiver {
             Some(Self::Number)
         } else if AnyGen::downcast(object).is_some() {
             Some(Self::Generator)
-        } else if descr::native_def(object).is_some_and(|def| def.intrinsic == Some(objects::Intrinsic::JsHasOwnProperty))
-            && descr::native_js_properties(object).is_none()
-        {
-            Some(Self::HasOwnProperty)
+        } else if descr::native_def(object).is_some() && descr::native_js_properties(object).is_none() {
+            Some(Self::NativeFunction)
         } else {
             None
         }
@@ -100,7 +100,7 @@ impl BuiltinReceiver {
         match self {
             Self::Generator => &JS_GENERATOR_PROTO_KEY,
             Self::Number => &JS_NUMBER_PROTO_KEY,
-            Self::HasOwnProperty => &js_runtime::JS_FUNCTION_PROTO_KEY,
+            Self::NativeFunction => &js_runtime::JS_FUNCTION_PROTO_KEY,
         }
     }
 }
@@ -128,6 +128,11 @@ pub(super) enum Plan {
     // The attribute site's interned name remains rooted by its Code.
     Namespace { address: usize, version: u32, keys: u32, index: u32, name: Value },
     Method { address: usize, version: u32, function: Value, shadow: ShadowCheck, name: Value },
+    // A `Method` of the JS async generator type, whose objects inherit from their function's
+    // `prototype` first: valid while that is the untouched default, which neither the type
+    // version nor the object records (`js_runtime::async_generator_customized`, checked per
+    // hit). Never a baseline hint.
+    AsyncGeneratorMethod { version: u32, function: Value, shadow: ShadowCheck, name: Value },
     // Only fixed-name sites carry a name; Code already roots it. Computed sites
     // compare the operand to the key in the live, version-pinned entry.
     NativeEntry { version: u32, keys: u32, index: u32, name: Option<Value> },
@@ -271,6 +276,8 @@ impl Plan {
                 Self::Inline { address: b, .. } | Self::Method { address: b, .. },
             ) => a == b,
             (Self::NativeGetter { address: a, .. }, Self::NativeGetter { address: b, .. }) => a == b,
+            // One type: a newer version replaces the way.
+            (Self::AsyncGeneratorMethod { .. }, Self::AsyncGeneratorMethod { .. }) => true,
             (
                 Self::Prototype { start: a, .. }, Self::Prototype { start: b, .. },
             ) => a == b,
@@ -923,6 +930,10 @@ fn method_proto_start(rt: &mut Rt, object: Value, key: Value) -> Option<ProtoSta
     if let Some(function) = Gc::<Function>::exact(object)
         && function.code().has_flags(compiler::CodeFlags::JS)
     {
+        // A generator or async function looks in its kind's prototype first.
+        if !js_runtime::ordinary_function_kind(function) {
+            return None;
+        }
         let text = Gc::<Str>::exact(key)?;
         if matches!(string::narrow_units(&text), Some(b"length" | b"name" | b"prototype")) {
             // These may be virtual even when absent from the namespace.
@@ -938,9 +949,14 @@ fn method_proto_start(rt: &mut Rt, object: Value, key: Value) -> Option<ProtoSta
         return Some(ProtoStart::Function(guard));
     }
     if let Some(kind) = BuiltinReceiver::of(object) {
-        if kind == BuiltinReceiver::HasOwnProperty
-            && Gc::<Str>::exact(key).and_then(|s| string::narrow_units(&s).map(|bytes| bytes == b"call")) != Some(true)
+        if kind == BuiltinReceiver::Generator && !js_runtime::generator_default_start(rt, object) {
+            // A JS generator object inherits from its function's `prototype` first.
+            return None;
+        }
+        if kind == BuiltinReceiver::NativeFunction
+            && Gc::<Str>::exact(key).is_none_or(|s| matches!(string::narrow_units(&s), Some(b"length" | b"name")))
         {
+            // Its own `length` and `name` are virtual.
             return None;
         }
         return Some(ProtoStart::Builtin(kind));
@@ -1110,11 +1126,15 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
         // The slow path's Python tail: any method descriptor (a native one included) the
         // type's version pins, staged with the object as its receiver.
         if js_runtime::uses_python_methods(rt, object)
+            && !js_runtime::async_generator_customized(rt, object)
             && let Some((version, function, shadow)) = receiver_method(attrs::probe_load(rt, object, name).ok()?)
             // The NoDict check below reads the enrolled class's actual
             // expando slot and declines metadata or a shadowing own key.
             && (!native || matches!(shadow, ShadowCheck::NoDict { .. }))
         {
+            if js_runtime::is_async_generator(rt, object) {
+                return Some(Plan::AsyncGeneratorMethod { version, function, shadow, name });
+            }
             let address = rt.type_of(object).as_ptr().addr();
             return Some(Plan::Method { address, version, function, shadow, name });
         }
@@ -1135,6 +1155,10 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
     let instance = Gc::<Instance>::downcast(object)?;
     let ty = instance.ty();
     let address = ty.as_ptr().addr();
+    // Once a prototype on the JS chain of its instances was reparented, only the instance's
+    // own values are what its Python layout says: members of its Python bases may be off
+    // that chain (the version pins the answer).
+    let own_only = js_runtime::reparented(rt, ty);
     let load = |rt: &Rt, plan: LoadPlan| match plan {
         LoadPlan::InlineValue { type_version: version, index } => {
             Some(Plan::Inline { address, version, index })
@@ -1147,7 +1171,7 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
             Some(Plan::Getter { version, descriptor })
         }
         LoadPlan::Method { type_version: version, function, shadow }
-            if op == Op::JS_LOAD_METHOD && Gc::<Function>::exact(function).is_some() =>
+            if op == Op::JS_LOAD_METHOD && !own_only && Gc::<Function>::exact(function).is_some() =>
         {
             Some(Plan::Method { address, version, function, shadow, name })
         }
@@ -1537,23 +1561,50 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<Value> 
     }
 }
 
+/// Whether a type method `name` the type version `version` pins answers a method load on
+/// `object`: its type has that version and no own property shadows it (`shadow`).
+#[inline(always)]
+fn method_hit(rt: &Rt, object: Value, version: u32, shadow: ShadowCheck, name: Value) -> bool {
+    if rt.type_of(object).version.get() != version {
+        return false;
+    }
+    match shadow {
+        ShadowCheck::None => {}
+        ShadowCheck::NoDict { field } => {
+            let storage = instance::field(rt, object, field);
+            if !storage.is_unbound() {
+                let Some(map) = Gc::<Dict>::exact(storage) else { return false };
+                if dict::metadata(map).is_some() || dict::find_fast(rt, map, name) != Some(None) {
+                    return false;
+                }
+            }
+        }
+        ShadowCheck::NoDictAndUnset { field, index } => {
+            if instance::inline_value(object, index).is_some() {
+                return false;
+            }
+            let storage = instance::field(rt, object, field);
+            if !storage.is_unbound() {
+                let Some(map) = Gc::<Dict>::exact(storage) else { return false };
+                if dict::metadata(map).is_some() || dict::find_fast(rt, map, name) != Some(None) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 #[inline(always)]
 fn method_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<(Value, Value)> {
     let callable = match *plan {
         Plan::Method { version, function, shadow, name, .. } => {
-            if rt.type_of(object).version.get() != version {
-                return None;
-            }
-            if let ShadowCheck::NoDict { field } = shadow {
-                let storage = instance::field(rt, object, field);
-                if !storage.is_unbound() {
-                    let map = Gc::<Dict>::exact(storage)?;
-                    if dict::metadata(map).is_some() || dict::find_fast(rt, map, name)?.is_some() {
-                        return None;
-                    }
-                }
-            }
-            return Some((function, object));
+            return method_hit(rt, object, version, shadow, name).then_some((function, object));
+        }
+        Plan::AsyncGeneratorMethod { version, function, shadow, name } => {
+            // The version pins the async generator type.
+            return (method_hit(rt, object, version, shadow, name) && js_runtime::async_generator_default_start(rt, object))
+                .then_some((function, object));
         }
         Plan::TypedMember { version, keys, prototype, parent, name, function, field: None, .. } => {
             return typed_member_hit(rt, object, version, keys, prototype, parent, name).then_some((function, object));
@@ -1573,7 +1624,11 @@ fn method_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<(Valu
                 ProtoStart::Object(guard) if !Gc::<Dict>::exact(object).is_some_and(|map| guard.matches(map)) => return None,
                 ProtoStart::Function(guard) => {
                     let function = Gc::<Function>::exact(object)?;
-                    if !function.code().has_flags(compiler::CodeFlags::JS) { return None; }
+                    if !function.code().has_flags(compiler::CodeFlags::JS)
+                        || !js_runtime::ordinary_function_kind(function)
+                    {
+                        return None;
+                    }
                     match (guard, attrs::existing_dict(rt, object)) {
                         (None, None) => {}
                         (Some(guard), Some(map)) if guard.matches(map) => {}
@@ -1582,7 +1637,8 @@ fn method_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<(Valu
                 }
                 ProtoStart::Builtin(kind) if !kind.matches(object)
                     || (kind == BuiltinReceiver::Generator
-                        && crate::generator::AnyGen::downcast(object).is_some_and(|g| g.has_js_expando())) => return None,
+                        && (crate::generator::AnyGen::downcast(object).is_some_and(|g| g.has_js_expando())
+                            || !js_runtime::generator_default_start(rt, object))) => return None,
                 _ => {}
             }
             if let Some(prior) = prior
@@ -1656,6 +1712,9 @@ pub(super) fn mirror_first_way(site: &mut AttrCache, form: Op, object: Value) {
             {
                 slot |= INSTANCE_FIELD;
             }
+        }
+        (Op::JS_LOAD_METHOD_CACHED, Some(Plan::AsyncGeneratorMethod { version: v, function, .. })) => {
+            (version, slot, cached) = (v, ASYNC_GENERATOR_SHADOW, function);
         }
         (Op::JS_LOAD_METHOD_CACHED, Some(Plan::Dict { guard: DictGuard::Keys(keys), index, proto_type: 0 })) => {
             // Keys versions are unique: the receiver that has it is the dict trained on.
@@ -1793,14 +1852,16 @@ enum Holder {
 /// The method of a mirrored holder way ([`mirror_first_way`]) on `object`: the dict the
 /// site's kind names must still have the mirrored keys version, which pins the value slot.
 #[inline(always)]
-fn holder_method(site: &AttrCache, object: Value, keys: u32) -> Option<Value> {
+fn holder_method(rt: &Rt, site: &AttrCache, object: Value, keys: u32) -> Option<Value> {
     const OWN: u32 = Holder::Own as u32;
     const ARRAY: u32 = Holder::Array as u32;
     const GENERATOR: u32 = Holder::Generator as u32;
     let map = match site.index {
         OWN => Gc::<Dict>::exact(object)?,
         GENERATOR => {
-            if AnyGen::downcast(object)?.has_js_expando() {
+            // No own properties or `[[Prototype]]` override, and the function's `prototype`
+            // still the untouched default: the lookup starts at `Generator.prototype`.
+            if AnyGen::downcast(object)?.has_js_expando() || !js_runtime::generator_default_start(rt, object) {
                 return None;
             }
             Gc::<Dict>::exact(site.cached)?
@@ -1827,6 +1888,11 @@ fn holder_method(site: &AttrCache, object: Value, keys: u32) -> Option<Value> {
 /// `AttrCache::index` of a mirrored method whose receivers have no `__dict__` to shadow it.
 const NO_SHADOW_FIELD: u32 = u32::MAX;
 
+/// `AttrCache::index` of a mirrored [`Plan::AsyncGeneratorMethod`]: the hit requires the
+/// JS async generator object to start its lookups at the untouched default
+/// (`js_runtime::async_generator_default_start`, which also requires no own table).
+const ASYNC_GENERATOR_SHADOW: u32 = u32::MAX - 1;
+
 /// Flag on a mirrored method's shadow field ([`mirror_first_way`]): receivers of the
 /// mirrored type version are `Instance`s holding that field, so a hit reads it with no
 /// family or bounds test. Field indices are 16 bits wide.
@@ -1838,6 +1904,9 @@ const INSTANCE_FIELD: u32 = 1 << 31;
 fn unshadowed(rt: &Rt, object: Value, field: u32) -> bool {
     if field == NO_SHADOW_FIELD {
         return true;
+    }
+    if field == ASYNC_GENERATOR_SHADOW {
+        return js_runtime::async_generator_default_start(rt, object);
     }
     if field & INSTANCE_FIELD != 0 {
         // SAFETY: the flag is set only beside the type version of an `Instance` class with
@@ -2023,6 +2092,9 @@ pub(super) fn load_method_mono(rt: &Rt, site: &AttrCache, object: Value) -> Opti
                 Plan::Method { version, function, shadow, .. } => {
                     Some((version, (function, shadow_field(shadow))))
                 }
+                Plan::AsyncGeneratorMethod { version, function, .. } => {
+                    Some((version, (function, ASYNC_GENERATOR_SHADOW)))
+                }
                 _ => None,
             })
         };
@@ -2037,7 +2109,7 @@ pub(super) fn load_method_mono(rt: &Rt, site: &AttrCache, object: Value) -> Opti
             return None;
         }
         let callable = if site.type_addr != 0 {
-            holder_method(site, object, guard)?
+            holder_method(rt, site, object, guard)?
         } else {
             load_shortcut(site, object)?
         };

@@ -97,7 +97,14 @@ pub fn compile_script(source: &str, filename: &str) -> Result<(EvalCode, bool), 
 /// # Errors
 /// A syntax error in either part or in the whole function.
 pub fn compile_function(params: &str, body: &str) -> Result<EvalCode, CompileError> {
-    let wrap = |params: &str, body: &str| format!("(function anonymous({params}\n) {{\n{body}\n}})");
+    compile_function_kind("function", params, body)
+}
+
+/// [`compile_function`] for the function kind `keyword` spells: `function`, `function*`
+/// (`GeneratorFunction`), `async function` (`AsyncFunction`) or `async function*`
+/// (`AsyncGeneratorFunction`), compiling `keyword anonymous(params\n) {\nbody\n}`.
+pub fn compile_function_kind(keyword: &str, params: &str, body: &str) -> Result<EvalCode, CompileError> {
+    let wrap = |params: &str, body: &str| format!("({keyword} anonymous({params}\n) {{\n{body}\n}})");
     let mut arena = crate::ParseScratch::new(params.len().saturating_add(body.len()));
     function_expression(&wrap(params, ""), &arena)?;
     function_expression(&wrap("", body), &arena)?;

@@ -219,7 +219,7 @@ pub(super) fn set(rt: &mut Rt, items: Gc<List>, key: Value, value: Value) -> PyR
         if list::has_own_index(items, index) {
             return set_index(rt, items, index, value);
         }
-        if inherited_setter(rt, key, receiver, value)? {
+        if inherited_setter(rt, items, key, receiver, value)? {
             return Ok(());
         }
         if !extensible(rt, items) || (index >= list::len(items) && !length_writable(rt, storage)?) {
@@ -227,7 +227,7 @@ pub(super) fn set(rt: &mut Rt, items: Gc<List>, key: Value, value: Value) -> PyR
         }
         return set_index(rt, items, index, value);
     }
-    if inherited_setter(rt, key, receiver, value)? {
+    if inherited_setter(rt, items, key, receiver, value)? {
         return Ok(());
     }
     let storage = rooted(rt, 2, |rt, roots| {
@@ -264,16 +264,25 @@ fn assign(
     }
 }
 
-/// Runs a setter found on `Array.prototype`'s chain, or rejects a read-only inherited data
-/// property; `false` when the assignment defines an own property.
-fn inherited_setter(rt: &mut Rt, key: Value, receiver: Value, value: Value) -> PyResult<bool> {
-    let mut current = match Gc::<List>::exact(receiver) {
-        Some(items) => array_prototype(rt, items)?,
-        None => state_rt(rt, &JS_ARRAY_PROTO_KEY),
-    };
+/// Runs a setter found on the array's prototype chain (a subclass's prototype views
+/// included), or rejects a read-only inherited data property; `false` when the assignment
+/// defines an own property.
+fn inherited_setter(rt: &mut Rt, items: Gc<List>, key: Value, receiver: Value, value: Value) -> PyResult<bool> {
+    // The array's actual `[[Prototype]]`: an override, a class's prototype view or
+    // `Array.prototype`, then whatever objects follow it.
+    let mut current = array_prototype(rt, items)?;
     for _ in 0..MAX_CHAIN {
-        let Some(storage) = Gc::<Dict>::downcast(current) else { return Ok(false) };
-        if let Some(property) = properties::own(rt, storage, key)? {
+        if current.is_none() || current.is_undefined() {
+            return Ok(false);
+        }
+        if super::proxy::is_proxy(rt, current) {
+            // The proxy's `[[Set]]` (its trap, or the target's) finishes the assignment.
+            if !super::proxy::set(rt, current, key, value, receiver)? {
+                return Err(type_error(rt, "Cannot assign to read only property of object"));
+            }
+            return Ok(true);
+        }
+        if let Some(property) = properties::reflect_own(rt, current, key)? {
             if property.accessor() {
                 if property.setter().is_undefined() {
                     return Err(type_error(rt, "Cannot set a property which has only a getter"));
@@ -286,7 +295,7 @@ fn inherited_setter(rt: &mut Rt, key: Value, receiver: Value, value: Value) -> P
             }
             return Ok(false);
         }
-        current = properties::prototype_or_default(rt, storage);
+        current = properties::object_prototype(rt, current)?;
     }
     Ok(false)
 }

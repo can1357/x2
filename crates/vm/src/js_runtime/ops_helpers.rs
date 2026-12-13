@@ -20,7 +20,7 @@ use objects::{
 };
 
 use super::{
-    JS_ARRAY_PROTO_KEY, JS_ERROR_TYPE, JS_FUNCTION_PROTO_KEY, JS_GENERATOR_PROTO_KEY,
+    JS_ARRAY_PROTO_KEY, JS_ERROR_TYPE, JS_FUNCTION_PROTO_KEY,
     JS_NUMBER_PROTO_KEY, JS_OBJECT_PROTO_KEY, JS_RANGE_ERROR_TYPE, JS_REFERENCE_ERROR_TYPE,
     JS_STRING_PROTO_KEY, JS_SYNTAX_ERROR_TYPE, JS_TYPE_ERROR_TYPE, arguments, bigint, binds_receiver,
     call_this, globals, int_value, is_callable, name, new_str, number_value, promise, properties,
@@ -1020,9 +1020,29 @@ pub(super) fn with_converted<R>(
     op(rt, value)
 }
 
+/// Whether a lookup on `obj` starts at the receiver itself (`lookup_chain(obj, obj, …)`):
+/// a native iterator, whose prototype is a mutable intrinsic, a native wrapper, or a
+/// receiver whose `[[Prototype]]` `Object.setPrototypeOf` replaced ([`replaced_prototype`]).
+#[inline]
+fn walks_from_receiver(rt: &Rt, obj: Value) -> bool {
+    super::iterators::native_kind(rt, obj).is_some()
+        || globals::is_native_wrapper(rt, obj)
+        || replaced_prototype(rt, obj)
+}
+
+/// Whether `Object.setPrototypeOf` replaced the `[[Prototype]]` of `obj`, a native receiver
+/// ([`super::native_expando::prototype_override`]) or an instance of a JS class
+/// ([`super::class_prototype::has_instance_proto`]): its own properties, then the chain from
+/// that prototype, answer every lookup, and caches decline it.
+#[inline]
+pub(super) fn replaced_prototype(rt: &Rt, obj: Value) -> bool {
+    super::native_expando::prototype_override(rt, obj).is_some()
+        || super::class_prototype::has_instance_proto(rt, obj)
+}
+
 /// `key in obj`.
 pub fn has_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
-    if super::iterators::native_kind(rt, obj).is_some() || globals::is_native_wrapper(rt, obj) {
+    if walks_from_receiver(rt, obj) {
         let key = properties::key(rt, key)?;
         return Ok(lookup_chain(rt, obj, obj, key, false)?.is_some());
     }
@@ -1079,6 +1099,11 @@ pub fn has_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
         && let Some(found) = super::function_props::lookup(rt, function, obj, key, false)?
     {
         return Ok(found.is_some());
+    }
+    if let Some(proto) = super::iterators::generator_member_start(rt, obj) {
+        if super::native_props::expando_own(rt, obj, key)?.is_some() || lookup_chain(rt, proto, obj, key, false)?.is_some() {
+            return Ok(true);
+        }
     }
     match super::native_props::own(rt, obj, key)? {
         super::native_props::Own::Present(_) => return Ok(true),
@@ -1542,7 +1567,15 @@ pub(super) fn lookup_chain(rt: &mut Rt, start: Value, receiver: Value, key: Valu
                     Ok(super::proxy::has(rt, current, key)?.then_some(Value::TRUE))
                 };
             }
-            if super::native_expando::accepts(rt, current) || super::typed_array::is_buffer_family(current) {
+            // A receiver keeping JS own properties beside its payload, a JS class instance
+            // (on the chain of another object, or with a replaced prototype), or a native
+            // function: its own properties, then its `[[Prototype]]`, accessors and methods
+            // getting the original receiver rather than binding to this object.
+            if super::native_expando::accepts(rt, current)
+                || super::typed_array::is_buffer_family(current)
+                || super::class_prototype::ordinary_instance(rt, current)
+                || objects::descr::native_def(current).is_some()
+            {
                 if let Some(property) = properties::reflect_own(rt, current, key)? {
                     return if read { property.read(rt, receiver).map(Some) } else { Ok(Some(Value::TRUE)) };
                 }
@@ -1589,7 +1622,7 @@ fn primitive_prototype(rt: &Rt, obj: Value) -> Option<Value> {
 /// The symbol-keyed property `key` of `obj`; `read` runs accessors (`Get`), else it only
 /// reports presence (`HasProperty`).
 fn symbol_property(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<Option<Value>> {
-    if globals::is_native_wrapper(rt, obj) {
+    if globals::is_native_wrapper(rt, obj) || replaced_prototype(rt, obj) {
         return lookup_chain(rt, obj, obj, key, read);
     }
     if let Some(property) = super::native_props::expando_own(rt, obj, key)? {
@@ -1749,7 +1782,7 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
 
 fn get_ordinary_prop_uncached(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
     let key = if key.is_str() { key } else { js_to_string(rt, key)? };
-    if super::iterators::native_kind(rt, obj).is_some() || globals::is_native_wrapper(rt, obj) {
+    if walks_from_receiver(rt, obj) {
         return Ok(lookup_chain(rt, obj, obj, key, true)?.unwrap_or(Value::UNDEFINED));
     }
     let text = Gc::<Str>::exact(key);
@@ -1823,11 +1856,11 @@ fn get_ordinary_prop_uncached(rt: &mut Rt, obj: Value, key: Value) -> PyResult<V
         let proto = state_rt(rt, &JS_OBJECT_PROTO_KEY);
         return Ok(chain_lookup(rt, proto, key)?.unwrap_or(Value::UNDEFINED));
     }
-    if crate::generator::AnyGen::downcast(obj).is_some() {
-        let proto = state_rt(rt, &JS_GENERATOR_PROTO_KEY);
-        if let Some(value) = chain_lookup(rt, proto, key)? {
-            return Ok(value);
-        }
+    // A JS generator object inherits from its function's `prototype`.
+    if let Some(proto) = super::iterators::generator_member_start(rt, obj)
+        && let Some(value) = lookup_chain(rt, proto, obj, key, true)?
+    {
+        return Ok(value);
     }
     if let Some(function) = super::function_props::js_function(obj)
         && let Some(found) = super::function_props::lookup(rt, function, obj, key, true)?
@@ -1841,6 +1874,9 @@ fn get_ordinary_prop_uncached(rt: &mut Rt, obj: Value, key: Value) -> PyResult<V
         return Ok(found.unwrap_or(Value::UNDEFINED));
     }
     let found = match super::class_prototype::get_property(rt, obj, key)? {
+        // A class's whole static chain missed (it ends at `Function.prototype`, or at
+        // `null` once `Object.setPrototypeOf` cut it).
+        Some(None) => return Ok(Value::UNDEFINED),
         Some(found) => found,
         None if let Some((_, getter)) = text.and_then(|name| super::ordinary_getter(rt, obj, name)) => {
             return call_this(rt, getter.value(rt), obj, &[]);
@@ -1984,7 +2020,7 @@ fn set_symbol_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<
     {
         return Ok(());
     }
-    if super::class_prototype::descriptor_storage(rt, obj).is_some() {
+    if super::class_prototype::descriptor_storage(rt, obj).is_some() || super::class_prototype::follows_js_chain(rt, obj) {
         return store_instance_property(rt, obj, key, val);
     }
     if super::class_prototype::set_property(rt, obj, key, val)? {
@@ -2031,7 +2067,7 @@ pub(super) fn set_ordinary_prop(rt: &mut Rt, obj: Value, key: Value, val: Value)
         return properties::set(rt, storage, key, val);
     }
     let key = if key.is_str() { key } else { js_to_string(rt, key)? };
-    if super::class_prototype::descriptor_storage(rt, obj).is_some() {
+    if super::class_prototype::descriptor_storage(rt, obj).is_some() || super::class_prototype::follows_js_chain(rt, obj) {
         return store_instance_property(rt, obj, key, val);
     }
     let text = Gc::<Str>::exact(key);
@@ -2041,11 +2077,8 @@ pub(super) fn set_ordinary_prop(rt: &mut Rt, obj: Value, key: Value, val: Value)
         {
             return set_index(rt, items, index, val);
         }
-        // A member a class extending `Array` declares (an accessor, a method) is assigned
-        // through the class.
-        if Gc::<List>::exact(obj).is_none() && globals::array_subclass_declares(rt, obj, key)? {
-            return attribute::setattr(rt, obj, key, val);
-        }
+        // Ordinary `[[Set]]`: an accessor a class extending `Array` declares runs its setter,
+        // a method it declares is shadowed by an own property.
         return super::array_props::set(rt, items, key, val);
     }
     if obj.is_none() || obj.is_undefined() {
@@ -2056,7 +2089,10 @@ pub(super) fn set_ordinary_prop(rt: &mut Rt, obj: Value, key: Value, val: Value)
     match globals::store_key(key) {
         // An error's stack properties become ordinary own properties before a store.
         Some(globals::StoreKey::Stack) => globals::materialize_stack(rt, obj)?,
-        Some(globals::StoreKey::Proto) if super::class_prototype::set_instance_property(rt, obj, key, val)? => {
+        Some(globals::StoreKey::Proto)
+            if super::class_prototype::set_instance_property(rt, obj, key, val)?
+                || inherited_accessor_store(rt, obj, key, val)? =>
+        {
             return Ok(());
         }
         _ => {}
@@ -2080,6 +2116,31 @@ pub(super) fn set_ordinary_prop(rt: &mut Rt, obj: Value, key: Value, val: Value)
         }
         result => result,
     }
+}
+
+/// Ordinary `[[Set]]` of `key` on `obj` when `obj` lacks it and its prototype chain first meets
+/// it as an accessor with a setter, which runs with `obj` as `this` (`obj.__proto__ = p` meets
+/// `Object.prototype`'s). `false` for anything else: an own property, data on the chain, no
+/// property, or a proxy, which the receiver's own store protocol handles.
+fn inherited_accessor_store(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<bool> {
+    if properties::reflect_own(rt, obj, key)?.is_some() {
+        return Ok(false);
+    }
+    let mut current = properties::object_prototype(rt, obj)?;
+    for _ in 0..MAX_CHAIN {
+        if current.is_none() || current.is_undefined() || super::proxy::is_proxy(rt, current) {
+            return Ok(false);
+        }
+        if let Some(property) = properties::reflect_own(rt, current, key)? {
+            if !property.accessor() || property.setter().is_undefined() {
+                return Ok(false);
+            }
+            call_this(rt, property.setter(), obj, &[val])?;
+            return Ok(true);
+        }
+        current = properties::object_prototype(rt, current)?;
+    }
+    Ok(false)
 }
 
 /// A JS method read as a property (`const f = obj.method`) is the function itself: Python's
@@ -2147,11 +2208,14 @@ pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResu
         return method_with_receiver(rt, Some(value), obj);
     }
     let with_receiver = |found: Option<Value>| match found {
-        Some(method) if binds_receiver(method) => (method, obj),
+        // A native type's method descriptor (`Map.prototype.get` reached through a replaced
+        // prototype) takes the receiver too, as `call_this` passes it.
+        Some(method) if binds_receiver(method)
+            || matches!(objects::descr::native_entry(method), Some(objects::descr::NativeEntry::Unbound { .. })) => (method, obj),
         Some(method) => (method, Value::NO_SELF),
         None => (Value::UNDEFINED, Value::NO_SELF),
     };
-    if super::iterators::native_kind(rt, obj).is_some() || globals::is_native_wrapper(rt, obj) {
+    if walks_from_receiver(rt, obj) {
         let key = properties::key(rt, name)?;
         let found = lookup_chain(rt, obj, obj, key, true)?;
         return method_with_receiver(rt, found, obj);
@@ -2169,10 +2233,9 @@ pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResu
         let value = property.read(rt, obj)?;
         return method_with_receiver(rt, Some(value), obj);
     }
-    if descr_has_own_call(rt, obj, key)
-        && let Some(method) = super::own_data(rt, state_rt(rt, &JS_FUNCTION_PROTO_KEY), key)
-    {
-        return Ok(with_receiver(Some(method)));
+    if plain_native_function_key(rt, obj, key) {
+        let proto = state_rt(rt, &JS_FUNCTION_PROTO_KEY);
+        return Ok(with_receiver(chain_lookup(rt, proto, key)?));
     }
     if let Some(found) = super::class_prototype::reparented_instance_lookup(rt, obj, key, true)? {
         if let Some(method) = found && super::buffers::typed_array(&obj).is_some() {
@@ -2180,7 +2243,9 @@ pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResu
         }
         return Ok(with_receiver(found));
     }
-    if uses_python_methods(rt, obj) {
+    // A JS async generator's type methods are its prototype's while its lookup starts at
+    // an untouched default (`iterators::async_generator_customized`).
+    if uses_python_methods(rt, obj) && !super::iterators::async_generator_customized(rt, obj) {
         return python_method(rt, obj, key);
     }
     if let Some(window) = super::typed_array::get_method(rt, obj, key)? {
@@ -2210,11 +2275,10 @@ pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResu
         let value = get_prop(rt, obj, key)?;
         return Ok(with_receiver(Some(value)));
     }
-    if crate::generator::AnyGen::downcast(obj).is_some() {
-        let proto = state_rt(rt, &JS_GENERATOR_PROTO_KEY);
-        if let Some(method) = chain_lookup(rt, proto, key)? {
-            return Ok(with_receiver(Some(method)));
-        }
+    if let Some(proto) = super::iterators::generator_member_start(rt, obj)
+        && let Some(method) = lookup_chain(rt, proto, obj, key, true)?
+    {
+        return Ok(with_receiver(Some(method)));
     }
     if let Some(function) = super::function_props::js_function(obj)
         && let Some(found) = super::function_props::lookup(rt, function, obj, key, true)?
@@ -2239,7 +2303,7 @@ pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResu
                     return Ok((value, Value::NO_SELF));
                 }
             }
-            Some(None) => {}
+            Some(None) => return Ok((Value::UNDEFINED, Value::NO_SELF)),
         }
         let proto = state_rt(rt, &JS_FUNCTION_PROTO_KEY);
         return Ok(with_receiver(chain_lookup(rt, proto, key)?));
@@ -2247,11 +2311,15 @@ pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResu
     python_method(rt, obj, key)
 }
 
-fn descr_has_own_call(rt: &Rt, object: Value, key: Value) -> bool {
-    key.is_str() && objects::descr::native_def(object).is_some_and(|def| def.intrinsic == Some(objects::Intrinsic::JsHasOwnProperty))
+/// Whether a method load of the string `key` on `object` reads `Function.prototype`'s chain
+/// alone: a native function without JS own properties (nor `[[Prototype]]` override), for a
+/// key other than its virtual `length` and `name` (`nativeFn.call`, `.apply`, `.bind`).
+/// What the method caches' `NativeFunction` receivers prove per hit.
+fn plain_native_function_key(rt: &Rt, object: Value, key: Value) -> bool {
+    objects::descr::native_def(object).is_some()
         && objects::descr::native_js_properties(object).is_none()
-        && Gc::<Str>::exact(key).is_some_and(|s| str_is(s, "call"))
-        && !super::proxy::is_proxy(rt, object)
+        && Gc::<Str>::exact(key).is_some_and(|s| !str_is(s, "length") && !str_is(s, "name"))
+        && !replaced_prototype(rt, object)
 }
 
 /// Whether `JS_LOAD_METHOD` can use Python's `LOAD_METHOD` ([`python_method`]).
@@ -2308,7 +2376,10 @@ fn method_with_receiver(rt: &mut Rt, found: Option<Value>, obj: Value) -> PyResu
         Some(method) if super::proxy::is_proxy(rt, method) && is_callable(rt, method) => {
             (super::proxy::bind_method(rt, method, obj)?, Value::NO_SELF)
         }
-        Some(method) if binds_receiver(method) => (method, obj),
+        // A native type's method descriptor (`Map.prototype.get` reached through a replaced
+        // prototype) takes the receiver too, as `call_this` passes it.
+        Some(method) if binds_receiver(method)
+            || matches!(objects::descr::native_entry(method), Some(objects::descr::NativeEntry::Unbound { .. })) => (method, obj),
         Some(method) => (method, Value::NO_SELF),
         None => (Value::UNDEFINED, Value::NO_SELF),
     })

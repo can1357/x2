@@ -1,0 +1,15 @@
+call, apply and bind on natives 126038
+one site, many natives [2,2,4,0,"1",false,2,4.47213595499958]
+this reaches natives taking it [["e","l"],true,"1-2","[object Null]","[object Array]"]
+missing this [100,null,0,""]
+bound natives [42700,"bound max",1,"function"]
+own call on a native ["own",4,3]
+replaced prototype of a native ["proto","papply",2,"undefined"]
+Function.prototype changes ["patched","patched",4,"extra:sqrt","undefined"]
+virtual own keys ["max",2,"function",false]
+apply with array-likes 33114
+bound name and length ["bound f",2,"bound bound f",1,"bound max",0,["t",1,2,3],"bound f",2,"bound renamed",9]
+bound own properties [["length","name"],{"value":"bound parseInt","writable":false,"enumerable":false,"configurable":true},["length","name","extra"],["",false,true],9,7,true]
+bound name read late ["own","bound bound g","bound bound bound g",0]
+hot bind 90001
+hot bound calls ["t0","bound who","bound who","t1","bound who","bound who","t2","bound renamed","bound who",585040,["u",1,2],"ox"]

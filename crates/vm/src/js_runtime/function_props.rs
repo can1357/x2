@@ -52,6 +52,75 @@ fn builtin(function: Gc<Function>, key: Value) -> Option<Builtin> {
     }
 }
 
+/// Whether `function` is a generator or async generator function, whose generator objects
+/// inherit from its `prototype`.
+fn generator_kind(function: Gc<Function>) -> bool {
+    let code = function.code();
+    code.has_flags(CodeFlags::GENERATOR) || code.has_flags(CodeFlags::ASYNC_GENERATOR)
+}
+
+/// Before a generator function's `prototype` first changes: keeps its original value (made
+/// now if nobody read it yet), the `[[Prototype]]` of the generator objects it made so far
+/// ([`generator_prototype`]); later ones take the new value when created
+/// ([`adopt_generator_prototype`]).
+fn keep_original_prototype(rt: &mut Rt, function: Gc<Function>) -> PyResult<()> {
+    if storage(function).is_some_and(|storage| properties::stashed(rt, storage).is_some()) {
+        return Ok(());
+    }
+    let key = rt.name(objects::Name::Prototype);
+    let Some(current) = own(rt, function, key)? else { return Ok(()) };
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, current.value());
+        let storage = storage_or_new(rt, function)?;
+        properties::stash(rt, storage, roots[0])
+    })
+}
+
+/// The `[[Prototype]]` the generator object of `function` (a JS generator or async
+/// generator function) has unless its own table overrides it: the function's original
+/// `prototype` once that changed, else its `prototype`, made now if nobody read it yet
+/// (an object: the property is a non-configurable data property, and only a change keeps
+/// a non-object, which [`adopt_generator_prototype`] replaces).
+pub(super) fn generator_prototype(rt: &mut Rt, function: Gc<Function>) -> PyResult<Value> {
+    if let Some(original) = storage(function).and_then(|storage| properties::stashed(rt, storage)) {
+        return Ok(original);
+    }
+    let key = rt.name(objects::Name::Prototype);
+    Ok(own(rt, function, key)?.map_or(Value::UNDEFINED, |property| property.value()))
+}
+
+/// Where a lookup on a generator object of `function` without an own table continues: as
+/// [`generator_prototype`], but with no allocation: `None` while that is a `prototype` nobody
+/// made yet (a fresh object with no properties, so the lookup goes on at its prototype).
+pub(super) fn generator_lookup_start(rt: &Rt, function: Gc<Function>) -> Option<Value> {
+    let storage = storage(function)?;
+    if let Some(original) = properties::stashed(rt, storage) {
+        return Some(original);
+    }
+    let key = rt.name(objects::Name::Prototype);
+    dict::lookup_fast(rt, storage, key).flatten()
+}
+
+/// Gives the new generator object `object` of `function` the `[[Prototype]]` the function's
+/// changed `prototype` names (`%GeneratorPrototype%` or its async sibling, `fallback`, for a
+/// non-object), as `OrdinaryCreateFromConstructor` reads it at creation. Nothing for a
+/// function whose `prototype` never changed: its objects follow [`generator_prototype`].
+pub(super) fn adopt_generator_prototype(rt: &mut Rt, function: Gc<Function>, object: Value, fallback: Value) -> PyResult<()> {
+    let Some(storage) = storage(function) else { return Ok(()) };
+    if properties::stashed(rt, storage).is_none() {
+        return Ok(());
+    }
+    let key = rt.name(objects::Name::Prototype);
+    let current = dict::lookup_fast(rt, storage, key).flatten().unwrap_or(Value::UNDEFINED);
+    let proto = if is_js_object(current) && !current.is_none() { current } else { fallback };
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, object);
+        roots.set(1, proto);
+        let own = super::native_expando::materialize(rt, roots[0])?.expect("a JS generator's property table");
+        properties::override_prototype(rt, own, roots[1])
+    })
+}
+
 /// Constructors and generators have a `prototype`.
 fn has_prototype(function: Gc<Function>) -> bool {
     let code = function.code();
@@ -65,8 +134,29 @@ fn storage(rt: &Rt, function: Gc<Function>) -> Option<Gc<Dict>> {
 }
 
 fn storage_or_new(rt: &mut Rt, function: Gc<Function>) -> PyResult<Gc<Dict>> {
+    if generator_kind(function) {
+        // A `prototype` (or its stash) can only enter a generator function's table here.
+        let flag = if function.code().has_flags(CodeFlags::ASYNC_GENERATOR) { &ASYNC_GENERATOR_TABLES } else { &GENERATOR_TABLES };
+        flag.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     let value = function.value(rt);
     Ok(attrs::instance_dict(rt, value)?.expect("functions have a __dict__"))
+}
+
+/// Set once some JS generator function (async generator function) of any runtime in this
+/// process wrote its own property table through this module ([`storage_or_new`]): until then
+/// no generator object's lookup can start anywhere but at `%GeneratorPrototype%` (its async
+/// sibling), whatever the object's function, which the method caches check before reading
+/// the function. Process-wide, so only ever conservative.
+static GENERATOR_TABLES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// See [`GENERATOR_TABLES`].
+static ASYNC_GENERATOR_TABLES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether a JS generator function (async when `asynchronous`) may hold a `prototype` of its
+/// own ([`GENERATOR_TABLES`]).
+#[inline(always)]
+pub(super) fn generator_tables(asynchronous: bool) -> bool {
+    if asynchronous { &ASYNC_GENERATOR_TABLES } else { &GENERATOR_TABLES }.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 fn deleted(rt: &mut Rt, storage: Option<Gc<Dict>>, key: Value) -> PyResult<bool> {
@@ -77,6 +167,30 @@ fn deleted(rt: &mut Rt, storage: Option<Gc<Dict>>, key: Value) -> PyResult<bool>
 fn has_metadata_entry(rt: &mut Rt, storage: Gc<Dict>, key: Value) -> PyResult<bool> {
     let Some(data) = dict::metadata(storage) else { return Ok(false) };
     Ok(dict::lookup(rt, data, key)?.is_some_and(|entry| entry != DELETED))
+}
+
+/// Whether `function`'s `name` and `length` are still its built-in ones: no in-place rename
+/// changed `FunctionField::Name` from its immutable `code.name()`, and no own property table
+/// holds (or deleted) either.
+pub(super) fn builtin_name_length(function: Gc<Function>) -> bool {
+    if function.field(FunctionField::Name) != function.code().name() {
+        return false;
+    }
+    let names = |map: Gc<Dict>| {
+        let mut cursor = 0;
+        while let Some((key, _)) = dict::next_item(map, &mut cursor) {
+            if Gc::<Str>::exact(key).is_some_and(|text| str_is(text, "length") || str_is(text, "name")) {
+                return true;
+            }
+        }
+        false
+    };
+    storage(function).is_none_or(|storage| !names(storage) && dict::metadata(storage).is_none_or(|data| !names(data)))
+}
+
+/// `function`'s built-in `length`, whatever its own properties say now.
+pub(super) fn builtin_length(rt: &mut Rt, function: Gc<Function>) -> PyResult<Value> {
+    builtin_value(rt, function, Builtin::Length)
 }
 
 /// The default value of a built-in key.
@@ -121,7 +235,7 @@ const fn builtin_flags(which: Builtin) -> (bool, bool, bool) {
 
 /// `[[GetOwnProperty]]`.
 pub(super) fn own(rt: &mut Rt, function: Gc<Function>, key: Value) -> PyResult<Option<Property>> {
-    let storage = storage(rt, function);
+    let storage = storage(function);
     let which = builtin(function, key);
     if let Some(storage) = storage
         && let Some(property) = properties::own(rt, storage, key)?
@@ -150,6 +264,9 @@ fn save(rt: &mut Rt, function: Gc<Function>, key: Value, property: Property) -> 
         roots.set(1, property.value());
         roots.set(2, property.getter());
         roots.set(3, property.setter());
+        if builtin(function, key) == Some(Builtin::Prototype) && generator_kind(function) {
+            keep_original_prototype(rt, function)?;
+        }
         let storage = storage_or_new(rt, function)?;
         if builtin(function, key).is_some() {
             // Record the attributes even when they are the ordinary defaults, which would
@@ -167,9 +284,39 @@ fn save(rt: &mut Rt, function: Gc<Function>, key: Value, property: Property) -> 
 
 /// The function's `[[Prototype]]`.
 pub(super) fn prototype(rt: &Rt, function: Gc<Function>) -> Value {
-    storage(rt, function)
+    storage(function)
         .and_then(|storage| properties::prototype(rt, storage))
-        .unwrap_or_else(|| state_rt(rt, &JS_FUNCTION_PROTO_KEY))
+        .unwrap_or_else(|| default_prototype(rt, function))
+}
+
+/// Code flags of the function kinds whose `[[Prototype]]` is not `Function.prototype`.
+const KIND_FLAGS: u32 = CodeFlags::GENERATOR.bits() | CodeFlags::COROUTINE.bits() | CodeFlags::ASYNC_GENERATOR.bits();
+
+/// Whether the JS function `function` is an ordinary function (a plain, arrow, method or
+/// class constructor function), whose `[[Prototype]]` starts as `Function.prototype`, rather
+/// than a generator or async function. Fixed by its code.
+#[inline]
+pub fn ordinary_kind(function: Gc<Function>) -> bool {
+    function.code().flags() & KIND_FLAGS == 0
+}
+
+/// The `[[Prototype]]` a JS function is created with: `%GeneratorFunction.prototype%`,
+/// `%AsyncFunction.prototype%` or `%AsyncGeneratorFunction.prototype%` by its kind, else
+/// `Function.prototype`.
+pub(super) fn default_prototype(rt: &Rt, function: Gc<Function>) -> Value {
+    let code = function.code();
+    let key = if ordinary_kind(function) {
+        &JS_FUNCTION_PROTO_KEY
+    } else if code.has_flags(CodeFlags::ASYNC_GENERATOR) {
+        &super::JS_ASYNC_GENERATOR_FUNCTION_PROTO_KEY
+    } else if code.has_flags(CodeFlags::GENERATOR) {
+        &super::JS_GENERATOR_FUNCTION_PROTO_KEY
+    } else {
+        &super::JS_ASYNC_FUNCTION_PROTO_KEY
+    };
+    let proto = state_rt(rt, key);
+    // Functions made while the runtime installs itself precede the kinds' prototypes.
+    if proto.is_unbound() { state_rt(rt, &JS_FUNCTION_PROTO_KEY) } else { proto }
 }
 
 /// `[[Get]]` (`read`) or `HasProperty` of the JS function `function`, its own properties
@@ -186,8 +333,13 @@ pub(super) fn lookup(
         let value = if read { property.read(rt, receiver)? } else { Value::TRUE };
         return Ok(Some(Some(value)));
     }
-    let Some(proto) = storage(rt, function).and_then(|storage| properties::prototype(rt, storage)) else {
-        return Ok(None);
+    // A generator or async function's own kind prototype comes before `Function.prototype`
+    // (on its chain): the whole chain answers. An ordinary function without an override
+    // leaves the rest to the caller.
+    let proto = match storage(function).and_then(|storage| properties::prototype(rt, storage)) {
+        Some(proto) => proto,
+        None if ordinary_kind(function) => return Ok(None),
+        None => default_prototype(rt, function),
     };
     rooted(rt, 2, |rt, roots| {
         roots.set(0, key);
@@ -198,7 +350,7 @@ pub(super) fn lookup(
 
 /// A JS assignment; `false` leaves a plain store to Python's attribute protocol.
 pub(super) fn set(rt: &mut Rt, function: Gc<Function>, key: Value, value: Value) -> PyResult<bool> {
-    let storage = storage(rt, function);
+    let storage = storage(function);
     if builtin(function, key).is_none() && storage.is_none_or(|storage| dict::metadata(storage).is_none()) {
         return Ok(false);
     }
@@ -291,7 +443,7 @@ fn renames_in_place(rt: &mut Rt, function: Gc<Function>, key: Value, property: P
     {
         return Ok(false);
     }
-    let Some(storage) = storage(rt, function) else { return Ok(true) };
+    let Some(storage) = storage(function) else { return Ok(true) };
     Ok(properties::own(rt, storage, key)?.is_none() && !has_metadata_entry(rt, storage, key)? && !deleted(rt, Some(storage), key)?)
 }
 
@@ -318,7 +470,7 @@ pub(super) fn delete(rt: &mut Rt, function: Gc<Function>, key: Value) -> PyResul
 
 /// `[[OwnPropertyKeys]]`: the built-in keys, the other string keys, then the symbols.
 pub(super) fn own_keys(rt: &mut Rt, function: Gc<Function>) -> PyResult<Gc<List>> {
-    let storage = storage(rt, function);
+    let storage = storage(function);
     let mut keys = Vec::new();
     for name in ["length", "name", "prototype"] {
         let key = super::name(rt, name)?;
@@ -355,7 +507,7 @@ pub(super) fn own_keys(rt: &mut Rt, function: Gc<Function>) -> PyResult<Gc<List>
 }
 
 pub(super) fn extensible(rt: &Rt, function: Gc<Function>) -> bool {
-    storage(rt, function).is_none_or(|storage| properties::extensible(rt, storage))
+    storage(function).is_none_or(|storage| properties::extensible(rt, storage))
 }
 
 pub(super) fn prevent_extensions(rt: &mut Rt, function: Gc<Function>) -> PyResult<()> {

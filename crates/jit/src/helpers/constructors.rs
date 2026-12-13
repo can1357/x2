@@ -38,7 +38,22 @@ super::js_helpers!(constructors;
         Effects::ALLOC.with(Effects::STORE).with(Effects::LOAD)),
     /// An object constructor result replaces the allocated receiver; any primitive does not.
     JS_NEW_RESULT => ("js_new_result", new_result, &[VL, VL], IrType::VAL, Effects::PURE),
+    /// `target.bind(this, a?, b?)` (the count of bound arguments first) when the target has
+    /// its built-in `name` and `length`; `MISSING`, nothing made, for any other target.
+    JS_BIND => ("js_bind", bind, &[TH, ArgKind::I64, VL, VL, VL, VL], IrType::VAL, Effects::ALLOC),
 );
+
+/// # Safety
+/// `th` is published at the call site; `count` is at most 2.
+unsafe extern "C" fn bind(th: *mut Thread, count: usize, target: Value, this: Value, a: Value, b: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let state = [target, this, a, b];
+    match vm::js_runtime::bind_intrinsic(rt, &state[..2 + count]) {
+        Some(result) => allocated(rt, result),
+        None => Value::MISSING.to_bits(),
+    }
+}
 
 /// # Safety
 /// `th` is published at the call site; the argument count and callable were guarded at recording.

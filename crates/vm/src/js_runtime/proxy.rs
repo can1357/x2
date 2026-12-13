@@ -29,7 +29,7 @@ use super::modules;
 use super::properties::{self, Descriptor, Outcome, Property};
 use super::{
     JS_OBJECT_PROTO_KEY, JsNewPlan, add_natives, arg, call_this, int_value, is_callable,
-    is_js_object, name, new_proto_dict_rt, new_str, put, registered, state_rt, symbols,
+    is_js_object, name, new_proto_dict_rt, put, registered, state_rt, symbols,
     type_error, vm_of,
 };
 use crate::function::Function;
@@ -190,9 +190,8 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
         roots.set(0, reflect);
         let namespace = Gc::<Dict>::exact(reflect).expect("fresh dict");
         add_natives(rt, namespace, REFLECT_FUNCTIONS)?;
-        let tag = new_str(rt, "Reflect")?;
-        let tag_key = symbols::to_string_tag(rt);
-        dict::setitem(rt, namespace, tag_key, tag)?;
+        properties::hide_entries(rt, namespace)?;
+        // `Reflect[Symbol.toStringTag]` comes with the other namespaces' (`layouts`).
         put(rt, globals, "Reflect", reflect)
     })
 }
@@ -906,7 +905,8 @@ fn ordinary_set(rt: &mut Rt, object: Value, key: Value, value: Value, receiver: 
         if super::js_array(rt, object).is_none()
             && !super::native_props::applies(rt, object)
             && !super::typed_array::is_buffer_family(object)
-            && super::class_prototype::descriptor_storage(rt, object).is_none() {
+            && super::class_prototype::descriptor_storage(rt, object).is_none()
+            && !super::class_prototype::follows_js_chain(rt, object) {
             super::ops_helpers::set_prop(rt, object, key, value)?;
             return Ok(true);
         }
@@ -976,6 +976,9 @@ pub(super) fn delete(rt: &mut Rt, object: Value, key: Value) -> PyResult<bool> {
         }
         if let Some(outcome) = super::class_prototype::delete_property(rt, object, key)? {
             return Ok(outcome.is_ok());
+        }
+        if let Some(function) = super::function_props::js_function(object) {
+            return Ok(super::function_props::delete(rt, function, key)?.is_ok());
         }
         return Ok(js_truthy(super::js_delete_prop(rt, Value::NONE, &[object, key])?));
     }

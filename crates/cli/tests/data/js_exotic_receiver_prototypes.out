@@ -1,0 +1,76 @@
+array subclass: an own property shadows a method [9,["0","1","peek"],true,2]
+array subclass: an inherited setter runs [1,5,5,["0"]]
+array subclass: a getter without setter refuses throws TypeError
+array subclass: an Array.prototype name becomes own [7,["0","map"],"function"]
+array subclass: hot stores of a method name 1100
+array subclass: setPrototypeOf [true,3,"mine",true,"mine",["p"],true,false]
+array subclass: __proto__ store [true,4,false]
+array subclass: null prototype [null,"undefined",false]
+array subclass: cycle refused throws TypeError
+array subclass: non-extensible refused throws TypeError
+array subclass: same prototype accepted "ok"
+Map: setPrototypeOf [true,3,"mine",true,"mine",["p"],true,false]
+Map: __proto__ store [true,4,false]
+Map: null prototype [null,"undefined",false]
+Map: cycle refused throws TypeError
+Map: non-extensible refused throws TypeError
+Map: same prototype accepted "ok"
+Set: setPrototypeOf [true,3,"mine",true,"mine",["p"],true,false]
+Set: __proto__ store [true,4,false]
+Set: null prototype [null,"undefined",false]
+Set: cycle refused throws TypeError
+Set: non-extensible refused throws TypeError
+Set: same prototype accepted "ok"
+WeakMap: setPrototypeOf [true,3,"mine",true,"mine",["p"],true,false]
+WeakMap: __proto__ store [true,4,false]
+WeakMap: null prototype [null,"undefined",false]
+WeakMap: cycle refused throws TypeError
+WeakMap: non-extensible refused throws TypeError
+WeakMap: same prototype accepted "ok"
+Date: setPrototypeOf [true,3,"mine",true,"mine",["p"],true,false]
+Date: __proto__ store [true,4,false]
+Date: null prototype [null,"undefined",false]
+Date: cycle refused throws TypeError
+Date: non-extensible refused throws TypeError
+Date: same prototype accepted "ok"
+Promise: setPrototypeOf [true,3,"mine",true,"mine",["p"],true,false]
+Promise: __proto__ store [true,4,false]
+Promise: null prototype [null,"undefined",false]
+Promise: cycle refused throws TypeError
+Promise: non-extensible refused throws TypeError
+Promise: same prototype accepted "ok"
+Error subclass: setPrototypeOf [true,3,"mine",true,"mine",["p"],true,false]
+Error subclass: __proto__ store [true,4,false]
+Error subclass: null prototype [null,"undefined",false]
+Error subclass: cycle refused throws TypeError
+Error subclass: non-extensible refused throws TypeError
+Error subclass: same prototype accepted "ok"
+arguments: setPrototypeOf [true,3,"mine",true,"mine",[7,8],true,true]
+arguments: __proto__ store [true,4,false]
+arguments: null prototype [null,"undefined",false]
+arguments: cycle refused throws TypeError
+arguments: non-extensible refused throws TypeError
+arguments: same prototype accepted "ok"
+String wrapper: setPrototypeOf [true,3,"mine",true,"mine",["p"],true,false]
+String wrapper: __proto__ store [true,4,false]
+String wrapper: null prototype [null,"undefined",false]
+String wrapper: cycle refused throws TypeError
+String wrapper: non-extensible refused throws TypeError
+String wrapper: same prototype accepted "ok"
+Number wrapper: setPrototypeOf [true,3,"mine",true,"mine",["p"],true,false]
+Number wrapper: __proto__ store [true,4,false]
+Number wrapper: null prototype [null,"undefined",false]
+Number wrapper: cycle refused throws TypeError
+Number wrapper: non-extensible refused throws TypeError
+Number wrapper: same prototype accepted "ok"
+Map iterator: setPrototypeOf [true,3,"mine",true,"mine",["p"],true,false]
+Map iterator: __proto__ store [true,4,false]
+Map iterator: null prototype [null,"undefined",false]
+Map iterator: cycle refused throws TypeError
+Map iterator: non-extensible refused throws TypeError
+Map iterator: same prototype accepted "ok"
+arguments keep their elements [7,8,2,1,[7,8]]
+string wrapper keeps its characters ["a",2,1,"undefined"]
+map keeps its entries [2,1,"extra",true]
+hot method loads see a replaced prototype 1200
+function __proto__ store [true,5,[]]

@@ -1519,6 +1519,7 @@ fn js_uses_py_attr(rec: &Recorder, object: Value) -> bool {
         && AnyGen::downcast(object).is_none()
         && !js_runtime::uses_class_prototype_protocol(access::runtime(rec), object)
         && !js_runtime::uses_instance_descriptors(access::runtime(rec), object)
+        && !js_runtime::reparented(access::runtime(rec), access::runtime(rec).type_of(object))
         && !js_runtime::native_expando_receiver(access::runtime(rec), object)
         && !typed_array::is_buffer_family(object)
 }
@@ -3527,7 +3528,7 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         Some(Some((next, live)))
     } else if object.is_dict()
         && let Some(observed) = js_runtime::own_data(access::runtime(rec), object, name)
-        && (Gc::<Function>::exact(observed).is_some() || is_native_function(observed))
+        && Gc::<Function>::exact(observed).is_some()
         // Other properties on this receiver may be accessors. Only this name's
         // descriptor matters; named_property checks the live data slot on a hit.
         && let Some(value) = named_site_property(rec, insn, name, text)?
@@ -3552,11 +3553,15 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         chain_property(rec, object, Some(insn.b), key, true)?
     } else if js_runtime::array_subclass_items(access::runtime(rec), object).is_some() {
         array_subclass_property(rec, insn.b, object, key)?
-    } else if AnyGen::downcast(object).is_some() {
+    } else if let Some(generator) = AnyGen::downcast(object) {
         let receiver = rec.get(insn.b)?;
         access::guard_type_is(rec, receiver, access::runtime(rec).type_of(object))?;
-        let proto = vm(rec).state(&js_runtime::JS_GENERATOR_PROTO_KEY);
-        chain_property(rec, proto, None, key, true)?.filter(|found| found.is_some())
+        if guard_generator_default_start(rec, receiver, generator)? {
+            let proto = vm(rec).state(&js_runtime::JS_GENERATOR_PROTO_KEY);
+            chain_property(rec, proto, None, key, true)?.filter(|found| found.is_some())
+        } else {
+            None
+        }
     } else if let Some(version) = js_runtime::bare_promise_version(access::runtime(rec), object) {
         // An exact Promise without own properties, as the interpreter's site caches it
         // (`ProtoStart::Promise`): its class version pins the native layout and where the
@@ -3569,18 +3574,16 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         } else {
             None
         }
-    } else if string::narrow_units(&text) == Some(b"apply")
-        && js_runtime::apply::pristine_native(access::runtime(rec), object)
-        || string::narrow_units(&text) == Some(b"call")
-            && objects::descr::native_def(object).is_some_and(|def| def.intrinsic == Some(objects::Intrinsic::JsHasOwnProperty))
-            && objects::descr::native_js_properties(object).is_none()
+    } else if objects::descr::native_def(object).is_some()
+        && objects::descr::native_js_properties(object).is_none()
+        && !matches!(string::narrow_units(&text), Some(b"length" | b"name"))
     {
-        let receiver = rec.get(insn.b)?;
-        let expected = rec.kobj(object)?;
-        guard_identity(rec, receiver, expected)?;
-        let version = access::runtime(rec).type_of(object).version.get();
-        access::guard_type_version(rec, expected, version)?;
-        let props = rec.emit(IrOp::FLOAD, IrType::VAL, expected.0, Field::NativeProperties as u16)?;
+        // `nativeFn.call`, `.apply`, `.bind`: a native function without JS own properties
+        // (which would hold a `[[Prototype]]` override) inherits from `Function.prototype`
+        // (`js_runtime::js_load_method_slow`); its `length` and `name` are virtual own keys.
+        let receiver = access::object_ref(rec, insn.b)?.ok_or(Abort("native function receiver"))?;
+        access::guard_type_is(rec, receiver, access::runtime(rec).type_of(object))?;
+        let props = rec.emit(IrOp::FLOAD, IrType::VAL, receiver.0, Field::NativeProperties as u16)?;
         let undefined = rec.kval(Value::UNDEFINED)?;
         rec.guard(IrOp::EQ, props, undefined)?;
         chain_property(rec, js_runtime::function_proto(vm(rec)), None, key, true)?.filter(|found| found.is_some())
@@ -3588,7 +3591,11 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let proto = js_runtime::function_proto(vm(rec));
         // The lookup order (prototype before Python attributes) is itself type sensitive.
         let version = access::runtime(rec).type_of(object).version.get();
-        if version == 0 || !object.is_heap() {
+        if version == 0
+            || !object.is_heap()
+            || Gc::<Function>::exact(object).is_some_and(|function| !js_runtime::ordinary_function_kind(function))
+            || !guard_function_kinds_lack(rec, name)?
+        {
             None
         } else {
             let receiver = rec.get(insn.b)?;
@@ -3619,11 +3626,42 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return Ok(());
     }
     if js_runtime::uses_python_methods(access::runtime(rec), object)
+        && guard_async_generator_default_start(rec, insn.b, object)?
         && access::js_load_method(rec, insn, object)?
     {
         return Ok(());
     }
     generic::callg(rec, insn)
+}
+
+/// A JS async generator object `object` (slot `slot`, without own properties, which
+/// `guard_pristine_native` excluded) takes its type's methods only while its function's
+/// `prototype` is the untouched default (`js_runtime::async_generator_customized`): guard
+/// that the function has no property table, as [`guard_generator_default_start`] does.
+/// `true`, emitting nothing, for any other receiver; `false` when it cannot be guarded.
+fn guard_async_generator_default_start(rec: &mut Recorder, slot: usize, object: Value) -> RecResult<bool> {
+    let rt = access::runtime(rec);
+    let Some(raw) = js_runtime::raw_async_generator(rt, object) else { return Ok(true) };
+    let field = js_runtime::ASYNC_GENERATOR_RAW_FIELD;
+    let Some(capacity) = access::instance_fields(rt, object, field) else { return Ok(false) };
+    let function = raw.func().value(rt);
+    let Some(fields) = rt.fields(function) else { return Ok(false) };
+    if fields.is_empty() || fields.get(0).is_heap() {
+        return Ok(false);
+    }
+    let observed = fields.get(0);
+    let offset = objects::layout::fields_offset(rt.type_of(function).layout().basic_size as usize);
+    let Ok(word) = u16::try_from((offset - abi::GcHeader::SIZE) / 8) else { return Ok(false) };
+    let Some(receiver) = access::heap_ref(rec, slot)? else { return Ok(false) };
+    let at = access::field_ref(rec, receiver, capacity, field)?;
+    let loaded = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+    let generator = rec.emit(IrOp::UNBOX, IrType::OBJ.guarded(), loaded.0, 0)?;
+    let func = rec.emit(IrOp::FLOAD, IrType::FUNC, generator.0, Field::GenFunc as u16)?;
+    let at = rec.emit(IrOp::IREF, IrType::PTR, func.0, word)?;
+    let table = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+    let expected = rec.kval(observed)?;
+    rec.guard(IrOp::EQ, table, expected)?;
+    Ok(true)
 }
 
 /// `JS_GET_ELEM`: `R[A] = R[B][R[C]]`.

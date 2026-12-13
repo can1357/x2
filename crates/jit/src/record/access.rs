@@ -9074,7 +9074,9 @@ pub(super) fn load_super_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()
     let plain = sup == rt.ty(BuiltinType::Super).value(rt)
         && Gc::<Type>::downcast(object).is_none()
         && obj_type.version.get() != 0
-        && class.is_some_and(|class| objects::mro::is_subtype(obj_type, class));
+        && class.is_some_and(|class| {
+            objects::mro::is_subtype(obj_type, class) && !vm::js_runtime::constructor_reparented(rt, class)
+        });
     let found = match (name, class) {
         (Some(name), Some(class)) if plain && insn.x & SUPER_JS != 0 => {
             vm::js_runtime::super_method(rt, class, obj_type, name)

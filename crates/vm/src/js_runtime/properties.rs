@@ -46,6 +46,22 @@ const NOT_EXTENSIBLE: Value = Value::TRUE;
 fn hidden() -> Value {
     int_value(2)
 }
+/// Metadata key of an object a function keeps for its earlier generator objects: a
+/// generator function's original `prototype` ([`stash`]).
+fn stash_key() -> Value {
+    int_value(3)
+}
+
+/// Keeps `value` in `target`'s metadata, invisible to the property model.
+pub(super) fn stash(rt: &mut Rt, target: Gc<Dict>, value: Value) -> PyResult<()> {
+    let data = metadata(rt, target)?;
+    metadata_set(rt, target, data, stash_key(), value)
+}
+
+/// The value [`stash`] kept in `target`'s metadata, if any.
+pub(super) fn stashed(rt: &Rt, target: Gc<Dict>) -> Option<Value> {
+    dict::lookup_fast(rt, dict::metadata(target)?, stash_key()).flatten()
+}
 const HIDDEN_FLAGS: u32 = WRITABLE | CONFIGURABLE;
 
 /// The result of an ordinary internal method that can refuse: `Err` holds the `TypeError`
@@ -480,23 +496,30 @@ pub(super) fn create(rt: &mut Rt, proto: Value) -> PyResult<Value> {
     new_proto_dict_rt(rt, proto)
 }
 
-// Ordinary prototype links do not invoke guest traps. A proxy/exotic prototype
-// ends this cycle check; its internal [[GetPrototypeOf]] is not queried.
-fn ordinary_chain_accepts(rt: &mut Rt, object: Value, mut next: Value) -> PyResult<bool> {
-    for _ in 0..MAX_CHAIN {
-        if next == object { return Ok(false); }
-        if let Some(map) = Gc::<Dict>::downcast(next) {
-            next = prototype_or_default(rt, map);
-        } else if super::iterators::native_kind(rt, next).is_some() {
-            next = super::iterators::instance_proto(rt, next).expect("native iterator prototype");
-        } else if next.is_none() || !is_js_object(next) || super::proxy::is_proxy(rt, next) {
-            // The chain ends, or continues behind a proxy's trap, which the check stops at.
-            return Ok(true);
-        } else {
-            next = object_prototype(rt, next)?;
+/// `OrdinarySetPrototypeOf`'s cycle check: whether `proto` can become the `[[Prototype]]` of
+/// `object`, i.e. the chain from `proto` does not reach `object`. Every link is an ordinary
+/// `[[GetPrototypeOf]]` (dicts, class instances and their views, classes, functions, arrays,
+/// native receivers), which runs no guest code; a proxy ends the walk unqueried.
+pub(super) fn ordinary_chain_accepts(rt: &mut Rt, object: Value, proto: Value) -> PyResult<bool> {
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, object);
+        roots.set(1, proto);
+        for _ in 0..MAX_CHAIN {
+            let next = roots[1];
+            if next == roots[0] {
+                return Ok(false);
+            }
+            if next.is_none() || !is_js_object(next) || super::proxy::is_proxy(rt, next) {
+                return Ok(true);
+            }
+            let parent = match Gc::<Dict>::downcast(next) {
+                Some(map) => prototype_or_default(rt, map),
+                None => object_prototype(rt, next)?,
+            };
+            roots.set(1, parent);
         }
-    }
-    Ok(false)
+        Ok(false)
+    })
 }
 
 /// `[[SetPrototypeOf]]`. A `JsProtoDict` keeps its representation: its field is what the
@@ -605,20 +628,20 @@ pub(super) fn prevent_extensions(rt: &mut Rt, object: Gc<Dict>) -> PyResult<()> 
 /// after `ToObject`): class instances and classes through their class protocol, dicts
 /// through their prototype link, the builtin values through their prototype objects.
 pub(super) fn object_prototype(rt: &mut Rt, object: Value) -> PyResult<Value> {
+    if let Some(proto) = super::native_expando::prototype_override(rt, object) {
+        return Ok(proto);
+    }
     if super::arguments::items(rt, object).is_some() {
         return Ok(state_rt(rt, &JS_OBJECT_PROTO_KEY));
     }
     if let Some(proto) = super::typed_array::prototype_override(rt, object) {
         return Ok(proto);
     }
-    if let Some(storage) = super::native_expando::storage(rt, object)
-        && let Some(proto) = prototype(rt, storage)
-        && super::globals::is_native_wrapper(rt, object)
-    {
-        return Ok(proto);
-    }
     if let Some(items) = super::js_array(rt, object) {
         return super::array_props::array_prototype(rt, items);
+    }
+    if let Some(proto) = super::iterators::generator_prototype(rt, object)? {
+        return Ok(proto);
     }
     if let Some(proto) = super::class_prototype::get_prototype_of(rt, object)? {
         return Ok(proto);
@@ -669,9 +692,16 @@ pub(super) fn object_prototype(rt: &mut Rt, object: Value) -> PyResult<Value> {
 /// A class instance changes class when `proto` is another class's prototype and both lay
 /// out their instances alike.
 pub(super) fn object_set_prototype(rt: &mut Rt, object: Value, proto: Value) -> PyResult<Outcome> {
-    if super::iterators::native_kind(rt, object).is_some() || super::globals::is_native_wrapper(rt, object) {
+    // An instance of a builtin with a native layout (`Map`, `Set`, `Date`, `Promise`, an error,
+    // an arguments object, an iterator, a generator, a native function …, or of a class
+    // extending one) keeps the override with its own properties.
+    if super::native_expando::holds_prototype(rt, object) && !super::typed_array::is_buffer_family(object) {
         if object_prototype(rt, object)? == proto { return Ok(Ok(())); }
-        let storage = super::native_expando::materialize(rt, object)?.expect("enrolled native object");
+        // An arguments object first publishes its elements, `length` and `callee` there.
+        let storage = match super::arguments::items(rt, object) {
+            Some(items) => super::arguments::materialize(rt, object, items)?,
+            None => super::native_props::materialize(rt, object)?.expect("a native receiver's property table"),
+        };
         if !extensible(rt, storage) { return Ok(Err(REFUSED_NOT_EXTENSIBLE)); }
         if !ordinary_chain_accepts(rt, object, proto)? { return Ok(Err("Cyclic __proto__ value")); }
         override_prototype(rt, storage, proto)?;
@@ -683,7 +713,8 @@ pub(super) fn object_set_prototype(rt: &mut Rt, object: Value, proto: Value) -> 
     if let Some(function) = super::function_props::js_function(object) {
         return super::function_props::set_prototype(rt, function, proto);
     }
-    if let Some(items) = Gc::<List>::exact(object) {
+    // An array, or an instance of a class extending `Array`.
+    if let Some(items) = super::js_array(rt, object) {
         return super::array_props::set_prototype(rt, items, proto);
     }
     if let Some(outcome) = super::typed_array::set_prototype(rt, object, proto)? {
@@ -1073,7 +1104,7 @@ pub fn plain_writable(rt: &Rt, target: Gc<Dict>) -> bool {
 }
 
 /// Metadata with more entries is treated as having an accessor: the check runs on fast paths.
-const SCANNED_ENTRIES: usize = 8;
+const SCANNED_ENTRIES: usize = 16;
 
 fn metadata_entries_all(rt: &Rt, target: Gc<Dict>, accept: impl Fn(u32) -> bool) -> bool {
     let Some(data) = dict::metadata(target) else { return true };
@@ -1082,7 +1113,7 @@ fn metadata_entries_all(rt: &Rt, target: Gc<Dict>, accept: impl Fn(u32) -> bool)
     }
     let mut cursor = 0;
     while let Some((key, info)) = dict::next_item(data, &mut cursor) {
-        if key == hidden() || key == NOT_EXTENSIBLE {
+        if key == hidden() || key == NOT_EXTENSIBLE || key == stash_key() {
             continue;
         }
         let accepted = if info.is_int() {
@@ -1409,6 +1440,20 @@ pub(super) fn save_intrinsic_accessor(rt: &mut Rt, target: Gc<Dict>, key: Value,
     store_js(rt, target, key, Value::UNDEFINED)?;
     dict::invalidate_keys_version(rt, target);
     record_accessor(rt, target, key, property)
+}
+
+/// [`install_accessor`] of an intrinsic accessor on a builtin prototype that is never a
+/// namespace ([`save_intrinsic_accessor`]): its keys version stays cacheable.
+pub(super) fn install_intrinsic_accessor(
+    rt: &mut Rt,
+    target: Gc<Dict>,
+    key: Value,
+    getter: Value,
+    setter: Value,
+    attrs: Attributes,
+) -> PyResult<()> {
+    let property = Property { flags: (attrs.bits() & !WRITABLE) | ACCESSOR, value: Value::UNDEFINED, getter, setter };
+    save_intrinsic_accessor(rt, target, key, property)
 }
 
 /// Records the accessor `property` of `key` in `target`'s descriptor table.

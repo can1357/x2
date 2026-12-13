@@ -6,7 +6,7 @@ use abi::{ObjKind, Value};
 use objects::dict::{self, Dict};
 use objects::typeobj::Type;
 use objects::native::{self, Native};
-use objects::{Gc, PyResult, Rt, attrs, typeops};
+use objects::{Gc, PyResult, Rt, attrs, descr, typeops};
 
 use crate::generator::AnyGen;
 
@@ -62,6 +62,32 @@ pub(super) fn storage(rt: &Rt, obj: Value) -> Option<Gc<Dict>> {
         return attrs::existing_dict(rt, obj);
     }
     Gc::<Dict>::downcast(generator(obj)?.js_expando())
+}
+
+/// Whether `obj` is an instance of a JS builtin with a native layout (or of a class extending
+/// one), a generator or a native function, whose own-property table can also hold a
+/// `[[Prototype]]` override.
+#[inline]
+pub(super) fn holds_prototype(rt: &Rt, obj: Value) -> bool {
+    obj.is_obj()
+        && (rt.type_of(obj).js_native_expando.get() || generator(obj).is_some() || descr::native_def(obj).is_some())
+}
+
+/// The `[[Prototype]]` `Object.setPrototypeOf` stored with the own properties of `obj`
+/// ([`holds_prototype`]); `None` while it keeps its type's prototype. A receiver with one
+/// takes the ordinary lookup from itself (`ops_helpers::lookup_chain`): its own properties,
+/// then that object's chain. Caches decline such a receiver: its table carries metadata.
+#[inline]
+pub(super) fn prototype_override(rt: &Rt, obj: Value) -> Option<Value> {
+    if !holds_prototype(rt, obj) {
+        return None;
+    }
+    let map = if descr::native_def(obj).is_some() {
+        descr::native_js_properties(obj).and_then(Gc::<Dict>::exact)
+    } else {
+        storage(rt, obj)
+    };
+    map.and_then(|map| super::properties::prototype(rt, map))
 }
 
 pub(super) fn materialize(rt: &mut Rt, obj: Value) -> PyResult<Option<Gc<Dict>>> {

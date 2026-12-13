@@ -540,6 +540,13 @@ pub(crate) fn js_lookup(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<
     if own || member {
         return attribute::getattr_opt(rt, obj, key);
     }
+    // An instance of a class extending `Promise`: its prototype views (the virtual
+    // `constructor`) and then `Promise.prototype`, getters run against the instance.
+    if super::class_prototype::is_js_class(rt.type_of(obj))
+        && let Some(found) = super::class_prototype::instance_lookup(rt, obj, key, true)?
+    {
+        return Ok(found);
+    }
     let proto = state_rt(rt, &JS_PROMISE_PROTO_KEY);
     super::ops_helpers::lookup_chain(rt, proto, obj, key, true)
 }

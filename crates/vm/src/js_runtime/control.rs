@@ -213,7 +213,6 @@ pub(super) fn install_iterator_methods(rt: &mut Rt) -> PyResult<()> {
         (&ARRAY_VALUES, values),
         (&ARRAY_ITERATOR_PROPERTY, values),
         (&STRING_ITERATOR_PROPERTY, method),
-        (&GENERATOR_ITERATOR_PROPERTY, method),
     ] {
         vm_of(rt).set_state(key, value);
     }
@@ -519,7 +518,7 @@ fn iterator_lookup(rt: &mut Rt, obj: Value, for_call: bool) -> PyResult<Option<V
         let method = super::proxy::get(rt, obj, key, obj)?;
         return Ok((!method.is_undefined() && !method.is_none()).then_some(method));
     }
-    if iterators::native_kind(rt, obj).is_some() {
+    if iterators::native_kind(rt, obj).is_some() || super::ops_helpers::replaced_prototype(rt, obj) {
         return super::ops_helpers::lookup_chain(rt, obj, obj, key, true);
     }
     if let Some(property) = super::native_props::expando_own(rt, obj, key)? {
@@ -540,7 +539,9 @@ fn iterator_lookup(rt: &mut Rt, obj: Value, for_call: bool) -> PyResult<Option<V
     }
     let current = if Gc::<Dict>::downcast(obj).is_some() {
         obj
-    } else if let Some(items) = Gc::<List>::exact(obj) {
+    } else if let Some(items) = super::js_array(rt, obj) {
+        // An array, or an instance of a class extending `Array`: its own members, then its
+        // `[[Prototype]]` (what `Object.setPrototypeOf` gave it, else its class's).
         if let Some(method) = super::array_props::get_own(rt, items, key, obj)? {
             return Ok(Some(method));
         }
@@ -548,7 +549,7 @@ fn iterator_lookup(rt: &mut Rt, obj: Value, for_call: bool) -> PyResult<Option<V
     } else if Gc::<Str>::exact(obj).is_some() {
         state_rt(rt, &JS_STRING_PROTO_KEY)
     } else if AnyGen::downcast(obj).is_some_and(is_js_generator) {
-        state_rt(rt, &JS_GENERATOR_PROTO_KEY)
+        super::iterators::generator_lookup_start(rt, obj).unwrap_or_else(|| state_rt(rt, &JS_GENERATOR_PROTO_KEY))
     } else {
         // A JS class instance and any other non-dict heap object keeps `@@iterator` as an
         // actual symbol-keyed member of its class MRO, its instance storage or an iterator
@@ -1010,6 +1011,11 @@ pub(super) fn bind_start_method(
             return custom_binder(rt, value);
         }
     }
+    if method.is_some_and(iterators::is_iterator_self)
+        && AnyGen::downcast(value).is_some_and(is_js_generator)
+    {
+        return custom_binder(rt, value);
+    }
     if let Some(method) = method.filter(|method| !method.is_none() && !method.is_undefined()) {
         if !is_callable(rt, method) {
             return Err(type_error(rt, "Symbol.iterator is not callable"));
@@ -1371,7 +1377,7 @@ fn loop_iterator(rt: &mut Rt, value: Value) -> PyResult<Value> {
     // The iterator, not just its initial source, remains JS-aware: the array can
     // grow holes or inherit keys while the body is running.
     let method = iterator_method(rt, value)?;
-    if method == Some(state_rt(rt, &DEFAULT_ITERATOR))
+    if (method == Some(state_rt(rt, &DEFAULT_ITERATOR)) || method.is_some_and(iterators::is_iterator_self))
         && AnyGen::downcast(value).is_some_and(is_js_generator)
     {
         let key = name(rt, "next")?;
@@ -1547,6 +1553,7 @@ fn generic_layer(rt: &Rt, object: Value) -> bool {
         || super::native_expando::accepts(rt, object)
         || super::typed_array::is_buffer_family(object)
         || super::class_prototype::uses_class_prototype_protocol(rt, object)
+        || super::class_prototype::extends_builtin(rt, object)
         || super::function_props::js_function(object).is_some()
         || super::js_array(rt, object).is_some_and(|items| {
             Gc::<List>::exact(object).is_none() || super::array_props::storage(items).is_some()

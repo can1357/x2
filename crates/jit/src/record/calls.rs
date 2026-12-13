@@ -4011,6 +4011,9 @@ fn native_call(
     args: Range<usize>,
 ) -> RecResult<bool> {
     let Some(mut entry) = descr::native_entry(callee) else { return Ok(false) };
+    if bind_call(rec, insn, callee_slot, callee, args.clone())? {
+        return Ok(true);
+    }
     if let NativeEntry::Bound { def, .. } = entry
         && def.intrinsic == Some(objects::Intrinsic::JsFunctionApply)
     {
@@ -4039,7 +4042,7 @@ fn native_call(
         let Some(inner @ NativeEntry::Bound { def: target_def, .. }) = descr::native_entry(target) else {
             return Ok(false);
         };
-        if target_def.intrinsic.is_none() && target_def.sig.is_none() {
+        if target_def.intrinsic.is_none() && target_def.sig.is_none() && vm::js_runtime::JsLeaf::of(target).is_none() {
             return Ok(false);
         }
         // A native prototype method gets `this` as its first argument, a static
@@ -4077,11 +4080,49 @@ fn native_call(
     }
     // A leaf can expose indexed loads or eliminate its allocation with the next call
     // (split/join, slice/length). Only attempt these bytecode-window fusions for the
-    // original call, not for an inner target unpacked from Function.prototype.call.
-    if callee_slot == original_slot && js_leaf::record(rec, insn, callee_slot, callee, args.clone())? {
+    // original call, not for an inner target unpacked from Function.prototype.call
+    // (whose leaf is still recorded).
+    if js_leaf::record(rec, insn, callee_slot, callee, args.clone(), callee_slot == original_slot)? {
         return Ok(true);
     }
     typed::record(rec, insn, callee_slot, callee, def, owner, args)
+}
+
+/// `target.bind(this, …)` (`args`: the target, then `this` and at most two bound arguments)
+/// on a target with its built-in `name` and `length`: the bound function from a helper that
+/// runs no JS ([`vm::js_runtime::bind_intrinsic`]). The helper declines (an exit) for a
+/// target whose own `name` or `length` changed since.
+fn bind_call(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    callee: Value,
+    args: Range<usize>,
+) -> RecResult<bool> {
+    let Some(NativeEntry::Bound { def, .. }) = descr::native_entry(callee) else { return Ok(false) };
+    // A method call: the target is the staged receiver, the window's first value.
+    if !vm::js_runtime::is_function_bind(def)
+        || !matches!(insn.form, Op::CALL_METHOD | Op::CALL_METHOD_NATIVE)
+        || args.start != insn.b
+        || rec.value(insn.b).is_no_self()
+        || !(1..=4).contains(&args.len())
+        || !vm::js_runtime::is_callable(runtime(rec), rec.value(args.start))
+        || !vm::js_runtime::intrinsic_name_length(rec.value(args.start))
+    {
+        return Ok(false);
+    }
+    guard_target(rec, callee_slot, callee, def)?;
+    let undefined = rec.kval(Value::UNDEFINED)?;
+    let mut inputs = [undefined; 4];
+    for (index, slot) in args.clone().enumerate() {
+        inputs[index] = value_ref(rec, slot)?;
+    }
+    let count = rec.ki64(args.len().saturating_sub(2) as i64)?;
+    let bound = helpers::call(rec, helpers::constructors::JS_BIND, &[count, inputs[0], inputs[1], inputs[2], inputs[3]])?;
+    let missing = rec.kval(Value::MISSING)?;
+    rec.guard(IrOp::NE, bound, missing)?;
+    rec.set(insn.a, bound);
+    Ok(true)
 }
 
 /// The call of the native `callee` (in `callee_slot`) with the values in `args` as a call of

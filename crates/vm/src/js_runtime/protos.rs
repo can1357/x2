@@ -2865,6 +2865,8 @@ pub(super) fn object_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResul
             "Arguments"
         } else if super::date::is_date(rt, this) {
             "Date"
+        } else if super::regexp::is_regexp(rt, this) {
+            "RegExp"
         } else if super::globals::string_object_data(rt, this).is_some() {
             "String"
         } else if super::globals::number_object_data(rt, this).is_some() {
@@ -3074,6 +3076,16 @@ static FUNCTION_METHODS: &[MethodDef] = &js_receivers([
     method("toString", function_to_string).with_js_length(0),
 ]);
 
+/// `target` bound to `this` with no arguments, as `target.bind(this)` makes it but without
+/// its own `name` and `length` (an internal callable never exposed to JS).
+pub(super) fn bind_this(rt: &mut Rt, target: Value, this: Value) -> PyResult<Value> {
+    let state = tuple::from_slice(rt, &[target, this])?;
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, state);
+        descr::new_native_function(rt, &BOUND_CALL, roots[0])
+    })
+}
+
 /// The bound function `bind` returns; its receiver is `(target, this, *bound_args)`.
 static BOUND_CALL: MethodDef = MethodDef::method(
     "bound",
@@ -3087,8 +3099,26 @@ fn this_function(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
 
 fn function_call(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let target = this_function(rt, args)?;
-    if descr::native_def(target).is_some_and(|def| def.intrinsic == Some(objects::Intrinsic::JsHasOwnProperty)) {
-        return object_has_own_property(rt, Value::NONE, &args[1..]);
+    if let Some(entry) = descr::native_entry(target) && args.len() >= 2 {
+        match entry {
+            descr::NativeEntry::Bound { def, .. } => {
+                if def.intrinsic == Some(objects::Intrinsic::JsHasOwnProperty) {
+                    return object_has_own_property(rt, Value::NONE, &args[1..]);
+                }
+                // A native function called with an explicit `this` (`call_this`'s rule): one
+                // taking `this` gets `[this, …args]` and any other `args`, both in this window.
+                return objects::call::call(rt, target, if def.js_receiver { &args[1..] } else { &args[2..] }, Value::NONE);
+            }
+            descr::NativeEntry::Unbound { owner, def } => {
+                if !objects::mro::is_subtype(rt.type_of(args[1]), owner) {
+                    return Err(type_error(
+                        rt,
+                        format_args!("Method {}.prototype.{} called on incompatible receiver", owner.display_name(), def.name),
+                    ));
+                }
+                return objects::call::call(rt, target, &args[1..], Value::NONE);
+            }
+        }
     }
     call_this(rt, target, arg(args, 1), args.get(2..).unwrap_or(&[]))
 }
@@ -3136,13 +3166,15 @@ fn function_apply(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 fn function_bind(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let target = this_function(rt, args)?;
-    let mut state = Vec::with_capacity(args.len().max(2));
-    state.push(target);
-    state.push(arg(args, 1));
-    if args.len() > 2 {
-        state.extend_from_slice(&args[2..]);
+    // The state is this call's own window: `(target, this, *bound_args)`.
+    let pair = [target, Value::UNDEFINED];
+    let window = if args.len() >= 2 { args } else { &pair[..] };
+    // `name` and `length` follow from the target's built-in ones, fixed for its life:
+    // computed when first needed ([`bound_name_length`]).
+    if let Some(bound) = bind_intrinsic(rt, window) {
+        return bound;
     }
-    let state = tuple::from_slice(rt, &state)?;
+    let state = tuple::from_slice(rt, window)?;
     let bound = descr::new_native_function(rt, &BOUND_CALL, state)?;
     let bound_count = args.len().saturating_sub(2);
     // `length` and `name` are own properties fixed now, from the target's at bind time.
@@ -3175,9 +3207,79 @@ fn function_bind(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     })
 }
 
+/// Whether `def` is `Function.prototype.bind`'s definition.
+pub fn is_function_bind(def: &MethodDef) -> bool {
+    core::ptr::eq(def, &FUNCTION_METHODS[2])
+}
+
+/// `bind` for the state `[target, this, *bound_args]` when `target` is callable and has its
+/// built-in `name` and `length` ([`intrinsic_name_length`]), which the bound function
+/// derives its own from later: the bound function, made without running JS. `None` for any
+/// other target (`bind` then reads them now).
+///
+/// # Errors
+/// Allocation failures.
+pub fn bind_intrinsic(rt: &mut Rt, state: &[Value]) -> Option<PyResult<Value>> {
+    if state.len() < 2 || !intrinsic_name_length(state[0]) {
+        return None;
+    }
+    Some(abi::rooted(rt, 1, |rt, roots| {
+        let saved = tuple::from_slice(rt, state)?;
+        roots.set(0, saved);
+        descr::new_native_function(rt, &BOUND_CALL, roots[0])
+    }))
+}
+
+/// Whether `target` is a function whose `name` and `length` are still its built-in ones, so
+/// `bind` needs neither to read them nor to install a property table (a function bound
+/// to it then derives its own from: a JS function that neither redefined nor deleted them,
+/// a native function without own properties, another bound function among them).
+pub fn intrinsic_name_length(target: Value) -> bool {
+    if let Some(function) = Gc::<crate::function::Function>::exact(target) {
+        return super::function_props::builtin_name_length(function);
+    }
+    descr::native_def(target).is_some()
+        && descr::native_js_properties(target).is_none()
+        && super::proxy::bound_target(target).is_none()
+}
+
+/// The `name` and `length` of the function `bind` made, `bound`, whose target had its
+/// built-in ones ([`intrinsic_name_length`]): `"bound "` and the innermost target's name
+/// once per binding, its length less every bound argument (at least 0). `None` for any
+/// other value or a function with own properties.
+pub(super) fn bound_name_length(rt: &mut Rt, bound: Value) -> PyResult<Option<(Value, Value)>> {
+    if descr::native_js_properties(bound).is_some() {
+        return Ok(None);
+    }
+    let (mut target, mut prefix, mut bound_args) = (bound, 0usize, 0usize);
+    // Every target on the way had its built-in `name` and `length` when bound, whatever
+    // own properties it got since.
+    while let Some(state) = bound_parts(target) {
+        prefix += 1;
+        bound_args += tuple::len(state).saturating_sub(2);
+        target = tuple::item(state, 0);
+    }
+    if prefix == 0 {
+        return Ok(None);
+    }
+    let (text, length) = if let Some(function) = Gc::<crate::function::Function>::exact(target) {
+        // Use the immutable code name (`code.name()`), not `FunctionField::Name` which
+        // `function_props::renames_in_place` may have updated after binding.
+        let text = Gc::<Str>::exact(function.code().name()).map_or_else(String::new, rust_text);
+        (text, super::function_props::builtin_length(rt, function)?.as_int())
+    } else if let Some(def) = descr::native_def(target) {
+        (def.name.to_owned(), super::native_props::default_length(def))
+    } else {
+        return Ok(None);
+    };
+    let length = int_value((length - bound_args as i64).max(0));
+    let name = new_str(rt, &format!("{}{text}", "bound ".repeat(prefix)))?;
+    Ok(Some((name, length)))
+}
+
 /// The `(target, this, *bound_args)` state of a function `bind` made; `None` for any other
 /// value.
-pub(super) fn bound_parts(value: Value) -> Option<Gc<Tuple>> {
+pub fn bound_parts(value: Value) -> Option<Gc<Tuple>> {
     match descr::native_entry(value)? {
         descr::NativeEntry::Bound { def, bound } if core::ptr::eq(def, &BOUND_CALL) => {
             Gc::<Tuple>::downcast(bound)
@@ -3193,11 +3295,15 @@ fn bound_call(rt: &mut Rt, state: Value, args: &[Value]) -> PyResult<Value> {
     if saved.len() == 2 {
         return call_this(rt, target, this, args);
     }
-    let mut combined = saved[2..].to_vec();
-    combined.extend_from_slice(args);
-    let combined = tuple::from_slice(rt, &combined)?;
-    let combined = Gc::<Tuple>::downcast(combined).expect("fresh tuple");
-    call_this(rt, target, this, tuple::as_slice(&combined))
+    // The bound arguments, then the call's, in rooted slots (no heap list).
+    let bound_args = saved.len() - 2;
+    abi::try_rooted(rt, bound_args + args.len(), |rt, combined| {
+        for (index, &value) in saved[2..].iter().chain(args).enumerate() {
+            combined.set(index, value);
+        }
+        call_this(rt, target, this, &combined[..])
+    })
+    .map_err(|_| rt.raise(objects::Exc::MemoryError, objects::ErrArg::Empty))?
 }
 
 fn function_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
