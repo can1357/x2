@@ -1466,12 +1466,12 @@ fn find_spec(vm: &mut VmThread, name: Value, path: Value, target: Value) -> PyRe
             "sys.meta_path is None, Python is likely shutting down",
         ));
     }
+    let path_finder = vm
+        .registered_type(&PATH_FINDER_TYPE)
+        .map(|ty| ty.value(&vm.rt));
     if let Some(entries) = Gc::<list::List>::exact(meta) {
         let builtin = vm
             .registered_type(&BUILTIN_IMPORTER_TYPE)
-            .map(|ty| ty.value(&vm.rt));
-        let path_finder = vm
-            .registered_type(&PATH_FINDER_TYPE)
             .map(|ty| ty.value(&vm.rt));
         if list::len(entries) == 2
             && list::item_at(entries, 0) == builtin
@@ -1499,10 +1499,23 @@ fn find_spec(vm: &mut VmThread, name: Value, path: Value, target: Value) -> PyRe
     let reloading = module_lookup(vm, table, name)?.is_some();
     for index in 0..list::len(entries) {
         let finder = list::item_at(entries, index).expect("snapshot entry");
-        let Some(find) = optional_attr(&mut vm.rt, finder, "find_spec")? else {
-            continue;
+        // x2 has no `FrozenImporter` entry: it stands just ahead of the path finder, as in
+        // CPython's default `meta_path`, so finders added elsewhere keep the frozen modules
+        // off `sys.path` (`zipimport`, which the zip path hook imports, would otherwise be
+        // searched for through that hook).
+        let frozen = if Some(finder) == path_finder {
+            frozen_stdlib_spec(vm, name)?
+        } else {
+            None
         };
-        let spec = object_call::call(&mut vm.rt, find, &[name, path, target], Value::NONE)?;
+        let spec = if let Some(spec) = frozen {
+            spec
+        } else {
+            let Some(find) = optional_attr(&mut vm.rt, finder, "find_spec")? else {
+                continue;
+            };
+            object_call::call(&mut vm.rt, find, &[name, path, target], Value::NONE)?
+        };
         if spec.is_none() {
             continue;
         }
