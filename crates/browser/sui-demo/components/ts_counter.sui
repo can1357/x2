@@ -1,0 +1,46 @@
+---
+name: ts-counter
+description: TypeScript <script lang="ts"> .sui component supporting live tiered hot reload
+---
+<script lang="ts">
+let count: number = 1;
+let step: number = 1;
+
+function inc(): void {
+  count += step;
+}
+
+function dec(): void {
+  count -= step;
+}
+
+function biggerStep(): void {
+  step = step === 1 ? 5 : 1;
+}
+</script>
+
+<style>
+.ts-card {
+  padding: 20px; border-radius: 14px;
+  background: var(--panel-bg); border: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 14px;
+}
+.ts-big {
+  font-size: 42px; font-weight: 800; letter-spacing: -0.03em;
+  color: #38bdf8;
+}
+.ts-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+</style>
+
+<div class="ts-card">
+  <div class="ts-row">
+    <span class="badge-ts">TypeScript &lt;script lang="ts"&gt; .sui</span>
+    <span class="muted">Edit this file in the Hot-Reload panel below — live count survives!</span>
+  </div>
+  <div class="ts-big">Value: {count}</div>
+  <div class="ts-row">
+    <button class="btn primary" on:click={inc}>+{step}</button>
+    <button class="btn" on:click={dec}>-{step}</button>
+    <button class="btn" on:click={biggerStep}>Step = {step} (toggle 1/5)</button>
+  </div>
+</div>

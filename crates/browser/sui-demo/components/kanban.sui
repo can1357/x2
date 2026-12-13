@@ -1,0 +1,169 @@
+---
+name: kanban-board
+description: Reactive Python 3.15 .sui Kanban with key-scope cross-parent moves & auto-memo
+---
+<script>
+todo = [
+    {"id": "k1", "title": "Bytecode ui_pubsub + __sui_mask__", "tag": "compiler"},
+    {"id": "k2", "title": "Cross-parent key-scope DOM transfer", "tag": "reconciler"},
+    {"id": "k3", "title": "TSX + .sui mixed component tree", "tag": "interop"},
+]
+doing = [
+    {"id": "k4", "title": "WASM Emscripten DomHost bridge", "tag": "wasm"},
+]
+done = [
+    {"id": "k5", "title": "Zero-overhead non-UI bytecode", "tag": "jit"},
+]
+
+query = ""
+draft = ""
+next_id = 6
+cursor = 0
+filter_evals = 0
+
+def visible_todo():
+    global filter_evals
+    filter_evals += 1
+    q = query.strip().lower()
+    if not q:
+        return todo
+    return [c for c in todo if q in c["title"].lower() or q in c["tag"].lower()]
+
+def visible_doing():
+    q = query.strip().lower()
+    if not q:
+        return doing
+    return [c for c in doing if q in c["title"].lower() or q in c["tag"].lower()]
+
+def visible_done():
+    q = query.strip().lower()
+    if not q:
+        return done
+    return [c for c in done if q in c["title"].lower() or q in c["tag"].lower()]
+
+def advance_from_todo():
+    if todo:
+        card = todo.pop(0)
+        doing.append(card)
+
+def advance_from_doing():
+    if doing:
+        card = doing.pop(0)
+        done.append(card)
+
+def reset_from_done():
+    if done:
+        card = done.pop(0)
+        todo.append(card)
+
+def add_card():
+    global draft, next_id
+    title = draft.strip()
+    if not title:
+        title = f"Task #{next_id} (Python 3.15 .sui)"
+    todo.append({"id": f"k{next_id}", "title": title, "tag": "sui"})
+    next_id += 1
+    draft = ""
+
+@shortcut("mod+k", "Quick add Kanban card")
+def shortcut_add():
+    add_card()
+
+def bump_cursor():
+    global cursor
+    cursor += 1
+</script>
+
+<style>
+.kb-wrap { display: flex; flex-direction: column; gap: 16px; }
+.kb-toolbar {
+  display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+  padding: 12px 14px; border-radius: 12px;
+  background: var(--panel-bg); border: 1px solid var(--border);
+}
+.kb-input {
+  flex: 1; min-width: 170px; padding: 8px 12px; border-radius: 8px;
+  background: var(--input-bg); color: var(--fg); border: 1px solid var(--border);
+  font-size: 13px;
+}
+.kb-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+@media (max-width: 820px) { .kb-grid { grid-template-columns: 1fr; } }
+.kb-col {
+  display: flex; flex-direction: column; gap: 10px; padding: 14px;
+  border-radius: 14px; background: var(--panel-bg); border: 1px solid var(--border);
+  min-height: 220px;
+}
+.kb-col-head { display: flex; align-items: center; justify-content: space-between; font-weight: 700; font-size: 13px; letter-spacing: 0.03em; text-transform: uppercase; color: var(--muted); }
+.kb-card {
+  padding: 12px; border-radius: 10px;
+  background: var(--card-bg); border: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.kb-card-title { font-size: 14px; font-weight: 600; color: var(--fg); }
+.kb-tag {
+  align-self: flex-start; font-size: 11px; padding: 2px 8px; border-radius: 6px;
+  background: rgba(99, 102, 241, 0.18); color: #a5b4fc; font-weight: 600;
+}
+.kb-meta { font-size: 12px; color: var(--muted); display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+</style>
+
+<div class="kb-wrap">
+  <div class="kb-toolbar">
+    <input class="kb-input" placeholder="Filter cards (auto-memoized)..." bind:value={query} />
+    <input class="kb-input" placeholder="New card title (or Cmd/Ctrl+K)..." bind:value={draft} />
+    <button class="btn primary" on:click={add_card}><i:plus/> Add Card</button>
+    <button class="btn" on:click={bump_cursor}><i:bolt/> Cursor: {cursor}</button>
+  </div>
+
+  <div class="kb-meta">
+    <span>Memoized <code>visible_todo()</code> evals: <strong>{filter_evals}</strong> (moving Cursor skips recompute!)</span>
+    <span>Total cards: <strong>{len(todo) + len(doing) + len(done)}</strong></span>
+  </div>
+
+  <div class="kb-grid">
+    <section class="kb-col" key-scope="cards">
+      <div class="kb-col-head">
+        <span>Todo ({len(todo)})</span>
+        <button class="btn sm" on:click={advance_from_todo}>Move →</button>
+      </div>
+      {#each visible_todo() as card (card["id"])}
+        <article class="kb-card" animate:flip={{ms: 220}}>
+          <div class="kb-card-title">{card["title"]}</div>
+          <span class="kb-tag">{card["tag"]}</span>
+        </article>
+      {:empty}
+        <div class="muted">No matching todo cards</div>
+      {/each}
+    </section>
+
+    <section class="kb-col" key-scope="cards">
+      <div class="kb-col-head">
+        <span>In Progress ({len(doing)})</span>
+        <button class="btn sm" on:click={advance_from_doing}>Ship →</button>
+      </div>
+      {#each visible_doing() as card (card["id"])}
+        <article class="kb-card" animate:flip={{ms: 220}}>
+          <div class="kb-card-title">{card["title"]}</div>
+          <span class="kb-tag">{card["tag"]}</span>
+        </article>
+      {:empty}
+        <div class="muted">Column empty</div>
+      {/each}
+    </section>
+
+    <section class="kb-col" key-scope="cards">
+      <div class="kb-col-head">
+        <span>Done ({len(done)})</span>
+        <button class="btn sm" on:click={reset_from_done}>↺ Reopen</button>
+      </div>
+      {#each visible_done() as card (card["id"])}
+        <article class="kb-card" animate:flip={{ms: 220}}>
+          <div class="kb-card-title">{card["title"]}</div>
+          <span class="kb-tag">{card["tag"]}</span>
+        </article>
+      {:empty}
+        <div class="muted">Nothing shipped yet</div>
+      {/each}
+    </section>
+  </div>
+</div>
