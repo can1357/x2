@@ -17,7 +17,8 @@ fn main() {
             "-sASYNCIFY_REMOVE=[",
             "*frontend::parse::*,*frontend::symtable::*,",
             "compiler::stmt::*,compiler::expr::*,compiler::definition::*,compiler::exception::*,",
-            "*ts::codegen::*,*ts::parser::*,*ts::scope::*",
+            "*ts::codegen::*,*ts::parser::*,*ts::scope::*,",
+            "*sui::parser::*,*sui::compile::*",
             "]",
         ),
         // Reuse Wasm locals whose lifetimes don't overlap after Asyncify rewrites the code.
@@ -31,7 +32,7 @@ fn main() {
         "-sFORCE_FILESYSTEM",
         "-sUSE_ZLIB=1",
         "-sDEFAULT_TO_CXX=1", // ICU needs Emscripten's libc++ and libc++abi.
-        "-sEXPORTED_FUNCTIONS=[_x2_browser_run,_x2_browser_compile,_x2_browser_free_compile_text,_malloc,_free]",
+        "-sEXPORTED_FUNCTIONS=[_x2_browser_run,_x2_browser_compile,_x2_browser_free_compile_text,_x2_ui_init,_x2_ui_write_file,_x2_ui_mount_sui,_x2_ui_mount_tsx,_x2_ui_dispatch_event,_x2_ui_dispatch_input,_x2_ui_dispatch_shortcut,_x2_ui_reload_sui,_x2_ui_inspect,_x2_ui_free_text,_malloc,_free]",
         "-sEXPORTED_RUNTIME_METHODS=[ccall,HEAPU8,FS]",
     ] {
         println!("cargo:rustc-link-arg={arg}");

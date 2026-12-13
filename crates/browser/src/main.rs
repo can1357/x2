@@ -1,4 +1,9 @@
-//! Compiles or runs editor source with x2 in a browser.
+//! Compiles or runs editor source with x2 in a browser, and drives live `.sui`/`.tsx` UI sessions.
+
+#[cfg(target_os = "emscripten")]
+mod dom_host;
+#[cfg(target_os = "emscripten")]
+mod ui_bridge;
 
 #[cfg(target_os = "emscripten")]
 mod emscripten {
