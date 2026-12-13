@@ -16,7 +16,8 @@
 //! an inline value, an item of a known heap array or the other region; a dict's storage
 //! buffer, addressed from `dict.entries` or `dict.indices`, likewise, except that it holds
 //! the items of dict entries; an `ArrayBuffer`'s bytes, addressed from `backing.data`, lie
-//! outside the collected heap and overlap only raw memory). Two raw addresses
+//! outside the collected heap and overlap only raw memory not inside a heap object, and no
+//! item, items being `Value`s). Two raw addresses
 //! that are one base plus different constants are disjoint when their bytes do not overlap.
 //! Elements of two typed-array views are disjoint after a guard that the views' byte spans do
 //! not overlap ([`views_apart`]) with no `CALLS`/`CALLG` since: views of one buffer may
@@ -937,10 +938,10 @@ pub fn alias_in(buf: &IrBuf, a: Loc, b: Loc, at: Option<IrRef>, memo: Option<&mu
                 return Alias::No;
             }
             // A raw address inside a named heap object, including a compact dict's embedded
-            // table, cannot overlap the realm. Leave its aliasing with other memory unchanged.
-            if (ra == Region::RealmRandomState && heap_field_base(buf, bb))
-                || (rb == Region::RealmRandomState && heap_field_base(buf, ba))
-            {
+            // table, cannot overlap the realm or an `ArrayBuffer`'s bytes, both outside the
+            // collected heap. Leave its aliasing with other memory unchanged.
+            let outside_heap = |r| matches!(r, Region::RealmRandomState | Region::ByteBuffer);
+            if (outside_heap(ra) && heap_field_base(buf, bb)) || (outside_heap(rb) && heap_field_base(buf, ba)) {
                 return Alias::No;
             }
             if ra == Region::ByteBuffer
@@ -964,6 +965,11 @@ pub fn alias_in(buf: &IrBuf, a: Loc, b: Loc, at: Option<IrRef>, memo: Option<&mu
             }
         }
         (Loc::Raw { ptr, .. }, other) | (other, Loc::Raw { ptr, .. }) => {
+            // Items are `Value`s, which an `ArrayBuffer`'s bytes never hold, whatever array
+            // (known or reached through a raw pointer) they belong to.
+            if matches!(other, Loc::Item { .. }) && region(buf, raw_parts(buf, ptr).0) == Region::ByteBuffer {
+                return Alias::No;
+            }
             if !heap_loc(buf, other)
                 || matches!(
                     other,

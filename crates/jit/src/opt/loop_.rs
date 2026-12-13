@@ -17,8 +17,10 @@
 //!    (`narrow::bound_affine`). When element stores through other typed-array views keep the
 //!    body from forwarding a load of a loop-invariant element, the loop is copied again after
 //!    preheader guards that the views' bytes are apart (`mem::views_apart`). A `CONV int.i64`
-//!    of exact int arithmetic (checked, or proved) is copied as `i64` arithmetic of converted
-//!    operands ([`widen`]), and a body snapshot no copied instruction can exit through gives
+//!    of exact int arithmetic (checked, plain, a bound or a choice) is copied as `i64`
+//!    arithmetic of converted operands ([`widen`]), an integer `MIN`/`MAX` tree combines its
+//!    leaves that depend on what an earlier iteration stored last ([`reassociate`]), and a
+//!    body snapshot no copied instruction can exit through gives
 //!    way to the next one ([`drop_exitless`]). Each recorded
 //!    snapshot is copied with substituted refs, completed by the loop snapshot's entries for
 //!    the slots it does not list (LuaJIT `loop_subst_snap`); after the first `CALLG` the frame
@@ -514,9 +516,8 @@ fn unroll(
         buf.snapshot(header.pc, header.topslot, header.depth, header.flags, loopmap)?;
     }
     let lp = buf.emit(IrOp::LOOP, IrType::NIL.guarded(), 0, 0)?;
+    let mut late = Late::new(buf, lp);
     let mut after_callg = false;
-    // Body copies proved not to overflow: exact plain arithmetic ([`widen`]).
-    let mut exact: Vec<IrRef> = Vec::new();
     // The body copy of the snapshot being substituted ([`subst_snap`]).
     let mut nmap: Vec<SnapEntry> = Vec::new();
     // Only the fixed slots which a backedge value could complete, until the first
@@ -624,9 +625,14 @@ fn unroll(
                 buf.emit(op, t, op1, op2)?
             } else if op == IrOp::CONV
                 && ir.op2 == conv_mode(IrType::INT, IrType::I64)
-                && let Some(wide) = widen(buf, opt, &mut state, lp, &exact, IrRef(op1), 3)?
+                && let Some(wide) = widen(buf, opt, &mut state, lp, IrRef(op1), 4)?
             {
                 wide
+            } else if matches!(op, IrOp::MIN | IrOp::MAX)
+                && matches!(t.base(), IrType::INT | IrType::I64)
+                && let Some(bound) = reassociate(buf, opt, &mut state, &mut late, (op, t), IrRef(op1), IrRef(op2))?
+            {
+                bound
             } else {
                 // Proved in the pre-roll not to overflow in the body (`narrow::bound_affine`).
                 let (op, t) = match op {
@@ -635,14 +641,8 @@ fn unroll(
                     IrOp::MULOV if narrowed.contains(&IrRef(ins)) => (IrOp::MUL, t.without(IrType::GUARD)),
                     _ => (op, t),
                 };
-                let narrowed = narrowed.contains(&IrRef(ins));
                 match opt.emit(buf, op, t, op1, op2)? {
-                    Folded::Ref(r) => {
-                        if narrowed && r > lp {
-                            exact.push(r);
-                        }
-                        r
-                    }
+                    Folded::Ref(r) => r,
                     Folded::Drop => IrRef::NONE_OPERAND,
                     Folded::Fail(_) => return Err(LoopError::GuardFails),
                 }
@@ -754,19 +754,140 @@ fn drop_exitless(buf: &mut IrBuf, lp: IrRef) {
     }
 }
 
+/// Body values that depend on what an earlier iteration stored ([`reassociate`]): a load
+/// from an array the loop also stores into (a typed array's or a list's elements, by the
+/// base [`element_base`] names), or a value computed from one. A load's address does not
+/// make it late, nor does a `PHI`: counters advance by one cheap step per iteration. Marks
+/// are filled in ref order as the body grows.
+struct Late {
+    /// The element bases of the pre-roll's `XSTORE`s and `ASTORE`s.
+    stored: Vec<IrRef>,
+    /// The first body ref (after `LOOP`).
+    first: IrRef,
+    /// `marks[r - first]`: whether body ref `r` is late.
+    marks: Vec<bool>,
+}
+
+impl Late {
+    fn new(buf: &IrBuf, lp: IrRef) -> Self {
+        let stored = (IrRef::FIRST.0..lp.0)
+            .map(IrRef)
+            .filter(|&r| matches!(buf.op(r), IrOp::XSTORE | IrOp::ASTORE))
+            .map(|r| element_base(buf, buf.ins(r).ref1()))
+            .collect();
+        Self { stored, first: IrRef(lp.0 + 1), marks: Vec::new() }
+    }
+
+    fn is_late(&mut self, buf: &IrBuf, state: &Unroll, r: IrRef) -> bool {
+        if r.is_const() || r < self.first {
+            return false;
+        }
+        while usize::from(self.first.0) + self.marks.len() <= usize::from(r.0) {
+            let at = IrRef(self.first.0 + self.marks.len() as u16);
+            let ins = buf.ins(at);
+            let late = if matches!(ins.op(), IrOp::XLOAD | IrOp::ALOAD) {
+                let base = element_base(buf, ins.ref1());
+                self.stored.iter().any(|&s| base == s || base.0 == state.sub(s.0))
+            } else {
+                let info = ins.op().info();
+                let marked = |x: u16| {
+                    let x = IrRef(x);
+                    !x.is_const() && x >= self.first && self.marks[usize::from(x.0 - self.first.0)]
+                };
+                (info.op1 == Operand::Ref && marked(ins.op1)) || (info.op2 == Operand::Ref && marked(ins.op2))
+            };
+            self.marks.push(late);
+        }
+        self.marks[usize::from(r.0 - self.first.0)]
+    }
+}
+
+/// The array an element address `ptr` indexes: `ptr` with its `ADD`/`AREF` offsets taken off.
+fn element_base(buf: &IrBuf, mut ptr: IrRef) -> IrRef {
+    for _ in 0..4 {
+        if ptr.is_const() || !matches!(buf.op(ptr), IrOp::ADD | IrOp::AREF) || buf.ty(ptr).base() != IrType::PTR {
+            break;
+        }
+        ptr = buf.ins(ptr).ref1();
+    }
+    ptr
+}
+
+/// The body's `op` (`MIN` or `MAX` of `int`s or `i64`s, typed `t`) of `a` and `b` with the
+/// tree of the same op under them regrouped so that its late leaves ([`Late`]) come last: a
+/// recurrence such as `min(up + 1, left + 1, diag + cost)`, `left` stored the iteration
+/// before, then passes one comparison per iteration instead of one per level. Exact for
+/// integers, whose minimum and maximum are associative and commutative. `None` when every
+/// leaf is late or none is.
+fn reassociate(
+    buf: &mut IrBuf,
+    opt: &mut Opt,
+    state: &mut Unroll,
+    late: &mut Late,
+    (op, t): (IrOp, IrType),
+    a: IrRef,
+    b: IrRef,
+) -> Result<Option<IrRef>, LoopError> {
+    const LEAVES: usize = 8;
+    let mut leaves = Vec::new();
+    let mut pending = vec![b, a];
+    while let Some(x) = pending.pop() {
+        let nested = !x.is_const() && x >= late.first && buf.op(x) == op && buf.ty(x).base() == t.base();
+        if nested && leaves.len() + pending.len() + 2 <= LEAVES {
+            pending.push(buf.ins(x).ref2());
+            pending.push(buf.ins(x).ref1());
+        } else {
+            leaves.push(x);
+        }
+    }
+    let (behind, early): (Vec<IrRef>, Vec<IrRef>) = leaves.into_iter().partition(|&x| late.is_late(buf, state, x));
+    let Some((&first, rest)) = early.split_first() else {
+        return Ok(None);
+    };
+    if behind.is_empty() {
+        return Ok(None);
+    }
+    let mut bound = first;
+    for &x in rest.iter().chain(&behind) {
+        bound = emit_copy(buf, opt, state, (op, t), bound, x.0)?;
+    }
+    Ok(Some(bound))
+}
+
+/// Emits `op` of the body values `a` and `b` (a literal `b` as is). A pre-roll instruction
+/// FOLD/CSE answers with stands for its previous iteration's value in the body, as for any
+/// copied instruction: a `PHI` candidate.
+fn emit_copy(
+    buf: &mut IrBuf,
+    opt: &mut Opt,
+    state: &mut Unroll,
+    (op, t): (IrOp, IrType),
+    a: IrRef,
+    b: u16,
+) -> Result<IrRef, LoopError> {
+    let Folded::Ref(r) = opt.emit(buf, op, t, a.0, b)? else {
+        return Err(LoopError::GuardFails);
+    };
+    if !r.is_const() && r >= IrRef::FIRST && r < state.invar && !has(buf, r, IrType::PHI) {
+        state.candidate(buf, r)?;
+    }
+    Ok(r)
+}
+
 /// The `i64` value of the body's int `v` as `i64` arithmetic, when `v` is exact int
-/// arithmetic: a checked `ADDOV`/`SUBOV`/`MULOV` (exact where the trace goes on), a copy in
-/// `exact` proved not to overflow, or an int `SELECT` of such values; its operands widened in
-/// turn, or converted. `CONV int.i64` of a sum, a product or a choice then shares the
-/// conversion of the counter instead of shifting each index. `None` for anything else.
-/// A pre-roll instruction FOLD/CSE answers with stands for its previous iteration's value in
-/// the body, as for any copied instruction: a `PHI` candidate.
+/// arithmetic: a checked `ADDOV`/`SUBOV`/`MULOV` (exact where the trace goes on), a plain
+/// `ADD`/`SUB`/`MUL` (exact by the IR contract: a plain int op is proven not to overflow), a
+/// `MIN`/`MAX` (one of its operands), or an int `SELECT` of such values; its operands widened
+/// in turn, or converted. `CONV int.i64` of a sum, a product, a bound or a choice then shares
+/// the conversion of its inputs instead of shifting each value, which also keeps a
+/// loop-carried chain of them (`min(a + 1, …)` stored back each iteration) free of shifts. `None`
+/// for anything else.
+/// Each instruction is emitted as by [`emit_copy`].
 fn widen(
     buf: &mut IrBuf,
     opt: &mut Opt,
     state: &mut Unroll,
     lp: IrRef,
-    exact: &[IrRef],
     v: IrRef,
     depth: u32,
 ) -> Result<Option<IrRef>, LoopError> {
@@ -776,27 +897,20 @@ fn widen(
     let ins = buf.ins(v);
     let wide_op = match ins.op() {
         IrOp::ADDOV | IrOp::SUBOV | IrOp::MULOV if ins.t.is_guard() => ins.op(),
-        IrOp::ADD | IrOp::SUB | IrOp::MUL if exact.contains(&v) => ins.op(),
-        IrOp::SELECT => IrOp::SELECT,
+        IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::MIN | IrOp::MAX | IrOp::SELECT => ins.op(),
         _ => return Ok(None),
     };
     if ins.t.base() != IrType::INT {
         return Ok(None);
     }
     let emit = |buf: &mut IrBuf, opt: &mut Opt, state: &mut Unroll, op, t: IrType, a: IrRef, b: u16| {
-        let Folded::Ref(r) = opt.emit(buf, op, t, a.0, b)? else {
-            return Err(LoopError::GuardFails);
-        };
-        if !r.is_const() && r >= IrRef::FIRST && r < state.invar && !has(buf, r, IrType::PHI) {
-            state.candidate(buf, r)?;
-        }
-        Ok(r)
+        emit_copy(buf, opt, state, (op, t), a, b)
     };
     let operand = |buf: &mut IrBuf, opt: &mut Opt, state: &mut Unroll, x: IrRef| -> Result<IrRef, LoopError> {
         if let Some(k) = narrow::integer_constant(buf, x).filter(|_| buf.op(x) == IrOp::KINT) {
             return Ok(buf.ki64(k)?);
         }
-        if let Some(wide) = widen(buf, opt, state, lp, exact, x, depth - 1)? {
+        if let Some(wide) = widen(buf, opt, state, lp, x, depth - 1)? {
             return Ok(wide);
         }
         emit(buf, opt, state, IrOp::CONV, IrType::I64, x, conv_mode(IrType::INT, IrType::I64))
@@ -815,6 +929,7 @@ fn widen(
         let plain = match wide_op {
             IrOp::ADD | IrOp::ADDOV => IrOp::ADD,
             IrOp::SUB | IrOp::SUBOV => IrOp::SUB,
+            IrOp::MIN | IrOp::MAX => wide_op,
             _ => IrOp::MUL,
         };
         let (x, y) = (operand(buf, opt, state, a)?, operand(buf, opt, state, b)?);

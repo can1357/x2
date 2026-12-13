@@ -915,6 +915,13 @@ fn eval_interval(buf: &IrBuf, intervals: &[Interval], r: IrRef, width: Width) ->
             let ([lo, hi], [bl, bh]) = (a(), b());
             [lo.max(bl), hi.max(bh)]
         }
+        // Either arm of the `CARG` pair.
+        IrOp::SELECT if !ins.ref2().is_const() && buf.op(ins.ref2()) == IrOp::CARG => {
+            let pair = buf.ins(ins.ref2());
+            let ([lo, hi], [bl, bh]) =
+                (interval_of(buf, intervals, pair.ref1()), interval_of(buf, intervals, pair.ref2()));
+            [lo.min(bl), hi.max(bh)]
+        }
         IrOp::NEG | IrOp::ABS => {
             let [lo, hi] = a().map(i128::from);
             let ends = if ins.op() == IrOp::NEG {

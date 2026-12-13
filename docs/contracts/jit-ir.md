@@ -489,7 +489,7 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | iteration | `GET_ITER` | range/list/tuple in the pre-roll: G (P13; the iterator object then lives in a slot) |
 | | `ITER_NEXT_RANGE` | P13: `FLOAD rangeit.{current,step,remaining}` (typed int, guarded), guard `remaining > 0` (exit = exhaustion), `FSTORE` current+step, remaining−1; item = current |
 | | `ITER_NEXT_LIST ITER_NEXT_TUPLE` | P13: `FLOAD seqit.sequence` (UNBOX list/tuple), `FLOAD seqit.index`, length guard, `ALOAD`, `FSTORE seqit.index` +1 |
-| | `ITER_NEXT_STR` (one-byte str) | `FLOAD seqit.sequence` (typed `str`, guarded: a released iterator exits), `FLOAD seqit.index`, `ABC str.length`, `str.state & (6 \| Str::PREFIX_FLAG)` equal to the recorded storage kind (one-byte units, inline or out of line: an append-buffer prefix or a shared slice; wide strs exit); unit = `XLOAD u8 [units + index]`, where units is `FREF str.data` inline or the pointer `XLOAD [FREF str.data + Str::PREFIX_UNITS_OFFSET]` out of line, item = guarded `str` `ALOAD` of the runtime's shared one-character str table (`KPTR rt.consts.latin1_chars`, filled at start-up, never changed) at the unit; `FSTORE seqit.index` +1 after every guard. Recorded exhausted or over a wider str: the `str_next` helper |
+| | `ITER_NEXT_STR` (one-byte str) | `FLOAD seqit.sequence` (typed `str`, guarded: a released iterator exits), `FLOAD seqit.index`, `ABC str.length`, `str.state & 6` zero (one-byte units; wide strs exit); unit = `XLOAD u8 [units + index]`, where units is selected by `str.state & Str::PREFIX_FLAG` for either storage kind: `FREF str.data` inline, or the pointer `XLOAD [FREF str.data + Str::PREFIX_UNITS_OFFSET]` out of line (an append-buffer prefix or a shared slice; an inline str's `SELECT`ed address is a static word instead, so the load never reads past it), loop-invariant for a loop-invariant str, item = guarded `str` `ALOAD` of the runtime's shared one-character str table (`KPTR rt.consts.latin1_chars`, filled at start-up, never changed) at the unit; `FSTORE seqit.index` +1 after every guard. Recorded exhausted or over a wider str: the `str_next` helper |
 | | `ITER_NEXT_NATIVE ITER_NEXT_STR` | exact `enumerate`/`zip` over list/tuple/small-range iterators: inlined, every guard (each source's exhaustion, the count's int guard and `ADDOV`) before every store (each leaf's index, the count), snapshot pc = the `ITER_NEXT`; the row as `NEWTUPLE` + `ASTORE`s when the jump target is a matching `UNPACK`, else `iter_next_leaf`; fused (below): no tuple; other natives: G |
 | | `ITER_NEXT ITER_NEXT_NATIVE` (JS `Map`/`Set` iterator, or the native binding stepping one) | iterator class guarded (none for its own `NEWOBJ`), binding class and `BINDING_NATIVE` kind guarded; `ILOAD` table (`None` = done: guarded, the loop exits); guard the iterator's epoch field = the table's epoch word; position vs. the table's entry count: past it, `ISTORE` table `None` (and binding kind `DONE`) and exit the loop; else `ABC`, the entry's key `XLOAD` guarded not `UNBOUND` (a hole exits; the interpreter re-finds the position), value and sequence words, then `ISTORE` position+1, sequence+1, steps+1; an `entries` item is a `NEWLIST` row emitted before those stores. `LoopIter` of an exact `Map`/`Set` (class version, no expando, iterator prototype's `next` guarded) and `keys()`/`values()`/`entries()` make the iterator as `NEWOBJ` + `ISTORE`s (`table_iter::make`), the binding likewise, so a loop that only steps them sinks them |
 | | `ITER_NEXT_GEN GET_AITER AITER_NEXT YIELD GET_AWAITABLE SEND RESUME` | abort |
@@ -3315,14 +3315,26 @@ term at most `INT_MAX`. A base's `+ 1` under a strict back-edge or bound guard i
 `narrow`.
 
 **Widened conversions (`loop_::widen`).** A body `CONV int.i64` of exact int arithmetic (a
-checked `ADDOV`/`SUBOV`/`MULOV`, exact where the trace goes on; a copy the above proved; an
-int `SELECT` of such) is copied as the same `i64` arithmetic of widened or converted operands,
-so the indices of one counter share its conversion. A pre-roll instruction FOLD/CSE returns
+checked `ADDOV`/`SUBOV`/`MULOV`, exact where the trace goes on; a plain `ADD`/`SUB`/`MUL`,
+exact by this contract; a `MIN`/`MAX`; an int `SELECT` of such, four levels deep) is copied as
+the same `i64` arithmetic of widened or converted operands, so the indices of one counter
+share its conversion and a value stored back each iteration (`min(left + 1, …)` into a typed
+array) carries no `<< 17`/`>> 17` shifts. A pre-roll instruction FOLD/CSE returns
 for a converted operand stands for its previous iteration's value, as for any copy: a `PHI`
 candidate. A body snapshot that no copied instruction can exit through (no guard, nothing but
 pure, address and non-call load operations, flags 0) gives way to the next one
 (`loop_::drop_exitless`), so the values only it held, such as the int indices a widened
 conversion replaced, die.
+
+**Late-last bounds (`loop_::reassociate`).** A body `MIN`/`MAX` of `int`s or `i64`s is copied
+with the tree of the same op under it (up to eight leaves) regrouped so that its *late*
+leaves come last: values loaded from an array the loop also stores into (an `XSTORE` or
+`ASTORE` of the pre-roll with the same element base, offsets taken off), or computed from
+one; a load's address and a `PHI` do not make a value late. A recurrence such as
+`min(up + 1, left + 1, diag + cost)`, with `left` the element the iteration before stored,
+then passes one comparison per iteration instead of one per level. Integer minimum and
+maximum are associative and commutative, so the result is the same; a tree whose leaves are
+all late, or none, is copied as recorded.
 
 Tests: `opt::loop_` (`a_dp_row_proves_scaled_indices_and_forwards_the_invariant_element`,
 `dp_rows_leave_like_the_plain_trace`, `dp_rows_keep_checks_the_proofs_do_not_cover`,
@@ -3332,8 +3344,10 @@ Tests: `opt::loop_` (`a_dp_row_proves_scaled_indices_and_forwards_the_invariant_
 `select_arms_are_checked_on_their_own`, `a_widened_index_carries_the_pre_rolls_conversion`:
 differential, resuming the plain trace after a header exit), `opt::mem`
 (`element_stores_through_another_view_spare_loads_only_past_a_span_guard`,
-`a_span_guard_ends_at_calls_and_needs_view_element_addresses`), fixture
-`jit_typed_loop_proofs.js`.
+`a_span_guard_ends_at_calls_and_needs_view_element_addresses`), fixtures
+`jit_typed_loop_proofs.js`, `jit_js_string_diamonds.js` (widened and late-last bounds over
+wrapping `Uint32Array`/`Int32Array` stores) and `jit_py_const_diamonds.py` (late-last bounds
+across the immediate int range).
 
 ### 11.6 Predicating counted products (`opt::narrow`)
 
