@@ -1363,6 +1363,18 @@ fn brace_delta(line: &str) -> i32 {
 
 fn detect_ts_mutation_root(trimmed: &str, state_vars: &HashSet<String>) -> Option<String> {
     let trimmed = trimmed.trim();
+    // `const card = todo.shift()!;` / `let x = items.pop();` — detect mutating method on RHS.
+    if let Some(decl_rest) = trimmed
+        .strip_prefix("const ")
+        .or_else(|| trimmed.strip_prefix("let "))
+        .or_else(|| trimmed.strip_prefix("var "))
+    {
+        if let Some(eq) = decl_rest.find('=') {
+            let rhs = decl_rest[eq + 1..].trim_start();
+            return detect_ts_mutating_call(rhs, state_vars);
+        }
+        return None;
+    }
     // Skip control/declaration keywords.
     for kw in [
         "return ",
@@ -1374,9 +1386,6 @@ fn detect_ts_mutation_root(trimmed: &str, state_vars: &HashSet<String>) -> Optio
         "while ",
         "while(",
         "function ",
-        "const ",
-        "let ",
-        "var ",
         "//",
         "/*",
     ] {
@@ -1423,14 +1432,28 @@ fn detect_ts_mutation_root(trimmed: &str, state_vars: &HashSet<String>) -> Optio
         if has_single_equals(after) {
             return Some(id.to_owned());
         }
-        // Detect `x.push(...)`, `state.items.splice(...)`, `a.b[0].clear()`, etc.
-        if let Some(paren) = after.find('(') {
-            let prefix = after[..paren].trim_end();
-            if let Some(dot) = prefix.rfind('.') {
-                let method = prefix[dot + 1..].trim();
-                if TS_MUTATING_METHODS.contains(&method) {
-                    return Some(id.to_owned());
-                }
+        return detect_ts_mutating_call(trimmed, state_vars);
+    }
+    None
+}
+
+fn detect_ts_mutating_call(expr: &str, state_vars: &HashSet<String>) -> Option<String> {
+    let expr = expr.trim_start();
+    let id = leading_ident(expr)?;
+    if !state_vars.contains(id) {
+        return None;
+    }
+    let after = expr[id.len()..].trim_start();
+    if !(after.starts_with('.') || after.starts_with('[')) {
+        return None;
+    }
+    // Detect `x.push(...)`, `state.items.splice(...)`, `todo.shift()!`, etc.
+    if let Some(paren) = after.find('(') {
+        let prefix = after[..paren].trim_end();
+        if let Some(dot) = prefix.rfind('.') {
+            let method = prefix[dot + 1..].trim();
+            if TS_MUTATING_METHODS.contains(&method) {
+                return Some(id.to_owned());
             }
         }
     }
@@ -1677,6 +1700,7 @@ function label() {
 function bump() {
     count++; // increment
     state.items.push(count);
+    const removed = state.items.shift()!;
     delete state.tmp;
 }
 
@@ -1687,6 +1711,7 @@ function reset() { count = 0; }
         assert!(inst.contains("var count = 0;"));
         assert!(inst.contains("count++; __sui_pub__(\"count\", count); // increment"));
         assert!(inst.contains("state.items.push(count); __sui_pub__(\"state\", state);"));
+        assert!(inst.contains("const removed = state.items.shift()!; __sui_pub__(\"state\", state);"));
         assert!(inst.contains("delete state.tmp; __sui_pub__(\"state\", state);"));
         assert!(inst.contains("count = 0; __sui_pub__(\"count\", count); }"));
         assert_eq!(deps.fn_reads.get("label"), Some(&vec!["count".to_owned()]));
