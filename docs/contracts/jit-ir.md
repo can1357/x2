@@ -1623,7 +1623,7 @@ pub enum ArgKind { Thread, Val, I64, Ptr, F64, I32, F32 }
 pub enum RetAbi { Exact, Bool, Narrow { bits, signed }, Wide { signed }, F32, F64 }
 pub struct Effects(u16); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE 0x08, LOAD 0x10,
                          // STORE_DICT 0x20, LOAD_SET 0x40, STORE_ITER 0x80, STORE_LIST 0x100,
-                         // STORE_TABLE 0x200, LOAD_DICT 0x400
+                         // STORE_TABLE 0x200, LOAD_DICT 0x400, STORE_BUFFER 0x800, PUBLISH 0x1000
 ```
 
 - `LOAD_SET` (with `LOAD` alone): the helper reads only set memory (`set.*` fields, the
@@ -1672,8 +1672,10 @@ pub struct Effects(u16); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE
   (d0/xmm0 for `flt`). `Thread` is the pinned TH. All slow paths are already this shape (D3).
 - Op by effects: none → `CALLN`; only `LOAD` → `CALLL`; `ALLOC` (no `STORE`/`PYTHON`) →
   `CALLA`; `STORE` or `PYTHON` → `CALLS`. `RAISE` → the next instruction is `ERRCHK` on the
-  result (ret `val`). `ALLOC`/`RAISE` calls publish `th.pc` (the instruction's pc in the loop
-  frame, or the enclosing call's pc inside inlined frames) and `th.base` (loop BASE) first.
+  result (ret `val`). `ALLOC`/`RAISE`/`PYTHON`/`PUBLISH` calls publish `th.pc` (the instruction's
+  pc in the loop frame, or the enclosing call's pc inside inlined frames) and `th.base` (loop
+  BASE) first. `PUBLISH` alone does not imply `ERRCHK`: the JS job tails (`jit.md` §15.1)
+  return an `i64` continuation or zero to decline, not a `Value` or an exception.
   `PYTHON` helpers are not called from numeric-loop traces except the stepping helper through
   `CALLG`. Caller-saved registers are clobbered by every call.
 - IR call ids (`CallId(u16)`, op2 of `CALL*`) index the engine's call table: the static
@@ -1684,7 +1686,7 @@ pub struct Effects(u16); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE
 
 `helpers::table()` is the call table (pass it to `verify`; the backend reads addresses from
 it); `helpers::info(id)` one row; `helpers::call(rec, id, &[args])` emits the snapshot (for
-publishing helpers), the `CARG` chain, the `CALL*` and the `ERRCHK`. `OBAR`, `ABAR` and `CALLG`
+publishing helpers), the `CARG` chain, the `CALL*` and, for raising helpers, `ERRCHK`. `OBAR`, `ABAR` and `CALLG`
 carry no id: they select the owner barrier, the list/dict entry barrier, or `STEP`. `Val` arguments get the boxed
 `Value` bits of a typed ref (the backend boxes); `F64` the raw double.
 

@@ -3,8 +3,8 @@
 //! recorder's call emission ([`call`]).
 //!
 //! Every entry follows the platform C ABI with the thread first when it takes one (D3). A
-//! helper that may allocate or raise runs with `th.pc`/`th.base` published by the trace (the
-//! backend does it for `ALLOC`/`RAISE`/`PYTHON` entries); a raising helper returns
+//! helper that may allocate, raise, run Python or explicitly needs the current frame runs
+//! with `th.pc`/`th.base` published by the trace ([`Effects::publishes`]); a raising helper returns
 //! `Value::ERR` with the exception pending and the recorder follows it with `ERRCHK`. Helpers
 //! with a documented precondition rely on guards the recorder emits before the call.
 
@@ -5190,6 +5190,15 @@ mod tests {
             let row = info(id);
             assert_eq!(row.name, name, "row {}", id.0);
             assert_ne!(row.addr, 0, "{name} has an entry point");
+        }
+    }
+
+    #[test]
+    fn raising_helpers_can_return_the_error_sentinel() {
+        for row in &table()[..HELPER_COUNT] {
+            if row.effects.contains(Effects::RAISE) {
+                assert_eq!(row.ret, IrType::VAL, "{} needs a Value result for ERRCHK", row.name);
+            }
         }
     }
 

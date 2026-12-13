@@ -337,9 +337,9 @@ super::js_helpers!(natives;
     JS_JOB_RETURNS => ("js_job_returns", job_returns, &[TH, VL], IrType::I64, JOB_END),
 );
 
-/// A job-ending helper: publishes its frame (as a raising one does) and writes the
-/// coroutine, the awaited or driver promise and the microtask queue.
-const JOB_END: Effects = Effects::RAISE.with(Effects::STORE).with(Effects::LOAD);
+/// Job tails read the published frame and update the coroutine, promise and queue.
+/// They return a continuation address or zero, never `Value::ERR`.
+const JOB_END: Effects = Effects::PUBLISH.with(Effects::STORE).with(Effects::LOAD);
 
 /// # Safety
 /// `data` is a private, live span readable for `len` bytes.

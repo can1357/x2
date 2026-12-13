@@ -120,6 +120,9 @@ impl Effects {
     /// With [`Self::STORE`]: only the bytes of a buffer's element storage may be affected;
     /// addresses, bounds, view metadata and existing heap objects are unchanged.
     pub const STORE_BUFFER: Self = Self(0x800);
+    /// Needs the current `th.pc`/`th.base` even though it neither allocates, raises nor
+    /// runs Python.
+    pub const PUBLISH: Self = Self(0x1000);
 
     /// True when every bit of `other` is set.
     pub const fn contains(self, other: Self) -> bool {
@@ -173,9 +176,9 @@ impl Effects {
             && self.0 & (Self::STORE_ITER.0 | Self::STORE_TABLE.0 | Self::STORE_BUFFER.0) != 0
     }
 
-    /// True when the call publishes `th.pc`/`th.base` first (it may allocate or raise).
+    /// True when the call publishes `th.pc`/`th.base` first.
     pub const fn publishes(self) -> bool {
-        self.0 & (Self::ALLOC.0 | Self::RAISE.0 | Self::PYTHON.0) != 0
+        self.0 & (Self::ALLOC.0 | Self::RAISE.0 | Self::PYTHON.0 | Self::PUBLISH.0) != 0
     }
 }
 
