@@ -143,6 +143,10 @@ bit_flags! {
         /// The JS compiler proved this ordinary function has no dynamic access to its
         /// frame slots. Its GC roots may use fixed-local liveness in addition to temp liveness.
         JS_LIVE_LOCALS = 0x0001_0000,
+        /// `JavaScript` code that reads its `arguments` only as `arguments.length`: the slot
+        /// after the formal parameters (where [`Self::JS_ARGUMENTS`] keeps the object) holds
+        /// the count of explicit arguments as an int, which every call path writes.
+        JS_ARGC = 0x0000_8000,
         /// JS formal length and original source occupy the final internal constant record.
         JS_FUNCTION_METADATA = 0x0080_0000,
         /// Packed `(pc: u32, hint: u8)` branch-likelihood table occupies the internal constant
@@ -207,6 +211,7 @@ impl CodeFlags {
             + self.contains(Self::VARARGS) as u32
             + self.contains(Self::VARKEYWORDS) as u32
             + self.contains(Self::JS_ARGUMENTS) as u32
+            + self.contains(Self::JS_ARGC) as u32
     }
 }
 

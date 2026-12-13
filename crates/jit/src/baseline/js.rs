@@ -86,6 +86,70 @@ impl Slot {
     }
 }
 
+/// [`push_call`] of `JavaScript` code whose only binding beyond its positional parameters is
+/// the `JS_ARGC` count slot after them: binds as `vm::call::bind` does (a missing `this`
+/// inserted as `undefined`, extras dropped, missing parameters `undefined`) and stores the
+/// count of explicit arguments; null on a miss, with nothing changed.
+///
+/// # Safety
+/// As [`push_call`]'s; `function` is the exact callee in the window and `base` the window
+/// start `push_call` chose.
+#[allow(clippy::too_many_arguments, reason = "push_call's state, handed over")]
+unsafe fn push_argc_call<const METHOD: bool>(
+    th: *mut Thread,
+    caller: *mut Value,
+    resume: *const abi::Ins,
+    ins: abi::Ins,
+    function: Gc<vm::function::Function>,
+    callee: Value,
+    window: *mut Value,
+    mut base: *mut Value,
+    receiver: bool,
+) -> *mut Value {
+    use abi::{CallerBase, FrameInfo, FrameKind, FrameRet};
+    use compiler::CodeFlags;
+    // A fast arity implies prepared code; without one, the entry must be checked: an
+    // unprepared function is entered through the runtime.
+    if function.entry().is_null() || function.version() == 0 {
+        return core::ptr::null_mut();
+    }
+    let code = function.code();
+    let params = code.argcount();
+    let this_slot = usize::from(code.has_flags(CodeFlags::JS_THIS) || code.has_flags(CodeFlags::METHOD));
+    let insert_this = !receiver && code.has_flags(CodeFlags::JS_THIS);
+    let mut total = ins.c() + usize::from(receiver);
+    if insert_this {
+        if params == 0 {
+            return core::ptr::null_mut();
+        }
+        base = window;
+        total += 1;
+    }
+    // SAFETY: live driver thread; no state change before both guards.
+    let th = unsafe { &mut *th };
+    if base.wrapping_add(params + 1).addr() > th.stack_end.addr() || !vm::frame::push_depth(th) {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: room for the parameters and the count checked; the layout is push_call's.
+    unsafe {
+        if insert_this {
+            if !METHOD {
+                core::ptr::copy(base, base.add(1), ins.c().min(params - 1));
+            }
+            base.write(Value::UNDEFINED);
+        }
+        for index in total..params {
+            base.add(index).write(Value::UNDEFINED);
+        }
+        base.add(params).write(vm::call::argc_value(total.saturating_sub(this_slot)));
+        base.offset(abi::CALLER_BASE_SLOT).write(CallerBase::new_unchecked(caller).to_value());
+        base.offset(abi::RET_SLOT).write(FrameRet::new_unchecked(resume, FrameKind::Py).to_value());
+        base.offset(abi::FUNC_SLOT).write(callee);
+        base.offset(abi::INFO_SLOT).write(FrameInfo::new_unchecked(ins.a() as u16, 0, (params + 1) as u16).to_value());
+    }
+    base
+}
+
 /// Pushes a prepared exact function's ordinary positional call frame, without publishing
 /// the thread or calling guest code. Null means the original instruction must run, with
 /// the window and depth still untouched. Only JS callers use this entry.
@@ -107,6 +171,10 @@ pub(super) unsafe extern "C" fn push_call<const METHOD: bool>(
     let mut total = ins.c() + usize::from(receiver);
     let mut arity = if receiver { function.receiver_arity() } else { function.fast_arity() };
     let mut base = window.wrapping_add(usize::from(METHOD && !receiver));
+    if arity == NO_FAST_ARITY && vm::call::binds_argc_only(&function.code()) {
+        // SAFETY: the caller's contract, as for the positional push below.
+        return unsafe { push_argc_call::<METHOD>(th, caller, resume, ins, function, callee, window, base, receiver) };
+    }
     let mut insert_this = false;
     if usize::from(arity) != total {
         if !function.code().has_flags(CodeFlags::JS) {

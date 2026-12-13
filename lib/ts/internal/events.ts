@@ -26,7 +26,7 @@ function emitWarning(warning: Dynamic): void {
 		proc.emitWarning(warning);
 		return;
 	}
-	sys.stderr.write(`(x2:${posix.getpid()}) ${warning.name}: ${warning.message}\n`);
+	sys.stderr.write(`(node:${posix.getpid()}) ${warning.name}: ${warning.message}\n`);
 }
 
 /** `process.nextTick` once node:process is loaded, the microtask queue otherwise. */

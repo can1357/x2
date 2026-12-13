@@ -16,6 +16,12 @@ static NORMALIZE_SIG: NativeSig = value_sig(normalize_entry as *const (), V3);
 pub(super) const METHOD: MethodDef = positional("normalizePathString", 3, normalize).with_sig(&NORMALIZE_SIG);
 
 fn normalize_units<U: Unit>(rt: &mut Rt, path: &[U], above: bool, windows: bool) -> PyResult<Value> {
+    U::text(rt, &normalize_into(path, above, windows), false)
+}
+
+/// Node's `normalizeString(path, allowAboveRoot, separator, isPathSeparator)` over code
+/// units: the POSIX form, or with `windows` the win32 one.
+pub(super) fn normalize_into<U: Unit>(path: &[U], above: bool, windows: bool) -> Vec<U> {
     let (slash, backslash, dot) = (u32::from(b'/'), u32::from(b'\\'), u32::from(b'.'));
     let separator = if windows { b'\\' } else { b'/' };
     let is_separator = |c: u32| c == slash || (windows && c == backslash);
@@ -81,7 +87,7 @@ fn normalize_units<U: Unit>(rt: &mut Rt, path: &[U], above: bool, windows: bool)
             dots = -1;
         }
     }
-    U::text(rt, &res, false)
+    res
 }
 
 fn normalize(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

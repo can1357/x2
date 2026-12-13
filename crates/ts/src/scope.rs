@@ -291,6 +291,18 @@ pub struct FuncScope {
     pub this_binding: Option<BindingId>,
     /// The original arguments, materialized only when the implicit binding is referenced.
     pub arguments: Option<BindingId>,
+    /// References to the implicit `arguments` binding, and how many of them read
+    /// `arguments.length` and nothing else.
+    pub arguments_refs: u32,
+    /// The `arguments.length` reads among [`Self::arguments_refs`].
+    pub arguments_length_reads: u32,
+    /// A reference to `arguments.length` that is not a plain read (an assignment target, a
+    /// `delete` operand, a callee or a tag).
+    pub arguments_length_misused: bool,
+    /// The function reads `arguments` only as `arguments.length` (no direct `eval`, no
+    /// `debugger`): its binding holds the count of explicit arguments, not an object
+    /// (`CodeFlags::JS_ARGC`). Settled by [`Analyzer::finish`].
+    pub argc_only: bool,
     /// The hidden binding holding the function's `new.target`, when code reads it: a
     /// constructible function (or class constructor) stores it at entry
     /// (`JsControl(NewTarget, this)`, see `docs/contracts/vm.md`), and its arrows and direct
@@ -930,6 +942,10 @@ impl<'p> Analyzer<'p> {
             hoisted: false,
             this_binding: None,
             arguments: None,
+            arguments_refs: 0,
+            arguments_length_reads: 0,
+            arguments_length_misused: false,
+            argc_only: false,
             new_target: None,
             params: Vec::new(),
             rest: None,
@@ -1251,6 +1267,7 @@ impl<'p> Analyzer<'p> {
                     self.new_binding("arguments", BindKind::Hidden, func)
                 });
                 self.t.funcs[func].arguments = Some(binding);
+                self.t.funcs[func].arguments_refs += 1;
                 return Some(binding);
             }
         }
@@ -2702,6 +2719,30 @@ impl<'p> Analyzer<'p> {
         }
     }
 
+    /// The function whose implicit `arguments` binding `expr` reads `length` of
+    /// (`arguments.length`, not optional), once `expr`'s object has been resolved.
+    fn arguments_length_owner(&self, expr: &Expr<'p>) -> Option<FuncId> {
+        let Expr::Member { object, prop: MemberProp::Ident(member), optional: false, .. } = expr else {
+            return None;
+        };
+        let Expr::Ident(name, span) = &**object else { return None };
+        if &**name != "arguments" || &**member != "length" {
+            return None;
+        }
+        let binding = self.t.refs.get(span.start)?;
+        let owner = self.t.bindings[binding].owner;
+        (self.t.funcs[owner].arguments == Some(binding)).then_some(owner)
+    }
+
+    /// Visits `expr` where it is not a plain read (an assignment target, a `delete` operand,
+    /// a callee or a tag): an `arguments.length` there needs the arguments object.
+    fn non_read(&mut self, expr: &'p Expr<'p>) {
+        self.expr(expr);
+        if let Some(owner) = self.arguments_length_owner(expr) {
+            self.t.funcs[owner].arguments_length_misused = true;
+        }
+    }
+
     fn member_write(&mut self, expr: &'p Expr<'p>) {
         if let Expr::Member { object, prop, .. } = expr
             && matches!(&**object, Expr::This(_))
@@ -2721,7 +2762,7 @@ impl<'p> Analyzer<'p> {
                 self.instance_attribute(name);
             }
         }
-        self.expr(expr);
+        self.non_read(expr);
     }
 
     fn args(&mut self, args: &'p [CallArg<'p>]) {
@@ -2817,7 +2858,7 @@ impl<'p> Analyzer<'p> {
             }
             Expr::Template { exprs, tag, span, .. } => {
                 if let Some(tag) = tag {
-                    self.expr(tag);
+                    self.non_read(tag);
                     let site = self.template_site(span.end);
                     self.use_binding(site);
                 }
@@ -2834,6 +2875,8 @@ impl<'p> Analyzer<'p> {
                     if let MemberProp::Computed(key) = prop {
                         self.expr(key);
                     }
+                } else if *op == UnaryOp::Delete {
+                    self.non_read(arg);
                 } else {
                     self.expr(arg);
                 }
@@ -2892,9 +2935,12 @@ impl<'p> Analyzer<'p> {
                     }
                     MemberProp::Ident(_) => {}
                 }
+                if let Some(owner) = self.arguments_length_owner(expr) {
+                    self.t.funcs[owner].arguments_length_reads += 1;
+                }
             }
             Expr::Call { callee, args, .. } | Expr::New { callee, args, .. } => {
-                self.expr(callee);
+                self.non_read(callee);
                 if matches!(expr, Expr::Call { .. }) && matches!(**callee, Expr::Super(_)) {
                     self.note_super_call();
                 }
@@ -2990,7 +3036,7 @@ impl<'p> Analyzer<'p> {
         };
         let mut candidates: FastMap<(FuncId, &str), BindingId> = FastMap::default();
         for (id, scope) in funcs.iter().enumerate() {
-            if !scope.closure_free_params || scope.arguments.is_some() || dynamic[id] {
+            if !scope.closure_free_params || (scope.arguments.is_some() && !scope.argc_only) || dynamic[id] {
                 continue;
             }
             for &param in &scope.params {
@@ -3026,6 +3072,19 @@ impl<'p> Analyzer<'p> {
         chosen.extend(consts.into_iter().filter_map(|(binding, ok)| ok.then_some(binding)));
         for binding in chosen {
             self.t.bindings[binding].by_value = true;
+        }
+    }
+
+    /// Settles [`FuncScope::argc_only`]: every reference to a function's implicit `arguments`
+    /// reads `arguments.length`, and neither the function nor code nested in it can inspect
+    /// its locals dynamically (`debugger`; a direct `eval` references `arguments` itself).
+    fn settle_argc_only(&mut self) {
+        let dynamic = self.dynamic_funcs();
+        for (id, scope) in self.t.funcs.iter_mut().enumerate() {
+            scope.argc_only = scope.arguments.is_some()
+                && !dynamic[id]
+                && !scope.arguments_length_misused
+                && scope.arguments_refs == scope.arguments_length_reads;
         }
     }
 
@@ -3187,6 +3246,7 @@ impl<'p> Analyzer<'p> {
                 }
             }
         }
+        self.settle_argc_only();
         self.settle_by_value();
         self.settle_environments();
         // Install the calling-convention prefix first. The remaining bindings

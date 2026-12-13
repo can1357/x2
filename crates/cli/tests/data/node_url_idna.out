@@ -1,0 +1,385 @@
+"aa--" "aa--" "aa--" "aa--" "aa--"
+"a†--" "xn--a---kp0a" "xn--a---kp0a" "a†--" "xn--a---kp0a"
+"ab--c" "ab--c" "ab--c" "ab--c" "ab--c"
+"-x" "-x" "-x" "-x" "-x"
+"-†" "xn----xhn" "xn----xhn" "-†" "xn----xhn"
+"-x.xn--zca" "-x.xn--zca" "-x.xn--zca" "-x.ß" "-x.xn--zca"
+"-x.ß" "-x.xn--zca" "-x.xn--zca" "-x.ß" "-x.xn--zca"
+"x-.xn--zca" "x-.xn--zca" "x-.xn--zca" "x-.ß" "x-.xn--zca"
+"x-.ß" "x-.xn--zca" "x-.xn--zca" "x-.ß" "x-.xn--zca"
+"x..xn--zca" "x..xn--zca" "x..xn--zca" "x..ß" "x..xn--zca"
+"x..ß" "x..xn--zca" "x..xn--zca" "x..ß" "x..xn--zca"
+"xn--a" "xn--a" "xn--a" "xn--a" "xn--a"
+"xn--a.xn--zca" "xn--a.xn--zca" "xn--a.xn--zca" "xn--a.ß" "xn--a.xn--zca"
+"xn--a.ß" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--ls8h=" "xn--ls8h=" "xn--ls8h=" "xn--ls8h=" "xn--ls8h="
+"xn--tešla" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--zca.xn--zca" "xn--zca.xn--zca" "xn--zca.xn--zca" "ß.ß" "xn--zca.xn--zca"
+"xn--zca.ß" "xn--zca.xn--zca" "xn--zca.xn--zca" "ß.ß" "xn--zca.xn--zca"
+"ab--c.xn--zca" "ab--c.xn--zca" "ab--c.xn--zca" "ab--c.ß" "ab--c.xn--zca"
+"ab--c.ß" "ab--c.xn--zca" "ab--c.xn--zca" "ab--c.ß" "ab--c.xn--zca"
+"‍.example" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--1ug.example" "xn--1ug.example" "xn--1ug.example" "xn--1ug.example" "xn--1ug.example"
+"يa" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--a-yoc" "xn--a-yoc" "xn--a-yoc" "xn--a-yoc" "xn--a-yoc"
+"ශ්‍රී" "xn--10cl1a0b660p" "xn--10cl1a0b660p" "ශ්‍රී" "xn--10cl1a0b660p"
+"نامه‌ای" "xn--mgba3gch31f060k" "xn--mgba3gch31f060k" "نامه‌ای" "xn--mgba3gch31f060k"
+"�.com" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--zn7c.com" "xn--zn7c.com" "xn--zn7c.com" "xn--zn7c.com" "xn--zn7c.com"
+"x01234567890123456789012345678901234567890123456789012345678901x" "x01234567890123456789012345678901234567890123456789012345678901x" "x01234567890123456789012345678901234567890123456789012345678901x" "x01234567890123456789012345678901234567890123456789012345678901x" "x01234567890123456789012345678901234567890123456789012345678901x"
+"x01234567890123456789012345678901234567890123456789012345678901†" "xn--x01234567890123456789012345678901234567890123456789012345678901-6963b" "xn--x01234567890123456789012345678901234567890123456789012345678901-6963b" "x01234567890123456789012345678901234567890123456789012345678901†" "xn--x01234567890123456789012345678901234567890123456789012345678901-6963b"
+"x01234567890123456789012345678901234567890123456789012345678901x.xn--zca" "x01234567890123456789012345678901234567890123456789012345678901x.xn--zca" "x01234567890123456789012345678901234567890123456789012345678901x.xn--zca" "x01234567890123456789012345678901234567890123456789012345678901x.ß" "x01234567890123456789012345678901234567890123456789012345678901x.xn--zca"
+"x01234567890123456789012345678901234567890123456789012345678901x.ß" "x01234567890123456789012345678901234567890123456789012345678901x.xn--zca" "x01234567890123456789012345678901234567890123456789012345678901x.xn--zca" "x01234567890123456789012345678901234567890123456789012345678901x.ß" "x01234567890123456789012345678901234567890123456789012345678901x.xn--zca"
+"01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.0123456789012345678901234567890123456789012345678.x" "01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.0123456789012345678901234567890123456789012345678.x" "01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.0123456789012345678901234567890123456789012345678.x" "01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.0123456789012345678901234567890123456789012345678.x" "01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.0123456789012345678901234567890123456789012345678.x"
+"01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.0123456789012345678901234567890123456789012345678.xn--zca" "01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.0123456789012345678901234567890123456789012345678.xn--zca" "01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.0123456789012345678901234567890123456789012345678.xn--zca" "01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.0123456789012345678901234567890123456789012345678.ß" ""
+"01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.0123456789012345678901234567890123456789012345678.ß" "01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.0123456789012345678901234567890123456789012345678.xn--zca" "01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.0123456789012345678901234567890123456789012345678.xn--zca" "01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.0123456789012345678901234567890123456789012345678.ß" "01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.01234567890123456789012345678901234567890123456789.0123456789012345678901234567890123456789012345678.xn--zca"
+"a­b" "ab" "ab" "ab" "ab"
+"≠" "xn--1ch" "xn--1ch" "≠" "xn--1ch"
+"≮" "xn--gdh" "xn--gdh" "≮" "xn--gdh"
+"≯" "xn--hdh" "xn--hdh" "≯" "xn--hdh"
+"≠" "xn--1ch" "xn--1ch" "≠" "xn--1ch"
+"≮" "xn--gdh" "xn--gdh" "≮" ""
+"≯" "xn--hdh" "xn--hdh" "≯" ""
+"=­̸" "xn--1ch" "xn--1ch" "≠" "xn--1ch"
+"<­̸" "xn--gdh" "xn--gdh" "≮" ""
+">­̸" "xn--hdh" "xn--hdh" "≯" ""
+"faß.de" "xn--fa-hia.de" "xn--fa-hia.de" "faß.de" "xn--fa-hia.de"
+"βόλος.com" "xn--nxasmm1c.com" "xn--nxasmm1c.com" "βόλος.com" "xn--nxasmm1c.com"
+"ශ්‍රී.com" "xn--10cl1a0b660p.com" "xn--10cl1a0b660p.com" "ශ්‍රී.com" "xn--10cl1a0b660p.com"
+"نامه‌ای.com" "xn--mgba3gch31f060k.com" "xn--mgba3gch31f060k.com" "نامه‌ای.com" "xn--mgba3gch31f060k.com"
+"www.looĸout.net" "www.xn--looout-5bb.net" "www.xn--looout-5bb.net" "www.looĸout.net" "www.xn--looout-5bb.net"
+"ᗯᗯᗯ.lookout.net" "xn--1qeaa.lookout.net" "xn--1qeaa.lookout.net" "ᗯᗯᗯ.lookout.net" "xn--1qeaa.lookout.net"
+"www.lookout.сом" "www.lookout.xn--l1adi" "www.lookout.xn--l1adi" "www.lookout.сом" "www.lookout.xn--l1adi"
+"www‥lookout.net" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"www.lookout‧net" "www.xn--lookoutnet-406e" "www.xn--lookoutnet-406e" "www.lookout‧net" "www.xn--lookoutnet-406e"
+"www.lookout.net⩴80" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"www .lookout.net" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+" lookout.net" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"\u001flookout.net" throws ERR_INVALID_URL "" "" "\u001flookout.net"
+"look۝out.net" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"look᠎out.net" "lookout.net" "lookout.net" "lookout.net" "lookout.net"
+"look⁠out.net" "lookout.net" "lookout.net" "lookout.net" "lookout.net"
+"look﻿out.net" "lookout.net" "lookout.net" "lookout.net" "lookout.net"
+"look🿾out.net" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"look￺out.net" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"look⿰out.net" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"looḱout.net" "xn--looout-kp7b.net" "xn--looout-kp7b.net" "looḱout.net" "xn--looout-kp7b.net"
+"look‮out.net" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"look⁫out.net" "lookout.net" "lookout.net" "lookout.net" "lookout.net"
+"look󠀁out.net" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"look󠀠out.net" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"look־out.net" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"Bücher.de" "xn--bcher-kva.de" "xn--bcher-kva.de" "bücher.de" "xn--bcher-kva.de"
+"♥.net" "xn--g6h.net" "xn--g6h.net" "♥.net" "xn--g6h.net"
+"͸.net" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"Ӏ.com" "xn--s5a.com" "xn--s5a.com" "ӏ.com" "xn--s5a.com"
+"㛼.com" "xn--snl.com" "xn--snl.com" "㛼.com" "xn--snl.com"
+"Ↄ.com" "xn--r5g.com" "xn--r5g.com" "ↄ.com" "xn--r5g.com"
+"look͏out.net" "lookout.net" "lookout.net" "lookout.net" "lookout.net"
+"gOoGle.com" "google.com" "google.com" "google.com" "google.com"
+"ড়.com" "xn--15b8c.com" "xn--15b8c.com" "ড়.com" "xn--15b8c.com"
+"ẞ.com" "xn--zca.com" "xn--zca.com" "ß.com" "xn--zca.com"
+"ẞ.foo.com" "xn--zca.foo.com" "xn--zca.foo.com" "ß.foo.com" "xn--zca.foo.com"
+"-foo.bar.com" "-foo.bar.com" "-foo.bar.com" "-foo.bar.com" "-foo.bar.com"
+"foo-.bar.com" "foo-.bar.com" "foo-.bar.com" "foo-.bar.com" "foo-.bar.com"
+"ab--cd.com" "ab--cd.com" "ab--cd.com" "ab--cd.com" "ab--cd.com"
+"xn--0.com" "xn--0.com" "xn--0.com" "xn--0.com" "xn--0.com"
+"foò.bar.com" "xn--fo-3ja.bar.com" "xn--fo-3ja.bar.com" "foò.bar.com" "xn--fo-3ja.bar.com"
+"fass.de" "fass.de" "fass.de" "fass.de" "fass.de"
+"xn--0ca.xn--ssa73l" "xn--0ca.xn--ssa73l" "xn--0ca.xn--ssa73l" "à.א̈" "xn--0ca.xn--ssa73l"
+"A‌b" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"A्B" "xn--ab-fsf" "xn--ab-fsf" "a्b" "xn--ab-fsf"
+"A्‍B" "xn--ab-fsf014u" "xn--ab-fsf014u" "a्‍b" "xn--ab-fsf014u"
+"." "." "." "." "."
+"www.eXample.cOm" "www.example.com" "www.example.com" "www.example.com" "www.example.com"
+"ÖBB" "xn--bb-eka" "xn--bb-eka" "öbb" "xn--bb-eka"
+"FAẞ.DE" "xn--fa-hia.de" "xn--fa-hia.de" "faß.de" "xn--fa-hia.de"
+"Βόλοσ.com" "xn--nxasmq6b.com" "xn--nxasmq6b.com" "βόλοσ.com" "xn--nxasmq6b.com"
+"ΒΌΛΟΣ" "xn--nxasmq6b" "xn--nxasmq6b" "βόλοσ" "xn--nxasmm1c"
+"Βόλος" "xn--nxasmm1c" "xn--nxasmm1c" "βόλος" "xn--nxasmm1c"
+"www.xn--10cl1a0b660p.com" "www.xn--10cl1a0b660p.com" "www.xn--10cl1a0b660p.com" "www.ශ්‍රී.com" "www.xn--10cl1a0b660p.com"
+"xn--mgba3gch31f.com" "xn--mgba3gch31f.com" "xn--mgba3gch31f.com" "نامهای.com" "xn--mgba3gch31f.com"
+"A.B．C。D｡" "a.b.c.d." "a.b.c.d." "a.b.c.d." "a.b.c.d."
+"Ü.xn--Tda" "xn--tda.xn--tda" "xn--tda.xn--tda" "ü.ü" "xn--tda.xn--tda"
+"Ü.ü" "xn--tda.xn--tda" "xn--tda.xn--tda" "ü.ü" "xn--tda.xn--tda"
+"xn--0.pt" "xn--0.pt" "xn--0.pt" "xn--0.pt" "xn--0.pt"
+"Xn--A-Ä.pt" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"日本語.jp" "xn--wgv71a119e.jp" "xn--wgv71a119e.jp" "日本語.jp" "xn--wgv71a119e.jp"
+"1.ASS‌‍B‌‍CSSSSSSSSDΣΣSSSSSSSSSSSSSSSSESSSSSSSSSSSSSSSSSSSSXSSSSSSSSSSSSSSSSSSSSYSSSSSSSSSSSSSSSŜSSZ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"1.assbcssssssssdσσssssssssssssssssessssssssssssssssssssxssssssssssssssssssssysssssssssssssssŝssz" "1.xn--assbcssssssssdssssssssssssssssessssssssssssssssssssxssssssssssssssssssssysssssssssssssssssz-pxq1419aa" "1.xn--assbcssssssssdssssssssssssssssessssssssssssssssssssxssssssssssssssssssssysssssssssssssssssz-pxq1419aa" "1.assbcssssssssdσσssssssssssssssssessssssssssssssssssssxssssssssssssssssssssysssssssssssssssŝssz" "1.xn--assbcssssssssdssssssssssssssssessssssssssssssssssssxssssssssssssssssssssysssssssssssssssssz-pxq1419aa"
+"‌x‍n‌-‍-bß" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--xn--b-pqa5796ccahd" "xn--xn--b-pqa5796ccahd" "xn--xn--b-pqa5796ccahd" "xn--xn--b-pqa5796ccahd" "xn--xn--b-pqa5796ccahd"
+"ˣ͏ℕ​﹣­－᠌ℬ︀S⁤𝔰󠇯FFL" "xn--bssffl" "xn--bssffl" "夡夞夜夙" "xn--bssffl"
+"123456789012345678901234567890123456789012345678901234567890123.1234567890123456789012345678901234567890123456789012345678901234.123456789012345678901234567890123456789012345678901234567890123.123456789012345678901234567890123456789012345678901234567890b" "123456789012345678901234567890123456789012345678901234567890123.1234567890123456789012345678901234567890123456789012345678901234.123456789012345678901234567890123456789012345678901234567890123.123456789012345678901234567890123456789012345678901234567890b" "123456789012345678901234567890123456789012345678901234567890123.1234567890123456789012345678901234567890123456789012345678901234.123456789012345678901234567890123456789012345678901234567890123.123456789012345678901234567890123456789012345678901234567890b" "123456789012345678901234567890123456789012345678901234567890123.1234567890123456789012345678901234567890123456789012345678901234.123456789012345678901234567890123456789012345678901234567890123.123456789012345678901234567890123456789012345678901234567890b" "123456789012345678901234567890123456789012345678901234567890123.1234567890123456789012345678901234567890123456789012345678901234.123456789012345678901234567890123456789012345678901234567890123.123456789012345678901234567890123456789012345678901234567890b"
+"123456789012345678901234567890123456789012345678901234567890123.1234567890Ä123456789012345678901234567890123456789012345.123456789012345678901234567890123456789012345678901234567890123.123456789012345678901234567890123456789012345678901234567890B" "123456789012345678901234567890123456789012345678901234567890123.xn--1234567890123456789012345678901234567890123456789012345-kue.123456789012345678901234567890123456789012345678901234567890123.123456789012345678901234567890123456789012345678901234567890b" "123456789012345678901234567890123456789012345678901234567890123.xn--1234567890123456789012345678901234567890123456789012345-kue.123456789012345678901234567890123456789012345678901234567890123.123456789012345678901234567890123456789012345678901234567890b" "123456789012345678901234567890123456789012345678901234567890123.1234567890ä123456789012345678901234567890123456789012345.123456789012345678901234567890123456789012345678901234567890123.123456789012345678901234567890123456789012345678901234567890b" "123456789012345678901234567890123456789012345678901234567890123.xn--1234567890123456789012345678901234567890123456789012345-kue.123456789012345678901234567890123456789012345678901234567890123.123456789012345678901234567890123456789012345678901234567890b"
+"123456789012345678901234567890123456789012345678901234567890123.1234567890ä123456789012345678901234567890123456789012345.123456789012345678901234567890123456789012345678901234567890123.1234567890123456789012345678901234567890123456789012345678901c" "123456789012345678901234567890123456789012345678901234567890123.xn--1234567890123456789012345678901234567890123456789012345-kue.123456789012345678901234567890123456789012345678901234567890123.1234567890123456789012345678901234567890123456789012345678901c" "123456789012345678901234567890123456789012345678901234567890123.xn--1234567890123456789012345678901234567890123456789012345-kue.123456789012345678901234567890123456789012345678901234567890123.1234567890123456789012345678901234567890123456789012345678901c" "123456789012345678901234567890123456789012345678901234567890123.1234567890ä123456789012345678901234567890123456789012345.123456789012345678901234567890123456789012345678901234567890123.1234567890123456789012345678901234567890123456789012345678901c" "123456789012345678901234567890123456789012345678901234567890123.xn--1234567890123456789012345678901234567890123456789012345-kue.123456789012345678901234567890123456789012345678901234567890123.1234567890123456789012345678901234567890123456789012345678901c"
+"123456789012345678901234567890123456789012345678901234567890123.1234567890Ä1234567890123456789012345678901234567890123456.123456789012345678901234567890123456789012345678901234567890123.12345678901234567890123456789012345678901234567890123456789A" "123456789012345678901234567890123456789012345678901234567890123.xn--12345678901234567890123456789012345678901234567890123456-fxe.123456789012345678901234567890123456789012345678901234567890123.12345678901234567890123456789012345678901234567890123456789a" "123456789012345678901234567890123456789012345678901234567890123.xn--12345678901234567890123456789012345678901234567890123456-fxe.123456789012345678901234567890123456789012345678901234567890123.12345678901234567890123456789012345678901234567890123456789a" "123456789012345678901234567890123456789012345678901234567890123.1234567890ä1234567890123456789012345678901234567890123456.123456789012345678901234567890123456789012345678901234567890123.12345678901234567890123456789012345678901234567890123456789a" "123456789012345678901234567890123456789012345678901234567890123.xn--12345678901234567890123456789012345678901234567890123456-fxe.123456789012345678901234567890123456789012345678901234567890123.12345678901234567890123456789012345678901234567890123456789a"
+"123456789012345678901234567890123456789012345678901234567890123.1234567890ä1234567890123456789012345678901234567890123456.123456789012345678901234567890123456789012345678901234567890123.123456789012345678901234567890123456789012345678901234567890b" "123456789012345678901234567890123456789012345678901234567890123.xn--12345678901234567890123456789012345678901234567890123456-fxe.123456789012345678901234567890123456789012345678901234567890123.123456789012345678901234567890123456789012345678901234567890b" "123456789012345678901234567890123456789012345678901234567890123.xn--12345678901234567890123456789012345678901234567890123456-fxe.123456789012345678901234567890123456789012345678901234567890123.123456789012345678901234567890123456789012345678901234567890b" "123456789012345678901234567890123456789012345678901234567890123.1234567890ä1234567890123456789012345678901234567890123456.123456789012345678901234567890123456789012345678901234567890123.123456789012345678901234567890123456789012345678901234567890b" "123456789012345678901234567890123456789012345678901234567890123.xn--12345678901234567890123456789012345678901234567890123456-fxe.123456789012345678901234567890123456789012345678901234567890123.123456789012345678901234567890123456789012345678901234567890b"
+"A.B..-Q--Ä-.E" "a.b..xn---q----jra.e" "a.b..xn---q----jra.e" "a.b..-q--ä-.e" "a.b..xn---q----jra.e"
+"a.bc--de.f" "a.bc--de.f" "a.bc--de.f" "a.bc--de.f" "a.bc--de.f"
+"ä.-b." "xn--4ca.-b." "xn--4ca.-b." "ä.-b." "xn--4ca.-b."
+"Ä.b-.C" "xn--4ca.b-.c" "xn--4ca.b-.c" "ä.b-.c" "xn--4ca.b-.c"
+"ä.bc--de.f" "xn--4ca.bc--de.f" "xn--4ca.bc--de.f" "ä.bc--de.f" "xn--4ca.bc--de.f"
+"A.B.̈C.D" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--9-ihcz" "xn--9-ihcz" "xn--9-ihcz" "א9ׇ" "xn--9-ihcz"
+"xn--4db6c6t" "xn--4db6c6t" "xn--4db6c6t" "א٧ת" "xn--4db6c6t"
+"xn--dmc225h" "xn--dmc225h" "xn--dmc225h" "xn--dmc225h" "xn--dmc225h"
+"xn--0ug" "xn--0ug" "xn--0ug" "xn--0ug" "xn--0ug"
+"xn--ghb2g3qq34f" "xn--ghb2g3qq34f" "xn--ghb2g3qq34f" "لٰ‌ۯ" "xn--ghb2g3qq34f"
+"xn--ghb65a953d" "xn--ghb65a953d" "xn--ghb65a953d" "ل‌ۯ" "xn--ghb65a953d"
+"ل" "xn--ghb" "xn--ghb" "ل" "xn--ghb"
+"⑷.FOUR" "(4).four" "(4).four" "(4).four" "(4).four"
+"xn--unicode-.org" "xn--unicode-.org" "xn--unicode-.org" "xn--unicode-.org" "xn--unicode-.org"
+"aö" "xn--a-1ga" "xn--a-1ga" "aö" "xn--a-1ga"
+"≠" "xn--1ch" "xn--1ch" "≠" "xn--1ch"
+"123456789012345678901234567890123456789012345678901234567890123.1234567890Ä1234567890123456789012345678901234567890123456.123456789012345678901234567890123456789012345678901234567890123.12345678901234567890123456789012345678901234567890123456789a" "123456789012345678901234567890123456789012345678901234567890123.xn--12345678901234567890123456789012345678901234567890123456-fxe.123456789012345678901234567890123456789012345678901234567890123.12345678901234567890123456789012345678901234567890123456789a" "123456789012345678901234567890123456789012345678901234567890123.xn--12345678901234567890123456789012345678901234567890123456-fxe.123456789012345678901234567890123456789012345678901234567890123.12345678901234567890123456789012345678901234567890123456789a" "123456789012345678901234567890123456789012345678901234567890123.1234567890ä1234567890123456789012345678901234567890123456.123456789012345678901234567890123456789012345678901234567890123.12345678901234567890123456789012345678901234567890123456789a" "123456789012345678901234567890123456789012345678901234567890123.xn--12345678901234567890123456789012345678901234567890123456-fxe.123456789012345678901234567890123456789012345678901234567890123.12345678901234567890123456789012345678901234567890123456789a"
+"14.xn--7hb713l3v90n.-" "14.xn--7hb713l3v90n.-" "14.xn--7hb713l3v90n.-" "14.xn--7hb713l3v90n.-" "14.xn--7hb713l3v90n.-"
+"≠ᢙ≯.솣-ᡴႠ" "xn--jbf911clb.xn----p9j493ivi4l" "xn--jbf911clb.xn----p9j493ivi4l" "≠ᢙ≯.솣-ᡴⴀ" "xn--jbf911clb.xn----p9j493ivi4l"
+"𣳔̃.𑓂" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"繱𑖿‍.８︒" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--1ug6928ac48e.xn--8-o89h" "xn--1ug6928ac48e.xn--8-o89h" "xn--1ug6928ac48e.xn--8-o89h" "繱𑖿‍.xn--8-o89h" "xn--1ug6928ac48e.xn--8-o89h"
+"xn--ss-59d." "xn--ss-59d." "xn--ss-59d." "ss۫." "xn--ss-59d."
+"xn--1-bs31m..xn--tv36e" "xn--1-bs31m..xn--tv36e" "xn--1-bs31m..xn--tv36e" "xn--1-bs31m..xn--tv36e" "xn--1-bs31m..xn--tv36e"
+"xn--ss-3xd2839nncy1m.xn--bb79d" "xn--ss-3xd2839nncy1m.xn--bb79d" "xn--ss-3xd2839nncy1m.xn--bb79d" "xn--ss-3xd2839nncy1m.xn--bb79d" "xn--ss-3xd2839nncy1m.xn--bb79d"
+"ㅤ्ⴀ័.᠋" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--1ugy10a.xn--0fb32q3w7q2g4d" "xn--1ugy10a.xn--0fb32q3w7q2g4d" "xn--1ugy10a.xn--0fb32q3w7q2g4d" "xn--1ugy10a.xn--0fb32q3w7q2g4d" "xn--1ugy10a.xn--0fb32q3w7q2g4d"
+"蔏。𑰺" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"。􃈵ς񀠇。𐮈" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"2.󠊓≠。Ⴟ⬣Ⴈ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--1ch07f91401d.xn--gnd9b297j" "xn--1ch07f91401d.xn--gnd9b297j" "xn--1ch07f91401d.xn--gnd9b297j" "xn--1ch07f91401d.xn--gnd9b297j" "xn--1ch07f91401d.xn--gnd9b297j"
+"xn----hg4ei0361g.xn--8,-k362evu488a" "xn----hg4ei0361g.xn--8,-k362evu488a" "xn----hg4ei0361g.xn--8,-k362evu488a" "xn----hg4ei0361g.xn--8,-k362evu488a" "xn----hg4ei0361g.xn--8,-k362evu488a"
+"𞤥󠅮.ᡄⴎ" "xn--de6h.xn--37e857h" "xn--de6h.xn--37e857h" "𞤥.ᡄⴎ" "xn--de6h.xn--37e857h"
+"𞤃󠅮．ᡄႮ" "xn--de6h.xn--37e857h" "xn--de6h.xn--37e857h" "𞤥.ᡄⴎ" "xn--de6h.xn--37e857h"
+"ྤ񱤯．𝟭ⴛ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"Σ򅜌８.𞭤" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--lwwp69lqs7m.xn--b7b" "xn--lwwp69lqs7m.xn--b7b" "xn--lwwp69lqs7m.xn--b7b" "뉓泓𜵽.xn--b7b" "xn--lwwp69lqs7m.xn--b7b"
+"᯳Ⴑᅟ.𑄴ⅎ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"Ⴉ猕󹛫≮.。" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"Å둄-．‌" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"å둄-．‌" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"3,.᳜1.ss" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"3,.xn--zca344lmif" "3,.xn--zca344lmif" "3,.xn--zca344lmif" "3,.xn--zca344lmif" "3,.xn--zca344lmif"
+"xn--n3b956a9zm.xn--1ch912d" "xn--n3b956a9zm.xn--1ch912d" "xn--n3b956a9zm.xn--1ch912d" "xn--n3b956a9zm.≠㇛" "xn--n3b956a9zm.xn--1ch912d"
+"xn--9ob.xn--4xa380ebol" "xn--9ob.xn--4xa380ebol" "xn--9ob.xn--4xa380ebol" "ݖ.xn--4xa380ebol" "xn--9ob.xn--4xa380ebol"
+"xn--57e237h.xn--5sa98523p" "xn--57e237h.xn--5sa98523p" "xn--57e237h.xn--5sa98523p" "ᡆⴃ.xn--5sa98523p" "xn--57e237h.xn--5sa98523p"
+"ᢛ󨅟ß.ጧ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--0ugx66b.xn--0ugz2871c" "xn--0ugx66b.xn--0ugz2871c" "xn--0ugx66b.xn--0ugz2871c" "xn--0ugx66b.xn--0ugz2871c" "xn--0ugx66b.xn--0ugz2871c"
+"Ss。𐋳Ⴌྸ" "ss.xn--lgd921mvv0m" "ss.xn--lgd921mvv0m" "ss.𐋳ⴌྸ" "ss.xn--lgd921mvv0m"
+"SS｡𐋳Ⴌྸ" "ss.xn--lgd921mvv0m" "ss.xn--lgd921mvv0m" "ss.𐋳ⴌྸ" "ss.xn--lgd921mvv0m"
+"ᡖ｡̟񗛨ஂ-" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--hcb613r.xn--7-pgoy530h" "xn--hcb613r.xn--7-pgoy530h" "xn--hcb613r.xn--7-pgoy530h" "xn--hcb613r.xn--7-pgoy530h" "xn--hcb613r.xn--7-pgoy530h"
+"󠆠．񷐴󌟈" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"󏒰.-5ss" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"‍𐨿.🤒ⴥ򑮶" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"󠅯򇽭‌🜭｡𑖿᪻ς≠" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--zb9h5968x.xn--4xa378i1mfjw7y" "xn--zb9h5968x.xn--4xa378i1mfjw7y" "xn--zb9h5968x.xn--4xa378i1mfjw7y" "xn--zb9h5968x.xn--4xa378i1mfjw7y" "xn--zb9h5968x.xn--4xa378i1mfjw7y"
+"4.。1.‍򳴢" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--blj6306ey091d.xn--9jb4223l" "xn--blj6306ey091d.xn--9jb4223l" "xn--blj6306ey091d.xn--9jb4223l" "xn--blj6306ey091d.ڧ𑰶" "xn--blj6306ey091d.xn--9jb4223l"
+"xn--0s9c.xn--8ug8324p" "xn--0s9c.xn--8ug8324p" "xn--0s9c.xn--8ug8324p" "xn--0s9c.xn--8ug8324p" "xn--0s9c.xn--8ug8324p"
+"xn----9snu5320fi76w.xn--4-sgn589c" "xn----9snu5320fi76w.xn--4-sgn589c" "xn----9snu5320fi76w.xn--4-sgn589c" "xn----9snu5320fi76w.xn--4-sgn589c" "xn----9snu5320fi76w.xn--4-sgn589c"
+"xn--hwe.xn--ss-ci1ub261a" "xn--hwe.xn--ss-ci1ub261a" "xn--hwe.xn--ss-ci1ub261a" "ᚭ.𝌠ss𖫱" "xn--hwe.xn--ss-ci1ub261a"
+"ᚭ｡𝌠Ss𖫱" "xn--hwe.xn--ss-ci1ub261a" "xn--hwe.xn--ss-ci1ub261a" "ᚭ.𝌠ss𖫱" "xn--hwe.xn--ss-ci1ub261a"
+"្.򆽒≯" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--c0e34564d.xn--9ca207st53lg3f" "xn--c0e34564d.xn--9ca207st53lg3f" "xn--c0e34564d.xn--9ca207st53lg3f" "xn--c0e34564d.xn--9ca207st53lg3f" "xn--c0e34564d.xn--9ca207st53lg3f"
+"ⴣ．ٓᢤ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--oub.xn--sljz109bpe25dviva" "xn--oub.xn--sljz109bpe25dviva" "xn--oub.xn--sljz109bpe25dviva" "ࠓ.xn--sljz109bpe25dviva" "xn--oub.xn--sljz109bpe25dviva"
+"xn--210d.-" "xn--210d.-" "xn--210d.-" "xn--210d.-" "xn--210d.-"
+"⒈䰹‍-。웈" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--m9j.xn--rtb10784p" "xn--m9j.xn--rtb10784p" "xn--m9j.xn--rtb10784p" "て.xn--rtb10784p" "xn--m9j.xn--rtb10784p"
+"Σ｡꧀ۧ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"ᰲ🄈⾛֦．‍򯥤߽" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"ᢗ。ӏ񝄻" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"𑲘󠄒𓑡。8ⴜ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn----7i12hu122k9ire." "xn----7i12hu122k9ire." "xn----7i12hu122k9ire." "xn----7i12hu122k9ire." "xn----7i12hu122k9ire."
+"xn--zi9a." "xn--zi9a." "xn--zi9a." "xn--zi9a." "xn--zi9a."
+"⋠𐋮.򶈮༘Ss≯" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--xta.xn--e91aw9417e" "xn--xta.xn--e91aw9417e" "xn--xta.xn--e91aw9417e" "xn--xta.xn--e91aw9417e" "xn--xta.xn--e91aw9417e"
+"xn--tc9a.xn--9jd663b" "xn--tc9a.xn--9jd663b" "xn--tc9a.xn--9jd663b" "ꡔ.xn--9jd663b" "xn--tc9a.xn--9jd663b"
+"Ⴚ𐋸󠄄。5ퟶ်" "xn--ilj2659d.xn--5-dug9054m" "xn--ilj2659d.xn--5-dug9054m" "ⴚ𐋸.5ퟶ်" "xn--ilj2659d.xn--5-dug9054m"
+"xn----c6jx047j.xn--gff52t" "xn----c6jx047j.xn--gff52t" "xn----c6jx047j.xn--gff52t" "xn----c6jx047j.xn--gff52t" "xn----c6jx047j.xn--gff52t"
+"ܣ֣.ハイツ" "xn--ucb18e.xn--eck4c5a" "xn--ucb18e.xn--eck4c5a" "ܣ֣.ハイツ" "xn--ucb18e.xn--eck4c5a"
+"xn--1-rfc312cdp45c.xn----nq0j" "xn--1-rfc312cdp45c.xn----nq0j" "xn--1-rfc312cdp45c.xn----nq0j" "xn--1-rfc312cdp45c.-𑜨" "xn--1-rfc312cdp45c.xn----nq0j"
+".xn--6x4u" ".xn--6x4u" ".xn--6x4u" ".xn--6x4u" ".xn--6x4u"
+"≯1.。SS" "xn--1-ogo..ss" "xn--1-ogo..ss" "≯1..ss" "xn--1-ogo..ss"
+"xn--hdh84f.ss" "xn--hdh84f.ss" "xn--hdh84f.ss" "xn--hdh84f.ss" "xn--hdh84f.ss"
+"𑖿𝨔.ᡟ𑖿ᭂ‌" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--1ug15151gkb5a.xn----81n51bt713h" "xn--1ug15151gkb5a.xn----81n51bt713h" "xn--1ug15151gkb5a.xn----81n51bt713h" "xn--1ug15151gkb5a.xn----81n51bt713h" "xn--1ug15151gkb5a.xn----81n51bt713h"
+"򹚪。1," throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"꡽≯．򻲀򒳄" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"󠳛.‍䤫≠ⴞ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--tshd3512p.j" "xn--tshd3512p.j" "xn--tshd3512p.j" "xn--tshd3512p.j" "xn--tshd3512p.j"
+"ꡆ。Ↄྵ놮-" "xn--fc9a.xn----qmg097k469k" "xn--fc9a.xn----qmg097k469k" "ꡆ.ↄྵ놮-" "xn--fc9a.xn----qmg097k469k"
+"xn--gdh0880o.xn--4tjx101bsg00ds9pyc" "xn--gdh0880o.xn--4tjx101bsg00ds9pyc" "xn--gdh0880o.xn--4tjx101bsg00ds9pyc" "xn--gdh0880o.xn--4tjx101bsg00ds9pyc" "xn--gdh0880o.xn--4tjx101bsg00ds9pyc"
+"ssুᷭ。ؠ85" "xn--ss-e2f077r.xn--85-psd" "xn--ss-e2f077r.xn--85-psd" "ssুᷭ.ؠ85" "xn--ss-e2f077r.xn--85-psd"
+"SSুᷭ。ؠ8₅" "xn--ss-e2f077r.xn--85-psd" "xn--ss-e2f077r.xn--85-psd" "ssুᷭ.ؠ85" "xn--ss-e2f077r.xn--85-psd"
+"-18.xn--rx9c.xn--382h" "-18.xn--rx9c.xn--382h" "-18.xn--rx9c.xn--382h" "-18.xn--rx9c.xn--382h" "-18.xn--rx9c.xn--382h"
+"xn--t6f5138v" "xn--t6f5138v" "xn--t6f5138v" "𦀾᳠" "xn--t6f5138v"
+"󠕏.-ss‌≠" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"󠕏．-SS‌≠" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"ᡙ.≯𐋲≠" "xn--p8e.xn--1ch3a7084l" "xn--p8e.xn--1ch3a7084l" "ᡙ.≯𐋲≠" "xn--p8e.xn--1ch3a7084l"
+".xn--w720c" ".xn--w720c" ".xn--w720c" ".xn--w720c" ".xn--w720c"
+"𑇀▍.⁞ᠰ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"Ⅎ្‍。≠‍‌" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--u4e823bq1a.xn--0ugb89o" "xn--u4e823bq1a.xn--0ugb89o" "xn--u4e823bq1a.xn--0ugb89o" "ⅎ្‍.xn--0ugb89o" "xn--u4e823bq1a.xn--0ugb89o"
+"𐨿󠆌鸮𑚶.ς" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"σ-。‌1-" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"᜴-ೢ.󠄩ⴄ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+".xn--tsh026uql4bew9p" ".xn--tsh026uql4bew9p" ".xn--tsh026uql4bew9p" ".xn--tsh026uql4bew9p" ".xn--tsh026uql4bew9p"
+"𑑂◊．⦟∠" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"꥓.̽𑂽馋" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--8,-g9oy26fzu4d.xn--kmb6733w" "xn--8,-g9oy26fzu4d.xn--kmb6733w" "xn--8,-g9oy26fzu4d.xn--kmb6733w" "ᡯ⚉姶8,.۷🎪" "xn--8,-g9oy26fzu4d.xn--kmb6733w"
+"xn--b7d82w.xn-----c82nz547a" "xn--b7d82w.xn-----c82nz547a" "xn--b7d82w.xn-----c82nz547a" "xn--b7d82w.xn-----c82nz547a" "xn--b7d82w.xn-----c82nz547a"
+"xn--9-mfs8024b." "xn--9-mfs8024b." "xn--9-mfs8024b." "9隁⯮." "xn--9-mfs8024b."
+"xn--mta930emribme.c" "xn--mta930emribme.c" "xn--mta930emribme.c" "xn--mta930emribme.c" "xn--mta930emribme.c"
+"‌。ﾠ྄ྖ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"≯򍘅．‍𐅼򲇛" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"꧐ӏ᮪ࣶ.눵" "xn--s5a04sn4u297k.xn--2e1b" "xn--s5a04sn4u297k.xn--2e1b" "꧐ӏ᮪ࣶ.눵" "xn--s5a04sn4u297k.xn--2e1b"
+"xn--3g9a.xn--ud1dz07k" "xn--3g9a.xn--ud1dz07k" "xn--3g9a.xn--ud1dz07k" "xn--3g9a.xn--ud1dz07k" "xn--3g9a.xn--ud1dz07k"
+"xn--bbf561cf95e57y3e.xn--hdh0834o7mj6b" "xn--bbf561cf95e57y3e.xn--hdh0834o7mj6b" "xn--bbf561cf95e57y3e.xn--hdh0834o7mj6b" "xn--bbf561cf95e57y3e.xn--hdh0834o7mj6b" "xn--bbf561cf95e57y3e.xn--hdh0834o7mj6b"
+"񗪨󠄉ﾠྷ.񸞰꥓" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"ᡌ．︒ᢑ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"󠆦.ࣣ暀≠" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"。。Ⴃ≯" "..xn--hdh782b" "..xn--hdh782b" "..ⴃ≯" "..xn--hdh782b"
+"箃Ⴡ-󠁝｡≠-🤖" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn----11g3013fy8x5m.xn----tfot873s" "xn----11g3013fy8x5m.xn----tfot873s" "xn----11g3013fy8x5m.xn----tfot873s" "xn----11g3013fy8x5m.≠-🤖" "xn----11g3013fy8x5m.xn----tfot873s"
+"xn--bkd.-" "xn--bkd.-" "xn--bkd.-" "xn--bkd.-" "xn--bkd.-"
+"xn----qml..xn--x50zy803a" "xn----qml..xn--x50zy803a" "xn----qml..xn--x50zy803a" "-᮫..xn--x50zy803a" "xn----qml..xn--x50zy803a"
+"xn--skb.xn--g9e" "xn--skb.xn--g9e" "xn--skb.xn--g9e" "ڹ.ᡳ" "xn--skb.xn--g9e"
+"ß‌꫶ᢥ.⊶ჁႶ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"Ss꫶ᢥ.⊶Ⴡⴖ" "xn--ss-4epx629f.xn--ifh802b6a" "xn--ss-4epx629f.xn--ifh802b6a" "ss꫶ᢥ.⊶ⴡⴖ" "xn--ss-4epx629f.xn--ifh802b6a"
+"xn--ss-4ep585bkm5p.xn--5nd703gyrh" "xn--ss-4ep585bkm5p.xn--5nd703gyrh" "xn--ss-4ep585bkm5p.xn--5nd703gyrh" "xn--ss-4ep585bkm5p.xn--5nd703gyrh" "xn--ss-4ep585bkm5p.xn--5nd703gyrh"
+"xn--1ug.xn--4xa24344p" "xn--1ug.xn--4xa24344p" "xn--1ug.xn--4xa24344p" "xn--1ug.xn--4xa24344p" "xn--1ug.xn--4xa24344p"
+"-." "-." "-." "-." "-."
+"σ‍-.ⴣ𦟙" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"≠。🞳𝟲" "xn--1ch.xn--6-dl4s" "xn--1ch.xn--6-dl4s" "≠.🞳6" "xn--1ch.xn--6-dl4s"
+"ࣦ‍．뼽" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--pr3x.xn--rv7w" "xn--pr3x.xn--rv7w" "xn--pr3x.xn--rv7w" "xn--pr3x.xn--rv7w" "xn--pr3x.xn--rv7w"
+"5。ۗ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+".xn--hh50e.xn----t2c" ".xn--hh50e.xn----t2c" ".xn--hh50e.xn----t2c" ".xn--hh50e.-ܼ" ".xn--hh50e.xn----t2c"
+"xn--1ug.j" "xn--1ug.j" "xn--1ug.j" "xn--1ug.j" "xn--1ug.j"
+"xn--3-yke.xn--8-ugnv982dbkwm" "xn--3-yke.xn--8-ugnv982dbkwm" "xn--3-yke.xn--8-ugnv982dbkwm" "xn--3-yke.8꣄‍🃤" "xn--3-yke.xn--8-ugnv982dbkwm"
+"鱊." "xn--rt6a." "xn--rt6a." "鱊." "xn--rt6a."
+"‌񒃠．‍" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"舌.ꡈ5≯SS" "xn--tc1a.xn--5ss-3m2a5009e" "xn--tc1a.xn--5ss-3m2a5009e" "舌.ꡈ5≯ss" "xn--tc1a.xn--5ss-3m2a5009e"
+"𞤪.ς" "xn--ie6h.xn--3xa" "xn--ie6h.xn--3xa" "𞤪.ς" "xn--ie6h.xn--3xa"
+"‌Ⴚ｡ς" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"ⴚ.ς" "xn--ilj.xn--3xa" "xn--ilj.xn--3xa" "ⴚ.ς" "xn--ilj.xn--3xa"
+"‌ⴚ｡σ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--6g3a.xn--0sa8175flwa" "xn--6g3a.xn--0sa8175flwa" "xn--6g3a.xn--0sa8175flwa" "谷.xn--0sa8175flwa" "xn--6g3a.xn--0sa8175flwa"
+"xn--8di78qvw32y.xn--k80d" "xn--8di78qvw32y.xn--k80d" "xn--8di78qvw32y.xn--k80d" "xn--8di78qvw32y.xn--k80d" "xn--8di78qvw32y.xn--k80d"
+"xn--uhb.xn--8tc4527k" "xn--uhb.xn--8tc4527k" "xn--uhb.xn--8tc4527k" "xn--uhb.xn--8tc4527k" "xn--uhb.xn--8tc4527k"
+"xn--s136e." "xn--s136e." "xn--s136e." "xn--s136e." "xn--s136e."
+"‌。。" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"ᡲ-3.ss-‌-" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"󙶜ᢘ。᩿⺢" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"51..xn--8-ogo" "51..xn--8-ogo" "51..xn--8-ogo" "51..≯8" "51..xn--8-ogo"
+"xn--5c9a.xn--fmb" "xn--5c9a.xn--fmb" "xn--5c9a.xn--fmb" "ꡠ.۲" "xn--5c9a.xn--fmb"
+"兎｡ᠼ󠴜𑚶𑰿" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"ᡨ-。󠻋1" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--zed54dz10wo343g.xn--nnd651i" "xn--zed54dz10wo343g.xn--nnd651i" "xn--zed54dz10wo343g.xn--nnd651i" "xn--zed54dz10wo343g.xn--nnd651i" "xn--zed54dz10wo343g.xn--nnd651i"
+"񮴘Ⴞ癀。𑘿‍‌붼" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--2nd6803c7q37d.xn--et3bn23n" "xn--2nd6803c7q37d.xn--et3bn23n" "xn--2nd6803c7q37d.xn--et3bn23n" "xn--2nd6803c7q37d.xn--et3bn23n" "xn--2nd6803c7q37d.xn--et3bn23n"
+"‌Ⴁ畝‍.≮" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--8md700fea3748f.xn--gdh" "xn--8md700fea3748f.xn--gdh" "xn--8md700fea3748f.xn--gdh" "xn--8md700fea3748f.≮" "xn--8md700fea3748f.xn--gdh"
+"1.xn--0ug7185c..xn--mfc" "1.xn--0ug7185c..xn--mfc" "1.xn--0ug7185c..xn--mfc" "1.xn--0ug7185c..xn--mfc" "1.xn--0ug7185c..xn--mfc"
+"xn--ss-n1t.xn--0zf22107b" "xn--ss-n1t.xn--0zf22107b" "xn--ss-n1t.xn--0zf22107b" "xn--ss-n1t.xn--0zf22107b" "xn--ss-n1t.xn--0zf22107b"
+"🕼." "xn--my8h." "xn--my8h." "🕼." "xn--my8h."
+"蔰。󠁹ࣝ-𑈵" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"σⴥ.ݚ" "xn--4xa203s.xn--epb" "xn--4xa203s.xn--epb" "σⴥ.ݚ" "xn--4xa203s.xn--epb"
+"ڼ.ẏᡤ" "xn--vkb.xn--08e172a" "xn--vkb.xn--08e172a" "ڼ.ẏᡤ" "xn--vkb.xn--08e172a"
+"xn--pt9c.xn--hnd666l" "xn--pt9c.xn--hnd666l" "xn--pt9c.xn--hnd666l" "𐩗.xn--hnd666l" "xn--pt9c.xn--hnd666l"
+"ⴔ𝨨3󠁦.7𑂹ஂ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--eco.xn--tsh21126d" "xn--eco.xn--tsh21126d" "xn--eco.xn--tsh21126d" "䏈.xn--tsh21126d" "xn--eco.xn--tsh21126d"
+"１꫶SS𑲥｡ᷘ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"ⴕ。۰≮ß݅" "xn--dlj.xn--zca912alh227g" "xn--dlj.xn--zca912alh227g" "ⴕ.۰≮ß݅" "xn--dlj.xn--zca912alh227g"
+"xn--dlj.xn--zca912alh227g" "xn--dlj.xn--zca912alh227g" "xn--dlj.xn--zca912alh227g" "ⴕ.۰≮ß݅" "xn--dlj.xn--zca912alh227g"
+"Ⅎ󠅺񝵒。≯襾" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"‌.ssⴉ-" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"齙--𝟰.ß" "xn----4-p16k.xn--zca" "xn----4-p16k.xn--zca" "齙--4.ß" "xn----4-p16k.xn--zca"
+"齙--𝟰.ss" "xn----4-p16k.ss" "xn----4-p16k.ss" "齙--4.ss" "xn----4-p16k.ss"
+"xn--3n36e.xn--hnd112gpz83n" "xn--3n36e.xn--hnd112gpz83n" "xn--3n36e.xn--hnd112gpz83n" "xn--3n36e.xn--hnd112gpz83n" "xn--3n36e.xn--hnd112gpz83n"
+"xn--7kj1858k.xn--pi6b" "xn--7kj1858k.xn--pi6b" "xn--7kj1858k.xn--pi6b" "xn--7kj1858k.쪡" "xn--7kj1858k.xn--pi6b"
+"xn----ogot9g.xn----n89hl0522az9u2a" "xn----ogot9g.xn----n89hl0522az9u2a" "xn----ogot9g.xn----n89hl0522az9u2a" "xn----ogot9g.xn----n89hl0522az9u2a" "xn----ogot9g.xn----n89hl0522az9u2a"
+"xn----00g.xn--hnd399e" "xn----00g.xn--hnd399e" "xn----00g.xn--hnd399e" "xn----00g.xn--hnd399e" "xn----00g.xn--hnd399e"
+"xn----pw5e.xn--ss-7jd10716y" "xn----pw5e.xn--ss-7jd10716y" "xn----pw5e.xn--ss-7jd10716y" "xn----pw5e.xn--ss-7jd10716y" "xn----pw5e.xn--ss-7jd10716y"
+"-｡򕌀‍❡" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"-.xn----ukp70432h" "-.xn----ukp70432h" "-.xn----ukp70432h" "-.xn----ukp70432h" "-.xn----ukp70432h"
+"σ．ﷁ🞛⒈" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"。ⴖͦ.‌" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--hva929dl29p." "xn--hva929dl29p." "xn--hva929dl29p." "xn--hva929dl29p." "xn--hva929dl29p."
+"ࢻ.Ⴃ𞀒" "xn--hzb.xn--ukj4430l" "xn--hzb.xn--ukj4430l" "ࢻ.ⴃ𞀒" "xn--hzb.xn--ukj4430l"
+"󳛂︒‌㟀．ؤ⒈" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--0tb8725k.xn--tu8d.xn--7kj73887a" "xn--0tb8725k.xn--tu8d.xn--7kj73887a" "xn--0tb8725k.xn--tu8d.xn--7kj73887a" "xn--0tb8725k.𓖏.xn--7kj73887a" "xn--0tb8725k.xn--tu8d.xn--7kj73887a"
+"xn--vfh16m67gx1162b.xn--ro1d" "xn--vfh16m67gx1162b.xn--ro1d" "xn--vfh16m67gx1162b.xn--ro1d" "xn--vfh16m67gx1162b.xn--ro1d" "xn--vfh16m67gx1162b.xn--ro1d"
+"‍攌꯭。ᢖ-Ⴘ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"‌ꖨ．⒗３툒۳" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--9r8a.xn--3-nyc678tu07m" "xn--9r8a.xn--3-nyc678tu07m" "xn--9r8a.xn--3-nyc678tu07m" "ꖨ.xn--3-nyc678tu07m" "xn--9r8a.xn--3-nyc678tu07m"
+"F󠅟。򏗅♚" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"୍𑄴ᷩ。𝟮ⴘ𞀨񃥇" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"ᡃ.玿񫈜󕞐" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"⃚．𑘿-" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--xytw701b.xn--yc9c" "xn--xytw701b.xn--yc9c" "xn--xytw701b.xn--yc9c" "xn--xytw701b.𐠍" "xn--xytw701b.xn--yc9c"
+"xn--ss-f4j585j.b." "xn--ss-f4j585j.b." "xn--ss-f4j585j.b." "xn--ss-f4j585j.b." "xn--ss-f4j585j.b."
+"SS်.b." "xn--ss-f4j.b." "xn--ss-f4j.b." "ss်.b." "xn--ss-f4j.b."
+"ی𐨿．ss྄𑍬" "xn--clb2593k.xn--ss-toj6092t" "xn--clb2593k.xn--ss-toj6092t" "ی𐨿.ss྄𑍬" "xn--clb2593k.xn--ss-toj6092t"
+"xn--8-ngo.xn--z3e" "xn--8-ngo.xn--z3e" "xn--8-ngo.xn--z3e" "8≮.xn--z3e" "xn--8-ngo.xn--z3e"
+"xn--fbf851c.xn--ko1u.xn--7md" "xn--fbf851c.xn--ko1u.xn--7md" "xn--fbf851c.xn--ko1u.xn--7md" "ᢕ≯.xn--ko1u.xn--7md" "xn--fbf851c.xn--ko1u.xn--7md"
+"ᵬ󠆠.핒11.1.􈄦" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"ς.꧀꣄" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"羚。≯" "xn--xt0a.xn--hdh" "xn--xt0a.xn--hdh" "羚.≯" "xn--xt0a.xn--hdh"
+"➆񷧕Ỗ1..򑬒񡘮࡛9" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"𞤘" "xn--ye6h" "xn--ye6h" "𞤺" "xn--ye6h"
+"-򷝬፞𑜧.ᷫ-︒" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"𑰺.-򑟏" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--4kj.xn--p01x" "xn--4kj.xn--p01x" "xn--4kj.xn--p01x" "ⴍ.xn--p01x" "xn--4kj.xn--p01x"
+"3.xn--6vz" "3.xn--6vz" "3.xn--6vz" "3.笠" "3.xn--6vz"
+"‍ςßܱ.்" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--zca39lk1di19a.xn--xmc" "xn--zca39lk1di19a.xn--xmc" "xn--zca39lk1di19a.xn--xmc" "xn--zca39lk1di19a.xn--xmc" "xn--zca39lk1di19a.xn--xmc"
+"≠．‍" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"󧋵্ς.ς𐨿" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--3xa702av8297a.xn--3xa8055k" "xn--3xa702av8297a.xn--3xa8055k" "xn--3xa702av8297a.xn--3xa8055k" "xn--3xa702av8297a.ς𐨿" "xn--3xa702av8297a.xn--3xa8055k"
+"񣤒。륧" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--j890g.xn--w7e" "xn--j890g.xn--w7e" "xn--j890g.xn--w7e" "xn--j890g.ᠽ" "xn--j890g.xn--w7e"
+"򺛕Ⴃ䠅．𐸑" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"-.." "-.." "-.." "-.." "-.."
+"‍㨲。ß" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--1ug914h.ss" "xn--1ug914h.ss" "xn--1ug914h.ss" "xn--1ug914h.ss" "xn--1ug914h.ss"
+"xn--1ug.xn--h327f" "xn--1ug.xn--h327f" "xn--1ug.xn--h327f" "xn--1ug.xn--h327f" "xn--1ug.xn--h327f"
+"꫶ᢏฺ2.𐋢݅ྟ。" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"𝟎。甯" "0.xn--qny" "0.xn--qny" "0.甯" "0.xn--qny"
+"-。ᢘ" "-.xn--ibf" "-.xn--ibf" "-.ᢘ" "-.xn--ibf"
+"xn--gky8837e." "xn--gky8837e." "xn--gky8837e." "璼𝨭." "xn--gky8837e."
+"Ⴗ．𑄴ׂꦷ񘃨" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"⒈酫︒。ࣖ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--co6h.xn--1-h1g429s" "xn--co6h.xn--1-h1g429s" "xn--co6h.xn--1-h1g429s" "xn--co6h.xn--1-h1g429s" "xn--co6h.xn--1-h1g429s"
+"xn--84-s850a.xn--1uga573cfq1w" "xn--84-s850a.xn--1uga573cfq1w" "xn--84-s850a.xn--1uga573cfq1w" "84𝈻.xn--1uga573cfq1w" "xn--84-s850a.xn--1uga573cfq1w"
+"≮𝟕．謖SS≯" "xn--7-mgo.xn--ss-xjvv174c" "xn--7-mgo.xn--ss-xjvv174c" "≮7.謖ss≯" "xn--7-mgo.xn--ss-xjvv174c"
+"xn--tsh94183d.xn--2-rgn" "xn--tsh94183d.xn--2-rgn" "xn--tsh94183d.xn--2-rgn" "xn--tsh94183d.xn--2-rgn" "xn--tsh94183d.xn--2-rgn"
+"xn--0ugb.xn--zca0732l" "xn--0ugb.xn--zca0732l" "xn--0ugb.xn--zca0732l" "xn--0ugb.ß𑓃" "xn--0ugb.xn--zca0732l"
+"︒‌ヶ䒩.ꡪ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"‌⒈𤮍.󢓋᩠" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+".xn--91-030c1650n." ".xn--91-030c1650n." ".xn--91-030c1650n." ".9𞀈䬺1." ".xn--91-030c1650n."
+"-󠅱0｡៏᷽톇십" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--1od555l3a.xn--9ic" "xn--1od555l3a.xn--9ic" "xn--1od555l3a.xn--9ic" "ⴟⴕრ.xn--9ic" "xn--1od555l3a.xn--9ic"
+"xn--l96h.xn--o8e4044k" "xn--l96h.xn--o8e4044k" "xn--l96h.xn--o8e4044k" "xn--l96h.ᡘ𑲭" "xn--l96h.xn--o8e4044k"
+"xn--lrd.xn--s8c05302k" "xn--lrd.xn--s8c05302k" "xn--lrd.xn--s8c05302k" "ᄹ.xn--s8c05302k" "xn--lrd.xn--s8c05302k"
+"ⴆ򻢩．󠆡︉𞤍" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--6nd5215jr2u0h.xn--skj" "xn--6nd5215jr2u0h.xn--skj" "xn--6nd5215jr2u0h.xn--skj" "xn--6nd5215jr2u0h.ⴁ" "xn--6nd5215jr2u0h.xn--skj"
+"xn--m4e.xn--2-tgnv469h" "xn--m4e.xn--2-tgnv469h" "xn--m4e.xn--2-tgnv469h" "xn--m4e.xn--2-tgnv469h" "xn--m4e.xn--2-tgnv469h"
+"-ᢗ‌🄄.𑜢" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+".xn----938f" ".xn----938f" ".xn----938f" ".쮇-" ".xn----938f"
+".xn--hcb32bni" ".xn--hcb32bni" ".xn--hcb32bni" ".ڽ٣֖" ".xn--hcb32bni"
+"񿒳-⋢‌.标-" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"ᢌ．-࡚" "xn--59e.xn----5jd" "xn--59e.xn----5jd" "ᢌ.-࡚" "xn--59e.xn----5jd"
+"xn----9tg11172akr8b.ss" "xn----9tg11172akr8b.ss" "xn----9tg11172akr8b.ss" "xn----9tg11172akr8b.ss" "xn----9tg11172akr8b.ss"
+"്-‍‌。񥞧5≠" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"ⴡⴑ6̘。ßᬃ" "xn--6-8cb7433a2ba.xn--zca894k" "xn--6-8cb7433a2ba.xn--zca894k" "ⴡⴑ6̘.ßᬃ" "xn--6-8cb7433a2ba.xn--zca894k"
+"xn--6-8cb7433a2ba.xn--zca894k" "xn--6-8cb7433a2ba.xn--zca894k" "xn--6-8cb7433a2ba.xn--zca894k" "ⴡⴑ6̘.ßᬃ" "xn--6-8cb7433a2ba.xn--zca894k"
+"󠄏𖬴󠲽｡ﾠ" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"⶿.ß‍" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL
+"xn--7zv." "xn--7zv." "xn--7zv." "梉." "xn--7zv."
+"xn----n50a258u.xn---1-up07j." "xn----n50a258u.xn---1-up07j." "xn----n50a258u.xn---1-up07j." "䃚蟥-.xn---1-up07j." "xn----n50a258u.xn---1-up07j."
+"-.xn--6vj" "-.xn--6vj" "-.xn--6vj" "-.⺐" "-.xn--6vj"
+"𐫜𑌼.婀" "xn--ix9c26l.xn--q0s" "xn--ix9c26l.xn--q0s" "𐫜𑌼.婀" "xn--ix9c26l.xn--q0s"
+"xn--1chy468a.xn--2ed" "xn--1chy468a.xn--2ed" "xn--1chy468a.xn--2ed" "≠膣.xn--2ed" "xn--1chy468a.xn--2ed"
+"𑆀䁴񤧣.Ⴕ4‌͈" throws ERR_INVALID_URL "" "" throws ERR_INVALID_URL

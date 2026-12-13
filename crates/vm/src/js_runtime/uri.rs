@@ -26,6 +26,22 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     add_natives(rt, globals, FUNCTIONS)
 }
 
+/// `encodeURIComponent(value)`, for natives that call it (`url.format`'s auth).
+///
+/// # Errors
+/// `ToString`'s errors; `URIError` for a lone surrogate.
+pub(super) fn encode_component(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    encode::<false>(rt, Value::UNDEFINED, &[value])
+}
+
+/// `decodeURIComponent(value)`, for natives that call it (`url.parse`'s auth).
+///
+/// # Errors
+/// `ToString`'s errors; `URIError` for a malformed sequence.
+pub(super) fn decode_component(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    decode::<false>(rt, Value::UNDEFINED, &[value])
+}
+
 fn malformed(rt: &mut Rt) -> objects::Raised {
     throw(rt, &JS_URI_ERROR_TYPE, Exc::ValueError, "URI malformed")
 }

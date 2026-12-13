@@ -241,6 +241,8 @@ struct JsEntry {
     receiver: usize,
     copied: usize,
     params: usize,
+    /// The count slot's value for `JS_ARGC` code, written after the parameters.
+    argc: Option<Value>,
     frame: frame::EntryFrame,
 }
 
@@ -289,6 +291,8 @@ impl JsEntry {
         let explicit_this = code.has_flags(CodeFlags::JS_THIS);
         let receiver = usize::from(explicit_this || code.has_flags(CodeFlags::METHOD));
         let params = code.argcount();
+        // `JS_ARGC` code takes the count of explicit arguments in the slot after them.
+        let argc = code.has_flags(CodeFlags::JS_ARGC).then(|| argc_value(nargs));
         if params < receiver {
             return None;
         }
@@ -298,7 +302,7 @@ impl JsEntry {
         // the frame extent/nargs of an ordinary call, but do not write the dead values.
         let copied = nargs.min(params - receiver);
         let frame = frame::EntryFrame::new(vm, function, frame_nargs)?;
-        Some(Self { function, version, nargs, receiver, copied, params, frame })
+        Some(Self { function, version, nargs, receiver, copied, params, argc, frame })
     }
 
     /// # Safety
@@ -314,6 +318,9 @@ impl JsEntry {
             frame::write_args(base.add(self.receiver), &args[..self.copied]);
             for slot in self.receiver + self.copied..self.params {
                 base.add(slot).write(Value::UNDEFINED);
+            }
+            if let Some(argc) = self.argc {
+                base.add(self.params).write(argc);
             }
             // Run ENTER and the ordinary return/unwind path on every invocation so locals,
             // cells, frame objects and recursion accounting are fresh.
@@ -470,9 +477,12 @@ pub(crate) unsafe fn js_new_from_frame(
         }
         JsNewPlan::Function(_) => slow!(st, o, allocate_js_receiver(st.th, proto)),
     };
-    if function.code().has_flags(compiler::CodeFlags::JS_ARGUMENTS) {
+    if function.code().has_flags(compiler::CodeFlags::JS_ARGUMENTS)
+        || function.code().has_flags(compiler::CodeFlags::VARARGS)
+    {
         // Class plans only. The ordinary binder roots the newly allocated receiver and
-        // collects *all* explicit arguments before overlapping the caller's window.
+        // collects *all* explicit arguments (the `arguments` object, the rest array) before
+        // overlapping the caller's window.
         let func = Value::heap(Kind::Func, function.as_ptr());
         let base = st.base.wrapping_add(window);
         let prepared = slow!(st, o, prepare_init(st.th, base, args, nargs, Value::NONE, func, instance));
@@ -491,6 +501,9 @@ pub(crate) unsafe fn js_new_from_frame(
         }
         for index in skip + copy..arity {
             target.add(index).write(Value::UNDEFINED);
+        }
+        if function.code().has_flags(compiler::CodeFlags::JS_ARGC) {
+            target.add(arity).write(argc_value(nargs));
         }
         let func = Value::heap(Kind::Func, function.as_ptr());
         frame::enter_cont_construct(st, o, o.a(), window, 0, func, instance, frame::CONT_JS_NEW)
@@ -1675,6 +1688,26 @@ pub(crate) const fn takes_positionally(code: &Code, given: usize) -> bool {
         && !code.has_flags(CodeFlags::VARARGS)
         && !code.has_flags(CodeFlags::VARKEYWORDS)
         && !code.has_flags(CodeFlags::JS_ARGUMENTS)
+        && !code.has_flags(CodeFlags::JS_ARGC)
+}
+
+/// The value of the count slot of `CodeFlags::JS_ARGC` code for `count` explicit arguments.
+#[inline(always)]
+pub fn argc_value(count: usize) -> Value {
+    Value::int(count as i64).expect("an argument count fits an immediate int")
+}
+
+/// Whether `code` is `JavaScript` code whose only binding work beyond copying positional
+/// arguments and filling `undefined` is its `JS_ARGC` count slot, right after the formal
+/// parameters: what [`bind`]'s and the call fast paths' argument-count binding covers.
+pub const fn binds_argc_only(code: &Code) -> bool {
+    code.has_flags(CodeFlags::JS)
+        && code.has_flags(CodeFlags::JS_ARGC)
+        && code.kwonly() == 0
+        && code.param_base() == 0
+        && !code.has_flags(CodeFlags::VARARGS)
+        && !code.has_flags(CodeFlags::VARKEYWORDS)
+        && !code.is_resumable()
 }
 
 /// Binds `receiver` (if any) followed by the `nargs` values at `args` (positionals, then the
@@ -1714,6 +1747,31 @@ unsafe fn bind(
         // straight to slot zero, excess arguments are ignored, and defaults
         // consume `undefined` in the bytecode prologue. The receiver-arity guard
         // excludes rest, `arguments`, keyword-only and hidden leading slots.
+        // `JS_ARGC` code binds the same way, then stores the count of explicit arguments
+        // (the receiver excluded) after the formal parameters.
+        if kwnames.is_none() && binds_argc_only(&code) {
+            let params = count - 1;
+            let this = usize::from(code.has_flags(CodeFlags::JS_THIS) || code.has_flags(CodeFlags::METHOD));
+            // SAFETY: as for the simple signature below; the count is an immediate.
+            unsafe {
+                let supplied = if let Some(this_value) = receiver {
+                    let copied = nargs.min(params.saturating_sub(1));
+                    if params != 0 {
+                        prepend_receiver(frame, args, copied, this_value);
+                    }
+                    copied + usize::from(params != 0)
+                } else {
+                    let copied = nargs.min(params);
+                    if !ptr::eq(frame, args) {
+                        ptr::copy(args, frame, copied);
+                    }
+                    copied
+                };
+                slice::from_raw_parts_mut(frame.add(supplied), params - supplied).fill(Value::UNDEFINED);
+                frame.add(params).write(argc_value(given.saturating_sub(this)));
+            }
+            return Ok(());
+        }
         if kwnames.is_none() && code.has_flags(CodeFlags::JS) && function.receiver_arity() != NO_FAST_ARITY {
             if count != 0 {
                 // SAFETY: the entire target window fits and `args` has `nargs`
@@ -1837,7 +1895,8 @@ unsafe fn bind_js_rest(
     }
     let argcount = code.argcount();
     let lead = usize::from(receiver.is_some());
-    if argcount < lead || code.param_count() != argcount + 1 {
+    let argc = code.has_flags(CodeFlags::JS_ARGC);
+    if argcount < lead || code.param_count() != argcount + 1 + usize::from(argc) {
         return Ok(false);
     }
     let fixed = (argcount - lead).min(nargs);
@@ -1866,6 +1925,10 @@ unsafe fn bind_js_rest(
         };
         slice::from_raw_parts_mut(params.add(supplied), argcount - supplied).fill(Value::UNDEFINED);
         params.add(argcount).write(rest);
+        if argc {
+            let this_slot = usize::from(code.has_flags(CodeFlags::JS_THIS) || code.has_flags(CodeFlags::METHOD));
+            params.add(argcount + 1).write(argc_value((nargs + lead).saturating_sub(this_slot)));
+        }
     }
     Ok(true)
 }
@@ -2230,6 +2293,9 @@ fn bind_js_params(
         let this = usize::from(code.has_flags(CodeFlags::JS_THIS) || code.has_flags(CodeFlags::METHOD));
         let args = crate::js_runtime::original_arguments(rt, &inputs[this.min(npos)..npos])?;
         params.set(params.len() - 1, args);
+    } else if code.has_flags(CodeFlags::JS_ARGC) {
+        let this = usize::from(code.has_flags(CodeFlags::JS_THIS) || code.has_flags(CodeFlags::METHOD));
+        params.set(params.len() - 1, argc_value(npos.saturating_sub(this)));
     }
     if let Some(kwtuple) = kwtuple {
         let param_name = |index: usize| code.slot_name(code.param_base() + index);

@@ -1947,10 +1947,12 @@ fn inline_python(
     let Some((arity, fill)) = binds_positionally(function, given) else {
         let code = function.code();
         if code.has_flags(CodeFlags::JS)
-            && (code.has_flags(CodeFlags::VARARGS) || code.has_flags(CodeFlags::JS_ARGUMENTS))
+            && (code.has_flags(CodeFlags::VARARGS)
+                || code.has_flags(CodeFlags::JS_ARGUMENTS)
+                || code.has_flags(CodeFlags::JS_ARGC))
         {
-            // A rest parameter or `arguments` of a function known by identity (a method
-            // found on its class) is bound as a live closure's is.
+            // A rest parameter, `arguments` or `JS_ARGC` count of a function known by
+            // identity (a method found on its class) is bound as a live closure's is.
             let actual = rec.get(callee_slot)?;
             return inline_js(rec, function, actual, window, JsInputs::Window(given), has_receiver);
         }
@@ -2117,6 +2119,8 @@ enum Param {
     KwDefault(u32),
     /// `*args`: a tuple of the inputs in this range.
     VarArgs(Range<usize>),
+    /// A `JavaScript` rest array of these inputs (a sinkable `NEWLIST`).
+    JsRest(Range<usize>),
     /// `**kwargs`: a dict of these keyword names and the indices of their inputs, in order.
     VarKw(Vec<(Value, usize)>),
 }
@@ -2233,8 +2237,9 @@ fn bind_plan(
 /// every missing parameter (default-value expressions run in the prologue), excess inputs
 /// dropped. When `JS_THIS` is set, slot 0 is `this`: a call with `has_receiver` already has
 /// `this` in `inputs[0]`; without a receiver the call is refused so the binder supplies
-/// `undefined` as `this`. Rest parameters (`VARARGS`), keyword parameters or keyword inputs
-/// are also refused.
+/// `undefined` as `this`. A rest parameter (`VARARGS`) takes an array of the excess inputs
+/// and a `JS_ARGC` count slot the count of explicit ones; keyword parameters or keyword
+/// inputs are refused.
 fn js_bind_plan(
     code: Gc<vm::code::Code>,
     npos: usize,
@@ -2242,7 +2247,6 @@ fn js_bind_plan(
     has_receiver: bool,
 ) -> Option<BindPlan> {
     if (code.has_flags(CodeFlags::JS_THIS) && (!has_receiver || npos == 0))
-        || code.has_flags(CodeFlags::VARARGS)
         || code.has_flags(CodeFlags::VARKEYWORDS)
         || code.kwonly() != 0
         || !names.is_empty()
@@ -2250,10 +2254,12 @@ fn js_bind_plan(
         return None;
     }
     let argcount = code.argcount();
-    if code.param_count() != argcount {
+    let rest = code.has_flags(CodeFlags::VARARGS);
+    let argc = code.has_flags(CodeFlags::JS_ARGC);
+    if code.param_count() != argcount + usize::from(rest) + usize::from(argc) {
         return None;
     }
-    let params = (0..argcount)
+    let mut params: Vec<Param> = (0..argcount)
         .map(|index| {
             if index < npos {
                 Param::Input(index)
@@ -2262,6 +2268,15 @@ fn js_bind_plan(
             }
         })
         .collect();
+    if rest {
+        // `bind_js_params`'s rest array: the inputs past the formal parameters.
+        params.push(Param::JsRest(npos.min(argcount)..npos));
+    }
+    if argc {
+        // The count `bind_js_params` stores: the inputs less the `this` slot.
+        let this_slot = usize::from(code.has_flags(CodeFlags::JS_THIS) || code.has_flags(CodeFlags::METHOD));
+        params.push(Param::Default(vm::call::argc_value(npos.saturating_sub(this_slot))));
+    }
     Some(BindPlan {
         params,
         kwdefaults: None,
@@ -2325,6 +2340,12 @@ fn inline_bound(
                     .get(range.clone())
                     .ok_or(Abort("binding past the call's values"))?;
                 access::new_tuple(rec, values)?
+            }
+            Param::JsRest(range) => {
+                let values = inputs
+                    .get(range.clone())
+                    .ok_or(Abort("binding past the call's values"))?;
+                access::new_list(rec, values)?
             }
             Param::VarKw(pairs) => {
                 let fields = pairs.iter().map(|&(name, index)| {
@@ -2395,7 +2416,8 @@ fn inline_js(
     let params = code.argcount();
     let rest = code.has_flags(CodeFlags::VARARGS);
     let arguments = code.has_flags(CodeFlags::JS_ARGUMENTS);
-    let bound = params + usize::from(rest) + usize::from(arguments);
+    let argc = code.has_flags(CodeFlags::JS_ARGC);
+    let bound = params + usize::from(rest) + usize::from(arguments) + usize::from(argc);
     if code.kwonly() != 0 || code.param_base() != 0 || code.param_count() != bound
         || code.has_flags(CodeFlags::VARKEYWORDS)
     {
@@ -2480,6 +2502,11 @@ fn inline_js(
     }
     if let Some(object) = arguments_object {
         rec.set(window + params + usize::from(rest), object);
+    }
+    if argc {
+        // As `bind_js_params` counts: the inputs less any `this` slot.
+        let count = rec.kval(vm::call::argc_value(given.saturating_sub(this_input)))?;
+        rec.set(window + params + usize::from(rest), count);
     }
     let value = function.value(runtime(rec));
     rec.push(value, super::Binding::Window(window), bound, None, Some(typed))
@@ -2954,6 +2981,12 @@ fn js_new(
     if original_args && (insn.c > 4 || rt.heap().alloc_observed()) {
         return Ok(false);
     }
+    // A class constructor with a rest parameter binds through the interpreter's binder.
+    if function.code().has_flags(CodeFlags::VARARGS) {
+        return Ok(false);
+    }
+    // `JS_ARGC` code takes this call's count of explicit arguments after its parameters.
+    let argc = function.code().has_flags(CodeFlags::JS_ARGC);
     let intrinsic_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, intrinsic_ref, intrinsic)?;
     let ctor_ref = value_ref(rec, insn.b)?;
@@ -3005,7 +3038,11 @@ fn js_new(
     if let Some(arguments) = arguments {
         rec.set(window + arity, arguments);
     }
-    rec.push_js_new_frame(function, function_ref, window, arity + usize::from(original_args), receiver)?;
+    if argc {
+        let count = kval(rec, vm::call::argc_value(insn.c - 1))?;
+        rec.set(window + arity, count);
+    }
+    rec.push_js_new_frame(function, function_ref, window, arity + usize::from(original_args || argc), receiver)?;
     Ok(true)
 }
 

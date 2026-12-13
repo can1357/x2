@@ -509,7 +509,7 @@ impl fmt::Display for CodeFlags {
     }
 }
 
-const CODE_FLAGS: [(CodeFlags, &str); 19] = [
+const CODE_FLAGS: [(CodeFlags, &str); 20] = [
     (CodeFlags::OPTIMIZED, "OPTIMIZED"),
     (CodeFlags::NEWLOCALS, "NEWLOCALS"),
     (CodeFlags::VARARGS, "VARARGS"),
@@ -525,6 +525,7 @@ const CODE_FLAGS: [(CodeFlags, &str); 19] = [
     (CodeFlags::JS_THIS, "JS_THIS"),
     (CodeFlags::JS_CONSTRUCTABLE, "JS_CONSTRUCTABLE"),
     (CodeFlags::JS_ARGUMENTS, "JS_ARGUMENTS"),
+    (CodeFlags::JS_ARGC, "JS_ARGC"),
     (CodeFlags::JS_NEW_TARGET, "JS_NEW_TARGET"),
     (CodeFlags::JS_LIVE_LOCALS, "JS_LIVE_LOCALS"),
     (CodeFlags::JS_FUNCTION_METADATA, "JS_FUNCTION_METADATA"),

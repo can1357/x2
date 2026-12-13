@@ -1,0 +1,233 @@
+"http://example.com/a/b?q=1&r=2#frag"  => http://example.com/a/b?q=1&r=2#frag | http://example.com | http: |  |  | example.com | example.com |  | /a/b | ?q=1&r=2 | #frag
+  canParse true parse http://example.com/a/b?q=1&r=2#frag
+"https://example.com:443/"  => https://example.com/ | https://example.com | https: |  |  | example.com | example.com |  | / |  | 
+  canParse true parse https://example.com/
+"https://example.com:8443/x"  => https://example.com:8443/x | https://example.com:8443 | https: |  |  | example.com:8443 | example.com | 8443 | /x |  | 
+  canParse true parse https://example.com:8443/x
+"HTTP://EXAMPLE.COM/A"  => http://example.com/A | http://example.com | http: |  |  | example.com | example.com |  | /A |  | 
+  canParse true parse http://example.com/A
+"http://user:pa ss@host.com:8080/p"  => http://user:pa%20ss@host.com:8080/p | http://host.com:8080 | http: | user | pa%20ss | host.com:8080 | host.com | 8080 | /p |  | 
+  canParse true parse http://user:pa%20ss@host.com:8080/p
+"http://a@b@c/"  => http://a%40b@c/ | http://c | http: | a%40b |  | c | c |  | / |  | 
+  canParse true parse http://a%40b@c/
+"http://[::1]:3000/x"  => http://[::1]:3000/x | http://[::1]:3000 | http: |  |  | [::1]:3000 | [::1] | 3000 | /x |  | 
+  canParse true parse http://[::1]:3000/x
+"http://[2001:db8:0:0:0:0:2:1]/"  => http://[2001:db8::2:1]/ | http://[2001:db8::2:1] | http: |  |  | [2001:db8::2:1] | [2001:db8::2:1] |  | / |  | 
+  canParse true parse http://[2001:db8::2:1]/
+"http://[::ffff:192.168.0.1]/"  => http://[::ffff:c0a8:1]/ | http://[::ffff:c0a8:1] | http: |  |  | [::ffff:c0a8:1] | [::ffff:c0a8:1] |  | / |  | 
+  canParse true parse http://[::ffff:c0a8:1]/
+"http://192.168.0.1/"  => http://192.168.0.1/ | http://192.168.0.1 | http: |  |  | 192.168.0.1 | 192.168.0.1 |  | / |  | 
+  canParse true parse http://192.168.0.1/
+"http://0x7f.1/"  => http://127.0.0.1/ | http://127.0.0.1 | http: |  |  | 127.0.0.1 | 127.0.0.1 |  | / |  | 
+  canParse true parse http://127.0.0.1/
+"http://0300.0250.0.1/"  => http://192.168.0.1/ | http://192.168.0.1 | http: |  |  | 192.168.0.1 | 192.168.0.1 |  | / |  | 
+  canParse true parse http://192.168.0.1/
+"http://4294967295/"  => http://255.255.255.255/ | http://255.255.255.255 | http: |  |  | 255.255.255.255 | 255.255.255.255 |  | / |  | 
+  canParse true parse http://255.255.255.255/
+"http://4294967296/"  => throws TypeError ERR_INVALID_URL Invalid URL "http://4294967296/" undefined
+  canParse false parse null
+"http://1.2.3.4.5/"  => throws TypeError ERR_INVALID_URL Invalid URL "http://1.2.3.4.5/" undefined
+  canParse false parse null
+"http://münchen.de/"  => http://xn--mnchen-3ya.de/ | http://xn--mnchen-3ya.de | http: |  |  | xn--mnchen-3ya.de | xn--mnchen-3ya.de |  | / |  | 
+  canParse true parse http://xn--mnchen-3ya.de/
+"http://xn--mnchen-3ya.de/"  => http://xn--mnchen-3ya.de/ | http://xn--mnchen-3ya.de | http: |  |  | xn--mnchen-3ya.de | xn--mnchen-3ya.de |  | / |  | 
+  canParse true parse http://xn--mnchen-3ya.de/
+"http://ＥＸＡＭＰＬＥ.com/"  => http://example.com/ | http://example.com | http: |  |  | example.com | example.com |  | / |  | 
+  canParse true parse http://example.com/
+"http://example.com./"  => http://example.com./ | http://example.com. | http: |  |  | example.com. | example.com. |  | / |  | 
+  canParse true parse http://example.com./
+"http://ex%41mple.com/"  => http://example.com/ | http://example.com | http: |  |  | example.com | example.com |  | / |  | 
+  canParse true parse http://example.com/
+"http://exa mple.com/"  => throws TypeError ERR_INVALID_URL Invalid URL "http://exa mple.com/" undefined
+  canParse false parse null
+"http://example.com/a/./b/../c/%2e/d/%2E%2E/e"  => http://example.com/a/c/e | http://example.com | http: |  |  | example.com | example.com |  | /a/c/e |  | 
+  canParse true parse http://example.com/a/c/e
+"http://example.com/ä ö?ü=ß#ñ"  => http://example.com/%C3%A4%20%C3%B6?%C3%BC=%C3%9F#%C3%B1 | http://example.com | http: |  |  | example.com | example.com |  | /%C3%A4%20%C3%B6 | ?%C3%BC=%C3%9F | #%C3%B1
+  canParse true parse http://example.com/%C3%A4%20%C3%B6?%C3%BC=%C3%9F#%C3%B1
+"http://example.com/\"<>`{}^|"  => http://example.com/%22%3C%3E%60%7B%7D%5E| | http://example.com | http: |  |  | example.com | example.com |  | /%22%3C%3E%60%7B%7D%5E| |  | 
+  canParse true parse http://example.com/%22%3C%3E%60%7B%7D%5E|
+"http://example.com/?'\"<>`"  => http://example.com/?%27%22%3C%3E` | http://example.com | http: |  |  | example.com | example.com |  | / | ?%27%22%3C%3E` | 
+  canParse true parse http://example.com/?%27%22%3C%3E`
+"  http://example.com/trim  "  => http://example.com/trim | http://example.com | http: |  |  | example.com | example.com |  | /trim |  | 
+  canParse true parse http://example.com/trim
+"http://exam\tple.com/new\nline"  => http://example.com/newline | http://example.com | http: |  |  | example.com | example.com |  | /newline |  | 
+  canParse true parse http://example.com/newline
+"http:\\\\example.com\\back\\slash"  => http://example.com/back/slash | http://example.com | http: |  |  | example.com | example.com |  | /back/slash |  | 
+  canParse true parse http://example.com/back/slash
+"http:example.com/no-slashes"  => http://example.com/no-slashes | http://example.com | http: |  |  | example.com | example.com |  | /no-slashes |  | 
+  canParse true parse http://example.com/no-slashes
+"http://example.com"  => http://example.com/ | http://example.com | http: |  |  | example.com | example.com |  | / |  | 
+  canParse true parse http://example.com/
+"http://example.com:/"  => http://example.com/ | http://example.com | http: |  |  | example.com | example.com |  | / |  | 
+  canParse true parse http://example.com/
+"http://example.com:080/"  => http://example.com/ | http://example.com | http: |  |  | example.com | example.com |  | / |  | 
+  canParse true parse http://example.com/
+"http://example.com:65536/"  => throws TypeError ERR_INVALID_URL Invalid URL "http://example.com:65536/" undefined
+  canParse false parse null
+"ws://example.com:80/"  => ws://example.com/ | ws://example.com | ws: |  |  | example.com | example.com |  | / |  | 
+  canParse true parse ws://example.com/
+"wss://example.com/chat"  => wss://example.com/chat | wss://example.com | wss: |  |  | example.com | example.com |  | /chat |  | 
+  canParse true parse wss://example.com/chat
+"ftp://ftp.example.com/file.txt"  => ftp://ftp.example.com/file.txt | ftp://ftp.example.com | ftp: |  |  | ftp.example.com | ftp.example.com |  | /file.txt |  | 
+  canParse true parse ftp://ftp.example.com/file.txt
+"file:///etc/passwd"  => file:///etc/passwd | null | file: |  |  |  |  |  | /etc/passwd |  | 
+  canParse true parse file:///etc/passwd
+"file://localhost/etc/hosts"  => file:///etc/hosts | null | file: |  |  |  |  |  | /etc/hosts |  | 
+  canParse true parse file:///etc/hosts
+"file:///C:/Windows/../System"  => file:///C:/System | null | file: |  |  |  |  |  | /C:/System |  | 
+  canParse true parse file:///C:/System
+"file:C|/x"  => file:///C:/x | null | file: |  |  |  |  |  | /C:/x |  | 
+  canParse true parse file:///C:/x
+"file://host/share/x"  => file://host/share/x | null | file: |  |  | host | host |  | /share/x |  | 
+  canParse true parse file://host/share/x
+"mailto:someone@example.com"  => mailto:someone@example.com | null | mailto: |  |  |  |  |  | someone@example.com |  | 
+  canParse true parse mailto:someone@example.com
+"javascript:alert(1)  "  => javascript:alert(1) | null | javascript: |  |  |  |  |  | alert(1) |  | 
+  canParse true parse javascript:alert(1)
+"data:text/plain,hello world"  => data:text/plain,hello world | null | data: |  |  |  |  |  | text/plain,hello world |  | 
+  canParse true parse data:text/plain,hello world
+"blob:https://example.com/uuid"  => blob:https://example.com/uuid | https://example.com | blob: |  |  |  |  |  | https://example.com/uuid |  | 
+  canParse true parse blob:https://example.com/uuid
+"blob:file:///x"  => blob:file:///x | null | blob: |  |  |  |  |  | file:///x |  | 
+  canParse true parse blob:file:///x
+"foo://user@host:99/p?q#f"  => foo://user@host:99/p?q#f | null | foo: | user |  | host:99 | host | 99 | /p | ?q | #f
+  canParse true parse foo://user@host:99/p?q#f
+"foo:/path/.//x"  => foo:/path//x | null | foo: |  |  |  |  |  | /path//x |  | 
+  canParse true parse foo:/path//x
+"foo:////x"  => foo:////x | null | foo: |  |  |  |  |  | //x |  | 
+  canParse true parse foo:////x
+"non-special://[1:2::3]:80/"  => non-special://[1:2::3]:80/ | null | non-special: |  |  | [1:2::3]:80 | [1:2::3] | 80 | / |  | 
+  canParse true parse non-special://[1:2::3]:80/
+"non-special://exa mple/"  => throws TypeError ERR_INVALID_URL Invalid URL "non-special://exa mple/" undefined
+  canParse false parse null
+"sc://ñ.test/"  => sc://%C3%B1.test/ | null | sc: |  |  | %C3%B1.test | %C3%B1.test |  | / |  | 
+  canParse true parse sc://%C3%B1.test/
+"urn:isbn:0451450523"  => urn:isbn:0451450523 | null | urn: |  |  |  |  |  | isbn:0451450523 |  | 
+  canParse true parse urn:isbn:0451450523
+"http://example.com/%zz%41"  => http://example.com/%zz%41 | http://example.com | http: |  |  | example.com | example.com |  | /%zz%41 |  | 
+  canParse true parse http://example.com/%zz%41
+"http://example.com/😀?😀#😀"  => http://example.com/%F0%9F%98%80?%F0%9F%98%80#%F0%9F%98%80 | http://example.com | http: |  |  | example.com | example.com |  | /%F0%9F%98%80 | ?%F0%9F%98%80 | #%F0%9F%98%80
+  canParse true parse http://example.com/%F0%9F%98%80?%F0%9F%98%80#%F0%9F%98%80
+"http://example.com/\ud800"  => http://example.com/%EF%BF%BD | http://example.com | http: |  |  | example.com | example.com |  | /%EF%BF%BD |  | 
+  canParse true parse http://example.com/%EF%BF%BD
+"//example.com/rel" "https://base.org/a/b" => https://example.com/rel | https://example.com | https: |  |  | example.com | example.com |  | /rel |  | 
+  canParse true parse https://example.com/rel
+"/p/1?x#y" "http://h.org/x/y" => http://h.org/p/1?x#y | http://h.org | http: |  |  | h.org | h.org |  | /p/1 | ?x | #y
+  canParse true parse http://h.org/p/1?x#y
+"../up" "http://h.org/a/b/c" => http://h.org/a/up | http://h.org | http: |  |  | h.org | h.org |  | /a/up |  | 
+  canParse true parse http://h.org/a/up
+"?only-query" "http://h.org/a/b?old#frag" => http://h.org/a/b?only-query | http://h.org | http: |  |  | h.org | h.org |  | /a/b | ?only-query | 
+  canParse true parse http://h.org/a/b?only-query
+"#only-frag" "http://h.org/a/b?old#frag" => http://h.org/a/b?old#only-frag | http://h.org | http: |  |  | h.org | h.org |  | /a/b | ?old | #only-frag
+  canParse true parse http://h.org/a/b?old#only-frag
+"" "http://h.org/a/b?old#frag" => http://h.org/a/b?old | http://h.org | http: |  |  | h.org | h.org |  | /a/b | ?old | 
+  canParse true parse http://h.org/a/b?old
+"x" "file:///C:/dir/file" => file:///C:/dir/x | null | file: |  |  |  |  |  | /C:/dir/x |  | 
+  canParse true parse file:///C:/dir/x
+"/abs" "file:///C:/dir/file" => file:///C:/abs | null | file: |  |  |  |  |  | /C:/abs |  | 
+  canParse true parse file:///C:/abs
+"#f" "mailto:x" => mailto:x#f | null | mailto: |  |  |  |  |  | x |  | #f
+  canParse true parse mailto:x#f
+"y" "mailto:x" => throws TypeError ERR_INVALID_URL Invalid URL "y" "mailto:x"
+  canParse false parse null
+"http:rel" "http://h.org/a/b" => http://h.org/a/rel | http://h.org | http: |  |  | h.org | h.org |  | /a/rel |  | 
+  canParse true parse http://h.org/a/rel
+"" "" => throws TypeError ERR_INVALID_URL Invalid URL "" ""
+  canParse false parse null
+"http://"  => throws TypeError ERR_INVALID_URL Invalid URL "http://" undefined
+  canParse false parse null
+"http://[::1"  => throws TypeError ERR_INVALID_URL Invalid URL "http://[::1" undefined
+  canParse false parse null
+"http://a:b@/"  => throws TypeError ERR_INVALID_URL Invalid URL "http://a:b@/" undefined
+  canParse false parse null
+"https://exa%00mple.com/"  => throws TypeError ERR_INVALID_URL Invalid URL "https://exa%00mple.com/" undefined
+  canParse false parse null
+"not a url"  => throws TypeError ERR_INVALID_URL Invalid URL "not a url" undefined
+  canParse false parse null
+"http://a.b.c.d.256/"  => throws TypeError ERR_INVALID_URL Invalid URL "http://a.b.c.d.256/" undefined
+  canParse false parse null
+"http://xn--a.com/"  => http://xn--a.com/ | http://xn--a.com | http: |  |  | xn--a.com | xn--a.com |  | / |  | 
+  canParse true parse http://xn--a.com/
+"http://XN--A.example/"  => http://xn--a.example/ | http://xn--a.example | http: |  |  | xn--a.example | xn--a.example |  | / |  | 
+  canParse true parse http://xn--a.example/
+"http://a‍b.com/"  => throws TypeError ERR_INVALID_URL Invalid URL "http://a‍b.com/" undefined
+  canParse false parse null
+"http://ا1.com/"  => http://xn--1-ymc.com/ | http://xn--1-ymc.com | http: |  |  | xn--1-ymc.com | xn--1-ymc.com |  | / |  | 
+  canParse true parse http://xn--1-ymc.com/
+set "http://example.com/p" protocol "https" => https://example.com/p | https://example.com | https: |  |  | example.com | example.com |  | /p |  | 
+set "http://example.com/p" protocol "file" => file://example.com/p | null | file: |  |  | example.com | example.com |  | /p |  | 
+set "http://example.com/p" protocol "foo" => http://example.com/p | http://example.com | http: |  |  | example.com | example.com |  | /p |  | 
+set "foo://example.com/p" protocol "bar" => bar://example.com/p | null | bar: |  |  | example.com | example.com |  | /p |  | 
+set "https://example.com:8080/p" protocol "http" => http://example.com:8080/p | http://example.com:8080 | http: |  |  | example.com:8080 | example.com | 8080 | /p |  | 
+set "https://example.com:80/p" protocol "http" => http://example.com/p | http://example.com | http: |  |  | example.com | example.com |  | /p |  | 
+set "http://example.com/p" username "us er@" => http://us%20er%40@example.com/p | http://example.com | http: | us%20er%40 |  | example.com | example.com |  | /p |  | 
+set "http://example.com/p" password "p:w/d" => http://:p%3Aw%2Fd@example.com/p | http://example.com | http: |  | p%3Aw%2Fd | example.com | example.com |  | /p |  | 
+set "file:///p" username "x" => file:///p | null | file: |  |  |  |  |  | /p |  | 
+set "http://example.com/p" host "other.org:81" => http://other.org:81/p | http://other.org:81 | http: |  |  | other.org:81 | other.org | 81 | /p |  | 
+set "http://example.com/p" host "other.org:80" => http://other.org/p | http://other.org | http: |  |  | other.org | other.org |  | /p |  | 
+set "http://example.com/p" host "" => http://example.com/p | http://example.com | http: |  |  | example.com | example.com |  | /p |  | 
+set "http://example.com/p" hostname "x.y:99" => http://example.com/p | http://example.com | http: |  |  | example.com | example.com |  | /p |  | 
+set "http://example.com/p" hostname "[::2]" => http://[::2]/p | http://[::2] | http: |  |  | [::2] | [::2] |  | /p |  | 
+set "mailto:x" host "h" => mailto:x | null | mailto: |  |  |  |  |  | x |  | 
+set "http://example.com/p" port "8080" => http://example.com:8080/p | http://example.com:8080 | http: |  |  | example.com:8080 | example.com | 8080 | /p |  | 
+set "http://example.com:81/p" port "" => http://example.com/p | http://example.com | http: |  |  | example.com | example.com |  | /p |  | 
+set "http://example.com/p" port "99999" => http://example.com/p | http://example.com | http: |  |  | example.com | example.com |  | /p |  | 
+set "http://example.com/p" port "12ab" => http://example.com:12/p | http://example.com:12 | http: |  |  | example.com:12 | example.com | 12 | /p |  | 
+set "http://example.com/p" port "80" => http://example.com/p | http://example.com | http: |  |  | example.com | example.com |  | /p |  | 
+set "http://example.com/p" pathname "/a b/../c?d#e" => http://example.com/c%3Fd%23e | http://example.com | http: |  |  | example.com | example.com |  | /c%3Fd%23e |  | 
+set "http://example.com/p" pathname "no-slash" => http://example.com/no-slash | http://example.com | http: |  |  | example.com | example.com |  | /no-slash |  | 
+set "foo://h/p" pathname "x/y" => foo://h/x/y | null | foo: |  |  | h | h |  | /x/y |  | 
+set "mailto:x" pathname "y" => mailto:x | null | mailto: |  |  |  |  |  | x |  | 
+set "http://example.com/p?q" search "?a=1 2&b='" => http://example.com/p?a=1%202&b=%27 | http://example.com | http: |  |  | example.com | example.com |  | /p | ?a=1%202&b=%27 | 
+set "http://example.com/p?q" search "" => http://example.com/p | http://example.com | http: |  |  | example.com | example.com |  | /p |  | 
+set "foo:bar   ?q" search "" => foo:bar  %20 | null | foo: |  |  |  |  |  | bar  %20 |  | 
+set "http://example.com/p" hash "#x y`" => http://example.com/p#x%20y%60 | http://example.com | http: |  |  | example.com | example.com |  | /p |  | #x%20y%60
+set "http://example.com/p#x" hash "" => http://example.com/p | http://example.com | http: |  |  | example.com | example.com |  | /p |  | 
+set "http://example.com/p" href "https://new.example/x?y" => https://new.example/x?y | https://new.example | https: |  |  | new.example | new.example |  | /x | ?y | 
+set "http://example.com/p" href "bad url" => throws ERR_INVALID_URL http://example.com/p
+1 1,3  x y  e %zz é true false 8
+a=1;b=2;a=3;c= x y;d=;=e;f=%zz;g=é a,b,a,c,d,,f,g 1,2,3, x y,,e,%zz,é
+https://example.com/s?a=1&b=2&a=3&c=+x+y&d=&=e&f=%25zz&g=%C3%A9&sp+ace=v%26%3D%2B%C3%A9%7E%21%27%28%29* ?a=1&b=2&a=3&c=+x+y&d=&=e&f=%25zz&g=%C3%A9&sp+ace=v%26%3D%2B%C3%A9%7E%21%27%28%29*
+?a=only&c=+x+y&d=&=e&f=%25zz&g=%C3%A9&sp+ace=v%26%3D%2B%C3%A9%7E%21%27%28%29* a=only&c=+x+y&d=&=e&f=%25zz&g=%C3%A9&sp+ace=v%26%3D%2B%C3%A9%7E%21%27%28%29*
+?=e&a=only&c=+x+y&d=&f=%25zz&g=%C3%A9&sp+ace=v%26%3D%2B%C3%A9%7E%21%27%28%29*
+x=1&y=2 1 true
+z=9 9
+"https://example.com/" ""
+"foo:bar  %20" "bar  %20"
+a=4&a=0&z=1&%F0%9F%98%80=2&%EF%BF%BD=3
+a=1&b=x+y k=v&k=w A
+a=%EF%BF%BD %EF%BF%BD=x
+params throws ERR_INVALID_TUPLE
+params throws ERR_INVALID_TUPLE
+params throws ERR_ARG_NOT_ITERABLE
+this throws ERR_INVALID_THIS
+no args ERR_MISSING_ARGS The "url" argument must be specified
+append ERR_MISSING_ARGS
+1 0 [] http://a/b {"u":"http://a/b"}
+[object URL] [object URLSearchParams]
+URL {
+  href: 'https://user:pw@example.com:8080/p?q=1#h',
+  origin: 'https://example.com:8080',
+  protocol: 'https:',
+  username: 'user',
+  password: 'pw',
+  host: 'example.com:8080',
+  hostname: 'example.com',
+  port: '8080',
+  pathname: '/p',
+  search: '?q=1',
+  searchParams: URLSearchParams { 'q' => '1' },
+  hash: '#h'
+}
+URLSearchParams { 'a' => '1', 'b' => '2' } URLSearchParams {} URLSearchParams Iterator { 'a' }
+true 1 sub.example MyURL {
+xn--mnchen-3ya.de "" münchen.de 1.2.0.3 [::1]
+/tmp/a b/c file:///tmp/a%20b%23c%3Fd%25e/ file:///x%5Cy
+C:\a\b \\server\share\f file:///C:/a%20b/c file://server/share/f
+2f746d702fe282acff
+fileURLToPath throws ERR_INVALID_FILE_URL_HOST
+fileURLToPath throws ERR_INVALID_URL_SCHEME
+fileURLToPath throws ERR_INVALID_FILE_URL_PATH
+{"protocol":"http:","hostname":"::1","hash":"#c","search":"?b","pathname":"/a","path":"/a?b","href":"http://u:p@[::1]:81/a?b#c","port":81,"auth":"u:p"}
+http://münchen.de/a http://u:p@xn--mnchen-3ya.de/a?b#c
+foo:/.//x

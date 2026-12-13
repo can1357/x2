@@ -68,8 +68,9 @@ the loop starts a new lexical environment. A lazy slot cannot alias another cell
 A JavaScript closure can capture a value instead: `CellSource::Value(i)` names entry `i` of
 `func.closure` holding the binding's value itself, in a function without a direct `eval` or
 `debugger` anywhere in it, for a binding no closure can see change: a parameter none of the
-function's code (nested functions included) writes after its entry, of a function without
-`arguments` that makes no closure while binding its parameters; or a `const` of a declaration
+function's code (nested functions included) writes after its entry, of a function without an
+`arguments` object (an argc-only function, below, has none) that makes no closure while
+binding its parameters; or a `const` of a declaration
 statement (not a loop head or a `switch` case) whose capturing closures, the functions nested
 directly in its owner that capture it, all start after the statement and are not hoisted
 declarations. Its owner keeps it in a fixed slot and passes the value where `CELL_REF` would
@@ -111,6 +112,13 @@ no entry the old one does not read the same way.
 As in JavaScriptCore and V8, a closure therefore keeps alive every binding a sibling made by
 the same activation captured (once that sibling's site ran), not only its own: `WeakRef` and
 `FinalizationRegistry` can observe an object staying reachable through a sibling's closure.
+
+**Argument counts.** A JavaScript function whose every reference to its implicit `arguments`
+is the object of a `.length` read (not an assignment, `delete`, call or tag target), with no
+`debugger` in it or in a function nested in it, is argc-only: its code has
+`CodeFlags::JS_ARGC` instead of `JS_ARGUMENTS`, and `arguments.length` compiles to a plain
+load of the hidden parameter slot after the formals, which holds the count of explicit
+arguments as an int. A direct `eval` references `arguments` itself, so it keeps the object.
 
 `CellDesc.constant` marks a JavaScript `const` binding's cell (slot, lazy slot or closure):
 once initialized, no bytecode stores into it again, so the JIT may hold its contents as a

@@ -1463,7 +1463,9 @@ impl JsNewPlan {
             && code.param_base() == 0
             && arity >= usize::from(receiver)
             && code.kwonly() == 0
-            && !code.has_flags(CodeFlags::VARARGS)
+            // A class constructor's rest parameter or `arguments` object goes through the
+            // binder in `call::js_new_from_frame`.
+            && (class || !code.has_flags(CodeFlags::VARARGS))
             && !code.has_flags(CodeFlags::VARKEYWORDS)
             && (class || !code.has_flags(CodeFlags::JS_ARGUMENTS))
             // A function that reads `new.target` is entered through `js_new`, which offers it

@@ -1,0 +1,181 @@
+==  {} status 0
+-- stdout
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+flags undefined undefined undefined undefined undefined 2
+event Warning undefined plain undefined
+event DeprecationWarning DEP0001 dep undefined
+event DeprecationWarning DEP0001 dep undefined
+event CustomWarning C1 typed more
+event Error undefined error object undefined
+event Warning undefined with ctor undefined
+event DeprecationWarning DEP0002 last dep undefined
+event Warning undefined last undefined
+-- stderr
+(PID) Warning: plain
+(Use `EXE --trace-warnings ...` to show where the warning was created)
+(PID) [DEP0001] DeprecationWarning: dep
+(PID) [DEP0001] DeprecationWarning: dep
+(PID) [C1] CustomWarning: typed
+more
+(PID) Error: error object
+(PID) Warning: with ctor
+(PID) [DEP0002] DeprecationWarning: last dep
+(PID) Warning: last
+== --no-deprecation {} status 0
+-- stdout
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+flags true undefined undefined undefined undefined 2
+event Warning undefined plain undefined
+event CustomWarning C1 typed more
+event Error undefined error object undefined
+event Warning undefined with ctor undefined
+event Warning undefined last undefined
+-- stderr
+(PID) Warning: plain
+(Use `EXE --trace-warnings ...` to show where the warning was created)
+(PID) [C1] CustomWarning: typed
+more
+(PID) Error: error object
+(PID) Warning: with ctor
+(PID) Warning: last
+== --throw-deprecation {} status 0
+-- stdout
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+flags undefined true undefined undefined undefined 2
+event Warning undefined plain undefined
+uncaught DeprecationWarning DEP0001 dep
+uncaught DeprecationWarning DEP0001 dep
+event CustomWarning C1 typed more
+event Error undefined error object undefined
+event Warning undefined with ctor undefined
+uncaught DeprecationWarning DEP0002 last dep
+event Warning undefined last undefined
+-- stderr
+(PID) Warning: plain
+(Use `EXE --trace-warnings ...` to show where the warning was created)
+(PID) [C1] CustomWarning: typed
+more
+(PID) Error: error object
+(PID) Warning: with ctor
+(PID) Warning: last
+== --trace-deprecation {} status 0
+-- stdout
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+flags undefined undefined true undefined undefined 2
+event Warning undefined plain undefined
+event DeprecationWarning DEP0001 dep undefined
+event DeprecationWarning DEP0001 dep undefined
+event CustomWarning C1 typed more
+event Error undefined error object undefined
+event Warning undefined with ctor undefined
+event DeprecationWarning DEP0002 last dep undefined
+event Warning undefined last undefined
+-- stderr
+(PID) Warning: plain
+(Use `EXE --trace-warnings ...` to show where the warning was created)
+(PID) [DEP0001] DeprecationWarning: dep
+(PID) [DEP0001] DeprecationWarning: dep
+(PID) [C1] CustomWarning: typed
+more
+(PID) Error: error object
+(PID) Warning: with ctor
+(PID) [DEP0002] DeprecationWarning: last dep
+(PID) Warning: last
+== --no-warnings {} status 0
+-- stdout
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+flags undefined undefined undefined true undefined 1
+event Warning undefined plain undefined
+event DeprecationWarning DEP0001 dep undefined
+event DeprecationWarning DEP0001 dep undefined
+event CustomWarning C1 typed more
+event Error undefined error object undefined
+event Warning undefined with ctor undefined
+event DeprecationWarning DEP0002 last dep undefined
+event Warning undefined last undefined
+-- stderr
+
+== --trace-warnings {} status 0
+-- stdout
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+flags undefined undefined undefined undefined true 2
+event Warning undefined plain undefined
+event DeprecationWarning DEP0001 dep undefined
+event DeprecationWarning DEP0001 dep undefined
+event CustomWarning C1 typed more
+event Error undefined error object undefined
+event Warning undefined with ctor undefined
+event DeprecationWarning DEP0002 last dep undefined
+event Warning undefined last undefined
+-- stderr
+(PID) Warning: plain
+(PID) [DEP0001] DeprecationWarning: dep
+(PID) [DEP0001] DeprecationWarning: dep
+(PID) [C1] CustomWarning: typed
+more
+(PID) Error: error object
+(PID) Warning: with ctor
+(PID) [DEP0002] DeprecationWarning: last dep
+(PID) Warning: last
+==  {"NODE_OPTIONS":"--no-deprecation"} status 0
+-- stdout
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+flags true undefined undefined undefined undefined 2
+event Warning undefined plain undefined
+event CustomWarning C1 typed more
+event Error undefined error object undefined
+event Warning undefined with ctor undefined
+event Warning undefined last undefined
+-- stderr
+(PID) Warning: plain
+(Use `EXE --trace-warnings ...` to show where the warning was created)
+(PID) [C1] CustomWarning: typed
+more
+(PID) Error: error object
+(PID) Warning: with ctor
+(PID) Warning: last
+==  {"NODE_OPTIONS":"--throw-deprecation --trace-warnings"} status 0
+-- stdout
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+throws ERR_INVALID_ARG_TYPE
+flags undefined true undefined undefined true 2
+event Warning undefined plain undefined
+uncaught DeprecationWarning DEP0001 dep
+uncaught DeprecationWarning DEP0001 dep
+event CustomWarning C1 typed more
+event Error undefined error object undefined
+event Warning undefined with ctor undefined
+uncaught DeprecationWarning DEP0002 last dep
+event Warning undefined last undefined
+-- stderr
+(PID) Warning: plain
+(PID) [C1] CustomWarning: typed
+more
+(PID) Error: error object
+(PID) Warning: with ctor
+(PID) Warning: last
+uncaught DeprecationWarning DEP0004 thrown
+event Warning undefined plain after

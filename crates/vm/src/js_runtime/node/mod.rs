@@ -19,7 +19,13 @@ mod ic;
 pub(crate) mod net;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod os;
+mod path;
+mod path_win32;
+mod querystring;
 pub(crate) mod stream;
+mod url;
+pub(crate) mod util;
+mod warning;
 
 use abi::Value;
 use objects::{Gc, MethodDef, PyResult, Raised, Rt, dict, string::Str};
@@ -44,6 +50,11 @@ pub(super) fn module(vm: &mut VmThread, name: &str) -> Option<PyResult<Value>> {
     static HTTP: StateKey = StateKey::new("js.node.http.module");
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     static OS: StateKey = StateKey::new("js.node.os.module");
+    static PATH: StateKey = StateKey::new("js.node.path.module");
+    static URL: StateKey = StateKey::new("js.node.url.module");
+    static QUERYSTRING: StateKey = StateKey::new("js.node.querystring.module");
+    static UTIL: StateKey = StateKey::new("js.node.util.module");
+    static WARNING: StateKey = StateKey::new("js.node.warning.module");
     let (key, export): (&'static StateKey, fn(&mut VmThread, Value) -> PyResult<()>) = match name {
         "events" => (&EVENTS, events::export),
         "stream" => (&STREAM, stream::export),
@@ -51,6 +62,11 @@ pub(super) fn module(vm: &mut VmThread, name: &str) -> Option<PyResult<Value>> {
         "http" => (&HTTP, http::export),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         "os" => (&OS, os::export),
+        "path" => (&PATH, path::export),
+        "url" => (&URL, url::export),
+        "querystring" => (&QUERYSTRING, querystring::export),
+        "util" => (&UTIL, util::export),
+        "warning" => (&WARNING, warning::export),
         _ => return None,
     };
     let cached = vm.state(key);

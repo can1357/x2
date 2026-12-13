@@ -764,6 +764,18 @@ generic variant. The `RETURN` of a `CONT_JS_NEW` frame whose flags are exactly `
 (no frame object registered) pops it in either variant (`frame::return_js_new`): the returned
 object, else the receiver kept below the header, goes to the caller's destination.
 
+**JavaScript argument counts and rest parameters** (`call::argc_value`, `call::bind_js_rest`).
+Code with `CodeFlags::JS_ARGC` (codegen.md, argument counts) gets the count of explicit
+arguments, receiver excluded, as an int in its hidden parameter slot from every path that
+binds a frame: `call::bind` and its fast paths, `bind_js_rest`, `bind_js_params`
+(`JsEntry::argc`), `js_new_from_frame` and both tiers' entries. A JavaScript function whose
+only non-positional parameter is a rest parameter (`VARARGS`, no `JS_ARGUMENTS`, `JS_ARGC`
+allowed) binds through `bind_js_rest` without the generic argument binder: it roots its
+inputs, then writes the formals (missing ones `undefined`), the rest array of the excess
+arguments and the count into the new frame. A class constructor with a rest parameter takes
+`JsNewPlan::arity`'s class plan through `prepare_init`, so `new` of it stays on the construct
+fast path.
+
 **JavaScript errors in the interpreter.** `new` of an exception class first asks
 `js_runtime::new_plain_error` (`ops::calls::js_new_call`): an exact Error class given at most
 a primitive message is built from the prepared key layout without a call (jit.md §11

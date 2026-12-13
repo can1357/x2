@@ -1052,7 +1052,7 @@ impl<'a> Cx<'a> {
         if scope.kind != FuncKind::Namespace
             && !scope.is_resumable()
             && !scope.keep_all_locals
-            && scope.arguments.is_none()
+            && (scope.arguments.is_none() || scope.argc_only)
         {
             flags |= CodeFlags::JS_LIVE_LOCALS;
         }
@@ -1078,7 +1078,8 @@ impl<'a> Cx<'a> {
             flags |= CodeFlags::VARARGS;
         }
         if scope.arguments.is_some() {
-            flags |= CodeFlags::JS_ARGUMENTS;
+            // `arguments` read only as `arguments.length`: the binder stores the count.
+            flags |= if scope.argc_only { CodeFlags::JS_ARGC } else { CodeFlags::JS_ARGUMENTS };
         }
         if scope.this_binding.is_some() {
             // `JS_THIS`: a JS call without a receiver binds `undefined` as `this`

@@ -1041,6 +1041,18 @@ impl<'a> Cx<'a> {
             self.super_prop_to(prop, dst, span);
             return;
         }
+        // `arguments.length` of a `JS_ARGC` function: its `arguments` binding is the count.
+        if !optional
+            && matches!(prop, MemberProp::Ident(name) if &**name == "length")
+            && let Expr::Ident(name, ident_span) = object
+            && &**name == "arguments"
+            && let Some(binding) = self.t.refs.get(ident_span.start)
+            && self.t.funcs[self.t.bindings[binding].owner].arguments == Some(binding)
+            && self.t.funcs[self.t.bindings[binding].owner].argc_only
+        {
+            self.ident_to(name, *ident_span, dst);
+            return;
+        }
         let location = self.set_loc(span);
         if !optional && matches!(prop, MemberProp::Ident(name) if &**name == "value")
             && self.awaits_in_driver()

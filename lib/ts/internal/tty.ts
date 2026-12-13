@@ -93,7 +93,7 @@ function warnOnDeactivatedColors(env: Env): void {
 		const proc = (globalThis as Dynamic).process;
 		const text = `The '${name}' env is ignored due to the 'FORCE_COLOR' env being set.`;
 		if (proc !== undefined && typeof proc.emitWarning === "function") proc.emitWarning(text, "Warning");
-		else sys.stderr.write(`(x2:${os.getpid()}) Warning: ${text}\n`);
+		else sys.stderr.write(`(node:${os.getpid()}) Warning: ${text}\n`);
 	}
 }
 let warned = false;

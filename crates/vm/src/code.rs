@@ -1146,6 +1146,7 @@ impl Code {
             | CodeFlags::COROUTINE.bits()
             | CodeFlags::ASYNC_GENERATOR.bits()
             | CodeFlags::JS_ARGUMENTS.bits()
+            | CodeFlags::JS_ARGC.bits()
             | CodeFlags::VARARGS.bits()
             | CodeFlags::VARKEYWORDS.bits();
         let simple = self.flags() & BLOCKING == 0 && self.kwonly() == 0 && self.param_base() == 0;

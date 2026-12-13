@@ -1,0 +1,58 @@
+== disable code status 0
+-- stdout
+exit listeners 1
+-- stderr
+(PID) Warning: plain
+(Use `EXE --trace-warnings ...` to show where the warning was created)
+(PID) [C1] CustomWarning: typed
+== disable name status 0
+-- stdout
+exit listeners 1
+-- stderr
+(PID) [DEP0001] DeprecationWarning: dep
+(Use `EXE --trace-deprecation ...` to show where the warning was created)
+== disable in NODE_OPTIONS status 0
+-- stdout
+exit listeners 1
+-- stderr
+(PID) Warning: plain
+(Use `EXE --trace-warnings ...` to show where the warning was created)
+== redirect status 0
+-- stdout
+exit listeners 2
+-- stderr
+
+-- file
+(PID) Warning: plain
+(PID) [C1] CustomWarning: typed
+(PID) [DEP0001] DeprecationWarning: dep
+(Use `EXE --trace-warnings ...` to show where the warning was created)
+== redirect in NODE_OPTIONS status 0
+-- stdout
+exit listeners 2
+-- stderr
+
+-- file
+(PID) Warning: plain
+(PID) [C1] CustomWarning: typed
+(PID) [DEP0001] DeprecationWarning: dep
+(Use `EXE --trace-warnings ...` to show where the warning was created)
+kept
+== url.parse from node_modules status 0
+-- stdout
+a.com http://a.com/y
+-- stderr
+
+== url.parse from the program status 0
+-- stdout
+a.com
+-- stderr
+(PID) [DEP0169] DeprecationWarning: `url.parse()` behavior is not standardized and prone to errors that have security implications. Use the WHATWG URL API instead. CVEs are not issued for `url.parse()` vulnerabilities.
+(Use `EXE --trace-deprecation ...` to show where the warning was created)
+== node_modules first, then the program status 0
+-- stdout
+a.com
+b.com
+-- stderr
+(PID) [DEP0169] DeprecationWarning: `url.parse()` behavior is not standardized and prone to errors that have security implications. Use the WHATWG URL API instead. CVEs are not issued for `url.parse()` vulnerabilities.
+(Use `EXE --trace-deprecation ...` to show where the warning was created)

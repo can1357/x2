@@ -31,6 +31,8 @@ import * as loop from "internal:loop";
 import { EventEmitter } from "node:events";
 import { codedError, invalidArgType, invalidArgValue, uvException } from "internal:errors";
 import * as natives from "internal:modules";
+import { cwd as nativeCwd } from "internal:node/path";
+import { environmentVariable, getOptionValue, runtimeOptions } from "internal:options";
 import { standalone } from "internal:bun/embedded";
 import {
 	kValidateObjectAllowObjects,
@@ -45,7 +47,7 @@ import {
 import type { Input } from "internal:stdin";
 import { writeBytes } from "internal:pyutil";
 import type * as Tty from "node:tty";
-import { ArrayPrototypeJoin, ArrayPrototypePop, ArrayPrototypePush, ObjectDefineProperty, StringPrototypeEndsWith, StringPrototypeIncludes, StringPrototypeSplit, StringPrototypeStartsWith } from "internal:primordials";
+import { ArrayPrototypeJoin, ArrayPrototypePop, ArrayPrototypePush, ObjectCreate, ObjectDefineProperty, StringPrototypeEndsWith, StringPrototypeIncludes, StringPrototypeSplit, StringPrototypeStartsWith } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -265,17 +267,6 @@ function exitStatus(code: Dynamic): number {
 	return code === undefined || code === null ? 0 : Number(code) | 0;
 }
 
-/** The command line's runtime options: `sys.orig_argv` before the words `sys.argv` keeps. */
-function runtimeOptions(): string[] {
-	const original = sys.orig_argv;
-	const argv = sys.argv;
-	// `x2 -c CODE args` leaves `["-c", args]` in `sys.argv`: CODE is an option word too.
-	const end = original.length - argv.length + (argv.length > 0 && argv[0] === "-c" ? 1 : 0);
-	const out: string[] = [];
-	for (let i = 1; i < end; i++) ArrayPrototypePush(out, String(original[i]));
-	return out;
-}
-
 let argvCache: string[] | undefined;
 let argvSource: Dynamic;
 let stdinCache: Input | undefined;
@@ -307,6 +298,108 @@ let ipcConnected = false;
 let captureCallback: Listener | null = null;
 /** Whether `execve` has emitted its `ExperimentalWarning`. */
 let execveWarned = false;
+/** Whether the default `warning` listener has printed its `--trace-warnings` hint. */
+let traceWarningHelperShown = false;
+/** The codes and names `--disable-warning` silences (a null-prototype record), read on the
+ * first warning. */
+let disableWarningSet: Record<string, true> | undefined;
+/** The descriptor of the `--redirect-warnings` file, opened on the first warning. */
+let warningFd: number | undefined;
+
+/** Closes the `--redirect-warnings` file at exit. */
+function closeFdOnExit(): void {
+	try {
+		natives.builtin("node:fs").closeSync(warningFd);
+	} catch {
+		// Continue regardless of error.
+	}
+}
+
+/**
+ * Node's `writeToFile`: appends `message` to the `--redirect-warnings` file `file`, opened
+ * for appending on first use; stderr when it cannot be opened or written.
+ */
+function writeToFile(file: string, message: string): void {
+	const fs = natives.builtin("node:fs");
+	if (warningFd === undefined) {
+		try {
+			warningFd = fs.openSync(file, "a");
+		} catch {
+			sys.stderr.write(`${message}\n`);
+			return;
+		}
+		process.on("exit", closeFdOnExit);
+	}
+	fs.appendFile(warningFd, `${message}\n`, (error: unknown) => {
+		if (error) sys.stderr.write(`${message}\n`);
+	});
+}
+
+/** `path.basename(argv0, ".exe")`, scanned by index (a warning may print after a program
+ * replaced the string methods). */
+function commandName(argv0: string): string {
+	let start = 0;
+	for (let i = 0; i < argv0.length; i++) if (argv0[i] === "/") start = i + 1;
+	let end = argv0.length;
+	if (end - start > 4 && argv0[end - 4] === "." && argv0[end - 3] === "e" && argv0[end - 2] === "x" && argv0[end - 1] === "e") {
+		end -= 4;
+	}
+	let name = "";
+	for (let i = start; i < end; i++) name += argv0[i];
+	return name;
+}
+
+/** Node's `createWarningObject`: an `Error` named `type`, its stack starting below `ctor`. */
+function createWarningObject(warning: string, type: Dynamic, code: Dynamic, ctor: Dynamic, detail: Dynamic): Dynamic {
+	const error: Dynamic = new Error(warning);
+	error.name = String(type || "Warning");
+	if (code !== undefined) error.code = code;
+	if (detail !== undefined) error.detail = detail;
+	Error.captureStackTrace(error, ctor || process.emitWarning);
+	return error;
+}
+
+/**
+ * Node's default `warning` listener (`onWarning`): `(node:PID) [code] Name: message` on
+ * stderr (or appended to the `--redirect-warnings` file), the stack with `--trace-warnings`
+ * (or `--trace-deprecation` for deprecations), the detail, and once per process a hint
+ * naming the flag that adds the stack. A code or name `--disable-warning` lists prints
+ * nothing.
+ */
+function onWarning(warning: Dynamic): void {
+	if (disableWarningSet === undefined) {
+		const disabled: string[] = getOptionValue("--disable-warning");
+		disableWarningSet = ObjectCreate(null) as Record<string, true>;
+		for (let i = 0; i < disabled.length; i++) disableWarningSet[disabled[i]] = true;
+	}
+	if ((warning?.code && disableWarningSet[warning.code] === true) || (warning?.name && disableWarningSet[warning.name] === true)) {
+		return;
+	}
+	if (!(warning instanceof Error)) return;
+	const isDeprecation = (warning as Dynamic).name === "DeprecationWarning";
+	const options: Dynamic = process;
+	if (isDeprecation && options.noDeprecation) return;
+	const trace = options.traceProcessWarnings || (isDeprecation && options.traceDeprecation);
+	let message = `(${process.release.name}:${process.pid}) `;
+	if ((warning as Dynamic).code) message += `[${(warning as Dynamic).code}] `;
+	if (trace && warning.stack) {
+		message += `${warning.stack}`;
+	} else {
+		message += typeof warning.toString === "function" ? `${warning.toString()}` : Error.prototype.toString.call(warning);
+	}
+	if (typeof (warning as Dynamic).detail === "string") message += `\n${(warning as Dynamic).detail}`;
+	if (!trace && !traceWarningHelperShown) {
+		const flag = isDeprecation ? "--trace-deprecation" : "--trace-warnings";
+		message += `\n(Use \`${commandName(String(process.argv0 || "node"))} ${flag} ...\` to show where the warning was created)`;
+		traceWarningHelperShown = true;
+	}
+	const warningFile: string = getOptionValue("--redirect-warnings");
+	if (warningFile) {
+		writeToFile(warningFile, message);
+		return;
+	}
+	sys.stderr.write(`${message}\n`);
+}
 
 /** The Node version Bun 1.4.4 reports, without the `v`. */
 const NODE_VERSION = "26.3.0";
@@ -645,6 +738,17 @@ class Process extends EventEmitter {
 		this.pid = posix.getpid();
 		this.execPath = sys.executable;
 		this.execArgv = standalone?.execArgv ?? runtimeOptions();
+		// Node sets each switch's property only when its flag is given.
+		const self: Dynamic = this;
+		if (getOptionValue("--no-deprecation")) self.noDeprecation = true;
+		if (getOptionValue("--throw-deprecation")) self.throwDeprecation = true;
+		if (getOptionValue("--trace-deprecation")) self.traceDeprecation = true;
+		if (getOptionValue("--trace-warnings")) self.traceProcessWarnings = true;
+		if (getOptionValue("--no-warnings")) {
+			self.noProcessWarnings = true;
+		} else if (environmentVariable("NODE_NO_WARNINGS") !== "1") {
+			super.on("warning", onWarning);
+		}
 		this.nextTick = loop.nextTick;
 		this.hrtime = hrtime;
 		// CommonJS entry metadata is an own property, but the module need not exist yet.
@@ -898,7 +1002,7 @@ class Process extends EventEmitter {
 	}
 
 	cwd(): string {
-		return posix.getcwd();
+		return nativeCwd();
 	}
 
 	chdir(directory: string): void {
@@ -1232,17 +1336,50 @@ class Process extends EventEmitter {
 		return true;
 	}
 
-	/** Emits `warning` on the next tick, as Node does, and prints `(x2:PID) Name: message` on stderr. */
-	emitWarning(warning: Dynamic, type?: Dynamic, code?: string): void {
-		let w = warning;
-		if (typeof warning === "string") {
-			w = new Error(warning);
-			w.name = typeof type === "string" ? type : typeof type === "object" && type?.type ? type.type : "Warning";
-			if (code !== undefined) w.code = code;
+	/**
+	 * Node's `emitWarning(warning, type, code, ctor)`: a warning object from a string, or an
+	 * `Error`, emitted as `warning` on the next tick. A `DeprecationWarning` is dropped under
+	 * `noDeprecation` and thrown on the next tick under `throwDeprecation`.
+	 */
+	emitWarning(warning: Dynamic, type?: Dynamic, code?: Dynamic, ctor?: Dynamic): void {
+		// Node's fast path, ahead of any validation.
+		if ((process as Dynamic).noDeprecation && type === "DeprecationWarning") return;
+		let detail: Dynamic;
+		if (type !== null && typeof type === "object" && !Array.isArray(type)) {
+			ctor = type.ctor;
+			code = type.code;
+			if (typeof type.detail === "string") detail = type.detail;
+			type = type.type || "Warning";
+		} else if (typeof type === "function") {
+			ctor = type;
+			code = undefined;
+			type = "Warning";
 		}
-		this.nextTick(() => {
-			this.emit("warning", w);
-			sys.stderr.write(`(x2:${this.pid}) ${w.code !== undefined ? `[${w.code}] ` : ""}${w.name}: ${w.message}\n`);
+		if (type !== undefined) validateString(type, "type");
+		if (typeof code === "function") {
+			ctor = code;
+			code = undefined;
+		} else if (code !== undefined) {
+			validateString(code, "code");
+		}
+		if (typeof warning === "string") {
+			warning = createWarningObject(warning, type, code, ctor, detail);
+		} else if (!(warning instanceof Error)) {
+			throw invalidArgType("warning", ["Error", "string"], warning);
+		}
+		const options: Dynamic = process;
+		if (warning.name === "DeprecationWarning") {
+			if (options.noDeprecation) return;
+			if (options.throwDeprecation) {
+				// Thrown a tick later, so that the warnings before it are printed first.
+				process.nextTick(() => {
+					throw warning;
+				});
+				return;
+			}
+		}
+		process.nextTick(() => {
+			process.emit("warning", warning);
 		});
 	}
 

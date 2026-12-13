@@ -133,6 +133,8 @@ opaque! {
     UFormattedRelativeDateTime,
     /// An ICU `UFormattedValue`.
     UFormattedValue,
+    /// An ICU `UIDNA` (a UTS #46 processor).
+    UIDNA,
     /// An ICU `UListFormatter`.
     UListFormatter,
     /// An ICU `ULocaleDisplayNames`.
@@ -908,6 +910,58 @@ pub const UCURR_DEPRECATED: UCurrCurrencyType = 4;
 /// `UCURR_NON_DEPRECATED`.
 pub const UCURR_NON_DEPRECATED: UCurrCurrencyType = 8;
 
+/// `UIDNAInfo`: what `uidna_nameToASCII` found; `size` must be set to the struct's size.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct UIDNAInfo {
+    /// `sizeof(UIDNAInfo)`.
+    pub size: i16,
+    /// Whether transitional and nontransitional processing differ.
+    pub is_transitional_different: UBool,
+    /// Reserved.
+    pub reserved_b3: UBool,
+    /// The `UIDNA_ERROR_*` bits.
+    pub errors: u32,
+    /// Reserved.
+    pub reserved_i2: i32,
+    /// Reserved.
+    pub reserved_i3: i32,
+}
+
+impl UIDNAInfo {
+    /// An info record ready for a call.
+    pub const fn new() -> Self {
+        Self { size: size_of::<Self>() as i16, is_transitional_different: 0, reserved_b3: 0, errors: 0, reserved_i2: 0, reserved_i3: 0 }
+    }
+}
+
+impl Default for UIDNAInfo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `UIDNA_CHECK_BIDI`.
+pub const UIDNA_CHECK_BIDI: u32 = 4;
+/// `UIDNA_CHECK_CONTEXTJ`.
+pub const UIDNA_CHECK_CONTEXTJ: u32 = 8;
+/// `UIDNA_NONTRANSITIONAL_TO_ASCII`.
+pub const UIDNA_NONTRANSITIONAL_TO_ASCII: u32 = 0x10;
+/// `UIDNA_NONTRANSITIONAL_TO_UNICODE`.
+pub const UIDNA_NONTRANSITIONAL_TO_UNICODE: u32 = 0x20;
+/// `UIDNA_ERROR_EMPTY_LABEL`.
+pub const UIDNA_ERROR_EMPTY_LABEL: u32 = 1;
+/// `UIDNA_ERROR_LABEL_TOO_LONG`.
+pub const UIDNA_ERROR_LABEL_TOO_LONG: u32 = 2;
+/// `UIDNA_ERROR_DOMAIN_NAME_TOO_LONG`.
+pub const UIDNA_ERROR_DOMAIN_NAME_TOO_LONG: u32 = 4;
+/// `UIDNA_ERROR_LEADING_HYPHEN`.
+pub const UIDNA_ERROR_LEADING_HYPHEN: u32 = 8;
+/// `UIDNA_ERROR_TRAILING_HYPHEN`.
+pub const UIDNA_ERROR_TRAILING_HYPHEN: u32 = 0x10;
+/// `UIDNA_ERROR_HYPHEN_3_4`.
+pub const UIDNA_ERROR_HYPHEN_3_4: u32 = 0x20;
+
 /// `UBRK_DONE`: no further boundary.
 pub const UBRK_DONE: i32 = -1;
 /// The largest locale ID ICU produces, including the terminator.
@@ -1016,6 +1070,9 @@ unsafe extern "C" {
     pub fn ucfpos_reset(ucfpos: *mut UConstrainedFieldPosition, ec: *mut UErrorCode);
     pub fn ufmtval_getString(ufmtval: *const UFormattedValue, p_length: *mut i32, ec: *mut UErrorCode) -> *const u16;
     pub fn ufmtval_nextPosition(ufmtval: *const UFormattedValue, ucfpos: *mut UConstrainedFieldPosition, ec: *mut UErrorCode) -> UBool;
+    // UTS #46 domain names (the URL Standard's hosts). (`unicode/uidna.h`)
+    pub fn uidna_nameToASCII(idna: *const UIDNA, name: *const u16, length: i32, dest: *mut u16, capacity: i32, info: *mut UIDNAInfo, error_code: *mut UErrorCode) -> i32;
+    pub fn uidna_openUTS46(options: u32, error_code: *mut UErrorCode) -> *mut UIDNA;
     // Locale display names. (`unicode/uldnames.h`)
     pub fn uldn_close(ldn: *mut ULocaleDisplayNames);
     pub fn uldn_keyValueDisplayName(ldn: *const ULocaleDisplayNames, key: *const c_char, value: *const c_char, result: *mut u16, max_result_size: i32, p_error_code: *mut UErrorCode) -> i32;

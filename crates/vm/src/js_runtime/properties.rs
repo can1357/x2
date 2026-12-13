@@ -937,6 +937,7 @@ pub fn frame_getter(getter: Value) -> Option<Gc<crate::function::Function>> {
     if !code.has_flags(CodeFlags::JS)
         || code.has_flags(CodeFlags::VARARGS)
         || code.has_flags(CodeFlags::JS_ARGUMENTS)
+        || code.has_flags(CodeFlags::JS_ARGC)
         || code.has_flags(CodeFlags::JS_NEW_TARGET)
         || code.is_resumable()
     {

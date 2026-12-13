@@ -1,0 +1,234 @@
+"http://user:pass@host.com:8080/p/a/t/h?query=string#hash" [] protocol="http:" slashes=true auth="user:pass" host="host.com:8080" port="8080" hostname="host.com" hash="#hash" search="?query=string" query="query=string" pathname="/p/a/t/h" path="/p/a/t/h?query=string" href="http://user:pass@host.com:8080/p/a/t/h?query=string#hash"
+"http://user:pass@host.com:8080/p/a/t/h?query=string#hash" [true] protocol="http:" slashes=true auth="user:pass" host="host.com:8080" port="8080" hostname="host.com" hash="#hash" search="?query=string" query={"query":"string"} pathname="/p/a/t/h" path="/p/a/t/h?query=string" href="http://user:pass@host.com:8080/p/a/t/h?query=string#hash"
+"http://user:pass@host.com:8080/p/a/t/h?query=string#hash" [false,true] protocol="http:" slashes=true auth="user:pass" host="host.com:8080" port="8080" hostname="host.com" hash="#hash" search="?query=string" query="query=string" pathname="/p/a/t/h" path="/p/a/t/h?query=string" href="http://user:pass@host.com:8080/p/a/t/h?query=string#hash"
+"  HTTP://EXAMPLE.com/A\\B?c\\d#e\\f  " [] protocol="http:" slashes=true auth=null host="example.com" port=null hostname="example.com" hash="#e%5Cf" search="?c%5Cd" query="c%5Cd" pathname="/A/B" path="/A/B?c%5Cd" href="http://example.com/A/B?c%5Cd#e%5Cf"
+"  HTTP://EXAMPLE.com/A\\B?c\\d#e\\f  " [true] protocol="http:" slashes=true auth=null host="example.com" port=null hostname="example.com" hash="#e%5Cf" search="?c%5Cd" query={"c\\d":""} pathname="/A/B" path="/A/B?c%5Cd" href="http://example.com/A/B?c%5Cd#e%5Cf"
+"  HTTP://EXAMPLE.com/A\\B?c\\d#e\\f  " [false,true] protocol="http:" slashes=true auth=null host="example.com" port=null hostname="example.com" hash="#e%5Cf" search="?c%5Cd" query="c%5Cd" pathname="/A/B" path="/A/B?c%5Cd" href="http://example.com/A/B?c%5Cd#e%5Cf"
+"//host/path" [] protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search=null query=null pathname="//host/path" path="//host/path" href="//host/path"
+"//host/path" [true] protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search=null query={} pathname="//host/path" path="//host/path" href="//host/path"
+"//host/path" [false,true] protocol=null slashes=true auth=null host="host" port=null hostname="host" hash=null search=null query=null pathname="/path" path="/path" href="//host/path"
+"/just/a/path?x=1" [] protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search="?x=1" query="x=1" pathname="/just/a/path" path="/just/a/path?x=1" href="/just/a/path?x=1"
+"/just/a/path?x=1" [true] protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search="?x=1" query={"x":"1"} pathname="/just/a/path" path="/just/a/path?x=1" href="/just/a/path?x=1"
+"/just/a/path?x=1" [false,true] protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search="?x=1" query="x=1" pathname="/just/a/path" path="/just/a/path?x=1" href="/just/a/path?x=1"
+"/just a path" [] protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search=null query=null pathname="/just%20a%20path" path="/just%20a%20path" href="/just%20a%20path"
+"/just a path" [true] protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search=null query={} pathname="/just%20a%20path" path="/just%20a%20path" href="/just%20a%20path"
+"/just a path" [false,true] protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search=null query=null pathname="/just%20a%20path" path="/just%20a%20path" href="/just%20a%20path"
+"///triple" [] protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search=null query=null pathname="///triple" path="///triple" href="///triple"
+"///triple" [true] protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search=null query={} pathname="///triple" path="///triple" href="///triple"
+"///triple" [false,true] protocol=null slashes=true auth=null host="" port=null hostname="" hash=null search=null query=null pathname="/triple" path="/triple" href="///triple"
+"?only=query" [] protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search="?only=query" query="only=query" pathname=null path="?only=query" href="?only=query"
+"?only=query" [true] protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search="?only=query" query={"only":"query"} pathname=null path="?only=query" href="?only=query"
+"?only=query" [false,true] protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search="?only=query" query="only=query" pathname=null path="?only=query" href="?only=query"
+"#only-hash" [] protocol=null slashes=null auth=null host=null port=null hostname=null hash="#only-hash" search=null query=null pathname=null path=null href="#only-hash"
+"#only-hash" [true] protocol=null slashes=null auth=null host=null port=null hostname=null hash="#only-hash" search=null query={} pathname=null path=null href="#only-hash"
+"#only-hash" [false,true] protocol=null slashes=null auth=null host=null port=null hostname=null hash="#only-hash" search=null query=null pathname=null path=null href="#only-hash"
+"mailto:someone@example.com" [] protocol="mailto:" slashes=null auth="someone" host="example.com" port=null hostname="example.com" hash=null search=null query=null pathname=null path=null href="mailto:someone@example.com"
+"mailto:someone@example.com" [true] protocol="mailto:" slashes=null auth="someone" host="example.com" port=null hostname="example.com" hash=null search=null query={} pathname=null path=null href="mailto:someone@example.com"
+"mailto:someone@example.com" [false,true] protocol="mailto:" slashes=null auth="someone" host="example.com" port=null hostname="example.com" hash=null search=null query=null pathname=null path=null href="mailto:someone@example.com"
+"javascript:alert(1)" [] protocol="javascript:" slashes=null auth=null host=null port=null hostname=null hash=null search=null query=null pathname="alert(1)" path="alert(1)" href="javascript:alert(1)"
+"javascript:alert(1)" [true] protocol="javascript:" slashes=null auth=null host=null port=null hostname=null hash=null search=null query={} pathname="alert(1)" path="alert(1)" href="javascript:alert(1)"
+"javascript:alert(1)" [false,true] protocol="javascript:" slashes=null auth=null host=null port=null hostname=null hash=null search=null query=null pathname="alert(1)" path="alert(1)" href="javascript:alert(1)"
+"file:///etc/passwd" [] protocol="file:" slashes=true auth=null host="" port=null hostname="" hash=null search=null query=null pathname="/etc/passwd" path="/etc/passwd" href="file:///etc/passwd"
+"file:///etc/passwd" [true] protocol="file:" slashes=true auth=null host="" port=null hostname="" hash=null search=null query={} pathname="/etc/passwd" path="/etc/passwd" href="file:///etc/passwd"
+"file:///etc/passwd" [false,true] protocol="file:" slashes=true auth=null host="" port=null hostname="" hash=null search=null query=null pathname="/etc/passwd" path="/etc/passwd" href="file:///etc/passwd"
+"file:etc/passwd" [] protocol="file:" slashes=null auth=null host=null port=null hostname=null hash=null search=null query=null pathname="etc/passwd" path="etc/passwd" href="file://etc/passwd"
+"file:etc/passwd" [true] protocol="file:" slashes=null auth=null host=null port=null hostname=null hash=null search=null query={} pathname="etc/passwd" path="etc/passwd" href="file://etc/passwd"
+"file:etc/passwd" [false,true] protocol="file:" slashes=null auth=null host=null port=null hostname=null hash=null search=null query=null pathname="etc/passwd" path="etc/passwd" href="file://etc/passwd"
+"http://[::1]:3000/x" [] protocol="http:" slashes=true auth=null host="[::1]:3000" port="3000" hostname="::1" hash=null search=null query=null pathname="/x" path="/x" href="http://[::1]:3000/x"
+"http://[::1]:3000/x" [true] protocol="http:" slashes=true auth=null host="[::1]:3000" port="3000" hostname="::1" hash=null search=null query={} pathname="/x" path="/x" href="http://[::1]:3000/x"
+"http://[::1]:3000/x" [false,true] protocol="http:" slashes=true auth=null host="[::1]:3000" port="3000" hostname="::1" hash=null search=null query=null pathname="/x" path="/x" href="http://[::1]:3000/x"
+"http://[fe80::1%25en0]/" [] throws TypeError ERR_INVALID_ARG_VALUE The argument 'url' http://[fe80::1%25en0]/. Received 'Invalid port in url'
+"http://[fe80::1%25en0]/" [true] throws TypeError ERR_INVALID_ARG_VALUE The argument 'url' http://[fe80::1%25en0]/. Received 'Invalid port in url'
+"http://[fe80::1%25en0]/" [false,true] throws TypeError ERR_INVALID_ARG_VALUE The argument 'url' http://[fe80::1%25en0]/. Received 'Invalid port in url'
+"http://münchen.de/ä?ö=ü#ß" [] protocol="http:" slashes=true auth=null host="xn--mnchen-3ya.de" port=null hostname="xn--mnchen-3ya.de" hash="#ß" search="?ö=ü" query="ö=ü" pathname="/ä" path="/ä?ö=ü" href="http://xn--mnchen-3ya.de/ä?ö=ü#ß"
+"http://münchen.de/ä?ö=ü#ß" [true] protocol="http:" slashes=true auth=null host="xn--mnchen-3ya.de" port=null hostname="xn--mnchen-3ya.de" hash="#ß" search="?ö=ü" query={"ö":"ü"} pathname="/ä" path="/ä?ö=ü" href="http://xn--mnchen-3ya.de/ä?ö=ü#ß"
+"http://münchen.de/ä?ö=ü#ß" [false,true] protocol="http:" slashes=true auth=null host="xn--mnchen-3ya.de" port=null hostname="xn--mnchen-3ya.de" hash="#ß" search="?ö=ü" query="ö=ü" pathname="/ä" path="/ä?ö=ü" href="http://xn--mnchen-3ya.de/ä?ö=ü#ß"
+"http://a b.com/" [] protocol="http:" slashes=true auth=null host="a" port=null hostname="a" hash=null search=null query=null pathname="%20b.com/" path="%20b.com/" href="http://a/%20b.com/"
+"http://a b.com/" [true] protocol="http:" slashes=true auth=null host="a" port=null hostname="a" hash=null search=null query={} pathname="%20b.com/" path="%20b.com/" href="http://a/%20b.com/"
+"http://a b.com/" [false,true] protocol="http:" slashes=true auth=null host="a" port=null hostname="a" hash=null search=null query=null pathname="%20b.com/" path="%20b.com/" href="http://a/%20b.com/"
+"http://exa\tmple.com/" [] protocol="http:" slashes=true auth=null host="example.com" port=null hostname="example.com" hash=null search=null query=null pathname="/" path="/" href="http://example.com/"
+"http://exa\tmple.com/" [true] protocol="http:" slashes=true auth=null host="example.com" port=null hostname="example.com" hash=null search=null query={} pathname="/" path="/" href="http://example.com/"
+"http://exa\tmple.com/" [false,true] protocol="http:" slashes=true auth=null host="example.com" port=null hostname="example.com" hash=null search=null query=null pathname="/" path="/" href="http://example.com/"
+"http://x.com/<>\"'`{}|\\^" [] protocol="http:" slashes=true auth=null host="x.com" port=null hostname="x.com" hash=null search=null query=null pathname="/%3C%3E%22%27%60%7B%7D%7C/%5E" path="/%3C%3E%22%27%60%7B%7D%7C/%5E" href="http://x.com/%3C%3E%22%27%60%7B%7D%7C/%5E"
+"http://x.com/<>\"'`{}|\\^" [true] protocol="http:" slashes=true auth=null host="x.com" port=null hostname="x.com" hash=null search=null query={} pathname="/%3C%3E%22%27%60%7B%7D%7C/%5E" path="/%3C%3E%22%27%60%7B%7D%7C/%5E" href="http://x.com/%3C%3E%22%27%60%7B%7D%7C/%5E"
+"http://x.com/<>\"'`{}|\\^" [false,true] protocol="http:" slashes=true auth=null host="x.com" port=null hostname="x.com" hash=null search=null query=null pathname="/%3C%3E%22%27%60%7B%7D%7C/%5E" path="/%3C%3E%22%27%60%7B%7D%7C/%5E" href="http://x.com/%3C%3E%22%27%60%7B%7D%7C/%5E"
+"http://user@/path" [] protocol="http:" slashes=true auth="user" host="" port=null hostname="" hash=null search=null query=null pathname="/path" path="/path" href="http:///path"
+"http://user@/path" [true] protocol="http:" slashes=true auth="user" host="" port=null hostname="" hash=null search=null query={} pathname="/path" path="/path" href="http:///path"
+"http://user@/path" [false,true] protocol="http:" slashes=true auth="user" host="" port=null hostname="" hash=null search=null query=null pathname="/path" path="/path" href="http:///path"
+"http://@host/" [] protocol="http:" slashes=true auth="" host="host" port=null hostname="host" hash=null search=null query=null pathname="/" path="/" href="http://host/"
+"http://@host/" [true] protocol="http:" slashes=true auth="" host="host" port=null hostname="host" hash=null search=null query={} pathname="/" path="/" href="http://host/"
+"http://@host/" [false,true] protocol="http:" slashes=true auth="" host="host" port=null hostname="host" hash=null search=null query=null pathname="/" path="/" href="http://host/"
+"http://a.com:/x" [] protocol="http:" slashes=true auth=null host="a.com" port=null hostname="a.com" hash=null search=null query=null pathname="/x" path="/x" href="http://a.com/x"
+"http://a.com:/x" [true] protocol="http:" slashes=true auth=null host="a.com" port=null hostname="a.com" hash=null search=null query={} pathname="/x" path="/x" href="http://a.com/x"
+"http://a.com:/x" [false,true] protocol="http:" slashes=true auth=null host="a.com" port=null hostname="a.com" hash=null search=null query=null pathname="/x" path="/x" href="http://a.com/x"
+"http://a.com:abc/x" [] throws TypeError ERR_INVALID_ARG_VALUE The argument 'url' http://a.com:abc/x. Received 'Invalid port in url'
+"http://a.com:abc/x" [true] throws TypeError ERR_INVALID_ARG_VALUE The argument 'url' http://a.com:abc/x. Received 'Invalid port in url'
+"http://a.com:abc/x" [false,true] throws TypeError ERR_INVALID_ARG_VALUE The argument 'url' http://a.com:abc/x. Received 'Invalid port in url'
+"foo://bar.com/baz" [] protocol="foo:" slashes=true auth=null host="bar.com" port=null hostname="bar.com" hash=null search=null query=null pathname="/baz" path="/baz" href="foo://bar.com/baz"
+"foo://bar.com/baz" [true] protocol="foo:" slashes=true auth=null host="bar.com" port=null hostname="bar.com" hash=null search=null query={} pathname="/baz" path="/baz" href="foo://bar.com/baz"
+"foo://bar.com/baz" [false,true] protocol="foo:" slashes=true auth=null host="bar.com" port=null hostname="bar.com" hash=null search=null query=null pathname="/baz" path="/baz" href="foo://bar.com/baz"
+"HTTPS://Foo.COM" [] protocol="https:" slashes=true auth=null host="foo.com" port=null hostname="foo.com" hash=null search=null query=null pathname="/" path="/" href="https://foo.com/"
+"HTTPS://Foo.COM" [true] protocol="https:" slashes=true auth=null host="foo.com" port=null hostname="foo.com" hash=null search=null query={} pathname="/" path="/" href="https://foo.com/"
+"HTTPS://Foo.COM" [false,true] protocol="https:" slashes=true auth=null host="foo.com" port=null hostname="foo.com" hash=null search=null query=null pathname="/" path="/" href="https://foo.com/"
+"http://a.com?x" [] protocol="http:" slashes=true auth=null host="a.com" port=null hostname="a.com" hash=null search="?x" query="x" pathname="/" path="/?x" href="http://a.com/?x"
+"http://a.com?x" [true] protocol="http:" slashes=true auth=null host="a.com" port=null hostname="a.com" hash=null search="?x" query={"x":""} pathname="/" path="/?x" href="http://a.com/?x"
+"http://a.com?x" [false,true] protocol="http:" slashes=true auth=null host="a.com" port=null hostname="a.com" hash=null search="?x" query="x" pathname="/" path="/?x" href="http://a.com/?x"
+"http://a.com#y" [] protocol="http:" slashes=true auth=null host="a.com" port=null hostname="a.com" hash="#y" search=null query=null pathname="/" path="/" href="http://a.com/#y"
+"http://a.com#y" [true] protocol="http:" slashes=true auth=null host="a.com" port=null hostname="a.com" hash="#y" search=null query={} pathname="/" path="/" href="http://a.com/#y"
+"http://a.com#y" [false,true] protocol="http:" slashes=true auth=null host="a.com" port=null hostname="a.com" hash="#y" search=null query=null pathname="/" path="/" href="http://a.com/#y"
+"http://xn--mnchen-3ya.de" [] protocol="http:" slashes=true auth=null host="xn--mnchen-3ya.de" port=null hostname="xn--mnchen-3ya.de" hash=null search=null query=null pathname="/" path="/" href="http://xn--mnchen-3ya.de/"
+"http://xn--mnchen-3ya.de" [true] protocol="http:" slashes=true auth=null host="xn--mnchen-3ya.de" port=null hostname="xn--mnchen-3ya.de" hash=null search=null query={} pathname="/" path="/" href="http://xn--mnchen-3ya.de/"
+"http://xn--mnchen-3ya.de" [false,true] protocol="http:" slashes=true auth=null host="xn--mnchen-3ya.de" port=null hostname="xn--mnchen-3ya.de" hash=null search=null query=null pathname="/" path="/" href="http://xn--mnchen-3ya.de/"
+"http://x.com/aaaaaaaaaa" [] protocol="http:" slashes=true auth=null host="x.com" port=null hostname="x.com" hash=null search=null query=null pathname="/aaaaaaaaaa" path="/aaaaaaaaaa" href="http://x.com/aaaaaaaaaa"
+"http://x.com/aaaaaaaaaa" [true] protocol="http:" slashes=true auth=null host="x.com" port=null hostname="x.com" hash=null search=null query={} pathname="/aaaaaaaaaa" path="/aaaaaaaaaa" href="http://x.com/aaaaaaaaaa"
+"http://x.com/aaaaaaaaaa" [false,true] protocol="http:" slashes=true auth=null host="x.com" port=null hostname="x.com" hash=null search=null query=null pathname="/aaaaaaaaaa" path="/aaaaaaaaaa" href="http://x.com/aaaaaaaaaa"
+"http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com/" [] protocol="http:" slashes=true auth=null host="" port=null hostname="" hash=null search=null query=null pathname="/" path="/" href="http:///"
+"http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com/" [true] protocol="http:" slashes=true auth=null host="" port=null hostname="" hash=null search=null query={} pathname="/" path="/" href="http:///"
+"http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com/" [false,true] protocol="http:" slashes=true auth=null host="" port=null hostname="" hash=null search=null query=null pathname="/" path="/" href="http:///"
+"git+ssh://git@github.com:user/repo.git" [] throws TypeError ERR_INVALID_ARG_VALUE The argument 'url' git+ssh://git@github.com:user/repo.git. Received 'Invalid port in url'
+"git+ssh://git@github.com:user/repo.git" [true] throws TypeError ERR_INVALID_ARG_VALUE The argument 'url' git+ssh://git@github.com:user/repo.git. Received 'Invalid port in url'
+"git+ssh://git@github.com:user/repo.git" [false,true] throws TypeError ERR_INVALID_ARG_VALUE The argument 'url' git+ssh://git@github.com:user/repo.git. Received 'Invalid port in url'
+"http://a.com/%zz%41" [] protocol="http:" slashes=true auth=null host="a.com" port=null hostname="a.com" hash=null search=null query=null pathname="/%zz%41" path="/%zz%41" href="http://a.com/%zz%41"
+"http://a.com/%zz%41" [true] protocol="http:" slashes=true auth=null host="a.com" port=null hostname="a.com" hash=null search=null query={} pathname="/%zz%41" path="/%zz%41" href="http://a.com/%zz%41"
+"http://a.com/%zz%41" [false,true] protocol="http:" slashes=true auth=null host="a.com" port=null hostname="a.com" hash=null search=null query=null pathname="/%zz%41" path="/%zz%41" href="http://a.com/%zz%41"
+"" [] protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search=null query=null pathname=null path=null href=""
+"" [true] protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search=null query={} pathname=null path=null href=""
+"" [false,true] protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search=null query=null pathname=null path=null href=""
+parse 1 throws ERR_INVALID_ARG_TYPE
+parse null throws ERR_INVALID_ARG_TYPE
+parse undefined throws ERR_INVALID_ARG_TYPE
+parse [object Object] throws ERR_INVALID_ARG_TYPE
+"http://a:b:c/" throws ERR_INVALID_ARG_VALUE The argument 'url' http://a:b:c/. Received 'Invalid port in url'
+"http://[::1" throws ERR_INVALID_ARG_VALUE The argument 'url' http://[::1. Received 'Invalid port in url'
+{"protocol":"http","host":"a.com","pathname":"/x","query":{"a":1,"b":["x","y z"]}} http://a.com/x?a=1&b=x&b=y%20z
+{"protocol":"https:","hostname":"::1","port":8080,"pathname":"p","search":"s#t","hash":"h"} https://[::1]:8080/p?s%23t#h
+{"protocol":"file","pathname":"/etc/hosts"} file:///etc/hosts
+{"protocol":"mailto","auth":"a:b c","host":"x.com"} mailto:a:b%20c@x.com
+{"slashes":true,"hostname":"h","pathname":"a?b#c"} //h/a%3Fb%23c
+{"protocol":"foo","host":"bar","pathname":"baz"} foo:barbaz
+{} 
+http://a.com/x%20y http://a@b.com:1/c?d#e
+format 5 throws ERR_INVALID_ARG_TYPE
+"http://a.com/b/c/d;p?q" "g" http://a.com/b/c/g
+"http://a.com/b/c/d;p?q" "./g" http://a.com/b/c/g
+"http://a.com/b/c/d;p?q" "g/" http://a.com/b/c/g/
+"http://a.com/b/c/d;p?q" "/g" http://a.com/g
+"http://a.com/b/c/d;p?q" "//g" http://g/
+"http://a.com/b/c/d;p?q" "?y" http://a.com/b/c/d;p?y
+"http://a.com/b/c/d;p?q" "g?y" http://a.com/b/c/g?y
+"http://a.com/b/c/d;p?q" "#s" http://a.com/b/c/d;p?q#s
+"http://a.com/b/c/d;p?q" "../g" http://a.com/b/g
+"http://a.com/b/c/d;p?q" "../../../g" http://a.com/g
+"http://a.com/b/c/d;p?q" "." http://a.com/b/c/
+"http://a.com/b/c/d;p?q" ".." http://a.com/b/
+"http://a.com/b/c/d;p?q" "" http://a.com/b/c/d;p?q
+"http://a.com/b/c/d;p?q" "http:g" http://a.com/b/c/g
+"http://a.com/b/c/d;p?q" "https://other/x" https://other/x
+"http://a.com/b/c/d;p?q" "mailto:x@y" mailto:x@y
+"http://a.com/b/c/d;p?q" "g;x?y#s" http://a.com/b/c/g;x?y#s
+"http://a/b/c/" "g" http://a/b/c/g
+"http://a/b/c/" "./g" http://a/b/c/g
+"http://a/b/c/" "g/" http://a/b/c/g/
+"http://a/b/c/" "/g" http://a/g
+"http://a/b/c/" "//g" http://g/
+"http://a/b/c/" "?y" http://a/b/c/?y
+"http://a/b/c/" "g?y" http://a/b/c/g?y
+"http://a/b/c/" "#s" http://a/b/c/#s
+"http://a/b/c/" "../g" http://a/b/g
+"http://a/b/c/" "../../../g" http://a/g
+"http://a/b/c/" "." http://a/b/c/
+"http://a/b/c/" ".." http://a/b/
+"http://a/b/c/" "" http://a/b/c/
+"http://a/b/c/" "http:g" http://a/b/c/g
+"http://a/b/c/" "https://other/x" https://other/x
+"http://a/b/c/" "mailto:x@y" mailto:x@y
+"http://a/b/c/" "g;x?y#s" http://a/b/c/g;x?y#s
+"mailto:a@b.com" "g" mailto:a@g
+"mailto:a@b.com" "./g" mailto:a@g
+"mailto:a@b.com" "g/" mailto:a@g/
+"mailto:a@b.com" "/g" mailto:/g
+"mailto:a@b.com" "//g" mailto://g
+"mailto:a@b.com" "?y" mailto:a@b.com?y
+"mailto:a@b.com" "g?y" mailto:a@g?y
+"mailto:a@b.com" "#s" mailto:a@b.com#s
+"mailto:a@b.com" "../g" mailto:a@g
+"mailto:a@b.com" "../../../g" mailto:a@g
+"mailto:a@b.com" "." mailto:
+"mailto:a@b.com" ".." mailto:
+"mailto:a@b.com" "" mailto:a@b.com
+"mailto:a@b.com" "http:g" http://g/
+"mailto:a@b.com" "https://other/x" https://other/x
+"mailto:a@b.com" "mailto:x@y" mailto:x@y
+"mailto:a@b.com" "g;x?y#s" mailto:a@g;x?y#s
+"file:///a/b" "g" file:///a/g
+"file:///a/b" "./g" file:///a/g
+"file:///a/b" "g/" file:///a/g/
+"file:///a/b" "/g" file:///g
+"file:///a/b" "//g" file://g/
+"file:///a/b" "?y" file:///a/b?y
+"file:///a/b" "g?y" file:///a/g?y
+"file:///a/b" "#s" file:///a/b#s
+"file:///a/b" "../g" file:///g
+"file:///a/b" "../../../g" file:///g
+"file:///a/b" "." file:///a/
+"file:///a/b" ".." file:///
+"file:///a/b" "" file:///a/b
+"file:///a/b" "http:g" http://g/
+"file:///a/b" "https://other/x" https://other/x
+"file:///a/b" "mailto:x@y" mailto:x@y
+"file:///a/b" "g;x?y#s" file:///a/g;x?y#s
+"http://user@host/a" "g" http://user@host/g
+"http://user@host/a" "./g" http://user@host/g
+"http://user@host/a" "g/" http://user@host/g/
+"http://user@host/a" "/g" http://user@host/g
+"http://user@host/a" "//g" http://g/
+"http://user@host/a" "?y" http://user@host/a?y
+"http://user@host/a" "g?y" http://user@host/g?y
+"http://user@host/a" "#s" http://user@host/a#s
+"http://user@host/a" "../g" http://user@host/g
+"http://user@host/a" "../../../g" http://user@host/g
+"http://user@host/a" "." http://user@host/
+"http://user@host/a" ".." http://user@host/
+"http://user@host/a" "" http://user@host/a
+"http://user@host/a" "http:g" http://user@host/g
+"http://user@host/a" "https://other/x" https://other/x
+"http://user@host/a" "mailto:x@y" mailto:x@y
+"http://user@host/a" "g;x?y#s" http://user@host/g;x?y#s
+"mailto:local1@domain1" "local2@domain2" mailto:local2@domain2 protocol="mailto:" slashes=null auth="local2" host="domain2" port=null hostname="domain2" hash=null search=null query=null pathname=null path=null href="mailto:local2@domain2"
+"mailto:local1@domain1" "../x@y" mailto:x@y protocol="mailto:" slashes=null auth="x" host="y" port=null hostname="y" hash=null search=null query=null pathname=null path=null href="mailto:x@y"
+"mailto:user@host/a/b" "?q" mailto:user@host/a/b?q protocol="mailto:" slashes=null auth="user" host="host" port=null hostname="host" hash=null search="?q" query="q" pathname="/a/b" path="/a/b?q" href="mailto:user@host/a/b?q"
+"mailto:a@b" "c@d?e" mailto:c@d?e protocol="mailto:" slashes=null auth="c" host="d" port=null hostname="d" hash=null search="?e" query="e" pathname=null path="?e" href="mailto:c@d?e"
+"javascript:alert(1)" "x" javascript:x protocol="javascript:" slashes=null auth=null host="x" port=null hostname="x" hash=null search=null query=null pathname=null path=null href="javascript:x"
+"foo:bar" "../../baz" foo:baz protocol="foo:" slashes=null auth=null host="baz" port=null hostname="baz" hash=null search=null query=null pathname=null path=null href="foo:baz"
+"foo:bar/baz" "." foo:bar/ protocol="foo:" slashes=null auth=null host="bar" port=null hostname="bar" hash=null search=null query=null pathname="/" path="/" href="foo:bar/"
+"foo:a/b/../c" "../.." foo: protocol="foo:" slashes=null auth=null host="" port=null hostname="" hash=null search=null query=null pathname="" path="" href="foo:"
+"news:x/y" "z/" news:x/z/ protocol="news:" slashes=null auth=null host="x" port=null hostname="x" hash=null search=null query=null pathname="/z/" path="/z/" href="news:x/z/"
+"http://a/b/c/d" "https:/x/y" https://x/y protocol="https:" slashes=true auth=null host="x" port=null hostname="x" hash=null search=null query=null pathname="/y" path="/y" href="https://x/y"
+"http://a/b/c/d" "https:" https:/// protocol="https:" slashes=true auth=null host="" port=null hostname="" hash=null search=null query=null pathname="/" path="/" href="https:///"
+"http://a/b/c/d" "ftp:host/p" ftp://host/p protocol="ftp:" slashes=true auth=null host="host" port=null hostname="host" hash=null search=null query=null pathname="/p" path="/p" href="ftp://host/p"
+"http://a/b/c/d" "file:x" file:///x protocol="file:" slashes=true auth=null host="" port=null hostname=null hash=null search=null query=null pathname="x" path="x" href="file:///x"
+"http://a/b/c/d" "javascript:void(0)" javascript:void(0) protocol="javascript:" slashes=null auth=null host=null port=null hostname=null hash=null search=null query=null pathname="void(0)" path="void(0)" href="javascript:void(0)"
+"http://a/b/c/d" "foo:bar" foo:bar protocol="foo:" slashes=null auth=null host="bar" port=null hostname="bar" hash=null search=null query=null pathname=null path=null href="foo:bar"
+"http://u:p@a/b" "//c/d" http://c/d protocol="http:" slashes=true auth=null host="c" port=null hostname="c" hash=null search=null query=null pathname="/d" path="/d" href="http://c/d"
+"http://u:p@a/b" "/x" http://u:p@a/x protocol="http:" slashes=true auth="u:p" host="a" port=null hostname="a" hash=null search=null query=null pathname="/x" path="/x" href="http://u:p@a/x"
+"http://u:p@a/b" "http://a/x" http://u:p@a/x protocol="http:" slashes=true auth="u:p" host="a" port=null hostname="a" hash=null search=null query=null pathname="/x" path="/x" href="http://u:p@a/x"
+"http://a/b/c/d" "../../../../g/.." http://a/ protocol="http:" slashes=true auth=null host="a" port=null hostname="a" hash=null search=null query=null pathname="/" path="/" href="http://a/"
+"http://a/b/c/d" "g/./h/../i/." http://a/b/c/g/i/ protocol="http:" slashes=true auth=null host="a" port=null hostname="a" hash=null search=null query=null pathname="/b/c/g/i/" path="/b/c/g/i/" href="http://a/b/c/g/i/"
+"/a/b/c" "../d" /a/d protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search=null query=null pathname="/a/d" path="/a/d" href="/a/d"
+"a/b/c" "../../../../d" ../../d protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search=null query=null pathname="../../d" path="../../d" href="../../d"
+"a/b" "." a/ protocol=null slashes=null auth=null host=null port=null hostname=null hash=null search=null query=null pathname="a/" path="a/" href="a/"
+"" "x" x protocol=undefined slashes=undefined auth=undefined host=undefined port=undefined hostname=undefined hash=undefined search=undefined query=undefined pathname=undefined path=undefined href=undefined
+"http://a" "?q" http://a/?q protocol="http:" slashes=true auth=null host="a" port=null hostname="a" hash=null search="?q" query="q" pathname="/" path="/?q" href="http://a/?q"
+"http://a/" "#f" http://a/#f protocol="http:" slashes=true auth=null host="a" port=null hostname="a" hash="#f" search=null query=null pathname="/" path="/" href="http://a/#f"
+"//a/b" "c" //a/c protocol=null slashes=true auth=null host="a" port=null hostname="a" hash=null search=null query=null pathname="/c" path="/c" href="//a/c"
+"file:///C:/a/b" "../c" file:///C:/c protocol="file:" slashes=true auth=null host="" port=null hostname="" hash=null search=null query=null pathname="/C:/c" path="/C:/c" href="file:///C:/c"
+"file://host/a" "//other/b" file://other/b protocol="file:" slashes=true auth=null host="other" port=null hostname="other" hash=null search=null query=null pathname="/b" path="/b" href="file://other/b"
+"http://ex.com" "//" http:// protocol="http:" slashes=true auth=null host="" port=null hostname="" hash=null search=null query=null pathname=null path=null href="http://"
+protocol="http:" slashes=true auth=null host="h" port=null hostname="h" hash="#z" search="?y" query="y" pathname="/a/x" path="/a/x?y" href="http://h/a/x?y#z" protocol=null slashes=null auth=null host=null port=null hostname=null hash="#z" search="?y" query="y" pathname="../x" path="../x?y" href="../x?y#z"
+protocol="http:" slashes=null auth=null host="h" port=null hostname="h" hash=null search=null query=null pathname="/a/c" path="/a/c" href="http://h/a/c" kept
+resolveObject on null x
+symbol copied 1
+protocol="http:" slashes=true auth=null host="a.com" port=null hostname="a.com" hash=null search="?e" query="e" pathname="/d" path="/d?e" href="http://a.com/d?e" true
+protocol,slashes,auth,host,port,hostname,hash,search,query,pathname,path,href,parse,format,resolve,resolveObject,parseHost protocol,slashes,auth,host,port,hostname,hash,search,query,pathname,path,href true
+0 constructor,parse,format,resolve,resolveObject,parseHost 3 3 2 2 2
+protocol="http:" slashes=true auth=null host="x.com:81" port="81" hostname="x.com" hash=null search=null query=null pathname="/y" path="/y" href="http://x.com:81/y" http://x.com:81/y

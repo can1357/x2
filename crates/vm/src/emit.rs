@@ -76,6 +76,7 @@ impl Listener {
         let plain = code.has_flags(CodeFlags::JS)
             && !code.is_resumable()
             && !code.has_flags(CodeFlags::JS_ARGUMENTS)
+            && !code.has_flags(CodeFlags::JS_ARGC)
             && !code.has_flags(CodeFlags::VARARGS)
             && !code.has_flags(CodeFlags::VARKEYWORDS)
             && code.kwonly() == 0

@@ -44,6 +44,19 @@ fn next_generation() -> u64 {
     NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Counts the changes x2 made to the process working directory ([`change_process_cwd`]), so
+/// a cached process directory (node's `process.cwd()`) knows when to read it again.
+static PROCESS_CWD_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// How many times x2 has changed the process working directory: a cache of the directory
+/// (`process.cwd()`, `path.resolve`) stays valid while this number does. A child process's
+/// own directory (`spawn`'s `cwd`) and an interpreter's private one do not count; a C
+/// extension calling `chdir` itself is not seen, as Node's cache does not see a native
+/// addon's.
+pub fn process_cwd_changes() -> u64 {
+    PROCESS_CWD_CHANGES.load(Ordering::Acquire)
+}
+
 /// A directory held open to serve as a working directory.
 #[derive(Debug)]
 pub struct Directory(OwnedFd);
@@ -229,6 +242,9 @@ pub fn change_process_cwd(chdir: impl FnOnce() -> c_int) -> c_int {
     {
         let mut process = PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
         let result = chdir();
+        // Counted before the call returns, so no reader that sees its effect can keep
+        // using an older directory.
+        PROCESS_CWD_CHANGES.fetch_add(1, Ordering::AcqRel);
         if result == 0
             && let Some(current) = process.as_mut()
         {
@@ -245,7 +261,11 @@ pub fn change_process_cwd(chdir: impl FnOnce() -> c_int) -> c_int {
         result
     }
     #[cfg(not(target_os = "linux"))]
-    chdir()
+    {
+        let result = chdir();
+        PROCESS_CWD_CHANGES.fetch_add(1, Ordering::AcqRel);
+        result
+    }
 }
 
 /// The calling thread's working directory (`getcwd`).

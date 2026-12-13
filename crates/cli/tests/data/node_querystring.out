@@ -1,0 +1,69 @@
+escape "a b&c=d/é" "a%20b%26c%3Dd%2F%C3%A9"
+escape "~!*()'" "~!*()'"
+escape "😀" "%F0%9F%98%80"
+escape "\ud800" throws URIError ERR_INVALID_URI URI malformed
+escape "a\udc00b" "a%F0%90%81%A2"
+escape "\ud800x" "%F0%90%81%B8"
+escape "1" "1"
+escape "null" "null"
+escape "true" "true"
+escape "o k" "o%20k"
+unescape "a%20b" "a b"
+unescape-spaces "a%20b" "a b"
+unescapeBuffer "a%20b" "612062"
+unescape "a+b" "a+b"
+unescape-spaces "a+b" "a+b"
+unescapeBuffer "a+b" "612062"
+unescape "%E2%82%AC" "€"
+unescape-spaces "%E2%82%AC" "€"
+unescapeBuffer "%E2%82%AC" "e282ac"
+unescape "%E2%82" "�"
+unescape-spaces "%E2%82" "�"
+unescapeBuffer "%E2%82" "e282"
+unescape "%zz" "%zz"
+unescape-spaces "%zz" "%zz"
+unescapeBuffer "%zz" "257a7a"
+unescape "%" "%"
+unescape-spaces "%" "%"
+unescapeBuffer "%" "25"
+unescape "%4" "%4"
+unescape-spaces "%4" "%4"
+unescapeBuffer "%4" "2534"
+unescape "%C3%A9%" "é%"
+unescape-spaces "%C3%A9%" "é%"
+unescapeBuffer "%C3%A9%" "c3a925"
+unescape "%ED%A0%80" "���"
+unescape-spaces "%ED%A0%80" "���"
+unescapeBuffer "%ED%A0%80" "eda080"
+unescape "abc" "abc"
+unescape-spaces "abc" "abc"
+unescapeBuffer "abc" "616263"
+parse ["a=1&b=2&a=3"] [true,[["a",["1","3"]],["b","2"]]]
+parse ["a=1&&b=&=c&d"] [true,[["a","1"],["b",""],["","c"],["d",""]]]
+parse ["a+b=c+d&e%20f=g%2Bh"] [true,[["a b","c d"],["e f","g+h"]]]
+parse ["a=%E2%82%AC&b=%E2%82&c=%zz"] [true,[["a","€"],["b","�"],["c","%zz"]]]
+parse ["a:1;b:2",";",":"] [true,[["a","1"],["b","2"]]]
+parse ["a=>1<>b=>2","<>","=>"] [true,[["a","1"],["b","2"]]]
+parse ["a=1&b=2&c=3",null,null] [true,[["a","1"],["b","2"]]]
+parse ["a=1&b=2&c=3",null,null] [true,[["a","1"],["b","2"],["c","3"]]]
+parse ["a=1&b=2&c=3",null,null] [true,[["a","1"],["b","2"],["c","3"]]]
+parse ["a=%41&b=x+y",null,null] [true,[["A","%41"],["B","X%20Y"]]]
+parse ["a=%41&b=bad",null,null] [true,[["a","%41"],["b","bad"]]]
+parse ["__proto__=1&constructor=2&hasOwnProperty=3"] [true,[["__proto__","1"],["constructor","2"],["hasOwnProperty","3"]]]
+parse ["é=ü&😀=😁"] [true,[["é","ü"],["😀","😁"]]]
+parse [""] [true,[]]
+parse [5] [true,[]]
+parse ["&&&"] [true,[]]
+parse ["a=b=c"] [true,[["a","b=c"]]]
+stringify [] "a=1&b=x%20y&c=1&c=2&c=true&e=&f=&g=&h=1e%2B21&i=0&j=10&k="
+stringify [";",":"] "a%20b:c%26d"
+stringify [] "a=%C3%A9&b=%F0%9F%98%80"
+stringify [null,null,{}] "[a]=[x]"
+stringify ["&&","=="] "a==1&&b==2&&b==3"
+stringify [] ""
+stringify [] ""
+stringify [] "0=1&1=2"
+stringify lone surrogate throws URIError ERR_INVALID_URI URI malformed
+replaced escape "<a>=<b c>"
+replaced unescape {"{a}":"{%41}","{b}":""}
+unescapeBuffer,unescape,escape,stringify,encode,parse,decode 4 4 1 2 2 true true

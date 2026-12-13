@@ -271,7 +271,7 @@ fn eligible_callback(rt: &Rt, callback: Value, this_arg: Value, count: usize, mi
     // interpreted loop bookkeeping, but cannot inline the work.
     code.has_flags(CodeFlags::JS | CodeFlags::OPTIMIZED) && !code.is_resumable()
         && !code.jit_policy().contains(JitPolicy::NO_INLINE)
-        && code.flags() & (CodeFlags::JS_ARGUMENTS | CodeFlags::VARARGS | CodeFlags::VARKEYWORDS).bits() == 0
+        && code.flags() & (CodeFlags::JS_ARGUMENTS | CodeFlags::JS_ARGC | CodeFlags::VARARGS | CodeFlags::VARKEYWORDS).bits() == 0
         && code.kwonly() == 0
         && code.frame_bound_for_callback()
         && (!code.has_flags(CodeFlags::METHOD) || code.has_flags(CodeFlags::JS_THIS))

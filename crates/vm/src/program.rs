@@ -685,8 +685,13 @@ impl BunFlags {
             "--js-keep-dead-locals" => self.js_keep_dead_locals = true,
             "--experimental-stream-iter" => self.experimental_stream_iter = true,
             // Node's flags that gate tests of internals and experiments: accepted, without
-            // effect (x2 has no `internal/*` modules and warns as Node does by default).
-            "--expose-internals" | "--no-warnings" | "--experimental-quic" => {}
+            // effect here (x2 has no `internal/*` modules).
+            "--expose-internals" | "--experimental-quic" => {}
+            // Node's warning switches: `internal:options` reads them from `process.execArgv`
+            // (the value ones in their `--name=value` form).
+            "--no-warnings" | "--no-deprecation" | "--throw-deprecation" | "--trace-deprecation" | "--trace-warnings"
+            | "--pending-deprecation" => {}
+            _ if arg.starts_with("--disable-warning=") || arg.starts_with("--redirect-warnings=") => {}
             _ => return self.profiles.take(arg),
         }
         true
