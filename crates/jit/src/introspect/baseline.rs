@@ -1,9 +1,9 @@
 //! Baseline records and the tiers of the next call or of the running caller.
 
 use abi::{Value, rooted};
-use objects::{Gc, MethodDef, PyResult, Rt};
+use objects::{Gc, PyResult, Rt};
 use vm::VmThread;
-use vm::binding::{Fault, IntoReturn, Language, Object, native};
+use vm::binding::{Export, Fault, IntoReturn, Language, Object, exports, native};
 use vm::code::{self, Code};
 use vm::jit_api::{AnchorKind, patch_anchor, unpatch_anchor};
 
@@ -13,22 +13,13 @@ use crate::trace::Trace;
 
 use super::{busy, code_arg, engine};
 
-/// The Python baseline and tier natives.
-pub(super) const PY: &[MethodDef] = &[
-    baseline::PY,
-    tier::PY,
-    tier_here::PY,
-    compile_baseline::PY,
-    drop_baseline::PY,
-];
-
-/// The JavaScript baseline and tier natives.
-pub(super) const JS: &[MethodDef] = &[
-    baseline::JS,
-    tier::JS,
-    tier_here::JS,
-    compile_baseline::JS,
-    drop_baseline::JS,
+/// Baseline and tier natives exported to both languages.
+pub(super) static EXPORTS: &[Export] = exports![
+    baseline,
+    tier,
+    tier_here,
+    compile_baseline,
+    drop_baseline,
 ];
 
 impl<L: Language> IntoReturn<L> for Inspection {
@@ -100,11 +91,9 @@ impl<L: Language> IntoReturn<L> for ActiveTier {
 ///
 /// If the host's native unwinder cannot reach the generated frame, uses the tier
 /// supported by the guest frame instead of guessing a trace id.
-#[native]
-fn tier_here(rt: &mut Rt) -> Result<ActiveTier, Fault> {
-    let engine = engine(rt)?;
-    // SAFETY: native bodies receive the Rt prefix of their executing VM thread.
-    let vm = unsafe { VmThread::from_rt_ref(rt) };
+#[native(frames)]
+fn tier_here(vm: &mut VmThread) -> Result<ActiveTier, Fault> {
+    let engine = engine(&mut vm.rt)?;
     let Some(caller) = vm.python_frames().next() else {
         return Ok(ActiveTier::Interp);
     };

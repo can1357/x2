@@ -3,8 +3,8 @@
 use std::rc::Rc;
 
 use vm::binding::{
-    Array, Fault, Gc, IntoReturn, JavaScript, Language, MethodDef, Object, PyResult, Python, Rt,
-    Str, Value, class_instance, native,
+    Array, Export, Fault, Gc, IntoReturn, Language, Object, PyResult, Rt, Str, Value, exports,
+    native,
 };
 use vm::code::Code;
 
@@ -48,18 +48,6 @@ impl Trace {
 
     fn current(&self, rt: &mut Rt) -> Result<Rc<EngineTrace>, Fault> {
         self.resolve(engine(rt)?)
-    }
-}
-
-impl IntoReturn<Python> for Trace {
-    fn into_return(self, rt: &mut Rt) -> PyResult<Value> {
-        class_instance(rt, Self::PY, self)
-    }
-}
-
-impl IntoReturn<JavaScript> for Trace {
-    fn into_return(self, rt: &mut Rt) -> PyResult<Value> {
-        class_instance(rt, Self::JS, self)
     }
 }
 
@@ -158,10 +146,12 @@ impl Trace {
         let trace = self.current(rt)?;
         let layout = trace.layout.get().copied().unwrap_or_default();
         Ok(TraceLayout {
+            start: 0,
             entry: trace.entry.addr().saturating_sub(trace.start.addr()),
             loop_start: layout.loop_start,
             stubs: trace.exit_stubs,
             data: layout.data,
+            stride: EXIT_STUB_BYTES,
         })
     }
 
@@ -405,24 +395,15 @@ impl<L: Language> IntoReturn<L> for TraceExits {
     }
 }
 
+#[derive(IntoReturn)]
 struct TraceLayout {
+    start: u32,
     entry: usize,
+    #[native(rename = "loop")]
     loop_start: Option<usize>,
     stubs: usize,
     data: Option<usize>,
-}
-
-impl<L: Language> IntoReturn<L> for TraceLayout {
-    fn into_return(self, rt: &mut Rt) -> PyResult<Value> {
-        let layout = Object::<L>::new(rt)?;
-        layout.set(rt, "start", 0_u32)?;
-        layout.set(rt, "entry", self.entry)?;
-        layout.set(rt, "loop", self.loop_start)?;
-        layout.set(rt, "stubs", self.stubs)?;
-        layout.set(rt, "data", self.data)?;
-        layout.set(rt, "stride", EXIT_STUB_BYTES)?;
-        Ok(layout.value())
-    }
+    stride: usize,
 }
 
 struct ListingNotes(Rc<EngineTrace>);
@@ -527,7 +508,5 @@ fn trace_at(rt: &mut Rt, function: Value, pc: u32) -> Result<Option<Trace>, Faul
         .map(|(generation, trace)| Trace { id: trace.id, generation }))
 }
 
-/// Python trace queries.
-pub(super) const PY: &[MethodDef] = &[traces::PY, trace::PY, traces_of::PY, trace_at::PY];
-/// JavaScript trace queries.
-pub(super) const JS: &[MethodDef] = &[traces::JS, trace::JS, traces_of::JS, trace_at::JS];
+/// Trace queries and handle class exported to both languages.
+pub(super) static EXPORTS: &[Export] = exports![traces, trace, traces_of, trace_at, Trace];

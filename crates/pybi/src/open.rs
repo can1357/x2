@@ -111,7 +111,7 @@ impl Member {
     /// The `MethodDef` of a function member named `name`.
     fn def(&self, ty: &Type, name: &str) -> TokenStream {
         let entry = self.entry(ty, Receiver::FirstArgument);
-        let length = self.params.count();
+        let length = self.params.required();
         let receiver = self.params.this.then(|| quote!(.with_js_receiver()));
         let leaf = self.leaf.as_deref().map(crate::open_py::as_leaf);
         quote!(&::vm::binding::MethodDef::method(#name, #entry).with_js_length(#length) #receiver #leaf)
@@ -162,7 +162,7 @@ pub fn methods(options: Options, mut item: ItemImpl) -> syn::Result<TokenStream>
         || quote!(::core::option::Option::None),
         |constructor| {
             let entry = constructor.entry(&ty, Receiver::Initializer);
-            let length = constructor.params.count();
+            let length = constructor.params.required();
             quote! {
                 ::core::option::Option::Some(
                     &::vm::binding::MethodDef::method("__init__", #entry)
@@ -275,6 +275,10 @@ pub fn methods(options: Options, mut item: ItemImpl) -> syn::Result<TokenStream>
                 );
                 &CLASS
             };
+
+            /// Combined export entry for `exports![...]`.
+            #[allow(dead_code, reason = "callers may use `JS` directly or `exports![...]`")]
+            pub const EXPORT: ::vm::binding::Export = ::vm::binding::Export::Open(Self::JS);
         }
     })
 }

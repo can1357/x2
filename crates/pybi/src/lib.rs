@@ -6,17 +6,19 @@
 
 mod bind;
 mod class;
+mod derive_return;
 mod function;
 mod open;
 mod open_py;
 mod options;
 mod payload;
 mod scalar;
+mod schema;
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as Tokens;
 use quote::quote;
-use syn::{Error, Item, parse_macro_input};
+use syn::{DeriveInput, Error, Item, parse_macro_input};
 
 /// Exposes a Rust item to Python and JavaScript; `vm::binding` has the full contract.
 ///
@@ -39,7 +41,7 @@ pub fn native(options: TokenStream, input: TokenStream) -> TokenStream {
     let options = options.into();
     let expanded = match parse_macro_input!(input as Item) {
         Item::Fn(item) => function::expand(options, &item),
-        Item::Struct(item) => class::payload(options, &item),
+        Item::Struct(item) => class::payload(options, item),
         Item::Impl(item) => class::methods(options, item),
         other => Err(Error::new_spanned(
             other,
@@ -47,6 +49,19 @@ pub fn native(options: TokenStream, input: TokenStream) -> TokenStream {
         )),
     };
     expanded.unwrap_or_else(Error::into_compile_error).into()
+}
+
+/// Derives `vm::binding::IntoReturn<L>` for a plain report struct with named fields,
+/// building a Python `dict` or JavaScript plain object with camelCase keys.
+///
+/// Field attributes: `#[native(rename = "...")]` overrides the key name; `#[native(skip)]`
+/// omits the field.
+#[proc_macro_derive(IntoReturn, attributes(native))]
+pub fn derive_into_return(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    derive_return::expand(&input)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
 }
 
 /// How a guest argument becomes a Rust value.

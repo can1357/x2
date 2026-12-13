@@ -1,9 +1,8 @@
 //! Trace policy, hot counters and explicit retirement.
 
-use vm::binding::{Fault, Gc, MethodDef, Rt, Value, native};
+use vm::binding::{Export, Fault, Gc, Rt, Value, VmThread, exports, native};
 use vm::code::{self, Code, JitPolicy};
 use vm::jit_api::JitEngine;
-use vm::state::VmThread;
 
 use super::{busy, code_arg, engine, function_arg, optional};
 use crate::engine::Engine;
@@ -51,20 +50,20 @@ fn no_inline(rt: &mut Rt, function: Value, args: &[Value]) -> Result<(), Fault> 
 
 /// Trips the entry hot counter on `function`'s next `ENTER`.
 #[native]
-fn trip(rt: &mut Rt, function: Value) -> Result<(), Fault> {
-    engine(rt)?;
-    let code = code_arg(rt, function)?;
-    prepare(rt, code)?;
+fn trip(vm: &mut VmThread, function: Value) -> Result<(), Fault> {
+    engine(&mut vm.rt)?;
+    let code = code_arg(&mut vm.rt, function)?;
+    code::prepare(vm, code)?;
     code.trip_next_entry();
     Ok(())
 }
 
 /// Trips `function`'s loop hot counter on the next back edge to word offset `pc`.
 #[native]
-fn trip_loop(rt: &mut Rt, function: Value, pc: Value) -> Result<(), Fault> {
-    engine(rt)?;
-    let code = code_arg(rt, function)?;
-    prepare(rt, code)?;
+fn trip_loop(vm: &mut VmThread, function: Value, pc: Value) -> Result<(), Fault> {
+    engine(&mut vm.rt)?;
+    let code = code_arg(&mut vm.rt, function)?;
+    code::prepare(vm, code)?;
     let pc = loop_header(&code, pc)?;
     code.add_jit_policy(JitPolicy::MANAGED_LOOP_TRACES);
     // SAFETY: the prepared code owns a hot counter for this loop header; the GIL guards it.
@@ -87,20 +86,14 @@ pub(super) fn loop_header(code: &Code, pc: Value) -> Result<u32, Fault> {
         .ok_or_else(|| Fault::value("pc is not a loop header"))
 }
 
-fn prepare(rt: &mut Rt, code: Gc<Code>) -> Result<(), Fault> {
-    // SAFETY: the native is running with a live VM's runtime, and only `vm` is used here.
-    let vm = unsafe { VmThread::from_rt(rt) };
-    Ok(code::prepare(vm, code)?)
-}
-
 /// Permanently retires the given code's traces and invalidates dependent traces; without an
 /// argument, flushes all traces and unpatches every anchor.
 #[native]
-fn flush(rt: &mut Rt, args: &[Value]) -> Result<(), Fault> {
-    let engine = engine(rt)?;
+fn flush(vm: &mut VmThread, args: &[Value]) -> Result<(), Fault> {
+    let engine = engine(&mut vm.rt)?;
     let target = optional(args, 0)
         .map(|value| {
-            let code = code_arg(rt, value)?;
+            let code = code_arg(&mut vm.rt, value)?;
             let dependency = function_arg(value).map(|f| f.header_ptr().addr().get());
             Ok::<_, Fault>((code, dependency))
         })
@@ -113,15 +106,13 @@ fn flush(rt: &mut Rt, args: &[Value]) -> Result<(), Fault> {
     if target.is_none() && engine.baseline().is_some_and(|tier| !tier.can_flush()) {
         return Err(busy());
     }
-    engine.abort_for_introspection(rt)?;
+    engine.abort_for_introspection(&mut vm.rt)?;
     if let Some((code, dependency)) = target {
         engine.retire_code(code, Abort("flush"), true)?;
         if let Some(object) = dependency {
             engine.invalidate(object, objects::JitDepChange::Changed);
         }
     } else {
-        // SAFETY: the native is running with a live VM's runtime, and only `vm` is used here.
-        let vm = unsafe { VmThread::from_rt(rt) };
         JitEngine::flush(engine, vm);
     }
     Ok(())
@@ -196,5 +187,4 @@ impl Engine {
     }
 }
 
-pub(super) const PY: &[MethodDef] = &[on::PY, off::PY, no_inline::PY, trip::PY, trip_loop::PY, flush::PY];
-pub(super) const JS: &[MethodDef] = &[on::JS, off::JS, no_inline::JS, trip::JS, trip_loop::JS, flush::JS];
+pub(super) static EXPORTS: &[Export] = exports![on, off, no_inline, trip, trip_loop, flush];

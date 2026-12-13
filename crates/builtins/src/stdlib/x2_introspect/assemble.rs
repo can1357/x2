@@ -5,51 +5,28 @@ use compiler::disasm::{listing_line, parse, parse_instruction_at};
 use compiler::{CodeFlags, CodeUnit, VerifyError};
 use objects::dict::{self, Dict};
 use objects::string::Str;
-use objects::{Gc, MethodDef, Name, PyResult, Rt, int};
+use objects::{Gc, Name, Rt, int};
 use vm::VmThread;
-use vm::binding::{Fault, FromArg, IntoReturn, JavaScript, Language, Object, Python, native};
+use vm::binding::{Export, Fault, IntoReturn, Language, exports, native};
 use vm::code::{self, Code};
 use vm::function::{self, Function};
 use vm::js_runtime::{self, CollectionCursor};
 use vm::module::{self, Module};
 use vm::quicken::{DISABLED, SPECIALISED};
 
-/// The Python bytecode introspection definitions.
-pub(super) const PY: &[MethodDef] = &[assemble::PY, patch::PY, function_of::PY, site_state::PY];
-/// The JavaScript bytecode introspection definitions.
-pub(super) const JS: &[MethodDef] = &[assemble::JS, patch::JS, function_of::JS, site_state::JS];
+/// Bytecode introspection definitions exported to both languages.
+pub(super) static EXPORTS: &[Export] = exports![assemble, patch, function_of, site_state];
 
 /// Assemble a `--dump=bc` listing into a new code object.
 #[native]
-fn assemble(rt: &mut Rt, text: Gc<Str>) -> Result<Value, Fault> {
+fn assemble(vm: &mut VmThread, text: Gc<Str>) -> Result<Gc<Code>, Fault> {
     let text = text.to_string();
     let unit = parse(&text).map_err(|error| Fault::value(error.to_string()))?;
     compiler::verify(&unit).map_err(|error| {
         let line = listing_line(&text, &error.qualname, error.pc);
         Fault::value(format!("line {line}: {error}"))
     })?;
-    // SAFETY: the native's runtime is embedded in its running VM.
-    let vm = unsafe { VmThread::from_rt(rt) };
-    let code = code::load_owned(vm, unit)?;
-    Ok(code.value(&vm.rt))
-}
-
-/// The caller's edit container, retaining its language's key and container conventions.
-struct Edits {
-    value: Value,
-    js: bool,
-}
-
-impl FromArg<Python> for Edits {
-    fn from_arg(_: &mut Rt, value: Value) -> PyResult<Self> {
-        Ok(Self { value, js: false })
-    }
-}
-
-impl FromArg<JavaScript> for Edits {
-    fn from_arg(_: &mut Rt, value: Value) -> PyResult<Self> {
-        Ok(Self { value, js: true })
-    }
+    Ok(code::load_owned(vm, unit)?)
 }
 
 struct Edit {
@@ -58,54 +35,52 @@ struct Edit {
     text: String,
 }
 
-impl Edits {
-    fn read(self, rt: &mut Rt) -> Result<Vec<Edit>, Fault> {
-        let mut edits = Vec::new();
-        let mut add = |key, value| -> Result<(), Fault> {
-            let line = edits.len() + 1;
-            let pc = edit_pc(key, self.js).ok_or_else(|| {
-                Fault::value(format!("line {line}: expected a non-negative word offset"))
-            })?;
-            let text = Gc::<Str>::downcast(value).ok_or_else(|| {
-                Fault::type_error(format!("line {line}: expected instruction text at pc {pc}"))
-            })?;
-            edits.push(Edit {
-                pc,
-                line,
-                text: text.to_string(),
-            });
-            Ok(())
-        };
-        if self.js && js_runtime::is_map(rt, self.value) {
-            let mut cursor = CollectionCursor::default();
-            while let Some((key, value)) =
-                js_runtime::next_collection_entry(rt, self.value, &mut cursor)?
-            {
-                add(key, value)?;
-            }
+fn read_edits(rt: &mut Rt, value: Value, js: bool) -> Result<Vec<Edit>, Fault> {
+    let mut edits = Vec::new();
+    let mut add = |key, value| -> Result<(), Fault> {
+        let line = edits.len() + 1;
+        let pc = edit_pc(key, js).ok_or_else(|| {
+            Fault::value(format!("line {line}: expected a non-negative word offset"))
+        })?;
+        let text = Gc::<Str>::downcast(value).ok_or_else(|| {
+            Fault::type_error(format!("line {line}: expected instruction text at pc {pc}"))
+        })?;
+        edits.push(Edit {
+            pc,
+            line,
+            text: text.to_string(),
+        });
+        Ok(())
+    };
+    if js && js_runtime::is_map(rt, value) {
+        let mut cursor = CollectionCursor::default();
+        while let Some((key, value)) =
+            js_runtime::next_collection_entry(rt, value, &mut cursor)?
+        {
+            add(key, value)?;
+        }
+    } else {
+        let storage = if js {
+            js_runtime::exact_js_dict(rt, value)
         } else {
-            let storage = if self.js {
-                js_runtime::exact_js_dict(rt, self.value)
-            } else {
-                Gc::<Dict>::downcast(self.value)
-            }
-            .ok_or_else(|| Fault::type_error(if self.js {
-                "expected a plain object or Map of edits"
-            } else {
-                "expected a dict of edits"
-            }))?;
-            let mut cursor = 0;
-            while let Some((key, value)) = dict::next_item(storage, &mut cursor) {
-                add(key, value)?;
-            }
+            Gc::<Dict>::downcast(value)
         }
-        edits.sort_unstable_by_key(|edit| (edit.pc, edit.line));
-        if let Some(duplicate) = edits.windows(2).find(|pair| pair[0].pc == pair[1].pc) {
-            let Edit { line, pc, .. } = &duplicate[1];
-            return Err(Fault::value(format!("line {line}: duplicate edit at pc {pc}")));
+        .ok_or_else(|| Fault::type_error(if js {
+            "expected a plain object or Map of edits"
+        } else {
+            "expected a dict of edits"
+        }))?;
+        let mut cursor = 0;
+        while let Some((key, value)) = dict::next_item(storage, &mut cursor) {
+            add(key, value)?;
         }
-        Ok(edits)
     }
+    edits.sort_unstable_by_key(|edit| (edit.pc, edit.line));
+    if let Some(duplicate) = edits.windows(2).find(|pair| pair[0].pc == pair[1].pc) {
+        let Edit { line, pc, .. } = &duplicate[1];
+        return Err(Fault::value(format!("line {line}: duplicate edit at pc {pc}")));
+    }
+    Ok(edits)
 }
 
 fn edit_pc(key: Value, js: bool) -> Option<u32> {
@@ -137,12 +112,10 @@ fn replacement_fault(error: VerifyError, edits: &[Edit]) -> Fault {
 /// cold code object and rebinds `__code__` when passed a function.
 /// A malformed edit can miscompile or crash the interpreter even if it passes verification.
 #[native]
-fn patch(rt: &mut Rt, code_or_fn: Value, edits: Edits) -> Result<Value, Fault> {
+fn patch<L: Language>(vm: &mut VmThread, code_or_fn: Value, edits: Value) -> Result<Gc<Code>, Fault> {
     let function = Gc::<Function>::exact(code_or_fn);
     let original = as_code(code_or_fn)?;
-    let edits = edits.read(rt)?;
-    // SAFETY: the native's runtime is embedded in its running VM.
-    let vm = unsafe { VmThread::from_rt(rt) };
+    let edits = read_edits(&mut vm.rt, edits, L::JS)?;
     code::prepare_tree(vm, original)?;
     let mut unit = code::to_unit(vm, original)
         .ok_or_else(|| Fault::value("code has constants that cannot be represented in a unit"))?;
@@ -152,7 +125,7 @@ fn patch(rt: &mut Rt, code_or_fn: Value, edits: Edits) -> Result<Value, Fault> {
     if let Some(function) = function {
         function::set_code(vm, function, code)?;
     }
-    Ok(code.value(&vm.rt))
+    Ok(code)
 }
 
 fn apply(unit: &mut CodeUnit, edits: &[Edit]) -> Result<(), Fault> {
@@ -203,19 +176,19 @@ fn as_code(value: Value) -> Result<Gc<Code>, Fault> {
 }
 
 /// Make a function from code without free variables, using the caller's globals by default.
-#[native]
-fn function_of(rt: &mut Rt, code: Value, args: &[Value]) -> Result<Value, Fault> {
+#[native(frames)]
+fn function_of(vm: &mut VmThread, code: Value, args: &[Value]) -> Result<Gc<Function>, Fault> {
     let code =
         Gc::<Code>::downcast(code).ok_or_else(|| Fault::type_error("expected a code object"))?;
     if args.len() > 1 {
         return Err(Fault::type_error("function_of takes at most two arguments"));
     }
-    code::prepare_rt(rt, code)?;
+    code::prepare_rt(&mut vm.rt, code)?;
     if code.free_count() != 0 {
         return Err(Fault::value("function_of requires code without free variables"));
     }
     // SAFETY: the published frame (including the sentinel) has a function slot.
-    let caller = unsafe { vm::frame::header(rt.thread().base, FUNC_SLOT) };
+    let caller = unsafe { vm::frame::header(vm.rt.thread().base, FUNC_SLOT) };
     let caller = Gc::<Function>::exact(caller);
     let globals = args
         .first()
@@ -226,14 +199,12 @@ fn function_of(rt: &mut Rt, code: Value, args: &[Value]) -> Result<Value, Fault>
     let table = Gc::<Dict>::downcast(globals)
         .ok_or_else(|| Fault::type_error("globals must be a dict or plain object"))?;
     let js = CodeFlags::from_bits_retain(code.flags()).contains(CodeFlags::JS);
-    let key = rt.name(Name::Builtins);
+    let key = vm.rt.name(Name::Builtins);
     let builtins = if js {
         None
     } else {
-        dict::lookup(rt, table, key)?
+        dict::lookup(&mut vm.rt, table, key)?
     };
-    // SAFETY: the native's runtime is embedded in its running VM.
-    let vm = unsafe { VmThread::from_rt(rt) };
     let builtins = if js {
         js_runtime::builtins_dict(vm)?
     } else if let Some(value) = builtins {
@@ -242,10 +213,10 @@ fn function_of(rt: &mut Rt, code: Value, args: &[Value]) -> Result<Value, Fault>
     } else {
         caller.map_or_else(|| vm.builtins(), |caller| caller.builtins())
     };
-    let function = function::new(vm, code, globals, builtins)?;
-    Ok(function.value(&vm.rt))
+    Ok(function::new(vm, code, globals, builtins)?)
 }
 
+#[derive(IntoReturn)]
 struct SiteReport {
     pc: u32,
     kind: &'static str,
@@ -254,20 +225,6 @@ struct SiteReport {
     misses: u32,
     respecs: u32,
     opcode: &'static str,
-}
-
-impl<L: Language> IntoReturn<L> for SiteReport {
-    fn into_return(self, rt: &mut Rt) -> PyResult<Value> {
-        let report = Object::<L>::new(rt)?;
-        report.set(rt, "pc", self.pc)?;
-        report.set(rt, "kind", self.kind)?;
-        report.set(rt, "state", self.state)?;
-        report.set(rt, "warming", self.warming)?;
-        report.set(rt, "misses", self.misses)?;
-        report.set(rt, "respecs", self.respecs)?;
-        report.set(rt, "opcode", self.opcode)?;
-        Ok(report.value())
-    }
 }
 
 /// Return one adaptive-cache record for each site, in increasing word-offset order.

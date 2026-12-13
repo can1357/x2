@@ -1,7 +1,7 @@
 //! Attribute arguments, export selection and guest-facing names.
 
 use proc_macro2::{Span, TokenStream};
-use syn::parse::Parser;
+use syn::parse::{Parse, ParseStream, Parser};
 use syn::{Attribute, Error, Expr, ExprArray, ExprLit, ExprPath, Ident, Lit, LitInt, LitStr, Meta, Path, Token};
 
 use crate::{Language, Policy};
@@ -18,13 +18,13 @@ pub enum Scope {
 impl Scope {
     const fn expected(self) -> &'static str {
         match self {
-            Self::Function => "expected `py`, `js`, `pure`, `coerce` or `validate`",
+            Self::Function => "expected `py`, `js`, `pure`, `reads`, `leaf`, `frames`, `coerce` or `validate`",
             Self::Struct => "expected `module = \"...\"`, `name = \"...\"` or `subclass`",
             Self::Impl => {
                 "expected `py`, `js`, `coerce`, `validate`, or for an open class `open`, `module`, `name`, `fields`, `extends`, `base`, `bases`, `metaclass`, `firstlineno` or `doc`"
             }
             Self::Member => {
-                "expected `py`, `js`, `coerce`, `validate`, or in an open class `alias`, `hidden`, `enumerable`, `class`, `setup`, `signature`, `attr`, `doc`, `same` or `leaf`"
+                "expected `py`, `js`, `coerce`, `validate`, `reads`, `frames`, or in an open class `alias`, `hidden`, `enumerable`, `class`, `setup`, `signature`, `attr`, `doc`, `same` or `leaf`"
             }
         }
     }
@@ -61,6 +61,10 @@ pub struct Options {
     /// `js = "..."`.
     js_name: Option<LitStr>,
     pub pure: bool,
+    /// `reads`: reads state without allocating, raising, writing or calling back.
+    pub reads: bool,
+    /// `frames`: inspects caller frames, so never emits a typed `NativeSig`.
+    pub frames: bool,
     /// `subclass`: guests can subclass the class, whose payload then lives outside the
     /// instance.
     pub subclass: bool,
@@ -134,6 +138,8 @@ impl Options {
             let known = match key.as_str() {
                 "py" | "js" | "validate" | "coerce" => !class,
                 "pure" => scope == Scope::Function,
+                "reads" | "frames" => matches!(scope, Scope::Function | Scope::Member),
+                "leaf" => matches!(scope, Scope::Function | Scope::Member),
                 "subclass" => class,
                 "module" | "name" => class || scope == Scope::Impl,
                 "open" | "fields" | "extends" | "base" | "bases" | "metaclass" | "firstlineno" => {
@@ -143,7 +149,7 @@ impl Options {
                     scope == Scope::Member
                 }
                 "doc" => matches!(scope, Scope::Impl | Scope::Member),
-                "same" | "leaf" => scope == Scope::Member,
+                "same" => scope == Scope::Member,
                 _ => false,
             };
             if !known {
@@ -153,6 +159,8 @@ impl Options {
                 "py" => options.named.0,
                 "js" => options.named.1,
                 "pure" => options.pure,
+                "reads" => options.reads,
+                "frames" => options.frames,
                 "subclass" => options.subclass,
                 "module" => options.module.is_some(),
                 "name" => options.name.is_some(),
@@ -192,6 +200,8 @@ impl Options {
                     (*named, *name) = (true, rename);
                 }
                 "pure" => options.pure = true,
+                "reads" => options.reads = true,
+                "frames" => options.frames = true,
                 "subclass" => options.subclass = true,
                 "module" => options.module = Some(meta.value()?.parse()?),
                 "name" => options.name = Some(meta.value()?.parse()?),
@@ -308,7 +318,7 @@ impl Options {
 }
 
 /// `listener_count` as `listenerCount`. Leading underscores and dunder names are kept.
-fn camel(name: &str) -> String {
+pub(crate) fn camel(name: &str) -> String {
     if name.starts_with("__") && name.ends_with("__") {
         return name.to_owned();
     }
@@ -342,6 +352,81 @@ pub fn doc(attrs: &[Attribute]) -> Option<String> {
     let text = lines.join("\n");
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// One bit-flag accessor inside `#[native(flags(...))]`.
+pub struct FlagSpec {
+    pub doc: Option<String>,
+    pub name: Ident,
+    pub mask: Expr,
+}
+
+impl Parse for FlagSpec {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let attrs = input.call(Attribute::parse_outer)?;
+        let name: Ident = input.parse()?;
+        let _: Token![=] = input.parse()?;
+        let mask: Expr = input.parse()?;
+        Ok(Self {
+            doc: doc(&attrs),
+            name,
+            mask,
+        })
+    }
+}
+
+/// Parsed field-level `#[native(...)]` declaration on a payload struct field (E7).
+#[derive(Default)]
+pub struct FieldOptions {
+    pub get: bool,
+    pub set: bool,
+    pub py_name: Option<LitStr>,
+    pub js_name: Option<LitStr>,
+    pub policy: Option<Policy>,
+    pub flags: Option<Vec<FlagSpec>>,
+}
+
+impl FieldOptions {
+    pub fn parse(tokens: TokenStream) -> syn::Result<Self> {
+        let mut options = Self::default();
+        let parser = |input: ParseStream<'_>| {
+            while !input.is_empty() {
+                let ident: Ident = input.parse()?;
+                match ident.to_string().as_str() {
+                    "get" => options.get = true,
+                    "set" => options.set = true,
+                    "coerce" => options.policy = Some(Policy::Coerce),
+                    "validate" => options.policy = Some(Policy::Validate),
+                    "py" => {
+                        let _: Token![=] = input.parse()?;
+                        options.py_name = Some(input.parse()?);
+                    }
+                    "js" => {
+                        let _: Token![=] = input.parse()?;
+                        options.js_name = Some(input.parse()?);
+                    }
+                    "flags" => {
+                        let content;
+                        syn::parenthesized!(content in input);
+                        let list = content.parse_terminated(FlagSpec::parse, Token![,])?;
+                        options.flags = Some(list.into_iter().collect());
+                    }
+                    _ => {
+                        return Err(Error::new_spanned(
+                            ident,
+                            "expected `get`, `set`, `flags(...)`, `py = \"...\"`, `js = \"...\"`, `coerce` or `validate`",
+                        ));
+                    }
+                }
+                if !input.is_empty() {
+                    let _: Token![,] = input.parse()?;
+                }
+            }
+            Ok(())
+        };
+        parser.parse2(tokens)?;
+        Ok(options)
+    }
 }
 
 #[cfg(test)]

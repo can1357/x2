@@ -46,16 +46,23 @@
 //! That is why methods cannot take `&mut self`. Interior mutability is fine as long as no
 //! `RefCell` borrow or lock is held across a call that can run guest code or collect.
 
-use abi::{ObjKind, Value};
-use objects::native::{self, NativeObject};
+use abi::{ObjKind, Value, rooted};
+use objects::native::{self, Native, NativeObject};
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
     BuiltinType, Exc, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, Raised, Rt, Type,
-    TypeFlags, instance,
+    TypeFlags, descr, dict, instance, intern,
 };
 
+use super::schema::FieldDescriptor;
 use crate::registry::TypeKey;
 use crate::state::VmThread;
+
+/// Byte size of the `Native` object header preceding an inline payload (`align_of::<T>() <= NATIVE_HEADER_ALIGN`).
+pub const NATIVE_HEADER_SIZE: usize = size_of::<Native>();
+
+/// Alignment of the `Native` object header.
+pub const NATIVE_HEADER_ALIGN: usize = align_of::<Native>();
 
 /// The class identity of a payload type.
 ///
@@ -72,6 +79,12 @@ pub trait ClassInfo: NativeObject {
     /// Whether guests can subclass the class: `subclass` on the struct. It selects the
     /// layout that keeps the payload outside the instance.
     const SUBCLASS: bool = false;
+    /// Python field-accessor definitions generated from `#[native(get, set)]` / `#[native(flags(...))]`.
+    const FIELDS_PY: &'static [MethodDef] = &[];
+    /// JavaScript field-accessor definitions generated from `#[native(get, set)]` / `#[native(flags(...))]`.
+    const FIELDS_JS: &'static [MethodDef] = &[];
+    /// Layout descriptors of declared payload fields.
+    const FIELD_LAYOUT: &'static [FieldDescriptor] = &[];
 }
 
 /// The hidden field of a subclassable class's instances that points to the payload object.
@@ -118,6 +131,7 @@ pub struct Class {
     name: &'static str,
     doc: Option<&'static str>,
     methods: &'static [MethodDef],
+    fields: &'static [MethodDef],
     subclass: bool,
     constructor: bool,
     js_properties: bool,
@@ -139,10 +153,62 @@ impl Class {
             name,
             doc,
             methods,
+            fields: &[],
             subclass: false,
             constructor: false,
             js_properties: false,
         }
+    }
+
+    /// Attaches field-accessor definitions declared on the payload struct (`ClassInfo::FIELDS_*`).
+    pub const fn with_fields(mut self, fields: &'static [MethodDef]) -> Self {
+        self.fields = fields;
+        self
+    }
+
+    /// The class's exported name.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// The class's module name.
+    #[must_use]
+    pub const fn module(&self) -> &'static str {
+        self.module
+    }
+
+    /// The class's docstring, if any.
+    #[must_use]
+    pub const fn doc(&self) -> Option<&'static str> {
+        self.doc
+    }
+
+    /// The method table declared on the impl block.
+    #[must_use]
+    pub const fn methods(&self) -> &'static [MethodDef] {
+        self.methods
+    }
+
+    /// The field-accessor table declared on the payload struct.
+    #[must_use]
+    pub const fn fields(&self) -> &'static [MethodDef] {
+        self.fields
+    }
+
+    /// Whether guests may subclass this class.
+    #[must_use]
+    pub const fn is_subclass(&self) -> bool {
+        self.subclass
+    }
+
+    /// Allocates an instance of this class holding `data`, installing the class lazily on
+    /// first use.
+    ///
+    /// # Errors
+    /// Propagates class installation or allocation failures.
+    pub fn alloc<T: ClassInfo>(&'static self, rt: &mut Rt, data: T) -> PyResult<Value> {
+        class_instance(rt, self, data)
     }
 
     /// The same class with the layout `T` asks for ([`ClassInfo::SUBCLASS`]).
@@ -218,6 +284,21 @@ impl Class {
             );
             create(&mut vm.rt, &spec, &[])?
         };
+        if !self.fields.is_empty() {
+            let ty_val = ty.value(&vm.rt);
+            rooted(vm, 1, |vm, roots| {
+                roots.set(0, ty_val);
+                let ns = crate::js_runtime::type_namespace(ty);
+                for def in self.fields {
+                    let key = intern::intern_static(&mut vm.rt, def.name)?;
+                    if dict::lookup(&mut vm.rt, ns, key)?.is_none() {
+                        let value = descr::from_method_def(&mut vm.rt, ty, def)?;
+                        dict::setitem(&mut vm.rt, ns, key, value)?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
         vm.register_type(&self.key, ty);
         Ok(ty.value(&vm.rt))
     }
@@ -234,21 +315,28 @@ impl Class {
     }
 }
 
+#[cold]
+fn install_lazy(rt: &mut Rt, class: &'static Class) -> PyResult<Gc<Type>> {
+    // SAFETY: every native entry receives the `Rt` embedded in its running `VmThread`.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let value = class.install(vm)?;
+    Ok(Gc::<Type>::downcast(value).expect("Class::install returns a Type"))
+}
+
 /// A new instance of `class` holding `data`: the result of a function returning `Self`.
 /// The instance is of the class itself, never of a subclass, whose constructor did not run.
+/// Installs `class` lazily if it has not been installed in this interpreter yet.
 ///
 /// # Errors
-/// Raises `SystemError` if `class` is not installed, and propagates `MemoryError`.
+/// Propagates class installation and `MemoryError`.
 pub fn class_instance<T: ClassInfo>(
     rt: &mut Rt,
     class: &'static Class,
     data: T,
 ) -> PyResult<Value> {
-    let Some(ty) = vm_of(rt).registered_type(&class.key) else {
-        return Err(rt.raise(
-            Exc::SystemError,
-            format_args!("the native class '{}' is not installed", class.name),
-        ));
+    let ty = match vm_of(rt).registered_type(&class.key) {
+        Some(ty) => ty,
+        None => install_lazy(rt, class)?,
     };
     if !T::SUBCLASS {
         return native::alloc(rt, ty, data);

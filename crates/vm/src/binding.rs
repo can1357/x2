@@ -154,31 +154,44 @@
 //! guest code where the language says so, and the body runs once either way.
 
 mod class;
+mod export;
 mod open;
 mod payload;
 pub mod protocol;
 mod returns;
+pub mod schema;
 mod signature;
 
-pub use abi::Value;
+pub use abi::{Thread, Value};
 pub use class::{
-    ALLOCATE, Class, ClassInfo, class_alloc, class_arg, class_init, class_instance, class_payload,
-    class_ref, undeletable,
+    ALLOCATE, Class, ClassInfo, NATIVE_HEADER_ALIGN, NATIVE_HEADER_SIZE, class_alloc, class_arg,
+    class_init, class_instance, class_payload, class_ref, undeletable,
 };
-pub use open::{
-    Base, Member, MemberKind, OpenClass, PyBase, PyMember, PyMemberKind, PyOpenClass, Setup,
-};
-pub use protocol::{Found, Global, Name};
-pub use signature::{Bound, Signature, bind};
+pub use crate::native_arg as impl_arg;
+pub use crate::native_exports as exports;
+pub use crate::native_module;
+pub use crate::state::VmThread;
+pub use export::{Export, Module, collect_schema, install_javascript, install_python};
 pub use gc::Tracer;
 pub use objects::native::NativeObject;
 pub use objects::string::Str;
 pub use objects::{
     Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet, TypedWindow,
 };
+pub use open::{
+    Base, Member, MemberKind, OpenClass, PyBase, PyMember, PyMemberKind, PyOpenClass, Setup,
+};
 pub use payload::{PayloadField, Slot};
-pub use pybi::native;
-pub use returns::{Array, Bytes, Fault, Language, Object};
+pub use protocol::{Found, Global, Name};
+pub use pybi::{IntoReturn, native};
+pub use returns::{Array, Bytes, Fault, Language, Object, camel_str};
+pub use schema::{
+    ClassSchema, FieldDescriptor, FieldKind, FieldWrite, FnSchema, ModuleSchema, ParamSchema,
+    PropSchema, PublicClass, PublicFn, PublicParam, PublicProp, PublicSpec, PublicTypeAlias,
+    ReconcileDiff, ReconcileReport, TargetLang, TypeRef, emit_dts, emit_public_dts,
+    emit_public_pyi, emit_pyi, reconcile,
+};
+pub use signature::{Bound, Signature, bind};
 
 use crate::js_runtime::{
     js_to_int32, js_to_number, js_to_string, js_to_uint32, js_truthy, type_error,
@@ -214,6 +227,117 @@ impl core::ops::Deref for This {
     fn deref(&self) -> &Value {
         &self.0
     }
+}
+
+/// Normalizes an `f64` for JavaScript return values (immediate int when integral and in
+/// range, matching `js_runtime::number_value`).
+#[doc(hidden)]
+#[inline]
+pub fn js_number(value: f64) -> Value {
+    crate::js_runtime::number_value(value)
+}
+
+/// An optional native parameter that treats missing arguments, Python `None`, and JavaScript
+/// `undefined` or `null` as absent.
+///
+/// By contrast, trailing `Option<T>` follows ES default-parameter rules in JavaScript:
+/// missing or `undefined` is absent, while `null` is passed to `T`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(transparent)]
+pub struct Nullable<T>(pub Option<T>);
+
+impl<T> Nullable<T> {
+    /// Extracts the inner `Option<T>`.
+    #[must_use]
+    #[inline(always)]
+    pub fn into_inner(self) -> Option<T> {
+        self.0
+    }
+
+    /// Borrows the inner value, if present.
+    #[must_use]
+    #[inline(always)]
+    pub const fn as_ref(&self) -> Option<&T> {
+        self.0.as_ref()
+    }
+}
+
+impl<T> core::ops::Deref for Nullable<T> {
+    type Target = Option<T>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> From<Option<T>> for Nullable<T> {
+    #[inline(always)]
+    fn from(value: Option<T>) -> Self {
+        Self(value)
+    }
+}
+
+/// Language-neutral custom argument parser, bridged to [`FromArg`] and [`ValidateArg`] via
+/// [`impl_arg!`].
+pub trait Arg: Sized {
+    /// Parses one guest value without knowing which language called the native.
+    ///
+    /// # Errors
+    /// Reports a language-neutral [`Fault`], which the calling language raises as its own
+    /// error class.
+    fn from_value(rt: &mut Rt, value: Value) -> Result<Self, Fault>;
+}
+
+/// Implements [`FromArg`] and [`ValidateArg`] for both languages on a type implementing
+/// [`Arg`].
+#[macro_export]
+macro_rules! native_arg {
+    ($ty:ty) => {
+        impl $crate::binding::FromArg<$crate::binding::Python> for $ty {
+            #[inline]
+            fn from_arg(
+                rt: &mut $crate::binding::Rt,
+                value: $crate::binding::Value,
+            ) -> $crate::binding::PyResult<Self> {
+                <Self as $crate::binding::Arg>::from_value(rt, value)
+                    .map_err(|fault| <$crate::binding::Python as $crate::binding::Language>::raise(rt, fault))
+            }
+        }
+
+        impl $crate::binding::FromArg<$crate::binding::JavaScript> for $ty {
+            #[inline]
+            fn from_arg(
+                rt: &mut $crate::binding::Rt,
+                value: $crate::binding::Value,
+            ) -> $crate::binding::PyResult<Self> {
+                <Self as $crate::binding::Arg>::from_value(rt, value)
+                    .map_err(|fault| <$crate::binding::JavaScript as $crate::binding::Language>::raise(rt, fault))
+            }
+        }
+
+        impl $crate::binding::ValidateArg<$crate::binding::Python> for $ty {
+            #[inline]
+            fn validate_arg(
+                rt: &mut $crate::binding::Rt,
+                value: $crate::binding::Value,
+            ) -> $crate::binding::PyResult<Self> {
+                <Self as $crate::binding::Arg>::from_value(rt, value)
+                    .map_err(|fault| <$crate::binding::Python as $crate::binding::Language>::raise(rt, fault))
+            }
+        }
+
+        impl $crate::binding::ValidateArg<$crate::binding::JavaScript> for $ty {
+            #[inline]
+            fn validate_arg(
+                rt: &mut $crate::binding::Rt,
+                value: $crate::binding::Value,
+            ) -> $crate::binding::PyResult<Self> {
+                <Self as $crate::binding::Arg>::from_value(rt, value)
+                    .map_err(|fault| <$crate::binding::JavaScript as $crate::binding::Language>::raise(rt, fault))
+            }
+        }
+    };
 }
 
 /// The result of an open class's initializer: `None`, which keeps the receiver, unless the
@@ -323,6 +447,8 @@ macro_rules! validate_scalar {
 
 validate_scalar!(bool, "bool", "a boolean");
 validate_scalar!(f64, "int or float", "a number");
+validate_scalar!(u8, "int in u8 range", "an integer in u8 range");
+validate_scalar!(u16, "int in u16 range", "an integer in u16 range");
 validate_scalar!(i32, "int in i32 range", "an integer in i32 range");
 validate_scalar!(u32, "int in u32 range", "an integer in u32 range");
 
@@ -388,6 +514,225 @@ macro_rules! integer_binding {
 
 integer_binding!(i32, js_to_int32);
 integer_binding!(u32, js_to_uint32);
+
+macro_rules! small_unsigned_binding {
+    ($ty:ty) => {
+        impl Immediate<Python> for $ty {
+            #[inline]
+            fn immediate(value: Value) -> Option<Self> {
+                if !value.is_int() {
+                    return None;
+                }
+                Self::try_from(value.as_int()).ok()
+            }
+        }
+
+        impl Immediate<JavaScript> for $ty {
+            #[inline]
+            fn immediate(value: Value) -> Option<Self> {
+                if !value.is_float() {
+                    return <Self as Immediate<Python>>::immediate(value);
+                }
+                let n = value.as_f64();
+                let int = n as Self;
+                (f64::from(int) == n).then_some(int)
+            }
+        }
+
+        impl FromArg<Python> for $ty {
+            #[inline]
+            fn from_arg(rt: &mut Rt, value: Value) -> PyResult<Self> {
+                let exact = if value.is_int() {
+                    value
+                } else {
+                    number::index(rt, value)?
+                };
+                <Self as Immediate<Python>>::immediate(exact).ok_or_else(|| {
+                    rt.raise(
+                        Exc::OverflowError,
+                        concat!("integer outside ", stringify!($ty), " range"),
+                    )
+                })
+            }
+        }
+
+        impl FromArg<JavaScript> for $ty {
+            #[inline]
+            fn from_arg(rt: &mut Rt, value: Value) -> PyResult<Self> {
+                Ok(js_to_uint32(rt, value)? as Self)
+            }
+        }
+    };
+}
+
+small_unsigned_binding!(u8);
+small_unsigned_binding!(u16);
+
+macro_rules! wide_integer_binding {
+    ($ty:ty, $low:expr, $high:expr, $py_desc:literal, $js_desc:literal) => {
+        impl ValidateArg<Python> for $ty {
+            #[inline]
+            fn validate_arg(rt: &mut Rt, value: Value) -> PyResult<Self> {
+                if value.is_int() {
+                    return Self::try_from(value.as_int()).map_err(|_| {
+                        rt.raise(
+                            Exc::TypeError,
+                            format_args!("expected {} (got {})", $py_desc, rt.type_name(value)),
+                        )
+                    });
+                }
+                if let Some(big) = objects::int::python_object(value) {
+                    return big
+                        .inline()
+                        .and_then(|n| Self::try_from(n).ok())
+                        .ok_or_else(|| {
+                            rt.raise(
+                                Exc::OverflowError,
+                                concat!("integer outside ", stringify!($ty), " range"),
+                            )
+                        });
+                }
+                Err(rt.raise(
+                    Exc::TypeError,
+                    format_args!("expected {} (got {})", $py_desc, rt.type_name(value)),
+                ))
+            }
+        }
+
+        impl FromArg<Python> for $ty {
+            #[inline]
+            fn from_arg(rt: &mut Rt, value: Value) -> PyResult<Self> {
+                let exact = if value.is_int() {
+                    value
+                } else {
+                    number::index(rt, value)?
+                };
+                if exact.is_int() {
+                    return Self::try_from(exact.as_int()).map_err(|_| {
+                        rt.raise(
+                            Exc::OverflowError,
+                            concat!("integer outside ", stringify!($ty), " range"),
+                        )
+                    });
+                }
+                objects::int::python_object(exact)
+                    .and_then(|big| big.inline())
+                    .and_then(|n| Self::try_from(n).ok())
+                    .ok_or_else(|| {
+                        rt.raise(
+                            Exc::OverflowError,
+                            concat!("integer outside ", stringify!($ty), " range"),
+                        )
+                    })
+            }
+        }
+
+        impl ValidateArg<JavaScript> for $ty {
+            #[inline]
+            fn validate_arg(rt: &mut Rt, value: Value) -> PyResult<Self> {
+                if value.is_int() {
+                    return Self::try_from(value.as_int())
+                        .map_err(|_| type_error(rt, concat!("expected ", $js_desc)));
+                }
+                if value.is_float() {
+                    let n = value.as_f64();
+                    if n.fract() == 0.0 && ($low..$high).contains(&n) {
+                        return Ok(n as Self);
+                    }
+                }
+                Err(type_error(rt, concat!("expected ", $js_desc)))
+            }
+        }
+
+        impl FromArg<JavaScript> for $ty {
+            #[inline]
+            fn from_arg(rt: &mut Rt, value: Value) -> PyResult<Self> {
+                let n = js_to_number(rt, value)?;
+                if !n.is_finite() {
+                    return Ok(0);
+                }
+                Ok(n.trunc() as Self)
+            }
+        }
+    };
+}
+
+// `i64::MAX` and `u64::MAX` round up to 2^63 / 2^64 as IEEE doubles, so upper bounds are exclusive.
+wide_integer_binding!(
+    i64,
+    i64::MIN as f64,
+    -(i64::MIN as f64),
+    "int in i64 range",
+    "an integer in i64 range"
+);
+wide_integer_binding!(
+    u64,
+    0.0,
+    u64::MAX as f64,
+    "int in u64 range",
+    "an unsigned 64-bit integer"
+);
+wide_integer_binding!(
+    usize,
+    0.0,
+    usize::MAX as f64,
+    "int in usize range",
+    "an unsigned integer"
+);
+
+macro_rules! heap_binding {
+    ($ty:ty, $expected:literal) => {
+        impl ValidateArg<Python> for Gc<$ty> {
+            #[inline]
+            fn validate_arg(rt: &mut Rt, value: Value) -> PyResult<Self> {
+                Self::downcast(value).ok_or_else(|| {
+                    rt.raise(
+                        Exc::TypeError,
+                        format_args!("expected {}, not {}", $expected, rt.type_name(value)),
+                    )
+                })
+            }
+        }
+
+        impl FromArg<Python> for Gc<$ty> {
+            #[inline]
+            fn from_arg(rt: &mut Rt, value: Value) -> PyResult<Self> {
+                <Self as ValidateArg<Python>>::validate_arg(rt, value)
+            }
+        }
+
+        impl ValidateArg<JavaScript> for Gc<$ty> {
+            #[inline]
+            fn validate_arg(rt: &mut Rt, value: Value) -> PyResult<Self> {
+                Self::downcast(value)
+                    .ok_or_else(|| type_error(rt, concat!("expected ", $expected)))
+            }
+        }
+
+        impl FromArg<JavaScript> for Gc<$ty> {
+            #[inline]
+            fn from_arg(rt: &mut Rt, value: Value) -> PyResult<Self> {
+                <Self as ValidateArg<JavaScript>>::validate_arg(rt, value)
+            }
+        }
+
+        impl<L> IntoReturn<L> for Gc<$ty> {
+            #[inline]
+            fn into_return(self, rt: &mut Rt) -> PyResult<Value> {
+                Ok(self.value(rt))
+            }
+        }
+    };
+}
+
+heap_binding!(crate::code::Code, "code");
+heap_binding!(crate::function::Function, "function");
+heap_binding!(crate::module::Module, "module");
+heap_binding!(objects::dict::Dict, "dict");
+heap_binding!(objects::list::List, "list");
+heap_binding!(objects::bytes::Bytes, "bytes");
+heap_binding!(objects::tuple::Tuple, "tuple");
+heap_binding!(objects::Type, "type");
 
 impl FromArg<Python> for f64 {
     #[inline]

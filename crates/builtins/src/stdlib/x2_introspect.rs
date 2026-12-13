@@ -1012,11 +1012,11 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
         .iter()
         .chain(sigs::METHODS)
         .chain(leaves::METHODS)
-        .chain(assemble::PY)
-        .chain(counters::PY)
     {
         crate::module::native(&mut vm.rt, module, definition)?;
     }
+    vm::binding::install_python(vm, module, assemble::EXPORTS)?;
+    vm::binding::install_python(vm, module, counters::EXPORTS)?;
     let leaf_box = leaves::install(vm)?;
     crate::module::add(vm, module, "LeafBox", leaf_box)?;
     Ok(module)
@@ -1024,12 +1024,12 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
 
 /// Creates the `internal:x2` JavaScript namespace.
 pub fn js_module(vm: &mut VmThread) -> PyResult<Value> {
-    rooted(&mut vm.rt, 1, |rt, roots| {
-        let namespace = dict::new(rt)?;
+    rooted(vm, 1, |vm, roots| {
+        let namespace = dict::new(&mut vm.rt)?;
         roots.set(0, namespace);
         let target = Gc::<dict::Dict>::exact(namespace).expect("a dict");
-        vm::js_runtime::add_natives(rt, target, assemble::JS)?;
-        vm::js_runtime::add_natives(rt, target, counters::JS)?;
+        vm::binding::install_javascript(vm, target, assemble::EXPORTS)?;
+        vm::binding::install_javascript(vm, target, counters::EXPORTS)?;
         Ok(namespace)
     })
 }

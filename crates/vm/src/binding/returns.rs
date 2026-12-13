@@ -57,6 +57,9 @@ impl From<Raised> for Fault {
 
 /// A guest language: [`Python`] or [`JavaScript`], the `L` of the conversion traits.
 pub trait Language: sealed::Sealed {
+    /// True for [`JavaScript`], false for [`Python`].
+    const JS: bool;
+
     /// Raises the language's own `TypeError` class.
     #[doc(hidden)]
     fn type_error(rt: &mut Rt, message: fmt::Arguments<'_>) -> Raised;
@@ -111,6 +114,8 @@ mod sealed {
 }
 
 impl Language for Python {
+    const JS: bool = false;
+
     fn type_error(rt: &mut Rt, message: fmt::Arguments<'_>) -> Raised {
         rt.raise(Exc::TypeError, message)
     }
@@ -145,6 +150,8 @@ impl Language for Python {
 }
 
 impl Language for JavaScript {
+    const JS: bool = true;
+
     fn type_error(rt: &mut Rt, message: fmt::Arguments<'_>) -> Raised {
         js_runtime::type_error(rt, message)
     }
@@ -182,6 +189,29 @@ impl Language for JavaScript {
     fn owned_bytes(rt: &mut Rt, data: Box<[u8]>) -> PyResult<Value> {
         js_runtime::buffers::uint8_from_vec(rt, data.into_vec())
     }
+}
+
+/// Converts a snake_case identifier to JavaScript camelCase (`listener_count` →
+/// `listenerCount`), keeping leading underscores and `__dunder__` names intact.
+#[must_use]
+pub fn camel_str(key: &str) -> String {
+    if key.starts_with("__") && key.ends_with("__") {
+        return key.to_owned();
+    }
+    let body = key.trim_start_matches('_');
+    if !body.contains('_') {
+        return key.to_owned();
+    }
+    let mut out = String::with_capacity(key.len());
+    out.push_str(&key[..key.len() - body.len()]);
+    for (index, word) in body.split('_').filter(|word| !word.is_empty()).enumerate() {
+        let mut chars = word.chars();
+        match chars.next() {
+            Some(first) if index > 0 => out.extend(first.to_uppercase().chain(chars)),
+            _ => out.push_str(word),
+        }
+    }
+    out
 }
 
 /// Spells a JavaScript field as the native macro spells an export. Short ASCII keys
@@ -307,7 +337,7 @@ macro_rules! integer_return {
     )+};
 }
 
-integer_return!(i64, u64, usize);
+integer_return!(u8, u16, i64, u64, usize);
 
 impl<L> IntoReturn<L> for &str {
     fn into_return(self, rt: &mut Rt) -> PyResult<Value> {

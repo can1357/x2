@@ -7,10 +7,10 @@ use std::collections::VecDeque;
 use abi::{Op, Thread, rooted};
 use gc::Roots;
 use vm::binding::{
-    Array, Fault, Gc, JavaScript, Language, MethodDef, Object, PyResult, Python, Rt, Str, Value,
-    native,
+    Array, Export, Fault, Gc, JavaScript, Language, Object, PyResult, Python, Rt, Str, Value,
+    VmThread, exports, native,
 };
-use vm::{VmThread, code::Code, gil::current_thread_state};
+use vm::{code::Code, gil::current_thread_state};
 
 use crate::record::Link;
 
@@ -295,13 +295,11 @@ impl Drop for Delivery<'_> {
     }
 }
 
-fn drain<L: Language>(rt: &mut Rt) -> Result<Value, Fault> {
-    let queue = &super::engine(rt)?.events;
+fn drain<L: Language>(vm: &mut VmThread) -> Result<Value, Fault> {
+    let queue = &super::engine(&mut vm.rt)?.events;
     queue.collecting.set(true);
     queue.active.set(true);
     let records = queue.pending.try_borrow_mut().map_err(|_| super::busy())?.take(None);
-    // SAFETY: a native receives the Rt of its live VM thread.
-    let vm = unsafe { VmThread::from_rt(rt) };
     rooted(vm, records.len(), |vm, slots| {
         for (index, record) in records.iter().enumerate() {
             if let Some(code) = record.event.code() {
@@ -347,27 +345,15 @@ fn subscribe(rt: &mut Rt, callback: Value, args: &[Value], js: bool) -> Result<(
 }
 
 /// Drains pending JIT events in order.
-#[native(py = "events")]
-fn events_py(rt: &mut Rt) -> Result<Value, Fault> {
-    drain::<Python>(rt)
+#[native]
+fn events<L: Language>(vm: &mut VmThread) -> Result<Value, Fault> {
+    drain::<L>(vm)
 }
 
-/// Drains pending JIT events in order.
-#[native(js = "events")]
-fn events_js(rt: &mut Rt) -> Result<Value, Fault> {
-    drain::<JavaScript>(rt)
-}
-
-/// Delivers selected JIT events to a Python callback between instructions.
-#[native(py = "attach")]
-fn attach_py(rt: &mut Rt, callback: Value, kinds: &[Value]) -> Result<(), Fault> {
-    subscribe(rt, callback, kinds, false)
-}
-
-/// Delivers selected JIT events to a JavaScript callback between instructions.
-#[native(js = "attach")]
-fn attach_js(rt: &mut Rt, callback: Value, kinds: &[Value]) -> Result<(), Fault> {
-    subscribe(rt, callback, kinds, true)
+/// Delivers selected JIT events to a callback between instructions.
+#[native]
+fn attach<L: Language>(rt: &mut Rt, callback: Value, kinds: &[Value]) -> Result<(), Fault> {
+    subscribe(rt, callback, kinds, L::JS)
 }
 
 /// Stops delivering JIT events to a callback.
@@ -380,7 +366,5 @@ fn detach(rt: &mut Rt, callback: Value) -> Result<(), Fault> {
     Ok(())
 }
 
-/// Python event natives.
-pub(super) const PY: &[MethodDef] = &[events_py::PY, attach_py::PY, detach::PY];
-/// JavaScript event natives.
-pub(super) const JS: &[MethodDef] = &[events_js::JS, attach_js::JS, detach::JS];
+/// Event natives exported to both languages.
+pub(super) static EXPORTS: &[Export] = exports![events, attach, detach];

@@ -1,7 +1,7 @@
 //! Read-only tier, counter and host instruction inspection.
 
 use objects::{Gc, bytes, int};
-use vm::binding::{Fault, IntoReturn, Language, MethodDef, Object, PyResult, Rt, Value, native};
+use vm::binding::{Export, Fault, IntoReturn, Language, Object, PyResult, Rt, Value, exports, native};
 use vm::js_runtime::buffers::{ElemKind, array_buffer, typed_array};
 
 use super::{busy, engine, installed_engine, optional};
@@ -9,23 +9,15 @@ use crate::engine::Stats;
 use crate::mcode::McodeArea;
 
 /// Whether this interpreter has a JIT engine (tracing, baseline, or both).
-#[native]
+#[native(reads)]
 fn enabled(rt: &mut Rt) -> bool {
     installed_engine(rt).is_some()
 }
 
+#[derive(IntoReturn)]
 struct Tiers {
     jit: bool,
     baseline: bool,
-}
-
-impl<L: Language> IntoReturn<L> for Tiers {
-    fn into_return(self, rt: &mut Rt) -> PyResult<Value> {
-        let out = Object::<L>::new(rt)?;
-        out.set(rt, "jit", self.jit)?;
-        out.set(rt, "baseline", self.baseline)?;
-        Ok(out.value())
-    }
 }
 
 /// Report whether the tracing and baseline tiers are installed.
@@ -161,5 +153,4 @@ fn disasm(rt: &mut Rt, data: Value, args: &[Value]) -> Result<Vec<Instruction>, 
     Ok(decode(unsafe { core::slice::from_raw_parts(data, len) }, address))
 }
 
-pub(super) const PY: &[MethodDef] = &[enabled::PY, tiers::PY, stats::PY, disasm::PY];
-pub(super) const JS: &[MethodDef] = &[enabled::JS, tiers::JS, stats::JS, disasm::JS];
+pub(super) static EXPORTS: &[Export] = exports![enabled, tiers, stats, disasm];

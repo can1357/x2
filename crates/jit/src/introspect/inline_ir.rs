@@ -4,7 +4,8 @@ use core::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
 use vm::binding::{
-    Fault, Gc, IntoReturn, Language, MethodDef, Object, PyResult, Rt, Str, Value, class_payload, native,
+    Export, Fault, Gc, IntoReturn, Language, Object, PyResult, Rt, Str, Value, class_payload,
+    exports, native,
 };
 use vm::code::Code;
 use vm::jit_api::AnchorKind;
@@ -294,7 +295,5 @@ fn markers(entries: &[crate::ir::SnapEntry]) -> impl Iterator<Item = (crate::ir:
         .filter_map(|(index, marker)| Some((*marker, *entries.get(index + 1)?)))
 }
 
-/// Python natives exported by this module.
-pub(super) const PY: &[MethodDef] = &[capture::PY, captured::PY, install_ir::PY];
-/// JavaScript natives exported by this module.
-pub(super) const JS: &[MethodDef] = &[capture::JS, captured::JS, install_ir::JS];
+/// Inline IR natives exported to both languages.
+pub(super) static EXPORTS: &[Export] = exports![capture, captured, install_ir];

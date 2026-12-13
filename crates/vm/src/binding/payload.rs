@@ -72,6 +72,7 @@ unsafe impl PayloadField for Value {
 ///     }
 /// }
 /// ```
+#[repr(transparent)]
 pub struct Slot(Cell<Value>);
 
 impl Slot {

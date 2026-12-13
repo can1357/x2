@@ -2,7 +2,7 @@
 
 use vm::VmThread;
 use vm::binding::{
-    Fault, Gc, IntoReturn, Language, MethodDef, Object, PyResult, Rt, Str, Value, native,
+    Export, Fault, Gc, IntoReturn, Language, Object, PyResult, Rt, Str, Value, exports, native,
 };
 use vm::state::{JIT_DUMP_ASM, JIT_DUMP_BC, JIT_DUMP_IR, JIT_DUMP_TRACE};
 
@@ -19,10 +19,8 @@ const KINDS: [(&str, u8); 4] = [
     ("trace", JIT_DUMP_TRACE),
 ];
 
-/// Python option natives.
-pub(super) const PY: &[MethodDef] = &[options::PY, opt::PY, dump::PY, retain::PY];
-/// JavaScript option natives.
-pub(super) const JS: &[MethodDef] = &[options::JS, opt::JS, dump::JS, retain::JS];
+/// Option natives exported to both languages.
+pub(super) static EXPORTS: &[Export] = exports![options, opt, dump, retain];
 
 struct Report {
     hotloop: u16,

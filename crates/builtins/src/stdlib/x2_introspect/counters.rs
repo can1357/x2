@@ -4,78 +4,46 @@ use abi::rooted;
 use objects::{int, string};
 use pal::counters::{Counter, Snapshot};
 use vm::binding::{
-    Array, Fault, Gc, IntoReturn, JavaScript, Language, MethodDef, Object, PyResult, Python, Rt,
-    Str, Value, native,
+    Array, Export, Fault, Gc, IntoReturn, Language, Object, PyResult, Rt, Str, Value, camel_str,
+    exports, native,
 };
 
-/// Python counter natives.
-pub(super) const PY: &[MethodDef] =
-    &[instructions::PY, cycles::PY, counters::PY, measure::PY, measure_by::PY];
-/// JavaScript counter natives.
-pub(super) const JS: &[MethodDef] =
-    &[instructions::JS, cycles::JS, counters::JS, measure::JS, measure_by::JS];
+/// Counter natives exported to both languages.
+pub(super) static EXPORTS: &[Export] = exports![instructions, cycles, counters, measure, measure_by];
 
 /// Returns retired instructions, or None when the counter is unavailable.
-#[native]
+#[native(leaf)]
 fn instructions() -> Option<u64> {
     pal::counters::instructions()
 }
 
 /// Returns CPU cycles, or None when the counter is unavailable.
-#[native]
+#[native(leaf)]
 fn cycles() -> Option<u64> {
     pal::counters::cycles()
 }
 
 struct Report(Snapshot);
 
-// Record keys are camel-cased by Object::set, but array elements are untouched.
-fn js_key<'a>(key: &'a str, buffer: &'a mut [u8; 64]) -> &'a str {
-    if !key.contains('_') {
-        return key;
-    }
-    let mut upper = false;
-    let mut len = 0;
-    for byte in key.bytes() {
-        if byte == b'_' {
-            upper = true;
-        } else {
-            buffer[len] = if upper { byte.to_ascii_uppercase() } else { byte };
-            len += 1;
-            upper = false;
-        }
-    }
-    std::str::from_utf8(&buffer[..len]).expect("counter keys are ASCII")
-}
-
-impl Report {
-    fn into_object<L: Language>(self, rt: &mut Rt, javascript: bool) -> PyResult<Value> {
+impl<L: Language> IntoReturn<L> for Report {
+    fn into_return(self, rt: &mut Rt) -> PyResult<Value> {
         let report = Object::<L>::new(rt)?;
         let available = Array::<L>::new(rt)?;
-        let mut buffer = [0; 64];
         for &counter in Counter::ALL {
             let key = counter.key();
             let value = self.0.get(counter);
             report.set(rt, key, value)?;
             if value.is_some() {
-                available.push(rt, if javascript { js_key(key, &mut buffer) } else { key })?;
+                if L::JS {
+                    available.push(rt, camel_str(key))?;
+                } else {
+                    available.push(rt, key)?;
+                }
             }
         }
         report.set(rt, "scope", self.0.scope)?;
         report.set(rt, "available", available)?;
         report.into_return(rt)
-    }
-}
-
-impl IntoReturn<Python> for Report {
-    fn into_return(self, rt: &mut Rt) -> PyResult<Value> {
-        self.into_object::<Python>(rt, false)
-    }
-}
-
-impl IntoReturn<JavaScript> for Report {
-    fn into_return(self, rt: &mut Rt) -> PyResult<Value> {
-        self.into_object::<JavaScript>(rt, true)
     }
 }
 
@@ -113,11 +81,10 @@ fn measure(rt: &mut Rt, function: Value, args: &[Value]) -> Result<f64, Fault> {
 #[native(validate)]
 fn measure_by(rt: &mut Rt, counter: Gc<Str>, function: Value, args: &[Value]) -> Result<f64, Fault> {
     let matches = |key: &str| string::code_points(counter).eq(key.bytes().map(u32::from));
-    let mut buffer = [0; 64];
     let counter = Counter::ALL
         .iter()
         .copied()
-        .find(|c| matches(c.key()) || matches(js_key(c.key(), &mut buffer)))
+        .find(|c| matches(c.key()) || matches(&camel_str(c.key())))
         .ok_or_else(|| Fault::value("unknown performance counter"))?;
     measure_counter(rt, counter, function, args)
 }
