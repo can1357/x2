@@ -15,8 +15,9 @@ use abi::Value;
 
 use super::{BigInt, INLINE_LIMBS, Output, alloc_exact_magnitude, exact_limbs, from_limbs, js_object};
 use crate::layout::Gc;
-use crate::number::BinOp;
-use crate::numeric::int_binary;
+use crate::numeric::{
+    exact_int_add_abi, exact_int_and_abi, exact_int_lshift_abi, exact_int_or_abi, exact_int_sub_abi, exact_int_xor_abi,
+};
 use crate::runtime::Rt;
 
 /// Runtime operands (the helper's value arguments).
@@ -118,6 +119,7 @@ impl Shape {
 /// and writing `outputs[o][0..count]`, and leaves `carry` and `prev` for the next limbs; it
 /// does not advance the pointers.
 #[repr(C)]
+#[derive(Debug)]
 pub struct Lanes {
     /// The next limb of each input.
     pub inputs: [*const u64; MAX_INPUTS],
@@ -131,6 +133,12 @@ pub struct Lanes {
 
 /// A generated limb loop for one [`Shape`] (see [`Lanes`]).
 pub type Kernel = unsafe extern "C" fn(lanes: *mut Lanes, count: usize);
+
+/// A Python region runs its operations one by one through the interpreter's kernels when
+/// that costs less than setting up the limb loop: about `SETUP` instructions against
+/// `PER_OPERATION` plus about one per limb for each operation (measured on arm64).
+const SETUP: usize = 1400;
+const PER_OPERATION: usize = 150;
 
 /// Limbs of sign extension past an input's own limbs: a segment reading one is at most this
 /// long.
@@ -185,8 +193,27 @@ pub struct Compiled {
     growth: u64,
     /// The constant inputs.
     consts: [Value; MAX_INPUTS],
-    /// `Lanes::carry` before the first limb.
-    carry: [u64; MAX_NODES],
+    /// The nodes with state across limbs: `(node, carry before the first limb)` for `+`/`-`
+    /// (`Shl`'s previous limb starts at 0, its carry is unused).
+    stateful: Vec<(u8, u64)>,
+}
+
+impl Lanes {
+    /// An idle state for [`run`] to reuse: each run sets what it reads.
+    pub const fn new() -> Self {
+        Self {
+            inputs: [core::ptr::null(); MAX_INPUTS],
+            outputs: [core::ptr::null_mut(); MAX_OUTPUTS],
+            carry: [0; MAX_NODES],
+            prev: [0; MAX_NODES],
+        }
+    }
+}
+
+impl Default for Lanes {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Compiled {
@@ -204,7 +231,7 @@ impl Compiled {
             *slot = Value::int(c)?;
         }
         let mut path = [0_u64; MAX_NODES];
-        let mut carry = [0; MAX_NODES];
+        let mut stateful = Vec::new();
         let of = |src: Src, path: &[u64; MAX_NODES]| match src {
             Src::Input(_) => 0,
             Src::Node(n) => path[usize::from(n)],
@@ -217,10 +244,12 @@ impl Compiled {
                     Op::Shl => u64::from(node.shift),
                     Op::And | Op::Or | Op::Xor => 0,
                 };
-            carry[at] = u64::from(node.op == Op::Sub);
+            if matches!(node.op, Op::Add | Op::Sub | Op::Shl) {
+                stateful.push((at as u8, u64::from(node.op == Op::Sub)));
+            }
         }
         let growth = path.iter().copied().max().unwrap_or(0);
-        Some(Self { shape, js, growth, consts, carry })
+        Some(Self { shape, js, growth, consts, stateful })
     }
 }
 
@@ -229,8 +258,10 @@ pub const EMPTY: Value = Value::from_bits(0);
 
 /// Runs the region on `args` into `out` (one value per output): exact ints only, nothing
 /// observing allocations. `donors[o]` is a dead value whose storage output `o` may take (or
-/// [`EMPTY`]). `false` (nothing written, no exception pending) asks the caller to replay
-/// the original operations.
+/// [`EMPTY`]). On success, bit `o` of the result is set when output `o` is an inline
+/// magnitude no one else references (fresh or donated: a later run may take it as a donor);
+/// outputs from the interpreter's kernels may be an operand itself. `None` (nothing written,
+/// no exception pending) asks the caller to replay the original operations.
 ///
 /// # Safety
 /// Each donor is exclusively owned by the caller: no reference to it is used again, and it
@@ -239,18 +270,24 @@ pub unsafe fn run(
     rt: &mut Rt,
     compiled: &Compiled,
     kernel: Option<Kernel>,
+    lanes: &mut Lanes,
     args: &[Value],
     donors: &[Value; MAX_OUTPUTS],
     out: &mut [Value; MAX_OUTPUTS],
-) -> bool {
+) -> Option<u8> {
     let shape = &compiled.shape;
     let values = args.len();
     debug_assert!(values == usize::from(shape.values));
+    if let Some(ok) = words(rt, compiled, args, out) {
+        return ok.then_some(0);
+    }
     let inputs = shape.inputs();
     let mut small = [[0_u64; 2]; MAX_INPUTS];
     let mut ptr = [core::ptr::null::<u64>(); MAX_INPUTS];
     let mut len = [0_usize; MAX_INPUTS];
     let mut negative = 0_u32;
+    // Negative operands whose limbs are an object's (copied negated before the loop).
+    let mut copy = 0_u32;
     let mut widest = 0;
     let mut wide = false;
     for k in 0..inputs {
@@ -259,13 +296,13 @@ pub unsafe fn run(
             match js_object(value) {
                 // SAFETY: `value` roots the immutable, non-moving payload.
                 Some(object) => unsafe { &*object.as_ptr() }.limbs(&mut small[k]),
-                None => return false,
+                None => return None,
             }
         } else if value.is_int() || value.is_bigint() {
             exact_limbs(&value, &mut small[k])
         } else {
             // Not an exact int: the operators decide.
-            return false;
+            return None;
         };
         let Some((neg, words)) = decoded else {
             // Arbitrary precision.
@@ -274,16 +311,25 @@ pub unsafe fn run(
         };
         ptr[k] = words.as_ptr();
         len[k] = words.len();
-        let bits = if neg {
-            negative |= 1 << k;
-            negative_bits(words)
-        } else {
-            bit_length(words)
-        };
+        let bits = if neg { negative_bits(words) } else { bit_length(words) };
         widest = widest.max(bits);
+        if neg {
+            negative |= 1 << k;
+            if core::ptr::eq(ptr[k], small[k].as_ptr()) {
+                // Already a scratch copy: two's complement in place.
+                let mut carry = true;
+                for w in &mut small[k][..len[k]] {
+                    let (v, c) = (!*w).overflowing_add(u64::from(carry));
+                    *w = v;
+                    carry = c;
+                }
+            } else {
+                copy |= 1 << k;
+            }
+        }
     }
     if rt.heap().alloc_observed() {
-        return false;
+        return None;
     }
     // One spare bit for the sign.
     let n = (widest + compiled.growth + 1).div_ceil(64) as usize;
@@ -293,24 +339,99 @@ pub unsafe fn run(
         // Results take the operands' (guarded) primitive type.
         match args.first().copied().and_then(js_object) {
             Some(object) => Output::Js(object.ty()),
-            None => return false,
+            None => return None,
         }
     } else {
         Output::Python
     };
     let ok = if wide || n > INLINE_LIMBS {
         // JavaScript replays such sizes through its own operators.
-        !compiled.js && generic(rt, shape, args, &mut results)
-    } else if negative != 0 {
-        with_negatives(rt, compiled, output, kernel, donors, &mut results, n, ptr, &len, negative)
+        (!compiled.js && generic(rt, shape, args, &mut results)).then_some(0)
+    } else if !compiled.js && (n + PER_OPERATION) * shape.nodes.len() < SETUP {
+        // Too little work for the limb loop's setup to pay off.
+        generic(rt, shape, args, &mut results).then_some(0)
+    } else if copy != 0 {
+        with_negatives(rt, compiled, output, (kernel, lanes), donors, &mut results, n, ptr, &len, (copy, negative))
     } else {
-        limbs(rt, compiled, output, kernel, donors, &mut results, n, &ptr, &len, 0)
+        limbs(rt, compiled, output, (kernel, lanes), donors, &mut results, n, &ptr, &len, negative)
     };
-    if ok {
+    if ok.is_some() {
         *out = results;
     }
     black_box(&results);
     ok
+}
+
+/// The region on `i128`s when every operand is one and no value it computes can leave the
+/// range (the common case of operands within two limbs): no limb loop, no slots. `None`
+/// when an operand is wider.
+fn words(rt: &mut Rt, compiled: &Compiled, args: &[Value], out: &mut [Value; MAX_OUTPUTS]) -> Option<bool> {
+    let shape = &compiled.shape;
+    let values = args.len();
+    let mut v = [0_i128; MAX_INPUTS + MAX_NODES];
+    let mut widest = 0;
+    for k in 0..shape.inputs() {
+        let x = if k >= values {
+            i128::from(shape.consts[k - values])
+        } else {
+            let value = args[k];
+            if compiled.js {
+                // A non-BigInt operand declines in `run`.
+                js_object(value)?.inline()?
+            } else if value.is_int() {
+                i128::from(value.as_int())
+            } else {
+                Gc::<BigInt>::exact(value)?.inline()?
+            }
+        };
+        v[k] = x;
+        widest = widest.max(128 - (if x < 0 { !x } else { x }).leading_zeros());
+    }
+    // One spare bit for the sign: every node fits.
+    if u64::from(widest) + compiled.growth + 1 > 128 {
+        return None;
+    }
+    if rt.heap().alloc_observed() {
+        return Some(false);
+    }
+    for (at, node) in shape.nodes.iter().enumerate() {
+        let get = |src: Src, v: &[i128; MAX_INPUTS + MAX_NODES]| match src {
+            Src::Input(k) => v[usize::from(k)],
+            Src::Node(n) => v[MAX_INPUTS + usize::from(n)],
+        };
+        let (a, b) = (get(node.a, &v), get(node.b, &v));
+        v[MAX_INPUTS + at] = match node.op {
+            Op::And => a & b,
+            Op::Or => a | b,
+            Op::Xor => a ^ b,
+            Op::Add => a.wrapping_add(b),
+            Op::Sub => a.wrapping_sub(b),
+            Op::Shl => a.wrapping_shl(u32::from(node.shift)),
+        };
+    }
+    let output = if compiled.js {
+        Output::Js(js_object(args[0])?.ty())
+    } else {
+        Output::Python
+    };
+    // The native stack roots the results across allocations.
+    let mut results = [EMPTY; MAX_OUTPUTS];
+    let mut ok = true;
+    for (o, &node) in shape.outputs.iter().enumerate() {
+        match output.word(rt, v[MAX_INPUTS + usize::from(node)]) {
+            Ok(value) => results[o] = value,
+            Err(_) => {
+                rt.clear_exception();
+                ok = false;
+                break;
+            }
+        }
+    }
+    if ok {
+        *out = results;
+    }
+    black_box(&results);
+    Some(ok)
 }
 
 /// [`limbs`] with the negative operands' two's complement copies.
@@ -320,25 +441,41 @@ fn with_negatives(
     rt: &mut Rt,
     compiled: &Compiled,
     output: Output,
-    kernel: Option<Kernel>,
+    (kernel, lanes): (Option<Kernel>, &mut Lanes),
     donors: &[Value; MAX_OUTPUTS],
     results: &mut [Value; MAX_OUTPUTS],
     n: usize,
     mut ptr: [*const u64; MAX_INPUTS],
     len: &[usize; MAX_INPUTS],
-    negative: u32,
-) -> bool {
+    (copy, negative): (u32, u32),
+) -> Option<u8> {
+    // Copies on the stack while they fit, else on the heap; each stays put once made.
+    const STACK: usize = 256;
+    let mut stack = [core::mem::MaybeUninit::<u64>::uninit(); STACK];
+    let mut used = 0;
     let mut copies: Vec<Vec<u64>> = Vec::new();
     for k in 0..compiled.shape.inputs() {
-        if negative & (1 << k) != 0 {
-            let mut copy = Vec::new();
+        if copy & (1 << k) != 0 {
             // SAFETY: `ptr[k]` holds `len[k]` limbs of a rooted operand.
-            negate_into(unsafe { core::slice::from_raw_parts(ptr[k], len[k]) }, &mut copy);
-            ptr[k] = copy.as_ptr();
-            copies.push(copy);
+            let magnitude = unsafe { core::slice::from_raw_parts(ptr[k], len[k]) };
+            if used + magnitude.len() <= STACK {
+                let mut carry = true;
+                for (slot, &w) in stack[used..].iter_mut().zip(magnitude) {
+                    let (v, c) = (!w).overflowing_add(u64::from(carry));
+                    slot.write(v);
+                    carry = c;
+                }
+                ptr[k] = stack[used].as_ptr();
+                used += magnitude.len();
+            } else {
+                let mut copy = Vec::new();
+                negate_into(magnitude, &mut copy);
+                ptr[k] = copy.as_ptr();
+                copies.push(copy);
+            }
         }
     }
-    limbs(rt, compiled, output, kernel, donors, results, n, &ptr, len, negative)
+    limbs(rt, compiled, output, (kernel, lanes), donors, results, n, &ptr, len, negative)
 }
 
 /// The limb loop over `n` limbs and the results it leaves.
@@ -347,14 +484,14 @@ fn limbs(
     rt: &mut Rt,
     compiled: &Compiled,
     output: Output,
-    kernel: Option<Kernel>,
+    (kernel, lanes): (Option<Kernel>, &mut Lanes),
     donors: &[Value; MAX_OUTPUTS],
     results: &mut [Value; MAX_OUTPUTS],
     n: usize,
     ptr: &[*const u64; MAX_INPUTS],
     len: &[usize; MAX_INPUTS],
     negative: u32,
-) -> bool {
+) -> Option<u8> {
     let shape = &compiled.shape;
     let inputs = shape.inputs();
     // Destinations: a donor's slot, a fresh magnitude, or (for at most two limbs) the stack.
@@ -389,7 +526,7 @@ fn limbs(
         };
         let Ok((value, words)) = fresh else {
             rt.clear_exception();
-            return false;
+            return None;
         };
         dest[o] = words.as_mut_ptr();
         results[o] = value;
@@ -398,12 +535,10 @@ fn limbs(
     // The heap moves nothing, so every pointer above stays valid through the allocations:
     // the operands, donors and fresh results are rooted.
 
-    let mut lanes = Lanes {
-        inputs: [core::ptr::null(); MAX_INPUTS],
-        outputs: [core::ptr::null_mut(); MAX_OUTPUTS],
-        carry: compiled.carry,
-        prev: [0; MAX_NODES],
-    };
+    for &(at, carry) in &compiled.stateful {
+        lanes.carry[usize::from(at)] = carry;
+        lanes.prev[usize::from(at)] = 0;
+    }
     let mut j = 0;
     while j < n {
         let mut end = n;
@@ -424,15 +559,16 @@ fn limbs(
         match kernel {
             // SAFETY: the kernel was generated for `shape`; `end - j` limbs are readable at
             // every input and writable at every output.
-            Some(kernel) => unsafe { kernel(&mut lanes, end - j) },
+            Some(kernel) => unsafe { kernel(lanes, end - j) },
             // SAFETY: as for the kernel.
-            None => unsafe { portable(shape, &mut lanes, end - j) },
+            None => unsafe { portable(shape, lanes, end - j) },
         }
         j = end;
     }
 
     // Results: sign from the top limb, magnitudes in place, small values canonical.
     let mut pending = 0_u32;
+    let mut owned = 0_u8;
     for o in 0..outputs {
         // SAFETY: `dest[o]` holds `n` initialized limbs no reference aliases.
         let words = unsafe { core::slice::from_raw_parts_mut(dest[o], n) };
@@ -455,6 +591,7 @@ fn limbs(
                 // SAFETY: exclusively owned (fresh or donated), `3 <= len <= n <= slot`, and
                 // the top limb is nonzero.
                 unsafe { BigInt::set_owned_magnitude(obj, negative, len) };
+                owned |= 1 << o;
             }
             _ => {
                 // At most two limbs (a slot's would be at least three): built below, after
@@ -485,12 +622,12 @@ fn limbs(
                 Ok(value) => results[o] = value,
                 Err(_) => {
                     rt.clear_exception();
-                    return false;
+                    return None;
                 }
             }
         }
     }
-    true
+    Some(owned)
 }
 
 /// The operations one by one through the interpreter's kernels: for operands or results the
@@ -512,21 +649,22 @@ fn generic(
                 Src::Node(n) => Some(nodes[usize::from(n)]),
             };
             let a = get(node.a, &nodes)?;
-            let (op, b) = match node.op {
-                Op::And => (BinOp::And, get(node.b, &nodes)?),
-                Op::Or => (BinOp::Or, get(node.b, &nodes)?),
-                Op::Xor => (BinOp::Xor, get(node.b, &nodes)?),
-                Op::Add => (BinOp::Add, get(node.b, &nodes)?),
-                Op::Sub => (BinOp::Sub, get(node.b, &nodes)?),
-                Op::Shl => (BinOp::LShift, Value::int(i64::from(node.shift))?),
+            let b = if node.op == Op::Shl { Value::int(i64::from(node.shift))? } else { get(node.b, &nodes)? };
+            // The interpreter's exact-int kernels (the operands are exact ints).
+            let bits = match node.op {
+                Op::And => exact_int_and_abi(rt, a, b),
+                Op::Or => exact_int_or_abi(rt, a, b),
+                Op::Xor => exact_int_xor_abi(rt, a, b),
+                Op::Add => exact_int_add_abi(rt, a, b),
+                Op::Sub => exact_int_sub_abi(rt, a, b),
+                Op::Shl => exact_int_lshift_abi(rt, a, b),
             };
-            match int_binary(rt, op, a, b) {
-                Ok(v) => nodes[at] = v,
-                Err(_) => {
-                    rt.clear_exception();
-                    return None;
-                }
+            let v = Value::from_bits(bits);
+            if v == Value::ERR || v == Value::UNBOUND {
+                rt.clear_exception();
+                return None;
             }
+            nodes[at] = v;
         }
         Some(())
     })()

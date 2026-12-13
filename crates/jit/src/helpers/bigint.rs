@@ -5,7 +5,7 @@
 use core::cell::{Cell, UnsafeCell};
 
 use abi::{Thread, Value};
-use objects::int::fused::{self, Compiled, Kernel, MAX_OUTPUTS};
+use objects::int::fused::{self, Compiled, Kernel, Lanes, MAX_OUTPUTS};
 use objects::{BinOp, int, numeric, to_abi};
 use vm::js_runtime;
 
@@ -87,6 +87,10 @@ pub struct FusedSite {
     pub(crate) compiled: Compiled,
     kernel: Cell<Option<Option<Kernel>>>,
     out: UnsafeCell<[Value; MAX_OUTPUTS]>,
+    /// The outputs of `out` this site's last run created (or donated) for itself alone.
+    owned: Cell<u8>,
+    /// The limb loop's state, reused by every run.
+    lanes: UnsafeCell<Lanes>,
     pub(crate) donate: Cell<u8>,
 }
 
@@ -96,6 +100,8 @@ impl FusedSite {
             compiled,
             kernel: Cell::new(None),
             out: UnsafeCell::new([fused::EMPTY; MAX_OUTPUTS]),
+            owned: Cell::new(0),
+            lanes: UnsafeCell::new(Lanes::new()),
             donate: Cell::new(0),
         }
     }
@@ -123,7 +129,9 @@ unsafe fn fused(th: *mut Thread, site: usize, args: &[Value]) -> *const Value {
     // SAFETY: only this helper touches `out`, never re-entrantly.
     let out = unsafe { &mut *site_ref.out.get() };
     if site & 1 != 0 {
-        let mask = site_ref.donate.get();
+        // Only values the last run made for itself: an operand handed back (an identity of
+        // the interpreter's kernels) is not this region's to overwrite.
+        let mask = site_ref.donate.get() & site_ref.owned.get();
         for (o, donor) in donors.iter_mut().enumerate() {
             if mask & (1 << o) != 0 {
                 *donor = out[o];
@@ -134,10 +142,14 @@ unsafe fn fused(th: *mut Thread, site: usize, args: &[Value]) -> *const Value {
     let rt = unsafe { runtime(th) };
     let kernel = site_ref.kernel();
     // SAFETY: the donors are dead (caller contract).
-    if unsafe { fused::run(rt, &site_ref.compiled, kernel, args, &donors, out) } {
-        out.as_ptr()
-    } else {
-        core::ptr::null()
+    // SAFETY: as for `out`.
+    let lanes = unsafe { &mut *site_ref.lanes.get() };
+    match unsafe { fused::run(rt, &site_ref.compiled, kernel, lanes, args, &donors, out) } {
+        Some(owned) => {
+            site_ref.owned.set(owned);
+            out.as_ptr()
+        }
+        None => core::ptr::null(),
     }
 }
 

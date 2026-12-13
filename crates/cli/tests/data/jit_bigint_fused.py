@@ -27,6 +27,7 @@
 # STDOUT: (900, 628089108, 1065149808637) True True
 # STDOUT: (499, 246066255, 640521643018)
 # STDOUT: (2999, 843396600, 1069044026139) (2897, 772166655, 700473560296) (1, 1, 1)
+# STDOUT: (1338, 934078787, 587332522993) (1338, 844812477, 597669030050) True
 # STDOUT: [('int', (3, 5, 5), (301, 821495835, 549755813888), (304, 571966643, 549755813888)), ('int', (3, 5, 5), (301, 821495835, 549755813888), (304, 571966643, 549755813888)), ('int', (1, 1, 1), (201, 499445072, 549755813888), (204, 995560556, 549755813888)), ('int', (3, 5, 5), (301, 821495835, 549755813888), (304, 571966643, 549755813888)), ('int', (200, 499445067, 1099511627775), (300, 177394307, -1099511627775), (303, 919709475, -1099511627775)), ('int', (3, 5, 5), (301, 821495835, 549755813888), (304, 571966643, 549755813888)), ('int', (3, 7, 7), (201, 499445078, 549755813888), (204, 995560610, 549755813888))]
 # STDOUT: True 30
 # STDOUT: (2000, 279456470, 1099511627775) (1999, 411302920, 632308155116) (2000, 423937302, 1099511627775) (1998, 200313302, 619040627305)
@@ -215,6 +216,22 @@ def aliasing():
     print(digest(acc), digest(o), digest(z))
 
 
+def identities():
+    # A small region's operations may hand back an operand itself (`x & x` is `x`); the next
+    # iteration, wide enough for the limb loop, must not reuse that operand's storage.
+    gen = lcg(13)
+    base = bits(gen, 1270)
+    xs = [base] + [bits(gen, 1290 + 7 * i) for i in range(8)]
+    snap = [int(hex(x), 16) for x in xs]
+    k = bits(gen, 1000)
+    acc = 0
+    for x in xs:
+        w = x & x
+        v = (w | k) + 1
+        acc = acc ^ v
+    print(digest(acc), digest(w), [int(hex(x), 16) for x in xs] == snap)
+
+
 def replayed():
     # A region whose call declines (an int subclass, a bool, a negative value) resumes the
     # interpreter at its first operation.
@@ -307,6 +324,7 @@ negatives()
 bools_and_subclasses()
 floats()
 aliasing()
+identities()
 replayed()
 kept_outside()
 mid_chain()

@@ -22,6 +22,9 @@ use crate::helpers::bigint::{self, FusedSite};
 use crate::ir::ops::{XLOAD_VALUE, XLOAD_VOLATILE};
 use crate::ir::{IrBuf, IrIns, IrOp, IrRef, IrType, OpClass, Operand, REF_BIAS};
 
+/// Outside loops, the width (bits) one of a run's operations must have seen.
+const MIN_BITS: u64 = 1024;
+
 /// One recorded operation: the call and its `ERRCHK` (and, for a Python int, its `UNBOUND`
 /// guard) at consecutive refs, and its argument pairs: `CARG a b` (right before it, or
 /// shared with an earlier call), for a JavaScript `BigInt` operator wrapped in `CARG _ op`.
@@ -279,9 +282,9 @@ impl Uses {
     }
 }
 
-fn plan(buf: &IrBuf, uses: &Uses, region: Region) -> Option<Plan> {
+fn plan(buf: &IrBuf, uses: &Uses, region: Region, wide: &dyn Fn(IrRef) -> bool) -> Option<Plan> {
     let Region { ops, values, consts } = region;
-    if ops.len() < 2 || bigint::int_fused(values.len()).is_none() {
+    if ops.len() < 2 || bigint::int_fused(values.len()).is_none() || !ops.iter().any(|op| wide(op.call())) {
         return None;
     }
     let first = ops[0];
@@ -372,7 +375,13 @@ fn plan(buf: &IrBuf, uses: &Uses, region: Region) -> Option<Plan> {
 /// Replaces the fusable runs of big-int operations (see the module comment). Called on a
 /// complete recording, before the existing pairwise big-int fusions, DCE and the loop
 /// optimisation.
-pub(crate) fn fuse(buf: &mut IrBuf) {
+///
+/// `widths` holds the widest value (bits) each operator call saw while recording. A trace
+/// that closes as a loop (`looping`) fuses any run: the loop body's copy reuses its outputs'
+/// storage. Elsewhere a run runs once per entry with fresh outputs and pays off only on wide
+/// values: one of its operations must have seen [`MIN_BITS`].
+pub(crate) fn fuse(buf: &mut IrBuf, widths: &[(IrRef, u64)], looping: bool) {
+    let wide = |call: IrRef| looping || widths.iter().any(|&(r, bits)| r == call && bits >= MIN_BITS);
     let mut any = false;
     let mut at = IrRef::FIRST;
     while at < buf.nins() {
@@ -389,7 +398,7 @@ pub(crate) fn fuse(buf: &mut IrBuf) {
     let mut plans: Vec<Plan> = Vec::new();
     let mut region = Region::default();
     let close = |region: &mut Region, plans: &mut Vec<Plan>| {
-        if let Some(p) = plan(buf, &uses, core::mem::take(region))
+        if let Some(p) = plan(buf, &uses, core::mem::take(region), &wide)
             && plans.last().is_none_or(|q| p.snapshots.0 > q.snapshots.1)
         {
             plans.push(p);

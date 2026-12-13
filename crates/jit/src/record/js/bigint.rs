@@ -266,6 +266,8 @@ pub(super) fn binary(
             helpers::call(rec, helpers::JS_BIGINT_BINARY, &[a, b, op])?
         }
     };
+    let width = |v: Value| objects::int::js_object(v).map_or(0, |_| objects::int::magnitude_bits(v));
+    rec.int_widths.push((result, width(x.value(rec)).max(width(y.value(rec)))));
     rec.set(dst, result);
     Ok(true)
 }

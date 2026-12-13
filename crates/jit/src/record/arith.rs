@@ -1442,6 +1442,9 @@ fn big_binary(rec: &mut Recorder, insn: &Insn, x: IrRef, y: IrRef, result: Value
     }
     let product = product_candidate(rec, insn, x, y, result);
     let value = access::int_binary(rec, insn, x, y)?;
+    if result.is_int() || result.is_bigint() {
+        rec.int_widths.push((value, objects::int::magnitude_bits(result)));
+    }
     rec.product_mod = product;
     rec.set(insn.a, value);
     Ok(())

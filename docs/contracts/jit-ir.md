@@ -216,7 +216,10 @@ Everything between them must have no effect (guards, loads, address and pure ari
 guard may carry flags, and an instruction there may not read an operation's result. A run
 takes at most 6 operands (`~x` is `x ^ -1`; Python immediate constants ride in the region),
 32 operations and 8 outputs; longer runs split. The outputs are the results that code or a
-snapshot after the run reads; the others are never materialised.
+snapshot after the run reads; the others are never materialised. A trace that closes as a
+loop fuses any such run; any other trace (a side trace, a stop or return tail) runs it once
+per entry with fresh outputs, so one of its operations must have seen a value of at least
+1024 bits while recording (`Recorder::int_widths`).
 
 The call `INT_FUSEDn(v0 … vn-1, site)` sits at the last guard's place, then `NE call, null`,
 then one volatile `XLOAD VALUE` per output of the result block. Every snapshot of the run is
@@ -229,8 +232,12 @@ error. Operands of either sign and any width are taken: the limb loop computes e
 two's complement over enough limbs for the widest value plus a sign bit (negative operands are
 copied negated; results are converted back), and an arbitrary-precision operand or a result
 beyond `INLINE_LIMBS` falls back to the interpreter's kernels one operation at a time (Python;
-JavaScript replays). Each output is a fresh inline magnitude, an immediate or i128 when small,
-never one of the operands.
+JavaScript replays). Operands that all fit an i128, with every value of the region within it,
+are computed on i128s; a Python region with too little work for the limb loop's setup also
+takes the interpreter's exact-int kernels one operation at a time. A limb-loop output is a
+fresh (or donated) inline magnitude, an immediate or i128 when small, never one of the
+operands; the kernels may hand an operand back (`x & x`), so the site records which outputs
+of its last run it made for itself (`FusedSite::owned`) and only those may be donated.
 
 The limb loop reads every input limb `j` before it writes any output limb `j`, so an output
 may overwrite an operand in place. After the loop optimisation and pairing, `opt::bigfuse::

@@ -1004,6 +1004,8 @@ pub struct Recorder {
     slice_use: Option<slice_use::Candidate>,
     /// A JS BigInt or Python int product whose only use is a remainder.
     product_mod: Option<js::bigint::ProductMod>,
+    /// The widest value (bits) each recorded big-int operator call saw (`opt::bigfuse`).
+    pub(crate) int_widths: Vec<(IrRef, u64)>,
     /// A BigInt sign-test diamond awaiting its immediately following MOVE or ADD.
     sign_adjust: Option<js::bigint::SignAdjust>,
     /// A guarded `str.split(old)` whose only consumer may be a builtin join.
@@ -1303,6 +1305,7 @@ impl Recorder {
             case_eq: None,
             slice_use: None,
             product_mod: None,
+            int_widths: Vec::new(),
             sign_adjust: None,
             split_join: None,
             encode_len: None,
@@ -2141,7 +2144,14 @@ impl Recorder {
     /// Run before DCE and loop copying so the ordinary passes see only the
     /// fused arithmetic and the newly shortened live ranges.
     fn finish_arithmetic(&mut self) {
+        self.finish_arithmetic_of(false);
+    }
+
+    /// [`Self::finish_arithmetic`] for a trace that closes as a loop (`looping`): its fused
+    /// big-int regions repeat, so they pay off on narrower operands.
+    fn finish_arithmetic_of(&mut self, looping: bool) {
         if !self.knobs.nosink {
+            crate::opt::bigfuse::fuse(&mut self.ir, &self.int_widths, looping);
             crate::opt::bigint::fuse(&mut self.ir);
         }
         dce::dce(&mut self.ir);
@@ -7675,7 +7685,7 @@ impl Recorder {
         }
         // Dead code goes before the loop optimisation copies it (LuaJIT runs `lj_opt_dce`
         // first too).
-        self.finish_arithmetic();
+        self.finish_arithmetic_of(true);
         let mut plain = self.ir.clone();
         full(plain.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0))?;
         // SAFETY: the recording's thread is paused at the loop header; its runtime (and its
