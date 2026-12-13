@@ -422,8 +422,10 @@ module-level native) belongs to, through `protocol::defining_module_named` (the 
 globals" item above). `port::building`
 wraps a port's `exec` so that code run while its classes are made (data attributes) reads
 the module being built (`building_global`). `port` also has the helpers the ports share
-for module-level statements: `reserve`, `bind`, `star` for `from m import *`, `str_list`,
-`builtin`, `resolve`. Visible
+for module-level statements: `reserve`, `reorder` (moves the names a port bound out of
+source order to the end in order, each entry in place: a value held only in Rust heap memory
+while the table rebuilds is freed, gc.md G1), `bind`, `star` for `from m import *`,
+`str_list`, `builtin`, `resolve`. Visible
 differences, as the plan accepts: `ABCMeta.__new__` is a builtin.
 `tests/stdlib_abc_types_port.rs` compares one report of the three modules with and without
 the ports.

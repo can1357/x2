@@ -11,8 +11,8 @@ use objects::{Gc, PyResult, list};
 use vm::VmThread;
 use vm::import::{LibraryPort, PortModule};
 
-use crate::stdlib::port::members;
-use crate::stdlib::threading::{bind, from_import, import, reorder};
+use crate::stdlib::port::{members, reorder};
+use crate::stdlib::threading::{bind, from_import, import};
 
 /// The port, registered by `stdlib::register`.
 pub static PORT: LibraryPort = LibraryPort {
@@ -90,7 +90,7 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
         let fallback = read(vm, target.module, "_PySimpleQueue")?;
         bind(vm, target, "SimpleQueue", fallback)?;
     }
-    reorder(vm, target, ORDER)
+    reorder(vm, target.namespace, ORDER)
 }
 
 

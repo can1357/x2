@@ -458,3 +458,41 @@ fn members_files_are_checked() {
         .expect("upstream's imports, lazy ones included, are members");
     assert_eq!(members.module(), "pkg.mod");
 }
+
+/// `port::reorder` moves each global it orders within the namespace. Until Dec 13 it deleted
+/// them and kept their values in a Rust `Vec`, which no collection scans, until it bound them
+/// again: the collection started when rebinding grew the table freed them (`threading`'s
+/// `_shutdown`, reached only through the module's globals, then crashed the interpreter's exit).
+#[test]
+fn reordered_globals_survive_a_collection_while_they_move() {
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    // More globals than a table has spare entries, so moving them rebuilds it.
+    static NAMES: LazyLock<Vec<String>> =
+        LazyLock::new(|| (0..64).map(|index| format!("global{index}")).collect());
+    let names: Vec<&'static str> = NAMES.iter().map(String::as_str).collect();
+    let items = 0..64_i32;
+    let namespace = dict::new(&mut vm.rt).expect("namespace");
+    let namespace = Gc::<objects::dict::Dict>::exact(namespace).expect("a new dict");
+    // Young lists only the namespace refers to, bound in the reverse order.
+    vm.rt.heap_mut().collect();
+    for (item, &name) in items.clone().zip(&names).rev() {
+        let item = Value::int(i64::from(item)).expect("a small int");
+        let value = list::from_slice(&mut vm.rt, &[item]).expect("list");
+        let key = intern::intern_static(&mut vm.rt, name).expect("name");
+        dict::setitem(&mut vm.rt, namespace, key, value).expect("bind");
+    }
+    vm.rt.heap_mut().set_stress(gc::Stress::On);
+    let reordered = builtins::stdlib::port::reorder(vm, namespace, &names);
+    vm.rt.heap_mut().set_stress(gc::Stress::Off);
+    reordered.unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    vm.rt.heap().verify().expect("every global refers to a live object");
+    let mut cursor = 0;
+    for (item, &name) in items.zip(&names) {
+        let (key, value) = dict::next_item(namespace, &mut cursor).expect("an entry per global");
+        assert_eq!(key, intern::intern_static(&mut vm.rt, name).expect("name"));
+        let value = Gc::<objects::list::List>::exact(value).expect("the bound list");
+        assert_eq!(list::item_at(value, 0), Value::int(i64::from(item)));
+    }
+}

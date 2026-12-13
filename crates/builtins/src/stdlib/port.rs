@@ -124,6 +124,23 @@ pub fn reserve(vm: &mut VmThread, namespace: Gc<Dict>, order: &[&'static str]) -
     Ok(())
 }
 
+/// Leaves `namespace` in source order: the names the port did not bind (the import system's,
+/// and those a reload keeps) first as they were, then the names of `order` it binds.
+///
+/// Each entry moves to the end in place, so its value stays reachable from the namespace when
+/// the move rebuilds the table, which can collect: a value held only in Rust heap memory
+/// meanwhile would be freed (docs/contracts/gc.md, rule G1).
+///
+/// # Errors
+/// Allocation failures.
+pub fn reorder(vm: &mut VmThread, namespace: Gc<Dict>, order: &[&'static str]) -> PyResult<()> {
+    for &name in order {
+        let key = intern::intern_static(&mut vm.rt, name)?;
+        dict::move_to_end(&mut vm.rt, namespace, key, true)?;
+    }
+    Ok(())
+}
+
 /// Binds the global `name` of `namespace`.
 ///
 /// # Errors

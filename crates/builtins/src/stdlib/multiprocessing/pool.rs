@@ -20,8 +20,8 @@ use vm::binding::protocol::{self, Global, Name};
 use vm::binding::{This, native};
 use vm::import::{LibraryPort, PortModule};
 
-use crate::stdlib::port::members;
-use crate::stdlib::threading::{arithmetic, bind, import, read, reorder};
+use crate::stdlib::port::{members, reorder};
+use crate::stdlib::threading::{arithmetic, bind, import, read};
 
 /// The port, registered by `stdlib::register`.
 pub static PORT: LibraryPort = LibraryPort {
@@ -152,5 +152,5 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     // AsyncResult = ApplyResult
     let apply_result = read(&mut vm.rt, target.module, "ApplyResult")?;
     bind(vm, target, "AsyncResult", apply_result)?;
-    reorder(vm, target, ORDER)
+    reorder(vm, target.namespace, ORDER)
 }

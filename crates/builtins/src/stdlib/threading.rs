@@ -12,7 +12,7 @@ use objects::{Exc, Gc, PyResult, Rt, attribute, call, dict, intern, list};
 use vm::VmThread;
 use vm::import::{LibraryPort, PortModule};
 
-use super::port::members;
+use super::port::{self, members};
 
 /// The port, registered by `stdlib::register`.
 pub static PORT: LibraryPort = LibraryPort {
@@ -213,24 +213,6 @@ fn call_global(vm: &mut VmThread, target: &PortModule<'_>, name: &str, args: &[V
     call::call(&mut vm.rt, function, args, Value::NONE)
 }
 
-/// Leaves the namespace in source order: the names the port did not bind (the import
-/// system's, and those a reload keeps) first as they were, then `order`.
-pub(crate) fn reorder(vm: &mut VmThread, target: &PortModule<'_>, order: &[&str]) -> PyResult<()> {
-    let namespace = target.namespace;
-    let mut ordered = Vec::with_capacity(order.len());
-    for name in order {
-        let key = intern::intern_str(&mut vm.rt, name)?;
-        if let Some(value) = dict::lookup(&mut vm.rt, namespace, key)? {
-            ordered.push((key, value));
-            dict::delitem(&mut vm.rt, namespace, key)?;
-        }
-    }
-    for (key, value) in ordered {
-        dict::setitem(&mut vm.rt, namespace, key, value)?;
-    }
-    Ok(())
-}
-
 /// Builds `threading` in the upstream order of its module body.
 fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     let os = import(vm, "os")?;
@@ -356,7 +338,7 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     let main_thread = call_global(vm, target, "_MainThread", &[])?;
     bind(vm, target, "_main_thread", main_thread)?;
 
-    reorder(vm, target, ORDER)?;
+    port::reorder(vm, target.namespace, ORDER)?;
 
     if let Some(register) = read_optional(&mut vm.rt, os, "register_at_fork")? {
         let after_fork = lookup(vm, target, "_after_fork")?;

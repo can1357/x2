@@ -16,7 +16,7 @@ use vm::VmThread;
 use vm::import::{LibraryPort, PortModule};
 
 use crate::stdlib::port::{self, members};
-use crate::stdlib::threading::{bind, import, read, reorder, small};
+use crate::stdlib::threading::{bind, import, read, small};
 
 /// The port, registered by `stdlib::register`.
 pub static PORT: LibraryPort = LibraryPort {
@@ -229,5 +229,5 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
         Err(raised) => return Err(raised),
     };
     bind(vm, target, "MAXFD", maxfd)?;
-    reorder(vm, target, ORDER)
+    port::reorder(vm, target.namespace, ORDER)
 }

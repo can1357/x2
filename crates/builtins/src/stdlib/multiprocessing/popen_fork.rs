@@ -20,7 +20,8 @@ use vm::binding::protocol::{self, Global, Name};
 use vm::binding::{This, native};
 use vm::import::{LibraryPort, PortModule};
 
-use crate::stdlib::threading::{bind, import, reorder};
+use crate::stdlib::port::reorder;
+use crate::stdlib::threading::{bind, import};
 
 /// The port, registered by `stdlib::register`.
 pub static PORT: LibraryPort = LibraryPort {
@@ -386,5 +387,5 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     bind(vm, target, "__all__", all)?;
     let class = Popen::PY.create(vm, target)?;
     bind(vm, target, "Popen", class)?;
-    reorder(vm, target, ORDER)
+    reorder(vm, target.namespace, ORDER)
 }
