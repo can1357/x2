@@ -1185,8 +1185,44 @@ impl Heap {
         {
             return None;
         }
-        self.revoke_cursor(space, release.index(), class);
-        let slot = self.take_slot(space, class, release).ok()?;
+        // Fast path: the caller just saw `cursor.take() == None`, so `cursor.held() == 0`
+        // (no unused charge to refund). Publish, refill, and take a slot in one lookup.
+        let allowed = self.slots_allowed(bytes);
+        let committed = self.arenas.committed_bytes();
+        let bit = 1_u64 << class.index();
+        let (cursor, grants) = match space {
+            Space::Shared => (
+                &mut self.cursors[release.index()][class.index()],
+                &mut self.grants[release.index()],
+            ),
+            Space::Functions => (
+                &mut self.function_cursors[class.index()],
+                &mut self.function_grants,
+            ),
+            Space::Noscan => (
+                &mut self.noscan_cursors[class.index()],
+                &mut self.noscan_grants,
+            ),
+        };
+        if (*grants & bit) != 0 {
+            debug_assert_eq!(cursor.held(), 0);
+            self.arenas.publish(cursor);
+            cursor.revoke();
+        }
+        if self.arenas.refill(cursor, space, class, allowed, release).is_err() {
+            *grants &= !bit;
+            return None;
+        }
+        *grants |= bit;
+        let granted = cursor.held();
+        let slot = cursor
+            .take(bytes, release)
+            .expect("a refilled cursor has a free slot");
+        if self.arenas.committed_bytes() > committed {
+            self.large.trim_mappings();
+        }
+        self.stats.bytes_allocated += (granted * bytes) as u64;
+        self.stats.objects_allocated += granted as u64;
         let object = Self::write_header(slot, kind, ty, class.layout());
         if matches!(payload, Payload::Zeroed) {
             zero_payload(object, size);

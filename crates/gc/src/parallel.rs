@@ -663,7 +663,7 @@ pub fn mark_parallel(
 /// sweep if no background workers are available or another heap holds the pool.
 pub fn sweep_gt_chunks_parallel(chunks: &[*mut GtChunk]) -> Vec<(Census, u32)> {
     let bg_wanted = desired_bg_workers();
-    let Ok(mut pool_guard) = POOL.try_lock() else {
+    let Ok(pool_guard) = POOL.try_lock() else {
         return chunks
             .iter()
             .map(|&gt_ptr| {
@@ -687,9 +687,9 @@ pub fn sweep_gt_chunks_parallel(chunks: &[*mut GtChunk]) -> Vec<(Census, u32)> {
         Some(p) => p.pid != pid,
         None => true,
     };
-    // Avoid spawning OS threads solely to sweep a small heap; reuse an already-warm pool
-    // starting at 24 chunks (~6 MiB) and spawn cold only for >= 96 chunks (~24 MiB).
-    if needs_init && chunks.len() < 96 {
+    // Reuse an already-warm worker pool for parallel sweep (>= 24 chunks), but never pay
+    // cold OS thread creation overhead solely for a bitmap sweep (~150 µs serial).
+    if needs_init {
         drop(pool_guard);
         return chunks
             .iter()
@@ -698,9 +698,6 @@ pub fn sweep_gt_chunks_parallel(chunks: &[*mut GtChunk]) -> Vec<(Census, u32)> {
                 unsafe { (*gt_ptr).sweep_full_release_free() }
             })
             .collect();
-    }
-    if needs_init {
-        *pool_guard = Some(spawn_pool(bg_wanted));
     }
     let pool = pool_guard.as_ref().expect("initialized pool");
     if pool.bg_workers == 0 {

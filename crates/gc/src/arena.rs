@@ -29,7 +29,9 @@ use abi::{GcFlags, GcHeader};
 use crate::error::HeapError;
 use crate::mapping::{Access, Mapping};
 use crate::size_class::{CLASS_COUNT, GT_CLASS_COUNT, SizeClass};
-use crate::span::{DirectMark, GtChunk, GtSpan, ParallelMark, SPAN_SHIFT, SPAN_SIZE, SpanMark};
+use crate::span::{
+    ALL_SPANS_MASK, DirectMark, GtChunk, GtSpan, ParallelMark, SPAN_SHIFT, SPAN_SIZE, SpanMark,
+};
 
 /// Bytes per arena chunk; chunks are aligned to their size inside the reservation.
 pub const ARENA_SIZE: usize = 1 << ARENA_SHIFT;
@@ -1547,13 +1549,13 @@ impl Arenas {
             };
             // SAFETY: tagged entry points to a live `Box<GtChunk>`.
             let gt = unsafe { &mut *gt_ptr };
-            if gt.active == u32::MAX {
+            if gt.active == ALL_SPANS_MASK {
                 self.gt_partial.pop();
                 continue;
             }
             let sub = (!gt.active).trailing_zeros() as usize;
             let span_ptr = gt.open_span(sub, class, space);
-            if gt.active == u32::MAX {
+            if gt.active == ALL_SPANS_MASK {
                 self.gt_partial.pop();
             }
             return Ok(span_ptr);
@@ -1635,7 +1637,7 @@ impl Arenas {
         // SAFETY: `gt_ptr` is a live `Box<GtChunk>` owned by `self.table[chunk]`.
         let (was_full, next_active) = unsafe {
             let gt = &mut *gt_ptr;
-            let was_full = gt.active == u32::MAX;
+            let was_full = gt.active == ALL_SPANS_MASK;
             gt.active &= !(1_u32 << sub);
             (was_full, gt.active)
         };
@@ -2078,7 +2080,7 @@ impl Arenas {
             // SAFETY: live `Box<GtChunk>` owned by `self.table`.
             let (was_full, next_active, chunk) = unsafe {
                 let gt = &mut *gt_ptr;
-                let was_full = gt.active == u32::MAX;
+                let was_full = gt.active == ALL_SPANS_MASK;
                 gt.active &= !closed_mask;
                 (was_full, gt.active, gt.chunk_index())
             };
@@ -2142,7 +2144,7 @@ impl Arenas {
         // SAFETY: live `Box<GtChunk>` owned by `self.table`.
         let (was_full, next_active, chunk) = unsafe {
             let gt = &mut *gt_ptr;
-            let was_full = gt.active == u32::MAX;
+            let was_full = gt.active == ALL_SPANS_MASK;
             gt.active &= !empty_mask;
             (was_full, gt.active, gt.chunk_index())
         };

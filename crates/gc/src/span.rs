@@ -34,17 +34,21 @@ use crate::size_class::{GT_MAGIC_SHIFT, GT_SLOT_MAGIC, SizeClass};
 
 extern crate alloc;
 
-/// `log2(SPAN_SIZE)`.
-pub const SPAN_SHIFT: u32 = 13;
+/// `log2(SPAN_SIZE)` (`14` = `16 KiB`, matching Apple Silicon's hardware page size and fitting
+/// comfortably inside L1d cache while halving refill and sweep frequency vs `8 KiB`).
+pub const SPAN_SHIFT: u32 = 14;
 
-/// Size of one Green Tea small-object span (`8 KiB`, matching Go's 1-page span).
+/// Size of one Green Tea small-object span (`16 KiB`).
 pub const SPAN_SIZE: usize = 1 << SPAN_SHIFT;
 
-/// Number of `8 KiB` Green Tea spans per `256 KiB` reservation chunk.
+/// Number of `16 KiB` Green Tea spans per `256 KiB` reservation chunk (`16`).
 pub const SPANS_PER_CHUNK: usize = ARENA_SIZE / SPAN_SIZE;
 
-/// Maximum `u64` bitmap words per `8 KiB` span (`8192 / 16 = 512 = 8 * 64`).
-pub const SPAN_WORDS: usize = 8;
+/// Bitmask covering every sub-span slot `0..SPANS_PER_CHUNK` in a [`GtChunk`].
+pub const ALL_SPANS_MASK: u32 = ((1_u64 << SPANS_PER_CHUNK) - 1) as u32;
+
+/// Maximum `u64` bitmap words per `16 KiB` span (`16384 / 16 = 1024 = 16 * 64`).
+pub const SPAN_WORDS: usize = 16;
 
 /// Sentinel `avail_idx` indicating the span is not currently on a free-slot list.
 const UNLISTED: u32 = u32::MAX;
@@ -194,32 +198,32 @@ unsafe impl Sync for GtChunk {}
 unsafe impl Send for GtChunk {}
 
 impl GtChunk {
-    /// Allocates a zeroed [`GtChunk`] descriptor for `chunk` starting at `base`.
+    /// Allocates a zeroed [`GtChunk`] descriptor for `chunk` starting at `base` directly on
+    /// the heap via `alloc_zeroed` (avoiding a ~9 KiB stack frame and `memmove`).
     pub fn new(base: NonNull<u8>, chunk: usize) -> Box<Self> {
-        let mut boxed = Box::new(Self {
-            base,
-            chunk: chunk as u32,
-            active: 0,
-            young_mask: 0,
-            old_mask: 0,
-            seen_mask: AtomicU32::new(0),
-            release_mask: 0,
-            listed_mask: 0,
-            in_young_list: false,
-            spans: [const { GtSpan::EMPTY }; SPANS_PER_CHUNK],
-            seen: [const { [const { AtomicU64::new(0) }; SPAN_WORDS] }; SPANS_PER_CHUNK],
-            scanned: [const { [const { AtomicU64::new(0) }; SPAN_WORDS] }; SPANS_PER_CHUNK],
-            old: [[0; SPAN_WORDS]; SPANS_PER_CHUNK],
-            alloc: [[0; SPAN_WORDS]; SPANS_PER_CHUNK],
-            release: None,
-            registered: None,
-            frozen: None,
-        });
-        let chunk_ptr = ptr::from_mut(&mut *boxed);
-        for span in &mut boxed.spans {
-            span.chunk_ptr = chunk_ptr;
+        let layout = alloc::alloc::Layout::new::<Self>();
+        // SAFETY: `GtChunk` is non-zero-sized; all zeroed bitmaps/masks/flags are valid, and
+        // non-zero fields (`base`, `chunk`, `spans[*].chunk_ptr`, `spans[*].avail_idx`, and the
+        // `Option<Box<_>>` headers) are explicitly initialized below before constructing `Box`.
+        let raw = unsafe { alloc::alloc::alloc_zeroed(layout) }.cast::<Self>();
+        if raw.is_null() {
+            alloc::alloc::handle_alloc_error(layout);
         }
-        boxed
+        // SAFETY: `raw` is a uniquely owned, zeroed allocation matching `Layout::new::<Self>()`.
+        unsafe {
+            ptr::addr_of_mut!((*raw).base).write(base);
+            ptr::addr_of_mut!((*raw).chunk).write(chunk as u32);
+            ptr::addr_of_mut!((*raw).release).write(None);
+            ptr::addr_of_mut!((*raw).registered).write(None);
+            ptr::addr_of_mut!((*raw).frozen).write(None);
+            let spans = ptr::addr_of_mut!((*raw).spans).cast::<GtSpan>();
+            for i in 0..SPANS_PER_CHUNK {
+                let sp = spans.add(i);
+                ptr::addr_of_mut!((*sp).chunk_ptr).write(raw);
+                ptr::addr_of_mut!((*sp).avail_idx).write(UNLISTED);
+            }
+            Box::from_raw(raw)
+        }
     }
 
     /// Reinitializes a recycled [`GtChunk`] for `(base, chunk)` without re-allocating.
@@ -532,7 +536,6 @@ impl GtChunk {
             return DirectMark::Skip;
         }
         *seen_word |= bit;
-        *self.scanned[sub][word].get_mut() |= bit;
         *self.seen_mask.get_mut() |= sub_bit;
         *span.flags.get_mut() |= FLAG_HAS_SEEN;
         if walk == Mark::Minor {
@@ -564,24 +567,6 @@ impl GtChunk {
 }
 
 impl GtSpan {
-    #[expect(
-        clippy::declare_interior_mutable_const,
-        reason = "used strictly to initialize the `[GtSpan; SPANS_PER_CHUNK]` array in `GtChunk::new`"
-    )]
-    const EMPTY: Self = Self {
-        slot_magic: 0,
-        chunk_ptr: ptr::null_mut(),
-        avail_idx: UNLISTED,
-        slot_count: 0,
-        representative: 0,
-        slot_size: 0,
-        listed_free: 0,
-        flags: AtomicU8::new(0),
-        class: 0,
-        space: 0,
-        words: 0,
-    };
-
     /// Owning [`GtChunk`] shared reference.
     #[inline(always)]
     pub fn chunk_ref(&self) -> &GtChunk {
@@ -811,13 +796,24 @@ impl GtSpan {
     pub fn free_run(&self, word: usize, free: u64, max_slots: usize) -> Range<usize> {
         let bit = free.trailing_zeros() as usize;
         let start = word * 64 + bit;
-        let limit = (start + max_slots).min(self.slot_count());
+        let slot_count = self.slot_count();
+        let limit = (start + max_slots).min(slot_count);
         let mut end = start + (free >> bit).trailing_ones() as usize;
-        while end < limit && end.is_multiple_of(64) {
-            let leading = self.free_bits(end / 64).trailing_ones() as usize;
-            end += leading;
-            if leading != 64 {
-                break;
+        if end < limit && end.is_multiple_of(64) {
+            let alloc = &self.chunk_ref().alloc[self.sub_index()];
+            while end < limit && end.is_multiple_of(64) {
+                let w = end >> 6;
+                let remaining = slot_count - end;
+                let existing = if remaining >= 64 {
+                    u64::MAX
+                } else {
+                    (1_u64 << remaining) - 1
+                };
+                let leading = (!alloc[w] & existing).trailing_ones() as usize;
+                end += leading;
+                if leading != 64 {
+                    break;
+                }
             }
         }
         start..end.min(limit)
@@ -825,10 +821,25 @@ impl GtSpan {
 
     /// First bitmap word at or after `from` with a free slot, and its free bits.
     pub fn next_free_word(&self, from: usize) -> Option<(usize, u64)> {
-        (from..self.word_count()).find_map(|word| {
-            let free = self.free_bits(word);
-            (free != 0).then_some((word, free))
-        })
+        let words = self.word_count();
+        if from >= words {
+            return None;
+        }
+        let slot_count = self.slot_count();
+        let alloc = &self.chunk_ref().alloc[self.sub_index()];
+        for word in from..words {
+            let remaining = slot_count - word * 64;
+            let existing = if remaining >= 64 {
+                u64::MAX
+            } else {
+                (1_u64 << remaining) - 1
+            };
+            let free = !alloc[word] & existing;
+            if free != 0 {
+                return Some((word, free));
+            }
+        }
+        None
     }
 
     /// Whether `slot` is marked allocated in `alloc`.
@@ -1024,14 +1035,18 @@ impl GtSpan {
                 }
             }
         } else if slots.start == 0 {
-            let full = slots.end >> 6;
+            let full = (slots.end >> 6).min(SPAN_WORDS);
             let rem = slots.end & 63;
             // SAFETY: exclusive mutator access; `alloc` is disjoint from `spans`.
+            // Use `|= u64::MAX` in a small bounded loop to keep inline stores instead of a
+            // dynamic-library `_platform_memset` call on 1..=16 `u64` words.
             unsafe {
                 let alloc = &mut (*chunk_ptr).alloc[sub];
-                alloc[..full].fill(u64::MAX);
+                for word in alloc.iter_mut().take(full) {
+                    *word |= u64::MAX;
+                }
                 if rem != 0 {
-                    alloc[full] |= (1_u64 << rem) - 1;
+                    *alloc.get_unchecked_mut(full) |= (1_u64 << rem) - 1;
                 }
             }
         } else {
@@ -1153,12 +1168,12 @@ impl GtSpan {
                 (*chunk_ptr).alloc[sub][word] = survivors;
                 if scope == Scope::Full {
                     (*chunk_ptr).old[sub][word] = survivors;
+                    *(*chunk_ptr).scanned[sub][word].get_mut() = 0;
                 }
                 if let Some(reg) = (*ptr::addr_of_mut!((*chunk_ptr).registered)).as_deref_mut() {
                     reg[sub][word] &= survivors;
                 }
                 *(*chunk_ptr).seen[sub][word].get_mut() = 0;
-                *(*chunk_ptr).scanned[sub][word].get_mut() = 0;
             }
         }
         let f = self.flags.get_mut();

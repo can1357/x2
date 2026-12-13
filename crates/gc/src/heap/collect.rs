@@ -1831,11 +1831,13 @@ impl Heap {
         while marked < budget {
             // Phase 0: If `tracer.pending` already holds a massive edge batch (e.g. from a
             // 500k-element List/Dict or large root set), hand it directly to parallel oblet
-            // marking instead of draining it serially on thread 0.
+            // marking instead of draining it serially on thread 0. Only engage worker threads
+            // on full STW majors or large slices (>= 65,536 objects) so tiny ~1 ms incremental
+            // slices avoid multi-core wakeup cycles and worker-stack RSS.
             if !self.config.stress
                 && tracer.has_no_waiting()
                 && tracer.pending().len() >= PARALLEL_EDGE_THRESHOLD
-                && budget.saturating_sub(marked) >= 4096
+                && budget.saturating_sub(marked) >= 65_536
             {
                 let mut initial = self.span_queue.take_all();
                 let rem_budget = if budget == usize::MAX {
@@ -1913,11 +1915,12 @@ impl Heap {
                 }
             }
 
-            // Phase 1b: Hand off to parallel STW Green Tea marking once enough spans are queued.
+            // Phase 1b: Hand off to parallel STW Green Tea marking once enough spans are queued
+            // and the remaining slice budget is large enough to amortize waking worker threads.
             if !self.config.stress
                 && tracer.has_no_waiting()
                 && self.span_queue.len() >= PARALLEL_SPAN_THRESHOLD
-                && budget.saturating_sub(marked) >= 4096
+                && budget.saturating_sub(marked) >= 65_536
                 && (!tried_parallel || self.span_queue.len() >= PARALLEL_SPAN_THRESHOLD * 2)
             {
                 let mut initial = self.span_queue.take_all();
