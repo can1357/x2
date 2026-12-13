@@ -1,29 +1,126 @@
 //! AArch64 NEON lowering for [`crate::opt::vector::MapPlan`].
 //!
-//! Expands `advance = ADD(prev, delta)` in place at reverse assembly time: the scalar strip
-//! through the last store has already run; the entry `add` computes `j = prev + delta`,
-//! runtime checks guard the extra range and private backing, a bounded NEON `f64x2x2` loop
-//! advances `j` by 4 per iteration while checking `TH_POLL`, and every bypass/exit lands at
-//! `done` right before `advance`'s spill store (if any) and the unchanged scalar continuation.
+//! Expands `advance = ADD(prev, delta)` in place at reverse assembly time for both
+//! `Float64Array` (`f64x2x2`, VF=2 IC=2) and `Int32Array`/`Uint32Array` (`w32x4`, VF=4 IC=1)
+//! maps with 0–2 read streams, 1 write stream, per-view private backing checks, disjoint-or-
+//! identical byte-span checks, optional uniform broadcasts, optional `i + lane` ramp, and
+//! bounded per-chunk `TH_POLL` checks.
 
-use isa::arm64::{self as enc, AddSub, Addr, Cond, FpMem, IntMem, Shift, VecBin, VecElem, Width};
+use isa::arm64::{
+    self as enc, AddSub, Addr, Cond, CondSel, FpMem, Fpr, Gpr, IntMem, MoveWide, Shift, VecBin,
+    VecElem, VecShiftImm, VecUn, Width,
+};
 use vm::js_runtime::buffers::BackingCell;
 
 use super::{Cx, FPRS, GPRS, TH, TH_POLL, TMP, TMP2, asm_error, fpr, gpr};
-use crate::asm::{AsmError, has_reg};
+use crate::asm::{AsmError, Reg, has_reg};
 use crate::ir::{Field, IrRef};
-use crate::opt::vector::{Reject, Rhs, VecOp, VectorStatus};
+use crate::opt::vector::{
+    Alias, ElemMode, MAX_NODES, MAX_READS, MAX_UNIFORMS, MapPlan, Node, Reject, VecBinOp,
+    VecShiftOp, VecUnOp, VectorStatus,
+};
 
-// Verify every offset encoded as a scaled load/store fits AArch64's alignment rules.
+// Verify scaled load/store alignment rules.
 const _: () = assert!(BackingCell::EXPORT_COUNT_OFFSET % 8 == 0);
 const _: () = assert!(Field::JsTaLength.offset() % 8 == 0);
 const _: () = assert!(Field::JsTaCell.offset() % 8 == 0);
 const _: () = assert!(Field::JsTaByteEnd.offset() % 8 == 0);
 const _: () = assert!(Field::BackingByteLen.offset() % 8 == 0);
 
-/// Conservative free-register floor required before touching register allocation.
-const MIN_FREE_GPRS: u32 = 5;
-const MIN_FREE_FPRS: u32 = 4;
+/// Conservative minimum buffer room before emitting a multi-stream vector macro.
+const MIN_BUFFER_BYTES: usize = 560;
+const MAX_TEMP_SLOTS: usize = 8;
+
+/// Virtual register assignment for each DAG node.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum VSlot {
+    Temp(u8),
+    Uniform(u8),
+    Ramp,
+}
+
+/// Precomputed register schedule over `plan.nodes[..plan.node_count]`.
+struct DagSchedule {
+    slot: [VSlot; MAX_NODES],
+    peak_temps: u8,
+}
+
+fn schedule_dag(plan: &MapPlan) -> Option<DagSchedule> {
+    let n = usize::from(plan.node_count);
+    let mut last_use = [0_usize; MAX_NODES];
+    for (i, node) in plan.nodes[..n].iter().enumerate() {
+        match *node {
+            Node::Un { a, .. } | Node::ShiftImm { a, .. } => {
+                last_use[usize::from(a)] = i;
+            }
+            Node::Bin { a, b, .. } => {
+                last_use[usize::from(a)] = i;
+                last_use[usize::from(b)] = i;
+            }
+            Node::Load(_) | Node::Uniform(_) | Node::Ramp => {}
+        }
+    }
+    if n > 0 {
+        last_use[n - 1] = n; // root is consumed by the store after node n-1
+    }
+
+    let mut slot = [VSlot::Ramp; MAX_NODES];
+    let mut in_use = 0_u16;
+    let mut peak = 0_u8;
+    let max_temps = match plan.mode {
+        ElemMode::F64 => 5,
+        ElemMode::W32 => MAX_TEMP_SLOTS,
+    };
+
+    for i in 0..n {
+        match plan.nodes[i] {
+            Node::Uniform(u) => {
+                slot[i] = VSlot::Uniform(u);
+                continue;
+            }
+            Node::Ramp => {
+                slot[i] = VSlot::Ramp;
+                continue;
+            }
+            Node::Un { a, .. } | Node::ShiftImm { a, .. } => {
+                let ai = usize::from(a);
+                if last_use[ai] == i
+                    && let VSlot::Temp(t) = slot[ai]
+                {
+                    in_use &= !(1_u16 << t);
+                }
+            }
+            Node::Bin { a, b, .. } => {
+                for op in [a, b] {
+                    let oi = usize::from(op);
+                    if last_use[oi] == i
+                        && let VSlot::Temp(t) = slot[oi]
+                    {
+                        in_use &= !(1_u16 << t);
+                    }
+                }
+            }
+            Node::Load(_) => {}
+        }
+        // Pick lowest free temporary slot.
+        let mut chosen = None;
+        for t in 0..max_temps {
+            if (in_use & (1_u16 << t)) == 0 {
+                chosen = Some(t as u8);
+                break;
+            }
+        }
+        let t = chosen?;
+        in_use |= 1_u16 << t;
+        peak = peak.max(t + 1);
+        slot[i] = VSlot::Temp(t);
+    }
+
+    Some(DagSchedule {
+        slot,
+        peak_temps: peak,
+    })
+}
 
 /// Attempts to emit the NEON map macro for `advance` (`r`).
 ///
@@ -37,85 +134,171 @@ pub(super) fn emit_map(cx: &mut Cx<'_, '_>, r: IrRef) -> Result<bool, AsmError> 
     if plan.advance != r {
         return Ok(false);
     }
+    let Some(sched) = schedule_dag(&plan) else {
+        cx.vector_status = Some(VectorStatus::Rejected(Reject::Pressure));
+        return Ok(false);
+    };
+
+    // Collect distinct GPR inputs (excluding `dst`): limit, prev, write.first, write.view,
+    // distinct read firsts/views, and W32 uniform scalars.
+    let mut gpr_refs = [IrRef(0); 12];
+    let mut gpr_count = 0_usize;
+    let mut add_gpr = |rf: IrRef| -> usize {
+        for i in 0..gpr_count {
+            if gpr_refs[i] == rf {
+                return i;
+            }
+        }
+        let idx = gpr_count;
+        gpr_refs[idx] = rf;
+        gpr_count += 1;
+        idx
+    };
+
+    let idx_limit = add_gpr(plan.limit);
+    let idx_first_w = add_gpr(plan.write.first);
+    let idx_view_w = add_gpr(plan.write.view);
+    let mut idx_first_r = [0_usize; MAX_READS];
+    let mut idx_view_r = [0_usize; MAX_READS];
+    for s in 0..usize::from(plan.read_count) {
+        idx_first_r[s] = add_gpr(plan.reads[s].first);
+        idx_view_r[s] = add_gpr(plan.reads[s].view);
+    }
+    let mut idx_uni_gpr = [0_usize; MAX_UNIFORMS];
+    if plan.mode == ElemMode::W32 {
+        for u in 0..usize::from(plan.uniform_count) {
+            idx_uni_gpr[u] = add_gpr(plan.uniforms[u]);
+        }
+    }
+    let idx_prev = add_gpr(plan.prev);
+
+    let need_gprs = (1 + gpr_count as u32).max(5);
+    let q_per_temp = match plan.mode {
+        ElemMode::F64 => 2_u32,
+        ElemMode::W32 => 1_u32,
+    };
+    let scratch_q = u32::from(sched.peak_temps) * q_per_temp
+        + u32::from(plan.uniform_count)
+        + if plan.uses_ramp { 2 } else { 0 };
+    let scalar_fprs = if plan.mode == ElemMode::F64 {
+        u32::from(plan.uniform_count)
+    } else {
+        0
+    };
+    let need_fprs = (scratch_q + scalar_fprs).max(4);
 
     // Preflight register availability before any RA mutation or code emission.
     let free_gprs = GPRS.intersect(cx.free).minus(cx.excluded).minus(cx.phiset);
     let free_fprs = FPRS.intersect(cx.free).minus(cx.excluded).minus(cx.phiset);
-    if free_gprs.len() < MIN_FREE_GPRS || free_fprs.len() < MIN_FREE_FPRS {
+    if free_gprs.len() < need_gprs || free_fprs.len() < need_fprs {
         cx.vector_status = Some(VectorStatus::Rejected(Reject::Pressure));
         return Ok(false);
     }
-    // Confirm the destination and input refs have no conflicting fixed register assignments.
     if has_reg(cx.reg(r)) {
         let fixed_dst = cx.reg(r);
-        for input in [plan.prev, plan.view, plan.first, plan.limit] {
-            if cx.reg(input) == fixed_dst {
+        for &inp in &gpr_refs[..gpr_count] {
+            if cx.reg(inp) == fixed_dst {
                 cx.vector_status = Some(VectorStatus::Rejected(Reject::Pressure));
                 return Ok(false);
             }
         }
     }
+    if cx.be.e.pos() < MIN_BUFFER_BYTES {
+        return Err(AsmError::McodeFull);
+    }
 
     // Allocate destination first (emits any spill store of `advance` right after `done`).
     let dst = cx.dest(r, GPRS)?;
     let mut allow_gpr = GPRS.without(dst).minus(cx.phiset);
-    let limit_reg = cx.alloc1(plan.limit, allow_gpr)?;
-    allow_gpr = allow_gpr.without(limit_reg);
-    let first_reg = cx.alloc1(plan.first, allow_gpr)?;
-    allow_gpr = allow_gpr.without(first_reg);
-    let view_reg = cx.alloc1(plan.view, allow_gpr)?;
-    allow_gpr = allow_gpr.without(view_reg);
-    let prev_reg = cx.alloc1(plan.prev, allow_gpr)?;
-
-    // Check pairwise distinctness of all allocated GPRs (alloc1 ignores allow for already
-    // resident refs).
-    let gprs = [dst, limit_reg, first_reg, view_reg, prev_reg];
-    for i in 0..gprs.len() {
-        for j in (i + 1)..gprs.len() {
-            if gprs[i] == gprs[j] {
+    let mut gpr_regs = [0_u8; 12];
+    for i in 0..gpr_count {
+        let reg = cx.alloc1(gpr_refs[i], allow_gpr)?;
+        allow_gpr = allow_gpr.without(reg);
+        gpr_regs[i] = reg;
+    }
+    // Check pairwise distinctness of `dst` and all allocated GPRs.
+    for i in 0..gpr_count {
+        if gpr_regs[i] == dst {
+            return Err(AsmError::BadAllocation);
+        }
+        for j in (i + 1)..gpr_count {
+            if gpr_regs[i] == gpr_regs[j] {
                 return Err(AsmError::BadAllocation);
             }
         }
     }
 
-    // Allocate optional uniform scalar FPR and distinct vector scratch FPRs.
+    // Allocate F64 uniform scalar FPRs (if any) and scratch Q registers.
     let mut allow_fpr = FPRS.minus(cx.phiset);
-    let uniform_reg = match plan.uniform {
-        Some(u) => {
-            let reg = cx.alloc1(u, allow_fpr)?;
+    let mut uni_scalar_fpr = [0_u8; MAX_UNIFORMS];
+    if plan.mode == ElemMode::F64 {
+        for u in 0..usize::from(plan.uniform_count) {
+            let reg = cx.alloc1(plan.uniforms[u], allow_fpr)?;
             allow_fpr = allow_fpr.without(reg);
-            Some(reg)
+            uni_scalar_fpr[u] = reg;
         }
-        None => None,
-    };
-    let q_a = cx.scratch(allow_fpr)?;
-    allow_fpr = allow_fpr.without(q_a);
-    let q_b = cx.scratch(allow_fpr)?;
-    allow_fpr = allow_fpr.without(q_b);
-    let q_k = if uniform_reg.is_some() {
-        let reg = cx.scratch(allow_fpr)?;
-        Some(reg)
+    }
+    let mut temp_qa = [0_u8; MAX_TEMP_SLOTS];
+    let mut temp_qb = [0_u8; MAX_TEMP_SLOTS];
+    for t in 0..usize::from(sched.peak_temps) {
+        let ra = cx.scratch(allow_fpr)?;
+        allow_fpr = allow_fpr.without(ra);
+        temp_qa[t] = ra;
+        if plan.mode == ElemMode::F64 {
+            let rb = cx.scratch(allow_fpr)?;
+            allow_fpr = allow_fpr.without(rb);
+            temp_qb[t] = rb;
+        }
+    }
+    let mut uni_q = [0_u8; MAX_UNIFORMS];
+    for u in 0..usize::from(plan.uniform_count) {
+        let rq = cx.scratch(allow_fpr)?;
+        allow_fpr = allow_fpr.without(rq);
+        uni_q[u] = rq;
+    }
+    let (ramp_q, four_q) = if plan.uses_ramp {
+        let rr = cx.scratch(allow_fpr)?;
+        allow_fpr = allow_fpr.without(rr);
+        let rf = cx.scratch(allow_fpr)?;
+        (Some(rr), Some(rf))
     } else {
-        None
+        (None, None)
     };
 
-    // Sanity check distinctness of FPRs.
-    if q_a == q_b
-        || uniform_reg.is_some_and(|u| u == q_a || u == q_b)
-        || q_k.is_some_and(|k| k == q_a || k == q_b || uniform_reg == Some(k))
-    {
-        return Err(AsmError::BadAllocation);
-    }
+    let reg_a = |v: VSlot| -> Result<Fpr, AsmError> {
+        Ok(fpr(match v {
+            VSlot::Temp(t) => temp_qa[usize::from(t)],
+            VSlot::Uniform(u) => uni_q[usize::from(u)],
+            VSlot::Ramp => ramp_q.ok_or(AsmError::BadAllocation)?,
+        }))
+    };
+    let reg_b = |v: VSlot| -> Result<Fpr, AsmError> {
+        Ok(fpr(match v {
+            VSlot::Temp(t) => temp_qb[usize::from(t)],
+            VSlot::Uniform(u) => uni_q[usize::from(u)],
+            VSlot::Ramp => return Err(AsmError::BadAllocation),
+        }))
+    };
 
     // Record `done` AFTER `dest` and all allocations, so every bypass runs any spill store.
     let done = cx.be.e.addr();
     let dst_g = gpr(dst);
-    let prev_g = gpr(prev_reg);
-    let view_g = gpr(view_reg);
-    let first_g = gpr(first_reg);
-    let limit_g = gpr(limit_reg);
-    let qa = fpr(q_a);
-    let qb = fpr(q_b);
+    let prev_g = gpr(gpr_regs[idx_prev]);
+    let limit_g = gpr(gpr_regs[idx_limit]);
+    let first_w_g = gpr(gpr_regs[idx_first_w]);
+    let view_w_g = gpr(gpr_regs[idx_view_w]);
+    let shift = plan.mode.shift();
+
+    // Determine whether the write store can reuse TMP from the last Load node in forward order.
+    let last_load_stream = plan.nodes[..usize::from(plan.node_count)]
+        .iter()
+        .rev()
+        .find_map(|n| match *n {
+            Node::Load(s) => Some(s),
+            _ => None,
+        });
+    let store_reuses_addr =
+        last_load_stream.is_some_and(|s| plan.reads[usize::from(s)].first == plan.write.first);
 
     // ── Inner loop (emitted backwards from `b.hs again` up to `again:`) ───────────────
     cx.be.emit(enc::b_cond(Cond::Hs, 0))?;
@@ -133,65 +316,319 @@ pub(super) fn emit_map(cx: &mut Cx<'_, '_>, r: IrRef) -> Result<bool, AsmError> 
     ))?;
     cx.be
         .emit(enc::add_imm(AddSub::Add, Width::X, dst_g, dst_g, 4, false))?;
-    cx.be
-        .emit(enc::ldst_q(FpMem::Str, qb, Addr::Scaled(TMP, 16)))?;
-    cx.be
-        .emit(enc::ldst_q(FpMem::Str, qa, Addr::Scaled(TMP, 0)))?;
 
-    for step in plan.ops[..usize::from(plan.op_count)].iter().rev() {
-        let op = match step.op {
-            VecOp::Fadd => VecBin::Fadd,
-            VecOp::Fsub => VecBin::Fsub,
-            VecOp::Fmul => VecBin::Fmul,
-        };
-        let (rn_a, rm_a, rn_b, rm_b) = match step.rhs {
-            Rhs::SelfLane => (qa, qa, qb, qb),
-            Rhs::Uniform => {
-                let qk = fpr(q_k.ok_or(AsmError::BadAllocation)?);
-                if step.swap {
-                    (qk, qa, qk, qb)
-                } else {
-                    (qa, qk, qb, qk)
-                }
-            }
-        };
-        cx.be
-            .emit(Ok(enc::vec_bin(op, VecElem::D, true, qb, rn_b, rm_b)))?;
-        cx.be
-            .emit(Ok(enc::vec_bin(op, VecElem::D, true, qa, rn_a, rm_a)))?;
+    if let (Some(rr), Some(rf)) = (ramp_q, four_q) {
+        cx.be.emit(Ok(enc::vec_bin(
+            VecBin::Add,
+            VecElem::S,
+            true,
+            fpr(rr),
+            fpr(rr),
+            fpr(rf),
+        )))?;
     }
 
-    cx.be
-        .emit(enc::ldst_q(FpMem::Ldr, qb, Addr::Scaled(TMP, 16)))?;
-    cx.be
-        .emit(enc::ldst_q(FpMem::Ldr, qa, Addr::Scaled(TMP, 0)))?;
-    cx.be.emit(enc::add_shifted(
-        AddSub::Add,
-        Width::X,
-        TMP,
-        first_g,
-        dst_g,
-        Shift::Lsl,
-        3,
-    ))?;
+    // Emit write store of root node.
+    let root_slot = sched.slot[usize::from(plan.node_count) - 1];
+    match plan.mode {
+        ElemMode::F64 => {
+            cx.be
+                .emit(enc::ldst_q(FpMem::Str, reg_b(root_slot)?, Addr::Scaled(TMP, 16)))?;
+            cx.be
+                .emit(enc::ldst_q(FpMem::Str, reg_a(root_slot)?, Addr::Scaled(TMP, 0)))?;
+        }
+        ElemMode::W32 => {
+            cx.be
+                .emit(enc::ldst_q(FpMem::Str, reg_a(root_slot)?, Addr::Scaled(TMP, 0)))?;
+        }
+    }
+    if !store_reuses_addr {
+        cx.be.emit(enc::add_shifted(
+            AddSub::Add,
+            Width::X,
+            TMP,
+            first_w_g,
+            dst_g,
+            Shift::Lsl,
+            shift,
+        ))?;
+    }
+
+    // Emit DAG nodes in reverse order (from node_count-1 down to 0).
+    for i in (0..usize::from(plan.node_count)).rev() {
+        let dst_slot = sched.slot[i];
+        match plan.nodes[i] {
+            Node::Uniform(_) | Node::Ramp => {}
+            Node::Load(s) => {
+                let first_s_g = gpr(gpr_regs[idx_first_r[usize::from(s)]]);
+                match plan.mode {
+                    ElemMode::F64 => {
+                        cx.be.emit(enc::ldst_q(
+                            FpMem::Ldr,
+                            reg_b(dst_slot)?,
+                            Addr::Scaled(TMP, 16),
+                        ))?;
+                        cx.be.emit(enc::ldst_q(
+                            FpMem::Ldr,
+                            reg_a(dst_slot)?,
+                            Addr::Scaled(TMP, 0),
+                        ))?;
+                    }
+                    ElemMode::W32 => {
+                        cx.be.emit(enc::ldst_q(
+                            FpMem::Ldr,
+                            reg_a(dst_slot)?,
+                            Addr::Scaled(TMP, 0),
+                        ))?;
+                    }
+                }
+                cx.be.emit(enc::add_shifted(
+                    AddSub::Add,
+                    Width::X,
+                    TMP,
+                    first_s_g,
+                    dst_g,
+                    Shift::Lsl,
+                    shift,
+                ))?;
+            }
+            Node::Un { op, a } => {
+                let rd = reg_a(dst_slot)?;
+                let rn = reg_a(sched.slot[usize::from(a)])?;
+                let (uop, elem) = match op {
+                    VecUnOp::Bnot => (VecUn::Not, VecElem::B),
+                    VecUnOp::Neg => (VecUn::Neg, VecElem::S),
+                };
+                cx.be.emit(Ok(enc::vec_un(uop, elem, true, rd, rn)))?;
+            }
+            Node::ShiftImm { op, a, amount } => {
+                let rd = reg_a(dst_slot)?;
+                let rn = reg_a(sched.slot[usize::from(a)])?;
+                let sop = match op {
+                    VecShiftOp::Shl => VecShiftImm::Shl,
+                    VecShiftOp::Sshr => VecShiftImm::Sshr,
+                    VecShiftOp::Ushr => VecShiftImm::Ushr,
+                };
+                cx.be.emit(enc::vec_shift_imm(
+                    sop,
+                    VecElem::S,
+                    true,
+                    rd,
+                    rn,
+                    u32::from(amount),
+                ))?;
+            }
+            Node::Bin { op, a, b } => {
+                let sa = sched.slot[usize::from(a)];
+                let sb = sched.slot[usize::from(b)];
+                match plan.mode {
+                    ElemMode::F64 => {
+                        let vop = match op {
+                            VecBinOp::Fadd => VecBin::Fadd,
+                            VecBinOp::Fsub => VecBin::Fsub,
+                            VecBinOp::Fmul => VecBin::Fmul,
+                            _ => return Err(AsmError::BadIr("non-f64 op in f64 map")),
+                        };
+                        cx.be.emit(Ok(enc::vec_bin(
+                            vop,
+                            VecElem::D,
+                            true,
+                            reg_b(dst_slot)?,
+                            reg_b(sa)?,
+                            reg_b(sb)?,
+                        )))?;
+                        cx.be.emit(Ok(enc::vec_bin(
+                            vop,
+                            VecElem::D,
+                            true,
+                            reg_a(dst_slot)?,
+                            reg_a(sa)?,
+                            reg_a(sb)?,
+                        )))?;
+                    }
+                    ElemMode::W32 => {
+                        let (vop, elem) = match op {
+                            VecBinOp::Add => (VecBin::Add, VecElem::S),
+                            VecBinOp::Sub => (VecBin::Sub, VecElem::S),
+                            VecBinOp::Mul => (VecBin::Mul, VecElem::S),
+                            VecBinOp::Band => (VecBin::And, VecElem::B),
+                            VecBinOp::Bor => (VecBin::Orr, VecElem::B),
+                            VecBinOp::Bxor => (VecBin::Eor, VecElem::B),
+                            _ => return Err(AsmError::BadIr("non-w32 op in w32 map")),
+                        };
+                        cx.be.emit(Ok(enc::vec_bin(
+                            vop,
+                            elem,
+                            true,
+                            reg_a(dst_slot)?,
+                            reg_a(sa)?,
+                            reg_a(sb)?,
+                        )))?;
+                    }
+                }
+            }
+        }
+    }
+
+    // Per-chunk poll check at top of `again:`.
     cx.be.e.cbz(true, Width::W, TMP, done).map_err(asm_error)?;
     cx.be
         .emit(enc::ldst(IntMem::Ldrh, TMP, Addr::Scaled(TH, TH_POLL)))?;
 
-    // Patch `b.hs again` now that `again:`'s buffer offset is known.
+    // Patch `b.hs again`.
     let again_pos = cx.be.e.pos();
     let back_word = cx.be.word_at(back_branch_pos);
     let back_offset = again_pos as i64 - back_branch_pos as i64;
-    let patched = enc::with_branch_offset(back_word, back_offset)
-        .map_err(|_| AsmError::BranchRange)?;
+    let patched =
+        enc::with_branch_offset(back_word, back_offset).map_err(|_| AsmError::BranchRange)?;
     cx.be.patch(back_branch_pos, patched);
 
-    // ── Broadcast uniform scalar (if any) ─────────────────────────────────────────────
-    if let (Some(u_reg), Some(k_reg)) = (uniform_reg, q_k) {
-        cx.be.emit(Ok(enc::dup_low_2d(fpr(k_reg), fpr(u_reg))))?;
+    // ── One-time ramp initialization (W32 mode, emitted backwards) ────────────────────
+    if let (Some(rr), Some(rf)) = (ramp_q, four_q) {
+        let rr = fpr(rr);
+        let rf = fpr(rf);
+        // vFour.4s = [4, 4, 4, 4]
+        cx.be.emit(enc::dup_gpr(VecElem::S, rf, TMP))?;
+        cx.be
+            .emit(enc::move_wide(MoveWide::Movz, Width::W, TMP, 4, 0))?;
+        // vRamp.4s = [j, j+1, j+2, j+3]
+        for lane in (1..=3_u32).rev() {
+            cx.be.emit(enc::ins_gpr(VecElem::S, rr, lane, TMP))?;
+            cx.be
+                .emit(enc::add_imm(AddSub::Add, Width::W, TMP, dst_g, lane, false))?;
+        }
+        cx.be.emit(enc::dup_gpr(VecElem::S, rr, dst_g))?;
     }
 
-    // ── Runtime guard checks (emitted backwards, all bypassing to `done`) ─────────────
+    // ── One-time uniform broadcasts (emitted backwards) ───────────────────────────────
+    for u in (0..usize::from(plan.uniform_count)).rev() {
+        let qk = fpr(uni_q[u]);
+        match plan.mode {
+            ElemMode::F64 => {
+                cx.be
+                    .emit(Ok(enc::dup_low_2d(qk, fpr(uni_scalar_fpr[u]))))?;
+            }
+            ElemMode::W32 => {
+                cx.be
+                    .emit(enc::dup_gpr(VecElem::S, qk, gpr(gpr_regs[idx_uni_gpr[u]])))?;
+            }
+        }
+    }
+
+    // ── Runtime disjoint-or-identical byte-span checks (emitted backwards) ────────────
+    if plan.span_check_count() > 0 {
+        for s in (0..usize::from(plan.read_count)).rev() {
+            if plan.read_alias[s] != Alias::NeedsSpanCheck {
+                continue;
+            }
+            let first_r_g = gpr(gpr_regs[idx_first_r[s]]);
+            let skip = cx.be.e.addr();
+            // if 0 < |first_r - first_w| <u ((n - j) << shift): goto done
+            cx.be.e.b_cond(Cond::Lo, done).map_err(asm_error)?;
+            cx.be
+                .emit(enc::cmp(Width::X, TMP, TMP2, Shift::Lsl, shift))?;
+            cx.be.emit(enc::cond_select(
+                CondSel::Csneg,
+                Width::X,
+                TMP,
+                TMP,
+                TMP,
+                Cond::Hs,
+            ))?;
+            cx.be.e.cbz(false, Width::X, TMP, skip).map_err(asm_error)?;
+            cx.be.emit(enc::add_shifted(
+                AddSub::Subs,
+                Width::X,
+                TMP,
+                first_r_g,
+                first_w_g,
+                Shift::Lsl,
+                0,
+            ))?;
+        }
+        // TMP2 = n - j (used by cmp TMP, TMP2, lsl #shift above)
+        cx.be.emit(enc::add_shifted(
+            AddSub::Sub,
+            Width::X,
+            TMP2,
+            limit_g,
+            dst_g,
+            Shift::Lsl,
+            0,
+        ))?;
+    }
+
+    // ── Per-view private backing and bounds checks (emitted backwards) ────────────────
+    let mut views_to_check: [Reg; 3] = [0; 3];
+    let mut nviews = 0_usize;
+    views_to_check[nviews] = gpr_regs[idx_view_w];
+    nviews += 1;
+    for s in 0..usize::from(plan.read_count) {
+        let vr = gpr_regs[idx_view_r[s]];
+        if !views_to_check[..nviews].contains(&vr) {
+            views_to_check[nviews] = vr;
+            nviews += 1;
+        }
+    }
+    let _ = view_w_g;
+    for &vr in views_to_check[..nviews].iter().rev() {
+        emit_view_check(cx, gpr(vr), limit_g, done)?;
+    }
+
+    // ── Range & threshold checks (emitted backwards) ──────────────────────────────────
+    // if n - j < threshold: goto done
+    cx.be.e.b_cond(Cond::Lo, done).map_err(asm_error)?;
+    cx.be
+        .emit(enc::cmp_imm(Width::X, TMP, plan.threshold, false))?;
+    cx.be.emit(enc::add_shifted(
+        AddSub::Sub,
+        Width::X,
+        TMP,
+        limit_g,
+        dst_g,
+        Shift::Lsl,
+        0,
+    ))?;
+
+    // if (n >>logical 31) != 0: goto done
+    cx.be.e.b_cond(Cond::Ne, done).map_err(asm_error)?;
+    cx.be
+        .emit(enc::tst_imm(Width::X, limit_g, !0x7fff_ffff_u64))?;
+
+    // if j >=u n: goto done
+    cx.be.e.b_cond(Cond::Hs, done).map_err(asm_error)?;
+    cx.be
+        .emit(enc::cmp(Width::X, dst_g, limit_g, Shift::Lsl, 0))?;
+
+    // if j == 0: goto done
+    cx.be.e.cbz(false, Width::X, dst_g, done).map_err(asm_error)?;
+
+    // ── Original exact 64-bit scalar add: j = prev + delta ────────────────────────────
+    cx.be.emit(enc::add_imm(
+        AddSub::Add,
+        Width::X,
+        dst_g,
+        prev_g,
+        u32::from(plan.delta),
+        false,
+    ))?;
+
+    cx.vector_status = Some(VectorStatus::Emitted {
+        mode: plan.mode,
+        scalar_strip: plan.scalar_strip,
+        op_count: plan.alu_ops,
+        threshold: plan.threshold,
+    });
+    Ok(true)
+}
+
+/// Emits the 15-instruction private-backing & bounds check for one typed-array view (backwards).
+fn emit_view_check(
+    cx: &mut Cx<'_, '_>,
+    view_g: Gpr,
+    limit_g: Gpr,
+    done: u64,
+) -> Result<(), AsmError> {
     // if v.JsTaByteEnd >u cell.BackingByteLen: goto done
     cx.be.e.b_cond(Cond::Hi, done).map_err(asm_error)?;
     cx.be
@@ -252,51 +689,7 @@ pub(super) fn emit_map(cx: &mut Cx<'_, '_>, r: IrRef) -> Result<bool, AsmError> 
         IntMem::Ldrb,
         TMP,
         Addr::Scaled(view_g, Field::JsTaFlags.offset() as i64),
-    ))?;
-
-    // if n - j < threshold: goto done
-    cx.be.e.b_cond(Cond::Lo, done).map_err(asm_error)?;
-    cx.be
-        .emit(enc::cmp_imm(Width::X, TMP, plan.threshold, false))?;
-    cx.be.emit(enc::add_shifted(
-        AddSub::Sub,
-        Width::X,
-        TMP,
-        limit_g,
-        dst_g,
-        Shift::Lsl,
-        0,
-    ))?;
-
-    // if (n >>logical 31) != 0: goto done
-    cx.be.e.b_cond(Cond::Ne, done).map_err(asm_error)?;
-    cx.be
-        .emit(enc::tst_imm(Width::X, limit_g, !0x7fff_ffff_u64))?;
-
-    // if j >=u n: goto done
-    cx.be.e.b_cond(Cond::Hs, done).map_err(asm_error)?;
-    cx.be
-        .emit(enc::cmp(Width::X, dst_g, limit_g, Shift::Lsl, 0))?;
-
-    // if j == 0: goto done
-    cx.be.e.cbz(false, Width::X, dst_g, done).map_err(asm_error)?;
-
-    // ── Original exact 64-bit scalar add: j = prev + delta ────────────────────────────
-    cx.be.emit(enc::add_imm(
-        AddSub::Add,
-        Width::X,
-        dst_g,
-        prev_g,
-        u32::from(plan.delta),
-        false,
-    ))?;
-
-    cx.vector_status = Some(VectorStatus::Emitted {
-        scalar_strip: plan.scalar_strip,
-        op_count: plan.op_count,
-        threshold: plan.threshold,
-    });
-    Ok(true)
+    ))
 }
 
 #[cfg(test)]
@@ -307,12 +700,10 @@ mod tests {
     use crate::asm::{Input, VectorStatus, assemble};
     use crate::ir::parse::parse;
     use crate::ir::{IrOp, IrRef};
+    use crate::opt::vector::ElemMode;
 
     #[test]
     fn done_label_sits_before_advance_spill_store_and_all_bypasses_target_it() {
-        // Canonical S=1 post-test map IR; we verify that every forward bypass in `advance`'s
-        // emitted machine code targets `done`, right at the end of `advance`'s region (where
-        // `cx.dest` places any spill store of `advance`).
         let text = "\
 trace 1 start 4
 k K001 none KPRI
@@ -367,18 +758,28 @@ snap 3 ins 0019 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0017 ]
         let (assembled, _) = assemble(&mut ir, be, input).expect("assembles");
         let marks = assembled.marks.expect("marks");
         let (adv_ref, status) = marks.vector.expect("vector status");
-        assert!(matches!(status, VectorStatus::Emitted { scalar_strip: 1, op_count: 1, .. }));
+        assert!(matches!(
+            status,
+            VectorStatus::Emitted {
+                mode: ElemMode::F64,
+                scalar_strip: 1,
+                op_count: 1,
+                ..
+            }
+        ));
         assert_eq!(ir.op(adv_ref), IrOp::ADD);
 
-        // Locate advance's machine code slice: from advance's mark start up to the next
-        // mark's start (in backward assembly order, marks.ins has later instructions first).
         let idx = marks
             .ins
             .iter()
             .position(|&(r, _)| r == adv_ref)
             .expect("advance mark");
         let adv_start = marks.ins[idx].1;
-        let adv_end = if idx == 0 { marks.tail } else { marks.ins[idx - 1].1 };
+        let adv_end = if idx == 0 {
+            marks.tail
+        } else {
+            marks.ins[idx - 1].1
+        };
         let mut forward_targets = Vec::new();
         let mut back_branches = 0_usize;
         let mut saw_ldr_q = false;
@@ -415,7 +816,6 @@ snap 3 ins 0019 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0017 ]
         assert!(saw_ldr_q && saw_str_q && saw_fadd_2d);
         assert_eq!(back_branches, 1, "exactly one internal vector backedge");
         assert!(!forward_targets.is_empty());
-        // Every forward bypass lands at `adv_end` (the exact start of any spill store / next ins).
         for t in forward_targets {
             assert_eq!(t, adv_end, "bypass target {t:#x} != done {adv_end:#x}");
         }

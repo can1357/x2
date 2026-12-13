@@ -1724,3 +1724,128 @@ fn javascript_vector_map_differential_fuzz_matches_scalar_jit_and_interpreter() 
         assert_eq!(lang, interp_lang, "FUZZ_LANG mismatch under {flags:?}");
     }
 }
+
+/// Increment 2: bounded affine streams (up to 2 reads, 1 write) and 4x32 integer maps hit on
+/// AArch64 (`f64_add`, `f64_axpy`, `f64_axpy3`, `i32_add`, `i32_xor_mix`, `u32_imul_xor`,
+/// `u32_shifts_all`, `i32_ramp`), reject mixed widths, preserve original exit PCs, and match
+/// scalar JIT + interpreter across all Step 2 risk cases (overlaps at +/-1 & +/-VF, distinct
+/// views over identical bytes, detached/shrunk/short views, high-bit shifts 0/31/32/63, tails).
+#[test]
+fn javascript_vector_streams_and_w32_maps_hit_and_handle_risks() {
+    let program = data!("jit_shape_js_vector_streams.js");
+
+    let (interp_out, _) = run_env(&["--jit=off", "--baseline=off"], &[("X2_JIT_VEC", "0")], program);
+    let (scalar_out, _) = run_env(&["--jit=on", "--baseline=off"], &[("X2_JIT_VEC", "0")], program);
+    let (vec_out, _) = run_env(&["--jit=on", "--baseline=off"], &[("X2_JIT_VEC", "1")], program);
+    assert_eq!(scalar_out, interp_out, "scalar JIT vs interpreter");
+    assert_eq!(vec_out, scalar_out, "vector JIT vs scalar JIT");
+
+    for flags in [
+        TIERS[2],
+        TIERS[3],
+        &["--jit=on", "--baseline=off", "--deopt-stress"][..],
+        &["--jit=on", "--baseline=on", "--deopt-stress"][..],
+    ] {
+        let (out, _) = run_env(flags, &[("X2_JIT_VEC", "1")], program);
+        assert_eq!(out, interp_out, "mismatch under {flags:?}");
+    }
+
+    let (asm_off, _) = run_env(
+        &["--jit=on", "--baseline=off", "--jit-dump=asm"],
+        &[("X2_JIT_VEC", "0")],
+        program,
+    );
+    let (asm_on, _) = run_env(
+        &["--jit=on", "--baseline=off", "--jit-dump=asm"],
+        &[("X2_JIT_VEC", "1")],
+        program,
+    );
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        for (name, mode_tag, lane_marker) in [
+            ("f64_add", ";; vector: f64x2x2 ", ".2d"),
+            ("f64_axpy", ";; vector: f64x2x2 ", ".2d"),
+            ("f64_axpy3", ";; vector: f64x2x2 ", ".2d"),
+            ("i32_add", ";; vector: w32x4 ", ".4s"),
+            ("i32_xor_mix", ";; vector: w32x4 ", ".4s"),
+            ("u32_imul_xor", ";; vector: w32x4 ", ".4s"),
+            ("u32_shifts_all", ";; vector: w32x4 ", ".4s"),
+            ("i32_ramp", ";; vector: w32x4 ", ".4s"),
+        ] {
+            let off = trace_listing_for(&asm_off, name)
+                .unwrap_or_else(|| panic!("missing scalar trace for {name}"));
+            let on = trace_listing_for(&asm_on, name)
+                .unwrap_or_else(|| panic!("missing vector trace for {name}"));
+
+            assert!(!off.contains("ldr q"), "{name}: unexpected ldr q with X2_JIT_VEC=0");
+            assert!(!off.contains("str q"), "{name}: unexpected str q with X2_JIT_VEC=0");
+            assert!(on.contains(mode_tag), "{name}: missing {mode_tag} in:\n{on}");
+            assert!(on.contains("str q"), "{name}: missing Q store in:\n{on}");
+            if name != "i32_ramp" {
+                assert!(on.contains("ldr q"), "{name}: missing Q load in:\n{on}");
+            }
+            assert!(on.contains(lane_marker), "{name}: missing {lane_marker} in:\n{on}");
+            assert!(on.contains("b.hs #-"), "{name}: missing internal bounded backedge in:\n{on}");
+            let body = on.split("-- tail").next().unwrap_or(on);
+            let bad: Vec<&str> = body
+                .lines()
+                .filter(|l| l.starts_with("  ") && (l.contains(".word") || l.contains(".byte")))
+                .collect();
+            assert!(bad.is_empty(), "{name}: undecoded instructions: {bad:?}");
+            assert_eq!(exit_pcs(on), exit_pcs(off), "{name}: exit PCs changed");
+        }
+
+        // Mixed-width negative control must remain scalar.
+        let mixed = trace_listing_for(&asm_on, "mixed_width_copy")
+            .expect("missing trace for mixed_width_copy");
+        assert!(!mixed.contains("ldr q"), "mixed_width_copy must not emit Q loads:\n{mixed}");
+        assert!(!mixed.contains("str q"), "mixed_width_copy must not emit Q stores:\n{mixed}");
+        assert!(mixed.contains(";; vector: rejected"), "expected rejection note:\n{mixed}");
+    }
+}
+
+/// Increment 2: fixed-seed differential fuzzing over randomized 32-bit word DAGs, 2-read/1-write
+/// streams, overlaps (+/-1, +/-VF, identical), shifts (0/1/13/31/32/63), ramps, and red zones.
+#[test]
+fn javascript_vector_w32_and_streams_differential_fuzz() {
+    let program = data!("jit_shape_js_vector_w32_fuzz.js");
+
+    let (interp_out, _) = run_env(&["--jit=off", "--baseline=off"], &[("X2_JIT_VEC", "0")], program);
+    let (scalar_out, _) = run_env(&["--jit=on", "--baseline=off"], &[("X2_JIT_VEC", "0")], program);
+    let (vec_out, _) = run_env(&["--jit=on", "--baseline=off"], &[("X2_JIT_VEC", "1")], program);
+    assert_eq!(scalar_out, interp_out, "scalar JIT vs interpreter");
+    assert_eq!(vec_out, scalar_out, "vector JIT vs scalar JIT");
+
+    for flags in [
+        &["--jit=on", "--baseline=on"][..],
+        &["--jit=on", "--baseline=on", "--jit-hotloop=3"][..],
+        &["--jit=on", "--baseline=off", "--deopt-stress"][..],
+    ] {
+        let (out, _) = run_env(flags, &[("X2_JIT_VEC", "1")], program);
+        assert_eq!(out, interp_out, "mismatch under {flags:?}");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let (asm_on, _) = run_env(
+            &["--jit=on", "--baseline=off", "--jit-dump=asm"],
+            &[("X2_JIT_VEC", "1")],
+            program,
+        );
+        for (name, tag) in [
+            ("w_dag1", ";; vector: w32x4 "),
+            ("w_dag2", ";; vector: w32x4 "),
+            ("w_dag3_u32", ";; vector: w32x4 "),
+            ("w_ramp_mix", ";; vector: w32x4 "),
+            ("f_axpy_full", ";; vector: f64x2x2 "),
+        ] {
+            let listing = trace_listing_for(&asm_on, name)
+                .unwrap_or_else(|| panic!("missing trace for fuzz kernel {name}"));
+            assert!(
+                listing.contains(tag),
+                "fuzz kernel {name} did not vectorize ({tag}):\n{listing}"
+            );
+        }
+    }
+}

@@ -1589,6 +1589,53 @@ fn demanded_low32(
     low32_only
 }
 
+/// Nonmutating, register-mode-independent 32-bit width and demand summary for `opt::vector`.
+pub(crate) struct WordDemand {
+    widths: Vec<Width>,
+    low32: Vec<bool>,
+}
+
+impl WordDemand {
+    /// Computes signed/unsigned 32-bit width facts and low-32 demand without inspecting
+    /// opcode chains or mutating `buf`.
+    pub(crate) fn compute(buf: &IrBuf, lp: IrRef) -> Self {
+        let refs: Vec<IrRef> = buf.inst_refs().collect();
+        let phis: Vec<(IrRef, IrRef)> = refs
+            .iter()
+            .filter_map(|&r| {
+                let ins = buf.ins(r);
+                (ins.op() == IrOp::PHI).then_some((ins.ref1(), ins.ref2()))
+            })
+            .collect();
+        let widths = widths(buf, &refs, &phis);
+        let live = live_mask(buf, &refs);
+        let low32 = demanded_low32(buf, &refs, &live, &widths, Some(lp));
+        Self { widths, low32 }
+    }
+
+    /// True when `r` is proven sign-extended 32-bit (`i32::MIN..=i32::MAX`).
+    pub(crate) fn is_i32(&self, buf: &IrBuf, r: IrRef) -> bool {
+        width_of(buf, &self.widths, r).is_i32()
+    }
+
+    /// True when `r` is proven zero-extended 32-bit (`0..=u32::MAX`).
+    pub(crate) fn is_u32(&self, buf: &IrBuf, r: IrRef) -> bool {
+        width_of(buf, &self.widths, r).is_u32()
+    }
+
+    /// True when no live observer reads bits 32..63 of `r`.
+    #[allow(dead_code)]
+    pub(crate) fn is_low32(&self, r: IrRef) -> bool {
+        !r.is_const()
+            && r >= IrRef::FIRST
+            && self
+                .low32
+                .get(usize::from(r.ins_number()))
+                .copied()
+                .unwrap_or(false)
+    }
+}
+
 fn narrow_conv_guards(
     buf: &mut IrBuf,
     refs: &[IrRef],

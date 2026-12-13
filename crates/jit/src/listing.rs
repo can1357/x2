@@ -214,11 +214,13 @@ impl Listing {
             {
                 let note = match status {
                     crate::opt::vector::VectorStatus::Emitted {
+                        mode,
                         scalar_strip,
                         op_count,
                         threshold,
                     } => format!(
-                        "vector: f64x2x2 strip={scalar_strip} ops={op_count} threshold={threshold}"
+                        "vector: {} strip={scalar_strip} ops={op_count} threshold={threshold}",
+                        mode.label()
                     ),
                     crate::opt::vector::VectorStatus::Rejected(reason) => {
                         format!("vector: rejected ({})", reason.name())

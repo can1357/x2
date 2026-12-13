@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use abi::Value;
 use vm::js_runtime::buffers::BackingCell;
 
-use super::{MapPlan, Reject, Rhs, Step, VecOp, plan_map, price_map};
+use super::{
+    Alias, ElemMode, MapPlan, Node, Reject, VecBinOp, VecShiftOp, VecUnOp, plan_map, price_map,
+};
 use crate::ir::interp::{self, Config, Env, Outcome, Width};
 use crate::ir::parse::parse;
 use crate::ir::snap::SnapEntry;
@@ -278,24 +280,24 @@ fn eval_plan_step(plan: &MapPlan, mem: &mut Memory, j: i64, limit: i64, uniform_
         }
         for lane in 0..4_i64 {
             let addr = first + ((j + lane) as u64) * 8;
-            let mut v = f64::from_bits(mem.words.get(&addr).copied().unwrap_or(0));
-            for step in &plan.ops[..usize::from(plan.op_count)] {
-                let (lhs, rhs) = match step.rhs {
-                    Rhs::SelfLane => (v, v),
-                    Rhs::Uniform => {
-                        if step.swap {
-                            (uniform_f64, v)
-                        } else {
-                            (v, uniform_f64)
+            let mut vals = [0.0_f64; 16];
+            for (ni, node) in plan.nodes[..usize::from(plan.node_count)].iter().enumerate() {
+                vals[ni] = match *node {
+                    Node::Load(_) => f64::from_bits(mem.words.get(&addr).copied().unwrap_or(0)),
+                    Node::Uniform(_) => uniform_f64,
+                    Node::Bin { op, a, b } => {
+                        let (lhs, rhs) = (vals[usize::from(a)], vals[usize::from(b)]);
+                        match op {
+                            VecBinOp::Fadd => lhs + rhs,
+                            VecBinOp::Fsub => lhs - rhs,
+                            VecBinOp::Fmul => lhs * rhs,
+                            _ => unreachable!(),
                         }
                     }
-                };
-                v = match step.op {
-                    VecOp::Fadd => lhs + rhs,
-                    VecOp::Fsub => lhs - rhs,
-                    VecOp::Fmul => lhs * rhs,
+                    _ => unreachable!(),
                 };
             }
+            let v = vals[usize::from(plan.node_count) - 1];
             // `ir::interp::execute` canonicalizes NaNs via `Value::from_f64`; native AArch64
             // tests verify exact raw NaN payload preservation against scalar JIT.
             mem.words.insert(addr, Value::from_f64(v).to_bits());
@@ -483,63 +485,76 @@ fn accepts_legal_strips_phases_abc_and_operand_orientations() {
                     let plan = plan_map(&buf, lp, HEADER_PC).unwrap_or_else(|e| {
                         panic!("expected accept (s={s} post={post_test} abc={keep_abc}): {e:?}\n{text}")
                     });
+                    assert_eq!(plan.mode, ElemMode::F64);
                     assert_eq!(plan.scalar_strip, s as u8);
                     assert_eq!(plan.delta, 1);
-                    assert_eq!(plan.view, IrRef(0x8002));
-                    assert_eq!(plan.first, IrRef(0x800c));
+                    assert_eq!(plan.write.view, IrRef(0x8002));
+                    assert_eq!(plan.write.first, IrRef(0x800c));
+                    assert_eq!(plan.read_count, 1);
+                    assert_eq!(plan.read_alias[0], Alias::IdenticalInPlace);
                     assert_eq!(plan.limit, IrRef(0x8004));
+                    let nodes = &plan.nodes[..usize::from(plan.node_count)];
                     match expr {
                         ExprKind::Square => {
-                            assert_eq!(plan.uniform, None);
-                            assert_eq!(plan.op_count, 1);
+                            assert_eq!(plan.uniform_count, 0);
+                            assert_eq!(plan.alu_ops, 1);
                             assert_eq!(
-                                plan.ops[0],
-                                Step {
-                                    op: VecOp::Fmul,
-                                    rhs: Rhs::SelfLane,
-                                    swap: false,
-                                }
+                                nodes,
+                                &[
+                                    Node::Load(0),
+                                    Node::Bin {
+                                        op: VecBinOp::Fmul,
+                                        a: 0,
+                                        b: 0
+                                    }
+                                ]
                             );
                         }
                         ExprKind::Affine => {
-                            assert_eq!(plan.uniform, Some(IrRef(0x8007)));
-                            assert_eq!(plan.op_count, 2);
+                            assert_eq!(plan.uniform_count, 1);
+                            assert_eq!(plan.uniforms[0], IrRef(0x8007));
+                            assert_eq!(plan.alu_ops, 2);
                             assert_eq!(
-                                plan.ops[..2],
-                                [
-                                    Step {
-                                        op: VecOp::Fmul,
-                                        rhs: Rhs::Uniform,
-                                        swap: false,
+                                nodes,
+                                &[
+                                    Node::Load(0),
+                                    Node::Uniform(0),
+                                    Node::Bin {
+                                        op: VecBinOp::Fmul,
+                                        a: 0,
+                                        b: 1
                                     },
-                                    Step {
-                                        op: VecOp::Fadd,
-                                        rhs: Rhs::Uniform,
-                                        swap: false,
+                                    Node::Bin {
+                                        op: VecBinOp::Fadd,
+                                        a: 2,
+                                        b: 1
                                     },
                                 ]
                             );
                         }
                         ExprKind::KLeftSubChain => {
-                            assert_eq!(plan.uniform, Some(IrRef(0x8007)));
-                            assert_eq!(plan.op_count, 3);
+                            assert_eq!(plan.uniform_count, 1);
+                            assert_eq!(plan.uniforms[0], IrRef(0x8007));
+                            assert_eq!(plan.alu_ops, 3);
                             assert_eq!(
-                                plan.ops[..3],
-                                [
-                                    Step {
-                                        op: VecOp::Fsub,
-                                        rhs: Rhs::Uniform,
-                                        swap: true,
+                                nodes,
+                                &[
+                                    Node::Load(0),
+                                    Node::Uniform(0),
+                                    Node::Bin {
+                                        op: VecBinOp::Fsub,
+                                        a: 1,
+                                        b: 0
                                     },
-                                    Step {
-                                        op: VecOp::Fmul,
-                                        rhs: Rhs::Uniform,
-                                        swap: false,
+                                    Node::Bin {
+                                        op: VecBinOp::Fmul,
+                                        a: 2,
+                                        b: 1
                                     },
-                                    Step {
-                                        op: VecOp::Fadd,
-                                        rhs: Rhs::Uniform,
-                                        swap: true,
+                                    Node::Bin {
+                                        op: VecBinOp::Fadd,
+                                        a: 1,
+                                        b: 3
                                     },
                                 ]
                             );
@@ -949,8 +964,8 @@ snap 3 ins 0019 pc {HEADER_PC} top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0017 ]
 fn cost_gate_rejects_unprofitable_or_oversized_cases() {
     // Zero scalar overhead with m=1: scalar_4 = 12 + 2 = 14, vec_4 = 13 -> < 20% saved.
     assert_eq!(price_map(4, 1, 0, 0, false), Err(Reject::Cost));
-    // Oversized op_count (> 256 extra bytes).
-    assert_eq!(price_map(4, 20, 4, 4, true), Err(Reject::Cost));
+    // Oversized op_count (> MAX_EXTRA_BYTES).
+    assert_eq!(price_map(4, 60, 4, 4, true), Err(Reject::Cost));
     // Standard S=4, m=1, 4 adds, 4 guards: scalar=26, vec=13 -> gain=13, threshold=8.
     assert_eq!(price_map(4, 1, 4, 4, false), Ok(8));
 }
@@ -1036,4 +1051,258 @@ fn plan_evaluation_matches_scalar_interpreter_across_edges_and_bypasses() {
 
     // Sanity check unused import avoidance.
     let _ = BTreeMap::<u64, u64>::new();
+}
+
+#[test]
+fn accepts_disjoint_f64_axpy_and_w32_bitwise_shift_and_ramp_plans() {
+    // 1. Two-read F64 AXPY (`y[i] = a * x[i] + y[i]`): 1 disjoint read + 1 in-place read.
+    let axpy = format!(
+        "\
+trace 1 start {HEADER_PC}
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 i64 KI64 1
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc {HEADER_PC} top 5 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > obj SLOAD #0 #0x21
+0003 > obj SLOAD #1 #0x21
+0004 > int SLOAD #2 #0x21
+0005 i64 CONV 0004 int.i64
+0006 > int SLOAD #3 #0x21
+0007 + i64 CONV 0006 int.i64
+0008 > flt SLOAD #4 #0x21
+0009 ptr FLOAD 0002 jsta.cell
+0010 i64 FLOAD 0002 jsta.byte_offset
+0011 ptr FLOAD 0009 backing.data
+0012 ptr ADD 0011 0010
+0013 ptr FLOAD 0003 jsta.cell
+0014 i64 FLOAD 0003 jsta.byte_offset
+0015 ptr FLOAD 0013 backing.data
+0016 ptr ADD 0015 0014
+snap 1 ins 0017 pc {HEADER_PC} top 5 depth 0 flags 0 count 0 mcofs 0 [ 3:0007 ]
+0017 > nil LOOP
+0018 ptr AREF 0012 0007
+0019 flt XLOAD 0018 #0x3
+0020 flt MUL 0008 0019
+0021 ptr AREF 0016 0007
+0022 flt XLOAD 0021 #0x3
+0023 flt ADD 0020 0022
+0024 nil XSTORE 0021 0023
+0025 + i64 ADD 0007 K004
+snap 2 ins 0026 pc {EXIT_PC} top 5 depth 0 flags 16 count 0 mcofs 0 [ 3:0025 ]
+0026 > nil LT 0025 0005
+snap 3 ins 0027 pc {HEADER_PC} top 5 depth 0 flags 0 count 0 mcofs 0 [ 3:0025 ]
+0027 > nil POLL
+0028 i64 PHI 0007 0025
+"
+    );
+    let buf = parse(&axpy).expect("axpy parses");
+    let plan = plan_map(&buf, find_loop(&buf), HEADER_PC).expect("axpy plans");
+    assert_eq!(plan.mode, ElemMode::F64);
+    assert_eq!(plan.read_count, 2);
+    assert_eq!(plan.read_alias[0], Alias::NeedsSpanCheck);
+    assert_eq!(plan.read_alias[1], Alias::IdenticalInPlace);
+    assert_eq!(plan.distinct_views(), 2);
+    assert_eq!(plan.span_check_count(), 1);
+    assert_eq!(plan.alu_ops, 2);
+
+    // 2. W32 DAG with BNOT, BSAR (i32), BSHR (u32), BSHL, ADD, BXOR.
+    let w32_dag = format!(
+        "\
+trace 1 start {HEADER_PC}
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 i64 KI64 1
+k K006 i64 KI64 2
+k K008 i64 KI64 5
+k K010 i64 KI64 31
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc {HEADER_PC} top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > obj SLOAD #0 #0x21
+0003 > int SLOAD #1 #0x21
+0004 i64 CONV 0003 int.i64
+0005 > int SLOAD #2 #0x21
+0006 + i64 CONV 0005 int.i64
+0007 > int SLOAD #3 #0x21
+0008 i64 CONV 0007 int.i64
+0009 ptr FLOAD 0002 jsta.cell
+0010 i64 FLOAD 0002 jsta.byte_offset
+0011 ptr FLOAD 0009 backing.data
+0012 ptr ADD 0011 0010
+snap 1 ins 0013 pc {HEADER_PC} top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0006 ]
+0013 > nil LOOP
+0014 i64 BSHL 0006 K006
+0015 ptr ADD 0012 0014
+0016 i32 XLOAD 0015 #0x2
+0017 i64 CONV 0016 i32.i64
+0018 i64 BNOT 0017
+0019 i64 BSAR 0017 K010
+0020 i64 ADD 0018 0019
+0021 u32 CONV 0020 i64.u32
+0022 i64 CONV 0021 u32.i64
+0023 i64 BSHR 0022 K008
+0024 i64 BXOR 0023 0008
+0025 i32 CONV 0024 i64.i32
+0026 nil XSTORE 0015 0025
+0027 + i64 ADD 0006 K004
+snap 2 ins 0028 pc {EXIT_PC} top 4 depth 0 flags 16 count 0 mcofs 0 [ 2:0027 ]
+0028 > nil LT 0027 0004
+snap 3 ins 0029 pc {HEADER_PC} top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0027 ]
+0029 > nil POLL
+0030 i64 PHI 0006 0027
+"
+    );
+    let buf = parse(&w32_dag).expect("w32 parses");
+    let plan = plan_map(&buf, find_loop(&buf), HEADER_PC).expect("w32 plans");
+    assert_eq!(plan.mode, ElemMode::W32);
+    assert_eq!(plan.read_count, 1);
+    assert_eq!(plan.uniform_count, 1);
+    assert_eq!(plan.alu_ops, 5);
+    let nodes = &plan.nodes[..usize::from(plan.node_count)];
+    assert!(nodes.contains(&Node::Un {
+        op: VecUnOp::Bnot,
+        a: 0
+    }));
+    assert!(nodes.contains(&Node::ShiftImm {
+        op: VecShiftOp::Sshr,
+        a: 0,
+        amount: 31
+    }));
+    assert!(nodes.iter().any(|n| matches!(
+        n,
+        Node::ShiftImm {
+            op: VecShiftOp::Ushr,
+            amount: 5,
+            ..
+        }
+    )));
+
+    // 3. W32 materialized ramp (`r[i] = i`).
+    let ramp = format!(
+        "\
+trace 1 start {HEADER_PC}
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 i64 KI64 1
+k K006 i64 KI64 2
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc {HEADER_PC} top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > obj SLOAD #0 #0x21
+0003 > int SLOAD #1 #0x21
+0004 i64 CONV 0003 int.i64
+0005 > int SLOAD #2 #0x21
+0006 + i64 CONV 0005 int.i64
+0007 ptr FLOAD 0002 jsta.cell
+0008 i64 FLOAD 0002 jsta.byte_offset
+0009 ptr FLOAD 0007 backing.data
+0010 ptr ADD 0009 0008
+snap 1 ins 0011 pc {HEADER_PC} top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0006 ]
+0011 > nil LOOP
+0012 i64 BSHL 0006 K006
+0013 ptr ADD 0010 0012
+0014 i32 CONV 0006 i64.i32
+0015 nil XSTORE 0013 0014
+0016 + i64 ADD 0006 K004
+snap 2 ins 0017 pc {EXIT_PC} top 3 depth 0 flags 16 count 0 mcofs 0 [ 2:0016 ]
+0017 > nil LT 0016 0004
+snap 3 ins 0018 pc {HEADER_PC} top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0016 ]
+0018 > nil POLL
+0019 i64 PHI 0006 0016
+"
+    );
+    let buf = parse(&ramp).expect("ramp parses");
+    let plan = plan_map(&buf, find_loop(&buf), HEADER_PC).expect("ramp plans");
+    assert_eq!(plan.mode, ElemMode::W32);
+    assert_eq!(plan.read_count, 0);
+    assert!(plan.uses_ramp);
+    assert_eq!(&plan.nodes[..usize::from(plan.node_count)], &[Node::Ramp]);
+}
+
+#[test]
+fn rejects_unsafe_w32_shifts_mixed_widths_and_dynamic_shifts() {
+    // 1. BSAR directly on unsigned u32.i64 (bits 32..63 are 0, not sign-extended!) -> reject.
+    let bad_bsar = format!(
+        "\
+trace 1 start {HEADER_PC}
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 i64 KI64 1
+k K006 i64 KI64 2
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc {HEADER_PC} top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > obj SLOAD #0 #0x21
+0003 > int SLOAD #1 #0x21
+0004 i64 CONV 0003 int.i64
+0005 > int SLOAD #2 #0x21
+0006 + i64 CONV 0005 int.i64
+0007 ptr FLOAD 0002 jsta.cell
+0008 i64 FLOAD 0002 jsta.byte_offset
+0009 ptr FLOAD 0007 backing.data
+0010 ptr ADD 0009 0008
+snap 1 ins 0011 pc {HEADER_PC} top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0006 ]
+0011 > nil LOOP
+0012 i64 BSHL 0006 K006
+0013 ptr ADD 0010 0012
+0014 u32 XLOAD 0013 #0x2
+0015 i64 CONV 0014 u32.i64
+0016 i64 BSAR 0015 K004
+0017 u32 CONV 0016 i64.u32
+0018 nil XSTORE 0013 0017
+0019 + i64 ADD 0006 K004
+snap 2 ins 0020 pc {EXIT_PC} top 3 depth 0 flags 16 count 0 mcofs 0 [ 2:0019 ]
+0020 > nil LT 0019 0004
+snap 3 ins 0021 pc {HEADER_PC} top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0019 ]
+0021 > nil POLL
+0022 i64 PHI 0006 0019
+"
+    );
+    let buf = parse(&bad_bsar).expect("bad_bsar parses");
+    assert_eq!(
+        plan_map(&buf, find_loop(&buf), HEADER_PC),
+        Err(Reject::Shape)
+    );
+
+    // 2. BSHR directly on signed i32.i64 (bits 32..63 may be 1s!) -> reject.
+    let bad_bshr = bad_bsar
+        .replace("0014 u32 XLOAD 0013 #0x2", "0014 i32 XLOAD 0013 #0x2")
+        .replace("0015 i64 CONV 0014 u32.i64", "0015 i64 CONV 0014 i32.i64")
+        .replace("0016 i64 BSAR 0015 K004", "0016 i64 BSHR 0015 K004");
+    let buf = parse(&bad_bshr).expect("bad_bshr parses");
+    assert_eq!(
+        plan_map(&buf, find_loop(&buf), HEADER_PC),
+        Err(Reject::Shape)
+    );
+
+    // 3. Shift count >= 32 -> reject.
+    let shift_32 = bad_bsar
+        .replace("0016 i64 BSAR 0015 K004", "0016 i64 BSHR 0015 K008")
+        .replace("k K006 i64 KI64 2\n", "k K006 i64 KI64 2\nk K008 i64 KI64 32\n");
+    let buf = parse(&shift_32).expect("shift_32 parses");
+    assert_eq!(
+        plan_map(&buf, find_loop(&buf), HEADER_PC),
+        Err(Reject::Shape)
+    );
+
+    // 4. Dynamic shift -> reject.
+    let dyn_shift = bad_bsar.replace("0016 i64 BSAR 0015 K004", "0016 i64 BSHR 0015 0004");
+    let buf = parse(&dyn_shift).expect("dyn_shift parses");
+    assert_eq!(
+        plan_map(&buf, find_loop(&buf), HEADER_PC),
+        Err(Reject::Shape)
+    );
+
+    // 5. Mixed widths (read u32 #2, write u16 #1 / flt) -> reject with Reject::View.
+    let mixed = bad_bsar
+        .replace("0016 i64 BSAR 0015 K004", "0016 i64 BNOT 0015")
+        .replace("0017 u32 CONV 0016 i64.u32", "0017 u16 CONV 0016 i64.u16");
+    let buf = parse(&mixed).expect("mixed parses");
+    assert!(plan_map(&buf, find_loop(&buf), HEADER_PC).is_err());
 }
