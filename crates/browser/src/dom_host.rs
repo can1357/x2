@@ -184,7 +184,7 @@ impl UiHost for DomHost {
     fn bind_event(&mut self, node: HostNode, spec: EventSpec, handler: HandlerId) {
         let stop = spec.modifiers.contains(EventModifiers::STOP);
         let prevent = spec.modifiers.contains(EventModifiers::PREVENT);
-        let self_only = spec.modifiers.contains(EventModifiers::SELF_ONLY);
+        let self_only = spec.modifiers.contains(EventModifiers::SELF);
         let not_in_field = spec.modifiers.contains(EventModifiers::NOT_IN_FIELD);
         let ev = spec.event.clone();
         self.mirror.bind_event(node, spec, handler);
@@ -304,20 +304,16 @@ impl UiHost for DomHost {
         self.mirror.request_flush();
     }
 
-    fn schedule_after_layout(&mut self, node: HostNode) -> LayoutCbId {
-        self.mirror.schedule_after_layout(node)
+    fn schedule_after(&mut self, owner: HostNode, ms: f64, cb: TimerId) {
+        self.mirror.schedule_after(owner, ms, cb);
     }
 
-    fn set_timer(&mut self, delay_ms: u32, repeating: bool) -> TimerId {
-        self.mirror.set_timer(delay_ms, repeating)
+    fn schedule_after_layout(&mut self, owner: HostNode, cb: LayoutCbId) {
+        self.mirror.schedule_after_layout(owner, cb);
     }
 
-    fn cancel_timer(&mut self, id: TimerId) {
-        self.mirror.cancel_timer(id);
-    }
-
-    fn report_error(&mut self, node: HostNode, err: ErrorDiagnostic) {
-        let msg = format!("{}:{}: {}", err.file, err.line, err.message);
+    fn report_error(&mut self, node: HostNode, err: &ErrorDiagnostic) {
+        let msg = format!("{}:{}: {}", err.file, err.line.unwrap_or(1), err.message);
         self.mirror.report_error(node, err);
         self.ops
             .push(format!("[\"err\",{},{}]", node.0, json_str(&msg)));

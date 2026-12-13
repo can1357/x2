@@ -453,14 +453,14 @@ pub unsafe extern "C" fn x2_ui_reload_sui(
         let ops = sess.host.drain_ops_json();
         let err_field = outcome
             .error
-            .as_deref()
-            .map_or_else(|| "null".to_owned(), json_str);
+            .as_ref()
+            .map_or_else(|| "null".to_owned(), |e| json_str(&e.message));
         write_ui_text(
             output,
             format!(
                 "{{\"tier\":{},\"instances\":{},\"error\":{},\"ops\":{ops}}}",
                 json_str(tier_name(outcome.tier)),
-                outcome.updated_instances,
+                outcome.instances_updated,
                 err_field
             ),
         );
