@@ -18,8 +18,8 @@ use std::ffi::CString;
 use abi::Value;
 use objects::string::{self, Str};
 use objects::{
-    Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Type, TypeFlags, dict, float, int, intern,
-    native, number, typeops,
+    Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Type, TypeFlags, buffer, bytes, dict,
+    float, int, intern, native, number, typeops,
 };
 use vm::{TypeKey, VmThread};
 
@@ -626,10 +626,371 @@ static METHODS: &[MethodDef] = &[
     MethodDef::getter("name", name),
 ];
 
-static MODULE_METHODS: &[MethodDef] = &[MethodDef::method(
-    "sem_unlink",
-    NativeFn::Keywords(sem_unlink),
-)];
+const FRAME_BUFSIZE: usize = 64 * 1024;
+
+/// On an interruptible thread with a blocking descriptor, waits in `poll([fd, wake_fd])`
+/// before blocking I/O so `_x2.interrupt` wakes it (ADR 0206).
+fn wait_fd_interruptible(rt: &mut Rt, fd: c_int, events: i16) -> PyResult<()> {
+    if fd < 0 {
+        return Ok(());
+    }
+    let Some(signal) = release::interrupt_signal(rt) else {
+        return Ok(());
+    };
+    // SAFETY: scalar fcntl query on descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags >= 0 && flags & libc::O_NONBLOCK == 0 {
+        let _ = release::poll_fd_interruptible(rt, fd, events, None, &signal)?;
+    }
+    Ok(())
+}
+
+/// Writes a length-prefixed `multiprocessing.connection.Connection` frame (`!i` or `-1` + `!Q`
+/// header followed by `buf`) to `fd` in a single GIL-released `writev`/`write` loop.
+fn send_frame(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
+    let fd = clinic::c_int(rt, args[0], 0)?;
+    buffer::with_raw_export(rt, args[1], |rt, span| {
+        let total_len = span.nbytes();
+        let mut header = [0u8; 12];
+        let header_len: usize = if total_len > 0x7fff_ffff {
+            header[0..4].copy_from_slice(&(-1_i32).to_be_bytes());
+            header[4..12].copy_from_slice(&(total_len as u64).to_be_bytes());
+            12
+        } else {
+            header[0..4].copy_from_slice(&(total_len as i32).to_be_bytes());
+            4
+        };
+        let mut header_off: usize = 0;
+        let mut body_off: usize = 0;
+        let span_addr = span.as_ptr() as usize;
+        let interruptible = release::interrupt_signal(rt).is_some();
+        while header_off < header_len || body_off < total_len {
+            if interruptible {
+                wait_fd_interruptible(rt, fd, libc::POLLOUT)?;
+            }
+            let outcome = release::syscall(rt, || {
+                loop {
+                    let n = if header_off < header_len {
+                        let h_rem = header_len - header_off;
+                        let b_rem = total_len - body_off;
+                        if b_rem > 0 {
+                            let iov = [
+                                libc::iovec {
+                                    iov_base: header
+                                        .as_ptr()
+                                        .wrapping_add(header_off)
+                                        .cast_mut()
+                                        .cast(),
+                                    iov_len: h_rem,
+                                },
+                                libc::iovec {
+                                    iov_base: (span_addr as *const u8)
+                                        .wrapping_add(body_off)
+                                        .cast_mut()
+                                        .cast(),
+                                    iov_len: b_rem,
+                                },
+                            ];
+                            // SAFETY: `header` is live on the stack and `span` is pinned for
+                            // the full extent of `with_raw_export`.
+                            unsafe { libc::writev(fd, iov.as_ptr(), 2) }
+                        } else {
+                            // SAFETY: `header` is live for `h_rem` bytes.
+                            unsafe {
+                                libc::write(
+                                    fd,
+                                    header.as_ptr().wrapping_add(header_off).cast(),
+                                    h_rem,
+                                )
+                            }
+                        }
+                    } else {
+                        let b_rem = total_len - body_off;
+                        // SAFETY: `span` is pinned for `total_len` bytes.
+                        unsafe {
+                            libc::write(
+                                fd,
+                                (span_addr as *const u8).wrapping_add(body_off).cast(),
+                                b_rem,
+                            )
+                        }
+                    };
+                    if n < 0 {
+                        return Err(release::errno());
+                    }
+                    let mut wrote = n as usize;
+                    if header_off < header_len {
+                        let h_take = wrote.min(header_len - header_off);
+                        header_off += h_take;
+                        wrote -= h_take;
+                    }
+                    body_off += wrote;
+                    if (header_off >= header_len && body_off >= total_len) || interruptible {
+                        return Ok(());
+                    }
+                }
+            })?;
+            if let Err(code) = outcome {
+                return Err(os_error(rt, code));
+            }
+        }
+        Ok(Value::NONE)
+    })
+}
+
+/// Reads a length-prefixed `multiprocessing.connection.Connection` frame (`!i` or `-1` + `!Q`
+/// header followed by payload) from `fd` in a single GIL-released read loop, returning `bytes`
+/// or `None` when the frame exceeds `maxsize`.
+fn recv_frame(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
+    let fd = clinic::c_int(rt, args[0], 0)?;
+    let maxsize: Option<u64> = if args.len() < 2 || args[1].is_none() {
+        None
+    } else {
+        let idx = number::index(rt, args[1])?;
+        let Some(val) = int::to_i64(idx) else {
+            return Err(rt.raise(Exc::OverflowError, "maxlength out of range"));
+        };
+        if val < 0 {
+            return Err(rt.raise(Exc::ValueError, "negative maxlength"));
+        }
+        Some(val as u64)
+    };
+
+    enum Phase {
+        Header4(usize),
+        Header8(usize),
+        Payload { size: usize, read: usize },
+    }
+    enum FrameRead {
+        Continue,
+        Bytes(Vec<u8>),
+        TooLong,
+        Eof,
+        Truncated,
+    }
+
+    let mut phase = Phase::Header4(0);
+    let mut header4 = [0u8; 4];
+    let mut header8 = [0u8; 8];
+    let mut buf: Vec<u8> = Vec::new();
+    let interruptible = release::interrupt_signal(rt).is_some();
+
+    let finished = loop {
+        if interruptible {
+            wait_fd_interruptible(rt, fd, libc::POLLIN)?;
+        }
+        let outcome = release::syscall(rt, || {
+            loop {
+                match &mut phase {
+                    Phase::Header4(got) => {
+                        let rem = 4 - *got;
+                        // SAFETY: `header4[*got..4]` is writable for `rem` bytes.
+                        let n = unsafe {
+                            libc::read(fd, header4.as_mut_ptr().add(*got).cast(), rem)
+                        };
+                        if n < 0 {
+                            return Err(release::errno());
+                        }
+                        if n == 0 {
+                            return Ok(if *got == 0 {
+                                FrameRead::Eof
+                            } else {
+                                FrameRead::Truncated
+                            });
+                        }
+                        *got += n as usize;
+                        if *got == 4 {
+                            let raw = i32::from_be_bytes(header4);
+                            if raw == -1 {
+                                phase = Phase::Header8(0);
+                            } else if raw <= 0 {
+                                return Ok(FrameRead::Bytes(Vec::new()));
+                            } else {
+                                let size = raw as u64;
+                                if maxsize.is_some_and(|max| size > max) {
+                                    return Ok(FrameRead::TooLong);
+                                }
+                                phase = Phase::Payload {
+                                    size: size as usize,
+                                    read: 0,
+                                };
+                            }
+                        }
+                    }
+                    Phase::Header8(got) => {
+                        let rem = 8 - *got;
+                        // SAFETY: `header8[*got..8]` is writable for `rem` bytes.
+                        let n = unsafe {
+                            libc::read(fd, header8.as_mut_ptr().add(*got).cast(), rem)
+                        };
+                        if n < 0 {
+                            return Err(release::errno());
+                        }
+                        if n == 0 {
+                            return Ok(if *got == 0 {
+                                FrameRead::Eof
+                            } else {
+                                FrameRead::Truncated
+                            });
+                        }
+                        *got += n as usize;
+                        if *got == 8 {
+                            let size = u64::from_be_bytes(header8);
+                            if maxsize.is_some_and(|max| size > max) {
+                                return Ok(FrameRead::TooLong);
+                            }
+                            if size == 0 {
+                                return Ok(FrameRead::Bytes(Vec::new()));
+                            }
+                            let Ok(size) = usize::try_from(size) else {
+                                return Err(libc::ENOMEM);
+                            };
+                            phase = Phase::Payload { size, read: 0 };
+                        }
+                    }
+                    Phase::Payload { size, read } => {
+                        let want = (*size - *read).min(FRAME_BUFSIZE);
+                        buf.reserve(want);
+                        // SAFETY: `buf.reserve(want)` guarantees `want` writable spare bytes
+                        // starting at `buf.as_mut_ptr().add(*read)`; `buf.len() == *read`.
+                        let n = unsafe {
+                            libc::read(fd, buf.as_mut_ptr().add(*read).cast(), want)
+                        };
+                        if n < 0 {
+                            return Err(release::errno());
+                        }
+                        if n == 0 {
+                            return Ok(if *read == 0 {
+                                FrameRead::Eof
+                            } else {
+                                FrameRead::Truncated
+                            });
+                        }
+                        let n = n as usize;
+                        *read += n;
+                        // SAFETY: `libc::read` initialized the `n` bytes just appended.
+                        unsafe { buf.set_len(*read) };
+                        if *read == *size {
+                            return Ok(FrameRead::Bytes(core::mem::take(&mut buf)));
+                        }
+                    }
+                }
+                if interruptible {
+                    return Ok(FrameRead::Continue);
+                }
+            }
+        })?;
+        match outcome {
+            Ok(FrameRead::Continue) => continue,
+            other => break other,
+        }
+    };
+
+    match finished {
+        Ok(FrameRead::Bytes(data)) => bytes::from_bytes(rt, &data),
+        Ok(FrameRead::TooLong) => Ok(Value::NONE),
+        Ok(FrameRead::Eof) => Err(rt.raise(Exc::EOFError, objects::ErrArg::Empty)),
+        Ok(FrameRead::Truncated) => Err(rt.raise(Exc::OSError, "got end of file during message")),
+        Ok(FrameRead::Continue) => unreachable!(),
+        Err(code) => Err(os_error(rt, code)),
+    }
+}
+
+/// Zero-timeout readability check on a single descriptor with the GIL held (ADR 0211).
+/// Returns `True`/`False`, or `None` on macOS when `fd >= FD_SETSIZE` or `EBADF` so the
+/// caller falls back to the selector path.
+fn poll_fd_zero(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
+    let fd = clinic::c_int(rt, args[0], 0)?;
+    if fd < 0 {
+        return Err(rt.raise(Exc::ValueError, format!("Invalid file descriptor: {fd}")));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if fd >= libc::FD_SETSIZE as c_int {
+            return Ok(Value::NONE);
+        }
+        loop {
+            // SAFETY: `rfds` is zeroed and initialized before `select`; `0 <= fd < FD_SETSIZE`.
+            let rc = unsafe {
+                let mut rfds: libc::fd_set = core::mem::zeroed();
+                libc::FD_ZERO(&raw mut rfds);
+                libc::FD_SET(fd, &raw mut rfds);
+                let mut tv = libc::timeval {
+                    tv_sec: 0,
+                    tv_usec: 0,
+                };
+                libc::select(
+                    fd + 1,
+                    &raw mut rfds,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    &raw mut tv,
+                )
+            };
+            if rc >= 0 {
+                return Ok(Value::from_bool(rc > 0));
+            }
+            let err = errno();
+            if err == libc::EINTR {
+                check_signals(rt)?;
+                continue;
+            }
+            if err == libc::EBADF {
+                return Ok(Value::NONE);
+            }
+            return Err(os_error(rt, err));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        loop {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is one writable `pollfd` for the duration of the call.
+            let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+            if rc >= 0 {
+                return Ok(Value::from_bool(rc > 0));
+            }
+            let err = errno();
+            if err == libc::EINTR {
+                check_signals(rt)?;
+                continue;
+            }
+            return Err(os_error(rt, err));
+        }
+    }
+}
+
+static MODULE_METHODS: &[MethodDef] = &[
+    MethodDef::method("sem_unlink", NativeFn::Keywords(sem_unlink)),
+    MethodDef::method(
+        "_send_frame",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: send_frame,
+        },
+    ),
+    MethodDef::method(
+        "_recv_frame",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: recv_frame,
+        },
+    ),
+    MethodDef::method(
+        "_poll_fd_zero",
+        NativeFn::Positional {
+            min: 1,
+            max: 1,
+            f: poll_fd_zero,
+        },
+    ),
+];
 
 fn install(vm: &mut VmThread) -> PyResult<Gc<Type>> {
     if let Some(class) = vm.registered_type(&SEM_LOCK) {

@@ -15,7 +15,7 @@
 use abi::Value;
 use objects::compare::RichOp;
 use objects::{Exc, Gc, PyResult, Rt, compare, container, intern, list, number, tuple};
-use vm::VmThread;
+use vm::{StateKey, VmThread};
 use vm::binding::protocol::{self, Global, Name};
 use vm::binding::{This, native};
 use vm::import::{LibraryPort, PortModule};
@@ -37,6 +37,9 @@ const ORDER: &[&str] = &["atexit", "os", "signal", "util", "__all__", "Popen"];
 
 /// The module the tracker's fork intent lives in.
 const RESOURCE_TRACKER: &str = "multiprocessing.resource_tracker";
+
+/// The unmodified `os.waitpid` captured when the port initialized.
+static ORIGINAL_WAITPID: StateKey = StateKey::new("multiprocessing.popen_fork.waitpid");
 
 static OS: Global = Global::new("multiprocessing.popen_fork", "os");
 static SIGNAL: Global = Global::new("multiprocessing.popen_fork", "signal");
@@ -167,6 +170,47 @@ impl Popen {
         let flag = flag.unwrap_or(small(i64::from(libc::WNOHANG)));
         let os = OS.get_for(rt, this)?;
         let pid = protocol::getattr(rt, this, &PID)?;
+        if flag.is_int()
+            && flag.as_int() == i64::from(libc::WNOHANG)
+            && pid.is_int()
+            && let Ok(pid_t) = libc::pid_t::try_from(pid.as_int())
+            && pid_t > 0
+        {
+            // SAFETY: natives run in the VmThread whose runtime they receive.
+            let orig = unsafe { VmThread::from_rt(rt) }.state(&ORIGINAL_WAITPID);
+            if !orig.is_unbound() && protocol::getattr(rt, os, &WAITPID)? == orig {
+                let mut child_status: libc::c_int = 0;
+                let waited = loop {
+                    // SAFETY: `child_status` is writable; `pid_t` and `WNOHANG` are scalars.
+                    let result = unsafe { libc::waitpid(pid_t, &raw mut child_status, libc::WNOHANG) };
+                    if result >= 0 {
+                        break Ok(result);
+                    }
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if err == libc::EINTR {
+                        // SAFETY: natives run in the VmThread whose runtime they receive.
+                        unsafe { VmThread::from_rt(rt) }.service_poll()?;
+                        continue;
+                    }
+                    break Err(err);
+                };
+                match waited {
+                    Ok(child) if child == pid_t => {
+                        let status = small(i64::from(child_status));
+                        let code = protocol::call_method(
+                            rt,
+                            os,
+                            &WAITSTATUS_TO_EXITCODE,
+                            &[status],
+                            Value::NONE,
+                        )?;
+                        protocol::setattr(rt, this, &RETURNCODE, code)?;
+                        return protocol::getattr(rt, this, &RETURNCODE);
+                    }
+                    Ok(_) | Err(_) => return Ok(Value::NONE),
+                }
+            }
+        }
         let waited = match protocol::call_method(rt, os, &WAITPID, &[pid, flag], Value::NONE) {
             Ok(waited) => waited,
             // Child process not yet created. See #1731717 (errno ECHILD).
@@ -375,6 +419,11 @@ fn child(
 fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     for name in ["atexit", "os", "signal"] {
         let module = import(vm, name)?;
+        if name == "os"
+            && let Ok(waitpid) = protocol::getattr(&mut vm.rt, module, &WAITPID)
+        {
+            vm.set_state(&ORIGINAL_WAITPID, waitpid);
+        }
         bind(vm, target, name, module)?;
     }
     // from . import util

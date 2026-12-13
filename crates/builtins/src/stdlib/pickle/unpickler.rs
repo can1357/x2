@@ -150,6 +150,14 @@ fn small_atom(input: &[u8]) -> Option<(Value, &[u8])> {
         [b'K', a, tail @ ..] => (i64::from(*a), tail),
         [b'M', a, b, tail @ ..] => (i64::from(u16::from_le_bytes([*a, *b])), tail),
         [b'J', a, b, c, d, tail @ ..] => (i64::from(i32::from_le_bytes([*a, *b, *c, *d])), tail),
+        [b'G', b0, b1, b2, b3, b4, b5, b6, b7, tail @ ..] => {
+            return Some((
+                Value::from_f64(f64::from_be_bytes([
+                    *b0, *b1, *b2, *b3, *b4, *b5, *b6, *b7,
+                ])),
+                tail,
+            ));
+        }
         [b'N', tail @ ..] => return Some((Value::NONE, tail)),
         [0x88, tail @ ..] => return Some((Value::TRUE, tail)),
         [0x89, tail @ ..] => return Some((Value::FALSE, tail)),
@@ -799,7 +807,13 @@ impl Load<'_> {
             let errors = intern::intern_static(rt, "surrogatepass")?;
             bytes::decode(rt, &data, encoding, errors)?
         };
-        self.push(rt, value);
+        if self.next < self.input_len() && self.input[self.next] == MEMOIZE {
+            self.next += 1;
+            self.state.stack.borrow_mut().push(value);
+            self.memo_put(rt, self.state.memo_len.get(), value);
+        } else {
+            self.push(rt, value);
+        }
         Ok(())
     }
 
@@ -1299,13 +1313,24 @@ impl Load<'_> {
         let target = self.at(mark - 1);
         let mut result = Ok(());
         let mut index = mark;
-        while index + 1 < length {
-            let (key, value) = (self.at(index), self.at(index + 1));
-            if let Err(raised) = container::setitem(rt, target, key, value) {
-                result = Err(raised);
-                break;
+        if let Some(mapping) = Gc::<dict::Dict>::exact(target) {
+            while index + 1 < length {
+                let (key, value) = (self.at(index), self.at(index + 1));
+                if let Err(raised) = dict::setitem(rt, mapping, key, value) {
+                    result = Err(raised);
+                    break;
+                }
+                index += 2;
             }
-            index += 2;
+        } else {
+            while index + 1 < length {
+                let (key, value) = (self.at(index), self.at(index + 1));
+                if let Err(raised) = container::setitem(rt, target, key, value) {
+                    result = Err(raised);
+                    break;
+                }
+                index += 2;
+            }
         }
         self.truncate(mark);
         result

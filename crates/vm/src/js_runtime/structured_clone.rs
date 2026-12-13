@@ -31,10 +31,15 @@
 //! class instance is cloned as an ordinary object, each registered function is called with
 //! it and the first result other than `undefined` is its clone, made at serialization.
 
+use core::hash::{BuildHasherDefault, Hasher};
+use core::ops::Range;
+use std::collections::HashMap;
+
 use abi::Value;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
-use objects::string::Str;
+use objects::runtime::try_rooted;
+use objects::string::{self, Str};
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, NativeSig, PyResult, Raised, Rt, SigArg, SigEffects, SigRet, attribute,
     attrs, call, instance, mro,
@@ -485,6 +490,19 @@ impl Cloner {
     /// and named properties alike), read with `[[Get]]` when still present.
     fn serialize_array(&self, rt: &mut Rt, value: Value, items: Gc<List>) -> PyResult<Gc<List>> {
         let length = list::len(items);
+        if Gc::<List>::exact(value).is_some()
+            && super::array_props::storage(items).is_none()
+            && !list::has_holes(items)
+        {
+            // SAFETY: read-only scan, no allocation or guest code runs.
+            let all_prim = unsafe { list::items_slice(&items) }
+                .iter()
+                .all(|&v| is_primitive(v) && !v.is_missing());
+            if all_prim {
+                let copy = list::copy_range(rt, items, 0, length)?;
+                return self.record(rt, value, LEAF, copy, &[]);
+            }
+        }
         let record = self.record(rt, value, ARRAY, Value::UNDEFINED, &[int_value(length as i64)])?;
         let keys = own_keys(rt, value)?;
         abi::rooted(rt, 1, |rt, roots| {
@@ -702,6 +720,230 @@ pub(super) fn insert(rt: &mut Rt, storage: Value, key: Value, item: Option<Value
 }
 
 // ---------------------------------------------------------------------------------------
+// Pure-data fast path (no transfer list, no accessors/metadata/holes/exotics).
+// ---------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct FastBitsHasher(u64);
+
+impl Hasher for FastBitsHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn write_u64(&mut self, bits: u64) {
+        let mixed = (bits >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = mixed ^ (mixed >> 29);
+    }
+}
+
+const FAST_FEW: usize = 16;
+
+#[derive(Default)]
+struct FastSeen {
+    few: Vec<(u64, usize)>,
+    many: Option<HashMap<u64, usize, BuildHasherDefault<FastBitsHasher>>>,
+}
+
+impl FastSeen {
+    fn get(&self, bits: u64) -> Option<usize> {
+        match &self.many {
+            Some(many) => many.get(&bits).copied(),
+            None => self.few.iter().find(|&&(seen, _)| seen == bits).map(|&(_, idx)| idx),
+        }
+    }
+
+    fn insert(&mut self, bits: u64, idx: usize) {
+        if let Some(many) = &mut self.many {
+            many.insert(bits, idx);
+        } else if self.few.len() < FAST_FEW {
+            self.few.push((bits, idx));
+        } else {
+            let mut many: HashMap<u64, usize, BuildHasherDefault<FastBitsHasher>> =
+                self.few.drain(..).collect();
+            many.insert(bits, idx);
+            self.many = Some(many);
+        }
+    }
+}
+
+fn starts_with_digit(text: Gc<Str>) -> bool {
+    if let Some(units) = string::narrow_units(&text) {
+        units.first().is_some_and(u8::is_ascii_digit)
+    } else {
+        string::code_points(text)
+            .next()
+            .is_some_and(|ch| (u32::from(b'0')..=u32::from(b'9')).contains(&ch))
+    }
+}
+
+enum FastNode {
+    Primitive(Value),
+    LeafArray(Gc<List>),
+    Array(Range<usize>),
+    Object(Range<usize>),
+    Ref(usize),
+}
+
+/// Clones a pure graph of primitives, dense plain arrays and plain objects without
+/// allocating a JS `Map`, record lists or string index keys. Returns `Ok(None)` without
+/// allocating or running guest code if any node requires the general `Cloner`.
+fn try_fast_clone(rt: &mut Rt, root: Value) -> PyResult<Option<Value>> {
+    if let Some(items) = Gc::<List>::exact(root)
+        && list::js_properties(items).is_none()
+        && !list::has_holes(items)
+    {
+        // SAFETY: read-only scan, no allocation or guest code runs.
+        let all_prim = unsafe { list::items_slice(&items) }
+            .iter()
+            .all(|&v| is_primitive(v) && !v.is_missing());
+        if all_prim {
+            return list::copy_range(rt, items, 0, list::len(items)).map(Some);
+        }
+    }
+
+    let bigint_proto = bigint::prototype(rt);
+    let symbol_proto = super::state_rt(rt, &symbols::JS_SYMBOL_PROTO_KEY);
+
+    let mut nodes = Vec::with_capacity(16);
+    let mut pending = Vec::with_capacity(16);
+    pending.push(root);
+    let mut seen = FastSeen::default();
+
+    while nodes.len() < pending.len() {
+        let i = nodes.len();
+        let value = pending[i];
+        let node = if is_primitive(value) && !value.is_missing() {
+            FastNode::Primitive(value)
+        } else if let Some(prior) = seen.get(value.to_bits()) {
+            FastNode::Ref(prior)
+        } else if let Some(items) = Gc::<List>::exact(value) {
+            if list::js_properties(items).is_some() || list::has_holes(items) {
+                return Ok(None);
+            }
+            seen.insert(value.to_bits(), i);
+            // SAFETY: Phase 1 runs no allocations or guest code.
+            let slice = unsafe { list::items_slice(&items) };
+            if slice.iter().all(|&v| is_primitive(v) && !v.is_missing()) {
+                FastNode::LeafArray(items)
+            } else {
+                let start = pending.len();
+                pending.extend_from_slice(slice);
+                FastNode::Array(start..pending.len())
+            }
+        } else if let Some(object) = Gc::<Dict>::exact(value) {
+            if value == bigint_proto
+                || value == symbol_proto
+                || dict::metadata(object).is_some()
+                || globals::wrapper_data(rt, value).is_some()
+            {
+                return Ok(None);
+            }
+            seen.insert(value.to_bits(), i);
+            let start = pending.len();
+            let mut cursor = 0;
+            while let Some((key, item)) = dict::next_item(object, &mut cursor) {
+                let Some(key_str) = Gc::<Str>::exact(key) else {
+                    return Ok(None);
+                };
+                if starts_with_digit(key_str) {
+                    return Ok(None);
+                }
+                pending.push(key);
+                pending.push(item);
+            }
+            FastNode::Object(start..pending.len())
+        } else {
+            return Ok(None);
+        };
+        nodes.push(node);
+    }
+
+    let mut templated = Vec::with_capacity(nodes.len());
+    try_rooted(rt, nodes.len(), |rt, roots| {
+        for (i, node) in nodes.iter().enumerate() {
+            let value = match node {
+                FastNode::Primitive(v) => {
+                    templated.push(false);
+                    *v
+                }
+                FastNode::LeafArray(src) => {
+                    templated.push(false);
+                    list::copy_range(rt, *src, 0, list::len(*src))?
+                }
+                FastNode::Array(children) => {
+                    templated.push(false);
+                    list::with_capacity(rt, children.len())?.value(rt)
+                }
+                FastNode::Object(children) => {
+                    let count = children.len() / 2;
+                    let start = children.start;
+                    let template =
+                        dict::shared_js_template(rt, (0..count).map(|k| pending[start + 2 * k]))?;
+                    if let Some(template) = template {
+                        templated.push(true);
+                        dict::blank_literal(rt, template)?
+                    } else {
+                        templated.push(false);
+                        dict::with_capacity(rt, count)?.value(rt)
+                    }
+                }
+                FastNode::Ref(earlier) => {
+                    templated.push(false);
+                    roots[*earlier]
+                }
+            };
+            roots.set(i, value);
+        }
+        for (i, node) in nodes.iter().enumerate() {
+            match node {
+                FastNode::Array(children) => {
+                    let items = Gc::<List>::exact(roots[i]).expect("array shell");
+                    for child in children.clone() {
+                        list::append(rt, items, roots[child])?;
+                    }
+                }
+                FastNode::Object(children) => {
+                    let storage = Gc::<Dict>::exact(roots[i]).expect("object shell");
+                    let count = children.len() / 2;
+                    let start = children.start;
+                    if templated[i] {
+                        for pair in 0..count {
+                            // SAFETY: fresh dict allocated from `shared_js_template` above.
+                            unsafe {
+                                dict::set_value_at(
+                                    rt,
+                                    storage,
+                                    pair as u32,
+                                    roots[start + 2 * pair + 1],
+                                );
+                            }
+                        }
+                    } else {
+                        for pair in 0..count {
+                            properties::define_data(
+                                rt,
+                                storage,
+                                roots[start + 2 * pair],
+                                roots[start + 2 * pair + 1],
+                            )?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Some(roots[0]))
+    })
+}
+
+// ---------------------------------------------------------------------------------------
 // structuredClone.
 // ---------------------------------------------------------------------------------------
 
@@ -709,6 +951,22 @@ pub(super) fn insert(rt: &mut Rt, storage: Value, key: Value, item: Option<Value
 fn structured_clone(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = arg(args, 0);
     let options = arg(args, 1);
+    if options.is_undefined() || options.is_none() {
+        if is_primitive(value) && !value.is_missing() {
+            return Ok(value);
+        }
+        // A lone `ArrayBuffer` without a transfer list is a leaf: its copy is the whole clone,
+        // with no memory map to build.
+        if buffers::array_buffer(&value).is_some_and(|buffer| !buffer.is_shared()) {
+            return buffers::clone_array_buffer(rt, value)?.ok_or_else(|| detached(rt));
+        }
+        if let Some(cloned) = abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, value);
+            try_fast_clone(rt, value)
+        })? {
+            return Ok(cloned);
+        }
+    }
     abi::rooted(rt, 5, |rt, roots| {
         roots.set(0, value);
         let transfer = list::with_capacity(rt, 0)?;

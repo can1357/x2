@@ -17,6 +17,7 @@ use objects::{Gc, PyResult, Rt};
 /// their immediate children in `nodes` (alternating key/value for an object).
 enum Node {
     Immediate(u64),
+    ImmediateArray(Range<usize>),
     Latin1(Range<usize>),
     Unicode(Range<usize>),
     Object(Range<usize>),
@@ -87,8 +88,14 @@ impl Seen {
 #[derive(Default)]
 pub(super) struct Data {
     nodes: Vec<Node>,
+    immediates: Vec<u64>,
     latin1: Vec<u8>,
     unicode: Vec<u32>,
+}
+
+#[inline]
+fn is_immediate(value: Value) -> bool {
+    value.is_int_or_bool() || value.is_float() || value.is_none() || value.is_undefined()
 }
 
 impl Data {
@@ -96,14 +103,19 @@ impl Data {
     /// failed attempt cannot invoke an accessor twice when the full serializer retries.
     pub(super) fn capture(root: Value) -> Option<Self> {
         // Room for a small message (`{name, data: {vec1, vec2}}`) without growing.
-        let mut data = Self { nodes: Vec::with_capacity(16), latin1: Vec::with_capacity(64), unicode: Vec::new() };
+        let mut data = Self {
+            nodes: Vec::with_capacity(16),
+            immediates: Vec::new(),
+            latin1: Vec::with_capacity(64),
+            unicode: Vec::new(),
+        };
         let mut pending = Vec::with_capacity(16);
         pending.push(root);
         let mut seen = Seen::default();
         while data.nodes.len() < pending.len() {
             let i = data.nodes.len();
             let value = pending[i];
-            let node = if value.is_int_or_bool() || value.is_float() || value.is_none() || value.is_undefined() {
+            let node = if is_immediate(value) {
                 Node::Immediate(value.to_bits())
             } else if let Some(prior) = seen.get(value.to_bits()) {
                 Node::Ref(prior)
@@ -126,8 +138,15 @@ impl Data {
                     if list::js_properties(items).is_some() || list::has_holes(items) { return None; }
                     seen.insert(value.to_bits(), i);
                     // SAFETY: capture runs no guest code and does not mutate the list.
-                    pending.extend_from_slice(unsafe { list::items_slice(&items) });
-                    Node::Array(start..pending.len())
+                    let slice = unsafe { list::items_slice(&items) };
+                    if !slice.is_empty() && slice.iter().all(|&v| is_immediate(v)) {
+                        let at = data.immediates.len();
+                        data.immediates.extend(slice.iter().map(|v| v.to_bits()));
+                        Node::ImmediateArray(at..data.immediates.len())
+                    } else {
+                        pending.extend_from_slice(slice);
+                        Node::Array(start..pending.len())
+                    }
                 } else if let Some(object) = Gc::<Dict>::exact(value) {
                     if dict::metadata(object).is_some() { return None; }
                     seen.insert(value.to_bits(), i);
@@ -153,6 +172,14 @@ impl Data {
             for (i, node) in self.nodes.iter().enumerate() {
                 let value = match node {
                     Node::Immediate(bits) => Value::from_bits(*bits),
+                    Node::ImmediateArray(span) => {
+                        let slice = &self.immediates[span.clone()];
+                        let items = list::with_capacity(rt, slice.len())?;
+                        for &bits in slice {
+                            list::append(rt, items, Value::from_bits(bits))?;
+                        }
+                        items.value(rt)
+                    }
                     Node::Latin1(span) => string::from_latin1(rt, &self.latin1[span.clone()])?,
                     Node::Unicode(span) => string::from_code_points(rt, &self.unicode[span.clone()])?,
                     Node::Object(children) => dict::with_capacity(rt, children.len() / 2)?.value(rt),

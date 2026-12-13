@@ -811,9 +811,52 @@ impl Save<'_> {
     }
 
     /// `save_unicode`.
-    fn save_unicode(&mut self, rt: &mut Rt, object: Value) -> PyResult<()> {
+    fn save_unicode(&mut self, rt: &mut Rt, object: Value, vacancy: Option<usize>) -> PyResult<()> {
         let text = Gc::<string::Str>::downcast(object).expect("str");
         if self.bin {
+            if let Some(units) =
+                string::narrow_units(&text).filter(|_| string::is_ascii(text))
+                && units.len() <= 0xff
+                && self.proto >= 4
+                && !self.fast
+            {
+                let size = units.len();
+                let (position, extent) = {
+                    let mut memo = self.state.memo.borrow_mut();
+                    let index = memo.entries.len();
+                    let position = memo.entries.insert(object, index, vacancy);
+                    (position, memo.entries.objects.len())
+                };
+                bump_epoch(self.state);
+                if let Some(position) = position
+                    && let Some(owner) = objects::object_of(self.pickler)
+                {
+                    // SAFETY: identical to `memo_put_at` — the pickler is a live heap object
+                    // whose trace covers the memo's objects; nothing ran since the store.
+                    unsafe {
+                        rt.heap()
+                            .barrier_range(owner, extent, position..position + 1);
+                    }
+                }
+                if self.framing && self.frame_start.is_none() {
+                    self.open_frame();
+                }
+                let total = size + 3;
+                let length = self.out.len();
+                if self.out.capacity() - length < total {
+                    self.grow(total);
+                }
+                // SAFETY: `total` writable spare bytes exist past `length`.
+                unsafe {
+                    let dst = self.out.as_mut_ptr().add(length);
+                    dst.write(SHORT_BINUNICODE);
+                    dst.add(1).write(size as u8);
+                    core::ptr::copy_nonoverlapping(units.as_ptr(), dst.add(2), size);
+                    dst.add(2 + size).write(MEMOIZE);
+                    self.out.set_len(length + total);
+                }
+                return Ok(());
+            }
             let encoded;
             // ASCII is its own UTF-8.
             let data = if let Some(units) =
@@ -849,14 +892,20 @@ impl Save<'_> {
                     "serializing a string larger than 4 GiB requires pickle protocol 4 or higher",
                 ));
             };
+            let epoch = self.state.memo_epoch.get();
             self.write_bytes(rt, &header[..length], data, None)?;
+            return self.memo_put_at(
+                rt,
+                object,
+                (self.state.memo_epoch.get() == epoch).then_some(vacancy).flatten(),
+            );
         } else {
             let data = raw_unicode_escape(text);
             self.write(b"V");
             self.write(&data);
             self.write(b"\n");
         }
-        self.memo_put(rt, object)
+        self.memo_put_at(rt, object, vacancy)
     }
 
     /// `store_tuple_elements`.
@@ -1005,7 +1054,10 @@ impl Save<'_> {
             self.write(&[MARK]);
             while total < list::len(items) {
                 let end = list::len(items).min(total + BATCHSIZE - batch);
-                let run = self.save_float_run(items, total, end);
+                let mut run = self.save_float_run(items, total, end);
+                if run == 0 {
+                    run = self.save_int_run(items, total, end);
+                }
                 if run == 0 {
                     self.save_list_item(rt, object, items, total)?;
                 }
@@ -1074,6 +1126,76 @@ impl Save<'_> {
         saved
     }
 
+    /// Saves the small 32-bit ints of `items` from `index` on, before `end`, while they fit
+    /// in `i32` and the current frame has room: what `save` writes for each (`BININT1`/
+    /// `BININT2`/`BININT`), with one capacity check for the run. Returns how many it saved.
+    #[inline(always)]
+    fn save_int_run(&mut self, items: Gc<list::List>, index: usize, end: usize) -> usize {
+        if !self.bin || self.persistent_id.is_some() {
+            return 0;
+        }
+        let length = self.out.len();
+        let stop = match (self.framing, self.frame_start) {
+            (true, None) => return 0,
+            (true, Some(start)) => {
+                let stop = start + FRAME_HEADER_SIZE + FRAME_SIZE_TARGET;
+                if length >= stop {
+                    return 0;
+                }
+                stop
+            }
+            (false, _) => usize::MAX,
+        };
+        // SAFETY: neither growing the Rust Vec nor writing its spare bytes runs Python,
+        // allocates in the GC, or mutates the list.
+        let slice = unsafe { list::items_slice(&items) };
+        let slice = &slice[index..end];
+        if !slice
+            .first()
+            .is_some_and(|item| item.is_int() && i32::try_from(item.as_int()).is_ok())
+        {
+            return 0;
+        }
+        let room = slice.len() * 5;
+        if self.out.capacity() - length < room {
+            self.grow(room);
+        }
+        let base = self.out.as_mut_ptr();
+        let mut cursor = length;
+        let mut saved = 0;
+        for &item in slice {
+            if cursor >= stop || !item.is_int() {
+                break;
+            }
+            let Ok(value) = i32::try_from(item.as_int()) else {
+                break;
+            };
+            let data = value.to_le_bytes();
+            // SAFETY: `room = slice.len() * 5` guarantees at least 5 spare bytes per item.
+            unsafe {
+                let dst = base.add(cursor);
+                if data[2] != 0 || data[3] != 0 {
+                    dst.write(BININT);
+                    core::ptr::copy_nonoverlapping(data.as_ptr(), dst.add(1), 4);
+                    cursor += 5;
+                } else if data[1] != 0 {
+                    dst.write(BININT2);
+                    dst.add(1).write(data[0]);
+                    dst.add(2).write(data[1]);
+                    cursor += 3;
+                } else {
+                    dst.write(BININT1);
+                    dst.add(1).write(data[0]);
+                    cursor += 2;
+                }
+            }
+            saved += 1;
+        }
+        // SAFETY: all bytes in `length..cursor` were initialized above.
+        unsafe { self.out.set_len(cursor) };
+        saved
+    }
+
     /// Saves `items[index]` of the list `object` (`PyList_GetItemRef` and `save`).
     #[inline(always)]
     fn save_list_item(
@@ -1094,25 +1216,30 @@ impl Save<'_> {
     }
 
     /// `save_list`.
-    fn save_list(&mut self, rt: &mut Rt, object: Value) -> PyResult<()> {
+    fn save_list(&mut self, rt: &mut Rt, object: Value, vacancy: Option<usize>) -> PyResult<()> {
         if self.fast {
             self.fast_enter(rt, object)?;
         }
-        let result = self.save_list_body(rt, object);
+        let result = self.save_list_body(rt, object, vacancy);
         if self.fast {
             self.fast_leave(rt, object)?;
         }
         result
     }
 
-    fn save_list_body(&mut self, rt: &mut Rt, object: Value) -> PyResult<()> {
+    fn save_list_body(
+        &mut self,
+        rt: &mut Rt,
+        object: Value,
+        vacancy: Option<usize>,
+    ) -> PyResult<()> {
         if self.bin {
             self.write(&[EMPTY_LIST]);
         } else {
             self.write(&[MARK, LIST]);
         }
         let length = list::len(Gc::<list::List>::downcast(object).expect("list"));
-        self.memo_put(rt, object)?;
+        self.memo_put_at(rt, object, vacancy)?;
         if length == 0 {
             return Ok(());
         }
@@ -1219,24 +1346,29 @@ impl Save<'_> {
     }
 
     /// `save_dict` (exact dicts; subclasses go through `__reduce_ex__`).
-    fn save_dict(&mut self, rt: &mut Rt, object: Value) -> PyResult<()> {
+    fn save_dict(&mut self, rt: &mut Rt, object: Value, vacancy: Option<usize>) -> PyResult<()> {
         if self.fast {
             self.fast_enter(rt, object)?;
         }
-        let result = self.save_dict_body(rt, object);
+        let result = self.save_dict_body(rt, object, vacancy);
         if self.fast {
             self.fast_leave(rt, object)?;
         }
         result
     }
 
-    fn save_dict_body(&mut self, rt: &mut Rt, object: Value) -> PyResult<()> {
+    fn save_dict_body(
+        &mut self,
+        rt: &mut Rt,
+        object: Value,
+        vacancy: Option<usize>,
+    ) -> PyResult<()> {
         if self.bin {
             self.write(&[EMPTY_DICT]);
         } else {
             self.write(&[MARK, DICT]);
         }
-        self.memo_put(rt, object)?;
+        self.memo_put_at(rt, object, vacancy)?;
         if dict::len(Gc::<dict::Dict>::downcast(object).expect("dict")) == 0 {
             return Ok(());
         }
@@ -1879,20 +2011,21 @@ impl Save<'_> {
         if object.is_tuple() {
             return self.save_tuple(rt, object);
         }
-        if let Some(index) = self.memo_index(object) {
+        let (existing, vacancy) = self.state.memo.borrow().entries.probe(memo_key(object));
+        if let Some(index) = existing {
             return self.write_memo_get(rt, index);
         }
         if object.is_str() {
-            return self.save_unicode(rt, object);
+            return self.save_unicode(rt, object, Some(vacancy));
         }
         // The dedicated value tags already prove these builtin types exact.
         // Subclasses remain on the reducer path, including reducer_override.
         if object.is_list() || object.is_dict() {
             rt.check_native_stack(RECURSION)?;
             return if object.is_list() {
-                self.save_list(rt, object)
+                self.save_list(rt, object, Some(vacancy))
             } else {
-                self.save_dict(rt, object)
+                self.save_dict(rt, object, Some(vacancy))
             };
         }
         let ty = rt.type_of(object);

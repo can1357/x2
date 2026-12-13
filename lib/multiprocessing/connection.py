@@ -450,6 +450,15 @@ class Connection(_ConnectionBase):
         return buf.getvalue() if _as_bytes else buf
 
     def _send_bytes(self, buf):
+        if (_mp_send_frame is not None and type(self) is Connection
+                and Connection._send is _connection_send
+                and Connection._write is _connection_write
+                and '_send' not in self.__dict__
+                and '_write' not in self.__dict__
+                and (type(buf) is bytes or type(buf) is memoryview
+                     or type(buf) is bytearray)):
+            _mp_send_frame(self._handle, buf)
+            return
         n = len(buf)
         if n > 0x7fffffff:
             pre_header = struct.pack("!i", -1)
@@ -489,6 +498,14 @@ class Connection(_ConnectionBase):
             header = header[written:]
 
     def _recv_bytes(self, maxsize=None, *, _as_bytes=False):
+        if (_as_bytes and _mp_recv_frame is not None and type(self) is Connection
+                and (maxsize is None
+                     or (type(maxsize) is int and 0 <= maxsize <= 0x7fffffffffffffff))
+                and Connection._recv is _connection_recv
+                and Connection._read is _connection_read
+                and '_recv' not in self.__dict__
+                and '_read' not in self.__dict__):
+            return _mp_recv_frame(self._handle, maxsize)
         if _as_bytes:
             header = self._recv(4, _as_bytes=True)
         else:
@@ -507,15 +524,29 @@ class Connection(_ConnectionBase):
         return self._recv(size)
 
     def _poll(self, timeout):
+        if (_mp_poll_fd_zero is not None and type(self) is Connection
+                and wait is _connection_wait
+                and (type(timeout) is int or type(timeout) is float)
+                and timeout <= 0):
+            ready = _mp_poll_fd_zero(self._handle)
+            if ready is not None:
+                return ready
         r = wait([self], timeout)
         return bool(r)
 
 
 _writev = None if _winapi else getattr(os, 'writev', None)
+_mp_mod = None if _winapi else sys.modules.get('_multiprocessing')
+_mp_send_frame = getattr(_mp_mod, '_send_frame', None)
+_mp_recv_frame = getattr(_mp_mod, '_recv_frame', None)
+_mp_poll_fd_zero = getattr(_mp_mod, '_poll_fd_zero', None)
 _connection_send = Connection._send
 _connection_send_bytes = Connection._send_bytes
 _connection_recv = Connection._recv
 _connection_recv_bytes = Connection._recv_bytes
+_connection_read = Connection._read
+_connection_write = Connection._write
+_connection_fileno = Connection.fileno
 
 
 def _has_direct_recv(conn):
@@ -1257,26 +1288,68 @@ else:
         """The objects of object_list that select(2) found readable, and the
         timeout left; None instead of the objects when select(2) cannot serve
         the call."""
-        fds = [selectors._fileobj_to_fd(obj) for obj in object_list]
-        if len(set(fds)) != len(fds) or max(fds, default=-1) >= _FD_SETSIZE:
+        fds = []
+        conn_fileno_ok = Connection.fileno is _connection_fileno
+        for obj in object_list:
+            if type(obj) is int:
+                fd = obj
+                if fd < 0:
+                    raise ValueError(f"Invalid file descriptor: {fd}")
+            elif (type(obj) is Connection and conn_fileno_ok
+                  and 'fileno' not in obj.__dict__):
+                fd = obj._handle
+                if fd is None:
+                    raise OSError("handle is closed")
+            else:
+                fd = selectors._fileobj_to_fd(obj)
+            if fd >= _FD_SETSIZE:
+                return None, timeout
+            fds.append(fd)
+        n = len(fds)
+        if n > 1 and len(set(fds)) != n:
             return None, timeout
-        if timeout is not None:
-            deadline = time.monotonic() + timeout
+        if timeout is None:
+            while True:
+                try:
+                    ready, _, _ = select.select(fds, (), (), None)
+                except OSError as e:
+                    if e.errno != errno.EBADF:
+                        raise
+                    return None, timeout
+                if ready:
+                    if len(ready) == 1:
+                        return [object_list[fds.index(ready[0])]], None
+                    ready_set = set(ready)
+                    return [obj for obj, fd in zip(object_list, fds) if fd in ready_set], None
+        if timeout <= 0:
+            try:
+                ready, _, _ = select.select(fds, (), (), 0)
+            except OSError as e:
+                if e.errno != errno.EBADF:
+                    raise
+                return None, timeout
+            if not ready:
+                return [], timeout
+            if len(ready) == 1:
+                return [object_list[fds.index(ready[0])]], timeout
+            ready_set = set(ready)
+            return [obj for obj, fd in zip(object_list, fds) if fd in ready_set], timeout
+        deadline = time.monotonic() + timeout
         while True:
             try:
-                ready, _, _ = select.select(
-                    fds, (), (), None if timeout is None else max(timeout, 0))
+                ready, _, _ = select.select(fds, (), (), max(timeout, 0))
             except OSError as e:
                 if e.errno != errno.EBADF:
                     raise
                 return None, timeout
             if ready:
-                ready = set(ready)
-                return [obj for obj, fd in zip(object_list, fds) if fd in ready], timeout
-            if timeout is not None:
-                timeout = deadline - time.monotonic()
-                if timeout < 0:
-                    return [], timeout
+                if len(ready) == 1:
+                    return [object_list[fds.index(ready[0])]], timeout
+                ready_set = set(ready)
+                return [obj for obj, fd in zip(object_list, fds) if fd in ready_set], timeout
+            timeout = deadline - time.monotonic()
+            if timeout < 0:
+                return [], timeout
 
     def wait(object_list, timeout=None):
         '''
@@ -1285,6 +1358,8 @@ else:
         Returns list of those objects in object_list which are ready/readable.
         '''
         if _select_wait:
+            if type(object_list) is not list and type(object_list) is not tuple:
+                object_list = list(object_list)
             ready, timeout = _wait_select(object_list, timeout)
             if ready is not None:
                 return ready
@@ -1304,6 +1379,8 @@ else:
                         timeout = deadline - time.monotonic()
                         if timeout < 0:
                             return ready
+
+_connection_wait = wait
 
 #
 # Make connection and socket objects shareable if possible
