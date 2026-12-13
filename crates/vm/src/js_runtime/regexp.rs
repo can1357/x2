@@ -998,7 +998,16 @@ pub fn direct_match_end(payload: Value, text: Gc<Str>, last_index: i64) -> i64 {
     if !(flags.global || flags.sticky) {
         return if test_from_zero(program, flags, text) { 0 } else { -1 };
     }
+    direct_match_end_stateful(program, flags, text, last_index)
+}
+
+#[inline(never)]
+fn direct_match_end_stateful(program: &Program, flags: Flags, text: Gc<Str>, last_index: i64) -> i64 {
     let start = usize::try_from(last_index).unwrap_or(0);
+    if let Some(bytes) = string::narrow_units(&text) {
+        return find_match(program, flags, Input::Latin1(bytes), start)
+            .map_or(-1, |found| i64::try_from(found.end()).unwrap_or(i64::MAX));
+    }
     let (view, copy) = (OnceCell::new(), OnceCell::new());
     find_match(program, flags, subject_input(&text, program, flags, start, &view, &copy), start)
         .map_or(-1, |found| i64::try_from(found.end()).unwrap_or(i64::MAX))
@@ -1590,11 +1599,20 @@ fn exec_array(
 }
 
 /// Boolean-only execution from index zero. Range predicates read the VM string directly;
-/// other programs retain their original matcher and input encoding.
+/// narrow subjects skip `OnceCell` / `subject_input` setup and enter the Latin-1 matcher.
+#[inline]
 fn test_from_zero(program: &Program, flags: Flags, text: Gc<Str>) -> bool {
     if let Some(predicate) = &program.predicate {
         return predicate.test(text);
     }
+    if let Some(bytes) = string::narrow_units(&text) {
+        return program.is_match_latin1(bytes, 0);
+    }
+    test_from_zero_wide(program, flags, text)
+}
+
+#[inline(never)]
+fn test_from_zero_wide(program: &Program, flags: Flags, text: Gc<Str>) -> bool {
     let (view, copy) = (OnceCell::new(), OnceCell::new());
     program.is_match(subject_input(&text, program, flags, 0, &view, &copy), 0)
 }
@@ -1915,30 +1933,78 @@ fn split_match(program: &Program, units: Input<'_>, start: usize) -> Option<Foun
     None
 }
 
+/// Allocate one Latin-1 piece for `regexp_split`, skipping the `is_ascii` scan when the
+/// source string is already known ASCII.
+#[inline(always)]
+fn split_latin1_piece(rt: &mut Rt, bytes: &[u8], start: usize, end: usize, ascii: bool) -> PyResult<Value> {
+    let slice = &bytes[start..end];
+    if ascii {
+        // SAFETY: every slice of an ASCII string is ASCII.
+        unsafe { string::from_ascii_unchecked(rt, slice) }
+    } else {
+        string::from_latin1(rt, slice)
+    }
+}
+
 /// `subject.split(re)`: the pieces between the matches, with the captures in between.
 ///
 /// # Errors
 /// Allocation failures.
 pub fn regexp_split(rt: &mut Rt, re: Value, subject: Value, limit: usize) -> PyResult<Value> {
     let (program, flags) = compiled(rt, re)?;
-    with_subject(rt, subject, &program, flags, |rt, subject, units| {
-        if limit == 0 { return list::from_slice(rt, &[]); }
-        if let (Some(bytes), Some(mask)) = (units.as_bytes(), program.latin1_separator()) {
-            let member = |b: &u8| mask[usize::from(*b >> 6)] & (1 << (*b & 63)) != 0;
-            let Some(first) = bytes.iter().position(member) else {
-                return list::from_slice(rt, &[subject]);
-            };
-            let out = list::with_capacity(rt, limit.min(4))?;
-            return rooted(rt, 1, |rt, roots| {
-                roots.set(0, out.value(rt));
-                let pieces = core::iter::once(&bytes[..first]).chain(bytes[first + 1..].split(member));
-                for piece in pieces.take(limit) {
-                    let value = string::from_latin1(rt, piece)?;
-                    list::append(rt, out, value)?;
+    if let Some(text) = Gc::<Str>::exact(subject) {
+        if limit == 0 {
+            return list::from_slice(rt, &[]);
+        }
+        if let (Some(bytes), Some(re_compiled)) = (string::narrow_units(&text), program.regular_nonempty_latin1()) {
+            let mut stack = [(0usize, 0usize); 32];
+            let mut extra = Vec::new();
+            let mut count = 0usize;
+            let mut oom = false;
+            re_compiled.for_each_latin1_span_while(bytes, false, |at, to| {
+                if count < stack.len() {
+                    stack[count] = (at, to);
+                } else if extra.try_reserve(1).is_ok() {
+                    extra.push((at, to));
+                } else {
+                    oom = true;
+                    return false;
                 }
-                Ok(roots[0])
+                count += 1;
+                count < limit
+            });
+            if oom {
+                return Err(rt.raise(objects::Exc::MemoryError, objects::ErrArg::Empty));
+            }
+            if count == 0 {
+                return rooted(rt, 1, |rt, roots| {
+                    roots.set(0, subject);
+                    list::from_slice(rt, &[roots[0]])
+                });
+            }
+            let trailing = count < limit;
+            let total = count + usize::from(trailing);
+            let ascii = string::is_ascii(text);
+            return rooted(rt, 2, |rt, roots| {
+                roots.set(0, subject);
+                let out = list::with_capacity(rt, total)?;
+                roots.set(1, out.value(rt));
+                let mut prev = 0usize;
+                for &(at, to) in stack[..count.min(stack.len())].iter().chain(&extra) {
+                    let piece = split_latin1_piece(rt, bytes, prev, at, ascii)?;
+                    list::append(rt, out, piece)?;
+                    prev = to;
+                }
+                if trailing {
+                    let rest = split_latin1_piece(rt, bytes, prev, bytes.len(), ascii)?;
+                    list::append(rt, out, rest)?;
+                }
+                Ok(roots[1])
             });
         }
+    }
+    with_subject(rt, subject, &program, flags, |rt, subject, units| {
+        if limit == 0 { return list::from_slice(rt, &[]); }
         let size = units.len();
         if size == 0 && matcher::exec(&program, units, 0, true).map(regex::recycle_captures).is_some() {
             return list::from_slice(rt, &[]);

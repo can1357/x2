@@ -59,6 +59,9 @@ pub struct Analysis {
     pub bmp_closed: bool,
     /// Byte-only solver for a capture-free run between single-byte delimiters.
     pub(crate) delimited: Option<Delimited>,
+    /// Byte-only solver for a capture-free leading atom followed by a greedy unbounded run
+    /// (such as `[,;]\s*` or `:\s+`).
+    pub(crate) atom_then_run: Option<AtomThenRun>,
     /// Resolves an inexact prefilter candidate of a capture-free top-level alternation.
     pub(crate) dispatch: Option<ArmDispatch>,
 }
@@ -190,7 +193,7 @@ impl Delimited {
         Some(Self { open, close, min: body.len().checked_add(*min as usize)? })
     }
 
-    pub(crate) fn visit(self, bytes: &[u8], sticky: bool, mut visit: impl FnMut(usize, usize)) {
+    pub(crate) fn visit(self, bytes: &[u8], sticky: bool, mut visit: impl FnMut(usize, usize) -> bool) {
         let mut at = 0;
         while at < bytes.len() {
             if bytes[at] != self.open {
@@ -201,7 +204,7 @@ impl Delimited {
             let Some(len) = find_near(self.close, &bytes[at + 1..]) else { break };
             let end = at + 1 + len;
             if len >= self.min {
-                visit(at, end + 1);
+                if !visit(at, end + 1) { return; }
                 at = end + 1;
             } else if sticky {
                 break;
@@ -209,6 +212,79 @@ impl Delimited {
                 // Later openers in the same short run leave an even shorter
                 // body. When the delimiters coincide, retry this closer as an opener.
                 at = end + usize::from(self.open != self.close);
+            }
+        }
+    }
+}
+
+/// Byte-only solver for a capture-free single atom followed by a greedy unbounded atom run
+/// (such as `[,;]\s*`, `,\s*`, or `:\s+`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AtomThenRun {
+    lead: [u64; 4],
+    tail: [u64; 4],
+    min_tail: usize,
+}
+
+impl AtomThenRun {
+    pub(crate) fn from_expr(expr: &Expr) -> Option<Self> {
+        let Expr::Concat(items) = expr else { return None };
+        let [
+            Expr::Atom(lead),
+            Expr::RepeatAtom {
+                atom: tail,
+                min,
+                max: u32::MAX,
+                greedy: true,
+                ..
+            },
+        ] = items.as_slice()
+        else {
+            return None;
+        };
+        Some(Self {
+            lead: lead.byte_mask(),
+            tail: tail.byte_mask(),
+            min_tail: *min as usize,
+        })
+    }
+
+    pub(crate) fn visit(
+        self,
+        bytes: &[u8],
+        sticky: bool,
+        next_lead: impl Fn(&[u8], usize) -> Option<usize>,
+        mut visit: impl FnMut(usize, usize) -> bool,
+    ) {
+        let in_lead = |b: u8| (self.lead[(b >> 6) as usize] >> (b & 63)) & 1 != 0;
+        let in_tail = |b: u8| (self.tail[(b >> 6) as usize] >> (b & 63)) & 1 != 0;
+        let end = bytes.len();
+        let mut pos = 0;
+        while pos < end {
+            let at = if sticky {
+                if !in_lead(bytes[pos]) { break; }
+                pos
+            } else {
+                let Some(mut cand) = next_lead(bytes, pos) else { break };
+                while cand < end && !in_lead(bytes[cand]) {
+                    cand += 1;
+                }
+                if cand >= end { break; }
+                cand
+            };
+            let mut to = at + 1;
+            while to < end && in_tail(bytes[to]) {
+                to += 1;
+            }
+            if to - (at + 1) >= self.min_tail {
+                if !visit(at, to) {
+                    return;
+                }
+                pos = to;
+            } else if sticky {
+                break;
+            } else {
+                pos = at + 1;
             }
         }
     }
@@ -810,6 +886,25 @@ impl NibbleSieve {
 /// searcher (and even a `memchr` call per candidate) dominates a search of a short string.
 const SHORT_HAYSTACK: usize = 64;
 
+/// The first offset of `byte` in a short `bytes` slice, checking eight bytes at a time in
+/// a `u64` register so short literal prefilters do not pay per-byte scalar loop overhead.
+#[inline]
+fn find_byte_short(byte: u8, bytes: &[u8]) -> Option<usize> {
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    const HIGH: u64 = u64::from_ne_bytes([0x80; 8]);
+    let pattern = ONES * u64::from(byte);
+    let (words, tail) = bytes.as_chunks::<8>();
+    for (index, word) in words.iter().enumerate() {
+        let x = u64::from_le_bytes(*word) ^ pattern;
+        // The lowest flagged byte is a zero byte; a borrow can only flag bytes above one.
+        let zeros = x.wrapping_sub(ONES) & !x & HIGH;
+        if zeros != 0 {
+            return Some(index * 8 + (zeros.trailing_zeros() as usize >> 3));
+        }
+    }
+    tail.iter().position(|&b| b == byte).map(|at| words.len() * 8 + at)
+}
+
 /// The first position of `needle` (searched by `finder` when long) in `haystack`.
 fn find_literal(haystack: &[u8], needle: &[u8], finder: &memchr::memmem::Finder<'_>) -> Option<usize> {
     let Some((&first, rest)) = needle.split_first() else {
@@ -819,7 +914,16 @@ fn find_literal(haystack: &[u8], needle: &[u8], finder: &memchr::memmem::Finder<
         return finder.find(haystack);
     }
     let last = haystack.len().checked_sub(needle.len())?;
-    (0..=last).find(|&at| haystack[at] == first && haystack[at + 1..at + needle.len()] == *rest)
+    let mut pos = 0;
+    while pos <= last {
+        let off = find_byte_short(first, &haystack[pos..=last])?;
+        let at = pos + off;
+        if haystack[at + 1..at + needle.len()] == *rest {
+            return Some(at);
+        }
+        pos = at + 1;
+    }
+    None
 }
 
 impl Prefilter {
@@ -896,29 +1000,38 @@ impl Prefilter {
         }
     }
 
-    /// Visit non-overlapping matches of a proven whole-match filter. Keep the
-    /// scanner across matches instead of restarting SIMD setup and its scalar lead.
-    pub(crate) fn for_each_exact(&self, bytes: &[u8], mut visit: impl FnMut(usize, usize)) {
+    /// Visit non-overlapping matches of a proven whole-match filter until `visit` returns
+    /// `false`. Keep the scanner across matches instead of restarting SIMD setup and its
+    /// scalar lead.
+    pub(crate) fn for_each_exact(&self, bytes: &[u8], mut visit: impl FnMut(usize, usize) -> bool) {
         debug_assert!(self.is_exact());
         match self {
             Self::SingleByte { byte, .. } => {
-                for at in memchr::memchr_iter(*byte, bytes) { visit(at, at + 1); }
+                for at in memchr::memchr_iter(*byte, bytes) {
+                    if !visit(at, at + 1) { return; }
+                }
             }
             Self::Bytes23 { bytes: set, count: 2, .. } => {
-                for at in memchr::memchr2_iter(set[0], set[1], bytes) { visit(at, at + 1); }
+                for at in memchr::memchr2_iter(set[0], set[1], bytes) {
+                    if !visit(at, at + 1) { return; }
+                }
             }
             Self::Bytes23 { bytes: set, .. } => {
-                for at in memchr::memchr3_iter(set[0], set[1], set[2], bytes) { visit(at, at + 1); }
+                for at in memchr::memchr3_iter(set[0], set[1], set[2], bytes) {
+                    if !visit(at, at + 1) { return; }
+                }
             }
             Self::Literal { bytes: needle, offset, finder, .. } => {
                 debug_assert_eq!(*offset, 0);
                 if bytes.len() >= SHORT_HAYSTACK {
-                    for at in finder.find_iter(bytes) { visit(at, at + needle.len()); }
+                    for at in finder.find_iter(bytes) {
+                        if !visit(at, at + needle.len()) { return; }
+                    }
                 } else {
-                    // A short subject: the plain loop, without the searcher's setup.
+                    // A short subject: the SWAR loop, without the searcher's setup.
                     let mut from = 0;
                     while let Some(off) = find_literal(&bytes[from..], needle, finder) {
-                        visit(from + off, from + off + needle.len());
+                        if !visit(from + off, from + off + needle.len()) { return; }
                         from += off + needle.len().max(1);
                         if from > bytes.len() { break; }
                     }
@@ -952,7 +1065,7 @@ impl Prefilter {
                             }
                             if active & *last != 0 {
                                 next = at + *width;
-                                visit(at, next);
+                                if !visit(at, next) { return; }
                             }
                         }
                     }
@@ -963,16 +1076,26 @@ impl Prefilter {
                 for (i, &byte) in bytes.get(start..).unwrap_or_default().iter().enumerate() {
                     active = ((active << 1) | *first) & mask[usize::from(byte)];
                     if active & *last != 0 {
-                        visit(start + i + 1 - *width, start + i + 1);
+                        if !visit(start + i + 1 - *width, start + i + 1) { return; }
                         active = 0;
                     }
                 }
             }
-            Self::ByteSet { .. } => {
-                let mut next = 0;
-                while let Some((at, _)) = self.find(bytes, next, bytes.len()) {
-                    next = at + 1;
-                    visit(at, next);
+            Self::ByteSet { mask, sieve, .. } => {
+                if sieve.is_none() || bytes.len() <= SHORT_HAYSTACK {
+                    for (at, &b) in bytes.iter().enumerate() {
+                        if (mask[(b >> 6) as usize] >> (b & 63)) & 1 != 0
+                            && !visit(at, at + 1)
+                        {
+                            return;
+                        }
+                    }
+                } else {
+                    let mut next = 0;
+                    while let Some((at, _)) = self.find(bytes, next, bytes.len()) {
+                        next = at + 1;
+                        if !visit(at, next) { return; }
+                    }
                 }
             }
         }
@@ -1116,6 +1239,7 @@ pub fn analyze(hir: &Hir) -> Analysis {
         start_bytes,
         start_closed,
         delimited: if hir.captures == 0 { Delimited::from_expr(&hir.root) } else { None },
+        atom_then_run: if hir.captures == 0 { AtomThenRun::from_expr(&hir.root) } else { None },
         dispatch: prefilter
             .as_ref()
             .filter(|filter| hir.captures == 0 && !filter.is_exact())

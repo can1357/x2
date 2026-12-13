@@ -1,20 +1,24 @@
 # Derived from CPython 3.15.2's re (PSF-2.0); docs/adr/0216.
-from os import __file__ as _os_file
-from os.path import dirname as _dirname, join as _join
+# Locate the pinned stdlib directory via `enum` (which re/__init__.py imports on
+# its first line anyway), avoiding eager `os` / `os.path` imports under `-S`.
+from enum import __file__ as _enum_file
 
 # Keep the importer's own spec (and its initialization flag), but use the pinned package's
 # source, cached file and directory: its submodules (_parser, _compiler, _constants,
 # _casefix) are CPython's own. The importer's loader and spec classes make the pinned
 # package's (spec_from_file_location would import _frozen_importlib_external).
-_origin = _join(_dirname(_os_file), 're', '__init__.py')
+_dir = _enum_file[:-7]
+_sep = _dir[-1] if _dir else '/'
+_pkg_dir = _dir + 're'
+_origin = _pkg_dir + _sep + '__init__.py'
 _source = type(__spec__)(__spec__.name, type(__loader__)(__spec__.name, _origin),
                          origin=_origin, is_package=True)
 _source.has_location = True
 __spec__.loader = __loader__ = _source.loader
 __spec__.origin = __file__ = _origin
 __spec__.cached = _source.cached
-__spec__.submodule_search_locations = __path__ = [_dirname(_origin)]
-del _source, _origin, _os_file, _dirname, _join
+__spec__.submodule_search_locations = __path__ = [_pkg_dir]
+del _source, _origin, _pkg_dir, _sep, _dir, _enum_file
 exec(__loader__.get_code(__spec__.name), globals())
 
 # The leaf compiles a pattern in Rust where re._parser and re._compiler would compile it

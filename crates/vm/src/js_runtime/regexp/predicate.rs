@@ -25,6 +25,8 @@ impl Predicate {
                     (node.as_ref(), Some((*min, *max))),
                 _ => return None,
             },
+            // An unanchored `atom+` or `atom{1,N}` matches somewhere iff `atom` does.
+            Node::Repeat { node, min: 1, max: 1.., .. } => (node.as_ref(), None),
             atom => (atom, None),
         };
         let (lo, hi) = match atom {

@@ -468,7 +468,18 @@ impl CompiledRegex {
         let input = classify(input, end);
         let mut from = start;
         if let Input::Latin1(bytes) = input {
-            if self.lacks_required(input, start, end, opts.anchored) {
+            // Skip `lacks_required` when a direct byte/literal prefilter is about to scan the
+            // same slice itself; scanning twice dominates short Latin-1 searches.
+            let direct_prefilter = !opts.anchored
+                && matches!(
+                    self.analysis.prefilter,
+                    Some(
+                        analysis::Prefilter::SingleByte { .. }
+                            | analysis::Prefilter::Bytes23 { .. }
+                            | analysis::Prefilter::Literal { .. }
+                    )
+                );
+            if !direct_prefilter && self.lacks_required(input, start, end, opts.anchored) {
                 return false;
             }
             // A search tried only at `start` costs the native matcher a few steps; the lazy
@@ -508,6 +519,75 @@ impl CompiledRegex {
         // characters and tries only the units that may start a match.
         let wide = !matches!(input, Input::Latin1(_));
         self.exec_classified(input, from, end, opts, wide, Vec::new())
+            .map(|m| recycle_captures(m.captures))
+            .is_some()
+    }
+
+    /// [`Self::is_match_in`] specialized for a Latin-1 byte subject: skips `Input` enum
+    /// dispatch, `search_start`, `classify`, and redundant `lacks_required` scans when a
+    /// direct byte or literal prefilter is present.
+    #[inline]
+    pub fn is_match_latin1(&self, bytes: &[u8], start: usize, anchored: bool) -> bool {
+        let end = bytes.len();
+        if start > end
+            || (self.analysis.anchored_start && start != 0)
+            || self.analysis.min_len > end - start
+        {
+            return false;
+        }
+        if (anchored || self.analysis.anchored_start)
+            && self.analysis.min_len != 0
+            && let Some(mask) = &self.analysis.start_bytes
+        {
+            if start >= end {
+                return false;
+            }
+            let unit = bytes[start];
+            if mask[(unit >> 6) as usize] >> (unit & 63) & 1 == 0 {
+                return false;
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if (anchored || self.analysis.anchored_start)
+            && self.warmup.is_warm()
+            && let Some(jit) = self.jit_for_width(CharWidth::One)
+        {
+            let opts = MatchOptions { anchored, ..MatchOptions::default() };
+            match self.jit_test(jit, bytes.as_ptr(), start, end, opts) {
+                JitStatus::Matched => return true,
+                JitStatus::NoMatch => return false,
+                JitStatus::Bail => {}
+            }
+        }
+        let mut from = start;
+        if !anchored && let Some(pf) = &self.analysis.prefilter {
+            if !matches!(
+                pf,
+                analysis::Prefilter::SingleByte { .. }
+                    | analysis::Prefilter::Bytes23 { .. }
+                    | analysis::Prefilter::Literal { .. }
+            ) && self.lacks_required(Input::Latin1(bytes), start, end, false)
+            {
+                return false;
+            }
+            let Some((candidate, exact)) = pf.find(bytes, from, end) else {
+                return false;
+            };
+            if exact.is_some() {
+                return true;
+            }
+            from = candidate;
+        } else if !anchored && self.lacks_required(Input::Latin1(bytes), start, end, false) {
+            return false;
+        }
+        let opts = MatchOptions { anchored, ..MatchOptions::default() };
+        if self.analysis.dfa_eligible
+            && self.warmup.ready(!anchored, end - from)
+            && let Some(dfa) = self.dfa(anchored || self.analysis.anchored_start)
+        {
+            return dfa.first_match_end(bytes, from, end).is_some();
+        }
+        self.exec_classified(Input::Latin1(bytes), from, end, opts, false, Vec::new())
             .map(|m| recycle_captures(m.captures))
             .is_some()
     }
@@ -667,6 +747,17 @@ impl CompiledRegex {
         } else { None }
     }
 
+    /// Whether [`Self::for_each_latin1_span_while`] runs a single-pass linear byte scanner
+    /// with no backtracking (greedy class runs, atom-then-run, delimited runs, or an exact
+    /// prefilter).
+    #[inline]
+    pub fn has_linear_latin1_scan(&self) -> bool {
+        self.greedy_latin1_run_mask().is_some()
+            || self.analysis.atom_then_run.is_some()
+            || self.analysis.delimited.is_some()
+            || self.analysis.prefilter.as_ref().is_some_and(analysis::Prefilter::is_exact)
+    }
+
     /// Visits the leftmost matches of a pattern that is one code unit between one-unit
     /// lookarounds (`(?<=\d)\.(?=\d)`) in Latin-1 `bytes`, as `(start, end)`, without running
     /// a matcher; false, visiting nothing, for any other pattern.
@@ -723,6 +814,19 @@ impl CompiledRegex {
     /// match advances one byte; an anchored (sticky) search stops at the first miss.
     /// Capture registers remain private, so native execution can reuse them across matches.
     pub fn for_each_latin1_span(&self, bytes: &[u8], sticky: bool, mut visit: impl FnMut(usize, usize)) {
+        self.for_each_latin1_span_while(bytes, sticky, |at, to| {
+            visit(at, to);
+            true
+        });
+    }
+
+    /// Like [`Self::for_each_latin1_span`], stopping early as soon as `visit` returns `false`.
+    pub fn for_each_latin1_span_while(
+        &self,
+        bytes: &[u8],
+        sticky: bool,
+        mut visit: impl FnMut(usize, usize) -> bool,
+    ) {
         // A whole greedy repetition of a single consuming atom needs neither
         // capture storage nor a matcher invocation for every run. The byte
         // projection includes folding and negation; wider inputs never use it.
@@ -738,12 +842,16 @@ impl CompiledRegex {
                 let start = at;
                 at += 1;
                 while at < bytes.len() && member(bytes[at]) { at += 1; }
-                visit(start, at);
+                if !visit(start, at) { return; }
                 // `at` is the first nonmember or the end. Sticky search can't
                 // cross it; an unanchored search need not test it twice.
                 if sticky { break; }
                 at += usize::from(at < bytes.len());
             }
+            return;
+        }
+        if let Some(atom_run) = self.analysis.atom_then_run {
+            atom_run.visit(bytes, sticky, |b, from| self.next_start(b, from), visit);
             return;
         }
         if let Some(delimited) = self.analysis.delimited {
@@ -767,26 +875,34 @@ impl CompiledRegex {
             while let Some((at, _)) = filter.find(bytes, pos, end) {
                 match dispatch.resolve(bytes, at, end) {
                     analysis::Resolved::Match(width) => {
-                        visit(at, at + width);
+                        if !visit(at, at + width) { break; }
                         pos = at + width;
                     }
                     analysis::Resolved::Miss => pos = at + 1,
                     analysis::Resolved::Engine => {
-                        let Some(m) = self.exec_classified(input, at, end, opts, false, captures) else { break };
-                        visit(m.start, m.end);
+                        let Some(m) = self.exec_classified(input, at, end, opts, false, captures) else {
+                            return;
+                        };
+                        let keep = visit(m.start, m.end);
                         pos = m.end + usize::from(m.start == m.end);
                         captures = m.captures;
+                        if !keep { break; }
                     }
                 }
             }
+            recycle_captures(captures);
             return;
         }
         while pos <= end {
-            let Some(m) = self.exec_classified(input, pos, end, opts, true, captures) else { break };
-            visit(m.start, m.end);
+            let Some(m) = self.exec_classified(input, pos, end, opts, true, captures) else {
+                return;
+            };
+            let keep = visit(m.start, m.end);
             pos = m.end + usize::from(m.start == m.end);
             captures = m.captures;
+            if !keep { break; }
         }
+        recycle_captures(captures);
     }
 
     /// Performs a search with a hard interpreter instruction budget. Without a budget,

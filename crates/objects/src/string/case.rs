@@ -433,7 +433,20 @@ pub(super) fn istitle(_rt: &mut Rt, this: Value) -> PyResult<Value> {
     reason = "Native method callbacks share the fallible PyResult ABI."
 )]
 pub(super) fn isidentifier(_rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let mut points = code_points(receiver(this));
+    let text = receiver(this);
+    if super::is_ascii(text)
+        && let Some(units) = text.narrow()
+    {
+        return Ok(Value::from_bool(
+            units
+                .split_first()
+                .is_some_and(|(&first, rest)| {
+                    (first == b'_' || first.is_ascii_alphabetic())
+                        && rest.iter().all(|&b| b == b'_' || b.is_ascii_alphanumeric())
+                }),
+        ));
+    }
+    let mut points = code_points(text);
     Ok(Value::from_bool(
         points
             .next()

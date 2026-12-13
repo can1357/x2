@@ -141,14 +141,12 @@ impl Program {
         cfg!(not(target_family = "wasm")) && matches!(self.engine, Engine::Regular(_))
     }
 
-    /// Unlike a general start-byte filter, a single atom consumes exactly one
-    /// matching byte, with no assertions or captures to confirm.
-    pub(super) fn latin1_separator(&self) -> Option<&[u64; 4]> {
+    /// The compiled regular engine when the pattern has no captures and every match consumes
+    /// at least one byte (so Latin-1 `split` separates directly on non-overlapping matches).
+    #[inline]
+    pub(super) fn regular_nonempty_latin1(&self) -> Option<&CompiledRegex> {
         let Engine::Regular(re) = &self.engine else { return None };
-        match re.hir().root {
-            regex::hir::Expr::Atom(_) if self.captures == 0 => re.analysis().start_bytes.as_ref(),
-            _ => None,
-        }
+        (self.captures == 0 && re.analysis().min_len >= 1).then_some(re)
     }
 
     pub(super) fn greedy_latin1_run_mask(&self) -> Option<&[u64; 4]> {
@@ -192,6 +190,15 @@ impl Program {
             visit(at, to);
             pos = if at == to { input.advance_one(to, input.len()) } else { to };
         }
+    }
+
+    /// Boolean-only search over Latin-1 `bytes` from `start`, skipping `Input` enum dispatch.
+    #[inline]
+    pub(super) fn is_match_latin1(&self, bytes: &[u8], start: usize) -> bool {
+        if let Engine::Regular(compiled) = &self.engine {
+            return compiled.is_match_latin1(bytes, start, false);
+        }
+        exec(self, Input::Latin1(bytes), start, false).map(regex::recycle_captures).is_some()
     }
 
     /// Whether a match starts at or after `start`, for a boolean `test`: a regular pattern

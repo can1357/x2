@@ -803,12 +803,104 @@ impl Cursor {
     }
 }
 
+impl PatternData {
+    /// Returns the compiled `crates/regex` engine when the pattern is warm (or `span` is
+    /// long enough to warm it per ADR 0216), has no capturing groups, never matches empty,
+    /// and either runs a linear single-pass byte scanner or fits within one poll slice.
+    fn fast_latin1_regex(&self, span: usize) -> Option<&regex::CompiledRegex> {
+        if self.groups != 0 || !self.warmup.ready(true, span) {
+            return None;
+        }
+        let compiled = self
+            .jit
+            .get_or_init(|| jit::compile_sre(Code(&self.code), self.groups))
+            .as_ref()?;
+        if compiled.analysis().min_len == 0 {
+            return None;
+        }
+        (span <= 4096 || compiled.has_linear_latin1_scan()).then_some(compiled)
+    }
+}
+
+fn immutable_latin1(input: &Subject) -> Option<(&[u8], bool, bool)> {
+    match input {
+        Subject::Text(s) => Some((string::narrow_units(s)?, true, string::is_ascii(*s))),
+        Subject::Bytes(b) => Some((bytes::as_bytes(b), false, false)),
+        Subject::Export(_) => None,
+    }
+}
+
+#[inline(always)]
+fn narrow_slice(
+    rt: &mut Rt,
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    is_str: bool,
+    is_ascii: bool,
+) -> PyResult<Value> {
+    let slice = &bytes[start..end];
+    if is_str {
+        if is_ascii {
+            // SAFETY: every slice of an ASCII string is ASCII.
+            unsafe { string::from_ascii_unchecked(rt, slice) }
+        } else {
+            string::from_latin1(rt, slice)
+        }
+    } else {
+        bytes::from_bytes(rt, slice)
+    }
+}
+
 fn pattern_findall(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [source, pos, end] = bind(rt, "findall", args, names, ["string", "pos", "endpos"], 1)?;
     let (pos, end) = bounds(rt, pos, end)?;
     let data = compiled(&this);
     with_checked_subject(rt, data, source, |rt, input| {
-        let mut cursor = Cursor::new(pos.min(input.len()), end.min(input.len()));
+        let start = pos.min(input.len());
+        let stop = end.min(input.len());
+        if start == 0
+            && stop == input.len()
+            && let Some((bytes, is_str, is_ascii)) = immutable_latin1(input)
+            && let Some(compiled_re) = data.fast_latin1_regex(bytes.len())
+        {
+            if rt.thread().pending_poll() != 0 {
+                // SAFETY: these methods execute on the VM owning this runtime.
+                unsafe { VmThread::from_rt(rt) }.service_poll()?;
+            }
+            let mut stack = [(0usize, 0usize); 32];
+            let mut extra = Vec::new();
+            let mut count = 0usize;
+            let mut oom = false;
+            compiled_re.for_each_latin1_span_while(bytes, false, |at, to| {
+                if count < stack.len() {
+                    stack[count] = (at, to);
+                } else if extra.try_reserve(1).is_ok() {
+                    extra.push((at, to));
+                } else {
+                    oom = true;
+                    return false;
+                }
+                count += 1;
+                true
+            });
+            if oom {
+                return Err(rt.raise(Exc::MemoryError, objects::ErrArg::Empty));
+            }
+            if count == 0 {
+                return list::from_slice(rt, &[]);
+            }
+            return try_rooted(rt, 2, |rt, roots| {
+                let target = list::with_capacity(rt, count)?;
+                roots.set(0, target.value(rt));
+                for &(at, to) in stack[..count.min(stack.len())].iter().chain(&extra) {
+                    roots.set(1, narrow_slice(rt, bytes, at, to, is_str, is_ascii)?);
+                    list::append(rt, target, roots[1])?;
+                }
+                Ok(roots[0])
+            });
+        }
+        let mut cursor = Cursor::new(start, stop);
         let groups = data.groups;
         try_rooted(rt, 2, |rt, roots| {
             roots.set(0, list::from_slice(rt, &[])?);
@@ -840,6 +932,68 @@ fn pattern_split(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyRe
     };
     let data = compiled(&this);
     with_checked_subject(rt, data, source, |rt, input| {
+        if maxsplit < 0 {
+            let whole = input.slice(rt, 0, input.len())?;
+            return try_rooted(rt, 1, |rt, roots| {
+                roots.set(0, whole);
+                list::from_slice(rt, &[roots[0]])
+            });
+        }
+        if let Some((bytes, is_str, is_ascii)) = immutable_latin1(input)
+            && let Some(compiled_re) = data.fast_latin1_regex(bytes.len())
+        {
+            if rt.thread().pending_poll() != 0 {
+                // SAFETY: these methods execute on the VM owning this runtime.
+                unsafe { VmThread::from_rt(rt) }.service_poll()?;
+            }
+            let limit = if maxsplit == 0 {
+                usize::MAX
+            } else {
+                maxsplit as usize
+            };
+            let mut stack = [(0usize, 0usize); 32];
+            let mut extra = Vec::new();
+            let mut count = 0usize;
+            let mut oom = false;
+            compiled_re.for_each_latin1_span_while(bytes, false, |at, to| {
+                if count < stack.len() {
+                    stack[count] = (at, to);
+                } else if extra.try_reserve(1).is_ok() {
+                    extra.push((at, to));
+                } else {
+                    oom = true;
+                    return false;
+                }
+                count += 1;
+                count < limit
+            });
+            if oom {
+                return Err(rt.raise(Exc::MemoryError, objects::ErrArg::Empty));
+            }
+            if count == 0 {
+                let whole = input.slice(rt, 0, bytes.len())?;
+                return try_rooted(rt, 1, |rt, roots| {
+                    roots.set(0, whole);
+                    list::from_slice(rt, &[roots[0]])
+                });
+            }
+            return try_rooted(rt, 2, |rt, roots| {
+                let target = list::with_capacity(rt, count + 1)?;
+                roots.set(0, target.value(rt));
+                let mut previous = 0usize;
+                for &(at, to) in stack[..count.min(stack.len())].iter().chain(&extra) {
+                    roots.set(1, narrow_slice(rt, bytes, previous, at, is_str, is_ascii)?);
+                    list::append(rt, target, roots[1])?;
+                    previous = to;
+                }
+                roots.set(
+                    1,
+                    narrow_slice(rt, bytes, previous, bytes.len(), is_str, is_ascii)?,
+                );
+                list::append(rt, target, roots[1])?;
+                Ok(roots[0])
+            });
+        }
         let mut cursor = Cursor::new(0, input.len());
         let groups = data.groups;
         try_rooted(rt, 2, |rt, roots| {
@@ -1062,26 +1216,57 @@ fn literal_sub(
         }
         _ => return Ok(None),
     };
-    let mut cursor = Cursor::new(0, source.len());
     // The first spans stay on the native stack: most subjects have few matches.
     let mut first = [(0, 0); 16];
     let mut more = Vec::new();
     let mut n = 0;
     let mut removed = 0;
-    let mut hit = Hit::EMPTY;
-    while count == 0 || (n as isize) < count {
-        if !cursor.next(rt, pattern, input, &mut hit)? {
-            break;
+    if count >= 0
+        && let Some(compiled_re) = pattern.fast_latin1_regex(source.len())
+    {
+        if rt.thread().pending_poll() != 0 {
+            // SAFETY: these methods execute on the VM owning this runtime.
+            unsafe { VmThread::from_rt(rt) }.service_poll()?;
         }
-        if let Some(span) = first.get_mut(n) {
-            *span = (hit.start, hit.end);
+        let limit = if count == 0 {
+            usize::MAX
         } else {
-            more.try_reserve(1)
-                .map_err(|_| rt.raise(Exc::MemoryError, objects::ErrArg::Empty))?;
-            more.push((hit.start, hit.end));
+            count as usize
+        };
+        let mut oom = false;
+        compiled_re.for_each_latin1_span_while(source, false, |start, end| {
+            if let Some(span) = first.get_mut(n) {
+                *span = (start, end);
+            } else if more.try_reserve(1).is_ok() {
+                more.push((start, end));
+            } else {
+                oom = true;
+                return false;
+            }
+            removed += end - start;
+            n += 1;
+            n < limit
+        });
+        if oom {
+            return Err(rt.raise(Exc::MemoryError, objects::ErrArg::Empty));
         }
-        removed += hit.end - hit.start;
-        n += 1;
+    } else {
+        let mut cursor = Cursor::new(0, source.len());
+        let mut hit = Hit::EMPTY;
+        while count == 0 || (n as isize) < count {
+            if !cursor.next(rt, pattern, input, &mut hit)? {
+                break;
+            }
+            if let Some(span) = first.get_mut(n) {
+                *span = (hit.start, hit.end);
+            } else {
+                more.try_reserve(1)
+                    .map_err(|_| rt.raise(Exc::MemoryError, objects::ErrArg::Empty))?;
+                more.push((hit.start, hit.end));
+            }
+            removed += hit.end - hit.start;
+            n += 1;
+        }
     }
     if n == 0 {
         return Ok(Some((input.slice(rt, 0, source.len())?, 0)));
