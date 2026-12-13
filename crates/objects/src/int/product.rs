@@ -13,17 +13,15 @@ use super::ntt;
 pub(super) const KARATSUBA: usize = 32;
 /// Shorter-operand limbs from which Toom-3 replaces Karatsuba.
 const TOOM3: usize = 160;
-/// Shorter-operand limbs from which the transform replaces Toom-3. x86-64's slower
-/// 64×64-bit multiplier puts the three-prime transform's crossover (`kernel_thresholds`)
-/// about four times later than on aarch64.
-pub(super) const TRANSFORM: usize = if cfg!(target_arch = "x86_64") { 4800 } else { 1200 };
+/// Shorter-operand limbs from which the transform replaces Toom-3.
+pub(super) const TRANSFORM: usize = if cfg!(target_arch = "x86_64") { 2400 } else { 768 };
 /// Limbs from which Karatsuba squaring replaces the schoolbook square, which computes each
 /// cross product once.
 const KARATSUBA_SQUARE: usize = 32;
 /// Limbs from which Toom-3 squaring replaces Karatsuba squaring.
 const TOOM3_SQUARE: usize = 200;
 /// Limbs from which the transform squares (two transforms per prime instead of three).
-pub(super) const TRANSFORM_SQUARE: usize = if cfg!(target_arch = "x86_64") { 3000 } else { 1200 };
+pub(super) const TRANSFORM_SQUARE: usize = if cfg!(target_arch = "x86_64") { 1800 } else { 640 };
 
 /// A number-theoretic transform for the largest products.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,15 +72,74 @@ pub(super) const fn scratch_len(n: usize) -> usize {
     5 * n + 64
 }
 
+/// Largest recursive workspace retained per thread (512 KiB).
+const MAX_SCRATCH_CAP: usize = 1 << 16;
+
+std::thread_local! {
+    static PRODUCT_SCRATCH: std::cell::Cell<Vec<u64>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// Writes `a·b` into all `a.len() + b.len()` limbs of `out` (which need not be zeroed),
+/// reusing a thread-local workspace for recursive Karatsuba/Toom-3 products.
+pub(super) fn mul_with_scratch(a: &[u64], b: &[u64], out: &mut [u64]) {
+    debug_assert_eq!(out.len(), a.len() + b.len());
+    if a.is_empty() || b.is_empty() {
+        out.fill(0);
+        return;
+    }
+    let m = a.len().min(b.len());
+    if m < KARATSUBA {
+        magnitude::mul(a, b, out);
+        return;
+    }
+    if m >= TRANSFORM {
+        let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+        transform(kernel(), a, Some(b), out);
+        return;
+    }
+    let needed = scratch_len(a.len().max(b.len()));
+    let mut scratch = PRODUCT_SCRATCH.with(std::cell::Cell::take);
+    if scratch.len() < needed {
+        scratch.resize(needed, 0);
+    }
+    mul_into(a, b, out, &mut scratch[..needed]);
+    if scratch.capacity() <= MAX_SCRATCH_CAP {
+        PRODUCT_SCRATCH.with(|slot| slot.set(scratch));
+    }
+}
+
+/// Writes `a²` into all `2·a.len()` limbs of `out` (which need not be zeroed),
+/// reusing a thread-local workspace for recursive Karatsuba/Toom-3 squares.
+pub(super) fn sqr_with_scratch(a: &[u64], out: &mut [u64]) {
+    debug_assert_eq!(out.len(), 2 * a.len());
+    let n = a.len();
+    if n == 0 {
+        return;
+    }
+    if n < KARATSUBA_SQUARE {
+        magnitude::square(a, out);
+        return;
+    }
+    if n >= TRANSFORM_SQUARE {
+        transform(kernel(), a, None, out);
+        return;
+    }
+    let needed = scratch_len(n);
+    let mut scratch = PRODUCT_SCRATCH.with(std::cell::Cell::take);
+    if scratch.len() < needed {
+        scratch.resize(needed, 0);
+    }
+    sqr_into(a, out, &mut scratch[..needed]);
+    if scratch.capacity() <= MAX_SCRATCH_CAP {
+        PRODUCT_SCRATCH.with(|slot| slot.set(scratch));
+    }
+}
+
 /// `a·b` in `a.len() + b.len()` limbs.
 pub(super) fn multiply(a: &[u64], b: &[u64]) -> Vec<u64> {
     let mut out = vec![0; a.len() + b.len()];
     if !a.is_empty() && !b.is_empty() {
-        // Only the recursive products use this workspace, not schoolbook or the transform.
-        let m = a.len().min(b.len());
-        let workspace = if (KARATSUBA..TRANSFORM).contains(&m) { scratch_len(a.len().max(b.len())) } else { 0 };
-        let mut scratch = vec![0; workspace];
-        mul_into(a, b, &mut out, &mut scratch);
+        mul_with_scratch(a, b, &mut out);
     }
     out
 }
@@ -91,9 +148,7 @@ pub(super) fn multiply(a: &[u64], b: &[u64]) -> Vec<u64> {
 pub(super) fn square(a: &[u64]) -> Vec<u64> {
     let mut out = vec![0; 2 * a.len()];
     if !a.is_empty() {
-        let workspace = if (KARATSUBA_SQUARE..TRANSFORM_SQUARE).contains(&a.len()) { scratch_len(a.len()) } else { 0 };
-        let mut scratch = vec![0; workspace];
-        sqr_into(a, &mut out, &mut scratch);
+        sqr_with_scratch(a, &mut out);
     }
     out
 }
@@ -175,13 +230,23 @@ fn karatsuba(a: &[u64], b: Option<&[u64]>, out: &mut [u64], scratch: &mut [u64])
         add_assign(cross, z2);
     } else {
         let (mut carry, mut borrow) = (false, false);
-        for (i, word) in cross.iter_mut().enumerate() {
+        let m = z2.len();
+        let (c_lo, c_rest) = cross.split_at_mut(m);
+        let (c_mid, c_top) = c_rest.split_at_mut(2 * h - m);
+        for i in 0..m {
             let sum;
-            (sum, carry) = z0.get(i).copied().unwrap_or(0)
-                .carrying_add(z2.get(i).copied().unwrap_or(0), carry);
-            (*word, borrow) = sum.borrowing_sub(*word, borrow);
+            (sum, carry) = z0[i].carrying_add(z2[i], carry);
+            (c_lo[i], borrow) = sum.borrowing_sub(c_lo[i], borrow);
         }
-        debug_assert!(!carry && !borrow);
+        let z0_hi = &z0[m..2 * h];
+        for i in 0..c_mid.len() {
+            let sum;
+            (sum, carry) = z0_hi[i].carrying_add(0, carry);
+            (c_mid[i], borrow) = sum.borrowing_sub(c_mid[i], borrow);
+        }
+        let sum = u64::from(carry);
+        (c_top[0], borrow) = sum.borrowing_sub(0, borrow);
+        debug_assert!(!borrow);
     }
     add_at(out, h, cross);
 }
@@ -280,16 +345,16 @@ fn toom3(a: &[u64], b: Option<&[u64]>, out: &mut [u64], scratch: &mut [u64]) {
 
 /// `out = x0 + x1 + x2` in `k + 1` limbs.
 fn eval_one(x0: &[u64], x1: &[u64], x2: &[u64], out: &mut [u64]) {
-    out.fill(0);
     out[..x0.len()].copy_from_slice(x0);
+    out[x0.len()..].fill(0);
     add_assign(out, x1);
     add_assign(out, x2);
 }
 
 /// `out = |x0 - x1 + x2|` in `k + 1` limbs; whether the value is negative.
 fn eval_minus_one(x0: &[u64], x1: &[u64], x2: &[u64], out: &mut [u64]) -> bool {
-    out.fill(0);
     out[..x0.len()].copy_from_slice(x0);
+    out[x0.len()..].fill(0);
     add_assign(out, x2);
     if compare(out, x1).is_lt() {
         rsub_assign(out, x1);
@@ -302,20 +367,29 @@ fn eval_minus_one(x0: &[u64], x1: &[u64], x2: &[u64], out: &mut [u64]) -> bool {
 
 /// `out = x0 + 2·x1 + 4·x2` in `k + 1` limbs.
 fn eval_two(x0: &[u64], x1: &[u64], x2: &[u64], out: &mut [u64]) {
-    out.fill(0);
     out[..x2.len()].copy_from_slice(x2);
+    out[x2.len()..].fill(0);
     double_add(out, x1);
     double_add(out, x0);
 }
 
 /// `x = 2x + y`, for a result that fits `x`.
 fn double_add(x: &mut [u64], y: &[u64]) {
+    let m = x.len().min(y.len());
     let mut shifted_out = 0;
     let mut carry = false;
-    for (i, word) in x.iter_mut().enumerate() {
-        let doubled = (*word << 1) | shifted_out;
-        shifted_out = *word >> 63;
-        (*word, carry) = doubled.carrying_add(y.get(i).copied().unwrap_or(0), carry);
+    let (x_lo, x_hi) = x.split_at_mut(m);
+    for i in 0..m {
+        let w = x_lo[i];
+        let doubled = (w << 1) | shifted_out;
+        shifted_out = w >> 63;
+        (x_lo[i], carry) = doubled.carrying_add(y[i], carry);
+    }
+    for word in x_hi {
+        let w = *word;
+        let doubled = (w << 1) | shifted_out;
+        shifted_out = w >> 63;
+        (*word, carry) = doubled.carrying_add(0, carry);
     }
     debug_assert!(shifted_out == 0 && !carry);
 }
@@ -378,8 +452,20 @@ pub(super) fn trim(x: &mut Vec<u64>) {
 pub(super) fn add_assign(x: &mut [u64], y: &[u64]) -> bool {
     let (low, high) = x.split_at_mut(y.len());
     let mut carry = false;
-    for (word, &addend) in low.iter_mut().zip(y) {
-        (*word, carry) = word.carrying_add(addend, carry);
+    let (xc, xr) = low.as_chunks_mut::<4>();
+    let (yc, yr) = y.as_chunks::<4>();
+    for i in 0..xc.len() {
+        let a = xc[i];
+        let b = yc[i];
+        let (s0, c) = a[0].carrying_add(b[0], carry);
+        let (s1, c) = a[1].carrying_add(b[1], c);
+        let (s2, c) = a[2].carrying_add(b[2], c);
+        let (s3, c) = a[3].carrying_add(b[3], c);
+        xc[i] = [s0, s1, s2, s3];
+        carry = c;
+    }
+    for i in 0..xr.len() {
+        (xr[i], carry) = xr[i].carrying_add(yr[i], carry);
     }
     if carry {
         for word in high {
@@ -398,8 +484,20 @@ pub(super) fn sub_assign(x: &mut [u64], y: &[u64]) -> bool {
     debug_assert!(excess.iter().all(|&word| word == 0));
     let (low, high) = x.split_at_mut(y.len());
     let mut borrow = false;
-    for (word, &subtrahend) in low.iter_mut().zip(y) {
-        (*word, borrow) = word.borrowing_sub(subtrahend, borrow);
+    let (xc, xr) = low.as_chunks_mut::<4>();
+    let (yc, yr) = y.as_chunks::<4>();
+    for i in 0..xc.len() {
+        let a = xc[i];
+        let b = yc[i];
+        let (d0, br) = a[0].borrowing_sub(b[0], borrow);
+        let (d1, br) = a[1].borrowing_sub(b[1], br);
+        let (d2, br) = a[2].borrowing_sub(b[2], br);
+        let (d3, br) = a[3].borrowing_sub(b[3], br);
+        xc[i] = [d0, d1, d2, d3];
+        borrow = br;
+    }
+    for i in 0..xr.len() {
+        (xr[i], borrow) = xr[i].borrowing_sub(yr[i], borrow);
     }
     if borrow {
         for word in high {
@@ -414,9 +512,26 @@ pub(super) fn sub_assign(x: &mut [u64], y: &[u64]) -> bool {
 
 /// `x = y - x` for `y` (read as zero past its end) no smaller than `x`.
 fn rsub_assign(x: &mut [u64], y: &[u64]) {
+    let m = x.len().min(y.len());
     let mut borrow = false;
-    for (i, word) in x.iter_mut().enumerate() {
-        (*word, borrow) = y.get(i).copied().unwrap_or(0).borrowing_sub(*word, borrow);
+    let (x_lo, x_hi) = x.split_at_mut(m);
+    let (xc, xr) = x_lo.as_chunks_mut::<4>();
+    let (yc, yr) = y[..m].as_chunks::<4>();
+    for i in 0..xc.len() {
+        let a = yc[i];
+        let b = xc[i];
+        let (d0, br) = a[0].borrowing_sub(b[0], borrow);
+        let (d1, br) = a[1].borrowing_sub(b[1], br);
+        let (d2, br) = a[2].borrowing_sub(b[2], br);
+        let (d3, br) = a[3].borrowing_sub(b[3], br);
+        xc[i] = [d0, d1, d2, d3];
+        borrow = br;
+    }
+    for i in 0..xr.len() {
+        (xr[i], borrow) = yr[i].borrowing_sub(xr[i], borrow);
+    }
+    for word in x_hi {
+        (*word, borrow) = 0_u64.borrowing_sub(*word, borrow);
     }
     debug_assert!(!borrow && y.get(x.len()..).is_none_or(|rest| rest.iter().all(|&word| word == 0)));
 }
@@ -484,8 +599,8 @@ pub(super) mod tests {
     fn products_match_the_backend_across_every_threshold() {
         let mut words = Words(0x2545_f491_4f6c_dd1d);
         let sizes = [
-            1, 2, 3, 31, 32, 33, 47, 64, 95, 159, 160, 161, 199, 200, 201, 250, 481, 1199, 1200, 1201,
-            1537, 3000,
+            1, 2, 3, 31, 32, 33, 47, 64, 95, 159, 160, 161, 199, 200, 201, 250, 481, 639, 640,
+            767, 768, 1199, 1200, 1201, 1537, 3000,
         ];
         for &n in &sizes {
             for pattern in 0..5 {

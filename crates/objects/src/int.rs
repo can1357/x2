@@ -380,8 +380,9 @@ impl Output {
         (valid || result.is_err()).then_some(result)
     }
 
+    /// Packs an arbitrary-precision integer in the chosen representation.
     #[inline]
-    pub(crate) fn big(self, rt: &mut Rt, n: Integer) -> PyResult<Value> {
+    pub fn big(self, rt: &mut Rt, n: Integer) -> PyResult<Value> {
         match self {
             Self::Python => from_big(rt, n),
             Self::Js(ty) => match i128::try_from(&n) {
@@ -758,14 +759,57 @@ pub(crate) fn js_square_words(rt: &mut Rt, ty: Gc<Type>, a: &[u64]) -> PyResult<
 #[inline(never)]
 fn variable_square_words(rt: &mut Rt, ty: Gc<Type>, a: &[u64]) -> PyResult<Value> {
     if a.len() > MEDIUM_LIMBS {
-        let product = magnitude::square_limbs(a);
-        return from_limbs::<true>(rt, ty, false, &product);
+        return product_limbs::<true>(rt, ty, false, a, a, true);
     }
     let capacity = a.len() * 2;
     if capacity <= MEDIUM_LIMBS {
         return product_result(rt, ty, false, capacity, |dest| { magnitude::variable_square(a, dest); });
     }
     from_fill::<true>(rt, ty, false, capacity, |dest| magnitude::variable_square(a, dest))
+}
+
+/// Product (or square when `square` is true) of two nonempty normalized magnitudes whose
+/// combined capacity is at least 4 limbs (so the result never folds back to `i128`).
+/// Computes straight into the new GC object when the product fits [`INLINE_LIMBS`].
+pub(crate) fn product_limbs<const JS: bool>(
+    rt: &mut Rt,
+    ty: Gc<Type>,
+    negative: bool,
+    a: &[u64],
+    b: &[u64],
+    square: bool,
+) -> PyResult<Value> {
+    let capacity = a.len() + b.len();
+    debug_assert!(capacity >= 4 && !a.is_empty() && !b.is_empty());
+    if capacity <= INLINE_LIMBS {
+        let object = if JS {
+            allocate_magnitude(rt, ty, capacity)?
+        } else {
+            plain_digits(rt, ty, size_of::<BigInt>() + capacity * size_of::<u64>())?
+        };
+        // SAFETY: freshly allocated with `capacity` limbs; the kernel cannot collect.
+        let dest = unsafe { tail(object, capacity) };
+        if square {
+            magnitude::sqr_large(a, dest);
+        } else {
+            magnitude::mul_large(a, b, dest);
+        }
+        let len = capacity - usize::from(dest[capacity - 1] == 0);
+        debug_assert!(len >= 3 && dest[len - 1] != 0);
+        set_magnitude(object, negative, len);
+        return Ok(if JS {
+            object.value(rt)
+        } else {
+            Value::heap(Kind::BigInt, object.as_ptr())
+        });
+    }
+    let mag = if square {
+        magnitude::sqr_limbs_big(a)
+    } else {
+        magnitude::mul_limbs_big(a, b)
+    };
+    let sign = if negative { Sign::Minus } else { Sign::Plus };
+    allocate_wide(rt, ty, Integer::from_biguint(sign, mag))
 }
 
 /// Pack an already-reduced four-word magnitude. Small residues use the usual word cache,
@@ -952,7 +996,7 @@ pub(crate) fn from_fill<const JS: bool>(
 }
 
 /// The exact int `±digits` (least significant limb first, high zero limbs allowed).
-fn from_limbs<const JS: bool>(rt: &mut Rt, ty: Gc<Type>, negative: bool, digits: &[u64]) -> PyResult<Value> {
+pub(crate) fn from_limbs<const JS: bool>(rt: &mut Rt, ty: Gc<Type>, negative: bool, digits: &[u64]) -> PyResult<Value> {
     let len = digits
         .iter()
         .rposition(|&digit| digit != 0)
@@ -977,21 +1021,7 @@ fn from_limbs<const JS: bool>(rt: &mut Rt, ty: Gc<Type>, negative: bool, digits:
 
 fn integer_from_limbs(negative: bool, digits: &[u64]) -> Integer {
     let sign = if negative { Sign::Minus } else { Sign::Plus };
-    if digits.len() <= 2 * MEDIUM_LIMBS {
-        let mut halves = [0_u32; 4 * MEDIUM_LIMBS];
-        let halves = &mut halves[..2 * digits.len()];
-        for (pair, &digit) in halves.as_chunks_mut::<2>().0.iter_mut().zip(digits) {
-            pair[0] = digit as u32;
-            pair[1] = (digit >> 32) as u32;
-        }
-        return Integer::from_slice(sign, halves);
-    }
-    let mut halves = Vec::with_capacity(2 * digits.len());
-    for &digit in digits {
-        halves.push(digit as u32);
-        halves.push((digit >> 32) as u32);
-    }
-    Integer::from_slice(sign, &halves)
+    Integer::from_biguint(sign, magnitude::big_from_limbs(digits))
 }
 
 /// Constructs an int or subtype from validated, normalized, least-significant-first 30-bit digits.
@@ -1209,9 +1239,15 @@ pub fn decimal_text(value: Value) -> String {
 }
 
 /// The exact product of two arbitrary-precision integers, through x2's multiplication
-/// kernels once both operands are long.
+/// kernels.
 pub fn multiply(x: &Integer, y: &Integer) -> Integer {
     Integer::from_biguint(x.sign() * y.sign(), magnitude::multiply(x.magnitude(), y.magnitude()))
+}
+
+/// Parses ASCII digits (with an optional leading sign) in `radix`, using x2's
+/// divide-and-conquer decimal parser for long base-10 inputs.
+pub fn parse_integer(text: &[u8], radix: u32) -> Option<Integer> {
+    magnitude::parse_integer(text, radix)
 }
 
 /// Lower-case, unsigned magnitude digits in radix 2, 8 or 16, without a prefix.

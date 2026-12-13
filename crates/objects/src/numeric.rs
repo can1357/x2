@@ -1475,6 +1475,40 @@ fn wide_binary<const TRUNCATE: bool>(
                 _ => int::with_big(other, |x| out.big(rt, x * scalar)),
             };
         }
+        let mut low_a = [0; 2];
+        if let Some((neg_a, words)) = int::limbs(&a, &mut low_a) {
+            if words.is_empty() {
+                return out.word(rt, 0);
+            }
+            let result = int::with_big(b, |y| {
+                let sign = if neg_a != (y.sign() == Sign::Minus) {
+                    Sign::Minus
+                } else {
+                    Sign::Plus
+                };
+                let mag = int::magnitude::multiply_mixed(words, y.magnitude());
+                out.big(rt, Integer::from_biguint(sign, mag))
+            });
+            black_box(a);
+            return result;
+        }
+        let mut low_b = [0; 2];
+        if let Some((neg_b, words)) = int::limbs(&b, &mut low_b) {
+            if words.is_empty() {
+                return out.word(rt, 0);
+            }
+            let result = int::with_big(a, |x| {
+                let sign = if (x.sign() == Sign::Minus) != neg_b {
+                    Sign::Minus
+                } else {
+                    Sign::Plus
+                };
+                let mag = int::magnitude::multiply_mixed(words, x.magnitude());
+                out.big(rt, Integer::from_biguint(sign, mag))
+            });
+            black_box(b);
+            return result;
+        }
     }
     int::with_big(a, |x| int::with_big(b, |y| integer_binary(rt, out, op, a, x, y, TRUNCATE)))
 }
@@ -1509,12 +1543,18 @@ fn medium_binary<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp,
     let (mut low_a, mut low_b) = ([0; 2], [0; 2]);
     let (neg_a, a) = int::limbs(&left, &mut low_a)?;
     let (neg_b, b) = int::limbs(if square { &left } else { &right }, &mut low_b)?;
+    let rhs = if square { left } else { right };
     if matches!(op, BinOp::Mul | BinOp::FloorDiv | BinOp::Mod)
         && (a.len() > int::MEDIUM_LIMBS || b.len() > int::MEDIUM_LIMBS)
     {
-        return None;
+        return Some(large_inline_arithmetic::<TRUNCATE>(
+            rt,
+            out,
+            op,
+            (left, neg_a, a),
+            (rhs, neg_b, b),
+        ));
     }
-    let rhs = if square { left } else { right };
     if let Some(b4) = b.as_array::<4>()
         && let Some(result) = four_limb::<TRUNCATE>(rt, out, op, (left, neg_a, a), (rhs, neg_b, b4))
     {
@@ -1666,14 +1706,14 @@ pub fn js_magnitude_arithmetic(
     }
     let (neg_a, a) = left.magnitude()?;
     let (neg_b, b) = right.magnitude()?;
-    if matches!(op, BinOp::Mul | BinOp::FloorDiv | BinOp::Mod)
-        && (a.len() > int::MEDIUM_LIMBS || b.len() > int::MEDIUM_LIMBS)
-    {
-        return None;
-    }
     let out = int::Output::Js(left.ty());
     let lhs = (left.value(rt), neg_a, a);
     let rhs = right.value(rt);
+    if matches!(op, BinOp::Mul | BinOp::FloorDiv | BinOp::Mod)
+        && (a.len() > int::MEDIUM_LIMBS || b.len() > int::MEDIUM_LIMBS)
+    {
+        return Some(large_inline_arithmetic::<true>(rt, out, op, lhs, (rhs, neg_b, b)));
+    }
     if let Some(b4) = b.as_array::<4>()
         && let Some(result) = four_limb::<true>(rt, out, op, lhs, (rhs, neg_b, b4))
     {
@@ -1822,6 +1862,69 @@ pub fn product_remainder(
     let result = int::four_words::<false>(rt, ty, negative_m, words);
     black_box((left, right, modulus)); // own the borrowed limbs across the allocation
     Some(result)
+}
+
+/// `*`, `//`, `%` and `** 2` on inline magnitudes beyond [`int::MEDIUM_LIMBS`] (17..=1022
+/// limbs): runs x2's 64-bit multiplication and division kernels directly on the borrowed
+/// limbs, without round-tripping operands through `num_bigint`.
+#[inline(never)]
+fn large_inline_arithmetic<const TRUNCATE: bool>(
+    rt: &mut Rt,
+    out: int::Output,
+    op: BinOp,
+    (left, neg_a, a): (Value, bool, &[u64]),
+    (right, neg_b, b): (Value, bool, &[u64]),
+) -> PyResult<Value> {
+    let ty = out.ty(rt);
+    let result = match op {
+        BinOp::Mul => {
+            if a.is_empty() || b.is_empty() {
+                out.word(rt, 0)
+            } else {
+                let square = left == right;
+                let negative = !square && (neg_a != neg_b);
+                int::product_limbs::<TRUNCATE>(rt, ty, negative, a, b, square)
+            }
+        }
+        BinOp::FloorDiv | BinOp::Mod if b.is_empty() => {
+            Err(rt.raise(Exc::ZeroDivisionError, "division by zero"))
+        }
+        BinOp::FloorDiv => {
+            let negative = neg_a != neg_b;
+            if int::magnitude::order(a, b).is_lt() {
+                out.word(rt, -i128::from(!TRUNCATE && negative && !a.is_empty()))
+            } else {
+                let q = int::magnitude::quotient_limbs(a, b, !TRUNCATE && negative);
+                int::from_limbs::<TRUNCATE>(rt, ty, negative, &q)
+            }
+        }
+        BinOp::Mod => match int::magnitude::order(a, b) {
+            Ordering::Less if TRUNCATE || neg_a == neg_b || a.is_empty() => {
+                out.convert(rt, left)
+            }
+            Ordering::Less => int::from_fill::<TRUNCATE>(rt, ty, neg_b, b.len(), |dest| {
+                int::magnitude::sub(b, a, dest)
+            }),
+            Ordering::Equal => out.word(rt, 0),
+            Ordering::Greater => {
+                let (_, r) = int::magnitude::divide_limbs(a, b);
+                if r.is_empty() {
+                    out.word(rt, 0)
+                } else if !TRUNCATE && neg_a != neg_b {
+                    int::from_fill::<TRUNCATE>(rt, ty, neg_b, b.len(), |dest| {
+                        int::magnitude::sub(b, &r, dest)
+                    })
+                } else {
+                    let negative = if TRUNCATE { neg_a } else { neg_b };
+                    int::from_limbs::<TRUNCATE>(rt, ty, negative, &r)
+                }
+            }
+        },
+        _ => unreachable!("large inline magnitude operator"),
+    };
+    // These are the GC roots of the borrowed limbs across result allocation.
+    black_box((left, right));
+    result
 }
 
 fn magnitude_arithmetic<const TRUNCATE: bool>(

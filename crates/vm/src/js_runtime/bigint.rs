@@ -162,15 +162,17 @@ fn parse(text: &str) -> Option<BigInt> {
     if unsigned.is_empty() || !unsigned.chars().all(|c| c.is_digit(radix)) {
         return None;
     }
-    BigInt::parse_bytes(digits.as_bytes(), radix)
+    int::parse_integer(digits.as_bytes(), radix)
 }
 
 /// `StringToBigInt`: the integer-kernel operand (see [`integer`]) of `value`, made in `out`'s
-/// representation when it is `0x`, `0o` or `0b` digits, or `None` for no BigInt literal.
+/// representation, or `None` for no BigInt literal.
 /// Latin-1 text is read in place; the radix prefixes pack their digits straight into limbs.
 fn parse_string(rt: &mut Rt, value: Gc<Str>, out: int::Output) -> PyResult<Option<Value>> {
     let Some(units) = objects::string::narrow_units(&value) else {
-        return parse(&rust_text(value)).map(|value| int::from_big(rt, value)).transpose();
+        return parse(&rust_text(value))
+            .map(|value| out.big(rt, value).map(|n| integer(n).unwrap_or(n)))
+            .transpose();
     };
     let space = |c: &u8| is_js_space(char::from(*c));
     let start = units.iter().position(|c| !space(c)).unwrap_or(units.len());
@@ -183,7 +185,9 @@ fn parse_string(rt: &mut Rt, value: Gc<Str>, out: int::Output) -> PyResult<Optio
         // Decimal digits and signs are ASCII: other Latin-1 text is no literal.
         _ if text.is_ascii() => {
             let text = core::str::from_utf8(text).expect("ASCII");
-            return parse(text).map(|value| int::from_big(rt, value)).transpose();
+            return parse(text)
+                .map(|value| out.big(rt, value).map(|n| integer(n).unwrap_or(n)))
+                .transpose();
         }
         _ => return Ok(None),
     };

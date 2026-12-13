@@ -895,9 +895,26 @@ pub(crate) fn shift_left_bits_or_pos_inplace(
     out_len
 }
 
-/// Squares a slice of `u64` limbs via the recursive/NTT multiplier (used past `MEDIUM_LIMBS`).
-pub(crate) fn square_limbs(a: &[u64]) -> Vec<u64> {
-    product::square(a)
+/// Writes `a·b` into all `a.len() + b.len()` limbs of `out` using the full dispatcher
+/// (schoolbook, Karatsuba, Toom-3, three-prime NTT) with a reused thread-local workspace.
+pub(crate) fn mul_large(a: &[u64], b: &[u64], out: &mut [u64]) {
+    product::mul_with_scratch(a, b, out);
+}
+
+/// Writes `a²` into all `2·a.len()` limbs of `out` using the full dispatcher with a reused
+/// thread-local workspace.
+pub(crate) fn sqr_large(a: &[u64], out: &mut [u64]) {
+    product::sqr_with_scratch(a, out);
+}
+
+/// `(⌊a/b⌋, a mod b)` for normalized `a` and nonzero normalized `b`.
+pub(crate) fn divide_limbs(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
+    division::divide(a, b)
+}
+
+/// Normalized magnitude quotient `⌊a/b⌋` (rounded up when `round_up` and inexact).
+pub(crate) fn quotient_limbs(a: &[u64], b: &[u64], round_up: bool) -> Vec<u64> {
+    division::quotient(a, b, round_up)
 }
 
 /// `a << count` into `out` (at least `a.len() + count / 64 + usize::from(top_carry)` limbs);
@@ -1337,13 +1354,111 @@ pub(super) fn ntt_into(a: &[u64], b: Option<&[u64]>, out: &mut [u64]) -> Option<
 }
 
 
+/// Largest per-buffer capacity retained in the thread-local wide limb scratch pool (512 KiB).
+const MAX_WIDE_BUF_CAP: usize = 1 << 16;
+
+struct WideBufs {
+    a: Vec<u64>,
+    b: Vec<u64>,
+    out: Vec<u64>,
+}
+
+impl WideBufs {
+    const fn new() -> Self {
+        Self { a: Vec::new(), b: Vec::new(), out: Vec::new() }
+    }
+}
+
+std::thread_local! {
+    static WIDE_BUFS: std::cell::Cell<WideBufs> = const { std::cell::Cell::new(WideBufs::new()) };
+}
+
+fn with_wide_bufs<T>(f: impl FnOnce(&mut WideBufs) -> T) -> T {
+    let mut bufs = WIDE_BUFS.with(|slot| slot.replace(WideBufs::new()));
+    let result = f(&mut bufs);
+    if bufs.a.capacity() > MAX_WIDE_BUF_CAP {
+        bufs.a = Vec::new();
+    }
+    if bufs.b.capacity() > MAX_WIDE_BUF_CAP {
+        bufs.b = Vec::new();
+    }
+    if bufs.out.capacity() > MAX_WIDE_BUF_CAP {
+        bufs.out = Vec::new();
+    }
+    WIDE_BUFS.with(|slot| slot.set(bufs));
+    result
+}
+
 /// Dedicated 64-bit-limb squaring above the inline storage range.
 pub fn wide_square(n: &BigUint) -> BigUint {
-    big_from_limbs(&product::square(&n.to_u64_digits()))
+    with_wide_bufs(|bufs| {
+        bufs.a.clear();
+        bufs.a.extend(n.iter_u64_digits());
+        if bufs.a.is_empty() {
+            return BigUint::ZERO;
+        }
+        let out_len = 2 * bufs.a.len();
+        if bufs.out.len() < out_len {
+            bufs.out.resize(out_len, 0);
+        }
+        product::sqr_with_scratch(&bufs.a, &mut bufs.out[..out_len]);
+        big_from_limbs(&bufs.out[..out_len])
+    })
+}
+
+/// `a·b` of two limb slices as a `BigUint`, reusing thread-local output storage.
+pub(crate) fn mul_limbs_big(a: &[u64], b: &[u64]) -> BigUint {
+    if a.is_empty() || b.is_empty() {
+        return BigUint::ZERO;
+    }
+    with_wide_bufs(|bufs| {
+        let out_len = a.len() + b.len();
+        if bufs.out.len() < out_len {
+            bufs.out.resize(out_len, 0);
+        }
+        product::mul_with_scratch(a, b, &mut bufs.out[..out_len]);
+        big_from_limbs(&bufs.out[..out_len])
+    })
+}
+
+/// `a²` of a limb slice as a `BigUint`, reusing thread-local output storage.
+pub(crate) fn sqr_limbs_big(a: &[u64]) -> BigUint {
+    if a.is_empty() {
+        return BigUint::ZERO;
+    }
+    with_wide_bufs(|bufs| {
+        let out_len = 2 * a.len();
+        if bufs.out.len() < out_len {
+            bufs.out.resize(out_len, 0);
+        }
+        product::sqr_with_scratch(a, &mut bufs.out[..out_len]);
+        big_from_limbs(&bufs.out[..out_len])
+    })
+}
+
+/// `a·b` for a borrowed inline magnitude `a` and a wide `BigUint` `b`, avoiding temporary
+/// `BigInt` materialization of `a`.
+pub(crate) fn multiply_mixed(a: &[u64], b: &BigUint) -> BigUint {
+    if a.is_empty() {
+        return BigUint::ZERO;
+    }
+    with_wide_bufs(|bufs| {
+        bufs.b.clear();
+        bufs.b.extend(b.iter_u64_digits());
+        if bufs.b.is_empty() {
+            return BigUint::ZERO;
+        }
+        let out_len = a.len() + bufs.b.len();
+        if bufs.out.len() < out_len {
+            bufs.out.resize(out_len, 0);
+        }
+        product::mul_with_scratch(a, &bufs.b, &mut bufs.out[..out_len]);
+        big_from_limbs(&bufs.out[..out_len])
+    })
 }
 
 /// A `num-bigint` magnitude from little-endian limbs, high zero limbs allowed.
-fn big_from_limbs(words: &[u64]) -> BigUint {
+pub(super) fn big_from_limbs(words: &[u64]) -> BigUint {
     #[cfg(target_endian = "little")]
     {
         // SAFETY: on little-endian targets each initialized u64 consists of its low then
@@ -1358,13 +1473,26 @@ fn big_from_limbs(words: &[u64]) -> BigUint {
     }
 }
 
-/// `a·b`. Once both operands reach Karatsuba size this runs x2's kernels (Karatsuba, Toom-3,
-/// the number-theoretic transform), which beat num-bigint's heap-allocating Toom-3.
+/// `a·b` through x2's 64-bit multiplication kernels (schoolbook, Karatsuba, Toom-3,
+/// three-prime NTT) with reused thread-local limb buffers.
 pub fn multiply(a: &BigUint, b: &BigUint) -> BigUint {
-    if a.iter_u64_digits().len().min(b.iter_u64_digits().len()) < product::KARATSUBA {
-        return a * b;
+    let a_len = a.iter_u64_digits().len();
+    let b_len = b.iter_u64_digits().len();
+    if a_len == 0 || b_len == 0 {
+        return BigUint::ZERO;
     }
-    big_from_limbs(&product::multiply(&a.to_u64_digits(), &b.to_u64_digits()))
+    with_wide_bufs(|bufs| {
+        bufs.a.clear();
+        bufs.a.extend(a.iter_u64_digits());
+        bufs.b.clear();
+        bufs.b.extend(b.iter_u64_digits());
+        let out_len = bufs.a.len() + bufs.b.len();
+        if bufs.out.len() < out_len {
+            bufs.out.resize(out_len, 0);
+        }
+        product::mul_with_scratch(&bufs.a, &bufs.b, &mut bufs.out[..out_len]);
+        big_from_limbs(&bufs.out[..out_len])
+    })
 }
 
 /// `(⌊a/b⌋, a mod b)` for nonzero `b`. From the Burnikel–Ziegler divisor size this runs x2's
@@ -1374,8 +1502,14 @@ pub fn div_rem(a: &BigUint, b: &BigUint) -> (BigUint, BigUint) {
     if b.iter_u64_digits().len() < division::BURNIKEL_ZIEGLER || a < b {
         return num_integer::Integer::div_rem(a, b);
     }
-    let (q, r) = division::divide(&a.to_u64_digits(), &b.to_u64_digits());
-    (big_from_limbs(&q), big_from_limbs(&r))
+    with_wide_bufs(|bufs| {
+        bufs.a.clear();
+        bufs.a.extend(a.iter_u64_digits());
+        bufs.b.clear();
+        bufs.b.extend(b.iter_u64_digits());
+        let (q, r) = division::divide(&bufs.a, &bufs.b);
+        (big_from_limbs(&q), big_from_limbs(&r))
+    })
 }
 
 /// Magnitude quotient alone; round up when signed floor division needs a more negative
@@ -1384,7 +1518,13 @@ pub fn wide_quotient(a: &BigUint, b: &BigUint, round_up: bool) -> BigUint {
     if b.iter_u64_digits().len() < division::BURNIKEL_ZIEGLER || a < b {
         return if round_up { num_integer::Integer::div_ceil(a, b) } else { a / b };
     }
-    big_from_limbs(&division::quotient(&a.to_u64_digits(), &b.to_u64_digits(), round_up))
+    with_wide_bufs(|bufs| {
+        bufs.a.clear();
+        bufs.a.extend(a.iter_u64_digits());
+        bufs.b.clear();
+        bufs.b.extend(b.iter_u64_digits());
+        big_from_limbs(&division::quotient(&bufs.a, &bufs.b, round_up))
+    })
 }
 
 /// `base^exponent` for a nonzero base, squaring from the high exponent bit.

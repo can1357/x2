@@ -2,6 +2,9 @@
 //! `10^(19·2^i)`. Each level costs balanced divisions (to text) or multiplications (from text)
 //! by [`division`] and [`product`], instead of the quadratic digit-group loops.
 
+use std::cell::Cell;
+
+use super::DIGIT_PAIRS;
 use super::division::{self, div_2by1, reciprocal};
 use super::product::{self, add_assign, compare, trim};
 
@@ -14,22 +17,36 @@ const BASE_LIMBS: usize = 32;
 /// Digits from which text converts by divide and conquer; shorter text takes num-bigint's
 /// quadratic parser.
 pub(super) const PARSE_MIN_DIGITS: usize = 2 * BASE_LIMBS * GROUP_DIGITS;
+/// Highest power level (`10^(19·2^i)`) retained per thread (~128 KiB total).
+const MAX_CACHED_LEVEL: usize = 14;
 
-/// `powers[i] = 10^(19·2^i)` for `i < count`.
-fn powers(count: usize) -> Vec<Vec<u64>> {
-    let mut powers: Vec<Vec<u64>> = Vec::with_capacity(count);
-    while powers.len() < count {
-        let next = match powers.last() {
-            None => vec![GROUP],
-            Some(previous) => {
-                let mut next = product::square(previous);
-                trim(&mut next);
-                next
-            }
-        };
-        powers.push(next);
+std::thread_local! {
+    static POWERS_CACHE: Cell<Vec<Vec<u64>>> = const { Cell::new(Vec::new()) };
+}
+
+/// Calls `f` with `powers[i] = 10^(19·2^i)` for `i < count`, caching up to [`MAX_CACHED_LEVEL`].
+fn with_powers<T>(count: usize, f: impl FnOnce(&[Vec<u64>]) -> T) -> T {
+    let mut powers = POWERS_CACHE.with(Cell::take);
+    if powers.len() < count {
+        powers.reserve(count - powers.len());
+        while powers.len() < count {
+            let next = match powers.last() {
+                None => vec![GROUP],
+                Some(previous) => {
+                    let mut next = product::square(previous);
+                    trim(&mut next);
+                    next
+                }
+            };
+            powers.push(next);
+        }
     }
-    powers
+    let result = f(&powers[..count]);
+    if powers.len() > MAX_CACHED_LEVEL {
+        powers.truncate(MAX_CACHED_LEVEL);
+    }
+    POWERS_CACHE.with(|slot| slot.set(powers));
+    result
 }
 
 /// The smallest level whose blocks of `19·2^level` digits hold `digits` digits.
@@ -48,9 +65,8 @@ pub(super) fn to_decimal(x: &[u64]) -> Vec<u8> {
     // An upper bound on the digit count: 1234/4096 exceeds log10(2).
     let digits = usize::try_from(bits * 1234 / 4096 + 1).expect("digit count");
     let level = level_for(digits);
-    let powers = powers(level);
     let mut out = vec![b'0'; GROUP_DIGITS << level];
-    convert(x, level, &powers, &mut out);
+    with_powers(level, |powers| convert(x, level, powers, &mut out));
     let start = out.iter().position(|&digit| digit != b'0').unwrap_or(out.len() - 1);
     out.drain(..start);
     out
@@ -78,19 +94,37 @@ fn convert(x: &[u64], level: usize, powers: &[Vec<u64>], out: &mut [u8]) {
 /// Peels digit groups off a short magnitude by division with a reciprocal, right-aligning
 /// the digits in `out` (whose length is a multiple of 19).
 fn basecase(x: &[u64], out: &mut [u8]) {
-    let mut work = x.to_vec();
+    let mut stack = [0_u64; BASE_LIMBS];
+    let mut heap;
+    let work: &mut [u64] = if x.len() <= BASE_LIMBS {
+        stack[..x.len()].copy_from_slice(x);
+        &mut stack[..x.len()]
+    } else {
+        heap = x.to_vec();
+        &mut heap
+    };
+    let mut len = work.len();
     let v = reciprocal(GROUP);
     let mut end = out.len();
-    while !work.is_empty() {
+    while len > 0 {
         let mut group = 0;
-        for word in work.iter_mut().rev() {
+        for word in work[..len].iter_mut().rev() {
             (*word, group) = div_2by1(group, *word, GROUP, v);
         }
-        trim(&mut work);
-        for digit in out[end - GROUP_DIGITS..end].iter_mut().rev() {
-            *digit = b'0' + (group % 10) as u8;
-            group /= 10;
+        while len > 0 && work[len - 1] == 0 {
+            len -= 1;
         }
+        let slice = &mut out[end - GROUP_DIGITS..end];
+        let mut pos = GROUP_DIGITS;
+        while pos >= 2 {
+            pos -= 2;
+            let pair = (group % 100) as usize * 2;
+            group /= 100;
+            slice[pos] = DIGIT_PAIRS[pair];
+            slice[pos + 1] = DIGIT_PAIRS[pair + 1];
+        }
+        debug_assert!(group < 10);
+        slice[0] = b'0' + group as u8;
         end -= GROUP_DIGITS;
     }
 }
@@ -98,8 +132,7 @@ fn basecase(x: &[u64], out: &mut [u8]) {
 /// The normalized magnitude of nonempty ASCII decimal digits.
 pub(super) fn parse_decimal(digits: &[u8]) -> Vec<u64> {
     let level = level_for(digits.len());
-    let powers = powers(level);
-    parse(digits, level, &powers)
+    with_powers(level, |powers| parse(digits, level, powers))
 }
 
 /// The magnitude of at most `19·2^level` digits: the high digits times
