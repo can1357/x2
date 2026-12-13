@@ -1112,6 +1112,17 @@ fn narrow_arithmetic(
     count
 }
 
+fn guard_bounds(buf: &IrBuf) -> impl Iterator<Item = Bound> + '_ {
+    buf.inst_refs().filter_map(|r| bounds_of(buf, r)).flatten()
+}
+
+fn phi_pairs(buf: &IrBuf) -> impl Iterator<Item = (IrRef, IrRef)> + '_ {
+    buf.inst_refs().filter_map(|r| {
+        let ins = buf.ins(r);
+        (ins.op() == IrOp::PHI).then(|| (ins.ref1(), ins.ref2()))
+    })
+}
+
 /// Narrows provably safe `int` arithmetic and conversions before sinking and assembly;
 /// in register mode it does nothing. Returns how many instructions were narrowed.
 pub fn narrow(buf: &mut IrBuf) -> usize {
@@ -1120,29 +1131,30 @@ pub fn narrow(buf: &mut IrBuf) -> usize {
     }
     let refs: Vec<IrRef> = buf.inst_refs().collect();
     let loop_ref = refs.iter().copied().find(|r| buf.op(*r) == IrOp::LOOP);
-    let bounds: Vec<Bound> = refs
-        .iter()
-        .filter_map(|r| bounds_of(buf, *r))
-        .flatten()
-        .collect();
-    let phis: Vec<(IrRef, IrRef)> = refs
-        .iter()
-        .map(|r| buf.ins(*r))
-        .filter(|ins| ins.op() == IrOp::PHI)
-        .map(|ins| (ins.ref1(), ins.ref2()))
-        .collect();
+    let mut bounds: Vec<_> = guard_bounds(buf).collect();
+    let mut phis: Vec<_> = phi_pairs(buf).collect();
     let widths = widths(buf, &refs, &phis);
     let count = narrow_arithmetic(buf, &refs, &bounds, &phis, loop_ref, &widths);
     let mut changed = count != 0;
     let count = count + fold_swar_popcnt(buf, &refs, &mut changed);
-    let count = count + narrow_conv_guards(buf, &refs, &phis, loop_ref, &widths, &mut changed);
+    let count = count + narrow_conv_guards(buf, &refs, &mut phis, loop_ref, &widths, &mut changed);
     if changed {
         if let Some(lp) = loop_ref {
             buf.drop_exitless_body_snaps(lp);
         }
         buf.rebuild_chains();
     }
-    count + loop_ref.map_or(0, |lp| predicate::run(buf, lp, &bounds, &phis))
+    // Predication inserts instructions and renumbers the body, so keep it last. Use the
+    // same updated PHIs as width analysis, and only guards that still exist on these refs.
+    let Some(lp) = loop_ref else { return count };
+    if !phis.iter().any(|&(left, _)| buf.ty(left).base() == IrType::INT) {
+        return count;
+    }
+    if changed {
+        bounds.clear();
+        bounds.extend(guard_bounds(buf));
+    }
+    count + predicate::run(buf, lp, &bounds, &phis)
 }
 
 /// Signed/unsigned 32-bit width fact for an `i64` or `int` instruction across the whole trace
@@ -1557,7 +1569,7 @@ fn demanded_low32(buf: &IrBuf, refs: &[IrRef], live: &[bool], widths: &[Width]) 
 fn narrow_conv_guards(
     buf: &mut IrBuf,
     refs: &[IrRef],
-    phis: &[(IrRef, IrRef)],
+    phis: &mut Vec<(IrRef, IrRef)>,
     loop_ref: Option<IrRef>,
     widths: &[Width],
     changed: &mut bool,
@@ -1613,19 +1625,17 @@ fn narrow_conv_guards(
     // and body-snapshot-only `int` conversions.
     crate::opt::dce::unbox_snapshot_entries(buf);
     let live = live_mask(buf, refs);
-    count += elide_snapshot_only_int_phis(buf, refs, phis, loop_ref, widths, &live, changed);
-    count += widen_counted_int_phis(buf, refs, loop_ref, changed);
-    count += narrow_int_cmp_and_body_snaps(buf, refs, loop_ref, changed);
+    let rewritten = elide_snapshot_only_int_phis(buf, refs, phis, loop_ref, widths, &live, changed)
+        + widen_counted_int_phis(buf, refs, loop_ref, changed);
+    count += rewritten + narrow_int_cmp_and_body_snaps(buf, refs, loop_ref, changed);
     // Stage 3: demanded-low-32-bit elision runs last, after all `PHI` and snapshot rewrites
     // are final. Recompute `widths` over the final IR/PHIs so `Width::I32` facts are exact
     // for every widened `PHI i64` and snapshot entry.
-    let final_phis: Vec<(IrRef, IrRef)> = refs
-        .iter()
-        .map(|r| buf.ins(*r))
-        .filter(|ins| ins.op() == IrOp::PHI)
-        .map(|ins| (ins.ref1(), ins.ref2()))
-        .collect();
-    let final_widths = self::widths(buf, refs, &final_phis);
+    if rewritten != 0 {
+        phis.clear();
+        phis.extend(phi_pairs(buf));
+    }
+    let final_widths = self::widths(buf, refs, phis);
     let live = live_mask(buf, refs);
     let low32_only = demanded_low32(buf, refs, &live, &final_widths);
     let mut to_elide: Vec<(IrRef, IrRef)> = Vec::new();
@@ -2044,6 +2054,23 @@ fn pre_loop_i64(buf: &mut IrBuf, lp: IrRef, limit: IrRef) -> Option<IrRef> {
     None
 }
 
+/// An earlier strip increment computing `left + offset`. The last increment is the
+/// PHI's back edge, not an ordinary value eligible for duplicate-ADD substitution.
+fn strip_intermediate(chain: &[(IrRef, i64)], before: IrRef, offset: i64) -> Option<IrRef> {
+    let (_, intermediates) = chain.split_last()?;
+    let mut sum = 0_i64;
+    for &(node, step) in intermediates {
+        if node >= before {
+            break;
+        }
+        sum = sum.checked_add(step)?;
+        if sum == offset {
+            return Some(node);
+        }
+    }
+    None
+}
+
 /// Widens a counted `PHI int (left, right)` whose body update is an unguarded `ADD left, KINT`
 /// and whose body uses are only `CONV int.i64`, invariant comparisons, and snapshots into a
 /// `PHI i64 (init_i64, right)`, eliminating the per-iteration `asr #17` conversion.
@@ -2112,20 +2139,6 @@ fn widen_counted_int_phis(
             continue;
         }
         chain.reverse();
-        let mut cum: Vec<(IrRef, i64)> = Vec::with_capacity(chain.len());
-        let mut acc: i64 = 0;
-        let mut ov = false;
-        for &(c, s) in &chain {
-            let Some(next) = acc.checked_add(s) else {
-                ov = true;
-                break;
-            };
-            acc = next;
-            cum.push((c, acc));
-        }
-        if ov {
-            continue;
-        }
         // Need an existing preheader `i64` initial value equal to `left` before `lp`:
         // `ADD(CONV first int.i64, step)` when `left` is `ADDOV/ADD(first, step)`.
         let left_ins = buf.ins(left);
@@ -2299,7 +2312,6 @@ fn widen_counted_int_phis(
         // `i64 ADD(conv_left, cum_step)` into the already-widened intermediate chain node `c_m`.
         for &(u, node) in &convs {
             if node == left && chain.len() > 1 {
-                let mut dup_adds = Vec::new();
                 for &r in refs {
                     if r <= u || !live[usize::from(r.ins_number())] {
                         continue;
@@ -2316,15 +2328,13 @@ fn widen_counted_int_phis(
                         None
                     };
                     if let Some(k) = off
-                        && let Some(&(cm, _)) = cum.iter().find(|&&(cm, ck)| ck == k && cm < r)
+                        && let Some(cm) = strip_intermediate(&chain, r, k)
                     {
-                        dup_adds.push((r, cm));
-                    }
-                }
-                for (dup, cm) in dup_adds {
-                    replace_uses(buf, dup, cm);
-                    if let Some(slot) = buf.ins_mut(dup) {
-                        *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+                        debug_assert!(!buf.ty(cm).is_phi());
+                        replace_uses(buf, r, cm);
+                        if let Some(slot) = buf.ins_mut(r) {
+                            *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+                        }
                     }
                 }
             }
@@ -3404,6 +3414,75 @@ snap 2 ins 0009 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0008 2:0007 ]
             Outcome::Exit(exit) => (exit.pc, exit.slots, exit.iterations),
             Outcome::Limit { .. } => panic!("did not exit"),
         }
+    }
+
+    #[test]
+    fn strip_adds_can_reuse_earlier_increments_but_not_the_back_edge() {
+        let [a, b, back, later] = [3, 5, 7, 9].map(|n| IrRef(REF_BIAS + n));
+        let chain = [(a, -2), (b, -2), (back, -2)];
+        assert_eq!(strip_intermediate(&chain, back, -4), Some(b));
+        assert_eq!(strip_intermediate(&chain, b, -4), None);
+        assert_eq!(strip_intermediate(&chain, later, -6), None);
+    }
+
+    #[test]
+    fn widening_a_strided_index_preserves_an_independent_product_predicate() {
+        // A two-step index j and a unit-stride product counter i. The snapshot also
+        // observes j + 2, computed a second time from the wide index.
+        let plain = parsed("trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 int KINT 1
+k K006 int KINT 2
+k K008 i64 KI64 2
+k K010 int KINT 201
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 6 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > + int SLOAD #1 #0x1
+0004 > int SLOAD #2 #0x1
+0005 > int SLOAD #3 #0x1
+0006 i64 CONV 0004 int.i64
+0007 > + int ADDOV 0004 K006
+0008 i64 ADD 0006 K008
+0009 > nil LT 0003 0002
+0010 > nil LT 0007 K010
+snap 1 ins 0011 pc 4 top 6 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 2:0007 ]
+0011 > nil LOOP
+0012 i64 CONV 0007 int.i64
+0013 int ADD 0007 K006
+0014 i64 ADD 0012 K008
+0015 > int MULOV 0003 0005
+0016 > + int ADDOV 0003 K004
+0017 + int ADD 0013 K006
+snap 2 ins 0018 pc 8 top 6 depth 0 flags 0 count 0 mcofs 0 [ 1:0016 2:0017 4:0015 5:0014 ]
+0018 > nil LT 0016 0002
+0019 > nil LT 0017 K010
+0020 int PHI 0007 0017
+0021 int PHI 0003 0016
+");
+        let mut narrowed = plain.clone();
+        narrow(&mut narrowed);
+        verify(&narrowed, None).expect("mixed-width loop verifies");
+        let lp = narrowed.chain(IrOp::LOOP);
+        assert!(narrowed.chain(IrOp::MULOV) < lp && narrowed.chain(IrOp::MUL) > lp);
+        let back = narrowed.inst_refs().find_map(|r| {
+            let ins = narrowed.ins(r);
+            (ins.op() == IrOp::PHI && ins.t.base() == IrType::I64).then(|| ins.ref2())
+        }).expect("widened index");
+        let snap = narrowed.snapshot_at(narrowed.chain(IrOp::LT)).unwrap();
+        let mid = narrowed.snap_entries(snap).iter().find(|e| e.slot() == 5).unwrap().value();
+        assert_eq!(mid, narrowed.ins(back).ref1());
+        assert!(!narrowed.ty(mid).is_phi());
+        for values in [[9, 1, 7, 5], [12, 0, 191, -13]] {
+            assert_eq!(exit_of(&narrowed, &values), exit_of(&plain, &values));
+        }
+        // An overflowing endpoint must leave with the pre-roll index, not its back edge.
+        let (pc, slots, iterations) = exit_of(&narrowed, &[10, 1, 0, 1 << 43]);
+        assert_eq!((pc, iterations), (4, 0));
+        assert_eq!(slots.iter().find(|s| s.slot == 2).unwrap().bits, Value::int(2).unwrap().to_bits());
     }
 
     #[test]

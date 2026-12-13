@@ -3370,6 +3370,11 @@ wrapping `Uint32Array`/`Int32Array` stores) and `jit_py_diamonds.py` (late-last 
 across the immediate int range).
 
 ### 11.6 Predicating counted products (`opt::narrow`)
+Predication uses the remaining PHIs and comparisons after narrowing. Widening a strided
+array index to `i64` does not prevent a separate `int` counter from proving a product safe.
+In a widened strip, a duplicate index addition can reuse an earlier intermediate increment,
+not the PHI's back edge.
+
 
 For a unit-stride immediate integer PHI with a strict invariant upper bound `n` at both
 entries, every guarded index is in `[first, n - 1]`. This also holds across unrolled copies
