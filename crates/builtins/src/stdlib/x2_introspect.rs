@@ -808,19 +808,27 @@ fn run_js_worker(rt: &mut Rt, _: Value, channel: Value) -> PyResult<Value> {
 
 /// Raises `_interpreters.InterpreterNotFoundError(f'unrecognized interpreter ID {id}')`.
 fn raise_interpreter_not_found(vm: &mut VmThread, id: i64) -> objects::Raised {
-    let built = (|| -> PyResult<Value> {
-        let namespace = crate::stdlib::interpreters::glue(vm)?;
-        let key = intern::intern_static(&mut vm.rt, "InterpreterNotFoundError")?;
-        let class = dict::lookup(&mut vm.rt, namespace, key)?.ok_or_else(|| {
-            vm.rt
-                .raise(Exc::RuntimeError, "_interpreters lacks InterpreterNotFoundError")
-        })?;
-        let message = string::from_str(&mut vm.rt, &format!("unrecognized interpreter ID {id}"))?;
-        call::call(&mut vm.rt, class, &[message], Value::NONE)
-    })();
-    match built {
-        Ok(instance) => vm.rt.raise_value(instance),
-        Err(raised) => raised,
+    #[cfg(target_os = "emscripten")]
+    {
+        vm.rt
+            .raise(Exc::RuntimeError, format_args!("unrecognized interpreter ID {id}"))
+    }
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        let built = (|| -> PyResult<Value> {
+            let namespace = crate::stdlib::interpreters::glue(vm)?;
+            let key = intern::intern_static(&mut vm.rt, "InterpreterNotFoundError")?;
+            let class = dict::lookup(&mut vm.rt, namespace, key)?.ok_or_else(|| {
+                vm.rt
+                    .raise(Exc::RuntimeError, "_interpreters lacks InterpreterNotFoundError")
+            })?;
+            let message = string::from_str(&mut vm.rt, &format!("unrecognized interpreter ID {id}"))?;
+            call::call(&mut vm.rt, class, &[message], Value::NONE)
+        })();
+        match built {
+            Ok(instance) => vm.rt.raise_value(instance),
+            Err(raised) => raised,
+        }
     }
 }
 

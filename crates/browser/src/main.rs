@@ -4,6 +4,8 @@
 mod dom_host;
 #[cfg(target_os = "emscripten")]
 mod ui_bridge;
+#[cfg(target_os = "emscripten")]
+mod uv_shims;
 
 #[cfg(target_os = "emscripten")]
 mod emscripten {

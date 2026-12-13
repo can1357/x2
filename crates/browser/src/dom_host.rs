@@ -76,12 +76,6 @@ impl DomHost {
         out.push(']');
         out
     }
-
-    /// Returns the number of queued DOM mutation ops waiting to be flushed.
-    #[must_use]
-    pub fn pending_op_count(&self) -> usize {
-        self.ops.len()
-    }
 }
 
 /// JSON-escapes a UTF-8 string including surrounding double quotes.
