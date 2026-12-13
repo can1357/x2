@@ -811,6 +811,12 @@ pub unsafe fn DEL_ITEM(st: &mut St, o: impl Operands) -> Ctl {
         let _ = st.fetch();
         (st.r(o.a()), st.r(o.b()))
     };
+    if let Some(map) = Gc::<Dict>::exact(object)
+        // SAFETY: `st.th` is the running runtime; `remove_fast` neither allocates nor runs Python.
+        && dict::remove_fast(unsafe { Rt::from_thread(st.th) }, map, key) == Some(true)
+    {
+        return Ctl::Next;
+    }
     let _ = slow!(st, o, del_item(st.th, object, key));
     Ctl::Next
 }

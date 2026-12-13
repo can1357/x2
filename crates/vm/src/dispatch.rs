@@ -159,8 +159,6 @@ const GENERIC_FIRST: [bool; 256] = {
         Op::LOAD_ATTR_GETSET,
         Op::ITER_NEXT_NATIVE,
         // Allocation and container mutation.
-        Op::BUILD_LIST,
-        Op::BUILD_TUPLE,
         Op::BUILD_SET,
         Op::BUILD_DICT,
         Op::BUILD_SLICE,
@@ -172,7 +170,6 @@ const GENERIC_FIRST: [bool; 256] = {
         Op::DICT_SET,
         Op::DICT_UPDATE,
         Op::SET_ITEM,
-        Op::DEL_ITEM,
     ];
     let mut table = [false; 256];
     let mut index = 0;
@@ -1320,7 +1317,13 @@ macro_rules! stepping_handler {
 /// boundary and returns [`STEP_EXIT`], or the driver's exit word.
 #[cfg(not(target_family = "wasm"))]
 macro_rules! quick_run_handler {
+    (RESERVED, $body:path) => {
+        quick_run_handler!(@def RESERVED, $body, false);
+    };
     ($name:ident, $body:path) => {
+        quick_run_handler!(@def $name, $body, GENERIC_FIRST[Op::$name as usize]);
+    };
+    (@def $name:ident, $body:path, $generic_first:expr) => {
         pub unsafe extern "rust-preserve-none" fn $name(
             pc: *const Ins,
             base: *mut Value,
@@ -1336,31 +1339,36 @@ macro_rules! quick_run_handler {
                 th,
                 ins,
             };
-            let o = Fast::of(&st);
             // SAFETY: as for the stepping handlers; a bail made no visible effect, so the
             // generic variant re-runs the instruction from its first word; `stop` is a word
             // of the running frame's code (the baseline tier's caller contract).
             unsafe {
-                let ctl = match $body(&mut st, o) {
-                    Ctl::Exit(BAIL) => {
-                        st = St {
-                            pc,
-                            base,
-                            kbase,
-                            th,
-                            ins,
-                        };
-                        let o = Narrow::of(&st);
-                        $body(&mut st, o)
-                    }
-                    Ctl::Exit(POLL_AFTER) => {
-                        if Value::from_bits(hot::service(th, st.pc)).is_err() {
-                            Ctl::Raise
-                        } else {
-                            Ctl::Next
+                let ctl = if const { $generic_first } {
+                    let o = Narrow::of(&st);
+                    $body(&mut st, o)
+                } else {
+                    let o = Fast::of(&st);
+                    match $body(&mut st, o) {
+                        Ctl::Exit(BAIL) => {
+                            st = St {
+                                pc,
+                                base,
+                                kbase,
+                                th,
+                                ins,
+                            };
+                            let o = Narrow::of(&st);
+                            $body(&mut st, o)
                         }
+                        Ctl::Exit(POLL_AFTER) => {
+                            if Value::from_bits(hot::service(th, st.pc)).is_err() {
+                                Ctl::Raise
+                            } else {
+                                Ctl::Next
+                            }
+                        }
+                        ctl => ctl,
                     }
-                    ctl => ctl,
                 };
                 match settle(&mut st, ctl) {
                     Ctl::Exit(word) => word,
@@ -1606,12 +1614,24 @@ macro_rules! drivers {
             $( table[$num] = Entry(threaded::$name); )*
             table[Op::CALL_KW as usize] = Entry(generic::CALL_KW);
             table[Op::BUILD_STR as usize] = Entry(generic::BUILD_STR);
+            table[Op::BUILD_SET as usize] = Entry(generic::BUILD_SET);
+            table[Op::BUILD_DICT as usize] = Entry(generic::BUILD_DICT);
+            table[Op::BUILD_SLICE as usize] = Entry(generic::BUILD_SLICE);
+            table[Op::DICT_SET as usize] = Entry(generic::DICT_SET);
             table[Op::ITER_NEXT_NATIVE as usize] = Entry(generic::ITER_NEXT_NATIVE);
             table[Op::RAISE as usize] = Entry(generic::RAISE);
             table[Op::RERAISE as usize] = Entry(generic::RERAISE);
+            table[Op::ASSERT_FAIL as usize] = Entry(generic::ASSERT_FAIL);
+            table[Op::EXC_GROUP_SPLIT as usize] = Entry(generic::EXC_GROUP_SPLIT);
+            table[Op::EXC_GROUP_MERGE as usize] = Entry(generic::EXC_GROUP_MERGE);
+            table[Op::WITH_ENTER as usize] = Entry(generic::WITH_ENTER);
+            table[Op::WITH_EXIT as usize] = Entry(generic::WITH_EXIT);
             table[Op::LOAD_ATTR as usize] = Entry(generic::LOAD_ATTR);
+            table[Op::LOAD_ATTR_GETSET as usize] = Entry(generic::LOAD_ATTR_GETSET);
             table[Op::STORE_ATTR as usize] = Entry(generic::STORE_ATTR);
             table[Op::LOAD_METHOD as usize] = Entry(generic::LOAD_METHOD);
+            table[Op::LOAD_SUPER_ATTR as usize] = Entry(generic::LOAD_SUPER_ATTR);
+            table[Op::LOAD_SUPER_METHOD as usize] = Entry(generic::LOAD_SUPER_METHOD);
             table[JLOOP as usize] = Entry(anchor::<ANCHOR_ENTER>);
             table[JENTER as usize] = Entry(anchor::<ANCHOR_ENTER>);
             table[JSTITCH as usize] = Entry(anchor::<ANCHOR_ENTER>);

@@ -1529,6 +1529,17 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
 }
 
 /// One function being compiled.
+/// Value already live in `RAX` on linear fall-through from the preceding instruction's hot path.
+/// `Int(slot)` also guarantees `RAX` is a proven immediate int with `RDX` holding `INT_HI`.
+/// Non-fall-through entries (jumps, slow paths, transfers, OSR, trace exits) enter at
+/// `self.pcs[pc]`, which reloads and validates from the frame slot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cached {
+    None,
+    Value(usize),
+    Int(usize),
+}
+
 struct Compiler<'a, 'b> {
     asm: Asm,
     input: &'a Input<'b>,
@@ -1551,6 +1562,8 @@ struct Compiler<'a, 'b> {
     generic: Vec<(usize, Op)>,
     /// The generic runs found by the first pass.
     runs: Runs,
+    /// Register-cached result of the immediately preceding hot instruction.
+    cached: Cached,
 }
 
 /// Compiles the code object `input` describes: a first pass finds the generic instructions,
@@ -1590,6 +1603,7 @@ fn compile(input: &Input<'_>, runs: Runs, short: Vec<bool>) -> Option<(Assembled
         to_exited,
         generic: Vec::new(),
         runs,
+        cached: Cached::None,
     };
     let asm = &mut compiler.asm;
     asm.bind(to_transfer);
@@ -1618,9 +1632,9 @@ fn compile(input: &Input<'_>, runs: Runs, short: Vec<bool>) -> Option<(Assembled
             return None;
         }
         starts.push(pc);
-        let label = compiler.pcs[pc];
-        compiler.asm.bind(label);
-        compiler.instruction(pc, len);
+        let incoming = compiler.cached;
+        compiler.cached = Cached::None;
+        compiler.instruction(pc, len, incoming);
         pc += len;
     }
     let end = compiler.pcs[words];
@@ -1666,9 +1680,18 @@ const fn js_cond(cmp: JsCmp) -> Cond {
 }
 
 impl Compiler<'_, '_> {
+    /// Binds `self.pcs[pc]` at the current hot cursor if not already bound.
+    fn bind_here(&mut self, pc: usize) {
+        if self.asm.labels[self.pcs[pc].0].is_none() {
+            self.asm.bind(self.pcs[pc]);
+        }
+    }
+
     /// The template of the instruction at word `pc`, `len` words long.
-    fn instruction(&mut self, pc: usize, len: usize) {
+    fn instruction(&mut self, pc: usize, len: usize, mut incoming: Cached) {
         if self.input.entry_traces && self.input.shape.returns[pc] {
+            self.bind_here(pc);
+            incoming = Cached::None;
             // A native or inline call can fall through without visiting transfer.
             self.asm.lea(RAX, KBASE, self.delta(pc));
             self.asm.ldb(R10, RAX, 0);
@@ -1677,6 +1700,7 @@ impl Compiler<'_, '_> {
         }
         let ins = self.input.canon[pc];
         let Some(canonical) = ins.op() else {
+            self.bind_here(pc);
             self.emit_step(pc, len, false, pc + len);
             return;
         };
@@ -1690,7 +1714,20 @@ impl Compiler<'_, '_> {
         if unlikely(self.input.profiled)
             && let Some(charge) = vm::cpu_profile::frame_change(op)
         {
+            self.bind_here(pc);
+            incoming = Cached::None;
             self.sample_point(pc, charge);
+        }
+        let dual_entry = pc != 0
+            && incoming != Cached::None
+            && matches!(
+                (op, canonical),
+                (Op::RETURN | Op::JS_BR_CMP | Op::JS_UNARY, _)
+                    | (_, Op::JS_BINOP | Op::JS_BINOP_K)
+            );
+        if !dual_entry {
+            self.bind_here(pc);
+            incoming = Cached::None;
         }
         let done = match op {
             Op::MOVE => self.move_slot(ins.a(), ins.d(), BASE),
@@ -1705,9 +1742,11 @@ impl Compiler<'_, '_> {
             Op::BR_CMP_VV => self.branch_compare(pc, len, ins, false),
             Op::BR_CMP_VK => self.branch_compare(pc, len, ins, true),
             Op::JS_BR_TRUTHY => self.js_branch_truth(pc, len, ins),
-            Op::JS_BR_CMP => self.js_branch_compare(pc, len, ins),
-            _ if matches!(canonical, Op::JS_BINOP | Op::JS_BINOP_K) => self.js_arith(pc, len, ins),
-            Op::JS_UNARY => self.js_unary(pc, len, ins),
+            Op::JS_BR_CMP => self.js_branch_compare(pc, len, ins, incoming),
+            _ if matches!(canonical, Op::JS_BINOP | Op::JS_BINOP_K) => {
+                self.js_arith(pc, len, ins, incoming)
+            }
+            Op::JS_UNARY => self.js_unary(pc, len, ins, incoming),
             _ if matches!(
                 canonical,
                 Op::JS_GET_PROP | Op::JS_SET_PROP | Op::JS_LOAD_METHOD | Op::JS_GET_ELEM
@@ -1764,8 +1803,8 @@ impl Compiler<'_, '_> {
             Op::CALL_METHOD | Op::CALL_METHOD_PY_EXACT if likely(!self.input.deopt) => {
                 self.call(pc, len, ins, true)
             }
-            Op::RETURN => self.ret(pc, len, Some(ins.a())),
-            Op::RETURN_NONE => self.ret(pc, len, None),
+            Op::RETURN => self.ret(pc, len, Some(ins.a()), incoming),
+            Op::RETURN_NONE => self.ret(pc, len, None, Cached::None),
             Op::ENTER => self.enter(pc, len),
             Op::RESUME => self.store_bits(ins.a(), NONE),
             Op::NOP => true,
@@ -1787,9 +1826,12 @@ impl Compiler<'_, '_> {
             }
         };
         if !done {
+            self.bind_here(pc);
+            self.cached = Cached::None;
             self.generic.push((pc, op));
             self.generic_run(pc, len, op);
         }
+        debug_assert!(self.asm.labels[self.pcs[pc].0].is_some());
     }
 
     /// A frame change of code compiled while the CPU sampler runs: the timer's pending request
@@ -2051,6 +2093,7 @@ impl Compiler<'_, '_> {
         }
         self.asm.ld(RAX, base, source as i64 * 8);
         self.asm.st(RAX, BASE, dest as i64 * 8);
+        self.cached = Cached::Value(dest);
         true
     }
 
@@ -2061,6 +2104,7 @@ impl Compiler<'_, '_> {
         }
         self.asm.imm(RAX, bits);
         self.asm.st(RAX, BASE, dest as i64 * 8);
+        self.cached = Cached::Value(dest);
         true
     }
 
@@ -2403,7 +2447,7 @@ impl Compiler<'_, '_> {
     }
 
     /// `JS_BR_CMP` with register or either-sided constant operands.
-    fn js_branch_compare(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+    fn js_branch_compare(&mut self, pc: usize, len: usize, ins: Ins, incoming: Cached) -> bool {
         let Some(((left, right), cmp, strict, on_holds)) = JsCmp::branch(ins) else {
             return false;
         };
@@ -2411,6 +2455,63 @@ impl Compiler<'_, '_> {
         let Some(target) = self.target(pc, len, displacement) else {
             return false;
         };
+        // Fast dual-entry when the variable operand is already in RAX as a proven immediate int
+        // from the preceding hot instruction (e.g. `i++` followed by `i < n`).
+        let cached_cmp = match (left, self.num_const(left), right, self.num_const(right)) {
+            (Operand::R(slot), None, _, Some(NumK::Int(int)))
+                if incoming == Cached::Int(slot) && slot * 8 <= MAX_SLOT_BYTES =>
+            {
+                Some((slot, cmp, int, NumK::Int(int)))
+            }
+            (_, Some(NumK::Int(int)), Operand::R(slot), None)
+                if incoming == Cached::Int(slot) && slot * 8 <= MAX_SLOT_BYTES =>
+            {
+                Some((slot, cmp.swapped(), int, NumK::Int(int)))
+            }
+            _ => None,
+        };
+        if let Some((slot, cmp_eff, int, k)) = cached_cmp {
+            let fast_body = self.asm.label();
+            let next = self.pcs[pc + len];
+            let (yes, no) = if target <= pc {
+                let back = self.asm.label();
+                let labels = if on_holds { (back, next) } else { (next, back) };
+                self.asm.bind(fast_body);
+                self.asm.shift(Shift::Shl, RAX, 17);
+                self.asm.cmpi(RAX, (int << 17) as u64);
+                // Invert the loop-exit branch so taken loop iterations fall straight into the
+                // inline back-edge poll and execute one taken jump instead of two.
+                self.branch_to(js_cond(cmp_eff), labels, back);
+                self.asm.bind(back);
+                self.back_edge(pc, target);
+                labels
+            } else {
+                let taken = self.pcs[target];
+                let labels = if on_holds { (taken, next) } else { (next, taken) };
+                self.asm.bind(fast_body);
+                self.asm.shift(Shift::Shl, RAX, 17);
+                self.asm.cmpi(RAX, (int << 17) as u64);
+                self.branch_to(js_cond(cmp_eff), labels, next);
+                labels
+            };
+            let other = match (strict, cmp_eff) {
+                (true, JsCmp::Eq) => no,
+                (true, _) => yes,
+                _ => self.slow(pc, len),
+            };
+            let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+            self.asm.bind(self.pcs[pc]);
+            self.asm.ld(RAX, BASE, slot as i64 * 8);
+            self.asm.tag(RDX, RAX);
+            self.asm.cmpi(RDX, INT_HI);
+            self.asm.jcc(Cond::E, fast_body);
+            self.load_double(RAX, XMM0, other);
+            self.asm.pooled(k.double_bits(), |e, mem| e.movsd_rm(XMM1, mem));
+            self.double_compare(cmp_eff, yes, no);
+            self.asm.section = section;
+            return true;
+        }
+        self.bind_here(pc);
         if !self.load_js((left, right), JsArith::Cmp(cmp, strict)) {
             return false;
         }
@@ -2703,11 +2804,20 @@ impl Compiler<'_, '_> {
         self.asm.e(|e| forms::shrd_rm64_r64_imm8(e, RegMem::Reg(reg), RDX, 17));
     }
 
-    /// `RAX` = `RAX % k` for an immediate int dividend (else the shared leaf with `right`,
+    /// `R[dest] = RAX % k` for an immediate int dividend (else the shared leaf with `right`,
     /// the constant `k`, in RCX, then `slow`) and a nonzero immediate-int constant `k`. A
-    /// zero remainder of a negative dividend is `-0`: the quotient's sign shows it.
-    fn int_remainder(&mut self, k: i64, right: Operand, slow: Label) {
-        let (leaf, done, negative_zero) = (self.asm.label(), self.asm.label(), self.asm.label());
+    /// zero remainder of a negative dividend is `-0`: the quotient's sign shows it. Leaves
+    /// `RAX` = boxed int and `RDX` = `INT_HI` on hot fall-through.
+    fn int_remainder(
+        &mut self,
+        pc: usize,
+        len: usize,
+        dest: usize,
+        k: i64,
+        right: Operand,
+        slow: Label,
+    ) {
+        let (leaf, negative_zero) = (self.asm.label(), self.asm.label());
         self.asm.tag(R10, RAX);
         self.asm.cmpi(R10, INT_HI);
         self.asm.jcc(Cond::Ne, leaf);
@@ -2727,11 +2837,14 @@ impl Compiler<'_, '_> {
         self.asm.shift(Shift::Shl, RDX, 17);
         self.asm.e(|e| forms::shrd_rm64_r64_imm8(e, RegMem::Reg(RDX), R10, 17));
         self.asm.mov(RAX, RDX);
-        self.asm.bind(done);
+        self.asm.mov(RDX, R10);
+        self.asm.st(RAX, BASE, dest as i64 * 8);
+        self.cached = Cached::Int(dest);
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
         self.asm.bind(negative_zero);
         self.asm.imm(RAX, (-0.0_f64).to_bits());
-        self.asm.jmp(done);
+        self.asm.st(RAX, BASE, dest as i64 * 8);
+        self.asm.jmp(self.pcs[pc + len]);
         // Floats and other values: RAX still holds the dividend.
         self.asm.bind(leaf);
         self.load(RCX, right);
@@ -2740,7 +2853,8 @@ impl Compiler<'_, '_> {
         self.call_leaf(js::remainder as *const ());
         self.asm.cmpi(RAX, super::MISS);
         self.asm.jcc(Cond::E, slow);
-        self.asm.jmp(done);
+        self.asm.st(RAX, BASE, dest as i64 * 8);
+        self.asm.jmp(self.pcs[pc + len]);
         self.asm.section = section;
     }
 
@@ -2832,15 +2946,216 @@ impl Compiler<'_, '_> {
 
     /// `JS_BINOP` and `JS_BINOP_K`: immediate ints first, then native doubles, with the
     /// interpreter handling coercions and operators without templates.
-    fn js_arith(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+    fn js_arith(&mut self, pc: usize, len: usize, ins: Ins, incoming: Cached) -> bool {
         let dest = ins.a();
         if let Some(operands) = super::plan::js_in_operands(ins, self.input.canon[pc + 1].bits()) {
+            self.bind_here(pc);
             return self.js_in(pc, len, dest, operands);
         }
         let Some((op, (left, right))) = JsArith::of(ins, self.input.canon[pc + 1].bits()) else {
             return false;
         };
-        if dest * 8 > MAX_SLOT_BYTES || !self.load_js((left, right), op) {
+        if dest * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let consts = (self.num_const(left), self.num_const(right));
+        let doubles = matches!(consts, (Some(NumK::Double(_)), _) | (_, Some(NumK::Double(_))));
+        // Dual-entry fast paths when a variable operand is already in RAX as a proven immediate
+        // int with RDX = INT_HI from the immediately preceding hot instruction.
+        match op {
+            JsArith::Mod => {
+                if let (Operand::R(slot), (None, Some(NumK::Int(k)))) = (left, consts)
+                    && k != 0
+                    && incoming == Cached::Int(slot)
+                    && slot * 8 <= MAX_SLOT_BYTES
+                {
+                    let slow = self.slow(pc, len);
+                    let (fast_body, leaf, negative_zero) =
+                        (self.asm.label(), self.asm.label(), self.asm.label());
+                    self.asm.bind(fast_body);
+                    self.asm.mov(R10, RDX);
+                    self.asm.shift(Shift::Shl, RAX, 17);
+                    self.asm.shift(Shift::Sar, RAX, 17);
+                    self.asm.e(|e| e.cqo());
+                    self.asm.imm(R9, k as u64);
+                    self.asm.e(|e| e.idiv_r(X, R9));
+                    let boxed = self.asm.label();
+                    self.asm.test(RDX);
+                    self.asm.jcc(Cond::Ne, boxed);
+                    self.asm.test(RAX);
+                    self.asm.jcc(if k > 0 { Cond::S } else { Cond::G }, negative_zero);
+                    self.asm.bind(boxed);
+                    self.asm.shift(Shift::Shl, RDX, 17);
+                    self.asm.e(|e| forms::shrd_rm64_r64_imm8(e, RegMem::Reg(RDX), R10, 17));
+                    self.asm.mov(RAX, RDX);
+                    self.asm.mov(RDX, R10);
+                    self.asm.st(RAX, BASE, dest as i64 * 8);
+                    self.cached = Cached::Int(dest);
+                    let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+                    self.asm.bind(self.pcs[pc]);
+                    self.asm.ld(RAX, BASE, slot as i64 * 8);
+                    self.asm.tag(RDX, RAX);
+                    self.asm.cmpi(RDX, INT_HI);
+                    self.asm.jcc(Cond::E, fast_body);
+                    self.asm.bind(leaf);
+                    self.load(RCX, right);
+                    self.asm.mov(RDI, RAX);
+                    self.asm.mov(RSI, RCX);
+                    self.call_leaf(js::remainder as *const ());
+                    self.asm.cmpi(RAX, super::MISS);
+                    self.asm.jcc(Cond::E, slow);
+                    self.asm.st(RAX, BASE, dest as i64 * 8);
+                    self.asm.jmp(self.pcs[pc + len]);
+                    self.asm.bind(negative_zero);
+                    self.asm.imm(RAX, (-0.0_f64).to_bits());
+                    self.asm.st(RAX, BASE, dest as i64 * 8);
+                    self.asm.jmp(self.pcs[pc + len]);
+                    self.asm.section = section;
+                    return true;
+                }
+            }
+            JsArith::Add | JsArith::Sub | JsArith::Mul if !doubles => {
+                if let (Operand::R(slot), (None, Some(NumK::Int(k)))) = (left, consts)
+                    && (op != JsArith::Mul || i32::try_from(k).is_ok_and(|k| k != 0))
+                    && incoming == Cached::Int(slot)
+                    && slot * 8 <= MAX_SLOT_BYTES
+                {
+                    let slow = if op == JsArith::Add {
+                        self.concat_slow(pc, len, dest, (left, right))
+                    } else {
+                        self.slow(pc, len)
+                    };
+                    let other = self.bigint_stub(pc, len, dest, consts, slow);
+                    let (number, overflow, fast_body) =
+                        (self.asm.label(), self.asm.label(), self.asm.label());
+                    self.asm.bind(fast_body);
+                    let result = self.int_arith(op, consts, overflow);
+                    self.box_shifted(result);
+                    self.asm.st(result, BASE, dest as i64 * 8);
+                    self.cached = if result == RAX { Cached::Int(dest) } else { Cached::None };
+                    let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+                    self.asm.bind(overflow);
+                    self.load(RAX, left);
+                    self.asm.jmp(number);
+                    self.asm.bind(self.pcs[pc]);
+                    self.asm.ld(RAX, BASE, slot as i64 * 8);
+                    self.asm.tag(RDX, RAX);
+                    self.asm.cmpi(RDX, INT_HI);
+                    self.asm.jcc(Cond::E, fast_body);
+                    self.asm.bind(number);
+                    self.load_number(RAX, consts.0, XMM0, other);
+                    self.load_number(RCX, consts.1, XMM1, other);
+                    let sse = match op {
+                        JsArith::Add => SseOp::Add,
+                        JsArith::Sub => SseOp::Sub,
+                        _ => SseOp::Mul,
+                    };
+                    self.asm.e(|e| e.sse_rr(sse, XMM0, XMM1));
+                    self.asm.e(|e| e.movq_rx(RAX, XMM0));
+                    self.asm.st(RAX, BASE, dest as i64 * 8);
+                    self.asm.jmp(self.pcs[pc + len]);
+                    self.asm.section = section;
+                    return true;
+                }
+                if consts == (None, None)
+                    && let (Operand::R(ls), Operand::R(rs)) = (left, right)
+                    && ls != rs
+                    && (incoming == Cached::Int(ls) || incoming == Cached::Int(rs))
+                    && ls * 8 <= MAX_SLOT_BYTES
+                    && rs * 8 <= MAX_SLOT_BYTES
+                {
+                    let slow = if op == JsArith::Add {
+                        self.concat_slow(pc, len, dest, (left, right))
+                    } else {
+                        self.slow(pc, len)
+                    };
+                    let other = self.bigint_stub(pc, len, dest, consts, slow);
+                    let (number, overflow, fast_arith) =
+                        (self.asm.label(), self.asm.label(), self.asm.label());
+                    if incoming == Cached::Int(rs) {
+                        self.asm.mov(RCX, RAX);
+                        self.asm.ld(RAX, BASE, ls as i64 * 8);
+                        self.int_check(RAX, None, number);
+                    } else {
+                        self.asm.ld(RCX, BASE, rs as i64 * 8);
+                        self.int_check(RCX, None, number);
+                    }
+                    self.asm.bind(fast_arith);
+                    let result = self.int_arith(op, consts, overflow);
+                    self.box_shifted(result);
+                    self.asm.st(result, BASE, dest as i64 * 8);
+                    self.cached = if result == RAX { Cached::Int(dest) } else { Cached::None };
+                    let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+                    self.asm.bind(overflow);
+                    self.load(RAX, left);
+                    self.load(RCX, right);
+                    self.asm.jmp(number);
+                    self.asm.bind(self.pcs[pc]);
+                    self.asm.ld(RAX, BASE, ls as i64 * 8);
+                    self.asm.ld(RCX, BASE, rs as i64 * 8);
+                    self.int_check(RAX, None, number);
+                    self.int_check(RCX, None, number);
+                    self.asm.jmp(fast_arith);
+                    self.asm.bind(number);
+                    self.load_number(RAX, consts.0, XMM0, other);
+                    self.load_number(RCX, consts.1, XMM1, other);
+                    let sse = match op {
+                        JsArith::Add => SseOp::Add,
+                        JsArith::Sub => SseOp::Sub,
+                        _ => SseOp::Mul,
+                    };
+                    self.asm.e(|e| e.sse_rr(sse, XMM0, XMM1));
+                    self.asm.e(|e| e.movq_rx(RAX, XMM0));
+                    self.asm.st(RAX, BASE, dest as i64 * 8);
+                    self.asm.jmp(self.pcs[pc + len]);
+                    self.asm.section = section;
+                    return true;
+                }
+            }
+            JsArith::And | JsArith::Or | JsArith::Xor | JsArith::Shl | JsArith::Shr
+            | JsArith::Ushr => {
+                if let (Operand::R(slot), (None, Some(NumK::Int(k)))) = (left, consts)
+                    && incoming == Cached::Int(slot)
+                    && slot * 8 <= MAX_SLOT_BYTES
+                {
+                    let slow = self.slow(pc, len);
+                    let fast_body = self.asm.label();
+                    self.asm.bind(fast_body);
+                    let imm = k as i32;
+                    match op {
+                        JsArith::Or | JsArith::Xor if imm == 0 => {}
+                        JsArith::And if imm == -1 => {}
+                        JsArith::And => self.asm.e(|e| e.alu_ri(Alu::And, W, RAX, imm)),
+                        JsArith::Or => self.asm.e(|e| e.alu_ri(Alu::Or, W, RAX, imm)),
+                        JsArith::Xor => self.asm.e(|e| e.alu_ri(Alu::Xor, W, RAX, imm)),
+                        JsArith::Shl => self.asm.e(|e| e.shift_ri(Shift::Shl, W, RAX, (k & 31) as u8)),
+                        JsArith::Shr => self.asm.e(|e| e.shift_ri(Shift::Sar, W, RAX, (k & 31) as u8)),
+                        _ => self.asm.e(|e| e.shift_ri(Shift::Shr, W, RAX, (k & 31) as u8)),
+                    }
+                    if op == JsArith::Ushr {
+                        self.asm.int_tag(RAX);
+                    } else {
+                        self.asm.e(|e| e.movsxd_rr(RAX, RAX));
+                        self.asm.shift(Shift::Shl, RAX, 17);
+                        self.box_shifted(RAX);
+                    }
+                    self.asm.st(RAX, BASE, dest as i64 * 8);
+                    self.cached = Cached::Int(dest);
+                    let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+                    self.asm.bind(self.pcs[pc]);
+                    self.asm.ld(RAX, BASE, slot as i64 * 8);
+                    self.asm.tag(RDX, RAX);
+                    self.asm.cmpi(RDX, INT_HI);
+                    self.asm.jcc(Cond::E, fast_body);
+                    self.asm.jmp(slow);
+                    self.asm.section = section;
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        self.bind_here(pc);
+        if !self.load_js((left, right), op) {
             return false;
         }
         match op {
@@ -2852,11 +3167,10 @@ impl Compiler<'_, '_> {
             }
             JsArith::Mod => {
                 let slow = self.slow(pc, len);
-                if let (None, Some(NumK::Int(k))) = (self.num_const(left), self.num_const(right))
+                if let (None, Some(NumK::Int(k))) = consts
                     && k != 0
                 {
-                    self.int_remainder(k, right, slow);
-                    self.asm.st(RAX, BASE, dest as i64 * 8);
+                    self.int_remainder(pc, len, dest, k, right, slow);
                     return true;
                 }
                 self.asm.mov(RDI, RAX);
@@ -2871,8 +3185,6 @@ impl Compiler<'_, '_> {
                 } else {
                     self.slow(pc, len)
                 };
-                let consts = (self.num_const(left), self.num_const(right));
-                let doubles = matches!(consts, (Some(NumK::Double(_)), _) | (_, Some(NumK::Double(_))));
                 let int_path = op != JsArith::Div && !doubles && (consts.0.is_none() || consts.1.is_none());
                 // Emitted out of line before the number path, which must not fall into it.
                 let other = self.bigint_stub(pc, len, dest, consts, slow);
@@ -2884,6 +3196,7 @@ impl Compiler<'_, '_> {
                     let result = self.int_arith(op, consts, overflow);
                     self.box_shifted(result);
                     self.asm.st(result, BASE, dest as i64 * 8);
+                    self.cached = if result == RAX { Cached::Int(dest) } else { Cached::None };
                     let section = core::mem::replace(&mut self.asm.section, Section::Cold);
                     // The int path consumed its operand registers.
                     self.asm.bind(overflow);
@@ -2917,7 +3230,6 @@ impl Compiler<'_, '_> {
             JsArith::And | JsArith::Or | JsArith::Xor | JsArith::Shl | JsArith::Shr
             | JsArith::Ushr => {
                 let slow = self.slow(pc, len);
-                let consts = (self.num_const(left), self.num_const(right));
                 if matches!(consts, (Some(NumK::Double(_)), _) | (_, Some(NumK::Double(_))) | (Some(_), Some(_))) {
                     return false;
                 }
@@ -2957,6 +3269,7 @@ impl Compiler<'_, '_> {
                     self.asm.shift(Shift::Shl, RAX, 17);
                     self.box_shifted(RAX);
                 }
+                self.cached = Cached::Int(dest);
             }
         }
         self.asm.st(RAX, BASE, dest as i64 * 8);
@@ -3087,12 +3400,48 @@ impl Compiler<'_, '_> {
     }
 
     /// Primitive unary operations. Conversions that may allocate or call out run cold.
-    fn js_unary(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+    fn js_unary(&mut self, pc: usize, len: usize, ins: Ins, incoming: Cached) -> bool {
         use compiler::opflags::{JS_UNARY_BOOL, JS_UNARY_NOT};
         if ins.a() * 8 > MAX_SLOT_BYTES {
             return false;
         }
         let op = ins.c() as u32;
+        let inc = op == compiler::opflags::JS_UNARY_INC;
+        if (inc || op == compiler::opflags::JS_UNARY_DEC)
+            && incoming == Cached::Int(ins.b())
+            && ins.b() * 8 <= MAX_SLOT_BYTES
+            && let Some(leaf) = js::unary(op)
+        {
+            let slow = self.slow(pc, len);
+            let (fast_body, other, overflow) =
+                (self.asm.label(), self.asm.label(), self.asm.label());
+            self.asm.bind(fast_body);
+            self.asm.shift(Shift::Shl, RAX, 17);
+            self.asm.alui(if inc { Alu::Add } else { Alu::Sub }, RAX, 1 << 17);
+            self.asm.jcc(Cond::O, overflow);
+            self.box_shifted(RAX);
+            self.asm.st(RAX, BASE, ins.a() as i64 * 8);
+            self.cached = Cached::Int(ins.a());
+            let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+            self.asm.bind(self.pcs[pc]);
+            self.asm.ld(RAX, BASE, ins.b() as i64 * 8);
+            self.asm.tag(RDX, RAX);
+            self.asm.cmpi(RDX, INT_HI);
+            self.asm.jcc(Cond::E, fast_body);
+            self.asm.jmp(other);
+            self.asm.bind(overflow);
+            self.load(RAX, Operand::R(ins.b()));
+            self.asm.bind(other);
+            self.asm.mov(RDI, RAX);
+            self.call_leaf(leaf);
+            self.asm.cmpi(RAX, super::MISS);
+            self.asm.jcc(Cond::E, slow);
+            self.asm.st(RAX, BASE, ins.a() as i64 * 8);
+            self.asm.jmp(self.pcs[pc + len]);
+            self.asm.section = section;
+            return true;
+        }
+        self.bind_here(pc);
         if op == compiler::opflags::JS_UNARY_SLOPPY_THIS {
             self.sloppy_this(pc, len, ins.b());
             return true;
@@ -3157,8 +3506,6 @@ impl Compiler<'_, '_> {
                 return false;
             };
             let slow = self.slow(pc, len);
-            let done = self.asm.label();
-            let inc = op == compiler::opflags::JS_UNARY_INC;
             let section = if inc || op == compiler::opflags::JS_UNARY_DEC {
                 // Immediate ints inline (V4 overflow check); floats, overflow and the rest
                 // call the leaf.
@@ -3171,6 +3518,7 @@ impl Compiler<'_, '_> {
                 self.asm.jcc(Cond::O, overflow);
                 self.box_shifted(RAX);
                 self.asm.st(RAX, BASE, ins.a() as i64 * 8);
+                self.cached = Cached::Int(ins.a());
                 let section = core::mem::replace(&mut self.asm.section, Section::Cold);
                 self.asm.bind(overflow);
                 self.load(RAX, Operand::R(ins.b()));
@@ -3185,10 +3533,9 @@ impl Compiler<'_, '_> {
             self.asm.jcc(Cond::E, slow);
             self.asm.st(RAX, BASE, ins.a() as i64 * 8);
             if let Some(section) = section {
-                self.asm.jmp(done);
+                self.asm.jmp(self.pcs[pc + len]);
                 self.asm.section = section;
             }
-            self.asm.bind(done);
         }
         true
     }
@@ -3993,15 +4340,30 @@ impl Compiler<'_, '_> {
 
     /// Return to guest code (`PY`), the C caller (`ENTRY`), or a supported continuation,
     /// without materializing a frame. Other returns take the generic step.
-    fn ret(&mut self, pc: usize, len: usize, source: Option<usize>) -> bool {
+    fn ret(&mut self, pc: usize, len: usize, source: Option<usize>, incoming: Cached) -> bool {
         let slow = self.slow(pc, len);
-        match source {
-            Some(source) => {
-                if !self.load(RAX, Operand::R(source)) {
+        let fast_body = self.asm.label();
+        let cached = match source {
+            Some(slot) if matches!(incoming, Cached::Value(s) | Cached::Int(s) if s == slot) => {
+                if slot * 8 > MAX_SLOT_BYTES {
                     return false;
                 }
+                true
             }
-            None => self.asm.imm(RAX, NONE),
+            _ => false,
+        };
+        if cached {
+            self.asm.bind(fast_body);
+        } else {
+            self.bind_here(pc);
+            match source {
+                Some(source) => {
+                    if !self.load(RAX, Operand::R(source)) {
+                        return false;
+                    }
+                }
+                None => self.asm.imm(RAX, NONE),
+            }
         }
         let (cont, popped) = (self.asm.label(), self.asm.label());
         self.asm.ld(RCX, BASE, RET);
@@ -4023,6 +4385,12 @@ impl Compiler<'_, '_> {
         self.asm.mov(RAX, R8);
         self.return_transfer();
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        if cached {
+            self.asm.bind(self.pcs[pc]);
+            let slot = source.expect("cached return has a source slot");
+            self.asm.ld(RAX, BASE, slot as i64 * 8);
+            self.asm.jmp(fast_body);
+        }
         self.asm.bind(cont);
         self.asm.mov(RSI, RCX);
         self.asm.alui(Alu::And, RSI, 3);
@@ -7129,16 +7497,23 @@ impl Compiler<'_, '_> {
     /// the interpreter at its word 0.
     fn enter_callee(&mut self) {
         self.asm.ld(KBASE, RDX, FUNC_KBASE);
-        self.asm.ld(RAX, KBASE, K_ENTRY);
-        let interpret = self.to_continue;
+        let (interpret, uncompiled) = (self.asm.label(), self.asm.label());
         self.asm.unless_allowed(interpret);
         // No machine code of this tier: the transfer enters a function-entry trace anchored
         // at word 0, else the interpreter runs the callee.
         self.asm.ld(R11, KBASE, K_BASELINE);
         self.asm.test(R11);
-        self.asm.jcc(Cond::E, self.to_transfer);
+        self.asm.jcc(Cond::E, uncompiled);
         let entry = self.asm.m(R11, record_offsets::ENTRY as i64);
         self.asm.e(|e| e.jmp_m(entry));
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(interpret);
+        self.asm.ld(RAX, KBASE, K_ENTRY);
+        self.asm.jmp(self.to_continue);
+        self.asm.bind(uncompiled);
+        self.asm.ld(RAX, KBASE, K_ENTRY);
+        self.asm.jmp(self.to_transfer);
+        self.asm.section = section;
     }
 }
 

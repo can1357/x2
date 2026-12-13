@@ -7,13 +7,18 @@
 use core::hint::cold_path;
 use core::slice as raw_slice;
 
-use abi::{Access, Ctl, FUNC_SLOT, Ins, Op, Operands as Layout, Role, St, Thread, Value};
+use abi::{
+    Access, Ctl, FUNC_SLOT, GcHeader, Ins, Kind, ObjKind, Op, Operands as Layout, Role, St,
+    Thread, Value,
+};
 use compiler::opflags::{CONVERSION_NONE, FORMAT_HAS_SPEC, YIELD_DELEGATED};
 use compiler::CodeFlags;
 use objects::dict::{self, Dict, FrozenDict};
 use objects::list::{self, List};
 use objects::set::{self, Set};
-use objects::{Exc, Gc, Rt, Slot, format, slice, to_abi, tuple, unit_to_abi};
+use objects::{
+    BuiltinType, Exc, Gc, Rt, Slot, copy_values, format, slice, to_abi, tuple, unit_to_abi,
+};
 
 use super::super::items_cached::watched_store;
 use crate::code::{Code, item_site, running_code};
@@ -48,8 +53,101 @@ macro_rules! builders {
     )*};
 }
 builders! {
-    (BUILD_LIST, build_list), (BUILD_TUPLE, build_tuple), (BUILD_SET, build_set),
-    (BUILD_DICT, build_dict),
+    (BUILD_SET, build_set), (BUILD_DICT, build_dict),
+}
+
+/// Non-collecting grant-only inline list construction for `1..=INLINE_MAX` items.
+///
+/// # Safety
+/// `th` is the running thread, and `items` points to `count` readable stack slots.
+#[inline(never)]
+unsafe fn try_build_list_nonempty(
+    th: *mut Thread,
+    items: *const Value,
+    count: usize,
+) -> Option<Value> {
+    let fresh = list::fresh_layout(count)?;
+    // SAFETY: caller contract; `try_alloc_granted` never collects, re-enters or raises.
+    let rt = unsafe { Rt::from_thread(th) };
+    let ty = rt.ty(BuiltinType::List);
+    let header = rt
+        .heap_mut()
+        .try_alloc_granted(ObjKind::List, ty.as_ptr().cast(), fresh.size)?;
+    let object = header.as_ptr().cast::<u8>();
+    // SAFETY: the freshly granted inline list has room for `fresh.words` and `count` items;
+    // it is young (no write barrier) and the verified source window is disjoint.
+    unsafe {
+        let body = object.add(GcHeader::SIZE).cast::<u64>();
+        for (index, &word) in fresh.words.iter().enumerate() {
+            let at = body.add(index);
+            if fresh.items_word == Some(index) {
+                at.cast::<*mut Value>()
+                    .write(object.add(word as usize).cast());
+            } else {
+                at.write(word);
+            }
+        }
+        copy_values(items, object.add(fresh.items_offset).cast(), count);
+    }
+    Some(Value::heap(Kind::List, header.as_ptr()))
+}
+
+/// `BUILD_LIST A, B, C`: builds an exact list from the verified input window, using the
+/// non-collecting size-class grant when possible.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn BUILD_LIST(st: &mut St, o: impl Operands) -> Ctl {
+    let items = st.base.wrapping_add(o.b());
+    let count = o.c();
+    let hit = if count == 0 {
+        // SAFETY: `st.th` is the running runtime; `try_alloc_granted` zero-initializes all
+        // `size_of::<List>()` bytes (matching `list::new_empty`) and never collects.
+        let rt = unsafe { Rt::from_thread(st.th) };
+        let ty = rt.ty(BuiltinType::List);
+        rt.heap_mut()
+            .try_alloc_granted(ObjKind::List, ty.as_ptr().cast(), size_of::<List>())
+            .map(|header| Value::heap(Kind::List, header.as_ptr()))
+    } else {
+        // SAFETY: verified input window in the live frame.
+        unsafe { try_build_list_nonempty(st.th, items, count) }
+    };
+    let result = if let Some(value) = hit {
+        value
+    } else {
+        slow!(st, o, build_list(st.th, items, count))
+    };
+    // SAFETY: A is verified and construction succeeded (H2).
+    unsafe { st.w(o.a(), result) };
+    Ctl::Next
+}
+
+/// `BUILD_TUPLE A, B, C`: builds an exact tuple from the verified input window, canonicalizing
+/// the empty tuple and using the non-collecting size-class grant for small tuples.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn BUILD_TUPLE(st: &mut St, o: impl Operands) -> Ctl {
+    let items = st.base.wrapping_add(o.b());
+    let count = o.c();
+    let hit = if count == 0 {
+        // SAFETY: `st.th` is the running runtime; reading the canonical empty tuple never collects.
+        Some(unsafe { Rt::from_thread_ref(st.th) }.shared().consts.empty_tuple)
+    } else {
+        // SAFETY: verified stack window; `try_from_slice` never collects and the slice borrow
+        // ends before `slow!`.
+        unsafe { tuple::try_from_slice(Rt::from_thread(st.th), values(items, count)) }
+    };
+    let result = if let Some(value) = hit {
+        value
+    } else {
+        slow!(st, o, build_tuple(st.th, items, count))
+    };
+    // SAFETY: A is verified and construction succeeded (H2).
+    unsafe { st.w(o.a(), result) };
+    Ctl::Next
 }
 
 /// `BUILD_DICT_SHAPE A, B, C + X:K`: instantiate the literal layout with C fresh field values.
