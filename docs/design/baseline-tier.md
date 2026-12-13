@@ -867,12 +867,18 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
     `js::bigint_binop` (`js_runtime::js_bigint_operator`, as the interpreter's slow path)
     with the instruction published; `MISSING` (no JS BigInts) takes the generic step and
     `ERR` raises (the shared `MISS` has `ERR`'s bits, so it cannot mean a decline here).
-  - Allocation from the size-class cursor (gc.md "Inline allocation in compiled code"): a JS
-    object literal (`BUILD_SHAPE` of a prepared template, `plan::literal_alloc`, as
-    `dict::try_from_literal_template`; an `OBJ` value, which may be a lazy import, or an
-    empty contiguous grant calls `try_build_shape`), and the receiver of a class call
-    (`CALL_NATIVE` class plans). The receiver's layout is per call site, a `NewPlan` in the
-    record filled by `allocate_instance_planned` after an allocation for the live class it
+  - Allocation from the size-class cursor (gc.md "Inline allocation in compiled code"):
+    `BUILD_DICT_SHAPE` with a prepared template, `BUILD_TUPLE` with a nonempty tuple that
+    fits a size class, and `BUILD_LIST` with a nonempty list whose items fit inline. JS
+    arrays use the same exact list layout; elisions and spreads are separate operations.
+    An `OBJ` value (which may be a lazy import) or an empty contiguous grant calls the
+    corresponding no-GC helper (`try_build_shape`, `try_build_tuple` or `try_build_list`).
+    If that helper declines, the constructor runs with the instruction published. Empty
+    tuples retain their canonical identity. Empty lists, lists needing a separate buffer
+    and tuples too large for a size class go directly to their constructors.
+  - The receiver of a class call (`CALL_NATIVE` class plans) also allocates inline. Its
+    layout is per call site, a `NewPlan` in the record filled by
+    `allocate_instance_planned` after an allocation for the live class it
     proved (an `Instance` without trailing fields or `__del__`, not abstract, whose
     `object.__new__` accepts the call's arguments); the template allocates while the called
     class's version equals the plan's (versions are never reused), else calls the helper.
@@ -902,10 +908,9 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   - `EXC_ENTER`/`EXC_LEAVE` on the thread's top handled-exception entry, as
     `VmThread::set_top_handled` (an entry owned by a watched object takes the generic step
     for the barrier); `EXC_MATCH` calls `baseline::exc_match` (`exc::exception_matches`) with
-    the instruction published; `BUILD_LIST`/`BUILD_TUPLE` call `baseline::build_list`/
-    `build_tuple`, and `MAKE_FUNCTION` calls `baseline::make_function` (the handler's
+    the instruction published; `MAKE_FUNCTION` calls `baseline::make_function` (the handler's
     `make_function`: the frame's globals and builtins, the window's optional inputs and
-    closure cells), each with the instruction published.
+    closure cells) with the instruction published.
   - Attribute, method and native-method templates take immediate `int` and float receivers
     too: the receiver's type is the `int` or `float` type (constants), whose version the
     site's guard compares as for a heap receiver (`i.to_bytes()` missed on every call

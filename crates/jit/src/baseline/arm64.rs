@@ -2311,7 +2311,9 @@ impl Compiler<'_, '_> {
                 Op::JS_GET_PROP | Op::JS_SET_PROP | Op::JS_LOAD_METHOD | Op::JS_GET_ELEM
                     | Op::JS_SET_ELEM
             ) => self.cached_access(pc, len, ins, canonical),
-            Op::BUILD_DICT_SHAPE => self.build_shape(pc, len, ins),
+            Op::BUILD_DICT_SHAPE | Op::BUILD_LIST | Op::BUILD_TUPLE => {
+                self.build_literal(pc, len, ins, op)
+            }
             Op::LOAD_ATTR_DICT | Op::LOAD_ATTR_CLASS | Op::LOAD_ATTR_POLY => {
                 self.load_attr(pc, len, ins, op)
             }
@@ -2348,8 +2350,6 @@ impl Compiler<'_, '_> {
             Op::EXC_ENTER => self.exc_handled(pc, len, ins, true),
             Op::EXC_LEAVE => self.exc_handled(pc, len, ins, false),
             Op::EXC_MATCH => self.exception_match(pc, len, ins),
-            Op::BUILD_LIST => self.build(pc, len, ins, false),
-            Op::BUILD_TUPLE => self.build(pc, len, ins, true),
             Op::MAKE_FUNCTION => self.make_function(pc, len, ins),
             Op::LOAD_GLOBAL_CACHED => self.load_global(pc, len, ins),
             Op::CALL | Op::CALL_PY_EXACT if likely(!self.input.deopt) => {
@@ -4000,53 +4000,66 @@ impl Compiler<'_, '_> {
         true
     }
 
-    /// Fresh mutable dictionary literal with a published allocation safepoint on grant miss.
-    fn build_shape(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+    /// Builds a literal inline when possible, then tries a grant and finally publishes to allocate.
+    fn build_literal(&mut self, pc: usize, len: usize, ins: Ins, op: Op) -> bool {
         let (dest, first, count) = (ins.a(), ins.b(), ins.c());
-        let template = Operand::K(self.input.canon[pc + 1].bits() as usize);
-        if dest * 8 > MAX_SLOT_BYTES || (first + count) * 8 > MAX_SLOT_BYTES
-            || self.input.canon[pc + 1].bits() as usize * 8 > MAX_SLOT_BYTES
-        {
+        if dest * 8 > MAX_SLOT_BYTES || (first + count) * 8 > MAX_SLOT_BYTES {
             return false;
         }
+        let (template, leaf, helper) = match op {
+            Op::BUILD_DICT_SHAPE => {
+                let index = self.input.canon[pc + 1].bits() as usize;
+                if index * 8 > MAX_SLOT_BYTES {
+                    return false;
+                }
+                (Some(Operand::K(index)), super::try_build_shape as *const (), super::build_shape as *const ())
+            }
+            Op::BUILD_LIST => (None, super::try_build_list as *const (), build_list as *const ()),
+            Op::BUILD_TUPLE => (None, super::try_build_tuple as *const (), build_tuple as *const ()),
+            _ => unreachable!(),
+        };
+        let inline = literal_alloc(self.input, op, template.and_then(|k| self.constant(k)), count);
+        let section = self.asm.section;
         let done = self.pcs[pc + len];
-        let inline = self.constant(template).and_then(|k| literal_alloc(self.input, k, count));
-        let cold = inline.map(|plan| {
-            let leaf = self.asm.label();
-            self.inline_literal(plan, (dest, first, count), leaf);
+        if let Some(plan) = inline {
+            let slow = self.asm.label();
+            self.inline_literal(plan, (dest, first, count), slow);
             self.asm.b(Target::Label(done));
-            let section = core::mem::replace(&mut self.asm.section, Section::Cold);
-            self.asm.bind(leaf);
-            section
-        });
-        self.load(X1, template);
-        self.asm.mov(X0, TH);
-        self.asm.add_const(X2, BASE, first as i64 * 8);
-        self.asm.imm(X3, count as u64);
-        self.call_leaf(super::try_build_shape as *const ());
-        let alloc = self.asm.label();
-        self.asm.imm(X16, super::MISS);
-        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
-        self.asm.b_cond(Cond::Eq, alloc);
-        self.asm.str(X0, BASE, dest as i64 * 8);
-        if cold.is_some() {
-            self.asm.b(Target::Label(done));
+            self.asm.section = Section::Cold;
+            self.asm.bind(slow);
         }
-
-        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
-        self.asm.bind(alloc);
-        self.load(X0, template);
+        let use_leaf = inline.is_some() || template.is_some();
+        if use_leaf {
+            let (items, n) = if let Some(template) = template {
+                self.load(X1, template);
+                (X2, X3)
+            } else {
+                (X1, X2)
+            };
+            self.asm.mov(X0, TH);
+            self.asm.add_const(items, BASE, first as i64 * 8);
+            self.asm.imm(n, count as u64);
+            self.call_leaf(leaf);
+            let alloc = self.asm.label();
+            self.asm.imm(X16, super::MISS);
+            self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Eq, alloc);
+            self.asm.str(X0, BASE, dest as i64 * 8);
+            if inline.is_some() {
+                self.asm.b(Target::Label(done));
+            }
+            self.asm.section = Section::Cold;
+            self.asm.bind(alloc);
+        }
+        if let Some(template) = template {
+            self.load(X0, template);
+        }
         let args = [Arg::Reg(X0), Arg::Slot(first), Arg::Imm(count as u64)];
-        self.call_published(
-            pc,
-            len,
-            (super::build_shape as *const ()).addr(),
-            &args,
-            Some(dest),
-            true,
-        );
-        self.asm.b(Target::Label(done));
-        self.asm.section = cold.unwrap_or(section);
+        self.call_published(pc, len, helper.addr(), &args[usize::from(template.is_none())..], Some(dest), true);
+        if use_leaf {
+            self.asm.b(Target::Label(done));
+            self.asm.section = section;
+        }
         true
     }
 
@@ -4072,24 +4085,36 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(Cond::Hs, leaf);
         self.asm.add_const(X10, X0, plan.bytes as i64);
         self.asm.str(X10, X9, gc::Cursor::TOP_OFFSET as i64);
-        let words = [
-            (0, plan.header[0]),
-            (8, plan.header[1]),
-            (objects::dict::Dict::MODE_OFFSET, plan.flags),
-            (objects::dict::Dict::LITERAL_OWNER_OFFSET, plan.template),
-        ];
-        for pair in words.chunks(2) {
-            self.asm.imm(X10, pair[0].1);
-            self.asm.imm(X11, pair[1].1);
-            self.asm.put(a::ldst_pair(PairOp::StpX, X10, X11, PairAddr::Offset(X0, pair[0].0 as i64)));
+        let mut words = plan.words();
+        let mut offset = 0;
+        while let Some(word) = words.next() {
+            let first = self.literal_word(X10, word);
+            if let Some(word) = words.next() {
+                let second = self.literal_word(X11, word);
+                self.asm.put(a::ldst_pair(PairOp::StpX, first, second, PairAddr::Offset(X0, offset)));
+            } else {
+                self.asm.str(first, X0, offset);
+            }
+            offset += 16;
         }
         for index in 0..count {
             self.asm.ldr(X10, BASE, (first + index) as i64 * 8);
-            self.asm.str(X10, X0, (objects::dict::Dict::INLINE_VALUES_OFFSET + 8 * index) as i64);
+            self.asm.str(X10, X0, (plan.payload.items_offset() + 8 * index) as i64);
         }
-        self.asm.imm(X16, DICT_HI << 47);
+        self.asm.imm(X16, plan.tag);
         self.asm.put(a::logical_reg(Logic::Orr, X, X0, X0, X16, Shift::Lsl, 0));
         self.asm.str(X0, BASE, dest as i64 * 8);
+    }
+
+    fn literal_word(&mut self, reg: Gpr, (word, relative): (u64, bool)) -> Gpr {
+        if relative {
+            self.asm.add_const(reg, X0, word as i64);
+        } else if word == 0 {
+            return Gpr::ZR;
+        } else {
+            self.asm.imm(reg, word);
+        }
+        reg
     }
 
     fn call_leaf(&mut self, helper: *const ()) {
@@ -6066,20 +6091,6 @@ impl Compiler<'_, '_> {
         if enter {
             self.asm.str(X0, BASE, dest as i64 * 8);
         }
-        true
-    }
-
-    /// `BUILD_LIST`/`BUILD_TUPLE` (`tuple`): [`build_list`]/[`build_tuple`] of the window
-    /// with the instruction published, as the handlers.
-    fn build(&mut self, pc: usize, len: usize, ins: Ins, tuple: bool) -> bool {
-        let (dest, first, count) = (ins.a(), ins.b(), ins.c());
-        if dest * 8 > MAX_SLOT_BYTES || (first + count) * 8 > MAX_SLOT_BYTES {
-            return false;
-        }
-        let list: unsafe extern "C" fn(*mut Thread, *const Value, usize) -> u64 = build_list;
-        let helper = if tuple { build_tuple } else { list };
-        let args = [Arg::Slot(first), Arg::Imm(count as u64)];
-        self.call_published(pc, len, helper as usize, &args, Some(dest), true);
         true
     }
 

@@ -4,10 +4,10 @@
 
 use core::mem::offset_of;
 
-use abi::{CmpFlags, CmpOp, GcHeader, Ins, Kind, Op, Thread, Value};
+use abi::{CmpFlags, CmpOp, GcHeader, Ins, Kind, ObjKind, Op, Thread, Value};
 use objects::{Gc, Type};
 use objects::dict::Dict;
-use objects::list::List;
+use objects::list::{self, LIST_WORDS, List};
 use objects::range::RangeIter;
 use objects::seqiter::SeqIter;
 use objects::string::Str;
@@ -1140,54 +1140,122 @@ pub(super) unsafe extern "C" fn leaf_window(th: *mut Thread, callee: Value, wind
     descr::call_def(rt, def, receiver, args).map_or(UNBOUND, objects::to_abi)
 }
 
-/// The inline allocation of a JS object literal (`BUILD_SHAPE`), as
-/// `dict::try_from_literal_template` makes it: a compact dict of the template's size class
-/// whose mode/shape word, frozen owner and `count` inline values follow the header
-/// (gc.md "Inline allocation in compiled code").
+/// The fixed words of a literal between its GC header and its inline values.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LiteralPayload {
+    words: [u64; LIST_WORDS],
+    len: usize,
+    items_word: Option<usize>,
+}
+
+impl LiteralPayload {
+    fn new<const N: usize>(words: [u64; N]) -> Self {
+        let mut payload = Self { words: [0; LIST_WORDS], len: N, items_word: None };
+        payload.words[..N].copy_from_slice(&words);
+        payload
+    }
+
+    /// The fixed words, marked `true` when the word is an offset from the object start.
+    pub(super) fn words(&self) -> impl Iterator<Item = (u64, bool)> + '_ {
+        self.words[..self.len].iter().copied().enumerate()
+            .map(|(index, word)| (word, self.items_word == Some(index)))
+    }
+
+    /// Byte offset of the inline values from the start of the object.
+    pub(super) fn items_offset(&self) -> usize {
+        GcHeader::SIZE + 8 * self.len
+    }
+}
+
+/// A nonempty tuple's or inline list's size and payload, as its slice constructor makes it.
+pub(super) fn sequence_layout(tuple: bool, count: usize) -> Option<(usize, LiteralPayload)> {
+    if count == 0 {
+        return None;
+    }
+    if tuple {
+        const _: () = assert!(
+            Tuple::LEN_OFFSET == GcHeader::SIZE && Tuple::ITEMS_OFFSET == GcHeader::SIZE + 8
+        );
+        let size = Tuple::ITEMS_OFFSET.checked_add(count.checked_mul(size_of::<Value>())?)?;
+        Some((size, LiteralPayload::new([count as u64])))
+    } else {
+        let fresh = list::fresh_layout(count)?;
+        Some((fresh.size, LiteralPayload {
+            words: fresh.words,
+            len: LIST_WORDS,
+            items_word: fresh.items_word,
+        }))
+    }
+}
+
+/// The size-class cursor and initial words of a literal with inline values.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct LiteralAlloc {
     /// The size class's cursor (`gc::Cursor`).
     pub cursor: u64,
     /// The size class's slot bytes.
     pub bytes: u64,
+    /// The result's boxed value tag.
+    pub tag: u64,
     /// The two header words.
-    pub header: [u64; 2],
-    /// The mode/shape word at [`Dict::MODE_OFFSET`].
-    pub flags: u64,
-    /// The frozen owner at [`Dict::LITERAL_OWNER_OFFSET`].
-    pub template: u64,
+    header: [u64; 2],
+    /// The words between the header and the inline values.
+    pub payload: LiteralPayload,
 }
 
-/// The [`LiteralAlloc`] of the literal template `template` built from `count` values;
-/// `None` when the template has no prepared plan for that many values.
-pub(super) fn literal_alloc(input: &Input<'_>, template: Value, count: usize) -> Option<LiteralAlloc> {
-    const _: () = assert!(
-        Dict::MODE_OFFSET == GcHeader::SIZE
-            && Dict::LITERAL_OWNER_OFFSET == Dict::MODE_OFFSET + 8
-            && Dict::INLINE_VALUES_OFFSET == Dict::LITERAL_OWNER_OFFSET + 8
-    );
+impl LiteralAlloc {
+    /// The header and fixed payload words, including any object-relative pointer.
+    pub(super) fn words(&self) -> impl Iterator<Item = (u64, bool)> + '_ {
+        self.header.into_iter().map(|word| (word, false)).chain(self.payload.words())
+    }
+}
+
+/// The inline allocation for the literal built by `op`, when its items fit a small slot.
+pub(super) fn literal_alloc(
+    input: &Input<'_>,
+    op: Op,
+    template: Option<Value>,
+    count: usize,
+) -> Option<LiteralAlloc> {
     if input.heap.is_null() {
         return None;
     }
-    let plan = objects::dict::prepared_literal_plan(Gc::<objects::dict::FrozenDict>::downcast(template)?)?;
-    if plan.count != count {
-        return None;
-    }
-    let class = gc::SizeClass::for_size(plan.bytes)?;
-    let mut header = gc::Heap::header_words(
-        core::ptr::with_exposed_provenance_mut::<abi::OpaqueType>(input.dict_type),
-        abi::ObjKind::Dict,
-        class.layout(),
-    );
-    header[1] |= u64::from(u32::try_from(plan.capacity).ok()?) << (8 * (GcHeader::AUX_OFFSET - 8));
+    let (kind, ty, size, aux, payload) = match op {
+        Op::BUILD_DICT_SHAPE => {
+            const _: () = assert!(
+                Dict::MODE_OFFSET == GcHeader::SIZE
+                    && Dict::LITERAL_OWNER_OFFSET == Dict::MODE_OFFSET + 8
+                    && Dict::INLINE_VALUES_OFFSET == Dict::LITERAL_OWNER_OFFSET + 8
+            );
+            let plan = objects::dict::prepared_literal_plan(Gc::<objects::dict::FrozenDict>::downcast(template?)?)?;
+            if plan.count != count {
+                return None;
+            }
+            let flags = u64::from(plan.mode)
+                | (u64::from(plan.shape) << (8 * (Dict::SHAPE_OFFSET - Dict::MODE_OFFSET)));
+            let payload = LiteralPayload::new([flags, plan.template.to_bits()]);
+            (ObjKind::Dict, input.dict_type, plan.bytes, u32::try_from(plan.capacity).ok()?, payload)
+        }
+        Op::BUILD_TUPLE | Op::BUILD_LIST => {
+            let tuple = op == Op::BUILD_TUPLE;
+            let (size, payload) = sequence_layout(tuple, count)?;
+            let (kind, ty) = if tuple { (ObjKind::Tuple, input.tuple_type) } else { (ObjKind::List, input.list_type) };
+            (kind, ty, size, 0, payload)
+        }
+        _ => return None,
+    };
+    let class = gc::SizeClass::for_size(size)?;
+    let ty = core::ptr::with_exposed_provenance_mut::<abi::OpaqueType>(ty);
+    let mut header = gc::Heap::header_words(ty, kind, class.layout());
+    header[1] |= u64::from(aux) << (8 * (GcHeader::AUX_OFFSET - 8));
     // SAFETY: the runtime's heap outlives every compilation; only a cursor address is read.
     let heap = unsafe { &*input.heap };
     Some(LiteralAlloc {
-        cursor: heap.cursor_addr(class, abi::ObjKind::Dict).addr() as u64,
+        cursor: heap.cursor_addr(class, kind).addr() as u64,
         bytes: class.bytes() as u64,
+        tag: (TAG_BASE + kind.exact_value_kind() as u64) << 47,
         header,
-        flags: u64::from(plan.mode) | (u64::from(plan.shape) << (8 * (Dict::SHAPE_OFFSET - Dict::MODE_OFFSET))),
-        template: plan.template.to_bits(),
+        payload,
     })
 }
 

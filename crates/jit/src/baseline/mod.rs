@@ -736,6 +736,10 @@ pub struct Input<'a> {
     pub heap: *const gc::Heap,
     /// The address of the exact `dict` type (JS object literals).
     pub dict_type: usize,
+    /// The address of the exact `list` type (list and array literals).
+    pub list_type: usize,
+    /// The address of the exact `tuple` type (tuple literals).
+    pub tuple_type: usize,
     /// The addresses of the `int` and `float` types (the types of immediate ints and
     /// floats, whose method sites guard their version like a heap receiver's).
     pub numbers: (usize, usize),
@@ -876,6 +880,10 @@ pub struct Tier {
     heap: *const gc::Heap,
     /// [`Input::dict_type`].
     dict_type: usize,
+    /// [`Input::list_type`].
+    list_type: usize,
+    /// [`Input::tuple_type`].
+    tuple_type: usize,
     /// [`Input::numbers`].
     numbers: (usize, usize),
     /// [`Input::range_iterator`].
@@ -940,6 +948,8 @@ impl Tier {
             list_iterator: vm.rt.ty(BuiltinType::ListIterator).as_ptr().addr(),
             heap: core::ptr::from_ref(vm.rt.heap()),
             dict_type: vm.rt.ty(BuiltinType::Dict).as_ptr().addr(),
+            list_type: vm.rt.ty(BuiltinType::List).as_ptr().addr(),
+            tuple_type: vm.rt.ty(BuiltinType::Tuple).as_ptr().addr(),
             numbers: (
                 vm.rt.ty(BuiltinType::Int).as_ptr().addr(),
                 vm.rt.ty(BuiltinType::Float).as_ptr().addr(),
@@ -1276,6 +1286,8 @@ impl Tier {
             list_iterator: self.list_iterator,
             heap: self.heap,
             dict_type: self.dict_type,
+            list_type: self.list_type,
+            tuple_type: self.tuple_type,
             numbers: self.numbers,
             range_iterator: self.range_iterator,
             tuple_iterator: self.tuple_iterator,
@@ -2832,6 +2844,51 @@ unsafe extern "C" fn build_shape(
     let rt = unsafe { Rt::from_thread(th) };
     // SAFETY: The rooted frame window is readable for count values through allocation.
     to_abi(unsafe { dict::from_literal_descriptor_window(rt, template, items, count) })
+}
+
+/// Allocates a nonempty tuple or inline list without refilling the grant.
+///
+/// # Safety
+/// `th` is the live thread, and `items` points to `count` readable frame slots.
+unsafe fn try_build_sequence(th: *mut Thread, items: *const Value, count: usize, tuple: bool) -> Option<Value> {
+    let (size, payload) = plan::sequence_layout(tuple, count)?;
+    let (kind, builtin) = if tuple {
+        (abi::ObjKind::Tuple, BuiltinType::Tuple)
+    } else {
+        (abi::ObjKind::List, BuiltinType::List)
+    };
+    // SAFETY: caller contract; the grant cannot collect, re-enter, or raise.
+    let rt = unsafe { Rt::from_thread(th) };
+    let ty = rt.ty(builtin);
+    let header = rt.heap_mut().try_alloc_granted(kind, ty.as_ptr().cast(), size)?;
+    let object = header.as_ptr().cast::<u8>();
+    // SAFETY: the freshly granted object has room for the planned fields and values.
+    // It is young (no write barrier), and the verified source window is distinct.
+    unsafe {
+        let body = object.add(abi::GcHeader::SIZE).cast::<u64>();
+        for (index, (word, relative)) in payload.words().enumerate() {
+            let at = body.add(index);
+            if relative {
+                at.cast::<*mut Value>().write(object.add(word as usize).cast());
+            } else {
+                at.write(word);
+            }
+        }
+        objects::layout::copy_values(items, object.add(payload.items_offset()).cast(), count);
+    }
+    Some(Value::heap(kind.exact_value_kind(), header.as_ptr()))
+}
+
+/// Tries to build an inline list from the active frame's window, returning `MISS` on a grant miss.
+unsafe extern "C" fn try_build_list(th: *mut Thread, items: *const Value, count: usize) -> u64 {
+    // SAFETY: the template passes the verified window without publishing.
+    unsafe { try_build_sequence(th, items, count, false) }.map_or(MISS, Value::to_bits)
+}
+
+/// Tries to build a nonempty tuple from the active frame's window, returning `MISS` on a grant miss.
+unsafe extern "C" fn try_build_tuple(th: *mut Thread, items: *const Value, count: usize) -> u64 {
+    // SAFETY: the template passes the verified window without publishing.
+    unsafe { try_build_sequence(th, items, count, true) }.map_or(MISS, Value::to_bits)
 }
 
 /// `BUILD_LIST` for its template: a new list of the `count` values at `items`
