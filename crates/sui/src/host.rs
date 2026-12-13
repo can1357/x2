@@ -372,6 +372,8 @@ pub trait UiHost {
     fn bind_event(&mut self, node: HostNode, spec: EventSpec, handler: HandlerId);
     /// Registers a scoped keyboard shortcut claim on `scope_root`.
     fn bind_shortcut(&mut self, scope_root: HostNode, claim: ShortcutClaim, handler: HandlerId);
+    /// Clears all keyboard shortcut claims anchored on `scope_root` (called on hot reload / unmount).
+    fn clear_shortcuts(&mut self, _scope_root: HostNode) {}
 
     // ── 4. Scoped styles & context ───────────────────────────────────────────────────
 

@@ -193,6 +193,10 @@ impl SuiRuntime {
                 }
             }
 
+            // Install a fresh `@shortcut(...)` collector list so updated chords replace old ones.
+            let new_shortcuts_list = Gc::<Dict>::exact(globals)
+                .and_then(|gdict| Self::install_shortcut_decorator(vm, gdict).ok());
+
             let (instrumented, new_dep_info) = match new_script.lang {
                 ScriptLang::Python => instrument_python_script(&new_script.source),
                 ScriptLang::TypeScript => instrument_ts_script(&new_script.source),
@@ -218,14 +222,32 @@ impl SuiRuntime {
                     }
                 }
             }
-            if let Some(inst) = self.instances.get_mut(&id) {
-                inst.lang = new_script.lang;
-                inst.dep_info = new_dep_info;
+
+            // Replace old `@shortcut(...)` bindings with the newly evaluated ones.
+            let (parent, old_shortcuts) = self
+                .instances
+                .get_mut(&id)
+                .map_or((HostNode(0), Vec::new()), |inst| {
+                    inst.lang = new_script.lang;
+                    inst.dep_info = new_dep_info;
+                    (inst.parent, std::mem::take(&mut inst.shortcuts))
+                });
+            for hid in old_shortcuts {
+                self.handlers.remove(&hid);
             }
+            host.clear_shortcuts(parent);
+            if let Some(slist) = new_shortcuts_list {
+                let bound = self.bind_collected_shortcuts(vm, id, parent, slist, host);
+                if let Some(inst) = self.instances.get_mut(&id) {
+                    inst.shortcuts = bound;
+                }
+            }
+
             // Clear stale memo cache so updated helper functions recompute cleanly!
             let mut bus = self.bus.borrow_mut();
             self.memos.remove_instance(&mut bus, id.0);
             drop(bus);
+            self.sync_all_pub_masks(vm);
         }
 
         // Tier 2: Reconcile blueprint in place when structure matches, preserving live HostNodes!

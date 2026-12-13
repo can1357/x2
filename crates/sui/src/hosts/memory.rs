@@ -679,6 +679,12 @@ impl UiHost for TestHost {
         }
     }
 
+    fn clear_shortcuts(&mut self, scope_root: HostNode) {
+        if let Some(n) = self.nodes.get_mut(&scope_root) {
+            n.shortcuts.clear();
+        }
+    }
+
     fn mount_sheet(&mut self, scope: &str, css: &str) -> Result<SheetId, String> {
         let id = SheetId(self.next_sheet_id);
         self.next_sheet_id += 1;

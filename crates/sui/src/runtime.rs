@@ -463,40 +463,7 @@ impl SuiRuntime {
         };
 
         // Bind any `@shortcut(...)` claims collected during `<script>` execution.
-        let mut shortcut_handlers = Vec::new();
-        if let Some(list_gc) = Gc::<List>::exact(shortcuts_list) {
-            let n = list::len(list_gc);
-            for i in 0..n {
-                if let Some(entry) = list::item_at(list_gc, i)
-                    && let Some(tup_gc) = Gc::<objects::tuple::Tuple>::exact(entry)
-                {
-                    let tup = objects::tuple::as_slice(&tup_gc);
-                    if tup.len() == 5 {
-                        let claim = ShortcutClaim {
-                            chord: value_to_plain_string(vm, tup[0]),
-                            label: value_to_plain_string(vm, tup[1]),
-                            category: value_to_plain_string(vm, tup[2]),
-                            when: if tup[3].is_none() {
-                                None
-                            } else {
-                                Some(value_to_plain_string(vm, tup[3]))
-                            },
-                        };
-                        let fn_root = Self::alloc_root(vm, tup[4]);
-                        let hid = self.alloc_handler_id();
-                        self.handlers.insert(
-                            hid,
-                            HandlerKind::Callable {
-                                instance: id,
-                                root_slot: fn_root,
-                            },
-                        );
-                        host.bind_shortcut(parent, claim, hid);
-                        shortcut_handlers.push(hid);
-                    }
-                }
-            }
-        }
+        let shortcut_handlers = self.bind_collected_shortcuts(vm, id, parent, shortcuts_list, host);
 
         let template = compiled.template.clone();
         self.instances.insert(
@@ -593,6 +560,66 @@ impl SuiRuntime {
         Ok(())
     }
 
+    /// Installs a fresh `@shortcut(...)` decorator into `gdict` and returns the backing list
+    /// where decorated shortcut claims are collected during script execution.
+    pub(crate) fn install_shortcut_decorator(
+        vm: &mut VmThread,
+        gdict: Gc<Dict>,
+    ) -> PyResult<Value> {
+        let shortcuts_list = list::from_slice(&mut vm.rt, &[])?;
+        let shortcut_fn =
+            descr::new_native_function(&mut vm.rt, &SHORTCUT_DECORATOR_DEF, shortcuts_list)?;
+        let k = intern::intern_static(&mut vm.rt, "shortcut")?;
+        dict::setitem(&mut vm.rt, gdict, k, shortcut_fn)?;
+        Ok(shortcuts_list)
+    }
+
+    /// Registers every `@shortcut(...)` claim recorded in `shortcuts_list` onto `host`.
+    pub(crate) fn bind_collected_shortcuts(
+        &mut self,
+        vm: &mut VmThread,
+        id: InstanceId,
+        parent: HostNode,
+        shortcuts_list: Value,
+        host: &mut dyn UiHost,
+    ) -> Vec<HandlerId> {
+        let mut shortcut_handlers = Vec::new();
+        if let Some(list_gc) = Gc::<List>::exact(shortcuts_list) {
+            let n = list::len(list_gc);
+            for i in 0..n {
+                if let Some(entry) = list::item_at(list_gc, i)
+                    && let Some(tup_gc) = Gc::<objects::tuple::Tuple>::exact(entry)
+                {
+                    let tup = objects::tuple::as_slice(&tup_gc);
+                    if tup.len() == 5 {
+                        let claim = ShortcutClaim {
+                            chord: value_to_plain_string(vm, tup[0]),
+                            label: value_to_plain_string(vm, tup[1]),
+                            category: value_to_plain_string(vm, tup[2]),
+                            when: if tup[3].is_none() {
+                                None
+                            } else {
+                                Some(value_to_plain_string(vm, tup[3]))
+                            },
+                        };
+                        let fn_root = Self::alloc_root(vm, tup[4]);
+                        let hid = self.alloc_handler_id();
+                        self.handlers.insert(
+                            hid,
+                            HandlerKind::Callable {
+                                instance: id,
+                                root_slot: fn_root,
+                            },
+                        );
+                        host.bind_shortcut(parent, claim, hid);
+                        shortcut_handlers.push(hid);
+                    }
+                }
+            }
+        }
+        shortcut_handlers
+    }
+
     /// Unmounts component `id`, removing its host nodes and unsubscribing all pub/sub edges.
     pub fn unmount(&mut self, vm: &mut VmThread, id: InstanceId, host: &mut dyn UiHost) {
         let Some(inst) = self.instances.remove(&id) else {
@@ -604,8 +631,11 @@ impl SuiRuntime {
         if let Some(react_state) = inst.react_state {
             self.unmount_react_state(vm, id, react_state, host);
         }
-        for hid in inst.shortcuts {
-            self.handlers.remove(&hid);
+        if !inst.shortcuts.is_empty() {
+            host.clear_shortcuts(inst.parent);
+            for hid in inst.shortcuts {
+                self.handlers.remove(&hid);
+            }
         }
         let mut bus = self.bus.borrow_mut();
         self.memos.remove_instance(&mut bus, id.0);
