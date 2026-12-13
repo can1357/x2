@@ -921,6 +921,9 @@ struct Analyses {
     /// The string or AST this code was compiled from, when kept for twins
     /// ([`twin::retain`]); shared by every code object of one compilation.
     source: OnceCell<Arc<twin::Retained>>,
+    /// Lazily built mapping from x2 word offsets to CPython byte offsets when this code
+    /// object is a twin (ADR 0181).
+    twin_offsets: OnceCell<twin::TwinOffsets>,
 }
 
 impl Default for Analyses {
@@ -938,6 +941,7 @@ impl Default for Analyses {
             wire_linetable: ValueCell::new(Value::NONE),
             wire_cellvars: OnceCell::new(),
             source: OnceCell::new(),
+            twin_offsets: OnceCell::new(),
         }
     }
 }
@@ -1205,6 +1209,63 @@ impl Code {
         // SAFETY: a non-null `analyses` is this code's live box.
         let analyses = unsafe { self.analyses.get().as_ref() }?;
         Gc::<Self>::downcast(analyses.twin.get())
+    }
+
+    /// The lazily computed x2-to-CPython offset map when this code object is a twin.
+    fn twin_offsets(&self) -> Option<&twin::TwinOffsets> {
+        self.twin_original()?;
+        Some(
+            self.analyses()
+                .twin_offsets
+                .get_or_init(|| twin::TwinOffsets::build(self)),
+        )
+    }
+
+    /// The `f_lasti` / `tb_lasti` / monitoring byte offset for x2 word offset `pc`:
+    /// `2 * pc` for ordinary code, or the mapped CPython byte offset for a twin (ADR 0181).
+    pub fn lasti(&self, pc: u32) -> u32 {
+        match self.twin_offsets() {
+            Some(offsets) => offsets.lasti(pc),
+            None => pc.saturating_mul(2),
+        }
+    }
+
+    /// The `PY_START` byte offset: `0` for ordinary code, or CPython's `RESUME 0` for a twin.
+    pub fn entry_lasti(&self) -> u32 {
+        match self.twin_offsets() {
+            Some(offsets) => offsets.entry_lasti(),
+            None => 0,
+        }
+    }
+
+    /// The `f_lasti` of a newly created, unstarted generator/coroutine/async-generator frame:
+    /// `0` for ordinary code, or the instruction after `RETURN_GENERATOR` for a twin.
+    pub fn created_lasti(&self) -> u32 {
+        match self.twin_offsets() {
+            Some(offsets) => offsets.created_lasti(),
+            None => 0,
+        }
+    }
+
+    /// The `f_lasti` (and `PY_RESUME` offset) of a generator/coroutine suspended at x2 word
+    /// offset `pc`: `2 * pc` for ordinary code, or CPython's post-yield `RESUME` for a twin.
+    pub fn suspended_lasti(&self, pc: u32) -> u32 {
+        match self.twin_offsets() {
+            Some(offsets) => offsets.suspended_lasti(pc),
+            None => pc.saturating_mul(2),
+        }
+    }
+
+    /// CPython's `(source, left, right)` byte-offset branches (`co_branches()`) for a twin.
+    pub fn twin_branches(&self) -> Vec<(u32, u32, u32)> {
+        self.twin_offsets()
+            .map_or_else(Vec::new, |offsets| offsets.branches().to_vec())
+    }
+
+    /// Maps an x2 branch at word offset `x2_src` (`x2_is_left` = x2's left branch) for a twin
+    /// to CPython's `(cp_is_left, cp_destination_byte_offset)`.
+    pub fn twin_branch_event(&self, x2_src: u32, x2_is_left: bool) -> Option<(bool, u32)> {
+        self.twin_offsets()?.branch_event(x2_src, x2_is_left)
     }
 
     /// Whether the load block and constants are ready, independently of the cache arrays.

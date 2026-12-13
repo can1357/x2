@@ -8,12 +8,14 @@
 //! other code. A name-only replacement twins the original and rebinds the emitted names.
 //! Constant folding runs on this runtime's arithmetic ([`RuntimeFold`]).
 
+use core::cmp::Reverse;
 use core::fmt::Write as _;
 use std::sync::Arc;
 
-use abi::Value;
-use compiler::cpython::{self, CodeObject, Const, Fold, UnaryKind};
-use compiler::{CodeUnit, Constant, Int};
+use abi::{Op, Value, Wide};
+use compiler::cpython::opcode::Opcode;
+use compiler::cpython::{self, CodeObject, Const, Fold, UnaryKind, linetable};
+use compiler::{CodeUnit, Constant, Int, Location};
 use frontend::ast::{Ast, Mode, PyString};
 use frontend::lex::SourceKind;
 use frontend::scope::{ScopeId, SymbolTable};
@@ -611,5 +613,618 @@ impl Fold for RuntimeFold<'_> {
             UnaryKind::Positive => UnaryOp::Pos,
         };
         self.evaluate([operand], |vm, [a]| number::unary_op(&mut vm.rt, op, a))
+    }
+}
+
+/// Cached mapping from x2 word offsets to CPython bytecode offsets for a twin [`Code`]
+/// object (ADR 0181): `f_lasti`, `tb_lasti`, `co_branches()` and `sys.monitoring`.
+#[derive(Debug)]
+pub(crate) struct TwinOffsets {
+    /// CPython byte offset (even) for each x2 word offset (`0..code.canon().len()`).
+    pc_to_lasti: Box<[u32]>,
+    /// `PY_START` byte offset (`RESUME 0`).
+    entry: u32,
+    /// `f_lasti` of a newly created, unstarted generator/coroutine/async-generator frame.
+    created: u32,
+    /// Sorted `(x2_pc, cp_resume_offset)` pairs for suspending `YIELD`/`SEND` instructions.
+    suspended: Box<[(u32, u32)]>,
+    /// CPython's `(source, left, right)` byte-offset branches (`co_branches()`).
+    branches: Box<[(u32, u32, u32)]>,
+    /// Sorted `(x2_src_pc, cp_branch_index, swapped)` mapping x2 branches to `branches`.
+    branch_map: Box<[(u32, usize, bool)]>,
+}
+
+/// One decoded CPython 3.15 instruction from a twin's `co_code` and `co_linetable`.
+#[derive(Clone, Copy)]
+struct CpInst {
+    offset: u32,
+    next_offset: u32,
+    op: Opcode,
+    arg: u32,
+    pos: [Option<i32>; 4],
+}
+
+impl TwinOffsets {
+    /// Builds the x2-to-CPython offset map for a twin `code` (a code object whose
+    /// `stand_in()` holds the 18 CPython fields and whose `twin_original()` is `Some`).
+    pub(crate) fn build(code: &Code) -> Self {
+        let Some(fields) = code.stand_in() else {
+            return Self::empty(code);
+        };
+        let bytes_of = |index: usize| {
+            Gc::<bytes::Bytes>::downcast(tuple::item(fields, index))
+                .map_or_default(|data| bytes::as_bytes(&data).to_vec())
+        };
+        let bytecode = bytes_of(6);
+        let first_line = int::to_i64(tuple::item(fields, 13))
+            .and_then(|line| i32::try_from(line).ok())
+            .unwrap_or(0);
+        let table = bytes_of(14);
+        let code_units = bytecode.len() / 2;
+        let positions = linetable::positions(&table, first_line, code_units);
+
+        let cp_insts = decode_cpython_instructions(&bytecode, &positions);
+        let (entry_resume_idx, entry_resume) = cp_insts
+            .iter()
+            .enumerate()
+            .find(|(_, inst)| inst.op == Opcode::RESUME && inst.arg == 0)
+            .or_else(|| cp_insts.first().map(|inst| (0, inst)))
+            .map_or((0, 0), |(idx, inst)| (idx, inst.offset));
+        let created = if cp_insts
+            .first()
+            .is_some_and(|inst| inst.op == Opcode::RETURN_GENERATOR)
+        {
+            cp_insts[0].next_offset
+        } else {
+            entry_resume
+        };
+
+        let (branches, branch_is_for) = extract_cpython_branches(&cp_insts);
+
+        let canon = code.canon();
+        let x2_len = canon.len();
+        let cp_len = cp_insts.len();
+        let mut pc_to_lasti = vec![entry_resume; x2_len];
+        let mut suspended = Vec::new();
+        let cp_resumes: Vec<(usize, CpInst)> = cp_insts
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, inst)| inst.op == Opcode::RESUME && inst.arg != 0)
+            .collect();
+
+        let mut prev_mapped = entry_resume;
+        let mut last_cp_idx = entry_resume_idx;
+        let mut pc = 0usize;
+        while pc < x2_len {
+            let Some((core, _wide, prefix)) = Wide::split(&canon[pc..]) else {
+                pc_to_lasti[pc] = prev_mapped;
+                pc += 1;
+                continue;
+            };
+            let Some(op) = core.op() else {
+                pc_to_lasti[pc] = prev_mapped;
+                pc += 1;
+                continue;
+            };
+            let len = (prefix + op.words()).max(1).min(x2_len - pc);
+            let pc_u32 = pc as u32;
+            let loc = code.location(pc_u32);
+
+            let (mapped, chosen_idx) = if matches!(op, Op::ENTER | Op::MAKE_CELL) {
+                (entry_resume, entry_resume_idx)
+            } else if loc == Location::NONE {
+                map_positionless(op, &cp_insts, prev_mapped, last_cp_idx)
+            } else {
+                map_instruction(
+                    op,
+                    loc,
+                    pc,
+                    x2_len,
+                    &cp_insts,
+                    prev_mapped,
+                    last_cp_idx,
+                )
+            };
+
+            for slot in &mut pc_to_lasti[pc..pc + len] {
+                *slot = mapped;
+            }
+            prev_mapped = mapped;
+            last_cp_idx = chosen_idx;
+
+            if matches!(op, Op::YIELD | Op::SEND) && !cp_resumes.is_empty() {
+                let best = cp_resumes
+                    .iter()
+                    .max_by_key(|&&(idx, inst)| {
+                        let score = location_score(loc, inst.pos);
+                        let dist = proportional_distance(pc, x2_len, idx, cp_len);
+                        (score, Reverse(dist))
+                    })
+                    .map_or(mapped, |&(_, inst)| inst.offset);
+                suspended.push((pc_u32, best));
+            }
+
+            pc += len;
+        }
+
+        // Align x2 branches with CPython's `co_branches()` so monitoring and `co_branches()`
+        // always agree on branch sources, targets and left/right polarity.
+        let x2_branches = crate::trace::branches(code);
+        let mut used = vec![false; branches.len()];
+        let mut branch_map = Vec::new();
+        for (x2_src, x2_left, x2_right) in x2_branches {
+            let Some((core, _wide, prefix)) = canon.get(x2_src as usize..).and_then(Wide::split)
+            else {
+                continue;
+            };
+            let Some(x2_op) = core.op() else {
+                continue;
+            };
+            let src_loc = code.location(x2_src);
+            if src_loc == Location::NONE {
+                continue;
+            }
+            let want_for = x2_op == Op::ITER_NEXT;
+            let best = branches
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| !used[i] && branch_is_for[i] == want_for)
+                .filter_map(|(i, &(cp_src, _, _))| {
+                    let cp_idx = cp_index_at(&cp_insts, cp_src)?;
+                    let score = location_score(src_loc, cp_insts[cp_idx].pos);
+                    if score == 0 {
+                        return None;
+                    }
+                    let dist = proportional_distance(x2_src as usize, x2_len, cp_idx, cp_len);
+                    Some((i, score, dist))
+                })
+                .max_by_key(|&(_, score, dist)| (score, Reverse(dist)));
+
+            if let Some((cp_branch_idx, _, _)) = best {
+                used[cp_branch_idx] = true;
+                let (cp_src, cp_left, cp_right) = branches[cp_branch_idx];
+                let left_loc = code.location(x2_left);
+                let right_loc = code.location(x2_right);
+                let cp_left_pos = cp_at(&cp_insts, cp_left).map_or([None; 4], |inst| inst.pos);
+                let cp_right_pos = cp_at(&cp_insts, cp_right).map_or([None; 4], |inst| inst.pos);
+                let direct =
+                    location_score(left_loc, cp_left_pos) + location_score(right_loc, cp_right_pos);
+                let flipped =
+                    location_score(left_loc, cp_right_pos) + location_score(right_loc, cp_left_pos);
+                let swapped = flipped > direct;
+                branch_map.push((x2_src, cp_branch_idx, swapped));
+                let len = (prefix + x2_op.words()).max(1).min(x2_len - x2_src as usize);
+                for slot in &mut pc_to_lasti[x2_src as usize..x2_src as usize + len] {
+                    *slot = cp_src;
+                }
+            }
+        }
+        branch_map.sort_unstable_by_key(|&(src, _, _)| src);
+
+        Self {
+            pc_to_lasti: pc_to_lasti.into_boxed_slice(),
+            entry: entry_resume,
+            created,
+            suspended: suspended.into_boxed_slice(),
+            branches: branches.into_boxed_slice(),
+            branch_map: branch_map.into_boxed_slice(),
+        }
+    }
+
+    fn empty(code: &Code) -> Self {
+        let pc_to_lasti = (0..code.canon().len())
+            .map(|pc| (pc as u32).saturating_mul(2))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            pc_to_lasti,
+            entry: 0,
+            created: 0,
+            suspended: Box::new([]),
+            branches: Box::new([]),
+            branch_map: Box::new([]),
+        }
+    }
+
+    /// CPython byte offset for x2 word offset `pc`.
+    #[inline]
+    pub(crate) fn lasti(&self, pc: u32) -> u32 {
+        self.pc_to_lasti
+            .get(pc as usize)
+            .copied()
+            .unwrap_or(self.entry)
+    }
+
+    /// CPython `PY_START` byte offset (`RESUME 0`).
+    #[inline]
+    pub(crate) const fn entry_lasti(&self) -> u32 {
+        self.entry
+    }
+
+    /// CPython byte offset for a newly created, unstarted generator/coroutine frame.
+    #[inline]
+    pub(crate) const fn created_lasti(&self) -> u32 {
+        self.created
+    }
+
+    /// CPython byte offset (`RESUME` after `YIELD_VALUE`) for a suspended `YIELD`/`SEND`.
+    pub(crate) fn suspended_lasti(&self, pc: u32) -> u32 {
+        match self.suspended.binary_search_by_key(&pc, |&(x2_pc, _)| x2_pc) {
+            Ok(index) => self.suspended[index].1,
+            Err(_) => self.lasti(pc),
+        }
+    }
+
+    /// CPython's `(source, left, right)` byte-offset branches (`co_branches()`).
+    #[inline]
+    pub(crate) fn branches(&self) -> &[(u32, u32, u32)] {
+        &self.branches
+    }
+
+    /// Maps an x2 branch event at `x2_src` (`x2_is_left` = took x2's left edge) to CPython's
+    /// `(cp_is_left, cp_destination_byte_offset)`, or `None` if no CPython branch matches.
+    pub(crate) fn branch_event(&self, x2_src: u32, x2_is_left: bool) -> Option<(bool, u32)> {
+        let index = self
+            .branch_map
+            .binary_search_by_key(&x2_src, |&(src, _, _)| src)
+            .ok()?;
+        let (_, cp_index, swapped) = self.branch_map[index];
+        let (_, cp_left, cp_right) = self.branches[cp_index];
+        let cp_is_left = x2_is_left ^ swapped;
+        let cp_dst = if cp_is_left { cp_left } else { cp_right };
+        Some((cp_is_left, cp_dst))
+    }
+}
+
+/// Decodes CPython 3.15 instructions from `co_code`, collapsing `EXTENDED_ARG` prefixes and
+/// skipping inline `CACHE` words.
+fn decode_cpython_instructions(bytecode: &[u8], positions: &[[Option<i32>; 4]]) -> Vec<CpInst> {
+    let code_units = bytecode.len() / 2;
+    let mut out = Vec::new();
+    let mut unit = 0usize;
+    let mut ext = 0u32;
+    while unit < code_units {
+        let op = Opcode(u16::from(bytecode[unit * 2]));
+        let arg = (ext << 8) | u32::from(bytecode[unit * 2 + 1]);
+        if op == Opcode::EXTENDED_ARG {
+            ext = arg;
+            unit += 1;
+            continue;
+        }
+        ext = 0;
+        let caches = if op.is_valid() {
+            usize::from(op.caches())
+        } else {
+            0
+        };
+        let next_unit = (unit + 1 + caches).min(code_units);
+        let pos = positions.get(unit).copied().unwrap_or([None; 4]);
+        out.push(CpInst {
+            offset: (unit * 2) as u32,
+            next_offset: (next_unit * 2) as u32,
+            op,
+            arg,
+            pos,
+        });
+        unit = next_unit;
+    }
+    out
+}
+
+fn cp_index_at(cp_insts: &[CpInst], offset: u32) -> Option<usize> {
+    cp_insts
+        .binary_search_by_key(&offset, |inst| inst.offset)
+        .ok()
+}
+
+fn cp_at(cp_insts: &[CpInst], offset: u32) -> Option<&CpInst> {
+    cp_index_at(cp_insts, offset).map(|i| &cp_insts[i])
+}
+
+/// Extracts CPython 3.15's `co_branches()` triples `(source, left, right)` in byte offsets,
+/// skipping `NOT_TAKEN` on fall-through and `END_FOR`/`POP_ITER` on `FOR_ITER` exit.
+fn extract_cpython_branches(cp_insts: &[CpInst]) -> (Vec<(u32, u32, u32)>, Vec<bool>) {
+    let mut branches = Vec::new();
+    let mut is_for = Vec::new();
+    for inst in cp_insts {
+        if !matches!(
+            inst.op,
+            Opcode::POP_JUMP_IF_FALSE
+                | Opcode::POP_JUMP_IF_TRUE
+                | Opcode::POP_JUMP_IF_NONE
+                | Opcode::POP_JUMP_IF_NOT_NONE
+                | Opcode::FOR_ITER
+        ) {
+            continue;
+        }
+        let src = inst.offset;
+        let mut left = inst.next_offset;
+        if let Some(next) = cp_at(cp_insts, left)
+            && next.op == Opcode::NOT_TAKEN
+        {
+            left = next.next_offset;
+        }
+        let mut right = inst.next_offset.saturating_add(inst.arg.saturating_mul(2));
+        if inst.op == Opcode::FOR_ITER {
+            if let Some(end_for) = cp_at(cp_insts, right)
+                && end_for.op == Opcode::END_FOR
+            {
+                right = end_for.next_offset;
+            }
+            if let Some(pop_iter) = cp_at(cp_insts, right)
+                && pop_iter.op == Opcode::POP_ITER
+            {
+                right = pop_iter.next_offset;
+            }
+        }
+        branches.push((src, left, right));
+        is_for.push(inst.op == Opcode::FOR_ITER);
+    }
+    (branches, is_for)
+}
+
+fn location_score(loc: Location, cp: [Option<i32>; 4]) -> u8 {
+    if loc == Location::NONE {
+        return 0;
+    }
+    let line = i32::try_from(loc.line).ok();
+    let end_line = i32::try_from(loc.end_line).ok();
+    let col = i32::try_from(loc.col).ok();
+    let end_col = i32::try_from(loc.end_col).ok();
+    if cp[0] != line {
+        return 0;
+    }
+    if cp[1] == end_line && cp[2] == col && cp[3] == end_col {
+        return 3;
+    }
+    if cp[2] == col || (cp[1] == end_line && cp[2].is_some() && cp[2] <= col && cp[3] >= end_col) {
+        return 2;
+    }
+    1
+}
+
+fn proportional_distance(x2_pc: usize, x2_len: usize, cp_idx: usize, cp_len: usize) -> usize {
+    if x2_len == 0 || cp_len == 0 {
+        return 0;
+    }
+    let lhs = (x2_pc as u128) * (cp_len as u128);
+    let rhs = (cp_idx as u128) * (x2_len as u128);
+    lhs.abs_diff(rhs) as usize
+}
+
+fn map_positionless(
+    op: Op,
+    cp_insts: &[CpInst],
+    prev_mapped: u32,
+    last_cp_idx: usize,
+) -> (u32, usize) {
+    if matches!(op, Op::RETURN | Op::RETURN_NONE)
+        && let Some((idx, inst)) = cp_insts
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, inst)| inst.op == Opcode::RETURN_VALUE)
+    {
+        return (inst.offset, idx);
+    }
+    if op == Op::RERAISE
+        && let Some((idx, inst)) = cp_insts
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, inst)| inst.op == Opcode::RERAISE && inst.pos[0].is_none())
+    {
+        return (inst.offset, idx);
+    }
+    (prev_mapped, last_cp_idx)
+}
+
+fn map_instruction(
+    op: Op,
+    loc: Location,
+    pc: usize,
+    x2_len: usize,
+    cp_insts: &[CpInst],
+    prev_mapped: u32,
+    last_cp_idx: usize,
+) -> (u32, usize) {
+    let cp_len = cp_insts.len();
+    let best = cp_insts
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, inst)| {
+            let loc_s = location_score(loc, inst.pos);
+            if loc_s == 0 {
+                return None;
+            }
+            let op_s = opcode_affinity(op, inst.op, inst.arg);
+            let monotonic = u8::from(idx >= last_cp_idx);
+            let dist = proportional_distance(pc, x2_len, idx, cp_len);
+            Some((idx, inst.offset, loc_s, op_s, monotonic, dist))
+        })
+        .max_by_key(|&(_, _, loc_s, op_s, monotonic, dist)| {
+            (loc_s, op_s, monotonic, Reverse(dist))
+        });
+    match best {
+        Some((idx, offset, _, _, _, _)) => (offset, idx),
+        None => (prev_mapped, last_cp_idx),
+    }
+}
+
+fn opcode_affinity(x2_op: Op, cp_op: Opcode, cp_arg: u32) -> u8 {
+    let matched = match x2_op {
+        Op::CALL | Op::CALL_KW | Op::CALL_METHOD | Op::CALL_EX => {
+            matches!(cp_op, Opcode::CALL | Opcode::CALL_KW | Opcode::CALL_FUNCTION_EX)
+        }
+        Op::YIELD => cp_op == Opcode::YIELD_VALUE,
+        Op::SEND => matches!(cp_op, Opcode::SEND | Opcode::YIELD_VALUE),
+        Op::RESUME => cp_op == Opcode::RESUME && cp_arg != 0,
+        Op::ENTER | Op::MAKE_CELL => cp_op == Opcode::RESUME && cp_arg == 0,
+        Op::RETURN | Op::RETURN_NONE => cp_op == Opcode::RETURN_VALUE,
+        Op::RAISE => cp_op == Opcode::RAISE_VARARGS,
+        Op::RERAISE => cp_op == Opcode::RERAISE,
+        Op::ITER_NEXT => cp_op == Opcode::FOR_ITER,
+        Op::BR_TRUE | Op::BR_FALSE | Op::BR_CMP_VV | Op::BR_CMP_VK => matches!(
+            cp_op,
+            Opcode::POP_JUMP_IF_FALSE
+                | Opcode::POP_JUMP_IF_TRUE
+                | Opcode::POP_JUMP_IF_NONE
+                | Opcode::POP_JUMP_IF_NOT_NONE
+        ),
+        Op::JMP => matches!(
+            cp_op,
+            Opcode::JUMP_FORWARD | Opcode::JUMP_BACKWARD | Opcode::JUMP_BACKWARD_NO_INTERRUPT
+        ),
+        Op::LOAD_ATTR | Op::LOAD_METHOD | Op::LOAD_SUPER_ATTR | Op::LOAD_SUPER_METHOD => {
+            matches!(cp_op, Opcode::LOAD_ATTR | Opcode::LOAD_SUPER_ATTR)
+        }
+        Op::STORE_ATTR => cp_op == Opcode::STORE_ATTR,
+        Op::DELETE_ATTR => cp_op == Opcode::DELETE_ATTR,
+        Op::GET_ITEM | Op::GET_ITEM_K => {
+            matches!(cp_op, Opcode::BINARY_OP | Opcode::BINARY_SLICE)
+        }
+        Op::SET_ITEM | Op::SET_ITEM_K => {
+            matches!(cp_op, Opcode::STORE_SUBSCR | Opcode::STORE_SLICE)
+        }
+        Op::DEL_ITEM => cp_op == Opcode::DELETE_SUBSCR,
+        Op::ADDVV
+        | Op::SUBVV
+        | Op::MULVV
+        | Op::MATMULVV
+        | Op::TRUEDIVVV
+        | Op::FLOORDIVVV
+        | Op::MODVV
+        | Op::POWVV
+        | Op::LSHIFTVV
+        | Op::RSHIFTVV
+        | Op::ANDVV
+        | Op::XORVV
+        | Op::ORVV
+        | Op::ADDVK
+        | Op::SUBVK
+        | Op::MULVK
+        | Op::MATMULVK
+        | Op::TRUEDIVVK
+        | Op::FLOORDIVVK
+        | Op::MODVK
+        | Op::POWVK
+        | Op::LSHIFTVK
+        | Op::RSHIFTVK
+        | Op::ANDVK
+        | Op::XORVK
+        | Op::ORVK
+        | Op::ADDKV
+        | Op::SUBKV
+        | Op::MULKV
+        | Op::MATMULKV
+        | Op::TRUEDIVKV
+        | Op::FLOORDIVKV
+        | Op::MODKV
+        | Op::POWKV
+        | Op::LSHIFTKV
+        | Op::RSHIFTKV
+        | Op::ANDKV
+        | Op::XORKV
+        | Op::ORKV
+        | Op::IADDVV
+        | Op::ISUBVV
+        | Op::IMULVV
+        | Op::IMATMULVV
+        | Op::ITRUEDIVVV
+        | Op::IFLOORDIVVV
+        | Op::IMODVV
+        | Op::IPOWVV
+        | Op::ILSHIFTVV
+        | Op::IRSHIFTVV
+        | Op::IANDVV
+        | Op::IXORVV
+        | Op::IORVV
+        | Op::IADDVK
+        | Op::ISUBVK
+        | Op::IMULVK
+        | Op::IMATMULVK
+        | Op::ITRUEDIVVK
+        | Op::IFLOORDIVVK
+        | Op::IMODVK
+        | Op::IPOWVK
+        | Op::ILSHIFTVK
+        | Op::IRSHIFTVK
+        | Op::IANDVK
+        | Op::IXORVK
+        | Op::IORVK => cp_op == Opcode::BINARY_OP,
+        Op::CMP_EQ | Op::CMP_NE | Op::CMP_LT | Op::CMP_LE | Op::CMP_GT | Op::CMP_GE | Op::CMP_K => {
+            cp_op == Opcode::COMPARE_OP
+        }
+        Op::CMP_IS | Op::CMP_IS_NOT => cp_op == Opcode::IS_OP,
+        Op::CMP_IN | Op::CMP_NOT_IN => cp_op == Opcode::CONTAINS_OP,
+        Op::NEG => cp_op == Opcode::UNARY_NEGATIVE,
+        Op::NOT => cp_op == Opcode::UNARY_NOT,
+        Op::INVERT => cp_op == Opcode::UNARY_INVERT,
+        Op::BOOL => cp_op == Opcode::TO_BOOL,
+        Op::GET_ITER => cp_op == Opcode::GET_ITER,
+        Op::GET_AITER => cp_op == Opcode::GET_AITER,
+        Op::AITER_NEXT => cp_op == Opcode::GET_ANEXT,
+        Op::GET_AWAITABLE => cp_op == Opcode::GET_AWAITABLE,
+        Op::EXC_MATCH => cp_op == Opcode::CHECK_EXC_MATCH,
+        Op::EXC_GROUP_SPLIT => cp_op == Opcode::CHECK_EG_MATCH,
+        Op::LOAD_GLOBAL => cp_op == Opcode::LOAD_GLOBAL,
+        Op::STORE_GLOBAL => cp_op == Opcode::STORE_GLOBAL,
+        Op::DELETE_GLOBAL => cp_op == Opcode::DELETE_GLOBAL,
+        Op::LOAD_NAME => cp_op == Opcode::LOAD_NAME,
+        Op::STORE_NAME => cp_op == Opcode::STORE_NAME,
+        Op::DELETE_NAME => cp_op == Opcode::DELETE_NAME,
+        Op::LOAD_LOCAL => matches!(
+            cp_op,
+            Opcode::LOAD_FAST
+                | Opcode::LOAD_FAST_BORROW
+                | Opcode::LOAD_FAST_CHECK
+                | Opcode::LOAD_FAST_LOAD_FAST
+                | Opcode::LOAD_FAST_BORROW_LOAD_FAST_BORROW
+                | Opcode::LOAD_FAST_AND_CLEAR
+        ),
+        Op::DELETE_LOCAL => cp_op == Opcode::DELETE_FAST,
+        Op::LOAD_CELL => cp_op == Opcode::LOAD_DEREF,
+        Op::STORE_CELL => cp_op == Opcode::STORE_DEREF,
+        Op::DELETE_CELL => cp_op == Opcode::DELETE_DEREF,
+        Op::LOAD_CONST
+        | Op::LOAD_SMALLINT
+        | Op::LOAD_NONE
+        | Op::LOAD_BOOL
+        | Op::LOAD_COMMON_CONST => matches!(
+            cp_op,
+            Opcode::LOAD_CONST | Opcode::LOAD_SMALL_INT | Opcode::LOAD_COMMON_CONSTANT
+        ),
+        Op::BUILD_LIST => cp_op == Opcode::BUILD_LIST,
+        Op::BUILD_TUPLE => cp_op == Opcode::BUILD_TUPLE,
+        Op::BUILD_SET => cp_op == Opcode::BUILD_SET,
+        Op::BUILD_DICT | Op::BUILD_DICT_SHAPE => cp_op == Opcode::BUILD_MAP,
+        Op::BUILD_STR => cp_op == Opcode::BUILD_STRING,
+        Op::BUILD_SLICE => cp_op == Opcode::BUILD_SLICE,
+        Op::UNPACK => cp_op == Opcode::UNPACK_SEQUENCE,
+        Op::UNPACK_EX => cp_op == Opcode::UNPACK_EX,
+        Op::IMPORT_NAME => cp_op == Opcode::IMPORT_NAME,
+        Op::IMPORT_FROM => cp_op == Opcode::IMPORT_FROM,
+        Op::MAKE_FUNCTION => cp_op == Opcode::MAKE_FUNCTION,
+        Op::MOVE => {
+            if matches!(
+                cp_op,
+                Opcode::STORE_FAST | Opcode::STORE_FAST_LOAD_FAST | Opcode::STORE_FAST_STORE_FAST
+            ) {
+                return 2;
+            }
+            false
+        }
+        _ => false,
+    };
+    if matched {
+        3
+    } else if matches!(
+        cp_op,
+        Opcode::NOT_TAKEN | Opcode::NOP | Opcode::CACHE | Opcode::RESUME | Opcode::EXTENDED_ARG
+    ) {
+        0
+    } else {
+        1
     }
 }

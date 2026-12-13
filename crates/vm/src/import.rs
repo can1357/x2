@@ -1155,6 +1155,9 @@ static FILE_FINDER_TYPE: TypeKey = TypeKey::new("FileFinder");
 static PRISTINE_PATH_HOOK: StateKey = StateKey::new("import.pristine_path_hook");
 /// The `sys.path_hooks[0]` installed at start-up: [`zip_path_hook`].
 static PRISTINE_ZIP_HOOK: StateKey = StateKey::new("import.pristine_zip_hook");
+/// `True` while [`zip_path_hook`] is importing `zipimport`, preventing re-entry when a zip
+/// archive sits on `sys.path` ahead of the standard library.
+static LOADING_ZIPIMPORT: StateKey = StateKey::new("import.loading_zipimport");
 static IMPORT_HOOKS_INSTALLED: StateKey = StateKey::new("import.hooks_installed");
 static NAMESPACE_EPOCH: StateKey = StateKey::new("import.namespace_epoch");
 
@@ -1319,9 +1322,24 @@ fn init_frozen_bootstrap_external(vm: &mut VmThread) -> PyResult<Value> {
     .value(&vm.rt);
     set_attr(&mut vm.rt, module, "NamespaceLoader", loader)?;
     set_attr(&mut vm.rt, module, "_NamespaceLoader", loader)?;
-    // Likewise one class per file loader: `importlib.machinery.SourceFileLoader` is the class
-    // of every source module's loader, with CPython's MRO.
+    // One `NamespacePath`, as in CPython: every namespace package's `__path__` is this class.
+    let ns_path = register_metadata_type(
+        vm,
+        &NAMESPACE_PATH_TYPE,
+        "NamespacePath",
+        "_frozen_importlib_external",
+        NAMESPACE_PATH_METHODS,
+    )?
+    .value(&vm.rt);
+    set_attr(&mut vm.rt, module, "NamespacePath", ns_path)?;
+    set_attr(&mut vm.rt, module, "_NamespacePath", ns_path)?;
+    // Likewise one class per finder and file loader: `importlib.machinery.PathFinder` is
+    // the class in `sys.meta_path`, `importlib.machinery.FileFinder` is the class in
+    // `sys.path_importer_cache`, and `importlib.machinery.SourceFileLoader` is the class of
+    // every source module's loader, with CPython's MRO.
     for (key, name) in [
+        (&PATH_FINDER_TYPE, "PathFinder"),
+        (&FILE_FINDER_TYPE, "FileFinder"),
         (&SOURCE_LOADER_TYPE, "SourceFileLoader"),
         (&SOURCELESS_LOADER_TYPE, "SourcelessFileLoader"),
         (&EXTENSION_LOADER_TYPE, "ExtensionFileLoader"),
@@ -1427,7 +1445,15 @@ fn native_meta_finders(vm: &mut VmThread) -> PyResult<bool> {
     };
     Ok(
         native_in_place(&mut vm.rt, builtin, BUILTIN_IMPORTER_METHODS, "find_spec")?
-            && native_in_place(&mut vm.rt, path_finder, PATH_FINDER_METHODS, "find_spec")?,
+            && native_in_place(&mut vm.rt, path_finder, PATH_FINDER_METHODS, "find_spec")?
+            && native_in_place(&mut vm.rt, path_finder, PATH_FINDER_METHODS, "_get_spec")?
+            && native_in_place(
+                &mut vm.rt,
+                path_finder,
+                PATH_FINDER_METHODS,
+                "_path_importer_cache",
+            )?
+            && native_in_place(&mut vm.rt, path_finder, PATH_FINDER_METHODS, "_path_hooks")?,
     )
 }
 
@@ -1765,6 +1791,7 @@ fn path_importer(vm: &mut VmThread, entry: Value) -> PyResult<Value> {
     let hooks = get_attr(&mut vm.rt, sys, "path_hooks")?;
     let default_hook = vm.state(&PRISTINE_PATH_HOOK);
     let zip_hook = vm.state(&PRISTINE_ZIP_HOOK);
+    let loading_zipimport = vm.state(&LOADING_ZIPIMPORT) == Value::TRUE;
     let finder = if let Some(hooks) = Gc::<list::List>::exact(hooks)
         && list::len(hooks) == 2
         && list::item_at(hooks, 0) == Some(zip_hook)
@@ -1777,6 +1804,10 @@ fn path_importer(vm: &mut VmThread, entry: Value) -> PyResult<Value> {
             // What the zip hook's `ImportError` would leave, without making one: every
             // script's start asks this of its own path.
             Value::NONE
+        } else if loading_zipimport {
+            // Do not recurse into importing `zipimport`, and do not cache `None` for this
+            // archive while `zipimport` itself is being located.
+            return Ok(Value::NONE);
         } else {
             match zip_path_hook(&mut vm.rt, Value::NONE, key) {
                 Ok(finder) => finder,
@@ -1787,6 +1818,9 @@ fn path_importer(vm: &mut VmThread, entry: Value) -> PyResult<Value> {
     } else {
         search_path_hooks(vm, hooks, key)?
     };
+    if finder.is_none() && loading_zipimport {
+        return Ok(Value::NONE);
+    }
     let cache = get_attr(&mut vm.rt, sys, "path_importer_cache")?;
     container::setitem(&mut vm.rt, cache, key, finder)?;
     Ok(finder)
@@ -1914,7 +1948,23 @@ static PATH_FINDER_METHODS: &[MethodDef] = &[
     MethodDef::class_method("discover", NativeFn::Keywords(path_finder_discover)),
 ];
 
-fn path_finder_find(rt: &mut Rt, _this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
+/// True when `class` is the native `PathFinder` and every listed method is still the native one.
+fn native_path_finder(vm: &mut VmThread, class: Value, methods: &[&'static str]) -> PyResult<bool> {
+    let Some(ty) = vm.registered_type(&PATH_FINDER_TYPE) else {
+        return Ok(false);
+    };
+    if class != ty.value(&vm.rt) {
+        return Ok(false);
+    }
+    for &name in methods {
+        if !native_in_place(&mut vm.rt, ty, PATH_FINDER_METHODS, name)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn path_finder_find(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
     let [name, path, target] = finder_args(
         rt,
         args,
@@ -1923,9 +1973,35 @@ fn path_finder_find(rt: &mut Rt, _this: Value, args: &[Value], kw: Value) -> PyR
         "PathFinder.find_spec",
     )?;
     // SAFETY: finder methods receive their interpreter's runtime.
-    path_find_spec(unsafe { VmThread::from_rt(rt) }, name, path, target)
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if native_path_finder(
+        vm,
+        this,
+        &["_get_spec", "_path_importer_cache", "_path_hooks"],
+    )? {
+        return path_find_spec(vm, name, path, target);
+    }
+    let path = if path.is_none() { sys_paths(vm)? } else { path };
+    let get_spec = get_attr(&mut vm.rt, this, "_get_spec")?;
+    let spec = object_call::call(&mut vm.rt, get_spec, &[name, path, target], Value::NONE)?;
+    if spec.is_none() {
+        return Ok(Value::NONE);
+    }
+    let loader = get_attr(&mut vm.rt, spec, "loader")?;
+    if !loader.is_none() {
+        return Ok(spec);
+    }
+    let locations = get_attr(&mut vm.rt, spec, "submodule_search_locations")?;
+    if !number::truthy(&mut vm.rt, locations)? {
+        return Ok(Value::NONE);
+    }
+    set_attr(&mut vm.rt, spec, "origin", Value::NONE)?;
+    let callback = get_attr(&mut vm.rt, this, "_get_spec")?;
+    let locations = new_namespace_path_with(vm, name, locations, callback)?;
+    set_attr(&mut vm.rt, spec, "submodule_search_locations", locations)?;
+    Ok(spec)
 }
-fn path_finder_get(rt: &mut Rt, _this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
+fn path_finder_get(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
     let [name, path, target] = finder_args(
         rt,
         args,
@@ -1934,11 +2010,82 @@ fn path_finder_get(rt: &mut Rt, _this: Value, args: &[Value], kw: Value) -> PyRe
         "PathFinder._get_spec",
     )?;
     // SAFETY: finder methods receive their interpreter's runtime.
-    path_get_spec(unsafe { VmThread::from_rt(rt) }, name, path, target)
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if native_path_finder(vm, this, &["_path_importer_cache", "_path_hooks"])? {
+        return path_get_spec(vm, name, path, target);
+    }
+    let portions_val = list::from_slice(&mut vm.rt, &[])?;
+    let portions = Gc::<list::List>::downcast(portions_val).expect("list");
+    let iterator = container::iter(&mut vm.rt, path)?;
+    while let Some(entry) = container::next(&mut vm.rt, iterator)? {
+        if Gc::<Str>::downcast(entry).is_none() {
+            continue;
+        }
+        let importer = get_attr(&mut vm.rt, this, "_path_importer_cache")?;
+        let finder = object_call::call(&mut vm.rt, importer, &[entry], Value::NONE)?;
+        if finder.is_none() {
+            continue;
+        }
+        let find = get_attr(&mut vm.rt, finder, "find_spec")?;
+        let spec = object_call::call(&mut vm.rt, find, &[name, target], Value::NONE)?;
+        if spec.is_none() {
+            continue;
+        }
+        let loader = get_attr(&mut vm.rt, spec, "loader")?;
+        if !loader.is_none() {
+            return Ok(spec);
+        }
+        let locations = get_attr(&mut vm.rt, spec, "submodule_search_locations")?;
+        if locations.is_none() {
+            return Err(vm.rt.raise(Exc::ImportError, "spec missing loader"));
+        }
+        let locations = container::iter(&mut vm.rt, locations)?;
+        while let Some(location) = container::next(&mut vm.rt, locations)? {
+            list::append(&mut vm.rt, portions, location)?;
+        }
+    }
+    let spec = new_spec(vm, name, Value::NONE, Value::NONE, portions_val)?;
+    clear_initializing(&mut vm.rt, spec)?;
+    Ok(spec)
 }
-fn path_finder_importer(rt: &mut Rt, _this: Value, path: Value) -> PyResult<Value> {
+fn path_finder_importer(rt: &mut Rt, this: Value, path: Value) -> PyResult<Value> {
     // SAFETY: finder methods receive their interpreter's runtime.
-    path_importer(unsafe { VmThread::from_rt(rt) }, path)
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if native_path_finder(vm, this, &["_path_hooks"])? {
+        return path_importer(vm, path);
+    }
+    let sys = sys_object(vm)?.ok_or_else(|| vm.rt.raise(Exc::RuntimeError, "lost sys module"))?;
+    let key = if Gc::<Str>::downcast(path).is_some_and(|entry| string::len(entry) == 0) {
+        let directory = match std::env::current_dir() {
+            Ok(directory) => directory,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Ok(Value::NONE);
+            }
+            Err(error) => return Err(os_error(&mut vm.rt, error, Path::new(""))),
+        };
+        string::from_str(&mut vm.rt, &directory.to_string_lossy())?
+    } else {
+        path
+    };
+    let cache = get_attr(&mut vm.rt, sys, "path_importer_cache")?;
+    match container::getitem(&mut vm.rt, cache, key) {
+        Ok(finder) => return Ok(finder),
+        Err(_) if vm.rt.catch(Exc::KeyError) => {}
+        Err(raised) => return Err(raised),
+    }
+    let hooks = get_attr(&mut vm.rt, this, "_path_hooks")?;
+    let finder = object_call::call(&mut vm.rt, hooks, &[key], Value::NONE)?;
+    if finder.is_none() && vm.state(&LOADING_ZIPIMPORT) == Value::TRUE {
+        return Ok(Value::NONE);
+    }
+    let cache = get_attr(&mut vm.rt, sys, "path_importer_cache")?;
+    container::setitem(&mut vm.rt, cache, key, finder)?;
+    Ok(finder)
 }
 fn path_finder_hook(rt: &mut Rt, _this: Value, path: Value) -> PyResult<Value> {
     // SAFETY: finder methods receive their interpreter's runtime.
@@ -2042,6 +2189,7 @@ static FILE_FINDER_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(metadata_new)),
     MethodDef::getset("__dict__", attrs::dict_get, attrs::dict_set),
     MethodDef::method("__init__", NativeFn::Keywords(file_finder_constructor)),
+    MethodDef::method("_get_spec", NativeFn::Keywords(file_finder_get_spec)),
     MethodDef::method("find_spec", NativeFn::Keywords(file_finder_find)),
     MethodDef::method("discover", NativeFn::Keywords(file_finder_discover)),
     MethodDef::method(
@@ -2098,7 +2246,16 @@ fn zip_path_hook(rt: &mut Rt, _capture: Value, path: Value) -> PyResult<Value> {
     }
     // SAFETY: path hooks run in the interpreter whose runtime they receive.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let module = find_and_load(vm, "zipimport")?;
+    if vm.state(&LOADING_ZIPIMPORT) == Value::TRUE {
+        let _ = vm.rt.raise(Exc::ImportError, "not a Zip file");
+        let exception = vm.rt.take_exception();
+        set_attr(&mut vm.rt, exception, "path", path)?;
+        return Err(vm.rt.raise_value(exception));
+    }
+    vm.set_state(&LOADING_ZIPIMPORT, Value::TRUE);
+    let loaded = find_and_load(vm, "zipimport");
+    vm.set_state(&LOADING_ZIPIMPORT, Value::FALSE);
+    let module = loaded?;
     let class = get_attr(&mut vm.rt, module, "zipimporter")?;
     object_call::call(&mut vm.rt, class, &[path], Value::NONE)
 }
@@ -2155,7 +2312,12 @@ fn file_finder_path_hook(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<
 }
 fn file_path_hook(rt: &mut Rt, capture: Value, path: Value) -> PyResult<Value> {
     let path_text = text(path).ok_or_else(|| rt.raise(Exc::TypeError, "path must be a string"))?;
-    if !Path::new(&path_text).is_dir() {
+    let is_dir = if path_text.is_empty() {
+        std::env::current_dir().is_ok_and(|dir| dir.is_dir())
+    } else {
+        Path::new(&path_text).is_dir()
+    };
+    if !is_dir {
         let _ = rt.raise(Exc::ImportError, "only directories are supported");
         let exception = rt.take_exception();
         set_attr(rt, exception, "path", path)?;
@@ -2208,7 +2370,8 @@ fn finder_absolute_path(rt: &mut Rt, path: Value) -> PyResult<Value> {
         let absolute = if path_text == "." {
             current
         } else {
-            current.join(path_text)
+            let trimmed = path_text.strip_prefix("./").unwrap_or(&path_text);
+            current.join(trimmed)
         };
         return string::from_str(rt, &absolute.to_string_lossy());
     }
@@ -2284,11 +2447,92 @@ fn file_finder_find(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyRe
     // SAFETY: finder methods receive their interpreter's runtime.
     file_find_spec(unsafe { VmThread::from_rt(rt) }, this, name, target)
 }
+fn file_finder_get_spec(rt: &mut Rt, _this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
+    const NAMES: [&str; 5] = ["loader_class", "fullname", "path", "smsl", "target"];
+    let keys = Gc::<tuple::Tuple>::downcast(kw);
+    let nkw = keys.map_or(0, tuple::len);
+    let npos = args.len() - nkw;
+    if npos > NAMES.len() {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!(
+                "FileFinder._get_spec() takes 6 positional arguments but {} were given",
+                npos + 1
+            ),
+        ));
+    }
+    let mut values = [Value::NONE; 5];
+    values[..npos].copy_from_slice(&args[..npos]);
+    let mut assigned = [false; 5];
+    assigned[..npos].fill(true);
+    if let Some(keys) = keys {
+        for index in 0..nkw {
+            let name = text(tuple::item(keys, index)).unwrap_or_default();
+            let Some(slot) = NAMES.iter().position(|candidate| *candidate == name) else {
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format_args!("FileFinder._get_spec() got an unexpected keyword argument '{name}'"),
+                ));
+            };
+            if assigned[slot] {
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format_args!("FileFinder._get_spec() got multiple values for argument '{name}'"),
+                ));
+            }
+            values[slot] = args[npos + index];
+            assigned[slot] = true;
+        }
+    }
+    for (index, &name) in NAMES.iter().enumerate() {
+        if !assigned[index] {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!("FileFinder._get_spec() missing required positional argument: '{name}'"),
+            ));
+        }
+    }
+    let [loader_class, fullname, path, smsl, _target] = values;
+    let Some(path_text) = text(path) else {
+        return Err(rt.raise(Exc::TypeError, "path must be a string"));
+    };
+    // SAFETY: finder methods receive their interpreter's runtime.
+    file_spec(unsafe { VmThread::from_rt(rt) }, fullname, loader_class, &path_text, smsl)
+}
+
+fn file_spec_for(
+    vm: &mut VmThread,
+    finder: Value,
+    fullname: Value,
+    class: Value,
+    path: &str,
+    locations: Value,
+    target: Value,
+) -> PyResult<Value> {
+    if unshadowed_native(
+        vm,
+        finder,
+        &FILE_FINDER_TYPE,
+        FILE_FINDER_METHODS,
+        &["_get_spec"],
+    )? {
+        return file_spec(vm, fullname, class, path, locations);
+    }
+    let file = string::from_str(&mut vm.rt, path)?;
+    let get_spec = get_attr(&mut vm.rt, finder, "_get_spec")?;
+    object_call::call(
+        &mut vm.rt,
+        get_spec,
+        &[class, fullname, file, locations, target],
+        Value::NONE,
+    )
+}
+
 fn file_find_spec(
     vm: &mut VmThread,
     finder: Value,
     fullname: Value,
-    _target: Value,
+    target: Value,
 ) -> PyResult<Value> {
     let Some(name) = Gc::<Str>::downcast(fullname) else {
         return Err(vm.rt.raise(Exc::TypeError, "module name must be a string"));
@@ -2340,7 +2584,7 @@ fn file_find_spec(
             if Path::new(&candidate).is_file() {
                 let location = string::from_str(&mut vm.rt, &candidate[..base])?;
                 let locations = list::from_slice(&mut vm.rt, &[location])?;
-                return file_spec(vm, fullname, class, &candidate, locations);
+                return file_spec_for(vm, finder, fullname, class, &candidate, locations, target);
             }
         }
         candidate.truncate(base);
@@ -2360,7 +2604,7 @@ fn file_find_spec(
         candidate.truncate(root);
         let _ = write!(candidate, "{}{}", *tail, *suffix);
         if Path::new(&candidate).is_file() {
-            return file_spec(vm, fullname, class, &candidate, Value::NONE);
+            return file_spec_for(vm, finder, fullname, class, &candidate, Value::NONE, target);
         }
     }
     let Some(location) = namespace else {
@@ -4052,12 +4296,13 @@ fn register_metadata_type(
     }
     if std::ptr::eq(key, &NAMESPACE_PATH_TYPE) {
         let namespace = Gc::<Dict>::downcast(ty.dict.get()).expect("type namespace");
-        set_dict(
-            &mut vm.rt,
-            namespace,
-            "_epoch",
-            Value::int(0).expect("zero"),
-        )?;
+        let epoch = vm.state(&NAMESPACE_EPOCH);
+        let epoch = if epoch.is_int() {
+            epoch
+        } else {
+            Value::int(0).expect("zero")
+        };
+        set_dict(&mut vm.rt, namespace, "_epoch", epoch)?;
     }
     Ok(ty)
 }
@@ -4528,6 +4773,20 @@ fn new_spec(
 }
 
 fn new_namespace_path(vm: &mut VmThread, name: Value, path: Value) -> PyResult<Value> {
+    let finder = vm
+        .registered_type(&PATH_FINDER_TYPE)
+        .expect("installed path finder")
+        .value(&vm.rt);
+    let callback = get_attr(&mut vm.rt, finder, "_get_spec")?;
+    new_namespace_path_with(vm, name, path, callback)
+}
+
+fn new_namespace_path_with(
+    vm: &mut VmThread,
+    name: Value,
+    path: Value,
+    callback: Value,
+) -> PyResult<Value> {
     let ty = register_metadata_type(
         vm,
         &NAMESPACE_PATH_TYPE,
@@ -4536,11 +4795,6 @@ fn new_namespace_path(vm: &mut VmThread, name: Value, path: Value) -> PyResult<V
         NAMESPACE_PATH_METHODS,
     )?;
     let value = instance::new(&mut vm.rt, ty)?;
-    let finder = vm
-        .registered_type(&PATH_FINDER_TYPE)
-        .expect("installed path finder")
-        .value(&vm.rt);
-    let callback = get_attr(&mut vm.rt, finder, "_get_spec")?;
     initialize_namespace_path(vm, value, name, path, callback)?;
     Ok(value)
 }

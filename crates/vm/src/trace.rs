@@ -1112,7 +1112,7 @@ fn transfer_events_at(
     }
     let fell_through = offset == prev + decoded.len;
     let base = vm.local.trace.frames[index].base;
-    let destination = small_int(offset * 2);
+    let destination = small_int(code.lasti(offset));
     match decoded.op {
         // A generated `JMP` without a position stands for no jump in CPython's layout.
         Op::JMP if code.location(prev) == Location::NONE => Ok(()),
@@ -1128,10 +1128,23 @@ fn transfer_events_at(
             stop_iteration(vm, index, prev, reg(base, decoded.a), true)
         }
         Op::ITER_NEXT => {
-            if !fell_through {
+            if code.twin_original().is_some() {
+                if let Some((cp_is_left, cp_dst)) = code.twin_branch_event(prev, !fell_through) {
+                    let event = if cp_is_left {
+                        Event::BranchLeft
+                    } else {
+                        Event::BranchRight
+                    };
+                    emit(vm, event, index, prev, &[small_int(cp_dst)])?;
+                }
+                if !fell_through {
+                    return Ok(());
+                }
+            } else if !fell_through {
                 return emit(vm, Event::BranchLeft, index, prev, &[destination]);
+            } else {
+                emit(vm, Event::BranchRight, index, prev, &[destination])?;
             }
-            emit(vm, Event::BranchRight, index, prev, &[destination])?;
             let generator = AnyGen::downcast(reg(base, decoded.b))
                 .is_some_and(|object| object.kind() == GenKind::Generator);
             // `StopIteration(value)` with the generator's return value; the legacy tracer
@@ -1144,6 +1157,17 @@ fn transfer_events_at(
             Ok(())
         }
         _ => {
+            if code.twin_original().is_some() {
+                let Some((cp_is_left, cp_dst)) = code.twin_branch_event(prev, fell_through) else {
+                    return Ok(());
+                };
+                let event = if cp_is_left {
+                    Event::BranchLeft
+                } else {
+                    Event::BranchRight
+                };
+                return emit(vm, event, index, prev, &[small_int(cp_dst)]);
+            }
             let event = if fell_through {
                 Event::BranchLeft
             } else {
@@ -1529,7 +1553,18 @@ fn deliver(
                     args[1] = extra[0];
                     2
                 } else {
-                    args[1] = small_int(offset * 2);
+                    let byte_offset = if code.twin_original().is_some() {
+                        match event {
+                            Event::PyStart => code.entry_lasti(),
+                            Event::PyResume => {
+                                code.suspended_lasti(frame_offset(vm, index, event, offset))
+                            }
+                            _ => code.lasti(offset),
+                        }
+                    } else {
+                        offset * 2
+                    };
+                    args[1] = small_int(byte_offset);
                     args[2..2 + extra.len()].copy_from_slice(extra);
                     2 + extra.len()
                 };

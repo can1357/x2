@@ -1144,7 +1144,20 @@ fn co_lines(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn co_branches(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let code = prepared_code(rt, this)?;
     if stand_in_field(code, 0).is_some() {
-        return empty_iterator(rt);
+        if code.twin_original().is_none() {
+            return empty_iterator(rt);
+        }
+        let branches = code.twin_branches();
+        return rooted(rt, branches.len(), |rt, slots| {
+            for (slot, &(source, left, right)) in slots.cells().iter().zip(&branches) {
+                let source = int::from_i64(rt, i64::from(source))?;
+                let left = int::from_i64(rt, i64::from(left))?;
+                let right = int::from_i64(rt, i64::from(right))?;
+                slot.set(tuple::from_slice(rt, &[source, left, right])?);
+            }
+            let branches = tuple::from_slice(rt, slots)?;
+            tuple::iter(rt, Gc::<Tuple>::exact(branches).expect("branches tuple"))
+        });
     }
     let branches = crate::trace::branches(&code);
     rooted(rt, branches.len(), |rt, slots| {

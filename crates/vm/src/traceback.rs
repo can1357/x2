@@ -1514,6 +1514,9 @@ fn tb_lasti(rt: &mut Rt, this: Value) -> PyResult<Value> {
     if explicit.is_int() {
         return Ok(explicit);
     }
+    if let Some((function, pc)) = code_and_pc(rt, this, TB_FUNCTION, TB_PC) {
+        return Ok(Value::int(i64::from(function.code().lasti(pc))).unwrap_or(Value::NONE));
+    }
     let pc = field(rt, this, TB_PC);
     Ok(if pc.is_int() {
         Value::int(pc.as_int() * 2).unwrap_or(Value::NONE)
@@ -1736,9 +1739,25 @@ fn f_lineno(rt: &mut Rt, this: Value) -> PyResult<Value> {
     reason = "uniform signature for descriptor getters and setters"
 )]
 fn f_lasti(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    if let Some(object) = generator_of(&vm.rt, this) {
+        let code = object.func().code();
+        match object.state() {
+            GenState::Created => {
+                return Ok(Value::int(i64::from(code.created_lasti())).unwrap_or(Value::NONE));
+            }
+            GenState::Suspended => {
+                let pc = object.yield_pc();
+                return Ok(
+                    Value::int(i64::from(code.suspended_lasti(pc))).unwrap_or(Value::NONE),
+                );
+            }
+            GenState::Running | GenState::Finished => {}
+        }
+    }
     Ok(
-        frame_position(vm_of(rt), this).map_or(Value::NONE, |(_, pc)| {
-            Value::int(i64::from(pc) * 2).unwrap_or(Value::NONE)
+        frame_position(vm, this).map_or(Value::NONE, |(function, pc)| {
+            Value::int(i64::from(function.code().lasti(pc))).unwrap_or(Value::NONE)
         }),
     )
 }
