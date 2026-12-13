@@ -159,6 +159,16 @@ pub(crate) enum LiveBlock {
     },
 }
 
+/// Cached last-rendered value for a `PatchSlot` so unchanged updates emit 0 host DOM ops.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SlotCache {
+    #[default]
+    Empty,
+    Text(String),
+    Bool(bool),
+    OptStr(Option<String>),
+}
+
 /// A live mounted instantiation of a [`CompiledTemplate`].
 #[derive(Debug)]
 pub(crate) struct Fragment {
@@ -169,9 +179,13 @@ pub(crate) struct Fragment {
     pub key_scope: Option<String>,
     pub nodes: Vec<HostNode>,
     pub slot_subs: Vec<SubscriberId>,
+    pub slot_cache: Vec<SlotCache>,
     pub block_subs: Vec<SubscriberId>,
     pub blocks: Vec<LiveBlock>,
-    pub locals_root: Option<usize>,
+    /// Local loop variable bindings `(name, root_slot)` visible inside this fragment (inherited + own).
+    pub locals: Vec<(String, usize)>,
+    /// Root slots allocated & owned by this fragment (freed on unmount).
+    pub owned_roots: Vec<usize>,
     pub handlers: Vec<HandlerId>,
 }
 
@@ -185,6 +199,7 @@ pub(crate) struct SuiInstance {
     pub dep_info: ScriptDepInfo,
     pub parent: HostNode,
     pub globals_root: usize,
+    pub last_pub_mask: i64,
     pub sheet_id: Option<SheetId>,
     pub root_fragment: Option<usize>,
     pub slot_template: Option<(CompiledTemplate, usize, ScriptLang)>,
@@ -237,6 +252,12 @@ pub struct SuiRuntime {
     pub(crate) memos: MemoStore,
     pub(crate) key_scopes: KeyScopePool<usize>,
     pub(crate) compiled_by_path: HashMap<String, CompiledSui>,
+    /// Recycled root slot indices inside `SUI_ROOTS_KEY`.
+    free_roots: Vec<usize>,
+    /// Compiled callable cache: `instance_id -> expr_src -> [(param_names, fn_root_slot)]`.
+    expr_fn_cache: HashMap<u32, HashMap<String, Vec<(Vec<String>, usize)>>>,
+    /// Cached static dependency variable names: `instance_id -> expr_src -> dep_vars`.
+    expr_dep_vars_cache: HashMap<u32, HashMap<String, Vec<String>>>,
     flush_count: u64,
 }
 
@@ -262,6 +283,9 @@ impl SuiRuntime {
             memos: MemoStore::new(),
             key_scopes: KeyScopePool::new(),
             compiled_by_path: HashMap::new(),
+            free_roots: Vec::new(),
+            expr_fn_cache: HashMap::new(),
+            expr_dep_vars_cache: HashMap::new(),
             flush_count: 0,
         }
     }
@@ -357,6 +381,34 @@ impl SuiRuntime {
             // SAFETY: `idx < list::len(roots)` verified just above; `set_item_unchecked` runs GC barrier.
             unsafe { list::set_item_unchecked(&vm.rt, roots, idx, value) };
         }
+    }
+
+    /// Allocates a GC-rooted slot, reusing recycled slots from `free_roots` when available.
+    pub(crate) fn alloc_root_slot(&mut self, vm: &mut VmThread, value: Value) -> usize {
+        if let Some(slot) = self.free_roots.pop() {
+            Self::set_root(vm, slot, value);
+            slot
+        } else {
+            Self::alloc_root(vm, value)
+        }
+    }
+
+    /// Clears GC-rooted slot `idx` to `None` and returns it to the free-list for reuse.
+    pub(crate) fn free_root_slot(&mut self, vm: &mut VmThread, idx: usize) {
+        Self::set_root(vm, idx, Value::NONE);
+        self.free_roots.push(idx);
+    }
+
+    /// Drops compiled expression callables and cached static dependency lists for `instance`.
+    pub(crate) fn clear_instance_caches(&mut self, vm: &mut VmThread, instance: InstanceId) {
+        if let Some(exprs) = self.expr_fn_cache.remove(&instance.0) {
+            for entries in exprs.into_values() {
+                for (_, root_slot) in entries {
+                    self.free_root_slot(vm, root_slot);
+                }
+            }
+        }
+        self.expr_dep_vars_cache.remove(&instance.0);
     }
 
     /// Parses, compiles, and mounts a `.sui` source string onto `host` under `parent`.
@@ -476,6 +528,7 @@ impl SuiRuntime {
                 dep_info,
                 parent,
                 globals_root,
+                last_pub_mask: -1,
                 sheet_id,
                 root_fragment: None,
                 slot_template: None,
@@ -484,7 +537,17 @@ impl SuiRuntime {
             },
         );
 
-        let root_frag = self.mount_fragment(vm, id, template, host, parent, None, None, None);
+        let root_frag = self.mount_fragment(
+            vm,
+            id,
+            template,
+            host,
+            parent,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
         if let Some(inst) = self.instances.get_mut(&id) {
             inst.root_fragment = Some(root_frag);
         }
@@ -497,18 +560,42 @@ impl SuiRuntime {
 
     /// Refreshes `__sui_mask__` on every mounted component's globals dict so the JIT fast-path
     /// `(__sui_mask__ & PRECOMPUTED_BIT) != 0` stays in sync with active `UiPubSub` topics.
-    pub(crate) fn sync_all_pub_masks(&self, vm: &mut VmThread) {
+    pub(crate) fn sync_all_pub_masks(&mut self, vm: &mut VmThread) {
         let Ok(mask_key) = intern::intern_static(&mut vm.rt, crate::reactive::PUB_MASK_NAME) else {
             return;
         };
         let bus = self.bus.borrow();
-        for (&inst_id, inst) in &self.instances {
+        for (&inst_id, inst) in &mut self.instances {
+            let mask = bus.active_mask_for(inst_id.0);
+            if mask == inst.last_pub_mask {
+                continue;
+            }
             let globals = Self::get_root(vm, inst.globals_root);
             if let Some(gdict) = Gc::<Dict>::exact(globals) {
-                let mask = bus.active_mask_for(inst_id.0);
                 let val = Value::int(mask).unwrap_or(Value::NONE);
                 let _ = dict::setitem(&mut vm.rt, gdict, mask_key, val);
+                inst.last_pub_mask = mask;
             }
+        }
+    }
+
+    /// Updates `__sui_mask__` for a single instance only if its active topic mask changed.
+    fn sync_pub_mask_for(&mut self, vm: &mut VmThread, inst_id: InstanceId) {
+        let mask = self.bus.borrow().active_mask_for(inst_id.0);
+        let Some(inst) = self.instances.get_mut(&inst_id) else {
+            return;
+        };
+        if mask == inst.last_pub_mask {
+            return;
+        }
+        let globals = Self::get_root(vm, inst.globals_root);
+        let Ok(mask_key) = intern::intern_static(&mut vm.rt, crate::reactive::PUB_MASK_NAME) else {
+            return;
+        };
+        if let Some(gdict) = Gc::<Dict>::exact(globals) {
+            let val = Value::int(mask).unwrap_or(Value::NONE);
+            let _ = dict::setitem(&mut vm.rt, gdict, mask_key, val);
+            inst.last_pub_mask = mask;
         }
     }
 
@@ -640,6 +727,8 @@ impl SuiRuntime {
         let mut bus = self.bus.borrow_mut();
         self.memos.remove_instance(&mut bus, id.0);
         drop(bus);
+        self.clear_instance_caches(vm, id);
+        self.free_root_slot(vm, inst.globals_root);
         self.sync_all_pub_masks(vm);
     }
 
@@ -757,10 +846,9 @@ impl SuiRuntime {
                 instance,
                 fragment,
                 expr,
-                lang,
+                ..
             } => {
-                let scope = self.eval_scope_for(vm, instance, fragment);
-                match eval_expression(vm, lang, &expr.source, scope) {
+                match self.eval_fragment_expr(vm, instance, fragment, &expr.source) {
                     Ok(val) => {
                         if is_callable(vm, val) {
                             let args: Vec<Value> = payload.into_iter().collect();
@@ -782,12 +870,12 @@ impl SuiRuntime {
             }
             HandlerKind::BindValue {
                 instance,
-                fragment,
+                fragment: _,
                 target,
                 lang,
             } => {
                 let new_val = payload.unwrap_or(Value::NONE);
-                let scope = self.eval_scope_for(vm, instance, fragment);
+                let scope = self.instance_globals(vm, instance).unwrap_or(Value::NONE);
                 if let Err(msg) = assign_bind_target(vm, lang, &target, new_val, scope) {
                     self.report_instance_error(instance, host, None, msg);
                 } else {
@@ -918,7 +1006,8 @@ impl SuiRuntime {
         host: &mut dyn UiHost,
         parent: HostNode,
         after_anchor: Option<HostNode>,
-        locals_root: Option<usize>,
+        locals: Vec<(String, usize)>,
+        owned_roots: Vec<usize>,
         inherited_key_scope: Option<String>,
     ) -> usize {
         let frag_id = self.fragments.len();
@@ -995,6 +1084,7 @@ impl SuiRuntime {
             })
             .collect();
 
+        let slot_cache = vec![SlotCache::Empty; template.slots.len()];
         self.fragments.push(Some(Fragment {
             instance,
             template: template.clone(),
@@ -1003,9 +1093,11 @@ impl SuiRuntime {
             key_scope: inherited_key_scope,
             nodes: nodes.clone(),
             slot_subs,
+            slot_cache,
             block_subs,
             blocks: Vec::new(),
-            locals_root,
+            locals,
+            owned_roots,
             handlers: Vec::new(),
         }));
 
@@ -1064,13 +1156,13 @@ impl SuiRuntime {
                     bound_handlers.push(hid);
                 }
                 DirectiveKind::Ref { target } => {
-                    let scope = self.eval_scope_for(vm, instance, frag_id);
+                    let scope = self.instance_globals(vm, instance).unwrap_or(Value::NONE);
                     let handle_val = Value::int(target_node.0 as i64).unwrap_or(Value::NONE);
                     let _ = assign_bind_target(vm, lang, target, handle_val, scope);
                 }
                 DirectiveKind::Flip(expr) => {
-                    let scope = self.eval_scope_for(vm, instance, frag_id);
-                    let duration_ms = eval_expression(vm, lang, &expr.source, scope)
+                    let duration_ms = self
+                        .eval_fragment_expr(vm, instance, frag_id, &expr.source)
                         .ok()
                         .and_then(|v| extract_dict_number(vm, v, "ms"))
                         .unwrap_or(200.0);
@@ -1083,8 +1175,7 @@ impl SuiRuntime {
                     );
                 }
                 DirectiveKind::Glide(expr) => {
-                    let scope = self.eval_scope_for(vm, instance, frag_id);
-                    if let Ok(val) = eval_expression(vm, lang, &expr.source, scope) {
+                    if let Ok(val) = self.eval_fragment_expr(vm, instance, frag_id, &expr.source) {
                         let key = value_to_plain_string(vm, val);
                         host.set_glide(target_node, Some(&key));
                     }
@@ -1095,8 +1186,7 @@ impl SuiRuntime {
                     is_expr,
                 } => {
                     let kind = if *is_expr {
-                        let scope = self.eval_scope_for(vm, instance, frag_id);
-                        eval_expression(vm, lang, value, scope)
+                        self.eval_fragment_expr(vm, instance, frag_id, value)
                             .map(|v| value_to_plain_string(vm, v))
                             .unwrap_or_else(|_| "fade".to_owned())
                     } else {
@@ -1114,40 +1204,28 @@ impl SuiRuntime {
                 DirectiveKind::Drag(opt_expr) => {
                     let data = opt_expr
                         .as_ref()
-                        .and_then(|e| {
-                            let scope = self.eval_scope_for(vm, instance, frag_id);
-                            eval_expression(vm, lang, &e.source, scope).ok()
-                        })
+                        .and_then(|e| self.eval_fragment_expr(vm, instance, frag_id, &e.source).ok())
                         .map_or(HostValue::Null, |v| value_to_host_value(vm, v));
                     host.set_drag(target_node, Some(DragSpec { data }));
                 }
                 DirectiveKind::Drop(opt_expr) => {
                     let options = opt_expr
                         .as_ref()
-                        .and_then(|e| {
-                            let scope = self.eval_scope_for(vm, instance, frag_id);
-                            eval_expression(vm, lang, &e.source, scope).ok()
-                        })
+                        .and_then(|e| self.eval_fragment_expr(vm, instance, frag_id, &e.source).ok())
                         .map_or(HostValue::Null, |v| value_to_host_value(vm, v));
                     host.set_drop(target_node, Some(DropSpec { options }));
                 }
                 DirectiveKind::Swipe(opt_expr) => {
                     let options = opt_expr
                         .as_ref()
-                        .and_then(|e| {
-                            let scope = self.eval_scope_for(vm, instance, frag_id);
-                            eval_expression(vm, lang, &e.source, scope).ok()
-                        })
+                        .and_then(|e| self.eval_fragment_expr(vm, instance, frag_id, &e.source).ok())
                         .map_or(HostValue::Null, |v| value_to_host_value(vm, v));
                     host.set_swipe(target_node, Some(SwipeSpec { options }));
                 }
                 DirectiveKind::Follow(opt_expr) => {
                     let on = opt_expr
                         .as_ref()
-                        .and_then(|e| {
-                            let scope = self.eval_scope_for(vm, instance, frag_id);
-                            eval_expression(vm, lang, &e.source, scope).ok()
-                        })
+                        .and_then(|e| self.eval_fragment_expr(vm, instance, frag_id, &e.source).ok())
                         .map_or(true, |v| is_truthy(vm, v));
                     host.set_follow(target_node, on);
                 }
@@ -1257,6 +1335,9 @@ impl SuiRuntime {
             if let NodeRef::Blueprint(nid) = *root_ref {
                 host.remove(frag.nodes[nid as usize]);
             }
+        }
+        for root_slot in frag.owned_roots {
+            self.free_root_slot(vm, root_slot);
         }
     }
 
@@ -1368,44 +1449,168 @@ impl SuiRuntime {
         }
     }
 
-    fn eval_scope_for(&self, vm: &mut VmThread, instance: InstanceId, frag_id: usize) -> Value {
+    /// Returns (or compiles & caches) a GC-rooted callable `Function` for `(instance, expr_src, param_names)`
+    /// bound to the component's live `globals` dict.
+    fn get_or_compile_expr_fn(
+        &mut self,
+        vm: &mut VmThread,
+        instance: InstanceId,
+        expr_src: &str,
+        param_names: &[&str],
+    ) -> Result<Value, String> {
+        if let Some(entries) = self
+            .expr_fn_cache
+            .get(&instance.0)
+            .and_then(|m| m.get(expr_src))
+            && let Some((_, root_slot)) = entries
+                .iter()
+                .find(|(p, _)| p.len() == param_names.len() && p.iter().zip(param_names).all(|(a, b)| a == b))
+        {
+            return Ok(Self::get_root(vm, *root_slot));
+        }
+
+        let (lang, globals) = self
+            .instances
+            .get(&instance)
+            .map_or((ScriptLang::Python, Value::NONE), |i| {
+                (i.lang, Self::get_root(vm, i.globals_root))
+            });
+
+        let params_joined = param_names.join(", ");
+        let wrapped = match lang {
+            ScriptLang::Python => {
+                if param_names.is_empty() {
+                    format!("lambda: (\n{expr_src}\n)")
+                } else {
+                    format!("lambda {params_joined}: (\n{expr_src}\n)")
+                }
+            }
+            ScriptLang::TypeScript => {
+                format!("(function({params_joined}) {{ return ({expr_src}); }})")
+            }
+        };
+
+        let func_val = eval_expression(vm, lang, &wrapped, globals)?;
+        let root_slot = self.alloc_root_slot(vm, func_val);
+        let owned_params: Vec<String> = param_names.iter().map(|s| (*s).to_owned()).collect();
+        self.expr_fn_cache
+            .entry(instance.0)
+            .or_default()
+            .entry(expr_src.to_owned())
+            .or_default()
+            .push((owned_params, root_slot));
+        Ok(func_val)
+    }
+
+    /// Evaluates `expr_src` against the component's live globals and the given `(name, value)` locals
+    /// using the compiled expression callable cache (0 parses/compiles/dict clones on cache hit).
+    fn eval_expr_with_locals(
+        &mut self,
+        vm: &mut VmThread,
+        instance: InstanceId,
+        expr_src: &str,
+        param_names: &[&str],
+        param_vals: &[Value],
+    ) -> Result<Value, String> {
+        match self.get_or_compile_expr_fn(vm, instance, expr_src, param_names) {
+            Ok(func_val) => invoke_callable(vm, func_val, param_vals),
+            Err(compile_err) => {
+                // Fallback for expressions that cannot be wrapped in a lambda (if any).
+                let (lang, globals) = self
+                    .instances
+                    .get(&instance)
+                    .map_or((ScriptLang::Python, Value::NONE), |i| {
+                        (i.lang, Self::get_root(vm, i.globals_root))
+                    });
+                if param_names.is_empty() {
+                    eval_expression(vm, lang, expr_src, globals).map_err(|_| compile_err)
+                } else {
+                    Err(compile_err)
+                }
+            }
+        }
+    }
+
+    /// Evaluates `expr_src` in the context of fragment `frag_id` (inheriting any `#each` loop locals).
+    fn eval_fragment_expr(
+        &mut self,
+        vm: &mut VmThread,
+        instance: InstanceId,
+        frag_id: usize,
+        expr_src: &str,
+    ) -> Result<Value, String> {
+        let local_slots: Vec<(String, usize)> = self
+            .fragments
+            .get(frag_id)
+            .and_then(Option::as_ref)
+            .map(|f| f.locals.clone())
+            .unwrap_or_default();
+        if local_slots.is_empty() {
+            return self.eval_expr_with_locals(vm, instance, expr_src, &[], &[]);
+        }
+        let param_names: Vec<&str> = local_slots.iter().map(|(n, _)| n.as_str()).collect();
+        let param_vals: Vec<Value> = local_slots
+            .iter()
+            .map(|(_, slot)| Self::get_root(vm, *slot))
+            .collect();
+        self.eval_expr_with_locals(vm, instance, expr_src, &param_names, &param_vals)
+    }
+
+    /// Computes Svelte-style pub/sub topics for `expr_src`:
+    /// - Static root variables in component globals -> `Topic::Var(instance, name)` + `Topic::Obj(addr)` if heap
+    /// - Loop-local variables in `frag.locals` -> `Topic::Obj(addr)` if heap (so `row["label"] = ...`
+    ///   surgically notifies only that row's slots!)
+    fn topics_for_expr(
+        &mut self,
+        vm: &mut VmThread,
+        instance: InstanceId,
+        frag_id: usize,
+        expr_src: &str,
+    ) -> Vec<Topic> {
+        let vars: Vec<String> = if let Some(cached) = self
+            .expr_dep_vars_cache
+            .get(&instance.0)
+            .and_then(|m| m.get(expr_src))
+        {
+            cached.clone()
+        } else {
+            let computed = self
+                .instances
+                .get(&instance)
+                .map(|i| extract_expr_dep_vars(expr_src, &i.dep_info))
+                .unwrap_or_default();
+            self.expr_dep_vars_cache
+                .entry(instance.0)
+                .or_default()
+                .insert(expr_src.to_owned(), computed.clone());
+            computed
+        };
+
+        let mut topics = Vec::with_capacity(vars.len() * 2);
         let globals = self
             .instances
             .get(&instance)
             .map_or(Value::NONE, |i| Self::get_root(vm, i.globals_root));
-        if let Some(Some(frag)) = self.fragments.get(frag_id)
-            && let Some(locals_root) = frag.locals_root
-        {
-            return Self::get_root(vm, locals_root);
-        }
-        globals
-    }
-
-    /// Computes Svelte-style pub/sub topics for `expr_src`:
-    /// - Every static root variable (expanded transitively through `dep_info.fn_reads`) -> `Topic::Var(instance, name)`
-    /// - Any current heap object bound to those roots -> `Topic::Obj(addr)` (so `x.y = z` or
-    ///   `x[k] = z` anywhere publishes to all readers of `x`!).
-    fn topics_for_expr(
-        &self,
-        vm: &mut VmThread,
-        instance: InstanceId,
-        scope: Value,
-        expr_src: &str,
-    ) -> Vec<Topic> {
-        let dep_info = self
-            .instances
-            .get(&instance)
-            .map(|i| &i.dep_info)
-            .cloned()
+        let globals_dict = Gc::<Dict>::exact(globals);
+        let frag_locals: Vec<(String, usize)> = self
+            .fragments
+            .get(frag_id)
+            .and_then(Option::as_ref)
+            .map(|f| f.locals.clone())
             .unwrap_or_default();
-        let vars = extract_expr_dep_vars(expr_src, &dep_info);
-        let mut topics = Vec::with_capacity(vars.len() * 2);
-        let scope_dict = Gc::<Dict>::exact(scope);
+
         for var in vars {
+            if let Some((_, slot)) = frag_locals.iter().rev().find(|(n, _)| n == &var) {
+                let v = Self::get_root(vm, *slot);
+                if v.is_heap() {
+                    topics.push(Topic::Obj(v.addr()));
+                }
+                continue;
+            }
             topics.push(Topic::Var(instance.0, var.clone()));
-            if let Some(sd) = scope_dict
+            if let Some(gd) = globals_dict
                 && let Ok(k) = string::from_str(&mut vm.rt, &var)
-                && let Ok(Some(v)) = dict::lookup(&mut vm.rt, sd, k)
+                && let Ok(Some(v)) = dict::lookup(&mut vm.rt, gd, k)
                 && v.is_heap()
             {
                 topics.push(Topic::Obj(v.addr()));
@@ -1422,17 +1627,12 @@ impl SuiRuntime {
         sub: SubscriberId,
         expr: &CompiledExpr,
     ) -> Result<Value, String> {
-        let lang = self
-            .instances
-            .get(&instance)
-            .map_or(ScriptLang::Python, |i| i.lang);
         let has_locals = self
             .fragments
             .get(frag_id)
             .and_then(Option::as_ref)
-            .is_some_and(|f| f.locals_root.is_some());
-        let scope = self.eval_scope_for(vm, instance, frag_id);
-        let topics = self.topics_for_expr(vm, instance, scope, &expr.source);
+            .is_some_and(|f| !f.locals.is_empty());
+        let topics = self.topics_for_expr(vm, instance, frag_id, &expr.source);
 
         // Automatic MemoNode caching for component-scoped call expressions!
         if expr.has_call && !has_locals {
@@ -1452,6 +1652,7 @@ impl SuiRuntime {
             }
             self.memos.add_dependent(memo_idx, sub);
 
+            let fn_val = self.get_or_compile_expr_fn(vm, instance, &expr.source, &[])?;
             let root_slot = self.memos.get(memo_idx).expect("memo").root_slot;
             let prev_val = Self::get_root(vm, root_slot);
             let (val, _changed) = self.memos.eval_or_cached(
@@ -1460,16 +1661,16 @@ impl SuiRuntime {
                 memo_idx,
                 prev_val,
                 topics,
-                |vm| eval_expression(vm, lang, &expr.source, scope),
+                |vm| invoke_callable(vm, fn_val, &[]),
             )?;
             Self::set_root(vm, root_slot, val);
-            self.sync_all_pub_masks(vm);
+            self.sync_pub_mask_for(vm, instance);
             return Ok(val);
         }
 
         self.bus.borrow_mut().set_topics(sub, topics);
-        self.sync_all_pub_masks(vm);
-        eval_expression(vm, lang, &expr.source, scope)
+        self.sync_pub_mask_for(vm, instance);
+        self.eval_fragment_expr(vm, instance, frag_id, &expr.source)
     }
 
     pub(crate) fn update_slot(
@@ -1503,29 +1704,61 @@ impl SuiRuntime {
         match &slot.kind {
             PatchKind::Text { format_spec } => {
                 let text = format_display_value(vm, val, format_spec.as_deref());
+                if let Some(Some(frag)) = self.fragments.get_mut(frag_id)
+                    && let Some(cache) = frag.slot_cache.get_mut(slot_index)
+                {
+                    if matches!(cache, SlotCache::Text(prev) if prev == &text) {
+                        return;
+                    }
+                    *cache = SlotCache::Text(text.clone());
+                }
                 host.set_text(target_node, &text);
             }
             PatchKind::Attr(name) => {
-                if val.is_none() || val.is_undefined() || (val.is_bool() && !val.as_bool()) {
-                    host.set_attr(target_node, name, None);
+                let next = if val.is_none() || val.is_undefined() || (val.is_bool() && !val.as_bool()) {
+                    None
                 } else if val.is_bool() && val.as_bool() {
-                    host.set_attr(target_node, name, Some("true"));
+                    Some("true".to_owned())
                 } else {
-                    let s = value_to_plain_string(vm, val);
-                    host.set_attr(target_node, name, Some(&s));
+                    Some(value_to_plain_string(vm, val))
+                };
+                if let Some(Some(frag)) = self.fragments.get_mut(frag_id)
+                    && let Some(cache) = frag.slot_cache.get_mut(slot_index)
+                {
+                    if matches!(cache, SlotCache::OptStr(prev) if prev == &next) {
+                        return;
+                    }
+                    *cache = SlotCache::OptStr(next.clone());
                 }
+                host.set_attr(target_node, name, next.as_deref());
             }
             PatchKind::ClassToggle(cls) => {
                 let on = is_truthy(vm, val);
+                if let Some(Some(frag)) = self.fragments.get_mut(frag_id)
+                    && let Some(cache) = frag.slot_cache.get_mut(slot_index)
+                {
+                    if *cache == SlotCache::Bool(on) {
+                        return;
+                    }
+                    *cache = SlotCache::Bool(on);
+                }
                 host.toggle_class(target_node, cls, on);
             }
             PatchKind::StyleProp(prop) => {
-                if val.is_none() || val.is_undefined() {
-                    host.set_style(target_node, prop, None);
+                let next = if val.is_none() || val.is_undefined() {
+                    None
                 } else {
-                    let s = value_to_plain_string(vm, val);
-                    host.set_style(target_node, prop, Some(&s));
+                    Some(value_to_plain_string(vm, val))
+                };
+                if let Some(Some(frag)) = self.fragments.get_mut(frag_id)
+                    && let Some(cache) = frag.slot_cache.get_mut(slot_index)
+                {
+                    if matches!(cache, SlotCache::OptStr(prev) if prev == &next) {
+                        return;
+                    }
+                    *cache = SlotCache::OptStr(next.clone());
                 }
+                host.set_style(target_node, prop, next.as_deref());
             }
             PatchKind::BindValue { debounce_ms } => {
                 let s = if val.is_none() || val.is_undefined() {
@@ -1544,6 +1777,14 @@ impl SuiRuntime {
             }
             PatchKind::IconName => {
                 let s = value_to_plain_string(vm, val);
+                if let Some(Some(frag)) = self.fragments.get_mut(frag_id)
+                    && let Some(cache) = frag.slot_cache.get_mut(slot_index)
+                {
+                    if matches!(cache, SlotCache::Text(prev) if prev == &s) {
+                        return;
+                    }
+                    *cache = SlotCache::Text(s.clone());
+                }
                 host.set_text(target_node, &s);
             }
         }
@@ -1567,7 +1808,10 @@ impl SuiRuntime {
             frag.template.blocks[block_index].clone()
         };
         let (parent, after, key_scope) = self.block_mount_point(frag_id, block_index);
-        let locals_root = self.fragments[frag_id].as_ref().and_then(|f| f.locals_root);
+        let parent_locals = self.fragments[frag_id]
+            .as_ref()
+            .map(|f| f.locals.clone())
+            .unwrap_or_default();
 
         match block {
             ControlBlock::If { .. } => LiveBlock::If {
@@ -1583,7 +1827,7 @@ impl SuiRuntime {
                 empty_fragment: None,
             },
             ControlBlock::Memo { body, .. } => {
-                let last_key_root = Self::alloc_root(vm, Value::NONE);
+                let last_key_root = self.alloc_root_slot(vm, Value::NONE);
                 let child_fragment = self.mount_fragment(
                     vm,
                     instance,
@@ -1591,7 +1835,8 @@ impl SuiRuntime {
                     host,
                     parent,
                     after,
-                    locals_root,
+                    parent_locals,
+                    Vec::new(),
                     key_scope,
                 );
                 LiveBlock::Memo {
@@ -1628,7 +1873,8 @@ impl SuiRuntime {
                     host,
                     container,
                     None,
-                    locals_root,
+                    parent_locals,
+                    Vec::new(),
                     key_scope,
                 );
                 LiveBlock::Layer {
@@ -1650,7 +1896,8 @@ impl SuiRuntime {
                     host,
                     container,
                     None,
-                    locals_root,
+                    parent_locals,
+                    Vec::new(),
                     key_scope,
                 );
                 LiveBlock::Split {
@@ -1695,7 +1942,8 @@ impl SuiRuntime {
                         host,
                         parent,
                         after,
-                        locals_root,
+                        parent_locals,
+                        Vec::new(),
                         key_scope,
                     ))
                 } else if let Some(fb) = fallback {
@@ -1706,7 +1954,8 @@ impl SuiRuntime {
                         host,
                         parent,
                         after,
-                        locals_root,
+                        parent_locals,
+                        Vec::new(),
                         key_scope,
                     ))
                 } else {
@@ -1732,7 +1981,6 @@ impl SuiRuntime {
             .instances
             .get(&instance)
             .map_or(ScriptLang::Python, |i| i.lang);
-        let scope = self.eval_scope_for(vm, instance, frag_id);
 
         let mut val_props = BTreeMap::new();
         let mut host_props = Vec::new();
@@ -1745,20 +1993,20 @@ impl SuiRuntime {
                     host_props.push((k.clone(), HostValue::Str(v.clone())));
                 }
                 PropSpec::Dynamic { name: k, expr } => {
-                    if let Ok(v) = eval_expression(vm, lang, &expr.source, scope) {
+                    if let Ok(v) = self.eval_fragment_expr(vm, instance, frag_id, &expr.source) {
                         val_props.insert(k.clone(), v);
                         host_props.push((k.clone(), value_to_host_value(vm, v)));
                     }
                 }
                 PropSpec::Event { event, handler } => {
-                    if let Ok(v) = eval_expression(vm, lang, &handler.source, scope) {
+                    if let Ok(v) = self.eval_fragment_expr(vm, instance, frag_id, &handler.source) {
                         val_props.insert(format!("on_{event}"), v);
                     }
                 }
             }
         }
 
-        if let Ok(comp_val) = eval_expression(vm, lang, name, scope)
+        if let Ok(comp_val) = self.eval_fragment_expr(vm, instance, frag_id, name)
             && !comp_val.is_none()
             && !comp_val.is_undefined()
         {
@@ -1821,7 +2069,10 @@ impl SuiRuntime {
             (b, frag.block_subs[block_index])
         };
         let (parent, after, key_scope) = self.block_mount_point(frag_id, block_index);
-        let locals_root = self.fragments[frag_id].as_ref().and_then(|f| f.locals_root);
+        let parent_locals = self.fragments[frag_id]
+            .as_ref()
+            .map(|f| f.locals.clone())
+            .unwrap_or_default();
 
         match block_def {
             ControlBlock::If {
@@ -1829,16 +2080,15 @@ impl SuiRuntime {
                 else_template,
             } => {
                 let mut chosen: Option<usize> = None;
-                let lang = self.instances[&instance].lang;
-                let scope = self.eval_scope_for(vm, instance, frag_id);
                 let mut topics = Vec::new();
                 for (cond, _) in &branches {
-                    topics.extend(self.topics_for_expr(vm, instance, scope, &cond.source));
+                    topics.extend(self.topics_for_expr(vm, instance, frag_id, &cond.source));
                 }
                 self.bus.borrow_mut().set_topics(sub, topics);
+                self.sync_pub_mask_for(vm, instance);
 
                 for (i, (cond, _)) in branches.iter().enumerate() {
-                    match eval_expression(vm, lang, &cond.source, scope) {
+                    match self.eval_fragment_expr(vm, instance, frag_id, &cond.source) {
                         Ok(v) => {
                             if is_truthy(vm, v) {
                                 chosen = Some(i);
@@ -1878,7 +2128,8 @@ impl SuiRuntime {
                             host,
                             parent,
                             after,
-                            locals_root,
+                            parent_locals,
+                            Vec::new(),
                             key_scope,
                         )
                     }),
@@ -1889,7 +2140,8 @@ impl SuiRuntime {
                         host,
                         parent,
                         after,
-                        locals_root,
+                        parent_locals,
+                        Vec::new(),
                         key_scope,
                     )),
                     None => None,
@@ -1911,8 +2163,6 @@ impl SuiRuntime {
                             return;
                         }
                     };
-                let lang = self.instances[&instance].lang;
-                let scope = self.eval_scope_for(vm, instance, frag_id);
                 let mut chosen = None;
                 for (i, (pat, _)) in cases.iter().enumerate() {
                     match pat {
@@ -1921,7 +2171,8 @@ impl SuiRuntime {
                             break;
                         }
                         Some(pexpr) => {
-                            if let Ok(pv) = eval_expression(vm, lang, &pexpr.source, scope)
+                            if let Ok(pv) =
+                                self.eval_fragment_expr(vm, instance, frag_id, &pexpr.source)
                                 && values_structurally_equal(subj_val, pv)
                             {
                                 chosen = Some(i);
@@ -1952,7 +2203,8 @@ impl SuiRuntime {
                         host,
                         parent,
                         after,
-                        locals_root,
+                        parent_locals,
+                        Vec::new(),
                         key_scope,
                     )
                 });
@@ -1981,29 +2233,48 @@ impl SuiRuntime {
                         }
                     };
                 let elements = collect_iterable(vm, iter_val);
-                let lang = self.instances[&instance].lang;
-                let base_scope = self.eval_scope_for(vm, instance, frag_id);
+                let elem_count = elements.len();
+                // Root the collected elements list in GC across the entire reconciliation so
+                // mounting 1,000+ rows can never sweep live item values.
+                let elems_list_val =
+                    list::from_slice(&mut vm.rt, &elements).unwrap_or(Value::NONE);
+                let elems_root = self.alloc_root_slot(vm, elems_list_val);
 
-                let mut keys = Vec::with_capacity(elements.len());
-                let mut item_scopes = Vec::with_capacity(elements.len());
-                for (idx, &item_val) in elements.iter().enumerate() {
-                    let row_scope = make_row_scope(
-                        vm,
-                        base_scope,
-                        &item_var,
-                        item_val,
-                        index_var.as_deref(),
-                        idx,
-                    );
+                let mut key_param_names: Vec<&str> =
+                    parent_locals.iter().map(|(n, _)| n.as_str()).collect();
+                key_param_names.push(item_var.as_str());
+                if let Some(ivar) = &index_var {
+                    key_param_names.push(ivar.as_str());
+                }
+                let mut key_param_vals: Vec<Value> = Vec::with_capacity(key_param_names.len());
+
+                let mut keys = Vec::with_capacity(elem_count);
+                for idx in 0..elem_count {
+                    let item_val = Gc::<List>::exact(Self::get_root(vm, elems_root))
+                        .and_then(|l| list::item_at(l, idx))
+                        .unwrap_or(Value::NONE);
                     let key_str = if let Some(ke) = &key_expr {
-                        eval_expression(vm, lang, &ke.source, row_scope)
-                            .map(|v| value_to_plain_string(vm, v))
-                            .unwrap_or_else(|_| idx.to_string())
+                        key_param_vals.clear();
+                        for (_, slot) in &parent_locals {
+                            key_param_vals.push(Self::get_root(vm, *slot));
+                        }
+                        key_param_vals.push(item_val);
+                        if index_var.is_some() {
+                            key_param_vals.push(Value::int(idx as i64).unwrap_or(Value::NONE));
+                        }
+                        self.eval_expr_with_locals(
+                            vm,
+                            instance,
+                            &ke.source,
+                            &key_param_names,
+                            &key_param_vals,
+                        )
+                        .map(|v| value_to_plain_string(vm, v))
+                        .unwrap_or_else(|_| idx.to_string())
                     } else {
                         idx.to_string()
                     };
                     keys.push(key_str);
-                    item_scopes.push(row_scope);
                 }
 
                 let (mut old_items, mut empty_frag) = match &mut self.fragments[frag_id]
@@ -2015,10 +2286,13 @@ impl SuiRuntime {
                         items,
                         empty_fragment,
                     } => (core::mem::take(items), empty_fragment.take()),
-                    _ => return,
+                    _ => {
+                        self.free_root_slot(vm, elems_root);
+                        return;
+                    }
                 };
 
-                if elements.is_empty() {
+                if elem_count == 0 {
                     for item in old_items.drain(..) {
                         if let Some(ks) = &key_scope {
                             self.key_scopes.park(ks, item);
@@ -2036,7 +2310,8 @@ impl SuiRuntime {
                             host,
                             parent,
                             after,
-                            locals_root,
+                            parent_locals,
+                            Vec::new(),
                             key_scope.clone(),
                         ));
                     }
@@ -2046,7 +2321,7 @@ impl SuiRuntime {
                     }
                     let mut scope_pool = core::mem::take(&mut self.key_scopes);
                     let mut removed_frags = Vec::new();
-                    let mut to_update_frags: Vec<(usize, Value)> = Vec::new();
+                    let mut to_update_frags: Vec<(usize, usize)> = Vec::new();
                     reconcile_keyed(
                         host,
                         parent,
@@ -2056,7 +2331,22 @@ impl SuiRuntime {
                         &mut old_items,
                         &keys,
                         |h, new_idx, k| {
-                            let row_root = Self::alloc_root(vm, item_scopes[new_idx]);
+                            let item_val = Gc::<List>::exact(Self::get_root(vm, elems_root))
+                                .and_then(|l| list::item_at(l, new_idx))
+                                .unwrap_or(Value::NONE);
+                            let mut row_locals = parent_locals.clone();
+                            let mut owned = Vec::with_capacity(2);
+                            let item_slot = self.alloc_root_slot(vm, item_val);
+                            row_locals.push((item_var.clone(), item_slot));
+                            owned.push(item_slot);
+                            if let Some(ivar) = &index_var {
+                                let idx_slot = self.alloc_root_slot(
+                                    vm,
+                                    Value::int(new_idx as i64).unwrap_or(Value::NONE),
+                                );
+                                row_locals.push((ivar.clone(), idx_slot));
+                                owned.push(idx_slot);
+                            }
                             let cf = self.mount_fragment(
                                 vm,
                                 instance,
@@ -2064,7 +2354,8 @@ impl SuiRuntime {
                                 h,
                                 parent,
                                 after,
-                                Some(row_root),
+                                row_locals,
+                                owned,
                                 key_scope.clone(),
                             );
                             let rnodes = self.fragment_root_nodes(cf);
@@ -2077,7 +2368,7 @@ impl SuiRuntime {
                             }
                         },
                         |_h, new_idx, existing| {
-                            to_update_frags.push((existing.payload, item_scopes[new_idx]));
+                            to_update_frags.push((existing.payload, new_idx));
                         },
                         |_h, removed| {
                             removed_frags.push(removed.payload);
@@ -2087,16 +2378,37 @@ impl SuiRuntime {
                     for cf in removed_frags {
                         self.unmount_fragment(vm, cf, host);
                     }
-                    for (cf, new_row_scope) in to_update_frags {
-                        if let Some(Some(f)) = self.fragments.get(cf)
-                            && let Some(lr) = f.locals_root
-                        {
-                            Self::set_root(vm, lr, new_row_scope);
+                    for (cf, new_idx) in to_update_frags {
+                        let new_item_val = Gc::<List>::exact(Self::get_root(vm, elems_root))
+                            .and_then(|l| list::item_at(l, new_idx))
+                            .unwrap_or(Value::NONE);
+                        let mut changed = false;
+                        if let Some(Some(f)) = self.fragments.get(cf) {
+                            let item_slot = f.owned_roots.first().copied();
+                            let idx_slot = f.owned_roots.get(1).copied();
+                            if let Some(slot) = item_slot {
+                                let prev = Self::get_root(vm, slot);
+                                if prev != new_item_val {
+                                    Self::set_root(vm, slot, new_item_val);
+                                    changed = true;
+                                }
+                            }
+                            if let Some(slot) = idx_slot {
+                                let next_idx = Value::int(new_idx as i64).unwrap_or(Value::NONE);
+                                let prev = Self::get_root(vm, slot);
+                                if prev != next_idx {
+                                    Self::set_root(vm, slot, next_idx);
+                                    changed = true;
+                                }
+                            }
                         }
-                        self.refresh_fragment(vm, cf, host);
+                        if changed {
+                            self.refresh_fragment(vm, cf, host);
+                        }
                     }
                 }
 
+                self.free_root_slot(vm, elems_root);
                 if let Some(Some(f)) = self.fragments.get_mut(frag_id) {
                     f.blocks[block_index] = LiveBlock::Each {
                         items: old_items,
@@ -2158,21 +2470,24 @@ impl SuiRuntime {
                         }
                     };
                 let elements = collect_iterable(vm, src_val);
-                let lang = self.instances[&instance].lang;
-                let base_scope = self.eval_scope_for(vm, instance, frag_id);
+                let elem_count = elements.len();
+                let elems_list_val =
+                    list::from_slice(&mut vm.rt, &elements).unwrap_or(Value::NONE);
+                let elems_root = self.alloc_root_slot(vm, elems_list_val);
+
                 let stride = stride_expr
                     .as_ref()
-                    .and_then(|e| eval_expression(vm, lang, &e.source, base_scope).ok())
+                    .and_then(|e| self.eval_fragment_expr(vm, instance, frag_id, &e.source).ok())
                     .and_then(value_to_f64)
                     .unwrap_or(25.0);
                 let overscan = overscan_expr
                     .as_ref()
-                    .and_then(|e| eval_expression(vm, lang, &e.source, base_scope).ok())
+                    .and_then(|e| self.eval_fragment_expr(vm, instance, frag_id, &e.source).ok())
                     .and_then(value_to_usize)
                     .unwrap_or(8);
                 let pin = pin_expr
                     .as_ref()
-                    .and_then(|e| eval_expression(vm, lang, &e.source, base_scope).ok())
+                    .and_then(|e| self.eval_fragment_expr(vm, instance, frag_id, &e.source).ok())
                     .and_then(value_to_usize);
 
                 let (container, mut old_items, scroll_top, viewport_height) =
@@ -2183,13 +2498,16 @@ impl SuiRuntime {
                             scroll_top,
                             viewport_height,
                         } => (*container, core::mem::take(items), *scroll_top, *viewport_height),
-                        _ => return,
+                        _ => {
+                            self.free_root_slot(vm, elems_root);
+                            return;
+                        }
                     };
 
                 host.set_vlist(
                     container,
                     VListSpec {
-                        total_count: elements.len(),
+                        total_count: elem_count,
                         stride,
                         overscan,
                         pin,
@@ -2197,38 +2515,52 @@ impl SuiRuntime {
                 );
 
                 let window = compute_vlist_window(
-                    elements.len(),
+                    elem_count,
                     scroll_top,
                     viewport_height,
                     stride,
                     overscan,
                     pin,
                 );
+                let mut key_param_names: Vec<&str> =
+                    parent_locals.iter().map(|(n, _)| n.as_str()).collect();
+                key_param_names.push(item_var.as_str());
+                if let Some(ivar) = &index_var {
+                    key_param_names.push(ivar.as_str());
+                }
+                let mut key_param_vals: Vec<Value> = Vec::with_capacity(key_param_names.len());
                 let mut keys = Vec::with_capacity(window.len());
-                let mut row_scopes = Vec::with_capacity(window.len());
                 for &idx in &window {
-                    let row_scope = make_row_scope(
-                        vm,
-                        base_scope,
-                        &item_var,
-                        elements[idx],
-                        index_var.as_deref(),
-                        idx,
-                    );
+                    let item_val = Gc::<List>::exact(Self::get_root(vm, elems_root))
+                        .and_then(|l| list::item_at(l, idx))
+                        .unwrap_or(Value::NONE);
                     let key_str = if let Some(ke) = &key_expr {
-                        eval_expression(vm, lang, &ke.source, row_scope)
-                            .map(|v| value_to_plain_string(vm, v))
-                            .unwrap_or_else(|_| idx.to_string())
+                        key_param_vals.clear();
+                        for (_, slot) in &parent_locals {
+                            key_param_vals.push(Self::get_root(vm, *slot));
+                        }
+                        key_param_vals.push(item_val);
+                        if index_var.is_some() {
+                            key_param_vals.push(Value::int(idx as i64).unwrap_or(Value::NONE));
+                        }
+                        self.eval_expr_with_locals(
+                            vm,
+                            instance,
+                            &ke.source,
+                            &key_param_names,
+                            &key_param_vals,
+                        )
+                        .map(|v| value_to_plain_string(vm, v))
+                        .unwrap_or_else(|_| idx.to_string())
                     } else {
                         idx.to_string()
                     };
                     keys.push(key_str);
-                    row_scopes.push(row_scope);
                 }
 
                 let mut scope_pool = core::mem::take(&mut self.key_scopes);
                 let mut removed = Vec::new();
-                let mut to_update = Vec::new();
+                let mut to_update: Vec<(usize, usize)> = Vec::new();
                 reconcile_keyed(
                     host,
                     container,
@@ -2238,7 +2570,23 @@ impl SuiRuntime {
                     &mut old_items,
                     &keys,
                     |h, new_pos, k| {
-                        let row_root = Self::alloc_root(vm, row_scopes[new_pos]);
+                        let idx = window[new_pos];
+                        let item_val = Gc::<List>::exact(Self::get_root(vm, elems_root))
+                            .and_then(|l| list::item_at(l, idx))
+                            .unwrap_or(Value::NONE);
+                        let mut row_locals = parent_locals.clone();
+                        let mut owned = Vec::with_capacity(2);
+                        let item_slot = self.alloc_root_slot(vm, item_val);
+                        row_locals.push((item_var.clone(), item_slot));
+                        owned.push(item_slot);
+                        if let Some(ivar) = &index_var {
+                            let idx_slot = self.alloc_root_slot(
+                                vm,
+                                Value::int(idx as i64).unwrap_or(Value::NONE),
+                            );
+                            row_locals.push((ivar.clone(), idx_slot));
+                            owned.push(idx_slot);
+                        }
                         let cf = self.mount_fragment(
                             vm,
                             instance,
@@ -2246,7 +2594,8 @@ impl SuiRuntime {
                             h,
                             container,
                             None,
-                            Some(row_root),
+                            row_locals,
+                            owned,
                             None,
                         );
                         let rnodes = self.fragment_root_nodes(cf);
@@ -2259,7 +2608,7 @@ impl SuiRuntime {
                         }
                     },
                     |_h, new_pos, existing| {
-                        to_update.push((existing.payload, row_scopes[new_pos]));
+                        to_update.push((existing.payload, window[new_pos]));
                     },
                     |_h, item| removed.push(item.payload),
                 );
@@ -2267,15 +2616,32 @@ impl SuiRuntime {
                 for cf in removed {
                     self.unmount_fragment(vm, cf, host);
                 }
-                for (cf, row_scope) in to_update {
-                    if let Some(Some(f)) = self.fragments.get(cf)
-                        && let Some(lr) = f.locals_root
-                    {
-                        Self::set_root(vm, lr, row_scope);
+                for (cf, idx) in to_update {
+                    let new_item_val = Gc::<List>::exact(Self::get_root(vm, elems_root))
+                        .and_then(|l| list::item_at(l, idx))
+                        .unwrap_or(Value::NONE);
+                    let mut changed = false;
+                    if let Some(Some(f)) = self.fragments.get(cf) {
+                        if let Some(&slot) = f.owned_roots.first() {
+                            if Self::get_root(vm, slot) != new_item_val {
+                                Self::set_root(vm, slot, new_item_val);
+                                changed = true;
+                            }
+                        }
+                        if let Some(&slot) = f.owned_roots.get(1) {
+                            let next_idx = Value::int(idx as i64).unwrap_or(Value::NONE);
+                            if Self::get_root(vm, slot) != next_idx {
+                                Self::set_root(vm, slot, next_idx);
+                                changed = true;
+                            }
+                        }
                     }
-                    self.refresh_fragment(vm, cf, host);
+                    if changed {
+                        self.refresh_fragment(vm, cf, host);
+                    }
                 }
 
+                self.free_root_slot(vm, elems_root);
                 if let Some(Some(f)) = self.fragments.get_mut(frag_id) {
                     f.blocks[block_index] = LiveBlock::VList {
                         container,
@@ -2292,8 +2658,6 @@ impl SuiRuntime {
                         LiveBlock::Layer { container, .. } => *container,
                         _ => return,
                     };
-                let lang = self.instances[&instance].lang;
-                let scope = self.eval_scope_for(vm, instance, frag_id);
                 let mut spec = LayerSpec {
                     kind: LayerKind::Popover,
                     anchor: None,
@@ -2329,7 +2693,8 @@ impl SuiRuntime {
                             _ => {}
                         },
                         PropSpec::Dynamic { name, expr } if name == "anchor" => {
-                            if let Ok(v) = eval_expression(vm, lang, &expr.source, scope)
+                            if let Ok(v) =
+                                self.eval_fragment_expr(vm, instance, frag_id, &expr.source)
                                 && v.is_int()
                             {
                                 spec.anchor = Some(HostNode(v.as_int() as u64));
@@ -2402,8 +2767,6 @@ impl SuiRuntime {
                     LiveBlock::Embed { node } => *node,
                     _ => return,
                 };
-                let lang = self.instances[&instance].lang;
-                let scope = self.eval_scope_for(vm, instance, frag_id);
                 let mut evaluated = Vec::new();
                 for p in &props {
                     match p {
@@ -2411,7 +2774,9 @@ impl SuiRuntime {
                             evaluated.push((name.clone(), HostValue::Str(value.clone())));
                         }
                         PropSpec::Dynamic { name, expr } => {
-                            if let Ok(v) = eval_expression(vm, lang, &expr.source, scope) {
+                            if let Ok(v) =
+                                self.eval_fragment_expr(vm, instance, frag_id, &expr.source)
+                            {
                                 evaluated.push((name.clone(), value_to_host_value(vm, v)));
                             }
                         }
@@ -2434,8 +2799,6 @@ impl SuiRuntime {
                 let Some((node, name, child_inst)) = live else {
                     return;
                 };
-                let lang = self.instances[&instance].lang;
-                let scope = self.eval_scope_for(vm, instance, frag_id);
                 let mut topics = Vec::new();
                 let mut val_props = BTreeMap::new();
                 let mut host_props = Vec::new();
@@ -2448,20 +2811,25 @@ impl SuiRuntime {
                             host_props.push((k.clone(), HostValue::Str(v.clone())));
                         }
                         PropSpec::Dynamic { name: k, expr } => {
-                            topics.extend(self.topics_for_expr(vm, instance, scope, &expr.source));
-                            if let Ok(v) = eval_expression(vm, lang, &expr.source, scope) {
+                            topics.extend(self.topics_for_expr(vm, instance, frag_id, &expr.source));
+                            if let Ok(v) =
+                                self.eval_fragment_expr(vm, instance, frag_id, &expr.source)
+                            {
                                 val_props.insert(k.clone(), v);
                                 host_props.push((k.clone(), value_to_host_value(vm, v)));
                             }
                         }
                         PropSpec::Event { event, handler } => {
-                            if let Ok(v) = eval_expression(vm, lang, &handler.source, scope) {
+                            if let Ok(v) =
+                                self.eval_fragment_expr(vm, instance, frag_id, &handler.source)
+                            {
                                 val_props.insert(format!("on_{event}"), v);
                             }
                         }
                     }
                 }
                 self.bus.borrow_mut().set_topics(sub, topics);
+                self.sync_pub_mask_for(vm, instance);
                 if let Some(child_id) = child_inst {
                     self.patch_child_component_props(vm, child_id, &val_props, host);
                 } else {
@@ -2932,38 +3300,6 @@ fn collect_iterable(vm: &mut VmThread, val: Value) -> Vec<Value> {
         out.push(item);
     }
     out
-}
-
-fn make_row_scope(
-    vm: &mut VmThread,
-    base_globals: Value,
-    item_var: &str,
-    item_val: Value,
-    index_var: Option<&str>,
-    idx: usize,
-) -> Value {
-    let row = dict::new(&mut vm.rt).expect("row dict");
-    let rdict = Gc::<Dict>::exact(row).expect("dict");
-    if let Some(base) = Gc::<Dict>::exact(base_globals) {
-        let mut cursor = 0;
-        while let Some((k, v)) = dict::next_item(base, &mut cursor) {
-            let _ = dict::setitem(&mut vm.rt, rdict, k, v);
-        }
-    }
-    if let Ok(k) = string::from_str(&mut vm.rt, item_var) {
-        let _ = dict::setitem(&mut vm.rt, rdict, k, item_val);
-    }
-    if let Some(ivar) = index_var
-        && let Ok(k) = string::from_str(&mut vm.rt, ivar)
-    {
-        let _ = dict::setitem(
-            &mut vm.rt,
-            rdict,
-            k,
-            Value::int(idx as i64).unwrap_or(Value::NONE),
-        );
-    }
-    row
 }
 
 pub(crate) fn take_vm_error(vm: &mut VmThread) -> String {

@@ -243,10 +243,11 @@ impl SuiRuntime {
                 }
             }
 
-            // Clear stale memo cache so updated helper functions recompute cleanly!
+            // Clear stale memo & compiled expression caches so updated helper functions recompute cleanly!
             let mut bus = self.bus.borrow_mut();
             self.memos.remove_instance(&mut bus, id.0);
             drop(bus);
+            self.clear_instance_caches(vm, id);
             self.sync_all_pub_masks(vm);
         }
 
@@ -273,7 +274,8 @@ impl SuiRuntime {
                         host,
                         parent,
                         None,
-                        None,
+                        Vec::new(),
+                        Vec::new(),
                         None,
                     );
                     if let Some(inst) = self.instances.get_mut(&id) {
@@ -417,6 +419,7 @@ impl SuiRuntime {
             }
             if let Some(Some(f)) = self.fragments.get_mut(frag_id) {
                 f.slot_subs = new_subs;
+                f.slot_cache = vec![crate::runtime::SlotCache::Empty; new_tpl.slots.len()];
                 f.template = new_tpl.clone();
             }
             for slot_index in 0..new_tpl.slots.len() {
