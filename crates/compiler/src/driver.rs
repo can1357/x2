@@ -12,8 +12,8 @@
 //! [slot 0]           resumable code: the generator object (F8);
 //!                      module and class bodies: the namespace mapping LOAD_NAME uses
 //! [symbol-table slots] parameters first, then other locals and cells, in symtable order
-//! [hidden slots]       class cells (__class__, __classdict__, __conditional_annotations__)
-//!                      and comprehension variables the symbol table gave no slot
+//! [hidden slots]       class cells (__class__, __classdict__, __conditional_annotations__),
+//!                      comprehension variables the symbol table gave no slot, tuple components
 //! [temporaries]        the register watermark, from `nlocals` up
 //! ```
 
@@ -33,12 +33,12 @@ use frontend::token::Span;
 use frontend::{CompileWarning, SyntaxError, SyntaxErrorKind};
 
 use crate::code::{
-    CellDesc, CellIdx, CellSource, CodeFlags, CodeUnit, ConstIdx, Location, NameIdx,
+    CellDesc, CellIdx, CellSource, CodeFlags, CodeUnit, ConstIdx, Location, NameIdx, VirtualTuple,
 };
 use crate::desc::ExprDesc;
 use crate::emit::{Emitter, Region, ScratchStack, UnitMeta};
 use crate::flow::SlotSet;
-use crate::names::mangle;
+use crate::names::{Access, mangle};
 use crate::operand::{Flags, Label, Reg};
 use crate::opflags::{MAKE_CELL_KEEP, RESUME_START};
 use crate::regs::Registers;
@@ -250,6 +250,8 @@ pub struct Unit {
     kwonly: u32,
     nlocals: u32,
     slot_names: Vec<NameIdx>,
+    virtual_tuples: Vec<VirtualTuple>,
+    maybe_unbound_tuples: Vec<u32>,
     cells: FastMap<Box<str>, CellIdx>,
     make_cells: Vec<(Reg, u32)>,
     static_attributes: Option<BTreeSet<Box<str>>>,
@@ -696,22 +698,99 @@ impl<'a> Compiler<'a> {
 
     // ── units ────────────────────────────────────────────────────────────────────
 
+    /// Compiles a function, keeping only tuple locals the emitter proves bound at every read.
+    pub(crate) fn nested_function(
+        &mut self,
+        stmt: StmtId,
+        stmts: List<StmtId>,
+        mut body: impl FnMut(&mut Self),
+    ) -> CodeUnit {
+        let key = ScopeKey::Function(stmt);
+        let id = self.symbols.scope_for(key).expect("a function has a scope");
+        let private = self.unit().private.map(|name| &self.ast[name]);
+        let scope = &self.symbols[id];
+        let eligible = |name| {
+            self.inlined_comprehensions(id).all(|comp| {
+                self.symbols[comp].lookup(name).is_none_or(|symbol| {
+                    !matches!(symbol.scope, SymbolScope::Local | SymbolScope::Cell | SymbolScope::Free)
+                })
+            })
+        };
+        let mut tuples = scan::virtual_tuples(self.ast, scope, private, stmts, self.stack_limit, eligible);
+        let warnings = self.warnings.len();
+        let location_line = self.location_line;
+        let had_error = self.error.is_some();
+        while !tuples.is_empty() {
+            let mut unit = self.lower_unit(key, &tuples, &mut body);
+            unit.emit.note_framesize(unit.regs.framesize());
+            if unit.maybe_unbound_tuples.is_empty() && unit.emit.limit().is_none() {
+                return self.close_unit(unit);
+            }
+            if unit.emit.limit().is_some() {
+                tuples.clear();
+            } else {
+                tuples.retain(|&(slot, _)| {
+                    !unit.maybe_unbound_tuples.contains(&(unit.slot_base + slot))
+                });
+            }
+            self.warnings.truncate(warnings);
+            self.location_line = location_line;
+            if !had_error {
+                self.error = None;
+            }
+        }
+        self.nested_unit(key, body)
+    }
+
+    /// The scalar representation of a local used by the current scope.
+    pub(crate) fn virtual_tuple(&self, name: Name) -> Option<VirtualTuple> {
+        let unit = self.unit();
+        if unit.virtual_tuples.is_empty() || !unit.inlined.is_empty() {
+            return None;
+        }
+        let Access::Fast(slot) = self.resolve(name).access else {
+            return None;
+        };
+        unit.virtual_tuples
+            .binary_search_by_key(&slot.index(), |tuple| tuple.slot)
+            .ok()
+            .map(|index| unit.virtual_tuples[index])
+    }
+
+    /// Records that a virtual read may precede the local's first tuple assignment.
+    pub(crate) fn check_virtual_read(&mut self, tuple: VirtualTuple) {
+        if !self.emit().is_bound(Reg::new(tuple.first))
+            && !self.unit().maybe_unbound_tuples.contains(&tuple.slot)
+        {
+            self.unit_mut().maybe_unbound_tuples.push(tuple.slot);
+        }
+    }
+
     /// Compiles the scope `key` opens into a nested code unit.
     ///
     /// Scope entry, then `body`, then `return None` if control can fall off the end.
     pub fn nested_unit(&mut self, key: ScopeKey, body: impl FnOnce(&mut Self)) -> CodeUnit {
-        let unit = self.open_unit(key);
+        let unit = self.lower_unit(key, &[], body);
+        self.close_unit(unit)
+    }
+
+    fn lower_unit(
+        &mut self,
+        key: ScopeKey,
+        tuples: &[(u32, u32)],
+        body: impl FnOnce(&mut Self),
+    ) -> Unit {
+        let unit = self.open_unit(key, tuples);
         self.units.push(unit);
         self.prologue();
         body(self);
         if self.is_reachable() {
             self.emit().implicit_return();
         }
-        let unit = self.units.pop().expect("the unit opened above");
-        self.close_unit(unit)
+        self.units.pop().expect("the unit opened above")
     }
 
-    fn open_unit(&mut self, key: ScopeKey) -> Unit {
+    fn open_unit(&mut self, key: ScopeKey, tuples: &[(u32, u32)]) -> Unit {
         let ast = self.ast;
         let symbols = self.symbols;
         let id = symbols
@@ -746,13 +825,28 @@ impl<'a> Compiler<'a> {
         // or class body follows it (slot 1 in a top-level-await module, else slot 0).
         let base = u32::from(flags.is_resumable()) + u32::from(!kind.is_function_like());
         let frame = self.frame_layout(key, id, kind, base);
-        let nlocals = u32::try_from(frame.names.len()).expect("fixed slots fit u32");
+        let mut nlocals = u32::try_from(frame.names.len()).expect("fixed slots fit u32");
+        let virtual_tuples: Vec<_> = tuples
+            .iter()
+            .map(|&(slot, len)| {
+                let first = nlocals;
+                nlocals += len;
+                VirtualTuple { slot: base + slot, first, len }
+            })
+            .collect();
         let params = u32::try_from(scope.varnames.len()).expect("parameters fit u32");
         let mut bound = SlotSet::empty(nlocals);
         bound.insert_range(0, base + params);
-        let (stable, walrus) = self.slot_sets(id, private, base, &frame);
-        let mut emit = self.scratch.open(bound, stable, frame.names.len());
-        let slot_names = frame.names.iter().map(|name| emit.name(name)).collect();
+        let (stable, walrus) = self.slot_sets(id, private, base, &frame, nlocals);
+        let mut emit = self.scratch.open(bound, stable, nlocals as usize);
+        let mut slot_names = Vec::with_capacity(nlocals as usize);
+        slot_names.extend(frame.names.iter().map(|name| emit.name(name)));
+        for tuple in &virtual_tuples {
+            let name = frame.names[tuple.slot as usize];
+            for index in 0..tuple.len {
+                slot_names.push(emit.name(&format!(".{name}{index}")));
+            }
+        }
         let mut cells: FastMap<Box<str>, CellIdx> = FastMap::default();
         let mut make_cells = Vec::new();
         for cell in frame.cells {
@@ -789,6 +883,8 @@ impl<'a> Compiler<'a> {
             kwonly,
             nlocals,
             slot_names,
+            virtual_tuples,
+            maybe_unbound_tuples: Vec::new(),
             cells,
             make_cells,
             static_attributes: (kind == UnitKind::Class).then(BTreeSet::new),
@@ -804,10 +900,10 @@ impl<'a> Compiler<'a> {
         private: Option<Name>,
         base: u32,
         frame: &Frame<'_>,
+        nlocals: u32,
     ) -> (SlotSet, SlotSet) {
         let ast = self.ast;
         let scope = &self.symbols[id];
-        let nlocals = u32::try_from(frame.names.len()).expect("fixed slots fit u32");
         let local_slot = |name: Name| {
             let text = mangle(private.map(|private| &ast[private]), &ast[name]);
             let symbol = ast.lookup_name(&text).and_then(|name| scope.lookup(name))?;
@@ -1120,6 +1216,7 @@ impl<'a> Compiler<'a> {
             nlocals: unit.nlocals,
             framesize: unit.regs.framesize(),
             slot_names: unit.slot_names,
+            virtual_tuples: unit.virtual_tuples,
             docstring: unit.docstring,
             js_length: 0,
             js_source: None,

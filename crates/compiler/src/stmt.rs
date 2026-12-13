@@ -206,6 +206,11 @@ fn ends_at_join(cx: &Compiler<'_>, value: ExprId) -> bool {
 
 fn assign(cx: &mut Compiler<'_>, targets: List<ExprId>, value: ExprId, next: Option<StmtId>) {
     let ast = cx.ast;
+    if let [target] = ast[targets]
+        && virtual_assign(cx, target, value)
+    {
+        return;
+    }
     // Opt in only the empty local display immediately followed by a literal-key store
     // to that local. This is a capacity hint, NOT a fused store: arbitrary RHS calls,
     // rebinding the receiver, or replacing a key constant still run the original ops.
@@ -290,6 +295,47 @@ fn assign(cx: &mut Compiler<'_>, targets: List<ExprId>, value: ExprId, next: Opt
         store(cx, target, ExprDesc::Slot(value));
     }
     cx.regs().free(value);
+}
+
+fn virtual_assign(cx: &mut Compiler<'_>, target: ExprId, value: ExprId) -> bool {
+    let ast = cx.ast;
+    if let Expr::Name { id, .. } = ast[target]
+        && let Some(tuple) = cx.virtual_tuple(id)
+        && let Expr::Tuple { elts, .. } = ast[value]
+    {
+        let values = cx.regs().top();
+        for &elt in &ast[elts] {
+            let dst = cx.regs().alloc();
+            expr::expr_to(cx, elt, dst);
+        }
+        let location = cx.set_location(ast.span(target));
+        // Component zero publishes the binding; no earlier move makes an unbound local visible.
+        for index in (0..tuple.len).rev() {
+            cx.emit().ad(Op::MOVE, Reg::new(tuple.first + index), values.offset(index));
+        }
+        cx.restore_location(location);
+        cx.regs().release_to(values);
+        return true;
+    }
+    if let Expr::Name { id, .. } = ast[value]
+        && let Some(tuple) = cx.virtual_tuple(id)
+        && let Expr::Tuple { elts, .. } | Expr::List { elts, .. } = ast[target]
+    {
+        cx.check_virtual_read(tuple);
+        let mark = cx.regs().top();
+        let values = cx.regs().reserve(tuple.len);
+        let location = cx.set_location(ast.span(value));
+        for index in 0..tuple.len {
+            cx.emit().ad(Op::MOVE, values.offset(index), Reg::new(tuple.first + index));
+        }
+        cx.restore_location(location);
+        for (index, &elt) in ast[elts].iter().enumerate() {
+            store(cx, elt, ExprDesc::Slot(values.offset(index as u32)));
+        }
+        cx.regs().release_to(mark);
+        return true;
+    }
+    false
 }
 
 /// `t1, …, tn = e1, …, en`: every value is evaluated before any target is assigned.

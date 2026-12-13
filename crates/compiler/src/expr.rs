@@ -118,6 +118,14 @@ fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
             cx.load_attr(object, attr)
         }
         Expr::Subscript { value, slice, .. } => {
+            if let Expr::Name { id, .. } = ast[value]
+                && let Some(tuple) = cx.virtual_tuple(id)
+                && let Some(index) = crate::scan::index(ast, slice)
+            {
+                cx.check_virtual_read(tuple);
+                let component = tuple.first + index.rem_euclid(tuple.len as i32) as u32;
+                return ExprDesc::Reloc(cx.emit().ad(Op::MOVE, Reg::PENDING, Reg::new(component)));
+            }
             if let Some(message) = warnings::subscripter(ast, value) {
                 cx.warn(ast.span(value), &message);
             }

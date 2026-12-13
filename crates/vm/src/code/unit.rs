@@ -80,6 +80,7 @@ pub fn to_unit(vm: &VmThread, code: Gc<Code>) -> Option<CodeUnit> {
         children,
         names: names.into_iter().map(String::into_boxed_str).collect(),
         slot_names: code.slot_names().to_vec(),
+        virtual_tuples: code.virtual_tuples().to_vec(),
         cells: code.cells().to_vec(),
         sites: Sites {
             attr: code.block_table(&code.block_tables().attr_names).to_vec(),

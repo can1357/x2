@@ -33,7 +33,7 @@ use abi::{Access, CmpFlags, Ins, Op, Operands, Role, SiteKind, Span as Window};
 
 use crate::code::{
     CallSite, CellDesc, CellIdx, CodeFlags, CodeUnit, ConstIdx, Constant, ExceptionEntry, Int, IterSite,
-    LimitError, Location, MAX_FRAMESIZE, NameIdx, PositionEntry, Sites,
+    LimitError, Location, MAX_FRAMESIZE, NameIdx, PositionEntry, Sites, VirtualTuple,
 };
 use crate::flow::{Flow, SlotSet, merge};
 use crate::operand::{Label, Operand, Reg, Site};
@@ -84,6 +84,8 @@ pub struct UnitMeta {
     pub framesize: u32,
     /// Name of every fixed slot.
     pub slot_names: Vec<NameIdx>,
+    /// Tuple locals reconstructed from hidden components.
+    pub virtual_tuples: Vec<VirtualTuple>,
     /// Docstring constant of a function.
     pub docstring: Option<ConstIdx>,
     /// Number of JavaScript parameters preceding the first default or rest parameter.
@@ -1246,6 +1248,7 @@ impl Emitter {
             children,
             names,
             slot_names: meta.slot_names,
+            virtual_tuples: meta.virtual_tuples,
             cells: mem::take(&mut self.cells),
             sites: mem::take(&mut self.sites),
             exceptions,
@@ -1995,6 +1998,7 @@ mod tests {
             nlocals: 0,
             framesize: 0,
             slot_names: Vec::new(),
+            virtual_tuples: Vec::new(),
             docstring: None,
             js_length: 0,
             js_source: None,

@@ -107,8 +107,16 @@ Code (GC object): argcount, kwonly, posonly, flags, nlocals, framesize, names, q
   kblock: KBASE points at K[0]; fixed negative slots hold
           kbase[-1] iter cache, [-2] item cache, [-3] call cache, [-4] global cache, [-5] attr cache, [-6] Code
   exception table, position table (line, end line, column, end column per instruction; PEP 657)
+  slots[]: name of each fixed frame slot
+  virtual_tuples[]: (named slot, first hidden component slot, arity), in named slot order
   loops[]: loop-header PC of every loop, plus hot[]: u16 counters (reserved for the JIT)
 ```
+
+A [virtual tuple local](../adr/0229-virtual-tuple-locals.md) keeps its name and an unbound
+slot; its one to eight components occupy consecutive hidden fixed slots. The bytecode reads
+and writes these components with `MOVE`. Canonical listings include the `virtual_tuples:`
+section when the table is nonempty, and assembly, the code cache, `co_code` and `code.replace`
+preserve it.
 
 **Inline caches**: five per-kind arrays (attr, global, call, item, iter) indexed by the operand. Each record keeps an immutable name/aux index and mutable guards. Guard rules are in `reports/00-synthesis.md` §3.4: attribute hit = type `version` + layout check; global hit = dict identity + `keys_version`, then reload the live value. Monomorphic only. A site that keeps missing reverts to the generic opcode.
 

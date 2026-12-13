@@ -24,7 +24,7 @@ use crate::modules::text;
 use crate::registry::TypeKey;
 use crate::state::VmThread;
 use abi::Value;
-use compiler::CellSource;
+use compiler::{CellSource, VirtualTuple};
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::native::{self, NativeObject};
@@ -184,6 +184,8 @@ fn proxy_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyRes
 enum Place {
     /// Fixed slot `index`; `cell` when the slot holds one of the code's own cells.
     Slot { index: usize, cell: bool },
+    /// A named tuple reconstructed from hidden fixed slots.
+    Virtual(VirtualTuple),
     /// Entry `index` of the function's closure.
     Free(usize),
 }
@@ -208,13 +210,11 @@ fn places(code: Gc<Code>) -> Vec<(Value, Place)> {
         {
             continue;
         }
-        result.push((
-            name,
-            Place::Slot {
-                index,
-                cell: is_cell(index),
-            },
-        ));
+        let place = code.virtual_tuple(index).map_or_else(
+            || Place::Slot { index, cell: is_cell(index) },
+            Place::Virtual,
+        );
+        result.push((name, place));
     }
     for index in callables::cellvar_indices(code) {
         let cell = code.cells()[index];
@@ -260,7 +260,7 @@ pub(super) unsafe fn has_hidden_locals(base: *mut Value, code: Gc<Code>) -> bool
         && places(code).iter().any(|&(_, place)| match place {
             // SAFETY: caller contract: a fixed slot of the live frame.
             Place::Slot { index, .. } => !unsafe { base.add(index).read() }.is_unbound(),
-            Place::Free(_) => false,
+            Place::Free(_) | Place::Virtual(_) => false,
         })
 }
 
@@ -374,6 +374,7 @@ fn closure_cell(function: Gc<Function>, index: usize) -> Option<Gc<ClosureCell>>
 /// The value of one local, or `None` while it is unbound (`framelocalsproxy_getval`).
 fn value_of(rt: &mut Rt, target: &Target, name: Value, place: Place) -> PyResult<Option<Value>> {
     let value = match place {
+        Place::Virtual(tuple) => return virtual_value(rt, target, name, tuple),
         Place::Free(index) => closure_cell(target.function, index).map(|cell| cell.get()),
         Place::Slot { index, cell } => {
             if let View::Names(names) = target.view {
@@ -391,6 +392,65 @@ fn value_of(rt: &mut Rt, target: &Target, name: Value, place: Place) -> PyResult
     Ok(value.filter(|value| !value.is_unbound()))
 }
 
+fn virtual_value(
+    rt: &mut Rt,
+    target: &Target,
+    name: Value,
+    tuple: VirtualTuple,
+) -> PyResult<Option<Value>> {
+    if let View::Names(names) = target.view {
+        return match dict::lookup(rt, names, name)? {
+            Some(value) => {
+                let items = Gc::<tuple::Tuple>::downcast(value).expect("stored virtual tuple");
+                tuple::from_slice(rt, tuple::as_slice(&items)).map(Some)
+            }
+            None => Ok(None),
+        };
+    }
+    let first = tuple.first as usize;
+    let Some(value) = raw_slot(target, first).filter(|value| !value.is_unbound()) else {
+        return Ok(None);
+    };
+    abi::rooted(rt, tuple.len as usize, |rt, values| {
+        values.set(0, value);
+        for index in 1..values.len() {
+            values.set(index, raw_slot(target, first + index).expect("virtual component slot"));
+        }
+        tuple::from_slice(rt, values).map(Some)
+    })
+}
+
+fn is_bound(rt: &mut Rt, target: &Target, name: Value, place: Place) -> PyResult<bool> {
+    if let Place::Virtual(tuple) = place {
+        return match target.view {
+            View::Names(names) => dict::contains(rt, names, name),
+            _ => Ok(raw_slot(target, tuple.first as usize).is_some_and(|value| !value.is_unbound())),
+        };
+    }
+    Ok(value_of(rt, target, name, place)?.is_some())
+}
+
+fn store_slot(
+    rt: &mut Rt,
+    view: View,
+    index: usize,
+    name: Value,
+    value: Value,
+) -> PyResult<()> {
+    match view {
+        // SAFETY: a running frame's fixed slots are inside the value stack, a GC root;
+        // fast locals are never cached, so the store needs no invalidation.
+        View::Stack(base) => unsafe { base.add(index).write(value) },
+        View::Image(object) => object.set_slot(rt, index, value),
+        View::Slots(slots) => {
+            let key = Value::int(index as i64).expect("slot index");
+            list::setitem(rt, slots, key, value)?;
+        }
+        View::Names(names) => dict::setitem(rt, names, name, value)?,
+    }
+    Ok(())
+}
+
 /// Stores one local (`framelocalsproxy_setitem` for a fast local).
 fn store(
     vm: &mut VmThread,
@@ -400,6 +460,22 @@ fn store(
     value: Value,
 ) -> PyResult<()> {
     match place {
+        Place::Virtual(tuple) => {
+            let count = tuple.len as usize;
+            let items = Gc::<tuple::Tuple>::downcast(value).filter(|items| tuple::len(*items) == count);
+            let Some(items) = items else {
+                return Err(vm.rt.raise(Exc::TypeError, format!(
+                    "virtual tuple local '{}' requires a tuple of length {count}",
+                    text(name).unwrap_or_default(),
+                )));
+            };
+            if let View::Names(names) = target.view {
+                return dict::setitem(&mut vm.rt, names, name, value);
+            }
+            for (index, &item) in tuple::as_slice(&items).iter().enumerate().rev() {
+                store_slot(&mut vm.rt, target.view, tuple.first as usize + index, name, item)?;
+            }
+        }
         Place::Free(index) => {
             if let Some(contents) = closure_cell(target.function, index) {
                 cell::set_external(&vm.rt, contents, value);
@@ -421,17 +497,7 @@ fn store(
             } else {
                 value
             };
-            match target.view {
-                // SAFETY: a running frame's fixed slots are inside the value stack, a GC root;
-                // fast locals are never cached, so the store needs no invalidation.
-                View::Stack(base) => unsafe { base.add(index).write(value) },
-                View::Image(object) => object.set_slot(&vm.rt, index, value),
-                View::Slots(slots) => {
-                    let key = Value::int(index as i64).expect("slot index");
-                    list::setitem(&mut vm.rt, slots, key, value)?;
-                }
-                View::Names(names) => dict::setitem(&mut vm.rt, names, name, value)?,
-            }
+            store_slot(&mut vm.rt, target.view, index, name, value)?;
         }
     }
     Ok(())
@@ -450,7 +516,7 @@ fn find(
     let mut found = false;
     for &(name, place) in places {
         if name == key {
-            if !read || value_of(rt, target, name, place)?.is_some() {
+            if !read || is_bound(rt, target, name, place)? {
                 return Ok(Some((name, place)));
             }
             found = true;
@@ -465,7 +531,7 @@ fn find(
         if name_hash != key_hash || !compare::compare_bool(rt, name, key, RichOp::Eq)? {
             continue;
         }
-        if !read || value_of(rt, target, name, place)?.is_some() {
+        if !read || is_bound(rt, target, name, place)? {
             return Ok(Some((name, place)));
         }
     }
@@ -476,24 +542,51 @@ fn extra(rt: &Rt, frame: Value) -> Option<Gc<Dict>> {
     Gc::<Dict>::exact(field(rt, frame, F_EXTRA))
 }
 
-/// The bound locals as `(name, value)` pairs, then the extra locals. Every value is reachable
-/// from the frame or its extra dict, so the pairs stay valid while the caller allocates.
-fn entries(vm: &mut VmThread, proxy: Value) -> PyResult<Vec<(Value, Value)>> {
+/// Visits bound local names and extra keys without materializing tuple values.
+fn each_key(vm: &mut VmThread, proxy: Value, mut visit: impl FnMut(Value)) -> PyResult<()> {
     let target = target(vm, proxy)?;
-    let code = target.function.code();
-    let mut result = Vec::new();
-    for (name, place) in places(code) {
-        if let Some(value) = value_of(&mut vm.rt, &target, name, place)? {
-            result.push((name, value));
+    for (name, place) in places(target.function.code()) {
+        if is_bound(&mut vm.rt, &target, name, place)? {
+            visit(name);
         }
     }
     if let Some(extra) = extra(&vm.rt, target.frame) {
         let mut cursor = 0;
-        while let Some(pair) = dict::next_item(extra, &mut cursor) {
-            result.push(pair);
+        while let Some((name, _)) = dict::next_item(extra, &mut cursor) {
+            visit(name);
         }
     }
-    Ok(result)
+    Ok(())
+}
+
+/// Lists values or pairs, rooting each freshly materialized tuple before allocating again.
+fn entries_list(vm: &mut VmThread, proxy: Value, pairs: bool) -> PyResult<Value> {
+    let target = target(vm, proxy)?;
+    abi::rooted(&mut vm.rt, 2, |rt, roots| {
+        let result = list::from_slice(rt, &[])?;
+        roots.set(0, result);
+        let output = Gc::<List>::exact(result).expect("new list");
+        let mut append = |rt: &mut Rt, name, value| -> PyResult<()> {
+            roots.set(1, value);
+            if pairs {
+                let pair = tuple::from_slice(rt, &[name, value])?;
+                roots.set(1, pair);
+            }
+            list::append(rt, output, roots[1])
+        };
+        for (name, place) in places(target.function.code()) {
+            if let Some(value) = value_of(rt, &target, name, place)? {
+                append(rt, name, value)?;
+            }
+        }
+        if let Some(extra) = extra(rt, target.frame) {
+            let mut cursor = 0;
+            while let Some((name, value)) = dict::next_item(extra, &mut cursor) {
+                append(rt, name, value)?;
+            }
+        }
+        Ok(result)
+    })
 }
 
 /// `locals()` of the running function frame at `base`: a new dict of its bound locals, in
@@ -512,14 +605,18 @@ pub(super) unsafe fn live_snapshot(
         view: View::Stack(base),
         js_row: js_row(vm, base, function),
     };
-    let result = dict::new(&mut vm.rt)?;
-    let output = Gc::<Dict>::exact(result).expect("new dict");
-    for (name, place) in places(function.code()) {
-        if let Some(value) = value_of(&mut vm.rt, &target, name, place)? {
-            dict::setitem(&mut vm.rt, output, name, value)?;
+    abi::rooted(&mut vm.rt, 2, |rt, roots| {
+        let result = dict::new(rt)?;
+        roots.set(0, result);
+        let output = Gc::<Dict>::exact(result).expect("new dict");
+        for (name, place) in places(function.code()) {
+            if let Some(value) = value_of(rt, &target, name, place)? {
+                roots.set(1, value);
+                dict::setitem(rt, output, name, value)?;
+            }
         }
-    }
-    Ok(result)
+        Ok(result)
+    })
 }
 
 /// `proxy[key]` (`framelocalsproxy_getitem`).
@@ -630,10 +727,8 @@ fn merge(vm: &mut VmThread, proxy: Value, other: Value) -> PyResult<bool> {
 }
 
 fn keys_list(vm: &mut VmThread, proxy: Value) -> PyResult<Value> {
-    let names: Vec<Value> = entries(vm, proxy)?
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
+    let mut names = Vec::new();
+    each_key(vm, proxy, |name| names.push(name))?;
     list::from_slice(&mut vm.rt, &names)
 }
 
@@ -658,7 +753,8 @@ fn proxy_contains(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
 }
 
 fn proxy_len(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let count = entries(vm_of(rt), this)?.len();
+    let mut count = 0;
+    each_key(vm_of(rt), this, |_| count += 1)?;
     Ok(Value::int(count as i64).expect("a local count fits an immediate"))
 }
 
@@ -673,33 +769,18 @@ fn proxy_iter(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn proxy_reversed(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let vm = vm_of(rt);
-    let names: Vec<Value> = entries(vm, this)?
-        .into_iter()
-        .rev()
-        .map(|(name, _)| name)
-        .collect();
+    let mut names = Vec::new();
+    each_key(vm, this, |name| names.push(name))?;
+    names.reverse();
     list::from_slice(&mut vm.rt, &names)
 }
 
 fn proxy_values(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let vm = vm_of(rt);
-    let values: Vec<Value> = entries(vm, this)?
-        .into_iter()
-        .map(|(_, value)| value)
-        .collect();
-    list::from_slice(&mut vm.rt, &values)
+    entries_list(vm_of(rt), this, false)
 }
 
 fn proxy_items(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let vm = vm_of(rt);
-    let pairs = entries(vm, this)?;
-    let result = list::from_slice(&mut vm.rt, &[])?;
-    let output = Gc::<List>::exact(result).expect("new list");
-    for (name, value) in pairs {
-        let pair = tuple::from_slice(&mut vm.rt, &[name, value])?;
-        list::append(&mut vm.rt, output, pair)?;
-    }
-    Ok(result)
+    entries_list(vm_of(rt), this, true)
 }
 
 fn proxy_copy(rt: &mut Rt, this: Value) -> PyResult<Value> {

@@ -220,6 +220,14 @@ pub fn write_block<L: Listing + ?Sized>(
         }
         out.push('\n');
     }
+    if !code.virtual_tuples.is_empty() {
+        out.push_str("  virtual_tuples: ");
+        for (i, tuple) in code.virtual_tuples.iter().enumerate() {
+            separator(out, i);
+            write!(out, "r{} r{} {}", tuple.slot, tuple.first, tuple.len)?;
+        }
+        out.push('\n');
+    }
     if !code.cells.is_empty() {
         out.push_str("  cells: ");
         for (i, cell) in code.cells.iter().enumerate() {

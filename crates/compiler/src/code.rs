@@ -688,6 +688,17 @@ pub struct PositionEntry {
     pub location: Location,
 }
 
+/// A Python local represented by consecutive fixed component slots instead of a tuple.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtualTuple {
+    /// The named local's unbound slot.
+    pub slot: u32,
+    /// The first hidden component slot.
+    pub first: u32,
+    /// The tuple's arity.
+    pub len: u32,
+}
+
 /// Everything the runtime needs to build one `Code` object.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CodeUnit {
@@ -723,6 +734,8 @@ pub struct CodeUnit {
     pub names: Vec<Box<str>>,
     /// Name of every fixed slot `0 .. nlocals`, for error messages and frame introspection.
     pub slot_names: Vec<NameIdx>,
+    /// Tuple locals reconstructed from hidden components, in named slot order.
+    pub virtual_tuples: Vec<VirtualTuple>,
     /// Cell and free-variable descriptors.
     ///
     /// `Slot` cells first, then `Closure` cells in closure order.

@@ -43,7 +43,7 @@ use fast_hash::FastMap;
 use crate::code::{
     CallSite, CellDesc, CellSource, ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant,
     EnvSpec, ExceptionEntry, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, Location, NameIdx,
-    PositionEntry, Sites,
+    PositionEntry, Sites, VirtualTuple,
 };
 use crate::decode::StepSites;
 
@@ -53,7 +53,7 @@ use crate::decode::StepSites;
 /// without verifying again (ADR 0033). Edits to the compiler's, front end's, `abi`'s and
 /// `unicode`'s sources change [`magic`] by themselves (the build script hashes them); bump this
 /// for a deliberate format change.
-pub const FORMAT_VERSION: u32 = 15;
+pub const FORMAT_VERSION: u32 = 16;
 
 /// The first bytes of every blob.
 const TAG: [u8; 4] = *b"X2CO";
@@ -61,9 +61,9 @@ const TAG: [u8; 4] = *b"X2CO";
 /// Deepest nesting of child units accepted (the compiler's own nesting limit is lower).
 const MAX_DEPTH: usize = 256;
 
-/// The smallest unit: three string indices, seven scalars, thirteen table counts, the item
+/// The smallest unit: three string indices, seven scalars, fourteen table counts, the item
 /// count, the docstring index, the child and constant counts, and the position-width byte.
-const MIN_UNIT_BYTES: usize = 4 * (3 + 7 + 13 + 2 + 2 + 3) + 1;
+const MIN_UNIT_BYTES: usize = 4 * (3 + 7 + 14 + 2 + 2 + 3) + 1;
 
 /// The index a blob stores for "none": a call site without keyword names, a unit without a
 /// docstring (the runtime's `NO_KWNAMES` has the same value).
@@ -446,6 +446,14 @@ impl Record<4> for ConstIdx {
     #[inline]
     fn read(bytes: &[u8; 4]) -> Self {
         Self::new(u32::from_le_bytes(*bytes))
+    }
+}
+
+impl Record<12> for VirtualTuple {
+    #[inline]
+    fn read(bytes: &[u8; 12]) -> Self {
+        let [slot, first, len] = words(bytes);
+        Self { slot, first, len }
     }
 }
 
@@ -873,6 +881,11 @@ impl<'a> UnitView<'a> {
         self.records(self.header.slot_names)
     }
 
+    /// [`CodeUnit::virtual_tuples`].
+    pub fn virtual_tuples(&self) -> Records<'a, VirtualTuple, 12> {
+        self.records(self.header.virtual_tuples)
+    }
+
     /// [`CodeUnit::cells`].
     pub fn cells(&self) -> Records<'a, CellDesc, 9> {
         self.records(self.header.cells)
@@ -1074,6 +1087,7 @@ impl<'a> UnitView<'a> {
             children,
             names: self.names().map(text).collect::<Result<_, _>>()?,
             slot_names: self.slot_names().collect(),
+            virtual_tuples: self.virtual_tuples().collect(),
             cells: self.cells().collect(),
             sites: Sites {
                 attr: self.attr_names().collect(),
@@ -1160,6 +1174,7 @@ struct Header {
     code: Span,
     names: Span,
     slot_names: Span,
+    virtual_tuples: Span,
     cells: Span,
     attr: Span,
     fields: Span,
@@ -1502,6 +1517,12 @@ impl Writer {
                 .map(|name| strings.add(name.as_bytes(), true)),
         );
         self.indices(unit.slot_names.iter().map(|name| name.raw()));
+        self.count(unit.virtual_tuples.len());
+        for tuple in &unit.virtual_tuples {
+            self.u32(tuple.slot);
+            self.u32(tuple.first);
+            self.u32(tuple.len);
+        }
         self.count(unit.cells.len());
         for cell in &unit.cells {
             self.u32(cell.name.raw());
@@ -1842,6 +1863,7 @@ impl<'a, const INDEXED: bool> Reader<'a, INDEXED> {
         let code = self.span(4)?;
         let names = self.span(4)?;
         let slot_names = self.span(4)?;
+        let virtual_tuples = self.span(12)?;
         let cells = self.span(9)?;
         let attr = self.span(4)?;
         let fields = self.span(4)?;
@@ -1872,6 +1894,7 @@ impl<'a, const INDEXED: bool> Reader<'a, INDEXED> {
             code,
             names,
             slot_names,
+            virtual_tuples,
             cells,
             attr,
             fields,

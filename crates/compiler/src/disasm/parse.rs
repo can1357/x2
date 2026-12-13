@@ -13,7 +13,7 @@ use super::CODE_FLAGS;
 use crate::code::{
     CallSite, CellDesc, CellSource, ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant,
     EnvSpec, ExceptionEntry, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, Location, NameIdx,
-    PositionEntry, Sites,
+    PositionEntry, Sites, VirtualTuple,
 };
 use crate::opflags::*;
 
@@ -191,11 +191,13 @@ fn parse_block<'a>(header: Line<'a>, body: &[Line<'a>]) -> Result<Block<'a>> {
         filename: filename.into_owned().into_boxed_str(),
         first_line, flags, argcount, posonly, kwonly, nlocals, framesize,
         code: Vec::new(), consts: Vec::new(), children: Vec::new(), names: Vec::new(),
-        slot_names: Vec::new(), cells: Vec::new(), sites: Sites::default(), exceptions: Vec::new(),
+        slot_names: Vec::new(), virtual_tuples: Vec::new(), cells: Vec::new(), sites: Sites::default(),
+        exceptions: Vec::new(),
         positions: Vec::new(), loops: Vec::new(), docstring: None, live_tops: Vec::new(),
     };
     let mut child_count = None;
     let mut slots = None;
+    let mut virtual_tuples = None;
     let mut cells = None;
     let mut sites = None;
     let mut consts = None;
@@ -224,6 +226,7 @@ fn parse_block<'a>(header: Line<'a>, body: &[Line<'a>]) -> Result<Block<'a>> {
                 let value = value.strip_prefix(' ').unwrap_or(value);
                 let field = match key {
                     "slots" => &mut slots,
+                    "virtual_tuples" => &mut virtual_tuples,
                     "cells" => &mut cells,
                     "sites" => &mut sites,
                     "names" => &mut names,
@@ -249,6 +252,17 @@ fn parse_block<'a>(header: Line<'a>, body: &[Line<'a>]) -> Result<Block<'a>> {
     if let Some((line, text)) = slots {
         for (i, entry) in list(text).enumerate() {
             unit.slot_names.push(name_index(line, &unit.names, line.entry(entry, "r", i)?, Some(&names))?);
+        }
+    }
+    if let Some((line, text)) = virtual_tuples {
+        for entry in list(text) {
+            let (slot, rest) = word(entry);
+            let (first, len) = word(rest);
+            unit.virtual_tuples.push(VirtualTuple {
+                slot: line.index(slot, "r")?,
+                first: line.index(first, "r")?,
+                len: line.number(len)?,
+            });
         }
     }
     if let Some((line, text)) = cells {

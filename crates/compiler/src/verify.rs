@@ -128,6 +128,9 @@ fn verify_unit(code: &CodeUnit) -> Result<(), VerifyError> {
                         format!("register r{value} exceeds the frame"),
                     ));
                 }
+                Role::Reg(_) if touches_virtual_name(code, value as u32, value + 1) => {
+                    return Err(error(code, pc, "reg", "operand names a virtual tuple slot"));
+                }
                 Role::Window(_, span) => verify_window(code, ins, value, span)?,
                 Role::Const if value >= code.consts.len() as u64 => {
                     return Err(error(
@@ -332,6 +335,41 @@ fn verify_frame(code: &CodeUnit) -> Result<(), VerifyError> {
             "slot or cell descriptor references an absent name",
         ));
     }
+    if !code.virtual_tuples.is_empty() {
+        owned.extend(code.cells.iter().filter_map(|cell| cell.source.local_slot()));
+        verify_virtual_tuples(code, params as u32, owned)?;
+    }
+    Ok(())
+}
+
+/// Virtual slots are disjoint non-parameter, non-cell slots with hidden components.
+fn verify_virtual_tuples(
+    code: &CodeUnit,
+    clear_start: u32,
+    mut occupied: BTreeSet<u32>,
+) -> Result<(), VerifyError> {
+    let bad = || error(code, None, "frame", "invalid virtual tuple slot layout");
+    if code.flags.contains(CodeFlags::JS) || !code.flags.contains(CodeFlags::OPTIMIZED) {
+        return Err(bad());
+    }
+    let hidden = |slot: u32| code.name(code.slot_names[slot as usize]).starts_with('.');
+    let mut next_slot = clear_start;
+    let mut next_component = clear_start;
+    for tuple in &code.virtual_tuples {
+        let end = tuple.first.checked_add(tuple.len).ok_or_else(bad)?;
+        if !(1..=8).contains(&tuple.len)
+            || tuple.slot < next_slot
+            || tuple.slot >= code.nlocals
+            || tuple.first < next_component
+            || end > code.nlocals
+            || !occupied.insert(tuple.slot)
+            || !(tuple.first..end).all(|slot| hidden(slot) && occupied.insert(slot))
+        {
+            return Err(bad());
+        }
+        next_slot = tuple.slot + 1;
+        next_component = end;
+    }
     Ok(())
 }
 
@@ -497,6 +535,12 @@ fn verify_local_operands(code: &CodeUnit, ins: &Instruction) -> Result<(), Verif
     Ok(())
 }
 
+fn touches_virtual_name(code: &CodeUnit, start: u32, end: u64) -> bool {
+    let tuples = &code.virtual_tuples;
+    let index = tuples.partition_point(|tuple| tuple.slot < start);
+    tuples.get(index).is_some_and(|tuple| u64::from(tuple.slot) < end)
+}
+
 fn verify_window(
     code: &CodeUnit,
     ins: &Instruction,
@@ -525,6 +569,10 @@ fn verify_window(
             "window",
             format!("{span:?} window r{base} + {size} is invalid"),
         ));
+    }
+    let start = if call { base - 4 } else { base };
+    if touches_virtual_name(code, start as u32, base + size) {
+        return Err(error(code, Some(ins.pc), "window", "window covers a virtual tuple slot"));
     }
     Ok(())
 }
@@ -949,6 +997,7 @@ fn verify_tables(
             || !boundary(instructions, entry.target)
             || (entry.start..entry.end).contains(&entry.target)
             || entry.exc_dst >= code.framesize
+            || touches_virtual_name(code, entry.exc_dst, u64::from(entry.exc_dst) + 1)
         {
             return Err(error(
                 code,

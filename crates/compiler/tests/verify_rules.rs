@@ -32,6 +32,7 @@ fn unit(body: &[Ins]) -> CodeUnit {
         children: Vec::new(),
         names: Vec::new(),
         slot_names: Vec::new(),
+        virtual_tuples: Vec::new(),
         cells: Vec::new(),
         sites: Sites::default(),
         exceptions: Vec::new(),

@@ -2067,7 +2067,9 @@ fn bind_unbound_locals(vm: &mut VmThread, base: *mut Value, code: &Code) -> PyRe
         let name = code.slot_name(slot);
         let hidden = Gc::<objects::string::Str>::downcast(name)
             .is_some_and(|name| objects::string::code_points(name).next() == Some(u32::from('.')));
-        if !hidden && reg(base, slot).is_unbound() {
+        let tuple = code.virtual_tuple(slot);
+        let first = tuple.map_or(slot, |tuple| tuple.first as usize);
+        if (!hidden || tuple.is_some()) && reg(base, first).is_unbound() {
             slots.push(slot);
         }
     }
@@ -2082,8 +2084,12 @@ fn bind_unbound_locals(vm: &mut VmThread, base: *mut Value, code: &Code) -> PyRe
         1,
     )?;
     for slot in slots {
-        // SAFETY: a fixed slot of the live frame; `None` is an immediate, so no barrier.
-        unsafe { base.add(slot).write(Value::NONE) };
+        let (first, len) = code.virtual_tuple(slot)
+            .map_or((slot, 1), |tuple| (tuple.first as usize, tuple.len as usize));
+        for index in first..first + len {
+            // SAFETY: a fixed slot of the live frame; `None` is an immediate, so no barrier.
+            unsafe { base.add(index).write(Value::NONE) };
+        }
     }
     Ok(())
 }

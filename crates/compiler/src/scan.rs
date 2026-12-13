@@ -1,4 +1,8 @@
-//! Collects the annotated assignments the compiler records for annotation functions.
+//! AST scans for annotated assignments and virtual tuple locals.
+
+mod tuples;
+
+pub(crate) use tuples::{index, virtual_tuples};
 
 use frontend::ast::{Ast, List, Stmt, StmtId};
 

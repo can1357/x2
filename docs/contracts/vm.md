@@ -1031,8 +1031,9 @@ co_cellvars co_freevars co_names co_consts co_stacksize co_code co_linetable co_
 co_positions() replace() __repr__` with the derivations in the `code` module docs.
 
 **Bytecode attributes.** CPython bytecode is unavailable for ordinary x2 code objects (ADR 0011): `co_code` and
-`_co_code_adaptive` are x2's opaque bytecode (CPython `NOP` units carrying `x2w\x02`, a build
-magic, canonical words and position-based execution tables). `co_linetable` encodes the same
+`_co_code_adaptive` are x2's opaque bytecode (CPython `NOP` units carrying `x2w\x04`, a build
+magic, canonical words and position-based execution tables, including the virtual tuple
+descriptors of [ADR 0229](../adr/0229-virtual-tuple-locals.md)). `co_linetable` encodes the same
 locations as `co_positions()` in CPython's location format, one code unit per x2 word, not per
 opaque `NOP`. `co_exceptiontable` is `b""` and `co_lnotab` is gone. `replace()` accepts opaque
 bytecode and the code object's own location table. `types.CodeType(...)` decodes the payload

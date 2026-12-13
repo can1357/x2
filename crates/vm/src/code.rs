@@ -84,7 +84,7 @@ use compiler::cache::{Blob, CachedStr, ConstView, NarrowPosition, Record, Record
 use compiler::{
     CallSite, CellDesc, CellSource, CodeFlags, CodeUnit, ConstIdx, Constant, ExceptionEntry,
     FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, LiveCode, LiveSets, Location, NameIdx,
-    PositionEntry,
+    PositionEntry, VirtualTuple,
 };
 use gc::Tracer;
 use objects::dict::Dict;
@@ -651,6 +651,7 @@ struct BlockTables {
     /// What each iterator site iterates for.
     iter_kinds: Table<IterSite>,
     slot_names: Table<NameIdx>,
+    virtual_tuples: Table<VirtualTuple>,
     exceptions: Table<ExceptionEntry>,
     /// The live tops: one byte per word when `framesize` fits a byte, else two
     /// ([`Self::live_tops_wide`] views the same table).
@@ -669,6 +670,7 @@ impl BlockTables {
         call_kwnames: Table::EMPTY,
         iter_kinds: Table::EMPTY,
         slot_names: Table::EMPTY,
+        virtual_tuples: Table::EMPTY,
         exceptions: Table::EMPTY,
         live_tops_narrow: Table::EMPTY,
         positions: Table::EMPTY,
@@ -2038,6 +2040,25 @@ impl Code {
         self.block_table(&self.block_tables().slot_names)
     }
 
+    /// Tuple locals reconstructed from fixed component slots, in named slot order.
+    pub const fn virtual_tuples(&self) -> &[VirtualTuple] {
+        self.block_table(&self.block_tables().virtual_tuples)
+    }
+
+    /// The virtual tuple for a named fixed slot, if any.
+    pub fn virtual_tuple(&self, slot: usize) -> Option<VirtualTuple> {
+        let tuples = self.virtual_tuples();
+        let index = tuples.binary_search_by_key(&slot, |tuple| tuple.slot as usize).ok()?;
+        Some(tuples[index])
+    }
+
+    /// Whether a fixed slot is a private component of a virtual tuple.
+    pub fn is_virtual_component(&self, slot: usize) -> bool {
+        let tuples = self.virtual_tuples();
+        let index = tuples.partition_point(|tuple| tuple.first as usize <= slot);
+        index > 0 && slot < (tuples[index - 1].first + tuples[index - 1].len) as usize
+    }
+
     /// The interned name of fixed slot `slot` (for `UnboundLocalError` messages).
     pub fn slot_name(&self, slot: usize) -> Value {
         self.name_at(self.slot_names()[slot])
@@ -3087,6 +3108,7 @@ fn prepare_unit(
             consts: &roots[2..],
             canon: Part::Slice(&unit.code),
             slot_names: Part::Slice(&unit.slot_names),
+            virtual_tuples: Part::Slice(&unit.virtual_tuples),
             cells: Part::Slice(&unit.cells),
             exceptions: Part::Slice(&unit.exceptions),
             tops: if u8::try_from(unit.framesize).is_ok() {
@@ -3535,6 +3557,7 @@ fn prepare_block(
         consts,
         canon: Part::Blob(unit.code()),
         slot_names: Part::Blob(unit.slot_names()),
+        virtual_tuples: Part::Blob(unit.virtual_tuples()),
         cells: Part::Blob(unit.cells()),
         exceptions: Part::Blob(unit.exceptions()),
         tops: if u8::try_from(unit.framesize()).is_ok() {
@@ -3806,6 +3829,8 @@ struct BlockParts<'a> {
     canon: Part<'a, Ins, 4>,
     /// Fixed-slot names.
     slot_names: Part<'a, NameIdx, 4>,
+    /// Virtual tuple descriptors.
+    virtual_tuples: Part<'a, VirtualTuple, 12>,
     /// Cell descriptors.
     cells: Part<'a, CellDesc, 9>,
     /// Exception table.
@@ -3871,6 +3896,7 @@ fn build_block(
         parts.consts.len(),
         parts.canon.len(),
         parts.slot_names.len(),
+        parts.virtual_tuples.len(),
         parts.cells.len(),
         parts.exceptions.len(),
         tops_len,
@@ -3919,6 +3945,7 @@ fn build_block(
     let exceptions = plan.reserve::<ExceptionEntry>(parts.exceptions.len());
     let cells = plan.reserve::<CellDesc>(parts.cells.len());
     let slot_names = plan.reserve::<NameIdx>(parts.slot_names.len());
+    let virtual_tuples = plan.reserve::<VirtualTuple>(parts.virtual_tuples.len());
     let loops = plan.reserve::<u32>(parts.loops.len());
     let attr_names = plan.reserve::<NameIdx>(parts.attr_names.len());
     let global_names = plan.reserve::<NameIdx>(parts.global_names.len());
@@ -4046,6 +4073,9 @@ fn build_block(
         let slot_names_len = parts.slot_names.len();
         tables.slot_names
             .place(base, slot_names, slot_names_len, parts.slot_names.iter());
+        tables.virtual_tuples.place(
+            base, virtual_tuples, parts.virtual_tuples.len(), parts.virtual_tuples.iter(),
+        );
         tables.loops
             .place(base, loops, parts.loops.len(), parts.loops.iter());
         let attr_len = parts.attr_names.len();
@@ -4632,6 +4662,7 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
                 .as_deref()
                 .unwrap_or_else(|| code.slot_names()),
         ),
+        virtual_tuples: Part::Slice(code.virtual_tuples()),
         cells: Part::Slice(changes.cells.as_deref().unwrap_or_else(|| code.cells())),
         exceptions: Part::Slice(code.exceptions()),
         // `build_block` fills exactly one of the two live-top tables.

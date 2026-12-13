@@ -112,6 +112,7 @@ pub fn function_unit(name: &str, params: &[&str], code: Vec<Ins>) -> CodeUnit {
         children: Vec::new(),
         names: params.iter().map(|&param| param.into()).collect(),
         slot_names: (0..count).map(NameIdx::new).collect(),
+        virtual_tuples: Vec::new(),
         cells: Vec::new(),
         sites: Sites::default(),
         exceptions: Vec::new(),

@@ -26,6 +26,17 @@ BASE+0… parameters, other locals, then temporaries; `Code.framesize` slots
 - **F7** Argument binding: `fast_arity` match takes the exact-positional path (`receiver_arity` when the call's receiver leads the values, which also admits `JavaScript` code whose slot 0 is `this`). Everything else (keywords, defaults, `*args`, `**kwargs`, keyword-only, positional-only) goes to one binder in Rust, which is the only implementation of Python's binding rules.
 - **F8** Generators and coroutines own a saved slot array. Resume copies it onto the stack above `top` as a GEN frame; yield copies it back. Generator code keeps its generator object in local slot 0. This is deliberately simple; revisit only if profiles show the copy.
 
+## Local views
+
+A [virtual tuple local](../adr/0229-virtual-tuple-locals.md) has a public name but stores its
+components in hidden fixed slots. These slots are scanned, copied into generator images and
+kept in popped frame snapshots like other fixed locals. `frame.f_locals` and frame snapshots
+(`locals()`, `vars()` without an argument, and argument-less `dir()` for the names) omit the
+component names. The named local is unbound until component zero is bound; reading a bound
+local materializes a fresh tuple. Writing through `frame.f_locals` is allowed only with a
+tuple of the recorded arity, whose items replace the components. Other values raise
+`TypeError`.
+
 Exceptions (report 06 §4.5):
 
 - Python exceptions are never Rust panics or native unwinding. Helpers return `Value::ERR` with the exception in `th.exc`; handlers return `Ctl::Raise`.

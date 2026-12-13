@@ -601,14 +601,15 @@ code_int_getters!(
 );
 
 /// The fixed slots of `co_varnames`, in its order: the parameters (cells included), then the
-/// other local slots that do not hold cells.
+/// other local slots that do not hold cells or private virtual tuple components.
 pub(crate) fn local_slots(code: Gc<Code>) -> impl Iterator<Item = usize> {
     (code.param_base()..code.nlocals()).filter(move |&slot| {
         slot < code.clear_start()
-            || !code
-                .cells()
-                .iter()
-                .any(|cell| cell.source.local_slot() == Some(slot as u32))
+            || (!code.is_virtual_component(slot)
+                && !code
+                    .cells()
+                    .iter()
+                    .any(|cell| cell.source.local_slot() == Some(slot as u32)))
     })
 }
 

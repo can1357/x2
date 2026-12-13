@@ -9,7 +9,7 @@ use compiler::cpython::linetable::location_runs;
 use compiler::{
     CallSite, CellDesc, CellSource, ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant,
     ExceptionEntry, FunctionInputs, FunctionSpec, Intrinsic, IterSite, Location, NameIdx,
-    PositionEntry, Sites, decode, live_tops, verify,
+    PositionEntry, Sites, VirtualTuple, decode, live_tops, verify,
 };
 use frontend::ast::PyString;
 use objects::bytes::{self, Bytes};
@@ -29,7 +29,7 @@ use crate::state::VmThread;
 /// CPython 3.15's NOP, used for every opcode byte of the carrier.
 const NOP: u8 = 25;
 /// Format and version of the unwrapped payload.
-const TAG: [u8; 4] = *b"x2w\x03";
+const TAG: [u8; 4] = *b"x2w\x04";
 /// No entry in the referenced table (or `__build_class__` in the global sites table).
 const NONE: u32 = u32::MAX;
 /// An unused global cache site, as distinct from a `LOAD_BUILD_CLASS` site.
@@ -221,6 +221,12 @@ pub fn encode(code: Gc<Code>) -> Vec<u8> {
         }
     }
     out.indices(slots.into_iter());
+    out.len(code.virtual_tuples().len());
+    for tuple in code.virtual_tuples() {
+        out.u32(tuple.slot);
+        out.u32(tuple.first);
+        out.u32(tuple.len);
+    }
     out.len(code.cells().len());
     for (cell, position) in code.cells().iter().zip(cell_positions) {
         let (kind, source, public) = match cell.source {
@@ -550,6 +556,9 @@ fn read_body(input: &mut Reader<'_>, fields: &[Value; 18], ints: [i64; 18]) -> O
     if slots.len() != nlocals as usize {
         return None;
     }
+    let virtual_tuples = input.vector(12, |input| {
+        Some(VirtualTuple { slot: input.u32()?, first: input.u32()?, len: input.u32()? })
+    })?;
     let cell_records =
         input.vector(9, |input| Some((input.byte()?, input.u32()?, input.u32()?)))?;
     let attr_refs = input.indices()?;
@@ -717,7 +726,9 @@ fn read_body(input: &mut Reader<'_>, fields: &[Value; 18], ints: [i64; 18]) -> O
     let clear_start = clear_start as usize;
     let mut next_var = 0;
     let mut slot_names = Vec::with_capacity(slots.len());
-    for (slot, public) in slots.into_iter().enumerate() {
+    let mut components = virtual_tuples.iter().peekable();
+    let mut hidden_names = Vec::new();
+    for (slot, &public) in slots.iter().enumerate() {
         let name = if slot < param_base as usize {
             if public != NONE {
                 return None;
@@ -728,6 +739,21 @@ fn read_body(input: &mut Reader<'_>, fields: &[Value; 18], ints: [i64; 18]) -> O
                 return None;
             }
             cellvars[cell as usize]
+        } else if public == NONE {
+            let tuple = components.peek()?;
+            let component = slot.checked_sub(tuple.first as usize)?;
+            if component >= tuple.len as usize {
+                return None;
+            }
+            let owner = *slots.get(tuple.slot as usize)?;
+            let index = varnames.get(owner as usize)?.index();
+            let text = Gc::<Str>::downcast(names[index])?;
+            let name = append(&mut names, Value::NONE)?;
+            hidden_names.push((name, format!(".{}{component}", &*text).into_boxed_str()));
+            if component + 1 == tuple.len as usize {
+                components.next();
+            }
+            name
         } else {
             if public as usize != next_var {
                 return None;
@@ -737,7 +763,7 @@ fn read_body(input: &mut Reader<'_>, fields: &[Value; 18], ints: [i64; 18]) -> O
         };
         slot_names.push(name);
     }
-    if next_var != varnames.len() {
+    if next_var != varnames.len() || components.next().is_some() {
         return None;
     }
 
@@ -749,6 +775,9 @@ fn read_body(input: &mut Reader<'_>, fields: &[Value; 18], ints: [i64; 18]) -> O
     // Preserve the Python objects separately (including strings with lone surrogates).
     let mut verifier_names = vec![Box::<str>::default(); names.len()];
     verifier_names[synthetic_global.index()] = "__build_class__".into();
+    for (index, name) in hidden_names {
+        verifier_names[index.index()] = name;
+    }
     let qualname = Gc::<Str>::downcast(fields[12])?.to_string().into();
     let unit = CodeUnit {
         name: Box::default(),
@@ -766,6 +795,7 @@ fn read_body(input: &mut Reader<'_>, fields: &[Value; 18], ints: [i64; 18]) -> O
         children,
         names: verifier_names,
         slot_names,
+        virtual_tuples,
         cells,
         sites: Sites {
             attr,
@@ -898,6 +928,7 @@ fn child_skeleton(closure: u32) -> CodeUnit {
         children: Vec::new(),
         names: vec![Box::default()],
         slot_names: Vec::new(),
+        virtual_tuples: Vec::new(),
         cells: (0..closure)
             .map(|index| CellDesc {
                 name: NameIdx::new(0),
@@ -1003,6 +1034,7 @@ fn load(vm: &mut VmThread, body: Body, fields: &[Value; 18]) -> PyResult<Value> 
             consts: &roots[2..],
             canon: Part::Slice(&unit.code),
             slot_names: Part::Slice(&unit.slot_names),
+            virtual_tuples: Part::Slice(&unit.virtual_tuples),
             cells: Part::Slice(&unit.cells),
             exceptions: Part::Slice(&unit.exceptions),
             positions: BlockPositions::Wide(Part::Slice(&unit.positions)),

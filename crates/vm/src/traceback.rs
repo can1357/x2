@@ -39,7 +39,8 @@
 //! `f_back` of a running frame's object is its caller's frame object, made on access.
 //! `f_locals` is the namespace itself for module and class bodies; for functions it is a
 //! `FrameLocalsProxy` (PEP 667, [`FRAME_LOCALS_PROXY_TYPE`]) reading and writing the running
-//! frame's slots and cells, then the copy, plus the frame object's extra locals. A running
+//! frame's slots and cells, then the copy, plus the frame object's extra locals. Virtual
+//! tuple locals are materialized from their component slots in either view. A running
 //! generator's frame object is its [`generator_frame`]. While tracing, a frame object handed
 //! out by the tracer is the one reused ([`crate::trace::cached_frame`]).
 //!
@@ -1832,9 +1833,15 @@ fn f_clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
             GenState::Suspended => "cannot clear a suspended frame",
             GenState::Running => "cannot clear an executing frame",
             GenState::Finished => {
+                let code = object.func().code();
                 for index in 0..object.image_capacity() {
-                    // SAFETY: in range of the image; `None` is an immediate, so no barrier.
-                    unsafe { object.slots().add(index).write(Value::NONE) };
+                    let value = if code.is_virtual_component(index) || code.virtual_tuple(index).is_some() {
+                        Value::UNBOUND
+                    } else {
+                        Value::NONE
+                    };
+                    // SAFETY: in range of the image; immediate values need no barrier.
+                    unsafe { object.slots().add(index).write(value) };
                 }
                 return Ok(Value::NONE);
             }

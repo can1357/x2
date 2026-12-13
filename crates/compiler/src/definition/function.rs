@@ -283,7 +283,7 @@ fn annotate_input(cx: &mut Compiler<'_>, function: &mut FunctionBuilder, stmt: S
 /// The code of a `def` body; a leading string literal is the docstring, which the body does
 /// not lower (at `-OO` it lowers as a constant expression statement, as in CPython).
 fn body_code(cx: &mut Compiler<'_>, stmt: StmtId, body: List<StmtId>) -> CodeUnit {
-    cx.nested_unit(ScopeKey::Function(stmt), |cx| {
+    cx.nested_function(stmt, body, |cx| {
         let docstring = cx.docstring(body);
         if let Some((_, doc)) = docstring {
             let doc = doc_constant(cx, doc);
