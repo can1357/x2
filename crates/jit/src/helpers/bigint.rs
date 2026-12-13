@@ -95,6 +95,15 @@ pub struct FusedSite {
 }
 
 impl FusedSite {
+    /// Reports the values the site's last run handed back: the loop body's next run may
+    /// take their storage (see [`fused`]), so the collector must not reclaim them before,
+    /// whatever the trace still holds.
+    pub(crate) fn report(&self, roots: &mut gc::Roots<'_>) {
+        // SAFETY: collections run at safepoints; a run in progress writes `out` only after
+        // its last allocation.
+        roots.values(unsafe { &*self.out.get() });
+    }
+
     pub(crate) fn new(compiled: Compiled) -> Self {
         Self {
             compiled,

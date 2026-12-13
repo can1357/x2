@@ -661,8 +661,8 @@ pub struct Trace {
     pub exit_counts: Vec<Cell<u32>>,
     /// Heap values the machine code embeds (rooted).
     roots: Box<[Value]>,
-    /// The fused big-int regions the code names by address (`opt::bigfuse`).
-    #[expect(dead_code, reason = "owned for the machine code, which holds the addresses")]
+    /// The fused big-int regions the code names by address (`opt::bigfuse`), owned for the
+    /// machine code; their held values are roots ([`Self::report_fused`]).
     fused: Box<[crate::ir::FusedSiteRef]>,
     /// A minor has reported the immutable constants: every heap value in `roots` is old.
     constants_promoted: Cell<bool>,
@@ -1003,6 +1003,14 @@ impl Trace {
             self.constants_promoted.set(true);
         }
         roots.values(&self.roots);
+    }
+
+    /// Reports the values the fused big-int regions' sites hold (every collection: they
+    /// change with every run).
+    pub(crate) fn report_fused(&self, roots: &mut Roots<'_>) {
+        for site in &self.fused {
+            site.0.report(roots);
+        }
     }
 
     /// Raises the extent an entry checks to cover `top` slots and `frames` inlined frames

@@ -34,6 +34,12 @@
 # STDOUT: True
 # STDOUT: ((401, 199033073, 549755813888), (401, 199098509, 549755813888), (23, 8388480, 8388480)) ((401, 199033073, 549755813888), None, (23, 8388480, 8388480)) ((401, 199033073, 549755813888), (401, 199098509, 549755813888), (23, 8388480, 8388480))
 # STDOUT: [((401, 198967592, 549755813888), None, "unsupported operand type(s) for +: 'int' and 'str'")]
+# STDOUT: 60 60 30763287
+# STDOUT: 60 60 30763287
+# STDOUT: 60 60 30763287
+# STDOUT: 60 60
+# STDOUT: (20603, 138453491, 577241531437) True
+# STDOUT: (129, 279052102, 674449866452) (3005, 392517074, 824633720831) True True int
 # STDOUT: True (3000, 697614733, 1099511627775)
 # Fused big-int regions (jit-ir.md §2.1): chains of exact-int &, |, ^, +, - and << walked
 # limb by limb in one call, outputs reusing dead storage. Every case checks values against
@@ -303,6 +309,96 @@ def mid_chain():
     print(log)
 
 
+MYERS_VALID = (1 << 4000) - 1
+MYERS_TBL = [(0x9E3779B97F4A7C15 * (k + 1)) ** 70 & MYERS_VALID for k in range(4)]
+
+
+def kept_in_dict(codes, d):
+    valid, tbl = MYERS_VALID, MYERS_TBL
+    pv, mv = valid, 0
+    for c in codes:
+        d[len(d)] = pv
+        eq = tbl[c]
+        xv = eq | mv
+        xh = (((eq & pv) + pv) ^ pv) | eq
+        ph = (mv | ((xh | pv) ^ valid)) << 1
+        mh = (pv & xh) << 1
+        pv = (mh | ((xv | ph) ^ valid)) & valid
+        mv = ph & xv
+    return list(d.values())
+
+
+def kept_in_set(codes, s):
+    valid, tbl = MYERS_VALID, MYERS_TBL
+    pv, mv = valid, 0
+    for c in codes:
+        s.add(pv)
+        eq = tbl[c]
+        xv = eq | mv
+        xh = (((eq & pv) + pv) ^ pv) | eq
+        ph = (mv | ((xh | pv) ^ valid)) << 1
+        mh = (pv & xh) << 1
+        pv = (mh | ((xv | ph) ^ valid)) & valid
+        mv = ph & xv
+    return list(s)
+
+
+def kept_in_list(codes, lst):
+    valid, tbl = MYERS_VALID, MYERS_TBL
+    pv, mv = valid, 0
+    for c in codes:
+        lst.insert(0, pv)
+        eq = tbl[c]
+        xv = eq | mv
+        xh = (((eq & pv) + pv) ^ pv) | eq
+        ph = (mv | ((xh | pv) ^ valid)) << 1
+        mh = (pv & xh) << 1
+        pv = (mh | ((xv | ph) ^ valid)) & valid
+        mv = ph & xv
+    return lst
+
+
+def kept_by_helpers():
+    # The carried value stored through a helper call (a dict, set or list insert) before
+    # the next iteration: the body copy must not reuse that value's storage.
+    codes = bytes(k % 4 for k in range(60))
+    s = set()
+    for vals in (kept_in_dict(codes, {}), kept_in_set(codes, s), kept_in_list(codes, [])):
+        print(len(vals), len({id(v) for v in vals}), sum(v % 1000003 for v in vals))
+    print(sum(1 for v in s if v in s), sum(1 for v in list(s) if v in set(s)))
+
+
+def handed_back():
+    # A small region runs on the interpreter's kernels, which hand an operand back
+    # (`x & x` is `x`, `t | 0` is `t`): the carried value is then a list's item. The next,
+    # wider run takes the limb loop and must not reuse that item's storage.
+    gen = lcg(23)
+    xs = [bits(gen, 19900 + 64 * i) for i in range(12)]
+    snap = [hex(x) for x in xs]
+    w = 0
+    for i in bytes(range(len(xs))):
+        x = xs[i]
+        w = (x & x) | (w ^ w)
+    print(digest(w), [hex(x) for x in xs] == snap)
+
+
+def collapsing():
+    # A carried wide value whose next value is small (an immediate, an i128 or a two-limb
+    # magnitude) while the loop runs over wide operands: built without allocating once the
+    # loop has written the storage it reuses.
+    wide = (1 << 3000) - 1
+    masks = [wide, (1 << 127) - 1, wide, (1 << 128) - 1, wide, (1 << 62) - 1, wide, 0, wide, (1 << 64) - 1]
+    gen = lcg(17)
+    k = bits(gen, 2990)
+    x = wide
+    acc = 0
+    for i in bytes(n % len(masks) for n in range(72)):
+        y = (x ^ k) & masks[i]
+        x = (y + (y << 1) + 5) ^ (k & masks[i])
+        acc = acc ^ (x << 3)
+    print(digest(x), digest(acc), x == int(str(x)), hash(x) == hash(int(str(x))), type(x).__name__)
+
+
 def observers():
     import tracemalloc
     gen = lcg(9)
@@ -328,4 +424,7 @@ identities()
 replayed()
 kept_outside()
 mid_chain()
+kept_by_helpers()
+handed_back()
+collapsing()
 observers()

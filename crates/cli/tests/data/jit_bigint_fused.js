@@ -91,6 +91,101 @@ for (const n of [1, 63, 64, 65, 128, 129, 300, 1000, 4096, 16384, 20000]) {
   console.log(digest(w), digest(acc), digest(o), x === y);
 }
 
+// A loop whose body copy writes its outputs into the previous iteration's values, and the
+// same loop storing its carried value (a Map, a Set, an array's front) before the next
+// iteration, whose storage the body copy must then leave alone.
+function carried(tbl, valid, codes) {
+  let pv = valid;
+  let mv = 0n;
+  for (let i = 0; i < codes.length; i++) {
+    const eq = tbl[codes[i]];
+    const xv = eq | mv;
+    const xh = (((eq & pv) + pv) ^ pv) | eq;
+    const ph = (mv | ((xh | pv) ^ valid)) << 1n;
+    const mh = (pv & xh) << 1n;
+    pv = (mh | ((xv | ph) ^ valid)) & valid;
+    mv = ph & xv;
+  }
+  return [pv, mv];
+}
+function keptInMap(tbl, valid, codes, map) {
+  let pv = valid;
+  let mv = 0n;
+  for (let i = 0; i < codes.length; i++) {
+    map.set(i, pv);
+    const eq = tbl[codes[i]];
+    const xv = eq | mv;
+    const xh = (((eq & pv) + pv) ^ pv) | eq;
+    const ph = (mv | ((xh | pv) ^ valid)) << 1n;
+    const mh = (pv & xh) << 1n;
+    pv = (mh | ((xv | ph) ^ valid)) & valid;
+    mv = ph & xv;
+  }
+  return map;
+}
+function keptInSet(tbl, valid, codes, set) {
+  let pv = valid;
+  let mv = 0n;
+  for (let i = 0; i < codes.length; i++) {
+    set.add(pv);
+    const eq = tbl[codes[i]];
+    const xv = eq | mv;
+    const xh = (((eq & pv) + pv) ^ pv) | eq;
+    const ph = (mv | ((xh | pv) ^ valid)) << 1n;
+    const mh = (pv & xh) << 1n;
+    pv = (mh | ((xv | ph) ^ valid)) & valid;
+    mv = ph & xv;
+  }
+  return set;
+}
+function keptInArray(tbl, valid, codes, arr) {
+  let pv = valid;
+  let mv = 0n;
+  for (let i = 0; i < codes.length; i++) {
+    arr.unshift(pv);
+    const eq = tbl[codes[i]];
+    const xv = eq | mv;
+    const xh = (((eq & pv) + pv) ^ pv) | eq;
+    const ph = (mv | ((xh | pv) ^ valid)) << 1n;
+    const mh = (pv & xh) << 1n;
+    pv = (mh | ((xv | ph) ^ valid)) & valid;
+    mv = ph & xv;
+  }
+  return arr;
+}
+{
+  const valid = (1n << 4000n) - 1n;
+  const tbl = [0, 1, 2, 3].map(() => bits(next, 4000) & valid);
+  const codes = Array.from({ length: 60 }, (_, k) => k % 4);
+  const [pv, mv] = carried(tbl, valid, codes);
+  console.log(digest(pv), digest(mv));
+  const sum = (vs) => [...vs].reduce((s, v) => (s + (v % 1000003n)) % 1000000007n, 0n);
+  const map = keptInMap(tbl, valid, codes, new Map());
+  const set = keptInSet(tbl, valid, codes, new Set());
+  const arr = keptInArray(tbl, valid, codes, []);
+  console.log(map.size, sum(map.values()), set.size, [...set].filter((v) => set.has(v)).length, sum(set));
+  console.log(arr.length, sum(arr), arr[59] === valid);
+}
+
+// A carried wide value whose next value is small while the operands stay wide.
+function collapsing(masks, k) {
+  let x = masks[0];
+  let acc = 0n;
+  for (let n = 0; n < 72; n++) {
+    const m = masks[n % 10];
+    const y = (x ^ k) & m;
+    x = (y + (y << 1n) + 5n) ^ (k & m);
+    acc = acc ^ (x << 3n);
+  }
+  return [x, acc];
+}
+{
+  const wide = (1n << 3000n) - 1n;
+  const masks = [wide, (1n << 127n) - 1n, wide, (1n << 128n) - 1n, wide, (1n << 62n) - 1n, wide, 0n, wide, (1n << 64n) - 1n];
+  const [x, acc] = collapsing(masks, bits(next, 2990));
+  console.log(digest(x), digest(acc), x === BigInt(x.toString()), typeof x);
+}
+
 // STDOUT: 1 true 1:0:0 1:0:0
 // STDOUT: 63 true 2:19:19 16:77fffffa:ffffffe4
 // STDOUT: 64 true 1:1:1 16:ffdfffff:fbf7fff8
@@ -104,3 +199,7 @@ for (const n of [1, 63, 64, 65, 128, 129, 300, 1000, 4096, 16384, 20000]) {
 // STDOUT: 20000 true 5000:ffffffff:00000000 5000:e3ffffff:fdffffbf
 // STDOUT: 178:4f0c35d3:e2d8e78a 2:-2:-2 false true
 // STDOUT: 226:7f71f867:b339bff8 749:92df00dc:20f71f14 725:11f10ad6:7d887c91 true
+// STDOUT: 1000:ffffffff:566ae295 17:10266644:a9140102
+// STDOUT: 60 29027885n 60 60 29027885n
+// STDOUT: 60 29027885n true
+// STDOUT: 33:12222010:e5353b7d 752:17ffffff:a879a5d0 true bigint

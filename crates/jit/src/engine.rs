@@ -6778,6 +6778,7 @@ impl JitEngine for Engine {
             if !weak {
                 trace.report_constants(roots);
             }
+            trace.report_fused(roots);
             roots.label(|_| format!("JIT trace {}'s code object or constants", trace.id));
         }
         // Every patched word must outlive its anchor: armed stitch anchors (a return
@@ -6802,6 +6803,7 @@ impl JitEngine for Engine {
                 roots.object(code.as_ptr());
             }
             trace.report_constants(roots);
+            trace.report_fused(roots);
             roots.label(|_| format!("retired JIT trace {}'s code object or constants", trace.id));
         }
         if let Some(compiler) = self.compiler.get() {

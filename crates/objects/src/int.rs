@@ -176,6 +176,34 @@ impl BigInt {
         unsafe { (*object.header_ptr().as_ptr()).set_aux(aux) };
     }
 
+    /// Rewrites an exclusively owned inline-magnitude object (a slot of at least three limbs)
+    /// to hold `±(hi:lo)` in the heap form [`from_limbs`] gives such a value: inline `i128`,
+    /// else a two-limb magnitude. Nothing is allocated.
+    ///
+    /// # Safety
+    /// `object` must be exclusively owned and hold an inline magnitude of at least three limbs.
+    pub(crate) unsafe fn set_owned_small(object: Gc<Self>, negative: bool, lo: u64, hi: u64) {
+        let magnitude = u128::from(lo) | u128::from(hi) << 64;
+        let inline = match i128::try_from(magnitude) {
+            Ok(value) => Some(if negative { -value } else { value }),
+            Err(_) if negative && magnitude == 1 << 127 => Some(i128::MIN),
+            Err(_) => None,
+        };
+        // SAFETY: exclusive ownership; the slot holds at least three payload words.
+        unsafe {
+            match inline {
+                Some(value) => {
+                    write_inline(object, value);
+                    (*object.header_ptr().as_ptr()).set_aux(0);
+                }
+                None => {
+                    object.as_ptr().add(1).cast::<[u64; 2]>().write([lo, hi]);
+                    (*object.header_ptr().as_ptr()).set_aux(2 | if negative { NEGATIVE } else { 0 });
+                }
+            }
+        }
+    }
+
     /// The low two's-complement word, without materializing an arbitrary-precision temporary.
     #[inline]
     pub fn low_u64(&self) -> u64 {

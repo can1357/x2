@@ -593,9 +593,27 @@ fn limbs(
                 unsafe { BigInt::set_owned_magnitude(obj, negative, len) };
                 owned |= 1 << o;
             }
-            _ => {
-                // At most two limbs (a slot's would be at least three): built below, after
-                // every slot's header is final.
+            Some(obj) => {
+                // A small value from a slot: the kernel has written the slots (a donor's old
+                // value is gone), so nothing from here on may fail and ask for a replay. An
+                // immediate, else the slot itself rewritten in place, allocates nothing.
+                let (lo, hi) = (words[0], if len > 1 { words[1] } else { 0 });
+                let immediate = (!compiled.js && hi == 0 && lo <= i64::MAX as u64)
+                    .then(|| Value::int(if negative { -(lo as i64) } else { lo as i64 }))
+                    .flatten();
+                results[o] = match immediate {
+                    Some(value) => value,
+                    None => {
+                        // SAFETY: exclusively owned (fresh or donated) with a slot of at least
+                        // three limbs; nothing reads its old payload any more.
+                        unsafe { BigInt::set_owned_small(obj, negative, lo, hi) };
+                        results[o]
+                    }
+                };
+            }
+            None => {
+                // At most two limbs on the stack (`n < 3`: no slot was written, so a failed
+                // allocation may still ask for a replay): built below.
                 let mut small = [0; 2];
                 small[..len].copy_from_slice(&words[..len]);
                 stack_out[o] = small;

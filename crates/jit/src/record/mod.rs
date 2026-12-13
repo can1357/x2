@@ -2151,7 +2151,23 @@ impl Recorder {
     /// big-int regions repeat, so they pay off on narrower operands.
     fn finish_arithmetic_of(&mut self, looping: bool) {
         if !self.knobs.nosink {
-            crate::opt::bigfuse::fuse(&mut self.ir, &self.int_widths, looping);
+            if let Some(map) = crate::opt::bigfuse::fuse(&mut self.ir, &self.int_widths, looping) {
+                // Keep the recorder's refs naming the same instructions.
+                let remap = |r: IrRef| match r.0.checked_sub(crate::ir::REF_BIAS) {
+                    Some(i) if usize::from(i) < map.len() => map[usize::from(i)],
+                    _ => r,
+                };
+                let dropped = IrRef(crate::ir::REF_BIAS);
+                self.identity_guards.retain_mut(|r| {
+                    *r = remap(*r);
+                    *r != dropped
+                });
+                let ir = &self.ir;
+                self.int_widths.retain_mut(|(r, _)| {
+                    *r = remap(*r);
+                    *r != dropped && ir.op(*r) != IrOp::XLOAD
+                });
+            }
             crate::opt::bigint::fuse(&mut self.ir);
         }
         dce::dce(&mut self.ir);

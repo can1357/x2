@@ -380,7 +380,10 @@ fn plan(buf: &IrBuf, uses: &Uses, region: Region, wide: &dyn Fn(IrRef) -> bool) 
 /// that closes as a loop (`looping`) fuses any run: the loop body's copy reuses its outputs'
 /// storage. Elsewhere a run runs once per entry with fresh outputs and pays off only on wide
 /// values: one of its operations must have seen [`MIN_BITS`].
-pub(crate) fn fuse(buf: &mut IrBuf, widths: &[(IrRef, u64)], looping: bool) {
+///
+/// Returns the old-to-new ref map when the buffer was renumbered; a dropped instruction maps
+/// to `IrRef(REF_BIAS)`, a region's output to the load of its value.
+pub(crate) fn fuse(buf: &mut IrBuf, widths: &[(IrRef, u64)], looping: bool) -> Option<Vec<IrRef>> {
     let wide = |call: IrRef| looping || widths.iter().any(|&(r, bits)| r == call && bits >= MIN_BITS);
     let mut any = false;
     let mut at = IrRef::FIRST;
@@ -392,7 +395,7 @@ pub(crate) fn fuse(buf: &mut IrBuf, widths: &[(IrRef, u64)], looping: bool) {
         at = IrRef(at.0 + 1);
     }
     if !any {
-        return;
+        return None;
     }
     let uses = Uses::of(buf);
     let mut plans: Vec<Plan> = Vec::new();
@@ -436,12 +439,12 @@ pub(crate) fn fuse(buf: &mut IrBuf, widths: &[(IrRef, u64)], looping: bool) {
     }
     close(&mut region, &mut plans);
     if plans.is_empty() {
-        return;
+        return None;
     }
-    let _ = rewrite(buf, plans);
+    rewrite(buf, plans)
 }
 
-fn rewrite(buf: &mut IrBuf, plans: Vec<Plan>) -> Option<()> {
+fn rewrite(buf: &mut IrBuf, plans: Vec<Plan>) -> Option<Vec<IrRef>> {
     let null = buf.kptr(0).ok()?;
     let mut sites = Vec::with_capacity(plans.len());
     let mut offsets = Vec::new();
@@ -532,7 +535,7 @@ fn rewrite(buf: &mut IrBuf, plans: Vec<Plan>) -> Option<()> {
         buf.snap_mut(n as u32)?.ins = start;
     }
     buf.fused_sites.extend(sites.into_iter().map(|(site, _)| crate::ir::FusedSiteRef(site)));
-    Some(())
+    Some(map)
 }
 
 /// A fused call: its site constant's ref and address, its value arguments, its guard and
@@ -541,7 +544,8 @@ struct Call {
     call: IrRef,
     root: IrRef,
     site: u64,
-    args: Vec<IrRef>,
+    /// The `CARG` pairs of the argument chain, `root` first.
+    cargs: Vec<IrRef>,
     guard: IrRef,
     outputs: [Option<IrRef>; MAX_OUTPUTS],
 }
@@ -557,15 +561,12 @@ fn fused_call(buf: &IrBuf, call: IrRef) -> Option<Call> {
         return None;
     }
     let site = buf.const_raw(buf.ins(root).ref2())?;
-    let mut args = Vec::new();
+    let mut cargs = vec![root];
     let mut link = buf.ins(root).ref1();
     while !link.is_const() && buf.op(link) == IrOp::CARG {
-        let carg = buf.ins(link);
-        args.push(carg.ref2());
-        link = carg.ref1();
+        cargs.push(link);
+        link = buf.ins(link).ref1();
     }
-    args.push(link);
-    args.reverse();
     let guard = IrRef(call.0 + 1);
     let g = buf.ins(guard);
     if g.op() != IrOp::NE || g.ref1() != call {
@@ -598,7 +599,26 @@ fn fused_call(buf: &IrBuf, call: IrRef) -> Option<Call> {
         outputs[offset / 8] = Some(at);
         at = IrRef(at.0 + 1);
     }
-    Some(Call { call, root, site, args, guard, outputs })
+    Some(Call { call, root, site, cargs, guard, outputs })
+}
+
+/// Whether `u`, reading a value, keeps nothing of it from `before` on: one of `readers`, or
+/// a guard, load, address or pure operation (no call, no call argument) before `before`
+/// whose users (`depth` levels deep) do the same.
+fn inspects(buf: &IrBuf, uses: &Uses, readers: &[IrRef], before: IrRef, u: IrRef, depth: u8) -> bool {
+    if readers.contains(&u) {
+        return true;
+    }
+    let op = buf.op(u);
+    let plain = matches!(op.info().class, OpClass::Guard | OpClass::Load | OpClass::Addr | OpClass::Pure)
+        && !op.is_call()
+        && op != IrOp::CARG;
+    plain
+        && u < before
+        && depth > 0
+        && uses.users[usize::from(u.0 - REF_BIAS)]
+            .iter()
+            .all(|&v| inspects(buf, uses, readers, before, v, depth - 1))
 }
 
 /// Lets the loop body's copy of each fused region write an output into the storage of the
@@ -606,9 +626,12 @@ fn fused_call(buf: &IrBuf, call: IrRef) -> Option<Call> {
 /// [`FusedSite`]). Runs after the loop optimisation and pairing, before sinking.
 ///
 /// For output `o` of a region whose pre-roll copy `F` hands back `p` and whose body copy
-/// `F'` hands back `b`, joined by `PHI p b`: `b` is read by nothing but the `PHI`, `p` by
-/// nothing but `PHI`s and `F'`'s arguments, no exit after `F'`'s guard restores `p`, and
-/// `F'` itself roots `p` (an argument, or its guard's snapshot). Then each body iteration's
+/// `F'` hands back `b`, joined by `PHI p b`: `b` is read by nothing but that `PHI`; `p` by
+/// nothing but that `PHI`, `F'`'s own argument chain, for JavaScript the chains of the
+/// body's regions before `F'`, and inspections before `F'` that keep nothing
+/// ([`inspects`]); every other use (a store helper's argument, another `PHI`) is an escape.
+/// No exit after `F'`'s guard restores `p`. The site reports `p` to the collector, so it
+/// stays allocated though the trace may hold it no longer. Then each body iteration's
 /// `p` is the value the region's previous run handed back, which nothing can reach any
 /// more once `F'` starts. That needs the region to run once per iteration and nothing but
 /// the trace to run it between iterations: one copy on each side of `LOOP`, and no
@@ -641,6 +664,18 @@ pub(crate) fn donate(buf: &mut IrBuf) {
     }
     let uses = Uses::of(buf);
     let users = |r: IrRef| &uses.users[usize::from(r.0 - REF_BIAS)];
+    // Each pair of a call's argument chain feeds only the next one (the root the call).
+    let private_chain = |c: &Call| {
+        c.cargs.iter().enumerate().all(|(i, &carg)| {
+            let next = if i == 0 { c.call } else { c.cargs[i - 1] };
+            users(carg).iter().all(|&u| u == next)
+        })
+    };
+    let js = |site: u64| {
+        buf.fused_sites
+            .iter()
+            .any(|s| std::rc::Rc::as_ptr(&s.0) as u64 == site && s.0.compiled.js)
+    };
     let mut changes = Vec::new();
     for f2 in &body {
         let same: Vec<&Call> = pre.iter().filter(|c| c.site == f2.site).collect();
@@ -648,17 +683,36 @@ pub(crate) fn donate(buf: &mut IrBuf) {
             continue;
         }
         let f1 = same[0];
-        let Some(guard_snap) = buf.snapshot_at(f2.guard) else { continue };
+        if !private_chain(f2) {
+            continue;
+        }
+        // The pairs that may read `p`: the copy's own chain and, for JavaScript, the chains
+        // of the body's other regions that run before it. A JavaScript run never hands an
+        // operand back (no per-operation fallback; the i128 path never sees a slot-sized
+        // value), so nothing they produce can be `p`; a Python run's kernels may (`x & x`).
+        let mut readers: Vec<IrRef> = f2.cargs.clone();
+        if js(f2.site) {
+            for c in &body {
+                if c.call < f2.call && js(c.site) && private_chain(c) {
+                    readers.extend_from_slice(&c.cargs);
+                }
+            }
+        }
+        // ... or an inspection that runs before the copy and keeps nothing: a guard, load,
+        // address or pure operation (a JavaScript loop re-checks its carried BigInts'
+        // types) whose results only such readers use.
+        let reads = |u: IrRef| inspects(buf, &uses, &readers, f2.call, u, 4);
         let snaps = buf.snaps();
         let mut mask = 0_u8;
         for o in 0..MAX_OUTPUTS {
             let (Some(p), Some(b)) = (f1.outputs[o], f2.outputs[o]) else { continue };
-            let phi = |r: IrRef| buf.op(r) == IrOp::PHI;
-            let joined = users(b).iter().any(|&u| phi(u) && buf.ins(u).ref1() == p && buf.ins(u).ref2() == b);
-            let chain_of_f2 = |u: IrRef| u > lp && u < f2.call && buf.op(u) == IrOp::CARG;
-            if !joined
-                || !users(b).iter().all(|&u| phi(u))
-                || !users(p).iter().all(|&u| phi(u) || chain_of_f2(u))
+            // Whitelist: `PHI(p, b)` and the copy's own argument chain read `p` and `b`;
+            // anything else (a store helper's argument, another PHI, any instruction) is an
+            // escape.
+            let own_phi = |u: IrRef| buf.op(u) == IrOp::PHI && buf.ins(u).ref1() == p && buf.ins(u).ref2() == b;
+            if !users(b).iter().any(|&u| own_phi(u))
+                || !users(b).iter().all(|&u| own_phi(u))
+                || !users(p).iter().all(|&u| own_phi(u) || reads(u))
             {
                 continue;
             }
@@ -669,8 +723,9 @@ pub(crate) fn donate(buf: &mut IrBuf) {
                 let to = snaps.get(n + 1).map_or(buf.nins(), |s| s.ins);
                 (from.0..to.0).any(|r| buf.ins(IrRef(r)).t.is_guard())
             });
-            let rooted = f2.args.contains(&p) || restores(guard_snap as usize);
-            if exits_after || !rooted {
+            // (`p` stays allocated without the trace holding it: the site reports it to the
+            // collector, `FusedSite::report`.)
+            if exits_after {
                 continue;
             }
             mask |= 1 << o;

@@ -746,13 +746,31 @@ fn python_bigint_chains_fuse_into_one_limb_loop() {
     for helper in ["call:int_and", "call:int_or", "call:int_xor", "call:int_add", "call:int_lshift"] {
         assert!(!listing.contains(helper), "{helper} left:\n{listing}");
     }
-    let donating = listing
+    assert_eq!(donating_sites(&listing), 1, "the body copy donates:\n{listing}");
+}
+
+/// Fused regions whose body copy reuses its outputs' storage: their site constant is tagged.
+fn donating_sites(listing: &str) -> usize {
+    listing
         .lines()
         .filter(|l| l.contains(" KPTR 0x"))
         .filter_map(|l| l.rsplit(" 0x").next())
         .filter(|hex| u64::from_str_radix(hex.trim(), 16).is_ok_and(|a| a & 1 == 1))
-        .count();
-    assert_eq!(donating, 1, "the body copy donates:\n{listing}");
+        .count()
+}
+
+/// The same chain on JS BigInts fuses too, and its body copy donates although the loop
+/// re-checks its carried BigInts' types first.
+#[test]
+fn javascript_bigint_chains_fuse_and_reuse_storage() {
+    let program = data!("jit_shape_bigint_fused.js");
+    for tier in TIERS {
+        assert_eq!(run(tier, program).0, "4000 1009 246912n 138498n\n", "under {tier:?}");
+    }
+    let listing = ir_listing(program);
+    assert!(listing.contains("call:int_fused5"), "{listing}");
+    assert!(!listing.contains("call:js_bigint_binary"), "an operator left:\n{listing}");
+    assert!(donating_sites(&listing) >= 1, "no body copy donates:\n{listing}");
 }
 
 #[test]

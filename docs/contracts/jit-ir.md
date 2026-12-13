@@ -235,18 +235,27 @@ beyond `INLINE_LIMBS` falls back to the interpreter's kernels one operation at a
 JavaScript replays). Operands that all fit an i128, with every value of the region within it,
 are computed on i128s; a Python region with too little work for the limb loop's setup also
 takes the interpreter's exact-int kernels one operation at a time. A limb-loop output is a
-fresh (or donated) inline magnitude, an immediate or i128 when small, never one of the
-operands; the kernels may hand an operand back (`x & x`), so the site records which outputs
-of its last run it made for itself (`FusedSite::owned`) and only those may be donated.
+fresh (or donated) inline magnitude, never one of the operands; a value that ends up within
+two limbs is an immediate or, once the loop has written its slot, that slot rewritten in
+place to the small heap form, so nothing after the first write into a donated slot can fail
+(and ask for a replay that would read it). The kernels may hand an operand back (`x & x`),
+so the site records which outputs of its last run it made for itself (`FusedSite::owned`)
+and only those may be donated.
 
 The limb loop reads every input limb `j` before it writes any output limb `j`, so an output
 may overwrite an operand in place. After the loop optimisation and pairing, `opt::bigfuse::
 donate` lets the loop body's copy `F'` of a region write output `o` into the storage of the
 value the region handed back as output `o` the iteration before (`FusedSite::out`), by tagging
 its site constant: for the pre-roll copy's output `p` and the body copy's `b` joined by `PHI p
-b`, `b` is read by nothing but the `PHI`, `p` by nothing but `PHI`s and `F'`'s arguments, no
-guard after `F'`'s guard has a snapshot that restores `p`, and `F'` roots `p` (an argument, or
-its guard's snapshot). The trace must hold exactly one copy of the region on each side of
+b`, `b` is read by nothing but that `PHI`, and `p` by nothing but that `PHI`, the `CARG`s of
+`F'`'s own argument chain (each feeding only the next), for JavaScript also the chains of the
+body's regions before `F'` (a JavaScript run never hands an operand back), and inspections
+before `F'` that keep nothing (guards, loads, address and pure operations whose users are
+the same: a JavaScript loop's `UNBOX` and type guard on its carried BigInts). Any other use,
+such as a store helper's argument (`dict_set`, `set.add`, `list.insert`), is an escape. No
+guard after `F'`'s guard has a snapshot that restores `p`. The trace need not hold `p` until
+`F'`: every trace (retired ones too) reports its sites' held outputs to the collector at
+every collection (`Trace::report_fused`). The trace must hold exactly one copy of the region on each side of
 `LOOP` and no instruction that runs guest code (`CALLG`, a helper with `Effects::PYTHON`), so
 nothing else runs the region between iterations; side traces and entries reach the body only
 through the pre-roll, which never donates. A region declining (null) writes nothing.
