@@ -1543,6 +1543,7 @@ impl Events {
             Loc::Field { .. } => &[IrOp::FSTORE, IrOp::XSTORE],
             Loc::Item { .. } => &[IrOp::ASTORE, IrOp::XSTORE],
             Loc::Inline { .. } => &[IrOp::ISTORE, IrOp::XSTORE],
+            Loc::Raw { .. } if life == Life::Version => &[IrOp::XSTORE],
             Loc::Raw { .. } => &[IrOp::FSTORE, IrOp::ASTORE, IrOp::ISTORE, IrOp::XSTORE],
         };
         let calls: &[IrOp] = match life {

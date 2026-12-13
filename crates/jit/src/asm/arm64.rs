@@ -3923,11 +3923,29 @@ fn store(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
         }
         return cx.be.emit(enc::ldst(store_op(size), gpr(src), addr));
     }
+    // A narrowing raw-integer `CONV` (e.g. `i64 -> u32`) leaves the low `width` bytes
+    // unchanged, which `strb`/`strh`/`str w` stores directly without an extra truncation move.
+    let mut store_val = value;
+    if !value_word && !value.is_const() && value > cx.fuseref {
+        let vins = cx.ir.ins(value);
+        if vins.op() == IrOp::CONV
+            && !vins.t.is_guard()
+            && !vins.t.is_phi()
+            && !has_reg(cx.reg(value))
+            && cx.spill(value) == 0
+            && conv_src(vins.op2).base().is_raw_int()
+            && conv_dst(vins.op2).base().is_raw_int()
+            && conv_src(vins.op2).base().width() >= width
+            && !vins.ref1().is_const()
+        {
+            store_val = vins.ref1();
+        }
+    }
     // Allocate the source before the address; neither may evict the other.
-    let src = if value.is_const() || vt.is_prim() {
+    let src = if store_val.is_const() || vt.is_prim() {
         None
     } else {
-        Some(cx.alloc1(value, cx.class(value))?)
+        Some(cx.alloc1(store_val, cx.class(store_val))?)
     };
     let avoid = src.map_or(RegSet::EMPTY, RegSet::single);
     let addr = mem_operand_avoiding(cx, ins.ref1(), size, avoid)?;

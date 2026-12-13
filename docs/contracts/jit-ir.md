@@ -382,7 +382,7 @@ set), **M** guard bit mandatory.
 | 98 | `F32PACK` | ref | — | N | u32 | Round a `flt` to binary32 and return its IEEE bits; a NaN gives the canonical binary32 NaN `0x7fc0_0000 \| sign` (§2). |
 | 99 | `F32UNPACK` | ref | — | N | flt | Widen `u32` binary32 bits; a NaN keeps its sign and payload (quieted, §2). |
 | 100–103 | `CMPEQ`, `CMPNE`, `CMPLT`, `CMPLE` | ref | ref | N | bool | Compare like-typed `int`, `i64` or `flt` operands without specializing the result; unordered floats satisfy only inequality. |
-| 104 | `SELECT` | ref | ref | N | any but nil | op1 an unboxed `bool`, op2 `CARG a b` of two values of the result's type (the `CARG` emits no code): `a` when op1 holds, else `b`; both are computed before it. Folds to the value for a pair of one value or a compare of constants; a `bool` select of two sign tests of one `flt` (`c ? x <= 0 : 0 <= x`, either order, or `<` for both) to one sign test of `SELECT c (CARG -x x)`. Backends select without a branch (arm64 `csel`/`fcsel`; x86-64 `cmov`, a short branch around a move for `flt`) and fuse a compare only selects use into the select's flags (arm64 fuses every non-PHI `CMPxx` of the select's section; a fused or materialized compare of the pair an earlier compare set the flags for, with nothing between that writes them, reads those flags). |
+| 104 | `SELECT` | ref | ref | N | any but nil | op1 an unboxed `bool`, op2 `CARG a b` of two values of the result's type (the `CARG` emits no code): `a` when op1 holds, else `b`; both are computed before it. Folds to the value for a pair of one value or a compare of constants; for signed integer types (`int`, `i64`; never `flt`), a select of the operands of a `CMPLT`/`CMPLE` folds to `MIN` (`(x, y)`) or `MAX` (`(y, x)`); a `bool` select of two sign tests of one `flt` (`c ? x <= 0 : 0 <= x`, either order, or `<` for both) folds to one sign test of `SELECT c (CARG -x x)`. Backends select without a branch (arm64 `csel`/`fcsel`; x86-64 `cmov`, a short branch around a move for `flt`) and fuse a compare only selects use into the select's flags (arm64 fuses every non-PHI `CMPxx` of the select's section; a fused or materialized compare of the pair an earlier compare set the flags for, with nothing between that writes them, reads those flags). |
 | 105 | `BSWAP` | ref | — | N | `u16`, `i32`, `u32`, `i64`, `flt` | Reverse the bytes of a raw word, including NaN payload bits for `flt`. |
 | 106 | `FTOI32` | ref | — | N | `u32` | JavaScript `ToUint32` of a `flt`: truncate towards zero, then reduce modulo 2³²; NaN and infinities give zero. |
 | 107 | `ATLOAD` | ref | — | S | `u8`, `u16`, `u32`, `i32` | Sequentially consistent load of the raw element at address op1. |
@@ -3314,27 +3314,33 @@ least `c > INT_MIN`; the base is at most `limit - 1 + inclusive`, where the guar
 term at most `INT_MAX`. A base's `+ 1` under a strict back-edge or bound guard is left to
 `narrow`.
 
-**Widened conversions (`loop_::widen`).** A body `CONV int.i64` of exact int arithmetic (a
-checked `ADDOV`/`SUBOV`/`MULOV`, exact where the trace goes on; a plain `ADD`/`SUB`/`MUL`,
-exact by this contract; a `MIN`/`MAX`; an int `SELECT` of such, four levels deep) is copied as
-the same `i64` arithmetic of widened or converted operands, so the indices of one counter
-share its conversion and a value stored back each iteration (`min(left + 1, …)` into a typed
-array) carries no `<< 17`/`>> 17` shifts. A pre-roll instruction FOLD/CSE returns
-for a converted operand stands for its previous iteration's value, as for any copy: a `PHI`
-candidate. A body snapshot that no copied instruction can exit through (no guard, nothing but
-pure, address and non-call load operations, flags 0) gives way to the next one
-(`loop_::drop_exitless`), so the values only it held, such as the int indices a widened
-conversion replaced, die.
+**Widened conversions (`loop_::widen`, `loop_::widen_cmp`).** A body `CONV int.i64` of exact int
+arithmetic (a checked `ADDOV`/`SUBOV`/`MULOV`, exact where the trace goes on; a plain
+`ADD`/`SUB`/`MUL`, exact by this contract; a `MIN`/`MAX`; an int `SELECT` of such, four levels
+deep) is copied as the same `i64` arithmetic of widened or converted operands, so the indices
+of one counter share its conversion and a value stored back each iteration (`min(left + 1, …)`
+into a typed array) carries no `<< 17`/`>> 17` shifts; a `MIN`/`MAX`/`SELECT` whose `int`
+result stays live in the loop (`loopmap` or non-`CONV` uses) is kept in `int` rather than
+duplicated. An `int` `CMPxx` of an unguarded body `CONV i64.int` against a loop-invariant `int`
+compares in `i64` against the invariant's CSE'd `CONV int.i64`. A pre-roll instruction FOLD/CSE
+returns for a converted operand stands for its previous iteration's value, as for any copy: a
+`PHI` candidate. A body snapshot that no copied instruction can exit through (no guard, nothing
+but pure, address and non-call load operations, flags 0) gives way to the next one
+(`loop_::drop_exitless` and `IrBuf::drop_exitless_body_snaps` after narrowing), so the values
+only it held die.
 
 **Late-last bounds (`loop_::reassociate`).** A body `MIN`/`MAX` of `int`s or `i64`s is copied
 with the tree of the same op under it (up to eight leaves) regrouped so that its *late*
-leaves come last: values loaded from an array the loop also stores into (an `XSTORE` or
-`ASTORE` of the pre-roll with the same element base, offsets taken off), or computed from
-one; a load's address and a `PHI` do not make a value late. A recurrence such as
-`min(up + 1, left + 1, diag + cost)`, with `left` the element the iteration before stored,
-then passes one comparison per iteration instead of one per level. Integer minimum and
-maximum are associative and commutative, so the result is the same; a tree whose leaves are
-all late, or none, is copied as recorded.
+leaves come last: direct loop-carried `MIN`/`MAX` recurrences named by `loopmap` (tier 2), or
+otherwise values loaded from an array the loop also stores into (tier 1, an `XSTORE` or
+`ASTORE` of the pre-roll with the same element base, offsets taken off), or computed from one;
+a load's address does not make a value late. Common constant offsets factor (`min(a + k, b + k)
+==> min(a, b) + k`), and a constant offset `+ k` distributes across an inner `MIN`/`MAX` when
+its arms have distinct tiers and both shifted arms are provably overflow-free. A recurrence
+such as `min(up + 1, left + 1, diag + cost)` or `min(min(up, left) + 1, v)` then passes one
+comparison per iteration instead of one per level. Integer minimum and maximum are associative
+and commutative, so the result is the same; a tree whose leaves share one tier or none is late
+is copied as recorded.
 
 Tests: `opt::loop_` (`a_dp_row_proves_scaled_indices_and_forwards_the_invariant_element`,
 `dp_rows_leave_like_the_plain_trace`, `dp_rows_keep_checks_the_proofs_do_not_cover`,

@@ -2600,3 +2600,18 @@ fn set_tables_are_their_own_region() {
         Some(before)
     );
 }
+
+#[test]
+fn readonly_xload_survives_item_and_field_stores() {
+    let mut t = T::new();
+    let list = t.slot_obj(0);
+    let idx = t.ki64(0);
+    let items = t.emit(IrOp::FLOAD, IrType::PTR, list, Field::ListItems as u16);
+    let slot = t.emit(IrOp::AREF, IrType::PTR, items, idx.0);
+    let ptr_addr = t.slot_obj(1);
+    let mode = 3 | crate::ir::ops::XLOAD_READONLY;
+    let first = t.emit(IrOp::XLOAD, IrType::PTR, ptr_addr, mode);
+    let val = t.kint(7);
+    t.store(IrOp::ASTORE, slot, val);
+    assert_eq!(t.load(IrOp::XLOAD, IrType::PTR, ptr_addr, mode), Some(first));
+}

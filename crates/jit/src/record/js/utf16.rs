@@ -51,6 +51,10 @@ pub(in crate::record) fn unit(
         let at = if i == pivot { first } else { rec.emit(IrOp::ADD, IrType::I64, first.0, one.0)? };
         rec.guard(IrOp::EQ, index, at)?;
         first
+    } else if observed_back == 0 {
+        rec.guard(IrOp::EQ, back, zero)?;
+        rec.guard(IrOp::ABC, len, index)?;
+        index
     } else {
         // The high and low halves map to the same point; on a BMP hit neither is
         // admissible. For an all-BMP string first == len, so the bounds guard suffices.

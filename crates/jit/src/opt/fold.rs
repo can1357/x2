@@ -283,6 +283,7 @@ fold_rules! {
     (F32UNPACK, F32PACK, any) => f32_round_trip;
     (F32PACK, FPMATH, any) => f32_pack_rounded;
     (SELECT, any, any) => select_known;
+    (SELECT, any, CARG) => select_minmax;
     (SELECT, any, CARG) => select_sign;
     (BAND, BAND, any) => reassoc_dup;
     (BOR, BOR, any) => reassoc_dup;
@@ -2042,6 +2043,32 @@ fn select_known(cx: &mut Fold<'_>) -> Fx {
         return Fx::Next;
     };
     Fx::Ref(if holds { pair.ref1() } else { pair.ref2() })
+}
+
+/// `SELECT (CMPLT/CMPLE x y) (CARG x y) ==> MIN x y` and with swapped arms `==> MAX x y`,
+/// for signed integer types (`int`, `i64`; never `flt`, where NaN and `-0.0` differ).
+fn select_minmax(cx: &mut Fold<'_>) -> Fx {
+    let t = cx.t();
+    if !matches!(t, IrType::INT | IrType::I64) || cx.is_phi(cx.a()) || cx.is_phi(cx.b()) {
+        return Fx::Next;
+    }
+    let cond = cx.left();
+    if !matches!(cond.op(), IrOp::CMPLT | IrOp::CMPLE) {
+        return Fx::Next;
+    }
+    let (x, y) = (cond.ref1(), cond.ref2());
+    if cx.ty_of(x) != t || cx.ty_of(y) != t {
+        return Fx::Next;
+    }
+    let pair = cx.right();
+    let (a, b) = (pair.ref1(), pair.ref2());
+    if a == x && b == y {
+        cx.set(IrOp::MIN, x.0, y.0)
+    } else if a == y && b == x {
+        cx.set(IrOp::MAX, x.0, y.0)
+    } else {
+        Fx::Next
+    }
 }
 
 /// `SELECT c (CARG (x <= 0) (0 <= x)) ==> 0 <= SELECT c (CARG -x x)` for a float `x`, also

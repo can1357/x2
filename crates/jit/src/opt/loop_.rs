@@ -516,7 +516,8 @@ fn unroll(
         buf.snapshot(header.pc, header.topslot, header.depth, header.flags, loopmap)?;
     }
     let lp = buf.emit(IrOp::LOOP, IrType::NIL.guarded(), 0, 0)?;
-    let mut late = Late::new(buf, lp);
+    let mut late = Late::new(buf, invar, lp, loopmap);
+    let kept_int = pre_roll_kept_ints(buf, invar, loopmap);
     let mut after_callg = false;
     // The body copy of the snapshot being substituted ([`subst_snap`]).
     let mut nmap: Vec<SnapEntry> = Vec::new();
@@ -625,6 +626,7 @@ fn unroll(
                 buf.emit(op, t, op1, op2)?
             } else if op == IrOp::CONV
                 && ir.op2 == conv_mode(IrType::INT, IrType::I64)
+                && !kept_minmax_select(buf, &kept_int, ir.ref1())
                 && let Some(wide) = widen(buf, opt, &mut state, lp, IrRef(op1), 4)?
             {
                 wide
@@ -633,6 +635,10 @@ fn unroll(
                 && let Some(bound) = reassociate(buf, opt, &mut state, &mut late, (op, t), IrRef(op1), IrRef(op2))?
             {
                 bound
+            } else if matches!(op, IrOp::CMPEQ | IrOp::CMPNE | IrOp::CMPLT | IrOp::CMPLE)
+                && let Some(cmp) = widen_cmp(buf, opt, &mut state, invar, lp, op, IrRef(op1), IrRef(op2))?
+            {
+                cmp
             } else {
                 // Proved in the pre-roll not to overflow in the body (`narrow::bound_affine`).
                 let (op, t) = match op {
@@ -754,51 +760,137 @@ fn drop_exitless(buf: &mut IrBuf, lp: IrRef) {
     }
 }
 
-/// Body values that depend on what an earlier iteration stored ([`reassociate`]): a load
-/// from an array the loop also stores into (a typed array's or a list's elements, by the
-/// base [`element_base`] names), or a value computed from one. A load's address does not
-/// make it late, nor does a `PHI`: counters advance by one cheap step per iteration. Marks
-/// are filled in ref order as the body grows.
+/// Pre-roll `int` instructions that remain live as `int` across the loop (needed by the loop
+/// snapshot, a store/call, or a compare guard), so [`widen`] does not duplicate a `MIN`/`MAX`/
+/// `SELECT` tree into `i64` when its `int` version cannot die.
+fn pre_roll_kept_ints(buf: &IrBuf, invar: IrRef, loopmap: &[SnapEntry]) -> Vec<bool> {
+    let n = usize::from(invar.0 - REF_BIAS);
+    let mut kept = vec![false; n];
+    let mark = |kept: &mut [bool], r: IrRef| {
+        if !r.is_const() && r >= IrRef::FIRST && r < invar {
+            kept[usize::from(r.0 - REF_BIAS)] = true;
+        }
+    };
+    for e in loopmap {
+        if !e.is_frame() && !e.is_store() {
+            mark(&mut kept, e.value());
+        }
+    }
+    for raw in (IrRef::FIRST.0..invar.0).rev() {
+        let r = IrRef(raw);
+        let ins = buf.ins(r);
+        let op = ins.op();
+        let idx = usize::from(raw - REF_BIAS);
+        let root = matches!(
+            op,
+            IrOp::ASTORE | IrOp::FSTORE | IrOp::ISTORE | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG | IrOp::CALLN | IrOp::CALLL
+                | IrOp::EQ | IrOp::NE | IrOp::LT | IrOp::LE | IrOp::GT | IrOp::GE
+        );
+        if root {
+            kept[idx] = true;
+        }
+        if !kept[idx] {
+            continue;
+        }
+        if op == IrOp::CONV && ins.op2 == conv_mode(IrType::INT, IrType::I64) {
+            continue;
+        }
+        let info = op.info();
+        if info.op1 == Operand::Ref {
+            mark(&mut kept, ins.ref1());
+        }
+        if info.op2 == Operand::Ref {
+            mark(&mut kept, ins.ref2());
+        }
+    }
+    kept
+}
+
+/// True when `src` is a pre-roll `MIN`/`MAX`/`SELECT` whose `int` value stays live across the
+/// loop: widening it to `i64` for a `CONV int.i64` would compute the whole tree twice.
+fn kept_minmax_select(buf: &IrBuf, kept_int: &[bool], src: IrRef) -> bool {
+    if src.is_const() || src < IrRef::FIRST {
+        return false;
+    }
+    let idx = usize::from(src.0 - REF_BIAS);
+    kept_int.get(idx).copied().unwrap_or(false)
+        && matches!(buf.op(src), IrOp::MIN | IrOp::MAX | IrOp::SELECT)
+}
+
+/// Body values that depend on what an earlier iteration computed ([`reassociate`]):
+/// - Tier 2: a loop-carried `MIN`/`MAX` recurrence named by `loopmap` (or its `int.i64`
+///   conversion), or any value computed from one;
+/// - Tier 1: a load from an array the loop also stores into (a typed array's or a list's
+///   elements, by the base [`element_base`] names), or a value computed from one.
+/// A load's address does not make it late. Tiers are filled in ref order as the body grows.
 struct Late {
     /// The element bases of the pre-roll's `XSTORE`s and `ASTORE`s.
     stored: Vec<IrRef>,
+    /// Pre-roll `MIN`/`MAX` values carried around the loop by `loopmap` (and their `i64` conversions).
+    recur: Vec<IrRef>,
     /// The first body ref (after `LOOP`).
     first: IrRef,
-    /// `marks[r - first]`: whether body ref `r` is late.
-    marks: Vec<bool>,
+    /// `tiers[r - first]`: lateness tier of body ref `r` (0 early, 1 memory, 2 direct recurrence).
+    tiers: Vec<u8>,
 }
 
 impl Late {
-    fn new(buf: &IrBuf, lp: IrRef) -> Self {
+    fn new(buf: &IrBuf, invar: IrRef, lp: IrRef, loopmap: &[SnapEntry]) -> Self {
         let stored = (IrRef::FIRST.0..lp.0)
             .map(IrRef)
             .filter(|&r| matches!(buf.op(r), IrOp::XSTORE | IrOp::ASTORE))
             .map(|r| element_base(buf, buf.ins(r).ref1()))
             .collect();
-        Self { stored, first: IrRef(lp.0 + 1), marks: Vec::new() }
+        let mut recur: Vec<IrRef> = loopmap
+            .iter()
+            .filter(|e| !e.is_frame() && !e.is_store())
+            .map(|e| e.value())
+            .filter(|&r| !r.is_const() && r >= IrRef::FIRST && r < invar && matches!(buf.op(r), IrOp::MIN | IrOp::MAX))
+            .collect();
+        // Also seed `CONV r int.i64` of a carried `MIN`/`MAX` for widened trees.
+        let wide_conv = conv_mode(IrType::INT, IrType::I64);
+        for raw in IrRef::FIRST.0..invar.0 {
+            let r = IrRef(raw);
+            let ins = buf.ins(r);
+            if ins.op() == IrOp::CONV && ins.op2 == wide_conv && recur.contains(&ins.ref1()) {
+                recur.push(r);
+            }
+        }
+        Self { stored, recur, first: IrRef(lp.0 + 1), tiers: Vec::new() }
     }
 
-    fn is_late(&mut self, buf: &IrBuf, state: &Unroll, r: IrRef) -> bool {
-        if r.is_const() || r < self.first {
-            return false;
+    fn tier(&mut self, buf: &IrBuf, state: &Unroll, r: IrRef) -> u8 {
+        if r.is_const() {
+            return 0;
         }
-        while usize::from(self.first.0) + self.marks.len() <= usize::from(r.0) {
-            let at = IrRef(self.first.0 + self.marks.len() as u16);
+        if r < self.first {
+            return if self.recur.contains(&r) { 2 } else { 0 };
+        }
+        while usize::from(self.first.0) + self.tiers.len() <= usize::from(r.0) {
+            let at = IrRef(self.first.0 + self.tiers.len() as u16);
             let ins = buf.ins(at);
-            let late = if matches!(ins.op(), IrOp::XLOAD | IrOp::ALOAD) {
+            let tier = if matches!(ins.op(), IrOp::XLOAD | IrOp::ALOAD) {
                 let base = element_base(buf, ins.ref1());
-                self.stored.iter().any(|&s| base == s || base.0 == state.sub(s.0))
+                u8::from(self.stored.iter().any(|&s| base == s || base.0 == state.sub(s.0)))
             } else {
                 let info = ins.op().info();
-                let marked = |x: u16| {
+                let of = |x: u16| {
                     let x = IrRef(x);
-                    !x.is_const() && x >= self.first && self.marks[usize::from(x.0 - self.first.0)]
+                    if x.is_const() {
+                        0
+                    } else if x < self.first {
+                        if self.recur.contains(&x) { 2 } else { 0 }
+                    } else {
+                        self.tiers[usize::from(x.0 - self.first.0)]
+                    }
                 };
-                (info.op1 == Operand::Ref && marked(ins.op1)) || (info.op2 == Operand::Ref && marked(ins.op2))
+                let t1 = if info.op1 == Operand::Ref { of(ins.op1) } else { 0 };
+                let t2 = if info.op2 == Operand::Ref { of(ins.op2) } else { 0 };
+                t1.max(t2)
             };
-            self.marks.push(late);
+            self.tiers.push(tier);
         }
-        self.marks[usize::from(r.0 - self.first.0)]
+        self.tiers[usize::from(r.0 - self.first.0)]
     }
 }
 
@@ -813,12 +905,155 @@ fn element_base(buf: &IrBuf, mut ptr: IrRef) -> IrRef {
     ptr
 }
 
+/// Splits an integer `ADD`/`ADDOV` with a non-zero small constant into `(base, k_ref, k)`.
+fn add_const_parts(buf: &IrBuf, r: IrRef, t: IrType) -> Option<(IrRef, IrRef, i64)> {
+    if r.is_const() {
+        return None;
+    }
+    let ins = buf.ins(r);
+    if !matches!(ins.op(), IrOp::ADD | IrOp::ADDOV) || ins.t.base() != t.base() {
+        return None;
+    }
+    let (a, b) = (ins.ref1(), ins.ref2());
+    let (base, kref) = if b.is_const() {
+        (a, b)
+    } else if a.is_const() {
+        (b, a)
+    } else {
+        return None;
+    };
+    let k = narrow::integer_constant(buf, kref)?;
+    (k != 0 && k.abs() <= (1i64 << 28)).then_some((base, kref, k))
+}
+
+/// Rewrites an `int` comparison `op(CONV x i64.int, inv)` (or swapped) where `CONV` is an
+/// unguarded body conversion (so `x` already fits in `int`) and `inv` is a loop-invariant
+/// `int` (`< invar` or `KINT`) into `op(x, CONV inv int.i64)`: the invariant's conversion is
+/// CSE'd across unrolled copies, eliminating the per-element `i64 -> int` shift (`lsl #17`).
+fn widen_cmp(
+    buf: &mut IrBuf,
+    opt: &mut Opt,
+    state: &mut Unroll,
+    invar: IrRef,
+    lp: IrRef,
+    op: IrOp,
+    a: IrRef,
+    b: IrRef,
+) -> Result<Option<IrRef>, LoopError> {
+    let i64_to_int = conv_mode(IrType::I64, IrType::INT);
+    let unguarded_i64 = |r: IrRef| {
+        if r.is_const() || r <= lp {
+            return None;
+        }
+        let ins = buf.ins(r);
+        (ins.op() == IrOp::CONV && !ins.t.is_guard() && ins.op2 == i64_to_int).then(|| ins.ref1())
+    };
+    let invariant_int = |r: IrRef| {
+        buf.ty(r).base() == IrType::INT
+            && (r.is_const() || (r < invar && state.sub(r.0) == r.0))
+    };
+    let (xa, xb) = if let Some(raw) = unguarded_i64(a) && invariant_int(b) {
+        let wide_b = if let Some(k) = narrow::integer_constant(buf, b) {
+            buf.ki64(k)?
+        } else {
+            emit_copy(buf, opt, state, (IrOp::CONV, IrType::I64), b, conv_mode(IrType::INT, IrType::I64))?
+        };
+        (raw, wide_b)
+    } else if let Some(raw) = unguarded_i64(b) && invariant_int(a) {
+        let wide_a = if let Some(k) = narrow::integer_constant(buf, a) {
+            buf.ki64(k)?
+        } else {
+            emit_copy(buf, opt, state, (IrOp::CONV, IrType::I64), a, conv_mode(IrType::INT, IrType::I64))?
+        };
+        (wide_a, raw)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(emit_copy(buf, opt, state, (op, IrType::BOOL), xa, xb.0)?))
+}
+
+/// Conservative check that `r + k` (`|k| <= 2^28`) cannot overflow `t` (`INT` or `I64`).
+/// For `INT` with `k > 0`, only an upper bound `<= 2^40` is needed (adding positive `k` cannot
+/// underflow); with `k < 0`, only a lower bound `>= -2^40` is needed. When `recur_bound` is
+/// `Some(recur)`, pre-roll recurrence seeds in `recur` are also trusted via their pre-roll
+/// definition (sound when the current `MIN`/`MAX` bounds the recurrence in the body too).
+fn offset_safe(
+    buf: &IrBuf,
+    r: IrRef,
+    t: IrType,
+    k: i64,
+    first: IrRef,
+    recur_bound: Option<&[IrRef]>,
+    depth: u8,
+) -> bool {
+    const I64_LIM: i64 = 1i64 << 50;
+    const INT_LIM: i64 = 1i64 << 40;
+    if let Some(c) = narrow::integer_constant(buf, r) {
+        return if t.base() == IrType::I64 {
+            c.abs() <= I64_LIM
+        } else if k > 0 {
+            c <= INT_LIM
+        } else {
+            c >= -INT_LIM
+        };
+    }
+    if depth == 0 || r < IrRef::FIRST {
+        return false;
+    }
+    if r < first && recur_bound.is_some_and(|recur| recur.contains(&r)) {
+        return offset_safe(buf, r, t, k, IrRef::FIRST, None, depth - 1);
+    }
+    // Pre-roll refs that may become PHIs cannot be trusted by their pre-roll def alone unless
+    // their type itself guarantees the range (e.g. narrow `CONV` for `i64`, or `u32`->`int`).
+    let ins = buf.ins(r);
+    match ins.op() {
+        IrOp::CONV => {
+            let src = crate::ir::ops::conv_src(ins.op2).base();
+            if t.base() == IrType::I64 {
+                matches!(src, IrType::INT | IrType::U32 | IrType::I32 | IrType::U16 | IrType::U8 | IrType::BOOL)
+            } else {
+                matches!(src, IrType::U32 | IrType::I32 | IrType::U16 | IrType::U8 | IrType::BOOL)
+            }
+        }
+        IrOp::MIN if r >= first => {
+            if t.base() == IrType::INT && k > 0 {
+                // `min(x, y) <= x` and `min(x, y) <= y`: either arm bounds it above.
+                offset_safe(buf, ins.ref1(), t, k, first, recur_bound, depth - 1)
+                    || offset_safe(buf, ins.ref2(), t, k, first, recur_bound, depth - 1)
+            } else {
+                offset_safe(buf, ins.ref1(), t, k, first, recur_bound, depth - 1)
+                    && offset_safe(buf, ins.ref2(), t, k, first, recur_bound, depth - 1)
+            }
+        }
+        IrOp::MAX if r >= first => {
+            if t.base() == IrType::INT && k < 0 {
+                offset_safe(buf, ins.ref1(), t, k, first, recur_bound, depth - 1)
+                    || offset_safe(buf, ins.ref2(), t, k, first, recur_bound, depth - 1)
+            } else {
+                offset_safe(buf, ins.ref1(), t, k, first, recur_bound, depth - 1)
+                    && offset_safe(buf, ins.ref2(), t, k, first, recur_bound, depth - 1)
+            }
+        }
+        IrOp::SELECT if r >= first && !ins.ref2().is_const() && buf.op(ins.ref2()) == IrOp::CARG => {
+            let pair = buf.ins(ins.ref2());
+            offset_safe(buf, pair.ref1(), t, k, first, recur_bound, depth - 1)
+                && offset_safe(buf, pair.ref2(), t, k, first, recur_bound, depth - 1)
+        }
+        IrOp::ADD | IrOp::ADDOV if r >= first => {
+            add_const_parts(buf, r, t).is_some_and(|(base, _, _)| {
+                offset_safe(buf, base, t, k, first, recur_bound, depth - 1)
+            })
+        }
+        _ => false,
+    }
+}
+
 /// The body's `op` (`MIN` or `MAX` of `int`s or `i64`s, typed `t`) of `a` and `b` with the
 /// tree of the same op under them regrouped so that its late leaves ([`Late`]) come last: a
-/// recurrence such as `min(up + 1, left + 1, diag + cost)`, `left` stored the iteration
-/// before, then passes one comparison per iteration instead of one per level. Exact for
-/// integers, whose minimum and maximum are associative and commutative. `None` when every
-/// leaf is late or none is.
+/// recurrence such as `min(up + 1, left + 1, diag + cost)` or `min(min(up, left) + 1, v)`
+/// then passes one comparison per iteration instead of one per level. Exact for integers,
+/// whose minimum and maximum are associative and commutative. `None` when every leaf has the
+/// same tier or none is late.
 fn reassociate(
     buf: &mut IrBuf,
     opt: &mut Opt,
@@ -829,18 +1064,75 @@ fn reassociate(
     b: IrRef,
 ) -> Result<Option<IrRef>, LoopError> {
     const LEAVES: usize = 8;
+    // Common-offset factoring: `min(a + k, b + k) ==> min(a, b) + k` (also when one side is
+    // `min(x, y) + k`), keeping the exact same overflow checks already passed by `a` and `b`.
+    if let (Some((a_base, a_kref, a_k)), Some((b_base, _, b_k))) =
+        (add_const_parts(buf, a, t), add_const_parts(buf, b, t))
+        && a_k == b_k
+        && let Some(inner) = reassociate(buf, opt, state, late, (op, t), a_base, b_base)?
+    {
+        return Ok(Some(emit_copy(buf, opt, state, (IrOp::ADD, t), inner, a_kref.0)?));
+    }
+
+    let top_tier = late.tier(buf, state, a).max(late.tier(buf, state, b));
+    if top_tier == 0 {
+        return Ok(None);
+    }
+
     let mut leaves = Vec::new();
     let mut pending = vec![b, a];
+    let mut distributed = false;
     while let Some(x) = pending.pop() {
         let nested = !x.is_const() && x >= late.first && buf.op(x) == op && buf.ty(x).base() == t.base();
-        if nested && leaves.len() + pending.len() + 2 <= LEAVES {
+        if nested
+            && late.tier(buf, state, x) == top_tier
+            && leaves.len() + pending.len() + 2 <= LEAVES
+        {
             pending.push(buf.ins(x).ref2());
             pending.push(buf.ins(x).ref1());
+        } else if !distributed
+            && x >= late.first
+            && late.tier(buf, state, x) == top_tier
+            && leaves.len() + pending.len() + 2 <= LEAVES
+            && let Some((inner, kref, k)) = add_const_parts(buf, x, t)
+            && !inner.is_const()
+            && inner >= late.first
+            && buf.op(inner) == op
+            && buf.ty(inner).base() == t.base()
+        {
+            // Distribute `+ k` across `op(m1, m2)` when one arm is strictly later than the
+            // other and both shifted arms are provably overflow-free (for a carried `MIN`/`MAX`
+            // recurrence, the other leaf `v` of the current `MIN`/`MAX` bounds the recurrence
+            // across iterations when `op == MIN && k > 0` or `op == MAX && k < 0`).
+            let (m1, m2) = (buf.ins(inner).ref1(), buf.ins(inner).ref2());
+            let (t1, t2) = (late.tier(buf, state, m1), late.tier(buf, state, m2));
+            let other = if x == a { b } else { a };
+            let recur_bound = (((op == IrOp::MIN && k > 0) || (op == IrOp::MAX && k < 0))
+                && offset_safe(buf, other, t, k, late.first, None, 6))
+            .then_some(late.recur.as_slice());
+            if t1 != t2
+                && offset_safe(buf, m1, t, k, late.first, recur_bound, 6)
+                && offset_safe(buf, m2, t, k, late.first, recur_bound, 6)
+            {
+                distributed = true;
+                let s1 = emit_copy(buf, opt, state, (IrOp::ADD, t), m1, kref.0)?;
+                let s2 = emit_copy(buf, opt, state, (IrOp::ADD, t), m2, kref.0)?;
+                pending.push(s2);
+                pending.push(s1);
+            } else {
+                leaves.push(x);
+            }
         } else {
             leaves.push(x);
         }
     }
-    let (behind, early): (Vec<IrRef>, Vec<IrRef>) = leaves.into_iter().partition(|&x| late.is_late(buf, state, x));
+    let max_tier = leaves.iter().map(|&x| late.tier(buf, state, x)).max().unwrap_or(0);
+    if max_tier == 0 {
+        return Ok(None);
+    }
+    let (behind, early): (Vec<IrRef>, Vec<IrRef>) = leaves
+        .into_iter()
+        .partition(|&x| late.tier(buf, state, x) == max_tier);
     let Some((&first, rest)) = early.split_first() else {
         return Ok(None);
     };

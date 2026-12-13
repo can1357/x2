@@ -247,15 +247,23 @@ fn branch_snapshot(rec: &mut Recorder, insn: &Insn, taken: bool) -> RecResult<()
     Ok(())
 }
 
-/// A branch whose arms only set one slot, from a constant or another slot, in the rooted
-/// frame: `BR_*; SET dst; JMP join; SET dst; join:` (`x = a if test else b`) or
-/// `BR_* -> join; SET dst; join:` (`if test: x = a`), each `SET` a `LOAD_CONST`,
-/// `LOAD_SMALLINT` or `MOVE`. Keep the outcome guard until the interpreter actually reaches
-/// the join: a trace can end at an anchor in an arm and must still represent just that
-/// path. At the join the guard becomes the condition of a `SELECT` of the two values, so
-/// the other arm no longer exits.
+/// A branch whose arms only set one slot, from a constant, another slot, or an immediate-int
+/// constant addition/subtraction, in the rooted frame: `BR_*; SET dst; JMP join; SET dst; join:`
+/// (`x = a if test else b`) or `BR_* -> join; SET dst; join:` (`if test: x = a`), each `SET` a
+/// `LOAD_CONST`, `LOAD_SMALLINT`, `MOVE`, `ADDVK` or `SUBVK`. Keep the outcome guard until the
+/// interpreter actually reaches the join: a trace can end at an anchor in an arm and must still
+/// represent just that path. At the join the guard becomes the condition of a `SELECT` of the
+/// two values, so the other arm no longer exits.
 pub(super) struct Diamond {
     guard: IrRef,
+    /// The branch bytecode PC (used as the snapshot PC when an arm emits a guard).
+    branch_pc: u32,
+    /// `rec.slots[baseslot + slot]` right before the branch.
+    prev_slot: IrRef,
+    /// Optional source slot loaded by the taken arm and its pre-branch ref.
+    prev_src: Option<(usize, IrRef)>,
+    /// The IR length right after the taken arm (starts at `guard + 1`).
+    arm_end: IrRef,
     /// The guard's compare: it holds on the arm the interpreter took.
     test: (IrOp, IrRef, IrRef),
     slot: usize,
@@ -272,18 +280,46 @@ pub(super) struct Diamond {
 enum Arm {
     Const(u32),
     Small(i64),
-    /// A slot's ref at the branch: a `MOVE`'s source, or the slot itself in the empty arm.
-    Value(IrRef),
+    /// A slot's ref at the branch (loaded, or `None` for an unloaded slot whose runtime
+    /// value at the branch has type `IrType`).
+    Value(usize, Option<IrRef>, IrType),
+    /// An immediate-int slot plus a constant immediate-int delta (`ADDVK` / `SUBVK`).
+    AddK(usize, Option<IrRef>, i64),
 }
 
 impl Arm {
-    /// The arm `insn` sets its slot with, its source's ref read without loading anything
-    /// (a `MOVE` of a slot the trace has not read emits a load: no arm).
+    /// The arm `insn` sets its slot with.
     fn of(rec: &Recorder, insn: &Insn) -> Option<Self> {
         match insn.op {
             Op::LOAD_CONST => Some(Self::Const(insn.d)),
             Op::LOAD_SMALLINT => Some(Self::Small(insn.sd)),
-            Op::MOVE => rec.peek(insn.d as usize).map(Self::Value),
+            Op::MOVE => {
+                let src = insn.d as usize;
+                if let Some(r) = rec.peek(src) {
+                    Some(Self::Value(src, Some(r), rec.ty(r).base()))
+                } else {
+                    let t = super::value_type(rec.value(src));
+                    (!matches!(t, IrType::VAL | IrType::I64 | IrType::NIL) && !is_kpri(t))
+                        .then_some(Self::Value(src, None, t))
+                }
+            }
+            Op::ADDVK | Op::SUBVK => {
+                let src = insn.b;
+                let peek = rec.peek(src);
+                if let Some(r) = peek {
+                    if rec.ty(r).base() != IrType::INT {
+                        return None;
+                    }
+                } else if !rec.value(src).is_int() {
+                    return None;
+                }
+                let c = *rec.code().consts().get(insn.c)?;
+                let k = c.is_int().then(|| c.as_int())?;
+                let delta = if insn.op == Op::SUBVK { k.checked_neg()? } else { k };
+                (Value::INT_MIN..=Value::INT_MAX)
+                    .contains(&delta)
+                    .then_some(Self::AddK(src, peek, delta))
+            }
             _ => None,
         }
     }
@@ -293,13 +329,27 @@ impl Arm {
     fn ty(self, rec: &Recorder) -> Option<IrType> {
         let t = match self {
             Self::Const(k) => super::value_type(*rec.code().consts().get(k as usize)?),
-            Self::Small(_) => IrType::INT,
-            Self::Value(r) => rec.ty(r).base(),
+            Self::Small(_) | Self::AddK(_, _, _) => IrType::INT,
+            Self::Value(_, _, t) => t,
         };
         (!matches!(t, IrType::I64 | IrType::NIL) && !is_kpri(t)).then_some(t)
     }
 
-    /// The value as [`Op::LOAD_CONST`], [`Op::LOAD_SMALLINT`] or [`Op::MOVE`] records it.
+    /// True when loading this arm may emit a guard (`SLOAD` or `ADDOV`).
+    const fn guarded(self) -> bool {
+        matches!(self, Self::AddK(_, _, _) | Self::Value(_, None, _))
+    }
+
+    /// The source frame slot this arm reads, if it was unloaded before the branch.
+    const fn unloaded_src(self) -> Option<usize> {
+        match self {
+            Self::Value(src, None, _) | Self::AddK(src, None, _) => Some(src),
+            _ => None,
+        }
+    }
+
+    /// The value as [`Op::LOAD_CONST`], [`Op::LOAD_SMALLINT`], [`Op::MOVE`] or
+    /// [`Op::ADDVK`]/[`Op::SUBVK`] records it.
     fn load(self, rec: &mut Recorder) -> RecResult<IrRef> {
         match self {
             Self::Const(k) => {
@@ -307,7 +357,19 @@ impl Arm {
                 rec.constant(value.ok_or(Abort("constant out of range"))?)
             }
             Self::Small(n) => rec.kint(n),
-            Self::Value(r) => Ok(r),
+            Self::Value(_, Some(r), _) => Ok(r),
+            Self::Value(src, None, _) => rec.get(src),
+            Self::AddK(src, r, delta) => {
+                let base = match r {
+                    Some(r) => r,
+                    None => rec.get(src)?,
+                };
+                if rec.ty(base).base() != IrType::INT {
+                    return Err(Abort("diamond addk non-int"));
+                }
+                let k = rec.kint(delta)?;
+                rec.emit(IrOp::ADDOV, IrType::INT.guarded(), base.0, k.0)
+            }
         }
     }
 }
@@ -338,7 +400,8 @@ impl Diamond {
         let fall = Arm::of(rec, &left)?;
         let (target, jump, join) = if left.next == insn.target() {
             // One-armed: the branch skips the arm, leaving the slot as it was.
-            (Arm::Value(rec.peek(left.a)?), u32::MAX, insn.target())
+            let prev = rec.peek(left.a)?;
+            (Arm::Value(left.a, Some(prev), rec.ty(prev).base()), u32::MAX, insn.target())
         } else {
             let right = super::decode(code, insn.target())?;
             let jump = super::decode(code, left.next)?;
@@ -350,8 +413,25 @@ impl Diamond {
         if fall.ty(rec)? != target.ty(rec)? {
             return None;
         }
+        let prev_slot = rec.peek(left.a).unwrap_or(IrRef::NONE_OPERAND);
         let (taken, other) = if next == insn.target() { (target, fall) } else { (fall, target) };
-        Some(Self { guard, test: (ins.op(), x, y), slot: left.a, taken, other, expected: next, jump, join })
+        let prev_src = taken
+            .unloaded_src()
+            .map(|src| (src, rec.peek(src).unwrap_or(IrRef::NONE_OPERAND)));
+        Some(Self {
+            guard,
+            branch_pc: insn.pc,
+            prev_slot,
+            prev_src,
+            arm_end: IrRef(guard.0 + 1),
+            test: (ins.op(), x, y),
+            slot: left.a,
+            taken,
+            other,
+            expected: next,
+            jump,
+            join,
+        })
     }
 
     /// Records the guard's diamond, if `insn` heads one: at once when the interpreter
@@ -367,10 +447,54 @@ impl Diamond {
     }
 
     pub(super) fn advance(mut self, rec: &mut Recorder, insn: &Insn, next: u32) -> RecResult<()> {
-        if insn.pc != self.expected || rec.generic || rec.ir.nins().0 != self.guard.0 + 1 {
-            return Ok(()); // Not the effect-free arm we expected; retain its guard.
+        if insn.pc != self.expected || rec.generic {
+            return Ok(());
         }
-        let set = matches!(insn.op, Op::LOAD_CONST | Op::LOAD_SMALLINT | Op::MOVE);
+        let pure_set = matches!(insn.op, Op::LOAD_CONST | Op::LOAD_SMALLINT | Op::MOVE);
+        let addk_set = matches!(insn.op, Op::ADDVK | Op::SUBVK)
+            && matches!(self.taken, Arm::AddK(_, _, _))
+            && rec.value(self.slot).is_int();
+        if insn.op == Op::JMP {
+            let ok = if matches!(self.taken, Arm::AddK(_, _, _)) {
+                // `arith::after` for the first-arm `ADDVK`/`SUBVK` ran after our previous step.
+                (self.arm_end.0..rec.ir.nins().0)
+                    .map(IrRef)
+                    .all(|r| matches!(rec.ir.op(r), IrOp::ADDOV | IrOp::SUBOV | IrOp::ADD | IrOp::SUB))
+            } else {
+                rec.ir.nins() == self.arm_end
+            };
+            if !ok {
+                return Ok(());
+            }
+        } else if pure_set && !self.taken.guarded() {
+            if rec.ir.nins() != self.arm_end {
+                return Ok(());
+            }
+        } else if pure_set && self.taken.guarded() {
+            // `MOVE` from an unloaded slot emits only `SLOAD` (and possibly `UNBOX`).
+            let ok = (self.arm_end.0..rec.ir.nins().0)
+                .map(IrRef)
+                .all(|r| matches!(rec.ir.op(r), IrOp::SLOAD | IrOp::UNBOX));
+            if !ok {
+                return Ok(());
+            }
+            self.arm_end = rec.ir.nins();
+        } else if addk_set {
+            // Immediate-int `ADDVK`/`SUBVK` emits only slot load/unbox and integer arithmetic.
+            let ok = (self.arm_end.0..rec.ir.nins().0).map(IrRef).all(|r| {
+                matches!(
+                    rec.ir.op(r),
+                    IrOp::SLOAD | IrOp::UNBOX | IrOp::ADDOV | IrOp::SUBOV | IrOp::ADD | IrOp::SUB
+                )
+            });
+            if !ok {
+                return Ok(());
+            }
+            self.arm_end = rec.ir.nins();
+        } else {
+            return Ok(());
+        }
+        let set = pure_set || addk_set;
         if next == self.jump && set {
             self.expected = next;
             rec.diamond = Some(self);
@@ -384,11 +508,32 @@ impl Diamond {
 
     /// Replaces the outcome guard with a `SELECT` of the arms' values into the slot.
     fn select(self, rec: &mut Recorder) -> RecResult<()> {
-        // No IR or snapshots come from the arm or the JMP. Drop just the outcome
-        // guard and its snapshot, not the type guard(s) that proved the condition.
+        // Drop the outcome guard, its snapshot and any loads/arithmetic the taken arm emitted,
+        // keeping the type guard(s) that proved the condition. `finish_insn` runs `advance`
+        // before `Pending::Arith`, so clear any pending completion from the taken `ADDVK`/`SUBVK`.
         rec.ir.rollback(self.guard);
+        rec.pending = Pending::Done;
+        let guarded = self.taken.guarded() || self.other.guarded();
+        if guarded {
+            // Restore the pre-branch slot state so any `SLOAD`/`ADDOV` guard exits cleanly to
+            // the branch instruction rather than an arm's `SNAP_BRANCH` successor.
+            if let Some(slot) = rec.slots.get_mut(rec.baseslot + self.slot) {
+                *slot = self.prev_slot;
+            }
+            if let Some((src, prev)) = self.prev_src
+                && let Some(slot) = rec.slots.get_mut(rec.baseslot + src)
+            {
+                *slot = prev;
+            }
+            rec.take_snapshot(self.branch_pc, 0)?;
+            rec.needsnap = false;
+        }
         if self.taken == self.other {
-            // The observed arm already put the common value in the slot.
+            if guarded {
+                let value = self.taken.load(rec)?;
+                rec.set(self.slot, value);
+                rec.needsnap = true;
+            }
             return Ok(());
         }
         let (op, x, y) = self.test;
@@ -406,6 +551,9 @@ impl Diamond {
         let pair = rec.emit(IrOp::CARG, IrType::NIL, taken.0, other.0)?;
         let value = rec.emit(IrOp::SELECT, rec.ty(taken).base(), cond.0, pair.0)?;
         rec.set(self.slot, value);
+        if guarded {
+            rec.needsnap = true;
+        }
         Ok(())
     }
 }

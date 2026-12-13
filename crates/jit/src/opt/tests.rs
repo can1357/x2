@@ -815,8 +815,61 @@ snap 0 ins 0028 pc 1 top 16 depth 0 flags 0 count 0 mcofs 0 [ 0:0009 1:0013 2:00
 0015 bool CMPEQ 0002 0002
 0016 nil CARG 0006 0002
 0017 flt SELECT 0015 0016
-0018 int SELECT 0008 0007
+0018 int MIN 0003 0004
 snap 0 ins 0019 pc 1 top 16 depth 0 flags 0 count 0 mcofs 0 [ 0:0006 1:0002 2:0003 3:0003 4:0004 5:0003 6:0004 7:0017 8:0018 ]
+",
+    );
+    check(&input, &expected);
+}
+
+#[test]
+fn select_of_integer_compare_folds_to_minmax_not_float() {
+    let input = trace(
+        "",
+        "0002 > int SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 i64 CONV 0002 int.i64
+0005 i64 CONV 0003 int.i64
+0006 > flt SLOAD #2 #0x1
+0007 > flt SLOAD #3 #0x1
+0008 bool CMPLT 0002 0003
+0009 nil CARG 0002 0003
+0010 int SELECT 0008 0009
+0011 nil CARG 0003 0002
+0012 int SELECT 0008 0011
+0013 bool CMPLE 0004 0005
+0014 nil CARG 0004 0005
+0015 i64 SELECT 0013 0014
+0016 nil CARG 0005 0004
+0017 i64 SELECT 0013 0016
+0018 bool CMPLT 0006 0007
+0019 nil CARG 0006 0007
+0020 flt SELECT 0018 0019
+snap 0 ins 0021 pc 1 top 8 depth 0 flags 0 count 0 mcofs 0 [ 0:0010 1:0012 2:0015 3:0017 4:0020 ]
+",
+    );
+    let expected = trace(
+        "",
+        "0002 > int SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 i64 CONV 0002 int.i64
+0005 i64 CONV 0003 int.i64
+0006 > flt SLOAD #2 #0x1
+0007 > flt SLOAD #3 #0x1
+0008 bool CMPLT 0002 0003
+0009 nil CARG 0002 0003
+0010 int MIN 0002 0003
+0011 nil CARG 0003 0002
+0012 int MAX 0002 0003
+0013 bool CMPLE 0004 0005
+0014 nil CARG 0004 0005
+0015 i64 MIN 0004 0005
+0016 nil CARG 0005 0004
+0017 i64 MAX 0004 0005
+0018 bool CMPLT 0006 0007
+0019 nil CARG 0006 0007
+0020 flt SELECT 0018 0019
+snap 0 ins 0021 pc 1 top 8 depth 0 flags 0 count 0 mcofs 0 [ 0:0010 1:0012 2:0015 3:0017 4:0020 ]
 ",
     );
     check(&input, &expected);

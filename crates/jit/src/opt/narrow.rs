@@ -709,22 +709,7 @@ pub(super) fn exact_wide(buf: &IrBuf, r: IrRef) -> Option<IrRef> {
         .then(|| ins.ref1())
 }
 
-/// A stable sequence length. Copying still checks its substitution: memory folding
-/// may use another ref. A fixed view count doesn't prove its backing is live.
-pub(super) fn invariant_length(buf: &IrBuf, invar: IrRef, loopmap: &[SnapEntry], len: IrRef) -> bool {
-    if len.is_const() {
-        return true;
-    }
-    let load = buf.ins(len);
-    if !fixed_slot(buf, loopmap, load.ref1()) {
-        return false;
-    }
-    if load.op() == IrOp::CONV && load.op2 == conv_mode(IrType::INT, IrType::I64) {
-        return true;
-    }
-    let Some(loc @ mem::Loc::Field { field, .. }) = mem::load_loc(buf, load) else {
-        return false;
-    };
+fn field_unchanged(buf: &IrBuf, invar: IrRef, loc: mem::Loc, field: Field) -> bool {
     (IrRef::FIRST.0..invar.0).map(IrRef).all(|r| {
         let ins = buf.ins(r);
         match ins.op() {
@@ -738,6 +723,46 @@ pub(super) fn invariant_length(buf: &IrBuf, invar: IrRef, loopmap: &[SnapEntry],
             _ => true,
         }
     })
+}
+
+fn invariant_holder(buf: &IrBuf, invar: IrRef, loopmap: &[SnapEntry], r: IrRef, depth: u8) -> bool {
+    if fixed_slot(buf, loopmap, r) {
+        return true;
+    }
+    if depth == 0 || r < IrRef::FIRST || r >= invar {
+        return false;
+    }
+    let ins = buf.ins(r);
+    match ins.op() {
+        IrOp::UNBOX => invariant_holder(buf, invar, loopmap, ins.ref1(), depth - 1),
+        IrOp::FLOAD => {
+            let Some(loc @ mem::Loc::Field { field, .. }) = mem::load_loc(buf, ins) else {
+                return false;
+            };
+            invariant_holder(buf, invar, loopmap, ins.ref1(), depth - 1)
+                && field_unchanged(buf, invar, loc, field)
+        }
+        _ => false,
+    }
+}
+
+/// A stable sequence length. Copying still checks its substitution: memory folding
+/// may use another ref. A fixed view count doesn't prove its backing is live.
+pub(super) fn invariant_length(buf: &IrBuf, invar: IrRef, loopmap: &[SnapEntry], len: IrRef) -> bool {
+    if len.is_const() {
+        return true;
+    }
+    let load = buf.ins(len);
+    if !invariant_holder(buf, invar, loopmap, load.ref1(), 3) {
+        return false;
+    }
+    if load.op() == IrOp::CONV && load.op2 == conv_mode(IrType::INT, IrType::I64) {
+        return true;
+    }
+    let Some(loc @ mem::Loc::Field { field, .. }) = mem::load_loc(buf, load) else {
+        return false;
+    };
+    field_unchanged(buf, invar, loc, field)
 }
 
 /// Whether a pre-roll guard already establishes that one of the given indices is nonnegative.
@@ -1102,6 +1127,9 @@ pub fn narrow(buf: &mut IrBuf) -> usize {
     let mut changed = count != 0;
     let count = count + narrow_conv_guards(buf, &refs, &phis, &widths, &mut changed);
     if changed {
+        if let Some(lp) = loop_ref {
+            buf.drop_exitless_body_snaps(lp);
+        }
         buf.rebuild_chains();
     }
     count + loop_ref.map_or(0, |lp| predicate::run(buf, lp, &bounds, &phis))

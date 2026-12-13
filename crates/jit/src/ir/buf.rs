@@ -964,6 +964,54 @@ impl IrBuf {
         Ok(())
     }
 
+    /// Drops body snapshots (after `lp`, not first or last, `flags == 0`) whose covered
+    /// instructions cannot exit: no guard, nothing outside `Pure`/`Addr`/`Load`/`NOP` and no
+    /// `CALLL`. Values kept alive solely by those snapshots can then be eliminated by DCE.
+    pub(crate) fn drop_exitless_body_snaps(&mut self, lp: IrRef) {
+        let len = self.snaps.len();
+        if len < 3 {
+            return;
+        }
+        let mut keep = vec![true; len];
+        let mut any = false;
+        for i in 1..(len - 1) {
+            let snap = self.snaps[i];
+            let next_ins = self.snaps[i + 1].ins;
+            if snap.ins <= lp || snap.flags != 0 {
+                continue;
+            }
+            let exits = (snap.ins.0..next_ins.0).map(IrRef).any(|r| {
+                let ins = self.ins(r);
+                let op = ins.op();
+                ins.t.is_guard()
+                    || (op != IrOp::NOP
+                        && (!matches!(op.info().class, super::OpClass::Pure | super::OpClass::Addr | super::OpClass::Load)
+                            || op == IrOp::CALLL))
+            });
+            if !exits {
+                keep[i] = false;
+                any = true;
+            }
+        }
+        if !any {
+            return;
+        }
+        let mut snaps = Vec::with_capacity(len);
+        let mut map = Vec::with_capacity(self.snapmap.len());
+        for (i, mut snap) in self.snaps.iter().copied().enumerate() {
+            if !keep[i] {
+                continue;
+            }
+            let start = snap.mapofs as usize;
+            let end = start + usize::from(snap.nent);
+            snap.mapofs = map.len() as u32;
+            map.extend_from_slice(&self.snapmap[start..end]);
+            snaps.push(snap);
+        }
+        self.snaps = snaps;
+        self.snapmap = map;
+    }
+
     /// The snapshots, in instruction order.
     pub fn snaps(&self) -> &[SnapShot] {
         &self.snaps
