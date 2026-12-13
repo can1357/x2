@@ -166,7 +166,7 @@ fn file_brand(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::from_bool(!file_owner(rt, args[0], false)?.is_undefined()))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten"))]
 pub(super) fn restore_file(rt: &mut Rt, owner: Value) -> PyResult<Value> {
     let restore = vm_of(rt).state(&RESTORE_FILE);
     call::call(rt, restore, &[owner], Value::NONE)

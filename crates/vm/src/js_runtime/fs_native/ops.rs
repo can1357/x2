@@ -616,11 +616,11 @@ mod unix {
             gid: st.st_gid,
             size: st.st_size,
             blksize: i64::from(st.st_blksize),
-            blocks: st.st_blocks,
+            blocks: i64::from(st.st_blocks),
             rdev: i128::from(st.st_rdev),
-            atime: (st.st_atime, st.st_atime_nsec),
-            mtime: (st.st_mtime, st.st_mtime_nsec),
-            ctime: (st.st_ctime, st.st_ctime_nsec),
+            atime: (st.st_atime, i64::from(st.st_atime_nsec)),
+            mtime: (st.st_mtime, i64::from(st.st_mtime_nsec)),
+            ctime: (st.st_ctime, i64::from(st.st_ctime_nsec)),
             #[cfg(target_os = "macos")]
             birth: Some((st.st_birthtime, st.st_birthtime_nsec)),
             #[cfg(not(target_os = "macos"))]

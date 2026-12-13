@@ -45,7 +45,7 @@ impl Owner {
         self.0.borrow().clone().ok_or_else(|| type_error(rt, "FileHandle is detached"))
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten"))]
     pub(in crate::js_runtime) fn movable(&self) -> bool {
         self.0.borrow().as_ref().is_some_and(|fd| Arc::strong_count(fd) == 1)
     }

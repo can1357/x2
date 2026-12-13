@@ -14,7 +14,7 @@ use crate::js_runtime::{host, int_value, is_callable, type_error, vm_of};
 #[cfg(target_os = "linux")]
 #[path = "watch/inotify.rs"]
 mod backend;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "emscripten", windows))]
 #[path = "watch/uv.rs"]
 mod backend;
 
@@ -63,7 +63,7 @@ pub(super) fn stop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     match handle {
         #[cfg(target_os = "linux")]
         Some(handle) => enqueue(rt, Job::Stop(handle), None),
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", target_os = "emscripten", windows))]
         Some(handle) => {
             drop(handle);
             crate::js_runtime::promise::resolved(vm_of(rt), Value::UNDEFINED)

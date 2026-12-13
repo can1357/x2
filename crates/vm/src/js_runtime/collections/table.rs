@@ -733,6 +733,7 @@ impl Table {
     /// Fixed offset of the native-sized live count in the private table object.
     pub(super) const LIVE_OFFSET: i64 = {
         assert!(align_of::<Self>() <= align_of::<native::Native>());
+        #[cfg(target_pointer_width = "64")]
         assert!(size_of::<usize>() == size_of::<i64>());
         (size_of::<native::Native>() + offset_of!(Self, live)) as i64
     };

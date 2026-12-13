@@ -328,7 +328,7 @@ pub(crate) struct JsHost {
     polling: Cell<bool>,
     /// `Bun.unsafe.gcAggressionLevel`: 0 none, 1 a young collection after every loop turn,
     /// 2 a full collection after every loop turn.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten"))]
     gc_aggression: Cell<i32>,
     /// Cleared or rescheduled entries still in `timers`.
     stale: Cell<usize>,
@@ -382,7 +382,7 @@ impl JsHost {
             spawn: RefCell::new(None),
             remote: RefCell::new(None),
             polling: Cell::new(false),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten"))]
             gc_aggression: Cell::new(0),
             stale: Cell::new(0),
             next_id: Cell::new(0),
@@ -891,7 +891,7 @@ pub(super) fn run_io_callback(vm: &mut VmThread, hv: Value, frame: Value, callba
 
 /// `Bun.unsafe.gcAggressionLevel(level)`: sets the level (0, 1 or 2; anything else keeps it)
 /// and returns the previous one.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten"))]
 ///
 /// # Errors
 /// Allocation failures.

@@ -174,8 +174,11 @@ fn socketpair(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
         // SAFETY: flags on fresh descriptors.
         unsafe {
             libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            let one: c_int = 1;
-            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, (&raw const one).cast(), 4);
+            #[cfg(target_os = "macos")]
+            {
+                let one: c_int = 1;
+                libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, (&raw const one).cast(), 4);
+            }
         }
     }
     pair(rt, i64::from(fds[0]), i64::from(fds[1]))
@@ -499,7 +502,11 @@ fn openpty(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
         let mut t: libc::termios = core::mem::zeroed();
         if libc::tcgetattr(slave, &raw mut t) == 0 {
-            t.c_iflag = libc::ICRNL | libc::IXON | libc::IXANY | libc::IMAXBEL | libc::BRKINT | libc::IUTF8;
+            #[cfg(not(target_os = "emscripten"))]
+            let iutf8 = libc::IUTF8;
+            #[cfg(target_os = "emscripten")]
+            let iutf8 = 0;
+            t.c_iflag = libc::ICRNL | libc::IXON | libc::IXANY | libc::IMAXBEL | libc::BRKINT | iutf8;
             t.c_oflag = libc::OPOST | libc::ONLCR;
             t.c_cflag = libc::CREAD | libc::CS8 | libc::HUPCL;
             t.c_lflag = libc::ICANON

@@ -696,7 +696,7 @@ const IPPROTO_IPV6: c_int = 41;
 /// `IPV6_TCLASS`: 61 on macOS, 67 on Linux, 39 on Windows.
 #[cfg(target_os = "macos")]
 const IPV6_TCLASS: c_int = 61;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "emscripten"))]
 const IPV6_TCLASS: c_int = 67;
 #[cfg(windows)]
 const IPV6_TCLASS: c_int = 39;

@@ -46,7 +46,6 @@ mod tests;
 mod typed_array;
 
 pub(super) use codecs::{base64_text, forgiving_base64_text};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) use codecs::utf8_of;
 pub(super) use codecs::snapshot_bytes;
 
@@ -60,7 +59,6 @@ use std::sync::Arc;
 
 pub use codecs::{owned_byte_source, uint8_from_vec, with_stable_byte_source};
 pub(crate) use codecs::with_source;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use codecs::with_target;
 
 use abi::Value;

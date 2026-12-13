@@ -2,33 +2,33 @@
 //! pool on every platform, completed on the host's own libuv loop (`pool`, ADR 0202).
 
 pub(super) mod pool;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
 pub(super) mod handle;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
 mod ops;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten"))]
 pub(super) use ops::Descriptor;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
 mod watch;
 
 use abi::Value;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
 use objects::dict::{self, Dict};
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
 use objects::{Gc, MethodDef, NativeFn, Rt};
 use objects::PyResult;
 
 use crate::VmThread;
 use crate::registry::StateKey;
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
 use super::add_natives;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
 use super::vm_of;
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
 static MODULE: StateKey = StateKey::new("js.library.fs");
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
 static METHODS: &[MethodDef] = &[
     MethodDef::method("submit", NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: submit }),
     MethodDef::method("readdirSync", NativeFn::Positional { min: 1, max: 1, f: readdir_sync }),
@@ -41,7 +41,7 @@ static METHODS: &[MethodDef] = &[
 ];
 
 /// Returns the private filesystem submission module.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
 pub(super) fn module(vm: &mut VmThread) -> PyResult<Value> {
     let cached = vm.state(&MODULE);
     if !cached.is_unbound() {
@@ -58,14 +58,14 @@ pub(super) fn module(vm: &mut VmThread) -> PyResult<Value> {
     })
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
 fn readdir_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let path = ops::path_arg(rt, args[0])?;
     let out = ops::Request::Readdir(path).execute().map_err(|e| ops::failure(rt, e))?;
     ops::materialize(rt, out)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
 fn realpath_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let path = ops::path_arg(rt, args[0])?;
     let out = ops::Request::Realpath(path).execute().map_err(|e| ops::failure(rt, e))?;
@@ -73,7 +73,7 @@ fn realpath_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 /// Synchronous `stat`/`lstat`/`fstat`; the target is a path, or a descriptor when an integer.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
 fn stat_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let target = ops::stat_target(rt, args[0])?;
     let follow = ops::bool_arg(rt, args[1], "follow")?;
@@ -81,7 +81,7 @@ fn stat_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     ops::materialize(rt, out)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "emscripten", windows))]
 fn submit(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let (request, lease) = ops::parse(rt, args)?;
     enqueue(rt, Job::File(request, lease), None)

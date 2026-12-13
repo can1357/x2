@@ -93,7 +93,7 @@ unsafe extern "C" fn closed(handle: *mut uv::uv_handle_t) {
     drop(unsafe { Box::from_raw(handle.cast::<Record>()) });
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "emscripten"))]
 fn error(status: c_int) -> io::Error { crate::js_runtime::event_loop::uv_error(status) }
 
 #[cfg(windows)]
