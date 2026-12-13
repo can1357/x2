@@ -1,9 +1,9 @@
 //! The single-document block collection production of Bun.YAML.parse. Scan borrowed
 //! lines of any string width and materialize JS values directly. Single-line flow
-//! collections, quoted escapes and anchors/aliases of whole nodes are covered here; a
-//! token requiring the full YAML grammar (tags, merge keys, folded or block scalars,
-//! multi-line flow, etc.) leaves the document to the grammar in TS. Nothing built here
-//! escapes until the entire input matches.
+//! collections, quoted escapes, block scalars (`|`/`>`) and anchors/aliases of whole nodes
+//! are covered here; a token requiring the full YAML grammar (tags, merge keys, multi-line
+//! flow, etc.) leaves the document to the grammar in TS. Nothing built here escapes until
+//! the entire input matches.
 
 use abi::Value;
 use objects::dict::{self, Dict};
@@ -110,6 +110,41 @@ fn simple_escape(c: u32) -> Option<u32> {
     })
 }
 
+fn has_disallowed<U: Unit>(raw: &[U]) -> bool {
+    raw.iter().any(|u| matches!(u.cp(), 0..=31 | 127..=159 | 0xd800..=0xdfff | 0xfeff | 0xfffe | 0xffff))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chomp { Clip, Strip, Keep }
+
+#[derive(Clone, Copy)]
+struct BlockHeader {
+    folding: bool,
+    chomp: Chomp,
+    explicit_indent: Option<usize>,
+}
+
+/// Parses a block scalar indicator (`|`, `>`, optional `-`/`+` chomp and `1..=9` indent
+/// in either order). Any other trailing text declines to the full YAML grammar.
+fn block_scalar_header<U: Unit>(token: &[U]) -> Option<BlockHeader> {
+    let folding = match u8::try_from(at(token, 0)).ok()? {
+        b'|' => false,
+        b'>' => true,
+        _ => return None,
+    };
+    let mut chomp = None;
+    let mut explicit_indent = None;
+    for unit in &token[1..] {
+        match u8::try_from(unit.cp()).ok()? {
+            b'-' if chomp.is_none() => chomp = Some(Chomp::Strip),
+            b'+' if chomp.is_none() => chomp = Some(Chomp::Keep),
+            c @ b'1'..=b'9' if explicit_indent.is_none() => explicit_indent = Some(usize::from(c - b'0')),
+            _ => return None,
+        }
+    }
+    Some(BlockHeader { folding, chomp: chomp.unwrap_or(Chomp::Clip), explicit_indent })
+}
+
 struct Lines<'a, U> {
     rest: &'a [U],
     line: &'a [U],
@@ -128,7 +163,7 @@ impl<'a, U: Unit> Lines<'a, U> {
             let (raw, rest) = self.rest.split_at(self.rest.iter().position(|u| is(u, b'\n')).unwrap_or(self.rest.len()));
             self.rest = rest.get(1..).unwrap_or(rest);
             let raw = match raw { [body @ .., last] if is(last, b'\r') => body, _ => raw };
-            if raw.iter().any(|u| matches!(u.cp(), 0..=31 | 127..=159 | 0xd800..=0xdfff | 0xfeff | 0xfffe | 0xffff)) { return false; }
+            if has_disallowed(raw) { return false; }
             let line = trim_start(raw);
             self.indent = raw.len() - line.len();
             if at(line, 0) == u32::from(b'#') { continue; }
@@ -326,6 +361,119 @@ impl<'a, U: Unit> Lines<'a, U> {
         Ok(Value::UNDEFINED)
     }
 
+    /// Scans a literal (`|`) or folded (`>`) block scalar from `self.rest` and advances
+    /// lookahead to the next significant line after it. Undefined declines to the full grammar.
+    fn block_scalar(&mut self, rt: &mut Rt, parent_indent: usize, header: BlockHeader) -> PyResult<Value> {
+        let mut detected_indent = header.explicit_indent.is_some();
+        let mut text_indent = match header.explicit_indent {
+            Some(explicit) => parent_indent + explicit,
+            None => parent_indent + 1,
+        };
+        let mut did_read_content = false;
+        let mut empty_lines = 0usize;
+        let mut at_more_indented = false;
+        let mut out: Vec<U> = Vec::new();
+        let nl = U::ascii(b'\n');
+        let sp = U::ascii(b' ');
+
+        while !self.rest.is_empty() {
+            let line_start = self.rest;
+            let (raw, rest) = self.rest.split_at(
+                self.rest.iter().position(|u| is(u, b'\n')).unwrap_or(self.rest.len()),
+            );
+            let next_rest = rest.get(1..).unwrap_or(rest);
+            let raw = match raw { [body @ .., last] if is(last, b'\r') => body, _ => raw };
+
+            let mut line_spaces = 0;
+            while (!detected_indent || line_spaces < text_indent)
+                && line_spaces < raw.len()
+                && is(&raw[line_spaces], b' ')
+            {
+                line_spaces += 1;
+            }
+
+            if line_spaces == raw.len() {
+                if rest.is_empty() && !raw.is_empty() && header.chomp == Chomp::Keep {
+                    return Ok(Value::UNDEFINED);
+                }
+                if !detected_indent && line_spaces > text_indent {
+                    text_indent = line_spaces;
+                }
+                empty_lines += 1;
+                self.rest = next_rest;
+                continue;
+            }
+
+            if line_spaces == 0 && raw.len() >= 3
+                && (raw[..3].iter().all(|u| is(u, b'-')) || raw[..3].iter().all(|u| is(u, b'.')))
+            {
+                return Ok(Value::UNDEFINED);
+            }
+
+            if !detected_indent {
+                if line_spaces <= parent_indent {
+                    self.rest = line_start;
+                    break;
+                }
+                if line_spaces < text_indent {
+                    return Ok(Value::UNDEFINED);
+                }
+                text_indent = line_spaces;
+                detected_indent = true;
+            } else if line_spaces < text_indent {
+                self.rest = line_start;
+                break;
+            }
+
+            if has_disallowed(raw) {
+                return Ok(Value::UNDEFINED);
+            }
+            self.rest = next_rest;
+            let content = &raw[text_indent..];
+
+            if header.folding {
+                if at(content, 0) == u32::from(b' ') {
+                    at_more_indented = true;
+                    let breaks = if did_read_content { 1 + empty_lines } else { empty_lines };
+                    out.resize(out.len() + breaks, nl);
+                } else if at_more_indented {
+                    at_more_indented = false;
+                    out.resize(out.len() + empty_lines + 1, nl);
+                } else if empty_lines == 0 {
+                    if did_read_content {
+                        out.push(sp);
+                    }
+                } else {
+                    out.resize(out.len() + empty_lines, nl);
+                }
+            } else {
+                let breaks = if did_read_content { 1 + empty_lines } else { empty_lines };
+                out.resize(out.len() + breaks, nl);
+            }
+            out.extend_from_slice(content);
+            did_read_content = true;
+            empty_lines = 0;
+        }
+
+        match header.chomp {
+            Chomp::Keep => {
+                let breaks = if did_read_content { 1 + empty_lines } else { empty_lines };
+                out.resize(out.len() + breaks, nl);
+            }
+            Chomp::Clip => {
+                if did_read_content {
+                    out.push(nl);
+                }
+            }
+            Chomp::Strip => {}
+        }
+
+        if !self.advance() {
+            return Ok(Value::UNDEFINED);
+        }
+        U::text(rt, &out, false)
+    }
+
     fn block(&mut self, rt: &mut Rt, depth: usize) -> PyResult<Value> {
         let indent = self.indent;
         let array = sequence(self.line);
@@ -368,16 +516,20 @@ impl<'a, U: Unit> Lines<'a, U> {
                     token = trim_start(&token[end..]);
                     if at(token, 0) == u32::from(b'*') { return Ok(Value::UNDEFINED); }
                 }
-                if !self.advance() { return Ok(Value::UNDEFINED); }
-                let value = if !self.line.is_empty() && self.indent > indent {
-                    // Plain and quoted multiline folding, and compact collections, belong to the grammar.
-                    if !token.is_empty() { return Ok(Value::UNDEFINED); }
-                    self.block(rt, depth + 1)?
-                } else if token.is_empty() {
-                    // An anchored empty node is left to the grammar.
-                    if anchor.is_some() { return Ok(Value::UNDEFINED); }
-                    Value::NONE
-                } else { self.scalar(rt, token, false)? };
+                let value = if let Some(header) = block_scalar_header(token) {
+                    self.block_scalar(rt, indent, header)?
+                } else {
+                    if !self.advance() { return Ok(Value::UNDEFINED); }
+                    if !self.line.is_empty() && self.indent > indent {
+                        // Plain and quoted multiline folding, and compact collections, belong to the grammar.
+                        if !token.is_empty() { return Ok(Value::UNDEFINED); }
+                        self.block(rt, depth + 1)?
+                    } else if token.is_empty() {
+                        // An anchored empty node is left to the grammar.
+                        if anchor.is_some() { return Ok(Value::UNDEFINED); }
+                        Value::NONE
+                    } else { self.scalar(rt, token, false)? }
+                };
                 if value.is_undefined() { return Ok(value); }
                 roots.set(2, value);
                 if let Some(name) = anchor { self.anchor(rt, name, value)?; }

@@ -1,5 +1,8 @@
-import { loadDocuments } from "internal:bun/yaml-parser";
+import type * as YamlParser from "internal:bun/yaml-parser";
+import { builtin } from "internal:modules";
 import { parseYamlBlocks } from "internal:runtime";
+
+let yamlParserModule: typeof YamlParser | undefined;
 
 function parse(input: unknown): unknown {
 	let text: string;
@@ -12,7 +15,7 @@ function parse(input: unknown): unknown {
 	}
 	const block = parseYamlBlocks(text);
 	if (block !== undefined) return block;
-	const docs = loadDocuments(text);
+	const docs = (yamlParserModule ??= builtin("internal:bun/yaml-parser") as typeof YamlParser).loadDocuments(text);
 	return docs.length > 1 ? docs : docs.length ? docs[0] : null;
 }
 

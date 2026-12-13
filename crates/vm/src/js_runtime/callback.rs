@@ -588,14 +588,89 @@ impl Callback {
         Ok(self.compare(rt, x, y)? < 0.0)
     }
 
-    /// Sorts `values` natively in place when the comparator is `a - b` or `b - a` and
-    /// every value is a number other than NaN: that order is consistent and the body
-    /// observes nothing, so a stable sort gives exactly the permutation (and no visible
-    /// calls) of the general path. False, with `values` untouched, otherwise.
+    /// Sorts `values` natively in place when the comparator is `a - b` or `b - a` over
+    /// non-NaN numbers, or `a.field - b.field` / `b.field - a.field` over plain objects
+    /// whose own data property `field` is a non-NaN number: that order is consistent and
+    /// the body observes nothing, so a stable sort gives exactly the permutation (and no
+    /// visible calls) of the general path. False, with `values` untouched, otherwise.
     pub(super) fn sort_numbers(&self, rt: &mut Rt, values: Gc<List>) -> bool {
-        self.binop(rt)
-            .filter(|binop| binop.kind == JS_OP_SUB && binop.left != binop.right)
-            .is_some_and(|binop| list::sort_numbers(values, binop.left == 1))
+        let Some(binop) = self.binop else {
+            return false;
+        };
+        if binop.kind != JS_OP_SUB || binop.left == binop.right || vm_of(rt).local.trace.active() {
+            return false;
+        }
+        let reverse = binop.left == 1;
+        match binop.field {
+            None => list::sort_numbers(values, reverse),
+            Some(key) => Self::sort_by_numeric_field(rt, values, key, reverse),
+        }
+    }
+
+    /// Extracts each element's own numeric data property `key` once using a 1-entry
+    /// compact-shape slot cache, stably sorts by that key in Rust, and writes the
+    /// permuted references back into `values`. Returns false without mutating `values`
+    /// if any element is not a plain dict with a non-NaN numeric own property `key`.
+    fn sort_by_numeric_field(rt: &Rt, values: Gc<List>, key: Value, reverse: bool) -> bool {
+        if list::has_holes(values) {
+            return false;
+        }
+        let count = list::len(values);
+        if count <= 1 {
+            return true;
+        }
+        let mut keyed: Vec<(f64, Value)> = Vec::new();
+        if keyed.try_reserve_exact(count).is_err() {
+            return false;
+        }
+        let key_str = Gc::<objects::string::Str>::exact(key);
+        let mut cached_shape: u16 = 0;
+        let mut cached_slot: u32 = 0;
+        {
+            // SAFETY: no managed allocation or user code runs during this scan.
+            let slice = unsafe { list::items_slice(&values) };
+            for &item in slice {
+                let Some(map) = Gc::<Dict>::exact(item) else {
+                    return false;
+                };
+                let shape = map.shape.strings();
+                let raw = if shape != 0 && shape == cached_shape {
+                    // SAFETY: `cached_shape` fixes the ordinal of the live own string slot of `key`.
+                    unsafe { dict::inline_value_at(map, cached_slot) }
+                } else {
+                    let Some(val) = super::lazy_globals::own_data(rt, item, key)
+                        .filter(|v| !rt.is_lazy_import(*v))
+                    else {
+                        return false;
+                    };
+                    if shape != 0
+                        && let Some(Some(idx)) = key_str.and_then(|s| dict::shared_string_index(rt, map, s))
+                        && let Ok(idx) = u32::try_from(idx)
+                    {
+                        cached_shape = shape;
+                        cached_slot = idx;
+                    }
+                    val
+                };
+                let Some(num) = number_of(raw) else {
+                    return false;
+                };
+                if num.is_nan() {
+                    return false;
+                }
+                keyed.push((num, item));
+            }
+        }
+        if reverse {
+            keyed.sort_by(|a, b| b.0.partial_cmp(&a.0).expect("NaN excluded"));
+        } else {
+            keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("NaN excluded"));
+        }
+        for (i, (_, item)) in keyed.into_iter().enumerate() {
+            // SAFETY: `i < count == len(values)` and no code ran to resize `values`.
+            unsafe { list::set_item_unchecked(rt, values, i, item) };
+        }
+        true
     }
 
     /// `reduce`'s steps over `items[indices]` from its front (its back for `reverse`),
