@@ -548,6 +548,14 @@ enum Load {
     Constant(Value),
     /// The class attribute is unshadowed while the receiver still has inline storage.
     UnshadowedInline(Value),
+    /// The class attribute is unshadowed while the receiver still has inline storage and
+    /// shared-key slot `index` is unset (`used <= index` or `slot(index) == UNBOUND`).
+    UnshadowedInlineSlot {
+        /// The attribute.
+        value: Value,
+        /// The shared-key inline slot index that must be unset.
+        index: u32,
+    },
     /// A class attribute of the receiver's type behind the `NoDict` shadow check: the
     /// instance (with `capacity` inline values) has trailing field `field` (its `__dict__`)
     /// unbound.
@@ -694,21 +702,34 @@ fn load_plan(rt: &Rt, object: Value, plan: PlanWords) -> Option<Load> {
             if plan.form == Op::LOAD_METHOD_FUNC as u8 && wrapped {
                 return None;
             }
-            if plan.index == NO_DICT_FIELD {
-                return Some(Load::Constant(plan.cached));
+            match objects::attrs::ShadowCheck::decode(plan.index) {
+                objects::attrs::ShadowCheck::None => Some(Load::Constant(plan.cached)),
+                objects::attrs::ShadowCheck::NoDict { field } => {
+                    // Inline storage cannot coexist with a materialised or replaced dict. The
+                    // type-version guard also excludes a newly added inline key shadowing this name.
+                    if Gc::<Instance>::downcast(object).is_some_and(|instance| instance.limit() != 0) {
+                        return Some(Load::UnshadowedInline(plan.cached));
+                    }
+                    // The general `NoDict` shadow check reads the instance's `__dict__` field.
+                    let shadow = no_dict(rt, object, field)?;
+                    Some(Load::Unshadowed {
+                        value: plan.cached,
+                        capacity: shadow,
+                        field,
+                    })
+                }
+                objects::attrs::ShadowCheck::NoDictAndUnset { index, .. } => {
+                    if Gc::<Instance>::downcast(object).is_some_and(|instance| {
+                        instance.limit() != 0 && instance::inline_value(object, index).is_none()
+                    }) {
+                        return Some(Load::UnshadowedInlineSlot {
+                            value: plan.cached,
+                            index,
+                        });
+                    }
+                    None
+                }
             }
-            // Inline storage cannot coexist with a materialised or replaced dict. The
-            // type-version guard also excludes a newly added inline key shadowing this name.
-            if Gc::<Instance>::downcast(object).is_some_and(|instance| instance.limit() != 0) {
-                return Some(Load::UnshadowedInline(plan.cached));
-            }
-            // The general `NoDict` shadow check reads the instance's `__dict__` field.
-            let shadow = no_dict(rt, object, plan.index)?;
-            Some(Load::Unshadowed {
-                value: plan.cached,
-                capacity: shadow,
-                field: plan.index,
-            })
         } else {
             let class = Gc::<Type>::downcast(object)?;
             (class.version.get() == plan.aux).then_some(Load::ClassConstant {
@@ -834,6 +855,10 @@ fn emit_load(
                 let zero = k32(rec, 0)?;
                 rec.guard(IrOp::NE, limit, zero)?;
             }
+            rec.constant(value)
+        }
+        Load::UnshadowedInlineSlot { value, index } => {
+            guard_inline_slot_unset(rec, object, receiver, index)?;
             rec.constant(value)
         }
         Load::Unshadowed {
@@ -1215,6 +1240,37 @@ fn guard_inline(rec: &mut Recorder, aux: IrRef, instance: Gc<Instance>, index: u
     let used = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
     let needed = k32(rec, (index + 1) << USED_SHIFT)?;
     rec.guard(IrOp::UGE, used, needed)
+}
+
+/// Guards that `object` (`receiver` at record time) is an active inline `Instance`
+/// (`limit != 0`, so no materialised dict exists) whose inline slot `index` is unset
+/// (`index >= used`, or `index < used` with `slot(index) == UNBOUND`).
+fn guard_inline_slot_unset(
+    rec: &mut Recorder,
+    object: IrRef,
+    receiver: Value,
+    index: u32,
+) -> RecResult<()> {
+    let instance = Gc::<Instance>::downcast(receiver).ok_or(Abort("not an instance"))?;
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, object.0, Field::HdrAux as u16)?;
+    if (index as usize) < instance.used() {
+        // `used >= index + 1 >= 1` also rules out a materialised dict (`used == 0`).
+        guard_inline(rec, aux, instance, index)?;
+        let lit = u16::try_from(index).map_err(|_| Abort("inline index out of range"))?;
+        let slot = rec.emit(IrOp::IREF, IrType::PTR, object.0, lit)?;
+        let value = rec.emit(IrOp::ILOAD, IrType::VAL, slot.0, 0)?;
+        let unbound = kval(rec, Value::UNBOUND)?;
+        rec.guard(IrOp::EQ, value, unbound)
+    } else {
+        let limit_mask = k32(rec, LIMIT_MASK)?;
+        let limit = rec.emit(IrOp::BAND, IrType::U32, aux.0, limit_mask.0)?;
+        let zero = k32(rec, 0)?;
+        rec.guard(IrOp::NE, limit, zero)?;
+        let used_mask = k32(rec, USED_MASK)?;
+        let used = rec.emit(IrOp::BAND, IrType::U32, aux.0, used_mask.0)?;
+        let bound = k32(rec, index << USED_SHIFT)?;
+        rec.guard(IrOp::ULE, used, bound)
+    }
 }
 
 /// An existing symbol pair on a JS class instance. Guard the actual key in the instance,
@@ -1870,10 +1926,7 @@ fn probed_load(rec: &Recorder, insn: &Insn, object: Value, method: bool) -> Opti
         aux,
         cached,
     };
-    let shadow_index = |shadow: objects::attrs::ShadowCheck| match shadow {
-        objects::attrs::ShadowCheck::None => NO_DICT_FIELD,
-        objects::attrs::ShadowCheck::NoDict { field } => field,
-    };
+    let shadow_index = objects::attrs::ShadowCheck::encode;
     let words = match plan {
         // (A method load of an instance value stages it with `NO_SELF`, as one of the
         // instance's dictionary does: `load_method`.)
@@ -1948,10 +2001,7 @@ fn method_plan(
     let words = PlanWords {
         form: Op::LOAD_METHOD_FUNC as u8,
         version,
-        index: match shadow {
-            objects::attrs::ShadowCheck::None => NO_DICT_FIELD,
-            objects::attrs::ShadowCheck::NoDict { field } => field,
-        },
+        index: shadow.encode(),
         aux: 0,
         cached: function,
     };
@@ -1964,7 +2014,7 @@ fn native_unshadowed(
     name: Value,
     shadow: objects::attrs::ShadowCheck,
 ) -> bool {
-    matches!(shadow, objects::attrs::ShadowCheck::NoDict { .. })
+    shadow.dict_field().is_some()
         && (Gc::<Instance>::downcast(object).is_none()
             || objects::attrs::existing_dict(rt, object).is_some())
         && objects::attrs::existing_dict(rt, object).is_none_or(|dict| {
@@ -2183,6 +2233,8 @@ enum WrapperShadow {
     Inline,
     /// Inline-dict instance was retired (`limit == 0`), and slot 0 is `UNBOUND`.
     RetiredInlineDict,
+    /// Active inline storage (`limit != 0`) and shared-key inline slot is unset.
+    InlineSlot(u32),
     /// Ordinary trailing `__dict__` field at `(capacity, field)` is `UNBOUND`.
     Trailing(u32, u32),
 }
@@ -2259,6 +2311,15 @@ fn wrapper_plan(rec: &Recorder, insn: &Insn) -> Option<WrapperPlan> {
                     Some(WrapperShadow::Trailing(no_dict(rt, object, field)?, field))
                 }
             }
+            objects::attrs::ShadowCheck::NoDictAndUnset { index, .. } => {
+                if Gc::<Instance>::downcast(object)
+                    .is_some_and(|inst| inst.limit() != 0 && instance::inline_value(object, index).is_none())
+                {
+                    Some(WrapperShadow::InlineSlot(index))
+                } else {
+                    return None;
+                }
+            }
         }
     };
     Some(WrapperPlan {
@@ -2310,6 +2371,10 @@ fn wrapper_method(rec: &mut Recorder, insn: &Insn, plan: WrapperPlan) -> RecResu
                 let dict = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
                 let unbound = kval(rec, Value::UNBOUND)?;
                 rec.guard(IrOp::EQ, dict, unbound)?;
+            }
+            Some(WrapperShadow::InlineSlot(index)) => {
+                let observed = rec.value(insn.b);
+                guard_inline_slot_unset(rec, receiver, observed, index)?;
             }
             Some(WrapperShadow::Trailing(capacity, field)) => {
                 let at = field_ref(rec, receiver, capacity, field)?;

@@ -547,14 +547,20 @@ fn store_inline(
                 instance.set_slot(rt, index, value);
                 Ok(true)
             }
-            None if present && last => {
-                instance.clear_last(rt);
+            None if present => {
+                if last {
+                    instance.clear_last(rt);
+                } else {
+                    // Leaving an `UNBOUND` hole keeps the remaining set keys in key order,
+                    // without materialising a dict; re-inserting at `index` while a later
+                    // slot is still set falls through to `materialize` below.
+                    instance.set_slot(rt, index, Value::UNBOUND);
+                }
                 Ok(true)
             }
-            None if !present => Ok(false),
-            // Inserting before a set attribute, or deleting one before the last, would break
-            // "insertion order = key order".
-            _ => {
+            None => Ok(false),
+            // Inserting before a set attribute would break "insertion order = key order".
+            Some(_) => {
                 materialize(rt, instance)?;
                 Ok(false)
             }
@@ -750,7 +756,7 @@ fn materialize(rt: &mut Rt, instance: Gc<Instance>) -> PyResult<Gc<Dict>> {
 
 // ── cache probes (§15.3) ────────────────────────────────────────────────────────────────
 
-/// How an instance's dict could shadow a class attribute a cache recorded (§15.2).
+/// How an instance's dict or inline storage could shadow a class attribute a cache recorded (§15.2).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ShadowCheck {
     /// Instances have no `__dict__`: nothing to check.
@@ -760,6 +766,61 @@ pub enum ShadowCheck {
         /// The `__dict__` field index.
         field: u32,
     },
+    /// `key` is in the class's shared keys at inline slot `index`: a hit requires trailing
+    /// field `field` (the `__dict__`) to be `UNBOUND` and inline slot `index` to be unset.
+    NoDictAndUnset {
+        /// The `__dict__` field index.
+        field: u32,
+        /// The shared-key inline slot index (`<= 255`).
+        index: u32,
+    },
+}
+
+impl ShadowCheck {
+    /// Encoded cache word for [`Self::None`].
+    pub const NONE_WORD: u32 = u32::MAX;
+    /// Tag bit marking [`Self::NoDictAndUnset`] in [`Self::encode`] (leaves bit 31 free).
+    const UNSET_TAG: u32 = 1 << 30;
+
+    /// Packs this shadow check into one `u32` cache word.
+    #[inline(always)]
+    #[must_use]
+    pub const fn encode(self) -> u32 {
+        match self {
+            Self::None => Self::NONE_WORD,
+            Self::NoDict { field } => field,
+            Self::NoDictAndUnset { field, index } => {
+                debug_assert!(field <= u16::MAX as u32 && index <= 0xFF);
+                Self::UNSET_TAG | ((index & 0xFF) << 16) | (field & 0xFFFF)
+            }
+        }
+    }
+
+    /// Unpacks a `u32` cache word written by [`Self::encode`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn decode(word: u32) -> Self {
+        if word == Self::NONE_WORD {
+            Self::None
+        } else if word & Self::UNSET_TAG != 0 {
+            Self::NoDictAndUnset {
+                field: word & 0xFFFF,
+                index: (word >> 16) & 0xFF,
+            }
+        } else {
+            Self::NoDict { field: word }
+        }
+    }
+
+    /// The `__dict__` trailing field index guarded by this check, if any.
+    #[inline(always)]
+    #[must_use]
+    pub const fn dict_field(self) -> Option<u32> {
+        match self {
+            Self::None => None,
+            Self::NoDict { field } | Self::NoDictAndUnset { field, .. } => Some(field),
+        }
+    }
 }
 
 /// What `obj.name` resolves to, for specialising a load site (§15.3).
@@ -906,6 +967,10 @@ pub fn method_hit(rt: &Rt, obj: Value, type_version: u32, shadow: ShadowCheck) -
         && match shadow {
             ShadowCheck::None => true,
             ShadowCheck::NoDict { field } => instance::field(rt, obj, field).is_unbound(),
+            ShadowCheck::NoDictAndUnset { field, index } => {
+                instance::field(rt, obj, field).is_unbound()
+                    && instance::inline_value(obj, index).is_none()
+            }
         }
 }
 
@@ -918,10 +983,11 @@ fn probe_subject(rt: &Rt, obj: Value, name: Value) -> Option<(Gc<Type>, Gc<Str>,
     (version != 0).then_some((ty, key, version))
 }
 
-/// The instance-dict check for a class attribute `key` found for instances of `ty`.
+/// The instance-dict (and, when `key` is a shared key of `ty`, inline-slot) check for a
+/// class attribute `key` found for instances of `ty`.
 ///
-/// `None` when instances may already hold `key` inline, or keep a dict the check cannot
-/// see (classes, modules, C types): the site stays generic. Never allocates or runs Python.
+/// `None` when instances keep a dict the check cannot see (classes, modules, C types): the
+/// site stays generic. Never allocates or runs Python.
 pub fn shadow_check(ty: Gc<Type>, key: Gc<Str>) -> Option<ShadowCheck> {
     let layout = ty.layout();
     if layout.kind == Some(ObjKind::Type)
@@ -934,12 +1000,12 @@ pub fn shadow_check(ty: Gc<Type>, key: Gc<Str>) -> Option<ShadowCheck> {
     if !layout.has_dict() {
         return Some(ShadowCheck::None);
     }
-    if key_index(ty, key).is_some() {
-        return None;
+    let field = u32::from(layout.dict_field);
+    if let Some(index) = key_index(ty, key) {
+        let index = u32::try_from(index).ok().filter(|&index| index <= 0xFF)?;
+        return Some(ShadowCheck::NoDictAndUnset { field, index });
     }
-    Some(ShadowCheck::NoDict {
-        field: u32::from(layout.dict_field),
-    })
+    Some(ShadowCheck::NoDict { field })
 }
 
 /// The plan for a class attribute found for instances (no instance value): method, plain

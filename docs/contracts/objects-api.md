@@ -1654,8 +1654,9 @@ shared keys (appending it when absent and fewer than `K` keys exist):
 A per-class 64-bit filter (`Type::shared_key_bloom`, bit `hash % 64` of each key) rejects most
 names that are not shared keys without the dict probe.
 
-**Deletes:** clearing slot `i` in place when no later slot is set; otherwise materialise, then
-delete from the dict.
+**Deletes:** clearing slot `i` in place (`clear_last` when no later slot is set, otherwise
+writing `UNBOUND` in place so remaining keys stay in key order without materialising); a
+later re-insertion before any still-set slot materialises to preserve insertion order.
 
 **Materialisation** (the fallback to a real dict): a new exact dict receives the set inline
 values in key order, is stored in the `__dict__` field, the inline slots are cleared and
@@ -1684,7 +1685,7 @@ type, one load of `version`, one compare; versions are globally unique, 0 is nev
 | Inline instance value | `index` | `instance::inline_value(obj, index)` is `Some(v)` (index `< live` and slot set) |
 | Instance dict entry (non-inline instance, or materialised) | `keys_version` + `index` | `attrs::dict_value(rt, obj, type_version, keys_version, index)` is `Some(v)` (both guards inside); stores: `attrs::set_dict_value(rt, obj, (type_version, keys_version), index, v)` |
 | `__slots__` / native member field | `field` | `instance::field(obj, field)` not `UNBOUND` |
-| Method (`LOAD_METHOD`) / plain class value | `value` + `ShadowCheck` | `ShadowCheck::None`: nothing; `ShadowCheck::NoDict { field }`: `instance::field(obj, field)` is `UNBOUND` (no materialised dict; inline values cannot hold the name by the shadowing invariant) |
+| Method (`LOAD_METHOD`) / plain class value | `value` + `ShadowCheck` | `ShadowCheck::None`: nothing; `ShadowCheck::NoDict { field }`: `instance::field(obj, field)` is `UNBOUND` (no materialised dict; inline values cannot hold the name by the shadowing invariant); `ShadowCheck::NoDictAndUnset { field, index }`: `instance::field(obj, field)` is `UNBOUND` and inline slot `index` is unset (`index >= used` or `UNBOUND`) |
 | Property / user data descriptor | `getter` or `descriptor`, plus `descriptor_type_version` for user descriptor classes | `type(descriptor).version == descriptor_type_version` (user classes only), then call |
 | Attribute of a class (`C.x`) | `class_version` + `value` | `C` itself is the receiver: `class.version == class_version` (checks the class and, by propagation, its bases), metatype version via the type guard |
 | Module attribute | not covered here: module dicts guard with `dict` `keys_version` (vm/dict) | |
@@ -1727,7 +1728,7 @@ pub enum MethodPlan {
     Method { type_version: u32, function: Value, shadow: ShadowCheck }, // call function(obj, …)
     Generic,
 }
-pub enum ShadowCheck { None, NoDict { field: u32 } }
+pub enum ShadowCheck { None, NoDict { field: u32 }, NoDictAndUnset { field: u32, index: u32 } }
 ```
 
 `Method.function` is a value whose type has `METHOD_DESCRIPTOR` (Python function, method

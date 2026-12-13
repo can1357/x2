@@ -106,20 +106,39 @@ fn method_shadow_leaf<'a>(
     shadow: ShadowCheck,
     leaf: bool,
 ) -> Option<bool> {
-    let ShadowCheck::NoDict { field } = shadow else {
-        return Some(true);
+    let (field, inline_index) = match shadow {
+        ShadowCheck::None => return Some(true),
+        ShadowCheck::NoDict { field } => (field, None),
+        ShadowCheck::NoDictAndUnset { field, index } => (field, Some(index)),
     };
-    if let Some(instance) = Gc::<Instance>::downcast(object)
-        && likely(field < u32::from(instance.ty().layout().fields))
-    {
-        // SAFETY: an `Instance` whose type's layout has the field.
-        return Some(unsafe { instance::field_unchecked(object, field) }.is_unbound());
+    if let Some(instance) = Gc::<Instance>::downcast(object) {
+        if let Some(index) = inline_index
+            && instance::inline_value(object, index).is_some()
+        {
+            return Some(false);
+        }
+        if instance.limit() != 0 {
+            return Some(true);
+        }
+        if likely(field < u32::from(instance.ty().layout().fields)) {
+            // SAFETY: an `Instance` whose type's layout has the field.
+            return Some(unsafe { instance::field_unchecked(object, field) }.is_unbound());
+        }
     }
     // A builtin subclass instance (dict, str, list, tuple …): its fields located in place.
-    if let Some(value) = instance::family_field(object, field) {
+    if inline_index.is_none()
+        && let Some(value) = instance::family_field(object, field)
+    {
         return Some(value.is_unbound());
     }
-    (!leaf).then(|| instance::field(rt(), object, field).is_unbound())
+    if leaf {
+        return None;
+    }
+    let rt = rt();
+    Some(
+        instance::field(rt, object, field).is_unbound()
+            && inline_index.is_none_or(|index| instance::inline_value(object, index).is_none()),
+    )
 }
 
 macro_rules! cached_load {
@@ -529,14 +548,14 @@ pub unsafe fn LOAD_METHOD_FUNC(st: &mut St, o: impl Operands) -> Ctl {
 /// plan still holds when the type version matches and that dict is an exact `dict` without
 /// `name`. Probes without Python or allocation (`dict::lookup_fast`); false when undecided.
 fn dict_lacks(rt: &Rt, object: Value, version: u32, shadow: ShadowCheck, name: Value) -> bool {
-    matches!(shadow, ShadowCheck::NoDict { .. })
+    shadow.dict_field().is_some()
         && version != 0
         && rt.type_of(object).version.get() == version
         && dict_lacks_after_version(rt, object, shadow, name)
 }
 
 fn dict_lacks_after_version(rt: &Rt, object: Value, shadow: ShadowCheck, name: Value) -> bool {
-    let ShadowCheck::NoDict { field } = shadow else {
+    let Some(field) = shadow.dict_field() else {
         return false;
     };
     Gc::<dict::Dict>::exact(instance::field(rt, object, field))
@@ -695,17 +714,10 @@ pub unsafe fn LOAD_METHOD_MODULE(st: &mut St, o: impl Operands) -> Ctl {
 
 #[inline(always)]
 const fn shadow(index: u32) -> ShadowCheck {
-    if index == NO_DICT_FIELD {
-        ShadowCheck::None
-    } else {
-        ShadowCheck::NoDict { field: index }
-    }
+    ShadowCheck::decode(index)
 }
 const fn shadow_index(shadow: ShadowCheck) -> u32 {
-    match shadow {
-        ShadowCheck::None => NO_DICT_FIELD,
-        ShadowCheck::NoDict { field } => field,
-    }
+    shadow.encode()
 }
 const fn versioned(version: u32) -> bool {
     version != 0 && version != POISON

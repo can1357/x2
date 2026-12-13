@@ -1181,14 +1181,17 @@ impl MethodDef {
         self
     }
 
-    /// Declares the boxed body a leaf with at most `effects` ([`MethodDef::leaf`]): it runs
-    /// no Python (no conversion protocol such as `__index__`, `__eq__` or `__hash__` of an
-    /// argument, no callback), inspects no frame and keeps the GIL. A collection it causes
-    /// only queues finalizers, which run at the next safe point. A wrong declaration is a
-    /// miscompile.
+    /// Declares the boxed body a leaf with at most `effects` ([`MethodDef::leaf`]): without
+    /// `CALLBACKS` it runs no Python (no conversion protocol such as `__index__`, `__eq__` or
+    /// `__hash__` of an argument, no callback), inspects no frame and, without `YIELDS`,
+    /// keeps the GIL. A collection it causes only queues finalizers, which run at the next
+    /// safe point. With `CALLBACKS` the body may run Python (a native standing for Python
+    /// source, reading attributes through the protocol): compiled code calls it directly
+    /// only where it may expose the frame (inline depth 0, every cell published), with the
+    /// effects of any Python code. A wrong declaration is a miscompile.
     ///
     /// # Panics
-    /// At compile time, for `CALLBACKS`.
+    /// At compile time, for `CALLBACKS` without `THROWS`.
     pub const fn as_leaf(self, effects: crate::SigEffects) -> Self {
         self.as_leaf_when(effects, &[])
     }
@@ -1199,11 +1202,12 @@ impl MethodDef {
     /// does for all arguments. Compiled code guards the kinds; other calls stay generic.
     ///
     /// # Panics
-    /// At compile time, for `CALLBACKS`.
+    /// At compile time, for `CALLBACKS` without `THROWS`.
     pub const fn as_leaf_when(mut self, effects: crate::SigEffects, args: &'static [crate::LeafArg]) -> Self {
         assert!(
-            !effects.contains(crate::SigEffects::CALLBACKS),
-            "a leaf runs no guest code"
+            !effects.contains(crate::SigEffects::CALLBACKS)
+                || effects.contains(crate::SigEffects::THROWS),
+            "a leaf with callbacks must also declare THROWS"
         );
         self.leaf = Some(crate::Leaf { effects, args });
         self

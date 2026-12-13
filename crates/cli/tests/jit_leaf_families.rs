@@ -113,6 +113,16 @@ fn os_path() {
     );
 }
 
+/// Methods of ported classes may run Python: traces call their bodies directly at depth 0.
+#[test]
+fn port_methods() {
+    family(
+        data!("jit_leaves_port_methods.py"),
+        include_str!("data/jit_leaves_port_methods.out"),
+        &["_validate_method", "_validate_path", "_encode_request", "_output"],
+    );
+}
+
 /// A profile function set after the leaf call sites compiled still sees every native call,
 /// in every tier.
 #[test]

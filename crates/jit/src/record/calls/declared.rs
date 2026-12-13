@@ -37,14 +37,20 @@ pub(super) fn callable(def: &MethodDef, count: usize) -> bool {
 
 /// Whether `def` is a leaf a slot path ([`slot`]) can call with `count` arguments after the
 /// receiver: one taking any value at those positions, as the slot paths pass refs of
-/// operands they guarded themselves, and keeping the GIL (a slot is reached from inlined
-/// frames and frames with unpublished cells alike).
+/// operands they guarded themselves, and exposing no frame ([`exposes_frames`]: a slot is
+/// reached from inlined frames and frames with unpublished cells alike, and an operator's
+/// `NotImplemented` exit runs its body again).
 pub(super) fn slot_callable(def: &MethodDef, count: usize) -> bool {
     callable(def, count)
         && def.leaf.is_some_and(|leaf| {
-            !leaf.effects.contains(objects::SigEffects::YIELDS)
-                && leaf.args.iter().take(count).all(|&kind| kind == LeafArg::Any)
+            !exposes_frames(leaf.effects) && leaf.args.iter().take(count).all(|&kind| kind == LeafArg::Any)
         })
+}
+
+/// Whether a leaf with `effects` lets other code look at the running thread's frames: it
+/// runs Python (`CALLBACKS`) or releases the GIL to other threads (`YIELDS`).
+pub(super) const fn exposes_frames(effects: objects::SigEffects) -> bool {
+    effects.contains(objects::SigEffects::CALLBACKS) || effects.contains(objects::SigEffects::YIELDS)
 }
 
 /// The declared kind of `def`'s argument `index`.
@@ -106,13 +112,13 @@ fn argument(rec: &mut Recorder, slot: usize, kind: LeafArg) -> RecResult<IrRef> 
     value_ref(rec, slot)
 }
 
-/// Whether `def`'s leaf may be called at the recording's depth: one that may release the GIL
-/// (`SigEffects::YIELDS`) lets other threads look at this one's frames, which inlined frames
-/// are not, so only at inline depth 0 (as typed calls with callbacks).
+/// Whether `def`'s leaf may be called at the recording's depth: one that runs Python or may
+/// release the GIL ([`exposes_frames`]) lets other code look at this thread's frames, which
+/// inlined frames are not, so only at inline depth 0 (as typed calls with callbacks).
 fn here(rec: &Recorder, def: &MethodDef) -> bool {
-    let yields = def.leaf.is_some_and(|leaf| leaf.effects.contains(objects::SigEffects::YIELDS));
+    let exposes = def.leaf.is_some_and(|leaf| exposes_frames(leaf.effects));
     // Such a call publishes the frame as a Python-running helper does (`helpers::call`).
-    !yields || (rec.depth() == 0 && !rec.has_recorded_cell() && !rec.has_virtual_js_locals())
+    !exposes || (rec.depth() == 0 && !rec.has_recorded_cell() && !rec.has_virtual_js_locals())
 }
 
 /// The object in `slot`, its type guarded to be exactly `bytes`.

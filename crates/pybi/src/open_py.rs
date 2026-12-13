@@ -559,7 +559,12 @@ impl Member {
     fn def(&self, ty: &Type, qualname: &str) -> TokenStream {
         let name = &self.name;
         let entry = self.entry(ty, qualname);
-        let leaf = self.leaf.as_deref().map(as_leaf);
+        // Without `#[native(leaf)]` the member stands for Python source that may run Python:
+        // compiled code still calls its body directly, as such a call (`CALLBACKS`).
+        let leaf = self.leaf.as_deref().map_or_else(
+            || quote!(.as_leaf(::vm::binding::SigEffects::CALLBACKS.union(::vm::binding::SigEffects::THROWS))),
+            as_leaf,
+        );
         let text = format!(
             "{name}{}\n--\n\n{}",
             self.signature.text_signature(!matches!(self.kind, Kind::Static)),

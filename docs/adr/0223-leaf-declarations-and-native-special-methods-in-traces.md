@@ -18,8 +18,12 @@ Python `_pydatetime`, and would still be a generic step once native.
 ## Decision
 
 1. **`MethodDef::as_leaf(effects)`** declares that a definition's boxed body runs no Python,
-   inspects no frame and keeps the GIL, with at most `effects` (`SigEffects`, never
-   `CALLBACKS`). The definition gets one call-table row (`helpers::typed::leaf`): the shared
+   inspects no frame and keeps the GIL, with at most `effects` (`SigEffects`). With
+   `CALLBACKS` or `YIELDS` the body may run Python or release the GIL: the call is recorded
+   only at inline depth 0 with every cell published, and never from a slot or operator path.
+   Every method of a `#[native(py, open)]` class (ADR 0218) is such a leaf unless it declares
+   `#[native(leaf)]`: a port's native costs a helper call in a trace, not a generic step.
+   The definition gets one call-table row (`helpers::typed::leaf`): the shared
    trampoline `trace_leaf(th, def, receiver, count, a0, a1)` over `descr::call_def`, with the
    call effects the declared effects map to (pure `CALLN`, read-only `CALLL`, allocating
    `CALLA`, writing `CALLS`, `RAISE` with `ERRCHK`). The recorder calls it at `CALL` and

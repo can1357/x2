@@ -850,6 +850,7 @@ fn soon_parts(rt: &mut Rt, event_loop: Value) -> PyResult<Option<Gc<tuple::Tuple
     let shadow = match shadow {
         attrs::ShadowCheck::None => -1,
         attrs::ShadowCheck::NoDict { field } => i64::from(field),
+        attrs::ShadowCheck::NoDictAndUnset { .. } => return Ok(None),
     };
     parts[SOON_LOOP_TYPE] = type_value;
     parts[SOON_LOOP_VERSION] = small(i64::from(version));

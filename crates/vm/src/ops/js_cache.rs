@@ -1649,8 +1649,7 @@ pub(super) fn mirror_first_way(site: &mut AttrCache, form: Op, object: Value) {
             (version, slot, cached) = (v, shadow_field(shadow), function);
             // The trained receiver is an `Instance` of the plan's class that has the shadow
             // field among its own: every receiver passing the version guard has it too.
-            if slot < INSTANCE_FIELD
-                && slot != u32::from(instance::INLINE_DICT_FIELD)
+            if matches!(shadow, ShadowCheck::NoDict { field } if field != u32::from(instance::INLINE_DICT_FIELD))
                 && let Some(receiver) = Gc::<Instance>::downcast(object)
                 && receiver.ty().version.get() == v
                 && (slot as usize) < instance::trailing_fields(receiver.ty().layout())
@@ -1845,16 +1844,20 @@ fn unshadowed(rt: &Rt, object: Value, field: u32) -> bool {
         // more than `field` fields, which the caller's guard matched on this receiver.
         return unsafe { instance::field_unchecked(object, field & !INSTANCE_FIELD) }.is_unbound();
     }
-    instance::field(rt, object, field).is_unbound()
+    match ShadowCheck::decode(field) {
+        ShadowCheck::None => true,
+        ShadowCheck::NoDict { field } => instance::field(rt, object, field).is_unbound(),
+        ShadowCheck::NoDictAndUnset { field, index } => {
+            instance::inline_value(object, index).is_none()
+                && instance::field(rt, object, field).is_unbound()
+        }
+    }
 }
 
 /// The field a method hit requires unset, as a mirrored method's `AttrCache::index`.
 #[inline(always)]
 const fn shadow_field(shadow: ShadowCheck) -> u32 {
-    match shadow {
-        ShadowCheck::None => NO_SHADOW_FIELD,
-        ShadowCheck::NoDict { field } => field,
-    }
+    shadow.encode()
 }
 
 /// `ItemCache::aux` of a JS element load or store whose only way is [`Plan::ArrayIndex`].

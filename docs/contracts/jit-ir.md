@@ -2700,8 +2700,12 @@ receiver.
 
 **Leaves** (`MethodDef::as_leaf(effects)`, `record/calls/declared.rs`). A definition declared
 a leaf states that its boxed body runs no Python (no argument conversion protocol, no
-callback), inspects no frame and keeps the GIL, with at most the `SigEffects` given
-(`CALLBACKS` is refused at compile time). It gets one call-table row on first use
+callback), inspects no frame and keeps the GIL, with at most the `SigEffects` given; with
+`CALLBACKS` (a method of a `#[native(py, open)]` class, which reads attributes through the
+protocol) or `YIELDS` it may run Python or release the GIL, and is called only at inline
+depth 0 with every cell published, never from the slot paths below, the pc and base
+published but not the dirty slots (as `helpers::call` does for any Python-running helper).
+It gets one call-table row on first use
 (`helpers::typed::leaf`, keyed apart from its sig row): `trace_leaf(th, def, receiver, count,
 a0, a1)`, which runs `descr::call_def` on the boxed body, its effects mapped as a sig's
 (§6.3), its result `val` (`ERR` with the exception pending). At `CALL`/`CALL_METHOD` after

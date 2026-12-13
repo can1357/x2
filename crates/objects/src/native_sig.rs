@@ -202,7 +202,8 @@ impl NativeSig {
 /// receiver) are of the kinds `args` lists, with at most `effects`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Leaf {
-    /// What the body may do besides computing its result (never `CALLBACKS`).
+    /// What the body may do besides computing its result; `CALLBACKS` when it may run
+    /// Python ([`crate::MethodDef::as_leaf`]).
     pub effects: SigEffects,
     /// The kind of each positional argument for which the body is a leaf; a call passing
     /// more arguments than listed is no leaf call. Empty: any arguments.

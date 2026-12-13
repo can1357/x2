@@ -273,6 +273,12 @@ pub(super) fn plans(input: &Input<'_>, op: Op, site: usize) -> Option<Vec<(u32, 
                 vec![(record.type_version, hit)]
             })
         }
+        Op::LOAD_ATTR_CLASS | Op::LOAD_METHOD_FUNC => {
+            (versioned(record.type_version) && record.aux_version == 0)
+                .then(|| Hit::constant(record.cached.to_bits(), record.index))
+                .flatten()
+                .map(|hit| vec![(record.type_version, hit)])
+        }
         Op::LOAD_ATTR_POLY | Op::LOAD_METHOD_POLY => {
             if record.poly.is_null() {
                 return None;
@@ -318,18 +324,18 @@ impl Hit {
         } else if entry.form == Op::LOAD_ATTR_CLASS as u8
             || entry.form == Op::LOAD_METHOD_FUNC as u8
         {
-            Some(Self::constant(entry.cached.to_bits(), entry.index))
+            Self::constant(entry.cached.to_bits(), entry.index)
         } else {
             None
         }
     }
 
-    /// The hit of a class-value plan whose shadow check is `index` ([`NO_DICT_FIELD`]: none).
-    pub(super) const fn constant(bits: u64, index: u32) -> Self {
-        if index == NO_DICT_FIELD {
-            Self::Constant(bits)
-        } else {
-            Self::Unshadowed(bits, index)
+    /// The hit of a class-value plan whose shadow check is `index`.
+    pub(super) const fn constant(bits: u64, index: u32) -> Option<Self> {
+        match objects::attrs::ShadowCheck::decode(index) {
+            objects::attrs::ShadowCheck::None => Some(Self::Constant(bits)),
+            objects::attrs::ShadowCheck::NoDict { field } => Some(Self::Unshadowed(bits, field)),
+            objects::attrs::ShadowCheck::NoDictAndUnset { .. } => None,
         }
     }
 }
@@ -1095,8 +1101,8 @@ pub(super) fn leaf_target(callee: Value, count: usize) -> Option<&'static object
     ((leaf.args.is_empty() || args <= leaf.args.len()) && objects::descr::def_takes(def, args)).then_some(def)
 }
 
-/// Whether a leaf call of `def` neither allocates, raises, writes nor releases the GIL, so
-/// the site publishes no `pc` and needs no tier check after it.
+/// Whether a leaf call of `def` neither allocates, raises, writes, releases the GIL nor
+/// runs Python callbacks, so the site publishes no `pc` and needs no tier check after it.
 pub(super) fn leaf_quiet(def: &objects::MethodDef) -> bool {
     use objects::SigEffects;
     def.leaf.is_some_and(|leaf| {
@@ -1104,6 +1110,7 @@ pub(super) fn leaf_quiet(def: &objects::MethodDef) -> bool {
             && !leaf.effects.contains(SigEffects::THROWS)
             && !leaf.effects.contains(SigEffects::WRITES)
             && !leaf.effects.contains(SigEffects::YIELDS)
+            && !leaf.effects.contains(SigEffects::CALLBACKS)
     })
 }
 

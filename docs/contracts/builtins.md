@@ -142,7 +142,9 @@ impl EventEmitter {
     conversion: its parameters are `Value`, `Option<Value>` or payloads, or `validate`d),
     inspects no frame and keeps the GIL; `allocates` and `throws` (the binder's) are always
     declared. Traces then call it directly instead of a generic step. A wrong declaration is
-    a miscompile.
+    a miscompile. A member without it is declared a leaf that may run Python
+    (`SigEffects::CALLBACKS`): traces call its body directly too, but only from an outermost
+    frame with every cell published, and with the effects of any Python code.
   - Each member's definition is the constant `Type::PY_<FUNCTION>` (`PY___INIT__` for
     `fn __init__`), what `protocol::Found::is` compares.
 - **Protocol calls** (`binding::protocol`): Rust standing for Python source reads

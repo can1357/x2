@@ -898,6 +898,7 @@ fn stock_loop(rt: &mut Rt, this: Value) -> PyResult<bool> {
         let field = match shadow {
             objects::attrs::ShadowCheck::None => -1,
             objects::attrs::ShadowCheck::NoDict { field } => i64::from(field),
+            objects::attrs::ShadowCheck::NoDictAndUnset { .. } => return Ok(false),
         };
         if shadow_field.is_some_and(|seen| seen != field) {
             return Ok(false);

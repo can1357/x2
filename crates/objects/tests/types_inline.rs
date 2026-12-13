@@ -253,14 +253,34 @@ fn overflow_and_deletion_fall_back_to_the_dict() {
         "still inline"
     );
     set(rt, value, "b", int(3));
-    delete(rt, value, "a").expect("delete a middle attribute");
-    assert_eq!(instance::inline_value(value, 1), None, "materialised");
-    assert_eq!(dict_keys(rt, value), ["b"]);
+    delete(rt, value, "a").expect("delete a middle attribute in place");
+    assert_eq!(instance::inline_value(value, 0), None, "cleared");
+    assert_eq!(
+        instance::inline_value(value, 1),
+        Some(int(3)),
+        "middle delete keeps inline storage"
+    );
+    assert!(attrs::existing_dict(rt, value).is_none(), "no dict allocated");
     let result = delete(rt, value, "a");
     assert_eq!(
         failure(rt, result),
         "AttributeError: 'W' object has no attribute 'a'"
     );
+    // Re-inserting `a` while `b` is set materialises to preserve insertion order (`b`, `a`).
+    set(rt, value, "a", int(4));
+    assert_eq!(instance::inline_value(value, 1), None, "reinsert materialised");
+    assert_eq!(dict_keys(rt, value), ["b", "a"]);
+
+    // Deleting `a` then `b` drops `used` back to 0 so `a` can reuse its inline slot.
+    let reused = new(rt, wide);
+    set(rt, reused, "a", int(1));
+    set(rt, reused, "b", int(2));
+    delete(rt, reused, "a").expect("delete middle");
+    delete(rt, reused, "b").expect("delete last lowers used past hole");
+    set(rt, reused, "a", int(5));
+    assert_eq!(instance::inline_value(reused, 0), Some(int(5)), "reused inline slot");
+    assert!(attrs::existing_dict(rt, reused).is_none(), "still no dict");
+    assert_eq!(dict_keys(rt, reused), ["a"]);
     runtime.verify_heap();
 }
 
@@ -343,7 +363,42 @@ fn method_probe_and_shadowing_invalidate_by_version() {
     assert_eq!(
         plan,
         attrs::MethodPlan::Generic,
-        "the name is now a shared key"
+        "this instance holds `m` inline"
+    );
+    // Another instance without `m` set (or `value` after deleting `m`) still gets a
+    // specialised method plan guarding both no dict and the unset inline slot.
+    let sibling = new(rt, class);
+    let plan = attrs::probe_method(rt, sibling, m).expect("probe on unshadowed sibling");
+    let attrs::MethodPlan::Method {
+        type_version: v2,
+        shadow: unset_shadow,
+        ..
+    } = plan
+    else {
+        panic!("expected NoDictAndUnset method plan, got {plan:?}");
+    };
+    assert!(matches!(
+        unset_shadow,
+        attrs::ShadowCheck::NoDictAndUnset { index: 0, .. }
+    ));
+    assert_eq!(
+        attrs::ShadowCheck::decode(unset_shadow.encode()),
+        unset_shadow
+    );
+    assert!(attrs::method_hit(rt, sibling, v2, unset_shadow));
+    assert!(
+        !attrs::method_hit(rt, value, v2, unset_shadow),
+        "shadowed instance misses"
+    );
+    delete(rt, value, "m").expect("delete shadowing attribute");
+    assert!(
+        attrs::method_hit(rt, value, v2, unset_shadow),
+        "deleting shadowing attribute restores class method hit"
+    );
+    set(rt, value, "m", int(6));
+    assert!(
+        !attrs::method_hit(rt, value, v2, unset_shadow),
+        "re-shadowing misses again"
     );
     runtime.verify_heap();
 }
