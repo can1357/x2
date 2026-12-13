@@ -98,7 +98,11 @@ Rules:
   positive power of two and branch on overflow; an in-place one-bit shift uses `shl; jo`.
   A bool unboxed as int (`ints` flag) gives `b << 17`, exactly `Value::shifted_int` of the bool.
   Every signed 47-bit payload converts to f64 exactly. On arm64, `scvtf dD, xN, #17` converts
-  the shifted `int` directly; a raw `i64` uses unscaled `scvtf`.
+  the shifted `int` directly; a raw `i64` uses unscaled `scvtf`. An int `ADD`/`SUB` (checked
+  too) whose operand is an unguarded `CONV` to `int` that nothing else reads takes the raw
+  value as a shifted register (`adds xD, xA, xB, lsl #17`); with a deferred snapshot only when
+  that snapshot does not restore the `CONV` and the raw value gets a register of its own, so
+  the exit's undo subtracts `xB, lsl #17` from the result.
 - **flt and NaN payloads (audited).** A `Value` is a float iff `bits <u TAGGED_MIN =
   0xfff8_8000_0000_0000`; the tagged range is exactly the negative quiet NaNs whose payload
   (mantissa bits 0–50) is ≥ 2^47. `Value::from_f64` maps every NaN to `0x7ff8_0000_0000_0000
@@ -338,6 +342,10 @@ at the product, as does a changed type in an intervening divisor cell load.
 `BigInt(x)` of a `BigInt` is `x`; of an int, or of a float guarded integral and in the
 immediate range (`CONV flt→int`), it is a `NEWBIGINT` of the value. Any other argument
 leaves the trace at the call, which throws its `RangeError` or converts a wider value.
+A method load on a `BigInt` guards its exact BigInt type and finds the method along
+`BigInt.prototype`'s chain like a string's along `String.prototype`'s (a BigInt has no own
+properties; `Object(1n)` has another type). `BigInt.prototype.toString` is a leaf
+(`ALLOCATES | THROWS`, a Number radix): power-of-two radixes print the limbs directly.
 
 For a BigInt sign comparison whose two arms produce `r` for nonnegative `r` or
 `r + b` otherwise, a single conditional-add helper can replace the outcome
@@ -3001,6 +3009,8 @@ rows, tried from `(op, l, r)` to `(op, any, any)`. It does the following:
   - floats: `x*1.0`, `x*2.0 → x+x`, `x-0.0`, `x+-0.0`, `x/2^k → x*2^-k`, `x-k → x+(-k)`; never `x+0.0` or `x-x`;
   - bit and shift identities, double `NEG`/`BNOT`, `ABS` of `NEG`/`ABS`.
 - Reassociation of wrapping raw `ADD` and of the bit operations and raw shifts with constants (never across an overflow check).
+- `i64` `x - (y + k)` becomes `(x - y) + -k` when CSE finds `x - y` (`sub_offset`): the copies
+  of an unrolled loop index from one counter, `last - (i + 1)` beside `last - i`.
 - `CONV` chains.
 - Compare canonicalisation: lower ref on the right, `op ^ 3` swap; `x op x` folded for non-floats and non-NaN floats; float compares of two `CONV int→flt` become int compares.
 - A float `UGE x k` with a constant `k <= 0` (the `math.sqrt` domain guard, which lets NaN through) is dropped when `x` is `>= 0` or NaN by its definition: a constant, `MUL y y`, `ABS`, `FPMATH sqrt`, or a `MUL`/`ADD`/`MAX` of two such values (not `DIV`: `y / -0.0` is `-inf`).
@@ -3424,6 +3434,20 @@ length, `k` and `inv`; after the pre-roll, under the loop snapshot:
 
 A failed guard leaves at the loop header; it may fail where no iteration's check would (a
 loop that leaves early), never the other way.
+
+**Falling indices (`loop_::descending_index`).** A pre-roll `ABC len index` that no group
+takes, whose index falls as an ascending counter rises (`s[last - i]`), is not copied into
+the body either: `index = value - base + c` (`loop_::falling`: `CONV` of an int
+`SUB`/`SUBOV` of `value` and `base` under direct constant updates, or the `i64` `SUB` of two
+converted ints plus a `KI64`), `value` loop-invariant (`narrow::invariant_value`), `base`
+admitted by an ascending phase, `len` invariant. Of the ascending phases admitting a base
+`base + d` before the `ABC` (`narrow::offset_from`, through at most four exact direct
+updates), the one reaching furthest gives `reach = c + d - inclusive`; after the pre-roll,
+under the loop snapshot, one guard per (`value`, limit, reach) `GE (CONV value + reach + 1)
+limit` in `i64`. *Proof:* a body base exceeds its pre-roll value, so a copy's index is at
+most the one the pre-roll's `ABC` checked, below `len`; the phase's base is at most `limit -
+1 + inclusive`, so the index, `value - (base + d) + c + d`, is at least `value + reach -
+limit + 1 >= 0`.
 
 **Affine counter arithmetic (`narrow::bound_affine`).** A pre-roll `ADDOV`/`SUBOV`/`MULOV` whose
 terms are constants (in the int range) or ascending-phase terms is copied into the body as

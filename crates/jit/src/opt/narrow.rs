@@ -816,8 +816,26 @@ pub(crate) fn index_shift(buf: &IrBuf, key: IrRef) -> Option<(IrRef, i64)> {
     (delta < 0 || buf.ty(key).is_guard()).then_some((base, delta))
 }
 
+/// `d` when `r` is `base + d` through at most four direct immediate-int updates (`int_delta`;
+/// exact: checked, or plain arithmetic exact by jit-ir.md §11.5), `0` for `base` itself.
+pub(super) fn offset_from(buf: &IrBuf, mut r: IrRef, base: IrRef) -> Option<i64> {
+    let mut d = 0_i64;
+    for _ in 0..=4 {
+        if r == base {
+            return Some(d);
+        }
+        if r.is_const() {
+            return None;
+        }
+        let (next, delta) = int_delta(buf, r)?;
+        d = d.checked_add(delta)?;
+        r = next;
+    }
+    None
+}
+
 /// One direct immediate-int update. Exactness of unchecked arithmetic is up to the caller.
-fn int_delta(buf: &IrBuf, key: IrRef) -> Option<(IrRef, i64)> {
+pub(super) fn int_delta(buf: &IrBuf, key: IrRef) -> Option<(IrRef, i64)> {
     let ir = buf.ins(key);
     if ir.t.base() != IrType::INT {
         return None;

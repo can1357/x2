@@ -2005,9 +2005,11 @@ fn int_index(buf: &IrBuf, index: IrRef) -> Option<IrRef> {
         .then(|| ins.ref1())
 }
 
-/// A scalar index proof may only be used after the guard admitting its phase of a strip.
+/// A scalar index proof may only be used after the guard admitting its phase of a strip. It
+/// covers the copies of the pre-roll `ABC len index` (and of `GE index 0`), `index` being
+/// `CONV key` for an `int` key.
 struct InductionIndex {
-    key: IrRef,
+    index: IrRef,
     len: IrRef,
     after: IrRef,
 }
@@ -2053,6 +2055,8 @@ fn induction_range_bounds(
     // The largest constant arm per length.
     let mut constants = Vec::<(IrRef, i64)>::new();
     let mut covered = Vec::new();
+    // The lower-end guards of descending indices, one per (value, limit, reach).
+    let mut descending = Vec::new();
     if phases.is_empty() {
         return Ok(covered);
     }
@@ -2062,7 +2066,12 @@ fn induction_range_bounds(
             continue;
         }
         let (len, index) = (ins.ref1(), ins.ref2());
-        let Some(key) = int_index(buf, index) else { continue };
+        let Some(key) = int_index(buf, index) else {
+            if let Some(after) = descending_index(buf, invar, loopmap, phases, r, &mut descending)? {
+                covered.push(InductionIndex { index, len, after });
+            }
+            continue;
+        };
         let admitted = |base| narrow::admitted(phases, base, r);
         let shifted = admitted(key).map(|p| (p, 0)).or_else(|| {
             let (base, shift) = narrow::index_shift(buf, key)?;
@@ -2101,7 +2110,12 @@ fn induction_range_bounds(
                         .collect()
                 })
         };
-        let Some(members) = members.filter(|m| !m.is_empty()) else { continue };
+        let Some(members) = members.filter(|m| !m.is_empty()) else {
+            if let Some(after) = descending_index(buf, invar, loopmap, phases, r, &mut descending)? {
+                covered.push(InductionIndex { index, len, after });
+            }
+            continue;
+        };
         let fails = |m: &Member| match *m {
             Member::Constant(_) => false,
             Member::Counted { phase, scale, inv, low, high, .. } => {
@@ -2144,7 +2158,7 @@ fn induction_range_bounds(
                 }
             }
         }
-        covered.push(InductionIndex { key, len, after });
+        covered.push(InductionIndex { index, len, after });
     }
 
     let wide = conv_mode(IrType::INT, IrType::I64);
@@ -2221,6 +2235,99 @@ fn induction_range_bounds(
     Ok(covered)
 }
 
+/// `(value, base, c)` for an index `value - base + c`: `CONV` of an immediate-int `SUB` or
+/// `SUBOV` (checked or exact) of two values, under direct immediate-int updates by constants,
+/// or the same in `i64` of two converted ints, maybe plus a constant.
+fn falling(buf: &IrBuf, index: IrRef) -> Option<(IrRef, IrRef, i64)> {
+    if let Some(mut key) = int_index(buf, index) {
+        let mut c = 0_i64;
+        for _ in 0..4 {
+            let ins = buf.ins(key);
+            if ins.t.base() == IrType::INT && matches!(ins.op(), IrOp::SUB | IrOp::SUBOV) && !ins.ref2().is_const() {
+                return Some((ins.ref1(), ins.ref2(), c));
+            }
+            let (next, delta) = narrow::int_delta(buf, key)?;
+            c = c.checked_add(delta)?;
+            key = next;
+        }
+        return None;
+    }
+    let outer = buf.ins(index);
+    let (difference, c) = if outer.op() == IrOp::ADD && outer.t.base() == IrType::I64 {
+        if !outer.ref2().is_const() || buf.op(outer.ref2()) != IrOp::KI64 {
+            return None;
+        }
+        (outer.ref1(), buf.payload(outer.ref2()) as i64)
+    } else {
+        (index, 0)
+    };
+    let ins = buf.ins(difference);
+    if ins.op() != IrOp::SUB || ins.t.base() != IrType::I64 {
+        return None;
+    }
+    Some((int_index(buf, ins.ref1())?, int_index(buf, ins.ref2())?, c))
+}
+
+/// Proves the copies of the pre-roll `ABC len index` at `r` for an index that falls as an
+/// ascending counter rises: `index = value - base + c` ([`falling`]), `value` loop-invariant,
+/// `base` a strip base of an ascending counter (`s[last - i]`). Returns the guard after which the copies may go, or
+/// `None` when the index is no such one.
+///
+/// A body base exceeds its pre-roll value, so a copy's index is at most the one the pre-roll
+/// `ABC` checked: below the length. Above zero: a base `b` admitted by `b < limit` (or `<=`)
+/// is at most `limit - 1 + inclusive`; the subtrahend may be another admitted base `b + d` of
+/// the same strip (exact immediate-int updates), which reaches further. One preheader guard
+/// `value + c + d + 1 - inclusive >= limit` in `i64` then keeps every copy nonnegative. It may
+/// fail where no iteration's check would (a loop that leaves early), never the other way.
+fn descending_index(
+    buf: &mut IrBuf,
+    invar: IrRef,
+    loopmap: &[SnapEntry],
+    phases: &[narrow::Induction],
+    r: IrRef,
+    guards: &mut Vec<((IrRef, IrRef, i64), IrRef)>,
+) -> Result<Option<IrRef>, IrError> {
+    let Some((value, base, c)) = falling(buf, buf.ins(r).ref2()) else { return Ok(None) };
+    let ascending = |b| narrow::admitted(phases, b, r).filter(|p| p.counter.step > 0);
+    if !narrow::invariant_value(buf, loopmap, value) || ascending(base).is_none() {
+        return Ok(None);
+    }
+    // The admitted base reaching furthest: `base` itself or `base + d`.
+    let mut best = None;
+    for phase in phases.iter().filter(|p| p.guard < r && p.counter.step > 0) {
+        let Some(d) = narrow::offset_from(buf, phase.base, base) else { continue };
+        let reach = c + d - i64::from(phase.inclusive);
+        if best.is_none_or(|(_, most)| reach > most) {
+            best = Some((*phase, reach));
+        }
+    }
+    let Some((phase, reach)) = best else { return Ok(None) };
+    let Some(k) = reach.checked_add(1).filter(|k| k.unsigned_abs() <= 1 << 62) else { return Ok(None) };
+    let limit_type = buf.ty(phase.limit).base();
+    if narrow::integer_constant(buf, phase.limit).is_none() && limit_type != IrType::INT && limit_type != IrType::I64 {
+        return Ok(None);
+    }
+    let key = (value, phase.limit, k);
+    if guards.iter().any(|&(other, _)| other == key) {
+        return Ok(Some(phase.guard));
+    }
+    let wide = conv_mode(IrType::INT, IrType::I64);
+    let mut lower = buf.cse(IrOp::CONV, IrType::I64, value.0, wide)?;
+    if k != 0 {
+        let k = buf.ki64(k)?;
+        lower = buf.cse(IrOp::ADD, IrType::I64, lower.0, k.0)?;
+    }
+    let limit = match narrow::integer_constant(buf, phase.limit) {
+        Some(n) => buf.ki64(n)?,
+        None if limit_type == IrType::INT => buf.cse(IrOp::CONV, IrType::I64, phase.limit.0, wide)?,
+        None => phase.limit,
+    };
+    let guard = buf.emit(IrOp::GE, IrType::NIL.guarded(), lower.0, limit.0)?;
+    guards.push((key, guard));
+    debug_assert!(guard >= invar);
+    Ok(Some(phase.guard))
+}
+
 /// The range endpoints proved in the pre-roll cover the copied index (including its
 /// checked shift), against the very same length. An item from this group may only be used
 /// after its successful step: an eventual exhaustion exit cannot justify an earlier access.
@@ -2244,7 +2351,7 @@ fn range_bounded(
         _ => narrow::integer_constant(buf, ins.ref2()) == Some(0),
     };
     if induction.iter().any(|i| {
-        Some(i.key) == key && r > i.after && checks(i.len) && state.sub(i.len.0) == i.len.0
+        i.index == index && r > i.after && checks(i.len) && state.sub(i.len.0) == i.len.0
     }) {
         return true;
     }

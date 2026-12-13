@@ -270,6 +270,7 @@ fold_rules! {
     (ADD, NEG, any) => shortcut_addsub_neg;
     (ADD, SUB, any) => shortcut_addsub;
     (SUB, ADD, any) => shortcut_addsub;
+    (SUB, any, ADD) => sub_offset;
     (BAND, BOR, any) => shortcut_bit_absorb;
     (BOR, BAND, any) => shortcut_bit_absorb;
     (FPMATH, CONV, any) => shortcut_fpmath;
@@ -1868,6 +1869,22 @@ fn shortcut_addsub(cx: &mut Fold<'_>) -> Fx {
         Fx::Ref(left.ref2())
     } else {
         Fx::Next
+    }
+}
+
+/// `x - (y + k) ==> (x - y) + -k` for raw `i64`s whose `x - y` is already computed: an
+/// unrolled loop's iterations index from one counter (`last - (i + 1)` next to `last - i`).
+fn sub_offset(cx: &mut Fold<'_>) -> Fx {
+    let right = cx.right();
+    if cx.t() != IrType::I64 || right.t.base() != IrType::I64 || cx.is_phi(cx.b()) || !cx.flags.contains(OptFlags::CSE) {
+        return Fx::Next;
+    }
+    let Some(k) = cx.raw(right.ref2()) else { return Fx::Next };
+    let probe = IrIns::new(IrOp::SUB, IrType::I64, cx.ins.op1, right.op1);
+    let Some(difference) = cse_find(cx.buf, probe, 0) else { return Fx::Next };
+    match cx.ki64((k as i64).wrapping_neg()) {
+        Some(negated) => cx.set(IrOp::ADD, difference.0, negated.0),
+        None => Fx::Next,
     }
 }
 

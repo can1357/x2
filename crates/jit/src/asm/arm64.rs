@@ -1266,6 +1266,15 @@ fn int_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, sub: bool) -> Result<(),
             }
         }
     }
+    if shift.is_none() && ins.t.base() == IrType::INT && a != b {
+        shift = fusable_int_tag(cx, b, deferred);
+        if !sub && !b.is_const() && shift.is_none() {
+            shift = fusable_int_tag(cx, a, deferred);
+            if shift.is_some() {
+                core::mem::swap(&mut a, &mut b);
+            }
+        }
+    }
     // A right operand hinted to the destination (a loop-carried value at its PHI) takes it
     // instead (LuaJIT `asm_swapops`, matching hints).
     if !sub
@@ -1283,7 +1292,9 @@ fn int_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, sub: bool) -> Result<(),
         (word, None)
     } else {
         let (base, shift, amount) = shift.unwrap_or((b, Shift::Lsl, 0));
-        let right = cx.alloc1(base, GPRS.without(left))?;
+        // A deferred exit can undo `dst = left ± base << k` only from `left` (below).
+        let avoid = if deferred && amount != 0 { GPRS.without(left).without(dst) } else { GPRS.without(left) };
+        let right = cx.alloc1(base, avoid)?;
         let op = match (sub, checked) {
             (false, false) => AddSub::Add,
             (false, true) => AddSub::Adds,
@@ -1303,7 +1314,8 @@ fn int_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, sub: bool) -> Result<(),
             let prepared = cx.snap_prep();
             cx.excluded = RegSet::EMPTY;
             prepared?;
-            if let Some(undo) = undo_word(sub, dst, left, right, k) {
+            let shifted = shift.map_or((Shift::Lsl, 0), |(_, shift, amount)| (shift, amount));
+            if let Some(undo) = undo_word(sub, dst, left, right.map(|r| (r, shifted)), k) {
                 exit = cx.be.island_entry(undo, exit)?;
             }
         }
@@ -1313,24 +1325,52 @@ fn int_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, sub: bool) -> Result<(),
 }
 
 /// The instruction that recovers the operand `dst = left ± right` overwrote (`right` is the
-/// immediate `k` when `None`), or `None` when the result has a register of its own.
-fn undo_word(sub: bool, dst: Reg, left: Reg, right: Option<Reg>, k: Option<u64>) -> Option<u32> {
+/// immediate `k` when `None`, else a register with the shift applied to it), or `None` when
+/// the result has a register of its own.
+fn undo_word(sub: bool, dst: Reg, left: Reg, right: Option<(Reg, (Shift, u32))>, k: Option<u64>) -> Option<u32> {
     let (d, l) = (gpr(dst), gpr(left));
     let inverse = if sub { AddSub::Add } else { AddSub::Sub };
     match right {
         None if left == dst => addsub_imm(!sub, false, d, d, k?),
-        Some(right) if left == dst => {
-            enc::add_shifted(inverse, Width::X, d, d, gpr(right), Shift::Lsl, 0).ok()
+        Some((right, (shift, amount))) if left == dst => {
+            enc::add_shifted(inverse, Width::X, d, d, gpr(right), shift, amount).ok()
         }
         // `right = dst - left` for an add, `right = left - dst` for a subtract.
-        Some(right) if right == dst && sub => {
+        Some((right, (_, 0))) if right == dst && sub => {
             enc::add_shifted(AddSub::Sub, Width::X, d, l, d, Shift::Lsl, 0).ok()
         }
-        Some(right) if right == dst => {
+        Some((right, (_, 0))) if right == dst => {
             enc::add_shifted(AddSub::Sub, Width::X, d, d, l, Shift::Lsl, 0).ok()
         }
         _ => None,
     }
+}
+
+/// `(base, lsl, 17)` when the `int` operand `r` only tags a raw integer (an unguarded
+/// `CONV` to `int` is `base << 17`) that nothing else reads, so an add or subtract takes
+/// `base` as a shifted register. For an overflow check whose snapshot is allocated later
+/// (`deferred`), not when that snapshot restores `r` itself, which then has no register.
+fn fusable_int_tag(cx: &Cx<'_, '_>, r: IrRef, deferred: bool) -> Option<(IrRef, Shift, u32)> {
+    let ins = fusable_value(cx, r)?;
+    if ins.op() != IrOp::CONV || conv_dst(ins.op2).base() != IrType::INT {
+        return None;
+    }
+    if !matches!(
+        conv_src(ins.op2).base(),
+        IrType::BOOL | IrType::I32 | IrType::U32 | IrType::U16 | IrType::U8 | IrType::I64
+    ) {
+        return None;
+    }
+    let base = ins.ref1();
+    if base.is_const()
+        || deferred
+            && (has_reg(cx.reg(base))
+                || crate::ir::snap::records(cx.ir.snap_entries(cx.snapno))
+                    .any(|(_, entry)| !entry.is_frame() && entry.value() == r))
+    {
+        return None;
+    }
+    Some((base, Shift::Lsl, 17))
 }
 
 /// The operands of a two-register instruction: `a` with `dst` as hint, `b` elsewhere.

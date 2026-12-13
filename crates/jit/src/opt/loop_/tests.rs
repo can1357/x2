@@ -1206,6 +1206,105 @@ fn an_induction_bound_failure_resumes_at_the_loop_header() {
     }
 }
 
+/// One rotated iteration of `while i < n: item = v[last - i]; i += 1`: the index falls as the
+/// counter rises; r0 `n`, r1 `v`, r2 `i`, r3 `item`, r4 `last` (a slot the loop keeps).
+fn falling_index_plain() -> String {
+    trace(
+        "k K004 int KINT 1\n",
+        "snap 0 ins 0002 pc 4 top 5 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #2 #0x1
+0003 > list SLOAD #1 #0x1
+0004 i64 FLOAD 0003 list.len
+0005 > int SLOAD #4 #0x1
+0006 > int SUBOV 0005 0002
+0007 i64 CONV 0006 int.i64
+0008 > nil ABC 0004 0007
+0009 ptr FLOAD 0003 list.items
+0010 ptr AREF 0009 0007
+0011 val ALOAD 0010
+0012 > int UNBOX 0011 #0
+snap 1 ins 0013 pc 5 top 5 depth 0 flags 0 count 0 mcofs 0 [ 3:0012 ]
+0013 > int ADDOV 0002 K004
+snap 2 ins 0014 pc 6 top 5 depth 0 flags 0 count 0 mcofs 0 [ 2:0013 3:0012 ]
+0014 > int SLOAD #0 #0x1
+0015 > nil LT 0013 0014
+snap 3 ins 0016 pc 4 top 5 depth 0 flags 0 count 0 mcofs 0 [ 2:0013 3:0012 ]
+",
+    )
+}
+
+/// Runs [`falling_index_plain`], optimised, over an eight-item list holding `20 + k` at `k`:
+/// the exit's kind, pc and back edges, and the slots it restores.
+fn run_falling(first: i64, limit: i64, last: i64) -> (ExitKind, u32, u64, Vec<u64>) {
+    let mut buf = load(&falling_index_plain());
+    optimize(&mut buf, &mut range_opt()).expect("optimises");
+    verify(&buf, None).unwrap_or_else(|e| panic!("{e:?}\n{}", dump(&buf)));
+    let int = |v| Value::int(v).expect("immediate").to_bits();
+    let list = crate::ir::types::box_bits(crate::ir::IrType::LIST, LIST).expect("box");
+    let mut memory = Memory::frame(&[int(limit), list, int(first), int(0), int(last)]);
+    memory.words.insert(LIST + u64::from(Field::ListLen.offset()), 8);
+    memory.words.insert(LIST + u64::from(Field::ListItems.offset()), ITEMS);
+    for k in 0..8 {
+        memory.words.insert(ITEMS + 8 * k, int(20 + k as i64));
+    }
+    let Outcome::Exit(exit) = run(&buf, &mut memory, LIMIT) else {
+        panic!("expected an exit\n{}", dump(&buf));
+    };
+    memory.restore(&exit);
+    (exit.kind, exit.pc, exit.iterations, memory.slots(5))
+}
+
+#[test]
+fn a_falling_index_of_a_rising_counter_drops_the_body_checks() {
+    let mut buf = load(&falling_index_plain());
+    optimize(&mut buf, &mut range_opt()).expect("optimises");
+    verify(&buf, None).expect("loop verifies");
+    assert_eq!(body_count(&buf, IrOp::ABC), 0, "\n{}", dump(&buf));
+    // The preheader guard `last + 1 >= n`: the largest admitted `i` is `n - 1`.
+    let lp = buf.chain(IrOp::LOOP);
+    let guards: Vec<_> = buf.inst_refs().filter(|&r| r < lp && buf.op(r) == IrOp::GE).collect();
+    assert_eq!(guards.len(), 1, "\n{}", dump(&buf));
+    let snap = buf.snaps()[buf.snapshot_at(guards[0]).expect("guard snapshot") as usize];
+    assert_eq!(snap.pc, 4);
+}
+
+#[test]
+fn a_falling_index_proof_leaves_the_loop_only_where_an_index_could_fail() {
+    let int = |v| Value::int(v).expect("immediate").to_bits();
+    let list = crate::ir::types::box_bits(crate::ir::IrType::LIST, LIST).expect("box");
+    // `n <= last + 1`: every index from `last` down to `last - n + 1 >= 0` is read, and the
+    // loop leaves at its test with the last item `v[last - n + 1]`.
+    let (kind, pc, _, slots) = run_falling(0, 8, 7);
+    assert_eq!((kind, pc), (ExitKind::Guard, 6));
+    assert_eq!(slots, [int(8), list, int(8), int(20), int(7)]);
+    let (kind, pc, _, slots) = run_falling(2, 5, 6);
+    assert_eq!((kind, pc), (ExitKind::Guard, 6));
+    assert_eq!(slots, [int(5), list, int(5), int(22), int(6)]);
+    // `n > last + 1` would reach a negative index: the preheader guard leaves at the loop
+    // header after the pre-roll, where the interpreter goes on and fails the check itself.
+    let (kind, pc, iterations, slots) = run_falling(0, 9, 7);
+    assert_eq!((kind, pc, iterations), (ExitKind::Guard, 4, 0));
+    assert_eq!(slots, [int(9), list, int(1), int(27), int(7)]);
+    // An index past the end fails the pre-roll's own check, before anything is read.
+    let (kind, pc, iterations, slots) = run_falling(0, 3, 8);
+    assert_eq!((kind, pc, iterations), (ExitKind::Guard, 4, 0));
+    assert_eq!(slots, [int(3), list, int(0), int(0), int(8)]);
+}
+
+#[test]
+fn a_falling_index_of_a_changing_value_keeps_its_checks() {
+    // The loop writes `last` (r4 now the item read): the index is no fixed value minus the
+    // counter.
+    let text = falling_index_plain().replace(
+        "snap 3 ins 0016 pc 4 top 5 depth 0 flags 0 count 0 mcofs 0 [ 2:0013 3:0012 ]",
+        "snap 3 ins 0016 pc 4 top 5 depth 0 flags 0 count 0 mcofs 0 [ 2:0013 3:0012 4:0012 ]",
+    );
+    let mut buf = load(&text);
+    optimize(&mut buf, &mut range_opt()).expect("optimises");
+    verify(&buf, None).expect("loop verifies");
+    assert_eq!(body_count(&buf, IrOp::ABC), 1, "\n{}", dump(&buf));
+}
+
 /// Two recorded phases of `a[i] = a[i - 1]`, including the fixed view's independent
 /// liveness check. `0026` reads through the same backing store `0018` just wrote.
 fn typed_strip(ascending: bool) -> String {
