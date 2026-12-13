@@ -72,6 +72,7 @@ fn input(alloc: Option<AllocFast>) -> Input<'static> {
         room_check: None,
         marks: true,
         samples: 0,
+        vector_header: None,
     }
 }
 

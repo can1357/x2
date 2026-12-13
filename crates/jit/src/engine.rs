@@ -213,6 +213,8 @@ pub struct Knobs {
     pub nosink: bool,
     /// `X2_JIT_NOPAIR`: square roots and divisions are not packed in pairs.
     pub nopair: bool,
+    /// `X2_JIT_VEC`: opt-in AArch64 NEON loop vectorization for private Float64Array maps.
+    pub vec: bool,
     /// `X2_JIT_NOELIDE`: the recorder elides no raises (exceptions caught in the trace).
     pub noelide: bool,
     /// `X2_JIT_NOSTITCH`: no stitch points are armed (stitch-ended traces still end there).
@@ -276,6 +278,7 @@ impl Knobs {
             noinline: on("X2_JIT_NOINLINE"),
             nosink: on("X2_JIT_NOSINK"),
             nopair: on("X2_JIT_NOPAIR"),
+            vec: on("X2_JIT_VEC"),
             noelide: on("X2_JIT_NOELIDE"),
             nostitch: on("X2_JIT_NOSTITCH"),
             nodirect: on("X2_JIT_NODIRECT"),

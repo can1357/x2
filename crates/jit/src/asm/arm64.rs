@@ -23,6 +23,7 @@
 
 mod flags;
 mod image;
+mod vector;
 
 use abi::{FrameInfo, FrameKind};
 use objects::Gc;
@@ -568,7 +569,11 @@ impl Backend for Arm64<'_> {
         let stubs = nexits + 1;
         cx.be.step_exit = nexits;
         cx.be.late_pool = true;
-        cx.be.flag_links = flags::links(cx.ir, &cx.nan);
+        cx.be.flag_links = if cx.vector_plan.is_some() {
+            Vec::new()
+        } else {
+            flags::links(cx.ir, &cx.nan)
+        };
         for k in cx.ir.iter_consts() {
             let op = cx.ir.op(k);
             let raw = match op {
@@ -725,6 +730,15 @@ impl Backend for Arm64<'_> {
                     .emit(enc::ldst(IntMem::Ldrh, TMP, Addr::Scaled(TH, TH_POLL)))
             }
             IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::DIV if ins.t.is_fp() => fp_arith(cx, r, ins),
+            IrOp::ADD
+                if !ins.t.is_guard()
+                    && cx.vector_plan.is_some_and(|plan| plan.advance == r) =>
+            {
+                if vector::emit_map(cx, r)? {
+                    return Ok(());
+                }
+                int_arith(cx, r, ins, false)
+            }
             IrOp::ADD | IrOp::ADDOV => int_arith(cx, r, ins, false),
             IrOp::SUB | IrOp::SUBOV => int_arith(cx, r, ins, true),
             IrOp::MUL | IrOp::MULOV | IrOp::UMULH => int_mul(cx, r, ins),

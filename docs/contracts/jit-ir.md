@@ -1718,6 +1718,34 @@ use the normal immediate sequence; no rounding or reassociation is introduced.
 **The verifier** requires `FSQRT2` on two `flt`, `FDIV2` on two `CARG`s of `flt`, and `FHI`
 to directly follow the paired operation it names.
 
+### 5.13 Late AArch64 `Float64Array` map vectorization (`opt::vector`, `asm::arm64::vector`)
+
+Opt-in (`X2_JIT_VEC`, default off) on AArch64 root loop traces (`AnchorKind::Loop`, no parent,
+`Link::Loop`, not a replacement). No new IR opcode or snapshot format is added: `opt::vector::plan_map`
+inspects the final scalar IR read-only at `asm::assemble` before register allocation.
+
+A plan requires one `LOOP`, one terminal `POLL`, one raw `i64` `PHI(left, advance)`, no other
+carried state, no `RENAME` or sunk body tags, a matched invariant `Float64Array` first-element
+graph (`ADD.ptr (FLOAD (FLOAD v jsta.cell) backing.data) (FLOAD v jsta.byte_offset)`) with
+no calls, allocations, barriers, atomics or unrelated stores between its loads and `LOOP`,
+ascending `XLOAD.flt #3` / 1–4-op `FLT ADD/SUB/MUL` (self-lane or one invariant scalar, exact
+operand order preserved) / `XSTORE` over strip size `S ∈ {1, 2, 4}`, complete pre-test (`0..S-1`)
+or post-test (`1..S`) bounds against one invariant `i64` limit `n` (or complete pre-test `ABC`s
+against `v.jsta.length`), clean `POLL` (`pc == header`, `depth == 0`, `flags == 0`, restoreable
+`advance`, invariant remainder) and optional final post-test snapshots, and at least 20%
+estimated instruction savings.
+
+At codegen (`asm::arm64::vector::emit_map`), `advance = ADD(prev, delta)` is expanded in place
+(with `flag_links` disabled and a conservative preflight of 5 free GPRs and 4 free FPRs;
+shortage declines to ordinary scalar `int_arith` before mutating RA). After computing
+`j = prev + delta`, local branches to `done` (placed after `advance`'s spill store, if any)
+verify `j != 0`, `j <u n`, `(n >> 31) == 0`, `n - j >= threshold`, `v.jsta.flags == 0`,
+`n <=u v.jsta.length`, `cell.state == PRIVATE_STATE`, `cell.exports == 0`, and
+`v.jsta.byte_end <=u cell.backing.byte_len`. A bounded `f64x2x2` NEON loop processes 4 elements
+per step while checking the low halfword `th.poll` before each chunk; any bypass, pending poll,
+or remainder `< 4` lands at `done` with the exact scalar index `j`, handing control to the
+unchanged scalar terminal compare, `POLL`, and `PHI`. No new exit stubs are created.
+
 ## 6. Helper calls (`ir::CallInfo`)
 
 ```rust

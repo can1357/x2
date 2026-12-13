@@ -181,6 +181,7 @@ impl Machine {
                 room_check: None,
                 marks: false,
                 samples: 0,
+                vector_header: None,
             };
             #[cfg(target_arch = "aarch64")]
             let (assembled, exit_stubs) = if exclusive {

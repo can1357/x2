@@ -209,6 +209,27 @@ impl Listing {
                 kind: NoteKind::Ir,
                 text: ir_text(text.trim_end()),
             });
+            if let Some((anchor, status)) = marks.vector
+                && anchor == r
+            {
+                let note = match status {
+                    crate::opt::vector::VectorStatus::Emitted {
+                        scalar_strip,
+                        op_count,
+                        threshold,
+                    } => format!(
+                        "vector: f64x2x2 strip={scalar_strip} ops={op_count} threshold={threshold}"
+                    ),
+                    crate::opt::vector::VectorStatus::Rejected(reason) => {
+                        format!("vector: rejected ({})", reason.name())
+                    }
+                };
+                notes.push(Note {
+                    offset,
+                    kind: NoteKind::Ir,
+                    text: note,
+                });
+            }
         }
         // A snapshot after the last instruction holds the state at the trace's end, where the
         // tail exits or loops; its notes precede the tail's, which keeps the tail's code.

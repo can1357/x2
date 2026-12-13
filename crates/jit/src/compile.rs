@@ -355,6 +355,13 @@ impl Compiler {
                 engine.note_head_extent(written);
             }
         }
+        let vector_header = (cfg!(target_arch = "aarch64")
+            && engine.options().knobs().vec
+            && !replacement
+            && start.kind == AnchorKind::Loop
+            && start.parent.is_none()
+            && link == Link::Loop)
+            .then_some(start.anchor);
         let input = Input {
             calls: helpers::table(),
             code_addr: start.code.at(0).addr() as u64,
@@ -368,6 +375,7 @@ impl Compiler {
             room_check,
             marks: engine.wants_listings(),
             samples: 0,
+            vector_header,
         };
         let mut loops = false;
         // The loop's first instruction, from the entry (`None` without `LOOP`).

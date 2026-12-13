@@ -866,7 +866,9 @@ module.
   calls), `X2_JIT_NOSINK` (no allocation sinking); the recorder reads the last two from
   `Options::knobs`. `X2_JIT_NOSUNKSIDE` starts no side trace from an exit with sunk objects.
   `X2_JIT_NONEST` hands no short loop's first trip to the loop around it. `X2_JIT_NOPAIR`
-  packs no square roots or divisions in pairs (jit-ir.md §5.12).
+  packs no square roots or divisions in pairs (jit-ir.md §5.12). `X2_JIT_VEC` (default off)
+  enables AArch64 NEON loop vectorization for counted, in-place private `Float64Array` maps
+  (jit-ir.md §5.13).
   `X2_JIT_NOFUSEDKERNEL` runs fused big-int regions (jit-ir.md §2.1) on the portable
   executor instead of their generated AArch64 limb loops (`jit::bigfuse`, one per distinct
   region shape, shared by all traces, at most 256, kept for the process's life);
@@ -1483,8 +1485,8 @@ kind strings ordered `ir,asm,bc,trace` (`""` for none). Unset numeric knobs are 
 
 - `+pass` enables and `-pass` disables `fold`, `cse`, `abc`, `fwd` or `dse`.
 - `knob` sets and `-knob` clears `noside`, `noentry`, `nofast`, `noframeside`, `nosunkside`,
-  `nonest`, `noinline`, `nosink`, `nopair`, `noelide`, `nostitch`, `nodirect`, `noreclink`
-  or `nodeps`. `-sink` sets `nosink`; `+sink` clears it.
+  `nonest`, `noinline`, `nosink`, `nopair`, `vec`, `noelide`, `nostitch`, `nodirect`,
+  `noreclink` or `nodeps`. `-sink` sets `nosink`; `+sink` clears it.
 - `name=N` sets `hotloop`, `hotexit`, `tracemax`, `sidemax`, `skiptrace`, `fastmax`,
   `callgmax`, `short_nanos`, `ir_picos`, `trip_window` or `maxmcode` (1–128 MiB). The `stress_seed` knob and the
   `stress` and `seed` options are reported but not set by `opt`.

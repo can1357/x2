@@ -13,15 +13,21 @@ macro_rules! data {
 /// Runs x2 with `flags` on `program`, verifying every closed recording's IR: its stdout and
 /// stderr.
 fn run(flags: &[&str], program: &str) -> (String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_x2"))
-        .args(flags)
+    run_env(flags, &[], program)
+}
+
+fn run_env(flags: &[&str], envs: &[(&str, &str)], program: &str) -> (String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_x2"));
+    cmd.args(flags)
         .arg(program)
         .env("PYTHONHASHSEED", "0")
-        .env("X2_JIT_VERIFY", "1")
-        .output()
-        .expect("run x2");
+        .env("X2_JIT_VERIFY", "1");
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().expect("run x2");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert!(output.status.success(), "x2 {flags:?} failed: {stderr}");
+    assert!(output.status.success(), "x2 {flags:?} {envs:?} failed: {stderr}");
     (String::from_utf8_lossy(&output.stdout).into_owned(), stderr)
 }
 
@@ -1555,5 +1561,166 @@ fn javascript_loop_tested_at_its_step_keeps_its_trace() {
             "exits of the loop trace resume at its header:\n{err}"
         );
         assert!(!err.contains("exits keep returning to the anchor"), "{err}");
+    }
+}
+
+/// Extracts the listing block for each trace matching `name` from `--jit-dump=asm` output.
+fn trace_listing_for<'a>(asm: &'a str, fn_name: &str) -> Option<&'a str> {
+    let needle = format!(" loop at {fn_name} ");
+    let mut rest = asm;
+    while let Some(pos) = rest.find("=== trace ") {
+        let block = &rest[pos..];
+        let next = block[10..].find("=== ").map_or(block.len(), |n| n + 10);
+        let chunk = &block[..next];
+        if chunk.lines().next().is_some_and(|hdr| hdr.contains(&needle)) {
+            return Some(chunk);
+        }
+        rest = &block[next..];
+    }
+    None
+}
+
+/// Extracts all `exit N: pc P` lines from a trace's assembly listing.
+fn exit_pcs(listing: &str) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|line| line.strip_prefix(";; exit ").map(str::to_owned))
+        .collect()
+}
+
+/// Increment 1 (F5): private in-place Float64Array maps vectorize on AArch64 when `X2_JIT_VEC=1`,
+/// stay scalar when `X2_JIT_VEC=0`, preserve original exit PCs, and match scalar JIT bit-for-bit
+/// and the interpreter across all tiers and `--deopt-stress`.
+#[test]
+fn javascript_vector_map_emits_neon_and_matches_scalar_across_tiers() {
+    let program = data!("jit_shape_js_vector_map.js");
+
+    let (interp_out, _) = run_env(&["--jit=off", "--baseline=off"], &[("X2_JIT_VEC", "0")], program);
+    let interp_lang = interp_out
+        .lines()
+        .find(|l| l.starts_with("LANG="))
+        .expect("interp LANG");
+    let interp_tail = interp_out
+        .lines()
+        .find(|l| l.starts_with("TAIL="))
+        .expect("interp TAIL");
+
+    let (scalar_jit_out, _) =
+        run_env(&["--jit=on", "--baseline=off"], &[("X2_JIT_VEC", "0")], program);
+    let (vec_jit_out, _) =
+        run_env(&["--jit=on", "--baseline=off"], &[("X2_JIT_VEC", "1")], program);
+    // Bit-for-bit match (including raw NaN payload and signed-zero bits) against same-target scalar JIT.
+    assert_eq!(vec_jit_out, scalar_jit_out, "vector JIT vs scalar JIT output");
+
+    // Verify across all tiers and `--deopt-stress` with both knob off and on.
+    let extra_tiers: [&[&str]; 6] = [
+        TIERS[0],
+        TIERS[1],
+        TIERS[2],
+        TIERS[3],
+        &["--jit=on", "--baseline=off", "--deopt-stress"],
+        &["--jit=on", "--baseline=on", "--deopt-stress"],
+    ];
+    for flags in extra_tiers {
+        for knob in ["0", "1"] {
+            let (out, _) = run_env(flags, &[("X2_JIT_VEC", knob)], program);
+            let lang = out.lines().find(|l| l.starts_with("LANG=")).expect("LANG");
+            let tail = out.lines().find(|l| l.starts_with("TAIL=")).expect("TAIL");
+            assert_eq!(tail, interp_tail, "TAIL mismatch under {flags:?} vec={knob}");
+            assert_eq!(lang, interp_lang, "LANG mismatch under {flags:?} vec={knob}");
+            if flags.contains(&"--jit=on") && !flags.contains(&"--deopt-stress") {
+                assert_eq!(
+                    out, scalar_jit_out,
+                    "raw BITS mismatch under {flags:?} vec={knob}"
+                );
+            }
+        }
+    }
+
+    // Inspect assembly listings with knob off (negative control) vs knob on (positive hit).
+    let (asm_off, _) = run_env(
+        &["--jit=on", "--baseline=off", "--jit-dump=asm"],
+        &[("X2_JIT_VEC", "0")],
+        program,
+    );
+    let (asm_on, _) = run_env(
+        &["--jit=on", "--baseline=off", "--jit-dump=asm"],
+        &[("X2_JIT_VEC", "1")],
+        program,
+    );
+
+    #[cfg(target_arch = "aarch64")]
+    for name in ["square", "affine", "affineLen", "scale", "chain4"] {
+        let off = trace_listing_for(&asm_off, name)
+            .unwrap_or_else(|| panic!("missing scalar trace for {name}"));
+        let on = trace_listing_for(&asm_on, name)
+            .unwrap_or_else(|| panic!("missing vector trace for {name}"));
+
+        // Negative control: no Q loads/stores or .2d lane FP when knob is off.
+        assert!(!off.contains("ldr q"), "{name}: unexpected ldr q with X2_JIT_VEC=0:\n{off}");
+        assert!(!off.contains("str q"), "{name}: unexpected str q with X2_JIT_VEC=0:\n{off}");
+        assert!(!off.contains(".2d"), "{name}: unexpected .2d with X2_JIT_VEC=0:\n{off}");
+
+        // Positive hit: Q loads/stores, lane FP, internal bounded backedge, and no undecoded words.
+        assert!(on.contains(";; vector: f64x2x2 "), "{name}: missing vector note:\n{on}");
+        assert!(on.contains("ldr q"), "{name}: missing Q load:\n{on}");
+        assert!(on.contains("str q"), "{name}: missing Q store:\n{on}");
+        assert!(on.contains(".2d"), "{name}: missing .2d lane FP:\n{on}");
+        assert!(on.contains("b.hs #-"), "{name}: missing internal bounded backedge:\n{on}");
+        let body = on.split("-- tail").next().unwrap_or(on);
+        let bad_insns: Vec<&str> = body
+            .lines()
+            .filter(|line| line.starts_with("  ") && (line.contains(".word") || line.contains(".byte")))
+            .collect();
+        assert!(
+            bad_insns.is_empty(),
+            "{name}: undecoded instructions in body listing: {bad_insns:?}"
+        );
+
+        // Original exit PCs are preserved identically (no new exits).
+        assert_eq!(
+            exit_pcs(on),
+            exit_pcs(off),
+            "{name}: exit PCs changed when vectorization enabled"
+        );
+    }
+}
+
+/// Increment 1 (F5): fixed-seed differential fuzzing across chain lengths 1-4, both operand
+/// orientations, distinct starts, negative/zero/OOB n, all residues around S/threshold/4k+/-1,
+/// unaligned subviews, canaries, and special IEEE-754 / tag-like bit patterns.
+#[test]
+fn javascript_vector_map_differential_fuzz_matches_scalar_jit_and_interpreter() {
+    let program = data!("jit_shape_js_vector_fuzz.js");
+
+    let (interp_out, _) = run_env(&["--jit=off", "--baseline=off"], &[("X2_JIT_VEC", "0")], program);
+    let interp_lang = interp_out
+        .lines()
+        .find(|l| l.starts_with("FUZZ_LANG="))
+        .expect("interp FUZZ_LANG");
+
+    let (scalar_out, _) = run_env(&["--jit=on", "--baseline=off"], &[("X2_JIT_VEC", "0")], program);
+    let (vec_out, _) = run_env(&["--jit=on", "--baseline=off"], &[("X2_JIT_VEC", "1")], program);
+
+    // Exact raw bit-for-bit match against vector-disabled scalar JIT (including NaN payloads,
+    // signed zeros, subnormals, tag-like patterns, and canary words).
+    assert_eq!(
+        vec_out, scalar_out,
+        "differential fuzz mismatch between X2_JIT_VEC=1 and X2_JIT_VEC=0"
+    );
+
+    // Language-level match against interpreter across baseline and deopt-stress configurations.
+    for flags in [
+        &["--jit=on", "--baseline=off"][..],
+        &["--jit=on", "--baseline=on"][..],
+        &["--jit=on", "--baseline=on", "--jit-hotloop=3"][..],
+        &["--jit=on", "--baseline=off", "--deopt-stress"][..],
+    ] {
+        let (out, _) = run_env(flags, &[("X2_JIT_VEC", "1")], program);
+        let lang = out
+            .lines()
+            .find(|l| l.starts_with("FUZZ_LANG="))
+            .expect("FUZZ_LANG");
+        assert_eq!(lang, interp_lang, "FUZZ_LANG mismatch under {flags:?}");
     }
 }

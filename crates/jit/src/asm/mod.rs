@@ -41,6 +41,7 @@ use crate::ir::{
 use crate::trace::{ExitKind, ExitSet, ExitSnapshot};
 
 pub use ra::{MAX_SPILL, Reg, RegSet, has_reg};
+pub use crate::opt::vector::{Reject as VectorReject, VectorStatus};
 
 /// An immediate-int sum with a term reduced by the same positive modulus. One subtraction
 /// often suffices, especially when a loop carries residues. This is a profitability hint,
@@ -340,6 +341,9 @@ pub struct Input<'a> {
     /// The address of the trace's [`crate::trace::SampleSite`]s, which `PROF` op1 indexes;
     /// 0 when the IR has none.
     pub samples: usize,
+    /// When set on a root loop trace on AArch64 (`X2_JIT_VEC`), the loop header bytecode PC
+    /// for read-only late vectorization planning.
+    pub vector_header: Option<u32>,
 }
 
 /// What the inline allocation fast path of `NEWTUPLE`, `NEWLIST`, `NEWOBJ` and `NEWFUNC` needs
@@ -442,6 +446,9 @@ pub struct Marks {
     /// last instruction first). An instruction's code runs up to the next start above it; the
     /// code below the first instruction's is the trace head.
     pub ins: Vec<(IrRef, usize)>,
+    /// Optional vectorization diagnostic when `X2_JIT_VEC` attempted planning: anchor ref and
+    /// outcome.
+    pub vector: Option<(IrRef, crate::opt::vector::VectorStatus)>,
 }
 
 /// Per-ref data for the spill heuristic.
@@ -521,6 +528,10 @@ pub struct Asm<'a, B: Backend> {
     staged: u16,
     /// Registers allocations must not take (argument registers of a call still to be set).
     pub(crate) excluded: RegSet,
+    /// Read-only vectorization plan computed before register allocation, when eligible.
+    pub(crate) vector_plan: Option<crate::opt::vector::MapPlan>,
+    /// Outcome of vectorization planning/emission for optional listing diagnostics.
+    pub(crate) vector_status: Option<crate::opt::vector::VectorStatus>,
     /// The instruction being assembled.
     pub curins: IrRef,
     /// The first ref past the trace's own instructions.
@@ -743,7 +754,13 @@ pub(crate) struct InlineAlloc {
 /// through an address it folds into its access (`AREF`, `FREF`, `IREF`, which the backends
 /// fuse rather than compute) that address's operands, which the access reads where it is.
 /// Nothing for an instruction sinking removed.
-fn each_use(ir: &IrBuf, r: IrRef, sink: bool, f: &mut impl FnMut(IrRef)) {
+fn each_use(
+    ir: &IrBuf,
+    r: IrRef,
+    sink: bool,
+    plan: Option<&crate::opt::vector::MapPlan>,
+    f: &mut impl FnMut(IrRef),
+) {
     fn operands(ir: &IrBuf, r: IrRef, depth: u8, f: &mut impl FnMut(IrRef)) {
         let ins = ir.ins(r);
         let info = ins.op().info();
@@ -760,6 +777,9 @@ fn each_use(ir: &IrBuf, r: IrRef, sink: bool, f: &mut impl FnMut(IrRef)) {
     let ins = ir.ins(r);
     if !(sink && matches!(ins.r(), RID_SINK | RID_SUNK)) {
         operands(ir, r, 2, f);
+        if let Some(plan) = plan {
+            plan.extra_uses(r, f);
+        }
     }
 }
 
@@ -1564,6 +1584,16 @@ pub fn assemble<B: Backend>(
             }
         })
         .unwrap_or(IrRef(0));
+    let (vector_plan, vector_status) = if let Some(header) = input.vector_header
+        && loopref.0 != 0
+    {
+        match crate::opt::vector::plan_map(ir, loopref, header) {
+            Ok(plan) => (Some(plan), None),
+            Err(reject) => (None, Some(crate::opt::vector::VectorStatus::Rejected(reject))),
+        }
+    } else {
+        (None, None)
+    };
     let first_ref = ir.nk().0;
     let nan = crate::ir::nan::Payloads::new(ir, Some(input.calls));
     let tables = Tables::take();
@@ -1595,6 +1625,8 @@ pub fn assemble<B: Backend>(
         first_clear,
         staged: window,
         excluded: RegSet::EMPTY,
+        vector_plan,
+        vector_status,
         curins: orignins,
         orignins,
         loopref,
@@ -1634,7 +1666,11 @@ pub fn assemble<B: Backend>(
     }
     Tables::park(&mut cx);
     let roots = snap::roots(cx.ir);
-    let marks = cx.marks.take();
+    let mut marks = cx.marks.take();
+    if let (Some(marks), Some(status)) = (&mut marks, cx.vector_status) {
+        let anchor = cx.vector_plan.map_or(cx.loopref, |plan| plan.advance);
+        marks.vector = Some((anchor, status));
+    }
     let mut assembled = Assembled {
         start,
         code_start: start,
@@ -1833,8 +1869,9 @@ impl<B: Backend> Asm<'_, B> {
         let mut start = core::mem::take(&mut self.use_start);
         start.clear();
         start.resize(refs + 1, 0);
+        let plan = self.vector_plan;
         for r in IrRef::FIRST.0..orignins.0 {
-            each_use(self.ir, IrRef(r), sink, &mut |arg| {
+            each_use(self.ir, IrRef(r), sink, plan.as_ref(), &mut |arg| {
                 if arg.0 >= first_ref && arg < orignins {
                     start[usize::from(arg.0 - first_ref) + 1] += 1;
                 }
@@ -1848,7 +1885,7 @@ impl<B: Backend> Asm<'_, B> {
         at.resize(start[refs] as usize, 0);
         // Fill from each ref's end down, walking the instructions backwards: ascending order.
         for r in (IrRef::FIRST.0..orignins.0).rev() {
-            each_use(self.ir, IrRef(r), sink, &mut |arg| {
+            each_use(self.ir, IrRef(r), sink, plan.as_ref(), &mut |arg| {
                 if arg.0 >= first_ref && arg < orignins {
                     let index = usize::from(arg.0 - first_ref) + 1;
                     start[index] -= 1;
@@ -1908,6 +1945,14 @@ impl<B: Backend> Asm<'_, B> {
                     uses.weight = uses.weight.saturating_add(weight);
                 }
             }
+            if let Some(plan) = self.vector_plan {
+                plan.extra_uses(r, |arg| {
+                    if arg.0 >= self.first_ref && arg < self.orignins {
+                        let uses = self.use_info_mut(arg);
+                        uses.weight = uses.weight.saturating_add(weight);
+                    }
+                });
+            }
         }
         self.index_uses(sink);
         let mut inloop = false;
@@ -1934,6 +1979,13 @@ impl<B: Backend> Asm<'_, B> {
                 if mode == crate::ir::Operand::Ref && arg >= IrRef::FIRST && arg < last_clobber {
                     self.use_info_mut(arg).flags |= UseInfo::CROSSES_CALL;
                 }
+            }
+            if let Some(plan) = self.vector_plan {
+                plan.extra_uses(r, |arg| {
+                    if arg >= IrRef::FIRST && arg < last_clobber {
+                        self.use_info_mut(arg).flags |= UseInfo::CROSSES_CALL;
+                    }
+                });
             }
             if op.may_collect() {
                 self.runtime_calls.push(r);

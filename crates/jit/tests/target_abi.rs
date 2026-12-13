@@ -49,6 +49,7 @@ snap 1 ins 0005 pc 1 top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0004 ]
                 room_check: None,
                 marks: true,
                 samples: 0,
+                vector_header: None,
             };
             let (assembled, backend) = assemble(&mut ir, backend, input).expect("assembles");
             backend.e.finish().expect("fits");

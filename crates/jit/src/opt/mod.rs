@@ -45,6 +45,7 @@ pub mod mem;
 pub mod narrow;
 pub mod pair;
 pub mod sink;
+pub(crate) mod vector;
 
 use crate::ir::{IrBuf, IrError, IrIns, IrOp, IrRef, IrType};
 

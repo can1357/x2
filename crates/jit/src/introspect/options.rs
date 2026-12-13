@@ -105,6 +105,7 @@ impl Report {
             "noinline" => &mut self.knobs.noinline,
             "nosink" => &mut self.knobs.nosink,
             "nopair" => &mut self.knobs.nopair,
+            "vec" => &mut self.knobs.vec,
             "noelide" => &mut self.knobs.noelide,
             "nostitch" => &mut self.knobs.nostitch,
             "nodirect" => &mut self.knobs.nodirect,
@@ -137,6 +138,7 @@ impl<L: Language> IntoReturn<L> for Report {
         object.set(rt, "noinline", knobs.noinline)?;
         object.set(rt, "nosink", knobs.nosink)?;
         object.set(rt, "nopair", knobs.nopair)?;
+        object.set(rt, "vec", knobs.vec)?;
         object.set(rt, "noelide", knobs.noelide)?;
         object.set(rt, "nostitch", knobs.nostitch)?;
         object.set(rt, "nodirect", knobs.nodirect)?;
