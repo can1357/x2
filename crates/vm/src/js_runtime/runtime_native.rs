@@ -53,7 +53,7 @@ pub(super) fn heap_size(rt: &Rt) -> usize {
 /// # Errors
 /// What the weak callbacks and finalizers raise.
 pub(super) fn collect_garbage(vm: &mut VmThread, full: bool) -> PyResult<usize> {
-    let floor = vm.driver_native_sp();
+    let floor = vm.untraced_driver_native_sp();
     if full {
         // SAFETY: as Python's `gc.collect()`: `floor` is the active driver's native stack
         // pointer, and the native call that got here keeps its values in VM frames.

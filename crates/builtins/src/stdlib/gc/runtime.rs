@@ -168,7 +168,7 @@ fn collect_passes(rt: &mut Rt, cyclic: &mut usize) -> PyResult<()> {
         let queued = rt.heap().stats().finalizers_queued;
         let releases = rt.capi_releases();
         // SAFETY: this runtime is the first field of its enclosing VmThread.
-        let floor = unsafe { vm::VmThread::from_rt(rt) }.driver_native_sp();
+        let floor = unsafe { vm::VmThread::from_rt(rt) }.untraced_driver_native_sp();
         // The caller has registered every needed native-local Value as an
         // explicit root before excluding frames below the active driver.
         *cyclic += rt.heap_mut().collect_with_native_floor(floor);

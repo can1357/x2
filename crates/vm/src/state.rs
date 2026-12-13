@@ -2277,20 +2277,21 @@ impl VmThread {
     /// than being raised anew: the unwinder records traceback entries for it but does not
     /// set its `__context__` (`RERAISE`, `throw()` into a generator).
     pub fn raise_propagating(&mut self, exception: Value) -> Raised {
-        self.local.last_annotated = exception;
-        self.rt.raise_value(exception)
+        let raised = self.rt.raise_value(exception);
+        self.rt.set_last_annotated(exception);
+        raised
     }
 
     /// The exception the unwinder last chained ([`Self::raise_propagating`]).
     #[inline]
     pub const fn last_annotated(&self) -> Value {
-        self.local.last_annotated
+        self.rt.last_annotated()
     }
 
     /// Records the exception the unwinder chained, or `None` once a handler took it.
     #[inline]
     pub const fn set_last_annotated(&mut self, exception: Value) {
-        self.local.last_annotated = exception;
+        self.rt.set_last_annotated(exception);
     }
 
     /// `sys.get_asyncgen_hooks()`: `(firstiter, finalizer)`, each `None` when unset.

@@ -113,12 +113,36 @@ use crate::function::Function;
 use crate::generator::{self, AnyGen, GenState};
 use crate::registry::StateKey;
 use crate::registry::TypeKey;
+use crate::scratch::rooted;
 use crate::source;
 use crate::state::VmThread;
 
 mod locals_proxy;
 
 pub use locals_proxy::FRAME_LOCALS_PROXY_TYPE;
+
+/// Runs `body` with any pending exception and its `last_annotated` mark saved and rooted
+/// alongside `extra`, clearing any exception `body` raised before restoring both.
+fn preserving_pending<R>(
+    vm: &mut VmThread,
+    extra: Value,
+    body: impl FnOnce(&mut VmThread) -> R,
+) -> R {
+    let annotated = vm.last_annotated();
+    let pending = vm.rt.take_exception();
+    let result = rooted(vm, 3, |vm, slots| {
+        slots.set(0, pending);
+        slots.set(1, annotated);
+        slots.set(2, extra);
+        body(vm)
+    });
+    vm.rt.clear_exception();
+    if !pending.is_none() {
+        let _ = vm.rt.raise_value(pending);
+    }
+    vm.set_last_annotated(annotated);
+    result
+}
 
 /// The `traceback` type.
 pub static TRACEBACK_TYPE: TypeKey = TypeKey::new("traceback");
@@ -573,76 +597,73 @@ pub unsafe fn release_frame_object(vm: &mut VmThread, base: *mut Value, pc: Opti
     let Some(registry) = registry(vm) else {
         return;
     };
-    let pending = vm.rt.is_pending().then(|| vm.rt.take_exception());
-    // Entries at or above the end of the running value stack belong to the frames of
-    // suspended execution contexts (ADR 0179), whose value stacks lie elsewhere.
-    let stack_end = vm.rt.th.stack_end.addr();
-    let released = (|| -> PyResult<()> {
-        // Entries above `base` on this value stack belong to frames already gone; the frame's
-        // own comes next.
-        let (frame, raised) = loop {
-            let mut count = entry_count(registry);
-            while count > 0 && entry_address(registry, count - 1) >= stack_end {
-                count -= 1;
-            }
-            let Some(last) = count.checked_sub(1) else {
-                return Ok(());
-            };
-            let at = entry_address(registry, last);
-            if at < base.addr() {
-                return Ok(());
-            }
-            let entry = unregister(vm, registry, last)?;
-            if at == base.addr() {
-                break entry;
-            }
-        };
-        // SAFETY: caller contract: the header words exist.
-        let function = unsafe { header(base, FUNC_SLOT) };
-        if field(&vm.rt, frame, F_FUNCTION) != function {
-            return Ok(());
-        }
-        let code = Gc::<Function>::exact(function)
-            .expect("frames hold functions")
-            .code();
-        if let Some(pc) = pc {
-            // SAFETY: caller contract: `pc` points into the frame's code.
-            let offset = unsafe { final_offset(raised, &code, pc) };
-            set_field(&vm.rt, frame, F_PC, offset);
-        }
-        if code.locals_slot().is_none() {
-            // SAFETY: caller contract: the frame's fixed slots are intact.
-            let copy = if let Some(mask) = pc.and_then(|pc| js_exit_mask(vm, &code, pc)) {
-                let result = list::with_capacity(&mut vm.rt, code.nlocals())?;
-                for i in 0..code.nlocals() {
-                    // SAFETY: frame is intact. The fresh list has reserved space and
-                    // nothing can collect or promote it until its last element is set.
-                    let value = unsafe { copy_slot(base, i, Some(mask)) };
-                    let appended = unsafe { list::append_unwatched(result, value) };
-                    debug_assert!(appended);
+    preserving_pending(vm, Value::NONE, |vm| {
+        // Entries at or above the end of the running value stack belong to the frames of
+        // suspended execution contexts (ADR 0179), whose value stacks lie elsewhere.
+        let stack_end = vm.rt.th.stack_end.addr();
+        let released = (|| -> PyResult<()> {
+            // Entries above `base` on this value stack belong to frames already gone; the frame's
+            // own comes next.
+            let (frame, raised) = loop {
+                let mut count = entry_count(registry);
+                while count > 0 && entry_address(registry, count - 1) >= stack_end {
+                    count -= 1;
                 }
-                result.value(&vm.rt)
-            } else {
-                let slots = unsafe { core::slice::from_raw_parts(base, code.nlocals()) };
-                list::from_slice(&mut vm.rt, slots)?
+                let Some(last) = count.checked_sub(1) else {
+                    return Ok(());
+                };
+                let at = entry_address(registry, last);
+                if at < base.addr() {
+                    return Ok(());
+                }
+                let entry = unregister(vm, registry, last)?;
+                if at == base.addr() {
+                    break entry;
+                }
             };
-            set_field(&vm.rt, frame, F_LOCALS, copy);
+            // SAFETY: caller contract: the header words exist.
+            let function = unsafe { header(base, FUNC_SLOT) };
+            if field(&vm.rt, frame, F_FUNCTION) != function {
+                return Ok(());
+            }
+            let code = Gc::<Function>::exact(function)
+                .expect("frames hold functions")
+                .code();
+            if let Some(pc) = pc {
+                // SAFETY: caller contract: `pc` points into the frame's code.
+                let offset = unsafe { final_offset(raised, &code, pc) };
+                set_field(&vm.rt, frame, F_PC, offset);
+            }
+            if code.locals_slot().is_none() {
+                // SAFETY: caller contract: the frame's fixed slots are intact.
+                let copy = if let Some(mask) = pc.and_then(|pc| js_exit_mask(vm, &code, pc)) {
+                    let result = list::with_capacity(&mut vm.rt, code.nlocals())?;
+                    for i in 0..code.nlocals() {
+                        // SAFETY: frame is intact. The fresh list has reserved space and
+                        // nothing can collect or promote it until its last element is set.
+                        let value = unsafe { copy_slot(base, i, Some(mask)) };
+                        let appended = unsafe { list::append_unwatched(result, value) };
+                        debug_assert!(appended);
+                    }
+                    result.value(&vm.rt)
+                } else {
+                    let slots = unsafe { core::slice::from_raw_parts(base, code.nlocals()) };
+                    list::from_slice(&mut vm.rt, slots)?
+                };
+                set_field(&vm.rt, frame, F_LOCALS, copy);
+            }
+            // SAFETY: caller contract: the frame is live, so is its caller.
+            if let Some((caller, caller_pc)) = unsafe { caller_of(base) } {
+                // SAFETY: as above.
+                let back = unsafe { live_frame(vm, caller, caller_pc) }?;
+                set_field(&vm.rt, frame, F_BACK, back);
+            }
+            Ok(())
+        })();
+        if released.is_err() {
+            cold_path();
         }
-        // SAFETY: caller contract: the frame is live, so is its caller.
-        if let Some((caller, caller_pc)) = unsafe { caller_of(base) } {
-            // SAFETY: as above.
-            let back = unsafe { live_frame(vm, caller, caller_pc) }?;
-            set_field(&vm.rt, frame, F_BACK, back);
-        }
-        Ok(())
-    })();
-    if released.is_err() {
-        cold_path();
-        vm.rt.clear_exception();
-    }
-    if let Some(exception) = pending {
-        let _ = vm.rt.raise_value(exception);
-    }
+    });
 }
 
 /// Use the real exit instruction, not the earlier traceback position a cleanup
@@ -796,27 +817,22 @@ pub unsafe fn generator_finished(
     // SAFETY: caller contract.
     let offset = unsafe { final_offset(raised, &code, pc) };
     set_field(&vm.rt, frame, F_PC, offset);
-    let pending = vm.rt.is_pending().then(|| vm.rt.take_exception());
-    let fixed = (code.nlocals() as usize).min(object.nslots());
-    // SAFETY: caller contract: the frame's fixed slots are intact; they stay on the value
-    // stack (rooted) while the copy is made.
-    let mut slots = unsafe { core::slice::from_raw_parts(base, fixed) }.to_vec();
-    if let Some(first) = slots.first_mut() {
-        // Slot 0 holds the generator itself, which the frame object does not own.
-        *first = Value::UNBOUND;
-    }
-    match list::from_slice(&mut vm.rt, &slots) {
-        Ok(copy) => set_field(&vm.rt, frame, F_LOCALS, copy),
-        Err(_) => {
-            cold_path();
-            vm.rt.clear_exception();
+    preserving_pending(vm, frame, |vm| {
+        let fixed = (code.nlocals() as usize).min(object.nslots());
+        // SAFETY: caller contract: the frame's fixed slots are intact; they stay on the value
+        // stack (rooted) while the copy is made.
+        let mut slots = unsafe { core::slice::from_raw_parts(base, fixed) }.to_vec();
+        if let Some(first) = slots.first_mut() {
+            // Slot 0 holds the generator itself, which the frame object does not own.
+            *first = Value::UNBOUND;
         }
-    }
-    set_field(&vm.rt, frame, F_GENERATOR, Value::NONE);
-    object.set_frame(&vm.rt, Value::NONE);
-    if let Some(exception) = pending {
-        let _ = vm.rt.raise_value(exception);
-    }
+        match list::from_slice(&mut vm.rt, &slots) {
+            Ok(copy) => set_field(&vm.rt, frame, F_LOCALS, copy),
+            Err(_) => cold_path(),
+        }
+        set_field(&vm.rt, frame, F_GENERATOR, Value::NONE);
+        object.set_frame(&vm.rt, Value::NONE);
+    });
 }
 
 /// Published slow path of `RETURN` from a frame that has a frame object: hands its slots
@@ -940,17 +956,13 @@ pub fn new_entry_for_frame(vm: &mut VmThread, next: Value, frame: Value) -> PyRe
 /// lines without carets, honouring `sys.tracebacklimit`); empty for `None` or a traceback with
 /// no printable entry.
 pub fn format_traceback_plain(vm: &mut VmThread, traceback: Value) -> String {
-    let pending = vm.rt.take_exception();
-    let annotated = vm.last_annotated();
-    let mut printer = traceback_printer(vm);
-    printer.plain = true;
-    let mut frames = String::new();
-    printer.entries(vm, traceback, &mut frames);
-    vm.rt.clear_exception();
-    if !pending.is_none() {
-        let _ = vm.rt.raise_value(pending);
-    }
-    vm.set_last_annotated(annotated);
+    let frames = preserving_pending(vm, traceback, |vm| {
+        let mut printer = traceback_printer(vm);
+        printer.plain = true;
+        let mut frames = String::new();
+        printer.entries(vm, traceback, &mut frames);
+        frames
+    });
     if frames.is_empty() {
         frames
     } else {
@@ -2246,19 +2258,15 @@ fn sys_stderr_gone(vm: &mut VmThread) -> bool {
     if sys.is_none() {
         return false;
     }
-    let pending = vm.rt.take_exception();
-    let stream = intern::intern_static(&mut vm.rt, "stderr")
-        .and_then(|key| attribute::getattr_opt(&mut vm.rt, sys, key));
-    let gone = if let Ok(stream) = stream {
-        stream.is_none_or(Value::is_none)
-    } else {
-        vm.rt.clear_exception();
-        false
-    };
-    if !pending.is_none() {
-        let _ = vm.rt.raise_value(pending);
-    }
-    gone
+    preserving_pending(vm, sys, |vm| {
+        let stream = intern::intern_static(&mut vm.rt, "stderr")
+            .and_then(|key| attribute::getattr_opt(&mut vm.rt, sys, key));
+        if let Ok(stream) = stream {
+            stream.is_none_or(Value::is_none)
+        } else {
+            false
+        }
+    })
 }
 
 /// Writes `text` to `sys.stderr` and flushes it.
@@ -2266,37 +2274,34 @@ fn sys_stderr_gone(vm: &mut VmThread) -> bool {
 /// As CPython's default `sys.excepthook` and `sys.unraisablehook` do; to the process's stderr
 /// when `sys.stderr` is missing or `None` or the write fails. A pending exception is kept.
 pub fn write_to_sys_stderr(vm: &mut VmThread, text: &str) {
-    let pending = vm.rt.take_exception();
-    let written = (|| -> PyResult<bool> {
-        let sys = vm.sys_module();
-        if sys.is_none() {
-            return Ok(false);
+    preserving_pending(vm, Value::NONE, |vm| {
+        let written = (|| -> PyResult<bool> {
+            let sys = vm.sys_module();
+            if sys.is_none() {
+                return Ok(false);
+            }
+            let key = intern::intern_static(&mut vm.rt, "stderr")?;
+            let Some(stream) =
+                attribute::getattr_opt(&mut vm.rt, sys, key)?.filter(|stream| !stream.is_none())
+            else {
+                return Ok(false);
+            };
+            let value = string::from_str(&mut vm.rt, text)?;
+            let key = intern::intern_static(&mut vm.rt, "write")?;
+            let write = attribute::getattr(&mut vm.rt, stream, key)?;
+            call::call_value(vm, write, &[value], Value::NONE)?;
+            let flushed = intern::intern_static(&mut vm.rt, "flush")
+                .and_then(|key| attribute::getattr(&mut vm.rt, stream, key))
+                .and_then(|flush| call::call_value(vm, flush, &[], Value::NONE));
+            if flushed.is_err() {
+                vm.rt.clear_exception();
+            }
+            Ok(true)
+        })();
+        if !matches!(written, Ok(true)) {
+            eprint!("{text}");
         }
-        let key = intern::intern_static(&mut vm.rt, "stderr")?;
-        let Some(stream) =
-            attribute::getattr_opt(&mut vm.rt, sys, key)?.filter(|stream| !stream.is_none())
-        else {
-            return Ok(false);
-        };
-        let value = string::from_str(&mut vm.rt, text)?;
-        let key = intern::intern_static(&mut vm.rt, "write")?;
-        let write = attribute::getattr(&mut vm.rt, stream, key)?;
-        call::call_value(vm, write, &[value], Value::NONE)?;
-        let flushed = intern::intern_static(&mut vm.rt, "flush")
-            .and_then(|key| attribute::getattr(&mut vm.rt, stream, key))
-            .and_then(|flush| call::call_value(vm, flush, &[], Value::NONE));
-        if flushed.is_err() {
-            vm.rt.clear_exception();
-        }
-        Ok(true)
-    })();
-    if !matches!(written, Ok(true)) {
-        vm.rt.clear_exception();
-        eprint!("{text}");
-    }
-    if !pending.is_none() {
-        let _ = vm.rt.raise_value(pending);
-    }
+    });
 }
 
 /// Reads an exception field through its descriptor.
@@ -3044,17 +3049,12 @@ impl Printer {
 
 /// Renders the default excepthook, including PEP 657 ranges and nested exception groups.
 pub fn format_exception(vm: &mut VmThread, exception: Value) -> String {
-    let pending = vm.rt.take_exception();
-    let annotated = vm.last_annotated();
-    let mut printer = traceback_printer(vm);
-    let mut out = String::new();
-    printer.chain(vm, exception, &mut out);
-    vm.rt.clear_exception();
-    if !pending.is_none() {
-        let _ = vm.rt.raise_value(pending);
-    }
-    vm.set_last_annotated(annotated);
-    out
+    preserving_pending(vm, exception, |vm| {
+        let mut printer = traceback_printer(vm);
+        let mut out = String::new();
+        printer.chain(vm, exception, &mut out);
+        out
+    })
 }
 
 /// CPython 3.15's default `sys.unraisablehook` rendering of an exception: what the default
@@ -3070,47 +3070,44 @@ fn format_unraisable_exception(vm: &mut VmThread, exception: Value) -> String {
     if !vm.is_finalizing() {
         return format_exception(vm, exception);
     }
-    let pending = vm.rt.take_exception();
-    let annotated = vm.last_annotated();
-    let mut printer = traceback_printer(vm);
-    printer.plain = true;
-    let mut out = String::new();
-    let traceback = exception_field(&mut vm.rt, exception, Name::Traceback).unwrap_or(Value::NONE);
-    vm.rt.clear_exception();
-    let mut frames = String::new();
-    printer.entries(vm, traceback, &mut frames);
-    if !frames.is_empty() {
-        out.push_str("Traceback (most recent call last):\n");
-        out.push_str(&frames);
-    }
-    let class = vm.rt.type_of(exception).value(&vm.rt);
-    match member(&mut vm.rt, class, "__module__") {
-        Some(module) if Gc::<Str>::downcast(module).is_some() => {
-            let module = text_of(module);
-            if module != "builtins" && module != "__main__" {
-                out.push_str(&module);
-                out.push('.');
+    preserving_pending(vm, exception, |vm| {
+        let mut printer = traceback_printer(vm);
+        printer.plain = true;
+        let mut out = String::new();
+        let traceback =
+            exception_field(&mut vm.rt, exception, Name::Traceback).unwrap_or(Value::NONE);
+        vm.rt.clear_exception();
+        let mut frames = String::new();
+        printer.entries(vm, traceback, &mut frames);
+        if !frames.is_empty() {
+            out.push_str("Traceback (most recent call last):\n");
+            out.push_str(&frames);
+        }
+        let class = vm.rt.type_of(exception).value(&vm.rt);
+        match member(&mut vm.rt, class, "__module__") {
+            Some(module) if Gc::<Str>::downcast(module).is_some() => {
+                let module = text_of(module);
+                if module != "builtins" && module != "__main__" {
+                    out.push_str(&module);
+                    out.push('.');
+                }
+            }
+            _ => out.push_str("<unknown>."),
+        }
+        match member(&mut vm.rt, class, "__qualname__") {
+            Some(name) => out.push_str(&text_of(name)),
+            None => {
+                let _ = write!(out, "{}", vm.rt.type_name(exception));
             }
         }
-        _ => out.push_str("<unknown>."),
-    }
-    match member(&mut vm.rt, class, "__qualname__") {
-        Some(name) => out.push_str(&text_of(name)),
-        None => {
-            let _ = write!(out, "{}", vm.rt.type_name(exception));
-        }
-    }
-    out.push_str(": ");
-    out.push_str(
-        &str_of(&mut vm.rt, exception).unwrap_or_else(|| "<exception str() failed>".to_owned()),
-    );
-    out.push('\n');
-    vm.rt.clear_exception();
-    if !pending.is_none() {
-        let _ = vm.rt.raise_value(pending);
-    }
-    vm.set_last_annotated(annotated);
-    out
+        out.push_str(": ");
+        out.push_str(
+            &str_of(&mut vm.rt, exception)
+                .unwrap_or_else(|| "<exception str() failed>".to_owned()),
+        );
+        out.push('\n');
+        out
+    })
 }
 
 /// A traceback printer honouring `sys.tracebacklimit`.
@@ -3157,15 +3154,12 @@ fn member(rt: &mut Rt, exception: Value, name: &'static str) -> Option<Value> {
 /// The last part of [`format_exception`] alone: the `Type: message` line (with a
 /// `SyntaxError`'s location) and `__notes__`, no traceback or chained exceptions.
 pub fn format_exception_only(vm: &mut VmThread, exception: Value) -> String {
-    let pending = vm.rt.take_exception();
-    let mut out = String::new();
-    let hint = suggestion(vm, exception);
-    exception_only(&mut vm.rt, exception, &hint, &mut out);
-    vm.rt.clear_exception();
-    if !pending.is_none() {
-        let _ = vm.rt.raise_value(pending);
-    }
-    out
+    preserving_pending(vm, exception, |vm| {
+        let mut out = String::new();
+        let hint = suggestion(vm, exception);
+        exception_only(&mut vm.rt, exception, &hint, &mut out);
+        out
+    })
 }
 
 /// What CPython 3.15's `TracebackException` makes of an exception's message.

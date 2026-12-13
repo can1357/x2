@@ -356,6 +356,9 @@ impl SharedRt {
 pub struct RtLocal {
     /// Constructor argument of a lazily raised pending exception ([`crate::error`]).
     pub(crate) pending_arg: ErrArg,
+    /// The exception the unwinder last chained, or `None` (cleared with the pending
+    /// exception by [`Rt::clear_exception`]).
+    pub(crate) last_annotated: Value,
     /// Native stack address the thread's recursion budget is measured from.
     native_stack_anchor: usize,
     /// Lowest native stack address deep Rust recursion may reach.
@@ -379,6 +382,7 @@ impl RtLocal {
         let anchor = native_stack_position();
         Self {
             pending_arg: ErrArg::Empty,
+            last_annotated: Value::NONE,
             native_stack_anchor: anchor,
             native_stack_limit: anchor.saturating_sub(budget),
             repr_active: Vec::new(),
@@ -542,7 +546,7 @@ impl Rt {
 
     /// Anchors this runtime's recursion budget on the calling OS thread.
     pub fn bind_current_thread(&mut self, native_stack_bytes: usize) {
-        self.local = RtLocal::new_for_current_thread(native_stack_bytes);
+        self.anchor_native_stack(native_stack_bytes);
     }
 
     /// Links the ABI thread in a runtime that has reached its final address.
@@ -790,6 +794,7 @@ impl Rt {
         // SAFETY: caller contract.
         let (local, th) = unsafe { (&*local, &*th) };
         roots.value(th.exc);
+        roots.value(local.last_annotated);
         // SAFETY: caller contract; reporting only reads the scratch slots.
         unsafe { th.report_scratch_roots(|scratch| roots.values(scratch)) };
         let mut node = th.extra_roots();

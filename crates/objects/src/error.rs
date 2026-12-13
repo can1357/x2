@@ -250,6 +250,7 @@ impl Rt {
     #[cold]
     pub fn raise_class(&mut self, class: Gc<Type>, arg: impl Into<ErrArg>) -> Raised {
         self.local.pending_arg = arg.into();
+        self.local.last_annotated = Value::NONE;
         self.th.exc = class.value(self);
         Raised(())
     }
@@ -262,6 +263,9 @@ impl Rt {
             "only exception instances are raised as values"
         );
         self.local.pending_arg = ErrArg::Empty;
+        if self.local.last_annotated != exc {
+            self.local.last_annotated = Value::NONE;
+        }
         self.th.exc = exc;
         Raised(())
     }
@@ -330,6 +334,19 @@ impl Rt {
     pub fn clear_exception(&mut self) {
         self.th.exc = Value::NONE;
         self.local.pending_arg = ErrArg::Empty;
+        self.local.last_annotated = Value::NONE;
+    }
+
+    /// The exception the unwinder last chained, or `None`.
+    #[inline]
+    pub const fn last_annotated(&self) -> Value {
+        self.local.last_annotated
+    }
+
+    /// Records the exception the unwinder chained, or `None` once a handler took it.
+    #[inline]
+    pub const fn set_last_annotated(&mut self, exception: Value) {
+        self.local.last_annotated = exception;
     }
 
     /// The pending exception instance, materialising a lazy one in place; it stays pending.

@@ -426,8 +426,6 @@ pub struct VmLocal {
     pub(crate) exc_top: Cell<*const ExcEntry>,
     /// Exception to raise at the next poll, or `None`.
     pub(crate) async_exc: Value,
-    /// The exception the unwinder last chained, or `None`.
-    pub(crate) last_annotated: Value,
     /// `sys.get_asyncgen_hooks()`: the first-iteration hook, `None` when unset.
     pub(crate) asyncgen_firstiter: Value,
     /// `sys.get_asyncgen_hooks()`: the finalizer hook, `None` when unset.
@@ -460,7 +458,6 @@ impl VmLocal {
         Self {
             exc_top: Cell::new(null()),
             async_exc: Value::NONE,
-            last_annotated: Value::NONE,
             asyncgen_firstiter: Value::NONE,
             asyncgen_finalizer: Value::NONE,
             driver_native_sp: null(),
@@ -478,7 +475,6 @@ impl VmLocal {
     pub(crate) fn report(&self, roots: &mut Roots<'_>) {
         roots.values(&[
             self.async_exc,
-            self.last_annotated,
             self.asyncgen_firstiter,
             self.asyncgen_finalizer,
         ]);

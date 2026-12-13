@@ -290,8 +290,10 @@ pub enum ScanStart {
 /// `visit(location, word)` for every aligned word from that buffer up to `base`, skipping
 /// words stored inside `skip`. The first [`SPILL_WORDS`] locations are the registers.
 ///
-/// With a `floor` that lies between the spill buffer and `base`, the stack words below
-/// `floor` are not visited (the registers still are); any other `floor` is ignored.
+/// With a `floor` that lies between the spill buffer and `base` (the address of a live
+/// [`NativeFloor`] whose own [`SPILL_WORDS`] words already hold the callee-saved registers
+/// of every frame at and above it), neither stack words nor current callee-saved registers
+/// below `floor` are visited; any other `floor` is ignored.
 ///
 /// Allocation slow paths and explicit collection APIs instead scan from their entry
 /// snapshot; registers and frames of the allocator and collector are not mutator roots.
@@ -330,19 +332,20 @@ fn scan_spill(
     visit: &mut impl FnMut(usize, usize),
 ) {
     let spill_end = start + SPILL_WORDS * size_of::<usize>();
-    let stack_start = match floor {
-        Some(floor) if floor > spill_end && floor < base => {
-            floor.next_multiple_of(size_of::<usize>())
-        }
-        _ => spill_end,
-    };
     let word_size = size_of::<usize>();
-    let registers_words = (start..spill_end).step_by(word_size);
-    scan_words(
-        registers_words.chain((stack_start..base).step_by(word_size)),
-        skip,
-        visit,
-    );
+    match floor {
+        Some(floor) if floor > spill_end && floor < base => {
+            // `floor` is a live `NativeFloor::capture()` snapshot: its `SPILL_WORDS` words
+            // already hold the callee-saved registers of every frame at and above `floor`.
+            // Current registers below `floor` belong to returned `rust-preserve-none`
+            // interpreter handlers or excluded native frames and must not pin dead values.
+            let stack_start = floor.next_multiple_of(word_size);
+            scan_words((stack_start..base).step_by(word_size), skip, visit);
+        }
+        _ => {
+            scan_words((start..base).step_by(word_size), skip, visit);
+        }
+    }
 }
 
 #[inline(always)]
@@ -414,23 +417,22 @@ mod tests {
         counts
     }
 
-    /// Scans with `floor` and counts stack (not register) words equal to a local of this
-    /// frame, which lies below the floor, and to the outer marker.
+    /// Scans with `floor` and counts visited words equal to a local of this frame, which
+    /// lies below the floor (both stack and current registers), and to the outer marker.
     #[inline(never)]
     fn inner(base: usize, floor: usize) -> (usize, usize) {
         let marker = black_box(INNER_MARKER);
         let pinned = black_box(&marker);
-        let mut first = None;
         let mut counts = (0, 0);
         spill_and_scan(
             base,
             ScanStart::Current(Some(floor)),
             0..0,
             &mut |location, word| {
-                let start = *first.get_or_insert(location);
-                if location < start + SPILL_WORDS * size_of::<usize>() {
-                    return;
-                }
+                assert!(
+                    location >= floor,
+                    "word at {location:#x}, below the floor {floor:#x}, was scanned"
+                );
                 counts.0 += usize::from(word == INNER_MARKER);
                 counts.1 += usize::from(word == OUTER_MARKER);
             },

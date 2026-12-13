@@ -188,7 +188,7 @@ pub fn raise_through_frames(
         callee = recorded
             .inspect_err(|_| {
                 vm.rt.clear_exception();
-                let _ = vm.rt.raise_value(exception);
+                let _ = vm.raise_propagating(exception);
             })
             .ok();
     }
@@ -243,7 +243,7 @@ pub fn raise_through_shared(
         .and_then(|entries| set_exception_field(&mut vm.rt, exception, Name::Traceback, entries));
     if stored.is_err() {
         vm.rt.clear_exception();
-        let _ = vm.rt.raise_value(exception);
+        let _ = vm.raise_propagating(exception);
         callee = None;
     }
     // SAFETY: a trace runs with its frame's base published; that frame is live and runs
@@ -491,7 +491,7 @@ unsafe fn annotate(
     recorded
         .inspect_err(|_| {
             vm.rt.clear_exception();
-            let _ = vm.rt.raise_value(exception);
+            let _ = vm.raise_propagating(exception);
         })
         .ok()
 }

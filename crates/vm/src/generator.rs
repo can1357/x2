@@ -3263,22 +3263,29 @@ pub fn finalize(vm: &mut VmThread, object: AnyGen) {
     if state == GenState::Finished || object.func().code().has_flags(CodeFlags::JS) {
         return;
     }
-    let saved = vm.rt.is_pending().then(|| vm.rt.take_exception());
-    let finalizer = object.finalizer();
-    let failed = if object.kind() == GenKind::AsyncGenerator && !finalizer.is_none() {
-        call::call(&mut vm.rt, finalizer, &[object.value()], Value::NONE).is_err()
-    } else if object.kind() == GenKind::Coroutine && state == GenState::Created {
-        warn_unawaited(vm, object);
-        false
-    } else {
-        close(vm, object).is_err()
-    };
-    if failed {
-        traceback::write_unraisable(vm, object.value());
+    let annotated = vm.last_annotated();
+    let saved = vm.rt.take_exception();
+    rooted(vm, 3, |vm, slots| {
+        slots.set(0, object.value());
+        slots.set(1, saved);
+        slots.set(2, annotated);
+        let finalizer = object.finalizer();
+        let failed = if object.kind() == GenKind::AsyncGenerator && !finalizer.is_none() {
+            call::call(&mut vm.rt, finalizer, &[object.value()], Value::NONE).is_err()
+        } else if object.kind() == GenKind::Coroutine && state == GenState::Created {
+            warn_unawaited(vm, object);
+            false
+        } else {
+            close(vm, object).is_err()
+        };
+        if failed {
+            traceback::write_unraisable(vm, object.value());
+        }
+    });
+    if !saved.is_none() {
+        let _ = vm.rt.raise_value(saved);
     }
-    if let Some(exception) = saved {
-        let _ = vm.rt.raise_value(exception);
-    }
+    vm.set_last_annotated(annotated);
 }
 
 /// CPython's `_PyErr_WarnUnawaitedCoroutine`: the warning, at the innermost Python frame;
