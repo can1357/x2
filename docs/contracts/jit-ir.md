@@ -403,7 +403,7 @@ set), **M** guard bit mandatory.
 | 14 | `BASE` | lit | lit | X | ptr | the loop frame's BASE (pinned); op1 parent trace, op2 parent exit (0 for roots) |
 | 15 | `TH` | — | — | X | ptr | the running `*mut Thread` (pinned) |
 | 16 | `LOOP` | — | — | X M | nil | separates the pre-roll from the loop body (it carries the loop snapshot) |
-| 17 | `PHI` | ref | ref | X | op1's type | at the back edge the value of op1 (defined before `LOOP`) becomes op2's (defined after) |
+| 17 | `PHI` | ref | ref | X | op1's type | at the back edge the value of op1 (defined before `LOOP`) becomes op2's (defined after); even a width-preserving round trip through `i32` or `u32` must retain a live, distinct back-edge definition when widened |
 | 18 | `USE` | ref | — | S | nil | keeps op1 alive (an allocation: neither DCE nor sinking removes it, §5.6) |
 | 19 | `RENAME` | ref | lit | X | nil | assembler only: op1 lives in register `r` up to snapshot op2 |
 | 20 | `KPRI` | — | — | K | none/false/true | the three fixed constants |

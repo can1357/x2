@@ -2011,7 +2011,10 @@ fn elide_snapshot_only_int_phis(
                         buf.snap_values(n)
                             .all(|e| e.value() != right || x < snap_ins)
                     });
-                    snaps_ok.then_some(x)
+                    // A round trip like `x = x | 0` can start at the conversion of
+                    // this PHI's left operand. We remove that conversion below, so
+                    // keep the distinct right definition on the back edge.
+                    (snaps_ok && !left_convs.contains(&x)).then_some(x)
                 } else {
                     None
                 }
