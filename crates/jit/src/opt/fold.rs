@@ -2647,19 +2647,69 @@ fn implied_constant_guard(cx: &mut Fold<'_>) -> Fx {
 /// Equality needs coincident lower and upper bounds. Inequality needs either bound to
 /// exclude the candidate; signed and unsigned proofs both work for these tests.
 fn implies_constant_cmp(cx: &Fold<'_>, x: IrRef, t: IrType, op: IrOp, raw: u64) -> bool {
-    let bound = |op| has_bound(cx, x, t, op, raw);
+    let ordered = |op| has_bound_ops(cx, x, t, op, raw, false);
     match op {
-        IrOp::EQ => (bound(IrOp::GE) && bound(IrOp::LE)) || (bound(IrOp::UGE) && bound(IrOp::ULE)),
-        IrOp::NE => {
-            has_constant_guard(cx, x, t, IrOp::NE, |k| k == raw)
-                || [IrOp::GT, IrOp::LT, IrOp::UGT, IrOp::ULT].into_iter().any(bound)
+        IrOp::EQ => {
+            // Walk the `EQ` chain once instead of once per bound check.
+            let is_int = t == IrType::INT;
+            let raw_s = if is_int { int_payload(raw) } else { raw.cast_signed() };
+            let raw_u = if is_int { raw >> INT_SHIFT } else { raw };
+            let (mut eq_ge_s, mut eq_le_s, mut eq_ge_u, mut eq_le_u) = (false, false, false, false);
+            let floor = x.max(cx.buf.chain(IrOp::LOOP)).0;
+            let mut r = cx.buf.chain(IrOp::EQ).0;
+            while r > floor {
+                let old = cx.buf.ins(IrRef(r));
+                if old.ref1() == x
+                    && old.t.is_guard()
+                    && old.ref2().is_const()
+                    && cx.ty_of(old.ref2()) == t
+                    && let Some(k) = cx.raw(old.ref2())
+                {
+                    let ks = if is_int { int_payload(k) } else { k.cast_signed() };
+                    let ku = if is_int { k >> INT_SHIFT } else { k };
+                    if ks == raw_s && ku == raw_u {
+                        return true;
+                    }
+                    eq_ge_s |= ks >= raw_s;
+                    eq_le_s |= ks <= raw_s;
+                    eq_ge_u |= ku >= raw_u;
+                    eq_le_u |= ku <= raw_u;
+                }
+                r = old.prev;
+            }
+            ((eq_ge_s || ordered(IrOp::GE)) && (eq_le_s || ordered(IrOp::LE)))
+                || ((eq_ge_u || ordered(IrOp::UGE)) && (eq_le_u || ordered(IrOp::ULE)))
         }
-        _ => bound(op),
+        IrOp::NE => {
+            let is_int = t == IrType::INT;
+            let raw_key = if is_int { raw >> INT_SHIFT } else { raw };
+            has_constant_guard(cx, x, t, IrOp::NE, |k| k == raw)
+                || has_constant_guard(cx, x, t, IrOp::EQ, |k| {
+                    let key = if is_int { k >> INT_SHIFT } else { k };
+                    key != raw_key
+                })
+                || [IrOp::GT, IrOp::LT, IrOp::UGT, IrOp::ULT]
+                    .into_iter()
+                    .any(ordered)
+        }
+        _ => has_bound_ops(cx, x, t, op, raw, true),
     }
 }
 
 /// Whether a same-section guard proves a bound in the desired signed or unsigned order.
 fn has_bound(cx: &Fold<'_>, x: IrRef, t: IrType, wanted_op: IrOp, raw: u64) -> bool {
+    has_bound_ops(cx, x, t, wanted_op, raw, true)
+}
+
+/// Like [`has_bound`], optionally skipping the `EQ` chain when the caller already scanned it.
+fn has_bound_ops(
+    cx: &Fold<'_>,
+    x: IrRef,
+    t: IrType,
+    wanted_op: IrOp,
+    raw: u64,
+    check_eq: bool,
+) -> bool {
     let (strict, inclusive, upper, unsigned) = match wanted_op {
         IrOp::LT | IrOp::LE => (IrOp::LT, IrOp::LE, true, false),
         IrOp::GT | IrOp::GE => (IrOp::GT, IrOp::GE, false, false),
@@ -2679,9 +2729,10 @@ fn has_bound(cx: &Fold<'_>, x: IrRef, t: IrType, wanted_op: IrOp, raw: u64) -> b
         (if upper { -k } else { k }) + i128::from(op == strict)
     };
     let wanted = cutoff(raw, wanted_op);
-    [strict, inclusive, IrOp::EQ]
-        .into_iter()
-        .any(|op| has_constant_guard(cx, x, t, op, |raw| cutoff(raw, op) >= wanted))
+    has_constant_guard(cx, x, t, strict, |raw| cutoff(raw, strict) >= wanted)
+        || has_constant_guard(cx, x, t, inclusive, |raw| cutoff(raw, inclusive) >= wanted)
+        || (check_eq
+            && has_constant_guard(cx, x, t, IrOp::EQ, |raw| cutoff(raw, IrOp::EQ) >= wanted))
 }
 
 /// Whether a dominating constant compare of `x` has a right operand satisfying `matches`.
@@ -2698,6 +2749,7 @@ fn has_constant_guard(
         let old = cx.buf.ins(IrRef(r));
         if old.ref1() == x
             && old.t.is_guard()
+            && old.ref2().is_const()
             && cx.ty_of(old.ref2()) == t
             && cx.raw(old.ref2()).is_some_and(&matches)
         {

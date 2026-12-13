@@ -147,45 +147,38 @@ fn may_touch(
         .any(|&(x, y, guard)| guard < r && ((x, y) == (a, b) || (x, y) == (b, a)))
 }
 
-/// Whether the instruction at `r` may observe memory at `loc` (other than the stores `own`);
-/// `tolerant` when a collection may run while the location's stores are pending.
+/// Pre-classified memory observer in the trace (excluding unconditional blockers and
+/// allocations, which are tracked by their latest ref alone), so `load_loc`, `store_loc` and
+/// helper metadata are decoded once per instruction instead of once per candidate location.
+#[derive(Clone, Copy)]
+enum Observer {
+    SetOnly,
+    ListPresence(IrRef),
+    Dprobe,
+    Load(Option<Loc>),
+    Store(Option<Loc>),
+}
+
+/// Whether the classified observer `obs` at `r` may observe memory at `loc` (other than the
+/// stores `own`).
 fn observes(
     buf: &IrBuf,
     guards: &[(IrRef, IrRef, IrRef)],
     r: IrRef,
+    obs: Observer,
     loc: Loc,
     own: &[IrRef],
-    tolerant: bool,
 ) -> bool {
-    let ins = buf.ins(r);
-    match ins.op() {
-        // A helper that reads only set and immutable memory sees a pending store only into a
-        // set (jit-ir.md §5.10).
-        IrOp::CALLL
-            if crate::helpers::table()
-                .get(usize::from(ins.op2))
-                .is_some_and(|info| info.effects.reads_only_sets()) =>
-        {
+    match obs {
+        Observer::SetOnly => {
             matches!(loc, Loc::Field { field, .. } if field.name().starts_with("set."))
         }
-        IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG | IrOp::LREV => true,
-        op if op.is_atomic() => true,
-        // `DPROBE` reads a dict's entries buffer (keys/hashes, never values, but conservative
-        // against any dict-entry deferral if the probe could alias).
-        IrOp::DPROBE => matches!(loc, Loc::Item { .. }),
-        // The JS probe reads slots and entry keys/hashes through raw pointers. Unknown
-        // raw addresses may alias a pending store just like an unclassified XLOAD.
-        IrOp::TPROBE => true,
-        IrOp::LPRESENT => list_presence_reads(buf, ins.ref1(), loc),
-        // A collection reads the object as memory has it (a list's `len` decides which items
-        // it traces, an instance's `hdr.aux` its bound slots): no store may be pending there.
-        op if op.is_sinkable() => !tolerant,
-        IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => {
-            load_loc(buf, ins).is_none_or(|other| may_touch(buf, guards, loc, other, r))
-        }
-        op if op.is_memory_store() => {
+        Observer::Dprobe => matches!(loc, Loc::Item { .. }),
+        Observer::ListPresence(list) => list_presence_reads(buf, list, loc),
+        Observer::Load(other) => other.is_none_or(|other| may_touch(buf, guards, loc, other, r)),
+        Observer::Store(other) => {
             !own.contains(&r)
-                && store_loc(buf, ins).is_none_or(|other| {
+                && other.is_none_or(|other| {
                     // Any write to `dict.entries` can replace the buffer a deferred
                     // `DictWord` targets.
                     (matches!(loc, Loc::Item { .. })
@@ -199,30 +192,7 @@ fn observes(
                         || may_touch(buf, guards, loc, other, r)
                 })
         }
-        _ => false,
     }
-}
-
-/// Whether an instruction of opcode `op` may observe memory for [`observes`]: every other
-/// instruction observes no location.
-const fn may_observe(op: IrOp) -> bool {
-    matches!(
-        op,
-        IrOp::CALLL
-            | IrOp::CALLA
-            | IrOp::CALLS
-            | IrOp::CALLG
-            | IrOp::LREV
-            | IrOp::DPROBE
-            | IrOp::TPROBE
-            | IrOp::LPRESENT
-            | IrOp::FLOAD
-            | IrOp::ALOAD
-            | IrOp::ILOAD
-            | IrOp::XLOAD
-    ) || op.is_sinkable()
-        || op.is_memory_store()
-        || op.is_atomic()
 }
 
 /// A snapshot describes memory at the *start* of its instruction range. A guard after a
@@ -266,27 +236,8 @@ pub fn defer_stores(buf: &mut IrBuf) -> usize {
             None => groups.push((object, target, loc, vec![r])),
         }
     }
-    let guards = identity_guards(buf, &refs);
-    // What every location's check below asks of the whole trace, once: the start of the
-    // last snapshot whose exit allocates, and the instructions that may observe some memory
-    // (the only ones `observes` can answer yes for), in trace order.
-    let last_allocating_exit = buf
-        .snaps()
-        .iter()
-        .enumerate()
-        .filter(|&(n, _)| exit_allocates(buf, buf.snap_entries(n as u32)))
-        .map(|(_, snap)| snap.ins)
-        .max();
-    let observers: Vec<IrRef> = refs
-        .iter()
-        .copied()
-        .filter(|&r| may_observe(buf.op(r)))
-        .collect();
-    let mut deferred = Vec::new();
+    let mut candidates = Vec::new();
     for (object, target, loc, stores) in groups {
-        if deferred.len() == MAX_DEFERRED {
-            break;
-        }
         let (Some(&s0), Some(&last)) = (stores.first(), stores.last()) else {
             continue;
         };
@@ -303,6 +254,64 @@ pub fn defer_stores(buf: &mut IrBuf) -> usize {
         if v0 != v1 && !phis.contains(&(v0, v1)) {
             continue;
         }
+        candidates.push((object, target, loc, stores, s0, v0));
+    }
+    if candidates.is_empty() {
+        return 0;
+    }
+    let guards = identity_guards(buf, &refs);
+    // What every location's check below asks of the whole trace, once: the start of the
+    // last snapshot whose exit allocates, the latest unconditional/allocating observer, and
+    // the remaining memory observers pre-classified in trace order.
+    let last_allocating_exit = buf
+        .snaps()
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|&(n, _)| exit_allocates(buf, buf.snap_entries(n as u32)))
+        .map(|(_, snap)| snap.ins);
+    let mut last_always: Option<IrRef> = None;
+    let mut last_alloc: Option<IrRef> = None;
+    let mut observers: Vec<(IrRef, Observer)> = Vec::new();
+    for &r in &refs {
+        let ins = buf.ins(r);
+        match ins.op() {
+            // A helper that reads only set and immutable memory sees a pending store only into a
+            // set (jit-ir.md §5.10).
+            IrOp::CALLL
+                if crate::helpers::table()
+                    .get(usize::from(ins.op2))
+                    .is_some_and(|info| info.effects.reads_only_sets()) =>
+            {
+                observers.push((r, Observer::SetOnly));
+            }
+            IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG | IrOp::LREV | IrOp::TPROBE => {
+                last_always = Some(r);
+            }
+            op if op.is_atomic() => {
+                last_always = Some(r);
+            }
+            // `DPROBE` reads a dict's entries buffer (keys/hashes, never values, but conservative
+            // against any dict-entry deferral if the probe could alias).
+            IrOp::DPROBE => observers.push((r, Observer::Dprobe)),
+            IrOp::LPRESENT => observers.push((r, Observer::ListPresence(ins.ref1()))),
+            // A collection reads the object as memory has it (a list's `len` decides which items
+            // it traces, an instance's `hdr.aux` its bound slots): no store may be pending there.
+            op if op.is_sinkable() => last_alloc = Some(r),
+            IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => {
+                observers.push((r, Observer::Load(load_loc(buf, ins))));
+            }
+            op if op.is_memory_store() => {
+                observers.push((r, Observer::Store(store_loc(buf, ins))));
+            }
+            _ => {}
+        }
+    }
+    let mut deferred = Vec::new();
+    for (object, target, loc, stores, s0, v0) in candidates {
+        if deferred.len() == MAX_DEFERRED {
+            break;
+        }
         // An inline value only ever stored floats keeps a valid older value in memory.
         let tolerant = matches!(loc, Loc::Inline { .. })
             && stores
@@ -313,12 +322,16 @@ pub fn defer_stores(buf: &mut IrBuf) -> usize {
         // deferred stores (a sunk object, a wide int's box: it would collect over the same
         // stale memory).
         let pending = |own: &[IrRef], from: IrRef| {
-            let allocating_exit = !tolerant && last_allocating_exit.is_some_and(|ins| ins > from);
-            !allocating_exit
+            let blocked_always = last_always.is_some_and(|r| r > from);
+            let blocked_alloc = !tolerant
+                && (last_alloc.is_some_and(|r| r > from)
+                    || last_allocating_exit.is_some_and(|ins| ins > from));
+            !blocked_always
+                && !blocked_alloc
                 && !own.iter().any(|&store| guard_before_next_snapshot(buf, store))
-                && !observers[observers.partition_point(|&r| r <= from)..]
+                && !observers[observers.partition_point(|&(r, _)| r <= from)..]
                     .iter()
-                    .any(|&r| observes(buf, &guards, r, loc, own, tolerant))
+                    .any(|&(r, obs)| observes(buf, &guards, r, obs, loc, own))
         };
         let valued = |own: &[IrRef]| -> Vec<(IrRef, IrRef)> {
             own.iter()
@@ -362,12 +375,13 @@ pub fn defer_stores(buf: &mut IrBuf) -> usize {
         }
     }
     let starts: Vec<IrRef> = buf.snaps().iter().map(|snap| snap.ins).collect();
-    let added = buf.prepend_snap_entries(|n| {
+    let added = buf.prepend_snap_entries_with(|n, map| {
         let ins = starts[n as usize];
-        deferred
-            .iter()
-            .filter_map(|d| Some(SnapEntry::store(d.object, d.target, d.value_at(ins)?)))
-            .collect()
+        for d in &deferred {
+            if let Some(value) = d.value_at(ins) {
+                map.push(SnapEntry::store(d.object, d.target, value));
+            }
+        }
     });
     if added.is_err() {
         // The maps did not change; keep the stores.

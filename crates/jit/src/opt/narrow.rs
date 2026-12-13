@@ -1770,8 +1770,7 @@ fn narrow_conv_guards(
     // counted induction PHIs) while `widths` is still exact, plus fold `CMP(CONV i64.int, KINT)`
     // and body-snapshot-only `int` conversions.
     crate::opt::dce::unbox_snapshot_entries(buf);
-    let live = live_mask(buf, refs);
-    let rewritten = elide_snapshot_only_int_phis(buf, refs, phis, loop_ref, widths, &live, changed)
+    let rewritten = elide_snapshot_only_int_phis(buf, refs, phis, loop_ref, widths, changed)
         + widen_counted_int_phis(buf, refs, loop_ref, changed);
     count += rewritten + narrow_int_cmp_and_body_snaps(buf, refs, loop_ref, changed);
     // Stage 3: demanded-low-32-bit elision runs last, after all `PHI` and snapshot rewrites
@@ -1781,16 +1780,10 @@ fn narrow_conv_guards(
         phis.clear();
         phis.extend(phi_pairs(buf));
     }
-    let final_widths = self::widths(buf, refs, phis);
-    let live = live_mask(buf, refs);
-    let low32_only = demanded_low32(buf, refs, &live, &final_widths, loop_ref);
-    let mut to_elide: Vec<(IrRef, IrRef)> = Vec::new();
+    let mut candidates: Vec<(IrRef, IrRef)> = Vec::new();
     for &r in refs {
-        if !live[usize::from(r.ins_number())] {
-            continue;
-        }
         let ins = buf.ins(r);
-        if ins.op() != IrOp::CONV || ins.t.is_phi() || !low32_only[usize::from(r.ins_number())] {
+        if ins.op() != IrOp::CONV || ins.t.is_phi() {
             continue;
         }
         let mode = ins.op2;
@@ -1815,9 +1808,22 @@ fn narrow_conv_guards(
         }
         let x = mid_ins.ref1();
         if !x.is_const() && !buf.ty(x).is_phi() {
-            to_elide.push((r, x));
+            candidates.push((r, x));
         }
     }
+    if candidates.is_empty() {
+        return count;
+    }
+    let final_widths = self::widths(buf, refs, phis);
+    let live = live_mask(buf, refs);
+    let low32_only = demanded_low32(buf, refs, &live, &final_widths, loop_ref);
+    let to_elide: Vec<(IrRef, IrRef)> = candidates
+        .into_iter()
+        .filter(|&(r, _)| {
+            let idx = usize::from(r.ins_number());
+            live[idx] && low32_only[idx]
+        })
+        .collect();
     // Tag plain `i64` snapshot entries whose values are in `low32_only` (and proven `I32`
     // before Stage 3) with `SnapEntry::I32` BEFORE `replace_uses`, so replacing `r` (which is
     // `Width::I32`) with `x` (whose upper 32 bits may be unspecified) preserves `SnapEntry::I32`.
@@ -1947,9 +1953,14 @@ fn elide_snapshot_only_int_phis(
     phis: &[(IrRef, IrRef)],
     loop_ref: Option<IrRef>,
     widths: &[Width],
-    live: &[bool],
     changed: &mut bool,
 ) -> usize {
+    if !refs.iter().any(|&r| {
+        let ins = buf.ins(r);
+        ins.op() == IrOp::PHI && ins.t.base() == IrType::INT
+    }) {
+        return 0;
+    }
     // Only rewrite snapshots when the loop has no `CALLG`, no deferred stores, and no body
     // `FSTORE`/`ISTORE`/`ASTORE` that `opt::defer` could otherwise defer (a wide `i64`
     // snapshot entry makes an exit allocating, blocking store deferral).
@@ -1963,6 +1974,8 @@ fn elide_snapshot_only_int_phis(
     if has_deferred_or_callg {
         return 0;
     }
+    let live = live_mask(buf, refs);
+    let live = live.as_slice();
     let mut dropped = 0;
     for &phi_ref in refs {
         let ins = buf.ins(phi_ref);

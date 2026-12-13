@@ -190,9 +190,46 @@ pub fn store_target(buf: &IrBuf, store: IrIns) -> Option<(IrRef, SunkTarget)> {
     fits.then_some((owner, target))
 }
 
+/// Pre-indexed sunk stores grouped by allocation in ascending instruction order, so
+/// [`sunk_objects_indexed`] avoids rescanning the buffer per snapshot.
+#[derive(Default)]
+pub struct SunkIndex {
+    entries: Vec<(IrRef, SunkStore)>,
+}
+
+impl SunkIndex {
+    /// Records a sunk store for `owner`; calls must be in ascending `store.store` order.
+    pub fn push(&mut self, owner: IrRef, store: SunkStore) {
+        self.entries.push((owner, store));
+    }
+
+    /// Sorts the recorded stores by owner while preserving ascending `store.store` order
+    /// within each owner.
+    pub fn finish(&mut self) {
+        self.entries.sort_by_key(|&(owner, _)| owner);
+    }
+
+    /// Sunk stores of `alloc` strictly before `limit`, in ascending instruction order.
+    fn stores_before(&self, alloc: IrRef, limit: IrRef) -> &[(IrRef, SunkStore)] {
+        let start = self.entries.partition_point(|&(owner, _)| owner < alloc);
+        let rest = &self.entries[start..];
+        let end = rest.partition_point(|&(owner, s)| owner == alloc && s.store < limit);
+        &rest[..end]
+    }
+}
+
 /// The object an exit at a snapshot covering instructions from `limit` materialises for the
 /// sunk allocation `alloc`: its sunk stores between the allocation and `limit`.
 pub fn sunk_object(buf: &IrBuf, alloc: IrRef, limit: IrRef) -> Option<SunkObject> {
+    sunk_object_with(buf, alloc, limit, None)
+}
+
+fn sunk_object_with(
+    buf: &IrBuf,
+    alloc: IrRef,
+    limit: IrRef,
+    index: Option<&SunkIndex>,
+) -> Option<SunkObject> {
     let ins = buf.get(alloc)?;
     let op = ins.op();
     if !buf.sink_tags || ins.r() != RID_SINK {
@@ -222,20 +259,28 @@ pub fn sunk_object(buf: &IrBuf, alloc: IrRef, limit: IrRef) -> Option<SunkObject
             value: ins.ref2(),
         });
     }
-    let mut r = IrRef(alloc.0 + 1);
-    while r < limit && r < buf.nins() {
-        let store = buf.ins(r);
-        if store.r() == RID_SINK
-            && let Some((owner, target)) = store_target(buf, store)
-            && owner == alloc
-        {
-            stores.push(SunkStore {
-                store: r,
-                target,
-                value: store.ref2(),
-            });
+    if let Some(index) = index {
+        for &(_, s) in index.stores_before(alloc, limit) {
+            if s.store > alloc {
+                stores.push(s);
+            }
         }
-        r = IrRef(r.0 + 1);
+    } else {
+        let mut r = IrRef(alloc.0 + 1);
+        while r < limit && r < buf.nins() {
+            let store = buf.ins(r);
+            if store.r() == RID_SINK
+                && let Some((owner, target)) = store_target(buf, store)
+                && owner == alloc
+            {
+                stores.push(SunkStore {
+                    store: r,
+                    target,
+                    value: store.ref2(),
+                });
+            }
+            r = IrRef(r.0 + 1);
+        }
     }
     Some(SunkObject {
         alloc,
@@ -323,6 +368,15 @@ pub fn is_sunk(buf: &IrBuf, r: IrRef) -> bool {
 /// (and a `NEWITER`'s sequence), breadth first. Every object is allocated before any store is
 /// replayed, so stores may refer to any of them, cycles included (jit-ir.md §5.6).
 pub fn sunk_objects(buf: &IrBuf, snapno: u32) -> Vec<SunkObject> {
+    sunk_objects_with(buf, snapno, None)
+}
+
+/// Like [`sunk_objects`], looking up sunk stores in a pre-built [`SunkIndex`].
+pub fn sunk_objects_indexed(buf: &IrBuf, snapno: u32, index: &SunkIndex) -> Vec<SunkObject> {
+    sunk_objects_with(buf, snapno, Some(index))
+}
+
+fn sunk_objects_with(buf: &IrBuf, snapno: u32, index: Option<&SunkIndex>) -> Vec<SunkObject> {
     let Some(snap) = buf.snaps().get(snapno as usize) else {
         return Vec::new();
     };
@@ -337,7 +391,7 @@ pub fn sunk_objects(buf: &IrBuf, snapno: u32) -> Vec<SunkObject> {
         if out.iter().any(|object| object.alloc == alloc) {
             continue;
         }
-        if let Some(object) = sunk_object(buf, alloc, snap.ins) {
+        if let Some(object) = sunk_object_with(buf, alloc, snap.ins, index) {
             let nested = object
                 .stores
                 .iter()

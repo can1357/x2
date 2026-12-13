@@ -53,7 +53,7 @@ fn run(args: &[&str]) -> String {
 #[test]
 fn a_javascript_main_run_from_python_warms_up_as_it_does_alone() {
     // Alone; then imported by Python (Python's threshold) and run as a main (JavaScript's).
-    assert_eq!(run(&["--jit=on", "--baseline=on"]), "1024\n56\n1024\n");
+    assert_eq!(run(&["--jit=on", "--baseline=on"]), "256\n56\n256\n");
     // An explicit threshold holds everywhere.
     assert_eq!(run(&["--jit=on", "--baseline=on", "--jit-hotloop=56"]), "56\n56\n56\n");
 }

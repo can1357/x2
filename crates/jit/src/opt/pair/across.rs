@@ -106,7 +106,13 @@ pub(super) fn plan(buf: &IrBuf, kind: Kind, a: IrRef, until: IrRef) -> Option<Pl
 }
 
 /// Makes the pair `plan` describes for `a`; returns the ref after the moved instructions.
-pub(super) fn apply(buf: &mut IrBuf, kind: Kind, a: IrRef, plan: Plan) -> Option<IrRef> {
+pub(super) fn apply(
+    buf: &mut IrBuf,
+    batch: &mut super::Batch,
+    kind: Kind,
+    a: IrRef,
+    plan: Plan,
+) -> Option<IrRef> {
     // The redirection alone keeps the trace exact (the region replays), so it goes first:
     // the reordering cannot fail once it fits.
     if usize::from(buf.nins().ins_number()) + 2 > 0x7fff {
@@ -115,5 +121,5 @@ pub(super) fn apply(buf: &mut IrBuf, kind: Kind, a: IrRef, plan: Plan) -> Option
     if let Some(range) = plan.replay {
         buf.replay_snapshot_ranges(&[range]).ok()?;
     }
-    super::apply(buf, kind, plan.b, (a, plan.b), &[], &plan.moved)
+    super::apply(buf, batch, kind, plan.b, (a, plan.b), &[], &plan.moved)
 }

@@ -658,13 +658,6 @@ impl IrBuf {
         if insts.len() > 0x7fff {
             return Err(IrError::TooManyInstructions);
         }
-        let remap = |r: IrRef| {
-            if r.0 >= REF_BIAS {
-                map.get(usize::from(r.0 - REF_BIAS)).copied().unwrap_or(r)
-            } else {
-                r
-            }
-        };
         // `after[i]`: the first ref after every instruction that came before old index `i`.
         let mut after = Vec::with_capacity(map.len() + 1);
         let mut top = REF_BIAS;
@@ -677,6 +670,67 @@ impl IrBuf {
             let index = usize::from(snap.ins.0.saturating_sub(REF_BIAS)).min(map.len());
             snap.ins = IrRef(after[index]);
         }
+        self.remap_metadata(map);
+        self.insts = insts;
+        self.rebuild_chains();
+        Ok(())
+    }
+
+    /// Replaces `self.insts[start..]` by `tail`, updating snapshot instruction boundaries
+    /// (`snap.ins`) from `step_map` (where `step_map[j]` is the new ref of old instruction
+    /// `REF_BIAS + start + j`; instructions before `start` stay put) or from `explicit_starts`
+    /// when given.
+    ///
+    /// Snapshot maps, range/counter bounds and opcode chains are left untouched so a pass can
+    /// apply several moves and finish once with [`Self::remap_metadata`] and
+    /// [`Self::rebuild_chains`].
+    pub(crate) fn replace_tail_and_snap_ins(
+        &mut self,
+        start: usize,
+        tail: &[IrIns],
+        step_map: &[IrRef],
+        explicit_starts: Option<&[IrRef]>,
+        after: &mut Vec<u16>,
+    ) -> Result<(), IrError> {
+        debug_assert!(!self.regsp_mode() && start + step_map.len() == self.insts.len());
+        if start + tail.len() > 0x7fff {
+            return Err(IrError::TooManyInstructions);
+        }
+        if let Some(starts) = explicit_starts {
+            for (snap, &ins) in self.snaps.iter_mut().zip(starts) {
+                snap.ins = ins;
+            }
+        } else {
+            let lo = REF_BIAS + start as u16;
+            after.clear();
+            let mut top = lo;
+            after.push(top);
+            for &r in step_map {
+                top = top.max(r.0 + 1);
+                after.push(top);
+            }
+            for snap in &mut self.snaps {
+                if snap.ins.0 > lo {
+                    let index = usize::from(snap.ins.0 - lo).min(step_map.len());
+                    snap.ins = IrRef(after[index]);
+                }
+            }
+        }
+        self.insts.truncate(start);
+        self.insts.extend_from_slice(tail);
+        Ok(())
+    }
+
+    /// Remaps snapshot entries, range bounds and counter bounds through `map` (`map[i]` is the
+    /// new ref of old instruction `REF_BIAS + i`).
+    pub(crate) fn remap_metadata(&mut self, map: &[IrRef]) {
+        let remap = |r: IrRef| {
+            if r.0 >= REF_BIAS {
+                map.get(usize::from(r.0 - REF_BIAS)).copied().unwrap_or(r)
+            } else {
+                r
+            }
+        };
         for entry in crate::ir::snap::records_mut(&mut self.snapmap) {
             let mut word = entry.with_value(remap(entry.value()));
             if entry.is_store() {
@@ -698,9 +752,6 @@ impl IrBuf {
             bound.carried = remap(bound.carried);
             bound.guard = remap(bound.guard);
         }
-        self.insts = insts;
-        self.rebuild_chains();
-        Ok(())
     }
 
     /// Recomputes the chains of every instruction opcode from the instructions in order (after
@@ -1063,13 +1114,21 @@ impl IrBuf {
         &mut self,
         mut extra: impl FnMut(u32) -> Vec<SnapEntry>,
     ) -> Result<(), IrError> {
+        self.prepend_snap_entries_with(|number, out| out.extend_from_slice(&extra(number)))
+    }
+
+    /// Like [`Self::prepend_snap_entries`], appending each snapshot's prepended entries
+    /// directly into the rebuilt map buffer with no per-snapshot allocation.
+    pub fn prepend_snap_entries_with(
+        &mut self,
+        mut extra: impl FnMut(u32, &mut Vec<SnapEntry>),
+    ) -> Result<(), IrError> {
         let mut map = Vec::with_capacity(self.snapmap.len());
         let mut snaps = self.snaps.clone();
         for (n, snap) in snaps.iter_mut().enumerate() {
             let number = u32::try_from(n).map_err(|_| IrError::SnapshotTooLarge)?;
-            let added = extra(number);
             let mapofs = u32::try_from(map.len()).map_err(|_| IrError::SnapshotTooLarge)?;
-            map.extend_from_slice(&added);
+            extra(number, &mut map);
             map.extend_from_slice(self.snap_entries(number));
             snap.nent = u16::try_from(map.len() - mapofs as usize)
                 .map_err(|_| IrError::SnapshotTooLarge)?;

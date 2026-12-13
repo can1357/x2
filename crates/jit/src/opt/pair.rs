@@ -164,89 +164,162 @@ fn chain(
     Some(at)
 }
 
+/// What stands at a position of the reordered tail.
+#[derive(Clone, Copy)]
+enum Slot {
+    /// The old instruction of this index (relative to `REF_BIAS`).
+    Old(usize),
+    /// The `CARG` of the dividends (false) or the divisors (true).
+    Arg(bool),
+    /// The paired operation.
+    Pair,
+    /// Its `FHI`.
+    High,
+}
+
+/// Composed ref remapping and scratch storage reused across pairs of one [`pair`] pass.
+///
+/// Each pair rewrites only the tail from `at.min(a)` onward and updates `snap.ins`, while
+/// snapshot maps, range/counter bounds and opcode chains wait until `across::plan` needs
+/// them or the pass finishes.
+#[derive(Default)]
+pub(super) struct Batch {
+    total_map: Vec<IrRef>,
+    dirty_chains: bool,
+    order: Vec<Slot>,
+    step_map: Vec<IrRef>,
+    tail: Vec<IrIns>,
+    after: Vec<u16>,
+    starts: Vec<IrRef>,
+}
+
+impl Batch {
+    fn flush_metadata(&mut self, buf: &mut IrBuf) {
+        if !self.total_map.is_empty() {
+            buf.remap_metadata(&self.total_map);
+            self.total_map.clear();
+        }
+    }
+
+    fn finish(&mut self, buf: &mut IrBuf) {
+        self.flush_metadata(buf);
+        if self.dirty_chains {
+            buf.rebuild_chains();
+            self.dirty_chains = false;
+        }
+    }
+}
+
 /// Replaces `a` and `b` (of kind `kind`, `a` first) by one paired operation in front of the
 /// instruction `at`, with the instructions `chain` in front of it and `trailing` behind it;
 /// returns the ref after the last instruction placed there. `at` is at or before `a`, or it
 /// is `b` when `a` and `trailing` move down ([`across`]).
 fn apply(
     buf: &mut IrBuf,
+    batch: &mut Batch,
     kind: Kind,
     at: IrRef,
     (a, b): (IrRef, IrRef),
     chain: &[IrRef],
     trailing: &[IrRef],
 ) -> Option<IrRef> {
-    /// What stands at a position of the new order.
-    #[derive(Clone, Copy)]
-    enum Slot {
-        /// The old instruction of this index.
-        Old(usize),
-        /// The `CARG` of the dividends (false) or the divisors (true).
-        Arg(bool),
-        /// The paired operation.
-        Pair,
-        /// Its `FHI`.
-        High,
-    }
     let count = usize::from(buf.nins().0 - REF_BIAS);
+    let added = if kind == Kind::Div { 2 } else { 0 };
+    if count + added > 0x7fff {
+        return None;
+    }
+    let lo = at.min(a);
+    let start = usize::from(lo.0 - REF_BIAS);
+    let tail_count = count - start;
     let index = |r: IrRef| usize::from(r.0 - REF_BIAS);
-    let mut order: Vec<Slot> = Vec::with_capacity(count + 3);
-    let mut map = vec![IrRef(0); count];
+    let tail_index = |r: IrRef| usize::from(r.0 - lo.0);
+    debug_assert!(chain.windows(2).all(|w| w[0] < w[1]));
+    debug_assert!(trailing.windows(2).all(|w| w[0] < w[1]));
+    debug_assert!(chain.iter().all(|&r| r >= lo) && trailing.iter().all(|&r| r >= lo));
+
+    batch.order.clear();
+    batch.order.reserve(tail_count + added);
+    batch.step_map.clear();
+    batch.step_map.resize(tail_count, IrRef(0));
     let place = |order: &mut Vec<Slot>, slot: Slot| {
         order.push(slot);
-        IrRef(REF_BIAS + (order.len() - 1) as u16)
+        IrRef(lo.0 + (order.len() - 1) as u16)
     };
-    for old in 0..count {
+    let mut ci = 0;
+    let mut ti = 0;
+    for old in start..count {
         let r = IrRef(REF_BIAS + old as u16);
         if r == at {
             for &moved in chain {
-                map[index(moved)] = place(&mut order, Slot::Old(index(moved)));
+                batch.step_map[tail_index(moved)] =
+                    place(&mut batch.order, Slot::Old(index(moved)));
             }
             if kind == Kind::Div {
-                place(&mut order, Slot::Arg(false));
-                place(&mut order, Slot::Arg(true));
+                place(&mut batch.order, Slot::Arg(false));
+                place(&mut batch.order, Slot::Arg(true));
             }
-            map[index(a)] = place(&mut order, Slot::Pair);
-            map[index(b)] = place(&mut order, Slot::High);
+            batch.step_map[tail_index(a)] = place(&mut batch.order, Slot::Pair);
+            batch.step_map[tail_index(b)] = place(&mut batch.order, Slot::High);
             for &moved in trailing {
-                map[index(moved)] = place(&mut order, Slot::Old(index(moved)));
+                batch.step_map[tail_index(moved)] =
+                    place(&mut batch.order, Slot::Old(index(moved)));
             }
         }
-        if r != a && r != b && !chain.contains(&r) && !trailing.contains(&r) {
-            map[old] = place(&mut order, Slot::Old(old));
+        while ci < chain.len() && chain[ci] < r {
+            ci += 1;
+        }
+        let in_chain = ci < chain.len() && chain[ci] == r;
+        while ti < trailing.len() && trailing[ti] < r {
+            ti += 1;
+        }
+        let in_trailing = ti < trailing.len() && trailing[ti] == r;
+        if r != a && r != b && !in_chain && !in_trailing {
+            batch.step_map[old - start] = place(&mut batch.order, Slot::Old(old));
         }
     }
     // `IrBuf::reorder` starts each snapshot behind everything that came before it, which an
     // instruction moved down would drag along. When `a` moves down, a snapshot starts at the
     // first instruction at or after its old start that stayed (the group for `b`).
-    let starts: Vec<IrRef> = if at > a {
+    let pair = batch.step_map[tail_index(a)];
+    let explicit = if at > a {
         // The `CARG`s of a division pair stand in front of it.
-        let group = IrRef(map[index(a)].0 - if kind == Kind::Div { 2 } else { 0 });
-        let stayed = |r: IrRef| r != a && r != b && !trailing.contains(&r);
-        buf.snaps()
-            .iter()
-            .map(|snap| {
+        let group = IrRef(pair.0 - if kind == Kind::Div { 2 } else { 0 });
+        let end_ref = IrRef(lo.0 + batch.order.len() as u16);
+        let stayed = |r: IrRef| r != a && r != b && trailing.binary_search(&r).is_err();
+        batch.starts.clear();
+        batch.starts.extend(buf.snaps().iter().map(|snap| {
+            if snap.ins < lo {
+                snap.ins
+            } else {
                 (snap.ins.0..buf.nins().0)
                     .map(IrRef)
                     .find(|&r| r == b || stayed(r))
-                    .map_or(IrRef(REF_BIAS + order.len() as u16), |r| if r == b { group } else { map[index(r)] })
-            })
-            .collect()
+                    .map_or(end_ref, |r| {
+                        if r == b {
+                            group
+                        } else {
+                            batch.step_map[tail_index(r)]
+                        }
+                    })
+            }
+        }));
+        true
     } else {
-        Vec::new()
+        false
     };
+    let (first, second) = (buf.ins(a), buf.ins(b));
+    let step_map = &batch.step_map;
     let remap = |r: u16| {
-        if r >= REF_BIAS {
-            map[usize::from(r - REF_BIAS)].0
+        if r >= lo.0 {
+            step_map[usize::from(r - lo.0)].0
         } else {
             r
         }
     };
-    let (first, second) = (buf.ins(a), buf.ins(b));
-    let pair = map[index(a)];
-    let insts: Vec<IrIns> = order
-        .iter()
-        .map(|&slot| match slot {
+    batch.tail.clear();
+    batch.tail.reserve(batch.order.len());
+    for &slot in &batch.order {
+        let ins = match slot {
             Slot::Old(old) => {
                 let ins = buf.ins(IrRef(REF_BIAS + old as u16));
                 let info = ins.op().info();
@@ -274,14 +347,29 @@ fn apply(
                 Kind::Div => IrIns::new(IrOp::FDIV2, first.t, pair.0 - 2, pair.0 - 1),
             },
             Slot::High => IrIns::new(IrOp::FHI, second.t, pair.0, 0),
-        })
-        .collect();
-    buf.reorder(insts, &map).ok()?;
-    for (n, start) in starts.into_iter().enumerate() {
-        if let Some(snap) = buf.snap_mut(n as u32) {
-            snap.ins = start;
+        };
+        batch.tail.push(ins);
+    }
+    if batch.total_map.is_empty() {
+        batch
+            .total_map
+            .extend((0..count).map(|i| IrRef(REF_BIAS + i as u16)));
+    }
+    let explicit_starts = explicit.then_some(batch.starts.as_slice());
+    buf.replace_tail_and_snap_ins(
+        start,
+        &batch.tail,
+        &batch.step_map,
+        explicit_starts,
+        &mut batch.after,
+    )
+    .ok()?;
+    for r in &mut batch.total_map {
+        if r.0 >= lo.0 {
+            *r = batch.step_map[usize::from(r.0 - lo.0)];
         }
     }
+    batch.dirty_chains = true;
     Some(IrRef(pair.0 + 2 + trailing.len() as u16))
 }
 
@@ -291,11 +379,19 @@ fn apply(
 /// The pairs gather behind the first one where they can (each with its chain in front of
 /// it): the operations a divider must run one after the other then reach it together,
 /// before the code that waits for their results fills the processor's scheduler.
-fn pair_part(buf: &mut IrBuf, kind: Kind, from: IrRef, mut until: IrRef, across_guards: bool) -> (usize, IrRef) {
+fn pair_part(
+    buf: &mut IrBuf,
+    batch: &mut Batch,
+    kind: Kind,
+    from: IrRef,
+    mut until: IrRef,
+    has_sqrt: bool,
+    across_guards: bool,
+) -> (usize, IrRef) {
     let mut pairs = 0;
     // Where the next pair goes when it can move that far: behind the last one made.
     let mut gather: Option<IrRef> = None;
-    let pipeline = kind == Kind::Div && buf.chain(IrOp::FSQRT2) >= from;
+    let pipeline = kind == Kind::Div && has_sqrt;
     let mut moved = Vec::new();
     let mut a = from;
     while a < until {
@@ -324,9 +420,12 @@ fn pair_part(buf: &mut IrBuf, kind: Kind, from: IrRef, mut until: IrRef, across_
         });
         let before = buf.nins();
         let made = match plan {
-            Some((at, b)) => apply(buf, kind, at, (a, b), &moved, &[]),
-            None if across_guards => across::plan(buf, kind, a, until)
-                .and_then(|plan| across::apply(buf, kind, a, plan)),
+            Some((at, b)) => apply(buf, batch, kind, at, (a, b), &moved, &[]),
+            None if across_guards => {
+                batch.flush_metadata(buf);
+                across::plan(buf, kind, a, until)
+                    .and_then(|plan| across::apply(buf, batch, kind, a, plan))
+            }
             None => None,
         };
         match made {
@@ -354,6 +453,7 @@ fn pair_with(buf: &mut IrBuf, across_guards: bool) -> usize {
     if buf.regsp_mode() {
         return 0;
     }
+    let mut batch = Batch::default();
     let mut pairs = 0;
     // The parts: the pre-roll up to `LOOP`, the body up to its `PHI`s; all of a trace without
     // a loop.
@@ -364,12 +464,27 @@ fn pair_with(buf: &mut IrBuf, across_guards: bool) -> usize {
             .map(IrRef)
             .find(stop)
             .unwrap_or_else(|| buf.nins());
-        for kind in [Kind::Sqrt, Kind::Div] {
-            let (made, end) = pair_part(buf, kind, from, until, across_guards);
-            pairs += made;
-            until = end;
-        }
+        let (sqrt_made, end) =
+            pair_part(buf, &mut batch, Kind::Sqrt, from, until, false, across_guards);
+        pairs += sqrt_made;
+        until = end;
+        let has_sqrt = sqrt_made > 0
+            || (from.0..buf.nins().0)
+                .rev()
+                .any(|r| buf.op(IrRef(r)) == IrOp::FSQRT2);
+        let (div_made, end) = pair_part(
+            buf,
+            &mut batch,
+            Kind::Div,
+            from,
+            until,
+            has_sqrt,
+            across_guards,
+        );
+        pairs += div_made;
+        until = end;
         if until >= buf.nins() || buf.op(until) != IrOp::LOOP {
+            batch.finish(buf);
             return pairs;
         }
         from = IrRef(until.0 + 1);

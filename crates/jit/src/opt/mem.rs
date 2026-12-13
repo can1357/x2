@@ -1578,16 +1578,54 @@ impl Events {
         }
     }
 
+    #[inline(always)]
     fn next(&mut self, buf: &IrBuf) -> Option<IrRef> {
-        let heads = &mut self.heads[..self.len];
-        let (at, &r) = heads.iter().enumerate().max_by_key(|&(_, &r)| r)?;
-        let prev = buf.ins(IrRef(r)).prev;
-        if prev > self.floor {
-            heads[at] = prev;
-        } else {
-            self.len -= 1;
-            heads.swap(at, self.len);
-        }
+        let r = match self.len {
+            0 => return None,
+            1 => {
+                let r = self.heads[0];
+                let prev = buf.ins(IrRef(r)).prev;
+                if prev > self.floor {
+                    self.heads[0] = prev;
+                } else {
+                    self.len = 0;
+                }
+                r
+            }
+            2 => {
+                let (h0, h1) = (self.heads[0], self.heads[1]);
+                let (at, r) = if h1 >= h0 { (1, h1) } else { (0, h0) };
+                let prev = buf.ins(IrRef(r)).prev;
+                if prev > self.floor {
+                    self.heads[at] = prev;
+                } else {
+                    self.len = 1;
+                    if at == 0 {
+                        self.heads[0] = h1;
+                    }
+                }
+                r
+            }
+            len => {
+                let heads = &mut self.heads[..len];
+                let mut at = 0;
+                let mut r = heads[0];
+                for (i, &h) in heads.iter().enumerate().skip(1) {
+                    if h >= r {
+                        r = h;
+                        at = i;
+                    }
+                }
+                let prev = buf.ins(IrRef(r)).prev;
+                if prev > self.floor {
+                    heads[at] = prev;
+                } else {
+                    self.len = len - 1;
+                    heads.swap(at, len - 1);
+                }
+                r
+            }
+        };
         Some(IrRef(r))
     }
 }

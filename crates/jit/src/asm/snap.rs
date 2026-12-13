@@ -691,6 +691,8 @@ struct ExitIndex {
     /// Type-checked and parent-typed slot loads, in ref order. A `CALLG` can overwrite
     /// any frame slot, so a trace containing one cannot carry these types to its exits.
     loads: Vec<(IrRef, u32, IrType)>,
+    /// Pre-indexed sunk stores grouped by allocation for `sunk_objects_indexed`.
+    sunk: crate::ir::sunk::SunkIndex,
 }
 
 impl ExitIndex {
@@ -707,6 +709,7 @@ impl ExitIndex {
             .collect();
         let mut renames = Renames::default();
         let mut loads = Some(Vec::new());
+        let mut sunk = crate::ir::sunk::SunkIndex::default();
         let mut looped = false;
         let mut next_snap = 0;
         for r in ir.inst_refs() {
@@ -729,6 +732,20 @@ impl ExitIndex {
                             ty
                         };
                         loads.push((r, u32::from(ins.op1), typed_ty));
+                    }
+                }
+                IrOp::FSTORE | IrOp::ISTORE | IrOp::ASTORE
+                    if ir.sink_tags && ins.r() == RID_SINK =>
+                {
+                    if let Some((owner, target)) = crate::ir::sunk::store_target(ir, ins) {
+                        sunk.push(
+                            owner,
+                            crate::ir::sunk::SunkStore {
+                                store: r,
+                                target,
+                                value: ins.ref2(),
+                            },
+                        );
                     }
                 }
                 _ => {}
@@ -755,10 +772,12 @@ impl ExitIndex {
             last.taken = true;
         }
         renames.sorted.sort_by_key(|rename| (rename.0, rename.1));
+        sunk.finish();
         Self {
             uses,
             renames,
             loads: loads.unwrap_or_default(),
+            sunk,
         }
     }
 }
@@ -771,12 +790,14 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
         uses,
         renames,
         loads,
+        sunk,
     } = ExitIndex::new(ir);
     let renames = &renames;
     let mut out = Vec::with_capacity(ir.snaps().len());
     // Scratch buffers reused across exits: each exit's records are copied out at their exact
     // length (they live as long as the trace), so building them costs no growth or shrink.
     let mut restore: Vec<RestoreEntry> = Vec::new();
+    let mut stores: Vec<StoreRecord> = Vec::new();
     let mut typed: Vec<(u32, IrType)> = Vec::new();
     // Consecutive exits often leave the same typed slots: they share one list.
     let none: Arc<[(u32, IrType)]> = Arc::from([]);
@@ -805,7 +826,7 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
         // Every object the exit materialises (its SINK entries' and the sunk objects they
         // refer to), in record order.
         let objects = if taken && ir.sink_tags {
-            crate::ir::sunk::sunk_objects(ir, snapno)
+            crate::ir::sunk::sunk_objects_indexed(ir, snapno, &sunk)
         } else {
             Vec::new()
         };
@@ -844,8 +865,7 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
                 continue;
             }
             if entry.is_store() {
-                exit.stores
-                    .push(store_record(ir, renames, snapno, *entry, &sunk_refs)?);
+                stores.push(store_record(ir, renames, snapno, *entry, &sunk_refs)?);
                 continue;
             }
             if entry.is_sink() {
@@ -875,6 +895,10 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
         }
         exit.entries = restore.as_slice().to_vec();
         restore.clear();
+        if !stores.is_empty() {
+            exit.stores = stores.as_slice().to_vec();
+            stores.clear();
+        }
         // The exit writes the inlined frames as real frames: the high-water mark it raises
         // covers each one's whole frame, as a frame push does, not only the live slots at the
         // exit pc (the interpreter then writes any of the innermost frame's registers).

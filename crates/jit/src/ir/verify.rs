@@ -357,57 +357,63 @@ impl Checker<'_> {
     /// helper or the interpreter could read the memory).
     fn check_deferred_stores(&self) -> Res {
         let buf = self.buf;
-        // The sunk stores by location, found once: the earliest, and whether an inline value
+        // The sunk stores by location, indexed once: the earliest, and whether an inline value
         // is only stored floats.
-        let mut locations: Vec<((IrRef, crate::ir::StoreTarget), IrRef, bool)> = Vec::new();
-        for r in buf.inst_refs() {
-            let Some(key) = self.sunk_store(r) else {
-                continue;
-            };
-            let float = matches!(key.1, crate::ir::StoreTarget::Inline(_))
-                && buf.ty(buf.ins(r).ref2()).base() == IrType::FLT;
-            match locations.iter_mut().find(|(known, ..)| *known == key) {
-                Some((_, _, floats)) => *floats &= float,
-                None => locations.push((key, r, float)),
+        let mut locations: std::collections::HashMap<(IrRef, crate::ir::StoreTarget), (IrRef, bool)> =
+            std::collections::HashMap::new();
+        if buf.sink_tags {
+            for r in buf.inst_refs() {
+                let Some(key) = self.sunk_store(r) else {
+                    continue;
+                };
+                let float = matches!(key.1, crate::ir::StoreTarget::Inline(_))
+                    && buf.ty(buf.ins(r).ref2()).base() == IrType::FLT;
+                locations
+                    .entry(key)
+                    .and_modify(|(_, floats)| *floats &= float)
+                    .or_insert((r, float));
             }
         }
-        let location = |entry: &SnapEntry| {
-            let key = (entry.store_object(), entry.store_target());
-            locations.iter().find(|(known, ..)| *known == key)
-        };
-        let image = |entry: &SnapEntry| {
-            matches!(entry.store_target(), crate::ir::StoreTarget::Image(_))
-                || (buf.ty(entry.value()).base() == IrType::FLT
-                    && location(entry).is_some_and(|&(_, _, floats)| floats))
-        };
         let (mut earliest, mut earliest_image): (Option<IrRef>, Option<IrRef>) = (None, None);
         // Whether some deferred store writes a set's field (a set reader would see it).
         let mut set_field = false;
         for (n, snap) in buf.snaps().iter().enumerate() {
             let entries = buf.snap_entries(n as u32);
-            set_field |= crate::ir::snap::values(entries).any(|entry| {
-                entry.is_store()
-                    && matches!(entry.store_target(), crate::ir::StoreTarget::Field(id)
-                        if Field::from_u16(id).is_some_and(|f| f.name().starts_with("set.")))
-            });
-            if crate::ir::snap::values(entries).any(|entry| entry.is_store() && !image(entry))
-            {
-                ensure(!crate::ir::sunk::exit_allocates(buf, entries), || {
-                    format!("snap {n}: deferred stores with an exit that allocates")
-                })?;
-            }
-            for entry in crate::ir::snap::values(entries).filter(|entry| entry.is_store()) {
-                if location(entry).is_none() && self.image_made_later(*entry, snap.ins) {
+            let mut needs_no_alloc = false;
+            for entry in crate::ir::snap::values(entries) {
+                if !entry.is_store() {
+                    continue;
+                }
+                let target = entry.store_target();
+                if !set_field
+                    && let crate::ir::StoreTarget::Field(id) = target
+                    && Field::from_u16(id).is_some_and(|f| f.name().starts_with("set."))
+                {
+                    set_field = true;
+                }
+                let loc = locations.get(&(entry.store_object(), target)).copied();
+                let is_image = matches!(target, crate::ir::StoreTarget::Image(_))
+                    || (buf.ty(entry.value()).base() == IrType::FLT
+                        && loc.is_some_and(|(_, floats)| floats));
+                if !is_image {
+                    needs_no_alloc = true;
+                }
+                if loc.is_none() && self.image_made_later(*entry, snap.ins) {
                     // Pending only until that store (an inheriting side trace's snapshot 0).
                     continue;
                 }
-                let store = location(entry).map_or(snap.ins, |&(_, earliest, _)| earliest);
-                let first = if image(entry) {
+                let store = loc.map_or(snap.ins, |(earliest, _)| earliest);
+                let first = if is_image {
                     &mut earliest_image
                 } else {
                     &mut earliest
                 };
                 *first = Some(first.map_or(store, |e| e.min(store)));
+            }
+            if needs_no_alloc {
+                ensure(!crate::ir::sunk::exit_allocates(buf, entries), || {
+                    format!("snap {n}: deferred stores with an exit that allocates")
+                })?;
             }
         }
         // A helper reading only set and immutable memory sees no pending store but a set's.
