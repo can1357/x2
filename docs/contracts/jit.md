@@ -2636,6 +2636,9 @@ follows the last instruction.
   operands substituted, which makes the loop body. Guard, pure and address instructions whose
   operands did not change are loop-invariant: the pre-roll's copy serves, so invariant guards
   are hoisted. Loads CSE against the pre-roll under FOLD's floors.
+  Synthetic wide counter initializers have no body copy and are kept out of body CSE:
+  only the counter's own header slot can seed one, and neither its value nor its conversion
+  may be carried by a `PHI` (jit-ir.md §11.5).
 - **Snapshots in the body.** Each recorded snapshot (from 1, or from 0 when the recorder moved
   it off the header) is copied before its first instruction. The copy has substituted refs,
   merged with the loop snapshot's entries for the slots it does not list. The merge is skipped

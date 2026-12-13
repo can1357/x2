@@ -356,6 +356,57 @@ fn load(text: &str) -> IrBuf {
     buf
 }
 
+/// The last instruction mutates a load under `root`. Give the proof enough depth
+/// to reach its address: the usual depth cap alone rejects both expressions.
+fn assert_pre_roll_mutation(buf: &IrBuf, root: IrOp) {
+    let invariant = |end| {
+        let effects = super::PreRollEffects::new(buf, end);
+        super::pre_roll_invariant(buf, end, &[], effects, buf.chain(root), 16)
+    };
+    let end = buf.nins();
+    assert!(invariant(crate::ir::IrRef(end.0 - 1)), "\n{}", dump(buf));
+    assert!(!invariant(end), "\n{}", dump(buf));
+}
+
+#[test]
+fn list_reversal_changes_a_pre_roll_item() {
+    let buf = load(&trace(
+        "k K004 i64 KI64 0\nk K006 i64 KI64 2\n",
+        "snap 0 ins 0002 pc 4 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > list SLOAD #0 #0x1
+0003 ptr FLOAD 0002 list.items
+0004 ptr AREF 0003 K004
+0005 val ALOAD 0004
+0006 > int UNBOX 0005 #0
+0007 ptr AREF 0003 K006
+0008 nil LREV 0004 0007
+snap 1 ins 0009 pc 4 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+",
+    ));
+    assert_pre_roll_mutation(&buf, IrOp::UNBOX);
+}
+
+#[test]
+fn atomic_writes_change_a_pre_roll_element() {
+    for store in ["nil XASTORE 0005 K006", "nil ATSTORE 0005 0006", "i32 ATADD 0005 0006"] {
+        let buf = load(&trace(
+            "k K004 i64 KI64 0\nk K006 i64 KI64 1\n",
+            &format!(
+                "snap 0 ins 0002 pc 4 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > obj SLOAD #0 #0x1
+0003 ptr FLOAD 0002 jsta.cell
+0004 ptr FLOAD 0003 backing.data
+0005 ptr AREF 0004 K004
+0006 i32 XLOAD 0005 #0x2
+0007 {store}
+snap 1 ins 0008 pc 4 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+"
+            ),
+        ));
+        assert_pre_roll_mutation(&buf, IrOp::XLOAD);
+    }
+}
+
 /// The loop optimisation of `text`, verified.
 fn looped(text: &str) -> IrBuf {
     let mut buf = load(text);

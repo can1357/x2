@@ -3343,6 +3343,14 @@ but pure, address and non-call load operations, flags 0) gives way to the next o
 (`loop_::drop_exitless` and `IrBuf::drop_exitless_body_snaps` after narrowing), so the values
 only it held die.
 
+**Wide counter initial values.** Only a slot updated from its own header value can seed
+a widened counter. A store entry is not a slot; `j = i + k` does not count as an update of
+`j`. The preheader `ADD (CONV first int.i64) k` is available only after body CSE and PHI
+selection, and only if neither `first` nor its conversion is carried. The comparison limit
+must be invariant. For limits, pointer bases and bounds-check lengths, a load requires an
+invariant address and stable contents: bulk list reversal invalidates item loads, and
+atomic writes invalidate raw element loads just like ordinary stores.
+
 **Late-last bounds (`loop_::reassociate`).** A body `MIN`/`MAX` of `int`s or `i64`s is copied
 with the tree of the same op under it (up to eight leaves) regrouped so that its *late*
 leaves come last: direct loop-carried `MIN`/`MAX` recurrences named by `loopmap` (directly or
